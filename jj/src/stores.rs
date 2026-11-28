@@ -89,13 +89,23 @@ pub struct MotteOpStore(
     std::sync::atomic::AtomicBool,
 );
 
-/// The daemon connections and the memory of the prefetch of the op log behind a restore of the
-/// head, and the most rounds it makes: a round reads the restore lists at the boundary of the local
-/// op log, so a list written before its flush took the lists of the restores behind it covers one
-/// wake.
-const PREFETCH_WIDTH: usize = 16;
+/// The memory of the prefetch of the op log behind a restore of the head, and the most rounds it
+/// makes: a round reads the restore lists at the boundary of the local op log, so a list written
+/// before its flush took the lists of the restores behind it covers one wake.
 const PREFETCH_BYTES: usize = 64 << 20;
 const PREFETCH_ROUNDS: usize = 16;
+
+/// The daemon connections that a restore and the prefetch of the op log read on at once: the
+/// environment variable `MOTTE_RESTORE_PREFETCH`, else 64. A variable that is no number counts as
+/// unset, and 0 counts as 1. The caller lowers it without a release when many workspaces wake at
+/// once and the store needs the load spread out.
+pub fn prefetch_width() -> usize {
+    std::env::var("MOTTE_RESTORE_PREFETCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64usize)
+        .max(1)
+}
 
 /// How long the speculative reads of the op log may take in all, and each read of an answer.
 pub const SPECULATIVE: Duration = Duration::from_secs(5);
@@ -179,7 +189,7 @@ impl MotteOpStore {
             self.publish_all(prefetch_ops(
                 &ctl,
                 &ops,
-                PREFETCH_WIDTH,
+                prefetch_width(),
                 PREFETCH_BYTES,
                 Some(deadline),
             ))

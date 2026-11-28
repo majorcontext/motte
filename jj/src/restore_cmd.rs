@@ -73,14 +73,10 @@ pub(crate) struct RestoreArgs {
     origin: OriginArgs,
 }
 
-/// The daemon connections that a restore reads on at once: the flag, else the environment variable
-/// `MOTTE_RESTORE_PREFETCH`, else 64. A variable that is no number counts as unset, and 0 counts
-/// as 1. The caller lowers it without a release when many workspaces
-/// wake at once and the store needs the load spread out.
+/// The daemon connections that a restore reads on at once: the flag, else the width of the
+/// stores, and 0 counts as 1.
 fn prefetch_width(flag: Option<usize>) -> usize {
-    flag.or_else(|| std::env::var("MOTTE_RESTORE_PREFETCH").ok()?.parse().ok())
-        .unwrap_or(DEFAULT_PREFETCH_WIDTH)
-        .max(1)
+    flag.map_or_else(motte_jj::stores::prefetch_width, |w| w.max(1))
 }
 
 pub(crate) async fn restore(
@@ -164,10 +160,6 @@ pub(crate) async fn restore(
     )?;
     Ok(())
 }
-
-/// Daemon connections that a restore reads on at once unless the caller sets it. A restore reads
-/// one object for each operation, view and commit, at about one store round trip each.
-const DEFAULT_PREFETCH_WIDTH: usize = 64;
 
 /// The most bytes of op log objects that a restore holds before it writes them.
 const PREFETCH_BYTES: usize = 64 << 20;

@@ -368,14 +368,11 @@ fn a_first_op_log_after_two_wakes_reads_the_older_operations_at_once() {
     let log = f.jj_env(
         &ws.mount,
         &["op", "log", "--no-graph", "-T", "id ++ \"\\n\""],
-        &[],
+        &[("MOTTE_RESTORE_PREFETCH", "4")],
     );
     assert!(log.lines().count() > 24, "{log}");
     let peak = f.daemon.state.lock().unwrap().reads_peak["getop"];
-    assert!(
-        peak >= 4,
-        "at most {peak} getop reads were in flight at once"
-    );
+    assert_eq!(peak, 4, "the reads in flight at once are not the width");
 }
 
 /// Catches a restore that trusts a record of another head, or a chain that the store does not
