@@ -117,13 +117,19 @@ pub(crate) async fn restore(
         .write(ui, helper, workspace.repo_path(), &args.base)?;
 
     drop(phase);
+    // The mount reader takes one connection of the width while it runs.
+    let op_width = width - usize::from(width > 1);
+    let mount_reads = (width > 1).then(|| {
+        let (repo, sock, commit) = (repo.clone(), sock.clone(), args.commit.clone());
+        std::thread::spawn(move || read_mount_commit(&repo, &CtlClient::new(sock), &commit))
+    });
 
     let repo_path = workspace.repo_path().to_owned();
     let (fetched, view_heads) =
-        restore_op_log(ui, &ctl, &repo, &repo_path, &head, record, width).await?;
+        restore_op_log(ui, &ctl, &repo, &repo_path, &head, record, op_width).await?;
     let view_heads: Vec<CommitId> = view_heads.into_iter().collect();
     let phase = span("jj.restore.view_heads");
-    native(&repo)?.prefetch_commits(&view_heads, width);
+    native(&repo)?.prefetch_commits(&view_heads, op_width);
     drop(phase);
     let heads = repo_path.join("op_heads").join("heads");
     for entry in std::fs::read_dir(&heads).map_err(cmd_err)? {
@@ -133,7 +139,17 @@ pub(crate) async fn restore(
     std::fs::write(repo_path.join(FLUSHED_FILE), fetched).map_err(cmd_err)?;
 
     let phase = span("jj.restore.adopt");
-    let wc_id = adopt_mount(&mut workspace, &ctl, &head, &args.commit, &mount, &jj_root).await?;
+    let raw = mount_reads.and_then(|reads| reads.join().ok().flatten());
+    let wc_id = adopt_mount(
+        &mut workspace,
+        &ctl,
+        &head,
+        &args.commit,
+        raw,
+        &mount,
+        &jj_root,
+    )
+    .await?;
     drop(phase);
     if let Some(branch) = args.origin.branch()? {
         let _phase = span("jj.restore.branch");
@@ -417,7 +433,16 @@ pub(crate) async fn attach(
     let head = OperationId::try_from_hex(&args.op).ok_or_else(|| cmd_err("bad operation id"))?;
     let mut workspace = helper.load_workspace_at(&jj_root, helper.settings())?;
     let ctl = CtlClient::new(&args.sock);
-    let wc_id = adopt_mount(&mut workspace, &ctl, &head, &args.commit, &mount, &jj_root).await?;
+    let wc_id = adopt_mount(
+        &mut workspace,
+        &ctl,
+        &head,
+        &args.commit,
+        None,
+        &mount,
+        &jj_root,
+    )
+    .await?;
     repo_config::write(ui, helper, workspace.repo_path(), None, None, None, None)?;
     writeln!(
         ui.status(),
@@ -431,11 +456,63 @@ pub(crate) async fn attach(
 /// Checks that the op log is at `head`, that `mounted` is the commit that a flush named for its
 /// working-copy commit and that the daemon shows its tree; records the working-copy tree, with the
 /// marker length of each conflicted file, and links `.jj` into the mount.
+/// Reads the mount commit, the working-copy commit that its message names when it is a
+/// materialized one, and the root trees of both into the caches of the backend, and returns the
+/// bytes of the mount commit. Adopt reads them one after another at the end of a restore; they
+/// need only `--commit`, so they are read while the op log is read. `None` leaves every read to
+/// adopt.
+fn read_mount_commit(repo: &ReadonlyRepo, ctl: &CtlClient, mounted: &str) -> Option<Vec<u8>> {
+    use jj_lib::backend::Backend as _;
+    let backend = native(repo).ok()?;
+    let (_, raw) = ctl
+        .get(&gix::ObjectId::from_hex(mounted.as_bytes()).ok()?)
+        .ok()?;
+    let named = materialized_wc(&raw);
+    let ids: Vec<CommitId> = CommitId::try_from_hex(mounted)
+        .into_iter()
+        .chain(named)
+        .collect();
+    backend.prefetch_commits(&ids, 1);
+    for id in &ids {
+        let Ok(commit) = pollster::block_on(backend.read_commit(id)) else {
+            continue;
+        };
+        for tree in commit.root_tree.iter() {
+            let _ =
+                pollster::block_on(backend.read_tree(jj_lib::repo_path::RepoPath::root(), tree));
+        }
+    }
+    Some(raw)
+}
+
+/// The working-copy commit that the last line of a materialized mount commit names.
+fn materialized_wc(raw: &[u8]) -> Option<CommitId> {
+    let text = std::str::from_utf8(raw.strip_suffix(b"\n")?).ok()?;
+    CommitId::try_from_hex(
+        text.rsplit('\n')
+            .next()?
+            .strip_prefix("materialized working copy ")?,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn a_materialized_commit_names_its_working_copy_commit_and_another_commit_none() {
+    let id = "0123456789abcdef0123456789abcdef01234567";
+    let raw = format!("tree x\n\nwc\n\nmaterialized working copy {id}\n");
+    assert_eq!(materialized_wc(raw.as_bytes()), CommitId::try_from_hex(id));
+    assert_eq!(
+        materialized_wc(format!("tree x\n\n{id}\n").as_bytes()),
+        None
+    );
+}
+
 async fn adopt_mount(
     workspace: &mut Workspace,
     ctl: &CtlClient,
     head: &OperationId,
     mounted: &str,
+    raw: Option<Vec<u8>>,
     mount: &Path,
     jj_root: &Path,
 ) -> Result<CommitId, CommandError> {
@@ -464,7 +541,10 @@ async fn adopt_mount(
         .await
         .map_err(cmd_err)?;
     let oid = gix::ObjectId::from_hex(mounted.as_bytes()).map_err(cmd_err)?;
-    let (_, raw) = ctl.get(&oid).map_err(cmd_err)?;
+    let raw = match raw {
+        Some(raw) => raw,
+        None => ctl.get(&oid).map_err(cmd_err)?.1,
+    };
     let names_wc = mounted == wc_id.hex()
         || (!wc_commit.tree().tree_ids().is_resolved()
             && raw.ends_with(format!("materialized working copy {}\n", wc_id.hex()).as_bytes()));

@@ -181,6 +181,34 @@ fn a_restore_reads_the_shallow_roots_and_the_record_of_the_head_at_once() {
     assert_eq!(f.daemon.state.lock().unwrap().reads_peak["getop"], 2);
 }
 
+/// Catches a restore that reads the mount commit only in adopt, at its end: the commit is known from
+/// the start, so its reads can overlap the reads of the op log.
+#[test]
+fn a_restore_reads_the_mount_commit_while_it_reads_the_op_log() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    let (out, mount) = (flush(&f, &ws), mount_of(&f, "mount2"));
+    let args = restore_args(&f, &ws, &out, &mount, &f.dir.path().join("root2"));
+    let only = [&out["commit"], &out["op"]].map(|v| v.as_str().unwrap().to_owned());
+    f.daemon.state.lock().unwrap().delay_only = only.to_vec();
+    f.daemon.state.lock().unwrap().read_delay_ms = 100;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    f.jj_env(&mount, &args, &[]);
+    assert_eq!(f.daemon.state.lock().unwrap().reads_peak_all, 2);
+    let (mount, root) = (mount_of(&f, "mount3"), f.dir.path().join("root3"));
+    let mut args = restore_args(&f, &ws, &out, &mount, &root);
+    args.extend(["--prefetch-width".to_owned(), "2".to_owned()]);
+    let mut st = f.daemon.state.lock().unwrap();
+    (st.delay_only, st.reads_peak_all) = (vec![], 0);
+    drop(st);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    f.jj_env(&mount, &args, &[]);
+    assert!(
+        f.daemon.state.lock().unwrap().reads_peak_all <= 2,
+        "more reads than the width"
+    );
+}
+
 /// Catches a restore that reads on more connections than the caller allowed: a caller lowers the
 /// width when many workspaces wake at once.
 #[test]
