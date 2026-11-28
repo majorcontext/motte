@@ -360,8 +360,8 @@ func TestLandRecoversAClaimedItemAndLeadsAcrossReplicas(t *testing.T) {
 		if items, err := l.Meta.ClaimLands(ctx, l.repo, "main", "replica-dead", now, 10); err != nil || len(items) != 1 {
 			t.Fatalf("claim = %v, %v", items, err)
 		}
-		if _, err := other.Land(ctx, l.repo, api.LandRequest{Ref: "main", Base: l.root, Head: fresh}); err != nil {
-			t.Fatal(err)
+		if r, err := other.Land(ctx, l.repo, api.LandRequest{Ref: "main", Base: l.root, Head: fresh}); err != nil || !isTypeID(r.ID, "land") {
+			t.Fatal(r.ID, err)
 		}
 		r, err := other.Land(ctx, l.repo, api.LandRequest{ID: "claimed-then-lost", Ref: "main", Base: l.root, Head: lost})
 		if err != nil || r.Tip == "" {

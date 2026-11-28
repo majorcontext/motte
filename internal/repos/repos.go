@@ -2,7 +2,6 @@
 package repos
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
 	"errors"
@@ -12,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/typeid"
 )
 
 // Prefix is the repository prefix of a repository that the store keeps.
@@ -24,11 +24,12 @@ const maxNameLen = 100
 
 var ErrInvalidName = errors.New("repos: name must be 1 to 100 bytes with no control character")
 
-// NewPath mints the path of a repository: repo_ and random base32 text.
-func NewPath() string { return "repo_" + rand.Text() }
+// NewPath mints the path of a repository: a TypeID with the prefix repo.
+func NewPath() string { return typeid.New("repo") }
 
 // PathOf returns the path of the repository that the idempotency key id creates: repo_ and the base32 text of the
-// first 16 bytes of its SHA-256.
+// first 16 bytes of its SHA-256. It keeps this form beside NewPath, because a retry of a create whose first try ran
+// on an earlier release must name the same repository.
 func PathOf(id string) string {
 	sum := sha256.Sum256([]byte(id))
 	return "repo_" + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:16])

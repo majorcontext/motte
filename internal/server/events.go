@@ -1,18 +1,17 @@
 package server
 
 import (
-	"crypto/rand"
 	"errors"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/grant"
 	"github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/internal/typeid"
 	"github.com/majorcontext/motte/meta"
 )
 
@@ -124,7 +123,7 @@ func (s *Server) createSubscription(w http.ResponseWriter, r *http.Request, _ ca
 	if _, err := store.ParseRepo(req.Repo); req.Repo != "" && err != nil || !validReceiver(req.URL) || len(req.Secret) < secretMin || len(req.Secret) > secretMax {
 		return errBody
 	}
-	sub, err := s.index.CreateSubscription(r.Context(), meta.Subscription{ID: "sub_" + strings.ToLower(rand.Text()), URL: req.URL, Secret: req.Secret, Repo: req.Repo})
+	sub, err := s.index.CreateSubscription(r.Context(), meta.Subscription{ID: typeid.New("sub"), URL: req.URL, Secret: req.Secret, Repo: req.Repo})
 	if err != nil {
 		return err
 	}

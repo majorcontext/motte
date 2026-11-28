@@ -273,7 +273,7 @@ func TestSubscriptionRoutes(t *testing.T) {
 	}
 	sub, err := op.CreateSubscription(ctx, api.CreateSubscriptionRequest{URL: "https://x.invalid/h", Secret: strings.Repeat("s", 16), Repo: repoText})
 	_, head, _ := op.Events(ctx, "", 0)
-	if err != nil || sub.ID == "" || sub.Cursor != head || sub.Repo != repoText {
+	if err != nil || !isTypeID(sub.ID, "sub") || sub.Cursor != head || sub.Repo != repoText {
 		t.Fatalf("create = %+v, %v, want a cursor at the newest events", sub, err)
 	}
 	list, err := op.Subscriptions(ctx)

@@ -241,6 +241,11 @@ func contractDeletedWorkspaceRefusesReadsAndWrites(t *testing.T, on backend) {
 	refuses(t, err, client.ErrWorkspaceDeleted, 410)
 }
 
+// isTypeID reports whether id is prefix, an underscore and a 26-character TypeID suffix, as a new mint is.
+func isTypeID(id, prefix string) bool {
+	return regexp.MustCompile(`^` + prefix + `_[0-7][0-9a-hjkmnp-tv-z]{25}$`).MatchString(id)
+}
+
 func contractCreateRepoStartsOnARootCommitOfMain(t *testing.T, on backend) {
 	t.Parallel()
 	e := newEnvOn(t, on)
@@ -251,7 +256,7 @@ func contractCreateRepoStartsOnARootCommitOfMain(t *testing.T, on backend) {
 		refuses(t, err, client.ErrInvalidBody, 400)
 	}
 	path, err := op.CreateRepo(ctx, "  widgets  ", "o1")
-	if err != nil || !strings.HasPrefix(path, "repo_") {
+	if err != nil || !isTypeID(path, "repo") {
 		t.Fatalf("create = %q, %v", path, err)
 	}
 	if _, err := op.CreateRepo(ctx, "second", "o1"); err != nil {

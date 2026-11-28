@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -18,6 +17,7 @@ import (
 	"github.com/majorcontext/motte/internal/land"
 	"github.com/majorcontext/motte/internal/refname"
 	"github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/internal/typeid"
 	"github.com/majorcontext/motte/meta"
 )
 
@@ -111,7 +111,7 @@ func (s *Server) land(w http.ResponseWriter, r *http.Request, c call) error {
 	}
 	known := false
 	if req.ID == "" {
-		req.ID = rand.Text()
+		req.ID = typeid.New("land")
 	} else if _, err := s.index.LandItem(r.Context(), repo, req.ID); err == nil {
 		known = true
 	} else if !errors.Is(err, meta.ErrNotFound) {
