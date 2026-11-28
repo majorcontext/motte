@@ -164,6 +164,23 @@ fn a_restore_reads_the_op_log_and_the_commits_at_once() {
     assert_eq!(log.lines().count(), 15, "{log}");
 }
 
+/// Catches a restore that reads the record of the head only after the shallow roots: both need only
+/// the head, so the wait for one hides the other.
+#[test]
+fn a_restore_reads_the_shallow_roots_and_the_record_of_the_head_at_once() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    let (out, mount) = (flush(&f, &ws), mount_of(&f, "mount2"));
+    let args = restore_args(&f, &ws, &out, &mount, &f.dir.path().join("root2"));
+    let head = out["op"].as_str().unwrap();
+    let only = vec![format!("\"{head}\""), head_index::record_name(head)];
+    f.daemon.state.lock().unwrap().delay_only = only;
+    f.daemon.state.lock().unwrap().read_delay_ms = 100;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    f.jj_env(&mount, &args, &[]);
+    assert_eq!(f.daemon.state.lock().unwrap().reads_peak["getop"], 2);
+}
+
 /// Catches a restore that reads on more connections than the caller allowed: a caller lowers the
 /// width when many workspaces wake at once.
 #[test]

@@ -83,6 +83,8 @@ pub struct State {
     /// Each `get`, `getop` and `getbatch` answers this many milliseconds late, outside the state
     /// lock, as a daemon that reads every object over the network does.
     pub read_delay_ms: u64,
+    /// When not empty, only a read whose request names one of these is delayed.
+    pub delay_only: Vec<String>,
     pub reads_inflight: HashMap<String, usize>,
     /// The most delayed reads of each op in flight at once.
     pub reads_peak: HashMap<String, usize>,
@@ -425,7 +427,8 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
             .ok()
             .and_then(|v| v["op"].as_str().map(str::to_owned))
             .filter(|op| matches!(op.as_str(), "get" | "getop" | "getbatch"));
-        if let Some(op) = read.filter(|_| st.read_delay_ms > 0) {
+        let delayed = st.delay_only.is_empty() || st.delay_only.iter().any(|k| line.contains(k));
+        if let Some(op) = read.filter(|_| st.read_delay_ms > 0 && delayed) {
             let delay = std::time::Duration::from_millis(st.read_delay_ms);
             let n = *st
                 .reads_inflight

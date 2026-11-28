@@ -97,6 +97,13 @@ pub(crate) async fn restore(
     let sock = std::fs::canonicalize(&args.sock).map_err(cmd_err)?;
     let head = OperationId::try_from_hex(&args.op).ok_or_else(|| cmd_err("bad operation id"))?;
     let ctl = CtlClient::new(&sock);
+    let width = prefetch_width(args.prefetch_width);
+    // The record of the head needs only the head, like the shallow roots of init, so it is read
+    // at the same time on a second connection when the width allows one; its phase then waits.
+    let record = (width > 1).then(|| {
+        let (sock, head) = (sock.clone(), head.hex());
+        std::thread::spawn(move || head_index::get(&CtlClient::new(sock), &head))
+    });
     let phase = span("jj.restore.init");
     let base_oid = gix::ObjectId::from_hex(args.base.as_bytes()).map_err(cmd_err)?;
     let shallow = match get_shallow(&ctl, &head.hex()).map_err(cmd_err)? {
@@ -112,8 +119,8 @@ pub(crate) async fn restore(
     drop(phase);
 
     let repo_path = workspace.repo_path().to_owned();
-    let width = prefetch_width(args.prefetch_width);
-    let (fetched, view_heads) = restore_op_log(ui, &ctl, &repo, &repo_path, &head, width).await?;
+    let (fetched, view_heads) =
+        restore_op_log(ui, &ctl, &repo, &repo_path, &head, record, width).await?;
     let view_heads: Vec<CommitId> = view_heads.into_iter().collect();
     let phase = span("jj.restore.view_heads");
     native(&repo)?.prefetch_commits(&view_heads, width);
@@ -160,19 +167,28 @@ type Early = HashMap<(&'static str, String), Vec<u8>>;
 /// Brings the op log of `head` into the repo: from the commit index record of the head when it
 /// fits, else by the walk. Returns the IDs of the operations it wrote, one for each line, and the
 /// heads and working-copy commits of the views that it read.
+type Record =
+    std::thread::JoinHandle<Result<Option<head_index::HeadIndex>, motte_jj::ctl::StoreError>>;
+
 async fn restore_op_log(
     ui: &mut Ui,
     ctl: &CtlClient,
     repo: &ReadonlyRepo,
     repo_path: &Path,
     head: &OperationId,
+    record: Option<Record>,
     width: usize,
 ) -> Result<(String, HashSet<CommitId>), CommandError> {
     let index_dir = repo_path.join("index");
     let phase = span("jj.restore.record");
-    let index = head_index::get(ctl, &head.hex())
-        .map_err(cmd_err)?
-        .filter(|i| Some(i.version) == head_index::local_version(&index_dir));
+    let index = match record {
+        Some(read) => read
+            .join()
+            .map_err(|_| cmd_err("the read of the index record panicked"))?,
+        None => head_index::get(ctl, &head.hex()),
+    }
+    .map_err(cmd_err)?
+    .filter(|i| Some(i.version) == head_index::local_version(&index_dir));
     drop(phase);
     let mut view_heads = HashSet::new();
     let mut fetched = None;
