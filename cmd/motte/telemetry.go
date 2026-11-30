@@ -2,22 +2,41 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"log/slog"
 	"net/http"
 	"net/http/pprof"
 	"runtime"
+	"sync"
 	"time"
 
 	promclient "github.com/prometheus/client_golang/prometheus"
 	promebridge "go.opentelemetry.io/contrib/bridges/prometheus"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 const flushTimeout = 5 * time.Second
+
+const instanceIDKey = attribute.Key("service.instance.id")
+
+// processResource is the resource of the traces and the metrics of this process. Without a service.instance.id the
+// replicas of a deployment export one series, and a backend that turns cumulative points into deltas mixes their
+// totals and drops histogram points.
+var processResource = sync.OnceValue(func() *resource.Resource { return withInstance(resource.Default(), rand.Text()) })
+
+// withInstance returns base with the service.instance.id id, or base when OTEL_RESOURCE_ATTRIBUTES already set one.
+func withInstance(base *resource.Resource, id string) *resource.Resource {
+	if _, ok := base.Set().Value(instanceIDKey); ok {
+		return base
+	}
+	return resource.NewWithAttributes(base.SchemaURL(), append(base.Attributes(), instanceIDKey.String(id))...)
+}
 
 // startTraces exports spans over OTLP to the endpoint of OTEL_EXPORTER_OTLP_ENDPOINT. The SDK reads the sampler, the
 // service name and the headers from the standard OTEL_* variables. The returned function flushes and stops it.
@@ -26,7 +45,7 @@ func startTraces(ctx context.Context) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exp))
+	tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exp), sdktrace.WithResource(processResource()))
 	otel.SetTracerProvider(tp)
 	return func() { flush(tp.Shutdown) }, nil
 }
@@ -39,7 +58,7 @@ func startMetrics(ctx context.Context, reg promclient.Gatherer) (func(), error) 
 		return nil, err
 	}
 	reader := sdkmetric.NewPeriodicReader(exp, sdkmetric.WithProducer(promebridge.NewMetricProducer(promebridge.WithGatherer(reg))))
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader), sdkmetric.WithResource(processResource()))
 	otel.SetMeterProvider(mp)
 	return func() { flush(mp.Shutdown) }, nil
 }
