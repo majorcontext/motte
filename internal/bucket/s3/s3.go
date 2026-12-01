@@ -110,6 +110,70 @@ func (b s3Bucket) Create(ctx context.Context, key string, data []byte) (bool, er
 	}
 }
 
+// partBytes is the size of each part of a multipart upload but the last. S3 needs at least 5 MiB, and one part is
+// the memory that CreateFrom holds.
+const partBytes = 8 << 20
+
+// CreateFrom sends an object of at most partBytes as Create does, and a larger one as a multipart upload whose
+// completion carries the precondition, so the object becomes visible whole or not at all. A failed upload is aborted.
+// A 409 of the completion is an error and not a retry: the upload must start again, and r cannot be read again.
+func (b s3Bucket) CreateFrom(ctx context.Context, key string, r io.Reader) (bool, error) {
+	buf := make([]byte, partBytes)
+	n, err := fill(r, buf)
+	if err == io.EOF {
+		return b.Create(ctx, key, buf[:n])
+	}
+	if err != nil {
+		return false, fmt.Errorf("bucket: write: %w", err)
+	}
+	up, err := b.c.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: &b.name, Key: &key})
+	if err != nil {
+		return false, fmt.Errorf("bucket: write: %w", err)
+	}
+	created, err := b.uploadParts(ctx, key, up.UploadId, buf, r)
+	if !created || err != nil {
+		_, _ = b.c.AbortMultipartUpload(context.WithoutCancel(ctx), &s3.AbortMultipartUploadInput{Bucket: &b.name, Key: &key, UploadId: up.UploadId})
+	}
+	return created, err
+}
+
+// fill reads r into buf until buf is full or r ends. Only io.EOF of r is its end: io.ErrUnexpectedEOF of r is a failed
+// read, as io.ReadFull cannot tell.
+func fill(r io.Reader, buf []byte) (int, error) {
+	n := 0
+	for n < len(buf) {
+		m, err := r.Read(buf[n:])
+		n += m
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+func (b s3Bucket) uploadParts(ctx context.Context, key string, id *string, buf []byte, r io.Reader) (bool, error) {
+	var parts []types.CompletedPart
+	for n := len(buf); n > 0; {
+		num := int32(len(parts) + 1)
+		out, err := b.c.UploadPart(ctx, &s3.UploadPartInput{Bucket: &b.name, Key: &key, UploadId: id, PartNumber: &num, Body: bytes.NewReader(buf[:n])})
+		if err != nil {
+			return false, fmt.Errorf("bucket: write: %w", err)
+		}
+		parts = append(parts, types.CompletedPart{ETag: out.ETag, PartNumber: &num})
+		if n, err = fill(r, buf); err != nil && err != io.EOF {
+			return false, fmt.Errorf("bucket: write: %w", err)
+		}
+	}
+	_, err := b.c.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: &b.name, Key: &key, UploadId: id, MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}, IfNoneMatch: new("*")})
+	switch {
+	case status(err) == http.StatusPreconditionFailed:
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("bucket: write: %w", err)
+	}
+	return true, nil
+}
+
 // Version is the ETag, which names the bytes: the same bytes stored again have the same ETag.
 func (b s3Bucket) Version(ctx context.Context, key string) (string, error) {
 	out, err := b.c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &b.name, Key: &key})

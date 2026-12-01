@@ -3,6 +3,7 @@ package server_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -31,6 +32,14 @@ func (b *memBucket) Create(_ context.Context, key string, data []byte) (bool, er
 	}
 	b.m[key] = append([]byte(nil), data...)
 	return true, nil
+}
+
+func (b *memBucket) CreateFrom(ctx context.Context, key string, r io.Reader) (bool, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return false, err
+	}
+	return b.Create(ctx, key, data)
 }
 
 func (b *memBucket) Get(_ context.Context, key string) ([]byte, error) {

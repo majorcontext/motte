@@ -9,9 +9,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"sync"
 	"testing"
+	"testing/iotest"
 
 	"github.com/majorcontext/motte/internal/bucket"
 )
@@ -31,11 +33,12 @@ type Caps struct {
 func Run(t *testing.T, newBackend func(t *testing.T) bucket.Store, caps Caps) {
 	for name, fn := range map[string]func(*testing.T, bucket.Store, func(string) string){
 		"create stores an object and never replaces it": createNeverReplaces,
-		"reads of a range":           rangeReads,
-		"a missing key is not found": missingKey,
-		"one racer of many creates":  oneCreatorWins,
-		"a large object round trips": largeObject,
-		"delete removes an object":   deleteRemoves,
+		"reads of a range":             rangeReads,
+		"a missing key is not found":   missingKey,
+		"one racer of many creates":    oneCreatorWins,
+		"a large object round trips":   largeObject,
+		"create from a reader streams": createFromStreams,
+		"delete removes an object":     deleteRemoves,
 		"a stale version of a stored again object": func(t *testing.T, b bucket.Store, key func(string) string) {
 			staleVersion(t, b, key, caps)
 		},
@@ -215,5 +218,30 @@ func staleVersion(t *testing.T, b bucket.Store, key func(string) string, caps Ca
 	}
 	if _, err := b.Get(ctx, k); !errors.Is(err, bucket.ErrNotFound) {
 		t.Errorf("get after delete = %v, want bucket.ErrNotFound", err)
+	}
+}
+
+// createFromStreams sends more than one part of a multipart upload, and checks that a reader that fails stores
+// nothing, also with io.ErrUnexpectedEOF, which io.ReadFull takes for a short end.
+func createFromStreams(t *testing.T, b bucket.Store, key func(string) string) {
+	ctx := context.Background()
+	data := make([]byte, 9<<20+1)
+	_, _ = rand.Read(data)
+	k := key("stream")
+	if ok, err := b.CreateFrom(ctx, k, bytes.NewReader(data)); err != nil || !ok {
+		t.Fatalf("create from = %v, %v; want true", ok, err)
+	}
+	if ok, err := b.CreateFrom(ctx, k, bytes.NewReader(append([]byte("x"), data...))); err != nil || ok {
+		t.Errorf("second create from = %v, %v; want false and no error", ok, err)
+	}
+	if got, err := b.Get(ctx, k); err != nil || !bytes.Equal(got, data) {
+		t.Errorf("get = %d bytes, %v; want the %d bytes of the first create", len(got), err, len(data))
+	}
+	failing := io.MultiReader(bytes.NewReader(data), iotest.ErrReader(io.ErrUnexpectedEOF))
+	if _, err := b.CreateFrom(ctx, key("failed"), failing); err == nil {
+		t.Error("create from a failing reader succeeded")
+	}
+	if _, err := b.Get(ctx, key("failed")); !errors.Is(err, bucket.ErrNotFound) {
+		t.Errorf("get after a failed create from = %v, want bucket.ErrNotFound", err)
 	}
 }

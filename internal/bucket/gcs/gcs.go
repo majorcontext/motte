@@ -2,6 +2,7 @@
 package gcs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -49,10 +50,21 @@ func (g *gcsBucket) reader() *storage.BucketHandle {
 }
 
 func (g *gcsBucket) Create(ctx context.Context, key string, data []byte) (bool, error) {
+	return g.CreateFrom(ctx, key, bytes.NewReader(data))
+}
+
+// CreateFrom sends the body in chunks of the writer, and the precondition makes the last chunk fail when key is
+// present. A failed read cancels the upload, so a part of the object never becomes visible.
+func (g *gcsBucket) CreateFrom(ctx context.Context, key string, r io.Reader) (bool, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	w := g.b.Object(key).If(storage.Conditions{DoesNotExist: true}).NewWriter(ctx)
-	_, err := w.Write(data)
-	if cerr := w.Close(); err == nil {
-		err = cerr
+	_, err := io.Copy(w, r)
+	if err != nil {
+		cancel()
+		_ = w.Close()
+	} else {
+		err = w.Close()
 	}
 	var gerr *googleapi.Error
 	if errors.As(err, &gerr) && gerr.Code == http.StatusPreconditionFailed {

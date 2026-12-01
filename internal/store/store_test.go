@@ -1058,6 +1058,14 @@ func (b *memBucket) Create(_ context.Context, key string, data []byte) (bool, er
 	return true, nil
 }
 
+func (b *memBucket) CreateFrom(ctx context.Context, key string, r io.Reader) (bool, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return false, err
+	}
+	return b.Create(ctx, key, data)
+}
+
 func (b *memBucket) Version(_ context.Context, key string) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -4,6 +4,7 @@ package mem
 import (
 	"bytes"
 	"context"
+	"io"
 	"strconv"
 	"sync"
 
@@ -36,6 +37,15 @@ func (s *Store) Create(_ context.Context, key string, data []byte) (bool, error)
 	s.next++
 	s.objs[key] = object{bytes.Clone(data), s.next}
 	return true, nil
+}
+
+// CreateFrom holds the whole object, as every object of the memory store is held.
+func (s *Store) CreateFrom(ctx context.Context, key string, r io.Reader) (bool, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return false, err
+	}
+	return s.Create(ctx, key, data)
 }
 
 func (s *Store) Get(ctx context.Context, key string) ([]byte, error) {

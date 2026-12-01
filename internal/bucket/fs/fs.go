@@ -2,6 +2,7 @@
 package fs
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
@@ -90,7 +91,13 @@ func (b dirBucket) path(key string) (string, error) {
 	return filepath.Join(b.r.root, b.name, name[:2], name), nil
 }
 
-func (b dirBucket) Create(_ context.Context, key string, data []byte) (bool, error) {
+func (b dirBucket) Create(ctx context.Context, key string, data []byte) (bool, error) {
+	return b.CreateFrom(ctx, key, bytes.NewReader(data))
+}
+
+// CreateFrom writes the body after an empty header block, and the header last, because the size and the MD5 are known
+// only at the end.
+func (b dirBucket) CreateFrom(_ context.Context, key string, r io.Reader) (bool, error) {
 	final, err := b.path(key)
 	if err != nil {
 		return false, err
@@ -101,18 +108,22 @@ func (b dirBucket) Create(_ context.Context, key string, data []byte) (bool, err
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
 	defer func() { _ = tmp.Close() }()
-	sum := md5.Sum(data)
-	raw, err := json.Marshal(attrs{Name: key, Size: int64(len(data)), ContentType: "application/octet-stream", MD5: hex.EncodeToString(sum[:]), Generation: b.r.nextGeneration()})
-	if err != nil || len(raw) > headerSize-4 {
-		return false, errors.New("fs: object attributes are too large")
-	}
 	var block [headerSize]byte
-	binary.BigEndian.PutUint32(block[:4], uint32(len(raw)))
-	copy(block[4:], raw)
 	if _, err := tmp.Write(block[:]); err != nil {
 		return false, err
 	}
-	if _, err := tmp.Write(data); err != nil {
+	sum := md5.New()
+	size, err := io.Copy(io.MultiWriter(tmp, sum), r)
+	if err != nil {
+		return false, err
+	}
+	raw, err := json.Marshal(attrs{Name: key, Size: size, ContentType: "application/octet-stream", MD5: hex.EncodeToString(sum.Sum(nil)), Generation: b.r.nextGeneration()})
+	if err != nil || len(raw) > headerSize-4 {
+		return false, errors.New("fs: object attributes are too large")
+	}
+	binary.BigEndian.PutUint32(block[:4], uint32(len(raw)))
+	copy(block[4:], raw)
+	if _, err := tmp.WriteAt(block[:], 0); err != nil {
 		return false, err
 	}
 	if err := tmp.Sync(); err != nil {

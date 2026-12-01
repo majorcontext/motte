@@ -7,6 +7,7 @@ package bucket
 import (
 	"context"
 	"errors"
+	"io"
 )
 
 // ErrNotFound is a read of a key that no object holds.
@@ -66,6 +67,11 @@ type Store interface {
 	// exactly one gets created true. A later read of the key sees the whole
 	// object.
 	Create(ctx context.Context, key string, data []byte) (created bool, err error)
+	// CreateFrom is Create of the bytes of r, which it reads to its end
+	// without holding them all: a large object streams. A read error of r,
+	// or an error of the write, stores nothing. When key is present it may
+	// stop reading r and returns false.
+	CreateFrom(ctx context.Context, key string, r io.Reader) (created bool, err error)
 	// Get returns the object, or ErrNotFound.
 	Get(ctx context.Context, key string) ([]byte, error)
 	// GetRange returns up to n bytes from off, fewer at the end of the
