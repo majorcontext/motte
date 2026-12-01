@@ -118,9 +118,14 @@ type resolved struct {
 const maxCacheBytes = 2 << 20
 
 const (
-	idxHead        = 8 + 1024
+	idxHead = 8 + 1024
+	// MaxObjectBytes is the largest object that a reader holds in memory: every object but a large blob, a delta and
+	// the result of a delta.
 	MaxObjectBytes = 16 << 20
-	maxDeltaDepth  = 512
+	// MaxLargeObjectBytes is the largest blob that a pack may store whole. Only Stream reads a blob over
+	// MaxObjectBytes, and only a whole one: a delta of it, or on it, never resolves.
+	MaxLargeObjectBytes = 256 << 20
+	maxDeltaDepth       = 512
 	// verifyCacheBytes holds the resolved bases while a pack is verified, and
 	// maxVerifyWork bounds the bytes that verifying one pack may inflate.
 	verifyCacheBytes = 32 << 20
@@ -133,6 +138,8 @@ const (
 var (
 	ErrCorrupt  = errors.New("gitpack: corrupt pack or index")
 	ErrTooLarge = errors.New("gitpack: object too large")
+	// ErrDelta is a Stream of an object that the pack stores as a delta.
+	ErrDelta = errors.New("gitpack: object is stored as a delta")
 )
 
 // NewPack checks the structure and the checksum of a v2 index before it
@@ -357,6 +364,12 @@ func EntryBound(data []byte) (int64, bool) {
 func deflateBound(size int64) int64 { return size + 5*(size/16384+1) + 16 }
 
 func parseHeader(buf []byte, off int64) (header, error) {
+	return parseHeaderMax(buf, off, MaxObjectBytes)
+}
+
+// parseHeaderMax parses an entry header and refuses an entry over limit, and a whole object over MaxObjectBytes that is
+// not a blob.
+func parseHeaderMax(buf []byte, off, limit int64) (header, error) {
 	n := len(buf)
 	i := 0
 	next := func() (byte, bool) {
@@ -408,7 +421,7 @@ func parseHeader(buf []byte, off int64) (header, error) {
 			return h, ErrCorrupt
 		}
 	}
-	if h.size > MaxObjectBytes {
+	if h.size > limit || h.size > MaxObjectBytes && (h.delta != 0 || h.t != Blob) {
 		return h, ErrTooLarge
 	}
 	h.hlen = i
@@ -443,6 +456,58 @@ func (p *Pack) inflateWithin(off, size, limit int64) ([]byte, error) {
 	}
 	return out, nil
 }
+
+// Stream returns the type, the size and a reader of the object s, which the pack must store whole. It holds the
+// buffers of one inflate, not the object, so it reads a blob of up to MaxLargeObjectBytes. A delta is ErrDelta. The
+// reader fails with ErrCorrupt when the stream does not end at the size of the header with a valid checksum; it does
+// not check the name of the object.
+func (p *Pack) Stream(s SHA) (Type, int64, io.ReadCloser, error) {
+	off, ok := p.find(s)
+	if !ok {
+		return 0, 0, nil, ErrNotFound
+	}
+	var buf [64]byte
+	n, err := p.pack.ReadAt(buf[:], off)
+	if err != nil && (n == 0 || !errors.Is(err, io.EOF)) {
+		return 0, 0, nil, err
+	}
+	h, err := parseHeaderMax(buf[:n], off, MaxLargeObjectBytes)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	if h.delta != 0 {
+		return 0, 0, nil, ErrDelta
+	}
+	start := off + int64(h.hlen)
+	zr, err := zlib.NewReader(bufioReader(io.NewSectionReader(p.pack, start, p.pack.Size()-start), h.size))
+	if err != nil {
+		return 0, 0, nil, ErrCorrupt
+	}
+	return h.t, h.size, &streamReader{zr: zr, left: h.size}, nil
+}
+
+type streamReader struct {
+	zr   io.ReadCloser
+	left int64
+}
+
+func (r *streamReader) Read(b []byte) (int, error) {
+	if r.left == 0 {
+		var extra [1]byte
+		if n, err := r.zr.Read(extra[:]); n > 0 || !errors.Is(err, io.EOF) {
+			return 0, ErrCorrupt
+		}
+		return 0, io.EOF
+	}
+	n, err := r.zr.Read(b[:min(int64(len(b)), r.left)])
+	r.left -= int64(n)
+	if errors.Is(err, io.EOF) && r.left > 0 || err != nil && !errors.Is(err, io.EOF) {
+		return n, ErrCorrupt
+	}
+	return n, nil
+}
+
+func (r *streamReader) Close() error { return r.zr.Close() }
 
 // Size returns the object size and type without inflating the whole object.
 func (p *Pack) Size(s SHA) (int64, Type, error) {

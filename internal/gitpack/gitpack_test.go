@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"errors"
+	"io"
 	"math/rand/v2"
 	"testing"
 )
@@ -101,5 +103,34 @@ func TestAnEntryLongerThanItsBoundStillReads(t *testing.T) {
 	}
 	if _, got, err := p.Get(names[0]); err != nil || !bytes.Equal(got, data) {
 		t.Errorf("a stream of %d bytes for 200: %v", z.Len(), err)
+	}
+}
+
+// A blob over MaxObjectBytes must stream whole and stay out of every in-memory read, while a tree of that size and a
+// damaged stream fail.
+func TestStreamReadsALargeBlobOnly(t *testing.T) {
+	t.Parallel()
+	big := bytes.Repeat([]byte("large "), MaxObjectBytes/6+1)
+	pack, idx, names := Build([]Object{{Blob, big}})
+	p, _ := NewPack(idx, bytes.NewReader(pack))
+	typ, size, r, err := p.Stream(names[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(r); err != nil || typ != Blob || size != int64(len(big)) || !bytes.Equal(got, big) {
+		t.Errorf("stream: %v %v %d, equal %v", err, typ, size, bytes.Equal(got, big))
+	}
+	if _, _, err := p.Get(names[0]); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("get of a large blob: %v, want ErrTooLarge", err)
+	}
+	if _, err := parseHeaderMax([]byte{0xa0, 0x80, 0x80, 0x44}, 0, MaxLargeObjectBytes); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("header of a large tree: %v, want ErrTooLarge", err)
+	}
+	off, _ := p.Lookup(names[0])
+	pack[off+200] ^= 0xff
+	if _, _, r, err := p.Stream(names[0]); err == nil {
+		if _, err = io.ReadAll(r); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("damaged stream: %v, want ErrCorrupt", err)
+		}
 	}
 }
