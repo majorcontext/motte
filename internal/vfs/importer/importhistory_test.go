@@ -54,21 +54,30 @@ func historyOrigin(t *testing.T, commits []int) string {
 
 // TestImportHistoryBoundsEveryPack: a root commit of 5 incompressible 1 MiB blobs, and three commits whose range
 // packs above a 4 MiB threshold, each reach the store only as packs of at most historyPackBytes, hold every object,
-// and an oversize pack is never read into memory.
+// and an oversize pack is never read into memory. A depth import of a tree above the threshold is bounded the same
+// way, where one pack of the whole tree is refused by the store, and a small tree still imports.
 func TestImportHistoryBoundsEveryPack(t *testing.T) {
 	t.Parallel()
 	historyPackBytes, historyChunkBytes = 4<<20, 2<<20
 	t.Cleanup(func() { historyPackBytes, historyChunkBytes = 48<<20, 32<<20 })
+	origins := map[string]string{}
 	for _, tc := range []struct {
 		name    string
 		commits []int
 		objects int
+		depth   int
 	}{
-		{"one commit above the threshold", []int{5}, 5 + 2},
-		{"a range above the threshold", []int{2, 2, 2}, 6 + 3 + 3},
+		{"one commit above the threshold", []int{5}, 5 + 2, 0},
+		{"a range above the threshold", []int{2, 2, 2}, 6 + 3 + 3, 0},
+		{"a depth import of a tree above the threshold", []int{2, 2, 2}, 6 + 2, 1},
+		{"a depth import of a small tree", []int{1}, 1 + 2, 1},
 	} {
+		key := fmt.Sprint(tc.commits)
+		if origins[key] == "" {
+			origins[key] = historyOrigin(t, tc.commits)
+		}
+		origin := origins[key]
 		t.Run(tc.name, func(t *testing.T) {
-			origin := historyOrigin(t, tc.commits)
 			readFile = func(name string) ([]byte, error) {
 				if fi, err := os.Stat(name); err == nil && fi.Size() > historyPackBytes {
 					t.Errorf("read %s of %d bytes; want a pack over the threshold never loaded", name, fi.Size())
@@ -77,7 +86,13 @@ func TestImportHistoryBoundsEveryPack(t *testing.T) {
 			}
 			t.Cleanup(func() { readFile = os.ReadFile })
 			var sink packSink
-			if _, _, err := ImportHistory(t.Context(), &sink, "file://"+origin, "HEAD", t.Logf); err != nil {
+			var err error
+			if tc.depth > 0 {
+				_, err = Import(t.Context(), &sink, "file://"+origin, "HEAD", tc.depth)
+			} else {
+				_, _, err = ImportHistory(t.Context(), &sink, "file://"+origin, "HEAD", t.Logf)
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			total := 0

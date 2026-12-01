@@ -1,14 +1,10 @@
 package importer
 
 import (
-	"bytes"
 	"context"
-	"fmt"
+	"errors"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/vfs/store"
@@ -16,33 +12,26 @@ import (
 
 const importRef = "refs/motte/import"
 
-// Import fetches ref of the remote with the given history depth (zero is the whole history), packs the
-// objects in one pack and uploads it with an import grant. It returns the commit that ref named.
-func Import(ctx context.Context, st *store.HTTPStore, remote, ref string, depth int) (gitpack.SHA, error) {
+// Import fetches ref of the remote with the given history depth (zero is the whole history) and uploads its objects
+// with an import grant: as one pack when it is at most historyPackBytes and the store takes it, else as packs of at
+// most historyChunkBytes inflated. It returns the commit that ref named.
+func Import(ctx context.Context, st HistoryStore, remote, ref string, depth int) (gitpack.SHA, error) {
 	dir, err := os.MkdirTemp("", "motte-import-")
 	if err != nil {
 		return gitpack.SHA{}, err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	run := func(args ...string) (string, error) {
-		var out bytes.Buffer
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir, cmd.Stdout, cmd.Stderr = dir, &out, &out
-		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("vfs: git %s: %w: %s", args[0], err, strings.TrimSpace(out.String()))
-		}
-		return strings.TrimSpace(out.String()), nil
-	}
+	g := gitRepo{dir: dir}
 	fetch := []string{"fetch", "--no-tags", "--quiet"}
 	if depth > 0 {
 		fetch = append(fetch, "--depth="+strconv.Itoa(depth))
 	}
-	for _, args := range [][]string{{"init", "--bare", "--quiet"}, append(fetch, remote, "+"+ref+":"+importRef), {"repack", "-a", "-d", "-q"}} {
-		if _, err := run(args...); err != nil {
+	for _, args := range [][]string{{"init", "--bare", "--quiet"}, append(fetch, remote, "+"+ref+":"+importRef)} {
+		if _, err := g.run(ctx, nil, args...); err != nil {
 			return gitpack.SHA{}, err
 		}
 	}
-	head, err := run("rev-parse", importRef+"^{commit}")
+	head, err := g.run(ctx, nil, "rev-parse", importRef+"^{commit}")
 	if err != nil {
 		return gitpack.SHA{}, err
 	}
@@ -50,17 +39,21 @@ func Import(ctx context.Context, st *store.HTTPStore, remote, ref string, depth 
 	if err != nil {
 		return commit, err
 	}
-	packs, err := filepath.Glob(filepath.Join(dir, "objects", "pack", "pack-*.pack"))
-	if err != nil || len(packs) != 1 {
-		return commit, fmt.Errorf("vfs: repack left %d packs: %v", len(packs), err)
-	}
-	pack, err := os.ReadFile(packs[0])
+	objects, err := g.run(ctx, nil, "rev-list", "--objects", "--no-object-names", importRef)
 	if err != nil {
 		return commit, err
 	}
-	idx, err := os.ReadFile(strings.TrimSuffix(packs[0], ".pack") + ".idx")
+	pack, idx, size, err := g.packObjects(ctx, objects)
 	if err != nil {
 		return commit, err
 	}
-	return commit, st.ImportPack(ctx, idx, pack)
+	defer func() { _ = os.Remove(pack); _ = os.Remove(idx) }()
+	var stats HistoryStats
+	logf := func(string, ...any) {}
+	if size <= historyPackBytes {
+		if err = sendPack(ctx, st, pack, idx, &stats, logf, head[:12]); !errors.Is(err, store.ErrPackTooLarge) {
+			return commit, err
+		}
+	}
+	return commit, g.uploadChunks(ctx, st, objects, &stats, logf, head[:12])
 }
