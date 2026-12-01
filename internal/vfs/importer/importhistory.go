@@ -442,7 +442,9 @@ func (g gitRepo) putBlob(ctx context.Context, st HistoryStore, sha gitpack.SHA, 
 		return err
 	}
 	err = st.PutBlob(ctx, sha, size, body)
-	cancel()
+	if err != nil {
+		cancel()
+	}
 	if werr := cmd.Wait(); err == nil && werr != nil {
 		err = fmt.Errorf("vfs: git cat-file: %w: %s", werr, strings.TrimSpace(stderr.String()))
 	}
