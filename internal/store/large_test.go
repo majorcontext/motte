@@ -53,5 +53,12 @@ func TestALargeBlobStreamsInAndOutAndMaintenanceMergesOnlyItsIndex(t *testing.T)
 	if _, _, err := w.svc.Get(ctx, repo, gitpack.Hash(gitpack.Blob, big[0])); !errors.Is(err, store.ErrTooLarge) {
 		t.Errorf("get of a large blob: %v, want ErrTooLarge", err)
 	}
+	name := gitpack.Hash(gitpack.Blob, big[0])
+	root := gitpack.Object{Type: gitpack.Tree, Data: append([]byte("100644 big.bin\x00"), name[:]...)}
+	rootSHA, _ := w.svc.PutObjects(ctx, repo, []gitpack.Object{root})
+	trees, err := w.cold().TreeBulk(ctx, repo, rootSHA[0], 100, func(int64) error { return nil })
+	if err != nil || len(trees) != 1 || trees[0].Entries[0].Size != int64(len(big[0])) {
+		t.Errorf("tree bulk of a tree that names a large blob: %v, %+v, want its size", err, trees)
+	}
 	w.reachable(w.cold())
 }

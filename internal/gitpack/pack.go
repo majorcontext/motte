@@ -340,13 +340,17 @@ type header struct {
 	delta uint8 // 0 none, 6 ofs, 7 ref
 }
 
-func (p *Pack) readHeader(off int64) (header, error) {
+func (p *Pack) readHeader(off int64) (header, error) { return p.readHeaderMax(off, MaxObjectBytes) }
+
+// readHeaderMax is readHeader that accepts an entry of up to limit bytes, and never a delta or a non-blob over
+// MaxObjectBytes.
+func (p *Pack) readHeaderMax(off, limit int64) (header, error) {
 	var buf [64]byte
 	n, err := p.pack.ReadAt(buf[:], off)
 	if err != nil && (n == 0 || !errors.Is(err, io.EOF)) {
 		return header{}, err
 	}
-	return parseHeader(buf[:n], off)
+	return parseHeaderMax(buf[:n], off, limit)
 }
 
 // EntryBound is the most bytes that the pack entry at the start of data takes: its header, the base name of a ref
@@ -466,12 +470,7 @@ func (p *Pack) Stream(s SHA) (Type, int64, io.ReadCloser, error) {
 	if !ok {
 		return 0, 0, nil, ErrNotFound
 	}
-	var buf [64]byte
-	n, err := p.pack.ReadAt(buf[:], off)
-	if err != nil && (n == 0 || !errors.Is(err, io.EOF)) {
-		return 0, 0, nil, err
-	}
-	h, err := parseHeaderMax(buf[:n], off, MaxLargeObjectBytes)
+	h, err := p.readHeaderMax(off, MaxLargeObjectBytes)
 	if err != nil {
 		return 0, 0, nil, err
 	}
@@ -537,7 +536,7 @@ func (p *Pack) Footprint(s SHA) (int64, error) {
 
 // SizeAt returns the inflated size of the entry at off, whole or delta, without resolving a base.
 func (p *Pack) SizeAt(off int64) (int64, error) {
-	h, err := p.readHeader(off)
+	h, err := p.readHeaderMax(off, MaxLargeObjectBytes)
 	if err != nil {
 		return 0, err
 	}
@@ -569,7 +568,7 @@ func (p *Pack) sizeAt(off int64, depth int) (int64, Type, error) {
 	if depth > maxDeltaDepth {
 		return 0, 0, ErrCorrupt
 	}
-	h, err := p.readHeader(off)
+	h, err := p.readHeaderMax(off, MaxLargeObjectBytes)
 	if err != nil {
 		return 0, 0, err
 	}

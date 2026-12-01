@@ -117,7 +117,8 @@ func TestStreamReadsALargeBlobOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := io.ReadAll(r); err != nil || typ != Blob || size != int64(len(big)) || !bytes.Equal(got, big) {
+	n, _, serr := p.Size(names[0])
+	if got, err := io.ReadAll(r); err != nil || serr != nil || n != size || typ != Blob || size != int64(len(big)) || !bytes.Equal(got, big) {
 		t.Errorf("stream: %v %v %d, equal %v", err, typ, size, bytes.Equal(got, big))
 	}
 	if _, _, err := p.Get(names[0]); !errors.Is(err, ErrTooLarge) {

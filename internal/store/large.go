@@ -66,7 +66,7 @@ func (s *Service) PutBlob(ctx context.Context, repo Repo, sha gitpack.SHA, size 
 	sp := <-done
 	pk.Bytes = sp.bytes
 	idx := gitpack.BuildIdx([]gitpack.IdxEntry{{Name: sha, CRC: sp.crc, Off: 12}}, sp.sum)
-	zfile := midx.BuildSizes([]uint32{uint32(size)})
+	zfile := midx.BuildSizes([]uint32{midx.EncodeSize(size)})
 	zkey := sizeKey(zfile)
 	if zkey != "" {
 		if err := s.storeSizes(ctx, prefix, zkey, zfile, 1); err != nil {
