@@ -87,6 +87,8 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 		s.mu.Unlock()
 		s.wg.Done()
 	}()
+	state := &conn{}
+	defer state.close()
 	rd := bufio.NewReaderSize(c, 1<<20)
 	enc := json.NewEncoder(c)
 	max := s.MaxLine
@@ -106,7 +108,7 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 		case json.Unmarshal(line, &rq) != nil:
 			ans = invalid("ctl: the request is not a JSON object")
 		default:
-			ans = s.handle(ctx, rq)
+			ans = s.handle(ctx, state, rq)
 		}
 		if enc.Encode(ans) != nil {
 			return
@@ -151,10 +153,10 @@ type callStatser interface{ CallStats() *tel.CallStats }
 
 // handle serves one request, counts it by op, and returns the answer to encode. The store calls that the request
 // makes count under the recorder of the workspace too.
-func (s *Server) handle(ctx context.Context, rq request) any {
+func (s *Server) handle(ctx context.Context, c *conn, rq request) any {
 	cs, _ := s.Workspace.(callStatser)
 	if cs == nil || cs.CallStats() == nil {
-		return s.dispatch(ctx, rq)
+		return s.dispatch(ctx, c, rq)
 	}
 	calls := cs.CallStats()
 	kind := rq.Op
@@ -162,16 +164,16 @@ func (s *Server) handle(ctx context.Context, rq request) any {
 		kind = "unknown"
 	}
 	defer calls.Begin("ctl_" + kind)()
-	return s.dispatch(tel.WithCalls(ctx, calls), rq)
+	return s.dispatch(tel.WithCalls(ctx, calls), c, rq)
 }
 
 var knownOps = map[string]bool{
 	"token": true, "dirty": true, "changes": true, "stats": true, "getbatch": true, "get": true, "put": true,
 	"putbatch": true, "opheads": true, "refs": true, "swapref": true, "putop": true, "getop": true, "has": true,
-	"workspace": true,
+	"workspace": true, "readblob": true, "blobopen": true, "blobappend": true, "blobclose": true,
 }
 
-func (s *Server) dispatch(ctx context.Context, rq request) any {
+func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 	ctx = tel.WithTraceparent(ctx, rq.Traceparent)
 	switch rq.Op {
 	case "token":
@@ -198,6 +200,16 @@ func (s *Server) dispatch(ctx context.Context, rq request) any {
 		return s.getBlobs(ctx, rq.SHAs, rq.MaxSize)
 	case "get", "put", "putbatch":
 		return s.objects(ctx, rq)
+	case "readblob":
+		return s.readBlob(ctx, rq)
+	case "blobopen":
+		if _, ok := s.Store.(store.BlobPutter); ok {
+			return s.blobOpen(c, rq)
+		}
+	case "blobappend":
+		return s.blobAppend(c, rq)
+	case "blobclose":
+		return s.blobClose(ctx, c, rq)
 	case "opheads":
 		if st, ok := s.Store.(store.OpHeadsStore); ok {
 			return serveOpHeads(ctx, st, rq)

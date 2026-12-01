@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,5 +112,27 @@ func TestConflictKeepsALargeGeneration(t *testing.T) {
 	_, err := client.New(ts.URL, client.StaticGrant("g")).SwapRef(context.Background(), "x", 1, "c")
 	if ref, ok := client.CurrentRef(err); !ok || ref.Generation != gen {
 		t.Fatalf("CurrentRef = %v, %v; want generation %d", ref, ok, gen)
+	}
+}
+
+type closeSpy struct {
+	io.Reader
+	closed bool
+}
+
+func (c *closeSpy) Close() error { c.closed = true; return nil }
+
+// PutBlob streams the reader of its caller, which owns it: the HTTP client closes a body that has a Close method, and
+// a caller that keeps a lock on a file until it has used the reader would lose the lock to the close.
+func TestPutBlobLeavesTheReaderOpen(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer ts.Close()
+	body := &closeSpy{Reader: strings.NewReader("blob")}
+	if err := client.New(ts.URL, client.StaticGrant("g")).PutBlob(t.Context(), strings.Repeat("a", 40), 4, body); err != nil || body.closed {
+		t.Errorf("PutBlob = %v, reader closed %v, want the reader open", err, body.closed)
 	}
 }

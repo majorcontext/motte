@@ -60,6 +60,11 @@ type BlobStreamer interface {
 	OpenBlob(ctx context.Context, sha gitpack.SHA) (int64, io.ReadCloser, error)
 }
 
+// BlobPutter is an optional method of Store: it stores a blob over gitpack.MaxObjectBytes from a stream.
+type BlobPutter interface {
+	PutBlob(ctx context.Context, sha gitpack.SHA, size int64, r io.Reader) error
+}
+
 // HasStore reports which objects the store holds, without reading them.
 type HasStore interface {
 	Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error)

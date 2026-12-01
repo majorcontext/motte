@@ -1,0 +1,21 @@
+{
+  "group": "blobs",
+  "steps": [
+    {"name": "open an upload of 6 bytes", "request": {"op": "blobopen", "size": 6}, "answer": {"handle": "b1"}},
+    {"name": "append the first half", "request": {"op": "blobappend", "handle": "b1", "data": "YWJj"}, "answer": {}},
+    {"name": "append the second half", "request": {"op": "blobappend", "handle": "b1", "data": "ZGVm"}, "answer": {}},
+    {"name": "close it: the answer names the blob", "request": {"op": "blobclose", "handle": "b1"}, "answer": {"sha": "d96dc95707c20a371b14928ee42071f00e00b645"}},
+    {"name": "the handle is gone", "request": {"op": "blobappend", "handle": "b1", "data": "YQ=="}, "answer": {"err": "*", "code": "invalid_request"}},
+    {"name": "read a range of the stored blob", "request": {"op": "readblob", "sha": "d96dc95707c20a371b14928ee42071f00e00b645", "offset": 2, "length": 3}, "answer": {"size": 6, "data": "Y2Rl"}},
+    {"name": "a range that runs past the end is cut", "request": {"op": "readblob", "sha": "d96dc95707c20a371b14928ee42071f00e00b645", "offset": 4, "length": 100}, "answer": {"size": 6, "data": "ZWY="}},
+    {"name": "a range that starts past the end is empty", "request": {"op": "readblob", "sha": "d96dc95707c20a371b14928ee42071f00e00b645", "offset": 6, "length": 1}, "answer": {"size": 6, "data": ""}},
+    {"name": "the blob is in the store too", "request": {"op": "has", "shas": ["d96dc95707c20a371b14928ee42071f00e00b645"]}, "answer": {"present": [true]}},
+    {"name": "a read of an absent blob", "request": {"op": "readblob", "sha": "1111111111111111111111111111111111111111", "offset": 0, "length": 1}, "answer": {"err": "*", "code": "vcs_not_found"}},
+    {"name": "a length of zero", "request": {"op": "readblob", "sha": "d96dc95707c20a371b14928ee42071f00e00b645", "offset": 0, "length": 0}, "answer": {"err": "*", "code": "invalid_request"}},
+    {"name": "a second upload gets the next handle", "request": {"op": "blobopen", "size": 2}, "answer": {"handle": "b2"}},
+    {"name": "bytes past the size end the upload", "request": {"op": "blobappend", "handle": "b2", "data": "YWJj"}, "answer": {"err": "*", "code": "invalid_request"}},
+    {"name": "a third upload closed short", "request": {"op": "blobopen", "size": 4}, "answer": {"handle": "b3"}},
+    {"name": "close with too few bytes", "request": {"op": "blobclose", "handle": "b3"}, "answer": {"err": "*", "code": "invalid_request"}},
+    {"name": "a size over the limit", "request": {"op": "blobopen", "size": 268435457}, "answer": {"err": "*", "code": "invalid_request"}}
+  ]
+}

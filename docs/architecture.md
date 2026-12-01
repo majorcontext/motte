@@ -775,11 +775,17 @@ A success answer holds exactly the fields that the table names. A field is never
 | `putop` | `type` (`operations` or `views`), `sha`, `data` (base64) | `{}` |
 | `getop` | `type`, `sha` | `data` (base64) |
 | `getbatch` | `shas`, at most 4096, `max_size` (optional) | `datas` in request order; `large`: indices of blobs over `max_size`, whose `datas` entry is empty |
+| `readblob` | `sha`, `offset` (at least 0), `length` (1 to 8 MiB) | `size`, the size of the blob, and `data` (base64): up to `length` bytes from `offset`, none when `offset` is at or past the end |
+| `blobopen` | `size`, from 0 to 256 MiB | `handle` |
+| `blobappend` | `handle`, `data` (base64, at most 8 MiB before encoding) | `{}` |
+| `blobclose` | `handle` | `sha`, the name of the blob |
 | `workspace` | `sha` (the head operation), `commit`, `generation` | `{}` |
 | `changes` | none | `boot`, `token`, `base_tree`, `changes`: list of `{path, status, old_sha, old_mode, old_size, new_sha, new_mode, size}` |
 | `dirty` | none | `boot`, `token`, `base_tree`, `entries`: list of `{path, kind, exec, opaque}` |
 | `token` | none | `boot`, `token`, `base_tree` |
 | `stats` | none | cache counters `blob_hits`, `blob_misses`, `tree_calls` (numbers), and `calls`: for each kind of call since the workspace opened, `{count, total_us, max_us}` |
+
+`readblob`, `blobopen`, `blobappend` and `blobclose` carry a blob over 16 MiB, which `get`, `put`, `putbatch` and `getbatch` refuse, in chunks of at most 8 MiB, so that neither side holds the blob. `readblob` reads from the node cache, and fetches the blob into it first, by a stream, when the cache lacks it. An upload lives on its connection: `blobopen` spools to a temporary file of the node cache and gives the handle `b1`, then `b2` and so on for each upload of the connection, at most 8 open at a time; `blobappend` adds bytes and ends the upload, with `invalid_request`, when they pass its size; `blobclose` ends it with `invalid_request` unless the file has its whole size, names the blob by its hash, stores it in the store (a blob over 16 MiB by `PUT /v1/vcs/blobs/{sha}`, a smaller one as `put` does) and moves it into the node cache. Closing the connection ends the uploads that are open and removes their files. `blobopen` answers `unknown_op` when the store cannot take a blob over 16 MiB.
 
 `opheads` without `heads` reads the op heads: generation 0 and no heads before the first write. With `heads` it swaps them when the stored generation is `expect`. The objects in `changes` and `entries` omit a field that is zero or empty. `put` and `putbatch` name each object by the hash of its bytes. `swapref` with `expect` 0 creates the ref. A ref name is a valid ref name, and a commit is 40 lowercase hex digits.
 

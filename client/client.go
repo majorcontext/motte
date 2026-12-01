@@ -241,7 +241,8 @@ func (c *Client) ImportPack(ctx context.Context, packID string, index, pack []by
 // PutBlob stores the blob sha of size bytes, over 16 MiB and at most 256 MiB, which it streams from r. The budget of
 // the client does not apply: the context of the call bounds it.
 func (c *Client) PutBlob(ctx context.Context, sha string, size int64, r io.Reader) error {
-	resp, err := c.send(ctx, http.MethodPut, "/v1/vcs/blobs"+segs(sha), r, size, "application/octet-stream")
+	// The HTTP client closes a request body that has a Close method, and the reader is the caller's to close.
+	resp, err := c.send(ctx, http.MethodPut, "/v1/vcs/blobs"+segs(sha), struct{ io.Reader }{r}, size, "application/octet-stream")
 	if err != nil {
 		return err
 	}

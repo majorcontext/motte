@@ -278,7 +278,7 @@ func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA) (int, error
 	return n, nil
 }
 
-// CopyBlob streams the blob s of size bytes from st to w through the buffers of one copy and the hash that checks it,
+// CopyBlob streams the blob s of size bytes, or of the size that the store gives when size is negative, from st to w through the buffers of one copy and the hash that checks it,
 // and holds nothing of the blob in memory. It fails unless the stream has the size and the hash of the name, and w
 // has then received bytes that the caller must discard on an error.
 func CopyBlob(ctx context.Context, st Store, s gitpack.SHA, size int64, w io.Writer) error {
@@ -291,6 +291,9 @@ func CopyBlob(ctx context.Context, st Store, s gitpack.SHA, size int64, w io.Wri
 		return err
 	}
 	defer rc.Close()
+	if size < 0 {
+		size = got
+	}
 	name := sha1.New()
 	_, _ = fmt.Fprintf(name, "blob %d\x00", size)
 	n, err := io.Copy(io.MultiWriter(w, name), io.LimitReader(rc, size+1))
@@ -300,8 +303,51 @@ func CopyBlob(ctx context.Context, st Store, s gitpack.SHA, size int64, w io.Wri
 	return err
 }
 
+// File returns the file of the blob s in the node cache, fetching it first when the cache lacks it, by a stream when
+// the store has one. A caller that needs the bytes of a blob by name, and has no tree entry, uses it.
+func (c *Cache) File(ctx context.Context, s gitpack.SHA) (*os.File, error) {
+	for range 2 {
+		if f, err := os.Open(c.BlobPath(s)); err == nil {
+			return f, nil
+		}
+		var err error
+		if _, ok := c.Store.(BlobStreamer); ok {
+			_, err = c.fetchLarge(ctx, s, -1)
+		} else {
+			_, err = c.fetchBlobs(ctx, []gitpack.SHA{s})
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("store: the blob %s is not in the cache after a fetch", s)
+}
+
+// Spool creates the locked temporary file of an upload that the caller then streams into and hands to Adopt.
+func (c *Cache) Spool() (*os.File, error) {
+	dir := filepath.Join(c.Dir, "spool")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	return createLockedTemp(dir)
+}
+
+// Adopt moves the spool file tmp, which holds the blob s, to its place in the node cache.
+func (c *Cache) Adopt(tmp *os.File, s gitpack.SHA, size int64) error {
+	p := c.BlobPath(s)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), p); err != nil {
+		return err
+	}
+	tier2Written.Add(size)
+	return nil
+}
+
 // fetchLarge streams a blob over gitpack.MaxObjectBytes into the node cache. The cache file is the blob only after
-// the whole stream has the size of its tree entry and the hash of its name.
+// the whole stream has the size of its tree entry, or the size that the store gives when size is negative, and the
+// hash of its name.
 func (c *Cache) fetchLarge(ctx context.Context, s gitpack.SHA, size int64) (int, error) {
 	p := c.BlobPath(s)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -313,7 +359,9 @@ func (c *Cache) fetchLarge(ctx context.Context, s gitpack.SHA, size int64) (int,
 	}
 	defer tmp.Close()
 	if err = CopyBlob(ctx, c.Store, s, size, tmp); err == nil {
-		err = os.Rename(tmp.Name(), p)
+		if size, err = tmp.Seek(0, io.SeekCurrent); err == nil {
+			err = os.Rename(tmp.Name(), p)
+		}
 	}
 	if err != nil {
 		_ = os.Remove(tmp.Name())

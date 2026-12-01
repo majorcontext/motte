@@ -31,8 +31,8 @@ count testserver servers 9
 count cmd/motte-loadtest servers 1
 count internal/meta/postgres schemas 47
 count internal/meta/postgres processes 1
-count internal/vfs/ctl servers 20
-count internal/vfs/ctl schemas 20
+count internal/vfs/ctl servers 22
+count internal/vfs/ctl schemas 22
 count internal/vfs/ctl processes 1
 count internal/vfs/store servers 2
 count internal/vfs/store schemas 2

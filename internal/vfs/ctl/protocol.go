@@ -42,6 +42,11 @@ type request struct {
 	Objects []api.Object `json:"objects"`
 	SHAs    []string     `json:"shas"`
 	MaxSize int64        `json:"max_size"`
+
+	Offset int64  `json:"offset"`
+	Length int64  `json:"length"`
+	Size   int64  `json:"size"`
+	Handle string `json:"handle"`
 }
 
 // failure is the answer to a request that did not succeed. Ref is the stored ref of a lost ref swap.
