@@ -41,7 +41,8 @@ use jj_lib::repo_path::{RepoPath, RepoPathBuf, RepoPathComponentBuf};
 use jj_lib::settings::UserSettings;
 use smallvec::SmallVec;
 
-use crate::ctl::{CtlClient, HASH_KIND, ObjectStore, SOCK_FILE, StoreError, socket_path};
+use crate::blob_stream::BlobReader;
+use crate::ctl::{Code, CtlClient, HASH_KIND, ObjectStore, SOCK_FILE, StoreError, socket_path};
 
 pub const BACKEND_NAME: &str = "motte-objects";
 const CHANGE_ID_LENGTH: usize = 16;
@@ -61,6 +62,12 @@ fn to_read_err(
         hash,
         source: err.into(),
     }
+}
+
+/// Whether a read failed because the daemon refuses the object as over 16 MiB, which a blob streams past.
+fn is_too_large(err: &BackendError) -> bool {
+    matches!(err, BackendError::ReadObject { source, .. }
+        if source.downcast_ref::<StoreError>().is_some_and(|e| e.is(&Code::ObjectTooLarge)))
 }
 
 fn map_store_err(err: StoreError, object_type: &str, hash: String) -> BackendError {
@@ -723,8 +730,13 @@ impl Backend for NativeBackend {
         _path: &RepoPath,
         id: &FileId,
     ) -> BackendResult<Pin<Box<dyn AsyncRead + Send>>> {
-        let data = self.get_object(id, Kind::Blob)?;
-        Ok(Box::pin(Cursor::new(data)))
+        match self.get_object(id, Kind::Blob) {
+            Ok(data) => Ok(Box::pin(Cursor::new(data))),
+            Err(e) if is_too_large(&e) => {
+                Ok(Box::pin(BlobReader::new(self.store.clone(), self.oid(id)?)))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn write_file(

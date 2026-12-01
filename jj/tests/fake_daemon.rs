@@ -1062,3 +1062,41 @@ fn failed_shallow_publish_keeps_the_file_and_the_memory_set() {
     assert!(result.is_err());
     assert_eq!(std::fs::read(dir.path().join("shallow")).unwrap(), before);
 }
+
+/// A blob over 16 MiB, which `get` refuses, must read through `readblob` in chunks and come back byte for
+/// byte, and a daemon that sends other bytes under its name must fail the read at the end.
+#[test]
+fn read_file_streams_a_blob_over_the_get_limit_and_checks_its_hash() {
+    use futures::AsyncReadExt as _;
+    use jj_lib::backend::Backend as _;
+    use jj_lib::repo_path::RepoPath;
+    let d = FakeDaemon::start(true);
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(CtlClient::new(d.path()));
+    let backend = NativeBackend::new(store, dir.path(), true).unwrap();
+    let big = vec![b'x'; (motte_jj::ctl::MAX_OBJECT_BYTES + 1) as usize];
+    let id = hash_object(Kind::Blob, &big);
+    let id_file = jj_lib::backend::FileId::new(id.as_bytes().to_vec());
+    let read = |backend: &NativeBackend| {
+        let mut out = vec![];
+        let mut r = pollster::block_on(backend.read_file(RepoPath::root(), &id_file)).unwrap();
+        pollster::block_on(r.read_to_end(&mut out)).map(|_| out)
+    };
+    let mut other = big.clone();
+    other[7] = b'y';
+    d.state
+        .lock()
+        .unwrap()
+        .objects
+        .insert(id.to_string(), ("blob".into(), other));
+    assert!(
+        read(&backend).is_err(),
+        "bytes of another blob were accepted"
+    );
+    d.state
+        .lock()
+        .unwrap()
+        .objects
+        .insert(id.to_string(), ("blob".into(), big.clone()));
+    assert_eq!(read(&backend).unwrap(), big);
+}

@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod blob_stream;
 pub mod changes;
 pub mod ctl;
 pub mod head_index;

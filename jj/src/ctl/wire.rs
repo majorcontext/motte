@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 /// The largest object the store takes, and the largest answer of `getbatch`.
 pub const MAX_OBJECT_BYTES: u64 = 16 << 20;
 
+/// The largest blob that the store holds, which only the blob ops carry over 16 MiB.
+pub const MAX_LARGE_OBJECT_BYTES: u64 = 256 << 20;
+
+/// The most bytes of one `readblob` answer or `blobappend` request, before base64.
+pub const MAX_BLOB_CHUNK: u64 = 8 << 20;
+
 /// The code of an error answer. A shim branches on it, never on the `err` text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Code {
@@ -138,6 +144,21 @@ pub enum Request {
         commit: String,
         generation: i64,
     },
+    ReadBlob {
+        sha: String,
+        offset: u64,
+        length: u64,
+    },
+    BlobOpen {
+        size: u64,
+    },
+    BlobAppend {
+        handle: String,
+        data: String,
+    },
+    BlobClose {
+        handle: String,
+    },
     Changes,
     Dirty,
     Token,
@@ -150,7 +171,11 @@ impl Request {
     pub fn is_idempotent(&self) -> bool {
         !matches!(
             self,
-            Self::SwapRef { .. } | Self::OpHeads { heads: Some(_), .. }
+            Self::SwapRef { .. }
+                | Self::OpHeads { heads: Some(_), .. }
+                | Self::BlobOpen { .. }
+                | Self::BlobAppend { .. }
+                | Self::BlobClose { .. }
         )
     }
 }
@@ -195,6 +220,13 @@ pub(super) struct Present {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Data {
+    #[serde(default)]
+    pub data: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct BlobChunk {
+    pub size: u64,
     #[serde(default)]
     pub data: String,
 }

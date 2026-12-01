@@ -21,7 +21,7 @@ fn fixtures() -> Vec<(String, Vec<Value>)> {
         let steps = doc["steps"].as_array().unwrap().clone();
         out.push((doc["group"].as_str().unwrap().to_owned(), steps));
     }
-    assert!(out.len() >= 16, "the fixtures are missing");
+    assert!(out.len() >= 17, "the fixtures are missing");
     out
 }
 

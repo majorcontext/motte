@@ -3,6 +3,8 @@
 //! does.
 #![allow(dead_code)]
 
+mod blobs;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -10,6 +12,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+
+use blobs::{Uploads, blob_op};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -235,7 +239,7 @@ fn store(st: &mut State, kind: &Value, data: &Value) -> Result<String, Failure> 
     Ok(sha)
 }
 
-fn answer(st: &mut State, rq: &Value) -> Answer {
+fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
     let op = rq["op"].as_str().unwrap_or("");
     if let Some(code) = st.failing.get(op) {
         let code: &'static str = Box::leak(code.clone().into_boxed_str());
@@ -248,6 +252,9 @@ fn answer(st: &mut State, rq: &Value) -> Answer {
                 .objects
                 .get(sha.ok_or_else(|| invalid("bad sha"))?)
                 .ok_or_else(not_found)?;
+            if d.len() as u64 > MAX_OBJECT_BYTES {
+                return Err(("vcs_object_too_large", "object too large".to_owned()));
+            }
             Ok(json!({"type": k, "data": B64.encode(d)}))
         }
         "put" => Ok(json!({"sha": store(st, &rq["type"], &rq["data"])?})),
@@ -260,6 +267,7 @@ fn answer(st: &mut State, rq: &Value) -> Answer {
             Ok(json!({"present": present}))
         }
         "getbatch" => getbatch(st, rq),
+        "readblob" | "blobopen" | "blobappend" | "blobclose" => blob_op(st, rq, up),
         "opheads" => opheads(st, rq),
         "refs" | "swapref" => refs(st, rq),
         "putop" | "getop" => op_object(st, rq),
@@ -411,6 +419,7 @@ fn refs(st: &mut State, rq: &Value) -> Answer {
 
 fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
     let mut w = conn.try_clone().unwrap();
+    let mut uploads = Uploads::default();
     for line in BufReader::new(conn).lines() {
         let Ok(line) = line else { return };
         let mut st = state.lock().unwrap();
@@ -422,7 +431,7 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
             st.drop_request_of = None;
             return;
         }
-        let rs = reply(&mut st, &line);
+        let rs = reply(&mut st, &line, &mut uploads);
         let read = serde_json::from_str::<Value>(&line)
             .ok()
             .and_then(|v| v["op"].as_str().map(str::to_owned))
@@ -482,7 +491,7 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
     }
 }
 
-fn reply(st: &mut State, line: &str) -> Value {
+fn reply(st: &mut State, line: &str, up: &mut Uploads) -> Value {
     if line.len() > st.max_line {
         return fail(st, "line_too_long", "the request line is too long");
     }
@@ -501,7 +510,7 @@ fn reply(st: &mut State, line: &str) -> Value {
     let result = if st.unsupported.contains(&op) {
         Err(("unknown_op", "unknown op".to_owned()))
     } else {
-        answer(st, &rq)
+        answer(st, &rq, up)
     };
     match result {
         Ok(mut v) => {

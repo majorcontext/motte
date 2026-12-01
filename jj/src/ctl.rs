@@ -18,7 +18,10 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-pub use wire::{Code, MAX_OBJECT_BYTES, OpHeadsReply, Request, WireObject};
+pub use wire::{
+    Code, MAX_BLOB_CHUNK, MAX_LARGE_OBJECT_BYTES, MAX_OBJECT_BYTES, OpHeadsReply, Request,
+    WireObject,
+};
 
 pub const HASH_KIND: gix::hash::Kind = gix::hash::Kind::Sha1;
 
@@ -105,6 +108,19 @@ pub trait ObjectStore: Send + Sync + Debug {
     /// Stores the objects that `put_deferred` took.
     fn flush_deferred(&self) -> StoreResult<()> {
         Ok(())
+    }
+    /// Reads up to `len` bytes of the blob from `offset`, and the size of the blob. A blob over
+    /// 16 MiB reads only this way. A store without the op fails with `unknown_op`.
+    fn read_blob(
+        &self,
+        _id: &gix::ObjectId,
+        _offset: u64,
+        _len: u64,
+    ) -> StoreResult<(u64, Vec<u8>)> {
+        Err(StoreError::Daemon {
+            code: Code::UnknownOp,
+            message: "the store has no readblob".into(),
+        })
     }
     /// Stores several objects; a daemon that supports it takes them in one round trip.
     fn put_many(&self, objects: &[(Kind, &[u8])]) -> StoreResult<Vec<gix::ObjectId>> {
@@ -706,6 +722,18 @@ fn not_overlay(e: StoreError) -> StoreError {
 }
 
 impl ObjectStore for CtlClient {
+    fn read_blob(&self, id: &gix::ObjectId, offset: u64, len: u64) -> StoreResult<(u64, Vec<u8>)> {
+        let req = Request::ReadBlob {
+            sha: id.to_string(),
+            offset,
+            length: len,
+        };
+        let reply: wire::BlobChunk = self.call_as(&req)?;
+        let data = decode(&reply.data)?;
+        crate::trace::count(1, data.len() as u64);
+        Ok((reply.size, data))
+    }
+
     fn put_deferred(&self, kind: Kind, data: &[u8]) -> StoreResult<gix::ObjectId> {
         let id = hash_object(kind, data);
         if data.len() as u64 > MAX_OBJECT_BYTES {
