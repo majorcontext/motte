@@ -78,6 +78,8 @@ type Server struct {
 	registry *prometheus.Registry
 	mux      *http.ServeMux
 	readers  chan struct{}
+	// largePuts holds a value for each large blob whose body is being read.
+	largePuts chan struct{}
 	// largeFetches holds a value for each fetch that passed fetchLarge.
 	largeFetches chan struct{}
 	// warmers holds a value for each land that is warming its objects.
@@ -99,7 +101,7 @@ func New(cfg Config) *Server {
 		}
 	})
 	limits := cfg.Limits.withDefaults()
-	s := &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock)}
+	s := &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock)}
 	s.cold.Store(cfg.Warm)
 	if s.now == nil {
 		s.now = time.Now

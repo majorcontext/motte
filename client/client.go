@@ -77,45 +77,62 @@ func (c *Client) doWithin(ctx context.Context, budget time.Duration, method, pat
 		ctx, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()
 	}
-	token, err := c.grant(ctx)
-	if err != nil {
-		return fmt.Errorf("motte: grant: %w", err)
-	}
 	var body io.Reader
+	size, kind := int64(0), ""
 	if in != nil {
 		raw, err := json.Marshal(in)
 		if err != nil {
 			return err
 		}
-		body = bytes.NewReader(raw)
+		body, size, kind = bytes.NewReader(raw), int64(len(raw)), "application/json"
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	if in != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
-	resp, err := c.http.Do(req)
+	resp, err := c.send(ctx, method, path, body, size, kind)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	switch {
-	case resp.StatusCode >= 300 && resp.StatusCode < 400:
-		return &Error{Status: resp.StatusCode, cause: ErrRedirect}
-	case resp.StatusCode >= 400:
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, errorBodyMax))
-		if err != nil {
-			return err
-		}
-		return decodeError(resp.StatusCode, raw)
-	case out == nil || resp.StatusCode == http.StatusNoContent:
+	if out == nil || resp.StatusCode == http.StatusNoContent {
 		return nil
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// send makes one request with a body of size bytes and returns the response of a status below 300. Any other status
+// is the error, and the response is closed.
+func (c *Client) send(ctx context.Context, method, path string, body io.Reader, size int64, contentType string) (*http.Response, error) {
+	token, err := c.grant(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("motte: grant: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.ContentLength = size
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		_ = resp.Body.Close()
+		return nil, &Error{Status: resp.StatusCode, cause: ErrRedirect}
+	case resp.StatusCode >= 400:
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, errorBodyMax))
+		if err != nil {
+			return nil, err
+		}
+		return nil, decodeError(resp.StatusCode, raw)
+	}
+	return resp, nil
 }
 
 func decodeError(status int, raw []byte) error {
@@ -219,6 +236,26 @@ func (c *Client) PutObjects(ctx context.Context, objs []Object) ([]string, error
 // ImportPack stores a pack and its v2 index. packID is the lowercase hex SHA-256 of pack.
 func (c *Client) ImportPack(ctx context.Context, packID string, index, pack []byte) error {
 	return c.do(ctx, http.MethodPut, "/v1/vcs/packs"+segs(packID), api.ImportPackRequest{Index: b64(index), Pack: b64(pack)}, nil)
+}
+
+// PutBlob stores the blob sha of size bytes, over 16 MiB and at most 256 MiB, which it streams from r. The budget of
+// the client does not apply: the context of the call bounds it.
+func (c *Client) PutBlob(ctx context.Context, sha string, size int64, r io.Reader) error {
+	resp, err := c.send(ctx, http.MethodPut, "/v1/vcs/blobs"+segs(sha), r, size, "application/octet-stream")
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+// OpenBlob returns the size and a reader of the blob sha, of any size. The caller closes the reader. The budget of the
+// client does not apply: the context of the call bounds the whole read.
+func (c *Client) OpenBlob(ctx context.Context, sha string) (int64, io.ReadCloser, error) {
+	resp, err := c.send(ctx, http.MethodGet, "/v1/vcs/blobs"+segs(sha), nil, 0, "")
+	if err != nil {
+		return 0, nil, err
+	}
+	return resp.ContentLength, resp.Body, nil
 }
 
 // PutOp stores one op-log object of the workspace. kind is the op kind of the store.

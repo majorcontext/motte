@@ -716,10 +716,12 @@ func (v *view) getSized(ctx context.Context, sha gitpack.SHA, before func(size i
 	}
 	if before != nil {
 		n, err := p.Footprint(sha)
-		if errors.Is(err, gitpack.ErrNotFound) {
+		switch {
+		case errors.Is(err, gitpack.ErrNotFound):
 			return 0, nil, v.missing()
-		}
-		if err != nil {
+		case errors.Is(err, gitpack.ErrTooLarge):
+			return 0, nil, ErrTooLarge
+		case err != nil:
 			return 0, nil, err
 		}
 		if err := before(n); err != nil {

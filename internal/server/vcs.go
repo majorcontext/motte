@@ -46,6 +46,8 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 	s.handle(mux, "PUT /v1/vcs/refs/{name...}", s.swapRef, refWriter...)
 	s.handle(mux, "DELETE /v1/vcs/refs/{name...}", s.deleteRef, refWriter...)
 	s.handle(mux, "PUT /v1/vcs/packs/{pack_id}", s.importPack, grant.ScopeImport)
+	s.handle(mux, "PUT /v1/vcs/blobs/{sha}", s.putBlob, grant.ScopeNode, grant.ScopeImport)
+	s.handle(mux, "GET /v1/vcs/blobs/{sha}", s.getBlob, reader...)
 }
 
 func b64(data []byte) string { return base64.StdEncoding.EncodeToString(data) }
