@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -52,6 +53,38 @@ func (goodBlobs) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error) 
 		out[i] = []byte("the blob")
 	}
 	return out, nil
+}
+
+type streamBlobs struct {
+	store.Store
+	body []byte
+}
+
+func (b streamBlobs) OpenBlob(context.Context, gitpack.SHA) (int64, io.ReadCloser, error) {
+	return int64(len(b.body)), io.NopCloser(bytes.NewReader(b.body)), nil
+}
+
+// TestCacheStreamsABlobOverTheMemoryLimitToItsFile: Blobs refuses a blob over 16 MiB, so the cache reads it as a
+// stream, and, as for any blob, a body that does not hash to the name leaves nothing in the cache.
+func TestCacheStreamsABlobOverTheMemoryLimitToItsFile(t *testing.T) {
+	t.Parallel()
+	big := bytes.Repeat([]byte("large "), gitpack.MaxObjectBytes/6+1)
+	e := store.Entry{SHA: gitpack.Hash(gitpack.Blob, big), Size: int64(len(big))}
+	c := store.NewCache(streamBlobs{body: append([]byte("x"), big[1:]...)}, t.TempDir())
+	if p, err := c.Blob(t.Context(), e, nil); err == nil || c.HasBlob(e.SHA) {
+		t.Fatalf("Blob of other bytes = %s, %v, want an error and an empty cache", p, err)
+	}
+	c = store.NewCache(streamBlobs{body: big}, t.TempDir())
+	p, err := c.Blob(t.Context(), e, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(p); !bytes.Equal(got, big) {
+		t.Errorf("the cache file has %d bytes, want the blob of %d", len(got), len(big))
+	}
+	if _, err := c.ReadBlob(t.Context(), e); err == nil {
+		t.Error("a blob over 16 MiB that the cache holds was read into memory")
+	}
 }
 
 func TestCacheRefetchesABlobFileOfTheWrongSize(t *testing.T) {

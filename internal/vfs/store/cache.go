@@ -1,8 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha1"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -196,7 +199,13 @@ func (c *Cache) Blob(ctx context.Context, e Entry, next func(yield func(Entry) b
 		c.mu.Unlock()
 
 		c.BlobMisses.Add(int64(len(batch)))
-		n, err := c.fetchTraced(ctx, batch, bytes)
+		var n int
+		var err error
+		if e.Size > gitpack.MaxObjectBytes {
+			n, err = c.fetchLarge(ctx, s, e.Size)
+		} else {
+			n, err = c.fetchTraced(ctx, batch, bytes)
+		}
 		got := map[gitpack.SHA]bool{}
 		for _, h := range batch[:n] {
 			got[h] = true
@@ -269,6 +278,51 @@ func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA) (int, error
 	return n, nil
 }
 
+// CopyBlob streams the blob s of size bytes from st to w through the buffers of one copy and the hash that checks it,
+// and holds nothing of the blob in memory. It fails unless the stream has the size and the hash of the name, and w
+// has then received bytes that the caller must discard on an error.
+func CopyBlob(ctx context.Context, st Store, s gitpack.SHA, size int64, w io.Writer) error {
+	bs, ok := st.(BlobStreamer)
+	if !ok {
+		return fmt.Errorf("store: the blob %s has %d bytes, and the store cannot stream it", s, size)
+	}
+	got, rc, err := bs.OpenBlob(ctx, s)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	name := sha1.New()
+	_, _ = fmt.Fprintf(name, "blob %d\x00", size)
+	n, err := io.Copy(io.MultiWriter(w, name), io.LimitReader(rc, size+1))
+	if err == nil && (n != size || got != size || !bytes.Equal(name.Sum(nil), s[:])) {
+		err = fmt.Errorf("store: the blob answered for %s has %d bytes of %d and does not hash to its name", s, n, size)
+	}
+	return err
+}
+
+// fetchLarge streams a blob over gitpack.MaxObjectBytes into the node cache. The cache file is the blob only after
+// the whole stream has the size of its tree entry and the hash of its name.
+func (c *Cache) fetchLarge(ctx context.Context, s gitpack.SHA, size int64) (int, error) {
+	p := c.BlobPath(s)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return 0, err
+	}
+	tmp, err := createLockedTemp(filepath.Dir(p))
+	if err != nil {
+		return 0, err
+	}
+	defer tmp.Close()
+	if err = CopyBlob(ctx, c.Store, s, size, tmp); err == nil {
+		err = os.Rename(tmp.Name(), p)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+		return 0, err
+	}
+	tier2Written.Add(size)
+	return 1, nil
+}
+
 func (c *Cache) writeBlob(s gitpack.SHA, b []byte) error {
 	if got := gitpack.Hash(gitpack.Blob, b); got != s {
 		return fmt.Errorf("store: the blob answered for %s hashes to %s", s, got)
@@ -320,8 +374,13 @@ func createLockedTemp(dir string) (*os.File, error) {
 	}
 }
 
-// ReadBlob returns blob bytes from the node cache.
+// ReadBlob returns blob bytes from the node cache. It is the one reader that holds a blob in memory whole, so it refuses
+// an entry over gitpack.MaxObjectBytes before it asks the cache, which another workspace may have filled with such a
+// blob by its name.
 func (c *Cache) ReadBlob(ctx context.Context, e Entry) ([]byte, error) {
+	if e.Size > gitpack.MaxObjectBytes {
+		return nil, fmt.Errorf("store: the blob %s has %d bytes, over the %d that a read holds in memory", e.SHA, e.Size, gitpack.MaxObjectBytes)
+	}
 	p, err := c.Blob(ctx, e, nil)
 	if err != nil {
 		return nil, err

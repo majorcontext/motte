@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"io"
 	"sort"
 	"strconv"
 	"time"
@@ -51,6 +52,12 @@ type Store interface {
 	Blobs(ctx context.Context, shas []gitpack.SHA) ([][]byte, error)
 	PutObjects(ctx context.Context, objs []gitpack.Object) error
 	Object(ctx context.Context, sha gitpack.SHA) (gitpack.Type, []byte, error)
+}
+
+// BlobStreamer is an optional method of Store: it reads a blob of any size as a stream, which the cache needs for a
+// blob over gitpack.MaxObjectBytes, as Blobs refuses one.
+type BlobStreamer interface {
+	OpenBlob(ctx context.Context, sha gitpack.SHA) (int64, io.ReadCloser, error)
 }
 
 // HasStore reports which objects the store holds, without reading them.

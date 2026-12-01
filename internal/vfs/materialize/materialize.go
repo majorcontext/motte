@@ -120,6 +120,13 @@ func writeFiles(ctx context.Context, st store.Store, files []matFile, dest strin
 			size += files[n].e.Size
 			n++
 		}
+		if f := files[0]; f.e.Size > gitpack.MaxObjectBytes && !f.e.IsSymlink() {
+			if err := writeLarge(ctx, st, f, filepath.Join(dest, f.path), when, uid, gid); err != nil {
+				return fmt.Errorf("vfs: write %s: %w", f.path, err)
+			}
+			files = files[1:]
+			continue
+		}
 		shas := make([]gitpack.SHA, n)
 		for i, f := range files[:n] {
 			shas[i] = f.e.SHA
@@ -136,6 +143,34 @@ func writeFiles(ctx context.Context, st store.Store, files []matFile, dest strin
 		files = files[n:]
 	}
 	return nil
+}
+
+// writeLarge streams a file over gitpack.MaxObjectBytes from the store to its place, and leaves no part of it when
+// the stream fails.
+func writeLarge(ctx context.Context, st store.Store, f matFile, full string, when time.Time, uid, gid int) error {
+	mode := os.FileMode(0o644)
+	if f.e.IsExec() {
+		mode = 0o755
+	}
+	out, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	err = store.CopyBlob(ctx, st, f.e.SHA, f.e.Size, out)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(full)
+		return err
+	}
+	if err := os.Chmod(full, mode); err != nil {
+		return err
+	}
+	if err := os.Lchown(full, uid, gid); err != nil {
+		return err
+	}
+	return os.Chtimes(full, when, when)
 }
 
 func writeEntry(full string, e store.Entry, data []byte, when time.Time, uid, gid int) error {
