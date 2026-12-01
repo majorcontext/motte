@@ -13,8 +13,9 @@ import (
 const importRef = "refs/motte/import"
 
 // Import fetches ref of the remote with the given history depth (zero is the whole history) and uploads its objects
-// with an import grant: as one pack when it is at most historyPackBytes and the store takes it, else as packs of at
-// most historyChunkBytes inflated. It returns the commit that ref named.
+// with an import grant: each blob over 16 MiB alone, by putLarge, and the rest as one pack when it is at most
+// historyPackBytes and the store takes it, else as packs of at most historyChunkBytes inflated. It returns the commit
+// that ref named.
 func Import(ctx context.Context, st HistoryStore, remote, ref string, depth int) (gitpack.SHA, error) {
 	dir, err := os.MkdirTemp("", "motte-import-")
 	if err != nil {
@@ -39,7 +40,13 @@ func Import(ctx context.Context, st HistoryStore, remote, ref string, depth int)
 	if err != nil {
 		return commit, err
 	}
-	objects, err := g.run(ctx, nil, "rev-list", "--objects", "--no-object-names", importRef)
+	out, err := g.run(ctx, nil, "rev-list", "--objects", "--no-object-names", omitBlobs, "--filter-print-omitted", importRef)
+	if err != nil {
+		return commit, err
+	}
+	var stats HistoryStats
+	logf := func(string, ...any) {}
+	objects, err := g.putLarge(ctx, st, out, logf)
 	if err != nil {
 		return commit, err
 	}
@@ -48,8 +55,6 @@ func Import(ctx context.Context, st HistoryStore, remote, ref string, depth int)
 		return commit, err
 	}
 	defer func() { _ = os.Remove(pack); _ = os.Remove(idx) }()
-	var stats HistoryStats
-	logf := func(string, ...any) {}
 	if size <= historyPackBytes {
 		if err = sendPack(ctx, st, pack, idx, &stats, logf, head[:12]); !errors.Is(err, store.ErrPackTooLarge) {
 			return commit, err

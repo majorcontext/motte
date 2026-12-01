@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,16 @@ import (
 
 type packSink struct {
 	sizes, objects []int
+	large          int
+}
+
+func (s *packSink) PutBlob(_ context.Context, sha gitpack.SHA, size int64, r io.Reader) error {
+	data, err := io.ReadAll(r)
+	if err != nil || int64(len(data)) != size || gitpack.Hash(gitpack.Blob, data) != sha {
+		return fmt.Errorf("blob %s: %v, %d bytes of %d", sha, err, len(data), size)
+	}
+	s.large++
+	return nil
 }
 
 func (s *packSink) Has(_ context.Context, shas []gitpack.SHA) ([]bool, error) {
@@ -28,7 +39,9 @@ func (s *packSink) ImportPack(_ context.Context, idx, pack []byte) error {
 	return nil
 }
 
-func historyOrigin(t *testing.T, commits []int) string {
+// historyOrigin makes a repository of commits with incompressible blobs of 1 MiB, and with a blob just over the pack
+// limit of an object in the last commit when large is set.
+func historyOrigin(t *testing.T, commits []int, large bool) string {
 	dir := t.TempDir()
 	git := func(args ...string) {
 		cmd := testcount.Command(t, "git", append([]string{"-c", "user.name=t", "-c", "user.email=t@t"}, args...)...)
@@ -39,8 +52,8 @@ func historyOrigin(t *testing.T, commits []int) string {
 	}
 	git("init", "-q")
 	for i, blobs := range commits {
-		for j := range blobs {
-			b := make([]byte, 1<<20)
+		for j := range blobs + boolInt(large && i == len(commits)-1) {
+			b := make([]byte, 1<<20+boolInt(j == blobs)*gitpack.MaxObjectBytes)
 			_, _ = rand.Read(b)
 			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%d_%d", i, j)), b, 0o644); err != nil {
 				t.Fatal(err)
@@ -52,10 +65,18 @@ func historyOrigin(t *testing.T, commits []int) string {
 	return dir
 }
 
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 // TestImportHistoryBoundsEveryPack: a root commit of 5 incompressible 1 MiB blobs, and three commits whose range
 // packs above a 4 MiB threshold, each reach the store only as packs of at most historyPackBytes, hold every object,
 // and an oversize pack is never read into memory. A depth import of a tree above the threshold is bounded the same
-// way, where one pack of the whole tree is refused by the store, and a small tree still imports.
+// way, where one pack of the whole tree is refused by the store, and a small tree still imports. A blob over 16 MiB
+// reaches the store alone, by PutBlob, from a depth import and from a history import, and never in a pack.
 func TestImportHistoryBoundsEveryPack(t *testing.T) {
 	t.Parallel()
 	historyPackBytes, historyChunkBytes = 4<<20, 2<<20
@@ -66,15 +87,18 @@ func TestImportHistoryBoundsEveryPack(t *testing.T) {
 		commits []int
 		objects int
 		depth   int
+		large   bool
 	}{
-		{"one commit above the threshold", []int{5}, 5 + 2, 0},
-		{"a range above the threshold", []int{2, 2, 2}, 6 + 3 + 3, 0},
-		{"a depth import of a tree above the threshold", []int{2, 2, 2}, 6 + 2, 1},
-		{"a depth import of a small tree", []int{1}, 1 + 2, 1},
+		{"one commit above the threshold", []int{5}, 5 + 2, 0, false},
+		{"a range above the threshold", []int{2, 2, 2}, 6 + 3 + 3, 0, false},
+		{"a depth import of a tree above the threshold", []int{2, 2, 2}, 6 + 2, 1, false},
+		{"a depth import of a small tree", []int{1}, 1 + 2, 1, false},
+		{"a depth import of a large blob", []int{1}, 1 + 2, 1, true},
+		{"a history import of a large blob", []int{1}, 1 + 2, 0, true},
 	} {
-		key := fmt.Sprint(tc.commits)
+		key := fmt.Sprint(tc.commits, tc.large)
 		if origins[key] == "" {
-			origins[key] = historyOrigin(t, tc.commits)
+			origins[key] = historyOrigin(t, tc.commits, tc.large)
 		}
 		origin := origins[key]
 		t.Run(tc.name, func(t *testing.T) {
@@ -102,8 +126,8 @@ func TestImportHistoryBoundsEveryPack(t *testing.T) {
 				}
 				total += sink.objects[i]
 			}
-			if total != tc.objects {
-				t.Errorf("packs hold %d objects; want %d", total, tc.objects)
+			if total != tc.objects || sink.large != boolInt(tc.large) {
+				t.Errorf("packs hold %d objects and %d blobs went alone; want %d and %d", total, sink.large, tc.objects, boolInt(tc.large))
 			}
 		})
 	}

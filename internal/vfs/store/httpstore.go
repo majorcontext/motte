@@ -49,9 +49,10 @@ type HTTPStore struct {
 	// Tel carries the correlation attributes and the logger of the spans and records the client writes.
 	Tel tel.Telemetry
 
-	once  sync.Once
-	cl    *client.Client
-	calls atomic.Int64
+	once   sync.Once
+	cl     *client.Client
+	stream *client.Client
+	calls  atomic.Int64
 }
 
 // Calls is the number of store requests made so far.
@@ -102,8 +103,19 @@ func (s *HTTPStore) c() *client.Client {
 		}
 		hc.Transport = countingTransport{hc.Transport, &s.calls}
 		s.cl = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&hc), client.WithBudget(0))
+		// A transfer of a large blob takes as long as its size, so no timeout of the client covers it: the context
+		// of the call bounds it.
+		stream := hc
+		stream.Timeout = 0
+		s.stream = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithBudget(0))
 	})
 	return s.cl
+}
+
+// blobs is the client of the transfers of large blobs: it has no timeout of its own.
+func (s *HTTPStore) blobs() *client.Client {
+	s.c()
+	return s.stream
 }
 
 // call is the span of one store request.
@@ -288,6 +300,20 @@ func (s *HTTPStore) ImportPack(ctx context.Context, idx, pack []byte) error {
 		return fmt.Errorf("%w: %w", ErrPackTooLarge, err)
 	}
 	return err
+}
+
+// PutBlob stores one blob over the in-memory limit of the store, of size bytes that it streams from r.
+func (s *HTTPStore) PutBlob(ctx context.Context, sha gitpack.SHA, size int64, r io.Reader) error {
+	ctx, cl := s.begin(ctx, "vcs.client.blob.put", "/v1/vcs/blobs/{sha}")
+	cl.span.SetAttributes(attribute.Int64("blob_bytes", size))
+	return cl.end(ctx, 1, s.blobs().PutBlob(ctx, sha.String(), size, r))
+}
+
+// OpenBlob returns the size and a reader of the blob sha, of any size. The span ends when the body starts.
+func (s *HTTPStore) OpenBlob(ctx context.Context, sha gitpack.SHA) (int64, io.ReadCloser, error) {
+	ctx, cl := s.begin(ctx, "vcs.client.blob.get", "/v1/vcs/blobs/{sha}")
+	size, rc, err := s.blobs().OpenBlob(ctx, sha.String())
+	return size, rc, cl.end(ctx, 1, err)
 }
 
 // validName reports whether name is one path component that a checkout can hold.

@@ -35,8 +35,8 @@ const (
 	historyChunkObjects = 100_000
 	historyRangeObjects = 150_000
 	hasBatch            = 4096
-	// omitBlobs leaves out the blobs that the store refuses for their size. The store cannot list a tree
-	// that names one, so a commit with such a tree imports but does not mount.
+	// omitBlobs leaves out of the packs the blobs that a pack import refuses for their size; putLarge stores
+	// them alone.
 	omitBlobs = "--filter=blob:limit=16777217"
 )
 
@@ -44,6 +44,7 @@ const (
 type HistoryStore interface {
 	ImportPack(ctx context.Context, idx, pack []byte) error
 	Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error)
+	PutBlob(ctx context.Context, sha gitpack.SHA, size int64, r io.Reader) error
 }
 
 // HistoryStats counts the packs of one ImportHistory run.
@@ -255,7 +256,11 @@ func (g gitRepo) held(ctx context.Context, st HistoryStore, chain []string, r hi
 // large, splits its range in two; a single commit splits its objects into bounded packs.
 func (g gitRepo) upload(ctx context.Context, st HistoryStore, chain []string, r historyRange, stats *HistoryStats, logf func(string, ...any)) error {
 	label := chain[r.first][:12] + ".." + chain[r.last][:12]
-	objects, err := g.run(ctx, revs(chain, r.first, r.last), "rev-list", "--objects", "--no-object-names", omitBlobs, "--stdin")
+	out, err := g.run(ctx, revs(chain, r.first, r.last), "rev-list", "--objects", "--no-object-names", omitBlobs, "--filter-print-omitted", "--stdin")
+	if err != nil {
+		return err
+	}
+	objects, err := g.putLarge(ctx, st, out, logf)
 	if err != nil {
 		return err
 	}
@@ -372,4 +377,77 @@ func chunkObjects(all []histObj, maxBytes int64, maxObjects int) [][]string {
 		out = append(out, names)
 	}
 	return out
+}
+
+// putLarge takes the output of rev-list --objects --filter-print-omitted and returns the objects. Each blob that the
+// filter left out, which the store lacks and which is at most gitpack.MaxLargeObjectBytes, it streams from git
+// cat-file to the store first, so a tree never reaches the store before its blobs. A blob over that stays out: the
+// store cannot hold it, so a commit whose tree names it imports but does not mount.
+func (g gitRepo) putLarge(ctx context.Context, st HistoryStore, out string, logf func(string, ...any)) (string, error) {
+	var objects []string
+	var large []gitpack.SHA
+	for _, line := range strings.Split(out, "\n") {
+		name, omitted := strings.CutPrefix(line, "~")
+		if !omitted {
+			objects = append(objects, line)
+			continue
+		}
+		sha, err := gitpack.ParseSHA(name)
+		if err != nil {
+			return "", err
+		}
+		large = append(large, sha)
+	}
+	for len(large) > 0 {
+		batch := large[:min(hasBatch, len(large))]
+		large = large[len(batch):]
+		held, err := st.Has(ctx, batch)
+		if err != nil {
+			return "", err
+		}
+		for i, sha := range batch {
+			if !held[i] {
+				if err := g.putBlob(ctx, st, sha, logf); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+	return strings.Join(objects, "\n"), nil
+}
+
+func (g gitRepo) putBlob(ctx context.Context, st HistoryStore, sha gitpack.SHA, logf func(string, ...any)) error {
+	sizeText, err := g.run(ctx, nil, "cat-file", "-s", sha.String())
+	if err != nil {
+		return err
+	}
+	size, err := strconv.ParseInt(sizeText, 10, 64)
+	if err != nil {
+		return err
+	}
+	if size > gitpack.MaxLargeObjectBytes {
+		logf("blob %s of %d bytes: over the limit of the store, left out", sha, size)
+		return nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := g.cmd(ctx, nil, "cat-file", "blob", sha.String())
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	body, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	err = st.PutBlob(ctx, sha, size, body)
+	cancel()
+	if werr := cmd.Wait(); err == nil && werr != nil {
+		err = fmt.Errorf("vfs: git cat-file: %w: %s", werr, strings.TrimSpace(stderr.String()))
+	}
+	if err == nil {
+		logf("blob %s: uploaded %d bytes", sha, size)
+	}
+	return err
 }

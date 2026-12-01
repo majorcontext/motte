@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -80,6 +81,25 @@ func TestHTTPStoreSpeaksTheStoreWire(t *testing.T) {
 	}
 	if err := st.PutWorkspace(ctx, "abababababababab", commitSHA.String(), 1); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestHTTPStoreBlobTransfersIgnoreTheTimeoutOfTheClient: a transfer of a large blob takes as long as its size, so a
+// timeout of the HTTP client that fails every other call must not cut it.
+func TestHTTPStoreBlobTransfersIgnoreTheTimeoutOfTheClient(t *testing.T) {
+	t.Parallel()
+	srv := testserver.Start(t)
+	const repo = "gh:acme/widgets"
+	if _, err := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t))).Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo}); err != nil {
+		t.Fatal(err)
+	}
+	st := &store.HTTPStore{BaseURL: srv.URL, Grant: client.StaticGrant(srv.NodeGrant(t, "w1", 1, repo)), Client: &http.Client{Timeout: 1}}
+	if _, err := st.Refs(t.Context()); err == nil {
+		t.Fatal("a call with a timeout of 1 ns succeeded")
+	}
+	blob := bytes.Repeat([]byte("x"), gitpack.MaxObjectBytes+1)
+	if err := st.PutBlob(t.Context(), gitpack.Hash(gitpack.Blob, blob), int64(len(blob)), bytes.NewReader(blob)); err != nil {
+		t.Errorf("PutBlob with a client timeout: %v", err)
 	}
 }
 
