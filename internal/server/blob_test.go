@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -15,8 +18,10 @@ import (
 	"github.com/majorcontext/motte/internal/gitpack"
 )
 
-// A blob over 16 MiB must go in by PUT /v1/vcs/blobs and come back whole by GET, while the object route refuses it,
-// and a put of other bytes under its name, of a small blob, or with a read grant is refused.
+// A blob over 16 MiB must go in by PUT /v1/vcs/blobs and come back whole by GET and by a git clone, whose checkout
+// wants the blob by name after a clone without blobs and whose ref list peels a tag of the blob, while the object
+// route refuses it, and a put of other bytes under its name, of a small blob, of a short body, or with a read grant
+// is refused.
 func TestALargeBlobRoundTripsThroughTheBlobRoutes(t *testing.T) {
 	t.Parallel()
 	e := newEnvOn(t, sqliteBackend)
@@ -53,5 +58,27 @@ func TestALargeBlobRoundTripsThroughTheBlobRoutes(t *testing.T) {
 	_ = conn.(*net.TCPConn).CloseWrite()
 	if resp, err := http.ReadResponse(bufio.NewReader(conn), nil); err != nil || resp.StatusCode/100 != 4 {
 		t.Errorf("a short body: %v %v, want a fault of the sender, not of the service", resp, err)
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("the git binary is not installed")
+	}
+	raw, _ := hex.DecodeString(sha)
+	names, err := node.PutObjects(ctx, []client.Object{{Type: "tree", Data: append([]byte("100644 big.bin\x00"), raw...)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit := fmt.Sprintf("tree %s\nauthor a <a@example.com> 0 +0000\ncommitter a <a@example.com> 0 +0000\n\nlarge\n", names[0])
+	if names, err = node.PutObjects(ctx, []client.Object{{Type: "commit", Data: []byte(commit)}}); err != nil {
+		t.Fatal(err)
+	}
+	for ref, target := range map[string]string{"main": names[0], "refs/tags/big": sha} {
+		if _, err := node.SwapRef(ctx, ref, 0, target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	(&gitEnv{env: e}).git(dir, true, "clone", "-q", "--filter=blob:none", strings.Replace(e.url, "http://", "http://git:"+e.readGrant(repoText)+"@", 1)+"/git/gh/acme/widgets.git", "c")
+	if got, err := os.ReadFile(dir + "/c/big.bin"); err != nil || !bytes.Equal(got, big) {
+		t.Errorf("clone: %v, equal %v", err, bytes.Equal(got, big))
 	}
 }

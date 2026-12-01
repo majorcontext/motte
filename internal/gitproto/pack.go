@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 
 	"github.com/majorcontext/motte/internal/gitpack"
@@ -40,6 +42,9 @@ func writePack(ctx context.Context, w io.Writer, objs Objects, shas []gitpack.SH
 	}
 	whole := func(sha gitpack.SHA) error {
 		t, data, err := objs.Get(ctx, sha)
+		if st, ok := objs.(Streamer); ok && errors.Is(err, ErrLarge) {
+			return streamObject(ctx, mw, zw, st, sha)
+		}
 		if err != nil {
 			return err
 		}
@@ -114,4 +119,25 @@ func writeAhead(ctx context.Context, objs Objects, shas []gitpack.SHA, write fun
 		}
 	}
 	return nil
+}
+
+// streamObject writes the pack entry of an object that st reads as a stream, through the deflate buffers of zw only.
+func streamObject(ctx context.Context, mw io.Writer, zw *zlib.Writer, st Streamer, sha gitpack.SHA) error {
+	t, size, rc, err := st.Stream(ctx, sha)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rc.Close() }()
+	if _, err := mw.Write(entryHeader(byte(t), size)); err != nil {
+		return err
+	}
+	zw.Reset(mw)
+	n, err := io.Copy(zw, io.LimitReader(rc, size+1))
+	if err != nil {
+		return err
+	}
+	if n != size {
+		return fmt.Errorf("gitproto: object %s streamed %d bytes, want %d", sha, n, size)
+	}
+	return zw.Close()
 }

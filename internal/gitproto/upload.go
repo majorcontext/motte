@@ -144,7 +144,7 @@ func (u *Upload) lsRefs(ctx context.Context, w io.Writer, args []string) error {
 
 func (u *Upload) peel(ctx context.Context, sha gitpack.SHA) (gitpack.SHA, error) {
 	for range 16 {
-		t, data, err := u.Objects.Get(ctx, sha)
+		t, data, err := getMeta(ctx, u.Objects, sha)
 		if err != nil || t != gitpack.Tag {
 			return sha, err
 		}

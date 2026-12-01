@@ -5,6 +5,7 @@ package gitproto
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 
 	"github.com/majorcontext/motte/internal/gitpack"
@@ -30,6 +31,25 @@ func (e RequestError) Error() string { return string(e) }
 type Objects interface {
 	Get(ctx context.Context, sha gitpack.SHA) (gitpack.Type, []byte, error)
 	Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error)
+}
+
+// ErrLarge is a Get of an object that Objects reads only as a stream, because it holds no such object in memory.
+var ErrLarge = errors.New("gitproto: the object is read as a stream")
+
+// Streamer is an optional method of Objects: it reads an object that Get answers with ErrLarge. A fetch sends that
+// object from the stream, one buffer at a time.
+type Streamer interface {
+	Stream(ctx context.Context, sha gitpack.SHA) (gitpack.Type, int64, io.ReadCloser, error)
+}
+
+// getMeta is Get for a walk, which reads commits, trees and tags: an object that Get answers with ErrLarge is a blob,
+// whose bytes no walk reads. Only the pack write reads a large blob, as a stream.
+func getMeta(ctx context.Context, objs Objects, sha gitpack.SHA) (gitpack.Type, []byte, error) {
+	t, data, err := objs.Get(ctx, sha)
+	if errors.Is(err, ErrLarge) {
+		return gitpack.Blob, nil, nil
+	}
+	return t, data, err
 }
 
 // Prefetcher is an optional method of Objects: it reads the objects of shas ahead, so the Get calls that follow cost

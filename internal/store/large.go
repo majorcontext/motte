@@ -165,6 +165,16 @@ func (s *Service) OpenBlob(ctx context.Context, repo Repo, sha gitpack.SHA, grow
 	if err != nil {
 		return 0, nil, err
 	}
+	return v.openBlob(ctx, sha, grow)
+}
+
+// OpenBlob is Service.OpenBlob on the layers that the reader holds.
+func (r *Reader) OpenBlob(ctx context.Context, sha gitpack.SHA, grow func(size int64) error) (int64, io.ReadCloser, error) {
+	return r.v.openBlob(ctx, sha, grow)
+}
+
+func (v *view) openBlob(ctx context.Context, sha gitpack.SHA, grow func(size int64) error) (int64, io.ReadCloser, error) {
+	s := v.s
 	e, _, _, off, err := v.locate(ctx, sha)
 	if err != nil {
 		return 0, nil, err

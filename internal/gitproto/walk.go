@@ -119,7 +119,7 @@ func (c *collector) commit(sha gitpack.SHA) (*commitNode, error) {
 	if n, ok, err := c.fromGraph(sha); err != nil || ok {
 		return n, err
 	}
-	t, data, err := c.objs.Get(c.ctx, sha)
+	t, data, err := getMeta(c.ctx, c.objs, sha)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +292,7 @@ func (c *collector) want(sha gitpack.SHA, depth int) error {
 		}
 		return c.mark(n, false)
 	}
-	t, data, err := c.objs.Get(c.ctx, sha)
+	t, data, err := getMeta(c.ctx, c.objs, sha)
 	if err != nil {
 		return err
 	}
@@ -356,7 +356,7 @@ func (c *collector) walkTrees(roots []gitpack.SHA, seen map[gitpack.SHA]struct{}
 	for len(level) > 0 {
 		var next []gitpack.SHA
 		err := c.eachAhead(level, func(sha gitpack.SHA) error {
-			t, data, err := c.objs.Get(c.ctx, sha)
+			t, data, err := getMeta(c.ctx, c.objs, sha)
 			if err != nil {
 				return err
 			}

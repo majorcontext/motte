@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -359,10 +360,26 @@ type reader struct {
 
 func (o reader) Get(ctx context.Context, sha gitpack.SHA) (gitpack.Type, []byte, error) {
 	t, data, err := o.r.GetSized(ctx, sha, o.before)
-	if errors.Is(err, store.ErrNotFound) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
 		err = gitproto.ErrNotFound
+	case errors.Is(err, store.ErrTooLarge):
+		err = gitproto.ErrLarge
 	}
 	return t, data, err
+}
+
+// fetchStream is the object size that a streamed object of a fetch reserves as: 3 times it holds the range of the
+// stream, the inflate and deflate windows and their buffers.
+const fetchStream = 2 << 20
+
+// Stream reads a large blob of a fetch. Only a blob is ever over the in-memory limit, so the stream is a blob.
+func (o reader) Stream(ctx context.Context, sha gitpack.SHA) (gitpack.Type, int64, io.ReadCloser, error) {
+	if err := o.before(fetchStream); err != nil {
+		return 0, 0, nil, err
+	}
+	size, rc, err := o.r.OpenBlob(ctx, sha, o.before)
+	return gitpack.Blob, size, rc, err
 }
 
 func (o reader) CommitInfo(ctx context.Context, sha gitpack.SHA) (gitpack.SHA, []gitpack.SHA, int64, bool, error) {
