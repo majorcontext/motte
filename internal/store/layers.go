@@ -295,24 +295,36 @@ func (s *Service) updateManifest(ctx context.Context, repo Repo, f func(*midx.Ma
 }
 
 // appendPack adds the pack that putPack stored as the newest layer, and merges the small layers at the tail.
-func (s *Service) appendPack(ctx context.Context, repo Repo, pk midx.Pack, idx []byte, graph []midx.Commit, sizes string) error {
+func (s *Service) appendPack(ctx context.Context, repo Repo, pk midx.Pack, idx []byte, graph []midx.Commit, sizes, class string) error {
+	_, err := s.addPack(ctx, repo, pk, idx, graph, sizes, class)
+	return err
+}
+
+// addPack is appendPack that reports whether it added a layer. A pack of class midx.ClassLarge that any layer already
+// holds, also a merged one, adds none: its ID names the blob, so it is the same blob.
+func (s *Service) addPack(ctx context.Context, repo Repo, pk midx.Pack, idx []byte, graph []midx.Commit, sizes, class string) (bool, error) {
 	n, err := gitpack.IdxCount(idx[:min(len(idx), gitpack.IdxHeadBytes)])
 	if err != nil {
-		return err
+		return false, err
 	}
 	e := indexEntry(pk, n)
-	e.Sizes = sizes
+	e.Sizes, e.Class = sizes, class
 	if len(graph) > 0 {
 		prefix, err := repoPrefix(repo)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if e, err = s.withGraph(ctx, repo, prefix, pk.ID, e, graph); err != nil {
-			return err
+			return false, err
 		}
 	}
+	added := false
 	err = s.updateManifest(ctx, repo, func(m *midx.Manifest) (bool, error) {
+		added = false
 		for i, l := range m.Layers {
+			if class == midx.ClassLarge && slices.ContainsFunc(l.Packs, func(p midx.Pack) bool { return p.ID == pk.ID }) {
+				return false, nil
+			}
 			if l.IsIndex() && l.Packs[0].ID == pk.ID {
 				graph, size := l.Graph == "" && e.Graph != "", l.Sizes == "" && e.Sizes != ""
 				if !graph && !size {
@@ -328,11 +340,12 @@ func (s *Service) appendPack(ctx context.Context, repo Repo, pk midx.Pack, idx [
 			}
 		}
 		m.Layers = append(m.Layers, e)
+		added = true
 		return true, nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	s.mergeTail(ctx, repo)
-	return nil
+	return added, nil
 }

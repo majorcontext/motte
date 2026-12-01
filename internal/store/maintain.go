@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -97,17 +98,24 @@ func (s *Service) mergeTail(ctx context.Context, repo Repo) {
 	_, _ = s.mergeOnce(ctx, repo, inlineMaxObjects, true)
 }
 
-// planByClass applies plan to the layers of each class in turn, and returns the layers of the first plan. A layer of
-// one class never merges or compacts with a layer of another, so a class keeps its own geometric sizes.
-func planByClass(layers []midx.Entry, plan func([]midx.Entry) (midx.Plan, bool)) ([]midx.Entry, bool) {
-	for _, class := range []string{"", midx.ClassMeta, midx.ClassBlob} {
+// mergeClasses and compactClasses are the classes whose layers a merge and a compaction take. A compaction reads its
+// packs whole, so it never takes a layer of class midx.ClassLarge; a merge reads indexes only.
+var (
+	mergeClasses   = []string{"", midx.ClassMeta, midx.ClassBlob, midx.ClassLarge}
+	compactClasses = []string{"", midx.ClassMeta, midx.ClassBlob}
+)
+
+// planByClass applies plan to the layers of each of classes in turn, and returns the layers of the first plan. A layer
+// of one class never merges or compacts with a layer of another, so a class keeps its own geometric sizes.
+func planByClass(layers []midx.Entry, classes []string, plan func(class string, l []midx.Entry) (midx.Plan, bool)) ([]midx.Entry, bool) {
+	for _, class := range classes {
 		var sub []midx.Entry
 		for _, e := range layers {
 			if e.Class == class {
 				sub = append(sub, e)
 			}
 		}
-		if p, ok := plan(sub); ok {
+		if p, ok := plan(class, sub); ok {
 			return sub[p.Lo:p.Hi], true
 		}
 	}
@@ -240,8 +248,13 @@ func (s *Service) mergeOnce(ctx context.Context, repo Repo, maxObjects int, try 
 	if try {
 		layers = afterLastGraph(layers)
 	}
-	run, ok := planByClass(layers, func(l []midx.Entry) (midx.Plan, bool) {
-		return midx.PlanMerge(l, maxObjects, maxFanIn, CompactMaxBytes)
+	run, ok := planByClass(layers, mergeClasses, func(class string, l []midx.Entry) (midx.Plan, bool) {
+		// The bytes rule of PlanMerge keeps small packs apart for a compaction, which a large layer never has.
+		compact := int64(CompactMaxBytes)
+		if class == midx.ClassLarge {
+			compact = math.MaxInt64
+		}
+		return midx.PlanMerge(l, maxObjects, maxFanIn, compact)
 	})
 	if !ok {
 		return false, nil
@@ -261,7 +274,7 @@ func (s *Service) compactOnce(ctx context.Context, repo Repo) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	run, ok := planByClass(m.Layers, func(l []midx.Entry) (midx.Plan, bool) {
+	run, ok := planByClass(m.Layers, compactClasses, func(_ string, l []midx.Entry) (midx.Plan, bool) {
 		return midx.PlanCompact(l, CompactMaxBytes, MaxLayerObjects, maxFanIn)
 	})
 	if !ok {

@@ -37,6 +37,9 @@ type Entry struct {
 const (
 	ClassMeta = "m"
 	ClassBlob = "b"
+	// ClassLarge is the layer of a pack that holds one blob over the in-memory limit of a read. Maintenance never merges
+	// or compacts it, because a compaction reads its packs whole.
+	ClassLarge = "l"
 )
 
 // IsIndex reports whether the layer is the v2 index of one pack.

@@ -483,7 +483,7 @@ func (s *Service) putPack(ctx context.Context, repo Repo, id string, idx, pack [
 	if err := g.Wait(); err != nil {
 		return err
 	}
-	if err := s.appendPack(ctx, repo, midx.Pack{ID: id, Bytes: int64(len(pack)), Key: packKey, Idx: idxKey}, idx, graph, zkey); err != nil {
+	if err := s.appendPack(ctx, repo, midx.Pack{ID: id, Bytes: int64(len(pack)), Key: packKey, Idx: idxKey}, idx, graph, zkey, ""); err != nil {
 		return err
 	}
 	return nil
