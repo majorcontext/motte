@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::AsyncRead;
-use futures::AsyncReadExt as _;
 use futures::StreamExt as _;
 use futures::io::Cursor;
 use futures::stream::BoxStream;
@@ -43,6 +42,7 @@ use smallvec::SmallVec;
 
 use crate::blob_stream::BlobReader;
 use crate::ctl::{Code, CtlClient, HASH_KIND, ObjectStore, SOCK_FILE, StoreError, socket_path};
+use crate::spool::Held;
 
 pub const BACKEND_NAME: &str = "motte-objects";
 const CHANGE_ID_LENGTH: usize = 16;
@@ -187,6 +187,53 @@ pub struct NativeBackend {
     prefetched: Mutex<HashMap<gix::ObjectId, Vec<u8>>>,
     tree_cache: Mutex<clru::CLruCache<TreeId, Tree>>,
     commit_cache: Mutex<clru::CLruCache<CommitId, Commit>>,
+}
+
+impl NativeBackend {
+    /// Fails a conflicted `value` that has a file side over 16 MiB. jj reads every side of a
+    /// conflict whole to merge or write it, and no step may hold a large blob. A store that cannot
+    /// tell the size of a blob has none over 16 MiB.
+    pub fn refuse_large_conflict(
+        &self,
+        path: &RepoPath,
+        value: &jj_lib::backend::MergedTreeValue,
+    ) -> BackendResult<()> {
+        if value.is_resolved() {
+            return Ok(());
+        }
+        for term in value.iter().flatten() {
+            let jj_lib::backend::TreeValue::File { id, .. } = term else {
+                continue;
+            };
+            let oid = self.oid(id)?;
+            match self.store.read_blob(&oid, 0, 1) {
+                Ok((size, _)) if size > crate::ctl::MAX_OBJECT_BYTES => {
+                    return Err(BackendError::Other(
+                        format!(
+                            "{} is a conflict with a file over 16 MiB, which cannot be merged",
+                            path.as_internal_file_string()
+                        )
+                        .into(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.is(&Code::UnknownOp) => {}
+                Err(e) => return Err(BackendError::Other(e.into())),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `NativeBackend::refuse_large_conflict` for the backend of `store`; another backend has no limit.
+pub fn refuse_large_conflict(
+    store: &jj_lib::store::Store,
+    path: &RepoPath,
+    value: &jj_lib::backend::MergedTreeValue,
+) -> BackendResult<()> {
+    store
+        .backend_impl::<NativeBackend>()
+        .map_or(Ok(()), |b| b.refuse_large_conflict(path, value))
 }
 
 impl Debug for NativeBackend {
@@ -744,9 +791,16 @@ impl Backend for NativeBackend {
         _path: &RepoPath,
         contents: &mut (dyn AsyncRead + Send + Unpin),
     ) -> BackendResult<FileId> {
-        let mut bytes = Vec::new();
-        contents.read_to_end(&mut bytes).await.unwrap();
-        let oid = self.put(Kind::Blob, &bytes, "file")?;
+        let oid = match crate::spool::hold(contents, &self.store_path)
+            .await
+            .map_err(|e| write_err(e, "file"))?
+        {
+            Held::Mem(bytes) => self.put(Kind::Blob, &bytes, "file")?,
+            Held::File(mut file, size) => self
+                .store
+                .put_blob_file(size, &mut file)
+                .map_err(|e| write_err(e, "file"))?,
+        };
         Ok(FileId::new(oid.as_bytes().to_vec()))
     }
 

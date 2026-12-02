@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Seek as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +15,6 @@ use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use futures::AsyncReadExt as _;
 use futures::StreamExt as _;
 use jj_lib::backend::{
     CopyId, FileId, MergedTreeValue, MergedTreeValueExt as _, TreeId, TreeValue,
@@ -46,7 +45,8 @@ use jj_lib::working_copy::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::ctl::{CtlClient, MAX_OBJECT_BYTES};
+use crate::ctl::{CtlClient, MAX_LARGE_OBJECT_BYTES, MAX_OBJECT_BYTES, ObjectStore as _};
+use crate::spool::Held;
 
 mod cache;
 mod overlay;
@@ -403,9 +403,9 @@ pub(crate) struct Built {
 
 type ReadPut = io::Result<(gix::ObjectId, Option<Vec<u8>>)>;
 
-/// A file to read: its path, whether its bytes are kept, a blob the store holds already, and whether the
-/// store is asked (`has`) about its blob before it is sent.
-type Job = (PathBuf, bool, Option<gix::ObjectId>, bool);
+/// A file to read: its path, whether its bytes are kept, a blob the store holds already, whether the
+/// store is asked (`has`) about its blob before it is sent, and its size.
+type Job = (PathBuf, bool, Option<gix::ObjectId>, bool, u64);
 
 const PUT_BATCH_FILES: usize = 64;
 const PUT_BATCH_BYTES: usize = 8 << 20;
@@ -453,13 +453,44 @@ fn put_reads(ctl: &CtlClient, jobs: &[Job], read: &mut Vec<(usize, Vec<u8>)>, ou
     }
 }
 
+/// Reads a file of at most 16 MiB, or returns `None` when it has more, so that a file that grew
+/// after its size was read is never held whole.
+fn read_small(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    use io::Read as _;
+    let mut data = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_OBJECT_BYTES + 1)
+        .read_to_end(&mut data)?;
+    Ok((data.len() as u64 <= MAX_OBJECT_BYTES).then_some(data))
+}
+
+/// Stores a file over 16 MiB as a blob in chunks, so that the snapshot holds no more than one chunk.
+/// Its bytes are not kept, so a conflicted file of this size, which needs them to be merged, fails.
+fn put_large(ctl: &CtlClient, job: &Job) -> ReadPut {
+    if job.1 {
+        return Err(io::Error::other(
+            "a conflicted file over 16 MiB cannot be merged",
+        ));
+    }
+    let mut file = fs::File::open(&job.0)?;
+    let size = file.metadata()?.len();
+    let id = ctl
+        .put_blob_file(size, &mut file)
+        .map_err(io::Error::other)?;
+    Ok((id, None))
+}
+
 /// Reads the files of one chunk of jobs, and stores their blobs a batch at a time.
 fn read_chunk(ctl: &CtlClient, jobs: &[Job], range: std::ops::Range<usize>, out: &Slots) {
     let mut read: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut bytes = 0;
     for (i, job) in jobs.iter().enumerate().take(range.end).skip(range.start) {
-        match fs::read(&job.0) {
-            Ok(data) => {
+        if job.4 > MAX_OBJECT_BYTES {
+            out.lock().unwrap()[i] = Some(put_large(ctl, job));
+            continue;
+        }
+        match read_small(&job.0) {
+            Ok(Some(data)) => {
                 if !read.is_empty() && bytes + data.len() > PUT_BATCH_BYTES {
                     put_reads(ctl, jobs, &mut read, out);
                     bytes = 0;
@@ -467,6 +498,7 @@ fn read_chunk(ctl: &CtlClient, jobs: &[Job], range: std::ops::Range<usize>, out:
                 bytes += data.len();
                 read.push((i, data));
             }
+            Ok(None) => out.lock().unwrap()[i] = Some(put_large(ctl, job)),
             Err(e) => out.lock().unwrap()[i] = Some(Err(e)),
         }
     }
@@ -557,8 +589,14 @@ impl<'a> IgnoreCtx<'a> {
             let disk = dir.to_fs_path(self.mount)?.join(".gitignore");
             match fs::symlink_metadata(&disk) {
                 Ok(md) if md.is_file() => {
-                    let bytes = fs::read(&disk)
-                        .map_err(|e| snap_err(format!("Failed to read {}", disk.display()), e))?;
+                    let bytes = read_small(&disk)
+                        .map_err(|e| snap_err(format!("Failed to read {}", disk.display()), e))?
+                        .ok_or_else(|| {
+                            snap_err(
+                                format!("{} is over 16 MiB", disk.display()),
+                                io::Error::other("ignore file over the object size limit"),
+                            )
+                        })?;
                     parent_chain.chain(dir, &disk, &bytes)?
                 }
                 _ => parent_chain,
@@ -824,10 +862,10 @@ impl LockedVfsWorkingCopy {
                 .insert(path.to_owned(), Stamp::of(&md, sha.to_owned()));
             return Ok(());
         }
-        if md.len() > MAX_OBJECT_BYTES {
+        if md.len() > MAX_LARGE_OBJECT_BYTES {
             return Err(snap_err(
                 format!(
-                    "{path} is {} bytes; the store takes a file of at most {MAX_OBJECT_BYTES} bytes (16 MiB)",
+                    "{path} is {} bytes; the store takes a file of at most {MAX_LARGE_OBJECT_BYTES} bytes (256 MiB)",
                     md.len()
                 ),
                 io::Error::other("file over the object size limit"),
@@ -884,6 +922,7 @@ impl LockedVfsWorkingCopy {
                     p.cur.as_resolved().is_none(),
                     p.known,
                     p.ask_has,
+                    p.md.len(),
                 )
             })
             .collect();
@@ -1102,6 +1141,7 @@ impl LockedVfsWorkingCopy {
                 copy_id,
             }));
         }
+        crate::backend::refuse_large_conflict(&self.store, rp, cur)?;
         if let Some(old_file_ids) = cur.to_file_merge() {
             let copy_id = cur
                 .to_copy_id_merge()
@@ -1220,6 +1260,7 @@ impl LockedVfsWorkingCopy {
         before: MergedTreeValue,
         after_value: MergedTreeValue,
     ) -> Result<(), CheckoutError> {
+        crate::backend::refuse_large_conflict(&self.store, &path, &after_value)?;
         let after = materialize_tree_value(&self.store, &path, after_value, new.labels()).await?;
         let after_absent = matches!(
             after,
@@ -1275,18 +1316,15 @@ impl LockedVfsWorkingCopy {
     ) -> Result<Option<(JobKind, Option<u32>)>, CheckoutError> {
         Ok(Some(match after {
             MaterializedTreeValue::File(mut file) => {
-                let mut data = Vec::new();
-                file.reader
-                    .read_to_end(&mut data)
+                let held = crate::spool::hold(&mut file.reader, &self.state_path)
                     .await
                     .map_err(|e| co_err("Failed to read file contents", e))?;
-                (
-                    JobKind::File {
-                        data,
-                        exec: file.executable,
-                    },
-                    None,
-                )
+                let exec = file.executable;
+                let kind = match held {
+                    Held::Mem(data) => JobKind::File { data, exec },
+                    Held::File(file, _) => JobKind::Spooled { file, exec },
+                };
+                (kind, None)
             }
             MaterializedTreeValue::Symlink { id: _, target } => (JobKind::Symlink(target), None),
             MaterializedTreeValue::FileConflict(file) => {
@@ -1449,7 +1487,15 @@ impl Plan {
 }
 
 enum JobKind {
-    File { data: Vec<u8>, exec: bool },
+    File {
+        data: Vec<u8>,
+        exec: bool,
+    },
+    /// A file over 16 MiB, held in a temporary file so that no step holds it.
+    Spooled {
+        file: fs::File,
+        exec: bool,
+    },
     Symlink(String),
 }
 
@@ -1478,7 +1524,12 @@ fn write_one(job: &WriteJob) -> io::Result<bool> {
     }
     let attempt = || -> io::Result<bool> {
         match &job.kind {
-            JobKind::File { data, exec } => {
+            JobKind::File { .. } | JobKind::Spooled { .. } => {
+                let (exec, held) = match &job.kind {
+                    JobKind::File { data, exec } => (exec, Ok(data)),
+                    JobKind::Spooled { file, exec } => (exec, Err(file)),
+                    JobKind::Symlink(_) => unreachable!(),
+                };
                 let mut f = match fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -1489,7 +1540,13 @@ fn write_one(job: &WriteJob) -> io::Result<bool> {
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
                     Err(e) => return Err(e),
                 };
-                f.write_all(data)?;
+                match held {
+                    Ok(data) => f.write_all(data)?,
+                    Err(mut file) => {
+                        file.seek(io::SeekFrom::Start(0))?;
+                        io::copy(&mut file, &mut f)?;
+                    }
+                }
                 if *exec {
                     f.set_permissions(fs::Permissions::from_mode(0o755))?;
                 }
@@ -1568,8 +1625,10 @@ pub async fn materialized_tree(
     let mut builder = MergedTreeBuilder::new(tree.clone());
     let mut conflicts = tree.conflicts();
     while let Some((path, value)) = conflicts.next().await {
+        let value = value?;
+        crate::backend::refuse_large_conflict(store, &path, &value)?;
         let (data, executable) =
-            match materialize_tree_value(store, &path, value?, tree.labels()).await? {
+            match materialize_tree_value(store, &path, value, tree.labels()).await? {
                 MaterializedTreeValue::FileConflict(file) => {
                     let len = choose_materialized_conflict_marker_len(&file.contents);
                     let options = ConflictMaterializeOptions {
@@ -1614,8 +1673,10 @@ pub async fn conflict_markers(
     let mut markers = BTreeMap::new();
     let mut conflicts = tree.conflicts();
     while let Some((path, value)) = conflicts.next().await {
+        let value = value?;
+        crate::backend::refuse_large_conflict(store, &path, &value)?;
         if let MaterializedTreeValue::FileConflict(file) =
-            materialize_tree_value(store, &path, value?, tree.labels()).await?
+            materialize_tree_value(store, &path, value, tree.labels()).await?
         {
             let len = choose_materialized_conflict_marker_len(&file.contents);
             markers.insert(

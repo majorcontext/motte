@@ -235,6 +235,11 @@ pub(super) struct BlobChunk {
 }
 
 #[derive(Debug, Deserialize)]
+pub(super) struct Handle {
+    pub handle: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub(super) struct EpochReply {
     pub epoch: u64,
 }

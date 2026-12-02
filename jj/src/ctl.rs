@@ -1,10 +1,12 @@
 //! Client for the `motte-vfsd` control socket (one JSON object per line) and the object-store
 //! abstraction the native backend writes git objects through.
 
+mod upload;
 mod wire;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Debug;
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -121,6 +123,11 @@ pub trait ObjectStore: Send + Sync + Debug {
             code: Code::UnknownOp,
             message: "the store has no readblob".into(),
         })
+    }
+    /// Stores the whole file `src` of `size` bytes as a blob, in chunks, so that no step holds the
+    /// blob. Only a blob over 16 MiB needs this; a store without the ops refuses it.
+    fn put_blob_file(&self, size: u64, _src: &mut File) -> StoreResult<gix::ObjectId> {
+        Err(too_large(size as usize))
     }
     /// Stores several objects; a daemon that supports it takes them in one round trip.
     fn put_many(&self, objects: &[(Kind, &[u8])]) -> StoreResult<Vec<gix::ObjectId>> {
@@ -365,17 +372,22 @@ impl CtlClient {
         serde_json::from_str(&buf).map_err(|e| StoreError::Protocol(e.to_string()))
     }
 
-    /// Sends one request and returns the answer object, an error answer too. After a lost answer
-    /// it sends an idempotent request once more, and fails a request that may have taken effect
-    /// with `AnswerLost`. Connections are pooled so that concurrent callers do not serialize on
-    /// one socket.
-    fn exchange(&self, req: &Request) -> StoreResult<Value> {
+    fn encode(req: &Request) -> Vec<u8> {
         let line = wire::Line {
             request: req,
             traceparent: crate::trace::traceparent(),
         };
         let mut line = serde_json::to_vec(&line).expect("a request encodes");
         line.push(b'\n');
+        line
+    }
+
+    /// Sends one request and returns the answer object, an error answer too. After a lost answer
+    /// it sends an idempotent request once more, and fails a request that may have taken effect
+    /// with `AnswerLost`. Connections are pooled so that concurrent callers do not serialize on
+    /// one socket.
+    fn exchange(&self, req: &Request) -> StoreResult<Value> {
+        let line = Self::encode(req);
         let tries = if req.is_idempotent() { 2 } else { 1 };
         let mut last = None;
         for _ in 0..tries {
@@ -730,6 +742,10 @@ fn not_overlay(e: StoreError) -> StoreError {
 }
 
 impl ObjectStore for CtlClient {
+    fn put_blob_file(&self, size: u64, src: &mut File) -> StoreResult<gix::ObjectId> {
+        self.upload_blob(size, src)
+    }
+
     fn read_blob(&self, id: &gix::ObjectId, offset: u64, len: u64) -> StoreResult<(u64, Vec<u8>)> {
         let req = Request::ReadBlob {
             sha: id.to_string(),

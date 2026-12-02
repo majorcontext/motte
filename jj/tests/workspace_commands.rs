@@ -557,17 +557,30 @@ fn an_init_on_an_object_that_is_no_commit_fails_with_a_message_and_no_panic() {
 }
 
 #[test]
-fn a_snapshot_of_a_file_over_16_mib_names_the_file_and_the_limit() {
+fn a_snapshot_stores_a_file_over_16_mib_in_chunks_and_names_a_file_over_256_mib() {
     let f = Fixture::with(FakeDaemon::full());
     let ws = f.workspace(&files(), &[]);
-    std::fs::write(ws.mount.join("big"), vec![b'x'; (16 << 20) + 1]).unwrap();
+    let big = vec![b'x'; (16 << 20) + 1];
+    std::fs::write(ws.mount.join("big"), &big).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(120));
     f.daemon.state.lock().unwrap().entries =
         vec![serde_json::json!({"path": "big", "kind": "file"})];
-    let args = ["--config", "snapshot.max-new-file-size=100000000", "st"];
+    let args = ["--config", "snapshot.max-new-file-size=400000000", "st"];
+    let (ok, text) = f.jj_try(&ws.mount, &args, &[]);
+    let id = motte_jj::ctl::hash_object(gix::objs::Kind::Blob, &big).to_string();
+    assert!(
+        ok && f.daemon.state.lock().unwrap().objects.contains_key(&id),
+        "{text}"
+    );
+    std::fs::File::create(ws.mount.join("huge"))
+        .unwrap()
+        .set_len((256 << 20) + 1)
+        .unwrap();
+    f.daemon.state.lock().unwrap().entries =
+        vec![serde_json::json!({"path": "huge", "kind": "file"})];
     let (ok, text) = f.jj_try(&ws.mount, &args, &[]);
     assert!(
-        !ok && text.contains("big is 16777217 bytes") && text.contains("16 MiB"),
+        !ok && text.contains("huge is 268435457 bytes") && text.contains("256 MiB"),
         "{text}"
     );
 }

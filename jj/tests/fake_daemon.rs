@@ -1109,3 +1109,67 @@ fn rebind_raises_the_epoch_and_a_lower_one_is_refused_as_claim_lost() {
     assert_eq!(client.rebind(3).unwrap(), 3);
     assert!(client.rebind(2).unwrap_err().is(&Code::ClaimLost));
 }
+
+#[test]
+fn write_file_stores_a_blob_over_the_object_limit_and_starts_again_after_a_lost_connection() {
+    use jj_lib::backend::Backend as _;
+    use jj_lib::repo_path::RepoPath;
+    let d = FakeDaemon::start(true);
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(CtlClient::new(d.path()));
+    let backend = NativeBackend::new(store, dir.path(), true).unwrap();
+    let big = vec![b'x'; (motte_jj::ctl::MAX_OBJECT_BYTES + 1) as usize];
+    d.state.lock().unwrap().lose_answer_of = Some("blobappend".into());
+    let id = pollster::block_on(backend.write_file(RepoPath::root(), &mut &big[..])).unwrap();
+    let want = hash_object(Kind::Blob, &big);
+    assert_eq!(id.as_bytes(), want.as_bytes());
+    assert_eq!(d.state.lock().unwrap().objects[&want.to_string()].1, big);
+}
+
+#[test]
+fn a_conflict_with_a_file_over_16_mib_is_refused_and_a_small_one_is_not() {
+    use jj_lib::backend::{CopyId, FileId, TreeValue};
+    use jj_lib::merge::Merge;
+    use jj_lib::repo_path::RepoPath;
+    let d = FakeDaemon::start(true);
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(CtlClient::new(d.path()));
+    let backend = NativeBackend::new(store, dir.path(), true).unwrap();
+    let side = |data: &[u8]| {
+        let id = hash_object(Kind::Blob, data);
+        d.state
+            .lock()
+            .unwrap()
+            .objects
+            .insert(id.to_string(), ("blob".into(), data.to_vec()));
+        Some(TreeValue::File {
+            id: FileId::new(id.as_bytes().to_vec()),
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        })
+    };
+    let big = vec![b'x'; (motte_jj::ctl::MAX_OBJECT_BYTES + 1) as usize];
+    let conflict = |data: &[u8]| Merge::from_vec(vec![side(b"a"), side(b"b"), side(data)]);
+    assert!(
+        backend
+            .refuse_large_conflict(RepoPath::root(), &conflict(b"c"))
+            .is_ok()
+    );
+    assert!(
+        backend
+            .refuse_large_conflict(RepoPath::root(), &conflict(&big))
+            .is_err()
+    );
+}
+
+#[test]
+fn put_blob_file_refuses_a_file_that_grew_past_its_size() {
+    use std::io::Write as _;
+    let d = FakeDaemon::start(true);
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&[b'x'; 100]).unwrap();
+    let err = CtlClient::new(d.path())
+        .put_blob_file(50, &mut file)
+        .unwrap_err();
+    assert!(err.to_string().contains("grew"), "{err}");
+}
