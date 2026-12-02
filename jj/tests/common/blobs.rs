@@ -35,7 +35,10 @@ fn read(st: &State, rq: &Value) -> Answer {
     if length == 0 || length > MAX_BLOB_CHUNK {
         return Err(invalid("bad length"));
     }
-    let (_, data) = st.objects.get(sha).ok_or_else(not_found)?;
+    let (kind, data) = st.objects.get(sha).ok_or_else(not_found)?;
+    if kind != "blob" {
+        return Err(("vcs_object_invalid", "not a blob".to_owned()));
+    }
     let from = usize::try_from(offset)
         .unwrap_or(usize::MAX)
         .min(data.len());

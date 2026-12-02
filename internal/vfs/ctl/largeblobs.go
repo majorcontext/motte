@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"os"
 	"strconv"
 	"sync"
@@ -69,10 +70,14 @@ func (s *Server) readBlob(ctx context.Context, rq request) any {
 	if err != nil {
 		return invalid("ctl: %v", err)
 	}
-	if rq.Offset < 0 || rq.Length < 1 || rq.Length > maxBlobChunk {
+	if rq.Offset == nil || *rq.Offset < 0 || rq.Length < 1 || rq.Length > maxBlobChunk {
 		return invalid("ctl: readblob needs an offset of at least 0 and a length from 1 to %d", maxBlobChunk)
 	}
 	f, err := s.Cache.File(ctx, sha)
+	var local *fs.PathError
+	if errors.As(err, &local) {
+		return internal(err)
+	}
 	if err != nil {
 		return storeFail(err)
 	}
@@ -81,8 +86,8 @@ func (s *Server) readBlob(ctx context.Context, rq request) any {
 	if err != nil {
 		return internal(err)
 	}
-	buf := make([]byte, max(0, min(rq.Length, fi.Size()-rq.Offset)))
-	if _, err := f.ReadAt(buf, rq.Offset); err != nil && !errors.Is(err, io.EOF) {
+	buf := make([]byte, max(0, min(rq.Length, fi.Size()-*rq.Offset)))
+	if _, err := f.ReadAt(buf, *rq.Offset); err != nil && !errors.Is(err, io.EOF) {
 		return internal(err)
 	}
 	return sizeData{fi.Size(), base64.StdEncoding.EncodeToString(buf)}
@@ -90,7 +95,7 @@ func (s *Server) readBlob(ctx context.Context, rq request) any {
 
 // blobOpen answers blobopen: the handle of an upload of a blob of rq.Size bytes.
 func (s *Server) blobOpen(c *conn, rq request) any {
-	if rq.Size < 0 || rq.Size > gitpack.MaxLargeObjectBytes {
+	if rq.Size == nil || *rq.Size < 0 || *rq.Size > gitpack.MaxLargeObjectBytes {
 		return invalid("ctl: blobopen needs a size from 0 to %d", gitpack.MaxLargeObjectBytes)
 	}
 	c.mu.Lock()
@@ -104,8 +109,8 @@ func (s *Server) blobOpen(c *conn, rq request) any {
 	}
 	c.opened++
 	h := "b" + strconv.Itoa(c.opened)
-	sp := &spool{f: f, size: rq.Size, name: sha1.New()}
-	_, _ = fmt.Fprintf(sp.name, "blob %d\x00", rq.Size)
+	sp := &spool{f: f, size: *rq.Size, name: sha1.New()}
+	_, _ = fmt.Fprintf(sp.name, "blob %d\x00", *rq.Size)
 	if c.spools == nil {
 		c.spools = map[string]*spool{}
 	}

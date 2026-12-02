@@ -43,6 +43,7 @@ type daemon struct {
 	conn net.Conn
 	rd   *bufio.Reader
 	stop context.CancelFunc
+	srv  *testserver.Server
 }
 
 func startDaemon(t *testing.T, maxLine int) *daemon { return startDaemonLogged(t, maxLine, nil) }
@@ -55,7 +56,8 @@ func startDaemonLogged(t *testing.T, maxLine int, log *slog.Logger) *daemon {
 	if _, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo}); err != nil {
 		t.Fatal(err)
 	}
-	st := &store.HTTPStore{BaseURL: srv.URL, Grant: client.StaticGrant(srv.NodeGrant(t, "w1", 1, repo))}
+	epoch := ctl.NewEpoch(1)
+	st := &store.HTTPStore{BaseURL: srv.URL, Grant: func(context.Context) (string, error) { return srv.NodeGrant(t, "w1", epoch.Load(), repo), nil }}
 	blob := func(s string) gitpack.Object { return gitpack.Object{Type: gitpack.Blob, Data: []byte(s)} }
 	entry := func(mode uint32, name string, o gitpack.Object) store.Entry {
 		return store.Entry{Name: name, Mode: mode, SHA: gitpack.Hash(o.Type, o.Data)}
@@ -85,7 +87,7 @@ func startDaemonLogged(t *testing.T, maxLine int, log *slog.Logger) *daemon {
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
-		_ = (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, MaxLine: maxLine}).Serve(ctx, l)
+		_ = (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, MaxLine: maxLine, Epoch: epoch}).Serve(ctx, l)
 		close(done)
 	}()
 	t.Cleanup(func() { stop(); <-done })
@@ -94,7 +96,7 @@ func startDaemonLogged(t *testing.T, maxLine int, log *slog.Logger) *daemon {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	return &daemon{t: t, st: st, up: up, vfs: v, conn: c, rd: bufio.NewReader(c), stop: stop}
+	return &daemon{t: t, st: st, up: up, vfs: v, conn: c, rd: bufio.NewReader(c), stop: stop, srv: srv}
 }
 
 func (d *daemon) send(line string) map[string]any {
@@ -193,5 +195,26 @@ func TestControlProtocolFixtures(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRebindFollowsAClaimOfTheStore(t *testing.T) {
+	t.Parallel()
+	d := startDaemon(t, 0)
+	op := client.New(d.srv.URL, client.StaticGrant(d.srv.OperatorGrant(t)))
+	if _, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 2, Owner: "o", Repo: "gh:acme/widgets"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.send(`{"op":"opheads"}`); got["code"] != "vcs_claim_lost" {
+		t.Fatalf("a mount at epoch 1 after a claim at 2 answers %v", got)
+	}
+	if got := d.send(`{"op":"rebind","epoch":2}`); got["epoch"] != float64(2) {
+		t.Fatalf("rebind 2 answers %v", got)
+	}
+	if got := d.send(`{"op":"opheads"}`); got["err"] != nil {
+		t.Fatalf("a mount after rebind 2 answers %v", got)
+	}
+	if got := d.send(`{"op":"rebind","epoch":1}`); got["code"] != "vcs_claim_lost" {
+		t.Fatalf("a lower rebind answers %v", got)
 	}
 }

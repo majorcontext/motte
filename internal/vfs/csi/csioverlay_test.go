@@ -23,7 +23,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/majorcontext/motte/internal/vfs/ctl"
 	"github.com/majorcontext/motte/internal/vfs/lower"
+	"github.com/majorcontext/motte/internal/vfs/store"
 	volattr "github.com/majorcontext/motte/volume"
 )
 
@@ -42,6 +44,7 @@ type fakeMnt struct {
 	ents       []mountEntry
 	fail       map[string]error
 	cfg        lower.Config
+	epoch      *ctl.Epoch
 	baseAtMnt  string
 }
 
@@ -63,8 +66,8 @@ func (f *fakeMnt) mounts() ([]mountEntry, error) {
 	defer f.mu.Unlock()
 	return slices.Clone(f.ents), err
 }
-func (f *fakeMnt) openLower(_ context.Context, cfg lower.Config) (lowerLayer, error) {
-	f.cfg = cfg
+func (f *fakeMnt) openLower(_ context.Context, cfg lower.Config, epoch *ctl.Epoch) (lowerLayer, error) {
+	f.cfg, f.epoch = cfg, epoch
 	return fakeLower{f}, f.rec("openLower")
 }
 func (f *fakeMnt) mountOverlay(target, opts string) error {
@@ -131,7 +134,7 @@ func newOverlayPlugin(t *testing.T) (*NodePlugin, *fakeMnt) {
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
 	f := &fakeMnt{t: t, state: state, tgt: filepath.Join(state, "target"), fail: map[string]error{}}
 	p := &NodePlugin{StateDir: state, UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), mnt: f,
-		Grant: func(volattr.Publication) (string, error) { return "", nil }, vols: map[string]*volume{}, AllowedNamespaces: []string{"ws"}}
+		Grant: func(pub volattr.Publication) (string, error) { return fmt.Sprint(pub.Epoch), nil }, vols: map[string]*volume{}, AllowedNamespaces: []string{"ws"}}
 	return p, f
 }
 
@@ -602,4 +605,22 @@ func TestServeAnswersWhileTheCacheSweepRuns(t *testing.T) {
 	close(release)
 	cancel()
 	<-done
+}
+
+func TestRebindMovesTheEpochOfTheGrantsOfOneMount(t *testing.T) {
+	t.Parallel()
+	p, f := newOverlayPlugin(t)
+	must(t, publish(p, f, testCommit))
+	grant := func() string {
+		g, err := f.cfg.Store.(*store.HTTPStore).Grant(context.Background())
+		must(t, err)
+		return g
+	}
+	if g := grant(); g != "1" {
+		t.Fatalf("grant epoch = %s, want the epoch of the volume attributes", g)
+	}
+	f.epoch.Raise(3)
+	if g := grant(); g != "3" {
+		t.Fatalf("grant epoch = %s after a rebind to 3", g)
+	}
 }

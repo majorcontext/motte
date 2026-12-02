@@ -34,6 +34,8 @@ type Server struct {
 	// MaxLine is the longest request line in bytes. Zero is 64 MiB. A longer line gets a line_too_long answer, and
 	// the connection stays open.
 	MaxLine int
+	// Epoch is the claim epoch of the mount. Without it the daemon answers rebind with unknown_op.
+	Epoch *Epoch
 
 	known objectCache
 
@@ -170,7 +172,7 @@ func (s *Server) handle(ctx context.Context, c *conn, rq request) any {
 var knownOps = map[string]bool{
 	"token": true, "dirty": true, "changes": true, "stats": true, "getbatch": true, "get": true, "put": true,
 	"putbatch": true, "opheads": true, "refs": true, "swapref": true, "putop": true, "getop": true, "has": true,
-	"workspace": true, "readblob": true, "blobopen": true, "blobappend": true, "blobclose": true,
+	"workspace": true, "readblob": true, "blobopen": true, "blobappend": true, "blobclose": true, "rebind": true,
 }
 
 func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
@@ -210,6 +212,10 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 		return s.blobAppend(c, rq)
 	case "blobclose":
 		return s.blobClose(ctx, c, rq)
+	case "rebind":
+		if s.Epoch != nil {
+			return s.rebind(rq)
+		}
 	case "opheads":
 		if st, ok := s.Store.(store.OpHeadsStore); ok {
 			return serveOpHeads(ctx, st, rq)

@@ -528,6 +528,14 @@ impl CtlClient {
         }
     }
 
+    /// Raises the claim epoch of the mount, which signs the node grants of the daemon, and returns
+    /// the epoch in force. The daemon refuses a lower epoch with `vcs_claim_lost`.
+    pub fn rebind(&self, epoch: u64) -> StoreResult<u64> {
+        Ok(self
+            .call_as::<wire::EpochReply>(&Request::Rebind { epoch })?
+            .epoch)
+    }
+
     /// Lists the refs of the repo of the workspace.
     pub fn refs(&self) -> StoreResult<Vec<RefInfo>> {
         Ok(self

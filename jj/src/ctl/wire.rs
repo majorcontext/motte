@@ -159,6 +159,9 @@ pub enum Request {
     BlobClose {
         handle: String,
     },
+    Rebind {
+        epoch: u64,
+    },
     Changes,
     Dirty,
     Token,
@@ -229,6 +232,11 @@ pub(super) struct BlobChunk {
     pub size: u64,
     #[serde(default)]
     pub data: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct EpochReply {
+    pub epoch: u64,
 }
 
 #[derive(Debug, Deserialize)]

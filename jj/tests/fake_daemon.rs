@@ -13,7 +13,7 @@ use common::{FakeDaemon, Fixture, write_tree};
 use gix::objs::Kind;
 use jj_lib::object_id::ObjectId as _;
 use motte_jj::backend::NativeBackend;
-use motte_jj::ctl::{CtlClient, ObjectStore, hash_object};
+use motte_jj::ctl::{Code, CtlClient, ObjectStore, hash_object};
 use motte_jj::stores::{clear_drained, merge_remote, mirror, put_ops, read_heads, update_unsynced};
 
 fn blobs(n: usize) -> Vec<Vec<u8>> {
@@ -1099,4 +1099,13 @@ fn read_file_streams_a_blob_over_the_get_limit_and_checks_its_hash() {
         .objects
         .insert(id.to_string(), ("blob".into(), big.clone()));
     assert_eq!(read(&backend).unwrap(), big);
+}
+
+#[test]
+fn rebind_raises_the_epoch_and_a_lower_one_is_refused_as_claim_lost() {
+    let d = FakeDaemon::full();
+    let client = CtlClient::new(d.path());
+    assert_eq!(client.rebind(3).unwrap(), 3);
+    assert_eq!(client.rebind(3).unwrap(), 3);
+    assert!(client.rebind(2).unwrap_err().is(&Code::ClaimLost));
 }

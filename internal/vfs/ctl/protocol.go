@@ -24,6 +24,7 @@ const (
 	CodeStoreUnavailable Code = "store_unavailable"
 	CodeInternal         Code = Code(api.CodeInternal)
 	CodeObjectTooLarge   Code = Code(api.CodeObjectTooLarge)
+	CodeClaimLost        Code = Code(api.CodeClaimLost)
 )
 
 type request struct {
@@ -43,10 +44,12 @@ type request struct {
 	SHAs    []string     `json:"shas"`
 	MaxSize int64        `json:"max_size"`
 
-	Offset int64  `json:"offset"`
+	Offset *int64 `json:"offset"`
 	Length int64  `json:"length"`
-	Size   int64  `json:"size"`
+	Size   *int64 `json:"size"`
 	Handle string `json:"handle"`
+
+	Epoch uint64 `json:"epoch"`
 }
 
 // failure is the answer to a request that did not succeed. Ref is the stored ref of a lost ref swap.

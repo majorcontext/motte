@@ -58,6 +58,8 @@ pub struct State {
     pub op_objects: HashMap<(String, String), Vec<u8>>,
     /// The reports of the `workspace` op, as (head operation, commit, generation).
     pub reports: Vec<(String, String, i64)>,
+    /// The claim epoch in force, which `rebind` raises.
+    pub epoch: u64,
     /// Ops that answer `unknown_op`, like a daemon that lacks them.
     pub unsupported: BTreeSet<String>,
     /// Answers every error without a `code`, like a daemon that sends none.
@@ -131,6 +133,7 @@ impl FakeDaemon {
         let sock = dir.path().join("ctl.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         state.token = "b0:1".into();
+        state.epoch = 1;
         state.max_line = MAX_LINE_BYTES;
         let state = Arc::new(Mutex::new(state));
         let st = state.clone();
@@ -272,6 +275,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "refs" | "swapref" => refs(st, rq),
         "putop" | "getop" => op_object(st, rq),
         "workspace" => workspace(st, rq),
+        "rebind" => rebind(st, rq),
         "dirty" => Ok(
             json!({"boot": "b0", "token": st.token, "base_tree": st.base_tree, "entries": st.entries}),
         ),
@@ -300,6 +304,19 @@ fn putbatch(st: &mut State, rq: &Value) -> Answer {
         shas.push(store(st, &o["type"], &o["data"])?);
     }
     Ok(json!({"shas": shas}))
+}
+
+fn rebind(st: &mut State, rq: &Value) -> Answer {
+    let epoch = rq["epoch"].as_u64().filter(|e| *e > 0);
+    let epoch = epoch.ok_or_else(|| invalid("epoch must be 1 or more"))?;
+    if epoch < st.epoch {
+        return Err((
+            "vcs_claim_lost",
+            "epoch is below the epoch in force".to_owned(),
+        ));
+    }
+    st.epoch = epoch;
+    Ok(json!({"epoch": epoch}))
 }
 
 fn workspace(st: &mut State, rq: &Value) -> Answer {

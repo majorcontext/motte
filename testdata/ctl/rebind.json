@@ -1,0 +1,11 @@
+{
+  "group": "rebind",
+  "steps": [
+    {"name": "no epoch", "request": {"op": "rebind"}, "answer": {"err": "*", "code": "invalid_request"}},
+    {"name": "epoch 0", "request": {"op": "rebind", "epoch": 0}, "answer": {"err": "*", "code": "invalid_request"}},
+    {"name": "the epoch in force again is a no-op", "request": {"op": "rebind", "epoch": 1}, "answer": {"epoch": 1}},
+    {"name": "a higher epoch is taken", "request": {"op": "rebind", "epoch": 3}, "answer": {"epoch": 3}},
+    {"name": "a lower epoch is refused", "request": {"op": "rebind", "epoch": 2}, "answer": {"err": "*", "code": "vcs_claim_lost"}},
+    {"name": "the refusal did not move the epoch", "request": {"op": "rebind", "epoch": 3}, "answer": {"epoch": 3}}
+  ]
+}

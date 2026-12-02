@@ -11,11 +11,14 @@
     {"name": "a range that starts past the end is empty", "request": {"op": "readblob", "sha": "d96dc95707c20a371b14928ee42071f00e00b645", "offset": 6, "length": 1}, "answer": {"size": 6, "data": ""}},
     {"name": "the blob is in the store too", "request": {"op": "has", "shas": ["d96dc95707c20a371b14928ee42071f00e00b645"]}, "answer": {"present": [true]}},
     {"name": "a read of an absent blob", "request": {"op": "readblob", "sha": "1111111111111111111111111111111111111111", "offset": 0, "length": 1}, "answer": {"err": "*", "code": "vcs_not_found"}},
+    {"name": "a tree is no blob", "request": {"op": "readblob", "sha": "3faedcc988f608b8e4dcfd86f7841f043289f32d", "offset": 0, "length": 1}, "answer": {"err": "*", "code": "vcs_object_invalid"}},
     {"name": "a length of zero", "request": {"op": "readblob", "sha": "d96dc95707c20a371b14928ee42071f00e00b645", "offset": 0, "length": 0}, "answer": {"err": "*", "code": "invalid_request"}},
     {"name": "a second upload gets the next handle", "request": {"op": "blobopen", "size": 2}, "answer": {"handle": "b2"}},
     {"name": "bytes past the size end the upload", "request": {"op": "blobappend", "handle": "b2", "data": "YWJj"}, "answer": {"err": "*", "code": "invalid_request"}},
     {"name": "a third upload closed short", "request": {"op": "blobopen", "size": 4}, "answer": {"handle": "b3"}},
     {"name": "close with too few bytes", "request": {"op": "blobclose", "handle": "b3"}, "answer": {"err": "*", "code": "invalid_request"}},
+    {"name": "an open with no size", "request": {"op": "blobopen"}, "answer": {"err": "*", "code": "invalid_request"}},
+    {"name": "a read with no offset", "request": {"op": "readblob", "sha": "d96dc95707c20a371b14928ee42071f00e00b645", "length": 1}, "answer": {"err": "*", "code": "invalid_request"}},
     {"name": "a size over the limit", "request": {"op": "blobopen", "size": 268435457}, "answer": {"err": "*", "code": "invalid_request"}}
   ]
 }

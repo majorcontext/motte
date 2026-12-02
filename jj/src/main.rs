@@ -44,6 +44,11 @@ enum MotteCommand {
     Init(init_cmd::InitArgs),
     /// Show what the daemon reports as changed since the last sync
     Dirty,
+    /// Raise the claim epoch of the mount to the epoch that a claim of the store holds
+    Rebind {
+        #[arg(long)]
+        epoch: u64,
+    },
     /// Walk the whole mount, hash it like git, and compare with the working-copy commit's tree
     Verify,
     /// Upload the op log to the store, set the remote op heads to the local head, and print the
@@ -103,7 +108,21 @@ async fn run_custom_command(
         MotteCommand::Fetch(args) => fetch::run(ui, helper, args).await,
         MotteCommand::Follow(args) => follow_cmd::follow(ui, helper, args).await,
         MotteCommand::Dirty => dirty(ui, helper),
+        MotteCommand::Rebind { epoch } => rebind(ui, helper, epoch),
     }
+}
+
+fn rebind(ui: &mut Ui, helper: &CommandHelper, epoch: u64) -> Result<(), CommandError> {
+    let repo_path = helper
+        .workspace_loader()
+        .map(|l| l.repo_path().to_owned())
+        .unwrap_or_default();
+    let now = daemon(&repo_path)
+        .map_err(cmd_err)?
+        .rebind(epoch)
+        .map_err(cmd_err)?;
+    writeln!(ui.stdout(), "epoch={now}")?;
+    Ok(())
 }
 
 fn dirty(ui: &mut Ui, helper: &CommandHelper) -> Result<(), CommandError> {

@@ -9,7 +9,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 use common::FakeDaemon;
-use motte_jj::ctl::Request;
+use gix::objs::Kind;
+use motte_jj::ctl::{Request, hash_object};
 use serde_json::Value;
 
 fn fixtures() -> Vec<(String, Vec<Value>)> {
@@ -21,7 +22,7 @@ fn fixtures() -> Vec<(String, Vec<Value>)> {
         let steps = doc["steps"].as_array().unwrap().clone();
         out.push((doc["group"].as_str().unwrap().to_owned(), steps));
     }
-    assert!(out.len() >= 17, "the fixtures are missing");
+    assert!(out.len() >= 18, "the fixtures are missing");
     out
 }
 
@@ -68,6 +69,13 @@ fn give(d: &FakeDaemon, given: &str, step: &Value) {
 fn the_fake_daemon_answers_every_fixture_step_as_the_contract_says() {
     for (group, steps) in fixtures() {
         let d = FakeDaemon::full();
+        // The tree that the Go fixtures store: entry x of the blob "2".
+        let mut tree = b"100644 x\0".to_vec();
+        tree.extend_from_slice(hash_object(Kind::Blob, b"2").as_bytes());
+        d.state.lock().unwrap().objects.insert(
+            hash_object(Kind::Tree, &tree).to_string(),
+            ("tree".to_owned(), tree),
+        );
         let conn = UnixStream::connect(d.path()).unwrap();
         let (mut w, mut r) = (conn.try_clone().unwrap(), BufReader::new(conn));
         for step in steps {

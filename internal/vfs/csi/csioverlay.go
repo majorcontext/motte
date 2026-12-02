@@ -360,12 +360,17 @@ func writeBase(o overlayPaths, commit string) error {
 // steps in reverse order and keeps the volume directory.
 func (p *NodePlugin) mountVolume(ctx context.Context, req *csi.NodePublishVolumeRequest, pub volattr.Publication, tel telemetry.Telemetry, o overlayPaths, base gitpack.SHA, ctlDir string) (*volume, error) {
 	m := p.mountOps()
-	st := &store.HTTPStore{BaseURL: p.APIURL, Client: p.HTTP, Tel: tel, Grant: func(context.Context) (string, error) { return p.Grant(pub) }}
+	epoch := ctl.NewEpoch(pub.Epoch)
+	st := &store.HTTPStore{BaseURL: p.APIURL, Client: p.HTTP, Tel: tel, Grant: func(context.Context) (string, error) {
+		now := pub
+		now.Epoch = epoch.Load()
+		return p.Grant(now)
+	}}
 	cacheDir := filepath.Join(p.StateDir, "cache")
 	ll, err := m.openLower(ctx, lower.Config{
 		Store: st, CacheDir: cacheDir, UpperDir: o.upper, Base: base,
 		UID: p.UID, GID: p.GID, Cache: store.NewCache(st, cacheDir), Clock: p.Clock, Telemetry: tel,
-	})
+	}, epoch)
 	if errors.Is(err, store.ErrGrantRefused) {
 		return nil, status.Errorf(codes.PermissionDenied, "open %s: %v", pub.Repo, err)
 	}

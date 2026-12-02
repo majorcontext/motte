@@ -22,7 +22,7 @@ type mounter interface {
 	// probe checks that the process reads trusted.* attributes on the file system of the upper directory.
 	probe(upper string) error
 	// openLower opens the commit of cfg as a read-only lower layer.
-	openLower(ctx context.Context, cfg lower.Config) (lowerLayer, error)
+	openLower(ctx context.Context, cfg lower.Config, epoch *ctl.Epoch) (lowerLayer, error)
 	mountOverlay(target, options string) error
 	unmount(target string, flags int) error
 	mounts() ([]mountEntry, error)
@@ -41,12 +41,12 @@ type osMounter struct{}
 
 func (osMounter) probe(upper string) error { return upperdir.ProbeTrustedBeside(upper) }
 
-func (osMounter) openLower(ctx context.Context, cfg lower.Config) (lowerLayer, error) {
+func (osMounter) openLower(ctx context.Context, cfg lower.Config, epoch *ctl.Epoch) (lowerLayer, error) {
 	v, err := lower.New(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &fuseLower{v: v, ctl: &ctl.Server{Store: cfg.Store, Cache: v.Cache(), Workspace: v}}, nil
+	return &fuseLower{v: v, ctl: &ctl.Server{Store: cfg.Store, Cache: v.Cache(), Workspace: v, Epoch: epoch}}, nil
 }
 
 func (osMounter) mountOverlay(target, options string) error {
