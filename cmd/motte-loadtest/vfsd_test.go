@@ -28,8 +28,9 @@ func TestRawTreeRebuildsTheBytesThatNameAnEditedTree(t *testing.T) {
 	}
 }
 
-func TestTheVfsdScenarioMountsReadsSnapshotsAndLandsAgainstTheService(t *testing.T) {
-	t.Parallel()
+// loadFlags starts a service, generates a small repository in it and returns the flags that name them.
+func loadFlags(t *testing.T) []string {
+	t.Helper()
 	srv := testserver.Start(t)
 	der, err := x509.MarshalPKCS8PrivateKey(srv.Operator.Key)
 	if err != nil {
@@ -44,7 +45,37 @@ func TestTheVfsdScenarioMountsReadsSnapshotsAndLandsAgainstTheService(t *testing
 	if err := runGen(t.Context(), append(common, "-objects", "1500", "-files", "100")); err != nil {
 		t.Fatal(err)
 	}
-	if err := runLoad(t.Context(), append(common, "-scenario", "vfsd", "-c", "2", "-d", "2s", "-json", "-cold-rate", "0")); err != nil {
-		t.Fatal(err)
+	return common
+}
+
+func TestTheVfsdAndWritersScenariosRunAgainstTheService(t *testing.T) {
+	t.Parallel()
+	common := loadFlags(t)
+	run := func(t *testing.T, extra ...string) map[string]opReport {
+		var f runFlags
+		rep, err := loadReport(t.Context(), &f, append(append([]string{}, common...), append(extra, "-json")...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ops := map[string]opReport{}
+		for _, o := range rep.Ops {
+			ops[o.Op] = o
+		}
+		return ops
+	}
+	t.Run("vfsd mounts, reads, snapshots and lands", func(t *testing.T) {
+		t.Parallel()
+		run(t, "-scenario", "vfsd", "-c", "2", "-d", "2s", "-cold-rate", "0")
+	})
+	for _, via := range []string{"git", "node"} {
+		t.Run("writers push by "+via, func(t *testing.T) {
+			t.Parallel()
+			ops := run(t, "-scenario", "writers", "-via", via, "-c", "2", "-landers", "1", "-d", "3s", "-think", "0")
+			for _, name := range []string{"push", "visible", "fetch", "land"} {
+				if o := ops[name]; o.Count == 0 || o.Errors > 0 {
+					t.Errorf("%s: %+v, want steps and no errors", name, o)
+				}
+			}
+		})
 	}
 }

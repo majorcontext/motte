@@ -206,6 +206,9 @@ func TestEveryObjectStaysReachableThroughPushesAndMaintenance(t *testing.T) {
 	if st.CompactRuns == 0 || st.MergeRuns == 0 || st.Deleted == 0 {
 		t.Errorf("maintenance did nothing to be proud of: %+v", st)
 	}
+	if add, replace := st.ManifestSwaps[0], st.ManifestSwaps[1]; store.ManifestSteps[0] != "add" || add < 36 || replace == 0 || st.ManifestConflicts[0]+st.ManifestConflicts[1] != 0 {
+		t.Errorf("one writer swaps its manifest once for each push and never loses: %+v", st)
+	}
 }
 
 func TestReadingSmallObjectsOfABigPackCostsFewSmallRanges(t *testing.T) {

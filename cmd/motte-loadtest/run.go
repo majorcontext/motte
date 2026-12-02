@@ -35,6 +35,8 @@ type runFlags struct {
 	landRetries, editLines         int
 	editWhole, firstCold           bool
 	think                          time.Duration
+	via                            string
+	landers                        int
 }
 
 func (f runFlags) agentic() bool { return f.scenario == "agents" || f.scenario == "vfsd" }
@@ -77,6 +79,23 @@ type worker struct {
 
 func runLoad(ctx context.Context, args []string) error {
 	var f runFlags
+	rep, err := loadReport(ctx, &f, args)
+	if err != nil {
+		return err
+	}
+	if f.jsonOut {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		rep.print()
+	}
+	return nil
+}
+
+// loadReport runs the load that args describe against the service and returns its report. It sets f to the flags.
+func loadReport(ctx context.Context, fp *runFlags, args []string) (*report, error) {
+	f := *fp
+	defer func() { *fp = f }()
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.StringVar(&f.url, "url", "http://127.0.0.1:8080", "service base URL")
 	fs.StringVar(&f.key, "key", "motte.key", "Ed25519 PKCS#8 PEM key")
@@ -90,7 +109,7 @@ func runLoad(ctx context.Context, args []string) error {
 	fs.DurationVar(&f.duration, "d", 30*time.Second, "run time")
 	fs.Uint64Var(&f.seed, "seed", 2, "random seed")
 	fs.BoolVar(&f.jsonOut, "json", false, "print the report as JSON")
-	fs.StringVar(&f.scenario, "scenario", "mix", "mix (the weighted micro-operations), agents (one coding-agent session per client, with git clones, fetches and pushes) or vfsd (one agent per client that mounts a lazy workspace through the daemon: bulk tree reads, blob read-ahead, object uploads and ref swaps)")
+	fs.StringVar(&f.scenario, "scenario", "mix", "mix (the weighted micro-operations), agents (one coding-agent session per client, with git clones, fetches and pushes), writers (one client per writer that pushes small unique commits to its own branch and measures when they are readable) or vfsd (one agent per client that mounts a lazy workspace through the daemon: bulk tree reads, blob read-ahead, object uploads and ref swaps)")
 	fs.StringVar(&f.mainRef, "main-ref", "lt/main", "agents: the ref that agents start from and land on")
 	fs.Float64Var(&f.skew, "skew", 0.8, "agents: Zipf exponent of file and directory popularity; 0 is uniform")
 	fs.IntVar(&f.cluster, "cluster", 3, "agents: leaf directories in the task cluster of an agent")
@@ -103,21 +122,23 @@ func runLoad(ctx context.Context, args []string) error {
 	fs.BoolVar(&f.editWhole, "edit-whole", false, "agents: rewrite each edited file as a whole instead of changing a region of it")
 	fs.Float64Var(&f.coldRate, "cold-rate", 0.05, "agents: chance that a task starts from a cold partial clone")
 	fs.BoolVar(&f.firstCold, "first-cold", false, "agents: apply -cold-rate to the first task of an agent too")
+	fs.StringVar(&f.via, "via", "git", "writers: git (push by git receive-pack) or node (upload objects and swap the ref with a node grant, as the workspace daemon does)")
+	fs.IntVar(&f.landers, "landers", 0, "writers: extra clients that land on -main-ref the whole time, as a land train does")
 	fs.DurationVar(&f.think, "think", 50*time.Millisecond, "agents: mean pause between steps")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return nil, err
 	}
 	e, err := setup(ctx, f)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var ops opSet
 	if f.scenario == "mix" {
 		if ops, err = e.pickOps(f.mix); err != nil {
-			return err
+			return nil, err
 		}
-	} else if !f.agentic() {
-		return fmt.Errorf("unknown scenario %q", f.scenario)
+	} else if !f.agentic() && f.scenario != "writers" {
+		return nil, fmt.Errorf("unknown scenario %q", f.scenario)
 	}
 	hot := newHotSet(e.shape, f.skew)
 	before := scrape(f.url)
@@ -125,13 +146,35 @@ func runLoad(ctx context.Context, args []string) error {
 	start := time.Now()
 	rctx, cancel := context.WithTimeout(ctx, f.duration)
 	defer cancel()
-	outs := make([][]outcome, f.conc)
+	clients := f.conc
+	if f.scenario == "writers" {
+		clients += f.landers
+	}
+	outs := make([][]outcome, clients)
 	var wg sync.WaitGroup
-	for i := range f.conc {
+	for i := range clients {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			w := &worker{id: i, rng: rand.New(rand.NewPCG(f.seed, uint64(i)+100))}
+			record := func(op string, d time.Duration, err error, conflict bool) {
+				if conflict {
+					err = nil
+				}
+				oc := outcome{op: op, d: d, conflict: conflict}
+				if err != nil {
+					oc.err = errClass(err)
+				}
+				outs[i] = append(outs[i], oc)
+			}
+			switch {
+			case f.scenario == "writers" && i >= f.conc:
+				e.lander(rctx, ctx, w, record)
+				return
+			case f.scenario == "writers":
+				e.writerLoop(rctx, ctx, w, record)
+				return
+			}
 			if f.agentic() {
 				e.agentLoop(rctx, ctx, w, hot, func(op string, d time.Duration, err error, conflict bool) {
 					if conflict {
@@ -172,16 +215,14 @@ func runLoad(ctx context.Context, args []string) error {
 	rep := buildReport(f, e.m, elapsed, outs, before, scrape(f.url), ws.stop())
 	rep.Applied = map[string]string{}
 	fs.Visit(func(fl *flag.Flag) { rep.Applied[fl.Name] = fl.Value.String() })
+	if f.scenario == "writers" {
+		rep.Applied["scenario"], rep.Applied["via"] = f.scenario, f.via
+		rep.Applied["landers"], rep.Applied["think"] = strconv.Itoa(f.landers), f.think.String()
+	}
 	if f.agentic() {
 		rep.Agents = e.agents.report(elapsed, rep.Server)
 	}
-	if f.jsonOut {
-		b, _ := json.MarshalIndent(rep, "", "  ")
-		fmt.Println(string(b))
-	} else {
-		rep.print()
-	}
-	return nil
+	return &rep, nil
 }
 
 func errClass(err error) string {
@@ -256,8 +297,10 @@ func (e *env) ensureRef(ctx context.Context, name string) error {
 	if _, err := e.merge.Ref(ctx, name); err == nil {
 		return nil
 	}
-	_, err := e.merge.SwapRef(ctx, name, 0, e.m.Tip)
-	return err
+	if _, err := e.merge.SwapRef(ctx, name, 0, e.m.Tip); err != nil && !errors.Is(err, client.ErrGenerationConflict) {
+		return err
+	}
+	return nil
 }
 
 type opSet struct {
@@ -329,7 +372,7 @@ func buildReport(f runFlags, m Manifest, el time.Duration, outs [][]outcome, bef
 	}
 	r := report{Flags: f, Manifest: m, Seconds: el.Seconds(), Watch: w, Server: map[string]float64{}}
 	for k, v := range after {
-		if strings.HasSuffix(k, "_total") {
+		if strings.Contains(k, "_total") {
 			r.Server[k] = v - before[k]
 		} else {
 			r.Server[k] = v
@@ -373,7 +416,9 @@ func buildReport(f runFlags, m Manifest, el time.Duration, outs [][]outcome, bef
 
 func (r report) print() {
 	what := "mix=" + r.Flags.mix
-	if r.Flags.agentic() {
+	if r.Flags.scenario == "writers" {
+		what = fmt.Sprintf("scenario=writers via=%s landers=%d think=%s", r.Flags.via, r.Flags.landers, r.Flags.think)
+	} else if r.Flags.agentic() {
 		what = fmt.Sprintf("scenario="+r.Flags.scenario+" skew=%.2f cluster=%d commits=%d push-every=%d think=%s cold=%.2f", r.Flags.skew, r.Flags.cluster, r.Flags.commits, r.Flags.pushEvery, r.Flags.think, r.Flags.coldRate)
 	}
 	fmt.Printf("repo %s objects=%d commits=%d packs=%d c=%d %s %.0fs\n", r.Manifest.Repo, r.Manifest.Objects, r.Manifest.Commits, r.Manifest.Packs, r.Flags.conc, what, r.Seconds)

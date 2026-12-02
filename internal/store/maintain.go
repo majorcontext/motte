@@ -44,15 +44,18 @@ type maintStats struct {
 	compactRuns, compactBytes, compactObjects atomic.Int64
 	mergeRuns, mergeObjects                   atomic.Int64
 	deleted, failures                         atomic.Int64
+	manifestSwaps, manifestConflicts          [manifestSteps]atomic.Int64
 	mu                                        sync.Mutex
 	layers                                    map[string]int
 }
 
-// MaintStats counts the work of Maintain, and the layers of the repos that it has seen.
+// MaintStats counts the work of Maintain, the layers of the repos that it has seen, and the swaps of manifests that
+// every writer and Maintain made.
 type MaintStats struct {
 	CompactRuns, CompactBytes, CompactObjects int64
 	MergeRuns, MergeObjects                   int64
 	Deleted, Failures                         int64
+	ManifestSwaps, ManifestConflicts          [manifestSteps]int64
 	Repos, LayersMax, LayersSum               int64
 }
 
@@ -62,6 +65,9 @@ func (s *Service) MaintStats() MaintStats {
 	out := MaintStats{
 		CompactRuns: st.compactRuns.Load(), CompactBytes: st.compactBytes.Load(), CompactObjects: st.compactObjects.Load(),
 		MergeRuns: st.mergeRuns.Load(), MergeObjects: st.mergeObjects.Load(), Deleted: st.deleted.Load(), Failures: st.failures.Load(),
+	}
+	for i := range manifestSteps {
+		out.ManifestSwaps[i], out.ManifestConflicts[i] = st.manifestSwaps[i].Load(), st.manifestConflicts[i].Load()
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -301,7 +307,7 @@ func (s *Service) replace(ctx context.Context, repo Repo, old []midx.Entry, add 
 	for _, e := range old {
 		gone[e.Key] = true
 	}
-	return s.updateManifest(ctx, repo, func(m *midx.Manifest) (bool, error) {
+	return s.updateManifest(ctx, repo, stepReplace, func(m *midx.Manifest) (bool, error) {
 		var out []midx.Entry
 		found, at := 0, -1
 		for _, e := range m.Layers {

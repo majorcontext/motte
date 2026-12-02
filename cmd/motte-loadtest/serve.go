@@ -13,8 +13,10 @@ import (
 	"github.com/majorcontext/motte/grant"
 	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/bucket/fs"
+	"github.com/majorcontext/motte/internal/meta/postgres"
 	"github.com/majorcontext/motte/internal/server"
 	mstore "github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/meta"
 	"github.com/majorcontext/motte/meta/sqlite"
 )
 
@@ -57,14 +59,36 @@ func (s slowBucket) Version(ctx context.Context, key string) (string, error) {
 	return s.Store.Version(ctx, key)
 }
 
+// slowMeta adds -db-latency to each read and swap of a manifest, to stand in for a database that is a network hop away.
+type slowMeta struct {
+	meta.Store
+	d time.Duration
+}
+
+func (s slowMeta) Manifest(ctx context.Context, repo string) (meta.Manifest, error) {
+	if err := (slowBucket{d: s.d}).wait(ctx); err != nil {
+		return meta.Manifest{}, err
+	}
+	return s.Store.Manifest(ctx, repo)
+}
+
+func (s slowMeta) SwapManifest(ctx context.Context, repo string, expect int64, body []byte) (int64, error) {
+	if err := (slowBucket{d: s.d}).wait(ctx); err != nil {
+		return 0, err
+	}
+	return s.Store.SwapManifest(ctx, repo, expect, body)
+}
+
 func runServe(ctx context.Context, args []string) error {
 	fs2 := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := fs2.String("listen", "127.0.0.1:8080", "listen address")
 	keyFile := fs2.String("key", "motte.key", "Ed25519 PKCS#8 PEM key")
 	kid := fs2.String("kid", "local", "key ID")
 	db := fs2.String("sqlite", "motte.db", "SQLite database file")
+	pg := fs2.String("postgres", "", "PostgreSQL DSN; it replaces -sqlite")
 	dir := fs2.String("bucket", "objects", "directory of the filesystem bucket")
 	latency := fs2.Duration("latency", 0, "wait added to each read of the bucket")
+	dbLatency := fs2.Duration("db-latency", 0, "wait added to each read and swap of a manifest, as a database across a network adds")
 	compaction := fs2.Bool("compaction", true, "run maintenance of packs and layers")
 	if err := fs2.Parse(args); err != nil {
 		return err
@@ -73,11 +97,22 @@ func runServe(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	meta, err := sqlite.Open(ctx, *db)
-	if err != nil {
-		return err
+	var ms meta.Store
+	if *pg != "" {
+		p, err := postgres.Open(ctx, *pg)
+		if err != nil {
+			return err
+		}
+		defer p.Close()
+		ms = p
+	} else {
+		sq, err := sqlite.Open(ctx, *db)
+		if err != nil {
+			return err
+		}
+		defer sq.Close()
+		ms = sq
 	}
-	defer meta.Close()
 	root, err := fs.New(*dir)
 	if err != nil {
 		return err
@@ -86,10 +121,13 @@ func runServe(ctx context.Context, args []string) error {
 	if *latency > 0 {
 		store = slowBucket{store, *latency}
 	}
+	if *dbLatency > 0 {
+		ms = slowMeta{ms, *dbLatency}
+	}
 	pub := priv.Key.Public().(ed25519.PublicKey)
 	scopes := []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWrite, grant.ScopeImport, grant.ScopeOperator, grant.ScopeMerge}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	srv := server.New(server.Config{Meta: meta, Bucket: store, Verifier: grant.NewVerifier(grant.Key{Kid: *kid, Public: pub, Scopes: scopes}), Logger: log, Warm: true, RangeCacheBytes: mstore.DefaultRangeCacheBytes})
+	srv := server.New(server.Config{Meta: ms, Bucket: store, Verifier: grant.NewVerifier(grant.Key{Kid: *kid, Public: pub, Scopes: scopes}), Logger: log, Warm: true, RangeCacheBytes: mstore.DefaultRangeCacheBytes})
 	go func() { _ = srv.Run(ctx) }()
 	go srv.Warm(ctx)
 	if *compaction {

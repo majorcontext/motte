@@ -271,9 +271,19 @@ func indexEntry(p midx.Pack, objects int) midx.Entry {
 
 const manifestRetries = 64
 
+// The steps that write a manifest, for the counters of its swaps: a write adds a pack, and maintenance replaces layers.
+const (
+	stepAdd = iota
+	stepReplace
+	manifestSteps
+)
+
+// ManifestSteps names the steps of MaintStats.ManifestSwaps.
+var ManifestSteps = [manifestSteps]string{stepAdd: "add", stepReplace: "replace"}
+
 // updateManifest applies f to the current manifest and stores the result with a compare and swap, again on a lost
 // swap. f returns false to leave the manifest as it is. f may run more than once.
-func (s *Service) updateManifest(ctx context.Context, repo Repo, f func(*midx.Manifest) (bool, error)) error {
+func (s *Service) updateManifest(ctx context.Context, repo Repo, step int, f func(*midx.Manifest) (bool, error)) error {
 	for range manifestRetries {
 		m, gen, err := s.loadManifest(ctx, repo)
 		if err != nil {
@@ -287,9 +297,12 @@ func (s *Service) updateManifest(ctx context.Context, repo Repo, f func(*midx.Ma
 		if err != nil {
 			return err
 		}
-		if _, err := s.index.SwapManifest(ctx, repo.String(), gen, body); !errors.Is(err, meta.ErrManifestStale) {
+		_, err = s.index.SwapManifest(ctx, repo.String(), gen, body)
+		s.stats.manifestSwaps[step].Add(1)
+		if !errors.Is(err, meta.ErrManifestStale) {
 			return err
 		}
+		s.stats.manifestConflicts[step].Add(1)
 	}
 	return fmt.Errorf("store: manifest of %s changes too fast", repo)
 }
@@ -319,7 +332,7 @@ func (s *Service) addPack(ctx context.Context, repo Repo, pk midx.Pack, idx []by
 		}
 	}
 	added := false
-	err = s.updateManifest(ctx, repo, func(m *midx.Manifest) (bool, error) {
+	err = s.updateManifest(ctx, repo, stepAdd, func(m *midx.Manifest) (bool, error) {
 		added = false
 		for i, l := range m.Layers {
 			if class == midx.ClassLarge && slices.ContainsFunc(l.Packs, func(p midx.Pack) bool { return p.ID == pk.ID }) {

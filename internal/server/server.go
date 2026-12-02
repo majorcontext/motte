@@ -249,6 +249,11 @@ func (s *Server) registerCacheMetrics() {
 	mcounter("motte_layer_merge_objects_total", "Records that layer merges read.", func(m store.MaintStats) int64 { return m.MergeObjects })
 	mcounter("motte_retired_files_deleted_total", "Retired pack and layer files deleted after their grace.", func(m store.MaintStats) int64 { return m.Deleted })
 	mcounter("motte_maintenance_failures_total", "Maintenance passes of a repository that failed.", func(m store.MaintStats) int64 { return m.Failures })
+	for i, step := range store.ManifestSteps {
+		l := prometheus.Labels{"step": step}
+		s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "motte_manifest_swaps_total", Help: "Compare-and-swap writes of a manifest, by the step that made them: add (a write adds a pack) or replace (maintenance replaces layers).", ConstLabels: l}, func() float64 { return float64(s.objects.MaintStats().ManifestSwaps[i]) }))
+		s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "motte_manifest_swap_conflicts_total", Help: "Writes of a manifest that lost the compare-and-swap and ran again, by step.", ConstLabels: l}, func() float64 { return float64(s.objects.MaintStats().ManifestConflicts[i]) }))
+	}
 	mgauge("motte_manifest_layers_max", "Most layers of any repository that maintenance has seen.", func(m store.MaintStats) int64 { return m.LayersMax })
 	mgauge("motte_manifest_layers_sum", "Layers of all repositories that maintenance has seen.", func(m store.MaintStats) int64 { return m.LayersSum })
 	mgauge("motte_manifest_repos", "Repositories that maintenance has seen.", func(m store.MaintStats) int64 { return m.Repos })
