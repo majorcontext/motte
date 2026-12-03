@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -75,6 +77,9 @@ func TestWriteNewKeyMakesAPairAndKeepsFiles(t *testing.T) {
 	if err := WriteNewKey(&out, path); err == nil {
 		t.Error("an existing public key file was replaced")
 	}
+	if err := WriteNewKey(&out, os.DevNull); err != nil {
+		t.Errorf("a device as the public key target: %v", err)
+	}
 }
 
 func TestAnUnusableKeySignsNothingAndPanicsNowhere(t *testing.T) {
@@ -90,5 +95,28 @@ func TestAnUnusableKeySignsNothingAndPanicsNowhere(t *testing.T) {
 	}
 	if _, err := ParsePrivate(base64.StdEncoding.EncodeToString(make([]byte, ed25519.PrivateKeySize))); err == nil {
 		t.Error("a 64-byte key that does not match its seed parsed")
+	}
+}
+
+func TestWriteNewKeySendsThePublicKeyToAPipe(t *testing.T) {
+	t.Parallel()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := WriteNewKey(&out, fmt.Sprintf("/dev/fd/%d", w.Fd())); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	pub, _ := io.ReadAll(r)
+	k, err := ParsePrivate(out.String())
+	if err != nil || string(pub) != k.Public().String()+"\n" {
+		t.Errorf("public key on the pipe %q, private key error %v", pub, err)
+	}
+	regular, _ := os.Create(filepath.Join(t.TempDir(), "f"))
+	defer regular.Close()
+	if err := WriteNewKey(&out, fmt.Sprintf("/dev/fd/%d", regular.Fd())); err == nil {
+		t.Error("a descriptor of a regular file was written")
 	}
 }
