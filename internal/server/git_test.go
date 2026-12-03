@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
@@ -120,7 +121,9 @@ func gitCloneFetchAndPush(t *testing.T, on backend) {
 	g := newGitEnvOn(t, on)
 	read, write := g.readGrant(g.text), g.WriteGrant(t, g.text)
 	reader, writer := g.tracedClone(read), g.clone(write)
-	g.commit(writer, "big.txt", bigText(2000, "one\n"))
+	random := make([]byte, 3<<20)
+	rand.Read(random)
+	g.commit(writer, "big.txt", string(random)+"one\n")
 	g.git(writer, true, "push", "-q", "origin", "HEAD:main")
 	g.commit(writer, "big.txt", bigText(2000, "two\n"))
 	g.git(writer, true, "push", "-q", "origin", "HEAD:refs/heads/feature/x")

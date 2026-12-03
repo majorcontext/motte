@@ -408,6 +408,10 @@ func (s *Server) receivePack(w http.ResponseWriter, r *http.Request, c call) err
 	}
 	hold := s.holding(r, pushCost(bodyLen, 0), release)
 	defer hold.drop()
+	if string(body) == "0000" {
+		gitHeaders(w, "application/x-git-receive-pack-result")
+		return nil
+	}
 	push, err := gitproto.ParsePush(body)
 	if err != nil {
 		return err
