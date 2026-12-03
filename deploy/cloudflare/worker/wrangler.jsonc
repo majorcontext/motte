@@ -1,0 +1,31 @@
+{
+  "name": "motte",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-11-17",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "containers": [
+    {
+      "class_name": "MotteContainer",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "base": {
+          "dockerfile": "../../../images/motte/Dockerfile",
+          "build_context": "../../.."
+        }
+      }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "MOTTE", "class_name": "MotteContainer" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MotteContainer"] }],
+  "vars": {
+    "R2_ACCOUNT_ID": "",
+    "R2_BUCKET": "motte-packs"
+  },
+  "services": [{ "binding": "D1PROXY", "service": "motte-d1proxy" }],
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
+  "observability": { "enabled": true }
+}

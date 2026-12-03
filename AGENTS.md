@@ -38,7 +38,7 @@ Test time differs by machine, so the repository limits the causes of slow tests 
 - Put each external provider behind an interface that the consumer owns. See `docs/architecture.md` "Provider seams".
 - Give each seam a conformance suite that every implementation runs, and at least two implementations. A local or in-memory implementation counts.
 - Import a provider SDK only in an implementation package or under `cmd/`.
-- Name a provider host only in a file of `testdata/provider-hosts.txt`.
+- Name a provider host only in a file of `testdata/provider-hosts.txt`. A non-Go file under `deploy/` may name a provider host without a listing; a Go file under `deploy/` follows this rule. The YAML scan covers only `.github` and `charts`.
 - Update the seams table in the same diff as a change to a seam.
 - A seam that does not meet the rule is a gap row in the table and a line of `testdata/seam-gaps.txt`. The list only shrinks.
 - `seams` of `majorcontext/tools` enforces these rules in `go test`.

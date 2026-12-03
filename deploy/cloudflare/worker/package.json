@@ -1,0 +1,15 @@
+{
+  "name": "motte-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc -p .",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261129.1",
+    "typescript": "^5.6.0",
+    "wrangler": "^4.0.0"
+  }
+}
