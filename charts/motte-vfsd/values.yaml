@@ -21,7 +21,7 @@ apiURL: ""
 allowedNamespaces: []
 
 # grantKeySecret names the Secret that holds the node signing key: a JSON
-# document {"kid": "...", "key": "<base64 Ed25519 private key or 32-byte seed>"}.
+# document {"kid": "...", "key": "PKCS#8 PEM of an ML-DSA-65 or Ed25519 private key>"}.
 # The store must trust the public key for the scope "node". The daemon signs a
 # node grant with the key when the kubelet publishes a volume. Create the Secret
 # in the release namespace. That namespace needs the privileged Pod Security

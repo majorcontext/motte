@@ -3,6 +3,7 @@ package nodegrant
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,12 +11,22 @@ import (
 	"time"
 
 	"github.com/majorcontext/motte/grant"
+	"github.com/majorcontext/motte/signing"
 	"github.com/majorcontext/motte/volume"
 )
 
 func TestLoadAndMint(t *testing.T) {
 	t.Parallel()
-	pub, priv, _ := ed25519.GenerateKey(nil)
+	edPub, priv, _ := ed25519.GenerateKey(nil)
+	ml, err := signing.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mlPEM, err := ml.PEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mlDoc, _ := json.Marshal(map[string]string{"kid": "k1", "key": string(mlPEM)})
 	b64 := base64.StdEncoding.EncodeToString
 	write := func(doc string) string {
 		p := filepath.Join(t.TempDir(), "key")
@@ -27,7 +38,12 @@ func TestLoadAndMint(t *testing.T) {
 	for name, doc := range map[string]string{
 		"private key": fmt.Sprintf(`{"kid":"k1","key":%q}`, b64(priv)),
 		"seed":        fmt.Sprintf(`{"kid":"k1","key":%q}`, b64(priv.Seed())),
+		"ml-dsa pem":  string(mlDoc),
 	} {
+		pub := signing.FromEd25519Public(edPub)
+		if name == "ml-dsa pem" {
+			pub = ml.Public()
+		}
 		m, err := Load(write(doc))
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)

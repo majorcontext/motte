@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -58,7 +56,7 @@ func (o *benchOpts) register(fs *flag.FlagSet) {
 	exe, _ := os.Executable()
 	fs.StringVar(&o.docker, "docker", "docker", "the docker command, such as \"sudo docker\"")
 	fs.StringVar(&o.loadtest, "loadtest", exe, "linux binary of motte-loadtest that the client container runs")
-	fs.StringVar(&o.keyFile, "key", "motte.key", "Ed25519 PKCS#8 key file; its public key is the trusted key of the service")
+	fs.StringVar(&o.keyFile, "key", "motte.key", "PKCS#8 key file; its public key is the trusted key of the service")
 	fs.StringVar(&o.bucket, "bucket", "", "the Google Cloud Storage bucket of the service; it uses the credentials of the host")
 	fs.StringVar(&o.out, "out", "bench", "output directory")
 	fs.StringVar(&o.group, "group", "g", "group name of the arms")
@@ -194,8 +192,8 @@ func publicKey(keyFile string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	pub := s.Key.Public().(ed25519.PublicKey)
-	keys := []map[string]any{{"kid": "local", "key": base64.StdEncoding.EncodeToString(pub), "scopes": []string{"node", "read", "write", "import", "operator", "merge"}}}
+	pub := s.Key.Public()
+	keys := []map[string]any{{"kid": "local", "key": pub.String(), "scopes": []string{"node", "read", "write", "import", "operator", "merge"}}}
 	b, _ := json.Marshal(keys)
 	return string(b), nil
 }

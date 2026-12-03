@@ -23,6 +23,8 @@ func runCLI(ctx context.Context, name string, args []string, getenv func(string)
 		return runToken(ctx, args, getenv, stdout, stderr), true
 	case "operator-grant":
 		return runMint(args, stdout, stderr), true
+	case "keygen":
+		return runKeygen(args, stdout, stderr), true
 	case "login":
 		return runLogin(ctx, args, getenv, stdout, stderr), true
 	}

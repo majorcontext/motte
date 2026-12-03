@@ -2,8 +2,6 @@
 package nodegrant
 
 import (
-	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +9,7 @@ import (
 	"time"
 
 	"github.com/majorcontext/motte/grant"
+	"github.com/majorcontext/motte/signing"
 	"github.com/majorcontext/motte/volume"
 )
 
@@ -23,8 +22,8 @@ type Minter struct {
 	now    func() time.Time
 }
 
-// Load reads a key file: JSON {"kid","key"}, where key is the standard base64 of an Ed25519 private key or of its
-// 32-byte seed.
+// Load reads a key file: JSON {"kid","key"}, where key is a PKCS#8 PEM block of an Ed25519 or
+// ML-DSA-65 private key, or the standard base64 of an Ed25519 private key or of its 32-byte seed.
 func Load(path string) (*Minter, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -34,18 +33,11 @@ func Load(path string) (*Minter, error) {
 	if err := json.Unmarshal(raw, &k); err != nil || k.Kid == "" {
 		return nil, errors.New("grant key file: want JSON with kid and key")
 	}
-	b, err := base64.StdEncoding.DecodeString(k.Key)
+	key, err := signing.ParsePrivate(k.Key)
 	if err != nil {
 		return nil, fmt.Errorf("grant key file: key: %w", err)
 	}
-	switch len(b) {
-	case ed25519.SeedSize:
-		b = ed25519.NewKeyFromSeed(b)
-	case ed25519.PrivateKeySize:
-	default:
-		return nil, errors.New("grant key file: key is not an Ed25519 private key or seed")
-	}
-	return &Minter{signer: grant.Signer{Kid: k.Kid, Key: b}, now: time.Now}, nil
+	return &Minter{signer: grant.Signer{Kid: k.Kid, Key: key}, now: time.Now}, nil
 }
 
 // Mint returns a node grant for the workspace, epoch and repository of pub. It fails when the claims are incomplete.

@@ -234,7 +234,7 @@ func runGen(ctx context.Context, args []string) error {
 	var f genFlags
 	fs := flag.NewFlagSet("gen", flag.ContinueOnError)
 	fs.StringVar(&f.url, "url", "http://127.0.0.1:8080", "service base URL")
-	fs.StringVar(&f.key, "key", "motte.key", "Ed25519 PKCS#8 PEM key")
+	fs.StringVar(&f.key, "key", "motte.key", "PKCS#8 PEM key")
 	fs.StringVar(&f.kid, "kid", "local", "key ID")
 	fs.StringVar(&f.out, "out", "lt", "output directory of the manifest and samples")
 	fs.IntVar(&f.objects, "objects", 1000000, "objects to generate")

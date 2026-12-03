@@ -2,7 +2,6 @@ package server_test
 
 import (
 	"context"
-	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -125,7 +124,8 @@ func TestMergeGrantStaysInItsRepoAndCheckedKey(t *testing.T) {
 // mergeWithoutRefs signs a merge grant that names no refs, which Mint refuses to make.
 func mergeWithoutRefs(s *testserver.Server, repo string) string {
 	payload := base64.RawURLEncoding.EncodeToString(fmt.Appendf(nil, `{"kid":%q,"scope":"merge","repo":%q,"exp":%d}`, s.Operator.Kid, repo, s.Expire.Unix()))
-	return "mg1." + payload + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(s.Operator.Key, []byte(payload)))
+	sign, _ := s.Operator.Key.Sign(grant.Context, []byte(payload))
+	return "mg1." + payload + "." + base64.RawURLEncoding.EncodeToString(sign)
 }
 
 func TestMainOfANewRepoIsNotProtected(t *testing.T) {

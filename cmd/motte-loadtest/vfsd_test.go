@@ -2,10 +2,8 @@ package main
 
 import (
 	"bytes"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/pem"
 	"os"
 	"path/filepath"
 	"testing"
@@ -32,13 +30,13 @@ func TestRawTreeRebuildsTheBytesThatNameAnEditedTree(t *testing.T) {
 func loadFlags(t *testing.T) []string {
 	t.Helper()
 	srv := testserver.Start(t)
-	der, err := x509.MarshalPKCS8PrivateKey(srv.Operator.Key)
+	pemKey, err := srv.Operator.Key.PEM()
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
 	key := filepath.Join(dir, "key.pem")
-	if err := os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+	if err := os.WriteFile(key, pemKey, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	common := []string{"-url", srv.URL, "-key", key, "-kid", srv.Operator.Kid, "-out", dir}

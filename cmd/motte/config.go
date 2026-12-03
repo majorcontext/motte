@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +14,7 @@ import (
 	"github.com/majorcontext/motte/identity/oidc"
 	"github.com/majorcontext/motte/internal/bucket/s3"
 	"github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/signing"
 )
 
 func loadS3(getenv func(string) string, c *config) error {
@@ -255,9 +254,9 @@ func parseKeys(text string) ([]grant.Key, error) {
 	}
 	keys := make([]grant.Key, len(raw))
 	for i, k := range raw {
-		pub, err := base64.StdEncoding.DecodeString(k.Key)
-		if err != nil || len(pub) != ed25519.PublicKeySize || k.Kid == "" || len(k.Scopes) == 0 {
-			return nil, fmt.Errorf("MOTTE_TRUSTED_KEYS entry %d is not a kid, an Ed25519 public key and scopes", i)
+		pub, err := signing.ParsePublic(k.Key)
+		if err != nil || k.Kid == "" || len(k.Scopes) == 0 {
+			return nil, fmt.Errorf("MOTTE_TRUSTED_KEYS entry %d is not a kid, an Ed25519 or ML-DSA-65 public key and scopes", i)
 		}
 		for _, sc := range k.Scopes {
 			if !sc.Valid() {

@@ -3,8 +3,6 @@ package testserver
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -27,6 +25,7 @@ import (
 	"github.com/majorcontext/motte/internal/testhook"
 	"github.com/majorcontext/motte/meta"
 	"github.com/majorcontext/motte/meta/sqlite"
+	"github.com/majorcontext/motte/signing"
 	"github.com/majorcontext/tools/testcount"
 )
 
@@ -193,8 +192,15 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 		}
 		bkt = root.Bucket("motte")
 	}
-	cpPub, cpKey, _ := ed25519.GenerateKey(rand.Reader)
-	nodePub, nodeKey, _ := ed25519.GenerateKey(rand.Reader)
+	cpKey, err := signing.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeKey, err := signing.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpPub, nodePub := cpKey.Public(), nodeKey.Public()
 	verifier := grant.NewVerifier(
 		grant.Key{Kid: "cp", Public: cpPub, Scopes: []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWrite, grant.ScopeImport, grant.ScopeOperator, grant.ScopeMerge}},
 		grant.Key{Kid: "node", Public: nodePub, Scopes: []grant.Scope{grant.ScopeNode}})

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -82,7 +81,7 @@ func (s slowMeta) SwapManifest(ctx context.Context, repo string, expect int64, b
 func runServe(ctx context.Context, args []string) error {
 	fs2 := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := fs2.String("listen", "127.0.0.1:8080", "listen address")
-	keyFile := fs2.String("key", "motte.key", "Ed25519 PKCS#8 PEM key")
+	keyFile := fs2.String("key", "motte.key", "PKCS#8 PEM key")
 	kid := fs2.String("kid", "local", "key ID")
 	db := fs2.String("sqlite", "motte.db", "SQLite database file")
 	pg := fs2.String("postgres", "", "PostgreSQL DSN; it replaces -sqlite")
@@ -124,7 +123,7 @@ func runServe(ctx context.Context, args []string) error {
 	if *dbLatency > 0 {
 		ms = slowMeta{ms, *dbLatency}
 	}
-	pub := priv.Key.Public().(ed25519.PublicKey)
+	pub := priv.Key.Public()
 	scopes := []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWrite, grant.ScopeImport, grant.ScopeOperator, grant.ScopeMerge}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	srv := server.New(server.Config{Meta: ms, Bucket: store, Verifier: grant.NewVerifier(grant.Key{Kid: *kid, Public: pub, Scopes: scopes}), Logger: log, Warm: true, RangeCacheBytes: mstore.DefaultRangeCacheBytes})

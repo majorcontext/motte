@@ -2,7 +2,6 @@
 package grant
 
 import (
-	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/majorcontext/motte/internal/refname"
+	"github.com/majorcontext/motte/signing"
 )
 
 // ErrGrant is the one error of a rejected grant. It never says why.
@@ -36,7 +36,13 @@ func (s Scope) Valid() bool {
 	return false
 }
 
-const prefix = "mg1."
+const (
+	prefix = "mg1."
+	// Context separates a grant signature from every other signature of the same key.
+	Context = "motte-grant-v1"
+	// MaxTokenBytes is the longest grant that Mint makes and Verify reads.
+	MaxTokenBytes = 32 << 10
+)
 
 // Claims name what a bearer may do. Epoch is the claim epoch of the workspace
 // when the grant was minted. Subject is for traces and grants nothing.
@@ -81,10 +87,10 @@ func (c Claims) valid() bool {
 	return false
 }
 
-// Signer mints grants with an Ed25519 private key.
+// Signer mints grants with a private key.
 type Signer struct {
 	Kid string
-	Key ed25519.PrivateKey
+	Key *signing.Private
 }
 
 // Mint signs c under the kid of the signer.
@@ -98,14 +104,21 @@ func (s Signer) Mint(c Claims) (string, error) {
 		return "", err
 	}
 	payload := base64.RawURLEncoding.EncodeToString(body)
-	sig := ed25519.Sign(s.Key, []byte(payload))
-	return prefix + payload + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+	sig, err := s.Key.Sign(Context, []byte(payload))
+	if err != nil {
+		return "", err
+	}
+	tok := prefix + payload + "." + base64.RawURLEncoding.EncodeToString(sig)
+	if len(tok) > MaxTokenBytes {
+		return "", errors.New("grant: the grant is too long")
+	}
+	return tok, nil
 }
 
 // Key is a public key and the scopes that it may sign.
 type Key struct {
 	Kid    string
-	Public ed25519.PublicKey
+	Public signing.Public
 	Scopes []Scope
 }
 
@@ -125,6 +138,9 @@ func NewVerifier(keys ...Key) *Verifier {
 // Verify returns the claims of token when a known key signed it, the scope is
 // allowed for that key, the claims are complete and now is before Exp.
 func (v *Verifier) Verify(token string, now time.Time) (Claims, error) {
+	if len(token) > MaxTokenBytes {
+		return Claims{}, ErrGrant
+	}
 	rest, ok := strings.CutPrefix(token, prefix)
 	payload, sigText, found := strings.Cut(rest, ".")
 	if !ok || !found {
@@ -140,7 +156,7 @@ func (v *Verifier) Verify(token string, now time.Time) (Claims, error) {
 	}
 	key, ok := v.keys[c.Kid]
 	sig, err := base64.RawURLEncoding.DecodeString(sigText)
-	if !ok || err != nil || len(key.Public) != ed25519.PublicKeySize || !ed25519.Verify(key.Public, []byte(payload), sig) {
+	if !ok || err != nil || !key.Public.Verify(Context, []byte(payload), sig) {
 		return Claims{}, ErrGrant
 	}
 	if !slices.Contains(key.Scopes, c.Scope) || now.Unix() >= c.Exp || !c.valid() {

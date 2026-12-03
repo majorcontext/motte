@@ -2,9 +2,7 @@ package server_test
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -26,6 +24,7 @@ import (
 	"github.com/majorcontext/motte/internal/server"
 	"github.com/majorcontext/motte/meta"
 	"github.com/majorcontext/motte/meta/sqlite"
+	"github.com/majorcontext/motte/signing"
 )
 
 const secret = "0123456789abcdef"
@@ -86,8 +85,8 @@ type bubble struct {
 	t     *testing.T
 	store meta.Store
 	rcv   *receivers
-	keyP  ed25519.PublicKey
-	key   ed25519.PrivateKey
+	keyP  signing.Public
+	key   *signing.Private
 }
 
 func newBubble(t *testing.T) *bubble {
@@ -97,7 +96,11 @@ func newBubble(t *testing.T) *bubble {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	key, err := signing.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := key.Public()
 	return &bubble{t: t, store: db, rcv: &receivers{t: t, evs: map[string][]api.Event{}}, keyP: pub, key: key}
 }
 

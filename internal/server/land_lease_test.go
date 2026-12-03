@@ -2,8 +2,6 @@ package server_test
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -22,6 +20,7 @@ import (
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/server"
 	"github.com/majorcontext/motte/meta/sqlite"
+	"github.com/majorcontext/motte/signing"
 )
 
 const batchLease = 6 * time.Second
@@ -65,7 +64,11 @@ func newLeaseBubble(t *testing.T) *leaseBubble {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	key, err := signing.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := key.Public()
 	b := &leaseBubble{t: t, meta: db, hook: new(atomic.Pointer[func(context.Context)])}
 	b.srv = server.New(server.Config{
 		Meta: db, Bucket: slowBucket{root.Bucket("motte"), b.hook}, Events: server.EventsConfig{Instance: "a"},

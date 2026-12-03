@@ -6,13 +6,36 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/majorcontext/motte/signing"
 )
+
+func edKey() *signing.Private {
+	_, k, _ := ed25519.GenerateKey(nil)
+	return signing.FromEd25519(k)
+}
+
+func mlKey(t *testing.T) *signing.Private {
+	t.Helper()
+	k, err := signing.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func must(b []byte, err error) []byte {
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
 
 func TestVerify(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1000, 0)
-	pubA, privA, _ := ed25519.GenerateKey(nil)
-	pubB, privB, _ := ed25519.GenerateKey(nil)
+	privA, privB := edKey(), mlKey(t)
+	pubA, pubB := privA.Public(), privB.Public()
 	all := []Scope{ScopeNode, ScopeRead, ScopeWrite, ScopeImport, ScopeOperator, ScopeMerge}
 	v := NewVerifier(
 		Key{Kid: "cp", Public: pubA, Scopes: all},
@@ -60,7 +83,7 @@ func TestVerify(t *testing.T) {
 
 func TestMintRejectsIncompleteClaims(t *testing.T) {
 	t.Parallel()
-	_, priv, _ := ed25519.GenerateKey(nil)
+	priv := mlKey(t)
 	for _, c := range []Claims{{Scope: ScopeNode, Repo: "n:a"}, {Scope: ScopeRead}, {Scope: ScopeWrite}, {Scope: ScopeMerge}, {Scope: ScopeMerge, Repo: "n:a"}, {Scope: "x"}} {
 		if _, err := (Signer{Kid: "k", Key: priv}).Mint(c); err == nil {
 			t.Errorf("Mint(%+v) accepted", c)
@@ -70,8 +93,8 @@ func TestMintRejectsIncompleteClaims(t *testing.T) {
 
 func TestRefsBelongToMergeGrantsAndMustBePatterns(t *testing.T) {
 	t.Parallel()
-	pub, priv, _ := ed25519.GenerateKey(nil)
-	s, v := Signer{Kid: "k", Key: priv}, NewVerifier(Key{"k", pub, []Scope{ScopeMerge}})
+	priv := mlKey(t)
+	s, v := Signer{Kid: "k", Key: priv}, NewVerifier(Key{"k", priv.Public(), []Scope{ScopeMerge}})
 	for _, c := range []Claims{{Scope: ScopeRead, Repo: "n:a", Refs: []string{"main"}}, {Scope: ScopeMerge, Repo: "n:a", Refs: []string{"a b"}}, {Scope: ScopeMerge, Repo: "n:a", Refs: make([]string, MaxRefs+1)}} {
 		if _, err := s.Mint(c); err == nil {
 			t.Errorf("Mint(%+v) accepted", c)
@@ -83,7 +106,7 @@ func TestRefsBelongToMergeGrantsAndMustBePatterns(t *testing.T) {
 		t.Errorf("claims = %+v, %v, %v: want main and feature/* only", got, err, verr)
 	}
 	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"kid":"k","scope":"merge","repo":"n:a","exp":2000}`))
-	signed := "mg1." + payload + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(payload)))
+	signed := "mg1." + payload + "." + base64.RawURLEncoding.EncodeToString(must(priv.Sign(Context, []byte(payload))))
 	if _, err := v.Verify(signed, time.Unix(1000, 0)); err == nil {
 		t.Error("Verify accepted a merge grant with no refs")
 	}
@@ -91,8 +114,8 @@ func TestRefsBelongToMergeGrantsAndMustBePatterns(t *testing.T) {
 
 func TestRotation(t *testing.T) {
 	t.Parallel()
-	pubOld, privOld, _ := ed25519.GenerateKey(nil)
-	pubNew, privNew, _ := ed25519.GenerateKey(nil)
+	privOld, privNew := edKey(), mlKey(t)
+	pubOld, pubNew := privOld.Public(), privNew.Public()
 	c := Claims{Scope: ScopeOperator, Exp: 2000}
 	old, _ := Signer{Kid: "k1", Key: privOld}.Mint(c)
 	fresh, _ := Signer{Kid: "k2", Key: privNew}.Mint(c)
@@ -107,5 +130,36 @@ func TestRotation(t *testing.T) {
 	}
 	if _, err := only.Verify(old, now); err == nil {
 		t.Error("old grant accepted after its key was removed")
+	}
+}
+
+func TestMLDSASignatureBindsItsContextAndSize(t *testing.T) {
+	t.Parallel()
+	priv := mlKey(t)
+	v := NewVerifier(Key{"k", priv.Public(), []Scope{ScopeOperator}})
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"kid":"k","scope":"operator","exp":2000}`))
+	sign := func(ctx string) string {
+		return prefix + payload + "." + base64.RawURLEncoding.EncodeToString(must(priv.Sign(ctx, []byte(payload))))
+	}
+	if _, err := v.Verify(sign(Context), time.Unix(1000, 0)); err != nil {
+		t.Errorf("a grant in its context: %v", err)
+	}
+	if _, err := v.Verify(sign("ward-token-v1"), time.Unix(1000, 0)); err == nil {
+		t.Error("a signature of another context was accepted")
+	}
+	long := Claims{Scope: ScopeMerge, Repo: "n:a", Refs: make([]string, MaxRefs)}
+	for i := range long.Refs {
+		long.Refs[i] = strings.Repeat("a", 255)
+	}
+	if _, err := (Signer{Kid: "k", Key: priv}).Mint(long); err != nil {
+		t.Errorf("the largest merge grant: %v", err)
+	}
+	big := base64.RawURLEncoding.EncodeToString([]byte(`{"kid":"k","scope":"operator","exp":2000,"subject":"` + strings.Repeat("a", MaxTokenBytes) + `"}`))
+	signed := prefix + big + "." + base64.RawURLEncoding.EncodeToString(must(priv.Sign(Context, []byte(big))))
+	if _, err := v.Verify(signed, time.Unix(1000, 0)); err == nil {
+		t.Error("a signed grant over the size limit was read")
+	}
+	if _, err := (Signer{Kid: "k", Key: priv}).Mint(Claims{Scope: ScopeOperator, Subject: strings.Repeat("a", MaxTokenBytes), Exp: 2000}); err == nil {
+		t.Error("an oversized grant was minted")
 	}
 }

@@ -3,8 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +22,7 @@ import (
 	"github.com/majorcontext/motte/internal/meta/postgres"
 	"github.com/majorcontext/motte/internal/pgtest"
 	"github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/signing"
 )
 
 type harness struct {
@@ -42,7 +41,11 @@ func start(t *testing.T) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	key, err := signing.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := key.Public()
 	h := &harness{pool: pool, logs: &bytes.Buffer{}}
 	h.Server = New(Config{
 		Meta: &postgres.Store{Pool: pool}, Bucket: root.Bucket("motte"), Logger: slog.New(slog.NewJSONHandler(h.logs, nil)),

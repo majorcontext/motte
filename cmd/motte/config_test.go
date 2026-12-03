@@ -3,6 +3,8 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/majorcontext/motte/signing"
 )
 
 func TestParseKeysRefusesAnUnknownScope(t *testing.T) {
@@ -101,6 +103,20 @@ func TestBackendVariableErrorsKeepTheirMessages(t *testing.T) {
 		}
 		if _, err := loadConfig(func(k string) string { return env[k] }); err == nil || err.Error() != want {
 			t.Errorf("error = %v, want %q", err, want)
+		}
+	}
+}
+
+func TestParseKeysAcceptsAnEd25519AndAnMLDSAKeyOnly(t *testing.T) {
+	t.Parallel()
+	k, err := signing.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, key := range map[string]string{"ml-dsa": k.Public().String(), "ed25519": strings.Repeat("A", 43) + "=", "short": "AAAA"} {
+		_, err := parseKeys(`[{"kid":"k","key":"` + key + `","scopes":["node"]}]`)
+		if (err == nil) != (name != "short") {
+			t.Errorf("%s: error = %v", name, err)
 		}
 	}
 }

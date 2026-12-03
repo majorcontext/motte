@@ -3,11 +3,7 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -17,6 +13,7 @@ import (
 
 	"github.com/majorcontext/motte/client"
 	"github.com/majorcontext/motte/grant"
+	"github.com/majorcontext/motte/signing"
 )
 
 const usage = `usage: motte-loadtest gen|run|serve|bench [flags]
@@ -62,14 +59,9 @@ func loadSigner(keyFile, kid string) (grant.Signer, error) {
 	if err != nil {
 		return grant.Signer{}, err
 	}
-	block, _ := pem.Decode(raw)
-	if block == nil {
-		return grant.Signer{}, errors.New("the key file holds no PEM block")
-	}
-	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	priv, ok := key.(ed25519.PrivateKey)
-	if err != nil || !ok {
-		return grant.Signer{}, errors.New("the key is not an Ed25519 PKCS#8 key")
+	priv, err := signing.ParsePrivate(string(raw))
+	if err != nil {
+		return grant.Signer{}, err
 	}
 	return grant.Signer{Kid: kid, Key: priv}, nil
 }
