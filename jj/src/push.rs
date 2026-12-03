@@ -380,6 +380,10 @@ pub fn claim(ctl: &CtlClient, sent: &str) -> Result<(), Fail> {
 /// The outcome of a daemon failure: a lost claim, a daemon without a ref store, or the network.
 /// `sent` names what the command had not done yet.
 pub(crate) fn store_fail(e: StoreError, sent: &str) -> Fail {
+    store_fail_ref(&e, sent)
+}
+
+fn store_fail_ref(e: &StoreError, sent: &str) -> Fail {
     match e.code() {
         Some(Code::ClaimLost) => Fail::new(
             Outcome::ClaimLost,
@@ -394,6 +398,18 @@ pub(crate) fn store_fail(e: StoreError, sent: &str) -> Fail {
             format!("the daemon failed; nothing was {sent}: {e}"),
         ),
     }
+}
+
+/// `store_fail` for a step on a blob over 16 MiB. A daemon that lacks the blob ops is a failure of that step, not a
+/// repo without a ref store.
+pub(crate) fn blob_fail(e: &StoreError, sent: &str) -> Fail {
+    if e.is(&Code::UnknownOp) {
+        return Fail::new(
+            Outcome::Network,
+            format!("the daemon cannot read or take a blob over 16 MiB; nothing was {sent}"),
+        );
+    }
+    store_fail_ref(e, sent)
 }
 
 fn judge(finished: &Finished) -> Result<(), Fail> {

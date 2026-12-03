@@ -123,6 +123,30 @@ fn a_native_push_probes_the_claim_around_its_checks_and_swaps_last() {
 }
 
 #[test]
+fn a_native_push_of_a_file_over_16_mib_swaps_the_ref_with_the_same_bytes_in_the_store() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = native(&f);
+    let mut body = String::with_capacity(21 << 20);
+    for i in 0.. {
+        if body.len() >= 20 << 20 {
+            break;
+        }
+        body.push_str(&format!("{i:08} a line of a file that is over 16 MiB\n"));
+    }
+    let commit = bookmark(&f, &ws, "feature", &body);
+    let (_, text, outcome) = run(&f, &ws, &["motte", "push", "-b", "feature"]);
+    assert_eq!(outcome, "ok", "{text}");
+    let st = f.daemon.state.lock().unwrap();
+    assert_eq!(st.refs["feature"].0, commit, "the ref is at the bookmark");
+    let id = hash_object(Kind::Blob, body.as_bytes()).to_string();
+    assert_eq!(
+        st.objects[&id].1,
+        body.as_bytes(),
+        "the store holds other bytes"
+    );
+}
+
+#[test]
 fn a_native_push_of_a_ref_that_origin_moved_is_stale_and_sends_no_swap() {
     let f = Fixture::with(FakeDaemon::full());
     let ws = native(&f);

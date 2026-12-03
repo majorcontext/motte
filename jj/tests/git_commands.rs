@@ -239,6 +239,115 @@ fn a_git_push_sends_the_new_commit_to_origin_and_records_the_bookmark() {
     assert!(listed.contains("@origin: "), "{listed}");
 }
 
+/// About 20 MiB of text, which is valid UTF-8 so that a test can read it back as a string.
+fn big_text() -> String {
+    let mut text = String::with_capacity(21 << 20);
+    for i in 0.. {
+        if text.len() >= 20 << 20 {
+            break;
+        }
+        text.push_str(&format!("{i:08} a line of a file that is over 16 MiB\n"));
+    }
+    text
+}
+
+#[test]
+fn a_git_push_of_a_file_over_16_mib_reaches_origin_with_the_same_bytes() {
+    let s = Setup::new();
+    let body = big_text();
+    let commit = s.bookmark("feature", &body);
+    let (ok, text) = s.jj(&["motte", "push", "-b", "feature"]);
+    assert!(ok, "{text}");
+    assert_eq!(s.origin.tip("feature"), commit, "origin holds the commit");
+    let blob = git(&s.origin.dir, &["rev-parse", "refs/heads/feature:a"], None);
+    let want = git(
+        &s.origin.dir,
+        &["hash-object", "--stdin"],
+        Some(body.as_bytes()),
+    );
+    assert_eq!(blob, want, "origin holds other bytes for the file");
+}
+
+#[test]
+fn a_git_push_of_a_file_over_16_mib_to_a_daemon_without_readblob_fails_as_a_network_step() {
+    let s = Setup::new();
+    s.bookmark("feature", &big_text());
+    s.f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .unsupported
+        .insert("readblob".into());
+    let (ok, text) = s.jj(&["motte", "push", "-b", "feature"]);
+    assert!(
+        !ok && text.contains("cannot read or take a blob over 16 MiB"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("no ref store"),
+        "a daemon without readblob is not a repo without refs: {text}"
+    );
+}
+
+#[test]
+fn a_git_fetch_of_a_commit_with_a_file_over_16_mib_stores_and_reads_back_the_same_bytes() {
+    let s = Setup::new();
+    let body = big_text();
+    let dir = &s.origin.dir;
+    let big = git(
+        dir,
+        &["hash-object", "-w", "--stdin"],
+        Some(body.as_bytes()),
+    );
+    let b = git(dir, &["rev-parse", "refs/heads/main:b"], None);
+    let tree = git(
+        dir,
+        &["mktree"],
+        Some(format!("100644 blob {big}\ta\n100644 blob {b}\tb\n").as_bytes()),
+    );
+    let parent = git(dir, &["rev-parse", "refs/heads/main"], None);
+    let topic = git(
+        dir,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t.invalid",
+            "commit-tree",
+            &tree,
+            "-p",
+            &parent,
+            "-m",
+            "big",
+        ],
+        None,
+    );
+    git(dir, &["update-ref", "refs/heads/topic", &topic], None);
+    let (ok, text) = s.jj(&["motte", "fetch", "-b", "topic"]);
+    assert!(ok && text.contains("topic: new ->"), "{text}");
+    let stored =
+        s.f.daemon
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .get(&big)
+            .map(|(_, d)| d.clone());
+    assert_eq!(
+        stored.as_deref(),
+        Some(body.as_bytes()),
+        "the daemon holds other bytes"
+    );
+    let shown =
+        s.f.jj(&s.ws.mount, &["file", "show", "-r", "topic@origin", "a"]);
+    assert!(
+        shown == body,
+        "jj reads back other bytes: {} of {}",
+        shown.len(),
+        body.len()
+    );
+}
+
 #[test]
 fn a_git_push_over_smart_http_edits_a_file_without_the_old_blob() {
     let s = Setup::new();

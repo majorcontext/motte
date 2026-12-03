@@ -125,7 +125,7 @@ async fn fetch(ui: &mut Ui, helper: &CommandHelper, args: &FetchArgs) -> Result<
         shallow,
     } = obtain(&git, &ctl, &repo, &pending).await?;
     push::claim(&ctl, "fetched")?;
-    let stored = fetch_objects::store(&ctl, &push::open_odb(&git)?, &commits)?;
+    let stored = fetch_objects::store(&ctl, &git, &push::open_odb(&git)?, &commits)?;
     writeln!(
         ui.status(),
         "Fetched {} commits ({} objects, {} bytes) from {REMOTE}",

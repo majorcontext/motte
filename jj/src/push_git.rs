@@ -57,7 +57,12 @@ impl Git {
             let init = ["init", "--bare", "--quiet", &dir].map(str::to_owned);
             git.checked("init", git.exec(&init, false)?)?;
         }
-        for (key, value) in [("remote.origin.url", url), ("gc.auto", "0")] {
+        for (key, value) in [
+            ("remote.origin.url", url),
+            ("gc.auto", "0"),
+            // git streams a blob over this size, in a pack, an unpack and a cat-file, and reads a smaller one whole.
+            ("core.bigFileThreshold", "16m"),
+        ] {
             git.remote(
                 "config",
                 &["config".into(), key.into(), value.into()],
@@ -65,6 +70,45 @@ impl Git {
             )?;
         }
         Ok(git)
+    }
+
+    /// Writes the blob `id` of the transport repo to `out` with `git cat-file`, so that no step holds
+    /// it in memory.
+    pub fn cat_blob(&self, id: &gix::ObjectId, out: std::fs::File) -> Result<(), Fail> {
+        let mut child = Command::new("git")
+            .arg("--git-dir")
+            .arg(&self.dir)
+            .args(["cat-file", "blob", &id.to_string()])
+            .env_remove("GIT_DIR")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| Fail::new(Outcome::Network, format!("cannot run git: {e}")))?;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(_)) => {
+                    return Err(Fail::new(
+                        Outcome::Network,
+                        format!("git cannot read the blob {id}"),
+                    ));
+                }
+                Ok(None) if Instant::now() < self.deadline => {
+                    thread::sleep(Duration::from_millis(20))
+                }
+                _ => {
+                    // SAFETY: the child leads its own process group.
+                    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                    let _ = child.wait();
+                    return Err(Fail::new(
+                        Outcome::Network,
+                        "git timed out after 10 minutes",
+                    ));
+                }
+            }
+        }
     }
 
     pub fn objects_dir(&self) -> PathBuf {

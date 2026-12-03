@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
 use gix::objs::Find as _;
+use gix::objs::FindHeader as _;
 use gix::objs::Kind;
 use jj_lib::backend::CommitId;
 use jj_lib::index::Index;
-use motte_jj::ctl::{CtlClient, HASH_KIND, ObjectStore as _, StoreError};
+use motte_jj::ctl::{Code, CtlClient, HASH_KIND, MAX_OBJECT_BYTES, ObjectStore as _, StoreError};
 
 use crate::init_cmd::WALK_LIMIT;
-use crate::push::{Fail, Outcome, store_fail};
+use crate::push::{Fail, Outcome, blob_fail, store_fail};
+use crate::push_git::Git;
 
 /// Most objects, and bytes, that one `putbatch` carries.
 const BATCH_OBJECTS: usize = 64;
@@ -38,10 +40,20 @@ fn read(
 ) -> Result<Option<(Vec<u8>, bool)>, Fail> {
     let mut buf = vec![];
     let local = match odb {
-        Some(odb) => odb
-            .try_find(id, &mut buf)
-            .map_err(|e| Fail::new(Outcome::Network, format!("cannot read {id}: {e}")))?
-            .is_some(),
+        Some(odb) => {
+            let header = odb
+                .try_header(id)
+                .map_err(|e| Fail::new(Outcome::Network, format!("cannot read {id}: {e}")))?;
+            if header.is_some_and(|h| h.size > MAX_OBJECT_BYTES) {
+                return Err(Fail::new(
+                    Outcome::Refused,
+                    format!("object {id} is over 16 MiB and cannot be a commit or a tree"),
+                ));
+            }
+            odb.try_find(id, &mut buf)
+                .map_err(|e| Fail::new(Outcome::Network, format!("cannot read {id}: {e}")))?
+                .is_some()
+        }
         None => false,
     };
     if local {
@@ -141,11 +153,13 @@ pub async fn walk(
 /// parents first, and each commit after its tree.
 pub fn store(
     ctl: &CtlClient,
+    git: &Git,
     odb: &gix::odb::Handle,
     commits: &[gix::ObjectId],
 ) -> Result<Stored, Fail> {
     let mut w = Writer {
         ctl,
+        git,
         odb,
         queue: vec![],
         queued: 0,
@@ -182,6 +196,7 @@ pub fn store(
 
 struct Writer<'a> {
     ctl: &'a CtlClient,
+    git: &'a Git,
     odb: &'a gix::odb::Handle,
     queue: Vec<(Kind, Vec<u8>)>,
     queued: usize,
@@ -212,11 +227,34 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Stores a blob over 16 MiB: git writes it to a temporary file, and the daemon takes it in
+    /// chunks, so that no step holds it. The daemon names it, and the name must be the one that
+    /// origin sent.
+    fn large(&mut self, id: gix::ObjectId, size: u64) -> Result<(), Fail> {
+        let io = |e: std::io::Error| Fail::new(Outcome::Network, format!("cannot spool {id}: {e}"));
+        let mut file = tempfile::tempfile().map_err(io)?;
+        self.git.cat_blob(&id, file.try_clone().map_err(io)?)?;
+        let stored = self
+            .ctl
+            .put_blob_file(size, &mut file)
+            .map_err(|e| blob_fail(&e, "fetched"))?;
+        if stored != id {
+            return Err(Fail::new(
+                Outcome::Network,
+                format!("the daemon named blob {id} {stored}"),
+            ));
+        }
+        self.done.objects += 1;
+        self.done.bytes += size;
+        Ok(())
+    }
+
     /// An object that the transport repo lacks was left out of the pack because origin assumed
     /// the base had it; the daemon must hold it.
     fn missing(&self, id: &gix::ObjectId) -> Result<(), Fail> {
         match self.ctl.get(id) {
             Ok(_) => Ok(()),
+            Err(e) if e.is(&Code::ObjectTooLarge) => Ok(()),
             Err(StoreError::NotFound(_)) => Err(Fail::new(
                 Outcome::Network,
                 format!("origin did not send object {id}"),
@@ -265,16 +303,24 @@ impl Writer<'_> {
                 let old_tree = prior.filter(|(m, _)| m.is_tree()).map(|(_, o)| *o);
                 self.tree(oid, old_tree)?;
             } else if !entry.mode.is_commit() && self.seen.insert(oid) {
-                let mut buf = vec![];
-                if self
+                let header = self
                     .odb
-                    .try_find(&oid, &mut buf)
-                    .map_err(|e| Fail::new(Outcome::Network, format!("cannot read {oid}: {e}")))?
-                    .is_some()
-                {
-                    self.queue(Kind::Blob, buf)?;
-                } else {
-                    self.missing(&oid)?;
+                    .try_header(&oid)
+                    .map_err(|e| Fail::new(Outcome::Network, format!("cannot read {oid}: {e}")))?;
+                match header {
+                    Some(h) if h.size > MAX_OBJECT_BYTES => self.large(oid, h.size)?,
+                    Some(_) => {
+                        let mut buf = vec![];
+                        let found = self.odb.try_find(&oid, &mut buf).map_err(|e| {
+                            Fail::new(Outcome::Network, format!("cannot read {oid}: {e}"))
+                        })?;
+                        if found.is_some() {
+                            self.queue(Kind::Blob, buf)?;
+                        } else {
+                            self.missing(&oid)?;
+                        }
+                    }
+                    None => self.missing(&oid)?,
                 }
             }
         }

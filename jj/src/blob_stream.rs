@@ -19,6 +19,7 @@ pub struct BlobReader {
     chunk: Vec<u8>,
     taken: usize,
     hasher: Option<gix::hash::Hasher>,
+    failed: Option<StoreError>,
 }
 
 impl BlobReader {
@@ -31,7 +32,13 @@ impl BlobReader {
             chunk: Vec::new(),
             taken: 0,
             hasher: None,
+            failed: None,
         }
+    }
+
+    /// The failure of the daemon that ended a read, with its code, which the `io::Error` of the read does not keep.
+    pub fn failure(&self) -> Option<&StoreError> {
+        self.failed.as_ref()
     }
 
     /// Fills the buffer with the next chunk. It returns false at the end of the blob.
@@ -42,7 +49,16 @@ impl BlobReader {
         let (size, data) = self
             .store
             .read_blob(&self.id, self.offset, MAX_BLOB_CHUNK)
-            .map_err(to_io)?;
+            .map_err(|e| {
+                self.failed = Some(match e.code() {
+                    Some(code) => StoreError::Daemon {
+                        code: code.clone(),
+                        message: e.to_string(),
+                    },
+                    None => StoreError::Local(e.to_string()),
+                });
+                to_io(e)
+            })?;
         let hasher = self.hasher.get_or_insert_with(|| {
             let mut h = gix::hash::hasher(HASH_KIND);
             h.update(format!("blob {size}\0").as_bytes());
@@ -81,23 +97,26 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_owned())
 }
 
+impl io::Read for BlobReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.taken == self.chunk.len() {
+            if !self.refill()? {
+                return self.verify().map(|()| 0);
+            }
+        }
+        let n = buf.len().min(self.chunk.len() - self.taken);
+        buf[..n].copy_from_slice(&self.chunk[self.taken..self.taken + n]);
+        self.taken += n;
+        Ok(n)
+    }
+}
+
 impl AsyncRead for BlobReader {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        while this.taken == this.chunk.len() {
-            match this.refill() {
-                Ok(true) => {}
-                Ok(false) => return Poll::Ready(this.verify().map(|()| 0)),
-                Err(e) => return Poll::Ready(Err(e)),
-            }
-        }
-        let n = buf.len().min(this.chunk.len() - this.taken);
-        buf[..n].copy_from_slice(&this.chunk[this.taken..this.taken + n]);
-        this.taken += n;
-        Poll::Ready(Ok(n))
+        Poll::Ready(io::Read::read(self.get_mut(), buf))
     }
 }

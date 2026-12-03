@@ -5,9 +5,11 @@ use gix::objs::{Kind, Write as _};
 use gix::odb::pack::Find as _;
 use jj_lib::backend::CommitId;
 use jj_lib::index::Index;
-use motte_jj::ctl::{CtlClient, HASH_KIND, ObjectStore as _};
+use motte_jj::blob_stream::BlobReader;
+use motte_jj::ctl::{Code, CtlClient, HASH_KIND, ObjectStore};
+use std::sync::Arc;
 
-use crate::push::{Fail, Outcome, store_fail};
+use crate::push::{Fail, Outcome, blob_fail, store_fail};
 
 /// Largest blob that one `getbatch` may carry; a larger blob is read alone.
 const BATCH_MAX: u64 = 1 << 30;
@@ -170,12 +172,44 @@ impl Copier<'_> {
             .get_blobs(ids, BATCH_MAX)
             .map_err(|e| store_fail(e, "pushed"))?;
         for (id, data) in ids.iter().zip(datas) {
-            let data = match data {
-                Some(d) => d,
-                None => self.ctl.get(id).map_err(|e| store_fail(e, "pushed"))?.1,
-            };
-            self.write(Kind::Blob, &data)?;
+            match data {
+                Some(d) => self.write(Kind::Blob, &d)?,
+                None => match self.ctl.get(id) {
+                    Ok((_, d)) => self.write(Kind::Blob, &d)?,
+                    Err(e) if e.is(&Code::ObjectTooLarge) => self.stream(id)?,
+                    Err(e) => return Err(store_fail(e, "pushed")),
+                },
+            }
         }
+        Ok(())
+    }
+
+    /// Writes a blob over 16 MiB to the transport repo from `readblob` chunks, so that no step holds
+    /// it, and checks that the bytes hash to its name.
+    fn stream(&mut self, id: &gix::ObjectId) -> Result<(), Fail> {
+        let (size, _) = self
+            .ctl
+            .read_blob(id, 0, 1)
+            .map_err(|e| blob_fail(&e, "pushed"))?;
+        let store: Arc<dyn ObjectStore> = Arc::new(CtlClient::new(self.ctl.path()));
+        let mut reader = BlobReader::new(store, *id);
+        let written = match self.loose.write_stream(Kind::Blob, size, &mut reader) {
+            Ok(written) => written,
+            Err(e) => {
+                return Err(match reader.failure() {
+                    Some(daemon) => blob_fail(daemon, "pushed"),
+                    None => Fail::new(Outcome::Network, format!("cannot write blob {id}: {e}")),
+                });
+            }
+        };
+        if written != *id {
+            return Err(Fail::new(
+                Outcome::Network,
+                format!("the daemon sent other bytes for blob {id}"),
+            ));
+        }
+        self.done.objects += 1;
+        self.done.bytes += size;
         Ok(())
     }
 }
