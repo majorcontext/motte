@@ -25,7 +25,7 @@ Non-goals:
 | Component | Responsibility | Phase |
 |---|---|---|
 | `grant` | Claims, signer, verifier. Public package. | M1 |
-| `signing` | The signature keys of grants and tokens: ML-DSA-65 and, while a move is under way, Ed25519. Public package, which ward also uses (see Signature algorithm). | M1 |
+| `signing` | The signature keys of grants and tokens: ML-DSA-65 only. Public package, which ward also uses (see Signature algorithm). | M1 |
 | `api` | Wire types and error codes. Public package. | M1 |
 | `internal/bucket` | Object store seam with Cloud Storage (`internal/bucket/gcs`), S3-compatible (`internal/bucket/s3`) filesystem (`internal/bucket/fs`) and in-memory (`internal/bucket/mem`) buckets, and its conformance suite `internal/bucket/buckettest`. | M1 |
 | `internal/gitpack` | Reader and writer of git pack files and v2 indexes, and the reader of a pushed pack. | M1 |
@@ -64,7 +64,7 @@ The store plane serves the node daemon and the jj backend. The control plane ser
 | `MOTTE_S3_ENDPOINT` | Optional, `s3` only. Base URL of an S3-compatible service, such as R2 or MinIO. Default: the AWS endpoint of the region. |
 | `MOTTE_S3_REGION` | `s3` only. Region of the bucket. Default: the region of the AWS SDK default chain. Use `auto` for R2. |
 | `MOTTE_S3_PATH_STYLE` | Optional, `s3` only. `true` addresses the bucket in the URL path, not the host name. Default `false`. MinIO needs `true`. |
-| `MOTTE_TRUSTED_KEYS` | JSON list of `{"kid","key","scopes"}`. `key` is the standard base64 of a raw public key: 32 bytes is Ed25519 and 1952 bytes is ML-DSA-65. `scopes` holds only `node`, `read`, `write`, `import`, `operator` and `merge`. The service refuses to start on any other scope text. |
+| `MOTTE_TRUSTED_KEYS` | JSON list of `{"kid","key","scopes"}`. `key` is the standard base64 of a raw ML-DSA-65 public key of 1952 bytes. `scopes` holds only `node`, `read`, `write`, `import`, `operator` and `merge`. The service refuses to start on any other scope text, and on a key that is not an ML-DSA-65 public key: the error names the `kid` and points to `motte keygen`. |
 | `MOTTE_OIDC_ISSUER` | Optional. The exact `iss` claim of an OIDC issuer. Turns on OIDC identities on the git routes (see Human identities). Off by default. |
 | `MOTTE_OIDC_AUDIENCE` | The `aud` claim. Required with the issuer. |
 | `MOTTE_OIDC_RULES` | JSON list of `{"principals","repos","scope"}`. A principal is a claim value (an email by default) or `@domain`. A `@domain` principal and a match without case apply only when the claim is `email`; any other claim matches exactly. `repos` holds repository texts such as `native:repo_X`. `scope` is `read` or `write`, or `admin` with no `repos`. Required with the issuer. The service refuses to start on any other scope. |
@@ -653,7 +653,7 @@ Authorization happens at claim time. For a repository that the store keeps (it h
 
 ### Signature algorithm
 
-A grant is signed with ML-DSA-65 (`crypto/mldsa`). A verifier also accepts an Ed25519 key while an issuer has not moved: the move has no flag day, and a verifier drops Ed25519 when its trusted-key list holds no Ed25519 key. The trusted key that `kid` names sets the algorithm, so a grant cannot choose it. An ML-DSA signature covers the payload text under the context `motte-grant-v1`; an Ed25519 signature has no context. `motte keygen --public FILE` writes a new ML-DSA-65 private key as PKCS#8 PEM to standard output, which it refuses to do to a terminal, and the public key for `MOTTE_TRUSTED_KEYS` to FILE. `motte operator-grant` and the key file of `csi` read a PKCS#8 PEM block of either algorithm. A key is rotated by trusting a new `kid`, switching the issuer to it and removing the old `kid` after the longest lifetime of a grant. The design note `docs/design/mldsa-signatures.md` gives the rollout.
+A grant is signed with ML-DSA-65 (`crypto/mldsa`). No other algorithm is accepted: a trusted key of any other kind, such as a raw 32-byte Ed25519 key, stops the service at start, and a grant with an Ed25519 signature fails as a bad signature does. The trusted key that `kid` names sets the algorithm, so a grant cannot choose it. The signature covers the payload text under the context `motte-grant-v1`. `motte keygen --public FILE` writes a new ML-DSA-65 private key as PKCS#8 PEM to standard output, which it refuses to do to a terminal, and the public key for `MOTTE_TRUSTED_KEYS` to FILE. `motte operator-grant` and the key file of `csi` read a PKCS#8 PEM block of an ML-DSA-65 private key and refuse any other key at start. A key is rotated by trusting a new `kid`, switching the issuer to it and removing the old `kid` after the longest lifetime of a grant. The design note `docs/design/mldsa-signatures.md` gives the rollout.
 
 ## Versioning
 
@@ -736,7 +736,7 @@ The packages under `internal/vfs` are the node daemon of the virtual workspace. 
 | `motte-vfsd materialize` | Writes the checkout of a commit to `-dest`. A marker file records a finished checkout, and a later run changes nothing, whatever commit it names. |
 | `motte-vfsd import` | Fetches a repository with `git`, packs it and uploads it with an `import` grant (`PUT /v1/vcs/packs/{pack_id}`). `-depth 0` imports the whole history as packs of about 48 MiB and skips the ranges that the store holds. A positive `-depth` sends one pack when it is at most 48 MiB and the store takes it, and else packs of at most 32 MiB of inflated objects, blobs first, then trees, then commits, so a tree of any size imports. Both forms send each blob over 16 MiB and at most 256 MiB alone, streamed from `git cat-file` to `PUT /v1/vcs/blobs/{sha}`, before the packs that name it, unless the store holds it; a blob over 256 MiB stays out, so a commit whose tree names it imports but does not mount. |
 
-The key file of `csi` is JSON `{"kid","key"}`. `key` is a PKCS#8 PEM block of an ML-DSA-65 or Ed25519 private key, or the standard base64 of an Ed25519 private key or of its 32-byte seed. The store must trust the public key for the scope `node`. The plugin signs a `node` grant for each store call. The grant names the workspace, the claim epoch in force and the repository of the volume attributes, and it expires after one hour. The claim epoch in force starts at the `epoch` of the volume attributes, and the control op `rebind` raises it (`internal/vfs/nodegrant`). A publish whose claims are incomplete, such as epoch 0, fails.
+The key file of `csi` is JSON `{"kid","key"}`. `key` is a PKCS#8 PEM block of an ML-DSA-65 private key. The plugin refuses to start on any other key. The store must trust the public key for the scope `node`. The plugin signs a `node` grant for each store call. The grant names the workspace, the claim epoch in force and the repository of the volume attributes, and it expires after one hour. The claim epoch in force starts at the `epoch` of the volume attributes, and the control op `rebind` raises it (`internal/vfs/nodegrant`). A publish whose claims are incomplete, such as epoch 0, fails.
 
 ### Mount mode
 

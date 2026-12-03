@@ -1,6 +1,6 @@
 # Post-quantum signatures for grants and tokens
 
-Status: proposed. Scope: the motte grant (`mg1.`) and the ward caller token (`wd1.`), the keys that sign them, and the callers that mint them.
+Status: done. Step 4 removed Ed25519 from `signing`. Scope: the motte grant (`mg1.`) and the ward caller token (`wd1.`), the keys that sign them, and the callers that mint them.
 
 ## Problem
 
@@ -11,8 +11,8 @@ Every grant and token is signed with Ed25519. A forged motte grant writes to rep
 - Algorithm: ML-DSA-65 (FIPS 204) through `crypto/mldsa`. ML-DSA-44 is not needed: a token with an ML-DSA-65 signature is about 4.7 KB, which fits every header limit on the path (a Go server accepts 1 MiB, common proxies 8 KB or more). ML-DSA-87 buys nothing here.
 - One shared package, `signing`, in motte. ward already imports motte, so ward does not carry its own copy.
 - Token format does not change: `mg1.<payload>.<signature>` and `wd1.<payload>.<signature>`. The verifier takes the algorithm from the trusted key that the `kid` names, never from the token. A token cannot pick its own algorithm, so there is no downgrade or algorithm confusion.
-- Domain separation: an ML-DSA signature covers the payload text under the signing context `motte-grant-v1` or `ward-token-v1`. Ed25519 keeps no context, so tokens that old issuers sign still verify.
-- Keys: a public key is the standard base64 of the raw key. A raw key of 32 bytes is Ed25519 and one of 1952 bytes is ML-DSA-65. Any other length is refused. A private key is a PKCS#8 PEM block (Ed25519 or ML-DSA-65, seed-only form), or, for Ed25519 only, the legacy base64 text that exists today.
+- Domain separation: an ML-DSA signature covers the payload text under the signing context `motte-grant-v1` or `ward-token-v1`. Ed25519 kept no context, so during the move the tokens that old issuers signed still verified.
+- Keys: a public key is the standard base64 of the raw key. During the move, a raw key of 32 bytes was Ed25519 and one of 1952 bytes is ML-DSA-65; since step 4 only the 1952-byte key is accepted. A private key is a PKCS#8 PEM block of an ML-DSA-65 key (seed-only form); step 4 removed the Ed25519 PEM and the legacy base64 text.
 - Generation: `motte keygen` and `ward keygen` write a new ML-DSA-65 private key as PEM to standard output and its public key as base64 to the file, pipe or device of `--public`. They refuse to write the private key to a terminal. Terraform `tls_private_key` cannot make these keys, so the keys leave Terraform state.
 
 ## Where the private key lives
@@ -37,7 +37,7 @@ Step 2, issue ML-DSA. Generate one key pair for each issuer, so a motte grant ke
 
 Step 3, drop Ed25519. Remove every Ed25519 entry from every trusted-key list. A verifier then rejects every Ed25519 signature. Step 3 is due when the longest lifetime in the table below has passed since the last issuer switched. Removing the key works at any time and breaks only a holder of an unexpired Ed25519 token, so the wait protects holders and needs no cap on the lifetime.
 
-Step 4, remove the code. A release deletes Ed25519 from `signing`, and a key of 32 bytes is refused at start.
+Step 4, remove the code. The release deletes Ed25519 from `signing`. A trusted key that is not a 1952-byte ML-DSA-65 key, and a private key that is not an ML-DSA-65 PKCS#8 PEM block, stop the service at start with an error that names the `kid` and points to `motte keygen`.
 
 | Token | Lifetime |
 | --- | --- |

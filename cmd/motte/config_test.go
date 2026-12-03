@@ -9,7 +9,7 @@ import (
 
 func TestParseKeysRefusesAnUnknownScope(t *testing.T) {
 	t.Parallel()
-	key := strings.Repeat("A", 43) + "="
+	key := publicKeyText(t)
 	for scopes, ok := range map[string]bool{`["node","operator"]`: true, `["read","write"]`: true, `["merge"]`: true, `["node","admin"]`: false, `["Node"]`: false} {
 		_, err := parseKeys(`[{"kid":"k","key":"` + key + `","scopes":` + scopes + `}]`)
 		if (err == nil) != ok {
@@ -20,7 +20,7 @@ func TestParseKeysRefusesAnUnknownScope(t *testing.T) {
 
 func TestLoadConfigChoosesBackendsAndRefusesUnknownOnes(t *testing.T) {
 	t.Parallel()
-	keys := `[{"kid":"k","key":"` + strings.Repeat("A", 43) + `=","scopes":["node"]}]`
+	keys := `[{"kid":"k","key":"` + publicKeyText(t) + `","scopes":["node"]}]`
 	rangeCacheMiB := map[string]int{"postgres by default": 256, "range cache set": 512}
 	hedge := map[string]bool{"postgres by default": true, "hedge on": true, "hedge off": false, "hedge old percent": true, "hedge old zero": false}
 	warned := map[string]int{"gcs clients set": 1, "hedge old percent": 1, "hedge old zero": 1, "hedge delays set": 2, "pprof contention set": 1}
@@ -75,7 +75,7 @@ func TestLoadConfigChoosesBackendsAndRefusesUnknownOnes(t *testing.T) {
 
 func TestEachBucketVariableNeedsItsOwnKind(t *testing.T) {
 	t.Parallel()
-	keys := `[{"kid":"k","key":"` + strings.Repeat("A", 43) + `=","scopes":["node"]}]`
+	keys := `[{"kid":"k","key":"` + publicKeyText(t) + `","scopes":["node"]}]`
 	for _, b := range bucketBackends {
 		for _, v := range b.vars {
 			for _, other := range bucketBackends {
@@ -90,7 +90,7 @@ func TestEachBucketVariableNeedsItsOwnKind(t *testing.T) {
 
 func TestBackendVariableErrorsKeepTheirMessages(t *testing.T) {
 	t.Parallel()
-	keys := `[{"kid":"k","key":"` + strings.Repeat("A", 43) + `=","scopes":["node"]}]`
+	keys := `[{"kid":"k","key":"` + publicKeyText(t) + `","scopes":["node"]}]`
 	for want, extra := range map[string]map[string]string{
 		"MOTTE_S3_PATH_STYLE must be true or false":      {"MOTTE_BUCKET_KIND": "fs", "MOTTE_S3_PATH_STYLE": "yes"},
 		"MOTTE_S3_* variables need MOTTE_BUCKET_KIND=s3": {"MOTTE_BUCKET_KIND": "fs", "MOTTE_S3_REGION": "auto"},
@@ -109,16 +109,20 @@ func TestBackendVariableErrorsKeepTheirMessages(t *testing.T) {
 	}
 }
 
-func TestParseKeysAcceptsAnEd25519AndAnMLDSAKeyOnly(t *testing.T) {
+func TestLoadConfigRefusesATrustedKeyThatIsNotAnMLDSA65PublicKey(t *testing.T) {
 	t.Parallel()
+	want := `MOTTE_TRUSTED_KEYS entry 0 (kid "old"): signing: not an ML-DSA-65 public key; make one with ` + "`motte keygen`"
+	env := map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET": "d", "MOTTE_BUCKET_KIND": "fs", "MOTTE_TRUSTED_KEYS": `[{"kid":"old","key":"` + strings.Repeat("A", 43) + `=","scopes":["node"]}]`}
+	if _, err := loadConfig(func(k string) string { return env[k] }); err == nil || err.Error() != want {
+		t.Errorf("error = %v, want %q", err, want)
+	}
+}
+
+func publicKeyText(t *testing.T) string {
+	t.Helper()
 	k, err := signing.Generate()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, key := range map[string]string{"ml-dsa": k.Public().String(), "ed25519": strings.Repeat("A", 43) + "=", "short": "AAAA"} {
-		_, err := parseKeys(`[{"kid":"k","key":"` + key + `","scopes":["node"]}]`)
-		if (err == nil) != (name != "short") {
-			t.Errorf("%s: error = %v", name, err)
-		}
-	}
+	return k.Public().String()
 }

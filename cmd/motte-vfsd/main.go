@@ -160,7 +160,7 @@ func runCSI(ctx context.Context, args []string) error {
 	node := fl.String("node-id", "node", "node name")
 	state := fl.String("state", "/var/lib/motte-vfsd", "directory of the blob cache and the overlays")
 	api := fl.String("api", "", "store base URL")
-	keyFile := fl.String("grant-key-file", "", `file with the JSON {"kid","key"} of the key that signs node grants; key is the standard base64 of an Ed25519 private key or its 32-byte seed`)
+	keyFile := fl.String("grant-key-file", "", `file with the JSON {"kid","key"} of the key that signs node grants; key is a PKCS#8 PEM block of an ML-DSA-65 private key (from motte keygen)`)
 	namespaces := fl.String("allowed-namespaces", "", "comma-separated namespaces whose pods may publish a volume; the plugin refuses every other pod")
 	uid := fl.Uint("uid", 1000, "owner of base files")
 	gid := fl.Uint("gid", 1000, "group of base files")

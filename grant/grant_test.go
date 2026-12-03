@@ -10,11 +10,6 @@ import (
 	"github.com/majorcontext/motte/signing"
 )
 
-func edKey() *signing.Private {
-	_, k, _ := ed25519.GenerateKey(nil)
-	return signing.FromEd25519(k)
-}
-
 func mlKey(t *testing.T) *signing.Private {
 	t.Helper()
 	k, err := signing.Generate()
@@ -34,7 +29,7 @@ func must(b []byte, err error) []byte {
 func TestVerify(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1000, 0)
-	privA, privB := edKey(), mlKey(t)
+	privA, privB := mlKey(t), mlKey(t)
 	pubA, pubB := privA.Public(), privB.Public()
 	all := []Scope{ScopeNode, ScopeRead, ScopeWrite, ScopeImport, ScopeOperator, ScopeMerge}
 	v := NewVerifier(
@@ -52,6 +47,9 @@ func TestVerify(t *testing.T) {
 	}
 	forged := mint(nodeKey, node)
 	forged = strings.Replace(forged, ".", "x.", 1)
+	_, ed, _ := ed25519.GenerateKey(nil)
+	edPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"kid":"node","scope":"node","ws":"w1","epoch":2,"repo":"n:a","exp":2000}`))
+	edToken := prefix + edPayload + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(ed, []byte(edPayload)))
 	cases := []struct {
 		name  string
 		token string
@@ -69,6 +67,7 @@ func TestVerify(t *testing.T) {
 		{"wrong key for kid", mint(Signer{Kid: "cp", Key: privB}, node), false},
 		{"tampered payload", forged, false},
 		{"not a grant", "vg1.a.b", false},
+		{"ed25519 signature under an ML-DSA kid", edToken, false},
 	}
 	for _, c := range cases {
 		got, err := v.Verify(c.token, now)
@@ -114,7 +113,7 @@ func TestRefsBelongToMergeGrantsAndMustBePatterns(t *testing.T) {
 
 func TestRotation(t *testing.T) {
 	t.Parallel()
-	privOld, privNew := edKey(), mlKey(t)
+	privOld, privNew := mlKey(t), mlKey(t)
 	pubOld, pubNew := privOld.Public(), privNew.Public()
 	c := Claims{Scope: ScopeOperator, Exp: 2000}
 	old, _ := Signer{Kid: "k1", Key: privOld}.Mint(c)

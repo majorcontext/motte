@@ -39,7 +39,7 @@ func mintOperator(keyFile, kid string, ttl time.Duration) (string, error) {
 	}
 	priv, err := signing.ParsePrivate(string(raw))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("key file %s: kid %q: %w", keyFile, kid, err)
 	}
 	return grant.Signer{Kid: kid, Key: priv}.Mint(grant.Claims{Scope: grant.ScopeOperator, Exp: time.Now().Add(ttl).Unix()})
 }

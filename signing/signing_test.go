@@ -3,7 +3,9 @@ package signing
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"os"
@@ -17,47 +19,43 @@ func TestKeysRoundTripAndVerifyOnlyTheirOwnSignatures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, edRaw, _ := ed25519.GenerateKey(nil)
-	ed := FromEd25519(edRaw)
 	msg := []byte("payload")
-	for name, k := range map[string]*Private{"ml-dsa-65": ml, "ed25519": ed} {
-		pemText, err := k.PEM()
-		if err != nil {
-			t.Fatal(err)
-		}
-		back, err := ParsePrivate(string(pemText))
-		if err != nil || back.Alg() != k.Alg() {
-			t.Fatalf("%s: PEM round trip: %v", name, err)
-		}
-		pub, err := ParsePublic(k.Public().String())
-		if err != nil || pub.Alg() != k.Alg() {
-			t.Fatalf("%s: public round trip: %v", name, err)
-		}
-		sig, err := back.Sign("c", msg)
-		if err != nil || !pub.Verify("c", msg, sig) || pub.Verify("c", []byte("other"), sig) {
-			t.Errorf("%s: a signature must verify for its message only: %v", name, err)
-		}
+	pemText, err := ml.PEM()
+	if err != nil {
+		t.Fatal(err)
 	}
-	sig, _ := ml.Sign("c", msg)
-	if ml.Public().Verify("d", msg, sig) || ed.Public().Verify("c", msg, sig) || (Public{}).Verify("c", msg, sig) {
-		t.Error("a signature verified in another context, under another algorithm or under no key")
+	back, err := ParsePrivate(string(pemText))
+	if err != nil {
+		t.Fatalf("PEM round trip: %v", err)
+	}
+	pub, err := ParsePublic(ml.Public().String())
+	if err != nil {
+		t.Fatalf("public round trip: %v", err)
+	}
+	sig, err := back.Sign("c", msg)
+	if err != nil || !pub.Verify("c", msg, sig) || pub.Verify("c", []byte("other"), sig) {
+		t.Errorf("a signature must verify for its message only: %v", err)
+	}
+	sig, _ = ml.Sign("c", msg)
+	if ml.Public().Verify("d", msg, sig) || (Public{}).Verify("c", msg, sig) {
+		t.Error("a signature verified in another context, or under no key")
 	}
 }
 
-func TestParseRefusesWhatItDoesNotKnow(t *testing.T) {
+func TestParseRefusesWhatIsNotAnMLDSA65Key(t *testing.T) {
 	t.Parallel()
-	seed := base64.StdEncoding.EncodeToString(make([]byte, ed25519.SeedSize))
-	if k, err := ParsePrivate(seed + "\n"); err != nil || k.Alg() != Ed25519 {
-		t.Errorf("legacy seed text: %v", err)
-	}
-	for _, in := range []string{"", "!", "AAAA", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"} {
-		if _, err := ParsePrivate(in); err == nil {
-			t.Errorf("ParsePrivate(%q) accepted", in)
+	_, ed, _ := ed25519.GenerateKey(nil)
+	der, _ := x509.MarshalPKCS8PrivateKey(ed)
+	edPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+	b64 := base64.StdEncoding.EncodeToString
+	for name, in := range map[string]string{"ed25519 pem": edPEM, "ed25519 key": b64(ed), "ed25519 seed": b64(ed.Seed()), "empty": ""} {
+		if _, err := ParsePrivate(in); err == nil || err.Error() != "signing: not an ML-DSA-65 private key; make one with `motte keygen`" {
+			t.Errorf("%s: ParsePrivate error = %v", name, err)
 		}
 	}
-	for _, n := range []int{0, 31, 33, 1312, 1951, 2592} {
-		if _, err := ParsePublic(base64.StdEncoding.EncodeToString(make([]byte, n))); err == nil {
-			t.Errorf("ParsePublic of %d bytes accepted", n)
+	for _, n := range []int{0, 32, 1951} {
+		if _, err := ParsePublic(b64(make([]byte, n))); err == nil || err.Error() != "signing: not an ML-DSA-65 public key; make one with `motte keygen`" {
+			t.Errorf("%d bytes: ParsePublic error = %v", n, err)
 		}
 	}
 }
@@ -71,7 +69,7 @@ func TestWriteNewKeyMakesAPairAndKeepsFiles(t *testing.T) {
 	}
 	k, err := ParsePrivate(out.String())
 	text, _ := os.ReadFile(path)
-	if err != nil || k.Alg() != MLDSA65 || string(text) != k.Public().String()+"\n" {
+	if err != nil || string(text) != k.Public().String()+"\n" {
 		t.Errorf("pair: %v, %q", err, text)
 	}
 	if err := WriteNewKey(&out, path); err == nil {
@@ -85,16 +83,12 @@ func TestWriteNewKeyMakesAPairAndKeepsFiles(t *testing.T) {
 func TestAnUnusableKeySignsNothingAndPanicsNowhere(t *testing.T) {
 	t.Parallel()
 	var nilKey *Private
-	bad := FromEd25519(make(ed25519.PrivateKey, ed25519.PrivateKeySize))
-	for name, k := range map[string]*Private{"nil": nilKey, "zero": {}, "mismatched": bad} {
+	for name, k := range map[string]*Private{"nil": nilKey, "zero": {}} {
 		_, signErr := k.Sign("c", []byte("m"))
 		_, pemErr := k.PEM()
-		if signErr == nil || pemErr == nil || k.Alg() != "" || k.Public().Alg() != "" {
+		if signErr == nil || pemErr == nil || k.Public().String() != "" {
 			t.Errorf("%s: signed or exported", name)
 		}
-	}
-	if _, err := ParsePrivate(base64.StdEncoding.EncodeToString(make([]byte, ed25519.PrivateKeySize))); err == nil {
-		t.Error("a 64-byte key that does not match its seed parsed")
 	}
 }
 

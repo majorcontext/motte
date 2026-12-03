@@ -22,8 +22,7 @@ type Minter struct {
 	now    func() time.Time
 }
 
-// Load reads a key file: JSON {"kid","key"}, where key is a PKCS#8 PEM block of an Ed25519 or
-// ML-DSA-65 private key, or the standard base64 of an Ed25519 private key or of its 32-byte seed.
+// Load reads a key file: JSON {"kid","key"}, where key is a PKCS#8 PEM block of an ML-DSA-65 private key.
 func Load(path string) (*Minter, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -35,7 +34,7 @@ func Load(path string) (*Minter, error) {
 	}
 	key, err := signing.ParsePrivate(k.Key)
 	if err != nil {
-		return nil, fmt.Errorf("grant key file: key: %w", err)
+		return nil, fmt.Errorf("grant key file: kid %q: %w", k.Kid, err)
 	}
 	return &Minter{signer: grant.Signer{Kid: k.Kid, Key: key}, now: time.Now}, nil
 }

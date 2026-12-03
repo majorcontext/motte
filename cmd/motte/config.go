@@ -75,7 +75,7 @@ type config struct {
 //	MOTTE_S3_ENDPOINT   optional, s3 only: base URL of an S3-compatible service
 //	MOTTE_S3_REGION     s3 only: bucket region, default from the AWS SDK chain
 //	MOTTE_S3_PATH_STYLE optional, s3 only: true or false, default false
-//	MOTTE_TRUSTED_KEYS  JSON list of {"kid","key","scopes"}; key is the base64 Ed25519 public key
+//	MOTTE_TRUSTED_KEYS  JSON list of {"kid","key","scopes"}; key is the base64 raw ML-DSA-65 public key (1952 bytes)
 //	MOTTE_OIDC_ISSUER   optional; enables OIDC identities on the git routes: the exact iss claim
 //	MOTTE_OIDC_AUDIENCE the aud claim; required with the issuer
 //	MOTTE_OIDC_RULES    JSON list of {"principals","repos","scope"}; scope is read or write, or admin with no repos; required with the issuer
@@ -264,9 +264,12 @@ func parseKeys(text string) ([]grant.Key, error) {
 	}
 	keys := make([]grant.Key, len(raw))
 	for i, k := range raw {
+		if k.Kid == "" || len(k.Scopes) == 0 {
+			return nil, fmt.Errorf("MOTTE_TRUSTED_KEYS entry %d needs a kid, a key and scopes", i)
+		}
 		pub, err := signing.ParsePublic(k.Key)
-		if err != nil || k.Kid == "" || len(k.Scopes) == 0 {
-			return nil, fmt.Errorf("MOTTE_TRUSTED_KEYS entry %d is not a kid, an Ed25519 or ML-DSA-65 public key and scopes", i)
+		if err != nil {
+			return nil, fmt.Errorf("MOTTE_TRUSTED_KEYS entry %d (kid %q): %w", i, k.Kid, err)
 		}
 		for _, sc := range k.Scopes {
 			if !sc.Valid() {

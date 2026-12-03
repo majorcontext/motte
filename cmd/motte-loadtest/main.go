@@ -61,7 +61,7 @@ func loadSigner(keyFile, kid string) (grant.Signer, error) {
 	}
 	priv, err := signing.ParsePrivate(string(raw))
 	if err != nil {
-		return grant.Signer{}, err
+		return grant.Signer{}, fmt.Errorf("key file %s: kid %q: %w", keyFile, kid, err)
 	}
 	return grant.Signer{Kid: kid, Key: priv}, nil
 }
