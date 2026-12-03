@@ -52,7 +52,7 @@ Set `CLOUDFLARE_API_TOKEN` to a token with the permissions of every step below, 
 | Account | Access: Service Tokens Write | tofu: service token |
 | Account | Account API Tokens Write | tofu: R2 token |
 | Account | Workers Scripts Write | wrangler: both Workers and their secrets |
-| Account | Containers Write | wrangler: container image and application |
+| Account | Workers Containers Write | wrangler: container image and application |
 | Account | Account Settings Read | wrangler |
 | Zone | Workers Routes Write | wrangler: custom domain |
 | Zone | DNS Write | wrangler: custom domain record |
