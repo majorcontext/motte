@@ -6,6 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/errgroup"
+
 	"github.com/majorcontext/motte/internal/meta/metatest"
 	"github.com/majorcontext/motte/internal/meta/postgres"
 	"github.com/majorcontext/motte/internal/pgtest"
@@ -92,5 +95,73 @@ func TestAStalledClaimDoesNotReopenADoneLand(t *testing.T) {
 	}
 	if it, err := s.LandItem(ctx, repo, "a"); err != nil || it.State != meta.LandStateDone {
 		t.Fatalf("item = %+v, %v, want it done", it, err)
+	}
+}
+
+func retiredDueValid(t *testing.T, pool *pgxpool.Pool) (valid, exists bool) {
+	t.Helper()
+	err := pool.QueryRow(t.Context(), `SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'pack_retired_due' AND c.relnamespace = current_schema()::regnamespace`).Scan(&valid)
+	return valid, err == nil
+}
+
+// Pool runs the migrations, and migration 0009 builds its index with CREATE INDEX CONCURRENTLY, which the server refuses
+// inside a transaction. A failed concurrent build leaves an invalid index that `IF NOT EXISTS` would skip for ever: the
+// migration run again drops that index and builds it valid.
+func TestAMigrationAfterAFailedConcurrentBuildDropsTheInvalidIndexAndBuildsAgain(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.Pool(t, "")
+	ctx := t.Context()
+	if _, err := pool.Exec(ctx, `DROP INDEX pack_retired_due; INSERT INTO pack_retired (repo, key, retired_at) VALUES ('r', 'a', now()), ('r', 'b', now()); UPDATE pack_retired SET retired_at = now()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE UNIQUE INDEX CONCURRENTLY pack_retired_due ON pack_retired (retired_at)`); err == nil {
+		t.Fatal("a unique build over equal rows succeeded")
+	}
+	if valid, exists := retiredDueValid(t, pool); !exists || valid {
+		t.Fatalf("after the failed build the index exists %v, valid %v; want an invalid one", exists, valid)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM schema_migrations WHERE version = '0009_retired_due'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if valid, exists := retiredDueValid(t, pool); !exists || !valid {
+		t.Errorf("after the run again the index exists %v, valid %v; want both", exists, valid)
+	}
+}
+
+// Two replicas that start together migrate at once. The build of the one that holds the lock waits for the open write
+// below, and the other must not hold a blocked statement while it waits for the lock.
+func TestReplicasThatMigrateTogetherThroughAConcurrentBuildDoNotDeadlock(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.Pool(t, "")
+	ctx := t.Context()
+	if _, err := pool.Exec(ctx, `DROP INDEX pack_retired_due; DELETE FROM schema_migrations WHERE version = '0009_retired_due'`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `INSERT INTO pack_retired (repo, key, retired_at) VALUES ('r', 'a', now())`); err != nil {
+		t.Fatal(err)
+	}
+	var g errgroup.Group
+	for range 2 {
+		g.Go(func() error { return postgres.Migrate(ctx, pool) })
+	}
+	for building, tried := false, false; !building || !tried; {
+		if err := pool.QueryRow(ctx, `SELECT bool_or(query LIKE '%CREATE INDEX CONCURRENTLY%' AND wait_event_type = 'Lock'), bool_or(query LIKE '%pg_try_advisory_lock%') FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`).Scan(&building, &tried); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond) //lint:allow wallclock the runners are other connections, which no bubble can hold
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Wait(); err != nil {
+		t.Fatal(err)
 	}
 }
