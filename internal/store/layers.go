@@ -289,14 +289,25 @@ var ManifestSteps = [manifestSteps]string{stepAdd: "add", stepReplace: "replace"
 // The requests of one repository queue up and one of them, the leader, applies a batch of them to one manifest with
 // one swap (see group commit in the architecture), so concurrent writes of one process never lose a swap to each other.
 func (s *Service) updateManifest(ctx context.Context, repo Repo, step int, f func(*midx.Manifest) (bool, error)) error {
+	return s.queueManifest(ctx, repo, &manifestReq{f: f, step: step})
+}
+
+func (s *Service) queueManifest(ctx context.Context, repo Repo, r *manifestReq) error {
 	q := s.manifestQueue(repo)
-	r := &manifestReq{f: f, step: step, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	step := r.step
+	r.wake, r.done = make(chan struct{}, 1), make(chan struct{})
 	q.mu.Lock()
 	if len(q.pending) >= maxManifestQueue {
 		q.mu.Unlock()
 		return fmt.Errorf("%w: %d writes of %s wait for its manifest", ErrBusy, maxManifestQueue, repo)
 	}
-	q.pending = append(q.pending, r)
+	if step == stepReplace {
+		// A replace is a merge that a burst waits for: it goes ahead of the writes that queued before it, and waits for
+		// the batch in progress only.
+		q.pending = slices.Insert(q.pending, 0, r)
+	} else {
+		q.pending = append(q.pending, r)
+	}
 	lead := !q.busy
 	q.busy = true
 	q.mu.Unlock()
@@ -331,9 +342,20 @@ const (
 type manifestReq struct {
 	f    func(*midx.Manifest) (bool, error)
 	step int
-	wake chan struct{}
-	done chan struct{}
-	err  error
+	// add is set for a write of a plain pack, which a batch may take into one layer.
+	add      *pendingAdd
+	combined bool
+	wake     chan struct{}
+	done     chan struct{}
+	err      error
+}
+
+// pendingAdd is the layer of one pushed pack with the bytes of its index and its size file, so that a batch of such
+// writes makes one layer from them in memory.
+type pendingAdd struct {
+	entry midx.Entry
+	idx   []byte
+	zfile []byte
 }
 
 type manifestQueue struct {
@@ -407,6 +429,23 @@ func (s *Service) applyBatch(ctx context.Context, repo Repo, batch []*manifestRe
 		}
 	}
 	step := batch[0].step
+	var combined *midx.Entry
+	if adds := groupOf(addsOf(batch)); len(adds) >= 2 {
+		if e, err := s.combineAdds(ctx, repo, adds); err == nil {
+			combined = &e
+			var superseded []string
+			for _, r := range adds {
+				r.combined = true
+				if k := r.add.entry.Sizes; k != "" {
+					superseded = append(superseded, k)
+				}
+			}
+			if err := s.index.RetireFiles(ctx, repo.String(), superseded, s.clk.Now()); err != nil {
+				finish(err)
+				return
+			}
+		}
+	}
 	for try := range manifestRetries {
 		m, gen, err := s.loadManifest(ctx, repo)
 		if err != nil {
@@ -416,6 +455,9 @@ func (s *Service) applyBatch(ctx context.Context, repo Repo, batch []*manifestRe
 		changed := false
 		for _, r := range batch {
 			r.err = nil
+			if r.combined {
+				continue
+			}
 			cand := m
 			cand.Layers = slices.Clone(m.Layers)
 			ch, err := r.f(&cand)
@@ -424,6 +466,10 @@ func (s *Service) applyBatch(ctx context.Context, repo Repo, batch []*manifestRe
 			} else if ch {
 				m, changed = cand, true
 			}
+		}
+		if combined != nil {
+			m.Layers = append(m.Layers, *combined)
+			changed = true
 		}
 		if !changed {
 			finish(nil)
@@ -464,14 +510,14 @@ func backoff(ctx context.Context, try int) error {
 }
 
 // appendPack adds the pack that putPack stored as the newest layer, and merges the small layers at the tail.
-func (s *Service) appendPack(ctx context.Context, repo Repo, pk midx.Pack, idx []byte, graph []midx.Commit, sizes, class string) error {
-	_, err := s.addPack(ctx, repo, pk, idx, graph, sizes, class)
+func (s *Service) appendPack(ctx context.Context, repo Repo, pk midx.Pack, idx []byte, graph []midx.Commit, sizes string, zfile []byte, class string) error {
+	_, err := s.addPack(ctx, repo, pk, idx, graph, sizes, zfile, class)
 	return err
 }
 
 // addPack is appendPack that reports whether it added a layer. A pack of class midx.ClassLarge that any layer already
 // holds, also a merged one, adds none: its ID names the blob, so it is the same blob.
-func (s *Service) addPack(ctx context.Context, repo Repo, pk midx.Pack, idx []byte, graph []midx.Commit, sizes, class string) (bool, error) {
+func (s *Service) addPack(ctx context.Context, repo Repo, pk midx.Pack, idx []byte, graph []midx.Commit, sizes string, zfile []byte, class string) (bool, error) {
 	n, err := gitpack.IdxCount(idx[:min(len(idx), gitpack.IdxHeadBytes)])
 	if err != nil {
 		return false, err
@@ -488,7 +534,7 @@ func (s *Service) addPack(ctx context.Context, repo Repo, pk midx.Pack, idx []by
 		}
 	}
 	added := false
-	err = s.updateManifest(ctx, repo, stepAdd, func(m *midx.Manifest) (bool, error) {
+	f := func(m *midx.Manifest) (bool, error) {
 		added = false
 		for i, l := range m.Layers {
 			if class == midx.ClassLarge && slices.ContainsFunc(l.Packs, func(p midx.Pack) bool { return p.ID == pk.ID }) {
@@ -511,10 +557,89 @@ func (s *Service) addPack(ctx context.Context, repo Repo, pk midx.Pack, idx []by
 		m.Layers = append(m.Layers, e)
 		added = true
 		return true, nil
-	})
-	if err != nil {
+	}
+	r := &manifestReq{f: f, step: stepAdd}
+	if class == "" && len(graph) == 0 && zfile != nil {
+		r.add = &pendingAdd{entry: e, idx: idx, zfile: zfile}
+	}
+	if err := s.queueManifest(ctx, repo, r); err != nil {
 		return false, err
 	}
 	s.mergeTail(ctx, repo)
 	return added, nil
+}
+
+// groupOf returns the longest run of adds, from the oldest, that one layer may take: at most inlineMaxObjects records, as
+// a tail merge may make, and at most CompactMaxBytes of packs, so the layer keeps the byte guard of a merge, which
+// would otherwise leave small packs in a layer that no compaction takes. The other adds make their own layers.
+func groupOf(adds []*manifestReq) []*manifestReq {
+	objects, bytes := 0, int64(0)
+	for i, r := range adds {
+		objects += r.add.entry.Objects
+		bytes += r.add.entry.Bytes
+		if objects > inlineMaxObjects || bytes > CompactMaxBytes {
+			return adds[:i]
+		}
+	}
+	return adds
+}
+
+func addsOf(batch []*manifestReq) []*manifestReq {
+	var out []*manifestReq
+	for _, r := range batch {
+		if r.add != nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// combineAdds makes one layer file from the layers of several pushed packs, from the bytes of their indexes and size
+// files that the writes hold, so it reads no bucket object. A batch of n writes then adds one layer, not n, and the
+// layers of a burst grow with its batches, which a tail merge can follow, and not with its writes.
+func (s *Service) combineAdds(ctx context.Context, repo Repo, adds []*manifestReq) (midx.Entry, error) {
+	prefix, err := repoPrefix(repo)
+	if err != nil {
+		return midx.Entry{}, err
+	}
+	packs := make([]midx.Pack, len(adds))
+	ins := make([]midx.Iter, len(adds))
+	objects, bytes := 0, int64(0)
+	for i, r := range adds {
+		a := r.add
+		z, err := midx.ParseSizes(a.zfile, a.entry.Objects)
+		if err != nil {
+			return midx.Entry{}, err
+		}
+		idx := a.idx
+		read := func(_ context.Context, off, n int64) ([]byte, error) {
+			if n < 0 || off+n > int64(len(idx)) {
+				return idx[min(off, int64(len(idx))):], nil
+			}
+			return idx[off : off+n], nil
+		}
+		ins[i] = midx.WithSizes(idxRecords{gitpack.NewIdxIter(ctx, a.entry.Objects, read)}, z)
+		packs[i] = a.entry.Packs[0]
+		objects += a.entry.Objects
+		bytes += a.entry.Bytes
+	}
+	l, seen, err := midx.Merge(ctx, ins, packs, objects, func(in int, rec midx.Record) (midx.Record, error) {
+		rec.Ord = uint32(in)
+		return rec, nil
+	})
+	if err != nil {
+		return midx.Entry{}, err
+	}
+	if seen != objects {
+		return midx.Entry{}, fmt.Errorf("store: combine read %d records of %d", seen, objects)
+	}
+	key := uniqueKey(l.Key, writeID())
+	var zkey string
+	var g errgroup.Group
+	g.Go(func() error { _, err := s.st.Create(ctx, prefix+"/"+key, l.Data); return err })
+	g.Go(func() (err error) { zkey, err = s.sizeObject(ctx, repo, prefix, l.Sizes, l.Objects); return })
+	if err := g.Wait(); err != nil {
+		return midx.Entry{}, err
+	}
+	return midx.Entry{Key: key, Objects: l.Objects, Bytes: bytes, NPacks: len(packs), Packs: packs, Size: int64(len(l.Data)), Dir: l.Dir, Sizes: zkey}, nil
 }

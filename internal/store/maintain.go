@@ -93,16 +93,40 @@ func (s *Service) repoLock(repo Repo) *sync.Mutex {
 	return l.(*sync.Mutex)
 }
 
-// mergeTail merges the small layers at the tail of repo, and returns at once when another merge of the repo runs.
-// A failure leaves the layers as they are, and Maintain merges them later.
+// mergeTail merges the small layers at the tail of repo. It asks for a merge, and when another merge of the repo runs it
+// returns at once, because that merge looks again after it ends: it takes every request that came while it ran, and it
+// repeats after a merge that ran, because a merge can make the next run. So a burst of writes that add layers faster
+// than one merge runs still leaves the layers logarithmic, which a single try for each write did not. One call runs at
+// most maxTailMerges, so a write is not held for ever by a burst; the next write goes on. A failure leaves the layers
+// as they are, and Maintain merges them later.
 func (s *Service) mergeTail(ctx context.Context, repo Repo) {
+	v, _ := s.tailAgain.LoadOrStore(repo.String(), new(atomic.Bool))
+	again := v.(*atomic.Bool)
+	again.Store(true)
 	l := s.repoLock(repo)
-	if !l.TryLock() {
-		return
+	for budget := maxTailMerges; budget > 0; {
+		if !l.TryLock() {
+			return
+		}
+		for budget > 0 && again.Swap(false) {
+			budget--
+			merged, err := s.mergeOnce(ctx, repo, inlineMaxObjects, true)
+			if err != nil {
+				break
+			}
+			if merged {
+				again.Store(true)
+			}
+		}
+		l.Unlock()
+		if !again.Load() {
+			return
+		}
 	}
-	defer l.Unlock()
-	_, _ = s.mergeOnce(ctx, repo, inlineMaxObjects, true)
 }
+
+// maxTailMerges is the most merges that one call of mergeTail runs.
+const maxTailMerges = 16
 
 // mergeClasses and compactClasses are the classes whose layers a merge and a compaction take. A compaction reads its
 // packs whole, so it never takes a layer of class midx.ClassLarge; a merge reads indexes only.
@@ -135,19 +159,23 @@ func planByClass(layers []midx.Entry, classes []string, plan func(class string, 
 // alone, so a tail merge of a write can run between steps. It is safe to run on many replicas, which only repeat work.
 func (s *Service) Maintain(ctx context.Context, repo Repo) error {
 	end := s.clk.Now().Add(maintainBudget)
-	for _, f := range []func() (bool, error){
-		func() (bool, error) { return s.compactOnce(ctx, repo) },
-		func() (bool, error) { return s.mergeOnce(ctx, repo, MaxLayerObjects, false) },
-	} {
-		for s.clk.Now().Before(end) {
-			var did bool
-			err := s.locked(repo, func() (err error) { did, err = f(); return err })
-			if err != nil {
+	step := func(f func() (bool, error)) (bool, error) {
+		var did bool
+		err := s.locked(repo, func() (err error) { did, err = f(); return err })
+		return did, err
+	}
+	compact := func() (bool, error) { return s.compactOnce(ctx, repo) }
+	merge := func() (bool, error) { return s.mergeOnce(ctx, repo, MaxLayerObjects, false) }
+	for compacted := true; compacted && s.clk.Now().Before(end); {
+		var err error
+		if compacted, err = step(compact); err != nil {
+			return s.failed(err)
+		}
+		for merged := true; merged && s.clk.Now().Before(end); {
+			if merged, err = step(merge); err != nil {
 				return s.failed(err)
 			}
-			if !did {
-				break
-			}
+			compacted = compacted || merged
 		}
 	}
 	if err := s.locked(repo, func() error { return s.collect(ctx, repo) }); err != nil {
@@ -431,7 +459,46 @@ func (s *Service) recordIters(ctx context.Context, r *run) ([]midx.Iter, error) 
 		}
 		out[i] = idxRecords{gitpack.NewIdxIter(ctx, h.entry.Objects, s.readLayer(h))}
 	}
-	return out, nil
+	return primeIters(out), nil
+}
+
+// primeParallel is the most layers whose first records primeIters reads at once.
+const primeParallel = 16
+
+// primed is an Iter whose first record a goroutine has read already.
+type primed struct {
+	midx.Iter
+	rec  midx.Record
+	ok   bool
+	err  error
+	used bool
+}
+
+func (p *primed) Next() (midx.Record, bool, error) {
+	if !p.used {
+		p.used = true
+		return p.rec, p.ok, p.err
+	}
+	return p.Iter.Next()
+}
+
+// primeIters reads the first record of each iterator at the same time. A merge pulls the first record of every layer
+// before it writes a record, and each first pull reads the bucket, so a run of 60 small layers took 60 reads one after
+// the other.
+func primeIters(ins []midx.Iter) []midx.Iter {
+	out := make([]midx.Iter, len(ins))
+	var g errgroup.Group
+	g.SetLimit(primeParallel)
+	for i, it := range ins {
+		p := &primed{Iter: it}
+		out[i] = p
+		g.Go(func() error {
+			p.rec, p.ok, p.err = it.Next()
+			return nil
+		})
+	}
+	_ = g.Wait()
+	return out
 }
 
 // packOut is a pack that a compaction wrote, with its index files and its layer.

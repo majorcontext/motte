@@ -76,7 +76,7 @@ func (s *Service) PutBlob(ctx context.Context, repo Repo, sha gitpack.SHA, size 
 	if _, err := s.st.Create(ctx, prefix+"/"+pk.Idx, idx); err != nil {
 		return err
 	}
-	added, err := s.addPack(ctx, repo, pk, idx, nil, zkey, midx.ClassLarge)
+	added, err := s.addPack(ctx, repo, pk, idx, nil, zkey, nil, midx.ClassLarge)
 	if err != nil || added {
 		return err
 	}

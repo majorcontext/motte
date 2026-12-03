@@ -9,8 +9,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/bucket/mem"
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/midx"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/meta"
 )
@@ -56,6 +58,8 @@ func (staleIndex) SwapManifest(context.Context, string, int64, []byte) (int64, e
 	return 0, meta.ErrManifestStale
 }
 
+func (staleIndex) RetireFiles(context.Context, string, []string, time.Time) error { return nil }
+
 // A write that loses its swap 64 times fails with ErrBusy, which the service answers with 503, and it waits between
 // the tries, so the 64 tries last more than a second.
 func TestAWriteThatLosesEverySwapFailsWithErrBusyAfterBackingOff(t *testing.T) {
@@ -82,6 +86,8 @@ func (g gateIndex) Manifest(context.Context, string) (meta.Manifest, error) {
 }
 
 func (gateIndex) SwapManifest(context.Context, string, int64, []byte) (int64, error) { return 1, nil }
+
+func (gateIndex) RetireFiles(context.Context, string, []string, time.Time) error { return nil }
 
 // A writer that gives up while it waits must not strand the writers behind it, also when it is the next leader at the
 // moment that the leader ends its batch. The writers queue behind a leader that a gate holds, then the first of them
@@ -117,6 +123,78 @@ func TestAWriterThatGivesUpAsTheLeaderEndsNeverStrandsTheQueue(t *testing.T) {
 				}
 				cancels[i]()
 			}
+		}
+	})
+}
+
+// latencyBucket adds latency to the writes and reads of the bucket, as an object store across a network does.
+type latencyBucket struct{ bucket.Store }
+
+func (b latencyBucket) Create(ctx context.Context, key string, data []byte) (bool, error) {
+	time.Sleep(5 * time.Millisecond) //lint:allow wallclock only the test of a burst calls this, inside its synctest bubble
+	return b.Store.Create(ctx, key, data)
+}
+
+func (b latencyBucket) Get(ctx context.Context, key string) ([]byte, error) {
+	time.Sleep(5 * time.Millisecond) //lint:allow wallclock only the test of a burst calls this, inside its synctest bubble
+	return b.Store.Get(ctx, key)
+}
+
+// memIndex is a PackIndex in memory: the manifest row and nothing else that the writes need.
+type memIndex struct {
+	store.PackIndex
+	mu   sync.Mutex
+	body []byte
+	gen  int64
+}
+
+func (m *memIndex) Manifest(context.Context, string) (meta.Manifest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gen == 0 {
+		return meta.Manifest{}, meta.ErrNotFound
+	}
+	return meta.Manifest{Generation: m.gen, Body: m.body}, nil
+}
+
+func (m *memIndex) SwapManifest(_ context.Context, _ string, expect int64, body []byte) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gen != expect {
+		return 0, meta.ErrManifestStale
+	}
+	m.gen, m.body = m.gen+1, body
+	return m.gen, nil
+}
+
+func (m *memIndex) RetireFiles(context.Context, string, []string, time.Time) error { return nil }
+
+// Writers that add layers faster than one tail merge runs must not leave the layers behind: a write that finds a merge
+// running tells it to look again, and the merge repeats until no run is left, so the layers of a burst stay logarithmic
+// in its objects as soon as the writes return, with no maintenance pass.
+func TestLayersStayLogarithmicAfterABurstOfConcurrentWrites(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		idx := &memIndex{}
+		svc := store.New(latencyBucket{mem.New()}, idx)
+		const writers, rounds = 32, 4
+		var wg sync.WaitGroup
+		for i := range writers {
+			wg.Go(func() {
+				for r := range rounds {
+					if _, err := svc.PutObjects(t.Context(), repo, []gitpack.Object{{Type: gitpack.Blob, Data: fmt.Appendf(nil, "burst %d %d", i, r)}}); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		m, err := midx.DecodeManifest(idx.body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(m.Layers) > 10 {
+			t.Errorf("%d layers after %d concurrent writes of one object; want at most 10 (log2 of %d is 7)", len(m.Layers), writers*rounds, writers*rounds)
 		}
 	})
 }
