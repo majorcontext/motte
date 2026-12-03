@@ -384,8 +384,8 @@ func (s *Store) RetireFiles(ctx context.Context, repo string, keys []string, at 
 	return nil
 }
 
-func (s *Store) RetiredFiles(ctx context.Context, repo string) ([]meta.Retired, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key, retired_at, deleting_at FROM pack_retired WHERE repo = ? ORDER BY retired_at, key`, repo)
+func (s *Store) RetiredFiles(ctx context.Context, repo string, retiredBefore, staleBefore time.Time, limit int) ([]meta.Retired, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key, retired_at, deleting_at FROM pack_retired WHERE repo = ? AND retired_at <= ? AND (deleting_at IS NULL OR deleting_at <= ?) ORDER BY retired_at, key LIMIT ?`, repo, retiredBefore.UnixMicro(), staleBefore.UnixMicro(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list retired files: %w", err)
 	}

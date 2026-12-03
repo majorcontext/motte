@@ -694,21 +694,31 @@ func (s *Service) collect(ctx context.Context, repo Repo) (err error) {
 	if err != nil {
 		return err
 	}
-	retired, err := s.index.RetiredFiles(ctx, repo.String())
-	if err != nil {
-		return err
-	}
 	now := s.clk.Now()
 	cut := now.Add(-s.grace)
-	var due []string
-	for _, r := range retired {
-		if !r.At.After(cut) {
-			due = append(due, r.Key)
+	for {
+		retired, err := s.index.RetiredFiles(ctx, repo.String(), cut, now.Add(-deleteLease), collectBatch)
+		if err != nil {
+			return err
+		}
+		due := make([]string, len(retired))
+		for i, r := range retired {
+			due[i] = r.Key
+		}
+		if len(due) == 0 {
+			return nil
+		}
+		if err := s.collectDue(ctx, repo, prefix, due, now, cut); err != nil || len(due) < collectBatch {
+			return err
 		}
 	}
-	if len(due) == 0 {
-		return nil
-	}
+}
+
+// collectBatch is the most retired files that one step of collect takes. A pass repeats the step while it finds that many.
+const collectBatch = 4096
+
+// collectDue deletes the files of due, which are retired and past the grace, by the rule of collect.
+func (s *Service) collectDue(ctx context.Context, repo Repo, prefix string, due []string, now, cut time.Time) (err error) {
 	versions := make(map[string]string, len(due))
 	for _, key := range due {
 		v, err := s.st.Version(ctx, prefix+"/"+key)

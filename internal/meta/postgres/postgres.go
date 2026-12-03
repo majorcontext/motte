@@ -245,8 +245,8 @@ func (s *Store) RetireFiles(ctx context.Context, repo string, keys []string, at 
 	return nil
 }
 
-func (s *Store) RetiredFiles(ctx context.Context, repo string) ([]meta.Retired, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT key, retired_at, deleting_at FROM pack_retired WHERE repo = $1 ORDER BY retired_at, key COLLATE "C"`, repo)
+func (s *Store) RetiredFiles(ctx context.Context, repo string, retiredBefore, staleBefore time.Time, limit int) ([]meta.Retired, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT key, retired_at, deleting_at FROM pack_retired WHERE repo = $1 AND retired_at <= $2 AND (deleting_at IS NULL OR deleting_at <= $3) ORDER BY retired_at, key COLLATE "C" LIMIT $4`, repo, retiredBefore, staleBefore, limit)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list retired files: %w", err)
 	}

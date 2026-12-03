@@ -29,6 +29,7 @@ const (
 	CodeLandAcknowledged   Code = "vcs_land_acknowledged"
 	CodeUnauthorized       Code = "unauthorized"
 	CodeInvalidBody        Code = "invalid_body"
+	CodeBusy               Code = "vcs_busy"
 	CodeInternal           Code = "internal_error"
 	CodeMethodNotAllowed   Code = "method_not_allowed"
 )
@@ -53,6 +54,7 @@ var statuses = map[Code]int{
 	CodeLandAcknowledged:   http.StatusGone,
 	CodeUnauthorized:       http.StatusUnauthorized,
 	CodeInvalidBody:        http.StatusBadRequest,
+	CodeBusy:               http.StatusServiceUnavailable,
 	CodeInternal:           http.StatusInternalServerError,
 	CodeMethodNotAllowed:   http.StatusMethodNotAllowed,
 }

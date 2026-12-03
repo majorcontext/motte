@@ -252,8 +252,10 @@ type Store interface {
 	SwapManifest(ctx context.Context, repo string, expect int64, body []byte) (int64, error)
 	// RetireFiles records keys as retired at at. A key that is already recorded and not deleting takes the new time.
 	RetireFiles(ctx context.Context, repo string, keys []string, at time.Time) error
-	// RetiredFiles lists the retired files of a repo, oldest first, then by key.
-	RetiredFiles(ctx context.Context, repo string) ([]Retired, error)
+	// RetiredFiles lists at most limit retired files of a repo that were retired at or before retiredBefore and that no
+	// collector owns, which are the files that BeginDelete would mark: a file that is not deleting, or is deleting since
+	// staleBefore or earlier. It lists them oldest first, then by key.
+	RetiredFiles(ctx context.Context, repo string, retiredBefore, staleBefore time.Time, limit int) ([]Retired, error)
 	// BeginDelete marks each of keys as deleting at now, and returns the keys that it marked. It skips a key that is
 	// deleting since after staleBefore, which another collector owns, and a key retired after retiredBefore, which a writer used and retired again. Of concurrent callers, exactly one marks a key.
 	BeginDelete(ctx context.Context, repo string, keys []string, now, staleBefore, retiredBefore time.Time) ([]string, error)

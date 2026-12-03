@@ -898,10 +898,12 @@ func TestManyProbesOfOneRequestTakeTheLayerCacheOncePerLayer(t *testing.T) {
 	}
 }
 
+var farFuture = time.Now().Add(24 * 365 * time.Hour)
+
 // retiredPack returns the objects of a pack that a push stored and a compaction retired, and its file name.
 func (w *world) retiredPack() ([]gitpack.Object, string) {
 	w.t.Helper()
-	retired, err := w.meta.RetiredFiles(w.t.Context(), repo.String())
+	retired, err := w.meta.RetiredFiles(w.t.Context(), repo.String(), farFuture, farFuture, 1<<20)
 	if err != nil {
 		w.t.Fatal(err)
 	}

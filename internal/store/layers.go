@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
+	"sync"
 	"time"
 	"weak"
 
@@ -281,30 +283,184 @@ const (
 // ManifestSteps names the steps of MaintStats.ManifestSwaps.
 var ManifestSteps = [manifestSteps]string{stepAdd: "add", stepReplace: "replace"}
 
-// updateManifest applies f to the current manifest and stores the result with a compare and swap, again on a lost
-// swap. f returns false to leave the manifest as it is. f may run more than once.
+// updateManifest applies f to the current manifest and stores the result with a compare and swap. f returns false to
+// leave the manifest as it is. f may run more than once, and it runs on the goroutine of another writer of the same
+// repository, so it must touch only what the caller reads after updateManifest returns. The step counts the swap.
+// The requests of one repository queue up and one of them, the leader, applies a batch of them to one manifest with
+// one swap (see group commit in the architecture), so concurrent writes of one process never lose a swap to each other.
 func (s *Service) updateManifest(ctx context.Context, repo Repo, step int, f func(*midx.Manifest) (bool, error)) error {
-	for range manifestRetries {
+	q := s.manifestQueue(repo)
+	r := &manifestReq{f: f, step: step, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	q.mu.Lock()
+	if len(q.pending) >= maxManifestQueue {
+		q.mu.Unlock()
+		return fmt.Errorf("%w: %d writes of %s wait for its manifest", ErrBusy, maxManifestQueue, repo)
+	}
+	q.pending = append(q.pending, r)
+	lead := !q.busy
+	q.busy = true
+	q.mu.Unlock()
+	for {
+		if lead {
+			s.leadBatch(ctx, repo, q)
+			lead = false
+		}
+		select {
+		case <-r.done:
+			return r.err
+		case <-r.wake:
+			lead = true
+		case <-ctx.Done():
+			if q.leave(r) {
+				return ctx.Err()
+			}
+			<-r.done
+			return r.err
+		}
+	}
+}
+
+// maxManifestQueue is the most writes of one repository that wait for their manifest. A write past it fails with
+// ErrBusy. maxManifestBatch is the most that one swap takes.
+const (
+	maxManifestQueue = 1024
+	maxManifestBatch = 256
+	batchTimeout     = 30 * time.Second
+)
+
+type manifestReq struct {
+	f    func(*midx.Manifest) (bool, error)
+	step int
+	wake chan struct{}
+	done chan struct{}
+	err  error
+}
+
+type manifestQueue struct {
+	mu      sync.Mutex
+	pending []*manifestReq
+	busy    bool
+}
+
+func (s *Service) manifestQueue(repo Repo) *manifestQueue {
+	q, _ := s.manifestQueues.LoadOrStore(repo.String(), &manifestQueue{})
+	return q.(*manifestQueue)
+}
+
+// leadBatch takes the oldest requests of q, applies them to the manifest and ends them, and then hands the lead to the
+// oldest request that still waits, so no request leads more than one batch and none waits behind a leader that serves
+// others for ever. The batch runs on a context that the caller cannot cancel, because the other requests of the batch
+// need its result.
+func (s *Service) leadBatch(ctx context.Context, repo Repo, q *manifestQueue) {
+	q.mu.Lock()
+	n := min(len(q.pending), maxManifestBatch)
+	batch := slices.Clone(q.pending[:n])
+	q.pending = slices.Delete(q.pending, 0, n)
+	q.mu.Unlock()
+	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), batchTimeout)
+	s.applyBatch(bctx, repo, batch)
+	cancel()
+	q.mu.Lock()
+	q.handoff()
+	q.mu.Unlock()
+}
+
+// leave removes r from the queue when it still waits, and reports whether it did. A request that was made the next
+// leader and leaves passes the lead on, so the lead is never lost.
+func (q *manifestQueue) leave(r *manifestReq) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	i := slices.Index(q.pending, r)
+	if i < 0 {
+		return false
+	}
+	q.pending = slices.Delete(q.pending, i, i+1)
+	select {
+	case <-r.wake:
+		q.handoff()
+	default:
+	}
+	return true
+}
+
+// handoff makes the oldest waiting request the leader, or ends the lead when none waits. The caller holds q.mu. The
+// wake channel has room for the one token, so the send never blocks.
+func (q *manifestQueue) handoff() {
+	if len(q.pending) == 0 {
+		q.busy = false
+		return
+	}
+	q.pending[0].wake <- struct{}{}
+}
+
+// applyBatch runs the functions of batch in order over one manifest, and stores it with one compare and swap. A function
+// that fails ends its request with its error and leaves the manifest as it was before it. A lost swap reads the manifest
+// again, waits a random time that grows with the tries, and runs every function again. After manifestRetries lost swaps
+// the requests fail with ErrBusy, which the service answers with 503.
+func (s *Service) applyBatch(ctx context.Context, repo Repo, batch []*manifestReq) {
+	finish := func(err error) {
+		for _, r := range batch {
+			if r.err == nil {
+				r.err = err
+			}
+			close(r.done)
+		}
+	}
+	step := batch[0].step
+	for try := range manifestRetries {
 		m, gen, err := s.loadManifest(ctx, repo)
 		if err != nil {
-			return err
+			finish(err)
+			return
 		}
-		changed, err := f(&m)
-		if err != nil || !changed {
-			return err
+		changed := false
+		for _, r := range batch {
+			r.err = nil
+			cand := m
+			cand.Layers = slices.Clone(m.Layers)
+			ch, err := r.f(&cand)
+			if err != nil {
+				r.err = err
+			} else if ch {
+				m, changed = cand, true
+			}
+		}
+		if !changed {
+			finish(nil)
+			return
 		}
 		body, err := m.Encode()
 		if err != nil {
-			return err
+			finish(err)
+			return
 		}
 		_, err = s.index.SwapManifest(ctx, repo.String(), gen, body)
 		s.stats.manifestSwaps[step].Add(1)
 		if !errors.Is(err, meta.ErrManifestStale) {
-			return err
+			finish(err)
+			return
 		}
 		s.stats.manifestConflicts[step].Add(1)
+		if err := backoff(ctx, try); err != nil {
+			finish(err)
+			return
+		}
 	}
-	return fmt.Errorf("store: manifest of %s changes too fast", repo)
+	finish(fmt.Errorf("%w: the manifest of %s changes too fast", ErrBusy, repo))
+}
+
+// backoff waits a random time from half to all of min(2 ms << try, 64 ms), or until ctx ends.
+func backoff(ctx context.Context, try int) error {
+	d := min(2*time.Millisecond<<min(try, 5), 64*time.Millisecond)
+	d = d/2 + rand.N(d/2+1)
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // appendPack adds the pack that putPack stored as the newest layer, and merges the small layers at the tail.

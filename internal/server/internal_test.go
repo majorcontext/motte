@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/grant"
 	"github.com/majorcontext/motte/internal/bucket/fs"
 	"github.com/majorcontext/motte/internal/meta/postgres"
@@ -243,3 +244,14 @@ type sqlStateError struct{ code, msg string }
 
 func (e sqlStateError) Error() string    { return e.msg }
 func (e sqlStateError) SQLState() string { return e.code }
+
+// A write that gave up on a busy manifest answers 503 with Retry-After and the code vcs_busy, which a client can retry,
+// and not 500.
+func TestABusyManifestAnswers503WithRetryAfter(t *testing.T) {
+	t.Parallel()
+	rec := httptest.NewRecorder()
+	(&Server{logger: slog.Default()}).writeErr(rec, httptest.NewRequest(http.MethodPost, "/", nil), fmt.Errorf("push: %w", store.ErrBusy))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" || !strings.Contains(rec.Body.String(), string(api.CodeBusy)) {
+		t.Errorf("answer = %d %v %s; want 503 with Retry-After and %s", rec.Code, rec.Header(), rec.Body, api.CodeBusy)
+	}
+}

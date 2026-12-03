@@ -40,6 +40,9 @@ var (
 	ErrNotFound = errors.New("store: object not found")
 	ErrInvalid  = errors.New("store: invalid object name or content")
 	ErrTooLarge = errors.New("store: object too large")
+	// ErrBusy is the failure of a write that gave up on the manifest of its repository: too many writes wait for it, or
+	// it changed too fast. The write can run again.
+	ErrBusy = errors.New("store: busy")
 )
 
 const (
@@ -105,7 +108,7 @@ func ParseRepo(s string) (Repo, error) {
 // PackIndex is the metadata that the store keeps about the packs of a repo: the manifest of layers and the retired files.
 type PackIndex interface {
 	RetireFiles(ctx context.Context, repo string, keys []string, at time.Time) error
-	RetiredFiles(ctx context.Context, repo string) ([]meta.Retired, error)
+	RetiredFiles(ctx context.Context, repo string, retiredBefore, staleBefore time.Time, limit int) ([]meta.Retired, error)
 	ForgetRetired(ctx context.Context, repo string, keys []string) error
 	BeginDelete(ctx context.Context, repo string, keys []string, now, staleBefore, retiredBefore time.Time) ([]string, error)
 	Manifest(ctx context.Context, repo string) (meta.Manifest, error)
@@ -146,11 +149,12 @@ type Service struct {
 	heldCheck int
 	rcache    *rangeCache
 	// rflight bounds the bytes of the bucket reads that outlive the requests that began them.
-	rflight    *semaphore.Weighted
-	readBudget int64
-	loads      singleflight.Group
-	maint      sync.Map
-	stats      maintStats
+	rflight        *semaphore.Weighted
+	readBudget     int64
+	loads          singleflight.Group
+	maint          sync.Map
+	manifestQueues sync.Map
+	stats          maintStats
 
 	mu        sync.Mutex
 	open      map[string]*openPack

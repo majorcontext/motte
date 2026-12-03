@@ -15,6 +15,9 @@ import (
 	"github.com/majorcontext/motte/meta"
 )
 
+// retryAfterBusy is the Retry-After of a vcs_busy answer, in seconds.
+const retryAfterBusy = "1"
+
 func (s *Server) writeError(w http.ResponseWriter, code api.Code, msg string, details map[string]any) {
 	if details == nil {
 		details = map[string]any{}
@@ -40,6 +43,9 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeObjectInvalid, "invalid object name or content", nil)
 	case errors.Is(err, store.ErrTooLarge), errors.Is(err, gitproto.ErrTooLarge):
 		s.writeError(w, api.CodeObjectTooLarge, "object too large", nil)
+	case errors.Is(err, store.ErrBusy):
+		w.Header().Set("Retry-After", retryAfterBusy)
+		s.writeError(w, api.CodeBusy, "the repository has too many writes at once; try again", nil)
 	case errors.Is(err, meta.ErrClaimLost):
 		s.writeError(w, api.CodeClaimLost, "the claim epoch is not the live one", nil)
 	case errors.Is(err, meta.ErrGone):

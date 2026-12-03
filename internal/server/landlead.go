@@ -129,6 +129,9 @@ func (s *Server) lead(ctx context.Context, key meta.LandKey, l *leader) {
 		case errors.Is(err, errLeaseLost):
 			s.dropLead(key, l)
 			return
+		case errors.Is(err, store.ErrBusy):
+			s.logger.WarnContext(ctx, "land batch waits for a busy manifest", "error", logSafe(err))
+			s.idleLead(ctx, l)
 		case err != nil && fails+1 >= landFailures:
 			s.failLands(ctx, key, owner, items)
 			fails = 0

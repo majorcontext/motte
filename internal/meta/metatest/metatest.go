@@ -692,7 +692,8 @@ func retiredFiles(t *testing.T, s meta.Store, repo string) {
 	ok(t, s.RetireFiles(ctx, repo, []string{"c.pack"}, t0.Add(time.Second)))
 	ok(t, s.RetireFiles(ctx, repo, []string{"b.pack"}, t0.Add(2*time.Second)))
 	ok(t, s.RetireFiles(ctx, "gh:acme/other", []string{"z", "z"}, t0))
-	got, err := s.RetiredFiles(ctx, repo)
+	far := t0.Add(24 * time.Hour)
+	got, err := s.RetiredFiles(ctx, repo, far, far, 100)
 	want := []meta.Retired{{Key: "a.idx", At: t0}, {Key: "c.pack", At: t0.Add(time.Second)}, {Key: "b.pack", At: t0.Add(2 * time.Second)}}
 	if err != nil || len(got) != len(want) {
 		t.Fatalf("retired = %+v, %v; want %+v", got, err, want)
@@ -701,6 +702,12 @@ func retiredFiles(t *testing.T, s meta.Store, repo string) {
 		if got[i].Key != want[i].Key || !got[i].At.Equal(want[i].At) {
 			t.Errorf("retired[%d] = %+v, want %+v: oldest first, a repeat takes the new time", i, got[i], want[i])
 		}
+	}
+	if got, err := s.RetiredFiles(ctx, repo, t0.Add(time.Second), far, 100); err != nil || len(got) != 2 || got[1].Key != "c.pack" {
+		t.Errorf("retired up to a cut = %+v, %v; want a.idx and c.pack: a file retired after the cut is not listed", got, err)
+	}
+	if got, err := s.RetiredFiles(ctx, repo, far, far, 1); err != nil || len(got) != 1 || got[0].Key != "a.idx" {
+		t.Errorf("retired with a limit of 1 = %+v, %v; want the oldest, a.idx", got, err)
 	}
 	took, err := s.BeginDelete(ctx, repo, []string{"c.pack", "nope"}, t0.Add(10*time.Second), t0, t0.Add(time.Hour))
 	if err != nil || len(took) != 1 || took[0] != "c.pack" {
@@ -715,8 +722,11 @@ func retiredFiles(t *testing.T, s meta.Store, repo string) {
 	if again, err := s.BeginDelete(ctx, repo, []string{"c.pack"}, t0.Add(20*time.Second), t0.Add(15*time.Second), t0.Add(time.Hour)); err != nil || len(again) != 1 {
 		t.Errorf("a begin delete over a stale mark took %v, %v; want the key", again, err)
 	}
+	if got, _ := s.RetiredFiles(ctx, repo, far, t0.Add(time.Second), 100); len(got) != 2 {
+		t.Errorf("retired that no collector owns = %+v; want 2: a fresh mark hides c.pack", got)
+	}
 	ok(t, s.RetireFiles(ctx, repo, []string{"c.pack"}, t0.Add(9*time.Second)))
-	got, _ = s.RetiredFiles(ctx, repo)
+	got, _ = s.RetiredFiles(ctx, repo, far, far, 100)
 	for _, r := range got {
 		if r.Key == "c.pack" && (!r.Deleting || !r.At.Equal(t0.Add(time.Second))) {
 			t.Errorf("after the retire %+v remains: a retire keeps a deleting file as it is", r)
@@ -724,10 +734,10 @@ func retiredFiles(t *testing.T, s meta.Store, repo string) {
 	}
 	ok(t, s.RetireFiles(ctx, repo, []string{"a.idx"}, t0))
 	ok(t, s.ForgetRetired(ctx, repo, []string{"a.idx", "nope"}))
-	if got, err := s.RetiredFiles(ctx, repo); err != nil || len(got) != 2 {
+	if got, err := s.RetiredFiles(ctx, repo, far, far, 100); err != nil || len(got) != 2 {
 		t.Errorf("retired after forget = %+v, %v; want 2", got, err)
 	}
-	if got, err := s.RetiredFiles(ctx, "gh:acme/other"); err != nil || len(got) != 1 {
+	if got, err := s.RetiredFiles(ctx, "gh:acme/other", far, far, 100); err != nil || len(got) != 1 {
 		t.Errorf("retired of another repo = %+v, %v; want 1", got, err)
 	}
 }
