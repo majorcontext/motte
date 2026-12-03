@@ -35,7 +35,7 @@ func (p probe) CursorExists(ctx context.Context, id string, partition int) (bool
 
 func (p probe) LandLeaseHeld(ctx context.Context, repo, ref, owner string, now time.Time) (bool, error) {
 	var held bool
-	if err := p.s.db.QueryRowContext(ctx, `SELECT `+leaseHeld, repo, ref, owner, now.UnixMicro()).Scan(&held); err != nil {
+	if err := p.s.db.QueryRowContext(ctx, `SELECT `+sqlcore.LeaseHeld, repo, ref, owner, now.UnixMicro()).Scan(&held); err != nil {
 		return false, fmt.Errorf("sqlite: read land lease: %w", err)
 	}
 	return held, nil

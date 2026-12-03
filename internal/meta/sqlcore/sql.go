@@ -1,0 +1,56 @@
+package sqlcore
+
+import (
+	"embed"
+	"io/fs"
+	"sort"
+	"strings"
+)
+
+//go:embed migrations/*.up.sql
+var migrationFiles embed.FS
+
+// Migration is one schema step of the SQLite dialect. Version is the file name without the suffix.
+type Migration struct{ Version, Script string }
+
+// Migrations returns the schema steps in the order to apply them. The SQLite backends share them.
+func Migrations() ([]Migration, error) {
+	names, err := fs.Glob(migrationFiles, "migrations/*.up.sql")
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(names)
+	out := make([]Migration, 0, len(names))
+	for _, name := range names {
+		script, err := migrationFiles.ReadFile(name)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, Migration{strings.TrimSuffix(strings.TrimPrefix(name, "migrations/"), ".up.sql"), string(script)})
+	}
+	return out, nil
+}
+
+// BumpGeneration takes the next ref generation. Every ref write has it as its first statement.
+const BumpGeneration = `UPDATE counters SET value = value + 1 WHERE name = 'ref_generation'`
+
+// NextGeneration is the generation that BumpGeneration took.
+const NextGeneration = `(SELECT value FROM counters WHERE name = 'ref_generation')`
+
+// NextSeq is the number of the next event of the partition in the parameter at param.
+func NextSeq(param string) string {
+	return `(SELECT seq + 1 FROM event_partitions WHERE partition = ` + param + `)`
+}
+
+// BumpSeq takes the number that the event insert just used, and only when that insert changed a row, so a failed write
+// leaves no gap even in a batch that does not roll back.
+const BumpSeq = `UPDATE event_partitions SET seq = seq + 1 WHERE partition = ?1 AND EXISTS (SELECT 1 FROM events WHERE partition = ?1 AND seq = event_partitions.seq + 1)`
+
+// FenceHolds is the fence of every write. ?1, ?2 and ?3 are the workspace, the epoch and the repo.
+const FenceHolds = `EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND epoch = ?2 AND repo = ?3 AND deleted_at IS NULL)`
+
+// LeaseHeld holds when ?3 owns the land lease of repo ?1 and ref ?2 at time ?4.
+const LeaseHeld = `EXISTS (SELECT 1 FROM land_leases WHERE repo = ?1 AND ref = ?2 AND owner = ?3 AND lease_until > ?4)`
+
+// LeaseOK is LeaseHeld for the statements of LandRef, which number repo, ref, owner and now as ?2, ?3, ?4 and ?5.
+const LeaseOK = `EXISTS (SELECT 1 FROM land_leases WHERE repo = ?2 AND ref = ?3 AND owner = ?4 AND lease_until > ?5)`

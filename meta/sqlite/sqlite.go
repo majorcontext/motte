@@ -131,39 +131,23 @@ func uniqueViolation(err error) bool {
 	return c == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY || c == sqlite3.SQLITE_CONSTRAINT_UNIQUE
 }
 
-const bumpGeneration = `UPDATE counters SET value = value + 1 WHERE name = 'ref_generation'`
-
-// nextSeq is the number of the next event of the partition in the parameter at param.
-func nextSeq(param string) string {
-	return `(SELECT seq + 1 FROM event_partitions WHERE partition = ` + param + `)`
-}
-
-// bumpSeq takes the number that the event insert just used, and only when that insert changed a row, so a failed write
-// leaves no gap even in a batch that does not roll back.
-const bumpSeq = `UPDATE event_partitions SET seq = seq + 1 WHERE partition = ?1 AND EXISTS (SELECT 1 FROM events WHERE partition = ?1 AND seq = event_partitions.seq + 1)`
-
-const nextGeneration = `(SELECT value FROM counters WHERE name = 'ref_generation')`
-
-// fenceHolds is the fence of every write. ?1, ?2 and ?3 are the workspace, the epoch and the repo.
-const fenceHolds = `EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND epoch = ?2 AND repo = ?3 AND deleted_at IS NULL)`
-
 func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit string) error {
 	now := micros()
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO repos (path, name, owner, created_at) VALUES (?, ?, ?, ?)`, r.Path, r.Name, r.Owner, now); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, bumpGeneration); err != nil {
+		if _, err := tx.ExecContext(ctx, sqlcore.BumpGeneration); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO refs (repo, name, commit_sha, generation, updated_at) VALUES (?, 'main', ?, `+nextGeneration+`, ?)`, repoText, commit, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO refs (repo, name, commit_sha, generation, updated_at) VALUES (?, 'main', ?, `+sqlcore.NextGeneration+`, ?)`, repoText, commit, now); err != nil {
 			return err
 		}
 		part := meta.Partition(repoText, "main")
-		if _, err := tx.ExecContext(ctx, `INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at) VALUES (?1, `+nextSeq("?1")+`, ?2, 'main', '', ?3, `+nextGeneration+`, ?4, ?5)`, part, repoText, commit, meta.WriterOperator, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at) VALUES (?1, `+sqlcore.NextSeq("?1")+`, ?2, 'main', '', ?3, `+sqlcore.NextGeneration+`, ?4, ?5)`, part, repoText, commit, meta.WriterOperator, now); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, bumpSeq, part)
+		_, err := tx.ExecContext(ctx, sqlcore.BumpSeq, part)
 		return err
 	})
 	if uniqueViolation(err) {
@@ -314,13 +298,13 @@ func (s *Store) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo s
 	if expect == 0 {
 		err = s.db.QueryRowContext(ctx, `
 			INSERT INTO op_heads (workspace_id, epoch, generation, heads, updated_at)
-			SELECT ?1, ?2, 1, ?4, ?5 WHERE `+fenceHolds+`
+			SELECT ?1, ?2, 1, ?4, ?5 WHERE `+sqlcore.FenceHolds+`
 			ON CONFLICT (workspace_id) DO NOTHING
 			RETURNING generation`, ws, int64(epoch), repo, string(raw), micros()).Scan(&generation)
 	} else {
 		err = s.db.QueryRowContext(ctx, `
 			UPDATE op_heads SET epoch = ?2, generation = generation + 1, heads = ?5, updated_at = ?6
-			WHERE workspace_id = ?1 AND generation = ?4 AND epoch <= ?2 AND `+fenceHolds+`
+			WHERE workspace_id = ?1 AND generation = ?4 AND epoch <= ?2 AND `+sqlcore.FenceHolds+`
 			RETURNING generation`, ws, int64(epoch), repo, expect, string(raw), micros()).Scan(&generation)
 	}
 	if err == nil {
@@ -489,7 +473,7 @@ func (s *Store) Refs(ctx context.Context, repo string) ([]meta.Ref, error) {
 type writer struct{ fence, kind string }
 
 var (
-	nodeWriter  = writer{fence: fenceHolds, kind: meta.WriterNode}
+	nodeWriter  = writer{fence: sqlcore.FenceHolds, kind: meta.WriterNode}
 	mergeWriter = writer{fence: `1`, kind: meta.WriterMerge}
 )
 
@@ -517,36 +501,36 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		now := micros()
 		args := []any{ws, int64(epoch), repo, name, sha, expect, now, w.kind, meta.Partition(repo, name)}
-		if _, err := tx.ExecContext(ctx, bumpGeneration); err != nil {
+		if _, err := tx.ExecContext(ctx, sqlcore.BumpGeneration); err != nil {
 			return err
 		}
 		if expect == 0 {
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at)
-				SELECT ?9, `+nextSeq("?9")+`, ?3, ?4, '', ?5, `+nextGeneration+`, ?8, ?7
+				SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, '', ?5, `+sqlcore.NextGeneration+`, ?8, ?7
 				WHERE `+w.fence+` AND NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4)`, args...); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, bumpSeq, args[8]); err != nil {
+			if _, err := tx.ExecContext(ctx, sqlcore.BumpSeq, args[8]); err != nil {
 				return err
 			}
 			return tx.QueryRowContext(ctx, `
 				INSERT INTO refs (repo, name, commit_sha, generation, updated_at)
-				SELECT ?3, ?4, ?5, `+nextGeneration+`, ?7 WHERE `+w.fence+`
+				SELECT ?3, ?4, ?5, `+sqlcore.NextGeneration+`, ?7 WHERE `+w.fence+`
 				ON CONFLICT (repo, name) DO NOTHING
 				RETURNING generation`, args...).Scan(&generation)
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at)
-			SELECT ?9, `+nextSeq("?9")+`, ?3, ?4, commit_sha, ?5, `+nextGeneration+`, ?8, ?7
+			SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, commit_sha, ?5, `+sqlcore.NextGeneration+`, ?8, ?7
 			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.fence, args...); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, bumpSeq, args[8]); err != nil {
+		if _, err := tx.ExecContext(ctx, sqlcore.BumpSeq, args[8]); err != nil {
 			return err
 		}
 		return tx.QueryRowContext(ctx, `
-			UPDATE refs SET commit_sha = ?5, generation = `+nextGeneration+`, updated_at = ?7
+			UPDATE refs SET commit_sha = ?5, generation = `+sqlcore.NextGeneration+`, updated_at = ?7
 			WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.fence+`
 			RETURNING generation`, args...).Scan(&generation)
 	})
@@ -564,11 +548,11 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 		args := []any{ws, int64(epoch), repo, name, expect, micros(), w.kind, meta.Partition(repo, name)}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at)
-			SELECT ?8, `+nextSeq("?8")+`, ?3, ?4, commit_sha, '', ?5, ?7, ?6
+			SELECT ?8, `+sqlcore.NextSeq("?8")+`, ?3, ?4, commit_sha, '', ?5, ?7, ?6
 			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.fence, args...); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, bumpSeq, args[7]); err != nil {
+		if _, err := tx.ExecContext(ctx, sqlcore.BumpSeq, args[7]); err != nil {
 			return err
 		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.fence, ws, int64(epoch), repo, name, expect)
@@ -609,29 +593,29 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		part := meta.Partition(repo, name)
 		args := []any{repo, name, old, new, micros(), kind, part}
-		if _, err := tx.ExecContext(ctx, bumpGeneration); err != nil {
+		if _, err := tx.ExecContext(ctx, sqlcore.BumpGeneration); err != nil {
 			return err
 		}
 		const insert = `INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at) `
-		seq := nextSeq("?7")
+		seq := sqlcore.NextSeq("?7")
 		var event, write string
 		switch {
 		case new == "":
 			event = insert + `SELECT ?7, ` + seq + `, ?1, ?2, ?3, '', generation, ?6, ?5 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3`
 			write = `DELETE FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 RETURNING generation`
 		case old == "":
-			event = insert + `SELECT ?7, ` + seq + `, ?1, ?2, '', ?4, ` + nextGeneration + `, ?6, ?5 WHERE NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?1 AND name = ?2)`
-			write = `INSERT INTO refs (repo, name, commit_sha, generation, updated_at) VALUES (?1, ?2, ?4, ` + nextGeneration + `, ?5)
+			event = insert + `SELECT ?7, ` + seq + `, ?1, ?2, '', ?4, ` + sqlcore.NextGeneration + `, ?6, ?5 WHERE NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?1 AND name = ?2)`
+			write = `INSERT INTO refs (repo, name, commit_sha, generation, updated_at) VALUES (?1, ?2, ?4, ` + sqlcore.NextGeneration + `, ?5)
 				ON CONFLICT (repo, name) DO NOTHING RETURNING generation`
 		default:
-			event = insert + `SELECT ?7, ` + seq + `, ?1, ?2, ?3, ?4, ` + nextGeneration + `, ?6, ?5 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3`
-			write = `UPDATE refs SET commit_sha = ?4, generation = ` + nextGeneration + `, updated_at = ?5
+			event = insert + `SELECT ?7, ` + seq + `, ?1, ?2, ?3, ?4, ` + sqlcore.NextGeneration + `, ?6, ?5 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3`
+			write = `UPDATE refs SET commit_sha = ?4, generation = ` + sqlcore.NextGeneration + `, updated_at = ?5
 				WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 RETURNING generation`
 		}
 		if _, err := tx.ExecContext(ctx, event, args...); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, bumpSeq, part); err != nil {
+		if _, err := tx.ExecContext(ctx, sqlcore.BumpSeq, part); err != nil {
 			return err
 		}
 		if err := tx.QueryRowContext(ctx, write, args...).Scan(&generation); err != nil {

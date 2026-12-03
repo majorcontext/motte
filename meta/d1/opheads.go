@@ -1,0 +1,178 @@
+package d1
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/majorcontext/motte/internal/meta/sqlcore"
+	"github.com/majorcontext/motte/meta"
+)
+
+func (s *Store) OpHeads(ctx context.Context, ws string) (meta.OpHeads, error) {
+	var h meta.OpHeads
+	var epoch int64
+	var heads string
+	err := s.readOne(ctx, "read op heads", []any{&epoch, &h.Generation, &heads}, `SELECT epoch, generation, heads FROM op_heads WHERE workspace_id = ?`, ws)
+	if errors.Is(err, sql.ErrNoRows) {
+		return meta.OpHeads{}, meta.ErrNotFound
+	}
+	if err != nil {
+		return meta.OpHeads{}, err
+	}
+	if err := json.Unmarshal([]byte(heads), &h.Heads); err != nil {
+		return meta.OpHeads{}, fmt.Errorf("d1: read op heads: %w", err)
+	}
+	h.Epoch = uint64(epoch)
+	return h, nil
+}
+
+func (s *Store) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo string, expect int64, heads []string) (meta.OpHeads, error) {
+	raw, err := json.Marshal(heads)
+	if err != nil {
+		return meta.OpHeads{}, fmt.Errorf("d1: swap op heads: %w", err)
+	}
+	stmt := Q(`
+		UPDATE op_heads SET epoch = ?2, generation = generation + 1, heads = ?5, updated_at = ?6
+		WHERE workspace_id = ?1 AND generation = ?4 AND epoch <= ?2 AND `+sqlcore.FenceHolds+`
+		RETURNING generation`, ws, int64(epoch), repo, expect, string(raw), micros())
+	if expect == 0 {
+		stmt = Q(`
+			INSERT INTO op_heads (workspace_id, epoch, generation, heads, updated_at)
+			SELECT ?1, ?2, 1, ?4, ?5 WHERE `+sqlcore.FenceHolds+`
+			ON CONFLICT (workspace_id) DO NOTHING
+			RETURNING generation`, ws, int64(epoch), repo, string(raw), micros())
+	}
+	res, err := s.write(ctx, "swap op heads", stmt)
+	if err != nil {
+		return meta.OpHeads{}, err
+	}
+	var generation int64
+	if err := scanFirst(res[0].Rows, "swap op heads", []any{&generation}); err == nil {
+		return meta.OpHeads{Epoch: epoch, Generation: generation, Heads: heads}, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return meta.OpHeads{}, err
+	}
+	return meta.OpHeads{}, sqlcore.OpHeadsLost(ctx, s.probe(), ws, epoch, repo)
+}
+
+func (s *Store) RetireFiles(ctx context.Context, repo string, keys []string, at time.Time) error {
+	var stmts []Stmt
+	for _, list := range keyLists(keys) {
+		stmts = append(stmts, Q(`INSERT INTO pack_retired (repo, key, retired_at) SELECT ?1, value, ?3 FROM json_each(?2) WHERE true
+			ON CONFLICT (repo, key) DO UPDATE SET retired_at = excluded.retired_at WHERE deleting_at IS NULL`, repo, list, at.UnixMicro()))
+	}
+	return s.writeAll(ctx, "retire files", stmts)
+}
+
+// keyLists encodes keys as JSON arrays, each well under the 2,000,000 bytes of a D1 bound value. A statement takes one
+// array and reads it with json_each, so a call is a few statements and never one for each key. The contract acts on
+// each key alone, so a long list may be several statements of one batch.
+func keyLists(keys []string) []string {
+	var out []string
+	for len(keys) > 0 {
+		n, size := 0, 2
+		for n < len(keys) && size+len(keys[n])*6+3 <= maxKeyList {
+			size += len(keys[n])*6 + 3
+			n++
+		}
+		n = max(n, 1)
+		raw, _ := json.Marshal(keys[:n])
+		out = append(out, string(raw))
+		keys = keys[n:]
+	}
+	return out
+}
+
+// maxKeyList bounds the size of one JSON list of keys. A key takes at most six bytes for each byte when escaped.
+const maxKeyList = 1_000_000
+
+// writeAll runs stmts as one batch, and nothing for no statement.
+func (s *Store) writeAll(ctx context.Context, op string, stmts []Stmt) error {
+	if len(stmts) == 0 {
+		return nil
+	}
+	_, err := s.write(ctx, op, stmts...)
+	return err
+}
+
+func (s *Store) RetiredFiles(ctx context.Context, repo string, retiredBefore, staleBefore time.Time, limit int) ([]meta.Retired, error) {
+	rows, err := s.read(ctx, "list retired files", `SELECT key, retired_at, deleting_at FROM pack_retired WHERE repo = ? AND retired_at <= ? AND (deleting_at IS NULL OR deleting_at <= ?) ORDER BY retired_at, key LIMIT ?`, repo, retiredBefore.UnixMicro(), staleBefore.UnixMicro(), limit)
+	if err != nil {
+		return nil, err
+	}
+	var out []meta.Retired
+	for _, row := range rows {
+		var r meta.Retired
+		var at int64
+		var del sql.NullInt64
+		if err := row.Scan(&r.Key, &at, &del); err != nil {
+			return nil, fmt.Errorf("d1: list retired files: %w", err)
+		}
+		r.At = time.UnixMicro(at).UTC()
+		if del.Valid {
+			r.Deleting, r.DeletingAt = true, time.UnixMicro(del.Int64).UTC()
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (s *Store) BeginDelete(ctx context.Context, repo string, keys []string, now, staleBefore, retiredBefore time.Time) ([]string, error) {
+	var stmts []Stmt
+	for _, list := range keyLists(keys) {
+		stmts = append(stmts, Q(`UPDATE pack_retired SET deleting_at = ?1 WHERE repo = ?2 AND key IN (SELECT value FROM json_each(?3))
+			AND retired_at <= ?4 AND (deleting_at IS NULL OR deleting_at <= ?5) RETURNING key`,
+			now.UnixMicro(), repo, list, retiredBefore.UnixMicro(), staleBefore.UnixMicro()))
+	}
+	if len(stmts) == 0 {
+		return nil, nil
+	}
+	res, err := s.write(ctx, "begin delete", stmts...)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, r := range res {
+		for _, row := range r.Rows {
+			var k string
+			if err := row.Scan(&k); err != nil {
+				return nil, fmt.Errorf("d1: begin delete: %w", err)
+			}
+			out = append(out, k)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) ForgetRetired(ctx context.Context, repo string, keys []string) error {
+	var stmts []Stmt
+	for _, list := range keyLists(keys) {
+		stmts = append(stmts, Q(`DELETE FROM pack_retired WHERE repo = ?1 AND key IN (SELECT value FROM json_each(?2))`, repo, list))
+	}
+	return s.writeAll(ctx, "forget retired files", stmts)
+}
+
+// ManifestRepos lists in pages by repo.
+func (s *Store) ManifestRepos(ctx context.Context) ([]string, error) {
+	var out []string
+	after, n := "", s.page(5000)
+	for {
+		rows, err := s.read(ctx, "list manifest repos", `SELECT repo FROM pack_manifests WHERE repo > ? ORDER BY repo LIMIT ?`, after, n)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if err := row.Scan(&after); err != nil {
+				return nil, fmt.Errorf("d1: list manifest repos: %w", err)
+			}
+			out = append(out, after)
+		}
+		if len(rows) < n {
+			return out, nil
+		}
+	}
+}

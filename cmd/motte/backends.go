@@ -12,6 +12,7 @@ import (
 	"github.com/majorcontext/motte/internal/bucket/s3"
 	"github.com/majorcontext/motte/internal/meta/postgres"
 	"github.com/majorcontext/motte/meta"
+	"github.com/majorcontext/motte/meta/d1"
 	"github.com/majorcontext/motte/meta/sqlite"
 )
 
@@ -37,16 +38,17 @@ var bucketBackends = []bucketBackend{
 	{"fs", nil, openFS},
 }
 
-// metaBackend is a value of MOTTE_META. required is the variable that it needs.
+// metaBackend is a value of MOTTE_META. required are the variables that it needs.
 type metaBackend struct {
 	name     string
-	required string
+	required []string
 	open     func(ctx context.Context, c config) (meta.Store, func(), error)
 }
 
 var metaBackends = []metaBackend{
-	{"postgres", "MOTTE_DATABASE_URL", openPostgres},
-	{"sqlite", "MOTTE_SQLITE_PATH", openSQLite},
+	{"postgres", []string{"MOTTE_DATABASE_URL"}, openPostgres},
+	{"sqlite", []string{"MOTTE_SQLITE_PATH"}, openSQLite},
+	{"d1", []string{"MOTTE_D1_URL", "MOTTE_D1_TOKEN"}, openD1},
 }
 
 func bucketBackendOf(kind string) (bucketBackend, bool) {
@@ -129,4 +131,12 @@ func openPostgres(ctx context.Context, c config) (meta.Store, func(), error) {
 		return nil, nil, err
 	}
 	return db, db.Close, nil
+}
+
+func openD1(ctx context.Context, c config) (meta.Store, func(), error) {
+	db, err := d1.Open(ctx, c.d1URL, c.d1Token)
+	if err != nil {
+		return nil, nil, err
+	}
+	return db, func() { _ = db.Close() }, nil
 }

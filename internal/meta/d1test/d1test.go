@@ -1,0 +1,244 @@
+// Package d1test is an in-process fake of the D1 proxy protocol, backed by SQLite. It runs each batch in one
+// transaction, rolls it back on a failing statement, and refuses a statement whose parameter count differs from the
+// count that D1 binds.
+package d1test
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/majorcontext/tools/testcount"
+	_ "modernc.org/sqlite"
+
+	"github.com/majorcontext/motte/meta/d1"
+)
+
+// The limits of D1 that the fake enforces: the bytes of a statement, its bound parameters, a bound string or blob, and the
+// statements of one request. It also bounds what one request binds, to the memory of the Worker: the D1 binding turns a
+// bound blob into an array of numbers, so a request binds at most maxBlobs of blobs, and at most maxBound of values.
+const (
+	maxSQL    = 100_000
+	maxParams = 100
+	maxValue  = 2_000_000
+	maxBatch  = 1000
+	maxBlobs  = 2 << 20
+	maxBound  = 10 << 20
+)
+
+// Token is the bearer secret of the fake.
+const Token = "d1test-secret"
+
+// Start serves an empty database and returns the address of the fake. The server stops with the test. A package that
+// calls it calls testcount.Run from its TestMain.
+func Start(t testing.TB) string {
+	t.Helper()
+	testcount.Add(t, testcount.Servers)
+	db, err := sql.Open("sqlite", "file:"+strings.ReplaceAll(t.Name(), "/", "_")+"?mode=memory&_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	f := &fake{db: db}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /batch", f.batch)
+	mux.HandleFunc("POST /query", f.query)
+	srv := httptest.NewServer(f.auth(mux))
+	t.Cleanup(func() { srv.Close(); _ = db.Close() })
+	return srv.URL
+}
+
+type fake struct{ db *sql.DB }
+
+func (f *fake) auth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+Token)) != 1 {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type statement struct {
+	SQL    string `json:"sql"`
+	Params []any  `json:"params"`
+}
+
+func decode(r *http.Request, v any) error {
+	dec := json.NewDecoder(r.Body)
+	dec.UseNumber()
+	return dec.Decode(v)
+}
+
+func (f *fake) batch(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Statements []statement `json:"statements"`
+	}
+	if err := decode(r, &in); err != nil {
+		reply(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if len(in.Statements) > maxBatch {
+		reply(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("D1_ERROR: too many queries in one invocation: %d", len(in.Statements))})
+		return
+	}
+	var blobs, bound int
+	for _, st := range in.Statements {
+		for _, p := range st.Params {
+			switch v := param(p).(type) {
+			case []byte:
+				blobs, bound = blobs+len(v), bound+len(v)
+			case string:
+				bound += len(v)
+			}
+		}
+	}
+	if blobs > maxBlobs || bound > maxBound {
+		reply(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("Worker exceeded memory limit: request binds %d bytes of blobs and %d bytes in all", blobs, bound)})
+		return
+	}
+	tx, err := f.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		reply(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	results := make([]result, 0, len(in.Statements))
+	for _, s := range in.Statements {
+		res, err := run(r.Context(), tx, s)
+		if err != nil {
+			_ = tx.Rollback()
+			reply(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		results = append(results, res)
+	}
+	if err := tx.Commit(); err != nil {
+		reply(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	reply(w, http.StatusOK, map[string]any{"results": results})
+}
+
+func (f *fake) query(w http.ResponseWriter, r *http.Request) {
+	var s statement
+	if err := decode(r, &s); err != nil {
+		reply(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	res, err := run(r.Context(), f.db, s)
+	if err != nil {
+		reply(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	reply(w, http.StatusOK, res)
+}
+
+type result struct {
+	Rows    [][]any `json:"rows"`
+	Changes int64   `json:"changes"`
+}
+
+type execer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func run(ctx context.Context, db execer, s statement) (result, error) {
+	if want := d1.ParamCount(s.SQL); len(s.Params) != want {
+		return result{}, fmt.Errorf("D1_ERROR: wrong number of parameter bindings: got %d, want %d", len(s.Params), want)
+	}
+	if len(s.SQL) > maxSQL || len(s.Params) > maxParams {
+		return result{}, fmt.Errorf("D1_ERROR: statement of %d bytes and %d parameters is over the limit", len(s.SQL), len(s.Params))
+	}
+	args := make([]any, len(s.Params))
+	for i, p := range s.Params {
+		args[i] = param(p)
+		switch v := args[i].(type) {
+		case []byte:
+			if len(v) > maxValue {
+				return result{}, fmt.Errorf("D1_ERROR: string or blob too big: %d bytes", len(v))
+			}
+		case string:
+			if len(v) > maxValue {
+				return result{}, fmt.Errorf("D1_ERROR: string or blob too big: %d bytes", len(v))
+			}
+		}
+	}
+	head := strings.ToUpper(strings.TrimSpace(s.SQL))
+	if !strings.HasPrefix(head, "SELECT") && !strings.Contains(head, "RETURNING") {
+		res, err := db.ExecContext(ctx, s.SQL, args...)
+		if err != nil {
+			return result{}, err
+		}
+		n, err := res.RowsAffected()
+		return result{Rows: [][]any{}, Changes: n}, err
+	}
+	rows, err := db.QueryContext(ctx, s.SQL, args...)
+	if err != nil {
+		return result{}, err
+	}
+	defer func() { _ = rows.Close() }()
+	cols, err := rows.Columns()
+	if err != nil {
+		return result{}, err
+	}
+	out := result{Rows: [][]any{}}
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return result{}, err
+		}
+		for i, v := range vals {
+			if b, ok := v.([]byte); ok {
+				vals[i] = map[string]string{"$blob": base64.StdEncoding.EncodeToString(b)}
+			}
+		}
+		out.Rows = append(out.Rows, vals)
+	}
+	if err := rows.Err(); err != nil {
+		return result{}, err
+	}
+	if !strings.HasPrefix(head, "SELECT") {
+		out.Changes = int64(len(out.Rows))
+	}
+	return out, nil
+}
+
+func param(p any) any {
+	switch v := p.(type) {
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return i
+		}
+		f, _ := v.Float64()
+		return f
+	case map[string]any:
+		b, _ := base64.StdEncoding.DecodeString(fmt.Sprint(v["$blob"]))
+		if b == nil {
+			b = []byte{}
+		}
+		return b
+	}
+	return p
+}
+
+func reply(w http.ResponseWriter, code int, v any) {
+	var buf bytes.Buffer
+	_ = json.NewEncoder(&buf).Encode(v)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(buf.Bytes())
+}

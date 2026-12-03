@@ -1,6 +1,7 @@
 package metatest
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -30,7 +31,7 @@ var landCases = []struct {
 	{"a land batch whose condition fails changes nothing", landBatchLoses},
 	{"one racer of many moves a ref with a land batch", oneLandBatchWins},
 	{"items end with no ref move while the lease holds", landFinish},
-	{"deleting a ref deletes its land log and lease", landRefDeleteDropsMeta},
+	{"deleting a ref deletes its land log and lease, and a delete that loses keeps them", landRefDeleteDropsMeta},
 	{"the land log answers from the latest row of a base and keeps a bounded tail", landLogRules},
 }
 
@@ -336,5 +337,38 @@ func landRefDeleteDropsMeta(t *testing.T, s meta.Store) {
 		}
 		ok(t, acquire(s, repoText, landRef, "o2", t0, t0.Add(lease)))
 		ok(t, s.ReleaseLandLease(ctx, repoText, landRef, "o2"))
+	}
+	landLostDeleteKeepsMeta(t, s)
+}
+
+func landLostDeleteKeepsMeta(t *testing.T, s meta.Store) {
+	_, err := s.Claim(ctx, "ws1", 1, "o1", repoText)
+	ok(t, err)
+	lost := map[string]func() error{
+		"merge delete": func() error { return s.MergeDeleteRef(ctx, repoText, landRef, 1) },
+		"node delete":  func() error { return s.DeleteRef(ctx, "ws1", 1, repoText, landRef, 1) },
+		"delete by commit": func() error {
+			_, err := s.UpdateRef(ctx, repoText, landRef, commitA, "", meta.WriterMerge)
+			return err
+		},
+	}
+	for name, del := range lost {
+		ok(t, acquire(s, repoText, landRef, "o1", t0, t0.Add(lease)))
+		refConflict(t, del())
+		if err := acquire(s, repoText, landRef, "o2", t0, t0.Add(lease)); !errors.Is(err, meta.ErrLeaseHeld) {
+			t.Errorf("%s of a missing ref: second leader = %v, want ErrLeaseHeld", name, err)
+		}
+		ok(t, s.ReleaseLandLease(ctx, repoText, landRef, "o1"))
+	}
+	seed := seedLandRef(t, s)
+	lead(t, s, "o1")
+	_, err = s.LandRef(ctx, landMove(commitA, commitB), "o1", t0)
+	ok(t, err)
+	refConflict(t, s.MergeDeleteRef(ctx, repoText, landRef, seed.Generation))
+	if rows, err := s.LandLogSince(ctx, repoText, landRef, commitA, 10); err != nil || len(rows) != 2 {
+		t.Errorf("log after a delete by a stale generation = %+v, %v, want 2 rows", rows, err)
+	}
+	if err := acquire(s, repoText, landRef, "o2", t0, t0.Add(lease)); !errors.Is(err, meta.ErrLeaseHeld) {
+		t.Errorf("second leader after a stale delete = %v, want ErrLeaseHeld", err)
 	}
 }

@@ -38,6 +38,8 @@ type config struct {
 	meta         string
 	databaseURL  string
 	sqlitePath   string
+	d1URL        string
+	d1Token      string
 	bucketKind   string
 	bucket       string
 	s3           s3.Options
@@ -63,9 +65,11 @@ type config struct {
 // loadConfig reads the configuration from the environment.
 //
 //	MOTTE_LISTEN        listen address, default :8080
-//	MOTTE_META          postgres (default) or sqlite
+//	MOTTE_META          postgres (default), sqlite or d1
 //	MOTTE_DATABASE_URL  PostgreSQL DSN, for postgres
 //	MOTTE_SQLITE_PATH   database file, for sqlite
+//	MOTTE_D1_URL        address of the D1 proxy, for d1
+//	MOTTE_D1_TOKEN      bearer secret of the D1 proxy, for d1
 //	MOTTE_BUCKET_KIND   gcs, s3 or fs
 //	MOTTE_BUCKET        bucket name for gcs and s3, directory for fs
 //	MOTTE_S3_ENDPOINT   optional, s3 only: base URL of an S3-compatible service
@@ -95,6 +99,8 @@ func loadConfig(getenv func(string) string) (config, error) {
 		meta:        getenv("MOTTE_META"),
 		databaseURL: getenv("MOTTE_DATABASE_URL"),
 		sqlitePath:  getenv("MOTTE_SQLITE_PATH"),
+		d1URL:       getenv("MOTTE_D1_URL"),
+		d1Token:     getenv("MOTTE_D1_TOKEN"),
 		bucketKind:  getenv("MOTTE_BUCKET_KIND"),
 		bucket:      getenv("MOTTE_BUCKET"),
 		otlp:        getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "",
@@ -108,10 +114,14 @@ func loadConfig(getenv func(string) string) (config, error) {
 	mb, ok := metaBackendOf(c.meta)
 	switch {
 	case !ok:
-		return config{}, errors.New("MOTTE_META must be postgres or sqlite")
-	case getenv(mb.required) == "":
-		return config{}, errors.New(mb.required + " is required")
-	case c.bucket == "":
+		return config{}, errors.New("MOTTE_META must be postgres, sqlite or d1")
+	}
+	for _, name := range mb.required {
+		if getenv(name) == "" {
+			return config{}, errors.New(name + " is required")
+		}
+	}
+	if c.bucket == "" {
 		return config{}, errors.New("MOTTE_BUCKET is required")
 	}
 	if _, ok := bucketBackendOf(c.bucketKind); !ok {

@@ -52,7 +52,7 @@ func Run(t *testing.T, newStore func(t *testing.T) meta.Store) {
 		{"update ref is a compare and swap on the commit", updateRefRules},
 		{"one racer of many updates a ref", oneRefUpdateWins},
 		{"refs list by name within a repo", refsList},
-		{"pack removal, retired files and the manifest swap", packMaintenance},
+		{"pack removal, retired files, a large manifest and the manifest swap", packMaintenance},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -634,6 +634,8 @@ func packMaintenance(t *testing.T, s meta.Store) {
 	retiredFiles(t, s, "gh:acme/retired")
 	manifestSwap(t, s, "gh:acme/swap")
 	oneManifestSwapWins(t, s, "gh:acme/race")
+	largeManifest(t, s, "gh:acme/large")
+	manyRetiredFiles(t, s, "gh:acme/many")
 }
 
 func manifestSwap(t *testing.T, s meta.Store, repo string) {

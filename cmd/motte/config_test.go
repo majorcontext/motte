@@ -30,6 +30,8 @@ func TestLoadConfigChoosesBackendsAndRefusesUnknownOnes(t *testing.T) {
 	}{
 		"postgres by default":  {map[string]string{"MOTTE_DATABASE_URL": "postgres://x", "MOTTE_BUCKET_KIND": "gcs", "MOTTE_BUCKET": "b"}, true},
 		"sqlite and fs":        {map[string]string{"MOTTE_META": "sqlite", "MOTTE_SQLITE_PATH": "m.db", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d"}, true},
+		"d1 and fs":            {map[string]string{"MOTTE_META": "d1", "MOTTE_D1_URL": "https://p.example", "MOTTE_D1_TOKEN": "t", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d"}, true},
+		"d1 needs a token":     {map[string]string{"MOTTE_META": "d1", "MOTTE_D1_URL": "https://p.example", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d"}, false},
 		"sqlite needs a path":  {map[string]string{"MOTTE_META": "sqlite", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d"}, false},
 		"unknown meta":         {map[string]string{"MOTTE_META": "spanner", "MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d"}, false},
 		"s3 with options":      {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "s3", "MOTTE_BUCKET": "d", "MOTTE_S3_ENDPOINT": "http://m:9000", "MOTTE_S3_PATH_STYLE": "true"}, true},
@@ -95,7 +97,7 @@ func TestBackendVariableErrorsKeepTheirMessages(t *testing.T) {
 		"MOTTE_GCS_HEDGE needs MOTTE_BUCKET_KIND=gcs":    {"MOTTE_BUCKET_KIND": "fs", "MOTTE_GCS_HEDGE": "on"},
 		"MOTTE_BUCKET_KIND must be gcs, s3 or fs":        {"MOTTE_BUCKET_KIND": "r2"},
 		"MOTTE_DATABASE_URL is required":                 {"MOTTE_BUCKET_KIND": "fs", "MOTTE_DATABASE_URL": ""},
-		"MOTTE_META must be postgres or sqlite":          {"MOTTE_BUCKET_KIND": "fs", "MOTTE_META": "spanner"},
+		"MOTTE_META must be postgres, sqlite or d1":      {"MOTTE_BUCKET_KIND": "fs", "MOTTE_META": "spanner"},
 	} {
 		env := map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET": "d", "MOTTE_TRUSTED_KEYS": keys}
 		for k, v := range extra {

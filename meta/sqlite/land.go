@@ -85,12 +85,10 @@ func (s *Store) ReleaseLandLease(ctx context.Context, repo, ref, owner string) e
 	return nil
 }
 
-const leaseHeld = `EXISTS (SELECT 1 FROM land_leases WHERE repo = ?1 AND ref = ?2 AND owner = ?3 AND lease_until > ?4)`
-
 func (s *Store) ClaimLands(ctx context.Context, repo, ref, owner string, now time.Time, limit int) ([]meta.LandItem, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		UPDATE land_queue SET state = 'claimed', owner = ?3
-		WHERE repo = ?1 AND `+leaseHeld+` AND id IN (
+		WHERE repo = ?1 AND `+sqlcore.LeaseHeld+` AND id IN (
 			SELECT id FROM land_queue WHERE repo = ?1 AND ref = ?2 AND state <> 'done' ORDER BY seq LIMIT ?5)
 		RETURNING id, seq, base, head, kind, expect_tree`, repo, ref, owner, now.UnixMicro(), limit)
 	if err != nil {
@@ -119,7 +117,7 @@ func (s *Store) ClaimLands(ctx context.Context, repo, ref, owner string, now tim
 func (s *Store) FinishLands(ctx context.Context, repo, ref, owner string, now time.Time, results []meta.LandDone) error {
 	var held bool
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, `UPDATE land_queue SET state = 'done', result = ?5, done_at = ?4 WHERE repo = ?1 AND id = ?6 AND state <> 'done' AND `+leaseHeld)
+		stmt, err := tx.PrepareContext(ctx, `UPDATE land_queue SET state = 'done', result = ?5, done_at = ?4 WHERE repo = ?1 AND id = ?6 AND state <> 'done' AND `+sqlcore.LeaseHeld)
 		if err != nil {
 			return err
 		}
@@ -129,7 +127,7 @@ func (s *Store) FinishLands(ctx context.Context, repo, ref, owner string, now ti
 				return err
 			}
 		}
-		return tx.QueryRowContext(ctx, `SELECT `+leaseHeld, repo, ref, owner, now.UnixMicro()).Scan(&held)
+		return tx.QueryRowContext(ctx, `SELECT `+sqlcore.LeaseHeld, repo, ref, owner, now.UnixMicro()).Scan(&held)
 	})
 	if err != nil {
 		return fmt.Errorf("sqlite: finish lands: %w", err)
@@ -140,30 +138,27 @@ func (s *Store) FinishLands(ctx context.Context, repo, ref, owner string, now ti
 	return nil
 }
 
-// leaseOK is leaseHeld for the statements of LandRef, which number repo, ref, owner and now as ?2, ?3, ?4 and ?5.
-const leaseOK = `EXISTS (SELECT 1 FROM land_leases WHERE repo = ?2 AND ref = ?3 AND owner = ?4 AND lease_until > ?5)`
-
 // LandRef is one transaction of conditional statements. Each carries the one condition applied: the event insert took
 // its number in this transaction. No statement reads a result of the transaction into Go.
 func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now time.Time) (meta.Ref, error) {
 	part := meta.Partition(m.Repo, m.Ref)
 	args := []any{part, m.Repo, m.Ref, owner, now.UnixMicro(), m.Old, m.New, m.Kind, int64(len(m.Rows)), m.Retain()}
-	const applied = `EXISTS (SELECT 1 FROM events WHERE partition = ?1 AND seq = (SELECT seq FROM event_partitions WHERE partition = ?1) AND generation = ` + nextGeneration + `)`
+	const applied = `EXISTS (SELECT 1 FROM events WHERE partition = ?1 AND seq = (SELECT seq FROM event_partitions WHERE partition = ?1) AND generation = ` + sqlcore.NextGeneration + `)`
 	var ok bool
 	var generation int64
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		for _, stmt := range []string{
-			bumpGeneration,
+			sqlcore.BumpGeneration,
 			`INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at)
-				SELECT ?1, ` + nextSeq("?1") + `, ?2, ?3, ?6, ?7, ` + nextGeneration + `, ?8, ?5 FROM refs
-				WHERE repo = ?2 AND name = ?3 AND commit_sha = ?6 AND ` + leaseOK,
-			bumpSeq,
+				SELECT ?1, ` + sqlcore.NextSeq("?1") + `, ?2, ?3, ?6, ?7, ` + sqlcore.NextGeneration + `, ?8, ?5 FROM refs
+				WHERE repo = ?2 AND name = ?3 AND commit_sha = ?6 AND ` + sqlcore.LeaseOK,
+			sqlcore.BumpSeq,
 			`INSERT INTO land_heads (repo, ref, n) SELECT ?2, ?3, ?9 WHERE ` + applied + `
 				ON CONFLICT (repo, ref) DO UPDATE SET n = n + excluded.n`,
 			`DELETE FROM land_log WHERE repo = ?2 AND ref = ?3 AND n <= (SELECT n FROM land_heads WHERE repo = ?2 AND ref = ?3) - ?10 AND ` + applied,
 		} {
 			stmtArgs := args
-			if stmt == bumpSeq {
+			if stmt == sqlcore.BumpSeq {
 				stmtArgs = args[:1]
 			}
 			if _, err := tx.ExecContext(ctx, stmt, stmtArgs...); err != nil {
@@ -173,10 +168,10 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 		if err := landRows(ctx, tx, m, part, now.UnixMicro(), applied); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE refs SET commit_sha = ?7, generation = `+nextGeneration+`, updated_at = ?5 WHERE repo = ?2 AND name = ?3 AND commit_sha = ?6 AND `+applied, args...); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE refs SET commit_sha = ?7, generation = `+sqlcore.NextGeneration+`, updated_at = ?5 WHERE repo = ?2 AND name = ?3 AND commit_sha = ?6 AND `+applied, args...); err != nil {
 			return err
 		}
-		return tx.QueryRowContext(ctx, `SELECT `+applied+`, `+nextGeneration, args[:1]...).Scan(&ok, &generation)
+		return tx.QueryRowContext(ctx, `SELECT `+applied+`, `+sqlcore.NextGeneration, args[:1]...).Scan(&ok, &generation)
 	})
 	if err != nil {
 		return meta.Ref{}, fmt.Errorf("sqlite: land ref: %w", err)
@@ -209,7 +204,7 @@ func landRows(ctx context.Context, tx *sql.Tx, m meta.LandMove, part int, now in
 			return err
 		}
 	}
-	doneStmt, err := tx.PrepareContext(ctx, `UPDATE land_queue SET state = 'done', result = ?4, done_at = ?5, generation = CASE WHEN ?6 THEN `+nextGeneration+` END
+	doneStmt, err := tx.PrepareContext(ctx, `UPDATE land_queue SET state = 'done', result = ?4, done_at = ?5, generation = CASE WHEN ?6 THEN `+sqlcore.NextGeneration+` END
 		WHERE repo = ?2 AND id = ?3 AND state <> 'done' AND `+applied)
 	if err != nil {
 		return err

@@ -392,7 +392,7 @@ func subscriptionCursorsAreStored(t *testing.T, s meta.Store) {
 	defer close(stop)
 	for i := range 8 {
 		id := fmt.Sprint("s", i)
-		made, err := s.CreateSubscription(ctx, meta.Subscription{ID: id, URL: "https://x.invalid", Secret: "k"})
+		made, err := s.CreateSubscription(ctx, meta.Subscription{ID: id, URL: "https://x.invalid", Secret: "k", Cursors: []int64{99, 98}})
 		ok(t, err)
 		list, err := s.Subscriptions(ctx)
 		ok(t, err)
