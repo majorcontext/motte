@@ -4,7 +4,7 @@ Status: done. Step 4 removed Ed25519 from `signing`. Scope: the motte grant (`mg
 
 ## Problem
 
-Every grant and token is signed with Ed25519. A forged motte grant writes to repositories. A forged ward `check` or `runner` token fakes a passing check. Public guidance now says that 256-bit elliptic-curve signatures may fall to a classical attack. A verifier that accepts an Ed25519 key stays forgeable for as long as it accepts that key, so the goal is a short window, not only a new algorithm.
+Before this change, every grant and token was signed with Ed25519. A forged motte grant writes to repositories. A forged ward `check` or `runner` token fakes a passing check. Public guidance now says that 256-bit elliptic-curve signatures may fall to a classical attack. A verifier that accepted an Ed25519 key stayed forgeable for as long as it accepted that key, so the goal was a short window, not only a new algorithm.
 
 ## Decision
 
@@ -17,7 +17,7 @@ Every grant and token is signed with Ed25519. A forged motte grant writes to rep
 
 ## Where the private key lives
 
-In Secret Manager, as a secret version that a CI job writes, outside Terraform state. The job (a `workflow_dispatch` workflow with the workload identity of the repository) runs `keygen --public /dev/stderr` and pipes the private key into `gcloud secrets versions add --data-file=-`, so the public key reaches the job log and no key touches a disk. The log shows the public key and nothing else. The private key never touches a disk of a box, a chat message or an MCP call. Terraform declares the secret and its access, never a version. Each service mounts the secret as a file, as it does for the Ed25519 key now. Where one service both signs and verifies, it derives the public key from its private key at start and keeps no copy of it in a constant.
+In Secret Manager, as a secret version that a CI job writes, outside Terraform state. The job (a `workflow_dispatch` workflow with the workload identity of the repository) runs `keygen --public /dev/stderr` and pipes the private key into `gcloud secrets versions add --data-file=-`, so the public key reaches the job log and no key touches a disk. The log shows the public key and nothing else. The private key never touches a disk of a box, a chat message or an MCP call. Terraform declares the secret and its access, never a version. Each service mounts the secret as a file, as it did for the Ed25519 key. Where one service both signs and verifies, it derives the public key from its private key at start and keeps no copy of it in a constant.
 
 ## Rotation
 
@@ -37,7 +37,7 @@ Step 2, issue ML-DSA. Generate one key pair for each issuer, so a motte grant ke
 
 Step 3, drop Ed25519. Remove every Ed25519 entry from every trusted-key list. A verifier then rejects every Ed25519 signature. Step 3 is due when the longest lifetime in the table below has passed since the last issuer switched. Removing the key works at any time and breaks only a holder of an unexpired Ed25519 token, so the wait protects holders and needs no cap on the lifetime.
 
-Step 4, remove the code. The release deletes Ed25519 from `signing`. A trusted key that is not a 1952-byte ML-DSA-65 key, and a private key that is not an ML-DSA-65 PKCS#8 PEM block, stop the service at start with an error that names the `kid` and points to `motte keygen`.
+Step 4, remove the code. The release deletes Ed25519 from `signing`. A trusted key that is not a 1952-byte ML-DSA-65 key, and a private key that is not an ML-DSA-65 PKCS#8 PEM block, stop the service at start with an error that names the `kid` and points to `motte keygen`. The release also removes the exports `signing.Alg`, its constants `Ed25519` and `MLDSA65`, both `Alg()` methods, `signing.FromEd25519` and `signing.FromEd25519Public`. An importer removes any branch on the algorithm and uses an ML-DSA-65 key from `motte keygen`.
 
 | Token | Lifetime |
 | --- | --- |
