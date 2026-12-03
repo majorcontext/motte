@@ -66,6 +66,13 @@ otlpEndpoint: ""
 # prometheusAnnotations adds the prometheus.io scrape annotations for /metrics.
 prometheusAnnotations: true
 
+# startupProbe holds liveness and readiness back until the service answers /health. The service runs its migrations
+# before it serves HTTP, so a slow migration, such as a concurrent index build, must not meet the liveness probe, which
+# would restart the pod. A migration may take periodSeconds x failureThreshold, 600 s by default.
+startupProbe:
+  periodSeconds: 10
+  failureThreshold: 60
+
 resources:
   requests:
     cpu: 100m

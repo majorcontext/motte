@@ -94,6 +94,15 @@ jobs:
       - run: helm template motte charts/motte -f charts/motte/ci/values.yaml > /dev/null
       - run: helm template motte charts/motte -f charts/motte/ci/internal-lb.yaml > /dev/null
       - run: |
+          out=$(helm template motte charts/motte -f charts/motte/ci/values.yaml)
+          grep -A6 'startupProbe:' <<< "$out" | grep -q 'failureThreshold: 60'
+          grep -A6 'startupProbe:' <<< "$out" | grep -q 'periodSeconds: 10'
+          grep -A3 'livenessProbe:' <<< "$out" | grep -q 'path: /health'
+          grep -A3 'readinessProbe:' <<< "$out" | grep -q 'path: /ready'
+          out=$(helm template motte charts/motte -f charts/motte/ci/values.yaml --set startupProbe.failureThreshold=90 --set startupProbe.periodSeconds=5)
+          grep -A6 'startupProbe:' <<< "$out" | grep -q 'failureThreshold: 90'
+          grep -A6 'startupProbe:' <<< "$out" | grep -q 'periodSeconds: 5'
+      - run: |
           helm template motte charts/motte -f charts/motte/ci/keys-secret.yaml | grep -A4 MOTTE_TRUSTED_KEYS | grep -q secretKeyRef
       - run: |
           ! helm template motte charts/motte -f charts/motte/ci/keys-secret.yaml --set trustedKeysConfigMap.name=x

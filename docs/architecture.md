@@ -678,11 +678,12 @@ Package `testserver` runs the real server in the process of a test, on a tempora
 
 `images/motte/Dockerfile` builds the service image for `linux/amd64` and `linux/arm64`. It holds a static `cmd/motte` binary on a distroless non-root base that the Dockerfile pins by digest. `go run ./internal/release/cmd/release image` builds it, and the `motte-vfsd` image (see Release entry points). The workflow `image.yml` is one caller of that command: it builds both images on a pull request, and on a tag `v*` it pushes them.
 
-`charts/motte` installs a `Deployment` (2 replicas by default), a `ServiceAccount` and a `Service`. The pod runs as non-root with a read-only root file system. The probes use `/health` and `/ready`, and `/metrics` is on the service port. Values set:
+`charts/motte` installs a `Deployment` (2 replicas by default), a `ServiceAccount` and a `Service`. The pod runs as non-root with a read-only root file system. The probes use `/health` and `/ready`, and `/metrics` is on the service port. The service runs its migrations before it serves HTTP, so the pod has a startup probe on `/health` that holds the liveness and readiness probes back until it answers: without it the liveness probe, with its default period of 10 s and 3 failures, restarts a pod that is still migrating after about 30 s, and a slow migration, such as a concurrent index build, would restart for ever. A migration may take up to the startup budget, `startupProbe.periodSeconds` times `startupProbe.failureThreshold`, 600 s by default (10 s and 60). Values set:
 
 - The image (digest or tag), `replicas`, `resources` (default request 1792Mi of memory, which covers the bound in Limits and memory), node selector, tolerations and affinity.
 - `serviceAccount.create` (default `true`), `serviceAccount.name` and `serviceAccount.annotations`, for workload identity. With `create` false the chart makes no `ServiceAccount` and the pod uses the account that `serviceAccount.name` names, or the release name when it is empty.
 - `listenPort` (default 8080), the container port. It sets `MOTTE_LISTEN`.
+- `startupProbe.periodSeconds` (default 10) and `startupProbe.failureThreshold` (default 60), the startup budget of the pod.
 - `prometheusAnnotations` (default `true`), which adds the `prometheus.io` scrape annotations for `/metrics`, and `podAnnotations`, more annotations for the pod.
 - `service.type` (default `ClusterIP`), `service.loadBalancerIP` and `service.annotations`, so a caller can ask for an internal load balancer.
 - `database.dsnSecret`, the name and key of an existing Secret that holds the PostgreSQL DSN.
