@@ -40,6 +40,7 @@ type lowerLayer interface {
 	serve(l net.Listener, onErr func(error)) (stop func())
 	unmount() error
 	close()
+	setLayers(l ctl.LayerPacker)
 	// readFile reads a regular file of the commit, and time is the commit time. Layers declare their input files in it.
 	readFile(ctx context.Context, name string) ([]byte, error)
 	time() time.Time
@@ -119,6 +120,8 @@ func (l *fuseLower) serve(ln net.Listener, onErr func(error)) func() {
 func (l *fuseLower) unmount() error { return l.srv.Unmount() }
 
 func (l *fuseLower) close() { l.v.Close() }
+
+func (l *fuseLower) setLayers(p ctl.LayerPacker) { l.ctl.SetLayers(p) }
 
 func (l *fuseLower) readFile(ctx context.Context, name string) ([]byte, error) {
 	return l.v.ReadFile(ctx, name)

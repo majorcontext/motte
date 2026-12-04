@@ -28,7 +28,7 @@ type Workspace interface {
 }
 
 type LayerPacker interface {
-	Pack(ctx context.Context, d layers.Declaration) (string, error)
+	PackDeclared(ctx context.Context, index *int) ([]string, error)
 	State(ctx context.Context, key string) layers.State
 }
 
@@ -42,8 +42,11 @@ type Server struct {
 	MaxLine int
 	// Epoch is the claim epoch of the mount. Without it the daemon answers rebind with unknown_op.
 	Epoch *Epoch
-	// Layers packs workspace layers. Without it the daemon answers layerpack and layerstate with unknown_op.
+	// Layers packs workspace layers. Without it the daemon answers layerpack and layerstate with unknown_op. A running
+	// server takes its service from SetLayers.
 	Layers LayerPacker
+
+	layersMu sync.RWMutex
 
 	known objectCache
 
@@ -242,8 +245,8 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 			return serveOp(ctx, st, rq)
 		}
 	case "layerpack", "layerstate":
-		if s.Layers != nil {
-			return serveLayers(ctx, s.Layers, rq)
+		if l := s.layerService(); l != nil {
+			return serveLayers(ctx, l, rq)
 		}
 	case "has":
 		if st, ok := s.Store.(store.HasStore); ok {
@@ -255,6 +258,19 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 		}
 	}
 	return newFailure(CodeUnknownOp, "unknown op")
+}
+
+// SetLayers gives a running server its layer service.
+func (s *Server) SetLayers(l LayerPacker) {
+	s.layersMu.Lock()
+	s.Layers = l
+	s.layersMu.Unlock()
+}
+
+func (s *Server) layerService() LayerPacker {
+	s.layersMu.RLock()
+	defer s.layersMu.RUnlock()
+	return s.Layers
 }
 
 func nonNil[T any](s []T) []T {

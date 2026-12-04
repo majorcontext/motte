@@ -76,7 +76,7 @@ func startDaemonLogged(t *testing.T, maxLine int, log *slog.Logger) *daemon {
 	lay := layers.New(t.Context(), fstest.MapFS{
 		"pnpm-lock.yaml":      {Data: []byte("lock")},
 		"node_modules/a/x.js": {Data: []byte("a")},
-	}, st, layerpack.Limits{})
+	}, st, layerpack.Limits{}, []layers.Declaration{{Platform: "linux/amd64/glibc", Mount: "/work/app", Roots: []string{"node_modules"}, Files: []string{"pnpm-lock.yaml"}}})
 	t.Cleanup(lay.Close)
 	v, err := lower.New(t.Context(), lower.Config{Telemetry: tel.Telemetry{Logger: log}, Store: st, CacheDir: t.TempDir(), Base: gitpack.Hash(commit.Type, commit.Data), UpperFS: up})
 	if err != nil {

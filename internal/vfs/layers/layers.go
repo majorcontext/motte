@@ -69,11 +69,13 @@ type Service struct {
 	store  Store
 	limits layerpack.Limits
 	ctx    context.Context
+	decls  []Declaration
 
-	mu     sync.Mutex
-	jobs   map[string]*job
-	active int
-	wg     sync.WaitGroup
+	mu      sync.Mutex
+	jobs    map[string]*job
+	active  int
+	closing bool
+	wg      sync.WaitGroup
 }
 
 type job struct {
@@ -81,13 +83,62 @@ type job struct {
 	done  chan struct{}
 }
 
-// New returns the service of the merged view fsys. The packs end when ctx ends, and Close waits for them.
-func New(ctx context.Context, fsys fs.FS, st Store, limits layerpack.Limits) *Service {
-	return &Service{fsys: fsys, store: st, limits: limits, ctx: ctx, jobs: map[string]*job{}}
+// New returns the service of the merged view fsys. The packs end when ctx ends.
+func New(ctx context.Context, fsys fs.FS, st Store, limits layerpack.Limits, decls []Declaration) *Service {
+	return &Service{fsys: fsys, store: st, limits: limits, ctx: ctx, decls: decls, jobs: map[string]*job{}}
 }
 
-// Close waits for every pack to end. The owner ends the context of New first.
-func (s *Service) Close() { s.wg.Wait() }
+// ErrIndex is a layer index that the commit does not declare.
+var ErrIndex = errors.New("layers: no such layer")
+
+// PackDeclared starts the pack of the layer at index, or of every declared layer when index is nil, and returns the
+// keys in the order of the file. A commit with no layers gives none.
+func (s *Service) PackDeclared(ctx context.Context, index *int) ([]string, error) {
+	ctx, done, err := s.admit(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	decls := s.decls
+	if index != nil {
+		if *index < 0 || *index >= len(decls) {
+			return nil, fmt.Errorf("%w: %d of %d", ErrIndex, *index, len(decls))
+		}
+		decls = decls[*index : *index+1]
+	}
+	keys := []string{}
+	for _, d := range decls {
+		key, err := s.pack(ctx, d)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, nil
+}
+
+// Close refuses new requests, and waits for every request and pack to end. The owner ends the context of New first.
+// A pack that reads the merged view keeps its mount busy, so the owner closes before it unmounts.
+func (s *Service) Close() {
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
+	s.wg.Wait()
+}
+
+// admit counts a request before it touches the store or the file system, so Close waits for it. The context of the
+// request also ends with the context of the service.
+func (s *Service) admit(ctx context.Context) (context.Context, func(), error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.ctx.Err() != nil {
+		return nil, nil, ErrClosed
+	}
+	s.wg.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(s.ctx, cancel)
+	return ctx, func() { stop(); cancel(); s.wg.Done() }, nil
+}
 
 // Key hashes the declared input files and returns the key of the layer.
 func (s *Service) Key(d Declaration) (string, error) {
@@ -123,9 +174,15 @@ func (s *Service) live(key string) bool {
 // runs or is done, or when the store has the row. A failed pack starts again. A failed lookup is an error, because
 // it does not show that the row is absent.
 func (s *Service) Pack(ctx context.Context, d Declaration) (string, error) {
-	if s.ctx.Err() != nil {
-		return "", ErrClosed
+	ctx, done, err := s.admit(ctx)
+	if err != nil {
+		return "", err
 	}
+	defer done()
+	return s.pack(ctx, d)
+}
+
+func (s *Service) pack(ctx context.Context, d Declaration) (string, error) {
 	d.Roots, d.Tools, d.Files = slices.Clone(d.Roots), slices.Clone(d.Tools), slices.Clone(d.Files)
 	key, err := s.Key(d)
 	if err != nil {
@@ -145,6 +202,9 @@ func (s *Service) Pack(ctx context.Context, d Declaration) (string, error) {
 	defer s.mu.Unlock()
 	if s.live(key) {
 		return key, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	if err == nil {
 		s.jobs[key] = &job{state: State{State: Done, Tree: row.Tree, Files: row.Files, Bytes: row.Bytes}, done: closed()}

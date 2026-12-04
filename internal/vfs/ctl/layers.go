@@ -11,7 +11,7 @@ import (
 var layerKeyHex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type layerPackAnswer struct {
-	Key string `json:"key"`
+	Keys []string `json:"keys"`
 }
 
 type layerStateAnswer struct {
@@ -24,14 +24,10 @@ type layerStateAnswer struct {
 
 func serveLayers(ctx context.Context, l LayerPacker, rq request) any {
 	if rq.Op == "layerpack" {
-		if rq.Layer == nil {
-			return invalid("layerpack: a layer declaration is required")
-		}
-		key, err := l.Pack(ctx, *rq.Layer)
-		if errors.Is(err, layers.ErrInvalid) {
-			return invalid("layerpack: %v", err)
-		}
+		keys, err := l.PackDeclared(ctx, rq.Index)
 		switch {
+		case errors.Is(err, layers.ErrInvalid), errors.Is(err, layers.ErrIndex):
+			return invalid("layerpack: %v", err)
 		case errors.Is(err, layers.ErrBusy):
 			return newFailure(CodeBusy, "layerpack: "+err.Error())
 		case errors.Is(err, layers.ErrClosed):
@@ -39,7 +35,7 @@ func serveLayers(ctx context.Context, l LayerPacker, rq request) any {
 		case err != nil:
 			return storeFail(err)
 		}
-		return layerPackAnswer{key}
+		return layerPackAnswer{keys}
 	}
 	if !layerKeyHex.MatchString(rq.Key) {
 		return invalid("layerstate: key must be 64 lowercase hex digits")

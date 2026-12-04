@@ -34,7 +34,7 @@ func newService(t *testing.T, fsys fs.FS) *Service {
 func newOn(t *testing.T, fsys fs.FS, st Store) *Service {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	s := New(ctx, fsys, st, layerpack.Limits{})
+	s := New(ctx, fsys, st, layerpack.Limits{}, nil)
 	t.Cleanup(func() { cancel(); s.Close() })
 	return s
 }
@@ -218,7 +218,7 @@ func TestPacksAreBoundedAndEndWithTheirContext(t *testing.T) {
 	base := newService(t, tree("lock v1"))
 	f := &faulty{Store: base.store, gate: make(chan struct{})}
 	ctx, cancel := context.WithCancel(t.Context())
-	s := New(ctx, tree("lock v1"), f, layerpack.Limits{})
+	s := New(ctx, tree("lock v1"), f, layerpack.Limits{}, nil)
 	for i, want := range []error{nil, nil, ErrBusy} {
 		d := decl()
 		d.Tools = []Tool{{Name: "node", Version: fmt.Sprint("22.", i)}}
@@ -248,5 +248,79 @@ func TestAFailedLookupStartsNoPack(t *testing.T) {
 	s.mu.Unlock()
 	if n != 0 {
 		t.Errorf("%d jobs after a failed lookup, want none", n)
+	}
+}
+
+func TestPackDeclaredStartsTheDeclaredLayers(t *testing.T) {
+	t.Parallel()
+	base := newService(t, tree("lock v1"))
+	d2 := decl()
+	d2.Roots = []string{"node_modules/a"}
+	ctx, cancel := context.WithCancel(t.Context())
+	s := New(ctx, tree("lock v1"), base.store, layerpack.Limits{}, []Declaration{decl(), d2})
+	t.Cleanup(func() { cancel(); s.Close() })
+	keys, err := s.PackDeclared(t.Context(), nil)
+	if err != nil || len(keys) != 2 || keys[0] == keys[1] {
+		t.Fatalf("keys = %v, %v, want two different keys in the order of the declarations", keys, err)
+	}
+	one := 1
+	if got, err := s.PackDeclared(t.Context(), &one); err != nil || len(got) != 1 || got[0] != keys[1] {
+		t.Errorf("index 1 = %v, %v, want %s", got, err, keys[1])
+	}
+	for _, bad := range []int{-1, 2} {
+		if _, err := s.PackDeclared(t.Context(), &bad); !errors.Is(err, ErrIndex) {
+			t.Errorf("index %d: %v, want ErrIndex", bad, err)
+		}
+	}
+	none := newOn(t, tree("lock v1"), base.store)
+	if keys, err := none.PackDeclared(t.Context(), nil); err != nil || keys == nil || len(keys) != 0 {
+		t.Errorf("no layers = %v, %v, want an empty list", keys, err)
+	}
+	for _, k := range keys {
+		if st := s.Wait(t.Context(), k); st.State != Done {
+			t.Errorf("state of %s = %+v", k, st)
+		}
+	}
+}
+
+type slowLookup struct {
+	Store
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s slowLookup) Layer(context.Context, string) (api.Layer, error) {
+	close(s.entered)
+	<-s.release
+	return api.Layer{}, client.ErrNotFound
+}
+
+func TestCloseWaitsForARequestInItsLookupAndRefusesTheNext(t *testing.T) {
+	t.Parallel()
+	slow := slowLookup{entered: make(chan struct{}), release: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	s := New(ctx, tree("lock v1"), slow, layerpack.Limits{}, []Declaration{decl()})
+	answered := make(chan error, 1)
+	go func() { _, err := s.PackDeclared(t.Context(), nil); answered <- err }()
+	<-slow.entered
+	cancel()
+	closed := make(chan struct{})
+	go func() { s.Close(); close(closed) }()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a request was in its lookup")
+	default:
+	}
+	if _, err := s.PackDeclared(t.Context(), nil); !errors.Is(err, ErrClosed) {
+		t.Errorf("a request after the end of the context: %v, want ErrClosed", err)
+	}
+	close(slow.release)
+	<-closed
+	if err := <-answered; err == nil {
+		t.Error("the admitted request started a pack after the service ended")
+	}
+	empty := New(ctx, tree("lock v1"), nil, layerpack.Limits{}, nil)
+	if _, err := empty.PackDeclared(t.Context(), nil); !errors.Is(err, ErrClosed) {
+		t.Errorf("a service with no layer after the end of its context: %v, want ErrClosed", err)
 	}
 }

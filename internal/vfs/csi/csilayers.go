@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/layerpack"
 	"github.com/majorcontext/motte/internal/vfs/ctl"
 	"github.com/majorcontext/motte/internal/vfs/layers"
 	"github.com/majorcontext/motte/internal/vfs/lower"
@@ -90,17 +91,22 @@ func (p *NodePlugin) mountLayers(ctx context.Context, m mounter, e layerEnv) ([]
 	return out, nil
 }
 
-func (p *NodePlugin) declaredKeys(ctx context.Context, e layerEnv) []string {
+// layerDecls reads the layer file of the commit and joins it with the environment of the volume.
+func (p *NodePlugin) layerDecls(ctx context.Context, e layerEnv) []layers.Declaration {
 	if e.pub.LayerEnv == nil {
 		return nil
 	}
-	read := func(name string) ([]byte, error) { return e.base.readFile(ctx, name) }
-	decls, err := layers.Resolve(read, *e.pub.LayerEnv)
+	decls, err := layers.Resolve(func(name string) ([]byte, error) { return e.base.readFile(ctx, name) }, *e.pub.LayerEnv)
 	if err != nil {
 		e.tel.LogError(ctx, "the layer file gives no layer or not all", err)
 	}
+	return decls
+}
+
+func (p *NodePlugin) declaredKeys(ctx context.Context, e layerEnv) []string {
+	read := func(name string) ([]byte, error) { return e.base.readFile(ctx, name) }
 	var keys []string
-	for _, d := range decls {
+	for _, d := range p.layerDecls(ctx, e) {
 		key, err := layers.KeyOf(read, d)
 		if err != nil {
 			e.tel.LogError(ctx, "a layer declaration gives no key", err)
@@ -111,6 +117,20 @@ func (p *NodePlugin) declaredKeys(ctx context.Context, e layerEnv) []string {
 		}
 	}
 	return keys
+}
+
+// startPacks gives the control socket of the volume the service that packs the declared layers of the merged view at
+// target. It ends before the overlay unmounts, because a pack that reads the view keeps the mount busy.
+func (p *NodePlugin) startPacks(e layerEnv, target string, y *layer) {
+	ctx, cancel := context.WithCancel(context.Background())
+	st, ok := e.cfg.Store.(layers.Store)
+	if !ok {
+		cancel()
+		return
+	}
+	svc := layers.New(ctx, os.DirFS(target), st, layerpack.Limits{Files: 1 << 20, Bytes: 8 << 30}, p.layerDecls(ctx, e))
+	e.base.setLayers(svc)
+	y.stopPacks = func() { cancel(); svc.Close() }
 }
 
 func (p *NodePlugin) mountLayer(ctx context.Context, m mounter, e layerEnv, i int, key string) (*layerMount, error) {

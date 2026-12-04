@@ -276,6 +276,8 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "putop" | "getop" => op_object(st, rq),
         "workspace" => workspace(st, rq),
         "rebind" => rebind(st, rq),
+        "layerpack" => layer_pack(rq),
+        "layerstate" => layer_state(rq),
         "dirty" => Ok(
             json!({"boot": "b0", "token": st.token, "base_tree": st.base_tree, "entries": st.entries}),
         ),
@@ -304,6 +306,23 @@ fn putbatch(st: &mut State, rq: &Value) -> Answer {
         shas.push(store(st, &o["type"], &o["data"])?);
     }
     Ok(json!({"shas": shas}))
+}
+
+fn layer_pack(rq: &Value) -> Answer {
+    match rq.get("index") {
+        None | Some(Value::Null) => {}
+        Some(i) if i.as_u64() == Some(0) => {}
+        Some(_) => return Err(invalid("no such layer")),
+    }
+    Ok(json!({"keys": ["e351e3da624489c7b14a883bfd25fe209c9624ddcf8d1ec665b36a51a047d594"]}))
+}
+
+fn layer_state(rq: &Value) -> Answer {
+    let key = rq["key"].as_str().unwrap_or("");
+    if key.len() != 64 || !is_hex(key) {
+        return Err(invalid("key must be 64 lowercase hex digits"));
+    }
+    Ok(json!({"state": "none", "tree": "", "files": 0, "bytes": 0, "error": ""}))
 }
 
 fn rebind(st: &mut State, rq: &Value) -> Answer {

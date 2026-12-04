@@ -162,6 +162,13 @@ pub enum Request {
     Rebind {
         epoch: u64,
     },
+    LayerPack {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u64>,
+    },
+    LayerState {
+        key: String,
+    },
     Changes,
     Dirty,
     Token,

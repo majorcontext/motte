@@ -91,11 +91,21 @@ type layer struct {
 	mounted bool
 	extra   []*layerMount
 	cache   *store.Cache
+	// stopPacks ends the packs that read the merged view.
+	stopPacks func()
+}
+
+func (y *layer) endPacks() {
+	if y.stopPacks != nil {
+		y.stopPacks()
+		y.stopPacks = nil
+	}
 }
 
 // release unmounts the FUSE lower, stops the control socket and closes the VFS. It never touches the overlay.
 // A lower that does not unmount is detached, which is safe only because the caller has unmounted the overlay.
 func (y *layer) release(m mounter, dir string) error {
+	y.endPacks()
 	var first error
 	for _, lm := range slices.Backward(y.extra) {
 		if err := lm.release(m); err != nil && first == nil {
@@ -467,13 +477,15 @@ func (p *NodePlugin) mountVolume(ctx context.Context, req *csi.NodePublishVolume
 	if err != nil {
 		return undo(status.Error(codes.Internal, err.Error()))
 	}
-	y.extra, err = p.mountLayers(ctx, m, layerEnv{cfg: lower.Config{Store: st, CacheDir: cacheDir, Cache: cache, UID: p.UID, GID: p.GID, Clock: p.Clock, Telemetry: tel}, epoch: epoch, base: ll, pub: pub, o: o, edits: edits, tel: tel})
+	env := layerEnv{cfg: lower.Config{Store: st, CacheDir: cacheDir, Cache: cache, UID: p.UID, GID: p.GID, Clock: p.Clock, Telemetry: tel}, epoch: epoch, base: ll, pub: pub, o: o, edits: edits, tel: tel}
+	y.extra, err = p.mountLayers(ctx, m, env)
 	if err != nil {
 		return undo(err)
 	}
 	if err := m.mountOverlay(req.TargetPath, o.options(len(y.extra))); err != nil {
 		return undo(status.Errorf(codes.Internal, "mount overlay: %v", err))
 	}
+	p.startPacks(env, req.TargetPath, y)
 	return &volume{ready: true, lay: y, tel: tel}, nil
 }
 
@@ -486,6 +498,9 @@ func (p *NodePlugin) unpublishOverlay(ctx context.Context, req *csi.NodeUnpublis
 		return nil, err
 	}
 	m := p.mountOps()
+	if vol != nil {
+		vol.lay.endPacks()
+	}
 	if err := umount(m, req.TargetPath); err != nil {
 		return nil, err
 	}

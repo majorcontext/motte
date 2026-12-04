@@ -53,6 +53,7 @@ type fakeMnt struct {
 	files      map[string][]byte
 	rows       map[string]api.Layer
 	opened     []string
+	packs      ctl.LayerPacker
 }
 
 func (f *fakeMnt) rec(format string, a ...any) error {
@@ -127,6 +128,8 @@ func (l fakeLower) readFile(_ context.Context, name string) ([]byte, error) {
 	}
 	return nil, os.ErrNotExist
 }
+
+func (l fakeLower) setLayers(p ctl.LayerPacker) { l.fakeMnt.packs = p }
 
 func (l fakeLower) time() time.Time { return time.Unix(7, 0) }
 

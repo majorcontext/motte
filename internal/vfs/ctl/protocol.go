@@ -11,7 +11,6 @@ import (
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/vfs/layers"
 )
 
 // Code is the machine-readable cause of an error answer. The store codes of package api pass through, so the
@@ -53,8 +52,8 @@ type request struct {
 
 	Epoch uint64 `json:"epoch"`
 
-	Layer *layers.Declaration `json:"layer"`
-	Key   string              `json:"key"`
+	Index *int   `json:"index"`
+	Key   string `json:"key"`
 }
 
 // failure is the answer to a request that did not succeed. Ref is the stored ref of a lost ref swap.

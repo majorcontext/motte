@@ -225,3 +225,22 @@ func TestNoLayerWithoutAGoodFileOrTheEnvironment(t *testing.T) {
 		t.Errorf("a publication without the environment mounted %v", f.opened)
 	}
 }
+
+func TestTheControlSocketPacksTheDeclaredLayersAndTheyEndAtUnpublish(t *testing.T) {
+	t.Parallel()
+	p, f := layerPlugin(t, "lock v1")
+	must(t, publishLayers(p, f))
+	if f.packs == nil {
+		t.Fatal("the control socket has no layer service")
+	}
+	for index, want := range map[int]bool{1: false, 2: true} {
+		_, err := f.packs.PackDeclared(t.Context(), &index)
+		if errors.Is(err, layers.ErrIndex) != want {
+			t.Errorf("index %d: %v, want ErrIndex = %v: the file declares two layers", index, err, want)
+		}
+	}
+	must(t, unpublish(p, f))
+	if _, err := f.packs.PackDeclared(t.Context(), nil); !errors.Is(err, layers.ErrClosed) {
+		t.Errorf("a pack after the unpublish: %v, want ErrClosed", err)
+	}
+}

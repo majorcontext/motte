@@ -1,9 +1,10 @@
 {
   "group": "layers",
   "steps": [
-    {"name": "pack starts and answers the key", "request": {"op": "layerpack", "layer": {"platform": "linux/amd64/glibc", "mount": "/work/app", "roots": ["node_modules"], "tools": [{"name": "node", "version": "22.1.0"}], "files": ["pnpm-lock.yaml"]}}, "answer": {"key": "2409e980190ed779bf6030131455a507af4678823d20c269205cc5fc64ceda9d"}},
-    {"name": "no declaration", "request": {"op": "layerpack"}, "answer": {"err": "*", "code": "invalid_request"}},
-    {"name": "an input file that is missing", "request": {"op": "layerpack", "layer": {"platform": "p", "mount": "/w", "roots": ["node_modules"], "tools": [], "files": ["none.lock"]}}, "answer": {"err": "*", "code": "invalid_request"}},
+    {"name": "pack every declared layer", "request": {"op": "layerpack"}, "answer": {"keys": ["*"]}},
+    {"name": "pack one declared layer", "request": {"op": "layerpack", "index": 0}, "answer": {"keys": ["*"]}},
+    {"name": "an index past the layers", "request": {"op": "layerpack", "index": 1}, "answer": {"err": "*", "code": "invalid_request"}},
+    {"name": "a negative index", "request": {"op": "layerpack", "index": -1}, "answer": {"err": "*", "code": "invalid_request"}},
     {"name": "state of a key that is not hex", "request": {"op": "layerstate", "key": "xyz"}, "answer": {"err": "*", "code": "invalid_request"}},
     {"name": "state of a key with no pack and no row", "request": {"op": "layerstate", "key": "0000000000000000000000000000000000000000000000000000000000000001"}, "answer": {"state": "none", "tree": "", "files": 0, "bytes": 0, "error": ""}}
   ]
