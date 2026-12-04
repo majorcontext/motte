@@ -38,13 +38,13 @@ func (s *Store) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo s
 	stmt := Q(`
 		UPDATE op_heads SET epoch = ?2, generation = generation + 1, heads = ?5, updated_at = ?6
 		WHERE workspace_id = ?1 AND generation = ?4 AND epoch <= ?2 AND `+sqlcore.FenceHolds+`
-		RETURNING generation`, ws, int64(epoch), repo, expect, string(raw), micros())
+		RETURNING generation`, ws, epoch, repo, expect, string(raw), micros())
 	if expect == 0 {
 		stmt = Q(`
 			INSERT INTO op_heads (workspace_id, epoch, generation, heads, updated_at)
 			SELECT ?1, ?2, 1, ?4, ?5 WHERE `+sqlcore.FenceHolds+`
 			ON CONFLICT (workspace_id) DO NOTHING
-			RETURNING generation`, ws, int64(epoch), repo, string(raw), micros())
+			RETURNING generation`, ws, epoch, repo, string(raw), micros())
 	}
 	res, err := s.write(ctx, "swap op heads", stmt)
 	if err != nil {
@@ -203,7 +203,7 @@ func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo stri
 		INSERT INTO layers (repo, key, tree, files, bytes, created_at, last_used_at)
 		SELECT ?3, ?4, ?5, ?6, ?7, ?8, ?8 WHERE `+sqlcore.FenceHolds+`
 		ON CONFLICT (repo, key) DO UPDATE SET key = layers.key
-		RETURNING tree, files, bytes, created_at, last_used_at`, ws, int64(epoch), repo, l.Key, l.Tree, l.Files, l.Bytes, micros()))
+		RETURNING tree, files, bytes, created_at, last_used_at`, ws, epoch, repo, l.Key, l.Tree, l.Files, l.Bytes, micros()))
 	if err != nil {
 		return meta.Layer{}, err
 	}

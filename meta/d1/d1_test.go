@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -75,9 +76,17 @@ func checkLargeValues(t *testing.T, s meta.Store, url, token string) {
 	if _, err := s.Claim(ctx, "ws1", d1.MaxInt, "o1", "gh:acme/widgets"); err != nil {
 		t.Fatalf("claim at the largest exact epoch: %v", err)
 	}
-	for _, epoch := range []uint64{d1.MaxInt + 1, d1.MaxInt + 2} {
-		if _, err := s.Claim(ctx, "ws1", epoch, "o1", "gh:acme/widgets"); err == nil || !strings.Contains(err.Error(), "outside") {
-			t.Fatalf("claim at epoch %d = %v, want a refusal", epoch, err)
+	const repo = "gh:acme/widgets"
+	sha := strings.Repeat("a", 40)
+	for _, epoch := range []uint64{d1.MaxInt + 1, 1 << 63, math.MaxUint64 - 1, math.MaxUint64} {
+		_, claim := s.Claim(ctx, "ws1", epoch, "o1", repo)
+		_, swap := s.SwapRef(ctx, "ws1", epoch, repo, "main", 0, sha)
+		_, heads := s.SwapOpHeads(ctx, "ws1", epoch, repo, 0, []string{"a1"})
+		_, layer := s.PutLayer(ctx, "ws1", epoch, repo, meta.Layer{Key: strings.Repeat("c", 64), Tree: sha})
+		for i, err := range []error{claim, swap, heads, layer, s.DeleteRef(ctx, "ws1", epoch, repo, "main", 1), s.Report(ctx, "ws1", epoch, repo, 1, "", "a1", "b2"), s.Flush(ctx, "ws1", epoch, 1, "", "a1", "b2")} {
+			if err == nil || !strings.Contains(err.Error(), "outside") {
+				t.Fatalf("write %d at epoch %d = %v, want a refusal", i, epoch, err)
+			}
 		}
 	}
 }

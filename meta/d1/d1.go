@@ -186,7 +186,7 @@ func (s *Store) Claim(ctx context.Context, id string, epoch uint64, owner, repo 
 		INSERT INTO workspaces (id, repo, owner, epoch, created_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE `+sqlcore.NotDeleted("?2")+`
 		ON CONFLICT (id) DO UPDATE SET epoch = max(workspaces.epoch, excluded.epoch)
 		WHERE workspaces.deleted_at IS NULL AND workspaces.owner = excluded.owner AND workspaces.repo = excluded.repo
-		RETURNING epoch, op, snapshot`, id, repo, owner, int64(epoch), micros()))
+		RETURNING epoch, op, snapshot`, id, repo, owner, epoch, micros()))
 	if err != nil {
 		return meta.Workspace{}, err
 	}
@@ -232,7 +232,7 @@ func (s *Store) report(ctx context.Context, ws string, epoch uint64, repo any, g
 			report_generation = COALESCE(NULLIF(?6, 0), report_generation)
 		WHERE id = ?1 AND epoch = ?2 AND (?3 IS NULL OR repo = ?3) AND deleted_at IS NULL AND `+sqlcore.NotDeleted("workspaces.repo")+` AND CASE WHEN ?6 > 0
 			THEN (report_generation IS NULL OR report_generation <= ?6)
-			ELSE op = ?7 END`, ws, int64(epoch), repo, op, snapshot, generation, prev))
+			ELSE op = ?7 END`, ws, epoch, repo, op, snapshot, generation, prev))
 	if err != nil {
 		return false, err
 	}

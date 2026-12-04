@@ -73,7 +73,7 @@ const insertEvent = `INSERT INTO events (partition, seq, repo, ref, old_commit, 
 // effect of it. The last statement returns the generation when it changed the ref.
 func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
 	part := meta.Partition(repo, name)
-	args := []any{ws, int64(epoch), repo, name, sha, expect, micros(), w.kind, part}
+	args := []any{ws, epoch, repo, name, sha, expect, micros(), w.kind, part}
 	stmts := []Stmt{Q(sqlcore.BumpGeneration)}
 	if expect == 0 {
 		stmts = append(stmts, Q(insertEvent+`
@@ -110,7 +110,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 
 func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64) error {
 	part := meta.Partition(repo, name)
-	args := []any{ws, int64(epoch), repo, name, expect, micros(), w.kind, part}
+	args := []any{ws, epoch, repo, name, expect, micros(), w.kind, part}
 	exists := `EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND ` + w.fence + `)`
 	stmts := append([]Stmt{
 		Q(insertEvent+`
