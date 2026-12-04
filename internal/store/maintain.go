@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,7 +16,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/midx"
 )
@@ -88,9 +86,31 @@ func (s *Service) seeLayers(repo Repo, n int) {
 	s.stats.layers[repo.String()] = n
 }
 
-func (s *Service) repoLock(repo Repo) *sync.Mutex {
-	l, _ := s.maint.LoadOrStore(repo.String(), &sync.Mutex{})
-	return l.(*sync.Mutex)
+type repoMutex chan struct{}
+
+func (m repoMutex) lock(ctx context.Context) error {
+	select {
+	case m <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m repoMutex) tryLock() bool {
+	select {
+	case m <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m repoMutex) unlock() { <-m }
+
+func (s *Service) repoLock(repo Repo) repoMutex {
+	l, _ := s.maint.LoadOrStore(repo.String(), make(repoMutex, 1))
+	return l.(repoMutex)
 }
 
 // mergeTail merges the small layers at the tail of repo. It asks for a merge, and when another merge of the repo runs it
@@ -105,7 +125,7 @@ func (s *Service) mergeTail(ctx context.Context, repo Repo) {
 	again.Store(true)
 	l := s.repoLock(repo)
 	for budget := maxTailMerges; budget > 0; {
-		if !l.TryLock() {
+		if !l.tryLock() {
 			return
 		}
 		for budget > 0 && again.Swap(false) {
@@ -118,7 +138,7 @@ func (s *Service) mergeTail(ctx context.Context, repo Repo) {
 				again.Store(true)
 			}
 		}
-		l.Unlock()
+		l.unlock()
 		if !again.Load() {
 			return
 		}
@@ -161,7 +181,7 @@ func (s *Service) Maintain(ctx context.Context, repo Repo) error {
 	end := s.clk.Now().Add(maintainBudget)
 	step := func(f func() (bool, error)) (bool, error) {
 		var did bool
-		err := s.locked(repo, func() (err error) { did, err = f(); return err })
+		err := s.locked(ctx, repo, func() (err error) { did, err = f(); return err })
 		return did, err
 	}
 	compact := func() (bool, error) { return s.compactOnce(ctx, repo) }
@@ -178,7 +198,7 @@ func (s *Service) Maintain(ctx context.Context, repo Repo) error {
 			compacted = compacted || merged
 		}
 	}
-	if err := s.locked(repo, func() error { return s.collect(ctx, repo) }); err != nil {
+	if err := s.locked(ctx, repo, func() error { return s.collect(ctx, repo) }); err != nil {
 		return s.failed(err)
 	}
 	if m, _, err := s.loadManifest(ctx, repo); err == nil {
@@ -187,10 +207,12 @@ func (s *Service) Maintain(ctx context.Context, repo Repo) error {
 	return nil
 }
 
-func (s *Service) locked(repo Repo, f func() error) error {
+func (s *Service) locked(ctx context.Context, repo Repo, f func() error) error {
 	l := s.repoLock(repo)
-	l.Lock()
-	defer l.Unlock()
+	if err := l.lock(ctx); err != nil {
+		return err
+	}
+	defer l.unlock()
 	return f()
 }
 
@@ -753,105 +775,4 @@ func packEntries(data []byte, size int64) (int, error) {
 		return 0, gitpack.ErrCorrupt
 	}
 	return int(binary.BigEndian.Uint32(data[8:12])), nil
-}
-
-// collect deletes the retired files whose grace has passed, and forgets them. It reads the version of each due file,
-// then marks it as deleting in the metadata store, and then checks the manifest. It deletes only the version that it
-// read, so a file that a writer stored again after a stall is kept, and its record stays for a later pass. A writer that stores the file again claims it first, so a file
-// that the manifest will hold is never deleted. A file that a layer holds already, such as a file of a swap that was
-// lost, is forgotten and kept.
-func (s *Service) collect(ctx context.Context, repo Repo) (err error) {
-	prefix, err := repoPrefix(repo)
-	if err != nil {
-		return err
-	}
-	now := s.clk.Now()
-	cut := now.Add(-s.grace)
-	for {
-		retired, err := s.index.RetiredFiles(ctx, repo.String(), cut, now.Add(-deleteLease), collectBatch)
-		if err != nil {
-			return err
-		}
-		due := make([]string, len(retired))
-		for i, r := range retired {
-			due[i] = r.Key
-		}
-		if len(due) == 0 {
-			return nil
-		}
-		if err := s.collectDue(ctx, repo, prefix, due, now, cut); err != nil || len(due) < collectBatch {
-			return err
-		}
-	}
-}
-
-// collectBatch is the most retired files that one step of collect takes. A pass repeats the step while it finds that many.
-const collectBatch = 4096
-
-// collectDue deletes the files of due, which are retired and past the grace, by the rule of collect.
-func (s *Service) collectDue(ctx context.Context, repo Repo, prefix string, due []string, now, cut time.Time) (err error) {
-	versions := make(map[string]string, len(due))
-	for _, key := range due {
-		v, err := s.st.Version(ctx, prefix+"/"+key)
-		if errors.Is(err, bucket.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		versions[key] = v
-	}
-	taken, err := s.index.BeginDelete(ctx, repo.String(), due, now, now.Add(-deleteLease), cut)
-	if err != nil {
-		return err
-	}
-	if len(taken) == 0 {
-		return nil
-	}
-	ctx, end := StartRootSpan(ctx, "vcs.maintain.collect", attribute.Int("files", len(taken)))
-	var deleted int64
-	defer func() { end(err, attribute.Int64("deleted", deleted)) }()
-	m, _, err := s.loadManifest(ctx, repo)
-	if err != nil {
-		return err
-	}
-	held, err := s.heldPacks(ctx, prefix, m.Layers)
-	if err != nil {
-		return err
-	}
-	keys := map[string]bool{}
-	for _, p := range held {
-		keys[p.FileKey()], keys[p.IdxKey()] = true, true
-	}
-	for _, e := range m.Layers {
-		keys[e.Key] = true
-		if e.Graph != "" {
-			keys[e.Graph] = true
-		}
-		if e.Sizes != "" {
-			keys[e.Sizes] = true
-		}
-	}
-	done := make([]string, 0, len(taken))
-	for _, key := range taken {
-		isPack := strings.HasSuffix(key, ".pack")
-		if keys[key] {
-			done = append(done, key)
-			continue
-		}
-		if v, ok := versions[key]; ok {
-			if err := s.st.Delete(ctx, prefix+"/"+key, v); errors.Is(err, bucket.ErrChanged) {
-				continue
-			} else if err != nil {
-				return err
-			}
-		}
-		done = append(done, key)
-		if isPack {
-			s.rcache.dropPack(prefix + "/" + key)
-		}
-		s.stats.deleted.Add(1)
-		deleted++
-	}
-	return s.index.ForgetRetired(ctx, repo.String(), done)
 }

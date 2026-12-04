@@ -183,4 +183,6 @@ func (c *rangeCache) dropPrefix(prefix string) {
 }
 
 // WithRepoLock runs f while it holds the maintenance lock of repo in this process.
-func (s *Service) WithRepoLock(repo Repo, f func() error) error { return s.locked(repo, f) }
+func (s *Service) WithRepoLock(ctx context.Context, repo Repo, f func() error) error {
+	return s.locked(ctx, repo, f)
+}
