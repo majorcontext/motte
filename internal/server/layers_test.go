@@ -1,0 +1,112 @@
+package server_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/majorcontext/motte/client"
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/testserver"
+)
+
+const layerKey = "0000000000000000000000000000000000000000000000000000000000000001"
+
+type layerEnv struct {
+	e *env
+	c *client.Client
+}
+
+func newLayerEnv(t *testing.T, l testserver.Limits) layerEnv {
+	t.Helper()
+	e := newEnvLimits(t, l)
+	e.want(e.claim("ws1", 1, repoText), 200, "")
+	return layerEnv{e, e.Client(e.nodeGrant("ws1", 1))}
+}
+
+func (l layerEnv) put(t *testing.T, typ string, data []byte) string {
+	t.Helper()
+	shas, err := l.c.PutObjects(context.Background(), []client.Object{{Type: typ, Data: data}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return shas[0]
+}
+
+func entry(mode, name, sha string) string {
+	raw, _ := gitpack.ParseSHA(sha)
+	return mode + " " + name + "\x00" + string(raw[:])
+}
+
+func TestLayerRowNeverNamesAMissingObject(t *testing.T) {
+	t.Parallel()
+	l := newLayerEnv(t, testserver.Limits{LayerBulk: 2})
+	ctx := context.Background()
+	blob := l.put(t, "blob", []byte("x"))
+	ghost := gitpack.Hash(gitpack.Blob, []byte("never stored")).String()
+	missingTree := gitpack.Hash(gitpack.Tree, []byte("never stored")).String()
+	sub := func(names ...string) string {
+		var b strings.Builder
+		for i, n := range names {
+			b.WriteString(entry("100644", fmt.Sprintf("f%d", i), n))
+		}
+		return l.put(t, "tree", []byte(b.String()))
+	}
+	deepGood := sub(blob)
+	deepBad := sub(blob, ghost)
+	for name, root := range map[string]string{
+		"a missing blob in the root":      sub(ghost),
+		"a missing blob in a deep tree":   l.put(t, "tree", []byte(entry("40000", "a", sub(blob))+entry("40000", "b", deepBad))),
+		"a missing subtree":               l.put(t, "tree", []byte(entry("40000", "a", missingTree))),
+		"a missing blob past the bulk":    l.put(t, "tree", []byte(entry("40000", "a", deepGood)+entry("40000", "b", sub(blob, blob))+entry("40000", "c", deepBad))),
+		"a name that is a blob, not tree": blob,
+		"a gitlink":                       l.put(t, "tree", []byte(entry("160000", "sub", missingTree))),
+	} {
+		if _, err := l.c.PutLayer(ctx, layerKey, root, 1, 1); err == nil {
+			t.Errorf("%s: the row was stored", name)
+		} else if name != "a name that is a blob, not tree" && name != "a gitlink" && !errors.Is(err, client.ErrLayerIncomplete) {
+			t.Errorf("%s: error = %v, want ErrLayerIncomplete", name, err)
+		}
+		if got, err := l.c.Layer(ctx, layerKey); !errors.Is(err, client.ErrNotFound) {
+			t.Fatalf("%s: row %+v, %v after a refused put", name, got, err)
+		}
+	}
+}
+
+func TestLayerRowIsStoredOnceUnderTheFence(t *testing.T) {
+	t.Parallel()
+	l := newLayerEnv(t, testserver.Limits{LayerBulk: 2})
+	ctx := context.Background()
+	blob := l.put(t, "blob", []byte("x"))
+	a := l.put(t, "tree", []byte(entry("100644", "f", blob)))
+	b := l.put(t, "tree", []byte(entry("100755", "f", blob)))
+	first, err := l.c.PutLayer(ctx, layerKey, a, 1, 1)
+	if err != nil || first.Tree != a {
+		t.Fatalf("put = %+v, %v", first, err)
+	}
+	if again, err := l.c.PutLayer(ctx, layerKey, b, 2, 2); err != nil || again != first {
+		t.Errorf("a second put = %+v, %v, want the first row %+v", again, err, first)
+	}
+	if got, err := l.e.Client(l.e.readGrant(repoText)).Layer(ctx, layerKey); err != nil || got != first {
+		t.Errorf("read with a read grant = %+v, %v", got, err)
+	}
+	other := strings.Repeat("b", 64)
+	if _, err := l.e.Client(l.e.readGrant(repoText)).PutLayer(ctx, other, a, 1, 1); err == nil {
+		t.Error("a read grant wrote a layer")
+	}
+	if _, err := l.c.Layer(ctx, other); !errors.Is(err, client.ErrNotFound) {
+		t.Errorf("a refused write left the row %v", err)
+	}
+	if _, err := l.c.PutLayer(ctx, other, strings.ToUpper(a), 1, 1); err == nil {
+		t.Error("an uppercase tree name was stored")
+	}
+	if _, err := l.c.PutLayer(ctx, "short", a, 1, 1); err == nil {
+		t.Error("a short key was stored")
+	}
+	l.e.want(l.e.claim("ws1", 2, repoText), 200, "")
+	if _, err := l.c.PutLayer(ctx, strings.Repeat("a", 64), a, 1, 1); !errors.Is(err, client.ErrClaimLost) {
+		t.Errorf("put at a stale epoch = %v, want ErrClaimLost", err)
+	}
+}

@@ -22,6 +22,9 @@ import (
 // DefaultBudget is the time limit of one call unless WithBudget sets another.
 const DefaultBudget = 2 * time.Second
 
+// LayerBudget bounds PutLayer, whose closure check reads every tree of the layer.
+const LayerBudget = time.Minute
+
 // DefaultLandBudget is the time limit of a Land call unless WithBudget sets another. It is above the 30 seconds that
 // the server waits for a land.
 const DefaultLandBudget = 35 * time.Second
@@ -290,6 +293,29 @@ func (c *Client) SwapOpHeads(ctx context.Context, expectGeneration int64, heads 
 // SetWorkspace reports the op and commit of the workspace. generation is that of the op-heads swap of op.
 func (c *Client) SetWorkspace(ctx context.Context, op, commit string, generation int64) error {
 	return c.do(ctx, http.MethodPut, "/v1/vcs/workspace", api.SetWorkspaceRequest{Op: op, Commit: commit, Generation: generation}, nil)
+}
+
+// PutLayer stores the row of the workspace layer key, after the store has checked that it holds every object of tree.
+// It returns the stored row, which is the first row of the key. A tree that names a missing object is
+// ErrLayerIncomplete.
+func (c *Client) PutLayer(ctx context.Context, key, tree string, files, bytes int64) (api.Layer, error) {
+	var out api.Layer
+	err := c.doWithin(ctx, c.layerBudget(), http.MethodPut, "/v1/vcs/layers/"+key, api.PutLayerRequest{Tree: tree, Files: files, Bytes: bytes}, &out)
+	return out, err
+}
+
+func (c *Client) layerBudget() time.Duration {
+	if c.set {
+		return c.budget
+	}
+	return LayerBudget
+}
+
+// Layer returns the stored row of a workspace layer, or ErrNotFound.
+func (c *Client) Layer(ctx context.Context, key string) (api.Layer, error) {
+	var out api.Layer
+	err := c.do(ctx, http.MethodGet, "/v1/vcs/layers/"+key, nil, &out)
+	return out, err
 }
 
 // Refs lists the refs of the repository.

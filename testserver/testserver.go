@@ -60,6 +60,8 @@ type Limits struct {
 	// FetchLarge is the reservation above which a fetch takes one of the FetchSlots slots of large fetches.
 	FetchLarge int64
 	FetchSlots int
+	// LayerBulk is the number of entries of one bulk tree read of the closure check of a layer.
+	LayerBulk int
 }
 
 type options struct {
@@ -135,7 +137,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 			if prev != nil {
 				prev(c)
 			}
-			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots}
+			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk}
 		}
 	}
 	if o.postgres && o.memory {

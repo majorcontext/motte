@@ -33,6 +33,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case clientCanceled(r, err):
 		s.logger.InfoContext(r.Context(), "request canceled by the client", "route", r.Pattern)
 		w.WriteHeader(statusClientClosed)
+	case errors.Is(err, errLayerIncomplete):
+		s.writeError(w, api.CodeLayerIncomplete, "the tree names an object that the store lacks", nil)
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, meta.ErrNotFound):
 		s.writeError(w, api.CodeNotFound, "not found", nil)
 	case errors.Is(err, meta.ErrLandPending):

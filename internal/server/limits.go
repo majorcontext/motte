@@ -16,6 +16,8 @@ type Limits struct {
 	// they run.
 	FetchLarge int64
 	FetchSlots int
+	// LayerBulk is the number of entries of one bulk tree read of the closure check of a layer.
+	LayerBulk int
 }
 
 func (l Limits) withDefaults() Limits {
@@ -36,6 +38,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.FetchSlots <= 0 {
 		l.FetchSlots = 4
+	}
+	if l.LayerBulk <= 0 {
+		l.LayerBulk = 100000
 	}
 	return l
 }

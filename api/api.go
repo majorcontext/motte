@@ -4,6 +4,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"time"
 )
 
 // Code is a wire error code.
@@ -20,6 +21,7 @@ const (
 	CodeWorkspaceConflict  Code = "vcs_workspace_conflict"
 	CodeWorkspaceDeleted   Code = "vcs_workspace_deleted"
 	CodeRefProtected       Code = "vcs_ref_protected"
+	CodeLayerIncomplete    Code = "vcs_layer_incomplete"
 	CodeRepoDeleted        Code = "vcs_repo_deleted"
 	CodeEventsPruned       Code = "vcs_events_pruned"
 	CodeLandConflict       Code = "vcs_land_conflict"
@@ -46,6 +48,7 @@ var statuses = map[Code]int{
 	CodeWorkspaceConflict:  http.StatusConflict,
 	CodeWorkspaceDeleted:   http.StatusGone,
 	CodeRefProtected:       http.StatusForbidden,
+	CodeLayerIncomplete:    http.StatusConflict,
 	CodeRepoDeleted:        http.StatusGone,
 	CodeEventsPruned:       http.StatusGone,
 	CodeLandConflict:       http.StatusConflict,
@@ -103,6 +106,23 @@ type SetWorkspaceRequest struct {
 	Op         string `json:"op"`
 	Commit     string `json:"commit"`
 	Generation int64  `json:"generation"`
+}
+
+// PutLayerRequest is the body of PUT /v1/vcs/layers/{key}. Tree is 40 lowercase hex digits.
+type PutLayerRequest struct {
+	Tree  string `json:"tree"`
+	Files int64  `json:"files"`
+	Bytes int64  `json:"bytes"`
+}
+
+// Layer is a stored workspace layer. A stored layer names a tree whose every object the store holds.
+type Layer struct {
+	Key        string    `json:"key"`
+	Tree       string    `json:"tree"`
+	Files      int64     `json:"files"`
+	Bytes      int64     `json:"bytes"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastUsedAt time.Time `json:"last_used_at"`
 }
 
 // Ref is one ref of a repository. Commit is 40 lowercase hex digits.

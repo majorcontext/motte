@@ -45,6 +45,8 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 	s.handle(mux, "GET /v1/vcs/op-heads", s.getOpHeads, node...)
 	s.handle(mux, "PUT /v1/vcs/op-heads", s.swapOpHeads, node...)
 	s.handle(mux, "PUT /v1/vcs/workspace", s.setWorkspace, node...)
+	s.handle(mux, "GET /v1/vcs/layers/{key}", s.getLayer, reader...)
+	s.handle(mux, "PUT /v1/vcs/layers/{key}", s.putLayer, node...)
 	s.handle(mux, "PUT /v1/vcs/refs/{name...}", s.swapRef, refWriter...)
 	s.handle(mux, "DELETE /v1/vcs/refs/{name...}", s.deleteRef, refWriter...)
 	s.handle(mux, "PUT /v1/vcs/packs/{pack_id}", s.importPack, grant.ScopeImport)
