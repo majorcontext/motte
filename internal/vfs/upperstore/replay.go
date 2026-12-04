@@ -286,15 +286,15 @@ func (s *Store) replaySegment(sn segName, first bool) (bool, error) {
 		}
 	}
 	s.useSegment(&segment{id: hdr, f: f, size: end})
-	s.jbytes += end - segHeader
 	registered = true
 	return end == int64(len(b)), nil
 }
 
 type scanned struct {
-	p   payload
-	seq uint64
-	loc location
+	p    payload
+	seq  uint64
+	loc  location
+	size int
 }
 
 // applyRecords applies the complete groups of the segment bytes b above the recovery sequence and returns the
@@ -316,7 +316,7 @@ func (s *Store) applyRecords(b []byte, id uint64) (int64, error) {
 		if err != nil {
 			break
 		}
-		group = append(group, scanned{p, r.Seq, location{id, int64(pos)}})
+		group = append(group, scanned{p, r.Seq, location{id, int64(pos)}, n})
 		pos, next = pos+n, next+1
 		if r.More {
 			continue
@@ -335,6 +335,7 @@ func (s *Store) applyRecords(b []byte, id uint64) (int64, error) {
 			if c, ok := g.p.(copyupP); ok {
 				s.copyups[c.File] = g.seq
 			}
+			s.jbytes += int64(g.size)
 		}
 		group, groupStart = nil, pos
 	}

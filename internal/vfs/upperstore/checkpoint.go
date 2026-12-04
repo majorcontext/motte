@@ -9,6 +9,7 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"time"
 )
 
 // recovery names the snapshot that replay starts from and the version files that it names.
@@ -54,6 +55,9 @@ func (s *Store) Checkpoint() error {
 			return err
 		}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bgErr, s.bgFails, s.retryAt = nil, 0, time.Time{}
 	return nil
 }
 

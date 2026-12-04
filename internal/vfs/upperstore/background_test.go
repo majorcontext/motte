@@ -149,3 +149,42 @@ func TestAByteTriggeredCheckpointThatFailsBeforePublicationIsRetriedByASmallAppe
 		ok(t, s.Close())
 	})
 }
+
+func TestReopeningASegmentThatSpansTheCutoffCountsOnlyTheRecordsAboveIt(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := spanningDisk(t)
+		before := count(d.Hits(), upperstore.PointAfterCapture)
+		s := openLimits(t, d, quartz.NewMock(t), 1<<20, 1000)
+		synctest.Wait()
+		if n := count(d.Hits(), upperstore.PointAfterCapture); n != before {
+			t.Fatalf("Open started %d checkpoints for a journal of %d bytes above the cutoff", n-before, 100)
+		}
+		ok(t, s.Close())
+	})
+}
+
+func TestAnExplicitCheckpointClearsABackgroundFailure(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := upperstore.NewFakeDisk()
+		s := openSmall(t, d)
+		play(t, s, step{op: "create", name: "n"})
+		d.FailSyncDir("/u/snapshot", errBoom)
+		for i := range 25 {
+			play(t, s, w("n", 0, string(rune('a'+i))))
+		}
+		synctest.Wait()
+		if s.Health() == nil {
+			t.Fatal("the background checkpoint did not fail")
+		}
+		d.FailSyncDir("/u/snapshot", nil)
+		ok(t, s.Checkpoint())
+		if err := s.Health(); err != nil {
+			t.Fatalf("Health %v after a good checkpoint", err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close %v after a good checkpoint", err)
+		}
+	})
+}
