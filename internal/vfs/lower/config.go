@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/majorcontext/motte/internal/clock"
 	"github.com/majorcontext/motte/internal/gitpack"
@@ -22,6 +23,8 @@ type Config struct {
 	// UpperDir is the upper directory of the kernel overlay over the mount. The daemon reads the dirty set there.
 	UpperDir string
 	Base     gitpack.SHA // commit
+	Tree     gitpack.SHA
+	TreeTime time.Time
 	UID, GID uint32
 	Cache    *store.Cache
 	NoOpen   bool
@@ -37,9 +40,15 @@ type Publication = volattr.Publication
 
 var ParsePublication = volattr.ParsePublication
 
+// ErrNoUpper is the answer of a dirty set or change token of a mount of a tree, which has no upper directory.
+var ErrNoUpper = errors.New("vfs: a mount of a tree has no upper directory")
+
 // validate refuses a config that lacks what the mount needs.
 func (c Config) validate() error {
 	switch {
+	case c.Tree != gitpack.SHA{} && c.Base != gitpack.SHA{}:
+		return errors.New("vfs: a mount serves a commit or a tree, not both")
+	case c.Tree != gitpack.SHA{}:
 	case c.UpperFS != nil:
 	case c.UpperDir == "":
 		return errors.New("vfs: the mount needs the upper directory of its overlay")

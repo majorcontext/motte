@@ -20,10 +20,18 @@ func (v *VFS) now() time.Time { return v.clk.Now() }
 func (v *VFS) BaseTree() string { return v.base.String() }
 
 // Token is the change token of the upper directory.
-func (v *VFS) Token() (upperdir.Token, error) { return upperdir.Fingerprint(v.upperFS, "", v.now()) }
+func (v *VFS) Token() (upperdir.Token, error) {
+	if v.upperFS == nil {
+		return upperdir.Token{}, ErrNoUpper
+	}
+	return upperdir.Fingerprint(v.upperFS, "", v.now())
+}
 
 // Dirty is the dirty set of the upper directory against the base tree.
 func (v *VFS) Dirty(ctx context.Context) ([]ctl.DirtyEntry, upperdir.Token, error) {
+	if v.upperFS == nil {
+		return nil, upperdir.Token{}, ErrNoUpper
+	}
 	es, tok, err := upperdir.ScanStable(ctx, v.upperFS, "", UpperBase(v.c, v.base), v.now)
 	if err != nil {
 		return nil, tok, err
@@ -55,6 +63,9 @@ func (v *VFS) Changes(ctx context.Context) ([]ctl.ChangeEntry, upperdir.Token, e
 // blob of the upper file, from one walk of the upper directory. A file of an upper entry is hashed only when the
 // base has its path.
 func (v *VFS) upperChanges(ctx context.Context) ([]ctl.ChangeEntry, upperdir.Token, error) {
+	if v.upperFS == nil {
+		return nil, upperdir.Token{}, ErrNoUpper
+	}
 	es, tok, err := upperdir.ScanStable(ctx, v.upperFS, "", UpperBase(v.c, v.base), v.now)
 	if err != nil {
 		return nil, tok, err

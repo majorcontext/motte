@@ -67,9 +67,12 @@ func open(ctx context.Context, cfg Config) (*VFS, error) {
 		v.c = store.NewCache(cfg.Store, cfg.CacheDir)
 	}
 	v.c.Tel = cfg.Telemetry
-	tree, when, err := cfg.Store.Commit(ctx, cfg.Base)
-	if err != nil {
-		return nil, err
+	tree, when := cfg.Tree, cfg.TreeTime
+	if tree == (gitpack.SHA{}) {
+		var err error
+		if tree, when, err = cfg.Store.Commit(ctx, cfg.Base); err != nil {
+			return nil, err
+		}
 	}
 	v.mtime = when
 	rt, err := v.c.Tree(ctx, tree)
@@ -78,7 +81,9 @@ func open(ctx context.Context, cfg Config) (*VFS, error) {
 	}
 	v.base, v.rootTree = tree, rt
 	v.upper, v.upperFS = cfg.UpperDir, cfg.UpperFS
-	if v.upperFS == nil {
+	if cfg.Tree != (gitpack.SHA{}) {
+		v.upper = v.c.Dir
+	} else if v.upperFS == nil {
 		if v.upperFS = defaultUpperFS(cfg.UpperDir); v.upperFS == nil {
 			return nil, errors.New("lower: Config.UpperFS is required on this operating system")
 		}
