@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -95,6 +96,54 @@ func TestAStalledClaimDoesNotReopenADoneLand(t *testing.T) {
 	}
 	if it, err := s.LandItem(ctx, repo, "a"); err != nil || it.State != meta.LandStateDone {
 		t.Fatalf("item = %+v, %v, want it done", it, err)
+	}
+}
+
+func TestAClaimWaitsForALeaseTakeoverInFlightAndThenLosesTheLease(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.Pool(t, "")
+	s := &postgres.Store{Pool: pool}
+	const repo, ref = "gh:acme/widgets", "main"
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	now := time.Unix(1_700_000_000, 0)
+	if _, err := s.EnqueueLand(ctx, meta.LandRequest{ID: "a", Repo: repo, Ref: ref, Base: "1", Head: "2", Kind: meta.WriterMerge}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AcquireLandLease(ctx, repo, ref, "o1", now, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	var holder int
+	if err := tx.QueryRow(ctx, `UPDATE land_leases SET owner = 'o2', lease_until = to_timestamp(4102444800) WHERE repo = $1 AND ref = $2 RETURNING pg_backend_pid()`, repo, ref).Scan(&holder); err != nil {
+		t.Fatal(err)
+	}
+	claimed := make(chan error, 1)
+	go func() {
+		_, err := s.ClaimLands(ctx, repo, ref, "o1", now, 10)
+		claimed <- err
+	}()
+	for waiting := false; !waiting; {
+		select {
+		case err := <-claimed:
+			t.Fatalf("the claim ended while another owner was taking the lease over: %v", err)
+		case <-ctx.Done():
+			t.Fatal("the claim never waited for the takeover")
+		default:
+		}
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE query LIKE '%WITH lease AS%' AND $1 = ANY (pg_blocking_pids(pid)))`, holder).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-claimed; !errors.Is(err, meta.ErrLeaseHeld) {
+		t.Fatalf("claim = %v, want ErrLeaseHeld: o2 took the lease over", err)
 	}
 }
 

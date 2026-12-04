@@ -101,7 +101,7 @@ func (s *Store) ClaimLands(ctx context.Context, repo, ref, owner string, now tim
 	var out []meta.LandItem
 	err := s.fenced(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			WITH lease AS (SELECT 1 FROM land_leases WHERE repo = $1 AND ref = $2 AND owner = $3 AND lease_until > $4),
+			WITH lease AS (SELECT 1 FROM land_leases WHERE repo = $1 AND ref = $2 AND owner = $3 AND lease_until > $4 FOR SHARE),
 			picked AS (
 				SELECT id FROM land_queue WHERE repo = $1 AND ref = $2 AND state <> 'done' AND EXISTS (SELECT 1 FROM lease)
 				ORDER BY seq LIMIT $5)
