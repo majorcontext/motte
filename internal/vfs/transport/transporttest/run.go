@@ -110,6 +110,10 @@ func Run(t *testing.T, newTransport func(t *testing.T) transport.Transport) {
 	if len(scenarios) == 0 {
 		t.Fatal("the suite has no scenario")
 	}
+	t.Run("validate", func(t *testing.T) {
+		t.Parallel()
+		runValidate(t, newTransport)
+	})
 	t.Run("failed detach", func(t *testing.T) {
 		t.Parallel()
 		runFailedDetach(t, newTransport)
@@ -192,6 +196,50 @@ func runFailedDetach(t *testing.T, newTransport func(t *testing.T) transport.Tra
 	heal()
 	must(t, att.Detach(ctx))
 	must(t, att.Detach(ctx))
+}
+
+// Invalidator is implemented by the transport that a test passes to Run when it implements transport.Validator: it
+// returns a copy of w that the transport must refuse by its names alone.
+type Invalidator interface {
+	InvalidWorkspace(w transport.Workspace) transport.Workspace
+}
+
+func runValidate(t *testing.T, newTransport func(t *testing.T) transport.Transport) {
+	tr := newTransport(t)
+	v, ok := tr.(transport.Validator)
+	if !ok {
+		t.Skip("the transport does not implement transport.Validator, so it refuses no workspace by its names")
+	}
+	inv, ok := tr.(Invalidator)
+	if !ok {
+		t.Fatal("the transport implements Validator and has no Invalidator to name a workspace it refuses")
+	}
+	good := NewWorkspace(t, baseLeaves)
+	if err := v.Validate(good); err != nil {
+		t.Fatalf("Validate refuses a valid workspace: %v", err)
+	}
+	bad := inv.InvalidWorkspace(good)
+	root := filepath.Dir(good.StateDir)
+	before := tree(t, root)
+	if err := v.Validate(bad); !errors.Is(err, transport.ErrInvalid) {
+		t.Fatalf("Validate answers %v for a refused workspace, want ErrInvalid", err)
+	}
+	if _, err := tr.Attach(t.Context(), bad); !errors.Is(err, transport.ErrInvalid) {
+		t.Fatalf("Attach answers %v for a refused workspace, want ErrInvalid", err)
+	}
+	if after := tree(t, root); after != before {
+		t.Fatalf("a refused workspace changed the filesystem:\nbefore %s\nafter  %s", before, after)
+	}
+}
+
+func tree(t *testing.T, root string) string {
+	t.Helper()
+	var out []string
+	must(t, filepath.WalkDir(root, func(p string, _ fs.DirEntry, err error) error {
+		out = append(out, p)
+		return err
+	}))
+	return strings.Join(out, "\n")
 }
 
 func token(t *testing.T, a transport.Attachment) string {

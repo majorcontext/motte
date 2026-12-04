@@ -34,6 +34,12 @@ func TestTransportConformance(t *testing.T) {
 
 type faulty struct{ *fuseoverlay.Transport }
 
+// InvalidWorkspace names a state directory that overlayfs options cannot carry.
+func (faulty) InvalidWorkspace(w transport.Workspace) transport.Workspace {
+	w.StateDir = filepath.Join(filepath.Dir(w.StateDir), "bad,vol")
+	return w
+}
+
 // FailDetach holds a file open in the view, so that the unmount answers EBUSY until the file closes.
 func (faulty) FailDetach(t *testing.T, a transport.Attachment) func() {
 	f, err := os.Open(filepath.Join(a.Path(), "a"))
