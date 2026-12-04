@@ -1307,7 +1307,7 @@ func TestABlobBatchReadsItsBlobsInFewBucketReads(t *testing.T) {
 	rng := rand.New(rand.NewPCG(9, 10))
 	var objs []gitpack.Object
 	var shas []gitpack.SHA
-	for range 500 {
+	for range 2000 {
 		data := make([]byte, 3<<10)
 		fillRandom(rng, data)
 		objs = append(objs, gitpack.Object{Type: gitpack.Blob, Data: data})
@@ -1321,7 +1321,7 @@ func TestABlobBatchReadsItsBlobsInFewBucketReads(t *testing.T) {
 	if _, err := svc.Blobs(t.Context(), repo, shas, nil); err != nil {
 		t.Fatal(err)
 	}
-	if reads := w.spy.reads.Load() - before; reads > 25 {
-		t.Errorf("a batch of 500 blobs of 3 KiB made %d bucket reads, want at most 25", reads)
+	if reads := w.spy.reads.Load() - before; reads > 40 {
+		t.Errorf("a batch of 2000 blobs of 3 KiB made %d bucket reads, want at most 40", reads)
 	}
 }

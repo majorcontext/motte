@@ -83,6 +83,7 @@ const (
 	readWorkers = 16
 	// treeAhead is the trees of a bulk tree read that one prefetch reads in advance.
 	treeAhead = 256
+	blobAhead = 256
 	// sizeBatch is the blobs whose headers a bulk tree read prefetches together, and sizeWorkers the concurrent reads
 	// of that prefetch. The headers of a batch must fit the read-ahead buffer of the request, aheadKeep, so the batch
 	// stays well under it.
@@ -887,24 +888,41 @@ func (s *Service) Blobs(ctx context.Context, repo Repo, shas []gitpack.SHA, grow
 	}
 	out := make([][]byte, len(shas))
 	total := 0
-	newReader(v).Prefetch(ctx, shas)
-	for i, sha := range shas {
-		t, d, err := v.getSized(ctx, sha, func(n int64) error {
-			if grow == nil {
-				return nil
+	rd := newReader(v)
+	ahead := func(from int) chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if from < len(shas) {
+				rd.Prefetch(ctx, shas[from:min(from+blobAhead, len(shas))])
 			}
-			return grow(int64(total) + n)
-		})
-		if err != nil {
-			return nil, err
+		}()
+		return done
+	}
+	cur := ahead(0)
+	defer func() { <-cur }()
+	for from := 0; from < len(shas); from += blobAhead {
+		nxt := ahead(from + blobAhead)
+		<-cur
+		cur = nxt
+		for i := from; i < min(from+blobAhead, len(shas)); i++ {
+			t, d, err := v.getSized(ctx, shas[i], func(n int64) error {
+				if grow == nil {
+					return nil
+				}
+				return grow(int64(total) + n)
+			})
+			if err != nil {
+				return nil, err
+			}
+			if t != gitpack.Blob {
+				return nil, ErrInvalid
+			}
+			if total += len(d); total > MaxBlobBatchBytes {
+				return nil, ErrTooLarge
+			}
+			out[i] = d
 		}
-		if t != gitpack.Blob {
-			return nil, ErrInvalid
-		}
-		if total += len(d); total > MaxBlobBatchBytes {
-			return nil, ErrTooLarge
-		}
-		out[i] = d
 	}
 	return out, nil
 }
