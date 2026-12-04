@@ -52,6 +52,7 @@ func TestFencedWritesRacingDeleteRepo(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	t.Run("a flush that read no workspace writes nothing after a claim, delete and cleanup", func(t *testing.T) { flushResumesAfterCleanup(t, s) })
 	t.Run("a create that read no repo and no tombstone cannot insert after a create, delete and cleanup", func(t *testing.T) { createResumesAfterCleanup(t, s) })
+	t.Run("a manifest swap that read no repo cannot write after a create, delete and cleanup", func(t *testing.T) { manifestResumesAfterCleanup(t, s) })
 	for _, c := range racedWrites(now) {
 		t.Run(c.name, func(t *testing.T) { writeRacesDelete(t, s, c, now) })
 	}
@@ -80,7 +81,7 @@ func writeBeganBeforeDelete(t *testing.T, s *postgres.Store) {
 			t.Fatalf("DeleteRepo ended while a fenced write held the repo row: %v", err)
 		default:
 		}
-		if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'DELETE FROM repos%')`).Scan(&waiting); err != nil {
+		if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND wait_event = 'advisory')`).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -207,7 +208,21 @@ func flushResumesAfterCleanup(t *testing.T, s *postgres.Store) {
 }
 
 func createResumesAfterCleanup(t *testing.T, s *postgres.Store) {
-	const path = "create_repo"
+	resumesAfterCleanup(t, s, "create_repo", func(ctx context.Context, path, rt string) error {
+		return s.CreateRepo(ctx, meta.Repo{Path: path, Name: "n", Owner: "o"}, rt, sha1)
+	}, `SELECT EXISTS (SELECT 1 FROM repos WHERE path = $1) AND EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $2)`)
+}
+
+func manifestResumesAfterCleanup(t *testing.T, s *postgres.Store) {
+	resumesAfterCleanup(t, s, "manifest_repo", func(ctx context.Context, _, rt string) error {
+		_, err := s.SwapManifest(ctx, rt, 0, []byte("late"))
+		return err
+	}, `SELECT $1::text <> '' AND EXISTS (SELECT 1 FROM pack_manifests WHERE repo = $2)`)
+}
+
+// resumesAfterCleanup pauses first after its fence read no row and no tombstone, runs a create, a delete and a purge of
+// the same path, lets first go on, and requires that bad is false.
+func resumesAfterCleanup(t *testing.T, s *postgres.Store, path string, first func(ctx context.Context, path, rt string) error, bad string) {
 	rt := "native:" + path
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -217,8 +232,8 @@ func createResumesAfterCleanup(t *testing.T, s *postgres.Store) {
 		close(reached)
 		<-gate
 	})
-	first := make(chan error, 1)
-	go func() { first <- s.CreateRepo(ctx, meta.Repo{Path: path, Name: "n", Owner: "o"}, rt, sha1) }()
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- first(ctx, path, rt) }()
 	<-reached
 	cleaned := make(chan error, 1)
 	go func() {
@@ -242,17 +257,17 @@ func createResumesAfterCleanup(t *testing.T, s *postgres.Store) {
 		}
 	}
 	close(gate)
-	if err := <-first; err != nil {
-		t.Logf("first create = %v", err)
+	if err := <-firstDone; err != nil {
+		t.Logf("first write = %v", err)
 	}
 	if err := <-cleaned; err != nil {
 		t.Fatal(err)
 	}
-	var row, tombstone bool
-	if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repos WHERE path = $1), EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $2)`, path, rt).Scan(&row, &tombstone); err != nil {
+	var violated bool
+	if err := s.Pool.QueryRow(ctx, bad, path, rt).Scan(&violated); err != nil {
 		t.Fatal(err)
 	}
-	if row && tombstone {
-		t.Error("a repos row exists beside the tombstone of the same repo")
+	if violated {
+		t.Error("a row of the repository outlived its delete")
 	}
 }

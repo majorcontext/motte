@@ -420,7 +420,7 @@ func (s *Store) withEventLocked(ctx context.Context, repo, path string, partitio
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	if path != "" {
-		if err := lockRepoIdentity(ctx, tx, path); err != nil {
+		if err := lockRepoIdentity(ctx, tx, path, false); err != nil {
 			return false, err
 		}
 	}

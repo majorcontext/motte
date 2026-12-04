@@ -33,7 +33,7 @@ func (s *Store) DeleteRepo(ctx context.Context, path, repoText string, now time.
 		return d, fmt.Errorf("postgres: delete repo: %w", err)
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
-	if err := lockRepoIdentity(ctx, tx, path); err != nil {
+	if err := lockRepoIdentity(ctx, tx, path, false); err != nil {
 		return d, fmt.Errorf("postgres: delete repo: %w", err)
 	}
 	_, err = tx.Exec(ctx, `

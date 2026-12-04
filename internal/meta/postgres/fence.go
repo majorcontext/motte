@@ -16,14 +16,15 @@ type execer interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
-// fence takes a shared key lock on the repos row first, so DeleteRepo waits for the write, and only then reads the
-// tombstone in a later statement. A repo with no repos row takes no lock: only a row can be deleted.
+// fence takes the shared identity lock of the repo path as the first statement of the transaction, so DeleteRepo and
+// CreateRepo, which take it exclusively, wait for the write and a write that waits finds the row or the tombstone in a
+// later statement. A row that does not exist cannot be locked, so the lock is on the path hash and not on the row.
 func (s *Store) fence(ctx context.Context, tx pgx.Tx, repoText string) error {
 	if s.fenceHook != nil {
 		s.fenceHook()
 	}
 	if path, native := strings.CutPrefix(repoText, "native:"); native {
-		if _, err := tx.Exec(ctx, `SELECT 1 FROM repos WHERE path = $1 FOR KEY SHARE`, path); err != nil {
+		if err := lockRepoIdentity(ctx, tx, path, true); err != nil {
 			return err
 		}
 	}
@@ -40,10 +41,14 @@ func (s *Store) fence(ctx context.Context, tx pgx.Tx, repoText string) error {
 	return nil
 }
 
-// lockRepoIdentity serializes CreateRepo and DeleteRepo of one path, also while the repos row does not exist, which
-// FOR KEY SHARE cannot lock. A hash collision only serializes two paths.
-func lockRepoIdentity(ctx context.Context, tx pgx.Tx, path string) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('motte-repo:' || $1, 0))`, path)
+// lockRepoIdentity serializes the fenced writes, CreateRepo and DeleteRepo of one path, also while the repos row does
+// not exist. A hash collision only serializes two paths.
+func lockRepoIdentity(ctx context.Context, tx pgx.Tx, path string, shared bool) error {
+	fn := "pg_advisory_xact_lock"
+	if shared {
+		fn += "_shared"
+	}
+	_, err := tx.Exec(ctx, `SELECT `+fn+`(hashtextextended('motte-repo:' || $1, 0))`, path)
 	return err
 }
 
