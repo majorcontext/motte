@@ -269,12 +269,6 @@ func WithReadBudget(bytes int64) Option {
 	}
 }
 
-// WithBucketReads sets the most reads of the bucket that the service has at work at the same time. It defaults to
-// DefaultBucketReads.
-func WithBucketReads(n int) Option {
-	return func(s *Service) { s.st = gatedBucket{s.st, semaphore.NewWeighted(int64(max(n, 1)))} }
-}
-
 // WithTracerProvider makes the service record its slow read spans with tp, not with the global tracer provider.
 func WithTracerProvider(tp trace.TracerProvider) Option {
 	return func(s *Service) { s.tracer = tp.Tracer("github.com/majorcontext/motte/internal/store") }
@@ -295,7 +289,6 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
 	s := &Service{st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, rcache: newRangeCache(DefaultRangeCacheBytes), rflight: semaphore.NewWeighted(DefaultReadBudget), readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
-	s.st = gatedBucket{s.st, semaphore.NewWeighted(DefaultBucketReads)}
 	for _, o := range opts {
 		o(s)
 	}

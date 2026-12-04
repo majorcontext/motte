@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"golang.org/x/sync/semaphore"
 	"time"
 
 	"cloud.google.com/go/storage"
@@ -72,10 +73,15 @@ func metaBackendOf(name string) (metaBackend, bool) {
 func openBucket(ctx context.Context, c config) (bucket.Store, error) {
 	b, _ := bucketBackendOf(c.bucketKind)
 	store, alt, err := b.open(ctx, c)
-	if err != nil || alt == nil {
-		return store, err
+	if err != nil {
+		return nil, err
 	}
-	return bucket.Hedge(store, alt, hedgeConfig), nil
+	slots := semaphore.NewWeighted(bucket.DefaultReads)
+	store = bucket.Limit(store, slots)
+	if alt == nil {
+		return store, nil
+	}
+	return bucket.Hedge(store, bucket.Limit(alt, slots), hedgeConfig), nil
 }
 
 func openMeta(ctx context.Context, c config) (meta.Store, func(), error) {

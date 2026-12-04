@@ -435,59 +435,6 @@ func (b countingBucket) GetRange(ctx context.Context, key string, off, n int64) 
 	return b.slowBucket.GetRange(ctx, key, off, n)
 }
 
-type callsBucket struct {
-	slowBucket
-	inFlight, peak *atomic.Int64
-}
-
-func (b callsBucket) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
-	now := b.inFlight.Add(1)
-	for p := b.peak.Load(); now > p && !b.peak.CompareAndSwap(p, now); p = b.peak.Load() {
-	}
-	defer b.inFlight.Add(-1)
-	return b.slowBucket.GetRange(ctx, key, off, n)
-}
-
-// TestTheServiceBoundsItsReadsOfTheBucket: the reads of many requests at once, each with its own fan-out, must not
-// pass the most that the object store takes on one prefix.
-func TestTheServiceBoundsItsReadsOfTheBucket(t *testing.T) {
-	t.Parallel()
-	w := newWorld(t)
-	rng := rand.New(rand.NewPCG(11, 12))
-	objs := make([]gitpack.Object, 200)
-	for i := range objs {
-		data := make([]byte, 20<<10)
-		fillRandom(rng, data)
-		objs[i] = gitpack.Object{Type: gitpack.Blob, Data: data}
-	}
-	names, err := w.svc.PutObjects(t.Context(), repo, objs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	synctest.Test(t, func(t *testing.T) {
-		var inFlight, peak atomic.Int64
-		bk := slowBucket{w.mem, func() { time.Sleep(20 * time.Millisecond) }}
-		svc := store.New(callsBucket{bk, &inFlight, &peak}, w.meta, store.WithGrace(grace), store.WithBucketReads(3))
-		var wg sync.WaitGroup
-		for i := 0; i < len(names); i += 3 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				rd, err := svc.Reader(t.Context(), repo)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				rd.Prefetch(t.Context(), []gitpack.SHA{names[i]})
-			}()
-		}
-		wg.Wait()
-		if got := peak.Load(); got > 3 || got == 0 {
-			t.Errorf("the service had %d reads of the bucket at once, want some and at most 3", got)
-		}
-	})
-}
-
 func TestTheRangeCacheStaysWithinItsBudget(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
