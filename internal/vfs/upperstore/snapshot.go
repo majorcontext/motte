@@ -22,9 +22,9 @@ func parseSnapshotName(name string) (uint64, bool) {
 	return c, err == nil && strings.HasSuffix(name, ".idx") && name == snapshotName(c)
 }
 
-// encodeSnapshot writes the index at sequence c. A node in compacted is stored with the version file that the
-// checkpoint writes for it and a floor of infinity: that file already holds the cuts and the holes at c.
-func (ix *index) encodeSnapshot(c uint64, compacted map[uint64]bool) []byte {
+// encodeSnapshot writes the index at sequence c. A node in crcs is stored with the version file that the
+// checkpoint wrote for it, with its size and crc32c, and a floor of infinity: that file already holds the cuts and the holes at c.
+func (ix *index) encodeSnapshot(c uint64, crcs map[uint64]uint32) []byte {
 	var nodes []*node
 	for _, n := range ix.nodes {
 		if !n.detached {
@@ -34,12 +34,12 @@ func (ix *index) encodeSnapshot(c uint64, compacted map[uint64]bool) []byte {
 	slices.SortFunc(nodes, func(a, b *node) int { return cmp.Compare(a.unode, b.unode) })
 	e := (&enc{}).raw([]byte(snapMagic)).u64(c).u64(ix.next).u32(uint32(len(nodes)))
 	for _, n := range nodes {
-		version, vsize, floor := n.version, n.versionSize, n.floor
-		if compacted[n.unode] {
-			version, vsize, floor = versionName(n.unode, c), n.size, infinity
+		version, vsize, vcrc, floor := n.version, n.versionSize, n.versionCRC, n.floor
+		if crc, ok := crcs[n.unode]; ok {
+			version, vsize, vcrc, floor = versionName(n.unode, c), n.size, crc, infinity
 		}
 		e.u64(n.unode).u64(n.parent).u8(uint8(n.kind)).u32(n.mode).u64(uint64(n.size)).u64(uint64(n.atime)).u64(uint64(n.mtime))
-		e.str(n.origin).str(n.target).bool(n.opaque).str(version).u64(uint64(vsize)).u64(uint64(floor))
+		e.str(n.origin).str(n.target).bool(n.opaque).str(version).u64(uint64(vsize)).u32(vcrc).u64(uint64(floor))
 		xs := slices.Sorted(maps.Keys(n.xattrs))
 		e.u32(uint32(len(xs)))
 		for _, x := range xs {
@@ -75,7 +75,7 @@ func decodeSnapshot(b []byte, baseSize func(string) (int64, error)) (*index, uin
 		n.unode, n.parent, n.kind, n.mode = d.u64(), d.u64(), Kind(d.u8()), d.u32()
 		n.size, n.atime, n.mtime = int64(d.u64()), int64(d.u64()), int64(d.u64())
 		n.origin, n.target, n.opaque, n.version = d.str(), d.str(), d.bool(), d.str()
-		n.versionSize, n.floor = int64(d.u64()), int64(d.u64())
+		n.versionSize, n.versionCRC, n.floor = int64(d.u64()), d.u32(), int64(d.u64())
 		for j, k := d.u32(), uint32(0); k < j && !d.bad; k++ {
 			if n.xattrs == nil {
 				n.xattrs = map[string][]byte{}

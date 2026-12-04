@@ -1,6 +1,9 @@
 package upperstore
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 // pending says whether records wait for a flush.
 type pending struct{ dirty bool }
@@ -163,10 +166,17 @@ func (s *Store) useSegment(g *segment) {
 	s.segMu.Unlock()
 }
 
+const (
+	retryMin = time.Second
+	retryMax = time.Minute
+)
+
 // startCheckpoint starts one background checkpoint when the journal above the recovery snapshot passes a
-// threshold. The caller holds mu. A checkpoint that ends with the journal still over a threshold starts the next one; a failed one stops the trigger; Close returns its error.
+// threshold. The caller holds mu. A checkpoint that ends with the journal still over a threshold starts the
+// next one. After a failure the next append over a threshold retries once the backoff has passed on the
+// injected clock: 1 second, doubled for each failure up to 1 minute.
 func (s *Store) startCheckpoint() {
-	if s.auto || s.closed || (int(s.ix.seq-s.rec.c) < s.ckRecords && s.jbytes < s.ckBytes) {
+	if s.auto || s.closed || (int(s.ix.seq-s.rec.c) < s.ckRecords && s.jbytes < s.ckBytes) || s.clk.Now().Before(s.retryAt) {
 		return
 	}
 	s.auto = true
@@ -176,11 +186,15 @@ func (s *Store) startCheckpoint() {
 		err := s.Checkpoint()
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if err == nil || errors.Is(err, ErrClosed) {
-			s.auto = false
+		s.auto = false
+		switch {
+		case err == nil:
+			s.bgErr, s.bgFails, s.retryAt = nil, 0, time.Time{}
 			s.startCheckpoint()
-			return
+		case !errors.Is(err, ErrClosed):
+			s.bgErr = err
+			s.retryAt = s.clk.Now().Add(min(retryMin<<s.bgFails, retryMax))
+			s.bgFails++
 		}
-		s.bgErr = err
 	}()
 }

@@ -216,7 +216,7 @@ func (s *Store) loadSnapshot() (bool, error) {
 		if err != nil || got != c {
 			continue
 		}
-		if ok, err := s.versionsPresent(ix); err != nil || !ok {
+		if ok, err := s.versionsValid(ix); err != nil || !ok {
 			if err != nil {
 				return false, err
 			}
@@ -242,23 +242,14 @@ func (s *Store) loadSnapshot() (bool, error) {
 	return false, nil
 }
 
-// versionsPresent reports whether each version file that the index names exists with the size that it names.
-// Only an absent file or another size answers false.
-func (s *Store) versionsPresent(ix *index) (bool, error) {
+// versionsValid reports whether each version file that the index names exists with the size and crc32c that
+// the snapshot names. Only an absent file or other content answers false.
+func (s *Store) versionsValid(ix *index) (bool, error) {
 	for _, n := range ix.nodes {
 		if n.version == "" {
 			continue
 		}
-		f, err := s.disk.Open(s.versionPath(n.version))
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		size, err := f.Size()
-		f.Close()
-		if err != nil || size != n.versionSize {
+		if ok, err := s.versionOK(copyupP{File: n.version, Size: n.versionSize, CRC: n.versionCRC}); err != nil || !ok {
 			return false, err
 		}
 	}

@@ -138,3 +138,72 @@ func TestAFailedOpenKeepsTheTemporarySnapshot(t *testing.T) {
 		t.Fatalf("a failed Open deleted the temporary file: %v", got)
 	}
 }
+
+// failedAttempt leaves a durable snapshot at the cutoff C and the version file that it names, as a checkpoint
+// does that fails when it reads the snapshot back.
+func failedAttempt(t *testing.T, d *upperstore.FakeDisk) *upperstore.Store {
+	t.Helper()
+	s := openStore(t, d, "b1", 0, nil)
+	play(t, s, step{op: "create", name: "n"}, w("n", 0, "ABCDEFGH"), step{op: "flush"})
+	d.FailOpen("/u/snapshot/", errBoom)
+	if err := s.Checkpoint(); !errors.Is(err, errBoom) {
+		t.Fatalf("the first attempt: %v, want the read error", err)
+	}
+	d.FailOpen("", nil)
+	return s
+}
+
+func TestARetryAtTheSameCutoffNeverRewritesAFileASnapshotNames(t *testing.T) {
+	t.Parallel()
+	for seed := int64(0); seed < 24; seed++ {
+		d := upperstore.NewFakeDisk()
+		s := failedAttempt(t, d)
+		d.Hook(func(name string) {
+			if name == upperstore.PointBeforeVersionFsync {
+				d.Crash(upperstore.RandomSubset, seed)
+			}
+		})
+		_ = s.Checkpoint()
+		d.Hook(nil)
+		d.Restart()
+		if got := content(t, openStore(t, d, "b2", 0, nil), "n"); got != "ABCDEFGH" {
+			t.Fatalf("seed %d: n reads %q after a power loss in the retry, want ABCDEFGH", seed, got)
+		}
+	}
+}
+
+func TestARetryThatFindsADifferentVersionFileFailsAndLeavesIt(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	s := failedAttempt(t, d)
+	v := "/u/data/00/" + listing(t, d, "/u/data/00")[0]
+	f, err := d.Open(v)
+	ok(t, err)
+	_, err = f.WriteAt([]byte("X"), 0)
+	ok(t, err)
+	if err := s.Checkpoint(); err == nil {
+		t.Fatal("the retry rewrote a file that a snapshot names")
+	}
+	b := make([]byte, 1)
+	_, err = f.ReadAt(b, 0)
+	ok(t, err)
+	if b[0] != 'X' {
+		t.Fatalf("the retry changed the file: %q", b)
+	}
+}
+
+func TestASnapshotThatNamesATornVersionFileIsUnusable(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	s := openStore(t, d, "b1", 0, nil)
+	play(t, s, step{op: "create", name: "n"}, w("n", 0, "ABCDEFGH"))
+	ok(t, s.Checkpoint())
+	ok(t, s.Close())
+	f, err := d.Open("/u/data/00/" + listing(t, d, "/u/data/00")[0])
+	ok(t, err)
+	_, err = f.WriteAt([]byte{0}, 0)
+	ok(t, err)
+	if _, err := upperstore.Open(upperstore.Options{Disk: d, Dir: "/u", Base: testBase, BaseCommit: "c1", Boot: "b2"}); !errors.Is(err, upperstore.ErrCorrupt) {
+		t.Fatalf("Open: %v, want ErrCorrupt", err)
+	}
+}

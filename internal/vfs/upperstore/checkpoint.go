@@ -1,8 +1,10 @@
 package upperstore
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
+	"hash/crc32"
 	"io/fs"
 	"maps"
 	"path/filepath"
@@ -26,6 +28,7 @@ type checkpoint struct {
 	jobs      []job
 	snap      *index
 	compacted map[uint64]bool
+	crcs      map[uint64]uint32
 	data      []byte
 	names     map[string]bool
 }
@@ -45,7 +48,7 @@ func (s *Store) Checkpoint() error {
 	if err := s.disk.Point(PointAfterCapture); err != nil {
 		return err
 	}
-	for _, step := range []func(*checkpoint) error{s.encode, s.writeCompacted, s.writeSnapshot, s.publish, s.cleanup} {
+	for _, step := range []func(*checkpoint) error{s.writeCompacted, s.encode, s.writeSnapshot, s.publish, s.cleanup} {
 		if err := step(cp); err != nil {
 			return err
 		}
@@ -90,8 +93,7 @@ func (s *Store) captureCheckpoint() (*checkpoint, error) {
 
 // encode sorts and encodes the copy of the index outside the index lock.
 func (cp *checkpoint) encodeData() {
-	slices.SortFunc(cp.jobs, func(a, b job) int { return cmp.Compare(a.unode, b.unode) })
-	cp.data = cp.snap.encodeSnapshot(cp.c, cp.compacted)
+	cp.data = cp.snap.encodeSnapshot(cp.c, cp.crcs)
 	cp.names = map[string]bool{}
 	for _, n := range cp.snap.nodes {
 		if n.detached {
@@ -116,6 +118,13 @@ func (s *Store) encode(cp *checkpoint) error {
 // writeCompacted writes the version file <unode>.<c> of each job and makes the files and their directories
 // durable.
 func (s *Store) writeCompacted(cp *checkpoint) error {
+	slices.SortFunc(cp.jobs, func(a, b job) int { return cmp.Compare(a.unode, b.unode) })
+	cp.crcs = map[uint64]uint32{}
+	es, err := s.disk.ReadDir(s.path("snapshot"))
+	if err != nil {
+		return err
+	}
+	named := slices.ContainsFunc(es, func(e Entry) bool { return e.Name == snapshotName(cp.c) })
 	shards := map[string]bool{}
 	for _, j := range cp.jobs {
 		name := versionName(j.unode, cp.c)
@@ -124,9 +133,11 @@ func (s *Store) writeCompacted(cp *checkpoint) error {
 			return err
 		}
 		shards[shard] = true
-		if err := s.writeVersion(s.versionPath(name), j.b); err != nil {
+		crc, err := s.writeVersion(s.versionPath(name), j.b, named)
+		if err != nil {
 			return err
 		}
+		cp.crcs[j.unode] = crc
 	}
 	for _, d := range append(slices.Sorted(maps.Keys(shards)), s.path("data")) {
 		if err := s.disk.Point(PointBeforeDirFsync); err != nil {
@@ -139,26 +150,76 @@ func (s *Store) writeCompacted(cp *checkpoint) error {
 	return nil
 }
 
-// writeVersion writes the logical content of b to a new file and flushes it. A file of the same name is
-// the leftover of an earlier attempt that no snapshot names.
-func (s *Store) writeVersion(path string, b backing) error {
-	if err := s.disk.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+var errVersionDiffers = errors.New("upperstore: a version file that a snapshot names holds other bytes")
+
+// writeVersion makes the version file at path hold the logical content of b, flushed, and returns its crc32c.
+// A file that is already there and holds that content is kept. One that holds other bytes is the leftover of
+// an earlier attempt: it is replaced when no snapshot on disk names it, and otherwise the call fails and
+// leaves it, because a flush that stops inside a rewrite would leave bytes that a snapshot trusts.
+func (s *Store) writeVersion(path string, b backing, named bool) (uint32, error) {
+	f, err := s.disk.Open(path)
+	if err == nil {
+		same, crc, err := s.sameContent(f, b)
+		if err == nil && same {
+			defer f.Close()
+			return crc, s.syncVersion(f)
+		}
+		f.Close()
+		if err != nil {
+			return 0, err
+		}
+		if named {
+			return 0, errVersionDiffers
+		}
+		if err := s.disk.Remove(path); err != nil {
+			return 0, err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return 0, err
 	}
-	f, err := s.disk.Create(path)
+	f, err = s.disk.Create(path)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer f.Close()
+	var crc uint32
 	for off := int64(0); off < b.size; off += compactChunk {
 		buf, err := s.readBacking(b, off, compactChunk)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if _, err := f.WriteAt(buf, off); err != nil {
-			return err
+			return 0, err
 		}
+		crc = crc32.Update(crc, castagnoli, buf)
 	}
+	return crc, s.syncVersion(f)
+}
+
+// sameContent reports whether f holds the content of b, and returns its crc32c.
+func (s *Store) sameContent(f File, b backing) (bool, uint32, error) {
+	if n, err := f.Size(); err != nil || n != b.size {
+		return false, 0, err
+	}
+	var crc uint32
+	have := make([]byte, compactChunk)
+	for off := int64(0); off < b.size; off += compactChunk {
+		want, err := s.readBacking(b, off, compactChunk)
+		if err != nil {
+			return false, 0, err
+		}
+		if err := readFull(f, have[:len(want)], off); err != nil {
+			return false, 0, err
+		}
+		if !bytes.Equal(want, have[:len(want)]) {
+			return false, 0, nil
+		}
+		crc = crc32.Update(crc, castagnoli, want)
+	}
+	return true, crc, nil
+}
+
+func (s *Store) syncVersion(f File) error {
 	if err := s.disk.Point(PointBeforeVersionFsync); err != nil {
 		return err
 	}
@@ -220,7 +281,7 @@ func (s *Store) publish(cp *checkpoint) error {
 		if n == nil {
 			continue
 		}
-		n.version, n.versionSize, n.floor = versionName(j.unode, cp.c), j.b.size, n.cut
+		n.version, n.versionSize, n.versionCRC, n.floor = versionName(j.unode, cp.c), j.b.size, cp.crcs[j.unode], n.cut
 		n.cut = infinity
 		n.ext = n.ext.above(cp.c)
 	}
