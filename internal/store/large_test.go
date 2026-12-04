@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/store"
@@ -61,4 +64,29 @@ func TestALargeBlobStreamsInAndOutAndMaintenanceMergesOnlyItsIndex(t *testing.T)
 		t.Errorf("tree bulk of a tree that names a large blob: %v, %+v, want its size", err, trees)
 	}
 	w.reachable(w.cold())
+}
+
+// TestAStreamOfALargeBlobReadsItsRangesAtTheSameTime: a blob of 17 MiB is 17 ranges of the bucket, and a stream that
+// reads them one after the other pays the latency of the bucket 17 times.
+func TestAStreamOfALargeBlobReadsItsRangesAtTheSameTime(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	body := make([]byte, gitpack.MaxObjectBytes+1<<20)
+	fillRandom(rand.New(rand.NewPCG(7, 8)), body)
+	sha := gitpack.Hash(gitpack.Blob, body)
+	if err := w.svc.PutBlob(t.Context(), repo, sha, int64(len(body)), bytes.NewReader(body)); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		svc := store.New(slowBucket{w.mem, func() { time.Sleep(20 * time.Millisecond) }}, w.meta, store.WithGrace(grace))
+		start := time.Now()
+		_, rc, err := svc.OpenBlob(t.Context(), repo, sha, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(rc)
+		if d := time.Since(start); err != nil || !bytes.Equal(got, body) || d > 150*time.Millisecond {
+			t.Errorf("a stream of 17 ranges of 20 ms took %v (err %v, equal %v), want under 150 ms: the ranges must be read at the same time", d, err, bytes.Equal(got, body))
+		}
+	})
 }
