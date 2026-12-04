@@ -23,6 +23,9 @@ func (s *Store) copyUp(n *node) (copyupP, error) {
 		return copyupP{}, err
 	}
 	defer blob.Close()
+	if blob.Size() > MaxFileSize {
+		return copyupP{}, ErrTooBig
+	}
 	shard, data := s.path("data", name[:2]), s.path("data")
 	if err := s.disk.Mkdir(shard); err != nil && !isExist(err) {
 		return copyupP{}, err

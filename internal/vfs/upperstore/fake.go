@@ -50,6 +50,8 @@ type FakeDisk struct {
 	hits      []string
 	fine      bool
 	open      int
+	syncErr   error
+	syncPath  string
 	openErr   error
 	openMatch string
 	hook      func(string)
@@ -359,6 +361,9 @@ func (d *FakeDisk) ReadDir(path string) ([]Entry, error) {
 func (d *FakeDisk) SyncDir(path string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.syncErr != nil && filepath.Clean(path) == d.syncPath {
+		return d.syncErr
+	}
 	dir, err := d.dirLocked(filepath.Clean(path))
 	if err != nil {
 		return err
@@ -522,4 +527,11 @@ func (d *FakeDisk) FailOpen(match string, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.openErr, d.openMatch = err, match
+}
+
+// FailSyncDir makes SyncDir fail with err for the path, until it is called with a nil err.
+func (d *FakeDisk) FailSyncDir(path string, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.syncErr, d.syncPath = err, filepath.Clean(path)
 }
