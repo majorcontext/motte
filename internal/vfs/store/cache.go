@@ -31,10 +31,16 @@ type Cache struct {
 	PrefetchB   int64
 	// WriteWorkers is the number of files that a batch writes at the same time.
 	WriteWorkers int
+	// Pipeline is the number of batches that a miss reads in the background after its own, in the order of the read-ahead.
+	Pipeline int
 
 	dirs   sync.Map
 	segs   *segStore
 	closed atomic.Bool
+	bgOnce sync.Once
+	bgWG   sync.WaitGroup
+	bg     chan struct{}
+	stop   chan struct{}
 
 	mu       sync.Mutex
 	trees    map[gitpack.SHA]*Tree
@@ -49,7 +55,7 @@ type Cache struct {
 
 func NewCache(st Store, dir string) *Cache {
 	return &Cache{
-		Store: st, Dir: dir, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8,
+		Store: st, Dir: dir, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8, Pipeline: 3,
 		trees:    map[gitpack.SHA]*Tree{},
 		treeWait: map[gitpack.SHA]chan struct{}{},
 		have:     map[gitpack.SHA]struct{}{},
@@ -163,7 +169,15 @@ func (c *Cache) UseSegments() error {
 // Close gives up the segments of the cache. The last cache of the process on a directory seals its segment and closes
 // the files when their last open blob is closed.
 func (c *Cache) Close() error {
-	if c.segs == nil || !c.closed.CompareAndSwap(false, true) {
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	c.initBackground()
+	close(c.stop)
+	c.mu.Lock()
+	c.mu.Unlock()
+	c.bgWG.Wait()
+	if c.segs == nil {
 		return nil
 	}
 	return releaseSegStore(c.segs)
@@ -290,7 +304,7 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 					return true
 				}
 				cands = append(cands, e)
-				return len(cands) < 2*c.PrefetchN
+				return len(cands) < (1+c.Pipeline)*c.PrefetchN
 			})
 		}
 		for i := 0; i < len(cands); {
@@ -304,31 +318,48 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 		c.mu.Lock()
 		if ch, ok := c.inflight[s]; ok {
 			c.mu.Unlock()
-			<-ch
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			continue
 		}
 		batch := []gitpack.SHA{s}
 		chs := map[gitpack.SHA]chan struct{}{s: make(chan struct{})}
 		c.inflight[s] = chs[s]
 		var bytes int64
-		for _, e := range cands {
-			if len(batch) >= c.PrefetchN || bytes >= c.PrefetchB {
-				break
+		ci := 0
+		take := func(batch *[]gitpack.SHA, chs map[gitpack.SHA]chan struct{}, bytes *int64) {
+			for ; ci < len(cands) && len(*batch) < c.PrefetchN && *bytes < c.PrefetchB; ci++ {
+				e := cands[ci]
+				_, have := c.have[e.SHA]
+				_, flying := c.inflight[e.SHA]
+				if have || flying {
+					continue
+				}
+				ch := make(chan struct{})
+				chs[e.SHA] = ch
+				c.inflight[e.SHA] = ch
+				*batch = append(*batch, e.SHA)
+				*bytes += e.Size
 			}
-			if _, ok := c.have[e.SHA]; ok {
-				continue
+		}
+		take(&batch, chs, &bytes)
+		if e.Size <= gitpack.MaxObjectBytes && !c.closed.Load() {
+			for range c.Pipeline {
+				if ci >= len(cands) || !c.acquireBackground() {
+					break
+				}
+				more, mchs, mbytes := []gitpack.SHA(nil), map[gitpack.SHA]chan struct{}{}, int64(0)
+				take(&more, mchs, &mbytes)
+				if len(more) == 0 {
+					<-c.bg
+					break
+				}
+				c.bgWG.Add(1)
+				go c.fetchBackground(ctx, more, mchs, mbytes)
 			}
-			if _, ok := c.inflight[e.SHA]; ok {
-				continue
-			}
-			if _, ok := chs[e.SHA]; ok {
-				continue
-			}
-			ch := make(chan struct{})
-			chs[e.SHA] = ch
-			c.inflight[e.SHA] = ch
-			batch = append(batch, e.SHA)
-			bytes += e.Size
 		}
 		c.mu.Unlock()
 
@@ -340,24 +371,65 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 		} else {
 			n, err = c.fetchTraced(ctx, batch, bytes)
 		}
-		got := map[gitpack.SHA]bool{}
-		for _, h := range batch[:n] {
-			got[h] = true
-		}
-		c.mu.Lock()
-		for k, ch := range chs {
-			if got[k] {
-				c.have[k] = struct{}{}
-			}
-			delete(c.inflight, k)
-			close(ch)
-		}
-		c.mu.Unlock()
+		c.finish(chs, batch, n)
 		if err != nil {
 			return err
 		}
 		fetched = true
 	}
+}
+
+func (c *Cache) finish(chs map[gitpack.SHA]chan struct{}, batch []gitpack.SHA, n int) {
+	got := map[gitpack.SHA]bool{}
+	for _, h := range batch[:n] {
+		got[h] = true
+	}
+	c.mu.Lock()
+	for k, ch := range chs {
+		if got[k] {
+			c.have[k] = struct{}{}
+		}
+		delete(c.inflight, k)
+		close(ch)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Cache) initBackground() {
+	c.bgOnce.Do(func() {
+		c.bg = make(chan struct{}, max(c.Pipeline, 1))
+		c.stop = make(chan struct{})
+	})
+}
+
+func (c *Cache) acquireBackground() bool {
+	c.initBackground()
+	select {
+	case c.bg <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// fetchBackground outlives the request of the miss, so only Close ends it.
+func (c *Cache) fetchBackground(req context.Context, batch []gitpack.SHA, chs map[gitpack.SHA]chan struct{}, bytes int64) {
+	defer c.bgWG.Done()
+	defer func() { <-c.bg }()
+	ctx, cancel := context.WithCancel(context.WithoutCancel(req))
+	defer cancel()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-c.stop:
+			cancel()
+		case <-done:
+		}
+	}()
+	c.BlobMisses.Add(int64(len(batch)))
+	n, _ := c.fetchTraced(ctx, batch, bytes)
+	c.finish(chs, batch, n)
 }
 
 func (c *Cache) size(s gitpack.SHA) int64 {
