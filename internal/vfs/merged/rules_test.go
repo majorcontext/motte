@@ -1,6 +1,8 @@
 package merged_test
 
 import (
+	"github.com/coder/quartz"
+
 	"errors"
 	"fmt"
 	"strings"
@@ -98,7 +100,7 @@ func TestMergeRules(t *testing.T) {
 func TestCopyUpOfALargeBlobStreamsAndChecksIt(t *testing.T) {
 	t.Parallel()
 	body := strings.Repeat("0123456789abcdef", (17<<20)/16)
-	x := &fx{t: t, base: buildBase(t, map[string]string{"big": body, "bad": body, "huge": "x"}, map[string]int64{"bad": int64(len(body)) + 1, "huge": merged.MaxFileSize + 1})}
+	x := &fx{t: t, clk: quartz.NewMock(t), base: buildBase(t, map[string]string{"big": body, "bad": body, "huge": "x"}, map[string]int64{"bad": int64(len(body)) + 1, "huge": merged.MaxFileSize + 1})}
 	x.disk = newDisk()
 	x.open()
 	ctx := t.Context()

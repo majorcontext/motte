@@ -2,7 +2,6 @@ package merged
 
 import (
 	"context"
-	"errors"
 	"syscall"
 
 	"github.com/majorcontext/motte/internal/vfs/upperstore"
@@ -26,13 +25,14 @@ func (f *FS) make(ctx context.Context, d Handle, name string, nn upperstore.NewN
 		if s.fd.exists() {
 			return syscall.EEXIST
 		}
-		if err := f.promote(dir); err != nil {
-			return err
-		}
 		nn.Opaque = nn.Kind == upperstore.KindDir && s.fd.baseHas
-		u, err := f.st.Create(dir.unode.Load(), name, nn)
+		var u uint64
+		err := f.promoted([]*node{dir}, func(tx *upperstore.Tx, ref func(*node) uint64) (err error) {
+			u, err = tx.Create(ref(dir), name, nn)
+			return err
+		})
 		if err != nil {
-			return errno(err)
+			return err
 		}
 		n := &node{kind: fromStore(nn.Kind), parent: dir, name: name}
 		n.unode.Store(u)
@@ -69,10 +69,10 @@ func (f *FS) Mknod(ctx context.Context, d Handle, name string, mode uint32) (Ent
 // Link answers ENOTSUP: the view has no hard links.
 func (f *FS) Link(ctx context.Context, h, d Handle, name string) error { return syscall.ENOTSUP }
 
-// mergedEmpty reports whether a probed directory has no entry in the merged view. It reads the store and the
-// base tree, so a caller runs it before it takes mu; a later entry makes the store refuse the removal.
-func (f *FS) mergedEmpty(ctx context.Context, fd found) (bool, error) {
-	names := map[string]bool{}
+// emptyLocked reports whether a probed directory has no entry in the merged view. It reads the base children
+// that the probe took and the entries that the store holds now.
+func (f *FS) emptyLocked(fd found) (bool, error) {
+	named := map[string]bool{}
 	if fd.upper {
 		es, err := f.st.ReadDir(fd.unode)
 		if err != nil {
@@ -82,18 +82,12 @@ func (f *FS) mergedEmpty(ctx context.Context, fd found) (bool, error) {
 			if !e.Whiteout {
 				return false, nil
 			}
-			names[e.Name] = true
+			named[e.Name] = true
 		}
 	}
-	if fd.hasBase {
-		kids, err := f.v.BaseChildren(ctx, fd.base)
-		if err != nil {
-			return false, errno(err)
-		}
-		for _, k := range kids {
-			if !names[k.Path()[lastSlash(k.Path())+1:]] {
-				return false, nil
-			}
+	for name := range fd.kids {
+		if !named[name] {
+			return false, nil
 		}
 	}
 	return true, nil
@@ -117,7 +111,7 @@ func (f *FS) Rmdir(ctx context.Context, d Handle, name string) error {
 }
 
 // remove deletes an entry through one path. A base entry leaves a whiteout, and an object that a handle holds
-// stays, with a unode, until its last handle goes.
+// stays, with a unode, until its last handle goes. The checks and the change run in one critical section.
 func (f *FS) remove(ctx context.Context, d Handle, name string, wantDir bool) error {
 	dir, err := f.dirNode(d)
 	if err != nil {
@@ -126,34 +120,19 @@ func (f *FS) remove(ctx context.Context, d Handle, name string, wantDir bool) er
 	if err := checkName(name); err != nil {
 		return err
 	}
-	s := &slot{dir: dir, name: name}
-	for range maxAttempts {
-		fd, err := f.probe(ctx, dir, name)
-		if err != nil {
-			return err
-		}
-		if err := checkRemovable(fd, wantDir); err != nil {
+	s := &slot{dir: dir, name: name, kids: wantDir}
+	return f.locked(ctx, []*slot{s}, func() error {
+		if err := checkRemovable(s.fd, wantDir); err != nil {
 			return err
 		}
 		if wantDir {
-			if empty, err := f.mergedEmpty(ctx, fd); err != nil || !empty {
+			if empty, err := f.emptyLocked(s.fd); err != nil || !empty {
 				return cmpErr(err, syscall.ENOTEMPTY)
 			}
 		}
-		err = f.locked(ctx, []*slot{s}, func() error {
-			if !s.fd.exists() || s.fd.kind != fd.kind {
-				return errStale
-			}
-			return f.removeLocked(dir, s)
-		})
-		if !errors.Is(err, errStale) {
-			return err
-		}
-	}
-	return syscall.EAGAIN
+		return f.removeLocked(dir, s)
+	})
 }
-
-var errStale = errors.New("merged: the entry changed")
 
 func cmpErr(err, def error) error {
 	if err != nil {
@@ -180,16 +159,15 @@ func (f *FS) removeLocked(dir *node, s *slot) error {
 		return err
 	}
 	defer f.release(n)
+	nodes := []*node{dir}
 	if n.refs > 1 {
-		if err := f.promote(n); err != nil {
-			return err
-		}
+		nodes = append(nodes, n)
 	}
-	if err := f.promote(dir); err != nil {
+	err = f.promoted(nodes, func(tx *upperstore.Tx, ref func(*node) uint64) error {
+		return tx.Remove(ref(dir), s.name, s.fd.baseHas)
+	})
+	if err != nil {
 		return err
-	}
-	if err := f.st.Remove(dir.unode.Load(), s.name, s.fd.baseHas); err != nil {
-		return errno(err)
 	}
 	return f.move(n, nil, "")
 }

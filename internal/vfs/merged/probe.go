@@ -26,6 +26,8 @@ type found struct {
 	// baseHas says that the base tree shows the name in this directory, hidden or not.
 	baseHas bool
 	target  string
+	// kids names the base children of a directory, when the slot asked for them.
+	kids map[string]bool
 }
 
 func (fd found) exists() bool { return fd.upper || fd.lower }
@@ -53,7 +55,7 @@ func checkName(name string) error {
 }
 
 // probe reads the name in dir. Upper entries and whiteouts come first, then the base tree.
-func (f *FS) probe(ctx context.Context, dir *node, name string) (found, error) {
+func (f *FS) probe(ctx context.Context, dir *node, name string, kids bool) (found, error) {
 	var fd found
 	if u := dir.unode.Load(); u != 0 {
 		e, err := f.st.Lookup(u, name)
@@ -78,7 +80,9 @@ func (f *FS) probe(ctx context.Context, dir *node, name string) (found, error) {
 	}
 	switch {
 	case fd.upper:
-		return fd, f.probeUpper(ctx, &fd)
+		if err := f.probeUpper(ctx, &fd); err != nil {
+			return fd, err
+		}
 	case fd.baseHas && !fd.whiteout:
 		fd.lower, fd.kind, fd.base, fd.hasBase = true, kindOf(kid), kid, true
 		if fd.kind == KindSymlink {
@@ -87,6 +91,16 @@ func (f *FS) probe(ctx context.Context, dir *node, name string) (found, error) {
 				return fd, errno(err)
 			}
 			fd.target = string(t)
+		}
+	}
+	if kids && fd.kind == KindDir && fd.hasBase {
+		cs, err := f.v.BaseChildren(ctx, fd.base)
+		if err != nil {
+			return fd, errno(err)
+		}
+		fd.kids = make(map[string]bool, len(cs))
+		for _, c := range cs {
+			fd.kids[c.Path()[lastSlash(c.Path())+1:]] = true
 		}
 	}
 	return fd, nil
@@ -111,6 +125,7 @@ func (f *FS) probeUpper(ctx context.Context, fd *found) error {
 type slot struct {
 	dir  *node
 	name string
+	kids bool
 	fd   found
 }
 
@@ -132,17 +147,18 @@ func (f *FS) same(s *slot) bool {
 
 const maxAttempts = 64
 
-// locked probes every slot without FS.mu, takes FS.mu, and runs fn when no slot changed in between. fn runs with
-// FS.mu held and so reads no base tree.
+// locked probes every slot without FS.mu, takes FS.mu, and runs fn when no slot changed in between. fn checks
+// what it needs and changes the store in this one critical section, and reads no base tree.
 func (f *FS) locked(ctx context.Context, slots []*slot, fn func() error) error {
 	for range maxAttempts {
 		for _, s := range slots {
-			fd, err := f.probe(ctx, s.dir, s.name)
+			fd, err := f.probe(ctx, s.dir, s.name, s.kids)
 			if err != nil {
 				return err
 			}
 			s.fd = fd
 		}
+		f.at(PointProbed)
 		f.mu.Lock()
 		fresh := true
 		for _, s := range slots {
@@ -178,48 +194,6 @@ func (f *FS) objFor(dir *node, name string, fd found) (*node, error) {
 }
 
 func storeKind(k Kind) upperstore.Kind { return upperstore.Kind(k) }
-
-// promote gives a lower node a unode, with the records of its ancestors first. The caller holds mu.
-func (f *FS) promote(n *node) error {
-	if n.unode.Load() != 0 {
-		return nil
-	}
-	p := n.parent
-	if p == nil {
-		return syscall.ESTALE
-	}
-	if err := f.promote(p); err != nil {
-		return err
-	}
-	nn := upperstore.NewNode{Kind: storeKind(n.kind), Mode: lowerMode(n.base), Origin: n.base.Path()}
-	if n.kind == KindSymlink {
-		t := n.target.Load()
-		if t == nil {
-			return syscall.EIO
-		}
-		nn.Origin, nn.Target = "", *t
-	}
-	u, err := f.st.Create(p.unode.Load(), n.name, nn)
-	if err != nil {
-		return errno(err)
-	}
-	return f.adopt(n, u)
-}
-
-// adopt records the unode of a lower node and moves its registration.
-func (f *FS) adopt(n *node, u uint64) error {
-	if n.refs > 0 {
-		if f.byBase[n.base.Path()] == n {
-			delete(f.byBase, n.base.Path())
-		}
-		if err := f.st.Pin(u); err != nil {
-			return errno(err)
-		}
-		n.pinned, f.byUnode[u] = true, n
-	}
-	n.unode.Store(u)
-	return nil
-}
 
 func lowerMode(b lower.BaseNode) uint32 {
 	switch {

@@ -8,7 +8,7 @@ import (
 )
 
 // Rename moves an entry and replaces the target. A base entry moves without a copy: the moved node keeps its
-// origin, and a whiteout hides the old name.
+// origin, and a whiteout hides the old name. The checks and the change run in one critical section.
 func (f *FS) Rename(ctx context.Context, od Handle, oldName string, nd Handle, newName string) error {
 	from, err := f.dirNode(od)
 	if err != nil {
@@ -24,46 +24,8 @@ func (f *FS) Rename(ctx context.Context, od Handle, oldName string, nd Handle, n
 	if err := checkName(newName); err != nil {
 		return err
 	}
-	src, dst := &slot{dir: from, name: oldName}, &slot{dir: to, name: newName}
-	for range maxAttempts {
-		if err := f.checkRename(ctx, src, dst); err != nil {
-			return err
-		}
-		if from == to && oldName == newName {
-			return nil
-		}
-		err := f.locked(ctx, []*slot{src, dst}, func() error { return f.renameLocked(src, dst) })
-		if err != errStale {
-			return err
-		}
-	}
-	return syscall.EAGAIN
-}
-
-// checkRename probes both names and refuses what the call cannot do, before any record.
-func (f *FS) checkRename(ctx context.Context, src, dst *slot) error {
-	var err error
-	if src.fd, err = f.probe(ctx, src.dir, src.name); err != nil {
-		return err
-	}
-	if dst.fd, err = f.probe(ctx, dst.dir, dst.name); err != nil {
-		return err
-	}
-	switch {
-	case !src.fd.exists():
-		return syscall.ENOENT
-	case !dst.fd.exists():
-		return nil
-	case src.fd.kind == KindDir && dst.fd.kind != KindDir:
-		return syscall.ENOTDIR
-	case src.fd.kind != KindDir && dst.fd.kind == KindDir:
-		return syscall.EISDIR
-	case dst.fd.kind == KindDir:
-		if empty, err := f.mergedEmpty(ctx, dst.fd); err != nil || !empty {
-			return cmpErr(err, syscall.ENOTEMPTY)
-		}
-	}
-	return nil
+	src, dst := &slot{dir: from, name: oldName}, &slot{dir: to, name: newName, kids: true}
+	return f.locked(ctx, []*slot{src, dst}, func() error { return f.renameLocked(src, dst) })
 }
 
 // below reports whether d is n or lies under it.
@@ -76,7 +38,32 @@ func below(d, n *node) bool {
 	return false
 }
 
+func (f *FS) checkReplace(src, dst *slot) error {
+	switch {
+	case !dst.fd.exists():
+		return nil
+	case src.fd.kind == KindDir && dst.fd.kind != KindDir:
+		return syscall.ENOTDIR
+	case src.fd.kind != KindDir && dst.fd.kind == KindDir:
+		return syscall.EISDIR
+	case dst.fd.kind == KindDir:
+		if empty, err := f.emptyLocked(dst.fd); err != nil || !empty {
+			return cmpErr(err, syscall.ENOTEMPTY)
+		}
+	}
+	return nil
+}
+
 func (f *FS) renameLocked(src, dst *slot) error {
+	switch {
+	case !src.fd.exists():
+		return syscall.ENOENT
+	case src.dir == dst.dir && src.name == dst.name:
+		return nil
+	}
+	if err := f.checkReplace(src, dst); err != nil {
+		return err
+	}
 	sn, err := f.objFor(src.dir, src.name, src.fd)
 	if err != nil {
 		return err
@@ -86,6 +73,7 @@ func (f *FS) renameLocked(src, dst *slot) error {
 		return syscall.EINVAL
 	}
 	var dn *node
+	nodes := []*node{src.dir, dst.dir}
 	if dst.fd.exists() {
 		if dn, err = f.objFor(dst.dir, dst.name, dst.fd); err != nil {
 			return err
@@ -95,29 +83,22 @@ func (f *FS) renameLocked(src, dst *slot) error {
 			return nil
 		}
 		if dn.refs > 1 {
-			if err := f.promote(dn); err != nil {
-				return err
-			}
+			nodes = append(nodes, dn)
 		}
 	}
-	if err := f.promote(src.dir); err != nil {
-		return err
-	}
-	if err := f.promote(dst.dir); err != nil {
-		return err
-	}
-	od, nd := src.dir.unode.Load(), dst.dir.unode.Load()
-	if u := sn.unode.Load(); u != 0 {
-		err = f.st.Rename(od, src.name, nd, dst.name, src.fd.baseHas)
-	} else {
-		nn := upperstore.NewNode{Kind: storeKind(sn.kind), Mode: lowerMode(sn.base), Origin: sn.base.Path()}
+	err = f.promoted(nodes, func(tx *upperstore.Tx, ref func(*node) uint64) error {
+		od, nd := ref(src.dir), ref(dst.dir)
+		if sn.unode.Load() != 0 {
+			return tx.Rename(od, src.name, nd, dst.name, src.fd.baseHas)
+		}
+		nn := upperstore.NewNode{Kind: storeKind(sn.kind), Mode: lowerMode(sn.base), Origin: sn.base.Path(), FromBase: true, FileID: lowerID(sn.base.Path())}
 		if sn.kind == KindSymlink {
 			nn.Origin, nn.Target = "", src.fd.target
 		}
-		err = f.st.RenameBase(od, src.name, nn, nd, dst.name)
-	}
+		return tx.RenameBase(od, src.name, nn, nd, dst.name)
+	})
 	if err != nil {
-		return errno(err)
+		return err
 	}
 	return f.settle(sn, dn, dst)
 }
@@ -129,7 +110,7 @@ func (f *FS) settle(sn, dn *node, dst *slot) error {
 		if err != nil {
 			return errno(err)
 		}
-		if err := f.adopt(sn, e.Unode); err != nil {
+		if err := f.adopt(sn, e.Unode, false); err != nil {
 			return err
 		}
 	}
