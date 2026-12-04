@@ -136,7 +136,19 @@ func TestRemoveStrayTempsOfAMissingDirectoryIsANoOp(t *testing.T) {
 
 const writerEnv = "MOTTE_TEST_TMP_WRITER"
 
+const publisherEnv = "MOTTE_TEST_PUBLISHER"
+
 func init() {
+	if spec := os.Getenv(publisherEnv); spec != "" {
+		c := store.NewCache(nil, spec)
+		_ = store.Publish(c, gitpack.Hash(gitpack.Blob, []byte("x")), 8, func(w io.Writer) error {
+			_, _ = w.Write([]byte("half"))
+			fmt.Println("writing")
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			return nil
+		})
+		os.Exit(0)
+	}
 	if dir := os.Getenv(writerEnv); dir != "" {
 		f, err := store.CreateLockedTempForTest(dir)
 		if err != nil {
@@ -174,5 +186,34 @@ func TestRemoveStrayTempsKeepsTheFileOfALiveWriterInAnotherProcess(t *testing.T)
 	store.RemoveStrayTemps(dir)
 	if _, err := os.Stat(name); err == nil {
 		t.Error("the sweep kept the file of a writer that exited")
+	}
+}
+
+// TestACrashMidWriteLeavesNothingUnderTheNameOfABlob: a half file under the name of a blob would be served
+// to every workspace of the node, so the name must appear only when the whole blob is on disk.
+func TestACrashMidWriteLeavesNothingUnderTheNameOfABlob(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	c := store.NewCache(nil, dir)
+	sha := gitpack.Hash(gitpack.Blob, []byte("x"))
+	cmd := testcount.Command(t, os.Args[0])
+	cmd.Env = append(os.Environ(), publisherEnv+"="+dir)
+	out, _ := cmd.StdoutPipe()
+	in, _ := cmd.StdinPipe()
+	defer in.Close()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bufio.NewReader(out).ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	if c.HasBlob(sha) {
+		t.Fatal("a writer that was killed mid-write left a file under the name of the blob")
+	}
+	store.RemoveStrayTemps(dir)
+	if err := store.Publish(c, sha, 1, func(w io.Writer) error { _, err := w.Write([]byte("x")); return err }); err != nil || !c.HasBlob(sha) {
+		t.Errorf("Publish after the crash = %v, HasBlob %v", err, c.HasBlob(sha))
 	}
 }

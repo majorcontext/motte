@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"syscall"
 
 	"go.opentelemetry.io/otel/attribute"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/vfs/tel"
@@ -26,6 +29,10 @@ type Cache struct {
 	BulkEntries int
 	PrefetchN   int
 	PrefetchB   int64
+	// WriteWorkers is the number of files that a batch writes at the same time.
+	WriteWorkers int
+
+	dirs sync.Map
 
 	mu       sync.Mutex
 	trees    map[gitpack.SHA]*Tree
@@ -40,7 +47,7 @@ type Cache struct {
 
 func NewCache(st Store, dir string) *Cache {
 	return &Cache{
-		Store: st, Dir: dir, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20,
+		Store: st, Dir: dir, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8,
 		trees:    map[gitpack.SHA]*Tree{},
 		treeWait: map[gitpack.SHA]chan struct{}{},
 		have:     map[gitpack.SHA]struct{}{},
@@ -270,10 +277,13 @@ func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA) (int, error
 	if err != nil {
 		return 0, err
 	}
+	var g errgroup.Group
+	g.SetLimit(max(c.WriteWorkers, 1))
 	for i, b := range data[:n] {
-		if err := c.writeBlob(batch[i], b); err != nil {
-			return 0, err
-		}
+		g.Go(func() error { return c.writeBlob(batch[i], b) })
+	}
+	if err := g.Wait(); err != nil {
+		return 0, err
 	}
 	return n, nil
 }
@@ -375,23 +385,58 @@ func (c *Cache) writeBlob(s gitpack.SHA, b []byte) error {
 	if got := gitpack.Hash(gitpack.Blob, b); got != s {
 		return fmt.Errorf("store: the blob answered for %s hashes to %s", s, got)
 	}
-	p := c.BlobPath(s)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	return c.publish(s, int64(len(b)), func(w io.Writer) error {
+		_, err := w.Write(b)
+		return err
+	})
+}
+
+func (c *Cache) ensureDir(dir string) error {
+	if _, ok := c.dirs.Load(dir); ok {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp, err := createLockedTemp(filepath.Dir(p))
+	c.dirs.Store(dir, struct{}{})
+	return nil
+}
+
+// publish writes the size bytes that fill produces to the file of the blob s, so that the file has its name only when
+// it is whole: a file that a crash or a failed fill leaves is never under the name of the blob.
+func (c *Cache) publish(s gitpack.SHA, size int64, fill func(io.Writer) error) error {
+	p := c.BlobPath(s)
+	dir := filepath.Dir(p)
+	for try := 0; ; try++ {
+		if err := c.ensureDir(dir); err != nil {
+			return err
+		}
+		err := publishTemp(dir, p, fill)
+		if errors.Is(err, fs.ErrNotExist) && try == 0 {
+			c.dirs.Delete(dir)
+			continue
+		}
+		if err == nil {
+			tier2Written.Add(size)
+		}
+		return err
+	}
+}
+
+func publishTemp(dir, p string, fill func(io.Writer) error) error {
+	tmp, err := createLockedTemp(dir)
 	if err != nil {
 		return err
 	}
 	defer tmp.Close()
-	if _, err := tmp.Write(b); err != nil {
+	if err := fill(tmp); err != nil {
 		_ = os.Remove(tmp.Name())
 		return err
 	}
 	if err := os.Rename(tmp.Name(), p); err != nil {
+		_ = os.Remove(tmp.Name())
 		return err
 	}
-	tier2Written.Add(int64(len(b)))
 	return nil
 }
 

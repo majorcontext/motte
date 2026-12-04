@@ -40,6 +40,6 @@ count internal/vfs/ctl schemas 24
 count internal/vfs/ctl processes 1
 count internal/vfs/store servers 2
 count internal/vfs/store schemas 2
-count internal/vfs/store processes 2
+count internal/vfs/store processes 3
 count internal/vfs/importer processes 16
 count internal/repocheck processes 2
