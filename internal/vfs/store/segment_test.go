@@ -282,3 +282,101 @@ func TestCachesOfOneProcessShareTheirSegmentsAndAnIdleSegmentIsSealed(t *testing
 		_ = c.Close()
 	}
 }
+
+// TestEvictingTheOldestSegmentLeavesAnOpenBlobReadableAndDropsTheRest: the node cache has a size budget, and a workspace
+// that is mounted must keep serving the file that it has open while the segment of that file is removed.
+func TestEvictingTheOldestSegmentLeavesAnOpenBlobReadableAndDropsTheRest(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, bs := openSegs(t, dir), segBlobs(3)
+	for _, b := range bs {
+		if _, err := s.Put([]store.SegBlob{b}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Seal(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, ok := s.Open(bs[0].SHA())
+	if !ok {
+		t.Fatal("the oldest blob is missing")
+	}
+	for _, b := range bs[1:] {
+		if g, ok := s.Open(b.SHA()); ok {
+			g.Close()
+		}
+	}
+	if !s.EvictOldest() {
+		t.Fatal("nothing was evicted")
+	}
+	if s.Has(bs[0].SHA()) || !s.Has(bs[1].SHA()) || !s.Has(bs[2].SHA()) {
+		t.Errorf("after the eviction the blobs are held = %v %v %v, want false true true", s.Has(bs[0].SHA()), s.Has(bs[1].SHA()), s.Has(bs[2].SHA()))
+	}
+	if segs, _ := filepath.Glob(filepath.Join(dir, "*.seg")); len(segs) != 2 {
+		t.Errorf("%d segment files after an eviction of one of 3", len(segs))
+	}
+	buf := make([]byte, h.N)
+	if _, err := h.F.ReadAt(buf, h.Off); err != nil || string(buf) != "blob 0 with some body" {
+		t.Errorf("the open blob of an evicted segment reads %q %v", buf, err)
+	}
+	h.Close()
+	if _, err := h.F.ReadAt(buf, h.Off); err == nil {
+		t.Error("the file of an evicted segment stays open after its last blob closed")
+	}
+}
+
+// TestEvictingFilesRemovesTheOldestFirst: a node cache over its budget removes what it fetched longest ago.
+func TestEvictingFilesRemovesTheOldestFirst(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	now := time.Now()
+	for i, name := range []string{"newest", "oldest", "middle"} {
+		p := filepath.Join(dir, "ab", name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, make([]byte, 10), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		at := now.Add(time.Duration([]int{0, -2, -1}[i]) * time.Hour)
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	total := int64(30)
+	store.EvictFilesWhile(dir, func() bool {
+		defer func() { total -= 10 }()
+		return total > 15
+	})
+	left, _ := filepath.Glob(filepath.Join(dir, "ab", "*"))
+	if len(left) != 1 || filepath.Base(left[0]) != "newest" {
+		t.Errorf("after the eviction %v are left, want only the newest", left)
+	}
+}
+
+// TestACacheFetchesABlobAgainAfterItsSegmentWasEvicted: an evicted blob is a miss, not a failure.
+func TestACacheFetchesABlobAgainAfterItsSegmentWasEvicted(t *testing.T) {
+	t.Parallel()
+	b := store.NewSegBlob([]byte("evicted body"))
+	st := &countBlobs{blobs: map[gitpack.SHA][]byte{b.SHA(): []byte("evicted body")}}
+	c := store.NewCache(st, t.TempDir())
+	if err := c.UseSegments(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	e := store.Entry{SHA: b.SHA(), Size: int64(len("evicted body"))}
+	for range 2 {
+		f, err := c.Open(t.Context(), e, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		if err := store.SealCache(c); err != nil {
+			t.Fatal(err)
+		}
+		store.EvictOldestSegment(c)
+	}
+	if st.calls.Load() != 2 {
+		t.Errorf("%d store calls for a blob that was evicted once, want 2", st.calls.Load())
+	}
+}

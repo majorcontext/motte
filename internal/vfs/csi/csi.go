@@ -60,6 +60,9 @@ type NodePlugin struct {
 	StatsEvery time.Duration
 
 	mnt mounter
+	// CacheBytes is the size of the node cache above which the plugin evicts the least recently used blobs. Zero evicts
+	// nothing.
+	CacheBytes int64
 	// SweepCache replaces the walk of the node cache that Serve starts in the background.
 	SweepCache func(dir string)
 	// mu guards vols and ctlOwners. It is never held across a mount, a scan of mountinfo or a delete.
@@ -188,8 +191,12 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 	if sweep == nil {
 		sweep = p.sweepCache
 	}
-	go sweep(filepath.Join(p.StateDir, "cache"))
-	go store.SealIdleEvery(ctx, time.Second, 2*time.Second)
+	swept := make(chan struct{})
+	go func() {
+		defer close(swept)
+		sweep(filepath.Join(p.StateDir, "cache"))
+	}()
+	go store.Maintain(ctx, store.MaintainOptions{Every: time.Second, Idle: 2 * time.Second, MaxBytes: p.CacheBytes, EvictAfter: swept})
 	return s.Serve(l)
 }
 

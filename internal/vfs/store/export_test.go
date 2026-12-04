@@ -29,3 +29,11 @@ func (s *SegStore) Abandon() {
 func NewSegBlob(data []byte) SegBlob { return segBlob{gitpack.Hash(gitpack.Blob, data), data} }
 
 func (b SegBlob) SHA() gitpack.SHA { return b.sha }
+
+func EvictFilesWhile(dir string, over func() bool) { evictFilesWhile(dir, over) }
+
+func SealCache(c *Cache) error { return c.segs.Seal() }
+
+func EvictOldestSegment(c *Cache) bool { return c.segs.evictOldest() }
+
+func (s *SegStore) EvictOldest() bool { return s.evictOldest() }

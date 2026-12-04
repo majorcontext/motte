@@ -20,10 +20,11 @@ type Health struct {
 	Node   string
 	// Mounts returns the number of mounts the process serves.
 	Mounts func() int
-	// Tier2 returns the bytes in the node blob cache.
-	Tier2 func() int64
-	Every time.Duration
-	Clock clock.Clock
+	// Tier2 returns the bytes in the node blob cache, and Tier2Evictions the segments and files that it removed.
+	Tier2          func() int64
+	Tier2Evictions func() int64
+	Every          time.Duration
+	Clock          clock.Clock
 
 	prevPauses []uint64
 }
@@ -46,7 +47,7 @@ func (h *Health) emit(ctx context.Context) {
 	}
 	metrics.Read(samples)
 	args := []any{slog.String("node", h.Node), slog.Int("mounts", h.Mounts()), slog.Int("open_fds", openFDs()),
-		slog.Int64("tier2_bytes", h.Tier2()), slog.Int64("tier2_evictions", 0)}
+		slog.Int64("tier2_bytes", h.Tier2()), slog.Int64("tier2_evictions", h.evictions())}
 	if v := samples[0].Value; v.Kind() == metrics.KindUint64 {
 		args = append(args, slog.Uint64("goroutines", v.Uint64()))
 	}
@@ -57,6 +58,13 @@ func (h *Health) emit(ctx context.Context) {
 		args = append(args, slog.Float64("gc_pause_p99_us", h.pauseP99(v.Float64Histogram())*1e6))
 	}
 	h.logger().InfoContext(ctx, "vfs.health", args...)
+}
+
+func (h *Health) evictions() int64 {
+	if h.Tier2Evictions == nil {
+		return 0
+	}
+	return h.Tier2Evictions()
 }
 
 func (h *Health) logger() *slog.Logger {

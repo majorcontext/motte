@@ -66,6 +66,7 @@ spec:
             - --driver={{ .Values.driverName }}
             - --node-id=$(NODE_NAME)
             - --state={{ .Values.stateDir }}
+            - --cache-bytes={{ int64 .Values.cacheBytes }}
             - --api={{ $api }}
             - --allowed-namespaces={{ join "," .Values.allowedNamespaces }}
             - --grant-key-file=/etc/motte-vfsd/grant-key

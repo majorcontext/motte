@@ -159,6 +159,7 @@ func runCSI(ctx context.Context, args []string) error {
 	driver := fl.String("driver", "vfs.motte.dev", "CSI driver name")
 	node := fl.String("node-id", "node", "node name")
 	state := fl.String("state", "/var/lib/motte-vfsd", "directory of the blob cache and the overlays")
+	cacheBytes := fl.Int64("cache-bytes", 0, "size of the node blob cache above which the plugin evicts the least recently used blobs; 0 evicts nothing")
 	api := fl.String("api", "", "store base URL")
 	keyFile := fl.String("grant-key-file", "", `file with the JSON {"kid","key"} of the key that signs node grants; key is a PKCS#8 PEM block of an ML-DSA-65 private key (from motte keygen)`)
 	namespaces := fl.String("allowed-namespaces", "", "comma-separated namespaces whose pods may publish a volume; the plugin refuses every other pod")
@@ -186,9 +187,9 @@ func runCSI(ctx context.Context, args []string) error {
 	p := &csi.NodePlugin{
 		DriverName: *driver, NodeID: *node, StateDir: *state, APIURL: *api,
 		Grant: minter.Mint, AllowedNamespaces: allowed,
-		UID: uint32(*uid), GID: uint32(*gid), HTTP: &http.Client{Timeout: 2 * time.Minute}, Logger: logger,
+		UID: uint32(*uid), GID: uint32(*gid), HTTP: &http.Client{Timeout: 2 * time.Minute}, Logger: logger, CacheBytes: *cacheBytes,
 	}
-	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes}).Run(ctx)
+	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions}).Run(ctx)
 	logger.Info("serving", "driver", *driver, "endpoint", *endpoint)
 	return p.Serve(ctx, *endpoint)
 }
@@ -239,7 +240,7 @@ func runMount(ctx context.Context, args []string) error {
 		return err
 	}
 	tl := sf.telemetry("mount")
-	h := &tel.Health{Logger: logger, Node: sf.node, Mounts: func() int { return 1 }, Tier2: store.Tier2Bytes}
+	h := &tel.Health{Logger: logger, Node: sf.node, Mounts: func() int { return 1 }, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions}
 	go h.Run(ctx)
 	v, err := lower.New(ctx, lower.Config{Telemetry: tl, Store: st, CacheDir: *cacheDir, UpperDir: *upper, Base: sha, UID: uint32(*uid), GID: uint32(*gid), NoOpen: *noOpen})
 	if err != nil {

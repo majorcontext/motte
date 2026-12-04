@@ -8,6 +8,8 @@ import (
 	"errors"
 	"hash/crc32"
 	"io"
+	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -54,10 +56,14 @@ type segment struct {
 	// closing is set by Close: the last handle that goes releases the segment.
 	closing atomic.Bool
 	once    sync.Once
-	mm      []byte
-	idx     []byte
-	size    int64
-	recs    map[gitpack.SHA]segRec
+	used    atomic.Int64
+	// countedSeg and countedIdx tell whether the tier-2 figure holds the file: this process wrote it, or the scan of the
+	// start found it.
+	countedSeg, countedIdx bool
+	mm                     []byte
+	idx                    []byte
+	size                   int64
+	recs                   map[gitpack.SHA]segRec
 }
 
 func (g *segment) release() {
@@ -185,17 +191,132 @@ func SealIdle(now time.Time, idle time.Duration) {
 	}
 }
 
-func SealIdleEvery(ctx context.Context, every, idle time.Duration) {
-	t := time.NewTicker(every)
+// MaintainOptions: a MaxBytes of 0 evicts nothing.
+type MaintainOptions struct {
+	Every, Idle time.Duration
+	MaxBytes    int64
+	// EvictAfter, when set, holds the eviction back until it is closed: the size of the cache is known only after the
+	// scan of the start.
+	EvictAfter <-chan struct{}
+}
+
+func Maintain(ctx context.Context, o MaintainOptions) {
+	t := time.NewTicker(o.Every)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
-			SealIdle(now, idle)
+			SealIdle(now, o.Idle)
+			if o.MaxBytes > 0 && evictReady(o.EvictAfter) {
+				EvictTo(o.MaxBytes)
+			}
 		}
 	}
+}
+
+func evictReady(after <-chan struct{}) bool {
+	if after == nil {
+		return true
+	}
+	select {
+	case <-after:
+		return true
+	default:
+		return false
+	}
+}
+
+var tier2Evictions atomic.Int64
+
+// Tier2Evictions is the number of segments and files that this process evicted from the node cache.
+func Tier2Evictions() int64 { return tier2Evictions.Load() }
+
+// EvictTo removes the least recently used sealed segments of the process until Tier2Bytes is at most max, and then the
+// oldest files of blobs. A segment or a file that an open blob uses stays readable until the blob is closed, because
+// the open file keeps it.
+func EvictTo(max int64) {
+	for Tier2Bytes() > max {
+		segRegistry.mu.Lock()
+		var oldest *segStore
+		var at int64
+		for _, e := range segRegistry.m {
+			if u, ok := e.s.oldestUse(); ok && (oldest == nil || u < at) {
+				oldest, at = e.s, u
+			}
+		}
+		segRegistry.mu.Unlock()
+		if oldest == nil {
+			break
+		}
+		if !oldest.evictOldest() {
+			break
+		}
+	}
+	if Tier2Bytes() > max {
+		segRegistry.mu.Lock()
+		var dirs []string
+		for d := range segRegistry.m {
+			dirs = append(dirs, filepath.Dir(d))
+		}
+		segRegistry.mu.Unlock()
+		for _, d := range dirs {
+			evictFiles(d, max)
+		}
+	}
+}
+
+func (s *segStore) oldestUse() (int64, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var at int64
+	for i, g := range s.sealed {
+		if u := g.used.Load(); i == 0 || u < at {
+			at = u
+		}
+	}
+	return at, len(s.sealed) > 0
+}
+
+// evictOldest removes the sealed segment that was used least recently. It reports false when there is none, and when
+// it cannot remove the file of the segment, which then stays a candidate. The file of the segment goes first, so a peer
+// that finds the index of a removed segment finds no segment to recover.
+func (s *segStore) evictOldest() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	at := -1
+	for i, g := range s.sealed {
+		if at < 0 || g.used.Load() < s.sealed[at].used.Load() {
+			at = i
+		}
+	}
+	if at < 0 {
+		return false
+	}
+	g := s.sealed[at]
+	if err := os.Remove(s.path(g.name, segExt)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false
+	} else if err == nil && g.countedSeg {
+		tier2Written.Add(-g.size)
+	}
+	if err := os.Remove(s.path(g.name, idxExt)); err == nil && g.countedIdx {
+		tier2Written.Add(-int64(len(g.mm)))
+	}
+	s.sealed = slices.Delete(s.sealed, at, at+1)
+	g.closing.Store(true)
+	s.verified.Range(func(k, _ any) bool {
+		if k.(segKey).seg == g {
+			s.verified.Delete(k)
+		}
+		return true
+	})
+	maps.DeleteFunc(s.dropped, func(k segKey, _ bool) bool { return k.seg == g })
+	tier2Evictions.Add(1)
+	if g.refs.Load() == 0 {
+		g.release()
+	}
+	return true
 }
 
 func (s *segStore) sealIdle(now time.Time, idle time.Duration) {
@@ -293,7 +414,8 @@ func (s *segStore) mapIndex(name string, f *os.File) (*segment, error) {
 		_ = syscall.Munmap(mm)
 		return nil, errors.New("store: the segment index does not match its checksum")
 	}
-	g := &segment{name: name, f: f, mm: mm, idx: body[idxHead:], size: si.Size()}
+	g := &segment{name: name, f: f, mm: mm, idx: body[idxHead:], size: si.Size(), countedSeg: si.ModTime().Before(processStart), countedIdx: xi.ModTime().Before(processStart)}
+	g.used.Store(time.Now().UnixNano())
 	for i := range n {
 		b := g.idx[i*idxRec+len(gitpack.SHA{}):]
 		off, ln := int64(binary.BigEndian.Uint32(b)), int64(binary.BigEndian.Uint32(b[4:]))
@@ -366,8 +488,10 @@ func (s *segStore) recover(name string) (*segment, error) {
 	g, err := s.mapIndex(name, f)
 	if err != nil {
 		_ = f.Close()
+		return g, err
 	}
-	return g, err
+	g.countedIdx = true
+	return g, nil
 }
 
 func (s *segStore) writeIndex(name string, recs map[gitpack.SHA]segRec) error {
@@ -493,7 +617,8 @@ func (s *segStore) sealLocked() error {
 	if err != nil {
 		return err
 	}
-	a.mm, a.idx, a.recs = g.mm, g.idx, nil
+	a.mm, a.idx, a.recs, a.countedSeg, a.countedIdx = g.mm, g.idx, nil, true, true
+	a.used.Store(time.Now().UnixNano())
 	s.sealed = append(s.sealed, a)
 	s.active = nil
 	_ = syscall.Flock(int(a.f.Fd()), syscall.LOCK_UN)
@@ -536,6 +661,7 @@ func (s *segStore) Open(sha gitpack.SHA) (SegHandle, bool) {
 	h, ok := s.findLocked(sha)
 	if ok {
 		h.seg.refs.Add(1)
+		h.seg.used.Store(time.Now().UnixNano())
 	}
 	s.mu.RUnlock()
 	if !ok {
@@ -555,11 +681,16 @@ func (s *segStore) Open(sha gitpack.SHA) (SegHandle, bool) {
 	if bad {
 		h.Close()
 		s.mu.Lock()
-		s.dropped[k] = true
+		if !h.seg.closing.Load() {
+			s.dropped[k] = true
+		}
 		s.mu.Unlock()
 		return SegHandle{}, false
 	}
 	s.verified.Store(k, struct{}{})
+	if h.seg.closing.Load() {
+		s.verified.Delete(k)
+	}
 	return h, true
 }
 

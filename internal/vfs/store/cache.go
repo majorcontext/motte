@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sync/errgroup"
@@ -532,7 +533,7 @@ func CopyBlob(ctx context.Context, st Store, s gitpack.SHA, size int64, w io.Wri
 // File returns the file of the blob s in the node cache, fetching it first when the cache lacks it, by a stream when
 // the store has one. A caller that needs the bytes of a blob by name, and has no tree entry, uses it.
 func (c *Cache) File(ctx context.Context, s gitpack.SHA) (*os.File, error) {
-	for range 2 {
+	for range 4 {
 		if f, err := os.Open(c.BlobPath(s)); err == nil {
 			return f, nil
 		}
@@ -541,7 +542,10 @@ func (c *Cache) File(ctx context.Context, s gitpack.SHA) (*os.File, error) {
 				if err := c.publishSegment(s, h); err != nil {
 					return nil, err
 				}
-				return os.Open(c.BlobPath(s))
+				if f, err := os.Open(c.BlobPath(s)); err == nil {
+					return f, nil
+				}
+				continue
 			}
 		}
 		var err error
@@ -727,12 +731,15 @@ func RemoveStrayTemps(dir string) {
 	})
 }
 
-// SeedCacheSize adds the size of the blobs that an earlier process left in dir to Tier2Bytes.
+var processStart = time.Now()
+
+// SeedCacheSize adds the size of the files that an earlier process left in dir to Tier2Bytes. A file that this process
+// wrote is already in the figure.
 func SeedCacheSize(dir string) {
 	var n int64
 	_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
 		if err == nil && !d.IsDir() && !strings.HasPrefix(d.Name(), tmpPrefix) {
-			if fi, err := d.Info(); err == nil {
+			if fi, err := d.Info(); err == nil && fi.ModTime().Before(processStart) {
 				n += fi.Size()
 			}
 		}

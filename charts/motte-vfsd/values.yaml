@@ -36,6 +36,11 @@ grantKeySecret:
 kubeletDir: /var/lib/kubelet
 stateDir: /var/lib/motte-vfsd
 
+# cacheBytes is the size of the node blob cache in stateDir above which the plugin evicts the least recently used
+# segments and files, in bytes. The limit is best effort: it counts what this plugin process wrote and found at its start.
+# 0 keeps every blob.
+cacheBytes: 0
+
 # runtimeClassName runs the plugin pod under a runtime that allows host mount propagation. A node whose default
 # runtime is a sandboxed one needs a RuntimeClass for a plain runtime here.
 runtimeClassName: ""
