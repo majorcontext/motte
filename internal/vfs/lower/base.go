@@ -39,42 +39,45 @@ func (v *VFS) BaseResolve(ctx context.Context, p string) (BaseNode, error) {
 
 // BaseChild finds the entry name of a base directory. A missing name answers fs.ErrNotExist.
 func (v *VFS) BaseChild(ctx context.Context, dir BaseNode, name string) (BaseNode, error) {
-	if dir.tree == nil {
+	t, err := v.treeOf(ctx, dir)
+	if err != nil {
+		return BaseNode{}, err
+	}
+	if t == nil {
 		return BaseNode{}, fs.ErrNotExist
 	}
-	e, ok := dir.tree.Lookup(name)
+	e, ok := t.Lookup(name)
 	if !ok {
 		return BaseNode{}, fs.ErrNotExist
 	}
-	return v.baseNode(ctx, join(dir.path, name), e)
+	n := BaseNode{path: join(dir.path, name), e: e}
+	if n.tree, err = v.treeOf(ctx, n); err != nil {
+		return BaseNode{}, err
+	}
+	return n, nil
 }
 
-// BaseChildren lists the entries of a base directory in tree order.
+// BaseChildren lists the entries of a base directory in tree order. A listed directory loads its own tree only
+// when it is looked up or listed.
 func (v *VFS) BaseChildren(ctx context.Context, dir BaseNode) ([]BaseNode, error) {
-	if dir.tree == nil {
-		return nil, nil
+	t, err := v.treeOf(ctx, dir)
+	if err != nil || t == nil {
+		return nil, err
 	}
-	out := make([]BaseNode, 0, len(dir.tree.Entries))
-	for _, e := range dir.tree.Entries {
-		n, err := v.baseNode(ctx, join(dir.path, e.Name), e)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, n)
+	out := make([]BaseNode, 0, len(t.Entries))
+	for _, e := range t.Entries {
+		out = append(out, BaseNode{path: join(dir.path, e.Name), e: e})
 	}
 	return out, nil
 }
 
-func (v *VFS) baseNode(ctx context.Context, p string, e store.Entry) (BaseNode, error) {
-	n := BaseNode{path: p, e: e}
-	if e.IsDir() {
-		t, err := v.c.Tree(ctx, e.SHA)
-		if err != nil {
-			return BaseNode{}, err
-		}
-		n.tree = t
+// treeOf is the tree of a directory node, loaded when the node does not hold it, and nil for a node that is no
+// directory.
+func (v *VFS) treeOf(ctx context.Context, n BaseNode) (*store.Tree, error) {
+	if n.tree != nil || !n.e.IsDir() {
+		return n.tree, nil
 	}
-	return n, nil
+	return v.c.Tree(ctx, n.e.SHA)
 }
 
 // BaseFile is the open blob of a base file.

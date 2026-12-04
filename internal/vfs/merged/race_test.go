@@ -190,3 +190,18 @@ func TestRemovedDirectoryNeverShowsTheBaseAgain(t *testing.T) {
 		t.Fatalf("create in the removed directory answered %v, want ENOENT", err)
 	}
 }
+
+// A lookup that probed the base child of d while another call unlinked it and removed d must not hand out a
+// handle to the base child of the removed directory.
+func TestLookupRacingTheRemovalOfItsParentAnswersENOENT(t *testing.T) {
+	t.Parallel()
+	x := newFx(t, map[string]string{"d/x": "X"})
+	d := x.walk("d").Handle
+	x.interleave(func() {
+		ok(t, x.fs.Unlink(t.Context(), d, "x"))
+		ok(t, x.fs.Rmdir(t.Context(), merged.RootHandle, "d"))
+	})
+	if e, err := x.fs.Lookup(t.Context(), d, "x"); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("lookup racing the removal of d answered %+v, %v, want ENOENT", e, err)
+	}
+}
