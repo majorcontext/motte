@@ -50,6 +50,7 @@ func TestFencedWritesRacingDeleteRepo(t *testing.T) {
 	s := &postgres.Store{Pool: pgtest.Pool(t, "")}
 	t.Run("a fenced write that began before DeleteRepo fails when it commits after it", func(t *testing.T) { writeBeganBeforeDelete(t, s) })
 	now := time.Unix(1_700_000_000, 0)
+	t.Run("a flush that read no workspace writes nothing after a claim, delete and cleanup", func(t *testing.T) { flushResumesAfterCleanup(t, s) })
 	for _, c := range racedWrites(now) {
 		t.Run(c.name, func(t *testing.T) { writeRacesDelete(t, s, c, now) })
 	}
@@ -166,5 +167,40 @@ func writeRacesDelete(t *testing.T, s *postgres.Store, c racedWrite, now time.Ti
 	}
 	if _, err := s.Repo(ctx, path); !errors.Is(err, meta.ErrRepoDeleted) {
 		t.Errorf("Repo after DeleteRepo = %v, want ErrRepoDeleted", err)
+	}
+}
+
+func flushResumesAfterCleanup(t *testing.T, s *postgres.Store) {
+	const path = "flush_repo"
+	rt := "native:" + path
+	ctx := newRaceRepo(t, s, path)
+	reached, gate := make(chan struct{}), make(chan struct{})
+	s.SetFlushHook(func() {
+		s.SetFlushHook(nil)
+		close(reached)
+		<-gate
+	})
+	flushed := make(chan error, 1)
+	go func() { flushed <- s.Flush(ctx, "ws-flush", 1, 1, "", "abcdef0123456789", sha1) }()
+	<-reached
+	if _, err := s.Claim(ctx, "ws-flush", 1, "o1", rt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteRepo(ctx, path, rt, time.Unix(1_700_000_000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PurgeRepo(ctx, rt, 100, ""); err != nil {
+		t.Fatal(err)
+	}
+	close(gate)
+	if err := <-flushed; err == nil {
+		t.Error("flush after the cleanup succeeded")
+	}
+	var op, snapshot string
+	if err := s.Pool.QueryRow(ctx, `SELECT op, snapshot FROM workspaces WHERE id = 'ws-flush'`).Scan(&op, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if op != "" || snapshot != "" {
+		t.Errorf("scrubbed workspace holds op %q and snapshot %q, want none", op, snapshot)
 	}
 }

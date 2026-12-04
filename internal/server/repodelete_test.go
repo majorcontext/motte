@@ -68,6 +68,7 @@ type delSwitches struct {
 	swapGate     atomic.Pointer[gate]
 	headsGate    atomic.Pointer[gate]
 	landGate     atomic.Pointer[gate]
+	claimGate    atomic.Pointer[gate]
 	leaderEnd    atomic.Pointer[chan struct{}]
 }
 
@@ -95,6 +96,13 @@ func (m delMeta) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo 
 		return meta.OpHeads{}, err
 	}
 	return m.Store.SwapOpHeads(ctx, ws, epoch, repo, expect, heads)
+}
+
+func (m delMeta) Claim(ctx context.Context, id string, epoch uint64, owner, repo string) (meta.Workspace, error) {
+	if err := holdAt(ctx, &m.sw.claimGate); err != nil {
+		return meta.Workspace{}, err
+	}
+	return m.Store.Claim(ctx, id, epoch, owner, repo)
 }
 
 func (m delMeta) LandRef(ctx context.Context, mv meta.LandMove, owner string, now time.Time) (meta.Ref, error) {
@@ -614,6 +622,25 @@ func (s *delShared) heldNodeWrites(t *testing.T) {
 	r.finish()
 }
 
+func (s *delShared) overtakenClaim(t *testing.T) {
+	r := s.rig(t, "claim")
+	r.text = r.repo(true)
+	ctx := t.Context()
+	g := holdOn(t, &s.sw.claimGate)
+	claimed := make(chan error, 1)
+	go func() {
+		_, err := r.op.Claim(ctx, "ws-overtaken", api.ClaimRequest{Epoch: 1, Owner: "o1", Repo: r.text})
+		claimed <- err
+	}()
+	<-g.entered
+	r.deleteRoute(false)
+	close(g.release)
+	refuses(t, <-claimed, client.ErrRepoForbidden, 403)
+	r.pass(sweepEvery)
+	r.assertGone()
+	r.finish()
+}
+
 func (s *delShared) overtakenCreate(t *testing.T) {
 	r := s.rig(t, "again")
 	ctx := t.Context()
@@ -717,6 +744,7 @@ func TestRepoDelete(t *testing.T) {
 	t.Run("continues after a failed purge", s.failedPurge)
 	t.Run("purges one page of rows for each pass", s.pagedPurge)
 	t.Run("answers 401 to node writes held across the tombstone", s.heldNodeWrites)
+	t.Run("answers 403 to a claim that a delete overtook", s.overtakenClaim)
 	t.Run("answers 410 to a create that a delete overtook", s.overtakenCreate)
 	t.Run("fails a push held across the tombstone", s.heldPush)
 	t.Run("fails a land held at the objects", s.heldLand("land", &s.sw.gate))

@@ -134,6 +134,9 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request, _ call) error {
 		}
 	}
 	ws, err := s.index.Claim(r.Context(), id, req.Epoch, req.Owner, req.Repo)
+	if errors.Is(err, meta.ErrRepoDeleted) {
+		return errForbidden
+	}
 	if err != nil {
 		return err
 	}

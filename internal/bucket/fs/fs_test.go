@@ -2,6 +2,7 @@ package fs
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 
@@ -33,5 +34,22 @@ func TestFileLayoutIsAHeaderBlockThenTheData(t *testing.T) {
 	p, _ := b.(dirBucket).path("a/b")
 	if raw, _ := os.ReadFile(p); len(raw) != headerSize+5 || string(raw[headerSize:]) != "hello" {
 		t.Errorf("file layout: %d bytes", len(raw))
+	}
+}
+
+func TestListStopsWhenTheContextEnds(t *testing.T) {
+	t.Parallel()
+	r, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := r.Bucket("test-bucket")
+	if _, err := b.Create(context.Background(), "a/b", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := b.List(ctx, "a/", "", 10); !errors.Is(err, context.Canceled) {
+		t.Errorf("list with a canceled context = %v, want context.Canceled", err)
 	}
 }

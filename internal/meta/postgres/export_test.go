@@ -11,3 +11,5 @@ func (s *Store) FenceTx(ctx context.Context, tx pgx.Tx, repoText string) error {
 }
 
 func (s *Store) SetFenceHook(f func()) { s.fenceHook = f }
+
+func (s *Store) SetFlushHook(f func()) { s.flushHook = f }

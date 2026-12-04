@@ -255,8 +255,9 @@ func (b dirBucket) GetRange(_ context.Context, key string, off, n int64) ([]byte
 	return out, nil
 }
 
-// List reads the header of every object file of the bucket, so it is for tests and local use.
-func (b dirBucket) List(_ context.Context, prefix, after string, limit int) ([]string, error) {
+// List reads the header of every object file of the bucket, because file names are hashes and give no key order. It
+// keeps only the first limit keys and stops when the context ends.
+func (b dirBucket) List(ctx context.Context, prefix, after string, limit int) ([]string, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -271,6 +272,9 @@ func (b dirBucket) List(_ context.Context, prefix, after string, limit int) ([]s
 		if err != nil || d.IsDir() {
 			return err
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f, a, err := readAttrs(p)
 		if errors.Is(err, bucket.ErrNotFound) {
 			return nil
@@ -280,13 +284,16 @@ func (b dirBucket) List(_ context.Context, prefix, after string, limit int) ([]s
 		}
 		_ = f.Close()
 		if strings.HasPrefix(a.Name, prefix) && a.Name > after {
-			keys = append(keys, a.Name)
+			i, _ := slices.BinarySearch(keys, a.Name)
+			if i < limit {
+				keys = slices.Insert(keys, i, a.Name)
+				keys = keys[:min(limit, len(keys))]
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	slices.Sort(keys)
-	return keys[:min(limit, len(keys))], nil
+	return keys, nil
 }
