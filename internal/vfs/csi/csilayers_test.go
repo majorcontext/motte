@@ -24,13 +24,15 @@ const (
 	layerTree2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 )
 
-var layerDecl = volattr.Layer{Platform: "linux/amd64/glibc", Mount: "/work/app", Roots: []string{"node_modules"}, Files: []string{"pnpm-lock.yaml"}}
+var layerDecl = layers.Declaration{Platform: "linux/amd64/glibc", Mount: "/work/app", Roots: []string{"node_modules"}, Files: []string{"pnpm-lock.yaml"}}
 
-var layerDecl2 = volattr.Layer{Platform: "linux/amd64/glibc", Mount: "/work/app", Roots: []string{"tools"}, Files: []string{"pnpm-lock.yaml"}}
+var layerDecl2 = layers.Declaration{Platform: "linux/amd64/glibc", Mount: "/work/app", Roots: []string{"tools"}, Files: []string{"pnpm-lock.yaml"}}
+
+const layerFile = `{"version":1,"layers":[{"roots":["node_modules"],"files":["pnpm-lock.yaml"]},{"roots":["tools"],"files":["pnpm-lock.yaml"]}]}`
 
 func keyOf(t *testing.T, lock string) string { return keyFor(t, layerDecl, lock) }
 
-func keyFor(t *testing.T, d volattr.Layer, lock string) string {
+func keyFor(t *testing.T, d layers.Declaration, lock string) string {
 	t.Helper()
 	key, err := layers.KeyOf(func(string) ([]byte, error) { return []byte(lock), nil }, d)
 	must(t, err)
@@ -39,14 +41,14 @@ func keyFor(t *testing.T, d volattr.Layer, lock string) string {
 
 func layerPlugin(t *testing.T, lock string) (*NodePlugin, *fakeMnt) {
 	p, f := newOverlayPlugin(t)
-	f.files = map[string][]byte{"pnpm-lock.yaml": []byte(lock)}
+	f.files = map[string][]byte{"pnpm-lock.yaml": []byte(lock), layers.FilePath: []byte(layerFile)}
 	f.rows = map[string]api.Layer{keyOf(t, "lock v1"): {Tree: layerTree}}
 	f.rows[keyFor(t, layerDecl2, "lock v1")] = api.Layer{Tree: layerTree2}
 	return p, f
 }
 
 func publishLayers(p *NodePlugin, f *fakeMnt) error {
-	attrs := volattr.Publication{Workspace: "b", Epoch: 1, Repo: "gh:o/r", Commit: testCommit, Layers: []volattr.Layer{layerDecl, layerDecl2}}.Attributes()
+	attrs := volattr.Publication{Workspace: "b", Epoch: 1, Repo: "gh:o/r", Commit: testCommit, LayerEnv: &volattr.LayerEnv{Platform: "linux/amd64/glibc", Mount: "/work/app"}}.Attributes()
 	attrs[volattr.PodUIDAttr], attrs[volattr.PodNamespaceAttr] = "abc-123", "ws"
 	_, err := p.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: "v1", TargetPath: f.tgt, VolumeContext: attrs})
 	return err
@@ -91,7 +93,7 @@ func TestLayerSitsBelowTheBaseAndMountsOnlyForItsKey(t *testing.T) {
 	for name, lock := range map[string]string{"another lockfile": "lock v2", "no lockfile": ""} {
 		p, f := layerPlugin(t, lock)
 		if lock == "" {
-			f.files = nil
+			delete(f.files, "pnpm-lock.yaml")
 		}
 		must(t, publishLayers(p, f))
 		if got := overlayOpts(f); !strings.HasPrefix(got, "lowerdir=S/vol/v1/lower,upperdir=") || len(f.opened) != 0 {
@@ -195,5 +197,31 @@ func TestUnpublishAfterARestartUnmountsTheStaleLayers(t *testing.T) {
 	}
 	if exists(f.volDir()) {
 		t.Error("the volume directory stays")
+	}
+}
+
+func TestNoLayerWithoutAGoodFileOrTheEnvironment(t *testing.T) {
+	t.Parallel()
+	for name, edit := range map[string]func(*fakeMnt){
+		"a bad file": func(f *fakeMnt) { f.files[layers.FilePath] = []byte("{") },
+		"no file":    func(f *fakeMnt) { delete(f.files, layers.FilePath) },
+		"a tool that the environment lacks": func(f *fakeMnt) {
+			f.files[layers.FilePath] = []byte(`{"version":1,"layers":[{"roots":["node_modules"],"files":["pnpm-lock.yaml"],"tools":["node"]}]}`)
+		},
+	} {
+		p, f := layerPlugin(t, "lock v1")
+		edit(f)
+		must(t, publishLayers(p, f))
+		if got := overlayOpts(f); !strings.HasPrefix(got, "lowerdir=S/vol/v1/lower,upperdir=") || len(f.opened) != 0 {
+			t.Errorf("%s: options %q, opened %v, want no layer", name, got, f.opened)
+		}
+	}
+	p, f := layerPlugin(t, "lock v1")
+	attrs := volattr.Publication{Workspace: "b", Epoch: 1, Repo: "gh:o/r", Commit: testCommit}.Attributes()
+	attrs[volattr.PodUIDAttr], attrs[volattr.PodNamespaceAttr] = "abc-123", "ws"
+	_, err := p.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: "v1", TargetPath: f.tgt, VolumeContext: attrs})
+	must(t, err)
+	if len(f.opened) != 0 {
+		t.Errorf("a publication without the environment mounted %v", f.opened)
 	}
 }

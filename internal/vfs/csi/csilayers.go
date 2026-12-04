@@ -91,9 +91,17 @@ func (p *NodePlugin) mountLayers(ctx context.Context, m mounter, e layerEnv) ([]
 }
 
 func (p *NodePlugin) declaredKeys(ctx context.Context, e layerEnv) []string {
+	if e.pub.LayerEnv == nil {
+		return nil
+	}
+	read := func(name string) ([]byte, error) { return e.base.readFile(ctx, name) }
+	decls, err := layers.Resolve(read, *e.pub.LayerEnv)
+	if err != nil {
+		e.tel.LogError(ctx, "the layer file gives no layer or not all", err)
+	}
 	var keys []string
-	for _, d := range e.pub.Layers {
-		key, err := layers.KeyOf(func(name string) ([]byte, error) { return e.base.readFile(ctx, name) }, d)
+	for _, d := range decls {
+		key, err := layers.KeyOf(read, d)
 		if err != nil {
 			e.tel.LogError(ctx, "a layer declaration gives no key", err)
 			continue

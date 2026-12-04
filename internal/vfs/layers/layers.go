@@ -13,7 +13,6 @@ import (
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/layerkey"
 	"github.com/majorcontext/motte/internal/layerpack"
-	"github.com/majorcontext/motte/volume"
 )
 
 var (
@@ -27,10 +26,21 @@ const (
 	maxRetained = 16
 )
 
-type (
-	Tool        = volume.Tool
-	Declaration = volume.Layer
-)
+type Tool struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+// Declaration is one layer of a workspace, with the platform, the mount path and the tool versions of its environment.
+// Files are the paths of the install inputs, relative to the root of the tree. The service hashes them itself, so a
+// caller cannot claim inputs that the files do not have.
+type Declaration struct {
+	Platform string   `json:"platform"`
+	Mount    string   `json:"mount"`
+	Roots    []string `json:"roots"`
+	Tools    []Tool   `json:"tools"`
+	Files    []string `json:"files"`
+}
 
 const (
 	Running = "running"
