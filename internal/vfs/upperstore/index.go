@@ -10,6 +10,13 @@ import (
 
 const infinity = math.MaxInt64
 
+// Bits of node.have: the time was recorded, so a zero is the epoch and not an absence.
+const (
+	haveAtime = 1 << iota
+	haveMtime
+	haveCtime
+)
+
 type node struct {
 	unode, parent  uint64
 	kind           Kind
@@ -17,6 +24,7 @@ type node struct {
 	size           int64
 	atime, mtime   int64
 	ctime          int64
+	have           uint8
 	fileID         uint64
 	origin, target string
 	opaque         bool
@@ -86,7 +94,7 @@ func (ix *index) apply(p payload, seq uint64, loc location, at int64) error {
 	case createP:
 		err = ix.applyCreate(p, at)
 	case removeP:
-		err = ix.applyRemove(p)
+		err = ix.applyRemove(p, at)
 	case renameP:
 		err = ix.applyRename(p, at)
 	case setattrP:
@@ -136,16 +144,17 @@ func (ix *index) applyCreate(p createP, at int64) error {
 		}
 	}
 	if at != 0 {
-		n.atime = at
+		n.atime, n.have = at, haveAtime
 		n.touch(at, true)
 	}
+	d.touch(at, true)
 	d.entries[p.Name] = entry{unode: p.Unode, kind: p.Kind}
 	ix.nodes[p.Unode] = n
 	ix.next = max(ix.next, p.Unode+1)
 	return nil
 }
 
-func (ix *index) applyRemove(p removeP) error {
+func (ix *index) applyRemove(p removeP, at int64) error {
 	d, err := ix.dir(p.Dir)
 	if err != nil {
 		return err
@@ -154,6 +163,7 @@ func (ix *index) applyRemove(p removeP) error {
 		ix.drop(e.unode)
 	}
 	delete(d.entries, p.Name)
+	d.touch(at, true)
 	if p.Whiteout {
 		d.entries[p.Name] = entry{whiteout: true}
 	}
@@ -177,6 +187,8 @@ func (ix *index) applyRename(p renameP, at int64) error {
 		ix.drop(p.Replaced)
 	}
 	delete(from.entries, p.OldName)
+	from.touch(at, true)
+	to.touch(at, true)
 	to.entries[p.NewName] = e
 	ix.nodes[e.unode].parent = p.NewDir
 	ix.nodes[e.unode].touch(at, false)
@@ -193,7 +205,13 @@ func (ix *index) applySetattr(p setattrP, at int64) error {
 		n.mode = p.Mode
 	}
 	if p.Fields&attrTimes != 0 {
-		n.atime, n.mtime = p.Atime, p.Mtime
+		n.atime, n.mtime, n.have = p.Atime, p.Mtime, n.have|haveAtime|haveMtime
+	}
+	if p.Fields&attrAtime != 0 {
+		n.atime, n.have = p.Atime, n.have|haveAtime
+	}
+	if p.Fields&attrMtime != 0 {
+		n.mtime, n.have = p.Mtime, n.have|haveMtime
 	}
 	if p.Fields&attrSize != 0 {
 		if p.Size < n.size {
@@ -259,9 +277,9 @@ func (n *node) touch(at int64, data bool) {
 	if at == 0 {
 		return
 	}
-	n.ctime = at
+	n.ctime, n.have = at, n.have|haveCtime
 	if data {
-		n.mtime = at
+		n.mtime, n.have = at, n.have|haveMtime
 	}
 }
 

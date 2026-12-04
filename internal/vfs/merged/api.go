@@ -1,7 +1,7 @@
 // Package merged is the merged view of one workspace: the tree of the base commit, read lazily through
 // lower.VFS, under the write-capable upper store. It has no kernel interface; a transport serves it.
 //
-// Lock order: FS.mu, then the locks of the upper store. A call reads the base tree before it takes FS.mu and
+// Lock order: FS.gate, FS.mu, then the locks of the upper store. A call reads the base tree before it takes FS.mu and
 // never holds FS.mu across a read of the base tree.
 package merged
 
@@ -63,6 +63,8 @@ const (
 	PointProbed Point = "probed"
 	// PointHashing follows the snapshot of Changes and precedes the hashing.
 	PointHashing Point = "hashing"
+	// PointHeld follows the snapshot of the last pass of Changes, which holds the writers off.
+	PointHeld Point = "held"
 )
 
 // SetAttr lists the attributes that SetAttr changes. Times are in nanoseconds.

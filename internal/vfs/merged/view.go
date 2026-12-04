@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
-	"syscall"
 
 	"github.com/majorcontext/motte/internal/vfs/ctl"
 	"github.com/majorcontext/motte/internal/vfs/lower"
@@ -58,25 +57,39 @@ func (f *FS) Dirty(ctx context.Context) ([]ctl.DirtyEntry, ctl.Token, error) {
 	return lower.DirtyFromUpper(es), token(snap.Seq), nil
 }
 
+// optimisticPasses is the number of passes of Changes that run beside the writers before one holds them off.
+const optimisticPasses = 3
+
 // Changes lists the files that differ from the base tree, hashing the logical view of each file that the base
-// also has. A write that lands while it hashes starts it again, so the bytes and the token come from one
-// sequence.
+// also has. A write that lands while it hashes starts it again. After a few tries one pass holds the writers
+// off, so the call always completes and the bytes and the token come from one sequence.
 func (f *FS) Changes(ctx context.Context) ([]ctl.ChangeEntry, ctl.Token, error) {
-	for range maxAttempts {
-		snap, es, err := f.scan(ctx)
+	for range optimisticPasses {
+		cs, seq, err := f.changesPass(ctx, PointHashing)
 		if err != nil {
 			return nil, nil, err
 		}
-		f.at(PointHashing)
-		cs, err := f.v.ChangesOf(ctx, es, snapFS{f: f, s: snap})
-		if err != nil {
-			return nil, nil, err
-		}
-		if f.st.Seq() == snap.Seq {
-			return cs, token(snap.Seq), nil
+		if f.st.Seq() == seq {
+			return cs, token(seq), nil
 		}
 	}
-	return nil, nil, syscall.EAGAIN
+	f.gate.Lock()
+	defer f.gate.Unlock()
+	cs, seq, err := f.changesPass(ctx, PointHeld)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cs, token(seq), nil
+}
+
+func (f *FS) changesPass(ctx context.Context, p Point) ([]ctl.ChangeEntry, uint64, error) {
+	snap, es, err := f.scan(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	f.at(p)
+	cs, err := f.v.ChangesOf(ctx, es, snapFS{f: f, s: snap})
+	return cs, snap.Seq, err
 }
 
 // snapFS is the upper directory that the index shows to upperdir.Scan: the rules of overlayfs with

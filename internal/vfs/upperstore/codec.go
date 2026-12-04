@@ -21,6 +21,8 @@ const (
 	attrMode = 1 << iota
 	attrSize
 	attrTimes
+	attrAtime
+	attrMtime
 )
 
 // Type is the type of a record.
