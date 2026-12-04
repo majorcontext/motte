@@ -160,7 +160,7 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 	}}
 	cache := store.NewCache(st, filepath.Join(p.StateDir, "cache"))
 	cache.Trees = store.SharedTrees
-	srv := &ctl.Server{Store: st, Cache: cache, Epoch: epoch, UnsyncedFile: filepath.Join(ws.StateDir, ctl.UnsyncedFile)}
+	srv := &ctl.Server{Store: st, Cache: cache, Epoch: epoch}
 	h := &host{p: p, srv: srv, cache: cache, volDir: ws.StateDir, ctlDir: ctlDir, tel: tel}
 	ws.Cache, ws.Base, ws.LayerEnv, ws.Host = cache, base, pub.LayerEnv, h
 	att, err := p.Transport.Attach(ctx, ws)

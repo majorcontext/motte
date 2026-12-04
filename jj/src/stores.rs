@@ -3,6 +3,7 @@
 //! through the daemon's compare-and-swap.
 
 use std::collections::HashSet;
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -436,44 +437,104 @@ impl MotteOpHeadsStore {
     }
 }
 
-/// Edits the set of unsynced heads in the repo dir: drops `remove`, adds `add`, and deletes the
-/// file when the set is empty. The marker lock serializes the edit against jj op abandon and jj op
-/// integrate, which skip the op-heads lock. A failure is a warning, never a command failure.
 pub fn update_unsynced(repo: &Path, remove: &[String], add: Option<&str>) {
     let _lock = marker_lock(repo);
-    let dropped = edit_marker(repo, |h| remove.iter().any(|r| r == h), add);
-    let added: Vec<String> = add.map(str::to_owned).into_iter().collect();
-    mirror_marker(repo, &dropped, &added, false);
+    update_unsynced_locked(repo, remove, add);
 }
 
-pub fn read_unsynced(repo: &Path) -> Vec<String> {
-    std::fs::read_to_string(repo.join(UNSYNCED_FILE))
-        .unwrap_or_default()
-        .lines()
-        .filter(|h| !h.is_empty())
-        .map(str::to_owned)
-        .collect()
+fn update_unsynced_locked(repo: &Path, remove: &[String], add: Option<&str>) {
+    let mut set = read_unsynced(repo);
+    set.retain(|h| !remove.contains(h));
+    if let Some(h) = add
+        && !set.iter().any(|s| s == h)
+    {
+        set.push(h.to_owned());
+    }
+    write_marker(repo, &set);
 }
 
-/// Sends a change of the marker to the daemon, which keeps the list with the volume of the mount
-/// so that a rebuild of a lost repo dir still finds it. The caller holds the marker lock, so the
-/// daemon sees the changes in the order of the file, and `MIRROR_BUDGET` bounds the wait on a
-/// daemon that does not answer. A failure is a warning: the file is then the only copy, and a lost
-/// repo dir loses it.
-fn mirror_marker(repo: &Path, remove: &[String], add: &[String], clear: bool) {
-    if !clear && remove.is_empty() && add.is_empty() {
+/// The marker file of the mount: the mount lives in the upper directory of the volume, so the
+/// marker outlives the repo dir and not the volume. The first line names the format, and a mount
+/// without it, such as one that an older shim wrote to, reads as unknown. The daemon and the
+/// snapshot skip the file like `.jj` and `.git`. A repo dir that does not know its mount keeps the
+/// plain file `motte_unsynced` instead.
+pub const MIRROR_FILE: &str = ".jj-unsynced";
+const MIRROR_TMP: &str = ".jj-unsynced.new";
+const MIRROR_FORMAT: &str = "v1";
+const MOUNT_FILE: &str = "mount";
+
+/// Whether `name` is a root entry of the mount that belongs to the shims, not to the repository.
+pub fn is_reserved_root(name: &str) -> bool {
+    [".jj", ".git", MIRROR_FILE, MIRROR_TMP].contains(&name)
+}
+
+fn mount_of(repo: &Path) -> Option<PathBuf> {
+    let mount = std::fs::read(repo.join("store").join(MOUNT_FILE)).ok()?;
+    let mount = PathBuf::from(std::ffi::OsString::from_vec(mount));
+    mount.is_absolute().then_some(mount)
+}
+
+/// Records the mount of the repo dir and moves the heads of a plain marker into the marker file
+/// of the mount. A failure is a warning, and the marker then stays where it is.
+pub fn start_unsynced(repo: &Path, mount: &Path) {
+    let _lock = marker_lock(repo);
+    let pointer = repo.join("store").join(MOUNT_FILE);
+    let staged = repo.join("store").join("mount.new");
+    if let Err(e) = std::fs::write(&staged, mount.as_os_str().as_encoded_bytes())
+        .and_then(|()| std::fs::rename(&staged, &pointer))
+    {
+        eprintln!("warning: cannot record the mount of the repo: {e}");
         return;
     }
-    let Ok(sock) = socket_path(&repo.join("store")) else {
-        return;
+    write_marker(repo, &read_unsynced(repo));
+}
+
+/// The unsynced heads of the repo dir.
+pub fn read_unsynced(repo: &Path) -> Vec<String> {
+    let mut set = Vec::new();
+    if let Some(mount) = mount_of(repo) {
+        set = read_mirror(&mount).unwrap_or_default();
+    }
+    let plain = std::fs::read_to_string(repo.join(UNSYNCED_FILE)).unwrap_or_default();
+    for h in plain.lines().filter(|h| !h.is_empty()) {
+        if !set.iter().any(|s| s == h) {
+            set.push(h.to_owned());
+        }
+    }
+    set
+}
+
+/// The unsynced heads that the marker file of `mount` holds, or `None` when the mount has no
+/// readable one of the current format.
+pub fn read_mirror(mount: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(mount.join(MIRROR_FILE)).ok()?;
+    let mut lines = text.lines();
+    (lines.next()? == MIRROR_FORMAT)
+        .then(|| lines.filter(|h| !h.is_empty()).map(str::to_owned).collect())
+}
+
+/// Replaces the marker file of `mount` with `set` in one step.
+fn write_marker_to(mount: &Path, set: &[String]) -> std::io::Result<()> {
+    let tmp = mount.join(MIRROR_TMP);
+    std::fs::write(&tmp, format!("{MIRROR_FORMAT}\n{}", set.join("\n")))
+        .and_then(|()| std::fs::rename(&tmp, mount.join(MIRROR_FILE)))
+}
+
+/// Replaces the marker with `set` in one step. A failure is a warning. The caller holds the
+/// marker lock.
+fn write_marker(repo: &Path, set: &[String]) {
+    let written = match mount_of(repo) {
+        Some(mount) => write_marker_to(&mount, set).map(|()| {
+            let _ = std::fs::remove_file(repo.join(UNSYNCED_FILE));
+        }),
+        None if set.is_empty() => match std::fs::remove_file(repo.join(UNSYNCED_FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+        None => std::fs::write(repo.join(UNSYNCED_FILE), set.join("\n") + "\n"),
     };
-    let (add, remove) = (add.to_vec(), remove.to_vec());
-    let deadline = Instant::now() + MIRROR_BUDGET;
-    let sent = within(deadline, move || {
-        CtlClient::new(sock).unsynced_update(&add, &remove, clear)
-    });
-    if !matches!(sent, Ok(Mirrored::Done(_) | Mirrored::Unsupported)) {
-        eprintln!("warning: cannot record the unsynced heads in the daemon");
+    if let Err(e) = written {
+        eprintln!("warning: cannot write the unsynced mark: {e}");
     }
 }
 
@@ -484,34 +545,14 @@ fn mirror_marker(repo: &Path, remove: &[String], add: &[String], clear: bool) {
 pub fn clear_drained(repo: &Path, swapped: &[String]) {
     let _lock = marker_lock(repo);
     let Ok(local) = read_heads(repo) else { return };
-    let covered = |h: &str| swapped.iter().any(|s| s == h) || !local.iter().any(|l| l == h);
-    let dropped = edit_marker(repo, covered, None);
-    mirror_marker(repo, &dropped, &[], false);
-}
-
-/// Rewrites the marker without the heads that `drop` names and with `add`. The caller holds the
-/// marker lock.
-fn edit_marker(repo: &Path, drop: impl Fn(&str) -> bool, add: Option<&str>) -> Vec<String> {
-    let path = repo.join(UNSYNCED_FILE);
     let mut set = read_unsynced(repo);
-    let dropped: Vec<String> = set.iter().filter(|h| drop(h)).cloned().collect();
-    set.retain(|h| !drop(h));
-    if let Some(h) = add
-        && !set.iter().any(|s| s == h)
-    {
-        set.push(h.to_owned());
-    }
-    if set.is_empty() {
-        remove_marker(repo);
-    } else if let Err(e) = std::fs::write(&path, set.join("\n") + "\n") {
-        eprintln!("warning: cannot mark the op log unsynced: {e}");
-    }
-    dropped
+    set.retain(|h| !(swapped.iter().any(|s| s == h) || !local.iter().any(|l| l == h)));
+    write_marker(repo, &set);
 }
 
-/// Holds the advisory lock that serializes every edit of the marker and its copy in the daemon.
-/// It comes after the op-heads lock, and the lock file stays. Without it the edit goes on, because
-/// a marker failure never fails a command.
+/// Holds the advisory lock that serializes every edit of the marker. It comes after the op-heads
+/// lock, and the lock file stays. Without it the edit goes on, because a marker failure never
+/// fails a command.
 fn marker_lock(repo: &Path) -> Option<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -520,22 +561,6 @@ fn marker_lock(repo: &Path) -> Option<std::fs::File> {
         .and_then(|f| f.lock().map(|()| f));
     file.map_err(|e| eprintln!("warning: cannot lock the unsynced mark: {e}"))
         .ok()
-}
-
-/// Deletes the set of unsynced heads of the repo dir.
-pub fn clear_unsynced(repo: &Path) {
-    let _lock = marker_lock(repo);
-    remove_marker(repo);
-    mirror_marker(repo, &[], &[], true);
-}
-
-fn remove_marker(repo: &Path) {
-    match std::fs::remove_file(repo.join(UNSYNCED_FILE)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            eprintln!("warning: cannot clear the unsynced mark: {e}");
-        }
-        _ => {}
-    }
 }
 
 #[async_trait]
@@ -575,7 +600,14 @@ impl OpHeadsStore for MotteOpHeadsStore {
             }
             None => None,
         };
-        self.local.update_op_heads(old_ids, new_id).await?;
+        let in_flight = self.repo_dir().and_then(|repo| {
+            let lock = marker_lock(repo);
+            update_unsynced_locked(repo, &[], Some(&new_id.hex()));
+            lock
+        });
+        let local_write = self.local.update_op_heads(old_ids, new_id).await;
+        drop(in_flight);
+        local_write?;
         let new = new_id.hex();
         let mut superseded: Vec<String> = old_ids.iter().map(|id| id.hex()).collect();
         let stored = self
@@ -602,19 +634,17 @@ impl OpHeadsStore for MotteOpHeadsStore {
                 mirror(&ctl, remote, &stale, &heads, deadline)
             })
             .map_err(write_err)?;
-            match mirrored {
-                Mirrored::Done(()) => {
-                    superseded.push(new.clone());
-                    if let Some(repo) = self.repo_dir() {
-                        update_unsynced(repo, &superseded, None);
-                    }
-                }
-                Mirrored::Behind => behind = true,
-                Mirrored::Unsupported => {}
+            if matches!(mirrored, Mirrored::Behind) {
+                behind = true;
             }
         }
-        if behind && let Some(repo) = self.repo_dir() {
-            update_unsynced(repo, &superseded, Some(&new));
+        if let Some(repo) = self.repo_dir() {
+            if behind {
+                update_unsynced(repo, &superseded, Some(&new));
+            } else {
+                superseded.push(new);
+                update_unsynced(repo, &superseded, None);
+            }
         }
         Ok(())
     }
@@ -1053,5 +1083,42 @@ mod restore_list_tests {
         flushed_set(dir.path());
         std::fs::write(&file, "b").unwrap();
         assert!(flushed_set(dir.path()).contains("a"));
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    #[test]
+    fn a_migration_cut_short_keeps_the_plain_heads_and_the_next_write_moves_them_to_the_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, mount) = (dir.path().join("repo"), dir.path().join("mount"));
+        std::fs::create_dir_all(repo.join("store")).unwrap();
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::write(repo.join(UNSYNCED_FILE), "ab12\n").unwrap();
+        std::fs::write(
+            repo.join("store").join(MOUNT_FILE),
+            mount.as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        assert_eq!(read_mirror(&mount), None);
+        assert_eq!(read_unsynced(&repo), ["ab12"]);
+        update_unsynced(&repo, &[], Some("cd34"));
+        assert_eq!(
+            read_mirror(&mount),
+            Some(vec!["ab12".into(), "cd34".into()])
+        );
+        assert!(!repo.join(UNSYNCED_FILE).exists());
+    }
+
+    #[test]
+    fn a_pointer_to_the_mount_that_a_crash_left_empty_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("store")).unwrap();
+        std::fs::write(repo.join(UNSYNCED_FILE), "ab12\n").unwrap();
+        std::fs::write(repo.join("store").join(MOUNT_FILE), "").unwrap();
+        assert_eq!(read_unsynced(&repo), ["ab12"]);
     }
 }

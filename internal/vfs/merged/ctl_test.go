@@ -118,7 +118,7 @@ func startDaemon(t *testing.T) (*fx, net.Conn, *bufio.Reader) {
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
-		_ = (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: f, Epoch: epoch, Layers: lay, UnsyncedFile: filepath.Join(dir, "unsynced")}).Serve(ctx, l)
+		_ = (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: f, Epoch: epoch, Layers: lay}).Serve(ctx, l)
 		close(done)
 	}()
 	t.Cleanup(func() { stop(); <-done })

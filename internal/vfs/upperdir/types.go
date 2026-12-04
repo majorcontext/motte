@@ -101,7 +101,7 @@ func join(dir, name string) string {
 
 // reserved reports whether the root entry name belongs to the version control shims.
 func reserved(dir, name string) bool {
-	return dir == "" && (name == ".jj" || name == ".git")
+	return dir == "" && (name == ".jj" || name == ".git" || name == ".jj-unsynced" || name == ".jj-unsynced.new")
 }
 
 func notExist(err error) bool { return errors.Is(err, fs.ErrNotExist) }

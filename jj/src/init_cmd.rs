@@ -215,6 +215,7 @@ pub(crate) async fn init_on(
     locked.finish(repo.op_id().clone()).await.map_err(cmd_err)?;
 
     let link = link_jj(mount, jj_root)?;
+    motte_jj::stores::start_unsynced(workspace.repo_path(), mount);
     writeln!(
         ui.status(),
         "Initialized motte workspace: working copy {} on {}, .jj at {} (linked from {})",

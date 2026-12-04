@@ -17,9 +17,9 @@ use motte_jj::backend::NativeBackend;
 use motte_jj::ctl::{Code, CtlClient, ObjectStore, StoreError};
 use motte_jj::head_index;
 use motte_jj::stores::{
-    MIRROR_BUDGET, Mirrored, RESTORE_LIST_MAX, RestoreList, UNSYNCED_FILE, clear_drained,
-    clear_unsynced, flushed_set, get_restore_list, merge_remote, put_ops, put_restore_list,
-    put_shallow, read_heads, settle, within,
+    MIRROR_BUDGET, Mirrored, RESTORE_LIST_MAX, RestoreList, clear_drained, flushed_set,
+    get_restore_list, merge_remote, put_ops, put_restore_list, put_shallow, read_heads,
+    read_unsynced, settle, within,
 };
 use motte_jj::wc::materialized_tree;
 
@@ -367,7 +367,7 @@ pub(crate) async fn publish(
         return Ok(None);
     }
     let generation = set_remote_head(ctl, &head)?;
-    clear_unsynced(ws.repo_path());
+    clear_drained(ws.repo_path(), std::slice::from_ref(&head));
     let reported = match ctl.set_workspace(&head, &commit, generation) {
         Ok(taken) => taken,
         Err(e) if !report_fails_command => {
@@ -470,7 +470,7 @@ pub(crate) async fn sync(
     }
     let ws = helper.workspace_helper_no_snapshot(ui).await?;
     let repo_path = ws.repo_path().to_owned();
-    if args.if_unsynced && !repo_path.join(UNSYNCED_FILE).exists() {
+    if args.if_unsynced && read_unsynced(&repo_path).is_empty() {
         writeln!(ui.stdout(), "{}", serde_json::json!({"drained": false}))?;
         return Ok(());
     }

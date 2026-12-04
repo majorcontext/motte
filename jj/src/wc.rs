@@ -615,7 +615,7 @@ impl<'a> IgnoreCtx<'a> {
 
 fn is_reserved(path: &str) -> bool {
     let first = path.split('/').next().unwrap_or("");
-    first == ".jj" || first == ".git"
+    crate::stores::is_reserved_root(first)
 }
 
 impl LockedVfsWorkingCopy {
@@ -1359,6 +1359,26 @@ impl LockedVfsWorkingCopy {
 
 type DiffEntry = (RepoPathBuf, MergedTreeValue, MergedTreeValue);
 
+/// Whether a checkout refuses `path`: a component named `.git` or `.jj` at any depth, or a reserved
+/// name of the mount root as its first component.
+fn refuses_checkout(path: &RepoPath) -> bool {
+    path.components().any(|c| {
+        let n = c.as_internal_str();
+        n.eq_ignore_ascii_case(".git") || n.eq_ignore_ascii_case(".jj")
+    }) || path
+        .components()
+        .next()
+        .is_some_and(|c| crate::stores::is_reserved_root(c.as_internal_str()))
+}
+
+#[cfg(test)]
+#[test]
+fn a_checkout_refuses_the_reserved_root_names_and_not_the_same_names_below_the_root() {
+    let refused = |p: &str| refuses_checkout(RepoPath::from_internal_string(p).unwrap());
+    assert!(refused(".jj-unsynced") && refused(".jj-unsynced.new/x") && refused("a/.JJ/x"));
+    assert!(!refused("src/.jj-unsynced") && !refused("fixtures/.jj-unsynced.new/data"));
+}
+
 /// The paths that differ between `old` and `new`, with their values. A path in `.git` or `.jj`
 /// is refused.
 async fn diff_entries(old: &MergedTree, new: &MergedTree) -> Result<Vec<DiffEntry>, CheckoutError> {
@@ -1366,10 +1386,7 @@ async fn diff_entries(old: &MergedTree, new: &MergedTree) -> Result<Vec<DiffEntr
     let mut diff = old.diff_for_file_system(new, &EverythingMatcher);
     while let Some(TreeDiffEntry { path, values }) = diff.next().await {
         let d = values?;
-        if path.components().any(|c| {
-            let n = c.as_internal_str();
-            n.eq_ignore_ascii_case(".git") || n.eq_ignore_ascii_case(".jj")
-        }) {
+        if refuses_checkout(&path) {
             return Err(co_err(
                 format!(
                     "Refusing to check out reserved path {}",

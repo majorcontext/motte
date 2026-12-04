@@ -265,7 +265,7 @@ func runMount(ctx context.Context, args []string) error {
 	}
 	logger.Info("mounted", "commit", sha.String(), "mnt", *mnt)
 	go func() {
-		if err := (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, UnsyncedFile: ctl.UnsyncedPath(*upper)}).Serve(ctx, ln); err != nil {
+		if err := (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: v}).Serve(ctx, ln); err != nil {
 			logger.Error("control socket failed", "error", err.Error())
 		}
 	}()

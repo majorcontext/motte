@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use common::{FakeDaemon, Fixture, Workspace, write_tree};
 use motte_jj::head_index;
+use motte_jj::stores::{MIRROR_FILE, read_mirror};
 use serde_json::Value;
 
 fn files() -> BTreeMap<&'static str, &'static str> {
@@ -144,9 +145,9 @@ fn a_flush_rebuilds_from_a_head_that_a_command_advanced_and_from_no_head() {
 
 /// Kills the flush and then its copy, which it starts, as soon as the daemon has answered `n` more
 /// requests, as a crash of the pod does.
-fn crash_after(f: &Fixture, ws: &Workspace, n: usize) -> bool {
+fn crash_after(f: &Fixture, ws: &Workspace, args: &[&str], n: usize) -> bool {
     let start = f.daemon.state.lock().unwrap().log.len();
-    let mut cmd = f.command(&ws.mount, &["motte", "flush"], &[]);
+    let mut cmd = f.command(&ws.mount, args, &[]);
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -175,7 +176,7 @@ fn crash_sweep(head: Head) {
     loop {
         let f = Fixture::with(FakeDaemon::full());
         let ws = lose_jj_dir(&f, head);
-        if !crash_after(&f, &ws, n) {
+        if !crash_after(&f, &ws, &["motte", "flush"], n) {
             break;
         }
         let log = f.daemon.state.lock().unwrap().log.clone();
@@ -288,7 +289,7 @@ fn a_command_whose_operation_cannot_be_stored_leaves_the_remote_op_head_and_mark
         [first],
         "the remote head moved to an operation that is not stored"
     );
-    assert!(ws.jj_root.join(".jj/repo/motte_unsynced").exists());
+    assert_eq!(read_mirror(&ws.mount).map(|m| m.len()), Some(1));
 }
 
 /// Catches a rebuild that drops operations that never reached the remote op heads without a word:
@@ -313,26 +314,91 @@ fn a_rebuild_refuses_unsynced_operations_unless_it_may_lose_them() {
     assert!(!ok && text.contains("unsynced_ops_lost"), "{text}");
     let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush", "--accept-lost-ops"], &[]);
     assert!(ok && text.contains("motte: lost-ops"), "{text}");
-    assert!(f.daemon.state.lock().unwrap().unsynced.is_empty());
+    assert_eq!(read_mirror(&ws.mount), Some(vec![]));
     assert_stored_with_edit(&f, &ws, &parse_flush(&text), "mount2");
 }
 
-/// Catches a rebuild that treats a daemon that cannot list unsynced operations as proof that there
-/// are none.
+/// Catches a rebuild that reads a mount with no marker as proof that there are no
+/// unsynced operations: a shim of an older release never writes one.
 #[test]
-fn a_rebuild_with_a_daemon_that_cannot_list_unsynced_operations_needs_the_flag() {
+fn a_rebuild_of_a_mount_with_no_marker_of_the_current_format_needs_the_flag() {
     let f = Fixture::with(FakeDaemon::full());
     let ws = lose_jj_dir(&f, Head::Published);
-    f.daemon
-        .state
-        .lock()
-        .unwrap()
-        .unsupported
-        .insert("unsynced".into());
+    std::fs::remove_file(ws.mount.join(MIRROR_FILE)).unwrap();
     let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush"], &[]);
     assert!(!ok && text.contains("unsynced_ops_unknown"), "{text}");
     let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush", "--accept-lost-ops"], &[]);
     assert!(ok, "{text}");
+}
+
+/// Catches an unsynced head that no file names: a command that dies after it wrote its local op
+/// head and before the remote op heads name it must leave the head in the marker, because the
+/// marker is what a rebuild reads when the repo dir is lost.
+#[test]
+fn a_command_that_dies_at_any_request_leaves_every_unreported_local_head_in_the_marker() {
+    for n in 1..8 {
+        let f = Fixture::with(FakeDaemon::full());
+        let ws = f.workspace(&files(), &[]);
+        flush(&f, &ws);
+        crash_after(&f, &ws, &["describe", "-m", "y"], n);
+        let local = f.jj(&ws.mount, &["op", "log", "-n1", "--no-graph", "-T", "id"]);
+        let remote = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
+        let marked = read_mirror(&ws.mount).unwrap_or_default();
+        assert!(
+            remote == [local.trim()] || marked.contains(&local.trim().to_owned()),
+            "n={n}"
+        );
+    }
+}
+
+/// Catches a command that runs on the repo of a rebuild that did not finish: its operation would
+/// be dropped by the resumed rebuild without a word.
+#[test]
+fn a_command_other_than_the_flush_is_refused_while_a_rebuild_is_unfinished() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    std::fs::write(ws.jj_root.join(".jj.rebuilding"), b"").unwrap();
+    let sub = ws.mount.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    for (cwd, args) in [
+        (&ws.mount, vec!["describe", "-m", "y"]),
+        (
+            &ws.mount,
+            vec!["--ignore-working-copy", "describe", "-m", "y"],
+        ),
+        (&sub, vec!["describe", "-m", "y"]),
+    ] {
+        let (ok, text) = f.jj_try(cwd, &args, &[]);
+        assert!(
+            !ok && text.contains("rebuild of the .jj did not finish"),
+            "{args:?}: {text}"
+        );
+    }
+}
+
+/// Catches a migration of the marker that a crash cut short: the plain heads must still count
+/// after the next command, and a rebuild must refuse to drop them.
+#[test]
+fn a_command_after_a_cut_migration_keeps_the_plain_heads_for_a_later_rebuild() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    flush(&f, &ws);
+    std::fs::remove_file(ws.mount.join(MIRROR_FILE)).unwrap();
+    std::fs::write(ws.jj_root.join(".jj/repo/motte_unsynced"), "ab12\n").unwrap();
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .failing
+        .insert("opheads".into(), "store_unavailable".into());
+    f.jj(&ws.mount, &["describe", "-m", "after the crash"]);
+    f.daemon.state.lock().unwrap().failing.clear();
+    std::fs::remove_dir_all(&ws.jj_root).unwrap();
+    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush"], &[]);
+    assert!(
+        !ok && text.contains("unsynced_ops_lost") && text.contains("ab12"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -348,16 +414,7 @@ fn a_sync_drains_an_op_that_a_failed_update_left_behind() {
         .insert("opheads".into(), "store_unavailable".into());
     let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "y"], &[]);
     assert!(ok, "a store failure must not fail the command: {text}");
-    let marker = ws.jj_root.join(".jj/repo/motte_unsynced");
-    assert!(
-        marker.exists(),
-        "the failed update left no motte_unsynced mark"
-    );
-    assert_eq!(
-        f.daemon.state.lock().unwrap().unsynced.len(),
-        1,
-        "the daemon did not get the mark"
-    );
+    assert_eq!(read_mirror(&ws.mount).map(|m| m.len()), Some(1));
     f.daemon.state.lock().unwrap().failing.clear();
     let head = f.jj(
         &ws.mount,
@@ -366,11 +423,7 @@ fn a_sync_drains_an_op_that_a_failed_update_left_behind() {
     let at = format!("--at-operation={head}");
     let out = f.jj(&ws.mount, &[&at, "motte", "sync", "--if-unsynced"]);
     assert!(out.contains("\"drained\":true"), "{out}");
-    assert!(!marker.exists(), "a drain clears the mark");
-    assert!(
-        f.daemon.state.lock().unwrap().unsynced.is_empty(),
-        "a drain left the mark in the daemon"
-    );
+    assert_eq!(read_mirror(&ws.mount), Some(vec![]));
     let heads = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
     assert_ne!(heads, [first], "the remote heads still lag");
     let before = f.daemon.ops("opheads");

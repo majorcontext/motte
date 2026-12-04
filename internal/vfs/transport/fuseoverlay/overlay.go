@@ -14,7 +14,6 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/majorcontext/motte/internal/vfs/ctl"
 	"github.com/majorcontext/motte/internal/vfs/tel"
 	"github.com/majorcontext/motte/internal/vfs/transport"
 )
@@ -269,9 +268,6 @@ func prepareVolume(ctx context.Context, w transport.Workspace, o overlayPaths) e
 	}
 	if used && strings.TrimSpace(string(have)) != commit {
 		w.Telemetry.Log().WarnContext(ctx, "discarding the upper directory: the base file names another commit or is missing", w.Telemetry.Corr.LogAttrs()...)
-		if err := os.Remove(filepath.Join(o.vol, ctl.UnsyncedFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
 		if err := os.RemoveAll(o.upper); err != nil {
 			return err
 		}

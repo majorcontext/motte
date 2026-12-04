@@ -14,6 +14,7 @@ use jj_cli::command_error::{CommandError, user_error};
 use jj_cli::ui::Ui;
 
 use crate::cmd_err;
+use crate::restore_cmd::REBUILDING;
 
 const COMMAND_LOCK_FILE: &str = "motte_command.lock";
 
@@ -112,6 +113,11 @@ pub async fn hook(
                 && !matches!(subcommand, Some("snapshot" | "follow"))
                 && !helper.global_args().ignore_working_copy
         });
+    if !matches!(subcommand, Some("flush" | "snapshot")) && rebuild_pending(helper) {
+        return Err(user_error(
+            "a rebuild of the .jj did not finish; run `jj motte flush` to finish it",
+        ));
+    }
     let _held = match acquire(repo_path.as_deref(), wait_for(subcommand)) {
         Acquired::Held(file) => file,
         Acquired::Busy => return Err(user_error("a snapshot tick holds the command lock")),
@@ -121,6 +127,16 @@ pub async fn hook(
         }
     };
     next.call(ui, helper).await
+}
+
+/// Whether the workspace that the command loaded has a rebuild of its `.jj` that did not finish.
+pub fn rebuild_pending(helper: &CommandHelper) -> bool {
+    helper
+        .workspace_loader()
+        .ok()
+        .and_then(|l| std::fs::canonicalize(l.repo_path()).ok())
+        .and_then(|repo| repo.parent()?.parent().map(|root| root.join(REBUILDING)))
+        .is_some_and(|marker| marker.exists())
 }
 
 /// Takes the exclusive lock without waiting; `None` means a command holds it.
