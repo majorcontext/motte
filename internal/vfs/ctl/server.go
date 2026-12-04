@@ -9,6 +9,7 @@ import (
 	"net"
 	"sync"
 
+	"github.com/majorcontext/motte/internal/vfs/layers"
 	"github.com/majorcontext/motte/internal/vfs/store"
 	"github.com/majorcontext/motte/internal/vfs/tel"
 	"github.com/majorcontext/motte/internal/vfs/upperdir"
@@ -26,6 +27,11 @@ type Workspace interface {
 	Stats() Stats
 }
 
+type LayerPacker interface {
+	Pack(ctx context.Context, d layers.Declaration) (string, error)
+	State(ctx context.Context, key string) layers.State
+}
+
 // Server serves the control protocol of one workspace.
 type Server struct {
 	Store     store.Store
@@ -36,6 +42,8 @@ type Server struct {
 	MaxLine int
 	// Epoch is the claim epoch of the mount. Without it the daemon answers rebind with unknown_op.
 	Epoch *Epoch
+	// Layers packs workspace layers. Without it the daemon answers layerpack and layerstate with unknown_op.
+	Layers LayerPacker
 
 	known objectCache
 
@@ -177,6 +185,7 @@ var knownOps = map[string]bool{
 	"token": true, "dirty": true, "changes": true, "stats": true, "getbatch": true, "get": true, "put": true,
 	"putbatch": true, "opheads": true, "refs": true, "swapref": true, "putop": true, "getop": true, "has": true,
 	"workspace": true, "readblob": true, "blobopen": true, "blobappend": true, "blobclose": true, "rebind": true,
+	"layerpack": true, "layerstate": true,
 }
 
 func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
@@ -231,6 +240,10 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 	case "putop", "getop":
 		if st, ok := s.Store.(store.OpObjectStore); ok {
 			return serveOp(ctx, st, rq)
+		}
+	case "layerpack", "layerstate":
+		if s.Layers != nil {
+			return serveLayers(ctx, s.Layers, rq)
 		}
 	case "has":
 		if st, ok := s.Store.(store.HasStore); ok {

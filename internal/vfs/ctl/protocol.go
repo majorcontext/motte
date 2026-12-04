@@ -11,6 +11,7 @@ import (
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/client"
+	"github.com/majorcontext/motte/internal/vfs/layers"
 )
 
 // Code is the machine-readable cause of an error answer. The store codes of package api pass through, so the
@@ -22,6 +23,7 @@ const (
 	CodeUnknownOp        Code = "unknown_op"
 	CodeLineTooLong      Code = "line_too_long"
 	CodeStoreUnavailable Code = "store_unavailable"
+	CodeBusy             Code = "busy"
 	CodeInternal         Code = Code(api.CodeInternal)
 	CodeObjectTooLarge   Code = Code(api.CodeObjectTooLarge)
 	CodeClaimLost        Code = Code(api.CodeClaimLost)
@@ -50,6 +52,9 @@ type request struct {
 	Handle string `json:"handle"`
 
 	Epoch uint64 `json:"epoch"`
+
+	Layer *layers.Declaration `json:"layer"`
+	Key   string              `json:"key"`
 }
 
 // failure is the answer to a request that did not succeed. Ref is the stored ref of a lost ref swap.

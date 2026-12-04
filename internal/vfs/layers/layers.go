@@ -1,0 +1,244 @@
+package layers
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"slices"
+	"sync"
+
+	"github.com/majorcontext/motte/api"
+	"github.com/majorcontext/motte/client"
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/layerkey"
+	"github.com/majorcontext/motte/internal/layerpack"
+)
+
+var (
+	ErrInvalid = errors.New("layers: invalid declaration")
+	ErrBusy    = errors.New("layers: too many packs at once")
+	ErrClosed  = errors.New("layers: the workspace is closed")
+)
+
+const (
+	maxActive   = 2
+	maxRetained = 16
+)
+
+type Tool struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+// Declaration is what a caller says about a layer. Files are the paths of the install inputs, relative to the root of
+// the tree. The service hashes them itself, so a caller cannot claim inputs that the files do not have.
+type Declaration struct {
+	Platform string   `json:"platform"`
+	Mount    string   `json:"mount"`
+	Roots    []string `json:"roots"`
+	Tools    []Tool   `json:"tools"`
+	Files    []string `json:"files"`
+}
+
+const (
+	Running = "running"
+	Done    = "done"
+	Failed  = "failed"
+	None    = "none"
+)
+
+type State struct {
+	State        string
+	Tree         string
+	Files, Bytes int64
+	Err          string
+}
+
+type Store interface {
+	layerpack.Store
+	PutLayer(ctx context.Context, key, tree string, files, bytes int64) (api.Layer, error)
+	Layer(ctx context.Context, key string) (api.Layer, error)
+}
+
+// Service packs layers of the merged view of one workspace, at most maxActive at a time, and keeps the state of at
+// most maxRetained packs. A state that it dropped is read again from the stored row.
+type Service struct {
+	fsys   fs.FS
+	store  Store
+	limits layerpack.Limits
+	ctx    context.Context
+
+	mu     sync.Mutex
+	jobs   map[string]*job
+	active int
+	wg     sync.WaitGroup
+}
+
+type job struct {
+	state State
+	done  chan struct{}
+}
+
+// New returns the service of the merged view fsys. The packs end when ctx ends, and Close waits for them.
+func New(ctx context.Context, fsys fs.FS, st Store, limits layerpack.Limits) *Service {
+	return &Service{fsys: fsys, store: st, limits: limits, ctx: ctx, jobs: map[string]*job{}}
+}
+
+// Close waits for every pack to end. The owner ends the context of New first.
+func (s *Service) Close() { s.wg.Wait() }
+
+// Key hashes the declared input files and returns the key of the layer.
+func (s *Service) Key(d Declaration) (string, error) {
+	in := layerkey.Inputs{Platform: d.Platform, Mount: d.Mount, Roots: d.Roots}
+	for _, t := range d.Tools {
+		in.Tools = append(in.Tools, layerkey.Tool{Name: t.Name, Version: t.Version})
+	}
+	for _, name := range d.Files {
+		data, err := fs.ReadFile(s.fsys, name)
+		if err != nil {
+			return "", fmt.Errorf("%w: input file %s: %v", ErrInvalid, name, err)
+		}
+		in.Files = append(in.Files, layerkey.File{Path: name, SHA: gitpack.Hash(gitpack.Blob, data).String()})
+	}
+	key, err := in.Key()
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	return key, nil
+}
+
+func (s *Service) live(key string) bool {
+	j := s.jobs[key]
+	return j != nil && j.state.State != Failed
+}
+
+// Pack starts the pack of the layer that d declares and returns its key. It starts nothing when a pack of the key
+// runs or is done, or when the store has the row. A failed pack starts again. A failed lookup is an error, because
+// it does not show that the row is absent.
+func (s *Service) Pack(ctx context.Context, d Declaration) (string, error) {
+	if s.ctx.Err() != nil {
+		return "", ErrClosed
+	}
+	d.Roots, d.Tools, d.Files = slices.Clone(d.Roots), slices.Clone(d.Tools), slices.Clone(d.Files)
+	key, err := s.Key(d)
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	live := s.live(key)
+	s.mu.Unlock()
+	if live {
+		return key, nil
+	}
+	row, err := s.store.Layer(ctx, key)
+	if err != nil && !errors.Is(err, client.ErrNotFound) {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.live(key) {
+		return key, nil
+	}
+	if err == nil {
+		s.jobs[key] = &job{state: State{State: Done, Tree: row.Tree, Files: row.Files, Bytes: row.Bytes}, done: closed()}
+		return key, nil
+	}
+	if s.active >= maxActive {
+		return "", ErrBusy
+	}
+	j := &job{state: State{State: Running}, done: make(chan struct{})}
+	s.jobs[key] = j
+	s.active++
+	s.evict()
+	s.wg.Add(1)
+	go s.run(key, j, d)
+	return key, nil
+}
+
+func (s *Service) evict() {
+	for k, j := range s.jobs {
+		if len(s.jobs) <= maxRetained {
+			return
+		}
+		if j.state.State != Running {
+			delete(s.jobs, k)
+		}
+	}
+}
+
+func closed() chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}
+
+func (s *Service) finish(j *job, st State) {
+	s.mu.Lock()
+	j.state = st
+	s.active--
+	s.mu.Unlock()
+	close(j.done)
+}
+
+// run packs, then reads the input files again and fails with no row when the key differs: a lockfile that changed
+// during the pack would name a layer that its key does not describe. A change that reverts before the second read goes
+// unseen.
+func (s *Service) run(key string, j *job, d Declaration) {
+	defer s.wg.Done()
+	res, err := layerpack.Pack(s.ctx, s.fsys, s.store, layerpack.Options{Mount: d.Mount, Roots: d.Roots, Limits: s.limits})
+	if err == nil {
+		var again string
+		if again, err = s.Key(d); err == nil && again != key {
+			err = fmt.Errorf("%w: the input files changed during the pack", layerpack.ErrChanged)
+		}
+	}
+	var row api.Layer
+	if err == nil {
+		row, err = s.store.PutLayer(s.ctx, key, res.Tree.String(), res.Files, res.Bytes)
+	}
+	if err != nil {
+		s.finish(j, State{State: Failed, Err: err.Error()})
+		return
+	}
+	s.finish(j, State{State: Done, Tree: row.Tree, Files: row.Files, Bytes: row.Bytes})
+}
+
+// Wait blocks until the pack of key ends, and returns its state. It returns at once for a key with no pack.
+func (s *Service) Wait(ctx context.Context, key string) State {
+	s.mu.Lock()
+	j := s.jobs[key]
+	s.mu.Unlock()
+	if j == nil {
+		return s.State(ctx, key)
+	}
+	select {
+	case <-j.done:
+	case <-ctx.Done():
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return j.state
+}
+
+// State reports the pack of key. A key without a pack is Done when the store has its row.
+func (s *Service) State(ctx context.Context, key string) State {
+	s.mu.Lock()
+	j := s.jobs[key]
+	var st State
+	if j != nil {
+		st = j.state
+	}
+	s.mu.Unlock()
+	if j != nil {
+		return st
+	}
+	row, err := s.store.Layer(ctx, key)
+	if err != nil {
+		if !errors.Is(err, client.ErrNotFound) {
+			return State{State: Failed, Err: err.Error()}
+		}
+		return State{State: None}
+	}
+	return State{State: Done, Tree: row.Tree, Files: row.Files, Bytes: row.Bytes}
+}

@@ -14,11 +14,14 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/client"
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/layerpack"
 	"github.com/majorcontext/motte/internal/vfs/ctl"
+	"github.com/majorcontext/motte/internal/vfs/layers"
 	"github.com/majorcontext/motte/internal/vfs/lower"
 	"github.com/majorcontext/motte/internal/vfs/store"
 	"github.com/majorcontext/motte/internal/vfs/tel"
@@ -44,6 +47,7 @@ type daemon struct {
 	rd   *bufio.Reader
 	stop context.CancelFunc
 	srv  *testserver.Server
+	lay  *layers.Service
 }
 
 func startDaemon(t *testing.T, maxLine int) *daemon { return startDaemonLogged(t, maxLine, nil) }
@@ -69,6 +73,11 @@ func startDaemonLogged(t *testing.T, maxLine int, log *slog.Logger) *daemon {
 		t.Fatal(err)
 	}
 	up := upperdir.NewMemFS()
+	lay := layers.New(t.Context(), fstest.MapFS{
+		"pnpm-lock.yaml":      {Data: []byte("lock")},
+		"node_modules/a/x.js": {Data: []byte("a")},
+	}, st, layerpack.Limits{})
+	t.Cleanup(lay.Close)
 	v, err := lower.New(t.Context(), lower.Config{Telemetry: tel.Telemetry{Logger: log}, Store: st, CacheDir: t.TempDir(), Base: gitpack.Hash(commit.Type, commit.Data), UpperFS: up})
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +96,7 @@ func startDaemonLogged(t *testing.T, maxLine int, log *slog.Logger) *daemon {
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
-		_ = (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, MaxLine: maxLine, Epoch: epoch}).Serve(ctx, l)
+		_ = (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, MaxLine: maxLine, Epoch: epoch, Layers: lay}).Serve(ctx, l)
 		close(done)
 	}()
 	t.Cleanup(func() { stop(); <-done })
@@ -96,7 +105,7 @@ func startDaemonLogged(t *testing.T, maxLine int, log *slog.Logger) *daemon {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	return &daemon{t: t, st: st, up: up, vfs: v, conn: c, rd: bufio.NewReader(c), stop: stop, srv: srv}
+	return &daemon{t: t, st: st, up: up, vfs: v, conn: c, rd: bufio.NewReader(c), stop: stop, srv: srv, lay: lay}
 }
 
 func (d *daemon) send(line string) map[string]any {

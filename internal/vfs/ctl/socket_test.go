@@ -83,8 +83,9 @@ func TestStatsRecordCountsControlAndStoreCalls(t *testing.T) {
 	d.send(`{"op":"put","type":"blob","data":"eA=="}`)
 	d.send(`{"op":"opheads"}`)
 	d.send(`{"op":"opheads"}`)
+	d.send(`{"op":"layerstate","key":"0000000000000000000000000000000000000000000000000000000000000001"}`)
 	calls, _ := d.send(`{"op":"stats"}`)["calls"].(map[string]any)
-	for kind, want := range map[string]float64{"ctl_put": 1, "ctl_opheads": 2, "store_object_put": 1} {
+	for kind, want := range map[string]float64{"ctl_put": 1, "ctl_opheads": 2, "ctl_layerstate": 1, "store_object_put": 1} {
 		if c, _ := calls[kind].(map[string]any); c["count"] != want {
 			t.Errorf("stats answer calls[%s] = %v, want count %v", kind, calls[kind], want)
 		}

@@ -35,9 +35,12 @@ count meta/d1 servers 48
 count meta/d1 processes 2
 count internal/meta/postgres schemas 51
 count internal/meta/postgres processes 1
-count internal/vfs/ctl servers 24
-count internal/vfs/ctl schemas 24
+count internal/vfs/ctl servers 26
+count internal/vfs/ctl schemas 26
 count internal/vfs/ctl processes 1
+count internal/vfs/layers servers 4
+count internal/vfs/layers schemas 4
+count internal/vfs/layers processes 1
 count internal/vfs/store servers 2
 count internal/vfs/store schemas 2
 count internal/vfs/store processes 3
