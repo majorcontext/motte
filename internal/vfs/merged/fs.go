@@ -102,6 +102,9 @@ func (f *FS) Sync(ctx context.Context) error { return errno(f.st.Flush()) }
 // Checkpoint compacts the journal of the store.
 func (f *FS) Checkpoint() error { return errno(f.st.Checkpoint()) }
 
+// Health is the error of the last checkpoint, or nil when the last one succeeded.
+func (f *FS) Health() error { return f.st.Health() }
+
 // Forget drops a handle. The node object stays while another handle holds it.
 func (f *FS) Forget(h Handle) {
 	f.mu.Lock()

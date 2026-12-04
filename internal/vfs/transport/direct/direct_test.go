@@ -1,7 +1,10 @@
 package direct_test
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 
@@ -20,6 +23,8 @@ type faultDisk struct {
 	syncs  int
 	failAt int
 	after  func()
+	// failPoint is a point that always fails.
+	failPoint string
 }
 
 func (d *faultDisk) Point(name string) error {
@@ -33,6 +38,7 @@ func (d *faultDisk) Point(name string) error {
 	case upperstore.PointAfterSegmentFsync:
 		run, d.after = d.after, nil
 	}
+	failed = failed || (d.failPoint != "" && name == d.failPoint)
 	d.mu.Unlock()
 	if failed {
 		return errors.New("injected fsync failure")
@@ -127,5 +133,35 @@ func TestDetachRacedByAMutationKeepsTheLockWhenTheFlushFails(t *testing.T) {
 	}
 	if _, err := tr.Attach(t.Context(), w); err == nil {
 		t.Fatal("a second attachment opened the state while the first still holds unflushed records")
+	}
+}
+
+// A checkpoint that failed and was not retried does not fail Detach, because the journal holds every record, but
+// Detach reports the failure once.
+func TestDetachLogsTheFailureOfTheLastCheckpointOnce(t *testing.T) {
+	t.Parallel()
+	d := &faultDisk{failPoint: upperstore.PointBeforeSnapshotRename}
+	w := transporttest.NewWorkspace(t, nil)
+	w.StateDir = t.TempDir()
+	var logs bytes.Buffer
+	w.Telemetry.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	att, err := direct.Transport{Merged: merged.Options{Disk: d}}.Attach(t.Context(), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := att.(*direct.Attachment)
+	if _, err := a.FS().Create(t.Context(), merged.RootHandle, "n", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.FS().Checkpoint(); err == nil {
+		t.Fatal("the checkpoint did not fail")
+	}
+	for range 2 {
+		if err := a.Detach(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(logs.String(), "the last checkpoint of the upper store failed"); n != 1 {
+		t.Fatalf("the failure was logged %d times: %q", n, logs.String())
 	}
 }

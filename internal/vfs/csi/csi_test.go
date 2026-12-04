@@ -359,3 +359,20 @@ func TestADamagedNodeCacheFailsInsideAttachNotBefore(t *testing.T) {
 		t.Fatalf("attach calls = %d: the cache was opened before the transport released stale mounts", len(f.attach))
 	}
 }
+
+type validatingTransport struct{ fakeTransport }
+
+func (v *validatingTransport) Validate(transport.Workspace) error {
+	return transport.Wrap(transport.ErrInvalid, "a character that the transport cannot carry")
+}
+
+func TestARequestTheTransportRefusesByNameTouchesNothing(t *testing.T) {
+	t.Parallel()
+	p, _, tgt := newPlugin(t)
+	v := &validatingTransport{}
+	p.Transport = v
+	wantCode(t, publishVol(p, "v1", "b", tgt, "ws"), codes.InvalidArgument)
+	if exists(p.ctlPath("abc-123", "b")) || exists(filepath.Join(p.StateDir, "ctl")) || len(v.attach) != 0 {
+		t.Fatal("a refused request created or claimed the control directory, or reached Attach")
+	}
+}

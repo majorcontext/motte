@@ -29,6 +29,7 @@ type Transport struct {
 var (
 	_ transport.Transport = (*Transport)(nil)
 	_ transport.Reclaimer = (*Transport)(nil)
+	_ transport.Validator = (*Transport)(nil)
 )
 
 func New() *Transport { return &Transport{} }
@@ -36,6 +37,12 @@ func New() *Transport { return &Transport{} }
 // Attach prepares the volume in w.StateDir, mounts the FUSE lower layer of w.Base and the overlay at w.Target. It
 // holds no lock. A failure undoes the steps in reverse order and keeps the volume directory when upper held edits
 // or a mount of the volume is left; that failure is ErrUnavailable.
+// Validate refuses a state directory that overlayfs options cannot carry.
+func (*Transport) Validate(w transport.Workspace) error {
+	_, err := pathsOf(w.StateDir)
+	return err
+}
+
 func (t *Transport) Attach(ctx context.Context, w transport.Workspace) (_ transport.Attachment, err error) {
 	early := func(err error) (transport.Attachment, error) {
 		closeHost(w)

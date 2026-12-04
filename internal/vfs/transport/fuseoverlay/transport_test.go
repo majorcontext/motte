@@ -647,3 +647,14 @@ func TestAFailedCacheOpenReleasesTheStaleMountsAndKeepsRetainedEdits(t *testing.
 		}
 	}
 }
+
+func TestValidateRefusesACharacterOverlayfsOptionsCannotCarry(t *testing.T) {
+	t.Parallel()
+	p, f := newTransport(t)
+	w := f.workspace(testCommit)
+	must(t, p.Validate(w))
+	for _, bad := range []string{"a,b", "a:b", `a\b`} {
+		w.StateDir = filepath.Join(f.state, bad)
+		wantKind(t, p.Validate(w), transport.ErrInvalid)
+	}
+}

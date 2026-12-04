@@ -15,6 +15,7 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/ctl"
 	"github.com/majorcontext/motte/internal/vfs/lower"
 	"github.com/majorcontext/motte/internal/vfs/merged"
+	telemetry "github.com/majorcontext/motte/internal/vfs/tel"
 	"github.com/majorcontext/motte/internal/vfs/transport"
 	"github.com/majorcontext/motte/internal/vfs/upperstore"
 )
@@ -82,7 +83,7 @@ func (t Transport) Attach(ctx context.Context, w transport.Workspace) (transport
 		closeHost(w)
 		return nil, err
 	}
-	a := &Attachment{fs: f, base: base, host: w.Host}
+	a := &Attachment{fs: f, base: base, host: w.Host, tel: w.Telemetry}
 	if w.Host == nil {
 		return a, nil
 	}
@@ -132,6 +133,7 @@ type Attachment struct {
 	fs   *merged.FS
 	base *lower.VFS
 	host transport.Host
+	tel  telemetry.Telemetry
 
 	mu   sync.Mutex
 	done bool
@@ -157,6 +159,9 @@ func (a *Attachment) Detach(ctx context.Context) error {
 	}
 	if err := a.fs.Detach(ctx); err != nil {
 		return err
+	}
+	if err := a.fs.Health(); err != nil {
+		a.tel.LogError(ctx, "the last checkpoint of the upper store failed", err)
 	}
 	if a.host != nil {
 		a.host.Stop()

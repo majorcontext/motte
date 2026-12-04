@@ -80,6 +80,12 @@ type Reclaimer interface {
 	Remove(ctx context.Context, w Workspace) error
 }
 
+// Validator is the part of a transport that refuses a workspace by its names alone. The host asks before it creates
+// or claims anything, so a refused request touches nothing.
+type Validator interface {
+	Validate(w Workspace) error
+}
+
 // The kinds of failure that a host tells apart. Any other error is an internal failure.
 var (
 	ErrInvalid      = errors.New("invalid workspace")

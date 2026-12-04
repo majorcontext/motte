@@ -142,6 +142,12 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 	if id := req.VolumeId; id == "." || id == ".." || strings.Contains(id, "/") {
 		return nil, status.Error(codes.InvalidArgument, "the volume id is no single path element")
 	}
+	ws := p.workspaceOf(req.VolumeId, req.TargetPath, tel)
+	if v, ok := p.Transport.(transport.Validator); ok {
+		if err := v.Validate(ws); err != nil {
+			return nil, grpcError(err)
+		}
+	}
 	ctlDir, err := p.ctlDir(req.VolumeContext, pub.Workspace)
 	if err != nil {
 		return nil, err
@@ -149,7 +155,6 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 	if err = p.claimCtlDir(ctlDir, req.VolumeId); err != nil {
 		return nil, err
 	}
-	ws := p.workspaceOf(req.VolumeId, req.TargetPath, tel)
 	epoch := ctl.NewEpoch(pub.Epoch)
 	st := &store.HTTPStore{BaseURL: p.APIURL, Client: p.HTTP, Tel: tel, Grant: func(context.Context) (string, error) {
 		now := pub
