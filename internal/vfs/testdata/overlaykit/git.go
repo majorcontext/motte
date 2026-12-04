@@ -1,5 +1,3 @@
-//go:build linux
-
 // Package overlaykit holds what the privileged overlay tools share: the control-socket client, git plumbing
 // over a bare repository with alternate objects, the application of a dirty set to a base tree, and the
 // plain-worktree oracle.
@@ -52,10 +50,18 @@ func (g Git) Line(args ...string) (string, error) {
 	return strings.TrimSpace(out), err
 }
 
-// Init creates a bare repository at dir whose alternates are the object directories in alt, separated by ":".
-func Init(dir, alt string) (Git, error) {
+// InitBare creates a bare repository at dir.
+func InitBare(dir string) (Git, error) {
 	if out, err := exec.Command("git", "init", "-q", "--bare", dir).CombinedOutput(); err != nil {
 		return Git{}, fmt.Errorf("git init: %w\n%s", err, out)
+	}
+	return Git{Dir: dir}, nil
+}
+
+// Init creates a bare repository at dir whose alternates are the object directories in alt, separated by ":".
+func Init(dir, alt string) (Git, error) {
+	if _, err := InitBare(dir); err != nil {
+		return Git{}, err
 	}
 	list := strings.ReplaceAll(alt, ":", "\n") + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "objects/info/alternates"), []byte(list), 0o644); err != nil {
@@ -106,6 +112,23 @@ func NewOracle(gitdir, shadow, alt, base string) (*Oracle, error) {
 		if _, err := g.Run(nil, args...); err != nil {
 			return nil, err
 		}
+	}
+	return &Oracle{Git: g, Shadow: shadow}, nil
+}
+
+// NewShadow makes an empty worktree at shadow, with a repository of its own at gitdir. The caller fills the
+// worktree, and Tree gives its tree. The tree of a plain directory needs no base objects.
+func NewShadow(gitdir, shadow string) (*Oracle, error) {
+	if err := os.MkdirAll(shadow, 0o755); err != nil {
+		return nil, err
+	}
+	g, err := InitBare(gitdir)
+	if err != nil {
+		return nil, err
+	}
+	g.Work = shadow
+	if _, err := g.Run(nil, "config", "core.fileMode", "true"); err != nil {
+		return nil, err
 	}
 	return &Oracle{Git: g, Shadow: shadow}, nil
 }
