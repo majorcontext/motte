@@ -1,0 +1,25 @@
+name: bench
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cold-read:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Host
+        run: |
+          uname -a
+          nproc
+          df -T "$RUNNER_TEMP"
+      - name: Unnamed files
+        run: go test -run '^$' -bench Tmpfile -benchtime 1x -v ./internal/vfs/store
+      - name: Cold read of the node cache
+        run: go test -run '^$' -bench 'ColdRead|CacheWrite' -benchtime 1x -count 3 ./internal/vfs/store
