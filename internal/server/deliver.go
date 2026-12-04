@@ -237,6 +237,9 @@ func (s *Server) send(ctx context.Context, sub meta.Lease, e meta.Event) error {
 	mac.Write(body)
 	signature := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	for attempt := 0; ; attempt++ {
+		if gone, err := s.repoDeleted(ctx, e.Repo); err != nil || gone {
+			return err
+		}
 		status, err := s.post(ctx, sub.URL, e, signature, body)
 		if err == nil && status/100 == 2 {
 			return nil

@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/majorcontext/motte/testserver"
 	"github.com/majorcontext/tools/testcount"
@@ -30,5 +34,36 @@ func TestRepoCreatePrintsThePathOfANewRepository(t *testing.T) {
 	}
 	if code, _ := run("create"); code != 2 {
 		t.Errorf("create with no name: exit %d, want 2", code)
+	}
+	env["MOTTE_TOKEN"] = ts.OperatorGrant(t)
+	_, path := run("create", "gadgets")
+	path = strings.TrimSpace(path)
+	if code, out := run("delete", path); code != 0 || out != "deleting "+path+"\n" {
+		t.Errorf("delete: exit %d, %q, want 0 and deleting", code, out)
+	}
+	if code, _ := run("delete", "repo_unknown"); code != 1 {
+		t.Errorf("delete of an unknown path: exit %d, want 1", code)
+	}
+	if code, _ := run("delete"); code != 2 {
+		t.Errorf("delete with no path: exit %d, want 2", code)
+	}
+}
+
+func TestRepoDeleteWaitRepeatsUntilTheDeleteHasFinished(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) < 3 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	env := map[string]string{"MOTTE_URL": srv.URL, "MOTTE_TOKEN": "t"}
+	var out, errOut bytes.Buffer
+	code := runRepoDelete(t.Context(), []string{"--wait", "repo_x"}, func(k string) string { return env[k] }, &out, &errOut, time.Millisecond)
+	if got := out.String(); code != 0 || got != "deleted repo_x\n" || calls.Load() != 3 {
+		t.Errorf("delete --wait: exit %d, %q after %d calls (%s), want 0, deleted, 3", code, got, calls.Load(), errOut.String())
 	}
 }

@@ -16,6 +16,7 @@ func (s *Server) registerControlPlane(mux *http.ServeMux) {
 	s.register(mux, "POST /v1/repos", s.createRepo, []grant.Scope{grant.ScopeOperator}, s.adminAuthenticate, "")
 	s.handle(mux, "GET /v1/repos", s.listRepos, grant.ScopeOperator)
 	s.handle(mux, "GET /v1/repos/{path}", s.getRepo, grant.ScopeOperator)
+	s.handle(mux, "DELETE /v1/repos/{path}", s.deleteRepo, grant.ScopeOperator)
 	s.handle(mux, "PUT /v1/workspaces/{id}/claim", s.claim, grant.ScopeOperator)
 	s.handle(mux, "POST /v1/workspaces/{id}/flush", s.flush, grant.ScopeOperator)
 	s.handle(mux, "DELETE /v1/workspaces/{id}", s.deleteWorkspace, grant.ScopeOperator)
@@ -51,6 +52,8 @@ func (s *Server) createRepo(w http.ResponseWriter, r *http.Request, _ call) erro
 			}
 			s.writeJSON(w, http.StatusCreated, api.CreateRepoResponse{Path: path})
 			return nil
+		case errors.Is(err, meta.ErrRepoDeleted):
+			return errIDDeleted
 		case !errors.Is(err, meta.ErrNotFound):
 			return err
 		}
@@ -60,6 +63,9 @@ func (s *Server) createRepo(w http.ResponseWriter, r *http.Request, _ call) erro
 		return err
 	}
 	if err := s.index.CreateRepo(r.Context(), meta.Repo{Path: path, Name: name, Owner: req.Owner}, repos.Text(path), names[1].String()); err != nil {
+		if errors.Is(err, meta.ErrRepoDeleted) {
+			return errIDDeleted
+		}
 		if !errors.Is(err, meta.ErrExists) || req.ID == "" {
 			return err
 		}
@@ -73,6 +79,9 @@ func (s *Server) createRepo(w http.ResponseWriter, r *http.Request, _ call) erro
 // createRepoAgain answers a create whose id a concurrent create took first.
 func (s *Server) createRepoAgain(w http.ResponseWriter, r *http.Request, path, name, owner string) error {
 	row, err := s.index.Repo(r.Context(), path)
+	if errors.Is(err, meta.ErrRepoDeleted) {
+		return errIDDeleted
+	}
 	if err != nil {
 		return err
 	}

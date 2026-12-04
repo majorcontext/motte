@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -72,6 +73,9 @@ type Server struct {
 	wake       chan struct{}
 	clock      clock.Clock
 	cold       atomic.Bool
+	gone       sync.Map
+	pending    atomic.Int64
+	finished   atomic.Int64
 
 	requests *prometheus.CounterVec
 	latency  *prometheus.HistogramVec
@@ -236,6 +240,8 @@ func (s *Server) registerCacheMetrics() {
 	gauge("motte_index_cache_bytes", "Bytes charged to the layer cache.", func(c store.CacheStats) int64 { return c.IndexResident })
 	gauge("motte_pack_cache_open_packs", "Packs in the open-pack cache.", func(c store.CacheStats) int64 { return c.OpenPacks })
 	gauge("motte_pack_cache_open_bytes", "Bytes charged to the open-pack cache.", func(c store.CacheStats) int64 { return c.OpenBytes })
+	s.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "motte_repo_deletions_pending", Help: "Repositories that the last delete pass found unfinished."}, func() float64 { return float64(s.pending.Load()) }))
+	s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "motte_repo_deletes_finished_total", Help: "Repository deletes that this replica finished."}, func() float64 { return float64(s.finished.Load()) }))
 	mcounter := func(name, help string, f func(store.MaintStats) int64) {
 		s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: name, Help: help}, func() float64 { return float64(f(s.objects.MaintStats())) }))
 	}

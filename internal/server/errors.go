@@ -46,6 +46,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, store.ErrBusy):
 		w.Header().Set("Retry-After", retryAfterBusy)
 		s.writeError(w, api.CodeBusy, "the repository has too many writes at once; try again", nil)
+	case errors.Is(err, errIDDeleted):
+		s.writeError(w, api.CodeRepoDeleted, "the repository id was used by a repository that is deleted", nil)
 	case errors.Is(err, meta.ErrClaimLost):
 		s.writeError(w, api.CodeClaimLost, "the claim epoch is not the live one", nil)
 	case errors.Is(err, meta.ErrGone):
@@ -160,6 +162,9 @@ func ownerError(row meta.Repo, err error, owner string) error {
 	}
 	return err
 }
+
+// errIDDeleted is the answer to a create whose id names a deleted repository.
+var errIDDeleted = errors.New("server: repository deleted")
 
 // errClaimLost is the answer to a claim below the stored epoch.
 var errClaimLost = meta.ErrClaimLost

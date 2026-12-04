@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/client"
 	"github.com/majorcontext/motte/devicelogin"
+	"github.com/majorcontext/motte/internal/clock"
 )
 
 // runCLI runs the command line subcommands and reports ok false for a name that is not one.
@@ -54,8 +56,14 @@ func newClient(getenv func(string) string, stderr io.Writer, usage string) *clie
 	return client.New(getenv("MOTTE_URL"), client.StaticGrant(tok))
 }
 
-// runRepo is `motte repo create [--owner OWNER] NAME`. It prints the path of the new repository and returns the exit code.
+// repoPollEvery is the wait between the calls of `motte repo delete --wait`.
+const repoPollEvery = 2 * time.Second
+
+// runRepo is `motte repo create [--owner OWNER] NAME` and `motte repo delete [--wait] REPO`. It returns the exit code.
 func runRepo(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "delete" {
+		return runRepoDelete(ctx, args[1:], getenv, stdout, stderr, repoPollEvery)
+	}
 	fs := flag.NewFlagSet("repo create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	owner := fs.String("owner", "operator", "owner of the repository")
@@ -75,6 +83,45 @@ func runRepo(ctx context.Context, args []string, getenv func(string) string, std
 	}
 	fmt.Fprintln(stdout, path)
 	return 0
+}
+
+// runRepoDelete calls the delete route once and prints the state. With --wait it repeats the call every poll until the
+// delete has finished. A repeat of the command reports the state with a new grant.
+func runRepoDelete(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer, poll time.Duration) int {
+	fs := flag.NewFlagSet("repo delete", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	wait := fs.Bool("wait", false, "repeat until the delete has finished")
+	const usage = "motte repo delete [--wait] REPO"
+	if fs.Parse(args) != nil || fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "usage: "+usage)
+		return 2
+	}
+	c := newClient(getenv, stderr, usage)
+	if c == nil {
+		return 2
+	}
+	path := fs.Arg(0)
+	for {
+		done, err := c.DeleteRepo(ctx, path)
+		if err != nil {
+			fmt.Fprintln(stderr, "motte repo delete:", err)
+			if errors.Is(err, client.ErrUnauthorized) && *wait {
+				fmt.Fprintln(stderr, "the delete goes on; repeat the command to see its state")
+			}
+			return 1
+		}
+		if done {
+			fmt.Fprintln(stdout, "deleted "+path)
+			return 0
+		}
+		if !*wait {
+			fmt.Fprintln(stdout, "deleting "+path)
+			return 0
+		}
+		if clock.Wait(ctx, clock.Real(), poll) != nil {
+			return 1
+		}
+	}
 }
 
 type list []string

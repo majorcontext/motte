@@ -17,6 +17,7 @@ import (
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/grant"
+	"github.com/majorcontext/motte/internal/repos"
 	"github.com/majorcontext/motte/internal/store"
 )
 
@@ -103,7 +104,7 @@ func (s *Server) register(mux *http.ServeMux, pattern string, fn handlerFunc, sc
 				}
 			}
 		}()
-		c, err := s.auth(r, authn, scopes)
+		c, err := s.auth(r, authn, scopes, challenge == "")
 		if err == nil {
 			err = fn(sw, r, c)
 		}
@@ -119,7 +120,7 @@ func (s *Server) register(mux *http.ServeMux, pattern string, fn handlerFunc, sc
 // authenticate turns the credential of a request into claims.
 type authenticate func(r *http.Request) (grant.Claims, error)
 
-func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope) (call, error) {
+func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope, checkRepo bool) (call, error) {
 	claims, err := authn(r)
 	if err != nil {
 		return call{}, errUnauthorized
@@ -135,6 +136,11 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope)
 		return call{}, errUnauthorized
 	}
 	if claims.Scope != grant.ScopeNode {
+		if checkRepo && c.repo.Prefix == repos.Prefix {
+			if _, err := s.index.Repo(r.Context(), c.repo.Path); err != nil {
+				return call{}, err
+			}
+		}
 		return c, nil
 	}
 	return c, authError(s.index.Live(r.Context(), claims.WS, claims.Epoch, claims.Repo))

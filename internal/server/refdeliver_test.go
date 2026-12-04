@@ -253,3 +253,92 @@ func TestAnEventOfThisReplicaIsDeliveredBeforeThePoll(t *testing.T) {
 		}
 	})
 }
+
+func TestDeliveryStopsRetryingAnEventWhoseRepoIsDeletedDuringBackoff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubble(t)
+		stopA, handlerA := b.replica("a", server.EventsConfig{Poll: time.Hour})
+		defer stopA()
+		stopB, handlerB := b.replica("b", server.EventsConfig{Poll: time.Hour})
+		defer stopB()
+		ctx := context.Background()
+		op := b.client(handlerA, grant.Claims{Scope: grant.ScopeOperator})
+		path, err := op.CreateRepo(ctx, "widgets", "o1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		merge := b.client(handlerA, grant.Claims{Scope: grant.ScopeMerge, Repo: "native:" + path, Refs: []string{"*"}})
+		root, err := merge.Ref(ctx, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := op.CreateSubscription(ctx, api.CreateSubscriptionRequest{URL: "https://recv.invalid/all", Secret: secret}); err != nil {
+			t.Fatal(err)
+		}
+		b.rcv.fail = 1 << 20
+		if _, err := merge.SwapRef(ctx, "x", 0, root.Commit); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if _, err := b.client(handlerB, grant.Claims{Scope: grant.ScopeOperator}).DeleteRepo(ctx, path); err != nil {
+			t.Fatal(err)
+		}
+		b.rcv.mu.Lock()
+		b.rcv.fail = 0
+		b.rcv.mu.Unlock()
+		time.Sleep(10 * time.Minute)
+		if got := b.rcv.got("/all"); got != "[]" {
+			t.Errorf("deliveries = %s, want none after the repository was deleted during the backoff", got)
+		}
+		subs, err := op.Subscriptions(ctx)
+		if err != nil || len(subs) != 1 {
+			t.Fatalf("subscriptions = %+v, %v", subs, err)
+		}
+		if _, head, err := op.Events(ctx, "latest", 0); err != nil || subs[0].Cursor != head {
+			t.Errorf("cursor = %q, want the head %q (%v): the cursor moves past the skipped event", subs[0].Cursor, head, err)
+		}
+	})
+}
+
+func TestTheEventsRouteSkipsTheEventsOfADeletedRepo(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		b := newBubble(t)
+		stop, handler := b.replica("a", server.EventsConfig{Poll: time.Hour})
+		defer stop()
+		ctx := context.Background()
+		op := b.client(handler, grant.Claims{Scope: grant.ScopeOperator})
+		var refs []string
+		for _, name := range []string{"one", "two"} {
+			path, err := op.CreateRepo(ctx, name, "o1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			merge := b.client(handler, grant.Claims{Scope: grant.ScopeMerge, Repo: "native:" + path, Refs: []string{"*"}})
+			root, err := merge.Ref(ctx, "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := merge.SwapRef(ctx, name, 0, root.Commit); err != nil {
+				t.Fatal(err)
+			}
+			refs = append(refs, path)
+		}
+		if _, err := op.DeleteRepo(ctx, refs[0]); err != nil {
+			t.Fatal(err)
+		}
+		evs, cursor, err := op.Events(ctx, "", 0)
+		if err != nil || len(evs) != 2 {
+			t.Fatalf("events = %+v, %v, want the two events of the live repository", evs, err)
+		}
+		for _, e := range evs {
+			if e.Repo != "native:"+refs[1] {
+				t.Errorf("event of %s listed, want only events of the live repository", e.Repo)
+			}
+		}
+		if _, head, err := op.Events(ctx, "latest", 0); err != nil || cursor != head {
+			t.Errorf("cursor = %q, want the head %q (%v): the cursor passes the skipped event", cursor, head, err)
+		}
+	})
+}

@@ -79,6 +79,7 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request, c call) erro
 		}
 	}
 	scanned := 0
+	live := map[string]bool{}
 	for p := 0; p < meta.Partitions && len(out.Events) < int(limit) && scanned < eventsScan; p++ {
 		for heads[p] != cursor[p] && len(out.Events) < int(limit) && scanned < eventsScan {
 			n := int(limit) - len(out.Events)
@@ -98,6 +99,17 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request, c call) erro
 					break
 				}
 				if only == "" || e.Repo == only {
+					if !live[e.Repo] {
+						gone, err := s.repoDeleted(r.Context(), e.Repo)
+						if err != nil {
+							return err
+						}
+						if gone {
+							cursor[p] = e.Seq
+							continue
+						}
+						live[e.Repo] = true
+					}
 					out.Events = append(out.Events, eventView(e))
 				}
 				cursor[p] = e.Seq

@@ -85,6 +85,7 @@ func run(log *slog.Logger) error {
 	go func() { _ = srv.Run(workCtx); close(workers) }()
 	defer func() { stopWork(); <-workers }()
 	go srv.Warm(workCtx)
+	go srv.Sweep(workCtx)
 	if cfg.compaction {
 		go srv.Compact(workCtx)
 	}

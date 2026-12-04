@@ -31,6 +31,15 @@ func (m faultMeta) ProtectedRefs(ctx context.Context, repo string) ([]string, er
 	return m.Store.ProtectedRefs(ctx, repo)
 }
 
+func (m faultMeta) PurgeRepo(ctx context.Context, repo string, limit int, after string) (meta.PurgeResult, error) {
+	if m.f.PurgeRepo != nil {
+		if err := m.f.PurgeRepo(ctx); err != nil {
+			return meta.PurgeResult{}, err
+		}
+	}
+	return m.Store.PurgeRepo(ctx, repo, limit, after)
+}
+
 type faultBucket struct {
 	bucket.Store
 	f Faults
@@ -63,4 +72,13 @@ func (b faultBucket) GetRange(ctx context.Context, key string, off, n int64) ([]
 		}
 	}
 	return b.Store.GetRange(ctx, key, off, n)
+}
+
+func (b faultBucket) Delete(ctx context.Context, key, version string) error {
+	if b.f.BucketDelete != nil {
+		if err := b.f.BucketDelete(ctx, key); err != nil {
+			return err
+		}
+	}
+	return b.Store.Delete(ctx, key, version)
 }

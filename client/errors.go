@@ -19,6 +19,7 @@ var (
 	ErrWorkspaceConflict  = errors.New("motte: workspace conflict")
 	ErrWorkspaceDeleted   = errors.New("motte: workspace deleted")
 	ErrRefProtected       = errors.New("motte: ref protected")
+	ErrRepoDeleted        = errors.New("motte: repository deleted")
 	ErrEventsPruned       = errors.New("motte: events pruned")
 	ErrLandConflict       = errors.New("motte: land conflict")
 	ErrLandStale          = errors.New("motte: land stale")
@@ -47,6 +48,7 @@ var sentinels = map[api.Code]error{
 	api.CodeWorkspaceConflict:  ErrWorkspaceConflict,
 	api.CodeWorkspaceDeleted:   ErrWorkspaceDeleted,
 	api.CodeRefProtected:       ErrRefProtected,
+	api.CodeRepoDeleted:        ErrRepoDeleted,
 	api.CodeEventsPruned:       ErrEventsPruned,
 	api.CodeLandConflict:       ErrLandConflict,
 	api.CodeLandStale:          ErrLandStale,

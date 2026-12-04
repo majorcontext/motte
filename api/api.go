@@ -20,6 +20,7 @@ const (
 	CodeWorkspaceConflict  Code = "vcs_workspace_conflict"
 	CodeWorkspaceDeleted   Code = "vcs_workspace_deleted"
 	CodeRefProtected       Code = "vcs_ref_protected"
+	CodeRepoDeleted        Code = "vcs_repo_deleted"
 	CodeEventsPruned       Code = "vcs_events_pruned"
 	CodeLandConflict       Code = "vcs_land_conflict"
 	CodeLandStale          Code = "vcs_land_stale"
@@ -45,6 +46,7 @@ var statuses = map[Code]int{
 	CodeWorkspaceConflict:  http.StatusConflict,
 	CodeWorkspaceDeleted:   http.StatusGone,
 	CodeRefProtected:       http.StatusForbidden,
+	CodeRepoDeleted:        http.StatusGone,
 	CodeEventsPruned:       http.StatusGone,
 	CodeLandConflict:       http.StatusConflict,
 	CodeLandStale:          http.StatusConflict,
@@ -206,6 +208,12 @@ type CreateRepoRequest struct {
 
 type CreateRepoResponse struct {
 	Path string `json:"path"`
+}
+
+// DeleteRepoResponse is the 202 answer of DELETE /v1/repos/{path}: the delete is under way.
+type DeleteRepoResponse struct {
+	Path  string `json:"path"`
+	State string `json:"state"`
 }
 
 // Repo is one repository of the store.

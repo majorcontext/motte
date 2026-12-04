@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/refname"
 	"github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/meta"
 )
 
 const (
@@ -393,7 +395,13 @@ func (s *Server) putOp(w http.ResponseWriter, r *http.Request, c call) error {
 	if err != nil {
 		return err
 	}
-	if err := s.objects.PutOp(r.Context(), c.claims.WS, store.OpKind(r.PathValue("kind")), r.PathValue("id"), data); err != nil {
+	live := func(ctx context.Context) error {
+		if err := s.index.Live(ctx, c.claims.WS, c.claims.Epoch, c.claims.Repo); errors.Is(err, meta.ErrRepoDeleted) {
+			return err
+		}
+		return nil
+	}
+	if err := s.objects.PutOpLive(r.Context(), c.claims.WS, store.OpKind(r.PathValue("kind")), r.PathValue("id"), data, live); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)

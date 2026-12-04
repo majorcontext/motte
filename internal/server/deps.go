@@ -28,10 +28,14 @@ type objects interface {
 	OpenBlob(ctx context.Context, repo store.Repo, sha gitpack.SHA, grow func(size int64) error) (int64, io.ReadCloser, error)
 	Warm(ctx context.Context, repos []store.Repo, parallel int) error
 	Maintain(ctx context.Context, repo store.Repo) error
+	PurgeRepoKeys(ctx context.Context, repo store.Repo, after string, limit int) (last string, n int, err error)
+	PurgeOpKeys(ctx context.Context, ws, after string, limit int) (last string, n int, err error)
+	Forget(repo store.Repo, workspaces []string)
 	CacheStats() store.CacheStats
 	MaintStats() store.MaintStats
 	GetOp(ctx context.Context, ws string, kind store.OpKind, id string) ([]byte, error)
-	PutOp(ctx context.Context, ws string, kind store.OpKind, id string, data []byte) error
+	PutOpLive(ctx context.Context, ws string, kind store.OpKind, id string, data []byte, live func(context.Context) error) error
+	WithRepoLock(repo store.Repo, f func() error) error
 }
 
 func refView(r meta.Ref) api.Ref {

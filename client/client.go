@@ -335,6 +335,22 @@ func (c *Client) CreateRepoWithID(ctx context.Context, id, name, owner string) (
 	return out.Path, err
 }
 
+// DeleteRepo starts the delete of a repository, or reports on it. It returns true when the delete has finished
+// (204) and false while it goes on (202). A path that never named a repository is ErrNotFound.
+func (c *Client) DeleteRepo(ctx context.Context, path string) (bool, error) {
+	if c.budget > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.budget)
+		defer cancel()
+	}
+	resp, err := c.send(ctx, http.MethodDelete, "/v1/repos"+segs(path), nil, 0, "")
+	if err != nil {
+		return false, err
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusNoContent, nil
+}
+
 // Repos lists the repositories, newest first.
 func (c *Client) Repos(ctx context.Context) ([]api.Repo, error) {
 	var out api.Repos
