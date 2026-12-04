@@ -1300,3 +1300,28 @@ func TestAPutOfHeldObjectsWritesNoPack(t *testing.T) {
 		t.Errorf("second put = %v, %v after %d writes, want %v and none", again, err, w.spy.writes.Load()-writes, first)
 	}
 }
+
+func TestABlobBatchReadsItsBlobsInFewBucketReads(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	rng := rand.New(rand.NewPCG(9, 10))
+	var objs []gitpack.Object
+	var shas []gitpack.SHA
+	for range 500 {
+		data := make([]byte, 3<<10)
+		fillRandom(rng, data)
+		objs = append(objs, gitpack.Object{Type: gitpack.Blob, Data: data})
+		shas = append(shas, gitpack.Hash(gitpack.Blob, data))
+	}
+	if _, err := w.svc.PutObjects(t.Context(), repo, objs); err != nil {
+		t.Fatal(err)
+	}
+	before := w.spy.reads.Load()
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	if _, err := svc.Blobs(t.Context(), repo, shas, nil); err != nil {
+		t.Fatal(err)
+	}
+	if reads := w.spy.reads.Load() - before; reads > 25 {
+		t.Errorf("a batch of 500 blobs of 3 KiB made %d bucket reads, want at most 25", reads)
+	}
+}

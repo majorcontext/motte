@@ -167,17 +167,17 @@ func (s *Server) getBlobs(w http.ResponseWriter, r *http.Request, c call) error 
 	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
-	release, err := s.reserve(r, reserveRead)
+	release, err := s.reserve(r, reserveBlobs)
 	if err != nil {
 		return err
 	}
-	hold := s.holding(r, reserveRead, release)
+	hold := s.holding(r, reserveBlobs, release)
 	defer hold.drop()
 	shas, err := parseSHAs(req.SHAs)
 	if err != nil {
 		return err
 	}
-	blobs, err := s.objects.Blobs(r.Context(), c.repo, shas, func(size int64) error { return hold.grow(readCost(size, 5)) })
+	blobs, err := s.objects.Blobs(r.Context(), c.repo, shas, func(size int64) error { return hold.grow(readCost(size, 5) + store.ReadAheadBytes) })
 	if err != nil {
 		return err
 	}

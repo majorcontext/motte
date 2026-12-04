@@ -47,6 +47,8 @@ const (
 	reserveHas  = 1 << 20
 	reserveOp   = 5 * store.MaxOpBytes
 	reserveRead = 4 << 20
+	// reserveBlobs adds the read-ahead of the request to reserveRead: a blob batch prefetches before it reads.
+	reserveBlobs = reserveRead + store.ReadAheadBytes
 	// decodeSlack is the decoder buffer (twice the window and one read), the text of one object and the pack index.
 	decodeSlack = 80 << 20
 )

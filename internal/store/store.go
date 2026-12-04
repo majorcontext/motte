@@ -887,6 +887,7 @@ func (s *Service) Blobs(ctx context.Context, repo Repo, shas []gitpack.SHA, grow
 	}
 	out := make([][]byte, len(shas))
 	total := 0
+	newReader(v).Prefetch(ctx, shas)
 	for i, sha := range shas {
 		t, d, err := v.getSized(ctx, sha, func(n int64) error {
 			if grow == nil {
