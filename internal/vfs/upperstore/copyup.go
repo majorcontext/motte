@@ -1,9 +1,11 @@
 package upperstore
 
 import (
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
+	"io/fs"
 )
 
 func (n *node) needsCopyUp() bool { return n.version == "" && n.origin != "" && n.kind == KindFile }
@@ -84,25 +86,30 @@ func copyBlob(f File, b Blob) (uint32, error) {
 	return crc, nil
 }
 
-// versionOK reports whether the version file exists with the size and crc that its copyup record names.
-func (s *Store) versionOK(p copyupP) bool {
+// versionOK reports whether the version file exists with the size and crc that its copyup record names. Only
+// an absent file or different content answers false; any other failure is an error.
+func (s *Store) versionOK(p copyupP) (bool, error) {
 	f, err := s.disk.Open(s.versionPath(p.File))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer f.Close()
-	if n, err := f.Size(); err != nil || n != p.Size {
-		return false
+	n, err := f.Size()
+	if err != nil || n != p.Size {
+		return false, err
 	}
 	buf := make([]byte, 1<<20)
 	var crc uint32
 	for off := int64(0); off < p.Size; {
-		k, err := f.ReadAt(buf[:min(int64(len(buf)), p.Size-off)], off)
-		if k == 0 && err != nil {
-			return false
+		k := min(int64(len(buf)), p.Size-off)
+		if err := readFull(f, buf[:k], off); err != nil {
+			return false, err
 		}
 		crc = crc32.Update(crc, castagnoli, buf[:k])
-		off += int64(k)
+		off += k
 	}
-	return crc == p.CRC
+	return crc == p.CRC, nil
 }

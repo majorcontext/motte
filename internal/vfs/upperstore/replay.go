@@ -47,6 +47,9 @@ func (s *Store) initDirs() error {
 	if err := s.disk.Rename(tmp, s.path("base")); err != nil {
 		return err
 	}
+	if err := s.disk.Point(PointBeforeDirFsync); err != nil {
+		return err
+	}
 	return errors.Join(s.disk.SyncDir(s.o.Dir), s.disk.SyncDir(filepath.Dir(s.o.Dir)))
 }
 
@@ -231,7 +234,11 @@ func (s *Store) applyRecords(b []byte, id uint64, keep map[string]bool) (int64, 
 		if r.More {
 			continue
 		}
-		if !s.groupFilesOK(group) {
+		ok, err := s.groupFilesOK(group)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
 			break
 		}
 		for _, g := range group {
@@ -247,13 +254,15 @@ func (s *Store) applyRecords(b []byte, id uint64, keep map[string]bool) (int64, 
 	return int64(groupStart), nil
 }
 
-func (s *Store) groupFilesOK(group []scanned) bool {
+func (s *Store) groupFilesOK(group []scanned) (bool, error) {
 	for _, g := range group {
-		if c, ok := g.p.(copyupP); ok && !s.versionOK(c) {
-			return false
+		if c, ok := g.p.(copyupP); ok {
+			if good, err := s.versionOK(c); err != nil || !good {
+				return false, err
+			}
 		}
 	}
-	return true
+	return true, nil
 }
 
 // removeOrphans deletes the version files that no replayed copyup names.
@@ -298,7 +307,7 @@ func (s *Store) syncAdopted() error {
 	for _, sh := range shards {
 		dirs = append(dirs, s.path("data", sh.Name))
 	}
-	for _, d := range append(dirs, s.path("data"), s.path("journal")) {
+	for _, d := range append(dirs, s.path("data"), s.path("journal"), s.o.Dir, filepath.Dir(s.o.Dir)) {
 		if err := s.disk.SyncDir(d); err != nil {
 			return err
 		}

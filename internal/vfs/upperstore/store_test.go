@@ -743,3 +743,57 @@ func TestAFailedOpenClosesEveryFileItOpened(t *testing.T) {
 		}
 	}
 }
+
+func TestBaseFileOfAnInterruptedOpenIsMadeDurableByTheNextOpen(t *testing.T) {
+	t.Parallel()
+	probe := upperstore.NewFakeDisk()
+	openStore(t, probe, "b1", 0, nil)
+	d := upperstore.NewFakeDisk()
+	d.CrashAt(slices.Index(probe.Hits(), upperstore.PointBeforeDirFsync)+1, upperstore.KeepAll, 0)
+	if _, err := upperstore.Open(upperstore.Options{Disk: d, Dir: "/u", Base: testBase, BaseCommit: "c1", Boot: "b1", Clock: quartz.NewMock(t)}); err == nil {
+		t.Fatal("Open survived the crash")
+	}
+	d.Restart()
+	s := openStore(t, d, "b2", 0, nil)
+	if err := errors.Join(run(s, step{op: "create", name: "f"}), s.Flush()); err != nil {
+		t.Fatal(err)
+	}
+	d.Crash(upperstore.DropUnflushed, 0)
+	d.Restart()
+	if got := storeDump(t, openStore(t, d, "b3", 0, nil)); got != `f=""` {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestReplayChangesNothingOnAnUnreadableVersionFile(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	s := openStore(t, d, "b1", 64, nil)
+	for _, st := range []step{{op: "create", name: "f", origin: "o/abcd"}, w("f", 1, "zz"), {op: "create", name: "g"}, {op: "flush"}} {
+		if err := run(s, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.Crash(upperstore.KeepAll, 0)
+	d.Restart()
+	listing := func() string {
+		var out []string
+		for _, dir := range []string{"/u/journal", "/u/data/00"} {
+			es, _ := d.ReadDir(dir)
+			out = append(out, fmt.Sprint(es))
+		}
+		return strings.Join(out, " ")
+	}
+	before := listing()
+	d.FailOpen("/u/data/", errors.New("EIO"))
+	if _, err := upperstore.Open(upperstore.Options{Disk: d, Dir: "/u", Base: testBase, BaseCommit: "c1", Boot: "b2", SegmentLimit: 64, Clock: quartz.NewMock(t)}); err == nil {
+		t.Fatal("Open survived an unreadable version file")
+	}
+	if after := listing(); after != before {
+		t.Fatalf("a failed Open changed the disk:\n%s\n%s", before, after)
+	}
+	d.FailOpen("", nil)
+	if got := storeDump(t, openStore(t, d, "b3", 64, nil)); got != `f="AzzD" g=""` {
+		t.Fatalf("after the fault is gone: %q", got)
+	}
+}
