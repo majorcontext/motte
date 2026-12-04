@@ -24,7 +24,11 @@ func (f *FS) Rename(ctx context.Context, od Handle, oldName string, nd Handle, n
 	if err := checkName(newName); err != nil {
 		return err
 	}
-	src, dst := &slot{dir: from, name: oldName}, &slot{dir: to, name: newName, kids: true}
+	src := &slot{dir: from, name: oldName}
+	if from == to && oldName == newName {
+		return f.locked(ctx, true, []*slot{src}, func() error { return f.renameLocked(src, src) })
+	}
+	dst := &slot{dir: to, name: newName, kids: true}
 	return f.locked(ctx, true, []*slot{src, dst}, func() error { return f.renameLocked(src, dst) })
 }
 

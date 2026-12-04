@@ -147,7 +147,9 @@ func (f *FS) checkSize(n *node, size int64) error {
 }
 
 // ReadDir lists a merged directory: its upper entries, then the base entries that no upper entry or whiteout
-// names. An entry carries the attributes and the file ID of its node, and no handle.
+// names. An entry carries the attributes and the file ID of its node, and no handle. The upper entries and their
+// attributes come from one sequence of the store: a few passes run beside the other calls, and the last holds
+// every call that changes the view off.
 func (f *FS) ReadDir(ctx context.Context, h Handle) ([]DirEntry, error) {
 	n, err := f.dirNode(h)
 	if err != nil {
@@ -155,24 +157,21 @@ func (f *FS) ReadDir(ctx context.Context, h Handle) ([]DirEntry, error) {
 	}
 	var out []DirEntry
 	named := map[string]bool{}
-	if u := n.unode.Load(); u != 0 {
-		es, err := f.st.ReadDir(u)
-		if err != nil {
-			return nil, errno(err)
+	for i := 0; i <= optimisticAttempts; i++ {
+		last := i == optimisticAttempts
+		if last {
+			f.gate.Lock()
 		}
-		for _, e := range es {
-			named[e.Name] = true
-			if e.Whiteout {
-				continue
-			}
-			a, err := f.st.GetAttr(e.Unode)
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return nil, errno(err)
-			}
-			out = append(out, DirEntry{Name: e.Name, Attr: f.upperAttr(fromStore(e.Kind), a)})
+		var done bool
+		out, named, done, err = f.upperListing(n, last)
+		if last {
+			f.gate.Unlock()
+		}
+		if err != nil {
+			return nil, err
+		}
+		if done {
+			break
 		}
 	}
 	if n.merges() {
@@ -187,6 +186,38 @@ func (f *FS) ReadDir(ctx context.Context, h Handle) ([]DirEntry, error) {
 		}
 	}
 	return out, nil
+}
+
+// upperListing reads the upper entries of n and their attributes. It reports false when a node left between the
+// two reads or the store moved on, and the caller reads again. The pass that holds the view still always ends.
+func (f *FS) upperListing(n *node, last bool) ([]DirEntry, map[string]bool, bool, error) {
+	var out []DirEntry
+	named := map[string]bool{}
+	u := n.unode.Load()
+	if u == 0 {
+		return out, named, true, nil
+	}
+	seq := f.st.Seq()
+	es, err := f.st.ReadDir(u)
+	if err != nil {
+		return nil, nil, false, errno(err)
+	}
+	f.at(PointRead)
+	for _, e := range es {
+		named[e.Name] = true
+		if e.Whiteout {
+			continue
+		}
+		a, err := f.st.GetAttr(e.Unode)
+		if errors.Is(err, fs.ErrNotExist) && !last {
+			return nil, nil, false, nil
+		}
+		if err != nil {
+			return nil, nil, false, errno(err)
+		}
+		out = append(out, DirEntry{Name: e.Name, Attr: f.upperAttr(fromStore(e.Kind), a)})
+	}
+	return out, named, last || f.st.Seq() == seq, nil
 }
 
 // ReadLink returns the target of a symlink.
