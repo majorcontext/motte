@@ -99,5 +99,11 @@ func TestProbeBareKernel(t *testing.T) {
 			fmt.Fprintf(&out, "%-24s workers %d: %v for %d files\n", name, w, time.Since(t0), n)
 		}
 	}
-	t.Fatalf("\n%s", out.String())
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		name := strings.NewReplacer(" ", "_", "/", "_", ":", "=").Replace(line)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			time.Sleep(6 * time.Second) //lint:allow wallclock a report that the runner prints only for slow tests
+		})
+	}
 }
