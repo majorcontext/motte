@@ -6,52 +6,75 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
-var lastFileEviction atomic.Int64
+var lastEviction sync.Map
 
 type cacheFile struct {
 	path string
 	size int64
-	at   int64
+	mod  time.Time
 }
 
-// evictFiles walks the directory, so it runs at most once in 30 seconds.
-func evictFiles(dir string, max int64) {
-	now := time.Now().UnixNano()
-	if last := lastFileEviction.Load(); now-last < int64(30*time.Second) || !lastFileEviction.CompareAndSwap(last, now) {
-		return
-	}
-	evictFilesWhile(dir, func() bool { return Tier2Bytes() > max })
-}
-
-func evictFilesWhile(dir string, over func() bool) {
-	var files []cacheFile
+func cacheFiles(dir string, segments bool) (evictable []cacheFile, total int64) {
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		switch {
 		case err != nil:
 			return nil
 		case d.IsDir():
-			if d.Name() == "seg" || d.Name() == "spool" {
+			if d.Name() == "spool" {
 				return filepath.SkipDir
 			}
-		case !strings.HasPrefix(d.Name(), tmpPrefix):
-			if fi, err := d.Info(); err == nil {
-				files = append(files, cacheFile{p, fi.Size(), fi.ModTime().UnixNano()})
+		case strings.HasPrefix(d.Name(), tmpPrefix):
+		default:
+			fi, err := d.Info()
+			if err != nil {
+				return nil
 			}
+			total += fi.Size()
+			isSeg := filepath.Base(filepath.Dir(p)) == "seg"
+			if isSeg && (!segments || strings.HasSuffix(d.Name(), idxExt) || !hasSidecar(p)) {
+				return nil
+			}
+			evictable = append(evictable, cacheFile{p, fi.Size(), fi.ModTime()})
 		}
 		return nil
 	})
-	slices.SortFunc(files, func(a, b cacheFile) int { return int(a.at - b.at) })
+	return evictable, total
+}
+
+func dirBytes(dir string) int64 {
+	_, total := cacheFiles(dir, false)
+	return total
+}
+
+// evictFiles removes the oldest files of blobs, and the sealed segments when segments is set, until it has freed over
+// bytes, and returns the bytes that it freed. It reads the size of the directory, so it never trusts a counter.
+func evictFiles(dir string, over int64, segments bool) (freed int64) {
+	files, _ := cacheFiles(dir, segments)
+	slices.SortFunc(files, func(a, b cacheFile) int { return a.mod.Compare(b.mod) })
 	for _, f := range files {
-		if !over() {
-			return
+		if freed >= over {
+			break
 		}
-		if os.Remove(f.path) == nil {
-			tier2Written.Add(-f.size)
-			tier2Evictions.Add(1)
+		if os.Remove(f.path) != nil {
+			continue
+		}
+		freed += f.size
+		tier2Evictions.Add(1)
+		if strings.HasSuffix(f.path, segExt) {
+			side := strings.TrimSuffix(f.path, segExt) + idxExt
+			if fi, err := os.Stat(side); err == nil && os.Remove(side) == nil {
+				freed += fi.Size()
+			}
 		}
 	}
+	return freed
+}
+
+func hasSidecar(seg string) bool {
+	_, err := os.Stat(strings.TrimSuffix(seg, segExt) + idxExt)
+	return err == nil
 }

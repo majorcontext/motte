@@ -196,7 +196,7 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		defer close(swept)
 		sweep(filepath.Join(p.StateDir, "cache"))
 	}()
-	go store.Maintain(ctx, store.MaintainOptions{Every: time.Second, Idle: 2 * time.Second, MaxBytes: p.CacheBytes, EvictAfter: swept})
+	go store.Maintain(ctx, store.MaintainOptions{Every: time.Second, Idle: 2 * time.Second, MaxBytes: p.CacheBytes, Dir: filepath.Join(p.StateDir, "cache"), EvictAfter: swept})
 	return s.Serve(l)
 }
 

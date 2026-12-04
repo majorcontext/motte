@@ -1,8 +1,12 @@
 package store_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -327,35 +331,6 @@ func TestEvictingTheOldestSegmentLeavesAnOpenBlobReadableAndDropsTheRest(t *test
 	}
 }
 
-// TestEvictingFilesRemovesTheOldestFirst: a node cache over its budget removes what it fetched longest ago.
-func TestEvictingFilesRemovesTheOldestFirst(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	now := time.Now()
-	for i, name := range []string{"newest", "oldest", "middle"} {
-		p := filepath.Join(dir, "ab", name)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, make([]byte, 10), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		at := now.Add(time.Duration([]int{0, -2, -1}[i]) * time.Hour)
-		if err := os.Chtimes(p, at, at); err != nil {
-			t.Fatal(err)
-		}
-	}
-	total := int64(30)
-	store.EvictFilesWhile(dir, func() bool {
-		defer func() { total -= 10 }()
-		return total > 15
-	})
-	left, _ := filepath.Glob(filepath.Join(dir, "ab", "*"))
-	if len(left) != 1 || filepath.Base(left[0]) != "newest" {
-		t.Errorf("after the eviction %v are left, want only the newest", left)
-	}
-}
-
 // TestACacheFetchesABlobAgainAfterItsSegmentWasEvicted: an evicted blob is a miss, not a failure.
 func TestACacheFetchesABlobAgainAfterItsSegmentWasEvicted(t *testing.T) {
 	t.Parallel()
@@ -380,5 +355,107 @@ func TestACacheFetchesABlobAgainAfterItsSegmentWasEvicted(t *testing.T) {
 	}
 	if st.calls.Load() != 2 {
 		t.Errorf("%d store calls for a blob that was evicted once, want 2", st.calls.Load())
+	}
+}
+
+// TestASegmentRecordThatHoldsAnotherBlobIsNeverServed: the checksum sits beside the bytes, so a record whose bytes and
+// checksum were both replaced by another blob of the same length must still fail against the name of the blob.
+func TestASegmentRecordThatHoldsAnotherBlobIsNeverServed(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	a, bs := openSegs(t, dir), []store.SegBlob{store.NewSegBlob([]byte("aaaaaaaa")), store.NewSegBlob([]byte("bbbbbbbb"))}
+	if _, err := a.Put(bs[:1]); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.Close()
+	segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
+	f, _ := os.OpenFile(segs[0], os.O_RDWR, 0)
+	other := append([]byte("bbbbbbbb"), 0, 0, 0, 0)
+	binary.BigEndian.PutUint32(other[8:], crc32.Checksum([]byte("bbbbbbbb"), crc32.MakeTable(crc32.Castagnoli)))
+	if _, err := f.WriteAt(other, 8+24); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, ok := readSeg(t, openSegs(t, dir), bs[0]); ok {
+		t.Error("a record that holds another blob was served")
+	}
+}
+
+// TestEvictionWorksOnACacheDirectoryThatNoWorkspaceHasMounted: the plugin evicts after its start and after the last
+// unmount, when no cache of the process is open on the directory.
+func TestEvictionWorksOnACacheDirectoryThatNoWorkspaceHasMounted(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s := openSegs(t, filepath.Join(dir, "seg"))
+	if _, err := s.Put(segBlobs(2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	store.EvictTo(-1, dir)
+	if m, _ := filepath.Glob(filepath.Join(dir, "seg", "*")); len(m) != 0 {
+		t.Errorf("%d files of a sealed segment stay after EvictTo with no open cache", len(m))
+	}
+}
+
+// TestTwoNamesAtOneOffsetNeverServeTheWrongBlob: a sidecar that gives two names the same record must not let the first
+// open vouch for the second.
+func TestTwoNamesAtOneOffsetNeverServeTheWrongBlob(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	a, bs := openSegs(t, dir), segBlobs(2)
+	if _, err := a.Put(bs[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	idx, _ := filepath.Glob(filepath.Join(dir, "*.idx"))
+	raw, _ := os.ReadFile(idx[0])
+	rec := raw[16 : 16+32]
+	sha1 := bs[1].SHA()
+	alias := append(append([]byte{}, sha1[:]...), rec[20:]...)
+	body := append(append([]byte{}, raw[:16]...), rec...)
+	body = append(body, alias...)
+	if bytes.Compare(rec[:20], alias[:20]) > 0 {
+		body = append(append(append([]byte{}, raw[:16]...), alias...), rec...)
+	}
+	binary.BigEndian.PutUint32(body[8:], 2)
+	sum := sha256.Sum256(body)
+	_ = os.WriteFile(idx[0], append(body, sum[:]...), 0o644)
+	_ = a.Close()
+	peer := openSegs(t, dir)
+	if _, ok := readSeg(t, peer, bs[0]); !ok {
+		t.Skip("the sidecar was refused as a whole")
+	}
+	if _, ok := readSeg(t, peer, bs[1]); ok {
+		t.Error("the name of another blob was served from a record that holds the first")
+	}
+}
+
+// TestEvictionReadsTheSizeOfTheDirectoryAndRemovesTheOldestFiles: the limit is a limit of the directory, so the
+// eviction must measure it and not trust a counter that other writers and removals change.
+func TestEvictionReadsTheSizeOfTheDirectoryAndRemovesTheOldestFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	now := time.Now()
+	for name, age := range map[string]time.Duration{"newest": 0, "oldest": -2 * time.Hour, "middle": -time.Hour} {
+		p := filepath.Join(dir, "ab", name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, make([]byte, 10), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, now.Add(age), now.Add(age)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.EvictTo(15, dir)
+	left, _ := filepath.Glob(filepath.Join(dir, "ab", "*"))
+	if len(left) != 1 || filepath.Base(left[0]) != "newest" {
+		t.Errorf("after an eviction to 15 bytes of 30, %v are left, want only the newest", left)
 	}
 }

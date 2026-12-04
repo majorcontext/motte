@@ -159,7 +159,7 @@ func runCSI(ctx context.Context, args []string) error {
 	driver := fl.String("driver", "vfs.motte.dev", "CSI driver name")
 	node := fl.String("node-id", "node", "node name")
 	state := fl.String("state", "/var/lib/motte-vfsd", "directory of the blob cache and the overlays")
-	cacheBytes := fl.Int64("cache-bytes", 0, "size of the node blob cache above which the plugin evicts the least recently used blobs; 0 evicts nothing")
+	cacheBytes := fl.Int64("cache-bytes", 0, "size of the node blob cache above which the plugin evicts the least recently used segments and the oldest files; 0 evicts nothing")
 	api := fl.String("api", "", "store base URL")
 	keyFile := fl.String("grant-key-file", "", `file with the JSON {"kid","key"} of the key that signs node grants; key is a PKCS#8 PEM block of an ML-DSA-65 private key (from motte keygen)`)
 	namespaces := fl.String("allowed-namespaces", "", "comma-separated namespaces whose pods may publish a volume; the plugin refuses every other pod")

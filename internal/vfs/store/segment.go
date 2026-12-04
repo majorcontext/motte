@@ -42,6 +42,11 @@ const (
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
+type verifiedKey struct {
+	segKey
+	sha gitpack.SHA
+}
+
 type segKey struct {
 	seg *segment
 	off uint32
@@ -57,13 +62,10 @@ type segment struct {
 	closing atomic.Bool
 	once    sync.Once
 	used    atomic.Int64
-	// countedSeg and countedIdx tell whether the tier-2 figure holds the file: this process wrote it, or the scan of the
-	// start found it.
-	countedSeg, countedIdx bool
-	mm                     []byte
-	idx                    []byte
-	size                   int64
-	recs                   map[gitpack.SHA]segRec
+	mm      []byte
+	idx     []byte
+	size    int64
+	recs    map[gitpack.SHA]segRec
 }
 
 func (g *segment) release() {
@@ -195,6 +197,8 @@ func SealIdle(now time.Time, idle time.Duration) {
 type MaintainOptions struct {
 	Every, Idle time.Duration
 	MaxBytes    int64
+	// Dir is the node cache directory that eviction walks, whether or not a workspace has it mounted.
+	Dir string
 	// EvictAfter, when set, holds the eviction back until it is closed: the size of the cache is known only after the
 	// scan of the start.
 	EvictAfter <-chan struct{}
@@ -210,7 +214,7 @@ func Maintain(ctx context.Context, o MaintainOptions) {
 		case now := <-t.C:
 			SealIdle(now, o.Idle)
 			if o.MaxBytes > 0 && evictReady(o.EvictAfter) {
-				EvictTo(o.MaxBytes)
+				EvictTo(o.MaxBytes, o.Dir)
 			}
 		}
 	}
@@ -236,12 +240,23 @@ func Tier2Evictions() int64 { return tier2Evictions.Load() }
 // EvictTo removes the least recently used sealed segments of the process until Tier2Bytes is at most max, and then the
 // oldest files of blobs. A segment or a file that an open blob uses stays readable until the blob is closed, because
 // the open file keeps it.
-func EvictTo(max int64) {
-	for Tier2Bytes() > max {
+func EvictTo(max int64, dir string) {
+	now := time.Now().UnixNano()
+	if last, ok := lastEviction.Load(dir); ok && now-last.(int64) < int64(30*time.Second) {
+		return
+	}
+	lastEviction.Store(dir, now)
+	total := dirBytes(dir)
+	registered := false
+	for total > max {
 		segRegistry.mu.Lock()
 		var oldest *segStore
 		var at int64
 		for _, e := range segRegistry.m {
+			if filepath.Dir(e.s.dir) != dir {
+				continue
+			}
+			registered = true
 			if u, ok := e.s.oldestUse(); ok && (oldest == nil || u < at) {
 				oldest, at = e.s, u
 			}
@@ -250,20 +265,20 @@ func EvictTo(max int64) {
 		if oldest == nil {
 			break
 		}
-		if !oldest.evictOldest() {
+		freed, ok := oldest.evictOldest()
+		if !ok {
 			break
 		}
+		total -= freed
+		tier2Written.Add(-freed)
 	}
-	if Tier2Bytes() > max {
+	if total > max {
 		segRegistry.mu.Lock()
-		var dirs []string
-		for d := range segRegistry.m {
-			dirs = append(dirs, filepath.Dir(d))
+		for _, e := range segRegistry.m {
+			registered = registered || filepath.Dir(e.s.dir) == dir
 		}
 		segRegistry.mu.Unlock()
-		for _, d := range dirs {
-			evictFiles(d, max)
-		}
+		tier2Written.Add(-evictFiles(dir, total-max, !registered))
 	}
 }
 
@@ -282,7 +297,7 @@ func (s *segStore) oldestUse() (int64, bool) {
 // evictOldest removes the sealed segment that was used least recently. It reports false when there is none, and when
 // it cannot remove the file of the segment, which then stays a candidate. The file of the segment goes first, so a peer
 // that finds the index of a removed segment finds no segment to recover.
-func (s *segStore) evictOldest() bool {
+func (s *segStore) evictOldest() (int64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	at := -1
@@ -292,21 +307,22 @@ func (s *segStore) evictOldest() bool {
 		}
 	}
 	if at < 0 {
-		return false
+		return 0, false
 	}
 	g := s.sealed[at]
+	var freed int64
 	if err := os.Remove(s.path(g.name, segExt)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false
-	} else if err == nil && g.countedSeg {
-		tier2Written.Add(-g.size)
+		return 0, false
+	} else if err == nil {
+		freed = g.size
 	}
-	if err := os.Remove(s.path(g.name, idxExt)); err == nil && g.countedIdx {
-		tier2Written.Add(-int64(len(g.mm)))
+	if err := os.Remove(s.path(g.name, idxExt)); err == nil {
+		freed += int64(len(g.mm))
 	}
 	s.sealed = slices.Delete(s.sealed, at, at+1)
 	g.closing.Store(true)
 	s.verified.Range(func(k, _ any) bool {
-		if k.(segKey).seg == g {
+		if k.(verifiedKey).seg == g {
 			s.verified.Delete(k)
 		}
 		return true
@@ -316,7 +332,7 @@ func (s *segStore) evictOldest() bool {
 	if g.refs.Load() == 0 {
 		g.release()
 	}
-	return true
+	return freed, true
 }
 
 func (s *segStore) sealIdle(now time.Time, idle time.Duration) {
@@ -414,7 +430,7 @@ func (s *segStore) mapIndex(name string, f *os.File) (*segment, error) {
 		_ = syscall.Munmap(mm)
 		return nil, errors.New("store: the segment index does not match its checksum")
 	}
-	g := &segment{name: name, f: f, mm: mm, idx: body[idxHead:], size: si.Size(), countedSeg: si.ModTime().Before(processStart), countedIdx: xi.ModTime().Before(processStart)}
+	g := &segment{name: name, f: f, mm: mm, idx: body[idxHead:], size: si.Size()}
 	g.used.Store(time.Now().UnixNano())
 	for i := range n {
 		b := g.idx[i*idxRec+len(gitpack.SHA{}):]
@@ -490,7 +506,6 @@ func (s *segStore) recover(name string) (*segment, error) {
 		_ = f.Close()
 		return g, err
 	}
-	g.countedIdx = true
 	return g, nil
 }
 
@@ -617,7 +632,7 @@ func (s *segStore) sealLocked() error {
 	if err != nil {
 		return err
 	}
-	a.mm, a.idx, a.recs, a.countedSeg, a.countedIdx = g.mm, g.idx, nil, true, true
+	a.mm, a.idx, a.recs = g.mm, g.idx, nil
 	a.used.Store(time.Now().UnixNano())
 	s.sealed = append(s.sealed, a)
 	s.active = nil
@@ -668,14 +683,15 @@ func (s *segStore) Open(sha gitpack.SHA) (SegHandle, bool) {
 		return SegHandle{}, false
 	}
 	k := segKey{h.seg, uint32(h.Off)}
-	if _, done := s.verified.Load(k); done {
+	vk := verifiedKey{k, sha}
+	if _, done := s.verified.Load(vk); done {
 		return h, true
 	}
 	buf := make([]byte, h.N+recTail)
 	var bad bool
 	if _, err := h.F.ReadAt(buf, h.Off); err != nil {
 		bad = true
-	} else if crc32.Checksum(buf[:h.N], castagnoli) != binary.BigEndian.Uint32(buf[h.N:]) {
+	} else if crc32.Checksum(buf[:h.N], castagnoli) != binary.BigEndian.Uint32(buf[h.N:]) || gitpack.Hash(gitpack.Blob, buf[:h.N]) != sha {
 		bad = true
 	}
 	if bad {
@@ -687,9 +703,9 @@ func (s *segStore) Open(sha gitpack.SHA) (SegHandle, bool) {
 		s.mu.Unlock()
 		return SegHandle{}, false
 	}
-	s.verified.Store(k, struct{}{})
+	s.verified.Store(vk, struct{}{})
 	if h.seg.closing.Load() {
-		s.verified.Delete(k)
+		s.verified.Delete(vk)
 	}
 	return h, true
 }

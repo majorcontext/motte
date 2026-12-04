@@ -37,7 +37,7 @@ kubeletDir: /var/lib/kubelet
 stateDir: /var/lib/motte-vfsd
 
 # cacheBytes is the size of the node blob cache in stateDir above which the plugin evicts the least recently used
-# segments and files, in bytes. The limit is best effort: it counts what this plugin process wrote and found at its start.
+# segments and the oldest files, in bytes. The limit is best effort: the plugin measures the size of the cache directory by a walk at most once in 30 seconds.
 # 0 keeps every blob.
 cacheBytes: 0
 

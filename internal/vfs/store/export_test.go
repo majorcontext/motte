@@ -32,12 +32,10 @@ func NewSegBlob(data []byte) SegBlob { return segBlob{gitpack.Hash(gitpack.Blob,
 
 func (b SegBlob) SHA() gitpack.SHA { return b.sha }
 
-func EvictFilesWhile(dir string, over func() bool) { evictFilesWhile(dir, over) }
-
 func SealCache(c *Cache) error { return c.segs.Seal() }
 
-func EvictOldestSegment(c *Cache) bool { return c.segs.evictOldest() }
+func EvictOldestSegment(c *Cache) bool { _, ok := c.segs.evictOldest(); return ok }
 
-func (s *SegStore) EvictOldest() bool { return s.evictOldest() }
+func (s *SegStore) EvictOldest() bool { _, ok := s.evictOldest(); return ok }
 
 func (c *TreeCache) Add(t *Tree) { c.put(t) }
