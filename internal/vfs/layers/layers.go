@@ -203,6 +203,9 @@ func (s *Service) pack(ctx context.Context, d Declaration) (string, error) {
 	if s.live(key) {
 		return key, nil
 	}
+	if s.ctx.Err() != nil {
+		return "", ErrClosed
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
