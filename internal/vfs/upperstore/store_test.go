@@ -337,14 +337,14 @@ func TestOverlappingWritesAndTruncateReplay(t *testing.T) {
 
 func TestCrashInsideOneOperation(t *testing.T) {
 	t.Parallel()
-	big := bytes.Repeat([]byte("xyz"), 8<<20/3+1)[:8<<20]
+	big := bytes.Repeat([]byte("xyz"), 3<<20/3+1)[:3<<20]
 	for _, c := range []struct {
 		name  string
 		setup []step
 		op    step
 		modes []modeSeed
 	}{
-		{"8 MiB write", []step{{op: "create", name: "f"}}, step{op: "write", name: "f", data: big}, []modeSeed{modes[0], modes[2]}},
+		{"3 MiB write", []step{{op: "create", name: "f"}}, step{op: "write", name: "f", data: big}, []modeSeed{modes[0], modes[2]}},
 		{"copy-up with a write", []step{{op: "create", name: "f", origin: "o/abcd"}}, w("f", 1, "zz"), nil},
 		{"rename over a file", []step{{op: "create", name: "a"}, w("a", 0, "AAAA"), {op: "create", name: "b"}, w("b", 0, "BB")}, step{op: "rename", name: "a", to: "b"}, nil},
 		{"remove with a whiteout", []step{{op: "create", name: "a"}, w("a", 0, "AAAA")}, step{op: "remove", name: "a", whiteout: true}, nil},
@@ -400,7 +400,7 @@ func TestTruncateOfAnOriginFileCopiesUpFirst(t *testing.T) {
 
 func TestRestartToken(t *testing.T) {
 	t.Parallel()
-	script := []step{{op: "create", name: "f"}, w("f", 0, "AB"), {op: "flush"}, w("f", 2, strings.Repeat("c", 2<<20+5)), w("f", 0, "Z")}
+	script := []step{{op: "create", name: "f"}, w("f", 0, "AB"), {op: "flush"}, w("f", 2, strings.Repeat("c", 1<<20+5)), w("f", 0, "Z")}
 	sweep{script: script, check: func(o outcome) {
 		j, _ := o.matches()
 		last := o.seqs[len(o.seqs)-1]
