@@ -38,6 +38,9 @@ count internal/meta/postgres processes 1
 count internal/vfs/ctl servers 27
 count internal/vfs/ctl schemas 27
 count internal/vfs/ctl processes 1
+count internal/vfs/merged servers 20
+count internal/vfs/merged schemas 20
+count internal/vfs/merged processes 1
 count internal/vfs/layers servers 9
 count internal/vfs/layers schemas 9
 count internal/vfs/layers processes 1
