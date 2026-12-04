@@ -117,6 +117,8 @@ type Store struct {
 	auto    bool
 	bg      sync.WaitGroup
 	bgErr   error
+	bgFails int
+	retryAt time.Time
 	rec     recovery
 	copyups map[string]uint64
 	refs    refs
@@ -290,4 +292,11 @@ func (s *Store) pathDirs() []string {
 			return out
 		}
 	}
+}
+
+// Health returns the error of the last background checkpoint, or nil after one succeeded.
+func (s *Store) Health() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.bgErr
 }

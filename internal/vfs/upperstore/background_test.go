@@ -1,8 +1,10 @@
 package upperstore_test
 
 import (
+	"errors"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/coder/quartz"
 
@@ -11,8 +13,13 @@ import (
 
 func openSmall(t *testing.T, d *upperstore.FakeDisk) *upperstore.Store {
 	t.Helper()
+	return openClock(t, d, quartz.NewMock(t))
+}
+
+func openClock(t *testing.T, d *upperstore.FakeDisk, clk quartz.Clock) *upperstore.Store {
+	t.Helper()
 	s, err := upperstore.Open(upperstore.Options{Disk: d, Dir: "/u", Base: testBase, BaseCommit: "c1", Boot: "b1",
-		Clock: quartz.NewMock(t), SegmentLimit: 256, CheckpointRecords: 20})
+		Clock: clk, SegmentLimit: 256, CheckpointRecords: 20})
 	ok(t, err)
 	return s
 }
@@ -65,6 +72,45 @@ func TestALongOverwriteLoopDoesNotGrowTheDisk(t *testing.T) {
 		}
 		if v := listing(t, d, "/u/data/00"); len(v) > 2 {
 			t.Fatalf("version files %v: the disk grows", v)
+		}
+		ok(t, s.Close())
+	})
+}
+
+func TestABackgroundCheckpointRetriesAfterABackoffAndHealthClears(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := upperstore.NewFakeDisk()
+		clk := quartz.NewMock(t)
+		s := openClock(t, d, clk)
+		play(t, s, step{op: "create", name: "n"})
+		d.FailSyncDir("/u/snapshot", errBoom)
+		for i := range 25 {
+			play(t, s, w("n", 0, string(rune('a'+i))))
+		}
+		synctest.Wait()
+		if !errors.Is(s.Health(), errBoom) {
+			t.Fatalf("Health %v, want the failure", s.Health())
+		}
+		d.FailSyncDir("/u/snapshot", nil)
+		tries := count(d.Hits(), upperstore.PointAfterCapture)
+		for i := range 25 {
+			play(t, s, w("n", 0, string(rune('a'+i))))
+		}
+		synctest.Wait()
+		if n := count(d.Hits(), upperstore.PointAfterCapture); n != tries {
+			t.Fatalf("a checkpoint started inside the backoff: %d, want %d", n, tries)
+		}
+		for range 6 {
+			clk.Advance(200 * time.Millisecond).MustWait(t.Context())
+		}
+		play(t, s, w("n", 0, "z"))
+		synctest.Wait()
+		if err := s.Health(); err != nil {
+			t.Fatalf("Health %v after a good checkpoint", err)
+		}
+		if j := listing(t, d, "/u/journal"); len(j) > 8 {
+			t.Fatalf("journal %v did not shrink", j)
 		}
 		ok(t, s.Close())
 	})

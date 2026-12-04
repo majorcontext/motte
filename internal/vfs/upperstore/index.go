@@ -23,6 +23,7 @@ type node struct {
 	xattrs         map[string][]byte
 	version        string
 	versionSize    int64
+	versionCRC     uint32
 	floor          int64
 	cut            int64
 	ext            extents
@@ -212,7 +213,7 @@ func (ix *index) applyCopyup(p copyupP) error {
 	if n == nil {
 		return nil
 	}
-	n.version, n.versionSize, n.floor = p.File, p.Size, infinity
+	n.version, n.versionSize, n.versionCRC, n.floor = p.File, p.Size, p.CRC, infinity
 	return nil
 }
 
