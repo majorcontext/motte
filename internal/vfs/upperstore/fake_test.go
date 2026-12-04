@@ -1,7 +1,9 @@
 package upperstore_test
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/majorcontext/motte/internal/vfs/upperstore"
@@ -15,11 +17,22 @@ func write(t *testing.T, d upperstore.Disk, path, s string, sync bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.WriteAt([]byte(s), 0)
+	if _, err := f.WriteAt([]byte(s), 0); err != nil {
+		t.Fatal(err)
+	}
 	if sync {
-		f.Sync()
+		if err := f.Sync(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	f.Close()
+}
+
+func must(t *testing.T, errs ...error) {
+	t.Helper()
+	if err := errors.Join(errs...); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func slurp(t *testing.T, d upperstore.Disk, path string) string {
@@ -46,12 +59,12 @@ func TestFakeDiskCrashDropsWhatNoFlushMadeDurable(t *testing.T) {
 		{"keep", upperstore.KeepAll, "AAzz", "BBBB", "CCCC"},
 	} {
 		d := upperstore.NewFakeDisk()
-		d.MkdirAll("/s")
-		d.SyncDir("/")
+		must(t, d.MkdirAll("/s"), d.SyncDir("/"))
 		write(t, d, "/s/a", "AAAA", true)
-		d.SyncDir("/s")
+		must(t, d.SyncDir("/s"))
 		f, _ := d.Open("/s/a")
-		f.WriteAt([]byte("zz"), 2)
+		_, err := f.WriteAt([]byte("zz"), 2)
+		must(t, err)
 		write(t, d, "/s/b", "BBBB", false)
 		write(t, d, "/s/c", "CCCC", true)
 		d.Crash(c.mode, 1)
@@ -67,12 +80,12 @@ func TestFakeDiskRandomCrashKeepsASeededSubset(t *testing.T) {
 	seen := map[string]bool{}
 	for seed := int64(1); seed <= 40; seed++ {
 		d := upperstore.NewFakeDisk()
-		d.MkdirAll("/s")
-		d.SyncDir("/")
+		must(t, d.MkdirAll("/s"), d.SyncDir("/"))
 		write(t, d, "/s/a", "AAAA", true)
-		d.SyncDir("/s")
+		must(t, d.SyncDir("/s"))
 		f, _ := d.Open("/s/a")
-		f.WriteAt([]byte("zz"), 2)
+		_, err := f.WriteAt([]byte("zz"), 2)
+		must(t, err)
 		d.Crash(upperstore.RandomSubset, seed)
 		d.Restart()
 		got := slurp(t, d, "/s/a")
@@ -112,7 +125,7 @@ func TestDisksRefuseASecondLockAndReadBackSyncedBytes(t *testing.T) {
 		if _, ok := d.(*upperstore.FakeDisk); ok {
 			root = "/s"
 		}
-		d.MkdirAll(root)
+		must(t, d.MkdirAll(root))
 		l, err := d.Lock(root + "/lock")
 		if err != nil {
 			t.Fatal(err)
@@ -125,5 +138,53 @@ func TestDisksRefuseASecondLockAndReadBackSyncedBytes(t *testing.T) {
 		if err := d.SyncDir(root); err != nil || slurp(t, d, root+"/a") != "AB" {
 			t.Errorf("%T: %v %q", d, err, slurp(t, d, root+"/a"))
 		}
+	}
+}
+
+func TestFakeDiskKeepsARemovedDirectoryUntilTheRemovalIsDurable(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	must(t, d.MkdirAll("/s"), d.SyncDir("/"))
+	write(t, d, "/s/a", "AAAA", true)
+	must(t, d.SyncDir("/s"), d.Remove("/s/a"), d.Remove("/s"))
+	d.Crash(upperstore.DropUnflushed, 0)
+	d.Restart()
+	if got := slurp(t, d, "/s/a"); got != "AAAA" {
+		t.Fatalf("the directory came back with %q", got)
+	}
+}
+
+func TestFakeDiskRandomCrashIsReproducibleFromTheSeed(t *testing.T) {
+	t.Parallel()
+	state := func() string {
+		d := upperstore.NewFakeDisk()
+		must(t, d.MkdirAll("/s"), d.SyncDir("/"), d.SyncDir("/s"))
+		for i := range 40 {
+			write(t, d, fmt.Sprintf("/s/f%d", i), "x", false)
+		}
+		d.Crash(upperstore.RandomSubset, 9)
+		d.Restart()
+		es, _ := d.ReadDir("/s")
+		return fmt.Sprint(es)
+	}
+	if a, b := state(), state(); a != b {
+		t.Fatalf("one seed gave two outcomes:\n%s\n%s", a, b)
+	}
+}
+
+func TestFakeDiskFineTearStopsInsideARecordHeader(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	d.SetFineTear(true)
+	must(t, d.MkdirAll("/s"), d.SyncDir("/"))
+	f, err := d.Create("/s/a")
+	must(t, err, d.SyncDir("/s"))
+	d.CrashAt(1, upperstore.KeepAll, 0)
+	if _, err := f.WriteAt(bytes.Repeat([]byte("A"), 600), 0); !errors.Is(err, upperstore.ErrCrashed) {
+		t.Fatalf("write: %v", err)
+	}
+	d.Restart()
+	if got := slurp(t, d, "/s/a"); got != "A" {
+		t.Fatalf("a torn write kept %d bytes", len(got))
 	}
 }

@@ -46,6 +46,8 @@ type FakeDisk struct {
 	mode    CrashMode
 	seed    int64
 	hits    []string
+	fine    bool
+	hook    func(string)
 }
 
 type fakeInode struct {
@@ -116,10 +118,30 @@ func (d *FakeDisk) Restart() {
 	d.gen++
 }
 
-func (d *FakeDisk) Point(name string) error {
+// SetFineTear makes a WriteAt stop at more places: inside a record header, at each 512-byte sector of a small
+// write, and one byte before its end. The default is the middle only.
+func (d *FakeDisk) SetFineTear(on bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.hitLocked(name)
+	d.fine = on
+}
+
+// Hook sets a function that Point calls, without the disk lock, after it counts a point that did not crash.
+func (d *FakeDisk) Hook(f func(name string)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.hook = f
+}
+
+func (d *FakeDisk) Point(name string) error {
+	d.mu.Lock()
+	err := d.hitLocked(name)
+	hook := d.hook
+	d.mu.Unlock()
+	if err == nil && hook != nil {
+		hook(name)
+	}
+	return err
 }
 
 func (d *FakeDisk) hitLocked(name string) error {
@@ -140,7 +162,8 @@ func (d *FakeDisk) crashLocked(mode CrashMode, seed int64) {
 	if mode == KeepAll {
 		return
 	}
-	for _, dir := range d.dirs {
+	for _, path := range slices.Sorted(maps.Keys(d.dirs)) {
+		dir := d.dirs[path]
 		for _, n := range slices.Sorted(maps.Keys(mergeNames(dir.live, dir.durable))) {
 			src := dir.durable
 			if mode == RandomSubset && rnd.IntN(2) == 0 {
@@ -154,7 +177,8 @@ func (d *FakeDisk) crashLocked(mode CrashMode, seed int64) {
 		}
 		dir.durable = maps.Clone(dir.live)
 	}
-	for _, in := range d.inodes {
+	for _, ino := range slices.Sorted(maps.Keys(d.inodes)) {
+		in := d.inodes[ino]
 		b := slices.Clone(in.durable)
 		for _, op := range in.ops {
 			if mode == DropUnflushed || rnd.IntN(2) == 0 {
@@ -308,7 +332,6 @@ func (d *FakeDisk) Remove(path string) error {
 		if len(d.dirs[path].live) > 0 {
 			return errors.New("directory not empty")
 		}
-		delete(d.dirs, path)
 	}
 	delete(parent.live, name)
 	return nil
@@ -406,15 +429,30 @@ func (f *fakeFile) WriteAt(p []byte, off int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	half := len(p) / 2
-	in.do(fakeOp{off: off, data: slices.Clone(p[:half])})
-	if half > 0 {
-		if err := f.d.hitLocked(pointTorn); err != nil {
-			return half, err
+	prev := 0
+	for _, at := range append(f.d.tears(len(p)), len(p)) {
+		in.do(fakeOp{off: off + int64(prev), data: slices.Clone(p[prev:at])})
+		if at < len(p) {
+			if err := f.d.hitLocked(pointTorn); err != nil {
+				return at, err
+			}
+		}
+		prev = at
+	}
+	return len(p), nil
+}
+
+// tears lists the offsets inside a write of n bytes where the disk may stop.
+func (d *FakeDisk) tears(n int) []int {
+	cand := []int{n / 2}
+	if d.fine {
+		cand = []int{1, recHeader - 1, recHeader, recHeader + 1, n / 2, n - 1}
+		for at := 512; n <= 4096 && at < n; at += 512 {
+			cand = append(cand, at)
 		}
 	}
-	in.do(fakeOp{off: off + int64(half), data: slices.Clone(p[half:])})
-	return len(p), nil
+	slices.Sort(cand)
+	return slices.DeleteFunc(slices.Compact(cand), func(at int) bool { return at <= 0 || at >= n })
 }
 
 func (in *fakeInode) do(op fakeOp) {

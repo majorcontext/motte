@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io/fs"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -62,6 +63,8 @@ func run(s *upperstore.Store, st step) error {
 		return s.Rename(root, st.name, root, st.to)
 	case "remove":
 		return s.Remove(root, st.name, st.whiteout)
+	case "renamebase":
+		return s.RenameBase(root, st.name, upperstore.NewNode{Kind: upperstore.KindFile, Mode: 0o644, Origin: st.origin}, root, st.to)
 	}
 	e, err := s.Lookup(root, st.name)
 	if err != nil {
@@ -98,6 +101,9 @@ func (m *model) apply(st step) {
 	case "remove":
 		delete(m.files, st.name)
 		m.white[st.name] = st.whiteout
+	case "renamebase":
+		m.files[st.to] = append([]byte{}, testBase[st.origin]...)
+		m.white[st.name] = true
 	}
 }
 
@@ -148,9 +154,15 @@ func storeDump(t *testing.T, s *upperstore.Store) string {
 	return strings.Join(out, " ")
 }
 
+type cfg struct {
+	limit int64
+	fine  bool
+}
+
 type outcome struct {
 	crashed  int
 	got      string
+	again    string
 	models   []string
 	lo, hi   int
 	seqs     []uint64
@@ -159,10 +171,11 @@ type outcome struct {
 
 // crashRun plays the script, stops the disk at the nth point (none when n is 0, then the power fails at the
 // end), restarts, and returns what replay rebuilt next to the models the replay may equal.
-func crashRun(t *testing.T, script []step, mode upperstore.CrashMode, seed int64, n int, limit int64) outcome {
+func crashRun(t *testing.T, script []step, mode upperstore.CrashMode, seed int64, n int, c cfg) outcome {
 	t.Helper()
 	d := upperstore.NewFakeDisk()
-	s := openStore(t, d, "b1", limit, nil)
+	d.SetFineTear(c.fine)
+	s := openStore(t, d, "b1", c.limit, nil)
 	m := &model{files: map[string][]byte{}, white: map[string]bool{}}
 	o := outcome{models: []string{""}, seqs: []uint64{s.Seq()}, crashed: len(script)}
 	if n > 0 {
@@ -192,8 +205,14 @@ func crashRun(t *testing.T, script []step, mode upperstore.CrashMode, seed int64
 		o.lo = o.crashed
 	}
 	d.Restart()
-	o.restored = openStore(t, d, "b2", limit, nil)
+	o.restored = openStore(t, d, "b2", c.limit, nil)
 	o.got = storeDump(t, o.restored)
+	if err := o.restored.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	d.Crash(upperstore.DropUnflushed, 0)
+	d.Restart()
+	o.again = storeDump(t, openStore(t, d, "b3", c.limit, nil))
 	return o
 }
 
@@ -207,10 +226,11 @@ func (o outcome) matches() (int, bool) {
 }
 
 // points counts the points that the script passes, and those that it passes before its last step.
-func points(t *testing.T, script []step, limit int64) (before, n int) {
+func points(t *testing.T, script []step, c cfg) (before, n int) {
 	t.Helper()
 	d := upperstore.NewFakeDisk()
-	s := openStore(t, d, "b1", limit, nil)
+	d.SetFineTear(c.fine)
+	s := openStore(t, d, "b1", c.limit, nil)
 	start := len(d.Hits())
 	for i, st := range script {
 		if i == len(script)-1 {
@@ -234,7 +254,7 @@ var modes = []modeSeed{{upperstore.KeepAll, 0}, {upperstore.DropUnflushed, 0}, {
 // lastOnly the points of the steps before the last one are left out.
 type sweep struct {
 	script   []step
-	limit    int64
+	cfg      cfg
 	lastOnly bool
 	modes    []modeSeed
 	check    func(o outcome)
@@ -242,7 +262,7 @@ type sweep struct {
 
 func (sw sweep) run(t *testing.T) {
 	t.Helper()
-	before, n := points(t, sw.script, sw.limit)
+	before, n := points(t, sw.script, sw.cfg)
 	if !sw.lastOnly {
 		before = 0
 	}
@@ -255,9 +275,12 @@ func (sw sweep) run(t *testing.T) {
 			if p > 0 && p <= before {
 				continue
 			}
-			o := crashRun(t, sw.script, m.mode, m.seed, p, sw.limit)
+			o := crashRun(t, sw.script, m.mode, m.seed, p, sw.cfg)
 			if _, ok := o.matches(); !ok {
 				t.Fatalf("mode %d seed %d point %d (step %d): replay gave %q, want one of %q", m.mode, m.seed, p, o.crashed, o.got, o.models[o.lo:o.hi+1])
+			}
+			if o.again != o.got {
+				t.Fatalf("mode %d seed %d point %d: a flush and a power loss after the restart changed %q to %q", m.mode, m.seed, p, o.got, o.again)
 			}
 			if sw.check != nil {
 				sw.check(o)
@@ -274,7 +297,7 @@ func TestAcknowledgedOverwriteSurvivesRestart(t *testing.T) {
 	t.Parallel()
 	script := []step{{op: "create", name: "f"}, w("f", 0, "AAAAAAAA"), {op: "flush"}, w("f", 2, "zzz"), {op: "flush"}}
 	sweep{script: script}.run(t)
-	o := crashRun(t, script, upperstore.DropUnflushed, 0, 0, 0)
+	o := crashRun(t, script, upperstore.DropUnflushed, 0, 0, cfg{})
 	if o.got != `f="AAzzzAAA"` {
 		t.Fatalf("after a flush that followed the write: %q", o.got)
 	}
@@ -298,7 +321,7 @@ func TestOverlappingWritesAndTruncateReplay(t *testing.T) {
 		}
 	}
 	sweep{script: script}.run(t)
-	if o := crashRun(t, script, upperstore.KeepAll, 0, 0, 0); o.got != o.models[len(script)] {
+	if o := crashRun(t, script, upperstore.KeepAll, 0, 0, cfg{}); o.got != o.models[len(script)] {
 		t.Fatalf("restart without a crash: %q, want %q", o.got, o.models[len(script)])
 	}
 }
@@ -319,7 +342,7 @@ func TestCrashInsideOneOperation(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			sweep{script: slices.Concat(c.setup, []step{{op: "flush"}, c.op}), lastOnly: true, modes: c.modes}.run(t)
+			sweep{script: slices.Concat(c.setup, []step{{op: "flush"}, c.op}), lastOnly: true, modes: c.modes, cfg: cfg{fine: c.modes == nil}}.run(t)
 		})
 	}
 }
@@ -327,7 +350,7 @@ func TestCrashInsideOneOperation(t *testing.T) {
 func TestFlushMakesNewNamesDurable(t *testing.T) {
 	t.Parallel()
 	script := []step{{op: "create", name: "f", origin: "o/big"}, w("f", 0, "q"), {op: "create", name: "g"}, w("g", 0, "z"), {op: "flush"}}
-	o := crashRun(t, script, upperstore.DropUnflushed, 0, 0, 64)
+	o := crashRun(t, script, upperstore.DropUnflushed, 0, 0, cfg{limit: 64})
 	if want := o.models[len(script)]; o.got != want {
 		t.Fatalf("after a flush and a power loss: %q, want %q", o.got, want)
 	}
@@ -359,10 +382,11 @@ func TestTruncateOfAnOriginFileCopiesUpFirst(t *testing.T) {
 	t.Parallel()
 	script := []step{{op: "create", name: "f", origin: "o/abcd"}, {op: "trunc", name: "f", size: 1}, {op: "trunc", name: "f", size: 4}, w("f", 3, "Z"), {op: "flush"}}
 	for _, mode := range []upperstore.CrashMode{upperstore.KeepAll, upperstore.DropUnflushed} {
-		if o := crashRun(t, script, mode, 0, 0, 0); o.got != `f="A\x00\x00Z"` {
+		if o := crashRun(t, script, mode, 0, 0, cfg{}); o.got != `f="A\x00\x00Z"` {
 			t.Errorf("mode %d: %q", mode, o.got)
 		}
 	}
+	sweep{script: script[:2], lastOnly: true}.run(t)
 }
 
 func TestRestartToken(t *testing.T) {
@@ -370,11 +394,156 @@ func TestRestartToken(t *testing.T) {
 	script := []step{{op: "create", name: "f"}, w("f", 0, "AB"), {op: "flush"}, w("f", 2, strings.Repeat("c", 2<<20+5)), w("f", 0, "Z")}
 	sweep{script: script, check: func(o outcome) {
 		j, _ := o.matches()
-		if j < len(o.seqs) && o.restored.Seq() != o.seqs[j]+1 && (j > 0 || o.restored.Seq() != o.seqs[0]) {
+		last := o.seqs[len(o.seqs)-1]
+		switch {
+		case j >= len(o.seqs) && o.restored.Seq() < last+2:
+			t.Fatalf("seq after restart %d, want above %d for a surviving interrupted operation", o.restored.Seq(), last+1)
+		case j < len(o.seqs) && o.restored.Seq() != o.seqs[j]+1 && (j > 0 || o.restored.Seq() != o.seqs[0]):
 			t.Fatalf("seq after restart %d, want %d after the last replayed operation", o.restored.Seq(), o.seqs[j]+1)
 		}
 		if !strings.HasPrefix(o.restored.Token(), "b2:") {
 			t.Fatalf("token %q has no new boot", o.restored.Token())
 		}
 	}}.run(t)
+}
+
+func TestCopyUpSurvivesAKillThenAFlushThenAPowerLoss(t *testing.T) {
+	t.Parallel()
+	script := []step{{op: "create", name: "f", origin: "o/abcd"}, {op: "flush"}, w("f", 1, "zz")}
+	if o := crashRun(t, script, upperstore.KeepAll, 0, 0, cfg{}); o.got != `f="AzzD"` || o.again != o.got {
+		t.Fatalf("after the kill %q, after a flush and a power loss %q", o.got, o.again)
+	}
+}
+
+func TestOversizedInputsAreRefusedAndLaterRecordsSurvive(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	s := openStore(t, d, "b1", 0, nil)
+	f, err := s.Create(root, "f", upperstore.NewNode{Kind: upperstore.KindFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, err := range map[string]error{
+		"xattr value": s.SetXattr(f, "k", make([]byte, 3<<20)),
+		"xattr name":  s.SetXattr(f, strings.Repeat("k", 300), nil),
+		"entry name":  errOf(s.Create(root, strings.Repeat("n", 300), upperstore.NewNode{Kind: upperstore.KindFile})),
+		"target":      errOf(s.Create(root, "l", upperstore.NewNode{Kind: upperstore.KindSymlink, Target: strings.Repeat("t", 5000)})),
+	} {
+		if !errors.Is(err, upperstore.ErrTooBig) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := run(s, w("f", 0, "ok")); err != nil {
+		t.Fatal(err)
+	}
+	s.Flush()
+	d.Crash(upperstore.DropUnflushed, 0)
+	d.Restart()
+	if got := storeDump(t, openStore(t, d, "b2", 0, nil)); got != `f="ok"` {
+		t.Fatalf("after the restart: %q", got)
+	}
+}
+
+func errOf(_ uint64, err error) error { return err }
+
+func TestRenameOfABaseOnlyEntryIsOneGroup(t *testing.T) {
+	t.Parallel()
+	sweep{script: []step{{op: "flush"}, {op: "renamebase", name: "a", to: "b", origin: "o/abcd"}}, lastOnly: true}.run(t)
+	o := crashRun(t, []step{{op: "renamebase", name: "a", to: "b", origin: "o/abcd"}}, upperstore.KeepAll, 0, 0, cfg{})
+	if o.got != `a=whiteout b="ABCD"` {
+		t.Fatalf("got %q", o.got)
+	}
+}
+
+func TestAPinnedNodeOutlivesItsRemovalUntilTheLastUnpin(t *testing.T) {
+	t.Parallel()
+	for name, drop := range map[string]func(s *upperstore.Store) error{
+		"remove":  func(s *upperstore.Store) error { return s.Remove(root, "f", false) },
+		"replace": func(s *upperstore.Store) error { return s.Rename(root, "g", root, "f") },
+	} {
+		d := upperstore.NewFakeDisk()
+		s := openStore(t, d, "b1", 0, nil)
+		for _, st := range []step{{op: "create", name: "f"}, {op: "create", name: "g"}, w("f", 0, "AB")} {
+			if err := run(s, st); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e, _ := s.Lookup(root, "f")
+		if err := errors.Join(s.Pin(e.Unode), drop(s)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Write(e.Unode, 2, []byte("C")); err != nil {
+			t.Fatalf("%s: write through a pinned node: %v", name, err)
+		}
+		if b, err := s.Read(e.Unode, 0, 9); err != nil || string(b) != "ABC" {
+			t.Fatalf("%s: read %q, %v", name, b, err)
+		}
+		if err := s.Unpin(e.Unode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.GetAttr(e.Unode); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s: the node survived the last unpin: %v", name, err)
+		}
+		d.Crash(upperstore.KeepAll, 0)
+		d.Restart()
+		if got := storeDump(t, openStore(t, d, "b2", 0, nil)); strings.Contains(got, "AB") {
+			t.Fatalf("%s: the pinned node came back after a restart: %q", name, got)
+		}
+	}
+}
+
+func timerRun(t *testing.T, second time.Duration) string {
+	t.Helper()
+	d, clk := upperstore.NewFakeDisk(), quartz.NewMock(t)
+	s := openStore(t, d, "b1", 0, clk)
+	for _, st := range []step{{op: "create", name: "f"}, w("f", 0, "A")} {
+		if err := run(s, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clk.Advance(200 * time.Millisecond).MustWait(context.Background())
+	if err := run(s, w("f", 1, "B")); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(second).MustWait(context.Background())
+	d.Crash(upperstore.DropUnflushed, 0)
+	d.Restart()
+	return storeDump(t, openStore(t, d, "b2", 0, nil))
+}
+
+func TestFlushTimerRearmsAfterItFires(t *testing.T) {
+	t.Parallel()
+	if got := timerRun(t, 199*time.Millisecond); got != `f="A"` {
+		t.Errorf("before the second expiry: %q", got)
+	}
+	if got := timerRun(t, 200*time.Millisecond); got != `f="AB"` {
+		t.Errorf("at the second expiry: %q", got)
+	}
+}
+
+func TestARecordAppendedDuringAFlushIsFlushedByTheNextOne(t *testing.T) {
+	t.Parallel()
+	d, clk := upperstore.NewFakeDisk(), quartz.NewMock(t)
+	s := openStore(t, d, "b1", 0, clk)
+	if err := run(s, step{op: "create", name: "f"}); err != nil {
+		t.Fatal(err)
+	}
+	done := false
+	d.Hook(func(name string) {
+		if name == upperstore.PointBeforeSegmentFsync && !done {
+			done = true
+			if err := run(s, w("f", 0, "X")); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(200 * time.Millisecond).MustWait(context.Background())
+	d.Crash(upperstore.DropUnflushed, 0)
+	d.Restart()
+	if got := storeDump(t, openStore(t, d, "b2", 0, nil)); got != `f="X"` {
+		t.Fatalf("got %q", got)
+	}
 }

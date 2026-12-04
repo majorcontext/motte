@@ -1,7 +1,9 @@
 package upperstore
 
 import (
+	"errors"
 	"io/fs"
+	"math"
 	"slices"
 	"strings"
 )
@@ -71,8 +73,8 @@ func (s *Store) Create(dir uint64, name string, nn NewNode) (uint64, error) {
 		if err != nil {
 			return nil, err
 		}
-		if name == "" || nn.Kind < KindFile || nn.Kind > KindSpecial {
-			return nil, ErrInvalid
+		if err := checkNew(name, nn); err != nil {
+			return nil, err
 		}
 		if e, ok := d.entries[name]; ok && !e.whiteout {
 			return nil, fs.ErrExist
@@ -88,6 +90,16 @@ func (s *Store) Create(dir uint64, name string, nn NewNode) (uint64, error) {
 	return unode, err
 }
 
+func checkNew(name string, nn NewNode) error {
+	switch {
+	case len(name) > maxName || len(nn.Origin) > maxPath || len(nn.Target) > maxPath:
+		return ErrTooBig
+	case name == "" || nn.Kind < KindFile || nn.Kind > KindSpecial:
+		return ErrInvalid
+	}
+	return nil
+}
+
 // Remove deletes an entry. With whiteout it also hides the entry of the base tree, and then the entry may be
 // absent from the upper.
 func (s *Store) Remove(dir uint64, name string, whiteout bool) error {
@@ -95,6 +107,9 @@ func (s *Store) Remove(dir uint64, name string, whiteout bool) error {
 		d, err := s.ix.dir(dir)
 		if err != nil {
 			return nil, err
+		}
+		if len(name) > maxName {
+			return nil, ErrTooBig
 		}
 		e, ok := d.entries[name]
 		if !ok || e.whiteout {
@@ -128,6 +143,9 @@ func (s *Store) Rename(oldDir uint64, oldName string, newDir uint64, newName str
 		if err != nil {
 			return nil, err
 		}
+		if len(newName) > maxName {
+			return nil, ErrTooBig
+		}
 		src, ok := from.entries[oldName]
 		if !ok || src.whiteout || newName == "" {
 			return nil, fs.ErrNotExist
@@ -146,6 +164,49 @@ func (s *Store) Rename(oldDir uint64, oldName string, newDir uint64, newName str
 			replaced = dst.unode
 		}
 		return []payload{renameP{OldDir: oldDir, OldName: oldName, NewDir: newDir, NewName: newName, Replaced: replaced}}, nil
+	})
+}
+
+// RenameBase moves an entry that only the base tree shows. In one operation it makes the entry in the upper at
+// its old name (nn names the base path), moves it, replaces the target, and leaves a whiteout at the old name.
+func (s *Store) RenameBase(oldDir uint64, oldName string, nn NewNode, newDir uint64, newName string) error {
+	return s.mutate(func() ([]payload, error) {
+		from, err := s.ix.dir(oldDir)
+		if err != nil {
+			return nil, err
+		}
+		to, err := s.ix.dir(newDir)
+		if err != nil {
+			return nil, err
+		}
+		if err := errors.Join(checkNew(oldName, nn), checkNew(newName, nn)); err != nil {
+			return nil, err
+		}
+		switch e, ok := from.entries[oldName]; {
+		case ok && e.whiteout:
+			return nil, fs.ErrNotExist
+		case ok:
+			return nil, fs.ErrExist
+		case oldDir == newDir && oldName == newName:
+			return nil, nil
+		}
+		var replaced uint64
+		if dst, ok := to.entries[newName]; ok && !dst.whiteout {
+			if err := s.ix.canReplace(entry{kind: nn.Kind}, dst); err != nil {
+				return nil, err
+			}
+			replaced = dst.unode
+		}
+		if nn.Kind == KindFile && nn.Origin != "" {
+			if _, err := s.baseSize(nn.Origin); err != nil {
+				return nil, err
+			}
+		}
+		return []payload{
+			createP{Dir: oldDir, Name: oldName, Unode: s.ix.next, Kind: nn.Kind, Mode: nn.Mode, Origin: nn.Origin, Target: nn.Target},
+			renameP{OldDir: oldDir, OldName: oldName, NewDir: newDir, NewName: newName, Replaced: replaced},
+			removeP{Dir: oldDir, Name: oldName, Whiteout: true},
+		}, nil
 	})
 }
 
@@ -215,7 +276,7 @@ func (s *Store) Write(unode uint64, off int64, p []byte) error {
 		if err != nil || len(p) == 0 {
 			return nil, err
 		}
-		if off < 0 {
+		if off < 0 || off > math.MaxInt64-int64(len(p)) {
 			return nil, ErrInvalid
 		}
 		var ps []payload
@@ -239,6 +300,9 @@ func (s *Store) Write(unode uint64, off int64, p []byte) error {
 
 func (s *Store) SetXattr(unode uint64, name string, value []byte) error {
 	return s.mutate(func() ([]payload, error) {
+		if len(name) > maxName || len(value) > maxXattr {
+			return nil, ErrTooBig
+		}
 		if s.ix.nodes[unode] == nil {
 			return nil, fs.ErrNotExist
 		}

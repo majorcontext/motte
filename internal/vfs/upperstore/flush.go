@@ -1,20 +1,7 @@
 package upperstore
 
-// pending lists what the next flush must make durable.
-type pending struct {
-	files []string
-	dirs  []string
-	dirty bool
-}
-
-func (p *pending) addDir(d string) {
-	for _, o := range p.dirs {
-		if o == d {
-			return
-		}
-	}
-	p.dirs = append(p.dirs, d)
-}
+// pending says whether records wait for a flush.
+type pending struct{ dirty bool }
 
 type capture struct {
 	pending
@@ -26,9 +13,14 @@ func (s *Store) commit(ps []payload) error {
 	if err := s.failure(); err != nil {
 		return err
 	}
-	seq, locs := s.ix.seq, make([]location, len(ps))
+	seq, locs, recs := s.ix.seq, make([]location, len(ps)), make([][]byte, len(ps))
 	for i, p := range ps {
-		b := encodeRecord(seq+uint64(i)+1, i < len(ps)-1, p)
+		recs[i] = encodeRecord(seq+uint64(i)+1, i < len(ps)-1, p)
+		if len(recs[i])-recHeader > maxPayload {
+			return ErrTooBig
+		}
+	}
+	for i, b := range recs {
 		if err := s.disk.Point(PointBeforeAppend); err != nil {
 			return s.fail(err)
 		}
@@ -79,23 +71,10 @@ func (s *Store) capture() capture {
 	return c
 }
 
-// flushSteps runs the commit boundary: the version files and their directories, then the open segment.
+// flushSteps makes the open segment durable. The version files that its records name are durable already.
 func (s *Store) flushSteps(c capture) error {
 	if err := s.failure(); err != nil {
 		return err
-	}
-	for _, p := range c.files {
-		if err := s.syncVersion(p); err != nil {
-			return s.fail(err)
-		}
-	}
-	for _, d := range c.dirs {
-		if err := s.disk.Point(PointBeforeDirFsync); err != nil {
-			return s.fail(err)
-		}
-		if err := s.disk.SyncDir(d); err != nil {
-			return s.fail(err)
-		}
 	}
 	if !c.dirty {
 		return nil
@@ -114,21 +93,6 @@ func (s *Store) failIf(err error) error {
 		return s.fail(err)
 	}
 	return nil
-}
-
-func (s *Store) syncVersion(path string) error {
-	if err := s.disk.Point(PointBeforeVersionFsync); err != nil {
-		return err
-	}
-	f, err := s.disk.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	return s.disk.Point(PointAfterVersionFsync)
 }
 
 // rotate starts a new segment when the open one is full. It flushes the open segment whole first.
