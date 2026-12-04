@@ -32,7 +32,7 @@ func (v *VFS) Time() time.Time { return v.mtime }
 func (v *VFS) BaseTree() string { return v.base.String() }
 
 // Token is the change token of the upper directory.
-func (v *VFS) Token() (upperdir.Token, error) {
+func (v *VFS) Token() (ctl.Token, error) {
 	if v.upperFS == nil {
 		return upperdir.Token{}, ErrNoUpper
 	}
@@ -40,7 +40,7 @@ func (v *VFS) Token() (upperdir.Token, error) {
 }
 
 // Dirty is the dirty set of the upper directory against the base tree.
-func (v *VFS) Dirty(ctx context.Context) ([]ctl.DirtyEntry, upperdir.Token, error) {
+func (v *VFS) Dirty(ctx context.Context) ([]ctl.DirtyEntry, ctl.Token, error) {
 	if v.upperFS == nil {
 		return nil, upperdir.Token{}, ErrNoUpper
 	}
@@ -67,14 +67,14 @@ func (v *VFS) Stats() ctl.Stats {
 func (v *VFS) Cache() *store.Cache { return v.c }
 
 // Changes lists the files of the upper directory that differ from the base tree.
-func (v *VFS) Changes(ctx context.Context) ([]ctl.ChangeEntry, upperdir.Token, error) {
+func (v *VFS) Changes(ctx context.Context) ([]ctl.ChangeEntry, ctl.Token, error) {
 	return v.upperChanges(ctx)
 }
 
 // upperChanges lists every file of the merged view that differs from the base tree, with the base blob and the
 // blob of the upper file, from one walk of the upper directory. A file of an upper entry is hashed only when the
 // base has its path.
-func (v *VFS) upperChanges(ctx context.Context) ([]ctl.ChangeEntry, upperdir.Token, error) {
+func (v *VFS) upperChanges(ctx context.Context) ([]ctl.ChangeEntry, ctl.Token, error) {
 	if v.upperFS == nil {
 		return nil, upperdir.Token{}, ErrNoUpper
 	}
