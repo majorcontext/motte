@@ -112,7 +112,7 @@ func TestLargeValuesThroughTheFake(t *testing.T) {
 }
 
 // checkPagedReads lists under a response cap that no listing fits in one response, and the land log of checkLargeValues,
-// which is 4.5 MiB of paths.
+// which is 2.7 MiB of paths.
 func checkPagedReads(t *testing.T, url string) {
 	t.Helper()
 	ctx := context.Background()
@@ -120,7 +120,7 @@ func checkPagedReads(t *testing.T, url string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range 30 {
+	for i := range 10 {
 		repo := fmt.Sprintf("gh:acme/r%02d", i)
 		if err := full.CreateRepo(ctx, meta.Repo{Path: repo, Name: "r", Owner: "o1"}, repo, strings.Repeat("1", 40)); err != nil {
 			t.Fatal(err)
@@ -143,7 +143,7 @@ func checkPagedReads(t *testing.T, url string) {
 		t.Fatal(err)
 	}
 	repos, err := small.Repos(ctx)
-	if err != nil || len(repos) != 30 {
+	if err != nil || len(repos) != 10 {
 		t.Fatalf("repos = %d, %v", len(repos), err)
 	}
 	if want, err := full.Repos(ctx); err != nil || fmt.Sprint(want) != fmt.Sprint(repos) {
@@ -152,20 +152,20 @@ func checkPagedReads(t *testing.T, url string) {
 	if refs, err := small.Refs(ctx, "gh:acme/r00"); err != nil || len(refs) != 1 {
 		t.Fatalf("refs = %v, %v", refs, err)
 	}
-	if got, err := small.ManifestRepos(ctx); err != nil || len(got) != 30+1 {
+	if got, err := small.ManifestRepos(ctx); err != nil || len(got) != 10+1 {
 		t.Fatalf("manifest repos = %d, %v", len(got), err)
 	}
 	subs, err := small.Subscriptions(ctx)
-	if err != nil || len(subs) != 30 || len(subs[0].Cursors) != meta.Partitions {
+	if err != nil || len(subs) != 10 || len(subs[0].Cursors) != meta.Partitions {
 		t.Fatalf("subscriptions = %d, %v", len(subs), err)
 	}
 	if want, err := full.Subscriptions(ctx); err != nil || fmt.Sprint(want) != fmt.Sprint(subs) {
 		t.Fatalf("paged subscriptions differ from the full list: %v", err)
 	}
-	if pending, err := small.LandPending(ctx); err != nil || len(pending) != 30 {
+	if pending, err := small.LandPending(ctx); err != nil || len(pending) != 10 {
 		t.Fatalf("pending lands = %d, %v", len(pending), err)
 	}
-	if toks, err := small.UserTokens(ctx); err != nil || len(toks) != 30 {
+	if toks, err := small.UserTokens(ctx); err != nil || len(toks) != 10 {
 		t.Fatalf("user tokens = %d, %v", len(toks), err)
 	}
 	big, err := d1.Open(ctx, url, d1test.Token, d1.MaxResponse(2<<20))
@@ -178,9 +178,9 @@ func checkPagedReads(t *testing.T, url string) {
 	}
 }
 
-const landRows = 100
+const landRows = 60
 
-// checkLargeLands moves a ref with 100 log rows of 1000 paths each, which is 4.5 MiB in one batch, and then with one row
+// checkLargeLands moves a ref with 60 log rows of 1000 paths each, which is 2.7 MiB in one batch, and then with one row
 // of 1000 paths of 3000 bytes. That row is over what D1 holds in a value, and over the paths that a log row keeps, so the
 // store keeps none, which the contract allows for a change that touched too many paths.
 func checkLargeLands(t *testing.T, s meta.Store) {

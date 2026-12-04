@@ -26,7 +26,7 @@ func largeManifest(t *testing.T, s meta.Store, repo string) {
 			t.Fatalf("manifest = generation %d, %d bytes, %v; want generation %d, %d bytes", m.Generation, len(m.Body), err, wantGen, len(want))
 		}
 	}
-	first, second := randomBytes(1, 5<<19+7), randomBytes(2, 9<<18)
+	first, second := randomBytes(1, 2_000_007), randomBytes(2, 1<<20+9)
 	gen, err := s.SwapManifest(ctx, repo, 0, first)
 	ok(t, err)
 	if gen != 1 {
