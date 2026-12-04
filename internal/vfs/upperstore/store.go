@@ -30,6 +30,7 @@ const (
 )
 
 var (
+	ErrDirGone  = fmt.Errorf("upperstore: directory removed: %w", fs.ErrNotExist)
 	ErrNotDir   = errors.New("upperstore: not a directory")
 	ErrNotFile  = errors.New("upperstore: not a regular file")
 	ErrNotEmpty = errors.New("upperstore: directory not empty")

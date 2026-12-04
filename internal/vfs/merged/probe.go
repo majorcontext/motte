@@ -60,6 +60,8 @@ func (f *FS) probe(ctx context.Context, dir *node, name string, kids bool) (foun
 	if u := dir.unode.Load(); u != 0 {
 		e, err := f.st.Lookup(u, name)
 		switch {
+		case errors.Is(err, upperstore.ErrDirGone):
+			return fd, syscall.ENOENT
 		case err == nil && e.Whiteout:
 			fd.whiteout = true
 		case err == nil:

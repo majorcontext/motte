@@ -166,3 +166,19 @@ func TestAPlanNamingAMissingParentFailsCleanly(t *testing.T) {
 		}
 	}
 }
+
+// A plan that fails is rolled back whole: the directory that a provisional step would have touched keeps its
+// times, so no attribute changes without a record.
+func TestAFailedPlanLeavesTheParentTimes(t *testing.T) {
+	t.Parallel()
+	x := newTimesFx(t)
+	x.tick()
+	before, seq := x.attr(root), x.s.Seq()
+	plan := []upperstore.Step{{Parent: root, Name: "n", New: upperstore.NewNode{Kind: upperstore.KindDir}}}
+	if err := x.s.Tx(plan).Write(999, 0, []byte("z")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a write to a missing node answered %v", err)
+	}
+	if after := x.attr(root); after != before || x.s.Seq() != seq {
+		t.Fatalf("root is %+v after the failed plan, was %+v", after, before)
+	}
+}

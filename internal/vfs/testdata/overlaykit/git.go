@@ -18,11 +18,20 @@ type Git struct {
 	Dir   string
 	Index string
 	Work  string
+	// Command starts a process; nil means exec.Command. A test passes a counting constructor.
+	Command func(name string, args ...string) *exec.Cmd
+}
+
+func (g Git) command(name string, args ...string) *exec.Cmd {
+	if g.Command != nil {
+		return g.Command(name, args...)
+	}
+	return exec.Command(name, args...)
 }
 
 // Run runs git with stdin and returns its standard output. The error holds the standard error.
 func (g Git) Run(stdin []byte, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+	cmd := g.command("git", args...)
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "GIT_DIR=") && !strings.HasPrefix(kv, "GIT_INDEX_FILE=") && !strings.HasPrefix(kv, "GIT_WORK_TREE=") {
 			cmd.Env = append(cmd.Env, kv)
@@ -51,11 +60,14 @@ func (g Git) Line(args ...string) (string, error) {
 }
 
 // InitBare creates a bare repository at dir.
-func InitBare(dir string) (Git, error) {
-	if out, err := exec.Command("git", "init", "-q", "--bare", dir).CombinedOutput(); err != nil {
+func InitBare(dir string) (Git, error) { return initBare(dir, nil) }
+
+func initBare(dir string, command func(string, ...string) *exec.Cmd) (Git, error) {
+	g := Git{Dir: dir, Command: command}
+	if out, err := g.command("git", "init", "-q", "--bare", dir).CombinedOutput(); err != nil {
 		return Git{}, fmt.Errorf("git init: %w\n%s", err, out)
 	}
-	return Git{Dir: dir}, nil
+	return g, nil
 }
 
 // Init creates a bare repository at dir whose alternates are the object directories in alt, separated by ":".
@@ -118,11 +130,11 @@ func NewOracle(gitdir, shadow, alt, base string) (*Oracle, error) {
 
 // NewShadow makes an empty worktree at shadow, with a repository of its own at gitdir. The caller fills the
 // worktree, and Tree gives its tree. The tree of a plain directory needs no base objects.
-func NewShadow(gitdir, shadow string) (*Oracle, error) {
+func NewShadow(gitdir, shadow string, command func(string, ...string) *exec.Cmd) (*Oracle, error) {
 	if err := os.MkdirAll(shadow, 0o755); err != nil {
 		return nil, err
 	}
-	g, err := InitBare(gitdir)
+	g, err := initBare(gitdir, command)
 	if err != nil {
 		return nil, err
 	}

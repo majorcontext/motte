@@ -11,6 +11,7 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/merged"
 	"github.com/majorcontext/motte/internal/vfs/testdata/overlaykit"
 	"github.com/majorcontext/motte/internal/vfs/upperdir/simkit"
+	"github.com/majorcontext/tools/testcount"
 )
 
 // materialize writes the merged view below dir.
@@ -78,9 +79,10 @@ func TestMergedViewEqualsAPlainDirectory(t *testing.T) {
 			s := simkit.New(seed)
 			x := newFx(t, simLeaves())
 			tmp := t.TempDir()
-			plain, err := overlaykit.NewShadow(filepath.Join(tmp, "p.git"), filepath.Join(tmp, "plain"))
+			git := func(name string, args ...string) *exec.Cmd { return testcount.Command(t, name, args...) }
+			plain, err := overlaykit.NewShadow(filepath.Join(tmp, "p.git"), filepath.Join(tmp, "plain"), git)
 			ok(t, err)
-			view, err := overlaykit.NewShadow(filepath.Join(tmp, "v.git"), filepath.Join(tmp, "view"))
+			view, err := overlaykit.NewShadow(filepath.Join(tmp, "v.git"), filepath.Join(tmp, "view"), git)
 			ok(t, err)
 			x.materialize(plain.Shadow)
 			var ops []string
