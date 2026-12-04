@@ -1,7 +1,6 @@
 package upperstore
 
 import (
-	"errors"
 	"time"
 )
 
@@ -173,7 +172,7 @@ const (
 
 // startCheckpoint starts one background checkpoint when the journal above the recovery snapshot passes a
 // threshold. The caller holds mu. A checkpoint that ends with the journal still over a threshold starts the
-// next one. After a failure the next append over a threshold retries once the backoff has passed on the
+// next one. Checkpoint records its own outcome. After a failure the next append over a threshold retries once the backoff has passed on the
 // injected clock: 1 second, doubled for each failure up to 1 minute.
 func (s *Store) startCheckpoint() {
 	if s.auto || s.closed || (int(s.ix.seq-s.rec.c) < s.ckRecords && s.jbytes < s.ckBytes) || s.clk.Now().Before(s.retryAt) {
@@ -183,18 +182,11 @@ func (s *Store) startCheckpoint() {
 	s.bg.Add(1)
 	go func() {
 		defer s.bg.Done()
-		err := s.Checkpoint()
+		_ = s.Checkpoint()
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.auto = false
-		switch {
-		case err == nil:
-			s.startCheckpoint()
-		case !errors.Is(err, ErrClosed):
-			s.bgErr = err
-			s.retryAt = s.clk.Now().Add(retryDelay(s.bgFails))
-			s.bgFails++
-		}
+		s.startCheckpoint()
 	}()
 }
 

@@ -2,6 +2,7 @@ package upperstore_test
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -186,5 +187,68 @@ func TestAnExplicitCheckpointClearsABackgroundFailure(t *testing.T) {
 		if err := s.Close(); err != nil {
 			t.Fatalf("Close %v after a good checkpoint", err)
 		}
+	})
+}
+
+func TestAnExplicitNoOpCheckpointClearsAFailureOfTheCleanup(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := upperstore.NewFakeDisk()
+		s := openSmall(t, d)
+		play(t, s, step{op: "create", name: "n"})
+		var armed atomic.Bool
+		armed.Store(true)
+		d.Hook(func(name string) {
+			if name == upperstore.PointBeforeSwap && armed.CompareAndSwap(true, false) {
+				d.FailSyncDir("/u/journal", errBoom)
+			}
+		})
+		for i := range 25 {
+			play(t, s, w("n", 0, string(rune('a'+i))))
+		}
+		synctest.Wait()
+		if !errors.Is(s.Health(), errBoom) {
+			t.Fatalf("Health %v, want the failure of the cleanup", s.Health())
+		}
+		d.FailSyncDir("/u/journal", nil)
+		ok(t, s.Checkpoint())
+		if err := s.Health(); err != nil {
+			t.Fatalf("Health %v after a good checkpoint that found nothing to do", err)
+		}
+		ok(t, s.Close())
+	})
+}
+
+func TestAnExplicitCheckpointBehindAFailingBackgroundOneLeavesHealthClear(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := upperstore.NewFakeDisk()
+		s := openSmall(t, d)
+		play(t, s, step{op: "create", name: "n"})
+		var captures atomic.Int32
+		explicit := make(chan error, 1)
+		d.Hook(func(name string) {
+			switch name {
+			case upperstore.PointAfterCapture:
+				if captures.Add(1) == 1 {
+					go func() { explicit <- s.Checkpoint() }()
+				} else {
+					d.FailOpen("", nil)
+				}
+			case upperstore.PointBeforeSnapshotCheck:
+				if captures.Load() == 1 {
+					d.FailOpen("/u/snapshot/", errBoom)
+				}
+			}
+		})
+		for i := range 25 {
+			play(t, s, w("n", 0, string(rune('a'+i))))
+		}
+		synctest.Wait()
+		ok(t, <-explicit)
+		if err := s.Health(); err != nil {
+			t.Fatalf("Health %v: an older failure landed after a newer success", err)
+		}
+		ok(t, s.Close())
 	})
 }
