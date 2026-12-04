@@ -1,0 +1,425 @@
+package layerpack
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/sha1"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"io/fs"
+	"path"
+	"strings"
+	"sync"
+
+	"golang.org/x/sync/errgroup"
+
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/vfs/store"
+)
+
+var (
+	ErrUnsupported = errors.New("layerpack: entry cannot be stored in a tree")
+	ErrChanged     = errors.New("layerpack: file changed while it was read")
+	ErrTooLarge    = errors.New("layerpack: layer is over a limit")
+	ErrEmpty       = errors.New("layerpack: roots hold no file")
+)
+
+// Store is the part of the object store that a pack needs. One PutObjects call must store all its objects or none,
+// as a pack of the store does. A pack puts every blob before any tree, and every tree after the trees below it, so a
+// tree that the store holds never names a missing object.
+type Store interface {
+	Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error)
+	PutObjects(ctx context.Context, objs []gitpack.Object) error
+	PutBlob(ctx context.Context, sha gitpack.SHA, size int64, r io.Reader) error
+}
+
+type Limits struct{ Files, Bytes int64 }
+
+type Options struct {
+	// Mount is where the workspace mounts. An absolute symlink that points below it, outside every root, would
+	// break in another workspace.
+	Mount  string
+	Roots  []string
+	Limits Limits
+	// Workers read files at once. Zero is 8.
+	Workers int
+	// BatchObjects is the most objects of one put. Zero is 4096.
+	BatchObjects int
+}
+
+type Result struct {
+	Tree         gitpack.SHA
+	Files, Bytes int64
+}
+
+const (
+	batchBytes  = 48 << 20
+	symlinkMode = 0o120000
+	dirMode     = 0o40000
+)
+
+type node struct {
+	name     string
+	mode     uint32
+	sha      gitpack.SHA
+	size     int64
+	path     string
+	target   string
+	children []*node
+}
+
+type packer struct {
+	fsys   fs.FS
+	st     Store
+	o      Options
+	files  []*node
+	nfiles int64
+	nbytes int64
+}
+
+// Pack stores the blobs, then the trees, of the files below Options.Roots in fsys, and returns the root tree. It
+// keeps each root at its own path in the tree. A root that does not exist is skipped, and a directory with no file is
+// left out.
+func Pack(ctx context.Context, fsys fs.FS, st Store, o Options) (Result, error) {
+	if o.Workers < 0 || o.BatchObjects < 0 {
+		return Result{}, errors.New("layerpack: negative workers or batch")
+	}
+	p := &packer{fsys: fsys, st: st, o: o}
+	root := &node{mode: dirMode}
+	for _, r := range o.Roots {
+		if _, err := fs.Lstat(fsys, r); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		d, err := p.dir(r)
+		if err != nil {
+			return Result{}, changed(err)
+		}
+		if d != nil {
+			graft(root, strings.Split(r, "/"), d)
+		}
+	}
+	if p.nfiles == 0 {
+		return Result{}, ErrEmpty
+	}
+	if err := p.blobs(ctx); err != nil {
+		return Result{}, changed(err)
+	}
+	k := &sink{p: p, ctx: ctx}
+	if err := encode(root, k); err != nil {
+		return Result{}, err
+	}
+	if err := k.flush(); err != nil {
+		return Result{}, err
+	}
+	return Result{Tree: root.sha, Files: p.nfiles, Bytes: p.nbytes}, nil
+}
+
+// changed reports a path that vanished after Pack saw it as a change of the file system.
+func changed(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %w", ErrChanged, err)
+	}
+	return err
+}
+
+func graft(parent *node, parts []string, d *node) {
+	for _, name := range parts[:len(parts)-1] {
+		var next *node
+		for _, c := range parent.children {
+			if c.name == name {
+				next = c
+			}
+		}
+		if next == nil {
+			next = &node{name: name, mode: dirMode}
+			parent.children = append(parent.children, next)
+		}
+		parent = next
+	}
+	d.name = parts[len(parts)-1]
+	parent.children = append(parent.children, d)
+}
+
+func (p *packer) dir(dir string) (*node, error) {
+	ents, err := fs.ReadDir(p.fsys, dir)
+	if err != nil {
+		return nil, err
+	}
+	d := &node{mode: dirMode}
+	for _, e := range ents {
+		n, err := p.entry(path.Join(dir, e.Name()), e)
+		if err != nil {
+			return nil, err
+		}
+		if n == nil {
+			continue
+		}
+		n.name = e.Name()
+		d.children = append(d.children, n)
+		if l := p.o.Limits; l.Files > 0 && p.nfiles > l.Files || l.Bytes > 0 && p.nbytes > l.Bytes {
+			return nil, fmt.Errorf("%w: %d files, %d bytes", ErrTooLarge, p.nfiles, p.nbytes)
+		}
+	}
+	if len(d.children) == 0 {
+		return nil, nil
+	}
+	return d, nil
+}
+
+func (p *packer) entry(full string, e fs.DirEntry) (*node, error) {
+	info, err := e.Info()
+	if err != nil {
+		return nil, err
+	}
+	m := info.Mode()
+	switch {
+	case m.IsDir():
+		return p.dir(full)
+	case m&fs.ModeSymlink != 0:
+		target, err := fs.ReadLink(p.fsys, full)
+		if err != nil {
+			return nil, err
+		}
+		if path.IsAbs(target) && p.insideMount(path.Clean(target)) {
+			return nil, fmt.Errorf("%w: %s points to %s below the mount", ErrUnsupported, full, target)
+		}
+		return p.file(&node{mode: symlinkMode, target: target, size: int64(len(target))}), nil
+	case m.IsRegular() && m&(fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky) == 0:
+		n := &node{mode: 0o100644, size: info.Size(), path: full}
+		if m&0o100 != 0 {
+			n.mode = 0o100755
+		}
+		return p.file(n), nil
+	}
+	return nil, fmt.Errorf("%w: %s has the mode %v", ErrUnsupported, full, m)
+}
+
+func (p *packer) file(n *node) *node {
+	p.files = append(p.files, n)
+	p.nfiles++
+	p.nbytes += n.size
+	return n
+}
+
+func (p *packer) insideMount(target string) bool {
+	if target != p.o.Mount && !strings.HasPrefix(target, p.o.Mount+"/") {
+		return false
+	}
+	for _, r := range p.o.Roots {
+		if root := p.o.Mount + "/" + r; target == root || strings.HasPrefix(target, root+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *packer) blobs(ctx context.Context) error {
+	g, ctx := errgroup.WithContext(ctx)
+	jobs := make(chan *node)
+	objs := make(chan gitpack.Object)
+	g.Go(func() error {
+		defer close(jobs)
+		for _, n := range p.files {
+			select {
+			case jobs <- n:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+	workers := cmp.Or(p.o.Workers, 8)
+	var running sync.WaitGroup
+	running.Add(workers)
+	for range workers {
+		g.Go(func() error {
+			defer running.Done()
+			for n := range jobs {
+				o, err := p.read(ctx, n)
+				if err != nil {
+					return err
+				}
+				if o.Data == nil {
+					continue
+				}
+				select {
+				case objs <- o:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		})
+	}
+	g.Go(func() error { running.Wait(); close(objs); return nil })
+	g.Go(func() error {
+		k := &sink{p: p, ctx: ctx}
+		for o := range objs {
+			if err := k.add(o); err != nil {
+				return err
+			}
+		}
+		return k.flush()
+	})
+	return g.Wait()
+}
+
+// read sets the SHA of a file. A blob that fits in memory is returned for the batch. A large blob is hashed as a
+// stream and stored from its file at once, so no worker holds it.
+func (p *packer) read(ctx context.Context, n *node) (gitpack.Object, error) {
+	if n.mode == symlinkMode {
+		data := []byte(n.target)
+		n.sha = gitpack.Hash(gitpack.Blob, data)
+		return gitpack.Object{Type: gitpack.Blob, Data: data}, nil
+	}
+	if n.size > gitpack.MaxObjectBytes {
+		return gitpack.Object{}, p.large(ctx, n)
+	}
+	f, err := p.fsys.Open(n.path)
+	if err != nil {
+		return gitpack.Object{}, err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, n.size+1))
+	if err != nil {
+		return gitpack.Object{}, err
+	}
+	if int64(len(data)) != n.size {
+		return gitpack.Object{}, fmt.Errorf("%w: %s", ErrChanged, n.path)
+	}
+	n.sha = gitpack.Hash(gitpack.Blob, data)
+	return gitpack.Object{Type: gitpack.Blob, Data: data}, nil
+}
+
+// checked reads a file and compares its length and hash with the first read, so a file that changed between the
+// two reads of a large blob fails as ErrChanged and never as a store error.
+type checked struct {
+	r    io.Reader
+	h    hash.Hash
+	n    int64
+	size int64
+	want gitpack.SHA
+}
+
+func newChecked(r io.Reader, size int64, want gitpack.SHA) *checked {
+	c := &checked{r: r, h: sha1.New(), size: size, want: want}
+	fmt.Fprintf(c.h, "blob %d\x00", size)
+	return c
+}
+
+func (c *checked) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.n += int64(n)
+	c.h.Write(b[:n])
+	return n, err
+}
+
+func (c *checked) verify(name string) error {
+	if _, err := io.Copy(io.Discard, c); err != nil {
+		return err
+	}
+	var got gitpack.SHA
+	c.h.Sum(got[:0])
+	if c.n != c.size || got != c.want {
+		return fmt.Errorf("%w: %s", ErrChanged, name)
+	}
+	return nil
+}
+
+func (p *packer) large(ctx context.Context, n *node) error {
+	f, err := p.fsys.Open(n.path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	first := newChecked(f, n.size, gitpack.SHA{})
+	if _, err := io.Copy(io.Discard, first); err != nil {
+		return err
+	}
+	first.h.Sum(n.sha[:0])
+	if first.n != n.size {
+		return fmt.Errorf("%w: %s", ErrChanged, n.path)
+	}
+	have, err := p.st.Has(ctx, []gitpack.SHA{n.sha})
+	if err != nil || have[0] {
+		return err
+	}
+	again, err := p.fsys.Open(n.path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = again.Close() }()
+	second := newChecked(again, n.size, n.sha)
+	if err := p.st.PutBlob(ctx, n.sha, n.size, io.LimitReader(second, n.size)); err != nil {
+		return err
+	}
+	return second.verify(n.path)
+}
+
+// sink batches objects for the store. A batch never passes batchBytes or the object limit, except one object alone.
+type sink struct {
+	p     *packer
+	ctx   context.Context
+	batch []gitpack.Object
+	held  int64
+}
+
+func (k *sink) add(o gitpack.Object) error {
+	if len(k.batch) > 0 && (k.held+int64(len(o.Data)) > batchBytes || len(k.batch) >= cmp.Or(k.p.o.BatchObjects, 4096)) {
+		if err := k.flush(); err != nil {
+			return err
+		}
+	}
+	k.batch, k.held = append(k.batch, o), k.held+int64(len(o.Data))
+	return nil
+}
+
+func (k *sink) flush() error {
+	objs := k.batch
+	k.batch, k.held = nil, 0
+	if len(objs) == 0 {
+		return nil
+	}
+	shas := make([]gitpack.SHA, len(objs))
+	for i, o := range objs {
+		shas[i] = gitpack.Hash(o.Type, o.Data)
+	}
+	have, err := k.p.st.Has(k.ctx, shas)
+	if err != nil {
+		return err
+	}
+	var missing []gitpack.Object
+	seen := map[gitpack.SHA]bool{}
+	for i, o := range objs {
+		if !have[i] && !seen[shas[i]] {
+			seen[shas[i]] = true
+			missing = append(missing, o)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return k.p.st.PutObjects(k.ctx, missing)
+}
+
+// encode hands each tree to the sink after the trees below it.
+func encode(n *node, k *sink) error {
+	es := make([]store.Entry, len(n.children))
+	for i, c := range n.children {
+		if c.mode == dirMode {
+			if err := encode(c, k); err != nil {
+				return err
+			}
+		}
+		es[i] = store.Entry{Name: c.name, Mode: c.mode, SHA: c.sha, Size: c.size}
+	}
+	data := store.EncodeTree(es)
+	if len(data) > gitpack.MaxObjectBytes {
+		return fmt.Errorf("%w: a directory of %d entries needs a tree of %d bytes", ErrTooLarge, len(es), len(data))
+	}
+	n.sha = gitpack.Hash(gitpack.Tree, data)
+	return k.add(gitpack.Object{Type: gitpack.Tree, Data: bytes.Clone(data)})
+}
