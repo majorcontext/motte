@@ -295,6 +295,7 @@ type scanned struct {
 	seq  uint64
 	loc  location
 	size int
+	at   int64
 }
 
 // applyRecords applies the complete groups of the segment bytes b above the recovery sequence and returns the
@@ -316,7 +317,7 @@ func (s *Store) applyRecords(b []byte, id uint64) (int64, error) {
 		if err != nil {
 			break
 		}
-		group = append(group, scanned{p, r.Seq, location{id, int64(pos)}, n})
+		group = append(group, scanned{p, r.Seq, location{id, int64(pos)}, n, r.Time})
 		pos, next = pos+n, next+1
 		if r.More {
 			continue
@@ -329,7 +330,7 @@ func (s *Store) applyRecords(b []byte, id uint64) (int64, error) {
 			break
 		}
 		for _, g := range group {
-			if err := s.ix.apply(g.p, g.seq, g.loc); err != nil {
+			if err := s.ix.apply(g.p, g.seq, g.loc, g.at); err != nil {
 				return 0, err
 			}
 			if c, ok := g.p.(copyupP); ok {
