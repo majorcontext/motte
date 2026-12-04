@@ -69,6 +69,7 @@ type delSwitches struct {
 	headsGate    atomic.Pointer[gate]
 	landGate     atomic.Pointer[gate]
 	claimGate    atomic.Pointer[gate]
+	failList     atomic.Pointer[string]
 	leaderEnd    atomic.Pointer[chan struct{}]
 }
 
@@ -142,6 +143,13 @@ func (b delBucket) Delete(ctx context.Context, key, version string) error {
 		return errors.New("bucket down")
 	}
 	return b.Store.Delete(ctx, key, version)
+}
+
+func (b delBucket) List(ctx context.Context, prefix, after string, limit int) ([]string, error) {
+	if p := b.sw.failList.Load(); p != nil && prefix == *p {
+		return nil, errors.New("bucket list stuck")
+	}
+	return b.Store.List(ctx, prefix, after, limit)
 }
 
 func (b delBucket) Create(ctx context.Context, key string, data []byte) (bool, error) {
@@ -543,6 +551,40 @@ func (s *delShared) failedBucketDelete(t *testing.T) {
 	r.finish()
 }
 
+func (s *delShared) stuckList(t *testing.T) {
+	x, y := s.rig(t, "lx"), s.rig(t, "ly")
+	before := x.keys()
+	x.text = x.repo(true)
+	xKeys := slices.DeleteFunc(x.keys(), func(k string) bool { return slices.Contains(before, k) })
+	y.text = y.repo(true)
+	const root = "repos/native/"
+	xKeys = slices.DeleteFunc(xKeys, func(k string) bool { return !strings.HasPrefix(k, "repos/") })
+	prefix := xKeys[0][:len(root)+strings.Index(xKeys[0][len(root):], "/")+1]
+	s.sw.failList.Store(&prefix)
+	defer s.sw.failList.Store(nil)
+	x.deleteRoute(false)
+	y.deleteRoute(false)
+	x.pass(sweepEvery)
+	for _, k := range x.keys() {
+		if strings.HasPrefix(k, prefix) {
+			continue
+		}
+		if strings.Contains(k, y.path) || strings.Contains(k, "ws-ly") {
+			t.Errorf("key %s of the second repository is left while the first list is stuck", k)
+		}
+	}
+	if got := len(x.keys()); got <= len(s.keep) {
+		t.Fatalf("keys = %d with a stuck list, want the keys of the first repository left", got)
+	}
+	s.sw.failList.Store(nil)
+	x.pass(sweepEvery)
+	if got := x.keys(); !slices.Equal(got, s.keep) {
+		t.Errorf("keys after the list recovered = %v, want %v", got, s.keep)
+	}
+	x.finish()
+	y.deleteRoute(true)
+}
+
 func (s *delShared) failedPurge(t *testing.T) {
 	r := s.rig(t, "purge")
 	r.text = r.repo(true)
@@ -741,6 +783,7 @@ func TestRepoDelete(t *testing.T) {
 	s := newDelShared(t)
 	t.Run("removes everything and finishes after the grace", s.removes)
 	t.Run("continues after a failed bucket delete", s.failedBucketDelete)
+	t.Run("continues with the next repository when a list is stuck", s.stuckList)
 	t.Run("continues after a failed purge", s.failedPurge)
 	t.Run("purges one page of rows for each pass", s.pagedPurge)
 	t.Run("answers 401 to node writes held across the tombstone", s.heldNodeWrites)

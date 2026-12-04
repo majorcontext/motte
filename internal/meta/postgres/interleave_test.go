@@ -51,6 +51,7 @@ func TestFencedWritesRacingDeleteRepo(t *testing.T) {
 	t.Run("a fenced write that began before DeleteRepo fails when it commits after it", func(t *testing.T) { writeBeganBeforeDelete(t, s) })
 	now := time.Unix(1_700_000_000, 0)
 	t.Run("a flush that read no workspace writes nothing after a claim, delete and cleanup", func(t *testing.T) { flushResumesAfterCleanup(t, s) })
+	t.Run("a create that read no repo and no tombstone cannot insert after a create, delete and cleanup", func(t *testing.T) { createResumesAfterCleanup(t, s) })
 	for _, c := range racedWrites(now) {
 		t.Run(c.name, func(t *testing.T) { writeRacesDelete(t, s, c, now) })
 	}
@@ -202,5 +203,56 @@ func flushResumesAfterCleanup(t *testing.T, s *postgres.Store) {
 	}
 	if op != "" || snapshot != "" {
 		t.Errorf("scrubbed workspace holds op %q and snapshot %q, want none", op, snapshot)
+	}
+}
+
+func createResumesAfterCleanup(t *testing.T, s *postgres.Store) {
+	const path = "create_repo"
+	rt := "native:" + path
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	reached, gate := make(chan struct{}), make(chan struct{})
+	s.SetAfterFenceHook(func() {
+		s.SetAfterFenceHook(nil)
+		close(reached)
+		<-gate
+	})
+	first := make(chan error, 1)
+	go func() { first <- s.CreateRepo(ctx, meta.Repo{Path: path, Name: "n", Owner: "o"}, rt, sha1) }()
+	<-reached
+	cleaned := make(chan error, 1)
+	go func() {
+		err := s.CreateRepo(ctx, meta.Repo{Path: path, Name: "n", Owner: "o"}, rt, sha1)
+		if err == nil || errors.Is(err, meta.ErrExists) {
+			if _, err = s.DeleteRepo(ctx, path, rt, time.Unix(1_700_000_000, 0)); err == nil {
+				_, err = s.PurgeRepo(ctx, rt, 100, "")
+			}
+		}
+		cleaned <- err
+	}()
+	for waiting := false; !waiting; {
+		select {
+		case err := <-cleaned:
+			cleaned <- err
+			waiting = true
+		default:
+			if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND wait_event = 'advisory')`).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	close(gate)
+	if err := <-first; err != nil {
+		t.Logf("first create = %v", err)
+	}
+	if err := <-cleaned; err != nil {
+		t.Fatal(err)
+	}
+	var row, tombstone bool
+	if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repos WHERE path = $1), EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $2)`, path, rt).Scan(&row, &tombstone); err != nil {
+		t.Fatal(err)
+	}
+	if row && tombstone {
+		t.Error("a repos row exists beside the tombstone of the same repo")
 	}
 }

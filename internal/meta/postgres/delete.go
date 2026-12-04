@@ -33,6 +33,9 @@ func (s *Store) DeleteRepo(ctx context.Context, path, repoText string, now time.
 		return d, fmt.Errorf("postgres: delete repo: %w", err)
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if err := lockRepoIdentity(ctx, tx, path); err != nil {
+		return d, fmt.Errorf("postgres: delete repo: %w", err)
+	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO repo_deletions (repo, deleted_at) SELECT $1::text, $3::timestamptz WHERE EXISTS (SELECT 1 FROM repos WHERE path = $2)
 		ON CONFLICT (repo) DO NOTHING`, repoText, path, now)

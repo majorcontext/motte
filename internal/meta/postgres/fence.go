@@ -34,7 +34,17 @@ func (s *Store) fence(ctx context.Context, tx pgx.Tx, repoText string) error {
 	if deleted {
 		return meta.ErrRepoDeleted
 	}
+	if s.afterFenceHook != nil {
+		s.afterFenceHook()
+	}
 	return nil
+}
+
+// lockRepoIdentity serializes CreateRepo and DeleteRepo of one path, also while the repos row does not exist, which
+// FOR KEY SHARE cannot lock. A hash collision only serializes two paths.
+func lockRepoIdentity(ctx context.Context, tx pgx.Tx, path string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('motte-repo:' || $1, 0))`, path)
+	return err
 }
 
 // fenced runs fn in one transaction that starts with the fence of each non-empty repo.

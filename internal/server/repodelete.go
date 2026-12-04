@@ -76,7 +76,7 @@ func (s *Server) sweepPass(ctx context.Context) {
 	s.pending.Store(int64(len(pending)))
 	for _, d := range pending {
 		if err := s.sweepRepo(ctx, d); err != nil && ctx.Err() == nil {
-			s.logger.ErrorContext(ctx, "repository delete step failed", "repo", d.Repo, "error", logSafe(err))
+			s.logger.WarnContext(ctx, "repository delete step failed", "repo", d.Repo, "error", logSafe(err))
 		}
 	}
 }
@@ -236,7 +236,7 @@ func (s *Server) purgeDeleted(ctx context.Context, repo store.Repo) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sweepBudget)
 	defer cancel()
 	for after, total := "", 0; total < sweepKeys; {
-		last, n, err := s.objects.PurgeRepoKeys(ctx, repo, after, 1000)
+		last, n, err := s.objects.PurgeRepoKeys(ctx, repo, after, min(sweepKeys-total, 1000))
 		if err != nil || n == 0 {
 			break
 		}
