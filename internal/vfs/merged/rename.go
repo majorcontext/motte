@@ -24,9 +24,8 @@ func (f *FS) Rename(ctx context.Context, od Handle, oldName string, nd Handle, n
 	if err := checkName(newName); err != nil {
 		return err
 	}
-	defer f.mutating()()
 	src, dst := &slot{dir: from, name: oldName}, &slot{dir: to, name: newName, kids: true}
-	return f.locked(ctx, []*slot{src, dst}, func() error { return f.renameLocked(src, dst) })
+	return f.locked(ctx, true, []*slot{src, dst}, func() error { return f.renameLocked(src, dst) })
 }
 
 // below reports whether d is n or lies under it.

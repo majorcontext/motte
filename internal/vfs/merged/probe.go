@@ -54,43 +54,91 @@ func checkName(name string) error {
 	return nil
 }
 
-// probe reads the name in dir. Upper entries and whiteouts come first, then the base tree.
-func (f *FS) probe(ctx context.Context, dir *node, name string, kids bool) (found, error) {
+// seen is what the store says of one name at one moment: the entry and, for an upper entry that is no whiteout,
+// its attributes. gone says that the directory itself is removed or unknown.
+type seen struct {
+	gone bool
+	has  bool
+	e    upperstore.DirEntry
+	attr upperstore.Attr
+}
+
+// errRetry says that a store answer no longer fits an earlier one.
+var errRetry = errors.New("merged: the store changed under a probe")
+
+// look reads the name in dir from the store. A node that is gone between the two reads gives errRetry.
+func (f *FS) look(dir *node, name string) (seen, error) {
+	var sn seen
+	u := dir.unode.Load()
+	if u == 0 {
+		return sn, nil
+	}
+	e, err := f.st.Lookup(u, name)
+	switch {
+	case errors.Is(err, upperstore.ErrDirGone):
+		sn.gone = true
+		return sn, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return sn, nil
+	case err != nil:
+		return sn, errno(err)
+	}
+	sn.has, sn.e = true, e
+	if e.Whiteout {
+		return sn, nil
+	}
+	f.at(PointRead)
+	if sn.attr, err = f.st.GetAttr(e.Unode); errors.Is(err, fs.ErrNotExist) {
+		return sn, errRetry
+	} else if err != nil {
+		return sn, errno(err)
+	}
+	return sn, nil
+}
+
+// sameAs reports whether b answers for the name as a did.
+func (a seen) sameAs(b seen) bool {
+	return a.gone == b.gone && a.has == b.has && a.e == b.e && a.attr.Origin == b.attr.Origin && a.attr.Opaque == b.attr.Opaque && a.attr.Kind == b.attr.Kind
+}
+
+// probe reads the name in dir: the store first, then the base tree for what the store does not hide. It runs
+// without FS.mu, so locked reads the store again under FS.mu and compares. A caller that changes the view needs
+// the base entry of a hidden name too, to decide on a whiteout or an opaque directory.
+func (f *FS) probe(ctx context.Context, dir *node, name string, kids, mut bool) (found, seen, error) {
 	var fd found
-	if u := dir.unode.Load(); u != 0 {
-		e, err := f.st.Lookup(u, name)
-		switch {
-		case errors.Is(err, upperstore.ErrDirGone):
-			return fd, syscall.ENOENT
-		case err == nil && e.Whiteout:
-			fd.whiteout = true
-		case err == nil:
-			fd.upper, fd.unode, fd.kind = true, e.Unode, fromStore(e.Kind)
-		case !errors.Is(err, fs.ErrNotExist):
-			return fd, errno(err)
-		}
+	sn, err := f.look(dir, name)
+	if err != nil || sn.gone {
+		return fd, sn, err
+	}
+	switch {
+	case sn.has && sn.e.Whiteout:
+		fd.whiteout = true
+	case sn.has:
+		fd.upper, fd.unode, fd.kind, fd.attr = true, sn.e.Unode, fromStore(sn.e.Kind), sn.attr
 	}
 	var kid lower.BaseNode
-	if dir.merges() {
-		var err error
+	if dir.merges() && (mut || !sn.has) {
 		switch kid, err = f.v.BaseChild(ctx, dir.base, name); {
 		case err == nil:
 			fd.baseHas = true
 		case !errors.Is(err, fs.ErrNotExist):
-			return fd, errno(err)
+			return fd, sn, errno(err)
 		}
 	}
 	switch {
 	case fd.upper:
-		if err := f.probeUpper(ctx, &fd); err != nil {
-			return fd, err
+		if fd.kind == KindDir && fd.attr.Origin != "" && !fd.attr.Opaque {
+			if fd.base, err = f.v.BaseResolve(ctx, fd.attr.Origin); err != nil {
+				return fd, sn, errno(err)
+			}
+			fd.hasBase = true
 		}
 	case fd.baseHas && !fd.whiteout:
 		fd.lower, fd.kind, fd.base, fd.hasBase = true, kindOf(kid), kid, true
 		if fd.kind == KindSymlink {
 			t, err := f.v.BaseReadLink(ctx, kid)
 			if err != nil {
-				return fd, errno(err)
+				return fd, sn, errno(err)
 			}
 			fd.target = string(t)
 		}
@@ -98,30 +146,14 @@ func (f *FS) probe(ctx context.Context, dir *node, name string, kids bool) (foun
 	if kids && fd.kind == KindDir && fd.hasBase {
 		cs, err := f.v.BaseChildren(ctx, fd.base)
 		if err != nil {
-			return fd, errno(err)
+			return fd, sn, errno(err)
 		}
 		fd.kids = make(map[string]bool, len(cs))
 		for _, c := range cs {
 			fd.kids[c.Path()[lastSlash(c.Path())+1:]] = true
 		}
 	}
-	return fd, nil
-}
-
-// probeUpper reads the attributes of an upper entry and, for a directory that merges the base, its origin node.
-func (f *FS) probeUpper(ctx context.Context, fd *found) error {
-	a, err := f.st.GetAttr(fd.unode)
-	if err != nil {
-		return errno(err)
-	}
-	fd.attr = a
-	if fd.kind == KindDir && a.Origin != "" && !a.Opaque {
-		if fd.base, err = f.v.BaseResolve(ctx, a.Origin); err != nil {
-			return errno(err)
-		}
-		fd.hasBase = true
-	}
-	return nil
+	return fd, sn, nil
 }
 
 type slot struct {
@@ -129,54 +161,66 @@ type slot struct {
 	name string
 	kids bool
 	fd   found
+	sn   seen
 }
 
-// same reports whether the store still answers for the name as the probe saw it.
-func (f *FS) same(s *slot) bool {
-	u := s.dir.unode.Load()
-	if u == 0 {
-		return !s.fd.upper && !s.fd.whiteout
-	}
-	e, err := f.st.Lookup(u, s.name)
-	switch {
-	case errors.Is(err, upperstore.ErrDirGone):
-		return false
-	case err != nil:
-		return !s.fd.upper && !s.fd.whiteout
-	case e.Whiteout:
-		return s.fd.whiteout
-	}
-	return s.fd.upper && e.Unode == s.fd.unode
-}
+// optimisticAttempts is the number of tries of a call that run beside the other calls before one holds them off.
+const optimisticAttempts = 3
 
-const maxAttempts = 64
-
-// locked probes every slot without FS.mu, takes FS.mu, and runs fn when no slot changed in between. fn checks
-// what it needs and changes the store in this one critical section, and reads no base tree.
-func (f *FS) locked(ctx context.Context, slots []*slot, fn func() error) error {
-	for range maxAttempts {
-		for _, s := range slots {
-			fd, err := f.probe(ctx, s.dir, s.name, s.kids)
-			if err != nil {
-				return err
-			}
-			s.fd = fd
+// locked probes every slot without FS.mu, takes FS.mu, reads the store again for every slot, and runs fn when
+// every answer is the one that the probe saw. fn checks what it needs and changes the store in this one critical
+// section, and reads no base tree. A store answer that differs, or an error that only a race explains, probes
+// again. After a few tries the last one takes the gate, which holds every call that changes the view off, so the
+// call always ends with an answer that was true at one sequence. A call that changes the view passes mut, and
+// then holds the gate shared for each try.
+func (f *FS) locked(ctx context.Context, mut bool, slots []*slot, fn func() error) error {
+	for i := 0; i <= optimisticAttempts; i++ {
+		last := i == optimisticAttempts
+		done, err := f.attempt(ctx, mut, last, slots, fn)
+		if done {
+			return err
 		}
-		f.at(PointProbed)
-		f.mu.Lock()
-		fresh := true
-		for _, s := range slots {
-			fresh = fresh && f.same(s)
-		}
-		if !fresh {
-			f.mu.Unlock()
-			continue
-		}
-		err := fn()
-		f.mu.Unlock()
-		return err
 	}
 	return syscall.EAGAIN
+}
+
+func (f *FS) attempt(ctx context.Context, mut, last bool, slots []*slot, fn func() error) (bool, error) {
+	switch {
+	case last:
+		f.gate.Lock()
+		defer f.gate.Unlock()
+	case mut:
+		f.gate.RLock()
+		defer f.gate.RUnlock()
+	}
+	for _, s := range slots {
+		fd, sn, err := f.probe(ctx, s.dir, s.name, s.kids, mut)
+		if errors.Is(err, errRetry) {
+			return false, nil
+		} else if err != nil {
+			return true, err
+		}
+		s.fd, s.sn = fd, sn
+	}
+	f.at(PointProbed)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range slots {
+		sn, err := f.look(s.dir, s.name)
+		if err != nil && !errors.Is(err, errRetry) {
+			return true, err
+		}
+		if err != nil || !s.sn.sameAs(sn) {
+			return false, nil
+		}
+		s.fd.attr = sn.attr
+	}
+	for _, s := range slots {
+		if s.sn.gone {
+			return true, syscall.ENOENT
+		}
+	}
+	return true, fn()
 }
 
 // objFor returns the object of a probed name with one count held. An object that a handle already holds is

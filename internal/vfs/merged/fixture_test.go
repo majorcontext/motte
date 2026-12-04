@@ -3,6 +3,7 @@ package merged_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -36,6 +37,10 @@ func (m memStore) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error)
 	return out, nil
 }
 
+func (m memStore) TreeBulk(context.Context, gitpack.SHA, int) ([]*store.Tree, error) {
+	return nil, errors.New("tree unavailable")
+}
+
 func (m memStore) OpenBlob(_ context.Context, s gitpack.SHA) (int64, io.ReadCloser, error) {
 	b, ok := m.blobs[s]
 	if !ok {
@@ -53,6 +58,15 @@ type dirNode struct {
 // buildBase makes a base tree from leaves. "p" is a file, "p*" an executable and "p@" a symlink whose content is
 // the target. A size in sizes replaces the size of the entry and the blob is not stored.
 func buildBase(t testing.TB, leaves map[string]string, sizes map[string]int64) *lower.VFS {
+	return buildBaseOf(t, leaves, sizes, false)
+}
+
+// coldBase is the base of buildBase with only the root tree in the cache: every other tree is unavailable.
+func coldBase(t testing.TB, leaves map[string]string) *lower.VFS {
+	return buildBaseOf(t, leaves, nil, true)
+}
+
+func buildBaseOf(t testing.TB, leaves map[string]string, sizes map[string]int64, cold bool) *lower.VFS {
 	t.Helper()
 	c := store.NewCache(nil, t.TempDir())
 	ms := memStore{blobs: map[gitpack.SHA][]byte{}}
@@ -94,7 +108,9 @@ func buildBase(t testing.TB, leaves map[string]string, sizes map[string]int64) *
 			es = append(es, store.Entry{Name: name, Mode: 0o40000, SHA: encode(k)})
 		}
 		sha := gitpack.Hash(gitpack.Tree, store.EncodeTree(es))
-		c.AddTree(store.NewTree(sha, es))
+		if !cold || d == root {
+			c.AddTree(store.NewTree(sha, es))
+		}
 		return sha
 	}
 	v, err := lower.New(t.Context(), lower.Config{Store: ms, Cache: c, Tree: encode(root), TreeTime: time.Unix(1700000000, 0), UID: 501, GID: 20})
