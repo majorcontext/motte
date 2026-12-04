@@ -1,12 +1,15 @@
 package server_test
 
 import (
+	"bytes"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/client"
+	"github.com/majorcontext/motte/internal/pktline"
 	"github.com/majorcontext/motte/internal/server"
 	"github.com/majorcontext/motte/meta"
 )
@@ -64,18 +67,9 @@ func (s *delShared) stuckList(t *testing.T) {
 	y.deleteRoute(true)
 }
 
-func (s *delShared) otherReplicaFinished(t *testing.T) {
-	r := s.rig(t, "other")
-	r.text = r.repo(true)
-	ctx := t.Context()
-	read := r.Client(r.ReadGrant(t, r.text))
-	if _, err := read.File(ctx, r.text, r.child, "a"); err != nil {
-		t.Fatal(err)
-	}
-	loaded := server.CacheStats(s.srv)
-	if loaded.OpenPacks == 0 && loaded.IndexResident == 0 {
-		t.Fatal("a read left no local cache entry")
-	}
+// finishElsewhere is the delete and cleanup of the repository on another replica, which leaves this replica's caches.
+func (r *delRig) finishElsewhere() {
+	t, ctx := r.t, r.t.Context()
 	if _, err := r.Meta.DeleteRepo(ctx, r.path, r.text, r.clk.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +83,7 @@ func (s *delShared) otherReplicaFinished(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, k := range r.keys() {
-		if !slices.Contains(s.keep, k) {
+		if !slices.Contains(r.keep, k) {
 			v, err := r.Bucket.Version(ctx, k)
 			if err == nil {
 				err = r.Bucket.Delete(ctx, k, v)
@@ -99,9 +93,102 @@ func (s *delShared) otherReplicaFinished(t *testing.T) {
 			}
 		}
 	}
-	_, err := read.File(ctx, r.text, r.child, "a")
-	refuses(t, err, client.ErrNotFound, 404)
-	if got := server.CacheStats(s.srv); got.OpenPacks >= loaded.OpenPacks && got.IndexResident >= loaded.IndexResident {
-		t.Errorf("cache after the tombstone hit = %+v, want fewer entries than %+v", got, loaded)
+}
+
+func (r *delRig) gitFetch() int {
+	var body bytes.Buffer
+	pw := pktline.NewWriter(&body)
+	pw.Linef("command=fetch\n")
+	pw.Delim()
+	pw.Linef("want %s\n", r.main)
+	pw.Linef("done\n")
+	pw.Flush()
+	req, _ := http.NewRequestWithContext(r.t.Context(), http.MethodPost, r.url+"/git/native/"+r.path+".git/git-upload-pack", &body)
+	req.Header.Set("Git-Protocol", "version=2")
+	req.Header.Set("Authorization", "Bearer "+r.ReadGrant(r.t, r.text))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		r.t.Fatal(err)
 	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+// evictsAfterElsewhere loads the caches with load, finishes the delete elsewhere, and requires that meet leaves the
+// caches with fewer entries.
+func (s *delShared) evictsAfterElsewhere(t *testing.T, id string, load func(r *delRig), meet func(r *delRig)) {
+	r := s.rig(t, id)
+	r.text = r.repo(true)
+	load(r)
+	loaded, ops := server.CacheStats(s.srv), server.OpCacheUsed(s.srv)
+	if loaded.OpenPacks == 0 && loaded.IndexResident == 0 && ops == 0 {
+		t.Fatal("the load left no local cache entry")
+	}
+	r.finishElsewhere()
+	meet(r)
+	got := server.CacheStats(s.srv)
+	if got.OpenPacks >= loaded.OpenPacks && got.IndexResident >= loaded.IndexResident && server.OpCacheUsed(s.srv) >= ops {
+		t.Errorf("caches after the tombstone hit = %+v and %d op bytes, want fewer entries than %+v and %d", got, server.OpCacheUsed(s.srv), loaded, ops)
+	}
+}
+
+func (s *delShared) otherReplicaFinished(t *testing.T) {
+	var read *client.Client
+	s.evictsAfterElsewhere(t, "other", func(r *delRig) {
+		read = r.Client(r.ReadGrant(t, r.text))
+		if _, err := read.File(t.Context(), r.text, r.child, "a"); err != nil {
+			t.Fatal(err)
+		}
+	}, func(r *delRig) {
+		_, err := read.File(t.Context(), r.text, r.child, "a")
+		refuses(t, err, client.ErrNotFound, 404)
+	})
+}
+
+func (s *delShared) gitFinishedElsewhere(t *testing.T) {
+	s.evictsAfterElsewhere(t, "git", func(r *delRig) {
+		if code := r.gitFetch(); code != http.StatusOK {
+			t.Fatalf("fetch = %d", code)
+		}
+	}, func(r *delRig) {
+		if code := r.gitFetch(); code != http.StatusNotFound {
+			t.Errorf("fetch of a deleted repo = %d, want 404", code)
+		}
+	})
+}
+
+func (s *delShared) nodeFinishedElsewhere(t *testing.T) {
+	var node *client.Client
+	s.evictsAfterElsewhere(t, "nodeops", func(r *delRig) {
+		node = r.Client(r.NodeGrant(t, r.ws, 1, r.text))
+		if _, err := node.Op(t.Context(), "operations", delOp); err != nil {
+			t.Fatal(err)
+		}
+	}, func(r *delRig) {
+		before := server.OpCacheUsed(s.srv)
+		_, err := node.OpHeads(t.Context())
+		refuses(t, err, client.ErrUnauthorized, 401)
+		if before == 0 || server.OpCacheUsed(s.srv) >= before {
+			t.Errorf("op cache = %d after the tombstone hit, want less than %d", server.OpCacheUsed(s.srv), before)
+		}
+	})
+}
+
+func (s *delShared) foreignWorkspaceGrant(t *testing.T) {
+	a := s.rig(t, "grant")
+	a.text = a.repo(true)
+	a.deleteRoute(false)
+	ctx := t.Context()
+	node := a.Client(a.NodeGrant(t, a.ws, 1, s.otherText))
+	_, err := node.OpHeads(ctx)
+	refuses(t, err, client.ErrUnauthorized, 401)
+	events, _, err := a.op.Events(ctx, "", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(events, func(e api.Event) bool { return e.Repo == s.otherText }) {
+		t.Error("the events of the live repository are gone after a grant that names a deleted workspace")
+	}
+	a.pass(sweepEvery)
+	a.finish()
 }

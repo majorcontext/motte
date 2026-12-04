@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -125,40 +126,74 @@ func (s *Store) UpdateSubscription(ctx context.Context, sub meta.Subscription) (
 
 var errStaleRepo = errors.New("postgres: subscription repo changed")
 
-// updateSubscription fences the stored repo of the row as well as the requested one, taking both locks in the order of
-// the repo text, and retries when the stored repo changed between the read and the locks.
+// updateSubscription fences the stored repo of the row as well as the requested one. It takes both locks in the order
+// of the repo text, reads the stored repo again under them, and retries when it changed: only a tombstone of a repo
+// that the row still has fails the update.
 func (s *Store) updateSubscription(ctx context.Context, sub meta.Subscription) (meta.Subscription, error) {
-	var stored string
-	if err := s.Pool.QueryRow(ctx, `SELECT repo FROM subscriptions WHERE id = $1`, sub.ID).Scan(&stored); errors.Is(err, pgx.ErrNoRows) {
-		return meta.Subscription{}, meta.ErrNotFound
-	} else if err != nil {
-		return meta.Subscription{}, fmt.Errorf("postgres: update subscription: %w", err)
+	stored, err := s.subscriptionRepo(ctx, s.Pool, sub.ID, "")
+	if err != nil {
+		return meta.Subscription{}, err
+	}
+	if s.afterReadHook != nil {
+		s.afterReadHook()
 	}
 	repos := []string{sub.Repo, stored}
 	slices.Sort(repos)
-	var out meta.Subscription
-	err := s.fenced(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE subscriptions SET url = $2, secret = $3, repo = $4 WHERE id = $1 AND repo = $5`, sub.ID, sub.URL, sub.Secret, sub.Repo, stored)
-		if err != nil {
-			return err
+	repos = slices.DeleteFunc(slices.Compact(repos), func(r string) bool { return r == "" })
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return meta.Subscription{}, fmt.Errorf("postgres: update subscription: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	for _, r := range repos {
+		if path, native := strings.CutPrefix(r, "native:"); native {
+			if err := lockRepoIdentity(ctx, tx, path, true); err != nil {
+				return meta.Subscription{}, opErr("update subscription", err)
+			}
 		}
-		if tag.RowsAffected() == 0 {
-			return errStaleRepo
+	}
+	if now, err := s.subscriptionRepo(ctx, tx, sub.ID, " FOR UPDATE"); err != nil || now != stored {
+		if err == nil {
+			err = errStaleRepo
 		}
-		rows, err := tx.Query(ctx, subscriptionSelect+` WHERE s.id = $1`, sub.ID)
-		if err != nil {
-			return err
-		}
-		out, err = pgx.CollectOneRow(rows, pgx.RowToStructByPos[meta.Subscription])
-		return err
-	}, slices.Compact(repos)...)
-	if errors.Is(err, errStaleRepo) {
 		return meta.Subscription{}, err
 	}
-	if err != nil {
+	for _, r := range repos {
+		if err := s.fence(ctx, tx, r); err != nil {
+			return meta.Subscription{}, opErr("update subscription", err)
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE subscriptions SET url = $2, secret = $3, repo = $4 WHERE id = $1`, sub.ID, sub.URL, sub.Secret, sub.Repo); err != nil {
 		return meta.Subscription{}, opErr("update subscription", err)
 	}
-	return out, nil
+	rows, err := tx.Query(ctx, subscriptionSelect+` WHERE s.id = $1`, sub.ID)
+	if err == nil {
+		var out meta.Subscription
+		if out, err = pgx.CollectOneRow(rows, pgx.RowToStructByPos[meta.Subscription]); err == nil {
+			err = tx.Commit(ctx)
+		}
+		if err == nil {
+			return out, nil
+		}
+	}
+	return meta.Subscription{}, opErr("update subscription", err)
+}
+
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// subscriptionRepo is the stored repo of a subscription, or ErrNotFound. A lock of " FOR UPDATE" holds the row.
+func (s *Store) subscriptionRepo(ctx context.Context, q rowQuerier, id, lock string) (string, error) {
+	var repo string
+	err := q.QueryRow(ctx, `SELECT repo FROM subscriptions WHERE id = $1`+lock, id).Scan(&repo)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", meta.ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("postgres: update subscription: %w", err)
+	}
+	return repo, nil
 }
 
 func (s *Store) Subscriptions(ctx context.Context) ([]meta.Subscription, error) {

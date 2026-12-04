@@ -199,6 +199,9 @@ func (s *Server) gitCall(r *http.Request, c call) (string, error) {
 	}
 	if repo.Prefix == repos.Prefix {
 		if _, err := s.index.Repo(r.Context(), repo.Path); err != nil {
+			if errors.Is(err, meta.ErrRepoDeleted) {
+				s.evictDeleted(r.Context(), repo)
+			}
 			return "", err
 		}
 	} else if refs, err := s.index.Refs(r.Context(), repo.String()); err != nil || len(refs) == 0 {

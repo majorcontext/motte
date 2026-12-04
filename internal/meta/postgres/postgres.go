@@ -19,7 +19,7 @@ import (
 type Store struct {
 	Pool           *pgxpool.Pool
 	fenceHook      func()
-	flushHook      func()
+	afterReadHook  func()
 	afterFenceHook func()
 }
 
@@ -189,8 +189,8 @@ func (s *Store) Report(ctx context.Context, ws string, epoch uint64, repo string
 func (s *Store) Flush(ctx context.Context, ws string, epoch uint64, generation int64, prev, op, snapshot string) error {
 	var repo string
 	err := s.Pool.QueryRow(ctx, `SELECT repo FROM workspaces WHERE id = $1`, ws).Scan(&repo)
-	if s.flushHook != nil {
-		s.flushHook()
+	if s.afterReadHook != nil {
+		s.afterReadHook()
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return sqlcore.FlushLost(ctx, s.probe(), ws, epoch)

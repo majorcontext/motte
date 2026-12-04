@@ -143,7 +143,7 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope,
 		if checkRepo && c.repo.Prefix == repos.Prefix {
 			if _, err := s.index.Repo(r.Context(), c.repo.Path); err != nil {
 				if errors.Is(err, meta.ErrRepoDeleted) {
-					s.forgetDeleted(c.repo)
+					s.evictDeleted(r.Context(), c.repo)
 				}
 				return call{}, err
 			}
@@ -152,7 +152,7 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope,
 	}
 	err = s.index.Live(r.Context(), claims.WS, claims.Epoch, claims.Repo)
 	if errors.Is(err, meta.ErrRepoDeleted) {
-		s.forgetDeleted(c.repo)
+		s.confirmDeleted(r.Context(), c.repo)
 	}
 	return c, authError(err)
 }

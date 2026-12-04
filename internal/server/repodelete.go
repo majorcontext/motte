@@ -36,10 +36,39 @@ func (s *Server) deleteRepo(w http.ResponseWriter, r *http.Request, _ call) erro
 	return nil
 }
 
-// forgetDeleted marks repo as deleted and drops its local caches, which another replica's cleanup cannot reach.
-func (s *Server) forgetDeleted(repo store.Repo) {
-	s.gone.Store(repo.String(), struct{}{})
-	s.objects.Forget(repo, nil)
+// evictDeleted marks repo as deleted and, once for each repo, drops its local caches and those of its workspaces,
+// which the cleanup of another replica cannot reach. The caller has read the tombstone of exactly this repo.
+func (s *Server) evictDeleted(ctx context.Context, repo store.Repo) {
+	text := repo.String()
+	s.gone.Store(text, struct{}{})
+	if _, done := s.evicted.LoadOrStore(text, struct{}{}); done {
+		return
+	}
+	var all []string
+	for after := ""; ; {
+		page, err := s.index.RepoWorkspaces(ctx, text, after, sweepWorkspaces)
+		if err != nil {
+			s.evicted.Delete(text)
+			break
+		}
+		all = append(all, page...)
+		if len(page) < sweepWorkspaces {
+			break
+		}
+		after = page[len(page)-1]
+	}
+	s.objects.Forget(repo, all)
+}
+
+// confirmDeleted evicts repo when meta holds its tombstone. An ErrRepoDeleted that names a workspace or another repo
+// never reaches it.
+func (s *Server) confirmDeleted(ctx context.Context, repo store.Repo) {
+	if repo.Prefix != repos.Prefix {
+		return
+	}
+	if _, err := s.index.Repo(ctx, repo.Path); errors.Is(err, meta.ErrRepoDeleted) {
+		s.evictDeleted(ctx, repo)
+	}
 }
 
 func (s *Server) repoDeleted(ctx context.Context, text string) (bool, error) {
@@ -52,7 +81,7 @@ func (s *Server) repoDeleted(ctx context.Context, text string) (bool, error) {
 	}
 	switch _, err := s.index.Repo(ctx, repo.Path); {
 	case errors.Is(err, meta.ErrRepoDeleted):
-		s.forgetDeleted(repo)
+		s.evictDeleted(ctx, repo)
 		return true, nil
 	case err == nil, errors.Is(err, meta.ErrNotFound):
 		return false, nil

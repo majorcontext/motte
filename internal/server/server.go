@@ -75,6 +75,7 @@ type Server struct {
 	clock      clock.Clock
 	cold       atomic.Bool
 	gone       sync.Map
+	evicted    sync.Map
 	pending    atomic.Int64
 	finished   atomic.Int64
 

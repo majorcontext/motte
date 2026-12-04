@@ -53,6 +53,7 @@ func TestFencedWritesRacingDeleteRepo(t *testing.T) {
 	t.Run("a flush that read no workspace writes nothing after a claim, delete and cleanup", func(t *testing.T) { flushResumesAfterCleanup(t, s) })
 	t.Run("a create that read no repo and no tombstone cannot insert after a create, delete and cleanup", func(t *testing.T) { createResumesAfterCleanup(t, s) })
 	t.Run("a manifest swap that read no repo cannot write after a create, delete and cleanup", func(t *testing.T) { manifestResumesAfterCleanup(t, s) })
+	t.Run("a subscription update that read repo A finds it moved to B before A is deleted", func(t *testing.T) { updateSeesMove(t, s) })
 	for _, c := range racedWrites(now) {
 		t.Run(c.name, func(t *testing.T) { writeRacesDelete(t, s, c, now) })
 	}
@@ -177,8 +178,8 @@ func flushResumesAfterCleanup(t *testing.T, s *postgres.Store) {
 	rt := "native:" + path
 	ctx := newRaceRepo(t, s, path)
 	reached, gate := make(chan struct{}), make(chan struct{})
-	s.SetFlushHook(func() {
-		s.SetFlushHook(nil)
+	s.SetAfterReadHook(func() {
+		s.SetAfterReadHook(nil)
 		close(reached)
 		<-gate
 	})
@@ -269,5 +270,45 @@ func resumesAfterCleanup(t *testing.T, s *postgres.Store, path string, first fun
 	}
 	if violated {
 		t.Error("a row of the repository outlived its delete")
+	}
+}
+
+func updateSeesMove(t *testing.T, s *postgres.Store) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	const a, b = "sub_a", "sub_b"
+	for _, p := range []string{a, b} {
+		if err := s.CreateRepo(ctx, meta.Repo{Path: p, Name: "n", Owner: "o"}, "native:"+p, sha1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sub := meta.Subscription{ID: "move-sub", URL: "https://example.test/h", Secret: "s", Repo: "native:" + a}
+	if _, err := s.CreateSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	reached, gate := make(chan struct{}), make(chan struct{})
+	s.SetAfterReadHook(func() {
+		s.SetAfterReadHook(nil)
+		close(reached)
+		<-gate
+	})
+	done := make(chan error, 1)
+	go func() {
+		moved := sub
+		moved.Repo = ""
+		_, err := s.UpdateSubscription(ctx, moved)
+		done <- err
+	}()
+	<-reached
+	sub.Repo = "native:" + b
+	if _, err := s.UpdateSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteRepo(ctx, a, "native:"+a, time.Unix(1_700_000_000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	close(gate)
+	if err := <-done; err != nil {
+		t.Errorf("update of a subscription that moved to a live repo = %v, want nil", err)
 	}
 }
