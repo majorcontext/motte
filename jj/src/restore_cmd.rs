@@ -246,8 +246,13 @@ async fn rebuild(
 /// because the `.jj` beside it may be half built.
 pub(crate) const REBUILDING: &str = ".jj.rebuilding";
 
-pub(crate) fn linked_root(mount: &Path) -> Option<PathBuf> {
-    std::fs::read_link(mount.join(".jj"))
+pub(crate) fn mount_root(cwd: &Path) -> Option<&Path> {
+    cwd.ancestors()
+        .find(|dir| std::fs::symlink_metadata(dir.join(".jj")).is_ok())
+}
+
+pub(crate) fn linked_root(cwd: &Path) -> Option<PathBuf> {
+    std::fs::read_link(mount_root(cwd)?.join(".jj"))
         .ok()?
         .parent()
         .map(Path::to_owned)
@@ -260,7 +265,6 @@ pub(crate) fn rebuilding(mount: &Path) -> bool {
 /// Sets a broken `.jj` of `jj_root` aside, and marks the rebuild as running. The link of the mount
 /// stays until the new `.jj` is complete, so a crash leaves the way to `jj_root`.
 fn begin_rebuild(mount: &Path, jj_root: &Path) -> Result<std::fs::File, CommandError> {
-    scrub_staged_links(mount, jj_root);
     if let Ok(meta) = std::fs::symlink_metadata(mount.join(".jj"))
         && !meta.file_type().is_symlink()
     {
@@ -276,6 +280,7 @@ fn begin_rebuild(mount: &Path, jj_root: &Path) -> Result<std::fs::File, CommandE
         std::fs::TryLockError::WouldBlock => cmd_err("another rebuild of the .jj is running"),
         std::fs::TryLockError::Error(e) => cmd_err(e),
     })?;
+    scrub_staged_links(mount, jj_root);
     let broken = jj_root.join(".jj");
     if std::fs::symlink_metadata(&broken).is_ok() {
         let stamp = std::time::SystemTime::now()

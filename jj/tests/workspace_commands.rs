@@ -74,7 +74,7 @@ fn lose_jj_dir(f: &Fixture, head: Head) -> Workspace {
         let remote = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
         let has_record = |st: &common::State| {
             st.op_objects
-                .contains_key(&("views".to_owned(), remote[0].clone()))
+                .contains_key(&("views".to_owned(), head_index::record_name(&remote[0])))
         };
         assert!(!has_record(&f.daemon.state.lock().unwrap()), "no record");
     }
@@ -122,7 +122,8 @@ fn a_flush_rebuilds_a_lost_jj_dir_and_stores_every_edit_of_the_mount() {
     let first = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
     let (ok, text) = f.jj_try(&ws.mount, &["st"], &[]);
     assert!(!ok, "the lost repo must make jj fail: {text}");
-    let out = flush(&f, &ws);
+    std::fs::create_dir(ws.mount.join("sub")).unwrap();
+    let out = parse_flush(&f.jj_env(&ws.mount.join("sub"), &["motte", "flush"], &[]));
     assert_ne!(
         [out["op"].as_str().unwrap()],
         first.as_slice(),
@@ -146,6 +147,7 @@ fn a_flush_rebuilds_from_a_head_that_a_command_advanced_and_from_no_head() {
 fn crash_after(f: &Fixture, ws: &Workspace, n: usize) -> bool {
     let start = f.daemon.state.lock().unwrap().log.len();
     let mut cmd = f.command(&ws.mount, &["motte", "flush"], &[]);
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let mut child = cmd.spawn().unwrap();
@@ -154,16 +156,11 @@ fn crash_after(f: &Fixture, ws: &Workspace, n: usize) -> bool {
             break false;
         }
         if f.daemon.state.lock().unwrap().log.len() >= start + n {
-            std::process::Command::new("pkill")
-                .args(["-KILL", "-P", &child.id().to_string()])
-                .status()
-                .unwrap();
-            child.kill().unwrap();
-            break true;
+            break unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) } == 0;
         }
     };
-    child.wait().unwrap();
-    killed
+    let status = child.wait().unwrap();
+    killed && std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL)
 }
 
 /// Catches a recovery that leaves a state that the next flush cannot use: a crash at any request
@@ -178,7 +175,6 @@ fn crash_sweep(head: Head) {
     loop {
         let f = Fixture::with(FakeDaemon::full());
         let ws = lose_jj_dir(&f, head);
-        let recorded = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
         if !crash_after(&f, &ws, n) {
             break;
         }
@@ -188,17 +184,7 @@ fn crash_sweep(head: Head) {
             unstored.is_empty(),
             "n={n} swapped to {unstored:?}: {log:?}"
         );
-        let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush"], &[]);
-        let out = if ok {
-            parse_flush(&text)
-        } else {
-            assert!(text.contains("the store lacks operation"), "{text}");
-            let args = match recorded.first() {
-                Some(op) => vec!["motte", "flush", "--op", op.as_str()],
-                None => vec!["motte", "flush", "--accept-lost-ops"],
-            };
-            parse_flush(&f.jj_env(&ws.mount, &args, &[]))
-        };
+        let out = parse_flush(&f.jj_env(&ws.mount, &["motte", "flush"], &[]));
         assert_stored_with_edit(&f, &ws, &out, "mount2");
         n += stride;
     }

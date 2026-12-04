@@ -67,7 +67,9 @@ async fn rebuild_and_flush(
     if std::env::var_os(REBUILT).is_some() {
         return Err(cmd_err("the rebuilt mount has no jj repo"));
     }
-    let mount = std::fs::canonicalize(helper.cwd()).map_err(cmd_err)?;
+    let cwd = helper.cwd();
+    let mount = crate::restore_cmd::mount_root(cwd).unwrap_or(cwd);
+    let mount = std::fs::canonicalize(mount).map_err(cmd_err)?;
     let jj_root = jj_root_of(helper, args)?;
     let sock = match (&args.sock, std::env::var_os("MOTTE_VFS_SOCK")) {
         (Some(sock), _) => sock.clone(),
@@ -92,11 +94,18 @@ async fn rebuild_and_flush(
         args.accept_lost_ops,
     )
     .await?;
-    let status = std::process::Command::new(std::env::current_exe().map_err(cmd_err)?)
-        .args(std::env::args_os().skip(1))
-        .env(REBUILT, "1")
-        .status()
-        .map_err(cmd_err)?;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&running);
+    let mut child = std::process::Command::new(std::env::current_exe().map_err(cmd_err)?);
+    child.args(std::env::args_os().skip(1)).env(REBUILT, "1");
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut child, move || {
+            match libc::fcntl(fd, libc::F_SETFD, 0) {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        });
+    }
+    let status = child.status().map_err(cmd_err)?;
     if status.success() {
         std::fs::remove_file(jj_root.join(REBUILDING)).map_err(cmd_err)?;
         drop(running);
