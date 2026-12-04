@@ -198,14 +198,17 @@ func TestAnExplicitNoOpCheckpointClearsAFailureOfTheCleanup(t *testing.T) {
 		play(t, s, step{op: "create", name: "n"})
 		var armed atomic.Bool
 		armed.Store(true)
+		written := make(chan struct{})
 		d.Hook(func(name string) {
 			if name == upperstore.PointBeforeSwap && armed.CompareAndSwap(true, false) {
+				<-written
 				d.FailSyncDir("/u/journal", errBoom)
 			}
 		})
 		for i := range 25 {
 			play(t, s, w("n", 0, string(rune('a'+i))))
 		}
+		close(written)
 		synctest.Wait()
 		if !errors.Is(s.Health(), errBoom) {
 			t.Fatalf("Health %v, want the failure of the cleanup", s.Health())
