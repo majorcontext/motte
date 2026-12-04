@@ -27,7 +27,7 @@ func (c CompactionConfig) withDefaults() CompactionConfig {
 }
 
 // Compact runs maintenance of the packs and layers of every repository until ctx ends: it compacts packs, merges
-// layers and deletes retired files. Run it on the writer only. A pass that fails is logged and tried again at the next
+// layers and deletes retired files. Run it on one replica, to avoid repeated work. A pass that fails is logged and tried again at the next
 // pass.
 func (s *Server) Compact(ctx context.Context) {
 	for {
