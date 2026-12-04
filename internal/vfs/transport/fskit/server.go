@@ -29,6 +29,9 @@ type Server struct {
 	conns  map[*conn]struct{}
 	ln     net.Listener
 	closed bool
+	live   int
+	hellos int
+	change chan struct{}
 	wg     sync.WaitGroup
 	dirs   dirState
 }
@@ -38,7 +41,37 @@ func NewServer(ctx context.Context, fs *merged.FS, boot string) (*Server, error)
 	if err != nil {
 		return nil, err
 	}
-	return &Server{fs: fs, boot: boot, rootID: root.FileID, conns: map[*conn]struct{}{}, dirs: newDirState()}, nil
+	return &Server{fs: fs, boot: boot, rootID: root.FileID, conns: map[*conn]struct{}{}, change: make(chan struct{}, 1), dirs: newDirState()}, nil
+}
+
+// Live is the number of connections that completed hello.
+func (s *Server) Live() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.live
+}
+
+// Changes receives a value after Live changed. Values coalesce, so a reader asks Live again.
+func (s *Server) Changes() <-chan struct{} { return s.change }
+
+// Hellos is the number of connections that ever completed hello.
+func (s *Server) Hellos() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hellos
+}
+
+func (s *Server) liveDelta(d int) {
+	s.mu.Lock()
+	s.live += d
+	if d > 0 {
+		s.hellos++
+	}
+	s.mu.Unlock()
+	select {
+	case s.change <- struct{}{}:
+	default:
+	}
 }
 
 // Serve accepts connections on l until Close, and closes l. It returns nil after Close.
@@ -104,6 +137,7 @@ type conn struct {
 
 	mu    sync.Mutex
 	items map[merged.Handle]item
+	live  bool
 }
 
 func newConn(s *Server, nc net.Conn) *conn {
@@ -133,7 +167,11 @@ func (c *conn) run() {
 			c.send(req.ID, fail(req.ID, fskitwire.EINVAL, err.Error()), nil)
 		case req.Op == fskitwire.OpHello:
 			var a any = c.hello(req)
-			_, hello = a.(fskitwire.HelloAnswer)
+			if _, ok := a.(fskitwire.HelloAnswer); ok && !hello {
+				hello = true
+				c.live = true
+				c.s.liveDelta(1)
+			}
 			c.send(req.ID, a, nil)
 		case !hello:
 			c.send(req.ID, fail(req.ID, fskitwire.EINVAL, "the first request must be hello"), nil)
@@ -169,6 +207,9 @@ func (c *conn) finish() {
 	c.s.mu.Lock()
 	delete(c.s.conns, c)
 	c.s.mu.Unlock()
+	if c.live {
+		c.s.liveDelta(-1)
+	}
 }
 
 // send writes one reply. No lock of the index or of the handle table is held: the caller has returned from them.

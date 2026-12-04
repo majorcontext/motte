@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -26,32 +27,62 @@ type fakeMounter struct {
 	mu        sync.Mutex
 	mounts    []string
 	unmounts  int
-	onMount   func(url, dir string) error
+	up        bool
+	onMount   func(ctx context.Context, dir string) error
 	onUnmount func() error
 	ready     func() bool
 }
 
-func (f *fakeMounter) Mount(_ context.Context, url, dir string) error {
+func (f *fakeMounter) Mount(ctx context.Context, url, dir string) error {
 	f.mu.Lock()
 	f.mounts = append(f.mounts, url+" "+dir)
+	hook := f.onMount
 	f.mu.Unlock()
-	if f.onMount != nil {
-		return f.onMount(url, dir)
+	if hook != nil {
+		if err := hook(ctx, dir); err != nil {
+			return err
+		}
 	}
+	f.mu.Lock()
+	f.up = true
+	f.mu.Unlock()
 	return nil
 }
 
 func (f *fakeMounter) Unmount(context.Context, string) error {
 	f.mu.Lock()
 	f.unmounts++
+	hook := f.onUnmount
 	f.mu.Unlock()
-	if f.onUnmount != nil {
-		return f.onUnmount()
+	if hook != nil {
+		if err := hook(); err != nil {
+			return err
+		}
 	}
+	f.mu.Lock()
+	f.up = false
+	f.mu.Unlock()
 	return nil
 }
 
-func (f *fakeMounter) Mounted(string) (bool, error) { return f.ready == nil || f.ready(), nil }
+func (f *fakeMounter) Mounted(string) (bool, error) {
+	f.mu.Lock()
+	up := f.up
+	f.mu.Unlock()
+	return up && (f.ready == nil || f.ready()), nil
+}
+
+func (f *fakeMounter) hook(h func(context.Context, string) error) {
+	f.mu.Lock()
+	f.onMount = h
+	f.mu.Unlock()
+}
+
+func (f *fakeMounter) calls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.mounts...)
+}
 
 type rig struct {
 	t     *testing.T
@@ -60,6 +91,10 @@ type rig struct {
 	disk  *faultDisk
 	m     *fakeMounter
 	sync  func() error
+
+	mu    sync.Mutex
+	atts  []transport.Attachment
+	conns []net.Conn
 }
 
 func newRig(t *testing.T) *rig {
@@ -68,12 +103,21 @@ func newRig(t *testing.T) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(group) })
-	return &rig{t: t, group: group, w: transporttest.NewWorkspace(t, baseLeaves), disk: &faultDisk{Disk: upperstore.NewFakeDisk()}, m: &fakeMounter{}}
+	r := &rig{t: t, group: group, w: transporttest.NewWorkspace(t, baseLeaves), disk: &faultDisk{Disk: upperstore.NewFakeDisk()}, m: &fakeMounter{}}
+	t.Cleanup(func() {
+		for _, a := range r.atts {
+			_ = a.Detach(context.Background())
+		}
+		for _, c := range r.conns {
+			_ = c.Close()
+		}
+		_ = os.RemoveAll(group)
+	})
+	return r
 }
 
-func (r *rig) transport() fskit.Transport {
-	return fskit.Transport{Group: r.group, Merged: merged.Options{Disk: r.disk, Dir: "/u", Boot: "b1"}, Mounter: r.m, SyncFS: r.sync}
+func (r *rig) transport() *fskit.Transport {
+	return fskit.New(fskit.Options{GroupDir: r.group, Merged: merged.Options{Disk: r.disk, Dir: "/u", Boot: "b1"}, Mounter: r.m, SyncFS: r.sync})
 }
 
 func (r *rig) socket() string { return filepath.Join(r.group, fskitwire.SocketName("vol")) }
@@ -84,7 +128,9 @@ func (r *rig) dial() *client {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	r.t.Cleanup(func() { _ = c.Close() })
+	r.mu.Lock()
+	r.conns = append(r.conns, c)
+	r.mu.Unlock()
 	cl := newClient(r.t, c)
 	cl.hello()
 	return cl
@@ -96,6 +142,9 @@ func (r *rig) attach() transport.Attachment {
 	if err != nil {
 		r.t.Fatal(err)
 	}
+	r.mu.Lock()
+	r.atts = append(r.atts, att)
+	r.mu.Unlock()
 	return att
 }
 
@@ -104,7 +153,7 @@ func (r *rig) attach() transport.Attachment {
 func TestAttachServesThenMountsAndDetachUndoesBoth(t *testing.T) {
 	t.Parallel()
 	r := newRig(t)
-	r.m.onMount = func(string, string) error { r.dial(); return nil }
+	r.m.onMount = func(context.Context, string) error { r.dial(); return nil }
 	att := r.attach()
 	if want := "motte://vol " + r.w.Target; len(r.m.mounts) != 1 || r.m.mounts[0] != want || att.Path() != r.w.Target {
 		t.Fatalf("mounts %q and path %q, want %q at the target", r.m.mounts, att.Path(), want)
@@ -123,7 +172,7 @@ func TestAttachServesThenMountsAndDetachUndoesBoth(t *testing.T) {
 func TestFailedMountLeavesNothing(t *testing.T) {
 	t.Parallel()
 	r := newRig(t)
-	r.m.onMount = func(string, string) error { return errors.New("no module") }
+	r.m.onMount = func(context.Context, string) error { return errors.New("no module") }
 	if _, err := r.transport().Attach(t.Context(), r.w); err == nil {
 		t.Fatal("Attach answered nil for a failed mount")
 	}
@@ -140,11 +189,10 @@ func TestFailedMountLeavesNothing(t *testing.T) {
 func TestAttachWaitsUntilThePathIsReadable(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name   string
-		polls  int
-		timers int
-		want   error
-	}{{"readable on the second look", 2, 1, nil}, {"never readable", 1 << 30, 600, transport.ErrUnavailable}} {
+		name  string
+		polls int
+		want  error
+	}{{"readable on the second look", 2, nil}, {"never readable", 1 << 30, transport.ErrUnavailable}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			r := newRig(t)
@@ -162,11 +210,8 @@ func TestAttachWaitsUntilThePathIsReadable(t *testing.T) {
 				}
 				errc <- err
 			}()
-			for range tc.timers {
-				trap.MustWait(t.Context()).MustRelease(t.Context())
-				clk.Advance(50 * time.Millisecond).MustWait(t.Context())
-			}
-			if err := <-errc; !errors.Is(err, tc.want) {
+			err := drive(t, clk, trap, errc)
+			if !errors.Is(err, tc.want) {
 				t.Fatalf("Attach answers %v, want %v", err, tc.want)
 			}
 		})
@@ -229,10 +274,10 @@ func TestDetachRetriesWhatFailed(t *testing.T) {
 
 func TestValidateRefusesWhatCannotHaveASocket(t *testing.T) {
 	t.Parallel()
-	for name, tr := range map[string]fskit.Transport{
-		"no group":        {},
-		"a long group":    {Group: "/" + strings.Repeat("g", 90)},
-		"a bad workspace": {Group: "/tmp"},
+	for name, tr := range map[string]*fskit.Transport{
+		"no group":        fskit.New(fskit.Options{}),
+		"a long group":    fskit.New(fskit.Options{GroupDir: "/" + strings.Repeat("g", 90)}),
+		"a bad workspace": fskit.New(fskit.Options{GroupDir: "/tmp"}),
 	} {
 		w := transporttest.NewWorkspace(t, nil)
 		if name == "a bad workspace" {
@@ -244,5 +289,166 @@ func TestValidateRefusesWhatCannotHaveASocket(t *testing.T) {
 		if _, err := tr.Attach(t.Context(), w); !errors.Is(err, transport.ErrInvalid) {
 			t.Errorf("%s: Attach answers %v, want ErrInvalid", name, err)
 		}
+	}
+}
+
+// recv returns the next value of ch, and fails the test when none comes.
+func recv[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	select {
+	case v := <-ch:
+		return v
+	case <-ctx.Done():
+		t.Fatal("nothing came")
+		panic("unreachable")
+	}
+}
+
+// drive advances the mock clock for every timer that the code under test starts, until done yields.
+func drive[T any](t *testing.T, clk *quartz.Mock, trap *quartz.Trap, done <-chan T) T {
+	t.Helper()
+	limit, stopLimit := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stopLimit()
+	for {
+		calls := make(chan *quartz.Call, 1)
+		ctx, stop := context.WithCancel(limit)
+		go func() {
+			if c, err := trap.Wait(ctx); err == nil {
+				calls <- c
+			}
+		}()
+		select {
+		case v := <-done:
+			stop()
+			return v
+		case <-limit.Done():
+			t.Fatal("the code under test never finished")
+		case call := <-calls:
+			stop()
+			call.MustRelease(t.Context())
+			for left := call.Duration; left > 0; {
+				step := left
+				if next, ok := clk.Peek(); ok {
+					step = min(step, next)
+				}
+				clk.Advance(step).MustWait(t.Context())
+				left -= step
+			}
+		}
+	}
+}
+
+// reattachRig mounts with a fake module that connects on every mount and returns the connections.
+func reattachRig(t *testing.T) (*rig, transport.Attachment, chan *client) {
+	t.Helper()
+	r := newRig(t)
+	conns := make(chan *client, 4)
+	r.m.onMount = func(context.Context, string) error { conns <- r.dial(); return nil }
+	return r, r.attach(), conns
+}
+
+// The extension that ends is not started again, so a daemon that waits for it leaves the volume gone. An edit that
+// the daemon acknowledged must read back from the new connection, and the token must stay.
+func TestLostConnectionMountsAgainAndKeepsAcknowledgedEdits(t *testing.T) {
+	t.Parallel()
+	r, att, conns := reattachRig(t)
+	first := recv(t, conns)
+	n := first.ok(fskitwire.Request{Op: fskitwire.OpCreate, Dir: 2, Type: fskitwire.TypeFile, Name: name("n")}, nil).node()
+	first.ok(fskitwire.Request{Op: fskitwire.OpWrite, Node: n}, []byte("bytes"))
+	dirty, tok, err := att.Dirty(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = first.c.Close()
+	second := recv(t, conns)
+	n2 := second.ok(fskitwire.Request{Op: fskitwire.OpLookup, Dir: 2, Name: name("n")}, nil).node()
+	if got := second.ok(fskitwire.Request{Op: fskitwire.OpRead, Node: n2, Length: 5}, nil).body; string(got) != "bytes" {
+		t.Fatalf("after the new mount n reads %q, want bytes", got)
+	}
+	if d2, t2, err := att.Dirty(t.Context()); err != nil || !reflect.DeepEqual(d2, dirty) || t2 != tok {
+		t.Fatalf("after the new mount dirty is %+v and token %v (%v), want %+v and %v", d2, t2, err, dirty, tok)
+	}
+	if m := r.m.calls(); len(m) != 2 || m[0] != m[1] || att.Path() != r.w.Target {
+		t.Fatalf("mounts %q and path %q, want two mounts at the target", m, att.Path())
+	}
+}
+
+// A path can refuse a mount for a while with "a file with the same name already exists". After the retry window the
+// attachment mounts at a new path and Path reports it.
+func TestBusyPathFallsBackToANewPath(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	clk := quartz.NewMock(t)
+	trap := clk.Trap().NewTimer()
+	defer trap.Close()
+	r.w.Clock = clk
+	conns := make(chan *client, 4)
+	r.m.onMount = func(_ context.Context, dir string) error {
+		var same int
+		for _, c := range r.m.calls() {
+			if strings.HasSuffix(c, " "+r.w.Target) {
+				same++
+			}
+		}
+		if dir == r.w.Target && same > 1 {
+			return errors.New("a file with the same name already exists")
+		}
+		conns <- r.dial()
+		return nil
+	}
+	att := r.attach()
+	_ = recv(t, conns).c.Close()
+	drive(t, clk, trap, conns)
+	eventually(t, func() bool { return att.Path() != r.w.Target })
+	if p := att.Path(); filepath.Dir(p) != filepath.Join(r.w.StateDir, "mount") {
+		t.Fatalf("Path is %q, want a directory under the mount directory of the state", p)
+	}
+}
+
+// A Detach while a mount is under way ends the retry, mounts nothing more and releases the state.
+func TestDetachDuringReattach(t *testing.T) {
+	t.Parallel()
+	r, att, conns := reattachRig(t)
+	entered := make(chan struct{})
+	r.m.hook(func(ctx context.Context, _ string) error {
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	_ = recv(t, conns).c.Close()
+	recv(t, entered)
+	detached := make(chan error, 1)
+	go func() { detached <- att.Detach(t.Context()) }()
+	if err := recv(t, detached); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(r.socket()); !errors.Is(err, os.ErrNotExist) || len(r.m.calls()) != 2 {
+		t.Fatalf("after Detach the socket stat is %v and %d mounts, want no socket and 2", err, len(r.m.calls()))
+	}
+}
+
+// Release unmounts what a dead process left and keeps the state, as direct keeps it. Remove deletes the state.
+func TestReleaseAndRemove(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	tr := r.transport()
+	r.m.up = true
+	if err := os.MkdirAll(r.w.StateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(r.socket(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	held, err := tr.Release(t.Context(), r.w)
+	if _, serr := os.Stat(r.socket()); err != nil || !held || r.m.unmounts != 1 || !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("Release answers %v, %v after %d unmounts and socket stat %v, want held and unmounted without a socket", held, err, r.m.unmounts, serr)
+	}
+	if err := tr.Remove(t.Context(), r.w); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := tr.Release(t.Context(), r.w); err != nil || held {
+		t.Fatalf("after Remove Release answers %v, %v, want not held", held, err)
 	}
 }

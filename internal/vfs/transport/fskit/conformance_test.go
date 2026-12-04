@@ -20,7 +20,7 @@ import (
 
 // conformant gives each attachment a workspace name of its own, because the volumes of one URL cannot mount twice.
 type conformant struct {
-	fskit.Transport
+	*fskit.Transport
 	disk *faultDisk
 	n    *atomic.Int32
 }
@@ -60,6 +60,6 @@ func TestTransportConformance(t *testing.T) {
 	}
 	transporttest.Run(t, func(*testing.T) transport.Transport {
 		d := &faultDisk{Disk: upperstore.OSDisk{}}
-		return conformant{fskit.Transport{Group: group, Merged: merged.Options{Disk: d}}, d, new(atomic.Int32)}
+		return conformant{fskit.New(fskit.Options{GroupDir: group, Merged: merged.Options{Disk: d}}), d, new(atomic.Int32)}
 	})
 }
