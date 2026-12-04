@@ -38,6 +38,9 @@ const (
 	SegmentBytes = 64 << 20
 	// SegmentBlobMax is the largest blob that a segment holds.
 	SegmentBlobMax = 256 << 10
+	// maxOpenSegments is the most sealed segment files that a store keeps open. A segment file is opened again when a
+	// read needs it, and a segment that an open blob uses stays open.
+	maxOpenSegments = 256
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -55,9 +58,13 @@ type segKey struct {
 type segRec struct{ off, n, crc uint32 }
 
 type segment struct {
-	name string
-	f    *os.File
-	refs atomic.Int64
+	name  string
+	owner *segStore
+	fmu   sync.Mutex
+	f     *os.File
+	// counted tells whether the open count of the store holds f.
+	counted bool
+	refs    atomic.Int64
 	// closing is set by Close: the last handle that goes releases the segment.
 	closing atomic.Bool
 	once    sync.Once
@@ -73,8 +80,36 @@ func (g *segment) release() {
 		if g.mm != nil {
 			_ = syscall.Munmap(g.mm)
 		}
-		_ = g.f.Close()
+		g.closeFile(true)
 	})
+}
+
+func (g *segment) closeFile(force bool) {
+	g.fmu.Lock()
+	defer g.fmu.Unlock()
+	if g.f == nil || !force && g.refs.Load() != 0 {
+		return
+	}
+	_ = g.f.Close()
+	g.f = nil
+	if g.counted {
+		g.counted = false
+		g.owner.open.Add(-1)
+	}
+}
+
+func (g *segment) file() (*os.File, error) {
+	g.fmu.Lock()
+	defer g.fmu.Unlock()
+	if g.f == nil {
+		f, err := os.Open(g.owner.path(g.name, segExt))
+		if err != nil {
+			return nil, err
+		}
+		g.f, g.counted = f, true
+		g.owner.open.Add(1)
+	}
+	return g.f, nil
 }
 
 func (g *segment) lookup(sha gitpack.SHA) (segRec, bool) {
@@ -95,7 +130,8 @@ func (g *segment) lookup(sha gitpack.SHA) (segRec, bool) {
 // A record is visible only after its bytes are written, and a sealed segment is immutable with a sidecar index that
 // other processes read.
 type segStore struct {
-	dir string
+	dir  string
+	open atomic.Int64
 
 	mu      sync.RWMutex
 	sealed  []*segment
@@ -137,8 +173,13 @@ type SegHandle struct {
 }
 
 func (h SegHandle) Close() {
-	if h.seg.refs.Add(-1) == 0 && h.seg.closing.Load() {
+	if h.seg.refs.Add(-1) != 0 {
+		return
+	}
+	if h.seg.closing.Load() {
 		h.seg.release()
+	} else if h.seg.owner != nil {
+		h.seg.owner.trim()
 	}
 }
 
@@ -213,6 +254,7 @@ func Maintain(ctx context.Context, o MaintainOptions) {
 			return
 		case now := <-t.C:
 			SealIdle(now, o.Idle)
+			PruneAll(now)
 			if o.MaxBytes > 0 && evictReady(o.EvictAfter) {
 				EvictTo(o.MaxBytes, o.Dir)
 			}
@@ -229,6 +271,21 @@ func evictReady(after <-chan struct{}) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+var lastPrune atomic.Int64
+
+// PruneAll prunes every store of the process, at most once in 30 seconds.
+func PruneAll(now time.Time) {
+	last := lastPrune.Load()
+	if now.UnixNano()-last < int64(30*time.Second) || !lastPrune.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	segRegistry.mu.Lock()
+	defer segRegistry.mu.Unlock()
+	for _, e := range segRegistry.m {
+		e.s.Prune()
 	}
 }
 
@@ -383,6 +440,9 @@ func (s *segStore) Refresh() {
 		if err == nil {
 			s.known[name] = true
 			s.sealed = append(s.sealed, g)
+			if s.open.Load() > maxOpenSegments {
+				s.trimLocked()
+			}
 		}
 	}
 }
@@ -390,29 +450,20 @@ func (s *segStore) Refresh() {
 func (s *segStore) path(name, ext string) string { return filepath.Join(s.dir, name+ext) }
 
 func (s *segStore) adopt(name string) (*segment, error) {
-	f, err := os.Open(s.path(name, segExt))
+	fi, err := os.Stat(s.path(name, segExt))
 	if err != nil {
 		return nil, err
 	}
-	g, err := s.mapIndex(name, f)
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return g, nil
+	return s.mapIndex(name, fi.Size())
 }
 
-func (s *segStore) mapIndex(name string, f *os.File) (*segment, error) {
+func (s *segStore) mapIndex(name string, size int64) (*segment, error) {
 	xf, err := os.Open(s.path(name, idxExt))
 	if err != nil {
 		return nil, err
 	}
 	defer xf.Close()
 	xi, err := xf.Stat()
-	if err != nil {
-		return nil, err
-	}
-	si, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -430,7 +481,7 @@ func (s *segStore) mapIndex(name string, f *os.File) (*segment, error) {
 		_ = syscall.Munmap(mm)
 		return nil, errors.New("store: the segment index does not match its checksum")
 	}
-	g := &segment{name: name, f: f, mm: mm, idx: body[idxHead:], size: si.Size()}
+	g := &segment{name: name, owner: s, mm: mm, idx: body[idxHead:], size: size}
 	g.used.Store(time.Now().UnixNano())
 	for i := range n {
 		b := g.idx[i*idxRec+len(gitpack.SHA{}):]
@@ -501,11 +552,13 @@ func (s *segStore) recover(name string) (*segment, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	g, err := s.mapIndex(name, f)
+	g, err := s.mapIndex(name, end)
 	if err != nil {
 		_ = f.Close()
 		return g, err
 	}
+	g.f, g.counted = f, true
+	s.open.Add(1)
 	return g, nil
 }
 
@@ -615,7 +668,7 @@ func (s *segStore) startLocked() error {
 		return err
 	}
 	tier2Written.Add(int64(len(segMagic)))
-	s.active = &segment{name: name, f: f, size: int64(len(segMagic)), recs: map[gitpack.SHA]segRec{}}
+	s.active = &segment{name: name, owner: s, f: f, size: int64(len(segMagic)), recs: map[gitpack.SHA]segRec{}}
 	s.known[name] = true
 	return nil
 }
@@ -628,15 +681,22 @@ func (s *segStore) sealLocked() error {
 	if err := s.writeIndex(a.name, a.recs); err != nil {
 		return err
 	}
-	g, err := s.mapIndex(a.name, a.f)
+	g, err := s.mapIndex(a.name, a.size)
 	if err != nil {
 		return err
 	}
+	a.fmu.Lock()
+	a.counted = true
+	a.fmu.Unlock()
+	s.open.Add(1)
 	a.mm, a.idx, a.recs = g.mm, g.idx, nil
 	a.used.Store(time.Now().UnixNano())
 	s.sealed = append(s.sealed, a)
 	s.active = nil
 	_ = syscall.Flock(int(a.f.Fd()), syscall.LOCK_UN)
+	if s.open.Load() > maxOpenSegments {
+		s.trimLocked()
+	}
 	return nil
 }
 
@@ -655,7 +715,7 @@ func (s *segStore) findLocked(sha gitpack.SHA) (SegHandle, bool) {
 	for i := len(s.sealed) - 1; i >= 0; i-- {
 		g := s.sealed[i]
 		if r, ok := g.lookup(sha); ok && !s.dropped[segKey{g, r.off}] {
-			return SegHandle{F: g.f, Off: int64(r.off), N: int64(r.n), seg: g}, true
+			return SegHandle{Off: int64(r.off), N: int64(r.n), seg: g}, true
 		}
 	}
 	return SegHandle{}, false
@@ -681,6 +741,18 @@ func (s *segStore) Open(sha gitpack.SHA) (SegHandle, bool) {
 	s.mu.RUnlock()
 	if !ok {
 		return SegHandle{}, false
+	}
+	if h.F == nil {
+		f, err := h.seg.file()
+		if err != nil {
+			h.Close()
+			if errors.Is(err, fs.ErrNotExist) {
+				s.forget(h.seg)
+			}
+			return SegHandle{}, false
+		}
+		h.F = f
+		defer s.trim()
 	}
 	k := segKey{h.seg, uint32(h.Off)}
 	vk := verifiedKey{k, sha}
@@ -708,6 +780,70 @@ func (s *segStore) Open(sha gitpack.SHA) (SegHandle, bool) {
 		s.verified.Delete(vk)
 	}
 	return h, true
+}
+
+// trim closes the files of the sealed segments that no blob uses, the least recently used first, while the store has
+// more than maxOpenSegments files open.
+func (s *segStore) trim() {
+	if s.open.Load() <= maxOpenSegments {
+		return
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.trimLocked()
+}
+
+func (s *segStore) trimLocked() {
+	var idle []*segment
+	for _, g := range s.sealed {
+		if g.refs.Load() == 0 {
+			idle = append(idle, g)
+		}
+	}
+	slices.SortFunc(idle, func(a, b *segment) int { return int(a.used.Load() - b.used.Load()) })
+	for _, g := range idle {
+		if s.open.Load() <= maxOpenSegments {
+			return
+		}
+		g.closeFile(false)
+	}
+}
+
+// forget drops a sealed segment whose file is gone, as a peer evicted it, and releases it when no blob holds it.
+func (s *segStore) forget(g *segment) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.forgetLocked(g)
+}
+
+func (s *segStore) forgetLocked(g *segment) {
+	i := slices.Index(s.sealed, g)
+	if i < 0 {
+		return
+	}
+	s.sealed = slices.Delete(s.sealed, i, i+1)
+	g.closing.Store(true)
+	s.verified.Range(func(k, _ any) bool {
+		if k.(verifiedKey).seg == g {
+			s.verified.Delete(k)
+		}
+		return true
+	})
+	maps.DeleteFunc(s.dropped, func(k segKey, _ bool) bool { return k.seg == g })
+	if g.refs.Load() == 0 {
+		g.release()
+	}
+}
+
+// Prune forgets the sealed segments whose files another process removed.
+func (s *segStore) Prune() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, g := range slices.Clone(s.sealed) {
+		if _, err := os.Stat(s.path(g.name, segExt)); errors.Is(err, fs.ErrNotExist) {
+			s.forgetLocked(g)
+		}
+	}
 }
 
 // Close seals the active segment. A segment that a handle still holds closes with its last handle.

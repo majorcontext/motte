@@ -459,3 +459,127 @@ func TestEvictionReadsTheSizeOfTheDirectoryAndRemovesTheOldestFiles(t *testing.T
 		t.Errorf("after an eviction to 15 bytes of 30, %v are left, want only the newest", left)
 	}
 }
+
+// TestManySmallSegmentsDoNotKeepManyFilesOpen: a node that makes a segment for each small fetch must not use up the file
+// descriptors of the daemon, whether the process wrote the segments or adopted them.
+func TestManySmallSegmentsDoNotKeepManyFilesOpen(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	w, bs := openSegs(t, dir), segBlobs(600)
+	for _, b := range bs {
+		if _, err := w.Put([]store.SegBlob{b}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Seal(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := w.OpenFiles(); got > 257 {
+		t.Errorf("the writer has %d segment files open after 600 seals, want at most 257", got)
+	}
+	var pinned []store.SegHandle
+	for _, b := range bs[:400] {
+		h, ok := w.Open(b.SHA())
+		if !ok {
+			t.Fatal("a blob is missing")
+		}
+		pinned = append(pinned, h)
+	}
+	for _, h := range pinned {
+		h.Close()
+	}
+	if got := w.OpenFiles(); got > 257 {
+		t.Errorf("the writer has %d segment files open after 400 pinned blobs closed, want at most 257", got)
+	}
+	held, ok := w.Open(bs[0].SHA())
+	if !ok {
+		t.Fatal("the first blob is missing")
+	}
+	for name, s := range map[string]*store.SegStore{"writer": w, "peer": openSegs(t, dir)} {
+		for _, b := range bs {
+			if _, ok := readSeg(t, s, b); !ok {
+				t.Fatalf("%s lost a blob", name)
+			}
+		}
+		if got := s.OpenFiles(); got > 257 {
+			t.Errorf("the %s has %d segment files open after 600 reads, want at most 257", name, got)
+		}
+	}
+	buf := make([]byte, held.N)
+	if _, err := held.F.ReadAt(buf, held.Off); err != nil || string(buf) != "blob 0 with some body" {
+		t.Errorf("a blob that stayed open reads %q %v after the others closed", buf, err)
+	}
+	held.Close()
+}
+
+// TestASegmentThatAPeerEvictedIsForgotten: the peer removed the files, so the store must not keep the mapping and the
+// descriptor of a segment that nothing reads any more.
+func TestASegmentThatAPeerEvictedIsForgotten(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	w, bs := openSegs(t, dir), segBlobs(2)
+	for _, b := range bs {
+		_, _ = w.Put([]store.SegBlob{b})
+		_ = w.Seal()
+	}
+	if _, ok := readSeg(t, w, bs[0]); !ok {
+		t.Fatal("the blob is missing")
+	}
+	segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
+	for _, p := range segs {
+		_ = os.Remove(p)
+		_ = os.Remove(p[:len(p)-4] + ".idx")
+	}
+	w.Prune()
+	if w.Has(bs[0].SHA()) || w.Has(bs[1].SHA()) || w.OpenFiles() != 0 {
+		t.Errorf("the store holds the blobs %v %v and %d files of segments that were removed", w.Has(bs[0].SHA()), w.Has(bs[1].SHA()), w.OpenFiles())
+	}
+}
+
+// TestClosingTheLastHandleOfTheActiveSegmentWhileItSealsIsRaceFree: a read of the blob that was just fetched ends while
+// the idle seal runs, and both touch the segment.
+func TestClosingTheLastHandleOfTheActiveSegmentWhileItSealsIsRaceFree(t *testing.T) {
+	t.Parallel()
+	s, bs := openSegs(t, t.TempDir()), segBlobs(1)
+	if _, err := s.Put(bs); err != nil {
+		t.Fatal(err)
+	}
+	h, ok := s.Open(bs[0].SHA())
+	if !ok {
+		t.Fatal("the blob is missing")
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); h.Close() }()
+	if err := s.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+}
+
+// TestASegmentThatCannotBeOpenedForNowIsKept: a failure to open the file that is not "gone", as a lack of descriptors
+// that passes, must not make the store forget a segment that is still on disk.
+func TestASegmentThatCannotBeOpenedForNowIsKept(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root opens every file")
+	}
+	dir := t.TempDir()
+	w, bs := openSegs(t, dir), segBlobs(1)
+	_, _ = w.Put(bs)
+	_ = w.Seal()
+	_ = w.Close()
+	s := openSegs(t, dir)
+	segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
+	if err := os.Chmod(segs[0], 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readSeg(t, s, bs[0]); ok {
+		t.Fatal("a segment that cannot be opened was read")
+	}
+	if err := os.Chmod(segs[0], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readSeg(t, s, bs[0]); !ok {
+		t.Error("the store forgot a segment that was on disk")
+	}
+}

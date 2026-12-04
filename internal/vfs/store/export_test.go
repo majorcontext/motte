@@ -34,3 +34,5 @@ func EvictOldestSegment(c *Cache) bool { _, ok := c.segs.evictOldest(); return o
 func (s *SegStore) EvictOldest() bool { _, ok := s.evictOldest(); return ok }
 
 func (c *TreeCache) Add(t *Tree) { c.put(t) }
+
+func (s *SegStore) OpenFiles() int64 { return s.open.Load() }
