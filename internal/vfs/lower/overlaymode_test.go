@@ -56,12 +56,6 @@ func overlayFixture(t *testing.T) (*VFS, *upperdir.MemFS) {
 	return v, up
 }
 
-func putTree(c *store.Cache, t *store.Tree) { c.AddTree(t) }
-
-func blobEntry(name, body string) store.Entry {
-	return store.Entry{Name: name, Mode: 0o100644, SHA: gitpack.Hash(gitpack.Blob, []byte(body)), Size: int64(len(body))}
-}
-
 func memFile(body string, mode fs.FileMode) upperdir.MemNode {
 	return upperdir.MemNode{Mode: mode, Size: int64(len(body)), Data: []byte(body)}
 }

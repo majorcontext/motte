@@ -11,6 +11,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func readSize(r fuse.ReadResult) int64 {
+	if r == nil {
+		return 0
+	}
+	return int64(r.Size())
+}
+
 func (n *Node) Open(ctx context.Context, flags uint32) (_ fs.FileHandle, _ uint32, rerr syscall.Errno) {
 	ctx, t := n.v.begin(ctx, opOpen)
 	defer func() { t.done(rerr, 0) }()

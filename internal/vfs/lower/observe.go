@@ -1,5 +1,3 @@
-//go:build linux
-
 package lower
 
 import (
@@ -11,7 +9,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/majorcontext/motte/internal/vfs/tel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -75,13 +72,6 @@ func (v *VFS) noteFirstRead() {
 		return
 	}
 	v.tel.Log().Info("vfs.first_read", append(v.tel.Corr.LogAttrs(), slog.Int64("publish_to_first_read_ms", time.Since(v.published).Milliseconds()))...)
-}
-
-func readSize(r fuse.ReadResult) int64 {
-	if r == nil {
-		return 0
-	}
-	return int64(r.Size())
 }
 
 // startStats emits a vfs.stats record every interval until Close.

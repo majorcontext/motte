@@ -1,11 +1,10 @@
-//go:build linux
-
 // Package vfs is the node-local lazy workspace: a git tree served over FUSE as the read-only lower layer of a
 // kernel overlay.
 package lower
 
 import (
 	"context"
+	"errors"
 	"hash/fnv"
 	"strings"
 	"sync"
@@ -80,7 +79,9 @@ func open(ctx context.Context, cfg Config) (*VFS, error) {
 	v.base, v.rootTree = tree, rt
 	v.upper, v.upperFS = cfg.UpperDir, cfg.UpperFS
 	if v.upperFS == nil {
-		v.upperFS = &upperdir.OSFS{Dir: cfg.UpperDir}
+		if v.upperFS = defaultUpperFS(cfg.UpperDir); v.upperFS == nil {
+			return nil, errors.New("lower: Config.UpperFS is required on this operating system")
+		}
 	}
 	sctx, cancel := context.WithCancel(context.Background())
 	v.cancelStats = cancel
