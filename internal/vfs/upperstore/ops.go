@@ -26,6 +26,8 @@ type Attr struct {
 	Origin       string
 	Target       string
 	Opaque       bool
+	// Copied is true when the content is a version file of the store and not the base blob.
+	Copied bool
 }
 
 // NewNode describes the node that Create makes.
@@ -368,7 +370,7 @@ func (s *Store) GetAttr(unode uint64) (Attr, error) {
 
 func (n *node) attr() Attr {
 	return Attr{Unode: n.unode, Kind: n.kind, Mode: n.mode, Size: n.size, Atime: n.atime, Mtime: n.mtime,
-		Origin: n.origin, Target: n.target, Opaque: n.opaque}
+		Origin: n.origin, Target: n.target, Opaque: n.opaque, Copied: n.version != ""}
 }
 
 // GetXattr returns the value of an extended attribute and whether the node has it.

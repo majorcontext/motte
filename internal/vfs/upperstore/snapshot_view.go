@@ -56,3 +56,13 @@ func (c *Snapshot) Xattr(unode uint64, name string) ([]byte, bool) {
 	v, ok := n.xattrs[name]
 	return v, ok
 }
+
+// Entry finds one name of a directory, whiteouts included.
+func (c *Snapshot) Entry(dir uint64, name string) (DirEntry, bool) {
+	n := c.nodes[dir]
+	if n == nil {
+		return DirEntry{}, false
+	}
+	e, ok := n.entries[name]
+	return DirEntry{Name: name, Unode: e.unode, Kind: e.kind, Whiteout: e.whiteout}, ok
+}
