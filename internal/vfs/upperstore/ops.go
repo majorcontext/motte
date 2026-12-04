@@ -33,6 +33,8 @@ type NewNode struct {
 	Kind           Kind
 	Mode           uint32
 	Origin, Target string
+	// Opaque makes a new directory hide the base entries below it, in the same operation as its create.
+	Opaque bool
 }
 
 // AttrUpdate lists the attributes that SetAttr changes. A change of Size to another value cuts or extends.
@@ -90,7 +92,11 @@ func (s *Store) Create(dir uint64, name string, nn NewNode) (uint64, error) {
 			}
 		}
 		unode = s.ix.next
-		return []payload{createP{Dir: dir, Name: name, Unode: unode, Kind: nn.Kind, Mode: nn.Mode, Origin: nn.Origin, Target: nn.Target}}, nil
+		ps := []payload{createP{Dir: dir, Name: name, Unode: unode, Kind: nn.Kind, Mode: nn.Mode, Origin: nn.Origin, Target: nn.Target}}
+		if nn.Opaque && nn.Kind == KindDir {
+			ps = append(ps, opaqueP{Dir: unode})
+		}
+		return ps, nil
 	})
 	return unode, err
 }
@@ -357,8 +363,12 @@ func (s *Store) GetAttr(unode uint64) (Attr, error) {
 	if n == nil {
 		return Attr{}, fs.ErrNotExist
 	}
-	return Attr{Unode: unode, Kind: n.kind, Mode: n.mode, Size: n.size, Atime: n.atime, Mtime: n.mtime,
-		Origin: n.origin, Target: n.target, Opaque: n.opaque}, nil
+	return n.attr(), nil
+}
+
+func (n *node) attr() Attr {
+	return Attr{Unode: n.unode, Kind: n.kind, Mode: n.mode, Size: n.size, Atime: n.atime, Mtime: n.mtime,
+		Origin: n.origin, Target: n.target, Opaque: n.opaque}
 }
 
 // GetXattr returns the value of an extended attribute and whether the node has it.
