@@ -189,6 +189,7 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		sweep = p.sweepCache
 	}
 	go sweep(filepath.Join(p.StateDir, "cache"))
+	go store.SealIdleEvery(ctx, time.Second, 2*time.Second)
 	return s.Serve(l)
 }
 

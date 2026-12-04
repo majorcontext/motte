@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/vfs/store"
@@ -241,5 +242,43 @@ func TestACacheFileOfASmallBlobWorksWithSegments(t *testing.T) {
 	defer f.Close()
 	if body, _ := io.ReadAll(f); string(body) != "small blob body" {
 		t.Errorf("File = %q", body)
+	}
+}
+
+// TestCachesOfOneProcessShareTheirSegmentsAndAnIdleSegmentIsSealed: the workspaces of a node run in one process with a
+// cache each, so a blob that one fetched must cost the others no fetch, and a segment that stays idle must be sealed so
+// that other processes can read it.
+func TestCachesOfOneProcessShareTheirSegmentsAndAnIdleSegmentIsSealed(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	b := store.NewSegBlob([]byte("shared body"))
+	st := &countBlobs{blobs: map[gitpack.SHA][]byte{b.SHA(): []byte("shared body")}}
+	e := store.Entry{SHA: b.SHA(), Size: int64(len("shared body"))}
+	var caches [2]*store.Cache
+	for i := range caches {
+		caches[i] = store.NewCache(st, dir)
+		if err := caches[i].UseSegments(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range caches {
+		f, err := c.Open(t.Context(), e, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+	}
+	if st.calls.Load() != 1 {
+		t.Errorf("two caches made %d store calls for one blob, want 1", st.calls.Load())
+	}
+	if idx, _ := filepath.Glob(filepath.Join(dir, "seg", "*.idx")); len(idx) != 0 {
+		t.Fatal("a segment was sealed while it was in use")
+	}
+	store.SealIdle(time.Now().Add(time.Hour), time.Minute)
+	if idx, _ := filepath.Glob(filepath.Join(dir, "seg", "*.idx")); len(idx) != 1 {
+		t.Errorf("an idle segment was not sealed: %v", idx)
+	}
+	for _, c := range caches {
+		_ = c.Close()
 	}
 }

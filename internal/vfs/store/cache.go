@@ -32,8 +32,9 @@ type Cache struct {
 	// WriteWorkers is the number of files that a batch writes at the same time.
 	WriteWorkers int
 
-	dirs sync.Map
-	segs *segStore
+	dirs   sync.Map
+	segs   *segStore
+	closed atomic.Bool
 
 	mu       sync.Mutex
 	trees    map[gitpack.SHA]*Tree
@@ -151,7 +152,7 @@ func (c *Cache) held(e Entry) bool {
 // directory seg of the cache, and not one file each. A caller that wants a file for such a blob gets one that the cache
 // makes from the segment.
 func (c *Cache) UseSegments() error {
-	g, err := openSegStore(filepath.Join(c.Dir, "seg"))
+	g, err := acquireSegStore(filepath.Join(c.Dir, "seg"))
 	if err != nil {
 		return err
 	}
@@ -159,12 +160,32 @@ func (c *Cache) UseSegments() error {
 	return nil
 }
 
-// Close seals the segment that the cache writes.
+// Close gives up the segments of the cache. The last cache of the process on a directory seals its segment and closes
+// the files when their last open blob is closed.
 func (c *Cache) Close() error {
-	if c.segs == nil {
+	if c.segs == nil || !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	return c.segs.Close()
+	return releaseSegStore(c.segs)
+}
+
+// OpenHeld opens the blob that the cache holds, and reports false for a blob that it lacks. It fetches nothing.
+func (c *Cache) OpenHeld(s gitpack.SHA) (BlobFile, bool) {
+	if c.segs != nil {
+		if h, ok := c.segs.Open(s); ok {
+			return BlobFile{h.F, h.Off, h.N, h.Close}, true
+		}
+	}
+	f, err := os.Open(c.BlobPath(s))
+	if err != nil {
+		return BlobFile{}, false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return BlobFile{}, false
+	}
+	return BlobFile{f, 0, fi.Size(), func() { _ = f.Close() }}, true
 }
 
 // Blob returns the path of the blob of e in the node cache, fetching it (plus read-ahead) if absent or if its file
@@ -605,11 +626,14 @@ func (c *Cache) ReadBlob(ctx context.Context, e Entry) ([]byte, error) {
 	if e.Size > gitpack.MaxObjectBytes {
 		return nil, fmt.Errorf("store: the blob %s has %d bytes, over the %d that a read holds in memory", e.SHA, e.Size, gitpack.MaxObjectBytes)
 	}
-	p, err := c.Blob(ctx, e, nil)
+	f, err := c.Open(ctx, e, nil)
 	if err != nil {
 		return nil, err
 	}
-	return os.ReadFile(p)
+	defer f.Close()
+	buf := make([]byte, f.N)
+	_, err = io.ReadFull(io.NewSectionReader(f.F, f.Off, f.N), buf)
+	return buf, err
 }
 
 // RemoveStrayTemps removes the temporary files that a dead writer left in dir. It keeps every temporary file that it

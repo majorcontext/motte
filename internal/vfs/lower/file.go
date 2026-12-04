@@ -4,11 +4,15 @@ package lower
 
 import (
 	"context"
+	"errors"
+	"io"
 	"syscall"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
+
+	"github.com/majorcontext/motte/internal/vfs/store"
 )
 
 func readSize(r fuse.ReadResult) int64 {
@@ -37,27 +41,27 @@ func (n *Node) Open(ctx context.Context, flags uint32) (_ fs.FileHandle, _ uint3
 	if vw.isDir {
 		return nil, 0, syscall.EISDIR
 	}
-	bp, err := v.c.Blob(ctx, vw.be, v.readAhead(p))
+	bf, err := v.c.Open(ctx, vw.be, v.readAhead(p))
 	if err != nil {
 		return nil, 0, syscall.EIO
 	}
-	fd, err := syscall.Open(bp, syscall.O_RDONLY, 0)
-	if err != nil {
-		return nil, 0, fs.ToErrno(err)
-	}
-	return &fhandle{v: v, fd: fd}, fuse.FOPEN_KEEP_CACHE, 0
+	return &fhandle{v: v, f: bf, fd: bf.F.Fd()}, fuse.FOPEN_KEEP_CACHE, 0
 }
 
-// fhandle is an open cached blob.
+// fhandle is an open cached blob: a whole file, or the bytes of a segment file.
 type fhandle struct {
 	v  *VFS
-	fd int
+	f  store.BlobFile
+	fd uintptr
 }
 
 func (h *fhandle) Read(ctx context.Context, dest []byte, off int64) (res fuse.ReadResult, rerr syscall.Errno) {
 	_, t := h.v.begin(ctx, opRead)
 	defer func() { t.done(rerr, readSize(res)) }()
-	return fuse.ReadResultFd(uintptr(h.fd), off, len(dest)), 0
+	if off < 0 || off >= h.f.N {
+		return fuse.ReadResultData(nil), 0
+	}
+	return fuse.ReadResultFd(h.fd, h.f.Off+off, int(min(int64(len(dest)), h.f.N-off))), 0
 }
 
 // Flush answers ENOSYS so the kernel stops sending FLUSH.
@@ -70,12 +74,22 @@ func (h *fhandle) Flush(ctx context.Context) syscall.Errno {
 func (h *fhandle) Release(ctx context.Context) (rerr syscall.Errno) {
 	_, t := h.v.begin(ctx, opRelease)
 	defer func() { t.done(rerr, 0) }()
-	return fs.ToErrno(syscall.Close(h.fd))
+	h.f.Close()
+	return 0
 }
 
+// Lseek answers SEEK_DATA and SEEK_HOLE for a blob that has no hole: the data runs to its end.
 func (h *fhandle) Lseek(ctx context.Context, off uint64, whence uint32) (uint64, syscall.Errno) {
-	n, err := unix.Seek(h.fd, int64(off), int(whence))
-	return uint64(n), fs.ToErrno(err)
+	if off >= uint64(h.f.N) {
+		return 0, syscall.ENXIO
+	}
+	switch whence {
+	case unix.SEEK_DATA:
+		return off, 0
+	case unix.SEEK_HOLE:
+		return uint64(h.f.N), 0
+	}
+	return 0, syscall.EINVAL
 }
 
 // Fsync succeeds: the lower layer holds nothing dirty.
@@ -98,17 +112,16 @@ func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64
 	if vw.isDir {
 		return nil, syscall.EISDIR
 	}
-	path, err := v.c.Blob(ctx, vw.be, v.readAhead(p))
+	bf, err := v.c.Open(ctx, vw.be, v.readAhead(p))
 	if err != nil {
 		return nil, syscall.EIO
 	}
-	fd, err := syscall.Open(path, syscall.O_RDONLY, 0)
-	if err != nil {
-		return nil, fs.ToErrno(err)
+	defer bf.Close()
+	if off < 0 || off >= bf.N {
+		return fuse.ReadResultData(nil), 0
 	}
-	defer func() { _ = syscall.Close(fd) }()
-	m, err := syscall.Pread(fd, dest, off)
-	if err != nil {
+	m, err := bf.F.ReadAt(dest[:min(int64(len(dest)), bf.N-off)], bf.Off+off)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, fs.ToErrno(err)
 	}
 	return fuse.ReadResultData(dest[:m]), 0
