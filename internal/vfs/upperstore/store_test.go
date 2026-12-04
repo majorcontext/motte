@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -545,5 +546,89 @@ func TestARecordAppendedDuringAFlushIsFlushedByTheNextOne(t *testing.T) {
 	d.Restart()
 	if got := storeDump(t, openStore(t, d, "b2", 0, nil)); got != `f="X"` {
 		t.Fatalf("got %q", got)
+	}
+}
+
+type flakyBase struct{ fail atomic.Bool }
+
+func (b *flakyBase) Blob(string) (upperstore.Blob, error) { return flakyBlob{b}, nil }
+
+type flakyBlob struct{ b *flakyBase }
+
+func (f flakyBlob) Size() int64  { return 4 }
+func (f flakyBlob) Close() error { return nil }
+func (f flakyBlob) ReadAt(p []byte, off int64) (int, error) {
+	if f.b.fail.Load() {
+		return 0, errors.New("blob read failed")
+	}
+	return copy(p, "ABCD"[off:]), nil
+}
+
+func TestARetriedCopyUpMakesItsNewShardDurable(t *testing.T) {
+	t.Parallel()
+	d, base := upperstore.NewFakeDisk(), &flakyBase{}
+	s, err := upperstore.Open(upperstore.Options{Disk: d, Dir: "/u", Base: base, BaseCommit: "c1", Boot: "b1", Clock: quartz.NewMock(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := s.Create(root, "f", upperstore.NewNode{Kind: upperstore.KindFile, Origin: "o"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.fail.Store(true)
+	if err := s.Write(f, 1, []byte("zz")); err == nil {
+		t.Fatal("the copy-up of a failing blob succeeded")
+	}
+	base.fail.Store(false)
+	if err := errors.Join(s.Write(f, 1, []byte("zz")), s.Flush()); err != nil {
+		t.Fatal(err)
+	}
+	d.Crash(upperstore.DropUnflushed, 0)
+	d.Restart()
+	s, err = upperstore.Open(upperstore.Options{Disk: d, Dir: "/u", Base: base, BaseCommit: "c1", Boot: "b2", Clock: quartz.NewMock(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := storeDump(t, s); got != `f="AzzD"` {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestADetachedDirectoryTakesNoNamespaceChangesAndReplayStillOpens(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	s := openStore(t, d, "b1", 0, nil)
+	dir, err := s.Create(root, "d", upperstore.NewNode{Kind: upperstore.KindDir, Mode: 0o755})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode := uint32(0o700)
+	if err := errors.Join(s.Pin(dir), s.Remove(root, "d", false), s.SetAttr(dir, upperstore.AttrUpdate{Mode: &mode})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(dir, "x", upperstore.NewNode{Kind: upperstore.KindFile}); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("create in a detached directory: %v", err)
+	}
+	if err := s.SetOpaque(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("opaque on a detached directory: %v", err)
+	}
+	d.Crash(upperstore.KeepAll, 0)
+	d.Restart()
+	if got := storeDump(t, openStore(t, d, "b2", 0, nil)); got != "" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestCloseReturnsAFailureOfTheTimerFlush(t *testing.T) {
+	t.Parallel()
+	d, clk := upperstore.NewFakeDisk(), quartz.NewMock(t)
+	s := openStore(t, d, "b1", 0, clk)
+	if err := run(s, step{op: "create", name: "f"}); err != nil {
+		t.Fatal(err)
+	}
+	d.CrashAt(1, upperstore.DropUnflushed, 0)
+	clk.Advance(200 * time.Millisecond).MustWait(context.Background())
+	if err := s.Close(); !errors.Is(err, upperstore.ErrCrashed) {
+		t.Fatalf("Close answered %v", err)
 	}
 }

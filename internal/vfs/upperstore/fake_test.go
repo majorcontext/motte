@@ -188,3 +188,16 @@ func TestFakeDiskFineTearStopsInsideARecordHeader(t *testing.T) {
 		t.Fatalf("a torn write kept %d bytes", len(got))
 	}
 }
+
+func TestFakeDiskRecreatingARemovedDirectoryKeepsTheSavedOne(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	must(t, d.MkdirAll("/s"), d.SyncDir("/"))
+	write(t, d, "/s/a", "AAAA", true)
+	must(t, d.SyncDir("/s"), d.Remove("/s/a"), d.Remove("/s"), d.Mkdir("/s"))
+	d.Crash(upperstore.DropUnflushed, 0)
+	d.Restart()
+	if got := slurp(t, d, "/s/a"); got != "AAAA" {
+		t.Fatalf("the saved directory came back with %q", got)
+	}
+}

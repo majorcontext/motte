@@ -86,6 +86,8 @@ type Store struct {
 	timer    *quartz.Timer
 	timerSet bool
 	closed   bool
+	// newShards holds the shard directories whose entry in data is not yet durable.
+	newShards map[string]bool
 
 	flushMu sync.Mutex
 	segMu   sync.Mutex
@@ -104,7 +106,7 @@ func Open(o Options) (*Store, error) {
 	if o.Disk == nil || o.Dir == "" || o.BaseCommit == "" || o.Boot == "" {
 		return nil, fmt.Errorf("%w: Disk, Dir, BaseCommit and Boot are required", ErrInvalid)
 	}
-	s := &Store{o: o, disk: o.Disk, clk: clock.Or(o.Clock), limit: o.SegmentLimit, files: map[uint64]File{}}
+	s := &Store{o: o, disk: o.Disk, clk: clock.Or(o.Clock), limit: o.SegmentLimit, files: map[uint64]File{}, newShards: map[string]bool{}}
 	if s.limit <= 0 {
 		s.limit = defaultLimit
 	}
@@ -172,10 +174,7 @@ func (s *Store) Close() error {
 		s.timer.Stop()
 	}
 	s.mu.Unlock()
-	var err error
-	if s.failure() == nil {
-		err = s.Flush()
-	}
+	err := s.Flush()
 	s.segMu.Lock()
 	for _, f := range s.files {
 		f.Close()

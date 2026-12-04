@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -27,9 +28,9 @@ const (
 var ErrCrashed = errors.New("upperstore: fake disk crashed")
 
 const (
-	dirEntry   = -1
 	pointTorn  = "mid-write"
 	rootFakeFS = "/"
+	rootDirID  = -1
 )
 
 // FakeDisk is an in-memory Disk. For each file and directory it keeps the state that a flush made durable
@@ -39,7 +40,8 @@ type FakeDisk struct {
 	nextIno int
 	gen     int
 	inodes  map[int]*fakeInode
-	dirs    map[string]*fakeDir
+	dirs    map[int]*fakeDir
+	nextDir int
 	locks   map[string]bool
 	crashed bool
 	armed   int
@@ -65,8 +67,8 @@ type fakeDir struct{ live, durable map[string]int }
 
 // NewFakeDisk returns an empty disk with a root directory.
 func NewFakeDisk() *FakeDisk {
-	d := &FakeDisk{inodes: map[int]*fakeInode{}, dirs: map[string]*fakeDir{}, locks: map[string]bool{}}
-	d.dirs[rootFakeFS] = &fakeDir{live: map[string]int{}, durable: map[string]int{}}
+	d := &FakeDisk{inodes: map[int]*fakeInode{}, dirs: map[int]*fakeDir{}, nextDir: rootDirID, locks: map[string]bool{}}
+	d.dirs[rootDirID] = &fakeDir{live: map[string]int{}, durable: map[string]int{}}
 	return d
 }
 
@@ -162,8 +164,8 @@ func (d *FakeDisk) crashLocked(mode CrashMode, seed int64) {
 	if mode == KeepAll {
 		return
 	}
-	for _, path := range slices.Sorted(maps.Keys(d.dirs)) {
-		dir := d.dirs[path]
+	for _, id := range slices.Sorted(maps.Keys(d.dirs)) {
+		dir := d.dirs[id]
 		for _, n := range slices.Sorted(maps.Keys(mergeNames(dir.live, dir.durable))) {
 			src := dir.durable
 			if mode == RandomSubset && rnd.IntN(2) == 0 {
@@ -201,26 +203,20 @@ func mergeNames(a, b map[string]int) map[string]bool {
 	return out
 }
 
-// dirLocked finds a directory that its parents still list.
+// dirLocked finds a directory by walking the live entries from the root.
 func (d *FakeDisk) dirLocked(path string) (*fakeDir, error) {
 	if d.crashed {
 		return nil, ErrCrashed
 	}
-	dir, ok := d.dirs[path]
-	if !ok {
-		return nil, fs.ErrNotExist
+	cur := d.dirs[rootDirID]
+	for _, name := range strings.FieldsFunc(filepath.ToSlash(path), func(r rune) bool { return r == '/' }) {
+		id, ok := cur.live[name]
+		if !ok || id >= 0 {
+			return nil, fs.ErrNotExist
+		}
+		cur = d.dirs[id]
 	}
-	if path == rootFakeFS {
-		return dir, nil
-	}
-	parent, err := d.dirLocked(filepath.Dir(path))
-	if err != nil {
-		return nil, err
-	}
-	if parent.live[filepath.Base(path)] != dirEntry {
-		return nil, fs.ErrNotExist
-	}
-	return dir, nil
+	return cur, nil
 }
 
 func (d *FakeDisk) MkdirAll(path string) error {
@@ -252,8 +248,9 @@ func (d *FakeDisk) Mkdir(path string) error {
 	if _, ok := parent.live[name]; ok {
 		return fs.ErrExist
 	}
-	parent.live[name] = dirEntry
-	d.dirs[path] = &fakeDir{live: map[string]int{}, durable: map[string]int{}}
+	d.nextDir--
+	parent.live[name] = d.nextDir
+	d.dirs[d.nextDir] = &fakeDir{live: map[string]int{}, durable: map[string]int{}}
 	return nil
 }
 
@@ -288,7 +285,7 @@ func (d *FakeDisk) Open(path string) (File, error) {
 		return nil, err
 	}
 	ino, ok := parent.live[filepath.Base(path)]
-	if !ok || ino == dirEntry {
+	if !ok || ino < 0 {
 		return nil, fs.ErrNotExist
 	}
 	return &fakeFile{d: d, ino: ino, gen: d.gen}, nil
@@ -307,7 +304,7 @@ func (d *FakeDisk) Rename(oldPath, newPath string) error {
 		return err
 	}
 	ino, ok := from.live[filepath.Base(oldPath)]
-	if !ok || ino == dirEntry {
+	if !ok || ino < 0 {
 		return fs.ErrNotExist
 	}
 	delete(from.live, filepath.Base(oldPath))
@@ -328,8 +325,8 @@ func (d *FakeDisk) Remove(path string) error {
 	if !ok {
 		return fs.ErrNotExist
 	}
-	if ino == dirEntry {
-		if len(d.dirs[path].live) > 0 {
+	if ino < 0 {
+		if len(d.dirs[ino].live) > 0 {
 			return errors.New("directory not empty")
 		}
 	}
@@ -346,7 +343,7 @@ func (d *FakeDisk) ReadDir(path string) ([]Entry, error) {
 	}
 	var out []Entry
 	for _, n := range slices.Sorted(maps.Keys(dir.live)) {
-		out = append(out, Entry{Name: n, Dir: dir.live[n] == dirEntry})
+		out = append(out, Entry{Name: n, Dir: dir.live[n] < 0})
 	}
 	return out, nil
 }

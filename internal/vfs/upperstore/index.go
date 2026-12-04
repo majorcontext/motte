@@ -55,6 +55,8 @@ func (ix *index) dir(unode uint64) (*node, error) {
 	switch {
 	case n == nil:
 		return nil, fs.ErrNotExist
+	case n.detached:
+		return nil, fs.ErrNotExist
 	case n.kind != KindDir:
 		return nil, ErrNotDir
 	}
@@ -224,9 +226,9 @@ func (ix *index) applyXattr(p xattrP) error {
 }
 
 func (ix *index) applyOpaque(p opaqueP) error {
-	d, err := ix.dir(p.Dir)
-	if err != nil {
-		return err
+	d := ix.nodes[p.Dir]
+	if d == nil {
+		return nil
 	}
 	d.opaque = true
 	return nil
