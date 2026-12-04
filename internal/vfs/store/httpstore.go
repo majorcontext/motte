@@ -31,6 +31,12 @@ import (
 // retry of the call passes.
 var ErrGrantRefused = errors.New(volattr.GrantRefused)
 
+// streamIdle is the longest that a blob stream may send nothing before the call fails.
+const streamIdle = 30 * time.Second
+
+// ErrNoBlobStream is the answer of a store that has no blob stream route, as an older service.
+var ErrNoBlobStream = errors.New("vfs: the store has no blob stream")
+
 // ErrPackTooLarge is the store refusing a pack for its size, or for the work that verifying it takes.
 var ErrPackTooLarge = errors.New("vfs: the store refuses the pack as too large")
 
@@ -52,6 +58,7 @@ type HTTPStore struct {
 	once   sync.Once
 	cl     *client.Client
 	stream *client.Client
+	idle   *client.Client
 	calls  atomic.Int64
 }
 
@@ -108,6 +115,7 @@ func (s *HTTPStore) c() *client.Client {
 		stream := hc
 		stream.Timeout = 0
 		s.stream = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithBudget(0))
+		s.idle = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithBudget(streamIdle))
 	})
 	return s.cl
 }
@@ -238,6 +246,29 @@ func (s *HTTPStore) Blobs(ctx context.Context, shas []gitpack.SHA) ([][]byte, er
 		return nil, err
 	}
 	return blobs, nil
+}
+
+// StreamBlobs reads the blobs of shas through the blob stream and calls fn with each blob as it arrives. A store that
+// does not have the route answers ErrNoBlobStream: an older service answers 405 to a POST on this path, which its
+// route of a blob matches with other methods, and an unknown path 404 with the text of the status, while every other
+// not found has its own text.
+func (s *HTTPStore) StreamBlobs(ctx context.Context, shas []gitpack.SHA, fn func(sha gitpack.SHA, data []byte) error) error {
+	ctx, cl := s.begin(ctx, "vcs.client.blobs.stream", "/v1/vcs/blobs/stream")
+	n := 0
+	s.c()
+	err := s.idle.BlobStream(ctx, shaTexts(shas), func(sha string, data []byte) error {
+		h, err := gitpack.ParseSHA(sha)
+		if err != nil {
+			return err
+		}
+		n++
+		return fn(h, data)
+	})
+	var ce *client.Error
+	if errors.As(err, &ce) && (ce.Status == http.StatusMethodNotAllowed || ce.Status == http.StatusNotFound && ce.Message == http.StatusText(http.StatusNotFound)) {
+		err = ErrNoBlobStream
+	}
+	return cl.end(ctx, n, err)
 }
 
 // Has reports which of shas the store holds.

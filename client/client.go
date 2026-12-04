@@ -2,9 +2,11 @@
 package client
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -206,6 +208,67 @@ func (c *Client) Blobs(ctx context.Context, shas []string) ([][]byte, error) {
 		}
 	}
 	return blobs, nil
+}
+
+// BlobStream reads the blobs of shas as a stream and calls fn with each blob, in the order of shas, as it arrives. It
+// has no base64 text and never holds more than one blob. The stream fails when a frame names another blob than the
+// next one of shas, when it ends before the last blob, when it ends without an end frame, and when no frame arrives for
+// the budget of the client; the blobs that fn has seen stay seen.
+func (c *Client) BlobStream(ctx context.Context, shas []string, fn func(sha string, data []byte) error) error {
+	raw, err := json.Marshal(api.BlobsRequest{SHAs: shas})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	idle := time.AfterFunc(time.Hour, cancel)
+	defer idle.Stop()
+	wait := func() {
+		if c.budget > 0 {
+			idle.Reset(c.budget)
+		} else {
+			idle.Stop()
+		}
+	}
+	wait()
+	resp, err := c.send(ctx, http.MethodPost, "/v1/vcs/blobs/stream", bytes.NewReader(raw), int64(len(raw)), "application/json")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.Header.Get("Content-Type") != api.BlobStreamType {
+		return &Error{Status: resp.StatusCode, cause: ErrUnexpected}
+	}
+	in := bufio.NewReaderSize(resp.Body, 64<<10)
+	for next := 0; ; {
+		wait()
+		f, err := api.ReadBlobFrame(in)
+		if err != nil {
+			return err
+		}
+		idle.Stop()
+		switch f.Tag {
+		case api.FrameEnd:
+			if next != len(shas) {
+				return fmt.Errorf("motte: the blob stream ended after %d of %d blobs", next, len(shas))
+			}
+			return nil
+		case api.FrameError:
+			cause, ok := sentinels[f.Err.Code]
+			if !ok {
+				cause = ErrUnexpected
+			}
+			return &Error{Status: f.Err.Code.Status(), Code: f.Err.Code, Message: f.Err.Message, Details: f.Err.Details, cause: cause}
+		}
+		sha := hex.EncodeToString(f.SHA[:])
+		if next >= len(shas) || !strings.EqualFold(shas[next], sha) {
+			return fmt.Errorf("motte: the blob stream sent %s where the request has its blob %d", sha, next)
+		}
+		next++
+		if err := fn(sha, f.Data); err != nil {
+			return err
+		}
+	}
 }
 
 // Object returns the type and content of one object.

@@ -614,3 +614,14 @@ func TestContract(t *testing.T) {
 		"events and ids":    contractEventsSubscriptionsAndRepoIDs,
 	})
 }
+
+func TestAServiceWithoutTheBlobStreamRouteAnswersMethodNotAllowed(t *testing.T) {
+	t.Parallel()
+	e := newEnvOn(t, sqliteBackend)
+	if r := e.call(http.MethodPost, "/v1/vcs/blobs/"+strings.Repeat("0", 40), e.nodeGrant("w1", 1), nil); r.status != http.StatusMethodNotAllowed || r.code != string(api.CodeMethodNotAllowed) {
+		t.Errorf("a POST to the path of a service that has no blob stream answered %d %s, want 405 method_not_allowed, which a daemon reads as a service without the route", r.status, r.code)
+	}
+	if r := e.call(http.MethodPost, "/v1/vcs/no-such-route", e.nodeGrant("w1", 1), nil); r.status != http.StatusNotFound || r.code != string(api.CodeNotFound) || r.body["error"].(map[string]any)["message"] != "Not Found" {
+		t.Errorf("an unknown path answered %d %s %v, want 404 vcs_not_found with the message Not Found", r.status, r.code, r.body)
+	}
+}

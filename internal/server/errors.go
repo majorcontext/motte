@@ -90,6 +90,19 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	}
 }
 
+func (s *Server) streamError(r *http.Request, err error) api.Error {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return api.Error{Code: api.CodeNotFound, Message: "not found"}
+	case errors.Is(err, store.ErrInvalid):
+		return api.Error{Code: api.CodeObjectInvalid, Message: "invalid object name or content"}
+	case errors.Is(err, store.ErrTooLarge):
+		return api.Error{Code: api.CodeObjectTooLarge, Message: "object too large"}
+	}
+	s.logger.ErrorContext(r.Context(), "request failed", "route", r.Pattern, "error", logSafe(err))
+	return api.Error{Code: api.CodeInternal, Message: "internal error"}
+}
+
 // statusClientClosed is the status that a proxy records for a client that closed its request before the answer.
 const statusClientClosed = 499
 

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"testing"
 
 	"github.com/majorcontext/motte/internal/store"
@@ -21,3 +22,13 @@ func SetSweepRows(s *Server, n int) { s.sweepPage.Store(int64(n)) }
 
 // CacheStats returns the cache counters of the object service of s.
 func CacheStats(s *Server) store.CacheStats { return s.objects.CacheStats() }
+
+// BudgetFree reports whether the whole memory budget of s is free: it takes all of it, and fails when the ctx ends first.
+func BudgetFree(ctx context.Context, s *Server) error {
+	release, err := s.objects.Reserve(ctx, store.MemoryBudget)
+	if err != nil {
+		return err
+	}
+	release()
+	return nil
+}
