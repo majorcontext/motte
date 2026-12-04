@@ -75,3 +75,23 @@ func removalsAfterTombstone(t *testing.T, s meta.Store, sfx string) {
 	}
 	is(t, acquire(s, rt, landRef, "leader", t0.Add(time.Second), t0.Add(lease)), meta.ErrRepoDeleted)
 }
+
+func reassignAfterTombstone(t *testing.T, s meta.Store, sfx string) {
+	pa, pb := names(sfx)
+	seedRepo(t, s, pa, 1)
+	seedRepo(t, s, pb, 1)
+	seedSubscription(t, s, pa)
+	id := pa + "-sub"
+	tombstone(t, s, pa, t0)
+	for _, to := range []string{"", text(pb)} {
+		_, err := s.UpdateSubscription(ctx, meta.Subscription{ID: id, URL: "https://example.test/h2", Secret: "s", Repo: to})
+		is(t, err, meta.ErrRepoDeleted)
+	}
+	subs, err := s.Subscriptions(ctx)
+	ok(t, err)
+	for _, sub := range subs {
+		if sub.ID == id && (sub.Repo != text(pa) || sub.URL != "https://example.test/h") {
+			t.Errorf("a refused update changed the subscription to %+v", sub)
+		}
+	}
+}

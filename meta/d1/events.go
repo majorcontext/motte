@@ -128,12 +128,19 @@ func (s *Store) CreateSubscription(ctx context.Context, sub meta.Subscription) (
 }
 
 func (s *Store) UpdateSubscription(ctx context.Context, sub meta.Subscription) (meta.Subscription, error) {
-	res, err := s.write(ctx, "update subscription", Q(`UPDATE subscriptions SET url = ?1, secret = ?2, repo = ?3 WHERE id = ?4 AND (?3 = '' OR `+sqlcore.NotDeleted("?3")+`)`, sub.URL, sub.Secret, sub.Repo, sub.ID))
+	res, err := s.write(ctx, "update subscription", Q(`UPDATE subscriptions SET url = ?1, secret = ?2, repo = ?3 WHERE id = ?4 AND (?3 = '' OR `+sqlcore.NotDeleted("?3")+`) AND (subscriptions.repo = '' OR `+sqlcore.NotDeleted("subscriptions.repo")+`)`, sub.URL, sub.Secret, sub.Repo, sub.ID))
 	if err != nil {
 		return meta.Subscription{}, err
 	}
 	if res[0].Changes == 0 {
-		return meta.Subscription{}, s.lostOr(ctx, sub.Repo, func() error { return meta.ErrNotFound })
+		var deleted bool
+		if err := s.readOne(ctx, "read tombstone", []any{&deleted}, `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo IN (?1, (SELECT repo FROM subscriptions WHERE id = ?2)))`, sub.Repo, sub.ID); err != nil {
+			return meta.Subscription{}, err
+		}
+		if deleted {
+			return meta.Subscription{}, meta.ErrRepoDeleted
+		}
+		return meta.Subscription{}, meta.ErrNotFound
 	}
 	all, err := s.Subscriptions(ctx)
 	if err != nil {

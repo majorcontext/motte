@@ -20,6 +20,7 @@ var deleteCases = []struct {
 	{"every fenced write answers ErrRepoDeleted after the tombstone and changes no row", fencedWritesRefuse},
 	{"a flush or report of a scrubbed workspace answers ErrRepoDeleted and an unknown workspace ErrNotFound", flushAfterScrub},
 	{"AckLand and BeginDelete answer ErrRepoDeleted after the tombstone and change no row", ackAndBeginDeleteRefuse},
+	{"a subscription of a deleted repo cannot move to another repo or to none", reassignAfterTombstone},
 	{"releasing a lease and deleting a workspace after the tombstone succeed and create no row", removalsAfterTombstone},
 	{"Repo, CreateRepo and ManifestRepos answer for a deleted repo", deletedRepoReads},
 	{"PurgeRepo removes every row of the repo in pages, spares another repo and revokes an emptied token", purgeRepoRules},

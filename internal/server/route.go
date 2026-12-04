@@ -142,12 +142,19 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope,
 	if claims.Scope != grant.ScopeNode {
 		if checkRepo && c.repo.Prefix == repos.Prefix {
 			if _, err := s.index.Repo(r.Context(), c.repo.Path); err != nil {
+				if errors.Is(err, meta.ErrRepoDeleted) {
+					s.forgetDeleted(c.repo)
+				}
 				return call{}, err
 			}
 		}
 		return c, nil
 	}
-	return c, authError(s.index.Live(r.Context(), claims.WS, claims.Epoch, claims.Repo))
+	err = s.index.Live(r.Context(), claims.WS, claims.Epoch, claims.Repo)
+	if errors.Is(err, meta.ErrRepoDeleted) {
+		s.forgetDeleted(c.repo)
+	}
+	return c, authError(err)
 }
 
 // reserve takes bytes of the memory budget and adds the wait to the stats of the request.

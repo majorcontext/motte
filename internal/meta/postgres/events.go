@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -114,14 +115,35 @@ func (s *Store) CreateSubscription(ctx context.Context, sub meta.Subscription) (
 }
 
 func (s *Store) UpdateSubscription(ctx context.Context, sub meta.Subscription) (meta.Subscription, error) {
+	for {
+		out, err := s.updateSubscription(ctx, sub)
+		if !errors.Is(err, errStaleRepo) {
+			return out, err
+		}
+	}
+}
+
+var errStaleRepo = errors.New("postgres: subscription repo changed")
+
+// updateSubscription fences the stored repo of the row as well as the requested one, taking both locks in the order of
+// the repo text, and retries when the stored repo changed between the read and the locks.
+func (s *Store) updateSubscription(ctx context.Context, sub meta.Subscription) (meta.Subscription, error) {
+	var stored string
+	if err := s.Pool.QueryRow(ctx, `SELECT repo FROM subscriptions WHERE id = $1`, sub.ID).Scan(&stored); errors.Is(err, pgx.ErrNoRows) {
+		return meta.Subscription{}, meta.ErrNotFound
+	} else if err != nil {
+		return meta.Subscription{}, fmt.Errorf("postgres: update subscription: %w", err)
+	}
+	repos := []string{sub.Repo, stored}
+	slices.Sort(repos)
 	var out meta.Subscription
 	err := s.fenced(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE subscriptions SET url = $2, secret = $3, repo = $4 WHERE id = $1`, sub.ID, sub.URL, sub.Secret, sub.Repo)
+		tag, err := tx.Exec(ctx, `UPDATE subscriptions SET url = $2, secret = $3, repo = $4 WHERE id = $1 AND repo = $5`, sub.ID, sub.URL, sub.Secret, sub.Repo, stored)
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() == 0 {
-			return pgx.ErrNoRows
+			return errStaleRepo
 		}
 		rows, err := tx.Query(ctx, subscriptionSelect+` WHERE s.id = $1`, sub.ID)
 		if err != nil {
@@ -129,9 +151,9 @@ func (s *Store) UpdateSubscription(ctx context.Context, sub meta.Subscription) (
 		}
 		out, err = pgx.CollectOneRow(rows, pgx.RowToStructByPos[meta.Subscription])
 		return err
-	}, sub.Repo)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return meta.Subscription{}, meta.ErrNotFound
+	}, slices.Compact(repos)...)
+	if errors.Is(err, errStaleRepo) {
+		return meta.Subscription{}, err
 	}
 	if err != nil {
 		return meta.Subscription{}, opErr("update subscription", err)

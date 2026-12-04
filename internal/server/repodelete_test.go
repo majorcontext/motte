@@ -551,40 +551,6 @@ func (s *delShared) failedBucketDelete(t *testing.T) {
 	r.finish()
 }
 
-func (s *delShared) stuckList(t *testing.T) {
-	x, y := s.rig(t, "lx"), s.rig(t, "ly")
-	before := x.keys()
-	x.text = x.repo(true)
-	xKeys := slices.DeleteFunc(x.keys(), func(k string) bool { return slices.Contains(before, k) })
-	y.text = y.repo(true)
-	const root = "repos/native/"
-	xKeys = slices.DeleteFunc(xKeys, func(k string) bool { return !strings.HasPrefix(k, "repos/") })
-	prefix := xKeys[0][:len(root)+strings.Index(xKeys[0][len(root):], "/")+1]
-	s.sw.failList.Store(&prefix)
-	defer s.sw.failList.Store(nil)
-	x.deleteRoute(false)
-	y.deleteRoute(false)
-	x.pass(sweepEvery)
-	for _, k := range x.keys() {
-		if strings.HasPrefix(k, prefix) {
-			continue
-		}
-		if strings.Contains(k, y.path) || strings.Contains(k, "ws-ly") {
-			t.Errorf("key %s of the second repository is left while the first list is stuck", k)
-		}
-	}
-	if got := len(x.keys()); got <= len(s.keep) {
-		t.Fatalf("keys = %d with a stuck list, want the keys of the first repository left", got)
-	}
-	s.sw.failList.Store(nil)
-	x.pass(sweepEvery)
-	if got := x.keys(); !slices.Equal(got, s.keep) {
-		t.Errorf("keys after the list recovered = %v, want %v", got, s.keep)
-	}
-	x.finish()
-	y.deleteRoute(true)
-}
-
 func (s *delShared) failedPurge(t *testing.T) {
 	r := s.rig(t, "purge")
 	r.text = r.repo(true)
@@ -659,25 +625,6 @@ func (s *delShared) heldNodeWrites(t *testing.T) {
 	if _, err := r.Meta.Ref(ctx, r.text, "n"); !errors.Is(err, meta.ErrNotFound) {
 		t.Errorf("ref n = %v, want ErrNotFound", err)
 	}
-	r.pass(sweepEvery)
-	r.assertGone()
-	r.finish()
-}
-
-func (s *delShared) overtakenClaim(t *testing.T) {
-	r := s.rig(t, "claim")
-	r.text = r.repo(true)
-	ctx := t.Context()
-	g := holdOn(t, &s.sw.claimGate)
-	claimed := make(chan error, 1)
-	go func() {
-		_, err := r.op.Claim(ctx, "ws-overtaken", api.ClaimRequest{Epoch: 1, Owner: "o1", Repo: r.text})
-		claimed <- err
-	}()
-	<-g.entered
-	r.deleteRoute(false)
-	close(g.release)
-	refuses(t, <-claimed, client.ErrRepoForbidden, 403)
 	r.pass(sweepEvery)
 	r.assertGone()
 	r.finish()
@@ -784,6 +731,7 @@ func TestRepoDelete(t *testing.T) {
 	t.Run("removes everything and finishes after the grace", s.removes)
 	t.Run("continues after a failed bucket delete", s.failedBucketDelete)
 	t.Run("continues with the next repository when a list is stuck", s.stuckList)
+	t.Run("forgets the local caches when a request meets a finished delete", s.otherReplicaFinished)
 	t.Run("continues after a failed purge", s.failedPurge)
 	t.Run("purges one page of rows for each pass", s.pagedPurge)
 	t.Run("answers 401 to node writes held across the tombstone", s.heldNodeWrites)

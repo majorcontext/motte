@@ -36,6 +36,12 @@ func (s *Server) deleteRepo(w http.ResponseWriter, r *http.Request, _ call) erro
 	return nil
 }
 
+// forgetDeleted marks repo as deleted and drops its local caches, which another replica's cleanup cannot reach.
+func (s *Server) forgetDeleted(repo store.Repo) {
+	s.gone.Store(repo.String(), struct{}{})
+	s.objects.Forget(repo, nil)
+}
+
 func (s *Server) repoDeleted(ctx context.Context, text string) (bool, error) {
 	repo, err := store.ParseRepo(text)
 	if err != nil || repo.Prefix != repos.Prefix {
@@ -46,7 +52,7 @@ func (s *Server) repoDeleted(ctx context.Context, text string) (bool, error) {
 	}
 	switch _, err := s.index.Repo(ctx, repo.Path); {
 	case errors.Is(err, meta.ErrRepoDeleted):
-		s.gone.Store(text, struct{}{})
+		s.forgetDeleted(repo)
 		return true, nil
 	case err == nil, errors.Is(err, meta.ErrNotFound):
 		return false, nil
