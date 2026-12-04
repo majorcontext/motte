@@ -161,7 +161,8 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 			logged AS (
 				INSERT INTO land_log (repo, ref, n, old_tip, new_tip, paths)
 				SELECT $1, $2, head.n - $10::bigint + r.i, r.old, r.new, NULLIF(r.paths, 'null'::jsonb)
-				FROM head, jsonb_to_recordset($11::jsonb) AS r(i bigint, old text, new text, paths jsonb) RETURNING 1),
+				FROM head, jsonb_to_recordset($11::jsonb) AS r(i bigint, old text, new text, paths jsonb)
+				WHERE head.n - $10::bigint + r.i > head.n - $12::bigint RETURNING 1),
 			pruned AS (
 				DELETE FROM land_log WHERE repo = $1 AND ref = $2 AND n <= (SELECT n FROM head) - $12::bigint RETURNING 1),
 			ended AS (

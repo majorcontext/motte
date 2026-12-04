@@ -220,9 +220,9 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 		Q(sqlcore.BumpSeq, part),
 		Q(`INSERT INTO land_heads (repo, ref, n) SELECT ?2, ?3, ?9 WHERE `+applied+`
 			ON CONFLICT (repo, ref) DO UPDATE SET n = n + excluded.n`, args...),
-		Q(`DELETE FROM land_log WHERE repo = ?2 AND ref = ?3 AND n <= (SELECT n FROM land_heads WHERE repo = ?2 AND ref = ?3) - ?10 AND `+applied, args...),
 	}
 	stmts = append(stmts, landRows(m, part, now.UnixMicro(), applied)...)
+	stmts = append(stmts, Q(`DELETE FROM land_log WHERE repo = ?2 AND ref = ?3 AND n <= (SELECT n FROM land_heads WHERE repo = ?2 AND ref = ?3) - ?10 AND `+applied, args...))
 	stmts = append(stmts,
 		Q(`UPDATE refs SET commit_sha = ?7, generation = `+sqlcore.NextGeneration+`, updated_at = ?5 WHERE repo = ?2 AND name = ?3 AND commit_sha = ?6 AND `+applied, args...),
 		Q(`SELECT `+applied+`, `+sqlcore.NextGeneration, part))

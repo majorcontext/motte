@@ -164,7 +164,6 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 			sqlcore.BumpSeq,
 			`INSERT INTO land_heads (repo, ref, n) SELECT ?2, ?3, ?9 WHERE ` + applied + `
 				ON CONFLICT (repo, ref) DO UPDATE SET n = n + excluded.n`,
-			`DELETE FROM land_log WHERE repo = ?2 AND ref = ?3 AND n <= (SELECT n FROM land_heads WHERE repo = ?2 AND ref = ?3) - ?10 AND ` + applied,
 		} {
 			stmtArgs := args
 			if stmt == sqlcore.BumpSeq {
@@ -175,6 +174,9 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 			}
 		}
 		if err := landRows(ctx, tx, m, part, now.UnixMicro(), applied); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM land_log WHERE repo = ?2 AND ref = ?3 AND n <= (SELECT n FROM land_heads WHERE repo = ?2 AND ref = ?3) - ?10 AND `+applied, args...); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE refs SET commit_sha = ?7, generation = `+sqlcore.NextGeneration+`, updated_at = ?5 WHERE repo = ?2 AND name = ?3 AND commit_sha = ?6 AND `+applied, args...); err != nil {

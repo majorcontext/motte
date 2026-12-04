@@ -275,10 +275,10 @@ func landFinish(t *testing.T, s meta.Store) {
 func landLogRules(t *testing.T, s meta.Store) {
 	seedLandRef(t, s)
 	lead(t, s, "o1")
-	const keep, n = 50, 55
+	const keep, n = 50, 65
 	tip := func(i int) string { return fmt.Sprintf("%040x", i+1) }
-	for from := 0; from < n; from += 20 {
-		to := min(from+20, n)
+	for _, b := range [][2]int{{0, 5}, {5, n}} {
+		from, to := b[0], b[1]
 		old := commitA
 		if from > 0 {
 			old = tip(from)
@@ -307,7 +307,7 @@ func landLogRules(t *testing.T, s meta.Store) {
 		t.Errorf("rows from a base that is the old tip of a row = %+v, %v", rows, err)
 	}
 	for name, base := range map[string]string{"unknown": commitC, "the tip": tip(n), "pruned": tip(n - keep - 1)} {
-		if rows, err := s.LandLogSince(ctx, repoText, landRef, base, 10); err != nil || len(rows) != 0 {
+		if rows, err := s.LandLogSince(ctx, repoText, landRef, base, 2*n); err != nil || len(rows) != 0 {
 			t.Errorf("%s: rows = %+v, %v, want none", name, rows, err)
 		}
 	}
