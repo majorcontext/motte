@@ -1,12 +1,14 @@
 package upperstore
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,6 +60,9 @@ type Options struct {
 	Dir        string
 	Base       Base
 	BaseCommit string
+	// Root is the state directory: Dir and every directory between Dir and Root are made durable at Open.
+	// The default is the parent of Dir.
+	Root string
 	// Boot names this daemon process; it is the first half of the token.
 	Boot  string
 	Clock clock.Clock
@@ -76,6 +81,7 @@ type errBox struct{ err error }
 // Store is the upper store of one workspace.
 type Store struct {
 	o      Options
+	root   string
 	disk   Disk
 	clk    clock.Clock
 	limit  int64
@@ -104,10 +110,14 @@ func Open(o Options) (*Store, error) {
 	if len(o.Boot) > maxName {
 		return nil, ErrTooBig
 	}
+	root := cmp.Or(o.Root, filepath.Dir(o.Dir))
+	if rel, err := filepath.Rel(root, o.Dir); err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return nil, fmt.Errorf("%w: Root must be a proper ancestor of Dir", ErrInvalid)
+	}
 	if o.Disk == nil || o.Dir == "" || o.BaseCommit == "" || o.Boot == "" {
 		return nil, fmt.Errorf("%w: Disk, Dir, BaseCommit and Boot are required", ErrInvalid)
 	}
-	s := &Store{o: o, disk: o.Disk, clk: clock.Or(o.Clock), limit: o.SegmentLimit, files: map[uint64]File{}}
+	s := &Store{o: o, root: root, disk: o.Disk, clk: clock.Or(o.Clock), limit: o.SegmentLimit, files: map[uint64]File{}}
 	if s.limit <= 0 {
 		s.limit = defaultLimit
 	}
@@ -223,8 +233,7 @@ func (s *Store) Unpin(unode uint64) error {
 
 var ErrClosed = errors.New("upperstore: store is closed")
 
-// makeAncestors creates dir and each missing ancestor, and makes the parent of every directory that it
-// creates durable.
+// makeAncestors creates dir and each missing ancestor, and syncs the parent of each directory that it makes.
 func (s *Store) makeAncestors(dir string) error {
 	var missing []string
 	for p := dir; ; p = filepath.Dir(p) {
@@ -244,4 +253,15 @@ func (s *Store) makeAncestors(dir string) error {
 		}
 	}
 	return nil
+}
+
+// pathDirs lists Dir and each directory above it up to and including Root.
+func (s *Store) pathDirs() []string {
+	var out []string
+	for p := s.o.Dir; ; p = filepath.Dir(p) {
+		out = append(out, p)
+		if p == s.root || p == filepath.Dir(p) {
+			return out
+		}
+	}
 }

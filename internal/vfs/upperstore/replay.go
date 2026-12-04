@@ -307,7 +307,7 @@ func (s *Store) syncAdopted() error {
 	for _, sh := range shards {
 		dirs = append(dirs, s.path("data", sh.Name))
 	}
-	for _, d := range append(dirs, s.path("data"), s.path("journal"), s.o.Dir, filepath.Dir(s.o.Dir)) {
+	for _, d := range append(dirs, append(s.pathDirs(), s.path("data"), s.path("journal"))...) {
 		if err := s.disk.SyncDir(d); err != nil {
 			return err
 		}

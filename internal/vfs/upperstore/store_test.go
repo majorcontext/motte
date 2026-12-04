@@ -843,3 +843,69 @@ func TestFilesOverTheSizeLimitAreRefusedBeforeAnyRecord(t *testing.T) {
 		t.Errorf("a refused call appended records: %d to %d", seq, s.Seq())
 	}
 }
+
+func TestRetriedOpenSyncsEveryDirectoryUpToTheStateRoot(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	if err := errors.Join(d.MkdirAll("/state"), d.SyncDir("/")); err != nil {
+		t.Fatal(err)
+	}
+	opts := upperstore.Options{Disk: d, Dir: "/state/ws/upper", Root: "/state", Base: testBase, BaseCommit: "c1", Boot: "b1", Clock: quartz.NewMock(t)}
+	d.FailSyncDir("/state", errors.New("EIO"))
+	if _, err := upperstore.Open(opts); err == nil {
+		t.Fatal("Open survived a failed sync")
+	}
+	d.FailSyncDir("/state", nil)
+	s, err := upperstore.Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(run(s, step{op: "create", name: "f"}), s.Flush()); err != nil {
+		t.Fatal(err)
+	}
+	d.Crash(upperstore.DropUnflushed, 0)
+	d.Restart()
+	opts.Boot = "b2"
+	if s, err = upperstore.Open(opts); err != nil {
+		t.Fatal(err)
+	}
+	if got := storeDump(t, s); got != `f=""` {
+		t.Fatalf("got %q", got)
+	}
+}
+
+type bigBase struct{}
+
+func (bigBase) Blob(string) (upperstore.Blob, error) { return bigBlob{}, nil }
+
+type bigBlob struct{}
+
+func (bigBlob) Size() int64  { return 300 << 20 }
+func (bigBlob) Close() error { return nil }
+func (bigBlob) ReadAt([]byte, int64) (int, error) {
+	return 0, errors.New("the blob was read")
+}
+
+func TestOversizeBaseFileIsRefusedBeforeItsCopyUp(t *testing.T) {
+	t.Parallel()
+	s, err := upperstore.Open(upperstore.Options{Disk: upperstore.NewFakeDisk(), Dir: "/u", Base: bigBase{}, BaseCommit: "c1", Boot: "b1", Clock: quartz.NewMock(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := s.Create(root, "f", upperstore.NewNode{Kind: upperstore.KindFile, Origin: "o"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq, size := s.Seq(), int64(1)
+	for name, err := range map[string]error{
+		"write":   s.Write(f, 0, []byte("x")),
+		"setattr": s.SetAttr(f, upperstore.AttrUpdate{Size: &size}),
+	} {
+		if !errors.Is(err, upperstore.ErrTooBig) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if s.Seq() != seq {
+		t.Errorf("a refused call appended records")
+	}
+}
