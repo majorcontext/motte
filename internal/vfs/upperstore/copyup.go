@@ -12,9 +12,8 @@ func versionName(unode, ver uint64) string { return fmt.Sprintf("%016x.%x", unod
 
 func (s *Store) versionPath(name string) string { return s.path("data", name[:2], name) }
 
-// copyUp writes the blob of a base file to a new version file and returns the record that installs it. The
-// file is complete before the record exists; the next flush makes it durable before the record. The caller
-// holds mu.
+// copyUp writes the blob of a base file to a new version file, makes the file and its directories durable,
+// and returns the record that installs it. The caller holds mu.
 func (s *Store) copyUp(n *node) (copyupP, error) {
 	name := versionName(n.unode, s.ix.seq+1)
 	blob, err := s.o.Base.Blob(n.origin)
@@ -22,31 +21,50 @@ func (s *Store) copyUp(n *node) (copyupP, error) {
 		return copyupP{}, err
 	}
 	defer blob.Close()
-	shard := s.path("data", name[:2])
-	created := true
-	if err := s.disk.Mkdir(shard); err != nil {
-		if !isExist(err) {
-			return copyupP{}, err
-		}
-		created = false
+	shard, data := s.path("data", name[:2]), s.path("data")
+	dirs := []string{shard}
+	if err := s.disk.Mkdir(shard); err == nil {
+		dirs = append(dirs, data)
+	} else if !isExist(err) {
+		return copyupP{}, err
 	}
 	path := s.versionPath(name)
 	f, err := s.disk.Create(path)
 	if err != nil {
 		return copyupP{}, err
 	}
-	defer f.Close()
 	crc, err := copyBlob(f, blob)
+	if err == nil {
+		err = s.syncNew(f, dirs)
+	}
+	f.Close()
 	if err != nil {
 		s.disk.Remove(path)
 		return copyupP{}, err
 	}
-	s.pending.files = append(s.pending.files, path)
-	s.pending.addDir(shard)
-	if created {
-		s.pending.addDir(s.path("data"))
-	}
 	return copyupP{Unode: n.unode, File: name, Size: blob.Size(), CRC: crc}, nil
+}
+
+// syncNew flushes a new file, then each directory that lists it or a new directory on its path.
+func (s *Store) syncNew(f File, dirs []string) error {
+	if err := s.disk.Point(PointBeforeVersionFsync); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := s.disk.Point(PointAfterVersionFsync); err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		if err := s.disk.Point(PointBeforeDirFsync); err != nil {
+			return err
+		}
+		if err := s.disk.SyncDir(d); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func copyBlob(f File, b Blob) (uint32, error) {

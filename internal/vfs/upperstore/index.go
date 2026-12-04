@@ -17,6 +17,8 @@ type node struct {
 	atime, mtime   int64
 	origin, target string
 	opaque         bool
+	pins           int
+	detached       bool
 	xattrs         map[string][]byte
 	version        string
 	versionSize    int64
@@ -98,6 +100,15 @@ func (ix *index) apply(p payload, seq uint64, loc location) error {
 	return nil
 }
 
+// drop forgets a node that left its directory, unless a caller pinned it.
+func (ix *index) drop(unode uint64) {
+	if n := ix.nodes[unode]; n != nil && n.pins > 0 {
+		n.detached = true
+		return
+	}
+	delete(ix.nodes, unode)
+}
+
 func (ix *index) applyCreate(p createP) error {
 	d, err := ix.dir(p.Dir)
 	if err != nil {
@@ -127,7 +138,7 @@ func (ix *index) applyRemove(p removeP) error {
 		return err
 	}
 	if e, ok := d.entries[p.Name]; ok && !e.whiteout {
-		delete(ix.nodes, e.unode)
+		ix.drop(e.unode)
 	}
 	delete(d.entries, p.Name)
 	if p.Whiteout {
@@ -150,7 +161,7 @@ func (ix *index) applyRename(p renameP) error {
 		return fs.ErrNotExist
 	}
 	if p.Replaced != 0 {
-		delete(ix.nodes, p.Replaced)
+		ix.drop(p.Replaced)
 	}
 	delete(from.entries, p.OldName)
 	to.entries[p.NewName] = e
@@ -161,7 +172,7 @@ func (ix *index) applyRename(p renameP) error {
 func (ix *index) applySetattr(p setattrP) error {
 	n := ix.nodes[p.Unode]
 	if n == nil {
-		return fs.ErrNotExist
+		return nil
 	}
 	if p.Fields&attrMode != 0 {
 		n.mode = p.Mode
@@ -182,9 +193,9 @@ func (ix *index) applySetattr(p setattrP) error {
 }
 
 func (ix *index) applyWrite(p writeP, loc location) error {
-	n, err := ix.file(p.Unode)
-	if err != nil {
-		return err
+	n := ix.nodes[p.Unode]
+	if n == nil {
+		return nil
 	}
 	n.ext = n.ext.insert(extent{off: p.Off, n: int64(len(p.Data)), seg: loc.seg, pos: loc.pos + recHeader + writeDataOff})
 	n.size = p.NewSize
@@ -192,9 +203,9 @@ func (ix *index) applyWrite(p writeP, loc location) error {
 }
 
 func (ix *index) applyCopyup(p copyupP) error {
-	n, err := ix.file(p.Unode)
-	if err != nil {
-		return err
+	n := ix.nodes[p.Unode]
+	if n == nil {
+		return nil
 	}
 	n.version, n.versionSize, n.floor = p.File, p.Size, infinity
 	return nil
@@ -203,7 +214,7 @@ func (ix *index) applyCopyup(p copyupP) error {
 func (ix *index) applyXattr(p xattrP) error {
 	n := ix.nodes[p.Unode]
 	if n == nil {
-		return fs.ErrNotExist
+		return nil
 	}
 	if n.xattrs == nil {
 		n.xattrs = map[string][]byte{}

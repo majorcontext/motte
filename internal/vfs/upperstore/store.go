@@ -28,6 +28,13 @@ var (
 	ErrNotFile  = errors.New("upperstore: not a regular file")
 	ErrNotEmpty = errors.New("upperstore: directory not empty")
 	ErrInvalid  = errors.New("upperstore: invalid argument")
+	ErrTooBig   = errors.New("upperstore: name, path or value too long")
+)
+
+const (
+	maxName  = 255
+	maxPath  = 4096
+	maxXattr = 1 << 20
 )
 
 // Base serves the blobs of the base tree to the store.
@@ -91,6 +98,9 @@ func (s *Store) path(parts ...string) string {
 
 // Open locks the upper directory, replays its journal and starts a new epoch.
 func Open(o Options) (*Store, error) {
+	if len(o.Boot) > maxName {
+		return nil, ErrTooBig
+	}
 	if o.Disk == nil || o.Dir == "" || o.BaseCommit == "" || o.Boot == "" {
 		return nil, fmt.Errorf("%w: Disk, Dir, BaseCommit and Boot are required", ErrInvalid)
 	}
@@ -175,3 +185,29 @@ func (s *Store) Close() error {
 }
 
 func isExist(err error) bool { return errors.Is(err, fs.ErrExist) }
+
+// Pin keeps a node alive for a caller that holds it open. A pinned node that Remove or Rename detaches stays
+// readable and writable until the last Unpin; nothing of it survives a restart.
+func (s *Store) Pin(unode uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.ix.nodes[unode]
+	if n == nil {
+		return fs.ErrNotExist
+	}
+	n.pins++
+	return nil
+}
+
+func (s *Store) Unpin(unode uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.ix.nodes[unode]
+	if n == nil || n.pins == 0 {
+		return ErrInvalid
+	}
+	if n.pins--; n.pins == 0 && n.detached {
+		delete(s.ix.nodes, unode)
+	}
+	return nil
+}
