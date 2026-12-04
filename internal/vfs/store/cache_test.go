@@ -236,6 +236,9 @@ type gateBlobs struct {
 
 func (s *gateBlobs) Blobs(ctx context.Context, shas []gitpack.SHA) ([][]byte, error) {
 	s.calls.Add(1)
+	if len(shas) > 5 {
+		s.alone.Store(true)
+	}
 	switch {
 	case shas[0] != s.first && s.hang:
 		<-ctx.Done()
@@ -267,7 +270,7 @@ func pipelineFixture(t *testing.T, hang bool) (*store.Cache, *gateBlobs, func(yi
 	}
 	st.first = es[0].SHA
 	c := store.NewCache(st, t.TempDir())
-	c.PrefetchN, c.Pipeline = 10, 2
+	c.PrefetchN, c.PrefetchB, c.Pipeline = 10, 25, 2
 	return c, st, func(yield func(store.Entry) bool) {
 		for _, e := range es[1:] {
 			if !yield(e) {

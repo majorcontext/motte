@@ -323,8 +323,11 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 		var bytes int64
 		ci := 0
 		take := func(batch *[]gitpack.SHA, chs map[gitpack.SHA]chan struct{}, bytes *int64) {
-			for ; ci < len(cands) && len(*batch) < c.PrefetchN && *bytes < c.PrefetchB; ci++ {
+			for ; ci < len(cands) && len(*batch) < c.PrefetchN; ci++ {
 				e := cands[ci]
+				if *bytes+e.Size > c.PrefetchB {
+					return
+				}
 				_, have := c.have[e.SHA]
 				_, flying := c.inflight[e.SHA]
 				if have || flying {
