@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -14,6 +16,7 @@ import (
 	"github.com/majorcontext/motte/client"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/layerpack"
+	"github.com/majorcontext/motte/internal/layerrow"
 	"github.com/majorcontext/motte/internal/vfs/store"
 	"github.com/majorcontext/motte/testserver"
 )
@@ -109,7 +112,7 @@ func TestAnInputThatChangesDuringThePackStoresNoRow(t *testing.T) {
 	if st.State != Failed || !bytes.Contains([]byte(st.Err), []byte(layerpack.ErrChanged.Error())) {
 		t.Fatalf("state = %+v, want a failure with ErrChanged", st)
 	}
-	if _, err := s.store.Layer(t.Context(), key); !errors.Is(err, client.ErrNotFound) {
+	if _, err := s.store.Layer(t.Context(), key); !errors.Is(err, layerrow.ErrNotFound) {
 		t.Errorf("row after a failed pack: %v", err)
 	}
 }
@@ -138,7 +141,7 @@ type faulty struct {
 	lookup   error
 }
 
-func (f *faulty) PutLayer(ctx context.Context, key, tree string, files, bytes int64) (api.Layer, error) {
+func (f *faulty) PutLayer(ctx context.Context, key, tree string, files, bytes int64) (layerrow.Row, error) {
 	f.mu.Lock()
 	fail, lose := f.failPuts > 0, f.lose
 	if fail {
@@ -146,11 +149,11 @@ func (f *faulty) PutLayer(ctx context.Context, key, tree string, files, bytes in
 	}
 	f.mu.Unlock()
 	if fail && !lose {
-		return api.Layer{}, errors.New("put failed")
+		return layerrow.Row{}, errors.New("put failed")
 	}
 	row, err := f.Store.PutLayer(ctx, key, tree, files, bytes)
 	if fail {
-		return api.Layer{}, errors.New("the answer was lost")
+		return layerrow.Row{}, errors.New("the answer was lost")
 	}
 	return row, err
 }
@@ -166,9 +169,9 @@ func (f *faulty) Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error) {
 	return f.Store.Has(ctx, shas)
 }
 
-func (f *faulty) Layer(ctx context.Context, key string) (api.Layer, error) {
+func (f *faulty) Layer(ctx context.Context, key string) (layerrow.Row, error) {
 	if f.lookup != nil {
-		return api.Layer{}, f.lookup
+		return layerrow.Row{}, f.lookup
 	}
 	return f.Store.Layer(ctx, key)
 }
@@ -185,7 +188,7 @@ func TestAFailedPackStartsAgainAndALostAnswerFindsTheRow(t *testing.T) {
 	if st := s.Wait(t.Context(), key); st.State != Failed {
 		t.Fatalf("state = %+v, want a failed put", st)
 	}
-	if _, err := f.Store.Layer(t.Context(), key); !errors.Is(err, client.ErrNotFound) {
+	if _, err := f.Store.Layer(t.Context(), key); !errors.Is(err, layerrow.ErrNotFound) {
 		t.Fatalf("row after a failed put: %v", err)
 	}
 	if _, err := s.Pack(t.Context(), decl()); err != nil {
@@ -289,10 +292,10 @@ type slowLookup struct {
 	release chan struct{}
 }
 
-func (s slowLookup) Layer(context.Context, string) (api.Layer, error) {
+func (s slowLookup) Layer(context.Context, string) (layerrow.Row, error) {
 	close(s.entered)
 	<-s.release
-	return api.Layer{}, client.ErrNotFound
+	return layerrow.Row{}, layerrow.ErrNotFound
 }
 
 func TestCloseWaitsForARequestInItsLookupAndRefusesTheNext(t *testing.T) {
@@ -322,5 +325,145 @@ func TestCloseWaitsForARequestInItsLookupAndRefusesTheNext(t *testing.T) {
 	empty := New(ctx, tree("lock v1"), nil, layerpack.Limits{}, nil)
 	if _, err := empty.PackDeclared(t.Context(), nil); !errors.Is(err, ErrClosed) {
 		t.Errorf("a service with no layer after the end of its context: %v, want ErrClosed", err)
+	}
+}
+
+type secondRead struct {
+	fstest.MapFS
+	mu    sync.Mutex
+	opens map[string]int
+	alter func([]byte) []byte
+	path  string
+}
+
+func (f *secondRead) Open(name string) (fs.File, error) {
+	f.mu.Lock()
+	f.opens[name]++
+	n := f.opens[name]
+	f.mu.Unlock()
+	if name == f.path && n == 2 {
+		return fstest.MapFS{name: {Data: f.alter(f.MapFS[name].Data)}}.Open(name)
+	}
+	return f.MapFS.Open(name)
+}
+
+func TestALargeFileThatChangesBetweenReadsIsErrChangedThroughTheRealStore(t *testing.T) {
+	t.Parallel()
+	big := bytes.Repeat([]byte("l"), gitpack.MaxObjectBytes+1)
+	for name, alter := range map[string]func([]byte) []byte{
+		"truncated":   func(b []byte) []byte { return b[:len(b)-10] },
+		"same length": func(b []byte) []byte { c := bytes.Clone(b); c[len(c)/2] = 'x'; return c },
+		"grown":       func(b []byte) []byte { return append(bytes.Clone(b), 'x') },
+	} {
+		base := newService(t, tree("lock v1"))
+		fsys := &secondRead{MapFS: fstest.MapFS{"nm/big": {Data: big}, "pnpm-lock.yaml": {Data: []byte("l")}}, opens: map[string]int{}, alter: alter, path: "nm/big"}
+		s := newOn(t, fsys, base.store)
+		d := decl()
+		d.Roots = []string{"nm"}
+		key, err := s.Pack(t.Context(), d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := s.Wait(t.Context(), key)
+		if st.State != Failed || !strings.Contains(st.Err, layerpack.ErrChanged.Error()) {
+			t.Errorf("%s: state %+v, want a failure with ErrChanged", name, st)
+		}
+	}
+}
+
+type failNthPut struct {
+	next http.RoundTripper
+	mu   sync.Mutex
+	n    int
+	at   int
+}
+
+func (f *failNthPut) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/vcs/objects" {
+		f.mu.Lock()
+		f.n++
+		hit := f.n == f.at
+		f.mu.Unlock()
+		if hit {
+			return nil, errors.New("connection lost")
+		}
+	}
+	return f.next.RoundTrip(r)
+}
+
+type recorder struct {
+	layerpack.Store
+	objs []gitpack.Object
+}
+
+func (r *recorder) PutObjects(ctx context.Context, o []gitpack.Object) error {
+	r.objs = append(r.objs, o...)
+	return r.Store.PutObjects(ctx, o)
+}
+
+func treeChildren(data []byte) []gitpack.SHA {
+	var out []gitpack.SHA
+	for len(data) > 0 {
+		nul := bytes.IndexByte(data, 0)
+		var sha gitpack.SHA
+		copy(sha[:], data[nul+1:nul+21])
+		if !bytes.HasPrefix(data, []byte("160000 ")) {
+			out = append(out, sha)
+		}
+		data = data[nul+21:]
+	}
+	return out
+}
+
+func TestAFailedPutLeavesOnlyClosedTreesInTheRealStore(t *testing.T) {
+	t.Parallel()
+	base := newService(t, nil)
+	hs := base.store.(*store.HTTPStore)
+	fsys := fstest.MapFS{"pnpm-lock.yaml": {Data: []byte("l")}}
+	for i := range 3 {
+		fsys[fmt.Sprintf("nm/d%d/f", i)] = &fstest.MapFile{Data: []byte{byte('a' + i)}}
+	}
+	checked := 0
+	for at := 1; ; at++ {
+		fsys["nm/seed"] = &fstest.MapFile{Data: []byte{byte(at)}}
+		faulty := &store.HTTPStore{BaseURL: hs.BaseURL, Grant: hs.Grant, Client: &http.Client{Transport: &failNthPut{next: http.DefaultTransport, at: at}}}
+		rec := &recorder{Store: faulty}
+		_, err := layerpack.Pack(t.Context(), fsys, rec, layerpack.Options{Mount: "/w", Roots: []string{"nm"}, BatchObjects: 1})
+		var shas []gitpack.SHA
+		for _, o := range rec.objs {
+			shas = append(shas, gitpack.Hash(o.Type, o.Data))
+			if o.Type == gitpack.Tree {
+				shas = append(shas, treeChildren(o.Data)...)
+			}
+		}
+		have, herr := hs.Has(t.Context(), shas)
+		if herr != nil {
+			t.Fatal(herr)
+		}
+		held := map[gitpack.SHA]bool{}
+		for i, h := range have {
+			held[shas[i]] = h
+		}
+		for _, o := range rec.objs {
+			sha := gitpack.Hash(o.Type, o.Data)
+			if o.Type != gitpack.Tree || !held[sha] {
+				continue
+			}
+			checked++
+			for _, c := range treeChildren(o.Data) {
+				if !held[c] {
+					t.Fatalf("failure at request %d: the stored tree %s names the missing object %s", at, sha, c)
+				}
+			}
+		}
+		if err == nil {
+			if checked < 4 {
+				t.Fatalf("only %d stored trees were checked", checked)
+			}
+			if _, err := layerpack.Pack(t.Context(), fsys, hs, layerpack.Options{Mount: "/w", Roots: []string{"nm"}, BatchObjects: 1}); err != nil {
+				t.Fatalf("a retry over the stored objects: %v", err)
+			}
+			return
+		}
 	}
 }

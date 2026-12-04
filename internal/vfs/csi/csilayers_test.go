@@ -14,7 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/majorcontext/motte/api"
+	"github.com/majorcontext/motte/internal/layerrow"
 	"github.com/majorcontext/motte/internal/vfs/layers"
 	volattr "github.com/majorcontext/motte/volume"
 )
@@ -42,8 +42,8 @@ func keyFor(t *testing.T, d layers.Declaration, lock string) string {
 func layerPlugin(t *testing.T, lock string) (*NodePlugin, *fakeMnt) {
 	p, f := newOverlayPlugin(t)
 	f.files = map[string][]byte{"pnpm-lock.yaml": []byte(lock), layers.FilePath: []byte(layerFile)}
-	f.rows = map[string]api.Layer{keyOf(t, "lock v1"): {Tree: layerTree}}
-	f.rows[keyFor(t, layerDecl2, "lock v1")] = api.Layer{Tree: layerTree2}
+	f.rows = map[string]layerrow.Row{keyOf(t, "lock v1"): {Tree: layerTree}}
+	f.rows[keyFor(t, layerDecl2, "lock v1")] = layerrow.Row{Tree: layerTree2}
 	return p, f
 }
 

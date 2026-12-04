@@ -8,11 +8,10 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/layerkey"
 	"github.com/majorcontext/motte/internal/layerpack"
+	"github.com/majorcontext/motte/internal/layerrow"
 )
 
 var (
@@ -58,8 +57,8 @@ type State struct {
 
 type Store interface {
 	layerpack.Store
-	PutLayer(ctx context.Context, key, tree string, files, bytes int64) (api.Layer, error)
-	Layer(ctx context.Context, key string) (api.Layer, error)
+	PutLayer(ctx context.Context, key, tree string, files, bytes int64) (layerrow.Row, error)
+	Layer(ctx context.Context, key string) (layerrow.Row, error)
 }
 
 // Service packs layers of the merged view of one workspace, at most maxActive at a time, and keeps the state of at
@@ -195,7 +194,7 @@ func (s *Service) pack(ctx context.Context, d Declaration) (string, error) {
 		return key, nil
 	}
 	row, err := s.store.Layer(ctx, key)
-	if err != nil && !errors.Is(err, client.ErrNotFound) {
+	if err != nil && !errors.Is(err, layerrow.ErrNotFound) {
 		return "", err
 	}
 	s.mu.Lock()
@@ -262,7 +261,7 @@ func (s *Service) run(key string, j *job, d Declaration) {
 			err = fmt.Errorf("%w: the input files changed during the pack", layerpack.ErrChanged)
 		}
 	}
-	var row api.Layer
+	var row layerrow.Row
 	if err == nil {
 		row, err = s.store.PutLayer(s.ctx, key, res.Tree.String(), res.Files, res.Bytes)
 	}
@@ -304,7 +303,7 @@ func (s *Service) State(ctx context.Context, key string) State {
 	}
 	row, err := s.store.Layer(ctx, key)
 	if err != nil {
-		if !errors.Is(err, client.ErrNotFound) {
+		if !errors.Is(err, layerrow.ErrNotFound) {
 			return State{State: Failed, Err: err.Error()}
 		}
 		return State{State: None}

@@ -9,9 +9,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/majorcontext/motte/api"
+	"github.com/majorcontext/motte/internal/layerrow"
 	"github.com/majorcontext/motte/internal/vfs/lower"
-	"github.com/majorcontext/motte/internal/vfs/store"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 
@@ -26,8 +25,8 @@ type mounter interface {
 	probe(upper string) error
 	// openLower opens the commit of cfg as a read-only lower layer.
 	openLower(ctx context.Context, cfg lower.Config, epoch *ctl.Epoch) (lowerLayer, error)
-	// layerRow reads the row of a workspace layer from the store of cfg, or answers client.ErrNotFound.
-	layerRow(ctx context.Context, cfg lower.Config, key string) (api.Layer, error)
+	// layerRow reads the row of a workspace layer from the store of cfg, or answers layerrow.ErrNotFound.
+	layerRow(ctx context.Context, cfg lower.Config, key string) (layerrow.Row, error)
 	mountOverlay(target, options string) error
 	unmount(target string, flags int) error
 	mounts() ([]mountEntry, error)
@@ -58,10 +57,12 @@ func (osMounter) openLower(ctx context.Context, cfg lower.Config, epoch *ctl.Epo
 	return &fuseLower{v: v, ctl: &ctl.Server{Store: cfg.Store, Cache: v.Cache(), Workspace: v, Epoch: epoch, UnsyncedFile: ctl.UnsyncedPath(cfg.UpperDir)}}, nil
 }
 
-func (osMounter) layerRow(ctx context.Context, cfg lower.Config, key string) (api.Layer, error) {
-	st, ok := cfg.Store.(*store.HTTPStore)
+func (osMounter) layerRow(ctx context.Context, cfg lower.Config, key string) (layerrow.Row, error) {
+	st, ok := cfg.Store.(interface {
+		Layer(ctx context.Context, key string) (layerrow.Row, error)
+	})
 	if !ok {
-		return api.Layer{}, errors.New("the store of the mount has no layers")
+		return layerrow.Row{}, errors.New("the store of the mount has no layers")
 	}
 	return st.Layer(ctx, key)
 }

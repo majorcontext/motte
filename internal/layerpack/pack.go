@@ -27,9 +27,10 @@ var (
 	ErrEmpty       = errors.New("layerpack: roots hold no file")
 )
 
-// Store is the part of the object store that a pack needs. One PutObjects call must store all its objects or none,
-// as a pack of the store does. A pack puts every blob before any tree, and every tree after the trees below it, so a
-// tree that the store holds never names a missing object.
+// Store is the part of the object store that a pack needs. A PutObjects call that fails may have stored a prefix of its
+// objects, because an adapter splits a batch into requests, and each request stores all its objects or none. A pack
+// puts every blob before any tree, and every tree after the trees below it, in that order within a call, so any prefix
+// that the store holds is closed: a tree that the store holds never names a missing object.
 type Store interface {
 	Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error)
 	PutObjects(ctx context.Context, objs []gitpack.Object) error
@@ -297,6 +298,7 @@ func (p *packer) read(ctx context.Context, n *node) (gitpack.Object, error) {
 // checked reads a file and compares its length and hash with the first read, so a file that changed between the
 // two reads of a large blob fails as ErrChanged and never as a store error.
 type checked struct {
+	ctx  context.Context
 	r    io.Reader
 	h    hash.Hash
 	n    int64
@@ -304,13 +306,16 @@ type checked struct {
 	want gitpack.SHA
 }
 
-func newChecked(r io.Reader, size int64, want gitpack.SHA) *checked {
-	c := &checked{r: r, h: sha1.New(), size: size, want: want}
+func newChecked(ctx context.Context, r io.Reader, size int64, want gitpack.SHA) *checked {
+	c := &checked{ctx: ctx, r: r, h: sha1.New(), size: size, want: want}
 	fmt.Fprintf(c.h, "blob %d\x00", size)
 	return c
 }
 
 func (c *checked) Read(b []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
 	n, err := c.r.Read(b)
 	c.n += int64(n)
 	c.h.Write(b[:n])
@@ -335,7 +340,7 @@ func (p *packer) large(ctx context.Context, n *node) error {
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	first := newChecked(f, n.size, gitpack.SHA{})
+	first := newChecked(ctx, f, n.size, gitpack.SHA{})
 	if _, err := io.Copy(io.Discard, first); err != nil {
 		return err
 	}
@@ -352,8 +357,11 @@ func (p *packer) large(ctx context.Context, n *node) error {
 		return err
 	}
 	defer func() { _ = again.Close() }()
-	second := newChecked(again, n.size, n.sha)
+	second := newChecked(ctx, again, n.size, n.sha)
 	if err := p.st.PutBlob(ctx, n.sha, n.size, io.LimitReader(second, n.size)); err != nil {
+		if ctx.Err() == nil && errors.Is(second.verify(n.path), ErrChanged) {
+			return fmt.Errorf("%w: %s", ErrChanged, n.path)
+		}
 		return err
 	}
 	return second.verify(n.path)

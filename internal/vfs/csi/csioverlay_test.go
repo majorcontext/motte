@@ -24,9 +24,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/layerrow"
 	"github.com/majorcontext/motte/internal/vfs/ctl"
 	"github.com/majorcontext/motte/internal/vfs/lower"
 	"github.com/majorcontext/motte/internal/vfs/store"
@@ -51,7 +50,7 @@ type fakeMnt struct {
 	epoch      *ctl.Epoch
 	baseAtMnt  string
 	files      map[string][]byte
-	rows       map[string]api.Layer
+	rows       map[string]layerrow.Row
 	opened     []string
 	packs      ctl.LayerPacker
 }
@@ -83,11 +82,11 @@ func (f *fakeMnt) openLower(_ context.Context, cfg lower.Config, epoch *ctl.Epoc
 	return fakeLower{f, "lower."}, f.rec("openLower")
 }
 
-func (f *fakeMnt) layerRow(_ context.Context, _ lower.Config, key string) (api.Layer, error) {
+func (f *fakeMnt) layerRow(_ context.Context, _ lower.Config, key string) (layerrow.Row, error) {
 	if row, ok := f.rows[key]; ok {
 		return row, nil
 	}
-	return api.Layer{}, client.ErrNotFound
+	return layerrow.Row{}, layerrow.ErrNotFound
 }
 func (f *fakeMnt) mountOverlay(target, opts string) error {
 	b, _ := os.ReadFile(filepath.Join(filepath.Dir(f.cfg.UpperDir), "base"))

@@ -334,3 +334,49 @@ func TestPackStreamsALargeBlob(t *testing.T) {
 		t.Errorf("blob puts %d bytes %d, want one streamed put", m.blobPuts, res.Bytes)
 	}
 }
+
+type cancelStore struct {
+	*memStore
+	cancel context.CancelFunc
+}
+
+func (c cancelStore) PutBlob(context.Context, gitpack.SHA, int64, io.Reader) error {
+	c.cancel()
+	return context.Canceled
+}
+
+type countingFS struct {
+	fstest.MapFS
+	read *int64
+}
+
+type countingFile struct {
+	fs.File
+	read *int64
+}
+
+func (f countingFile) Read(b []byte) (int, error) {
+	n, err := f.File.Read(b)
+	*f.read += int64(n)
+	return n, err
+}
+
+func (c countingFS) Open(name string) (fs.File, error) {
+	f, err := c.MapFS.Open(name)
+	return countingFile{f, c.read}, err
+}
+
+func TestACanceledUploadDoesNotReadTheRestOfTheFile(t *testing.T) {
+	t.Parallel()
+	size := gitpack.MaxObjectBytes + 1
+	var read int64
+	fsys := countingFS{fstest.MapFS{"nm/big": {Data: bytes.Repeat([]byte("l"), size)}}, &read}
+	ctx, cancel := context.WithCancel(t.Context())
+	_, err := Pack(ctx, fsys, cancelStore{newStore(), cancel}, Options{Mount: "/w", Roots: []string{"nm"}})
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrChanged) {
+		t.Fatalf("error = %v, want the cancellation", err)
+	}
+	if read > int64(size)+1<<20 {
+		t.Errorf("read %d bytes, want the first read of the file and no drain after the cancellation", read)
+	}
+}
