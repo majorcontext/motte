@@ -32,6 +32,7 @@ var (
 	ErrNotEmpty = errors.New("upperstore: directory not empty")
 	ErrInvalid  = errors.New("upperstore: invalid argument")
 	ErrTooBig   = errors.New("upperstore: name, path or value too long")
+	ErrCorrupt  = errors.New("upperstore: the journal does not continue from the recovery state")
 )
 
 const (
@@ -99,6 +100,11 @@ type Store struct {
 	flushMu sync.Mutex
 	segMu   sync.Mutex
 	files   map[uint64]File
+
+	ckpt    chan struct{}
+	rec     recovery
+	copyups map[string]uint64
+	refs    refs
 }
 
 func (s *Store) path(parts ...string) string {
@@ -117,7 +123,8 @@ func Open(o Options) (*Store, error) {
 	if o.Disk == nil || o.Dir == "" || o.BaseCommit == "" || o.Boot == "" {
 		return nil, fmt.Errorf("%w: Disk, Dir, BaseCommit and Boot are required", ErrInvalid)
 	}
-	s := &Store{o: o, root: root, disk: o.Disk, clk: clock.Or(o.Clock), limit: o.SegmentLimit, files: map[uint64]File{}}
+	s := &Store{o: o, root: root, disk: o.Disk, clk: clock.Or(o.Clock), limit: o.SegmentLimit, files: map[uint64]File{},
+		ckpt: make(chan struct{}, 1), copyups: map[string]uint64{}}
 	if s.limit <= 0 {
 		s.limit = defaultLimit
 	}
@@ -183,6 +190,8 @@ func (s *Store) Token() string { return fmt.Sprintf("%s:%d", s.o.Boot, s.Seq()) 
 
 // Close flushes, releases the lock and closes the files. It leaves the data on disk.
 func (s *Store) Close() error {
+	s.ckpt <- struct{}{}
+	defer func() { <-s.ckpt }()
 	s.mu.Lock()
 	s.closed = true
 	if s.timer != nil {

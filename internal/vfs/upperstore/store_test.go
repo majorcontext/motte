@@ -60,6 +60,8 @@ func run(s *upperstore.Store, st step) error {
 		return err
 	case "flush":
 		return s.Flush()
+	case "checkpoint":
+		return s.Checkpoint()
 	case "rename":
 		return s.Rename(root, st.name, root, st.to, st.whiteout)
 	case "remove":
@@ -171,6 +173,8 @@ type outcome struct {
 	lo, hi   int
 	seqs     []uint64
 	restored *upperstore.Store
+	disk     *upperstore.FakeDisk
+	valid    int
 }
 
 // crashRun plays the script, stops the disk at the nth point (none when n is 0, then the power fails at the
@@ -195,7 +199,7 @@ func crashRun(t *testing.T, script []step, mode upperstore.CrashMode, seed int64
 			o.models = append(o.models, m.dump())
 			break
 		}
-		if st.op == "flush" {
+		if st.op == "flush" || st.op == "checkpoint" {
 			o.lo = i + 1
 		}
 		m.apply(st)
@@ -209,6 +213,7 @@ func crashRun(t *testing.T, script []step, mode upperstore.CrashMode, seed int64
 		o.lo = o.crashed
 	}
 	d.Restart()
+	o.disk, o.valid = d, validSnapshots(t, d)
 	o.restored = openStore(t, d, "b2", c.limit, nil)
 	o.got = storeDump(t, o.restored)
 	if err := o.restored.Flush(); err != nil {

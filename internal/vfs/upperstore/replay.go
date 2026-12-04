@@ -133,20 +133,29 @@ func (s *Store) listSegments() ([]segName, error) {
 	return out, nil
 }
 
-// replay rebuilds the index from the complete operations of the journal. It stops at the first bad record, a
-// break in the sequence, an incomplete group or a copyup whose file is wrong, cuts the journal there and
-// removes what lies beyond.
+// replay rebuilds the index from the newest valid snapshot and the complete operations of the journal above
+// it. It stops at the first bad record, a break in the sequence, an incomplete group or a copyup whose file
+// is wrong, cuts the journal there and removes what lies beyond.
 func (s *Store) replay() error {
 	segs, err := s.listSegments()
 	if err != nil {
 		return err
 	}
-	keep := map[string]bool{}
-	stopped := false
-	removed := false
-	for i, sn := range segs {
+	found, err := s.loadSnapshot()
+	if err != nil {
+		return err
+	}
+	if !found && len(segs) > 0 && segs[0].first > 1 {
+		return ErrCorrupt
+	}
+	skip := 0
+	for found && skip+1 < len(segs) && segs[skip+1].first <= s.rec.c+1 {
+		skip++
+	}
+	stopped, removed := false, false
+	for i, sn := range segs[skip:] {
 		if !stopped {
-			ok, err := s.replaySegment(sn, i == 0, keep)
+			ok, err := s.replaySegment(sn, i == 0)
 			if err != nil {
 				return err
 			}
@@ -170,11 +179,97 @@ func (s *Store) replay() error {
 			return err
 		}
 	}
-	return s.removeOrphans(keep)
+	s.mu.Lock()
+	dirs, err := s.sweepVersions(func(name string) bool { return s.copyups[name] != 0 || s.rec.names[name] })
+	s.mu.Unlock()
+	for _, d := range dirs {
+		if err := s.disk.SyncDir(d); err != nil {
+			return err
+		}
+	}
+	return err
+}
+
+// loadSnapshot adopts the newest snapshot that passes its check and whose version files are present. A
+// snapshot with bad content is ignored; one that cannot be read fails the call and nothing is deleted for it.
+func (s *Store) loadSnapshot() (bool, error) {
+	es, err := s.disk.ReadDir(s.path("snapshot"))
+	if err != nil {
+		return false, err
+	}
+	var cands []uint64
+	tmps := false
+	for _, e := range es {
+		if c, ok := parseSnapshotName(e.Name); ok {
+			cands = append(cands, c)
+		} else if strings.HasSuffix(e.Name, ".idx.tmp") {
+			if err := s.disk.Remove(s.path("snapshot", e.Name)); err != nil {
+				return false, err
+			}
+			tmps = true
+		}
+	}
+	if tmps {
+		if err := s.disk.SyncDir(s.path("snapshot")); err != nil {
+			return false, err
+		}
+	}
+	slices.Sort(cands)
+	for _, c := range slices.Backward(cands) {
+		b, err := s.readFile(s.path("snapshot", snapshotName(c)))
+		if err != nil {
+			return false, err
+		}
+		ix, got, err := decodeSnapshot(b, s.baseSize)
+		if err != nil || got != c {
+			continue
+		}
+		if ok, err := s.versionsPresent(ix); err != nil || !ok {
+			if err != nil {
+				return false, err
+			}
+			continue
+		}
+		if err := s.disk.SyncDir(s.path("snapshot")); err != nil {
+			return false, err
+		}
+		ix.seq = c
+		s.ix, s.rec = ix, recovery{c: c, names: map[string]bool{}}
+		for _, n := range ix.nodes {
+			if n.version != "" {
+				s.rec.names[n.version] = true
+			}
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// versionsPresent reports whether each version file that the index names exists with the size that it names.
+// Only an absent file or another size answers false.
+func (s *Store) versionsPresent(ix *index) (bool, error) {
+	for _, n := range ix.nodes {
+		if n.version == "" {
+			continue
+		}
+		f, err := s.disk.Open(s.versionPath(n.version))
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		size, err := f.Size()
+		f.Close()
+		if err != nil || size != n.versionSize {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // replaySegment applies the complete groups of one segment. It returns false when replay must stop after it.
-func (s *Store) replaySegment(sn segName, first bool, keep map[string]bool) (bool, error) {
+func (s *Store) replaySegment(sn segName, first bool) (bool, error) {
 	f, err := s.disk.Open(s.path("journal", sn.name))
 	if err != nil {
 		return false, err
@@ -190,13 +285,10 @@ func (s *Store) replaySegment(sn segName, first bool, keep map[string]bool) (boo
 		return false, err
 	}
 	hdr, herr := decodeSegHeader(b)
-	if herr != nil || hdr != sn.first || !first && hdr != s.ix.seq+1 {
+	if herr != nil || hdr != sn.first || hdr > s.ix.seq+1 || !first && hdr != s.ix.seq+1 {
 		return false, nil
 	}
-	if first {
-		s.ix.seq = hdr - 1
-	}
-	end, err := s.applyRecords(b, hdr, keep)
+	end, err := s.applyRecords(b, hdr)
 	if err != nil {
 		return false, err
 	}
@@ -216,21 +308,27 @@ type scanned struct {
 	loc location
 }
 
-// applyRecords applies the complete groups of the segment bytes b and returns the end of the last one.
-func (s *Store) applyRecords(b []byte, id uint64, keep map[string]bool) (int64, error) {
-	pos, groupStart := segHeader, segHeader
+// applyRecords applies the complete groups of the segment bytes b above the recovery sequence and returns the
+// end of the last one. A segment from an older store may hold records on both sides of the cutoff.
+func (s *Store) applyRecords(b []byte, id uint64) (int64, error) {
+	pos, groupStart, next := segHeader, segHeader, id
 	var group []scanned
 	for pos < len(b) {
 		r, n, err := decodeRecord(b[pos:])
-		if err != nil || r.Seq != s.ix.seq+uint64(len(group))+1 {
+		if err != nil || r.Seq != next {
 			break
+		}
+		if r.Seq <= s.rec.c {
+			pos += n
+			groupStart, next = pos, next+1
+			continue
 		}
 		p, err := decodePayload(r.Type, r.Payload)
 		if err != nil {
 			break
 		}
 		group = append(group, scanned{p, r.Seq, location{id, int64(pos)}})
-		pos += n
+		pos, next = pos+n, next+1
 		if r.More {
 			continue
 		}
@@ -246,7 +344,7 @@ func (s *Store) applyRecords(b []byte, id uint64, keep map[string]bool) (int64, 
 				return 0, err
 			}
 			if c, ok := g.p.(copyupP); ok {
-				keep[c.File] = true
+				s.copyups[c.File] = g.seq
 			}
 		}
 		group, groupStart = nil, pos
@@ -265,37 +363,6 @@ func (s *Store) groupFilesOK(group []scanned) (bool, error) {
 	return true, nil
 }
 
-// removeOrphans deletes the version files that no replayed copyup names.
-func (s *Store) removeOrphans(keep map[string]bool) error {
-	shards, err := s.disk.ReadDir(s.path("data"))
-	if err != nil {
-		return err
-	}
-	for _, sh := range shards {
-		dir := s.path("data", sh.Name)
-		es, err := s.disk.ReadDir(dir)
-		if err != nil {
-			return err
-		}
-		removed := false
-		for _, e := range es {
-			if keep[e.Name] {
-				continue
-			}
-			if err := s.disk.Remove(filepath.Join(dir, e.Name)); err != nil {
-				return err
-			}
-			removed = true
-		}
-		if removed {
-			if err := s.disk.SyncDir(dir); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 // syncAdopted makes the directory entries of everything that Open found durable, so that a flush after Open
 // covers state that an earlier process left behind.
 func (s *Store) syncAdopted() error {
@@ -307,7 +374,7 @@ func (s *Store) syncAdopted() error {
 	for _, sh := range shards {
 		dirs = append(dirs, s.path("data", sh.Name))
 	}
-	for _, d := range append(dirs, append(s.pathDirs(), s.path("data"), s.path("journal"))...) {
+	for _, d := range append(dirs, append(s.pathDirs(), s.path("data"), s.path("journal"), s.path("snapshot"))...) {
 		if err := s.disk.SyncDir(d); err != nil {
 			return err
 		}
