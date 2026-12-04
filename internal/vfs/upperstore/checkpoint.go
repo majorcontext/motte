@@ -25,6 +25,7 @@ type job struct {
 // checkpoint is the state that Checkpoint takes under the index lock.
 type checkpoint struct {
 	c         uint64
+	bytes     int64
 	jobs      []job
 	snap      *index
 	compacted map[uint64]bool
@@ -78,8 +79,7 @@ func (s *Store) captureCheckpoint() (*checkpoint, error) {
 			return nil, err
 		}
 	}
-	s.jbytes = 0
-	cp := &checkpoint{c: c, compacted: map[uint64]bool{}, snap: &index{nodes: make(map[uint64]*node, len(s.ix.nodes)), next: s.ix.next}}
+	cp := &checkpoint{c: c, bytes: s.jbytes, compacted: map[uint64]bool{}, snap: &index{nodes: make(map[uint64]*node, len(s.ix.nodes)), next: s.ix.next}}
 	for unode, n := range s.ix.nodes {
 		cp.snap.nodes[unode] = n.copyOf()
 		if len(n.ext) > 0 {
@@ -276,6 +276,7 @@ func (s *Store) publish(cp *checkpoint) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rec = recovery{c: cp.c, names: cp.names}
+	s.jbytes -= cp.bytes
 	for _, j := range cp.jobs {
 		n := s.ix.nodes[j.unode]
 		if n == nil {

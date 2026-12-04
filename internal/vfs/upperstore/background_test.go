@@ -18,8 +18,13 @@ func openSmall(t *testing.T, d *upperstore.FakeDisk) *upperstore.Store {
 
 func openClock(t *testing.T, d *upperstore.FakeDisk, clk quartz.Clock) *upperstore.Store {
 	t.Helper()
+	return openLimits(t, d, clk, 20, 0)
+}
+
+func openLimits(t *testing.T, d *upperstore.FakeDisk, clk quartz.Clock, records int, bytes int64) *upperstore.Store {
+	t.Helper()
 	s, err := upperstore.Open(upperstore.Options{Disk: d, Dir: "/u", Base: testBase, BaseCommit: "c1", Boot: "b1",
-		Clock: clk, SegmentLimit: 256, CheckpointRecords: 20})
+		Clock: clk, SegmentLimit: 256, CheckpointRecords: records, CheckpointBytes: bytes})
 	ok(t, err)
 	return s
 }
@@ -111,6 +116,35 @@ func TestABackgroundCheckpointRetriesAfterABackoffAndHealthClears(t *testing.T) 
 		}
 		if j := listing(t, d, "/u/journal"); len(j) > 8 {
 			t.Fatalf("journal %v did not shrink", j)
+		}
+		ok(t, s.Close())
+	})
+}
+
+func TestAByteTriggeredCheckpointThatFailsBeforePublicationIsRetriedByASmallAppend(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := upperstore.NewFakeDisk()
+		clk := quartz.NewMock(t)
+		s := openLimits(t, d, clk, 1<<20, 600)
+		play(t, s, step{op: "create", name: "n"})
+		d.FailSyncDir("/u/snapshot", errBoom)
+		for i := range 20 {
+			play(t, s, w("n", 0, string(rune('a'+i))))
+		}
+		synctest.Wait()
+		if !errors.Is(s.Health(), errBoom) {
+			t.Fatalf("Health %v, want the failure", s.Health())
+		}
+		d.FailSyncDir("/u/snapshot", nil)
+		for range 6 {
+			clk.Advance(200 * time.Millisecond).MustWait(t.Context())
+		}
+		tries := count(d.Hits(), upperstore.PointAfterCapture)
+		play(t, s, w("n", 0, "z"))
+		synctest.Wait()
+		if n := count(d.Hits(), upperstore.PointAfterCapture); n != tries+1 || s.Health() != nil {
+			t.Fatalf("%d checkpoints after the backoff, want %d; Health %v", n, tries+1, s.Health())
 		}
 		ok(t, s.Close())
 	})

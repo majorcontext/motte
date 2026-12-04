@@ -193,8 +193,11 @@ func (s *Store) startCheckpoint() {
 			s.startCheckpoint()
 		case !errors.Is(err, ErrClosed):
 			s.bgErr = err
-			s.retryAt = s.clk.Now().Add(min(retryMin<<s.bgFails, retryMax))
+			s.retryAt = s.clk.Now().Add(retryDelay(s.bgFails))
 			s.bgFails++
 		}
 	}()
 }
+
+// retryDelay is the wait after n failures in a row.
+func retryDelay(n int) time.Duration { return min(retryMin<<min(n, 6), retryMax) }
