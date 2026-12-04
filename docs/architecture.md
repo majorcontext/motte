@@ -2,6 +2,40 @@
 
 This document is the contract for motte. A change in behavior updates this document in the same pull request.
 
+## Overview
+
+motte is a store for the git repositories of coding agents and for the state of their virtual workspaces. One HTTP service, `cmd/motte`, serves three families of routes. The control-plane routes serve a control plane: it creates repositories, claims and flushes workspaces, lands changes and reads events. The store-plane routes serve the node daemon and the jj backend: they read and write objects, refs and operation logs for one workspace. The git routes serve ordinary `git` clients. Replicas of the service run over the same two stores, on a backend that more than one process can share (PostgreSQL or D1 with Cloud Storage, S3 or R2).
+
+```
+ control plane ──────── operator, merge, read grants ───┐
+ git client ─────────── smart HTTP ─────────────────────┤
+ jj backend ─► motte-vfsd (node daemon) ── node grant ──┤
+                                                        ▼
+                                              motte service (replicas)
+                                                 │               │
+                                            meta store        bucket
+                                      (small mutable state)  (immutable files)
+```
+
+Two stores hold all state:
+
+- The bucket holds immutable files: pack files, pack indexes, layer files and operation objects. A file never changes under its key, and a key never comes back after its file is deleted.
+- The meta store holds the small mutable records: repositories, workspaces and their epoch fence, op heads, refs with their generations, protected ref patterns, ref events and their subscriptions, the land queue with its leases and log, the pack manifest of each repository, and the hashes of per-user tokens.
+
+Write path. A git push, an import, a put of objects and a batch of lands store their new objects as packs, each with an index, in the bucket. A pack is visible only when the manifest of its repository lists it. The writer adds an index layer to the manifest with a compare and swap on the manifest generation. The writes of one repository in one service process group their manifest changes: one leader applies up to 256 queued writes and stores them with one swap. A ref write is a separate conditional write in the meta store. A create or an update takes a new generation from one counter, and every ref write appends a ref event in the same unit. A store-plane write of a `node` or `merge` grant compares on the ref generation. A git push compares on the commit, and a land moves its ref only from the tip that its leader read. A `node` write also carries the epoch fence. The control plane claims a workspace at a higher epoch before it commits its own change. From then on, the store refuses every fenced write of the old epoch, such as a ref swap, an op-heads swap or a flush, with `vcs_claim_lost`. The meta store decides every race, so no replica needs a lock that spans calls.
+
+Read path. A repository has one index over its packs: a list of layers, oldest first. A lookup probes the layers from the newest. A layer answers from memory when its filter says that it lacks the object, and otherwise reads one block of records with one ranged read. A write merges the newest small layers by a geometric rule, which limits the number of layers. When maintenance is on, it also compacts small packs into dense packs and deletes retired files after a grace time. Each service keeps one range cache for all requests. A range of a pack never changes, so requests that read the same range share one bucket read. Git clients clone, fetch and push over smart HTTP. Fetch speaks protocol v2 and walks history through the commit graph of the layers.
+
+Land. A land takes a linear range of commits that an agent built on an older base. The service writes the request to the land queue, and one leader for each ref, which holds a lease, drains the queue in batches. The leader checks the paths of the change against what landed since its base, merges the lines of a file that both sides changed, rebases each commit onto the running tip, and moves the ref once for the whole batch. A conflict fails only its own land.
+
+Virtual workspace. `motte-vfsd` is the node daemon. Its CSI node plugin mounts the tree of one commit as a read-only lazy layer under a kernel overlay. It reads trees and blobs from the service on demand, and the workspaces on a node share the files of one blob cache. The edits of the agent go to the upper directory of the overlay, and the daemon reads them as the dirty set. The jj backend is a build of jj whose object store, op store, op heads and working copy talk to the daemon over a unix socket. A snapshot uploads the new objects in batches, and the op heads and refs move by compare and swap under the epoch fence. The node plugin signs a `node` grant for each store call, so the workspace holds no store credential.
+
+Authorization. A route that is not a probe needs a signed grant, or on the git routes and for repository creation, an accepted human identity. A grant carries a scope (`node`, `read`, `write`, `import`, `operator` or `merge`). Every scope but `operator` names a repository, and a `node` grant also names the workspace and the epoch. A store-plane route takes the repository and the workspace from these claims, never from the request. The service trusts public keys by `kid`, each with a set of allowed scopes, and it accepts only ML-DSA-65 signatures. The node key can sign `node` only. The git routes also accept an OIDC token or a per-user token, and the service turns it into the claims of a `read` or `write` grant. motte has no user accounts. The caller decides who may do what, and it mints the grant.
+
+Consistency and scale. The meta store is the only writer of mutable state. Every ref generation comes from one counter and is never reused, so a reader never sees a generation go back. The target is tens of millions of objects in one repository: a lookup reads a few ranges, and a fetch streams its pack. One deployment serves one tenant.
+
+Backends and deployment. The service reaches each store through an interface, and a conformance suite exercises every backend. The meta store is PostgreSQL (the production backend), SQLite (tests, and a service of one process) or Cloudflare D1 (through a proxy Worker). The bucket is Cloud Storage, an S3-compatible store (AWS S3, R2 or MinIO), a filesystem directory, or memory (for tests). `charts/motte` configures the service for an existing PostgreSQL database and bucket, and `charts/motte-vfsd` installs the node plugin on each node. `deploy/cloudflare` is a template that runs the service in a Cloudflare Container on D1 and R2. A local run needs only SQLite and a filesystem directory.
+
 ## Goal and non-goals
 
 Goal: motte stores the repositories of coding agents and the state of their virtual workspaces. A control plane (the caller) creates repositories, claims workspaces and flushes their state. A node daemon and the jj backend read and write objects, refs and operation logs.
@@ -32,7 +66,7 @@ Non-goals:
 | `internal/midx` | Layered multi-pack index: the layer file, the manifest of a repository, and the geometric rules that merge layers and compact packs. | M9 |
 | `internal/pktline`, `internal/gitproto` | The pkt-line framing, and the git smart HTTP protocol over an object reader: advertisement, v2 fetch and ls-refs, receive-pack. | M6 |
 | `internal/land` | Pure rebase of a linear range of commits onto a tip: tree diff, tree apply and the file-level conflict check. | M7 |
-| `meta` | Metadata seam: repositories, workspaces and the epoch fence, op heads, refs, protected ref patterns, ref events, event subscriptions, the land queue, lease and log, pack manifest. Backends `internal/meta/postgres`, `meta/sqlite` and `meta/d1`, and the suite `internal/meta/metatest`. Public package; only `meta`, `meta/sqlite` and `meta/d1` are public. | M2 |
+| `meta` | Metadata seam: repositories, workspaces and the epoch fence, op heads, refs, protected ref patterns, ref events, event subscriptions, the land queue, lease and log, pack manifest, user token hashes. Backends `internal/meta/postgres`, `meta/sqlite` and `meta/d1`, and the suite `internal/meta/metatest`. Public package; only `meta`, `meta/sqlite` and `meta/d1` are public. | M2 |
 | `internal/meta/sqlcore` | The checks that both SQL backends run after a write changed no row (lost claim, fence, flush, ref, op heads, event lease, land ack and land lease), over a small `Probe` interface. Each backend keeps its SQL and migrations. | M2 |
 | Store service | HTTP service over a `meta` store and a `bucket` store, and the epoch fence. | M2 |
 | `client` | Typed Go client for callers. Public package. | M3 |
@@ -357,6 +391,7 @@ land_queue(repo, id, seq, ref, base, head, expect_tree, kind, state, owner, resu
 land_leases(repo, ref, owner, lease_until, pk(repo, ref))
 land_heads(repo, ref, n, pk(repo, ref))   rows ever logged
 land_log(repo, ref, n, old_tip, new_tip, paths, pk(repo, ref, n))   paths is null for a change with too many
+user_tokens(id pk, hash unique, principal, scope, repos text[], created_at, expires_at, revoked_at)   hash is the SHA-256 hex of the token
 ```
 
 A repository text has the form `<prefix>:<path>`. The prefix `native` is reserved for the repositories that `POST /v1/repos` creates. The prefix matches `^[a-z0-9][a-z0-9-]{0,62}$`. The path has 1 to 512 bytes of UTF-8. Object keys are `repos/<prefix>/<base64url path>/...` and `ops/<workspace>/...`. A repository that the caller owns elsewhere has no `repos` row. The store keeps only the packs and refs of such a repository.
@@ -396,7 +431,7 @@ A caller of the service chooses where the service keeps its state. Two seams hol
 
 | Interface | Holds | Backends |
 |---|---|---|
-| `meta.Store` | Repositories, workspaces and their epoch fence, op heads, refs, protected ref patterns, ref events, event subscriptions, the land queue, lease and log, the pack manifest. | `internal/meta/postgres`, `meta/sqlite`, `meta/d1` |
+| `meta.Store` | Repositories, workspaces and their epoch fence, op heads, refs, protected ref patterns, ref events, event subscriptions, the land queue, lease and log, the pack manifest, user token hashes. | `internal/meta/postgres`, `meta/sqlite`, `meta/d1` |
 | `internal/bucket.Store` | Pack files, pack indexes, layer files and op objects. | `internal/bucket/gcs`, `internal/bucket/s3`, `internal/bucket/fs` |
 
 The suites `internal/meta/metatest` and `internal/bucket/buckettest` export `Run(t, newBackend)`. A backend passes its suite before a server uses it. The suite is the executable form of this section, and a difference between them is a defect.
