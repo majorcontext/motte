@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -111,22 +112,25 @@ func TestLayerRowIsStoredOnceUnderTheFence(t *testing.T) {
 	}
 }
 
+func (l layerEnv) treeOf(t *testing.T, size int, seed byte) string {
+	t.Helper()
+	return l.put(t, "tree", []byte(entry("100644", "f", l.put(t, "blob", bytes.Repeat([]byte{seed}, size)))))
+}
+
 func TestLayerCapsDropTheOldestRowAndRefuseTooManyBytes(t *testing.T) {
 	t.Parallel()
 	l := newLayerEnv(t, testserver.Limits{LayerRows: 2, LayerBytes: 100})
 	ctx := context.Background()
-	blob := l.put(t, "blob", []byte("x"))
-	tree := l.put(t, "tree", []byte(entry("100644", "f", blob)))
 	key := func(i int) string { return fmt.Sprintf("%064x", i+1) }
 	for i := range 2 {
-		if _, err := l.c.PutLayer(ctx, key(i), tree, 1, 40); err != nil {
+		if _, err := l.c.PutLayer(ctx, key(i), l.treeOf(t, 40, byte(i)), 1, 1); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := l.c.Layer(ctx, key(0)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.c.PutLayer(ctx, key(2), tree, 1, 10); err != nil {
+	if _, err := l.c.PutLayer(ctx, key(2), l.treeOf(t, 10, 2), 1, 1); err != nil {
 		t.Fatalf("a third row: %v", err)
 	}
 	if _, err := l.c.Layer(ctx, key(0)); !errors.Is(err, client.ErrNotFound) {
@@ -135,20 +139,27 @@ func TestLayerCapsDropTheOldestRowAndRefuseTooManyBytes(t *testing.T) {
 	if _, err := l.c.Layer(ctx, key(1)); err != nil {
 		t.Errorf("a newer row was dropped: %v", err)
 	}
-	if _, err := l.c.PutLayer(ctx, key(3), tree, 1, 95); !errors.Is(err, client.ErrLayerQuota) {
+	if _, err := l.c.PutLayer(ctx, key(3), l.treeOf(t, 95, 3), 1, 1); !errors.Is(err, client.ErrLayerQuota) {
 		t.Errorf("a layer over the byte cap: %v, want ErrLayerQuota", err)
-	}
-	if _, err := l.c.PutLayer(ctx, key(4), tree, 1, 1<<62); !errors.Is(err, client.ErrLayerQuota) {
-		t.Errorf("a layer of a huge size: %v, want ErrLayerQuota", err)
-	}
-	if _, err := l.c.PutLayer(ctx, key(5), tree, 1, 9223372036854775807); !errors.Is(err, client.ErrLayerQuota) {
-		t.Errorf("a layer of the largest size: %v, want ErrLayerQuota", err)
 	}
 	if _, err := l.c.Layer(ctx, key(3)); !errors.Is(err, client.ErrNotFound) {
 		t.Errorf("a refused layer left a row: %v", err)
 	}
 	if _, err := l.c.Layer(ctx, key(1)); err != nil {
 		t.Errorf("a refused layer dropped a row: %v", err)
+	}
+}
+
+func TestTheByteCapCountsTheBlobsNotTheReportedBytes(t *testing.T) {
+	t.Parallel()
+	l := newLayerEnv(t, testserver.Limits{LayerBytes: 100})
+	ctx := context.Background()
+	if _, err := l.c.PutLayer(ctx, strings.Repeat("a", 64), l.treeOf(t, 500, 1), 1, 1); !errors.Is(err, client.ErrLayerQuota) {
+		t.Errorf("a layer of 500 bytes that reports 1: %v, want ErrLayerQuota", err)
+	}
+	row, err := l.c.PutLayer(ctx, strings.Repeat("b", 64), l.treeOf(t, 30, 2), 1<<62, 1<<62)
+	if err != nil || row.Bytes != 30 || row.Files != 1 {
+		t.Errorf("a layer that reports a huge size = %+v, %v, want the totals of the tree", row, err)
 	}
 }
 
@@ -165,5 +176,19 @@ func TestAnUnusedLayerRowExpiresAtTheNextWrite(t *testing.T) {
 	}
 	if _, err := l.c.Layer(ctx, strings.Repeat("a", 64)); !errors.Is(err, client.ErrNotFound) {
 		t.Errorf("an unused row stays: %v", err)
+	}
+}
+
+func TestSharedSubtreesCountOnceWhateverTheBulkLimit(t *testing.T) {
+	t.Parallel()
+	for _, bulk := range []int{1, 2, 100000} {
+		l := newLayerEnv(t, testserver.Limits{LayerBulk: bulk})
+		shared := l.treeOf(t, 30, 7)
+		deeper := l.put(t, "tree", []byte(entry("40000", "s", shared)))
+		root := l.put(t, "tree", []byte(entry("40000", "a", shared)+entry("40000", "b", shared)+entry("40000", "c", deeper)))
+		row, err := l.c.PutLayer(context.Background(), strings.Repeat("a", 64), root, 0, 0)
+		if err != nil || row.Files != 1 || row.Bytes != 30 {
+			t.Errorf("bulk %d: row %+v, %v, want 1 file and 30 bytes: each distinct tree counts once", bulk, row, err)
+		}
 	}
 }

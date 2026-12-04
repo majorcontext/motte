@@ -258,7 +258,7 @@ func TestPackDeclaredStartsTheDeclaredLayers(t *testing.T) {
 	t.Parallel()
 	base := newService(t, tree("lock v1"))
 	d2 := decl()
-	d2.Roots = []string{"node_modules/a"}
+	d2.Roots, d2.Index = []string{"node_modules/a"}, 1
 	ctx, cancel := context.WithCancel(t.Context())
 	s := New(ctx, tree("lock v1"), base.store, layerpack.Limits{}, []Declaration{decl(), d2})
 	t.Cleanup(func() { cancel(); s.Close() })
@@ -465,5 +465,53 @@ func TestAFailedPutLeavesOnlyClosedTreesInTheRealStore(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+func TestIndexNamesTheLayerOfTheFileAndASkippedLayerHasNone(t *testing.T) {
+	t.Parallel()
+	base := newService(t, tree("lock v1"))
+	d0, d2 := decl(), decl()
+	d2.Roots, d2.Index = []string{"node_modules/a"}, 2
+	ctx, cancel := context.WithCancel(t.Context())
+	s := New(ctx, tree("lock v1"), base.store, layerpack.Limits{}, []Declaration{d0, d2})
+	t.Cleanup(func() { cancel(); s.Close() })
+	two := 2
+	keys, err := s.PackDeclared(t.Context(), &two)
+	want, _ := s.Key(d2)
+	if err != nil || len(keys) != 1 || keys[0] != want {
+		t.Fatalf("index 2 = %v, %v, want the key of the third layer of the file", keys, err)
+	}
+	one := 1
+	if _, err := s.PackDeclared(t.Context(), &one); !errors.Is(err, ErrIndex) {
+		t.Errorf("index 1, a layer that was left out: %v, want ErrIndex", err)
+	}
+}
+
+type everyRow struct{ Store }
+
+func (everyRow) Layer(context.Context, string) (layerrow.Row, error) {
+	return layerrow.Row{Tree: strings.Repeat("a", 40)}, nil
+}
+
+func TestTheStatesStayBoundedWhenTheRowsExist(t *testing.T) {
+	t.Parallel()
+	var decls []Declaration
+	for i := range maxRetained + 4 {
+		d := decl()
+		d.Tools = []Tool{{Name: "node", Version: fmt.Sprint(i)}}
+		decls = append(decls, d)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	s := New(ctx, tree("lock v1"), everyRow{}, layerpack.Limits{}, decls)
+	t.Cleanup(func() { cancel(); s.Close() })
+	if _, err := s.PackDeclared(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	n := len(s.jobs)
+	s.mu.Unlock()
+	if n > maxRetained {
+		t.Errorf("%d states kept, want at most %d", n, maxRetained)
 	}
 }

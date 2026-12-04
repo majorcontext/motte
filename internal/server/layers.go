@@ -109,19 +109,20 @@ func (s *Server) putLayer(w http.ResponseWriter, r *http.Request, c call) error 
 		s.writeJSON(w, http.StatusOK, layerView(key, l))
 		return nil
 	}
-	if err := s.makeRoom(r.Context(), c.claims.Repo, req.Bytes); err != nil {
-		return err
-	}
 	release, err := s.reserve(r, s.limits.TreeReserve)
 	if err != nil {
 		return err
 	}
 	hold := s.holding(r, s.limits.TreeReserve, release)
 	defer hold.drop()
-	if err := s.layerClosure(r.Context(), c.repo, tree, func(treeBytes int64) error { return hold.grow(s.treeCost(treeBytes)) }); err != nil {
+	files, bytes, err := s.layerClosure(r.Context(), c.repo, tree, func(treeBytes int64) error { return hold.grow(s.treeCost(treeBytes)) })
+	if err != nil {
 		return err
 	}
-	l, err := s.index.PutLayer(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, meta.Layer{Key: key, Tree: req.Tree, Files: req.Files, Bytes: req.Bytes})
+	if err := s.makeRoom(r.Context(), c.claims.Repo, bytes); err != nil {
+		return err
+	}
+	l, err := s.index.PutLayer(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, meta.Layer{Key: key, Tree: req.Tree, Files: files, Bytes: bytes})
 	if err != nil {
 		return err
 	}
@@ -133,7 +134,7 @@ func (s *Server) putLayer(w http.ResponseWriter, r *http.Request, c call) error 
 // size of every blob that it returns in batches, so the check never probes one object at a time. It proves that an
 // object exists, not that its type fits its mode. A gitlink has no place in a layer. The reservation counts the
 // sets that the walk keeps between reads.
-func (s *Server) layerClosure(ctx context.Context, repo store.Repo, root gitpack.SHA, grow func(int64) error) error {
+func (s *Server) layerClosure(ctx context.Context, repo store.Repo, root gitpack.SHA, grow func(int64) error) (files, bytes int64, err error) {
 	const perSHA = 96
 	seen := map[gitpack.SHA]struct{}{}
 	frontier := []gitpack.SHA{root}
@@ -147,19 +148,28 @@ func (s *Server) layerClosure(ctx context.Context, repo store.Repo, root gitpack
 		}
 		trees, err := s.objects.TreeBulk(ctx, repo, next, s.limits.LayerBulk, kept)
 		if err != nil {
-			return incomplete(err)
+			return 0, 0, incomplete(err)
 		}
+		fresh := trees[:0]
 		for _, t := range trees {
+			if _, dup := seen[t.SHA]; dup {
+				continue
+			}
 			seen[t.SHA] = struct{}{}
 			entries += len(t.Entries)
+			fresh = append(fresh, t)
 		}
 		if entries > maxLayerEntries {
-			return store.ErrTooLarge
+			return 0, 0, store.ErrTooLarge
 		}
-		for _, t := range trees {
+		for _, t := range fresh {
 			for _, e := range t.Entries {
 				if e.Mode == 0o160000 {
-					return store.ErrInvalid
+					return 0, 0, store.ErrInvalid
+				}
+				if e.Mode != 0o40000 {
+					files++
+					bytes += e.Size
 				}
 				if _, ok := seen[e.SHA]; e.Mode == 0o40000 && !ok {
 					frontier = append(frontier, e.SHA)
@@ -167,5 +177,5 @@ func (s *Server) layerClosure(ctx context.Context, repo store.Repo, root gitpack
 			}
 		}
 	}
-	return nil
+	return files, bytes, nil
 }

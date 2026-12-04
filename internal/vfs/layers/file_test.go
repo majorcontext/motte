@@ -23,8 +23,8 @@ func TestResolveJoinsTheFileWithTheEnvironment(t *testing.T) {
 	}
 	got, err := Resolve(reader(`{"version":1,"layers":[{"roots":["node_modules"],"files":["pnpm-lock.yaml"],"tools":["pnpm","node"]},{"roots":["x"],"files":["y"],"tools":["go"]},{"roots":["z"],"files":["y"]}]}`), env)
 	want := []Declaration{
-		{Platform: "linux/amd64/glibc", Mount: "/w", Roots: []string{"node_modules"}, Files: []string{"pnpm-lock.yaml"}, Tools: []Tool{{"node", "22"}, {"pnpm", "9"}}},
-		{Platform: "linux/amd64/glibc", Mount: "/w", Roots: []string{"z"}, Files: []string{"y"}},
+		{Platform: "linux/amd64/glibc", Mount: "/w", Roots: []string{"node_modules"}, Files: []string{"pnpm-lock.yaml"}, Tools: []Tool{{"node", "22"}, {"pnpm", "9"}}, Index: 0},
+		{Platform: "linux/amd64/glibc", Mount: "/w", Roots: []string{"z"}, Files: []string{"y"}, Index: 2},
 	}
 	if !reflect.DeepEqual(got, want) || err == nil || !strings.Contains(err.Error(), `"go"`) {
 		t.Errorf("got %+v, %v; want %+v and an error that names the tool go", got, err, want)

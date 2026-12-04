@@ -39,6 +39,8 @@ type Declaration struct {
 	Roots    []string `json:"roots"`
 	Tools    []Tool   `json:"tools"`
 	Files    []string `json:"files"`
+	// Index is the place of the layer in the layer file.
+	Index int `json:"-"`
 }
 
 const (
@@ -90,8 +92,8 @@ func New(ctx context.Context, fsys fs.FS, st Store, limits layerpack.Limits, dec
 // ErrIndex is a layer index that the commit does not declare.
 var ErrIndex = errors.New("layers: no such layer")
 
-// PackDeclared starts the pack of the layer at index, or of every declared layer when index is nil, and returns the
-// keys in the order of the file. A commit with no layers gives none.
+// PackDeclared starts the pack of the layer at index in the file, or of every declared layer when index is nil, and
+// returns the keys in the order of the file. A layer that Resolve left out has no key. A commit with no layers gives none.
 func (s *Service) PackDeclared(ctx context.Context, index *int) ([]string, error) {
 	ctx, done, err := s.admit(ctx)
 	if err != nil {
@@ -100,10 +102,15 @@ func (s *Service) PackDeclared(ctx context.Context, index *int) ([]string, error
 	defer done()
 	decls := s.decls
 	if index != nil {
-		if *index < 0 || *index >= len(decls) {
-			return nil, fmt.Errorf("%w: %d of %d", ErrIndex, *index, len(decls))
+		decls = nil
+		for _, d := range s.decls {
+			if d.Index == *index {
+				decls = []Declaration{d}
+			}
 		}
-		decls = decls[*index : *index+1]
+		if decls == nil {
+			return nil, fmt.Errorf("%w: %d is not declared, or its tools have no version", ErrIndex, *index)
+		}
 	}
 	keys := []string{}
 	for _, d := range decls {
@@ -210,6 +217,7 @@ func (s *Service) pack(ctx context.Context, d Declaration) (string, error) {
 	}
 	if err == nil {
 		s.jobs[key] = &job{state: State{State: Done, Tree: row.Tree, Files: row.Files, Bytes: row.Bytes}, done: closed()}
+		s.evict()
 		return key, nil
 	}
 	if s.active >= maxActive {

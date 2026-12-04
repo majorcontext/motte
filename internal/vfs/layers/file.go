@@ -56,7 +56,7 @@ func Resolve(read func(name string) ([]byte, error), env volume.LayerEnv) ([]Dec
 		if len(l.Roots) > maxLayerListLen || len(l.Files) > maxLayerListLen || len(l.Tools) > maxLayerListLen {
 			return nil, fmt.Errorf("%w: layer %d has more than %d roots, files or tools", ErrFile, i, maxLayerListLen)
 		}
-		d := Declaration{Platform: env.Platform, Mount: env.Mount, Roots: l.Roots, Files: l.Files}
+		d := Declaration{Platform: env.Platform, Mount: env.Mount, Roots: l.Roots, Files: l.Files, Index: i}
 		names := append([]string(nil), l.Tools...)
 		sort.Strings(names)
 		missing := false
