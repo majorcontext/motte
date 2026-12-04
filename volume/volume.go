@@ -2,6 +2,7 @@
 package volume
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -41,6 +42,28 @@ var workspaceID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 // ValidWorkspace reports whether id can name a workspace. The node plugin uses it as a directory name.
 func ValidWorkspace(id string) bool { return workspaceID.MatchString(id) }
 
+// Tool is a tool of the install that built a layer, with its version.
+type Tool struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+// Layer declares one workspace layer: the platform, the path where the workspace mounts, the directories of the layer
+// and the tools of the install, and the paths of the install input files, relative to the root of the tree.
+type Layer struct {
+	Platform string   `json:"platform"`
+	Mount    string   `json:"mount"`
+	Roots    []string `json:"roots"`
+	Tools    []Tool   `json:"tools"`
+	Files    []string `json:"files"`
+}
+
+const (
+	layersAttr    = "layers"
+	maxLayersAttr = 16 << 10
+	maxLayers     = 4
+)
+
 // Publication is what the caller tells the node plugin about one workspace volume. It travels as the
 // volume attributes of the inline CSI volume of the pod.
 type Publication struct {
@@ -50,13 +73,21 @@ type Publication struct {
 	Commit    string
 	// Runtime names the sandbox runtime of the node; it only labels telemetry.
 	Runtime string
+	// Layers are the layers to mount under the tree when the store has them. At most 4, in an attribute of at most
+	// 16 KiB.
+	Layers []Layer
 }
 
 // Attributes returns the CSI volume attributes of p.
 func (p Publication) Attributes() map[string]string {
-	return map[string]string{
+	attrs := map[string]string{
 		"workspace": p.Workspace, "epoch": strconv.FormatUint(p.Epoch, 10), "repo": p.Repo, "commit": p.Commit, "runtime": p.Runtime,
 	}
+	if len(p.Layers) > 0 {
+		raw, _ := json.Marshal(p.Layers)
+		attrs[layersAttr] = string(raw)
+	}
+	return attrs
 }
 
 // ParsePublication reads the volume attributes of a publish request.
@@ -71,6 +102,14 @@ func ParsePublication(attrs map[string]string) (Publication, error) {
 	}
 	if _, err := gitpack.ParseSHA(p.Commit); err != nil {
 		return Publication{}, fmt.Errorf("vfs: commit attribute: %w", err)
+	}
+	if raw := attrs[layersAttr]; raw != "" {
+		if len(raw) > maxLayersAttr {
+			return Publication{}, fmt.Errorf("vfs: layers attribute is over %d bytes", maxLayersAttr)
+		}
+		if err := json.Unmarshal([]byte(raw), &p.Layers); err != nil || len(p.Layers) > maxLayers {
+			return Publication{}, fmt.Errorf("vfs: layers attribute: at most %d declarations as JSON: %v", maxLayers, err)
+		}
 	}
 	return p, nil
 }

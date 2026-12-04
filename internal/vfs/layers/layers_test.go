@@ -41,7 +41,7 @@ func newOn(t *testing.T, fsys fs.FS, st Store) *Service {
 
 func decl() Declaration {
 	return Declaration{Platform: "linux/amd64/glibc", Mount: "/work/app", Roots: []string{"node_modules"},
-		Tools: []Tool{{"node", "22.1.0"}}, Files: []string{"pnpm-lock.yaml"}}
+		Tools: []Tool{{Name: "node", Version: "22.1.0"}}, Files: []string{"pnpm-lock.yaml"}}
 }
 
 func tree(lock string) fstest.MapFS {
@@ -197,7 +197,7 @@ func TestAFailedPackStartsAgainAndALostAnswerFindsTheRow(t *testing.T) {
 	}
 	f.failPuts, f.lose = 1, true
 	d2 := decl()
-	d2.Tools = []Tool{{"node", "22.2.0"}}
+	d2.Tools = []Tool{{Name: "node", Version: "22.2.0"}}
 	k2, err := s.Pack(t.Context(), d2)
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +221,7 @@ func TestPacksAreBoundedAndEndWithTheirContext(t *testing.T) {
 	s := New(ctx, tree("lock v1"), f, layerpack.Limits{})
 	for i, want := range []error{nil, nil, ErrBusy} {
 		d := decl()
-		d.Tools = []Tool{{"node", fmt.Sprint("22.", i)}}
+		d.Tools = []Tool{{Name: "node", Version: fmt.Sprint("22.", i)}}
 		if _, err := s.Pack(t.Context(), d); !errors.Is(err, want) {
 			t.Fatalf("pack %d: error = %v, want %v", i, err, want)
 		}

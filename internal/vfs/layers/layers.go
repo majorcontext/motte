@@ -13,6 +13,7 @@ import (
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/layerkey"
 	"github.com/majorcontext/motte/internal/layerpack"
+	"github.com/majorcontext/motte/volume"
 )
 
 var (
@@ -26,20 +27,10 @@ const (
 	maxRetained = 16
 )
 
-type Tool struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
-}
-
-// Declaration is what a caller says about a layer. Files are the paths of the install inputs, relative to the root of
-// the tree. The service hashes them itself, so a caller cannot claim inputs that the files do not have.
-type Declaration struct {
-	Platform string   `json:"platform"`
-	Mount    string   `json:"mount"`
-	Roots    []string `json:"roots"`
-	Tools    []Tool   `json:"tools"`
-	Files    []string `json:"files"`
-}
+type (
+	Tool        = volume.Tool
+	Declaration = volume.Layer
+)
 
 const (
 	Running = "running"
@@ -90,12 +81,17 @@ func (s *Service) Close() { s.wg.Wait() }
 
 // Key hashes the declared input files and returns the key of the layer.
 func (s *Service) Key(d Declaration) (string, error) {
+	return KeyOf(func(name string) ([]byte, error) { return fs.ReadFile(s.fsys, name) }, d)
+}
+
+// KeyOf is Key over any reader of the input files, such as the tree of a commit.
+func KeyOf(read func(name string) ([]byte, error), d Declaration) (string, error) {
 	in := layerkey.Inputs{Platform: d.Platform, Mount: d.Mount, Roots: d.Roots}
 	for _, t := range d.Tools {
 		in.Tools = append(in.Tools, layerkey.Tool{Name: t.Name, Version: t.Version})
 	}
 	for _, name := range d.Files {
-		data, err := fs.ReadFile(s.fsys, name)
+		data, err := read(name)
 		if err != nil {
 			return "", fmt.Errorf("%w: input file %s: %v", ErrInvalid, name, err)
 		}

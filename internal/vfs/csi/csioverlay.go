@@ -9,6 +9,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -25,23 +27,42 @@ import (
 )
 
 const (
-	overlayOptions   = "redirect_dir=on,metacopy=on,index=off,xino=off,nfs_export=off"
-	legacyOverlayDir = "overlay"
+	overlayOptions      = "redirect_dir=on,metacopy=on,index=off,xino=off,nfs_export=off"
+	overlayLayerOptions = "redirect_dir=off,metacopy=off,index=off,xino=off,nfs_export=off"
+	legacyOverlayDir    = "overlay"
 )
 
 // overlayPaths are the directories of one overlay volume under the state directory.
-type overlayPaths struct{ vol, lower, upper, work, base string }
+type overlayPaths struct{ vol, lower, upper, work, base, layers string }
+
+// layerDir is the mount point of the FUSE lower of the i-th layer.
+func (o overlayPaths) layerDir(i int) string { return filepath.Join(o.vol, "layer"+strconv.Itoa(i)) }
+
+func isLayerName(name string) bool {
+	n, ok := strings.CutPrefix(name, "layer")
+	_, err := strconv.Atoi(n)
+	return ok && err == nil
+}
 
 func (p *NodePlugin) overlayPaths(id string) (overlayPaths, error) {
 	if id == "." || id == ".." || strings.ContainsAny(id, ",:\\/") || strings.ContainsAny(p.StateDir, ",:\\") {
 		return overlayPaths{}, status.Error(codes.InvalidArgument, "the volume id or the state directory holds a character that overlayfs options cannot carry")
 	}
 	vol := p.volDir(id)
-	return overlayPaths{vol: vol, lower: filepath.Join(vol, "lower"), upper: filepath.Join(vol, "upper"), work: filepath.Join(vol, "work"), base: filepath.Join(vol, "base")}, nil
+	return overlayPaths{vol: vol, lower: filepath.Join(vol, "lower"), upper: filepath.Join(vol, "upper"), work: filepath.Join(vol, "work"), base: filepath.Join(vol, "base"), layers: filepath.Join(vol, "layers")}, nil
 }
 
-func (o overlayPaths) options() string {
-	return "lowerdir=" + o.lower + ",upperdir=" + o.upper + ",workdir=" + o.work + "," + overlayOptions
+// options lists the base before the layers: overlayfs puts the left lowerdir on top, so a file of the commit is never
+// shadowed by a layer. With layers, redirects and metacopy are off: the dirty set resolves a redirect only against the
+// base tree, so a renamed directory of a layer would show in the merged view and miss the snapshot. A rename of a
+// merged directory then fails with EXDEV, and the caller copies it.
+func (o overlayPaths) options(layers int) string {
+	lowers, opts := o.lower, overlayOptions
+	for i := range layers {
+		lowers += ":" + o.layerDir(i)
+		opts = overlayLayerOptions
+	}
+	return "lowerdir=" + lowers + ",upperdir=" + o.upper + ",workdir=" + o.work + "," + opts
 }
 
 func (p *NodePlugin) mountOps() mounter {
@@ -68,11 +89,22 @@ type layer struct {
 	l       net.Listener
 	stop    func()
 	mounted bool
+	extra   []*layerMount
 }
 
 // release unmounts the FUSE lower, stops the control socket and closes the VFS. It never touches the overlay.
 // A lower that does not unmount is detached, which is safe only because the caller has unmounted the overlay.
 func (y *layer) release(m mounter, dir string) error {
+	var first error
+	for _, lm := range slices.Backward(y.extra) {
+		if err := lm.release(m); err != nil && first == nil {
+			first = err
+		}
+	}
+	y.extra = nil
+	if first != nil {
+		return first
+	}
 	if y.mounted {
 		if err := y.lower.unmount(); err != nil {
 			if derr := m.unmount(dir, syscall.MNT_DETACH); derr != nil {
@@ -177,9 +209,16 @@ func removeVolume(ctx context.Context, o overlayPaths, tel telemetry.Telemetry) 
 		return status.Error(codes.Internal, err.Error())
 	}
 	for _, n := range names {
-		if path := filepath.Join(o.vol, n.Name()); path != o.lower {
+		if path := filepath.Join(o.vol, n.Name()); path != o.lower && !isLayerName(n.Name()) {
 			if err := os.RemoveAll(path); err != nil {
 				return status.Error(codes.Internal, err.Error())
+			}
+		}
+	}
+	for _, n := range names {
+		if isLayerName(n.Name()) {
+			if err := os.Remove(filepath.Join(o.vol, n.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				tel.LogError(ctx, "a layer mount point stays", err)
 			}
 		}
 	}
@@ -196,7 +235,7 @@ func removeVolume(ctx context.Context, o overlayPaths, tel telemetry.Telemetry) 
 func referencing(ents []mountEntry, o overlayPaths) []mountEntry {
 	var out []mountEntry
 	for _, e := range ents {
-		if e.FSType == "overlay" && e.upperdir() == o.upper || e.Mountpoint == o.lower {
+		if e.FSType == "overlay" && e.upperdir() == o.upper || e.Mountpoint == o.lower || isLayerMount(o, e) {
 			out = append(out, e)
 		}
 	}
@@ -209,8 +248,11 @@ func referencing(ents []mountEntry, o overlayPaths) []mountEntry {
 // mounts under it. Only then the stale FUSE lower goes.
 func releaseStale(m mounter, ents []mountEntry, o overlayPaths, target string) error {
 	var atTarget, atLower bool
+	var layerMounts []string
 	for _, e := range ents {
 		switch {
+		case isLayerMount(o, e):
+			layerMounts = append(layerMounts, e.Mountpoint)
 		case e.Mountpoint == target && (e.FSType == "overlay" && e.upperdir() == o.upper || e.FSType == "fuse.motte-vfs"):
 			atTarget = true
 		case e.Mountpoint == o.lower:
@@ -229,10 +271,19 @@ func releaseStale(m mounter, ents []mountEntry, o overlayPaths, target string) e
 	if err := noOverlayRefs(ents, o); err != nil {
 		return err
 	}
+	for _, dir := range layerMounts {
+		if err := unmountLower(m, dir); err != nil {
+			return err
+		}
+	}
 	if atLower {
 		return unmountLower(m, o.lower)
 	}
 	return nil
+}
+
+func isLayerMount(o overlayPaths, e mountEntry) bool {
+	return filepath.Dir(e.Mountpoint) == o.vol && isLayerName(filepath.Base(e.Mountpoint))
 }
 
 // noOverlayRefs fails with Unavailable while an overlay of upper is mounted anywhere.
@@ -329,13 +380,16 @@ func dirHasEntries(dir string) (bool, error) {
 
 // writeBase replaces the base file atomically and makes it durable: write and sync a new file, rename it, sync the
 // directory.
-func writeBase(o overlayPaths, commit string) error {
-	tmp := o.base + ".new"
+func writeBase(o overlayPaths, commit string) error { return writeDurable(o.vol, o.base, commit) }
+
+// writeDurable replaces the file with data: write a temporary file, sync it, rename it, sync the directory.
+func writeDurable(dir, file, data string) error {
+	tmp := file + ".new"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	_, err = f.WriteString(commit)
+	_, err = f.WriteString(data)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -345,10 +399,10 @@ func writeBase(o overlayPaths, commit string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, o.base); err != nil {
+	if err := os.Rename(tmp, file); err != nil {
 		return err
 	}
-	d, err := os.Open(o.vol)
+	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
@@ -367,9 +421,10 @@ func (p *NodePlugin) mountVolume(ctx context.Context, req *csi.NodePublishVolume
 		return p.Grant(now)
 	}}
 	cacheDir := filepath.Join(p.StateDir, "cache")
+	cache := store.NewCache(st, cacheDir)
 	ll, err := m.openLower(ctx, lower.Config{
 		Store: st, CacheDir: cacheDir, UpperDir: o.upper, Base: base,
-		UID: p.UID, GID: p.GID, Cache: store.NewCache(st, cacheDir), Clock: p.Clock, Telemetry: tel,
+		UID: p.UID, GID: p.GID, Cache: cache, Clock: p.Clock, Telemetry: tel,
 	}, epoch)
 	if errors.Is(err, store.ErrGrantRefused) {
 		return nil, status.Errorf(codes.PermissionDenied, "open %s: %v", pub.Repo, err)
@@ -398,7 +453,15 @@ func (p *NodePlugin) mountVolume(ctx context.Context, req *csi.NodePublishVolume
 	}
 	y.mounted = true
 	y.stop = ll.serve(y.l, func(err error) { tel.LogError(ctx, "control socket failed", err) })
-	if err := m.mountOverlay(req.TargetPath, o.options()); err != nil {
+	edits, err := dirHasEntries(o.upper)
+	if err != nil {
+		return undo(status.Error(codes.Internal, err.Error()))
+	}
+	y.extra, err = p.mountLayers(ctx, m, layerEnv{cfg: lower.Config{Store: st, CacheDir: cacheDir, Cache: cache, UID: p.UID, GID: p.GID, Clock: p.Clock, Telemetry: tel}, epoch: epoch, base: ll, pub: pub, o: o, edits: edits, tel: tel})
+	if err != nil {
+		return undo(err)
+	}
+	if err := m.mountOverlay(req.TargetPath, o.options(len(y.extra))); err != nil {
 		return undo(status.Errorf(codes.Internal, "mount overlay: %v", err))
 	}
 	return &volume{ready: true, lay: y, tel: tel}, nil
@@ -427,8 +490,17 @@ func (p *NodePlugin) unpublishOverlay(ctx context.Context, req *csi.NodeUnpublis
 		if err := vol.lay.release(m, o.lower); err != nil {
 			return nil, status.Errorf(codes.Internal, "unmount %s: %v", o.lower, err)
 		}
-	} else if err := unmountLower(m, o.lower); err != nil {
-		return nil, err
+	} else {
+		for _, e := range slices.Backward(ents) {
+			if isLayerMount(o, e) {
+				if err := unmountLower(m, e.Mountpoint); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if err := unmountLower(m, o.lower); err != nil {
+			return nil, err
+		}
 	}
 	if err := p.removeCtlDir(o.vol); err != nil {
 		return nil, err

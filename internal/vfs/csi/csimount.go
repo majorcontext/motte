@@ -7,8 +7,11 @@ import (
 	"errors"
 	"net"
 	"syscall"
+	"time"
 
+	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/internal/vfs/lower"
+	"github.com/majorcontext/motte/internal/vfs/store"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 
@@ -23,6 +26,8 @@ type mounter interface {
 	probe(upper string) error
 	// openLower opens the commit of cfg as a read-only lower layer.
 	openLower(ctx context.Context, cfg lower.Config, epoch *ctl.Epoch) (lowerLayer, error)
+	// layerRow reads the row of a workspace layer from the store of cfg, or answers client.ErrNotFound.
+	layerRow(ctx context.Context, cfg lower.Config, key string) (api.Layer, error)
 	mountOverlay(target, options string) error
 	unmount(target string, flags int) error
 	mounts() ([]mountEntry, error)
@@ -35,6 +40,9 @@ type lowerLayer interface {
 	serve(l net.Listener, onErr func(error)) (stop func())
 	unmount() error
 	close()
+	// readFile reads a regular file of the commit, and time is the commit time. Layers declare their input files in it.
+	readFile(ctx context.Context, name string) ([]byte, error)
+	time() time.Time
 }
 
 type osMounter struct{}
@@ -47,6 +55,14 @@ func (osMounter) openLower(ctx context.Context, cfg lower.Config, epoch *ctl.Epo
 		return nil, err
 	}
 	return &fuseLower{v: v, ctl: &ctl.Server{Store: cfg.Store, Cache: v.Cache(), Workspace: v, Epoch: epoch}}, nil
+}
+
+func (osMounter) layerRow(ctx context.Context, cfg lower.Config, key string) (api.Layer, error) {
+	st, ok := cfg.Store.(*store.HTTPStore)
+	if !ok {
+		return api.Layer{}, errors.New("the store of the mount has no layers")
+	}
+	return st.Layer(ctx, key)
 }
 
 func (osMounter) mountOverlay(target, options string) error {
@@ -103,3 +119,9 @@ func (l *fuseLower) serve(ln net.Listener, onErr func(error)) func() {
 func (l *fuseLower) unmount() error { return l.srv.Unmount() }
 
 func (l *fuseLower) close() { l.v.Close() }
+
+func (l *fuseLower) readFile(ctx context.Context, name string) ([]byte, error) {
+	return l.v.ReadFile(ctx, name)
+}
+
+func (l *fuseLower) time() time.Time { return l.v.Time() }

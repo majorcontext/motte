@@ -16,6 +16,18 @@ import (
 
 func (v *VFS) now() time.Time { return v.clk.Now() }
 
+// ReadFile reads a regular file of the base tree, or answers fs.ErrNotExist.
+func (v *VFS) ReadFile(ctx context.Context, name string) ([]byte, error) {
+	got, errno := v.resolve(ctx, name)
+	if errno != 0 || got.isDir || got.isLink {
+		return nil, fs.ErrNotExist
+	}
+	return v.c.ReadBlob(ctx, got.be)
+}
+
+// Time is the time that every entry of the mount shows.
+func (v *VFS) Time() time.Time { return v.mtime }
+
 // BaseTree is the root tree of the mount commit.
 func (v *VFS) BaseTree() string { return v.base.String() }
 

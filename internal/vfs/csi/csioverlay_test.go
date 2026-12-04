@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
@@ -23,6 +24,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/majorcontext/motte/api"
+	"github.com/majorcontext/motte/client"
+	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/vfs/ctl"
 	"github.com/majorcontext/motte/internal/vfs/lower"
 	"github.com/majorcontext/motte/internal/vfs/store"
@@ -46,6 +50,9 @@ type fakeMnt struct {
 	cfg        lower.Config
 	epoch      *ctl.Epoch
 	baseAtMnt  string
+	files      map[string][]byte
+	rows       map[string]api.Layer
+	opened     []string
 }
 
 func (f *fakeMnt) rec(format string, a ...any) error {
@@ -67,8 +74,19 @@ func (f *fakeMnt) mounts() ([]mountEntry, error) {
 	return slices.Clone(f.ents), err
 }
 func (f *fakeMnt) openLower(_ context.Context, cfg lower.Config, epoch *ctl.Epoch) (lowerLayer, error) {
+	if cfg.Tree != (gitpack.SHA{}) {
+		f.opened = append(f.opened, cfg.Tree.String())
+		return fakeLower{f, "layer."}, f.rec("layer.open")
+	}
 	f.cfg, f.epoch = cfg, epoch
-	return fakeLower{f}, f.rec("openLower")
+	return fakeLower{f, "lower."}, f.rec("openLower")
+}
+
+func (f *fakeMnt) layerRow(_ context.Context, _ lower.Config, key string) (api.Layer, error) {
+	if row, ok := f.rows[key]; ok {
+		return row, nil
+	}
+	return api.Layer{}, client.ErrNotFound
 }
 func (f *fakeMnt) mountOverlay(target, opts string) error {
 	b, _ := os.ReadFile(filepath.Join(filepath.Dir(f.cfg.UpperDir), "base"))
@@ -98,10 +116,22 @@ func (f *fakeMnt) unmount(path string, flags int) error {
 	return nil
 }
 
-type fakeLower struct{ *fakeMnt }
+type fakeLower struct {
+	*fakeMnt
+	kind string
+}
+
+func (l fakeLower) readFile(_ context.Context, name string) ([]byte, error) {
+	if b, ok := l.files[name]; ok {
+		return b, nil
+	}
+	return nil, os.ErrNotExist
+}
+
+func (l fakeLower) time() time.Time { return time.Unix(7, 0) }
 
 func (l fakeLower) mount(_ context.Context, dir string) error {
-	err := l.rec("lower.mount")
+	err := l.rec("%smount", l.kind)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err == nil {
@@ -111,21 +141,23 @@ func (l fakeLower) mount(_ context.Context, dir string) error {
 }
 
 func (l fakeLower) serve(net.Listener, func(error)) func() {
-	_ = l.rec("lower.serve")
+	_ = l.rec("%sserve", l.kind)
 	return func() { _ = l.rec("lower.stop") }
 }
 
 func (l fakeLower) unmount() error {
-	if err := l.rec("lower.unmount"); err != nil {
+	if err := l.rec("%sunmount", l.kind); err != nil {
 		return err
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.ents = slices.DeleteFunc(l.ents, func(e mountEntry) bool { return e.FSType == "fuse.motte-vfs" })
+	l.ents = slices.DeleteFunc(l.ents, func(e mountEntry) bool {
+		return e.FSType == "fuse.motte-vfs" && (l.kind == "layer.") == isLayerName(filepath.Base(e.Mountpoint))
+	})
 	return nil
 }
 
-func (l fakeLower) close() { _ = l.rec("lower.close") }
+func (l fakeLower) close() { _ = l.rec("%sclose", l.kind) }
 
 func newOverlayPlugin(t *testing.T) (*NodePlugin, *fakeMnt) {
 	t.Helper()
