@@ -412,7 +412,7 @@ func TestABlobStreamNeedsLittleMemoryAndEndsWithItsError(t *testing.T) {
 	if _, err := client.New(web.URL, client.StaticGrant(ts.OperatorGrant(t))).Claim(ctx, "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repoText}); err != nil {
 		t.Fatal(err)
 	}
-	node := client.New(web.URL, client.StaticGrant(ts.NodeGrant(t, "w1", 1, repoText)))
+	node := client.New(web.URL, client.StaticGrant(ts.NodeGrant(t, "w1", 1, repoText)), client.WithBudget(0))
 	var objs []client.Object
 	var shas []string
 	for i := range 1000 {
@@ -498,7 +498,7 @@ func TestAStreamThatItsClientStopsReadingReleasesItsReservation(t *testing.T) {
 		objs = append(objs, client.Object{Type: "blob", Data: data})
 		names = append(names, fmt.Sprintf("%q", gitpack.Hash(gitpack.Blob, data).String()))
 	}
-	if _, err := client.New(web.URL, client.StaticGrant(token)).PutObjects(ctx, objs); err != nil {
+	if _, err := client.New(web.URL, client.StaticGrant(token), client.WithBudget(0)).PutObjects(ctx, objs); err != nil {
 		t.Fatal(err)
 	}
 	rctx, stop := context.WithCancel(ctx)
