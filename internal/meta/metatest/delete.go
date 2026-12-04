@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 
 var deleteCases = []struct {
 	name string
-	fn   func(*testing.T, meta.Store)
+	fn   func(*testing.T, meta.Store, string)
 }{
 	{"the tombstone writes two rows and touches nothing else", tombstoneTouchesNothing},
 	{"a repeat of DeleteRepo returns the first tombstone and an unknown path writes nothing", deleteRepoRepeats},
@@ -30,6 +31,17 @@ const (
 )
 
 func text(path string) string { return "native:" + path }
+
+func names(sfx string) (string, string) { return pathA + sfx, pathB + sfx }
+
+func ofCase(sfx string, list []string) []string {
+	return slices.DeleteFunc(slices.Clone(list), func(x string) bool { return !strings.HasSuffix(x, sfx) })
+}
+
+func caseDeletions(s meta.Store, sfx string) ([]meta.RepoDeletion, error) {
+	list, err := s.RepoDeletions(ctx)
+	return slices.DeleteFunc(list, func(d meta.RepoDeletion) bool { return !strings.HasSuffix(d.Repo, sfx) }), err
+}
 
 // seedRepo creates the repo path with its ref main, n more refs, n workspaces that hold ops, n queued lands, n retired
 // files, a manifest, protected refs and a token. It returns the ids of the workspaces.
@@ -95,79 +107,85 @@ func readState(s meta.Store, path string, wsIDs []string) string {
 	return fmt.Sprintf("%+v", out)
 }
 
-func tombstoneTouchesNothing(t *testing.T, s meta.Store) {
-	ids := seedRepo(t, s, pathA, 2)
-	seedSubscription(t, s, pathA)
-	before := readState(s, pathA, ids)
+func tombstoneTouchesNothing(t *testing.T, s meta.Store, sfx string) {
+	pa, _ := names(sfx)
+	ids := seedRepo(t, s, pa, 2)
+	seedSubscription(t, s, pa)
+	before := readState(s, pa, ids)
 	tokens, err := s.UserTokens(ctx)
 	ok(t, err)
-	d := tombstone(t, s, pathA, t0)
-	if d.Repo != text(pathA) || !d.DeletedAt.Equal(t0) || !d.FinishedAt.IsZero() || d.Cursor != "" {
-		t.Errorf("tombstone = %+v, want repo %s deleted at %v, unfinished, no cursor", d, text(pathA), t0)
+	d := tombstone(t, s, pa, t0)
+	if d.Repo != text(pa) || !d.DeletedAt.Equal(t0) || !d.FinishedAt.IsZero() || d.Cursor != "" {
+		t.Errorf("tombstone = %+v, want repo %s deleted at %v, unfinished, no cursor", d, text(pa), t0)
 	}
-	if after := readState(s, pathA, ids); after != before {
+	if after := readState(s, pa, ids); after != before {
 		t.Errorf("rows changed by the tombstone:\nbefore %s\nafter  %s", before, after)
 	}
 	if got, err := s.UserTokens(ctx); err != nil || fmt.Sprint(got) != fmt.Sprint(tokens) {
 		t.Errorf("tokens = %v, %v after the tombstone, want %v", got, err, tokens)
 	}
-	list, err := s.RepoDeletions(ctx)
+	list, err := caseDeletions(s, sfx)
 	ok(t, err)
 	if len(list) != 1 || list[0] != d {
 		t.Errorf("RepoDeletions = %+v, want only %+v", list, d)
 	}
-	repos, err := s.Repos(ctx)
+	all, err := s.Repos(ctx)
 	ok(t, err)
+	repos := slices.DeleteFunc(all, func(r meta.Repo) bool { return !strings.HasSuffix(r.Path, sfx) })
 	if len(repos) != 0 {
 		t.Errorf("Repos = %+v, want none", repos)
 	}
 }
 
-func deleteRepoRepeats(t *testing.T, s meta.Store) {
-	seedRepo(t, s, pathA, 0)
-	first := tombstone(t, s, pathA, t0)
-	if again := tombstone(t, s, pathA, t0.Add(time.Hour)); again != first {
+func deleteRepoRepeats(t *testing.T, s meta.Store, sfx string) {
+	pa, _ := names(sfx)
+	none := "repo_none" + sfx
+	seedRepo(t, s, pa, 0)
+	first := tombstone(t, s, pa, t0)
+	if again := tombstone(t, s, pa, t0.Add(time.Hour)); again != first {
 		t.Errorf("repeat = %+v, want the first tombstone %+v", again, first)
 	}
-	ok(t, s.FinishRepoDelete(ctx, text(pathA), t0.Add(2*time.Hour)))
-	if again := tombstone(t, s, pathA, t0.Add(3*time.Hour)); !again.DeletedAt.Equal(t0) || !again.FinishedAt.Equal(t0.Add(2*time.Hour)) {
+	ok(t, s.FinishRepoDelete(ctx, text(pa), t0.Add(2*time.Hour)))
+	if again := tombstone(t, s, pa, t0.Add(3*time.Hour)); !again.DeletedAt.Equal(t0) || !again.FinishedAt.Equal(t0.Add(2*time.Hour)) {
 		t.Errorf("repeat after finish = %+v, want deleted at %v and finished at %v", again, t0, t0.Add(2*time.Hour))
 	}
-	_, err := s.DeleteRepo(ctx, "repo_none", text("repo_none"), t0)
+	_, err := s.DeleteRepo(ctx, none, text(none), t0)
 	is(t, err, meta.ErrNotFound)
 	if errors.Is(err, meta.ErrRepoDeleted) {
 		t.Error("an unknown path answered ErrRepoDeleted")
 	}
-	if list, _ := s.RepoDeletions(ctx); len(list) != 0 {
+	if list, _ := caseDeletions(s, sfx); len(list) != 0 {
 		t.Errorf("RepoDeletions = %+v, want none: the first is finished and the unknown path wrote nothing", list)
 	}
-	_, err = s.Repo(ctx, "repo_none")
+	_, err = s.Repo(ctx, none)
 	is(t, err, meta.ErrNotFound)
 }
 
-func fencedWritesRefuse(t *testing.T, s meta.Store) {
-	rt := text(pathA)
-	ids := seedRepo(t, s, pathA, 2)
-	seedSubscription(t, s, pathA)
+func fencedWritesRefuse(t *testing.T, s meta.Store, sfx string) {
+	pa, pb := names(sfx)
+	rt := text(pa)
+	newWS, free, newSub, newTok, otherPath := "ws-new"+sfx, "free"+sfx, "new"+sfx, "new"+sfx, "repo_Z"+sfx
+	ids := seedRepo(t, s, pa, 2)
+	seedSubscription(t, s, pa)
 	ws := ids[0]
 	ok(t, acquire(s, rt, landRef, "leader", t0, t0.Add(lease)))
 	if got, err := s.ClaimLands(ctx, rt, landRef, "leader", t0, 1); err != nil || len(got) != 1 {
 		t.Fatalf("claim lands = %v, %v", got, err)
 	}
-	_, err := s.CreateSubscription(ctx, meta.Subscription{ID: "free", URL: "https://example.test/h", Secret: "s"})
+	_, err := s.CreateSubscription(ctx, meta.Subscription{ID: free, URL: "https://example.test/h", Secret: "s"})
 	ok(t, err)
-	tombstone(t, s, pathA, t0)
-	before := readState(s, pathA, ids)
+	tombstone(t, s, pa, t0)
+	before := readState(s, pa, ids)
 	move := meta.LandMove{Repo: rt, Ref: landRef, Old: commitA, New: commitC, Kind: meta.WriterMerge,
 		Rows: []meta.LandLogRow{{Old: commitA, New: commitC}}, Results: []meta.LandDone{{ID: "l0", Result: "r", Landed: true}}}
 	for _, c := range []struct {
 		name string
 		fn   func() error
 	}{
-		{"create repo of the same path", func() error { return s.CreateRepo(ctx, meta.Repo{Path: pathA, Name: "n", Owner: "o"}, rt, commitA) }},
-		{"create repo of the same text", func() error { return s.CreateRepo(ctx, meta.Repo{Path: "repo_Z", Name: "n", Owner: "o"}, rt, commitA) }},
+		{"create repo of the same path", func() error { return s.CreateRepo(ctx, meta.Repo{Path: pa, Name: "n", Owner: "o"}, rt, commitA) }},
+		{"create repo of the same text", func() error { return s.CreateRepo(ctx, meta.Repo{Path: otherPath, Name: "n", Owner: "o"}, rt, commitA) }},
 		{"claim of a workspace", func() error { _, err := s.Claim(ctx, ws, 2, "o1", rt); return err }},
-		{"claim of a new workspace", func() error { _, err := s.Claim(ctx, "ws-new", 1, "o1", rt); return err }},
+		{"claim of a new workspace", func() error { _, err := s.Claim(ctx, newWS, 1, "o1", rt); return err }},
 		{"live", func() error { return s.Live(ctx, ws, 1, rt) }},
 		{"report", func() error { return s.Report(ctx, ws, 1, rt, 2, "", opB, commitB) }},
 		{"flush", func() error { return s.Flush(ctx, ws, 1, 2, "", opB, commitB) }},
@@ -201,62 +219,66 @@ func fencedWritesRefuse(t *testing.T, s meta.Store) {
 			return s.FinishLands(ctx, rt, landRef, "leader", t0, []meta.LandDone{{ID: "l0", Result: "r"}})
 		}},
 		{"create subscription with the repo", func() error {
-			_, err := s.CreateSubscription(ctx, meta.Subscription{ID: "new", URL: "https://example.test/h", Secret: "s", Repo: rt})
+			_, err := s.CreateSubscription(ctx, meta.Subscription{ID: newSub, URL: "https://example.test/h", Secret: "s", Repo: rt})
 			return err
 		}},
 		{"update subscription to the repo", func() error {
-			_, err := s.UpdateSubscription(ctx, meta.Subscription{ID: "free", URL: "https://example.test/h", Secret: "s", Repo: rt})
+			_, err := s.UpdateSubscription(ctx, meta.Subscription{ID: free, URL: "https://example.test/h", Secret: "s", Repo: rt})
 			return err
 		}},
 		{"create user token with the repo", func() error {
-			return s.CreateUserToken(ctx, "h-new", meta.UserToken{ID: "ut-new", Principal: "a@b", Scope: "read", Repos: []string{text(pathB), rt}})
+			return s.CreateUserToken(ctx, "h-"+newTok, meta.UserToken{ID: "ut-" + newTok, Principal: "a@b", Scope: "read", Repos: []string{text(pb), rt}})
 		}},
 	} {
 		if err := c.fn(); !errors.Is(err, meta.ErrRepoDeleted) {
 			t.Errorf("%s = %v, want ErrRepoDeleted", c.name, err)
 		}
 	}
-	if after := readState(s, pathA, ids); after != before {
+	if after := readState(s, pa, ids); after != before {
 		t.Errorf("a refused write changed a row:\nbefore %s\nafter  %s", before, after)
 	}
-	if _, err := s.UserTokenByHash(ctx, "h-new"); !errors.Is(err, meta.ErrNotFound) {
+	if _, err := s.UserTokenByHash(ctx, "h-"+newTok); !errors.Is(err, meta.ErrNotFound) {
 		t.Errorf("token of a refused create = %v, want ErrNotFound", err)
 	}
 }
 
-func deletedRepoReads(t *testing.T, s meta.Store) {
-	seedRepo(t, s, pathA, 0)
-	seedRepo(t, s, pathB, 0)
-	if m, _ := s.ManifestRepos(ctx); !slices.Equal(m, []string{text(pathA), text(pathB)}) {
+func deletedRepoReads(t *testing.T, s meta.Store, sfx string) {
+	pa, pb := names(sfx)
+	pc := "repo_C" + sfx
+	seedRepo(t, s, pa, 0)
+	seedRepo(t, s, pb, 0)
+	if m, _ := s.ManifestRepos(ctx); !slices.Equal(ofCase(sfx, m), []string{text(pa), text(pb)}) {
 		t.Fatalf("ManifestRepos = %v before the delete", m)
 	}
-	tombstone(t, s, pathA, t0)
-	_, err := s.Repo(ctx, pathA)
+	tombstone(t, s, pa, t0)
+	_, err := s.Repo(ctx, pa)
 	is(t, err, meta.ErrRepoDeleted)
 	is(t, err, meta.ErrNotFound)
-	if r, err := s.Repo(ctx, pathB); err != nil || r.Path != pathB {
+	if r, err := s.Repo(ctx, pb); err != nil || r.Path != pb {
 		t.Errorf("Repo(B) = %+v, %v after the delete of A", r, err)
 	}
-	if m, _ := s.ManifestRepos(ctx); !slices.Equal(m, []string{text(pathB)}) {
-		t.Errorf("ManifestRepos = %v, want only %s", m, text(pathB))
+	if m, _ := s.ManifestRepos(ctx); !slices.Equal(ofCase(sfx, m), []string{text(pb)}) {
+		t.Errorf("ManifestRepos = %v, want only %s", m, text(pb))
 	}
-	ok(t, s.CreateRepo(ctx, meta.Repo{Path: "repo_C", Name: "c", Owner: "o"}, text("repo_C"), commitA))
-	_, err = s.MergeRef(ctx, text(pathB), "x", 0, commitB)
+	ok(t, s.CreateRepo(ctx, meta.Repo{Path: pc, Name: "c", Owner: "o"}, text(pc), commitA))
+	_, err = s.MergeRef(ctx, text(pb), "x", 0, commitB)
 	ok(t, err)
 }
 
-func purgeRepoRules(t *testing.T, s meta.Store) {
-	rtA, rtB := text(pathA), text(pathB)
-	idsA := seedRepo(t, s, pathA, 5)
-	idsB := seedRepo(t, s, pathB, 3)
-	seedSubscription(t, s, pathA)
-	seedSubscription(t, s, pathB)
-	ok(t, s.CreateUserToken(ctx, "h-mix", meta.UserToken{ID: "ut-mix", Principal: "a@b", Scope: "write", Repos: []string{rtA, rtB}}))
-	ok(t, s.CreateUserToken(ctx, "h-admin", meta.UserToken{ID: "ut-admin", Principal: "a@b", Scope: "admin"}))
+func purgeRepoRules(t *testing.T, s meta.Store, sfx string) {
+	pa, pb := names(sfx)
+	mix, admin := "h-mix"+sfx, "h-admin"+sfx
+	rtA, rtB := text(pa), text(pb)
+	idsA := seedRepo(t, s, pa, 5)
+	idsB := seedRepo(t, s, pb, 3)
+	seedSubscription(t, s, pa)
+	seedSubscription(t, s, pb)
+	ok(t, s.CreateUserToken(ctx, mix, meta.UserToken{ID: "ut-mix" + sfx, Principal: "a@b", Scope: "write", Repos: []string{rtA, rtB}}))
+	ok(t, s.CreateUserToken(ctx, admin, meta.UserToken{ID: "ut-admin" + sfx, Principal: "a@b", Scope: "admin"}))
 	_, err := s.PurgeRepo(ctx, rtA, 10, "")
 	is(t, err, meta.ErrNotFound)
-	tombstone(t, s, pathA, t0)
-	stateB := readState(s, pathB, idsB)
+	tombstone(t, s, pa, t0)
+	stateB := readState(s, pb, idsB)
 
 	refs, _ := s.Refs(ctx, rtA)
 	res, err := s.PurgeRepo(ctx, rtA, 1, "")
@@ -285,14 +307,14 @@ func purgeRepoRules(t *testing.T, s meta.Store) {
 		t.Errorf("a purge of a purged repo = %+v, %v, want no change and no continuation", res, err)
 	}
 	assertPurged(t, s, rtA, idsA)
-	if got := readState(s, pathB, idsB); got != stateB {
+	if got := readState(s, pb, idsB); got != stateB {
 		t.Errorf("the purge of A changed B:\nbefore %s\nafter  %s", stateB, got)
 	}
 	for _, c := range []struct {
 		hash   string
 		repos  []string
 		revoke bool
-	}{{"h-" + pathA, nil, true}, {"h-mix", []string{rtB}, false}, {"h-" + pathB, []string{rtB}, false}, {"h-admin", nil, false}} {
+	}{{"h-" + pa, nil, true}, {mix, []string{rtB}, false}, {"h-" + pb, []string{rtB}, false}, {admin, nil, false}} {
 		got, err := s.UserTokenByHash(ctx, c.hash)
 		ok(t, err)
 		if got.RevokedAt.IsZero() == c.revoke || !slices.Equal(got.Repos, c.repos) {
@@ -300,6 +322,7 @@ func purgeRepoRules(t *testing.T, s meta.Store) {
 		}
 	}
 	subs, _ := s.Subscriptions(ctx)
+	subs = slices.DeleteFunc(subs, func(x meta.Subscription) bool { return !strings.HasSuffix(x.ID, sfx+"-sub") })
 	if len(subs) != 1 || subs[0].Repo != rtB {
 		t.Errorf("subscriptions = %+v, want only that of B", subs)
 	}
@@ -341,26 +364,28 @@ func assertPurged(t *testing.T, s meta.Store, rt string, wsIDs []string) {
 	}
 }
 
-func purgeCountsCursors(t *testing.T, s meta.Store) {
-	seedRepo(t, s, pathA, 1)
-	seedRepo(t, s, pathB, 1)
-	seedSubscription(t, s, pathA)
-	tombstone(t, s, pathA, t0)
-	tombstone(t, s, pathB, t0)
-	a, err := s.PurgeRepo(ctx, text(pathA), 1000, "")
+func purgeCountsCursors(t *testing.T, s meta.Store, sfx string) {
+	pa, pb := names(sfx)
+	seedRepo(t, s, pa, 1)
+	seedRepo(t, s, pb, 1)
+	seedSubscription(t, s, pa)
+	tombstone(t, s, pa, t0)
+	tombstone(t, s, pb, t0)
+	a, err := s.PurgeRepo(ctx, text(pa), 1000, "")
 	ok(t, err)
-	b, err := s.PurgeRepo(ctx, text(pathB), 1000, "")
+	b, err := s.PurgeRepo(ctx, text(pb), 1000, "")
 	ok(t, err)
 	if want := 1 + meta.Partitions; a.Changed-b.Changed != want {
 		t.Errorf("a repo with a subscription changed %d rows against %d, want %d more: the row and one cursor for each partition", a.Changed, b.Changed, want)
 	}
 }
 
-func finishKeepsTombstone(t *testing.T, s meta.Store) {
-	rt := text(pathA)
-	ids := seedRepo(t, s, pathA, 2)
+func finishKeepsTombstone(t *testing.T, s meta.Store, sfx string) {
+	pa, _ := names(sfx)
+	rt := text(pa)
+	ids := seedRepo(t, s, pa, 2)
 	is(t, s.FinishRepoDelete(ctx, rt, t0), meta.ErrNotFound)
-	tombstone(t, s, pathA, t0)
+	tombstone(t, s, pa, t0)
 	ok(t, s.FinishRepoDelete(ctx, rt, t0.Add(time.Minute)))
 	ok(t, s.FinishRepoDelete(ctx, rt, t0.Add(time.Hour)))
 	got, err := s.RepoWorkspaces(ctx, rt, "", 10)
@@ -368,10 +393,10 @@ func finishKeepsTombstone(t *testing.T, s meta.Store) {
 	if !slices.Equal(got, ids) {
 		t.Errorf("workspaces = %v, want %v", got, ids)
 	}
-	if list, _ := s.RepoDeletions(ctx); len(list) != 0 {
+	if list, _ := caseDeletions(s, sfx); len(list) != 0 {
 		t.Errorf("RepoDeletions = %+v, want none: a finished tombstone leaves the list", list)
 	}
-	if d := tombstone(t, s, pathA, t0.Add(2*time.Hour)); !d.FinishedAt.Equal(t0.Add(time.Minute)) {
+	if d := tombstone(t, s, pa, t0.Add(2*time.Hour)); !d.FinishedAt.Equal(t0.Add(time.Minute)) {
 		t.Errorf("finished at %v, want the first time %v", d.FinishedAt, t0.Add(time.Minute))
 	}
 	is(t, s.AdvanceRepoDelete(ctx, rt, "c"), meta.ErrNotFound)
@@ -382,32 +407,34 @@ func finishKeepsTombstone(t *testing.T, s meta.Store) {
 	is(t, err, meta.ErrRepoDeleted)
 }
 
-func deletionListing(t *testing.T, s meta.Store) {
-	for _, p := range []string{"repo_c", "repo_b", "repo_a"} {
+func deletionListing(t *testing.T, s meta.Store, sfx string) {
+	pa, pb := names(sfx)
+	rc, rb, ra := "repo_c"+sfx, "repo_b"+sfx, "repo_a"+sfx
+	for _, p := range []string{rc, rb, ra} {
 		seedRepo(t, s, p, 0)
 	}
-	tombstone(t, s, "repo_c", t0)
-	tombstone(t, s, "repo_b", t0.Add(time.Second))
-	tombstone(t, s, "repo_a", t0.Add(time.Second))
-	ok(t, s.AdvanceRepoDelete(ctx, text("repo_c"), "cursor-1"))
-	is(t, s.AdvanceRepoDelete(ctx, text("repo_none"), "x"), meta.ErrNotFound)
-	list, err := s.RepoDeletions(ctx)
+	tombstone(t, s, rc, t0)
+	tombstone(t, s, rb, t0.Add(time.Second))
+	tombstone(t, s, ra, t0.Add(time.Second))
+	ok(t, s.AdvanceRepoDelete(ctx, text(rc), "cursor-1"))
+	is(t, s.AdvanceRepoDelete(ctx, text("repo_none"+sfx), "x"), meta.ErrNotFound)
+	list, err := caseDeletions(s, sfx)
 	ok(t, err)
 	var repos, cursors []string
 	for _, d := range list {
 		repos, cursors = append(repos, d.Repo), append(cursors, d.Cursor)
 	}
-	if !slices.Equal(repos, []string{text("repo_c"), text("repo_a"), text("repo_b")}) || !slices.Equal(cursors, []string{"cursor-1", "", ""}) {
+	if !slices.Equal(repos, []string{text(rc), text(ra), text(rb)}) || !slices.Equal(cursors, []string{"cursor-1", "", ""}) {
 		t.Errorf("RepoDeletions repos %v cursors %v, want oldest first with ties by text and the stored cursor", repos, cursors)
 	}
 
-	rt := text(pathA)
-	ok(t, s.CreateRepo(ctx, meta.Repo{Path: pathA, Name: "a", Owner: "o"}, rt, commitA))
-	want := []string{"B1", "a1", "a2", "b1", "ws"}
-	for _, id := range append(slices.Clone(want), "other") {
+	rt := text(pa)
+	ok(t, s.CreateRepo(ctx, meta.Repo{Path: pa, Name: "a", Owner: "o"}, rt, commitA))
+	want := []string{"B1" + sfx, "a1" + sfx, "a2" + sfx, "b1" + sfx, "ws" + sfx}
+	for _, id := range append(slices.Clone(want), "other"+sfx) {
 		repo := rt
-		if id == "other" {
-			repo = text(pathB)
+		if id == "other"+sfx {
+			repo = text(pb)
 		}
 		_, err := s.Claim(ctx, id, 1, "o1", repo)
 		ok(t, err)

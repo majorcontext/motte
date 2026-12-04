@@ -26,13 +26,13 @@ const (
 
 var ctx = context.Background()
 
-// Run runs the suite. newStore returns an empty store for one test; cases run in parallel, so each store is its own.
+// Run runs the suite. newStore returns an empty store for one test; cases run in parallel, so each store is its own. The
+// repo deletion cases run one after another on one store, each on paths and ids of its own.
 func Run(t *testing.T, newStore func(t *testing.T) meta.Store) {
 	for _, c := range []struct {
 		name string
 		fn   func(*testing.T, meta.Store)
 	}{
-		{"ping", ping},
 		{"create repo is atomic", createRepoIsAtomic},
 		{"repos list newest first", reposNewestFirst},
 		{"one racer of many creates a repo", oneRepoCreatorWins},
@@ -59,12 +59,23 @@ func Run(t *testing.T, newStore func(t *testing.T) meta.Store) {
 			c.fn(t, newStore(t))
 		})
 	}
-	for _, c := range append(append(append(policyCases, landCases...), userTokenCases...), deleteCases...) {
+	for _, c := range append(append(policyCases, landCases...), userTokenCases...) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			c.fn(t, newStore(t))
 		})
 	}
+	t.Run("ping, repo deletion and interleaved writes", func(t *testing.T) {
+		t.Parallel()
+		s := newStore(t)
+		ping(t, s)
+		for i, c := range deleteCases {
+			t.Run(c.name, func(t *testing.T) { c.fn(t, s, fmt.Sprintf("_d%d", i)) })
+		}
+		if p, can := s.(Pausable); can {
+			interleaving(t, s, p)
+		}
+	})
 }
 
 func is(t *testing.T, err, want error) {

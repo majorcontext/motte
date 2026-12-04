@@ -15,26 +15,22 @@ import (
 	"github.com/majorcontext/motte/meta/d1"
 )
 
+type pausing struct {
+	meta.Store
+	pause d1test.Pause
+}
+
+func (p pausing) Pause(string) (<-chan struct{}, func()) { return p.pause() }
+
 func TestConformance(t *testing.T) {
 	t.Parallel()
 	metatest.Run(t, func(t *testing.T) meta.Store {
-		s, err := d1.Open(context.Background(), d1test.Start(t), d1test.Token)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
-	})
-}
-
-func TestInterleaving(t *testing.T) {
-	t.Parallel()
-	metatest.RunInterleaving(t, func(t *testing.T) (meta.Store, metatest.Pause) {
 		url, pause := d1test.StartPausable(t)
 		s, err := d1.Open(context.Background(), url, d1test.Token)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return s, func(string) (<-chan struct{}, func()) { return pause() }
+		return pausing{Store: s, pause: pause}
 	})
 }
 

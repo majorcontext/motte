@@ -18,7 +18,6 @@ import (
 	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/bucket/fs"
 	"github.com/majorcontext/motte/internal/bucket/mem"
-	"github.com/majorcontext/motte/internal/clock"
 	"github.com/majorcontext/motte/internal/meta/postgres"
 	"github.com/majorcontext/motte/internal/pgtest"
 	"github.com/majorcontext/motte/internal/server"
@@ -72,8 +71,6 @@ type options struct {
 	limits   *Limits
 	replicas int
 	faults   *Faults
-	clock    clock.Clock
-	sweep    bool
 	change   func(*server.Config)
 }
 
@@ -108,10 +105,6 @@ type Faults struct {
 	BucketGet func(ctx context.Context, key string) error
 	// BucketCreate runs before the server writes the object at key.
 	BucketCreate func(ctx context.Context, key string) error
-	// BucketDelete runs before the server deletes the object at key.
-	BucketDelete func(ctx context.Context, key string) error
-	// PurgeRepo runs before the server purges the rows of a deleted repository.
-	PurgeRepo func(ctx context.Context) error
 }
 
 // WithIdentity makes the server accept the identity verifier v and the access rules.
@@ -123,12 +116,6 @@ func WithIdentity(v identity.Verifier, rules identity.Rules) Option {
 
 // WithFaults applies faults to the server and its replicas.
 func WithFaults(f Faults) Option { return func(o *options) { o.faults = &f } }
-
-// WithClock paces the waits of the server with c, and makes the tombstone time of a delete read c.
-func WithClock(c clock.Clock) Option { return func(o *options) { o.clock = c } }
-
-// WithSweep runs Server.Sweep on each server until the test ends.
-func WithSweep() Option { return func(o *options) { o.sweep = true } }
 
 // WithReplicas starts n more servers on the state and keys of the first, each with its own instance name. Their URLs
 // are Server.Replicas.
@@ -226,14 +213,7 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 		if o.change != nil {
 			o.change(&cfg)
 		}
-		cfg.Clock = o.clock
 		srv := server.New(cfg)
-		if o.sweep {
-			ctx, stop := context.WithCancel(context.Background())
-			done := make(chan struct{})
-			go func() { srv.Sweep(ctx); close(done) }()
-			t.Cleanup(func() { stop(); <-done })
-		}
 		ts := httptest.NewServer(srv.Handler())
 		t.Cleanup(srv.Close)
 		t.Cleanup(ts.Close)

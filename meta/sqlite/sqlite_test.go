@@ -19,7 +19,7 @@ func TestConformance(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = s.Close() })
-		return s
+		return &pausing{Store: s}
 	})
 }
 
@@ -29,8 +29,14 @@ type pausing struct {
 	reached, gate chan struct{}
 }
 
+func (p *pausing) Pause(method string) (<-chan struct{}, func()) {
+	p.method, p.reached, p.gate = method, make(chan struct{}), make(chan struct{})
+	return p.reached, func() { close(p.gate) }
+}
+
 func (p *pausing) wait(method string) {
 	if method == p.method {
+		p.method = ""
 		close(p.reached)
 		<-p.gate
 	}
@@ -54,22 +60,6 @@ func (p *pausing) UpdateRef(ctx context.Context, repo, name, old, new, kind stri
 func (p *pausing) AcquireLandLease(ctx context.Context, repo, ref, owner string, now, until time.Time) (time.Time, error) {
 	p.wait("AcquireLandLease")
 	return p.Store.AcquireLandLease(ctx, repo, ref, owner, now, until)
-}
-
-func TestInterleaving(t *testing.T) {
-	t.Parallel()
-	metatest.RunInterleaving(t, func(t *testing.T) (meta.Store, metatest.Pause) {
-		s, err := sqlite.Open(context.Background(), sqlite.Memory)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = s.Close() })
-		p := &pausing{Store: s}
-		return p, func(method string) (<-chan struct{}, func()) {
-			p.method, p.reached, p.gate = method, make(chan struct{}), make(chan struct{})
-			return p.reached, func() { close(p.gate) }
-		}
-	})
 }
 
 func TestReopenKeepsTheState(t *testing.T) {
