@@ -25,10 +25,8 @@ const (
 	legacyOverlayDir    = "overlay"
 )
 
-// overlayPaths are the directories of one overlay volume under the state directory.
 type overlayPaths struct{ vol, lower, upper, work, base, layers string }
 
-// layerDir is the mount point of the FUSE lower of the i-th layer.
 func (o overlayPaths) layerDir(i int) string { return filepath.Join(o.vol, "layer"+strconv.Itoa(i)) }
 
 func isLayerName(name string) bool {
@@ -64,13 +62,11 @@ func (t *Transport) mountOps() mounter {
 	return osMounter{}
 }
 
-// layer is the lower layer of an overlay volume.
 type layer struct {
-	lower   lowerLayer
-	host    transport.Host
-	mounted bool
-	extra   []*layerMount
-	// stopPacks ends the packs that read the merged view.
+	lower     lowerLayer
+	host      transport.Host
+	mounted   bool
+	extra     []*layerMount
 	stopPacks func()
 }
 
@@ -175,7 +171,6 @@ func removeVolume(ctx context.Context, o overlayPaths, tl tel.Telemetry) error {
 	return nil
 }
 
-// referencing lists the mounts that hold the upper directory or the lower mount point of a volume.
 func referencing(ents []mountEntry, o overlayPaths) []mountEntry {
 	var out []mountEntry
 	for _, e := range ents {
@@ -230,7 +225,7 @@ func isLayerMount(o overlayPaths, e mountEntry) bool {
 	return filepath.Dir(e.Mountpoint) == o.vol && isLayerName(filepath.Base(e.Mountpoint))
 }
 
-// noOverlayRefs fails with Unavailable while an overlay of upper is mounted anywhere.
+// noOverlayRefs answers Unavailable while any mount namespace holds an overlay of upper.
 func noOverlayRefs(ents []mountEntry, o overlayPaths) error {
 	for _, e := range ents {
 		if e.FSType == "overlay" && e.upperdir() == o.upper {
@@ -315,11 +310,8 @@ func dirHasEntries(dir string) (bool, error) {
 	return err == nil, err
 }
 
-// writeBase replaces the base file atomically and makes it durable: write and sync a new file, rename it, sync the
-// directory.
 func writeBase(o overlayPaths, commit string) error { return writeDurable(o.vol, o.base, commit) }
 
-// writeDurable replaces the file with data: write a temporary file, sync it, rename it, sync the directory.
 func writeDurable(dir, file, data string) error {
 	tmp := file + ".new"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)

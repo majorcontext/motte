@@ -58,7 +58,6 @@ type NodePlugin struct {
 	SlowOp     time.Duration
 	StatsEvery time.Duration
 
-	// Transport shows the workspaces to the pods.
 	Transport transport.Transport
 	// CacheBytes is the size of the node cache above which the plugin evicts the least recently used blobs. Zero evicts
 	// nothing.

@@ -34,7 +34,6 @@ func TestTransportConformance(t *testing.T) {
 
 type faulty struct{ *fuseoverlay.Transport }
 
-// InvalidWorkspace names a state directory that overlayfs options cannot carry.
 func (faulty) InvalidWorkspace(w transport.Workspace) transport.Workspace {
 	w.StateDir = filepath.Join(filepath.Dir(w.StateDir), "bad,vol")
 	return w

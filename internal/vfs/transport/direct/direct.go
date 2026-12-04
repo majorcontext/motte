@@ -32,7 +32,6 @@ var (
 	_ transport.Reclaimer = Transport{}
 )
 
-// Attach opens the base tree and the upper store of w.
 func (t Transport) Attach(ctx context.Context, w transport.Workspace) (transport.Attachment, error) {
 	o := t.Merged
 	if w.Host != nil {
@@ -100,7 +99,6 @@ func closeHost(w transport.Workspace) {
 	}
 }
 
-// abort releases a half-attached workspace and returns err.
 func (a *Attachment) abort(ctx context.Context, err error) error {
 	if a.host != nil {
 		a.host.Stop()
@@ -117,18 +115,16 @@ func (a *Attachment) abort(ctx context.Context, err error) error {
 	return err
 }
 
-// Release reports whether StateDir holds a workspace. Nothing is mounted, so there is nothing to unmount.
+// Release unmounts nothing: no kernel state outlives the process.
 func (Transport) Release(_ context.Context, w transport.Workspace) (bool, error) {
 	_, err := os.Stat(w.StateDir)
 	return err == nil, nil
 }
 
-// Remove deletes the upper store of w.
 func (Transport) Remove(_ context.Context, w transport.Workspace) error {
 	return os.RemoveAll(w.StateDir)
 }
 
-// Attachment is a workspace served in the process.
 type Attachment struct {
 	fs   *merged.FS
 	base *lower.VFS
@@ -141,7 +137,6 @@ type Attachment struct {
 
 var _ transport.Attachment = (*Attachment)(nil)
 
-// FS is the merged view that the attachment serves.
 func (a *Attachment) FS() *merged.FS { return a.fs }
 
 func (a *Attachment) Path() string { return "" }

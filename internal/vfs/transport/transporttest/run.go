@@ -29,9 +29,8 @@ type scenario struct {
 }
 
 type step struct {
-	do    func(t *testing.T, e env)
-	dirty string
-	// refused marks a call that must fail and change nothing.
+	do      func(t *testing.T, e env)
+	dirty   string
 	refused bool
 }
 
@@ -477,7 +476,6 @@ type dirNode struct {
 	leaf *store.Entry
 }
 
-// NewWorkspace is a workspace whose base commit holds the files of leaves, in a store and a node cache in memory.
 func NewWorkspace(t *testing.T, leaves map[string]string) transport.Workspace {
 	t.Helper()
 	ms := &memStore{blobs: map[gitpack.SHA][]byte{}}

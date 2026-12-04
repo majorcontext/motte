@@ -24,15 +24,12 @@ import (
 	volattr "github.com/majorcontext/motte/volume"
 )
 
-// attached is a workspace of a pod: the attachment and the host that serves its control socket.
 type attached struct {
 	att   transport.Attachment
 	host  *host
 	epoch *ctl.Epoch
 }
 
-// host is the transport.Host of one workspace: it records the control directory, binds and serves the control
-// socket, and owns the node cache.
 type host struct {
 	p      *NodePlugin
 	srv    *ctl.Server
@@ -103,7 +100,7 @@ func (p *NodePlugin) workspaceOf(id, target string, tel telemetry.Telemetry) tra
 	return transport.Workspace{StateDir: p.volDir(id), Target: target, UID: p.UID, GID: p.GID, Telemetry: tel, Clock: p.Clock}
 }
 
-// grpcError maps the kind of a transport failure to a status code. Any other failure is Internal.
+// grpcError maps a transport error kind to a status code; any other error is Internal.
 func grpcError(err error) error {
 	code := codes.Internal
 	switch {
@@ -187,7 +184,6 @@ func serveCtl(srv *ctl.Server, l net.Listener, tel telemetry.Telemetry) func() {
 	return func() { cancel(); <-done }
 }
 
-// removeWorkspace deletes the control directory of the workspace and then the state of the transport, if it keeps any.
 func (p *NodePlugin) removeWorkspace(ctx context.Context, ws transport.Workspace, rec transport.Reclaimer) (*csi.NodeUnpublishVolumeResponse, error) {
 	if err := p.removeCtlDir(ws.StateDir); err != nil {
 		return nil, err

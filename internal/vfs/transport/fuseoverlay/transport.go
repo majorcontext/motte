@@ -37,7 +37,6 @@ func New() *Transport { return &Transport{} }
 // Attach prepares the volume in w.StateDir, mounts the FUSE lower layer of w.Base and the overlay at w.Target. It
 // holds no lock. A failure undoes the steps in reverse order and keeps the volume directory when upper held edits
 // or a mount of the volume is left; that failure is ErrUnavailable.
-// Validate refuses a state directory that overlayfs options cannot carry.
 func (*Transport) Validate(w transport.Workspace) error {
 	_, err := pathsOf(w.StateDir)
 	return err
@@ -97,8 +96,7 @@ func closeHost(w transport.Workspace) {
 	}
 }
 
-// mountVolume opens the commit, binds the control socket, mounts the FUSE lower and then the overlay at the target. A
-// failure undoes the steps in reverse order and keeps the volume directory.
+// mountVolume undoes its steps in reverse order on failure and keeps the volume directory.
 func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o overlayPaths) (*attachment, error) {
 	m := t.mountOps()
 	cfg := lower.Config{Store: w.Cache.Store, CacheDir: w.Cache.Dir, Cache: w.Cache, UID: w.UID, GID: w.GID, Clock: w.Clock, Telemetry: w.Telemetry}
@@ -211,7 +209,7 @@ type attachment struct {
 
 func (a *attachment) Path() string { return a.target }
 
-// CallStats forwards the recorder of the lower layer, which the control server reads when it asks the workspace.
+// CallStats exists because ctl.Server type-asserts it on its Workspace.
 func (a *attachment) CallStats() *tel.CallStats {
 	if cs, ok := a.Workspace.(interface{ CallStats() *tel.CallStats }); ok {
 		return cs.CallStats()
@@ -219,7 +217,6 @@ func (a *attachment) CallStats() *tel.CallStats {
 	return nil
 }
 
-// Barrier runs syncfs on the overlay mount.
 func (a *attachment) Barrier(context.Context) error {
 	f, err := os.Open(a.target)
 	if err != nil {

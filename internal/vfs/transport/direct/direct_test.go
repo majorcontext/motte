@@ -19,11 +19,10 @@ import (
 // the same goroutine, when a segment fsync succeeds.
 type faultDisk struct {
 	upperstore.OSDisk
-	mu     sync.Mutex
-	syncs  int
-	failAt int
-	after  func()
-	// failPoint is a point that always fails.
+	mu        sync.Mutex
+	syncs     int
+	failAt    int
+	after     func()
 	failPoint string
 }
 

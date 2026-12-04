@@ -15,12 +15,10 @@ import (
 	volattr "github.com/majorcontext/motte/volume"
 )
 
-// Transport attaches a workspace.
 type Transport interface {
 	Attach(ctx context.Context, w Workspace) (Attachment, error)
 }
 
-// Attachment is one attached workspace. It answers the control protocol.
 type Attachment interface {
 	ctl.Workspace
 	// Path is the directory that shows the merged view. It is empty for a transport that serves no kernel.
@@ -31,14 +29,12 @@ type Attachment interface {
 	Detach(ctx context.Context) error
 }
 
-// Workspace is what the host gives a transport to attach one workspace.
 type Workspace struct {
 	// Cache is the node cache. It holds the store that answers for the base commit. Host.Close releases it.
 	Cache *store.Cache
 	Base  gitpack.SHA
 	// StateDir is the directory that the transport owns for this workspace. It is durable across attachments.
-	StateDir string
-	// Target is the directory where a kernel transport mounts the merged view.
+	StateDir  string
 	Target    string
 	UID, GID  uint32
 	Telemetry tel.Telemetry
@@ -63,7 +59,6 @@ type Host interface {
 	Listen() error
 	// Serve answers the control protocol for w on the bound socket. It runs after the base is mounted.
 	Serve(w ctl.Workspace)
-	// SetLayers receives the service that packs the declared layers of the view.
 	SetLayers(ctl.LayerPacker)
 	// Stop ends the control socket and returns after every connection is closed. It is safe when nothing is bound.
 	Stop()
@@ -71,7 +66,6 @@ type Host interface {
 	Close()
 }
 
-// Reclaimer is the part of a transport whose state outlives the process that attached it.
 type Reclaimer interface {
 	// Release unmounts what a process that died left for w, without deleting state. It reports false when the
 	// transport holds no state for w.

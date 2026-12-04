@@ -16,7 +16,6 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/upperdir"
 )
 
-// mounter is every step of an attach that needs a privileged mount or a live file system. A test replaces it.
 type mounter interface {
 	// probe checks that the process reads trusted.* attributes on the file system of the upper directory.
 	probe(upper string) error
@@ -34,7 +33,6 @@ type lowerLayer interface {
 	mount(ctx context.Context, dir string) error
 	unmount() error
 	close()
-	// workspace answers the control protocol for the commit of the layer.
 	workspace() ctl.Workspace
 	// readFile reads a regular file of the commit, and time is the commit time. Layers declare their input files in it.
 	readFile(ctx context.Context, name string) ([]byte, error)
