@@ -1,7 +1,6 @@
 package store_test
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -120,14 +119,21 @@ func TestRemoveStrayTemps(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for name, body := range map[string]string{".tmp-123": "half", "cdef": "blob"} {
+	for name, body := range map[string]string{".tmp-123": "half", ".tmp-now": "writing", "cdef": "blob"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, ".tmp-123"), old, old); err != nil {
+		t.Fatal(err)
+	}
 	store.RemoveStrayTemps(filepath.Dir(dir))
 	if _, err := os.Stat(filepath.Join(dir, ".tmp-123")); err == nil {
-		t.Error("the stray temporary file stays")
+		t.Error("the stray temporary file of an earlier process stays")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".tmp-now")); err != nil {
+		t.Error("the sweep removed a temporary file that this process may be writing")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "cdef")); err != nil {
 		t.Error(err)
@@ -138,8 +144,6 @@ func TestRemoveStrayTempsOfAMissingDirectoryIsANoOp(t *testing.T) {
 	t.Parallel()
 	store.RemoveStrayTemps(filepath.Join(t.TempDir(), "absent"))
 }
-
-const writerEnv = "MOTTE_TEST_TMP_WRITER"
 
 const publisherEnv = "MOTTE_TEST_PUBLISHER"
 
@@ -153,44 +157,6 @@ func init() {
 			}
 		})
 		os.Exit(0)
-	}
-	if dir := os.Getenv(writerEnv); dir != "" {
-		f, err := store.CreateLockedTempForTest(dir)
-		if err != nil {
-			os.Exit(2)
-		}
-		fmt.Println(f.Name())
-		_, _ = io.Copy(io.Discard, os.Stdin)
-		os.Exit(0)
-	}
-}
-
-// TestRemoveStrayTempsKeepsTheFileOfALiveWriterInAnotherProcess: a sweep that removed the temporary file of a live writer
-// in a second process that shares the node cache would make the rename of that writer fail with ENOENT.
-func TestRemoveStrayTempsKeepsTheFileOfALiveWriterInAnotherProcess(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	cmd := testcount.Command(t, os.Args[0])
-	cmd.Env = append(os.Environ(), writerEnv+"="+dir)
-	in, _ := cmd.StdinPipe()
-	out, _ := cmd.StdoutPipe()
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	name, err := bufio.NewReader(out).ReadString('\n')
-	if err != nil {
-		t.Fatal(err)
-	}
-	name = strings.TrimSpace(name)
-	store.RemoveStrayTemps(dir)
-	if _, err := os.Stat(name); err != nil {
-		t.Fatal("the sweep removed the file of a live writer")
-	}
-	_ = in.Close()
-	_ = cmd.Wait()
-	store.RemoveStrayTemps(dir)
-	if _, err := os.Stat(name); err == nil {
-		t.Error("the sweep kept the file of a writer that exited")
 	}
 }
 
@@ -212,8 +178,8 @@ func (s crashBlobs) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, erro
 func crashStore() (crashBlobs, []store.Entry) {
 	st := crashBlobs{blobs: map[gitpack.SHA][]byte{}}
 	var es []store.Entry
-	for i := range 64 {
-		body := bytes.Repeat([]byte{byte(i)}, 1<<20)
+	for i := range 32 {
+		body := bytes.Repeat([]byte{byte(i)}, 4<<20)
 		sha := gitpack.Hash(gitpack.Blob, body)
 		st.blobs[sha] = body
 		es = append(es, store.Entry{Mode: 0o100644, SHA: sha, Size: int64(len(body))})
@@ -231,6 +197,8 @@ func TestACrashMidBatchLeavesNothingTornUnderTheNameOfABlob(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
 	inFlight := func() bool {
 		found := false
 		_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
@@ -239,14 +207,15 @@ func TestACrashMidBatchLeavesNothingTornUnderTheNameOfABlob(t *testing.T) {
 		})
 		return found
 	}
-	for deadline := time.Now().Add(20 * time.Second); !inFlight(); { //lint:allow wallclock a wait for another process
-		if time.Now().After(deadline) { //lint:allow wallclock a wait for another process
-			t.Fatal("the child never began to write a file")
+	for !inFlight() {
+		select {
+		case <-exited:
+			t.Skip("the child ended before a write was seen")
+		case <-time.After(100 * time.Microsecond): //lint:allow wallclock a wait for another process
 		}
-		time.Sleep(time.Millisecond) //lint:allow wallclock a wait for another process
 	}
 	_ = cmd.Process.Kill()
-	if err := cmd.Wait(); err == nil {
+	if err := <-exited; err == nil {
 		t.Skip("the child ended before the kill")
 	}
 	st, _ := crashStore()

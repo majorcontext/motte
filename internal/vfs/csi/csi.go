@@ -174,6 +174,11 @@ func (p *NodePlugin) removeCtlDir(volDir string) error {
 
 // Serve answers CSI calls on the unix socket until ctx ends.
 func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
+	release, err := store.HoldNodeCache(filepath.Join(p.StateDir, "cache"))
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := os.Remove(socket); err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -195,7 +200,7 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		defer close(swept)
 		sweep(filepath.Join(p.StateDir, "cache"))
 	}()
-	go store.Maintain(ctx, store.MaintainOptions{Every: time.Second, Idle: 2 * time.Second, MaxBytes: p.CacheBytes, Dir: filepath.Join(p.StateDir, "cache"), EvictAfter: swept})
+	go store.Maintain(ctx, store.MaintainOptions{Every: time.Second, MaxBytes: p.CacheBytes, Dir: filepath.Join(p.StateDir, "cache"), EvictAfter: swept})
 	return s.Serve(l)
 }
 

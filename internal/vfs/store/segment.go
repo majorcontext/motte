@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"io/fs"
@@ -126,37 +127,22 @@ func (g *segment) lookup(sha gitpack.SHA) (segRec, bool) {
 	return segRec{binary.BigEndian.Uint32(b), binary.BigEndian.Uint32(b[4:]), binary.BigEndian.Uint32(b[8:])}, true
 }
 
-// segStore keeps small blobs in append-only segment files. A segment has one writer, the process that holds its lock.
-// A record is visible only after its bytes are written, and a sealed segment is immutable with a sidecar index that
-// other processes read.
+// segStore keeps small blobs in append-only segment files. One process owns the directory: it holds a lock on it. A
+// record is visible only after its bytes are written, and a sealed segment is immutable with a sidecar index that the
+// next start of the process reads.
 type segStore struct {
 	dir  string
 	open atomic.Int64
+	lock *os.File
 
 	mu      sync.RWMutex
 	sealed  []*segment
 	active  *segment
-	known   map[string]bool
 	dropped map[segKey]bool
 	seq     int
 	id      string
 
 	verified sync.Map
-	lastScan atomic.Int64
-	lastPut  time.Time
-}
-
-// refreshDue lists the directory for new sealed segments of other processes, at most once in each second, and reports
-// whether it did.
-func (s *segStore) refreshDue() bool {
-	now := time.Now().UnixNano()
-	last := s.lastScan.Load()
-	if now-last < int64(time.Second) || !s.lastScan.CompareAndSwap(last, now) {
-		return false
-	}
-	s.Refresh()
-	s.lastScan.Store(time.Now().UnixNano())
-	return true
 }
 
 type segBlob struct {
@@ -210,6 +196,16 @@ func acquireSegStore(dir string) (*segStore, error) {
 	return s, nil
 }
 
+// HoldNodeCache makes the process the owner of the node cache directory dir for as long as it runs, and fails when
+// another process owns it. The caches of the process on dir share the hold.
+func HoldNodeCache(dir string) (release func(), err error) {
+	s, err := acquireSegStore(filepath.Join(dir, "seg"))
+	if err != nil {
+		return nil, err
+	}
+	return func() { _ = releaseSegStore(s) }, nil
+}
+
 func releaseSegStore(s *segStore) error {
 	segRegistry.mu.Lock()
 	defer segRegistry.mu.Unlock()
@@ -224,21 +220,11 @@ func releaseSegStore(s *segStore) error {
 	return s.Close()
 }
 
-// SealIdle seals the active segment of each store of the process that no write has touched for idle, so that the other
-// processes of the node can read its blobs.
-func SealIdle(now time.Time, idle time.Duration) {
-	segRegistry.mu.Lock()
-	defer segRegistry.mu.Unlock()
-	for _, e := range segRegistry.m {
-		e.s.sealIdle(now, idle)
-	}
-}
-
 // MaintainOptions: a MaxBytes of 0 evicts nothing.
 type MaintainOptions struct {
-	Every, Idle time.Duration
-	MaxBytes    int64
-	// Dir is the node cache directory that eviction walks, whether or not a workspace has it mounted.
+	Every    time.Duration
+	MaxBytes int64
+	// Dir is the node cache directory that eviction measures.
 	Dir string
 	// EvictAfter, when set, holds the eviction back until it is closed: the size of the cache is known only after the
 	// scan of the start.
@@ -252,9 +238,7 @@ func Maintain(ctx context.Context, o MaintainOptions) {
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-t.C:
-			SealIdle(now, o.Idle)
-			PruneAll(now)
+		case <-t.C:
 			if o.MaxBytes > 0 && evictReady(o.EvictAfter) {
 				EvictTo(o.MaxBytes, o.Dir)
 			}
@@ -274,21 +258,6 @@ func evictReady(after <-chan struct{}) bool {
 	}
 }
 
-var lastPrune atomic.Int64
-
-// PruneAll prunes every store of the process, at most once in 30 seconds.
-func PruneAll(now time.Time) {
-	last := lastPrune.Load()
-	if now.UnixNano()-last < int64(30*time.Second) || !lastPrune.CompareAndSwap(last, now.UnixNano()) {
-		return
-	}
-	segRegistry.mu.Lock()
-	defer segRegistry.mu.Unlock()
-	for _, e := range segRegistry.m {
-		e.s.Prune()
-	}
-}
-
 var tier2Evictions atomic.Int64
 
 // Tier2Evictions is the number of segments and files that this process evicted from the node cache.
@@ -304,7 +273,6 @@ func EvictTo(max int64, dir string) {
 	}
 	lastEviction.Store(dir, now)
 	total := dirBytes(dir)
-	registered := false
 	for total > max {
 		segRegistry.mu.Lock()
 		var oldest *segStore
@@ -313,7 +281,6 @@ func EvictTo(max int64, dir string) {
 			if filepath.Dir(e.s.dir) != dir {
 				continue
 			}
-			registered = true
 			if u, ok := e.s.oldestUse(); ok && (oldest == nil || u < at) {
 				oldest, at = e.s, u
 			}
@@ -330,12 +297,7 @@ func EvictTo(max int64, dir string) {
 		tier2Written.Add(-freed)
 	}
 	if total > max {
-		segRegistry.mu.Lock()
-		for _, e := range segRegistry.m {
-			registered = registered || filepath.Dir(e.s.dir) == dir
-		}
-		segRegistry.mu.Unlock()
-		tier2Written.Add(-evictFiles(dir, total-max, !registered))
+		tier2Written.Add(-evictFiles(dir, total-max))
 	}
 }
 
@@ -392,20 +354,20 @@ func (s *segStore) evictOldest() (int64, bool) {
 	return freed, true
 }
 
-func (s *segStore) sealIdle(now time.Time, idle time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.active != nil && len(s.active.recs) > 0 && now.Sub(s.lastPut) >= idle {
-		_ = s.sealLocked()
-	}
-}
-
 func openSegStore(dir string) (*segStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	s := &segStore{dir: dir, known: map[string]bool{}, dropped: map[segKey]bool{}, id: strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(nonce(), 36)}
-	s.Refresh()
+	lock, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lock.Close()
+		return nil, fmt.Errorf("store: another process owns the node cache %s: %w", dir, err)
+	}
+	s := &segStore{dir: dir, lock: lock, dropped: map[segKey]bool{}, id: strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(nonce(), 36)}
+	s.load()
 	return s, nil
 }
 
@@ -420,8 +382,8 @@ func nonce() int64 {
 	return int64(binary.BigEndian.Uint64(b[:]) >> 1)
 }
 
-// Refresh adopts the sealed segments that other processes wrote, and recovers the segments of writers that died.
-func (s *segStore) Refresh() {
+// load adopts the sealed segments that an earlier process left, and recovers the segments that it did not seal.
+func (s *segStore) load() {
 	ents, err := os.ReadDir(s.dir)
 	if err != nil {
 		return
@@ -430,7 +392,7 @@ func (s *segStore) Refresh() {
 	defer s.mu.Unlock()
 	for _, e := range ents {
 		name, ok := strings.CutSuffix(e.Name(), segExt)
-		if !ok || s.known[name] || (s.active != nil && s.active.name == name) {
+		if !ok {
 			continue
 		}
 		g, err := s.adopt(name)
@@ -438,7 +400,6 @@ func (s *segStore) Refresh() {
 			g, err = s.recover(name)
 		}
 		if err == nil {
-			s.known[name] = true
 			s.sealed = append(s.sealed, g)
 			if s.open.Load() > maxOpenSegments {
 				s.trimLocked()
@@ -502,11 +463,6 @@ func (s *segStore) recover(name string) (*segment, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	fi, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
@@ -580,7 +536,7 @@ func (s *segStore) writeIndex(name string, recs map[gitpack.SHA]segRec) error {
 	}
 	sum := sha256.Sum256(out)
 	out = append(out, sum[:]...)
-	tmp, err := createLockedTemp(s.dir)
+	tmp, err := createTemp(s.dir)
 	if err != nil {
 		return err
 	}
@@ -610,7 +566,6 @@ func (s *segStore) Put(items []segBlob) (int64, error) {
 			fresh = append(fresh, it)
 		}
 	}
-	s.lastPut = time.Now()
 	var wrote int64
 	for len(fresh) > 0 {
 		if s.active == nil {
@@ -653,7 +608,7 @@ func (s *segStore) Put(items []segBlob) (int64, error) {
 func (s *segStore) startLocked() error {
 	s.seq++
 	name := s.id + "-" + strconv.Itoa(s.seq)
-	f, err := createLockedTemp(s.dir)
+	f, err := createTemp(s.dir)
 	if err != nil {
 		return err
 	}
@@ -669,7 +624,6 @@ func (s *segStore) startLocked() error {
 	}
 	tier2Written.Add(int64(len(segMagic)))
 	s.active = &segment{name: name, owner: s, f: f, size: int64(len(segMagic)), recs: map[gitpack.SHA]segRec{}}
-	s.known[name] = true
 	return nil
 }
 
@@ -693,7 +647,6 @@ func (s *segStore) sealLocked() error {
 	a.used.Store(time.Now().UnixNano())
 	s.sealed = append(s.sealed, a)
 	s.active = nil
-	_ = syscall.Flock(int(a.f.Fd()), syscall.LOCK_UN)
 	if s.open.Load() > maxOpenSegments {
 		s.trimLocked()
 	}
@@ -835,17 +788,6 @@ func (s *segStore) forgetLocked(g *segment) {
 	}
 }
 
-// Prune forgets the sealed segments whose files another process removed.
-func (s *segStore) Prune() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, g := range slices.Clone(s.sealed) {
-		if _, err := os.Stat(s.path(g.name, segExt)); errors.Is(err, fs.ErrNotExist) {
-			s.forgetLocked(g)
-		}
-	}
-}
-
 // Close seals the active segment. A segment that a handle still holds closes with its last handle.
 func (s *segStore) Close() error {
 	s.mu.Lock()
@@ -862,5 +804,10 @@ func (s *segStore) Close() error {
 		}
 	}
 	s.sealed = nil
+	if s.lock != nil {
+		_ = syscall.Flock(int(s.lock.Fd()), syscall.LOCK_UN)
+		_ = s.lock.Close()
+		s.lock = nil
+	}
 	return err
 }

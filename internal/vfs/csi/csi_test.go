@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -330,6 +331,27 @@ func TestServeAnswersWhileTheCacheSweepRuns(t *testing.T) {
 	close(release)
 	cancel()
 	<-done
+}
+
+// TestAServerThatDoesNotOwnTheCacheLeavesTheSocketOfTheOwner: a second plugin on the same state must fail before it
+// replaces the socket, or the running plugin loses its endpoint.
+func TestAServerThatDoesNotOwnTheCacheLeavesTheSocketOfTheOwner(t *testing.T) {
+	t.Parallel()
+	p, _, _ := newPlugin(t)
+	seg := filepath.Join(p.StateDir, "cache", "seg")
+	must(t, os.MkdirAll(seg, 0o755))
+	held, err := os.Open(seg)
+	must(t, err)
+	defer held.Close()
+	must(t, syscall.Flock(int(held.Fd()), syscall.LOCK_EX))
+	sock := filepath.Join(p.StateDir, "owner.sock")
+	must(t, os.WriteFile(sock, []byte("owner"), 0o600))
+	if err := p.Serve(t.Context(), sock); err == nil {
+		t.Fatal("a plugin served on a cache that another process owns")
+	}
+	if b, _ := os.ReadFile(sock); string(b) != "owner" {
+		t.Error("a refused plugin replaced the socket of the owner")
+	}
 }
 
 func TestRebindMovesTheEpochOfTheGrantsOfOneMount(t *testing.T) {

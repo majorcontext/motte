@@ -50,8 +50,9 @@ func openSegs(t *testing.T, dir string) *store.SegStore {
 	return s
 }
 
-// TestSegmentsServeWhatWasPutToTheNextProcess: a node cache that loses a blob, or serves other bytes for it, fails
-// every workspace of the node, so a sealed segment must give its blobs to a process that starts later and to a peer.
+// TestSegmentsServeWhatWasPutToTheNextProcess: a node cache that loses a blob, or serves other bytes for it, fails every
+// workspace of the node, so a sealed segment must give its blobs to the process that starts later, and one process owns
+// the directory at a time.
 func TestSegmentsServeWhatWasPutToTheNextProcess(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -59,24 +60,17 @@ func TestSegmentsServeWhatWasPutToTheNextProcess(t *testing.T) {
 	if _, err := a.Put(bs); err != nil {
 		t.Fatal(err)
 	}
-	peer := openSegs(t, dir)
-	if _, ok := readSeg(t, peer, bs[3]); ok {
-		t.Fatal("a peer read a blob of a segment that is not sealed")
+	if _, err := store.OpenSegStore(dir); err == nil {
+		t.Fatal("a second owner opened the directory of the node cache")
 	}
-	if err := a.Seal(); err != nil {
-		t.Fatal(err)
-	}
-	peer.Refresh()
 	for i, b := range bs {
-		for name, s := range map[string]*store.SegStore{"writer": a, "peer": peer} {
-			if got, ok := readSeg(t, s, b); !ok || got != fmt.Sprintf("blob %d with some body", i) {
-				t.Fatalf("%s read blob %d = %q %v", name, i, got, ok)
-			}
+		if got, ok := readSeg(t, a, b); !ok || got != fmt.Sprintf("blob %d with some body", i) {
+			t.Fatalf("the owner read blob %d = %q %v", i, got, ok)
 		}
 	}
 	_ = a.Close()
 	if _, ok := readSeg(t, openSegs(t, dir), bs[49]); !ok {
-		t.Error("a process that started after the writer exited lacks the blob")
+		t.Error("a process that started after the owner exited lacks the blob")
 	}
 }
 
@@ -96,7 +90,6 @@ func TestASegmentThatLostItsWriterKeepsItsWholeRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := openSegs(t, dir)
-	b.Refresh()
 	for i, bl := range bs {
 		if _, ok := readSeg(t, b, bl); ok != (i < 9) {
 			t.Errorf("blob %d served = %v after a torn last record", i, ok)
@@ -254,7 +247,7 @@ func TestACacheFileOfASmallBlobWorksWithSegments(t *testing.T) {
 // TestCachesOfOneProcessShareTheirSegmentsAndAnIdleSegmentIsSealed: the workspaces of a node run in one process with a
 // cache each, so a blob that one fetched must cost the others no fetch, and a segment that stays idle must be sealed so
 // that other processes can read it.
-func TestCachesOfOneProcessShareTheirSegmentsAndAnIdleSegmentIsSealed(t *testing.T) {
+func TestCachesOfOneProcessShareTheirSegments(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	b := store.NewSegBlob([]byte("shared body"))
@@ -276,13 +269,6 @@ func TestCachesOfOneProcessShareTheirSegmentsAndAnIdleSegmentIsSealed(t *testing
 	}
 	if st.calls.Load() != 1 {
 		t.Errorf("two caches made %d store calls for one blob, want 1", st.calls.Load())
-	}
-	if idx, _ := filepath.Glob(filepath.Join(dir, "seg", "*.idx")); len(idx) != 0 {
-		t.Fatal("a segment was sealed while it was in use")
-	}
-	store.SealIdle(time.Now().Add(time.Hour), time.Minute)
-	if idx, _ := filepath.Glob(filepath.Join(dir, "seg", "*.idx")); len(idx) != 1 {
-		t.Errorf("an idle segment was not sealed: %v", idx)
 	}
 	for _, c := range caches {
 		_ = c.Close()
@@ -381,25 +367,6 @@ func TestASegmentRecordThatHoldsAnotherBlobIsNeverServed(t *testing.T) {
 	}
 }
 
-// TestEvictionWorksOnACacheDirectoryThatNoWorkspaceHasMounted: the plugin evicts after its start and after the last
-// unmount, when no cache of the process is open on the directory.
-func TestEvictionWorksOnACacheDirectoryThatNoWorkspaceHasMounted(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	s := openSegs(t, filepath.Join(dir, "seg"))
-	if _, err := s.Put(segBlobs(2)); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Seal(); err != nil {
-		t.Fatal(err)
-	}
-	_ = s.Close()
-	store.EvictTo(-1, dir)
-	if m, _ := filepath.Glob(filepath.Join(dir, "seg", "*")); len(m) != 0 {
-		t.Errorf("%d files of a sealed segment stay after EvictTo with no open cache", len(m))
-	}
-}
-
 // TestTwoNamesAtOneOffsetNeverServeTheWrongBlob: a sidecar that gives two names the same record must not let the first
 // open vouch for the second.
 func TestTwoNamesAtOneOffsetNeverServeTheWrongBlob(t *testing.T) {
@@ -495,44 +462,22 @@ func TestManySmallSegmentsDoNotKeepManyFilesOpen(t *testing.T) {
 	if !ok {
 		t.Fatal("the first blob is missing")
 	}
-	for name, s := range map[string]*store.SegStore{"writer": w, "peer": openSegs(t, dir)} {
-		for _, b := range bs {
-			if _, ok := readSeg(t, s, b); !ok {
-				t.Fatalf("%s lost a blob", name)
-			}
+	for _, b := range bs {
+		if _, ok := readSeg(t, w, b); !ok {
+			t.Fatal("the writer lost a blob")
 		}
-		if got := s.OpenFiles(); got > 257 {
-			t.Errorf("the %s has %d segment files open after 600 reads, want at most 257", name, got)
-		}
+	}
+	if got := w.OpenFiles(); got > 257 {
+		t.Errorf("the writer has %d segment files open after 600 reads, want at most 257", got)
 	}
 	buf := make([]byte, held.N)
 	if _, err := held.F.ReadAt(buf, held.Off); err != nil || string(buf) != "blob 0 with some body" {
 		t.Errorf("a blob that stayed open reads %q %v after the others closed", buf, err)
 	}
 	held.Close()
-}
-
-// TestASegmentThatAPeerEvictedIsForgotten: the peer removed the files, so the store must not keep the mapping and the
-// descriptor of a segment that nothing reads any more.
-func TestASegmentThatAPeerEvictedIsForgotten(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	w, bs := openSegs(t, dir), segBlobs(2)
-	for _, b := range bs {
-		_, _ = w.Put([]store.SegBlob{b})
-		_ = w.Seal()
-	}
-	if _, ok := readSeg(t, w, bs[0]); !ok {
-		t.Fatal("the blob is missing")
-	}
-	segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
-	for _, p := range segs {
-		_ = os.Remove(p)
-		_ = os.Remove(p[:len(p)-4] + ".idx")
-	}
-	w.Prune()
-	if w.Has(bs[0].SHA()) || w.Has(bs[1].SHA()) || w.OpenFiles() != 0 {
-		t.Errorf("the store holds the blobs %v %v and %d files of segments that were removed", w.Has(bs[0].SHA()), w.Has(bs[1].SHA()), w.OpenFiles())
+	_ = w.Close()
+	if got := openSegs(t, dir).OpenFiles(); got != 0 {
+		t.Errorf("a start that adopts 600 sealed segments opens %d segment files, want 0", got)
 	}
 }
 

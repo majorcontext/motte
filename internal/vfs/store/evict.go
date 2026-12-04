@@ -18,7 +18,7 @@ type cacheFile struct {
 	mod  time.Time
 }
 
-func cacheFiles(dir string, segments bool) (evictable []cacheFile, total int64) {
+func cacheFiles(dir string) (evictable []cacheFile, total int64) {
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		switch {
 		case err != nil:
@@ -34,8 +34,7 @@ func cacheFiles(dir string, segments bool) (evictable []cacheFile, total int64) 
 				return nil
 			}
 			total += fi.Size()
-			isSeg := filepath.Base(filepath.Dir(p)) == "seg"
-			if isSeg && (!segments || strings.HasSuffix(d.Name(), idxExt) || !hasSidecar(p)) {
+			if filepath.Base(filepath.Dir(p)) == "seg" {
 				return nil
 			}
 			evictable = append(evictable, cacheFile{p, fi.Size(), fi.ModTime()})
@@ -46,14 +45,14 @@ func cacheFiles(dir string, segments bool) (evictable []cacheFile, total int64) 
 }
 
 func dirBytes(dir string) int64 {
-	_, total := cacheFiles(dir, false)
+	_, total := cacheFiles(dir)
 	return total
 }
 
-// evictFiles removes the oldest files of blobs, and the sealed segments when segments is set, until it has freed over
-// bytes, and returns the bytes that it freed. It reads the size of the directory, so it never trusts a counter.
-func evictFiles(dir string, over int64, segments bool) (freed int64) {
-	files, _ := cacheFiles(dir, segments)
+// evictFiles removes the oldest files of blobs until it has freed over bytes, and returns the bytes that it freed. It
+// leaves the segments to their store. It reads the size of the directory, so it never trusts a counter.
+func evictFiles(dir string, over int64) (freed int64) {
+	files, _ := cacheFiles(dir)
 	slices.SortFunc(files, func(a, b cacheFile) int { return a.mod.Compare(b.mod) })
 	for _, f := range files {
 		if freed >= over {
@@ -64,17 +63,6 @@ func evictFiles(dir string, over int64, segments bool) (freed int64) {
 		}
 		freed += f.size
 		tier2Evictions.Add(1)
-		if strings.HasSuffix(f.path, segExt) {
-			side := strings.TrimSuffix(f.path, segExt) + idxExt
-			if fi, err := os.Stat(side); err == nil && os.Remove(side) == nil {
-				freed += fi.Size()
-			}
-		}
 	}
 	return freed
-}
-
-func hasSidecar(seg string) bool {
-	_, err := os.Stat(strings.TrimSuffix(seg, segExt) + idxExt)
-	return err == nil
 }

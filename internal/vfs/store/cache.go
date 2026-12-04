@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -282,9 +281,6 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 		if c.held(e) {
 			c.BlobHits.Add(1)
 			return nil
-		}
-		if c.segs != nil && !fetched && c.segs.refreshDue() {
-			continue
 		}
 		if fetched {
 			return fmt.Errorf("store: the blob %s has %d bytes in the cache, and its tree entry says %d", s, c.size(s), e.Size)
@@ -640,7 +636,7 @@ func (c *Cache) Spool() (*os.File, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	return createLockedTemp(dir)
+	return createTemp(dir)
 }
 
 // Adopt moves the spool file tmp, which holds the blob s, to its place in the node cache.
@@ -664,7 +660,7 @@ func (c *Cache) fetchLarge(ctx context.Context, s gitpack.SHA, size int64) (int,
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return 0, err
 	}
-	tmp, err := createLockedTemp(filepath.Dir(p))
+	tmp, err := createTemp(filepath.Dir(p))
 	if err != nil {
 		return 0, err
 	}
@@ -725,7 +721,7 @@ func (c *Cache) publish(s gitpack.SHA, size int64, fill func(io.Writer) error) e
 }
 
 func publishTemp(dir, p string, fill func(io.Writer) error) error {
-	tmp, err := createLockedTemp(dir)
+	tmp, err := createTemp(dir)
 	if err != nil {
 		return err
 	}
@@ -741,32 +737,9 @@ func publishTemp(dir, p string, fill func(io.Writer) error) error {
 	return nil
 }
 
-// createLockedTemp creates a temporary file in dir and holds an exclusive flock on it until the caller closes it. The
-// sweep of the cache removes only a temporary file that it can lock, and the kernel drops the lock of a process that
-// exits, so a file that the sweep can lock has no live writer. The sweep may remove the file between the create and
-// the lock; the writer then starts again.
-func createLockedTemp(dir string) (*os.File, error) {
-	for {
-		f, err := os.CreateTemp(dir, tmpPrefix)
-		if err != nil {
-			return nil, err
-		}
-		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-			_ = f.Close()
-			_ = os.Remove(f.Name())
-			return nil, err
-		}
-		fi, err := f.Stat()
-		if err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		if pi, err := os.Stat(f.Name()); err == nil && os.SameFile(fi, pi) {
-			return f, nil
-		}
-		_ = f.Close()
-	}
-}
+// createTemp creates a temporary file in dir. The node cache has one owner, so a temporary file older than the process is
+// the leftover of a dead writer, and the sweep of the start removes it.
+func createTemp(dir string) (*os.File, error) { return os.CreateTemp(dir, tmpPrefix) }
 
 // ReadBlob returns blob bytes from the node cache. It is the one reader that holds a blob in memory whole, so it refuses
 // an entry over gitpack.MaxObjectBytes before it asks the cache, which another workspace may have filled with such a
@@ -785,19 +758,13 @@ func (c *Cache) ReadBlob(ctx context.Context, e Entry) ([]byte, error) {
 	return buf, err
 }
 
-// RemoveStrayTemps removes the temporary files that a dead writer left in dir. It keeps every temporary file that it
-// cannot lock: a live writer, in this process or another one that shares the cache, holds the lock.
+// RemoveStrayTemps removes the temporary files in dir that are older than this process: a dead writer left them.
 func RemoveStrayTemps(dir string) {
 	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasPrefix(d.Name(), tmpPrefix) {
 			return nil
 		}
-		f, err := os.Open(p)
-		if err != nil {
-			return nil
-		}
-		defer f.Close()
-		if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+		if fi, err := d.Info(); err == nil && fi.ModTime().Before(processStart) {
 			_ = os.Remove(p)
 		}
 		return nil
