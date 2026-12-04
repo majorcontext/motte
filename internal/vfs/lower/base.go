@@ -37,7 +37,8 @@ func (v *VFS) BaseResolve(ctx context.Context, p string) (BaseNode, error) {
 	return BaseNode{path: p, e: vw.be, tree: vw.baseTree}, nil
 }
 
-// BaseChild finds the entry name of a base directory. A missing name answers fs.ErrNotExist.
+// BaseChild finds the entry name of a base directory without loading the tree of a child directory. A missing name
+// answers fs.ErrNotExist.
 func (v *VFS) BaseChild(ctx context.Context, dir BaseNode, name string) (BaseNode, error) {
 	t, err := v.treeOf(ctx, dir)
 	if err != nil {
@@ -50,11 +51,7 @@ func (v *VFS) BaseChild(ctx context.Context, dir BaseNode, name string) (BaseNod
 	if !ok {
 		return BaseNode{}, fs.ErrNotExist
 	}
-	n := BaseNode{path: join(dir.path, name), e: e}
-	if n.tree, err = v.treeOf(ctx, n); err != nil {
-		return BaseNode{}, err
-	}
-	return n, nil
+	return BaseNode{path: join(dir.path, name), e: e}, nil
 }
 
 // BaseChildren lists the entries of a base directory in tree order. A listed directory loads its own tree only

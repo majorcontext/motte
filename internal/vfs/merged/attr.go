@@ -67,7 +67,7 @@ func (f *FS) Lookup(ctx context.Context, d Handle, name string) (Entry, error) {
 	}
 	s := &slot{dir: dir, name: name}
 	var out Entry
-	err = f.locked(ctx, []*slot{s}, func() error {
+	err = f.locked(ctx, false, []*slot{s}, func() error {
 		if !s.fd.exists() {
 			return syscall.ENOENT
 		}

@@ -61,6 +61,8 @@ type Point string
 const (
 	// PointProbed follows the probes of a mutation and precedes FS.mu.
 	PointProbed Point = "probed"
+	// PointRead follows the entry that a probe read from the store and precedes the read of its attributes.
+	PointRead Point = "read"
 	// PointHashing follows the snapshot of Changes and precedes the hashing.
 	PointHashing Point = "hashing"
 	// PointHeld follows the snapshot of the last pass of Changes, which holds the writers off.

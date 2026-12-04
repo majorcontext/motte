@@ -7,6 +7,7 @@ import (
 
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/vfs/merged"
+	"github.com/majorcontext/motte/internal/vfs/upperstore"
 )
 
 // interleave runs fn once, at the first PointProbed after the call arms it.
@@ -203,5 +204,50 @@ func TestLookupRacingTheRemovalOfItsParentAnswersENOENT(t *testing.T) {
 	})
 	if e, err := x.fs.Lookup(t.Context(), d, "x"); !errors.Is(err, syscall.ENOENT) {
 		t.Fatalf("lookup racing the removal of d answered %+v, %v, want ENOENT", e, err)
+	}
+}
+
+// A replacing rename lands between the read of an entry and the read of its attributes. The name existed
+// throughout, so the lookup finds it.
+func TestLookupRacingAReplacingRenameFindsTheName(t *testing.T) {
+	t.Parallel()
+	x := newFx(t, map[string]string{"c": "3"})
+	for _, n := range []string{"f", "g"} {
+		x.fs.Forget(x.create(n, "").Handle)
+	}
+	fired := false
+	x.hook = func(p merged.Point) {
+		if p == merged.PointRead && !fired {
+			fired = true
+			ok(t, x.fs.Rename(t.Context(), merged.RootHandle, "g", merged.RootHandle, "f"))
+		}
+	}
+	t.Cleanup(func() { x.hook = nil })
+	if e, err := x.fs.Lookup(t.Context(), merged.RootHandle, "f"); err != nil {
+		t.Fatalf("lookup of f, which existed throughout, answered %+v, %v", e, err)
+	}
+}
+
+// A name that an upper entry or a whiteout hides needs no base tree below it: with every tree but the root
+// unavailable, the upper file over a base directory is found and the whiteouted name answers ENOENT.
+func TestUpperAnswersNeedNoBaseTree(t *testing.T) {
+	t.Parallel()
+	leaves := map[string]string{"a/x": "1", "b/y": "2", "c": "3"}
+	x := newFx(t, leaves)
+	for _, p := range []string{"a/x", "b/y"} {
+		d, name := x.parent(p)
+		ok(t, x.fs.Unlink(t.Context(), d, name))
+	}
+	for _, n := range []string{"a", "b"} {
+		ok(t, x.fs.Rmdir(t.Context(), merged.RootHandle, n))
+	}
+	x.fs.Forget(x.create("a", "").Handle)
+	x.base = coldBase(t, leaves)
+	x.crash(upperstore.KeepAll, 0)
+	if e, err := x.fs.Lookup(t.Context(), merged.RootHandle, "a"); err != nil || e.Kind != merged.KindFile {
+		t.Fatalf("lookup of the upper file a over the base directory answered %+v, %v", e, err)
+	}
+	if e, err := x.fs.Lookup(t.Context(), merged.RootHandle, "b"); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("lookup of the whiteouted b answered %+v, %v, want ENOENT", e, err)
 	}
 }

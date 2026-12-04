@@ -19,10 +19,9 @@ func (f *FS) make(ctx context.Context, d Handle, name string, nn upperstore.NewN
 	if len(nn.Target) > maxLink || nn.Kind == upperstore.KindSymlink && nn.Target == "" {
 		return Entry{}, syscall.ENAMETOOLONG
 	}
-	defer f.mutating()()
 	s := &slot{dir: dir, name: name}
 	var out Entry
-	err = f.locked(ctx, []*slot{s}, func() error {
+	err = f.locked(ctx, true, []*slot{s}, func() error {
 		if s.fd.exists() {
 			return syscall.EEXIST
 		}
@@ -121,9 +120,8 @@ func (f *FS) remove(ctx context.Context, d Handle, name string, wantDir bool) er
 	if err := checkName(name); err != nil {
 		return err
 	}
-	defer f.mutating()()
 	s := &slot{dir: dir, name: name, kids: wantDir}
-	return f.locked(ctx, []*slot{s}, func() error {
+	return f.locked(ctx, true, []*slot{s}, func() error {
 		if err := checkRemovable(s.fd, wantDir); err != nil {
 			return err
 		}
