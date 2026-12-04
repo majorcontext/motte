@@ -1,0 +1,245 @@
+package store_test
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/vfs/store"
+)
+
+func segBlobs(n int) []store.SegBlob {
+	out := make([]store.SegBlob, n)
+	for i := range out {
+		out[i] = store.NewSegBlob([]byte(fmt.Sprintf("blob %d with some body", i)))
+	}
+	return out
+}
+
+func readSeg(t *testing.T, s *store.SegStore, b store.SegBlob) (string, bool) {
+	t.Helper()
+	h, ok := s.Open(b.SHA())
+	if !ok {
+		return "", false
+	}
+	defer h.Close()
+	buf := make([]byte, h.N)
+	if _, err := h.F.ReadAt(buf, h.Off); err != nil {
+		t.Fatal(err)
+	}
+	return string(buf), true
+}
+
+func openSegs(t *testing.T, dir string) *store.SegStore {
+	t.Helper()
+	s, err := store.OpenSegStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+// TestSegmentsServeWhatWasPutToTheNextProcess: a node cache that loses a blob, or serves other bytes for it, fails
+// every workspace of the node, so a sealed segment must give its blobs to a process that starts later and to a peer.
+func TestSegmentsServeWhatWasPutToTheNextProcess(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	a, bs := openSegs(t, dir), segBlobs(50)
+	if _, err := a.Put(bs); err != nil {
+		t.Fatal(err)
+	}
+	peer := openSegs(t, dir)
+	if _, ok := readSeg(t, peer, bs[3]); ok {
+		t.Fatal("a peer read a blob of a segment that is not sealed")
+	}
+	if err := a.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	peer.Refresh()
+	for i, b := range bs {
+		for name, s := range map[string]*store.SegStore{"writer": a, "peer": peer} {
+			if got, ok := readSeg(t, s, b); !ok || got != fmt.Sprintf("blob %d with some body", i) {
+				t.Fatalf("%s read blob %d = %q %v", name, i, got, ok)
+			}
+		}
+	}
+	_ = a.Close()
+	if _, ok := readSeg(t, openSegs(t, dir), bs[49]); !ok {
+		t.Error("a process that started after the writer exited lacks the blob")
+	}
+}
+
+// TestASegmentThatLostItsWriterKeepsItsWholeRecords: a writer that dies mid-append leaves a torn last record, and a
+// record whose bytes differ from its name must never be served.
+func TestASegmentThatLostItsWriterKeepsItsWholeRecords(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	a, bs := openSegs(t, dir), segBlobs(10)
+	if _, err := a.Put(bs); err != nil {
+		t.Fatal(err)
+	}
+	a.Abandon()
+	segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
+	fi, _ := os.Stat(segs[0])
+	if err := os.Truncate(segs[0], fi.Size()-6); err != nil {
+		t.Fatal(err)
+	}
+	b := openSegs(t, dir)
+	b.Refresh()
+	for i, bl := range bs {
+		if _, ok := readSeg(t, b, bl); ok != (i < 9) {
+			t.Errorf("blob %d served = %v after a torn last record", i, ok)
+		}
+	}
+}
+
+// TestASegmentRecordWhoseBytesChangedIsDroppedAtItsFirstOpen: a bad disk or a stray write after the segment was sealed
+// must lead to a fetch, not to wrong file content.
+func TestASegmentRecordWhoseBytesChangedIsDroppedAtItsFirstOpen(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	a, bs := openSegs(t, dir), segBlobs(5)
+	if _, err := a.Put(bs); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.Close()
+	segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
+	f, _ := os.OpenFile(segs[0], os.O_RDWR, 0)
+	if _, err := f.WriteAt([]byte("X"), 8+24+2); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	b := openSegs(t, dir)
+	if _, ok := readSeg(t, b, bs[0]); ok || b.Has(bs[0].SHA()) {
+		t.Error("a changed record was served")
+	}
+	if got, ok := readSeg(t, b, bs[1]); !ok || got != "blob 1 with some body" {
+		t.Errorf("the next record = %q %v", got, ok)
+	}
+}
+
+// TestASegmentWithACorruptIndexIsReadAgainFromItsBytes: the sidecar index is a cache of the segment, so a bad index
+// must cost a scan and no blob.
+func TestASegmentWithACorruptIndexIsReadAgainFromItsBytes(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	a, bs := openSegs(t, dir), segBlobs(5)
+	if _, err := a.Put(bs); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.Close()
+	idx, _ := filepath.Glob(filepath.Join(dir, "*.idx"))
+	if err := os.WriteFile(idx[0], []byte("garbage"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readSeg(t, openSegs(t, dir), bs[4]); !ok {
+		t.Error("the blob is lost with its index")
+	}
+}
+
+type countBlobs struct {
+	store.Store
+	blobs map[gitpack.SHA][]byte
+	calls atomic.Int64
+}
+
+func (s *countBlobs) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	s.calls.Add(1)
+	out := make([][]byte, len(shas))
+	for i, h := range shas {
+		out[i] = s.blobs[h]
+	}
+	return out, nil
+}
+
+// TestACacheWithSegmentsFetchesABlobOnceAndSurvivesAChangedRecord: the segment is a second form of the node cache, so
+// a path caller and an open caller must see the same bytes, a warm blob must cost no store call, and a record that
+// changed on disk must be fetched again and not served.
+func TestACacheWithSegmentsFetchesABlobOnceAndSurvivesAChangedRecord(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	b := store.NewSegBlob([]byte("small blob body"))
+	st := &countBlobs{blobs: map[gitpack.SHA][]byte{b.SHA(): []byte("small blob body")}}
+	c := store.NewCache(st, dir)
+	if err := c.UseSegments(); err != nil {
+		t.Fatal(err)
+	}
+	e := store.Entry{SHA: b.SHA(), Size: int64(len("small blob body"))}
+	f, err := c.Open(t.Context(), e, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, f.N)
+	_, _ = f.F.ReadAt(got, f.Off)
+	f.Close()
+	p, err := c.Blob(t.Context(), e, nil)
+	if body, _ := os.ReadFile(p); err != nil || string(got) != "small blob body" || string(body) != "small blob body" || st.calls.Load() != 1 {
+		t.Fatalf("Open = %q, Blob file = %q %v after %d store calls, want the body twice and 1 call", got, body, err, st.calls.Load())
+	}
+	_ = c.Close()
+	_ = os.Remove(p)
+	segs, _ := filepath.Glob(filepath.Join(dir, "seg", "*.seg"))
+	sf, _ := os.OpenFile(segs[0], os.O_RDWR, 0)
+	_, _ = sf.WriteAt([]byte("X"), 8+24+1)
+	_ = sf.Close()
+	c = store.NewCache(st, dir)
+	if err := c.UseSegments(); err != nil {
+		t.Fatal(err)
+	}
+	f, err = c.Open(t.Context(), e, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	_, _ = f.F.ReadAt(got, f.Off)
+	if string(got) != "small blob body" || st.calls.Load() != 2 {
+		t.Errorf("after a changed record Open = %q with %d store calls, want the fetched body and 2", got, st.calls.Load())
+	}
+}
+
+// TestAHandleThatWasOpenBeforeCloseStaysReadable: a FUSE read may still use a blob when the daemon closes its cache, so
+// the segment must close with its last handle and not before.
+func TestAHandleThatWasOpenBeforeCloseStaysReadable(t *testing.T) {
+	t.Parallel()
+	a, bs := openSegs(t, t.TempDir()), segBlobs(3)
+	if _, err := a.Put(bs); err != nil {
+		t.Fatal(err)
+	}
+	h, ok := a.Open(bs[1].SHA())
+	if !ok {
+		t.Fatal("the blob is missing")
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, h.N)
+	if _, err := h.F.ReadAt(buf, h.Off); err != nil || string(buf) != "blob 1 with some body" {
+		t.Errorf("read after Close = %q %v", buf, err)
+	}
+	h.Close()
+}
+
+// TestACacheFileOfASmallBlobWorksWithSegments: File is the path API of the cache, and a store without a stream gets a
+// small blob through the segment, so File must still give the file.
+func TestACacheFileOfASmallBlobWorksWithSegments(t *testing.T) {
+	t.Parallel()
+	b := store.NewSegBlob([]byte("small blob body"))
+	c := store.NewCache(&countBlobs{blobs: map[gitpack.SHA][]byte{b.SHA(): []byte("small blob body")}}, t.TempDir())
+	if err := c.UseSegments(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := c.File(t.Context(), b.SHA())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if body, _ := io.ReadAll(f); string(body) != "small blob body" {
+		t.Errorf("File = %q", body)
+	}
+}

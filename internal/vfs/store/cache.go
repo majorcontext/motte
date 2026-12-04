@@ -33,6 +33,7 @@ type Cache struct {
 	WriteWorkers int
 
 	dirs sync.Map
+	segs *segStore
 
 	mu       sync.Mutex
 	trees    map[gitpack.SHA]*Tree
@@ -111,6 +112,9 @@ func (c *Cache) CachedTree(sha gitpack.SHA) *Tree {
 
 // HasBlob reports whether the blob is in the node cache.
 func (c *Cache) HasBlob(s gitpack.SHA) bool {
+	if c.segs != nil && c.segs.Has(s) {
+		return true
+	}
 	c.mu.Lock()
 	_, ok := c.have[s]
 	c.mu.Unlock()
@@ -143,18 +147,120 @@ func (c *Cache) held(e Entry) bool {
 	return false
 }
 
+// UseSegments makes the cache keep the blobs of at most SegmentBlobMax bytes in append-only segment files in the
+// directory seg of the cache, and not one file each. A caller that wants a file for such a blob gets one that the cache
+// makes from the segment.
+func (c *Cache) UseSegments() error {
+	g, err := openSegStore(filepath.Join(c.Dir, "seg"))
+	if err != nil {
+		return err
+	}
+	c.segs = g
+	return nil
+}
+
+// Close seals the segment that the cache writes.
+func (c *Cache) Close() error {
+	if c.segs == nil {
+		return nil
+	}
+	return c.segs.Close()
+}
+
 // Blob returns the path of the blob of e in the node cache, fetching it (plus read-ahead) if absent or if its file
-// does not have the size of e. next yields read-ahead candidates after e; it may be nil.
+// does not have the size of its tree entry. next yields read-ahead candidates after e; it may be nil.
 func (c *Cache) Blob(ctx context.Context, e Entry, next func(yield func(Entry) bool)) (string, error) {
+	if err := c.fetch(ctx, e, next); err != nil {
+		return "", err
+	}
+	if !c.held(e) {
+		if err := c.materialize(e); err != nil {
+			return "", err
+		}
+	}
+	return c.BlobPath(e.SHA), nil
+}
+
+// BlobFile is an open blob of the node cache: N bytes at Off of F. The caller reads F and calls Close when it is done,
+// and never closes F itself.
+type BlobFile struct {
+	F      *os.File
+	Off, N int64
+	closer func()
+}
+
+func (b BlobFile) Close() { b.closer() }
+
+// Open is Blob that returns the open blob. A blob that a segment holds is served from the segment file, and every
+// other blob from its own file.
+func (c *Cache) Open(ctx context.Context, e Entry, next func(yield func(Entry) bool)) (BlobFile, error) {
+	for range 2 {
+		if err := c.fetch(ctx, e, next); err != nil {
+			return BlobFile{}, err
+		}
+		if h, ok := c.inSegment(e); ok {
+			return BlobFile{h.F, h.Off, h.N, h.Close}, nil
+		}
+		if f, err := os.Open(c.BlobPath(e.SHA)); err == nil {
+			return BlobFile{f, 0, e.Size, func() { _ = f.Close() }}, nil
+		}
+	}
+	return BlobFile{}, fmt.Errorf("store: the blob %s is not in the cache after a fetch", e.SHA)
+}
+
+func (c *Cache) candidateHeld(e Entry) bool {
+	if c.segs != nil && e.Size <= SegmentBlobMax {
+		return c.segs.Has(e.SHA)
+	}
+	return c.HasBlob(e.SHA)
+}
+
+func (c *Cache) inSegment(e Entry) (SegHandle, bool) {
+	if c.segs == nil {
+		return SegHandle{}, false
+	}
+	h, ok := c.segs.Open(e.SHA)
+	if ok && h.N != e.Size {
+		h.Close()
+		return SegHandle{}, false
+	}
+	return h, ok
+}
+
+func (c *Cache) materialize(e Entry) error {
+	h, ok := c.inSegment(e)
+	if !ok {
+		return fmt.Errorf("store: the blob %s is not in the cache after a fetch", e.SHA)
+	}
+	return c.publishSegment(e.SHA, h)
+}
+
+func (c *Cache) publishSegment(s gitpack.SHA, h SegHandle) error {
+	defer h.Close()
+	return c.publish(s, h.N, func(w io.Writer) error {
+		_, err := io.Copy(w, io.NewSectionReader(h.F, h.Off, h.N))
+		return err
+	})
+}
+
+func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) bool)) error {
 	s := e.SHA
 	fetched := false
 	for {
+		if h, ok := c.inSegment(e); ok {
+			h.Close()
+			c.BlobHits.Add(1)
+			return nil
+		}
 		if c.held(e) {
 			c.BlobHits.Add(1)
-			return c.BlobPath(s), nil
+			return nil
+		}
+		if c.segs != nil && !fetched && c.segs.refreshDue() {
+			continue
 		}
 		if fetched {
-			return "", fmt.Errorf("store: the blob %s has %d bytes in the cache, and its tree entry says %d", s, c.size(s), e.Size)
+			return fmt.Errorf("store: the blob %s has %d bytes in the cache, and its tree entry says %d", s, c.size(s), e.Size)
 		}
 		var cands []Entry
 		if next != nil {
@@ -167,7 +273,7 @@ func (c *Cache) Blob(ctx context.Context, e Entry, next func(yield func(Entry) b
 			})
 		}
 		for i := 0; i < len(cands); {
-			if c.HasBlob(cands[i].SHA) {
+			if c.candidateHeld(cands[i]) {
 				cands[i] = cands[len(cands)-1]
 				cands = cands[:len(cands)-1]
 				continue
@@ -227,7 +333,7 @@ func (c *Cache) Blob(ctx context.Context, e Entry, next func(yield func(Entry) b
 		}
 		c.mu.Unlock()
 		if err != nil {
-			return "", err
+			return err
 		}
 		fetched = true
 	}
@@ -279,8 +385,25 @@ func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA) (int, error
 	}
 	var g errgroup.Group
 	g.SetLimit(max(c.WriteWorkers, 1))
+	var small []segBlob
 	for i, b := range data[:n] {
+		if c.segs != nil && len(b) <= SegmentBlobMax {
+			if got := gitpack.Hash(gitpack.Blob, b); got != batch[i] {
+				_ = g.Wait()
+				return 0, fmt.Errorf("store: the blob answered for %s hashes to %s", batch[i], got)
+			}
+			small = append(small, segBlob{batch[i], b})
+			continue
+		}
 		g.Go(func() error { return c.writeBlob(batch[i], b) })
+	}
+	if len(small) > 0 {
+		wrote, err := c.segs.Put(small)
+		tier2Written.Add(wrote)
+		if err != nil {
+			_ = g.Wait()
+			return 0, err
+		}
 	}
 	if err := g.Wait(); err != nil {
 		return 0, err
@@ -319,6 +442,14 @@ func (c *Cache) File(ctx context.Context, s gitpack.SHA) (*os.File, error) {
 	for range 2 {
 		if f, err := os.Open(c.BlobPath(s)); err == nil {
 			return f, nil
+		}
+		if c.segs != nil {
+			if h, ok := c.segs.Open(s); ok {
+				if err := c.publishSegment(s, h); err != nil {
+					return nil, err
+				}
+				return os.Open(c.BlobPath(s))
+			}
 		}
 		var err error
 		if _, ok := c.Store.(BlobStreamer); ok {

@@ -1,0 +1,508 @@
+package store
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/majorcontext/motte/internal/gitpack"
+)
+
+const (
+	segMagic = "MSEG\x01\x00\x00\x00"
+	idxMagic = "MSIX\x01\x00\x00\x00"
+	segExt   = ".seg"
+	idxExt   = ".idx"
+	recHead  = len(gitpack.SHA{}) + 4
+	recTail  = 4
+	idxRec   = len(gitpack.SHA{}) + 12
+	idxHead  = len(idxMagic) + 8
+	// SegmentBytes is the size after which a segment is sealed.
+	SegmentBytes = 64 << 20
+	// SegmentBlobMax is the largest blob that a segment holds.
+	SegmentBlobMax = 256 << 10
+)
+
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+type segKey struct {
+	seg *segment
+	off uint32
+}
+
+type segRec struct{ off, n, crc uint32 }
+
+type segment struct {
+	name string
+	f    *os.File
+	refs atomic.Int64
+	// closing is set by Close: the last handle that goes releases the segment.
+	closing atomic.Bool
+	once    sync.Once
+	mm      []byte
+	idx     []byte
+	size    int64
+	recs    map[gitpack.SHA]segRec
+}
+
+func (g *segment) release() {
+	g.once.Do(func() {
+		if g.mm != nil {
+			_ = syscall.Munmap(g.mm)
+		}
+		_ = g.f.Close()
+	})
+}
+
+func (g *segment) lookup(sha gitpack.SHA) (segRec, bool) {
+	if g.recs != nil {
+		r, ok := g.recs[sha]
+		return r, ok
+	}
+	n := len(g.idx) / idxRec
+	i := sort.Search(n, func(i int) bool { return bytes.Compare(g.idx[i*idxRec:i*idxRec+len(sha)], sha[:]) >= 0 })
+	if i == n || !bytes.Equal(g.idx[i*idxRec:i*idxRec+len(sha)], sha[:]) {
+		return segRec{}, false
+	}
+	b := g.idx[i*idxRec+len(sha):]
+	return segRec{binary.BigEndian.Uint32(b), binary.BigEndian.Uint32(b[4:]), binary.BigEndian.Uint32(b[8:])}, true
+}
+
+// segStore keeps small blobs in append-only segment files. A segment has one writer, the process that holds its lock.
+// A record is visible only after its bytes are written, and a sealed segment is immutable with a sidecar index that
+// other processes read.
+type segStore struct {
+	dir string
+
+	mu      sync.RWMutex
+	sealed  []*segment
+	active  *segment
+	known   map[string]bool
+	dropped map[segKey]bool
+	seq     int
+	id      string
+
+	verified sync.Map
+	lastScan atomic.Int64
+}
+
+// refreshDue lists the directory for new sealed segments of other processes, at most once in each second, and reports
+// whether it did.
+func (s *segStore) refreshDue() bool {
+	now := time.Now().UnixNano()
+	last := s.lastScan.Load()
+	if now-last < int64(time.Second) || !s.lastScan.CompareAndSwap(last, now) {
+		return false
+	}
+	s.Refresh()
+	s.lastScan.Store(time.Now().UnixNano())
+	return true
+}
+
+type segBlob struct {
+	sha  gitpack.SHA
+	data []byte
+}
+
+// SegHandle is an open blob of a segment: the bytes at Off, N long, of F. The file belongs to the store, so a caller
+// reads it and never closes it, and calls Close when it is done.
+type SegHandle struct {
+	F      *os.File
+	Off, N int64
+	seg    *segment
+}
+
+func (h SegHandle) Close() {
+	if h.seg.refs.Add(-1) == 0 && h.seg.closing.Load() {
+		h.seg.release()
+	}
+}
+
+func openSegStore(dir string) (*segStore, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	s := &segStore{dir: dir, known: map[string]bool{}, dropped: map[segKey]bool{}, id: strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(nonce(), 36)}
+	s.Refresh()
+	return s, nil
+}
+
+func nonce() int64 {
+	var b [8]byte
+	f, err := os.Open("/dev/urandom")
+	if err != nil {
+		return int64(os.Getpid())
+	}
+	defer f.Close()
+	_, _ = io.ReadFull(f, b[:])
+	return int64(binary.BigEndian.Uint64(b[:]) >> 1)
+}
+
+// Refresh adopts the sealed segments that other processes wrote, and recovers the segments of writers that died.
+func (s *segStore) Refresh() {
+	ents, err := os.ReadDir(s.dir)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range ents {
+		name, ok := strings.CutSuffix(e.Name(), segExt)
+		if !ok || s.known[name] || (s.active != nil && s.active.name == name) {
+			continue
+		}
+		g, err := s.adopt(name)
+		if err != nil {
+			g, err = s.recover(name)
+		}
+		if err == nil {
+			s.known[name] = true
+			s.sealed = append(s.sealed, g)
+		}
+	}
+}
+
+func (s *segStore) path(name, ext string) string { return filepath.Join(s.dir, name+ext) }
+
+func (s *segStore) adopt(name string) (*segment, error) {
+	f, err := os.Open(s.path(name, segExt))
+	if err != nil {
+		return nil, err
+	}
+	g, err := s.mapIndex(name, f)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return g, nil
+}
+
+func (s *segStore) mapIndex(name string, f *os.File) (*segment, error) {
+	xf, err := os.Open(s.path(name, idxExt))
+	if err != nil {
+		return nil, err
+	}
+	defer xf.Close()
+	xi, err := xf.Stat()
+	if err != nil {
+		return nil, err
+	}
+	si, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if xi.Size() < int64(idxHead+sha256.Size) {
+		return nil, errors.New("store: the segment index is short")
+	}
+	mm, err := syscall.Mmap(int(xf.Fd()), 0, int(xi.Size()), syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		return nil, err
+	}
+	body := mm[:len(mm)-sha256.Size]
+	n := int(binary.BigEndian.Uint32(mm[len(idxMagic):]))
+	sum := sha256.Sum256(body)
+	if string(mm[:len(idxMagic)]) != idxMagic || len(body) != idxHead+n*idxRec || !bytes.Equal(sum[:], mm[len(body):]) {
+		_ = syscall.Munmap(mm)
+		return nil, errors.New("store: the segment index does not match its checksum")
+	}
+	g := &segment{name: name, f: f, mm: mm, idx: body[idxHead:], size: si.Size()}
+	for i := range n {
+		b := g.idx[i*idxRec+len(gitpack.SHA{}):]
+		off, ln := int64(binary.BigEndian.Uint32(b)), int64(binary.BigEndian.Uint32(b[4:]))
+		if off < int64(len(segMagic)+recHead) || ln > SegmentBlobMax || off+ln+recTail > g.size || (i > 0 && bytes.Compare(g.idx[(i-1)*idxRec:(i-1)*idxRec+len(gitpack.SHA{})], g.idx[i*idxRec:i*idxRec+len(gitpack.SHA{})]) >= 0) {
+			_ = syscall.Munmap(mm)
+			return nil, errors.New("store: the segment index does not describe its segment")
+		}
+	}
+	return g, nil
+}
+
+// recover reads a segment that has no valid index, as the writer died before it sealed it: it keeps the whole records
+// up to the first one that is short or whose bytes do not hash to its name, cuts the file there and writes the index.
+// A segment whose writer lives holds its lock, and recover leaves it.
+func (s *segStore) recover(name string) (*segment, error) {
+	f, err := os.OpenFile(s.path(name, segExt), os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	recs := map[gitpack.SHA]segRec{}
+	end := int64(len(segMagic))
+	head := make([]byte, len(segMagic))
+	if _, err := f.ReadAt(head, 0); err != nil || string(head) != segMagic {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return nil, errors.New("store: not a segment")
+	}
+	for end+int64(recHead) <= fi.Size() {
+		var h [recHead]byte
+		if _, err := f.ReadAt(h[:], end); err != nil {
+			break
+		}
+		n := int64(binary.BigEndian.Uint32(h[len(gitpack.SHA{}):]))
+		if n > SegmentBlobMax || end+int64(recHead)+n+recTail > min(fi.Size(), math.MaxUint32) {
+			break
+		}
+		buf := make([]byte, n+recTail)
+		if _, err := f.ReadAt(buf, end+int64(recHead)); err != nil {
+			break
+		}
+		var sha gitpack.SHA
+		copy(sha[:], h[:])
+		crc := binary.BigEndian.Uint32(buf[n:])
+		if crc32.Checksum(buf[:n], castagnoli) != crc || gitpack.Hash(gitpack.Blob, buf[:n]) != sha {
+			break
+		}
+		recs[sha] = segRec{uint32(end) + uint32(recHead), uint32(n), crc}
+		end += int64(recHead) + n + recTail
+	}
+	if end < fi.Size() {
+		if err := f.Truncate(end); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+	if err := s.writeIndex(name, recs); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	g, err := s.mapIndex(name, f)
+	if err != nil {
+		_ = f.Close()
+	}
+	return g, err
+}
+
+func (s *segStore) writeIndex(name string, recs map[gitpack.SHA]segRec) error {
+	keys := make([]gitpack.SHA, 0, len(recs))
+	for k := range recs {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
+	out := make([]byte, idxHead, idxHead+len(keys)*idxRec+sha256.Size)
+	copy(out, idxMagic)
+	binary.BigEndian.PutUint32(out[len(idxMagic):], uint32(len(keys)))
+	for _, k := range keys {
+		r := recs[k]
+		out = append(out, k[:]...)
+		out = binary.BigEndian.AppendUint32(out, r.off)
+		out = binary.BigEndian.AppendUint32(out, r.n)
+		out = binary.BigEndian.AppendUint32(out, r.crc)
+	}
+	sum := sha256.Sum256(out)
+	out = append(out, sum[:]...)
+	tmp, err := createLockedTemp(s.dir)
+	if err != nil {
+		return err
+	}
+	defer tmp.Close()
+	if _, err := tmp.Write(out); err != nil {
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	if err := os.Rename(tmp.Name(), s.path(name, idxExt)); err != nil {
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	tier2Written.Add(int64(len(out)))
+	return nil
+}
+
+// Put appends the blobs that the store lacks to the active segment, one write for each segment that they fill, and
+// returns the bytes that it wrote. A blob is visible when the write that holds it has returned.
+func (s *segStore) Put(items []segBlob) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var fresh []segBlob
+	seen := map[gitpack.SHA]bool{}
+	for _, it := range items {
+		if _, ok := s.findLocked(it.sha); !ok && len(it.data) <= SegmentBlobMax && !seen[it.sha] {
+			seen[it.sha] = true
+			fresh = append(fresh, it)
+		}
+	}
+	var wrote int64
+	for len(fresh) > 0 {
+		if s.active == nil {
+			if err := s.startLocked(); err != nil {
+				return wrote, err
+			}
+		}
+		a := s.active
+		var buf []byte
+		added := map[gitpack.SHA]segRec{}
+		k := 0
+		for ; k < len(fresh) && (k == 0 || a.size+int64(len(buf)) < SegmentBytes); k++ {
+			it := fresh[k]
+			crc := crc32.Checksum(it.data, castagnoli)
+			buf = append(buf, it.sha[:]...)
+			buf = binary.BigEndian.AppendUint32(buf, uint32(len(it.data)))
+			added[it.sha] = segRec{uint32(a.size) + uint32(len(buf)), uint32(len(it.data)), crc}
+			buf = append(buf, it.data...)
+			buf = binary.BigEndian.AppendUint32(buf, crc)
+		}
+		if _, err := a.f.WriteAt(buf, a.size); err != nil {
+			_ = a.f.Truncate(a.size)
+			return wrote, err
+		}
+		a.size += int64(len(buf))
+		wrote += int64(len(buf))
+		for key, r := range added {
+			a.recs[key] = r
+		}
+		fresh = fresh[k:]
+		if a.size >= SegmentBytes {
+			if err := s.sealLocked(); err != nil {
+				return wrote, err
+			}
+		}
+	}
+	return wrote, nil
+}
+
+func (s *segStore) startLocked() error {
+	s.seq++
+	name := s.id + "-" + strconv.Itoa(s.seq)
+	f, err := createLockedTemp(s.dir)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write([]byte(segMagic)); err != nil {
+		_ = os.Remove(f.Name())
+		_ = f.Close()
+		return err
+	}
+	if err := os.Rename(f.Name(), s.path(name, segExt)); err != nil {
+		_ = os.Remove(f.Name())
+		_ = f.Close()
+		return err
+	}
+	tier2Written.Add(int64(len(segMagic)))
+	s.active = &segment{name: name, f: f, size: int64(len(segMagic)), recs: map[gitpack.SHA]segRec{}}
+	s.known[name] = true
+	return nil
+}
+
+func (s *segStore) sealLocked() error {
+	a := s.active
+	if a == nil {
+		return nil
+	}
+	if err := s.writeIndex(a.name, a.recs); err != nil {
+		return err
+	}
+	g, err := s.mapIndex(a.name, a.f)
+	if err != nil {
+		return err
+	}
+	a.mm, a.idx, a.recs = g.mm, g.idx, nil
+	s.sealed = append(s.sealed, a)
+	s.active = nil
+	_ = syscall.Flock(int(a.f.Fd()), syscall.LOCK_UN)
+	return nil
+}
+
+func (s *segStore) Seal() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sealLocked()
+}
+
+func (s *segStore) findLocked(sha gitpack.SHA) (SegHandle, bool) {
+	if a := s.active; a != nil {
+		if r, ok := a.recs[sha]; ok && !s.dropped[segKey{a, r.off}] {
+			return SegHandle{F: a.f, Off: int64(r.off), N: int64(r.n), seg: a}, true
+		}
+	}
+	for i := len(s.sealed) - 1; i >= 0; i-- {
+		g := s.sealed[i]
+		if r, ok := g.lookup(sha); ok && !s.dropped[segKey{g, r.off}] {
+			return SegHandle{F: g.f, Off: int64(r.off), N: int64(r.n), seg: g}, true
+		}
+	}
+	return SegHandle{}, false
+}
+
+// Has reports whether a segment holds the blob.
+func (s *segStore) Has(sha gitpack.SHA) bool {
+	s.mu.RLock()
+	_, ok := s.findLocked(sha)
+	s.mu.RUnlock()
+	return ok
+}
+
+// Open returns the blob of a segment. The first open of a record in this process reads it and checks its checksum, and
+// a record that fails is dropped, so the caller fetches the blob again.
+func (s *segStore) Open(sha gitpack.SHA) (SegHandle, bool) {
+	s.mu.RLock()
+	h, ok := s.findLocked(sha)
+	if ok {
+		h.seg.refs.Add(1)
+	}
+	s.mu.RUnlock()
+	if !ok {
+		return SegHandle{}, false
+	}
+	k := segKey{h.seg, uint32(h.Off)}
+	if _, done := s.verified.Load(k); done {
+		return h, true
+	}
+	buf := make([]byte, h.N+recTail)
+	var bad bool
+	if _, err := h.F.ReadAt(buf, h.Off); err != nil {
+		bad = true
+	} else if crc32.Checksum(buf[:h.N], castagnoli) != binary.BigEndian.Uint32(buf[h.N:]) {
+		bad = true
+	}
+	if bad {
+		h.Close()
+		s.mu.Lock()
+		s.dropped[k] = true
+		s.mu.Unlock()
+		return SegHandle{}, false
+	}
+	s.verified.Store(k, struct{}{})
+	return h, true
+}
+
+// Close seals the active segment. A segment that a handle still holds closes with its last handle.
+func (s *segStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.sealLocked()
+	if a := s.active; a != nil {
+		s.sealed = append(s.sealed, a)
+		s.active = nil
+	}
+	for _, g := range s.sealed {
+		g.closing.Store(true)
+		if g.refs.Load() == 0 {
+			g.release()
+		}
+	}
+	s.sealed = nil
+	return err
+}

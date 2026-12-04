@@ -840,6 +840,17 @@ The FUSE mount is the read-only lower layer. Every mutating operation answers `E
 
 The control socket lies in a directory that no other workspace can reach. The daemon refuses a directory that is open to others, creates the socket with mode 0660 and gives it to the uid and gid of the mount.
 
+### Node cache segments
+
+A node cache can keep the blobs of at most 256 KiB in segment files, and not one file each. `Cache.UseSegments` turns this on, and no daemon command uses it yet: the read paths of the daemon still ask for a file path. A larger blob stays in its own file.
+
+- A segment is an append-only file in the directory `seg` of the cache. It starts with a fixed header and holds records: the SHA of the blob (20 bytes), its length (4 bytes), its bytes and the CRC-32C of its bytes (4 bytes). A writer makes the file as a locked temporary file, writes the header, and renames it, so a reader never sees a segment without its header. A segment has one writer, the process that holds an exclusive `flock` on it. A fetched batch is checked against its hashes and then appended with one write for each segment that it fills. A record is visible to readers only after that write has returned. A segment is at most 64 MiB, and one batch more.
+- A writer seals its segment when a write has filled it, when `Seal` is called, and when the cache closes. To seal, it writes a sidecar index (the records sorted by SHA, with a checksum) to a temporary file and renames it. A sealed segment never changes. A process reads the sealed segments of the other processes of the node through the memory map of their sidecars. It lists the directory when it starts, and when a blob is missing, at most once in each second. It does not read the segment of a live writer, so a blob of that segment costs another process one fetch until the writer seals.
+- Crash recovery. A process that finds a segment without a valid sidecar, and can take its lock, reads it from the start, keeps the records up to the first one that is short or whose bytes do not hash to its name, cuts the file there and writes the sidecar. A sidecar that does not match its checksum, is not sorted, or does not describe its segment is ignored in the same way. The cache is not synced, so a power loss costs a fetch and never a wrong byte.
+- The first open of a record in a process reads its bytes and checks the CRC-32C. A record that fails is dropped from the index, and the blob is fetched again.
+- `Cache.Open` returns the open blob: a file, an offset and a length, and its caller calls `Close` on it. A blob in a segment shares the segment file with the others, and a segment that the cache closes stays open until its last open blob is closed. `Cache.Blob` still returns a path, and `Cache.File` an open file. For a blob in a segment they first write the blob to its own file.
+- The tier-2 figure counts the bytes that the cache writes to disk: the files of blobs, the records of segments with their headers, and the sidecars. A start adds the size of every file in the cache.
+
 ### Node plugin
 
 The plugin implements the identity and node services of the CSI spec on a unix socket.
