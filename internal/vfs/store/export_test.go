@@ -39,3 +39,5 @@ func SealCache(c *Cache) error { return c.segs.Seal() }
 func EvictOldestSegment(c *Cache) bool { return c.segs.evictOldest() }
 
 func (s *SegStore) EvictOldest() bool { return s.evictOldest() }
+
+func (c *TreeCache) Add(t *Tree) { c.put(t) }

@@ -439,6 +439,7 @@ func (p *NodePlugin) mountVolume(ctx context.Context, req *csi.NodePublishVolume
 	}}
 	cacheDir := filepath.Join(p.StateDir, "cache")
 	cache := store.NewCache(st, cacheDir)
+	cache.Trees = store.SharedTrees
 	if err := cache.UseSegments(); err != nil {
 		return nil, status.Errorf(codes.Internal, "node cache: %v", err)
 	}

@@ -22,4 +22,4 @@ jobs:
       - name: Unnamed files
         run: go test -run '^$' -bench Tmpfile -benchtime 1x -v ./internal/vfs/store
       - name: Cold read of the node cache
-        run: go test -run '^$' -bench 'ColdRead|CacheWrite' -benchtime 1x -count 3 ./internal/vfs/store
+        run: go test -run '^$' -bench 'ColdRead|CacheWrite|WarmRead' -benchtime 1x -count 3 ./internal/vfs/store

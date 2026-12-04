@@ -44,9 +44,10 @@ type Cache struct {
 	bg       chan struct{}
 	stop     chan struct{}
 
+	// Trees holds the decoded trees. A cache has its own, and the caches of one daemon share SharedTrees.
+	Trees *TreeCache
+
 	mu       sync.Mutex
-	trees    map[gitpack.SHA]*Tree
-	treeWait map[gitpack.SHA]chan struct{}
 	have     map[gitpack.SHA]struct{}
 	inflight map[gitpack.SHA]chan struct{}
 
@@ -58,8 +59,7 @@ type Cache struct {
 func NewCache(st Store, dir string) *Cache {
 	return &Cache{
 		Store: st, Dir: dir, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8, Pipeline: 5,
-		trees:    map[gitpack.SHA]*Tree{},
-		treeWait: map[gitpack.SHA]chan struct{}{},
+		Trees:    NewTreeCache(DefaultTreeEntries),
 		have:     map[gitpack.SHA]struct{}{},
 		inflight: map[gitpack.SHA]chan struct{}{},
 	}
@@ -73,50 +73,40 @@ func (c *Cache) BlobPath(s gitpack.SHA) string {
 
 func (c *Cache) Tree(ctx context.Context, sha gitpack.SHA) (*Tree, error) {
 	for {
-		c.mu.Lock()
-		if t, ok := c.trees[sha]; ok {
-			c.mu.Unlock()
+		t, wait := c.Trees.claim(sha)
+		if t != nil {
 			c.TreeHits.Add(1)
 			return t, nil
 		}
-		if ch, ok := c.treeWait[sha]; ok {
-			c.mu.Unlock()
-			<-ch
-			continue
-		}
-		ch := make(chan struct{})
-		c.treeWait[sha] = ch
-		c.mu.Unlock()
-
-		c.TreeMisses.Add(1)
-		ts, err := c.Store.TreeBulk(ctx, sha, c.BulkEntries)
-		c.mu.Lock()
-		if err == nil {
-			for _, t := range ts {
-				c.trees[t.SHA] = t
+		if wait != nil {
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
 		}
-		delete(c.treeWait, sha)
-		close(ch)
-		c.mu.Unlock()
+		c.TreeMisses.Add(1)
+		ts, err := c.Store.TreeBulk(ctx, sha, c.BulkEntries)
+		c.Trees.finish(sha, ts, err == nil)
 		if err != nil {
 			return nil, err
+		}
+		for _, t := range ts {
+			if t.SHA == sha {
+				return t, nil
+			}
 		}
 	}
 }
 
 // AddTree puts a decoded tree in the memory tier.
-func (c *Cache) AddTree(t *Tree) {
-	c.mu.Lock()
-	c.trees[t.SHA] = t
-	c.mu.Unlock()
-}
+func (c *Cache) AddTree(t *Tree) { c.Trees.put(t) }
 
 // CachedTree returns a tree only when it is already in memory.
 func (c *Cache) CachedTree(sha gitpack.SHA) *Tree {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.trees[sha]
+	t, _ := c.Trees.get(sha)
+	return t
 }
 
 // HasBlob reports whether the blob is in the node cache.

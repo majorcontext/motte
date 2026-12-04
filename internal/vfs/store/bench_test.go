@@ -3,6 +3,7 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -198,5 +199,60 @@ func BenchmarkCacheWrite(b *testing.B) {
 				_ = os.RemoveAll(dir)
 			}
 		})
+	}
+}
+
+type deadStore struct{ store.Store }
+
+func (deadStore) Commit(context.Context, gitpack.SHA) (gitpack.SHA, time.Time, error) {
+	return gitpack.SHA{}, time.Time{}, errors.New("the store is not reachable")
+}
+
+func (deadStore) TreeBulk(context.Context, gitpack.SHA, int) ([]*store.Tree, error) {
+	return nil, errors.New("the store is not reachable")
+}
+
+func (deadStore) Blobs(context.Context, []gitpack.SHA) ([][]byte, error) {
+	return nil, errors.New("the store is not reachable")
+}
+
+func (deadStore) StreamBlobs(context.Context, []gitpack.SHA, func(gitpack.SHA, []byte) error) error {
+	return errors.New("the store is not reachable")
+}
+
+func BenchmarkWarmRead(b *testing.B) {
+	tree := newBenchTree()
+	dir := b.TempDir()
+	trees := store.NewTreeCache(store.DefaultTreeEntries)
+	open := func(st store.Store) *store.Cache {
+		c := store.NewCache(st, dir)
+		c.Trees = trees
+		if err := c.UseSegments(); err != nil {
+			b.Fatal(err)
+		}
+		return c
+	}
+	for i := range benchDirs {
+		dir := tree.files[i*benchFiles : (i+1)*benchFiles]
+		trees.Add(store.NewTree(gitpack.Hash(gitpack.Tree, store.EncodeTree(dir)), dir))
+	}
+	var root []store.Entry
+	for i := range benchDirs {
+		dir := tree.files[i*benchFiles : (i+1)*benchFiles]
+		root = append(root, store.Entry{Name: fmt.Sprintf("d%03d", i), Mode: 0o40000, SHA: gitpack.Hash(gitpack.Tree, store.EncodeTree(dir))})
+	}
+	warm := open(benchBlobs{blobs: tree.blobs})
+	readAll(b, warm, tree.files)
+	_ = warm.Close()
+	b.ResetTimer()
+	for range b.N {
+		c := open(deadStore{})
+		for _, d := range root {
+			if _, err := c.Tree(b.Context(), d.SHA); err != nil {
+				b.Fatal(err)
+			}
+		}
+		readAll(b, c, tree.files)
+		_ = c.Close()
 	}
 }

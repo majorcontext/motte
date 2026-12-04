@@ -403,3 +403,91 @@ func TestACacheStoresTheBlobsOfAStreamAsTheyArriveAndFallsBackToTheBatch(t *test
 		t.Errorf("a service without the stream got %d stream calls and %d batch calls, want 1 and at least 2", st.streams.Load(), st.batches.Load())
 	}
 }
+
+type treeStore struct {
+	store.Store
+	trees   map[gitpack.SHA][]*store.Tree
+	reads   atomic.Int64
+	commits atomic.Int64
+}
+
+func (s *treeStore) TreeBulk(_ context.Context, sha gitpack.SHA, _ int) ([]*store.Tree, error) {
+	s.reads.Add(1)
+	return s.trees[sha], nil
+}
+
+func (s *treeStore) Commit(context.Context, gitpack.SHA) (gitpack.SHA, time.Time, error) {
+	s.commits.Add(1)
+	return gitpack.SHA{9}, time.Unix(5, 0), nil
+}
+
+func treeOf(name string, n int) *store.Tree {
+	es := make([]store.Entry, n)
+	for i := range es {
+		es[i] = store.Entry{Name: fmt.Sprintf("%s%d", name, i), Mode: 0o100644, SHA: gitpack.Hash(gitpack.Blob, []byte(name+fmt.Sprint(i)))}
+	}
+	return store.NewTree(gitpack.Hash(gitpack.Tree, store.EncodeTree(es)), es)
+}
+
+// TestCachesThatShareTreesReadATreeAndACommitOnce: the workspaces of a node open the same commits again and again, and a
+// second one must make no call of the store for a tree or a commit that the first one read.
+func TestCachesThatShareTreesReadATreeAndACommitOnce(t *testing.T) {
+	t.Parallel()
+	root := treeOf("r", 5)
+	st := &treeStore{trees: map[gitpack.SHA][]*store.Tree{root.SHA: {root}}}
+	shared := store.NewTreeCache(1000)
+	for range 2 {
+		c := store.NewCache(st, t.TempDir())
+		c.Trees = shared
+		if got, err := c.Tree(t.Context(), root.SHA); err != nil || got != root {
+			t.Fatalf("Tree = %v, %v", got, err)
+		}
+		if tree, when, err := shared.Commit(t.Context(), st, gitpack.SHA{1}); err != nil || tree != (gitpack.SHA{9}) || when.Unix() != 5 {
+			t.Fatalf("Commit = %v %v %v", tree, when, err)
+		}
+	}
+	if st.reads.Load() != 1 || st.commits.Load() != 1 {
+		t.Errorf("two caches made %d tree reads and %d commit reads, want 1 and 1", st.reads.Load(), st.commits.Load())
+	}
+}
+
+// TestATreeCacheHoldsAtMostItsEntriesAndKeepsWhatIsInUse: the cache of a daemon that opens many commits must not grow
+// without bound, and a tree that a mounted workspace walks must not be dropped.
+func TestATreeCacheHoldsAtMostItsEntriesAndKeepsWhatIsInUse(t *testing.T) {
+	t.Parallel()
+	cache := store.NewTreeCache(100)
+	c := store.NewCache(&treeStore{}, t.TempDir())
+	c.Trees = cache
+	hot := treeOf("hot", 10)
+	c.AddTree(hot)
+	var last *store.Tree
+	for i := range 40 {
+		last = treeOf(fmt.Sprint("t", i, "-"), 20)
+		c.AddTree(last)
+		if c.CachedTree(hot.SHA) == nil {
+			t.Fatalf("the tree in use was dropped after %d others", i)
+		}
+	}
+	held := 0
+	for i := range 40 {
+		if c.CachedTree(treeOf(fmt.Sprint("t", i, "-"), 20).SHA) != nil {
+			held++
+		}
+	}
+	if held > 100/21+2 || c.CachedTree(last.SHA) == nil {
+		t.Errorf("a tree cache of 100 entries holds %d of 40 trees of 20 entries, and the newest %v", held, c.CachedTree(last.SHA) != nil)
+	}
+}
+
+// TestATreeReadReturnsTheTreeThatItReadWhateverTheCacheKeeps: a tree cache that is smaller than the response of one bulk
+// read must not make the read start again.
+func TestATreeReadReturnsTheTreeThatItReadWhateverTheCacheKeeps(t *testing.T) {
+	t.Parallel()
+	root, a, b := treeOf("r", 2), treeOf("a", 2), treeOf("b", 2)
+	st := &treeStore{trees: map[gitpack.SHA][]*store.Tree{root.SHA: {root, a, b}}}
+	c := store.NewCache(st, t.TempDir())
+	c.Trees = store.NewTreeCache(4)
+	if got, err := c.Tree(t.Context(), root.SHA); err != nil || got != root || st.reads.Load() != 1 {
+		t.Errorf("Tree = %v, %v after %d reads, want the root after 1", got, err, st.reads.Load())
+	}
+}

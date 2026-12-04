@@ -67,6 +67,7 @@ func open(ctx context.Context, cfg Config) (_ *VFS, rerr error) {
 	if v.c == nil {
 		v.c = store.NewCache(cfg.Store, cfg.CacheDir)
 		if cfg.CacheDir != "" {
+			v.c.Trees = store.SharedTrees
 			if err := v.c.UseSegments(); err != nil {
 				return nil, err
 			}
@@ -82,7 +83,7 @@ func open(ctx context.Context, cfg Config) (_ *VFS, rerr error) {
 	tree, when := cfg.Tree, cfg.TreeTime
 	if tree == (gitpack.SHA{}) {
 		var err error
-		if tree, when, err = cfg.Store.Commit(ctx, cfg.Base); err != nil {
+		if tree, when, err = v.c.Trees.Commit(ctx, cfg.Store, cfg.Base); err != nil {
 			return nil, err
 		}
 	}
