@@ -91,14 +91,10 @@ func Open(ctx context.Context, o Options) (*FS, error) {
 	return f, nil
 }
 
-// Detach flushes the store and then releases its lock. A failed flush releases nothing, so the call can repeat.
-// Every handle is gone after a successful call.
-func (f *FS) Detach(context.Context) error {
-	if err := f.st.Flush(); err != nil {
-		return err
-	}
-	return f.st.Close()
-}
+// Detach refuses new operations, flushes, and only when the flush succeeds releases the store. A failed flush
+// releases nothing and the store keeps refusing, so the call can repeat and fails the same way. Every handle is gone
+// after a successful call.
+func (f *FS) Detach(context.Context) error { return f.st.Close() }
 
 // Sync makes every operation that returned before the call durable.
 func (f *FS) Sync(ctx context.Context) error { return errno(f.st.Flush()) }

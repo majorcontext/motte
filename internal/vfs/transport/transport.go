@@ -56,6 +56,9 @@ type Host interface {
 	// Prepare runs after stale state is released and before the transport prepares the files of StateDir. The host
 	// records its own files in StateDir.
 	Prepare() error
+	// Open initialises the node cache. It runs after the transport prepared the files of StateDir and before it opens
+	// the base.
+	Open() error
 	// Listen binds the control socket. It runs before the view is mounted.
 	Listen() error
 	// Serve answers the control protocol for w on the bound socket. It runs after the base is mounted.

@@ -5,6 +5,7 @@ package csi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -47,6 +48,13 @@ type host struct {
 }
 
 func (h *host) Prepare() error { return h.p.recordCtlDir(h.volDir, h.ctlDir) }
+
+func (h *host) Open() error {
+	if err := h.cache.UseSegments(); err != nil {
+		return fmt.Errorf("node cache: %w", err)
+	}
+	return nil
+}
 
 func (h *host) Listen() error {
 	l, err := ctl.Listen(filepath.Join(h.ctlDir, volattr.CtlSocket), int(h.p.UID), int(h.p.GID))
@@ -150,9 +158,6 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 	}}
 	cache := store.NewCache(st, filepath.Join(p.StateDir, "cache"))
 	cache.Trees = store.SharedTrees
-	if err := cache.UseSegments(); err != nil {
-		return nil, status.Errorf(codes.Internal, "node cache: %v", err)
-	}
 	srv := &ctl.Server{Store: st, Cache: cache, Epoch: epoch, UnsyncedFile: filepath.Join(ws.StateDir, ctl.UnsyncedFile)}
 	h := &host{p: p, srv: srv, cache: cache, volDir: ws.StateDir, ctlDir: ctlDir, tel: tel}
 	ws.Cache, ws.Base, ws.LayerEnv, ws.Host = cache, base, pub.LayerEnv, h

@@ -166,6 +166,7 @@ func (f *fakeMnt) volDir() string { return filepath.Join(f.state, "vol", "v1") }
 type fakeHost struct{ f *fakeMnt }
 
 func (h *fakeHost) Prepare() error              { return h.f.rec("host.prepare") }
+func (h *fakeHost) Open() error                 { return h.f.rec("host.open") }
 func (h *fakeHost) Listen() error               { return h.f.rec("host.listen") }
 func (h *fakeHost) Serve(ctl.Workspace)         { _ = h.f.rec("host.serve") }
 func (h *fakeHost) SetLayers(p ctl.LayerPacker) { h.f.packs = p }
@@ -553,7 +554,7 @@ func TestHostStepsKeepTheOrderOfAPublishAndAnUnpublish(t *testing.T) {
 	t.Parallel()
 	p, f := newTransport(t)
 	must(t, publish(p, f, testCommit))
-	want := []string{"mounts", "probe", "host.prepare", "openLower", "host.listen", "lower.mount", "host.serve"}
+	want := []string{"mounts", "probe", "host.prepare", "host.open", "openLower", "host.listen", "lower.mount", "host.serve"}
 	if got := f.calls[:len(want)]; !reflect.DeepEqual(got, want) {
 		t.Fatalf("publish:\n got %q\nwant %q", got, want)
 	}
@@ -620,4 +621,29 @@ func TestARefusedGrantIsDenied(t *testing.T) {
 	p, f := newTransport(t)
 	f.fail["openLower"] = store.ErrGrantRefused
 	wantKind(t, publish(p, f, testCommit), transport.ErrDenied)
+}
+
+func TestAFailedCacheOpenReleasesTheStaleMountsAndKeepsRetainedEdits(t *testing.T) {
+	t.Parallel()
+	for _, edits := range []bool{false, true} {
+		p, f := newTransport(t)
+		upper := filepath.Join(f.volDir(), "upper")
+		f.ents = []mountEntry{{Mountpoint: f.tgt, FSType: "overlay", Opts: map[string]string{"upperdir": upper}}}
+		if edits {
+			must(t, os.MkdirAll(upper, 0o755))
+			must(t, os.WriteFile(filepath.Join(upper, "edit"), []byte("x"), 0o644))
+		}
+		f.fail["host.open"] = errors.New("damaged cache")
+		var kind error
+		if edits {
+			kind = transport.ErrUnavailable
+		}
+		wantKind(t, publish(p, f, testCommit), kind)
+		if !slices.Contains(f.calls, "unmount T 0") || slices.Contains(f.calls, "openLower") {
+			t.Fatalf("edits=%v: the stale overlay was not released before the failure: %q", edits, f.calls)
+		}
+		if exists(f.volDir()) != edits {
+			t.Fatalf("edits=%v: volume kept = %v", edits, exists(f.volDir()))
+		}
+	}
 }

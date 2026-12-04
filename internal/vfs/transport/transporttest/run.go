@@ -152,8 +152,9 @@ func Run(t *testing.T, newTransport func(t *testing.T) transport.Transport) {
 	}
 }
 
-// Faulter is implemented by the transport that a test passes to Run when it can make the next Detach of an
-// attachment fail. The returned heal undoes the fault; it is nil when the fault cannot be undone.
+// Faulter is implemented by the transport that a test passes to Run when it can make Detach fail. The suite calls
+// FailDetach, then Barrier, then writes once more, then Detach: the fault must hit the final flush of that Detach,
+// after the late write. The returned heal undoes the fault; it is nil when the fault cannot be undone.
 type Faulter interface {
 	FailDetach(t *testing.T, a transport.Attachment) (heal func())
 }
@@ -172,13 +173,15 @@ func runFailedDetach(t *testing.T, newTransport func(t *testing.T) transport.Tra
 	e := env{v: viewOf(t, att), att: att}
 	must(t, e.v.create("n", "kept"))
 	heal := f.FailDetach(t, att)
+	must(t, att.Barrier(ctx))
+	must(t, e.v.create("late", "after the barrier"))
 	if err := att.Detach(ctx); err == nil {
 		t.Fatal("a Detach that hit the fault answered nil")
 	}
 	e.read(t, "n", "kept")
 	e.read(t, "a", "A")
-	if got := render(t, att); got != "n:file" {
-		t.Fatalf("after the failed Detach the dirty set is %q, want n:file", got)
+	if got := render(t, att); !strings.Contains(got, "n:file") || !strings.Contains(got, "late:file") {
+		t.Fatalf("after the failed Detach the dirty set is %q, want n and late", got)
 	}
 	if heal == nil {
 		if err := att.Detach(ctx); err == nil {

@@ -76,6 +76,11 @@ func (t *Transport) Attach(ctx context.Context, w transport.Workspace) (_ transp
 	if err = prepareVolume(ctx, w, o); err != nil {
 		return early(err)
 	}
+	if w.Host != nil {
+		if err = w.Host.Open(); err != nil {
+			return early(err)
+		}
+	}
 	return t.mountVolume(ctx, w, o)
 }
 

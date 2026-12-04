@@ -207,7 +207,9 @@ func (s *Store) Seq() uint64 {
 
 func (s *Store) Token() string { return fmt.Sprintf("%s:%d", s.o.Boot, s.Seq()) }
 
-// Close flushes, releases the lock and closes the files. It leaves the data on disk.
+// Close refuses new mutations, flushes, and only when the flush succeeds closes the files and releases the lock. A
+// failed flush releases nothing and the store keeps refusing mutations; the failure is kept, so a later Close fails
+// the same way. It leaves the data on disk.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	s.closed = true
@@ -218,9 +220,11 @@ func (s *Store) Close() error {
 	s.bg.Wait()
 	s.ckpt <- struct{}{}
 	defer func() { <-s.ckpt }()
-	err := s.Flush()
+	if err := s.Flush(); err != nil {
+		return err
+	}
 	s.closeFiles()
-	return errors.Join(err, s.bgErr, s.lock.Close())
+	return s.lock.Close()
 }
 
 func (s *Store) closeFiles() {

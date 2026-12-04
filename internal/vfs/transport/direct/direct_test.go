@@ -2,7 +2,7 @@ package direct_test
 
 import (
 	"errors"
-	"sync/atomic"
+	"sync"
 	"testing"
 
 	"github.com/majorcontext/motte/internal/vfs/merged"
@@ -12,14 +12,33 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/upperstore"
 )
 
+// faultDisk fails every flush from the failAt-th segment fsync on. A failAt of 0 never fails. after runs once, in
+// the same goroutine, when a segment fsync succeeds.
 type faultDisk struct {
 	upperstore.OSDisk
-	armed atomic.Bool
+	mu     sync.Mutex
+	syncs  int
+	failAt int
+	after  func()
 }
 
 func (d *faultDisk) Point(name string) error {
-	if d.armed.Load() && name == upperstore.PointBeforeSegmentFsync {
+	d.mu.Lock()
+	var run func()
+	failed := false
+	switch name {
+	case upperstore.PointBeforeSegmentFsync:
+		d.syncs++
+		failed = d.failAt > 0 && d.syncs >= d.failAt
+	case upperstore.PointAfterSegmentFsync:
+		run, d.after = d.after, nil
+	}
+	d.mu.Unlock()
+	if failed {
 		return errors.New("injected fsync failure")
+	}
+	if run != nil {
+		run()
 	}
 	return nil
 }
@@ -29,8 +48,11 @@ type faulty struct {
 	disk *faultDisk
 }
 
+// FailDetach lets the flush of the Barrier succeed and fails the one after it, which is the final flush of Detach.
 func (f faulty) FailDetach(*testing.T, transport.Attachment) func() {
-	f.disk.armed.Store(true)
+	f.disk.mu.Lock()
+	f.disk.failAt = f.disk.syncs + 2
+	f.disk.mu.Unlock()
 	return nil
 }
 
@@ -70,5 +92,40 @@ func TestBarrierMakesAWriteSurvivePowerLoss(t *testing.T) {
 	es, _, err := attach("b2").Dirty(t.Context())
 	if err != nil || len(es) != 1 || es[0].Path != "n" {
 		t.Fatalf("after the power loss the dirty set is %+v, %v, want n", es, err)
+	}
+}
+
+// A mutation that lands between the flush and the release of a Detach, and a flush that then fails, must leave the
+// lock held: a second attachment of the same state would otherwise open a store with an unflushed record.
+func TestDetachRacedByAMutationKeepsTheLockWhenTheFlushFails(t *testing.T) {
+	t.Parallel()
+	d := &faultDisk{}
+	w := transporttest.NewWorkspace(t, nil)
+	w.StateDir = t.TempDir()
+	tr := direct.Transport{Merged: merged.Options{Disk: d}}
+	att, err := tr.Attach(t.Context(), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := att.(*direct.Attachment)
+	if _, err := a.FS().Create(t.Context(), merged.RootHandle, "n", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	d.after = func() {
+		_, _ = a.FS().Create(t.Context(), merged.RootHandle, "late", 0o644)
+		d.mu.Lock()
+		d.failAt = d.syncs + 1
+		d.mu.Unlock()
+	}
+	d.mu.Unlock()
+	if err := a.Detach(t.Context()); err == nil {
+		return
+	}
+	if err := a.Detach(t.Context()); err == nil {
+		t.Fatal("a repeated Detach answered nil after the flush failed")
+	}
+	if _, err := tr.Attach(t.Context(), w); err == nil {
+		t.Fatal("a second attachment opened the state while the first still holds unflushed records")
 	}
 }

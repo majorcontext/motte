@@ -34,6 +34,16 @@ var (
 // Attach opens the base tree and the upper store of w.
 func (t Transport) Attach(ctx context.Context, w transport.Workspace) (transport.Attachment, error) {
 	o := t.Merged
+	if w.Host != nil {
+		if err := w.Host.Prepare(); err != nil {
+			closeHost(w)
+			return nil, err
+		}
+		if err := w.Host.Open(); err != nil {
+			closeHost(w)
+			return nil, err
+		}
+	}
 	var base *lower.VFS
 	if o.Base == nil {
 		tree, when, err := w.Cache.Store.Commit(ctx, w.Base)
@@ -75,9 +85,6 @@ func (t Transport) Attach(ctx context.Context, w transport.Workspace) (transport
 	a := &Attachment{fs: f, base: base, host: w.Host}
 	if w.Host == nil {
 		return a, nil
-	}
-	if err := w.Host.Prepare(); err != nil {
-		return nil, a.abort(ctx, err)
 	}
 	if err := w.Host.Listen(); err != nil {
 		return nil, a.abort(ctx, fmt.Errorf("control socket: %w", err))
@@ -139,22 +146,21 @@ func (a *Attachment) Path() string { return "" }
 
 func (a *Attachment) Barrier(ctx context.Context) error { return a.fs.Sync(ctx) }
 
-// Detach flushes the upper store first. When the flush fails nothing is released, the attachment stays served and
-// the call can repeat. Only after the flush it stops the control socket, releases the store and closes the base and
-// the node cache.
+// Detach flushes the upper store and releases it in one step of the store. When that fails nothing is closed, the
+// attachment stays served and the next call returns the failure again. Only after it succeeds does Detach stop the
+// control socket and close the base and the node cache.
 func (a *Attachment) Detach(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.done {
 		return nil
 	}
-	if err := a.fs.Sync(ctx); err != nil {
+	if err := a.fs.Detach(ctx); err != nil {
 		return err
 	}
 	if a.host != nil {
 		a.host.Stop()
 	}
-	err := a.fs.Detach(ctx)
 	if a.base != nil {
 		a.base.Close()
 	}
@@ -162,7 +168,7 @@ func (a *Attachment) Detach(ctx context.Context) error {
 		a.host.Close()
 	}
 	a.done = true
-	return err
+	return nil
 }
 
 func (a *Attachment) BaseTree() string { return a.fs.BaseTree() }

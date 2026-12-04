@@ -76,6 +76,10 @@ func (f *fakeTransport) Attach(_ context.Context, w transport.Workspace) (transp
 		if err := w.Host.Prepare(); err != nil {
 			return nil, err
 		}
+		if err := w.Host.Open(); err != nil {
+			w.Host.Close()
+			return nil, err
+		}
 		if err := w.Host.Listen(); err != nil {
 			w.Host.Close()
 			return nil, err
@@ -343,5 +347,15 @@ func TestRebindMovesTheEpochOfTheGrantsOfOneMount(t *testing.T) {
 	p.vols["v1"].lay.epoch.Raise(3)
 	if g := grant(); g != "3" {
 		t.Fatalf("grant epoch = %s after a rebind to 3", g)
+	}
+}
+
+func TestADamagedNodeCacheFailsInsideAttachNotBefore(t *testing.T) {
+	t.Parallel()
+	p, f, tgt := newPlugin(t)
+	must(t, os.WriteFile(filepath.Join(p.StateDir, "cache"), []byte("not a directory"), 0o600))
+	wantCode(t, publishVol(p, "v1", "b", tgt, "ws"), codes.Internal)
+	if len(f.attach) != 1 {
+		t.Fatalf("attach calls = %d: the cache was opened before the transport released stale mounts", len(f.attach))
 	}
 }
