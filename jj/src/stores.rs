@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
@@ -779,12 +779,23 @@ pub fn merge_remote(
 /// The ops of this op log that an earlier flush uploaded, one ID per line under the repo dir.
 pub const FLUSHED_FILE: &str = "motte_flushed";
 
+static FLUSHED: Mutex<Option<(PathBuf, HashSet<String>)>> = Mutex::new(None);
+
+fn with_flushed<T>(repo_path: &Path, f: impl FnOnce(&mut HashSet<String>) -> T) -> T {
+    let mut cache = FLUSHED.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_ref().is_none_or(|(path, _)| path != repo_path) {
+        let set = std::fs::read_to_string(repo_path.join(FLUSHED_FILE))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        *cache = Some((repo_path.to_owned(), set));
+    }
+    f(&mut cache.as_mut().expect("loaded above").1)
+}
+
 pub fn flushed_set(repo_path: &Path) -> HashSet<String> {
-    std::fs::read_to_string(repo_path.join(FLUSHED_FILE))
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect()
+    with_flushed(repo_path, |set| set.clone())
 }
 
 const PUT_PARALLEL: usize = 8;
@@ -832,7 +843,11 @@ pub fn put_ops(
         .append(true)
         .open(repo_path.join(FLUSHED_FILE))
         .and_then(|mut f| std::io::Write::write_all(&mut f, sent.as_bytes()))
-        .map_err(|e| StoreError::Local(format!("cannot list the uploaded operations: {e}")))
+        .map_err(|e| StoreError::Local(format!("cannot list the uploaded operations: {e}")))?;
+    with_flushed(repo_path, |set| {
+        set.extend(pending.iter().map(|(op, _)| op.clone()));
+    });
+    Ok(())
 }
 
 /// Stores the shallow roots in use at op log head `head` as a "views" object named after the head
@@ -1028,5 +1043,15 @@ mod restore_list_tests {
         let mut body = list.encode();
         body.push_str("future 1 2\nop zz cd\n");
         assert_eq!(RestoreList::decode(body.as_bytes()), list);
+    }
+
+    #[test]
+    fn the_flushed_file_is_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FLUSHED_FILE);
+        std::fs::write(&file, "a").unwrap();
+        flushed_set(dir.path());
+        std::fs::write(&file, "b").unwrap();
+        assert!(flushed_set(dir.path()).contains("a"));
     }
 }

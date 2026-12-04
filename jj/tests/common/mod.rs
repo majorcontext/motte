@@ -431,9 +431,16 @@ fn opheads(st: &mut State, rq: &Value) -> Answer {
                 return Err(("vcs_generation_conflict", "the generation moved".to_owned()));
             }
             for h in &swapped {
+                let named = |d: &Vec<u8>| {
+                    st.op_objects.keys().any(|(k, id)| {
+                        k == "views"
+                            && hex::decode(id).is_ok_and(|v| d.windows(v.len()).any(|w| w == v))
+                    })
+                };
                 if !st
                     .op_objects
-                    .contains_key(&("operations".to_owned(), h.clone()))
+                    .get(&("operations".to_owned(), h.clone()))
+                    .is_some_and(named)
                 {
                     st.swapped_unstored.push(h.clone());
                 }

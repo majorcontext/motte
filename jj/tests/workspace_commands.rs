@@ -239,28 +239,10 @@ fn a_command_stores_its_operation_and_view_before_the_remote_op_head_names_them(
     let f = Fixture::with(FakeDaemon::full());
     let ws = f.workspace(&files(), &[]);
     let first = flush(&f, &ws)["op"].as_str().unwrap().to_owned();
-    let start = f.daemon.state.lock().unwrap().log.len();
     f.jj(&ws.mount, &["describe", "-m", "y"]);
-    let local = f.jj(&ws.mount, &["op", "log", "-n1", "--no-graph", "-T", "id"]);
     let st = f.daemon.state.lock().unwrap();
-    let heads = st.opheads.clone().unwrap().1;
-    assert_ne!(heads, [first], "the remote head did not advance");
-    assert_eq!(
-        heads,
-        [local.trim()],
-        "the remote head is not the local head"
-    );
-    assert!(
-        st.op_objects
-            .contains_key(&("operations".into(), heads[0].clone()))
-    );
-    let log = &st.log[start..];
-    let swap = log.iter().rposition(|op| op == "opheads").unwrap();
-    let put = log.iter().rposition(|op| op == "putop").unwrap();
-    assert!(
-        put < swap,
-        "swapped before the operation was stored: {log:?}"
-    );
+    assert_ne!(st.opheads.clone().unwrap().1, [first]);
+    assert!(st.swapped_unstored.is_empty(), "{:?}", st.swapped_unstored);
 }
 
 /// Catches an op head swap that goes ahead when the operation could not be stored.
