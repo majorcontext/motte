@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,6 +36,8 @@ const (
 	maxName  = 255
 	maxPath  = 4096
 	maxXattr = 1 << 20
+	// MaxFileSize is the largest file that the store holds, the limit of the shim.
+	MaxFileSize = 256 << 20
 )
 
 // Base serves the blobs of the base tree to the store.
@@ -109,7 +112,7 @@ func Open(o Options) (*Store, error) {
 		s.limit = defaultLimit
 	}
 	s.ix = newIndex(s.baseSize)
-	if err := s.disk.MkdirAll(o.Dir); err != nil {
+	if err := s.makeAncestors(o.Dir); err != nil {
 		return nil, err
 	}
 	var err error
@@ -219,3 +222,26 @@ func (s *Store) Unpin(unode uint64) error {
 }
 
 var ErrClosed = errors.New("upperstore: store is closed")
+
+// makeAncestors creates dir and each missing ancestor, and makes the parent of every directory that it
+// creates durable.
+func (s *Store) makeAncestors(dir string) error {
+	var missing []string
+	for p := dir; ; p = filepath.Dir(p) {
+		if _, err := s.disk.ReadDir(p); err == nil || p == filepath.Dir(p) {
+			break
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		missing = append(missing, p)
+	}
+	for _, p := range slices.Backward(missing) {
+		if err := s.disk.Mkdir(p); err != nil && !isExist(err) {
+			return err
+		}
+		if err := s.disk.SyncDir(filepath.Dir(p)); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -797,3 +797,49 @@ func TestReplayChangesNothingOnAnUnreadableVersionFile(t *testing.T) {
 		t.Fatalf("after the fault is gone: %q", got)
 	}
 }
+
+func TestOpenMakesEveryNewAncestorOfTheUpperDurable(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	if err := errors.Join(d.MkdirAll("/state"), d.SyncDir("/")); err != nil {
+		t.Fatal(err)
+	}
+	opts := upperstore.Options{Disk: d, Dir: "/state/ws/upper", Base: testBase, BaseCommit: "c1", Boot: "b1", Clock: quartz.NewMock(t)}
+	s, err := upperstore.Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(run(s, step{op: "create", name: "f"}), s.Flush()); err != nil {
+		t.Fatal(err)
+	}
+	d.Crash(upperstore.DropUnflushed, 0)
+	d.Restart()
+	opts.Boot = "b2"
+	if s, err = upperstore.Open(opts); err != nil {
+		t.Fatal(err)
+	}
+	if got := storeDump(t, s); got != `f=""` {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestFilesOverTheSizeLimitAreRefusedBeforeAnyRecord(t *testing.T) {
+	t.Parallel()
+	s := openStore(t, upperstore.NewFakeDisk(), "b1", 0, nil)
+	f, err := s.Create(root, "f", upperstore.NewNode{Kind: upperstore.KindFile, Origin: "o/abcd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq, over := s.Seq(), int64(256<<20)+1
+	for name, err := range map[string]error{
+		"write":   s.Write(f, 256<<20, []byte("x")),
+		"setattr": s.SetAttr(f, upperstore.AttrUpdate{Size: &over}),
+	} {
+		if !errors.Is(err, upperstore.ErrTooBig) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if s.Seq() != seq {
+		t.Errorf("a refused call appended records: %d to %d", seq, s.Seq())
+	}
+}
