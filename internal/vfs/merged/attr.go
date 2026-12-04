@@ -151,11 +151,19 @@ func (f *FS) checkSize(n *node, size int64) error {
 // attributes come from one sequence of the store: a few passes run beside the other calls, and the last holds
 // every call that changes the view off.
 func (f *FS) ReadDir(ctx context.Context, h Handle) ([]DirEntry, error) {
+	out, _, err := f.ReadDirSeq(ctx, h)
+	return out, err
+}
+
+// ReadDirSeq is ReadDir and the sequence of the store that the entries match. The sequence is read before the
+// entries, so a change after it shows in a later sequence.
+func (f *FS) ReadDirSeq(ctx context.Context, h Handle) ([]DirEntry, uint64, error) {
 	n, err := f.dirNode(h)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var out []DirEntry
+	var seq uint64
 	named := map[string]bool{}
 	for i := 0; i <= optimisticAttempts; i++ {
 		last := i == optimisticAttempts
@@ -163,12 +171,12 @@ func (f *FS) ReadDir(ctx context.Context, h Handle) ([]DirEntry, error) {
 			f.gate.Lock()
 		}
 		var done bool
-		out, named, done, err = f.upperListing(n, last)
+		out, named, seq, done, err = f.upperListing(n, last)
 		if last {
 			f.gate.Unlock()
 		}
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if done {
 			break
@@ -177,7 +185,7 @@ func (f *FS) ReadDir(ctx context.Context, h Handle) ([]DirEntry, error) {
 	if n.merges() {
 		kids, err := f.v.BaseChildren(ctx, n.base)
 		if err != nil {
-			return nil, errno(err)
+			return nil, 0, errno(err)
 		}
 		for _, k := range kids {
 			if name := k.Path()[lastSlash(k.Path())+1:]; !named[name] {
@@ -185,22 +193,22 @@ func (f *FS) ReadDir(ctx context.Context, h Handle) ([]DirEntry, error) {
 			}
 		}
 	}
-	return out, nil
+	return out, seq, nil
 }
 
 // upperListing reads the upper entries of n and their attributes. It reports false when a node left between the
 // two reads or the store moved on, and the caller reads again. The pass that holds the view still always ends.
-func (f *FS) upperListing(n *node, last bool) ([]DirEntry, map[string]bool, bool, error) {
+func (f *FS) upperListing(n *node, last bool) ([]DirEntry, map[string]bool, uint64, bool, error) {
 	var out []DirEntry
 	named := map[string]bool{}
+	seq := f.st.Seq()
 	u := n.unode.Load()
 	if u == 0 {
-		return out, named, true, nil
+		return out, named, seq, true, nil
 	}
-	seq := f.st.Seq()
 	es, err := f.st.ReadDir(u)
 	if err != nil {
-		return nil, nil, false, errno(err)
+		return nil, nil, 0, false, errno(err)
 	}
 	f.at(PointRead)
 	for _, e := range es {
@@ -210,14 +218,34 @@ func (f *FS) upperListing(n *node, last bool) ([]DirEntry, map[string]bool, bool
 		}
 		a, err := f.st.GetAttr(e.Unode)
 		if errors.Is(err, fs.ErrNotExist) && !last {
-			return nil, nil, false, nil
+			return nil, nil, 0, false, nil
 		}
 		if err != nil {
-			return nil, nil, false, errno(err)
+			return nil, nil, 0, false, errno(err)
 		}
 		out = append(out, DirEntry{Name: e.Name, Attr: f.upperAttr(fromStore(e.Kind), a)})
 	}
-	return out, named, last || f.st.Seq() == seq, nil
+	return out, named, seq, last || f.st.Seq() == seq, nil
+}
+
+// Parent is the file ID of the directory that holds the node of h now. It is 0 for a node that a remove or a
+// replacing rename detached, and for the root.
+func (f *FS) Parent(h Handle) (uint64, error) {
+	f.mu.Lock()
+	n := f.handles[h]
+	var p *node
+	if n != nil {
+		p = n.parent
+	}
+	f.mu.Unlock()
+	switch {
+	case n == nil:
+		return 0, syscall.ESTALE
+	case p == nil:
+		return 0, nil
+	}
+	a, err := f.attr(p)
+	return a.FileID, err
 }
 
 // ReadLink returns the target of a symlink.

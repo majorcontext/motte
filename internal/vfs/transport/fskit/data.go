@@ -11,7 +11,6 @@ import (
 var dataOps = []string{fskitwire.OpOpen, fskitwire.OpClose, fskitwire.OpRead, fskitwire.OpWrite, fskitwire.OpXattrGet,
 	fskitwire.OpXattrSet, fskitwire.OpXattrList}
 
-// data runs the ops that carry a body, the xattr ops, open and close.
 func (c *conn) data(req fskitwire.Request, body []byte) (any, []byte) {
 	if !slices.Contains(dataOps, req.Op) {
 		return fail(req.ID, fskitwire.ENOTSUP, "unknown op "+req.Op), nil

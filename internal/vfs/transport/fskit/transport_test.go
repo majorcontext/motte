@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -31,6 +33,8 @@ type fakeMounter struct {
 	onMount   func(ctx context.Context, dir string) error
 	onUnmount func() error
 	ready     func() bool
+	tableErr  error
+	onRead    func(context.Context) error
 }
 
 func (f *fakeMounter) Mount(ctx context.Context, url, dir string) error {
@@ -67,9 +71,24 @@ func (f *fakeMounter) Unmount(context.Context, string) error {
 
 func (f *fakeMounter) Mounted(string) (bool, error) {
 	f.mu.Lock()
-	up := f.up
+	defer f.mu.Unlock()
+	return f.up && f.tableErr == nil, f.tableErr
+}
+
+func (f *fakeMounter) Readable(ctx context.Context, _ string) error {
+	if f.onRead != nil {
+		return f.onRead(ctx)
+	}
+	if f.ready == nil || f.ready() {
+		return nil
+	}
+	return errors.New("not readable")
+}
+
+func (f *fakeMounter) failUnmount(h func() error) {
+	f.mu.Lock()
+	f.onUnmount = h
 	f.mu.Unlock()
-	return up && (f.ready == nil || f.ready()), nil
 }
 
 func (f *fakeMounter) hook(h func(context.Context, string) error) {
@@ -136,9 +155,11 @@ func (r *rig) dial() *client {
 	return cl
 }
 
-func (r *rig) attach() transport.Attachment {
+func (r *rig) attach() transport.Attachment { return r.attachWith(r.transport()) }
+
+func (r *rig) attachWith(tr *fskit.Transport) transport.Attachment {
 	r.t.Helper()
-	att, err := r.transport().Attach(r.t.Context(), r.w)
+	att, err := tr.Attach(r.t.Context(), r.w)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -266,8 +287,8 @@ func TestDetachRetriesWhatFailed(t *testing.T) {
 			}
 			r.dial()
 		}
-		if r.m.unmounts != 1 {
-			t.Fatalf("%d unmounts, want the retry to leave the unmounted volume alone", r.m.unmounts)
+		if up, _ := r.m.Mounted(""); r.m.unmounts != 0 || !up || att.Path() != r.w.Target {
+			t.Fatalf("after failed flushes there are %d unmounts, mounted %v and path %q, want the mount kept at the target", r.m.unmounts, up, att.Path())
 		}
 	})
 }
@@ -343,7 +364,15 @@ func drive[T any](t *testing.T, clk *quartz.Mock, trap *quartz.Trap, done <-chan
 // reattachRig mounts with a fake module that connects on every mount and returns the connections.
 func reattachRig(t *testing.T) (*rig, transport.Attachment, chan *client) {
 	t.Helper()
+	return reattachRigAt(t, nil)
+}
+
+func reattachRigAt(t *testing.T, clk quartz.Clock) (*rig, transport.Attachment, chan *client) {
+	t.Helper()
 	r := newRig(t)
+	if clk != nil {
+		r.w.Clock = clk
+	}
 	conns := make(chan *client, 4)
 	r.m.onMount = func(context.Context, string) error { conns <- r.dial(); return nil }
 	return r, r.attach(), conns
@@ -450,5 +479,142 @@ func TestReleaseAndRemove(t *testing.T) {
 	}
 	if held, err := tr.Release(t.Context(), r.w); err != nil || held {
 		t.Fatalf("after Remove Release answers %v, %v, want not held", held, err)
+	}
+}
+
+// An unmount that fails with EBUSY right after the loss is transient: the dead mount takes a moment to go.
+func TestBusyUnmountAfterLossIsRetried(t *testing.T) {
+	t.Parallel()
+	clk := quartz.NewMock(t)
+	trap := clk.Trap().NewTimer()
+	defer trap.Close()
+	r, _, conns := reattachRigAt(t, clk)
+	var fails atomic.Int32
+	r.m.failUnmount(func() error {
+		if fails.Add(1) <= 2 {
+			return syscall.EBUSY
+		}
+		return nil
+	})
+	_ = recv(t, conns).c.Close()
+	drive(t, clk, trap, conns)
+	if r.m.unmounts != 3 {
+		t.Fatalf("%d unmounts, want 2 refused and 1 done before the new mount", r.m.unmounts)
+	}
+}
+
+// A replacement that connects and ends before the supervisor looks is a loss too. A supervisor that samples the
+// number of live connections never sees it.
+func TestReplacementThatDiesIsRecoveredToo(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	conns := make(chan *client, 4)
+	var n atomic.Int32
+	r.m.onMount = func(context.Context, string) error {
+		cl := r.dial()
+		if n.Add(1) == 2 {
+			_ = cl.c.Close()
+		}
+		conns <- cl
+		return nil
+	}
+	r.attach()
+	_ = recv(t, conns).c.Close()
+	recv(t, conns)
+	recv(t, conns)
+	if got := len(r.m.calls()); got != 3 {
+		t.Fatalf("%d mounts, want 3", got)
+	}
+}
+
+// The window of a recovery ends it whatever is in flight: a mount that never returns does not hold the attachment.
+func TestRecoveryEndsWithItsWindow(t *testing.T) {
+	t.Parallel()
+	clk := quartz.NewMock(t)
+	r, _, conns := reattachRigAt(t, clk)
+	entered := make(chan struct{})
+	r.m.hook(func(ctx context.Context, _ string) error {
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	_ = recv(t, conns).c.Close()
+	recv(t, entered)
+	for left := time.Minute; left > 0; {
+		step := left
+		if next, ok := clk.Peek(); ok {
+			step = min(step, next)
+		}
+		clk.Advance(step).MustWait(t.Context())
+		left -= step
+	}
+	eventually(t, func() bool { _, err := os.Stat(r.socket()); return errors.Is(err, os.ErrNotExist) })
+}
+
+// A rollback whose unmount fails must leave the server, the store and the path alone, because the mount still
+// reaches them. The next Release finishes the job.
+func TestFailedRollbackKeepsTheServerUntilReleased(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	clk := quartz.NewMock(t)
+	trap := clk.Trap().NewTimer()
+	defer trap.Close()
+	r.w.Clock = clk
+	r.m.ready = func() bool { return false }
+	r.m.failUnmount(func() error { return syscall.EBUSY })
+	if err := os.MkdirAll(r.w.StateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tr := r.transport()
+	errc := make(chan error, 1)
+	go func() { _, err := tr.Attach(t.Context(), r.w); errc <- err }()
+	if err := drive(t, clk, trap, errc); err == nil {
+		t.Fatal("Attach answered nil for a volume that is never readable")
+	}
+	r.dial()
+	r.m.failUnmount(nil)
+	if held, err := tr.Release(t.Context(), r.w); err != nil || !held {
+		t.Fatalf("Release answers %v, %v, want held", held, err)
+	}
+	if _, err := os.Stat(r.socket()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("after Release the socket stat is %v, want no socket", err)
+	}
+	r.m.ready = nil
+	if err := r.attachWith(tr).Detach(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Release reads the mount table, and an error of that read is an error of Release, not an absent mount.
+func TestReleaseReportsATableFailure(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	if err := os.MkdirAll(r.w.StateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.m.tableErr = errors.New("getfsstat: EIO")
+	if _, err := r.transport().Release(t.Context(), r.w); err == nil {
+		t.Fatal("Release answered nil when it could not read the mount table")
+	}
+}
+
+// A readiness check that never returns must not hold Attach: the context of the caller ends it, and the rollback
+// then unmounts.
+func TestReadinessCheckLeavesWithItsContext(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	entered := make(chan struct{})
+	r.m.onRead = func(ctx context.Context) error {
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	errc := make(chan error, 1)
+	go func() { _, err := r.transport().Attach(ctx, r.w); errc <- err }()
+	recv(t, entered)
+	cancel()
+	if err := recv(t, errc); !errors.Is(err, context.Canceled) || r.m.unmounts != 1 {
+		t.Fatalf("Attach answers %v after %d unmounts, want a cancelled context and 1 unmount", err, r.m.unmounts)
 	}
 }

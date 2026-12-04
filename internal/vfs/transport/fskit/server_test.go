@@ -2,8 +2,10 @@ package fskit_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -88,19 +90,20 @@ func TestConnectionEndDropsItsOwnHandles(t *testing.T) {
 	}
 }
 
-func passes(cl *client, n int) []uint64 {
+func passes(cl *client, n int) ([]uint64, uint64) {
 	cl.t.Helper()
 	var hs []uint64
+	var v float64
 	for range n {
 		h := lookup(cl, 2, "d")
-		cl.ok(fskitwire.Request{Op: fskitwire.OpReadDir, Node: h, Budget: 1}, nil)
+		v = cl.ok(fskitwire.Request{Op: fskitwire.OpReadDir, Node: h, Budget: 1}, nil).hdr["verifier"].(float64)
 		hs = append(hs, h)
 	}
-	return hs
+	return hs, uint64(v)
 }
 
-func resume(cl *client, h uint64) any {
-	return cl.call(fskitwire.Request{Op: fskitwire.OpReadDir, Node: h, Cookie: 1, Verifier: 1, Budget: 1}, nil).hdr["err"]
+func resume(cl *client, h, verifier uint64) any {
+	return cl.call(fskitwire.Request{Op: fskitwire.OpReadDir, Node: h, Cookie: 1, Verifier: verifier, Budget: 1}, nil).hdr["err"]
 }
 
 // The server keeps 64 listings and drops the oldest first. A cache that is unbounded keeps the first one.
@@ -108,11 +111,11 @@ func TestListingCacheKeepsSixtyFour(t *testing.T) {
 	t.Parallel()
 	cl := newClient(t, startDaemon(t, nil).dial())
 	cl.hello()
-	hs := passes(cl, 65)
-	if got := resume(cl, hs[0]); got != "EBADCOOKIE" {
+	hs, v := passes(cl, 65)
+	if got := resume(cl, hs[0], v); got != "EBADCOOKIE" {
 		t.Fatalf("the oldest of 65 listings answers %v, want EBADCOOKIE", got)
 	}
-	if got := resume(cl, hs[1]); got != nil {
+	if got := resume(cl, hs[1], v); got != nil {
 		t.Fatalf("the second listing answers %v, want it kept", got)
 	}
 }
@@ -122,10 +125,10 @@ func TestForgetDropsItsListing(t *testing.T) {
 	t.Parallel()
 	cl := newClient(t, startDaemon(t, nil).dial())
 	cl.hello()
-	hs := passes(cl, 64)
+	hs, v := passes(cl, 64)
 	cl.ok(fskitwire.Request{Op: fskitwire.OpForget, Node: hs[63]}, nil)
 	passes(cl, 1)
-	if got := resume(cl, hs[0]); got != nil {
+	if got := resume(cl, hs[0], v); got != nil {
 		t.Fatalf("the oldest listing answers %v after a forget made room, want it kept", got)
 	}
 }
@@ -187,4 +190,111 @@ func TestUnreadReplyDoesNotBlockAnotherConnection(t *testing.T) {
 	n := fast.ok(fskitwire.Request{Op: fskitwire.OpCreate, Dir: 2, Type: fskitwire.TypeFile, Name: name("n")}, nil).node()
 	fast.ok(fskitwire.Request{Op: fskitwire.OpReadDir, Node: 2, Budget: 100}, nil)
 	fast.ok(fskitwire.Request{Op: fskitwire.OpForget, Node: n}, nil)
+}
+
+func page(cl *client, h, cookie, verifier uint64) reply {
+	cl.t.Helper()
+	return cl.call(fskitwire.Request{Op: fskitwire.OpReadDir, Node: h, Cookie: cookie, Verifier: verifier, Budget: 25}, nil)
+}
+
+func firstName(r reply) any {
+	es, _ := r.hdr["entries"].([]any)
+	if len(es) == 0 {
+		return nil
+	}
+	n, _ := base64.StdEncoding.DecodeString(es[0].(map[string]any)["name"].(string))
+	return string(n)
+}
+
+// Listings belong to the connection that made them. The root handle is the same for every connection, so a
+// listing keyed by handle alone is replaced, and dropped, by another connection.
+func TestListingBelongsToItsConnection(t *testing.T) {
+	t.Parallel()
+	d := startDaemon(t, nil)
+	a, b := newClient(t, d.dial()), newClient(t, d.dial())
+	a.hello()
+	b.hello()
+	v := page(a, 2, 0, 0).hdr["verifier"].(float64)
+	page(b, 2, 0, 0)
+	_ = b.c.Close()
+	eventually(t, func() bool { return d.srv.Live() == 1 })
+	if r := page(a, 2, 1, uint64(v)); r.hdr["err"] != nil || firstName(r) != "b" {
+		t.Fatalf("after the other connection ended, the listing answers %v %v, want its own entry b", r.hdr["err"], firstName(r))
+	}
+}
+
+// The verifier and the entries of a pass come from one read. A pass whose verifier was taken before the read has
+// the verifier of the pass before it, replaces that listing, and shifts its cookies.
+func TestVerifierAndEntriesComeFromOneRead(t *testing.T) {
+	t.Parallel()
+	var armed atomic.Pointer[func()]
+	d := startDaemon(t, func(p merged.Point) {
+		if f := armed.Swap(nil); f != nil && p == merged.PointRead {
+			(*f)()
+		}
+	})
+	a, b := newClient(t, d.dial()), newClient(t, d.dial())
+	a.hello()
+	b.hello()
+	v := page(a, 2, 0, 0).hdr["verifier"].(float64)
+	act := func() {
+		b.ok(fskitwire.Request{Op: fskitwire.OpCreate, Dir: 2, Type: fskitwire.TypeFile, Name: name("0new")}, nil)
+	}
+	armed.Store(&act)
+	second := page(a, 2, 0, 0)
+	if second.hdr["verifier"] == v {
+		t.Fatalf("a pass that read a changed directory answers the verifier %v of the pass before", v)
+	}
+	if r := page(a, 2, 1, uint64(v)); firstName(r) != "b" {
+		t.Fatalf("the first listing continues with %v, want b", firstName(r))
+	}
+}
+
+// A forget that overtakes a readdir leaves no listing behind: the readdir answers ESTALE.
+func TestForgetOvertakingReadDirPublishesNothing(t *testing.T) {
+	t.Parallel()
+	var armed atomic.Pointer[func()]
+	d := startDaemon(t, func(p merged.Point) {
+		if f := armed.Swap(nil); f != nil && p == merged.PointRead {
+			(*f)()
+		}
+	})
+	cl := newClient(t, d.dial())
+	cl.hello()
+	h := cl.ok(fskitwire.Request{Op: fskitwire.OpCreate, Dir: 2, Type: fskitwire.TypeDir, Name: name("nd")}, nil).node()
+	act := func() { cl.ok(fskitwire.Request{Op: fskitwire.OpForget, Node: h}, nil) }
+	armed.Store(&act)
+	if got := page(cl, h, 0, 0).hdr["err"]; got != "ESTALE" {
+		t.Fatalf("a readdir overtaken by forget answers %v, want ESTALE", got)
+	}
+}
+
+// The parent of a handle is that of its node: another connection sees a rename, a rename onto the same name keeps
+// it, and a detached handle stays detached when another name goes.
+func TestParentIsThatOfTheNode(t *testing.T) {
+	t.Parallel()
+	d := startDaemon(t, nil)
+	a, b := newClient(t, d.dial()), newClient(t, d.dial())
+	a.hello()
+	b.hello()
+	parent := func(cl *client, h uint64) any {
+		return attrOf(cl.ok(fskitwire.Request{Op: fskitwire.OpGetAttr, Node: h, Want: []string{"parent"}}, nil))["parent"]
+	}
+	root := attrOf(a.ok(fskitwire.Request{Op: fskitwire.OpActivate}, nil))["ino"]
+	by := lookup(b, lookup(b, 2, "e"), "y")
+	a.ok(fskitwire.Request{Op: fskitwire.OpRename, Dir: lookup(a, 2, "e"), Name: name("y"), ToDir: 2, ToName: name("z")}, nil)
+	if got := parent(b, by); got != root {
+		t.Fatalf("another connection sees the parent %v after the rename, want the root %v", got, root)
+	}
+	hf := lookup(a, 2, "f")
+	a.ok(fskitwire.Request{Op: fskitwire.OpRename, Dir: 2, Name: name("f"), ToDir: 2, ToName: name("f")}, nil)
+	if got := parent(a, hf); got != root {
+		t.Fatalf("a rename onto the same name leaves the parent %v, want the root %v", got, root)
+	}
+	hg := lookup(a, 2, "g")
+	a.ok(fskitwire.Request{Op: fskitwire.OpRemove, Dir: 2, Name: name("g"), Type: fskitwire.TypeFile}, nil)
+	a.ok(fskitwire.Request{Op: fskitwire.OpRemove, Dir: 2, Name: name("z"), Type: fskitwire.TypeFile}, nil)
+	if got := parent(a, hg); got != float64(0) {
+		t.Fatalf("a detached handle has the parent %v after another remove, want 0", got)
+	}
 }

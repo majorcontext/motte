@@ -6,7 +6,6 @@ import (
 	"time"
 )
 
-// The ops of a request.
 const (
 	OpHello      = "hello"
 	OpActivate   = "activate"
@@ -33,7 +32,6 @@ const (
 	OpDeactivate = "deactivate"
 )
 
-// The item types of an attribute answer, a create request and a directory entry.
 const (
 	TypeFile    = "file"
 	TypeDir     = "dir"
@@ -68,7 +66,6 @@ const (
 var Codes = []Code{ENOENT, EEXIST, ENOTDIR, EISDIR, ENOTEMPTY, EINVAL, EACCES, EPERM, EROFS, EFBIG, ENOSPC,
 	ENAMETOOLONG, ENOTSUP, ENODATA, EIO, EBUSY, ESTALE, EBADCOOKIE}
 
-// Time is seconds and nanoseconds since the epoch.
 type Time [2]int64
 
 func TimeOf(ns int64) Time {
@@ -116,7 +113,6 @@ type Request struct {
 	Budget   int      `json:"budget,omitempty"`
 }
 
-// Attr is the attributes of an item. An answer holds the fields that the request named.
 type Attr struct {
 	Ino    *uint64 `json:"ino,omitempty"`
 	Type   *string `json:"type,omitempty"`
@@ -134,7 +130,6 @@ type Attr struct {
 	Parent *uint64 `json:"parent,omitempty"`
 }
 
-// Only returns the fields of a that want names.
 func (a Attr) Only(want []string) Attr {
 	var o Attr
 	for _, w := range want {
@@ -172,7 +167,6 @@ func (a Attr) Only(want []string) Attr {
 	return o
 }
 
-// DirEntry is one entry of a readdir answer. Cookie is the position of the entry in the listing.
 type DirEntry struct {
 	Name   []byte `json:"name"`
 	Type   string `json:"type"`
@@ -181,13 +175,11 @@ type DirEntry struct {
 	Attr   *Attr  `json:"attr,omitempty"`
 }
 
-// The cost of an entry in the budget of a readdir request.
 const (
 	EntryBase = 24
 	AttrCost  = 128
 )
 
-// EntryCost is the part of the budget of a readdir request that one entry uses.
 func EntryCost(name int, attrs bool) int {
 	if attrs {
 		return EntryBase + name + AttrCost
@@ -195,7 +187,6 @@ func EntryCost(name int, attrs bool) int {
 	return EntryBase + name
 }
 
-// The answers. Each starts with the id of its request. An answer with no field is Answer.
 type (
 	Answer struct {
 		ID uint64 `json:"id"`
@@ -253,7 +244,6 @@ func SocketName(workspace string) string {
 	return hex.EncodeToString(sum[:8]) + ".sock"
 }
 
-// Ops lists the ops of a request.
 var Ops = []string{OpHello, OpActivate, OpLookup, OpGetAttr, OpSetAttr, OpReadDir, OpCreate, OpSymlink, OpReadLink,
 	OpRename, OpRemove, OpRead, OpWrite, OpXattrGet, OpXattrSet, OpXattrList, OpOpen, OpClose, OpSync, OpForget,
 	OpMounted, OpUnmounted, OpDeactivate}

@@ -19,7 +19,6 @@ import (
 // limit.
 const maxInFlight = 32
 
-// Server serves one merged.FS to the connections of a listener.
 type Server struct {
 	fs     *merged.FS
 	boot   string
@@ -30,10 +29,10 @@ type Server struct {
 	ln     net.Listener
 	closed bool
 	live   int
-	hellos int
+	ended  int
 	change chan struct{}
 	wg     sync.WaitGroup
-	dirs   dirState
+	lists  listings
 }
 
 func NewServer(ctx context.Context, fs *merged.FS, boot string) (*Server, error) {
@@ -41,10 +40,9 @@ func NewServer(ctx context.Context, fs *merged.FS, boot string) (*Server, error)
 	if err != nil {
 		return nil, err
 	}
-	return &Server{fs: fs, boot: boot, rootID: root.FileID, conns: map[*conn]struct{}{}, change: make(chan struct{}, 1), dirs: newDirState()}, nil
+	return &Server{fs: fs, boot: boot, rootID: root.FileID, conns: map[*conn]struct{}{}, change: make(chan struct{}, 1), lists: newListings()}, nil
 }
 
-// Live is the number of connections that completed hello.
 func (s *Server) Live() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -54,18 +52,19 @@ func (s *Server) Live() int {
 // Changes receives a value after Live changed. Values coalesce, so a reader asks Live again.
 func (s *Server) Changes() <-chan struct{} { return s.change }
 
-// Hellos is the number of connections that ever completed hello.
-func (s *Server) Hellos() int {
+// Ended is the number of connections that completed hello and have ended. It never decreases, so a reader that
+// compares it with its last value sees every loss, however many connections came and went between its reads.
+func (s *Server) Ended() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.hellos
+	return s.ended
 }
 
 func (s *Server) liveDelta(d int) {
 	s.mu.Lock()
 	s.live += d
-	if d > 0 {
-		s.hellos++
+	if d < 0 {
+		s.ended++
 	}
 	s.mu.Unlock()
 	select {
@@ -112,7 +111,6 @@ func (s *Server) Serve(l net.Listener) error {
 	}
 }
 
-// Close stops the listener, ends every connection and returns after each has dropped its handles.
 func (s *Server) Close() {
 	s.mu.Lock()
 	s.closed = true
@@ -143,7 +141,7 @@ type conn struct {
 func newConn(s *Server, nc net.Conn) *conn {
 	ctx, end := context.WithCancel(context.Background())
 	c := &conn{s: s, nc: nc, ctx: ctx, end: end, sem: make(chan struct{}, maxInFlight), items: map[merged.Handle]item{}}
-	c.items[merged.RootHandle] = item{id: s.rootID, typ: fskitwire.TypeDir, parent: 1}
+	c.items[merged.RootHandle] = item{id: s.rootID, typ: fskitwire.TypeDir}
 	return c
 }
 
@@ -187,8 +185,6 @@ func (c *conn) run() {
 	}
 }
 
-// finish ends a connection: it waits for the requests in flight, then drops every handle that the connection
-// holds and the listings of those handles.
 func (c *conn) finish() {
 	c.end()
 	_ = c.nc.Close()
@@ -200,9 +196,9 @@ func (c *conn) finish() {
 	}
 	c.items = nil
 	c.mu.Unlock()
+	c.s.lists.drop(c, 0)
 	for _, h := range hs {
 		c.s.fs.Forget(h)
-		c.s.dirs.dropListings(h)
 	}
 	c.s.mu.Lock()
 	delete(c.s.conns, c)

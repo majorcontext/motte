@@ -58,8 +58,9 @@ func TestTransportConformance(t *testing.T) {
 	if group == "" {
 		transporttest.SkipOrFail(t, env, "MOTTE_TEST_FSKIT_GROUP names no group container directory")
 	}
+	n := new(atomic.Int32)
 	transporttest.Run(t, func(*testing.T) transport.Transport {
 		d := &faultDisk{Disk: upperstore.OSDisk{}}
-		return conformant{fskit.New(fskit.Options{GroupDir: group, Merged: merged.Options{Disk: d}}), d, new(atomic.Int32)}
+		return conformant{fskit.New(fskit.Options{GroupDir: group, Merged: merged.Options{Disk: d}}), d, n}
 	})
 }

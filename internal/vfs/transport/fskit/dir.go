@@ -9,48 +9,28 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/merged"
 )
 
-// maxListings is the number of readdir listings that the server keeps.
 const maxListings = 64
 
 // maxBudget caps the budget of a readdir request, so an answer stays far below the frame limit.
 const maxBudget = 1 << 20
 
 type listKey struct {
+	c        *conn
 	h        merged.Handle
 	verifier uint64
 }
 
 type listing struct{ entries []merged.DirEntry }
 
-// dirState holds the change counter of each directory and the kept listings, oldest first.
-type dirState struct {
+type listings struct {
 	mu    sync.Mutex
-	gen   map[uint64]uint64
 	lists map[listKey]*listing
 	order []listKey
 }
 
-func newDirState() dirState {
-	return dirState{gen: map[uint64]uint64{}, lists: map[listKey]*listing{}}
-}
+func newListings() listings { return listings{lists: map[listKey]*listing{}} }
 
-// changed counts one change of the entries of the directory with file ID id.
-func (d *dirState) changed(ids ...uint64) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for _, id := range ids {
-		d.gen[id]++
-	}
-}
-
-// verifier is never 0, which a client sends to start a pass.
-func (d *dirState) verifier(id uint64) uint64 {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.gen[id] + 1
-}
-
-func (d *dirState) keep(k listKey, l *listing) {
+func (d *listings) keep(k listKey, l *listing) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if _, ok := d.lists[k]; ok {
@@ -64,24 +44,23 @@ func (d *dirState) keep(k listKey, l *listing) {
 	}
 }
 
-func (d *dirState) listing(k listKey) *listing {
+func (d *listings) listing(k listKey) *listing {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.lists[k]
 }
 
-func (d *dirState) dropListings(h merged.Handle) {
+func (d *listings) drop(c *conn, h merged.Handle) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for k := range d.lists {
-		if k.h == h {
+		if k.c == c && (h == 0 || k.h == h) {
 			d.remove(k)
 		}
 	}
 }
 
-// remove deletes a kept listing. The caller holds mu.
-func (d *dirState) remove(k listKey) {
+func (d *listings) remove(k listKey) {
 	delete(d.lists, k)
 	for i, o := range d.order {
 		if o == k {
@@ -91,8 +70,8 @@ func (d *dirState) remove(k listKey) {
 	}
 }
 
-// readdir serves one page. A cookie of 0 builds and keeps a new listing; a later cookie continues the listing
-// that the verifier names, even when the directory changed since.
+// readdir serves one page. A cookie of 0 builds and keeps a new listing, and its verifier is the store sequence of
+// the read plus 1, so 0 never names a listing; a later cookie continues the listing that the verifier names.
 func (c *conn) readdir(req fskitwire.Request) any {
 	d, err := c.own(req.Node)
 	switch {
@@ -107,15 +86,16 @@ func (c *conn) readdir(req fskitwire.Request) any {
 	verifier := req.Verifier
 	var l *listing
 	if req.Cookie == 0 {
-		verifier = c.s.dirs.verifier(d.id)
-		es, err := c.s.fs.ReadDir(c.ctx, h)
+		es, seq, err := c.s.fs.ReadDirSeq(c.ctx, h)
 		if err != nil {
 			return failure(req.ID, err)
 		}
 		sort.Slice(es, func(i, j int) bool { return es[i].Name < es[j].Name })
-		l = &listing{entries: es}
-		c.s.dirs.keep(listKey{h, verifier}, l)
-	} else if l = c.s.dirs.listing(listKey{h, verifier}); l == nil || req.Cookie > uint64(len(l.entries)) {
+		l, verifier = &listing{entries: es}, seq+1
+		if err := c.publish(listKey{c, h, verifier}, l); err != nil {
+			return failure(req.ID, err)
+		}
+	} else if l = c.s.lists.listing(listKey{c, h, verifier}); l == nil || req.Cookie > uint64(len(l.entries)) {
 		return fail(req.ID, fskitwire.EBADCOOKIE, "no listing holds the cookie")
 	}
 	ans := fskitwire.ReadDirAnswer{ID: req.ID, Verifier: verifier, Entries: []fskitwire.DirEntry{}}

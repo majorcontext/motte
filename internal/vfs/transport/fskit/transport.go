@@ -24,20 +24,20 @@ const (
 	mountPoll     = 50 * time.Millisecond
 )
 
-// Options configure a Transport.
 type Options struct {
 	// GroupDir is the app group container directory of the module. The socket of a workspace lies in it.
 	GroupDir string
-	// Merged holds the options of merged.Open that the workspace does not decide, as in package direct.
-	Merged merged.Options
-	// Mounter is the system mount when nil.
-	Mounter Mounter
-	// SyncFS is sync(2) when nil.
-	SyncFS func() error
+	Merged   merged.Options
+	Mounter  Mounter
+	SyncFS   func() error
 }
 
-// Transport serves each workspace as a merged.FS on a unix socket and mounts it with the FSKit module.
-type Transport struct{ o Options }
+type Transport struct {
+	o Options
+
+	mu   sync.Mutex
+	held map[string]*Attachment
+}
 
 func New(o Options) *Transport {
 	if o.Mounter == nil {
@@ -46,7 +46,7 @@ func New(o Options) *Transport {
 	if o.SyncFS == nil {
 		o.SyncFS = syncFS
 	}
-	return &Transport{o}
+	return &Transport{o: o, held: map[string]*Attachment{}}
 }
 
 var (
@@ -62,8 +62,6 @@ func (t *Transport) socket(w transport.Workspace) string {
 	return filepath.Join(t.o.GroupDir, fskitwire.SocketName(workspaceName(w)))
 }
 
-// Validate refuses a workspace whose name is no URL host, and a group directory that leaves no room for the
-// socket name.
 func (t *Transport) Validate(w transport.Workspace) error {
 	name := workspaceName(w)
 	switch {
@@ -90,9 +88,17 @@ func validName(s string) bool {
 }
 
 // Attach opens the merged view as package direct does, serves it on the socket and mounts it. It returns when a
-// process can read Path. A failure undoes the steps in reverse order.
+// process can read Path. A failure undoes the steps in reverse order. When an unmount fails in that rollback, the
+// transport keeps the attachment, the server and the store, because the mount still reaches them, and the next
+// Attach or Release of the workspace finishes the rollback.
 func (t *Transport) Attach(ctx context.Context, w transport.Workspace) (transport.Attachment, error) {
 	if err := t.Validate(w); err != nil {
+		if w.Host != nil {
+			w.Host.Close()
+		}
+		return nil, err
+	}
+	if err := t.finishHeld(ctx, w.StateDir); err != nil {
 		if w.Host != nil {
 			w.Host.Close()
 		}
@@ -105,12 +111,35 @@ func (t *Transport) Attach(ctx context.Context, w transport.Workspace) (transpor
 	a := &Attachment{Attachment: inner.(*direct.Attachment), mnt: t.o.Mounter, syncFS: t.o.SyncFS, path: w.Target,
 		stateDir: w.StateDir, url: "motte://" + workspaceName(w), clk: clock.Or(w.Clock)}
 	if err := a.start(ctx, t.socket(w)); err != nil {
-		return nil, errors.Join(err, a.Attachment.Detach(ctx))
+		rctx, stop := context.WithTimeout(context.WithoutCancel(ctx), mountTimeout)
+		defer stop()
+		if derr := a.Detach(rctx); derr != nil {
+			t.mu.Lock()
+			t.held[w.StateDir] = a
+			t.mu.Unlock()
+			err = errors.Join(err, derr)
+		}
+		return nil, err
 	}
 	return a, nil
 }
 
-// Attachment is a workspace that the FSKit module shows at Path.
+func (t *Transport) finishHeld(ctx context.Context, dir string) error {
+	t.mu.Lock()
+	a := t.held[dir]
+	t.mu.Unlock()
+	if a == nil {
+		return nil
+	}
+	if err := a.Detach(ctx); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	delete(t.held, dir)
+	t.mu.Unlock()
+	return nil
+}
+
 type Attachment struct {
 	*direct.Attachment
 	mnt      Mounter
@@ -156,26 +185,24 @@ func (a *Attachment) start(ctx context.Context, sock string) error {
 		err = a.mountAt(ctx, a.path)
 	}
 	if err != nil {
-		a.mu.Lock()
-		err = errors.Join(err, a.unmountLocked(ctx))
-		a.mu.Unlock()
-		a.stop()
 		return err
 	}
 	var sup context.Context
 	sup, a.stopSup = context.WithCancel(context.Background())
 	a.supDone = make(chan struct{})
-	go a.supervise(sup, srv.Hellos() > 0)
+	go a.supervise(sup)
 	return nil
 }
 
 func (a *Attachment) stop() {
-	a.srv.Close()
-	<-a.served
+	if a.srv != nil {
+		a.srv.Close()
+		<-a.served
+	}
 }
 
-// mountAt mounts the volume at dir and waits until dir can be read. A failure after the mount leaves it mounted, as
-// the record says.
+// mountAt mounts the volume at dir, which holds no mount of this attachment, and waits until dir can be read. A
+// failure after the mount leaves it mounted, as the record says.
 func (a *Attachment) mountAt(ctx context.Context, dir string) error {
 	if err := a.mnt.Mount(ctx, a.url, dir); err != nil {
 		return err
@@ -186,12 +213,20 @@ func (a *Attachment) mountAt(ctx context.Context, dir string) error {
 	return a.waitReadable(ctx, dir)
 }
 
+// unmountLocked unmounts the volume and clears the record only when the mount table no longer lists it. A failure
+// keeps the record and the path.
 func (a *Attachment) unmountLocked(ctx context.Context) error {
 	if !a.mounted {
 		return nil
 	}
-	if err := a.mnt.Unmount(ctx, a.path); err != nil {
+	up, err := a.mnt.Mounted(a.path)
+	if err != nil {
 		return err
+	}
+	if up {
+		if err := a.mnt.Unmount(ctx, a.path); err != nil {
+			return err
+		}
 	}
 	a.mounted = false
 	return nil
@@ -200,12 +235,15 @@ func (a *Attachment) unmountLocked(ctx context.Context) error {
 func (a *Attachment) waitReadable(ctx context.Context, dir string) error {
 	deadline := a.clk.Now().Add(mountTimeout)
 	for {
-		ok, err := a.mnt.Mounted(dir)
+		up, err := a.mnt.Mounted(dir)
 		if err != nil {
 			return err
 		}
-		if ok && readable(dir) {
+		if up && a.mnt.Readable(ctx, dir) == nil {
 			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if !a.clk.Now().Before(deadline) {
 			return transport.Wrap(transport.ErrUnavailable, "%s is not readable after %s", dir, mountTimeout)
@@ -238,8 +276,9 @@ func (a *Attachment) Barrier(ctx context.Context) error {
 	return a.Attachment.Barrier(ctx)
 }
 
-// Detach ends a reattach that runs, unmounts, then flushes and releases the state as package direct does. A
-// failure at either step leaves the server running, and the next call repeats only the steps that did not succeed.
+// Detach ends a recovery that runs, flushes, and only then unmounts, so a failed flush leaves the mount in place.
+// It releases the state as package direct does and stops the server last. A failed step leaves the mount, the
+// server and the store as they are, and the next call repeats only the steps that did not succeed.
 func (a *Attachment) Detach(ctx context.Context) error {
 	if a.stopSup != nil {
 		a.stopSup()
@@ -254,8 +293,13 @@ func (a *Attachment) detach(ctx context.Context) error {
 	if a.done {
 		return nil
 	}
-	if err := a.unmountLocked(ctx); err != nil {
-		return err
+	if a.mounted {
+		if err := a.Attachment.Barrier(ctx); err != nil {
+			return err
+		}
+		if err := a.unmountLocked(ctx); err != nil {
+			return err
+		}
 	}
 	if err := a.Attachment.Detach(ctx); err != nil {
 		return err
@@ -265,13 +309,21 @@ func (a *Attachment) detach(ctx context.Context) error {
 	return nil
 }
 
-// Release unmounts what a process that died left for w, at the target and at each path that a reattach used, and
-// removes the stale socket. It keeps the state and reports whether StateDir exists.
+// Release unmounts what a process that died left for w, at the target and at each path that a recovery used, and
+// removes the stale socket. It first finishes the rollback that a failed Attach left. It keeps the state and
+// reports whether StateDir exists. A failed read of the mount table is an error.
 func (t *Transport) Release(ctx context.Context, w transport.Workspace) (bool, error) {
+	if err := t.finishHeld(ctx, w.StateDir); err != nil {
+		return false, err
+	}
 	dirs, _ := filepath.Glob(filepath.Join(w.StateDir, "mount", "*"))
 	var err error
 	for _, d := range append([]string{w.Target}, dirs...) {
-		if up, _ := t.o.Mounter.Mounted(d); up {
+		up, merr := t.o.Mounter.Mounted(d)
+		if merr != nil {
+			return false, merr
+		}
+		if up {
 			err = errors.Join(err, t.o.Mounter.Unmount(ctx, d))
 		}
 	}

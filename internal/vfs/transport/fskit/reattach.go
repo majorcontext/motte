@@ -11,26 +11,30 @@ import (
 )
 
 const (
-	retryFirst  = 250 * time.Millisecond
-	retryMax    = 2 * time.Second
-	retryWindow = 30 * time.Second
+	retryFirst = 250 * time.Millisecond
+	retryMax   = 2 * time.Second
+	// recoverWindow ends a recovery, whatever it has in flight. The first half is for the dead mount to go and for
+	// the mount at the same path; a new path has the rest.
+	recoverWindow = 60 * time.Second
+	samePathSpan  = recoverWindow / 2
 )
 
-// supervise mounts again after the module ends its connection. It stops when ctx ends. When no mount succeeds, it
-// detaches the workspace, which flushes the upper store.
-func (a *Attachment) supervise(ctx context.Context, connected bool) {
+// supervise recovers from each loss of the module. It sees every loss because it compares the count of ended
+// connections with the count that it handled, and it stops when ctx ends. When a recovery fails, it detaches the
+// workspace, which flushes the upper store.
+func (a *Attachment) supervise(ctx context.Context) {
 	defer close(a.supDone)
+	handled := 0
 	for ctx.Err() == nil {
-		switch live := a.srv.Live(); {
-		case live > 0:
-			connected = true
-		case connected:
-			connected = false
-			if err := a.reattach(ctx); err != nil && ctx.Err() == nil {
-				_ = a.detach(context.Background())
-				return
+		if ended := a.srv.Ended(); ended > handled {
+			handled = ended
+			if a.srv.Live() == 0 {
+				if err := a.reattach(ctx); err != nil && ctx.Err() == nil {
+					_ = a.detach(context.Background())
+					return
+				}
+				continue
 			}
-			continue
 		}
 		select {
 		case <-a.srv.Changes():
@@ -39,25 +43,24 @@ func (a *Attachment) supervise(ctx context.Context, connected bool) {
 	}
 }
 
-// reattach confirms the loss in the mount table, flushes the upper store and mounts again, at the same path for up
-// to retryWindow and then at a new path under StateDir. The server, its socket and the index stay.
+// reattach makes the dead mount go, flushes the upper store and mounts again, at the same path and then at a new
+// path under StateDir. The server, its socket and the index stay. The window bounds every step.
 func (a *Attachment) reattach(ctx context.Context) error {
-	a.mu.Lock()
-	if a.mounted {
-		if up, _ := a.mnt.Mounted(a.path); !up {
-			a.mounted = false
-		}
+	start := a.clk.Now()
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer a.clk.AfterFunc(recoverWindow, cancel).Stop()
+	if err := a.retry(rctx, start.Add(samePathSpan), a.dropMount); err != nil {
+		return err
 	}
-	err := a.unmountLocked(ctx)
+	if err := a.Attachment.Barrier(rctx); err != nil {
+		return err
+	}
+	a.mu.Lock()
 	path := a.path
 	a.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	if err := a.Attachment.Barrier(ctx); err != nil {
-		return err
-	}
-	if err := a.mountWithin(ctx, path); err == nil || ctx.Err() != nil {
+	err := a.retry(rctx, start.Add(samePathSpan), func(c context.Context) error { return a.mountOnce(c, path) })
+	if err == nil || rctx.Err() != nil {
 		return err
 	}
 	a.mu.Lock()
@@ -67,14 +70,13 @@ func (a *Attachment) reattach(ctx context.Context) error {
 	if err := os.MkdirAll(next, 0o755); err != nil {
 		return err
 	}
-	return a.attempt(ctx, next)
+	return a.retry(rctx, start.Add(recoverWindow), func(c context.Context) error { return a.mountOnce(c, next) })
 }
 
-func (a *Attachment) mountWithin(ctx context.Context, dir string) error {
-	deadline := a.clk.Now().Add(retryWindow)
+func (a *Attachment) retry(ctx context.Context, deadline time.Time, f func(context.Context) error) error {
 	delay := retryFirst
 	for {
-		err := a.attempt(ctx, dir)
+		err := f(ctx)
 		if err == nil || ctx.Err() != nil || !a.clk.Now().Before(deadline) {
 			return err
 		}
@@ -85,13 +87,21 @@ func (a *Attachment) mountWithin(ctx context.Context, dir string) error {
 	}
 }
 
-// attempt mounts at dir and leaves nothing mounted when it fails.
-func (a *Attachment) attempt(ctx context.Context, dir string) error {
+func (a *Attachment) dropMount(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.unmountLocked(ctx)
+}
+
+// mountOnce mounts at dir. It first makes sure that no mount of this attachment stands, so a path never replaces
+// the record of a live mount, and it unmounts again when the mount is not readable.
+func (a *Attachment) mountOnce(ctx context.Context, dir string) error {
+	if err := a.dropMount(ctx); err != nil {
+		return err
+	}
 	err := a.mountAt(ctx, dir)
 	if err != nil {
-		a.mu.Lock()
-		_ = a.unmountLocked(ctx)
-		a.mu.Unlock()
+		_ = a.dropMount(ctx)
 	}
 	return err
 }

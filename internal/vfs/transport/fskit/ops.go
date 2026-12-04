@@ -1,20 +1,15 @@
 package fskit
 
 import (
-	"bytes"
 	"syscall"
 
 	"github.com/majorcontext/motte/fskitwire"
 	"github.com/majorcontext/motte/internal/vfs/merged"
 )
 
-// item is what a connection knows of a handle that it holds: the file ID of the node and of the directory that
-// holds it, and the name there, so a rename or a remove can keep the parent that getattr answers.
 type item struct {
-	id     uint64
-	typ    string
-	parent uint64
-	name   []byte
+	id  uint64
+	typ string
 }
 
 func (c *conn) own(h uint64) (item, error) {
@@ -26,10 +21,30 @@ func (c *conn) own(h uint64) (item, error) {
 	return item{}, syscall.ESTALE
 }
 
-func (c *conn) track(e merged.Entry, parent item, name []byte) {
+func (c *conn) track(e merged.Entry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.items[e.Handle] = item{id: e.FileID, typ: typeOf(e.Kind), parent: parent.id, name: name}
+	c.items[e.Handle] = item{id: e.FileID, typ: typeOf(e.Kind)}
+}
+
+// publish keeps a listing of a handle that the connection still holds. A forget that took the handle first leaves
+// no listing behind.
+func (c *conn) publish(k listKey, l *listing) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, held := c.items[k.h]; !held {
+		return syscall.ESTALE
+	}
+	c.s.lists.keep(k, l)
+	return nil
+}
+
+// parentOf is the file ID of the directory that holds the node of h, which the root has as 1.
+func (c *conn) parentOf(h merged.Handle) (uint64, error) {
+	if h == merged.RootHandle {
+		return 1, nil
+	}
+	return c.s.fs.Parent(h)
 }
 
 func (c *conn) forget(h merged.Handle) {
@@ -41,25 +56,7 @@ func (c *conn) forget(h merged.Handle) {
 	c.mu.Unlock()
 	if held && h != merged.RootHandle {
 		c.s.fs.Forget(h)
-		c.s.dirs.dropListings(h)
-	}
-}
-
-// move updates the parent and name of each handle of the node that moved from (dir, name) to (dir, name). A handle
-// of a node that the move replaced or that a remove detached has no parent.
-func (c *conn) move(from item, oldName []byte, to item, newName []byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for h, it := range c.items {
-		switch {
-		case to.id != 0 && it.parent == to.id && bytes.Equal(it.name, newName):
-			it.parent, it.name = 0, nil
-		case it.parent == from.id && bytes.Equal(it.name, oldName):
-			it.parent, it.name = to.id, newName
-		default:
-			continue
-		}
-		c.items[h] = it
+		c.s.lists.drop(c, h)
 	}
 }
 
@@ -75,7 +72,6 @@ func typeOf(k merged.Kind) string {
 	return fskitwire.TypeFile
 }
 
-// wireAttr is the attribute answer of a node whose directory has the file ID parent.
 func wireAttr(a merged.Attr, parent uint64) fskitwire.Attr {
 	typ, nlink, size := typeOf(a.Kind), uint32(1), uint64(a.Size)
 	if a.Kind == merged.KindDir {
@@ -106,15 +102,18 @@ func (c *conn) dispatch(req fskitwire.Request, body []byte) (any, []byte) {
 			return fs.Symlink(ctx, d, string(req.Name), string(req.Target))
 		}), nil
 	case fskitwire.OpGetAttr:
-		it, err := c.own(req.Node)
-		if err != nil {
+		if _, err := c.own(req.Node); err != nil {
 			return failure(id, err), nil
 		}
 		a, err := fs.GetAttr(ctx, h)
 		if err != nil {
 			return failure(id, err), nil
 		}
-		return fskitwire.AttrAnswer{ID: id, Attr: wireAttr(a, it.parent).Only(req.Want)}, nil
+		parent, err := c.parentOf(h)
+		if err != nil {
+			return failure(id, err), nil
+		}
+		return fskitwire.AttrAnswer{ID: id, Attr: wireAttr(a, parent).Only(req.Want)}, nil
 	case fskitwire.OpSetAttr:
 		return c.setattr(req), nil
 	case fskitwire.OpReadDir:
@@ -143,7 +142,6 @@ func (c *conn) dispatch(req fskitwire.Request, body []byte) (any, []byte) {
 	return c.data(req, body)
 }
 
-// ack answers an op that returns no field.
 func ack(id uint64, err error) any {
 	if err != nil {
 		return failure(id, err)
@@ -151,7 +149,6 @@ func ack(id uint64, err error) any {
 	return fskitwire.Answer{ID: id}
 }
 
-// entry runs a call that makes a handle in the directory req.Dir, tracks the handle and answers it.
 func (c *conn) entry(req fskitwire.Request, call func(merged.Handle) (merged.Entry, error)) any {
 	dir, err := c.own(req.Dir)
 	if err != nil {
@@ -161,10 +158,7 @@ func (c *conn) entry(req fskitwire.Request, call func(merged.Handle) (merged.Ent
 	if err != nil {
 		return failure(req.ID, err)
 	}
-	c.track(e, dir, req.Name)
-	if req.Op != fskitwire.OpLookup {
-		c.s.dirs.changed(dir.id)
-	}
+	c.track(e)
 	return fskitwire.NodeAnswer{ID: req.ID, Node: uint64(e.Handle), Attr: wireAttr(e.Attr, dir.id)}
 }
 
@@ -189,8 +183,7 @@ func (c *conn) create(d merged.Handle, req fskitwire.Request) (merged.Entry, err
 }
 
 func (c *conn) setattr(req fskitwire.Request) any {
-	it, err := c.own(req.Node)
-	if err != nil {
+	if _, err := c.own(req.Node); err != nil {
 		return failure(req.ID, err)
 	}
 	var in merged.SetAttr
@@ -213,32 +206,32 @@ func (c *conn) setattr(req fskitwire.Request) any {
 	if err != nil {
 		return failure(req.ID, err)
 	}
-	return fskitwire.SetAttrAnswer{ID: req.ID, Attr: wireAttr(a, it.parent), Consumed: consumed}
+	parent, err := c.parentOf(merged.Handle(req.Node))
+	if err != nil {
+		return failure(req.ID, err)
+	}
+	return fskitwire.SetAttrAnswer{ID: req.ID, Attr: wireAttr(a, parent), Consumed: consumed}
 }
 
 func (c *conn) rename(req fskitwire.Request) any {
-	from, err := c.own(req.Dir)
+	if _, err := c.own(req.Dir); err != nil {
+		return failure(req.ID, err)
+	}
+	if _, err := c.own(req.ToDir); err != nil {
+		return failure(req.ID, err)
+	}
+	err := c.s.fs.Rename(c.ctx, merged.Handle(req.Dir), string(req.Name), merged.Handle(req.ToDir), string(req.ToName))
 	if err != nil {
 		return failure(req.ID, err)
 	}
-	to, err := c.own(req.ToDir)
-	if err != nil {
-		return failure(req.ID, err)
-	}
-	err = c.s.fs.Rename(c.ctx, merged.Handle(req.Dir), string(req.Name), merged.Handle(req.ToDir), string(req.ToName))
-	if err != nil {
-		return failure(req.ID, err)
-	}
-	c.move(from, req.Name, to, req.ToName)
-	c.s.dirs.changed(from.id, to.id)
 	return fskitwire.Answer{ID: req.ID}
 }
 
 func (c *conn) remove(req fskitwire.Request) any {
-	dir, err := c.own(req.Dir)
-	if err != nil {
+	if _, err := c.own(req.Dir); err != nil {
 		return failure(req.ID, err)
 	}
+	var err error
 	switch req.Type {
 	case fskitwire.TypeDir:
 		err = c.s.fs.Rmdir(c.ctx, merged.Handle(req.Dir), string(req.Name))
@@ -250,7 +243,5 @@ func (c *conn) remove(req fskitwire.Request) any {
 	if err != nil {
 		return failure(req.ID, err)
 	}
-	c.move(item{}, nil, dir, req.Name)
-	c.s.dirs.changed(dir.id)
 	return fskitwire.Answer{ID: req.ID}
 }
