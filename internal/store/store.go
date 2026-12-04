@@ -883,12 +883,34 @@ func (r *Reader) Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error) {
 // Blobs returns the blobs of shas. Before it reads a blob, it calls grow, when it is set, with the bytes of the blobs
 // read so far and the size that this one holds while it is read, taken from the pack.
 func (s *Service) Blobs(ctx context.Context, repo Repo, shas []gitpack.SHA, grow func(size int64) error) ([][]byte, error) {
-	v, err := s.view(ctx, repo)
+	out := make([][]byte, 0, len(shas))
+	total := 0
+	err := s.BlobsEach(ctx, repo, shas, func(n int64) error {
+		if grow == nil {
+			return nil
+		}
+		return grow(int64(total) + n)
+	}, func(_ gitpack.SHA, d []byte) error {
+		if total += len(d); total > MaxBlobBatchBytes {
+			return ErrTooLarge
+		}
+		out = append(out, d)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	out := make([][]byte, len(shas))
-	total := 0
+	return out, nil
+}
+
+// BlobsEach calls fn with each blob of shas, in order, as soon as it is read, and never holds the blobs that fn has seen.
+// Before it reads a blob, it calls grow, when it is set, with the size that this one holds while it is read. An error of
+// fn stops the read. Each blob is a slice of its own, so fn may keep it.
+func (s *Service) BlobsEach(ctx context.Context, repo Repo, shas []gitpack.SHA, grow func(size int64) error, fn func(sha gitpack.SHA, data []byte) error) error {
+	v, err := s.view(ctx, repo)
+	if err != nil {
+		return err
+	}
 	rd := newReader(v)
 	ahead := func(from int) chan struct{} {
 		done := make(chan struct{})
@@ -907,25 +929,19 @@ func (s *Service) Blobs(ctx context.Context, repo Repo, shas []gitpack.SHA, grow
 		<-cur
 		cur = nxt
 		for i := from; i < min(from+blobAhead, len(shas)); i++ {
-			t, d, err := v.getSized(ctx, shas[i], func(n int64) error {
-				if grow == nil {
-					return nil
-				}
-				return grow(int64(total) + n)
-			})
+			t, d, err := v.getSized(ctx, shas[i], grow)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if t != gitpack.Blob {
-				return nil, ErrInvalid
+				return ErrInvalid
 			}
-			if total += len(d); total > MaxBlobBatchBytes {
-				return nil, ErrTooLarge
+			if err := fn(shas[i], d); err != nil {
+				return err
 			}
-			out[i] = d
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // Has reports for each sha whether a pack of the repo holds it. It reads the pack indexes only.

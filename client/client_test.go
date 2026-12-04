@@ -2,6 +2,7 @@ package client_test
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -134,5 +135,30 @@ func TestPutBlobLeavesTheReaderOpen(t *testing.T) {
 	body := &closeSpy{Reader: strings.NewReader("blob")}
 	if err := client.New(ts.URL, client.StaticGrant("g")).PutBlob(t.Context(), strings.Repeat("a", 40), 4, body); err != nil || body.closed {
 		t.Errorf("PutBlob = %v, reader closed %v, want the reader open", err, body.closed)
+	}
+}
+
+func TestBlobStreamRefusesAStreamThatDoesNotMatchItsRequest(t *testing.T) {
+	t.Parallel()
+	a, b := [20]byte{1}, [20]byte{2}
+	names := []string{hex.EncodeToString(a[:]), hex.EncodeToString(b[:])}
+	for name, send := range map[string]func(io.Writer){
+		"an end before the last name": func(w io.Writer) { _ = api.WriteBlobFrame(w, a, []byte("x")); _ = api.WriteEndFrame(w) },
+		"a name out of order":         func(w io.Writer) { _ = api.WriteBlobFrame(w, b, []byte("x")) },
+		"a blob after the last name": func(w io.Writer) {
+			_ = api.WriteBlobFrame(w, a, nil)
+			_ = api.WriteBlobFrame(w, b, nil)
+			_ = api.WriteBlobFrame(w, a, nil)
+		},
+		"no end frame": func(w io.Writer) { _ = api.WriteBlobFrame(w, a, nil); _ = api.WriteBlobFrame(w, b, nil) },
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", api.BlobStreamType)
+			send(w)
+		}))
+		defer srv.Close()
+		if err := client.New(srv.URL, client.StaticGrant("g")).BlobStream(t.Context(), names, func(string, []byte) error { return nil }); err == nil {
+			t.Errorf("%s: the stream was accepted", name)
+		}
 	}
 }

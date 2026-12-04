@@ -177,6 +177,7 @@ The hot paths have Go benchmarks in the `_test.go` files of their packages: `int
 | `PUT /v1/vcs/ops/{kind}/{id}` | the body, the Data string and the decoded op: 3B | 32 MiB |
 | `GET /v1/vcs/objects/{sha}` | 4 MiB at first. Before it reads an object, the request reads the size from the pack (16 MiB for an object that the pack stores as a delta, because its base is inflated first) and, when 5 times the object bytes read so far exceeds what it holds, releases its reservation and takes that larger one: the data, its base64 text and an encoder buffer that doubled once. It never holds one reservation while it waits for another. | 80 MiB, or 5 times the object bytes |
 | `POST /v1/vcs/blobs/batch` | 10 MiB at first: the 4 MiB of an object read and the 6 MiB of the read-ahead of the batch, which its prefetch keeps while the blobs are read. Before it reads an object, the request takes 5 times the object bytes read so far plus the 6 MiB of read-ahead, when that exceeds what it holds, as an object read does. It never holds one reservation while it waits for another. | 166 MiB, or 5 times the bytes of the blobs read so far and the next one (16 MiB for a delta) plus 6 MiB |
+| `POST /v1/vcs/blobs/stream` | 10 MiB at first: the 4 MiB of an object read and the 6 MiB of the read-ahead of the batch. Before it reads an object, the request takes 3 times the object bytes plus the 6 MiB of read-ahead when that is more than it holds. It sends each blob when it has read it and never holds the blobs that it has sent, so its reservation does not grow with the batch. | 54 MiB, or 3 times the largest blob plus 6 MiB |
 | `GET /v1/vcs/trees/{sha}` | 8 MiB at first, which holds the 6 MiB of its read-ahead. Before it reads a tree, the request reads the size from the pack index and, when 8 times the tree bytes read so far plus 8 MiB exceeds what it holds, releases its reservation and takes the larger one. It never holds one reservation while it waits for another. A reservation above the budget waits for the whole budget and does not fail. | 8 MiB, or 8 times the tree bytes plus 8 MiB |
 | `GET /v1/vcs/commits/{sha}` | 4 MiB at first, and 3 times the size of the commit, read from the pack before the commit, when that is more: a delta, its base and its result | 48 MiB |
 | `GET /v1/vcs/ops/{kind}/{id}` | 8 MiB of data, its base64 text and the encoder buffer: 40 MiB | 40 MiB |
@@ -200,6 +201,7 @@ The service keeps the ranges that requests read from packs in one cache for all 
 | `GET /v1/vcs/trees/{sha}` | `node`, `read` |
 | `GET /v1/vcs/objects/{sha}` | `node`, `read` |
 | `POST /v1/vcs/blobs/batch` | `node`, `read` |
+| `POST /v1/vcs/blobs/stream` | `node`, `read` |
 | `GET /v1/vcs/refs`, `GET /v1/vcs/refs/{name...}` | `node`, `read`, `merge` |
 | `POST /v1/vcs/objects/has` | `node`, `read`, `import` |
 | `POST /v1/vcs/objects` | `node` |
@@ -215,6 +217,16 @@ The service keeps the ranges that requests read from packs in one cache for all 
 | `GET /v1/vcs/blobs/{sha}` streams one blob as the raw body | `node`, `read` |
 
 A ref route serves any repository, whether or not it has a `repos` row. See Protected refs for the ref write rules of the `node` and `merge` scopes.
+
+#### Blob stream
+
+`POST /v1/vcs/blobs/stream` takes the JSON body of `POST /v1/vcs/blobs/batch` (at most 4096 names) and answers 200 with the content type `application/vnd.motte.blobs` and frames, so that the first blob is usable before the last is read and the bytes have no base64 text. A frame starts with a tag byte:
+
+- A blob frame (1) has the 20 bytes of the SHA, the length (4 bytes, big endian, at most 16 MiB) and the bytes.
+- An error frame (3) has a length (4 bytes, big endian, at most 64 KiB) and a JSON error of that length.
+- The end frame (2) has nothing more.
+
+A stream succeeds only when it sends one blob frame for each name of the request, in the order of the request and with the SHA of that name (a name that the request repeats is sent again), and then the end frame. The server sends the first blob frame at once, and the others when 32 KiB are ready or the stream ends. A failure after the first status went out is an error frame, which ends the stream, with the codes of the batch route: `vcs_not_found` for an absent name, `vcs_object_invalid` for a name that is not a blob, and `vcs_object_too_large` for an object over 16 MiB. A failure before the first blob answers with the status and the JSON error of any other route. A request with no name answers 200 and the end frame. A client treats as a failed call: an unknown tag, a frame for another name than the next one, an end frame before the last name, a blob frame after the last name, an end of the connection before the end frame, and a stream that sends no frame for the time that its budget allows. The blobs that the client has used before a failure stay used. The batch route stays for older callers, and a caller falls back to it when the service answers 405 `method_not_allowed` (an older service does) or an unknown path (404 `vcs_not_found` with the message `Not Found`).
 
 ### Git smart HTTP
 

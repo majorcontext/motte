@@ -8,6 +8,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -397,4 +399,133 @@ func TestTheMemoryBudgetAndTheFetchSlotsOnOneServer(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestABlobStreamNeedsLittleMemoryAndEndsWithItsError(t *testing.T) {
+	t.Parallel()
+	ts := testserver.Start(t)
+	srv := server.New(server.Config{Meta: testhook.Of(ts).Meta, Bucket: testhook.Of(ts).Bucket, Verifier: testhook.Of(ts).Verifier})
+	web := httptest.NewServer(srv.Handler())
+	t.Cleanup(web.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	if _, err := client.New(web.URL, client.StaticGrant(ts.OperatorGrant(t))).Claim(ctx, "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repoText}); err != nil {
+		t.Fatal(err)
+	}
+	node := client.New(web.URL, client.StaticGrant(ts.NodeGrant(t, "w1", 1, repoText)))
+	var objs []client.Object
+	var shas []string
+	for i := range 1000 {
+		data := fmt.Appendf(nil, "%d %s", i, strings.Repeat("blob body ", 400))
+		objs = append(objs, client.Object{Type: "blob", Data: data})
+		shas = append(shas, gitpack.Hash(gitpack.Blob, data).String())
+	}
+	tree, err := node.PutObjects(ctx, []client.Object{{Type: "tree", Data: nil}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < len(objs); i += 250 {
+		if _, err := node.PutObjects(ctx, objs[i:i+250]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server.HoldBudget(t, srv, store.MemoryBudget-14<<20)
+	n := 0
+	err = node.BlobStream(ctx, shas, func(sha string, data []byte) error {
+		if sha != shas[n] || !bytes.Equal(data, objs[n].Data) {
+			t.Errorf("blob %d of the stream is %s with %d bytes", n, sha, len(data))
+		}
+		n++
+		return nil
+	})
+	if err != nil || n != len(shas) {
+		t.Fatalf("a stream of %d blobs of 4 KiB with 14 MiB of the memory budget left = %d blobs, %v", len(shas), n, err)
+	}
+	if err := node.BlobStream(ctx, nil, func(string, []byte) error { return errors.New("a blob for no name") }); err != nil {
+		t.Errorf("a stream of no name = %v, want success", err)
+	}
+	n = 0
+	err = node.BlobStream(ctx, append(shas[:3:3], tree[0], shas[4]), func(string, []byte) error { n++; return nil })
+	if !errors.Is(err, client.ErrObjectInvalid) || n != 3 {
+		t.Errorf("a stream whose fourth name is a tree = %d blobs, %v, want 3 blobs and ErrObjectInvalid", n, err)
+	}
+	n = 0
+	err = node.BlobStream(ctx, []string{shas[0], strings.Repeat("ab", 20)}, func(string, []byte) error { n++; return nil })
+	if !errors.Is(err, client.ErrNotFound) || n != 1 {
+		t.Errorf("a stream whose second name is absent = %d blobs, %v, want 1 blob and ErrNotFound", n, err)
+	}
+}
+
+type stuckWriter struct {
+	header  http.Header
+	ctx     context.Context
+	n       int
+	blocked chan struct{}
+	once    sync.Once
+}
+
+func (w *stuckWriter) Header() http.Header { return w.header }
+func (w *stuckWriter) WriteHeader(int)     {}
+func (w *stuckWriter) Flush()              {}
+
+func (w *stuckWriter) Write(p []byte) (int, error) {
+	if w.n += len(p); w.n > 100<<10 {
+		w.once.Do(func() { close(w.blocked) })
+		<-w.ctx.Done()
+		return 0, syscall.EPIPE
+	}
+	return len(p), nil
+}
+
+// TestAStreamThatItsClientStopsReadingReleasesItsReservation: a client that stops reading a stream, as a build that a
+// user interrupts, must not keep its reservation of the memory budget.
+func TestAStreamThatItsClientStopsReadingReleasesItsReservation(t *testing.T) {
+	t.Parallel()
+	ts := testserver.Start(t)
+	srv := server.New(server.Config{Meta: testhook.Of(ts).Meta, Bucket: testhook.Of(ts).Bucket, Verifier: testhook.Of(ts).Verifier})
+	web := httptest.NewServer(srv.Handler())
+	t.Cleanup(web.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if _, err := client.New(web.URL, client.StaticGrant(ts.OperatorGrant(t))).Claim(ctx, "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repoText}); err != nil {
+		t.Fatal(err)
+	}
+	token := ts.NodeGrant(t, "w1", 1, repoText)
+	var objs []client.Object
+	var names []string
+	for j := range 8 {
+		data := append(fmt.Appendf(nil, "%d ", j), bytes.Repeat([]byte("stream "), 75000)...)
+		objs = append(objs, client.Object{Type: "blob", Data: data})
+		names = append(names, fmt.Sprintf("%q", gitpack.Hash(gitpack.Blob, data).String()))
+	}
+	if _, err := client.New(web.URL, client.StaticGrant(token)).PutObjects(ctx, objs); err != nil {
+		t.Fatal(err)
+	}
+	rctx, stop := context.WithCancel(ctx)
+	defer stop()
+	req := httptest.NewRequestWithContext(rctx, http.MethodPost, "/v1/vcs/blobs/stream", strings.NewReader(`{"shas":[`+strings.Join(names, ",")+`]}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := &stuckWriter{header: http.Header{}, ctx: rctx, blocked: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }()
+		srv.Handler().ServeHTTP(w, req)
+	}()
+	<-w.blocked
+	busy, free := canceled(ctx), error(nil)
+	if free = server.BudgetFree(busy, srv); free == nil {
+		t.Error("the stream holds no reservation while its client does not read")
+	}
+	stop()
+	<-done
+	if err := server.BudgetFree(ctx, srv); err != nil {
+		t.Errorf("the memory budget is not free after the client of a stream stopped reading it: %v", err)
+	}
+}
+
+func canceled(parent context.Context) context.Context {
+	ctx, cancel := context.WithCancel(parent)
+	cancel()
+	return ctx
 }

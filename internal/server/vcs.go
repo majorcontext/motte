@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -52,6 +53,7 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 	s.handle(mux, "PUT /v1/vcs/packs/{pack_id}", s.importPack, grant.ScopeImport)
 	s.handle(mux, "PUT /v1/vcs/blobs/{sha}", s.putBlob, grant.ScopeNode, grant.ScopeImport)
 	s.handle(mux, "GET /v1/vcs/blobs/{sha}", s.getBlob, reader...)
+	s.handle(mux, "POST /v1/vcs/blobs/stream", s.streamBlobs, reader...)
 }
 
 func b64(data []byte) string { return base64.StdEncoding.EncodeToString(data) }
@@ -188,6 +190,66 @@ func (s *Server) getBlobs(w http.ResponseWriter, r *http.Request, c call) error 
 		out.Blobs[i] = b64(b)
 	}
 	s.writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (s *Server) streamBlobs(w http.ResponseWriter, r *http.Request, c call) error {
+	var req api.BlobsRequest
+	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+		return err
+	}
+	release, err := s.reserve(r, reserveBlobs)
+	if err != nil {
+		return err
+	}
+	hold := s.holding(r, reserveBlobs, release)
+	defer hold.drop()
+	shas, err := parseSHAs(req.SHAs)
+	if err != nil {
+		return err
+	}
+	out := bufio.NewWriterSize(w, 64<<10)
+	rc := http.NewResponseController(w)
+	started := false
+	start := func() {
+		if !started {
+			w.Header().Set("Content-Type", api.BlobStreamType)
+			w.WriteHeader(http.StatusOK)
+			started = true
+		}
+	}
+	if len(shas) == 0 {
+		start()
+	}
+	first, pending := true, 0
+	err = s.objects.BlobsEach(r.Context(), c.repo, shas, func(size int64) error { return hold.grow(readCost(size, 3) + store.ReadAheadBytes) }, func(sha gitpack.SHA, data []byte) error {
+		start()
+		if err := api.WriteBlobFrame(out, sha, data); err != nil {
+			return err
+		}
+		if pending += len(data) + 25; !first && pending < 32<<10 {
+			return nil
+		}
+		first, pending = false, 0
+		if err := out.Flush(); err != nil {
+			return err
+		}
+		_ = rc.Flush()
+		return nil
+	})
+	if err != nil && !started {
+		return err
+	}
+	if err != nil {
+		if clientCanceled(r, err) {
+			panic(http.ErrAbortHandler)
+		}
+		_ = api.WriteErrorFrame(out, s.streamError(r, err))
+	} else {
+		_ = api.WriteEndFrame(out)
+	}
+	_ = out.Flush()
+	_ = rc.Flush()
 	return nil
 }
 

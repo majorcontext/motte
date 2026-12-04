@@ -60,6 +60,12 @@ type BlobStreamer interface {
 	OpenBlob(ctx context.Context, sha gitpack.SHA) (int64, io.ReadCloser, error)
 }
 
+// BlobStreamBatcher is an optional method of Store: it reads the blobs of a batch as a stream and calls fn with each blob
+// as it arrives, which holds one blob and sends no base64. A store that has no stream answers ErrNoBlobStream.
+type BlobStreamBatcher interface {
+	StreamBlobs(ctx context.Context, shas []gitpack.SHA, fn func(sha gitpack.SHA, data []byte) error) error
+}
+
 // BlobPutter is an optional method of Store: it stores a blob over gitpack.MaxObjectBytes from a stream.
 type BlobPutter interface {
 	PutBlob(ctx context.Context, sha gitpack.SHA, size int64, r io.Reader) error
