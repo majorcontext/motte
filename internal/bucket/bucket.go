@@ -90,4 +90,7 @@ type Store interface {
 	// internal/bucket/s3 does, because an ETag is the same for the same bytes. Only
 	// the removal of a retired file calls it.
 	Delete(ctx context.Context, key, version string) error
+	// List returns at most limit keys that start with prefix and sort after the key after, by byte value and in that
+	// order. A key that a returned Create stored is listed by every later call.
+	List(ctx context.Context, prefix, after string, limit int) ([]string, error)
 }

@@ -1090,6 +1090,19 @@ func (b *memBucket) Delete(_ context.Context, key, version string) error {
 	return nil
 }
 
+func (b *memBucket) List(_ context.Context, prefix, after string, limit int) ([]string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var keys []string
+	for k := range b.m {
+		if strings.HasPrefix(k, prefix) && k > after {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	return keys[:max(0, min(limit, len(keys)))], nil
+}
+
 func (b *memBucket) Get(ctx context.Context, key string) ([]byte, error) {
 	return b.GetRange(ctx, key, 0, -1)
 }

@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/majorcontext/motte/internal/bucket"
@@ -89,4 +91,20 @@ func (s *Store) Delete(_ context.Context, key, version string) error {
 		delete(s.objs, key)
 	}
 	return nil
+}
+
+func (s *Store) List(_ context.Context, prefix, after string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	s.mu.Lock()
+	var keys []string
+	for k := range s.objs {
+		if strings.HasPrefix(k, prefix) && k > after {
+			keys = append(keys, k)
+		}
+	}
+	s.mu.Unlock()
+	slices.Sort(keys)
+	return keys[:min(limit, len(keys))], nil
 }

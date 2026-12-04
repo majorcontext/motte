@@ -13,6 +13,7 @@ import (
 
 	"cloud.google.com/go/storage"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/iterator"
 
 	"github.com/majorcontext/motte/internal/bucket"
 )
@@ -144,4 +145,33 @@ func readError(err error) error {
 		err = bucket.WithStatus(err, gerr.Code)
 	}
 	return fmt.Errorf("bucket: read: %w", err)
+}
+
+// List asks for the objects from after on, which includes after, so it drops that key.
+func (g *gcsBucket) List(ctx context.Context, prefix, after string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	q := &storage.Query{Prefix: prefix}
+	if after > prefix {
+		q.StartOffset = after
+	}
+	if err := q.SetAttrSelection([]string{"Name"}); err != nil {
+		return nil, fmt.Errorf("bucket: list: %w", err)
+	}
+	it := g.reader().Objects(ctx, q)
+	var keys []string
+	for len(keys) < limit {
+		a, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("bucket: list: %w", err)
+		}
+		if a.Name > after {
+			keys = append(keys, a.Name)
+		}
+	}
+	return keys, nil
 }

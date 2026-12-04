@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -63,6 +65,19 @@ func (b *memBucket) Delete(_ context.Context, key, _ string) error {
 	defer b.mu.Unlock()
 	delete(b.m, key)
 	return nil
+}
+
+func (b *memBucket) List(_ context.Context, prefix, after string, limit int) ([]string, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	var keys []string
+	for k := range b.m {
+		if strings.HasPrefix(k, prefix) && k > after {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	return keys[:max(0, min(limit, len(keys)))], nil
 }
 
 func (b *memBucket) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {

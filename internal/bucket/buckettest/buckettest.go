@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sync"
 	"testing"
 	"testing/iotest"
@@ -33,12 +34,13 @@ type Caps struct {
 func Run(t *testing.T, newBackend func(t *testing.T) bucket.Store, caps Caps) {
 	for name, fn := range map[string]func(*testing.T, bucket.Store, func(string) string){
 		"create stores an object and never replaces it": createNeverReplaces,
-		"reads of a range":             rangeReads,
-		"a missing key is not found":   missingKey,
-		"one racer of many creates":    oneCreatorWins,
-		"a large object round trips":   largeObject,
-		"create from a reader streams": createFromStreams,
-		"delete removes an object":     deleteRemoves,
+		"reads of a range":              rangeReads,
+		"a missing key is not found":    missingKey,
+		"one racer of many creates":     oneCreatorWins,
+		"a large object round trips":    largeObject,
+		"create from a reader streams":  createFromStreams,
+		"delete removes an object":      deleteRemoves,
+		"list pages keys in byte order": listPages,
 		"a stale version of a stored again object": func(t *testing.T, b bucket.Store, key func(string) string) {
 			staleVersion(t, b, key, caps)
 		},
@@ -243,5 +245,62 @@ func createFromStreams(t *testing.T, b bucket.Store, key func(string) string) {
 	}
 	if _, err := b.Get(ctx, key("failed")); !errors.Is(err, bucket.ErrNotFound) {
 		t.Errorf("get after a failed create from = %v, want bucket.ErrNotFound", err)
+	}
+}
+
+func listPages(t *testing.T, b bucket.Store, key func(string) string) {
+	ctx := context.Background()
+	names := []string{"a/2", "a/10", "a/1", "a/\u00e9", "b/1", "a/B"}
+	for _, n := range names {
+		if _, err := b.Create(ctx, key(n), []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := func(prefix, after string, limit int) []string {
+		got, err := b.List(ctx, key(prefix), after, limit)
+		if err != nil {
+			t.Fatalf("list(%q, %q, %d): %v", prefix, after, limit, err)
+		}
+		return got
+	}
+	want := []string{key("a/1"), key("a/10"), key("a/2"), key("a/B"), key("a/\u00e9")}
+	slices.Sort(want)
+	if got := list("a/", "", 100); !slices.Equal(got, want) {
+		t.Errorf("list a/ = %q; want %q", got, want)
+	}
+	var paged []string
+	for after := ""; ; {
+		page := list("a/", after, 2)
+		if len(page) == 0 {
+			break
+		}
+		if len(page) > 2 {
+			t.Fatalf("page %q exceeds the limit", page)
+		}
+		paged = append(paged, page...)
+		after = page[len(page)-1]
+	}
+	if !slices.Equal(paged, want) {
+		t.Errorf("paged list = %q; want %q", paged, want)
+	}
+	if got := list("a/", want[1], 2); !slices.Equal(got, want[2:4]) {
+		t.Errorf("list after %q = %q; want %q", want[1], got, want[2:4])
+	}
+	if got := list("a/", want[len(want)-1], 5); len(got) != 0 {
+		t.Errorf("list after the last key = %q; want none", got)
+	}
+	if _, err := b.Create(ctx, key("a/3"), []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if got := list("a/", key("a/2"), 1); !slices.Equal(got, []string{key("a/3")}) {
+		t.Errorf("list after a/2 = %q; want the key created after the first page", got)
+	}
+	if got := list("none/", "", 10); len(got) != 0 {
+		t.Errorf("list of an unused prefix = %q; want none", got)
+	}
+	for _, limit := range []int{0, -1} {
+		if got := list("a/", "", limit); len(got) != 0 {
+			t.Errorf("list with limit %d = %q; want none", limit, got)
+		}
 	}
 }

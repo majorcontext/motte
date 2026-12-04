@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -252,4 +253,40 @@ func (b dirBucket) GetRange(_ context.Context, key string, off, n int64) ([]byte
 		return nil, err
 	}
 	return out, nil
+}
+
+// List reads the header of every object file of the bucket, so it is for tests and local use.
+func (b dirBucket) List(_ context.Context, prefix, after string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	if !bucketName.MatchString(b.name) {
+		return nil, fmt.Errorf("fs: invalid bucket %q", b.name)
+	}
+	var keys []string
+	err := filepath.WalkDir(filepath.Join(b.r.root, b.name), func(p string, d iofs.DirEntry, err error) error {
+		if errors.Is(err, iofs.ErrNotExist) {
+			return nil
+		}
+		if err != nil || d.IsDir() {
+			return err
+		}
+		f, a, err := readAttrs(p)
+		if errors.Is(err, bucket.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		_ = f.Close()
+		if strings.HasPrefix(a.Name, prefix) && a.Name > after {
+			keys = append(keys, a.Name)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(keys)
+	return keys[:min(limit, len(keys))], nil
 }

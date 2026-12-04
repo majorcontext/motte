@@ -238,3 +238,29 @@ func (b s3Bucket) read(ctx context.Context, key string, rng *string, n int64) ([
 	}
 	return data, nil
 }
+
+func (b s3Bucket) List(ctx context.Context, prefix, after string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	in := &s3.ListObjectsV2Input{Bucket: &b.name, Prefix: &prefix}
+	if after != "" {
+		in.StartAfter = &after
+	}
+	var keys []string
+	for len(keys) < limit {
+		in.MaxKeys = aws.Int32(int32(min(limit-len(keys), 1000)))
+		out, err := b.c.ListObjectsV2(ctx, in)
+		if err != nil {
+			return nil, fmt.Errorf("bucket: list: %w", err)
+		}
+		for _, o := range out.Contents {
+			keys = append(keys, *o.Key)
+		}
+		if !aws.ToBool(out.IsTruncated) || out.NextContinuationToken == nil {
+			break
+		}
+		in.ContinuationToken = out.NextContinuationToken
+	}
+	return keys, nil
+}
