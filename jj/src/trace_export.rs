@@ -66,11 +66,21 @@ fn headers() -> HeaderMap {
     map
 }
 
+/// The roots in the file `SSL_CERT_FILE`. The platform verifier of macOS reads the keychain and ignores the
+/// variable, so the file is added explicitly; a missing or unreadable file adds none.
+fn extra_roots() -> Vec<reqwest::Certificate> {
+    env("SSL_CERT_FILE")
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|pem| reqwest::Certificate::from_pem_bundle(&pem).ok())
+        .unwrap_or_default()
+}
+
 fn send(body: Vec<u8>) -> Option<()> {
     let timeout = env("OTEL_EXPORTER_OTLP_TIMEOUT")
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_TIMEOUT_MS);
     reqwest::blocking::Client::builder()
+        .tls_certs_merge(extra_roots())
         .timeout(Duration::from_millis(timeout))
         .build()
         .ok()?
