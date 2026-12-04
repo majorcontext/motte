@@ -3,6 +3,7 @@ package store
 import (
 	"io"
 	"os"
+	"syscall"
 
 	"github.com/majorcontext/motte/internal/gitpack"
 )
@@ -21,6 +22,7 @@ func OpenSegStore(dir string) (*SegStore, error) { return openSegStore(dir) }
 
 func (s *SegStore) Abandon() {
 	s.mu.Lock()
+	_ = syscall.Flock(int(s.active.f.Fd()), syscall.LOCK_UN)
 	_ = s.active.f.Close()
 	s.active = nil
 	s.mu.Unlock()
