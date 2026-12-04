@@ -4,11 +4,17 @@ on:
   pull_request:
     paths:
       - jj/**
+      - testdata/ctl/**
+      - internal/vfs/ctl/**
+      - volume/**
       - .github/workflows/jj.yml
   push:
     branches: [main]
     paths:
       - jj/**
+      - testdata/ctl/**
+      - internal/vfs/ctl/**
+      - volume/**
       - .github/workflows/jj.yml
 
 permissions:
