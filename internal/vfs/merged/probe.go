@@ -104,7 +104,8 @@ func (a seen) sameAs(b seen) bool {
 // probe reads the name in dir: the store first, then the base tree for what the store does not hide. It runs
 // without FS.mu, so locked reads the store again under FS.mu and compares. A caller that changes the view needs
 // the base entry of a hidden name too, to decide on a whiteout or an opaque directory.
-func (f *FS) probe(ctx context.Context, dir *node, name string, kids, mut bool) (found, seen, error) {
+func (f *FS) probe(ctx context.Context, s *slot, mut bool) (found, seen, error) {
+	dir, name, kids := s.dir, s.name, s.kids
 	var fd found
 	sn, err := f.look(dir, name)
 	if err != nil || sn.gone {
@@ -135,7 +136,7 @@ func (f *FS) probe(ctx context.Context, dir *node, name string, kids, mut bool) 
 		}
 	case fd.baseHas && !fd.whiteout:
 		fd.lower, fd.kind, fd.base, fd.hasBase = true, kindOf(kid), kid, true
-		if fd.kind == KindSymlink {
+		if fd.kind == KindSymlink && !s.exists {
 			t, err := f.v.BaseReadLink(ctx, kid)
 			if err != nil {
 				return fd, sn, errno(err)
@@ -160,8 +161,10 @@ type slot struct {
 	dir  *node
 	name string
 	kids bool
-	fd   found
-	sn   seen
+	// exists says that the call needs only whether the name exists: the probe reads no target.
+	exists bool
+	fd     found
+	sn     seen
 }
 
 // optimisticAttempts is the number of tries of a call that run beside the other calls before one holds them off.
@@ -194,7 +197,7 @@ func (f *FS) attempt(ctx context.Context, mut, last bool, slots []*slot, fn func
 		defer f.gate.RUnlock()
 	}
 	for _, s := range slots {
-		fd, sn, err := f.probe(ctx, s.dir, s.name, s.kids, mut)
+		fd, sn, err := f.probe(ctx, s, mut)
 		if errors.Is(err, errRetry) {
 			return false, nil
 		} else if err != nil {

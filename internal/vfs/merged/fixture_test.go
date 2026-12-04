@@ -61,7 +61,7 @@ func buildBase(t testing.TB, leaves map[string]string, sizes map[string]int64) *
 	return buildBaseOf(t, leaves, sizes, false)
 }
 
-// coldBase is the base of buildBase with only the root tree in the cache: every other tree is unavailable.
+// coldBase is the base of buildBase with only the root tree in the cache: every other tree and every blob is unavailable.
 func coldBase(t testing.TB, leaves map[string]string) *lower.VFS {
 	return buildBaseOf(t, leaves, nil, true)
 }
@@ -118,6 +118,9 @@ func buildBaseOf(t testing.TB, leaves map[string]string, sizes map[string]int64,
 		t.Fatal(err)
 	}
 	t.Cleanup(v.Close)
+	if cold {
+		clear(ms.blobs)
+	}
 	return v
 }
 

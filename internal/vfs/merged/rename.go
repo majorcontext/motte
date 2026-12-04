@@ -26,6 +26,7 @@ func (f *FS) Rename(ctx context.Context, od Handle, oldName string, nd Handle, n
 	}
 	src := &slot{dir: from, name: oldName}
 	if from == to && oldName == newName {
+		src.exists = true
 		return f.locked(ctx, true, []*slot{src}, func() error { return f.renameLocked(src, src) })
 	}
 	dst := &slot{dir: to, name: newName, kids: true}
