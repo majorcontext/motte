@@ -3,6 +3,7 @@ package upperstore
 import (
 	"fmt"
 	"io/fs"
+	"maps"
 	"math"
 	"slices"
 )
@@ -234,4 +235,12 @@ func (ix *index) applyOpaque(p opaqueP) error {
 	}
 	d.opaque = true
 	return nil
+}
+
+// copyOf is a copy of the node that later records do not change: the maps are cloned, and the extents are
+// immutable.
+func (n *node) copyOf() *node {
+	c := *n
+	c.entries, c.xattrs = maps.Clone(n.entries), maps.Clone(n.xattrs)
+	return &c
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"maps"
+	"path/filepath"
 	"slices"
 )
 
@@ -21,10 +22,12 @@ type job struct {
 
 // checkpoint is the state that Checkpoint takes under the index lock.
 type checkpoint struct {
-	c     uint64
-	jobs  []job
-	data  []byte
-	names map[string]bool
+	c         uint64
+	jobs      []job
+	snap      *index
+	compacted map[uint64]bool
+	data      []byte
+	names     map[string]bool
 }
 
 const compactChunk = 1 << 20
@@ -42,7 +45,7 @@ func (s *Store) Checkpoint() error {
 	if err := s.disk.Point(PointAfterCapture); err != nil {
 		return err
 	}
-	for _, step := range []func(*checkpoint) error{s.writeCompacted, s.writeSnapshot, s.publish, s.cleanup} {
+	for _, step := range []func(*checkpoint) error{s.encode, s.writeCompacted, s.writeSnapshot, s.publish, s.cleanup} {
 		if err := step(cp); err != nil {
 			return err
 		}
@@ -72,29 +75,42 @@ func (s *Store) captureCheckpoint() (*checkpoint, error) {
 			return nil, err
 		}
 	}
-	cp := &checkpoint{c: c}
-	compacted := map[uint64]bool{}
+	s.jbytes = 0
+	cp := &checkpoint{c: c, compacted: map[uint64]bool{}, snap: &index{nodes: make(map[uint64]*node, len(s.ix.nodes)), next: s.ix.next}}
 	for unode, n := range s.ix.nodes {
+		cp.snap.nodes[unode] = n.copyOf()
 		if len(n.ext) > 0 {
 			cp.jobs = append(cp.jobs, job{unode, n.backing()})
-			compacted[unode] = true
+			cp.compacted[unode] = true
 			n.cut = infinity
 		}
 	}
+	return cp, nil
+}
+
+// encode sorts and encodes the copy of the index outside the index lock.
+func (cp *checkpoint) encodeData() {
 	slices.SortFunc(cp.jobs, func(a, b job) int { return cmp.Compare(a.unode, b.unode) })
-	cp.data = s.ix.encodeSnapshot(c, compacted)
+	cp.data = cp.snap.encodeSnapshot(cp.c, cp.compacted)
 	cp.names = map[string]bool{}
-	for _, n := range s.ix.nodes {
+	for _, n := range cp.snap.nodes {
 		if n.detached {
 			continue
 		}
-		if compacted[n.unode] {
-			cp.names[versionName(n.unode, c)] = true
+		if cp.compacted[n.unode] {
+			cp.names[versionName(n.unode, cp.c)] = true
 		} else if n.version != "" {
 			cp.names[n.version] = true
 		}
 	}
-	return cp, nil
+}
+
+func (s *Store) encode(cp *checkpoint) error {
+	if err := s.disk.Point(PointBeforeEncode); err != nil {
+		return err
+	}
+	cp.encodeData()
+	return nil
 }
 
 // writeCompacted writes the version file <unode>.<c> of each job and makes the files and their directories
@@ -220,14 +236,12 @@ func (s *Store) cleanup(cp *checkpoint) error {
 	if err := s.removeOldSegments(cp.c); err != nil {
 		return err
 	}
-	dirs, err := s.sweepLive(cp.c)
+	paths, err := s.sweepLive(cp.c)
 	if err != nil {
 		return err
 	}
-	for _, d := range dirs {
-		if err := s.disk.SyncDir(d); err != nil {
-			return err
-		}
+	if err := s.deleteFiles(paths, PointBeforeVersionDelete); err != nil {
+		return err
 	}
 	return s.disk.Point(PointAfterCleanup)
 }
@@ -254,23 +268,13 @@ func (s *Store) removeOldSnapshots(c uint64) error {
 	if err != nil {
 		return err
 	}
-	removed := false
+	var paths []string
 	for _, e := range es {
-		if e.Name == snapshotName(c) {
-			continue
+		if e.Name != snapshotName(c) {
+			paths = append(paths, s.path("snapshot", e.Name))
 		}
-		if err := s.disk.Point(PointBeforeOldSnapshotDelete); err != nil {
-			return err
-		}
-		if err := s.disk.Remove(s.path("snapshot", e.Name)); err != nil {
-			return err
-		}
-		removed = true
 	}
-	if removed {
-		return s.disk.SyncDir(s.path("snapshot"))
-	}
-	return nil
+	return s.deleteFiles(paths, PointBeforeOldSnapshotDelete)
 }
 
 func (s *Store) removeOldSegments(c uint64) error {
@@ -285,76 +289,90 @@ func (s *Store) removeOldSegments(c uint64) error {
 			held[x.seg] = true
 		}
 	}
-	var dead []uint64
+	var paths []string
 	for i, sn := range segs {
 		if i+1 < len(segs) && segs[i+1].first <= c+1 && !held[sn.first] && s.refs.retire(segmentKey(sn.first)) {
-			dead = append(dead, sn.first)
+			paths = append(paths, s.keyPath(segmentKey(sn.first)))
 		}
 	}
 	s.mu.Unlock()
-	for _, id := range dead {
-		if err := s.disk.Point(PointBeforeOldSegmentDelete); err != nil {
-			return err
-		}
-		if err := s.removeKey(segmentKey(id)); err != nil {
-			return err
-		}
-	}
-	if len(dead) > 0 {
-		return s.disk.SyncDir(s.path("journal"))
-	}
-	return nil
+	return s.deleteFiles(paths, PointBeforeOldSegmentDelete)
 }
 
-// sweepVersions deletes every file of data that held does not name and no reader uses, and returns the
-// directories that it changed. The caller holds mu.
+// sweepVersions lists the files of data that held does not name and no reader uses. The caller holds mu, so no
+// copy-up has a file that its record does not name yet.
 func (s *Store) sweepVersions(held func(name string) bool) ([]string, error) {
 	shards, err := s.disk.ReadDir(s.path("data"))
 	if err != nil {
 		return nil, err
 	}
-	var changed []string
+	var paths []string
 	for _, sh := range shards {
-		dir := s.path("data", sh.Name)
-		es, err := s.disk.ReadDir(dir)
+		es, err := s.disk.ReadDir(s.path("data", sh.Name))
 		if err != nil {
 			return nil, err
 		}
 		for _, e := range es {
-			if held(e.Name) || !s.refs.retire(versionKey(e.Name)) {
-				continue
-			}
-			if err := s.disk.Point(PointBeforeVersionDelete); err != nil {
-				return nil, err
-			}
-			if err := s.disk.Remove(s.path("data", sh.Name, e.Name)); err != nil {
-				return nil, err
-			}
-			if !slices.Contains(changed, dir) {
-				changed = append(changed, dir)
+			if !held(e.Name) && s.refs.retire(versionKey(e.Name)) {
+				paths = append(paths, s.path("data", sh.Name, e.Name))
 			}
 		}
 	}
-	return changed, nil
+	return paths, nil
 }
 
-// release drops the references of a read and deletes the files that a checkpoint retired meanwhile.
-func (s *Store) release(keys []refKey) {
-	for _, k := range s.refs.release(keys) {
-		// A file that stays is deleted by the next checkpoint or by the next replay.
-		_ = s.removeKey(k)
-	}
-}
-
-func (s *Store) removeKey(k refKey) error {
+// keyPath is the path of a version file or a segment. A segment is closed for reads first.
+func (s *Store) keyPath(k refKey) string {
 	if !k.seg {
-		return s.disk.Remove(s.versionPath(k.name))
+		return s.versionPath(k.name)
 	}
 	s.segMu.Lock()
+	defer s.segMu.Unlock()
 	if f, ok := s.files[k.id]; ok {
 		f.Close()
 		delete(s.files, k.id)
 	}
-	s.segMu.Unlock()
-	return s.disk.Remove(s.path("journal", segmentName(k.id)))
+	return s.path("journal", segmentName(k.id))
+}
+
+// deleteFiles is the one path that deletes a version file, a segment or a snapshot, for the cleanup of a
+// checkpoint and for the last reader of a retired file alike. A file that is already gone counts as deleted,
+// and each directory that it touched is flushed before the call returns. point names the fault point before
+// each deletion; the empty name has none.
+func (s *Store) deleteFiles(paths []string, point string) error {
+	var dirs []string
+	for _, p := range paths {
+		if point != "" {
+			if err := s.disk.Point(point); err != nil {
+				return err
+			}
+		}
+		s.delMu.Lock()
+		err := s.disk.Remove(p)
+		s.delMu.Unlock()
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if d := filepath.Dir(p); !slices.Contains(dirs, d) {
+			dirs = append(dirs, d)
+		}
+	}
+	s.delMu.Lock()
+	defer s.delMu.Unlock()
+	for _, d := range dirs {
+		if err := s.disk.SyncDir(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// release drops the references of a read and deletes the files that a checkpoint retired meanwhile.
+func (s *Store) release(keys []refKey) {
+	var paths []string
+	for _, k := range s.refs.release(keys) {
+		paths = append(paths, s.keyPath(k))
+	}
+	// A file that stays is deleted by the next checkpoint or by the next replay.
+	_ = s.deleteFiles(paths, "")
 }

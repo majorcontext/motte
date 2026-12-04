@@ -24,6 +24,9 @@ const RootUnode = 1
 const (
 	flushInterval = 200 * time.Millisecond
 	defaultLimit  = 64 << 20
+
+	defaultCheckpointBytes   = 64 << 20
+	defaultCheckpointRecords = 200000
 )
 
 var (
@@ -69,6 +72,10 @@ type Options struct {
 	Clock clock.Clock
 	// SegmentLimit is the size at which the next operation starts a new segment. The default is 64 MiB.
 	SegmentLimit int64
+	// CheckpointBytes and CheckpointRecords are the journal size and the record count above the recovery
+	// snapshot that start a background checkpoint. The defaults are 64 MiB and 200,000.
+	CheckpointBytes   int64
+	CheckpointRecords int
 }
 
 type segment struct {
@@ -81,13 +88,15 @@ type errBox struct{ err error }
 
 // Store is the upper store of one workspace.
 type Store struct {
-	o      Options
-	root   string
-	disk   Disk
-	clk    clock.Clock
-	limit  int64
-	lock   io.Closer
-	failed atomic.Pointer[errBox]
+	o         Options
+	root      string
+	disk      Disk
+	clk       clock.Clock
+	limit     int64
+	ckBytes   int64
+	ckRecords int
+	lock      io.Closer
+	failed    atomic.Pointer[errBox]
 
 	mu       sync.RWMutex
 	ix       *index
@@ -102,6 +111,12 @@ type Store struct {
 	files   map[uint64]File
 
 	ckpt    chan struct{}
+	delMu   sync.Mutex
+	junk    []string
+	jbytes  int64
+	auto    bool
+	bg      sync.WaitGroup
+	bgErr   error
 	rec     recovery
 	copyups map[string]uint64
 	refs    refs
@@ -128,6 +143,7 @@ func Open(o Options) (*Store, error) {
 	if s.limit <= 0 {
 		s.limit = defaultLimit
 	}
+	s.ckBytes, s.ckRecords = cmp.Or(o.CheckpointBytes, int64(defaultCheckpointBytes)), cmp.Or(o.CheckpointRecords, defaultCheckpointRecords)
 	s.ix = newIndex(s.baseSize)
 	if err := s.makeAncestors(o.Dir); err != nil {
 		return nil, err
@@ -190,17 +206,18 @@ func (s *Store) Token() string { return fmt.Sprintf("%s:%d", s.o.Boot, s.Seq()) 
 
 // Close flushes, releases the lock and closes the files. It leaves the data on disk.
 func (s *Store) Close() error {
-	s.ckpt <- struct{}{}
-	defer func() { <-s.ckpt }()
 	s.mu.Lock()
 	s.closed = true
 	if s.timer != nil {
 		s.timer.Stop()
 	}
 	s.mu.Unlock()
+	s.bg.Wait()
+	s.ckpt <- struct{}{}
+	defer func() { <-s.ckpt }()
 	err := s.Flush()
 	s.closeFiles()
-	return errors.Join(err, s.lock.Close())
+	return errors.Join(err, s.bgErr, s.lock.Close())
 }
 
 func (s *Store) closeFiles() {

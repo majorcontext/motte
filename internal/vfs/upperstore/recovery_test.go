@@ -106,3 +106,35 @@ func TestOpenMakesTheSnapshotItAdoptsDurableBeforeItDeletesWhatItReplaces(t *tes
 		t.Fatalf("n reads %q, want ABCDE", got)
 	}
 }
+
+func TestOpenDeletesTheSupersededSnapshotBeforeItSweepsTheVersionFiles(t *testing.T) {
+	t.Parallel()
+	d := twoSnapshots(t, upperstore.PointBeforeOldSnapshotDelete)
+	var seen []string
+	d.Hook(func(name string) {
+		if name == upperstore.PointBeforeVersionDelete && seen == nil {
+			seen = listing(t, d, "/u/snapshot")
+		}
+	})
+	openStore(t, d, "b2", 0, nil)
+	if len(seen) != 1 {
+		t.Fatalf("snapshots %v at the first deletion of a version file, want only the adopted one", seen)
+	}
+}
+
+func TestAFailedOpenKeepsTheTemporarySnapshot(t *testing.T) {
+	t.Parallel()
+	d := twoSnapshots(t, upperstore.PointBeforeOldSnapshotDelete)
+	tmp := "/u/snapshot/00000000000000ff.idx.tmp"
+	f, err := d.Create(tmp)
+	ok(t, err)
+	ok(t, f.Close())
+	names := listing(t, d, "/u/snapshot")
+	d.FailOpen("/u/snapshot/"+names[len(names)-2], errBoom)
+	if _, err := upperstore.Open(upperstore.Options{Disk: d, Dir: "/u", Base: testBase, BaseCommit: "c1", Boot: "b2"}); !errors.Is(err, errBoom) {
+		t.Fatalf("Open: %v, want the read error", err)
+	}
+	if got := listing(t, d, "/u/snapshot"); !slices.Contains(got, "00000000000000ff.idx.tmp") {
+		t.Fatalf("a failed Open deleted the temporary file: %v", got)
+	}
+}
