@@ -8,7 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
+
+	"github.com/coder/quartz"
 
 	"github.com/majorcontext/motte/testserver"
 	"github.com/majorcontext/tools/testcount"
@@ -62,7 +63,18 @@ func TestRepoDeleteWaitRepeatsUntilTheDeleteHasFinished(t *testing.T) {
 	t.Cleanup(srv.Close)
 	env := map[string]string{"MOTTE_URL": srv.URL, "MOTTE_TOKEN": "t"}
 	var out, errOut bytes.Buffer
-	code := runRepoDelete(t.Context(), []string{"--wait", "repo_x"}, func(k string) string { return env[k] }, &out, &errOut, time.Millisecond)
+	clk := quartz.NewMock(t)
+	trap := clk.Trap().NewTimer()
+	defer trap.Close()
+	exit := make(chan int, 1)
+	go func() {
+		exit <- runRepoDelete(t.Context(), []string{"--wait", "repo_x"}, func(k string) string { return env[k] }, &out, &errOut, clk)
+	}()
+	for range 2 {
+		trap.MustWait(t.Context()).MustRelease(t.Context())
+		clk.Advance(repoPollEvery)
+	}
+	code := <-exit
 	if got := out.String(); code != 0 || got != "deleted repo_x\n" || calls.Load() != 3 {
 		t.Errorf("delete --wait: exit %d, %q after %d calls (%s), want 0, deleted, 3", code, got, calls.Load(), errOut.String())
 	}

@@ -36,7 +36,6 @@ func (s *Server) deleteRepo(w http.ResponseWriter, r *http.Request, _ call) erro
 	return nil
 }
 
-// repoDeleted reports whether text names a native repository that has a tombstone.
 func (s *Server) repoDeleted(ctx context.Context, text string) (bool, error) {
 	repo, err := store.ParseRepo(text)
 	if err != nil || repo.Prefix != repos.Prefix {
@@ -56,8 +55,7 @@ func (s *Server) repoDeleted(ctx context.Context, text string) (bool, error) {
 	}
 }
 
-// Sweep finishes the delete of every repository that has a tombstone until ctx ends. Run it on every replica,
-// whatever the setting of Compact.
+// Sweep runs on every replica, whatever the setting of Compact.
 func (s *Server) Sweep(ctx context.Context) {
 	for {
 		s.sweepPass(ctx)
@@ -83,8 +81,8 @@ func (s *Server) sweepPass(ctx context.Context) {
 	}
 }
 
-// sweepCursor is where a delete stopped. Phase is "keys", "ops" or "rows". Verify and Dirty belong to the scan that
-// follows the grace: it finishes the delete only if it changed nothing.
+// sweepCursor is where a delete stopped. Phase is "keys", "ops" or "rows". Only a verifying scan that found nothing
+// finishes the delete.
 type sweepCursor struct {
 	Phase   string `json:"phase"`
 	After   string `json:"after,omitempty"`
@@ -100,6 +98,7 @@ type sweepRun struct {
 	cur    sweepCursor
 	keys   int
 	spaces int
+	rows   bool
 	seen   []string
 }
 
@@ -116,7 +115,7 @@ func (s *Server) sweepRepo(ctx context.Context, d meta.RepoDeletion) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, sweepBudget)
 	defer cancel()
-	return s.objects.WithRepoLock(repo, func() error {
+	return s.objects.WithRepoLock(ctx, repo, func() error {
 		defer func() { s.objects.Forget(repo, run.seen) }()
 		return s.sweepLoop(ctx, run)
 	})
@@ -134,7 +133,7 @@ func (s *Server) sweepLoop(ctx context.Context, run *sweepRun) error {
 		if done {
 			return s.endScan(ctx, run)
 		}
-		if run.keys >= sweepKeys || run.spaces >= sweepWorkspaces || ctx.Err() != nil {
+		if run.rows || run.keys >= sweepKeys || run.spaces >= sweepWorkspaces || ctx.Err() != nil {
 			return nil
 		}
 	}
@@ -148,7 +147,6 @@ func (s *Server) saveSweep(ctx context.Context, run *sweepRun) error {
 	return s.index.AdvanceRepoDelete(ctx, run.d.Repo, string(raw))
 }
 
-// endScan starts the next scan, or finishes the delete when the scan was the verification and found nothing.
 func (s *Server) endScan(ctx context.Context, run *sweepRun) error {
 	if run.cur.Verify && !run.cur.Dirty {
 		if err := s.index.FinishRepoDelete(ctx, run.d.Repo, s.clock.Now()); err != nil {
@@ -162,7 +160,6 @@ func (s *Server) endScan(ctx context.Context, run *sweepRun) error {
 	return s.saveSweep(ctx, run)
 }
 
-// sweepStep does one bounded piece of the current phase and returns true when the scan has reached its end.
 func (s *Server) sweepStep(ctx context.Context, run *sweepRun) (bool, error) {
 	switch run.cur.Phase {
 	case "keys":
@@ -216,12 +213,34 @@ func (s *Server) sweepOps(ctx context.Context, run *sweepRun) error {
 	return nil
 }
 
+func (s *Server) rowsPage() int {
+	if n := int(s.sweepPage.Load()); n > 0 {
+		return n
+	}
+	return sweepRows
+}
+
 func (s *Server) sweepRows(ctx context.Context, run *sweepRun) (bool, error) {
-	res, err := s.index.PurgeRepo(ctx, run.d.Repo, sweepRows, run.cur.Token)
+	run.rows = true
+	res, err := s.index.PurgeRepo(ctx, run.d.Repo, s.rowsPage(), run.cur.Token)
 	if err != nil {
 		return false, err
 	}
 	run.cur.Dirty = run.cur.Dirty || res.Changed > 0
 	run.cur.Token = res.Tokens
 	return res.Changed == 0 && res.Tokens == "", nil
+}
+
+// purgeDeleted removes keys for a land leader, which cannot name the keys that PutObjects stored.
+func (s *Server) purgeDeleted(ctx context.Context, repo store.Repo) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sweepBudget)
+	defer cancel()
+	for after, total := "", 0; total < sweepKeys; {
+		last, n, err := s.objects.PurgeRepoKeys(ctx, repo, after, 1000)
+		if err != nil || n == 0 {
+			break
+		}
+		after, total = last, total+n
+	}
+	s.objects.Forget(repo, nil)
 }

@@ -39,6 +39,7 @@ type delShared struct {
 	base      *env
 	clk       *quartz.Mock
 	sw        *delSwitches
+	srv       *server.Server
 	otherText string
 	keep      []string
 }
@@ -55,12 +56,26 @@ type delRig struct {
 }
 
 // delSwitches are the faults that a case arms: the nth bucket delete fails, the next purge fails, and the next bucket
-// create holds.
+// create or meta write of a kind holds. purges counts the PurgeRepo calls, and leaderEnd is closed when the land
+// leader meets the tombstone at its next claim.
 type delSwitches struct {
 	failDeleteAt atomic.Int32
 	deletes      atomic.Int32
 	failPurge    atomic.Bool
+	purges       atomic.Int32
+	skew         atomic.Int64
 	gate         atomic.Pointer[gate]
+	swapGate     atomic.Pointer[gate]
+	headsGate    atomic.Pointer[gate]
+	landGate     atomic.Pointer[gate]
+	leaderEnd    atomic.Pointer[chan struct{}]
+}
+
+func holdAt(ctx context.Context, p *atomic.Pointer[gate]) error {
+	if g := p.Load(); g != nil {
+		return g.hold(ctx)
+	}
+	return nil
 }
 
 type delMeta struct {
@@ -68,7 +83,39 @@ type delMeta struct {
 	sw *delSwitches
 }
 
+func (m delMeta) SwapRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
+	if err := holdAt(ctx, &m.sw.swapGate); err != nil {
+		return meta.Ref{}, err
+	}
+	return m.Store.SwapRef(ctx, ws, epoch, repo, name, expect, sha)
+}
+
+func (m delMeta) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo string, expect int64, heads []string) (meta.OpHeads, error) {
+	if err := holdAt(ctx, &m.sw.headsGate); err != nil {
+		return meta.OpHeads{}, err
+	}
+	return m.Store.SwapOpHeads(ctx, ws, epoch, repo, expect, heads)
+}
+
+func (m delMeta) LandRef(ctx context.Context, mv meta.LandMove, owner string, now time.Time) (meta.Ref, error) {
+	if err := holdAt(ctx, &m.sw.landGate); err != nil {
+		return meta.Ref{}, err
+	}
+	return m.Store.LandRef(ctx, mv, owner, now)
+}
+
+func (m delMeta) AcquireLandLease(ctx context.Context, repo, ref, owner string, now, until time.Time) (time.Time, error) {
+	got, err := m.Store.AcquireLandLease(ctx, repo, ref, owner, now, until)
+	if errors.Is(err, meta.ErrRepoDeleted) {
+		if end := m.sw.leaderEnd.Swap(nil); end != nil {
+			close(*end)
+		}
+	}
+	return got, err
+}
+
 func (m delMeta) PurgeRepo(ctx context.Context, repo string, limit int, after string) (meta.PurgeResult, error) {
+	m.sw.purges.Add(1)
 	if m.sw.failPurge.CompareAndSwap(true, false) {
 		return meta.PurgeResult{}, errors.New("database down")
 	}
@@ -90,10 +137,8 @@ func (b delBucket) Delete(ctx context.Context, key, version string) error {
 }
 
 func (b delBucket) Create(ctx context.Context, key string, data []byte) (bool, error) {
-	if g := b.sw.gate.Load(); g != nil {
-		if err := g.hold(ctx); err != nil {
-			return false, err
-		}
+	if err := holdAt(ctx, &b.sw.gate); err != nil {
+		return false, err
 	}
 	return b.Store.Create(ctx, key, data)
 }
@@ -122,7 +167,7 @@ func newDelShared(t *testing.T) *delShared {
 	clk := quartz.NewMock(t)
 	clk.Set(time.Now())
 	bkt := bucket.Store(delBucket{mem.New(), sw})
-	srv := server.New(server.Config{Meta: delMeta{db, sw}, Bucket: bkt, Verifier: verifier, Clock: clk, Compaction: server.CompactionConfig{Interval: sweepEvery, Grace: sweepGrace}})
+	srv := server.New(server.Config{Meta: delMeta{db, sw}, Bucket: bkt, Verifier: verifier, Clock: clk, Compaction: server.CompactionConfig{Interval: sweepEvery, Grace: sweepGrace}, Now: func() time.Time { return time.Now().Add(time.Duration(sw.skew.Load())) }})
 	hs := httptest.NewServer(srv.Handler())
 	sweep, stop := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -133,7 +178,7 @@ func newDelShared(t *testing.T) *delShared {
 	go func() { srv.Sweep(sweep); close(done) }()
 	trap.MustWait(ctx).MustRelease(ctx)
 	ts := &testserver.Server{URL: hs.URL, Operator: grant.Signer{Kid: "cp", Key: cpKey}, Node: grant.Signer{Kid: "node", Key: nodeKey}, Expire: time.Now().Add(time.Hour)}
-	s := &delShared{base: &env{Server: ts, Stack: testhook.Stack{Meta: db, Bucket: bkt, Verifier: verifier}, url: hs.URL, cp: ts.Operator, node: ts.Node}, clk: clk, sw: sw}
+	s := &delShared{base: &env{Server: ts, Stack: testhook.Stack{Meta: db, Bucket: bkt, Verifier: verifier}, url: hs.URL, cp: ts.Operator, node: ts.Node}, srv: srv, clk: clk, sw: sw}
 	keeper := s.rig(t, "keep")
 	s.otherText = keeper.repo(false)
 	s.keep, _ = bkt.List(ctx, "", "", 1<<20)
@@ -406,121 +451,274 @@ func (g *gate) hold(ctx context.Context) error {
 	}
 }
 
+// holdOn arms a gate on p for the rest of the case.
+func holdOn(t *testing.T, p *atomic.Pointer[gate]) *gate {
+	g := &gate{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	p.Store(g)
+	g.armed.Store(true)
+	t.Cleanup(func() { p.Store(nil) })
+	return g
+}
+
+func (r *delRig) mainRef() meta.Ref {
+	ref, _ := r.Meta.Ref(r.t.Context(), r.text, "main")
+	return ref
+}
+
+// assertUntouched checks that a writer that the tombstone overtook left no key, no event and no move of main.
+func (r *delRig) assertUntouched(keys []string, events int, main meta.Ref) {
+	if got := r.keys(); !slices.Equal(got, keys) {
+		r.t.Errorf("keys after the held writer = %v, want %v", got, keys)
+	}
+	r.assertNoWrite(events, main)
+}
+
+func (r *delRig) assertNoWrite(events int, main meta.Ref) {
+	if n := r.events()[r.text]; n != events {
+		r.t.Errorf("events = %d, want %d", n, events)
+	}
+	if got := r.mainRef(); got != main {
+		r.t.Errorf("main = %+v, want %+v", got, main)
+	}
+}
+
+// assertNoNewKey checks that every key is one that existed before the held writer: the writer may also take the keys
+// of the deleted repository.
+func (r *delRig) assertNoNewKey(before []string) {
+	for _, k := range r.keys() {
+		if !slices.Contains(before, k) {
+			r.t.Errorf("the held writer left the key %s", k)
+		}
+	}
+}
+
+func (s *delShared) removes(t *testing.T) {
+	r := s.rig(t, "main")
+	r.text = r.repo(true)
+	_, err := r.op.DeleteRepo(t.Context(), "nope")
+	refuses(t, err, client.ErrNotFound, 404)
+	r.deleteRoute(false)
+	r.deleteRoute(false)
+	r.assertClosed()
+	dels, _ := r.Meta.RepoDeletions(t.Context())
+	if len(dels) != 1 || dels[0].Repo != r.text || !dels[0].FinishedAt.IsZero() {
+		t.Fatalf("tombstones = %+v, want one unfinished for %s", dels, r.text)
+	}
+	r.pass(sweepEvery)
+	r.assertGone()
+	r.deleteRoute(false)
+	for range int(sweepGrace/sweepEvery) - 1 {
+		r.pass(sweepEvery)
+		r.deleteRoute(false)
+	}
+	r.pass(sweepEvery)
+	r.deleteRoute(true)
+	r.assertGone()
+	if dels, _ := r.Meta.RepoDeletions(t.Context()); len(dels) != 0 {
+		t.Errorf("unfinished tombstones after 204: %+v", dels)
+	}
+}
+
+func (s *delShared) failedBucketDelete(t *testing.T) {
+	r := s.rig(t, "bucket")
+	r.text = r.repo(true)
+	s.sw.deletes.Store(0)
+	s.sw.failDeleteAt.Store(3)
+	defer s.sw.failDeleteAt.Store(0)
+	r.deleteRoute(false)
+	r.pass(sweepEvery)
+	if len(r.keys()) <= len(r.keep) {
+		t.Fatal("the failed delete left no key of the repository")
+	}
+	r.pass(sweepEvery)
+	r.assertGone()
+	r.finish()
+}
+
+func (s *delShared) failedPurge(t *testing.T) {
+	r := s.rig(t, "purge")
+	r.text = r.repo(true)
+	s.sw.failPurge.Store(true)
+	r.deleteRoute(false)
+	r.pass(sweepEvery)
+	if refs, _ := r.Meta.Refs(t.Context(), r.text); len(refs) == 0 {
+		t.Fatal("the failed purge removed the refs")
+	}
+	r.pass(sweepEvery)
+	r.assertGone()
+	r.finish()
+}
+
+func (s *delShared) pagedPurge(t *testing.T) {
+	r := s.rig(t, "pages")
+	r.text = r.repo(true)
+	server.SetSweepRows(s.srv, 1)
+	defer server.SetSweepRows(s.srv, 0)
+	r.deleteRoute(false)
+	var pages int
+	for range 100 {
+		s.sw.purges.Store(0)
+		r.pass(sweepEvery)
+		n := int(s.sw.purges.Load())
+		if n > 1 {
+			t.Fatalf("one pass called PurgeRepo %d times, want at most 1", n)
+		}
+		pages += n
+		if done, err := r.op.DeleteRepo(t.Context(), r.path); err != nil {
+			t.Fatal(err)
+		} else if done {
+			break
+		}
+	}
+	if pages < 3 {
+		t.Errorf("the repository took %d pages, want more than the refs, workspaces and lands of one page", pages)
+	}
+	r.assertGone()
+}
+
+func (s *delShared) heldNodeWrites(t *testing.T) {
+	r := s.rig(t, "node")
+	r.text = r.repo(true)
+	ctx := t.Context()
+	node := r.Client(r.NodeGrant(t, r.ws, 1, r.text))
+	writes := []struct {
+		gate *atomic.Pointer[gate]
+		do   func() error
+	}{
+		{&s.sw.swapGate, func() error { _, err := node.SwapRef(ctx, "n", 0, r.child); return err }},
+		{&s.sw.headsGate, func() error { _, err := node.SwapOpHeads(ctx, 1, []string{delOp}); return err }},
+		{&s.sw.gate, func() error { return node.PutOp(ctx, "operations", "fedcba9876543210", []byte("x")) }},
+	}
+	keys, events, main := r.keys(), r.events()[r.text], r.mainRef()
+	results := make(chan error, len(writes))
+	var gates []*gate
+	for _, w := range writes {
+		g := holdOn(t, w.gate)
+		gates = append(gates, g)
+		go func() { results <- w.do() }()
+		<-g.entered
+	}
+	r.deleteRoute(false)
+	for _, g := range gates {
+		close(g.release)
+	}
+	for range writes {
+		refuses(t, <-results, client.ErrUnauthorized, 401)
+	}
+	r.assertUntouched(keys, events, main)
+	if _, err := r.Meta.Ref(ctx, r.text, "n"); !errors.Is(err, meta.ErrNotFound) {
+		t.Errorf("ref n = %v, want ErrNotFound", err)
+	}
+	r.pass(sweepEvery)
+	r.assertGone()
+	r.finish()
+}
+
+func (s *delShared) overtakenCreate(t *testing.T) {
+	r := s.rig(t, "again")
+	ctx := t.Context()
+	g := holdOn(t, &s.sw.gate)
+	first := make(chan error, 1)
+	go func() {
+		_, err := r.op.CreateRepoWithID(ctx, "id-again-repo", "w", "o1")
+		first <- err
+	}()
+	<-g.entered
+	s.sw.skew.Store(int64(time.Minute))
+	defer s.sw.skew.Store(0)
+	path, err := r.op.CreateRepoWithID(ctx, "id-again-repo", "w", "o1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.path, r.text = path, "native:"+path
+	r.deleteRoute(false)
+	held := r.keys()
+	close(g.release)
+	refuses(t, <-first, client.ErrRepoDeleted, 410)
+	for _, k := range r.keys() {
+		if !slices.Contains(held, k) {
+			t.Errorf("the overtaken create left the key %s", k)
+		}
+	}
+	r.pass(sweepEvery)
+	if got := r.keys(); !slices.Equal(got, r.keep) {
+		t.Errorf("keys after the sweep = %v, want %v", got, r.keep)
+	}
+	r.finish()
+}
+
+func (s *delShared) heldPush(t *testing.T) {
+	r := s.rig(t, "push")
+	r.text = r.repo(true)
+	var o objSet
+	o.commit(map[string]string{"p": "push"}, "", "push", r.child)
+	pack, idx, _ := gitpack.Build(o.objs)
+	sum := sha256.Sum256(pack)
+	keys, events, main := r.keys(), r.events()[r.text], r.mainRef()
+	g := holdOn(t, &s.sw.gate)
+	result := make(chan error, 1)
+	go func() {
+		result <- r.Client(r.ImportGrant(t, r.text)).ImportPack(t.Context(), hex.EncodeToString(sum[:]), idx, pack)
+	}()
+	<-g.entered
+	r.deleteRoute(false)
+	close(g.release)
+	refuses(t, <-result, client.ErrNotFound, 404)
+	r.assertUntouched(keys, events, main)
+	r.pass(sweepEvery)
+	r.assertGone()
+	r.finish()
+}
+
+// heldLand returns the case of a land whose leader stops at p while the tombstone commits.
+func (s *delShared) heldLand(name string, p *atomic.Pointer[gate]) func(*testing.T) {
+	return func(t *testing.T) {
+		r := s.rig(t, name)
+		r.text = r.repo(true)
+		ctx := t.Context()
+		var o objSet
+		head := o.commit(map[string]string{"h": "held"}, "", "held", r.main)
+		o.upload(t, r.env, r.text)
+		keys, events, main := r.keys(), r.events()[r.text], r.mainRef()
+		g := holdOn(t, p)
+		result := make(chan error, 1)
+		go func() {
+			_, err := r.Client(r.MergeGrant(t, r.text)).Land(ctx, r.text, api.LandRequest{ID: "land-held", Ref: "main", Base: r.main, Head: head})
+			result <- err
+		}()
+		<-g.entered
+		r.deleteRoute(false)
+		r.releaseLeader(g)
+		r.assertNoNewKey(keys)
+		r.assertNoWrite(events, main)
+		r.pass(sweepEvery)
+		var ce *client.Error
+		if err := <-result; !errors.As(err, &ce) || ce.Status != 404 && ce.Status != 504 {
+			t.Errorf("held land = %v, want 404 or 504", err)
+		}
+		r.assertGone()
+		r.finish()
+	}
+}
+
+// releaseLeader lets the held leader go and returns when it has met the tombstone at its next claim.
+func (r *delRig) releaseLeader(g *gate) {
+	end := make(chan struct{})
+	r.sw.leaderEnd.Store(&end)
+	close(g.release)
+	<-end
+}
+
 func TestRepoDelete(t *testing.T) {
 	t.Parallel()
 	s := newDelShared(t)
-	t.Run("removes everything and finishes after the grace", func(t *testing.T) {
-		r := s.rig(t, "main")
-		r.text = r.repo(true)
-		_, err := r.op.DeleteRepo(t.Context(), "nope")
-		refuses(t, err, client.ErrNotFound, 404)
-		r.deleteRoute(false)
-		r.deleteRoute(false)
-		r.assertClosed()
-		dels, _ := r.Meta.RepoDeletions(t.Context())
-		if len(dels) != 1 || dels[0].Repo != r.text || !dels[0].FinishedAt.IsZero() {
-			t.Fatalf("tombstones = %+v, want one unfinished for %s", dels, r.text)
-		}
-		r.pass(sweepEvery)
-		r.assertGone()
-		r.deleteRoute(false)
-		for range int(sweepGrace/sweepEvery) - 1 {
-			r.pass(sweepEvery)
-			r.deleteRoute(false)
-		}
-		r.pass(sweepEvery)
-		r.deleteRoute(true)
-		r.assertGone()
-		if dels, _ := r.Meta.RepoDeletions(t.Context()); len(dels) != 0 {
-			t.Errorf("unfinished tombstones after 204: %+v", dels)
-		}
-	})
-	t.Run("continues after a failed bucket delete", func(t *testing.T) {
-		r := s.rig(t, "bucket")
-		r.text = r.repo(true)
-		s.sw.deletes.Store(0)
-		s.sw.failDeleteAt.Store(3)
-		defer s.sw.failDeleteAt.Store(0)
-		r.deleteRoute(false)
-		r.pass(sweepEvery)
-		if len(r.keys()) <= len(r.keep) {
-			t.Fatal("the failed delete left no key of the repository")
-		}
-		r.pass(sweepEvery)
-		r.assertGone()
-		r.finish()
-	})
-	t.Run("continues after a failed purge", func(t *testing.T) {
-		r := s.rig(t, "purge")
-		r.text = r.repo(true)
-		s.sw.failPurge.Store(true)
-		r.deleteRoute(false)
-		r.pass(sweepEvery)
-		if refs, _ := r.Meta.Refs(t.Context(), r.text); len(refs) == 0 {
-			t.Fatal("the failed purge removed the refs")
-		}
-		r.pass(sweepEvery)
-		r.assertGone()
-		r.finish()
-	})
-	writers := []struct {
-		name       string
-		sweepFirst bool
-		prepare    func(r *delRig) func() error
-	}{
-		{"push", false, func(r *delRig) func() error {
-			var o objSet
-			o.commit(map[string]string{"p": "push"}, "", "push", r.child)
-			pack, idx, _ := gitpack.Build(o.objs)
-			sum := sha256.Sum256(pack)
-			return func() error {
-				return r.Client(r.ImportGrant(r.t, r.text)).ImportPack(r.t.Context(), hex.EncodeToString(sum[:]), idx, pack)
-			}
-		}},
-		{"land", true, func(r *delRig) func() error {
-			var o objSet
-			held := o.commit(map[string]string{"h": "held"}, "", "held", r.main)
-			o.upload(r.t, r.env, r.text)
-			return func() error {
-				_, err := r.Client(r.MergeGrant(r.t, r.text)).Land(r.t.Context(), r.text, api.LandRequest{ID: "land-held", Ref: "main", Base: r.main, Head: held})
-				return err
-			}
-		}},
-	}
-	for _, w := range writers {
-		t.Run("fails a "+w.name+" held across the tombstone", func(t *testing.T) {
-			r := s.rig(t, w.name)
-			r.text = r.repo(true)
-			g := &gate{entered: make(chan struct{}, 1), release: make(chan struct{})}
-			write := w.prepare(r)
-			keys, events := r.keys(), r.events()[r.text]
-			main, _ := r.Meta.Ref(t.Context(), r.text, "main")
-			s.sw.gate.Store(g)
-			defer s.sw.gate.Store(nil)
-			g.armed.Store(true)
-			result := make(chan error, 1)
-			go func() { result <- write() }()
-			<-g.entered
-			r.deleteRoute(false)
-			close(g.release)
-			if w.sweepFirst {
-				r.pass(sweepEvery)
-			}
-			refuses(t, <-result, client.ErrNotFound, 404)
-			if !w.sweepFirst {
-				if got := r.keys(); !slices.Equal(got, keys) {
-					t.Errorf("keys after the held writer = %v, want %v", got, keys)
-				}
-				if n := r.events()[r.text]; n != events {
-					t.Errorf("events = %d, want %d", n, events)
-				}
-				if got, err := r.Meta.Ref(t.Context(), r.text, "main"); err != nil || got != main {
-					t.Errorf("main = %+v, %v, want %+v", got, err, main)
-				}
-				r.pass(sweepEvery)
-			}
-			r.assertGone()
-			r.finish()
-		})
-	}
+	t.Run("removes everything and finishes after the grace", s.removes)
+	t.Run("continues after a failed bucket delete", s.failedBucketDelete)
+	t.Run("continues after a failed purge", s.failedPurge)
+	t.Run("purges one page of rows for each pass", s.pagedPurge)
+	t.Run("answers 401 to node writes held across the tombstone", s.heldNodeWrites)
+	t.Run("answers 410 to a create that a delete overtook", s.overtakenCreate)
+	t.Run("fails a push held across the tombstone", s.heldPush)
+	t.Run("fails a land held at the objects", s.heldLand("land", &s.sw.gate))
+	t.Run("fails a land held before the ref move", s.heldLand("between", &s.sw.landGate))
 }

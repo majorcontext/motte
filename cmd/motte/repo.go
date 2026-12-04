@@ -62,7 +62,7 @@ const repoPollEvery = 2 * time.Second
 // runRepo is `motte repo create [--owner OWNER] NAME` and `motte repo delete [--wait] REPO`. It returns the exit code.
 func runRepo(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "delete" {
-		return runRepoDelete(ctx, args[1:], getenv, stdout, stderr, repoPollEvery)
+		return runRepoDelete(ctx, args[1:], getenv, stdout, stderr, clock.Real())
 	}
 	fs := flag.NewFlagSet("repo create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -87,7 +87,7 @@ func runRepo(ctx context.Context, args []string, getenv func(string) string, std
 
 // runRepoDelete calls the delete route once and prints the state. With --wait it repeats the call every poll until the
 // delete has finished. A repeat of the command reports the state with a new grant.
-func runRepoDelete(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer, poll time.Duration) int {
+func runRepoDelete(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer, clk clock.Clock) int {
 	fs := flag.NewFlagSet("repo delete", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	wait := fs.Bool("wait", false, "repeat until the delete has finished")
@@ -118,7 +118,7 @@ func runRepoDelete(ctx context.Context, args []string, getenv func(string) strin
 			fmt.Fprintln(stdout, "deleting "+path)
 			return 0
 		}
-		if clock.Wait(ctx, clock.Real(), poll) != nil {
+		if clock.Wait(ctx, clk, repoPollEvery) != nil {
 			return 1
 		}
 	}

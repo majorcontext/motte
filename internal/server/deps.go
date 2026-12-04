@@ -35,7 +35,7 @@ type objects interface {
 	MaintStats() store.MaintStats
 	GetOp(ctx context.Context, ws string, kind store.OpKind, id string) ([]byte, error)
 	PutOpLive(ctx context.Context, ws string, kind store.OpKind, id string, data []byte, live func(context.Context) error) error
-	WithRepoLock(repo store.Repo, f func() error) error
+	WithRepoLock(ctx context.Context, repo store.Repo, f func() error) error
 }
 
 func refView(r meta.Ref) api.Ref {

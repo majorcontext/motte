@@ -11,3 +11,6 @@ func HoldBudget(t testing.TB, s *Server, n int64) {
 	}
 	t.Cleanup(release)
 }
+
+// SetSweepRows sets the page of rows that a sweep pass purges. Zero restores the default.
+func SetSweepRows(s *Server, n int) { s.sweepPage.Store(int64(n)) }

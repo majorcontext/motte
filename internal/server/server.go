@@ -68,6 +68,7 @@ type Server struct {
 	events     EventsConfig
 	lands      LandsConfig
 	compaction CompactionConfig
+	sweepPage  atomic.Int64
 	landing    landing
 	hub        *landHub
 	wake       chan struct{}

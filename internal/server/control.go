@@ -60,6 +60,9 @@ func (s *Server) createRepo(w http.ResponseWriter, r *http.Request, _ call) erro
 	}
 	names, err := s.objects.PutObjects(r.Context(), store.Repo{Prefix: repos.Prefix, Path: path}, repos.RootObjects(s.now()))
 	if err != nil {
+		if req.ID != "" && errors.Is(err, meta.ErrRepoDeleted) {
+			return errIDDeleted
+		}
 		return err
 	}
 	if err := s.index.CreateRepo(r.Context(), meta.Repo{Path: path, Name: name, Owner: req.Owner}, repos.Text(path), names[1].String()); err != nil {

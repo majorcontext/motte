@@ -19,6 +19,7 @@ import (
 	"github.com/majorcontext/motte/grant"
 	"github.com/majorcontext/motte/internal/repos"
 	"github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/meta"
 )
 
 var tracer = otel.Tracer("github.com/majorcontext/motte/internal/server")
@@ -109,6 +110,9 @@ func (s *Server) register(mux *http.ServeMux, pattern string, fn handlerFunc, sc
 			err = fn(sw, r, c)
 		}
 		if err != nil {
+			if c.claims.Scope == grant.ScopeNode && errors.Is(err, meta.ErrRepoDeleted) {
+				err = errUnauthorized
+			}
 			if challenge != "" && errors.Is(err, errUnauthorized) {
 				sw.Header().Set("WWW-Authenticate", challenge)
 			}

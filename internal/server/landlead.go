@@ -356,6 +356,9 @@ func (b *batchRun) attempt(ctx context.Context) (retry bool, err error) {
 		return true, nil
 	case errors.Is(err, meta.ErrLeaseHeld):
 		return false, errLeaseLost
+	case errors.Is(err, meta.ErrRepoDeleted):
+		s.purgeDeleted(ctx, b.repo)
+		return false, err
 	case err != nil:
 		return false, err
 	}
