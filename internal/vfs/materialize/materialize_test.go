@@ -3,6 +3,7 @@ package materialize
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -28,6 +29,14 @@ func (s oneFile) TreeBulk(context.Context, gitpack.SHA, int) ([]*store.Tree, err
 	return []*store.Tree{store.NewTree(s.tree, []store.Entry{s.e})}, nil
 }
 
+func (s oneFile) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	out := make([][]byte, len(shas))
+	for i := range out {
+		out[i] = s.body
+	}
+	return out, nil
+}
+
 func (s oneFile) OpenBlob(context.Context, gitpack.SHA) (int64, io.ReadCloser, error) {
 	return int64(len(s.body)), io.NopCloser(bytes.NewReader(s.body)), nil
 }
@@ -44,6 +53,37 @@ func TestMaterializeStreamsAFileOverTheMemoryLimit(t *testing.T) {
 		got, rerr := os.ReadFile(filepath.Join(dir, "big.bin"))
 		if (err == nil) != bytes.Equal(body, big) || (err == nil) != (rerr == nil) || err == nil && !bytes.Equal(got, big) {
 			t.Errorf("write of %d bytes: %v, read %v: want the file only for the right bytes", len(body), err, rerr)
+		}
+	}
+}
+
+// The marker names a commit as complete, so Materialize must flush the checkout first and write no marker when
+// the flush fails.
+func TestMaterializeFlushesBeforeTheMarkerAndWritesNoMarkerOnFailure(t *testing.T) {
+	body := []byte("x")
+	e := store.Entry{Name: "f", Mode: 0o100644, SHA: gitpack.Hash(gitpack.Blob, body), Size: 1}
+	st := oneFile{e: e, body: body}
+	for _, flushErr := range []error{nil, errors.New("flush failed")} {
+		dir := t.TempDir()
+		dest, marker := filepath.Join(dir, "co"), filepath.Join(dir, "marker")
+		var flushed string
+		var markerAtFlush, fileAtFlush bool
+		old := syncFS
+		syncFS = func(root string) error {
+			flushed = root
+			_, merr := os.Stat(marker)
+			_, ferr := os.Stat(filepath.Join(root, "f"))
+			markerAtFlush, fileAtFlush = merr == nil, ferr == nil
+			return flushErr
+		}
+		err := Materialize(t.Context(), st, gitpack.Hash(gitpack.Commit, []byte("c")), dest, marker, os.Getuid(), os.Getgid())
+		syncFS = old
+		_, merr := os.Stat(marker)
+		if flushed != dest || markerAtFlush || !fileAtFlush {
+			t.Errorf("flush of %q with marker=%v file=%v, want the checkout flushed after its files and before the marker", flushed, markerAtFlush, fileAtFlush)
+		}
+		if (err != nil) != (flushErr != nil) || (merr == nil) != (flushErr == nil) {
+			t.Errorf("flush error %v: Materialize = %v, marker stat = %v, want a marker only after a good flush", flushErr, err, merr)
 		}
 	}
 }

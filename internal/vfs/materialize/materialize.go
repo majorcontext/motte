@@ -214,7 +214,8 @@ func writeMarker(marker string, commit gitpack.SHA) error {
 	return syncDir(filepath.Dir(marker))
 }
 
-// syncFS writes the checkout to disk before the marker records it; only Linux can sync a whole file system.
+// syncFS writes the checkout to disk before the marker records it. Linux syncs the whole file system and macOS each
+// entry; another system has no sync.
 var syncFS = func(string) error { return nil }
 
 func syncDir(dir string) error {
