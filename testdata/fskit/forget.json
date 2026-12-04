@@ -1,0 +1,13 @@
+{
+  "group": "forget",
+  "steps": [
+    {"name": "hello", "request": {"id": 1, "op": "hello", "proto": 1, "os": "26.7.3", "api": "v2"}, "answer": {"id": 1, "proto": 1, "boot": "b1", "max_frame": 9437184, "root": 2}},
+    {"name": "lookup a", "request": {"id": 2, "op": "lookup", "dir": 2, "name": "YQ=="}, "answer": {"id": 2, "node": 3, "attr": {"ino": "*", "type": "file", "mode": 420, "nlink": 1, "uid": 1000, "gid": 1000, "size": 1, "alloc": 4096, "atime": [1700000000, 0], "mtime": [1700000000, 0], "ctime": [1700000000, 0], "btime": [1700000000, 0], "flags": 0, "parent": "*"}}},
+    {"name": "forget it", "request": {"id": 3, "op": "forget", "node": 3}, "answer": {"id": 3}},
+    {"name": "getattr after forget", "request": {"id": 4, "op": "getattr", "node": 3}, "answer": {"id": 4, "err": "ESTALE", "msg": "*"}},
+    {"name": "lookup a again", "request": {"id": 5, "op": "lookup", "dir": 2, "name": "YQ=="}, "answer": {"id": 5, "node": 4, "attr": {"ino": "*", "type": "file", "mode": 420, "nlink": 1, "uid": 1000, "gid": 1000, "size": 1, "alloc": 4096, "atime": [1700000000, 0], "mtime": [1700000000, 0], "ctime": [1700000000, 0], "btime": [1700000000, 0], "flags": 0, "parent": "*"}}},
+    {"name": "forget of a handle that is not held", "request": {"id": 6, "op": "forget", "node": 99}, "answer": {"id": 6}},
+    {"name": "forget of the root", "request": {"id": 7, "op": "forget", "node": 2}, "answer": {"id": 7}},
+    {"name": "the root is still held", "request": {"id": 8, "op": "getattr", "node": 2, "want": ["type"]}, "answer": {"id": 8, "attr": {"type": "dir"}}}
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "group": "io",
+  "steps": [
+    {"name": "hello", "request": {"id": 1, "op": "hello", "proto": 1, "os": "26.7.3", "api": "v2"}, "answer": {"id": 1, "proto": 1, "boot": "b1", "max_frame": 9437184, "root": 2}},
+    {"name": "lookup a", "request": {"id": 2, "op": "lookup", "dir": 2, "name": "YQ=="}, "answer": {"id": 2, "node": 3, "attr": {"ino": "*", "type": "file", "mode": 420, "nlink": 1, "uid": 1000, "gid": 1000, "size": 1, "alloc": 4096, "atime": [1700000000, 0], "mtime": [1700000000, 0], "ctime": [1700000000, 0], "btime": [1700000000, 0], "flags": 0, "parent": "*"}}},
+    {"name": "lookup d", "request": {"id": 3, "op": "lookup", "dir": 2, "name": "ZA=="}, "answer": {"id": 3, "node": 4, "attr": {"ino": "*", "type": "dir", "mode": 493, "nlink": 2, "uid": 1000, "gid": 1000, "size": 4096, "alloc": 4096, "atime": [1700000000, 0], "mtime": [1700000000, 0], "ctime": [1700000000, 0], "btime": [1700000000, 0], "flags": 0, "parent": "*"}}},
+    {"name": "open", "request": {"id": 4, "op": "open", "node": 3, "flags": 1}, "answer": {"id": 4}},
+    {"name": "read", "request": {"id": 5, "op": "read", "node": 3, "length": 16}, "answer": {"id": 5}, "answer_body": "QQ=="},
+    {"name": "write", "request": {"id": 6, "op": "write", "node": 3, "offset": 1}, "body": "Wg==", "answer": {"id": 6, "n": 1}},
+    {"name": "read after the write", "request": {"id": 7, "op": "read", "node": 3, "length": 16}, "answer": {"id": 7}, "answer_body": "QVo="},
+    {"name": "read of a range inside the file", "request": {"id": 8, "op": "read", "node": 3, "offset": 1, "length": 1}, "answer": {"id": 8}, "answer_body": "Wg=="},
+    {"name": "read past the end", "request": {"id": 9, "op": "read", "node": 3, "offset": 5, "length": 4}, "answer": {"id": 9}},
+    {"name": "write of no bytes", "request": {"id": 10, "op": "write", "node": 3, "offset": 2}, "answer": {"id": 10, "n": 0}},
+    {"name": "close", "request": {"id": 11, "op": "close", "node": 3}, "answer": {"id": 11}},
+    {"name": "open of a directory", "request": {"id": 12, "op": "open", "node": 4}, "answer": {"id": 12, "err": "EISDIR", "msg": "*"}},
+    {"name": "read of a directory", "request": {"id": 13, "op": "read", "node": 4, "length": 1}, "answer": {"id": 13, "err": "EISDIR", "msg": "*"}},
+    {"name": "write to a directory", "request": {"id": 14, "op": "write", "node": 4}, "body": "eA==", "answer": {"id": 14, "err": "EISDIR", "msg": "*"}},
+    {"name": "write past the file size limit", "request": {"id": 15, "op": "write", "node": 3, "offset": 268435456}, "body": "eA==", "answer": {"id": 15, "err": "EFBIG", "msg": "*"}},
+    {"name": "write of a body over 8 MiB", "request": {"id": 16, "op": "write", "node": 3}, "body_len": 8388609, "answer": {"id": 16, "err": "EINVAL", "msg": "*"}},
+    {"name": "read of a length over 8 MiB", "request": {"id": 17, "op": "read", "node": 3, "length": 8388609}, "answer": {"id": 17, "err": "EINVAL", "msg": "*"}},
+    {"name": "read of a negative length", "request": {"id": 18, "op": "read", "node": 3, "length": -1}, "answer": {"id": 18, "err": "EINVAL", "msg": "*"}},
+    {"name": "read of a stale handle", "request": {"id": 19, "op": "read", "node": 99, "length": 1}, "answer": {"id": 19, "err": "ESTALE", "msg": "*"}}
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "group": "frame",
+  "steps": [
+    {"name": "hello", "request": {"id": 1, "op": "hello", "proto": 1, "os": "26.7.3", "api": "v2"}, "answer": {"id": 1, "proto": 1, "boot": "b1", "max_frame": 9437184, "root": 2}},
+    {"name": "an op that does not exist", "request": {"id": 2, "op": "link", "node": 3, "dir": 2, "name": "bA=="}, "answer": {"id": 2, "err": "ENOTSUP", "msg": "*"}},
+    {"name": "a header that is no JSON", "raw_header": "not json", "answer": {"id": 0, "err": "EINVAL", "msg": "*"}},
+    {"name": "a body over the limit keeps the connection", "request": {"id": 4, "op": "write", "node": 3}, "body_len": 8388609, "answer": {"id": 4, "err": "EINVAL", "msg": "*"}},
+    {"name": "the connection still answers", "request": {"id": 5, "op": "sync"}, "answer": {"id": 5}},
+    {"name": "a frame over 9 MiB ends the connection", "frame": {"total": 9437185}, "closes": true, "answer": {"id": 0, "err": "EINVAL", "msg": "*"}}
+  ]
+}

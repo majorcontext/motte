@@ -1,0 +1,19 @@
+{
+  "group": "xattr",
+  "steps": [
+    {"name": "hello", "request": {"id": 1, "op": "hello", "proto": 1, "os": "26.7.3", "api": "v2"}, "answer": {"id": 1, "proto": 1, "boot": "b1", "max_frame": 9437184, "root": 2}},
+    {"name": "lookup a", "request": {"id": 2, "op": "lookup", "dir": 2, "name": "YQ=="}, "answer": {"id": 2, "node": 3, "attr": {"ino": "*", "type": "file", "mode": 420, "nlink": 1, "uid": 1000, "gid": 1000, "size": 1, "alloc": 4096, "atime": [1700000000, 0], "mtime": [1700000000, 0], "ctime": [1700000000, 0], "btime": [1700000000, 0], "flags": 0, "parent": "*"}}},
+    {"name": "get of an attribute that the item lacks", "request": {"id": 3, "op": "xattr_get", "node": 3, "name": "dXNlci54"}, "answer": {"id": 3, "err": "ENODATA", "msg": "*"}},
+    {"name": "list of an item with none", "request": {"id": 4, "op": "xattr_list", "node": 3}, "answer": {"id": 4, "names": []}},
+    {"name": "set", "request": {"id": 5, "op": "xattr_set", "node": 3, "name": "dXNlci54"}, "body": "djE=", "answer": {"id": 5}},
+    {"name": "get", "request": {"id": 6, "op": "xattr_get", "node": 3, "name": "dXNlci54"}, "answer": {"id": 6}, "answer_body": "djE="},
+    {"name": "list", "request": {"id": 7, "op": "xattr_list", "node": 3}, "answer": {"id": 7, "names": ["dXNlci54"]}},
+    {"name": "set an empty value", "request": {"id": 8, "op": "xattr_set", "node": 3, "name": "dXNlci54"}, "answer": {"id": 8}},
+    {"name": "an empty value is a value", "request": {"id": 9, "op": "xattr_get", "node": 3, "name": "dXNlci54"}, "answer": {"id": 9}},
+    {"name": "delete", "request": {"id": 10, "op": "xattr_set", "node": 3, "name": "dXNlci54", "delete": true}, "answer": {"id": 10}},
+    {"name": "get after the delete", "request": {"id": 11, "op": "xattr_get", "node": 3, "name": "dXNlci54"}, "answer": {"id": 11, "err": "ENODATA", "msg": "*"}},
+    {"name": "delete of an absent attribute", "request": {"id": 12, "op": "xattr_set", "node": 3, "name": "dXNlci54", "delete": true}, "answer": {"id": 12, "err": "ENODATA", "msg": "*"}},
+    {"name": "set of a name over 255 bytes", "request": {"id": 13, "op": "xattr_set", "node": 3, "name": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQ=="}, "body": "dg==", "answer": {"id": 13, "err": "EINVAL", "msg": "*"}},
+    {"name": "get of a stale handle", "request": {"id": 14, "op": "xattr_get", "node": 99, "name": "dXNlci54"}, "answer": {"id": 14, "err": "ESTALE", "msg": "*"}}
+  ]
+}

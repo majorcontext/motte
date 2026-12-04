@@ -1,0 +1,15 @@
+{
+  "group": "hello",
+  "steps": [
+    {"name": "a request before hello", "request": {"id": 1, "op": "lookup", "dir": 2, "name": "YQ=="}, "answer": {"id": 1, "err": "EINVAL", "msg": "*"}},
+    {"name": "an unknown proto", "request": {"id": 2, "op": "hello", "proto": 2, "api": "v2"}, "answer": {"id": 2, "err": "ENOTSUP", "msg": "*"}},
+    {"name": "an unknown api", "request": {"id": 3, "op": "hello", "proto": 1, "api": "v9"}, "answer": {"id": 3, "err": "EINVAL", "msg": "*"}},
+    {"name": "still no hello", "request": {"id": 4, "op": "lookup", "dir": 2, "name": "YQ=="}, "answer": {"id": 4, "err": "EINVAL", "msg": "*"}},
+    {"name": "hello", "request": {"id": 5, "op": "hello", "proto": 1, "os": "26.7.3", "api": "v2"}, "answer": {"id": 5, "proto": 1, "boot": "b1", "max_frame": 9437184, "root": 2}},
+    {"name": "hello", "request": {"id": 6, "op": "hello", "proto": 1, "os": "26.7.3", "api": "v2"}, "answer": {"id": 6, "proto": 1, "boot": "b1", "max_frame": 9437184, "root": 2}},
+    {"name": "activate", "request": {"id": 7, "op": "activate"}, "answer": {"id": 7, "node": 2, "attr": {"ino": "*", "type": "dir", "mode": "*", "nlink": 2, "uid": 1000, "gid": 1000, "size": 4096, "alloc": 4096, "atime": "*", "mtime": "*", "ctime": "*", "btime": "*", "flags": 0, "parent": 1}}},
+    {"name": "mounted", "request": {"id": 8, "op": "mounted"}, "answer": {"id": 8}},
+    {"name": "deactivate", "request": {"id": 9, "op": "deactivate"}, "answer": {"id": 9}},
+    {"name": "unmounted", "request": {"id": 10, "op": "unmounted"}, "answer": {"id": 10}}
+  ]
+}

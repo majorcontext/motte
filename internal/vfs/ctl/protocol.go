@@ -84,15 +84,19 @@ func invalid(format string, a ...any) failure {
 
 func internal(err error) failure { return newFailure(CodeInternal, err.Error()) }
 
-// storeFail answers an error of a store call: the code of the store answer, or store_unavailable when the call
+// StoreCode is the code of an error of a store call: the code of the store answer, or store_unavailable when the call
 // got no answer.
-func storeFail(err error) failure {
-	code := CodeStoreUnavailable
+func StoreCode(err error) Code {
 	var ce *client.Error
 	if errors.As(err, &ce) && ce.Code != "" {
-		code = Code(ce.Code)
+		return Code(ce.Code)
 	}
-	f := newFailure(code, err.Error())
+	return CodeStoreUnavailable
+}
+
+// storeFail answers an error of a store call with its StoreCode.
+func storeFail(err error) failure {
+	f := newFailure(StoreCode(err), err.Error())
 	if errors.Is(err, client.ErrGenerationConflict) {
 		if ref, ok := client.CurrentRef(err); ok {
 			f.Ref = &ref

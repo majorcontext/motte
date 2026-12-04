@@ -104,6 +104,8 @@ type Request struct {
 	GID   *uint32 `json:"gid,omitempty"`
 	Flags *uint32 `json:"flags,omitempty"`
 
+	// Delete makes xattr_set remove the attribute.
+	Delete bool  `json:"delete,omitempty"`
 	Offset int64 `json:"offset,omitempty"`
 	Length int   `json:"length,omitempty"`
 
@@ -250,3 +252,8 @@ func SocketName(workspace string) string {
 	sum := sha256.Sum256([]byte(workspace))
 	return hex.EncodeToString(sum[:8]) + ".sock"
 }
+
+// Ops lists the ops of a request.
+var Ops = []string{OpHello, OpActivate, OpLookup, OpGetAttr, OpSetAttr, OpReadDir, OpCreate, OpSymlink, OpReadLink,
+	OpRename, OpRemove, OpRead, OpWrite, OpXattrGet, OpXattrSet, OpXattrList, OpOpen, OpClose, OpSync, OpForget,
+	OpMounted, OpUnmounted, OpDeactivate}

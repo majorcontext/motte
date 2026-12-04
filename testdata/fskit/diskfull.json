@@ -1,0 +1,7 @@
+{
+  "group": "diskfull",
+  "steps": [
+    {"name": "hello", "request": {"id": 1, "op": "hello", "proto": 1, "os": "26.7.3", "api": "v2"}, "answer": {"id": 1, "proto": 1, "boot": "b1", "max_frame": 9437184, "root": 2}},
+    {"name": "create on a full disk", "given": "disk_full", "request": {"id": 2, "op": "create", "dir": 2, "type": "file", "name": "bQ==", "mode": 420}, "answer": {"id": 2, "err": "ENOSPC", "msg": "*"}}
+  ]
+}
