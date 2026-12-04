@@ -82,11 +82,21 @@ func (v *VFS) upperChanges(ctx context.Context) ([]ctl.ChangeEntry, ctl.Token, e
 	if err != nil {
 		return nil, tok, err
 	}
+	cs, err := v.ChangesOf(ctx, es, v.upperFS)
+	return cs, tok, err
+}
+
+// UpperBase is the base tree of the mount for upperdir.Scan.
+func (v *VFS) UpperBase() upperdir.BaseTree { return UpperBase(v.c, v.base) }
+
+// ChangesOf lists the files of the dirty entries es that differ from the base tree, with the blob that the
+// upper directory fsys holds for each.
+func (v *VFS) ChangesOf(ctx context.Context, es []upperdir.Entry, fsys upperdir.FS) ([]ctl.ChangeEntry, error) {
 	olds := map[string]store.Entry{}
 	for _, e := range es {
 		be, ok, err := v.baseEntry(ctx, v.rootTree, e.Path)
 		if err != nil {
-			return nil, tok, err
+			return nil, err
 		}
 		switch {
 		case !ok:
@@ -94,22 +104,22 @@ func (v *VFS) upperChanges(ctx context.Context) ([]ctl.ChangeEntry, ctl.Token, e
 			olds[e.Path] = be
 		case e.Kind != upperdir.KindDir || e.Opaque:
 			if err := v.baseLeaves(ctx, be.SHA, e.Path, olds); err != nil {
-				return nil, tok, err
+				return nil, err
 			}
 		}
 	}
-	news, err := v.upperNews(ctx, es, olds)
+	news, err := v.upperNews(ctx, es, olds, fsys)
 	if err != nil {
-		return nil, tok, err
+		return nil, err
 	}
-	return diffEntries(olds, news), tok, nil
+	return diffEntries(olds, news), nil
 }
 
 // upperNews finds the blob of each file and symlink entry in the merged view. An entry with an Origin takes
 // the blob of the base and touches no upper file. The others are read through their parent directory, opened
 // once for all its entries: a file the base has is hashed (at most 2 MiB each and 64 MiB in all), a symlink is
 // read, and any other file only gets its mode and size.
-func (v *VFS) upperNews(ctx context.Context, es []upperdir.Entry, olds map[string]store.Entry) (map[string]store.Entry, error) {
+func (v *VFS) upperNews(ctx context.Context, es []upperdir.Entry, olds map[string]store.Entry, fsys upperdir.FS) (map[string]store.Entry, error) {
 	news := map[string]store.Entry{}
 	byDir := map[string][]upperdir.Entry{}
 	for _, e := range es {
@@ -132,7 +142,7 @@ func (v *VFS) upperNews(ctx context.Context, es []upperdir.Entry, olds map[strin
 	}
 	var hashed int64
 	for _, par := range slices.Sorted(maps.Keys(byDir)) {
-		d, err := v.upperFS.Open(par)
+		d, err := fsys.Open(par)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
