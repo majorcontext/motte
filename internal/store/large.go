@@ -20,6 +20,10 @@ import (
 // largeRangeBytes is the range that a stream of a blob reads from the bucket at a time.
 const largeRangeBytes = 1 << 20
 
+const largeAhead = 4
+
+const LargeAheadBytes = largeAhead * largeRangeBytes
+
 // PutBlob stores the blob sha of size bytes, over gitpack.MaxObjectBytes, which it reads from r, as a pack of its own in a layer of class
 // midx.ClassLarge. It holds the buffers of one deflate and of one bucket upload, never the blob. The blob must hash to
 // sha and have size bytes, else nothing is stored and the answer is ErrInvalid. A blob that repo holds is not stored
@@ -180,9 +184,16 @@ func (v *view) openBlob(ctx context.Context, sha gitpack.SHA, grow func(size int
 	if err != nil {
 		return 0, nil, err
 	}
-	p := e.p.Bind(&largeReader{s: s, ctx: ctx, key: e.b.key, size: e.b.size}).WithLookup(func(name gitpack.SHA) (int64, bool) {
+	sctx, cancel := context.WithCancel(ctx)
+	p := e.p.Bind(&largeReader{s: s, ctx: sctx, key: e.b.key, size: e.b.size}).WithLookup(func(name gitpack.SHA) (int64, bool) {
 		return off, name == sha
 	})
+	streaming := false
+	defer func() {
+		if !streaming {
+			cancel()
+		}
+	}()
 	t, size, rc, err := p.Stream(sha)
 	if errors.Is(err, gitpack.ErrDelta) {
 		var d []byte
@@ -207,19 +218,39 @@ func (v *view) openBlob(ctx context.Context, sha gitpack.SHA, grow func(size int
 		_ = rc.Close()
 		return 0, nil, ErrInvalid
 	}
-	return size, rc, nil
+	streaming = true
+	return size, cancelCloser{rc, cancel}, nil
+}
+
+// cancelCloser ends the reads that a stream started ahead when the stream closes.
+type cancelCloser struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c cancelCloser) Close() error {
+	c.cancel()
+	return c.ReadCloser.Close()
 }
 
 // largeReader reads a pack for one stream: it keeps the last range that it read and reads the next one when a read
-// leaves it. It takes the bytes of each bucket read from the read budget of the service, as a cached read does. One
-// goroutine uses it.
+// leaves it. When it reads a range, it also starts the largeAhead ranges after it, so the reads of one stream overlap.
+// It takes the bytes of each bucket read from the read budget of the service, as a cached read does. One goroutine
+// uses it.
 type largeReader struct {
-	s    *Service
-	ctx  context.Context
-	key  string
-	size int64
-	off  int64
-	buf  []byte
+	s     *Service
+	ctx   context.Context
+	key   string
+	size  int64
+	off   int64
+	buf   []byte
+	ahead map[int64]*largeRange
+}
+
+type largeRange struct {
+	done chan struct{}
+	data []byte
+	err  error
 }
 
 func (r *largeReader) Size() int64 { return r.size }
@@ -242,19 +273,49 @@ func (r *largeReader) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (r *largeReader) fill(at int64) error {
-	k := rangeKey{pack: r.key, off: at, end: min(at+largeRangeBytes, r.size)}
-	cost := min(readBudgetFactor*(k.end-k.off), r.s.readBudget)
-	if err := r.s.rflight.Acquire(r.ctx, cost); err != nil {
-		return err
+	rg := r.start(at)
+	for k := int64(1); k <= largeAhead && at+k*largeRangeBytes < r.size; k++ {
+		r.start(at + k*largeRangeBytes)
 	}
-	defer r.s.rflight.Release(cost)
-	d, err := r.s.readRange(r.ctx, r.s.st, k)
-	if err != nil {
-		return mapNotFound(err)
+	select {
+	case <-rg.done:
+	case <-r.ctx.Done():
+		return r.ctx.Err()
 	}
-	if int64(len(d)) != k.end-k.off {
-		return fmt.Errorf("store: short read of pack %s: %w", r.key, ErrInvalid)
+	delete(r.ahead, at)
+	if rg.err != nil {
+		return rg.err
 	}
-	r.off, r.buf = at, d
+	r.off, r.buf = at, rg.data
 	return nil
+}
+
+func (r *largeReader) start(at int64) *largeRange {
+	if rg, ok := r.ahead[at]; ok {
+		return rg
+	}
+	if r.ahead == nil {
+		r.ahead = map[int64]*largeRange{}
+	}
+	rg := &largeRange{done: make(chan struct{})}
+	r.ahead[at] = rg
+	go func() {
+		defer close(rg.done)
+		k := rangeKey{pack: r.key, off: at, end: min(at+largeRangeBytes, r.size)}
+		cost := min(readBudgetFactor*(k.end-k.off), r.s.readBudget)
+		if rg.err = r.s.rflight.Acquire(r.ctx, cost); rg.err != nil {
+			return
+		}
+		defer r.s.rflight.Release(cost)
+		d, err := r.s.readRange(r.ctx, r.s.st, k)
+		switch {
+		case err != nil:
+			rg.err = mapNotFound(err)
+		case int64(len(d)) != k.end-k.off:
+			rg.err = fmt.Errorf("store: short read of pack %s: %w", r.key, ErrInvalid)
+		default:
+			rg.data = d
+		}
+	}()
+	return rg
 }

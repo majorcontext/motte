@@ -19,8 +19,9 @@ const (
 	// reservePutBlob is one chunk of the bucket writer (16 MiB on Cloud Storage, 8 MiB on S3), the deflate state and
 	// the copy buffers.
 	reservePutBlob = 20 << 20
-	// reserveGetBlob is one range of the stream, the inflate window and its read buffer, and the write buffer.
-	reserveGetBlob = 4 << 20
+	// reserveGetBlob is one range of the stream, the ranges that it reads ahead, the inflate window and its read
+	// buffer, and the write buffer.
+	reserveGetBlob = 4<<20 + store.LargeAheadBytes
 	// largePutRate is the slowest body that a large PUT waits for, in bytes each second, beyond uploadTimeout.
 	largePutRate = 1 << 20
 )
