@@ -17,6 +17,8 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/lower"
 	"github.com/majorcontext/motte/internal/vfs/merged"
 	"github.com/majorcontext/motte/internal/vfs/store"
+	"github.com/majorcontext/motte/internal/vfs/transport"
+	"github.com/majorcontext/motte/internal/vfs/transport/direct"
 	"github.com/majorcontext/motte/internal/vfs/upperstore"
 )
 
@@ -144,15 +146,15 @@ func newFx(t *testing.T, leaves map[string]string) *fx {
 func (x *fx) open() {
 	x.t.Helper()
 	x.boots++
-	f, err := merged.Open(x.t.Context(), merged.Options{Base: x.base, Disk: x.disk, Dir: "/u", Boot: fmt.Sprint("b", x.boots), Clock: x.clk, UID: 501, GID: 20, Hook: func(p merged.Point) {
+	att, err := direct.Transport{Merged: merged.Options{Base: x.base, Disk: x.disk, Dir: "/u", Boot: fmt.Sprint("b", x.boots), Clock: x.clk, UID: 501, GID: 20, Hook: func(p merged.Point) {
 		if x.hook != nil {
 			x.hook(p)
 		}
-	}})
+	}}}.Attach(x.t.Context(), transport.Workspace{})
 	if err != nil {
 		x.t.Fatal(err)
 	}
-	x.fs = f
+	x.fs = att.(*direct.Attachment).FS()
 }
 
 // crash stops the disk as mode says and opens the file system again, as a new process does.
