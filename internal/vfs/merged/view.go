@@ -1,0 +1,220 @@
+package merged
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"strings"
+
+	"github.com/majorcontext/motte/internal/vfs/ctl"
+	"github.com/majorcontext/motte/internal/vfs/lower"
+	"github.com/majorcontext/motte/internal/vfs/upperdir"
+	"github.com/majorcontext/motte/internal/vfs/upperstore"
+)
+
+// token is the change token: the journal sequence behind the boot ID that the caller names.
+type token uint64
+
+func (t token) String(boot string) string { return fmt.Sprintf("%s:%d", boot, uint64(t)) }
+
+func (f *FS) BaseTree() string { return f.v.BaseTree() }
+
+func (f *FS) Stats() ctl.Stats { return f.v.Stats() }
+
+func (f *FS) Token() (ctl.Token, error) { return token(f.st.Seq()), nil }
+
+type scanMemo struct {
+	seq uint64
+	es  []upperdir.Entry
+}
+
+// scan runs upperdir.Scan over a snapshot of the index. The result is kept for the last sequence, so repeated
+// calls at one token cost nothing.
+func (f *FS) scan(ctx context.Context) (*upperstore.Snapshot, []upperdir.Entry, error) {
+	snap := f.st.Snapshot()
+	f.memoMu.Lock()
+	m := f.memo
+	f.memoMu.Unlock()
+	if m != nil && m.seq == snap.Seq {
+		return snap, m.es, nil
+	}
+	es, err := upperdir.Scan(ctx, snapFS{f: f, s: snap}, "", f.v.UpperBase())
+	if err != nil {
+		return nil, nil, err
+	}
+	f.memoMu.Lock()
+	f.memo = &scanMemo{snap.Seq, es}
+	f.memoMu.Unlock()
+	return snap, es, nil
+}
+
+// Dirty lists the paths that the merged view changes against the base tree.
+func (f *FS) Dirty(ctx context.Context) ([]ctl.DirtyEntry, ctl.Token, error) {
+	snap, es, err := f.scan(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return lower.DirtyFromUpper(es), token(snap.Seq), nil
+}
+
+// Changes lists the files that differ from the base tree, hashing the logical view of each file that the base
+// also has.
+func (f *FS) Changes(ctx context.Context) ([]ctl.ChangeEntry, ctl.Token, error) {
+	snap, es, err := f.scan(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	cs, err := f.v.ChangesOf(ctx, es, snapFS{f: f, s: snap})
+	if err != nil {
+		return nil, nil, err
+	}
+	return cs, token(snap.Seq), nil
+}
+
+// snapFS is the upper directory that the index shows to upperdir.Scan: the rules of overlayfs with
+// redirect_dir and metacopy.
+type snapFS struct {
+	f *FS
+	s *upperstore.Snapshot
+}
+
+type snapDir struct {
+	v     snapFS
+	unode uint64
+	path  string
+}
+
+func (v snapFS) Open(p string) (upperdir.Dir, error) {
+	d := snapDir{v: v, unode: upperstore.RootUnode}
+	if p == "" {
+		return d, nil
+	}
+	for _, name := range strings.Split(p, "/") {
+		var err error
+		if d, err = d.child(name); err != nil {
+			return nil, err
+		}
+	}
+	return d, nil
+}
+
+func (d snapDir) child(name string) (snapDir, error) {
+	e, ok := d.v.s.Entry(d.unode, name)
+	if !ok || e.Whiteout || e.Kind != upperstore.KindDir {
+		return snapDir{}, fs.ErrNotExist
+	}
+	p := name
+	if d.path != "" {
+		p = d.path + "/" + name
+	}
+	return snapDir{v: d.v, unode: e.Unode, path: p}, nil
+}
+
+func (d snapDir) dirent(e upperstore.DirEntry) upperdir.Dirent {
+	out := upperdir.Dirent{Name: e.Name, Ino: e.Unode}
+	if e.Whiteout {
+		out.Mode, out.Whiteout = fs.ModeDevice|fs.ModeCharDevice, true
+		return out
+	}
+	a, _ := d.v.s.Attr(e.Unode)
+	perm := fs.FileMode(a.Mode & 0o777)
+	switch e.Kind {
+	case upperstore.KindDir:
+		out.Mode = fs.ModeDir | perm
+	case upperstore.KindSymlink:
+		out.Mode = fs.ModeSymlink | 0o777
+	case upperstore.KindSpecial:
+		out.Mode = fs.ModeNamedPipe | perm
+	default:
+		out.Mode, out.Size = perm, a.Size
+	}
+	return out
+}
+
+func (d snapDir) Entries() ([]upperdir.Dirent, error) {
+	es := d.v.s.Entries(d.unode)
+	out := make([]upperdir.Dirent, len(es))
+	for i, e := range es {
+		out[i] = d.dirent(e)
+	}
+	return out, nil
+}
+
+func (d snapDir) Stat() (upperdir.Dirent, error) {
+	a, _ := d.v.s.Attr(d.unode)
+	return upperdir.Dirent{Mode: fs.ModeDir | fs.FileMode(a.Mode&0o777), Ino: d.unode}, nil
+}
+
+func (d snapDir) Lstat(name string) (upperdir.Dirent, error) {
+	e, ok := d.v.s.Entry(d.unode, name)
+	if !ok {
+		return upperdir.Dirent{}, fs.ErrNotExist
+	}
+	return d.dirent(e), nil
+}
+
+func (d snapDir) Open(name string) (upperdir.Dir, error) { return d.child(name) }
+
+func (d snapDir) Close() error { return nil }
+
+// Attr answers the overlay markers of the directory. A directory with no origin never merges the base, which
+// the scan reads as opaque; the root has no marker.
+func (d snapDir) Attr(attr string) (string, bool, error) {
+	a, ok := d.v.s.Attr(d.unode)
+	if !ok || d.unode == upperstore.RootUnode {
+		return "", false, nil
+	}
+	switch attr {
+	case upperdir.XattrOpaque:
+		if a.Opaque || a.Origin == "" {
+			return "y", true, nil
+		}
+	case upperdir.XattrRedirect:
+		return "/" + a.Origin, a.Origin != "" && a.Origin != d.path, nil
+	}
+	return "", false, nil
+}
+
+// Xattr answers the markers of a file whose content is a base blob.
+func (d snapDir) Xattr(name, attr string) (string, bool, error) {
+	e, ok := d.v.s.Entry(d.unode, name)
+	if !ok || e.Whiteout {
+		return "", false, fs.ErrNotExist
+	}
+	a, _ := d.v.s.Attr(e.Unode)
+	if e.Kind != upperstore.KindFile || a.Origin == "" || a.Copied {
+		return "", false, nil
+	}
+	switch attr {
+	case upperdir.XattrMetacopy:
+		return "", true, nil
+	case upperdir.XattrRedirect:
+		return "/" + a.Origin, true, nil
+	}
+	return "", false, nil
+}
+
+// Read returns the logical bytes of a file, as a read of the whole file does, when they fit in limit.
+func (d snapDir) Read(name string, limit int64) (upperdir.Blob, error) {
+	e, ok := d.v.s.Entry(d.unode, name)
+	if !ok || e.Whiteout {
+		return upperdir.Blob{}, fs.ErrNotExist
+	}
+	a, _ := d.v.s.Attr(e.Unode)
+	mode := d.dirent(e).Mode
+	switch e.Kind {
+	case upperstore.KindSymlink:
+		return upperdir.Blob{Mode: mode, Size: int64(len(a.Target)), Data: []byte(a.Target), HasData: true, Read: int64(len(a.Target))}, nil
+	case upperstore.KindFile:
+	default:
+		return upperdir.Blob{}, fs.ErrNotExist
+	}
+	if a.Size > limit {
+		return upperdir.Blob{Mode: mode, Size: a.Size}, nil
+	}
+	b, err := d.v.f.st.Read(e.Unode, 0, int(a.Size))
+	if err != nil {
+		return upperdir.Blob{}, errno(err)
+	}
+	return upperdir.Blob{Mode: mode, Size: int64(len(b)), Data: b, HasData: true, Read: int64(len(b))}, nil
+}
