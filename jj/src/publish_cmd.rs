@@ -48,8 +48,8 @@ pub(crate) struct FlushArgs {
     /// Operation to rebuild from [default: the single remote op head]
     #[arg(long)]
     op: Option<String>,
-    /// When the remote op head names an operation that the store lacks, rebuild from the mount
-    /// alone and lose the history after the last publish. The control plane passes it on the
+    /// Rebuild although the daemon lists operations that never reached the remote op heads, or
+    /// the remote op head names an operation that the store lacks: the rebuild loses them. The control plane passes it on the
     /// final save before a stop, never on a timer.
     #[arg(long)]
     accept_lost_ops: bool,

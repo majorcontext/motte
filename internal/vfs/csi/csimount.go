@@ -55,7 +55,7 @@ func (osMounter) openLower(ctx context.Context, cfg lower.Config, epoch *ctl.Epo
 	if err != nil {
 		return nil, err
 	}
-	return &fuseLower{v: v, ctl: &ctl.Server{Store: cfg.Store, Cache: v.Cache(), Workspace: v, Epoch: epoch}}, nil
+	return &fuseLower{v: v, ctl: &ctl.Server{Store: cfg.Store, Cache: v.Cache(), Workspace: v, Epoch: epoch, UnsyncedFile: ctl.UnsyncedPath(cfg.UpperDir)}}, nil
 }
 
 func (osMounter) layerRow(ctx context.Context, cfg lower.Config, key string) (api.Layer, error) {

@@ -205,6 +205,7 @@ async fn rebuild(
     accept_lost: bool,
 ) -> Result<(), CommandError> {
     let ctl = CtlClient::new(sock);
+    refuse_unsynced(&ctl, accept_lost)?;
     let Some(head) = pick_head(&ctl, op, accept_lost)? else {
         return start_fresh(ui, helper, &ctl, mount, jj_root, sock).await;
     };
@@ -826,4 +827,30 @@ async fn start_fresh(
         None,
     )
     .await
+}
+
+/// Fails with `unsynced_ops_lost` when the daemon holds heads that never reached the remote op
+/// heads, because a rebuild drops them. `accept_lost` lets the rebuild go on and names them.
+fn refuse_unsynced(ctl: &CtlClient, accept_lost: bool) -> Result<(), CommandError> {
+    let lost = match ctl.unsynced_update(&[], &[], false) {
+        Ok(lost) => lost,
+        Err(e) if e.is(&Code::UnknownOp) && accept_lost => return Ok(()),
+        Err(e) if e.is(&Code::UnknownOp) => {
+            return Err(cmd_err(
+                "unsynced_ops_unknown: the daemon cannot say which operations never reached the remote op heads; pass --accept-lost-ops to rebuild anyway",
+            ));
+        }
+        Err(e) => return Err(cmd_err(e)),
+    };
+    if lost.is_empty() {
+        return Ok(());
+    }
+    if accept_lost {
+        eprintln!("motte: lost-ops {}", lost.join(","));
+        return Ok(());
+    }
+    Err(cmd_err(format!(
+        "unsynced_ops_lost: the operations {} never reached the remote op heads and a rebuild drops them; pass --accept-lost-ops to rebuild without them",
+        lost.join(", ")
+    )))
 }

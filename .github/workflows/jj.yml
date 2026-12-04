@@ -48,3 +48,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - if: github.event_name == 'push'
+        run: cargo test --locked --test workspace_commands a_flush_after_a_crash
+        env:
+          MOTTE_CRASH_SWEEP_FULL: '1'

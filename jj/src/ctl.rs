@@ -548,6 +548,23 @@ impl CtlClient {
             .epoch)
     }
 
+    /// Reads the unsynced operations that the daemon keeps with the volume of the mount, after it
+    /// has dropped all of them when `clear` is set, then the ones in `remove`, then added the ones
+    /// in `add`. It returns the list now held. A daemon that lacks the op answers `unknown_op`.
+    pub fn unsynced_update(
+        &self,
+        add: &[String],
+        remove: &[String],
+        clear: bool,
+    ) -> StoreResult<Vec<String>> {
+        let req = Request::Unsynced {
+            add: add.to_vec(),
+            remove: remove.to_vec(),
+            clear,
+        };
+        Ok(self.call_as::<wire::UnsyncedReply>(&req)?.unsynced)
+    }
+
     /// Lists the refs of the repo of the workspace.
     pub fn refs(&self) -> StoreResult<Vec<RefInfo>> {
         Ok(self

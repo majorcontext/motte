@@ -441,7 +441,40 @@ impl MotteOpHeadsStore {
 /// integrate, which skip the op-heads lock. A failure is a warning, never a command failure.
 pub fn update_unsynced(repo: &Path, remove: &[String], add: Option<&str>) {
     let _lock = marker_lock(repo);
-    edit_marker(repo, |h| remove.iter().any(|r| r == h), add);
+    let dropped = edit_marker(repo, |h| remove.iter().any(|r| r == h), add);
+    let added: Vec<String> = add.map(str::to_owned).into_iter().collect();
+    mirror_marker(repo, &dropped, &added, false);
+}
+
+pub fn read_unsynced(repo: &Path) -> Vec<String> {
+    std::fs::read_to_string(repo.join(UNSYNCED_FILE))
+        .unwrap_or_default()
+        .lines()
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Sends a change of the marker to the daemon, which keeps the list with the volume of the mount
+/// so that a rebuild of a lost repo dir still finds it. The caller holds the marker lock, so the
+/// daemon sees the changes in the order of the file, and `MIRROR_BUDGET` bounds the wait on a
+/// daemon that does not answer. A failure is a warning: the file is then the only copy, and a lost
+/// repo dir loses it.
+fn mirror_marker(repo: &Path, remove: &[String], add: &[String], clear: bool) {
+    if !clear && remove.is_empty() && add.is_empty() {
+        return;
+    }
+    let Ok(sock) = socket_path(&repo.join("store")) else {
+        return;
+    };
+    let (add, remove) = (add.to_vec(), remove.to_vec());
+    let deadline = Instant::now() + MIRROR_BUDGET;
+    let sent = within(deadline, move || {
+        CtlClient::new(sock).unsynced_update(&add, &remove, clear)
+    });
+    if !matches!(sent, Ok(Mirrored::Done(_) | Mirrored::Unsupported)) {
+        eprintln!("warning: cannot record the unsynced heads in the daemon");
+    }
 }
 
 /// Drops from the unsynced heads the ones that a drain swapped in and the ones that are not
@@ -452,19 +485,17 @@ pub fn clear_drained(repo: &Path, swapped: &[String]) {
     let _lock = marker_lock(repo);
     let Ok(local) = read_heads(repo) else { return };
     let covered = |h: &str| swapped.iter().any(|s| s == h) || !local.iter().any(|l| l == h);
-    edit_marker(repo, covered, None);
+    let dropped = edit_marker(repo, covered, None);
+    mirror_marker(repo, &dropped, &[], false);
 }
 
 /// Rewrites the marker without the heads that `drop` names and with `add`. The caller holds the
 /// marker lock.
-fn edit_marker(repo: &Path, drop: impl Fn(&str) -> bool, add: Option<&str>) {
+fn edit_marker(repo: &Path, drop: impl Fn(&str) -> bool, add: Option<&str>) -> Vec<String> {
     let path = repo.join(UNSYNCED_FILE);
-    let mut set: Vec<String> = std::fs::read_to_string(&path)
-        .unwrap_or_default()
-        .lines()
-        .filter(|h| !h.is_empty() && !drop(h))
-        .map(str::to_owned)
-        .collect();
+    let mut set = read_unsynced(repo);
+    let dropped: Vec<String> = set.iter().filter(|h| drop(h)).cloned().collect();
+    set.retain(|h| !drop(h));
     if let Some(h) = add
         && !set.iter().any(|s| s == h)
     {
@@ -475,9 +506,10 @@ fn edit_marker(repo: &Path, drop: impl Fn(&str) -> bool, add: Option<&str>) {
     } else if let Err(e) = std::fs::write(&path, set.join("\n") + "\n") {
         eprintln!("warning: cannot mark the op log unsynced: {e}");
     }
+    dropped
 }
 
-/// Holds the advisory lock that serializes every edit of the marker, never across a daemon call.
+/// Holds the advisory lock that serializes every edit of the marker and its copy in the daemon.
 /// It comes after the op-heads lock, and the lock file stays. Without it the edit goes on, because
 /// a marker failure never fails a command.
 fn marker_lock(repo: &Path) -> Option<std::fs::File> {
@@ -494,6 +526,7 @@ fn marker_lock(repo: &Path) -> Option<std::fs::File> {
 pub fn clear_unsynced(repo: &Path) {
     let _lock = marker_lock(repo);
     remove_marker(repo);
+    mirror_marker(repo, &[], &[], true);
 }
 
 fn remove_marker(repo: &Path) {

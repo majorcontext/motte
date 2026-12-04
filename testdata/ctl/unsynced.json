@@ -1,0 +1,14 @@
+{
+  "group": "unsynced",
+  "steps": [
+    {"name": "empty at the start", "request": {"op": "unsynced"}, "answer": {"unsynced": []}},
+    {"name": "add", "request": {"op": "unsynced", "add": ["a1a1a1a1a1a1a1a1", "b2b2"]}, "answer": {"unsynced": ["a1a1a1a1a1a1a1a1", "b2b2"]}},
+    {"name": "an added id that is held stays once", "request": {"op": "unsynced", "add": ["b2b2", "c3"]}, "answer": {"unsynced": ["a1a1a1a1a1a1a1a1", "b2b2", "c3"]}},
+    {"name": "read", "request": {"op": "unsynced"}, "answer": {"unsynced": ["a1a1a1a1a1a1a1a1", "b2b2", "c3"]}},
+    {"name": "an id that is no lowercase hex", "request": {"op": "unsynced", "add": ["XYZ"]}, "answer": {"err": "*", "code": "invalid_request"}},
+    {"name": "the refusal changed nothing", "request": {"op": "unsynced"}, "answer": {"unsynced": ["a1a1a1a1a1a1a1a1", "b2b2", "c3"]}},
+    {"name": "remove", "request": {"op": "unsynced", "remove": ["b2b2", "d4"]}, "answer": {"unsynced": ["a1a1a1a1a1a1a1a1", "c3"]}},
+    {"name": "clear takes every id and then adds", "request": {"op": "unsynced", "clear": true, "add": ["e5"]}, "answer": {"unsynced": ["e5"]}},
+    {"name": "clear alone", "request": {"op": "unsynced", "clear": true}, "answer": {"unsynced": []}}
+  ]
+}

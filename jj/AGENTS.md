@@ -11,6 +11,7 @@ Some runners load only this file. Read the [repository instructions](../AGENTS.m
 - Keep the fake daemon in `tests/common/mod.rs` equal to the daemon. `tests/fixtures.rs` replays `testdata/ctl` against it. Change a request or an answer in `jj/src/ctl/wire.rs` and in the fixtures together.
 - Keep every function at 80 lines or fewer: `clippy::too_many_lines` fails the check.
 - Run from `jj/`: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.
+- The crash sweeps of `tests/workspace_commands.rs` kill a flush after every third daemon request. `MOTTE_CRASH_SWEEP_FULL=1` kills it after every request; the `jj` workflow sets it on a push to main.
 - `MOTTE_DIFF_COMMITS=5000` runs the larger differential corpus. Run it before a jj pin change.
 - Build the binary with `cargo build --release --locked --bin jj`. The binary is named `jj` because it is jj with the `jj motte` subcommand.
 

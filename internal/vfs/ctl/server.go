@@ -50,6 +50,11 @@ type Server struct {
 
 	known objectCache
 
+	// UnsyncedFile is the file that holds the unsynced operations. Without it the daemon answers unsynced with
+	// unknown_op.
+	UnsyncedFile string
+	unsyncedMu   sync.Mutex
+
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
 	wg    sync.WaitGroup
@@ -188,7 +193,7 @@ var knownOps = map[string]bool{
 	"token": true, "dirty": true, "changes": true, "stats": true, "getbatch": true, "get": true, "put": true,
 	"putbatch": true, "opheads": true, "refs": true, "swapref": true, "putop": true, "getop": true, "has": true,
 	"workspace": true, "readblob": true, "blobopen": true, "blobappend": true, "blobclose": true, "rebind": true,
-	"layerpack": true, "layerstate": true,
+	"layerpack": true, "layerstate": true, "unsynced": true,
 }
 
 func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
@@ -228,6 +233,8 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 		return s.blobAppend(c, rq)
 	case "blobclose":
 		return s.blobClose(ctx, c, rq)
+	case "unsynced":
+		return s.unsynced(rq)
 	case "rebind":
 		if s.Epoch != nil {
 			return s.rebind(rq)

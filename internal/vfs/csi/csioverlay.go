@@ -351,6 +351,9 @@ func (p *NodePlugin) prepareVolume(ctx context.Context, o overlayPaths, commit, 
 	}
 	if used && strings.TrimSpace(string(have)) != commit {
 		tel.Log().WarnContext(ctx, "discarding the upper directory: the base file names another commit or is missing", tel.Corr.LogAttrs()...)
+		if err := os.Remove(filepath.Join(o.vol, ctl.UnsyncedFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fail(err)
+		}
 		if err := os.RemoveAll(o.upper); err != nil {
 			return fail(err)
 		}

@@ -162,6 +162,14 @@ pub enum Request {
     Rebind {
         epoch: u64,
     },
+    Unsynced {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clear: bool,
+    },
     LayerPack {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         index: Option<u64>,
@@ -244,6 +252,11 @@ pub(super) struct BlobChunk {
 #[derive(Debug, Deserialize)]
 pub(super) struct Handle {
     pub handle: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct UnsyncedReply {
+    pub unsynced: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

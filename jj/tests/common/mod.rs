@@ -70,6 +70,10 @@ pub struct State {
     pub drop_request_of: Option<String>,
     /// Ops that are answered with an error of the given code.
     pub failing: BTreeMap<String, String>,
+    /// The unsynced operations that the daemon keeps with the volume.
+    pub unsynced: Vec<String>,
+    /// The heads that a swap named while the store lacked their operations.
+    pub swapped_unstored: Vec<String>,
     /// After a request for the first op, the second op fails with the third, a code.
     pub fail_after: Option<(String, String, String)>,
     /// Every request op, in order.
@@ -108,9 +112,10 @@ impl FakeDaemon {
     /// A daemon with the store ops of a minimal one: no op log, op heads or `stats`.
     /// `batch: false` answers `putbatch` with `unknown_op` as well.
     pub fn start(batch: bool) -> Self {
-        let mut unsupported: BTreeSet<String> = ["putop", "getop", "workspace", "stats"]
-            .map(str::to_owned)
-            .into();
+        let mut unsupported: BTreeSet<String> =
+            ["putop", "getop", "workspace", "stats", "unsynced"]
+                .map(str::to_owned)
+                .into();
         if !batch {
             unsupported.insert("putbatch".to_owned());
         }
@@ -278,6 +283,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "rebind" => rebind(st, rq),
         "layerpack" => layer_pack(rq),
         "layerstate" => layer_state(rq),
+        "unsynced" => unsynced(st, rq),
         "dirty" => Ok(
             json!({"boot": "b0", "token": st.token, "base_tree": st.base_tree, "entries": st.entries}),
         ),
@@ -308,6 +314,41 @@ fn putbatch(st: &mut State, rq: &Value) -> Answer {
     Ok(json!({"shas": shas}))
 }
 
+fn unsynced(st: &mut State, rq: &Value) -> Answer {
+    let ids = |key: &str| -> Result<Vec<String>, Failure> {
+        let Some(list) = rq.get(key) else {
+            return Ok(vec![]);
+        };
+        list.as_array()
+            .and_then(|a| {
+                a.iter()
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|s| is_hex(s) && s.len() <= 128)
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .ok_or_else(|| invalid("unsynced holds an invalid operation id"))
+    };
+    let (add, remove) = (ids("add")?, ids("remove")?);
+    let mut held = if rq["clear"].as_bool() == Some(true) {
+        vec![]
+    } else {
+        st.unsynced.clone()
+    };
+    held.retain(|id| !remove.contains(id));
+    for id in add {
+        if !held.contains(&id) {
+            held.push(id);
+        }
+    }
+    if held.len() > 4096 {
+        return Err(invalid("unsynced would hold too many operations"));
+    }
+    st.unsynced = held;
+    Ok(json!({"unsynced": st.unsynced}))
+}
 fn layer_pack(rq: &Value) -> Answer {
     match rq.get("index") {
         None | Some(Value::Null) => {}
@@ -388,6 +429,14 @@ fn opheads(st: &mut State, rq: &Value) -> Answer {
         Some(e) if !swapped.is_empty() => {
             if e != generation {
                 return Err(("vcs_generation_conflict", "the generation moved".to_owned()));
+            }
+            for h in &swapped {
+                if !st
+                    .op_objects
+                    .contains_key(&("operations".to_owned(), h.clone()))
+                {
+                    st.swapped_unstored.push(h.clone());
+                }
             }
             st.opheads = Some((generation + 1, swapped.clone()));
             Ok(json!({"gen": generation + 1, "heads": swapped}))

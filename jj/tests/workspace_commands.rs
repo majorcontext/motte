@@ -169,6 +169,11 @@ fn crash_after(f: &Fixture, ws: &Workspace, n: usize) -> bool {
 /// Catches a recovery that leaves a state that the next flush cannot use: a crash at any request
 /// of the rebuild, the snapshot or the publish must leave the edits for the next flush.
 fn crash_sweep(head: Head) {
+    let stride = if std::env::var_os("MOTTE_CRASH_SWEEP_FULL").is_some() {
+        1
+    } else {
+        3
+    };
     let mut n = 1;
     loop {
         let f = Fixture::with(FakeDaemon::full());
@@ -177,6 +182,12 @@ fn crash_sweep(head: Head) {
         if !crash_after(&f, &ws, n) {
             break;
         }
+        let log = f.daemon.state.lock().unwrap().log.clone();
+        let unstored = f.daemon.state.lock().unwrap().swapped_unstored.clone();
+        assert!(
+            unstored.is_empty(),
+            "n={n} swapped to {unstored:?}: {log:?}"
+        );
         let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush"], &[]);
         let out = if ok {
             parse_flush(&text)
@@ -189,7 +200,7 @@ fn crash_sweep(head: Head) {
             parse_flush(&f.jj_env(&ws.mount, &args, &[]))
         };
         assert_stored_with_edit(&f, &ws, &out, "mount2");
-        n += 1;
+        n += stride;
     }
     assert!(n > 10, "the flush ended before {n} requests");
 }
@@ -275,6 +286,50 @@ fn a_command_whose_operation_cannot_be_stored_leaves_the_remote_op_head_and_mark
     assert!(ws.jj_root.join(".jj/repo/motte_unsynced").exists());
 }
 
+/// Catches a rebuild that drops operations that never reached the remote op heads without a word:
+/// the mark lived in the lost `.jj`, so the flush passed and the work was gone.
+#[test]
+fn a_rebuild_refuses_unsynced_operations_unless_it_may_lose_them() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    flush(&f, &ws);
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .failing
+        .insert("opheads".into(), "store_unavailable".into());
+    f.jj(&ws.mount, &["describe", "-m", "never synced"]);
+    f.daemon.state.lock().unwrap().failing.clear();
+    std::fs::write(ws.mount.join("a"), "edited").unwrap();
+    f.daemon.state.lock().unwrap().entries = vec![serde_json::json!({"path": "a", "kind": "file"})];
+    std::fs::remove_dir_all(&ws.jj_root).unwrap();
+    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush"], &[]);
+    assert!(!ok && text.contains("unsynced_ops_lost"), "{text}");
+    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush", "--accept-lost-ops"], &[]);
+    assert!(ok && text.contains("motte: lost-ops"), "{text}");
+    assert!(f.daemon.state.lock().unwrap().unsynced.is_empty());
+    assert_stored_with_edit(&f, &ws, &parse_flush(&text), "mount2");
+}
+
+/// Catches a rebuild that treats a daemon that cannot list unsynced operations as proof that there
+/// are none.
+#[test]
+fn a_rebuild_with_a_daemon_that_cannot_list_unsynced_operations_needs_the_flag() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = lose_jj_dir(&f, Head::Published);
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .unsupported
+        .insert("unsynced".into());
+    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush"], &[]);
+    assert!(!ok && text.contains("unsynced_ops_unknown"), "{text}");
+    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush", "--accept-lost-ops"], &[]);
+    assert!(ok, "{text}");
+}
+
 #[test]
 fn a_sync_drains_an_op_that_a_failed_update_left_behind() {
     let f = Fixture::with(FakeDaemon::full());
@@ -293,6 +348,11 @@ fn a_sync_drains_an_op_that_a_failed_update_left_behind() {
         marker.exists(),
         "the failed update left no motte_unsynced mark"
     );
+    assert_eq!(
+        f.daemon.state.lock().unwrap().unsynced.len(),
+        1,
+        "the daemon did not get the mark"
+    );
     f.daemon.state.lock().unwrap().failing.clear();
     let head = f.jj(
         &ws.mount,
@@ -302,6 +362,10 @@ fn a_sync_drains_an_op_that_a_failed_update_left_behind() {
     let out = f.jj(&ws.mount, &[&at, "motte", "sync", "--if-unsynced"]);
     assert!(out.contains("\"drained\":true"), "{out}");
     assert!(!marker.exists(), "a drain clears the mark");
+    assert!(
+        f.daemon.state.lock().unwrap().unsynced.is_empty(),
+        "a drain left the mark in the daemon"
+    );
     let heads = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
     assert_ne!(heads, [first], "the remote heads still lag");
     let before = f.daemon.ops("opheads");

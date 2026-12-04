@@ -96,7 +96,7 @@ func startDaemonLogged(t *testing.T, maxLine int, log *slog.Logger) *daemon {
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
-		_ = (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, MaxLine: maxLine, Epoch: epoch, Layers: lay}).Serve(ctx, l)
+		_ = (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, MaxLine: maxLine, Epoch: epoch, Layers: lay, UnsyncedFile: filepath.Join(dir, "unsynced")}).Serve(ctx, l)
 		close(done)
 	}()
 	t.Cleanup(func() { stop(); <-done })

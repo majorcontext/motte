@@ -360,6 +360,7 @@ func TestOverlayBaseFileDecidesTheUpper(t *testing.T) {
 			p, f := newOverlayPlugin(t)
 			must(t, os.MkdirAll(filepath.Join(f.volDir(), "upper"), 0o755))
 			must(t, os.WriteFile(filepath.Join(f.volDir(), "upper", "edit"), []byte("x"), 0o644))
+			must(t, os.WriteFile(filepath.Join(f.volDir(), ctl.UnsyncedFile), []byte("a1\n"), 0o600))
 			if c.base != "" {
 				must(t, os.WriteFile(filepath.Join(f.volDir(), "base"), []byte(c.base), 0o600))
 			}
@@ -369,6 +370,9 @@ func TestOverlayBaseFileDecidesTheUpper(t *testing.T) {
 			must(t, publish(p, f, testCommit))
 			if got := exists(filepath.Join(f.volDir(), "upper", "edit")); got != c.keep {
 				t.Fatalf("upper kept = %v, want %v", got, c.keep)
+			}
+			if got := exists(filepath.Join(f.volDir(), ctl.UnsyncedFile)); got != c.keep {
+				t.Fatalf("unsynced list kept = %v, want %v", got, c.keep)
 			}
 			if b, _ := os.ReadFile(filepath.Join(f.volDir(), "base")); string(b) != testCommit || exists(filepath.Join(f.volDir(), "overlay")) {
 				t.Fatalf("base = %q", b)
