@@ -35,13 +35,14 @@ type Cache struct {
 	// Pipeline is the number of batches that a miss reads in the background after its own, in the order of the read-ahead.
 	Pipeline int
 
-	dirs   sync.Map
-	segs   *segStore
-	closed atomic.Bool
-	bgOnce sync.Once
-	bgWG   sync.WaitGroup
-	bg     chan struct{}
-	stop   chan struct{}
+	dirs     sync.Map
+	segs     *segStore
+	closed   atomic.Bool
+	noStream atomic.Bool
+	bgOnce   sync.Once
+	bgWG     sync.WaitGroup
+	bg       chan struct{}
+	stop     chan struct{}
 
 	mu       sync.Mutex
 	trees    map[gitpack.SHA]*Tree
@@ -56,7 +57,7 @@ type Cache struct {
 
 func NewCache(st Store, dir string) *Cache {
 	return &Cache{
-		Store: st, Dir: dir, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8, Pipeline: 3,
+		Store: st, Dir: dir, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8, Pipeline: 5,
 		trees:    map[gitpack.SHA]*Tree{},
 		treeWait: map[gitpack.SHA]chan struct{}{},
 		have:     map[gitpack.SHA]struct{}{},
@@ -370,13 +371,28 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 		if e.Size > gitpack.MaxObjectBytes {
 			n, err = c.fetchLarge(ctx, s, e.Size)
 		} else {
-			n, err = c.fetchTraced(ctx, batch, bytes)
+			n, err = c.fetchTraced(ctx, batch, bytes, c.releaser(chs))
 		}
 		c.finish(chs, batch, n)
 		if err != nil {
 			return err
 		}
 		fetched = true
+	}
+}
+
+// releaser returns the function that wakes the readers of one blob of a batch as soon as the blob is stored, and takes
+// the blob out of chs, so that finish wakes only the blobs that are left.
+func (c *Cache) releaser(chs map[gitpack.SHA]chan struct{}) func(gitpack.SHA) {
+	return func(sha gitpack.SHA) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if ch, ok := chs[sha]; ok {
+			c.have[sha] = struct{}{}
+			delete(c.inflight, sha)
+			delete(chs, sha)
+			close(ch)
+		}
 	}
 }
 
@@ -429,7 +445,7 @@ func (c *Cache) fetchBackground(req context.Context, batch []gitpack.SHA, chs ma
 		}
 	}()
 	c.BlobMisses.Add(int64(len(batch)))
-	n, _ := c.fetchTraced(ctx, batch, bytes)
+	n, _ := c.fetchTraced(ctx, batch, bytes, c.releaser(chs))
 	c.finish(chs, batch, n)
 }
 
@@ -440,6 +456,8 @@ func (c *Cache) size(s gitpack.SHA) int64 {
 	}
 	return fi.Size()
 }
+
+const streamGroupBytes = 256 << 10
 
 const tmpPrefix = ".tmp-"
 
@@ -454,12 +472,12 @@ func Tier2Bytes() int64 { return tier2Written.Load() }
 func SeedTier2Bytes(n int64) { tier2Written.Add(n) }
 
 // fetchTraced is fetchBlobs under the span of a read-ahead when the batch holds more than the wanted blob.
-func (c *Cache) fetchTraced(ctx context.Context, batch []gitpack.SHA, extraBytes int64) (int, error) {
+func (c *Cache) fetchTraced(ctx context.Context, batch []gitpack.SHA, extraBytes int64, stored func(gitpack.SHA)) (int, error) {
 	if len(batch) < 2 {
-		return c.fetchBlobs(ctx, batch)
+		return c.fetchBlobs(ctx, batch, stored)
 	}
 	ctx, sp := c.Tel.Start(ctx, "vfs.readahead", attribute.Int("files", len(batch)), attribute.Int64("bytes", extraBytes))
-	n, err := c.fetchBlobs(ctx, batch)
+	n, err := c.fetchBlobs(ctx, batch, stored)
 	sp.SetAttributes(attribute.Int("fetched", n), attribute.Bool("fell_back", err == nil && n < len(batch)))
 	tel.Finish(sp, err)
 	return n, err
@@ -467,7 +485,21 @@ func (c *Cache) fetchTraced(ctx context.Context, batch []gitpack.SHA, extraBytes
 
 // fetchBlobs reads batch and stores it in the node cache. When the store refuses the whole batch, it
 // retries the first blob alone; the read-ahead blobs are not worth failing the one that is wanted.
-func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA) (int, error) {
+func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA, stored func(gitpack.SHA)) (int, error) {
+	if bs, ok := c.Store.(BlobStreamBatcher); ok && c.segs != nil && !c.noStream.Load() {
+		n, err := c.streamBlobs(ctx, bs, batch, stored)
+		if err != nil && n == 0 && len(batch) > 1 && !errors.Is(err, ErrNoBlobStream) {
+			n, err = c.streamBlobs(ctx, bs, batch[:1], stored)
+		}
+		switch {
+		case errors.Is(err, ErrNoBlobStream):
+			c.noStream.Store(true)
+		case err != nil && n > 0:
+			return n, nil
+		default:
+			return n, err
+		}
+	}
 	n := len(batch)
 	data, err := c.Store.Blobs(ctx, batch)
 	if err != nil && n > 1 {
@@ -503,6 +535,54 @@ func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA) (int, error
 		return 0, err
 	}
 	return n, nil
+}
+
+// streamBlobs returns the number of blobs of the batch, from the first, that it stored.
+func (c *Cache) streamBlobs(ctx context.Context, bs BlobStreamBatcher, batch []gitpack.SHA, stored func(gitpack.SHA)) (int, error) {
+	var pending []segBlob
+	size, n := 0, 0
+	done := func(sha gitpack.SHA) {
+		n++
+		if stored != nil {
+			stored(sha)
+		}
+	}
+	flush := func() error {
+		wrote, err := c.segs.Put(pending)
+		tier2Written.Add(wrote)
+		if err != nil {
+			return err
+		}
+		for _, b := range pending {
+			done(b.sha)
+		}
+		pending, size = nil, 0
+		return nil
+	}
+	err := bs.StreamBlobs(ctx, batch, func(sha gitpack.SHA, data []byte) error {
+		if got := gitpack.Hash(gitpack.Blob, data); got != sha {
+			return fmt.Errorf("store: the blob answered for %s hashes to %s", sha, got)
+		}
+		if len(data) > SegmentBlobMax {
+			if err := flush(); err != nil {
+				return err
+			}
+			if err := c.writeBlob(sha, data); err != nil {
+				return err
+			}
+			done(sha)
+			return nil
+		}
+		pending, size = append(pending, segBlob{sha, data}), size+len(data)
+		if n == 0 || size >= streamGroupBytes {
+			return flush()
+		}
+		return nil
+	})
+	if ferr := flush(); err == nil {
+		err = ferr
+	}
+	return n, err
 }
 
 // CopyBlob streams the blob s of size bytes, or of the size that the store gives when size is negative, from st to w through the buffers of one copy and the hash that checks it,
@@ -552,7 +632,7 @@ func (c *Cache) File(ctx context.Context, s gitpack.SHA) (*os.File, error) {
 		if _, ok := c.Store.(BlobStreamer); ok {
 			_, err = c.fetchLarge(ctx, s, -1)
 		} else {
-			_, err = c.fetchBlobs(ctx, []gitpack.SHA{s})
+			_, err = c.fetchBlobs(ctx, []gitpack.SHA{s}, nil)
 		}
 		if err != nil {
 			return nil, err

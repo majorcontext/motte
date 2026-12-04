@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -307,4 +308,98 @@ func TestClosingTheCacheEndsTheBatchesThatStillRun(t *testing.T) {
 		}
 		_ = c.Close()
 	})
+}
+
+type fakeStream struct {
+	store.Store
+	blobs   map[gitpack.SHA][]byte
+	failAt  int
+	failErr error
+	streams atomic.Int64
+	batches atomic.Int64
+	corrupt bool
+}
+
+func (s *fakeStream) StreamBlobs(_ context.Context, shas []gitpack.SHA, fn func(gitpack.SHA, []byte) error) error {
+	s.streams.Add(1)
+	for i, h := range shas {
+		if s.failErr != nil && i == s.failAt {
+			return s.failErr
+		}
+		data := s.blobs[h]
+		if s.corrupt {
+			data = []byte("not the blob")
+		}
+		if err := fn(h, data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *fakeStream) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	s.batches.Add(1)
+	out := make([][]byte, len(shas))
+	for i, h := range shas {
+		out[i] = s.blobs[h]
+	}
+	return out, nil
+}
+
+// TestACacheStoresTheBlobsOfAStreamAsTheyArriveAndFallsBackToTheBatch: the daemon reads a batch through the stream when
+// the service has it, so the blobs before a failure stay stored and a blob that does not hash to its name is refused,
+// and an older service without the route must still serve through the batch route, once found out.
+func TestACacheStoresTheBlobsOfAStreamAsTheyArriveAndFallsBackToTheBatch(t *testing.T) {
+	t.Parallel()
+	mk := func(st *fakeStream) (*store.Cache, []store.Entry) {
+		var es []store.Entry
+		st.blobs = map[gitpack.SHA][]byte{}
+		for i := range 8 {
+			body := []byte(fmt.Sprintf("file %d", i))
+			sha := gitpack.Hash(gitpack.Blob, body)
+			st.blobs[sha] = body
+			es = append(es, store.Entry{Name: fmt.Sprint(i), Mode: 0o100644, SHA: sha, Size: int64(len(body))})
+		}
+		c := store.NewCache(st, t.TempDir())
+		if err := c.UseSegments(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c, es
+	}
+	rest := func(es []store.Entry) func(func(store.Entry) bool) {
+		return func(yield func(store.Entry) bool) {
+			for _, e := range es[1:] {
+				if !yield(e) {
+					return
+				}
+			}
+		}
+	}
+	st := &fakeStream{failAt: 3, failErr: errors.New("connection reset")}
+	c, es := mk(st)
+	if _, err := c.Blob(t.Context(), es[0], rest(es)); err != nil {
+		t.Fatalf("a stream that fails after 3 blobs failed the read of the first: %v", err)
+	}
+	for i, e := range es {
+		if c.HasBlob(e.SHA) != (i < 3) {
+			t.Errorf("blob %d held = %v after a stream that failed at 3", i, !(i < 3))
+		}
+	}
+	st = &fakeStream{corrupt: true}
+	c, es = mk(st)
+	if _, err := c.Blob(t.Context(), es[0], rest(es)); err == nil || c.HasBlob(es[0].SHA) {
+		t.Errorf("a stream of other bytes was stored: %v", err)
+	}
+	st = &fakeStream{failAt: 0, failErr: store.ErrNoBlobStream}
+	c, es = mk(st)
+	c.PrefetchN, c.Pipeline = 2, 0
+	for _, i := range []int{0, 5} {
+		if _, err := c.Blob(t.Context(), es[i], rest(es[i:])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st.streams.Load() != 1 || st.batches.Load() < 2 {
+		t.Errorf("a service without the stream got %d stream calls and %d batch calls, want 1 and at least 2", st.streams.Load(), st.batches.Load())
+	}
 }
