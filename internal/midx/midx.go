@@ -317,7 +317,7 @@ func (d *Dir) Lookup(ctx context.Context, s SHA, ord int, fetch Fetch) (Record, 
 
 // FetchWindow is the most blocks that one call of FetchMany asks for, so a lookup of many names holds only the blocks of
 // one window.
-const FetchWindow = 16
+const FetchWindow = 8
 
 // FetchMany returns the records of the blocks in idx, in the same order.
 type FetchMany func(ctx context.Context, idx []int) ([][]byte, error)
