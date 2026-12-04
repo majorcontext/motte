@@ -134,6 +134,11 @@ func TestDisksRefuseASecondLockAndReadBackSyncedBytes(t *testing.T) {
 			t.Errorf("%T: a second lock succeeded", d)
 		}
 		l.Close()
+		g, err := d.Create(root + "/closed")
+		must(t, err, g.Close())
+		if _, err := g.WriteAt([]byte("x"), 0); err == nil || g.Sync() == nil {
+			t.Errorf("%T: a closed file accepted a call", d)
+		}
 		write(t, d, root+"/a", "AB", true)
 		if err := d.SyncDir(root); err != nil || slurp(t, d, root+"/a") != "AB" {
 			t.Errorf("%T: %v %q", d, err, slurp(t, d, root+"/a"))

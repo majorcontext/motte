@@ -250,6 +250,9 @@ func (s *Store) SetAttr(unode uint64, u AttrUpdate) error {
 			if n.kind != KindFile || *u.Size < 0 {
 				return nil, ErrInvalid
 			}
+			if *u.Size > MaxFileSize {
+				return nil, ErrTooBig
+			}
 			p.Fields, p.Size = p.Fields|attrSize, *u.Size
 			if *u.Size != n.size && n.needsCopyUp() {
 				cu, err := s.copyUp(n)
@@ -272,6 +275,9 @@ func (s *Store) Write(unode uint64, off int64, p []byte) error {
 		}
 		if off < 0 || off > math.MaxInt64-int64(len(p)) {
 			return nil, ErrInvalid
+		}
+		if off+int64(len(p)) > MaxFileSize {
+			return nil, ErrTooBig
 		}
 		var ps []payload
 		if n.needsCopyUp() {

@@ -409,6 +409,9 @@ func (f *fakeFile) inode() (*fakeInode, error) {
 	if f.d.crashed || f.gen != f.d.gen {
 		return nil, ErrCrashed
 	}
+	if f.closed {
+		return nil, fs.ErrClosed
+	}
 	return f.d.inodes[f.ino], nil
 }
 
