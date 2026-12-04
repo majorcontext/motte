@@ -407,14 +407,26 @@ func (s *Store) BeginDelete(ctx context.Context, repo string, keys []string, now
 		return nil, nil
 	}
 	var out []string
-	for _, k := range keys {
-		res, err := s.db.ExecContext(ctx, `UPDATE pack_retired SET deleting_at = ?1 WHERE repo = ?2 AND key = ?3 AND retired_at <= ?4 AND (deleting_at IS NULL OR deleting_at <= ?5) AND `+sqlcore.NotDeleted("?2"), now.UnixMicro(), repo, k, retiredBefore.UnixMicro(), staleBefore.UnixMicro())
+	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
+		out = out[:0]
+		stmt, err := tx.PrepareContext(ctx, `UPDATE pack_retired SET deleting_at = ?1 WHERE repo = ?2 AND key = ?3 AND retired_at <= ?4 AND (deleting_at IS NULL OR deleting_at <= ?5) AND `+sqlcore.NotDeleted("?2"))
 		if err != nil {
-			return nil, fmt.Errorf("sqlite: begin delete: %w", err)
+			return err
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			out = append(out, k)
+		defer func() { _ = stmt.Close() }()
+		for _, k := range keys {
+			res, err := stmt.ExecContext(ctx, now.UnixMicro(), repo, k, retiredBefore.UnixMicro(), staleBefore.UnixMicro())
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				out = append(out, k)
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: begin delete: %w", err)
 	}
 	if err := s.repoDeleted(ctx, repo); err != nil {
 		return nil, err
@@ -423,10 +435,24 @@ func (s *Store) BeginDelete(ctx context.Context, repo string, keys []string, now
 }
 
 func (s *Store) ForgetRetired(ctx context.Context, repo string, keys []string) error {
-	for _, k := range keys {
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM pack_retired WHERE repo = ? AND key = ?`, repo, k); err != nil {
-			return fmt.Errorf("sqlite: forget retired files: %w", err)
+	if len(keys) == 0 {
+		return nil
+	}
+	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `DELETE FROM pack_retired WHERE repo = ? AND key = ?`)
+		if err != nil {
+			return err
 		}
+		defer func() { _ = stmt.Close() }()
+		for _, k := range keys {
+			if _, err := stmt.ExecContext(ctx, repo, k); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("sqlite: forget retired files: %w", err)
 	}
 	return nil
 }
