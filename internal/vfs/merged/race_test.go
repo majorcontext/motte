@@ -313,3 +313,15 @@ func TestListingRacingAReplacingRenameIsOneState(t *testing.T) {
 		t.Fatalf("the listing racing the rename is %q, want the state before (c f g) or after (c f)", got)
 	}
 }
+
+// Renaming a lower symlink onto itself needs the name and nothing else: its target blob is not read.
+func TestRenameOfASymlinkOntoItselfReadsNoTarget(t *testing.T) {
+	t.Parallel()
+	leaves := map[string]string{"l@": "target"}
+	x := newFx(t, leaves)
+	x.base = coldBase(t, leaves)
+	x.crash(upperstore.KeepAll, 0)
+	if err := x.fs.Rename(t.Context(), merged.RootHandle, "l", merged.RootHandle, "l"); err != nil {
+		t.Fatalf("rename of the symlink l onto itself answered %v", err)
+	}
+}
