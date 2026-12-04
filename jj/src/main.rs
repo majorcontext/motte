@@ -52,8 +52,9 @@ enum MotteCommand {
     /// Walk the whole mount, hash it like git, and compare with the working-copy commit's tree
     Verify,
     /// Upload the op log to the store, set the remote op heads to the local head, and print the
-    /// head operation and the working-copy commit as JSON
-    Flush,
+    /// head operation and the working-copy commit as JSON. A mount that lost its `.jj` gets one
+    /// rebuilt from the store first.
+    Flush(publish_cmd::FlushArgs),
     /// Upload the op log of the loaded operation and set the remote op heads to it, without a
     /// snapshot or an operation, and print whether it drained as JSON
     Sync(publish_cmd::SyncArgs),
@@ -97,7 +98,7 @@ async fn run_custom_command(
     match cmd {
         MotteCommand::Init(args) => init_cmd::init(ui, helper, args).await,
         MotteCommand::Verify => verify_cmd::verify(ui, helper).await,
-        MotteCommand::Flush => publish_cmd::flush(ui, helper).await,
+        MotteCommand::Flush(args) => publish_cmd::flush(ui, helper, args).await,
         MotteCommand::Rematerialize(args) => publish_cmd::rematerialize(ui, helper, args).await,
         MotteCommand::Sync(args) => publish_cmd::sync(ui, helper, args).await,
         MotteCommand::Snapshot(args) => snapshot_cmd::run(ui, helper, args).await,

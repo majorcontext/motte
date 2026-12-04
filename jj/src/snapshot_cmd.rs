@@ -76,6 +76,9 @@ async fn snapshot(
     helper: &CommandHelper,
     force: bool,
 ) -> Result<Report, CommandError> {
+    if crate::restore_cmd::rebuilding(helper.cwd()) {
+        return Ok(skipped(String::new(), "rebuilding"));
+    }
     let Some(lock) = try_exclusive(helper)? else {
         return Ok(skipped(String::new(), "busy"));
     };

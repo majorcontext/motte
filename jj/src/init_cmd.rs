@@ -124,11 +124,21 @@ pub(crate) fn check_mount_tree(
     Ok(())
 }
 
-/// Links `.jj` of `jj_root` into the mount.
+/// Links `.jj` of `jj_root` into the mount. A link that is already there is replaced in one step,
+/// so no crash leaves the mount without one.
 pub(crate) fn link_jj(mount: &Path, jj_root: &Path) -> Result<PathBuf, CommandError> {
     let link = mount.join(".jj");
-    std::os::unix::fs::symlink(jj_root.join(".jj"), &link)
-        .map_err(|e| cmd_err(format!("cannot link {}: {e}", link.display())))?;
+    let fail = |e: std::io::Error| cmd_err(format!("cannot link {}: {e}", link.display()));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let staged = mount.join(format!(".jj.link-{}-{nanos}", std::process::id()));
+    std::os::unix::fs::symlink(jj_root.join(".jj"), &staged).map_err(fail)?;
+    std::fs::rename(&staged, &link)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&staged);
+        })
+        .map_err(fail)?;
     Ok(link)
 }
 
@@ -146,21 +156,53 @@ pub(crate) async fn init(
     let jj_root = std::fs::canonicalize(&args.jj_root).map_err(cmd_err)?;
     let sock = std::fs::canonicalize(&args.sock).map_err(cmd_err)?;
 
-    let ctl = CtlClient::new(&sock);
-    let commit_oid = gix::ObjectId::from_hex(args.commit.as_bytes()).map_err(cmd_err)?;
+    init_on(
+        ui,
+        helper,
+        &mount,
+        &jj_root,
+        &sock,
+        &args.commit,
+        args.full_history,
+        Some(&args.origin),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn init_on(
+    ui: &mut Ui,
+    helper: &CommandHelper,
+    mount: &Path,
+    jj_root: &Path,
+    sock: &Path,
+    commit: &str,
+    full_history: bool,
+    origin: Option<&OriginArgs>,
+) -> Result<(), CommandError> {
+    let ctl = CtlClient::new(sock);
+    let commit_oid = gix::ObjectId::from_hex(commit.as_bytes()).map_err(cmd_err)?;
     let (_, raw) = ctl.get(&commit_oid).map_err(cmd_err)?;
-    check_mount_tree(&ctl, &raw, &args.commit)?;
-    let commit_id = CommitId::try_from_hex(&args.commit).ok_or_else(|| cmd_err("bad commit id"))?;
-    let shallow = if args.full_history {
+    check_mount_tree(&ctl, &raw, commit)?;
+    let commit_id = CommitId::try_from_hex(commit).ok_or_else(|| cmd_err("bad commit id"))?;
+    let shallow = if full_history {
         vec![]
     } else {
         shallow_boundary(&ctl, commit_oid, WALK_LIMIT)?
     };
-    let (mut workspace, repo) = new_workspace(ui, helper, &mount, &jj_root, &sock, shallow).await?;
-    args.origin
-        .write(ui, helper, workspace.repo_path(), &args.commit)?;
+    let (mut workspace, repo) = new_workspace(ui, helper, mount, jj_root, sock, shallow).await?;
+    let branch = match origin {
+        Some(origin) => {
+            origin.write(ui, helper, workspace.repo_path(), commit)?;
+            origin.branch()?
+        }
+        None => {
+            repo_config::write(ui, helper, workspace.repo_path(), None, None, None, None)?;
+            None
+        }
+    };
 
-    let (repo, base, wc_commit) = start_commit(&repo, &commit_id, args.origin.branch()?).await?;
+    let (repo, base, wc_commit) = start_commit(&repo, &commit_id, branch).await?;
     let mut locked = workspace
         .start_working_copy_mutation()
         .await
@@ -172,7 +214,7 @@ pub(crate) async fn init(
         .adopt_tree(wc_commit.tree());
     locked.finish(repo.op_id().clone()).await.map_err(cmd_err)?;
 
-    let link = link_jj(&mount, &jj_root)?;
+    let link = link_jj(mount, jj_root)?;
     writeln!(
         ui.status(),
         "Initialized motte workspace: working copy {} on {}, .jj at {} (linked from {})",

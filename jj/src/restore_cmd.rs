@@ -13,7 +13,7 @@ use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::workspace::Workspace;
 use motte_jj::backend::NativeBackend;
-use motte_jj::ctl::{CtlClient, ObjectStore as _, StoreError};
+use motte_jj::ctl::{Code, CtlClient, ObjectStore as _, StoreError};
 use motte_jj::head_index;
 use motte_jj::stores::{
     FLUSHED_FILE, LocalOnly, RESTORE_LIST_MAX, get_restore_list, get_shallow, prefetch_ops,
@@ -22,7 +22,7 @@ use motte_jj::trace::span;
 use motte_jj::wc::{LockedVfsWorkingCopy, conflict_markers};
 
 use crate::init_cmd::{
-    OriginArgs, WALK_LIMIT, check_mount_tree, link_jj, new_workspace, shallow_boundary,
+    OriginArgs, WALK_LIMIT, check_mount_tree, init_on, link_jj, new_workspace, shallow_boundary,
 };
 use crate::{cmd_err, repo_config, snapshot_cmd};
 
@@ -123,16 +123,7 @@ pub(crate) async fn restore(
     let repo_path = workspace.repo_path().to_owned();
     let (fetched, view_heads) =
         restore_op_log(ui, &ctl, &repo, &repo_path, &head, record, op_width).await?;
-    let view_heads: Vec<CommitId> = view_heads.into_iter().collect();
-    let phase = span("jj.restore.view_heads");
-    native(&repo)?.prefetch_commits(&view_heads, op_width);
-    drop(phase);
-    let heads = repo_path.join("op_heads").join("heads");
-    for entry in std::fs::read_dir(&heads).map_err(cmd_err)? {
-        std::fs::remove_file(entry.map_err(cmd_err)?.path()).map_err(cmd_err)?;
-    }
-    std::fs::write(heads.join(head.hex()), b"").map_err(cmd_err)?;
-    std::fs::write(repo_path.join(FLUSHED_FILE), fetched).map_err(cmd_err)?;
+    settle_head(&repo, &repo_path, &head, fetched, view_heads, op_width)?;
 
     let phase = span("jj.restore.adopt");
     let raw = mount_reads.and_then(|reads| reads.join().ok().flatten());
@@ -159,6 +150,139 @@ pub(crate) async fn restore(
         wc_id.hex()
     )?;
     Ok(())
+}
+
+fn settle_head(
+    repo: &ReadonlyRepo,
+    repo_path: &Path,
+    head: &OperationId,
+    fetched: String,
+    view_heads: HashSet<CommitId>,
+    width: usize,
+) -> Result<(), CommandError> {
+    let view_heads: Vec<CommitId> = view_heads.into_iter().collect();
+    let phase = span("jj.restore.view_heads");
+    native(repo)?.prefetch_commits(&view_heads, width);
+    drop(phase);
+    let heads = repo_path.join("op_heads").join("heads");
+    for entry in std::fs::read_dir(&heads).map_err(cmd_err)? {
+        std::fs::remove_file(entry.map_err(cmd_err)?.path()).map_err(cmd_err)?;
+    }
+    std::fs::write(heads.join(head.hex()), b"").map_err(cmd_err)?;
+    std::fs::write(repo_path.join(FLUSHED_FILE), fetched).map_err(cmd_err)?;
+    Ok(())
+}
+
+/// Rebuilds the `.jj` of the mount and returns the held marker file. The caller removes the
+/// marker when it has published the rebuilt repo, so a crash before that rebuilds again.
+pub(crate) async fn recover(
+    ui: &mut Ui,
+    helper: &CommandHelper,
+    mount: &Path,
+    jj_root: &Path,
+    sock: &Path,
+    op: Option<&str>,
+    accept_lost: bool,
+) -> Result<std::fs::File, CommandError> {
+    let running = begin_rebuild(mount, jj_root)?;
+    rebuild(ui, helper, mount, jj_root, sock, op, accept_lost).await?;
+    Ok(running)
+}
+
+/// Rebuilds the `.jj` that a mount lost, from the store and the daemon alone: the repo is the op
+/// log at `op`, else at the single remote op head, and the working-copy state is the working-copy
+/// commit of that head, as it was after the last snapshot of a live workspace. The next snapshot
+/// then holds every edit of the mount. A store with no op head starts a workspace on a commit of
+/// the base tree. More than one head is an error, because the store cannot say which one the
+/// mount belongs to.
+async fn rebuild(
+    ui: &mut Ui,
+    helper: &CommandHelper,
+    mount: &Path,
+    jj_root: &Path,
+    sock: &Path,
+    op: Option<&str>,
+    accept_lost: bool,
+) -> Result<(), CommandError> {
+    let ctl = CtlClient::new(sock);
+    let Some(head) = pick_head(&ctl, op, accept_lost)? else {
+        return start_fresh(ui, helper, &ctl, mount, jj_root, sock).await;
+    };
+    let width = prefetch_width(None);
+    let recorded = get_shallow(&ctl, &head.hex()).map_err(cmd_err)?;
+    let shallow = recorded.clone().unwrap_or_default();
+    let local = LocalOnly::enter();
+    let (mut workspace, repo) = new_workspace(ui, helper, mount, jj_root, sock, shallow).await?;
+    drop(local);
+    repo_config::write(ui, helper, workspace.repo_path(), None, None, None, None)?;
+    let repo_path = workspace.repo_path().to_owned();
+    let (fetched, view_heads) =
+        restore_op_log(ui, &ctl, &repo, &repo_path, &head, None, width).await?;
+    if recorded.is_none() {
+        let roots = boundary_of(&ctl, repo.store().root_commit_id(), &view_heads)?;
+        native(&repo)?.add_shallow(&roots).map_err(cmd_err)?;
+    }
+    settle_head(&repo, &repo_path, &head, fetched, view_heads, width)?;
+    let wc_id = adopt(
+        &mut workspace,
+        &ctl,
+        &head,
+        TreeSource::Head,
+        mount,
+        jj_root,
+    )
+    .await?;
+    writeln!(
+        ui.status(),
+        "Recovered motte workspace at operation {} (working copy {})",
+        head.hex(),
+        wc_id.hex()
+    )?;
+    Ok(())
+}
+
+/// The file of `jj_root` that exists while a rebuild runs. A flush that finds it rebuilds again,
+/// because the `.jj` beside it may be half built.
+pub(crate) const REBUILDING: &str = ".jj.rebuilding";
+
+pub(crate) fn linked_root(mount: &Path) -> Option<PathBuf> {
+    std::fs::read_link(mount.join(".jj"))
+        .ok()?
+        .parent()
+        .map(Path::to_owned)
+}
+
+pub(crate) fn rebuilding(mount: &Path) -> bool {
+    linked_root(mount).is_some_and(|root| root.join(REBUILDING).exists())
+}
+
+/// Sets a broken `.jj` of `jj_root` aside, and marks the rebuild as running. The link of the mount
+/// stays until the new `.jj` is complete, so a crash leaves the way to `jj_root`.
+fn begin_rebuild(mount: &Path, jj_root: &Path) -> Result<std::fs::File, CommandError> {
+    scrub_staged_links(mount, jj_root);
+    if let Ok(meta) = std::fs::symlink_metadata(mount.join(".jj"))
+        && !meta.file_type().is_symlink()
+    {
+        return Err(cmd_err("the mount has a .jj that is no link"));
+    }
+    std::fs::create_dir_all(jj_root).map_err(cmd_err)?;
+    let marker = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(jj_root.join(REBUILDING))
+        .map_err(cmd_err)?;
+    marker.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => cmd_err("another rebuild of the .jj is running"),
+        std::fs::TryLockError::Error(e) => cmd_err(e),
+    })?;
+    let broken = jj_root.join(".jj");
+    if std::fs::symlink_metadata(&broken).is_ok() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::fs::rename(&broken, jj_root.join(format!(".jj.lost-{stamp}"))).map_err(cmd_err)?;
+    }
+    Ok(marker)
 }
 
 /// The most bytes of op log objects that a restore holds before it writes them.
@@ -508,6 +632,36 @@ async fn adopt_mount(
     mount: &Path,
     jj_root: &Path,
 ) -> Result<CommitId, CommandError> {
+    adopt(
+        workspace,
+        ctl,
+        head,
+        TreeSource::Mounted { mounted, raw },
+        mount,
+        jj_root,
+    )
+    .await
+}
+
+enum TreeSource<'a> {
+    /// The working-copy commit of the head, which the mount commit `mounted` must name.
+    Mounted {
+        mounted: &'a str,
+        raw: Option<Vec<u8>>,
+    },
+    /// The working-copy commit of the head, as a live workspace holds it after its last snapshot:
+    /// the mount may serve an older commit, and the dirty set of the daemon is relative to that.
+    Head,
+}
+
+async fn adopt(
+    workspace: &mut Workspace,
+    ctl: &CtlClient,
+    head: &OperationId,
+    source: TreeSource<'_>,
+    mount: &Path,
+    jj_root: &Path,
+) -> Result<CommitId, CommandError> {
     let phase = span("jj.restore.index");
     let repo = workspace
         .repo_loader()
@@ -532,6 +686,40 @@ async fn adopt_mount(
         .get_commit_async(&wc_id)
         .await
         .map_err(cmd_err)?;
+    if let TreeSource::Mounted { mounted, raw } = source {
+        check_names_wc(ctl, &wc_commit, mounted, raw)?;
+    }
+    let tree = wc_commit.tree();
+    let markers = conflict_markers(repo.store(), &tree)
+        .await
+        .map_err(cmd_err)?;
+    let published = workspace.repo_path().join(snapshot_cmd::PUBLISHED_FILE);
+    let mut locked = workspace
+        .start_working_copy_mutation()
+        .await
+        .map_err(cmd_err)?;
+    let wc = locked
+        .locked_wc()
+        .downcast_mut::<LockedVfsWorkingCopy>()
+        .ok_or_else(|| cmd_err("not a motte-vfs working copy"))?;
+    wc.adopt_tree(tree);
+    wc.adopt_conflict_markers(markers);
+    match std::fs::remove_file(published) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(cmd_err(e)),
+        _ => {}
+    }
+    locked.finish(head.clone()).await.map_err(cmd_err)?;
+    link_jj(mount, jj_root)?;
+    Ok(wc_id)
+}
+
+fn check_names_wc(
+    ctl: &CtlClient,
+    wc_commit: &jj_lib::commit::Commit,
+    mounted: &str,
+    raw: Option<Vec<u8>>,
+) -> Result<(), CommandError> {
+    let wc_id = wc_commit.id();
     let oid = gix::ObjectId::from_hex(mounted.as_bytes()).map_err(cmd_err)?;
     let raw = match raw {
         Some(raw) => raw,
@@ -546,26 +734,96 @@ async fn adopt_mount(
             wc_id.hex()
         )));
     }
-    check_mount_tree(ctl, &raw, mounted)?;
-    let markers = conflict_markers(repo.store(), &wc_commit.tree())
-        .await
-        .map_err(cmd_err)?;
-    let published = workspace.repo_path().join(snapshot_cmd::PUBLISHED_FILE);
-    let mut locked = workspace
-        .start_working_copy_mutation()
-        .await
-        .map_err(cmd_err)?;
-    let wc = locked
-        .locked_wc()
-        .downcast_mut::<LockedVfsWorkingCopy>()
-        .ok_or_else(|| cmd_err("not a motte-vfs working copy"))?;
-    wc.adopt_tree(wc_commit.tree());
-    wc.adopt_conflict_markers(markers);
-    match std::fs::remove_file(published) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(cmd_err(e)),
-        _ => {}
+    check_mount_tree(ctl, &raw, mounted)
+}
+
+/// Removes the staged links that a crashed `link_jj` left in the mount: the entries named
+/// `.jj.link-*` that point at the `.jj` of `jj_root`.
+fn scrub_staged_links(mount: &Path, jj_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(mount) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ours = entry.file_name().to_string_lossy().starts_with(".jj.link-")
+            && std::fs::read_link(&path).is_ok_and(|t| t == jj_root.join(".jj"));
+        if ours {
+            let _ = std::fs::remove_file(path);
+        }
     }
-    locked.finish(head.clone()).await.map_err(cmd_err)?;
-    link_jj(mount, jj_root)?;
-    Ok(wc_id)
+}
+
+/// The commits that have a parent the store lacks, in the history of `heads`. A head that only a
+/// command advanced, with no publish after it, has no record of them.
+fn boundary_of(
+    ctl: &CtlClient,
+    root: &CommitId,
+    heads: &HashSet<CommitId>,
+) -> Result<Vec<CommitId>, CommandError> {
+    let mut roots = HashSet::new();
+    for id in heads.iter().filter(|id| *id != root) {
+        let oid = gix::ObjectId::from_bytes_or_panic(id.as_bytes());
+        roots.extend(shallow_boundary(ctl, oid, WALK_LIMIT)?);
+    }
+    Ok(roots.into_iter().collect())
+}
+
+/// The operation to rebuild at: `op`, else the single remote op head. `None` means to start
+/// fresh: the store has no head, or `accept_lost` lets the rebuild pass over a head whose
+/// operation the store lacks. More than one head, or a missing `op`, is an error.
+fn pick_head(
+    ctl: &CtlClient,
+    op: Option<&str>,
+    accept_lost: bool,
+) -> Result<Option<OperationId>, CommandError> {
+    let (_, heads) = ctl.opheads(None).map_err(cmd_err)?;
+    let named = match (op, heads.as_slice()) {
+        (Some(op), _) => op,
+        (None, []) => return Ok(None),
+        (None, [head]) => head,
+        (None, many) => {
+            return Err(cmd_err(format!(
+                "the store has {} op heads ({}); `jj motte restore` one of them",
+                many.len(),
+                many.join(", ")
+            )));
+        }
+    };
+    let head = OperationId::try_from_hex(named).ok_or_else(|| cmd_err("bad operation id"))?;
+    match ctl.getop("operations", named) {
+        Ok(_) => Ok(Some(head)),
+        Err(e) if e.is(&Code::NotFound) && op.is_none() && accept_lost => Ok(None),
+        Err(e) if e.is(&Code::NotFound) => Err(cmd_err(format!(
+            "the store lacks operation {named}: the operations after the last publish never reached it; pass --op with the operation of the workspace record, or --accept-lost-ops to start from the mount alone"
+        ))),
+        Err(e) => Err(cmd_err(e)),
+    }
+}
+
+async fn start_fresh(
+    ui: &mut Ui,
+    helper: &CommandHelper,
+    ctl: &CtlClient,
+    mount: &Path,
+    jj_root: &Path,
+    sock: &Path,
+) -> Result<(), CommandError> {
+    let base = ctl.dirty().map_err(cmd_err)?.base_tree;
+    let body = format!(
+        "tree {base}\nauthor motte <motte@invalid> 0 +0000\ncommitter motte <motte@invalid> 0 +0000\n\nrecovered mount\n"
+    );
+    let commit = ctl
+        .put(gix::objs::Kind::Commit, body.as_bytes())
+        .map_err(cmd_err)?;
+    init_on(
+        ui,
+        helper,
+        mount,
+        jj_root,
+        sock,
+        &commit.to_string(),
+        false,
+        None,
+    )
+    .await
 }

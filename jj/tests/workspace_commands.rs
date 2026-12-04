@@ -16,8 +16,12 @@ fn files() -> BTreeMap<&'static str, &'static str> {
 }
 
 fn flush(f: &Fixture, ws: &Workspace) -> Value {
-    let out = f.jj_env(&ws.mount, &["motte", "flush"], &[]);
-    serde_json::from_str(out.lines().last().unwrap()).unwrap_or_else(|e| panic!("{e}: {out}"))
+    parse_flush(&f.jj_env(&ws.mount, &["motte", "flush"], &[]))
+}
+
+fn parse_flush(out: &str) -> Value {
+    serde_json::from_str(out.lines().rfind(|l| l.starts_with('{')).unwrap())
+        .unwrap_or_else(|e| panic!("{e}: {out}"))
 }
 
 fn sock(f: &Fixture) -> String {
@@ -53,6 +57,175 @@ fn a_flush_uploads_the_op_log_swaps_the_heads_and_reports_the_workspace() {
     assert_eq!(st.reports.len(), 1, "one report");
     assert_eq!(st.reports[0].0, op);
     assert_eq!(out["reported"], true);
+}
+
+#[derive(Clone, Copy)]
+enum Head {
+    Published,
+    OnlyAdvanced,
+    None,
+}
+
+fn lose_jj_dir(f: &Fixture, head: Head) -> Workspace {
+    let ws = f.workspace(&files(), &[]);
+    flush(f, &ws);
+    if let Head::OnlyAdvanced = head {
+        f.jj(&ws.mount, &["describe", "-m", "advanced by a command"]);
+        let at = f.jj(
+            &ws.mount,
+            &["op", "log", "-n1", "--no-graph", "-T", "id.short(12)"],
+        );
+        f.jj(
+            &ws.mount,
+            &[&format!("--at-operation={at}"), "motte", "sync"],
+        );
+        let remote = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
+        let has_record = |st: &common::State| {
+            st.op_objects
+                .contains_key(&("views".to_owned(), remote[0].clone()))
+        };
+        assert!(!has_record(&f.daemon.state.lock().unwrap()), "no record");
+    }
+    std::fs::write(ws.mount.join("a"), "edited").unwrap();
+    f.daemon.state.lock().unwrap().entries = vec![serde_json::json!({"path": "a", "kind": "file"})];
+    std::fs::remove_dir_all(&ws.jj_root).unwrap();
+    if let Head::None = head {
+        f.daemon.state.lock().unwrap().opheads = Some((0, vec![]));
+    }
+    ws
+}
+
+/// A new mount of the commit that `out` names shows the edit, and the store has one op head.
+fn assert_stored_with_edit(f: &Fixture, ws: &Workspace, out: &Value, name: &str) {
+    let raw = f.daemon.state.lock().unwrap().objects[out["commit"].as_str().unwrap()]
+        .1
+        .clone();
+    let tree = String::from_utf8(raw[5..45].to_vec()).unwrap();
+    {
+        let mut st = f.daemon.state.lock().unwrap();
+        assert_eq!(st.opheads.clone().unwrap().1, [out["op"].as_str().unwrap()]);
+        st.base_tree = tree;
+        st.entries = vec![];
+    }
+    let (mount, root) = (mount_of(f, name), f.dir.path().join(format!("root-{name}")));
+    std::fs::write(mount.join("a"), "edited").unwrap();
+    let args = restore_args(f, ws, out, &mount, &root);
+    f.jj_env(
+        &mount,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        &[],
+    );
+    assert_eq!(f.jj(&mount, &["file", "show", "a"]), "edited");
+    let st = f.jj(&mount, &["st"]);
+    assert!(st.contains("M a") && !st.contains("M b"), "{st}");
+}
+
+/// Catches a flush that needs the `.jj` of the mount: it fails with "There is no jj repo", the
+/// caller cannot stop the workspace, and the edits of the mount die with the pod.
+#[test]
+fn a_flush_rebuilds_a_lost_jj_dir_and_stores_every_edit_of_the_mount() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = lose_jj_dir(&f, Head::Published);
+    let first = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
+    let (ok, text) = f.jj_try(&ws.mount, &["st"], &[]);
+    assert!(!ok, "the lost repo must make jj fail: {text}");
+    let out = flush(&f, &ws);
+    assert_ne!(
+        [out["op"].as_str().unwrap()],
+        first.as_slice(),
+        "no snapshot"
+    );
+    assert_stored_with_edit(&f, &ws, &out, "mount2");
+}
+
+#[test]
+fn a_flush_rebuilds_from_a_head_that_a_command_advanced_and_from_no_head() {
+    for head in [Head::OnlyAdvanced, Head::None] {
+        let f = Fixture::with(FakeDaemon::full());
+        let ws = lose_jj_dir(&f, head);
+        let out = flush(&f, &ws);
+        assert_stored_with_edit(&f, &ws, &out, "mount2");
+    }
+}
+
+/// Kills the flush and then its copy, which it starts, as soon as the daemon has answered `n` more
+/// requests, as a crash of the pod does.
+fn crash_after(f: &Fixture, ws: &Workspace, n: usize) -> bool {
+    let start = f.daemon.state.lock().unwrap().log.len();
+    let mut cmd = f.command(&ws.mount, &["motte", "flush"], &[]);
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    let killed = loop {
+        if child.try_wait().unwrap().is_some() {
+            break false;
+        }
+        if f.daemon.state.lock().unwrap().log.len() >= start + n {
+            std::process::Command::new("pkill")
+                .args(["-KILL", "-P", &child.id().to_string()])
+                .status()
+                .unwrap();
+            child.kill().unwrap();
+            break true;
+        }
+    };
+    child.wait().unwrap();
+    killed
+}
+
+/// Catches a recovery that leaves a state that the next flush cannot use: a crash at any request
+/// of the rebuild, the snapshot or the publish must leave the edits for the next flush.
+fn crash_sweep(head: Head) {
+    let mut n = 1;
+    loop {
+        let f = Fixture::with(FakeDaemon::full());
+        let ws = lose_jj_dir(&f, head);
+        let recorded = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
+        if !crash_after(&f, &ws, n) {
+            break;
+        }
+        let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush"], &[]);
+        let out = if ok {
+            parse_flush(&text)
+        } else {
+            assert!(text.contains("the store lacks operation"), "{text}");
+            let args = match recorded.first() {
+                Some(op) => vec!["motte", "flush", "--op", op.as_str()],
+                None => vec!["motte", "flush", "--accept-lost-ops"],
+            };
+            parse_flush(&f.jj_env(&ws.mount, &args, &[]))
+        };
+        assert_stored_with_edit(&f, &ws, &out, "mount2");
+        n += 1;
+    }
+    assert!(n > 10, "the flush ended before {n} requests");
+}
+
+#[test]
+fn a_flush_after_a_crash_at_any_request_of_a_rebuild_from_a_published_head_stores_every_edit() {
+    crash_sweep(Head::Published);
+}
+
+#[test]
+fn a_flush_after_a_crash_at_any_request_of_a_rebuild_from_an_advanced_head_stores_every_edit() {
+    crash_sweep(Head::OnlyAdvanced);
+}
+
+#[test]
+fn a_flush_after_a_crash_at_any_request_of_a_rebuild_from_no_head_stores_every_edit() {
+    crash_sweep(Head::None);
+}
+
+/// Catches a timer that publishes the half-built repo of a rebuild that is running.
+#[test]
+fn a_snapshot_does_nothing_while_a_rebuild_is_marked() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    std::fs::write(ws.jj_root.join(".jj.rebuilding"), b"").unwrap();
+    let before = f.daemon.ops("opheads");
+    let out = f.jj(&ws.mount, &["motte", "snapshot"]);
+    assert!(out.contains("\"skipped\":\"rebuilding\""), "{out}");
+    assert_eq!(f.daemon.ops("opheads"), before);
 }
 
 #[test]

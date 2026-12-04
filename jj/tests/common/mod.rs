@@ -704,6 +704,16 @@ impl Fixture {
     /// Runs `jj` and returns whether it succeeded and what it printed. An `env` value of `UNSET`
     /// removes the variable.
     pub fn jj_try(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
+        let out = self.command(cwd, args, env).output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    }
+
+    pub fn command(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_jj"));
         cmd.args(args)
             .current_dir(cwd)
@@ -721,13 +731,7 @@ impl Fixture {
                 cmd.env(k, v);
             }
         }
-        let out = cmd.output().unwrap();
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        (out.status.success(), text)
+        cmd
     }
 
     /// Makes a mount directory holding `files`, a daemon that shows their tree, and a workspace

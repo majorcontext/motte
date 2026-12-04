@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,6 +23,7 @@ use motte_jj::stores::{
 };
 use motte_jj::wc::materialized_tree;
 
+use crate::restore_cmd::REBUILDING;
 use crate::{cmd_err, daemon};
 
 #[derive(clap::Args, Clone, Debug)]
@@ -35,7 +36,99 @@ pub(crate) struct SyncArgs {
 /// A flush publishes again when an agent command moved the op head meanwhile, up to this many tries.
 const FLUSH_TRIES: usize = 3;
 
-pub(crate) async fn flush(ui: &mut Ui, helper: &CommandHelper) -> Result<(), CommandError> {
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct FlushArgs {
+    /// Directory that holds the `.jj` to rebuild when the mount lost it [default: where the
+    /// dangling link of the mount points]
+    #[arg(long)]
+    jj_root: Option<PathBuf>,
+    /// Daemon control socket to rebuild from [default: $MOTTE_VFS_SOCK]
+    #[arg(long)]
+    sock: Option<PathBuf>,
+    /// Operation to rebuild from [default: the single remote op head]
+    #[arg(long)]
+    op: Option<String>,
+    /// When the remote op head names an operation that the store lacks, rebuild from the mount
+    /// alone and lose the history after the last publish. The control plane passes it on the
+    /// final save before a stop, never on a timer.
+    #[arg(long)]
+    accept_lost_ops: bool,
+}
+
+/// Set for the copy of the command that runs after a rebuild, so that a rebuild that left no repo
+/// ends in an error and not in another rebuild.
+const REBUILT: &str = "MOTTE_FLUSH_REBUILT";
+
+async fn rebuild_and_flush(
+    ui: &mut Ui,
+    helper: &CommandHelper,
+    args: &FlushArgs,
+) -> Result<(), CommandError> {
+    if std::env::var_os(REBUILT).is_some() {
+        return Err(cmd_err("the rebuilt mount has no jj repo"));
+    }
+    let mount = std::fs::canonicalize(helper.cwd()).map_err(cmd_err)?;
+    let jj_root = jj_root_of(helper, args)?;
+    let sock = match (&args.sock, std::env::var_os("MOTTE_VFS_SOCK")) {
+        (Some(sock), _) => sock.clone(),
+        (None, Some(sock)) => sock.into(),
+        (None, None) => {
+            return Err(cmd_err(
+                "no daemon socket: pass --sock or set MOTTE_VFS_SOCK",
+            ));
+        }
+    };
+    let sock = std::fs::canonicalize(sock).map_err(cmd_err)?;
+    std::fs::create_dir_all(&jj_root).map_err(cmd_err)?;
+    let jj_root = std::fs::canonicalize(jj_root).map_err(cmd_err)?;
+    let op = args.op.as_deref();
+    let running = crate::restore_cmd::recover(
+        ui,
+        helper,
+        &mount,
+        &jj_root,
+        &sock,
+        op,
+        args.accept_lost_ops,
+    )
+    .await?;
+    let status = std::process::Command::new(std::env::current_exe().map_err(cmd_err)?)
+        .args(std::env::args_os().skip(1))
+        .env(REBUILT, "1")
+        .status()
+        .map_err(cmd_err)?;
+    if status.success() {
+        std::fs::remove_file(jj_root.join(REBUILDING)).map_err(cmd_err)?;
+        drop(running);
+        Ok(())
+    } else {
+        Err(cmd_err(format!(
+            "the flush after the rebuild failed: {status}"
+        )))
+    }
+}
+
+fn rebuild_unfinished(helper: &CommandHelper, args: &FlushArgs) -> bool {
+    std::env::var_os(REBUILT).is_none()
+        && jj_root_of(helper, args).is_ok_and(|root| root.join(REBUILDING).exists())
+}
+
+fn jj_root_of(helper: &CommandHelper, args: &FlushArgs) -> Result<PathBuf, CommandError> {
+    match &args.jj_root {
+        Some(root) => Ok(root.clone()),
+        None => crate::restore_cmd::linked_root(helper.cwd())
+            .ok_or_else(|| cmd_err("the mount has no .jj to rebuild; pass --jj-root")),
+    }
+}
+
+pub(crate) async fn flush(
+    ui: &mut Ui,
+    helper: &CommandHelper,
+    args: FlushArgs,
+) -> Result<(), CommandError> {
+    if helper.workspace_loader().is_err() || rebuild_unfinished(helper, &args) {
+        return rebuild_and_flush(ui, helper, &args).await;
+    }
     let ws = helper.workspace_helper_no_snapshot(ui).await?;
     if ws.working_copy().operation_id().hex() == motte_jj::wc::UNFINISHED_CHECKOUT {
         drop(ws);
