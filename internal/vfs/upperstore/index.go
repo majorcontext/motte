@@ -23,6 +23,7 @@ type node struct {
 	version        string
 	versionSize    int64
 	floor          int64
+	cut            int64
 	ext            extents
 	entries        map[string]entry
 }
@@ -46,7 +47,7 @@ type index struct {
 }
 
 func newIndex(baseSize func(string) (int64, error)) *index {
-	root := &node{unode: RootUnode, kind: KindDir, mode: 0o755, floor: infinity, entries: map[string]entry{}}
+	root := &node{unode: RootUnode, kind: KindDir, mode: 0o755, floor: infinity, cut: infinity, entries: map[string]entry{}}
 	return &index{nodes: map[uint64]*node{RootUnode: root}, next: RootUnode + 1, baseSize: baseSize}
 }
 
@@ -119,7 +120,7 @@ func (ix *index) applyCreate(p createP) error {
 	if e, ok := d.entries[p.Name]; ok && !e.whiteout {
 		return fs.ErrExist
 	}
-	n := &node{unode: p.Unode, parent: p.Dir, kind: p.Kind, mode: p.Mode, origin: p.Origin, target: p.Target, floor: infinity}
+	n := &node{unode: p.Unode, parent: p.Dir, kind: p.Kind, mode: p.Mode, origin: p.Origin, target: p.Target, floor: infinity, cut: infinity}
 	if p.Kind == KindDir {
 		n.entries = map[string]entry{}
 	}
@@ -185,6 +186,7 @@ func (ix *index) applySetattr(p setattrP) error {
 	if p.Fields&attrSize != 0 {
 		if p.Size < n.size {
 			n.ext = n.ext.cut(p.Size)
+			n.cut = min(n.cut, p.Size)
 			if n.version != "" {
 				n.floor = min(n.floor, p.Size)
 			}

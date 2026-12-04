@@ -37,6 +37,9 @@ func (s *Store) commit(ps []payload) error {
 		if err := s.ix.apply(p, seq+uint64(i)+1, locs[i]); err != nil {
 			return s.fail(err)
 		}
+		if c, ok := p.(copyupP); ok {
+			s.copyups[c.File] = seq + uint64(i) + 1
+		}
 	}
 	s.pending.dirty = true
 	if !s.timerSet && !s.closed {
@@ -107,6 +110,11 @@ func (s *Store) rotate() error {
 	if s.seg.size < s.limit {
 		return nil
 	}
+	return s.startSegment()
+}
+
+// startSegment flushes the open segment whole and starts the next one. The caller holds flushMu and mu.
+func (s *Store) startSegment() error {
 	if err := s.flushSteps(s.capture()); err != nil {
 		return err
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"slices"
 )
 
 // backing is what a read needs of a node, copied under the lock so that the reads of the files need none.
@@ -18,6 +19,7 @@ type backing struct {
 
 // Read returns up to n bytes of the logical content of a file at off: the version file or the base blob,
 // the extents above it in order, the holes as zeros. It returns fewer bytes only at the end of the file.
+// The read holds a reference on the files of its backing, so that a checkpoint does not delete them under it.
 func (s *Store) Read(unode uint64, off int64, n int) ([]byte, error) {
 	s.mu.RLock()
 	nd, err := s.ix.file(unode)
@@ -25,11 +27,40 @@ func (s *Store) Read(unode uint64, off int64, n int) ([]byte, error) {
 		s.mu.RUnlock()
 		return nil, err
 	}
-	b := backing{nd.size, nd.origin, nd.version, nd.versionSize, nd.floor, nd.ext}
-	s.mu.RUnlock()
+	b := nd.backing()
 	if off < 0 || n < 0 {
+		s.mu.RUnlock()
 		return nil, ErrInvalid
 	}
+	keys := b.keys()
+	s.refs.acquire(keys)
+	s.mu.RUnlock()
+	defer s.release(keys)
+	if err := s.disk.Point(PointReadReferenced); err != nil {
+		return nil, err
+	}
+	return s.readBacking(b, off, n)
+}
+
+func (n *node) backing() backing {
+	return backing{n.size, n.origin, n.version, n.versionSize, n.floor, n.ext}
+}
+
+// keys lists the version file and the segments that the backing reads.
+func (b backing) keys() []refKey {
+	var keys []refKey
+	if b.version != "" {
+		keys = append(keys, versionKey(b.version))
+	}
+	for _, x := range b.ext {
+		if k := segmentKey(x.seg); !slices.Contains(keys, k) {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+func (s *Store) readBacking(b backing, off int64, n int) ([]byte, error) {
 	end := min(off+int64(n), b.size)
 	if off >= end {
 		return []byte{}, nil

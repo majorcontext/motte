@@ -48,4 +48,15 @@ const (
 	PointBeforeDirFsync     = "before-dir-fsync"
 	PointBeforeSegmentFsync = "before-segment-fsync"
 	PointAfterSegmentFsync  = "after-segment-fsync"
+
+	PointAfterCapture            = "after-capture"
+	PointBeforeSnapshotRename    = "before-snapshot-rename"
+	PointAfterSnapshotRename     = "after-snapshot-rename"
+	PointBeforeSnapshotCheck     = "before-snapshot-check"
+	PointBeforeSwap              = "before-swap"
+	PointBeforeOldSnapshotDelete = "before-old-snapshot-delete"
+	PointBeforeOldSegmentDelete  = "before-old-segment-delete"
+	PointBeforeVersionDelete     = "before-version-delete"
+	PointAfterCleanup            = "after-cleanup"
+	PointReadReferenced          = "read-referenced"
 )

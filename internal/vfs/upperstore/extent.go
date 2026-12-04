@@ -47,3 +47,14 @@ func (e extents) cut(size int64) extents {
 	}
 	return out
 }
+
+// above returns the extents that live in a segment after id.
+func (e extents) above(id uint64) extents {
+	var out extents
+	for _, o := range e {
+		if o.seg > id {
+			out = append(out, o)
+		}
+	}
+	return out
+}
