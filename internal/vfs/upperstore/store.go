@@ -1,0 +1,177 @@
+package upperstore
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/quartz"
+
+	"github.com/majorcontext/motte/internal/clock"
+)
+
+// RootUnode is the unode of the root directory.
+const RootUnode = 1
+
+const (
+	flushInterval = 200 * time.Millisecond
+	defaultLimit  = 64 << 20
+)
+
+var (
+	ErrNotDir   = errors.New("upperstore: not a directory")
+	ErrNotFile  = errors.New("upperstore: not a regular file")
+	ErrNotEmpty = errors.New("upperstore: directory not empty")
+	ErrInvalid  = errors.New("upperstore: invalid argument")
+)
+
+// Base serves the blobs of the base tree to the store.
+type Base interface {
+	Blob(origin string) (Blob, error)
+}
+
+// Blob is one base file.
+type Blob interface {
+	io.ReaderAt
+	io.Closer
+	Size() int64
+}
+
+// Options configures Open. Disk, Dir, BaseCommit and Boot are required.
+type Options struct {
+	Disk       Disk
+	Dir        string
+	Base       Base
+	BaseCommit string
+	// Boot names this daemon process; it is the first half of the token.
+	Boot  string
+	Clock clock.Clock
+	// SegmentLimit is the size at which the next operation starts a new segment. The default is 64 MiB.
+	SegmentLimit int64
+}
+
+type segment struct {
+	id   uint64
+	f    File
+	size int64
+}
+
+type errBox struct{ err error }
+
+// Store is the upper store of one workspace.
+type Store struct {
+	o      Options
+	disk   Disk
+	clk    clock.Clock
+	limit  int64
+	lock   io.Closer
+	failed atomic.Pointer[errBox]
+
+	mu       sync.RWMutex
+	ix       *index
+	seg      *segment
+	pending  pending
+	timer    *quartz.Timer
+	timerSet bool
+	closed   bool
+
+	flushMu sync.Mutex
+	segMu   sync.Mutex
+	files   map[uint64]File
+}
+
+func (s *Store) path(parts ...string) string {
+	return filepath.Join(append([]string{s.o.Dir}, parts...)...)
+}
+
+// Open locks the upper directory, replays its journal and starts a new epoch.
+func Open(o Options) (*Store, error) {
+	if o.Disk == nil || o.Dir == "" || o.BaseCommit == "" || o.Boot == "" {
+		return nil, fmt.Errorf("%w: Disk, Dir, BaseCommit and Boot are required", ErrInvalid)
+	}
+	s := &Store{o: o, disk: o.Disk, clk: clock.Or(o.Clock), limit: o.SegmentLimit, files: map[uint64]File{}}
+	if s.limit <= 0 {
+		s.limit = defaultLimit
+	}
+	s.ix = newIndex(s.baseSize)
+	if err := s.disk.MkdirAll(o.Dir); err != nil {
+		return nil, err
+	}
+	var err error
+	if s.lock, err = s.disk.Lock(s.path("lock")); err != nil {
+		return nil, err
+	}
+	if err = s.initDirs(); err == nil {
+		err = s.replay()
+	}
+	if err == nil {
+		s.mu.Lock()
+		err = s.commit([]payload{epochP{Boot: o.Boot}})
+		s.mu.Unlock()
+	}
+	if err != nil {
+		s.lock.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) baseSize(origin string) (int64, error) {
+	if s.o.Base == nil {
+		return 0, fmt.Errorf("%w: no base tree", ErrInvalid)
+	}
+	b, err := s.o.Base.Blob(origin)
+	if err != nil {
+		return 0, err
+	}
+	defer b.Close()
+	return b.Size(), nil
+}
+
+func (s *Store) fail(err error) error {
+	s.failed.CompareAndSwap(nil, &errBox{err})
+	return err
+}
+
+func (s *Store) failure() error {
+	if b := s.failed.Load(); b != nil {
+		return b.err
+	}
+	return nil
+}
+
+// Seq is the sequence of the last record. Token is the change token: the boot ID of this process and Seq.
+func (s *Store) Seq() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ix.seq
+}
+
+func (s *Store) Token() string { return fmt.Sprintf("%s:%d", s.o.Boot, s.Seq()) }
+
+// Close flushes, releases the lock and closes the files. It leaves the data on disk.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.mu.Unlock()
+	var err error
+	if s.failure() == nil {
+		err = s.Flush()
+	}
+	s.segMu.Lock()
+	for _, f := range s.files {
+		f.Close()
+	}
+	s.segMu.Unlock()
+	return errors.Join(err, s.lock.Close())
+}
+
+func isExist(err error) bool { return errors.Is(err, fs.ErrExist) }
