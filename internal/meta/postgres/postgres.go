@@ -611,7 +611,7 @@ func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error)
 }
 
 func (s *Store) Layers(ctx context.Context, repo string) ([]meta.Layer, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT key, tree, files, bytes, created_at, last_used_at FROM layers WHERE repo = $1 ORDER BY last_used_at DESC, key`, repo)
+	rows, err := s.Pool.Query(ctx, `SELECT key, tree, files, bytes, created_at, last_used_at FROM layers WHERE repo = $1 ORDER BY last_used_at DESC, key COLLATE "C"`, repo)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list layers: %w", err)
 	}

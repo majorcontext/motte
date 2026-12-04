@@ -216,7 +216,7 @@ func TestReplicasThatMigrateTogetherThroughAConcurrentBuildDoNotDeadlock(t *test
 	}
 }
 
-func TestUserTokensWithEqualTimesOrderByIDInByteOrderWhateverTheCollation(t *testing.T) {
+func TestTextKeysOrderByByteWhateverTheCollation(t *testing.T) {
 	t.Parallel()
 	pool, ctx := pgtest.Pool(t, ""), t.Context()
 	if _, err := pool.Exec(ctx, `SELECT 'x' COLLATE "en-x-icu"`); err != nil {
@@ -225,11 +225,18 @@ func TestUserTokensWithEqualTimesOrderByIDInByteOrderWhateverTheCollation(t *tes
 		}
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `ALTER TABLE user_tokens ALTER COLUMN id TYPE text COLLATE "en-x-icu"; INSERT INTO user_tokens (id, hash, principal, scope, repos, created_at) VALUES ('ut_B', 'h1', 'a@b', 'read', '{}', 'epoch'), ('ut_a', 'h2', 'a@b', 'read', '{}', 'epoch')`); err != nil {
+	if _, err := pool.Exec(ctx, `ALTER TABLE user_tokens ALTER COLUMN id TYPE text COLLATE "en-x-icu"; ALTER TABLE layers ALTER COLUMN key TYPE text COLLATE "en-x-icu";
+		INSERT INTO user_tokens (id, hash, principal, scope, repos, created_at) VALUES ('ut_B', 'h1', 'a@b', 'read', '{}', 'epoch'), ('ut_a', 'h2', 'a@b', 'read', '{}', 'epoch');
+		INSERT INTO layers (repo, key, tree, files, bytes, last_used_at) VALUES ('gh:a/b', 'B', 't', 0, 0, 'epoch'), ('gh:a/b', 'a', 't', 0, 0, 'epoch')`); err != nil {
 		t.Fatal(err)
 	}
-	got, err := (&postgres.Store{Pool: pool}).UserTokens(ctx)
-	if err != nil || len(got) != 2 || got[0].ID != "ut_a" {
-		t.Fatalf("tokens = %+v, %v; want ut_a first, the byte order of SQLite and D1", got, err)
+	s := &postgres.Store{Pool: pool}
+	tokens, err := s.UserTokens(ctx)
+	if err != nil || len(tokens) != 2 || tokens[0].ID != "ut_a" {
+		t.Fatalf("tokens = %+v, %v; want ut_a first, the byte order of SQLite and D1", tokens, err)
+	}
+	layers, err := s.Layers(ctx, "gh:a/b")
+	if err != nil || len(layers) != 2 || layers[0].Key != "B" {
+		t.Fatalf("layers = %+v, %v; want B first, the byte order of SQLite and D1", layers, err)
 	}
 }
