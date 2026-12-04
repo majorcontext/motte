@@ -135,11 +135,17 @@ func (w *view) kindMode() uint32 {
 
 // resolve walks p through the base tree.
 func (v *VFS) resolve(ctx context.Context, p string) (view, syscall.Errno) {
+	return v.resolveTo(ctx, p, true)
+}
+
+// resolveTo walks the base path p. It loads the tree of the last directory only when loadLast is set.
+func (v *VFS) resolveTo(ctx context.Context, p string, loadLast bool) (view, syscall.Errno) {
 	cur := view{isDir: true, baseTree: v.rootTree}
 	if p == "" {
 		return cur, 0
 	}
-	for _, name := range strings.Split(p, "/") {
+	names := strings.Split(p, "/")
+	for i, name := range names {
 		if !cur.isDir {
 			return view{}, syscall.ENOTDIR
 		}
@@ -151,7 +157,7 @@ func (v *VFS) resolve(ctx context.Context, p string) (view, syscall.Errno) {
 			return view{}, syscall.ENOENT
 		}
 		nv := view{be: e, isDir: e.IsDir() || e.IsGitlink(), isLink: e.IsSymlink()}
-		if e.IsDir() {
+		if e.IsDir() && (loadLast || i < len(names)-1) {
 			t, err := v.c.Tree(ctx, e.SHA)
 			if err != nil {
 				return view{}, syscall.EIO

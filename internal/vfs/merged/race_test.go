@@ -2,6 +2,8 @@ package merged_test
 
 import (
 	"errors"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -249,5 +251,65 @@ func TestUpperAnswersNeedNoBaseTree(t *testing.T) {
 	}
 	if e, err := x.fs.Lookup(t.Context(), merged.RootHandle, "b"); !errors.Is(err, syscall.ENOENT) {
 		t.Fatalf("lookup of the whiteouted b answered %+v, %v, want ENOENT", e, err)
+	}
+}
+
+// A promoted directory is resolved from the entry of its parent: with every tree but the root unavailable, the
+// lookup of d finds it.
+func TestPromotedDirectoryNeedsNoOwnTree(t *testing.T) {
+	t.Parallel()
+	leaves := map[string]string{"d/x": "1"}
+	x := newFx(t, leaves)
+	mode := uint32(0o700)
+	_, err := x.fs.SetAttr(t.Context(), x.walk("d").Handle, merged.SetAttr{Mode: &mode})
+	ok(t, err)
+	x.base = coldBase(t, leaves)
+	x.crash(upperstore.KeepAll, 0)
+	if e, err := x.fs.Lookup(t.Context(), merged.RootHandle, "d"); err != nil || e.Kind != merged.KindDir {
+		t.Fatalf("lookup of the promoted directory d answered %+v, %v", e, err)
+	}
+}
+
+// Renaming a name onto itself needs its source and no tree of the directory below it.
+func TestRenameOntoItselfNeedsNoOwnTree(t *testing.T) {
+	t.Parallel()
+	leaves := map[string]string{"e/y": "2"}
+	x := newFx(t, leaves)
+	x.base = coldBase(t, leaves)
+	x.crash(upperstore.KeepAll, 0)
+	if err := x.fs.Rename(t.Context(), merged.RootHandle, "e", merged.RootHandle, "e"); err != nil {
+		t.Fatalf("rename of e onto itself answered %v", err)
+	}
+	if err := x.fs.Rename(t.Context(), merged.RootHandle, "nope", merged.RootHandle, "nope"); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("rename of a missing name onto itself answered %v, want ENOENT", err)
+	}
+}
+
+// A replacing rename lands between the read of the entries of a directory and the read of their attributes. The
+// listing is the directory as it was before the rename or as it is after it, and never lacks an entry that exists
+// in both.
+func TestListingRacingAReplacingRenameIsOneState(t *testing.T) {
+	t.Parallel()
+	x := newFx(t, map[string]string{"c": "3"})
+	for _, n := range []string{"f", "g"} {
+		x.fs.Forget(x.create(n, "").Handle)
+	}
+	fired := false
+	x.hook = func(p merged.Point) {
+		if p == merged.PointRead && !fired {
+			fired = true
+			ok(t, x.fs.Rename(t.Context(), merged.RootHandle, "g", merged.RootHandle, "f"))
+		}
+	}
+	t.Cleanup(func() { x.hook = nil })
+	es, err := x.fs.ReadDir(t.Context(), merged.RootHandle)
+	ok(t, err)
+	var names []string
+	for _, e := range es {
+		names = append(names, e.Name)
+	}
+	slices.Sort(names)
+	if got := strings.Join(names, " "); got != "c f g" && got != "c f" {
+		t.Fatalf("the listing racing the rename is %q, want the state before (c f g) or after (c f)", got)
 	}
 }

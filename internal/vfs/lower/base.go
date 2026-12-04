@@ -27,10 +27,10 @@ func (n BaseNode) Size() int64   { return n.e.Size }
 // BaseRoot is the root directory of the base tree.
 func (v *VFS) BaseRoot() BaseNode { return BaseNode{tree: v.rootTree} }
 
-// BaseResolve finds the node at a base path. A record of the upper store names its origin this way, and the base
-// tree never changes, so the path always names the same node.
+// BaseResolve finds the node at a base path without loading the tree of a directory at the path. A record of the
+// upper store names its origin this way, and the base tree never changes, so the path always names the same node.
 func (v *VFS) BaseResolve(ctx context.Context, p string) (BaseNode, error) {
-	vw, errno := v.resolve(ctx, p)
+	vw, errno := v.resolveTo(ctx, p, false)
 	if errno != 0 {
 		return BaseNode{}, errno
 	}
