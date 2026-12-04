@@ -12,7 +12,8 @@ import (
 )
 
 const (
-	snapMagic   = "MTS\x02"
+	snapMagic   = "MTS\x03"
+	snapMagicV2 = "MTS\x02"
 	snapMagicV1 = "MTS\x01"
 )
 
@@ -41,7 +42,7 @@ func (ix *index) encodeSnapshot(c uint64, crcs map[uint64]uint32) []byte {
 		if crc, ok := crcs[n.unode]; ok {
 			version, vsize, vcrc, floor = versionName(n.unode, c), n.size, crc, infinity
 		}
-		e.u64(n.unode).u64(n.parent).u8(uint8(n.kind)).u32(n.mode).u64(uint64(n.size)).u64(uint64(n.atime)).u64(uint64(n.mtime)).u64(uint64(n.ctime)).u64(n.fileID)
+		e.u64(n.unode).u64(n.parent).u8(uint8(n.kind)).u32(n.mode).u64(uint64(n.size)).u64(uint64(n.atime)).u64(uint64(n.mtime)).u64(uint64(n.ctime)).u64(n.fileID).u8(n.have)
 		e.str(n.origin).str(n.target).bool(n.opaque).str(version).u64(uint64(vsize)).u32(vcrc).u64(uint64(floor))
 		xs := slices.Sorted(maps.Keys(n.xattrs))
 		e.u32(uint32(len(xs)))
@@ -61,7 +62,7 @@ func (ix *index) encodeSnapshot(c uint64, crcs map[uint64]uint32) []byte {
 // snapshotOK reports whether b ends with the crc32c of the bytes before it.
 func snapshotOK(b []byte) bool {
 	n := len(b) - 4
-	return n >= len(snapMagic) && (string(b[:len(snapMagic)]) == snapMagic || string(b[:len(snapMagic)]) == snapMagicV1) &&
+	return n >= len(snapMagic) && slices.Contains([]string{snapMagic, snapMagicV2, snapMagicV1}, string(b[:len(snapMagic)])) &&
 		crc32.Checksum(b[:n], castagnoli) == (&dec{b: b[n:]}).u32()
 }
 
@@ -70,7 +71,7 @@ func decodeSnapshot(b []byte, baseSize func(string) (int64, error)) (*index, uin
 	if !snapshotOK(b) {
 		return nil, 0, errBadSnapshot
 	}
-	v1 := string(b[:len(snapMagicV1)]) == snapMagicV1
+	version := b[len(snapMagic)-1]
 	d := &dec{b: b[len(snapMagic) : len(b)-4]}
 	c, next, count := d.u64(), d.u64(), d.u32()
 	ix := &index{nodes: map[uint64]*node{}, next: next, baseSize: baseSize}
@@ -78,8 +79,14 @@ func decodeSnapshot(b []byte, baseSize func(string) (int64, error)) (*index, uin
 		n := &node{cut: infinity}
 		n.unode, n.parent, n.kind, n.mode = d.u64(), d.u64(), Kind(d.u8()), d.u32()
 		n.size, n.atime, n.mtime = int64(d.u64()), int64(d.u64()), int64(d.u64())
-		if !v1 {
+		switch {
+		case version >= 3:
+			n.ctime, n.fileID, n.have = int64(d.u64()), d.u64(), d.u8()
+		case version == 2:
 			n.ctime, n.fileID = int64(d.u64()), d.u64()
+			n.have = presence(n)
+		default:
+			n.have = presence(n)
 		}
 		n.origin, n.target, n.opaque, n.version = d.str(), d.str(), d.bool(), d.str()
 		n.versionSize, n.versionCRC, n.floor = int64(d.u64()), d.u32(), int64(d.u64())
@@ -122,4 +129,15 @@ func (ix *index) consistent() bool {
 		}
 	}
 	return true
+}
+
+// presence treats a time that an earlier snapshot holds as recorded when it is not zero.
+func presence(n *node) uint8 {
+	var have uint8
+	for i, t := range []int64{n.atime, n.mtime, n.ctime} {
+		if t != 0 {
+			have |= 1 << i
+		}
+	}
+	return have
 }

@@ -264,3 +264,5 @@ func (x *fx) read2(h merged.Handle, off int64, n int) string {
 	ok(x.t, err)
 	return string(b)
 }
+
+func (x *fx) tokenNoWait() string { return x.token() }

@@ -128,3 +128,47 @@ func TestRenameOntoItselfIsANoOp(t *testing.T) {
 		t.Fatalf("token %s after no-op renames, was %s", got, tok)
 	}
 }
+
+// A writer that lands in every optimistic pass cannot starve Changes: the last pass holds the writers off, and
+// the answer pairs the bytes and the token of one sequence.
+func TestChangesCompletesUnderAWriterThatNeverStops(t *testing.T) {
+	t.Parallel()
+	x := newFx(t, map[string]string{"a": "one"})
+	a := x.walk("a").Handle
+	x.write(a, 0, "two")
+	var last string
+	var held, wrote chan struct{}
+	var heldToken string
+	passes := 0
+	x.hook = func(p merged.Point) {
+		switch p {
+		case merged.PointHashing:
+			passes++
+			last = string(rune('a' + passes%26))
+			x.write(a, 0, "w"+last+"w")
+			last = "w" + last + "w"
+		case merged.PointHeld:
+			heldToken = x.tokenNoWait()
+			held, wrote = make(chan struct{}), make(chan struct{})
+			go func() {
+				close(held)
+				_, _ = x.fs.Write(t.Context(), a, 0, []byte("zzz"))
+				close(wrote)
+			}()
+			<-held
+		}
+	}
+	es, tok, err := x.fs.Changes(t.Context())
+	ok(t, err)
+	if tok.String("b") != heldToken {
+		t.Fatalf("the answer carries token %s, want the %s at which the writers were held off", tok.String("b"), heldToken)
+	}
+	want := gitpack.Hash(gitpack.Blob, []byte(last)).String()
+	if len(es) != 1 || es[0].NewSHA != want {
+		t.Fatalf("changes %+v, want one entry that hashes %q", es, last)
+	}
+	<-wrote
+	if got := x.text("a"); got != "zzz" {
+		t.Fatalf("the held-off write did not land afterwards: %q", got)
+	}
+}

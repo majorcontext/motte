@@ -82,3 +82,27 @@ func TestTimesFollowTheClock(t *testing.T) {
 		}
 	}
 }
+
+// A mtime of zero that the caller sets is the epoch, not the time of the base commit.
+func TestAnExplicitEpochMtimeReadsBack(t *testing.T) {
+	t.Parallel()
+	x := newFx(t, map[string]string{"a": "A"})
+	zero := int64(0)
+	_, err := x.fs.SetAttr(t.Context(), x.walk("a").Handle, merged.SetAttr{Mtime: &zero})
+	ok(t, err)
+	check := func(when string) {
+		t.Helper()
+		if got := x.attr("a"); got.Mtime != 0 || got.Ctime == 0 {
+			t.Errorf("%s: mtime %d ctime %d, want mtime 0 and a ctime", when, got.Mtime, got.Ctime)
+		}
+	}
+	check("live")
+	for _, mode := range []upperstore.CrashMode{upperstore.KeepAll, upperstore.DropUnflushed} {
+		ok(t, x.fs.Sync(t.Context()))
+		x.crash(mode, 1)
+		check("after a restart")
+		ok(t, x.fs.Checkpoint())
+		x.crash(mode, 1)
+		check("after a checkpoint")
+	}
+}

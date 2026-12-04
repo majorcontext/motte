@@ -26,6 +26,9 @@ type Attr struct {
 	Size         int64
 	Atime, Mtime int64
 	Ctime        int64
+	// AtimeSet, MtimeSet and CtimeSet say that the store recorded the time. An unset time is the time of the base
+	// commit, and a recorded zero is the epoch.
+	AtimeSet, MtimeSet, CtimeSet bool
 	// FileID is the identity that the caller recorded when it made the node; zero when it recorded none.
 	FileID uint64
 	Origin string
@@ -117,12 +120,15 @@ func (t *Tx) applyPlan() ([]payload, func(), error) {
 	}
 	for _, st := range t.plan {
 		d, err := ix.dir(t.resolve(st.Parent))
+		var prev entry
+		var had bool
 		if err == nil {
 			err = checkNew(st.Name, st.New)
 		}
-		prev, had := d.entries[st.Name]
-		if err == nil && had && !prev.whiteout {
-			err = fs.ErrExist
+		if err == nil {
+			if prev, had = d.entries[st.Name]; had && !prev.whiteout {
+				err = fs.ErrExist
+			}
 		}
 		if err == nil && st.New.Kind == KindFile && st.New.Origin != "" {
 			_, err = t.s.baseSize(st.New.Origin)
@@ -277,7 +283,7 @@ func (t *Tx) Remove(dir uint64, name string, whiteout bool) error {
 		} else if e.kind == KindDir && s.ix.nodes[e.unode].hasEntries() {
 			return nil, ErrNotEmpty
 		}
-		return []payload{removeP{Dir: dir, Name: name, Whiteout: whiteout}}, nil
+		return []payload{timed{removeP{Dir: dir, Name: name, Whiteout: whiteout}, s.now(), false}}, nil
 	})
 }
 
@@ -405,14 +411,11 @@ func (t *Tx) SetAttr(unode uint64, u AttrUpdate) error {
 		if u.Mode != nil {
 			p.Fields, p.Mode = p.Fields|attrMode, *u.Mode
 		}
-		if u.Atime != nil || u.Mtime != nil {
-			p.Fields, p.Atime, p.Mtime = p.Fields|attrTimes, n.atime, n.mtime
-			if u.Atime != nil {
-				p.Atime = *u.Atime
-			}
-			if u.Mtime != nil {
-				p.Mtime = *u.Mtime
-			}
+		if u.Atime != nil {
+			p.Fields, p.Atime = p.Fields|attrAtime, *u.Atime
+		}
+		if u.Mtime != nil {
+			p.Fields, p.Mtime = p.Fields|attrMtime, *u.Mtime
 		}
 		var ps []payload
 		if u.Size != nil {
@@ -584,6 +587,7 @@ func (s *Store) GetAttr(unode uint64) (Attr, error) {
 
 func (n *node) attr() Attr {
 	return Attr{Unode: n.unode, Kind: n.kind, Mode: n.mode, Size: n.size, Atime: n.atime, Mtime: n.mtime, Ctime: n.ctime, FileID: n.fileID,
+		AtimeSet: n.have&haveAtime != 0, MtimeSet: n.have&haveMtime != 0, CtimeSet: n.have&haveCtime != 0,
 		Origin: n.origin, Target: n.target, Opaque: n.opaque, Copied: n.version != ""}
 }
 

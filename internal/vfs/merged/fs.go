@@ -58,6 +58,8 @@ type FS struct {
 	mtime int64
 	hook  func(Point)
 
+	// gate is held shared by every call that changes the view, and exclusively by the last pass of Changes.
+	gate    sync.RWMutex
 	mu      sync.Mutex
 	next    Handle
 	handles map[Handle]*node
@@ -216,4 +218,10 @@ func (f *FS) at(p Point) {
 	if f.hook != nil {
 		f.hook(p)
 	}
+}
+
+// mutating takes the gate shared and returns its release.
+func (f *FS) mutating() func() {
+	f.gate.RLock()
+	return f.gate.RUnlock
 }

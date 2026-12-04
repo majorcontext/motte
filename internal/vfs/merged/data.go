@@ -145,6 +145,7 @@ func (f *FS) Write(ctx context.Context, h Handle, off int64, p []byte) (int, err
 	case off+int64(len(p)) > MaxFileSize || off > MaxFileSize:
 		return 0, syscall.EFBIG
 	}
+	defer f.mutating()()
 	if err := f.warm(ctx, n); err != nil {
 		return 0, err
 	}

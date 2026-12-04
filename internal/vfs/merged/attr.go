@@ -33,9 +33,12 @@ func (f *FS) upperAttr(kind Kind, a upperstore.Attr) Attr {
 	case KindSymlink:
 		out.Size = int64(len(a.Target))
 	}
-	for _, t := range []*int64{&out.Atime, &out.Mtime, &out.Ctime} {
-		if *t == 0 {
-			*t = f.mtime
+	for _, t := range []struct {
+		v   *int64
+		set bool
+	}{{&out.Atime, a.AtimeSet}, {&out.Mtime, a.MtimeSet}, {&out.Ctime, a.CtimeSet}} {
+		if !t.set {
+			*t.v = f.mtime
 		}
 	}
 	if out.FileID == 0 {
@@ -117,6 +120,7 @@ func (f *FS) SetAttr(ctx context.Context, h Handle, a SetAttr) (Attr, error) {
 		m := *a.Mode & 0o7777
 		mode = &m
 	}
+	defer f.mutating()()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	err = f.promoted([]*node{n}, func(tx *upperstore.Tx, ref func(*node) uint64) error {
@@ -240,6 +244,7 @@ func (f *FS) SetXattr(ctx context.Context, h Handle, name string, value []byte) 
 	if name == "" || len(name) > maxName || len(value) > 1<<20 {
 		return syscall.ERANGE
 	}
+	defer f.mutating()()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.promoted([]*node{n}, func(tx *upperstore.Tx, ref func(*node) uint64) error {
@@ -267,6 +272,7 @@ func (f *FS) RemoveXattr(ctx context.Context, h Handle, name string) error {
 	if err != nil {
 		return err
 	}
+	defer f.mutating()()
 	u := n.unode.Load()
 	if u == 0 {
 		return ErrNoAttr
