@@ -118,7 +118,7 @@ func (f *FS) probe(ctx context.Context, s *slot, mut bool) (found, seen, error) 
 		fd.upper, fd.unode, fd.kind, fd.attr = true, sn.e.Unode, fromStore(sn.e.Kind), sn.attr
 	}
 	var kid lower.BaseNode
-	if dir.merges() && (mut || !sn.has) {
+	if dir.merges() && (mut && !s.exists || !sn.has) {
 		switch kid, err = f.v.BaseChild(ctx, dir.base, name); {
 		case err == nil:
 			fd.baseHas = true

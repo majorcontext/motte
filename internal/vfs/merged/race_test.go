@@ -340,3 +340,18 @@ func TestRenameOfAMovedDirectoryOntoItselfResolvesNoOrigin(t *testing.T) {
 		t.Fatalf("rename of the moved directory onto itself answered %v", err)
 	}
 }
+
+// An upper entry proves that its name exists: renaming it onto itself reads nothing of the base tree below its
+// directory, so the unavailable tree of that directory does not matter.
+func TestRenameOfAnUpperEntryOntoItselfReadsNoBase(t *testing.T) {
+	t.Parallel()
+	leaves := map[string]string{"d/x": "1"}
+	x := newFx(t, leaves)
+	x.fs.Forget(x.create("d/upper", "").Handle)
+	x.base = coldBase(t, leaves)
+	x.crash(upperstore.KeepAll, 0)
+	d := x.walk("d").Handle
+	if err := x.fs.Rename(t.Context(), d, "upper", d, "upper"); err != nil {
+		t.Fatalf("rename of d/upper onto itself answered %v", err)
+	}
+}
