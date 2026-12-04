@@ -71,14 +71,6 @@ fn lose_jj_dir(f: &Fixture, head: Head) -> Workspace {
     flush(f, &ws);
     if let Head::OnlyAdvanced = head {
         f.jj(&ws.mount, &["describe", "-m", "advanced by a command"]);
-        let at = f.jj(
-            &ws.mount,
-            &["op", "log", "-n1", "--no-graph", "-T", "id.short(12)"],
-        );
-        f.jj(
-            &ws.mount,
-            &[&format!("--at-operation={at}"), "motte", "sync"],
-        );
         let remote = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
         let has_record = |st: &common::State| {
             st.op_objects
@@ -116,8 +108,9 @@ fn assert_stored_with_edit(f: &Fixture, ws: &Workspace, out: &Value, name: &str)
         &[],
     );
     assert_eq!(f.jj(&mount, &["file", "show", "a"]), "edited");
+    assert_eq!(f.jj(&mount, &["file", "show", "b"]), "2");
     let st = f.jj(&mount, &["st"]);
-    assert!(st.contains("M a") && !st.contains("M b"), "{st}");
+    assert!(!st.contains("M b"), "{st}");
 }
 
 /// Catches a flush that needs the `.jj` of the mount: it fails with "There is no jj repo", the
@@ -226,6 +219,60 @@ fn a_snapshot_does_nothing_while_a_rebuild_is_marked() {
     let out = f.jj(&ws.mount, &["motte", "snapshot"]);
     assert!(out.contains("\"skipped\":\"rebuilding\""), "{out}");
     assert_eq!(f.daemon.ops("opheads"), before);
+}
+
+/// Catches a remote op head that names an operation the store lacks: no rebuild can start from it,
+/// and the operations of the window are lost with the node.
+#[test]
+fn a_command_stores_its_operation_and_view_before_the_remote_op_head_names_them() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    let first = flush(&f, &ws)["op"].as_str().unwrap().to_owned();
+    let start = f.daemon.state.lock().unwrap().log.len();
+    f.jj(&ws.mount, &["describe", "-m", "y"]);
+    let local = f.jj(&ws.mount, &["op", "log", "-n1", "--no-graph", "-T", "id"]);
+    let st = f.daemon.state.lock().unwrap();
+    let heads = st.opheads.clone().unwrap().1;
+    assert_ne!(heads, [first], "the remote head did not advance");
+    assert_eq!(
+        heads,
+        [local.trim()],
+        "the remote head is not the local head"
+    );
+    assert!(
+        st.op_objects
+            .contains_key(&("operations".into(), heads[0].clone()))
+    );
+    let log = &st.log[start..];
+    let swap = log.iter().rposition(|op| op == "opheads").unwrap();
+    let put = log.iter().rposition(|op| op == "putop").unwrap();
+    assert!(
+        put < swap,
+        "swapped before the operation was stored: {log:?}"
+    );
+}
+
+/// Catches an op head swap that goes ahead when the operation could not be stored.
+#[test]
+fn a_command_whose_operation_cannot_be_stored_leaves_the_remote_op_head_and_marks_it() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    let first = flush(&f, &ws)["op"].as_str().unwrap().to_owned();
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .failing
+        .insert("putop".into(), "store_unavailable".into());
+    let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "y"], &[]);
+    assert!(ok, "a store failure must not fail the command: {text}");
+    let heads = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
+    assert_eq!(
+        heads,
+        [first],
+        "the remote head moved to an operation that is not stored"
+    );
+    assert!(ws.jj_root.join(".jj/repo/motte_unsynced").exists());
 }
 
 #[test]

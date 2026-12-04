@@ -17,8 +17,8 @@ use motte_jj::backend::NativeBackend;
 use motte_jj::ctl::{Code, CtlClient, ObjectStore, StoreError};
 use motte_jj::head_index;
 use motte_jj::stores::{
-    FLUSHED_FILE, MIRROR_BUDGET, Mirrored, RESTORE_LIST_MAX, RestoreList, UNSYNCED_FILE,
-    clear_drained, clear_unsynced, get_restore_list, merge_remote, put_ops, put_restore_list,
+    MIRROR_BUDGET, Mirrored, RESTORE_LIST_MAX, RestoreList, UNSYNCED_FILE, clear_drained,
+    clear_unsynced, flushed_set, get_restore_list, merge_remote, put_ops, put_restore_list,
     put_shallow, read_heads, settle, within,
 };
 use motte_jj::wc::materialized_tree;
@@ -546,11 +546,7 @@ async fn unflushed(
     repo_path: &Path,
     heads: &[OperationId],
 ) -> Result<Vec<(String, String)>, CommandError> {
-    let flushed: HashSet<String> = std::fs::read_to_string(repo_path.join(FLUSHED_FILE))
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let flushed = flushed_set(repo_path);
     let root = repo.op_store().root_operation_id().clone();
     let mut seen = HashSet::new();
     let mut pending = Vec::new();

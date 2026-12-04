@@ -2,6 +2,7 @@
 //! The local op heads are the truth of the writer; each update is mirrored to the remote op heads
 //! through the daemon's compare-and-swap.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -274,6 +275,35 @@ impl MotteOpStore {
         }))
     }
 
+    /// Stores the operation and its view in the daemon before an op head can name it, so a remote
+    /// head always names a stored operation. An operation whose parent is not stored waits for the
+    /// next flush or drain, which sends the chain. A failure is left to the op-heads update, which
+    /// then keeps the remote heads where they are.
+    fn store_operation(&self, id: &OperationId, contents: &Operation) {
+        if local_only() {
+            return;
+        }
+        let Some(repo) = self.1.parent() else { return };
+        let Ok(sock) = socket_path(&repo.join("store")) else {
+            return;
+        };
+        let stored = flushed_set(repo);
+        let root = self.root_operation_id();
+        if !contents
+            .parents
+            .iter()
+            .all(|p| p == root || stored.contains(&p.hex()))
+        {
+            return;
+        }
+        let pending = [(id.hex(), contents.view_id.hex())];
+        let repo = repo.to_owned();
+        let deadline = Instant::now() + MIRROR_BUDGET;
+        let _ = within(deadline, move || {
+            put_ops(&CtlClient::new(sock), &repo, &pending, Some(deadline))
+        });
+    }
+
     /// Sends the objects that the backend deferred. It runs before a view or an operation is
     /// written, because the daemon must hold every object that a local operation names.
     fn flush_objects(&self) -> OpStoreResult<()> {
@@ -338,7 +368,9 @@ impl OpStore for MotteOpStore {
     }
     async fn write_operation(&self, contents: &Operation) -> OpStoreResult<OperationId> {
         self.flush_objects()?;
-        self.0.write_operation(contents).await
+        let id = self.0.write_operation(contents).await?;
+        self.store_operation(&id, contents);
+        Ok(id)
     }
     async fn resolve_operation_id_prefix(
         &self,
@@ -513,7 +545,13 @@ impl OpHeadsStore for MotteOpHeadsStore {
         self.local.update_op_heads(old_ids, new_id).await?;
         let new = new_id.hex();
         let mut superseded: Vec<String> = old_ids.iter().map(|id| id.hex()).collect();
-        if let (Some(ctl), Some(remote)) = (ctl, remote) {
+        let stored = self
+            .repo_dir()
+            .is_some_and(|repo| flushed_set(repo).contains(&new));
+        behind |= remote.is_some() && !stored;
+        if let (Some(ctl), Some(remote)) = (ctl, remote)
+            && stored
+        {
             let local: Vec<String> = self
                 .get_op_heads()
                 .await?
@@ -707,6 +745,14 @@ pub fn merge_remote(
 
 /// The ops of this op log that an earlier flush uploaded, one ID per line under the repo dir.
 pub const FLUSHED_FILE: &str = "motte_flushed";
+
+pub fn flushed_set(repo_path: &Path) -> HashSet<String> {
+    std::fs::read_to_string(repo_path.join(FLUSHED_FILE))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
 
 const PUT_PARALLEL: usize = 8;
 
