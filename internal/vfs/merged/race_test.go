@@ -1,0 +1,130 @@
+package merged_test
+
+import (
+	"errors"
+	"syscall"
+	"testing"
+
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/vfs/merged"
+)
+
+// interleave runs fn once, at the first PointProbed after the call arms it.
+func (x *fx) interleave(fn func()) {
+	armed, fired := true, false
+	x.hook = func(p merged.Point) {
+		if p == merged.PointProbed && armed && !fired {
+			fired = true
+			fn()
+		}
+	}
+	x.t.Cleanup(func() { x.hook = nil })
+}
+
+// A concurrent rename puts the non-empty base directory a at the name e between the checks of Rmdir and its
+// removal. The call must see the directory that is there.
+func TestRmdirChecksTheDirectoryItRemoves(t *testing.T) {
+	t.Parallel()
+	x := newFx(t, map[string]string{"a/x": "X"})
+	_, err := x.fs.Mkdir(t.Context(), merged.RootHandle, "e", 0o755)
+	ok(t, err)
+	x.interleave(func() {
+		ok(t, x.fs.Rename(t.Context(), merged.RootHandle, "a", merged.RootHandle, "e"))
+	})
+	if err := x.fs.Rmdir(t.Context(), merged.RootHandle, "e"); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("Rmdir of the directory that now holds a/x answered %v, want ENOTEMPTY", err)
+	}
+	if got := x.text("e/x"); got != "X" {
+		t.Fatalf("e/x reads %q", got)
+	}
+}
+
+func TestReplacingRenameChecksTheDirectoryItReplaces(t *testing.T) {
+	t.Parallel()
+	x := newFx(t, map[string]string{"a/x": "X"})
+	for _, n := range []string{"e", "s"} {
+		_, err := x.fs.Mkdir(t.Context(), merged.RootHandle, n, 0o755)
+		ok(t, err)
+	}
+	x.interleave(func() {
+		ok(t, x.fs.Rename(t.Context(), merged.RootHandle, "a", merged.RootHandle, "e"))
+	})
+	if err := x.fs.Rename(t.Context(), merged.RootHandle, "s", merged.RootHandle, "e"); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("a rename over the directory that now holds a/x answered %v, want ENOTEMPTY", err)
+	}
+	if got := x.text("e/x"); got != "X" {
+		t.Fatalf("e/x reads %q", got)
+	}
+	if _, err := x.try("s"); err != nil {
+		t.Fatalf("s is gone: %v", err)
+	}
+}
+
+// Changes pairs the bytes it hashes with the token it returns.
+func TestChangesPairsBytesAndTokenFromOneSequence(t *testing.T) {
+	t.Parallel()
+	x := newFx(t, map[string]string{"a": "one"})
+	a := x.walk("a").Handle
+	x.write(a, 0, "two")
+	x.hook = func(p merged.Point) {
+		if p == merged.PointHashing {
+			x.hook = nil
+			x.write(a, 0, "XXX")
+		}
+	}
+	es, tok, err := x.fs.Changes(t.Context())
+	ok(t, err)
+	if got, want := tok.String("b"), x.token(); got != want {
+		t.Fatalf("the answer carries token %s while the view is at %s", got, want)
+	}
+	want := gitpack.Hash(gitpack.Blob, []byte("XXX")).String()
+	if len(es) != 1 || es[0].NewSHA != want {
+		t.Fatalf("changes %+v, want one entry with the hash of XXX", es)
+	}
+}
+
+// A copy-up that fails leaves no promotion record behind.
+func TestFailedCopyUpAppendsNothing(t *testing.T) {
+	t.Parallel()
+	x := newFx(t, map[string]string{"d/e/f": "FF"})
+	f := x.walk("d/e/f").Handle
+	tok, dirty := x.token(), x.dirty()
+	x.disk.FailSyncDir("/u/data", syscall.ENOSPC)
+	one := int64(1)
+	for name, call := range map[string]func() error{
+		"write":    func() error { _, err := x.fs.Write(t.Context(), f, 0, []byte("z")); return err },
+		"truncate": func() error { _, err := x.fs.SetAttr(t.Context(), f, merged.SetAttr{Size: &one}); return err },
+	} {
+		if err := call(); !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("%s: answered %v, want ENOSPC", name, err)
+		}
+		if got := x.token(); got != tok {
+			t.Fatalf("%s: token %s after a failed call, was %s", name, got, tok)
+		}
+		if got := x.dirty(); got != dirty {
+			t.Fatalf("%s: dirty %q after a failed call, was %q", name, got, dirty)
+		}
+	}
+	x.disk.FailSyncDir("/u/data", nil)
+	x.write(f, 0, "z")
+	if got := x.dirty(); got != "d/e/f:file" {
+		t.Fatalf("dirty %q after the retry", got)
+	}
+}
+
+func TestRenameOntoItselfIsANoOp(t *testing.T) {
+	t.Parallel()
+	x := newFx(t, map[string]string{"d/x": "X", "f": "F"})
+	tok := x.token()
+	for _, name := range []string{"d", "f"} {
+		if err := x.fs.Rename(t.Context(), merged.RootHandle, name, merged.RootHandle, name); err != nil {
+			t.Fatalf("rename %s onto itself answered %v", name, err)
+		}
+	}
+	if err := x.fs.Rename(t.Context(), merged.RootHandle, "none", merged.RootHandle, "none"); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("rename of a missing name onto itself answered %v, want ENOENT", err)
+	}
+	if got := x.token(); got != tok {
+		t.Fatalf("token %s after no-op renames, was %s", got, tok)
+	}
+}

@@ -25,6 +25,8 @@ type Options struct {
 	SegmentLimit      int64
 	CheckpointBytes   int64
 	CheckpointRecords int
+	// Hook is called at the Points of a call. A test uses it to interleave another call.
+	Hook func(Point)
 }
 
 // node is a node object. It is in the lower state (unode zero) while only the base tree shows it, and in the
@@ -54,6 +56,7 @@ type FS struct {
 	uid   uint32
 	gid   uint32
 	mtime int64
+	hook  func(Point)
 
 	mu      sync.Mutex
 	next    Handle
@@ -78,7 +81,7 @@ func Open(ctx context.Context, o Options) (*FS, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &FS{v: o.Base, st: st, uid: o.UID, gid: o.GID, mtime: o.Base.Time().UnixNano(), next: RootHandle + 1,
+	f := &FS{v: o.Base, st: st, uid: o.UID, gid: o.GID, mtime: o.Base.Time().UnixNano(), hook: o.Hook, next: RootHandle + 1,
 		handles: map[Handle]*node{}, byUnode: map[uint64]*node{}, byBase: map[string]*node{}}
 	root := &node{kind: KindDir, base: o.Base.BaseRoot(), hasBase: true, refs: 2}
 	root.unode.Store(upperstore.RootUnode)
@@ -200,4 +203,17 @@ func (f *FS) move(n, parent *node, name string) error {
 		f.release(old)
 	}
 	return nil
+}
+
+// Handles counts the handles in the table, the root included.
+func (f *FS) Handles() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.handles)
+}
+
+func (f *FS) at(p Point) {
+	if f.hook != nil {
+		f.hook(p)
+	}
 }

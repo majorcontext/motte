@@ -14,7 +14,7 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/upperstore"
 )
 
-// Handle is a node number of one connection, from a lookup, create or readdir answer until Forget.
+// Handle is the table key of an item that a lookup or create returned, until Forget.
 type Handle uint64
 
 // RootHandle is the handle of the root directory.
@@ -36,8 +36,11 @@ type Attr struct {
 	Mode         uint32
 	Size         int64
 	Atime, Mtime int64
+	Ctime        int64
 	UID, GID     uint32
 	Unode        uint64
+	// FileID identifies the node for the kernel. It does not change on a copy-up or a rename.
+	FileID uint64
 }
 
 // Entry is the answer of a call that makes a handle.
@@ -46,11 +49,21 @@ type Entry struct {
 	Attr
 }
 
-// DirEntry is one name of a merged directory, with the handle that the listing made for it.
+// DirEntry is one name of a merged directory with the attributes of its node. It makes no handle.
 type DirEntry struct {
 	Name string
-	Entry
+	Attr
 }
+
+// Point names a place in a call where a test can interleave another call.
+type Point string
+
+const (
+	// PointProbed follows the probes of a mutation and precedes FS.mu.
+	PointProbed Point = "probed"
+	// PointHashing follows the snapshot of Changes and precedes the hashing.
+	PointHashing Point = "hashing"
+)
 
 // SetAttr lists the attributes that SetAttr changes. Times are in nanoseconds.
 type SetAttr struct {
@@ -75,6 +88,8 @@ func errno(err error) error {
 		return nil
 	case errors.As(err, &e):
 		return e
+	case errors.Is(err, upperstore.ErrNoXattr):
+		return syscall.ENODATA
 	case errors.Is(err, fs.ErrNotExist):
 		return syscall.ENOENT
 	case errors.Is(err, fs.ErrExist):

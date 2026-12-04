@@ -150,11 +150,11 @@ func (f *FS) Write(ctx context.Context, h Handle, off int64, p []byte) (int, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.promote(n); err != nil {
+	err = f.promoted([]*node{n}, func(tx *upperstore.Tx, ref func(*node) uint64) error {
+		return tx.Write(ref(n), off, p)
+	})
+	if err != nil {
 		return 0, err
-	}
-	if err := f.st.Write(n.unode.Load(), off, p); err != nil {
-		return 0, errno(err)
 	}
 	return len(p), nil
 }

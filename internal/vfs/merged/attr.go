@@ -3,8 +3,10 @@ package merged
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"syscall"
 
+	"github.com/majorcontext/motte/internal/vfs/lower"
 	"github.com/majorcontext/motte/internal/vfs/upperstore"
 )
 
@@ -15,26 +17,40 @@ func (f *FS) attr(n *node) (Attr, error) {
 		if err != nil {
 			return Attr{}, errno(err)
 		}
-		out := Attr{Kind: n.kind, Mode: a.Mode & 0o7777, Size: a.Size, Atime: a.Atime, Mtime: a.Mtime, UID: f.uid, GID: f.gid, Unode: u}
-		switch n.kind {
-		case KindDir:
-			out.Size = 4096
-		case KindSymlink:
-			out.Size = int64(len(a.Target))
-		}
-		if out.Atime == 0 {
-			out.Atime = f.mtime
-		}
-		if out.Mtime == 0 {
-			out.Mtime = f.mtime
-		}
-		return out, nil
+		return f.upperAttr(n.kind, a), nil
 	}
-	out := Attr{Kind: n.kind, Mode: lowerMode(n.base), Size: n.base.Size(), Atime: f.mtime, Mtime: f.mtime, UID: f.uid, GID: f.gid}
-	if n.kind == KindDir {
+	return f.lowerAttr(n.kind, n.base), nil
+}
+
+// upperAttr is the attribute of a node that has a unode. A time that the store never recorded is the time of
+// the base commit.
+func (f *FS) upperAttr(kind Kind, a upperstore.Attr) Attr {
+	out := Attr{Kind: kind, Mode: a.Mode & 0o7777, Size: a.Size, Atime: a.Atime, Mtime: a.Mtime, Ctime: a.Ctime,
+		UID: f.uid, GID: f.gid, Unode: a.Unode, FileID: a.FileID}
+	switch kind {
+	case KindDir:
+		out.Size = 4096
+	case KindSymlink:
+		out.Size = int64(len(a.Target))
+	}
+	for _, t := range []*int64{&out.Atime, &out.Mtime, &out.Ctime} {
+		if *t == 0 {
+			*t = f.mtime
+		}
+	}
+	if out.FileID == 0 {
+		out.FileID = upperID(a.Unode)
+	}
+	return out
+}
+
+func (f *FS) lowerAttr(kind Kind, b lower.BaseNode) Attr {
+	out := Attr{Kind: kind, Mode: lowerMode(b), Size: b.Size(), Atime: f.mtime, Mtime: f.mtime, Ctime: f.mtime,
+		UID: f.uid, GID: f.gid, FileID: lowerID(b.Path())}
+	if kind == KindDir {
 		out.Size = 4096
 	}
-	return out, nil
+	return out
 }
 
 // Lookup finds a name of a directory and makes a handle for it.
@@ -103,11 +119,11 @@ func (f *FS) SetAttr(ctx context.Context, h Handle, a SetAttr) (Attr, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.promote(n); err != nil {
+	err = f.promoted([]*node{n}, func(tx *upperstore.Tx, ref func(*node) uint64) error {
+		return tx.SetAttr(ref(n), upperstore.AttrUpdate{Mode: mode, Size: a.Size, Atime: a.Atime, Mtime: a.Mtime})
+	})
+	if err != nil {
 		return Attr{}, err
-	}
-	if err := f.st.SetAttr(n.unode.Load(), upperstore.AttrUpdate{Mode: mode, Size: a.Size, Atime: a.Atime, Mtime: a.Mtime}); err != nil {
-		return Attr{}, errno(err)
 	}
 	return f.attr(n)
 }
@@ -127,13 +143,13 @@ func (f *FS) checkSize(n *node, size int64) error {
 }
 
 // ReadDir lists a merged directory: its upper entries, then the base entries that no upper entry or whiteout
-// names. Each entry has a handle, as a lookup makes it.
+// names. An entry carries the attributes and the file ID of its node, and no handle.
 func (f *FS) ReadDir(ctx context.Context, h Handle) ([]DirEntry, error) {
 	n, err := f.dirNode(h)
 	if err != nil {
 		return nil, err
 	}
-	var names []string
+	var out []DirEntry
 	named := map[string]bool{}
 	if u := n.unode.Load(); u != 0 {
 		es, err := f.st.ReadDir(u)
@@ -142,9 +158,17 @@ func (f *FS) ReadDir(ctx context.Context, h Handle) ([]DirEntry, error) {
 		}
 		for _, e := range es {
 			named[e.Name] = true
-			if !e.Whiteout {
-				names = append(names, e.Name)
+			if e.Whiteout {
+				continue
 			}
+			a, err := f.st.GetAttr(e.Unode)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, errno(err)
+			}
+			out = append(out, DirEntry{Name: e.Name, Attr: f.upperAttr(fromStore(e.Kind), a)})
 		}
 	}
 	if n.merges() {
@@ -154,20 +178,9 @@ func (f *FS) ReadDir(ctx context.Context, h Handle) ([]DirEntry, error) {
 		}
 		for _, k := range kids {
 			if name := k.Path()[lastSlash(k.Path())+1:]; !named[name] {
-				names = append(names, name)
+				out = append(out, DirEntry{Name: name, Attr: f.lowerAttr(kindOf(k), k)})
 			}
 		}
-	}
-	out := make([]DirEntry, 0, len(names))
-	for _, name := range names {
-		e, err := f.Lookup(ctx, h, name)
-		if errors.Is(err, syscall.ENOENT) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, DirEntry{Name: name, Entry: e})
 	}
 	return out, nil
 }
@@ -229,8 +242,34 @@ func (f *FS) SetXattr(ctx context.Context, h Handle, name string, value []byte) 
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.promote(n); err != nil {
+	return f.promoted([]*node{n}, func(tx *upperstore.Tx, ref func(*node) uint64) error {
+		return tx.SetXattr(ref(n), name, value)
+	})
+}
+
+// ListXattr names the extended attributes of a node. A node that only the base tree shows has none.
+func (f *FS) ListXattr(ctx context.Context, h Handle) ([]string, error) {
+	n, err := f.node(h)
+	if err != nil {
+		return nil, err
+	}
+	u := n.unode.Load()
+	if u == 0 {
+		return nil, nil
+	}
+	names, err := f.st.ListXattr(u)
+	return names, errno(err)
+}
+
+// RemoveXattr deletes an extended attribute. A value that is empty is a value, not a removal.
+func (f *FS) RemoveXattr(ctx context.Context, h Handle, name string) error {
+	n, err := f.node(h)
+	if err != nil {
 		return err
 	}
-	return errno(f.st.SetXattr(n.unode.Load(), name, value))
+	u := n.unode.Load()
+	if u == 0 {
+		return ErrNoAttr
+	}
+	return errno(f.st.RemoveXattr(u, name))
 }

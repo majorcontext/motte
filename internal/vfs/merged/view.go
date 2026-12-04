@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"syscall"
 
 	"github.com/majorcontext/motte/internal/vfs/ctl"
 	"github.com/majorcontext/motte/internal/vfs/lower"
@@ -58,17 +59,24 @@ func (f *FS) Dirty(ctx context.Context) ([]ctl.DirtyEntry, ctl.Token, error) {
 }
 
 // Changes lists the files that differ from the base tree, hashing the logical view of each file that the base
-// also has.
+// also has. A write that lands while it hashes starts it again, so the bytes and the token come from one
+// sequence.
 func (f *FS) Changes(ctx context.Context) ([]ctl.ChangeEntry, ctl.Token, error) {
-	snap, es, err := f.scan(ctx)
-	if err != nil {
-		return nil, nil, err
+	for range maxAttempts {
+		snap, es, err := f.scan(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		f.at(PointHashing)
+		cs, err := f.v.ChangesOf(ctx, es, snapFS{f: f, s: snap})
+		if err != nil {
+			return nil, nil, err
+		}
+		if f.st.Seq() == snap.Seq {
+			return cs, token(snap.Seq), nil
+		}
 	}
-	cs, err := f.v.ChangesOf(ctx, es, snapFS{f: f, s: snap})
-	if err != nil {
-		return nil, nil, err
-	}
-	return cs, token(snap.Seq), nil
+	return nil, nil, syscall.EAGAIN
 }
 
 // snapFS is the upper directory that the index shows to upperdir.Scan: the rules of overlayfs with

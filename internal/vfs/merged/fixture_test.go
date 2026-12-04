@@ -111,11 +111,13 @@ type fx struct {
 	base  *lower.VFS
 	fs    *merged.FS
 	boots int
+	clk   *quartz.Mock
+	hook  func(merged.Point)
 }
 
 func newFx(t *testing.T, leaves map[string]string) *fx {
 	t.Helper()
-	x := &fx{t: t, disk: upperstore.NewFakeDisk(), base: buildBase(t, leaves, nil)}
+	x := &fx{t: t, disk: upperstore.NewFakeDisk(), base: buildBase(t, leaves, nil), clk: quartz.NewMock(t)}
 	x.open()
 	return x
 }
@@ -123,7 +125,11 @@ func newFx(t *testing.T, leaves map[string]string) *fx {
 func (x *fx) open() {
 	x.t.Helper()
 	x.boots++
-	f, err := merged.Open(x.t.Context(), merged.Options{Base: x.base, Disk: x.disk, Dir: "/u", Boot: fmt.Sprint("b", x.boots), Clock: quartz.NewMock(x.t), UID: 501, GID: 20})
+	f, err := merged.Open(x.t.Context(), merged.Options{Base: x.base, Disk: x.disk, Dir: "/u", Boot: fmt.Sprint("b", x.boots), Clock: x.clk, UID: 501, GID: 20, Hook: func(p merged.Point) {
+		if x.hook != nil {
+			x.hook(p)
+		}
+	}})
 	if err != nil {
 		x.t.Fatal(err)
 	}
