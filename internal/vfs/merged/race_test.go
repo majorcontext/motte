@@ -172,3 +172,21 @@ func TestChangesCompletesUnderAWriterThatNeverStops(t *testing.T) {
 		t.Fatalf("the held-off write did not land afterwards: %q", got)
 	}
 }
+
+// A handle to a directory that was removed answers ENOENT for every name. The base tree must not show the
+// entry that the removal whited out.
+func TestRemovedDirectoryNeverShowsTheBaseAgain(t *testing.T) {
+	t.Parallel()
+	x := newFx(t, map[string]string{"d/x": "X"})
+	d := x.walk("d").Handle
+	ok(t, x.fs.Unlink(t.Context(), d, "x"))
+	ok(t, x.fs.Rmdir(t.Context(), merged.RootHandle, "d"))
+	for _, name := range []string{"x", "y"} {
+		if e, err := x.fs.Lookup(t.Context(), d, name); !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("lookup of %s through the removed directory answered %+v, %v, want ENOENT", name, e, err)
+		}
+	}
+	if _, err := x.fs.Create(t.Context(), d, "z", 0o644); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("create in the removed directory answered %v, want ENOENT", err)
+	}
+}

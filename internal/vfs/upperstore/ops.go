@@ -99,6 +99,9 @@ type undoCreate struct {
 	prev  entry
 	had   bool
 	unode uint64
+	mtime int64
+	ctime int64
+	have  uint8
 }
 
 // applyPlan puts the nodes of the plan into the index so that the call can read them, and returns their create
@@ -112,6 +115,7 @@ func (t *Tx) applyPlan() ([]payload, func(), error) {
 			u := undo[i]
 			delete(ix.nodes, u.unode)
 			delete(u.dir.entries, u.name)
+			u.dir.mtime, u.dir.ctime, u.dir.have = u.mtime, u.ctime, u.have
 			if u.had {
 				u.dir.entries[u.name] = u.prev
 			}
@@ -143,12 +147,13 @@ func (t *Tx) applyPlan() ([]payload, func(), error) {
 		if !st.New.FromBase && st.New.Origin == "" {
 			at = t.s.now()
 		}
+		mtime, ctime, have := d.mtime, d.ctime, d.have
 		if err := ix.applyCreate(p, at); err != nil {
 			revert()
 			t.Unodes = nil
 			return nil, nil, err
 		}
-		undo = append(undo, undoCreate{dir: d, name: st.Name, prev: prev, had: had, unode: p.Unode})
+		undo = append(undo, undoCreate{dir: d, name: st.Name, prev: prev, had: had, unode: p.Unode, mtime: mtime, ctime: ctime, have: have})
 		t.Unodes = append(t.Unodes, p.Unode)
 		ps = append(ps, timed{p, at, st.Pin})
 	}
@@ -545,10 +550,14 @@ func (s *Store) SetOpaque(dir uint64) error {
 	})
 }
 
+// Lookup answers ErrDirGone when dir is removed or unknown, and fs.ErrNotExist when only the name is missing.
 func (s *Store) Lookup(dir uint64, name string) (DirEntry, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	d, err := s.ix.dir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return DirEntry{}, ErrDirGone
+	}
 	if err != nil {
 		return DirEntry{}, err
 	}
