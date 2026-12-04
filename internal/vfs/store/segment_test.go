@@ -190,6 +190,7 @@ func TestACacheWithSegmentsFetchesABlobOnceAndSurvivesAChangedRecord(t *testing.
 	_, _ = sf.WriteAt([]byte("X"), 8+24+1)
 	_ = sf.Close()
 	c = store.NewCache(st, dir)
+	t.Cleanup(func() { _ = c.Close() })
 	if err := c.UseSegments(); err != nil {
 		t.Fatal(err)
 	}
@@ -232,6 +233,7 @@ func TestACacheFileOfASmallBlobWorksWithSegments(t *testing.T) {
 	t.Parallel()
 	b := store.NewSegBlob([]byte("small blob body"))
 	c := store.NewCache(&countBlobs{blobs: map[gitpack.SHA][]byte{b.SHA(): []byte("small blob body")}}, t.TempDir())
+	t.Cleanup(func() { _ = c.Close() })
 	if err := c.UseSegments(); err != nil {
 		t.Fatal(err)
 	}
