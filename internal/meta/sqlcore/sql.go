@@ -47,7 +47,15 @@ func NextSeq(param string) string {
 const BumpSeq = `UPDATE event_partitions SET seq = seq + 1 WHERE partition = ?1 AND EXISTS (SELECT 1 FROM events WHERE partition = ?1 AND seq = event_partitions.seq + 1)`
 
 // FenceHolds is the fence of every write. ?1, ?2 and ?3 are the workspace, the epoch and the repo.
-const FenceHolds = `EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND epoch = ?2 AND repo = ?3 AND deleted_at IS NULL)`
+const FenceHolds = `EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND epoch = ?2 AND repo = ?3 AND deleted_at IS NULL) AND ` + NotDeletedRepo3
+
+// NotDeletedRepo3 holds when no tombstone has the repo text in ?3.
+const NotDeletedRepo3 = `NOT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = ?3)`
+
+// NotDeleted holds when no tombstone has the repo text that expr names.
+func NotDeleted(expr string) string {
+	return `NOT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = ` + expr + `)`
+}
 
 // LeaseHeld holds when ?3 owns the land lease of repo ?1 and ref ?2 at time ?4.
 const LeaseHeld = `EXISTS (SELECT 1 FROM land_leases WHERE repo = ?1 AND ref = ?2 AND owner = ?3 AND lease_until > ?4)`

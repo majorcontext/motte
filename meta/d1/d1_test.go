@@ -26,6 +26,18 @@ func TestConformance(t *testing.T) {
 	})
 }
 
+func TestInterleaving(t *testing.T) {
+	t.Parallel()
+	metatest.RunInterleaving(t, func(t *testing.T) (meta.Store, metatest.Pause) {
+		url, pause := d1test.StartPausable(t)
+		s, err := d1.Open(context.Background(), url, d1test.Token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, func(string) (<-chan struct{}, func()) { return pause() }
+	})
+}
+
 func TestOpenIsIdempotentAndRefusesAWrongToken(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

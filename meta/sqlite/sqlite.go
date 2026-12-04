@@ -134,8 +134,12 @@ func uniqueViolation(err error) bool {
 func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit string) error {
 	now := micros()
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO repos (path, name, owner, created_at) VALUES (?, ?, ?, ?)`, r.Path, r.Name, r.Owner, now); err != nil {
+		res, err := tx.ExecContext(ctx, `INSERT INTO repos (path, name, owner, created_at) SELECT ?1, ?2, ?3, ?4 WHERE `+sqlcore.NotDeleted("?5"), r.Path, r.Name, r.Owner, now, repoText)
+		if err != nil {
 			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return meta.ErrRepoDeleted
 		}
 		if _, err := tx.ExecContext(ctx, sqlcore.BumpGeneration); err != nil {
 			return err
@@ -147,7 +151,7 @@ func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit st
 		if _, err := tx.ExecContext(ctx, `INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at) VALUES (?1, `+sqlcore.NextSeq("?1")+`, ?2, 'main', '', ?3, `+sqlcore.NextGeneration+`, ?4, ?5)`, part, repoText, commit, meta.WriterOperator, now); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, sqlcore.BumpSeq, part)
+		_, err = tx.ExecContext(ctx, sqlcore.BumpSeq, part)
 		return err
 	})
 	if uniqueViolation(err) {
@@ -164,7 +168,7 @@ func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 	var created int64
 	err := s.db.QueryRowContext(ctx, `SELECT path, name, owner, created_at FROM repos WHERE path = ?`, path).Scan(&r.Path, &r.Name, &r.Owner, &created)
 	if errors.Is(err, sql.ErrNoRows) {
-		return meta.Repo{}, meta.ErrNotFound
+		return meta.Repo{}, s.lostOr(ctx, "native:"+path, func() error { return meta.ErrNotFound })
 	}
 	if err != nil {
 		return meta.Repo{}, fmt.Errorf("sqlite: read repo: %w", err)
@@ -199,7 +203,7 @@ func (s *Store) Claim(ctx context.Context, id string, epoch uint64, owner, repo 
 	var w meta.Workspace
 	var stored int64
 	err := s.db.QueryRowContext(ctx, `
-		INSERT INTO workspaces (id, repo, owner, epoch, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+		INSERT INTO workspaces (id, repo, owner, epoch, created_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE `+sqlcore.NotDeleted("?2")+`
 		ON CONFLICT (id) DO UPDATE SET epoch = max(workspaces.epoch, excluded.epoch)
 		WHERE workspaces.deleted_at IS NULL AND workspaces.owner = excluded.owner AND workspaces.repo = excluded.repo
 		RETURNING epoch, op, snapshot`, id, repo, owner, int64(epoch), micros()).Scan(&stored, &w.Op, &w.Snapshot)
@@ -210,13 +214,13 @@ func (s *Store) Claim(ctx context.Context, id string, epoch uint64, owner, repo 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Workspace{}, fmt.Errorf("sqlite: claim: %w", err)
 	}
-	return meta.Workspace{}, sqlcore.ClaimLost(ctx, s.probe(), id)
+	return meta.Workspace{}, s.lostOr(ctx, repo, func() error { return sqlcore.ClaimLost(ctx, s.probe(), id) })
 }
 
 func (s *Store) fence(ctx context.Context, id string) (meta.Fence, error) {
 	var f meta.Fence
 	var epoch int64
-	err := s.db.QueryRowContext(ctx, `SELECT epoch, repo, deleted_at IS NOT NULL FROM workspaces WHERE id = ?`, id).Scan(&epoch, &f.Repo, &f.Deleted)
+	err := s.db.QueryRowContext(ctx, `SELECT epoch, repo, deleted_at IS NOT NULL, NOT `+sqlcore.NotDeleted("workspaces.repo")+` FROM workspaces WHERE id = ?`, id).Scan(&epoch, &f.Repo, &f.Deleted, &f.RepoDeleted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.Fence{}, meta.ErrNotFound
 	}
@@ -247,7 +251,7 @@ func (s *Store) report(ctx context.Context, ws string, epoch uint64, repo any, g
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE workspaces SET op = ?4, snapshot = ?5,
 			report_generation = COALESCE(NULLIF(?6, 0), report_generation)
-		WHERE id = ?1 AND epoch = ?2 AND (?3 IS NULL OR repo = ?3) AND deleted_at IS NULL AND CASE WHEN ?6 > 0
+		WHERE id = ?1 AND epoch = ?2 AND (?3 IS NULL OR repo = ?3) AND deleted_at IS NULL AND `+sqlcore.NotDeleted("workspaces.repo")+` AND CASE WHEN ?6 > 0
 			THEN (report_generation IS NULL OR report_generation <= ?6)
 			ELSE op = ?7 END`, ws, int64(epoch), repo, op, snapshot, generation, prev)
 	if err != nil {
@@ -261,7 +265,7 @@ func (s *Store) Report(ctx context.Context, ws string, epoch uint64, repo string
 	if wrote, err := s.report(ctx, ws, epoch, repo, generation, prev, op, snapshot); wrote || err != nil {
 		return err
 	}
-	return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo)
+	return s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo) })
 }
 
 func (s *Store) Flush(ctx context.Context, ws string, epoch uint64, generation int64, prev, op, snapshot string) error {
@@ -313,7 +317,7 @@ func (s *Store) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo s
 	if !errors.Is(err, sql.ErrNoRows) {
 		return meta.OpHeads{}, fmt.Errorf("sqlite: swap op heads: %w", err)
 	}
-	return meta.OpHeads{}, sqlcore.OpHeadsLost(ctx, s.probe(), ws, epoch, repo)
+	return meta.OpHeads{}, s.lostOr(ctx, repo, func() error { return sqlcore.OpHeadsLost(ctx, s.probe(), ws, epoch, repo) })
 }
 
 func (s *Store) Manifest(ctx context.Context, repo string) (meta.Manifest, error) {
@@ -332,15 +336,15 @@ func (s *Store) SwapManifest(ctx context.Context, repo string, expect int64, bod
 	var res sql.Result
 	var err error
 	if expect == 0 {
-		res, err = s.db.ExecContext(ctx, `INSERT INTO pack_manifests (repo, generation, body, updated_at) VALUES (?, 1, ?, ?) ON CONFLICT (repo) DO NOTHING`, repo, body, micros())
+		res, err = s.db.ExecContext(ctx, `INSERT INTO pack_manifests (repo, generation, body, updated_at) SELECT ?1, 1, ?2, ?3 WHERE `+sqlcore.NotDeleted("?1")+` ON CONFLICT (repo) DO NOTHING`, repo, body, micros())
 	} else {
-		res, err = s.db.ExecContext(ctx, `UPDATE pack_manifests SET generation = generation + 1, body = ?, updated_at = ? WHERE repo = ? AND generation = ?`, body, micros(), repo, expect)
+		res, err = s.db.ExecContext(ctx, `UPDATE pack_manifests SET generation = generation + 1, body = ?, updated_at = ? WHERE repo = ? AND generation = ? AND `+sqlcore.NotDeleted("pack_manifests.repo"), body, micros(), repo, expect)
 	}
 	if err != nil {
 		return 0, fmt.Errorf("sqlite: swap manifest: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return 0, meta.ErrManifestStale
+		return 0, s.lostOr(ctx, repo, func() error { return meta.ErrManifestStale })
 	}
 	return expect + 1, nil
 }
@@ -350,7 +354,7 @@ func (s *Store) RetireFiles(ctx context.Context, repo string, keys []string, at 
 		return nil
 	}
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, `INSERT INTO pack_retired (repo, key, retired_at) VALUES (?, ?, ?) ON CONFLICT (repo, key) DO UPDATE SET retired_at = excluded.retired_at WHERE deleting_at IS NULL`)
+		stmt, err := tx.PrepareContext(ctx, `INSERT INTO pack_retired (repo, key, retired_at) SELECT ?1, ?2, ?3 WHERE `+sqlcore.NotDeleted("?1")+` ON CONFLICT (repo, key) DO UPDATE SET retired_at = excluded.retired_at WHERE deleting_at IS NULL`)
 		if err != nil {
 			return err
 		}
@@ -360,7 +364,11 @@ func (s *Store) RetireFiles(ctx context.Context, repo string, keys []string, at 
 				return err
 			}
 		}
-		return nil
+		var deleted bool
+		if err := tx.QueryRowContext(ctx, `SELECT NOT `+sqlcore.NotDeleted("?"), repo).Scan(&deleted); err != nil || !deleted {
+			return err
+		}
+		return meta.ErrRepoDeleted
 	})
 	if err != nil {
 		return fmt.Errorf("sqlite: retire files: %w", err)
@@ -418,7 +426,7 @@ func (s *Store) ForgetRetired(ctx context.Context, repo string, keys []string) e
 }
 
 func (s *Store) ManifestRepos(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT repo FROM pack_manifests ORDER BY repo`)
+	rows, err := s.db.QueryContext(ctx, `SELECT repo FROM pack_manifests WHERE `+sqlcore.NotDeleted("pack_manifests.repo")+` ORDER BY repo`)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list manifest repos: %w", err)
 	}
@@ -474,7 +482,7 @@ type writer struct{ fence, kind string }
 
 var (
 	nodeWriter  = writer{fence: sqlcore.FenceHolds, kind: meta.WriterNode}
-	mergeWriter = writer{fence: `1`, kind: meta.WriterMerge}
+	mergeWriter = writer{fence: sqlcore.NotDeletedRepo3, kind: meta.WriterMerge}
 )
 
 func (s *Store) SwapRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
@@ -540,7 +548,9 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, fmt.Errorf("sqlite: swap ref: %w", err)
 	}
-	return meta.Ref{}, sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
+	return meta.Ref{}, s.lostOr(ctx, repo, func() error {
+		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
+	})
 }
 
 func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64) error {
@@ -573,7 +583,9 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 	if !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("sqlite: delete ref: %w", err)
 	}
-	return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
+	return s.lostOr(ctx, repo, func() error {
+		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
+	})
 }
 
 // dropLandMeta removes the land log, head and lease of a deleted ref in the transaction of the delete.
@@ -598,19 +610,20 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 		}
 		const insert = `INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at) `
 		seq := sqlcore.NextSeq("?7")
+		alive := sqlcore.NotDeleted("?1")
 		var event, write string
 		switch {
 		case new == "":
-			event = insert + `SELECT ?7, ` + seq + `, ?1, ?2, ?3, '', generation, ?6, ?5 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3`
-			write = `DELETE FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 RETURNING generation`
+			event = insert + `SELECT ?7, ` + seq + `, ?1, ?2, ?3, '', generation, ?6, ?5 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 AND ` + alive
+			write = `DELETE FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 AND ` + alive + ` RETURNING generation`
 		case old == "":
-			event = insert + `SELECT ?7, ` + seq + `, ?1, ?2, '', ?4, ` + sqlcore.NextGeneration + `, ?6, ?5 WHERE NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?1 AND name = ?2)`
-			write = `INSERT INTO refs (repo, name, commit_sha, generation, updated_at) VALUES (?1, ?2, ?4, ` + sqlcore.NextGeneration + `, ?5)
+			event = insert + `SELECT ?7, ` + seq + `, ?1, ?2, '', ?4, ` + sqlcore.NextGeneration + `, ?6, ?5 WHERE NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?1 AND name = ?2) AND ` + alive
+			write = `INSERT INTO refs (repo, name, commit_sha, generation, updated_at) SELECT ?1, ?2, ?4, ` + sqlcore.NextGeneration + `, ?5 WHERE ` + alive + `
 				ON CONFLICT (repo, name) DO NOTHING RETURNING generation`
 		default:
-			event = insert + `SELECT ?7, ` + seq + `, ?1, ?2, ?3, ?4, ` + sqlcore.NextGeneration + `, ?6, ?5 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3`
+			event = insert + `SELECT ?7, ` + seq + `, ?1, ?2, ?3, ?4, ` + sqlcore.NextGeneration + `, ?6, ?5 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 AND ` + alive
 			write = `UPDATE refs SET commit_sha = ?4, generation = ` + sqlcore.NextGeneration + `, updated_at = ?5
-				WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 RETURNING generation`
+				WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 AND ` + alive + ` RETURNING generation`
 		}
 		if _, err := tx.ExecContext(ctx, event, args...); err != nil {
 			return err
@@ -632,5 +645,5 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 	if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, fmt.Errorf("sqlite: update ref: %w", err)
 	}
-	return meta.Ref{}, sqlcore.RefConflict(ctx, s.probe(), repo, name)
+	return meta.Ref{}, s.lostOr(ctx, repo, func() error { return sqlcore.RefConflict(ctx, s.probe(), repo, name) })
 }

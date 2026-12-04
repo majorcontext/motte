@@ -22,13 +22,18 @@ func (s *Store) CreateUserToken(ctx context.Context, hash string, t meta.UserTok
 	if !t.ExpiresAt.IsZero() {
 		expires = t.ExpiresAt.UnixMicro()
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO user_tokens (id, hash, principal, scope, repos, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO user_tokens (id, hash, principal, scope, repos, created_at, expires_at)
+		SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE NOT EXISTS (SELECT 1 FROM repo_deletions WHERE repo IN (SELECT value FROM json_each(?5)))`,
 		t.ID, hash, t.Principal, t.Scope, string(repos), micros(), expires)
 	if uniqueViolation(err) {
 		return meta.ErrExists
 	}
 	if err != nil {
 		return fmt.Errorf("sqlite: create user token: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return meta.ErrRepoDeleted
 	}
 	return nil
 }

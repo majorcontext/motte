@@ -1,0 +1,13 @@
+package postgres
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5"
+)
+
+func (s *Store) FenceTx(ctx context.Context, tx pgx.Tx, repoText string) error {
+	return s.fence(ctx, tx, repoText)
+}
+
+func (s *Store) SetFenceHook(f func()) { s.fenceHook = f }

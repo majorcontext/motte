@@ -22,15 +22,15 @@ func (s *Store) CreateUserToken(ctx context.Context, hash string, t meta.UserTok
 	if !t.ExpiresAt.IsZero() {
 		expires = &t.ExpiresAt
 	}
-	_, err := s.Pool.Exec(ctx, `INSERT INTO user_tokens (id, hash, principal, scope, repos, expires_at) VALUES ($1, $2, $3, $4, $5, $6)`,
-		t.ID, hash, t.Principal, t.Scope, repos, expires)
+	err := s.fenced(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO user_tokens (id, hash, principal, scope, repos, expires_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+			t.ID, hash, t.Principal, t.Scope, repos, expires)
+		return err
+	}, repos...)
 	if uniqueViolation(err) {
 		return meta.ErrExists
 	}
-	if err != nil {
-		return fmt.Errorf("postgres: create user token: %w", err)
-	}
-	return nil
+	return opErr("create user token", err)
 }
 
 func scanUserToken(row pgx.Row) (meta.UserToken, error) {

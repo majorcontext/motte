@@ -16,7 +16,10 @@ import (
 )
 
 // Store keeps the metadata in the schema of Pool.
-type Store struct{ Pool *pgxpool.Pool }
+type Store struct {
+	Pool      *pgxpool.Pool
+	fenceHook func()
+}
 
 var _ meta.Store = (*Store)(nil)
 
@@ -44,7 +47,7 @@ func uniqueViolation(err error) bool {
 }
 
 func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit string) error {
-	wrote, err := s.withEvent(ctx, meta.Partition(repoText, "main"), func(tx pgx.Tx, seq int64) (bool, error) {
+	wrote, err := s.withEvent(ctx, repoText, meta.Partition(repoText, "main"), func(tx pgx.Tx, seq int64) (bool, error) {
 		tag, err := tx.Exec(ctx, `
 			WITH created AS (
 				INSERT INTO repos (path, name, owner) VALUES ($1, $2, $3) ON CONFLICT (path) DO NOTHING RETURNING path),
@@ -60,7 +63,7 @@ func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit st
 		return meta.ErrExists
 	}
 	if err != nil {
-		return fmt.Errorf("postgres: create repo: %w", err)
+		return opErr("create repo", err)
 	}
 	return nil
 }
@@ -70,7 +73,7 @@ func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 	err := s.Pool.QueryRow(ctx, `SELECT path, name, owner, created_at FROM repos WHERE path = $1`, path).
 		Scan(&r.Path, &r.Name, &r.Owner, &r.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return meta.Repo{}, meta.ErrNotFound
+		return meta.Repo{}, s.notFoundOrDeleted(ctx, "native:"+path)
 	}
 	if err != nil {
 		return meta.Repo{}, fmt.Errorf("postgres: read repo: %w", err)
@@ -93,25 +96,35 @@ func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
 func (s *Store) Claim(ctx context.Context, id string, epoch uint64, owner, repo string) (meta.Workspace, error) {
 	var w meta.Workspace
 	var stored int64
-	err := s.Pool.QueryRow(ctx, `
-		INSERT INTO workspaces (id, repo, owner, epoch) VALUES ($1, $2, $3, $4)
-		ON CONFLICT (id) DO UPDATE SET epoch = GREATEST(workspaces.epoch, EXCLUDED.epoch)
-		WHERE workspaces.deleted_at IS NULL AND workspaces.owner = EXCLUDED.owner AND workspaces.repo = EXCLUDED.repo
-		RETURNING epoch, op, snapshot`, id, repo, owner, int64(epoch)).Scan(&stored, &w.Op, &w.Snapshot)
-	if err == nil {
+	claimed := false
+	err := s.fenced(ctx, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `
+			INSERT INTO workspaces (id, repo, owner, epoch) VALUES ($1, $2, $3, $4)
+			ON CONFLICT (id) DO UPDATE SET epoch = GREATEST(workspaces.epoch, EXCLUDED.epoch)
+			WHERE workspaces.deleted_at IS NULL AND workspaces.owner = EXCLUDED.owner AND workspaces.repo = EXCLUDED.repo
+			RETURNING epoch, op, snapshot`, id, repo, owner, int64(epoch)).Scan(&stored, &w.Op, &w.Snapshot)
+		claimed = err == nil
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}, repo)
+	if err != nil {
+		return meta.Workspace{}, opErr("claim", err)
+	}
+	if claimed {
 		w.Epoch = uint64(stored)
 		return w, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return meta.Workspace{}, fmt.Errorf("postgres: claim: %w", err)
 	}
 	return meta.Workspace{}, sqlcore.ClaimLost(ctx, s.probe(), id)
 }
 
-func (s *Store) fence(ctx context.Context, id string) (meta.Fence, error) {
+func (s *Store) wsFence(ctx context.Context, id string) (meta.Fence, error) {
 	var f meta.Fence
 	var epoch int64
-	err := s.Pool.QueryRow(ctx, `SELECT epoch, repo, deleted_at IS NOT NULL FROM workspaces WHERE id = $1`, id).Scan(&epoch, &f.Repo, &f.Deleted)
+	err := s.Pool.QueryRow(ctx, `
+		SELECT epoch, repo, deleted_at IS NOT NULL, EXISTS (SELECT 1 FROM repo_deletions d WHERE d.repo = workspaces.repo)
+		FROM workspaces WHERE id = $1`, id).Scan(&epoch, &f.Repo, &f.Deleted, &f.RepoDeleted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return meta.Fence{}, meta.ErrNotFound
 	}
@@ -123,7 +136,7 @@ func (s *Store) fence(ctx context.Context, id string) (meta.Fence, error) {
 }
 
 func (s *Store) Live(ctx context.Context, id string, epoch uint64, repo string) error {
-	f, err := s.fence(ctx, id)
+	f, err := s.wsFence(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -142,28 +155,41 @@ const guard = `SELECT id FROM workspaces WHERE id = $%d AND epoch = $%d AND repo
 
 // report is one UPDATE that takes the row lock itself: a FOR SHARE guard here would deadlock two concurrent reports.
 // A NULL repo matches the stored one.
-func (s *Store) report(ctx context.Context, ws string, epoch uint64, repo any, generation int64, prev, op, snapshot string) (bool, error) {
-	tag, err := s.Pool.Exec(ctx, `
+func (s *Store) report(ctx context.Context, x execer, ws string, epoch uint64, repo any, generation int64, prev, op, snapshot string) (bool, error) {
+	tag, err := x.Exec(ctx, `
 		UPDATE workspaces SET op = $4, snapshot = $5,
 			report_generation = COALESCE(NULLIF($6::bigint, 0), report_generation)
 		WHERE id = $1 AND epoch = $2 AND ($3::text IS NULL OR repo = $3) AND deleted_at IS NULL AND CASE WHEN $6::bigint > 0
 			THEN (report_generation IS NULL OR report_generation <= $6::bigint)
 			ELSE op = $7 END`, ws, int64(epoch), repo, op, snapshot, generation, prev)
 	if err != nil {
-		return false, fmt.Errorf("postgres: report workspace: %w", err)
+		return false, err
 	}
 	return tag.RowsAffected() == 1, nil
 }
 
+func (s *Store) reportFenced(ctx context.Context, fenceRepo string, ws string, epoch uint64, repo any, generation int64, prev, op, snapshot string) (bool, error) {
+	var wrote bool
+	err := s.fenced(ctx, func(tx pgx.Tx) (err error) {
+		wrote, err = s.report(ctx, tx, ws, epoch, repo, generation, prev, op, snapshot)
+		return err
+	}, fenceRepo)
+	return wrote, opErr("report workspace", err)
+}
+
 func (s *Store) Report(ctx context.Context, ws string, epoch uint64, repo string, generation int64, prev, op, snapshot string) error {
-	if wrote, err := s.report(ctx, ws, epoch, repo, generation, prev, op, snapshot); wrote || err != nil {
+	if wrote, err := s.reportFenced(ctx, repo, ws, epoch, repo, generation, prev, op, snapshot); wrote || err != nil {
 		return err
 	}
 	return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo)
 }
 
 func (s *Store) Flush(ctx context.Context, ws string, epoch uint64, generation int64, prev, op, snapshot string) error {
-	if wrote, err := s.report(ctx, ws, epoch, nil, generation, prev, op, snapshot); wrote || err != nil {
+	var repo string
+	if err := s.Pool.QueryRow(ctx, `SELECT repo FROM workspaces WHERE id = $1`, ws).Scan(&repo); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("postgres: read workspace: %w", err)
+	}
+	if wrote, err := s.reportFenced(ctx, repo, ws, epoch, nil, generation, prev, op, snapshot); wrote || err != nil {
 		return err
 	}
 	return sqlcore.FlushLost(ctx, s.probe(), ws, epoch)
@@ -185,26 +211,34 @@ func (s *Store) OpHeads(ctx context.Context, ws string) (meta.OpHeads, error) {
 
 func (s *Store) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo string, expect int64, heads []string) (meta.OpHeads, error) {
 	var generation int64
-	var err error
-	if expect == 0 {
-		err = s.Pool.QueryRow(ctx, `
-			INSERT INTO op_heads (workspace_id, epoch, generation, heads)
-			SELECT id, $2, 1, $4 FROM workspaces WHERE id = $1 AND epoch = $2 AND repo = $3 AND deleted_at IS NULL FOR SHARE
-			ON CONFLICT (workspace_id) DO NOTHING
-			RETURNING generation`, ws, int64(epoch), repo, heads).Scan(&generation)
-	} else {
-		err = s.Pool.QueryRow(ctx, `
-			WITH guard AS (`+fmt.Sprintf(guard, 1, 2, 3)+`)
-			UPDATE op_heads h SET epoch = $2, generation = h.generation + 1, heads = $5, updated_at = now()
-			FROM guard
-			WHERE h.workspace_id = guard.id AND h.generation = $4 AND h.epoch <= $2
-			RETURNING h.generation`, ws, int64(epoch), repo, expect, heads).Scan(&generation)
+	swapped := false
+	err := s.fenced(ctx, func(tx pgx.Tx) error {
+		var err error
+		if expect == 0 {
+			err = tx.QueryRow(ctx, `
+				INSERT INTO op_heads (workspace_id, epoch, generation, heads)
+				SELECT id, $2, 1, $4 FROM workspaces WHERE id = $1 AND epoch = $2 AND repo = $3 AND deleted_at IS NULL FOR SHARE
+				ON CONFLICT (workspace_id) DO NOTHING
+				RETURNING generation`, ws, int64(epoch), repo, heads).Scan(&generation)
+		} else {
+			err = tx.QueryRow(ctx, `
+				WITH guard AS (`+fmt.Sprintf(guard, 1, 2, 3)+`)
+				UPDATE op_heads h SET epoch = $2, generation = h.generation + 1, heads = $5, updated_at = now()
+				FROM guard
+				WHERE h.workspace_id = guard.id AND h.generation = $4 AND h.epoch <= $2
+				RETURNING h.generation`, ws, int64(epoch), repo, expect, heads).Scan(&generation)
+		}
+		swapped = err == nil
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}, repo)
+	if err != nil {
+		return meta.OpHeads{}, opErr("swap op heads", err)
 	}
-	if err == nil {
+	if swapped {
 		return meta.OpHeads{Epoch: epoch, Generation: generation, Heads: heads}, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return meta.OpHeads{}, fmt.Errorf("postgres: swap op heads: %w", err)
 	}
 	return meta.OpHeads{}, sqlcore.OpHeadsLost(ctx, s.probe(), ws, epoch, repo)
 }
@@ -223,14 +257,16 @@ func (s *Store) Manifest(ctx context.Context, repo string) (meta.Manifest, error
 
 func (s *Store) SwapManifest(ctx context.Context, repo string, expect int64, body []byte) (int64, error) {
 	var tag pgconn.CommandTag
-	var err error
-	if expect == 0 {
-		tag, err = s.Pool.Exec(ctx, `INSERT INTO pack_manifests (repo, generation, body) VALUES ($1, 1, $2) ON CONFLICT (repo) DO NOTHING`, repo, body)
-	} else {
-		tag, err = s.Pool.Exec(ctx, `UPDATE pack_manifests SET generation = generation + 1, body = $3, updated_at = now() WHERE repo = $1 AND generation = $2`, repo, expect, body)
-	}
+	err := s.fenced(ctx, func(tx pgx.Tx) (err error) {
+		if expect == 0 {
+			tag, err = tx.Exec(ctx, `INSERT INTO pack_manifests (repo, generation, body) VALUES ($1, 1, $2) ON CONFLICT (repo) DO NOTHING`, repo, body)
+		} else {
+			tag, err = tx.Exec(ctx, `UPDATE pack_manifests SET generation = generation + 1, body = $3, updated_at = now() WHERE repo = $1 AND generation = $2`, repo, expect, body)
+		}
+		return err
+	}, repo)
 	if err != nil {
-		return 0, fmt.Errorf("postgres: swap manifest: %w", err)
+		return 0, opErr("swap manifest", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return 0, meta.ErrManifestStale
@@ -239,10 +275,10 @@ func (s *Store) SwapManifest(ctx context.Context, repo string, expect int64, bod
 }
 
 func (s *Store) RetireFiles(ctx context.Context, repo string, keys []string, at time.Time) error {
-	if _, err := s.Pool.Exec(ctx, `INSERT INTO pack_retired (repo, key, retired_at) SELECT $1, k, $3 FROM (SELECT DISTINCT k FROM unnest($2::text[]) AS k) AS d ON CONFLICT (repo, key) DO UPDATE SET retired_at = EXCLUDED.retired_at WHERE pack_retired.deleting_at IS NULL`, repo, keys, at); err != nil {
-		return fmt.Errorf("postgres: retire files: %w", err)
-	}
-	return nil
+	return opErr("retire files", s.fenced(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO pack_retired (repo, key, retired_at) SELECT $1, k, $3 FROM (SELECT DISTINCT k FROM unnest($2::text[]) AS k) AS d ON CONFLICT (repo, key) DO UPDATE SET retired_at = EXCLUDED.retired_at WHERE pack_retired.deleting_at IS NULL`, repo, keys, at)
+		return err
+	}, repo))
 }
 
 func (s *Store) RetiredFiles(ctx context.Context, repo string, retiredBefore, staleBefore time.Time, limit int) ([]meta.Retired, error) {
@@ -287,7 +323,7 @@ func (s *Store) ForgetRetired(ctx context.Context, repo string, keys []string) e
 }
 
 func (s *Store) ManifestRepos(ctx context.Context) ([]string, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT repo FROM pack_manifests ORDER BY repo COLLATE "C"`)
+	rows, err := s.Pool.Query(ctx, `SELECT repo FROM pack_manifests m WHERE NOT EXISTS (SELECT 1 FROM repo_deletions d WHERE d.repo = m.repo) ORDER BY repo COLLATE "C"`)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list manifest repos: %w", err)
 	}
@@ -353,14 +389,18 @@ func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect in
 // withEvent runs fn in a transaction that first takes the next event number of the partition from its row in
 // event_partitions. The row lock lasts to the commit, so Seq order is commit order within the partition and a reader
 // never sees a lower Seq appear after a higher one. Writes to refs of other partitions do not wait for it. The
-// number is taken before any other lock, so a write in flight never holds a workspace lock while it waits for it. The
+// number is taken after the fence of the repo and before any other lock, so a write in flight never holds a workspace
+// lock while it waits for it. The
 // transaction commits only when fn reports a write, so a failed condition leaves no gap.
-func (s *Store) withEvent(ctx context.Context, partition int, fn func(tx pgx.Tx, seq int64) (bool, error)) (bool, error) {
+func (s *Store) withEvent(ctx context.Context, repo string, partition int, fn func(tx pgx.Tx, seq int64) (bool, error)) (bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if err := s.fence(ctx, tx, repo); err != nil {
+		return false, err
+	}
 	var seq int64
 	if err := tx.QueryRow(ctx, `UPDATE event_partitions SET seq = seq + 1 WHERE partition = $1 RETURNING seq`, partition).Scan(&seq); err != nil {
 		return false, err
@@ -376,7 +416,7 @@ func (s *Store) withEvent(ctx context.Context, partition int, fn func(tx pgx.Tx,
 // and its event commit together.
 func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
 	var generation int64
-	wrote, err := s.withEvent(ctx, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
+	wrote, err := s.withEvent(ctx, repo, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
 		var err error
 		if expect == 0 {
 			err = tx.QueryRow(ctx, `
@@ -407,7 +447,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 		return err == nil, err
 	})
 	if err != nil {
-		return meta.Ref{}, fmt.Errorf("postgres: swap ref: %w", err)
+		return meta.Ref{}, opErr("swap ref", err)
 	}
 	if wrote {
 		return meta.Ref{Name: name, Commit: sha, Generation: generation}, nil
@@ -416,7 +456,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 }
 
 func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64) error {
-	wrote, err := s.withEvent(ctx, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
+	wrote, err := s.withEvent(ctx, repo, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
 		tag, err := tx.Exec(ctx, `
 			WITH guard AS (`+w.guard+`),
 			cur AS (
@@ -433,7 +473,7 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 		return true, dropLandMeta(ctx, tx, repo, name)
 	})
 	if err != nil {
-		return fmt.Errorf("postgres: delete ref: %w", err)
+		return opErr("delete ref", err)
 	}
 	if wrote {
 		return nil
@@ -454,7 +494,7 @@ func dropLandMeta(ctx context.Context, tx pgx.Tx, repo, name string) error {
 // UpdateRef compares on the commit of the ref instead of its generation. The write and its event commit together.
 func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string) (meta.Ref, error) {
 	var generation int64
-	wrote, err := s.withEvent(ctx, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
+	wrote, err := s.withEvent(ctx, repo, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
 		part := meta.Partition(repo, name)
 		var err error
 		switch {
@@ -493,7 +533,7 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 		return err == nil, err
 	})
 	if err != nil {
-		return meta.Ref{}, fmt.Errorf("postgres: update ref: %w", err)
+		return meta.Ref{}, opErr("update ref", err)
 	}
 	if wrote {
 		return meta.Ref{Name: name, Commit: new, Generation: generation}, nil

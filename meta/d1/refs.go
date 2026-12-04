@@ -47,7 +47,7 @@ type writer struct{ fence, kind string }
 
 var (
 	nodeWriter  = writer{fence: sqlcore.FenceHolds, kind: meta.WriterNode}
-	mergeWriter = writer{fence: `1`, kind: meta.WriterMerge}
+	mergeWriter = writer{fence: sqlcore.NotDeletedRepo3, kind: meta.WriterMerge}
 )
 
 func (s *Store) SwapRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
@@ -103,7 +103,9 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, err
 	}
-	return meta.Ref{}, sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
+	return meta.Ref{}, s.lostOr(ctx, repo, func() error {
+		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
+	})
 }
 
 func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64) error {
@@ -122,7 +124,9 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 		return err
 	}
 	if res[len(res)-1].Changes == 0 {
-		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
+		return s.lostOr(ctx, repo, func() error {
+			return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
+		})
 	}
 	return nil
 }
@@ -144,23 +148,24 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 	part := meta.Partition(repo, name)
 	args := []any{repo, name, old, new, micros(), kind, part}
 	seq := sqlcore.NextSeq("?7")
+	alive := sqlcore.NotDeleted("?1")
 	var event, write string
 	switch {
 	case new == "":
-		event = insertEvent + `SELECT ?7, ` + seq + `, ?1, ?2, ?3, '', generation, ?6, ?5 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3`
-		write = `DELETE FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 RETURNING generation`
+		event = insertEvent + `SELECT ?7, ` + seq + `, ?1, ?2, ?3, '', generation, ?6, ?5 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 AND ` + alive
+		write = `DELETE FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 AND ` + alive + ` RETURNING generation`
 	case old == "":
-		event = insertEvent + `SELECT ?7, ` + seq + `, ?1, ?2, '', ?4, ` + sqlcore.NextGeneration + `, ?6, ?5 WHERE NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?1 AND name = ?2)`
-		write = `INSERT INTO refs (repo, name, commit_sha, generation, updated_at) VALUES (?1, ?2, ?4, ` + sqlcore.NextGeneration + `, ?5)
+		event = insertEvent + `SELECT ?7, ` + seq + `, ?1, ?2, '', ?4, ` + sqlcore.NextGeneration + `, ?6, ?5 WHERE NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?1 AND name = ?2) AND ` + alive
+		write = `INSERT INTO refs (repo, name, commit_sha, generation, updated_at) SELECT ?1, ?2, ?4, ` + sqlcore.NextGeneration + `, ?5 WHERE ` + alive + `
 			ON CONFLICT (repo, name) DO NOTHING RETURNING generation`
 	default:
-		event = insertEvent + `SELECT ?7, ` + seq + `, ?1, ?2, ?3, ?4, ` + sqlcore.NextGeneration + `, ?6, ?5 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3`
+		event = insertEvent + `SELECT ?7, ` + seq + `, ?1, ?2, ?3, ?4, ` + sqlcore.NextGeneration + `, ?6, ?5 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 AND ` + alive
 		write = `UPDATE refs SET commit_sha = ?4, generation = ` + sqlcore.NextGeneration + `, updated_at = ?5
-			WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 RETURNING generation`
+			WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 AND ` + alive + ` RETURNING generation`
 	}
 	stmts := []Stmt{Q(sqlcore.BumpGeneration), Q(event, args...), Q(sqlcore.BumpSeq, part)}
 	if new == "" {
-		stmts = append(stmts, dropLandMeta(`repo = ?1 AND ref = ?2 AND EXISTS (SELECT 1 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3)`, args...)...)
+		stmts = append(stmts, dropLandMeta(`repo = ?1 AND ref = ?2 AND EXISTS (SELECT 1 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3) AND `+alive, args...)...)
 	}
 	stmts = append(stmts, Q(write, args...))
 	res, err := s.write(ctx, "update ref", stmts...)
@@ -173,5 +178,5 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, err
 	}
-	return meta.Ref{}, sqlcore.RefConflict(ctx, s.probe(), repo, name)
+	return meta.Ref{}, s.lostOr(ctx, repo, func() error { return sqlcore.RefConflict(ctx, s.probe(), repo, name) })
 }

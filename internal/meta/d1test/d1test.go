@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/majorcontext/tools/testcount"
@@ -41,6 +42,17 @@ const Token = "d1test-secret"
 // calls it calls testcount.Run from its TestMain.
 func Start(t testing.TB) string {
 	t.Helper()
+	url, _ := StartPausable(t)
+	return url
+}
+
+// Pause arms one pause for the next batch request: the request stops before its first statement runs, reached closes
+// when it has stopped, and release lets it go on.
+type Pause func() (reached <-chan struct{}, release func())
+
+// StartPausable is Start with a Pause for the batch requests.
+func StartPausable(t testing.TB) (string, Pause) {
+	t.Helper()
 	testcount.Add(t, testcount.Servers)
 	db, err := sql.Open("sqlite", "file:"+strings.ReplaceAll(t.Name(), "/", "_")+"?mode=memory&_pragma=foreign_keys(1)")
 	if err != nil {
@@ -48,15 +60,25 @@ func Start(t testing.TB) string {
 	}
 	db.SetMaxOpenConns(1)
 	f := &fake{db: db}
+	pause := func() (<-chan struct{}, func()) {
+		g := &gate{reached: make(chan struct{}), release: make(chan struct{})}
+		f.gate.Store(g)
+		return g.reached, func() { close(g.release) }
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /batch", f.batch)
 	mux.HandleFunc("POST /query", f.query)
 	srv := httptest.NewServer(f.auth(mux))
 	t.Cleanup(func() { srv.Close(); _ = db.Close() })
-	return srv.URL
+	return srv.URL, pause
 }
 
-type fake struct{ db *sql.DB }
+type gate struct{ reached, release chan struct{} }
+
+type fake struct {
+	db   *sql.DB
+	gate atomic.Pointer[gate]
+}
 
 func (f *fake) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -90,6 +112,10 @@ func (f *fake) batch(w http.ResponseWriter, r *http.Request) {
 	if len(in.Statements) > maxBatch {
 		reply(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("D1_ERROR: too many queries in one invocation: %d", len(in.Statements))})
 		return
+	}
+	if g := f.gate.Swap(nil); g != nil {
+		close(g.reached)
+		<-g.release
 	}
 	var blobs, bound int
 	for _, st := range in.Statements {

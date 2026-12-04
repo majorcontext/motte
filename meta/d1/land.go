@@ -76,7 +76,7 @@ func checkUnit(op string, stmts []Stmt, results []meta.LandDone) error {
 
 func (s *Store) EnqueueLand(ctx context.Context, r meta.LandRequest, now time.Time) (meta.LandItem, error) {
 	res, err := s.write(ctx, "enqueue land", Q(`
-		INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE `+sqlcore.NotDeleted("?1")+`
 		ON CONFLICT (repo, id) DO UPDATE SET id = land_queue.id
 		RETURNING `+landColumns, r.Repo, r.ID, r.Ref, r.Base, r.Head, r.Kind, r.ExpectTree, now.UnixMicro()))
 	if err != nil {
@@ -84,7 +84,7 @@ func (s *Store) EnqueueLand(ctx context.Context, r meta.LandRequest, now time.Ti
 	}
 	item := meta.LandItem{LandRequest: meta.LandRequest{ID: r.ID, Repo: r.Repo}}
 	if len(res[0].Rows) == 0 {
-		return meta.LandItem{}, errors.New("d1: enqueue land: no row returned")
+		return meta.LandItem{}, s.lostOr(ctx, r.Repo, func() error { return errors.New("d1: enqueue land: no row returned") })
 	}
 	if err := scanLand(res[0].Rows[0], &item); err != nil {
 		return meta.LandItem{}, fmt.Errorf("d1: enqueue land: %w", err)
@@ -134,7 +134,7 @@ func (s *Store) LandPending(ctx context.Context) ([]meta.LandKey, error) {
 
 func (s *Store) AcquireLandLease(ctx context.Context, repo, ref, owner string, now, until time.Time) (time.Time, error) {
 	res, err := s.write(ctx, "acquire land lease", Q(`
-		INSERT INTO land_leases (repo, ref, owner, lease_until) VALUES (?1, ?2, ?3, ?5)
+		INSERT INTO land_leases (repo, ref, owner, lease_until) SELECT ?1, ?2, ?3, ?5 WHERE `+sqlcore.NotDeleted("?1")+`
 		ON CONFLICT (repo, ref) DO UPDATE SET owner = ?3, lease_until = ?5
 		WHERE land_leases.owner = ?3 OR land_leases.lease_until <= ?4`, repo, ref, owner, now.UnixMicro(), until.UnixMicro()))
 	if err != nil {
@@ -142,6 +142,9 @@ func (s *Store) AcquireLandLease(ctx context.Context, repo, ref, owner string, n
 	}
 	if res[0].Changes > 0 {
 		return until, nil
+	}
+	if err := s.repoDeleted(ctx, repo); err != nil {
+		return time.Time{}, err
 	}
 	return sqlcore.LandLeaseBusy(ctx, s.probe(), repo, ref, now)
 }
@@ -154,7 +157,7 @@ func (s *Store) ReleaseLandLease(ctx context.Context, repo, ref, owner string) e
 func (s *Store) ClaimLands(ctx context.Context, repo, ref, owner string, now time.Time, limit int) ([]meta.LandItem, error) {
 	res, err := s.write(ctx, "claim lands", Q(`
 		UPDATE land_queue SET state = 'claimed', owner = ?3
-		WHERE repo = ?1 AND `+sqlcore.LeaseHeld+` AND id IN (
+		WHERE repo = ?1 AND `+sqlcore.LeaseHeld+` AND `+sqlcore.NotDeleted("?1")+` AND id IN (
 			SELECT id FROM land_queue WHERE repo = ?1 AND ref = ?2 AND state <> 'done' ORDER BY seq LIMIT ?5)
 		RETURNING id, seq, base, head, kind, expect_tree`, repo, ref, owner, now.UnixMicro(), limit))
 	if err != nil {
@@ -169,7 +172,7 @@ func (s *Store) ClaimLands(ctx context.Context, repo, ref, owner string, now tim
 		out = append(out, it)
 	}
 	if len(out) == 0 {
-		return nil, sqlcore.LandLeaseLost(ctx, s.probe(), repo, ref, owner, now)
+		return nil, s.lostOr(ctx, repo, func() error { return sqlcore.LandLeaseLost(ctx, s.probe(), repo, ref, owner, now) })
 	}
 	slices.SortFunc(out, func(a, b meta.LandItem) int { return int(a.Seq - b.Seq) })
 	return out, nil
@@ -179,10 +182,10 @@ func (s *Store) ClaimLands(ctx context.Context, repo, ref, owner string, now tim
 func (s *Store) FinishLands(ctx context.Context, repo, ref, owner string, now time.Time, results []meta.LandDone) error {
 	stmts := make([]Stmt, 0, len(results)+1)
 	for _, r := range results {
-		stmts = append(stmts, Q(`UPDATE land_queue SET state = 'done', result = ?5, done_at = ?4 WHERE repo = ?1 AND id = ?6 AND state <> 'done' AND `+sqlcore.LeaseHeld,
+		stmts = append(stmts, Q(`UPDATE land_queue SET state = 'done', result = ?5, done_at = ?4 WHERE repo = ?1 AND id = ?6 AND state <> 'done' AND `+sqlcore.NotDeleted("?1")+` AND `+sqlcore.LeaseHeld,
 			repo, ref, owner, now.UnixMicro(), r.Result, r.ID))
 	}
-	stmts = append(stmts, Q(`SELECT `+sqlcore.LeaseHeld, repo, ref, owner, now.UnixMicro()))
+	stmts = append(stmts, Q(`SELECT `+sqlcore.LeaseHeld+`, NOT `+sqlcore.NotDeleted("?1"), repo, ref, owner, now.UnixMicro()))
 	if err := checkUnit("finish lands", stmts, results); err != nil {
 		return err
 	}
@@ -190,9 +193,12 @@ func (s *Store) FinishLands(ctx context.Context, repo, ref, owner string, now ti
 	if err != nil {
 		return err
 	}
-	var held bool
-	if err := scanFirst(res[len(res)-1].Rows, "finish lands", []any{&held}); err != nil {
+	var held, deleted bool
+	if err := scanFirst(res[len(res)-1].Rows, "finish lands", []any{&held, &deleted}); err != nil {
 		return err
+	}
+	if deleted {
+		return meta.ErrRepoDeleted
 	}
 	if !held {
 		return meta.ErrLeaseHeld
@@ -210,7 +216,7 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 		Q(sqlcore.BumpGeneration),
 		Q(insertEvent+`
 			SELECT ?1, `+sqlcore.NextSeq("?1")+`, ?2, ?3, ?6, ?7, `+sqlcore.NextGeneration+`, ?8, ?5 FROM refs
-			WHERE repo = ?2 AND name = ?3 AND commit_sha = ?6 AND `+sqlcore.LeaseOK, args...),
+			WHERE repo = ?2 AND name = ?3 AND commit_sha = ?6 AND `+sqlcore.LeaseOK+` AND `+sqlcore.NotDeleted("?2"), args...),
 		Q(sqlcore.BumpSeq, part),
 		Q(`INSERT INTO land_heads (repo, ref, n) SELECT ?2, ?3, ?9 WHERE `+applied+`
 			ON CONFLICT (repo, ref) DO UPDATE SET n = n + excluded.n`, args...),
@@ -234,6 +240,9 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 	}
 	if ok {
 		return meta.Ref{Name: m.Ref, Commit: m.New, Generation: generation}, nil
+	}
+	if err := s.repoDeleted(ctx, m.Repo); err != nil {
+		return meta.Ref{}, err
 	}
 	if err := sqlcore.LandLeaseLost(ctx, s.probe(), m.Repo, m.Ref, owner, now); err != nil {
 		return meta.Ref{}, err

@@ -8,6 +8,7 @@ package meta
 import (
 	"context"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"time"
 )
@@ -31,6 +32,8 @@ var (
 	ErrManifestStale = errors.New("meta: manifest generation conflict")
 	// ErrLeaseHeld is a lease or cursor write by an owner that does not hold the lease.
 	ErrLeaseHeld = errors.New("meta: lease held by another owner")
+	// ErrRepoDeleted is a read or write of a repository that DeleteRepo deleted. It wraps ErrNotFound.
+	ErrRepoDeleted = fmt.Errorf("%w: repository deleted", ErrNotFound)
 )
 
 // The kinds of writer that an Event records. Each is the scope of the grant
@@ -56,6 +59,21 @@ func (*OpHeadsConflict) Error() string { return "meta: op heads generation confl
 type Repo struct {
 	Path, Name, Owner string
 	CreatedAt         time.Time
+}
+
+// RepoDeletion is the tombstone of a deleted repository. FinishedAt is zero until FinishRepoDelete. Cursor is the
+// opaque place where the cleanup stopped.
+type RepoDeletion struct {
+	Repo                  string
+	DeletedAt, FinishedAt time.Time
+	Cursor                string
+}
+
+// PurgeResult is the answer of PurgeRepo: the rows that it changed, and the id of the last user token that it
+// examined, empty when the scan of tokens has ended.
+type PurgeResult struct {
+	Changed int
+	Tokens  string
 }
 
 // Workspace is the state that a claim returns.
@@ -154,6 +172,21 @@ type Store interface {
 	Repo(ctx context.Context, path string) (Repo, error)
 	// Repos lists every repo, newest first, ties by path descending.
 	Repos(ctx context.Context) ([]Repo, error)
+
+	// DeleteRepo writes the tombstone of repoText and deletes the repo row of path, in one unit that touches no other
+	// row. A repeat returns the first tombstone. ErrNotFound when neither the row nor a tombstone exists.
+	DeleteRepo(ctx context.Context, path, repoText string, now time.Time) (RepoDeletion, error)
+	// RepoDeletions lists the tombstones that have no FinishedAt, oldest DeletedAt first, ties by repo text.
+	RepoDeletions(ctx context.Context) ([]RepoDeletion, error)
+	// AdvanceRepoDelete stores the cursor of an unfinished tombstone. ErrNotFound otherwise.
+	AdvanceRepoDelete(ctx context.Context, repo, cursor string) error
+	// RepoWorkspaces lists at most limit ids of the workspaces of repo after the id after, in byte order.
+	RepoWorkspaces(ctx context.Context, repo, after string, limit int) ([]string, error)
+	// PurgeRepo removes at most limit rows of each table of a deleted repo and examines at most limit user tokens
+	// after the token id after. ErrNotFound when repo has no tombstone.
+	PurgeRepo(ctx context.Context, repo string, limit int, after string) (PurgeResult, error)
+	// FinishRepoDelete sets FinishedAt of the tombstone once. ErrNotFound when repo has no tombstone.
+	FinishRepoDelete(ctx context.Context, repo string, now time.Time) error
 
 	// Claim raises the epoch of workspace id to epoch, or creates the
 	// workspace. The returned epoch may be higher: the caller compares it
@@ -269,14 +302,17 @@ type Store interface {
 // backend reads it after a conditional write changed nothing, and these
 // methods pick the error, so every backend gives the same precedence.
 type Fence struct {
-	Epoch   uint64
-	Repo    string
-	Deleted bool
+	Epoch       uint64
+	Repo        string
+	Deleted     bool
+	RepoDeleted bool
 }
 
 // Live is the answer of Store.Live.
 func (f Fence) Live(epoch uint64, repo string) error {
 	switch {
+	case f.RepoDeleted:
+		return ErrRepoDeleted
 	case f.Deleted:
 		return ErrGone
 	case f.Repo != repo:
@@ -291,6 +327,9 @@ func (f Fence) Live(epoch uint64, repo string) error {
 // the fence no longer holds, and nil when the write lost on its own
 // condition. A missing workspace also fails the fence.
 func (f Fence) WriteLost(epoch uint64, repo string) error {
+	if f.RepoDeleted {
+		return ErrRepoDeleted
+	}
 	if f.Live(epoch, repo) != nil {
 		return ErrClaimLost
 	}
@@ -300,6 +339,8 @@ func (f Fence) WriteLost(epoch uint64, repo string) error {
 // FlushLost is the error of a flush that changed nothing.
 func (f Fence) FlushLost(epoch uint64) error {
 	switch {
+	case f.RepoDeleted:
+		return ErrRepoDeleted
 	case f.Deleted:
 		return ErrGone
 	case f.Epoch != epoch:

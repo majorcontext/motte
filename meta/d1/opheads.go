@@ -56,16 +56,30 @@ func (s *Store) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo s
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return meta.OpHeads{}, err
 	}
-	return meta.OpHeads{}, sqlcore.OpHeadsLost(ctx, s.probe(), ws, epoch, repo)
+	return meta.OpHeads{}, s.lostOr(ctx, repo, func() error { return sqlcore.OpHeadsLost(ctx, s.probe(), ws, epoch, repo) })
 }
 
 func (s *Store) RetireFiles(ctx context.Context, repo string, keys []string, at time.Time) error {
 	var stmts []Stmt
 	for _, list := range keyLists(keys) {
-		stmts = append(stmts, Q(`INSERT INTO pack_retired (repo, key, retired_at) SELECT ?1, value, ?3 FROM json_each(?2) WHERE true
+		stmts = append(stmts, Q(`INSERT INTO pack_retired (repo, key, retired_at) SELECT ?1, value, ?3 FROM json_each(?2) WHERE `+sqlcore.NotDeleted("?1")+`
 			ON CONFLICT (repo, key) DO UPDATE SET retired_at = excluded.retired_at WHERE deleting_at IS NULL`, repo, list, at.UnixMicro()))
 	}
-	return s.writeAll(ctx, "retire files", stmts)
+	if len(stmts) == 0 {
+		return nil
+	}
+	res, err := s.write(ctx, "retire files", append(stmts, Q(`SELECT NOT `+sqlcore.NotDeleted("?1"), repo))...)
+	if err != nil {
+		return err
+	}
+	var deleted bool
+	if err := scanFirst(res[len(res)-1].Rows, "retire files", []any{&deleted}); err != nil {
+		return err
+	}
+	if deleted {
+		return meta.ErrRepoDeleted
+	}
+	return nil
 }
 
 // keyLists encodes keys as JSON arrays, each well under the 2,000,000 bytes of a D1 bound value. A statement takes one
@@ -161,7 +175,7 @@ func (s *Store) ManifestRepos(ctx context.Context) ([]string, error) {
 	var out []string
 	after, n := "", s.page(5000)
 	for {
-		rows, err := s.read(ctx, "list manifest repos", `SELECT repo FROM pack_manifests WHERE repo > ? ORDER BY repo LIMIT ?`, after, n)
+		rows, err := s.read(ctx, "list manifest repos", `SELECT repo FROM pack_manifests WHERE repo > ? AND `+sqlcore.NotDeleted("pack_manifests.repo")+` ORDER BY repo LIMIT ?`, after, n)
 		if err != nil {
 			return nil, err
 		}

@@ -90,6 +90,26 @@ func scanFirst(rows []Row, op string, dst []any) error {
 	return nil
 }
 
+// repoDeleted returns ErrRepoDeleted when a tombstone has the repo text.
+func (s *Store) repoDeleted(ctx context.Context, repo string) error {
+	var found bool
+	if err := s.readOne(ctx, "read tombstone", []any{&found}, `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = ?)`, repo); err != nil {
+		return err
+	}
+	if found {
+		return meta.ErrRepoDeleted
+	}
+	return nil
+}
+
+// lostOr picks ErrRepoDeleted before the error that lost computes.
+func (s *Store) lostOr(ctx context.Context, repo string, lost func() error) error {
+	if err := s.repoDeleted(ctx, repo); err != nil {
+		return err
+	}
+	return lost()
+}
+
 func uniqueViolation(err error) bool {
 	var se *StatementError
 	return errors.As(err, &se) && strings.Contains(se.Message, "UNIQUE constraint failed")
@@ -97,14 +117,18 @@ func uniqueViolation(err error) bool {
 
 func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit string) error {
 	now, part := micros(), meta.Partition(repoText, "main")
-	_, err := s.write(ctx, "create repo",
-		Q(`INSERT INTO repos (path, name, owner, created_at) VALUES (?, ?, ?, ?)`, r.Path, r.Name, r.Owner, now),
+	alive := sqlcore.NotDeleted("?2")
+	res, err := s.write(ctx, "create repo",
+		Q(`INSERT INTO repos (path, name, owner, created_at) SELECT ?1, ?3, ?4, ?5 WHERE `+alive, r.Path, repoText, r.Name, r.Owner, now),
 		Q(sqlcore.BumpGeneration),
-		Q(`INSERT INTO refs (repo, name, commit_sha, generation, updated_at) VALUES (?, 'main', ?, `+sqlcore.NextGeneration+`, ?)`, repoText, commit, now),
-		Q(`INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at) VALUES (?1, `+sqlcore.NextSeq("?1")+`, ?2, 'main', '', ?3, `+sqlcore.NextGeneration+`, ?4, ?5)`, part, repoText, commit, meta.WriterOperator, now),
+		Q(`INSERT INTO refs (repo, name, commit_sha, generation, updated_at) SELECT ?2, 'main', ?3, `+sqlcore.NextGeneration+`, ?5 WHERE `+alive, r.Path, repoText, commit, meta.WriterOperator, now),
+		Q(`INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at) SELECT ?1, `+sqlcore.NextSeq("?1")+`, ?2, 'main', '', ?3, `+sqlcore.NextGeneration+`, ?4, ?5 WHERE `+alive, part, repoText, commit, meta.WriterOperator, now),
 		Q(sqlcore.BumpSeq, part))
 	if uniqueViolation(err) {
 		return meta.ErrExists
+	}
+	if err == nil && res[0].Changes == 0 {
+		return meta.ErrRepoDeleted
 	}
 	return err
 }
@@ -114,7 +138,7 @@ func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 	var created int64
 	err := s.readOne(ctx, "read repo", []any{&r.Path, &r.Name, &r.Owner, &created}, `SELECT path, name, owner, created_at FROM repos WHERE path = ?`, path)
 	if errors.Is(err, sql.ErrNoRows) {
-		return meta.Repo{}, meta.ErrNotFound
+		return meta.Repo{}, s.lostOr(ctx, "native:"+path, func() error { return meta.ErrNotFound })
 	}
 	if err != nil {
 		return meta.Repo{}, err
@@ -159,7 +183,7 @@ func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
 
 func (s *Store) Claim(ctx context.Context, id string, epoch uint64, owner, repo string) (meta.Workspace, error) {
 	res, err := s.write(ctx, "claim", Q(`
-		INSERT INTO workspaces (id, repo, owner, epoch, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+		INSERT INTO workspaces (id, repo, owner, epoch, created_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE `+sqlcore.NotDeleted("?2")+`
 		ON CONFLICT (id) DO UPDATE SET epoch = max(workspaces.epoch, excluded.epoch)
 		WHERE workspaces.deleted_at IS NULL AND workspaces.owner = excluded.owner AND workspaces.repo = excluded.repo
 		RETURNING epoch, op, snapshot`, id, repo, owner, int64(epoch), micros()))
@@ -174,13 +198,13 @@ func (s *Store) Claim(ctx context.Context, id string, epoch uint64, owner, repo 
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Workspace{}, err
 	}
-	return meta.Workspace{}, sqlcore.ClaimLost(ctx, s.probe(), id)
+	return meta.Workspace{}, s.lostOr(ctx, repo, func() error { return sqlcore.ClaimLost(ctx, s.probe(), id) })
 }
 
 func (s *Store) fence(ctx context.Context, id string) (meta.Fence, error) {
 	var f meta.Fence
 	var epoch int64
-	err := s.readOne(ctx, "read workspace", []any{&epoch, &f.Repo, &f.Deleted}, `SELECT epoch, repo, deleted_at IS NOT NULL FROM workspaces WHERE id = ?`, id)
+	err := s.readOne(ctx, "read workspace", []any{&epoch, &f.Repo, &f.Deleted, &f.RepoDeleted}, `SELECT epoch, repo, deleted_at IS NOT NULL, NOT `+sqlcore.NotDeleted("workspaces.repo")+` FROM workspaces WHERE id = ?`, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.Fence{}, meta.ErrNotFound
 	}
@@ -206,7 +230,7 @@ func (s *Store) report(ctx context.Context, ws string, epoch uint64, repo any, g
 	res, err := s.write(ctx, "report workspace", Q(`
 		UPDATE workspaces SET op = ?4, snapshot = ?5,
 			report_generation = COALESCE(NULLIF(?6, 0), report_generation)
-		WHERE id = ?1 AND epoch = ?2 AND (?3 IS NULL OR repo = ?3) AND deleted_at IS NULL AND CASE WHEN ?6 > 0
+		WHERE id = ?1 AND epoch = ?2 AND (?3 IS NULL OR repo = ?3) AND deleted_at IS NULL AND `+sqlcore.NotDeleted("workspaces.repo")+` AND CASE WHEN ?6 > 0
 			THEN (report_generation IS NULL OR report_generation <= ?6)
 			ELSE op = ?7 END`, ws, int64(epoch), repo, op, snapshot, generation, prev))
 	if err != nil {
@@ -219,7 +243,7 @@ func (s *Store) Report(ctx context.Context, ws string, epoch uint64, repo string
 	if wrote, err := s.report(ctx, ws, epoch, repo, generation, prev, op, snapshot); wrote || err != nil {
 		return err
 	}
-	return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo)
+	return s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo) })
 }
 
 func (s *Store) Flush(ctx context.Context, ws string, epoch uint64, generation int64, prev, op, snapshot string) error {

@@ -33,10 +33,16 @@ func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []st
 	if err != nil {
 		return fmt.Errorf("d1: set protected refs: %w", err)
 	}
-	_, err = s.write(ctx, "set protected refs", Q(`
-		INSERT INTO protected_refs (repo, patterns) VALUES (?, ?)
+	res, err := s.write(ctx, "set protected refs", Q(`
+		INSERT INTO protected_refs (repo, patterns) SELECT ?1, ?2 WHERE `+sqlcore.NotDeleted("?1")+`
 		ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns`, repo, string(raw)))
-	return err
+	if err != nil {
+		return err
+	}
+	if res[0].Changes == 0 {
+		return meta.ErrRepoDeleted
+	}
+	return nil
 }
 
 // Events reads the rows first and the floor second, so a prune between the reads gives ErrEventsPruned and never a
@@ -95,17 +101,17 @@ func (s *Store) PruneEvents(ctx context.Context, before time.Time) error {
 // when the first statement created it; the last statement reads the cursors back.
 func (s *Store) CreateSubscription(ctx context.Context, sub meta.Subscription) (meta.Subscription, error) {
 	res, err := s.write(ctx, "create subscription",
-		Q(`INSERT INTO subscriptions (id, url, secret, repo, created_at) VALUES (?, ?, ?, ?, ?)
+		Q(`INSERT INTO subscriptions (id, url, secret, repo, created_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE (?4 = '' OR `+sqlcore.NotDeleted("?4")+`)
 			ON CONFLICT (id) DO NOTHING RETURNING created_at`, sub.ID, sub.URL, sub.Secret, sub.Repo, micros()),
 		Q(`INSERT INTO subscription_cursors (sub_id, partition, cursor) SELECT ?1, partition, seq FROM event_partitions
-			WHERE NOT EXISTS (SELECT 1 FROM subscription_cursors WHERE sub_id = ?1)`, sub.ID),
+			WHERE EXISTS (SELECT 1 FROM subscriptions WHERE id = ?1) AND NOT EXISTS (SELECT 1 FROM subscription_cursors WHERE sub_id = ?1)`, sub.ID),
 		Q(`SELECT cursor FROM subscription_cursors WHERE sub_id = ? ORDER BY partition`, sub.ID))
 	if err != nil {
 		return meta.Subscription{}, err
 	}
 	var created int64
 	if err := scanFirst(res[0].Rows, "create subscription", []any{&created}); errors.Is(err, sql.ErrNoRows) {
-		return meta.Subscription{}, meta.ErrExists
+		return meta.Subscription{}, s.lostOr(ctx, sub.Repo, func() error { return meta.ErrExists })
 	} else if err != nil {
 		return meta.Subscription{}, err
 	}
@@ -122,12 +128,12 @@ func (s *Store) CreateSubscription(ctx context.Context, sub meta.Subscription) (
 }
 
 func (s *Store) UpdateSubscription(ctx context.Context, sub meta.Subscription) (meta.Subscription, error) {
-	res, err := s.write(ctx, "update subscription", Q(`UPDATE subscriptions SET url = ?, secret = ?, repo = ? WHERE id = ?`, sub.URL, sub.Secret, sub.Repo, sub.ID))
+	res, err := s.write(ctx, "update subscription", Q(`UPDATE subscriptions SET url = ?1, secret = ?2, repo = ?3 WHERE id = ?4 AND (?3 = '' OR `+sqlcore.NotDeleted("?3")+`)`, sub.URL, sub.Secret, sub.Repo, sub.ID))
 	if err != nil {
 		return meta.Subscription{}, err
 	}
 	if res[0].Changes == 0 {
-		return meta.Subscription{}, meta.ErrNotFound
+		return meta.Subscription{}, s.lostOr(ctx, sub.Repo, func() error { return meta.ErrNotFound })
 	}
 	all, err := s.Subscriptions(ctx)
 	if err != nil {

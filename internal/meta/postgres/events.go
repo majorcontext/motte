@@ -28,12 +28,12 @@ func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []st
 	if patterns == nil {
 		patterns = []string{}
 	}
-	if _, err := s.Pool.Exec(ctx, `
-		INSERT INTO protected_refs (repo, patterns) VALUES ($1, $2)
-		ON CONFLICT (repo) DO UPDATE SET patterns = EXCLUDED.patterns`, repo, patterns); err != nil {
-		return fmt.Errorf("postgres: set protected refs: %w", err)
-	}
-	return nil
+	return opErr("set protected refs", s.fenced(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO protected_refs (repo, patterns) VALUES ($1, $2)
+			ON CONFLICT (repo) DO UPDATE SET patterns = EXCLUDED.patterns`, repo, patterns)
+		return err
+	}, repo))
 }
 
 // Events reads the rows first and the floor second, so a prune between the reads gives ErrEventsPruned and never a
@@ -87,46 +87,54 @@ const subscriptionSelect = `
 	FROM subscriptions s`
 
 func (s *Store) CreateSubscription(ctx context.Context, sub meta.Subscription) (meta.Subscription, error) {
-	rows, err := s.Pool.Query(ctx, `
-		WITH made AS (
-			INSERT INTO subscriptions (id, url, secret, repo) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING
-			RETURNING id, url, secret, repo, created_at),
-		cursors AS (
-			INSERT INTO subscription_cursors (sub_id, partition, cursor)
-			SELECT made.id, p.partition, p.seq FROM made, event_partitions p RETURNING 1)
-		SELECT made.id, made.url, made.secret, made.repo, made.created_at, (SELECT array_agg(seq ORDER BY partition) FROM event_partitions)
-		FROM made`, sub.ID, sub.URL, sub.Secret, sub.Repo)
-	if err != nil {
-		return meta.Subscription{}, fmt.Errorf("postgres: create subscription: %w", err)
-	}
-	created, err := pgx.CollectOneRow(rows, pgx.RowToStructByPos[meta.Subscription])
+	var created meta.Subscription
+	err := s.fenced(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			WITH made AS (
+				INSERT INTO subscriptions (id, url, secret, repo) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING
+				RETURNING id, url, secret, repo, created_at),
+			cursors AS (
+				INSERT INTO subscription_cursors (sub_id, partition, cursor)
+				SELECT made.id, p.partition, p.seq FROM made, event_partitions p RETURNING 1)
+			SELECT made.id, made.url, made.secret, made.repo, made.created_at, (SELECT array_agg(seq ORDER BY partition) FROM event_partitions)
+			FROM made`, sub.ID, sub.URL, sub.Secret, sub.Repo)
+		if err != nil {
+			return err
+		}
+		created, err = pgx.CollectOneRow(rows, pgx.RowToStructByPos[meta.Subscription])
+		return err
+	}, sub.Repo)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return meta.Subscription{}, meta.ErrExists
 	}
 	if err != nil {
-		return meta.Subscription{}, fmt.Errorf("postgres: create subscription: %w", err)
+		return meta.Subscription{}, opErr("create subscription", err)
 	}
 	return created, nil
 }
 
 func (s *Store) UpdateSubscription(ctx context.Context, sub meta.Subscription) (meta.Subscription, error) {
-	tag, err := s.Pool.Exec(ctx, `UPDATE subscriptions SET url = $2, secret = $3, repo = $4 WHERE id = $1`, sub.ID, sub.URL, sub.Secret, sub.Repo)
-	if err != nil {
-		return meta.Subscription{}, fmt.Errorf("postgres: update subscription: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return meta.Subscription{}, meta.ErrNotFound
-	}
-	rows, err := s.Pool.Query(ctx, subscriptionSelect+` WHERE s.id = $1`, sub.ID)
-	if err != nil {
-		return meta.Subscription{}, fmt.Errorf("postgres: update subscription: %w", err)
-	}
-	out, err := pgx.CollectOneRow(rows, pgx.RowToStructByPos[meta.Subscription])
+	var out meta.Subscription
+	err := s.fenced(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE subscriptions SET url = $2, secret = $3, repo = $4 WHERE id = $1`, sub.ID, sub.URL, sub.Secret, sub.Repo)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+		rows, err := tx.Query(ctx, subscriptionSelect+` WHERE s.id = $1`, sub.ID)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectOneRow(rows, pgx.RowToStructByPos[meta.Subscription])
+		return err
+	}, sub.Repo)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return meta.Subscription{}, meta.ErrNotFound
 	}
 	if err != nil {
-		return meta.Subscription{}, fmt.Errorf("postgres: update subscription: %w", err)
+		return meta.Subscription{}, opErr("update subscription", err)
 	}
 	return out, nil
 }

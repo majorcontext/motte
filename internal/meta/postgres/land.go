@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/majorcontext/motte/internal/meta/sqlcore"
 	"github.com/majorcontext/motte/meta"
@@ -30,13 +31,15 @@ type doneJSON struct {
 func (s *Store) EnqueueLand(ctx context.Context, r meta.LandRequest, now time.Time) (meta.LandItem, error) {
 	item := meta.LandItem{LandRequest: meta.LandRequest{ID: r.ID, Repo: r.Repo}}
 	var state string
-	err := s.Pool.QueryRow(ctx, `
-		INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		ON CONFLICT (repo, id) DO UPDATE SET id = land_queue.id
-		RETURNING seq, ref, base, head, kind, expect_tree, state, result, COALESCE(generation, 0), acked`, r.Repo, r.ID, r.Ref, r.Base, r.Head, r.Kind, r.ExpectTree, now).
-		Scan(&item.Seq, &item.Ref, &item.Base, &item.Head, &item.Kind, &item.ExpectTree, &state, &item.Result, &item.Generation, &item.Acked)
+	err := s.fenced(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			ON CONFLICT (repo, id) DO UPDATE SET id = land_queue.id
+			RETURNING seq, ref, base, head, kind, expect_tree, state, result, COALESCE(generation, 0), acked`, r.Repo, r.ID, r.Ref, r.Base, r.Head, r.Kind, r.ExpectTree, now).
+			Scan(&item.Seq, &item.Ref, &item.Base, &item.Head, &item.Kind, &item.ExpectTree, &state, &item.Result, &item.Generation, &item.Acked)
+	}, r.Repo)
 	if err != nil {
-		return meta.LandItem{}, fmt.Errorf("postgres: enqueue land: %w", err)
+		return meta.LandItem{}, opErr("enqueue land", err)
 	}
 	item.State = meta.LandState(state)
 	return item, nil
@@ -70,12 +73,16 @@ func (s *Store) LandPending(ctx context.Context) ([]meta.LandKey, error) {
 }
 
 func (s *Store) AcquireLandLease(ctx context.Context, repo, ref, owner string, now, until time.Time) (time.Time, error) {
-	tag, err := s.Pool.Exec(ctx, `
-		INSERT INTO land_leases (repo, ref, owner, lease_until) VALUES ($1, $2, $3, $5)
-		ON CONFLICT (repo, ref) DO UPDATE SET owner = $3, lease_until = $5
-		WHERE land_leases.owner = $3 OR land_leases.lease_until <= $4`, repo, ref, owner, now, until)
+	var tag pgconn.CommandTag
+	err := s.fenced(ctx, func(tx pgx.Tx) (err error) {
+		tag, err = tx.Exec(ctx, `
+			INSERT INTO land_leases (repo, ref, owner, lease_until) VALUES ($1, $2, $3, $5)
+			ON CONFLICT (repo, ref) DO UPDATE SET owner = $3, lease_until = $5
+			WHERE land_leases.owner = $3 OR land_leases.lease_until <= $4`, repo, ref, owner, now, until)
+		return err
+	}, repo)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("postgres: acquire land lease: %w", err)
+		return time.Time{}, opErr("acquire land lease", err)
 	}
 	if tag.RowsAffected() > 0 {
 		return until, nil
@@ -91,23 +98,27 @@ func (s *Store) ReleaseLandLease(ctx context.Context, repo, ref, owner string) e
 }
 
 func (s *Store) ClaimLands(ctx context.Context, repo, ref, owner string, now time.Time, limit int) ([]meta.LandItem, error) {
-	rows, err := s.Pool.Query(ctx, `
-		WITH lease AS (SELECT 1 FROM land_leases WHERE repo = $1 AND ref = $2 AND owner = $3 AND lease_until > $4),
-		picked AS (
-			SELECT id FROM land_queue WHERE repo = $1 AND ref = $2 AND state <> 'done' AND EXISTS (SELECT 1 FROM lease)
-			ORDER BY seq LIMIT $5)
-		UPDATE land_queue q SET state = 'claimed', owner = $3 FROM picked WHERE q.repo = $1 AND q.id = picked.id AND q.state <> 'done'
-		RETURNING q.id, q.seq, q.base, q.head, q.kind, q.expect_tree`, repo, ref, owner, now, limit)
+	var out []meta.LandItem
+	err := s.fenced(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			WITH lease AS (SELECT 1 FROM land_leases WHERE repo = $1 AND ref = $2 AND owner = $3 AND lease_until > $4),
+			picked AS (
+				SELECT id FROM land_queue WHERE repo = $1 AND ref = $2 AND state <> 'done' AND EXISTS (SELECT 1 FROM lease)
+				ORDER BY seq LIMIT $5)
+			UPDATE land_queue q SET state = 'claimed', owner = $3 FROM picked WHERE q.repo = $1 AND q.id = picked.id AND q.state <> 'done'
+			RETURNING q.id, q.seq, q.base, q.head, q.kind, q.expect_tree`, repo, ref, owner, now, limit)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (meta.LandItem, error) {
+			it := meta.LandItem{LandRequest: meta.LandRequest{Repo: repo, Ref: ref}, State: meta.LandStateClaimed}
+			err := r.Scan(&it.ID, &it.Seq, &it.Base, &it.Head, &it.Kind, &it.ExpectTree)
+			return it, err
+		})
+		return err
+	}, repo)
 	if err != nil {
-		return nil, fmt.Errorf("postgres: claim lands: %w", err)
-	}
-	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (meta.LandItem, error) {
-		it := meta.LandItem{LandRequest: meta.LandRequest{Repo: repo, Ref: ref}, State: meta.LandStateClaimed}
-		err := r.Scan(&it.ID, &it.Seq, &it.Base, &it.Head, &it.Kind, &it.ExpectTree)
-		return it, err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("postgres: claim lands: %w", err)
+		return nil, opErr("claim lands", err)
 	}
 	if len(out) == 0 {
 		return nil, sqlcore.LandLeaseLost(ctx, s.probe(), repo, ref, owner, now)
@@ -133,7 +144,7 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 	rawRows, _ := json.Marshal(logRows)
 	part := meta.Partition(m.Repo, m.Ref)
 	var generation int64
-	wrote, err := s.withEvent(ctx, part, func(tx pgx.Tx, seq int64) (bool, error) {
+	wrote, err := s.withEvent(ctx, m.Repo, part, func(tx pgx.Tx, seq int64) (bool, error) {
 		err := tx.QueryRow(ctx, `
 			WITH lease AS (SELECT 1 FROM land_leases WHERE repo = $1 AND ref = $2 AND owner = $3 AND lease_until > $4 FOR SHARE),
 			cur AS (
@@ -165,7 +176,7 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 		return err == nil, err
 	})
 	if err != nil {
-		return meta.Ref{}, fmt.Errorf("postgres: land ref: %w", err)
+		return meta.Ref{}, opErr("land ref", err)
 	}
 	if wrote {
 		return meta.Ref{Name: m.Ref, Commit: m.New, Generation: generation}, nil
@@ -178,15 +189,17 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 
 func (s *Store) FinishLands(ctx context.Context, repo, ref, owner string, now time.Time, results []meta.LandDone) error {
 	var held bool
-	err := s.Pool.QueryRow(ctx, `
-		WITH lease AS (SELECT 1 FROM land_leases WHERE repo = $1 AND ref = $2 AND owner = $3 AND lease_until > $4 FOR SHARE),
-		ended AS (
-			UPDATE land_queue q SET state = 'done', result = r.result, done_at = $4
-			FROM jsonb_to_recordset($5::jsonb) AS r(id text, result text, landed boolean)
-			WHERE q.repo = $1 AND q.id = r.id AND q.state <> 'done' AND EXISTS (SELECT 1 FROM lease) RETURNING 1)
-		SELECT EXISTS (SELECT 1 FROM lease)`, repo, ref, owner, now, string(doneRows(results))).Scan(&held)
+	err := s.fenced(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			WITH lease AS (SELECT 1 FROM land_leases WHERE repo = $1 AND ref = $2 AND owner = $3 AND lease_until > $4 FOR SHARE),
+			ended AS (
+				UPDATE land_queue q SET state = 'done', result = r.result, done_at = $4
+				FROM jsonb_to_recordset($5::jsonb) AS r(id text, result text, landed boolean)
+				WHERE q.repo = $1 AND q.id = r.id AND q.state <> 'done' AND EXISTS (SELECT 1 FROM lease) RETURNING 1)
+			SELECT EXISTS (SELECT 1 FROM lease)`, repo, ref, owner, now, string(doneRows(results))).Scan(&held)
+	}, repo)
 	if err != nil {
-		return fmt.Errorf("postgres: finish lands: %w", err)
+		return opErr("finish lands", err)
 	}
 	if !held {
 		return meta.ErrLeaseHeld

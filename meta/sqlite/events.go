@@ -33,10 +33,14 @@ func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []st
 	if err != nil {
 		return fmt.Errorf("sqlite: set protected refs: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `
-		INSERT INTO protected_refs (repo, patterns) VALUES (?, ?)
-		ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns`, repo, string(raw)); err != nil {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO protected_refs (repo, patterns) SELECT ?1, ?2 WHERE `+sqlcore.NotDeleted("?1")+`
+		ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns`, repo, string(raw))
+	if err != nil {
 		return fmt.Errorf("sqlite: set protected refs: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return meta.ErrRepoDeleted
 	}
 	return nil
 }
@@ -114,7 +118,7 @@ func (s *Store) CreateSubscription(ctx context.Context, sub meta.Subscription) (
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		var micro int64
 		if err := tx.QueryRowContext(ctx, `
-			INSERT INTO subscriptions (id, url, secret, repo, created_at) VALUES (?, ?, ?, ?, ?)
+			INSERT INTO subscriptions (id, url, secret, repo, created_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE (?4 = '' OR `+sqlcore.NotDeleted("?4")+`)
 			ON CONFLICT (id) DO NOTHING RETURNING created_at`, sub.ID, sub.URL, sub.Secret, sub.Repo, micros()).Scan(&micro); err != nil {
 			return err
 		}
@@ -137,7 +141,7 @@ func (s *Store) CreateSubscription(ctx context.Context, sub meta.Subscription) (
 		return rows.Err()
 	})
 	if errors.Is(err, sql.ErrNoRows) {
-		return meta.Subscription{}, meta.ErrExists
+		return meta.Subscription{}, s.lostOr(ctx, sub.Repo, func() error { return meta.ErrExists })
 	}
 	if err != nil {
 		return meta.Subscription{}, fmt.Errorf("sqlite: create subscription: %w", err)
@@ -147,12 +151,12 @@ func (s *Store) CreateSubscription(ctx context.Context, sub meta.Subscription) (
 }
 
 func (s *Store) UpdateSubscription(ctx context.Context, sub meta.Subscription) (meta.Subscription, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE subscriptions SET url = ?, secret = ?, repo = ? WHERE id = ?`, sub.URL, sub.Secret, sub.Repo, sub.ID)
+	res, err := s.db.ExecContext(ctx, `UPDATE subscriptions SET url = ?1, secret = ?2, repo = ?3 WHERE id = ?4 AND (?3 = '' OR `+sqlcore.NotDeleted("?3")+`)`, sub.URL, sub.Secret, sub.Repo, sub.ID)
 	if err != nil {
 		return meta.Subscription{}, fmt.Errorf("sqlite: update subscription: %w", err)
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return meta.Subscription{}, meta.ErrNotFound
+		return meta.Subscription{}, s.lostOr(ctx, sub.Repo, func() error { return meta.ErrNotFound })
 	}
 	all, err := s.Subscriptions(ctx)
 	if err != nil {

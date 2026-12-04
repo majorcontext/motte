@@ -16,7 +16,7 @@ type probe struct{ s *Store }
 
 func (s *Store) probe() sqlcore.Probe { return probe{s} }
 
-func (p probe) Fence(ctx context.Context, ws string) (meta.Fence, error) { return p.s.fence(ctx, ws) }
+func (p probe) Fence(ctx context.Context, ws string) (meta.Fence, error) { return p.s.wsFence(ctx, ws) }
 
 func (p probe) OpHeads(ctx context.Context, ws string) (meta.OpHeads, error) {
 	return p.s.OpHeads(ctx, ws)

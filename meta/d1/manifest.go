@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
+	"github.com/majorcontext/motte/internal/meta/sqlcore"
 	"github.com/majorcontext/motte/meta"
 )
 
@@ -90,15 +92,19 @@ func (s *Store) SwapManifest(ctx context.Context, repo string, expect int64, bod
 		var stmts []Stmt
 		for size := 0; off < len(body) && size < stageBytes; {
 			end := min(off+manifestChunk, len(body))
-			stmts = append(stmts, Q(`INSERT INTO pack_manifest_chunks (repo, stage, n, body, created_at) VALUES (?, ?, ?, ?, ?)`, repo, stage, off/manifestChunk, body[off:end], now))
+			stmts = append(stmts, Q(`INSERT INTO pack_manifest_chunks (repo, stage, n, body, created_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE `+sqlcore.NotDeleted("?1"), repo, stage, off/manifestChunk, body[off:end], now))
 			size, off = size+end-off, end
 		}
-		if _, err := s.write(ctx, "stage manifest", stmts...); err != nil {
+		res, err := s.write(ctx, "stage manifest", stmts...)
+		if err == nil && slices.ContainsFunc(res, func(r Result) bool { return r.Changes == 0 }) {
+			err = meta.ErrRepoDeleted
+		}
+		if err != nil {
 			s.dropStage(ctx, repo, stage)
 			return 0, err
 		}
 	}
-	const complete = `(SELECT count(*) FROM pack_manifest_chunks WHERE repo = ?1 AND stage = ?3) = ?4`
+	complete := `(SELECT count(*) FROM pack_manifest_chunks WHERE repo = ?1 AND stage = ?3) = ?4 AND ` + sqlcore.NotDeleted("?1")
 	held := `EXISTS (SELECT 1 FROM pack_manifests WHERE repo = ?1 AND generation = ?2) AND ` + complete
 	write := Q(`UPDATE pack_manifests SET generation = generation + 1, body = x'', updated_at = ?5 WHERE repo = ?1 AND generation = ?2 AND `+complete, repo, expect, stage, chunks, now)
 	if expect == 0 {
@@ -122,6 +128,9 @@ func (s *Store) SwapManifest(ctx context.Context, repo string, expect int64, bod
 		return 0, err
 	}
 	s.dropStage(ctx, repo, stage)
+	if err := s.repoDeleted(ctx, repo); err != nil {
+		return 0, err
+	}
 	if staged != chunks {
 		return 0, fmt.Errorf("d1: publish manifest: %d of %d staged chunks are gone", chunks-staged, chunks)
 	}
