@@ -156,6 +156,15 @@ type Manifest struct {
 	Body       []byte
 }
 
+// Layer is the record of a workspace layer: the tree of the ignored directories that a workspace packed, named by the key
+// of the inputs that built it. Key and Tree are opaque text here. Files and Bytes count the entries and the bytes of the
+// tree. A stored row never changes except LastUsedAt.
+type Layer struct {
+	Key, Tree             string
+	Files, Bytes          int64
+	CreatedAt, LastUsedAt time.Time
+}
+
 // Store is the metadata of the service. Every method that writes is one
 // atomic unit, and none needs a lock or a transaction that spans calls. When
 // a conditional write changes nothing, the backend reads the state once to
@@ -274,6 +283,12 @@ type Store interface {
 	// cursor while owner holds its lease. A lower cursor changes nothing.
 	// ErrNotFound, ErrLeaseHeld.
 	AdvanceCursor(ctx context.Context, id string, partition int, owner string, cursor int64) error
+
+	// PutLayer stores l for repo under the fence of workspace ws, and returns the stored row. The first writer of a
+	// key wins: a later write of the same key changes nothing and returns the first row, whatever its tree. A deleted
+	// repo is ErrRepoDeleted, and a lost fence is ErrClaimLost. CreatedAt and LastUsedAt are set by the backend.
+	PutLayer(ctx context.Context, ws string, epoch uint64, repo string, l Layer) (Layer, error)
+	Layer(ctx context.Context, repo, key string) (Layer, error)
 
 	LandStore
 	UserTokenStore

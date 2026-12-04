@@ -71,6 +71,8 @@ func seedRepo(t *testing.T, s meta.Store, path string, n int) []string {
 		_, err = s.EnqueueLand(ctx, meta.LandRequest{ID: fmt.Sprintf("l%d", i), Repo: rt, Ref: landRef, Base: commitA, Head: commitB, Kind: meta.WriterMerge}, t0)
 		ok(t, err)
 		ok(t, s.RetireFiles(ctx, rt, []string{fmt.Sprintf("k%d", i)}, t0))
+		_, err = s.PutLayer(ctx, ws, 1, rt, meta.Layer{Key: layerKey(i), Tree: treeA, Files: 3, Bytes: 9})
+		ok(t, err)
 	}
 	return ids
 }
@@ -97,6 +99,9 @@ func readState(s meta.Store, path string, wsIDs []string) string {
 	add(s.ProtectedRefs(ctx, rt))
 	add(s.Manifest(ctx, rt))
 	add(s.RetiredFiles(ctx, rt, t0.Add(time.Hour), t0.Add(time.Hour), 100))
+	for i := range wsIDs {
+		add(s.Layer(ctx, rt, layerKey(i)))
+	}
 	add(s.Events(ctx, meta.Partition(rt, landRef), 0, 1000))
 	add(s.EventHeads(ctx))
 	subs, err := s.Subscriptions(ctx)
@@ -204,6 +209,10 @@ func fencedWritesRefuse(t *testing.T, s meta.Store, sfx string) {
 		{"update ref", func() error { _, err := s.UpdateRef(ctx, rt, "main", commitA, commitB, meta.WriterMerge); return err }},
 		{"update create ref", func() error { _, err := s.UpdateRef(ctx, rt, "new", "", commitB, meta.WriterMerge); return err }},
 		{"update delete ref", func() error { _, err := s.UpdateRef(ctx, rt, "main", commitA, "", meta.WriterMerge); return err }},
+		{"put layer", func() error {
+			_, err := s.PutLayer(ctx, ws, 1, rt, meta.Layer{Key: layerKey(9), Tree: treeA})
+			return err
+		}},
 		{"set protected refs", func() error { return s.SetProtectedRefs(ctx, rt, []string{"x"}) }},
 		{"swap manifest", func() error { _, err := s.SwapManifest(ctx, rt, 1, []byte("new")); return err }},
 		{"retire files", func() error { return s.RetireFiles(ctx, rt, []string{"k9"}, t0) }},
@@ -334,6 +343,11 @@ func purgeRepoRules(t *testing.T, s meta.Store, sfx string) {
 
 func assertPurged(t *testing.T, s meta.Store, rt string, wsIDs []string) {
 	t.Helper()
+	for i := range wsIDs {
+		if l, err := s.Layer(ctx, rt, layerKey(i)); !errors.Is(err, meta.ErrNotFound) {
+			t.Errorf("layer %d = %+v, %v after the purge", i, l, err)
+		}
+	}
 	if refs, _ := s.Refs(ctx, rt); len(refs) != 0 {
 		t.Errorf("refs = %v after the purge", refs)
 	}

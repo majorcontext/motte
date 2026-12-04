@@ -52,6 +52,8 @@ func Run(t *testing.T, newStore func(t *testing.T) meta.Store) {
 		{"update ref is a compare and swap on the commit", updateRefRules},
 		{"one racer of many updates a ref", oneRefUpdateWins},
 		{"refs list by name within a repo", refsList},
+		{"a layer is stored once under the fence and the first writer wins", layerRules},
+		{"one racer of many stores a layer", oneLayerWins},
 		{"pack removal, retired files, a large manifest and the manifest swap", packMaintenance},
 	} {
 		t.Run(c.name, func(t *testing.T) {

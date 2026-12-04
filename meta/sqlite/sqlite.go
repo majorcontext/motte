@@ -653,3 +653,37 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 	}
 	return meta.Ref{}, s.lostOr(ctx, repo, func() error { return sqlcore.RefConflict(ctx, s.probe(), repo, name) })
 }
+
+func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo string, l meta.Layer) (meta.Layer, error) {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO layers (repo, key, tree, files, bytes, created_at, last_used_at)
+		SELECT ?3, ?4, ?5, ?6, ?7, ?8, ?8 WHERE `+sqlcore.FenceHolds+`
+		ON CONFLICT (repo, key) DO NOTHING`, ws, int64(epoch), repo, l.Key, l.Tree, l.Files, l.Bytes, micros())
+	if err != nil {
+		return meta.Layer{}, fmt.Errorf("sqlite: put layer: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		if err != nil {
+			return meta.Layer{}, fmt.Errorf("sqlite: put layer: %w", err)
+		}
+		if err := s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo) }); err != nil {
+			return meta.Layer{}, err
+		}
+	}
+	return s.Layer(ctx, repo, l.Key)
+}
+
+func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error) {
+	l := meta.Layer{Key: key}
+	var created, used int64
+	err := s.db.QueryRowContext(ctx, `SELECT tree, files, bytes, created_at, last_used_at FROM layers WHERE repo = ? AND key = ?`, repo, key).
+		Scan(&l.Tree, &l.Files, &l.Bytes, &created, &used)
+	if errors.Is(err, sql.ErrNoRows) {
+		return meta.Layer{}, meta.ErrNotFound
+	}
+	if err != nil {
+		return meta.Layer{}, fmt.Errorf("sqlite: read layer: %w", err)
+	}
+	l.CreatedAt, l.LastUsedAt = time.UnixMicro(created).UTC(), time.UnixMicro(used).UTC()
+	return l, nil
+}

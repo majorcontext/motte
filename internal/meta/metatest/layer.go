@@ -1,0 +1,80 @@
+package metatest
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/majorcontext/motte/meta"
+)
+
+const (
+	treeA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	treeB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
+func layerKey(i int) string { return fmt.Sprintf("%064x", i+1) }
+
+func layerRules(t *testing.T, s meta.Store) {
+	_, err := s.Layer(ctx, repoText, layerKey(0))
+	is(t, err, meta.ErrNotFound)
+	claim(t, s, "ws1", 1)
+	l := meta.Layer{Key: layerKey(0), Tree: treeA, Files: 3, Bytes: 9}
+	first, err := s.PutLayer(ctx, "ws1", 1, repoText, l)
+	if err != nil || first.Key != l.Key || first.Tree != treeA || first.Files != 3 || first.Bytes != 9 || first.CreatedAt.IsZero() || !first.LastUsedAt.Equal(first.CreatedAt) {
+		t.Fatalf("put = %+v, %v", first, err)
+	}
+	again, err := s.PutLayer(ctx, "ws1", 1, repoText, meta.Layer{Key: l.Key, Tree: treeB, Files: 1, Bytes: 1})
+	if err != nil || again != first {
+		t.Errorf("a second put of the key = %+v, %v, want the first row %+v", again, err, first)
+	}
+	if got, err := s.Layer(ctx, repoText, l.Key); err != nil || got != first {
+		t.Errorf("read = %+v, %v, want %+v", got, err, first)
+	}
+	_, err = s.Layer(ctx, "gh:acme/other", l.Key)
+	is(t, err, meta.ErrNotFound)
+
+	other := meta.Layer{Key: layerKey(1), Tree: treeB}
+	_, err = s.PutLayer(ctx, "ws1", 2, repoText, other)
+	is(t, err, meta.ErrClaimLost)
+	_, err = s.PutLayer(ctx, "ws1", 1, "gh:acme/other", other)
+	is(t, err, meta.ErrClaimLost)
+	_, err = s.PutLayer(ctx, "ghost", 1, repoText, other)
+	is(t, err, meta.ErrClaimLost)
+	_, err = s.Layer(ctx, repoText, other.Key)
+	is(t, err, meta.ErrNotFound)
+
+	claim(t, s, "ws1", 2)
+	_, err = s.PutLayer(ctx, "ws1", 1, repoText, other)
+	is(t, err, meta.ErrClaimLost)
+	if _, err := s.PutLayer(ctx, "ws1", 2, repoText, other); err != nil {
+		t.Errorf("put at the new epoch: %v", err)
+	}
+	ok(t, s.Delete(ctx, "ws1"))
+	_, err = s.PutLayer(ctx, "ws1", 2, repoText, meta.Layer{Key: layerKey(2), Tree: treeA})
+	is(t, err, meta.ErrClaimLost)
+}
+
+func oneLayerWins(t *testing.T, s meta.Store) {
+	for i := range racers {
+		claim(t, s, fmt.Sprintf("w%d", i), 1)
+	}
+	trees := race(func(i int) error {
+		l, err := s.PutLayer(ctx, fmt.Sprintf("w%d", i), 1, repoText, meta.Layer{Key: layerKey(0), Tree: fmt.Sprintf("%040x", i)})
+		if err == nil {
+			err = fmt.Errorf("tree %s", l.Tree)
+		}
+		return err
+	})
+	seen := map[string]bool{}
+	for _, e := range trees {
+		seen[e.Error()] = true
+	}
+	if len(seen) != 1 {
+		t.Errorf("racers saw the trees %v, want one", seen)
+	}
+	got, err := s.Layer(ctx, repoText, layerKey(0))
+	ok(t, err)
+	if !seen["tree "+got.Tree] {
+		t.Errorf("stored tree %s is not the one every racer returned: %v", got.Tree, seen)
+	}
+}

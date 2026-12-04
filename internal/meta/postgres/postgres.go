@@ -566,3 +566,38 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 	}
 	return meta.Ref{}, sqlcore.RefConflict(ctx, s.probe(), repo, name)
 }
+
+func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo string, l meta.Layer) (meta.Layer, error) {
+	var wrote bool
+	err := s.fenced(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO layers (repo, key, tree, files, bytes)
+			SELECT $3, $4, $5, $6, $7 FROM workspaces WHERE id = $1 AND epoch = $2 AND repo = $3 AND deleted_at IS NULL FOR SHARE
+			ON CONFLICT (repo, key) DO NOTHING`, ws, int64(epoch), repo, l.Key, l.Tree, l.Files, l.Bytes)
+		wrote = err == nil && tag.RowsAffected() == 1
+		return err
+	}, repo)
+	if err != nil {
+		return meta.Layer{}, opErr("put layer", err)
+	}
+	if !wrote {
+		if err := sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo); err != nil {
+			return meta.Layer{}, err
+		}
+	}
+	return s.Layer(ctx, repo, l.Key)
+}
+
+func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error) {
+	l := meta.Layer{Key: key}
+	err := s.Pool.QueryRow(ctx, `SELECT tree, files, bytes, created_at, last_used_at FROM layers WHERE repo = $1 AND key = $2`, repo, key).
+		Scan(&l.Tree, &l.Files, &l.Bytes, &l.CreatedAt, &l.LastUsedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return meta.Layer{}, meta.ErrNotFound
+	}
+	if err != nil {
+		return meta.Layer{}, fmt.Errorf("postgres: read layer: %w", err)
+	}
+	l.CreatedAt, l.LastUsedAt = l.CreatedAt.UTC(), l.LastUsedAt.UTC()
+	return l, nil
+}
