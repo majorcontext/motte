@@ -294,7 +294,7 @@ func (s *Store) pathDirs() []string {
 	}
 }
 
-// Health returns the error of the last background checkpoint, or nil after one succeeded.
+// Health returns the error of the last checkpoint, or nil when the last one succeeded.
 func (s *Store) Health() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

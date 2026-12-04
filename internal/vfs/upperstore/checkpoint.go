@@ -43,6 +43,27 @@ const compactChunk = 1 << 20
 func (s *Store) Checkpoint() error {
 	s.ckpt <- struct{}{}
 	defer func() { <-s.ckpt }()
+	err := s.checkpoint()
+	s.record(err)
+	return err
+}
+
+// record keeps the outcome of a checkpoint for Health and the backoff. It runs before the checkpoint lock is
+// released, so an older outcome never lands after a newer one.
+func (s *Store) record(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case err == nil:
+		s.bgErr, s.bgFails, s.retryAt = nil, 0, time.Time{}
+	case !errors.Is(err, ErrClosed):
+		s.bgErr = err
+		s.retryAt = s.clk.Now().Add(retryDelay(s.bgFails))
+		s.bgFails++
+	}
+}
+
+func (s *Store) checkpoint() error {
 	cp, err := s.captureCheckpoint()
 	if err != nil || cp == nil {
 		return err
@@ -55,9 +76,6 @@ func (s *Store) Checkpoint() error {
 			return err
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.bgErr, s.bgFails, s.retryAt = nil, 0, time.Time{}
 	return nil
 }
 
