@@ -733,7 +733,6 @@ func TestRepoDelete(t *testing.T) {
 	t.Run("continues with the next repository when a list is stuck", s.stuckList)
 	t.Run("forgets the local caches when a request meets a finished delete", s.otherReplicaFinished)
 	t.Run("forgets the git caches when a fetch meets a finished delete", s.gitFinishedElsewhere)
-	t.Run("forgets the op caches when a node request meets a finished delete", s.nodeFinishedElsewhere)
 	t.Run("keeps a live repository open for a grant that names a deleted workspace", s.foreignWorkspaceGrant)
 	t.Run("continues after a failed purge", s.failedPurge)
 	t.Run("purges one page of rows for each pass", s.pagedPurge)

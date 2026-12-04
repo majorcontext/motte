@@ -200,7 +200,7 @@ func (s *Server) gitCall(r *http.Request, c call) (string, error) {
 	if repo.Prefix == repos.Prefix {
 		if _, err := s.index.Repo(r.Context(), repo.Path); err != nil {
 			if errors.Is(err, meta.ErrRepoDeleted) {
-				s.evictDeleted(r.Context(), repo)
+				s.evictDeleted(repo)
 			}
 			return "", err
 		}

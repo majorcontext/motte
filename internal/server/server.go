@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -74,8 +73,8 @@ type Server struct {
 	wake       chan struct{}
 	clock      clock.Clock
 	cold       atomic.Bool
-	gone       sync.Map
-	evicted    sync.Map
+	gone       boundedSet
+	evicted    boundedSet
 	pending    atomic.Int64
 	finished   atomic.Int64
 

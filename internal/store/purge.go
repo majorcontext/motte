@@ -186,6 +186,3 @@ func (c *rangeCache) dropPrefix(prefix string) {
 func (s *Service) WithRepoLock(ctx context.Context, repo Repo, f func() error) error {
 	return s.locked(ctx, repo, f)
 }
-
-// OpCacheUsed is the charge that the op log cache holds.
-func (s *Service) OpCacheUsed() int64 { return s.opcache.used.Load() }

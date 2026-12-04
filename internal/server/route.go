@@ -143,7 +143,7 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope,
 		if checkRepo && c.repo.Prefix == repos.Prefix {
 			if _, err := s.index.Repo(r.Context(), c.repo.Path); err != nil {
 				if errors.Is(err, meta.ErrRepoDeleted) {
-					s.evictDeleted(r.Context(), c.repo)
+					s.evictDeleted(c.repo)
 				}
 				return call{}, err
 			}

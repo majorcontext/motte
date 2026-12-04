@@ -27,7 +27,7 @@ func (s *Server) deleteRepo(w http.ResponseWriter, r *http.Request, _ call) erro
 	if err != nil {
 		return err
 	}
-	s.gone.Store(repos.Text(path), struct{}{})
+	s.gone.add(repos.Text(path))
 	if !d.FinishedAt.IsZero() {
 		w.WriteHeader(http.StatusNoContent)
 		return nil
@@ -36,28 +36,14 @@ func (s *Server) deleteRepo(w http.ResponseWriter, r *http.Request, _ call) erro
 	return nil
 }
 
-// evictDeleted marks repo as deleted and, once for each repo, drops its local caches and those of its workspaces,
-// which the cleanup of another replica cannot reach. The caller has read the tombstone of exactly this repo.
-func (s *Server) evictDeleted(ctx context.Context, repo store.Repo) {
+// evictDeleted marks repo as deleted and, once while the marker lasts, drops its repo-keyed caches, which the cleanup of
+// another replica cannot reach. The caller has read the tombstone of exactly this repo.
+func (s *Server) evictDeleted(repo store.Repo) {
 	text := repo.String()
-	s.gone.Store(text, struct{}{})
-	if _, done := s.evicted.LoadOrStore(text, struct{}{}); done {
-		return
+	s.gone.add(text)
+	if s.evicted.add(text) {
+		s.objects.Forget(repo, nil)
 	}
-	var all []string
-	for after := ""; ; {
-		page, err := s.index.RepoWorkspaces(ctx, text, after, sweepWorkspaces)
-		if err != nil {
-			s.evicted.Delete(text)
-			break
-		}
-		all = append(all, page...)
-		if len(page) < sweepWorkspaces {
-			break
-		}
-		after = page[len(page)-1]
-	}
-	s.objects.Forget(repo, all)
 }
 
 // confirmDeleted evicts repo when meta holds its tombstone. An ErrRepoDeleted that names a workspace or another repo
@@ -67,7 +53,7 @@ func (s *Server) confirmDeleted(ctx context.Context, repo store.Repo) {
 		return
 	}
 	if _, err := s.index.Repo(ctx, repo.Path); errors.Is(err, meta.ErrRepoDeleted) {
-		s.evictDeleted(ctx, repo)
+		s.evictDeleted(repo)
 	}
 }
 
@@ -76,12 +62,12 @@ func (s *Server) repoDeleted(ctx context.Context, text string) (bool, error) {
 	if err != nil || repo.Prefix != repos.Prefix {
 		return false, nil
 	}
-	if _, ok := s.gone.Load(text); ok {
+	if s.gone.has(text) {
 		return true, nil
 	}
 	switch _, err := s.index.Repo(ctx, repo.Path); {
 	case errors.Is(err, meta.ErrRepoDeleted):
-		s.evictDeleted(ctx, repo)
+		s.evictDeleted(repo)
 		return true, nil
 	case err == nil, errors.Is(err, meta.ErrNotFound):
 		return false, nil

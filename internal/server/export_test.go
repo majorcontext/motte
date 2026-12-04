@@ -21,6 +21,3 @@ func SetSweepRows(s *Server, n int) { s.sweepPage.Store(int64(n)) }
 
 // CacheStats returns the cache counters of the object service of s.
 func CacheStats(s *Server) store.CacheStats { return s.objects.CacheStats() }
-
-// OpCacheUsed returns the charge of the op log cache of s.
-func OpCacheUsed(s *Server) int64 { return s.objects.(interface{ OpCacheUsed() int64 }).OpCacheUsed() }
