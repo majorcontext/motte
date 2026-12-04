@@ -17,6 +17,7 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/ctl"
 	"github.com/majorcontext/motte/internal/vfs/lower"
 	"github.com/majorcontext/motte/internal/vfs/store"
+	"github.com/majorcontext/motte/internal/vfs/tel"
 	"github.com/majorcontext/motte/internal/vfs/transport"
 )
 
@@ -36,18 +37,22 @@ func New() *Transport { return &Transport{} }
 // holds no lock. A failure undoes the steps in reverse order and keeps the volume directory when upper held edits
 // or a mount of the volume is left; that failure is ErrUnavailable.
 func (t *Transport) Attach(ctx context.Context, w transport.Workspace) (_ transport.Attachment, err error) {
+	early := func(err error) (transport.Attachment, error) {
+		closeHost(w)
+		return nil, err
+	}
 	o, err := pathsOf(w.StateDir)
 	if err != nil {
-		return nil, err
+		return early(err)
 	}
 	m := t.mountOps()
 	ents, err := m.mounts()
 	if err != nil {
-		return nil, fmt.Errorf("read mountinfo: %w", err)
+		return early(fmt.Errorf("read mountinfo: %w", err))
 	}
 	edits, err := dirHasEntries(o.upper)
 	if err != nil {
-		return nil, err
+		return early(err)
 	}
 	defer func() {
 		if err != nil {
@@ -55,35 +60,49 @@ func (t *Transport) Attach(ctx context.Context, w transport.Workspace) (_ transp
 		}
 	}()
 	if err = os.MkdirAll(o.vol, 0o700); err != nil {
-		return nil, err
+		return early(err)
 	}
 	if err = m.probe(o.upper); err != nil {
-		return nil, transport.Wrap(transport.ErrPrecondition, "the node plugin needs CAP_SYS_ADMIN and trusted.* attributes on %s: %v", o.vol, err)
+		return early(transport.Wrap(transport.ErrPrecondition, "the node plugin needs CAP_SYS_ADMIN and trusted.* attributes on %s: %v", o.vol, err))
 	}
 	if err = releaseStale(m, ents, o, w.Target); err != nil {
-		return nil, err
+		return early(err)
+	}
+	if w.Host != nil {
+		if err = w.Host.Prepare(); err != nil {
+			return early(err)
+		}
 	}
 	if err = prepareVolume(ctx, w, o); err != nil {
-		return nil, err
+		return early(err)
 	}
 	return t.mountVolume(ctx, w, o)
 }
 
-// mountVolume opens the commit, mounts the FUSE lower and then the overlay at the target. A failure undoes the
-// steps in reverse order and keeps the volume directory.
+func closeHost(w transport.Workspace) {
+	if w.Host != nil {
+		w.Host.Close()
+	}
+}
+
+// mountVolume opens the commit, binds the control socket, mounts the FUSE lower and then the overlay at the target. A
+// failure undoes the steps in reverse order and keeps the volume directory.
 func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o overlayPaths) (*attachment, error) {
 	m := t.mountOps()
 	cfg := lower.Config{Store: w.Cache.Store, CacheDir: w.Cache.Dir, Cache: w.Cache, UID: w.UID, GID: w.GID, Clock: w.Clock, Telemetry: w.Telemetry}
 	base := cfg
 	base.UpperDir, base.Base = o.upper, w.Base
 	ll, err := m.openLower(ctx, base)
+	if err != nil {
+		closeHost(w)
+	}
 	if errors.Is(err, store.ErrGrantRefused) {
 		return nil, transport.Wrap(transport.ErrDenied, "open %s: %v", w.Base, err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", w.Base, err)
 	}
-	y := &layer{lower: ll}
+	y := &layer{lower: ll, host: w.Host}
 	undo := func(err error) (*attachment, error) {
 		if rerr := y.release(m, o.lower); rerr != nil {
 			w.Telemetry.LogError(ctx, "undo of a failed publish", rerr)
@@ -96,15 +115,26 @@ func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o ov
 	if err := os.MkdirAll(w.Target, 0o755); err != nil {
 		return undo(err)
 	}
+	if w.Host != nil {
+		if err := w.Host.Listen(); err != nil {
+			return undo(fmt.Errorf("control socket: %w", err))
+		}
+	}
 	if err := ll.mount(ctx, o.lower); err != nil {
 		return undo(fmt.Errorf("mount: %w", err))
 	}
 	y.mounted = true
+	if w.Host != nil {
+		w.Host.Serve(ll.workspace())
+	}
 	edits, err := dirHasEntries(o.upper)
 	if err != nil {
 		return undo(err)
 	}
-	env := layerEnv{cfg: cfg, base: ll, env: w.LayerEnv, o: o, edits: edits, tel: w.Telemetry, packs: w.Packs}
+	env := layerEnv{cfg: cfg, base: ll, env: w.LayerEnv, o: o, edits: edits, tel: w.Telemetry}
+	if w.Host != nil {
+		env.packs = w.Host.SetLayers
+	}
 	y.extra, err = mountLayers(ctx, m, env)
 	if err != nil {
 		return undo(err)
@@ -168,6 +198,14 @@ type attachment struct {
 }
 
 func (a *attachment) Path() string { return a.target }
+
+// CallStats forwards the recorder of the lower layer, which the control server reads when it asks the workspace.
+func (a *attachment) CallStats() *tel.CallStats {
+	if cs, ok := a.Workspace.(interface{ CallStats() *tel.CallStats }); ok {
+		return cs.CallStats()
+	}
+	return nil
+}
 
 // Barrier runs syncfs on the overlay mount.
 func (a *attachment) Barrier(context.Context) error {

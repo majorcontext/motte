@@ -67,6 +67,7 @@ func (t *Transport) mountOps() mounter {
 // layer is the lower layer of an overlay volume.
 type layer struct {
 	lower   lowerLayer
+	host    transport.Host
 	mounted bool
 	extra   []*layerMount
 	// stopPacks ends the packs that read the merged view.
@@ -80,8 +81,9 @@ func (y *layer) endPacks() {
 	}
 }
 
-// release unmounts the FUSE lower and closes the VFS. It never touches the overlay. A lower that does not unmount is
-// detached, which is safe only because the caller has unmounted the overlay.
+// release unmounts the layers and the FUSE lower, stops the control socket and closes the VFS and then the node
+// cache. It never touches the overlay. A lower that does not unmount is detached, which is safe only because the
+// caller has unmounted the overlay. A layer or the lower that stays keeps its state, so a retry finishes the job.
 func (y *layer) release(m mounter, dir string) error {
 	y.endPacks()
 	var first error
@@ -90,7 +92,6 @@ func (y *layer) release(m mounter, dir string) error {
 			first = err
 		}
 	}
-	y.extra = nil
 	if first != nil {
 		return first
 	}
@@ -102,7 +103,13 @@ func (y *layer) release(m mounter, dir string) error {
 		}
 		y.mounted = false
 	}
+	if y.host != nil {
+		y.host.Stop()
+	}
 	y.lower.close()
+	if y.host != nil {
+		y.host.Close()
+	}
 	return nil
 }
 

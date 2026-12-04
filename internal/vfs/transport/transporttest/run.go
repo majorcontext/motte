@@ -103,12 +103,17 @@ var scenarios = []scenario{
 
 // Run attaches a fresh workspace for each scenario of the contract and applies its steps through Path, or through
 // merged.FS when Path is empty. After every step the dirty set equals the expected one, and a step that changes the
-// view changes the token. A refused step leaves the dirty set as it was.
+// view changes the token. A refused step leaves the dirty set as it was, and the token too unless the transport reports an unsettled one. A Detach
+// that fails leaves the attachment served, and the transport must implement Faulter to prove it.
 func Run(t *testing.T, newTransport func(t *testing.T) transport.Transport) {
 	t.Helper()
 	if len(scenarios) == 0 {
 		t.Fatal("the suite has no scenario")
 	}
+	t.Run("failed detach", func(t *testing.T) {
+		t.Parallel()
+		runFailedDetach(t, newTransport)
+	})
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
@@ -139,10 +144,51 @@ func Run(t *testing.T, newTransport func(t *testing.T) transport.Transport) {
 					t.Fatalf("step %d: dirty %q, want %q", i, got, s.dirty)
 				case !s.refused && after == before:
 					t.Fatalf("step %d: the token %q did not change", i, after)
+				case s.refused && after != before && !strings.Contains(before+after, ":unsettled."):
+					t.Fatalf("step %d: a refused call moved the token from %q to %q", i, before, after)
 				}
 			}
 		})
 	}
+}
+
+// Faulter is implemented by the transport that a test passes to Run when it can make the next Detach of an
+// attachment fail. The returned heal undoes the fault; it is nil when the fault cannot be undone.
+type Faulter interface {
+	FailDetach(t *testing.T, a transport.Attachment) (heal func())
+}
+
+func runFailedDetach(t *testing.T, newTransport func(t *testing.T) transport.Transport) {
+	tr := newTransport(t)
+	f, ok := tr.(Faulter)
+	if !ok {
+		t.Fatal("the transport has no fault seam for Detach")
+	}
+	ctx := t.Context()
+	att, err := tr.Attach(ctx, NewWorkspace(t, baseLeaves))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := env{v: viewOf(t, att), att: att}
+	must(t, e.v.create("n", "kept"))
+	heal := f.FailDetach(t, att)
+	if err := att.Detach(ctx); err == nil {
+		t.Fatal("a Detach that hit the fault answered nil")
+	}
+	e.read(t, "n", "kept")
+	e.read(t, "a", "A")
+	if got := render(t, att); got != "n:file" {
+		t.Fatalf("after the failed Detach the dirty set is %q, want n:file", got)
+	}
+	if heal == nil {
+		if err := att.Detach(ctx); err == nil {
+			t.Fatal("a repeated Detach answered nil while the fault stands")
+		}
+		return
+	}
+	heal()
+	must(t, att.Detach(ctx))
+	must(t, att.Detach(ctx))
 }
 
 func token(t *testing.T, a transport.Attachment) string {

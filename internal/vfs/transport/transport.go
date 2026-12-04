@@ -33,7 +33,7 @@ type Attachment interface {
 
 // Workspace is what the host gives a transport to attach one workspace.
 type Workspace struct {
-	// Cache is the node cache. It holds the store that answers for the base commit. The host owns it.
+	// Cache is the node cache. It holds the store that answers for the base commit. Host.Close releases it.
 	Cache *store.Cache
 	Base  gitpack.SHA
 	// StateDir is the directory that the transport owns for this workspace. It is durable across attachments.
@@ -45,8 +45,27 @@ type Workspace struct {
 	Clock     clock.Clock
 	// LayerEnv names the layers that a kernel transport mounts below the view. Nil means none.
 	LayerEnv *volattr.LayerEnv
-	// Packs receives the service that packs the declared layers of the view. Nil means the host serves none.
-	Packs func(ctl.LayerPacker)
+	// Host is the part of the workspace host that the transport drives at fixed points of Attach and Detach. Nil means
+	// that the host serves no control socket.
+	Host Host
+}
+
+// Host is what the workspace host does for one workspace while a transport attaches or detaches it. The transport
+// calls the methods in this order, so the order of the steps of a publish is the transport's.
+type Host interface {
+	// Prepare runs after stale state is released and before the transport prepares the files of StateDir. The host
+	// records its own files in StateDir.
+	Prepare() error
+	// Listen binds the control socket. It runs before the view is mounted.
+	Listen() error
+	// Serve answers the control protocol for w on the bound socket. It runs after the base is mounted.
+	Serve(w ctl.Workspace)
+	// SetLayers receives the service that packs the declared layers of the view.
+	SetLayers(ctl.LayerPacker)
+	// Stop ends the control socket and returns after every connection is closed. It is safe when nothing is bound.
+	Stop()
+	// Close releases the node cache. It runs once, when the transport no longer uses the cache.
+	Close()
 }
 
 // Reclaimer is the part of a transport whose state outlives the process that attached it.

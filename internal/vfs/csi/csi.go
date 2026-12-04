@@ -382,7 +382,6 @@ func (p *NodePlugin) unpublish(ctx context.Context, req *csi.NodeUnpublishVolume
 		if err := vol.lay.att.Detach(ctx); err != nil {
 			return nil, grpcError(err)
 		}
-		vol.lay.close()
 		return p.removeWorkspace(ctx, ws, rec)
 	case vol == nil && rec != nil:
 		held, err := rec.Release(ctx, ws)

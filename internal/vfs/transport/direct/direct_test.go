@@ -1,6 +1,8 @@
 package direct_test
 
 import (
+	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/majorcontext/motte/internal/vfs/merged"
@@ -10,9 +12,34 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/upperstore"
 )
 
+type faultDisk struct {
+	upperstore.OSDisk
+	armed atomic.Bool
+}
+
+func (d *faultDisk) Point(name string) error {
+	if d.armed.Load() && name == upperstore.PointBeforeSegmentFsync {
+		return errors.New("injected fsync failure")
+	}
+	return nil
+}
+
+type faulty struct {
+	direct.Transport
+	disk *faultDisk
+}
+
+func (f faulty) FailDetach(*testing.T, transport.Attachment) func() {
+	f.disk.armed.Store(true)
+	return nil
+}
+
 func TestTransportConformance(t *testing.T) {
 	t.Parallel()
-	transporttest.Run(t, func(*testing.T) transport.Transport { return direct.Transport{} })
+	transporttest.Run(t, func(*testing.T) transport.Transport {
+		d := &faultDisk{}
+		return faulty{direct.Transport{Merged: merged.Options{Disk: d}}, d}
+	})
 }
 
 // A Barrier that returns without flushing the upper store loses an acknowledged write at a power loss.

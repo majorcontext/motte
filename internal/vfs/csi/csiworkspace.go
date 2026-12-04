@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -22,23 +23,72 @@ import (
 	volattr "github.com/majorcontext/motte/volume"
 )
 
-// attached is a workspace of a pod: the attachment, the control socket that answers for it and the node cache.
+// attached is a workspace of a pod: the attachment and the host that serves its control socket.
 type attached struct {
 	att   transport.Attachment
-	l     net.Listener
-	stop  func()
-	cache *store.Cache
+	host  *host
 	epoch *ctl.Epoch
 }
 
-// close ends the control socket and releases the node cache. It runs after the attachment detached.
-func (a *attached) close() {
-	if a.stop != nil {
-		a.stop()
-	} else {
-		_ = a.l.Close()
+// host is the transport.Host of one workspace: it records the control directory, binds and serves the control
+// socket, and owns the node cache.
+type host struct {
+	p      *NodePlugin
+	srv    *ctl.Server
+	cache  *store.Cache
+	volDir string
+	ctlDir string
+	tel    telemetry.Telemetry
+
+	mu     sync.Mutex
+	l      net.Listener
+	stop   func()
+	closed bool
+}
+
+func (h *host) Prepare() error { return h.p.recordCtlDir(h.volDir, h.ctlDir) }
+
+func (h *host) Listen() error {
+	l, err := ctl.Listen(filepath.Join(h.ctlDir, volattr.CtlSocket), int(h.p.UID), int(h.p.GID))
+	if err != nil {
+		return err
 	}
-	_ = a.cache.Close()
+	h.mu.Lock()
+	h.l = l
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *host) Serve(w ctl.Workspace) {
+	h.srv.Workspace = w
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.stop = serveCtl(h.srv, h.l, h.tel)
+}
+
+func (h *host) SetLayers(lp ctl.LayerPacker) { h.srv.SetLayers(lp) }
+
+func (h *host) Stop() {
+	h.mu.Lock()
+	l, stop := h.l, h.stop
+	h.l, h.stop = nil, nil
+	h.mu.Unlock()
+	switch {
+	case stop != nil:
+		stop()
+	case l != nil:
+		_ = l.Close()
+	}
+}
+
+func (h *host) Close() {
+	h.mu.Lock()
+	done := h.closed
+	h.closed = true
+	h.mu.Unlock()
+	if !done {
+		_ = h.cache.Close()
+	}
 }
 
 func (p *NodePlugin) workspaceOf(id, target string, tel telemetry.Telemetry) transport.Workspace {
@@ -92,9 +142,6 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 		return nil, err
 	}
 	ws := p.workspaceOf(req.VolumeId, req.TargetPath, tel)
-	if err := p.recordCtlDir(ws.StateDir, ctlDir); err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
 	epoch := ctl.NewEpoch(pub.Epoch)
 	st := &store.HTTPStore{BaseURL: p.APIURL, Client: p.HTTP, Tel: tel, Grant: func(context.Context) (string, error) {
 		now := pub
@@ -107,22 +154,13 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 		return nil, status.Errorf(codes.Internal, "node cache: %v", err)
 	}
 	srv := &ctl.Server{Store: st, Cache: cache, Epoch: epoch, UnsyncedFile: filepath.Join(ws.StateDir, ctl.UnsyncedFile)}
-	ws.Cache, ws.Base, ws.LayerEnv, ws.Packs = cache, base, pub.LayerEnv, srv.SetLayers
+	h := &host{p: p, srv: srv, cache: cache, volDir: ws.StateDir, ctlDir: ctlDir, tel: tel}
+	ws.Cache, ws.Base, ws.LayerEnv, ws.Host = cache, base, pub.LayerEnv, h
 	att, err := p.Transport.Attach(ctx, ws)
 	if err != nil {
-		_ = cache.Close()
 		return nil, grpcError(err)
 	}
-	l, err := ctl.Listen(filepath.Join(ctlDir, volattr.CtlSocket), int(p.UID), int(p.GID))
-	if err != nil {
-		if derr := att.Detach(ctx); derr != nil {
-			tel.LogError(ctx, "undo of a failed publish", derr)
-		}
-		_ = cache.Close()
-		return nil, status.Errorf(codes.Unavailable, "control socket: %v", err)
-	}
-	srv.Workspace = att
-	return &volume{ready: true, lay: &attached{att: att, l: l, stop: serveCtl(srv, l, tel), cache: cache, epoch: epoch}, tel: tel}, nil
+	return &volume{ready: true, lay: &attached{att: att, host: h, epoch: epoch}, tel: tel}, nil
 }
 
 // serveCtl answers the control protocol on l until the returned stop function runs. Stop returns after every control

@@ -6,6 +6,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 
@@ -23,7 +26,10 @@ type Transport struct {
 	Merged merged.Options
 }
 
-var _ transport.Transport = Transport{}
+var (
+	_ transport.Transport = Transport{}
+	_ transport.Reclaimer = Transport{}
+)
 
 // Attach opens the base tree and the upper store of w.
 func (t Transport) Attach(ctx context.Context, w transport.Workspace) (transport.Attachment, error) {
@@ -32,9 +38,11 @@ func (t Transport) Attach(ctx context.Context, w transport.Workspace) (transport
 	if o.Base == nil {
 		tree, when, err := w.Cache.Store.Commit(ctx, w.Base)
 		if err != nil {
+			closeHost(w)
 			return nil, err
 		}
 		if base, err = lower.New(ctx, lower.Config{Store: w.Cache.Store, Cache: w.Cache, Tree: tree, TreeTime: when, UID: w.UID, GID: w.GID, Clock: w.Clock, Telemetry: w.Telemetry}); err != nil {
+			closeHost(w)
 			return nil, err
 		}
 		o.Base = base
@@ -61,18 +69,65 @@ func (t Transport) Attach(ctx context.Context, w transport.Workspace) (transport
 		if base != nil {
 			base.Close()
 		}
+		closeHost(w)
 		return nil, err
 	}
-	return &Attachment{fs: f, base: base}, nil
+	a := &Attachment{fs: f, base: base, host: w.Host}
+	if w.Host == nil {
+		return a, nil
+	}
+	if err := w.Host.Prepare(); err != nil {
+		return nil, a.abort(ctx, err)
+	}
+	if err := w.Host.Listen(); err != nil {
+		return nil, a.abort(ctx, fmt.Errorf("control socket: %w", err))
+	}
+	w.Host.Serve(a)
+	return a, nil
+}
+
+func closeHost(w transport.Workspace) {
+	if w.Host != nil {
+		w.Host.Close()
+	}
+}
+
+// abort releases a half-attached workspace and returns err.
+func (a *Attachment) abort(ctx context.Context, err error) error {
+	if a.host != nil {
+		a.host.Stop()
+	}
+	if derr := a.fs.Detach(ctx); derr != nil {
+		err = errors.Join(err, derr)
+	}
+	if a.base != nil {
+		a.base.Close()
+	}
+	if a.host != nil {
+		a.host.Close()
+	}
+	return err
+}
+
+// Release reports whether StateDir holds a workspace. Nothing is mounted, so there is nothing to unmount.
+func (Transport) Release(_ context.Context, w transport.Workspace) (bool, error) {
+	_, err := os.Stat(w.StateDir)
+	return err == nil, nil
+}
+
+// Remove deletes the upper store of w.
+func (Transport) Remove(_ context.Context, w transport.Workspace) error {
+	return os.RemoveAll(w.StateDir)
 }
 
 // Attachment is a workspace served in the process.
 type Attachment struct {
 	fs   *merged.FS
 	base *lower.VFS
+	host transport.Host
 
-	once sync.Once
-	err  error
+	mu   sync.Mutex
+	done bool
 }
 
 var _ transport.Attachment = (*Attachment)(nil)
@@ -84,15 +139,30 @@ func (a *Attachment) Path() string { return "" }
 
 func (a *Attachment) Barrier(ctx context.Context) error { return a.fs.Sync(ctx) }
 
-// Detach flushes the upper store, releases it and closes the base that Attach opened.
+// Detach flushes the upper store first. When the flush fails nothing is released, the attachment stays served and
+// the call can repeat. Only after the flush it stops the control socket, releases the store and closes the base and
+// the node cache.
 func (a *Attachment) Detach(ctx context.Context) error {
-	a.once.Do(func() {
-		a.err = a.fs.Detach(ctx)
-		if a.base != nil {
-			a.base.Close()
-		}
-	})
-	return a.err
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.done {
+		return nil
+	}
+	if err := a.fs.Sync(ctx); err != nil {
+		return err
+	}
+	if a.host != nil {
+		a.host.Stop()
+	}
+	err := a.fs.Detach(ctx)
+	if a.base != nil {
+		a.base.Close()
+	}
+	if a.host != nil {
+		a.host.Close()
+	}
+	a.done = true
+	return err
 }
 
 func (a *Attachment) BaseTree() string { return a.fs.BaseTree() }

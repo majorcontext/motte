@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -74,7 +75,7 @@ func TestLayerSitsBelowTheBaseAndMountsOnlyForItsKey(t *testing.T) {
 	f.calls = nil
 	must(t, unpublish(p, f))
 	var order []string
-	for _, c := range f.calls {
+	for _, c := range withoutHost(f.calls) {
 		if strings.Contains(c, "unmount") || strings.Contains(c, "close") {
 			order = append(order, c)
 		}
@@ -233,5 +234,22 @@ func TestTheControlSocketPacksTheDeclaredLayersAndTheyEndAtUnpublish(t *testing.
 	must(t, unpublish(p, f))
 	if _, err := f.packs.PackDeclared(t.Context(), nil); !errors.Is(err, layers.ErrClosed) {
 		t.Errorf("a pack after the unpublish: %v, want ErrClosed", err)
+	}
+}
+
+func TestAFailedLayerUnmountStaysUntilARetrySucceeds(t *testing.T) {
+	t.Parallel()
+	p, f := layerPlugin(t, "lock v1")
+	must(t, publishLayers(p, f))
+	f.fail["layer.unmount"] = errors.New("busy")
+	f.fail["unmount S/vol/v1/layer1 2"] = errors.New("busy")
+	if err := f.att.Detach(t.Context()); err == nil {
+		t.Fatal("a failed layer unmount answered nil")
+	}
+	clear(f.fail)
+	f.calls = nil
+	must(t, f.att.Detach(t.Context()))
+	if got := withoutHost(f.calls); !slices.Equal(got, []string{"unmount T 0", "mounts", "layer.unmount", "layer.close", "lower.unmount", "lower.close"}) {
+		t.Fatalf("the retry forgot the failed layer: %q", got)
 	}
 }

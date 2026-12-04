@@ -26,9 +26,13 @@ type layerMount struct {
 	lower   lowerLayer
 	dir     string
 	mounted bool
+	closed  bool
 }
 
 func (lm *layerMount) release(m mounter) error {
+	if lm.closed {
+		return nil
+	}
 	if lm.mounted {
 		if err := lm.lower.unmount(); err != nil {
 			if derr := m.unmount(lm.dir, syscall.MNT_DETACH); derr != nil {
@@ -38,6 +42,7 @@ func (lm *layerMount) release(m mounter) error {
 		lm.mounted = false
 	}
 	lm.lower.close()
+	lm.closed = true
 	return nil
 }
 

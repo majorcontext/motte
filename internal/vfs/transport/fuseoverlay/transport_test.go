@@ -22,6 +22,7 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/ctl"
 	"github.com/majorcontext/motte/internal/vfs/lower"
 	"github.com/majorcontext/motte/internal/vfs/store"
+	"github.com/majorcontext/motte/internal/vfs/tel"
 	"github.com/majorcontext/motte/internal/vfs/transport"
 	volattr "github.com/majorcontext/motte/volume"
 )
@@ -162,12 +163,21 @@ func newTransport(t *testing.T) (*Transport, *fakeMnt) {
 
 func (f *fakeMnt) volDir() string { return filepath.Join(f.state, "vol", "v1") }
 
+type fakeHost struct{ f *fakeMnt }
+
+func (h *fakeHost) Prepare() error              { return h.f.rec("host.prepare") }
+func (h *fakeHost) Listen() error               { return h.f.rec("host.listen") }
+func (h *fakeHost) Serve(ctl.Workspace)         { _ = h.f.rec("host.serve") }
+func (h *fakeHost) SetLayers(p ctl.LayerPacker) { h.f.packs = p }
+func (h *fakeHost) Stop()                       { _ = h.f.rec("host.stop") }
+func (h *fakeHost) Close()                      { _ = h.f.rec("host.close") }
+
 func (f *fakeMnt) workspace(commit string) transport.Workspace {
 	base, _ := gitpack.ParseSHA(commit)
 	return transport.Workspace{
 		Cache: store.NewCache(&store.HTTPStore{}, filepath.Join(f.state, "cache")), Base: base,
 		StateDir: f.volDir(), Target: f.tgt, UID: uint32(os.Getuid()), GID: uint32(os.Getgid()),
-		LayerEnv: f.layerEnv, Packs: func(p ctl.LayerPacker) { f.packs = p },
+		LayerEnv: f.layerEnv, Host: &fakeHost{f: f},
 	}
 }
 
@@ -194,10 +204,14 @@ func unpublish(p *Transport, f *fakeMnt) error {
 
 func wantCalls(t *testing.T, f *fakeMnt, want ...string) {
 	t.Helper()
-	if !reflect.DeepEqual(f.calls, want) {
-		t.Fatalf("calls:\n got %q\nwant %q", f.calls, want)
+	if got := withoutHost(f.calls); !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls:\n got %q\nwant %q", got, want)
 	}
 	f.calls = nil
+}
+
+func withoutHost(calls []string) []string {
+	return slices.DeleteFunc(slices.Clone(calls), func(c string) bool { return strings.HasPrefix(c, "host.") })
 }
 
 func wantKind(t *testing.T, err error, kind error) {
@@ -281,7 +295,7 @@ func TestOverlayPublishAfterRestartTakesTheStalePath(t *testing.T) {
 	p, f := newTransport(t)
 	f.ents = []mountEntry{{Mountpoint: f.tgt, FSType: "overlay", Opts: map[string]string{"upperdir": filepath.Join(f.volDir(), "upper")}}}
 	must(t, publish(p, f, testCommit))
-	if got := f.calls[:5]; !reflect.DeepEqual(got, []string{"mounts", "probe", "unmount T 0", "mounts", "openLower"}) {
+	if got := withoutHost(f.calls)[:5]; !reflect.DeepEqual(got, []string{"mounts", "probe", "unmount T 0", "mounts", "openLower"}) {
 		t.Fatalf("calls = %q", f.calls)
 	}
 }
@@ -533,4 +547,77 @@ func TestHostMountsFailsClosed(t *testing.T) {
 	if _, err = hostMounts(proc); err == nil {
 		t.Fatal("an unreadable mountinfo must fail the scan")
 	}
+}
+
+func TestHostStepsKeepTheOrderOfAPublishAndAnUnpublish(t *testing.T) {
+	t.Parallel()
+	p, f := newTransport(t)
+	must(t, publish(p, f, testCommit))
+	want := []string{"mounts", "probe", "host.prepare", "openLower", "host.listen", "lower.mount", "host.serve"}
+	if got := f.calls[:len(want)]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("publish:\n got %q\nwant %q", got, want)
+	}
+	f.calls = nil
+	must(t, unpublish(p, f))
+	wantAfter := []string{"unmount T 0", "mounts", "lower.unmount", "host.stop", "lower.close", "host.close"}
+	if !reflect.DeepEqual(f.calls, wantAfter) {
+		t.Fatalf("unpublish:\n got %q\nwant %q", f.calls, wantAfter)
+	}
+}
+
+func TestAFailedSocketBindUndoesTheLowerAndRemovesAVolumeWithoutEdits(t *testing.T) {
+	t.Parallel()
+	p, f := newTransport(t)
+	f.fail["host.listen"] = errors.New("bind")
+	wantKind(t, publish(p, f, testCommit), nil)
+	if slices.Contains(f.calls, "lower.mount") {
+		t.Fatalf("the lower mounted after the bind failed: %q", f.calls)
+	}
+	for _, c := range []string{"lower.close", "host.stop", "host.close"} {
+		if !slices.Contains(f.calls, c) {
+			t.Fatalf("%q missing from the undo: %q", c, f.calls)
+		}
+	}
+	if exists(f.volDir()) {
+		t.Fatal("the rollback kept a volume without edits")
+	}
+}
+
+func TestARefusedRepublishWritesNoHostFile(t *testing.T) {
+	t.Parallel()
+	p, f := newTransport(t)
+	f.ents = []mountEntry{{Mountpoint: f.tgt, FSType: "overlay", Opts: map[string]string{"upperdir": filepath.Join(f.volDir(), "upper")}}}
+	f.fail["unmount T 0"] = syscall.EBUSY
+	wantKind(t, publish(p, f, testCommit), transport.ErrUnavailable)
+	if slices.Contains(f.calls, "host.prepare") {
+		t.Fatalf("the host recorded its files before the stale references were released: %q", f.calls)
+	}
+	if !slices.Contains(f.calls, "host.close") {
+		t.Fatalf("a refused attach left the host open: %q", f.calls)
+	}
+}
+
+type statWS struct {
+	ctl.Workspace
+	calls *tel.CallStats
+}
+
+func (w statWS) CallStats() *tel.CallStats { return w.calls }
+
+func TestTheAttachmentForwardsTheCallStatsOfTheLower(t *testing.T) {
+	t.Parallel()
+	a := &attachment{Workspace: statWS{calls: &tel.CallStats{}}}
+	if a.CallStats() == nil {
+		t.Fatal("the control server finds no call stats on the attachment")
+	}
+	if (&attachment{}).CallStats() != nil {
+		t.Fatal("an attachment over a workspace without call stats answers some")
+	}
+}
+
+func TestARefusedGrantIsDenied(t *testing.T) {
+	t.Parallel()
+	p, f := newTransport(t)
+	f.fail["openLower"] = store.ErrGrantRefused
+	wantKind(t, publish(p, f, testCommit), transport.ErrDenied)
 }

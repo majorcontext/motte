@@ -3,6 +3,7 @@
 package csi
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -27,15 +28,32 @@ import (
 
 const testCommit = "0123456789abcdef0123456789abcdef01234567"
 
+type fakeToken struct{}
+
+func (fakeToken) String(boot string) string { return boot + ":1" }
+
 type fakeAtt struct {
 	ctl.Workspace
 	path   string
 	detach error
+	host   transport.Host
 }
 
+func (a *fakeAtt) BaseTree() string              { return "treehex" }
+func (a *fakeAtt) Token() (ctl.Token, error)     { return fakeToken{}, nil }
 func (a *fakeAtt) Path() string                  { return a.path }
 func (a *fakeAtt) Barrier(context.Context) error { return nil }
-func (a *fakeAtt) Detach(context.Context) error  { return a.detach }
+func (a *fakeAtt) Detach(context.Context) error {
+	if a.detach != nil {
+		return a.detach
+	}
+	if a.host != nil {
+		a.host.Stop()
+		a.host.Close()
+		a.host = nil
+	}
+	return nil
+}
 
 type fakeTransport struct {
 	mu      sync.Mutex
@@ -53,7 +71,18 @@ func (f *fakeTransport) Attach(_ context.Context, w transport.Workspace) (transp
 	if f.fail != nil {
 		return nil, f.fail
 	}
-	return &fakeAtt{path: w.Target, detach: f.detach}, nil
+	a := &fakeAtt{path: w.Target, detach: f.detach, host: w.Host}
+	if w.Host != nil {
+		if err := w.Host.Prepare(); err != nil {
+			return nil, err
+		}
+		if err := w.Host.Listen(); err != nil {
+			w.Host.Close()
+			return nil, err
+		}
+		w.Host.Serve(a)
+	}
+	return a, nil
 }
 
 func (f *fakeTransport) Release(context.Context, transport.Workspace) (bool, error) {
@@ -120,6 +149,11 @@ func TestPublishAttachesOnceAndUnpublishDetachesAndRemoves(t *testing.T) {
 	sock := filepath.Join(p.ctlPath("abc-123", "b"), volattr.CtlSocket)
 	c, err := net.Dial("unix", sock)
 	must(t, err)
+	_, err = c.Write([]byte("{\"op\":\"token\"}\n"))
+	must(t, err)
+	if line, err := bufio.NewReader(c).ReadString('\n'); err != nil || !strings.Contains(line, "treehex") {
+		t.Fatalf("the control socket answers %q, %v: it does not serve the attachment", line, err)
+	}
 	_ = c.Close()
 	must(t, unpublishVol(p, "v1", tgt))
 	if exists(p.ctlPath("abc-123", "b")) || exists(p.volDir("v1")) || len(f.removed) != 1 {
@@ -144,7 +178,12 @@ func TestAttachFailureMapsItsKindAndKeepsTheControlDirectory(t *testing.T) {
 	} {
 		p, f, tgt := newPlugin(t)
 		f.fail = c.err
+		must(t, os.MkdirAll(p.volDir("v1"), 0o700))
+		must(t, os.WriteFile(filepath.Join(p.volDir("v1"), ctlDirFile), []byte("recovery"), 0o600))
 		wantCode(t, publishVol(p, "v1", "b", tgt, "ws"), c.code)
+		if b, _ := os.ReadFile(filepath.Join(p.volDir("v1"), ctlDirFile)); string(b) != "recovery" {
+			t.Fatalf("%v: a refused publish rewrote the recovery file: %q", c.code, b)
+		}
 		if !exists(p.ctlPath("abc-123", "b")) || p.Mounts() != 0 {
 			t.Fatalf("%v: the control directory went or the volume counts as mounted", c.code)
 		}
