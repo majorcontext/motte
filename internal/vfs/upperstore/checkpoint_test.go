@@ -357,3 +357,74 @@ func TestCheckpointLeavesARecoverableState(t *testing.T) {
 		}
 	}}.run(t)
 }
+
+func TestAReaderThatOutlivesACheckpointFinishesDuringTheNextCleanup(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	s := openStore(t, d, "b1", 0, nil)
+	play(t, s, step{op: "create", name: "a"}, step{op: "create", name: "b"}, w("a", 0, "A1"), w("b", 0, "B1"))
+	ok(t, s.Checkpoint())
+	play(t, s, w("a", 0, "A2"), w("b", 0, "B2"))
+	b, err := s.Lookup(root, "b")
+	ok(t, err)
+	held, hold, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	var armed atomic.Bool
+	d.Hook(func(name string) {
+		switch {
+		case name == upperstore.PointReadReferenced:
+			close(held)
+			<-hold
+		case name == upperstore.PointBeforeVersionDelete && armed.CompareAndSwap(true, false):
+			close(hold)
+			ok(t, <-done)
+		}
+	})
+	go func() { _, err := s.Read(b.Unode, 0, 2); done <- err }()
+	<-held
+	ok(t, s.Checkpoint())
+	play(t, s, w("a", 0, "A3"), w("b", 0, "B3"))
+	armed.Store(true)
+	if err := s.Checkpoint(); err != nil {
+		t.Fatalf("the cleanup failed when the last reader deleted a file under it: %v", err)
+	}
+}
+
+func TestAFileDeletedByTheLastReaderStaysDeletedAfterAPowerLoss(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	s := openStore(t, d, "b1", 0, nil)
+	play(t, s, step{op: "create", name: "n", origin: "o/abcd"}, w("n", 1, "xy"), step{op: "flush"})
+	n, err := s.Lookup(root, "n")
+	ok(t, err)
+	before := listing(t, d, "/u/data/00")
+	held, hold, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	d.Hook(func(name string) {
+		if name == upperstore.PointReadReferenced {
+			close(held)
+			<-hold
+		}
+	})
+	go func() { _, err := s.Read(n.Unode, 0, 4); done <- err }()
+	<-held
+	ok(t, s.Checkpoint())
+	close(hold)
+	ok(t, <-done)
+	d.Crash(upperstore.DropUnflushed, 0)
+	d.Restart()
+	if after := listing(t, d, "/u/data/00"); slices.Contains(after, before[0]) {
+		t.Fatalf("%s came back after a power loss: %v", before[0], after)
+	}
+}
+
+func TestAnAppendCompletesWhileACaptureEncodesTheIndex(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	s := openStore(t, d, "b1", 0, nil)
+	play(t, s, step{op: "create", name: "n"}, w("n", 0, "ABCD"))
+	once(d, upperstore.PointBeforeEncode, func() { play(t, s, w("n", 3, "Z"), step{op: "flush"}) })
+	ok(t, s.Checkpoint())
+	s = restart(t, d, upperstore.DropUnflushed, "b2")
+	if got := content(t, s, "n"); got != "ABCZ" {
+		t.Fatalf("n reads %q, want ABCZ", got)
+	}
+}

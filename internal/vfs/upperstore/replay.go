@@ -179,15 +179,16 @@ func (s *Store) replay() error {
 			return err
 		}
 	}
-	s.mu.Lock()
-	dirs, err := s.sweepVersions(func(name string) bool { return s.copyups[name] != 0 || s.rec.names[name] })
-	s.mu.Unlock()
-	for _, d := range dirs {
-		if err := s.disk.SyncDir(d); err != nil {
-			return err
-		}
+	if err := s.deleteFiles(s.junk, PointBeforeOldSnapshotDelete); err != nil {
+		return err
 	}
-	return err
+	s.mu.Lock()
+	paths, err := s.sweepVersions(func(name string) bool { return s.copyups[name] != 0 || s.rec.names[name] })
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return s.deleteFiles(paths, PointBeforeVersionDelete)
 }
 
 // loadSnapshot adopts the newest snapshot that passes its check and whose version files are present. A
@@ -198,20 +199,11 @@ func (s *Store) loadSnapshot() (bool, error) {
 		return false, err
 	}
 	var cands []uint64
-	tmps := false
 	for _, e := range es {
 		if c, ok := parseSnapshotName(e.Name); ok {
 			cands = append(cands, c)
 		} else if strings.HasSuffix(e.Name, ".idx.tmp") {
-			if err := s.disk.Remove(s.path("snapshot", e.Name)); err != nil {
-				return false, err
-			}
-			tmps = true
-		}
-	}
-	if tmps {
-		if err := s.disk.SyncDir(s.path("snapshot")); err != nil {
-			return false, err
+			s.junk = append(s.junk, s.path("snapshot", e.Name))
 		}
 	}
 	slices.Sort(cands)
@@ -232,6 +224,11 @@ func (s *Store) loadSnapshot() (bool, error) {
 		}
 		if err := s.disk.SyncDir(s.path("snapshot")); err != nil {
 			return false, err
+		}
+		for _, o := range cands {
+			if o < c {
+				s.junk = append(s.junk, s.path("snapshot", snapshotName(o)))
+			}
 		}
 		ix.seq = c
 		s.ix, s.rec = ix, recovery{c: c, names: map[string]bool{}}
@@ -298,6 +295,7 @@ func (s *Store) replaySegment(sn segName, first bool) (bool, error) {
 		}
 	}
 	s.useSegment(&segment{id: hdr, f: f, size: end})
+	s.jbytes += end - segHeader
 	registered = true
 	return end == int64(len(b)), nil
 }

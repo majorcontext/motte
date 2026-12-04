@@ -1,5 +1,7 @@
 package upperstore
 
+import "errors"
+
 // pending says whether records wait for a flush.
 type pending struct{ dirty bool }
 
@@ -29,6 +31,7 @@ func (s *Store) commit(ps []payload) error {
 			return s.fail(err)
 		}
 		s.seg.size += int64(len(b))
+		s.jbytes += int64(len(b))
 		if err := s.disk.Point(PointAfterAppend); err != nil {
 			return s.fail(err)
 		}
@@ -42,6 +45,7 @@ func (s *Store) commit(ps []payload) error {
 		}
 	}
 	s.pending.dirty = true
+	s.startCheckpoint()
 	if !s.timerSet && !s.closed {
 		s.timerSet, s.timer = true, s.clk.AfterFunc(flushInterval, s.onTimer)
 	}
@@ -157,4 +161,26 @@ func (s *Store) useSegment(g *segment) {
 	s.segMu.Lock()
 	s.files[g.id] = g.f
 	s.segMu.Unlock()
+}
+
+// startCheckpoint starts one background checkpoint when the journal above the recovery snapshot passes a
+// threshold. The caller holds mu. A checkpoint that ends with the journal still over a threshold starts the next one; a failed one stops the trigger; Close returns its error.
+func (s *Store) startCheckpoint() {
+	if s.auto || s.closed || (int(s.ix.seq-s.rec.c) < s.ckRecords && s.jbytes < s.ckBytes) {
+		return
+	}
+	s.auto = true
+	s.bg.Add(1)
+	go func() {
+		defer s.bg.Done()
+		err := s.Checkpoint()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err == nil || errors.Is(err, ErrClosed) {
+			s.auto = false
+			s.startCheckpoint()
+			return
+		}
+		s.bgErr = err
+	}()
 }

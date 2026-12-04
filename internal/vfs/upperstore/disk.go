@@ -53,6 +53,7 @@ const (
 	PointBeforeSnapshotRename    = "before-snapshot-rename"
 	PointAfterSnapshotRename     = "after-snapshot-rename"
 	PointBeforeSnapshotCheck     = "before-snapshot-check"
+	PointBeforeEncode            = "before-encode"
 	PointBeforeSwap              = "before-swap"
 	PointBeforeOldSnapshotDelete = "before-old-snapshot-delete"
 	PointBeforeOldSegmentDelete  = "before-old-segment-delete"
