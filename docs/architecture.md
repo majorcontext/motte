@@ -616,6 +616,7 @@ Every external provider sits behind an interface that its consumer owns. A provi
 | bucket-store | `internal/bucket.Store` | `internal/bucket/buckettest.Run` | `internal/bucket/gcs`, `internal/bucket/fs`, `internal/bucket/mem`, `internal/bucket/s3` | |
 | identity | `identity.Verifier` | `identity/identitytest.Run` | `identity/oidc`, `identity/usertoken` | |
 | release-publisher | `internal/release/publish.Publisher` | `internal/release/publish/publishtest.Run` | `internal/release/publish/dir`, `internal/release/publish/github` | |
+| mount-transport | `internal/vfs/transport.Transport` | `internal/vfs/transport/transporttest.Run` | `internal/vfs/transport/direct`, `internal/vfs/transport/fuseoverlay` | |
 
 - A cell that names Go code is `dir.Identifier`: the directory is relative to the module root.
 - A seam that meets the rule has an interface, a suite and at least two implementations. A seam that does not has a reason in the Gap column, and its name is a line of `testdata/seam-gaps.txt`. The list only shrinks: CI fails a gap that the merge base does not list.
@@ -1203,15 +1204,15 @@ type Attachment interface {
 }
 ```
 
-`Workspace` holds the node cache, the base commit, the state directory, the target directory, the telemetry and the clock. `Barrier` returns when every write that returned to its caller before the call shows in `Dirty`. The FSKit transport aims at this with `sync(2)` on macOS 26 and with write-through on macOS 27. Both are release-gated and not proven for racing writers or a loaded disk (see Barrier). `Attach` returns when a process can read `Path()`. `Detach` unmounts, flushes and releases the state, and it is safe to call twice.
+`Workspace` holds the node cache, the base commit, the state directory, the target directory, the owner ids of base files, the telemetry and the clock. It also holds the layer environment and the function that hands the control server the service that packs layers; a transport without layers ignores both. `Barrier` returns when every write that returned to its caller before the call shows in `Dirty`. The FSKit transport aims at this with `sync(2)` on macOS 26 and with write-through on macOS 27. Both are release-gated and not proven for racing writers or a loaded disk (see Barrier). `Attach` returns when a process can read `Path()`. `Detach` unmounts, flushes and releases the state, and it is safe to call twice. A failed `Detach` leaves the attachment served, and a later call retries. `Detach` deletes no durable state. A transport whose state outlives the process also has `Release`, which unmounts what a dead process left, and `Remove`, which deletes the state (`transport.Reclaimer`). A failure names one of four kinds (`ErrInvalid`, `ErrPrecondition`, `ErrUnavailable`, `ErrDenied`) and `csi` maps each to a gRPC code; `ErrUnavailable` means that the state is kept and a retry can succeed. The host serves the control socket from the attachment, after `Attach` returns.
 
 | Implementation | Package | Platform | What it does |
 |---|---|---|---|
 | FUSE and overlay | `internal/vfs/transport/fuseoverlay` | Linux | The steps of `NodePublishVolume`: the FUSE lower layer, then the kernel overlay. `ctl.Workspace` is `lower.VFS`. `Barrier` runs `syncfs` on the mount. |
 | FSKit | `internal/vfs/transport/fskit` | macOS | Serves `merged.FS` to the Swift module over the wire protocol, then mounts. `Barrier` runs `sync(2)`, then flushes the upper store. |
-| Direct | `internal/vfs/transport/direct` | all | Serves `merged.FS` in the process, with no kernel. `Path()` is empty. It exists so that the suite and the differential test run on every host. |
+| Direct | `internal/vfs/transport/direct` | all | Serves `merged.FS` in the process, with no kernel. `Path()` is empty. It exists so that the suite and the differential test run on every host. Its `Merged` option is the template of `merged.Open`, so a test can supply the disk, the boot name and the base. |
 
-The suite is `internal/vfs/transport/transporttest.Run`. The seams table gets the row `mount-transport` in the change that adds the interface, in the same change as `fuseoverlay` and `direct`, so the seam has no gap. `csi` calls `Transport.Attach` and no longer names `lower` or the overlay mount steps. Only `fskit` imports a FSKit type, and no Go package imports one: the Swift module is the only code that does.
+The suite is `internal/vfs/transport/transporttest.Run`. The `fuseoverlay` test skips without root, `/dev/fuse` or `mount(2)`, and fails instead when `MOTTE_TEST_REQUIRE_FUSE` is set; the privileged jobs of `ci` and `fuse` run it, and `direct` runs the suite on every host. The seams table gets the row `mount-transport` in the change that adds the interface, in the same change as `fuseoverlay` and `direct`, so the seam has no gap. `csi` calls `Transport.Attach` and no longer names `lower` or the overlay mount steps. Only `fskit` imports a FSKit type, and no Go package imports one: the Swift module is the only code that does.
 
 ### FSKit transport
 

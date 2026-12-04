@@ -28,21 +28,20 @@ import (
 	"github.com/majorcontext/motte/internal/clock"
 	"github.com/majorcontext/motte/internal/vfs/store"
 	telemetry "github.com/majorcontext/motte/internal/vfs/tel"
+	"github.com/majorcontext/motte/internal/vfs/transport"
 	volattr "github.com/majorcontext/motte/volume"
 )
 
-// NodePlugin is the CSI node plugin of the virtual workspace. NodePublishVolume mounts the tree of one commit for
-// one pod as a kernel overlay over a read-only FUSE lower layer, signs the node grant of the volume and serves the
-// control socket in a directory of that pod. NodeUnpublishVolume unmounts it and removes its volume directory and
-// the socket directory.
+// NodePlugin is the CSI node plugin of the virtual workspace. NodePublishVolume attaches the tree of one commit for
+// one pod through Transport, signs the node grant of the volume and serves the control socket in a directory of that
+// pod. NodeUnpublishVolume detaches it and removes its volume directory and the socket directory.
 type NodePlugin struct {
 	csi.UnimplementedIdentityServer
 	csi.UnimplementedNodeServer
 
 	DriverName string
 	NodeID     string
-	// StateDir holds the blob cache of the node and the lower mount point, upper directory and work directory of every
-	// volume.
+	// StateDir holds the blob cache of the node and the volume directory of every workspace.
 	StateDir string
 	// APIURL is the store base URL. Grant signs the node grant of a volume; the plugin calls it for every
 	// store call, so a mount outlives any one grant.
@@ -59,7 +58,8 @@ type NodePlugin struct {
 	SlowOp     time.Duration
 	StatsEvery time.Duration
 
-	mnt mounter
+	// Transport shows the workspaces to the pods.
+	Transport transport.Transport
 	// CacheBytes is the size of the node cache above which the plugin evicts the least recently used blobs. Zero evicts
 	// nothing.
 	CacheBytes int64
@@ -75,8 +75,8 @@ type volume struct {
 	// ready is false while one publish or unpublish of the volume runs; a second call then answers Aborted.
 	ready bool
 	tel   telemetry.Telemetry
-	// lay is the lower layer of a workspace volume; a control socket volume has none.
-	lay *layer
+	// lay is the attached workspace of a workspace volume; a control socket volume has none.
+	lay *attached
 }
 
 // telemetry names the mount of a volume in its spans and records.
@@ -253,7 +253,7 @@ func (p *NodePlugin) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		}
 		return &csi.NodePublishVolumeResponse{}, nil
 	}
-	vol, err := p.publishOverlay(ctx, req, pub, tel)
+	vol, err := p.publishWorkspace(ctx, req, pub, tel)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err != nil {
@@ -375,17 +375,32 @@ func (p *NodePlugin) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpub
 }
 
 func (p *NodePlugin) unpublish(ctx context.Context, req *csi.NodeUnpublishVolumeRequest, vol *volume, tel telemetry.Telemetry) (*csi.NodeUnpublishVolumeResponse, error) {
-	if vol != nil && vol.lay != nil || vol == nil && p.isOverlayVolume(req.VolumeId) {
-		return p.unpublishOverlay(ctx, req, vol, tel)
+	ws := p.workspaceOf(req.VolumeId, req.TargetPath, tel)
+	rec, _ := p.Transport.(transport.Reclaimer)
+	switch {
+	case vol != nil && vol.lay != nil:
+		if err := vol.lay.att.Detach(ctx); err != nil {
+			return nil, grpcError(err)
+		}
+		vol.lay.close()
+		return p.removeWorkspace(ctx, ws, rec)
+	case vol == nil && rec != nil:
+		held, err := rec.Release(ctx, ws)
+		if err != nil {
+			return nil, grpcError(err)
+		}
+		if held {
+			return p.removeWorkspace(ctx, ws, rec)
+		}
 	}
 	// A control socket volume, or the state of a volume that this process does not serve.
 	if err := syscall.Unmount(req.TargetPath, syscall.MNT_DETACH); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOENT) {
 		return nil, status.Errorf(codes.Internal, "unmount: %v", err)
 	}
-	if err := p.removeCtlDir(p.volDir(req.VolumeId)); err != nil {
+	if err := p.removeCtlDir(ws.StateDir); err != nil {
 		return nil, err
 	}
-	if err := os.RemoveAll(p.volDir(req.VolumeId)); err != nil {
+	if err := os.RemoveAll(ws.StateDir); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &csi.NodeUnpublishVolumeResponse{}, nil

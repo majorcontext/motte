@@ -1,21 +1,17 @@
 //go:build linux
 
-package csi
+package fuseoverlay
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/container-storage-interface/spec/lib/go/csi"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
 	"github.com/majorcontext/motte/internal/layerrow"
 	"github.com/majorcontext/motte/internal/vfs/layers"
+	"github.com/majorcontext/motte/internal/vfs/transport"
 	volattr "github.com/majorcontext/motte/volume"
 )
 
@@ -39,19 +35,17 @@ func keyFor(t *testing.T, d layers.Declaration, lock string) string {
 	return key
 }
 
-func layerPlugin(t *testing.T, lock string) (*NodePlugin, *fakeMnt) {
-	p, f := newOverlayPlugin(t)
+func layerPlugin(t *testing.T, lock string) (*Transport, *fakeMnt) {
+	p, f := newTransport(t)
 	f.files = map[string][]byte{"pnpm-lock.yaml": []byte(lock), layers.FilePath: []byte(layerFile)}
 	f.rows = map[string]layerrow.Row{keyOf(t, "lock v1"): {Tree: layerTree}}
 	f.rows[keyFor(t, layerDecl2, "lock v1")] = layerrow.Row{Tree: layerTree2}
 	return p, f
 }
 
-func publishLayers(p *NodePlugin, f *fakeMnt) error {
-	attrs := volattr.Publication{Workspace: "b", Epoch: 1, Repo: "gh:o/r", Commit: testCommit, LayerEnv: &volattr.LayerEnv{Platform: "linux/amd64/glibc", Mount: "/work/app"}}.Attributes()
-	attrs[volattr.PodUIDAttr], attrs[volattr.PodNamespaceAttr] = "abc-123", "ws"
-	_, err := p.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: "v1", TargetPath: f.tgt, VolumeContext: attrs})
-	return err
+func publishLayers(p *Transport, f *fakeMnt) error {
+	f.layerEnv = &volattr.LayerEnv{Platform: "linux/amd64/glibc", Mount: "/work/app"}
+	return publish(p, f, testCommit)
 }
 
 func overlayOpts(f *fakeMnt) string {
@@ -120,7 +114,7 @@ func TestVolumeWithEditsMountsItsRecordedLayersOrFails(t *testing.T) {
 	p, f = layerPlugin(t, "lock v1")
 	seed(f, keyOf(t, "lock v1"))
 	f.rows = nil
-	wantCode(t, publishLayers(p, f), codes.Unavailable)
+	wantKind(t, publishLayers(p, f), transport.ErrUnavailable)
 	if overlayOpts(f) != "" || !exists(filepath.Join(f.volDir(), "upper", "edit")) {
 		t.Error("a volume with edits mounted without its layer, or lost its edits")
 	}
@@ -145,7 +139,7 @@ func TestADamagedRecordFailsAVolumeWithEdits(t *testing.T) {
 		must(t, os.WriteFile(filepath.Join(f.volDir(), "upper", "edit"), []byte("x"), 0o644))
 		must(t, os.WriteFile(filepath.Join(f.volDir(), "base"), []byte(testCommit), 0o600))
 		must(t, record(filepath.Join(f.volDir(), "layers")))
-		if err := publishLayers(p, f); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "damaged") {
+		if err := publishLayers(p, f); !errors.Is(err, transport.ErrUnavailable) || !strings.Contains(err.Error(), "damaged") {
 			t.Errorf("%s: publish = %v, want Unavailable for a damaged record", name, err)
 		}
 		if overlayOpts(f) != "" || !exists(filepath.Join(f.volDir(), "upper", "edit")) {
@@ -158,7 +152,7 @@ func TestAFailedOverlayMountReleasesTheLayersFromTheLast(t *testing.T) {
 	t.Parallel()
 	p, f := layerPlugin(t, "lock v1")
 	f.fail["mountOverlay"] = errors.New("boom")
-	wantCode(t, publishLayers(p, f), codes.Internal)
+	wantKind(t, publishLayers(p, f), nil)
 	var order []string
 	for _, c := range f.calls {
 		if strings.Contains(c, "unmount") {
@@ -217,10 +211,7 @@ func TestNoLayerWithoutAGoodFileOrTheEnvironment(t *testing.T) {
 		}
 	}
 	p, f := layerPlugin(t, "lock v1")
-	attrs := volattr.Publication{Workspace: "b", Epoch: 1, Repo: "gh:o/r", Commit: testCommit}.Attributes()
-	attrs[volattr.PodUIDAttr], attrs[volattr.PodNamespaceAttr] = "abc-123", "ws"
-	_, err := p.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: "v1", TargetPath: f.tgt, VolumeContext: attrs})
-	must(t, err)
+	must(t, publish(p, f, testCommit))
 	if len(f.opened) != 0 {
 		t.Errorf("a publication without the environment mounted %v", f.opened)
 	}

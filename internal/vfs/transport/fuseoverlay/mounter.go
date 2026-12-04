@@ -1,30 +1,27 @@
 //go:build linux
 
-package csi
+package fuseoverlay
 
 import (
 	"context"
 	"errors"
-	"net"
 	"syscall"
 	"time"
 
-	"github.com/majorcontext/motte/internal/layerrow"
-	"github.com/majorcontext/motte/internal/vfs/lower"
-
 	"github.com/hanwen/go-fuse/v2/fuse"
 
+	"github.com/majorcontext/motte/internal/layerrow"
 	"github.com/majorcontext/motte/internal/vfs/ctl"
+	"github.com/majorcontext/motte/internal/vfs/lower"
 	"github.com/majorcontext/motte/internal/vfs/upperdir"
 )
 
-// mounter is every step of overlay publish that needs a privileged mount or a live file system. The plugin
-// calls nothing else that mounts, so a test replaces it.
+// mounter is every step of an attach that needs a privileged mount or a live file system. A test replaces it.
 type mounter interface {
 	// probe checks that the process reads trusted.* attributes on the file system of the upper directory.
 	probe(upper string) error
 	// openLower opens the commit of cfg as a read-only lower layer.
-	openLower(ctx context.Context, cfg lower.Config, epoch *ctl.Epoch) (lowerLayer, error)
+	openLower(ctx context.Context, cfg lower.Config) (lowerLayer, error)
 	// layerRow reads the row of a workspace layer from the store of cfg, or answers layerrow.ErrNotFound.
 	layerRow(ctx context.Context, cfg lower.Config, key string) (layerrow.Row, error)
 	mountOverlay(target, options string) error
@@ -35,11 +32,10 @@ type mounter interface {
 // lowerLayer is the VFS of an overlay volume and its FUSE mount.
 type lowerLayer interface {
 	mount(ctx context.Context, dir string) error
-	// serve answers the control protocol on l until the returned stop function runs. Stop returns after every control connection is closed.
-	serve(l net.Listener, onErr func(error)) (stop func())
 	unmount() error
 	close()
-	setLayers(l ctl.LayerPacker)
+	// workspace answers the control protocol for the commit of the layer.
+	workspace() ctl.Workspace
 	// readFile reads a regular file of the commit, and time is the commit time. Layers declare their input files in it.
 	readFile(ctx context.Context, name string) ([]byte, error)
 	time() time.Time
@@ -49,12 +45,12 @@ type osMounter struct{}
 
 func (osMounter) probe(upper string) error { return upperdir.ProbeTrustedBeside(upper) }
 
-func (osMounter) openLower(ctx context.Context, cfg lower.Config, epoch *ctl.Epoch) (lowerLayer, error) {
+func (osMounter) openLower(ctx context.Context, cfg lower.Config) (lowerLayer, error) {
 	v, err := lower.New(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &fuseLower{v: v, ctl: &ctl.Server{Store: cfg.Store, Cache: v.Cache(), Workspace: v, Epoch: epoch, UnsyncedFile: ctl.UnsyncedPath(cfg.UpperDir)}}, nil
+	return &fuseLower{v: v}, nil
 }
 
 func (osMounter) layerRow(ctx context.Context, cfg lower.Config, key string) (layerrow.Row, error) {
@@ -91,7 +87,6 @@ func CheckHostPID(readlink func(string) (string, error)) error {
 type fuseLower struct {
 	v   *lower.VFS
 	srv *fuse.Server
-	ctl *ctl.Server
 }
 
 func (l *fuseLower) mount(ctx context.Context, dir string) error {
@@ -106,23 +101,11 @@ func (l *fuseLower) mount(ctx context.Context, dir string) error {
 	return nil
 }
 
-func (l *fuseLower) serve(ln net.Listener, onErr func(error)) func() {
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if err := l.ctl.Serve(ctx, ln); err != nil {
-			onErr(err)
-		}
-	}()
-	return func() { cancel(); <-done }
-}
-
 func (l *fuseLower) unmount() error { return l.srv.Unmount() }
 
 func (l *fuseLower) close() { l.v.Close() }
 
-func (l *fuseLower) setLayers(p ctl.LayerPacker) { l.ctl.SetLayers(p) }
+func (l *fuseLower) workspace() ctl.Workspace { return l.v }
 
 func (l *fuseLower) readFile(ctx context.Context, name string) ([]byte, error) {
 	return l.v.ReadFile(ctx, name)

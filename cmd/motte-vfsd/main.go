@@ -35,6 +35,7 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/nodegrant"
 	"github.com/majorcontext/motte/internal/vfs/store"
 	"github.com/majorcontext/motte/internal/vfs/tel"
+	"github.com/majorcontext/motte/internal/vfs/transport/fuseoverlay"
 	"github.com/majorcontext/motte/internal/vfs/upperdir"
 	"github.com/majorcontext/motte/volume"
 )
@@ -177,7 +178,7 @@ func runCSI(ctx context.Context, args []string) error {
 	if *api == "" || *keyFile == "" || len(allowed) == 0 {
 		return errors.New("-api, -grant-key-file and -allowed-namespaces are required")
 	}
-	if err := csi.CheckHostPID(os.Readlink); err != nil {
+	if err := fuseoverlay.CheckHostPID(os.Readlink); err != nil {
 		return err
 	}
 	minter, err := nodegrant.Load(*keyFile)
@@ -186,7 +187,7 @@ func runCSI(ctx context.Context, args []string) error {
 	}
 	p := &csi.NodePlugin{
 		DriverName: *driver, NodeID: *node, StateDir: *state, APIURL: *api,
-		Grant: minter.Mint, AllowedNamespaces: allowed,
+		Grant: minter.Mint, AllowedNamespaces: allowed, Transport: fuseoverlay.New(),
 		UID: uint32(*uid), GID: uint32(*gid), HTTP: &http.Client{Timeout: 2 * time.Minute}, Logger: logger, CacheBytes: *cacheBytes,
 	}
 	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions}).Run(ctx)

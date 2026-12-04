@@ -1,6 +1,6 @@
 //go:build linux
 
-package csi
+package fuseoverlay
 
 import (
 	"bufio"

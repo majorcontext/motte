@@ -1,6 +1,6 @@
 //go:build linux
 
-package csi
+package fuseoverlay
 
 import (
 	"context"
@@ -12,15 +12,13 @@ import (
 	"strings"
 	"syscall"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/layerpack"
 	"github.com/majorcontext/motte/internal/vfs/ctl"
 	"github.com/majorcontext/motte/internal/vfs/layers"
 	"github.com/majorcontext/motte/internal/vfs/lower"
-	telemetry "github.com/majorcontext/motte/internal/vfs/tel"
+	"github.com/majorcontext/motte/internal/vfs/tel"
+	"github.com/majorcontext/motte/internal/vfs/transport"
 	volattr "github.com/majorcontext/motte/volume"
 )
 
@@ -45,24 +43,24 @@ func (lm *layerMount) release(m mounter) error {
 
 type layerEnv struct {
 	cfg   lower.Config
-	epoch *ctl.Epoch
 	base  lowerLayer
-	pub   volattr.Publication
+	env   *volattr.LayerEnv
 	o     overlayPaths
 	edits bool
-	tel   telemetry.Telemetry
+	tel   tel.Telemetry
+	packs func(ctl.LayerPacker)
 }
 
 // mountLayers mounts the layers under the overlay. A volume with edits in upper mounts exactly the layers that its
 // record names, because a copied-up file or a directory that upper created can depend on them.
-func (p *NodePlugin) mountLayers(ctx context.Context, m mounter, e layerEnv) ([]*layerMount, error) {
+func mountLayers(ctx context.Context, m mounter, e layerEnv) ([]*layerMount, error) {
 	recorded, err := readKeys(e.o.layers)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "the layer record of the volume is damaged: %v", err)
+		return nil, fmt.Errorf("the layer record of the volume is damaged: %w", err)
 	}
 	keys := recorded
 	if !e.edits {
-		keys = p.declaredKeys(ctx, e)
+		keys = declaredKeys(ctx, e)
 	}
 	var out []*layerMount
 	var mounted []string
@@ -75,10 +73,10 @@ func (p *NodePlugin) mountLayers(ctx context.Context, m mounter, e layerEnv) ([]
 		return nil, err
 	}
 	for _, key := range keys {
-		lm, err := p.mountLayer(ctx, m, e, len(out), key)
+		lm, err := mountLayer(ctx, m, e, len(out), key)
 		if err != nil {
 			if e.edits {
-				return fail(status.Errorf(codes.Unavailable, "layer %s of the volume does not mount: %v", key, err))
+				return fail(transport.Wrap(transport.ErrUnavailable, "layer %s of the volume does not mount: %v", key, err))
 			}
 			e.tel.LogError(ctx, "a layer does not mount", err)
 			continue
@@ -86,27 +84,27 @@ func (p *NodePlugin) mountLayers(ctx context.Context, m mounter, e layerEnv) ([]
 		out, mounted = append(out, lm), append(mounted, key)
 	}
 	if err := writeKeys(e.o, mounted); err != nil {
-		return fail(status.Error(codes.Internal, err.Error()))
+		return fail(err)
 	}
 	return out, nil
 }
 
 // layerDecls reads the layer file of the commit and joins it with the environment of the volume.
-func (p *NodePlugin) layerDecls(ctx context.Context, e layerEnv) []layers.Declaration {
-	if e.pub.LayerEnv == nil {
+func layerDecls(ctx context.Context, e layerEnv) []layers.Declaration {
+	if e.env == nil {
 		return nil
 	}
-	decls, err := layers.Resolve(func(name string) ([]byte, error) { return e.base.readFile(ctx, name) }, *e.pub.LayerEnv)
+	decls, err := layers.Resolve(func(name string) ([]byte, error) { return e.base.readFile(ctx, name) }, *e.env)
 	if err != nil {
 		e.tel.LogError(ctx, "the layer file gives no layer or not all", err)
 	}
 	return decls
 }
 
-func (p *NodePlugin) declaredKeys(ctx context.Context, e layerEnv) []string {
+func declaredKeys(ctx context.Context, e layerEnv) []string {
 	read := func(name string) ([]byte, error) { return e.base.readFile(ctx, name) }
 	var keys []string
-	for _, d := range p.layerDecls(ctx, e) {
+	for _, d := range layerDecls(ctx, e) {
 		key, err := layers.KeyOf(read, d)
 		if err != nil {
 			e.tel.LogError(ctx, "a layer declaration gives no key", err)
@@ -119,21 +117,20 @@ func (p *NodePlugin) declaredKeys(ctx context.Context, e layerEnv) []string {
 	return keys
 }
 
-// startPacks gives the control socket of the volume the service that packs the declared layers of the merged view at
+// startPacks hands the host the service that packs the declared layers of the merged view at
 // target. It ends before the overlay unmounts, because a pack that reads the view keeps the mount busy.
-func (p *NodePlugin) startPacks(e layerEnv, target string, y *layer) {
-	ctx, cancel := context.WithCancel(context.Background())
+func startPacks(e layerEnv, target string, y *layer) {
 	st, ok := e.cfg.Store.(layers.Store)
-	if !ok {
-		cancel()
+	if !ok || e.packs == nil {
 		return
 	}
-	svc := layers.New(ctx, os.DirFS(target), st, layerpack.Limits{Files: 1 << 20, Bytes: 8 << 30}, p.layerDecls(ctx, e))
-	e.base.setLayers(svc)
+	ctx, cancel := context.WithCancel(context.Background())
+	svc := layers.New(ctx, os.DirFS(target), st, layerpack.Limits{Files: 1 << 20, Bytes: 8 << 30}, layerDecls(ctx, e))
+	e.packs(svc)
 	y.stopPacks = func() { cancel(); svc.Close() }
 }
 
-func (p *NodePlugin) mountLayer(ctx context.Context, m mounter, e layerEnv, i int, key string) (*layerMount, error) {
+func mountLayer(ctx context.Context, m mounter, e layerEnv, i int, key string) (*layerMount, error) {
 	row, err := m.layerRow(ctx, e.cfg, key)
 	if err != nil {
 		return nil, err
@@ -144,7 +141,7 @@ func (p *NodePlugin) mountLayer(ctx context.Context, m mounter, e layerEnv, i in
 	}
 	cfg := e.cfg
 	cfg.Tree, cfg.TreeTime = tree, e.base.time()
-	lower, err := m.openLower(ctx, cfg, e.epoch)
+	lower, err := m.openLower(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}

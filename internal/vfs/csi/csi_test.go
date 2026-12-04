@@ -1,0 +1,308 @@
+//go:build linux
+
+package csi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	"github.com/majorcontext/motte/internal/vfs/ctl"
+	"github.com/majorcontext/motte/internal/vfs/store"
+	"github.com/majorcontext/motte/internal/vfs/transport"
+	volattr "github.com/majorcontext/motte/volume"
+)
+
+const testCommit = "0123456789abcdef0123456789abcdef01234567"
+
+type fakeAtt struct {
+	ctl.Workspace
+	path   string
+	detach error
+}
+
+func (a *fakeAtt) Path() string                  { return a.path }
+func (a *fakeAtt) Barrier(context.Context) error { return nil }
+func (a *fakeAtt) Detach(context.Context) error  { return a.detach }
+
+type fakeTransport struct {
+	mu      sync.Mutex
+	attach  []transport.Workspace
+	fail    error
+	detach  error
+	removed []string
+	held    bool
+}
+
+func (f *fakeTransport) Attach(_ context.Context, w transport.Workspace) (transport.Attachment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.attach = append(f.attach, w)
+	if f.fail != nil {
+		return nil, f.fail
+	}
+	return &fakeAtt{path: w.Target, detach: f.detach}, nil
+}
+
+func (f *fakeTransport) Release(context.Context, transport.Workspace) (bool, error) {
+	return f.held, nil
+}
+
+func (f *fakeTransport) Remove(_ context.Context, w transport.Workspace) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removed = append(f.removed, w.StateDir)
+	return os.RemoveAll(w.StateDir)
+}
+
+func newPlugin(t *testing.T) (*NodePlugin, *fakeTransport, string) {
+	t.Helper()
+	state, err := os.MkdirTemp("", "cs")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	f := &fakeTransport{}
+	p := &NodePlugin{StateDir: state, UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), Transport: f,
+		Grant: func(pub volattr.Publication) (string, error) { return fmt.Sprint(pub.Epoch), nil }, vols: map[string]*volume{}, AllowedNamespaces: []string{"ws"}}
+	return p, f, filepath.Join(state, "target")
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func exists(path string) bool { _, err := os.Lstat(path); return err == nil }
+
+func wantCode(t *testing.T, err error, c codes.Code) {
+	t.Helper()
+	if status.Code(err) != c {
+		t.Fatalf("code = %v (%v), want %v", status.Code(err), err, c)
+	}
+}
+
+func publishVol(p *NodePlugin, id, workspace, target, namespace string) error {
+	attrs := volattr.Publication{Workspace: workspace, Epoch: 1, Repo: "gh:o/r", Commit: testCommit}.Attributes()
+	attrs[volattr.PodUIDAttr] = "abc-123"
+	if namespace != "" {
+		attrs[volattr.PodNamespaceAttr] = namespace
+	}
+	_, err := p.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: id, TargetPath: target, VolumeContext: attrs})
+	return err
+}
+
+func unpublishVol(p *NodePlugin, id, target string) error {
+	_, err := p.NodeUnpublishVolume(context.Background(), &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: target})
+	return err
+}
+
+func TestPublishAttachesOnceAndUnpublishDetachesAndRemoves(t *testing.T) {
+	t.Parallel()
+	p, f, tgt := newPlugin(t)
+	must(t, publishVol(p, "v1", "b", tgt, "ws"))
+	must(t, publishVol(p, "v1", "b", tgt, "ws"))
+	if len(f.attach) != 1 || f.attach[0].StateDir != p.volDir("v1") || f.attach[0].Target != tgt || f.attach[0].Base.String() != testCommit {
+		t.Fatalf("attach calls = %+v", f.attach)
+	}
+	sock := filepath.Join(p.ctlPath("abc-123", "b"), volattr.CtlSocket)
+	c, err := net.Dial("unix", sock)
+	must(t, err)
+	_ = c.Close()
+	must(t, unpublishVol(p, "v1", tgt))
+	if exists(p.ctlPath("abc-123", "b")) || exists(p.volDir("v1")) || len(f.removed) != 1 {
+		t.Fatal("unpublish left the control directory or the volume")
+	}
+	if _, err := net.Dial("unix", sock); err == nil {
+		t.Fatal("the control socket still answers after the unpublish")
+	}
+}
+
+func TestAttachFailureMapsItsKindAndKeepsTheControlDirectory(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		err  error
+		code codes.Code
+	}{
+		{transport.Wrap(transport.ErrInvalid, "boom"), codes.InvalidArgument},
+		{transport.Wrap(transport.ErrPrecondition, "boom"), codes.FailedPrecondition},
+		{transport.Wrap(transport.ErrUnavailable, "boom"), codes.Unavailable},
+		{transport.Wrap(transport.ErrDenied, "boom"), codes.PermissionDenied},
+		{errors.New("boom"), codes.Internal},
+	} {
+		p, f, tgt := newPlugin(t)
+		f.fail = c.err
+		wantCode(t, publishVol(p, "v1", "b", tgt, "ws"), c.code)
+		if !exists(p.ctlPath("abc-123", "b")) || p.Mounts() != 0 {
+			t.Fatalf("%v: the control directory went or the volume counts as mounted", c.code)
+		}
+	}
+}
+
+func TestUnpublishFailureKeepsTheControlSocketServed(t *testing.T) {
+	t.Parallel()
+	p, f, tgt := newPlugin(t)
+	f.detach = transport.Wrap(transport.ErrUnavailable, "an overlay still references the volume")
+	must(t, publishVol(p, "v1", "b", tgt, "ws"))
+	wantCode(t, unpublishVol(p, "v1", tgt), codes.Unavailable)
+	c, err := net.Dial("unix", filepath.Join(p.ctlPath("abc-123", "b"), volattr.CtlSocket))
+	if err != nil || p.Mounts() != 1 || !exists(p.volDir("v1")) {
+		t.Fatalf("the volume went while the detach failed: %v", err)
+	}
+	_ = c.Close()
+	p.vols["v1"].lay.att.(*fakeAtt).detach = nil
+	must(t, unpublishVol(p, "v1", tgt))
+	if p.Mounts() != 0 || exists(p.volDir("v1")) {
+		t.Fatal("the retry left the volume")
+	}
+}
+
+func TestPublishRefusesAPodOutsideTheAllowedNamespaces(t *testing.T) {
+	t.Parallel()
+	p, f, tgt := newPlugin(t)
+	wantCode(t, publishVol(p, "v1", "b", tgt, "other"), codes.PermissionDenied)
+	wantCode(t, publishVol(p, "v1", "b", tgt, ""), codes.InvalidArgument)
+	ctlAttrs := volattr.CtlAttributes("b")
+	ctlAttrs[volattr.PodUIDAttr], ctlAttrs[volattr.PodNamespaceAttr] = "abc-123", "other"
+	_, err := p.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: "c1", TargetPath: tgt, VolumeContext: ctlAttrs})
+	wantCode(t, err, codes.PermissionDenied)
+	p.AllowedNamespaces = nil
+	wantCode(t, publishVol(p, "v1", "b", tgt, "ws"), codes.PermissionDenied)
+	if len(f.attach) != 0 {
+		t.Fatal("a refused pod attached a workspace")
+	}
+	p.AllowedNamespaces = []string{"ws"}
+	must(t, publishVol(p, "v1", "b", tgt, "ws"))
+}
+
+func TestWorkspaceVolumesOfOnePodKeepSeparateControlDirectories(t *testing.T) {
+	t.Parallel()
+	p, _, tgt := newPlugin(t)
+	t1, t2 := tgt+"1", tgt+"2"
+	must(t, publishVol(p, "v1", "b", t1, "ws"))
+	must(t, publishVol(p, "v2", "c", t2, "ws"))
+	wantCode(t, publishVol(p, "v3", "b", tgt+"3", "ws"), codes.FailedPrecondition)
+	ctlB, ctlC := p.ctlPath("abc-123", "b"), p.ctlPath("abc-123", "c")
+	if !exists(ctlB) || !exists(ctlC) {
+		t.Fatal("a workspace volume has no control directory of its own")
+	}
+	must(t, unpublishVol(p, "v1", t1))
+	if exists(ctlB) || !exists(ctlC) {
+		t.Fatalf("after the unpublish of v1: control directory of b exists = %v, of c = %v", exists(ctlB), exists(ctlC))
+	}
+}
+
+func TestVolumeIDMustBeOnePathElement(t *testing.T) {
+	t.Parallel()
+	p, f, tgt := newPlugin(t)
+	for _, id := range []string{".", "..", "a/b"} {
+		wantCode(t, publishVol(p, id, "b", tgt, "ws"), codes.InvalidArgument)
+	}
+	if len(f.attach) != 0 {
+		t.Fatal("an invalid volume id attached a workspace")
+	}
+}
+
+// An unmount that hangs holds only its own volume. A failure hangs here until the test deadline.
+func TestUnpublishOfOneVolumeDoesNotBlockAnother(t *testing.T) {
+	t.Parallel()
+	p, _, tgt := newPlugin(t)
+	t1, t2 := tgt+"1", tgt+"2"
+	must(t, publishVol(p, "v1", "b", t1, "ws"))
+	must(t, publishVol(p, "v2", "c", t2, "ws"))
+	entered, release := make(chan struct{}), make(chan struct{})
+	p.vols["v2"].lay.att = &blockingAtt{fakeAtt: p.vols["v2"].lay.att.(*fakeAtt), entered: entered, release: release}
+	slow := make(chan error, 1)
+	go func() { slow <- unpublishVol(p, "v2", t2) }()
+	<-entered
+	fast := make(chan error, 1)
+	go func() { fast <- unpublishVol(p, "v1", t1) }()
+	must(t, <-fast)
+	close(release)
+	must(t, <-slow)
+}
+
+type blockingAtt struct {
+	*fakeAtt
+	entered, release chan struct{}
+}
+
+func (a *blockingAtt) Detach(ctx context.Context) error {
+	close(a.entered)
+	<-a.release
+	return a.fakeAtt.Detach(ctx)
+}
+
+// A unix socket path holds at most 107 bytes, and a 36-byte pod UID with a 64-byte workspace would pass it under any
+// layout that names them. A state directory that is too long fails the publish with a message that names the path.
+func TestControlSocketPathStaysUnderTheLimit(t *testing.T) {
+	t.Parallel()
+	p, _, tgt := newPlugin(t)
+	uid, ws := "01234567-89ab-cdef-0123-456789abcdef", strings.Repeat("w", 64)
+	pub := func(id string) error {
+		attrs := volattr.Publication{Workspace: ws, Epoch: 1, Repo: "gh:o/r", Commit: testCommit}.Attributes()
+		attrs[volattr.PodUIDAttr], attrs[volattr.PodNamespaceAttr] = uid, "ws"
+		_, err := p.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: id, TargetPath: tgt, VolumeContext: attrs})
+		return err
+	}
+	must(t, pub("v1"))
+	long := filepath.Join(p.StateDir, strings.Repeat("d", 100))
+	must(t, os.MkdirAll(long, 0o755))
+	p.StateDir = long
+	err := pub("v2")
+	wantCode(t, err, codes.InvalidArgument)
+	if !strings.Contains(err.Error(), "socket path") {
+		t.Errorf("err = %v, want it to name the socket path", err)
+	}
+}
+
+func TestServeAnswersWhileTheCacheSweepRuns(t *testing.T) {
+	t.Parallel()
+	p, _, _ := newPlugin(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	p.SweepCache = func(string) { close(started); <-release }
+	sock := filepath.Join(p.StateDir, "s.sock")
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- p.Serve(ctx, sock) }()
+	<-started
+	conn, err := grpc.NewClient("unix://"+sock, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	must(t, err)
+	defer conn.Close()
+	if _, err := csi.NewIdentityClient(conn).Probe(ctx, &csi.ProbeRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	cancel()
+	<-done
+}
+
+func TestRebindMovesTheEpochOfTheGrantsOfOneMount(t *testing.T) {
+	t.Parallel()
+	p, f, tgt := newPlugin(t)
+	must(t, publishVol(p, "v1", "b", tgt, "ws"))
+	grant := func() string {
+		g, err := f.attach[0].Cache.Store.(*store.HTTPStore).Grant(context.Background())
+		must(t, err)
+		return g
+	}
+	if g := grant(); g != "1" {
+		t.Fatalf("grant epoch = %s, want the epoch of the volume attributes", g)
+	}
+	p.vols["v1"].lay.epoch.Raise(3)
+	if g := grant(); g != "3" {
+		t.Fatalf("grant epoch = %s after a rebind to 3", g)
+	}
+}
