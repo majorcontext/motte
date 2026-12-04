@@ -72,6 +72,10 @@ func metaBackendOf(name string) (metaBackend, bool) {
 
 func openBucket(ctx context.Context, c config) (bucket.Store, error) {
 	b, _ := bucketBackendOf(c.bucketKind)
+	return openBucketOf(ctx, b, c)
+}
+
+func openBucketOf(ctx context.Context, b bucketBackend, c config) (bucket.Store, error) {
 	store, alt, err := b.open(ctx, c)
 	if err != nil {
 		return nil, err

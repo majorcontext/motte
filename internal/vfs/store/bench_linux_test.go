@@ -24,11 +24,13 @@ func BenchmarkTmpfile(b *testing.B) {
 	if err := probe(-1); err != nil {
 		b.Skipf("no unnamed files: %v", err)
 	}
+	next := 0
 	for range b.N {
-		for i := range 2000 {
-			if err := probe(i); err != nil {
+		for range 2000 {
+			if err := probe(next); err != nil {
 				b.Fatal(err)
 			}
+			next++
 		}
 	}
 }

@@ -145,12 +145,12 @@ const publisherEnv = "MOTTE_TEST_PUBLISHER"
 
 func init() {
 	if spec := os.Getenv(publisherEnv); spec != "" {
-		c := store.NewCache(nil, spec)
-		_ = store.Publish(c, gitpack.Hash(gitpack.Blob, []byte("x")), 8, func(w io.Writer) error {
-			_, _ = w.Write([]byte("half"))
-			fmt.Println("writing")
-			_, _ = io.Copy(io.Discard, os.Stdin)
-			return nil
+		st, es := crashStore()
+		c := store.NewCache(st, spec)
+		_, _ = c.Blob(context.Background(), es[0], func(yield func(store.Entry) bool) {
+			for _, e := range es[1:] {
+				yield(e)
+			}
 		})
 		os.Exit(0)
 	}
@@ -196,31 +196,70 @@ func TestRemoveStrayTempsKeepsTheFileOfALiveWriterInAnotherProcess(t *testing.T)
 
 // TestACrashMidWriteLeavesNothingUnderTheNameOfABlob: a half file under the name of a blob would be served
 // to every workspace of the node, so the name must appear only when the whole blob is on disk.
-func TestACrashMidWriteLeavesNothingUnderTheNameOfABlob(t *testing.T) {
+type crashBlobs struct {
+	store.Store
+	blobs map[gitpack.SHA][]byte
+}
+
+func (s crashBlobs) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	out := make([][]byte, len(shas))
+	for i, h := range shas {
+		out[i] = s.blobs[h]
+	}
+	return out, nil
+}
+
+func crashStore() (crashBlobs, []store.Entry) {
+	st := crashBlobs{blobs: map[gitpack.SHA][]byte{}}
+	var es []store.Entry
+	for i := range 64 {
+		body := bytes.Repeat([]byte{byte(i)}, 1<<20)
+		sha := gitpack.Hash(gitpack.Blob, body)
+		st.blobs[sha] = body
+		es = append(es, store.Entry{Mode: 0o100644, SHA: sha, Size: int64(len(body))})
+	}
+	return st, es
+}
+
+// TestACrashMidBatchLeavesNothingTornUnderTheNameOfABlob: a cache whose process dies while it writes the files of a batch
+// must leave only whole blobs under their names.
+func TestACrashMidBatchLeavesNothingTornUnderTheNameOfABlob(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	c := store.NewCache(nil, dir)
-	sha := gitpack.Hash(gitpack.Blob, []byte("x"))
 	cmd := testcount.Command(t, os.Args[0])
 	cmd.Env = append(os.Environ(), publisherEnv+"="+dir)
-	out, _ := cmd.StdoutPipe()
-	in, _ := cmd.StdinPipe()
-	defer in.Close()
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := bufio.NewReader(out).ReadString('\n'); err != nil {
-		t.Fatal(err)
+	inFlight := func() bool {
+		found := false
+		_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+			found = found || err == nil && !d.IsDir() && strings.HasPrefix(d.Name(), ".tmp-")
+			return nil
+		})
+		return found
+	}
+	for deadline := time.Now().Add(20 * time.Second); !inFlight(); { //lint:allow wallclock a wait for another process
+		if time.Now().After(deadline) { //lint:allow wallclock a wait for another process
+			t.Fatal("the child never began to write a file")
+		}
+		time.Sleep(time.Millisecond) //lint:allow wallclock a wait for another process
 	}
 	_ = cmd.Process.Kill()
-	_ = cmd.Wait()
-	if c.HasBlob(sha) {
-		t.Fatal("a writer that was killed mid-write left a file under the name of the blob")
+	if err := cmd.Wait(); err == nil {
+		t.Skip("the child ended before the kill")
 	}
-	store.RemoveStrayTemps(dir)
-	if err := store.Publish(c, sha, 1, func(w io.Writer) error { _, err := w.Write([]byte("x")); return err }); err != nil || !c.HasBlob(sha) {
-		t.Errorf("Publish after the crash = %v, HasBlob %v", err, c.HasBlob(sha))
-	}
+	st, _ := crashStore()
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || strings.HasPrefix(d.Name(), ".tmp-") {
+			return nil
+		}
+		sha, _ := gitpack.ParseSHA(filepath.Base(filepath.Dir(p)) + d.Name())
+		if body, err := os.ReadFile(p); err != nil || !bytes.Equal(body, st.blobs[sha]) {
+			t.Errorf("%s holds %d bytes that are not its blob", p, len(body))
+		}
+		return nil
+	})
 }
 
 type gateBlobs struct {
