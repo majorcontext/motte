@@ -206,6 +206,43 @@ fn a_flush_after_a_crash_at_any_request_of_a_rebuild_from_no_head_stores_every_e
     crash_sweep(Head::None);
 }
 
+struct Cleanup(u32, std::sync::Arc<std::sync::Mutex<common::State>>);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        unsafe { libc::kill(-(self.0 as i32), libc::SIGKILL) };
+        self.1.lock().unwrap().stall = None;
+    }
+}
+
+/// Catches a rebuild whose copy runs without the lock once its parent died: a second flush then
+/// rebuilds under it and scrubs its staged link.
+#[test]
+fn a_rebuild_stays_locked_by_its_copy_after_the_flush_died() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = lose_jj_dir(&f, Head::Published);
+    f.daemon.state.lock().unwrap().stall = Some("workspace".into());
+    let mut cmd = f.command(&ws.mount, &["motte", "flush"], &[]);
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut flush = cmd.spawn().unwrap();
+    let _cleanup = Cleanup(flush.id(), f.daemon.state.clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !f.daemon.state.lock().unwrap().stalled {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the copy never published"
+        );
+        assert!(flush.try_wait().unwrap().is_none(), "the flush ended first");
+    }
+    flush.kill().unwrap();
+    flush.wait().unwrap();
+    let staged = ws.mount.join(".jj.link-1-1");
+    std::os::unix::fs::symlink(ws.jj_root.join(".jj"), &staged).unwrap();
+    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush"], &[]);
+    assert!(!ok && text.contains("another rebuild"), "{text}");
+    assert!(staged.exists(), "scrubbed under a running rebuild");
+}
+
 /// Catches a timer that publishes the half-built repo of a rebuild that is running.
 #[test]
 fn a_snapshot_does_nothing_while_a_rebuild_is_marked() {

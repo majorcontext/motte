@@ -11,7 +11,7 @@ use std::net::TcpListener;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use blobs::{Uploads, blob_op};
 
@@ -85,6 +85,8 @@ pub struct State {
     /// A `putop` waits up to a second until this many are in flight, then answers.
     pub hold_putops: usize,
     pub putops_inflight: usize,
+    pub stall: Option<String>,
+    pub stalled: bool,
     /// The most `putop` requests in flight at once.
     pub putops_peak: usize,
     /// A `putbatch` answers this many milliseconds late, and counts as answered after the wait.
@@ -565,6 +567,7 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
             }
             st.putops_inflight -= 1;
         }
+        st = stall(&state, st, &line);
         let delay = st.delay_putbatch_ms > 0
             && serde_json::from_str::<Value>(&line).is_ok_and(|v| v["op"] == "putbatch");
         if delay {
@@ -581,6 +584,27 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
             return;
         }
     }
+}
+
+fn stall<'a>(
+    state: &'a Mutex<State>,
+    mut st: MutexGuard<'a, State>,
+    line: &str,
+) -> MutexGuard<'a, State> {
+    let named = !st.stalled
+        && st
+            .stall
+            .as_deref()
+            .is_some_and(|op| serde_json::from_str::<Value>(line).is_ok_and(|v| v["op"] == op));
+    if named {
+        st.stalled = true;
+        while st.stall.is_some() {
+            drop(st);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            st = state.lock().unwrap();
+        }
+    }
+    st
 }
 
 fn reply(st: &mut State, line: &str, up: &mut Uploads) -> Value {
