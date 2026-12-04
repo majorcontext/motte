@@ -470,7 +470,7 @@ pub(crate) async fn sync(
     }
     let ws = helper.workspace_helper_no_snapshot(ui).await?;
     let repo_path = ws.repo_path().to_owned();
-    if args.if_unsynced && read_unsynced(&repo_path).is_empty() {
+    if args.if_unsynced && read_unsynced(&repo_path).is_ok_and(|set| set.is_empty()) {
         writeln!(ui.stdout(), "{}", serde_json::json!({"drained": false}))?;
         return Ok(());
     }

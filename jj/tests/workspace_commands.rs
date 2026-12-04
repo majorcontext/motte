@@ -401,6 +401,62 @@ fn a_command_after_a_cut_migration_keeps_the_plain_heads_for_a_later_rebuild() {
     );
 }
 
+/// Catches a local op head that advances when the marker cannot record it: with the marker valid
+/// and empty, a lost `.jj` then rebuilds without the flag and drops the operation unreported.
+/// Catches a local op head that advances when the marker cannot record it, or cannot be locked:
+/// with the marker valid and empty, a lost `.jj` then rebuilds without the flag and drops the
+/// operation unreported.
+#[test]
+fn a_command_whose_marker_cannot_be_written_or_locked_fails_and_leaves_the_local_op_head() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    flush(&f, &ws);
+    let log = ["op", "log", "-n1", "--no-graph", "-T", "id"];
+    let before = f.jj(&ws.mount, &log);
+    for blocked in [
+        ws.mount.join(".jj-unsynced.new"),
+        ws.jj_root.join(".jj/repo/motte_unsynced.lock"),
+    ] {
+        let had = std::fs::remove_file(&blocked).is_ok();
+        std::fs::create_dir(&blocked).unwrap();
+        let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "y"], &[]);
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(
+            !ok && text.contains("cannot record the head in the unsynced mark"),
+            "{blocked:?}: {text}"
+        );
+        assert_eq!(
+            f.jj(&ws.mount, &log),
+            before,
+            "the head advanced: {blocked:?} {had}"
+        );
+    }
+}
+
+/// Catches a marker that cannot be read and is replaced as if it were empty: the heads that it
+/// held would then be unreported.
+/// Catches a marker that cannot be read, or a pointer to it that cannot be read, and is replaced
+/// or bypassed as if it were absent: the heads that the marker held would then be unreported.
+#[test]
+fn a_command_whose_marker_or_pointer_cannot_be_read_fails_and_leaves_the_marker() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    flush(&f, &ws);
+    let marker = ws.mount.join(MIRROR_FILE);
+    let before = std::fs::read(&marker).unwrap();
+    for unreadable in [marker.clone(), ws.jj_root.join(".jj/repo/store/mount")] {
+        let mode = |m| std::os::unix::fs::PermissionsExt::from_mode(m);
+        std::fs::set_permissions(&unreadable, mode(0o000)).unwrap();
+        let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "y"], &[]);
+        std::fs::set_permissions(&unreadable, mode(0o644)).unwrap();
+        assert!(
+            !ok && text.contains("cannot record the head in the unsynced mark"),
+            "{unreadable:?}: {text}"
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+    }
+}
+
 #[test]
 fn a_sync_drains_an_op_that_a_failed_update_left_behind() {
     let f = Fixture::with(FakeDaemon::full());

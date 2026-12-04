@@ -72,6 +72,9 @@ pub struct State {
     pub failing: BTreeMap<String, String>,
     /// The heads that a swap named while the store lacked their operations.
     pub swapped_unstored: Vec<String>,
+    /// A directory that the next swap of the op heads makes read-only, so the checkout after the
+    /// operation fails part of the way.
+    pub readonly_after_swap: Option<PathBuf>,
     /// After a request for the first op, the second op fails with the third, a code.
     pub fail_after: Option<(String, String, String)>,
     /// Every request op, in order.
@@ -407,6 +410,10 @@ fn opheads(st: &mut State, rq: &Value) -> Answer {
                 {
                     st.swapped_unstored.push(h.clone());
                 }
+            }
+            if let Some(dir) = st.readonly_after_swap.take() {
+                std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o555))
+                    .unwrap();
             }
             st.opheads = Some((generation + 1, swapped.clone()));
             Ok(json!({"gen": generation + 1, "heads": swapped}))

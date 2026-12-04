@@ -504,11 +504,11 @@ fn a_snapshot_over_a_checkout_that_did_not_finish_stops() {
         &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
     );
     let before = show(&old);
-    std::fs::set_permissions(&ws.mount, PermissionsExt::from_mode(0o555)).unwrap();
+    f.daemon.state.lock().unwrap().readonly_after_swap = Some(ws.mount.clone());
     assert!(!f.jj_try(&ws.mount, &["edit", "x"], &[]).0);
+    std::fs::set_permissions(&ws.mount, PermissionsExt::from_mode(0o755)).unwrap();
     f.jj(&ws.mount, &["undo", "--ignore-working-copy"]);
     let (ok, text) = f.jj_try(&ws.mount, &["status"], &[]);
-    std::fs::set_permissions(&ws.mount, PermissionsExt::from_mode(0o755)).unwrap();
     assert!(!ok && text.contains("update-stale"), "{text}");
     assert_eq!(follow(&f, &ws, &[])["skipped"], "stale");
     edit(&f, &ws, "mount");

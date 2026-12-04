@@ -438,19 +438,27 @@ impl MotteOpHeadsStore {
 }
 
 pub fn update_unsynced(repo: &Path, remove: &[String], add: Option<&str>) {
-    let _lock = marker_lock(repo);
-    update_unsynced_locked(repo, remove, add);
+    let Some(_lock) = marker_lock(repo) else {
+        return;
+    };
+    if let Err(e) = update_unsynced_locked(repo, remove, add) {
+        eprintln!("warning: cannot write the unsynced mark: {e}");
+    }
 }
 
-fn update_unsynced_locked(repo: &Path, remove: &[String], add: Option<&str>) {
-    let mut set = read_unsynced(repo);
+fn update_unsynced_locked(
+    repo: &Path,
+    remove: &[String],
+    add: Option<&str>,
+) -> std::io::Result<()> {
+    let mut set = read_unsynced(repo)?;
     set.retain(|h| !remove.contains(h));
     if let Some(h) = add
         && !set.iter().any(|s| s == h)
     {
         set.push(h.to_owned());
     }
-    write_marker(repo, &set);
+    write_marker_result(repo, &set)
 }
 
 /// The marker file of the mount: the mount lives in the upper directory of the volume, so the
@@ -468,16 +476,23 @@ pub fn is_reserved_root(name: &str) -> bool {
     [".jj", ".git", MIRROR_FILE, MIRROR_TMP].contains(&name)
 }
 
-fn mount_of(repo: &Path) -> Option<PathBuf> {
-    let mount = std::fs::read(repo.join("store").join(MOUNT_FILE)).ok()?;
-    let mount = PathBuf::from(std::ffi::OsString::from_vec(mount));
-    mount.is_absolute().then_some(mount)
+fn mount_of(repo: &Path) -> std::io::Result<Option<PathBuf>> {
+    match std::fs::read(repo.join("store").join(MOUNT_FILE)) {
+        Ok(bytes) => {
+            let mount = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+            Ok(mount.is_absolute().then_some(mount))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Records the mount of the repo dir and moves the heads of a plain marker into the marker file
 /// of the mount. A failure is a warning, and the marker then stays where it is.
 pub fn start_unsynced(repo: &Path, mount: &Path) {
-    let _lock = marker_lock(repo);
+    let Some(_lock) = marker_lock(repo) else {
+        return;
+    };
     let pointer = repo.join("store").join(MOUNT_FILE);
     let staged = repo.join("store").join("mount.new");
     if let Err(e) = std::fs::write(&staged, mount.as_os_str().as_encoded_bytes())
@@ -486,22 +501,33 @@ pub fn start_unsynced(repo: &Path, mount: &Path) {
         eprintln!("warning: cannot record the mount of the repo: {e}");
         return;
     }
-    write_marker(repo, &read_unsynced(repo));
+    if let Ok(set) = read_unsynced(repo) {
+        write_marker(repo, &set);
+    }
 }
 
 /// The unsynced heads of the repo dir.
-pub fn read_unsynced(repo: &Path) -> Vec<String> {
+pub fn read_unsynced(repo: &Path) -> std::io::Result<Vec<String>> {
+    let lines = |path: PathBuf| -> std::io::Result<Vec<String>> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e),
+        }
+    };
     let mut set = Vec::new();
-    if let Some(mount) = mount_of(repo) {
-        set = read_mirror(&mount).unwrap_or_default();
-    }
-    let plain = std::fs::read_to_string(repo.join(UNSYNCED_FILE)).unwrap_or_default();
-    for h in plain.lines().filter(|h| !h.is_empty()) {
-        if !set.iter().any(|s| s == h) {
-            set.push(h.to_owned());
+    if let Some(mount) = mount_of(repo)? {
+        let marked = lines(mount.join(MIRROR_FILE))?;
+        if marked.first().map(String::as_str) == Some(MIRROR_FORMAT) {
+            set.extend(marked.into_iter().skip(1).filter(|h| !h.is_empty()));
         }
     }
-    set
+    for h in lines(repo.join(UNSYNCED_FILE))? {
+        if !h.is_empty() && !set.contains(&h) {
+            set.push(h);
+        }
+    }
+    Ok(set)
 }
 
 /// The unsynced heads that the marker file of `mount` holds, or `None` when the mount has no
@@ -520,10 +546,9 @@ fn write_marker_to(mount: &Path, set: &[String]) -> std::io::Result<()> {
         .and_then(|()| std::fs::rename(&tmp, mount.join(MIRROR_FILE)))
 }
 
-/// Replaces the marker with `set` in one step. A failure is a warning. The caller holds the
-/// marker lock.
-fn write_marker(repo: &Path, set: &[String]) {
-    let written = match mount_of(repo) {
+/// Replaces the marker with `set` in one step. The caller holds the marker lock.
+fn write_marker_result(repo: &Path, set: &[String]) -> std::io::Result<()> {
+    match mount_of(repo)? {
         Some(mount) => write_marker_to(&mount, set).map(|()| {
             let _ = std::fs::remove_file(repo.join(UNSYNCED_FILE));
         }),
@@ -532,8 +557,13 @@ fn write_marker(repo: &Path, set: &[String]) {
             _ => Ok(()),
         },
         None => std::fs::write(repo.join(UNSYNCED_FILE), set.join("\n") + "\n"),
-    };
-    if let Err(e) = written {
+    }
+}
+
+/// Replaces the marker with `set`. A failure is a warning: the marker then keeps a head that it
+/// should have lost, which a rebuild reports and never hides.
+fn write_marker(repo: &Path, set: &[String]) {
+    if let Err(e) = write_marker_result(repo, set) {
         eprintln!("warning: cannot write the unsynced mark: {e}");
     }
 }
@@ -543,24 +573,56 @@ fn write_marker(repo: &Path, set: &[String]) {
 /// marker lock: a writer creates its head before it marks it under that lock, so every mark it
 /// reads names a head that existed before the read of the local heads.
 pub fn clear_drained(repo: &Path, swapped: &[String]) {
-    let _lock = marker_lock(repo);
+    let Some(_lock) = marker_lock(repo) else {
+        return;
+    };
     let Ok(local) = read_heads(repo) else { return };
-    let mut set = read_unsynced(repo);
+    let Ok(mut set) = read_unsynced(repo) else {
+        return;
+    };
     set.retain(|h| !(swapped.iter().any(|s| s == h) || !local.iter().any(|l| l == h)));
     write_marker(repo, &set);
 }
 
-/// Holds the advisory lock that serializes every edit of the marker. It comes after the op-heads
-/// lock, and the lock file stays. Without it the edit goes on, because a marker failure never
-/// fails a command.
-fn marker_lock(repo: &Path) -> Option<std::fs::File> {
+/// Takes the advisory lock that serializes every edit of the marker. It comes after the op-heads
+/// lock, and the lock file stays.
+fn lock_marker(repo: &Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(repo.join(MARKER_LOCK_FILE))
-        .and_then(|f| f.lock().map(|()| f));
-    file.map_err(|e| eprintln!("warning: cannot lock the unsynced mark: {e}"))
+        .open(repo.join(MARKER_LOCK_FILE))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// The lock of the marker for an edit that only removes heads or moves the marker: without the
+/// lock the edit is skipped with a warning, because an unlocked edit could drop a head that is in
+/// flight, and a marker that keeps a head over-reports.
+fn marker_lock(repo: &Path) -> Option<std::fs::File> {
+    lock_marker(repo)
+        .map_err(|e| eprintln!("warning: cannot lock the unsynced mark: {e}"))
         .ok()
+}
+
+impl MotteOpHeadsStore {
+    /// Records `new_id` in the unsynced marker and returns the lock of the marker, which the caller
+    /// holds until the local op head exists. A marker that cannot be written fails the update, so
+    /// no head joins the local op log without a mark.
+    fn write_ahead(
+        &self,
+        new_id: &OperationId,
+    ) -> Result<Option<std::fs::File>, OpHeadsStoreError> {
+        let Some(repo) = self.repo_dir() else {
+            return Ok(None);
+        };
+        let refuse = |e: std::io::Error| OpHeadsStoreError::Write {
+            new_op_id: new_id.clone(),
+            source: format!("cannot record the head in the unsynced mark: {e}").into(),
+        };
+        let lock = lock_marker(repo).map_err(refuse)?;
+        update_unsynced_locked(repo, &[], Some(&new_id.hex())).map_err(refuse)?;
+        Ok(Some(lock))
+    }
 }
 
 #[async_trait]
@@ -600,11 +662,7 @@ impl OpHeadsStore for MotteOpHeadsStore {
             }
             None => None,
         };
-        let in_flight = self.repo_dir().and_then(|repo| {
-            let lock = marker_lock(repo);
-            update_unsynced_locked(repo, &[], Some(&new_id.hex()));
-            lock
-        });
+        let in_flight = self.write_ahead(new_id)?;
         let local_write = self.local.update_op_heads(old_ids, new_id).await;
         drop(in_flight);
         local_write?;
@@ -1103,7 +1161,7 @@ mod marker_tests {
         )
         .unwrap();
         assert_eq!(read_mirror(&mount), None);
-        assert_eq!(read_unsynced(&repo), ["ab12"]);
+        assert_eq!(read_unsynced(&repo).unwrap(), ["ab12"]);
         update_unsynced(&repo, &[], Some("cd34"));
         assert_eq!(
             read_mirror(&mount),
@@ -1119,6 +1177,6 @@ mod marker_tests {
         std::fs::create_dir_all(repo.join("store")).unwrap();
         std::fs::write(repo.join(UNSYNCED_FILE), "ab12\n").unwrap();
         std::fs::write(repo.join("store").join(MOUNT_FILE), "").unwrap();
-        assert_eq!(read_unsynced(&repo), ["ab12"]);
+        assert_eq!(read_unsynced(&repo).unwrap(), ["ab12"]);
     }
 }
