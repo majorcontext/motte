@@ -1,0 +1,310 @@
+package upperstore
+
+import (
+	"io/fs"
+	"slices"
+	"strings"
+)
+
+// DirEntry is a name of a directory. A whiteout hides the entry of the base tree.
+type DirEntry struct {
+	Name     string
+	Unode    uint64
+	Kind     Kind
+	Whiteout bool
+}
+
+// Attr is the state of a node. Origin names the base path whose blob is the content, or whose directory the
+// node merges.
+type Attr struct {
+	Unode        uint64
+	Kind         Kind
+	Mode         uint32
+	Size         int64
+	Atime, Mtime int64
+	Origin       string
+	Target       string
+	Opaque       bool
+}
+
+// NewNode describes the node that Create makes.
+type NewNode struct {
+	Kind           Kind
+	Mode           uint32
+	Origin, Target string
+}
+
+// AttrUpdate lists the attributes that SetAttr changes. A change of Size to another value cuts or extends.
+type AttrUpdate struct {
+	Mode         *uint32
+	Size         *int64
+	Atime, Mtime *int64
+}
+
+// mutate runs one operation in this order: take the lock, check, append every record, apply,
+// release. A full segment is replaced before the lock is taken for good, so a group never spans segments.
+func (s *Store) mutate(prepare func() ([]payload, error)) error {
+	s.mu.RLock()
+	full := s.seg.size >= s.limit
+	s.mu.RUnlock()
+	if full {
+		if err := s.rotate(); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.failure(); err != nil {
+		return err
+	}
+	ps, err := prepare()
+	if err != nil || len(ps) == 0 {
+		return err
+	}
+	return s.commit(ps)
+}
+
+func (s *Store) Create(dir uint64, name string, nn NewNode) (uint64, error) {
+	var unode uint64
+	err := s.mutate(func() ([]payload, error) {
+		d, err := s.ix.dir(dir)
+		if err != nil {
+			return nil, err
+		}
+		if name == "" || nn.Kind < KindFile || nn.Kind > KindSpecial {
+			return nil, ErrInvalid
+		}
+		if e, ok := d.entries[name]; ok && !e.whiteout {
+			return nil, fs.ErrExist
+		}
+		if nn.Kind == KindFile && nn.Origin != "" {
+			if _, err := s.baseSize(nn.Origin); err != nil {
+				return nil, err
+			}
+		}
+		unode = s.ix.next
+		return []payload{createP{Dir: dir, Name: name, Unode: unode, Kind: nn.Kind, Mode: nn.Mode, Origin: nn.Origin, Target: nn.Target}}, nil
+	})
+	return unode, err
+}
+
+// Remove deletes an entry. With whiteout it also hides the entry of the base tree, and then the entry may be
+// absent from the upper.
+func (s *Store) Remove(dir uint64, name string, whiteout bool) error {
+	return s.mutate(func() ([]payload, error) {
+		d, err := s.ix.dir(dir)
+		if err != nil {
+			return nil, err
+		}
+		e, ok := d.entries[name]
+		if !ok || e.whiteout {
+			if !whiteout {
+				return nil, fs.ErrNotExist
+			}
+		} else if e.kind == KindDir && s.ix.nodes[e.unode].hasEntries() {
+			return nil, ErrNotEmpty
+		}
+		return []payload{removeP{Dir: dir, Name: name, Whiteout: whiteout}}, nil
+	})
+}
+
+func (n *node) hasEntries() bool {
+	for _, e := range n.entries {
+		if !e.whiteout {
+			return true
+		}
+	}
+	return false
+}
+
+// Rename moves an entry and replaces the target.
+func (s *Store) Rename(oldDir uint64, oldName string, newDir uint64, newName string) error {
+	return s.mutate(func() ([]payload, error) {
+		from, err := s.ix.dir(oldDir)
+		if err != nil {
+			return nil, err
+		}
+		to, err := s.ix.dir(newDir)
+		if err != nil {
+			return nil, err
+		}
+		src, ok := from.entries[oldName]
+		if !ok || src.whiteout || newName == "" {
+			return nil, fs.ErrNotExist
+		}
+		if oldDir == newDir && oldName == newName {
+			return nil, nil
+		}
+		if src.kind == KindDir && s.ix.within(newDir, src.unode) {
+			return nil, ErrInvalid
+		}
+		var replaced uint64
+		if dst, ok := to.entries[newName]; ok && !dst.whiteout {
+			if err := s.ix.canReplace(src, dst); err != nil {
+				return nil, err
+			}
+			replaced = dst.unode
+		}
+		return []payload{renameP{OldDir: oldDir, OldName: oldName, NewDir: newDir, NewName: newName, Replaced: replaced}}, nil
+	})
+}
+
+func (ix *index) within(unode, ancestor uint64) bool {
+	for ; unode != 0; unode = ix.nodes[unode].parent {
+		if unode == ancestor {
+			return true
+		}
+	}
+	return false
+}
+
+func (ix *index) canReplace(src, dst entry) error {
+	switch {
+	case src.kind == KindDir && dst.kind != KindDir:
+		return ErrNotDir
+	case src.kind != KindDir && dst.kind == KindDir:
+		return ErrNotFile
+	case dst.kind == KindDir && ix.nodes[dst.unode].hasEntries():
+		return ErrNotEmpty
+	}
+	return nil
+}
+
+// SetAttr changes attributes. A size change copies a base file up first, in the same operation.
+func (s *Store) SetAttr(unode uint64, u AttrUpdate) error {
+	return s.mutate(func() ([]payload, error) {
+		n := s.ix.nodes[unode]
+		if n == nil {
+			return nil, fs.ErrNotExist
+		}
+		p := setattrP{Unode: unode}
+		if u.Mode != nil {
+			p.Fields, p.Mode = p.Fields|attrMode, *u.Mode
+		}
+		if u.Atime != nil || u.Mtime != nil {
+			p.Fields, p.Atime, p.Mtime = p.Fields|attrTimes, n.atime, n.mtime
+			if u.Atime != nil {
+				p.Atime = *u.Atime
+			}
+			if u.Mtime != nil {
+				p.Mtime = *u.Mtime
+			}
+		}
+		var ps []payload
+		if u.Size != nil {
+			if n.kind != KindFile || *u.Size < 0 {
+				return nil, ErrInvalid
+			}
+			p.Fields, p.Size = p.Fields|attrSize, *u.Size
+			if *u.Size != n.size && n.needsCopyUp() {
+				cu, err := s.copyUp(n)
+				if err != nil {
+					return nil, err
+				}
+				ps = append(ps, cu)
+			}
+		}
+		return append(ps, p), nil
+	})
+}
+
+// Write stores p at off. A write over 1 MiB is several records of one operation.
+func (s *Store) Write(unode uint64, off int64, p []byte) error {
+	return s.mutate(func() ([]payload, error) {
+		n, err := s.ix.file(unode)
+		if err != nil || len(p) == 0 {
+			return nil, err
+		}
+		if off < 0 {
+			return nil, ErrInvalid
+		}
+		var ps []payload
+		if n.needsCopyUp() {
+			cu, err := s.copyUp(n)
+			if err != nil {
+				return nil, err
+			}
+			ps = append(ps, cu)
+		}
+		size := n.size
+		for rest := p; len(rest) > 0; {
+			k := min(len(rest), MaxWrite)
+			size = max(size, off+int64(k))
+			ps = append(ps, writeP{Unode: unode, Off: off, NewSize: size, Data: rest[:k]})
+			off, rest = off+int64(k), rest[k:]
+		}
+		return ps, nil
+	})
+}
+
+func (s *Store) SetXattr(unode uint64, name string, value []byte) error {
+	return s.mutate(func() ([]payload, error) {
+		if s.ix.nodes[unode] == nil {
+			return nil, fs.ErrNotExist
+		}
+		return []payload{xattrP{Unode: unode, Name: name, Value: value}}, nil
+	})
+}
+
+// SetOpaque makes a directory hide the base entries below it.
+func (s *Store) SetOpaque(dir uint64) error {
+	return s.mutate(func() ([]payload, error) {
+		if _, err := s.ix.dir(dir); err != nil {
+			return nil, err
+		}
+		return []payload{opaqueP{Dir: dir}}, nil
+	})
+}
+
+func (s *Store) Lookup(dir uint64, name string) (DirEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, err := s.ix.dir(dir)
+	if err != nil {
+		return DirEntry{}, err
+	}
+	e, ok := d.entries[name]
+	if !ok {
+		return DirEntry{}, fs.ErrNotExist
+	}
+	return DirEntry{Name: name, Unode: e.unode, Kind: e.kind, Whiteout: e.whiteout}, nil
+}
+
+// ReadDir lists the upper entries of a directory by name.
+func (s *Store) ReadDir(dir uint64) ([]DirEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, err := s.ix.dir(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DirEntry, 0, len(d.entries))
+	for name, e := range d.entries {
+		out = append(out, DirEntry{Name: name, Unode: e.unode, Kind: e.kind, Whiteout: e.whiteout})
+	}
+	slices.SortFunc(out, func(a, b DirEntry) int { return strings.Compare(a.Name, b.Name) })
+	return out, nil
+}
+
+func (s *Store) GetAttr(unode uint64) (Attr, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := s.ix.nodes[unode]
+	if n == nil {
+		return Attr{}, fs.ErrNotExist
+	}
+	return Attr{Unode: unode, Kind: n.kind, Mode: n.mode, Size: n.size, Atime: n.atime, Mtime: n.mtime,
+		Origin: n.origin, Target: n.target, Opaque: n.opaque}, nil
+}
+
+// GetXattr returns the value of an extended attribute and whether the node has it.
+func (s *Store) GetXattr(unode uint64, name string) ([]byte, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := s.ix.nodes[unode]
+	if n == nil {
+		return nil, false, fs.ErrNotExist
+	}
+	v, ok := n.xattrs[name]
+	return slices.Clone(v), ok, nil
+}

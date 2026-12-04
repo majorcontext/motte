@@ -86,14 +86,14 @@ func resize(b []byte, n int64) []byte {
 	return append(b, make([]byte, n-int64(len(b)))...)
 }
 
-// CrashAt arms a crash at the nth call of Point, or of the torn write inside a WriteAt, counted from now.
+// CrashAt arms a crash at the nth call of Point, or of the torn write inside a WriteAt, counted from the call.
 func (d *FakeDisk) CrashAt(n int, mode CrashMode, seed int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.armed, d.mode, d.seed = len(d.hits)+n, mode, seed
 }
 
-// Crash stops the disk now.
+// Crash stops the disk at once.
 func (d *FakeDisk) Crash(mode CrashMode, seed int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
