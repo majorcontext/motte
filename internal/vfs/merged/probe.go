@@ -139,6 +139,8 @@ func (f *FS) same(s *slot) bool {
 	}
 	e, err := f.st.Lookup(u, s.name)
 	switch {
+	case errors.Is(err, upperstore.ErrDirGone):
+		return false
 	case err != nil:
 		return !s.fd.upper && !s.fd.whiteout
 	case e.Whiteout:
