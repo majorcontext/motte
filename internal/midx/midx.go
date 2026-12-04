@@ -315,6 +315,10 @@ func (d *Dir) Lookup(ctx context.Context, s SHA, ord int, fetch Fetch) (Record, 
 	return Record{}, false, nil
 }
 
+// FetchWindow is the most blocks that one call of FetchMany asks for, so a lookup of many names holds only the blocks of
+// one window.
+const FetchWindow = 16
+
 // FetchMany returns the records of the blocks in idx, in the same order.
 type FetchMany func(ctx context.Context, idx []int) ([][]byte, error)
 
@@ -354,25 +358,30 @@ func (d *Dir) LookupManyPos(ctx context.Context, shas []SHA, fetch FetchMany) ([
 	if len(at) == 0 {
 		return recs, found, pos, nil
 	}
-	data, err := fetch(ctx, blocks)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	b := 0
-	for k, i := range at {
-		want := Record{SHA: shas[i]}
-		for blocks[b] < of[k] {
-			b++
+	k := 0
+	for w := 0; w < len(blocks); w += FetchWindow {
+		win := blocks[w:min(w+FetchWindow, len(blocks))]
+		data, err := fetch(ctx, win)
+		if err != nil {
+			return nil, nil, nil, err
 		}
-		blk := data[b]
-		if len(blk)%RecordSize != 0 {
-			return nil, nil, nil, ErrCorrupt
-		}
-		n := len(blk) / RecordSize
-		j := sort.Search(n, func(j int) bool { return getRecord(blk[RecordSize*j:]).compare(want) >= 0 })
-		if j < n {
-			if r := getRecord(blk[RecordSize*j:]); r.SHA == shas[i] {
-				recs[i], found[i], pos[i] = r, true, of[k]*BlockRecords+j
+		b := 0
+		for ; k < len(at) && of[k] <= win[len(win)-1]; k++ {
+			i := at[k]
+			want := Record{SHA: shas[i]}
+			for win[b] < of[k] {
+				b++
+			}
+			blk := data[b]
+			if len(blk)%RecordSize != 0 {
+				return nil, nil, nil, ErrCorrupt
+			}
+			n := len(blk) / RecordSize
+			j := sort.Search(n, func(j int) bool { return getRecord(blk[RecordSize*j:]).compare(want) >= 0 })
+			if j < n {
+				if r := getRecord(blk[RecordSize*j:]); r.SHA == shas[i] {
+					recs[i], found[i], pos[i] = r, true, of[k]*BlockRecords+j
+				}
 			}
 		}
 	}

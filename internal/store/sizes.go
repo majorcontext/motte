@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"slices"
+	"sync"
 
 	"golang.org/x/sync/errgroup"
 
@@ -211,25 +212,36 @@ func (v *view) storedSizes(ctx context.Context, e midx.Entry, pos []int) []uint3
 		}
 		return out
 	}
-	at := map[int]int{}
+	seen := map[int]bool{}
 	var blocks []int
 	for _, p := range pos {
-		if b := p / midx.BlockRecords; at[b] == 0 {
+		if b := p / midx.BlockRecords; !seen[b] {
+			seen[b] = true
 			blocks = append(blocks, b)
-			at[b] = len(blocks)
 		}
 	}
-	data := make([][]byte, len(blocks))
-	var g errgroup.Group
-	g.SetLimit(readWorkers)
-	for k, b := range blocks {
-		g.Go(func() error { data[k] = v.s.sizeBlock(ctx, v.prefix, e, b); return nil })
-	}
-	_ = g.Wait()
-	for k, p := range pos {
-		blk := data[at[p/midx.BlockRecords]-1]
-		if j := p % midx.BlockRecords; 4*j+4 <= len(blk) {
-			out[k] = midx.ValueAt(blk, j)
+	slices.Sort(blocks)
+	for w := 0; w < len(blocks); w += midx.FetchWindow {
+		win := blocks[w:min(w+midx.FetchWindow, len(blocks))]
+		data := make(map[int][]byte, len(win))
+		var mu sync.Mutex
+		var g errgroup.Group
+		g.SetLimit(readWorkers)
+		for _, b := range win {
+			g.Go(func() error {
+				blk := v.s.sizeBlock(ctx, v.prefix, e, b)
+				mu.Lock()
+				data[b] = blk
+				mu.Unlock()
+				return nil
+			})
+		}
+		_ = g.Wait()
+		for k, p := range pos {
+			blk, ok := data[p/midx.BlockRecords]
+			if j := p % midx.BlockRecords; ok && 4*j+4 <= len(blk) {
+				out[k] = midx.ValueAt(blk, j)
+			}
 		}
 	}
 	return out

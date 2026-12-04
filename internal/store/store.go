@@ -88,6 +88,7 @@ const (
 	// of that prefetch. The headers of a batch must fit the read-ahead buffer of the request, aheadKeep, so the batch
 	// stays well under it.
 	sizeBatch   = 512
+	sizeGroups  = 4
 	sizeWorkers = 64
 )
 
@@ -1166,9 +1167,19 @@ func (v *view) fillSizes(ctx context.Context, trees []Tree) error {
 	slices.SortFunc(sorted, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
 	sorted = slices.Compact(sorted)
 	sizes := make(map[gitpack.SHA]int64, len(sorted))
+	var mu sync.Mutex
+	var g errgroup.Group
+	g.SetLimit(sizeGroups)
 	for from := 0; from < len(sorted); from += sizeBatch {
-		maps.Copy(sizes, v.indexedSizes(ctx, sorted[from:min(from+sizeBatch, len(sorted))]))
+		g.Go(func() error {
+			found := v.indexedSizes(ctx, sorted[from:min(from+sizeBatch, len(sorted))])
+			mu.Lock()
+			maps.Copy(sizes, found)
+			mu.Unlock()
+			return nil
+		})
 	}
+	_ = g.Wait()
 	blobs = slices.DeleteFunc(blobs, func(sha gitpack.SHA) bool { _, ok := sizes[sha]; return ok })
 	rd := newReader(v)
 	for from := 0; from < len(blobs); from += sizeBatch {

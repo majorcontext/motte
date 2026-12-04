@@ -226,3 +226,46 @@ func TestASizeFileRefusesACorruptBlock(t *testing.T) {
 		t.Error("a block with a flipped bit passed its CRC")
 	}
 }
+
+// TestALookupOfManyNamesAsksForFewBlocksAtATime: a lookup that holds every block that it needs holds a block for each
+// 256 names, so a batch of names must ask in windows and release each window.
+func TestALookupOfManyNamesAsksForFewBlocksAtATime(t *testing.T) {
+	t.Parallel()
+	var recs []Record
+	for i := range 6000 {
+		recs = append(recs, Record{SHA: sha(i), Off: uint32(12 + i)})
+	}
+	b := NewBuilder(packs(1), len(recs))
+	for _, r := range sorted(recs) {
+		if err := b.Add(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, fetch := open(t, l)
+	names := make([]SHA, len(recs))
+	for i, r := range recs {
+		names[i] = r.SHA
+	}
+	slices.SortFunc(names, func(a, b SHA) int { return bytes.Compare(a[:], b[:]) })
+	most, asked := 0, 0
+	got, found, err := d.LookupMany(t.Context(), names, func(ctx context.Context, idx []int) ([][]byte, error) {
+		most, asked = max(most, len(idx)), asked+len(idx)
+		out := make([][]byte, len(idx))
+		for k, i := range idx {
+			out[k], _ = fetch(ctx, i)
+		}
+		return out, nil
+	})
+	if err != nil || asked <= FetchWindow || most > FetchWindow {
+		t.Fatalf("LookupMany asked for %d blocks, at most %d at a time, err %v; want more than %d in all and at most %d at a time", asked, most, err, FetchWindow, FetchWindow)
+	}
+	for i, n := range names {
+		if want, ok, _ := d.Lookup(t.Context(), n, -1, fetch); !found[i] || got[i] != want || !ok {
+			t.Fatalf("lookup of %x = %+v, %v; want %+v", n, got[i], found[i], want)
+		}
+	}
+}
