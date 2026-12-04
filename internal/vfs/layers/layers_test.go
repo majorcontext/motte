@@ -341,7 +341,7 @@ func (f *secondRead) Open(name string) (fs.File, error) {
 	f.opens[name]++
 	n := f.opens[name]
 	f.mu.Unlock()
-	if name == f.path && n == 2 {
+	if name == f.path && n >= 2 {
 		return fstest.MapFS{name: {Data: f.alter(f.MapFS[name].Data)}}.Open(name)
 	}
 	return f.MapFS.Open(name)

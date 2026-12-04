@@ -30,7 +30,8 @@ var (
 // Store is the part of the object store that a pack needs. A PutObjects call that fails may have stored a prefix of its
 // objects, because an adapter splits a batch into requests, and each request stores all its objects or none. A pack
 // puts every blob before any tree, and every tree after the trees below it, in that order within a call, so any prefix
-// that the store holds is closed: a tree that the store holds never names a missing object.
+// that the store holds is closed: a tree that the store holds never names a missing object. PutBlob can return before it
+// stops reading r, so the caller never uses r again after a failure.
 type Store interface {
 	Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error)
 	PutObjects(ctx context.Context, objs []gitpack.Object) error
@@ -359,12 +360,24 @@ func (p *packer) large(ctx context.Context, n *node) error {
 	defer func() { _ = again.Close() }()
 	second := newChecked(ctx, again, n.size, n.sha)
 	if err := p.st.PutBlob(ctx, n.sha, n.size, io.LimitReader(second, n.size)); err != nil {
-		if ctx.Err() == nil && errors.Is(second.verify(n.path), ErrChanged) {
+		if ctx.Err() == nil && p.differs(ctx, n) {
 			return fmt.Errorf("%w: %s", ErrChanged, n.path)
 		}
 		return err
 	}
 	return second.verify(n.path)
+}
+
+// differs reads the file again through a handle of its own and reports whether its length or hash differ from the first
+// read. The store client may still read the handle of the failed upload after it returned, so no state is shared.
+func (p *packer) differs(ctx context.Context, n *node) bool {
+	f, err := p.fsys.Open(n.path)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	defer func() { _ = f.Close() }()
+	c := newChecked(ctx, f, n.size, n.sha)
+	return errors.Is(c.verify(n.path), ErrChanged)
 }
 
 // sink batches objects for the store. A batch never passes batchBytes or the object limit, except one object alone.
