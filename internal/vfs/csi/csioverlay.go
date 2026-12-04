@@ -90,6 +90,7 @@ type layer struct {
 	stop    func()
 	mounted bool
 	extra   []*layerMount
+	cache   *store.Cache
 }
 
 // release unmounts the FUSE lower, stops the control socket and closes the VFS. It never touches the overlay.
@@ -119,6 +120,9 @@ func (y *layer) release(m mounter, dir string) error {
 		_ = y.l.Close()
 	}
 	y.lower.close()
+	if y.cache != nil {
+		_ = y.cache.Close()
+	}
 	return nil
 }
 
@@ -422,17 +426,23 @@ func (p *NodePlugin) mountVolume(ctx context.Context, req *csi.NodePublishVolume
 	}}
 	cacheDir := filepath.Join(p.StateDir, "cache")
 	cache := store.NewCache(st, cacheDir)
+	if err := cache.UseSegments(); err != nil {
+		return nil, status.Errorf(codes.Internal, "node cache: %v", err)
+	}
 	ll, err := m.openLower(ctx, lower.Config{
 		Store: st, CacheDir: cacheDir, UpperDir: o.upper, Base: base,
 		UID: p.UID, GID: p.GID, Cache: cache, Clock: p.Clock, Telemetry: tel,
 	}, epoch)
+	if err != nil {
+		_ = cache.Close()
+	}
 	if errors.Is(err, store.ErrGrantRefused) {
 		return nil, status.Errorf(codes.PermissionDenied, "open %s: %v", pub.Repo, err)
 	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "open %s: %v", pub.Repo, err)
 	}
-	y := &layer{lower: ll}
+	y := &layer{lower: ll, cache: cache}
 	undo := func(err error) (*volume, error) {
 		if rerr := y.release(m, o.lower); rerr != nil {
 			tel.LogError(ctx, "undo of a failed publish", rerr)

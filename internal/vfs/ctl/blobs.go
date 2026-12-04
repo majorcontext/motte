@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"os"
+	"io"
 
 	"github.com/majorcontext/motte/internal/gitpack"
 )
@@ -26,20 +26,22 @@ func (s *Server) getBlobs(ctx context.Context, names []string, maxSize int64) an
 	var at []int
 	r := blobReply{large: []int{}}
 	for i, sha := range shas {
-		if !s.Cache.HasBlob(sha) {
+		f, ok := s.Cache.OpenHeld(sha)
+		if !ok {
 			missing, at = append(missing, sha), append(at, i)
 			continue
 		}
-		st, err := os.Stat(s.Cache.BlobPath(sha))
-		if err == nil && r.skip(i, st.Size(), maxSize) {
+		if r.skip(i, f.N, maxSize) {
+			f.Close()
 			continue
 		}
-		if err == nil && r.total > maxBlobBatch {
+		if r.total > maxBlobBatch {
+			f.Close()
 			return tooLarge
 		}
-		if err == nil {
-			blobs[i], err = os.ReadFile(s.Cache.BlobPath(sha))
-		}
+		blobs[i] = make([]byte, f.N)
+		_, err := io.ReadFull(io.NewSectionReader(f.F, f.Off, f.N), blobs[i])
+		f.Close()
 		if err != nil {
 			return internal(err)
 		}

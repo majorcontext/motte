@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -98,6 +99,7 @@ type segStore struct {
 
 	verified sync.Map
 	lastScan atomic.Int64
+	lastPut  time.Time
 }
 
 // refreshDue lists the directory for new sealed segments of other processes, at most once in each second, and reports
@@ -129,6 +131,78 @@ type SegHandle struct {
 func (h SegHandle) Close() {
 	if h.seg.refs.Add(-1) == 0 && h.seg.closing.Load() {
 		h.seg.release()
+	}
+}
+
+type sharedSegs struct {
+	s *segStore
+	n int
+}
+
+var segRegistry = struct {
+	mu sync.Mutex
+	m  map[string]*sharedSegs
+}{m: map[string]*sharedSegs{}}
+
+// acquireSegStore returns the one store of the process for dir, so that the caches of the workspaces of a node write
+// one active segment and see each other's blobs at once.
+func acquireSegStore(dir string) (*segStore, error) {
+	segRegistry.mu.Lock()
+	defer segRegistry.mu.Unlock()
+	if e, ok := segRegistry.m[dir]; ok {
+		e.n++
+		return e.s, nil
+	}
+	s, err := openSegStore(dir)
+	if err != nil {
+		return nil, err
+	}
+	segRegistry.m[dir] = &sharedSegs{s, 1}
+	return s, nil
+}
+
+func releaseSegStore(s *segStore) error {
+	segRegistry.mu.Lock()
+	defer segRegistry.mu.Unlock()
+	e := segRegistry.m[s.dir]
+	if e == nil || e.s != s {
+		return nil
+	}
+	if e.n--; e.n > 0 {
+		return nil
+	}
+	delete(segRegistry.m, s.dir)
+	return s.Close()
+}
+
+// SealIdle seals the active segment of each store of the process that no write has touched for idle, so that the other
+// processes of the node can read its blobs.
+func SealIdle(now time.Time, idle time.Duration) {
+	segRegistry.mu.Lock()
+	defer segRegistry.mu.Unlock()
+	for _, e := range segRegistry.m {
+		e.s.sealIdle(now, idle)
+	}
+}
+
+func SealIdleEvery(ctx context.Context, every, idle time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			SealIdle(now, idle)
+		}
+	}
+}
+
+func (s *segStore) sealIdle(now time.Time, idle time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active != nil && len(s.active.recs) > 0 && now.Sub(s.lastPut) >= idle {
+		_ = s.sealLocked()
 	}
 }
 
@@ -344,6 +418,7 @@ func (s *segStore) Put(items []segBlob) (int64, error) {
 			fresh = append(fresh, it)
 		}
 	}
+	s.lastPut = time.Now()
 	var wrote int64
 	for len(fresh) > 0 {
 		if s.active == nil {

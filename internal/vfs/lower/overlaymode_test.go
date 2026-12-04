@@ -71,7 +71,7 @@ var (
 func TestOverlayModeAnswersEROFS(t *testing.T) {
 	t.Parallel()
 	v, _ := overlayFixture(t)
-	n, h, ctx := &Node{v: v}, &fhandle{v: v, fd: -1}, t.Context()
+	n, h, ctx := &Node{v: v}, &fhandle{v: v}, t.Context()
 	for name, call := range map[string]func() syscall.Errno{
 		"Mkdir":    func() syscall.Errno { _, e := n.Mkdir(ctx, "x", 0o755, &fuse.EntryOut{}); return e },
 		"Symlink":  func() syscall.Errno { _, e := n.Symlink(ctx, "t", "x", &fuse.EntryOut{}); return e },

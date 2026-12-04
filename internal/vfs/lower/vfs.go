@@ -21,9 +21,10 @@ import (
 )
 
 type VFS struct {
-	cfg   Config
-	c     *store.Cache
-	mtime time.Time
+	cfg      Config
+	c        *store.Cache
+	ownCache bool
+	mtime    time.Time
 
 	base     gitpack.SHA
 	rootTree *store.Tree
@@ -52,7 +53,7 @@ func New(ctx context.Context, cfg Config) (*VFS, error) {
 	return v, err
 }
 
-func open(ctx context.Context, cfg Config) (*VFS, error) {
+func open(ctx context.Context, cfg Config) (_ *VFS, rerr error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
@@ -65,6 +66,17 @@ func open(ctx context.Context, cfg Config) (*VFS, error) {
 	}
 	if v.c == nil {
 		v.c = store.NewCache(cfg.Store, cfg.CacheDir)
+		if cfg.CacheDir != "" {
+			if err := v.c.UseSegments(); err != nil {
+				return nil, err
+			}
+			v.ownCache = true
+			defer func() {
+				if rerr != nil {
+					_ = v.c.Close()
+				}
+			}()
+		}
 	}
 	v.c.Tel = cfg.Telemetry
 	tree, when := cfg.Tree, cfg.TreeTime
@@ -98,6 +110,9 @@ func open(ctx context.Context, cfg Config) (*VFS, error) {
 func (v *VFS) Close() {
 	v.cancelStats()
 	v.emitStats(true)
+	if v.ownCache {
+		_ = v.c.Close()
+	}
 }
 
 // view is the state of one path in the base tree.

@@ -31,9 +31,17 @@ type Cache struct {
 	PrefetchB   int64
 	// WriteWorkers is the number of files that a batch writes at the same time.
 	WriteWorkers int
+	// Pipeline is the number of batches that a miss reads in the background after its own, in the order of the read-ahead.
+	Pipeline int
 
-	dirs sync.Map
-	segs *segStore
+	dirs     sync.Map
+	segs     *segStore
+	closed   atomic.Bool
+	noStream atomic.Bool
+	bgOnce   sync.Once
+	bgWG     sync.WaitGroup
+	bg       chan struct{}
+	stop     chan struct{}
 
 	mu       sync.Mutex
 	trees    map[gitpack.SHA]*Tree
@@ -48,7 +56,7 @@ type Cache struct {
 
 func NewCache(st Store, dir string) *Cache {
 	return &Cache{
-		Store: st, Dir: dir, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8,
+		Store: st, Dir: dir, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8, Pipeline: 5,
 		trees:    map[gitpack.SHA]*Tree{},
 		treeWait: map[gitpack.SHA]chan struct{}{},
 		have:     map[gitpack.SHA]struct{}{},
@@ -151,7 +159,7 @@ func (c *Cache) held(e Entry) bool {
 // directory seg of the cache, and not one file each. A caller that wants a file for such a blob gets one that the cache
 // makes from the segment.
 func (c *Cache) UseSegments() error {
-	g, err := openSegStore(filepath.Join(c.Dir, "seg"))
+	g, err := acquireSegStore(filepath.Join(c.Dir, "seg"))
 	if err != nil {
 		return err
 	}
@@ -159,12 +167,40 @@ func (c *Cache) UseSegments() error {
 	return nil
 }
 
-// Close seals the segment that the cache writes.
+// Close gives up the segments of the cache. The last cache of the process on a directory seals its segment and closes
+// the files when their last open blob is closed.
 func (c *Cache) Close() error {
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	c.initBackground()
+	close(c.stop)
+	c.mu.Lock()
+	c.mu.Unlock()
+	c.bgWG.Wait()
 	if c.segs == nil {
 		return nil
 	}
-	return c.segs.Close()
+	return releaseSegStore(c.segs)
+}
+
+// OpenHeld opens the blob that the cache holds, and reports false for a blob that it lacks. It fetches nothing.
+func (c *Cache) OpenHeld(s gitpack.SHA) (BlobFile, bool) {
+	if c.segs != nil {
+		if h, ok := c.segs.Open(s); ok {
+			return BlobFile{h.F, h.Off, h.N, h.Close}, true
+		}
+	}
+	f, err := os.Open(c.BlobPath(s))
+	if err != nil {
+		return BlobFile{}, false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return BlobFile{}, false
+	}
+	return BlobFile{f, 0, fi.Size(), func() { _ = f.Close() }}, true
 }
 
 // Blob returns the path of the blob of e in the node cache, fetching it (plus read-ahead) if absent or if its file
@@ -269,7 +305,7 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 					return true
 				}
 				cands = append(cands, e)
-				return len(cands) < 2*c.PrefetchN
+				return len(cands) < (1+c.Pipeline)*c.PrefetchN
 			})
 		}
 		for i := 0; i < len(cands); {
@@ -283,31 +319,48 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 		c.mu.Lock()
 		if ch, ok := c.inflight[s]; ok {
 			c.mu.Unlock()
-			<-ch
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			continue
 		}
 		batch := []gitpack.SHA{s}
 		chs := map[gitpack.SHA]chan struct{}{s: make(chan struct{})}
 		c.inflight[s] = chs[s]
 		var bytes int64
-		for _, e := range cands {
-			if len(batch) >= c.PrefetchN || bytes >= c.PrefetchB {
-				break
+		ci := 0
+		take := func(batch *[]gitpack.SHA, chs map[gitpack.SHA]chan struct{}, bytes *int64) {
+			for ; ci < len(cands) && len(*batch) < c.PrefetchN && *bytes < c.PrefetchB; ci++ {
+				e := cands[ci]
+				_, have := c.have[e.SHA]
+				_, flying := c.inflight[e.SHA]
+				if have || flying {
+					continue
+				}
+				ch := make(chan struct{})
+				chs[e.SHA] = ch
+				c.inflight[e.SHA] = ch
+				*batch = append(*batch, e.SHA)
+				*bytes += e.Size
 			}
-			if _, ok := c.have[e.SHA]; ok {
-				continue
+		}
+		take(&batch, chs, &bytes)
+		if e.Size <= gitpack.MaxObjectBytes && !c.closed.Load() {
+			for range c.Pipeline {
+				if ci >= len(cands) || !c.acquireBackground() {
+					break
+				}
+				more, mchs, mbytes := []gitpack.SHA(nil), map[gitpack.SHA]chan struct{}{}, int64(0)
+				take(&more, mchs, &mbytes)
+				if len(more) == 0 {
+					<-c.bg
+					break
+				}
+				c.bgWG.Add(1)
+				go c.fetchBackground(ctx, more, mchs, mbytes)
 			}
-			if _, ok := c.inflight[e.SHA]; ok {
-				continue
-			}
-			if _, ok := chs[e.SHA]; ok {
-				continue
-			}
-			ch := make(chan struct{})
-			chs[e.SHA] = ch
-			c.inflight[e.SHA] = ch
-			batch = append(batch, e.SHA)
-			bytes += e.Size
 		}
 		c.mu.Unlock()
 
@@ -317,26 +370,82 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 		if e.Size > gitpack.MaxObjectBytes {
 			n, err = c.fetchLarge(ctx, s, e.Size)
 		} else {
-			n, err = c.fetchTraced(ctx, batch, bytes)
+			n, err = c.fetchTraced(ctx, batch, bytes, c.releaser(chs))
 		}
-		got := map[gitpack.SHA]bool{}
-		for _, h := range batch[:n] {
-			got[h] = true
-		}
-		c.mu.Lock()
-		for k, ch := range chs {
-			if got[k] {
-				c.have[k] = struct{}{}
-			}
-			delete(c.inflight, k)
-			close(ch)
-		}
-		c.mu.Unlock()
+		c.finish(chs, batch, n)
 		if err != nil {
 			return err
 		}
 		fetched = true
 	}
+}
+
+// releaser returns the function that wakes the readers of one blob of a batch as soon as the blob is stored, and takes
+// the blob out of chs, so that finish wakes only the blobs that are left.
+func (c *Cache) releaser(chs map[gitpack.SHA]chan struct{}) func(gitpack.SHA) {
+	return func(sha gitpack.SHA) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if ch, ok := chs[sha]; ok {
+			c.have[sha] = struct{}{}
+			delete(c.inflight, sha)
+			delete(chs, sha)
+			close(ch)
+		}
+	}
+}
+
+func (c *Cache) finish(chs map[gitpack.SHA]chan struct{}, batch []gitpack.SHA, n int) {
+	got := map[gitpack.SHA]bool{}
+	for _, h := range batch[:n] {
+		got[h] = true
+	}
+	c.mu.Lock()
+	for k, ch := range chs {
+		if got[k] {
+			c.have[k] = struct{}{}
+		}
+		delete(c.inflight, k)
+		close(ch)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Cache) initBackground() {
+	c.bgOnce.Do(func() {
+		c.bg = make(chan struct{}, max(c.Pipeline, 1))
+		c.stop = make(chan struct{})
+	})
+}
+
+func (c *Cache) acquireBackground() bool {
+	c.initBackground()
+	select {
+	case c.bg <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// fetchBackground outlives the request of the miss, so only Close ends it.
+func (c *Cache) fetchBackground(req context.Context, batch []gitpack.SHA, chs map[gitpack.SHA]chan struct{}, bytes int64) {
+	defer c.bgWG.Done()
+	defer func() { <-c.bg }()
+	ctx, cancel := context.WithCancel(context.WithoutCancel(req))
+	defer cancel()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-c.stop:
+			cancel()
+		case <-done:
+		}
+	}()
+	c.BlobMisses.Add(int64(len(batch)))
+	n, _ := c.fetchTraced(ctx, batch, bytes, c.releaser(chs))
+	c.finish(chs, batch, n)
 }
 
 func (c *Cache) size(s gitpack.SHA) int64 {
@@ -346,6 +455,9 @@ func (c *Cache) size(s gitpack.SHA) int64 {
 	}
 	return fi.Size()
 }
+
+// streamGroupBytes is the bytes of small blobs that a stream collects before it appends them to a segment.
+const streamGroupBytes = 256 << 10
 
 const tmpPrefix = ".tmp-"
 
@@ -360,12 +472,12 @@ func Tier2Bytes() int64 { return tier2Written.Load() }
 func SeedTier2Bytes(n int64) { tier2Written.Add(n) }
 
 // fetchTraced is fetchBlobs under the span of a read-ahead when the batch holds more than the wanted blob.
-func (c *Cache) fetchTraced(ctx context.Context, batch []gitpack.SHA, extraBytes int64) (int, error) {
+func (c *Cache) fetchTraced(ctx context.Context, batch []gitpack.SHA, extraBytes int64, stored func(gitpack.SHA)) (int, error) {
 	if len(batch) < 2 {
-		return c.fetchBlobs(ctx, batch)
+		return c.fetchBlobs(ctx, batch, stored)
 	}
 	ctx, sp := c.Tel.Start(ctx, "vfs.readahead", attribute.Int("files", len(batch)), attribute.Int64("bytes", extraBytes))
-	n, err := c.fetchBlobs(ctx, batch)
+	n, err := c.fetchBlobs(ctx, batch, stored)
 	sp.SetAttributes(attribute.Int("fetched", n), attribute.Bool("fell_back", err == nil && n < len(batch)))
 	tel.Finish(sp, err)
 	return n, err
@@ -373,7 +485,21 @@ func (c *Cache) fetchTraced(ctx context.Context, batch []gitpack.SHA, extraBytes
 
 // fetchBlobs reads batch and stores it in the node cache. When the store refuses the whole batch, it
 // retries the first blob alone; the read-ahead blobs are not worth failing the one that is wanted.
-func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA) (int, error) {
+func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA, stored func(gitpack.SHA)) (int, error) {
+	if bs, ok := c.Store.(BlobStreamBatcher); ok && c.segs != nil && !c.noStream.Load() {
+		n, err := c.streamBlobs(ctx, bs, batch, stored)
+		if err != nil && n == 0 && len(batch) > 1 && !errors.Is(err, ErrNoBlobStream) {
+			n, err = c.streamBlobs(ctx, bs, batch[:1], stored)
+		}
+		switch {
+		case errors.Is(err, ErrNoBlobStream):
+			c.noStream.Store(true)
+		case err != nil && n > 0:
+			return n, nil
+		default:
+			return n, err
+		}
+	}
 	n := len(batch)
 	data, err := c.Store.Blobs(ctx, batch)
 	if err != nil && n > 1 {
@@ -409,6 +535,56 @@ func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA) (int, error
 		return 0, err
 	}
 	return n, nil
+}
+
+// streamBlobs reads batch through the blob stream and stores each blob in the node cache as it arrives: a blob that a
+// segment holds goes in with the blobs that arrived with it, and the first blob goes in at once, so a reader of it does
+// not wait for the batch. It returns the number of blobs of the batch, from the first, that it stored.
+func (c *Cache) streamBlobs(ctx context.Context, bs BlobStreamBatcher, batch []gitpack.SHA, stored func(gitpack.SHA)) (int, error) {
+	var pending []segBlob
+	size, n := 0, 0
+	done := func(sha gitpack.SHA) {
+		n++
+		if stored != nil {
+			stored(sha)
+		}
+	}
+	flush := func() error {
+		wrote, err := c.segs.Put(pending)
+		tier2Written.Add(wrote)
+		if err != nil {
+			return err
+		}
+		for _, b := range pending {
+			done(b.sha)
+		}
+		pending, size = nil, 0
+		return nil
+	}
+	err := bs.StreamBlobs(ctx, batch, func(sha gitpack.SHA, data []byte) error {
+		if got := gitpack.Hash(gitpack.Blob, data); got != sha {
+			return fmt.Errorf("store: the blob answered for %s hashes to %s", sha, got)
+		}
+		if len(data) > SegmentBlobMax {
+			if err := flush(); err != nil {
+				return err
+			}
+			if err := c.writeBlob(sha, data); err != nil {
+				return err
+			}
+			done(sha)
+			return nil
+		}
+		pending, size = append(pending, segBlob{sha, data}), size+len(data)
+		if n == 0 || size >= streamGroupBytes {
+			return flush()
+		}
+		return nil
+	})
+	if ferr := flush(); err == nil {
+		err = ferr
+	}
+	return n, err
 }
 
 // CopyBlob streams the blob s of size bytes, or of the size that the store gives when size is negative, from st to w through the buffers of one copy and the hash that checks it,
@@ -455,7 +631,7 @@ func (c *Cache) File(ctx context.Context, s gitpack.SHA) (*os.File, error) {
 		if _, ok := c.Store.(BlobStreamer); ok {
 			_, err = c.fetchLarge(ctx, s, -1)
 		} else {
-			_, err = c.fetchBlobs(ctx, []gitpack.SHA{s})
+			_, err = c.fetchBlobs(ctx, []gitpack.SHA{s}, nil)
 		}
 		if err != nil {
 			return nil, err
@@ -605,11 +781,14 @@ func (c *Cache) ReadBlob(ctx context.Context, e Entry) ([]byte, error) {
 	if e.Size > gitpack.MaxObjectBytes {
 		return nil, fmt.Errorf("store: the blob %s has %d bytes, over the %d that a read holds in memory", e.SHA, e.Size, gitpack.MaxObjectBytes)
 	}
-	p, err := c.Blob(ctx, e, nil)
+	f, err := c.Open(ctx, e, nil)
 	if err != nil {
 		return nil, err
 	}
-	return os.ReadFile(p)
+	defer f.Close()
+	buf := make([]byte, f.N)
+	_, err = io.ReadFull(io.NewSectionReader(f.F, f.Off, f.N), buf)
+	return buf, err
 }
 
 // RemoveStrayTemps removes the temporary files that a dead writer left in dir. It keeps every temporary file that it
