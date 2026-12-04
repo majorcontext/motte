@@ -9,7 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/majorcontext/tools/testcount"
 
@@ -216,4 +220,91 @@ func TestACrashMidWriteLeavesNothingUnderTheNameOfABlob(t *testing.T) {
 	if err := store.Publish(c, sha, 1, func(w io.Writer) error { _, err := w.Write([]byte("x")); return err }); err != nil || !c.HasBlob(sha) {
 		t.Errorf("Publish after the crash = %v, HasBlob %v", err, c.HasBlob(sha))
 	}
+}
+
+type gateBlobs struct {
+	store.Store
+	blobs  map[gitpack.SHA][]byte
+	first  gitpack.SHA
+	hang   bool
+	calls  atomic.Int64
+	second chan struct{}
+	once   sync.Once
+	alone  atomic.Bool
+}
+
+func (s *gateBlobs) Blobs(ctx context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	s.calls.Add(1)
+	switch {
+	case shas[0] != s.first && s.hang:
+		<-ctx.Done()
+		return nil, ctx.Err()
+	case shas[0] != s.first:
+		s.once.Do(func() { close(s.second) })
+	case !s.hang:
+		select {
+		case <-s.second:
+		case <-time.After(time.Minute): //lint:allow wallclock this runs in the synctest bubble of the test that uses it
+			s.alone.Store(true)
+		}
+	}
+	out := make([][]byte, len(shas))
+	for i, h := range shas {
+		out[i] = s.blobs[h]
+	}
+	return out, nil
+}
+
+func pipelineFixture(t *testing.T, hang bool) (*store.Cache, *gateBlobs, func(yield func(store.Entry) bool)) {
+	st := &gateBlobs{blobs: map[gitpack.SHA][]byte{}, hang: hang, second: make(chan struct{})}
+	var es []store.Entry
+	for i := range 100 {
+		body := []byte(fmt.Sprintf("file %d", i))
+		sha := gitpack.Hash(gitpack.Blob, body)
+		st.blobs[sha] = body
+		es = append(es, store.Entry{Name: fmt.Sprint(i), Mode: 0o100644, SHA: sha, Size: int64(len(body))})
+	}
+	st.first = es[0].SHA
+	c := store.NewCache(st, t.TempDir())
+	c.PrefetchN, c.Pipeline = 10, 2
+	return c, st, func(yield func(store.Entry) bool) {
+		for _, e := range es[1:] {
+			if !yield(e) {
+				return
+			}
+		}
+	}
+}
+
+// TestAMissReadsTheNextBatchesWhileItReadsItsOwn: a walk over many files needs one batch after the other, so the cache
+// must ask for the batches that follow the batch of a miss before the first one has come back.
+func TestAMissReadsTheNextBatchesWhileItReadsItsOwn(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c, st, next := pipelineFixture(t, false)
+		if _, err := c.Blob(t.Context(), store.Entry{SHA: st.first, Size: int64(len("file 0"))}, next); err != nil {
+			t.Fatal(err)
+		}
+		if st.alone.Load() {
+			t.Error("the first batch was read alone: no later batch was asked for while it was read")
+		}
+		_ = c.Close()
+	})
+}
+
+// TestClosingTheCacheEndsTheBatchesThatStillRun: a build that ends must not leave reads of the store running, and a miss
+// starts at most Pipeline of them: the bubble of the test ends only when Close has ended them all.
+func TestClosingTheCacheEndsTheBatchesThatStillRun(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c, st, next := pipelineFixture(t, true)
+		if _, err := c.Blob(t.Context(), store.Entry{SHA: st.first, Size: int64(len("file 0"))}, next); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if got := st.calls.Load(); got != 3 {
+			t.Errorf("a miss made %d store calls, want its own and 2 in the background", got)
+		}
+		_ = c.Close()
+	})
 }
