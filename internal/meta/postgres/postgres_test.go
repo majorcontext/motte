@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/sync/errgroup"
 
@@ -212,5 +213,23 @@ func TestReplicasThatMigrateTogetherThroughAConcurrentBuildDoNotDeadlock(t *test
 	}
 	if err := g.Wait(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUserTokensWithEqualTimesOrderByIDInByteOrderWhateverTheCollation(t *testing.T) {
+	t.Parallel()
+	pool, ctx := pgtest.Pool(t, ""), t.Context()
+	if _, err := pool.Exec(ctx, `SELECT 'x' COLLATE "en-x-icu"`); err != nil {
+		if pgErr := (*pgconn.PgError)(nil); errors.As(err, &pgErr) && pgErr.Code == "42704" {
+			t.Skip("this PostgreSQL has no ICU collation en-x-icu")
+		}
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE user_tokens ALTER COLUMN id TYPE text COLLATE "en-x-icu"; INSERT INTO user_tokens (id, hash, principal, scope, repos, created_at) VALUES ('ut_B', 'h1', 'a@b', 'read', '{}', 'epoch'), ('ut_a', 'h2', 'a@b', 'read', '{}', 'epoch')`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := (&postgres.Store{Pool: pool}).UserTokens(ctx)
+	if err != nil || len(got) != 2 || got[0].ID != "ut_a" {
+		t.Fatalf("tokens = %+v, %v; want ut_a first, the byte order of SQLite and D1", got, err)
 	}
 }

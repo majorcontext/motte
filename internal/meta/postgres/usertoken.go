@@ -61,7 +61,7 @@ func (s *Store) UserTokenByHash(ctx context.Context, hash string) (meta.UserToke
 }
 
 func (s *Store) UserTokens(ctx context.Context) ([]meta.UserToken, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT `+userTokenColumns+` FROM user_tokens ORDER BY created_at DESC, id DESC`)
+	rows, err := s.Pool.Query(ctx, `SELECT `+userTokenColumns+` FROM user_tokens ORDER BY created_at DESC, id COLLATE "C" DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list user tokens: %w", err)
 	}
