@@ -12,18 +12,22 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/layers"
 	"github.com/majorcontext/motte/internal/vfs/store"
 	"github.com/majorcontext/motte/internal/vfs/tel"
-	"github.com/majorcontext/motte/internal/vfs/upperdir"
 )
 
 const defaultMaxLine = 64 << 20
+
+// Token is the opaque change token of a workspace. A consumer compares the text for equality.
+type Token interface {
+	String(boot string) string
+}
 
 // Workspace is the part of the protocol that the lower layer answers: the change token, the dirty set and the changes
 // of the upper directory against the base tree.
 type Workspace interface {
 	BaseTree() string
-	Token() (upperdir.Token, error)
-	Dirty(ctx context.Context) ([]DirtyEntry, upperdir.Token, error)
-	Changes(ctx context.Context) ([]ChangeEntry, upperdir.Token, error)
+	Token() (Token, error)
+	Dirty(ctx context.Context) ([]DirtyEntry, Token, error)
+	Changes(ctx context.Context) ([]ChangeEntry, Token, error)
 	Stats() Stats
 }
 
@@ -165,7 +169,7 @@ func readLine(r *bufio.Reader, max int) (line []byte, tooLong bool, err error) {
 	}
 }
 
-func (s *Server) tokenAnswer(tok upperdir.Token) tokenAnswer {
+func (s *Server) tokenAnswer(tok Token) tokenAnswer {
 	return tokenAnswer{Boot: bootID, Token: tok.String(bootID), BaseTree: s.Workspace.BaseTree()}
 }
 
