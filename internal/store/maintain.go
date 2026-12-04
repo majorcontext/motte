@@ -433,7 +433,7 @@ func (s *Service) mergeRun(ctx context.Context, repo Repo, layers []midx.Entry, 
 		}
 	}
 	if err := s.replace(ctx, repo, layers, []midx.Entry{entry}, retire); err != nil {
-		return err
+		return s.discard(ctx, repo, err, entry.Key, entry.Graph, entry.Sizes)
 	}
 	did.objects = int64(r.objects())
 	s.stats.mergeRuns.Add(1)
@@ -591,7 +591,11 @@ func (s *Service) compactRun(ctx context.Context, repo Repo, layers []midx.Entry
 		return err
 	}
 	if err := s.replace(ctx, repo, layers, entries, retire); err != nil {
-		return err
+		var keys []string
+		for _, e := range entries {
+			keys = append(keys, entryKeys(e)...)
+		}
+		return s.discard(ctx, repo, err, keys...)
 	}
 	did.bytes, did.objects = bytes, int64(objects)
 	s.stats.compactRuns.Add(1)

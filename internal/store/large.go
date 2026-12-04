@@ -80,7 +80,8 @@ func (s *Service) PutBlob(ctx context.Context, repo Repo, sha gitpack.SHA, size 
 	if err != nil || added {
 		return err
 	}
-	return s.index.RetireFiles(ctx, repo.String(), []string{pk.Key, pk.Idx}, s.clk.Now())
+	err = s.index.RetireFiles(ctx, repo.String(), []string{pk.Key, pk.Idx}, s.clk.Now())
+	return s.discard(ctx, repo, err, pk.Key, pk.Idx, zkey)
 }
 
 var errPackAbandoned = errors.New("store: the upload of the pack ended")

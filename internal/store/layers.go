@@ -420,7 +420,11 @@ func (q *manifestQueue) handoff() {
 // again, waits a random time that grows with the tries, and runs every function again. After manifestRetries lost swaps
 // the requests fail with ErrBusy, which the service answers with 503.
 func (s *Service) applyBatch(ctx context.Context, repo Repo, batch []*manifestReq) {
+	var combined *midx.Entry
 	finish := func(err error) {
+		if combined != nil {
+			_ = s.discard(ctx, repo, err, combined.Key, combined.Sizes)
+		}
 		for _, r := range batch {
 			if r.err == nil {
 				r.err = err
@@ -429,7 +433,6 @@ func (s *Service) applyBatch(ctx context.Context, repo Repo, batch []*manifestRe
 		}
 	}
 	step := batch[0].step
-	var combined *midx.Entry
 	if adds := groupOf(addsOf(batch)); len(adds) >= 2 {
 		if e, err := s.combineAdds(ctx, repo, adds); err == nil {
 			combined = &e
@@ -563,7 +566,7 @@ func (s *Service) addPack(ctx context.Context, repo Repo, pk midx.Pack, idx []by
 		r.add = &pendingAdd{entry: e, idx: idx, zfile: zfile}
 	}
 	if err := s.queueManifest(ctx, repo, r); err != nil {
-		return false, err
+		return false, s.discard(ctx, repo, err, append(entryKeys(e), pk.FileKey(), pk.IdxKey())...)
 	}
 	s.mergeTail(ctx, repo)
 	return added, nil

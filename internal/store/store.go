@@ -318,15 +318,7 @@ func repoPrefix(r Repo) (string, error) {
 }
 
 func (s *Service) PutOp(ctx context.Context, ws string, kind OpKind, id string, data []byte) error {
-	key, err := opKey(ws, kind, id)
-	if err != nil {
-		return err
-	}
-	if len(data) > MaxOpBytes {
-		return ErrTooLarge
-	}
-	_, err = s.st.Create(ctx, key, data)
-	return err
+	return s.PutOpLive(ctx, ws, kind, id, data, nil)
 }
 
 func (s *Service) GetOp(ctx context.Context, ws string, kind OpKind, id string) ([]byte, error) {
