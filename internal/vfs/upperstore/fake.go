@@ -49,6 +49,7 @@ type FakeDisk struct {
 	seed    int64
 	hits    []string
 	fine    bool
+	open    int
 	hook    func(string)
 }
 
@@ -273,6 +274,7 @@ func (d *FakeDisk) newFileLocked(parent *fakeDir, name string) *fakeFile {
 	d.nextIno++
 	d.inodes[d.nextIno] = &fakeInode{}
 	parent.live[name] = d.nextIno
+	d.open++
 	return &fakeFile{d: d, ino: d.nextIno, gen: d.gen}
 }
 
@@ -288,6 +290,7 @@ func (d *FakeDisk) Open(path string) (File, error) {
 	if !ok || ino < 0 {
 		return nil, fs.ErrNotExist
 	}
+	d.open++
 	return &fakeFile{d: d, ino: ino, gen: d.gen}, nil
 }
 
@@ -372,6 +375,7 @@ func (d *FakeDisk) Lock(path string) (io.Closer, error) {
 	}
 	if _, ok := parent.live[filepath.Base(path)]; !ok {
 		d.newFileLocked(parent, filepath.Base(path))
+		d.open--
 	}
 	d.locks[path] = true
 	gen := d.gen
@@ -390,9 +394,10 @@ type closerFunc func() error
 func (f closerFunc) Close() error { return f() }
 
 type fakeFile struct {
-	d   *FakeDisk
-	ino int
-	gen int
+	d      *FakeDisk
+	ino    int
+	gen    int
+	closed bool
 }
 
 func (f *fakeFile) inode() (*fakeInode, error) {
@@ -487,4 +492,19 @@ func (f *fakeFile) Size() (int64, error) {
 	return int64(len(in.live)), nil
 }
 
-func (f *fakeFile) Close() error { return nil }
+func (f *fakeFile) Close() error {
+	f.d.mu.Lock()
+	defer f.d.mu.Unlock()
+	if !f.closed {
+		f.closed = true
+		f.d.open--
+	}
+	return nil
+}
+
+// OpenFiles counts the files that were opened or created and not closed.
+func (d *FakeDisk) OpenFiles() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.open
+}

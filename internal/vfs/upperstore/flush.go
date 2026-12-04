@@ -101,6 +101,9 @@ func (s *Store) rotate() error {
 	defer s.flushMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
 	if s.seg.size < s.limit {
 		return nil
 	}
@@ -115,6 +118,12 @@ func (s *Store) newSegment(first uint64) error {
 	if err != nil {
 		return err
 	}
+	registered := false
+	defer func() {
+		if !registered {
+			f.Close()
+		}
+	}()
 	if _, err := f.WriteAt(encodeSegHeader(first), 0); err != nil {
 		return err
 	}
@@ -131,6 +140,7 @@ func (s *Store) newSegment(first uint64) error {
 		return err
 	}
 	s.useSegment(&segment{id: first, f: f, size: segHeader})
+	registered = true
 	return nil
 }
 

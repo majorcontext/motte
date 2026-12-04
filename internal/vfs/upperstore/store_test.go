@@ -61,7 +61,7 @@ func run(s *upperstore.Store, st step) error {
 	case "flush":
 		return s.Flush()
 	case "rename":
-		return s.Rename(root, st.name, root, st.to)
+		return s.Rename(root, st.name, root, st.to, st.whiteout)
 	case "remove":
 		return s.Remove(root, st.name, st.whiteout)
 	case "renamebase":
@@ -99,6 +99,9 @@ func (m *model) apply(st step) {
 	case "rename":
 		m.files[st.to] = f
 		delete(m.files, st.name)
+		if st.whiteout {
+			m.white[st.name] = true
+		}
 	case "remove":
 		delete(m.files, st.name)
 		m.white[st.name] = st.whiteout
@@ -460,7 +463,7 @@ func TestAPinnedNodeOutlivesItsRemovalUntilTheLastUnpin(t *testing.T) {
 	t.Parallel()
 	for name, drop := range map[string]func(s *upperstore.Store) error{
 		"remove":  func(s *upperstore.Store) error { return s.Remove(root, "f", false) },
-		"replace": func(s *upperstore.Store) error { return s.Rename(root, "g", root, "f") },
+		"replace": func(s *upperstore.Store) error { return s.Rename(root, "g", root, "f", false) },
 	} {
 		d := upperstore.NewFakeDisk()
 		s := openStore(t, d, "b1", 0, nil)
@@ -630,5 +633,113 @@ func TestCloseReturnsAFailureOfTheTimerFlush(t *testing.T) {
 	clk.Advance(200 * time.Millisecond).MustWait(context.Background())
 	if err := s.Close(); !errors.Is(err, upperstore.ErrCrashed) {
 		t.Fatalf("Close answered %v", err)
+	}
+}
+
+func TestRenameOfAPromotedBaseNodeLeavesAWhiteout(t *testing.T) {
+	t.Parallel()
+	script := []step{{op: "create", name: "f", origin: "o/abcd"}, w("f", 0, "z"), {op: "flush"}, {op: "rename", name: "f", to: "g", whiteout: true}}
+	sweep{script: script, lastOnly: true}.run(t)
+	if o := crashRun(t, script, upperstore.KeepAll, 0, 0, cfg{}); o.got != `f=whiteout g="zBCD"` {
+		t.Fatalf("got %q", o.got)
+	}
+}
+
+func TestShardOfAClosedStoreIsMadeDurableByTheNextOpen(t *testing.T) {
+	t.Parallel()
+	d, base := upperstore.NewFakeDisk(), &flakyBase{}
+	open := func(boot string) *upperstore.Store {
+		s, err := upperstore.Open(upperstore.Options{Disk: d, Dir: "/u", Base: base, BaseCommit: "c1", Boot: boot, Clock: quartz.NewMock(t)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open("b1")
+	f, _ := s.Create(root, "f", upperstore.NewNode{Kind: upperstore.KindFile, Origin: "o"})
+	base.fail.Store(true)
+	if err := s.Write(f, 1, []byte("zz")); err == nil {
+		t.Fatal("the copy-up of a failing blob succeeded")
+	}
+	base.fail.Store(false)
+	s.Close()
+	s = open("b2")
+	if err := errors.Join(s.Write(f, 1, []byte("zz")), s.Flush()); err != nil {
+		t.Fatal(err)
+	}
+	d.Crash(upperstore.DropUnflushed, 0)
+	d.Restart()
+	if got := storeDump(t, open("b3")); got != `f="AzzD"` {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestSegmentFromAKilledRotationIsMadeDurableByTheNextOpen(t *testing.T) {
+	t.Parallel()
+	script := []step{{op: "create", name: "f"}, {op: "create", name: "g"}}
+	probe := upperstore.NewFakeDisk()
+	s := openStore(t, probe, "b1", 64, nil)
+	start := len(probe.Hits())
+	for _, st := range script {
+		if err := run(s, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := slices.Index(probe.Hits()[start:], upperstore.PointBeforeDirFsync) + 1
+	d := upperstore.NewFakeDisk()
+	s = openStore(t, d, "b1", 64, nil)
+	d.CrashAt(n, upperstore.KeepAll, 0)
+	for _, st := range script {
+		if err := run(s, st); err != nil {
+			break
+		}
+	}
+	d.Restart()
+	s = openStore(t, d, "b2", 64, nil)
+	if err := errors.Join(run(s, step{op: "create", name: "h"}), s.Flush()); err != nil {
+		t.Fatal(err)
+	}
+	d.Crash(upperstore.DropUnflushed, 0)
+	d.Restart()
+	if got := storeDump(t, openStore(t, d, "b3", 64, nil)); !strings.Contains(got, `h=""`) {
+		t.Fatalf("the create after the restart is lost: %q", got)
+	}
+}
+
+func TestAClosedStoreRefusesMutationsAndRotation(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	s := openStore(t, d, "b1", 64, nil)
+	if err := run(s, step{op: "create", name: "f"}); err != nil {
+		t.Fatal(err)
+	}
+	segs, _ := d.ReadDir("/u/journal")
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(s, step{op: "create", name: "g"}); !errors.Is(err, upperstore.ErrClosed) {
+		t.Fatalf("create after Close: %v", err)
+	}
+	if after, _ := d.ReadDir("/u/journal"); len(after) != len(segs) {
+		t.Fatalf("a closed store rotated: %v", after)
+	}
+}
+
+func TestAFailedOpenClosesEveryFileItOpened(t *testing.T) {
+	t.Parallel()
+	for _, reopen := range []bool{false, true} {
+		d := upperstore.NewFakeDisk()
+		if reopen {
+			if err := openStore(t, d, "b1", 0, nil).Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d.CrashAt(1, upperstore.KeepAll, 0)
+		if _, err := upperstore.Open(upperstore.Options{Disk: d, Dir: "/u", Base: testBase, BaseCommit: "c1", Boot: "b2", Clock: quartz.NewMock(t)}); err == nil {
+			t.Fatalf("reopen %v: Open survived the crash", reopen)
+		}
+		if n := d.OpenFiles(); n != 0 {
+			t.Errorf("reopen %v: %d files left open", reopen, n)
+		}
 	}
 }

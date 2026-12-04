@@ -1,7 +1,6 @@
 package upperstore
 
 import (
-	"errors"
 	"io/fs"
 	"math"
 	"slices"
@@ -47,8 +46,11 @@ type AttrUpdate struct {
 // release. A full segment is replaced before the lock is taken for good, so a group never spans segments.
 func (s *Store) mutate(prepare func() ([]payload, error)) error {
 	s.mu.RLock()
-	full := s.seg.size >= s.limit
+	full, closed := s.seg.size >= s.limit, s.closed
 	s.mu.RUnlock()
+	if closed {
+		return ErrClosed
+	}
 	if full {
 		if err := s.rotate(); err != nil {
 			return err
@@ -56,6 +58,9 @@ func (s *Store) mutate(prepare func() ([]payload, error)) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
 	if err := s.failure(); err != nil {
 		return err
 	}
@@ -132,8 +137,19 @@ func (n *node) hasEntries() bool {
 	return false
 }
 
-// Rename moves an entry and replaces the target.
-func (s *Store) Rename(oldDir uint64, oldName string, newDir uint64, newName string) error {
+// Rename moves an entry and replaces the target. When the old name is also in the base tree (inBase), the
+// operation leaves a whiteout there, so the base entry does not show again.
+func (s *Store) Rename(oldDir uint64, oldName string, newDir uint64, newName string, inBase bool) error {
+	return s.rename(oldDir, oldName, newDir, newName, nil, inBase)
+}
+
+// RenameBase moves an entry that only the base tree shows. In one operation it makes the entry in the upper at
+// its old name (nn names the base path), moves it, replaces the target, and leaves a whiteout at the old name.
+func (s *Store) RenameBase(oldDir uint64, oldName string, nn NewNode, newDir uint64, newName string) error {
+	return s.rename(oldDir, oldName, newDir, newName, &nn, true)
+}
+
+func (s *Store) rename(oldDir uint64, oldName string, newDir uint64, newName string, promote *NewNode, inBase bool) error {
 	return s.mutate(func() ([]payload, error) {
 		from, err := s.ix.dir(oldDir)
 		if err != nil {
@@ -143,17 +159,34 @@ func (s *Store) Rename(oldDir uint64, oldName string, newDir uint64, newName str
 		if err != nil {
 			return nil, err
 		}
-		if len(newName) > maxName {
+		if len(oldName) > maxName || len(newName) > maxName || newName == "" {
 			return nil, ErrTooBig
 		}
 		src, ok := from.entries[oldName]
-		if !ok || src.whiteout || newName == "" {
+		var ps []payload
+		switch {
+		case promote != nil && (ok && src.whiteout):
+			return nil, fs.ErrNotExist
+		case promote != nil && ok:
+			return nil, fs.ErrExist
+		case promote != nil:
+			if err := checkNew(oldName, *promote); err != nil {
+				return nil, err
+			}
+			if promote.Kind == KindFile && promote.Origin != "" {
+				if _, err := s.baseSize(promote.Origin); err != nil {
+					return nil, err
+				}
+			}
+			src = entry{kind: promote.Kind}
+			ps = append(ps, createP{Dir: oldDir, Name: oldName, Unode: s.ix.next, Kind: promote.Kind, Mode: promote.Mode, Origin: promote.Origin, Target: promote.Target})
+		case !ok || src.whiteout:
 			return nil, fs.ErrNotExist
 		}
 		if oldDir == newDir && oldName == newName {
 			return nil, nil
 		}
-		if src.kind == KindDir && s.ix.within(newDir, src.unode) {
+		if src.kind == KindDir && promote == nil && s.ix.within(newDir, src.unode) {
 			return nil, ErrInvalid
 		}
 		var replaced uint64
@@ -163,50 +196,11 @@ func (s *Store) Rename(oldDir uint64, oldName string, newDir uint64, newName str
 			}
 			replaced = dst.unode
 		}
-		return []payload{renameP{OldDir: oldDir, OldName: oldName, NewDir: newDir, NewName: newName, Replaced: replaced}}, nil
-	})
-}
-
-// RenameBase moves an entry that only the base tree shows. In one operation it makes the entry in the upper at
-// its old name (nn names the base path), moves it, replaces the target, and leaves a whiteout at the old name.
-func (s *Store) RenameBase(oldDir uint64, oldName string, nn NewNode, newDir uint64, newName string) error {
-	return s.mutate(func() ([]payload, error) {
-		from, err := s.ix.dir(oldDir)
-		if err != nil {
-			return nil, err
+		ps = append(ps, renameP{OldDir: oldDir, OldName: oldName, NewDir: newDir, NewName: newName, Replaced: replaced})
+		if inBase {
+			ps = append(ps, removeP{Dir: oldDir, Name: oldName, Whiteout: true})
 		}
-		to, err := s.ix.dir(newDir)
-		if err != nil {
-			return nil, err
-		}
-		if err := errors.Join(checkNew(oldName, nn), checkNew(newName, nn)); err != nil {
-			return nil, err
-		}
-		switch e, ok := from.entries[oldName]; {
-		case ok && e.whiteout:
-			return nil, fs.ErrNotExist
-		case ok:
-			return nil, fs.ErrExist
-		case oldDir == newDir && oldName == newName:
-			return nil, nil
-		}
-		var replaced uint64
-		if dst, ok := to.entries[newName]; ok && !dst.whiteout {
-			if err := s.ix.canReplace(entry{kind: nn.Kind}, dst); err != nil {
-				return nil, err
-			}
-			replaced = dst.unode
-		}
-		if nn.Kind == KindFile && nn.Origin != "" {
-			if _, err := s.baseSize(nn.Origin); err != nil {
-				return nil, err
-			}
-		}
-		return []payload{
-			createP{Dir: oldDir, Name: oldName, Unode: s.ix.next, Kind: nn.Kind, Mode: nn.Mode, Origin: nn.Origin, Target: nn.Target},
-			renameP{OldDir: oldDir, OldName: oldName, NewDir: newDir, NewName: newName, Replaced: replaced},
-			removeP{Dir: oldDir, Name: oldName, Whiteout: true},
-		}, nil
+		return ps, nil
 	})
 }
 

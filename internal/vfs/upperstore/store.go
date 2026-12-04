@@ -86,8 +86,6 @@ type Store struct {
 	timer    *quartz.Timer
 	timerSet bool
 	closed   bool
-	// newShards holds the shard directories whose entry in data is not yet durable.
-	newShards map[string]bool
 
 	flushMu sync.Mutex
 	segMu   sync.Mutex
@@ -106,7 +104,7 @@ func Open(o Options) (*Store, error) {
 	if o.Disk == nil || o.Dir == "" || o.BaseCommit == "" || o.Boot == "" {
 		return nil, fmt.Errorf("%w: Disk, Dir, BaseCommit and Boot are required", ErrInvalid)
 	}
-	s := &Store{o: o, disk: o.Disk, clk: clock.Or(o.Clock), limit: o.SegmentLimit, files: map[uint64]File{}, newShards: map[string]bool{}}
+	s := &Store{o: o, disk: o.Disk, clk: clock.Or(o.Clock), limit: o.SegmentLimit, files: map[uint64]File{}}
 	if s.limit <= 0 {
 		s.limit = defaultLimit
 	}
@@ -122,11 +120,15 @@ func Open(o Options) (*Store, error) {
 		err = s.replay()
 	}
 	if err == nil {
+		err = s.syncAdopted()
+	}
+	if err == nil {
 		s.mu.Lock()
 		err = s.commit([]payload{epochP{Boot: o.Boot}})
 		s.mu.Unlock()
 	}
 	if err != nil {
+		s.closeFiles()
 		s.lock.Close()
 		return nil, err
 	}
@@ -175,12 +177,17 @@ func (s *Store) Close() error {
 	}
 	s.mu.Unlock()
 	err := s.Flush()
-	s.segMu.Lock()
-	for _, f := range s.files {
-		f.Close()
-	}
-	s.segMu.Unlock()
+	s.closeFiles()
 	return errors.Join(err, s.lock.Close())
+}
+
+func (s *Store) closeFiles() {
+	s.segMu.Lock()
+	defer s.segMu.Unlock()
+	for id, f := range s.files {
+		f.Close()
+		delete(s.files, id)
+	}
 }
 
 func isExist(err error) bool { return errors.Is(err, fs.ErrExist) }
@@ -210,3 +217,5 @@ func (s *Store) Unpin(unode uint64) error {
 	}
 	return nil
 }
+
+var ErrClosed = errors.New("upperstore: store is closed")

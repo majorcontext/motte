@@ -176,13 +176,18 @@ func (s *Store) replaySegment(sn segName, first bool, keep map[string]bool) (boo
 	if err != nil {
 		return false, err
 	}
+	registered := false
+	defer func() {
+		if !registered {
+			f.Close()
+		}
+	}()
 	b, err := s.readFile(s.path("journal", sn.name))
 	if err != nil {
 		return false, err
 	}
 	hdr, herr := decodeSegHeader(b)
 	if herr != nil || hdr != sn.first || !first && hdr != s.ix.seq+1 {
-		f.Close()
 		return false, nil
 	}
 	if first {
@@ -198,6 +203,7 @@ func (s *Store) replaySegment(sn segName, first bool, keep map[string]bool) (boo
 		}
 	}
 	s.useSegment(&segment{id: hdr, f: f, size: end})
+	registered = true
 	return end == int64(len(b)), nil
 }
 
@@ -276,6 +282,25 @@ func (s *Store) removeOrphans(keep map[string]bool) error {
 			if err := s.disk.SyncDir(dir); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+// syncAdopted makes the directory entries of everything that Open found durable, so that a flush after Open
+// covers state that an earlier process left behind.
+func (s *Store) syncAdopted() error {
+	shards, err := s.disk.ReadDir(s.path("data"))
+	if err != nil {
+		return err
+	}
+	dirs := []string{}
+	for _, sh := range shards {
+		dirs = append(dirs, s.path("data", sh.Name))
+	}
+	for _, d := range append(dirs, s.path("data"), s.path("journal")) {
+		if err := s.disk.SyncDir(d); err != nil {
+			return err
 		}
 	}
 	return nil
