@@ -106,3 +106,42 @@ func oneLayerWins(t *testing.T, s meta.Store) {
 		t.Errorf("stored tree %s is not the one every racer returned: %v", got.Tree, seen)
 	}
 }
+
+func layerPutAgainstDelete(t *testing.T, s meta.Store) {
+	for i := range racers {
+		claim(t, s, fmt.Sprintf("w%d", i), 1)
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = s.DeleteLayer(ctx, repoText, layerKey(0))
+			}
+		}
+	}()
+	errs := race(func(i int) error {
+		for range 20 {
+			want := fmt.Sprintf("%040x", i)
+			got, err := s.PutLayer(ctx, fmt.Sprintf("w%d", i), 1, repoText, meta.Layer{Key: layerKey(0), Tree: want, Files: 1, Bytes: 1})
+			if err != nil {
+				return err
+			}
+			if got.Key != layerKey(0) || len(got.Tree) != 40 || got.CreatedAt.IsZero() {
+				return fmt.Errorf("put returned %+v", got)
+			}
+		}
+		return nil
+	})
+	close(stop)
+	<-done
+	for _, err := range errs {
+		if err != nil {
+			t.Error(err)
+		}
+	}
+}

@@ -30,10 +30,10 @@ count cmd/motte servers 1
 count testserver servers 9
 count cmd/motte-loadtest servers 1
 # meta/d1 starts one fake proxy server for each conformance case and each of its own tests.
-count meta/d1 servers 49
+count meta/d1 servers 50
 # TestRealProxy starts one wrangler process for each of its two cases when MOTTE_D1_WRANGLER=1; CI does not set it.
 count meta/d1 processes 2
-count internal/meta/postgres schemas 52
+count internal/meta/postgres schemas 53
 count internal/meta/postgres processes 1
 count internal/vfs/ctl servers 27
 count internal/vfs/ctl schemas 27

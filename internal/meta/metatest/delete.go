@@ -213,6 +213,7 @@ func fencedWritesRefuse(t *testing.T, s meta.Store, sfx string) {
 			_, err := s.PutLayer(ctx, ws, 1, rt, meta.Layer{Key: layerKey(9), Tree: treeA})
 			return err
 		}},
+		{"touch layer", func() error { return s.TouchLayer(ctx, rt, layerKey(0), time.Now().Add(time.Hour)) }},
 		{"set protected refs", func() error { return s.SetProtectedRefs(ctx, rt, []string{"x"}) }},
 		{"swap manifest", func() error { _, err := s.SwapManifest(ctx, rt, 1, []byte("new")); return err }},
 		{"retire files", func() error { return s.RetireFiles(ctx, rt, []string{"k9"}, t0) }},

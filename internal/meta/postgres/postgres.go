@@ -568,24 +568,32 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 }
 
 func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo string, l meta.Layer) (meta.Layer, error) {
-	var wrote bool
+	out := meta.Layer{Key: l.Key}
+	stored := false
 	err := s.fenced(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
+		err := tx.QueryRow(ctx, `
 			INSERT INTO layers (repo, key, tree, files, bytes)
 			SELECT $3, $4, $5, $6, $7 FROM workspaces WHERE id = $1 AND epoch = $2 AND repo = $3 AND deleted_at IS NULL FOR SHARE
-			ON CONFLICT (repo, key) DO NOTHING`, ws, int64(epoch), repo, l.Key, l.Tree, l.Files, l.Bytes)
-		wrote = err == nil && tag.RowsAffected() == 1
+			ON CONFLICT (repo, key) DO UPDATE SET key = layers.key
+			RETURNING tree, files, bytes, created_at, last_used_at`, ws, int64(epoch), repo, l.Key, l.Tree, l.Files, l.Bytes).
+			Scan(&out.Tree, &out.Files, &out.Bytes, &out.CreatedAt, &out.LastUsedAt)
+		stored = err == nil
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
 		return err
 	}, repo)
 	if err != nil {
 		return meta.Layer{}, opErr("put layer", err)
 	}
-	if !wrote {
+	if !stored {
 		if err := sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo); err != nil {
 			return meta.Layer{}, err
 		}
+		return meta.Layer{}, meta.ErrClaimLost
 	}
-	return s.Layer(ctx, repo, l.Key)
+	out.CreatedAt, out.LastUsedAt = out.CreatedAt.UTC(), out.LastUsedAt.UTC()
+	return out, nil
 }
 
 func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error) {
@@ -619,10 +627,11 @@ func (s *Store) Layers(ctx context.Context, repo string) ([]meta.Layer, error) {
 }
 
 func (s *Store) TouchLayer(ctx context.Context, repo, key string, at time.Time) error {
-	if _, err := s.Pool.Exec(ctx, `UPDATE layers SET last_used_at = $3 WHERE repo = $1 AND key = $2 AND last_used_at < $3`, repo, key, at); err != nil {
-		return fmt.Errorf("postgres: touch layer: %w", err)
-	}
-	return nil
+	err := s.fenced(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE layers SET last_used_at = $3 WHERE repo = $1 AND key = $2 AND last_used_at < $3`, repo, key, at)
+		return err
+	}, repo)
+	return opErr("touch layer", err)
 }
 
 func (s *Store) DeleteLayer(ctx context.Context, repo, key string) error {

@@ -681,22 +681,25 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 }
 
 func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo string, l meta.Layer) (meta.Layer, error) {
-	res, err := s.db.ExecContext(ctx, `
+	out := meta.Layer{Key: l.Key}
+	var created, used int64
+	err := s.db.QueryRowContext(ctx, `
 		INSERT INTO layers (repo, key, tree, files, bytes, created_at, last_used_at)
 		SELECT ?3, ?4, ?5, ?6, ?7, ?8, ?8 WHERE `+sqlcore.FenceHolds+`
-		ON CONFLICT (repo, key) DO NOTHING`, ws, int64(epoch), repo, l.Key, l.Tree, l.Files, l.Bytes, micros())
-	if err != nil {
-		return meta.Layer{}, fmt.Errorf("sqlite: put layer: %w", err)
-	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		if err != nil {
-			return meta.Layer{}, fmt.Errorf("sqlite: put layer: %w", err)
-		}
+		ON CONFLICT (repo, key) DO UPDATE SET key = layers.key
+		RETURNING tree, files, bytes, created_at, last_used_at`, ws, int64(epoch), repo, l.Key, l.Tree, l.Files, l.Bytes, micros()).
+		Scan(&out.Tree, &out.Files, &out.Bytes, &created, &used)
+	if errors.Is(err, sql.ErrNoRows) {
 		if err := s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo) }); err != nil {
 			return meta.Layer{}, err
 		}
+		return meta.Layer{}, meta.ErrClaimLost
 	}
-	return s.Layer(ctx, repo, l.Key)
+	if err != nil {
+		return meta.Layer{}, fmt.Errorf("sqlite: put layer: %w", err)
+	}
+	out.CreatedAt, out.LastUsedAt = time.UnixMicro(created).UTC(), time.UnixMicro(used).UTC()
+	return out, nil
 }
 
 func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error) {
@@ -737,8 +740,12 @@ func (s *Store) Layers(ctx context.Context, repo string) ([]meta.Layer, error) {
 }
 
 func (s *Store) TouchLayer(ctx context.Context, repo, key string, at time.Time) error {
-	if _, err := s.db.ExecContext(ctx, `UPDATE layers SET last_used_at = ?3 WHERE repo = ?1 AND key = ?2 AND last_used_at < ?3`, repo, key, at.UnixMicro()); err != nil {
+	res, err := s.db.ExecContext(ctx, `UPDATE layers SET last_used_at = ?3 WHERE repo = ?1 AND key = ?2 AND last_used_at < ?3 AND `+sqlcore.NotDeleted("?1"), repo, key, at.UnixMicro())
+	if err != nil {
 		return fmt.Errorf("sqlite: touch layer: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return s.repoDeleted(ctx, repo)
 	}
 	return nil
 }

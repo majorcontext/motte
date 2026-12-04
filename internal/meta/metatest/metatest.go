@@ -54,6 +54,7 @@ func Run(t *testing.T, newStore func(t *testing.T) meta.Store) {
 		{"refs list by name within a repo", refsList},
 		{"a layer is stored once under the fence and the first writer wins", layerRules},
 		{"one racer of many stores a layer", oneLayerWins},
+		{"a layer put against deletes returns the row that it stored or found", layerPutAgainstDelete},
 		{"layers list by use, touch moves forward only, delete is idempotent", layerListing},
 		{"pack removal, retired files, a large manifest and the manifest swap", packMaintenance},
 	} {
