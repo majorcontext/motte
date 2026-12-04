@@ -17,7 +17,7 @@ The CI job `leak` runs `go tool leaklint` (majorcontext/tools) against the secre
 - Write the failing contract test first for a change in what a caller receives.
 - Write a unit test only for pure code: codecs, the grant, the pack format.
 - Name the failure a test catches before you write it.
-- Added test lines stay at or below added code lines.
+- Added test lines stay at or below added code lines, except the failing-first proof of a fix, which has no line limit.
 - No wall-clock waits in tests: `time.Sleep` and `time.After` only inside a `synctest.Test` bubble; otherwise use channels. A wait that no bubble can hold, such as a cross-process wait, carries a `//lint:allow wallclock REASON` comment on its line. The analyzer `wallclock` of majorcontext/tools enforces this (`go tool lint`).
 - Run Go tests with `-race`.
 - A test is at most 10 s and a package at most 10 s, unless `testdata/test-time-budget.txt` says more. Make a slow test fast; raise a budget only with a stated reason in the same change. `testtime` of `majorcontext/tools` enforces the budget in CI. CI times each package alone (`go test -p 1`), so a package time is its own cost.
