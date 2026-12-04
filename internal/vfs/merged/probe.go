@@ -67,7 +67,7 @@ type seen struct {
 var errRetry = errors.New("merged: the store changed under a probe")
 
 // look reads the name in dir from the store. A node that is gone between the two reads gives errRetry.
-func (f *FS) look(dir *node, name string) (seen, error) {
+func (f *FS) look(dir *node, name string, attrs bool) (seen, error) {
 	var sn seen
 	u := dir.unode.Load()
 	if u == 0 {
@@ -84,7 +84,7 @@ func (f *FS) look(dir *node, name string) (seen, error) {
 		return sn, errno(err)
 	}
 	sn.has, sn.e = true, e
-	if e.Whiteout {
+	if e.Whiteout || !attrs {
 		return sn, nil
 	}
 	f.at(PointRead)
@@ -107,7 +107,7 @@ func (a seen) sameAs(b seen) bool {
 func (f *FS) probe(ctx context.Context, s *slot, mut bool) (found, seen, error) {
 	dir, name, kids := s.dir, s.name, s.kids
 	var fd found
-	sn, err := f.look(dir, name)
+	sn, err := f.look(dir, name, !s.exists)
 	if err != nil || sn.gone {
 		return fd, sn, err
 	}
@@ -128,7 +128,7 @@ func (f *FS) probe(ctx context.Context, s *slot, mut bool) (found, seen, error) 
 	}
 	switch {
 	case fd.upper:
-		if fd.kind == KindDir && fd.attr.Origin != "" && !fd.attr.Opaque {
+		if !s.exists && fd.kind == KindDir && fd.attr.Origin != "" && !fd.attr.Opaque {
 			if fd.base, err = f.v.BaseResolve(ctx, fd.attr.Origin); err != nil {
 				return fd, sn, errno(err)
 			}
@@ -144,7 +144,7 @@ func (f *FS) probe(ctx context.Context, s *slot, mut bool) (found, seen, error) 
 			fd.target = string(t)
 		}
 	}
-	if kids && fd.kind == KindDir && fd.hasBase {
+	if kids && !s.exists && fd.kind == KindDir && fd.hasBase {
 		cs, err := f.v.BaseChildren(ctx, fd.base)
 		if err != nil {
 			return fd, sn, errno(err)
@@ -161,7 +161,8 @@ type slot struct {
 	dir  *node
 	name string
 	kids bool
-	// exists says that the call needs only whether the name exists: the probe reads no target.
+	// exists says that the call needs only whether the name exists: the probe reads the entry of the parent, and no
+	// attribute, origin, target or child.
 	exists bool
 	fd     found
 	sn     seen
@@ -209,7 +210,7 @@ func (f *FS) attempt(ctx context.Context, mut, last bool, slots []*slot, fn func
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, s := range slots {
-		sn, err := f.look(s.dir, s.name)
+		sn, err := f.look(s.dir, s.name, !s.exists)
 		if err != nil && !errors.Is(err, errRetry) {
 			return true, err
 		}

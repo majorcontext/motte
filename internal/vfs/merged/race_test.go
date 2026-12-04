@@ -325,3 +325,18 @@ func TestRenameOfASymlinkOntoItselfReadsNoTarget(t *testing.T) {
 		t.Fatalf("rename of the symlink l onto itself answered %v", err)
 	}
 }
+
+// Renaming an upper directory onto itself needs its name only: the base directory that it stands for is not
+// resolved, so an unavailable tree above that directory does not matter.
+func TestRenameOfAMovedDirectoryOntoItselfResolvesNoOrigin(t *testing.T) {
+	t.Parallel()
+	leaves := map[string]string{"a/b/x": "1"}
+	x := newFx(t, leaves)
+	a := x.walk("a").Handle
+	ok(t, x.fs.Rename(t.Context(), a, "b", merged.RootHandle, "moved"))
+	x.base = coldBase(t, leaves)
+	x.crash(upperstore.KeepAll, 0)
+	if err := x.fs.Rename(t.Context(), merged.RootHandle, "moved", merged.RootHandle, "moved"); err != nil {
+		t.Fatalf("rename of the moved directory onto itself answered %v", err)
+	}
+}
