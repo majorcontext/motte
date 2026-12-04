@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -227,11 +228,13 @@ func TestReplayAfterACheckpointKeepsTheNextWrite(t *testing.T) {
 }
 
 // A segment of an older store holds records on both sides of the cutoff.
-func TestReplaySkipsTheRecordsBelowTheCutoffOfASpanningSegment(t *testing.T) {
-	t.Parallel()
+// spanningDisk leaves a disk whose one segment holds records on both sides of the cutoff of its snapshot, as
+// a segment of an older store does. The records below the cutoff hold 4000 bytes of padding.
+func spanningDisk(t *testing.T) *upperstore.FakeDisk {
+	t.Helper()
 	d := upperstore.NewFakeDisk()
 	s := openStore(t, d, "b1", 0, nil)
-	play(t, s, step{op: "create", name: "a"}, w("a", 0, "ABCD"))
+	play(t, s, step{op: "create", name: "pad"}, w("pad", 0, strings.Repeat("p", 4000)), step{op: "create", name: "a"}, w("a", 0, "ABCD"))
 	c := s.Seq()
 	d.Hook(func(point string) {
 		switch point {
@@ -263,7 +266,13 @@ func TestReplaySkipsTheRecordsBelowTheCutoffOfASpanningSegment(t *testing.T) {
 	ok(t, head.Sync())
 	ok(t, d.Remove(newSeg))
 	ok(t, d.SyncDir("/u/journal"))
-	s = openStore(t, d, "b2", 0, nil)
+	d.Hook(nil)
+	return d
+}
+
+func TestReplaySkipsTheRecordsBelowTheCutoffOfASpanningSegment(t *testing.T) {
+	t.Parallel()
+	s := openStore(t, spanningDisk(t), "b2", 0, nil)
 	if got := content(t, s, "a"); got != "ABCDE" {
 		t.Fatalf("a reads %q, want ABCDE", got)
 	}

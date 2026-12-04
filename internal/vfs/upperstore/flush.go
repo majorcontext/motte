@@ -189,7 +189,6 @@ func (s *Store) startCheckpoint() {
 		s.auto = false
 		switch {
 		case err == nil:
-			s.bgErr, s.bgFails, s.retryAt = nil, 0, time.Time{}
 			s.startCheckpoint()
 		case !errors.Is(err, ErrClosed):
 			s.bgErr = err
