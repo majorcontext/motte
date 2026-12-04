@@ -17,9 +17,11 @@ func (s *Store) commit(ps []payload) error {
 	if err := s.failure(); err != nil {
 		return err
 	}
-	seq, locs, recs := s.ix.seq, make([]location, len(ps)), make([][]byte, len(ps))
+	seq, locs, recs, ats := s.ix.seq, make([]location, len(ps)), make([][]byte, len(ps)), make([]int64, len(ps))
+	pins := make([]bool, len(ps))
 	for i, p := range ps {
-		recs[i] = encodeRecord(seq+uint64(i)+1, i < len(ps)-1, p)
+		ps[i], ats[i], pins[i] = unwrap(p)
+		recs[i] = encodeTimed(seq+uint64(i)+1, i < len(ps)-1, ps[i], ats[i])
 		if len(recs[i])-recHeader > maxPayload {
 			return ErrTooBig
 		}
@@ -39,8 +41,11 @@ func (s *Store) commit(ps []payload) error {
 		}
 	}
 	for i, p := range ps {
-		if err := s.ix.apply(p, seq+uint64(i)+1, locs[i]); err != nil {
+		if err := s.ix.apply(p, seq+uint64(i)+1, locs[i], ats[i]); err != nil {
 			return s.fail(err)
+		}
+		if c, ok := p.(createP); ok && pins[i] {
+			s.ix.nodes[c.Unode].pins++
 		}
 		if c, ok := p.(copyupP); ok {
 			s.copyups[c.File] = seq + uint64(i) + 1

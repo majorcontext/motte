@@ -16,6 +16,8 @@ type node struct {
 	mode           uint32
 	size           int64
 	atime, mtime   int64
+	ctime          int64
+	fileID         uint64
 	origin, target string
 	opaque         bool
 	pins           int
@@ -78,23 +80,25 @@ func (ix *index) file(unode uint64) (*node, error) {
 }
 
 // apply changes the index as the record p of sequence seq says. The live path and replay both call it.
-func (ix *index) apply(p payload, seq uint64, loc location) error {
+func (ix *index) apply(p payload, seq uint64, loc location, at int64) error {
 	var err error
 	switch p := p.(type) {
 	case createP:
-		err = ix.applyCreate(p)
+		err = ix.applyCreate(p, at)
 	case removeP:
 		err = ix.applyRemove(p)
 	case renameP:
-		err = ix.applyRename(p)
+		err = ix.applyRename(p, at)
 	case setattrP:
-		err = ix.applySetattr(p)
+		err = ix.applySetattr(p, at)
 	case writeP:
-		err = ix.applyWrite(p, loc)
+		err = ix.applyWrite(p, loc, at)
 	case copyupP:
 		err = ix.applyCopyup(p)
 	case xattrP:
-		err = ix.applyXattr(p)
+		err = ix.applyXattr(p, at)
+	case xattrRemoveP:
+		err = ix.applyXattrRemove(p, at)
 	case opaqueP:
 		err = ix.applyOpaque(p)
 	}
@@ -114,7 +118,7 @@ func (ix *index) drop(unode uint64) {
 	delete(ix.nodes, unode)
 }
 
-func (ix *index) applyCreate(p createP) error {
+func (ix *index) applyCreate(p createP, at int64) error {
 	d, err := ix.dir(p.Dir)
 	if err != nil {
 		return err
@@ -122,7 +126,7 @@ func (ix *index) applyCreate(p createP) error {
 	if e, ok := d.entries[p.Name]; ok && !e.whiteout {
 		return fs.ErrExist
 	}
-	n := &node{unode: p.Unode, parent: p.Dir, kind: p.Kind, mode: p.Mode, origin: p.Origin, target: p.Target, floor: infinity, cut: infinity}
+	n := &node{unode: p.Unode, parent: p.Dir, kind: p.Kind, mode: p.Mode, origin: p.Origin, target: p.Target, fileID: p.FileID, floor: infinity, cut: infinity}
 	if p.Kind == KindDir {
 		n.entries = map[string]entry{}
 	}
@@ -130,6 +134,10 @@ func (ix *index) applyCreate(p createP) error {
 		if n.size, err = ix.baseSize(p.Origin); err != nil {
 			return err
 		}
+	}
+	if at != 0 {
+		n.atime = at
+		n.touch(at, true)
 	}
 	d.entries[p.Name] = entry{unode: p.Unode, kind: p.Kind}
 	ix.nodes[p.Unode] = n
@@ -152,7 +160,7 @@ func (ix *index) applyRemove(p removeP) error {
 	return nil
 }
 
-func (ix *index) applyRename(p renameP) error {
+func (ix *index) applyRename(p renameP, at int64) error {
 	from, err := ix.dir(p.OldDir)
 	if err != nil {
 		return err
@@ -171,14 +179,16 @@ func (ix *index) applyRename(p renameP) error {
 	delete(from.entries, p.OldName)
 	to.entries[p.NewName] = e
 	ix.nodes[e.unode].parent = p.NewDir
+	ix.nodes[e.unode].touch(at, false)
 	return nil
 }
 
-func (ix *index) applySetattr(p setattrP) error {
+func (ix *index) applySetattr(p setattrP, at int64) error {
 	n := ix.nodes[p.Unode]
 	if n == nil {
 		return nil
 	}
+	n.touch(at, p.Fields&attrSize != 0)
 	if p.Fields&attrMode != 0 {
 		n.mode = p.Mode
 	}
@@ -198,12 +208,17 @@ func (ix *index) applySetattr(p setattrP) error {
 	return nil
 }
 
-func (ix *index) applyWrite(p writeP, loc location) error {
+func (ix *index) applyWrite(p writeP, loc location, at int64) error {
 	n := ix.nodes[p.Unode]
 	if n == nil {
 		return nil
 	}
-	n.ext = n.ext.insert(extent{off: p.Off, n: int64(len(p.Data)), seg: loc.seg, pos: loc.pos + recHeader + writeDataOff})
+	data := loc.pos + recHeader + writeDataOff
+	if at != 0 {
+		data += 8
+	}
+	n.ext = n.ext.insert(extent{off: p.Off, n: int64(len(p.Data)), seg: loc.seg, pos: data})
+	n.touch(at, true)
 	n.size = p.NewSize
 	return nil
 }
@@ -217,16 +232,37 @@ func (ix *index) applyCopyup(p copyupP) error {
 	return nil
 }
 
-func (ix *index) applyXattr(p xattrP) error {
+func (ix *index) applyXattr(p xattrP, at int64) error {
 	n := ix.nodes[p.Unode]
 	if n == nil {
 		return nil
 	}
+	n.touch(at, false)
 	if n.xattrs == nil {
 		n.xattrs = map[string][]byte{}
 	}
 	n.xattrs[p.Name] = slices.Clone(p.Value)
 	return nil
+}
+
+func (ix *index) applyXattrRemove(p xattrRemoveP, at int64) error {
+	if n := ix.nodes[p.Unode]; n != nil {
+		delete(n.xattrs, p.Name)
+		n.touch(at, false)
+	}
+	return nil
+}
+
+// touch sets the ctime of a node to the time of the operation, and the mtime too when data changed. A record
+// without a time changes neither.
+func (n *node) touch(at int64, data bool) {
+	if at == 0 {
+		return
+	}
+	n.ctime = at
+	if data {
+		n.mtime = at
+	}
 }
 
 func (ix *index) applyOpaque(p opaqueP) error {

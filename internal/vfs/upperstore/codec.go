@@ -36,11 +36,13 @@ const (
 	TypeXattr
 	TypeOpaque
 	TypeEpoch
+	TypeXattrRemove
 )
 
 const (
 	recHeader    = 18
 	flagMore     = 1
+	flagTime     = 2
 	maxPayload   = 2 << 20
 	writeDataOff = 24
 	// MaxWrite is the most bytes that one write record carries.
@@ -58,6 +60,24 @@ type Record struct {
 	More    bool
 	Type    Type
 	Payload []byte
+	// Time is the time of the operation in nanoseconds, or zero when the record carries none.
+	Time int64
+}
+
+// timed is a payload whose record carries the time of the operation. A pinned create is pinned as it is
+// applied, so a later record of the same group can detach the node and it stays readable.
+type timed struct {
+	payload
+	at  int64
+	pin bool
+}
+
+// unwrap returns the payload, its time and whether the node that it makes is pinned.
+func unwrap(p payload) (payload, int64, bool) {
+	if t, ok := p.(timed); ok {
+		return t.payload, t.at, t.pin
+	}
+	return p, 0, false
 }
 
 type payload interface {
@@ -71,6 +91,7 @@ type createP struct {
 	Kind           Kind
 	Mode           uint32
 	Origin, Target string
+	FileID         uint64
 }
 
 type removeP struct {
@@ -115,27 +136,36 @@ type xattrP struct {
 	Value []byte
 }
 
+type xattrRemoveP struct {
+	Unode uint64
+	Name  string
+}
+
 type opaqueP struct{ Dir uint64 }
 
 type epochP struct{ Boot string }
 
-func (createP) typ() Type  { return TypeCreate }
-func (removeP) typ() Type  { return TypeRemove }
-func (renameP) typ() Type  { return TypeRename }
-func (setattrP) typ() Type { return TypeSetattr }
-func (writeP) typ() Type   { return TypeWrite }
-func (copyupP) typ() Type  { return TypeCopyup }
-func (xattrP) typ() Type   { return TypeXattr }
-func (opaqueP) typ() Type  { return TypeOpaque }
-func (epochP) typ() Type   { return TypeEpoch }
+func (createP) typ() Type      { return TypeCreate }
+func (removeP) typ() Type      { return TypeRemove }
+func (renameP) typ() Type      { return TypeRename }
+func (setattrP) typ() Type     { return TypeSetattr }
+func (writeP) typ() Type       { return TypeWrite }
+func (copyupP) typ() Type      { return TypeCopyup }
+func (xattrP) typ() Type       { return TypeXattr }
+func (opaqueP) typ() Type      { return TypeOpaque }
+func (epochP) typ() Type       { return TypeEpoch }
+func (xattrRemoveP) typ() Type { return TypeXattrRemove }
 
 func (p createP) put(e *enc) {
-	e.u64(p.Dir).str(p.Name).u64(p.Unode).u8(uint8(p.Kind)).u32(p.Mode).str(p.Origin).str(p.Target)
+	e.u64(p.Dir).str(p.Name).u64(p.Unode).u8(uint8(p.Kind)).u32(p.Mode).str(p.Origin).str(p.Target).u64(p.FileID)
 }
 
 func (p *createP) get(d *dec) {
 	p.Dir, p.Name, p.Unode, p.Kind = d.u64(), d.str(), d.u64(), Kind(d.u8())
 	p.Mode, p.Origin, p.Target = d.u32(), d.str(), d.str()
+	if len(d.b) > 0 {
+		p.FileID = d.u64()
+	}
 }
 
 func (p removeP) put(e *enc) { e.u64(p.Dir).str(p.Name).bool(p.Whiteout) }
@@ -175,6 +205,10 @@ func (p *copyupP) get(d *dec) {
 func (p xattrP) put(e *enc) { e.u64(p.Unode).str(p.Name).raw(p.Value) }
 
 func (p *xattrP) get(d *dec) { p.Unode, p.Name, p.Value = d.u64(), d.str(), d.rest() }
+
+func (p xattrRemoveP) put(e *enc) { e.u64(p.Unode).str(p.Name) }
+
+func (p *xattrRemoveP) get(d *dec) { p.Unode, p.Name = d.u64(), d.str() }
 
 func (p opaqueP) put(e *enc) { e.u64(p.Dir) }
 
@@ -220,14 +254,24 @@ func (d *dec) u64() uint64  { return binary.LittleEndian.Uint64(d.take(8)) }
 func (d *dec) str() string  { return string(d.take(int(d.u32()))) }
 func (d *dec) rest() []byte { v := d.b; d.b = nil; return v }
 
-func encodeRecord(seq uint64, more bool, p payload) []byte {
+func encodeRecord(seq uint64, more bool, p payload) []byte { return encodeTimed(seq, more, p, 0) }
+
+// encodeTimed makes a record that carries the time at, unless it is zero. The time is the first 8 bytes of the
+// payload, and the flag flagTime says so; a reader that does not know the flag finds no record it can decode.
+func encodeTimed(seq uint64, more bool, p payload, at int64) []byte {
 	e := &enc{b: make([]byte, recHeader, recHeader+64)}
+	if at != 0 {
+		e.u64(uint64(at))
+	}
 	p.put(e)
 	b := e.b
 	binary.LittleEndian.PutUint32(b[0:], uint32(len(b)-recHeader))
 	binary.LittleEndian.PutUint64(b[8:], seq)
 	if more {
-		b[16] = flagMore
+		b[16] |= flagMore
+	}
+	if at != 0 {
+		b[16] |= flagTime
 	}
 	b[17] = byte(p.typ())
 	binary.LittleEndian.PutUint32(b[4:], crc32.Checksum(b[8:], castagnoli))
@@ -246,10 +290,17 @@ func decodeRecord(b []byte) (Record, int, error) {
 	if crc32.Checksum(b[8:recHeader+n], castagnoli) != binary.LittleEndian.Uint32(b[4:]) {
 		return Record{}, 0, errTorn
 	}
-	return Record{
+	r := Record{
 		Seq: binary.LittleEndian.Uint64(b[8:]), More: b[16]&flagMore != 0, Type: Type(b[17]),
 		Payload: b[recHeader : recHeader+n],
-	}, recHeader + n, nil
+	}
+	if b[16]&flagTime != 0 {
+		if n < 8 {
+			return Record{}, 0, errTorn
+		}
+		r.Time, r.Payload = int64(binary.LittleEndian.Uint64(r.Payload)), r.Payload[8:]
+	}
+	return r, recHeader + n, nil
 }
 
 func decodePayload(t Type, b []byte) (payload, error) {
@@ -272,6 +323,8 @@ func decodePayload(t Type, b []byte) (payload, error) {
 		return read[opaqueP](b)
 	case TypeEpoch:
 		return read[epochP](b)
+	case TypeXattrRemove:
+		return read[xattrRemoveP](b)
 	}
 	return nil, fmt.Errorf("upperstore: unknown record type %d", t)
 }
