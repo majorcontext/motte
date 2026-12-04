@@ -687,3 +687,39 @@ func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error)
 	l.CreatedAt, l.LastUsedAt = time.UnixMicro(created).UTC(), time.UnixMicro(used).UTC()
 	return l, nil
 }
+
+func (s *Store) Layers(ctx context.Context, repo string) ([]meta.Layer, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key, tree, files, bytes, created_at, last_used_at FROM layers WHERE repo = ? ORDER BY last_used_at DESC, key`, repo)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list layers: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []meta.Layer
+	for rows.Next() {
+		var l meta.Layer
+		var created, used int64
+		if err := rows.Scan(&l.Key, &l.Tree, &l.Files, &l.Bytes, &created, &used); err != nil {
+			return nil, fmt.Errorf("sqlite: list layers: %w", err)
+		}
+		l.CreatedAt, l.LastUsedAt = time.UnixMicro(created).UTC(), time.UnixMicro(used).UTC()
+		out = append(out, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: list layers: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) TouchLayer(ctx context.Context, repo, key string, at time.Time) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE layers SET last_used_at = ?3 WHERE repo = ?1 AND key = ?2 AND last_used_at < ?3`, repo, key, at.UnixMicro()); err != nil {
+		return fmt.Errorf("sqlite: touch layer: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) DeleteLayer(ctx context.Context, repo, key string) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM layers WHERE repo = ? AND key = ?`, repo, key); err != nil {
+		return fmt.Errorf("sqlite: delete layer: %w", err)
+	}
+	return nil
+}

@@ -20,6 +20,7 @@ var (
 	ErrWorkspaceDeleted   = errors.New("motte: workspace deleted")
 	ErrRefProtected       = errors.New("motte: ref protected")
 	ErrLayerIncomplete    = errors.New("motte: layer names a missing object")
+	ErrLayerQuota         = errors.New("motte: layer is over the quota of the repository")
 	ErrRepoDeleted        = errors.New("motte: repository deleted")
 	ErrEventsPruned       = errors.New("motte: events pruned")
 	ErrLandConflict       = errors.New("motte: land conflict")
@@ -50,6 +51,7 @@ var sentinels = map[api.Code]error{
 	api.CodeWorkspaceDeleted:   ErrWorkspaceDeleted,
 	api.CodeRefProtected:       ErrRefProtected,
 	api.CodeLayerIncomplete:    ErrLayerIncomplete,
+	api.CodeLayerQuota:         ErrLayerQuota,
 	api.CodeRepoDeleted:        ErrRepoDeleted,
 	api.CodeEventsPruned:       ErrEventsPruned,
 	api.CodeLandConflict:       ErrLandConflict,

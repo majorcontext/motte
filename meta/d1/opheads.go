@@ -227,3 +227,31 @@ func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error)
 	l.CreatedAt, l.LastUsedAt = time.UnixMicro(created).UTC(), time.UnixMicro(used).UTC()
 	return l, nil
 }
+
+func (s *Store) Layers(ctx context.Context, repo string) ([]meta.Layer, error) {
+	rows, err := s.read(ctx, "list layers", `SELECT key, tree, files, bytes, created_at, last_used_at FROM layers WHERE repo = ? ORDER BY last_used_at DESC, key`, repo)
+	if err != nil {
+		return nil, err
+	}
+	var out []meta.Layer
+	for _, row := range rows {
+		var l meta.Layer
+		var created, used int64
+		if err := row.Scan(&l.Key, &l.Tree, &l.Files, &l.Bytes, &created, &used); err != nil {
+			return nil, fmt.Errorf("d1: list layers: %w", err)
+		}
+		l.CreatedAt, l.LastUsedAt = time.UnixMicro(created).UTC(), time.UnixMicro(used).UTC()
+		out = append(out, l)
+	}
+	return out, nil
+}
+
+func (s *Store) TouchLayer(ctx context.Context, repo, key string, at time.Time) error {
+	_, err := s.write(ctx, "touch layer", Q(`UPDATE layers SET last_used_at = ?3 WHERE repo = ?1 AND key = ?2 AND last_used_at < ?3`, repo, key, at.UnixMicro()))
+	return err
+}
+
+func (s *Store) DeleteLayer(ctx context.Context, repo, key string) error {
+	_, err := s.write(ctx, "delete layer", Q(`DELETE FROM layers WHERE repo = ?1 AND key = ?2`, repo, key))
+	return err
+}

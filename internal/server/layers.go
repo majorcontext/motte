@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/internal/gitpack"
@@ -11,7 +12,12 @@ import (
 	"github.com/majorcontext/motte/meta"
 )
 
-const maxLayerEntries = 4 << 20
+const (
+	maxLayerEntries = 4 << 20
+	layerTouchEvery = time.Hour
+)
+
+var errLayerQuota = errors.New("server: layer is over the quota of the repository")
 
 var errLayerIncomplete = errors.New("server: layer tree names a missing object")
 
@@ -37,7 +43,55 @@ func (s *Server) getLayer(w http.ResponseWriter, r *http.Request, c call) error 
 	if err != nil {
 		return err
 	}
+	if now := time.Now(); now.Sub(l.LastUsedAt) > layerTouchEvery {
+		if err := s.index.TouchLayer(r.Context(), c.claims.Repo, key, now); err != nil {
+			s.logger.WarnContext(r.Context(), "touch of a layer failed", "error", err)
+		} else {
+			l.LastUsedAt = now
+		}
+	}
 	s.writeJSON(w, http.StatusOK, layerView(key, l))
+	return nil
+}
+
+// makeRoom admits a layer under the caps. The caps are soft: concurrent writes can pass them by their own number. A dropped row
+// frees no object.
+func (s *Server) makeRoom(ctx context.Context, repo string, bytes int64) error {
+	rows, err := s.index.Layers(ctx, repo)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	var live []meta.Layer
+	for _, l := range rows {
+		if now.Sub(l.LastUsedAt) > s.limits.LayerAge {
+			if err := s.index.DeleteLayer(ctx, repo, l.Key); err != nil {
+				return err
+			}
+			continue
+		}
+		live = append(live, l)
+	}
+	var drop []meta.Layer
+	for len(live) >= s.limits.LayerRows {
+		drop = append(drop, live[len(live)-1])
+		live = live[:len(live)-1]
+	}
+	room := s.limits.LayerBytes - bytes
+	if room < 0 {
+		return errLayerQuota
+	}
+	for _, l := range live {
+		if l.Bytes > room {
+			return errLayerQuota
+		}
+		room -= l.Bytes
+	}
+	for _, l := range drop {
+		if err := s.index.DeleteLayer(ctx, repo, l.Key); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -54,6 +108,9 @@ func (s *Server) putLayer(w http.ResponseWriter, r *http.Request, c call) error 
 	if l, err := s.index.Layer(r.Context(), c.claims.Repo, key); err == nil {
 		s.writeJSON(w, http.StatusOK, layerView(key, l))
 		return nil
+	}
+	if err := s.makeRoom(r.Context(), c.claims.Repo, req.Bytes); err != nil {
+		return err
 	}
 	release, err := s.reserve(r, s.limits.TreeReserve)
 	if err != nil {

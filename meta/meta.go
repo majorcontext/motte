@@ -289,6 +289,9 @@ type Store interface {
 	// repo is ErrRepoDeleted, and a lost fence is ErrClaimLost. CreatedAt and LastUsedAt are set by the backend.
 	PutLayer(ctx context.Context, ws string, epoch uint64, repo string, l Layer) (Layer, error)
 	Layer(ctx context.Context, repo, key string) (Layer, error)
+	Layers(ctx context.Context, repo string) ([]Layer, error)
+	TouchLayer(ctx context.Context, repo, key string, at time.Time) error
+	DeleteLayer(ctx context.Context, repo, key string) error
 
 	LandStore
 	UserTokenStore

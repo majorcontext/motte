@@ -110,3 +110,60 @@ func TestLayerRowIsStoredOnceUnderTheFence(t *testing.T) {
 		t.Errorf("put at a stale epoch = %v, want ErrClaimLost", err)
 	}
 }
+
+func TestLayerCapsDropTheOldestRowAndRefuseTooManyBytes(t *testing.T) {
+	t.Parallel()
+	l := newLayerEnv(t, testserver.Limits{LayerRows: 2, LayerBytes: 100})
+	ctx := context.Background()
+	blob := l.put(t, "blob", []byte("x"))
+	tree := l.put(t, "tree", []byte(entry("100644", "f", blob)))
+	key := func(i int) string { return fmt.Sprintf("%064x", i+1) }
+	for i := range 2 {
+		if _, err := l.c.PutLayer(ctx, key(i), tree, 1, 40); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := l.c.Layer(ctx, key(0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.c.PutLayer(ctx, key(2), tree, 1, 10); err != nil {
+		t.Fatalf("a third row: %v", err)
+	}
+	if _, err := l.c.Layer(ctx, key(0)); !errors.Is(err, client.ErrNotFound) {
+		t.Errorf("the least recently used row stays: %v", err)
+	}
+	if _, err := l.c.Layer(ctx, key(1)); err != nil {
+		t.Errorf("a newer row was dropped: %v", err)
+	}
+	if _, err := l.c.PutLayer(ctx, key(3), tree, 1, 95); !errors.Is(err, client.ErrLayerQuota) {
+		t.Errorf("a layer over the byte cap: %v, want ErrLayerQuota", err)
+	}
+	if _, err := l.c.PutLayer(ctx, key(4), tree, 1, 1<<62); !errors.Is(err, client.ErrLayerQuota) {
+		t.Errorf("a layer of a huge size: %v, want ErrLayerQuota", err)
+	}
+	if _, err := l.c.PutLayer(ctx, key(5), tree, 1, 9223372036854775807); !errors.Is(err, client.ErrLayerQuota) {
+		t.Errorf("a layer of the largest size: %v, want ErrLayerQuota", err)
+	}
+	if _, err := l.c.Layer(ctx, key(3)); !errors.Is(err, client.ErrNotFound) {
+		t.Errorf("a refused layer left a row: %v", err)
+	}
+	if _, err := l.c.Layer(ctx, key(1)); err != nil {
+		t.Errorf("a refused layer dropped a row: %v", err)
+	}
+}
+
+func TestAnUnusedLayerRowExpiresAtTheNextWrite(t *testing.T) {
+	t.Parallel()
+	l := newLayerEnv(t, testserver.Limits{LayerAge: 1})
+	ctx := context.Background()
+	tree := l.put(t, "tree", []byte(entry("100644", "f", l.put(t, "blob", []byte("x")))))
+	if _, err := l.c.PutLayer(ctx, strings.Repeat("a", 64), tree, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.c.PutLayer(ctx, strings.Repeat("b", 64), tree, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.c.Layer(ctx, strings.Repeat("a", 64)); !errors.Is(err, client.ErrNotFound) {
+		t.Errorf("an unused row stays: %v", err)
+	}
+}

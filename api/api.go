@@ -22,6 +22,7 @@ const (
 	CodeWorkspaceDeleted   Code = "vcs_workspace_deleted"
 	CodeRefProtected       Code = "vcs_ref_protected"
 	CodeLayerIncomplete    Code = "vcs_layer_incomplete"
+	CodeLayerQuota         Code = "vcs_layer_quota"
 	CodeRepoDeleted        Code = "vcs_repo_deleted"
 	CodeEventsPruned       Code = "vcs_events_pruned"
 	CodeLandConflict       Code = "vcs_land_conflict"
@@ -49,6 +50,7 @@ var statuses = map[Code]int{
 	CodeWorkspaceDeleted:   http.StatusGone,
 	CodeRefProtected:       http.StatusForbidden,
 	CodeLayerIncomplete:    http.StatusConflict,
+	CodeLayerQuota:         http.StatusInsufficientStorage,
 	CodeRepoDeleted:        http.StatusGone,
 	CodeEventsPruned:       http.StatusGone,
 	CodeLandConflict:       http.StatusConflict,

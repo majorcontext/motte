@@ -601,3 +601,33 @@ func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error)
 	l.CreatedAt, l.LastUsedAt = l.CreatedAt.UTC(), l.LastUsedAt.UTC()
 	return l, nil
 }
+
+func (s *Store) Layers(ctx context.Context, repo string) ([]meta.Layer, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT key, tree, files, bytes, created_at, last_used_at FROM layers WHERE repo = $1 ORDER BY last_used_at DESC, key`, repo)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list layers: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (l meta.Layer, err error) {
+		err = r.Scan(&l.Key, &l.Tree, &l.Files, &l.Bytes, &l.CreatedAt, &l.LastUsedAt)
+		l.CreatedAt, l.LastUsedAt = l.CreatedAt.UTC(), l.LastUsedAt.UTC()
+		return l, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list layers: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) TouchLayer(ctx context.Context, repo, key string, at time.Time) error {
+	if _, err := s.Pool.Exec(ctx, `UPDATE layers SET last_used_at = $3 WHERE repo = $1 AND key = $2 AND last_used_at < $3`, repo, key, at); err != nil {
+		return fmt.Errorf("postgres: touch layer: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) DeleteLayer(ctx context.Context, repo, key string) error {
+	if _, err := s.Pool.Exec(ctx, `DELETE FROM layers WHERE repo = $1 AND key = $2`, repo, key); err != nil {
+		return fmt.Errorf("postgres: delete layer: %w", err)
+	}
+	return nil
+}

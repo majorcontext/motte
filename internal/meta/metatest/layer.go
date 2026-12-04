@@ -3,6 +3,7 @@ package metatest
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/majorcontext/motte/meta"
 )
@@ -52,6 +53,33 @@ func layerRules(t *testing.T, s meta.Store) {
 	ok(t, s.Delete(ctx, "ws1"))
 	_, err = s.PutLayer(ctx, "ws1", 2, repoText, meta.Layer{Key: layerKey(2), Tree: treeA})
 	is(t, err, meta.ErrClaimLost)
+}
+
+func layerListing(t *testing.T, s meta.Store) {
+	claim(t, s, "ws1", 1)
+	for i := range 3 {
+		_, err := s.PutLayer(ctx, "ws1", 1, repoText, meta.Layer{Key: layerKey(i), Tree: treeA, Files: 1, Bytes: int64(i + 1)})
+		ok(t, err)
+	}
+	first, err := s.Layer(ctx, repoText, layerKey(0))
+	ok(t, err)
+	later := first.LastUsedAt.Add(time.Hour)
+	ok(t, s.TouchLayer(ctx, repoText, layerKey(0), later))
+	ok(t, s.TouchLayer(ctx, repoText, layerKey(0), first.LastUsedAt.Add(-time.Hour)))
+	ok(t, s.TouchLayer(ctx, repoText, layerKey(9), later))
+	got, err := s.Layers(ctx, repoText)
+	ok(t, err)
+	if len(got) != 3 || got[0].Key != layerKey(0) || !got[0].LastUsedAt.Equal(later) || !got[0].CreatedAt.Equal(first.CreatedAt) {
+		t.Fatalf("layers = %+v, want the touched row first, never moved back", got)
+	}
+	ok(t, s.DeleteLayer(ctx, repoText, layerKey(0)))
+	ok(t, s.DeleteLayer(ctx, repoText, layerKey(0)))
+	if got, err := s.Layers(ctx, repoText); err != nil || len(got) != 2 {
+		t.Errorf("after a delete: %+v, %v", got, err)
+	}
+	if other, err := s.Layers(ctx, "gh:acme/other"); err != nil || len(other) != 0 {
+		t.Errorf("another repo lists %+v, %v", other, err)
+	}
 }
 
 func oneLayerWins(t *testing.T, s meta.Store) {

@@ -23,17 +23,17 @@ calibrate 0.037
 
 # Each limit is the measured count plus a small margin. Servers and schemas are the contract tests, which start a
 # server on a PostgreSQL schema or a SQLite file each. Processes are the git commands of the test helpers.
-count internal/server servers 111
-count internal/server schemas 65
+count internal/server servers 113
+count internal/server schemas 67
 count internal/server processes 169
 count cmd/motte servers 1
 count testserver servers 9
 count cmd/motte-loadtest servers 1
 # meta/d1 starts one fake proxy server for each conformance case and each of its own tests.
-count meta/d1 servers 48
+count meta/d1 servers 49
 # TestRealProxy starts one wrangler process for each of its two cases when MOTTE_D1_WRANGLER=1; CI does not set it.
 count meta/d1 processes 2
-count internal/meta/postgres schemas 51
+count internal/meta/postgres schemas 52
 count internal/meta/postgres processes 1
 count internal/vfs/ctl servers 26
 count internal/vfs/ctl schemas 26

@@ -61,7 +61,10 @@ type Limits struct {
 	FetchLarge int64
 	FetchSlots int
 	// LayerBulk is the number of entries of one bulk tree read of the closure check of a layer.
-	LayerBulk int
+	LayerBulk  int
+	LayerRows  int
+	LayerBytes int64
+	LayerAge   time.Duration
 }
 
 type options struct {
@@ -137,7 +140,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 			if prev != nil {
 				prev(c)
 			}
-			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk}
+			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge}
 		}
 	}
 	if o.postgres && o.memory {

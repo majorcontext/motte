@@ -1,6 +1,10 @@
 package server
 
-import "github.com/majorcontext/motte/internal/gitpack"
+import (
+	"time"
+
+	"github.com/majorcontext/motte/internal/gitpack"
+)
 
 // Limits are the size limits of one server. A zero field takes its default, which is the value of the spec.
 type Limits struct {
@@ -16,8 +20,10 @@ type Limits struct {
 	// they run.
 	FetchLarge int64
 	FetchSlots int
-	// LayerBulk is the number of entries of one bulk tree read of the closure check of a layer.
-	LayerBulk int
+	LayerBulk  int
+	LayerRows  int
+	LayerBytes int64
+	LayerAge   time.Duration
 }
 
 func (l Limits) withDefaults() Limits {
@@ -41,6 +47,15 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.LayerBulk <= 0 {
 		l.LayerBulk = 100000
+	}
+	if l.LayerRows <= 0 {
+		l.LayerRows = 16
+	}
+	if l.LayerBytes <= 0 {
+		l.LayerBytes = 16 << 30
+	}
+	if l.LayerAge <= 0 {
+		l.LayerAge = 30 * 24 * time.Hour
 	}
 	return l
 }
