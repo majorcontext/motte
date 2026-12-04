@@ -747,7 +747,7 @@ The chart creates no Secret and no namespace. `image.repository` has no default:
 
 ## Virtual workspace daemon
 
-The packages under `internal/vfs` are the node daemon of the virtual workspace. `cmd/motte-vfsd` runs it. It reads and writes the store plane with a `node` grant, so a workspace holds no store credential. The FUSE server and the overlay build on Linux only. On other systems `motte-vfsd` prints a message and exits 1. The daemon writes JSON logs, and `OTEL_EXPORTER_OTLP_ENDPOINT` enables trace export. A client span name is `vcs.client.` and the route, such as `vcs.client.ref.swap`.
+The packages under `internal/vfs` are the node daemon of the virtual workspace. `cmd/motte-vfsd` runs it. It reads and writes the store plane with a `node` grant, so a workspace holds no store credential. The FUSE server and the overlay build on Linux only. On other systems `motte-vfsd` prints a message and exits 1. The section macOS workspace specifies the daemon for macOS. The daemon writes JSON logs, and `OTEL_EXPORTER_OTLP_ENDPOINT` enables trace export. A client span name is `vcs.client.` and the route, such as `vcs.client.ref.swap`.
 
 | Package | Role |
 |---|---|
@@ -897,3 +897,444 @@ A consumer of the `jj` binary takes the download base URL as a setting and fetch
 ### Tests
 
 The packages under `internal/vfs` pin the daemon over an in-memory upper directory, the plugin over a fake of the mount seam, the control protocol fixtures against the real service, and `HTTPStore` against the real service. `internal/vfs/upperdir` tests `Scan` against a model of overlayfs and, as root, against a real overlay. No Go test mounts FUSE. The harness under `internal/vfs/testdata` (`vfsfuzz`, `overlaycheck`, `overlaykit`) checks a real overlay over a running daemon and needs root, `/dev/fuse` and overlayfs. CI vets the tools and runs the tests of `overlaykit`.
+
+## macOS workspace
+
+This section specifies the workspace daemon for macOS. A macOS host has no overlayfs and no FUSE, so the daemon serves a merged file system itself and gives it to the kernel through Apple FSKit. Nothing here is built yet. The Linux path in Virtual workspace daemon does not change.
+
+The decisions, in short:
+
+- A user-space merged file system (`internal/vfs/merged`) layers a write-capable upper store (`internal/vfs/upperstore`) over the lazy lower layer. It does not use overlayfs.
+- A change journal in the upper store answers `dirty`, `changes` and `token` from its own records, with the dirty-set rules of the overlay scan.
+- A consumer-owned interface, `Transport`, hides how the kernel reaches the workspace. The FUSE and overlay path and an FSKit path implement it.
+- The FSKit path is a Swift module in a signed host app. It bridges each volume operation to `motte-vfsd` over a unix socket, with the wire protocol of package `fskitwire`.
+- The jj shims need no new op. The `jj` binary on macOS differs from Linux in the barrier before `dirty` only.
+
+### Targets and sources of fact
+
+The target is macOS 26 and later on Apple silicon. The file `FSKitDefines.h` of the macOS SDK names four API levels: V1 (macOS 15.4), V2 (macOS 26.0), V2_4 (macOS 26.4) and V3 (macOS 27.0). The text below names the header that holds each API (`FSVolume.h`, `FSUnaryFileSystem.h`, `FSResource.h`, `FSItem.h`, `FSFileName.h`, `FSClient.h`, `FSContext.h`, `FSVolumeHandlerResult.h`, `FSVolumeDataCacheHandler.h`, `FSKitError.h`, `FSKitDefines.h`, `FSMutableFileDataBuffer.h`, `FSVolumeExtent.h`). A fact about the Info.plist keys and the entitlements of an extension comes from the system module `com.apple.fskit.ftp.appex`, which uses `FSGenericURLResource`. A fact that no header or file states is an open question in Open questions and is not a rule. Facts marked measured come from a spike on macOS 26.7.3 with a real signed module; its results are the evidence, and a different macOS release can change them.
+
+### Merged file system
+
+Package `internal/vfs/merged` is the merged view of one workspace: the tree of the base commit, read lazily through `lower.VFS` and the node cache, under the upper store. It has no kernel interface. It offers the operations that every transport needs: `Lookup`, `GetAttr`, `SetAttr`, `ReadDir`, `ReadLink`, `Create`, `Mkdir`, `Symlink`, `Mknod`, `Unlink`, `Rmdir`, `Rename`, `Open`, `Read`, `Write`, `Close`, the xattr calls, `Sync` and `Forget`. It implements `ctl.Workspace`.
+
+Two kinds of number exist and never stand for each other:
+
+| Number | Owner | Lifetime | Used for |
+|---|---|---|---|
+| `unode` | The upper store | From the `create` or `copyup` record until the node is removed and has no open handle. It survives `Forget`, a lost connection, a crash of the extension and a restart of the daemon, because the journal records it. | Names of data files, keys of journal records, keys of the index. |
+| `handle` | One connection | From a `lookup`, `create` or `readdir` answer until `Forget` or the end of the connection. The root handle is 2. | The node number that the transport shows to the kernel (`FSItem` and `fileID`). |
+
+A handle names a node object of the index, never a path and never a blob. A node object is in one of two states: lower (it shows a base blob or base directory and has no `unode`) and upper (it has a `unode`). A `lookup` of a name that only the base tree shows creates the node object in the lower state, and a second `lookup` of the same name while a handle holds it returns the same object. A handle table maps handle to node object. `Forget` of a handle removes only its table entry; the object stays while another handle holds it. A later `lookup` of the same name resolves through the index and the base tree, finds the same `unode` when the node is upper, and makes a new handle.
+
+Promotion. A record that gives a `unode` to a lower node (a `chmod`, a rename, a `copyup` for a write or a size change) changes the node object in place, under the index lock, in the same step that applies the operation to the index. Every handle that holds the object sees the upper state from then on, so a write through one handle is visible through another handle that opened the file before it, and no handle keeps a reference to the blob. Identity belongs to the node object: a rename moves the object between directories and a handle follows it; an `unlink` detaches the object from its directory and keeps it, with its `unode`, while a handle is open; a `create` of the same name makes a new object and a new `unode`, so the old handle reads the old content and the new name shows the new file. The base tree is read only through the object that a lookup found, never by resolving the path again, because the name may have been unlinked and replaced. Hard links are not supported: `Link` answers `ENOTSUP`.
+
+The merged view equals the view that overlayfs gives with `redirect_dir=on` and `metacopy=on`, because the dirty-set rules and the git oracle are written for it:
+
+| State of a node in the index | Meaning |
+|---|---|
+| `content = upper` | A file whose bytes are the version file of the node plus the logged extents, or a symlink whose target is in the index. |
+| `content = origin` | A file that shows the blob of base path `origin`. A `chmod` or a rename of a base file makes this state and copies no bytes. The first write, and the first `setattr` that changes the size, copies the blob up in the same operation group (see Upper store). |
+| `origin` on a directory | The directory merges the base directory at that path. A rename of a base directory keeps `origin`; no child is copied. |
+| `opaque` on a directory | The directory hides the base entries below it. A directory made over a base file or directory is opaque. |
+| whiteout entry | The name in the directory hides the base entry. A removal of a base entry writes it. A removal of an entry that only the upper holds writes none. |
+
+A merged directory lists its upper entries, then, when it has an `origin` and is not opaque, the entries of the origin directory that no upper entry or whiteout names. A lookup follows the same order. A file that the lower layer shows has the mode of its tree entry, the time of the base commit, and the uid and gid of the daemon user.
+
+A write to a file with `content = origin` first copies the blob into a version file, then logs the write. A blob over 16 MiB streams to the version file with the same hash and size check as `materialize`. The write refuses a file over 256 MiB with `EFBIG`, the limit of the shim.
+
+### Upper store
+
+Package `internal/vfs/upperstore` holds the durable state of the upper. It is a redo log plus immutable files: no byte of an acknowledged write lives only in a file that a later write can change. Its directory `<state>/<workspace>/upper` holds:
+
+| Entry | Content |
+|---|---|
+| `lock` | An exclusive `flock` that the daemon holds while it serves the workspace. A second daemon fails with a message. It replaces the check for a mounted overlay on the upper directory. |
+| `base` | The commit of the base tree. It is written as in step 4 of `NodePublishVolume`. The store discards `upper` content when `base` is missing or names another commit. |
+| `data/xx/<unode>.<ver>` | An immutable version file: the whole content of one node at one checkpoint. `unode` is 16 hex digits, `ver` is the checkpoint sequence, and `xx` is the first two digits. The store never changes a version file after its `fsync`. A tree path is never a host file name. |
+| `journal/<n>.log` | Segments of records, append only. |
+| `snapshot/<seq>.idx` | A checkpoint of the index at journal sequence `seq`. It names the version file of each node with content and the `floor` of each node (see below). |
+
+A record is `length`, `crc32c`, `seq`, `flags`, `type` and a payload. `crc32c` covers `seq`, `flags`, `type` and the payload. `seq` rises by 1 for each record, across segments, and is the change token (see Change journal). The flag `more` means that the next record belongs to the same operation. An operation writes one record, or several records of which each but the last has `more`; the last has none, and it is the commit marker of the operation. A group never spans a segment, so a rotation happens only between operations. The types:
+
+| Type | Payload |
+|---|---|
+| `create` | Directory `unode`, name, new `unode`, kind, mode, `origin`, symlink target. |
+| `remove` | Directory `unode`, name, whether it leaves a whiteout. |
+| `rename` | Both directories, both names, the replaced `unode`. |
+| `setattr` | `unode`, mode, size, times. A size below the current size cuts the content, and a size above it adds a hole that reads as zeros. |
+| `write` | `unode`, offset, the bytes (the redo payload), new size. A write over 1 MiB is several `write` records of at most 1 MiB, all but the last with `more`. |
+| `copyup` | `unode`, the version file name `<unode>.<ver>`, its size and its `crc32c`. `ver` is the `seq` of this record. The file exists and is durable before the record is appended. A copy-up for a write or for a size-changing `setattr` is a `copyup` record with `more`, then the `write` or `setattr` records. The new version file has `floor` infinity. |
+| `xattr`, `opaque` | The node, the name and the value, or the directory. |
+| `epoch` | Start of a daemon process, with its boot ID. |
+
+Replay applies an operation only when its last record is present and valid; see Replay. The content of a node is its version file (or the base blob, or empty) with the extents of its `write` records applied in `seq` order. A later extent hides an earlier one where they overlap, and a `setattr` that cuts the size removes the extents past it. Each node also has a `floor`: the lowest size that a `setattr` has set since the node got its current version file, or infinity when none has. A byte of the version file at an offset at or above `floor` is dead and reads as zero unless a later extent covers it. `floor` exists only for a node with an upper version file. A node whose content is the base blob (`content = origin`) has none: a `setattr` that changes its size, and a write, first copy the blob up, in the same operation group (a `copyup` record with `more`, then the record of the operation), so the install of the version file and the cut are one atomic operation, and the copy-up copies the blob before any cut applies. A truncate to 1 followed by a write at offset 3 of a file whose version file holds `ABCD` therefore reads `A\0\0Z`, never `ABCZ`; the size and the hole are what the `setattr` records say, and `floor` keeps the immutable version file from showing bytes that a cut removed. The daemon keeps for each node an extent map from offset to the position of the bytes in a segment, so a read is `pread` of the version file and of the segments, and a write never changes a file that holds acknowledged bytes.
+
+A mutating operation runs in this order: take the index lock, check the operation against the index, append all its records, apply the operation to the index and the extent map, release the lock, and answer the transport. The index changes after the last record is appended, so no reader sees part of an operation. An answered operation is in the journal buffer of the OS and in the index.
+
+**Commit boundary.** A record is durable when a flush has completed after its append. A flush runs these steps in this order, and each step waits for the one before:
+
+1. `fcntl(F_FULLFSYNC)` on each version file created since the last flush, then on the directory of each (`data/xx`), then on `data` when a shard directory is new.
+2. `fcntl(F_FULLFSYNC)` on the open segment.
+3. When a segment was created since the last flush: `fcntl(F_FULLFSYNC)` on `journal`.
+
+Only after step 3 does the daemon treat records as durable; an operation is durable when the flush covers its last record. Replay never accepts a record whose data is not durable, for two reasons: a `write` carries its bytes inside the record under its `crc32c`, and a `copyup` carries the size and `crc32c` of its version file, which replay checks. Replay stops at a `copyup` whose file is missing, short or different. `fsync` alone leaves data in the drive cache on macOS, so the store does not use it.
+
+A flush runs at a `sync` of the transport, at the barrier, on `Detach`, and every 200 ms while records wait.
+
+**Segments.** A new segment is created, given its header (the first `seq`) and flushed, and `journal` is flushed, before the first record goes into it. The previous segment is flushed whole before the rotation. Replay requires the first `seq` of a segment to follow the last `seq` of the one before it.
+
+**Checkpoint.** A checkpoint runs when the journal passes 64 MiB or 200,000 records. The capture is one step under the index lock: it copies the index and rotates the journal, so that the open segment is flushed and closed at `C` and a new segment starts at `C` + 1 (as in Segments). Every record above `C` then lives in a segment that starts after `C`, and no segment holds records on both sides of the cutoff. Only one checkpoint runs at a time, from the copy of the index through the last deletion of cleanup: a request that arrives while one runs waits for it and then reads the journal size again. A second checkpoint that captured while a first one was still to publish would remove extents above the first one's cutoff from the live list, and the first one would then install a file that lacks them. It takes the index lock only to copy the index at an operation boundary; the sequence of that copy is the cutoff `C`. Operations go on while the checkpoint runs, and they append records with `seq` above `C`: writes, truncates, renames, and `copyup` records that create version files the snapshot does not name.
+
+The checkpoint writes, for each node that has extents at `C`, a new version file `<unode>.<C>` (the logical content of the node at `C`: the old version with the bytes at or above its `floor` read as zero, the extents of `seq` at or below `C` applied, and each hole written as zeros, up to the size at `C`), then flushes those files and their directories as in step 1. It writes `snapshot/<C>.idx.tmp`, flushes it, renames it, and flushes `snapshot`. It then reads the new snapshot back and checks its `crc32c`. The snapshot is the recovery snapshot once it has passed the check.
+
+Publication of the compacted state. The live index of a node has a backing: a version file (or the base blob) and a list of extents, each of which names a segment and an offset. The extents of `seq` at or below `C` are now inside `<unode>.<C>`, and the segments below `C` are about to go, so the live backing must change before any segment is deleted. After the check, the daemon takes the index lock once and, for every node that the checkpoint compacted, replaces the backing by `<unode>.<C>` plus the extents of `seq` above `C`, taken from the live list, and sets the `floor` of the node to the lowest size that a `setattr` set above `C` (infinity when none did). The daemon records that value for each node while a checkpoint runs, in a field that each `setattr` lowers, so the swap does not read the log. The new list is the live list with the extents at or below `C` removed. A truncate above `C` therefore holds at publication: the compacted file is not changed, and `floor` hides its bytes at and above the cut. A compacted node is stored in the snapshot with its new version file and `floor` infinity, because the new file already holds the cut and the holes at `C`; a node that keeps its old version keeps its `floor` in the snapshot. Copying the old `floor` into a snapshot that names a newly compacted file would hide bytes that the file holds. Replay sets `floor` again from the `setattr` records above the snapshot. The swap is one critical section in memory, so no read sees a node half swapped. A read takes a reference on the backing it uses (the version file and each segment of its extents) under the index lock, reads without the lock, and drops the references after its last read; a read that began before the swap finishes on the old backing.
+
+References. The daemon counts references for each version file and each segment:
+
+- The live index backing of each node.
+- The recovery snapshot, and the snapshot that a running checkpoint writes until its check passes: each version file that a snapshot names stays until a newer snapshot has passed its check and the older snapshot is deleted. A version file that the live index no longer names (an unflushed rename replaced the node) therefore stays while the recovery snapshot names it, because a power loss drops that rename and the snapshot needs the file.
+- The `copyup` records of the retained segments, added under the index lock when the record is appended, so a copy-up at 101 is counted before the checkpoint at 100 finishes.
+- Each reader.
+
+The order of cleanup:
+
+1. The new snapshot is durable and has passed its check; it is now the recovery snapshot.
+2. The swap of the backing described above.
+3. The daemon deletes the old snapshots, and then each segment whose records are all at or below `C` and whose count is zero. A segment with a reader goes on a list that the last reader empties. The segments above `C` stay.
+4. The daemon deletes each version file whose count is zero, under the index lock, and puts a file with a reader on the same list. The only code that deletes a version file or a segment is this step and the deletion of Replay.
+
+At each instant there is one valid recovery snapshot, every version file that it names exists, every segment after it exists, and every extent of the live index points into an existing file, so a crash at any step recovers and a read never loses its bytes. The write cost of a node with extents is its whole size for each checkpoint, so a file of 256 MiB costs at most 4 times its size for 64 MiB of log; a measurement decides whether a threshold that depends on size is needed.
+
+**Replay.** Replay reads the newest snapshot that passes its check, then each segment that holds a record above the cutoff of that snapshot, in order, and skips any complete group whose last `seq` is at or below the cutoff, which is a defensive rule that costs one comparison. It collects the records of an operation (those with `more`, up to the first record without it) and applies them together only when the last record is present and valid. It stops at the first record with a bad length or `crc32c`, a break in `seq`, or a bad `copyup`, and also at a group that the log ends inside; it truncates the segment at the start of the incomplete group. The index is then a prefix of the answered operations that includes every operation that a flush covered. Replay deletes version files that no snapshot or retained `copyup` names, and the segments past the stop.
+
+Durability in short:
+
+- A crash of the daemon process loses nothing that was answered: the OS holds the appended bytes.
+- A power loss or a hard reset keeps every operation up to the last completed flush, and keeps the content of an overwritten file as either the flushed state or a later prefix, never a mix.
+- A crash inside one operation leaves the operation absent or whole. Before the first append, nothing on disk changed that a replay reads. After it, replay applies the operation only if its last record, the commit marker, is present and valid, so a crash after the first record of a group, or in the middle of an 8 MiB write, leaves no trace of the operation.
+
+Sleep and wake: the process is suspended, not killed, so the index and the sockets stay. The flush timer uses the monotonic clock of the injected `clock.Clock`. After a wake the daemon flushes before it answers the next request, because the machine may have lost power during the sleep.
+
+Connection loss and reattach: handles belong to a connection, so the end of a connection drops every handle of it, and no handle is kept for a later connection. Measured: after `kill -9` of the extension, blocked I/O fails with `EIO` within milliseconds, the mount disappears within 1 second, and fskitd does not start the extension again. A mount at the same path can fail for a while with "a file with the same name already exists", and a new path always works. The daemon therefore does the recovery:
+
+1. It detects the loss from the end of the wire connection, and confirms it from the mount table (`getfsstat`) when the mount is gone.
+2. It flushes the upper store and keeps the lock, the index and the listening socket.
+3. It mounts again with `mount -F -t motte` at the same path, and retries with a delay from 250 ms to 2 s for up to 30 seconds. If the path still fails, the attachment reports `mount_path_busy` to the host, and the host chooses a new path. The new extension process connects with `hello` and rebuilds its items by `lookup` from the root.
+4. After 60 seconds without a connection, the daemon detaches the workspace with a flush.
+
+Data that the kernel still caches in the dead mount, and that no `write` call delivered to the daemon, is lost. A snapshot that followed a barrier holds what the barrier delivered, so that snapshot stays whole.
+
+What survives each event:
+
+| Event | Upper index and files | Handles | Acknowledged operation |
+|---|---|---|---|
+| `Forget` (reclaim) | Kept | That handle only | Kept |
+| Connection lost, extension crash | Kept | All dropped | Kept if delivered to the daemon; kernel-cached data that was not delivered is lost |
+| Daemon process killed | Kept, recovered by replay | All dropped | Kept |
+| Power loss | Recovered to the last flush, plus any later complete operation that reached the disk | All dropped | Kept up to the last flush; a later one may survive |
+| `Detach` | Kept on disk; the lock is released | All dropped | Kept |
+
+### Change journal
+
+`dirty`, `changes` and `token` come from the index and journal, not from a walk of the disk.
+
+`token` is `<boot>:<seq>`. `boot` is the boot ID of the daemon process, and `seq` is the sequence of the last record. A consumer reads the token as opaque text and compares it for equality: equal text shows the same merged view. The token rises with each mutating record and does not repeat within one process. The settle window of 50 ms and the unsettled tokens of Change token do not exist here. After a restart `boot` differs, so no token of the earlier process equals a token of the new one and a consumer snapshots again. Replay restores `seq` to the last record of the last complete operation that it applied, and the start of the new process appends one `epoch` record, which takes the next `seq`. The `seq` after a restart is therefore that value plus 1. After a kill of the process, the OS still holds the appended bytes, so an operation that no flush covered is valid and replay applies it: it is part of the view and of the restored `seq`. After a power loss, an operation that no flush covered may or may not have reached the disk, and replay applies each complete valid operation that did. The restored `seq` is the last `seq` of the last complete operation that replay applied, plus 1 for the `epoch` record, in both cases. Only the prefix that is guaranteed to survive differs: after a process kill it is every acknowledged operation, and after a power loss it is every operation that a flush covered. A record that changes no state, such as a `write` of the bytes that the file holds, still rises the token.
+
+`ctl.Workspace` returns the concrete type `upperdir.Token`, formatted by `Token.String`, and so cannot return this token. The change: package `ctl` owns an opaque `Token` interface, `String(boot string) string`, and `Workspace.Token`, `Dirty` and `Changes` return it. `upperdir.Token` implements it with the format of Change token, so the Linux daemon sends the same bytes as now. The merged file system implements it with `seq`. The answer fields of `changes`, `dirty` and `token` do not change, and the fixtures in `testdata/ctl` replay unchanged.
+
+`dirty` reads the index under its read lock, which gives a consistent view without the retries of `ScanStable`. The index implements `upperdir.FS`: a directory node lists its entries (a whiteout is a `Dirent` with `Whiteout`), `Attr(XattrOpaque)` answers `y` for an opaque directory, `Attr(XattrRedirect)` answers `/<origin>` for a directory with an `origin` that differs from its own path, and `Xattr(XattrMetacopy)` and `Xattr(XattrRedirect)` of a file with `content = origin` answer the marker and the origin. `dirty` then calls `upperdir.Scan` on it with the base tree of the mount. The rules of Dirty set therefore hold by construction, row by row:
+
+| Rule of Dirty set | State in the index |
+|---|---|
+| Regular file or symlink | A node with `content = upper`, or a symlink. `exec` is the owner execute bit. A file whose bytes equal the base blob is still `file`. |
+| Fifo, socket or device | A node of kind special. Nothing when the base lacks the path, else `deleted`. |
+| Whiteout | A whiteout entry. `deleted` when the base has the path and the parent merges the base directory at its own path. |
+| Opaque directory | `opaque` on a directory over a base path; its children are new. |
+| Directory of changed children only | A directory that merges its own base path: nothing for the directory. |
+| Empty directory the base lacks | `dir`. |
+| Metadata-only file | `content = origin` at its own path with the base exec bit: nothing. Else `file` with its origin. |
+| Directory renamed from a base path | `origin` on the directory; every base leaf below the origin, at its new path, with `Origin`. |
+| Directory over a base file, file over a base directory | `dir` with `opaque`, or `file`. |
+
+The root entries `.jj` and `.git` stay skipped. A scan costs the size of the index plus the base subtrees that renames expose, and no I/O of the upper store. The daemon caches the result for the last `seq`, so repeated `dirty` calls at one token cost nothing.
+
+`changes` uses `lower.upperChanges` over the same view. For a `content = upper` file it hashes the logical read view of the node, the bytes that a `read` of the whole file returns (the version file with its `floor` applied, the extents, the holes as zeros and the size from the `setattr` records), and not the data file alone; it does so only when the base has the path, with the limits of 2 MiB for each file and 64 MiB in all. The hash does not depend on the checkpoint state: the same logical bytes give the same blob name before and after a checkpoint. A file with unflushed extents is hashed with them. A `content = origin` file reports the base blob with no read.
+
+The index also keeps the `.jj` symlink and any path the shims write. `.jj` is a symlink in the mount to a directory outside it, as on Linux, and the dirty set skips it.
+
+### Case-insensitive hosts
+
+The upper store sits on the local disk, which is case-insensitive APFS by default. No tree path becomes a host file name, so two tree paths that differ only by case never collide in the store: data files are named by node number, and names live only in the index and the journal. A store on a case-sensitive volume works the same.
+
+The merged view is case-sensitive and compares names as exact bytes, with no Unicode normalization. `FSVolume.SupportedCapabilities.caseFormat` is `FSVolume.CaseFormat.sensitive` (`FSVolumeCaseFormatSensitive` in `FSVolume.h`). The reasons: a git tree can hold `README` and `readme`, and jj commits the exact bytes of every path, so the view must show both and must keep a file that a macOS tool creates as `Readme.md` apart from `README.md`. A base tree with two such paths mounts as written. A tool that expects the case-insensitive match of a default APFS volume gets `ENOENT` for the other case; `pathconf(_PC_CASE_SENSITIVE)` reports this. A case-insensitive mode is not part of this design: it needs a collision rule for base trees that hold two paths with one case fold, and a rule for the dirty set when a user renames `a` to `A`. `FSFileName` carries bytes (`data`), and `FSFileName.h` says that a name can be a byte sequence that is no UTF-8 and that a module must look up such names. The daemon never converts a name to a string for comparison.
+
+Measured on macOS 26.7.3: names reach the module as exact bytes with no normalization, and an NFC `é` and an NFD `é` coexist as two distinct entries. The mount and the wire keep every byte of a name (the wire sends a name as base64), so a file named with the byte `0xff` can be created, listed, opened and renamed. `FSVolume.h` still warns that a lookup may name a composed form while the store holds the uncomposed form; the daemon does not convert, so a lookup finds only the exact bytes.
+
+The snapshot contract is narrower and is the one of the Linux path: it covers UTF-8 names only. The `ctl` protocol carries a path as a JSON string (`Path string` in `internal/vfs/ctl/protocol.go`, and `String` in `jj/src/ctl.rs`), Go `encoding/json` writes each byte of invalid UTF-8 as U+FFFD, and `jj_lib::repo_path::RepoPath` is UTF-8. A path with a non-UTF-8 name therefore reaches the shim as a different name, one that names no file in the mount, and the snapshot does not record the file. The macOS daemon uses the same `ctl` code and so does the same. The spec adds no byte-exact path to the protocol; a change to it is a change of both daemons and of the shim. The shared `ctl` fixture with such a name pins the answer on both daemons.
+
+### Mount transport seam
+
+The consumer is the workspace host of `motte-vfsd`, which serves the control socket. The host owns this interface in package `internal/vfs/transport`:
+
+```go
+type Transport interface {
+	Attach(ctx context.Context, w Workspace) (Attachment, error)
+}
+
+type Attachment interface {
+	ctl.Workspace // BaseTree, Token, Dirty, Changes, Stats
+	Path() string // the directory that shows the merged view; empty for an in-process transport
+	Barrier(ctx context.Context) error
+	Detach(ctx context.Context) error
+}
+```
+
+`Workspace` holds the node cache, the base commit, the state directory, the target directory, the telemetry and the clock. `Barrier` returns when every write that returned to its caller before the call shows in `Dirty`. The FSKit transport aims at this with `sync(2)` on macOS 26 and with write-through on macOS 27. Both are release-gated and not proven for racing writers or a loaded disk (see Barrier). `Attach` returns when a process can read `Path()`. `Detach` unmounts, flushes and releases the state, and it is safe to call twice.
+
+| Implementation | Package | Platform | What it does |
+|---|---|---|---|
+| FUSE and overlay | `internal/vfs/transport/fuseoverlay` | Linux | The steps of `NodePublishVolume`: the FUSE lower layer, then the kernel overlay. `ctl.Workspace` is `lower.VFS`. `Barrier` runs `syncfs` on the mount. |
+| FSKit | `internal/vfs/transport/fskit` | macOS | Serves `merged.FS` to the Swift module over the wire protocol, then mounts. `Barrier` runs `sync(2)`, then flushes the upper store. |
+| Direct | `internal/vfs/transport/direct` | all | Serves `merged.FS` in the process, with no kernel. `Path()` is empty. It exists so that the suite and the differential test run on every host. |
+
+The suite is `internal/vfs/transport/transporttest.Run`. The seams table gets the row `mount-transport` in the change that adds the interface, in the same change as `fuseoverlay` and `direct`, so the seam has no gap. `csi` calls `Transport.Attach` and no longer names `lower` or the overlay mount steps. Only `fskit` imports a FSKit type, and no Go package imports one: the Swift module is the only code that does.
+
+### FSKit transport
+
+The transport has two halves. `motte-vfsd` on macOS runs `merged.FS` and a server on the unix socket `<state>/<workspace>/fskit.sock`. The Swift module `MotteFS` runs in the process that FSKit starts for the extension. It maps each volume operation to one request on the socket.
+
+Module shape, by header:
+
+- `MotteFS` subclasses `FSUnaryFileSystem` and conforms to `FSUnaryFileSystemOperations` (`FSUnaryFileSystem.h`): `probeResource(resource:replyHandler:)`, `loadResource(resource:options:replyHandler:)` and `unloadResource(resource:options:replyHandler:)`. A unary file system gives one volume. `FSFileSystem` is marked `FSKIT_API_UNAVAILABLE_V1` and is not used.
+- The resource is `FSGenericURLResource` (`FSResource.h`, V2, macOS 26.0): "completely abstract", with the URL as its only reference. The URL is `motte://<workspace>`. `FSPathURLResource` carries a `file:` URL and a `writable` flag; it is not used, because the extension does not read the store directory. `FSBlockDeviceResource` is for block devices.
+- `probeResource` answers `FSProbeResult.usable(name:containerID:)` for a resource whose URL has the scheme `motte` and else `FSProbeResult.notRecognized`. `loadResource` connects to the socket, sends `hello`, sets `containerStatus` to `.ready` (measured: the mount fails without it), and answers an `FSVolume` subclass, `MotteVolume`. Measured: the URL reaches `loadResource` intact, with its path and query. The mount options of `mount -o` reach `activate` only. One extension process serves each mount, and a second mount of the same URL fails with "Resource busy".
+- `MotteVolume` subclasses `FSVolume` and conforms to the protocols of the API level (see macOS 26 and 27).
+
+The volume operations and the requests:
+
+| FSKit operation (`FSVolume.Operations`, V1/V2) | Request | Notes |
+|---|---|---|
+| `activate(options:replyHandler:)` | `activate` | Answers the root `FSItem`. FSKit keeps it for the life of the volume. |
+| `lookupItem(named:inDirectory:replyHandler:)` | `lookup` | Answers the name as the store has it. |
+| `getAttributes(_:of:replyHandler:)`, `setAttributes(_:on:replyHandler:)` | `getattr`, `setattr` | One `FSItem.Attribute` mask. `setattr` fills `consumedAttributes`. |
+| `enumerateDirectory(_:startingAt:verifier:attributes:packer:replyHandler:)` | `readdir` | See Directories. |
+| `createItem(named:type:inDirectory:attributes:replyHandler:)` | `create` | Types file and directory; the others answer `ENOTSUP`, except socket, which makes a special node. |
+| `createSymbolicLink(named:inDirectory:attributes:linkContents:replyHandler:)`, `readSymbolicLink(_:replyHandler:)` | `symlink`, `readlink` | |
+| `createLink(to:named:inDirectory:replyHandler:)` | none | Answers `ENOTSUP`. |
+| `renameItem(_:inDirectory:named:to:inDirectory:overItem:replyHandler:)` | `rename` | `overItem` is the replaced node. |
+| `removeItem(_:named:fromDirectory:replyHandler:)` | `remove` | |
+| `read(from:at:length:into:replyHandler:)` (`ReadWriteOperations`) | `read` | The body of the answer goes into the `FSMutableFileDataBuffer`. |
+| `write(contents:to:at:replyHandler:)` | `write` | The data is the body of the request. |
+| `getXattr`, `setXattr`, `listXattrs`, `supportedXattrNames(for:)` (`XattrOperations`) | `xattr_get`, `xattr_set`, `xattr_list` | |
+| `openItem`, `closeItem` (`OpenCloseOperations`) | `open`, `close` | The daemon counts opens of a node, for a file removed while it is open. |
+| `synchronize(flags:replyHandler:)` | `sync` | Flushes the upper store. Measured: macOS 26.7.3 never calls it, not for `sync(2)`, `fsync(2)` or `F_FULLFSYNC`. The module implements it, and nothing depends on it. |
+| `reclaimItem(_:replyHandler:)` | `forget` | Calls `FSItem.tryReclaim` (V3) when it exists. |
+| `mount(options:replyHandler:)`, `unmount(replyHandler:)`, `deactivate(options:replyHandler:)` | `mounted`, `unmounted`, `deactivate` | |
+
+`enableOpenUnlinkEmulation` is `true`, so FSKit emulates a file that is unlinked while it is open. `FSVolumePathConfOperations`: `maximumNameLength` 255, `maximumLinkCount` 1, `maximumFileSize` 256 MiB, `maximumXattrSize` 65536, `truncatesLongNames` false. `supportedVolumeCapabilities`: `supportsSymbolicLinks`, `supports64BitObjectIDs`, `supportsHiddenFiles`, `doesNotSupportVolumeSizes`, `caseFormat` sensitive. Kernel-offloaded I/O (`FSVolumeExtent.h`) is for block-device file systems only and is not used.
+
+The volume is read-write unless the `FSTaskOptions` that reach `activate` (`--rdonly`, `FSUnaryFileSystem.h`) say otherwise; the module remembers the option and answers `EROFS` to each mutating operation, because the kernel does not enforce it. Measured: `-o sync` reaches `activate` and has no effect.
+
+The item attributes carry `flags`. Measured: the kernel requests `flags`, and a module that omits it makes FSKit log "Reported attributes are incomplete" on every `getattr` and `create`. The module sets every attribute that the request names, `flags` (0) included, and the wire attribute answer has a `flags` field.
+
+The module sends each reply to FSKit after it has released every lock that it holds. Measured: a reply sent while the tree lock was held deadlocked. The daemon follows the same rule: it writes a reply frame after it releases the index lock and the handle table lock, so a slow reader of the socket cannot hold up other operations.
+
+#### Wire protocol
+
+Package `fskitwire` (`github.com/majorcontext/motte/fskitwire`) is the one definition of the protocol. It holds the request and answer types, the error names and the framing codec. The daemon, the Go test client and the fixtures use it. The Swift module has its own `Codable` types, and the fixtures in `testdata/fskit` prove that both sides agree, as `testdata/ctl` does for the control protocol. No side reads a struct of the other.
+
+A frame is `total` (u32, big endian, the bytes after it), `hlen` (u32, big endian), a JSON header of `hlen` bytes, and a body of the rest. The body is raw bytes and exists only for a `write` request, a `read` answer and an xattr value. A frame is at most 9 MiB, and a body at most 8 MiB. The header of a request is `{"id", "op", ...fields}`. A header of an answer is `{"id", ...fields}` or `{"id", "err", "msg"}`. `id` is chosen by the client and answers may come in any order, because FSKit calls the volume from many threads. A name is the base64 of its bytes. A node is its handle (see Merged file system). The first request is `hello` with `{"proto": 1, "os": "<product version>", "api": "v1|v2|v3"}`; the answer holds `{"proto", "boot", "max_frame", "root"}`, and a daemon refuses a `proto` it does not know with `err` `ENOTSUP`.
+
+`err` is a name from a closed list: `ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EINVAL`, `EACCES`, `EPERM`, `EROFS`, `EFBIG`, `ENOSPC`, `ENAMETOOLONG`, `ENOTSUP`, `EIO`, `EBUSY`, `ESTALE` and `EBADCOOKIE`. The module maps a name to the `NSPOSIXErrorDomain` code on the host, and `EBADCOOKIE` to `FSError.Code.invalidDirectoryCookie` (`FSErrorInvalidDirectoryCookie` in `FSKitError.h`). A name keeps its meaning on every OS, so a Linux test can replay the fixtures. A store failure is `EIO`, and the control `code` goes in `msg`.
+
+An attribute answer is `{"ino", "type", "mode", "nlink", "uid", "gid", "size", "alloc", "atime", "mtime", "ctime", "btime", "flags", "parent"}` with the times as `[seconds, nanoseconds]`. A `getattr` request names the wanted fields, and the answer holds each field that the mask names, so one request serves `FSItemGetAttributesRequest.wantedAttributes`. `FSVolumeHandlerResult` classes (V3) ask the module to fill all `requestedAttributes`: a V3 module always asks for all.
+
+#### Extended attributes and AppleDouble
+
+The module reports `supportsLimitedXAttrs` as true on every item and lists a fixed set of names in `supportedXattrNames(for:)`. The macOS xattr API has no wildcard, so a name outside the list cannot be stored: the kernel writes it to an AppleDouble file `._<name>` through `create` and `write`. The list has the names that the spike measured, and the names that common writers set:
+
+- Measured: `com.apple.provenance`, `com.apple.quarantine`, `com.apple.FinderInfo`, `com.apple.ResourceFork`, `com.apple.lastuseddate#PS`, `com.apple.macl`, `com.apple.TextEncoding`, `com.apple.metadata:kMDItemWhereFroms` and `com.apple.metadata:_kMDItemUserTags`.
+- Not measured, and listed because browsers, Finder, the screenshot tool, Spotlight and `curl --xattr` write them: `com.apple.metadata:kMDItemDownloadedDate`, `com.apple.metadata:kMDItemFinderComment`, `com.apple.metadata:kMDItemIsScreenCapture`, `com.apple.metadata:kMDItemScreenCaptureType`, `com.apple.metadata:kMDItemScreenCaptureGlobalRect`, `com.apple.metadata:kMDItemOMUserTags`, `com.apple.diskimages.fsck`, `com.apple.diskimages.recentcksum`, `user.xdg.origin.url`, `user.xdg.referrer.url`, `user.mime_type` and `user.comment`. A listed name that no caller sets costs nothing; a measurement of each name is an item of the `Platform behavior` test.
+
+The remaining gap: a name outside the list, such as `com.apple.metadata:kMDLabel_<id>`, whose suffix changes, goes to a `._` file. The daemon cannot tell such a file from a user file.
+
+The index keeps the listed attributes in `xattr` records. They are not part of the tree: the Linux path does not snapshot extended attributes either (`upperdir.Scan` reads only the `trusted.overlay.*` markers, and the jj shim builds git trees, which hold none), so the macOS dirty set ignores them and parity holds.
+
+The daemon never hides or reclassifies a file. A `._x` file that the kernel writes for an unlisted name is an ordinary file of the merged view: `dirty` and `changes` list it like any other new file, and no flag, name rule or content test marks it. The daemon cannot know who made a file: a tool or a `git` checkout can create a real `._x` with the AppleDouble magic next to `x`, and such a file is user data.
+
+The shim keeps new companions out of the tree. jj-lib 0.47.1 (`gitignore.rs`) builds an ignore set as a chain of `GitIgnoreFile` values: `matches` visits the newest value first, and the first value with a matching pattern decides, a negative pattern (`!`) included. So the value that is chained last has the highest precedence, and a rule chained onto `SnapshotOptions::base_ignores` would beat a `!._*` in the user's `core.excludesFile`. The built-in rule must be the oldest value of the chain. A `GitIgnoreFile` cannot be given a new parent, so the motte working copy (`jj/src/wc.rs`, `IgnoreCtx::new`) does not extend `base_ignores`; it builds the chain itself, from oldest to newest:
+
+1. The built-in rule `._*`, from `GitIgnoreFile::empty().chain(RepoPath::root(), <name>, b"._*\n")`.
+2. The global excludes file, with `chain_with_file` at the root: `core.excludesFile` from the global Git configuration, else `$XDG_CONFIG_HOME/git/ignore`, else `~/.config/git/ignore`. This is the file that `jj-cli` reads for a repository without a Git backend (`base_ignores` in `cli_util.rs`), and a motte repository has the native backend only (`snapshot_cmd.rs` refuses another one), so no `info/exclude` is lost.
+3. The `.gitignore` of each directory from the root to the directory of the path, as `dir_state` chains them now.
+
+A line `!._*` in the global excludes file or in a `.gitignore` of the repository therefore overrides the built-in rule, and a `._*` line in either one agrees with it. Both paths that filter new files use `IgnoreCtx` (the snapshot in `wc.rs` and the changes report in `changes.rs`). jj applies ignore rules to a path only when the path is not tracked (`skip_untracked` in `wc.rs`), so:
+
+- an untracked `._x` is not added to the tree by a snapshot, and a snapshot that finds only such files makes no change;
+- a `._x` that the base tree holds is tracked, stays fully visible in the mount, and a snapshot records its changes, its deletion and its replacement.
+
+`jj-cli` has no built-in default of this kind, so the rule is part of the motte working copy. A tool other than jj, such as `git status` in a colocated checkout, sees the companions as ordinary untracked files; that is the same as on a macOS volume that does not support AppleDouble.
+
+#### Directories
+
+`FSDirectoryCookie` and `FSDirectoryVerifier` are opaque to FSKit. The cookie is the 1-based position of an entry in the listing of a directory, sorted by name bytes. The verifier is the change counter of the directory node. The daemon builds a listing at the first `readdir` of a pass, keeps it keyed by `(node, verifier)`, and serves later calls from it. At most 64 listings stay, the oldest first out, and `forget` of the directory drops its own. A cookie that names no entry of a kept listing answers `EBADCOOKIE`. Measured: a verifier that changes on every `readdir` has no effect, because the kernel passes the verifier back and continues by cookie; a directory of 6002 entries lists with no duplicate and no omission. A listing therefore stays valid for a pass, and the cookie decides. A `readdir` packs entries until `FSDirectoryEntryPacker.packEntry(name:itemType:itemID:nextCookie:attributes:)` returns `false`; the request carries the byte budget that the module measured, and the answer lists the entries that fit.
+
+#### FSKit gaps and how the design copes
+
+| Gap | Fact | Coping |
+|---|---|---|
+| Item lifetime | `FSVolume.CommonOperations` has `reclaimItem`, and FSKit "guarantees that for every `FSItem` returned by the volume, a corresponding reclaim operation occurs after the upper layers no longer reference that item" (`FSVolume.h`). There is no per-lookup count, and the module cannot make the kernel drop an item that it still holds. | `reclaimItem` sends `forget`, which drops the handle and nothing else: the `unode`, its data and its index entry stay (see Merged file system). The module calls `FSItem.tryReclaim(_:)` (V3, `FSItem.h`) inside a lock that excludes `lookup`, as the header requires. Memory for handles follows the kernel's use, and the daemon needs no eviction of its own. A dropped connection drops every handle. |
+| Cache invalidation | On macOS 26 the headers have `FSItemAttributes.invalidateAllProperties` and no way to purge the kernel name cache or data cache of an item. On macOS 27, `FSVolume.setCacheState(for:cacheMode:coherencyType:action:)` takes an `FSVolume.KernelCacheCoherencyAction` of `.invalidate`, `.pushInvalidate` or `.revoke` (`FSVolumeDataCacheHandler.h`). | No change reaches the merged view except through the volume itself: `jj` checks out through the mount (see jj on macOS), and the daemon never edits the view behind the kernel. So the kernel caches stay right and the design needs no invalidation. A restore or `rematerialize` that rewrites the base while attached is refused with `EBUSY`; a caller detaches first. Measured on macOS 26.7.3: the V3 cache API is absent at runtime, and no `SupportedCapabilities` flag or `openCloseInhibited` changes the kernel caching. On macOS 27 a module that conforms to `FSVolume.DataCacheHandler` can reply `FSVolume.KernelCacheCoherencyType.writeThrough` or `.noCache` to a writable open; that is the macOS 27 barrier (see Barrier), and it needs the V3 adapter. The V1 adapter has no such control. |
+| Byte-range locks | No header names a lock operation. Measured: `flock(2)` and `fcntl` byte-range locks are kernel-local on the volume, work, and cause no callback. | The design needs none and gets them. `jj` still takes its `flock` outside the mount. |
+| Extended attributes | `FSVolume.XattrOperations` (V1) and `XattrHandler` (V3) exist. Measured: the kernel calls them only when the item attributes report `supportsLimitedXAttrs` as true, and then only for names that `supportedXattrNames(for:)` lists. Without the attribute the kernel never calls them and writes an AppleDouble file `._<name>` for each item through `create` and `write`. An unlisted name goes to a `._` file even with the attribute. | See Extended attributes and AppleDouble. |
+| Per-file `fsync` | No operation of `FSVolume.Operations` takes one item to sync. Measured: `fsync(fd)` and `fcntl(fd, F_FULLFSYNC)` deliver the data of that file to the extension as `write` calls before the call returns. `fsync` and `F_FULLFSYNC` on the mount root do nothing. No `synchronize` call arrives. | A file the writer syncs is in the daemon when the call returns. The store flush that makes it durable runs on the 200 ms timer and at the barrier. |
+| Memory-mapped files | No header describes `mmap`. Measured: `MAP_SHARED` works. Its stores reach the extension at `msync(MS_SYNC)`, at `close`, on a kernel timer or at `sync(2)`, and `munmap` does not deliver them. `O_SYNC` gives write-through for `write(2)` and not for a shared mapping. | The barrier is `sync(2)` on macOS 26 (see Barrier). |
+
+#### macOS 26 and 27
+
+`FSVolume.Operations` and its siblings (`ReadWriteOperations`, `OpenCloseOperations`, `XattrOperations`, `AccessCheckOperations`, `PreallocateOperations`, `ItemDeactivation`, `RenameOperations`) are `FSKIT_API_INTRODUCED_V1_DEPRECATED_V3_WITH_REPLACEMENT`: they exist from macOS 15.4 and are deprecated in 27. The replacements are `FSVolume.Handler`, `ReadWriteHandler`, `OpenCloseHandler`, `XattrHandler`, `AccessCheckHandler`, `PreallocateHandler`, `ItemDeactivationHandler` and `RenameHandler` (V3, macOS 27.0).
+
+| Topic | macOS 26 (V1, V2) | macOS 27 (V3) |
+|---|---|---|
+| Volume protocol | `FSVolume.Operations` with `activate(options:replyHandler:)` and a reply of `FSItem`. | `FSVolume.Handler` with `activateVolume(options:replyHandler:)` and a reply of `FSActivateResult`. |
+| Reply | Plain values: `FSItem`, `FSFileName`, `FSItemAttributes`, `Int`. | One `FSVolumeHandlerResult` subclass for each operation (`FSLookupItemResult`, `FSCreateItemResult`, `FSRenameItemResult`, `FSReadFileResult`, `FSWriteFileResult`, `FSEnumerateDirectoryResult`, `FSGetXattrResult` and the rest). They carry the new attributes and the free space. |
+| Caller identity | None. | An `FSContext` argument with the real and effective user and group of the caller. |
+| Data cache | The kernel decides, and holds dirty data (see Barrier). Measured: no cache control exists at runtime. | `FSVolume.DataCacheHandler`: `open(_:modes:cacheMode:context:replyHandler:)` replies with an `FSOpenItemResult` that holds the granted `FSVolume.KernelCacheCoherencyType`, `close(_:context:replyHandler:)` closes, and `FSVolume.setCacheState(for:cacheMode:coherencyType:action:)` downgrades it. A volume that conforms to it gets every open and close through it. |
+| Mount from the app | None in the headers. `mount(8)` with `-F`; measured: a normal user mounts on a directory that the user owns. | `FSClient.mountSingleVolume(resource:bundleID:options:completionHandler:)` (`FSClient.h`) with the entitlement `com.apple.developer.fskit.mount`; the volume appears under `/Volumes`. `FSClient.openFileSystemExtensionsSettings`. |
+| Read-only request | Measured: `--rdonly` is passed to `activate` and the kernel does not enforce it. The module answers `EROFS` to each mutating operation. | `FSVolume.MountOptions.readOnly` (V2_4, 26.4) through `requestedMountOptions`; not measured. |
+
+The module has one core, `VolumeCore`, written with `async` methods over the wire client. Two thin adapters call it: `MotteVolume` conforms to the V1 protocols and builds on macOS 26.0 and later, and a type under `@available(macOS 27.0, *)` conforms to the V3 protocols. Which adapter FSKit uses on macOS 27 when a volume conforms to both is open question 1; the first build uses the V1 adapter on every release, and the V3 adapter is added when the `Barrier` test runs on a macOS 27 machine, because the macOS 27 barrier needs it. The wire protocol is the same for both.
+
+### jj on macOS
+
+The shims and the control protocol do not change: `jj` finds the socket in `MOTTE_VFS_SOCK` or `store/ctl_sock`, and `motte-vfsd` answers the ops of Control protocol from the journal. The differences:
+
+| Step | Linux | macOS |
+|---|---|---|
+| Mount | CSI publishes the overlay. | A caller runs `motte-vfsd mount-fskit`, which calls `Transport.Attach`. The mount point is a directory that the caller names. |
+| Barrier before `dirty` | `syncfs` on the mount (`jj/src/wc.rs`). | `sync(2)` (`libc::sync`), then the shim asks `dirty`. The `cfg(target_os = "macos")` body of `syncfs` calls it. See Barrier. |
+| `init`, `restore`, `attach` | Need `base_tree` of the daemon to equal the tree of the mount commit. | Same. `base_tree` comes from `merged.FS`, which opens the base of the mount commit. |
+| `snapshot` | Asks `dirty` and builds the tree over the listed paths. | Same. A repeated snapshot at an unchanged token costs one `dirty` call. |
+| `check_out` | Writes the changed paths through the mount. | Same. Each write is a volume operation, so the kernel and the journal agree. |
+| `flush` | The shim stores the objects and the operation; the caller then deletes the pod and the upper. | The same, then the caller runs `Detach`, which flushes the journal. `flush` makes no claim about the upper store. |
+
+#### Barrier
+
+A barrier is what the shim needs before it asks `dirty`: every write that returned to its caller shows in the dirty set. The daemon sees only the operations that the kernel has delivered over the wire, and the kernel caches dirty data by default.
+
+Measured on macOS 26.7.3, with the default caching of the kernel:
+
+- A `write(2)` to an open file reaches the extension 1 to 11 seconds later, on a timer or at `close`. `close(2)`, `fsync(fd)` and `fcntl(fd, F_FULLFSYNC)` deliver the data of that file inside the call. `fsync` and `F_FULLFSYNC` on the mount root deliver nothing.
+- `-o sync` reaches `activate` and has no effect. No `synchronize` call ever arrives. `O_SYNC` on the client gives write-through for `write(2)` and not for a shared mapping.
+- `MAP_SHARED` stores arrive at `msync(MS_SYNC)`, at `close`, on a timer or at `sync(2)`, and not at `munmap`.
+- `sync(2)` was a barrier on a quiet file system: in 30 of 30 runs every pending write and every dirty mapped page that existed when the call began reached the extension as `write` calls inside the `sync(2)` call, and the call took 63 to 161 ms. Not verified: the behavior with a writer that races the call (a write that starts during `sync(2)`, and a mapped page that is dirtied again while `sync(2)` runs), with many writers, and under disk load. The delivery guarantee is therefore a measurement of the quiet case and not a rule of the system.
+- All cache control is V3 (macOS 27) only and absent at runtime on 26.7.3: `FSVolume.DataCacheHandler`, `dataCacheInhibited`, `FSVolume.KernelCacheCoherencyType` and `setCacheState`. No `SupportedCapabilities` flag and no `openCloseInhibited` changes the caching.
+
+The decision:
+
+| macOS | Barrier | Cost and limit |
+|---|---|---|
+| 26 | `sync(2)`, then `token`. | 60 to 160 ms for each snapshot. `sync(2)` flushes every file system of the machine, not only the workspace. |
+| 27 | The V3 adapter replies `.writeThrough` (`FSVolume.KernelCacheCoherencyType`) to a writable open in `FSVolume.DataCacheHandler`, so a write reaches the daemon with the call. `sync(2)` stays as the second barrier until the test shows that it is not needed. | Needs the V3 adapter. Not measured: this Mac runs macOS 26. |
+
+The shim function `syncfs` of `jj/src/wc.rs` becomes `sync(2)` on macOS (`libc::sync`), and the daemon-side `Barrier` of the FSKit transport also runs `sync(2)` before the flush of the upper store. The daemon calls it from a goroutine that holds no lock, because the `write` calls that `sync(2)` provokes are answered by other goroutines of the same daemon.
+
+`sync(2)` is a release gate and not a proven barrier: the shim for macOS is not released until the `Barrier` test passes with racing writers and under load, on macOS 26 and on 27. The gate is the test `Barrier` of `e2e/macos` (see Tests), on macOS 26 and on a macOS 27 machine. A macOS 27 release of the shim needs a run on macOS 27. The test must fail for a write that sits in the page cache and for a write through `MAP_SHARED`: an ordinary small write can reach the daemon at once and so cannot show the failure. A passing run needs the bytes, not the path: see the `Barrier` test. The test writes without `fsync` and without `close`, writes through a mapping without `msync`, writes from a second process, and writes a file that another process holds open. After each, it calls the barrier, then `dirty`, and requires the path. The daemon records the arrival time of each `write` call, and the test asserts that each arrived before the barrier returned.
+
+`jj motte init` runs `jj/src/init_cmd.rs` unchanged: it writes `.jj` as a symlink into the mount, and the dirty set skips it. The Rust crate builds on macOS arm64 and its tests pass. The export mode adds the roots of `SSL_CERT_FILE` to its client by itself, because the platform verifier of macOS reads the keychain and ignores that variable.
+
+### Packaging
+
+The macOS tree lives in `macos/`:
+
+| Path | Content |
+|---|---|
+| `macos/MotteFSKit/` | The Swift package: `VolumeCore`, the wire client, the V1 and V3 adapters. It builds with `swift build` and tests without FSKit, against the fixtures. |
+| `macos/Motte.xcodeproj` | The host app target `Motte.app` and the extension target `MotteFS.appex`. |
+| `macos/Config/Shared.xcconfig` | Committed settings: bundle identifiers, deployment target 26.0, hardened runtime. |
+| `macos/Local.xcconfig` | Not committed (an entry in `.gitignore`). It sets `DEVELOPMENT_TEAM` and `CODE_SIGN_IDENTITY`. `macos/Local.xcconfig.example` lists the names with no values. |
+
+No committed file holds a team ID, an identity name or a certificate. A script or a command that signs takes them from `Local.xcconfig` or from the environment variables `MOTTE_TEAM_ID` and `MOTTE_SIGN_IDENTITY`.
+
+The bundle is `Motte.app/Contents/Extensions/MotteFS.appex`, as measured with a signed module; its product type is `extensionkit-extension`, and its entry point is a `@main` struct that conforms to `UnaryFileSystemExtension`. An Apple Development profile carries `com.apple.developer.fskit.fsmodule`. The host app is small: it opens the settings pane with `FSClient.openFileSystemExtensionsSettings` (V3) and shows `FSModuleIdentity.isEnabled` from `FSClient.installedExtensions`. The app owns no mount logic on macOS 26; `motte-vfsd` runs `mount`.
+
+Extension `Info.plist`, taken from the system module `com.apple.fskit.ftp.appex` (a `FSGenericURLResource` module):
+
+| Key | Value |
+|---|---|
+| `EXAppExtensionAttributes.EXExtensionPointIdentifier` | `com.apple.fskit.fsmodule` |
+| `EXAppExtensionAttributes.EXExtensionPrincipalClass` | The Swift class `MotteFS`, as `<module>.MotteFS`. |
+| `FSShortName` | `motte` |
+| `FSSupportedSchemes` | `["motte"]` |
+| `FSSupportsGenericURLResources` | `true` |
+| `FSSupportsPathURLs`, `FSSupportsBlockResources`, `FSRequiresSecurityScopedPathURLResources` | `false` |
+| `FSPersonalities`, `FSMediaTypes` | Empty dictionaries. |
+
+Entitlements of the extension, from the same module: `com.apple.developer.fskit.fsmodule` (true), `com.apple.security.app-sandbox` (true), `com.apple.security.network.client` (true). The extension reaches the socket through an app group container, so it also needs `com.apple.security.application-groups`; the daemon puts `fskit.sock` in `~/Library/Group Containers/<group>/`, where `<group>` is the team-prefixed group name. Measured: a sandboxed extension with the entitlements `com.apple.security.application-groups` and `com.apple.security.network.client` connects to the unix socket of an unsandboxed process there. A socket path must stay under 104 bytes on macOS, so the name under the container is a hash of the workspace, as `ctl/<hash>` is on Linux. The host app has no entitlement on macOS 26 and `com.apple.developer.fskit.mount` for the V3 mount call.
+
+Signing:
+
+- Local builds: `xcodebuild` with `Local.xcconfig`, signed with the Apple Development identity of the developer team. The profile is the one that the team's developer account holds for the bundle identifiers; the build does not create certificates, App IDs or profiles.
+- Distribution: sign with a Developer ID Application identity and the hardened runtime, zip, run `xcrun notarytool submit --wait` with a stored keychain profile whose name comes from `MOTTE_NOTARY_PROFILE`, and run `xcrun stapler staple` on `Motte.app`. The release command of Release entry points gets a `macos` subcommand for this; it holds no identity in code.
+- A build check: `codesign --verify --deep --strict` on the bundle and `codesign -d --entitlements -` on the extension.
+
+Enabling the extension: the user turns on `MotteFS` once, in System Settings, Login Items & Extensions, File System Extensions (`openFileSystemExtensionsSettings` opens that pane on macOS 27). `pluginkit -mAv -p com.apple.fskit.fsmodule` lists the modules that the system knows and shows `MotteFS` after the first launch. The mount command is `mount -F -t motte motte://<workspace> <mount point>` (`man mount`: `-F` forces the type to be an FSKit module). Measured: a normal user mounts on any directory that the user owns, with no `sudo`, and `/` and `/usr/local` are refused. The URL reaches the module intact, and `-o` options reach `activate` only. A second mount of the same URL fails with "Resource busy".
+
+### Tests
+
+Contract tests first, and each is red before its code. Each test names the failure that it catches and uses a deterministic interruption point, never a sleep or a signal at a random time.
+
+The fault seam: `upperstore` reaches the disk through a small interface (`upperstore.Disk`), with the real implementation and a fake. The fake keeps, for each file and each directory, the bytes and the entries that were flushed (with `F_FULLFSYNC` semantics) apart from those that were only written. `Crash(point)` stops the store at a named point and drops every byte and every directory entry that no flush made durable, or, in a second mode, keeps a seeded random subset of the unflushed bytes and entries, as a power loss does. A point is a name such as `before-append`, `after-append`, `before-version-fsync`, `after-version-fsync`, `before-dir-fsync`, `before-segment-fsync`, `before-snapshot-rename`, `after-snapshot-rename`, `before-old-segment-delete`. The suite runs every operation of the script at every point of the operation.
+
+| Test | Scope | Failure it names |
+|---|---|---|
+| Differential test of the upper | `internal/vfs/merged`, every OS | A rule of Dirty set that `merged.FS` applies differently from the overlay. The seeded script of `TestScanMatchesOverlayModel` (`internal/vfs/upperdir/model_test.go`) runs on the model, on the in-memory overlay upper (`upperdir.MemFS`) and on `merged.FS` through `direct`. After every operation, `dirty` of `merged.FS` equals `upperdir.Scan` of the overlay upper, and the tree that `overlaykit.Apply` builds from it equals the tree of `overlaykit.Oracle` (`git add -A` of a shadow worktree). A path that differs fails the test and names the operation. |
+| Kernel overlay equality | Linux, root | The same script on a real overlay (`overlaycheck`, `vfsfuzz`) and on `merged.FS` gives equal `dirty`. |
+| `AcknowledgedOverwriteSurvivesRestart` | `upperstore` with `Disk` fake | A file with bytes `A` is flushed, then a write replaces part of it and is acknowledged, and the store crashes at each point of the write and of the flush. After replay, the bytes of the file equal the flushed state if the crash came before the flush completed and the append was lost, or the state with the write if the append survived, and never a mix of the two inside one record. After a flush that completed after the write, they equal the state with the write. The test compares bytes, and compares each file with the bytes that the model expects. |
+| `OverlappingWritesAndTruncateReplay` | `upperstore` | A seeded script of overlapping writes, truncates that cut and extend, and a rename, with a crash at every record boundary: the replayed bytes equal the model at the last surviving record. A truncate that extends reads zeros in the hole. |
+| `CrashInsideOneOperation` | `upperstore` | An 8 MiB write (several records), a copy-up with a write, a rename that replaces a file, and a `remove` that leaves a whiteout, each with a crash after every record and at every point inside a record: the replayed index equals the index before the operation or after it, never between. A crash after the first record of the group leaves the old bytes. |
+| `CheckpointKeepsALaterCopyUp` | `upperstore` | A checkpoint copies the index at `seq` 100, a copy-up at 101 creates a version file while the checkpoint writes its snapshot, and the cleanup runs, with a crash after the cleanup and a restart: replay finds the version file that record 101 names, and the content reads back. A cleanup that deletes by the snapshot alone fails the test. |
+| `CheckpointKeepsTheRecoverySnapshotWhole` | `upperstore` with `Disk` fake | A checkpoint at `C` names version `V` for node `N`. A `rename` that replaces `N` is appended and not flushed. A second checkpoint's cleanup runs (a cleanup of the first one's old files) before it is durable, then the fake drops everything unflushed: replay of the recovery snapshot finds `V` and `N` reads its bytes. A cleanup that deletes by the live index fails the test. |
+| `ExtentsFromBeforeTheCutoffSurviveCleanup` | `upperstore` | A write at `seq` 90 to node `N`, a checkpoint at `C` = 100, a write and a truncate of `N` at 101 and 102, the cleanup that deletes the segments at or below 100, then a read of `N`, then a restart: the bytes equal the model (the extent of 90 inside `<unode>.<C>`, the later write and truncate applied), both before and after the restart. A live extent that still points into a deleted segment fails the test. |
+| `TruncateAboveTheCutoffHolds` | `upperstore`, `merged` | A node holds `ABCD` in an extent at the cutoff `C`. After `C` and before publication a `setattr` cuts the size to 1, then a `write` of `Z` at offset 3. The test reads the node after the publication and the cleanup, after a restart that replays the snapshot at `C` and the later records, and after a second checkpoint and a restart: every read equals `A\0\0Z` (size 4). A swap that installs the compacted file with the later extents only reads `ABCZ` and fails the test. A variant makes the truncate extend, then cut, then write, and one makes the cut and the write while the checkpoint writes its files. |
+| `FloorSurvivesASecondCheckpoint` | `upperstore`, `merged` | A node holds `ABCD`, then `setattr` to size 1, `setattr` to size 4, `write` of `Z` at offset 3 (reads `A\0\0Z`). A checkpoint and its cleanup run, then a second one, then a restart: every read, before and after each checkpoint and after the restart, equals `A\0\0Z`. A snapshot that stores the copied `floor` next to a new version file reads `A\0\0\0` after the restart and fails the test. A node that a checkpoint does not compact keeps its `floor` across the restart. |
+| `TruncateOfAnOriginFileCopiesUpFirst` | `upperstore`, `merged` | A file with `content = origin` and the base blob `ABCD`, then `setattr` to size 1, `setattr` to size 4, `write` of `Z` at offset 3: every read, also after a restart, equals `A\0\0Z`, never `ABCZ`. The first `setattr` is a group of a `copyup` record and a `setattr` record, and a crash after the `copyup` record leaves the node as it was, with the blob. A copy-up that runs at the first write, after the cuts, fails the test. |
+| `ReplayAfterACheckpointKeepsTheNextWrite` | `upperstore` with `Disk` fake | A segment holds records 80 to 100. A checkpoint captures `C` = 100, and a write at 101 is appended and flushed before the snapshot is published. The snapshot publishes and the cleanup runs, and the daemon restarts (a kill, and a power loss that keeps the flushed bytes): the write at 101 is in the replayed state, `seq` follows `RestartToken`, and the segment that holds 101 starts at 101. A capture that does not rotate, and a replay that skips every segment that begins at or before the cutoff, lose the write and fail the test. A variant with a segment that holds records on both sides of the cutoff, as an older store left it, replays 101 and skips the records at or below 100. |
+| `OneCheckpointAtATime` | `upperstore` | Checkpoint A captures `ABCD` at `C` = 100 and stops before it publishes. A `write` of `Z` at offset 3 is appended at 101, and a second checkpoint is requested. The second one does not start until A has finished its cleanup; then it runs, and a read of the node after each, and after a restart, equals `ABCZ`. Two checkpoints that are requested at the same moment from two goroutines also give `ABCZ`. A checkpoint that runs beside another one fails the test. |
+| `HandlesShareThePromotedNode` | `merged`, `direct` | Two handles open the base file `a` with content `A`. A `write` of `B` through the first copies the node up; a `read` through the second returns `B`. Then `unlink` of `a` while a handle is open and a `create` of `a`: the open handle still reads `B`, a `lookup` of `a` returns a different node with the new content, a rename of the open file keeps the handle on the same bytes, and a restart keeps the new file. A handle that keeps the blob after the promotion fails the test, and so does a resolution of the base path after the `unlink`. |
+| `ChangesHashesTheLogicalView` | `merged`, `ctl` fixtures | A base file `ABCD` is copied up and written (`Z` at offset 3 after a cut to 1), then `changes` reports the path with the blob of `A\0\0Z`. After a checkpoint and its cleanup, and after a restart, the answer is the same, and so is `dirty`. A hash of the data file alone fails the test. |
+| `ReadInFlightAcrossACheckpoint` | `upperstore` | A read of `N` takes its references and stops (a `Disk` fake hook between the reference and the `pread`); a checkpoint, the swap and the cleanup run to the end; the read goes on and returns the bytes of the backing that it began with, and the deleted segment and version file go away only after it ends. A cleanup that deletes under a reader fails the test. |
+| `FlushMakesNewNamesDurable` | `upperstore` | A crash after a flush that created a version file, a shard directory and a segment, with the `Disk` fake that drops entries of a directory that no flush covered: replay still finds each record that the flush made durable. A flush that skipped a directory flush fails this test. |
+| `CheckpointLeavesARecoverableState` | `upperstore` | A crash at each step of a checkpoint, including `before-old-segment-delete` and between the snapshot rename and the check: replay yields the state of the last flushed record, and one valid snapshot with its segments exists at every point. |
+| `ReclaimedFileKeepsItsBytes` | `merged`, `direct` | A file is written, `Forget` runs on its handle, a lookup makes a new handle: the bytes read equal the bytes written, a second `Forget` and lookup does the same after a daemon restart, and the file keeps its `unode`. |
+| Token | `merged`, and `ctl` fixtures | `token`, `dirty` and `changes` in a row return one token; each mutating call changes it, including a `write` of the bytes that the file holds. The `ctl` fixtures replay unchanged on both daemons, so the answer fields did not change. |
+| `RestartToken` | `merged`, `upperstore` with `Disk` fake | Both cases use one rule: `seq` after the restart is the last `seq` of the last complete operation that replay applied, plus 1. A process kill (the fake keeps every appended byte): every acknowledged operation, flushed or not, is applied, so those show in `dirty`. A power loss: the fake keeps every flushed byte and, in separate runs, none and a seeded random subset of the unflushed bytes; the flushed operations always show, and `seq` and `dirty` follow whichever complete operations the fake kept. An operation cut inside its group never shows in either case. In both, `boot` differs and the token text differs from the earlier one. A restart with no change gives the same `dirty`. |
+| Case | `merged`, `direct` | A base tree with `README` and `readme` lists both; `create` of `Readme` makes a third path; the store has one version file for each node; the dirty set names the exact paths. |
+| Control fixtures | `testdata/ctl` | Every `testdata/ctl` file replays against a daemon on `merged.FS` as against the Linux daemon. The `given` states `edited` and `clean` are built by operations. |
+| Transport conformance | `transporttest.Run` | Each implementation runs the same scenarios: create, write, truncate, `chmod`, `mkdir`, `symlink`, `rename` of a file and of a base directory, `unlink`, `rmdir`, replace by `rename`, exclusive create, `Barrier`, and the dirty set and the token after each step. A kernel transport applies them through `Path()`, and `direct` through `merged.FS`. |
+| Wire fixtures | `testdata/fskit` | A file `<group>.json` has steps in the form of `testdata/ctl`: a frame as header JSON and a body in base64, and the answer. The Go server replays them, and `swift test` replays them against the Swift client. |
+| `Names` | `e2e/macos`, a real mount, and a shared `testdata/ctl` fixture | On a real mount: a file named `é` as NFC and a file named `é` as NFD, and a file with the byte `0xff` in its name, each created, listed, opened and renamed. The test checks that `readdir` returns the bytes that `create` sent and that both `é` names are two files. A snapshot by `jj motte snapshot` records the two `é` files with their exact bytes (`git ls-tree -z`) and does not record the `0xff` file, and `dirty` names it with U+FFFD. The shared fixture holds a `0xff` name, replays on the Linux daemon and on the macOS daemon, and the two answers must be equal. |
+| `Barrier` | `e2e/macos` | The barrier omits a write: the cases of Barrier above (an unclosed write, a write through `MAP_SHARED` without `msync`, a second process, a file held open elsewhere), each with a known payload, and cases of repeated overwrites of one range (the last payload wins) and of a mapped page that is written again after the barrier began. After the barrier, the test reads each file back through the daemon (the `read` of the merged view, not the mount) and requires the exact payload bytes, then runs `jj motte snapshot` and requires the blob of each path in the resulting tree to equal the payload. A check of `dirty` names or of arrival times alone fails the review of the test: it passes when bytes are missing. A candidate that fails a case makes the test fail for that case. |
+| `ExtensionRestartKeepsAnAcknowledgedEdit` | `e2e/macos` | A write is acknowledged and flushed; the test kills the extension process (not the daemon). Measured: the mount disappears and fskitd does not start the extension again, so the daemon mounts again (see Connection loss and reattach). The test asserts that the daemon detects the loss, mounts again at the same path or at a new path, that the file reads back the same bytes, that `dirty` equals its value before the kill, and that `token` is unchanged (the daemon did not restart, so `boot` and `seq` stay), and that a write that the kernel still cached and no `write` call delivered is absent. |
+| `DaemonKillKeepsAnAcknowledgedEdit` | `e2e/macos` | A write is acknowledged and flushed; the test sends `SIGKILL` to `motte-vfsd` and starts it again, so replay runs. The file reads back the same bytes and `dirty` equals its value before the kill; the token follows `RestartToken` for the kill case: `boot` differs, and `seq` is the last replayed complete operation plus 1. |
+| `FlushLeavesAUsableState` | `e2e/macos` | `jj motte init`, edits by the shell and by `git`, `jj motte snapshot`, `jj new`, a `check_out`, `jj motte flush`, `Detach`, `restore`: the tree after equals the tree before. |
+| `UntrackedAppleDoubleIsNotTracked` | shim snapshot (`jj/tests`) over `direct` | A file `x` and an untracked `._x` with the AppleDouble magic: the snapshot does not add `._x` to the tree, and `dirty` of the daemon lists it. The same file is added by the next snapshot when a `.gitignore` of the repository has `!._*`, and when only the global excludes file has `!._*`; with `._*` in either, it stays out. |
+| `TrackedDotUnderscoreFileIsSnapshotted` | shim snapshot (`jj/tests`) over `direct`, and `e2e/macos` | A base tree holds `._x` with the AppleDouble magic next to `x`. The mount shows it. An edit, a replacement by `rename` and a deletion of it each show in the next snapshot. On a real mount, `xattr -w` of a name outside the list creates an untracked `._` file that the snapshot leaves out, and `xattr -w` of a listed name creates no file. |
+| Platform behavior | `e2e/macos` | One assertion for each measured fact, with the value that the spike found, so a change of macOS that changes the answer fails the test: the URL and the `-o` options that reach the module, `EROFS` for a mount with `-o rdonly` (the module enforces it), a second mount of the same URL fails with `EBUSY`, a mount of a directory that the user does not own fails, NFC and NFD names are two entries, `flock` and `fcntl` byte-range locks work with no wire call, `MAP_SHARED` stores arrive at `msync(MS_SYNC)` and not at `munmap`, `fsync` on a file delivers its data inside the call and `fsync` on the root delivers nothing, a verifier that changes on every `readdir` gives a listing of 6002 entries with no duplicate and no omission, and the attribute answer carries `flags` (FSKit logs no \"Reported attributes are incomplete\" fault). A line of output that asserts nothing is not a test. |
+
+The measured baseline on macOS 26.7.3, for a later target and with none set now: 10,000 creates take 1.14 ms each (APFS: about 0.1 ms), a first `stat` takes 10 µs and a repeated one 1.2 µs, and 10,000 unlinks take 4.9 s. The `e2e/macos` benchmark `Bench` repeats these and prints them.
+
+A test that needs the extension enabled skips with a message when `pluginkit` does not list it, unless `MOTTE_TEST_REQUIRE_FSKIT=1`. The build and the tests of the Go packages run on every OS, so `GOOS=darwin go build ./... && go vet ./...` stays in the checks.
+
+### Open questions
+
+Open questions are not settled by the headers, the system modules, the code or the spike. Each has a test or an inspection that settles it.
+
+1. Which adapter does macOS 27 call when a volume conforms to both the V1 and the V3 protocols? The `Barrier` test on a macOS 27 machine settles it. The macOS 27 barrier (write-through through `FSVolume.DataCacheHandler`) is not measured, because the spike Mac runs macOS 26.
+2. Is a case-insensitive mode wanted? The design chooses case-sensitive and exact bytes.
+3. Is the limit of 256 MiB for each file acceptable on macOS? It is the limit of the shim.
+4. What does the checkpoint cost for a large file with many extents? A measurement decides whether a threshold that depends on the file size is needed.
+5. Does `sync(2)` deliver every earlier write when a writer races it, when a mapped page is dirtied again during the call, and under disk load, and does it stay near 60 to 160 ms? The spike measured a quiet file system only. The `Barrier` test with racing writers and a loaded disk decides whether `sync(2)` is enough on macOS 26.
+
+Settled by the spike on macOS 26.7.3, with the section that holds each answer: the barrier and the per-file `fsync` (Barrier, FSKit gaps); the mount command, its URL and options (FSKit transport, Packaging); the bundle layout, the entitlement and the profile (Packaging); the socket in the app group container (FSKit transport); exact-byte names (Case-insensitive hosts, Tests); locks and `MAP_SHARED` (FSKit gaps); the changing verifier (Directories); the death of the extension (Connection loss and reattach); extended attributes and AppleDouble files (Extended attributes and AppleDouble).
