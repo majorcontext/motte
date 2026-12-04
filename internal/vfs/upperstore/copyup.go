@@ -24,9 +24,12 @@ func (s *Store) copyUp(n *node) (copyupP, error) {
 	shard, data := s.path("data", name[:2]), s.path("data")
 	dirs := []string{shard}
 	if err := s.disk.Mkdir(shard); err == nil {
-		dirs = append(dirs, data)
+		s.newShards[shard] = true
 	} else if !isExist(err) {
 		return copyupP{}, err
+	}
+	if s.newShards[shard] {
+		dirs = append(dirs, data)
 	}
 	path := s.versionPath(name)
 	f, err := s.disk.Create(path)
@@ -42,6 +45,7 @@ func (s *Store) copyUp(n *node) (copyupP, error) {
 		s.disk.Remove(path)
 		return copyupP{}, err
 	}
+	delete(s.newShards, shard)
 	return copyupP{Unode: n.unode, File: name, Size: blob.Size(), CRC: crc}, nil
 }
 
