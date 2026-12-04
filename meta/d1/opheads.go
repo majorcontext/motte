@@ -139,18 +139,25 @@ func (s *Store) BeginDelete(ctx context.Context, repo string, keys []string, now
 	var stmts []Stmt
 	for _, list := range keyLists(keys) {
 		stmts = append(stmts, Q(`UPDATE pack_retired SET deleting_at = ?1 WHERE repo = ?2 AND key IN (SELECT value FROM json_each(?3))
-			AND retired_at <= ?4 AND (deleting_at IS NULL OR deleting_at <= ?5) RETURNING key`,
+			AND retired_at <= ?4 AND (deleting_at IS NULL OR deleting_at <= ?5) AND `+sqlcore.NotDeleted("?2")+` RETURNING key`,
 			now.UnixMicro(), repo, list, retiredBefore.UnixMicro(), staleBefore.UnixMicro()))
 	}
 	if len(stmts) == 0 {
 		return nil, nil
 	}
-	res, err := s.write(ctx, "begin delete", stmts...)
+	res, err := s.write(ctx, "begin delete", append(stmts, Q(`SELECT NOT `+sqlcore.NotDeleted("?1"), repo))...)
 	if err != nil {
 		return nil, err
 	}
+	var deleted bool
+	if err := scanFirst(res[len(res)-1].Rows, "begin delete", []any{&deleted}); err != nil {
+		return nil, err
+	}
+	if deleted {
+		return nil, meta.ErrRepoDeleted
+	}
 	var out []string
-	for _, r := range res {
+	for _, r := range res[:len(res)-1] {
 		for _, row := range r.Rows {
 			var k string
 			if err := row.Scan(&k); err != nil {

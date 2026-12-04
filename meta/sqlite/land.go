@@ -264,14 +264,14 @@ func (s *Store) LandLogSince(ctx context.Context, repo, ref, base string, limit 
 }
 
 func (s *Store) AckLand(ctx context.Context, repo, id string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE land_queue SET acked = 1, result = '' WHERE repo = ? AND id = ? AND state = 'done'`, repo, id)
+	res, err := s.db.ExecContext(ctx, `UPDATE land_queue SET acked = 1, result = '' WHERE repo = ?1 AND id = ?2 AND state = 'done' AND `+sqlcore.NotDeleted("?1"), repo, id)
 	if err != nil {
 		return fmt.Errorf("sqlite: ack land: %w", err)
 	}
 	if n, err := res.RowsAffected(); err != nil || n > 0 {
 		return err
 	}
-	return sqlcore.AckLandLost(ctx, s.probe(), repo, id)
+	return s.lostOr(ctx, repo, func() error { return sqlcore.AckLandLost(ctx, s.probe(), repo, id) })
 }
 
 func (s *Store) PruneLands(ctx context.Context, before time.Time) error {

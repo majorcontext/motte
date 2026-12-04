@@ -403,15 +403,21 @@ func (s *Store) RetiredFiles(ctx context.Context, repo string, retiredBefore, st
 }
 
 func (s *Store) BeginDelete(ctx context.Context, repo string, keys []string, now, staleBefore, retiredBefore time.Time) ([]string, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
 	var out []string
 	for _, k := range keys {
-		res, err := s.db.ExecContext(ctx, `UPDATE pack_retired SET deleting_at = ? WHERE repo = ? AND key = ? AND retired_at <= ? AND (deleting_at IS NULL OR deleting_at <= ?)`, now.UnixMicro(), repo, k, retiredBefore.UnixMicro(), staleBefore.UnixMicro())
+		res, err := s.db.ExecContext(ctx, `UPDATE pack_retired SET deleting_at = ?1 WHERE repo = ?2 AND key = ?3 AND retired_at <= ?4 AND (deleting_at IS NULL OR deleting_at <= ?5) AND `+sqlcore.NotDeleted("?2"), now.UnixMicro(), repo, k, retiredBefore.UnixMicro(), staleBefore.UnixMicro())
 		if err != nil {
 			return nil, fmt.Errorf("sqlite: begin delete: %w", err)
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
 			out = append(out, k)
 		}
+	}
+	if err := s.repoDeleted(ctx, repo); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

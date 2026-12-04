@@ -186,7 +186,11 @@ func (s *Store) Report(ctx context.Context, ws string, epoch uint64, repo string
 
 func (s *Store) Flush(ctx context.Context, ws string, epoch uint64, generation int64, prev, op, snapshot string) error {
 	var repo string
-	if err := s.Pool.QueryRow(ctx, `SELECT repo FROM workspaces WHERE id = $1`, ws).Scan(&repo); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	err := s.Pool.QueryRow(ctx, `SELECT repo FROM workspaces WHERE id = $1`, ws).Scan(&repo)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return sqlcore.FlushLost(ctx, s.probe(), ws, epoch)
+	}
+	if err != nil {
 		return fmt.Errorf("postgres: read workspace: %w", err)
 	}
 	if wrote, err := s.reportFenced(ctx, repo, ws, epoch, nil, generation, prev, op, snapshot); wrote || err != nil {
@@ -304,13 +308,20 @@ func (s *Store) RetiredFiles(ctx context.Context, repo string, retiredBefore, st
 }
 
 func (s *Store) BeginDelete(ctx context.Context, repo string, keys []string, now, staleBefore, retiredBefore time.Time) ([]string, error) {
-	rows, err := s.Pool.Query(ctx, `UPDATE pack_retired SET deleting_at = $3 WHERE repo = $1 AND key = ANY($2) AND retired_at <= $5 AND (deleting_at IS NULL OR deleting_at <= $4) RETURNING key`, repo, keys, now, staleBefore, retiredBefore)
-	if err != nil {
-		return nil, fmt.Errorf("postgres: begin delete: %w", err)
+	if len(keys) == 0 {
+		return nil, nil
 	}
-	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	var out []string
+	err := s.fenced(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `UPDATE pack_retired SET deleting_at = $3 WHERE repo = $1 AND key = ANY($2) AND retired_at <= $5 AND (deleting_at IS NULL OR deleting_at <= $4) RETURNING key`, repo, keys, now, staleBefore, retiredBefore)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	}, repo)
 	if err != nil {
-		return nil, fmt.Errorf("postgres: begin delete: %w", err)
+		return nil, opErr("begin delete", err)
 	}
 	return out, nil
 }

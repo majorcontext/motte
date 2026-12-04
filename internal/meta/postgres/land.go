@@ -238,11 +238,16 @@ func (s *Store) LandLogSince(ctx context.Context, repo, ref, base string, limit 
 }
 
 func (s *Store) AckLand(ctx context.Context, repo, id string) error {
-	tag, err := s.Pool.Exec(ctx, `UPDATE land_queue SET acked = true, result = '' WHERE repo = $1 AND id = $2 AND state = 'done'`, repo, id)
+	var acked bool
+	err := s.fenced(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE land_queue SET acked = true, result = '' WHERE repo = $1 AND id = $2 AND state = 'done'`, repo, id)
+		acked = tag.RowsAffected() > 0
+		return err
+	}, repo)
 	if err != nil {
-		return fmt.Errorf("postgres: ack land: %w", err)
+		return opErr("ack land", err)
 	}
-	if tag.RowsAffected() > 0 {
+	if acked {
 		return nil
 	}
 	return sqlcore.AckLandLost(ctx, s.probe(), repo, id)

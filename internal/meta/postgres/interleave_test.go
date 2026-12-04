@@ -48,55 +48,65 @@ func newRaceRepo(t *testing.T, s *postgres.Store, path string) context.Context {
 func TestFencedWritesRacingDeleteRepo(t *testing.T) {
 	t.Parallel()
 	s := &postgres.Store{Pool: pgtest.Pool(t, "")}
-	t.Run("a fenced write that began before DeleteRepo fails when it commits after it", func(t *testing.T) {
-		const path = "began_repo"
-		rt := "native:" + path
-		ctx := newRaceRepo(t, s, path)
-		tx, err := s.Pool.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
-		if err := s.FenceTx(ctx, tx, rt); err != nil {
-			t.Fatalf("fence before the tombstone = %v", err)
-		}
-		deleted := make(chan error, 1)
-		go func() {
-			_, err := s.DeleteRepo(ctx, path, rt, time.Unix(1_700_000_000, 0))
-			deleted <- err
-		}()
-		for waiting := false; !waiting; {
-			select {
-			case err := <-deleted:
-				t.Fatalf("DeleteRepo ended while a fenced write held the repo row: %v", err)
-			default:
-			}
-			if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'DELETE FROM repos%')`).Scan(&waiting); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := tx.Commit(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if err := <-deleted; err != nil {
-			t.Fatalf("DeleteRepo after the write committed = %v", err)
-		}
-		late, err := s.Pool.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = late.Rollback(context.WithoutCancel(ctx)) }()
-		if err := s.FenceTx(ctx, late, rt); !errors.Is(err, meta.ErrRepoDeleted) {
-			t.Fatalf("fence after the tombstone = %v, want ErrRepoDeleted", err)
-		}
-	})
+	t.Run("a fenced write that began before DeleteRepo fails when it commits after it", func(t *testing.T) { writeBeganBeforeDelete(t, s) })
 	now := time.Unix(1_700_000_000, 0)
-	for _, c := range []struct {
-		name  string
-		seed  func(s *postgres.Store, ctx context.Context, rt string) error
-		write func(s *postgres.Store, ctx context.Context, rt string) error
-		query string
-	}{
+	for _, c := range racedWrites(now) {
+		t.Run(c.name, func(t *testing.T) { writeRacesDelete(t, s, c, now) })
+	}
+}
+
+func writeBeganBeforeDelete(t *testing.T, s *postgres.Store) {
+	const path = "began_repo"
+	rt := "native:" + path
+	ctx := newRaceRepo(t, s, path)
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if err := s.FenceTx(ctx, tx, rt); err != nil {
+		t.Fatalf("fence before the tombstone = %v", err)
+	}
+	deleted := make(chan error, 1)
+	go func() {
+		_, err := s.DeleteRepo(ctx, path, rt, time.Unix(1_700_000_000, 0))
+		deleted <- err
+	}()
+	for waiting := false; !waiting; {
+		select {
+		case err := <-deleted:
+			t.Fatalf("DeleteRepo ended while a fenced write held the repo row: %v", err)
+		default:
+		}
+		if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'DELETE FROM repos%')`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-deleted; err != nil {
+		t.Fatalf("DeleteRepo after the write committed = %v", err)
+	}
+	late, err := s.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = late.Rollback(context.WithoutCancel(ctx)) }()
+	if err := s.FenceTx(ctx, late, rt); !errors.Is(err, meta.ErrRepoDeleted) {
+		t.Fatalf("fence after the tombstone = %v, want ErrRepoDeleted", err)
+	}
+}
+
+type racedWrite struct {
+	name  string
+	seed  func(s *postgres.Store, ctx context.Context, rt string) error
+	write func(s *postgres.Store, ctx context.Context, rt string) error
+	query string
+}
+
+func racedWrites(now time.Time) []racedWrite {
+	return []racedWrite{
 		{"claim", func(*postgres.Store, context.Context, string) error { return nil },
 			func(s *postgres.Store, ctx context.Context, rt string) error {
 				_, err := s.Claim(ctx, "ws-race", 1, "o1", rt)
@@ -125,36 +135,36 @@ func TestFencedWritesRacingDeleteRepo(t *testing.T) {
 			_, err := s.AcquireLandLease(ctx, rt, "main", "o", now.Add(time.Second), now.Add(time.Hour))
 			return err
 		}, `SELECT count(*) FROM land_leases WHERE repo = $1 AND lease_until > '` + now.Add(time.Minute).Format(time.RFC3339) + `'`},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			path := racePath + "_" + strings.ReplaceAll(c.name, " ", "_")
-			rt := "native:" + path
-			ctx := newRaceRepo(t, s, path)
-			if err := c.seed(s, ctx, rt); err != nil {
-				t.Fatal(err)
-			}
-			var g errgroup.Group
-			var writeErr error
-			g.Go(func() error { writeErr = c.write(s, ctx, rt); return nil })
-			g.Go(func() error { _, err := s.DeleteRepo(ctx, path, rt, now); return err })
-			if err := g.Wait(); err != nil {
-				t.Fatal(err)
-			}
-			var rows int
-			if err := s.Pool.QueryRow(ctx, c.query, rt).Scan(&rows); err != nil {
-				t.Fatal(err)
-			}
-			switch {
-			case writeErr == nil && rows != 1:
-				t.Errorf("the write succeeded and left %d rows, want 1", rows)
-			case errors.Is(writeErr, meta.ErrRepoDeleted) && rows != 0:
-				t.Errorf("the write answered ErrRepoDeleted and left %d rows, want 0", rows)
-			case writeErr != nil && !errors.Is(writeErr, meta.ErrRepoDeleted):
-				t.Errorf("write = %v, want nil or ErrRepoDeleted", writeErr)
-			}
-			if _, err := s.Repo(ctx, path); !errors.Is(err, meta.ErrRepoDeleted) {
-				t.Errorf("Repo after DeleteRepo = %v, want ErrRepoDeleted", err)
-			}
-		})
+	}
+}
+
+func writeRacesDelete(t *testing.T, s *postgres.Store, c racedWrite, now time.Time) {
+	path := racePath + "_" + strings.ReplaceAll(c.name, " ", "_")
+	rt := "native:" + path
+	ctx := newRaceRepo(t, s, path)
+	if err := c.seed(s, ctx, rt); err != nil {
+		t.Fatal(err)
+	}
+	var g errgroup.Group
+	var writeErr error
+	g.Go(func() error { writeErr = c.write(s, ctx, rt); return nil })
+	g.Go(func() error { _, err := s.DeleteRepo(ctx, path, rt, now); return err })
+	if err := g.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := s.Pool.QueryRow(ctx, c.query, rt).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	switch {
+	case writeErr == nil && rows != 1:
+		t.Errorf("the write succeeded and left %d rows, want 1", rows)
+	case errors.Is(writeErr, meta.ErrRepoDeleted) && rows != 0:
+		t.Errorf("the write answered ErrRepoDeleted and left %d rows, want 0", rows)
+	case writeErr != nil && !errors.Is(writeErr, meta.ErrRepoDeleted):
+		t.Errorf("write = %v, want nil or ErrRepoDeleted", writeErr)
+	}
+	if _, err := s.Repo(ctx, path); !errors.Is(err, meta.ErrRepoDeleted) {
+		t.Errorf("Repo after DeleteRepo = %v, want ErrRepoDeleted", err)
 	}
 }
