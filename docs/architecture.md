@@ -619,7 +619,7 @@ Every external provider sits behind an interface that its consumer owns. A provi
 | bucket-store | `internal/bucket.Store` | `internal/bucket/buckettest.Run` | `internal/bucket/gcs`, `internal/bucket/fs`, `internal/bucket/mem`, `internal/bucket/s3` | |
 | identity | `identity.Verifier` | `identity/identitytest.Run` | `identity/oidc`, `identity/usertoken` | |
 | release-publisher | `internal/release/publish.Publisher` | `internal/release/publish/publishtest.Run` | `internal/release/publish/dir`, `internal/release/publish/github` | |
-| mount-transport | `internal/vfs/transport.Transport` | `internal/vfs/transport/transporttest.Run` | `internal/vfs/transport/direct`, `internal/vfs/transport/fuseoverlay` | |
+| mount-transport | `internal/vfs/transport.Transport` | `internal/vfs/transport/transporttest.Run` | `internal/vfs/transport/direct`, `internal/vfs/transport/fskit`, `internal/vfs/transport/fuseoverlay` | |
 | repo-attacher | `internal/vfs/repos.Attacher` | `internal/vfs/repos/attachtest.Run` | `internal/vfs/repos/httpattach`, `internal/vfs/repos/memattach` | |
 
 - A cell that names Go code is `dir.Identifier`: the directory is relative to the module root.
@@ -1299,6 +1299,8 @@ The volume is read-write unless the `FSTaskOptions` that reach `activate` (`--rd
 The item attributes carry `flags`. Measured: the kernel requests `flags`, and a module that omits it makes FSKit log "Reported attributes are incomplete" on every `getattr` and `create`. The module sets every attribute that the request names, `flags` (0) included, and the wire attribute answer has a `flags` field.
 
 The module sends each reply to FSKit after it has released every lock that it holds. Measured: a reply sent while the tree lock was held deadlocked. The daemon follows the same rule: it writes a reply frame after it releases the index lock and the handle table lock, so a slow reader of the socket cannot hold up other operations.
+
+The Go transport opens the merged view through `direct`, then serves it on the socket and mounts it. The workspace name, in `motte://<workspace>` and in the socket name, is the base name of `StateDir`. The configuration field `Group` is the group container directory, so no team ID is in the code. `Validate` refuses a name that is no URL host (letters, digits and `-._~`) and a socket path over 103 bytes. `Attach` runs `mount -F -t motte` after the server listens, and it waits up to 30 seconds, polling every 50 ms on the injected clock, until `Path()` is the root of a mounted file system and can be read. A failure undoes the steps in reverse order. `Detach` unmounts, then runs `Detach` of `direct`, and stops the server last. A step that fails leaves the server running, and a retry repeats only the steps that did not succeed. The suite test needs the module: it skips unless `pluginkit` lists `MotteFS` and `MOTTE_TEST_FSKIT_GROUP` names the group container directory, and it fails instead of skipping when `MOTTE_TEST_REQUIRE_FSKIT` is set. The other tests run a fake mounter and a Go client on the socket, so every host runs them.
 
 #### Wire protocol
 

@@ -82,7 +82,7 @@ func (t Transport) Attach(ctx context.Context, w transport.Workspace) (transport
 		closeHost(w)
 		return nil, err
 	}
-	a := &Attachment{fs: f, base: base, host: w.Host, tel: w.Telemetry}
+	a := &Attachment{fs: f, base: base, host: w.Host, tel: w.Telemetry, boot: o.Boot}
 	if w.Host == nil {
 		return a, nil
 	}
@@ -130,6 +130,7 @@ type Attachment struct {
 	base *lower.VFS
 	host transport.Host
 	tel  telemetry.Telemetry
+	boot string
 
 	mu   sync.Mutex
 	done bool
@@ -138,6 +139,9 @@ type Attachment struct {
 var _ transport.Attachment = (*Attachment)(nil)
 
 func (a *Attachment) FS() *merged.FS { return a.fs }
+
+// Boot is the boot ID of the daemon process, the first half of the change token.
+func (a *Attachment) Boot() string { return a.boot }
 
 func (a *Attachment) Path() string { return "" }
 

@@ -19,15 +19,15 @@ import (
 func TestTransportConformance(t *testing.T) {
 	t.Parallel()
 	if os.Geteuid() != 0 {
-		transporttest.SkipOrFail(t, "the test needs root")
+		transporttest.SkipOrFail(t, "MOTTE_TEST_REQUIRE_FUSE", "the test needs root")
 	}
 	if f, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0); err != nil {
-		transporttest.SkipOrFail(t, "the test needs /dev/fuse: "+err.Error())
+		transporttest.SkipOrFail(t, "MOTTE_TEST_REQUIRE_FUSE", "the test needs /dev/fuse: "+err.Error())
 	} else {
 		_ = f.Close()
 	}
 	if !hasCapSysAdmin() {
-		transporttest.SkipOrFail(t, "the test needs CAP_SYS_ADMIN")
+		transporttest.SkipOrFail(t, "MOTTE_TEST_REQUIRE_FUSE", "the test needs CAP_SYS_ADMIN")
 	}
 	transporttest.Run(t, func(*testing.T) transport.Transport { return faulty{fuseoverlay.New()} })
 }
