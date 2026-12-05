@@ -296,6 +296,9 @@ type Store interface {
 	LayersByBase(ctx context.Context, repo, baseKey string, limit int) ([]Layer, error)
 	TouchLayer(ctx context.Context, repo, key string, at time.Time) error
 	DeleteLayer(ctx context.Context, repo, key string) error
+	// DeleteLayerIfUnused deletes the row only when its LastUsedAt is not after lastUsed, so a row that a reader used since
+	// a listing stays. A missing row, or one that was used, is no error.
+	DeleteLayerIfUnused(ctx context.Context, repo, key string, lastUsed time.Time) error
 
 	LandStore
 	UserTokenStore

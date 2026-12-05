@@ -287,6 +287,11 @@ func (s *Store) TouchLayer(ctx context.Context, repo, key string, at time.Time) 
 	return nil
 }
 
+func (s *Store) DeleteLayerIfUnused(ctx context.Context, repo, key string, lastUsed time.Time) error {
+	_, err := s.write(ctx, "delete unused layer", Q(`DELETE FROM layers WHERE repo = ?1 AND key = ?2 AND last_used_at <= ?3`, repo, key, lastUsed.UnixMicro()))
+	return err
+}
+
 func (s *Store) DeleteLayer(ctx context.Context, repo, key string) error {
 	_, err := s.write(ctx, "delete layer", Q(`DELETE FROM layers WHERE repo = ?1 AND key = ?2`, repo, key))
 	return err

@@ -191,3 +191,57 @@ func layersByBase(t *testing.T, s meta.Store) {
 		}
 	}
 }
+
+func layerDeleteIfUnused(t *testing.T, s meta.Store) {
+	claim(t, s, "ws1", 1)
+	put := func(i int) meta.Layer {
+		l, err := s.PutLayer(ctx, "ws1", 1, repoText, meta.Layer{Key: layerKey(i), Tree: treeA})
+		ok(t, err)
+		return l
+	}
+	listed := put(0)
+	ok(t, s.TouchLayer(ctx, repoText, layerKey(0), listed.LastUsedAt.Add(time.Hour)))
+	ok(t, s.DeleteLayerIfUnused(ctx, repoText, layerKey(0), listed.LastUsedAt))
+	if _, err := s.Layer(ctx, repoText, layerKey(0)); err != nil {
+		t.Errorf("a row used after the listing was deleted: %v", err)
+	}
+	ok(t, s.DeleteLayerIfUnused(ctx, repoText, layerKey(0), listed.LastUsedAt.Add(time.Hour-time.Microsecond)))
+	if _, err := s.Layer(ctx, repoText, layerKey(0)); err != nil {
+		t.Errorf("a cutoff before the use deleted the row: %v", err)
+	}
+	ok(t, s.DeleteLayerIfUnused(ctx, repoText, layerKey(0), listed.LastUsedAt.Add(time.Hour+time.Microsecond)))
+	_, err := s.Layer(ctx, repoText, layerKey(0))
+	is(t, err, meta.ErrNotFound)
+	ok(t, s.DeleteLayerIfUnused(ctx, repoText, layerKey(0), listed.LastUsedAt))
+	other := put(1)
+	ok(t, s.DeleteLayerIfUnused(ctx, "gh:acme/other", layerKey(1), other.LastUsedAt))
+	if _, err := s.Layer(ctx, repoText, layerKey(1)); err != nil {
+		t.Errorf("a delete for another repo removed the row: %v", err)
+	}
+}
+
+func layerTouchAgainstConditionalDelete(t *testing.T, s meta.Store) {
+	claim(t, s, "ws1", 1)
+	for round := range 20 {
+		key := layerKey(round)
+		l, err := s.PutLayer(ctx, "ws1", 1, repoText, meta.Layer{Key: key, Tree: treeA})
+		ok(t, err)
+		used := l.LastUsedAt.Add(time.Hour)
+		errs := race(func(i int) error {
+			if i%2 == 0 {
+				return s.TouchLayer(ctx, repoText, key, used)
+			}
+			return s.DeleteLayerIfUnused(ctx, repoText, key, l.LastUsedAt)
+		})
+		for _, err := range errs {
+			ok(t, err)
+		}
+		got, err := s.Layer(ctx, repoText, key)
+		if err == nil && !got.LastUsedAt.Equal(used) {
+			t.Fatalf("round %d: row survived without the touch: %+v", round, got)
+		}
+		if err != nil {
+			is(t, err, meta.ErrNotFound)
+		}
+	}
+}

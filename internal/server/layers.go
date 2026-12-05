@@ -104,7 +104,7 @@ func (s *Server) makeRoom(ctx context.Context, repo, key string, bytes int64) er
 			continue
 		}
 		if now.Sub(l.LastUsedAt) > s.limits.LayerAge {
-			if err := s.index.DeleteLayer(ctx, repo, l.Key); err != nil {
+			if err := s.index.DeleteLayerIfUnused(ctx, repo, l.Key, l.LastUsedAt); err != nil {
 				return err
 			}
 			continue
@@ -118,7 +118,7 @@ func (s *Server) makeRoom(ctx context.Context, repo, key string, bytes int64) er
 		keep++
 	}
 	for _, l := range slices.Backward(live[keep:]) {
-		if err := s.index.DeleteLayer(ctx, repo, l.Key); err != nil {
+		if err := s.index.DeleteLayerIfUnused(ctx, repo, l.Key, l.LastUsedAt); err != nil {
 			return err
 		}
 	}

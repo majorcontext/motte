@@ -653,6 +653,13 @@ func (s *Store) TouchLayer(ctx context.Context, repo, key string, at time.Time) 
 	return opErr("touch layer", err)
 }
 
+func (s *Store) DeleteLayerIfUnused(ctx context.Context, repo, key string, lastUsed time.Time) error {
+	if _, err := s.Pool.Exec(ctx, `DELETE FROM layers WHERE repo = $1 AND key = $2 AND last_used_at <= $3`, repo, key, lastUsed); err != nil {
+		return fmt.Errorf("postgres: delete unused layer: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) DeleteLayer(ctx context.Context, repo, key string) error {
 	if _, err := s.Pool.Exec(ctx, `DELETE FROM layers WHERE repo = $1 AND key = $2`, repo, key); err != nil {
 		return fmt.Errorf("postgres: delete layer: %w", err)

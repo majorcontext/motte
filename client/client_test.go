@@ -40,7 +40,7 @@ func TestWireCodesMapToSentinels(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(api.ErrorBody{Error: api.Error{Code: code, Message: "m"}})
 			}))
 			defer ts.Close()
-			_, err := client.New(ts.URL, client.StaticGrant("g")).Repos(context.Background())
+			_, err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).Repos(context.Background())
 			var ce *client.Error
 			if !errors.Is(err, want) || !errors.As(err, &ce) || ce.Status != code.Status() || ce.Code != code {
 				t.Fatalf("error = %v, want %v with status %d", err, want, code.Status())
@@ -63,7 +63,7 @@ func TestRedirectIsAnErrorAndLeaksNoGrant(t *testing.T) {
 		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
 	}))
 	defer ts.Close()
-	err := client.New(ts.URL, client.StaticGrant("g")).DeleteWorkspace(context.Background(), "ws1")
+	err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).DeleteWorkspace(context.Background(), "ws1")
 	if !errors.Is(err, client.ErrRedirect) || leaked {
 		t.Fatalf("error = %v, redirect target called = %v; want ErrRedirect and no call", err, leaked)
 	}
@@ -76,7 +76,7 @@ func TestBudgetBoundsACall(t *testing.T) {
 	defer ts.Close()
 	defer close(release)
 	start := time.Now()
-	_, err := client.New(ts.URL, client.StaticGrant("g"), client.WithBudget(50*time.Millisecond)).Repos(context.Background())
+	_, err := client.New(ts.URL, client.StaticGrant("g"), client.WithBudget(50*time.Millisecond), client.WithHTTPClient(isolated(t))).Repos(context.Background())
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
 		t.Fatalf("error = %v after %v, want a deadline error near the budget", err, time.Since(start))
 	}
@@ -94,7 +94,7 @@ func TestCallCarriesGrantAndTraceContext(t *testing.T) {
 		TraceID: trace.TraceID{1}, SpanID: trace.SpanID{2}, TraceFlags: trace.FlagsSampled,
 	})
 	ctx := trace.ContextWithSpanContext(context.Background(), sc)
-	if _, err := client.New(ts.URL, client.StaticGrant("tok")).Repos(ctx); err != nil {
+	if _, err := client.New(ts.URL, client.StaticGrant("tok"), client.WithHTTPClient(isolated(t))).Repos(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if auth != "Bearer tok" || parent != "00-01000000000000000000000000000000-0200000000000000-01" {
@@ -110,10 +110,19 @@ func TestConflictKeepsALargeGeneration(t *testing.T) {
 		_, _ = w.Write([]byte(`{"error":{"code":"vcs_generation_conflict","message":"m","details":{"ref":{"name":"x","commit":"c","generation":9007199254740993}}}}`))
 	}))
 	defer ts.Close()
-	_, err := client.New(ts.URL, client.StaticGrant("g")).SwapRef(context.Background(), "x", 1, "c")
+	_, err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).SwapRef(context.Background(), "x", 1, "c")
 	if ref, ok := client.CurrentRef(err); !ok || ref.Generation != gen {
 		t.Fatalf("CurrentRef = %v, %v; want generation %d", ref, ok, gen)
 	}
+}
+
+// isolated gives a test a transport of its own. The client default is the shared transport of the process, and the
+// Close of any httptest server calls CloseIdleConnections on it, which breaks a request of a parallel test that reuses an
+// idle connection at that moment.
+func isolated(t *testing.T) *http.Client {
+	tr := &http.Transport{}
+	t.Cleanup(tr.CloseIdleConnections)
+	return &http.Client{Transport: tr}
 }
 
 type closeSpy struct {
@@ -133,7 +142,7 @@ func TestPutBlobLeavesTheReaderOpen(t *testing.T) {
 	}))
 	defer ts.Close()
 	body := &closeSpy{Reader: strings.NewReader("blob")}
-	if err := client.New(ts.URL, client.StaticGrant("g")).PutBlob(t.Context(), strings.Repeat("a", 40), 4, body); err != nil || body.closed {
+	if err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).PutBlob(t.Context(), strings.Repeat("a", 40), 4, body); err != nil || body.closed {
 		t.Errorf("PutBlob = %v, reader closed %v, want the reader open", err, body.closed)
 	}
 }
@@ -157,7 +166,7 @@ func TestBlobStreamRefusesAStreamThatDoesNotMatchItsRequest(t *testing.T) {
 			send(w)
 		}))
 		defer srv.Close()
-		if err := client.New(srv.URL, client.StaticGrant("g")).BlobStream(t.Context(), names, func(string, []byte) error { return nil }); err == nil {
+		if err := client.New(srv.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).BlobStream(t.Context(), names, func(string, []byte) error { return nil }); err == nil {
 			t.Errorf("%s: the stream was accepted", name)
 		}
 	}

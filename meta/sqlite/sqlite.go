@@ -800,6 +800,13 @@ func (s *Store) TouchLayer(ctx context.Context, repo, key string, at time.Time) 
 	return nil
 }
 
+func (s *Store) DeleteLayerIfUnused(ctx context.Context, repo, key string, lastUsed time.Time) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM layers WHERE repo = ? AND key = ? AND last_used_at <= ?`, repo, key, lastUsed.UnixMicro()); err != nil {
+		return fmt.Errorf("sqlite: delete unused layer: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) DeleteLayer(ctx context.Context, repo, key string) error {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM layers WHERE repo = ? AND key = ?`, repo, key); err != nil {
 		return fmt.Errorf("sqlite: delete layer: %w", err)
