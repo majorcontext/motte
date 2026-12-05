@@ -36,9 +36,17 @@ fn choose(
         vec![]
     } else if names.is_empty() {
         let tracked = fetch::tracked(repo);
-        fetch::wanted(ui, named, &branches(stored), Some(default_branch), &tracked)?.names
+        fetch::wanted(
+            ui,
+            named,
+            &branches(stored),
+            Some(default_branch),
+            &tracked,
+            true,
+        )?
+        .names
     } else {
-        fetch::wanted(ui, named, stored, Some(default_branch), &[])?.names
+        fetch::wanted(ui, named, stored, Some(default_branch), &[], true)?.names
     })
 }
 

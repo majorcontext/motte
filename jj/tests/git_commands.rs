@@ -477,7 +477,7 @@ fn a_git_fetch_writes_the_new_commits_to_the_daemon_and_records_the_bookmark() {
 }
 
 #[test]
-fn a_git_fetch_without_names_takes_at_most_100_bookmarks() {
+fn a_git_fetch_without_names_takes_only_the_default_branch_and_the_tracked_ones() {
     let s = Setup::new();
     let lines: String = (0..150)
         .map(|i| format!("{} refs/heads/b{i:03}\n", s.ws.commit))
@@ -485,25 +485,10 @@ fn a_git_fetch_without_names_takes_at_most_100_bookmarks() {
     std::fs::write(s.origin.dir.join("packed-refs"), lines).unwrap();
     let (ok, text) = s.jj(&["motte", "fetch"]);
     assert!(
-        ok && text.contains("has 151 bookmarks; fetching 100"),
+        ok && text.contains("has 151 bookmarks; fetching 1: the default branch and the ones you track. Name the others with -b"),
         "{text}"
     );
-    let listed = s.f.jj(
-        &s.ws.mount,
-        &[
-            "bookmark",
-            "list",
-            "-a",
-            "-T",
-            "name ++ \"@\" ++ remote ++ \"\\n\"",
-        ],
-    );
-    let remote: Vec<&str> = listed.lines().filter(|l| l.ends_with("@origin")).collect();
-    assert_eq!(remote.len(), 100, "{listed}");
-    assert!(
-        remote.contains(&"main@origin"),
-        "the default branch comes first"
-    );
+    assert_eq!(remote_names(&s), ["main"]);
 }
 
 fn remote_names(s: &Setup) -> Vec<String> {
@@ -563,7 +548,7 @@ fn a_git_fetch_without_names_takes_main_when_head_names_no_branch() {
 }
 
 #[test]
-fn a_git_fetch_without_names_takes_the_tracked_bookmarks_before_the_others() {
+fn a_git_fetch_without_names_takes_the_tracked_bookmarks_and_not_the_others() {
     let s = Setup::new();
     many_branches(&s, 150);
     let (ok, text) = s.jj(&["motte", "fetch", "-b", "b149"]);
@@ -576,6 +561,7 @@ fn a_git_fetch_without_names_takes_the_tracked_bookmarks_before_the_others() {
     );
     let (ok, text) = s.jj(&["motte", "fetch"]);
     assert!(ok && text.contains("b149: "), "{text}");
+    assert!(!remote_names(&s).contains(&"b000".to_owned()));
     let got = s.f.jj(
         &s.ws.mount,
         &["log", "-r", "b149@origin", "--no-graph", "-T", "commit_id"],
@@ -608,9 +594,17 @@ fn wrapped_git(s: &Setup, on_others: &str) -> Vec<(String, String)> {
 }
 
 #[test]
-fn a_git_fetch_without_names_records_the_default_branch_when_the_others_time_out() {
+fn a_git_fetch_without_names_records_the_default_branch_when_the_tracked_ones_time_out() {
     let s = Setup::new();
     many_branches(&s, 10);
+    let (ok, text) = s.jj(&["motte", "fetch", "-b", "b000"]);
+    assert!(ok, "{text}");
+    let ahead = origin_commit(&s, &[CommitId::try_from_hex(&s.ws.commit).unwrap()], 3);
+    git(
+        &s.origin.dir,
+        &["update-ref", "refs/heads/b000", &ahead],
+        None,
+    );
     let moved = origin_commit(&s, &[CommitId::try_from_hex(&s.ws.commit).unwrap()], 2);
     git(
         &s.origin.dir,
@@ -621,7 +615,7 @@ fn a_git_fetch_without_names_records_the_default_branch_when_the_others_time_out
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let (ok, text) = s.f.jj_try(&s.ws.mount, &["motte", "fetch"], &env);
     assert!(
-        ok && text.contains("stopped fetching the other bookmarks after 1 seconds"),
+        ok && text.contains("stopped fetching the bookmarks that you track after 1 seconds"),
         "{text}"
     );
     let got = s.f.jj(
@@ -629,13 +623,21 @@ fn a_git_fetch_without_names_records_the_default_branch_when_the_others_time_out
         &["log", "-r", "main@origin", "--no-graph", "-T", "commit_id"],
     );
     assert_eq!(got, moved);
-    assert!(!remote_names(&s).contains(&"b000".to_owned()));
+    assert_eq!(remote_names(&s), ["b000", "main"]);
 }
 
 #[test]
-fn a_git_fetch_without_names_names_the_default_branch_when_the_others_fail() {
+fn a_git_fetch_without_names_names_the_default_branch_when_the_tracked_ones_fail() {
     let s = Setup::new();
     many_branches(&s, 10);
+    let (ok, text) = s.jj(&["motte", "fetch", "-b", "b000"]);
+    assert!(ok, "{text}");
+    let ahead = origin_commit(&s, &[CommitId::try_from_hex(&s.ws.commit).unwrap()], 3);
+    git(
+        &s.origin.dir,
+        &["update-ref", "refs/heads/b000", &ahead],
+        None,
+    );
     let moved = origin_commit(&s, &[CommitId::try_from_hex(&s.ws.commit).unwrap()], 2);
     git(
         &s.origin.dir,
@@ -649,8 +651,15 @@ fn a_git_fetch_without_names_names_the_default_branch_when_the_others_fail() {
 }
 
 #[test]
-fn a_git_fetch_without_names_stops_the_other_bookmarks_at_200_commits() {
+fn a_git_fetch_without_names_stops_the_tracked_bookmarks_at_200_commits() {
     let s = Setup::new();
+    git(
+        &s.origin.dir,
+        &["update-ref", "refs/heads/old", &s.ws.commit],
+        None,
+    );
+    let (ok, text) = s.jj(&["motte", "fetch", "-b", "old"]);
+    assert!(ok, "{text}");
     let held: Vec<String> =
         s.f.daemon
             .state
@@ -698,6 +707,8 @@ fn a_git_fetch_without_names_stops_the_other_bookmarks_at_200_commits() {
 fn a_git_fetch_without_names_keeps_a_local_commit_that_a_later_step_fetches_as_history() {
     let s = Setup::new();
     let topic = s.bookmark("topic", "x");
+    let (ok, text) = s.jj(&["motte", "push", "-b", "topic"]);
+    assert!(ok, "{text}");
     let change = s.f.jj(
         &s.ws.mount,
         &[
@@ -730,11 +741,21 @@ fn a_git_fetch_without_names_keeps_a_local_commit_that_a_later_step_fetches_as_h
     );
     let (ok, text) = s.jj(&["motte", "fetch"]);
     assert!(ok && !text.contains("landed as"), "{text}");
-    let kept = s.f.jj(
+    let history = s.f.jj(
         &s.ws.mount,
-        &["log", "-r", "topic", "--no-graph", "-T", "commit_id"],
+        &[
+            "log",
+            "-r",
+            "::topic",
+            "--no-graph",
+            "-T",
+            "commit_id ++ \"\\n\"",
+        ],
     );
-    assert_eq!(kept, topic, "the pushed commit was hidden");
+    assert!(
+        history.lines().any(|l| l == topic),
+        "the pushed commit was hidden: {history}"
+    );
 }
 
 #[test]
@@ -781,6 +802,24 @@ fn a_git_fetch_whose_object_writes_lose_the_claim_ends_as_claim_lost_not_network
     let (ok, text) = s.jj(&["motte", "fetch", "-b", "topic"]);
     assert!(
         !ok && text.contains("lost its claim on the op log; nothing was fetched"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_git_fetch_without_names_warns_when_the_cap_drops_a_tracked_bookmark() {
+    let s = Setup::new();
+    many_branches(&s, 102);
+    let names: Vec<String> = (0..100).map(|i| format!("b{i:03}")).collect();
+    let mut args = vec!["motte", "fetch"];
+    for n in &names {
+        args.extend(["-b", n]);
+    }
+    let (ok, text) = s.jj(&args);
+    assert!(ok, "{text}");
+    let (ok, text) = s.jj(&["motte", "fetch"]);
+    assert!(
+        ok && text.contains("has 103 bookmarks; fetching 100"),
         "{text}"
     );
 }

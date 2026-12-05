@@ -35,7 +35,7 @@ const DEPTHS: [usize; 4] = [1, 20, 200, WALK_LIMIT];
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct FetchArgs {
-    /// Bookmark to fetch; repeat for several. Without it, every bookmark of origin
+    /// Bookmark to fetch; repeat for several. Without it, the default branch and the bookmarks that you track
     #[arg(long, short = 'b')]
     bookmark: Vec<String>,
     /// Remote to fetch from
@@ -127,6 +127,7 @@ async fn fetch(ui: &mut Ui, helper: &CommandHelper, args: &FetchArgs) -> Result<
         &remote.tips,
         remote.default_branch.as_deref(),
         &tracked,
+        false,
     )?;
     let mut landed = vec![];
     let mut outcome = Ok(());
@@ -137,7 +138,7 @@ async fn fetch(ui: &mut Ui, helper: &CommandHelper, args: &FetchArgs) -> Result<
         match fetch_stage(ui, &mut ws, &ctl, &git, &remote.tips, &stage, &mut landed).await {
             Err(_) if stage.extra && git.timed_out() => writeln!(
                 ui.warning_default(),
-                "stopped fetching the other bookmarks after {} seconds. Name the ones you need with -b",
+                "stopped fetching the bookmarks that you track after {} seconds. Name the ones you need with -b",
                 extra_seconds()
             )
             .map_err(CommandError::from)?,
@@ -362,6 +363,7 @@ pub(crate) fn wanted(
     tips: &std::collections::HashMap<String, String>,
     default: Option<&str>,
     tracked: &[String],
+    include_others: bool,
 ) -> Result<Wanted, Fail> {
     if !names.is_empty() {
         if let Some(missing) = names.iter().find(|n| !tips.contains_key(*n)) {
@@ -387,6 +389,22 @@ pub(crate) fn wanted(
             .cloned()
             .collect::<Vec<_>>(),
     );
+    if !include_others {
+        out.truncate(MAX_BOOKMARKS);
+        if tips.len() > out.len() {
+            writeln!(
+                ui.warning_default(),
+                "{REMOTE} has {} bookmarks; fetching {}: the default branch and the ones you track. Name the others with -b",
+                tips.len(),
+                out.len(),
+            )
+            .map_err(CommandError::from)?;
+        }
+        return Ok(Wanted {
+            names: out,
+            default,
+        });
+    }
     let lead = out.len();
     let mut others: Vec<String> = tips.keys().filter(|n| !out.contains(n)).cloned().collect();
     others.sort();
