@@ -715,6 +715,111 @@ impl MotteOpHeadsStore {
     }
 }
 
+const INTENT_DIR: &str = "motte_intents";
+
+/// Records, before the remote swap, the heads that the update replaces, in a file named after the
+/// new head, and holds a lock on it. A crash after the swap and before the local write leaves it, and the next load
+/// finishes the local write; without it the local head and the remote head would meet as two
+/// unrelated heads and the replaced history would return. An update that cannot record it fails
+/// before the swap.
+fn write_intent(
+    repo: &Path,
+    old: &[OperationId],
+    new: &OperationId,
+) -> std::io::Result<Option<Intent>> {
+    if old.is_empty() {
+        return Ok(None);
+    }
+    let dir = repo.join(INTENT_DIR);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let name = format!("{}.{}.{nanos}", new.hex(), std::process::id());
+    let path = dir.join(&name);
+    let text: String = old.iter().map(|id| format!("{}\n", id.hex())).collect();
+    let staged = dir.join(format!("{name}.tmp"));
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(&staged, text)?;
+    let held = std::fs::File::open(&staged)?;
+    flock(&held, libc::LOCK_EX)?;
+    std::fs::rename(&staged, &path)?;
+    Ok(Some(Intent { path, _held: held }))
+}
+
+/// The record of a running update. The writer holds a flock on the file until it removes it, so a
+/// load that cannot take the lock leaves the update to its writer, and the kernel drops the lock
+/// when the writer dies.
+struct Intent {
+    path: PathBuf,
+    _held: std::fs::File,
+}
+
+fn flock(file: &std::fs::File, op: i32) -> std::io::Result<()> {
+    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(file), op) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+impl MotteOpHeadsStore {
+    /// Finishes the local write of an update whose remote swap took effect and whose writer is gone,
+    /// and drops its record. The record of a running update, and of one that the remote lacks,
+    /// stays.
+    async fn finish_intents(
+        &self,
+        repo: &Path,
+        remote: &[String],
+    ) -> Result<(), OpHeadsStoreError> {
+        let entries = match std::fs::read_dir(repo.join(INTENT_DIR)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                eprintln!("warning: cannot read the op heads updates that a crash cut: {e}");
+                return Ok(());
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(new) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| {
+                    let mut parts = n.split('.');
+                    let new = parts.next()?;
+                    (parts.count() == 2).then_some(new)
+                })
+                .and_then(OperationId::try_from_hex)
+            else {
+                continue;
+            };
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(e) => {
+                    eprintln!("warning: cannot read {}: {e}", path.display());
+                    continue;
+                }
+            };
+            if flock(&file, libc::LOCK_EX | libc::LOCK_NB).is_err() {
+                continue;
+            }
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) => {
+                    eprintln!("warning: cannot read {}: {e}", path.display());
+                    continue;
+                }
+            };
+            if remote.contains(&new.hex()) {
+                let old: Vec<OperationId> =
+                    text.lines().filter_map(OperationId::try_from_hex).collect();
+                self.local.update_op_heads(&old, &new).await?;
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl OpHeadsStore for MotteOpHeadsStore {
     fn name(&self) -> &str {
@@ -726,7 +831,21 @@ impl OpHeadsStore for MotteOpHeadsStore {
         new_id: &OperationId,
     ) -> Result<(), OpHeadsStoreError> {
         let _op = crate::trace::span("jj.op_heads.update");
+        let mut intent = None;
         if let Some(ctl) = self.ctl() {
+            intent = match self
+                .repo_dir()
+                .map(|repo| write_intent(repo, old_ids, new_id))
+            {
+                Some(Err(e)) => {
+                    return Err(OpHeadsStoreError::Write {
+                        new_op_id: new_id.clone(),
+                        source: Box::new(e),
+                    });
+                }
+                Some(Ok(intent)) => intent,
+                None => None,
+            };
             match self.update_remote(ctl, old_ids, new_id) {
                 Err(e) if e.is(&Code::UnknownOp) => {
                     warn_local_only("the daemon has no op heads");
@@ -737,7 +856,11 @@ impl OpHeadsStore for MotteOpHeadsStore {
                 })?,
             }
         }
-        self.local.update_op_heads(old_ids, new_id).await
+        self.local.update_op_heads(old_ids, new_id).await?;
+        if let Some(intent) = intent {
+            let _ = std::fs::remove_file(&intent.path);
+        }
+        Ok(())
     }
     async fn get_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
         let local = self.local.get_op_heads().await?;
@@ -755,6 +878,10 @@ impl OpHeadsStore for MotteOpHeadsStore {
             return Ok(local);
         };
         let remote = read.1.clone();
+        if let Some(repo) = self.repo_dir() {
+            self.finish_intents(repo, &remote).await?;
+        }
+        let local = self.local.get_op_heads().await?;
         LOADED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1130,5 +1257,45 @@ mod closure_tests {
             found.iter().map(|(op, _)| op.as_str()).collect::<Vec<_>>(),
             [b.hex()]
         );
+    }
+}
+
+#[cfg(test)]
+mod intent_tests {
+    use super::*;
+
+    fn id(byte: u8) -> OperationId {
+        OperationId::new(vec![byte; 64])
+    }
+
+    /// Catches a load that finishes the update of a writer that is still running, which the writer
+    /// then undoes with its own local write.
+    #[test]
+    fn a_load_leaves_the_intent_of_a_running_writer_and_finishes_that_of_a_dead_one() {
+        let repo = tempfile::tempdir().unwrap();
+        let heads_dir = repo.path().join("op_heads");
+        std::fs::create_dir(&heads_dir).unwrap();
+        let store = MotteOpHeadsStore::init(&heads_dir, &id(0)).unwrap();
+        let (old, new) = (id(1), id(2));
+        pollster::block_on(store.local.update_op_heads(&[id(0)], &old)).unwrap();
+        let intent = write_intent(repo.path(), std::slice::from_ref(&old), &new)
+            .unwrap()
+            .unwrap();
+        let twin = write_intent(repo.path(), std::slice::from_ref(&old), &new)
+            .unwrap()
+            .unwrap();
+        assert_ne!(twin.path, intent.path);
+        std::fs::remove_file(&twin.path).unwrap();
+        let remote = [new.hex()];
+        pollster::block_on(store.finish_intents(repo.path(), &remote)).unwrap();
+        let heads = pollster::block_on(store.local.get_op_heads()).unwrap();
+        assert_eq!(heads, std::slice::from_ref(&old));
+        assert!(intent.path.exists());
+        let path = intent.path.clone();
+        drop(intent);
+        pollster::block_on(store.finish_intents(repo.path(), &remote)).unwrap();
+        let heads = pollster::block_on(store.local.get_op_heads()).unwrap();
+        assert_eq!(heads, [new]);
+        assert!(!path.exists());
     }
 }

@@ -1173,6 +1173,64 @@ fn a_drain_past_its_budget_fails_while_another_holds_the_legacy_lock() {
     assert!(!remote_heads(&f).contains(&head));
 }
 
+/// Catches an `op abandon` that fails after its remote swap and before its local write: the next
+/// load must leave one head, the same locally and remotely, and not the old head beside the new.
+#[test]
+fn an_op_abandon_cut_short_leaves_one_head_that_agrees_with_the_remote() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    flush(&f, &ws);
+    f.jj(&ws.mount, &["describe", "-m", "a"]);
+    let abandoned = f.jj(
+        &ws.mount,
+        &["op", "log", "--no-graph", "-n1", "-T", "id.short(40)"],
+    );
+    f.jj(&ws.mount, &["describe", "-m", "b"]);
+    let repo = std::fs::canonicalize(ws.mount.join(".jj/repo")).unwrap();
+    let heads = repo.join("op_heads/heads");
+    f.daemon.state.lock().unwrap().readonly_after_swap = Some(heads.clone());
+    let (ok, text) = f.jj_try(&ws.mount, &["op", "abandon", abandoned.trim()], &[]);
+    assert!(!ok, "the local write must fail after the swap: {text}");
+    std::fs::set_permissions(&heads, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let log = f.jj(
+        &ws.mount,
+        &[
+            "--ignore-working-copy",
+            "op",
+            "log",
+            "--no-graph",
+            "-T",
+            "id.short(40)++\"\\n\"",
+        ],
+    );
+    assert!(
+        !log.lines().any(|l| l == abandoned.trim()),
+        "the abandoned operation is back:\n{log}"
+    );
+    let mut local: Vec<String> = std::fs::read_dir(&heads)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    local.sort();
+    assert_eq!(local, remote_heads(&f), "local and remote heads differ");
+    assert_eq!(local.len(), 1, "{local:?}");
+}
+
+#[test]
+fn an_update_that_cannot_record_its_intent_fails_before_the_swap() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    flush(&f, &ws);
+    f.jj(&ws.mount, &["describe", "-m", "a"]);
+    let repo = std::fs::canonicalize(ws.mount.join(".jj/repo")).unwrap();
+    let _ = std::fs::remove_dir_all(repo.join("motte_intents"));
+    std::fs::write(repo.join("motte_intents"), "not a directory").unwrap();
+    let swaps = f.daemon.state.lock().unwrap().swaps;
+    let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "b"], &[]);
+    assert!(!ok, "{text}");
+    assert_eq!(f.daemon.state.lock().unwrap().swaps, swaps);
+}
+
 fn flush_with(f: &Fixture, ws: &Workspace, flag: &str) -> Value {
     parse_flush(&f.jj_env(&ws.mount, &["motte", "flush", flag], &[]))
 }
