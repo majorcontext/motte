@@ -624,6 +624,11 @@ fn a_git_fetch_without_names_records_the_default_branch_when_the_tracked_ones_ti
     );
     assert_eq!(got, moved);
     assert_eq!(remote_names(&s), ["b000", "main"]);
+    let kept = s.f.jj(
+        &s.ws.mount,
+        &["log", "-r", "b000@origin", "--no-graph", "-T", "commit_id"],
+    );
+    assert_eq!(kept, s.ws.commit, "the bookmark that timed out moved");
 }
 
 #[test]
@@ -817,9 +822,38 @@ fn a_git_fetch_without_names_warns_when_the_cap_drops_a_tracked_bookmark() {
     }
     let (ok, text) = s.jj(&args);
     assert!(ok, "{text}");
+    let ahead = origin_commit(&s, &[CommitId::try_from_hex(&s.ws.commit).unwrap()], 3);
+    for n in ["b098", "b099"] {
+        git(
+            &s.origin.dir,
+            &["update-ref", &format!("refs/heads/{n}"), &ahead],
+            None,
+        );
+    }
     let (ok, text) = s.jj(&["motte", "fetch"]);
     assert!(
         ok && text.contains("has 103 bookmarks; fetching 100"),
         "{text}"
+    );
+    let at = |name: &str| {
+        s.f.jj(
+            &s.ws.mount,
+            &["log", "-r", name, "--no-graph", "-T", "commit_id"],
+        )
+    };
+    assert_eq!(
+        at("b098@origin"),
+        ahead,
+        "a tracked bookmark inside the cap was not fetched"
+    );
+    assert_eq!(
+        at("b099@origin"),
+        s.ws.commit,
+        "the bookmark that the cap drops moved"
+    );
+    assert_eq!(
+        at("main@origin"),
+        s.ws.commit,
+        "the default branch is missing"
     );
 }

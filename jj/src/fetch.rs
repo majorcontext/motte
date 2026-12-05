@@ -35,7 +35,7 @@ const DEPTHS: [usize; 4] = [1, 20, 200, WALK_LIMIT];
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct FetchArgs {
-    /// Bookmark to fetch; repeat for several. Without it, the default branch and the bookmarks that you track
+    /// Bookmark to fetch; repeat for several. Without it, a repository on a git origin takes the default branch and the bookmarks that you track, and a native repository takes those and then the others in name order
     #[arg(long, short = 'b')]
     bookmark: Vec<String>,
     /// Remote to fetch from
