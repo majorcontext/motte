@@ -36,6 +36,7 @@ type rawFS struct {
 	clock clock.Clock
 
 	xmu   sync.Mutex
+	stats sync.Map
 	mu    sync.Mutex
 	nodes map[uint64]*entry
 
@@ -86,6 +87,7 @@ func (r *rawFS) remember(e merged.Entry) uint64 {
 }
 
 func (r *rawFS) Forget(id, n uint64) {
+	r.count("FORGET")
 	if id == rootNode {
 		return
 	}
@@ -162,6 +164,7 @@ func ctx(cancel <-chan struct{}) (context.Context, context.CancelFunc) {
 }
 
 func (r *rawFS) Lookup(cancel <-chan struct{}, in *fuse.InHeader, name string, out *fuse.EntryOut) fuse.Status {
+	r.count("LOOKUP")
 	d, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return st
@@ -169,6 +172,10 @@ func (r *rawFS) Lookup(cancel <-chan struct{}, in *fuse.InHeader, name string, o
 	c, stop := ctx(cancel)
 	defer stop()
 	e, err := r.fs.Lookup(c, d, name)
+	if errors.Is(err, syscall.ENOENT) {
+		out.SetEntryTimeout(ttl)
+		return fuse.OK
+	}
 	if err != nil {
 		return status(err)
 	}
@@ -177,6 +184,7 @@ func (r *rawFS) Lookup(cancel <-chan struct{}, in *fuse.InHeader, name string, o
 }
 
 func (r *rawFS) GetAttr(cancel <-chan struct{}, in *fuse.GetAttrIn, out *fuse.AttrOut) fuse.Status {
+	r.count("GETATTR")
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return st
@@ -193,6 +201,7 @@ func (r *rawFS) GetAttr(cancel <-chan struct{}, in *fuse.GetAttrIn, out *fuse.At
 }
 
 func (r *rawFS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
+	r.count("SETATTR")
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return st
@@ -257,6 +266,7 @@ func (r *rawFS) make(cancel <-chan struct{}, in *fuse.InHeader, out *fuse.EntryO
 }
 
 func (r *rawFS) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string, out *fuse.EntryOut) fuse.Status {
+	r.count("MKNOD")
 	return r.make(cancel, &in.InHeader, out, func(c context.Context, d merged.Handle) (merged.Entry, error) {
 		switch in.Mode & syscall.S_IFMT {
 		case syscall.S_IFREG:
@@ -269,24 +279,28 @@ func (r *rawFS) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string, out
 }
 
 func (r *rawFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out *fuse.EntryOut) fuse.Status {
+	r.count("MKDIR")
 	return r.make(cancel, &in.InHeader, out, func(c context.Context, d merged.Handle) (merged.Entry, error) {
 		return r.fs.Mkdir(c, d, name, in.Mode&0o7777)
 	})
 }
 
 func (r *rawFS) Symlink(cancel <-chan struct{}, in *fuse.InHeader, target, name string, out *fuse.EntryOut) fuse.Status {
+	r.count("SYMLINK")
 	return r.make(cancel, in, out, func(c context.Context, d merged.Handle) (merged.Entry, error) {
 		return r.fs.Symlink(c, d, name, target)
 	})
 }
 
 func (r *rawFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, out *fuse.CreateOut) fuse.Status {
+	r.count("CREATE")
 	return r.make(cancel, &in.InHeader, &out.EntryOut, func(c context.Context, d merged.Handle) (merged.Entry, error) {
 		return r.fs.Create(c, d, name, in.Mode&0o7777)
 	})
 }
 
 func (r *rawFS) Unlink(cancel <-chan struct{}, in *fuse.InHeader, name string) fuse.Status {
+	r.count("UNLINK")
 	d, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return st
@@ -297,6 +311,7 @@ func (r *rawFS) Unlink(cancel <-chan struct{}, in *fuse.InHeader, name string) f
 }
 
 func (r *rawFS) Rmdir(cancel <-chan struct{}, in *fuse.InHeader, name string) fuse.Status {
+	r.count("RMDIR")
 	d, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return st
@@ -307,6 +322,7 @@ func (r *rawFS) Rmdir(cancel <-chan struct{}, in *fuse.InHeader, name string) fu
 }
 
 func (r *rawFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName, newName string) fuse.Status {
+	r.count("RENAME")
 	if in.Flags != 0 {
 		return fuse.Status(syscall.EINVAL)
 	}
@@ -328,6 +344,7 @@ func (r *rawFS) Link(<-chan struct{}, *fuse.LinkIn, string, *fuse.EntryOut) fuse
 }
 
 func (r *rawFS) Readlink(cancel <-chan struct{}, in *fuse.InHeader) ([]byte, fuse.Status) {
+	r.count("READLINK")
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return nil, st
@@ -344,6 +361,7 @@ func (r *rawFS) Readlink(cancel <-chan struct{}, in *fuse.InHeader) ([]byte, fus
 func (r *rawFS) Access(<-chan struct{}, *fuse.AccessIn) fuse.Status { return fuse.OK }
 
 func (r *rawFS) GetXAttr(cancel <-chan struct{}, in *fuse.InHeader, name string, dest []byte) (uint32, fuse.Status) {
+	r.count("GETXATTR")
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return 0, st
@@ -364,6 +382,7 @@ func (r *rawFS) GetXAttr(cancel <-chan struct{}, in *fuse.InHeader, name string,
 }
 
 func (r *rawFS) ListXAttr(cancel <-chan struct{}, in *fuse.InHeader, dest []byte) (uint32, fuse.Status) {
+	r.count("LISTXATTR")
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return 0, st
@@ -388,6 +407,7 @@ func (r *rawFS) ListXAttr(cancel <-chan struct{}, in *fuse.InHeader, dest []byte
 }
 
 func (r *rawFS) SetXAttr(cancel <-chan struct{}, in *fuse.SetXAttrIn, name string, data []byte) fuse.Status {
+	r.count("SETXATTR")
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return st
@@ -409,6 +429,7 @@ func (r *rawFS) SetXAttr(cancel <-chan struct{}, in *fuse.SetXAttrIn, name strin
 }
 
 func (r *rawFS) RemoveXAttr(cancel <-chan struct{}, in *fuse.InHeader, name string) fuse.Status {
+	r.count("REMOVEXATTR")
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return st
@@ -419,17 +440,21 @@ func (r *rawFS) RemoveXAttr(cancel <-chan struct{}, in *fuse.InHeader, name stri
 }
 
 func (r *rawFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
+	r.count("OPEN")
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return st
 	}
 	c, stop := ctx(cancel)
 	defer stop()
-	out.OpenFlags = fuse.FOPEN_KEEP_CACHE
-	return status(r.fs.Open(c, h, int(in.Flags)))
+	if err := r.fs.Open(c, h, int(in.Flags)); err != nil {
+		return status(err)
+	}
+	return fuse.Status(syscall.ENOSYS)
 }
 
 func (r *rawFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buf []byte) (fuse.ReadResult, fuse.Status) {
+	r.count("READ")
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return nil, st
@@ -444,6 +469,7 @@ func (r *rawFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buf []byte) (fuse.
 }
 
 func (r *rawFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (uint32, fuse.Status) {
+	r.count("WRITE")
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return 0, st
@@ -454,17 +480,22 @@ func (r *rawFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (ui
 	return uint32(n), status(err)
 }
 
-func (r *rawFS) Release(<-chan struct{}, *fuse.ReleaseIn) {}
+func (r *rawFS) Release(<-chan struct{}, *fuse.ReleaseIn) { r.count("RELEASE") }
 
-func (r *rawFS) Flush(<-chan struct{}, *fuse.FlushIn) fuse.Status { return fuse.OK }
+func (r *rawFS) Flush(<-chan struct{}, *fuse.FlushIn) fuse.Status {
+	r.count("FLUSH")
+	return fuse.Status(syscall.ENOSYS)
+}
 
 func (r *rawFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) fuse.Status {
+	r.count("FSYNC")
 	c, stop := ctx(cancel)
 	defer stop()
 	return status(r.fs.Sync(c))
 }
 
 func (r *rawFS) FsyncDir(cancel <-chan struct{}, in *fuse.FsyncIn) fuse.Status {
+	r.count("FSYNCDIR")
 	return r.Fsync(cancel, in)
 }
 
@@ -475,6 +506,7 @@ type dirSnap struct {
 }
 
 func (r *rawFS) OpenDir(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
+	r.count("OPENDIR")
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return st
@@ -496,6 +528,7 @@ func (r *rawFS) OpenDir(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenO
 }
 
 func (r *rawFS) ReadDir(_ <-chan struct{}, in *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
+	r.count("READDIR")
 	v, ok := r.dirs.Load(in.Fh)
 	if !ok {
 		return fuse.Status(syscall.EBADF)
@@ -531,4 +564,18 @@ func (r *rawFS) StatFs(_ <-chan struct{}, _ *fuse.InHeader, out *fuse.StatfsOut)
 	out.NameLen = 255
 	out.Frsize = 4096
 	return fuse.OK
+}
+
+func (r *rawFS) count(op string) {
+	v, _ := r.stats.LoadOrStore(op, new(atomic.Uint64))
+	v.(*atomic.Uint64).Add(1)
+}
+
+func (r *rawFS) requests() map[string]uint64 {
+	out := map[string]uint64{}
+	r.stats.Range(func(k, v any) bool {
+		out[k.(string)] = v.(*atomic.Uint64).Load()
+		return true
+	})
+	return out
 }

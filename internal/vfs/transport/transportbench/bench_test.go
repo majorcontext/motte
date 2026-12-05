@@ -110,6 +110,7 @@ func TestFsbenchTransports(t *testing.T) {
 		stop  func()
 	}
 	var targets []target
+	atts := map[string]transport.Attachment{}
 	disk := t.TempDir()
 	for p, body := range leaves {
 		full := filepath.Join(disk, p)
@@ -129,6 +130,7 @@ func TestFsbenchTransports(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", tr.label, err)
 		}
+		atts[tr.label] = att
 		targets = append(targets, target{tr.label, att.Path(), func() {
 			if err := att.Detach(t.Context()); err != nil {
 				t.Errorf("%s detach: %v", tr.label, err)
@@ -139,6 +141,11 @@ func TestFsbenchTransports(t *testing.T) {
 	reports := map[string]fsbench.Report{}
 	bases := map[string]map[string]time.Duration{}
 	bursts := map[string]time.Duration{}
+	requests := func(label, phase string) {
+		if r, ok := atts[label].(interface{ Requests() map[string]uint64 }); ok {
+			fmt.Printf("requests after %s on %s: %v\n", phase, label, r.Requests())
+		}
+	}
 	for _, c := range targets {
 		sub := filepath.Join(c.dir, "bench")
 		if err := os.Mkdir(sub, 0o755); err != nil {
@@ -151,12 +158,15 @@ func TestFsbenchTransports(t *testing.T) {
 			t.Fatalf("%s: %v", c.label, err)
 		}
 		reports[c.label] = rep
+		requests(c.label, "fsbench workloads")
 		if bases[c.label], err = baseOps(c.dir); err != nil {
 			t.Fatalf("%s: %v", c.label, err)
 		}
+		requests(c.label, "base operations")
 		if bursts[c.label], err = installBurst(c.dir); err != nil {
 			t.Fatalf("%s: %v", c.label, err)
 		}
+		requests(c.label, "install burst")
 	}
 	for _, other := range []string{"disk", "fusemerged"} {
 		fmt.Printf("\n=== fuseoverlay (base) against %s ===\n", other)

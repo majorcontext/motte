@@ -62,17 +62,18 @@ func (t Transport) Attach(ctx context.Context, w transport.Workspace) (transport
 	if err := os.MkdirAll(w.Target, 0o755); err != nil {
 		return nil, errors.Join(err, da.Detach(ctx))
 	}
-	srv, err := mount(da, w.Target, clock.Or(w.Clock), t.DirectMount)
+	raw := newRawFS(da.FS(), clock.Or(w.Clock))
+	srv, err := mount(raw, w.Target, t.DirectMount)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("mount: %w", err), da.Detach(ctx))
 	}
 	if host != nil {
 		host.Serve(da)
 	}
-	return &Attachment{Attachment: da, srv: srv, target: w.Target, clock: clock.Or(w.Clock), directMount: t.DirectMount}, nil
+	return &Attachment{Attachment: da, srv: srv, raw: raw, target: w.Target, directMount: t.DirectMount}, nil
 }
 
-func mount(da *direct.Attachment, target string, c clock.Clock, directMount bool) (*fuse.Server, error) {
+func mount(raw *rawFS, target string, directMount bool) (*fuse.Server, error) {
 	opts := &fuse.MountOptions{
 		AllowOther: true, FsName: "motte-merged", Name: "motte-merged",
 		MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, MaxBackground: 64, DisableReadDirPlus: true,
@@ -83,7 +84,7 @@ func mount(da *direct.Attachment, target string, c clock.Clock, directMount bool
 		opts.DirectMountStrict = true
 		opts.DirectMountFlags = syscall.MS_NOSUID | syscall.MS_NODEV
 	}
-	srv, err := fuse.NewServer(newRawFS(da.FS(), c), target, opts)
+	srv, err := fuse.NewServer(raw, target, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +148,7 @@ type Attachment struct {
 	srv    *fuse.Server
 	target string
 
-	clock       clock.Clock
+	raw         *rawFS
 	directMount bool
 
 	mu        sync.Mutex
@@ -158,6 +159,8 @@ type Attachment struct {
 var _ transport.Attachment = (*Attachment)(nil)
 
 func (a *Attachment) Path() string { return a.target }
+
+func (a *Attachment) Requests() map[string]uint64 { return a.raw.requests() }
 
 func (a *Attachment) Detach(ctx context.Context) error {
 	a.mu.Lock()
@@ -172,7 +175,7 @@ func (a *Attachment) Detach(ctx context.Context) error {
 		a.unmounted = true
 	}
 	if err := a.Attachment.Detach(ctx); err != nil {
-		srv, merr := mount(a.Attachment, a.target, a.clock, a.directMount)
+		srv, merr := mount(a.raw, a.target, a.directMount)
 		if merr != nil {
 			return errors.Join(err, merr)
 		}
