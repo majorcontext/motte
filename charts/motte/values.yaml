@@ -83,5 +83,13 @@ tolerations: []
 affinity: {}
 podAnnotations: {}
 
+# layers sets the caps of the workspace layer rows of one repository: MOTTE_LAYER_ROWS, MOTTE_LAYER_GIB and
+# MOTTE_LAYER_AGE. The values are the defaults of the service. A new layer drops the least recently used rows until the
+# rows that stay and the layer pass neither cap, and is refused only when it alone names more than gib GiB.
+layers:
+  rows: 16
+  gib: 16
+  age: 720h
+
 # extraEnv adds environment variables to the container, such as GOOGLE_CLOUD_PROJECT.
 extraEnv: []

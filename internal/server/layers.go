@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -58,9 +59,12 @@ func (s *Server) getLayer(w http.ResponseWriter, r *http.Request, c call) error 
 	return nil
 }
 
-// makeRoom admits a layer under the caps. The caps are soft: concurrent writes can pass them by their own number. A dropped row
-// frees no object.
-func (s *Server) makeRoom(ctx context.Context, repo string, bytes int64) error {
+// makeRoom drops rows oldest first, so a failed delete leaves the newest rows. The caps are soft: concurrent writes can
+// pass them by their own number. The row of key is never dropped.
+func (s *Server) makeRoom(ctx context.Context, repo, key string, bytes int64) error {
+	if bytes > s.limits.LayerBytes {
+		return errLayerQuota
+	}
 	rows, err := s.index.Layers(ctx, repo)
 	if err != nil {
 		return err
@@ -68,6 +72,9 @@ func (s *Server) makeRoom(ctx context.Context, repo string, bytes int64) error {
 	now := time.Now()
 	var live []meta.Layer
 	for _, l := range rows {
+		if l.Key == key {
+			continue
+		}
 		if now.Sub(l.LastUsedAt) > s.limits.LayerAge {
 			if err := s.index.DeleteLayer(ctx, repo, l.Key); err != nil {
 				return err
@@ -76,22 +83,13 @@ func (s *Server) makeRoom(ctx context.Context, repo string, bytes int64) error {
 		}
 		live = append(live, l)
 	}
-	var drop []meta.Layer
-	for len(live) >= s.limits.LayerRows {
-		drop = append(drop, live[len(live)-1])
-		live = live[:len(live)-1]
-	}
 	room := s.limits.LayerBytes - bytes
-	if room < 0 {
-		return errLayerQuota
+	keep := 0
+	for keep < len(live) && keep < s.limits.LayerRows-1 && live[keep].Bytes <= room {
+		room -= live[keep].Bytes
+		keep++
 	}
-	for _, l := range live {
-		if l.Bytes > room {
-			return errLayerQuota
-		}
-		room -= l.Bytes
-	}
-	for _, l := range drop {
+	for _, l := range slices.Backward(live[keep:]) {
 		if err := s.index.DeleteLayer(ctx, repo, l.Key); err != nil {
 			return err
 		}
@@ -142,7 +140,7 @@ func (s *Server) storeLayer(ctx context.Context, r *http.Request, c call, key st
 	if err := ctx.Err(); err != nil {
 		return meta.Layer{}, err
 	}
-	if err := s.makeRoom(ctx, c.claims.Repo, bytes); err != nil {
+	if err := s.makeRoom(ctx, c.claims.Repo, key, bytes); err != nil {
 		return meta.Layer{}, err
 	}
 	return s.index.PutLayer(ctx, c.claims.WS, c.claims.Epoch, c.claims.Repo, meta.Layer{Key: key, Tree: req.Tree, Files: files, Bytes: bytes})

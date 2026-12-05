@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/majorcontext/motte/signing"
 )
@@ -43,6 +44,9 @@ func TestLoadConfigChoosesBackendsAndRefusesUnknownOnes(t *testing.T) {
 		"oidc needs an issuer": {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_OIDC_AUDIENCE": "a"}, false},
 		"tls needs both":       {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_TLS_CERT": "c.pem"}, false},
 		"range cache set":      {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_RANGE_CACHE_MIB": "512"}, true},
+		"layer caps set":       {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_LAYER_ROWS": "32", "MOTTE_LAYER_GIB": "64", "MOTTE_LAYER_AGE": "48h"}, true},
+		"layer rows zero":      {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_LAYER_ROWS": "0"}, false},
+		"layer age bad":        {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_LAYER_AGE": "soon"}, false},
 		"range cache off":      {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_RANGE_CACHE_MIB": "0"}, true},
 		"bad range cache size": {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_RANGE_CACHE_MIB": "-5"}, false},
 		"gcs clients set":      {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_GCS_CLIENTS": "3"}, true},
@@ -60,6 +64,9 @@ func TestLoadConfigChoosesBackendsAndRefusesUnknownOnes(t *testing.T) {
 		cfg, err := loadConfig(func(k string) string { return c.env[k] })
 		if (err == nil) != c.ok {
 			t.Errorf("%s: error = %v, want ok = %v", name, err, c.ok)
+		}
+		if name == "layer caps set" && (cfg.layerRows != 32 || cfg.layerGiB != 64 || cfg.layerAge != 48*time.Hour) {
+			t.Errorf("layer caps = %d, %d, %v", cfg.layerRows, cfg.layerGiB, cfg.layerAge)
 		}
 		if want, ok := rangeCacheMiB[name]; ok && cfg.rangeCacheMiB != want {
 			t.Errorf("%s: range cache = %d MiB, want %d", name, cfg.rangeCacheMiB, want)

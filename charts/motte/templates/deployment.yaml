@@ -88,6 +88,12 @@ spec:
               {{- else }}
               value: {{ toJson .Values.trustedKeys | quote }}
               {{- end }}
+            - name: MOTTE_LAYER_ROWS
+              value: {{ .Values.layers.rows | quote }}
+            - name: MOTTE_LAYER_GIB
+              value: {{ .Values.layers.gib | quote }}
+            - name: MOTTE_LAYER_AGE
+              value: {{ .Values.layers.age | quote }}
             {{- with .Values.otlpEndpoint }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ . | quote }}

@@ -141,14 +141,39 @@ func TestLayerCapsDropTheOldestRowAndRefuseTooManyBytes(t *testing.T) {
 	if _, err := l.c.Layer(ctx, key(1)); err != nil {
 		t.Errorf("a newer row was dropped: %v", err)
 	}
-	if _, err := l.c.PutLayer(ctx, key(3), l.treeOf(t, 95, 3), 1, 1); !errors.Is(err, client.ErrLayerQuota) {
-		t.Errorf("a layer over the byte cap: %v, want ErrLayerQuota", err)
+	if _, err := l.c.PutLayer(ctx, key(3), l.treeOf(t, 105, 3), 1, 1); !errors.Is(err, client.ErrLayerQuota) {
+		t.Errorf("a layer that alone is over the byte cap: %v, want ErrLayerQuota", err)
 	}
 	if _, err := l.c.Layer(ctx, key(3)); !errors.Is(err, client.ErrNotFound) {
 		t.Errorf("a refused layer left a row: %v", err)
 	}
 	if _, err := l.c.Layer(ctx, key(1)); err != nil {
 		t.Errorf("a refused layer dropped a row: %v", err)
+	}
+}
+
+func TestTheByteCapDropsTheLeastRecentlyUsedRowsUntilTheNewLayerFits(t *testing.T) {
+	t.Parallel()
+	l := newLayerEnv(t, testserver.Limits{LayerBytes: 100})
+	ctx := context.Background()
+	key := func(i int) string { return fmt.Sprintf("%064x", i+1) }
+	for i := range 3 {
+		if _, err := l.c.PutLayer(ctx, key(i), l.treeOf(t, 40, byte(i)), 1, 1); err != nil {
+			t.Fatalf("layer %d of 40 bytes under a cap of 100: %v", i, err)
+		}
+	}
+	for i, want := range []bool{false, true, true} {
+		if _, err := l.c.Layer(ctx, key(i)); (err == nil) != want || (err != nil && !errors.Is(err, client.ErrNotFound)) {
+			t.Errorf("row %d: %v, want present = %v", i, err, want)
+		}
+	}
+	if row, err := l.c.PutLayer(ctx, key(3), l.treeOf(t, 100, 3), 1, 1); err != nil || row.Bytes != 100 {
+		t.Fatalf("a layer of exactly the cap: %+v, %v", row, err)
+	}
+	for i := range 3 {
+		if _, err := l.c.Layer(ctx, key(i)); !errors.Is(err, client.ErrNotFound) {
+			t.Errorf("row %d stays beside a layer that fills the cap: %v", i, err)
+		}
 	}
 }
 

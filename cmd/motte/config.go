@@ -60,6 +60,10 @@ type config struct {
 	warnings []string
 	// rangeCacheMiB is the memory of the range cache in MiB; 0 turns it off.
 	rangeCacheMiB int
+	// Zero takes the server default.
+	layerRows int
+	layerGiB  int
+	layerAge  time.Duration
 }
 
 // loadConfig reads the configuration from the environment.
@@ -90,6 +94,9 @@ type config struct {
 //	MOTTE_COMPACTION_INTERVAL  wait between maintenance passes, a Go duration, default 30s
 //	MOTTE_COMPACTION_GRACE     how long a retired file stays before deletion, a Go duration, default 1h
 //	MOTTE_RANGE_CACHE_MIB      memory of the cache of pack ranges that requests share, in MiB, default 256; 0 turns it off
+//	MOTTE_LAYER_ROWS           most workspace layer rows of one repository, default 16
+//	MOTTE_LAYER_GIB            most GiB that the layers of one repository name, default 16
+//	MOTTE_LAYER_AGE            how long an unused layer row stays, a Go duration, default 720h
 //	MOTTE_PPROF                optional; address of a listener that serves /debug/pprof with the mutex and block profiles, apart from MOTTE_LISTEN
 //	MOTTE_GCS_HEDGE            gcs only: on (default) or off; on starts a duplicate of a slow range read
 //	OTEL_EXPORTER_OTLP_ENDPOINT  optional; enables trace export
@@ -163,6 +170,25 @@ func loadConfig(getenv func(string) string) (config, error) {
 			return config{}, errors.New("MOTTE_RANGE_CACHE_MIB must be a number of MiB from 0 to 4096")
 		}
 		c.rangeCacheMiB = n
+	}
+	for _, v := range []struct {
+		name string
+		to   *int
+	}{{"MOTTE_LAYER_ROWS", &c.layerRows}, {"MOTTE_LAYER_GIB", &c.layerGiB}} {
+		if text := getenv(v.name); text != "" {
+			n, err := strconv.Atoi(text)
+			if err != nil || n < 1 || n > 1<<20 {
+				return config{}, errors.New(v.name + " must be a number from 1 to 1048576")
+			}
+			*v.to = n
+		}
+	}
+	if text := getenv("MOTTE_LAYER_AGE"); text != "" {
+		d, err := time.ParseDuration(text)
+		if err != nil || d <= 0 {
+			return config{}, errors.New("MOTTE_LAYER_AGE must be a positive duration")
+		}
+		c.layerAge = d
 	}
 	if c.pprof = getenv("MOTTE_PPROF"); c.pprof != "" && c.pprof == c.listen {
 		return config{}, errors.New("MOTTE_PPROF needs an address other than MOTTE_LISTEN")
