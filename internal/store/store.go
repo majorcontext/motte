@@ -90,9 +90,12 @@ const (
 	// sizeBatch is the blobs whose headers a bulk tree read prefetches together, and sizeWorkers the concurrent reads
 	// of that prefetch. The headers of a batch must fit the read-ahead buffer of the request, aheadKeep, so the batch
 	// stays well under it.
-	sizeBatch   = 512
-	sizeGroups  = 16
-	sizeWorkers = 64
+	sizeBatch        = 512
+	sizeGroups       = 16
+	sizeWorkers      = 64
+	treeWindows      = 8
+	treeFills        = 8
+	defaultFillBlobs = 16384
 )
 
 // Repo names a repository as <prefix>:<path>.
@@ -152,6 +155,8 @@ type Service struct {
 	opcache *clockCache
 	// heldCheck is the most objects of a put that allHeld looks up first.
 	heldCheck int
+	// fillBlobs is the blobs that a bulk tree read gathers before it starts a fill of their sizes.
+	fillBlobs int
 	rcache    *rangeCache
 	// rflight bounds the bytes of the bucket reads that outlive the requests that began them.
 	rflight        *semaphore.Weighted
@@ -291,7 +296,7 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 }
 
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
-	s := &Service{st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, rcache: newRangeCache(DefaultRangeCacheBytes), rflight: semaphore.NewWeighted(DefaultReadBudget), readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
+	s := &Service{st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), rflight: semaphore.NewWeighted(DefaultReadBudget), readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
 	for _, o := range opts {
 		o(s)
 	}
@@ -1098,14 +1103,81 @@ func (s *Service) TreeBulk(ctx context.Context, repo Repo, sha gitpack.SHA, maxE
 	}
 	queue := []gitpack.SHA{sha}
 	total, held := 0, int64(0)
+	k := 0
 	rd := newReader(v)
+	pctx, pcancel := context.WithCancel(ctx)
+	fctx, fcancel := context.WithCancel(ctx)
+	var pwg sync.WaitGroup
+	var fg errgroup.Group
+	fg.SetLimit(treeFills)
+	var fillNanos atomic.Int64
+	defer func() {
+		if err != nil {
+			fcancel()
+		}
+		pcancel()
+		pwg.Wait()
+		ferr := fg.Wait()
+		fcancel()
+		if err == nil && ferr != nil {
+			out, err = nil, ferr
+		}
+		fill = time.Duration(fillNanos.Load())
+	}()
+	type window struct {
+		to    int
+		done  chan struct{}
+		known map[gitpack.SHA]int64
+	}
+	var wins []*window
+	nextStart := 0
+	topUp := func(consumed int) {
+		for len(wins)-consumed < treeWindows && nextStart < len(queue) {
+			w := &window{to: min(nextStart+treeAhead, len(queue)), done: make(chan struct{})}
+			shas := slices.Clone(queue[nextStart:w.to])
+			nextStart = w.to
+			wins = append(wins, w)
+			pwg.Add(1)
+			go func() {
+				defer pwg.Done()
+				defer close(w.done)
+				var inner sync.WaitGroup
+				inner.Add(1)
+				go func() {
+					defer inner.Done()
+					w.known = v.indexedSizes(pctx, sortedShas(shas))
+				}()
+				rd.Prefetch(pctx, shas)
+				inner.Wait()
+			}()
+		}
+	}
+	fillFrom, pending := 0, 0
+	startFill := func() {
+		if fillFrom == len(out) {
+			return
+		}
+		batch := out[fillFrom:len(out):len(out)]
+		fillFrom, pending = len(out), 0
+		fg.Go(func() error {
+			t0 := s.clk.Now()
+			err := v.fillSizes(fctx, rd, batch)
+			fillNanos.Add(int64(s.clk.Now().Sub(t0)))
+			return err
+		})
+	}
 	stopped := false
-	for k := 0; k < len(queue) && !stopped && (len(out) == 0 || total < maxEntries); {
-		end := min(k+treeAhead, len(queue))
-		rd.Prefetch(ctx, queue[k:end])
-		known := v.indexedSizes(ctx, sortedShas(queue[k:end]))
+	for wi := 0; k < len(queue) && !stopped && (len(out) == 0 || total < maxEntries); wi++ {
+		topUp(wi)
+		w := wins[wi]
+		select {
+		case <-w.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		known := w.known
 		first := len(out)
-		for ; k < end && (len(out) == 0 || total < maxEntries); k++ {
+		for ; k < w.to && (len(out) == 0 || total < maxEntries); k++ {
 			cur := queue[k]
 			size, ok := known[cur]
 			if !ok {
@@ -1148,14 +1220,19 @@ func (s *Service) TreeBulk(ctx context.Context, repo Repo, sha gitpack.SHA, maxE
 				}
 			}
 		}
-		t0 := s.clk.Now()
-		err := v.fillSizes(ctx, out[first:])
-		fill += s.clk.Now().Sub(t0)
-		batches++
-		if err != nil {
-			return nil, err
+		for _, t := range out[first:] {
+			for _, e := range t.Entries {
+				if isBlobEntry(e) {
+					pending++
+				}
+			}
 		}
+		if pending >= max(s.fillBlobs, 1) {
+			startFill()
+		}
+		batches++
 	}
+	startFill()
 	return out, nil
 }
 
@@ -1193,7 +1270,7 @@ func parseEntries(ctx context.Context, sha gitpack.SHA, data []byte) (Tree, erro
 
 // fillSizes sets the size of each blob entry of trees. It takes the sizes that the size files of the layers hold, and
 // reads the headers of the other blobs sizeBatch at a time, with sizeWorkers reads at once, so the headers of a group stay in the read-ahead buffer until they are used.
-func (v *view) fillSizes(ctx context.Context, trees []Tree) error {
+func (v *view) fillSizes(ctx context.Context, rd *Reader, trees []Tree) error {
 	var blobs []gitpack.SHA
 	for _, t := range trees {
 		for _, e := range t.Entries {
@@ -1220,7 +1297,6 @@ func (v *view) fillSizes(ctx context.Context, trees []Tree) error {
 	}
 	_ = g.Wait()
 	blobs = slices.DeleteFunc(blobs, func(sha gitpack.SHA) bool { _, ok := sizes[sha]; return ok })
-	rd := newReader(v)
 	for from := 0; from < len(blobs); from += sizeBatch {
 		group := blobs[from:min(from+sizeBatch, len(blobs))]
 		rd.prefetch(ctx, group, false, sizeWorkers)

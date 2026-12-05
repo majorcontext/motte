@@ -200,3 +200,61 @@ func TestAPushStoresItsPackIndexAndSizesTogetherAndItsTailMergeReadsNoSizeFile(t
 }
 
 func (k *keyBucket) Unwrap() bucket.Store { return k.Store }
+
+func TestBulkTreeReadWithManyFillsKeepsOrderSizesAndStops(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	var objs []gitpack.Object
+	var root []byte
+	want := map[gitpack.SHA][]int64{}
+	var order []gitpack.SHA
+	for d := range 600 {
+		var dir []byte
+		var sizes []int64
+		for f := range 3 {
+			data := []byte(strings.Repeat("x", 1+d%7+f))
+			objs = append(objs, gitpack.Object{Type: gitpack.Blob, Data: append(data, byte(d), byte(d>>8), byte(f))})
+			sha := gitpack.Hash(gitpack.Blob, objs[len(objs)-1].Data)
+			dir = append(append(dir, fmt.Sprintf("100644 f%d\x00", f)...), sha[:]...)
+			sizes = append(sizes, int64(len(objs[len(objs)-1].Data)))
+		}
+		sha := gitpack.Hash(gitpack.Tree, dir)
+		objs = append(objs, gitpack.Object{Type: gitpack.Tree, Data: dir})
+		root = append(append(root, fmt.Sprintf("40000 d%03d\x00", d)...), sha[:]...)
+		want[sha], order = sizes, append(order, sha)
+	}
+	objs = append(objs, gitpack.Object{Type: gitpack.Tree, Data: root})
+	if _, err := w.svc.PutObjects(t.Context(), repo, objs); err != nil {
+		t.Fatal(err)
+	}
+	rsha := gitpack.Hash(gitpack.Tree, root)
+	read := func(max int, grow func(int64) error) []store.Tree {
+		svc := w.cold()
+		store.SetFillBlobs(svc, 100)
+		got, err := svc.TreeBulk(t.Context(), repo, rsha, max, grow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	check := func(name string, got []store.Tree, n int) {
+		t.Helper()
+		if len(got) != n || got[0].SHA != rsha {
+			t.Fatalf("%s: %d trees, want %d with the root first", name, len(got), n)
+		}
+		for i, tr := range got[1:] {
+			if tr.SHA != order[i] || !reflect.DeepEqual([]int64{tr.Entries[0].Size, tr.Entries[1].Size, tr.Entries[2].Size}, want[tr.SHA]) {
+				t.Fatalf("%s: tree %d is out of order or has wrong sizes", name, i+1)
+			}
+		}
+	}
+	check("all", read(1<<20, func(int64) error { return nil }), 601)
+	check("max entries", read(901, func(int64) error { return nil }), 102)
+	calls := 0
+	check("stop", read(1<<20, func(int64) error {
+		if calls++; calls > 450 {
+			return store.ErrBulkStop
+		}
+		return nil
+	}), 450)
+}

@@ -11,3 +11,6 @@ func (s *Service) OpCacheUsed() int64 { return s.opcache.used.Load() }
 
 // WriteEveryPut makes every put of s write its pack, held objects too.
 func WriteEveryPut(s *Service) { s.heldCheck = 0 }
+
+// SetFillBlobs sets the blobs that a bulk tree read gathers before a fill.
+func SetFillBlobs(s *Service, n int) { s.fillBlobs = n }
