@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -30,11 +31,13 @@ func pool(t testing.TB, dsn string, required bool) *pgxpool.Pool {
 	if dsn == "" {
 		dsn = os.Getenv(DSNEnv)
 	}
+	disposable := false
 	if dsn == "" {
 		var err error
 		if dsn, err = startCluster(t); err != nil {
 			t.Fatal(err)
 		}
+		disposable = dsn != ""
 	}
 	if dsn == "" {
 		missingDatabase(t, required)
@@ -45,9 +48,23 @@ func pool(t testing.TB, dsn string, required bool) *pgxpool.Pool {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if disposable {
+		if p := copyOfTemplate(ctx, t, admin, dsn); p != nil {
+			return p
+		}
+	}
+	return privateSchema(ctx, t, admin, dsn)
+}
+
+func randomName(prefix string) string {
 	var raw [6]byte
 	_, _ = rand.Read(raw[:])
-	schema := "t_" + hex.EncodeToString(raw[:])
+	return prefix + hex.EncodeToString(raw[:])
+}
+
+func privateSchema(ctx context.Context, t testing.TB, admin *pgxpool.Pool, dsn string) *pgxpool.Pool {
+	t.Helper()
+	schema := randomName("t_")
 	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatal(err)
 	}
@@ -68,5 +85,66 @@ func pool(t testing.TB, dsn string, required bool) *pgxpool.Pool {
 	if err := postgres.Migrate(ctx, p); err != nil {
 		t.Fatal(err)
 	}
+	return p
+}
+
+var templates sync.Map
+
+type template struct {
+	name string
+	err  error
+}
+
+// A killed test process leaves its databases behind, so only the disposable cluster of startCluster gets them.
+func copyOfTemplate(ctx context.Context, t testing.TB, admin *pgxpool.Pool, dsn string) *pgxpool.Pool {
+	t.Helper()
+	once, _ := templates.LoadOrStore(dsn, sync.OnceValue(func() template {
+		name := randomName("tmpl_")
+		own, err := pgxpool.New(ctx, dsn)
+		if err != nil {
+			return template{err: err}
+		}
+		if _, err := own.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+			own.Close()
+			return template{err: err}
+		}
+		testcount.AtExit(func() {
+			_, _ = own.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
+			own.Close()
+		})
+		cfg, err := pgxpool.ParseConfig(dsn)
+		if err != nil {
+			return template{err: err}
+		}
+		cfg.ConnConfig.Database = name
+		p, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			return template{err: err}
+		}
+		defer p.Close()
+		return template{name: name, err: postgres.Migrate(ctx, p)}
+	}))
+	tmpl := once.(func() template)()
+	if tmpl.err != nil {
+		return nil
+	}
+	name := randomName("t_")
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name+" TEMPLATE "+tmpl.name+" STRATEGY file_copy"); err != nil {
+		return nil
+	}
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.Database = name
+	p, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		p.Close()
+		_, _ = admin.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
+		admin.Close()
+	})
 	return p
 }

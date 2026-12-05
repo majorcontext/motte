@@ -16,13 +16,13 @@ package default 10
 
 
 # The git tests run the real git binary, and the contract tests start a PostgreSQL schema each.
-package internal/server 30
+package internal/server 25
 # The large blob tests stream blobs of many MiB through a bucket and a maintenance merge.
 package internal/store 20
 # The large blob tests send blobs of many MiB through the upload and read ops.
 package internal/vfs/ctl 15
-# meta/d1 runs every conformance case through loopback HTTP to a fake D1 proxy; an in-process transport is the planned fix.
-package meta/d1 20
+# meta/d1 runs every conformance case through loopback HTTP to a fake D1 proxy.
+package meta/d1 12
 
 # Measured on the ubuntu-latest go job; read the line "Calibration: ..." of that job to update it.
 calibrate 0.037

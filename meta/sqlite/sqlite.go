@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +33,9 @@ const Memory = ":memory:"
 
 // Open opens the database file at path, or creates it, and applies the migrations.
 func Open(ctx context.Context, path string) (*Store, error) {
+	if path != Memory {
+		seedFile(path)
+	}
 	db, err := open(path)
 	if err != nil {
 		return nil, err
@@ -46,6 +51,26 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	return &Store{db: db}, nil
+}
+
+func seedFile(path string) {
+	img, err := memoryImage()
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".seed-*")
+	if err != nil {
+		return
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(img); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	_ = os.Link(tmp.Name(), path)
 }
 
 func open(path string) (*sql.DB, error) {
