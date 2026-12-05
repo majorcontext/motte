@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +67,21 @@ var scenarios = []scenario{
 	}},
 	{"mkdir", []step{{func(t *testing.T, e env) { must(t, e.v.mkdir("m")) }, "m:dir", false}}},
 	{"symlink", []step{{func(t *testing.T, e env) { must(t, e.v.symlink("s", "a")) }, "s:symlink", false}}},
+	{"readdir", []step{{func(t *testing.T, e env) {
+		list := func(p, want string) {
+			t.Helper()
+			if got, err := e.v.list(p); err != nil || got != want {
+				t.Fatalf("listing of %s is %q, %v, want %q", p, got, err, want)
+			}
+		}
+		list(".", "a b d e f g")
+		list("d", "x")
+		must(t, e.v.mkdir("m"))
+		must(t, e.v.create("m/q", "Q"))
+		must(t, e.v.create("d/n", "N"))
+		list("m", "q")
+		list("d", "n x")
+	}, "d/n:file m/q:file", false}}},
 	{"rename of a file", []step{{func(t *testing.T, e env) { must(t, e.v.rename("b", "c")); e.read(t, "c", "B") }, "b:deleted c:file", false}}},
 	{"rename of a base directory", []step{{func(t *testing.T, e env) { must(t, e.v.rename("d", "dd")); e.read(t, "dd/x", "X") }, "d:deleted dd/x:file", false}}},
 	{"unlink", []step{{func(t *testing.T, e env) { must(t, e.v.remove("a", false)) }, "a:deleted", false}}},
@@ -276,6 +292,7 @@ type view interface {
 	rename(from, to string) error
 	remove(p string, dir bool) error
 	read(p string) (string, error)
+	list(p string) (string, error)
 }
 
 func viewOf(t *testing.T, a transport.Attachment) view {
@@ -435,6 +452,33 @@ func (v fsView) read(p string) (string, error) {
 	}
 	b, err := v.f.Read(v.ctx, e.Handle, 0, int(e.Size))
 	return string(b), err
+}
+
+func (v osView) list(p string) (string, error) {
+	es, err := os.ReadDir(v.path(p))
+	return names(len(es), func(i int) string { return es[i].Name() }), err
+}
+
+func (v fsView) list(p string) (string, error) {
+	h := merged.RootHandle
+	if p != "." {
+		e, err := v.walk(p)
+		if err != nil {
+			return "", err
+		}
+		h = e.Handle
+	}
+	es, err := v.f.ReadDir(v.ctx, h)
+	return names(len(es), func(i int) string { return es[i].Name }), err
+}
+
+func names(n int, at func(int) string) string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = at(i)
+	}
+	slices.Sort(out)
+	return strings.Join(out, " ")
 }
 
 type memStore struct {
