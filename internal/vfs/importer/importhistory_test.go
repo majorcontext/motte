@@ -81,6 +81,13 @@ func TestImportHistoryBoundsEveryPack(t *testing.T) {
 	t.Parallel()
 	historyPackBytes, historyChunkBytes = 4<<20, 2<<20
 	t.Cleanup(func() { historyPackBytes, historyChunkBytes = 48<<20, 32<<20 })
+	readFile = func(name string) ([]byte, error) {
+		if fi, err := os.Stat(name); err == nil && fi.Size() > historyPackBytes {
+			t.Errorf("read %s of %d bytes; want a pack over the threshold never loaded", name, fi.Size())
+		}
+		return os.ReadFile(name)
+	}
+	t.Cleanup(func() { readFile = os.ReadFile })
 	origins := map[string]string{}
 	for _, tc := range []struct {
 		name    string
@@ -102,13 +109,7 @@ func TestImportHistoryBoundsEveryPack(t *testing.T) {
 		}
 		origin := origins[key]
 		t.Run(tc.name, func(t *testing.T) {
-			readFile = func(name string) ([]byte, error) {
-				if fi, err := os.Stat(name); err == nil && fi.Size() > historyPackBytes {
-					t.Errorf("read %s of %d bytes; want a pack over the threshold never loaded", name, fi.Size())
-				}
-				return os.ReadFile(name)
-			}
-			t.Cleanup(func() { readFile = os.ReadFile })
+			t.Parallel()
 			var sink packSink
 			var err error
 			if tc.depth > 0 {
