@@ -30,7 +30,7 @@ func (a *Attachment) supervise(ctx context.Context) {
 			handled = ended
 			if a.srv.Live() == 0 {
 				if err := a.reattach(ctx); err != nil && ctx.Err() == nil {
-					_ = a.detach(context.Background())
+					_ = a.detach(ctx)
 					return
 				}
 				continue
@@ -47,9 +47,8 @@ func (a *Attachment) supervise(ctx context.Context) {
 // path under StateDir. The server, its socket and the index stay. The window bounds every step.
 func (a *Attachment) reattach(ctx context.Context) error {
 	start := a.clk.Now()
-	rctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer a.clk.AfterFunc(recoverWindow, cancel).Stop()
+	rctx, done := a.bounded(ctx, recoverWindow)
+	defer done()
 	if err := a.retry(rctx, start.Add(samePathSpan), a.dropMount); err != nil {
 		return err
 	}
@@ -73,11 +72,12 @@ func (a *Attachment) reattach(ctx context.Context) error {
 	return a.retry(rctx, start.Add(recoverWindow), func(c context.Context) error { return a.mountOnce(c, next) })
 }
 
+// retry repeats f with backoff. A zero deadline never passes.
 func (a *Attachment) retry(ctx context.Context, deadline time.Time, f func(context.Context) error) error {
 	delay := retryFirst
 	for {
 		err := f(ctx)
-		if err == nil || ctx.Err() != nil || !a.clk.Now().Before(deadline) {
+		if err == nil || ctx.Err() != nil || !deadline.IsZero() && !a.clk.Now().Before(deadline) {
 			return err
 		}
 		if err := clock.Wait(ctx, a.clk, delay); err != nil {

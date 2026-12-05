@@ -118,6 +118,7 @@ func (s *Server) Close() {
 		_ = s.ln.Close()
 	}
 	for c := range s.conns {
+		c.end()
 		_ = c.nc.Close()
 	}
 	s.mu.Unlock()
@@ -174,7 +175,9 @@ func (c *conn) run() {
 		case !hello:
 			c.send(req.ID, fail(req.ID, fskitwire.EINVAL, "the first request must be hello"), nil)
 		default:
-			c.sem <- struct{}{}
+			if !c.acquire() {
+				return
+			}
 			c.wg.Add(1)
 			go func() {
 				defer func() { <-c.sem; c.wg.Done() }()
@@ -183,6 +186,19 @@ func (c *conn) run() {
 			}()
 		}
 	}
+}
+
+func (c *conn) acquire() bool {
+	select {
+	case c.sem <- struct{}{}:
+	case <-c.ctx.Done():
+		return false
+	}
+	if c.ctx.Err() != nil {
+		<-c.sem
+		return false
+	}
+	return true
 }
 
 func (c *conn) finish() {

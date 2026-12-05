@@ -155,8 +155,9 @@ func (f *FS) ReadDir(ctx context.Context, h Handle) ([]DirEntry, error) {
 	return out, err
 }
 
-// ReadDirSeq is ReadDir and the sequence of the store that the entries match. The sequence is read before the
-// entries, so a change after it shows in a later sequence.
+// ReadDirSeq is ReadDir and the sequence of the store that the entries match. The sequence and the unode that picks
+// the listing are read under mu, which a promotion holds from its commit to its record of the unode, so one
+// sequence names one listing. The entries come after, so a change after the sequence shows in a later one.
 func (f *FS) ReadDirSeq(ctx context.Context, h Handle) ([]DirEntry, uint64, error) {
 	n, err := f.dirNode(h)
 	if err != nil {
@@ -201,8 +202,10 @@ func (f *FS) ReadDirSeq(ctx context.Context, h Handle) ([]DirEntry, uint64, erro
 func (f *FS) upperListing(n *node, last bool) ([]DirEntry, map[string]bool, uint64, bool, error) {
 	var out []DirEntry
 	named := map[string]bool{}
-	seq := f.st.Seq()
-	u := n.unode.Load()
+	f.at(PointListing)
+	f.mu.Lock()
+	seq, u := f.st.Seq(), n.unode.Load()
+	f.mu.Unlock()
 	if u == 0 {
 		return out, named, seq, true, nil
 	}
@@ -232,19 +235,16 @@ func (f *FS) upperListing(n *node, last bool) ([]DirEntry, map[string]bool, uint
 // replacing rename detached, and for the root.
 func (f *FS) Parent(h Handle) (uint64, error) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	n := f.handles[h]
-	var p *node
-	if n != nil {
-		p = n.parent
-	}
-	f.mu.Unlock()
 	switch {
 	case n == nil:
 		return 0, syscall.ESTALE
-	case p == nil:
+	case n.parent == nil:
 		return 0, nil
 	}
-	a, err := f.attr(p)
+	f.at(PointParent)
+	a, err := f.attr(n.parent)
 	return a.FileID, err
 }
 

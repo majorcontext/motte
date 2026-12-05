@@ -229,7 +229,10 @@ func TestVerifierAndEntriesComeFromOneRead(t *testing.T) {
 	t.Parallel()
 	var armed atomic.Pointer[func()]
 	d := startDaemon(t, func(p merged.Point) {
-		if f := armed.Swap(nil); f != nil && p == merged.PointRead {
+		if p != merged.PointRead {
+			return
+		}
+		if f := armed.Swap(nil); f != nil {
 			(*f)()
 		}
 	})
@@ -255,7 +258,10 @@ func TestForgetOvertakingReadDirPublishesNothing(t *testing.T) {
 	t.Parallel()
 	var armed atomic.Pointer[func()]
 	d := startDaemon(t, func(p merged.Point) {
-		if f := armed.Swap(nil); f != nil && p == merged.PointRead {
+		if p != merged.PointRead {
+			return
+		}
+		if f := armed.Swap(nil); f != nil {
 			(*f)()
 		}
 	})
@@ -296,5 +302,68 @@ func TestParentIsThatOfTheNode(t *testing.T) {
 	a.ok(fskitwire.Request{Op: fskitwire.OpRemove, Dir: 2, Name: name("z"), Type: fskitwire.TypeFile}, nil)
 	if got := parent(a, hg); got != float64(0) {
 		t.Fatalf("a detached handle has the parent %v after another remove, want 0", got)
+	}
+}
+
+// A continuation that a forget overtakes after its ownership check answers ESTALE, as a request after the forget
+// does, and never EBADCOOKIE.
+func TestForgetOvertakingAContinuationAnswersESTALE(t *testing.T) {
+	t.Parallel()
+	d := startDaemon(t, nil)
+	cl := newClient(t, d.dial())
+	cl.hello()
+	nd := cl.ok(fskitwire.Request{Op: fskitwire.OpCreate, Dir: 2, Type: fskitwire.TypeDir, Name: name("nd")}, nil).node()
+	for _, n := range []string{"p", "q"} {
+		cl.ok(fskitwire.Request{Op: fskitwire.OpCreate, Dir: nd, Type: fskitwire.TypeFile, Name: name(n)}, nil)
+	}
+	for range 300 {
+		h := lookup(cl, 2, "nd")
+		first := page(cl, h, 0, 0)
+		next := cl.start(fskitwire.Request{Op: fskitwire.OpReadDir, Node: h, Cookie: 1,
+			Verifier: uint64(first.hdr["verifier"].(float64)), Budget: 25}, nil)
+		gone := cl.start(fskitwire.Request{Op: fskitwire.OpForget, Node: h}, nil)
+		if got := wait(t, next).hdr["err"]; got == "EBADCOOKIE" {
+			t.Fatalf("a continuation that a forget overtook answers %v, want ESTALE", got)
+		}
+		wait(t, gone)
+	}
+}
+
+// Close ends the requests of every connection. A request that waits for a slot of a full connection is never
+// started, though a running request that returns frees the slot.
+func TestCloseDoesNotStartRequestsThatWaitForASlot(t *testing.T) {
+	t.Parallel()
+	const slots = 32
+	var reads atomic.Int32
+	var armed atomic.Bool
+	entered, release := make(chan struct{}, slots+1), make(chan struct{})
+	d := startDaemon(t, func(p merged.Point) {
+		if p == merged.PointRead && armed.Load() {
+			reads.Add(1)
+			entered <- struct{}{}
+			<-release
+		}
+	})
+	setup := newClient(t, d.dial())
+	setup.hello()
+	nd := setup.ok(fskitwire.Request{Op: fskitwire.OpCreate, Dir: 2, Type: fskitwire.TypeDir, Name: name("nd")}, nil).node()
+	setup.ok(fskitwire.Request{Op: fskitwire.OpCreate, Dir: nd, Type: fskitwire.TypeFile, Name: name("p")}, nil)
+	cl := newClient(t, d.dial())
+	cl.hello()
+	nd = lookup(cl, 2, "nd")
+	armed.Store(true)
+	for range slots + 1 {
+		cl.start(fskitwire.Request{Op: fskitwire.OpReadDir, Node: nd, Budget: 25}, nil)
+	}
+	for range slots {
+		recv(t, entered)
+	}
+	closed := make(chan struct{})
+	go func() { d.srv.Close(); close(closed) }()
+	recv(t, cl.ended)
+	close(release)
+	recv(t, closed)
+	if n := reads.Load(); n != slots {
+		t.Fatalf("%d requests ran, want the %d that held a slot when Close began", n, slots)
 	}
 }

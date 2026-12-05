@@ -63,6 +63,12 @@ const (
 	PointProbed Point = "probed"
 	// PointRead follows the entry that a probe read from the store and precedes the read of its attributes.
 	PointRead Point = "read"
+	// PointParent follows the read of the parent of a node and precedes the read of its attributes.
+	PointParent Point = "parent"
+	// PointListing follows the lookup of the directory of a listing and precedes its read of the store sequence.
+	PointListing Point = "listing"
+	// PointPromoted follows the commit of a promotion and precedes the record of its unodes. FS.mu is held.
+	PointPromoted Point = "promoted"
 	// PointHashing follows the snapshot of Changes and precedes the hashing.
 	PointHashing Point = "hashing"
 	// PointHeld follows the snapshot of the last pass of Changes, which holds the writers off.

@@ -149,6 +149,8 @@ type client struct {
 	c       net.Conn
 	next    uint64
 	pending chan map[uint64]chan reply
+	// ended closes when the connection no longer yields answers.
+	ended chan struct{}
 }
 
 type reply struct {
@@ -158,13 +160,14 @@ type reply struct {
 
 func newClient(t *testing.T, c net.Conn) *client {
 	t.Helper()
-	cl := &client{t: t, c: c, pending: make(chan map[uint64]chan reply, 1)}
+	cl := &client{t: t, c: c, pending: make(chan map[uint64]chan reply, 1), ended: make(chan struct{})}
 	cl.pending <- map[uint64]chan reply{}
 	go cl.readLoop()
 	return cl
 }
 
 func (cl *client) readLoop() {
+	defer close(cl.ended)
 	for {
 		h, b, err := fskitwire.ReadFrame(cl.c)
 		if err != nil {

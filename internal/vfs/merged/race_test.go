@@ -2,8 +2,10 @@ package merged_test
 
 import (
 	"errors"
+	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -354,4 +356,92 @@ func TestRenameOfAnUpperEntryOntoItselfReadsNoBase(t *testing.T) {
 	if err := x.fs.Rename(t.Context(), d, "upper", d, "upper"); err != nil {
 		t.Fatalf("rename of d/upper onto itself answered %v", err)
 	}
+}
+
+// A promotion commits to the store and then records the unode of its directory. A listing that reads the
+// sequence between the two must not pair the new sequence with the base entries: one sequence names one listing.
+func TestOneSequenceNamesOneListing(t *testing.T) {
+	t.Parallel()
+	x := newFx(t, map[string]string{"d/keep": "k"})
+	d := x.walk("d").Handle
+	list := func() (uint64, string) {
+		es, seq, err := x.fs.ReadDirSeq(t.Context(), d)
+		ok(t, err)
+		var names []string
+		for _, e := range es {
+			names = append(names, e.Name)
+		}
+		slices.Sort(names)
+		return seq, strings.Join(names, ",")
+	}
+	type listed struct {
+		seq uint64
+		sig string
+	}
+	got, ready, resume := make(chan listed, 1), make(chan struct{}), make(chan struct{})
+	var armed atomic.Bool
+	armed.Store(true)
+	x.hook = func(p merged.Point) {
+		switch p {
+		case merged.PointListing:
+			if armed.CompareAndSwap(true, false) {
+				close(ready)
+				<-resume
+			}
+		case merged.PointPromoted:
+			close(resume)
+			for range 20000 {
+				if len(got) > 0 {
+					return
+				}
+				runtime.Gosched()
+			}
+		}
+	}
+	go func() { seq, sig := list(); got <- listed{seq, sig} }()
+	<-ready
+	_, err := x.fs.Create(t.Context(), d, "new", 0o644)
+	ok(t, err)
+	mid := <-got
+	if seq, sig := list(); seq == mid.seq && sig != mid.sig {
+		t.Fatalf("sequence %d answered %q during the promotion and %q after it", seq, mid.sig, sig)
+	}
+}
+
+// A parent that a rename-out, a forget and an rmdir remove right after Parent captured it is still the parent that
+// Parent reports: the node was in it when the call began.
+func TestParentSurvivesItsRemovalDuringTheCall(t *testing.T) {
+	t.Parallel()
+	x := newFx(t, map[string]string{"k": "v"})
+	p, err := x.fs.Mkdir(t.Context(), merged.RootHandle, "p", 0o755)
+	ok(t, err)
+	c, err := x.fs.Create(t.Context(), p.Handle, "c", 0o644)
+	ok(t, err)
+	var armed atomic.Bool
+	armed.Store(true)
+	moved := make(chan error, 1)
+	x.hook = func(pt merged.Point) {
+		if pt != merged.PointParent || !armed.CompareAndSwap(true, false) {
+			return
+		}
+		go func() {
+			err := x.fs.Rename(t.Context(), p.Handle, "c", merged.RootHandle, "c2")
+			if err == nil {
+				x.fs.Forget(p.Handle)
+				err = x.fs.Rmdir(t.Context(), merged.RootHandle, "p")
+			}
+			moved <- err
+		}()
+		for range 20000 {
+			if len(moved) > 0 {
+				return
+			}
+			runtime.Gosched()
+		}
+	}
+	id, err := x.fs.Parent(c.Handle)
+	if err != nil || id == 0 {
+		t.Fatalf("Parent answered %d, %v for a node whose parent was removed during the call", id, err)
+	}
+	ok(t, <-moved)
 }

@@ -95,8 +95,14 @@ func (c *conn) readdir(req fskitwire.Request) any {
 		if err := c.publish(listKey{c, h, verifier}, l); err != nil {
 			return failure(req.ID, err)
 		}
-	} else if l = c.s.lists.listing(listKey{c, h, verifier}); l == nil || req.Cookie > uint64(len(l.entries)) {
-		return fail(req.ID, fskitwire.EBADCOOKIE, "no listing holds the cookie")
+	} else {
+		l, err = c.continued(listKey{c, h, verifier})
+		switch {
+		case err != nil:
+			return failure(req.ID, err)
+		case l == nil || req.Cookie > uint64(len(l.entries)):
+			return fail(req.ID, fskitwire.EBADCOOKIE, "no listing holds the cookie")
+		}
 	}
 	ans := fskitwire.ReadDirAnswer{ID: req.ID, Verifier: verifier, Entries: []fskitwire.DirEntry{}}
 	attrs, budget := len(req.Want) > 0, min(req.Budget, maxBudget)

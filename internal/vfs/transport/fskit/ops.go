@@ -39,7 +39,16 @@ func (c *conn) publish(k listKey, l *listing) error {
 	return nil
 }
 
-// parentOf is the file ID of the directory that holds the node of h, which the root has as 1.
+// continued reads under the lock that forget takes, so a forgotten handle answers ESTALE and not EBADCOOKIE.
+func (c *conn) continued(k listKey) (*listing, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, held := c.items[k.h]; !held {
+		return nil, syscall.ESTALE
+	}
+	return c.s.lists.listing(k), nil
+}
+
 func (c *conn) parentOf(h merged.Handle) (uint64, error) {
 	if h == merged.RootHandle {
 		return 1, nil

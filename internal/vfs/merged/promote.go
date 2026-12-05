@@ -78,6 +78,7 @@ func (f *FS) promoted(nodes []*node, do func(tx *upperstore.Tx, ref func(*node) 
 	if len(tx.Unodes) != len(p.nodes) {
 		return nil
 	}
+	f.at(PointPromoted)
 	for i, n := range p.nodes {
 		if err := f.adopt(n, tx.Unodes[i], p.steps[i].Pin); err != nil {
 			return err

@@ -35,6 +35,10 @@ type Options struct {
 type Transport struct {
 	o Options
 
+	ctx  context.Context
+	stop context.CancelFunc
+	wg   sync.WaitGroup
+
 	mu   sync.Mutex
 	held map[string]*Attachment
 }
@@ -46,7 +50,14 @@ func New(o Options) *Transport {
 	if o.SyncFS == nil {
 		o.SyncFS = syncFS
 	}
-	return &Transport{o: o, held: map[string]*Attachment{}}
+	ctx, stop := context.WithCancel(context.Background())
+	return &Transport{o: o, ctx: ctx, stop: stop, held: map[string]*Attachment{}}
+}
+
+// Close stops the goroutines that finish parked rollbacks. A parked attachment keeps its mount and state.
+func (t *Transport) Close() {
+	t.stop()
+	t.wg.Wait()
 }
 
 var (
@@ -111,17 +122,41 @@ func (t *Transport) Attach(ctx context.Context, w transport.Workspace) (transpor
 	a := &Attachment{Attachment: inner.(*direct.Attachment), mnt: t.o.Mounter, syncFS: t.o.SyncFS, path: w.Target,
 		stateDir: w.StateDir, url: "motte://" + workspaceName(w), clk: clock.Or(w.Clock)}
 	if err := a.start(ctx, t.socket(w)); err != nil {
-		rctx, stop := context.WithTimeout(context.WithoutCancel(ctx), mountTimeout)
+		rctx, stop := a.bounded(context.WithoutCancel(ctx), mountTimeout)
 		defer stop()
 		if derr := a.Detach(rctx); derr != nil {
-			t.mu.Lock()
-			t.held[w.StateDir] = a
-			t.mu.Unlock()
+			t.park(w.StateDir, a)
 			err = errors.Join(err, derr)
 		}
 		return nil, err
 	}
 	return a, nil
+}
+
+func (t *Transport) park(dir string, a *Attachment) {
+	t.mu.Lock()
+	t.held[dir] = a
+	t.mu.Unlock()
+	t.wg.Add(1)
+	go func() {
+		defer t.wg.Done()
+		err := a.retry(t.ctx, time.Time{}, func(ctx context.Context) error {
+			c, done := a.bounded(ctx, mountTimeout)
+			defer done()
+			return a.Detach(c)
+		})
+		if err == nil {
+			t.unpark(dir, a)
+		}
+	}()
+}
+
+func (t *Transport) unpark(dir string, a *Attachment) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.held[dir] == a {
+		delete(t.held, dir)
+	}
 }
 
 func (t *Transport) finishHeld(ctx context.Context, dir string) error {
@@ -134,9 +169,7 @@ func (t *Transport) finishHeld(ctx context.Context, dir string) error {
 	if err := a.Detach(ctx); err != nil {
 		return err
 	}
-	t.mu.Lock()
-	delete(t.held, dir)
-	t.mu.Unlock()
+	t.unpark(dir, a)
 	return nil
 }
 
@@ -204,12 +237,18 @@ func (a *Attachment) stop() {
 // mountAt mounts the volume at dir, which holds no mount of this attachment, and waits until dir can be read. A
 // failure after the mount leaves it mounted, as the record says.
 func (a *Attachment) mountAt(ctx context.Context, dir string) error {
-	if err := a.mnt.Mount(ctx, a.url, dir); err != nil {
-		return err
+	err := a.mnt.Mount(ctx, a.url, dir)
+	if err != nil {
+		if up, terr := a.mnt.Mounted(dir); terr == nil && !up {
+			return err
+		}
 	}
 	a.mu.Lock()
 	a.path, a.mounted = dir, true
 	a.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	return a.waitReadable(ctx, dir)
 }
 
@@ -233,25 +272,37 @@ func (a *Attachment) unmountLocked(ctx context.Context) error {
 }
 
 func (a *Attachment) waitReadable(ctx context.Context, dir string) error {
-	deadline := a.clk.Now().Add(mountTimeout)
+	rctx, done := a.bounded(ctx, mountTimeout)
+	defer done()
 	for {
 		up, err := a.mnt.Mounted(dir)
 		if err != nil {
 			return err
 		}
-		if up && a.mnt.Readable(ctx, dir) == nil {
+		if up && a.mnt.Readable(rctx, dir) == nil {
 			return nil
 		}
-		if err := ctx.Err(); err != nil {
-			return err
+		if err := rctx.Err(); err != nil {
+			return a.expired(ctx, err, dir)
 		}
-		if !a.clk.Now().Before(deadline) {
-			return transport.Wrap(transport.ErrUnavailable, "%s is not readable after %s", dir, mountTimeout)
-		}
-		if err := clock.Wait(ctx, a.clk, mountPoll); err != nil {
-			return err
+		if err := clock.Wait(rctx, a.clk, mountPoll); err != nil {
+			return a.expired(ctx, err, dir)
 		}
 	}
+}
+
+// bounded returns a context that ends with ctx or when the injected clock passes d, so a blocked call leaves at d.
+func (a *Attachment) bounded(ctx context.Context, d time.Duration) (context.Context, func()) {
+	c, cancel := context.WithCancel(ctx)
+	t := a.clk.AfterFunc(d, cancel)
+	return c, func() { t.Stop(); cancel() }
+}
+
+func (a *Attachment) expired(ctx context.Context, err error, dir string) error {
+	if ctx.Err() != nil {
+		return err
+	}
+	return transport.Wrap(transport.ErrUnavailable, "%s is not readable after %s", dir, mountTimeout)
 }
 
 func (a *Attachment) Path() string {
