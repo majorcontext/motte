@@ -2,7 +2,6 @@ use std::collections::{HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 use futures::{StreamExt as _, TryStreamExt as _};
 use jj_cli::cli_util::{CommandHelper, WorkspaceCommandHelper};
@@ -17,21 +16,13 @@ use motte_jj::backend::NativeBackend;
 use motte_jj::ctl::{Code, CtlClient, ObjectStore, StoreError};
 use motte_jj::head_index;
 use motte_jj::stores::{
-    MIRROR_BUDGET, Mirrored, RESTORE_LIST_MAX, RestoreList, clear_drained, flushed_set,
-    get_restore_list, merge_remote, put_ops, put_restore_list, put_shallow, read_heads,
-    read_unsynced, settle, within,
+    RESTORE_LIST_MAX, RestoreList, flushed_set, get_restore_list, put_ops, put_restore_list,
+    put_shallow, read_heads,
 };
 use motte_jj::wc::materialized_tree;
 
 use crate::restore_cmd::REBUILDING;
 use crate::{cmd_err, daemon};
-
-#[derive(clap::Args, Clone, Debug)]
-pub(crate) struct SyncArgs {
-    /// Do nothing unless an update left the remote op heads behind
-    #[arg(long)]
-    if_unsynced: bool,
-}
 
 /// A flush publishes again when an agent command moved the op head meanwhile, up to this many tries.
 const FLUSH_TRIES: usize = 3;
@@ -48,11 +39,6 @@ pub(crate) struct FlushArgs {
     /// Operation to rebuild from [default: the single remote op head]
     #[arg(long)]
     op: Option<String>,
-    /// Rebuild although the daemon lists operations that never reached the remote op heads, or
-    /// the remote op head names an operation that the store lacks: the rebuild loses them. The control plane passes it on the
-    /// final save before a stop, never on a timer.
-    #[arg(long)]
-    accept_lost_ops: bool,
 }
 
 /// Set for the copy of the command that runs after a rebuild, so that a rebuild that left no repo
@@ -84,16 +70,7 @@ async fn rebuild_and_flush(
     std::fs::create_dir_all(&jj_root).map_err(cmd_err)?;
     let jj_root = std::fs::canonicalize(jj_root).map_err(cmd_err)?;
     let op = args.op.as_deref();
-    let running = crate::restore_cmd::recover(
-        ui,
-        helper,
-        &mount,
-        &jj_root,
-        &sock,
-        op,
-        args.accept_lost_ops,
-    )
-    .await?;
+    let running = crate::restore_cmd::recover(ui, helper, &mount, &jj_root, &sock, op).await?;
     let fd = std::os::fd::AsRawFd::as_raw_fd(&running);
     let mut child = std::process::Command::new(std::env::current_exe().map_err(cmd_err)?);
     child.args(std::env::args_os().skip(1)).env(REBUILT, "1");
@@ -309,9 +286,8 @@ pub(crate) struct Published {
     pub index: Option<head_index::HeadIndex>,
 }
 
-/// Stores the op log and the working copy of the loaded head, sets the remote op head to it and
-/// deletes the unsynced marker and reports the head and the mount commit to the control plane
-/// through the daemon. Under the op-heads lock it checks that no writer moved the local head;
+/// Stores the op log and the working copy of the loaded head, makes it a remote op head and
+/// reports the head and the mount commit to the control plane through the daemon. Under the op-heads lock it checks that no writer moved the local head;
 /// `None` means one did, and nothing was set. A failed report fails the command only when
 /// `report_fails_command` is set: a flush has stored everything by then, and its caller records the
 /// result itself when `reported` is false.
@@ -367,7 +343,6 @@ pub(crate) async fn publish(
         return Ok(None);
     }
     let generation = set_remote_head(ctl, &head)?;
-    clear_drained(ws.repo_path(), std::slice::from_ref(&head));
     let reported = match ctl.set_workspace(&head, &commit, generation) {
         Ok(taken) => taken,
         Err(e) if !report_fails_command => {
@@ -450,105 +425,6 @@ async fn restore_list(
     Ok(RestoreList { ops, commits })
 }
 
-/// Drains the op log at every local head, not only the loaded one. Under the op-heads lock it
-/// merges the local heads into the remote ones and deletes the unsynced marks; a writer that skips
-/// the lock (jj op abandon, jj op integrate) can still race the marks, and the local heads are
-/// reread after the remote read for that reason. Past the mirror budget it leaves the marks and
-/// drains nothing.
-pub(crate) async fn sync(
-    ui: &mut Ui,
-    helper: &CommandHelper,
-    args: SyncArgs,
-) -> Result<(), CommandError> {
-    if !helper
-        .global_args()
-        .at_operation
-        .as_deref()
-        .is_some_and(is_operation_id)
-    {
-        return Err(cmd_err("pass --at-operation=<operation id>"));
-    }
-    let ws = helper.workspace_helper_no_snapshot(ui).await?;
-    let repo_path = ws.repo_path().to_owned();
-    if args.if_unsynced && read_unsynced(&repo_path).is_ok_and(|set| set.is_empty()) {
-        writeln!(ui.stdout(), "{}", serde_json::json!({"drained": false}))?;
-        return Ok(());
-    }
-    let ctl = Arc::new(daemon(&repo_path).map_err(cmd_err)?);
-    let drained = drain(&ws, ctl, &repo_path).await?;
-    match drained {
-        Mirrored::Done(op) => writeln!(
-            ui.stdout(),
-            "{}",
-            serde_json::json!({"drained": true, "op": op})
-        )?,
-        Mirrored::Behind => writeln!(ui.stdout(), "{}", serde_json::json!({"drained": false}))?,
-        Mirrored::Unsupported => return Err(cmd_err("the daemon has no op heads")),
-    }
-    Ok(())
-}
-
-/// A concrete operation id, which jj loads without resolving the op heads: `@` and the revset
-/// operators on it merge divergent heads by writing an operation.
-fn is_operation_id(arg: &str) -> bool {
-    arg.len() >= 12 && arg.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Uploads the op log, then merges the local heads into the remote ones under the lock. A store
-/// failure or a spent budget leaves the marks and is `Behind`; a lost claim is an error.
-async fn drain(
-    ws: &WorkspaceCommandHelper,
-    ctl: Arc<CtlClient>,
-    repo_path: &Path,
-) -> Result<Mirrored<String>, CommandError> {
-    let store = ws.repo().op_heads_store().clone();
-    let uploaded = async {
-        let pending = unflushed_of(ws.repo(), repo_path, &read_heads(repo_path)?).await?;
-        put_ops(&ctl, repo_path, &pending, None)
-    }
-    .await;
-    match settle(uploaded).map_err(cmd_err)? {
-        Mirrored::Done(()) => {}
-        Mirrored::Behind => return Ok(Mirrored::Behind),
-        Mirrored::Unsupported => return Ok(Mirrored::Unsupported),
-    }
-    let _lock = store.lock().await.map_err(cmd_err)?;
-    let deadline = Instant::now() + MIRROR_BUDGET;
-    let (repo, path) = (ws.repo().clone(), repo_path.to_owned());
-    let done = within(deadline, move || {
-        let upload = |heads: &[String]| {
-            let ids: Vec<OperationId> =
-                heads.iter().filter_map(OperationId::try_from_hex).collect();
-            let pending = pollster::block_on(unflushed(&repo, &path, &ids)).map_err(|e| {
-                StoreError::Local(format!("cannot list the unflushed operations: {}", e.error))
-            })?;
-            put_ops(&ctl, &path, &pending, Some(deadline))
-        };
-        merge_remote(&ctl, &path, || read_heads(&path), upload, deadline)
-    })
-    .map_err(cmd_err)?;
-    Ok(match done {
-        Mirrored::Done(swapped) => {
-            clear_drained(repo_path, &swapped);
-            Mirrored::Done(swapped.first().cloned().unwrap_or_default())
-        }
-        Mirrored::Behind => Mirrored::Behind,
-        Mirrored::Unsupported => Mirrored::Unsupported,
-    })
-}
-
-/// `unflushed` for heads in hex, with a load failure as a store error that settles as behind.
-async fn unflushed_of(
-    repo: &jj_lib::repo::ReadonlyRepo,
-    repo_path: &Path,
-    heads: &[String],
-) -> Result<Vec<(String, String)>, StoreError> {
-    let ids: Vec<OperationId> = heads.iter().filter_map(OperationId::try_from_hex).collect();
-    unflushed(repo, repo_path, &ids).await.map_err(|e| {
-        StoreError::Local(format!("cannot list the unflushed operations: {}", e.error))
-    })
-}
-
 /// The operations reachable from `heads` that the flushed file does not list, each with its view.
 async fn unflushed(
     repo: &jj_lib::repo::ReadonlyRepo,
@@ -572,20 +448,19 @@ async fn unflushed(
     Ok(pending)
 }
 
-/// Sets the remote op heads to `head`, rereading them when another writer wins the swap, and returns
-/// the generation under which `head` is the remote head: the one of the swap, which only grows.
+/// Makes `head` one of the remote op heads, adding it to the heads that are there and rereading
+/// them when another writer wins the swap, and returns the generation under which `head` is a
+/// remote head: the one of the swap, which only grows. It never removes the head of another
+/// writer.
 fn set_remote_head(ctl: &CtlClient, head: &str) -> Result<i64, CommandError> {
-    if let Some((generation, heads)) = ctl.last_opheads()
-        && heads == [head]
-    {
-        return Ok(generation);
-    }
     loop {
         let (generation, heads) = ctl.opheads(None).map_err(cmd_err)?;
-        if heads == [head] {
+        if heads.iter().any(|h| h == head) {
             return Ok(generation);
         }
-        match ctl.opheads(Some((generation, &[head.to_owned()]))) {
+        let mut next = heads;
+        next.push(head.to_owned());
+        match ctl.opheads(Some((generation, &next))) {
             Ok((swapped, _)) => return Ok(swapped),
             Err(e) if e.is(&Code::GenerationConflict) => {}
             Err(e) => return Err(cmd_err(e)),

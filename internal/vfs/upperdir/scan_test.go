@@ -67,7 +67,7 @@ func TestScanShapes(t *testing.T) {
 		{"redirect to an absent path", []string{"r x /nowhere", "f x/u"}, []Entry{f("x/u")}},
 		{"redirect with no entries", []string{"r x /nowhere"}, []Entry{dir("x")}},
 		{"redirect outside the tree", []string{"r x /../etc"}, []Entry{dir("x")}},
-		{"reserved root names", []string{"l .jj", "f .jj-unsynced", "f .jj-unsynced.new", "d .git", "f .git/HEAD", "w .git2", "d sub", "d sub/.git", "f sub/.git/x"},
+		{"reserved root names", []string{"l .jj", "d .git", "f .git/HEAD", "w .git2", "d sub", "d sub/.git", "f sub/.git/x"},
 			[]Entry{f("sub/.git/x")}},
 		{"moved directory keeps the executable bit of base leaves", []string{"w a", "r y /a"}, []Entry{del("a"), fo("y/1", "a/1"), fxo("y/2", "a/2")}},
 	} {

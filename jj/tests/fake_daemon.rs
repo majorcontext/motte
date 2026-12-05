@@ -14,7 +14,7 @@ use gix::objs::Kind;
 use jj_lib::object_id::ObjectId as _;
 use motte_jj::backend::NativeBackend;
 use motte_jj::ctl::{Code, CtlClient, ObjectStore, hash_object};
-use motte_jj::stores::{clear_drained, merge_remote, mirror, put_ops, read_heads, update_unsynced};
+use motte_jj::stores::{mirror, put_ops};
 
 fn blobs(n: usize) -> Vec<Vec<u8>> {
     (0..n).map(|i| format!("blob {i}\n").into_bytes()).collect()
@@ -486,7 +486,7 @@ fn changes_takes_the_old_side_from_the_target_when_it_differs_from_the_mount_bas
         &["log", "-r", "@-", "--no-graph", "-T", "commit_id"],
     );
     let mut st = f.daemon.state.lock().unwrap();
-    let raw = st.objects[committed.trim()].1.clone();
+    let raw = st.objects[&committed[..40]].1.clone();
     st.base_tree = String::from_utf8(raw[5..45].to_vec()).unwrap();
     st.entries = vec![serde_json::json!({"path": "b", "kind": "file"})];
     drop(st);
@@ -782,140 +782,12 @@ fn a_worker_past_its_deadline_makes_no_daemon_call() {
     let late = std::time::Instant::now();
     let pending = [("x".to_owned(), "x".to_owned())];
     let puts = put_ops(&c, repo.path(), &pending, Some(late));
-    let merge = merge_remote(
-        &c,
-        repo.path(),
-        || Ok(vec!["head".to_owned()]),
-        |_| Ok(()),
-        late,
-    );
     let swap = mirror(&c, (1, vec![]), &[], &["head".to_owned()], late);
     let calls = (d.ops("putop"), d.ops("opheads"));
     let spent = |e: Option<motte_jj::ctl::StoreError>| {
         e.is_some_and(|e| e.to_string().contains("budget ran out"))
     };
-    assert!(spent(puts.err()) && spent(merge.err()) && spent(swap.err()) && calls == (0, 0));
-    let soon = std::time::Instant::now() + std::time::Duration::from_millis(50);
-    let slow = |_: &[String]| {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        Ok(())
-    };
-    let during = merge_remote(&c, repo.path(), || Ok(vec!["head".to_owned()]), slow, soon);
-    assert!(spent(during.err()) && d.ops("opheads") == 0);
-}
-
-#[test]
-fn a_drain_rereads_the_local_heads_after_the_remote_read() {
-    let d = FakeDaemon::start(true);
-    let c = CtlClient::new(d.path());
-    let repo = tempfile::tempdir().unwrap();
-    let ops = repo.path().join("op_store").join("operations");
-    std::fs::create_dir_all(&ops).unwrap();
-    for op in ["a", "b"] {
-        std::fs::write(ops.join(op), b"x").unwrap();
-    }
-    d.state.lock().unwrap().opheads = Some((1, vec!["b".to_owned()]));
-    let mut reads = 0;
-    let local = || {
-        reads += 1;
-        Ok(vec![(if reads == 1 { "a" } else { "b" }).to_owned()])
-    };
-    let mut uploads = vec![];
-    let upload = |heads: &[String]| {
-        let generation = d.state.lock().unwrap().opheads.clone().unwrap().0;
-        uploads.push((heads.to_vec(), generation));
-        Ok(())
-    };
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let swapped = merge_remote(&c, repo.path(), local, upload, until).unwrap();
-    assert_eq!(c.opheads(None).unwrap().1, ["b"]);
-    assert_eq!(swapped, ["b"]);
-    assert_eq!(
-        uploads,
-        [(vec!["a".to_owned()], 1), (vec!["b".to_owned()], 1)]
-    );
-}
-
-#[test]
-fn a_drain_keeps_the_marks_it_did_not_swap_in() {
-    let repo = tempfile::tempdir().unwrap();
-    let heads = repo.path().join("op_heads").join("heads");
-    std::fs::create_dir_all(&heads).unwrap();
-    for h in ["a", "b", "c"] {
-        std::fs::write(heads.join(h), b"").unwrap();
-    }
-    let marks = repo.path().join("motte_unsynced");
-    std::fs::write(&marks, "a\nb\ngone\n").unwrap();
-    clear_drained(repo.path(), &["a".to_owned(), "c".to_owned()]);
-    assert_eq!(std::fs::read_to_string(&marks).unwrap(), "b\n");
-    clear_drained(repo.path(), &["b".to_owned()]);
-    assert!(!marks.exists());
-    std::fs::write(&marks, "b\n").unwrap();
-    std::fs::remove_dir_all(repo.path().join("op_heads")).unwrap();
-    clear_drained(repo.path(), &["b".to_owned()]);
-    let d = FakeDaemon::start(true);
-    let (c, until) = (
-        CtlClient::new(d.path()),
-        std::time::Instant::now() + std::time::Duration::from_secs(5),
-    );
-    let merge = merge_remote(
-        &c,
-        repo.path(),
-        || read_heads(repo.path()),
-        |_| Ok(()),
-        until,
-    );
-    assert!(marks.exists() && merge.is_err() && d.ops("opheads") == 0);
-}
-
-#[test]
-fn concurrent_edits_of_the_marker_lose_no_mark() {
-    let repo = tempfile::tempdir().unwrap();
-    let heads = repo.path().join("op_heads").join("heads");
-    std::fs::create_dir_all(&heads).unwrap();
-    let names = |p: char| {
-        (0..200)
-            .map(move |i| format!("{p}{i:03x}"))
-            .collect::<Vec<_>>()
-    };
-    for h in names('a').into_iter().chain(names('b')) {
-        std::fs::write(heads.join(h), b"").unwrap();
-    }
-    std::fs::write(heads.join("ff"), b"").unwrap();
-    let dir = repo.path();
-    let done = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|s| {
-        let writers: Vec<_> = ['a', 'b', 'c']
-            .map(|p| {
-                let heads = &heads;
-                s.spawn(move || {
-                    for h in names(p) {
-                        if p == 'c' {
-                            std::fs::write(heads.join(&h), b"").unwrap();
-                        }
-                        update_unsynced(dir, &[], Some(&h));
-                    }
-                })
-            })
-            .into();
-        s.spawn(|| {
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                clear_drained(dir, &["ff".to_owned()]);
-            }
-        });
-        for w in writers {
-            w.join().unwrap();
-        }
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-    });
-    let marks = std::fs::read_to_string(repo.path().join("motte_unsynced")).unwrap();
-    let missing: Vec<_> = names('a')
-        .into_iter()
-        .chain(names('b'))
-        .chain(names('c'))
-        .filter(|h| !marks.lines().any(|l| l == h))
-        .collect();
-    assert!(missing.is_empty(), "lost marks: {missing:?}");
+    assert!(spent(puts.err()) && spent(swap.err()) && calls == (0, 0));
 }
 
 #[test]

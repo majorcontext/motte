@@ -1,4 +1,4 @@
-//! `jj motte` init, flush, sync, restore and attach, driven through the built binary against the
+//! `jj motte` init, flush, restore and attach, driven through the built binary against the
 //! fake daemon that `tests/fixtures.rs` checks against the contract. Each test names the failure
 //! it catches.
 
@@ -9,7 +9,6 @@ use std::path::PathBuf;
 
 use common::{FakeDaemon, Fixture, Workspace, write_tree};
 use motte_jj::head_index;
-use motte_jj::stores::{MIRROR_FILE, read_mirror};
 use serde_json::Value;
 
 fn files() -> BTreeMap<&'static str, &'static str> {
@@ -269,86 +268,134 @@ fn a_command_stores_its_operation_and_view_before_the_remote_op_head_names_them(
     assert!(st.swapped_unstored.is_empty(), "{:?}", st.swapped_unstored);
 }
 
-/// Catches an op head swap that goes ahead when the operation could not be stored.
+fn newest_operation_file(ws: &Workspace) -> String {
+    let dir = ws.jj_root.join(".jj/repo/op_store/operations");
+    let newest = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .max_by_key(|e| e.metadata().unwrap().modified().unwrap())
+        .unwrap();
+    newest.file_name().into_string().unwrap()
+}
+
+fn local_heads(ws: &Workspace) -> Vec<String> {
+    let mut heads: Vec<String> = std::fs::read_dir(ws.jj_root.join(".jj/repo/op_heads/heads"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
+    heads.sort();
+    heads
+}
+
+/// Catches a command that succeeds, or moves its local head, when the daemon cannot store its
+/// operation or swap the op heads: the remote head is the truth, and a command whose update did not
+/// reach it did not happen.
 #[test]
-fn a_command_whose_operation_cannot_be_stored_leaves_the_remote_op_head_and_marks_it() {
+fn a_command_whose_operation_cannot_be_stored_or_swapped_fails_and_moves_no_head() {
+    for op in ["putop", "opheads"] {
+        let f = Fixture::with(FakeDaemon::full());
+        let ws = f.workspace(&files(), &[]);
+        let first = flush(&f, &ws)["op"].as_str().unwrap().to_owned();
+        f.daemon
+            .state
+            .lock()
+            .unwrap()
+            .failing
+            .insert(op.into(), "store_unavailable".into());
+        let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "y"], &[]);
+        f.daemon.state.lock().unwrap().failing.clear();
+        assert!(!ok, "{op}: a store failure must fail the command: {text}");
+        assert_eq!(
+            local_heads(&ws),
+            std::slice::from_ref(&first),
+            "{op}: the local head moved"
+        );
+        assert_eq!(
+            f.daemon.state.lock().unwrap().opheads.clone().unwrap().1,
+            [first],
+            "{op}"
+        );
+    }
+}
+
+/// Catches a local head that is not reconciled with the remote one: a crash between the swap and
+/// the local write leaves the remote ahead, and the next command must run on the remote head.
+#[test]
+fn a_command_reconciles_the_local_heads_with_a_remote_head_that_is_ahead() {
     let f = Fixture::with(FakeDaemon::full());
     let ws = f.workspace(&files(), &[]);
     let first = flush(&f, &ws)["op"].as_str().unwrap().to_owned();
-    f.daemon
-        .state
-        .lock()
-        .unwrap()
-        .failing
-        .insert("putop".into(), "store_unavailable".into());
-    let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "y"], &[]);
-    assert!(ok, "a store failure must not fail the command: {text}");
-    let heads = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
+    f.jj(&ws.mount, &["describe", "-m", "y"]);
+    let ahead = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
+    assert_ne!(ahead, std::slice::from_ref(&first));
+    let heads = ws.jj_root.join(".jj/repo/op_heads/heads");
+    std::fs::remove_file(heads.join(&ahead[0])).unwrap();
+    std::fs::write(heads.join(&first), b"").unwrap();
+    let log = f.jj(&ws.mount, &["op", "log", "-n1", "--no-graph", "-T", "id"]);
     assert_eq!(
-        heads,
-        [first],
-        "the remote head moved to an operation that is not stored"
+        log.trim(),
+        ahead[0],
+        "the command did not run on the remote head"
     );
-    assert_eq!(read_mirror(&ws.mount).map(|m| m.len()), Some(1));
 }
 
-/// Catches a rebuild that drops operations that never reached the remote op heads without a word:
-/// the mark lived in the lost `.jj`, so the flush passed and the work was gone.
+/// Catches a command that dies between its swap and its local write and leaves the local head
+/// ahead of the remote one, or two writers apart: at every request, the local heads are heads that
+/// the remote names or the one before.
 #[test]
-fn a_rebuild_refuses_unsynced_operations_unless_it_may_lose_them() {
-    let f = Fixture::with(FakeDaemon::full());
-    let ws = f.workspace(&files(), &[]);
-    flush(&f, &ws);
-    f.daemon
-        .state
-        .lock()
-        .unwrap()
-        .failing
-        .insert("opheads".into(), "store_unavailable".into());
-    f.jj(&ws.mount, &["describe", "-m", "never synced"]);
-    f.daemon.state.lock().unwrap().failing.clear();
-    std::fs::write(ws.mount.join("a"), "edited").unwrap();
-    f.daemon.state.lock().unwrap().entries = vec![serde_json::json!({"path": "a", "kind": "file"})];
-    std::fs::remove_dir_all(&ws.jj_root).unwrap();
-    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush"], &[]);
-    assert!(!ok && text.contains("unsynced_ops_lost"), "{text}");
-    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush", "--accept-lost-ops"], &[]);
-    assert!(ok && text.contains("motte: lost-ops"), "{text}");
-    assert_eq!(read_mirror(&ws.mount), Some(vec![]));
-    assert_stored_with_edit(&f, &ws, &parse_flush(&text), "mount2");
-}
-
-/// Catches a rebuild that reads a mount with no marker as proof that there are no
-/// unsynced operations: a shim of an older release never writes one.
-#[test]
-fn a_rebuild_of_a_mount_with_no_marker_of_the_current_format_needs_the_flag() {
-    let f = Fixture::with(FakeDaemon::full());
-    let ws = lose_jj_dir(&f, Head::Published);
-    std::fs::remove_file(ws.mount.join(MIRROR_FILE)).unwrap();
-    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush"], &[]);
-    assert!(!ok && text.contains("unsynced_ops_unknown"), "{text}");
-    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush", "--accept-lost-ops"], &[]);
-    assert!(ok, "{text}");
-}
-
-/// Catches an unsynced head that no file names: a command that dies after it wrote its local op
-/// head and before the remote op heads name it must leave the head in the marker, because the
-/// marker is what a rebuild reads when the repo dir is lost.
-#[test]
-fn a_command_that_dies_at_any_request_leaves_every_unreported_local_head_in_the_marker() {
+fn a_command_that_dies_at_any_request_never_leaves_a_local_head_ahead_of_the_remote() {
     for n in 1..8 {
         let f = Fixture::with(FakeDaemon::full());
         let ws = f.workspace(&files(), &[]);
-        flush(&f, &ws);
+        let first = flush(&f, &ws)["op"].as_str().unwrap().to_owned();
         crash_after(&f, &ws, &["describe", "-m", "y"], n);
-        let local = f.jj(&ws.mount, &["op", "log", "-n1", "--no-graph", "-T", "id"]);
         let remote = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
-        let marked = read_mirror(&ws.mount).unwrap_or_default();
-        assert!(
-            remote == [local.trim()] || marked.contains(&local.trim().to_owned()),
-            "n={n}"
-        );
+        for head in local_heads(&ws) {
+            assert!(
+                head == first || remote.contains(&head),
+                "n={n}: {head} is local only"
+            );
+        }
     }
+}
+
+/// Catches a command that rewrites many operations with one swap per operation, or in series.
+#[test]
+fn a_command_that_rewrites_many_operations_uploads_them_together_and_swaps_once() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    flush(&f, &ws);
+    for i in 0..6 {
+        f.jj(&ws.mount, &["describe", "-m", &format!("op {i}")]);
+    }
+    let swaps = f.daemon.state.lock().unwrap().swaps;
+    let puts = f.daemon.ops("putop");
+    f.jj(&ws.mount, &["op", "abandon", "@-----"]);
+    assert_eq!(f.daemon.state.lock().unwrap().swaps - swaps, 1);
+    assert!(
+        f.daemon.ops("putop") - puts >= 5,
+        "the rewritten operations were not uploaded"
+    );
+}
+
+/// Catches a head that names an operation the store lacks: an operation that a process wrote
+/// without a head update, such as one that `--no-integrate-operation` leaves, is stored by the
+/// update of a later process that integrates it.
+#[test]
+fn an_operation_that_an_earlier_process_wrote_is_stored_before_a_later_process_integrates_it() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    flush(&f, &ws);
+    f.jj(
+        &ws.mount,
+        &["describe", "--no-integrate-operation", "-m", "x"],
+    );
+    let op = newest_operation_file(&ws);
+    f.jj(&ws.mount, &["op", "integrate", &op]);
+    let st = f.daemon.state.lock().unwrap();
+    assert!(st.opheads.clone().unwrap().1.contains(&op));
+    assert!(st.op_objects.contains_key(&("operations".to_owned(), op)));
 }
 
 /// Catches a command that runs on the repo of a rebuild that did not finish: its operation would
@@ -374,122 +421,6 @@ fn a_command_other_than_the_flush_is_refused_while_a_rebuild_is_unfinished() {
             "{args:?}: {text}"
         );
     }
-}
-
-/// Catches a migration of the marker that a crash cut short: the plain heads must still count
-/// after the next command, and a rebuild must refuse to drop them.
-#[test]
-fn a_command_after_a_cut_migration_keeps_the_plain_heads_for_a_later_rebuild() {
-    let f = Fixture::with(FakeDaemon::full());
-    let ws = f.workspace(&files(), &[]);
-    flush(&f, &ws);
-    std::fs::remove_file(ws.mount.join(MIRROR_FILE)).unwrap();
-    std::fs::write(ws.jj_root.join(".jj/repo/motte_unsynced"), "ab12\n").unwrap();
-    f.daemon
-        .state
-        .lock()
-        .unwrap()
-        .failing
-        .insert("opheads".into(), "store_unavailable".into());
-    f.jj(&ws.mount, &["describe", "-m", "after the crash"]);
-    f.daemon.state.lock().unwrap().failing.clear();
-    std::fs::remove_dir_all(&ws.jj_root).unwrap();
-    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush"], &[]);
-    assert!(
-        !ok && text.contains("unsynced_ops_lost") && text.contains("ab12"),
-        "{text}"
-    );
-}
-
-/// Catches a local op head that advances when the marker cannot record it: with the marker valid
-/// and empty, a lost `.jj` then rebuilds without the flag and drops the operation unreported.
-/// Catches a local op head that advances when the marker cannot record it, or cannot be locked:
-/// with the marker valid and empty, a lost `.jj` then rebuilds without the flag and drops the
-/// operation unreported.
-#[test]
-fn a_command_whose_marker_cannot_be_written_or_locked_fails_and_leaves_the_local_op_head() {
-    let f = Fixture::with(FakeDaemon::full());
-    let ws = f.workspace(&files(), &[]);
-    flush(&f, &ws);
-    let log = ["op", "log", "-n1", "--no-graph", "-T", "id"];
-    let before = f.jj(&ws.mount, &log);
-    for blocked in [
-        ws.mount.join(".jj-unsynced.new"),
-        ws.jj_root.join(".jj/repo/motte_unsynced.lock"),
-    ] {
-        let had = std::fs::remove_file(&blocked).is_ok();
-        std::fs::create_dir(&blocked).unwrap();
-        let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "y"], &[]);
-        std::fs::remove_dir(&blocked).unwrap();
-        assert!(
-            !ok && text.contains("cannot record the head in the unsynced mark"),
-            "{blocked:?}: {text}"
-        );
-        assert_eq!(
-            f.jj(&ws.mount, &log),
-            before,
-            "the head advanced: {blocked:?} {had}"
-        );
-    }
-}
-
-/// Catches a marker that cannot be read and is replaced as if it were empty: the heads that it
-/// held would then be unreported.
-/// Catches a marker that cannot be read, or a pointer to it that cannot be read, and is replaced
-/// or bypassed as if it were absent: the heads that the marker held would then be unreported.
-#[test]
-fn a_command_whose_marker_or_pointer_cannot_be_read_fails_and_leaves_the_marker() {
-    let f = Fixture::with(FakeDaemon::full());
-    let ws = f.workspace(&files(), &[]);
-    flush(&f, &ws);
-    let marker = ws.mount.join(MIRROR_FILE);
-    let before = std::fs::read(&marker).unwrap();
-    for unreadable in [marker.clone(), ws.jj_root.join(".jj/repo/store/mount")] {
-        let mode = |m| std::os::unix::fs::PermissionsExt::from_mode(m);
-        std::fs::set_permissions(&unreadable, mode(0o000)).unwrap();
-        let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "y"], &[]);
-        std::fs::set_permissions(&unreadable, mode(0o644)).unwrap();
-        assert!(
-            !ok && text.contains("cannot record the head in the unsynced mark"),
-            "{unreadable:?}: {text}"
-        );
-        assert_eq!(std::fs::read(&marker).unwrap(), before);
-    }
-}
-
-#[test]
-fn a_sync_drains_an_op_that_a_failed_update_left_behind() {
-    let f = Fixture::with(FakeDaemon::full());
-    let ws = f.workspace(&files(), &[]);
-    let first = flush(&f, &ws)["op"].as_str().unwrap().to_owned();
-    f.daemon
-        .state
-        .lock()
-        .unwrap()
-        .failing
-        .insert("opheads".into(), "store_unavailable".into());
-    let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "y"], &[]);
-    assert!(ok, "a store failure must not fail the command: {text}");
-    assert_eq!(read_mirror(&ws.mount).map(|m| m.len()), Some(1));
-    f.daemon.state.lock().unwrap().failing.clear();
-    let head = f.jj(
-        &ws.mount,
-        &["op", "log", "-n1", "--no-graph", "-T", "id.short(12)"],
-    );
-    let at = format!("--at-operation={head}");
-    let out = f.jj(&ws.mount, &[&at, "motte", "sync", "--if-unsynced"]);
-    assert!(out.contains("\"drained\":true"), "{out}");
-    assert_eq!(read_mirror(&ws.mount), Some(vec![]));
-    let heads = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1;
-    assert_ne!(heads, [first], "the remote heads still lag");
-    let before = f.daemon.ops("opheads");
-    let out = f.jj(&ws.mount, &[&at, "motte", "sync", "--if-unsynced"]);
-    assert!(out.contains("\"drained\":false"), "{out}");
-    assert_eq!(
-        f.daemon.ops("opheads"),
-        before,
-        "a clean workspace made a daemon call"
-    );
 }
 
 /// Also catches a restore that sends the first operation and working-copy commit of the repo that
@@ -984,18 +915,18 @@ fn a_snapshot_stores_a_file_over_16_mib_in_chunks_and_names_a_file_over_256_mib(
 }
 
 #[test]
-fn a_snapshot_reads_the_remote_op_heads_once_and_swaps_them_once() {
+fn a_snapshot_swaps_the_remote_op_heads_once() {
     let f = Fixture::with(FakeDaemon::full());
     let ws = f.workspace(&files(), &[]);
     flush(&f, &ws);
     std::thread::sleep(std::time::Duration::from_millis(120));
     std::fs::write(ws.mount.join("a"), "one\n").unwrap();
     f.daemon.state.lock().unwrap().entries = vec![serde_json::json!({"path": "a", "kind": "file"})];
-    let before = f.daemon.ops("opheads");
+    let before = f.daemon.state.lock().unwrap().swaps;
     let out = f.jj_env(&ws.mount, &["motte", "snapshot"], &[]);
     let report: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
     assert_eq!(report["snapshot"], true, "{out}");
-    assert_eq!(f.daemon.ops("opheads") - before, 2, "one read, one swap");
+    assert_eq!(f.daemon.state.lock().unwrap().swaps - before, 1);
 }
 
 #[test]

@@ -135,11 +135,9 @@ pub trait ObjectStore: Send + Sync + Debug {
     }
 }
 
-/// The op heads that the last successful `opheads` call of this process saw for each socket, and
-/// the read that `prefetch_opheads` made ahead of the swap.
+/// The op heads that the last successful `opheads` call of this process saw for each socket.
 type Seen = Mutex<BTreeMap<PathBuf, (i64, Vec<String>)>>;
 static LAST_OPHEADS: Seen = Mutex::new(BTreeMap::new());
-static PREFETCHED: Seen = Mutex::new(BTreeMap::new());
 
 /// The objects that `put_deferred` holds for a daemon socket until `flush_deferred` sends them in
 /// one request. A snapshot writes its blobs, trees and commit this way, and the op store flushes
@@ -505,22 +503,6 @@ impl CtlClient {
     /// The generation and heads that this process last read or swapped, if any.
     pub fn last_opheads(&self) -> Option<(i64, Vec<String>)> {
         LAST_OPHEADS.lock().unwrap().get(&self.path).cloned()
-    }
-
-    /// Reads the remote op heads on a thread, so that the swap of the next op-heads update finds
-    /// them. A stale read only costs the swap its retry: the swap is a compare-and-swap.
-    pub fn prefetch_opheads(&self) {
-        let c = CtlClient::new(self.path.clone());
-        std::thread::spawn(move || {
-            if let Ok(seen) = c.opheads(None) {
-                PREFETCHED.lock().unwrap().insert(c.path.clone(), seen);
-            }
-        });
-    }
-
-    /// The read of `prefetch_opheads`, once.
-    pub fn take_prefetched_opheads(&self) -> Option<(i64, Vec<String>)> {
-        PREFETCHED.lock().unwrap().remove(&self.path)
     }
 
     /// Records the head operation and the mount commit of the workspace with the control plane. A

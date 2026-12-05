@@ -17,7 +17,6 @@ use motte_jj::ctl::{Code, CtlClient, ObjectStore as _, StoreError};
 use motte_jj::head_index;
 use motte_jj::stores::{
     FLUSHED_FILE, LocalOnly, RESTORE_LIST_MAX, get_restore_list, get_shallow, prefetch_ops,
-    read_mirror,
 };
 use motte_jj::trace::span;
 use motte_jj::wc::{LockedVfsWorkingCopy, conflict_markers};
@@ -139,7 +138,6 @@ pub(crate) async fn restore(
     )
     .await?;
     drop(phase);
-    motte_jj::stores::start_unsynced(&repo_path, &mount);
     if let Some(branch) = args.origin.branch()? {
         let _phase = span("jj.restore.branch");
         let base = CommitId::try_from_hex(&args.base).ok_or_else(|| cmd_err("bad commit id"))?;
@@ -184,13 +182,9 @@ pub(crate) async fn recover(
     jj_root: &Path,
     sock: &Path,
     op: Option<&str>,
-    accept_lost: bool,
 ) -> Result<std::fs::File, CommandError> {
-    if !jj_root.join(REBUILDING).exists() {
-        refuse_unsynced(mount, accept_lost)?;
-    }
     let running = begin_rebuild(mount, jj_root)?;
-    rebuild(ui, helper, mount, jj_root, sock, op, accept_lost).await?;
+    rebuild(ui, helper, mount, jj_root, sock, op).await?;
     Ok(running)
 }
 
@@ -207,10 +201,9 @@ async fn rebuild(
     jj_root: &Path,
     sock: &Path,
     op: Option<&str>,
-    accept_lost: bool,
 ) -> Result<(), CommandError> {
     let ctl = CtlClient::new(sock);
-    let Some(head) = pick_head(&ctl, op, accept_lost)? else {
+    let Some(head) = pick_head(&ctl, op)? else {
         return start_fresh(ui, helper, &ctl, mount, jj_root, sock).await;
     };
     let width = prefetch_width(None);
@@ -237,7 +230,6 @@ async fn rebuild(
         jj_root,
     )
     .await?;
-    motte_jj::stores::start_unsynced(workspace.repo_path(), mount);
     writeln!(
         ui.status(),
         "Recovered motte workspace at operation {} (working copy {})",
@@ -567,7 +559,6 @@ pub(crate) async fn attach(
     )
     .await?;
     repo_config::write(ui, helper, workspace.repo_path(), None, None, None, None)?;
-    motte_jj::stores::start_unsynced(workspace.repo_path(), &mount);
     writeln!(
         ui.status(),
         "Attached motte workspace at operation {} (working copy {})",
@@ -671,11 +662,13 @@ async fn adopt(
     jj_root: &Path,
 ) -> Result<CommitId, CommandError> {
     let phase = span("jj.restore.index");
+    let local = LocalOnly::enter();
     let repo = workspace
         .repo_loader()
         .load_at_head(Some(workspace.workspace_name()))
         .await
         .map_err(cmd_err)?;
+    drop(local);
     drop(phase);
     if repo.op_id() != head {
         return Err(cmd_err(format!(
@@ -777,13 +770,9 @@ fn boundary_of(
 }
 
 /// The operation to rebuild at: `op`, else the single remote op head. `None` means to start
-/// fresh: the store has no head, or `accept_lost` lets the rebuild pass over a head whose
-/// operation the store lacks. More than one head, or a missing `op`, is an error.
-fn pick_head(
-    ctl: &CtlClient,
-    op: Option<&str>,
-    accept_lost: bool,
-) -> Result<Option<OperationId>, CommandError> {
+/// fresh: the store has no head. More than one head, or a head whose operation the store lacks,
+/// is an error.
+fn pick_head(ctl: &CtlClient, op: Option<&str>) -> Result<Option<OperationId>, CommandError> {
     let (_, heads) = ctl.opheads(None).map_err(cmd_err)?;
     let named = match (op, heads.as_slice()) {
         (Some(op), _) => op,
@@ -800,9 +789,8 @@ fn pick_head(
     let head = OperationId::try_from_hex(named).ok_or_else(|| cmd_err("bad operation id"))?;
     match ctl.getop("operations", named) {
         Ok(_) => Ok(Some(head)),
-        Err(e) if e.is(&Code::NotFound) && op.is_none() && accept_lost => Ok(None),
         Err(e) if e.is(&Code::NotFound) => Err(cmd_err(format!(
-            "the store lacks operation {named}: the operations after the last publish never reached it; pass --op with the operation of the workspace record, or --accept-lost-ops to start from the mount alone"
+            "the store lacks operation {named}; pass --op with another operation"
         ))),
         Err(e) => Err(cmd_err(e)),
     }
@@ -834,30 +822,4 @@ async fn start_fresh(
         None,
     )
     .await
-}
-
-/// Fails with `unsynced_ops_lost` when the mirror of the marker in the mount lists heads that
-/// never reached the remote op heads, because a rebuild drops them, and with
-/// `unsynced_ops_unknown` when the mount has no mirror to read. `accept_lost` lets the rebuild go
-/// on and names the heads.
-fn refuse_unsynced(mount: &Path, accept_lost: bool) -> Result<(), CommandError> {
-    let Some(lost) = read_mirror(mount) else {
-        if accept_lost {
-            return Ok(());
-        }
-        return Err(cmd_err(
-            "unsynced_ops_unknown: the mount has no record of the operations that never reached the remote op heads; pass --accept-lost-ops to rebuild anyway",
-        ));
-    };
-    if lost.is_empty() {
-        return Ok(());
-    }
-    if accept_lost {
-        eprintln!("motte: lost-ops {}", lost.join(","));
-        return Ok(());
-    }
-    Err(cmd_err(format!(
-        "unsynced_ops_lost: the operations {} never reached the remote op heads and a rebuild drops them; pass --accept-lost-ops to rebuild without them",
-        lost.join(", ")
-    )))
 }

@@ -17,11 +17,7 @@ fn hash_mount_dir(dir: &Path, top: bool) -> std::io::Result<Option<gix::ObjectId
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         let name = e.file_name();
-        if top
-            && name
-                .to_str()
-                .is_some_and(motte_jj::stores::is_reserved_root)
-        {
+        if top && (name == ".jj" || name == ".git") {
             continue;
         }
         let md = std::fs::symlink_metadata(e.path())?;
@@ -80,11 +76,7 @@ fn mount_entries(
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         let name = e.file_name();
-        if top
-            && name
-                .to_str()
-                .is_some_and(motte_jj::stores::is_reserved_root)
-        {
+        if top && (name == ".jj" || name == ".git") {
             continue;
         }
         let p = if rel.is_empty() {

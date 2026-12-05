@@ -1,11 +1,10 @@
 //! Op log stores: jj's simple file-based op store and op-heads store registered under motte names.
-//! The local op heads are the truth of the writer; each update is mirrored to the remote op heads
-//! through the daemon's compare-and-swap.
+//! The remote op heads are the truth and the local ones are a cache: an update stores the new
+//! operations, swaps the remote heads by compare and swap, and only then writes the local head.
 
-use std::collections::HashSet;
-use std::os::unix::ffi::OsStringExt as _;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
@@ -27,6 +26,53 @@ use crate::ctl::{Code, CtlClient, StoreError, socket_path};
 pub const OP_STORE_NAME: &str = "motte-op-store";
 
 static LOCAL_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The remote heads that the last load of a repo read in this process, which its next update
+/// starts its swap from. A stale value costs a lost swap one more read, because the swap compares
+/// the generation.
+static LOADED: Mutex<BTreeMap<PathBuf, (i64, Vec<String>)>> = Mutex::new(BTreeMap::new());
+
+/// The operations that the op log of `head` reaches and the flushed file does not list, each with
+/// its view, read from the op store files in the repo directory. A head that a process names
+/// without writing it, such as `op integrate` of an operation that an earlier process wrote,
+/// still has its whole unstored ancestry uploaded. An operation that the repo directory lacks came
+/// from the store, as the ancestry of a head-only restore does, and stops the walk.
+fn unstored_closure(repo: &Path, head: &OperationId) -> Result<Vec<(String, String)>, StoreError> {
+    let store = SimpleOpStore::load(
+        &repo.join("op_store"),
+        RootOperationData {
+            root_commit_id: CommitId::from_bytes(&[0; 20]),
+        },
+    );
+    let flushed = flushed_set(repo);
+    let root = store.root_operation_id().clone();
+    let (mut seen, mut out, mut todo) = (HashSet::new(), Vec::new(), vec![head.clone()]);
+    while let Some(id) = todo.pop() {
+        let hex = id.hex();
+        if id == root || flushed.contains(&hex) || !seen.insert(hex.clone()) {
+            continue;
+        }
+        let op = match pollster::block_on(store.read_operation(&id)) {
+            Ok(op) => op,
+            Err(OpStoreError::ObjectNotFound { .. }) => continue,
+            Err(e) => {
+                return Err(StoreError::Local(format!(
+                    "cannot read operation {hex}: {e}"
+                )));
+            }
+        };
+        out.push((hex, op.view_id.hex()));
+        todo.extend(op.parents);
+    }
+    Ok(out)
+}
+
+/// Logs once per process that the op heads stay local because the daemon channel has no remote
+/// op log. A production workspace never takes this path: its daemon serves op heads.
+fn warn_local_only(why: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| eprintln!("warning: the op heads stay local: {why}"));
+}
 
 /// While it lives, the op store sends no deferred objects and the op heads store mirrors no
 /// update: the stores of the process stay local. A restore holds it while it creates the repo,
@@ -276,35 +322,6 @@ impl MotteOpStore {
         }))
     }
 
-    /// Stores the operation and its view in the daemon before an op head can name it, so a remote
-    /// head always names a stored operation. An operation whose parent is not stored waits for the
-    /// next flush or drain, which sends the chain. A failure is left to the op-heads update, which
-    /// then keeps the remote heads where they are.
-    fn store_operation(&self, id: &OperationId, contents: &Operation) {
-        if local_only() {
-            return;
-        }
-        let Some(repo) = self.1.parent() else { return };
-        let Ok(sock) = socket_path(&repo.join("store")) else {
-            return;
-        };
-        let stored = flushed_set(repo);
-        let root = self.root_operation_id();
-        if !contents
-            .parents
-            .iter()
-            .all(|p| p == root || stored.contains(&p.hex()))
-        {
-            return;
-        }
-        let pending = [(id.hex(), contents.view_id.hex())];
-        let repo = repo.to_owned();
-        let deadline = Instant::now() + MIRROR_BUDGET;
-        let _ = within(deadline, move || {
-            put_ops(&CtlClient::new(sock), &repo, &pending, Some(deadline))
-        });
-    }
-
     /// Sends the objects that the backend deferred. It runs before a view or an operation is
     /// written, because the daemon must hold every object that a local operation names.
     fn flush_objects(&self) -> OpStoreResult<()> {
@@ -369,9 +386,7 @@ impl OpStore for MotteOpStore {
     }
     async fn write_operation(&self, contents: &Operation) -> OpStoreResult<OperationId> {
         self.flush_objects()?;
-        let id = self.0.write_operation(contents).await?;
-        self.store_operation(&id, contents);
-        Ok(id)
+        self.0.write_operation(contents).await
     }
     async fn resolve_operation_id_prefix(
         &self,
@@ -426,7 +441,7 @@ impl MotteOpHeadsStore {
         match socket_path(&self.dir.parent()?.join("store")) {
             Ok(sock) => Some(CtlClient::new(sock)),
             Err(e) => {
-                eprintln!("warning: no daemon socket for the remote op heads: {e}");
+                warn_local_only(&format!("no daemon socket for the remote op heads: {e}"));
                 None
             }
         }
@@ -437,191 +452,68 @@ impl MotteOpHeadsStore {
     }
 }
 
-pub fn update_unsynced(repo: &Path, remove: &[String], add: Option<&str>) {
-    let Some(_lock) = marker_lock(repo) else {
-        return;
-    };
-    if let Err(e) = update_unsynced_locked(repo, remove, add) {
-        eprintln!("warning: cannot write the unsynced mark: {e}");
+/// The time that an update of the op heads may spend on the remote: the upload of its operations,
+/// the read of the remote heads and the swap. A command whose update spends it fails.
+pub const MIRROR_BUDGET: Duration = Duration::from_secs(10);
+
+/// Runs `call` on a thread and waits until `deadline`, because a daemon call has no timeout of
+/// its own. A call that answers nothing in time fails; the abandoned thread ends with the command.
+pub fn within<T: Send + 'static>(
+    deadline: Instant,
+    call: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, StoreError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(call());
+    });
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|_| Err(StoreError::Local("the op heads budget ran out".into())))
+}
+
+/// Fails once `deadline` has passed. A worker that `within` stopped waiting for calls it before
+/// every daemon call.
+fn in_budget(deadline: Instant) -> Result<(), StoreError> {
+    if Instant::now() >= deadline {
+        return Err(StoreError::Local("the op heads budget ran out".into()));
     }
-}
-
-fn update_unsynced_locked(
-    repo: &Path,
-    remove: &[String],
-    add: Option<&str>,
-) -> std::io::Result<()> {
-    let mut set = read_unsynced(repo)?;
-    set.retain(|h| !remove.contains(h));
-    if let Some(h) = add
-        && !set.iter().any(|s| s == h)
-    {
-        set.push(h.to_owned());
-    }
-    write_marker_result(repo, &set)
-}
-
-/// The marker file of the mount: the mount lives in the upper directory of the volume, so the
-/// marker outlives the repo dir and not the volume. The first line names the format, and a mount
-/// without it, such as one that an older shim wrote to, reads as unknown. The daemon and the
-/// snapshot skip the file like `.jj` and `.git`. A repo dir that does not know its mount keeps the
-/// plain file `motte_unsynced` instead.
-pub const MIRROR_FILE: &str = ".jj-unsynced";
-const MIRROR_TMP: &str = ".jj-unsynced.new";
-const MIRROR_FORMAT: &str = "v1";
-const MOUNT_FILE: &str = "mount";
-
-/// Whether `name` is a root entry of the mount that belongs to the shims, not to the repository.
-pub fn is_reserved_root(name: &str) -> bool {
-    [".jj", ".git", MIRROR_FILE, MIRROR_TMP].contains(&name)
-}
-
-fn mount_of(repo: &Path) -> std::io::Result<Option<PathBuf>> {
-    match std::fs::read(repo.join("store").join(MOUNT_FILE)) {
-        Ok(bytes) => {
-            let mount = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-            Ok(mount.is_absolute().then_some(mount))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Records the mount of the repo dir and moves the heads of a plain marker into the marker file
-/// of the mount. A failure is a warning, and the marker then stays where it is.
-pub fn start_unsynced(repo: &Path, mount: &Path) {
-    let Some(_lock) = marker_lock(repo) else {
-        return;
-    };
-    let pointer = repo.join("store").join(MOUNT_FILE);
-    let staged = repo.join("store").join("mount.new");
-    if let Err(e) = std::fs::write(&staged, mount.as_os_str().as_encoded_bytes())
-        .and_then(|()| std::fs::rename(&staged, &pointer))
-    {
-        eprintln!("warning: cannot record the mount of the repo: {e}");
-        return;
-    }
-    if let Ok(set) = read_unsynced(repo) {
-        write_marker(repo, &set);
-    }
-}
-
-/// The unsynced heads of the repo dir.
-pub fn read_unsynced(repo: &Path) -> std::io::Result<Vec<String>> {
-    let lines = |path: PathBuf| -> std::io::Result<Vec<String>> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-            Err(e) => Err(e),
-        }
-    };
-    let mut set = Vec::new();
-    if let Some(mount) = mount_of(repo)? {
-        let marked = lines(mount.join(MIRROR_FILE))?;
-        if marked.first().map(String::as_str) == Some(MIRROR_FORMAT) {
-            set.extend(marked.into_iter().skip(1).filter(|h| !h.is_empty()));
-        }
-    }
-    for h in lines(repo.join(UNSYNCED_FILE))? {
-        if !h.is_empty() && !set.contains(&h) {
-            set.push(h);
-        }
-    }
-    Ok(set)
-}
-
-/// The unsynced heads that the marker file of `mount` holds, or `None` when the mount has no
-/// readable one of the current format.
-pub fn read_mirror(mount: &Path) -> Option<Vec<String>> {
-    let text = std::fs::read_to_string(mount.join(MIRROR_FILE)).ok()?;
-    let mut lines = text.lines();
-    (lines.next()? == MIRROR_FORMAT)
-        .then(|| lines.filter(|h| !h.is_empty()).map(str::to_owned).collect())
-}
-
-/// Replaces the marker file of `mount` with `set` in one step.
-fn write_marker_to(mount: &Path, set: &[String]) -> std::io::Result<()> {
-    let tmp = mount.join(MIRROR_TMP);
-    std::fs::write(&tmp, format!("{MIRROR_FORMAT}\n{}", set.join("\n")))
-        .and_then(|()| std::fs::rename(&tmp, mount.join(MIRROR_FILE)))
-}
-
-/// Replaces the marker with `set` in one step. The caller holds the marker lock.
-fn write_marker_result(repo: &Path, set: &[String]) -> std::io::Result<()> {
-    match mount_of(repo)? {
-        Some(mount) => write_marker_to(&mount, set).map(|()| {
-            let _ = std::fs::remove_file(repo.join(UNSYNCED_FILE));
-        }),
-        None if set.is_empty() => match std::fs::remove_file(repo.join(UNSYNCED_FILE)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        },
-        None => std::fs::write(repo.join(UNSYNCED_FILE), set.join("\n") + "\n"),
-    }
-}
-
-/// Replaces the marker with `set`. A failure is a warning: the marker then keeps a head that it
-/// should have lost, which a rebuild reports and never hides.
-fn write_marker(repo: &Path, set: &[String]) {
-    if let Err(e) = write_marker_result(repo, set) {
-        eprintln!("warning: cannot write the unsynced mark: {e}");
-    }
-}
-
-/// Drops from the unsynced heads the ones that a drain swapped in and the ones that are not
-/// local heads, and keeps the rest. It reads the local heads and the marks under one hold of the
-/// marker lock: a writer creates its head before it marks it under that lock, so every mark it
-/// reads names a head that existed before the read of the local heads.
-pub fn clear_drained(repo: &Path, swapped: &[String]) {
-    let Some(_lock) = marker_lock(repo) else {
-        return;
-    };
-    let Ok(local) = read_heads(repo) else { return };
-    let Ok(mut set) = read_unsynced(repo) else {
-        return;
-    };
-    set.retain(|h| !(swapped.iter().any(|s| s == h) || !local.iter().any(|l| l == h)));
-    write_marker(repo, &set);
-}
-
-/// Takes the advisory lock that serializes every edit of the marker. It comes after the op-heads
-/// lock, and the lock file stays.
-fn lock_marker(repo: &Path) -> std::io::Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(repo.join(MARKER_LOCK_FILE))?;
-    file.lock()?;
-    Ok(file)
-}
-
-/// The lock of the marker for an edit that only removes heads or moves the marker: without the
-/// lock the edit is skipped with a warning, because an unlocked edit could drop a head that is in
-/// flight, and a marker that keeps a head over-reports.
-fn marker_lock(repo: &Path) -> Option<std::fs::File> {
-    lock_marker(repo)
-        .map_err(|e| eprintln!("warning: cannot lock the unsynced mark: {e}"))
-        .ok()
+    Ok(())
 }
 
 impl MotteOpHeadsStore {
-    /// Records `new_id` in the unsynced marker and returns the lock of the marker, which the caller
-    /// holds until the local op head exists. A marker that cannot be written fails the update, so
-    /// no head joins the local op log without a mark.
-    fn write_ahead(
+    /// Stores the pending operations and views, then swaps the remote op heads by merge and retry,
+    /// before the local head is written. The daemon is the truth: a failure here fails the update
+    /// and leaves the local heads where they are.
+    fn update_remote(
         &self,
+        ctl: CtlClient,
+        old_ids: &[OperationId],
         new_id: &OperationId,
-    ) -> Result<Option<std::fs::File>, OpHeadsStoreError> {
-        let Some(repo) = self.repo_dir() else {
-            return Ok(None);
-        };
-        let refuse = |e: std::io::Error| OpHeadsStoreError::Write {
-            new_op_id: new_id.clone(),
-            source: format!("cannot record the head in the unsynced mark: {e}").into(),
-        };
-        let lock = lock_marker(repo).map_err(refuse)?;
-        update_unsynced_locked(repo, &[], Some(&new_id.hex())).map_err(refuse)?;
-        Ok(Some(lock))
+    ) -> Result<(), StoreError> {
+        let repo = self
+            .repo_dir()
+            .ok_or_else(|| StoreError::Local("the op heads have no repo dir".into()))?
+            .to_owned();
+        let new = new_id.hex();
+        let new_id = new_id.clone();
+        let old: Vec<String> = old_ids.iter().map(|id| id.hex()).collect();
+        let deadline = Instant::now() + MIRROR_BUDGET;
+        let loaded = LOADED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.dir);
+        within(deadline, move || {
+            put_ops(
+                &ctl,
+                &repo,
+                &unstored_closure(&repo, &new_id)?,
+                Some(deadline),
+            )?;
+            let remote = match loaded {
+                Some(remote) => remote,
+                None => ctl.opheads(None)?,
+            };
+            mirror(&ctl, remote, &old, &[new], deadline)
+        })
     }
 }
 
@@ -636,126 +528,44 @@ impl OpHeadsStore for MotteOpHeadsStore {
         new_id: &OperationId,
     ) -> Result<(), OpHeadsStoreError> {
         let _op = crate::trace::span("jj.op_heads.update");
-        let write_err = |e: StoreError| OpHeadsStoreError::Write {
-            new_op_id: new_id.clone(),
-            source: e.into(),
-        };
-        let deadline = Instant::now() + MIRROR_BUDGET;
-        let ctl = self.ctl().map(Arc::new);
-        let mut behind = false;
-        let remote = match &ctl {
-            Some(c) => {
-                let c = c.clone();
-                match within(deadline, move || {
-                    c.take_prefetched_opheads()
-                        .map_or_else(|| c.opheads(None), Ok)
-                })
-                .map_err(write_err)?
-                {
-                    Mirrored::Done(r) => Some(r),
-                    Mirrored::Behind => {
-                        behind = true;
-                        None
-                    }
-                    Mirrored::Unsupported => None,
+        if let Some(ctl) = self.ctl() {
+            match self.update_remote(ctl, old_ids, new_id) {
+                Err(e) if e.is(&Code::UnknownOp) => {
+                    warn_local_only("the daemon has no op heads");
                 }
-            }
-            None => None,
-        };
-        let in_flight = self.write_ahead(new_id)?;
-        let local_write = self.local.update_op_heads(old_ids, new_id).await;
-        drop(in_flight);
-        local_write?;
-        let new = new_id.hex();
-        let mut superseded: Vec<String> = old_ids.iter().map(|id| id.hex()).collect();
-        let stored = self
-            .repo_dir()
-            .is_some_and(|repo| flushed_set(repo).contains(&new));
-        behind |= remote.is_some() && !stored;
-        if let (Some(ctl), Some(remote)) = (ctl, remote)
-            && stored
-        {
-            let local: Vec<String> = self
-                .get_op_heads()
-                .await?
-                .iter()
-                .map(|id| id.hex())
-                .collect();
-            let ops = self
-                .repo_dir()
-                .map(|p| p.join("op_store").join("operations"));
-            let mut stale = superseded.clone();
-            stale.extend(stale_heads(&remote.1, &local, ops.as_deref()));
-            superseded.clone_from(&stale);
-            let heads = [new.clone()];
-            let mirrored = within(deadline, move || {
-                mirror(&ctl, remote, &stale, &heads, deadline)
-            })
-            .map_err(write_err)?;
-            if matches!(mirrored, Mirrored::Behind) {
-                behind = true;
+                other => other.map_err(|e| OpHeadsStoreError::Write {
+                    new_op_id: new_id.clone(),
+                    source: e.into(),
+                })?,
             }
         }
-        if let Some(repo) = self.repo_dir() {
-            if behind {
-                update_unsynced(repo, &superseded, Some(&new));
-            } else {
-                superseded.push(new);
-                update_unsynced(repo, &superseded, None);
-            }
-        }
-        Ok(())
+        self.local.update_op_heads(old_ids, new_id).await
     }
     async fn get_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
-        self.local.get_op_heads().await
+        let local = self.local.get_op_heads().await?;
+        let Some(ctl) = self.ctl() else {
+            return Ok(local);
+        };
+        let Ok(read) = ctl.opheads(None) else {
+            return Ok(local);
+        };
+        let remote = read.1.clone();
+        LOADED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.dir.clone(), read);
+        let mut heads = local;
+        for id in remote.iter().filter_map(OperationId::try_from_hex) {
+            if !heads.contains(&id) {
+                self.local.update_op_heads(&[], &id).await?;
+                heads.push(id);
+            }
+        }
+        Ok(heads)
     }
     async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
         self.local.lock().await
     }
-}
-
-/// The local heads that the remote op heads may lack, one hex ID per line, in the repo dir beside
-/// `op_store`. A failed update adds its head, a completed one removes the heads it superseded, and
-/// a flush or a drain deletes the file.
-pub const UNSYNCED_FILE: &str = "motte_unsynced";
-
-const MARKER_LOCK_FILE: &str = "motte_unsynced.lock";
-
-/// The time an update may spend on the remote op heads; past it the remote stays behind.
-pub const MIRROR_BUDGET: Duration = Duration::from_secs(2);
-
-pub enum Mirrored<T> {
-    Done(T),
-    /// The call failed or ran out of time, so the remote op heads may lag.
-    Behind,
-    /// The daemon answers `unknown_op`, so it has no op heads to drain.
-    Unsupported,
-}
-
-/// Runs `call` on a thread and waits until `deadline`, because a daemon call has no timeout of
-/// its own. A call that answers nothing in time, or fails other than with a lost claim, is
-/// `Behind`; the abandoned thread ends with the command.
-pub fn within<T: Send + 'static>(
-    deadline: Instant,
-    call: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
-) -> Result<Mirrored<T>, StoreError> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(call());
-    });
-    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(r) => settle(r),
-        Err(_) => unsynced(StoreError::Local("the op heads budget ran out".into())),
-    }
-}
-
-/// Fails once `deadline` has passed. A worker that `within` stopped waiting for calls it before
-/// every daemon call.
-fn in_budget(deadline: Instant) -> Result<(), StoreError> {
-    if Instant::now() >= deadline {
-        return Err(StoreError::Local("the op heads budget ran out".into()));
-    }
-    Ok(())
 }
 
 /// Applies the update to the remote op heads, starting from the read `remote`: it drops `old`,
@@ -783,16 +593,6 @@ pub fn mirror(
         in_budget(deadline)?;
         remote = ctl.opheads(None)?;
     }
-}
-
-/// The remote heads that this op log superseded: operations that its store holds and that are not
-/// local heads. Every other remote head, such as another op log's, stays.
-fn stale_heads(remote: &[String], local: &[String], ops: Option<&Path>) -> Vec<String> {
-    remote
-        .iter()
-        .filter(|h| !local.contains(h) && ops.is_some_and(|d| d.join(h.as_str()).exists()))
-        .cloned()
-        .collect()
 }
 
 /// The remote heads without `old` and `new`, then `new`.
@@ -826,44 +626,6 @@ pub fn read_heads(repo: &Path) -> Result<Vec<String>, StoreError> {
     Ok(heads)
 }
 
-/// Makes the remote op heads show every local head, by the rule of an update, and keeps the remote
-/// heads of other op logs, and returns the local heads that it swapped in. `local` lists the local
-/// heads. It is read again after the remote read and after a lost swap, because a writer that
-/// skips the op-heads lock can move the local heads meanwhile: a swap then only follows a remote
-/// read that a final local list matched. A local update after that read changes the generation
-/// before its mirror, so it either fails this swap or runs after it, and neither loses a head.
-/// `upload` stores the operations of each list before the loop reads the remote for it, so the
-/// list of a swap is always uploaded.
-pub fn merge_remote(
-    ctl: &CtlClient,
-    repo: &Path,
-    mut local: impl FnMut() -> Result<Vec<String>, StoreError>,
-    mut upload: impl FnMut(&[String]) -> Result<(), StoreError>,
-    deadline: Instant,
-) -> Result<Vec<String>, StoreError> {
-    let ops = repo.join("op_store").join("operations");
-    let mut heads = local()?;
-    loop {
-        in_budget(deadline)?;
-        upload(&heads)?;
-        in_budget(deadline)?;
-        let (generation, current) = ctl.opheads(None)?;
-        let fresh = local()?;
-        if fresh != heads {
-            heads = fresh;
-            continue;
-        }
-        let stale = stale_heads(&current, &heads, Some(&ops));
-        let target = merged(current, &stale, &heads);
-        in_budget(deadline)?;
-        match ctl.opheads(Some((generation, &target))) {
-            Ok(_) => return Ok(heads),
-            Err(e) if e.is(&Code::GenerationConflict) => heads = local()?,
-            Err(e) => return Err(e),
-        }
-    }
-}
-
 /// The ops of this op log that an earlier flush uploaded, one ID per line under the repo dir.
 pub const FLUSHED_FILE: &str = "motte_flushed";
 
@@ -889,7 +651,8 @@ pub fn flushed_set(repo_path: &Path) -> HashSet<String> {
 const PUT_PARALLEL: usize = 8;
 
 /// Uploads the operations and views of `pending`, at most `PUT_PARALLEL` at once, then lists the operations in the flushed file.
-/// With a `deadline`, it makes no daemon call after it.
+/// It reads the payloads of one round at a time, sends each view once, and makes no daemon call
+/// after a `deadline`.
 pub fn put_ops(
     ctl: &CtlClient,
     repo_path: &Path,
@@ -897,21 +660,26 @@ pub fn put_ops(
     deadline: Option<Instant>,
 ) -> Result<(), StoreError> {
     let op_store = repo_path.join("op_store");
-    let mut sent = String::new();
-    let mut jobs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut jobs: Vec<(&'static str, &str)> = Vec::new();
     for (op, view) in pending {
         for (kind, obj) in [("views", view), ("operations", op)] {
+            if seen.insert((kind, obj.as_str())) {
+                jobs.push((kind, obj.as_str()));
+            }
+        }
+    }
+    for round in jobs.chunks(PUT_PARALLEL) {
+        deadline.map_or(Ok(()), in_budget)?;
+        let mut payloads = Vec::new();
+        for (kind, obj) in round {
             let data = std::fs::read(op_store.join(kind).join(obj)).map_err(|e| {
                 StoreError::Local(format!("cannot read {kind}/{obj} of the op log: {e}"))
             })?;
-            jobs.push((kind, obj.as_str(), data));
+            payloads.push((*kind, *obj, data));
         }
-        sent.push_str(op);
-        sent.push('\n');
-    }
-    for round in jobs.chunks(PUT_PARALLEL) {
         std::thread::scope(|scope| {
-            let calls: Vec<_> = round
+            let calls: Vec<_> = payloads
                 .iter()
                 .map(|(kind, obj, data)| {
                     scope.spawn(move || {
@@ -926,6 +694,7 @@ pub fn put_ops(
             })
         })?;
     }
+    let sent: String = pending.iter().map(|(op, _)| format!("{op}\n")).collect();
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -964,26 +733,6 @@ pub fn get_shallow(ctl: &CtlClient, head: &str) -> Result<Option<Vec<CommitId>>,
         )),
         Err(e) if e.is(&Code::NotFound) => Ok(None),
         Err(e) => Err(e),
-    }
-}
-
-/// Sorts the outcome of a daemon call by `within`'s rule.
-pub fn settle<T>(r: Result<T, StoreError>) -> Result<Mirrored<T>, StoreError> {
-    match r {
-        Ok(v) => Ok(Mirrored::Done(v)),
-        Err(e) => unsynced(e),
-    }
-}
-
-/// Fails on a lost claim. Any other failure leaves the remote op heads behind the local ones.
-fn unsynced<T>(e: StoreError) -> Result<Mirrored<T>, StoreError> {
-    match e {
-        e if e.is(&Code::ClaimLost) => Err(e),
-        e if e.is(&Code::UnknownOp) => Ok(Mirrored::Unsupported),
-        e => {
-            eprintln!("warning: the remote op heads were not updated: {e}");
-            Ok(Mirrored::Behind)
-        }
     }
 }
 
@@ -1145,38 +894,36 @@ mod restore_list_tests {
 }
 
 #[cfg(test)]
-mod marker_tests {
+mod closure_tests {
     use super::*;
 
     #[test]
-    fn a_migration_cut_short_keeps_the_plain_heads_and_the_next_write_moves_them_to_the_mount() {
+    fn the_closure_of_a_head_stops_at_an_operation_that_the_repo_lacks() {
         let dir = tempfile::tempdir().unwrap();
-        let (repo, mount) = (dir.path().join("repo"), dir.path().join("mount"));
-        std::fs::create_dir_all(repo.join("store")).unwrap();
-        std::fs::create_dir_all(&mount).unwrap();
-        std::fs::write(repo.join(UNSYNCED_FILE), "ab12\n").unwrap();
-        std::fs::write(
-            repo.join("store").join(MOUNT_FILE),
-            mount.as_os_str().as_encoded_bytes(),
-        )
-        .unwrap();
-        assert_eq!(read_mirror(&mount), None);
-        assert_eq!(read_unsynced(&repo).unwrap(), ["ab12"]);
-        update_unsynced(&repo, &[], Some("cd34"));
+        let root = RootOperationData {
+            root_commit_id: CommitId::from_bytes(&[0; 20]),
+        };
+        let ops = dir.path().join("op_store");
+        for sub in ["operations", "views"] {
+            std::fs::create_dir_all(ops.join(sub)).unwrap();
+        }
+        let store = SimpleOpStore::load(&ops, root);
+        let write = |parents: Vec<OperationId>, view: &View| {
+            pollster::block_on(async {
+                let view_id = store.write_view(view).await.unwrap();
+                let mut op = Operation::make_root(view_id);
+                op.parents = parents;
+                store.write_operation(&op).await.unwrap()
+            })
+        };
+        let view = View::make_root(CommitId::from_bytes(&[0; 20]));
+        let a = write(vec![store.root_operation_id().clone()], &view);
+        let b = write(vec![a.clone()], &view);
+        std::fs::remove_file(ops.join("operations").join(a.hex())).unwrap();
+        let found = unstored_closure(dir.path(), &b).unwrap();
         assert_eq!(
-            read_mirror(&mount),
-            Some(vec!["ab12".into(), "cd34".into()])
+            found.iter().map(|(op, _)| op.as_str()).collect::<Vec<_>>(),
+            [b.hex()]
         );
-        assert!(!repo.join(UNSYNCED_FILE).exists());
-    }
-
-    #[test]
-    fn a_pointer_to_the_mount_that_a_crash_left_empty_is_not_followed() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        std::fs::create_dir_all(repo.join("store")).unwrap();
-        std::fs::write(repo.join(UNSYNCED_FILE), "ab12\n").unwrap();
-        std::fs::write(repo.join("store").join(MOUNT_FILE), "").unwrap();
-        assert_eq!(read_unsynced(&repo).unwrap(), ["ab12"]);
     }
 }

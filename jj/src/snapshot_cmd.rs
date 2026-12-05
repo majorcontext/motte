@@ -1,7 +1,6 @@
 //! `jj motte snapshot`: the snapshot that every jj command takes, run on a timer by the caller. The
-//! operation it writes goes through the op-heads store, which mirrors it to the remote op heads
-//! and leaves the unsynced mark when the mirror fails. The command then publishes the head like a
-//! flush and reports it to the control plane. It moves no bookmark and no checkout. It holds the
+//! operation it writes goes through the op-heads store, which stores it and swaps the remote op
+//! heads before it writes the local head. The command then publishes the head like a flush and reports it to the control plane. It moves no bookmark and no checkout. It holds the
 //! command lock exclusive through the snapshot only, so the publish never keeps a command waiting.
 
 use std::io::Write as _;
@@ -96,7 +95,6 @@ async fn snapshot(
     let ctl = daemon(ws.repo_path()).map_err(cmd_err)?;
     let mount = ws.workspace().workspace_root().to_owned();
     syncfs(&mount).map_err(|e| cmd_err(format!("syncfs on the mount failed: {e}")))?;
-    ctl.prefetch_opheads();
     let pre = ctl.token().map_err(cmd_err)?;
     drop(ws);
     FORCE_FULL.store(force, Ordering::Relaxed);
