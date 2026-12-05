@@ -17,18 +17,19 @@ type dirCtx struct {
 type scanner struct {
 	ctx  context.Context
 	base BaseTree
+	skip Skip
 	out  []Entry
 }
 
 // Scan lists the paths of the merged view that differ from the base tree, sorted by path. root is the
 // upper directory in fsys.
-func Scan(ctx context.Context, fsys FS, root string, base BaseTree) ([]Entry, error) {
+func Scan(ctx context.Context, fsys FS, root string, base BaseTree, skip Skip) ([]Entry, error) {
 	d, err := fsys.Open(root)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = d.Close() }()
-	s := &scanner{ctx: ctx, base: base}
+	s := &scanner{ctx: ctx, base: base, skip: skip}
 	if _, err := s.dir(d, "", dirCtx{hasOrigin: true, plain: true}); err != nil {
 		return nil, err
 	}
@@ -58,6 +59,8 @@ func (s *scanner) dir(d Dir, m string, c dirCtx) (int, error) {
 		switch {
 		case e.Whiteout:
 			err = s.whiteout(p, c)
+		case e.Mode.IsDir() && s.skip.has(p):
+			n++
 		case e.Mode.IsDir():
 			n++
 			err = s.child(d, p, e, c)

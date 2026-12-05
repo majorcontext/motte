@@ -22,6 +22,7 @@ type Token struct {
 	Bytes    int64
 	SumCtime uint64
 	SumIno   uint64
+	SkipID   uint64
 	Settled  bool
 	nonce    uint64
 }
@@ -34,6 +35,9 @@ func (t Token) String(boot string) string {
 	if !t.Settled {
 		return fmt.Sprintf("%s:unsettled.%d", boot, t.nonce)
 	}
+	if t.SkipID != 0 {
+		return fmt.Sprintf("%s:%d.%d.%d.%x.%x.s%x", boot, t.Entries, t.Ctime, t.Bytes, t.SumCtime, t.SumIno, t.SkipID)
+	}
 	return fmt.Sprintf("%s:%d.%d.%d.%x.%x", boot, t.Entries, t.Ctime, t.Bytes, t.SumCtime, t.SumIno)
 }
 
@@ -42,7 +46,7 @@ func unsettledToken() Token { return Token{nonce: unsettledSeq.Add(1)} }
 // Fingerprint walks the upper directory with lstat only. now is the start of the walk. The root entries
 // that Scan skips do not count. The token does not see a second store through a mapping that is already
 // dirty: the change time moves at the first write fault only.
-func Fingerprint(fsys FS, root string, now time.Time) (Token, error) {
+func Fingerprint(fsys FS, root string, now time.Time, skip Skip) (Token, error) {
 	d, err := fsys.Open(root)
 	if err != nil {
 		return Token{}, err
@@ -52,8 +56,8 @@ func Fingerprint(fsys FS, root string, now time.Time) (Token, error) {
 	if err != nil {
 		return Token{}, err
 	}
-	t := Token{Ctime: st.Ctime}
-	if err := walkPrint(d, "", &t); err != nil {
+	t := Token{Ctime: st.Ctime, SkipID: skip.id()}
+	if err := walkPrint(d, "", &t, skip); err != nil {
 		return Token{}, err
 	}
 	t.Settled = now.UnixNano()-t.Ctime >= int64(SettleWindow)
@@ -63,7 +67,7 @@ func Fingerprint(fsys FS, root string, now time.Time) (Token, error) {
 	return t, nil
 }
 
-func walkPrint(d Dir, m string, t *Token) error {
+func walkPrint(d Dir, m string, t *Token, skip Skip) error {
 	ents, err := d.Entries()
 	if err != nil {
 		if notExist(err) {
@@ -80,6 +84,7 @@ func walkPrint(d Dir, m string, t *Token) error {
 		t.SumCtime += uint64(e.Ctime)
 		t.SumIno += e.Ino
 		switch {
+		case e.Mode.IsDir() && skip.has(join(m, e.Name)):
 		case e.Mode.IsDir():
 			cd, err := d.Open(e.Name)
 			if notExist(err) {
@@ -88,7 +93,7 @@ func walkPrint(d Dir, m string, t *Token) error {
 			if err != nil {
 				return err
 			}
-			err = walkPrint(cd, join(m, e.Name), t)
+			err = walkPrint(cd, join(m, e.Name), t, skip)
 			_ = cd.Close()
 			if err != nil {
 				return err

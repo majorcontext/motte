@@ -40,8 +40,8 @@ func TestTreeMountNeedsNoCommitAndNoUpperDirectory(t *testing.T) {
 	if errno := (&Node{v: v}).Statfs(t.Context(), &fuse.StatfsOut{}); errno != 0 {
 		t.Errorf("statfs answered %v", errno)
 	}
-	_, e1 := v.Token()
-	_, _, e2 := v.Dirty(t.Context())
+	_, e1 := v.Token(nil)
+	_, _, e2 := v.Dirty(t.Context(), nil)
 	_, _, e3 := v.Changes(t.Context())
 	if !errors.Is(e1, ErrNoUpper) || !errors.Is(e2, ErrNoUpper) || !errors.Is(e3, ErrNoUpper) {
 		t.Errorf("token, dirty and changes answered %v, %v, %v, want ErrNoUpper", e1, e2, e3)

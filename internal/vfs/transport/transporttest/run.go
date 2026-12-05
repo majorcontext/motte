@@ -243,14 +243,14 @@ func tree(t *testing.T, root string) string {
 
 func token(t *testing.T, a transport.Attachment) string {
 	t.Helper()
-	tok, err := a.Token()
+	tok, err := a.Token(nil)
 	must(t, err)
 	return tok.String("b")
 }
 
 func render(t *testing.T, a transport.Attachment) string {
 	t.Helper()
-	es, _, err := a.Dirty(t.Context())
+	es, _, err := a.Dirty(t.Context(), nil)
 	must(t, err)
 	var out []string
 	for _, e := range es {

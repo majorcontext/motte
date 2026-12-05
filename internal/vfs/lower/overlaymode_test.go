@@ -123,21 +123,21 @@ func TestOverlayDirtyAndToken(t *testing.T) {
 	up.Put("d", memWhiteout)
 	up.Put("g", memWhiteout)
 	up.Put("moved", upperdir.MemNode{Mode: fs.ModeDir | 0o755, Xattr: map[string]string{upperdir.XattrRedirect: "/d"}})
-	es, tok, err := v.Dirty(t.Context())
+	es, tok, err := v.Dirty(t.Context(), nil)
 	want := []ctl.DirtyEntry{{Path: "a", Kind: "file"}, {Path: "d", Kind: "deleted"}, {Path: "g", Kind: "deleted"}, {Path: "moved/x", Kind: "file"}, {Path: "moved/y", Kind: "file"}}
 	if err != nil || !reflect.DeepEqual(es, want) {
 		t.Fatalf("dirty = %+v %v, want %+v", es, err, want)
 	}
-	if again, err := v.Token(); err != nil || again.String("b") != tok.String("b") {
+	if again, err := v.Token(nil); err != nil || again.String("b") != tok.String("b") {
 		t.Errorf("token = %v %v, want the token %v of dirty", again, err, tok)
 	}
 	up.Put("n", memFile("new", 0o644))
-	if after, _ := v.Token(); after.String("b") == tok.String("b") {
+	if after, _ := v.Token(nil); after.String("b") == tok.String("b") {
 		t.Errorf("token did not move after a new file: %q", after.String("b"))
 	}
 	up.Put("late", upperdir.MemNode{Mode: 0o644, Ctime: time.Now().UnixNano()})
-	a, _ := v.Token()
-	b, _ := v.Token()
+	a, _ := v.Token(nil)
+	b, _ := v.Token(nil)
 	if a.String("b") == b.String("b") {
 		t.Errorf("an unsettled walk returned one token twice: %q", a.String("b"))
 	}
@@ -341,4 +341,34 @@ func changesOf(t *testing.T, v *VFS) []ctl.ChangeEntry {
 		t.Fatal(err)
 	}
 	return cs
+}
+
+func TestOverlaySkipLeavesOutOnlyWhatTheBaseLacks(t *testing.T) {
+	t.Parallel()
+	v, up := overlayFixture(t)
+	up.Put("nm", memDir)
+	up.Put("nm/a", memFile("one", 0o644))
+	up.Put("d", memDir)
+	up.Put("d/new", memFile("new", 0o644))
+	es, _, err := v.Dirty(t.Context(), []string{"nm", "d"})
+	want := []ctl.DirtyEntry{{Path: "d/new", Kind: "file"}}
+	if err != nil || !reflect.DeepEqual(es, want) {
+		t.Fatalf("dirty = %+v %v, want %+v", es, err, want)
+	}
+	none, _ := v.Token(nil)
+	other, _ := v.Token([]string{"missing"})
+	nm, _ := v.Token([]string{"nm"})
+	if none.String("b") == nm.String("b") || other.String("b") == nm.String("b") || none.String("b") == other.String("b") {
+		t.Errorf("tokens of different skip lists are equal: %q %q %q", none.String("b"), other.String("b"), nm.String("b"))
+	}
+	before := nm
+	up.Put("nm/b", memFile("two", 0o644))
+	if after, _ := v.Token([]string{"nm"}); after.String("b") != before.String("b") {
+		t.Errorf("a change below a skipped directory moved the token")
+	}
+	before, _ = v.Token([]string{"d"})
+	up.Put("d/more", memFile("more", 0o644))
+	if after, _ := v.Token([]string{"d"}); after.String("b") == before.String("b") {
+		t.Errorf("a change below a skipped directory of the base did not move the token")
+	}
 }

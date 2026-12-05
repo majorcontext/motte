@@ -171,8 +171,14 @@ pub enum Request {
     },
     LayerMounts,
     Changes,
-    Dirty,
-    Token,
+    Dirty {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip: Vec<String>,
+    },
+    Token {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip: Vec<String>,
+    },
     Stats,
     Whoami,
 }

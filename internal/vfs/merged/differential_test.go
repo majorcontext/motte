@@ -85,7 +85,7 @@ func TestDirtyOfTheUpperMatchesTheOverlay(t *testing.T) {
 
 func renderScan(t *testing.T, s *simkit.Sim) string {
 	t.Helper()
-	es, err := upperdir.Scan(context.Background(), s.Up, "", s.Lower)
+	es, err := upperdir.Scan(context.Background(), s.Up, "", s.Lower, nil)
 	ok(t, err)
 	var out []string
 	for _, e := range es {

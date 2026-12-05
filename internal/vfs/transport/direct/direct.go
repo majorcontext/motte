@@ -173,10 +173,10 @@ func (a *Attachment) Detach(ctx context.Context) error {
 
 func (a *Attachment) BaseTree() string { return a.fs.BaseTree() }
 
-func (a *Attachment) Token() (ctl.Token, error) { return a.fs.Token() }
+func (a *Attachment) Token(skip []string) (ctl.Token, error) { return a.fs.Token(skip) }
 
-func (a *Attachment) Dirty(ctx context.Context) ([]ctl.DirtyEntry, ctl.Token, error) {
-	return a.fs.Dirty(ctx)
+func (a *Attachment) Dirty(ctx context.Context, skip []string) ([]ctl.DirtyEntry, ctl.Token, error) {
+	return a.fs.Dirty(ctx, skip)
 }
 
 func (a *Attachment) Changes(ctx context.Context) ([]ctl.ChangeEntry, ctl.Token, error) {

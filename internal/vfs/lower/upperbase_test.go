@@ -27,7 +27,7 @@ func TestUpperScanReadsTheBaseThroughTheCache(t *testing.T) {
 	u := upperdir.NewMemFS()
 	u.Put("moved", upperdir.MemNode{Mode: fs.ModeDir | 0o755, Xattr: map[string]string{upperdir.XattrRedirect: "/d"}})
 	u.Put("d", upperdir.MemNode{Mode: fs.ModeDevice | fs.ModeCharDevice, Whiteout: true})
-	es, err := upperdir.Scan(t.Context(), u, "", UpperBase(c, base))
+	es, err := upperdir.Scan(t.Context(), u, "", UpperBase(c, base), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

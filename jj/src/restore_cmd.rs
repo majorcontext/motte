@@ -827,7 +827,7 @@ async fn start_fresh(
     jj_root: &Path,
     sock: &Path,
 ) -> Result<(), CommandError> {
-    let base = ctl.dirty().map_err(cmd_err)?.base_tree;
+    let base = ctl.dirty(&[]).map_err(cmd_err)?.base_tree;
     let body = format!(
         "tree {base}\nauthor motte <motte@invalid> 0 +0000\ncommitter motte <motte@invalid> 0 +0000\n\nrecovered mount\n"
     );

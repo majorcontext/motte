@@ -58,6 +58,8 @@ type request struct {
 	Add    []string `json:"add"`
 	Remove []string `json:"remove"`
 	Clear  bool     `json:"clear"`
+
+	Skip []string `json:"skip"`
 }
 
 // failure is the answer to a request that did not succeed. Ref is the stored ref of a lost ref swap.

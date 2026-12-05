@@ -32,19 +32,43 @@ func (v *VFS) Time() time.Time { return v.mtime }
 func (v *VFS) BaseTree() string { return v.base.String() }
 
 // Token is the change token of the upper directory.
-func (v *VFS) Token() (ctl.Token, error) {
+func (v *VFS) Token(skip []string) (ctl.Token, error) {
 	if v.upperFS == nil {
 		return upperdir.Token{}, ErrNoUpper
 	}
-	return upperdir.Fingerprint(v.upperFS, "", v.now())
+	sk, err := v.skipSet(context.Background(), skip)
+	if err != nil {
+		return upperdir.Token{}, err
+	}
+	return upperdir.Fingerprint(v.upperFS, "", v.now(), sk)
+}
+
+// skipSet keeps the paths of skip that the base tree lacks. The base tree decides, not the caller, so no path
+// that the base holds is ever left out of the token or the dirty set.
+func (v *VFS) skipSet(ctx context.Context, skip []string) (upperdir.Skip, error) {
+	var keep []string
+	for _, p := range skip {
+		_, found, err := v.baseEntry(ctx, v.rootTree, p)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			keep = append(keep, p)
+		}
+	}
+	return upperdir.NewSkip(keep), nil
 }
 
 // Dirty is the dirty set of the upper directory against the base tree.
-func (v *VFS) Dirty(ctx context.Context) ([]ctl.DirtyEntry, ctl.Token, error) {
+func (v *VFS) Dirty(ctx context.Context, skip []string) ([]ctl.DirtyEntry, ctl.Token, error) {
 	if v.upperFS == nil {
 		return nil, upperdir.Token{}, ErrNoUpper
 	}
-	es, tok, err := upperdir.ScanStable(ctx, v.upperFS, "", UpperBase(v.c, v.base), v.now)
+	sk, err := v.skipSet(ctx, skip)
+	if err != nil {
+		return nil, upperdir.Token{}, err
+	}
+	es, tok, err := upperdir.ScanStable(ctx, v.upperFS, "", UpperBase(v.c, v.base), v.now, sk)
 	if err != nil {
 		return nil, tok, err
 	}
@@ -78,7 +102,7 @@ func (v *VFS) upperChanges(ctx context.Context) ([]ctl.ChangeEntry, ctl.Token, e
 	if v.upperFS == nil {
 		return nil, upperdir.Token{}, ErrNoUpper
 	}
-	es, tok, err := upperdir.ScanStable(ctx, v.upperFS, "", UpperBase(v.c, v.base), v.now)
+	es, tok, err := upperdir.ScanStable(ctx, v.upperFS, "", UpperBase(v.c, v.base), v.now, nil)
 	if err != nil {
 		return nil, tok, err
 	}

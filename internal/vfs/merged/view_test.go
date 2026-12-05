@@ -53,7 +53,7 @@ func TestTokenTextRisesWithEachMutation(t *testing.T) {
 	x := newFx(t, map[string]string{"a": "A", "d/k": "K"})
 	ctx := t.Context()
 	tok := x.token()
-	if _, _, err := x.fs.Dirty(ctx); err != nil {
+	if _, _, err := x.fs.Dirty(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	_, ct, _ := x.fs.Changes(ctx)

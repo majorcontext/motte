@@ -50,6 +50,7 @@ use crate::spool::Held;
 
 mod cache;
 mod overlay;
+pub mod skip;
 use cache::{FileCache, Stamp};
 
 pub const WC_NAME: &str = "motte-vfs";
@@ -606,6 +607,10 @@ impl<'a> IgnoreCtx<'a> {
         Ok((chain, ignored))
     }
 
+    pub(crate) fn dir_ignored(&mut self, dir: &RepoPath) -> Result<bool, SnapshotError> {
+        Ok(self.dir_state(dir)?.1)
+    }
+
     pub(crate) fn is_ignored(&mut self, path: &RepoPath) -> Result<bool, SnapshotError> {
         let dir = path.parent().unwrap_or(RepoPath::root());
         let (chain, ignored) = self.dir_state(dir)?;
@@ -1043,9 +1048,17 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
         let mut op = crate::trace::span("jj.snapshot");
         let t_all = Instant::now();
         syncfs(self.mount()).map_err(|e| snap_err("syncfs on the mount failed", e))?;
+        let skip = skip::skip_roots(
+            &self.store,
+            &self.tree,
+            self.mount(),
+            options.base_ignores.clone(),
+            options.force_tracking_matcher,
+        )
+        .await?;
         let reply = self
             .ctl
-            .dirty()
+            .dirty(&skip)
             .map_err(|e| snap_err("daemon dirty query failed", e))?;
         self.snapshot_overlay(options, reply, &mut op, t_all).await
     }

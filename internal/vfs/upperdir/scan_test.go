@@ -72,7 +72,7 @@ func TestScanShapes(t *testing.T) {
 		{"moved directory keeps the executable bit of base leaves", []string{"w a", "r y /a"}, []Entry{del("a"), fo("y/1", "a/1"), fxo("y/2", "a/2")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := Scan(t.Context(), upper(tc.upper...), "", base)
+			got, err := Scan(t.Context(), upper(tc.upper...), "", base, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

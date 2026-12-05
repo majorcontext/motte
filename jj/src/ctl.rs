@@ -502,9 +502,13 @@ impl CtlClient {
     }
 
     /// The dirty set: every path where the upper directory differs from the base tree, with the
-    /// change token of the walk that listed it.
-    pub fn dirty(&self) -> StoreResult<DirtyReply> {
-        let reply: DirtyReply = self.call_as(&Request::Dirty).map_err(not_overlay)?;
+    /// change token of the walk that listed it. The daemon leaves out each directory of `skip`
+    /// that the base tree lacks, and a daemon without the field leaves out none.
+    pub fn dirty(&self, skip: &[String]) -> StoreResult<DirtyReply> {
+        let req = Request::Dirty {
+            skip: skip.to_vec(),
+        };
+        let reply: DirtyReply = self.call_as(&req).map_err(not_overlay)?;
         if reply.token.is_empty() {
             return Err(StoreError::Protocol(NOT_OVERLAY.into()));
         }
@@ -523,9 +527,13 @@ impl CtlClient {
         }
     }
 
-    /// The change token of the upper directory.
-    pub fn token(&self) -> StoreResult<TokenReply> {
-        self.call_as(&Request::Token).map_err(not_overlay)
+    /// The change token of the upper directory, without the directories of `skip` that the base
+    /// tree lacks.
+    pub fn token(&self, skip: &[String]) -> StoreResult<TokenReply> {
+        let req = Request::Token {
+            skip: skip.to_vec(),
+        };
+        self.call_as(&req).map_err(not_overlay)
     }
 
     /// Reads the remote op heads, or swaps them when `swap` names the expected generation and the

@@ -42,7 +42,7 @@ func TestOSFSDoesNotDescendIntoASwappedSymlink(t *testing.T) {
 				}
 			}
 		}
-		tok, err := Fingerprint(o, "", time.Now().Add(time.Hour))
+		tok, err := Fingerprint(o, "", time.Now().Add(time.Hour), nil)
 		if err != nil || tok.Entries != 1 {
 			t.Fatalf("%s: walk went through the symlink: %+v %v", point, tok, err)
 		}
@@ -80,7 +80,7 @@ func TestOSFSReadsAnEntryTurnedIntoASocketAsGone(t *testing.T) {
 			t.Cleanup(func() { _ = l.Close() })
 		}
 	}}
-	if _, err := Scan(t.Context(), o, "", newBase()); err != nil {
+	if _, err := Scan(t.Context(), o, "", newBase(), nil); err != nil {
 		t.Fatalf("a socket in place of a file failed the scan: %v", err)
 	}
 }

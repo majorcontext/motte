@@ -115,7 +115,7 @@ pub(crate) fn check_mount_tree(
     commit: &str,
 ) -> Result<(), CommandError> {
     let tree = commit_tree(raw)?;
-    let shown = ctl.dirty().map_err(cmd_err)?.base_tree;
+    let shown = ctl.dirty(&[]).map_err(cmd_err)?.base_tree;
     if shown != tree {
         return Err(cmd_err(format!(
             "daemon shows tree {shown} but commit {commit} has tree {tree}; restart the daemon on this commit"

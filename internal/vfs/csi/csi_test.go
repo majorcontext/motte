@@ -40,10 +40,10 @@ type fakeAtt struct {
 	host   transport.Host
 }
 
-func (a *fakeAtt) BaseTree() string              { return "treehex" }
-func (a *fakeAtt) Token() (ctl.Token, error)     { return fakeToken{}, nil }
-func (a *fakeAtt) Path() string                  { return a.path }
-func (a *fakeAtt) Barrier(context.Context) error { return nil }
+func (a *fakeAtt) BaseTree() string                    { return "treehex" }
+func (a *fakeAtt) Token(_ []string) (ctl.Token, error) { return fakeToken{}, nil }
+func (a *fakeAtt) Path() string                        { return a.path }
+func (a *fakeAtt) Barrier(context.Context) error       { return nil }
 func (a *fakeAtt) Detach(context.Context) error {
 	if a.detach != nil {
 		return a.detach

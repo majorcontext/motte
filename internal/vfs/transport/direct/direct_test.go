@@ -94,7 +94,7 @@ func TestBarrierMakesAWriteSurvivePowerLoss(t *testing.T) {
 	}
 	disk.Crash(upperstore.DropUnflushed, 1)
 	disk.Restart()
-	es, _, err := attach("b2").Dirty(t.Context())
+	es, _, err := attach("b2").Dirty(t.Context(), nil)
 	if err != nil || len(es) != 1 || es[0].Path != "n" {
 		t.Fatalf("after the power loss the dirty set is %+v, %v, want n", es, err)
 	}

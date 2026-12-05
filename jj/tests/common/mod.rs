@@ -41,6 +41,8 @@ pub const MAX_LINE_BYTES: usize = 64 << 20;
 pub struct State {
     pub objects: HashMap<String, (String, Vec<u8>)>,
     pub entries: Vec<Value>,
+    /// The `skip` list of each `dirty` and `token` request, in order.
+    pub skips: Vec<Vec<String>>,
     pub changes: Vec<Value>,
     /// The tree the mount shows; `dirty`, `token` and `changes` report it.
     pub base_tree: String,
@@ -292,11 +294,17 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "layerpack" => layer_pack(rq),
         "layerstate" => layer_state(rq),
         "whoami" if !st.workspace.is_empty() => Ok(json!({"workspace": st.workspace})),
-        "layermounts" => Ok(json!({"layers": [{"index": 0, "key": "e351e3da624489c7b14a883bfd25fe209c9624ddcf8d1ec665b36a51a047d594", "hit": false, "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "roots": ["node_modules"]}]})),
-        "dirty" => Ok(
-            json!({"boot": "b0", "token": st.token, "base_tree": st.base_tree, "entries": st.entries}),
+        "layermounts" => Ok(
+            json!({"layers": [{"index": 0, "key": "e351e3da624489c7b14a883bfd25fe209c9624ddcf8d1ec665b36a51a047d594", "hit": false, "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "roots": ["node_modules"]}]}),
         ),
+        "dirty" => {
+            note_skip(st, rq)?;
+            Ok(
+                json!({"boot": "b0", "token": st.token, "base_tree": st.base_tree, "entries": st.entries}),
+            )
+        }
         "token" if !st.token.is_empty() => {
+            note_skip(st, rq)?;
             Ok(json!({"boot": "b0", "token": st.token, "base_tree": st.base_tree}))
         }
         "changes" => Ok(
@@ -305,6 +313,23 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "stats" => Ok(json!({"blob_hits": 0, "blob_misses": 0, "tree_calls": 0})),
         _ => Err(("unknown_op", "unknown op".to_owned())),
     }
+}
+
+fn note_skip(st: &mut State, rq: &Value) -> Result<(), Failure> {
+    let skip: Vec<String> = rq["skip"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().map(str::to_owned))
+        .collect();
+    let bad = |p: &String| {
+        p.is_empty() || p.starts_with('/') || p.split('/').any(|c| matches!(c, "" | "." | ".."))
+    };
+    if skip.len() > 256 || skip.iter().any(bad) {
+        return Err(invalid("bad skip"));
+    }
+    st.skips.push(skip);
+    Ok(())
 }
 
 fn putbatch(st: &mut State, rq: &Value) -> Answer {
@@ -680,26 +705,38 @@ impl Fixture {
     }
 
     pub fn tree(&self, files: &BTreeMap<&str, &str>) -> TreeId {
-        let entries = files
-            .iter()
-            .map(|(name, body)| {
-                let id = block_on(
-                    self.backend
-                        .write_file(RepoPath::root(), &mut body.as_bytes()),
-                )
-                .unwrap();
-                (
-                    RepoPathComponentBuf::new(*name).unwrap(),
-                    TreeValue::File {
+        self.tree_at(RepoPath::root(), files)
+    }
+
+    fn tree_at(&self, dir: &RepoPath, files: &BTreeMap<&str, &str>) -> TreeId {
+        let mut entries: BTreeMap<&str, TreeValue> = BTreeMap::new();
+        let mut below: BTreeMap<&str, BTreeMap<&str, &str>> = BTreeMap::new();
+        for (name, body) in files {
+            match name.split_once('/') {
+                Some((head, rest)) => {
+                    below.entry(head).or_default().insert(rest, body);
+                }
+                None => {
+                    let id = block_on(self.backend.write_file(dir, &mut body.as_bytes())).unwrap();
+                    let file = TreeValue::File {
                         id,
                         executable: false,
                         copy_id: CopyId::placeholder(),
-                    },
-                )
-            })
+                    };
+                    entries.insert(name, file);
+                }
+            }
+        }
+        for (head, sub) in &below {
+            let path = dir.join(&RepoPathComponentBuf::new(*head).unwrap());
+            entries.insert(head, TreeValue::Tree(self.tree_at(&path, sub)));
+        }
+        let entries = entries
+            .into_iter()
+            .map(|(name, v)| (RepoPathComponentBuf::new(name).unwrap(), v))
             .collect();
         let t = Tree::from_sorted_entries(entries);
-        let id = block_on(self.backend.write_tree(RepoPath::root(), &t)).unwrap();
+        let id = block_on(self.backend.write_tree(dir, &t)).unwrap();
         self.backend.object_store().flush_deferred().unwrap();
         id
     }
@@ -778,7 +815,9 @@ impl Default for Fixture {
 
 pub fn write_tree(dir: &Path, files: &BTreeMap<&str, &str>) {
     for (name, body) in files {
-        std::fs::write(dir.join(name), body).unwrap();
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
     }
 }
 

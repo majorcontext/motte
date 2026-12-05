@@ -21,7 +21,7 @@ func (f *FS) BaseTree() string { return f.v.BaseTree() }
 
 func (f *FS) Stats() ctl.Stats { return f.v.Stats() }
 
-func (f *FS) Token() (ctl.Token, error) { return token(f.st.Seq()), nil }
+func (f *FS) Token(_ []string) (ctl.Token, error) { return token(f.st.Seq()), nil }
 
 type scanMemo struct {
 	seq uint64
@@ -38,7 +38,7 @@ func (f *FS) scan(ctx context.Context) (*upperstore.Snapshot, []upperdir.Entry, 
 	if m != nil && m.seq == snap.Seq {
 		return snap, m.es, nil
 	}
-	es, err := upperdir.Scan(ctx, snapFS{f: f, s: snap}, "", f.v.UpperBase())
+	es, err := upperdir.Scan(ctx, snapFS{f: f, s: snap}, "", f.v.UpperBase(), nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -49,7 +49,7 @@ func (f *FS) scan(ctx context.Context) (*upperstore.Snapshot, []upperdir.Entry, 
 }
 
 // Dirty lists the paths that the merged view changes against the base tree.
-func (f *FS) Dirty(ctx context.Context) ([]ctl.DirtyEntry, ctl.Token, error) {
+func (f *FS) Dirty(ctx context.Context, _ []string) ([]ctl.DirtyEntry, ctl.Token, error) {
 	snap, es, err := f.scan(ctx)
 	if err != nil {
 		return nil, nil, err

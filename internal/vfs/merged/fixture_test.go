@@ -252,7 +252,7 @@ func (x *fx) names(p string) []string {
 
 func (x *fx) token() string {
 	x.t.Helper()
-	tok, err := x.fs.Token()
+	tok, err := x.fs.Token(nil)
 	ok(x.t, err)
 	return tok.String("b")
 }
@@ -261,7 +261,7 @@ func (x *fx) dirty() string { x.t.Helper(); return x.dirtyFmt(false) }
 
 func (x *fx) dirtyFmt(exec bool) string {
 	x.t.Helper()
-	es, _, err := x.fs.Dirty(x.t.Context())
+	es, _, err := x.fs.Dirty(x.t.Context(), nil)
 	ok(x.t, err)
 	var out []string
 	for _, e := range es {

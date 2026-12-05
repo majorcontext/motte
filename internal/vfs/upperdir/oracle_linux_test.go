@@ -137,7 +137,7 @@ func TestScanMatchesKernelOverlay(t *testing.T) {
 	m := func(p string) string { return d("merged/" + p) }
 	editMerged(t, m)
 
-	got, err := Scan(t.Context(), &OSFS{Dir: d("upper")}, "", dirBase{d("lower")})
+	got, err := Scan(t.Context(), &OSFS{Dir: d("upper")}, "", dirBase{d("lower")}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"path"
+	"strings"
 	"sync"
 
 	"github.com/majorcontext/motte/internal/vfs/layers"
@@ -25,8 +27,8 @@ type Token interface {
 // of the upper directory against the base tree.
 type Workspace interface {
 	BaseTree() string
-	Token() (Token, error)
-	Dirty(ctx context.Context) ([]DirtyEntry, Token, error)
+	Token(skip []string) (Token, error)
+	Dirty(ctx context.Context, skip []string) ([]DirtyEntry, Token, error)
 	Changes(ctx context.Context) ([]ChangeEntry, Token, error)
 	Stats() Stats
 }
@@ -201,13 +203,19 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 	ctx = tel.WithTraceparent(ctx, rq.Traceparent)
 	switch rq.Op {
 	case "token":
-		tok, err := s.Workspace.Token()
+		if f := checkSkip(rq.Skip); f != nil {
+			return f
+		}
+		tok, err := s.Workspace.Token(rq.Skip)
 		if err != nil {
 			return internal(err)
 		}
 		return s.tokenAnswer(tok)
 	case "dirty":
-		es, tok, err := s.Workspace.Dirty(ctx)
+		if f := checkSkip(rq.Skip); f != nil {
+			return f
+		}
+		es, tok, err := s.Workspace.Dirty(ctx, rq.Skip)
 		if err != nil {
 			return internal(err)
 		}
@@ -281,6 +289,22 @@ func (s *Server) layerService() LayerPacker {
 	s.layersMu.RLock()
 	defer s.layersMu.RUnlock()
 	return s.Layers
+}
+
+const maxSkip = 256
+
+// checkSkip refuses a skip list that names anything but a clean relative path, so a path never reaches the scan
+// in another form than the scan itself builds.
+func checkSkip(skip []string) any {
+	if len(skip) > maxSkip {
+		return invalid("skip names more than %d paths", maxSkip)
+	}
+	for _, p := range skip {
+		if p == "" || p == "." || path.Clean(p) != p || path.IsAbs(p) || p == ".." || strings.HasPrefix(p, "../") {
+			return invalid("skip path %q is not a clean relative path", p)
+		}
+	}
+	return nil
 }
 
 func nonNil[T any](s []T) []T {

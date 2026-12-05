@@ -332,7 +332,7 @@ func val(n snode) string { return fmt.Sprintf("%s|%v|%v", n.content, n.exec, n.l
 // check requires that the entries of upperdir.Scan, applied to the base leaves, give the leaves of the merged view.
 // Check requires that the dirty set of the upper, applied to the base leaves, gives the merged view.
 func (s *Sim) Check() error {
-	got, err := upperdir.Scan(context.Background(), s.Up, "", s.Lower)
+	got, err := upperdir.Scan(context.Background(), s.Up, "", s.Lower, nil)
 	if err != nil {
 		return err
 	}

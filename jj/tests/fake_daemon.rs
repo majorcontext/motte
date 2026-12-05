@@ -1045,3 +1045,20 @@ fn put_blob_file_refuses_a_file_that_grew_past_its_size() {
         .unwrap_err();
     assert!(err.to_string().contains("grew"), "{err}");
 }
+
+#[test]
+fn a_snapshot_asks_the_daemon_to_skip_only_ignored_layer_roots_that_the_tree_lacks() {
+    let f = Fixture::new();
+    let layers = r#"{"version":1,"layers":[{"roots":["apps/node_modules","tracked/node_modules","plain","../up","/abs"],"files":["a"],"tools":[]}]}"#;
+    let files: BTreeMap<&str, &str> = [
+        (".motte/layers.json", layers),
+        (".gitignore", "node_modules/\n"),
+        ("tracked/node_modules/x", "x"),
+        ("a", "1"),
+    ]
+    .into();
+    let ws = f.workspace(&files, &[]);
+    f.jj(&ws.mount, &["st"]);
+    let skips = f.daemon.state.lock().unwrap().skips.clone();
+    assert_eq!(skips.last().unwrap(), &["apps/node_modules"], "{skips:?}");
+}

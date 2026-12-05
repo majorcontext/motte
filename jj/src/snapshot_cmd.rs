@@ -6,14 +6,16 @@
 use std::io::Write as _;
 use std::sync::atomic::Ordering;
 
-use jj_cli::cli_util::CommandHelper;
+use jj_cli::cli_util::{CommandHelper, WorkspaceCommandHelper};
 use jj_cli::command_error::CommandError;
 use jj_cli::ui::Ui;
+use jj_lib::matchers::NothingMatcher;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use motte_jj::backend::NativeBackend;
 use motte_jj::ctl::{CtlClient, TokenReply};
 use motte_jj::trace;
+use motte_jj::wc::skip::skip_roots;
 use motte_jj::wc::{FORCE_FULL, LAST_SNAPSHOT, syncfs};
 use serde::Serialize;
 
@@ -95,7 +97,7 @@ async fn snapshot(
     let ctl = daemon(ws.repo_path()).map_err(cmd_err)?;
     let mount = ws.workspace().workspace_root().to_owned();
     syncfs(&mount).map_err(|e| cmd_err(format!("syncfs on the mount failed: {e}")))?;
-    let pre = ctl.token().map_err(cmd_err)?;
+    let pre = ctl.token(&skip_of(&ws).await?).map_err(cmd_err)?;
     drop(ws);
     FORCE_FULL.store(force, Ordering::Relaxed);
     let ws = helper.workspace_helper(ui).await?;
@@ -110,7 +112,7 @@ async fn snapshot(
             .and_then(parse_published)
         && last.op == op
         && syncfs(&mount).is_ok()
-        && still_clean(&ctl, &last.shown).map_err(cmd_err)?
+        && still_clean(&ctl, &skip_of(&ws).await?, &last.shown).map_err(cmd_err)?
     {
         return Ok(skipped(op, "clean"));
     }
@@ -146,6 +148,24 @@ async fn snapshot(
     })
 }
 
+/// The directories that the token and the dirty set of the working-copy commit leave out.
+async fn skip_of(ws: &WorkspaceCommandHelper) -> Result<Vec<String>, CommandError> {
+    let store = ws.repo().store();
+    let Some(id) = ws.get_wc_commit_id() else {
+        return Ok(vec![]);
+    };
+    let tree = store.get_commit(id).map_err(cmd_err)?.tree();
+    skip_roots(
+        store,
+        &tree,
+        ws.workspace_root(),
+        ws.base_ignores().map_err(cmd_err)?,
+        &NothingMatcher,
+    )
+    .await
+    .map_err(cmd_err)
+}
+
 /// The line for `motte_published`. An unsettled token equals no later token, so it is not recorded.
 fn record(shown: &TokenReply, head: &str) -> Option<String> {
     shown
@@ -160,8 +180,12 @@ struct Published {
 
 /// Whether the daemon still shows what the publish recorded: a settled token and the base tree,
 /// both equal.
-fn still_clean(ctl: &CtlClient, recorded: &TokenReply) -> Result<bool, motte_jj::ctl::StoreError> {
-    let t = ctl.token()?;
+fn still_clean(
+    ctl: &CtlClient,
+    skip: &[String],
+    recorded: &TokenReply,
+) -> Result<bool, motte_jj::ctl::StoreError> {
+    let t = ctl.token(skip)?;
     Ok(t.settled() && t.token == recorded.token && t.base_tree == recorded.base_tree)
 }
 

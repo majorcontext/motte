@@ -6,7 +6,9 @@ package upperdir
 import (
 	"context"
 	"errors"
+	"hash/fnv"
 	"io/fs"
+	"sort"
 	"strings"
 )
 
@@ -90,6 +92,44 @@ type BaseEntry struct {
 type BaseTree interface {
 	Lookup(ctx context.Context, path string) (BaseEntry, bool, error)
 	List(ctx context.Context, dir string) ([]BaseEntry, error)
+}
+
+// Skip is a set of merged directory paths that Scan and Fingerprint do not enter. A nil Skip skips nothing. The
+// caller proves that the base tree holds no entry at a skipped path.
+type Skip map[string]struct{}
+
+// NewSkip builds a Skip from paths.
+func NewSkip(paths []string) Skip {
+	if len(paths) == 0 {
+		return nil
+	}
+	s := make(Skip, len(paths))
+	for _, p := range paths {
+		s[p] = struct{}{}
+	}
+	return s
+}
+
+func (s Skip) id() uint64 {
+	if len(s) == 0 {
+		return 0
+	}
+	paths := make([]string, 0, len(s))
+	for p := range s {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	h := fnv.New64a()
+	for _, p := range paths {
+		_, _ = h.Write([]byte(p))
+		_, _ = h.Write([]byte{0})
+	}
+	return h.Sum64() | 1
+}
+
+func (s Skip) has(p string) bool {
+	_, ok := s[p]
+	return ok
 }
 
 func join(dir, name string) string {
