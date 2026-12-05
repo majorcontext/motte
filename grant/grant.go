@@ -25,12 +25,13 @@ const (
 	ScopeImport   Scope = "import"
 	ScopeOperator Scope = "operator"
 	ScopeMerge    Scope = "merge"
+	ScopeAttach   Scope = "attach"
 )
 
-// Valid reports whether s is one of the six scopes.
+// Valid reports whether s is one of the seven scopes.
 func (s Scope) Valid() bool {
 	switch s {
-	case ScopeNode, ScopeRead, ScopeWrite, ScopeImport, ScopeOperator, ScopeMerge:
+	case ScopeNode, ScopeRead, ScopeWrite, ScopeImport, ScopeOperator, ScopeMerge, ScopeAttach:
 		return true
 	}
 	return false
@@ -54,6 +55,12 @@ type Claims struct {
 	Repo    string `json:"repo,omitempty"`
 	Owner   string `json:"owner,omitempty"`
 	Subject string `json:"subject,omitempty"`
+	// Commit, PodUID, VolumeID and Name belong to an attach grant: it lets one volume of one pod show the tree of
+	// Commit under Name. No other scope carries them.
+	Commit   string `json:"commit,omitempty"`
+	PodUID   string `json:"pod_uid,omitempty"`
+	VolumeID string `json:"volume_id,omitempty"`
+	Name     string `json:"name,omitempty"`
 	// Refs are the ref patterns that a merge grant may move: a ref name, or a prefix that ends in "*". A merge grant
 	// moves only the refs that a pattern matches, and a merge grant without Refs is not valid. No other scope carries
 	// Refs.
@@ -76,6 +83,9 @@ func (c Claims) valid() bool {
 	if c.Scope == ScopeMerge && len(c.Refs) == 0 {
 		return false
 	}
+	if c.Scope != ScopeAttach && (c.Commit != "" || c.PodUID != "" || c.VolumeID != "" || c.Name != "") {
+		return false
+	}
 	switch c.Scope {
 	case ScopeNode:
 		return c.WS != "" && c.Epoch != 0 && c.Repo != ""
@@ -83,6 +93,8 @@ func (c Claims) valid() bool {
 		return c.Repo != ""
 	case ScopeOperator:
 		return true
+	case ScopeAttach:
+		return c.WS != "" && c.Epoch != 0 && c.Repo != "" && c.Commit != "" && c.PodUID != "" && c.VolumeID != "" && c.Name != ""
 	}
 	return false
 }

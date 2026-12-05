@@ -620,6 +620,7 @@ Every external provider sits behind an interface that its consumer owns. A provi
 | identity | `identity.Verifier` | `identity/identitytest.Run` | `identity/oidc`, `identity/usertoken` | |
 | release-publisher | `internal/release/publish.Publisher` | `internal/release/publish/publishtest.Run` | `internal/release/publish/dir`, `internal/release/publish/github` | |
 | mount-transport | `internal/vfs/transport.Transport` | `internal/vfs/transport/transporttest.Run` | `internal/vfs/transport/direct`, `internal/vfs/transport/fuseoverlay` | |
+| repo-attacher | `internal/vfs/repos.Attacher` | `internal/vfs/repos/attachtest.Run` | `internal/vfs/repos/httpattach`, `internal/vfs/repos/memattach` | |
 
 - A cell that names Go code is `dir.Identifier`: the directory is relative to the module root.
 - A seam that meets the rule has an interface, a suite and at least two implementations. A seam that does not has a reason in the Gap column, and its name is a line of `testdata/seam-gaps.txt`. The list only shrinks: CI fails a gap that the merge base does not list.
@@ -735,7 +736,8 @@ A grant is `mg1.<base64url payload>.<base64url signature>`. The payload is JSON.
 | Claim | Meaning |
 |---|---|
 | `kid` | Key identifier. The verifier selects the public key by `kid`. |
-| `scope` | One of `node`, `read`, `write`, `import`, `operator`, `merge`. |
+| `scope` | One of `node`, `read`, `write`, `import`, `operator`, `merge`, `attach`. |
+| `commit`, `pod_uid`, `volume_id`, `name` | Only an `attach` grant carries them (see Repos volume). |
 | `refs` | Ref patterns, at most 64: a ref name, or a prefix that ends in `*`. Only a `merge` grant carries them, and a `merge` grant must carry at least one: a `merge` grant with no `refs` is not valid, so the control plane does not mint it and every route answers 401 to it, whatever the route. A `merge` grant moves only the refs that a pattern matches, on every path that moves or deletes a ref: a land (`ref`), `PUT` and `DELETE` of a ref, and each command of a git push. A ref that no pattern matches answers 403 `vcs_repo_forbidden` on a land and a ref route, and `ng <ref> not in the grant` for a push command, and the other commands of the push go on. |
 | `ws` | Workspace identifier. |
 | `epoch` | Claim epoch of the workspace when the grant was minted. |
@@ -744,7 +746,7 @@ A grant is `mg1.<base64url payload>.<base64url signature>`. The payload is JSON.
 | `subject` | The creator, for traces only. It grants nothing. |
 | `exp` | Expiry as Unix seconds. A grant is valid while `now < exp`. |
 
-Required claims by scope: `node` needs `ws`, `epoch` and `repo`. `read`, `write`, `import` and `merge` need `repo`. `operator` needs none.
+Required claims by scope: `node` needs `ws`, `epoch` and `repo`. `read`, `write`, `import` and `merge` need `repo`. `operator` needs none. `attach` needs `ws`, `epoch`, `repo`, `commit`, `pod_uid`, `volume_id` and `name`. A scope other than `attach` with one of `commit`, `pod_uid`, `volume_id` or `name` is not valid. No route of the store serves an `attach` grant: it answers 403.
 
 The verifier holds only public keys. Each key has a `kid` and a set of allowed scopes. The verifier rejects a grant whose scope is not allowed for its key. Every rejection answers 401 with the same error, and the response never carries the grant. A valid grant whose scope a route does not serve answers 403 `vcs_repo_forbidden`; a grant that is not valid answers 401. The same rule holds for every route, including the git routes.
 
@@ -901,6 +903,18 @@ A failure in step 5 undoes the earlier steps in reverse order. A publish for a v
 ### Volume attributes
 
 Package `volume` is the public contract between a caller and the plugin. A workspace volume has the attributes `workspace`, `epoch`, `repo`, `commit` and `runtime`, and optionally `layer-env` (see Workspace layers). A workspace is 1 to 64 characters of `A-Za-z0-9_-`, because it names a directory. `runtime` only labels telemetry. `ParsePublication` rejects a missing workspace or repository and a commit that is not a SHA-1. The control socket volume has `volume=ctl` and the `workspace` of the volume whose socket it binds. The workspace sees the socket at `volume.CtlDir/volume.CtlSocket` (`/run/motte-vfs/ctl.sock`), and `MOTTE_VFS_SOCK` names it. The CSI driver name is a flag of `csi` and the chart value `driverName`.
+
+### Repos volume
+
+A repos volume shows the repositories that a control plane lets the pod see, each at `<mount>/<owner>/<name>`, read-only, attached when the pod first looks the name up. It has the attributes `volume=repos`, `workspace` (the main workspace of the pod; it labels telemetry), `attach-url` (an `http` or `https` URL with no user part) and optionally `attach-budget` (a duration from 1 second to 5 minutes; the default is 30 seconds). A pod has one repos volume; the plugin refuses a second one for the same pod. The plugin serves it to the pods of `-allowed-namespaces`, as it serves a workspace volume. A name is `owner/name`: two parts of 1 to 100 characters of `A-Za-z0-9._-`, each starting with a letter or a digit.
+
+The attach request. On the first lookup of a name the node sends `POST attach-url` with a JSON body `{pod_uid, volume_id, workspace, name, ts, nonce}`, the headers `Motte-Node-Kid` and `Motte-Node-Signature`, and the signature, base64url without padding, of the node key (ML-DSA-65, the key of `-grant-key-file`) over the body in the context `motte-attach-request-v1`. `pod_uid` and `volume_id` come from the kubelet at publish; the sandbox cannot choose them, and it can ask for any name. `ts` is Unix seconds and `nonce` is random. The receiver, which is the control plane, checks the signature, that `ts` is within 60 seconds of its own time, and that it has not accepted the `nonce` before. It keeps each accepted `nonce` until after `ts` plus 60 seconds, or for 120 seconds from the first acceptance, and checks and records it in one atomic step across its replicas, because a request that is stamped 60 seconds ahead is accepted for 120 seconds. The daemon keeps no nonce cache: a replayed request can only make a grant that names the same pod and volume. Package `attach` has the request, `Sign` and `VerifyRequest` for the sender and the receiver. The receiver refuses a body with anything after the JSON object. A body is at most 64 KiB.
+
+The answer. HTTP 200 with the JSON body `{status, grant, retry_after_ms}`. `ready` carries the attach grant. `denied` means that the principal of the pod may not see the repository, and `not_found` that it does not exist. `pending` means that the control plane prepares it, for example by an import, and asks the node to ask again after `retry_after_ms`. Any other HTTP status, and any other body, is a failure of the control plane.
+
+The attach grant is a grant of scope `attach`, signed by a key that the plugin trusts for that scope (`-attach-key-file`, the public key in JSON `{"kid","key"}`). Its claims are `ws`, `epoch`, `repo`, `commit`, `pod_uid`, `volume_id`, `name` and `exp`. The node accepts the grant only when it names its own pod, its own volume and the name that it asked for, its scope is `attach`, its signature verifies, and it expires within 5 minutes of the node time. Every other grant is refused with one error that says no reason. The grant names a workspace that the control plane created and claimed for this attachment. The node holds no other credential for the repository: from then on it signs `node` grants of one hour for `ws`, `epoch` and `repo`, as for a workspace volume, and the store needs no change.
+
+The commit is pinned. The attached tree is the tree of `commit` at the time of the attach, and it does not change while the pod runs; a new pod, for example after a wake, attaches again and can get a newer commit.
 
 ### Control protocol
 

@@ -162,3 +162,36 @@ func TestMLDSASignatureBindsItsContextAndSize(t *testing.T) {
 		t.Error("an oversized grant was minted")
 	}
 }
+
+func TestAnAttachGrantNamesItsPodVolumeNameAndCommit(t *testing.T) {
+	t.Parallel()
+	priv := mlKey(t)
+	s, v := Signer{Kid: "k", Key: priv}, NewVerifier(Key{"k", priv.Public(), []Scope{ScopeAttach}})
+	full := Claims{Scope: ScopeAttach, WS: "w1", Epoch: 1, Repo: "n:a", Commit: strings.Repeat("a", 40), PodUID: "p", VolumeID: "v", Name: "o/n", Exp: 2000}
+	tok, err := s.Mint(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := v.Verify(tok, time.Unix(1000, 0))
+	if err != nil || got.PodUID != "p" || got.VolumeID != "v" || got.Name != "o/n" || got.Commit != full.Commit {
+		t.Fatalf("claims = %+v, %v", got, err)
+	}
+	for name, c := range map[string]Claims{
+		"no workspace":        {Scope: ScopeAttach, Epoch: 1, Repo: "n:a", Commit: full.Commit, PodUID: "p", VolumeID: "v", Name: "o/n"},
+		"no epoch":            {Scope: ScopeAttach, WS: "w1", Repo: "n:a", Commit: full.Commit, PodUID: "p", VolumeID: "v", Name: "o/n"},
+		"no repo":             {Scope: ScopeAttach, WS: "w1", Epoch: 1, Commit: full.Commit, PodUID: "p", VolumeID: "v", Name: "o/n"},
+		"no commit":           {Scope: ScopeAttach, WS: "w1", Epoch: 1, Repo: "n:a", PodUID: "p", VolumeID: "v", Name: "o/n"},
+		"no pod":              {Scope: ScopeAttach, WS: "w1", Epoch: 1, Repo: "n:a", Commit: full.Commit, VolumeID: "v", Name: "o/n"},
+		"no volume":           {Scope: ScopeAttach, WS: "w1", Epoch: 1, Repo: "n:a", Commit: full.Commit, PodUID: "p", Name: "o/n"},
+		"no name":             {Scope: ScopeAttach, WS: "w1", Epoch: 1, Repo: "n:a", Commit: full.Commit, PodUID: "p", VolumeID: "v"},
+		"pod on a node grant": {Scope: ScopeNode, WS: "w1", Epoch: 1, Repo: "n:a", PodUID: "p"},
+	} {
+		if _, err := s.Mint(c); err == nil {
+			t.Errorf("%s: Mint accepted", name)
+		}
+	}
+	other := mlKey(t)
+	if _, err := NewVerifier(Key{"k", other.Public(), []Scope{ScopeNode}}).Verify(tok, time.Unix(1000, 0)); err == nil {
+		t.Error("a key that may sign node grants only accepted an attach grant")
+	}
+}
