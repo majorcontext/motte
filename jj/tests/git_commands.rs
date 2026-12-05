@@ -506,6 +506,237 @@ fn a_git_fetch_without_names_takes_at_most_100_bookmarks() {
     );
 }
 
+fn remote_names(s: &Setup) -> Vec<String> {
+    let listed = s.f.jj(
+        &s.ws.mount,
+        &[
+            "bookmark",
+            "list",
+            "-a",
+            "-T",
+            "name ++ \"@\" ++ remote ++ \"\\n\"",
+        ],
+    );
+    listed
+        .lines()
+        .filter_map(|l| l.strip_suffix("@origin"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn many_branches(s: &Setup, count: usize) {
+    let lines: String = (0..count)
+        .map(|i| format!("{} refs/heads/b{i:03}\n", s.ws.commit))
+        .collect();
+    std::fs::write(s.origin.dir.join("packed-refs"), lines).unwrap();
+}
+
+fn origin_commit(s: &Setup, parents: &[CommitId], seed: u32) -> String {
+    let tree = s.f.tree(&[("a", "1"), ("b", "2"), ("c", "3")].into());
+    let id = s.f.commit_on(parents, tree, seed);
+    s.origin.take_objects(&s.f);
+    id
+}
+
+#[test]
+fn a_git_fetch_without_names_takes_main_when_head_names_no_branch() {
+    let s = Setup::new();
+    many_branches(&s, 150);
+    git(
+        &s.origin.dir,
+        &["symbolic-ref", "HEAD", "refs/heads/gone"],
+        None,
+    );
+    let moved = origin_commit(&s, &[CommitId::try_from_hex(&s.ws.commit).unwrap()], 2);
+    git(
+        &s.origin.dir,
+        &["update-ref", "refs/heads/main", &moved],
+        None,
+    );
+    let (ok, text) = s.jj(&["motte", "fetch"]);
+    assert!(ok, "{text}");
+    let got = s.f.jj(
+        &s.ws.mount,
+        &["log", "-r", "main@origin", "--no-graph", "-T", "commit_id"],
+    );
+    assert_eq!(got, moved, "{text}");
+}
+
+#[test]
+fn a_git_fetch_without_names_takes_the_tracked_bookmarks_before_the_others() {
+    let s = Setup::new();
+    many_branches(&s, 150);
+    let (ok, text) = s.jj(&["motte", "fetch", "-b", "b149"]);
+    assert!(ok, "{text}");
+    let moved = origin_commit(&s, &[CommitId::try_from_hex(&s.ws.commit).unwrap()], 2);
+    git(
+        &s.origin.dir,
+        &["update-ref", "refs/heads/b149", &moved],
+        None,
+    );
+    let (ok, text) = s.jj(&["motte", "fetch"]);
+    assert!(ok && text.contains("b149: "), "{text}");
+    let got = s.f.jj(
+        &s.ws.mount,
+        &["log", "-r", "b149@origin", "--no-graph", "-T", "commit_id"],
+    );
+    assert_eq!(got, moved);
+}
+
+fn wrapped_git(s: &Setup, on_others: &str) -> Vec<(String, String)> {
+    let bin = s.f.dir.path().join("wrapbin");
+    std::fs::create_dir(&bin).unwrap();
+    let wrapper = bin.join("git");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\ncase \"$*\" in *refs/heads/b0*) {on_others};; esac\nexec /usr/bin/env -S PATH=\"$REAL_PATH\" git \"$@\"\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &wrapper,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let real = std::env::var("PATH").unwrap();
+    let mut env = s.origin.env();
+    env.extend([
+        ("PATH".into(), format!("{}:{real}", bin.display())),
+        ("REAL_PATH".into(), real),
+        ("MOTTE_FETCH_EXTRA_SECONDS".into(), "1".into()),
+    ]);
+    env
+}
+
+#[test]
+fn a_git_fetch_without_names_records_the_default_branch_when_the_others_time_out() {
+    let s = Setup::new();
+    many_branches(&s, 10);
+    let moved = origin_commit(&s, &[CommitId::try_from_hex(&s.ws.commit).unwrap()], 2);
+    git(
+        &s.origin.dir,
+        &["update-ref", "refs/heads/main", &moved],
+        None,
+    );
+    let env = wrapped_git(&s, "sleep 30");
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (ok, text) = s.f.jj_try(&s.ws.mount, &["motte", "fetch"], &env);
+    assert!(
+        ok && text.contains("stopped fetching the other bookmarks after 1 seconds"),
+        "{text}"
+    );
+    let got = s.f.jj(
+        &s.ws.mount,
+        &["log", "-r", "main@origin", "--no-graph", "-T", "commit_id"],
+    );
+    assert_eq!(got, moved);
+    assert!(!remote_names(&s).contains(&"b000".to_owned()));
+}
+
+#[test]
+fn a_git_fetch_without_names_names_the_default_branch_when_the_others_fail() {
+    let s = Setup::new();
+    many_branches(&s, 10);
+    let moved = origin_commit(&s, &[CommitId::try_from_hex(&s.ws.commit).unwrap()], 2);
+    git(
+        &s.origin.dir,
+        &["update-ref", "refs/heads/main", &moved],
+        None,
+    );
+    let env = wrapped_git(&s, "exit 1");
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (ok, text) = s.f.jj_try(&s.ws.mount, &["motte", "fetch"], &env);
+    assert!(!ok && text.contains("fetched main before it"), "{text}");
+}
+
+#[test]
+fn a_git_fetch_without_names_stops_the_other_bookmarks_at_200_commits() {
+    let s = Setup::new();
+    let held: Vec<String> =
+        s.f.daemon
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .keys()
+            .cloned()
+            .collect();
+    let tree = s.f.tree(&[("a", "1"), ("b", "2"), ("c", "3")].into());
+    let mut tip =
+        s.f.commit_on(&[CommitId::from_bytes(&[0; 20])], tree.clone(), 1000);
+    for i in 1..300 {
+        tip = s.f.commit_on(
+            &[CommitId::try_from_hex(&tip).unwrap()],
+            tree.clone(),
+            1000 + i,
+        );
+    }
+    s.origin.take_objects(&s.f);
+    s.f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .retain(|sha, _| held.contains(sha));
+    git(&s.origin.dir, &["update-ref", "refs/heads/old", &tip], None);
+    let (ok, text) = s.jj(&["motte", "fetch"]);
+    assert!(ok, "{text}");
+    let listed = s.f.jj(
+        &s.ws.mount,
+        &[
+            "log",
+            "-r",
+            "::old@origin",
+            "--no-graph",
+            "-T",
+            "commit_id ++ \"\\n\"",
+        ],
+    );
+    assert!(listed.lines().count() <= 202, "{}", listed.lines().count());
+}
+
+#[test]
+fn a_git_fetch_without_names_keeps_a_local_commit_that_a_later_step_fetches_as_history() {
+    let s = Setup::new();
+    let topic = s.bookmark("topic", "x");
+    let change = s.f.jj(
+        &s.ws.mount,
+        &[
+            "log",
+            "-r",
+            "topic",
+            "--no-graph",
+            "-T",
+            "change_id.normal_hex()",
+        ],
+    );
+    let base = CommitId::try_from_hex(&s.ws.commit).unwrap();
+    let moved = origin_commit(&s, &[base], 7);
+    let landed = s.f.commit_with_change(
+        &[CommitId::try_from_hex(&moved).unwrap()],
+        s.f.tree(&[("a", "x"), ("b", "2"), ("c", "3")].into()),
+        jj_lib::backend::ChangeId::try_from_hex(&change).unwrap(),
+        "topic\n",
+    );
+    let child = origin_commit(&s, &[CommitId::try_from_hex(&topic).unwrap()], 9);
+    git(
+        &s.origin.dir,
+        &["update-ref", "refs/heads/main", &landed],
+        None,
+    );
+    git(
+        &s.origin.dir,
+        &["update-ref", "refs/heads/topic", &child],
+        None,
+    );
+    let (ok, text) = s.jj(&["motte", "fetch"]);
+    assert!(ok && !text.contains("landed as"), "{text}");
+    let kept = s.f.jj(
+        &s.ws.mount,
+        &["log", "-r", "topic", "--no-graph", "-T", "commit_id"],
+    );
+    assert_eq!(kept, topic, "the pushed commit was hidden");
+}
+
 #[test]
 fn a_git_push_that_loses_its_claim_sends_nothing_to_origin() {
     let s = Setup::new();

@@ -24,6 +24,32 @@ fn branches(stored: &HashMap<String, String>) -> HashMap<String, String> {
         .collect()
 }
 
+fn choose(
+    ui: &mut Ui,
+    repo: &jj_lib::repo::ReadonlyRepo,
+    names: &[String],
+    named: &[String],
+    stored: &HashMap<String, String>,
+    default_branch: &str,
+) -> Result<Vec<String>, Fail> {
+    Ok(if !names.is_empty() && named.is_empty() {
+        vec![]
+    } else if names.is_empty() {
+        let tracked = fetch::tracked(repo);
+        fetch::wanted(ui, named, &branches(stored), Some(default_branch), &tracked)?.names
+    } else {
+        fetch::wanted(ui, named, stored, Some(default_branch), &[])?.names
+    })
+}
+
+fn landing<'a>(tips: &'a [Tip], shallow: &'a [gix::ObjectId]) -> fetch::Landing<'a> {
+    fetch::Landing {
+        tips,
+        shallow,
+        settle: true,
+    }
+}
+
 pub async fn fetch(
     ui: &mut Ui,
     ws: &mut WorkspaceCommandHelper,
@@ -53,20 +79,14 @@ pub async fn fetch(
         .filter(|n| !gone.contains(n))
         .cloned()
         .collect();
-    let wanted = if !names.is_empty() && named.is_empty() {
-        vec![]
-    } else if names.is_empty() {
-        fetch::wanted(ui, &named, &branches(&stored), Some(default_branch))?
-    } else {
-        fetch::wanted(ui, &named, &stored, Some(default_branch))?
-    };
+    let wanted = choose(ui, &repo, names, &named, &stored, default_branch)?;
     let (old, pending) = fetch::compare(&repo, &wanted, &stored)?;
     if pending.is_empty() {
         if gone.is_empty() {
             return fetch::up_to_date(ui, &wanted);
         }
         push::claim(&ctl, "fetched")?;
-        return fetch::record(ui, ws, &wanted, &old, &[], &[], &gone).await;
+        return fetch::record(ui, ws, &wanted, &old, &landing(&[], &[]), &gone).await;
     }
 
     let mut tips = vec![];
@@ -108,5 +128,5 @@ pub async fn fetch(
         ));
     };
     push::claim(&ctl, "fetched")?;
-    fetch::record(ui, ws, &wanted, &old, &tips, &shallow, &gone).await
+    fetch::record(ui, ws, &wanted, &old, &landing(&tips, &shallow), &gone).await
 }

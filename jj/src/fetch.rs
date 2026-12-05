@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::io::Write as _;
+use std::time::Duration;
 
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::command_error::CommandError;
@@ -22,6 +23,12 @@ use crate::repo_config::{self, Origin};
 
 /// Most bookmarks that a fetch with no `-b` takes from origin.
 const MAX_BOOKMARKS: usize = 100;
+
+const DEFAULT_FALLBACK: [&str; 2] = ["main", "master"];
+
+const EXTRA_DEPTHS: [usize; 3] = [1, 20, 200];
+
+const EXTRA_SECONDS: u64 = 60;
 
 /// Commits of history per head that each attempt asks for, up to the walk limit.
 const DEPTHS: [usize; 4] = [1, 20, 200, WALK_LIMIT];
@@ -64,6 +71,7 @@ fn report(ui: &mut Ui, line: &str) -> Result<(), Fail> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub(crate) struct Tip {
     pub name: String,
     pub id: CommitId,
@@ -108,24 +116,114 @@ async fn fetch(ui: &mut Ui, helper: &CommandHelper, args: &FetchArgs) -> Result<
         )
     })?;
     let ctl = daemon(ws.repo_path()).map_err(|e| Fail::new(Outcome::Refused, e))?;
-    let repo = ws.repo().clone();
 
     push::claim(&ctl, "fetched")?;
-    let git = Git::open(ws.repo_path(), &origin.url)?;
+    let mut git = Git::open(ws.repo_path(), &origin.url)?;
     let remote = git.ls_remote(&names)?;
-    let wanted = wanted(ui, &names, &remote.tips, remote.default_branch.as_deref())?;
-    let (old, pending) = compare(&repo, &wanted, &remote.tips)?;
-    if pending.is_empty() {
-        return up_to_date(ui, &wanted);
+    let tracked = tracked(ws.repo());
+    let wanted = wanted(
+        ui,
+        &names,
+        &remote.tips,
+        remote.default_branch.as_deref(),
+        &tracked,
+    )?;
+    let mut landed = vec![];
+    let mut outcome = Ok(());
+    for stage in stages(&names, wanted) {
+        if stage.extra {
+            git.limit(Duration::from_secs(extra_seconds()));
+        }
+        match fetch_stage(ui, &mut ws, &ctl, &git, &remote.tips, &stage, &mut landed).await {
+            Err(_) if stage.extra && git.timed_out() => writeln!(
+                ui.warning_default(),
+                "stopped fetching the other bookmarks after {} seconds. Name the ones you need with -b",
+                extra_seconds()
+            )
+            .map_err(CommandError::from)?,
+            Err(f) => {
+                let done: Vec<&str> = landed.iter().map(|(t, _)| t.name.as_str()).collect();
+                outcome = Err(if done.is_empty() {
+                    f
+                } else {
+                    f.after("fetched", &done)
+                });
+                break;
+            }
+            Ok(()) => {}
+        }
     }
+    if matches!(&outcome, Err(f) if f.outcome == Outcome::ClaimLost) {
+        return outcome;
+    }
+    let settled = settle_after(ui, &mut ws, &landed).await;
+    outcome.and(settled)
+}
 
+struct Stage {
+    names: Vec<String>,
+    extra: bool,
+    deferred: bool,
+}
+
+fn extra_seconds() -> u64 {
+    std::env::var("MOTTE_FETCH_EXTRA_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(EXTRA_SECONDS)
+}
+
+fn stages(names: &[String], wanted: Wanted) -> Vec<Stage> {
+    if !names.is_empty() {
+        return vec![Stage {
+            names: wanted.names,
+            extra: false,
+            deferred: false,
+        }];
+    }
+    let mut names = wanted.names;
+    let mut out = vec![];
+    if wanted.default.is_some() {
+        out.push(Stage {
+            names: names.drain(..1).collect(),
+            extra: false,
+            deferred: true,
+        });
+    }
+    if !names.is_empty() {
+        out.push(Stage {
+            names,
+            extra: true,
+            deferred: true,
+        });
+    }
+    out
+}
+
+async fn fetch_stage(
+    ui: &mut Ui,
+    ws: &mut jj_cli::cli_util::WorkspaceCommandHelper,
+    ctl: &CtlClient,
+    git: &Git,
+    tips: &std::collections::HashMap<String, String>,
+    stage: &Stage,
+    landed: &mut Vec<(Tip, Option<CommitId>)>,
+) -> Result<(), Fail> {
+    let wanted = &stage.names;
+    let depths: &[usize] = if stage.extra { &EXTRA_DEPTHS } else { &DEPTHS };
+    let repo = ws.repo().clone();
+    let (old, pending) = compare(&repo, wanted, tips)?;
+    if pending.is_empty() {
+        return up_to_date(ui, wanted);
+    }
     let Fetched {
         tips,
         commits,
         shallow,
-    } = obtain(&git, &ctl, &repo, &pending).await?;
-    push::claim(&ctl, "fetched")?;
-    let stored = fetch_objects::store(&ctl, &git, &push::open_odb(&git)?, &commits)?;
+    } = obtain(git, ctl, &repo, &pending, depths).await?;
+    git.check_time()?;
+    push::claim(ctl, "fetched")?;
+    let stored = fetch_objects::store(ctl, git, &push::open_odb(git)?, &commits)?;
     writeln!(
         ui.status(),
         "Fetched {} commits ({} objects, {} bytes) from {REMOTE}",
@@ -134,7 +232,64 @@ async fn fetch(ui: &mut Ui, helper: &CommandHelper, args: &FetchArgs) -> Result<
         stored.bytes
     )
     .map_err(CommandError::from)?;
-    record(ui, &mut ws, &wanted, &old, &tips, &shallow, &[]).await
+    git.check_time()?;
+    let got = Landing {
+        tips: &tips,
+        shallow: &shallow,
+        settle: !stage.deferred,
+    };
+    record(ui, ws, wanted, &old, &got, &[]).await?;
+    if stage.deferred {
+        let before = before_tips(&tips, wanted, &old);
+        landed.extend(tips.into_iter().zip(before));
+    }
+    Ok(())
+}
+
+pub(crate) struct Landing<'a> {
+    pub tips: &'a [Tip],
+    pub shallow: &'a [gix::ObjectId],
+    pub settle: bool,
+}
+
+fn before_tips(tips: &[Tip], wanted: &[String], old: &[RemoteRef]) -> Vec<Option<CommitId>> {
+    tips.iter()
+        .map(|t| {
+            wanted
+                .iter()
+                .zip(old)
+                .find(|(name, _)| **name == t.name)
+                .and_then(|(_, r)| r.target.as_normal().cloned())
+        })
+        .collect()
+}
+
+async fn settle_after(
+    ui: &mut Ui,
+    ws: &mut jj_cli::cli_util::WorkspaceCommandHelper,
+    landed: &[(Tip, Option<CommitId>)],
+) -> Result<(), Fail> {
+    if landed.is_empty() || QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    let (tips, before): (Vec<Tip>, Vec<Option<CommitId>>) = landed.iter().cloned().unzip();
+    let mut tx = ws.start_transaction();
+    let settled = settle_landed(&mut tx, &tips, &before).await?;
+    if settled.is_empty() {
+        return Ok(());
+    }
+    tx.finish(ui, "settle landed commits".to_owned()).await?;
+    for (local, landed) in settled {
+        report(
+            ui,
+            &format!(
+                "{}: landed as {}",
+                short(&local.hex()),
+                short(&landed.hex())
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 /// The recorded `NAME@origin` of each wanted bookmark, and the wanted bookmarks whose commit at
@@ -185,13 +340,29 @@ pub(crate) fn known_roots(repo: &jj_lib::repo::ReadonlyRepo) -> Result<HashSet<C
         .collect())
 }
 
-/// The bookmarks to fetch: the named ones, or the default branch and the first of the others.
+pub(crate) struct Wanted {
+    pub names: Vec<String>,
+    pub default: Option<String>,
+}
+
+pub(crate) fn tracked(repo: &jj_lib::repo::ReadonlyRepo) -> Vec<String> {
+    let mut names: Vec<String> = repo
+        .view()
+        .remote_bookmarks(RemoteName::new(REMOTE))
+        .filter(|(_, r)| r.is_tracked())
+        .map(|(name, _)| name.as_str().to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 pub(crate) fn wanted(
     ui: &mut Ui,
     names: &[String],
     tips: &std::collections::HashMap<String, String>,
     default: Option<&str>,
-) -> Result<Vec<String>, Fail> {
+    tracked: &[String],
+) -> Result<Wanted, Fail> {
     if !names.is_empty() {
         if let Some(missing) = names.iter().find(|n| !tips.contains_key(*n)) {
             return Err(Fail::new(
@@ -199,24 +370,41 @@ pub(crate) fn wanted(
                 format!("{REMOTE} has no bookmark {missing}"),
             ));
         }
-        return Ok(names.to_vec());
+        return Ok(Wanted {
+            names: names.to_vec(),
+            default: None,
+        });
     }
-    let mut all: Vec<String> = tips.keys().cloned().collect();
-    all.sort();
-    if let Some(d) = default.filter(|d| tips.contains_key(*d)) {
-        all.retain(|n| n != d);
-        all.insert(0, d.to_owned());
-    }
-    if all.len() > MAX_BOOKMARKS {
+    let default = default
+        .filter(|d| tips.contains_key(*d))
+        .or_else(|| DEFAULT_FALLBACK.into_iter().find(|d| tips.contains_key(*d)))
+        .map(str::to_owned);
+    let mut out: Vec<String> = default.iter().cloned().collect();
+    out.extend(
+        tracked
+            .iter()
+            .filter(|n| tips.contains_key(*n) && !out.contains(n))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    let lead = out.len();
+    let mut others: Vec<String> = tips.keys().filter(|n| !out.contains(n)).cloned().collect();
+    others.sort();
+    let total = lead + others.len();
+    if total > MAX_BOOKMARKS {
         writeln!(
             ui.warning_default(),
-            "{REMOTE} has {} bookmarks; fetching {MAX_BOOKMARKS}. Name the others with -b",
-            all.len()
+            "{REMOTE} has {total} bookmarks; fetching {MAX_BOOKMARKS}: the default branch, the ones you track, then others by name. Name the rest with -b",
         )
         .map_err(CommandError::from)?;
-        all.truncate(MAX_BOOKMARKS);
+        out.truncate(MAX_BOOKMARKS);
+        others.truncate(MAX_BOOKMARKS.saturating_sub(lead));
     }
-    Ok(all)
+    out.extend(others);
+    Ok(Wanted {
+        names: out,
+        default,
+    })
 }
 
 /// Fetches the heads with more history until the walk reaches commits that jj holds, or, at the
@@ -234,9 +422,10 @@ async fn obtain(
     ctl: &CtlClient,
     repo: &jj_lib::repo::ReadonlyRepo,
     pending: &[String],
+    depths: &[usize],
 ) -> Result<Fetched, Fail> {
     let known = known_roots(repo)?;
-    for (n, depth) in DEPTHS.into_iter().enumerate() {
+    for (n, depth) in depths.iter().copied().enumerate() {
         git.fetch_heads(pending, depth)?;
         let fetched = git.fetched()?;
         let mut tips = vec![];
@@ -252,7 +441,7 @@ async fn obtain(
         }
         let ids: Vec<gix::ObjectId> = tips.iter().map(|t| push::to_oid(&t.id)).collect();
         let odb = push::open_odb(git)?;
-        let last = n + 1 == DEPTHS.len();
+        let last = n + 1 == depths.len();
         if let Walk::Done { commits, shallow } =
             fetch_objects::walk(ctl, Some(&odb), repo.index(), &known, &ids, last).await?
         {
@@ -277,10 +466,10 @@ pub(crate) async fn record(
     ws: &mut jj_cli::cli_util::WorkspaceCommandHelper,
     wanted: &[String],
     old: &[RemoteRef],
-    tips: &[Tip],
-    shallow: &[gix::ObjectId],
+    got: &Landing<'_>,
     gone: &[String],
 ) -> Result<(), Fail> {
+    let (tips, shallow) = (got.tips, got.shallow);
     let mut tx = ws.start_transaction();
     add_tips(&mut tx, tips, shallow).await?;
     let mut lines = vec![];
@@ -312,17 +501,8 @@ pub(crate) async fn record(
             follow_local(ui, &mut tx, name, tip, before).await?;
         }
     }
-    let before: Vec<Option<CommitId>> = tips
-        .iter()
-        .map(|t| {
-            wanted
-                .iter()
-                .zip(old)
-                .find(|(name, _)| **name == t.name)
-                .and_then(|(_, r)| r.target.as_normal().cloned())
-        })
-        .collect();
-    let settled = if QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+    let before = before_tips(tips, wanted, old);
+    let settled = if QUIET.load(std::sync::atomic::Ordering::Relaxed) || !got.settle {
         vec![]
     } else {
         settle_landed(&mut tx, tips, &before).await?

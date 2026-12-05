@@ -3,6 +3,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,8 @@ const DENIED: [&str; 6] = [
 pub struct Git {
     dir: PathBuf,
     deadline: Instant,
+    limit: Duration,
+    timed_out: AtomicBool,
 }
 
 pub struct Finished {
@@ -51,6 +54,8 @@ impl Git {
         let git = Self {
             dir: repo_path.join("motte_git"),
             deadline: Instant::now() + TIMEOUT,
+            limit: TIMEOUT,
+            timed_out: AtomicBool::new(false),
         };
         if !git.dir.join("HEAD").exists() {
             let dir = git.dir.to_string_lossy().into_owned();
@@ -102,13 +107,41 @@ impl Git {
                     // SAFETY: the child leads its own process group.
                     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                     let _ = child.wait();
-                    return Err(Fail::new(
-                        Outcome::Network,
-                        "git timed out after 10 minutes",
-                    ));
+                    return Err(self.timeout());
                 }
             }
         }
+    }
+
+    pub fn limit(&mut self, span: Duration) {
+        let deadline = Instant::now() + span;
+        if deadline < self.deadline {
+            self.deadline = deadline;
+            self.limit = span;
+        }
+    }
+
+    pub fn check_time(&self) -> Result<(), Fail> {
+        if Instant::now() < self.deadline {
+            Ok(())
+        } else {
+            Err(self.timeout())
+        }
+    }
+
+    fn timeout(&self) -> Fail {
+        self.timed_out.store(true, Ordering::Relaxed);
+        let secs = self.limit.as_secs();
+        let span = if secs.is_multiple_of(60) {
+            format!("{} minutes", secs / 60)
+        } else {
+            format!("{secs} seconds")
+        };
+        Fail::new(Outcome::Network, format!("git timed out after {span}"))
+    }
+
+    pub fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Relaxed)
     }
 
     pub fn objects_dir(&self) -> PathBuf {
@@ -340,10 +373,7 @@ impl Git {
                 stdout,
                 stderr,
             }),
-            None => Err(Fail::new(
-                Outcome::Network,
-                "git timed out after 10 minutes",
-            )),
+            None => Err(self.timeout()),
         }
     }
 }
