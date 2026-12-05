@@ -5,7 +5,11 @@ import (
 )
 
 // pending says whether records wait for a flush.
-type pending struct{ dirty bool }
+type pending struct {
+	dirty bool
+	files []File
+	dirs  []string
+}
 
 type capture struct {
 	pending
@@ -81,14 +85,20 @@ func (s *Store) Flush() error {
 
 func (s *Store) capture() capture {
 	c := capture{pending: s.pending, seg: s.seg.f}
+	s.flushing.Store(true)
 	s.pending = pending{}
 	return c
 }
 
-// flushSteps makes the open segment durable. The version files that its records name are durable already.
+// flushSteps makes the version files that the captured records name durable, and then the open segment. A record
+// is never durable before the version file that it names.
 func (s *Store) flushSteps(c capture) error {
+	defer s.flushing.Store(false)
 	if err := s.failure(); err != nil {
 		return err
+	}
+	if err := s.syncVersions(c.files, c.dirs); err != nil {
+		return s.fail(err)
 	}
 	if !c.dirty {
 		return nil

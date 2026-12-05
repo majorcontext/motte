@@ -281,6 +281,9 @@ func (s *Store) replaySegment(sn segName, first bool) (bool, error) {
 		return false, err
 	}
 	if end < int64(len(b)) {
+		if err := s.syncAdopted(); err != nil {
+			return false, err
+		}
 		if err := errors.Join(f.Truncate(end), f.Sync()); err != nil {
 			return false, err
 		}
@@ -354,9 +357,21 @@ func (s *Store) groupFilesOK(group []scanned) (bool, error) {
 	return true, nil
 }
 
-// syncAdopted makes the directory entries of everything that Open found durable, so that a flush after Open
+// syncAdopted makes the version files that the replayed journal names and the directory entries of everything that
+// Open found durable, so that a flush after Open
 // covers state that an earlier process left behind.
 func (s *Store) syncAdopted() error {
+	for name := range s.copyups {
+		f, err := s.disk.Open(s.versionPath(name))
+		if err != nil {
+			return err
+		}
+		err = s.syncVersion(f)
+		_ = f.Close()
+		if err != nil {
+			return err
+		}
+	}
 	shards, err := s.disk.ReadDir(s.path("data"))
 	if err != nil {
 		return err

@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -912,5 +913,124 @@ func TestOversizeBaseFileIsRefusedBeforeItsCopyUp(t *testing.T) {
 	}
 	if s.Seq() != seq {
 		t.Errorf("a refused call appended records")
+	}
+}
+
+func TestTheCopyUpThatFillsTheBatchMakesTheVersionFilesDurable(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ copyUps, survive int }{{1, 0}, {2, 2}} {
+		d := upperstore.NewFakeDisk()
+		s, err := upperstore.Open(upperstore.Options{Disk: d, Dir: "/u", Base: testBase, BaseCommit: "c1", Boot: "b1", Clock: quartz.NewMock(t), MaxOpenVersions: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range c.copyUps {
+			name := fmt.Sprintf("f%d", i)
+			if err := run(s, step{op: "create", name: name, origin: "o/abcd"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(s, w(name, 1, "zz")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d.Crash(upperstore.DropUnflushed, 1)
+		d.Restart()
+		got := 0
+		shards, _ := d.ReadDir("/u/data")
+		for _, sh := range shards {
+			es, _ := d.ReadDir("/u/data/" + sh.Name)
+			got += len(es)
+		}
+		if got != c.survive {
+			t.Errorf("after %d copy-ups and a power loss %d version files survive, want %d", c.copyUps, got, c.survive)
+		}
+	}
+}
+
+type failPoint struct {
+	*upperstore.FakeDisk
+	mu   sync.Mutex
+	name string
+}
+
+func (d *failPoint) Point(name string) error {
+	d.mu.Lock()
+	hit := d.name == name
+	d.mu.Unlock()
+	if hit {
+		return errors.New("injected failure")
+	}
+	return d.FakeDisk.Point(name)
+}
+
+func (d *failPoint) set(name string) {
+	d.mu.Lock()
+	d.name = name
+	d.mu.Unlock()
+}
+
+func TestABatchSyncThatFailsFailsTheStoreForEveryLaterFlush(t *testing.T) {
+	t.Parallel()
+	d := &failPoint{FakeDisk: upperstore.NewFakeDisk()}
+	s, err := upperstore.Open(upperstore.Options{Disk: d, Dir: "/u", Base: testBase, BaseCommit: "c1", Boot: "b1", Clock: quartz.NewMock(t), MaxOpenVersions: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if err := run(s, step{op: "create", name: name, origin: "o/abcd"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run(s, w("a", 1, "zz")); err != nil {
+		t.Fatal(err)
+	}
+	d.set(upperstore.PointBeforeDirFsync)
+	if err := run(s, w("b", 1, "zz")); err == nil {
+		t.Fatal("the copy-up that fills the batch answered nil although the sync failed")
+	}
+	d.set("")
+	if err := s.Flush(); err == nil {
+		t.Fatal("a flush after a failed batch sync answered nil, but the version file of an earlier copy-up is not durable")
+	}
+}
+
+func TestACopyUpLoggedDuringAFlushHasItsVersionFileDurableBeforeTheSegmentSync(t *testing.T) {
+	t.Parallel()
+	d := upperstore.NewFakeDisk()
+	s, err := upperstore.Open(upperstore.Options{Disk: d, Dir: "/u", Base: testBase, BaseCommit: "c1", Boot: "b1", Clock: quartz.NewMock(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if err := run(s, step{op: "create", name: name, origin: "o/abcd"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run(s, w("a", 1, "zz")); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	d.Hook(func(name string) {
+		if name == upperstore.PointBeforeSegmentFsync {
+			once.Do(func() {
+				if err := run(s, w("b", 1, "zz")); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	})
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	d.Crash(upperstore.DropUnflushed, 1)
+	d.Restart()
+	got := 0
+	shards, _ := d.ReadDir("/u/data")
+	for _, sh := range shards {
+		es, _ := d.ReadDir("/u/data/" + sh.Name)
+		got += len(es)
+	}
+	if got != 2 {
+		t.Fatalf("%d version files survive a power loss after a flush that carried two copy-up records, want 2", got)
 	}
 }

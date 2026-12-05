@@ -6,6 +6,7 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"slices"
 )
 
 func (n *node) needsCopyUp() bool { return n.version == "" && n.origin != "" && n.kind == KindFile }
@@ -14,7 +15,7 @@ func versionName(unode, ver uint64) string { return fmt.Sprintf("%016x.%x", unod
 
 func (s *Store) versionPath(name string) string { return s.path("data", name[:2], name) }
 
-// copyUp writes the blob of a base file to a new version file, makes the file and its directories durable,
+// copyUp writes the blob of a base file to a new version file, keeps the file open until the next flush,
 // and returns the record that installs it. The caller holds mu.
 func (s *Store) copyUp(n *node) (copyupP, error) {
 	name := versionName(n.unode, s.ix.seq+1)
@@ -36,27 +37,39 @@ func (s *Store) copyUp(n *node) (copyupP, error) {
 		return copyupP{}, err
 	}
 	crc, err := copyBlob(f, blob)
-	if err == nil {
-		err = s.syncNew(f, []string{shard, data})
-	}
-	f.Close()
 	if err != nil {
+		f.Close()
 		s.disk.Remove(path)
 		return copyupP{}, err
+	}
+	s.pending.files = append(s.pending.files, f)
+	for _, d := range []string{shard, data} {
+		if !slices.Contains(s.pending.dirs, d) {
+			s.pending.dirs = append(s.pending.dirs, d)
+		}
+	}
+	if s.flushing.Load() || len(s.pending.files) >= s.maxVersions {
+		files, dirs := s.pending.files, s.pending.dirs
+		s.pending.files, s.pending.dirs = nil, nil
+		if err := s.syncVersions(files, dirs); err != nil {
+			return copyupP{}, s.fail(err)
+		}
 	}
 	return copyupP{Unode: n.unode, File: name, Size: blob.Size(), CRC: crc}, nil
 }
 
-// syncNew flushes a new file, then each directory that lists it or a new directory on its path.
-func (s *Store) syncNew(f File, dirs []string) error {
-	if err := s.disk.Point(PointBeforeVersionFsync); err != nil {
-		return err
+// syncVersions makes new version files durable, then each directory that lists one or a new directory on its path.
+// It closes every file.
+func (s *Store) syncVersions(files []File, dirs []string) error {
+	var first error
+	for _, f := range files {
+		if first == nil {
+			first = s.syncVersion(f)
+		}
+		_ = f.Close()
 	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if err := s.disk.Point(PointAfterVersionFsync); err != nil {
-		return err
+	if first != nil {
+		return first
 	}
 	for _, d := range dirs {
 		if err := s.disk.Point(PointBeforeDirFsync); err != nil {

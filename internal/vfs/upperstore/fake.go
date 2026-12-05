@@ -36,25 +36,27 @@ const (
 // FakeDisk is an in-memory Disk. For each file and directory it keeps the state that a flush made durable
 // apart from the live state, as F_FULLFSYNC does.
 type FakeDisk struct {
-	mu        sync.Mutex
-	nextIno   int
-	gen       int
-	inodes    map[int]*fakeInode
-	dirs      map[int]*fakeDir
-	nextDir   int
-	locks     map[string]bool
-	crashed   bool
-	armed     int
-	mode      CrashMode
-	seed      int64
-	hits      []string
-	fine      bool
-	open      int
-	syncErr   error
-	syncPath  string
-	openErr   error
-	openMatch string
-	hook      func(string)
+	mu          sync.Mutex
+	nextIno     int
+	gen         int
+	inodes      map[int]*fakeInode
+	dirs        map[int]*fakeDir
+	nextDir     int
+	locks       map[string]bool
+	crashed     bool
+	armed       int
+	mode        CrashMode
+	seed        int64
+	hits        []string
+	fine        bool
+	open        int
+	syncErr     error
+	syncPath    string
+	openErr     error
+	openMatch   string
+	createErr   error
+	createMatch string
+	hook        func(string)
 }
 
 type fakeInode struct {
@@ -263,6 +265,9 @@ func (d *FakeDisk) Create(path string) (File, error) {
 	path = filepath.Clean(path)
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.createErr != nil && strings.Contains(path, d.createMatch) {
+		return nil, d.createErr
+	}
 	parent, err := d.dirLocked(filepath.Dir(path))
 	if err != nil {
 		return nil, err
@@ -527,6 +532,13 @@ func (d *FakeDisk) FailOpen(match string, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.openErr, d.openMatch = err, match
+}
+
+// FailCreate makes Create fail with err for a path that contains match, until it is called with a nil err.
+func (d *FakeDisk) FailCreate(match string, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.createErr, d.createMatch = err, match
 }
 
 // FailSyncDir makes SyncDir fail with err for the path, until it is called with a nil err.

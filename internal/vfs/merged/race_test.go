@@ -92,7 +92,7 @@ func TestFailedCopyUpAppendsNothing(t *testing.T) {
 	x := newFx(t, map[string]string{"d/e/f": "FF"})
 	f := x.walk("d/e/f").Handle
 	tok, dirty := x.token(), x.dirty()
-	x.disk.FailSyncDir("/u/data", syscall.ENOSPC)
+	x.disk.FailCreate("/u/data", syscall.ENOSPC)
 	one := int64(1)
 	for name, call := range map[string]func() error{
 		"write":    func() error { _, err := x.fs.Write(t.Context(), f, 0, []byte("z")); return err },
@@ -108,7 +108,7 @@ func TestFailedCopyUpAppendsNothing(t *testing.T) {
 			t.Fatalf("%s: dirty %q after a failed call, was %q", name, got, dirty)
 		}
 	}
-	x.disk.FailSyncDir("/u/data", nil)
+	x.disk.FailCreate("/u/data", nil)
 	x.write(f, 0, "z")
 	if got := x.dirty(); got != "d/e/f:file" {
 		t.Fatalf("dirty %q after the retry", got)

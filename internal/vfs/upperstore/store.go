@@ -23,7 +23,9 @@ const RootUnode = 1
 
 const (
 	flushInterval = 200 * time.Millisecond
-	defaultLimit  = 64 << 20
+	// maxOpenVersions bounds the version files that wait open for a flush.
+	maxOpenVersions = 64
+	defaultLimit    = 64 << 20
 
 	defaultCheckpointBytes   = 64 << 20
 	defaultCheckpointRecords = 200000
@@ -73,6 +75,8 @@ type Options struct {
 	Clock clock.Clock
 	// SegmentLimit is the size at which the next operation starts a new segment. The default is 64 MiB.
 	SegmentLimit int64
+	// MaxOpenVersions is the count of new version files that wait open for a flush. The default is 64.
+	MaxOpenVersions int
 	// CheckpointBytes and CheckpointRecords are the journal size and the record count above the recovery
 	// snapshot that start a background checkpoint. The defaults are 64 MiB and 200,000.
 	CheckpointBytes   int64
@@ -89,11 +93,15 @@ type errBox struct{ err error }
 
 // Store is the upper store of one workspace.
 type Store struct {
-	o         Options
-	root      string
-	disk      Disk
-	clk       clock.Clock
-	limit     int64
+	o           Options
+	root        string
+	disk        Disk
+	clk         clock.Clock
+	limit       int64
+	maxVersions int
+	// flushing is set from the capture of a flush to the end of its segment sync. A copy-up that is logged meanwhile
+	// makes its files durable at once, because that sync can make its record durable.
+	flushing  atomic.Bool
 	ckBytes   int64
 	ckRecords int
 	lock      io.Closer
@@ -141,7 +149,7 @@ func Open(o Options) (*Store, error) {
 	if o.Disk == nil || o.Dir == "" || o.BaseCommit == "" || o.Boot == "" {
 		return nil, fmt.Errorf("%w: Disk, Dir, BaseCommit and Boot are required", ErrInvalid)
 	}
-	s := &Store{o: o, root: root, disk: o.Disk, clk: clock.Or(o.Clock), limit: o.SegmentLimit, files: map[uint64]File{},
+	s := &Store{o: o, root: root, disk: o.Disk, clk: clock.Or(o.Clock), limit: o.SegmentLimit, maxVersions: cmp.Or(o.MaxOpenVersions, maxOpenVersions), files: map[uint64]File{},
 		ckpt: make(chan struct{}, 1), copyups: map[string]uint64{}}
 	if s.limit <= 0 {
 		s.limit = defaultLimit

@@ -1090,7 +1090,7 @@ A record is `length`, `crc32c`, `seq`, `flags`, `type` and a payload. `crc32c` c
 | `rename` | Both directories, both names, the replaced `unode`. |
 | `setattr` | `unode`, mode, size, times. A size below the current size cuts the content, and a size above it adds a hole that reads as zeros. |
 | `write` | `unode`, offset, the bytes (the redo payload), new size. A write over 1 MiB is several `write` records of at most 1 MiB, all but the last with `more`. |
-| `copyup` | `unode`, the version file name `<unode>.<ver>`, its size and its `crc32c`. `ver` is the `seq` of this record. The file exists and is durable before the record is appended. A copy-up for a write or for a size-changing `setattr` is a `copyup` record with `more`, then the `write` or `setattr` records. The new version file has `floor` infinity. |
+| `copyup` | `unode`, the version file name `<unode>.<ver>`, its size and its `crc32c`. `ver` is the `seq` of this record. The file exists when the record is appended and is durable before the flush that covers the record makes the record durable (see Commit boundary). A copy-up for a write or for a size-changing `setattr` is a `copyup` record with `more`, then the `write` or `setattr` records. The new version file has `floor` infinity. |
 | `xattr`, `opaque` | The node, the name and the value, or the directory. |
 | `xattr_remove` | The node and the name. |
 | `epoch` | Start of a daemon process, with its boot ID. |
@@ -1103,7 +1103,7 @@ A mutating operation runs in this order: take the index lock, check the operatio
 
 **Commit boundary.** A record is durable when a flush has completed after its append. A flush runs these steps in this order, and each step waits for the one before:
 
-1. `fcntl(F_FULLFSYNC)` on each version file created since the last flush, then on the directory of each (`data/xx`), then on `data` when a shard directory is new.
+1. `fcntl(F_FULLFSYNC)` on each version file created since the last flush, then on the directory of each (`data/xx`), then on `data` when a shard directory is new. The store keeps at most 64 such files open in the batch (`Options.MaxOpenVersions`), besides the batch that a flush in progress holds; the copy-up that fills the batch runs this step for the batch at once, and a failure of that step fails the store, as a failure of a flush does. A copy-up that is logged between the capture of a flush and the end of its segment sync runs this step at once, because that sync can make its record durable. `Open` runs it also before it truncates a torn tail of the journal. `Open` runs the step for the version files that the replayed journal names, because a restart after a crash of the process, not of the machine, adopts records whose files were never synced.
 2. `fcntl(F_FULLFSYNC)` on the open segment.
 3. When a segment was created since the last flush: `fcntl(F_FULLFSYNC)` on `journal`.
 
