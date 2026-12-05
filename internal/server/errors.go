@@ -33,6 +33,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case clientCanceled(r, err):
 		s.logger.InfoContext(r.Context(), "request canceled by the client", "route", r.Pattern)
 		w.WriteHeader(statusClientClosed)
+	case errors.Is(err, errLayerTimeout):
+		s.writeError(w, api.CodeLayerTimeout, "the check of the layer passed the time limit", nil)
 	case errors.Is(err, errLayerQuota):
 		s.writeError(w, api.CodeLayerQuota, "the repository holds the most layer bytes that it may", nil)
 	case errors.Is(err, errLayerIncomplete):

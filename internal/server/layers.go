@@ -17,6 +17,8 @@ const (
 	layerTouchEvery = time.Hour
 )
 
+var errLayerTimeout = errors.New("server: layer check passed its time limit")
+
 var errLayerQuota = errors.New("server: layer is over the quota of the repository")
 
 var errLayerIncomplete = errors.New("server: layer tree names a missing object")
@@ -109,25 +111,39 @@ func (s *Server) putLayer(w http.ResponseWriter, r *http.Request, c call) error 
 		s.writeJSON(w, http.StatusOK, layerView(key, l))
 		return nil
 	}
-	release, err := s.reserve(r, s.limits.TreeReserve)
+	ctx, cancel := context.WithTimeout(r.Context(), s.limits.LayerTimeout)
+	defer cancel()
+	l, err := s.storeLayer(ctx, r.WithContext(ctx), c, key, req, tree)
 	if err != nil {
-		return err
-	}
-	hold := s.holding(r, s.limits.TreeReserve, release)
-	defer hold.drop()
-	files, bytes, err := s.layerClosure(r.Context(), c.repo, tree, func(treeBytes int64) error { return hold.grow(s.treeCost(treeBytes)) })
-	if err != nil {
-		return err
-	}
-	if err := s.makeRoom(r.Context(), c.claims.Repo, bytes); err != nil {
-		return err
-	}
-	l, err := s.index.PutLayer(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, meta.Layer{Key: key, Tree: req.Tree, Files: files, Bytes: bytes})
-	if err != nil {
+		if r.Context().Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return errLayerTimeout
+		}
 		return err
 	}
 	s.writeJSON(w, http.StatusOK, layerView(key, l))
 	return nil
+}
+
+// storeLayer runs the check, the caps and the insert of a PUT under the time limit of ctx, which the reservation of
+// memory and every store call share, so that no wait passes it.
+func (s *Server) storeLayer(ctx context.Context, r *http.Request, c call, key string, req api.PutLayerRequest, tree gitpack.SHA) (meta.Layer, error) {
+	release, err := s.reserve(r, s.limits.TreeReserve)
+	if err != nil {
+		return meta.Layer{}, err
+	}
+	hold := s.holding(r, s.limits.TreeReserve, release)
+	defer hold.drop()
+	files, bytes, err := s.layerClosure(ctx, c.repo, tree, func(treeBytes int64) error { return hold.grow(s.treeCost(treeBytes)) })
+	if err != nil {
+		return meta.Layer{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return meta.Layer{}, err
+	}
+	if err := s.makeRoom(ctx, c.claims.Repo, bytes); err != nil {
+		return meta.Layer{}, err
+	}
+	return s.index.PutLayer(ctx, c.claims.WS, c.claims.Epoch, c.claims.Repo, meta.Layer{Key: key, Tree: req.Tree, Files: files, Bytes: bytes})
 }
 
 // layerClosure checks that the tree, its subtrees and the blobs of all of them exist. A bulk tree read looks up the
@@ -139,13 +155,21 @@ func (s *Server) layerClosure(ctx context.Context, repo store.Repo, root gitpack
 	seen := map[gitpack.SHA]struct{}{}
 	frontier := []gitpack.SHA{root}
 	entries := 0
-	kept := func(b int64) error { return grow(b + int64(len(seen)+len(frontier))*perSHA) }
+	first := true
+	kept := func(b int64) error {
+		if b > s.limits.LayerBulkBytes && !first {
+			return store.ErrBulkStop
+		}
+		first = false
+		return grow(b + int64(len(seen)+len(frontier))*perSHA)
+	}
 	for len(frontier) > 0 {
 		next := frontier[len(frontier)-1]
 		frontier = frontier[:len(frontier)-1]
 		if _, ok := seen[next]; ok {
 			continue
 		}
+		first = true
 		trees, err := s.objects.TreeBulk(ctx, repo, next, s.limits.LayerBulk, kept)
 		if err != nil {
 			return 0, 0, incomplete(err)

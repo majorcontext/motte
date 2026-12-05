@@ -43,7 +43,7 @@ func entry(mode, name, sha string) string {
 
 func TestLayerRowNeverNamesAMissingObject(t *testing.T) {
 	t.Parallel()
-	l := newLayerEnv(t, testserver.Limits{LayerBulk: 2})
+	l := newLayerEnv(t, testserver.Limits{LayerBulk: 2, LayerBulkBytes: 1})
 	ctx := context.Background()
 	blob := l.put(t, "blob", []byte("x"))
 	ghost := gitpack.Hash(gitpack.Blob, []byte("never stored")).String()
@@ -181,14 +181,28 @@ func TestAnUnusedLayerRowExpiresAtTheNextWrite(t *testing.T) {
 
 func TestSharedSubtreesCountOnceWhateverTheBulkLimit(t *testing.T) {
 	t.Parallel()
-	for _, bulk := range []int{1, 2, 100000} {
-		l := newLayerEnv(t, testserver.Limits{LayerBulk: bulk})
+	for _, lim := range []testserver.Limits{{LayerBulk: 1}, {LayerBulk: 2}, {LayerBulk: 100000}, {LayerBulk: 100000, LayerBulkBytes: 1}} {
+		bulk := fmt.Sprintf("%+v", lim)
+		l := newLayerEnv(t, lim)
 		shared := l.treeOf(t, 30, 7)
 		deeper := l.put(t, "tree", []byte(entry("40000", "s", shared)))
 		root := l.put(t, "tree", []byte(entry("40000", "a", shared)+entry("40000", "b", shared)+entry("40000", "c", deeper)))
 		row, err := l.c.PutLayer(context.Background(), strings.Repeat("a", 64), root, 0, 0)
 		if err != nil || row.Files != 1 || row.Bytes != 30 {
-			t.Errorf("bulk %d: row %+v, %v, want 1 file and 30 bytes: each distinct tree counts once", bulk, row, err)
+			t.Errorf("limits %s: row %+v, %v, want 1 file and 30 bytes: each distinct tree counts once", bulk, row, err)
 		}
+	}
+}
+
+func TestTheCheckOfALayerStopsAtTheServerTimeLimit(t *testing.T) {
+	t.Parallel()
+	l := newLayerEnv(t, testserver.Limits{LayerTimeout: 1})
+	ctx := context.Background()
+	key := strings.Repeat("c", 64)
+	if _, err := l.c.PutLayer(ctx, key, l.treeOf(t, 5, 9), 0, 0); !errors.Is(err, client.ErrLayerTimeout) {
+		t.Errorf("a check past the time limit: %v, want ErrLayerTimeout", err)
+	}
+	if _, err := l.c.Layer(ctx, key); !errors.Is(err, client.ErrNotFound) {
+		t.Errorf("a check that timed out before the insert left a row: %v", err)
 	}
 }

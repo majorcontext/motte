@@ -24,8 +24,9 @@ import (
 // DefaultBudget is the time limit of one call unless WithBudget sets another.
 const DefaultBudget = 2 * time.Second
 
-// LayerBudget bounds PutLayer, whose closure check reads every tree of the layer.
-const LayerBudget = time.Minute
+// LayerBudget bounds PutLayer, whose closure check reads every tree of the layer. It is above the default time limit
+// of the server, so the server answers first.
+const LayerBudget = 6 * time.Minute
 
 // DefaultLandBudget is the time limit of a Land call unless WithBudget sets another. It is above the 30 seconds that
 // the server waits for a land.

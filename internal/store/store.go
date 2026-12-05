@@ -40,6 +40,9 @@ var (
 	ErrNotFound = errors.New("store: object not found")
 	ErrInvalid  = errors.New("store: invalid object name or content")
 	ErrTooLarge = errors.New("store: object too large")
+	// ErrBulkStop is the answer of the grow function of TreeBulk that ends the read early, with the trees that it has. For
+	// the first tree, TreeBulk reads on as if grow had answered nil. Any other error of grow ends the read with that error.
+	ErrBulkStop = errors.New("store: end the bulk read")
 	// ErrBusy is the failure of a write that gave up on the manifest of its repository: too many writes wait for it, or
 	// it changed too fast. The write can run again.
 	ErrBusy = errors.New("store: busy")
@@ -1076,7 +1079,8 @@ type Tree struct {
 // tree, it calls grow with the tree bytes of the trees read so far and this
 // one, taken from the pack index. It reads the trees of a batch together, and
 // then the headers of their blobs in groups, so a bulk read costs a few rounds
-// of reads, not one for each tree.
+// of reads, not one for each tree. A grow that answers ErrBulkStop ends the read before that tree, with the trees read so far,
+// and is taken as nil for the first tree.
 func (s *Service) TreeBulk(ctx context.Context, repo Repo, sha gitpack.SHA, maxEntries int, grow func(treeBytes int64) error) (out []Tree, err error) {
 	ctx, end := StartSpan(ctx, "vcs.treebulk", attribute.Int("max_entries", maxEntries))
 	var batches int
@@ -1095,7 +1099,8 @@ func (s *Service) TreeBulk(ctx context.Context, repo Repo, sha gitpack.SHA, maxE
 	queue := []gitpack.SHA{sha}
 	total, held := 0, int64(0)
 	rd := newReader(v)
-	for k := 0; k < len(queue) && (len(out) == 0 || total < maxEntries); {
+	stopped := false
+	for k := 0; k < len(queue) && !stopped && (len(out) == 0 || total < maxEntries); {
 		end := min(k+treeAhead, len(queue))
 		rd.Prefetch(ctx, queue[k:end])
 		first := len(out)
@@ -1107,7 +1112,16 @@ func (s *Service) TreeBulk(ctx context.Context, repo Repo, sha gitpack.SHA, maxE
 			}
 			held += size
 			if err := grow(held); err != nil {
-				return nil, err
+				switch {
+				case errors.Is(err, ErrBulkStop) && len(out) > 0:
+					stopped = true
+				case errors.Is(err, ErrBulkStop):
+				default:
+					return nil, err
+				}
+				if stopped {
+					break
+				}
 			}
 			t, d, err := v.get(ctx, cur)
 			if err != nil {

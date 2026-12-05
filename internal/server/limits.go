@@ -24,6 +24,10 @@ type Limits struct {
 	LayerRows  int
 	LayerBytes int64
 	LayerAge   time.Duration
+	// LayerTimeout is the time limit of the closure check of one PUT of a layer.
+	LayerTimeout time.Duration
+	// LayerBulkBytes is the most tree bytes that one bulk read of the closure check holds.
+	LayerBulkBytes int64
 }
 
 func (l Limits) withDefaults() Limits {
@@ -46,13 +50,19 @@ func (l Limits) withDefaults() Limits {
 		l.FetchSlots = 4
 	}
 	if l.LayerBulk <= 0 {
-		l.LayerBulk = 100000
+		l.LayerBulk = 1 << 20
 	}
 	if l.LayerRows <= 0 {
 		l.LayerRows = 16
 	}
 	if l.LayerBytes <= 0 {
 		l.LayerBytes = 16 << 30
+	}
+	if l.LayerBulkBytes <= 0 {
+		l.LayerBulkBytes = 32 << 20
+	}
+	if l.LayerTimeout <= 0 {
+		l.LayerTimeout = 5 * time.Minute
 	}
 	if l.LayerAge <= 0 {
 		l.LayerAge = 30 * 24 * time.Hour
