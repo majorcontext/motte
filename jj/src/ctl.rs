@@ -30,14 +30,71 @@ pub const HASH_KIND: gix::hash::Kind = gix::hash::Kind::Sha1;
 /// The file in the store directory of a repo that names the control socket.
 pub const SOCK_FILE: &str = "ctl_sock";
 
-/// The control socket of a workspace: `MOTTE_VFS_SOCK`, else the path in the file `ctl_sock` of
-/// the store directory.
+pub const WORKSPACE_FILE: &str = "workspace";
+
+pub const IDENTITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+type Resolved = Mutex<BTreeMap<PathBuf, PathBuf>>;
+static SOCKETS: Resolved = Mutex::new(BTreeMap::new());
+
+/// The control socket of the workspace whose store directory is `store_dir`: the path in the file
+/// `ctl_sock` of the directory, else `MOTTE_VFS_SOCK`. When the file `workspace` names the
+/// workspace, a socket is used only if it answers `whoami` with that name; a pod may set the
+/// variable to the socket of another workspace.
 pub fn socket_path(store_dir: &Path) -> std::io::Result<PathBuf> {
-    if let Some(sock) = std::env::var_os("MOTTE_VFS_SOCK") {
-        return Ok(sock.into());
+    if let Some(known) = SOCKETS.lock().unwrap().get(store_dir) {
+        return Ok(known.clone());
     }
-    let named = std::fs::read(store_dir.join(SOCK_FILE))?;
-    Ok(String::from_utf8_lossy(&named).into_owned().into())
+    let found = resolve_socket(store_dir)?;
+    SOCKETS
+        .lock()
+        .unwrap()
+        .insert(store_dir.to_owned(), found.clone());
+    Ok(found)
+}
+
+fn resolve_socket(store_dir: &Path) -> std::io::Result<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(named) = std::fs::read(store_dir.join(SOCK_FILE)) {
+        candidates.push(String::from_utf8_lossy(&named).into_owned().into());
+    }
+    if let Some(sock) = std::env::var_os("MOTTE_VFS_SOCK") {
+        let sock = PathBuf::from(sock);
+        if !candidates.contains(&sock) {
+            candidates.push(sock);
+        }
+    }
+    let want = match std::fs::read_to_string(store_dir.join(WORKSPACE_FILE)) {
+        Ok(s) => Some(s.trim().to_owned()).filter(|s| !s.is_empty()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    match want {
+        Some(want) => candidates
+            .into_iter()
+            .find(|c| {
+                CtlClient::speculative(c, IDENTITY_TIMEOUT)
+                    .whoami()
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(want.as_str())
+            })
+            .ok_or_else(|| {
+                std::io::Error::other(format!("no control socket serves the workspace {want}"))
+            }),
+        None => candidates
+            .iter()
+            .find(|c| UnixStream::connect(c).is_ok())
+            .or(candidates.first())
+            .cloned()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no ctl_sock file and MOTTE_VFS_SOCK is unset",
+                )
+            }),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -452,6 +509,18 @@ impl CtlClient {
             return Err(StoreError::Protocol(NOT_OVERLAY.into()));
         }
         Ok(reply)
+    }
+
+    pub fn whoami(&self) -> StoreResult<Option<String>> {
+        #[derive(Deserialize)]
+        struct Who {
+            workspace: String,
+        }
+        match self.call_as::<Who>(&Request::Whoami) {
+            Ok(w) => Ok(Some(w.workspace)),
+            Err(e) if e.code() == Some(&Code::UnknownOp) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The change token of the upper directory.

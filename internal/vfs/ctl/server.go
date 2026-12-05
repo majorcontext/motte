@@ -49,6 +49,7 @@ type Server struct {
 	// Layers packs workspace layers. Without it the daemon answers layerpack and layerstate with unknown_op. A running
 	// server takes its service from SetLayers.
 	Layers LayerPacker
+	ID     string
 
 	layersMu sync.RWMutex
 
@@ -192,7 +193,7 @@ var knownOps = map[string]bool{
 	"token": true, "dirty": true, "changes": true, "stats": true, "getbatch": true, "get": true, "put": true,
 	"putbatch": true, "opheads": true, "refs": true, "swapref": true, "putop": true, "getop": true, "has": true,
 	"workspace": true, "readblob": true, "blobopen": true, "blobappend": true, "blobclose": true, "rebind": true,
-	"layerpack": true, "layerstate": true,
+	"layerpack": true, "layerstate": true, "whoami": true,
 }
 
 func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
@@ -216,6 +217,10 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 			return internal(err)
 		}
 		return changesAnswer{s.tokenAnswer(tok), nonNil(cs)}
+	case "whoami":
+		if s.ID != "" {
+			return whoamiAnswer{Workspace: s.ID}
+		}
 	case "stats":
 		return s.Workspace.Stats()
 	case "getbatch":

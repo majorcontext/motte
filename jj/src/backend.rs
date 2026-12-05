@@ -41,7 +41,10 @@ use jj_lib::settings::UserSettings;
 use smallvec::SmallVec;
 
 use crate::blob_stream::BlobReader;
-use crate::ctl::{Code, CtlClient, HASH_KIND, ObjectStore, SOCK_FILE, StoreError, socket_path};
+use crate::ctl::{
+    Code, CtlClient, HASH_KIND, IDENTITY_TIMEOUT, ObjectStore, SOCK_FILE, StoreError,
+    WORKSPACE_FILE, socket_path,
+};
 use crate::spool::Held;
 
 pub const BACKEND_NAME: &str = "motte-objects";
@@ -293,6 +296,13 @@ impl NativeBackend {
             sock.as_os_str().as_encoded_bytes(),
         )
         .map_err(|e| BackendInitError(e.into()))?;
+        let identity = CtlClient::speculative(sock, IDENTITY_TIMEOUT)
+            .whoami()
+            .map_err(|e| BackendInitError(e.into()))?;
+        if let Some(workspace) = identity {
+            fs::write(store_path.join(WORKSPACE_FILE), workspace)
+                .map_err(|e| BackendInitError(e.into()))?;
+        }
         Self::set_shallow(store_path, shallow).map_err(|e| BackendInitError(e.into()))?;
         let git_settings =
             GitSettings::from_settings(settings).map_err(|e| BackendInitError(e.into()))?;

@@ -16,7 +16,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::operation::Operation;
 use jj_lib::repo::{Repo as _, RepoLoader};
 use motte_jj::changes::{ChangedFile, DiffInput, MAX_PATCH, diff_view};
-use motte_jj::ctl::CtlClient;
+use motte_jj::ctl::{CtlClient, socket_path};
 use serde::Serialize;
 
 use crate::cmd_err;
@@ -108,7 +108,7 @@ pub async fn run(
         .await
         .map_err(cmd_err)?;
     let root = workspace.workspace_root().to_owned();
-    let sock_file = workspace.repo_path().join("store").join("ctl_sock");
+    let store_dir = workspace.repo_path().join("store");
     let ws = helper.for_workable_repo(ui, workspace, repo)?;
     let repo = ws.repo().clone();
     let store = repo.store();
@@ -127,12 +127,7 @@ pub async fn run(
         .map(|(p, _)| p.as_internal_file_string().to_owned())
         .collect()
         .await;
-    let sock: std::path::PathBuf = match std::env::var_os("MOTTE_VFS_SOCK") {
-        Some(s) => s.into(),
-        None => std::fs::read_to_string(&sock_file)
-            .map_err(|e| cmd_err(format!("no daemon socket: {e}")))?
-            .into(),
-    };
+    let sock = socket_path(&store_dir).map_err(|e| cmd_err(format!("no daemon socket: {e}")))?;
     let ctl = CtlClient::new(sock);
     let view = ctl.changes().map_err(cmd_err)?;
     let materialize = ConflictMaterializeOptions {

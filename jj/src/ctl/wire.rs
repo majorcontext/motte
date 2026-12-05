@@ -173,6 +173,7 @@ pub enum Request {
     Dirty,
     Token,
     Stats,
+    Whoami,
 }
 
 impl Request {

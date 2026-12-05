@@ -107,6 +107,10 @@ var bootID = func() string {
 	return hex.EncodeToString(b[:])
 }()
 
+type whoamiAnswer struct {
+	Workspace string `json:"workspace"`
+}
+
 type tokenAnswer struct {
 	Boot     string `json:"boot"`
 	Token    string `json:"token"`

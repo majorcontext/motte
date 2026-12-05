@@ -736,3 +736,102 @@ fn the_socket_comes_from_the_store_when_the_variable_is_unset() {
     let out = f.jj_env(&ws.mount, &["st"], &[("MOTTE_VFS_SOCK", UNSET)]);
     assert!(out.contains("The working copy has no changes."), "{out}");
 }
+
+fn another_workspace() -> FakeDaemon {
+    let d = FakeDaemon::full();
+    d.state.lock().unwrap().workspace = "other".into();
+    d
+}
+
+fn only_asked_who(d: &FakeDaemon) {
+    let log = d.state.lock().unwrap().log.clone();
+    assert!(
+        log.iter().all(|op| op == "whoami"),
+        "the daemon of another workspace got {log:?}"
+    );
+}
+
+#[test]
+fn the_socket_of_the_store_wins_over_the_variable() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = native(&f);
+    let other = another_workspace();
+    let out = f.jj_env(
+        &ws.mount,
+        &["st"],
+        &[("MOTTE_VFS_SOCK", other.path().to_str().unwrap())],
+    );
+    assert!(out.contains("The working copy has no changes."), "{out}");
+    only_asked_who(&other);
+}
+
+#[test]
+fn a_socket_of_another_workspace_is_refused() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = native(&f);
+    std::fs::write(
+        ws.jj_root.join(".jj/repo/store/ctl_sock"),
+        "/nonexistent/sock",
+    )
+    .unwrap();
+    let other = another_workspace();
+    let (ok, text) = f.jj_try(
+        &ws.mount,
+        &["st"],
+        &[("MOTTE_VFS_SOCK", other.path().to_str().unwrap())],
+    );
+    assert!(!ok, "{text}");
+    assert!(text.contains("w1"), "{text}");
+    only_asked_who(&other);
+}
+
+#[test]
+fn a_socket_that_never_answers_does_not_stop_the_fallback() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = native(&f);
+    let dir = tempfile::tempdir().unwrap();
+    let silent = dir.path().join("silent.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&silent).unwrap();
+    let held =
+        std::thread::spawn(move || listener.incoming().take(4).flatten().collect::<Vec<_>>());
+    std::fs::write(
+        ws.jj_root.join(".jj/repo/store/ctl_sock"),
+        silent.as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    let out = f.jj_env(&ws.mount, &["st"], &[]);
+    assert!(out.contains("The working copy has no changes."), "{out}");
+    drop(held);
+}
+
+#[test]
+fn an_init_whose_identity_request_fails_fails() {
+    let f = Fixture::with(FakeDaemon::full());
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .failing
+        .insert("whoami".into(), "vcs_unavailable".into());
+    let tree = f.tree(&files());
+    let commit = f.commit(tree.clone(), 1);
+    f.daemon.state.lock().unwrap().base_tree = tree.hex();
+    let mount = f.dir.path().join("mount");
+    std::fs::create_dir(&mount).unwrap();
+    let jj_root = f.dir.path().join("jjroot");
+    let (ok, text) = f.jj_try(
+        &mount,
+        &[
+            "motte",
+            "init",
+            "--sock",
+            f.daemon.path().to_str().unwrap(),
+            "--commit",
+            &commit,
+            "--jj-root",
+            jj_root.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!ok, "{text}");
+}

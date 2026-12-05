@@ -647,7 +647,7 @@ The backend writes the bytes of `GitBackend::write_commit` (the `change-id` and 
 
 ### Daemon channel
 
-The shims speak to the workspace daemon with the control protocol (see Control protocol) over a unix socket. The socket is the path in `MOTTE_VFS_SOCK`, or else the path in the file `store/ctl_sock` of the repo directory, which `init` writes. One function finds it. A command that finds none fails and names both places. The one exception is the update of the op heads, which then keeps the heads local and warns once (see Op heads).
+The shims speak to the workspace daemon with the control protocol (see Control protocol) over a unix socket. The socket is the path in the file `store/ctl_sock` of the repo directory, which `init` writes, or else the path in `MOTTE_VFS_SOCK`. `init` also writes the file `store/workspace` with the answer of `whoami`. When that file exists, a shim uses a socket only if its `whoami` answers the same workspace, so a pod that sets `MOTTE_VFS_SOCK` to the socket of one workspace never sends objects or an op-heads swap of another repo directory to it. A command that finds no such socket fails and names the workspace. A repo directory without the file takes the first of the two paths that accepts a connection. One function finds the socket, and the command `changes` uses it too. A command that finds no path fails and names both places. The one exception is the update of the op heads, which then keeps the heads local and warns once (see Op heads).
 
 A shim branches on the `code` of an error answer. It reads the `err` text only of an answer that has no `code`, which a daemon released before the code sends (see Control protocol); one function holds that fallback. The shim hashes every object itself and refuses an answer whose SHA differs. An operation or a view that it reads back with `getop` must hash (blake2b-512 of its content, as jj's op store names it) to the ID it asked for. A daemon that is not in overlay mode fails every command that needs the dirty set.
 
@@ -933,6 +933,7 @@ A success answer holds exactly the fields that the table names. A field is never
 | `blobappend` | `handle`, `data` (base64, at most 8 MiB before encoding) | `{}` |
 | `blobclose` | `handle` | `sha`, the name of the blob |
 | `rebind` | `epoch` (1 or more) | `epoch`, the epoch in force |
+| `whoami` | none | `workspace`, the workspace that the socket serves. A daemon that has no identity answers `unknown_op`. |
 | `workspace` | `sha` (the head operation), `commit`, `generation` | `{}` |
 | `changes` | none | `boot`, `token`, `base_tree`, `changes`: list of `{path, status, old_sha, old_mode, old_size, new_sha, new_mode, size}` |
 | `dirty` | none | `boot`, `token`, `base_tree`, `entries`: list of `{path, kind, exec, opaque}` |

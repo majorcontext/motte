@@ -48,6 +48,7 @@ pub struct State {
     /// `unknown_op` and `dirty` carries no token.
     pub token: String,
     pub ops: HashMap<String, u64>,
+    pub workspace: String,
     pub traceparents: Vec<String>,
     /// The generation and heads of the remote op heads; unset answers `unknown_op`.
     pub opheads: Option<(i64, Vec<String>)>,
@@ -144,6 +145,7 @@ impl FakeDaemon {
         let sock = dir.path().join("ctl.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         state.token = "b0:1".into();
+        state.workspace = "w1".into();
         state.epoch = 1;
         state.max_line = MAX_LINE_BYTES;
         let state = Arc::new(Mutex::new(state));
@@ -289,6 +291,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "rebind" => rebind(st, rq),
         "layerpack" => layer_pack(rq),
         "layerstate" => layer_state(rq),
+        "whoami" if !st.workspace.is_empty() => Ok(json!({"workspace": st.workspace})),
         "dirty" => Ok(
             json!({"boot": "b0", "token": st.token, "base_tree": st.base_tree, "entries": st.entries}),
         ),
