@@ -169,6 +169,7 @@ pub enum Request {
     LayerState {
         key: String,
     },
+    LayerMounts,
     Changes,
     Dirty,
     Token,

@@ -28,6 +28,18 @@ type layerStateAnswer struct {
 	SkippedBytes  int64  `json:"skipped_bytes"`
 }
 
+type layerMountsAnswer struct {
+	Layers []layerMountEntry `json:"layers"`
+}
+
+type layerMountEntry struct {
+	Index int      `json:"index"`
+	Key   string   `json:"key"`
+	Hit   bool     `json:"hit"`
+	Base  string   `json:"base"`
+	Roots []string `json:"roots"`
+}
+
 func serveLayers(ctx context.Context, l LayerPacker, rq request) any {
 	if rq.Op == "layerpack" {
 		keys, err := l.PackDeclared(ctx, rq.Index)
@@ -42,6 +54,13 @@ func serveLayers(ctx context.Context, l LayerPacker, rq request) any {
 			return storeFail(err)
 		}
 		return layerPackAnswer{keys}
+	}
+	if rq.Op == "layermounts" {
+		out := layerMountsAnswer{Layers: []layerMountEntry{}}
+		for _, m := range l.Mounts() {
+			out.Layers = append(out.Layers, layerMountEntry{m.Index, m.Key, m.Hit, m.Base, append([]string{}, m.Roots...)})
+		}
+		return out
 	}
 	if !layerKeyHex.MatchString(rq.Key) {
 		return invalid("layerstate: key must be 64 lowercase hex digits")

@@ -158,9 +158,23 @@ func layerDecls(ctx context.Context, e layerEnv) []layers.Declaration {
 	return decls
 }
 
-type declared struct{ key, base string }
+type declared struct {
+	key, base string
+	index     int
+	roots     []string
+}
 
 func declaredKeys(ctx context.Context, e layerEnv) []declared {
+	var out []declared
+	for _, d := range allDeclared(ctx, e) {
+		if !slices.ContainsFunc(out, func(x declared) bool { return x.key == d.key }) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func allDeclared(ctx context.Context, e layerEnv) []declared {
 	read := func(name string) ([]byte, error) { return e.base.readFile(ctx, name) }
 	var out []declared
 	for _, d := range layerDecls(ctx, e) {
@@ -174,9 +188,7 @@ func declaredKeys(ctx context.Context, e layerEnv) []declared {
 			e.tel.LogError(ctx, "a layer declaration gives no base key", err)
 			continue
 		}
-		if !slices.ContainsFunc(out, func(x declared) bool { return x.key == key }) {
-			out = append(out, declared{key, base})
-		}
+		out = append(out, declared{key: key, base: base, index: d.Index, roots: d.Roots})
 	}
 	return out
 }
@@ -191,11 +203,15 @@ func startPacks(e layerEnv, target string, y *layer) {
 	ctx, cancel := context.WithCancel(context.Background())
 	svc := layers.New(ctx, os.DirFS(target), st, layerpack.Limits{Files: 1 << 20, Bytes: 8 << 30}, layerDecls(ctx, e))
 	svc.Tel = e.tel
-	mounts := map[string]layers.Mount{}
+	mounted := map[string]layers.Mount{}
 	for _, lm := range y.extra {
-		mounts[lm.declared] = layers.Mount{Hit: lm.base == "", Base: lm.base}
+		mounted[lm.declared] = layers.Mount{Hit: lm.base == "", Base: lm.base}
 	}
-	svc.SetMounts(mounts)
+	var infos []layers.MountInfo
+	for _, d := range allDeclared(ctx, e) {
+		infos = append(infos, layers.MountInfo{Index: d.index, Key: d.key, Mount: mounted[d.key], Roots: d.roots})
+	}
+	svc.SetMounts(mounted, infos)
 	e.packs(svc)
 	y.stopPacks = func() { cancel(); svc.Close() }
 }

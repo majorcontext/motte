@@ -292,6 +292,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "layerpack" => layer_pack(rq),
         "layerstate" => layer_state(rq),
         "whoami" if !st.workspace.is_empty() => Ok(json!({"workspace": st.workspace})),
+        "layermounts" => Ok(json!({"layers": [{"index": 0, "key": "e351e3da624489c7b14a883bfd25fe209c9624ddcf8d1ec665b36a51a047d594", "hit": false, "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "roots": ["node_modules"]}]})),
         "dirty" => Ok(
             json!({"boot": "b0", "token": st.token, "base_tree": st.base_tree, "entries": st.entries}),
         ),

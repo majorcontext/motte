@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -87,6 +88,7 @@ type Service struct {
 
 	mu      sync.Mutex
 	mounts  map[string]Mount
+	infos   []MountInfo
 	jobs    map[string]*job
 	active  int
 	closing bool
@@ -205,14 +207,33 @@ type Mount struct {
 	Base string
 }
 
-// SetMounts records how each declared key was mounted. State reports it. Call it before the first request.
-func (s *Service) SetMounts(m map[string]Mount) {
+type MountInfo struct {
+	Index int
+	Key   string
+	Mount
+	Roots []string
+}
+
+// SetMounts must run before the first request. mounted holds every key that the daemon mounted, and State reports it,
+// also for a key that the commit no longer declares (a volume with edits remounts its record). declared has one entry
+// for each declaration with a key, duplicates included.
+func (s *Service) SetMounts(mounted map[string]Mount, declared []MountInfo) {
 	s.mu.Lock()
-	s.mounts = m
+	s.infos, s.mounts = slices.Clone(declared), maps.Clone(mounted)
 	s.mu.Unlock()
 }
 
-// MountOf says how the daemon mounted the layer of a declared key. A key that it did not mount has the zero value.
+func (s *Service) Mounts() []MountInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]MountInfo, len(s.infos))
+	for i, in := range s.infos {
+		in.Roots = slices.Clone(in.Roots)
+		out[i] = in
+	}
+	return out
+}
+
 func (s *Service) MountOf(key string) Mount {
 	s.mu.Lock()
 	defer s.mu.Unlock()

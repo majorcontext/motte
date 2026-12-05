@@ -34,6 +34,7 @@ type Workspace interface {
 type LayerPacker interface {
 	PackDeclared(ctx context.Context, index *int) ([]string, error)
 	State(ctx context.Context, key string) layers.State
+	Mounts() []layers.MountInfo
 }
 
 // Server serves the control protocol of one workspace.
@@ -193,7 +194,7 @@ var knownOps = map[string]bool{
 	"token": true, "dirty": true, "changes": true, "stats": true, "getbatch": true, "get": true, "put": true,
 	"putbatch": true, "opheads": true, "refs": true, "swapref": true, "putop": true, "getop": true, "has": true,
 	"workspace": true, "readblob": true, "blobopen": true, "blobappend": true, "blobclose": true, "rebind": true,
-	"layerpack": true, "layerstate": true, "whoami": true,
+	"layerpack": true, "layerstate": true, "layermounts": true, "whoami": true,
 }
 
 func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
@@ -253,7 +254,7 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 		if st, ok := s.Store.(store.OpObjectStore); ok {
 			return serveOp(ctx, st, rq)
 		}
-	case "layerpack", "layerstate":
+	case "layerpack", "layerstate", "layermounts":
 		if l := s.layerService(); l != nil {
 			return serveLayers(ctx, l, rq)
 		}

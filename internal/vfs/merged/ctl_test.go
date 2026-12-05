@@ -94,6 +94,7 @@ func startDaemon(t *testing.T) (*fx, net.Conn, *bufio.Reader) {
 		"pnpm-lock.yaml":      {Data: []byte("lock")},
 		"node_modules/a/x.js": {Data: []byte("a")},
 	}, st, layerpack.Limits{}, []layers.Declaration{{Platform: "linux/amd64/glibc", Mount: "/work/app", Roots: []string{"node_modules"}, Files: []string{"pnpm-lock.yaml"}}})
+	lay.SetMounts(map[string]layers.Mount{"e351e3da624489c7b14a883bfd25fe209c9624ddcf8d1ec665b36a51a047d594": {Base: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}, []layers.MountInfo{{Index: 0, Key: "e351e3da624489c7b14a883bfd25fe209c9624ddcf8d1ec665b36a51a047d594", Mount: layers.Mount{Base: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, Roots: []string{"node_modules"}}})
 	t.Cleanup(lay.Close)
 	v, err := lower.New(t.Context(), lower.Config{Store: st, CacheDir: t.TempDir(), Base: gitpack.Hash(commit.Type, commit.Data), UpperFS: upperdir.NewMemFS()})
 	if err != nil {
