@@ -963,3 +963,48 @@ fn a_snapshot_stores_its_blobs_trees_and_commit_in_one_call() {
     assert!(out.contains("\"snapshot\":true"), "{out}");
     assert_eq!(calls() - before, 1, "one putbatch for the whole snapshot");
 }
+
+#[test]
+fn the_sync_of_older_callers_and_the_accept_lost_ops_flag_still_run_and_change_nothing() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    let head = flush(&f, &ws)["op"].as_str().unwrap().to_owned();
+    let before = f.daemon.state.lock().unwrap().swaps;
+    let at = format!("--at-operation={head}");
+    for flag in [&["--if-unsynced"][..], &[]] {
+        let mut args = vec![
+            "--ignore-working-copy",
+            &at,
+            "--color=never",
+            "motte",
+            "sync",
+        ];
+        args.extend_from_slice(flag);
+        let out = parse_flush(&f.jj_env(&ws.mount, &args, &[]));
+        assert_eq!(out, serde_json::json!({"drained": false, "op": ""}));
+    }
+    let repo = std::fs::canonicalize(ws.mount.join(".jj/repo")).unwrap();
+    let marker = repo
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(".jj.rebuilding");
+    std::fs::write(&marker, "").unwrap();
+    let args = [
+        "--ignore-working-copy",
+        &at,
+        "motte",
+        "sync",
+        "--if-unsynced",
+    ];
+    let out = parse_flush(&f.jj_env(&ws.mount, &args, &[]));
+    assert_eq!(out, serde_json::json!({"drained": false, "op": ""}));
+    std::fs::remove_file(&marker).unwrap();
+    assert_eq!(flush_with(&f, &ws, "--accept-lost-ops")["op"], head);
+    assert_eq!(f.daemon.state.lock().unwrap().swaps, before);
+}
+
+fn flush_with(f: &Fixture, ws: &Workspace, flag: &str) -> Value {
+    parse_flush(&f.jj_env(&ws.mount, &["motte", "flush", flag], &[]))
+}

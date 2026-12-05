@@ -39,6 +39,25 @@ pub(crate) struct FlushArgs {
     /// Operation to rebuild from [default: the single remote op head]
     #[arg(long)]
     op: Option<String>,
+    /// Accepted and ignored: no operation is ever unsynced
+    #[arg(long)]
+    accept_lost_ops: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct SyncArgs {
+    /// Accepted and ignored
+    #[arg(long)]
+    if_unsynced: bool,
+}
+
+pub(crate) fn sync(ui: &mut Ui, _args: SyncArgs) -> Result<(), CommandError> {
+    writeln!(
+        ui.stdout(),
+        "{}",
+        serde_json::json!({"drained": false, "op": ""})
+    )?;
+    Ok(())
 }
 
 /// Set for the copy of the command that runs after a rebuild, so that a rebuild that left no repo

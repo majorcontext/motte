@@ -55,6 +55,9 @@ enum MotteCommand {
     /// head operation and the working-copy commit as JSON. A mount that lost its `.jj` gets one
     /// rebuilt from the store first.
     Flush(publish_cmd::FlushArgs),
+    /// Kept for older callers: change nothing and print {"drained":false,"op":""}, because the
+    /// remote op heads are never behind
+    Sync(publish_cmd::SyncArgs),
     /// Snapshot the working copy like any jj command, unless a command holds its lock, and print
     /// the outcome as JSON
     Snapshot(snapshot_cmd::SnapshotArgs),
@@ -96,6 +99,7 @@ async fn run_custom_command(
         MotteCommand::Init(args) => init_cmd::init(ui, helper, args).await,
         MotteCommand::Verify => verify_cmd::verify(ui, helper).await,
         MotteCommand::Flush(args) => publish_cmd::flush(ui, helper, args).await,
+        MotteCommand::Sync(args) => publish_cmd::sync(ui, args),
         MotteCommand::Rematerialize(args) => publish_cmd::rematerialize(ui, helper, args).await,
         MotteCommand::Snapshot(args) => snapshot_cmd::run(ui, helper, args).await,
         MotteCommand::Restore(args) => restore_cmd::restore(ui, helper, args).await,

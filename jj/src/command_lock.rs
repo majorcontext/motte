@@ -104,6 +104,9 @@ pub async fn hook(
     next: BoxedAsyncCliDispatch<'_>,
 ) -> Result<(), CommandError> {
     let subcommand = motte_subcommand(helper);
+    if subcommand == Some("sync") {
+        return next.call(ui, helper).await;
+    }
     let repo_path = helper
         .workspace_loader()
         .ok()
