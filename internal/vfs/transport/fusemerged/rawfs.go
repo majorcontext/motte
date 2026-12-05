@@ -35,10 +35,11 @@ type rawFS struct {
 	fs    *merged.FS
 	clock clock.Clock
 
-	xmu   sync.Mutex
-	stats sync.Map
-	mu    sync.Mutex
-	nodes map[uint64]*entry
+	xmu     sync.Mutex
+	noXattr bool
+	stats   sync.Map
+	mu      sync.Mutex
+	nodes   map[uint64]*entry
 
 	dirs    sync.Map
 	nextDir atomic.Uint64
@@ -376,6 +377,9 @@ func (r *rawFS) Access(<-chan struct{}, *fuse.AccessIn) fuse.Status { return fus
 
 func (r *rawFS) GetXAttr(cancel <-chan struct{}, in *fuse.InHeader, name string, dest []byte) (uint32, fuse.Status) {
 	r.count("GETXATTR")
+	if r.noXattr {
+		return 0, fuse.Status(syscall.ENOSYS)
+	}
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return 0, st
@@ -397,6 +401,9 @@ func (r *rawFS) GetXAttr(cancel <-chan struct{}, in *fuse.InHeader, name string,
 
 func (r *rawFS) ListXAttr(cancel <-chan struct{}, in *fuse.InHeader, dest []byte) (uint32, fuse.Status) {
 	r.count("LISTXATTR")
+	if r.noXattr {
+		return 0, fuse.Status(syscall.ENOSYS)
+	}
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return 0, st
@@ -422,6 +429,9 @@ func (r *rawFS) ListXAttr(cancel <-chan struct{}, in *fuse.InHeader, dest []byte
 
 func (r *rawFS) SetXAttr(cancel <-chan struct{}, in *fuse.SetXAttrIn, name string, data []byte) fuse.Status {
 	r.count("SETXATTR")
+	if r.noXattr {
+		return fuse.Status(syscall.ENOSYS)
+	}
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return st
@@ -444,6 +454,9 @@ func (r *rawFS) SetXAttr(cancel <-chan struct{}, in *fuse.SetXAttrIn, name strin
 
 func (r *rawFS) RemoveXAttr(cancel <-chan struct{}, in *fuse.InHeader, name string) fuse.Status {
 	r.count("REMOVEXATTR")
+	if r.noXattr {
+		return fuse.Status(syscall.ENOSYS)
+	}
 	h, st := r.handle(in.NodeId)
 	if st != fuse.OK {
 		return st

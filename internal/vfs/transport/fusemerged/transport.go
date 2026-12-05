@@ -23,6 +23,7 @@ import (
 type Transport struct {
 	Direct      direct.Transport
 	DirectMount bool
+	NoXattrs    bool
 }
 
 var (
@@ -65,6 +66,7 @@ func (t Transport) Attach(ctx context.Context, w transport.Workspace) (transport
 		return nil, errors.Join(err, da.Detach(ctx))
 	}
 	raw := newRawFS(da.FS(), clock.Or(w.Clock))
+	raw.noXattr = t.NoXattrs
 	srv, err := mount(raw, w.Target, t.DirectMount)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("mount: %w", err), da.Detach(ctx))
@@ -78,7 +80,7 @@ func (t Transport) Attach(ctx context.Context, w transport.Workspace) (transport
 func mount(raw *rawFS, target string, directMount bool) (*fuse.Server, error) {
 	opts := &fuse.MountOptions{
 		AllowOther: true, FsName: "motte-merged", Name: "motte-merged",
-		MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, MaxBackground: 64, DisableReadDirPlus: true,
+		MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, MaxBackground: 64, DisableReadDirPlus: true, ExplicitDataCacheControl: true,
 		Options: []string{"default_permissions"},
 	}
 	opts.ExtraCapabilities |= capHandleKillprivV2
@@ -162,6 +164,8 @@ type Attachment struct {
 var _ transport.Attachment = (*Attachment)(nil)
 
 func (a *Attachment) Path() string { return a.target }
+
+func (a *Attachment) KernelFlags() uint64 { return a.srv.KernelSettings().Flags64() }
 
 func (a *Attachment) Requests() map[string]uint64 { return a.raw.requests() }
 

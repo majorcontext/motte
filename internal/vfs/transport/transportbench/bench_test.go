@@ -125,7 +125,7 @@ func TestFsbenchTransports(t *testing.T) {
 	for _, tr := range []struct {
 		label string
 		t     transport.Transport
-	}{{"fuseoverlay", fuseoverlay.New()}, {"fusemerged", fusemerged.Transport{DirectMount: true}}} {
+	}{{"fuseoverlay", fuseoverlay.New()}, {"fusemerged", fusemerged.Transport{DirectMount: true}}, {"fusemerged-noxattr", fusemerged.Transport{DirectMount: true, NoXattrs: true}}} {
 		att, err := tr.t.Attach(t.Context(), transporttest.NewWorkspace(t, leaves))
 		if err != nil {
 			t.Fatalf("%s: %v", tr.label, err)
@@ -168,18 +168,18 @@ func TestFsbenchTransports(t *testing.T) {
 		}
 		requests(c.label, "install burst")
 	}
-	for _, other := range []string{"disk", "fusemerged"} {
+	for _, other := range []string{"disk", "fusemerged", "fusemerged-noxattr"} {
 		fmt.Printf("\n=== fuseoverlay (base) against %s ===\n", other)
 		if err := fsbench.Compare(os.Stdout, reports["fuseoverlay"], reports[other]); err != nil {
 			t.Fatal(err)
 		}
 	}
-	fmt.Printf("\n%-18s %12s %12s %12s %8s\n", "operation", "disk", "fuseoverlay", "fusemerged", "merged/overlay")
+	fmt.Printf("\n%-18s %12s %12s %12s %8s %12s %8s\n", "operation", "disk", "fuseoverlay", "fusemerged", "ratio", "noxattr", "ratio")
 	for _, name := range baseNames {
-		d, o, m := bases["disk"][name], bases["fuseoverlay"][name], bases["fusemerged"][name]
-		fmt.Printf("%-18s %12v %12v %12v %8.2f\n", name, d, o, m, float64(m)/float64(o))
+		d, o, m, x := bases["disk"][name], bases["fuseoverlay"][name], bases["fusemerged"][name], bases["fusemerged-noxattr"][name]
+		fmt.Printf("%-18s %12v %12v %12v %8.2f %12v %8.2f\n", name, d, o, m, float64(m)/float64(o), x, float64(x)/float64(o))
 	}
-	fmt.Printf("%-18s %12v %12v %12v %8.2f\n", "install-burst-4000", bursts["disk"], bursts["fuseoverlay"], bursts["fusemerged"], float64(bursts["fusemerged"])/float64(bursts["fuseoverlay"]))
+	fmt.Printf("%-18s %12v %12v %12v %8.2f %12v %8.2f\n", "install-burst-4000", bursts["disk"], bursts["fuseoverlay"], bursts["fusemerged"], float64(bursts["fusemerged"])/float64(bursts["fuseoverlay"]), bursts["fusemerged-noxattr"], float64(bursts["fusemerged-noxattr"])/float64(bursts["fuseoverlay"]))
 	for _, c := range targets {
 		c.stop()
 	}

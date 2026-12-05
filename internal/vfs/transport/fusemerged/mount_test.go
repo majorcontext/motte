@@ -59,32 +59,38 @@ func TestMountRefusesWhatTheViewCannotKeep(t *testing.T) {
 func TestSmallFilesNeedFewRequests(t *testing.T) {
 	t.Parallel()
 	requireKernelMount(t)
-	att, err := fusemerged.Transport{DirectMount: true}.Attach(t.Context(), transporttest.NewWorkspace(t, map[string]string{"a": "A"}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	const n = 20
-	for i := range n {
-		p := filepath.Join(att.Path(), "f"+string(rune('a'+i)))
-		for range 2 {
-			if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("lstat of a missing name = %v", err)
-			}
-		}
-		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+	for _, noXattrs := range []bool{false, true} {
+		att, err := fusemerged.Transport{DirectMount: true, NoXattrs: noXattrs}.Attach(t.Context(), transporttest.NewWorkspace(t, map[string]string{"a": "A"}))
+		if err != nil {
 			t.Fatal(err)
 		}
-		if b, err := os.ReadFile(p); err != nil || string(b) != "x" {
-			t.Fatalf("read back %q, %v", b, err)
+		const n = 20
+		for i := range n {
+			p := filepath.Join(att.Path(), "f"+string(rune('a'+i)))
+			for range 2 {
+				if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("lstat of a missing name = %v", err)
+				}
+			}
+			if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if b, err := os.ReadFile(p); err != nil || string(b) != "x" {
+				t.Fatalf("read back %q, %v", b, err)
+			}
 		}
-	}
-	got := att.(*fusemerged.Attachment).Requests()
-	for op, max := range map[string]uint64{"LOOKUP": n + 2, "FLUSH": 1, "OPEN": 1, "GETXATTR": 2} {
-		if got[op] > max {
-			t.Errorf("%s requests = %d, want at most %d (all: %v)", op, got[op], max, got)
+		got := att.(*fusemerged.Attachment).Requests()
+		bounds := map[string]uint64{"LOOKUP": n + 2, "FLUSH": 1, "OPEN": 1, "READ": 1}
+		if noXattrs {
+			bounds["GETXATTR"] = 1
 		}
-	}
-	if err := att.Detach(t.Context()); err != nil {
-		t.Fatal(err)
+		for op, max := range bounds {
+			if got[op] > max {
+				t.Errorf("noXattrs=%v: %s requests = %d, want at most %d (all: %v; kernel flags %#x)", noXattrs, op, got[op], max, got, att.(*fusemerged.Attachment).KernelFlags())
+			}
+		}
+		if err := att.Detach(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
