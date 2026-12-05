@@ -76,7 +76,9 @@ func unescapeMount(s string) string {
 // whose processes all exited is empty. Any other failure to name a namespace or to read or parse its mountinfo fails
 // the scan, because the namespace could hold the overlay. The scan sees other pods only when the plugin shares the
 // PID namespace of the host.
-func hostMounts(proc string) ([]mountEntry, error) {
+func hostMounts(proc string) ([]mountEntry, error) { return scanMounts(proc, os.ReadFile) }
+
+func scanMounts(proc string, read func(string) ([]byte, error)) ([]mountEntry, error) {
 	selfNS, _ := os.Readlink(filepath.Join(proc, "self", "ns", "mnt"))
 	text, err := os.ReadFile(filepath.Join(proc, "self", "mountinfo"))
 	if err != nil {
@@ -106,7 +108,7 @@ func hostMounts(proc string) ([]mountEntry, error) {
 		pidsOf[ns] = append(pidsOf[ns], dir)
 	}
 	for _, ns := range order {
-		es, err := readNamespace(ns, pidsOf[ns])
+		es, err := readNamespace(ns, pidsOf[ns], read)
 		if err != nil {
 			return nil, err
 		}
@@ -115,11 +117,13 @@ func hostMounts(proc string) ([]mountEntry, error) {
 	return out, nil
 }
 
-// readNamespace reads the mountinfo of the first of dirs that still exists.
-func readNamespace(ns string, dirs []string) ([]mountEntry, error) {
+// readNamespace reads the mountinfo of the first of dirs that still exists. The kernel answers EINVAL to a read of
+// the mountinfo of a process that is exiting, whose mount namespace is already released; that counts as gone only when
+// the namespace link of the process is gone too, so an unreadable file of a live process still fails the scan.
+func readNamespace(ns string, dirs []string, read func(string) ([]byte, error)) ([]mountEntry, error) {
 	for _, dir := range dirs {
-		text, err := os.ReadFile(filepath.Join(dir, "mountinfo"))
-		if gone(err) {
+		text, err := read(filepath.Join(dir, "mountinfo"))
+		if gone(err) || errors.Is(err, syscall.EINVAL) && exited(dir) {
 			continue
 		}
 		if err != nil {
@@ -136,6 +140,11 @@ func readNamespace(ns string, dirs []string) ([]mountEntry, error) {
 		return es, nil
 	}
 	return nil, nil
+}
+
+func exited(dir string) bool {
+	_, err := os.Readlink(filepath.Join(dir, "ns", "mnt"))
+	return gone(err)
 }
 
 // gone reports whether err means that the process exited.

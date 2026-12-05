@@ -546,6 +546,39 @@ func TestHostMountsFailsClosed(t *testing.T) {
 	}
 }
 
+func TestHostMountsSkipsAProcessThatIsExiting(t *testing.T) {
+	t.Parallel()
+	const ovl = "5 1 0:9 / /w rw - overlay overlay rw,upperdir=/u\n"
+	proc := t.TempDir()
+	write := func(pid, ns, mountinfo string) {
+		dir := filepath.Join(proc, pid)
+		must(t, os.MkdirAll(filepath.Join(dir, "ns"), 0o755))
+		must(t, os.Symlink(ns, filepath.Join(dir, "ns", "mnt")))
+		must(t, os.WriteFile(filepath.Join(dir, "mountinfo"), []byte(mountinfo), 0o644))
+	}
+	write("self", "mnt:[1]", "1 0 0:1 / / rw - ext4 /dev/x rw\n")
+	write("10", "mnt:[2]", ovl)
+	write("11", "mnt:[2]", ovl)
+	exits := false
+	invalid := func(name string) ([]byte, error) {
+		if filepath.Base(filepath.Dir(name)) == "10" {
+			if exits {
+				_ = os.Remove(filepath.Join(proc, "10", "ns", "mnt"))
+			}
+			return nil, &os.PathError{Op: "open", Path: name, Err: syscall.EINVAL}
+		}
+		return os.ReadFile(name)
+	}
+	if _, err := scanMounts(proc, invalid); err == nil {
+		t.Fatal("EINVAL from a process whose namespace link remains must fail the scan")
+	}
+	exits = true
+	es, err := scanMounts(proc, invalid)
+	if err != nil || len(es) != 2 || es[1].PID != 11 {
+		t.Fatalf("a process that exits during the scan is replaced by the next one: %+v, %v", es, err)
+	}
+}
+
 func TestHostStepsKeepTheOrderOfAPublishAndAnUnpublish(t *testing.T) {
 	t.Parallel()
 	p, f := newTransport(t)
