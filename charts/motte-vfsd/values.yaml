@@ -31,6 +31,14 @@ grantKeySecret:
   name: motte-vfsd-grant-key
   key: key
 
+# attachKeySecret names the Secret that holds the public key that verifies attach grants: a JSON document
+# {"kid": "...", "key": "<standard base64 of a raw ML-DSA-65 public key>"}. The plugin serves a repos volume only with
+# it; with no name here the chart renders nothing for it and the plugin refuses every repos volume. Create the Secret in
+# the release namespace.
+attachKeySecret:
+  name: ""
+  key: key
+
 # kubeletDir is the kubelet root directory of the node. stateDir holds the node cache and the lower mount point,
 # upper directory and work directory of every published volume.
 kubeletDir: /var/lib/kubelet

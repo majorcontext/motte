@@ -86,6 +86,14 @@ jobs:
       - run: |
           helm template motte-vfsd charts/motte-vfsd --set apiURL=http://store.example --set image.repository=registry.example/motte-vfsd --set image.tag=v0.0.0 2>&1 | grep -q 'allowedNamespaces is required'
       - run: |
+          set -o pipefail
+          base=(--set apiURL=http://store.example --set image.repository=registry.example/motte-vfsd --set image.tag=v0.0.0 --set 'allowedNamespaces={workspaces}')
+          out=$(helm template motte-vfsd charts/motte-vfsd "${base[@]}")
+          if grep -q 'attach-key' <<<"$out"; then exit 1; fi
+          out=$(helm template motte-vfsd charts/motte-vfsd "${base[@]}" --set attachKeySecret.name=attach-key-secret)
+          grep -q -- '--attach-key-file=/etc/motte-vfsd-attach/attach-key' <<<"$out"
+          grep -q 'secretName: attach-key-secret' <<<"$out"
+      - run: |
           helm template motte charts/motte -f charts/motte/ci/values.yaml --set image.repository= 2>&1 | grep -q 'image.repository is required'
       - run: helm lint charts/motte -f charts/motte/ci/values.yaml
       - run: helm lint charts/motte -f charts/motte/ci/internal-lb.yaml
