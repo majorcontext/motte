@@ -331,7 +331,9 @@ fn layer_state(rq: &Value) -> Answer {
     if key.len() != 64 || !is_hex(key) {
         return Err(invalid("key must be 64 lowercase hex digits"));
     }
-    Ok(json!({"state": "none", "tree": "", "files": 0, "bytes": 0, "error": ""}))
+    Ok(
+        json!({"state": "none", "tree": "", "files": 0, "bytes": 0, "error": "", "hashed_files": 0, "hashed_bytes": 0, "uploaded_bytes": 0, "skipped_bytes": 0}),
+    )
 }
 
 fn rebind(st: &mut State, rq: &Value) -> Answer {

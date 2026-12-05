@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
 
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/vfs/store"
@@ -281,8 +282,11 @@ func TestAFileThatChangesIsAnErrorAndNeverASilentSkip(t *testing.T) {
 
 func TestNegativeWorkersAreRefused(t *testing.T) {
 	t.Parallel()
-	if _, err := Pack(t.Context(), tree(), newStore(), Options{Mount: "/w", Roots: []string{"node_modules"}, Workers: -1}); err == nil {
-		t.Error("a negative worker count ran")
+	for name, o := range map[string]Options{"workers": {Workers: -1}, "batch": {BatchObjects: -1}, "uploads": {Uploads: -1}} {
+		o.Mount, o.Roots = "/w", []string{"node_modules"}
+		if _, err := Pack(t.Context(), tree(), newStore(), o); err == nil {
+			t.Errorf("a negative count of %s ran", name)
+		}
 	}
 }
 
@@ -379,4 +383,137 @@ func TestACanceledUploadDoesNotReadTheRestOfTheFile(t *testing.T) {
 	if read > int64(size)+1<<20 {
 		t.Errorf("read %d bytes, want the first read of the file and no drain after the cancellation", read)
 	}
+}
+
+type gateStore struct {
+	*memStore
+	mu2      sync.Mutex
+	inflight int
+	maxSeen  int
+	together chan struct{}
+	once     sync.Once
+}
+
+func (g *gateStore) PutObjects(ctx context.Context, o []gitpack.Object) error {
+	g.mu2.Lock()
+	g.inflight++
+	g.maxSeen = max(g.maxSeen, g.inflight)
+	if g.inflight == 2 {
+		g.once.Do(func() { close(g.together) })
+	}
+	g.mu2.Unlock()
+	select {
+	case <-g.together:
+	case <-ctx.Done():
+	}
+	g.mu2.Lock()
+	g.inflight--
+	g.mu2.Unlock()
+	return g.memStore.PutObjects(ctx, o)
+}
+
+func TestBlobBatchesUploadAtOnce(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		fsys := fstest.MapFS{}
+		for i := range 6 {
+			fsys[fmt.Sprintf("nm/f%d", i)] = &fstest.MapFile{Data: []byte{byte(i)}}
+		}
+		g := &gateStore{memStore: newStore(), together: make(chan struct{})}
+		if _, err := Pack(t.Context(), fsys, g, Options{Mount: "/w", Roots: []string{"nm"}, BatchObjects: 1, Uploads: 3, Workers: 2}); err != nil {
+			t.Fatal(err)
+		}
+		if g.maxSeen < 2 {
+			t.Errorf("at most %d puts at once, want at least 2", g.maxSeen)
+		}
+	})
+}
+
+func TestProgressCountsHashedUploadedAndSkippedBytes(t *testing.T) {
+	t.Parallel()
+	fsys := fstest.MapFS{"nm/a": {Data: []byte("aaaa")}, "nm/b": {Data: []byte("bb")}, "nm/l": {Data: []byte("a"), Mode: fs.ModeSymlink}}
+	m := newStore()
+	var first, second Progress
+	if _, err := Pack(t.Context(), fsys, m, Options{Mount: "/w", Roots: []string{"nm"}, Progress: &first}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Pack(t.Context(), fsys, m, Options{Mount: "/w", Roots: []string{"nm"}, Progress: &second}); err != nil {
+		t.Fatal(err)
+	}
+	if first.Files.Load() != 3 || first.Bytes.Load() != 7 || first.Skipped.Load() != 0 || first.Uploaded.Load() < 7 {
+		t.Errorf("first run: files %d bytes %d uploaded %d skipped %d", first.Files.Load(), first.Bytes.Load(), first.Uploaded.Load(), first.Skipped.Load())
+	}
+	if second.Uploaded.Load() != 0 || second.Skipped.Load() != first.Uploaded.Load() {
+		t.Errorf("second run uploaded %d and skipped %d, want 0 and %d", second.Uploaded.Load(), second.Skipped.Load(), first.Uploaded.Load())
+	}
+}
+
+type blobGate struct {
+	*memStore
+	mu2      sync.Mutex
+	inflight int
+	maxSeen  int
+	hold     chan struct{}
+	failObjs bool
+}
+
+func (g *blobGate) PutBlob(ctx context.Context, sha gitpack.SHA, size int64, r io.Reader) error {
+	g.mu2.Lock()
+	g.inflight++
+	g.maxSeen = max(g.maxSeen, g.inflight)
+	g.mu2.Unlock()
+	defer func() { g.mu2.Lock(); g.inflight--; g.mu2.Unlock() }()
+	select {
+	case <-g.hold:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return g.memStore.PutBlob(ctx, sha, size, r)
+}
+
+func (g *blobGate) PutObjects(ctx context.Context, o []gitpack.Object) error {
+	if g.failObjs {
+		return errBoom
+	}
+	return g.memStore.PutObjects(ctx, o)
+}
+
+func bigFile(b byte) *fstest.MapFile {
+	return &fstest.MapFile{Data: bytes.Repeat([]byte{b}, gitpack.MaxObjectBytes+1)}
+}
+
+func TestLargeUploadsShareTheLimitOfPuts(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		fsys := fstest.MapFS{"nm/a": bigFile('a'), "nm/b": bigFile('b'), "nm/c": bigFile('c'), "nm/d": bigFile('d')}
+		g := &blobGate{memStore: newStore(), hold: make(chan struct{})}
+		done := make(chan error, 1)
+		go func() {
+			_, err := Pack(t.Context(), fsys, g, Options{Mount: "/w", Roots: []string{"nm"}, Uploads: 2, Workers: 4})
+			done <- err
+		}()
+		synctest.Wait()
+		g.mu2.Lock()
+		seen := g.maxSeen
+		g.mu2.Unlock()
+		close(g.hold)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if seen != 2 {
+			t.Errorf("%d large puts at once, want the limit of 2", seen)
+		}
+	})
+}
+
+func TestAFailedBatchPutEndsAPackThatWaitsInALargeUpload(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		fsys := fstest.MapFS{"nm/a": {Data: []byte("a")}, "nm/b": {Data: []byte("b")}, "nm/c": bigFile('c')}
+		g := &blobGate{memStore: newStore(), hold: make(chan struct{}), failObjs: true}
+		_, err := Pack(t.Context(), fsys, g, Options{Mount: "/w", Roots: []string{"nm"}, BatchObjects: 1, Workers: 1})
+		if !errors.Is(err, errBoom) {
+			t.Fatalf("error = %v, want the failed put", err)
+		}
+	})
 }

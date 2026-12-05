@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/layerkey"
@@ -55,6 +57,8 @@ type State struct {
 	Tree         string
 	Files, Bytes int64
 	Err          string
+	// Hashed, Uploaded and Skipped count the work of the pack, which a running pack updates.
+	HashedFiles, HashedBytes, UploadedBytes, SkippedBytes int64
 }
 
 type Store interface {
@@ -70,7 +74,9 @@ type Service struct {
 	store  Store
 	limits layerpack.Limits
 	ctx    context.Context
-	decls  []Declaration
+	// Log, when set, receives one line at the end of each pack.
+	Log   *slog.Logger
+	decls []Declaration
 
 	mu      sync.Mutex
 	jobs    map[string]*job
@@ -80,6 +86,7 @@ type Service struct {
 }
 
 type job struct {
+	prog  *layerpack.Progress
 	state State
 	done  chan struct{}
 }
@@ -223,7 +230,7 @@ func (s *Service) pack(ctx context.Context, d Declaration) (string, error) {
 	if s.active >= maxActive {
 		return "", ErrBusy
 	}
-	j := &job{state: State{State: Running}, done: make(chan struct{})}
+	j := &job{state: State{State: Running}, prog: &layerpack.Progress{}, done: make(chan struct{})}
 	s.jobs[key] = j
 	s.active++
 	s.evict()
@@ -262,7 +269,8 @@ func (s *Service) finish(j *job, st State) {
 // unseen.
 func (s *Service) run(key string, j *job, d Declaration) {
 	defer s.wg.Done()
-	res, err := layerpack.Pack(s.ctx, s.fsys, s.store, layerpack.Options{Mount: d.Mount, Roots: d.Roots, Limits: s.limits})
+	start := time.Now()
+	res, err := layerpack.Pack(s.ctx, s.fsys, s.store, layerpack.Options{Mount: d.Mount, Roots: d.Roots, Limits: s.limits, Progress: j.prog})
 	if err == nil {
 		var again string
 		if again, err = s.Key(d); err == nil && again != key {
@@ -273,11 +281,17 @@ func (s *Service) run(key string, j *job, d Declaration) {
 	if err == nil {
 		row, err = s.store.PutLayer(s.ctx, key, res.Tree.String(), res.Files, res.Bytes)
 	}
+	st := State{State: Done, Tree: row.Tree, Files: row.Files, Bytes: row.Bytes}
 	if err != nil {
-		s.finish(j, State{State: Failed, Err: err.Error()})
-		return
+		st = State{State: Failed, Err: err.Error()}
 	}
-	s.finish(j, State{State: Done, Tree: row.Tree, Files: row.Files, Bytes: row.Bytes})
+	st.HashedFiles, st.HashedBytes = j.prog.Files.Load(), j.prog.Bytes.Load()
+	st.UploadedBytes, st.SkippedBytes = j.prog.Uploaded.Load(), j.prog.Skipped.Load()
+	if s.Log != nil {
+		s.Log.InfoContext(s.ctx, "layer pack", "key", key, "state", st.State, "files", j.prog.Files.Load(), "bytes", j.prog.Bytes.Load(),
+			"uploaded", j.prog.Uploaded.Load(), "skipped", j.prog.Skipped.Load(), "duration_ms", time.Since(start).Milliseconds())
+	}
+	s.finish(j, st)
 }
 
 // Wait blocks until the pack of key ends, and returns its state. It returns at once for a key with no pack.
@@ -307,6 +321,10 @@ func (s *Service) State(ctx context.Context, key string) State {
 	}
 	s.mu.Unlock()
 	if j != nil {
+		if j.prog != nil {
+			st.HashedFiles, st.HashedBytes = j.prog.Files.Load(), j.prog.Bytes.Load()
+			st.UploadedBytes, st.SkippedBytes = j.prog.Uploaded.Load(), j.prog.Skipped.Load()
+		}
 		return st
 	}
 	row, err := s.store.Layer(ctx, key)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -67,7 +68,7 @@ func TestPackStoresTheRowAndAnotherServiceFindsIt(t *testing.T) {
 		t.Fatalf("state = %+v", st)
 	}
 	again := newOn(t, fstest.MapFS{}, s.store)
-	if got := again.State(t.Context(), key); got != st {
+	if got := again.State(t.Context(), key); got.State != st.State || got.Tree != st.Tree || got.Files != st.Files || got.Bytes != st.Bytes {
 		t.Errorf("a service with no job reads %+v, want the stored %+v", got, st)
 	}
 	if got := again.State(t.Context(), key[:63]+"0"); got.State != None {
@@ -393,11 +394,14 @@ func (f *failNthPut) RoundTrip(r *http.Request) (*http.Response, error) {
 
 type recorder struct {
 	layerpack.Store
+	mu   sync.Mutex
 	objs []gitpack.Object
 }
 
 func (r *recorder) PutObjects(ctx context.Context, o []gitpack.Object) error {
+	r.mu.Lock()
 	r.objs = append(r.objs, o...)
+	r.mu.Unlock()
 	return r.Store.PutObjects(ctx, o)
 }
 
@@ -513,5 +517,25 @@ func TestTheStatesStayBoundedWhenTheRowsExist(t *testing.T) {
 	s.mu.Unlock()
 	if n > maxRetained {
 		t.Errorf("%d states kept, want at most %d", n, maxRetained)
+	}
+}
+
+func TestStateAndTheLogLineCarryTheProgressOfAPack(t *testing.T) {
+	t.Parallel()
+	var logs bytes.Buffer
+	s := newService(t, tree("lock v1"))
+	s.Log = slog.New(slog.NewJSONHandler(&logs, nil))
+	key, err := s.Pack(t.Context(), decl())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := s.Wait(t.Context(), key)
+	if st.State != Done || st.HashedFiles != 2 || st.HashedBytes != 10 || st.UploadedBytes < 10 || st.SkippedBytes != 0 {
+		t.Fatalf("state = %+v", st)
+	}
+	for _, want := range []string{`"msg":"layer pack"`, `"files":2`, `"bytes":10`, `"skipped":0`, `"duration_ms"`, `"uploaded"`} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log %s lacks %s", logs.String(), want)
+		}
 	}
 }

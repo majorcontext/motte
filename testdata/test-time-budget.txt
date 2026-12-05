@@ -48,8 +48,8 @@ count internal/vfs/merged servers 20
 count internal/vfs/merged schemas 20
 # TestMergedViewEqualsAPlainDirectory runs git for each of its 25 seeds: init, config, and add and write-tree for every comparison.
 count internal/vfs/merged processes 300
-count internal/vfs/layers servers 10
-count internal/vfs/layers schemas 10
+count internal/vfs/layers servers 11
+count internal/vfs/layers schemas 11
 count internal/vfs/layers processes 1
 count internal/vfs/store servers 2
 count internal/vfs/store schemas 2

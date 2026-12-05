@@ -13,6 +13,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
@@ -30,8 +31,9 @@ var (
 // Store is the part of the object store that a pack needs. A PutObjects call that fails may have stored a prefix of its
 // objects, because an adapter splits a batch into requests, and each request stores all its objects or none. A pack
 // puts every blob before any tree, and every tree after the trees below it, in that order within a call, so any prefix
-// that the store holds is closed: a tree that the store holds never names a missing object. PutBlob can return before it
-// stops reading r, so the caller never uses r again after a failure.
+// that the store holds is closed: a tree that the store holds never names a missing object. Pack calls PutObjects and
+// PutBlob from several goroutines at once while it puts blobs, and from one goroutine at a time while it puts trees.
+// PutBlob can return before it stops reading r, so the caller never uses r again after a failure.
 type Store interface {
 	Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error)
 	PutObjects(ctx context.Context, objs []gitpack.Object) error
@@ -50,6 +52,16 @@ type Options struct {
 	Workers int
 	// BatchObjects is the most objects of one put. Zero is 4096.
 	BatchObjects int
+	// Uploads is the number of puts of blobs that run at once. Zero is 4.
+	Uploads int
+	// Progress, when set, receives the counts of the pack.
+	Progress *Progress
+}
+
+// Progress counts what a pack has done so far. A caller reads it while the pack runs.
+type Progress struct {
+	Files, Bytes      atomic.Int64
+	Uploaded, Skipped atomic.Int64
 }
 
 type Result struct {
@@ -74,10 +86,13 @@ type node struct {
 }
 
 type packer struct {
-	fsys   fs.FS
-	st     Store
-	o      Options
-	files  []*node
+	fsys  fs.FS
+	st    Store
+	o     Options
+	files []*node
+	// slots limits the puts of blobs that run at once, large blobs included.
+	slots  chan struct{}
+	prog   *Progress
 	nfiles int64
 	nbytes int64
 }
@@ -86,10 +101,10 @@ type packer struct {
 // keeps each root at its own path in the tree. A root that does not exist is skipped, and a directory with no file is
 // left out.
 func Pack(ctx context.Context, fsys fs.FS, st Store, o Options) (Result, error) {
-	if o.Workers < 0 || o.BatchObjects < 0 {
-		return Result{}, errors.New("layerpack: negative workers or batch")
+	if o.Workers < 0 || o.BatchObjects < 0 || o.Uploads < 0 {
+		return Result{}, errors.New("layerpack: negative workers, batch or uploads")
 	}
-	p := &packer{fsys: fsys, st: st, o: o}
+	p := &packer{fsys: fsys, st: st, o: o, prog: cmp.Or(o.Progress, &Progress{})}
 	root := &node{mode: dirMode}
 	for _, r := range o.Roots {
 		if _, err := fs.Lstat(fsys, r); errors.Is(err, fs.ErrNotExist) {
@@ -219,6 +234,7 @@ func (p *packer) insideMount(target string) bool {
 }
 
 func (p *packer) blobs(ctx context.Context) error {
+	p.slots = make(chan struct{}, cmp.Or(p.o.Uploads, 4))
 	g, ctx := errgroup.WithContext(ctx)
 	jobs := make(chan *node)
 	objs := make(chan gitpack.Object)
@@ -258,7 +274,7 @@ func (p *packer) blobs(ctx context.Context) error {
 	}
 	g.Go(func() error { running.Wait(); close(objs); return nil })
 	g.Go(func() error {
-		k := &sink{p: p, ctx: ctx}
+		k := &sink{p: p, ctx: ctx, up: g}
 		for o := range objs {
 			if err := k.add(o); err != nil {
 				return err
@@ -275,6 +291,7 @@ func (p *packer) read(ctx context.Context, n *node) (gitpack.Object, error) {
 	if n.mode == symlinkMode {
 		data := []byte(n.target)
 		n.sha = gitpack.Hash(gitpack.Blob, data)
+		p.hashed(n.size)
 		return gitpack.Object{Type: gitpack.Blob, Data: data}, nil
 	}
 	if n.size > gitpack.MaxObjectBytes {
@@ -293,7 +310,24 @@ func (p *packer) read(ctx context.Context, n *node) (gitpack.Object, error) {
 		return gitpack.Object{}, fmt.Errorf("%w: %s", ErrChanged, n.path)
 	}
 	n.sha = gitpack.Hash(gitpack.Blob, data)
+	p.hashed(n.size)
 	return gitpack.Object{Type: gitpack.Blob, Data: data}, nil
+}
+
+func (p *packer) acquire(ctx context.Context) error {
+	select {
+	case p.slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *packer) release() { <-p.slots }
+
+func (p *packer) hashed(size int64) {
+	p.prog.Files.Add(1)
+	p.prog.Bytes.Add(size)
 }
 
 // checked reads a file and compares its length and hash with the first read, so a file that changed between the
@@ -349,9 +383,14 @@ func (p *packer) large(ctx context.Context, n *node) error {
 	if first.n != n.size {
 		return fmt.Errorf("%w: %s", ErrChanged, n.path)
 	}
+	p.hashed(n.size)
 	have, err := p.st.Has(ctx, []gitpack.SHA{n.sha})
-	if err != nil || have[0] {
+	if err != nil {
 		return err
+	}
+	if have[0] {
+		p.prog.Skipped.Add(n.size)
+		return nil
 	}
 	again, err := p.fsys.Open(n.path)
 	if err != nil {
@@ -359,7 +398,15 @@ func (p *packer) large(ctx context.Context, n *node) error {
 	}
 	defer func() { _ = again.Close() }()
 	second := newChecked(ctx, again, n.size, n.sha)
-	if err := p.st.PutBlob(ctx, n.sha, n.size, io.LimitReader(second, n.size)); err != nil {
+	if err := p.acquire(ctx); err != nil {
+		return err
+	}
+	err = p.st.PutBlob(ctx, n.sha, n.size, io.LimitReader(second, n.size))
+	p.release()
+	if err == nil {
+		p.prog.Uploaded.Add(n.size)
+	}
+	if err != nil {
 		if ctx.Err() == nil && p.differs(ctx, n) {
 			return fmt.Errorf("%w: %s", ErrChanged, n.path)
 		}
@@ -386,6 +433,10 @@ type sink struct {
 	ctx   context.Context
 	batch []gitpack.Object
 	held  int64
+	// up, when set, runs the puts of full batches at once, in the group of the blob phase, so that a failed put cancels
+	// the readers and the collector. Blobs go this way: no tree names a blob until every put
+	// has ended. Trees go in order, one put at a time, so every prefix of the puts is closed.
+	up *errgroup.Group
 }
 
 func (k *sink) add(o gitpack.Object) error {
@@ -404,6 +455,20 @@ func (k *sink) flush() error {
 	if len(objs) == 0 {
 		return nil
 	}
+	if k.up != nil {
+		if err := k.p.acquire(k.ctx); err != nil {
+			return err
+		}
+		k.up.Go(func() error {
+			defer k.p.release()
+			return k.send(objs)
+		})
+		return nil
+	}
+	return k.send(objs)
+}
+
+func (k *sink) send(objs []gitpack.Object) error {
 	shas := make([]gitpack.SHA, len(objs))
 	for i, o := range objs {
 		shas[i] = gitpack.Hash(o.Type, o.Data)
@@ -413,17 +478,27 @@ func (k *sink) flush() error {
 		return err
 	}
 	var missing []gitpack.Object
+	var up, skipped int64
 	seen := map[gitpack.SHA]bool{}
 	for i, o := range objs {
-		if !have[i] && !seen[shas[i]] {
+		switch {
+		case have[i] || seen[shas[i]]:
+			skipped += int64(len(o.Data))
+		default:
 			seen[shas[i]] = true
 			missing = append(missing, o)
+			up += int64(len(o.Data))
 		}
 	}
+	k.p.prog.Skipped.Add(skipped)
 	if len(missing) == 0 {
 		return nil
 	}
-	return k.p.st.PutObjects(k.ctx, missing)
+	if err := k.p.st.PutObjects(k.ctx, missing); err != nil {
+		return err
+	}
+	k.p.prog.Uploaded.Add(up)
+	return nil
 }
 
 // encode hands each tree to the sink after the trees below it.

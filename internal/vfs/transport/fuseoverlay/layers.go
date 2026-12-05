@@ -131,6 +131,7 @@ func startPacks(e layerEnv, target string, y *layer) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	svc := layers.New(ctx, os.DirFS(target), st, layerpack.Limits{Files: 1 << 20, Bytes: 8 << 30}, layerDecls(ctx, e))
+	svc.Log = e.tel.Log()
 	e.packs(svc)
 	y.stopPacks = func() { cancel(); svc.Close() }
 }

@@ -6,6 +6,6 @@
     {"name": "an index past the layers", "request": {"op": "layerpack", "index": 1}, "answer": {"err": "*", "code": "invalid_request"}},
     {"name": "a negative index", "request": {"op": "layerpack", "index": -1}, "answer": {"err": "*", "code": "invalid_request"}},
     {"name": "state of a key that is not hex", "request": {"op": "layerstate", "key": "xyz"}, "answer": {"err": "*", "code": "invalid_request"}},
-    {"name": "state of a key with no pack and no row", "request": {"op": "layerstate", "key": "0000000000000000000000000000000000000000000000000000000000000001"}, "answer": {"state": "none", "tree": "", "files": 0, "bytes": 0, "error": ""}}
+    {"name": "state of a key with no pack and no row", "request": {"op": "layerstate", "key": "0000000000000000000000000000000000000000000000000000000000000001"}, "answer": {"state": "none", "tree": "", "files": 0, "bytes": 0, "error": "", "hashed_files": 0, "hashed_bytes": 0, "uploaded_bytes": 0, "skipped_bytes": 0}}
   ]
 }
