@@ -36,6 +36,8 @@ func closeHost(h transport.Host) {
 	}
 }
 
+const capHandleKillprivV2 = 1 << 28
+
 type deferServe struct {
 	transport.Host
 	serve ctl.Workspace
@@ -79,6 +81,7 @@ func mount(raw *rawFS, target string, directMount bool) (*fuse.Server, error) {
 		MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, MaxBackground: 64, DisableReadDirPlus: true,
 		Options: []string{"default_permissions"},
 	}
+	opts.ExtraCapabilities |= capHandleKillprivV2
 	if directMount {
 		opts.DirectMount = true
 		opts.DirectMountStrict = true

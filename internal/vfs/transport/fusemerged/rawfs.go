@@ -222,6 +222,20 @@ func (r *rawFS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.At
 		m &= 0o7777
 		s.Mode = &m
 	}
+	if in.Valid&fuse.FATTR_KILL_SUIDGID != 0 {
+		c, stop := ctx(cancel)
+		cur, err := r.fs.GetAttr(c, h)
+		stop()
+		if err != nil {
+			return status(err)
+		}
+		m := cur.Mode
+		if s.Mode != nil {
+			m = *s.Mode
+		}
+		m &^= 0o6000
+		s.Mode = &m
+	}
 	if sz, ok := in.GetSize(); ok {
 		v := int64(sz)
 		s.Size = &v
@@ -476,6 +490,18 @@ func (r *rawFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (ui
 	}
 	c, stop := ctx(cancel)
 	defer stop()
+	if in.WriteFlags&fuse.WRITE_KILL_SUIDGID != 0 {
+		cur, err := r.fs.GetAttr(c, h)
+		if err != nil {
+			return 0, status(err)
+		}
+		if cur.Mode&0o6000 != 0 {
+			m := cur.Mode &^ 0o6000
+			if _, err := r.fs.SetAttr(c, h, merged.SetAttr{Mode: &m}); err != nil {
+				return 0, status(err)
+			}
+		}
+	}
 	n, err := r.fs.Write(c, h, int64(in.Offset), data)
 	return uint32(n), status(err)
 }

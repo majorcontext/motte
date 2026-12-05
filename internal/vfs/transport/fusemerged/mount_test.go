@@ -79,7 +79,7 @@ func TestSmallFilesNeedFewRequests(t *testing.T) {
 		}
 	}
 	got := att.(*fusemerged.Attachment).Requests()
-	for op, max := range map[string]uint64{"LOOKUP": n + 2, "FLUSH": 1, "OPEN": 1} {
+	for op, max := range map[string]uint64{"LOOKUP": n + 2, "FLUSH": 1, "OPEN": 1, "GETXATTR": 2} {
 		if got[op] > max {
 			t.Errorf("%s requests = %d, want at most %d (all: %v)", op, got[op], max, got)
 		}
