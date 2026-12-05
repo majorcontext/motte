@@ -64,10 +64,13 @@ type NodePlugin struct {
 	CacheBytes int64
 	// SweepCache replaces the walk of the node cache that Serve starts in the background.
 	SweepCache func(dir string)
-	// mu guards vols and ctlOwners. It is never held across a mount, a scan of mountinfo or a delete.
+	// Attach lets the plugin serve a repos volume. Nil refuses every repos volume.
+	Attach *AttachConfig
+	// mu guards vols, ctlOwners and reposPods. It is never held across a mount, a scan of mountinfo or a delete.
 	mu        sync.Mutex
 	vols      map[string]*volume
 	ctlOwners map[string]string
+	reposPods map[string]string
 }
 
 type volume struct {
@@ -76,6 +79,8 @@ type volume struct {
 	tel   telemetry.Telemetry
 	// lay is the attached workspace of a workspace volume; a control socket volume has none.
 	lay *attached
+	// repos is the mount of a repos volume.
+	repos *reposMount
 }
 
 // telemetry names the mount of a volume in its spans and records.
@@ -236,6 +241,9 @@ func (p *NodePlugin) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	if volattr.IsCtl(req.VolumeContext) {
 		return p.publishCtl(req)
 	}
+	if volattr.IsRepos(req.VolumeContext) {
+		return p.publishRepos(ctx, req)
+	}
 	pub, err := volattr.ParsePublication(req.VolumeContext)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -382,6 +390,11 @@ func (p *NodePlugin) unpublish(ctx context.Context, req *csi.NodeUnpublishVolume
 	ws := p.workspaceOf(req.VolumeId, req.TargetPath, tel)
 	rec, _ := p.Transport.(transport.Reclaimer)
 	switch {
+	case vol != nil && vol.repos != nil:
+		if err := p.unpublishRepos(vol, req); err != nil {
+			return nil, err
+		}
+		return &csi.NodeUnpublishVolumeResponse{}, nil
 	case vol != nil && vol.lay != nil:
 		if err := vol.lay.att.Detach(ctx); err != nil {
 			return nil, grpcError(err)

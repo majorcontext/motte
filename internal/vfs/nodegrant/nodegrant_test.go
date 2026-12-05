@@ -64,3 +64,39 @@ func TestLoadAndMint(t *testing.T) {
 		}
 	}
 }
+
+func TestAttachVerifierAcceptsOnlyTheAttachScopeOfItsKey(t *testing.T) {
+	t.Parallel()
+	cp, err := signing.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, _ := json.Marshal(map[string]string{"kid": "cp", "key": cp.Public().String()})
+	path := filepath.Join(t.TempDir(), "attach.key")
+	if err := os.WriteFile(path, doc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v, err := LoadAttachVerifier(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	signer := grant.Signer{Kid: "cp", Key: cp}
+	att, _ := signer.Mint(grant.Claims{Scope: grant.ScopeAttach, WS: "w", Epoch: 1, Repo: "n:a", Commit: "c", PodUID: "p", VolumeID: "v", Name: "o/n", Exp: 2000})
+	node, _ := signer.Mint(grant.Claims{Scope: grant.ScopeNode, WS: "w", Epoch: 1, Repo: "n:a", Exp: 2000})
+	if _, err := v.Verify(att, now); err != nil {
+		t.Errorf("an attach grant of the key: %v", err)
+	}
+	if _, err := v.Verify(node, now); err == nil {
+		t.Error("a node grant of the attach key was accepted")
+	}
+	for name, body := range map[string]string{"no kid": `{"key":"x"}`, "bad key": `{"kid":"cp","key":"x"}`, "not json": `x`} {
+		bad := filepath.Join(t.TempDir(), "bad")
+		if err := os.WriteFile(bad, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadAttachVerifier(bad); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

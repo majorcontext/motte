@@ -13,6 +13,10 @@ import (
 type Node struct {
 	fs.Inode
 	v *VFS
+	// top is the inode that paths are relative to, when the tree of v is not the whole tree of the mount.
+	top *fs.Inode
+	// attached marks the root of the tree of v inside a larger tree.
+	attached bool
 }
 
 var (
@@ -36,11 +40,28 @@ var (
 
 func (v *VFS) Root() *Node { return &Node{v: v} }
 
-func (n *Node) path() string { return n.Path(n.Root()) }
+// AttachedRoot returns the root of the tree of v for a mount whose tree has other nodes above it.
+func (v *VFS) AttachedRoot() *Node { return &Node{v: v, attached: true} }
+
+func (n *Node) topInode() *fs.Inode {
+	if n.attached {
+		return n.EmbeddedInode()
+	}
+	return n.top
+}
+
+func (n *Node) path() string {
+	if t := n.topInode(); t != nil {
+		return n.Path(t)
+	}
+	return n.Path(n.Root())
+}
+
+func (n *Node) child() *Node { return &Node{v: n.v, top: n.topInode()} }
 
 func (v *VFS) fillAttr(p string, vw *view, a *fuse.Attr) {
-	a.Ino = inoOf(p)
-	if p == "" {
+	a.Ino = v.ino(p)
+	if p == "" && v.cfg.InodeSalt == "" {
 		a.Ino = 1
 	}
 	mt := uint64(v.mtime.Unix())
@@ -89,7 +110,7 @@ func (n *Node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (_ *
 		return nil, errno
 	}
 	n.v.fillAttr(p, &vw, &out.Attr)
-	return n.NewInode(ctx, &Node{v: n.v}, fs.StableAttr{Mode: vw.kindMode(), Ino: inoOf(p)}), 0
+	return n.NewInode(ctx, n.child(), fs.StableAttr{Mode: vw.kindMode(), Ino: n.v.ino(p)}), 0
 }
 
 func (n *Node) Readdir(ctx context.Context) (_ fs.DirStream, rerr syscall.Errno) {
@@ -104,10 +125,10 @@ func (n *Node) Readdir(ctx context.Context) (_ fs.DirStream, rerr syscall.Errno)
 	if !vw.isDir {
 		return nil, syscall.ENOTDIR
 	}
-	return fs.NewListDirStream(listDir(p, &vw)), 0
+	return fs.NewListDirStream(listDir(n.v, p, &vw)), 0
 }
 
-func listDir(p string, vw *view) []fuse.DirEntry {
+func listDir(v *VFS, p string, vw *view) []fuse.DirEntry {
 	if vw.baseTree == nil {
 		return nil
 	}
@@ -120,7 +141,7 @@ func listDir(p string, vw *view) []fuse.DirEntry {
 		case e.IsSymlink():
 			mode = syscall.S_IFLNK
 		}
-		out = append(out, fuse.DirEntry{Name: e.Name, Mode: mode, Ino: inoOf(join(p, e.Name))})
+		out = append(out, fuse.DirEntry{Name: e.Name, Mode: mode, Ino: v.ino(join(p, e.Name))})
 	}
 	return out
 }
@@ -137,7 +158,7 @@ func (n *Node) Readlink(ctx context.Context) (_ []byte, rerr syscall.Errno) {
 	}
 	b, err := n.v.c.ReadBlob(ctx, vw.be)
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, ioErrno(err)
 	}
 	return b, 0
 }
@@ -145,6 +166,10 @@ func (n *Node) Readlink(ctx context.Context) (_ []byte, rerr syscall.Errno) {
 func (n *Node) Statfs(ctx context.Context, out *fuse.StatfsOut) (rerr syscall.Errno) {
 	_, t := n.v.begin(ctx, opStatfs)
 	defer func() { t.done(rerr, 0) }()
+	if n.v.upper == "" {
+		out.Bsize, out.Frsize, out.NameLen = 4096, 4096, 255
+		return 0
+	}
 	var s syscall.Statfs_t
 	if err := syscall.Statfs(n.v.upper, &s); err != nil {
 		return fs.ToErrno(err)

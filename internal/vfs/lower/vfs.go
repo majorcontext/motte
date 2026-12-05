@@ -183,7 +183,7 @@ func (v *VFS) resolveTo(ctx context.Context, p string, loadLast bool) (view, sys
 		if e.IsDir() && (loadLast || i < len(names)-1) {
 			t, err := v.c.Tree(ctx, e.SHA)
 			if err != nil {
-				return view{}, syscall.EIO
+				return view{}, ioErrno(err)
 			}
 			nv.baseTree = t
 		}
@@ -315,6 +315,13 @@ func (v *VFS) readAhead(p string) func(yield func(store.Entry) bool) {
 	}
 }
 
+func (v *VFS) ino(p string) uint64 {
+	if v.cfg.InodeSalt == "" {
+		return inoOf(p)
+	}
+	return inoOf(v.cfg.InodeSalt + "\x00" + p)
+}
+
 func inoOf(p string) uint64 {
 	h := fnv.New64a()
 	h.Write([]byte(p))
@@ -323,4 +330,11 @@ func inoOf(p string) uint64 {
 		n += 16
 	}
 	return n
+}
+
+func ioErrno(err error) syscall.Errno {
+	if errors.Is(err, store.ErrGrantRefused) {
+		return syscall.EACCES
+	}
+	return syscall.EIO
 }

@@ -43,7 +43,7 @@ func (n *Node) Open(ctx context.Context, flags uint32) (_ fs.FileHandle, _ uint3
 	}
 	bf, err := v.c.Open(ctx, vw.be, v.readAhead(p))
 	if err != nil {
-		return nil, 0, syscall.EIO
+		return nil, 0, ioErrno(err)
 	}
 	return &fhandle{v: v, f: bf, fd: bf.F.Fd()}, fuse.FOPEN_KEEP_CACHE, 0
 }
@@ -114,7 +114,7 @@ func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64
 	}
 	bf, err := v.c.Open(ctx, vw.be, v.readAhead(p))
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, ioErrno(err)
 	}
 	defer bf.Close()
 	if off < 0 || off >= bf.N {

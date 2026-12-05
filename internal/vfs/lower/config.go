@@ -28,6 +28,8 @@ type Config struct {
 	UID, GID uint32
 	Cache    *store.Cache
 	NoOpen   bool
+	// InodeSalt makes the inode numbers of this tree differ from those of every other tree in the same mount.
+	InodeSalt string
 	// Clock paces the stats record and the settle test of the upper directory walk. Nil is the real clock.
 	Clock               clock.Clock
 	Telemetry           tel.Telemetry

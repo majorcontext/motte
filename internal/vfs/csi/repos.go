@@ -1,0 +1,164 @@
+//go:build linux
+
+package csi
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+
+	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/hanwen/go-fuse/v2/fuse"
+	"go.opentelemetry.io/otel/attribute"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/majorcontext/motte/grant"
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/vfs/lower"
+	"github.com/majorcontext/motte/internal/vfs/repos"
+	"github.com/majorcontext/motte/internal/vfs/repos/httpattach"
+	"github.com/majorcontext/motte/internal/vfs/store"
+	telemetry "github.com/majorcontext/motte/internal/vfs/tel"
+	"github.com/majorcontext/motte/signing"
+	volattr "github.com/majorcontext/motte/volume"
+)
+
+// AttachConfig lets a repos volume ask the control plane for an attach: the key that signs the request and the
+// verifier of the attach grant in the answer. Without it the plugin refuses a repos volume.
+type AttachConfig struct {
+	Kid      string
+	Key      *signing.Private
+	Verifier *grant.Verifier
+}
+
+type reposMount struct {
+	fs  *repos.FS
+	srv *fuse.Server
+	pod string
+}
+
+func (p *NodePlugin) publishRepos(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
+	if p.Attach == nil {
+		return nil, status.Error(codes.FailedPrecondition, "the plugin has no attach key, so it serves no repos volume")
+	}
+	rv, err := volattr.ParseRepos(req.VolumeContext)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	pod := req.VolumeContext[volattr.PodUIDAttr]
+	if pod == "" {
+		return nil, status.Error(codes.InvalidArgument, "a repos volume needs the pod UID from podInfoOnMount")
+	}
+	tel := telemetry.Telemetry{Logger: p.Logger, SlowOp: p.SlowOp, StatsEvery: p.StatsEvery,
+		Corr: telemetry.Correlation{WorkspaceID: rv.Workspace, MountID: req.VolumeId, Mode: "repos", Node: p.NodeID}}
+	ctx, span := tel.Start(ctx, "NodePublishVolume", attribute.String("component", "csi"), attribute.String("kind", "repos"))
+	var perr error
+	defer func() {
+		if perr != nil {
+			tel.LogError(ctx, "NodePublishVolume failed", perr)
+		}
+		telemetry.Finish(span, perr)
+	}()
+	done, err := p.reservePublish(req.VolumeId)
+	if err != nil || done {
+		perr = err
+		if err != nil {
+			return nil, err
+		}
+		return &csi.NodePublishVolumeResponse{}, nil
+	}
+	release := func() {
+		p.mu.Lock()
+		delete(p.vols, req.VolumeId)
+		p.mu.Unlock()
+	}
+	if err := p.claimRepos(pod, req.VolumeId); err != nil {
+		release()
+		perr = err
+		return nil, err
+	}
+	m, err := p.mountRepos(ctx, req, rv, pod, tel)
+	if err != nil {
+		p.mu.Lock()
+		delete(p.reposPods, pod)
+		p.mu.Unlock()
+		release()
+		perr = err
+		return nil, err
+	}
+	p.mu.Lock()
+	p.vols[req.VolumeId] = &volume{ready: true, tel: tel, repos: m}
+	p.mu.Unlock()
+	return &csi.NodePublishVolumeResponse{}, nil
+}
+
+func (p *NodePlugin) claimRepos(pod, id string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if owner, ok := p.reposPods[pod]; ok && owner != id {
+		return status.Errorf(codes.FailedPrecondition, "the pod already has the repos volume %s", owner)
+	}
+	if p.reposPods == nil {
+		p.reposPods = map[string]string{}
+	}
+	p.reposPods[pod] = id
+	return nil
+}
+
+func (p *NodePlugin) mountRepos(ctx context.Context, req *csi.NodePublishVolumeRequest, rv volattr.Repos, pod string, tel telemetry.Telemetry) (*reposMount, error) {
+	if err := syscall.Unmount(req.TargetPath, syscall.MNT_DETACH); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOENT) {
+		return nil, status.Errorf(codes.Internal, "unmount of a stale mount: %v", err)
+	}
+	if err := os.MkdirAll(req.TargetPath, 0o755); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	f := repos.New(repos.Config{
+		Attacher: &httpattach.Client{URL: rv.AttachURL, Kid: p.Attach.Kid, Key: p.Attach.Key, Verifier: p.Attach.Verifier,
+			PodUID: pod, VolumeID: req.VolumeId, Workspace: rv.Workspace, HTTP: p.HTTP, Clock: p.Clock},
+		Open:   p.reposOpener(tel),
+		Budget: rv.Budget, Clock: p.Clock, UID: p.UID, GID: p.GID, Telemetry: tel,
+	})
+	srv, err := f.Mount(req.TargetPath, true)
+	if err != nil {
+		f.Close()
+		return nil, status.Errorf(codes.Internal, "mount: %v", err)
+	}
+	return &reposMount{fs: f, srv: srv, pod: pod}, nil
+}
+
+func (p *NodePlugin) reposOpener(tel telemetry.Telemetry) repos.Opener {
+	return func(ctx context.Context, c grant.Claims) (lower.Config, error) {
+		pub := volattr.Publication{Workspace: c.WS, Epoch: c.Epoch, Repo: c.Repo, Commit: c.Commit}
+		st := &store.HTTPStore{BaseURL: p.APIURL, Client: p.HTTP, Tel: tel, Grant: func(context.Context) (string, error) { return p.Grant(pub) }}
+		return p.reposConfig(ctx, st, c, tel)
+	}
+}
+
+// reposConfig names the tree of the commit of c, with no cache of its own: the lower layer then opens the shared
+// node cache with its segments, and closes it with the tree.
+func (p *NodePlugin) reposConfig(ctx context.Context, st store.Store, c grant.Claims, tel telemetry.Telemetry) (lower.Config, error) {
+	base, err := gitpack.ParseSHA(c.Commit)
+	if err != nil {
+		return lower.Config{}, err
+	}
+	tree, when, err := st.Commit(ctx, base)
+	if err != nil {
+		return lower.Config{}, err
+	}
+	return lower.Config{Store: st, CacheDir: filepath.Join(p.StateDir, "cache"), Tree: tree, TreeTime: when, UID: p.UID, GID: p.GID, Clock: p.Clock, Telemetry: tel}, nil
+}
+
+func (p *NodePlugin) unpublishRepos(vol *volume, req *csi.NodeUnpublishVolumeRequest) error {
+	m := vol.repos
+	if err := m.srv.Unmount(); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOENT) {
+		return status.Errorf(codes.Unavailable, "unmount %s: %v", req.TargetPath, err)
+	}
+	m.fs.Close()
+	p.mu.Lock()
+	delete(p.reposPods, m.pod)
+	p.mu.Unlock()
+	return nil
+}
