@@ -1,0 +1,163 @@
+package lower
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/vfs/store"
+)
+
+type layerStore struct {
+	store.Store
+	trees     map[gitpack.SHA]*store.Tree
+	blobs     map[gitpack.SHA][]byte
+	treeCalls atomic.Int64
+	onTree    func(maxEntries int)
+	onBlobs   func(context.Context)
+}
+
+func (s *layerStore) TreeBulk(ctx context.Context, sha gitpack.SHA, maxEntries int) ([]*store.Tree, error) {
+	s.treeCalls.Add(1)
+	if s.onTree != nil {
+		s.onTree(maxEntries)
+	}
+	var out []*store.Tree
+	for queue, total := []gitpack.SHA{sha}, 0; len(queue) > 0 && (len(out) == 0 || total < maxEntries); queue = queue[1:] {
+		t := s.trees[queue[0]]
+		out, total = append(out, t), total+len(t.Entries)
+		for _, e := range t.Entries {
+			if e.IsDir() {
+				queue = append(queue, e.SHA)
+			}
+		}
+	}
+	return out, ctx.Err()
+}
+
+func (s *layerStore) Blobs(ctx context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	if s.onBlobs != nil {
+		s.onBlobs(ctx)
+	}
+	out := make([][]byte, len(shas))
+	for i, h := range shas {
+		out[i] = s.blobs[h]
+	}
+	return out, ctx.Err()
+}
+
+func layerTree(s *layerStore) (gitpack.SHA, []string) {
+	s.trees, s.blobs = map[gitpack.SHA]*store.Tree{}, map[gitpack.SHA][]byte{}
+	var paths []string
+	dir := func(es ...store.Entry) store.Entry {
+		sha := gitpack.Hash(gitpack.Tree, store.EncodeTree(es))
+		s.trees[sha] = store.NewTree(sha, es)
+		return store.Entry{Mode: 0o40000, SHA: sha}
+	}
+	var top []store.Entry
+	for i := range 4 {
+		var mids []store.Entry
+		for j := range 4 {
+			f := blobEntry("package.json", fmt.Sprintf("%d-%d", i, j))
+			s.blobs[f.SHA] = []byte(fmt.Sprintf("%d-%d", i, j))
+			d := dir(f)
+			d.Name = fmt.Sprintf("m%d", j)
+			mids = append(mids, d)
+			paths = append(paths, fmt.Sprintf("d%d/m%d/package.json", i, j))
+		}
+		d := dir(mids...)
+		d.Name = fmt.Sprintf("d%d", i)
+		top = append(top, d)
+	}
+	return dir(top...).SHA, paths
+}
+
+func openLayer(t *testing.T, s *layerStore, root gitpack.SHA, cfg Config) *VFS {
+	t.Helper()
+	c := store.NewCache(s, t.TempDir())
+	c.BulkEntries = 2
+	if err := c.UseSegments(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	cfg.Store, cfg.Cache, cfg.Tree, cfg.Prefetch = s, c, root, true
+	v, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(v.Close)
+	return v
+}
+
+func TestALayerMountReadsItsWholeTreeInOneReadAndLookupsNeedNoStoreCall(t *testing.T) {
+	t.Parallel()
+	s := &layerStore{}
+	root, paths := layerTree(s)
+	v := openLayer(t, s, root, Config{})
+	for _, p := range paths {
+		if _, errno := v.resolve(t.Context(), p); errno != 0 {
+			t.Fatal(p, errno)
+		}
+	}
+	if got := s.treeCalls.Load(); got != 2 {
+		t.Errorf("tree reads = %d, want 2: the open and the prefetch", got)
+	}
+}
+
+func TestALookupWaitsForTheTreePrefetchUntilItsTimeLimit(t *testing.T) {
+	t.Parallel()
+	s := &layerStore{}
+	root, paths := layerTree(s)
+	gate := make(chan struct{})
+	s.onTree = func(maxEntries int) {
+		if maxEntries > 1000 {
+			<-gate
+		}
+	}
+	v := openLayer(t, s, root, Config{PrefetchWait: time.Hour})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, errno := v.resolve(t.Context(), paths[len(paths)-1]); errno != 0 {
+			t.Error(errno)
+		}
+	}()
+	close(gate)
+	<-done
+	if got := s.treeCalls.Load(); got != 2 {
+		t.Errorf("tree reads = %d, want 2: the lookup read a tree that the prefetch was reading", got)
+	}
+	held := &layerStore{}
+	root, paths = layerTree(held)
+	release := make(chan struct{})
+	held.onTree = func(maxEntries int) {
+		if maxEntries > 1000 {
+			<-release
+		}
+	}
+	w := openLayer(t, held, root, Config{PrefetchWait: time.Nanosecond})
+	if _, errno := w.resolve(t.Context(), paths[0]); errno != 0 {
+		t.Errorf("a lookup past the time limit: %v", errno)
+	}
+	close(release)
+}
+
+func TestCloseEndsABlobPrefetchThatWaitsOnTheStore(t *testing.T) {
+	t.Parallel()
+	s := &layerStore{}
+	root, _ := layerTree(s)
+	entered := make(chan struct{}, 1)
+	s.onBlobs = func(ctx context.Context) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+	}
+	v := openLayer(t, s, root, Config{})
+	<-entered
+	v.Close()
+}

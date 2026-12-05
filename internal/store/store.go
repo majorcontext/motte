@@ -1103,12 +1103,15 @@ func (s *Service) TreeBulk(ctx context.Context, repo Repo, sha gitpack.SHA, maxE
 	for k := 0; k < len(queue) && !stopped && (len(out) == 0 || total < maxEntries); {
 		end := min(k+treeAhead, len(queue))
 		rd.Prefetch(ctx, queue[k:end])
+		known := v.indexedSizes(ctx, sortedShas(queue[k:end]))
 		first := len(out)
 		for ; k < end && (len(out) == 0 || total < maxEntries); k++ {
 			cur := queue[k]
-			size, err := v.size(ctx, cur)
-			if err != nil {
-				return nil, err
+			size, ok := known[cur]
+			if !ok {
+				if size, err = v.size(ctx, cur); err != nil {
+					return nil, err
+				}
 			}
 			held += size
 			if err := grow(held); err != nil {
@@ -1154,6 +1157,12 @@ func (s *Service) TreeBulk(ctx context.Context, repo Repo, sha gitpack.SHA, maxE
 		}
 	}
 	return out, nil
+}
+
+func sortedShas(shas []gitpack.SHA) []gitpack.SHA {
+	out := slices.Clone(shas)
+	slices.SortFunc(out, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
+	return slices.Compact(out)
 }
 
 func isBlobEntry(e Entry) bool { return e.Mode != 0o40000 && e.Mode != 0o160000 }

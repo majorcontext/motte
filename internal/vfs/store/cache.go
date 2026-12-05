@@ -71,29 +71,43 @@ func (c *Cache) BlobPath(s gitpack.SHA) string {
 }
 
 func (c *Cache) Tree(ctx context.Context, sha gitpack.SHA) (*Tree, error) {
+	t, _, err := c.treeBulk(ctx, sha, c.BulkEntries)
+	return t, err
+}
+
+func (c *Cache) TreeLimit(ctx context.Context, sha gitpack.SHA, bulk int) (*Tree, error) {
+	t, _, err := c.treeBulk(ctx, sha, bulk)
+	return t, err
+}
+
+func (c *Cache) treeBulk(ctx context.Context, sha gitpack.SHA, bulk int) (*Tree, int, error) {
 	for {
 		t, wait := c.Trees.claim(sha)
 		if t != nil {
 			c.TreeHits.Add(1)
-			return t, nil
+			return t, 0, nil
 		}
 		if wait != nil {
 			select {
 			case <-wait:
 				continue
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, 0, ctx.Err()
 			}
 		}
 		c.TreeMisses.Add(1)
-		ts, err := c.Store.TreeBulk(ctx, sha, c.BulkEntries)
+		ts, err := c.Store.TreeBulk(ctx, sha, bulk)
 		c.Trees.finish(sha, ts, err == nil)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
+		}
+		n := 0
+		for _, t := range ts {
+			n += len(t.Entries)
 		}
 		for _, t := range ts {
 			if t.SHA == sha {
-				return t, nil
+				return t, n, nil
 			}
 		}
 	}

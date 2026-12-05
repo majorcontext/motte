@@ -1,0 +1,202 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/vfs/store"
+)
+
+type memStore struct {
+	store.Store
+	trees   map[gitpack.SHA]*store.Tree
+	blobs   map[gitpack.SHA][]byte
+	mu      sync.Mutex
+	calls   int
+	batches [][]gitpack.SHA
+	refuse  bool
+	onBlobs func()
+	single  bool
+}
+
+func newMemStore() *memStore {
+	return &memStore{trees: map[gitpack.SHA]*store.Tree{}, blobs: map[gitpack.SHA][]byte{}}
+}
+
+func (m *memStore) file(name, body string) store.Entry {
+	e := store.Entry{Name: name, Mode: 0o100644, SHA: gitpack.Hash(gitpack.Blob, []byte(body)), Size: int64(len(body))}
+	m.blobs[e.SHA] = []byte(body)
+	return e
+}
+
+func (m *memStore) dir(name string, es ...store.Entry) store.Entry {
+	sha := gitpack.Hash(gitpack.Tree, store.EncodeTree(es))
+	m.trees[sha] = store.NewTree(sha, es)
+	return store.Entry{Name: name, Mode: 0o40000, SHA: sha}
+}
+
+func (m *memStore) TreeBulk(_ context.Context, sha gitpack.SHA, maxEntries int) ([]*store.Tree, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	if m.refuse {
+		return nil, errors.New("the store is not reachable")
+	}
+	var out []*store.Tree
+	for queue, total := []gitpack.SHA{sha}, 0; len(queue) > 0 && (len(out) == 0 || total < maxEntries); queue = queue[1:] {
+		t := m.trees[queue[0]]
+		out, total = append(out, t), total+len(t.Entries)
+		for _, e := range t.Entries {
+			if e.IsDir() {
+				queue = append(queue, e.SHA)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	if m.onBlobs != nil {
+		m.onBlobs()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refuse {
+		return nil, errors.New("the store is not reachable")
+	}
+	if m.single && len(shas) > 1 {
+		return nil, errors.New("the batch is refused")
+	}
+	m.batches = append(m.batches, append([]gitpack.SHA(nil), shas...))
+	out := make([][]byte, len(shas))
+	for i, h := range shas {
+		out[i] = m.blobs[h]
+	}
+	return out, nil
+}
+
+func layerOf(m *memStore) gitpack.SHA {
+	var pkgs []store.Entry
+	for i := range 3 {
+		lib := m.dir("lib", m.file("a.js", fmt.Sprintf("a %d", i)))
+		pkgs = append(pkgs, m.dir(fmt.Sprintf("p%d", i), m.file("README.md", fmt.Sprintf("readme %d", i)), m.file("index.js", fmt.Sprintf("index %d", i)), m.file("package.json", fmt.Sprintf(`{"n":%d}`, i)), lib))
+	}
+	return m.dir("", append(pkgs, m.file("big.bin", strings.Repeat("x", store.PrefetchBlobMax+1)))...).SHA
+}
+
+func prefetchCache(t *testing.T, st store.Store, dir string, trees *store.TreeCache) *store.Cache {
+	t.Helper()
+	c := store.NewCache(st, dir)
+	c.Trees = trees
+	if err := c.UseSegments(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+func TestPrefetchTreesReadsTheWholeTreeOnceAndStopsAtTheEntryLimit(t *testing.T) {
+	t.Parallel()
+	m := newMemStore()
+	root := layerOf(m)
+	c := prefetchCache(t, m, t.TempDir(), store.NewTreeCache(store.DefaultTreeEntries))
+	if got, err := c.PrefetchTrees(t.Context(), root, store.DefaultPrefetchTreeEntries); err != nil || got.Calls != 1 || got.Trees != 7 || !got.Complete {
+		t.Fatalf("prefetch = %+v, %v, want 7 trees in 1 call", got, err)
+	}
+	m.refuse = true
+	if got, err := c.PrefetchTrees(t.Context(), root, store.DefaultPrefetchTreeEntries); err != nil || got.Calls != 0 {
+		t.Errorf("a prefetch of a held tree = %+v, %v, want no call", got, err)
+	}
+	m2 := newMemStore()
+	if got, err := prefetchCache(t, m2, t.TempDir(), store.NewTreeCache(store.DefaultTreeEntries)).PrefetchTrees(t.Context(), layerOf(m2), 4); err != nil || got.Complete {
+		t.Errorf("a prefetch past the limit = %+v, %v, want incomplete", got, err)
+	}
+}
+
+func TestPrefetchBlobsFetchesSmallBlobsPackageJSONFirstUpToTheByteLimitAndNoneTheCacheHolds(t *testing.T) {
+	t.Parallel()
+	m := newMemStore()
+	root := layerOf(m)
+	dir, trees := t.TempDir(), store.NewTreeCache(store.DefaultTreeEntries)
+	c := prefetchCache(t, m, dir, trees)
+	if _, err := c.PrefetchTrees(t.Context(), root, store.DefaultPrefetchTreeEntries); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.PrefetchBlobs(t.Context(), root, store.DefaultPrefetchTreeEntries, 20); err != nil || got.Complete || got.Blobs != 2 || len(m.batches) != 1 {
+		t.Fatalf("a 20 byte limit: %+v, %v, batches %d, want the first 2 package.json files", got, err, len(m.batches))
+	}
+	for _, h := range m.batches[0] {
+		if !strings.HasPrefix(string(m.blobs[h]), `{"n"`) {
+			t.Errorf("the blob %q came before every package.json", m.blobs[h])
+		}
+	}
+	if got, err := c.PrefetchBlobs(t.Context(), root, store.DefaultPrefetchTreeEntries, store.DefaultPrefetchBlobBytes); err != nil || !got.Complete || got.Blobs != 10 || got.Held != 2 {
+		t.Fatalf("prefetch = %+v, %v, want the other 10 small blobs and 2 held", got, err)
+	}
+	for h, b := range m.blobs {
+		if c.HasBlob(h) != (len(b) <= store.PrefetchBlobMax) {
+			t.Errorf("blob of %d bytes: held %v", len(b), c.HasBlob(h))
+		}
+	}
+	m.refuse, m.batches = true, nil
+	second := prefetchCache(t, m, dir, trees)
+	if got, err := second.PrefetchBlobs(t.Context(), root, store.DefaultPrefetchTreeEntries, store.DefaultPrefetchBlobBytes); err != nil || got.Blobs != 0 || got.Held != 12 || len(m.batches) != 0 {
+		t.Errorf("a prefetch over a node cache that holds the blobs = %+v, %v, want 12 held and no call", got, err)
+	}
+}
+
+func TestPrefetchRunsAtMostTwoBlobPrefetchesInAProcess(t *testing.T) {
+	const runs = store.PrefetchRuns + 2
+	var entered atomic.Int64
+	gate := make(chan struct{})
+	var wg sync.WaitGroup
+	base := store.PrefetchWaiting()
+	for i := range runs {
+		m := newMemStore()
+		root := m.dir("", m.file("package.json", fmt.Sprint(i))).SHA
+		m.onBlobs = func() { entered.Add(1); <-gate }
+		c := prefetchCache(t, m, t.TempDir(), store.NewTreeCache(store.DefaultTreeEntries))
+		if _, err := c.PrefetchTrees(t.Context(), root, 100); err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := c.PrefetchBlobs(t.Context(), root, 100, 1<<20); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	for entered.Load() < store.PrefetchRuns || store.PrefetchWaiting()-base < runs-store.PrefetchRuns {
+		runtime.Gosched()
+	}
+	if got := entered.Load(); got != store.PrefetchRuns {
+		t.Errorf("%d prefetches read at once, want %d", got, store.PrefetchRuns)
+	}
+	close(gate)
+	wg.Wait()
+}
+
+func TestPrefetchBlobsReportsASkippedBlobAndStopsCollectingAtTheEntryLimit(t *testing.T) {
+	t.Parallel()
+	m := newMemStore()
+	root := layerOf(m)
+	m.single = true
+	c := prefetchCache(t, m, t.TempDir(), store.NewTreeCache(store.DefaultTreeEntries))
+	if _, err := c.PrefetchTrees(t.Context(), root, store.DefaultPrefetchTreeEntries); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.PrefetchBlobs(t.Context(), root, 4, store.DefaultPrefetchBlobBytes); err != nil || got.Blobs != 0 || got.Held != 0 || got.Complete {
+		t.Errorf("a walk limited to the root tree = %+v, %v, want no blob and an incomplete run", got, err)
+	}
+	if got, err := c.PrefetchBlobs(t.Context(), root, store.DefaultPrefetchTreeEntries, store.DefaultPrefetchBlobBytes); err != nil || got.Complete || got.Blobs != 1 {
+		t.Errorf("a batch that fell back to its first blob = %+v, %v, want 1 blob and an incomplete run", got, err)
+	}
+}

@@ -29,8 +29,12 @@ type Config struct {
 	Cache    *store.Cache
 	NoOpen   bool
 	// Clock paces the stats record and the settle test of the upper directory walk. Nil is the real clock.
-	Clock     clock.Clock
-	Telemetry tel.Telemetry
+	Clock               clock.Clock
+	Telemetry           tel.Telemetry
+	Prefetch            bool
+	PrefetchTreeEntries int
+	PrefetchWait        time.Duration
+	PrefetchBlobBytes   int64
 	// UpperFS reads the upper directory. Nil reads UpperDir from the file system.
 	UpperFS upperdir.FS
 }

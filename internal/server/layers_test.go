@@ -250,3 +250,17 @@ func TestTheCheckOfALayerIsASpanUnderItsRoute(t *testing.T) {
 		t.Errorf("verify counts %v, want 3 trees, 2 blobs, 4 entries and at least 2 bulk reads", verify)
 	}
 }
+
+func TestTreeReadStopsAtTheBulkLimitsAndRefusesMoreEntries(t *testing.T) {
+	t.Parallel()
+	l := newLayerEnv(t, testserver.Limits{LayerBulk: 5, LayerBulkBytes: 1})
+	ctx := context.Background()
+	root := l.put(t, "tree", []byte(entry("40000", "a", l.treeOf(t, 5, 1))+entry("40000", "b", l.treeOf(t, 6, 2))))
+	got, err := l.c.Trees(ctx, root, 5)
+	if err != nil || len(got.Trees) != 1 || got.Trees[0].SHA != root {
+		t.Errorf("a read past the byte limit: %d trees, %v, want only the root tree", len(got.Trees), err)
+	}
+	if _, err := l.c.Trees(ctx, root, 6); err == nil {
+		t.Error("max_entries above the entry limit of the server was accepted")
+	}
+}

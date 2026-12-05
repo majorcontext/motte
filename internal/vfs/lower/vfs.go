@@ -40,6 +40,12 @@ type VFS struct {
 
 	statMu   sync.Mutex
 	statMemo map[gitpack.SHA]subStats
+
+	treesReady     chan struct{}
+	waitCap        chan struct{}
+	stopCap        func()
+	cancelPrefetch context.CancelFunc
+	prefetchWG     sync.WaitGroup
 }
 
 // New opens the workspace of cfg.Base: it reads the commit and its root tree. It runs under the span vfs.open.
@@ -88,7 +94,12 @@ func open(ctx context.Context, cfg Config) (_ *VFS, rerr error) {
 		}
 	}
 	v.mtime = when
-	rt, err := v.c.Tree(ctx, tree)
+	prefetch := cfg.Tree != (gitpack.SHA{}) && cfg.Prefetch
+	bulk := v.c.BulkEntries
+	if prefetch {
+		bulk = 1
+	}
+	rt, err := v.c.TreeLimit(ctx, tree, bulk)
 	if err != nil {
 		return nil, err
 	}
@@ -104,12 +115,20 @@ func open(ctx context.Context, cfg Config) (_ *VFS, rerr error) {
 	sctx, cancel := context.WithCancel(context.Background())
 	v.cancelStats = cancel
 	v.startStats(sctx)
+	if prefetch {
+		v.startPrefetch(ctx)
+	}
 	return v, nil
 }
 
 // Close writes the last vfs.stats record. The upper directory stays on disk.
 func (v *VFS) Close() {
 	v.cancelStats()
+	if v.cancelPrefetch != nil {
+		v.stopCap()
+		v.cancelPrefetch()
+		v.prefetchWG.Wait()
+	}
 	v.emitStats(true)
 	if v.ownCache {
 		_ = v.c.Close()
@@ -144,6 +163,9 @@ func (v *VFS) resolveTo(ctx context.Context, p string, loadLast bool) (view, sys
 	cur := view{isDir: true, baseTree: v.rootTree}
 	if p == "" {
 		return cur, 0
+	}
+	if errno := v.awaitTrees(ctx); errno != 0 {
+		return view{}, errno
 	}
 	names := strings.Split(p, "/")
 	for i, name := range names {

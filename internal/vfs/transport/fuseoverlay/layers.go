@@ -146,7 +146,7 @@ func mountLayer(ctx context.Context, m mounter, e layerEnv, i int, key string) (
 		return nil, err
 	}
 	cfg := e.cfg
-	cfg.Tree, cfg.TreeTime = tree, e.base.time()
+	cfg.Tree, cfg.TreeTime, cfg.Prefetch = tree, e.base.time(), true
 	lower, err := m.openLower(ctx, cfg)
 	if err != nil {
 		return nil, err

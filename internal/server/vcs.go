@@ -139,14 +139,21 @@ func (s *Server) getTrees(w http.ResponseWriter, r *http.Request, c call) error 
 	}
 	hold := s.holding(r, s.limits.TreeReserve, release)
 	defer hold.drop()
-	grow := func(treeBytes int64) error { return hold.grow(s.treeCost(treeBytes)) }
+	first := true
+	grow := func(treeBytes int64) error {
+		if treeBytes > s.limits.LayerBulkBytes && !first {
+			return store.ErrBulkStop
+		}
+		first = false
+		return hold.grow(s.treeCost(treeBytes))
+	}
 	sha, err := parseSHA(r.PathValue("sha"))
 	if err != nil {
 		return err
 	}
 	limit := treeDefault
 	if v := r.URL.Query().Get("max_entries"); v != "" {
-		if limit, err = strconv.Atoi(v); err != nil || limit < 1 || limit > 100000 {
+		if limit, err = strconv.Atoi(v); err != nil || limit < 1 || limit > s.limits.LayerBulk {
 			return store.ErrInvalid
 		}
 	}

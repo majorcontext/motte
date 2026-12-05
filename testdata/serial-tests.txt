@@ -3,3 +3,4 @@
 # package is the import path below the module path. The reason says what shared state the test writes.
 # A serial test runs before any parallel test of its package resumes, so no running test reads the state while it changes.
 internal/vfs/materialize TestMaterializeFlushesBeforeTheMarkerAndWritesNoMarkerOnFailure swaps the package variable syncFS, which Materialize reads
+internal/vfs/store TestPrefetchRunsAtMostTwoBlobPrefetchesInAProcess counts the callers of the process-wide prefetch slots, which any parallel prefetch test also takes
