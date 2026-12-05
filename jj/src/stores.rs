@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
@@ -685,6 +686,7 @@ impl MotteOpHeadsStore {
         ctl: CtlClient,
         old_ids: &[OperationId],
         new_id: &OperationId,
+        sent: Arc<AtomicBool>,
     ) -> Result<(), StoreError> {
         let repo = self
             .repo_dir()
@@ -710,7 +712,7 @@ impl MotteOpHeadsStore {
                 Some(remote) => remote,
                 None => ctl.opheads(None)?,
             };
-            mirror(&ctl, remote, &old, &[new], deadline)
+            mirror_noting(&ctl, remote, &old, &[new], deadline, &sent)
         })
     }
 }
@@ -846,7 +848,14 @@ impl OpHeadsStore for MotteOpHeadsStore {
                 Some(Ok(intent)) => intent,
                 None => None,
             };
-            match self.update_remote(ctl, old_ids, new_id) {
+            let sent = Arc::new(AtomicBool::new(false));
+            let result = self.update_remote(ctl, old_ids, new_id, sent.clone());
+            if let (Err(_), Some(intent)) = (&result, &intent)
+                && !sent.load(Ordering::SeqCst)
+            {
+                let _ = std::fs::remove_file(&intent.path);
+            }
+            match result {
                 Err(e) if e.is(&Code::UnknownOp) => {
                     warn_local_only("the daemon has no op heads");
                 }
@@ -908,19 +917,63 @@ impl OpHeadsStore for MotteOpHeadsStore {
 /// never swaps the remote back. A call already sent can still finish.
 pub fn mirror(
     ctl: &CtlClient,
-    mut remote: (i64, Vec<String>),
+    remote: (i64, Vec<String>),
     old: &[String],
     new: &[String],
     deadline: Instant,
 ) -> Result<(), StoreError> {
+    mirror_noting(ctl, remote, old, new, deadline, &AtomicBool::new(false))
+}
+
+/// A failure of the store behind the daemon may come after a write, and an answer without a wire
+/// code gives no proof either, whatever its text says, so neither is a refusal.
+fn refused(e: &StoreError) -> bool {
+    match e {
+        StoreError::Daemon {
+            code, coded: true, ..
+        } => match code {
+            Code::StoreUnavailable | Code::InternalError => false,
+            Code::Other(wire) => !wire.is_empty(),
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+/// `sent` is true from before a swap is attempted until the swap is known not to have taken effect.
+/// An abandoned worker checks the budget after it sets the flag and before it sends, so a caller
+/// that reads it false after a failure knows that no swap took effect and none will.
+pub fn mirror_noting(
+    ctl: &CtlClient,
+    mut remote: (i64, Vec<String>),
+    old: &[String],
+    new: &[String],
+    deadline: Instant,
+    sent: &AtomicBool,
+) -> Result<(), StoreError> {
+    let mut doubt = false;
     loop {
         let (generation, current) = remote;
         let heads = merged(current, old, new);
-        in_budget(deadline)?;
+        sent.store(true, Ordering::SeqCst);
+        if let Err(e) = in_budget(deadline) {
+            sent.store(doubt, Ordering::SeqCst);
+            return Err(e);
+        }
         match ctl.opheads(Some((generation, &heads))) {
             Ok(_) => return Ok(()),
-            Err(e) if e.is(&Code::GenerationConflict) => {}
-            Err(e) => return Err(e),
+            Err(StoreError::Daemon {
+                code: Code::GenerationConflict,
+                coded: false,
+                ..
+            }) => doubt = true,
+            Err(e) if e.is(&Code::GenerationConflict) => sent.store(doubt, Ordering::SeqCst),
+            Err(e) => {
+                if !doubt && refused(&e) {
+                    sent.store(false, Ordering::SeqCst);
+                }
+                return Err(e);
+            }
         }
         in_budget(deadline)?;
         remote = ctl.opheads(None)?;
@@ -1266,6 +1319,28 @@ mod intent_tests {
 
     fn id(byte: u8) -> OperationId {
         OperationId::new(vec![byte; 64])
+    }
+
+    /// Catches a load that drops the record of a dead writer because the local heads hold its new head,
+    /// when a reader only added that head and the replaced head is still there.
+    #[test]
+    fn a_load_finishes_the_update_of_a_dead_writer_whose_new_head_a_reader_added() {
+        let repo = tempfile::tempdir().unwrap();
+        let heads_dir = repo.path().join("op_heads");
+        std::fs::create_dir(&heads_dir).unwrap();
+        let store = MotteOpHeadsStore::init(&heads_dir, &id(0)).unwrap();
+        pollster::block_on(store.local.update_op_heads(&[], &id(1))).unwrap();
+        let intent = write_intent(repo.path(), &[id(0)], &id(1))
+            .unwrap()
+            .unwrap();
+        let path = intent.path.clone();
+        drop(intent);
+        pollster::block_on(store.finish_intents(repo.path(), &[id(1).hex()])).unwrap();
+        assert_eq!(
+            pollster::block_on(store.local.get_op_heads()).unwrap(),
+            [id(1)]
+        );
+        assert!(!path.exists());
     }
 
     /// Catches a load that finishes the update of a writer that is still running, which the writer

@@ -72,6 +72,8 @@ pub struct State {
     pub failing: BTreeMap<String, String>,
     /// The heads that a swap named while the store lacked their operations.
     pub swapped_unstored: Vec<String>,
+    /// The code that every swap of the op heads fails with, a read of them still working.
+    pub fail_swap: Option<String>,
     /// The swaps of the op heads that the daemon took.
     pub swaps: u64,
     /// A directory that the next swap of the op heads makes read-only, so the checkout after the
@@ -396,6 +398,10 @@ fn opheads(st: &mut State, rq: &Value) -> Answer {
         })
         .unwrap_or_default();
     match rq["expect"].as_i64() {
+        Some(_) if !swapped.is_empty() && st.fail_swap.is_some() => {
+            let code: &'static str = Box::leak(st.fail_swap.clone().unwrap().into_boxed_str());
+            Err((code, "the swap is set to fail".to_owned()))
+        }
         Some(e) if !swapped.is_empty() => {
             if e != generation {
                 return Err(("vcs_generation_conflict", "the generation moved".to_owned()));

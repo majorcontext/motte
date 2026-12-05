@@ -54,6 +54,7 @@ impl BlobReader {
                     Some(code) => StoreError::Daemon {
                         code: code.clone(),
                         message: e.to_string(),
+                        coded: true,
                     },
                     None => StoreError::Local(e.to_string()),
                 });

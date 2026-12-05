@@ -306,6 +306,10 @@ fn a_command_whose_operation_cannot_be_stored_or_swapped_fails_and_moves_no_head
         let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "y"], &[]);
         f.daemon.state.lock().unwrap().failing.clear();
         assert!(!ok, "{op}: a store failure must fail the command: {text}");
+        assert!(
+            intents(&ws).is_empty(),
+            "{op}: a failure before the swap left its record"
+        );
         assert_eq!(
             local_heads(&ws),
             std::slice::from_ref(&first),
@@ -1229,6 +1233,48 @@ fn an_update_that_cannot_record_its_intent_fails_before_the_swap() {
     let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "b"], &[]);
     assert!(!ok, "{text}");
     assert_eq!(f.daemon.state.lock().unwrap().swaps, swaps);
+}
+
+fn intents(ws: &Workspace) -> Vec<String> {
+    let dir = std::fs::canonicalize(ws.mount.join(".jj/repo"))
+        .unwrap()
+        .join("motte_intents");
+    std::fs::read_dir(dir)
+        .map(|d| {
+            d.map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_refused_swap_drops_its_record_and_an_uncertain_one_keeps_it() {
+    for (code, codeless, kept) in [
+        ("vcs_claim_lost", false, false),
+        ("vcs_repo_forbidden", false, false),
+        ("store_unavailable", false, true),
+        ("vcs_repo_forbidden", true, true),
+        ("vcs_claim_lost", true, true),
+    ] {
+        let f = Fixture::with(FakeDaemon::full());
+        let ws = f.workspace(&files(), &[]);
+        flush(&f, &ws);
+        f.jj(&ws.mount, &["describe", "-m", "a"]);
+        assert!(intents(&ws).is_empty());
+        {
+            let mut st = f.daemon.state.lock().unwrap();
+            st.fail_swap = Some(code.into());
+            st.codeless = codeless;
+        }
+        let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "b"], &[]);
+        assert!(!ok, "{code}: {text}");
+        assert_eq!(
+            !intents(&ws).is_empty(),
+            kept,
+            "{code} codeless={codeless}: {:?}",
+            intents(&ws)
+        );
+    }
 }
 
 fn flush_with(f: &Fixture, ws: &Workspace, flag: &str) -> Value {

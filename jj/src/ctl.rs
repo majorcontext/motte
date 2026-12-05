@@ -59,7 +59,12 @@ pub enum StoreError {
         source: std::io::Error,
     },
     #[error("daemon error {}: {message}", .code.as_str())]
-    Daemon { code: Code, message: String },
+    Daemon {
+        code: Code,
+        message: String,
+        /// The answer carried a wire code, and the code was not read from its text.
+        coded: bool,
+    },
     /// A failure on the side of the shim, such as an unreadable local file.
     #[error("{0}")]
     Local(String),
@@ -122,6 +127,7 @@ pub trait ObjectStore: Send + Sync + Debug {
         Err(StoreError::Daemon {
             code: Code::UnknownOp,
             message: "the store has no readblob".into(),
+            coded: true,
         })
     }
     /// Stores the whole file `src` of `size` bytes as a blob, in chunks, so that no step holds the
@@ -421,6 +427,7 @@ impl CtlClient {
         Some(StoreError::Daemon {
             code: Code::of_answer(code, message),
             message: message.to_owned(),
+            coded: code.is_some(),
         })
     }
 
@@ -462,20 +469,36 @@ impl CtlClient {
             heads: swap.map(|(_, h)| h.to_vec()),
         };
         let reply: OpHeadsReply = match self.call_as(&req) {
-            Err(StoreError::AnswerLost { .. }) => {
+            Err(lost @ StoreError::AnswerLost { .. }) => {
                 let (expect, heads) = swap.expect("only a swap loses its answer");
-                let now: OpHeadsReply = self.call_as(&Request::OpHeads {
+                let Ok(now) = self.call_as::<OpHeadsReply>(&Request::OpHeads {
                     expect: None,
                     heads: None,
-                })?;
+                }) else {
+                    return Err(lost);
+                };
                 if now.generation == expect {
-                    self.call_as(&req)?
+                    match self.call_as(&req) {
+                        Ok(reply) => reply,
+                        Err(e) if e.is(&Code::GenerationConflict) => {
+                            return Err(StoreError::Daemon {
+                                code: Code::GenerationConflict,
+                                message: format!(
+                                    "the op heads moved to generation {}",
+                                    now.generation
+                                ),
+                                coded: false,
+                            });
+                        }
+                        Err(_) => return Err(lost),
+                    }
                 } else if now.heads == heads {
                     now
                 } else {
                     return Err(StoreError::Daemon {
                         code: Code::GenerationConflict,
                         message: format!("the op heads moved to generation {}", now.generation),
+                        coded: false,
                     });
                 }
             }

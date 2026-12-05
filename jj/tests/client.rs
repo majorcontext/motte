@@ -6,6 +6,7 @@ mod common;
 use common::FakeDaemon;
 use gix::objs::Kind;
 use motte_jj::ctl::{Code, CtlClient, MAX_OBJECT_BYTES, ObjectStore, RefSwap, StoreError};
+use motte_jj::stores::mirror_noting;
 
 fn head(c: char) -> String {
     c.to_string().repeat(40)
@@ -178,4 +179,98 @@ fn a_speculative_prefetch_ends_soon_after_its_deadline_when_the_daemon_does_not_
         start.elapsed()
     );
     drop(listener);
+}
+
+#[test]
+fn a_lost_swap_answer_whose_read_back_fails_stays_an_uncertain_swap() {
+    let d = FakeDaemon::full();
+    {
+        let mut st = d.state.lock().unwrap();
+        st.lose_answer_of = Some("opheads".into());
+        st.failing.insert("opheads".into(), "vcs_claim_lost".into());
+    }
+    let err = CtlClient::new(d.path())
+        .opheads(Some((0, &["a1".to_owned()])))
+        .unwrap_err();
+    assert!(matches!(err, StoreError::AnswerLost { .. }), "{err}");
+}
+
+fn scripted(
+    answer: fn(Option<i64>, u32) -> Option<&'static str>,
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ctl.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let (conn, calls) = (conn.unwrap(), calls.clone());
+            std::thread::spawn(move || {
+                let mut out = conn.try_clone().unwrap();
+                for line in BufReader::new(conn).lines() {
+                    let rq: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    match answer(rq["expect"].as_i64(), n) {
+                        Some(text) => writeln!(out, "{text}").unwrap(),
+                        None => return,
+                    }
+                }
+            });
+        }
+    });
+    (dir, path)
+}
+
+fn swap_flag(path: std::path::PathBuf) -> (StoreError, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let sent = AtomicBool::new(false);
+    let err = mirror_noting(
+        &CtlClient::new(path),
+        (0, vec![]),
+        &[],
+        &["a".to_owned()],
+        Instant::now() + Duration::from_secs(10),
+        &sent,
+    )
+    .unwrap_err();
+    (err, sent.load(Ordering::SeqCst))
+}
+
+const CLAIM_LOST: &str = r#"{"err":"refused","code":"vcs_claim_lost"}"#;
+
+#[test]
+fn a_refusal_after_a_lost_swap_answer_leaves_the_swap_uncertain_however_the_loss_resolves() {
+    let (_d, path) = scripted(|expect, _| match expect {
+        Some(0) => None,
+        None => Some(r#"{"gen":1,"heads":["b","c"]}"#),
+        Some(_) => Some(CLAIM_LOST),
+    });
+    let (err, sent) = swap_flag(path);
+    assert!(
+        err.is(&Code::ClaimLost) && sent,
+        "covered by another writer: {err}, sent={sent}"
+    );
+    let (_d, path) = scripted(|expect, n| match (expect, n) {
+        (Some(0), 0) => None,
+        (None, _) => Some(r#"{"gen":0,"heads":[]}"#),
+        _ => Some(CLAIM_LOST),
+    });
+    let (err, sent) = swap_flag(path);
+    assert!(
+        matches!(err, StoreError::AnswerLost { .. }) && sent,
+        "the first swap may still land: {err}, sent={sent}"
+    );
+}
+
+#[test]
+fn a_conflict_the_daemon_answered_proves_no_swap_when_nothing_else_is_in_doubt() {
+    let (_d, path) = scripted(|expect, _| match expect {
+        Some(0) => Some(r#"{"err":"moved","code":"vcs_generation_conflict"}"#),
+        _ => Some(r#"{"err":"down","code":"vcs_claim_lost"}"#),
+    });
+    let (err, sent) = swap_flag(path);
+    assert!(err.is(&Code::ClaimLost) && !sent, "{err}, sent={sent}");
 }
