@@ -13,12 +13,16 @@ import (
 	"testing"
 	"testing/fstest"
 
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/client"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/layerpack"
 	"github.com/majorcontext/motte/internal/layerrow"
 	"github.com/majorcontext/motte/internal/vfs/store"
+	"github.com/majorcontext/motte/internal/vfs/tel"
 	"github.com/majorcontext/motte/testserver"
 )
 
@@ -524,7 +528,7 @@ func TestStateAndTheLogLineCarryTheProgressOfAPack(t *testing.T) {
 	t.Parallel()
 	var logs bytes.Buffer
 	s := newService(t, tree("lock v1"))
-	s.Log = slog.New(slog.NewJSONHandler(&logs, nil))
+	s.Tel = tel.Telemetry{Logger: slog.New(slog.NewJSONHandler(&logs, nil))}
 	key, err := s.Pack(t.Context(), decl())
 	if err != nil {
 		t.Fatal(err)
@@ -538,4 +542,72 @@ func TestStateAndTheLogLineCarryTheProgressOfAPack(t *testing.T) {
 			t.Errorf("log %s lacks %s", logs.String(), want)
 		}
 	}
+}
+
+func spanAttrs(sp tracetest.SpanStub) map[string]string {
+	out := map[string]string{}
+	for _, a := range sp.Attributes {
+		out[string(a.Key)] = a.Value.Emit()
+	}
+	return out
+}
+
+func TestAPackIsOneRootSpanWithPhasesAndNoErrorText(t *testing.T) {
+	t.Parallel()
+	exp := tracetest.NewInMemoryExporter()
+	base := newService(t, tree("lock v1"))
+	s := newOn(t, tree("lock v1"), base.store)
+	s.Tel = tel.Telemetry{Tracer: sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp)).Tracer("t")}
+	key, err := s.Pack(t.Context(), decl())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := s.Wait(t.Context(), key); st.State != Done {
+		t.Fatalf("state %+v", st)
+	}
+	byName := map[string]tracetest.SpanStub{}
+	for _, sp := range exp.GetSpans() {
+		byName[sp.Name] = sp
+	}
+	root := byName["vfs.layer.pack"]
+	a := spanAttrs(root)
+	if root.Parent.IsValid() || a["key_prefix"] != key[:8] || a["outcome"] != "done" || a["hashed_files"] != "2" || a["objects_put"] == "" || a["batches"] == "" || a["uploaded_bytes"] == "" || a["skipped_bytes"] != "0" {
+		t.Errorf("root span %+v attrs %v", root, a)
+	}
+	for _, name := range []string{"vfs.layer.walk", "vfs.layer.upload", "vfs.layer.trees"} {
+		if sp, ok := byName[name]; !ok || sp.Parent.SpanID() != root.SpanContext.SpanID() {
+			t.Errorf("span %s missing or not a child of the pack span: %+v", name, sp)
+		}
+	}
+	if w := spanAttrs(byName["vfs.layer.walk"]); w["files"] != "2" || w["bytes"] != "10" {
+		t.Errorf("walk span attrs %v", w)
+	}
+}
+
+func TestAFailedPackSpanHoldsTheErrorTypeAndNoText(t *testing.T) {
+	t.Parallel()
+	exp := tracetest.NewInMemoryExporter()
+	base := newService(t, tree("lock v1"))
+	f := &faulty{Store: base.store, failPuts: 1}
+	s := newOn(t, tree("lock v1"), f)
+	s.Tel = tel.Telemetry{Tracer: sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp)).Tracer("t")}
+	key, _ := s.Pack(t.Context(), decl())
+	if st := s.Wait(t.Context(), key); st.State != Failed {
+		t.Fatalf("state %+v", st)
+	}
+	for _, sp := range exp.GetSpans() {
+		if sp.Name != "vfs.layer.pack" {
+			continue
+		}
+		if spanAttrs(sp)["outcome"] != "failed" || len(sp.Events) != 1 || sp.Events[0].Name != "exception" {
+			t.Fatalf("span %+v", sp)
+		}
+		for _, a := range sp.Events[0].Attributes {
+			if string(a.Key) != "exception.type" || strings.Contains(a.Value.Emit(), "put failed") {
+				t.Errorf("event attribute %v holds the error text or another key", a)
+			}
+		}
+		return
+	}
+	t.Fatal("no pack span")
 }

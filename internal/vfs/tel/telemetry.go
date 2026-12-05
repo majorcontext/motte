@@ -3,6 +3,7 @@ package tel
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -81,6 +82,26 @@ func (t Telemetry) Start(ctx context.Context, name string, attrs ...attribute.Ke
 		tr = tracer
 	}
 	return tr.Start(ctx, name, trace.WithAttributes(append(t.Corr.SpanAttrs(), attrs...)...))
+}
+
+// StartRoot starts a span that has no parent, so that the sampling of a request that happens to run it does not drop
+// it. It is for work that has no request and is rare and long.
+func (t Telemetry) StartRoot(ctx context.Context, name string, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
+	tr := t.Tracer
+	if tr == nil {
+		tr = tracer
+	}
+	return tr.Start(ctx, name, trace.WithNewRoot(), trace.WithAttributes(append(t.Corr.SpanAttrs(), attrs...)...))
+}
+
+// FinishTyped ends a span with attrs. A failed span records the Go type of the error and never its text.
+func FinishTyped(span trace.Span, err error, attrs ...attribute.KeyValue) {
+	span.SetAttributes(attrs...)
+	if err != nil {
+		span.AddEvent("exception", trace.WithAttributes(attribute.String("exception.type", fmt.Sprintf("%T", err))))
+		span.SetStatus(codes.Error, "error")
+	}
+	span.End()
 }
 
 // finish ends a span and marks it failed when err is not nil.

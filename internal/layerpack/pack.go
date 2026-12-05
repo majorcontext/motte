@@ -15,6 +15,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/majorcontext/motte/internal/gitpack"
@@ -62,6 +65,8 @@ type Options struct {
 type Progress struct {
 	Files, Bytes      atomic.Int64
 	Uploaded, Skipped atomic.Int64
+	// Objects and Batches count the objects that the pack put and the puts that held them, a blob put alone included.
+	Objects, Batches atomic.Int64
 }
 
 type Result struct {
@@ -106,32 +111,68 @@ func Pack(ctx context.Context, fsys fs.FS, st Store, o Options) (Result, error) 
 	}
 	p := &packer{fsys: fsys, st: st, o: o, prog: cmp.Or(o.Progress, &Progress{})}
 	root := &node{mode: dirMode}
+	endWalk := phase(ctx, "vfs.layer.walk")
 	for _, r := range o.Roots {
 		if _, err := fs.Lstat(fsys, r); errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		d, err := p.dir(r)
 		if err != nil {
+			endWalk(err, attribute.Int64("files", p.nfiles), attribute.Int64("bytes", p.nbytes))
 			return Result{}, changed(err)
 		}
 		if d != nil {
 			graft(root, strings.Split(r, "/"), d)
 		}
 	}
+	endWalk(nil, attribute.Int64("files", p.nfiles), attribute.Int64("bytes", p.nbytes))
 	if p.nfiles == 0 {
 		return Result{}, ErrEmpty
 	}
-	if err := p.blobs(ctx); err != nil {
+	endUpload := phase(ctx, "vfs.layer.upload")
+	err := p.blobs(ctx)
+	endUpload(err, p.prog.Attrs()...)
+	if err != nil {
 		return Result{}, changed(err)
 	}
+	endTrees := phase(ctx, "vfs.layer.trees")
 	k := &sink{p: p, ctx: ctx}
-	if err := encode(root, k); err != nil {
-		return Result{}, err
+	err = encode(root, k)
+	if err == nil {
+		err = k.flush()
 	}
-	if err := k.flush(); err != nil {
+	endTrees(err, p.prog.Attrs()...)
+	if err != nil {
 		return Result{}, err
 	}
 	return Result{Tree: root.sha, Files: p.nfiles, Bytes: p.nbytes}, nil
+}
+
+// Attrs returns the counts as span attributes.
+func (g *Progress) Attrs() []attribute.KeyValue {
+	return []attribute.KeyValue{
+		attribute.Int64("hashed_files", g.Files.Load()), attribute.Int64("hashed_bytes", g.Bytes.Load()),
+		attribute.Int64("uploaded_bytes", g.Uploaded.Load()), attribute.Int64("skipped_bytes", g.Skipped.Load()),
+		attribute.Int64("objects_put", g.Objects.Load()), attribute.Int64("batches", g.Batches.Load()),
+	}
+}
+
+// phase starts a child span of ctx while the parent records, and does nothing else. A failed phase records the Go type
+// of the error and never its text.
+func phase(ctx context.Context, name string) func(err error, attrs ...attribute.KeyValue) {
+	parent := trace.SpanFromContext(ctx)
+	if !parent.IsRecording() {
+		return func(error, ...attribute.KeyValue) {}
+	}
+	_, sp := parent.TracerProvider().Tracer("github.com/majorcontext/motte/internal/layerpack").Start(ctx, name)
+	return func(err error, attrs ...attribute.KeyValue) {
+		sp.SetAttributes(attrs...)
+		if err != nil {
+			sp.AddEvent("exception", trace.WithAttributes(attribute.String("exception.type", fmt.Sprintf("%T", err))))
+			sp.SetStatus(codes.Error, "error")
+		}
+		sp.End()
+	}
 }
 
 // changed reports a path that vanished after Pack saw it as a change of the file system.
@@ -405,6 +446,8 @@ func (p *packer) large(ctx context.Context, n *node) error {
 	p.release()
 	if err == nil {
 		p.prog.Uploaded.Add(n.size)
+		p.prog.Objects.Add(1)
+		p.prog.Batches.Add(1)
 	}
 	if err != nil {
 		if ctx.Err() == nil && p.differs(ctx, n) {
@@ -498,6 +541,8 @@ func (k *sink) send(objs []gitpack.Object) error {
 		return err
 	}
 	k.p.prog.Uploaded.Add(up)
+	k.p.prog.Objects.Add(int64(len(missing)))
+	k.p.prog.Batches.Add(1)
 	return nil
 }
 

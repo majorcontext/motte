@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/store"
@@ -151,10 +153,18 @@ func (s *Server) storeLayer(ctx context.Context, r *http.Request, c call, key st
 // object exists, not that its type fits its mode. A gitlink has no place in a layer. The reservation counts the
 // sets that the walk keeps between reads.
 func (s *Server) layerClosure(ctx context.Context, repo store.Repo, root gitpack.SHA, grow func(int64) error) (files, bytes int64, err error) {
+	ctx, end := store.StartSpan(ctx, "vcs.layer.verify")
+	var bulks int
+	start := time.Now()
+	var visited map[gitpack.SHA]struct{}
+	var entries int
+	defer func() {
+		end(err, attribute.Int("trees", len(visited)), attribute.Int("entries", entries), attribute.Int64("blobs", files), attribute.Int("bulk_reads", bulks), attribute.Float64("walk_ms", float64(time.Since(start))/1e6))
+	}()
 	const perSHA = 96
 	seen := map[gitpack.SHA]struct{}{}
+	visited = seen
 	frontier := []gitpack.SHA{root}
-	entries := 0
 	first := true
 	kept := func(b int64) error {
 		if b > s.limits.LayerBulkBytes && !first {
@@ -170,12 +180,13 @@ func (s *Server) layerClosure(ctx context.Context, repo store.Repo, root gitpack
 			continue
 		}
 		first = true
-		trees, err := s.objects.TreeBulk(ctx, repo, next, s.limits.LayerBulk, kept)
+		bulks++
+		got, err := s.objects.TreeBulk(ctx, repo, next, s.limits.LayerBulk, kept)
 		if err != nil {
 			return 0, 0, incomplete(err)
 		}
-		fresh := trees[:0]
-		for _, t := range trees {
+		fresh := got[:0]
+		for _, t := range got {
 			if _, dup := seen[t.SHA]; dup {
 				continue
 			}

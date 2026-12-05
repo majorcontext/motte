@@ -29,8 +29,8 @@ calibrate 0.037
 
 # Each limit is the measured count plus a small margin. Servers and schemas are the contract tests, which start a
 # server on a PostgreSQL schema or a SQLite file each. Processes are the git commands of the test helpers.
-count internal/server servers 122
-count internal/server schemas 73
+count internal/server servers 123
+count internal/server schemas 74
 count internal/server processes 169
 count cmd/motte servers 1
 count testserver servers 9
@@ -48,8 +48,8 @@ count internal/vfs/merged servers 20
 count internal/vfs/merged schemas 20
 # TestMergedViewEqualsAPlainDirectory runs git for each of its 25 seeds: init, config, and add and write-tree for every comparison.
 count internal/vfs/merged processes 300
-count internal/vfs/layers servers 11
-count internal/vfs/layers schemas 11
+count internal/vfs/layers servers 13
+count internal/vfs/layers schemas 13
 count internal/vfs/layers processes 1
 count internal/vfs/store servers 2
 count internal/vfs/store schemas 2

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"slices"
 	"sync"
 	"time"
@@ -13,7 +12,10 @@ import (
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/layerkey"
 	"github.com/majorcontext/motte/internal/layerpack"
+	"go.opentelemetry.io/otel/attribute"
+
 	"github.com/majorcontext/motte/internal/layerrow"
+	"github.com/majorcontext/motte/internal/vfs/tel"
 )
 
 var (
@@ -74,8 +76,8 @@ type Service struct {
 	store  Store
 	limits layerpack.Limits
 	ctx    context.Context
-	// Log, when set, receives one line at the end of each pack.
-	Log   *slog.Logger
+	// Tel carries the logger and the tracer of the node daemon. The zero value logs and traces nothing.
+	Tel   tel.Telemetry
 	decls []Declaration
 
 	mu      sync.Mutex
@@ -270,7 +272,8 @@ func (s *Service) finish(j *job, st State) {
 func (s *Service) run(key string, j *job, d Declaration) {
 	defer s.wg.Done()
 	start := time.Now()
-	res, err := layerpack.Pack(s.ctx, s.fsys, s.store, layerpack.Options{Mount: d.Mount, Roots: d.Roots, Limits: s.limits, Progress: j.prog})
+	ctx, span := s.Tel.StartRoot(s.ctx, "vfs.layer.pack", attribute.String("key_prefix", key[:8]))
+	res, err := layerpack.Pack(ctx, s.fsys, s.store, layerpack.Options{Mount: d.Mount, Roots: d.Roots, Limits: s.limits, Progress: j.prog})
 	if err == nil {
 		var again string
 		if again, err = s.Key(d); err == nil && again != key {
@@ -279,7 +282,7 @@ func (s *Service) run(key string, j *job, d Declaration) {
 	}
 	var row layerrow.Row
 	if err == nil {
-		row, err = s.store.PutLayer(s.ctx, key, res.Tree.String(), res.Files, res.Bytes)
+		row, err = s.store.PutLayer(ctx, key, res.Tree.String(), res.Files, res.Bytes)
 	}
 	st := State{State: Done, Tree: row.Tree, Files: row.Files, Bytes: row.Bytes}
 	if err != nil {
@@ -287,10 +290,13 @@ func (s *Service) run(key string, j *job, d Declaration) {
 	}
 	st.HashedFiles, st.HashedBytes = j.prog.Files.Load(), j.prog.Bytes.Load()
 	st.UploadedBytes, st.SkippedBytes = j.prog.Uploaded.Load(), j.prog.Skipped.Load()
-	if s.Log != nil {
-		s.Log.InfoContext(s.ctx, "layer pack", "key", key, "state", st.State, "files", j.prog.Files.Load(), "bytes", j.prog.Bytes.Load(),
-			"uploaded", j.prog.Uploaded.Load(), "skipped", j.prog.Skipped.Load(), "duration_ms", time.Since(start).Milliseconds())
+	outcome := "done"
+	if err != nil {
+		outcome = "failed"
 	}
+	tel.FinishTyped(span, err, append(j.prog.Attrs(), attribute.String("outcome", outcome))...)
+	s.Tel.Log().InfoContext(ctx, "layer pack", "key", key, "state", st.State, "files", j.prog.Files.Load(), "bytes", j.prog.Bytes.Load(),
+		"uploaded", j.prog.Uploaded.Load(), "skipped", j.prog.Skipped.Load(), "duration_ms", time.Since(start).Milliseconds())
 	s.finish(j, st)
 }
 

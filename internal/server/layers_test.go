@@ -3,8 +3,10 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -204,5 +206,47 @@ func TestTheCheckOfALayerStopsAtTheServerTimeLimit(t *testing.T) {
 	}
 	if _, err := l.c.Layer(ctx, key); !errors.Is(err, client.ErrNotFound) {
 		t.Errorf("a check that timed out before the insert left a row: %v", err)
+	}
+}
+
+func TestTheCheckOfALayerIsASpanUnderItsRoute(t *testing.T) {
+	t.Parallel()
+	traceInMemory()
+	l := newLayerEnv(t, testserver.Limits{LayerBulk: 1})
+	root := l.put(t, "tree", []byte(entry("40000", "a", l.treeOf(t, 5, 1))+entry("40000", "b", l.treeOf(t, 6, 2))))
+	trace := "4bf92f3577b34da6a3ce929d0e0e4736"
+	body, _ := json.Marshal(map[string]any{"tree": root, "files": 0, "bytes": 0})
+	req, _ := http.NewRequest(http.MethodPut, l.e.url+"/v1/vcs/layers/"+strings.Repeat("d", 64), bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+l.e.nodeGrant("ws1", 1))
+	req.Header.Set("traceparent", "00-"+trace+"-00f067aa0ba902b7-01")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("put = %v, %v", resp, err)
+	}
+	_ = resp.Body.Close()
+	serves := map[string]bool{}
+	var verify map[string]int64
+	var parent string
+	for _, s := range spans.GetSpans() {
+		if s.SpanContext.TraceID().String() != trace {
+			continue
+		}
+		if strings.HasPrefix(s.Name, "vcs.serve.") {
+			serves[s.SpanContext.SpanID().String()] = true
+		}
+		if s.Name == "vcs.layer.verify" {
+			parent, verify = s.Parent.SpanID().String(), map[string]int64{}
+			for _, kv := range s.Attributes {
+				if kv.Value.Type().String() == "INT64" {
+					verify[string(kv.Key)] = kv.Value.AsInt64()
+				}
+			}
+		}
+	}
+	if verify == nil || !serves[parent] {
+		t.Fatalf("no vcs.layer.verify span under a serve span: %v %v", verify, serves)
+	}
+	if verify["trees"] != 3 || verify["blobs"] != 2 || verify["entries"] != 4 || verify["bulk_reads"] < 2 {
+		t.Errorf("verify counts %v, want 3 trees, 2 blobs, 4 entries and at least 2 bulk reads", verify)
 	}
 }
