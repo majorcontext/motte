@@ -1062,3 +1062,16 @@ fn a_snapshot_asks_the_daemon_to_skip_only_ignored_layer_roots_that_the_tree_lac
     let skips = f.daemon.state.lock().unwrap().skips.clone();
     assert_eq!(skips.last().unwrap(), &["apps/node_modules"], "{skips:?}");
 }
+
+#[test]
+fn a_swap_that_cannot_connect_is_not_sent() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let ctl = CtlClient::new("/nonexistent/ctl.sock");
+    let sent = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let got =
+        motte_jj::stores::mirror_noting(&ctl, (0, vec![]), &[], &["a".into()], deadline, &sent);
+    assert!(got.is_err());
+    assert!(!sent.load(Ordering::SeqCst), "no request left the client");
+}

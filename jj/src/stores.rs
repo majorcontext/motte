@@ -940,6 +940,12 @@ fn refused(e: &StoreError) -> bool {
     }
 }
 
+/// A swap is never pooled-resent, so a bare `Io` error comes from the connect, before any byte left
+/// the client. A failure after the write is `AnswerLost`.
+fn unsent(e: &StoreError) -> bool {
+    matches!(e, StoreError::Io { .. })
+}
+
 /// `sent` is true from before a swap is attempted until the swap is known not to have taken effect.
 /// An abandoned worker checks the budget after it sets the flag and before it sends, so a caller
 /// that reads it false after a failure knows that no swap took effect and none will.
@@ -969,7 +975,7 @@ pub fn mirror_noting(
             }) => doubt = true,
             Err(e) if e.is(&Code::GenerationConflict) => sent.store(doubt, Ordering::SeqCst),
             Err(e) => {
-                if !doubt && refused(&e) {
+                if !doubt && (refused(&e) || unsent(&e)) {
                     sent.store(false, Ordering::SeqCst);
                 }
                 return Err(e);
