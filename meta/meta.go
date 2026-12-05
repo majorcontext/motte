@@ -160,7 +160,9 @@ type Manifest struct {
 // of the inputs that built it. Key and Tree are opaque text here. Files and Bytes count the entries and the bytes of the
 // tree. A stored row never changes except LastUsedAt.
 type Layer struct {
-	Key, Tree             string
+	Key, Tree string
+	// BaseKey groups the layers that differ only in their input files. It is empty for a row that has none.
+	BaseKey               string
 	Files, Bytes          int64
 	CreatedAt, LastUsedAt time.Time
 }
@@ -290,6 +292,8 @@ type Store interface {
 	PutLayer(ctx context.Context, ws string, epoch uint64, repo string, l Layer) (Layer, error)
 	Layer(ctx context.Context, repo, key string) (Layer, error)
 	Layers(ctx context.Context, repo string) ([]Layer, error)
+	// LayersByBase returns at most limit rows of repo with the base key, most recently used first, then by key.
+	LayersByBase(ctx context.Context, repo, baseKey string, limit int) ([]Layer, error)
 	TouchLayer(ctx context.Context, repo, key string, at time.Time) error
 	DeleteLayer(ctx context.Context, repo, key string) error
 

@@ -19,6 +19,9 @@ func TestLayerPackRunsToDoneAndTheStateIsReadable(t *testing.T) {
 		t.Fatalf("state = %+v", st)
 	}
 	got := d.send(fmt.Sprintf(`{"op":"layerstate","key":%q}`, pinned))
+	if hit, ok := got["hit"].(bool); !ok || hit || got["base"] != "" {
+		t.Errorf("layerstate hit/base = %v/%v, want false and the empty text for a key that was not mounted", got["hit"], got["base"])
+	}
 	if got["state"] != "done" || got["files"] != float64(1) || len(fmt.Sprint(got["tree"])) != 40 {
 		t.Errorf("layerstate = %v", got)
 	}

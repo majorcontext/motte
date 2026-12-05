@@ -289,3 +289,31 @@ func TestTreeReadStopsAtTheBulkLimitsAndRefusesMoreEntries(t *testing.T) {
 		t.Error("max_entries above the entry limit of the server was accepted")
 	}
 }
+
+func TestLayersByBaseListNewestFirstAndOnlyOfTheGrantRepo(t *testing.T) {
+	t.Parallel()
+	l := newLayerEnv(t, testserver.Limits{})
+	ctx := context.Background()
+	tree := l.put(t, "tree", []byte(entry("100644", "f", l.put(t, "blob", []byte("x")))))
+	base := strings.Repeat("e", 64)
+	for _, k := range []string{layerKey, strings.Repeat("c", 64)} {
+		if _, err := l.c.PutLayerBase(ctx, k, base, tree, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := l.c.LayersByBase(ctx, base)
+	if err != nil || len(got) != 2 || got[0].Base != base || got[0].LastUsedAt.Before(got[1].LastUsedAt) {
+		t.Fatalf("by base = %+v, %v", got, err)
+	}
+	if none, err := l.c.LayersByBase(ctx, strings.Repeat("f", 64)); err != nil || len(none) != 0 {
+		t.Errorf("unknown base = %+v, %v", none, err)
+	}
+	for _, bad := range []string{"", "xyz", strings.ToUpper(base)} {
+		if _, err := l.c.LayersByBase(ctx, bad); err == nil {
+			t.Errorf("base %q was accepted", bad)
+		}
+	}
+	if _, err := l.c.PutLayerBase(ctx, strings.Repeat("b", 64), "short", tree, 1, 1); err == nil {
+		t.Error("a malformed base was stored")
+	}
+}

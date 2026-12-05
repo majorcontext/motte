@@ -36,7 +36,7 @@ func incomplete(err error) error {
 func layerKey(s string) bool { return len(s) == 64 && lowerHex(s, 64, 64) }
 
 func layerView(key string, l meta.Layer) api.Layer {
-	return api.Layer{Key: key, Tree: l.Tree, Files: l.Files, Bytes: l.Bytes, CreatedAt: l.CreatedAt, LastUsedAt: l.LastUsedAt}
+	return api.Layer{Key: key, Tree: l.Tree, Files: l.Files, Bytes: l.Bytes, Base: l.BaseKey, CreatedAt: l.CreatedAt, LastUsedAt: l.LastUsedAt}
 }
 
 func (s *Server) getLayer(w http.ResponseWriter, r *http.Request, c call) error {
@@ -56,6 +56,34 @@ func (s *Server) getLayer(w http.ResponseWriter, r *http.Request, c call) error 
 		}
 	}
 	s.writeJSON(w, http.StatusOK, layerView(key, l))
+	return nil
+}
+
+const (
+	layersByBaseMax = 8
+)
+
+func (s *Server) listLayers(w http.ResponseWriter, r *http.Request, c call) error {
+	base := r.URL.Query().Get("base")
+	if !layerKey(base) {
+		return store.ErrInvalid
+	}
+	rows, err := s.index.LayersByBase(r.Context(), c.claims.Repo, base, layersByBaseMax)
+	if err != nil {
+		return err
+	}
+	out := api.Layers{Layers: make([]api.Layer, 0, len(rows))}
+	for i, l := range rows {
+		if now := time.Now(); i == 0 && now.Sub(l.LastUsedAt) > layerTouchEvery {
+			if err := s.index.TouchLayer(r.Context(), c.claims.Repo, l.Key, now); err != nil {
+				s.logger.WarnContext(r.Context(), "touch of a layer failed", "error", err)
+			} else {
+				l.LastUsedAt = now
+			}
+		}
+		out.Layers = append(out.Layers, layerView(l.Key, l))
+	}
+	s.writeJSON(w, http.StatusOK, out)
 	return nil
 }
 
@@ -104,7 +132,7 @@ func (s *Server) putLayer(w http.ResponseWriter, r *http.Request, c call) error 
 		return err
 	}
 	tree, err := parseSHA(req.Tree)
-	if err != nil || !lowerHex(req.Tree, 40, 40) || !layerKey(key) || req.Files < 0 || req.Bytes < 0 {
+	if err != nil || !lowerHex(req.Tree, 40, 40) || !layerKey(key) || req.Files < 0 || req.Bytes < 0 || (req.Base != "" && !layerKey(req.Base)) {
 		return store.ErrInvalid
 	}
 	if l, err := s.index.Layer(r.Context(), c.claims.Repo, key); err == nil {
@@ -143,7 +171,7 @@ func (s *Server) storeLayer(ctx context.Context, r *http.Request, c call, key st
 	if err := s.makeRoom(ctx, c.claims.Repo, key, bytes); err != nil {
 		return meta.Layer{}, err
 	}
-	return s.index.PutLayer(ctx, c.claims.WS, c.claims.Epoch, c.claims.Repo, meta.Layer{Key: key, Tree: req.Tree, Files: files, Bytes: bytes})
+	return s.index.PutLayer(ctx, c.claims.WS, c.claims.Epoch, c.claims.Repo, meta.Layer{Key: key, Tree: req.Tree, Files: files, Bytes: bytes, BaseKey: req.Base})
 }
 
 // layerClosure checks that the tree, its subtrees and the blobs of all of them exist. A bulk tree read looks up the

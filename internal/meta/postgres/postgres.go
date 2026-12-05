@@ -572,11 +572,11 @@ func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo stri
 	stored := false
 	err := s.fenced(ctx, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `
-			INSERT INTO layers (repo, key, tree, files, bytes)
-			SELECT $3, $4, $5, $6, $7 FROM workspaces WHERE id = $1 AND epoch = $2 AND repo = $3 AND deleted_at IS NULL FOR SHARE
+			INSERT INTO layers (repo, key, tree, files, bytes, base_key)
+			SELECT $3, $4, $5, $6, $7, $8 FROM workspaces WHERE id = $1 AND epoch = $2 AND repo = $3 AND deleted_at IS NULL FOR SHARE
 			ON CONFLICT (repo, key) DO UPDATE SET key = layers.key
-			RETURNING tree, files, bytes, created_at, last_used_at`, ws, int64(epoch), repo, l.Key, l.Tree, l.Files, l.Bytes).
-			Scan(&out.Tree, &out.Files, &out.Bytes, &out.CreatedAt, &out.LastUsedAt)
+			RETURNING tree, files, bytes, created_at, last_used_at, base_key`, ws, int64(epoch), repo, l.Key, l.Tree, l.Files, l.Bytes, l.BaseKey).
+			Scan(&out.Tree, &out.Files, &out.Bytes, &out.CreatedAt, &out.LastUsedAt, &out.BaseKey)
 		stored = err == nil
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -598,8 +598,8 @@ func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo stri
 
 func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error) {
 	l := meta.Layer{Key: key}
-	err := s.Pool.QueryRow(ctx, `SELECT tree, files, bytes, created_at, last_used_at FROM layers WHERE repo = $1 AND key = $2`, repo, key).
-		Scan(&l.Tree, &l.Files, &l.Bytes, &l.CreatedAt, &l.LastUsedAt)
+	err := s.Pool.QueryRow(ctx, `SELECT tree, files, bytes, created_at, last_used_at, base_key FROM layers WHERE repo = $1 AND key = $2`, repo, key).
+		Scan(&l.Tree, &l.Files, &l.Bytes, &l.CreatedAt, &l.LastUsedAt, &l.BaseKey)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return meta.Layer{}, meta.ErrNotFound
 	}
@@ -611,17 +611,36 @@ func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error)
 }
 
 func (s *Store) Layers(ctx context.Context, repo string) ([]meta.Layer, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT key, tree, files, bytes, created_at, last_used_at FROM layers WHERE repo = $1 ORDER BY last_used_at DESC, key COLLATE "C"`, repo)
+	rows, err := s.Pool.Query(ctx, `SELECT key, tree, files, bytes, created_at, last_used_at, base_key FROM layers WHERE repo = $1 ORDER BY last_used_at DESC, key COLLATE "C"`, repo)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list layers: %w", err)
 	}
 	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (l meta.Layer, err error) {
-		err = r.Scan(&l.Key, &l.Tree, &l.Files, &l.Bytes, &l.CreatedAt, &l.LastUsedAt)
+		err = r.Scan(&l.Key, &l.Tree, &l.Files, &l.Bytes, &l.CreatedAt, &l.LastUsedAt, &l.BaseKey)
 		l.CreatedAt, l.LastUsedAt = l.CreatedAt.UTC(), l.LastUsedAt.UTC()
 		return l, err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list layers: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) LayersByBase(ctx context.Context, repo, baseKey string, limit int) ([]meta.Layer, error) {
+	if baseKey == "" {
+		return nil, nil
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT key, tree, files, bytes, created_at, last_used_at, base_key FROM layers WHERE repo = $1 AND base_key = $2 ORDER BY last_used_at DESC, key COLLATE "C" LIMIT $3`, repo, baseKey, limit)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list layers by base: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (l meta.Layer, err error) {
+		err = r.Scan(&l.Key, &l.Tree, &l.Files, &l.Bytes, &l.CreatedAt, &l.LastUsedAt, &l.BaseKey)
+		l.CreatedAt, l.LastUsedAt = l.CreatedAt.UTC(), l.LastUsedAt.UTC()
+		return l, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list layers by base: %w", err)
 	}
 	return out, nil
 }

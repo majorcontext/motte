@@ -12,7 +12,10 @@ import (
 	"unicode/utf8"
 )
 
-const domain = "motte-layer-v1"
+const (
+	domain     = "motte-layer-v1"
+	baseDomain = "motte-layer-base-v1"
+)
 
 var ErrInvalid = errors.New("layerkey: invalid inputs")
 
@@ -63,7 +66,42 @@ func (in Inputs) Key() (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// BaseKey returns the 64 hex digits of the base key: the key without the input files. Two layers share a base key when
+// they differ only in their input files. It names a family of layers, never a layer: a layer of the family is a starting
+// point and no guarantee about the inputs. Files is ignored.
+func (in Inputs) BaseKey() (string, error) {
+	roots := slices.Sorted(slices.Values(in.Roots))
+	tools := slices.SortedFunc(slices.Values(in.Tools), func(a, b Tool) int { return strings.Compare(a.Name, b.Name) })
+	if err := validateBase(in.Platform, in.Mount, roots, tools); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	var b []byte
+	str := func(s string) { b = binary.AppendUvarint(append(b, 's'), uint64(len(s))); b = append(b, s...) }
+	count := func(n int) { b = binary.AppendUvarint(append(b, 'n'), uint64(n)) }
+	str(baseDomain)
+	str(in.Platform)
+	str(in.Mount)
+	count(len(roots))
+	for _, r := range roots {
+		str(r)
+	}
+	count(len(tools))
+	for _, t := range tools {
+		str(t.Name)
+		str(t.Version)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 func validate(platform, mount string, roots []string, tools []Tool, files []File) error {
+	if err := validateBase(platform, mount, roots, tools); err != nil {
+		return err
+	}
+	return validateFiles(files)
+}
+
+func validateBase(platform, mount string, roots []string, tools []Tool) error {
 	if platform == "" || !utf8.ValidString(platform) {
 		return errors.New("platform is empty or not UTF-8")
 	}
@@ -91,6 +129,10 @@ func validate(platform, mount string, roots []string, tools []Tool, files []File
 			return fmt.Errorf("tool %q repeats", t.Name)
 		}
 	}
+	return nil
+}
+
+func validateFiles(files []File) error {
 	if len(files) == 0 {
 		return errors.New("no input file")
 	}

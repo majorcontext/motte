@@ -59,13 +59,18 @@ type State struct {
 	Tree         string
 	Files, Bytes int64
 	Err          string
+	// Hit is true when the daemon mounted the layer of this key at mount time. Base is the key of the layer that it
+	// mounted as a starting point instead: the files of a base mount are no proof of the inputs, and the caller runs its
+	// install. A key with a base is never a hit.
+	Hit  bool
+	Base string
 	// Hashed, Uploaded and Skipped count the work of the pack, which a running pack updates.
 	HashedFiles, HashedBytes, UploadedBytes, SkippedBytes int64
 }
 
 type Store interface {
 	layerpack.Store
-	PutLayer(ctx context.Context, key, tree string, files, bytes int64) (layerrow.Row, error)
+	PutLayer(ctx context.Context, key, base, tree string, files, bytes int64) (layerrow.Row, error)
 	Layer(ctx context.Context, key string) (layerrow.Row, error)
 }
 
@@ -81,6 +86,7 @@ type Service struct {
 	decls []Declaration
 
 	mu      sync.Mutex
+	mounts  map[string]Mount
 	jobs    map[string]*job
 	active  int
 	closing bool
@@ -160,6 +166,19 @@ func (s *Service) Key(d Declaration) (string, error) {
 	return KeyOf(func(name string) ([]byte, error) { return fs.ReadFile(s.fsys, name) }, d)
 }
 
+// BaseKeyOf returns the base key of the layer that d declares: its key without the input files.
+func BaseKeyOf(d Declaration) (string, error) {
+	in := layerkey.Inputs{Platform: d.Platform, Mount: d.Mount, Roots: d.Roots}
+	for _, t := range d.Tools {
+		in.Tools = append(in.Tools, layerkey.Tool{Name: t.Name, Version: t.Version})
+	}
+	base, err := in.BaseKey()
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	return base, nil
+}
+
 // KeyOf is Key over any reader of the input files, such as the tree of a commit.
 func KeyOf(read func(name string) ([]byte, error), d Declaration) (string, error) {
 	in := layerkey.Inputs{Platform: d.Platform, Mount: d.Mount, Roots: d.Roots}
@@ -178,6 +197,32 @@ func KeyOf(read func(name string) ([]byte, error), d Declaration) (string, error
 		return "", fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	return key, nil
+}
+
+// Mount says how the daemon mounted the layer of a declared key.
+type Mount struct {
+	Hit  bool
+	Base string
+}
+
+// SetMounts records how each declared key was mounted. State reports it. Call it before the first request.
+func (s *Service) SetMounts(m map[string]Mount) {
+	s.mu.Lock()
+	s.mounts = m
+	s.mu.Unlock()
+}
+
+// MountOf says how the daemon mounted the layer of a declared key. A key that it did not mount has the zero value.
+func (s *Service) MountOf(key string) Mount {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mounts[key]
+}
+
+func (s *Service) mounted(st State, key string) State {
+	m := s.mounts[key]
+	st.Hit, st.Base = m.Hit, m.Base
+	return st
 }
 
 func (s *Service) live(key string) bool {
@@ -282,7 +327,10 @@ func (s *Service) run(key string, j *job, d Declaration) {
 	}
 	var row layerrow.Row
 	if err == nil {
-		row, err = s.store.PutLayer(ctx, key, res.Tree.String(), res.Files, res.Bytes)
+		var base string
+		if base, err = BaseKeyOf(d); err == nil {
+			row, err = s.store.PutLayer(ctx, key, base, res.Tree.String(), res.Files, res.Bytes)
+		}
 	}
 	st := State{State: Done, Tree: row.Tree, Files: row.Files, Bytes: row.Bytes}
 	if err != nil {
@@ -331,14 +379,20 @@ func (s *Service) State(ctx context.Context, key string) State {
 			st.HashedFiles, st.HashedBytes = j.prog.Files.Load(), j.prog.Bytes.Load()
 			st.UploadedBytes, st.SkippedBytes = j.prog.Uploaded.Load(), j.prog.Skipped.Load()
 		}
-		return st
+		return s.withMount(st, key)
 	}
 	row, err := s.store.Layer(ctx, key)
 	if err != nil {
 		if !errors.Is(err, layerrow.ErrNotFound) {
-			return State{State: Failed, Err: err.Error()}
+			return s.withMount(State{State: Failed, Err: err.Error()}, key)
 		}
-		return State{State: None}
+		return s.withMount(State{State: None}, key)
 	}
-	return State{State: Done, Tree: row.Tree, Files: row.Files, Bytes: row.Bytes}
+	return s.withMount(State{State: Done, Tree: row.Tree, Files: row.Files, Bytes: row.Bytes}, key)
+}
+
+func (s *Service) withMount(st State, key string) State {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mounted(st, key)
 }

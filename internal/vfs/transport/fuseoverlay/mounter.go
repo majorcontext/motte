@@ -23,6 +23,8 @@ type mounter interface {
 	openLower(ctx context.Context, cfg lower.Config) (lowerLayer, error)
 	// layerRow reads the row of a workspace layer from the store of cfg, or answers layerrow.ErrNotFound.
 	layerRow(ctx context.Context, cfg lower.Config, key string) (layerrow.Row, error)
+	// layersByBase reads the rows of the layers with the base key from the store of cfg, most recently used first.
+	layersByBase(ctx context.Context, cfg lower.Config, base string) ([]layerrow.Row, error)
 	mountOverlay(target, options string) error
 	unmount(target string, flags int) error
 	mounts() ([]mountEntry, error)
@@ -59,6 +61,16 @@ func (osMounter) layerRow(ctx context.Context, cfg lower.Config, key string) (la
 		return layerrow.Row{}, errors.New("the store of the mount has no layers")
 	}
 	return st.Layer(ctx, key)
+}
+
+func (osMounter) layersByBase(ctx context.Context, cfg lower.Config, base string) ([]layerrow.Row, error) {
+	st, ok := cfg.Store.(interface {
+		LayersByBase(ctx context.Context, base string) ([]layerrow.Row, error)
+	})
+	if !ok {
+		return nil, errors.New("the store of the mount has no layers")
+	}
+	return st.LayersByBase(ctx, base)
 }
 
 func (osMounter) mountOverlay(target, options string) error {

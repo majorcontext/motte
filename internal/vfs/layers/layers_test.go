@@ -146,7 +146,7 @@ type faulty struct {
 	lookup   error
 }
 
-func (f *faulty) PutLayer(ctx context.Context, key, tree string, files, bytes int64) (layerrow.Row, error) {
+func (f *faulty) PutLayer(ctx context.Context, key, base, tree string, files, bytes int64) (layerrow.Row, error) {
 	f.mu.Lock()
 	fail, lose := f.failPuts > 0, f.lose
 	if fail {
@@ -156,7 +156,7 @@ func (f *faulty) PutLayer(ctx context.Context, key, tree string, files, bytes in
 	if fail && !lose {
 		return layerrow.Row{}, errors.New("put failed")
 	}
-	row, err := f.Store.PutLayer(ctx, key, tree, files, bytes)
+	row, err := f.Store.PutLayer(ctx, key, base, tree, files, bytes)
 	if fail {
 		return layerrow.Row{}, errors.New("the answer was lost")
 	}
@@ -610,4 +610,26 @@ func TestAFailedPackSpanHoldsTheErrorTypeAndNoText(t *testing.T) {
 		return
 	}
 	t.Fatal("no pack span")
+}
+
+func TestAPackStoresTheBaseKeyOfItsDeclaration(t *testing.T) {
+	t.Parallel()
+	s := newService(t, tree("lock v1"))
+	key, err := s.Pack(t.Context(), decl())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := s.Wait(t.Context(), key); st.State != Done {
+		t.Fatalf("state = %+v", st)
+	}
+	base, err := BaseKeyOf(decl())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.store.(interface {
+		LayersByBase(context.Context, string) ([]layerrow.Row, error)
+	}).LayersByBase(t.Context(), base)
+	if err != nil || len(rows) != 1 || rows[0].Key != key || rows[0].Base != base {
+		t.Errorf("rows by base = %+v, %v, want the packed key", rows, err)
+	}
 }

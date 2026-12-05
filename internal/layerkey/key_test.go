@@ -113,3 +113,39 @@ func TestInvalidInputsHaveNoKey(t *testing.T) {
 		}
 	}
 }
+
+func TestBaseKeyIgnoresFilesAndOrderAndFollowsTheRest(t *testing.T) {
+	t.Parallel()
+	baseKey := func(in Inputs) string {
+		k, err := in.BaseKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	want := baseKey(base())
+	other := base()
+	other.Files = []File{{"yarn.lock", shaB}}
+	slices.Reverse(other.Tools)
+	if baseKey(other) != want {
+		t.Error("the input files or the order changed the base key")
+	}
+	if want == key(t, base()) {
+		t.Error("the base key equals the key")
+	}
+	for name, edit := range map[string]func(*Inputs){
+		"platform": func(in *Inputs) { in.Platform = "linux/arm64/glibc" },
+		"mount":    func(in *Inputs) { in.Mount = "/other" },
+		"root":     func(in *Inputs) { in.Roots = in.Roots[:1] },
+		"tool":     func(in *Inputs) { in.Tools[0].Version = "9" },
+	} {
+		in := base()
+		edit(&in)
+		if baseKey(in) == want {
+			t.Errorf("%s did not change the base key", name)
+		}
+	}
+	if _, err := (Inputs{Platform: "p", Mount: "relative", Roots: []string{"a"}}).BaseKey(); !errors.Is(err, ErrInvalid) {
+		t.Errorf("an invalid mount: %v", err)
+	}
+}

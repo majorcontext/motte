@@ -200,16 +200,16 @@ func (s *Store) ManifestRepos(ctx context.Context) ([]string, error) {
 
 func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo string, l meta.Layer) (meta.Layer, error) {
 	res, err := s.write(ctx, "put layer", Q(`
-		INSERT INTO layers (repo, key, tree, files, bytes, created_at, last_used_at)
-		SELECT ?3, ?4, ?5, ?6, ?7, ?8, ?8 WHERE `+sqlcore.FenceHolds+`
+		INSERT INTO layers (repo, key, tree, files, bytes, created_at, last_used_at, base_key)
+		SELECT ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9 WHERE `+sqlcore.FenceHolds+`
 		ON CONFLICT (repo, key) DO UPDATE SET key = layers.key
-		RETURNING tree, files, bytes, created_at, last_used_at`, ws, epoch, repo, l.Key, l.Tree, l.Files, l.Bytes, micros()))
+		RETURNING tree, files, bytes, created_at, last_used_at, base_key`, ws, epoch, repo, l.Key, l.Tree, l.Files, l.Bytes, micros(), l.BaseKey))
 	if err != nil {
 		return meta.Layer{}, err
 	}
 	out := meta.Layer{Key: l.Key}
 	var created, used int64
-	err = scanFirst(res[0].Rows, "put layer", []any{&out.Tree, &out.Files, &out.Bytes, &created, &used})
+	err = scanFirst(res[0].Rows, "put layer", []any{&out.Tree, &out.Files, &out.Bytes, &created, &used, &out.BaseKey})
 	if errors.Is(err, sql.ErrNoRows) {
 		if err := s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo) }); err != nil {
 			return meta.Layer{}, err
@@ -226,7 +226,7 @@ func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo stri
 func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error) {
 	l := meta.Layer{Key: key}
 	var created, used int64
-	err := s.readOne(ctx, "read layer", []any{&l.Tree, &l.Files, &l.Bytes, &created, &used}, `SELECT tree, files, bytes, created_at, last_used_at FROM layers WHERE repo = ? AND key = ?`, repo, key)
+	err := s.readOne(ctx, "read layer", []any{&l.Tree, &l.Files, &l.Bytes, &created, &used, &l.BaseKey}, `SELECT tree, files, bytes, created_at, last_used_at, base_key FROM layers WHERE repo = ? AND key = ?`, repo, key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.Layer{}, meta.ErrNotFound
 	}
@@ -238,7 +238,7 @@ func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error)
 }
 
 func (s *Store) Layers(ctx context.Context, repo string) ([]meta.Layer, error) {
-	rows, err := s.read(ctx, "list layers", `SELECT key, tree, files, bytes, created_at, last_used_at FROM layers WHERE repo = ? ORDER BY last_used_at DESC, key`, repo)
+	rows, err := s.read(ctx, "list layers", `SELECT key, tree, files, bytes, created_at, last_used_at, base_key FROM layers WHERE repo = ? ORDER BY last_used_at DESC, key`, repo)
 	if err != nil {
 		return nil, err
 	}
@@ -246,8 +246,29 @@ func (s *Store) Layers(ctx context.Context, repo string) ([]meta.Layer, error) {
 	for _, row := range rows {
 		var l meta.Layer
 		var created, used int64
-		if err := row.Scan(&l.Key, &l.Tree, &l.Files, &l.Bytes, &created, &used); err != nil {
+		if err := row.Scan(&l.Key, &l.Tree, &l.Files, &l.Bytes, &created, &used, &l.BaseKey); err != nil {
 			return nil, fmt.Errorf("d1: list layers: %w", err)
+		}
+		l.CreatedAt, l.LastUsedAt = time.UnixMicro(created).UTC(), time.UnixMicro(used).UTC()
+		out = append(out, l)
+	}
+	return out, nil
+}
+
+func (s *Store) LayersByBase(ctx context.Context, repo, baseKey string, limit int) ([]meta.Layer, error) {
+	if baseKey == "" {
+		return nil, nil
+	}
+	rows, err := s.read(ctx, "list layers by base", `SELECT key, tree, files, bytes, created_at, last_used_at, base_key FROM layers WHERE repo = ? AND base_key = ? ORDER BY last_used_at DESC, key LIMIT ?`, repo, baseKey, limit)
+	if err != nil {
+		return nil, err
+	}
+	var out []meta.Layer
+	for _, row := range rows {
+		var l meta.Layer
+		var created, used int64
+		if err := row.Scan(&l.Key, &l.Tree, &l.Files, &l.Bytes, &created, &used, &l.BaseKey); err != nil {
+			return nil, fmt.Errorf("d1: list layers by base: %w", err)
 		}
 		l.CreatedAt, l.LastUsedAt = time.UnixMicro(created).UTC(), time.UnixMicro(used).UTC()
 		out = append(out, l)

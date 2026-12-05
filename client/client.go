@@ -363,8 +363,13 @@ func (c *Client) SetWorkspace(ctx context.Context, op, commit string, generation
 // It returns the stored row, which is the first row of the key. A tree that names a missing object is
 // ErrLayerIncomplete.
 func (c *Client) PutLayer(ctx context.Context, key, tree string, files, bytes int64) (api.Layer, error) {
+	return c.PutLayerBase(ctx, key, "", tree, files, bytes)
+}
+
+// PutLayerBase is PutLayer with the base key of the layer, 64 lowercase hex digits, or empty for none.
+func (c *Client) PutLayerBase(ctx context.Context, key, base, tree string, files, bytes int64) (api.Layer, error) {
 	var out api.Layer
-	err := c.doWithin(ctx, c.layerBudget(), http.MethodPut, "/v1/vcs/layers/"+key, api.PutLayerRequest{Tree: tree, Files: files, Bytes: bytes}, &out)
+	err := c.doWithin(ctx, c.layerBudget(), http.MethodPut, "/v1/vcs/layers/"+key, api.PutLayerRequest{Tree: tree, Files: files, Bytes: bytes, Base: base}, &out)
 	return out, err
 }
 
@@ -380,6 +385,13 @@ func (c *Client) Layer(ctx context.Context, key string) (api.Layer, error) {
 	var out api.Layer
 	err := c.do(ctx, http.MethodGet, "/v1/vcs/layers/"+key, nil, &out)
 	return out, err
+}
+
+// LayersByBase returns the layers of the repository with the base key, most recently used first, at most 8.
+func (c *Client) LayersByBase(ctx context.Context, base string) ([]api.Layer, error) {
+	var out api.Layers
+	err := c.do(ctx, http.MethodGet, "/v1/vcs/layers?base="+url.QueryEscape(base), nil, &out)
+	return out.Layers, err
 }
 
 // Refs lists the refs of the repository.

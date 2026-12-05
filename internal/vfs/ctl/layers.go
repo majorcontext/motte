@@ -20,6 +20,8 @@ type layerStateAnswer struct {
 	Files         int64  `json:"files"`
 	Bytes         int64  `json:"bytes"`
 	Error         string `json:"error"`
+	Hit           bool   `json:"hit"`
+	Base          string `json:"base"`
 	HashedFiles   int64  `json:"hashed_files"`
 	HashedBytes   int64  `json:"hashed_bytes"`
 	UploadedBytes int64  `json:"uploaded_bytes"`
@@ -45,5 +47,5 @@ func serveLayers(ctx context.Context, l LayerPacker, rq request) any {
 		return invalid("layerstate: key must be 64 lowercase hex digits")
 	}
 	st := l.State(ctx, rq.Key)
-	return layerStateAnswer{st.State, st.Tree, st.Files, st.Bytes, st.Err, st.HashedFiles, st.HashedBytes, st.UploadedBytes, st.SkippedBytes}
+	return layerStateAnswer{st.State, st.Tree, st.Files, st.Bytes, st.Err, st.Hit, st.Base, st.HashedFiles, st.HashedBytes, st.UploadedBytes, st.SkippedBytes}
 }

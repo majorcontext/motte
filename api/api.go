@@ -113,20 +113,28 @@ type SetWorkspaceRequest struct {
 }
 
 // PutLayerRequest is the body of PUT /v1/vcs/layers/{key}. Tree is 40 lowercase hex digits.
+// Base is the optional base key of the layer: 64 lowercase hex digits. The first writer of a key decides its base.
 type PutLayerRequest struct {
 	Tree  string `json:"tree"`
 	Files int64  `json:"files"`
 	Bytes int64  `json:"bytes"`
+	Base  string `json:"base,omitempty"`
 }
 
 // Layer is a stored workspace layer. A stored layer names a tree whose every object the store holds.
 type Layer struct {
 	Key        string    `json:"key"`
+	Base       string    `json:"base,omitempty"`
 	Tree       string    `json:"tree"`
 	Files      int64     `json:"files"`
 	Bytes      int64     `json:"bytes"`
 	CreatedAt  time.Time `json:"created_at"`
 	LastUsedAt time.Time `json:"last_used_at"`
+}
+
+// Layers is the answer of GET /v1/vcs/layers?base=KEY: the layers of the repository with that base key, most recently used first.
+type Layers struct {
+	Layers []Layer `json:"layers"`
 }
 
 // Ref is one ref of a repository. Commit is 40 lowercase hex digits.

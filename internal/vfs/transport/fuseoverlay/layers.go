@@ -14,6 +14,7 @@ import (
 
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/layerpack"
+	"github.com/majorcontext/motte/internal/layerrow"
 	"github.com/majorcontext/motte/internal/vfs/ctl"
 	"github.com/majorcontext/motte/internal/vfs/layers"
 	"github.com/majorcontext/motte/internal/vfs/lower"
@@ -27,6 +28,10 @@ type layerMount struct {
 	dir     string
 	mounted bool
 	closed  bool
+	// declared is the key that the layer stands for. base is the key of the tree that the mount serves when that tree
+	// is a starting point for declared and no layer of it, and is empty for a layer of declared itself.
+	declared string
+	base     string
 }
 
 func (lm *layerMount) release(m mounter) error {
@@ -56,19 +61,27 @@ type layerEnv struct {
 	packs func(ctl.LayerPacker)
 }
 
-// mountLayers mounts the layers under the overlay. A volume with edits in upper mounts exactly the layers that its
-// record names, because a copied-up file or a directory that upper created can depend on them.
+// want is one layer to mount. A want with base set mounts the tree of base as a starting point for key.
+type want struct{ key, base string }
+
+func (w want) tree() string {
+	if w.base != "" {
+		return w.base
+	}
+	return w.key
+}
+
+// mountLayers mounts the layers under the overlay. A layer whose declared key has no row mounts the nearest layer of
+// the same base key instead, as a starting point: it is no hit, and the caller must run its install over it. A volume
+// with edits in upper mounts exactly the layers that its record names, because a copied-up file or a directory that
+// upper created can depend on them.
 func mountLayers(ctx context.Context, m mounter, e layerEnv) ([]*layerMount, error) {
 	recorded, err := readKeys(e.o.layers)
 	if err != nil {
 		return nil, fmt.Errorf("the layer record of the volume is damaged: %w", err)
 	}
-	keys := recorded
-	if !e.edits {
-		keys = declaredKeys(ctx, e)
-	}
 	var out []*layerMount
-	var mounted []string
+	var mounted []want
 	fail := func(err error) ([]*layerMount, error) {
 		for _, lm := range slices.Backward(out) {
 			if rerr := lm.release(m); rerr != nil {
@@ -77,21 +90,60 @@ func mountLayers(ctx context.Context, m mounter, e layerEnv) ([]*layerMount, err
 		}
 		return nil, err
 	}
-	for _, key := range keys {
-		lm, err := mountLayer(ctx, m, e, len(out), key)
-		if err != nil {
-			if e.edits {
-				return fail(transport.Wrap(transport.ErrUnavailable, "layer %s of the volume does not mount: %v", key, err))
+	add := func(lm *layerMount, w want) {
+		lm.declared, lm.base = w.key, w.base
+		out, mounted = append(out, lm), append(mounted, w)
+	}
+	if e.edits {
+		for _, w := range recorded {
+			lm, err := mountLayer(ctx, m, e, len(out), w.tree())
+			if err != nil {
+				return fail(transport.Wrap(transport.ErrUnavailable, "layer %s of the volume does not mount: %v", w.tree(), err))
+			}
+			add(lm, w)
+		}
+	} else {
+		for _, d := range declaredKeys(ctx, e) {
+			lm, err := mountLayer(ctx, m, e, len(out), d.key)
+			if err == nil {
+				add(lm, want{key: d.key})
+				continue
 			}
 			e.tel.LogError(ctx, "a layer does not mount", err)
-			continue
+			if !errors.Is(err, layerrow.ErrNotFound) {
+				continue
+			}
+			if lm, w := mountBase(ctx, m, e, len(out), d, mounted); lm != nil {
+				add(lm, w)
+			}
 		}
-		out, mounted = append(out, lm), append(mounted, key)
 	}
 	if err := writeKeys(e.o, mounted); err != nil {
 		return fail(err)
 	}
 	return out, nil
+}
+
+// mountBase mounts the most recently used layer with the base key of d, as a starting point. It never mounts a layer
+// twice, and tries the next row when one does not mount. A failed lookup mounts nothing.
+func mountBase(ctx context.Context, m mounter, e layerEnv, i int, d declared, have []want) (*layerMount, want) {
+	rows, err := m.layersByBase(ctx, e.cfg, d.base)
+	if err != nil {
+		e.tel.LogError(ctx, "the lookup of a base layer failed", err)
+		return nil, want{}
+	}
+	for _, row := range rows {
+		if row.Key == d.key || slices.ContainsFunc(have, func(w want) bool { return w.tree() == row.Key }) {
+			continue
+		}
+		lm, err := mountLayer(ctx, m, e, i, row.Key)
+		if err != nil {
+			e.tel.LogError(ctx, "a base layer does not mount", err)
+			continue
+		}
+		return lm, want{key: d.key, base: row.Key}
+	}
+	return nil, want{}
 }
 
 // layerDecls reads the layer file of the commit and joins it with the environment of the volume.
@@ -106,20 +158,27 @@ func layerDecls(ctx context.Context, e layerEnv) []layers.Declaration {
 	return decls
 }
 
-func declaredKeys(ctx context.Context, e layerEnv) []string {
+type declared struct{ key, base string }
+
+func declaredKeys(ctx context.Context, e layerEnv) []declared {
 	read := func(name string) ([]byte, error) { return e.base.readFile(ctx, name) }
-	var keys []string
+	var out []declared
 	for _, d := range layerDecls(ctx, e) {
 		key, err := layers.KeyOf(read, d)
 		if err != nil {
 			e.tel.LogError(ctx, "a layer declaration gives no key", err)
 			continue
 		}
-		if !slices.Contains(keys, key) {
-			keys = append(keys, key)
+		base, err := layers.BaseKeyOf(d)
+		if err != nil {
+			e.tel.LogError(ctx, "a layer declaration gives no base key", err)
+			continue
+		}
+		if !slices.ContainsFunc(out, func(x declared) bool { return x.key == key }) {
+			out = append(out, declared{key, base})
 		}
 	}
-	return keys
+	return out
 }
 
 // startPacks hands the host the service that packs the declared layers of the merged view at
@@ -132,6 +191,11 @@ func startPacks(e layerEnv, target string, y *layer) {
 	ctx, cancel := context.WithCancel(context.Background())
 	svc := layers.New(ctx, os.DirFS(target), st, layerpack.Limits{Files: 1 << 20, Bytes: 8 << 30}, layerDecls(ctx, e))
 	svc.Tel = e.tel
+	mounts := map[string]layers.Mount{}
+	for _, lm := range y.extra {
+		mounts[lm.declared] = layers.Mount{Hit: lm.base == "", Base: lm.base}
+	}
+	svc.SetMounts(mounts)
 	e.packs(svc)
 	y.stopPacks = func() { cancel(); svc.Close() }
 }
@@ -166,9 +230,10 @@ func mountLayer(ctx context.Context, m mounter, e layerEnv, i int, key string) (
 
 var layerKeyHex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-// readKeys reads the record: one key on each line. A volume with no record has no layers. Any other failure, and a
-// line that is no key, fail, so a damaged record never mounts an edited upper directory with other layers.
-func readKeys(file string) ([]string, error) {
+// readKeys reads the record, one layer on each line: the key of a layer that the volume mounted, or `base BASE KEY` for
+// the tree of BASE that it mounted as a starting point for KEY. A volume with no record has no layers. Any other
+// failure, and a line that is no key, fail, so a damaged record never mounts an edited upper directory with other layers.
+func readKeys(file string) ([]want, error) {
 	raw, err := os.ReadFile(file)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -176,17 +241,31 @@ func readKeys(file string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	keys := strings.Fields(string(raw))
-	for _, k := range keys {
-		if !layerKeyHex.MatchString(k) {
-			return nil, fmt.Errorf("the record holds %q, which is no layer key", k)
+	var out []want
+	for _, line := range strings.Split(string(raw), "\n") {
+		f := strings.Fields(line)
+		switch {
+		case len(f) == 0:
+		case len(f) == 1 && layerKeyHex.MatchString(f[0]):
+			out = append(out, want{key: f[0]})
+		case len(f) == 3 && f[0] == "base" && layerKeyHex.MatchString(f[1]) && layerKeyHex.MatchString(f[2]):
+			out = append(out, want{key: f[2], base: f[1]})
+		default:
+			return nil, fmt.Errorf("the record holds %q, which is no layer", line)
 		}
 	}
-	return keys, nil
+	return out, nil
 }
 
-func writeKeys(o overlayPaths, keys []string) error {
-	if err := writeDurable(o.vol, o.layers, strings.Join(keys, "\n")); err != nil {
+func writeKeys(o overlayPaths, ws []want) error {
+	lines := make([]string, len(ws))
+	for i, w := range ws {
+		lines[i] = w.key
+		if w.base != "" {
+			lines[i] = "base " + w.base + " " + w.key
+		}
+	}
+	if err := writeDurable(o.vol, o.layers, strings.Join(lines, "\n")); err != nil {
 		return fmt.Errorf("record the layers: %w", err)
 	}
 	return nil

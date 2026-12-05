@@ -145,3 +145,49 @@ func layerPutAgainstDelete(t *testing.T, s meta.Store) {
 		}
 	}
 }
+
+func layersByBase(t *testing.T, s meta.Store) {
+	claim(t, s, "ws1", 1)
+	baseA, baseB := fmt.Sprintf("%064x", 100), fmt.Sprintf("%064x", 101)
+	put := func(i int, base string) meta.Layer {
+		l, err := s.PutLayer(ctx, "ws1", 1, repoText, meta.Layer{Key: layerKey(i), BaseKey: base, Tree: treeA})
+		ok(t, err)
+		if l.BaseKey != base {
+			t.Fatalf("put %d returned base %q, want %q", i, l.BaseKey, base)
+		}
+		return l
+	}
+	first, second := put(0, baseA), put(1, baseA)
+	put(2, baseB)
+	put(3, "")
+	later := second.LastUsedAt.Add(time.Hour)
+	ok(t, s.TouchLayer(ctx, repoText, layerKey(0), later))
+	got, err := s.LayersByBase(ctx, repoText, baseA, 8)
+	ok(t, err)
+	if len(got) != 2 || got[0].Key != first.Key || got[1].Key != second.Key || got[0].BaseKey != baseA {
+		t.Fatalf("by base = %+v, want the touched row first, then the other, both of the base", got)
+	}
+	if one, err := s.LayersByBase(ctx, repoText, baseA, 1); err != nil || len(one) != 1 || one[0].Key != first.Key {
+		t.Errorf("limit 1 = %+v, %v", one, err)
+	}
+	if again, _ := s.PutLayer(ctx, "ws1", 1, repoText, meta.Layer{Key: layerKey(0), BaseKey: baseB, Tree: treeB}); again.BaseKey != baseA {
+		t.Errorf("a second put changed the base to %q", again.BaseKey)
+	}
+	all, err := s.Layers(ctx, repoText)
+	ok(t, err)
+	bases := map[string]string{}
+	for _, l := range all {
+		bases[l.Key] = l.BaseKey
+	}
+	if len(all) != 4 || bases[layerKey(1)] != baseA || bases[layerKey(2)] != baseB || bases[layerKey(3)] != "" {
+		t.Errorf("Layers bases = %v, want each stored base", bases)
+	}
+	if rl, err := s.Layer(ctx, repoText, layerKey(1)); err != nil || rl.BaseKey != baseA {
+		t.Errorf("Layer = %+v, %v, want the base", rl, err)
+	}
+	for name, c := range map[string][2]string{"another repo": {"gh:acme/other", baseA}, "empty base": {repoText, ""}, "unknown base": {repoText, fmt.Sprintf("%064x", 7)}} {
+		if got, err := s.LayersByBase(ctx, c[0], c[1], 8); err != nil || len(got) != 0 {
+			t.Errorf("%s: %+v, %v, want none", name, got, err)
+		}
+	}
+}

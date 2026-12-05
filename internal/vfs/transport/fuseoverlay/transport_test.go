@@ -46,6 +46,7 @@ type fakeMnt struct {
 	files      map[string][]byte
 	rows       map[string]layerrow.Row
 	opened     []string
+	baseErr    error
 	packs      ctl.LayerPacker
 	layerEnv   *volattr.LayerEnv
 	att        transport.Attachment
@@ -83,6 +84,17 @@ func (f *fakeMnt) layerRow(_ context.Context, _ lower.Config, key string) (layer
 		return row, nil
 	}
 	return layerrow.Row{}, layerrow.ErrNotFound
+}
+func (f *fakeMnt) layersByBase(_ context.Context, _ lower.Config, base string) ([]layerrow.Row, error) {
+	var out []layerrow.Row
+	for key, row := range f.rows {
+		if row.Base == base {
+			row.Key = key
+			out = append(out, row)
+		}
+	}
+	slices.SortFunc(out, func(a, b layerrow.Row) int { return strings.Compare(a.Key, b.Key) })
+	return out, f.baseErr
 }
 func (f *fakeMnt) mountOverlay(target, opts string) error {
 	b, _ := os.ReadFile(filepath.Join(filepath.Dir(f.cfg.UpperDir), "base"))

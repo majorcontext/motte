@@ -709,11 +709,11 @@ func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo stri
 	out := meta.Layer{Key: l.Key}
 	var created, used int64
 	err := s.db.QueryRowContext(ctx, `
-		INSERT INTO layers (repo, key, tree, files, bytes, created_at, last_used_at)
-		SELECT ?3, ?4, ?5, ?6, ?7, ?8, ?8 WHERE `+sqlcore.FenceHolds+`
+		INSERT INTO layers (repo, key, tree, files, bytes, created_at, last_used_at, base_key)
+		SELECT ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9 WHERE `+sqlcore.FenceHolds+`
 		ON CONFLICT (repo, key) DO UPDATE SET key = layers.key
-		RETURNING tree, files, bytes, created_at, last_used_at`, ws, int64(epoch), repo, l.Key, l.Tree, l.Files, l.Bytes, micros()).
-		Scan(&out.Tree, &out.Files, &out.Bytes, &created, &used)
+		RETURNING tree, files, bytes, created_at, last_used_at, base_key`, ws, int64(epoch), repo, l.Key, l.Tree, l.Files, l.Bytes, micros(), l.BaseKey).
+		Scan(&out.Tree, &out.Files, &out.Bytes, &created, &used, &out.BaseKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		if err := s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo) }); err != nil {
 			return meta.Layer{}, err
@@ -730,8 +730,8 @@ func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo stri
 func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error) {
 	l := meta.Layer{Key: key}
 	var created, used int64
-	err := s.db.QueryRowContext(ctx, `SELECT tree, files, bytes, created_at, last_used_at FROM layers WHERE repo = ? AND key = ?`, repo, key).
-		Scan(&l.Tree, &l.Files, &l.Bytes, &created, &used)
+	err := s.db.QueryRowContext(ctx, `SELECT tree, files, bytes, created_at, last_used_at, base_key FROM layers WHERE repo = ? AND key = ?`, repo, key).
+		Scan(&l.Tree, &l.Files, &l.Bytes, &created, &used, &l.BaseKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.Layer{}, meta.ErrNotFound
 	}
@@ -743,7 +743,7 @@ func (s *Store) Layer(ctx context.Context, repo, key string) (meta.Layer, error)
 }
 
 func (s *Store) Layers(ctx context.Context, repo string) ([]meta.Layer, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key, tree, files, bytes, created_at, last_used_at FROM layers WHERE repo = ? ORDER BY last_used_at DESC, key`, repo)
+	rows, err := s.db.QueryContext(ctx, `SELECT key, tree, files, bytes, created_at, last_used_at, base_key FROM layers WHERE repo = ? ORDER BY last_used_at DESC, key`, repo)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list layers: %w", err)
 	}
@@ -752,7 +752,7 @@ func (s *Store) Layers(ctx context.Context, repo string) ([]meta.Layer, error) {
 	for rows.Next() {
 		var l meta.Layer
 		var created, used int64
-		if err := rows.Scan(&l.Key, &l.Tree, &l.Files, &l.Bytes, &created, &used); err != nil {
+		if err := rows.Scan(&l.Key, &l.Tree, &l.Files, &l.Bytes, &created, &used, &l.BaseKey); err != nil {
 			return nil, fmt.Errorf("sqlite: list layers: %w", err)
 		}
 		l.CreatedAt, l.LastUsedAt = time.UnixMicro(created).UTC(), time.UnixMicro(used).UTC()
@@ -760,6 +760,31 @@ func (s *Store) Layers(ctx context.Context, repo string) ([]meta.Layer, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("sqlite: list layers: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) LayersByBase(ctx context.Context, repo, baseKey string, limit int) ([]meta.Layer, error) {
+	if baseKey == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT key, tree, files, bytes, created_at, last_used_at, base_key FROM layers WHERE repo = ? AND base_key = ? ORDER BY last_used_at DESC, key LIMIT ?`, repo, baseKey, limit)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list layers by base: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []meta.Layer
+	for rows.Next() {
+		var l meta.Layer
+		var created, used int64
+		if err := rows.Scan(&l.Key, &l.Tree, &l.Files, &l.Bytes, &created, &used, &l.BaseKey); err != nil {
+			return nil, fmt.Errorf("sqlite: list layers by base: %w", err)
+		}
+		l.CreatedAt, l.LastUsedAt = time.UnixMicro(created).UTC(), time.UnixMicro(used).UTC()
+		out = append(out, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: list layers by base: %w", err)
 	}
 	return out, nil
 }
