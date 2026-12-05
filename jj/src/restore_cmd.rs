@@ -182,10 +182,33 @@ pub(crate) async fn recover(
     jj_root: &Path,
     sock: &Path,
     op: Option<&str>,
+    accept_lost: bool,
 ) -> Result<std::fs::File, CommandError> {
+    refuse_legacy_unsynced(mount, accept_lost)?;
     let running = begin_rebuild(mount, jj_root)?;
     rebuild(ui, helper, mount, jj_root, sock, op).await?;
     Ok(running)
+}
+
+/// A mount that a v0.40.0 shim wrote to can hold a marker that lists operations that never reached
+/// the remote op heads, and a rebuild drops them. It fails with `unsynced_ops_lost` unless
+/// `accept_lost` is set, and then it names them on stderr. An empty marker is removed.
+fn refuse_legacy_unsynced(mount: &Path, accept_lost: bool) -> Result<(), CommandError> {
+    let heads = motte_jj::stores::legacy_heads_in_mount(mount).map_err(|e| {
+        cmd_err(format!(
+            "unsynced_ops_unreadable: the legacy marker of the mount cannot be read ({e}); a rebuild would drop what it lists"
+        ))
+    })?;
+    if !heads.is_empty() {
+        let named = heads.join(",");
+        if !accept_lost {
+            return Err(cmd_err(format!(
+                "unsynced_ops_lost: the operations {named} never reached the remote op heads and a rebuild drops them; pass --accept-lost-ops to rebuild without them"
+            )));
+        }
+        eprintln!("motte: lost-ops {named}");
+    }
+    motte_jj::stores::remove_legacy_in_mount(mount).map_err(cmd_err)
 }
 
 /// Rebuilds the `.jj` that a mount lost, from the store and the daemon alone: the repo is the op

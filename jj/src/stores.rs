@@ -3,6 +3,7 @@
 //! operations, swaps the remote heads by compare and swap, and only then writes the local head.
 
 use std::collections::{BTreeMap, HashSet};
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -452,6 +453,191 @@ impl MotteOpHeadsStore {
     }
 }
 
+/// The marker files that v0.40.0 shims wrote in the mount root. They are reserved names that the
+/// daemon scan, the snapshot, the verify walk and a checkout skip, and they are read only to carry
+/// the heads that they list into the remote op heads once.
+pub const LEGACY_MARKER: &str = ".jj-unsynced";
+const LEGACY_MARKER_TMP: &str = ".jj-unsynced.new";
+const LEGACY_PLAIN: &str = "motte_unsynced";
+const LEGACY_FORMAT: &str = "v1";
+
+pub fn is_reserved_root(name: &str) -> bool {
+    [".jj", ".git", LEGACY_MARKER, LEGACY_MARKER_TMP].contains(&name)
+}
+
+fn bad(what: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, what)
+}
+
+fn legacy_mount(repo: &Path) -> std::io::Result<Option<PathBuf>> {
+    match std::fs::read(repo.join("store").join("mount")) {
+        Ok(bytes) => {
+            let mount = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+            if mount.is_absolute() {
+                Ok(Some(mount))
+            } else {
+                Err(bad("the mount pointer of the repo is not a path".into()))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn op_ids(path: &Path, text: &str, skip: usize) -> std::io::Result<Vec<String>> {
+    text.lines()
+        .skip(skip)
+        .filter(|h| !h.is_empty())
+        .map(|h| {
+            if h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                Ok(h.to_owned())
+            } else {
+                Err(bad(format!(
+                    "{} lists {h:?}, not an operation",
+                    path.display()
+                )))
+            }
+        })
+        .collect()
+}
+
+fn require_regular(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if !md.is_file() => Err(bad(format!("{} is not a regular file", path.display()))),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The heads that the legacy marker file of `mount` lists. A file that cannot be read, or does not
+/// have the format, is an error and stays where it is, because dropping it would drop heads.
+pub fn legacy_heads_in_mount(mount: &Path) -> std::io::Result<Vec<String>> {
+    let path = mount.join(LEGACY_MARKER);
+    require_regular(&path)?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) if text.lines().next() == Some(LEGACY_FORMAT) => op_ids(&path, &text, 1),
+        Ok(_) => Err(bad(format!("{} is not a legacy marker", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The heads that the legacy markers of the repo dir and its mount list, without repeats.
+pub fn legacy_heads(repo: &Path) -> std::io::Result<Vec<String>> {
+    let mut heads = match legacy_mount(repo)? {
+        Some(mount) => legacy_heads_in_mount(&mount)?,
+        None => Vec::new(),
+    };
+    let plain = repo.join(LEGACY_PLAIN);
+    require_regular(&plain)?;
+    match std::fs::read_to_string(&plain) {
+        Ok(text) => {
+            for h in op_ids(&plain, &text, 0)? {
+                if !heads.contains(&h) {
+                    heads.push(h);
+                }
+            }
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        Err(_) => {}
+    }
+    Ok(heads)
+}
+
+/// Removes the legacy marker files of the repo dir and of its mount.
+fn remove_legacy(repo: &Path) -> std::io::Result<()> {
+    remove_files(&[repo.join(LEGACY_PLAIN)])?;
+    match legacy_mount(repo)? {
+        Some(mount) => remove_legacy_in_mount(&mount),
+        None => Ok(()),
+    }
+}
+
+pub fn remove_legacy_in_mount(mount: &Path) -> std::io::Result<()> {
+    remove_files(&[mount.join(LEGACY_MARKER), mount.join(LEGACY_MARKER_TMP)])
+}
+
+fn remove_files(files: &[PathBuf]) -> std::io::Result<()> {
+    for f in files {
+        match std::fs::remove_file(f) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Takes an exclusive lock for the whole drain, so that a drain that read a head cannot add it
+/// back after another command replaced it.
+fn legacy_lock(repo: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(repo.join("motte_legacy.lock"))?;
+    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+/// Whether a legacy marker file exists at all, so that a repo without one takes no lock.
+pub fn has_legacy_marker(repo: &Path) -> std::io::Result<bool> {
+    let mut files = vec![repo.join(LEGACY_PLAIN)];
+    if let Some(mount) = legacy_mount(repo)? {
+        files.push(mount.join(LEGACY_MARKER));
+        files.push(mount.join(LEGACY_MARKER_TMP));
+    }
+    for f in &files {
+        match std::fs::symlink_metadata(f) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
+/// Carries the heads of a legacy marker into the remote op heads: it stores the operations that
+/// they reach, merges them into the remote heads and removes the marker. An empty marker is only
+/// removed. It returns the last head that it moved, or `None` when there was none. A marker that
+/// cannot be read, and a head that the repo dir and the flushed file both lack, fail and leave
+/// the marker. The whole sequence runs under one lock and reads the marker after taking it.
+pub fn drain_legacy(
+    ctl: &CtlClient,
+    repo: &Path,
+    deadline: Instant,
+) -> Result<Option<String>, StoreError> {
+    let local = |e: std::io::Error| StoreError::Local(format!("legacy unsynced marker: {e}"));
+    if !has_legacy_marker(repo).map_err(local)? {
+        return Ok(None);
+    }
+    let _lock = legacy_lock(repo).map_err(local)?;
+    let heads = legacy_heads(repo).map_err(local)?;
+    if heads.is_empty() {
+        remove_legacy(repo).map_err(local)?;
+        return Ok(None);
+    }
+    let flushed = flushed_set(repo);
+    for head in &heads {
+        let held = repo.join("op_store").join("operations").join(head).exists();
+        if !held && !flushed.contains(head) {
+            return Err(StoreError::Local(format!(
+                "the legacy unsynced operation {head} is in no op store: pass --op with the operation of the workspace record to rebuild"
+            )));
+        }
+    }
+    for head in &heads {
+        let id = OperationId::try_from_hex(head)
+            .ok_or_else(|| StoreError::Local(format!("bad operation id {head}")))?;
+        put_ops(ctl, repo, &unstored_closure(repo, &id)?, Some(deadline))?;
+    }
+    in_budget(deadline)?;
+    mirror(ctl, ctl.opheads(None)?, &[], &heads, deadline)?;
+    remove_legacy(repo).map_err(local)?;
+    Ok(heads.last().cloned())
+}
+
 /// The time that an update of the op heads may spend on the remote: the upload of its operations,
 /// the read of the remote heads and the swap. A command whose update spends it fails.
 pub const MIRROR_BUDGET: Duration = Duration::from_secs(10);
@@ -468,6 +654,17 @@ pub fn within<T: Send + 'static>(
     });
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .unwrap_or_else(|_| Err(StoreError::Local("the op heads budget ran out".into())))
+}
+
+/// `drain_legacy` on a thread that the budget bounds, the lock wait and the daemon calls included.
+/// An abandoned drain keeps its lock until the command ends, and the marker stays.
+pub fn drain_legacy_within(repo: &Path, deadline: Instant) -> Result<Option<String>, StoreError> {
+    let repo = repo.to_owned();
+    within(deadline, move || {
+        let sock = socket_path(&repo.join("store"))
+            .map_err(|e| StoreError::Local(format!("no daemon socket: {e}")))?;
+        drain_legacy(&CtlClient::new(sock), &repo, deadline)
+    })
 }
 
 /// Fails once `deadline` has passed. A worker that `within` stopped waiting for calls it before
@@ -502,6 +699,7 @@ impl MotteOpHeadsStore {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.dir);
         within(deadline, move || {
+            drain_legacy(&ctl, &repo, deadline)?;
             put_ops(
                 &ctl,
                 &repo,
@@ -546,6 +744,13 @@ impl OpHeadsStore for MotteOpHeadsStore {
         let Some(ctl) = self.ctl() else {
             return Ok(local);
         };
+        if let Some(repo) = self.repo_dir()
+            && let Err(e) = drain_legacy_within(repo, Instant::now() + MIRROR_BUDGET)
+        {
+            eprintln!(
+                "warning: cannot carry the legacy unsynced operations to the remote op heads: {e}"
+            );
+        }
         let Ok(read) = ctl.opheads(None) else {
             return Ok(local);
         };

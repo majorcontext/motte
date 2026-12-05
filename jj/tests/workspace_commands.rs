@@ -964,45 +964,213 @@ fn a_snapshot_stores_its_blobs_trees_and_commit_in_one_call() {
     assert_eq!(calls() - before, 1, "one putbatch for the whole snapshot");
 }
 
-#[test]
-fn the_sync_of_older_callers_and_the_accept_lost_ops_flag_still_run_and_change_nothing() {
-    let f = Fixture::with(FakeDaemon::full());
-    let ws = f.workspace(&files(), &[]);
-    let head = flush(&f, &ws)["op"].as_str().unwrap().to_owned();
-    let before = f.daemon.state.lock().unwrap().swaps;
-    let at = format!("--at-operation={head}");
-    for flag in [&["--if-unsynced"][..], &[]] {
-        let mut args = vec![
-            "--ignore-working-copy",
-            &at,
-            "--color=never",
-            "motte",
-            "sync",
-        ];
-        args.extend_from_slice(flag);
-        let out = parse_flush(&f.jj_env(&ws.mount, &args, &[]));
-        assert_eq!(out, serde_json::json!({"drained": false, "op": ""}));
-    }
-    let repo = std::fs::canonicalize(ws.mount.join(".jj/repo")).unwrap();
-    let marker = repo
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(".jj.rebuilding");
-    std::fs::write(&marker, "").unwrap();
-    let args = [
+fn sync_args(at: &str) -> Vec<&str> {
+    vec![
         "--ignore-working-copy",
-        &at,
+        at,
+        "--color=never",
         "motte",
         "sync",
         "--if-unsynced",
-    ];
-    let out = parse_flush(&f.jj_env(&ws.mount, &args, &[]));
-    assert_eq!(out, serde_json::json!({"drained": false, "op": ""}));
-    std::fs::remove_file(&marker).unwrap();
+    ]
+}
+
+/// A workspace in the state that a v0.40.0 shim left after a store failure: the local head is an
+/// operation that the remote op heads and the store lack, and the marker of the mount lists it.
+fn legacy_unsynced(f: &Fixture) -> (Workspace, String, String) {
+    let ws = f.workspace(&files(), &[]);
+    let first = flush(f, &ws)["op"].as_str().unwrap().to_owned();
+    f.jj(&ws.mount, &["describe", "-m", "advanced by a command"]);
+    let head = f.daemon.state.lock().unwrap().opheads.clone().unwrap().1[0].clone();
+    {
+        let mut st = f.daemon.state.lock().unwrap();
+        st.opheads = Some((9, vec![first.clone()]));
+        st.op_objects
+            .retain(|(kind, id), _| !(kind == "operations" && *id == head));
+    }
+    let repo = std::fs::canonicalize(ws.mount.join(".jj/repo")).unwrap();
+    let listed = std::fs::read_to_string(repo.join("motte_flushed")).unwrap();
+    let kept: String = listed
+        .lines()
+        .filter(|l| *l != head)
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(repo.join("motte_flushed"), kept).unwrap();
+    v040_marker(&ws, &format!("v1\n{head}\n"));
+    (ws, first, head)
+}
+
+fn v040_marker(ws: &Workspace, text: &str) {
+    let repo = std::fs::canonicalize(ws.mount.join(".jj/repo")).unwrap();
+    std::fs::write(
+        repo.join("store/mount"),
+        ws.mount.as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    std::fs::write(ws.mount.join(".jj-unsynced"), text).unwrap();
+}
+
+fn remote_heads(f: &Fixture) -> Vec<String> {
+    f.daemon.state.lock().unwrap().opheads.clone().unwrap().1
+}
+
+#[test]
+fn the_sync_of_older_callers_still_runs_and_drains_a_legacy_marker() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    let head = flush(&f, &ws)["op"].as_str().unwrap().to_owned();
+    let at = format!("--at-operation={head}");
+    let swaps = f.daemon.state.lock().unwrap().swaps;
+    for flag in [true, false] {
+        let mut args = sync_args(&at);
+        if !flag {
+            args.pop();
+        }
+        let out = parse_flush(&f.jj_env(&ws.mount, &args, &[]));
+        assert_eq!(out, serde_json::json!({"drained": false, "op": ""}));
+    }
+    v040_marker(&ws, "v1\n");
+    parse_flush(&f.jj_env(&ws.mount, &sync_args(&at), &[]));
+    assert!(
+        !ws.mount.join(".jj-unsynced").exists(),
+        "an empty marker is removed"
+    );
+    assert_eq!(f.daemon.state.lock().unwrap().swaps, swaps);
+
+    let f = Fixture::with(FakeDaemon::full());
+    let (ws, first, head) = legacy_unsynced(&f);
+    let at = format!("--at-operation={head}");
+    let out = parse_flush(&f.jj_env(&ws.mount, &sync_args(&at), &[]));
+    assert_eq!(out, serde_json::json!({"drained": true, "op": head}));
+    assert!(remote_heads(&f).contains(&head) && remote_heads(&f).contains(&first));
+    let st = f.daemon.state.lock().unwrap();
+    assert!(st.op_objects.contains_key(&("operations".to_owned(), head)));
+    assert!(!ws.mount.join(".jj-unsynced").exists());
+}
+
+#[test]
+fn a_loaded_command_carries_a_legacy_marker_to_the_remote_op_heads() {
+    let f = Fixture::with(FakeDaemon::full());
+    let (ws, _, head) = legacy_unsynced(&f);
+    f.jj(&ws.mount, &["--ignore-working-copy", "op", "log", "-n1"]);
+    assert!(remote_heads(&f).contains(&head));
+    assert!(!ws.mount.join(".jj-unsynced").exists());
+}
+
+#[test]
+fn a_flush_accepts_the_accept_lost_ops_flag() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    let head = flush(&f, &ws)["op"].as_str().unwrap().to_owned();
     assert_eq!(flush_with(&f, &ws, "--accept-lost-ops")["op"], head);
-    assert_eq!(f.daemon.state.lock().unwrap().swaps, before);
+}
+
+#[test]
+fn a_rebuild_refuses_a_legacy_marker_that_lists_heads_unless_the_loss_is_accepted() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = lose_jj_dir(&f, Head::Published);
+    let lost = "ab".repeat(20);
+    let marker = ws.mount.join(".jj-unsynced");
+    std::fs::write(&marker, format!("v1\n{lost}\n")).unwrap();
+    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush"], &[]);
+    assert!(
+        !ok && text.contains("unsynced_ops_lost") && text.contains(&lost),
+        "{text}"
+    );
+    assert!(marker.exists() && !f.jj_try(&ws.mount, &["st"], &[]).0);
+    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush", "--accept-lost-ops"], &[]);
+    assert!(
+        ok && text.contains(&format!("motte: lost-ops {lost}")),
+        "{text}"
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn a_rebuild_removes_an_empty_legacy_marker() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = lose_jj_dir(&f, Head::Published);
+    let marker = ws.mount.join(".jj-unsynced");
+    std::fs::write(&marker, "v1\n").unwrap();
+    let out = flush(&f, &ws);
+    assert!(out["op"].is_string() && !marker.exists());
+}
+
+#[test]
+fn the_legacy_marker_files_never_reach_a_snapshot() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    std::fs::write(ws.mount.join(".jj-unsynced"), "v1\n").unwrap();
+    std::fs::write(ws.mount.join(".jj-unsynced.new"), "v1\n").unwrap();
+    f.daemon.state.lock().unwrap().entries = vec![
+        serde_json::json!({"path": ".jj-unsynced", "kind": "file"}),
+        serde_json::json!({"path": ".jj-unsynced.new", "kind": "file"}),
+    ];
+    f.jj(&ws.mount, &["st"]);
+    let listed = f.jj(&ws.mount, &["file", "list"]);
+    assert!(!listed.contains("jj-unsynced"), "{listed}");
+}
+
+#[test]
+fn a_legacy_marker_that_cannot_be_read_is_kept_and_fails_the_drain_and_the_rebuild() {
+    let f = Fixture::with(FakeDaemon::full());
+    let (ws, _, head) = legacy_unsynced(&f);
+    v040_marker(&ws, "not a marker\n");
+    let at = format!("--at-operation={head}");
+    let (ok, text) = f.jj_try(&ws.mount, &sync_args(&at), &[]);
+    assert!(!ok && text.contains("legacy unsynced marker"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(ws.mount.join(".jj-unsynced")).unwrap(),
+        "not a marker\n"
+    );
+    let plain = std::fs::canonicalize(ws.mount.join(".jj/repo"))
+        .unwrap()
+        .join("motte_unsynced");
+    std::fs::remove_file(ws.mount.join(".jj-unsynced")).unwrap();
+    std::os::unix::fs::symlink("nowhere", &plain).unwrap();
+    let (ok, text) = f.jj_try(&ws.mount, &sync_args(&at), &[]);
+    assert!(!ok && text.contains("legacy unsynced marker"), "{text}");
+    assert!(std::fs::symlink_metadata(&plain).is_ok());
+    std::fs::remove_file(&plain).unwrap();
+    v040_marker(&ws, "not a marker\n");
+    std::fs::remove_dir_all(&ws.jj_root).unwrap();
+    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush", "--accept-lost-ops"], &[]);
+    assert!(!ok && text.contains("unsynced_ops_unreadable"), "{text}");
+    assert!(ws.mount.join(".jj-unsynced").exists());
+    let marker = ws.mount.join(".jj-unsynced");
+    std::fs::remove_file(&marker).unwrap();
+    std::os::unix::fs::symlink("nowhere", &marker).unwrap();
+    let (ok, text) = f.jj_try(&ws.mount, &["motte", "flush", "--accept-lost-ops"], &[]);
+    assert!(!ok && text.contains("unsynced_ops_unreadable"), "{text}");
+    assert!(std::fs::symlink_metadata(&marker).is_ok());
+}
+
+#[test]
+fn a_drain_past_its_budget_fails_while_another_holds_the_legacy_lock() {
+    let f = Fixture::with(FakeDaemon::full());
+    let (ws, _, head) = legacy_unsynced(&f);
+    let repo = std::fs::canonicalize(ws.mount.join(".jj/repo")).unwrap();
+    let lock = std::fs::File::create(repo.join("motte_legacy.lock")).unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&lock);
+    assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX) }, 0);
+    let at = format!("--at-operation={head}");
+    let mut cmd = f.command(&ws.mount, &sync_args(&at), &[]);
+    cmd.stdout(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the drain ran under a held lock"
+    );
+    std::fs::remove_file(ws.mount.join(".jj-unsynced")).unwrap();
+    assert_eq!(unsafe { libc::flock(fd, libc::LOCK_UN) }, 0);
+    let out = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        parse_flush(&out),
+        serde_json::json!({"drained": false, "op": ""})
+    );
+    assert!(!remote_heads(&f).contains(&head));
 }
 
 fn flush_with(f: &Fixture, ws: &Workspace, flag: &str) -> Value {

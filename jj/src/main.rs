@@ -99,7 +99,7 @@ async fn run_custom_command(
         MotteCommand::Init(args) => init_cmd::init(ui, helper, args).await,
         MotteCommand::Verify => verify_cmd::verify(ui, helper).await,
         MotteCommand::Flush(args) => publish_cmd::flush(ui, helper, args).await,
-        MotteCommand::Sync(args) => publish_cmd::sync(ui, args),
+        MotteCommand::Sync(args) => publish_cmd::sync(ui, helper, args),
         MotteCommand::Rematerialize(args) => publish_cmd::rematerialize(ui, helper, args).await,
         MotteCommand::Snapshot(args) => snapshot_cmd::run(ui, helper, args).await,
         MotteCommand::Restore(args) => restore_cmd::restore(ui, helper, args).await,

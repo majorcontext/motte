@@ -39,7 +39,7 @@ pub(crate) struct FlushArgs {
     /// Operation to rebuild from [default: the single remote op head]
     #[arg(long)]
     op: Option<String>,
-    /// Accepted and ignored: no operation is ever unsynced
+    /// Rebuild although a v0.40.0 marker lists operations that never reached the remote op heads
     #[arg(long)]
     accept_lost_ops: bool,
 }
@@ -51,13 +51,36 @@ pub(crate) struct SyncArgs {
     if_unsynced: bool,
 }
 
-pub(crate) fn sync(ui: &mut Ui, _args: SyncArgs) -> Result<(), CommandError> {
+pub(crate) fn sync(
+    ui: &mut Ui,
+    helper: &CommandHelper,
+    _args: SyncArgs,
+) -> Result<(), CommandError> {
+    let op = drain_legacy_marker(helper)?;
     writeln!(
         ui.stdout(),
         "{}",
-        serde_json::json!({"drained": false, "op": ""})
+        serde_json::json!({"drained": op.is_some(), "op": op.unwrap_or_default()})
     )?;
     Ok(())
+}
+
+fn drain_legacy_marker(helper: &CommandHelper) -> Result<Option<String>, CommandError> {
+    let Ok(loader) = helper.workspace_loader() else {
+        return Ok(None);
+    };
+    let repo = loader.repo_path().to_owned();
+    if !repo.is_dir() || crate::command_lock::rebuild_pending(helper) {
+        return Ok(None);
+    }
+    if !motte_jj::stores::has_legacy_marker(&repo).map_err(cmd_err)? {
+        return Ok(None);
+    }
+    motte_jj::stores::drain_legacy_within(
+        &repo,
+        std::time::Instant::now() + motte_jj::stores::MIRROR_BUDGET,
+    )
+    .map_err(cmd_err)
 }
 
 /// Set for the copy of the command that runs after a rebuild, so that a rebuild that left no repo
@@ -89,7 +112,16 @@ async fn rebuild_and_flush(
     std::fs::create_dir_all(&jj_root).map_err(cmd_err)?;
     let jj_root = std::fs::canonicalize(jj_root).map_err(cmd_err)?;
     let op = args.op.as_deref();
-    let running = crate::restore_cmd::recover(ui, helper, &mount, &jj_root, &sock, op).await?;
+    let running = crate::restore_cmd::recover(
+        ui,
+        helper,
+        &mount,
+        &jj_root,
+        &sock,
+        op,
+        args.accept_lost_ops,
+    )
+    .await?;
     let fd = std::os::fd::AsRawFd::as_raw_fd(&running);
     let mut child = std::process::Command::new(std::env::current_exe().map_err(cmd_err)?);
     child.args(std::env::args_os().skip(1)).env(REBUILT, "1");
