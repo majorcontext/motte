@@ -146,8 +146,31 @@ func newConn(s *Server, nc net.Conn) *conn {
 	return c
 }
 
+// maxQueued bounds the requests that a connection has read and not yet started.
+const maxQueued = 4 * maxInFlight
+
+type job struct {
+	req  fskitwire.Request
+	body []byte
+}
+
+// run reads frames and hands requests to dispatch, so a full set of busy slots never keeps the reader from seeing the
+// end of the connection. At the end it cancels the connection and counts it as ended at once.
 func (c *conn) run() {
 	defer c.finish()
+	jobs := make(chan job, maxQueued)
+	dispatched := make(chan struct{})
+	go func() { defer close(dispatched); c.serveJobs(jobs) }()
+	c.read(jobs)
+	c.end()
+	if c.live {
+		c.live = false
+		c.s.liveDelta(-1)
+	}
+	<-dispatched
+}
+
+func (c *conn) read(jobs chan<- job) {
 	r := bufio.NewReaderSize(c.nc, 64<<10)
 	hello := false
 	for {
@@ -175,15 +198,30 @@ func (c *conn) run() {
 		case !hello:
 			c.send(req.ID, fail(req.ID, fskitwire.EINVAL, "the first request must be hello"), nil)
 		default:
+			select {
+			case jobs <- job{req, body}:
+			case <-c.ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (c *conn) serveJobs(jobs <-chan job) {
+	for {
+		select {
+		case j := <-jobs:
 			if !c.acquire() {
 				return
 			}
 			c.wg.Add(1)
 			go func() {
 				defer func() { <-c.sem; c.wg.Done() }()
-				a, out := c.dispatch(req, body)
-				c.send(req.ID, a, out)
+				a, out := c.dispatch(j.req, j.body)
+				c.send(j.req.ID, a, out)
 			}()
+		case <-c.ctx.Done():
+			return
 		}
 	}
 }
@@ -219,9 +257,6 @@ func (c *conn) finish() {
 	c.s.mu.Lock()
 	delete(c.s.conns, c)
 	c.s.mu.Unlock()
-	if c.live {
-		c.s.liveDelta(-1)
-	}
 }
 
 // send writes one reply. No lock of the index or of the handle table is held: the caller has returned from them.

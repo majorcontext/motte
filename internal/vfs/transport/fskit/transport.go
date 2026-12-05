@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"net"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/majorcontext/motte/fskitwire"
-	"github.com/majorcontext/motte/internal/clock"
 	"github.com/majorcontext/motte/internal/vfs/merged"
 	"github.com/majorcontext/motte/internal/vfs/transport"
 	"github.com/majorcontext/motte/internal/vfs/transport/direct"
@@ -35,10 +33,6 @@ type Options struct {
 type Transport struct {
 	o Options
 
-	ctx  context.Context
-	stop context.CancelFunc
-	wg   sync.WaitGroup
-
 	mu   sync.Mutex
 	held map[string]*Attachment
 }
@@ -50,14 +44,7 @@ func New(o Options) *Transport {
 	if o.SyncFS == nil {
 		o.SyncFS = syncFS
 	}
-	ctx, stop := context.WithCancel(context.Background())
-	return &Transport{o: o, ctx: ctx, stop: stop, held: map[string]*Attachment{}}
-}
-
-// Close stops the goroutines that finish parked rollbacks. A parked attachment keeps its mount and state.
-func (t *Transport) Close() {
-	t.stop()
-	t.wg.Wait()
+	return &Transport{o: o, held: map[string]*Attachment{}}
 }
 
 var (
@@ -100,8 +87,8 @@ func validName(s string) bool {
 
 // Attach opens the merged view as package direct does, serves it on the socket and mounts it. It returns when a
 // process can read Path. A failure undoes the steps in reverse order. When an unmount fails in that rollback, the
-// transport keeps the attachment, the server and the store, because the mount still reaches them, and the next
-// Attach or Release of the workspace finishes the rollback.
+// owner of the attachment keeps the server and the store, because the mount still reaches them, retries for one
+// recovery window, and then waits for the next Attach or Release of the workspace.
 func (t *Transport) Attach(ctx context.Context, w transport.Workspace) (transport.Attachment, error) {
 	if err := t.Validate(w); err != nil {
 		if w.Host != nil {
@@ -119,36 +106,20 @@ func (t *Transport) Attach(ctx context.Context, w transport.Workspace) (transpor
 	if err != nil {
 		return nil, err
 	}
-	a := &Attachment{Attachment: inner.(*direct.Attachment), mnt: t.o.Mounter, syncFS: t.o.SyncFS, path: w.Target,
-		stateDir: w.StateDir, url: "motte://" + workspaceName(w), clk: clock.Or(w.Clock)}
+	a := newAttachment(inner.(*direct.Attachment), t.o, w)
+	a.onExit = func() { t.unpark(w.StateDir, a) }
 	if err := a.start(ctx, t.socket(w)); err != nil {
+		a.rolling = true
+		t.mu.Lock()
+		t.held[w.StateDir] = a
+		t.mu.Unlock()
+		go a.run()
 		rctx, stop := a.bounded(context.WithoutCancel(ctx), mountTimeout)
 		defer stop()
-		if derr := a.Detach(rctx); derr != nil {
-			t.park(w.StateDir, a)
-			err = errors.Join(err, derr)
-		}
-		return nil, err
+		return nil, errors.Join(err, a.Detach(rctx))
 	}
+	go a.run()
 	return a, nil
-}
-
-func (t *Transport) park(dir string, a *Attachment) {
-	t.mu.Lock()
-	t.held[dir] = a
-	t.mu.Unlock()
-	t.wg.Add(1)
-	go func() {
-		defer t.wg.Done()
-		err := a.retry(t.ctx, time.Time{}, func(ctx context.Context) error {
-			c, done := a.bounded(ctx, mountTimeout)
-			defer done()
-			return a.Detach(c)
-		})
-		if err == nil {
-			t.unpark(dir, a)
-		}
-	}()
 }
 
 func (t *Transport) unpark(dir string, a *Attachment) {
@@ -166,198 +137,7 @@ func (t *Transport) finishHeld(ctx context.Context, dir string) error {
 	if a == nil {
 		return nil
 	}
-	if err := a.Detach(ctx); err != nil {
-		return err
-	}
-	t.unpark(dir, a)
-	return nil
-}
-
-type Attachment struct {
-	*direct.Attachment
-	mnt      Mounter
-	syncFS   func() error
-	stateDir string
-	url      string
-	clk      clock.Clock
-	srv      *Server
-	served   chan struct{}
-	stopSup  context.CancelFunc
-	supDone  chan struct{}
-
-	mu      sync.Mutex
-	path    string
-	paths   int
-	mounted bool
-	done    bool
-}
-
-var _ transport.Attachment = (*Attachment)(nil)
-
-func (a *Attachment) start(ctx context.Context, sock string) error {
-	srv, err := NewServer(ctx, a.FS(), a.Boot())
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(sock); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	l, err := net.Listen("unix", sock)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return transport.Wrap(transport.ErrPrecondition, "the group container directory of %s does not exist", sock)
-	case err != nil:
-		return err
-	}
-	a.srv, a.served = srv, make(chan struct{})
-	go func() { _ = srv.Serve(l); close(a.served) }()
-	if err = os.Chmod(sock, 0o600); err == nil {
-		err = os.MkdirAll(a.path, 0o755)
-	}
-	if err == nil {
-		err = a.mountAt(ctx, a.path)
-	}
-	if err != nil {
-		return err
-	}
-	var sup context.Context
-	sup, a.stopSup = context.WithCancel(context.Background())
-	a.supDone = make(chan struct{})
-	go a.supervise(sup)
-	return nil
-}
-
-func (a *Attachment) stop() {
-	if a.srv != nil {
-		a.srv.Close()
-		<-a.served
-	}
-}
-
-// mountAt mounts the volume at dir, which holds no mount of this attachment, and waits until dir can be read. A
-// failure after the mount leaves it mounted, as the record says.
-func (a *Attachment) mountAt(ctx context.Context, dir string) error {
-	err := a.mnt.Mount(ctx, a.url, dir)
-	if err != nil {
-		if up, terr := a.mnt.Mounted(dir); terr == nil && !up {
-			return err
-		}
-	}
-	a.mu.Lock()
-	a.path, a.mounted = dir, true
-	a.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	return a.waitReadable(ctx, dir)
-}
-
-// unmountLocked unmounts the volume and clears the record only when the mount table no longer lists it. A failure
-// keeps the record and the path.
-func (a *Attachment) unmountLocked(ctx context.Context) error {
-	if !a.mounted {
-		return nil
-	}
-	up, err := a.mnt.Mounted(a.path)
-	if err != nil {
-		return err
-	}
-	if up {
-		if err := a.mnt.Unmount(ctx, a.path); err != nil {
-			return err
-		}
-	}
-	a.mounted = false
-	return nil
-}
-
-func (a *Attachment) waitReadable(ctx context.Context, dir string) error {
-	rctx, done := a.bounded(ctx, mountTimeout)
-	defer done()
-	for {
-		up, err := a.mnt.Mounted(dir)
-		if err != nil {
-			return err
-		}
-		if up && a.mnt.Readable(rctx, dir) == nil {
-			return nil
-		}
-		if err := rctx.Err(); err != nil {
-			return a.expired(ctx, err, dir)
-		}
-		if err := clock.Wait(rctx, a.clk, mountPoll); err != nil {
-			return a.expired(ctx, err, dir)
-		}
-	}
-}
-
-// bounded returns a context that ends with ctx or when the injected clock passes d, so a blocked call leaves at d.
-func (a *Attachment) bounded(ctx context.Context, d time.Duration) (context.Context, func()) {
-	c, cancel := context.WithCancel(ctx)
-	t := a.clk.AfterFunc(d, cancel)
-	return c, func() { t.Stop(); cancel() }
-}
-
-func (a *Attachment) expired(ctx context.Context, err error, dir string) error {
-	if ctx.Err() != nil {
-		return err
-	}
-	return transport.Wrap(transport.ErrUnavailable, "%s is not readable after %s", dir, mountTimeout)
-}
-
-func (a *Attachment) Path() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.path
-}
-
-// Barrier runs sync(2) from a goroutine that holds no lock, because the write calls that sync(2) provokes are
-// answered by the server of this process, and then flushes the upper store.
-func (a *Attachment) Barrier(ctx context.Context) error {
-	done := make(chan error, 1)
-	go func() { done <- a.syncFS() }()
-	select {
-	case err := <-done:
-		if err != nil {
-			return err
-		}
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	return a.Attachment.Barrier(ctx)
-}
-
-// Detach ends a recovery that runs, flushes, and only then unmounts, so a failed flush leaves the mount in place.
-// It releases the state as package direct does and stops the server last. A failed step leaves the mount, the
-// server and the store as they are, and the next call repeats only the steps that did not succeed.
-func (a *Attachment) Detach(ctx context.Context) error {
-	if a.stopSup != nil {
-		a.stopSup()
-		<-a.supDone
-	}
-	return a.detach(ctx)
-}
-
-func (a *Attachment) detach(ctx context.Context) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.done {
-		return nil
-	}
-	if a.mounted {
-		if err := a.Attachment.Barrier(ctx); err != nil {
-			return err
-		}
-		if err := a.unmountLocked(ctx); err != nil {
-			return err
-		}
-	}
-	if err := a.Attachment.Detach(ctx); err != nil {
-		return err
-	}
-	a.stop()
-	a.done = true
-	return nil
+	return a.Detach(ctx)
 }
 
 // Release unmounts what a process that died left for w, at the target and at each path that a recovery used, and

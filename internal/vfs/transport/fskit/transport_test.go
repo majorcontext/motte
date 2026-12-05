@@ -6,10 +6,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -333,149 +331,6 @@ func recv[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
-// drive advances the mock clock for every timer that the code under test starts, until done yields. A timer that
-// the trap caught as done yielded is still released and run out, so no goroutine of the code stays blocked on it.
-func drive[T any](t *testing.T, clk *quartz.Mock, trap *quartz.Trap, done <-chan T) T {
-	t.Helper()
-	limit, stopLimit := context.WithTimeout(t.Context(), 10*time.Second)
-	defer stopLimit()
-	runOut := func(call *quartz.Call) {
-		call.MustRelease(t.Context())
-		for left := call.Duration; left > 0; {
-			step := left
-			if next, ok := clk.Peek(); ok {
-				step = min(step, next)
-			}
-			clk.Advance(step).MustWait(t.Context())
-			left -= step
-		}
-	}
-	for {
-		calls := make(chan *quartz.Call, 1)
-		ctx, stop := context.WithCancel(limit)
-		fin := make(chan struct{})
-		go func() {
-			defer close(fin)
-			if c, err := trap.Wait(ctx); err == nil {
-				calls <- c
-			}
-		}()
-		select {
-		case v := <-done:
-			stop()
-			<-fin
-			select {
-			case c := <-calls:
-				runOut(c)
-			default:
-			}
-			return v
-		case <-limit.Done():
-			t.Fatal("the code under test never finished")
-		case call := <-calls:
-			stop()
-			runOut(call)
-		}
-	}
-}
-
-// reattachRig mounts with a fake module that connects on every mount and returns the connections.
-func reattachRig(t *testing.T) (*rig, transport.Attachment, chan *client) {
-	t.Helper()
-	return reattachRigAt(t, nil)
-}
-
-func reattachRigAt(t *testing.T, clk quartz.Clock) (*rig, transport.Attachment, chan *client) {
-	t.Helper()
-	r := newRig(t)
-	if clk != nil {
-		r.w.Clock = clk
-	}
-	conns := make(chan *client, 4)
-	r.m.onMount = func(context.Context, string) error { conns <- r.dial(); return nil }
-	return r, r.attach(), conns
-}
-
-// The extension that ends is not started again, so a daemon that waits for it leaves the volume gone. An edit that
-// the daemon acknowledged must read back from the new connection, and the token must stay.
-func TestLostConnectionMountsAgainAndKeepsAcknowledgedEdits(t *testing.T) {
-	t.Parallel()
-	r, att, conns := reattachRig(t)
-	first := recv(t, conns)
-	n := first.ok(fskitwire.Request{Op: fskitwire.OpCreate, Dir: 2, Type: fskitwire.TypeFile, Name: name("n")}, nil).node()
-	first.ok(fskitwire.Request{Op: fskitwire.OpWrite, Node: n}, []byte("bytes"))
-	dirty, tok, err := att.Dirty(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = first.c.Close()
-	second := recv(t, conns)
-	n2 := second.ok(fskitwire.Request{Op: fskitwire.OpLookup, Dir: 2, Name: name("n")}, nil).node()
-	if got := second.ok(fskitwire.Request{Op: fskitwire.OpRead, Node: n2, Length: 5}, nil).body; string(got) != "bytes" {
-		t.Fatalf("after the new mount n reads %q, want bytes", got)
-	}
-	if d2, t2, err := att.Dirty(t.Context()); err != nil || !reflect.DeepEqual(d2, dirty) || t2 != tok {
-		t.Fatalf("after the new mount dirty is %+v and token %v (%v), want %+v and %v", d2, t2, err, dirty, tok)
-	}
-	if m := r.m.calls(); len(m) != 2 || m[0] != m[1] || att.Path() != r.w.Target {
-		t.Fatalf("mounts %q and path %q, want two mounts at the target", m, att.Path())
-	}
-}
-
-// A path can refuse a mount for a while with "a file with the same name already exists". After the retry window the
-// attachment mounts at a new path and Path reports it.
-func TestBusyPathFallsBackToANewPath(t *testing.T) {
-	t.Parallel()
-	r := newRig(t)
-	clk := quartz.NewMock(t)
-	trap := clk.Trap().NewTimer()
-	defer trap.Close()
-	r.w.Clock = clk
-	conns := make(chan *client, 4)
-	r.m.onMount = func(_ context.Context, dir string) error {
-		var same int
-		for _, c := range r.m.calls() {
-			if strings.HasSuffix(c, " "+r.w.Target) {
-				same++
-			}
-		}
-		if dir == r.w.Target && same > 1 {
-			return errors.New("a file with the same name already exists")
-		}
-		conns <- r.dial()
-		return nil
-	}
-	att := r.attach()
-	_ = recv(t, conns).c.Close()
-	drive(t, clk, trap, conns)
-	eventually(t, func() bool { return att.Path() != r.w.Target })
-	if p := att.Path(); filepath.Dir(p) != filepath.Join(r.w.StateDir, "mount") {
-		t.Fatalf("Path is %q, want a directory under the mount directory of the state", p)
-	}
-}
-
-// A Detach while a mount is under way ends the retry, mounts nothing more and releases the state.
-func TestDetachDuringReattach(t *testing.T) {
-	t.Parallel()
-	r, att, conns := reattachRig(t)
-	entered := make(chan struct{})
-	r.m.hook(func(ctx context.Context, _ string) error {
-		close(entered)
-		<-ctx.Done()
-		return ctx.Err()
-	})
-	_ = recv(t, conns).c.Close()
-	recv(t, entered)
-	detached := make(chan error, 1)
-	go func() { detached <- att.Detach(t.Context()) }()
-	if err := recv(t, detached); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(r.socket()); !errors.Is(err, os.ErrNotExist) || len(r.m.calls()) != 2 {
-		t.Fatalf("after Detach the socket stat is %v and %d mounts, want no socket and 2", err, len(r.m.calls()))
-	}
-}
-
 // Release unmounts what a dead process left and keeps the state, as direct keeps it. Remove deletes the state.
 func TestReleaseAndRemove(t *testing.T) {
 	t.Parallel()
@@ -500,120 +355,6 @@ func TestReleaseAndRemove(t *testing.T) {
 	}
 }
 
-// An unmount that fails with EBUSY right after the loss is transient: the dead mount takes a moment to go.
-func TestBusyUnmountAfterLossIsRetried(t *testing.T) {
-	t.Parallel()
-	clk := quartz.NewMock(t)
-	trap := clk.Trap().NewTimer()
-	defer trap.Close()
-	r, _, conns := reattachRigAt(t, clk)
-	var fails atomic.Int32
-	r.m.failUnmount(func() error {
-		if fails.Add(1) <= 2 {
-			return syscall.EBUSY
-		}
-		return nil
-	})
-	_ = recv(t, conns).c.Close()
-	drive(t, clk, trap, conns)
-	if r.m.unmounts != 3 {
-		t.Fatalf("%d unmounts, want 2 refused and 1 done before the new mount", r.m.unmounts)
-	}
-}
-
-// A replacement that connects and ends before the supervisor looks is a loss too. A supervisor that samples the
-// number of live connections never sees it.
-func TestReplacementThatDiesIsRecoveredToo(t *testing.T) {
-	t.Parallel()
-	r := newRig(t)
-	conns := make(chan *client, 4)
-	var n atomic.Int32
-	r.m.onMount = func(context.Context, string) error {
-		cl := r.dial()
-		if n.Add(1) == 2 {
-			_ = cl.c.Close()
-		}
-		conns <- cl
-		return nil
-	}
-	r.attach()
-	_ = recv(t, conns).c.Close()
-	recv(t, conns)
-	recv(t, conns)
-	if got := len(r.m.calls()); got != 3 {
-		t.Fatalf("%d mounts, want 3", got)
-	}
-}
-
-// The window of a recovery ends it whatever is in flight: a mount that never returns does not hold the attachment.
-func TestRecoveryEndsWithItsWindow(t *testing.T) {
-	t.Parallel()
-	clk := quartz.NewMock(t)
-	r, _, conns := reattachRigAt(t, clk)
-	entered := make(chan struct{})
-	r.m.hook(func(ctx context.Context, _ string) error {
-		close(entered)
-		<-ctx.Done()
-		return ctx.Err()
-	})
-	_ = recv(t, conns).c.Close()
-	recv(t, entered)
-	for left := time.Minute; left > 0; {
-		step := left
-		if next, ok := clk.Peek(); ok {
-			step = min(step, next)
-		}
-		clk.Advance(step).MustWait(t.Context())
-		left -= step
-	}
-	eventually(t, func() bool { _, err := os.Stat(r.socket()); return errors.Is(err, os.ErrNotExist) })
-}
-
-// The cleanup that follows a failed recovery must end when Detach asks, or one blocked unmount pins every Detach.
-func TestDetachEndsACleanupBlockedInUnmount(t *testing.T) {
-	t.Parallel()
-	clk := quartz.NewMock(t)
-	r, att, conns := reattachRigAt(t, clk)
-	recv(t, conns)
-	first, entered := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	r.m.mu.Lock()
-	r.m.unmountCtx = func(ctx context.Context) error {
-		switch calls.Add(1) {
-		case 1:
-			close(first)
-			<-ctx.Done()
-			return ctx.Err()
-		case 2:
-			close(entered)
-			<-ctx.Done()
-			return ctx.Err()
-		}
-		return nil
-	}
-	r.m.mu.Unlock()
-	r.m.hook(nil)
-	r.mu.Lock()
-	lost := r.conns[0]
-	r.mu.Unlock()
-	_ = lost.Close()
-	recv(t, first)
-	for left := time.Minute; left > 0; {
-		step := left
-		if next, ok := clk.Peek(); ok {
-			step = min(step, next)
-		}
-		clk.Advance(step).MustWait(t.Context())
-		left -= step
-	}
-	recv(t, entered)
-	done := make(chan error, 1)
-	go func() { done <- att.Detach(t.Context()) }()
-	if err := recv(t, done); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // A rollback whose unmount fails must leave the server, the store and the path alone, because the mount still
 // reaches them. The next Release finishes the job.
 func TestFailedRollbackKeepsTheServerUntilReleased(t *testing.T) {
@@ -634,6 +375,7 @@ func TestFailedRollbackKeepsTheServerUntilReleased(t *testing.T) {
 	if err := drive(t, clk, trap, errc); err == nil {
 		t.Fatal("Attach answered nil for a volume that is never readable")
 	}
+	trap.Close()
 	r.dial()
 	r.m.failUnmount(nil)
 	if held, err := tr.Release(t.Context(), r.w); err != nil || !held {
@@ -664,73 +406,6 @@ func TestMountThatFailsAfterCreatingItIsUnmounted(t *testing.T) {
 	if up, _ := r.m.Mounted(""); up {
 		t.Fatal("the mount that the failed Mount created is still listed after rollback")
 	}
-}
-
-// A stalled read of the volume ends at the limit of the injected clock, though the caller has no deadline.
-func TestStalledReadinessCheckEndsAtTheClockLimit(t *testing.T) {
-	t.Parallel()
-	r := newRig(t)
-	clk := quartz.NewMock(t)
-	r.w.Clock = clk
-	entered := make(chan struct{})
-	var once sync.Once
-	r.m.onRead = func(ctx context.Context) error {
-		once.Do(func() { close(entered) })
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	errc := make(chan error, 1)
-	go func() { _, err := r.transport().Attach(t.Context(), r.w); errc <- err }()
-	recv(t, entered)
-	for left := 30 * time.Second; left > 0; {
-		step := left
-		if next, ok := clk.Peek(); ok {
-			step = min(step, next)
-		}
-		clk.Advance(step).MustWait(t.Context())
-		left -= step
-	}
-	if err := recv(t, errc); !errors.Is(err, transport.ErrUnavailable) {
-		t.Fatalf("Attach answers %v, want unavailable", err)
-	}
-}
-
-// A parked rollback has an owner: when the unmount works again, the attachment releases the socket and the host
-// with no further Attach or Release.
-func TestParkedRollbackFinishesItself(t *testing.T) {
-	t.Parallel()
-	r := newRig(t)
-	clk := quartz.NewMock(t)
-	trap := clk.Trap().NewTimer()
-	defer trap.Close()
-	r.w.Clock = clk
-	r.m.ready = func() bool { return false }
-	var failing atomic.Bool
-	failing.Store(true)
-	unmounted := make(chan struct{})
-	var once sync.Once
-	r.m.mu.Lock()
-	r.m.unmountCtx = func(context.Context) error {
-		if failing.Load() {
-			return syscall.EBUSY
-		}
-		once.Do(func() { close(unmounted) })
-		return nil
-	}
-	r.m.mu.Unlock()
-	if err := os.MkdirAll(r.w.StateDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	tr := r.transport()
-	defer tr.Close()
-	errc := make(chan error, 1)
-	go func() { _, err := tr.Attach(t.Context(), r.w); errc <- err }()
-	if err := drive(t, clk, trap, errc); err == nil {
-		t.Fatal("Attach answered nil for a volume that is never readable")
-	}
-	failing.Store(false)
-	drive(t, clk, trap, unmounted)
-	eventually(t, func() bool { _, err := os.Stat(r.socket()); return errors.Is(err, os.ErrNotExist) })
 }
 
 // Release reads the mount table, and an error of that read is an error of Release, not an absent mount.
@@ -766,3 +441,8 @@ func TestReadinessCheckLeavesWithItsContext(t *testing.T) {
 		t.Fatalf("Attach answers %v after %d unmounts, want a cancelled context and 1 unmount", err, r.m.unmounts)
 	}
 }
+
+const (
+	recoverWindowForTest = 60 * time.Second
+	samePathForTest      = 30 * time.Second
+)

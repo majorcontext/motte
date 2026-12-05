@@ -367,3 +367,36 @@ func TestCloseDoesNotStartRequestsThatWaitForASlot(t *testing.T) {
 		t.Fatalf("%d requests ran, want the %d that held a slot when Close began", n, slots)
 	}
 }
+
+// A peer that dies while every slot of its connection is busy and a request waits for one still ends the connection
+// at once: recovery does not wait for the store reads.
+func TestPeerDeathWithAllSlotsBusyCountsAtOnce(t *testing.T) {
+	t.Parallel()
+	const slots = 32
+	var armed atomic.Bool
+	entered, release := make(chan struct{}, slots), make(chan struct{})
+	d := startDaemon(t, func(p merged.Point) {
+		if p == merged.PointRead && armed.Load() {
+			entered <- struct{}{}
+			<-release
+		}
+	})
+	setup := newClient(t, d.dial())
+	setup.hello()
+	nd := setup.ok(fskitwire.Request{Op: fskitwire.OpCreate, Dir: 2, Type: fskitwire.TypeDir, Name: name("nd")}, nil).node()
+	setup.ok(fskitwire.Request{Op: fskitwire.OpCreate, Dir: nd, Type: fskitwire.TypeFile, Name: name("p")}, nil)
+	cl := newClient(t, d.dial())
+	cl.hello()
+	nd = lookup(cl, 2, "nd")
+	armed.Store(true)
+	for range slots + 1 {
+		cl.start(fskitwire.Request{Op: fskitwire.OpReadDir, Node: nd, Budget: 25}, nil)
+	}
+	for range slots {
+		recv(t, entered)
+	}
+	before := d.srv.Ended()
+	_ = cl.c.Close()
+	eventually(t, func() bool { return d.srv.Ended() > before })
+	close(release)
+}
