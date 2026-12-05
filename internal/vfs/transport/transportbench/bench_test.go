@@ -141,6 +141,9 @@ func TestFsbenchTransports(t *testing.T) {
 	reports := map[string]fsbench.Report{}
 	bases := map[string]map[string]time.Duration{}
 	bursts := map[string]time.Duration{}
+	if w, ok := atts["fusemerged"].(interface{ Writeback() bool }); ok {
+		fmt.Printf("fusemerged writeback cache: %v\n", w.Writeback())
+	}
 	requests := func(label, phase string) {
 		if r, ok := atts[label].(interface{ Requests() map[string]uint64 }); ok {
 			fmt.Printf("requests after %s on %s: %v\n", phase, label, r.Requests())

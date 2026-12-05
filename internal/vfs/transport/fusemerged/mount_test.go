@@ -88,3 +88,29 @@ func TestSmallFilesNeedFewRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDirtyAndTokenSeeAWriteWithoutAnExplicitBarrier(t *testing.T) {
+	t.Parallel()
+	requireKernelMount(t)
+	att, err := fusemerged.Transport{DirectMount: true}.Attach(t.Context(), transporttest.NewWorkspace(t, map[string]string{"a": "A"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := att.Token()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(att.Path(), "n"), []byte("bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	es, after, err := att.Dirty(t.Context())
+	if err != nil || len(es) != 1 || es[0].Path != "n" {
+		t.Fatalf("Dirty = %+v, %v, want n", es, err)
+	}
+	if after == before {
+		t.Fatal("the token did not move after a write")
+	}
+	if err := att.Detach(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
