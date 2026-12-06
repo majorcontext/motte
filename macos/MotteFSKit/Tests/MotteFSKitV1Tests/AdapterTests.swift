@@ -49,4 +49,12 @@ import VolumeCore
         #expect(converted.isValid(.size) && converted.size == 5)
         #expect(converted.supportsLimitedXAttrs)
     }
+
+    @Test(arguments: [("read", UInt32(0)), ("write", 1), ("read write", 2), ("none", 0)])
+    func anOpenSendsThePOSIXAccessModeNotTheFSKitModes(access: String, flags: UInt32) {
+        var modes = FSVolume.OpenModes()
+        if access.contains("read") { modes.insert(.read) }
+        if access.contains("write") { modes.insert(.write) }
+        #expect(posixAccessMode(modes) == flags)
+    }
 }

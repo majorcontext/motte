@@ -191,7 +191,7 @@ extension MotteVolume: FSVolume.OpenCloseOperations {
     func openItem(_ item: FSItem, modes: FSVolume.OpenModes) async throws {
         if modes.contains(.write) { try requireWritable() }
         let item = try ours(item)
-        try await platform { try await core.open(item.id, flags: UInt32(modes.rawValue)) }
+        try await platform { try await core.open(item.id, flags: posixAccessMode(modes)) }
     }
 
     func closeItem(_ item: FSItem, modes: FSVolume.OpenModes) async throws {

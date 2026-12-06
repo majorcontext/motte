@@ -1333,7 +1333,7 @@ Every request header has `id` (u64) and `op` (string). A field of a request that
 | `readlink` | `node` u64 | `target` bytes |
 | `rename` | `dir` u64, `name` bytes, `to_dir` u64, `to_name` bytes | none |
 | `remove` | `dir` u64, `name` bytes, `type` string (`file` or `dir`) | none |
-| `open` | `node` u64, `flags?` u32 (the open flags) | none |
+| `open` | `node` u64, `flags?` u32 (the POSIX access mode: `O_RDONLY`, `O_WRONLY` or `O_RDWR`; the module maps the `FREAD` and `FWRITE` modes of FSKit to it) | none |
 | `close` | `node` u64 | none |
 | `read` | `node` u64, `offset?` i64, `length` i32 (0 to 8388608) | none, and the body is the bytes read, fewer than `length` at the end of the file |
 | `write` | `node` u64, `offset?` i64, body = the data | `n` i32 (the bytes written) |
