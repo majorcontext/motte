@@ -36,6 +36,7 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 	s.handle(mux, "GET /v1/vcs/commits/{sha}", s.getCommit, reader...)
 	s.handle(mux, "GET /v1/vcs/trees/{sha}", s.getTrees, reader...)
 	s.handle(mux, "GET /v1/vcs/commit-walk/{sha}", s.getCommitWalk, reader...)
+	s.handle(mux, "GET /v1/vcs/tree-index/{sha}", s.getTreeIndex, reader...)
 	s.handle(mux, "GET /v1/vcs/objects/{sha}", s.getObject, reader...)
 	s.handle(mux, "POST /v1/vcs/blobs/batch", s.getBlobs, reader...)
 	s.handle(mux, "GET /v1/vcs/refs", s.listRefs, refs...)
@@ -222,6 +223,27 @@ func (s *Server) getTrees(w http.ResponseWriter, r *http.Request, c call) error 
 	}
 	s.writeJSON(w, http.StatusOK, out)
 	return nil
+}
+
+func (s *Server) getTreeIndex(w http.ResponseWriter, r *http.Request, c call) error {
+	release, err := s.reserve(r, reserveRead)
+	if err != nil {
+		return err
+	}
+	hold := s.holding(r, reserveRead, release)
+	defer hold.drop()
+	sha, err := parseSHA(r.PathValue("sha"))
+	if err != nil {
+		return err
+	}
+	b, err := s.objects.TreeIndex(r.Context(), c.repo, sha, hold.grow)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	_, err = w.Write(b)
+	return err
 }
 
 func (s *Server) getBlobs(w http.ResponseWriter, r *http.Request, c call) error {

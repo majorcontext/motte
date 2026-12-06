@@ -1,0 +1,282 @@
+package store_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/majorcontext/motte/internal/bucket"
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/internal/treeindex"
+)
+
+type dirNode map[string]any
+
+func putDir(objs *[]gitpack.Object, d dirNode) gitpack.SHA {
+	var es []treeindex.Entry
+	for name, v := range d {
+		switch x := v.(type) {
+		case string:
+			o := gitpack.Object{Type: gitpack.Blob, Data: []byte(x)}
+			*objs = append(*objs, o)
+			es = append(es, treeindex.Entry{Name: name, Mode: 0o100644, ID: gitpack.Hash(o.Type, o.Data)})
+		case dirNode:
+			es = append(es, treeindex.Entry{Name: name, Mode: 0o40000, ID: putDir(objs, x)})
+		}
+	}
+	data := treeindex.TreeBytes(es)
+	*objs = append(*objs, gitpack.Object{Type: gitpack.Tree, Data: data})
+	return gitpack.Hash(gitpack.Tree, data)
+}
+
+func (d dirNode) clone() dirNode {
+	out := dirNode{}
+	for k, v := range d {
+		if sub, ok := v.(dirNode); ok {
+			v = sub.clone()
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func randomDir(n *dirNode, r *rand.Rand) dirNode {
+	d := *n
+	for {
+		var subs []string
+		for k, v := range d {
+			if _, ok := v.(dirNode); ok {
+				subs = append(subs, k)
+			}
+		}
+		if len(subs) == 0 || r.IntN(3) == 0 {
+			return d
+		}
+		d = d[subs[r.IntN(len(subs))]].(dirNode)
+	}
+}
+
+func treeHistory(t *testing.T, w *world, r *rand.Rand, steps int) []gitpack.SHA {
+	t.Helper()
+	base := dirNode{}
+	for i := range 4 {
+		sub := dirNode{}
+		for j := range 5 {
+			leaf := dirNode{}
+			for k := range 6 {
+				leaf[fmt.Sprintf("f%d.js", k)] = strings.Repeat("x", 10+i+j+k)
+			}
+			sub[fmt.Sprintf("p%d", j)] = leaf
+		}
+		base[fmt.Sprintf("d%d", i)] = sub
+	}
+	var commits []gitpack.SHA
+	cur := base
+	for step := range steps {
+		cur = cur.clone()
+		for range 1 + r.IntN(3) {
+			d := randomDir(&cur, r)
+			switch r.IntN(4) {
+			case 0:
+				d[fmt.Sprintf("new%d.txt", r.IntN(1000))] = strings.Repeat("n", r.IntN(300))
+			case 1:
+				d[fmt.Sprintf("nd%d", r.IntN(5))] = dirNode{"inner": strings.Repeat("i", r.IntN(50))}
+			case 2:
+				for k := range d {
+					delete(d, k)
+					break
+				}
+			default:
+				for k, v := range d {
+					if _, ok := v.(string); ok {
+						d[k] = strings.Repeat("m", r.IntN(500)) + fmt.Sprint(step)
+						break
+					}
+				}
+			}
+		}
+		var objs []gitpack.Object
+		tree := putDir(&objs, cur)
+		body := fmt.Sprintf("tree %s\n", tree)
+		if len(commits) > 0 {
+			body += fmt.Sprintf("parent %s\n", commits[len(commits)-1])
+		}
+		body += fmt.Sprintf("author a <a@x> %d +0000\ncommitter a <a@x> %d +0000\n\nstep %d\n", 1700000000+step, 1700000000+step, step)
+		c := gitpack.Object{Type: gitpack.Commit, Data: []byte(body)}
+		objs = append(objs, c)
+		if _, err := w.svc.PutObjects(t.Context(), repo, objs); err != nil {
+			t.Fatal(err)
+		}
+		commits = append(commits, gitpack.Hash(c.Type, c.Data))
+	}
+	return commits
+}
+
+func commitTree(t *testing.T, w *world, commit gitpack.SHA) gitpack.SHA {
+	t.Helper()
+	info, err := w.svc.Commit(t.Context(), repo, commit, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Tree
+}
+
+func TestADerivedTreeIndexEqualsTheIndexBuiltFromAllTheTrees(t *testing.T) {
+	t.Parallel()
+	for seed := range uint64(4) {
+		w := newWorld(t)
+		commits := treeHistory(t, w, rand.New(rand.NewPCG(seed, 5)), 12)
+		for i, c := range commits {
+			if i > 0 && commitTree(t, w, commits[i-1]) != commitTree(t, w, c) {
+				prev := commitTree(t, w, commits[i-1])
+				b, err := store.TreeIndexBytes(w.svc, repo, commits[i-1], false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !w.svc.KeepTreeIndexForTest(repo, prev, b) {
+					t.Fatal("the index of the parent was not kept")
+				}
+				derived, err := store.TreeIndexBytes(w.svc, repo, c, true)
+				if err != nil || derived == nil {
+					t.Fatalf("seed %d step %d: derive = %d bytes, %v", seed, i, len(derived), err)
+				}
+				full, err := store.TreeIndexBytes(w.svc, repo, c, false)
+				if err != nil || !bytes.Equal(derived, full) {
+					t.Fatalf("seed %d step %d: the derived index differs from the full one (%v)", seed, i, err)
+				}
+			}
+		}
+	}
+}
+
+type indexReads struct {
+	bucket.Store
+	big atomic.Int64
+}
+
+func (b *indexReads) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	if strings.Contains(key, "/trees/") && n >= 1<<20 {
+		b.big.Add(1)
+	}
+	return b.Store.GetRange(ctx, key, off, n)
+}
+
+func TestTheMoveOfARefKeepsTheTreeIndexAndAFreshReaderReadsOneObject(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	commits := treeHistory(t, w, rand.New(rand.NewPCG(1, 2)), 4)
+	reads := &indexReads{Store: w.spy}
+	svc := newService(w, reads)
+	for i, c := range commits {
+		svc.KeepWalk(repo, "main", int64(i+1), c)
+		svc.WaitKept()
+	}
+	if got := reads.big.Load(); got != int64(len(commits)-1) {
+		t.Fatalf("the precompute read %d kept indexes, want one of the parent for each move after the first", got)
+	}
+	reader := newService(w, w.spy)
+	tree := commitTree(t, w, commits[3])
+	before := w.spy.reads.Load()
+	b, err := reader.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil })
+	if err != nil || w.spy.reads.Load()-before != 1 {
+		t.Fatalf("a fresh read of the index made %d bucket reads, %v, want 1", w.spy.reads.Load()-before, err)
+	}
+	ix, err := treeindex.Open(b)
+	if err == nil {
+		_, err = ix.Trees(tree)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.TreeIndex(t.Context(), repo, gitpack.Hash(gitpack.Tree, []byte("absent")), func(int64) error { return nil }); err == nil {
+		t.Fatal("an index of a missing tree was returned")
+	}
+}
+
+func TestTreeIndexesBuiltOnRequestStayAtTheRetentionBound(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	commits := treeHistory(t, w, rand.New(rand.NewPCG(4, 4)), 3*store.WalkRetention/2)
+	svc := newService(w, w.spy)
+	count := func() int {
+		names, err := w.mem.List(t.Context(), "repos/native/", "", 10000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, k := range names {
+			if strings.Contains(k, "/trees/") {
+				n++
+			}
+		}
+		return n
+	}
+	for _, c := range commits {
+		if _, err := svc.TreeIndex(t.Context(), repo, commitTree(t, w, c), func(int64) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		svc.WaitKept()
+		if got := count(); got > store.WalkRetention {
+			t.Fatalf("%d indexes kept, want at most %d", got, store.WalkRetention)
+		}
+	}
+}
+
+func TestATreeWithVeryLongNamesGetsNoIndexAndTheMemoryStaysBounded(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	blob := gitpack.Object{Type: gitpack.Blob, Data: []byte("x")}
+	objs := []gitpack.Object{blob}
+	var top []treeindex.Entry
+	for i := range 100 {
+		var es []treeindex.Entry
+		for j := range 1000 {
+			es = append(es, treeindex.Entry{Name: fmt.Sprintf("%0230d", j) + fmt.Sprint(i), Mode: 0o100644, ID: gitpack.Hash(blob.Type, blob.Data)})
+		}
+		data := treeindex.TreeBytes(es)
+		objs = append(objs, gitpack.Object{Type: gitpack.Tree, Data: data})
+		top = append(top, treeindex.Entry{Name: fmt.Sprint("d", i), Mode: 0o40000, ID: gitpack.Hash(gitpack.Tree, data)})
+	}
+	data := treeindex.TreeBytes(top)
+	objs = append(objs, gitpack.Object{Type: gitpack.Tree, Data: data})
+	tree := gitpack.Hash(gitpack.Tree, data)
+	if _, err := w.svc.PutObjects(t.Context(), repo, objs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil }); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("an index of 25 MiB of tree objects: %v, want ErrNotFound", err)
+	}
+}
+
+func TestABuildThatFindsTheBudgetSpentFailsAtOnceAndWorksOnceMemoryIsFree(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	commits := treeHistory(t, w, rand.New(rand.NewPCG(6, 6)), 2)
+	tree := commitTree(t, w, commits[1])
+	release, err := w.svc.Reserve(t.Context(), store.MemoryBudget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 8)
+	for range 8 {
+		go func() {
+			_, err := w.svc.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil })
+			done <- err
+		}()
+	}
+	for range 8 {
+		if err := <-done; err == nil {
+			t.Fatal("an index was built with no memory left in the budget")
+		}
+	}
+	release()
+	if _, err := w.svc.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil }); err != nil {
+		t.Fatalf("after the memory was freed: %v", err)
+	}
+}

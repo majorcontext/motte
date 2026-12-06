@@ -56,3 +56,24 @@ func PendingTip(s *Service, repo Repo, ref string) (gitpack.SHA, bool) {
 	j, ok := s.prePending[repo.String()+"\x00"+ref]
 	return j.tip, ok
 }
+
+// TreeIndexBytes is the index of the tree of a commit, derived from the kept index of the tree of its parent, or built
+// from all the trees.
+func TreeIndexBytes(s *Service, repo Repo, commit gitpack.SHA, derive bool) ([]byte, error) {
+	ctx := context.Background()
+	ensure := func(int64) error { return nil }
+	info, err := s.Commit(ctx, repo, commit, nil)
+	if err != nil {
+		return nil, err
+	}
+	if derive {
+		return s.deriveTreeIndex(ctx, repo, info, ensure)
+	}
+	return s.buildTreeIndex(ctx, repo, info.Tree, ensure)
+}
+
+// KeepTreeIndexForTest stores the index of the tree now, and reports whether it is kept.
+func (s *Service) KeepTreeIndexForTest(repo Repo, tree gitpack.SHA, b []byte) bool {
+	key, err := treeKey(repo, tree)
+	return err == nil && s.createFenced(repo, key, b, "tree index")
+}

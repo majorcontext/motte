@@ -23,6 +23,7 @@ import (
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/client"
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/treeindex"
 	"github.com/majorcontext/motte/internal/vfs/tel"
 	volattr "github.com/majorcontext/motte/volume"
 )
@@ -200,6 +201,40 @@ func (s *HTTPStore) TreeBulk(ctx context.Context, sha gitpack.SHA, maxEntries in
 		trees = append(trees, t)
 	}
 	return trees, nil
+}
+
+// TreeIndex reads the index of the tree as one object and checks it against the tree: every tree id in it must be
+// the hash of its entries, and the root the one that is asked for. Any failure leaves the caller to read the trees in
+// bulk.
+func (s *HTTPStore) TreeIndex(ctx context.Context, root gitpack.SHA) ([]*Tree, error) {
+	ctx, cl := s.begin(ctx, "vcs.client.tree_index", "/v1/vcs/tree-index/{sha}")
+	b, err := s.c().TreeIndex(ctx, root.String(), treeindex.MaxObject)
+	cl.in.Add(int64(len(b)))
+	var out []*Tree
+	if err == nil {
+		var ix *treeindex.Index
+		if ix, err = treeindex.Open(b); err == nil {
+			var ts []treeindex.Tree
+			if ts, err = ix.Trees(root); err == nil {
+				for _, t := range ts {
+					es := make([]Entry, len(t.Entries))
+					for i, e := range t.Entries {
+						es[i] = Entry{Name: e.Name, Mode: e.Mode, SHA: e.ID, Size: e.Size}
+					}
+					out = append(out, NewTree(t.ID, es))
+				}
+			}
+		}
+	}
+	entries := 0
+	for _, t := range out {
+		entries += len(t.Entries)
+	}
+	cl.span.SetAttributes(attribute.Int("trees", len(out)))
+	if err = cl.end(ctx, entries, err); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func decodeTree(vt api.Tree) (*Tree, error) {

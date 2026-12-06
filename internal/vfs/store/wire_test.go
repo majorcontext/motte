@@ -57,6 +57,9 @@ func TestHTTPStoreSpeaksTheStoreWire(t *testing.T) {
 	if err != nil || len(trees) != 1 || len(trees[0].Entries) != 1 || trees[0].Entries[0].Name != "a.txt" || trees[0].Entries[0].SHA != blobSHA {
 		t.Fatalf("TreeBulk = %+v %v", trees, err)
 	}
+	if idx, err := st.TreeIndex(ctx, treeSHA); err != nil || len(idx) != 1 || idx[0].SHA != treeSHA || idx[0].Entries[0] != trees[0].Entries[0] {
+		t.Fatalf("TreeIndex = %+v %v, want the trees of TreeBulk", idx, err)
+	}
 	if blobs, err := st.Blobs(ctx, []gitpack.SHA{blobSHA}); err != nil || string(blobs[0]) != "hello\n" {
 		t.Fatalf("Blobs = %q %v", blobs, err)
 	}

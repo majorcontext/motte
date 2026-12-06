@@ -200,3 +200,36 @@ func TestPrefetchBlobsReportsASkippedBlobAndStopsCollectingAtTheEntryLimit(t *te
 		t.Errorf("a batch that fell back to its first blob = %+v, %v, want 1 blob and an incomplete run", got, err)
 	}
 }
+
+type indexStore struct {
+	*memStore
+	err     error
+	indexed int
+}
+
+func (s *indexStore) TreeIndex(ctx context.Context, root gitpack.SHA) ([]*store.Tree, error) {
+	s.indexed++
+	if s.err != nil {
+		return nil, s.err
+	}
+	ts, err := s.memStore.TreeBulk(ctx, root, 1<<20)
+	s.memStore.calls--
+	return ts, err
+}
+
+func TestPrefetchTreesReadsTheIndexAndFallsBackToBulkWhenItFails(t *testing.T) {
+	t.Parallel()
+	for name, failure := range map[string]error{"index": nil, "no index": errors.New("no index")} {
+		m := newMemStore()
+		root := m.dir("", m.dir("a", m.file("x", "1")), m.dir("b", m.file("y", "2")))
+		st := &indexStore{memStore: m, err: failure}
+		c := store.NewCache(st, t.TempDir())
+		got, err := c.PrefetchTrees(t.Context(), root.SHA, 1000)
+		if err != nil || !got.Complete || got.Trees != 3 || st.indexed != 1 {
+			t.Fatalf("%s: prefetch = %+v, %v, index calls %d", name, got, err, st.indexed)
+		}
+		if bulk := m.calls; (failure == nil) != (bulk == 0) {
+			t.Fatalf("%s: %d bulk calls, want none exactly when the index served", name, bulk)
+		}
+	}
+}

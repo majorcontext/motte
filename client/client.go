@@ -195,6 +195,24 @@ func (c *Client) Trees(ctx context.Context, sha string, maxEntries int) (api.Tre
 	return out, err
 }
 
+// TreeIndex returns the index of the tree: the object that internal/treeindex reads. A service without the route
+// answers 404 or 405, which is an error for the caller to read as no index.
+func (c *Client) TreeIndex(ctx context.Context, tree string, max int64) ([]byte, error) {
+	resp, err := c.send(ctx, http.MethodGet, "/v1/vcs/tree-index"+segs(tree), nil, 0, "")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, ErrObjectTooLarge
+	}
+	return b, nil
+}
+
 // Blobs returns the contents of the blobs, in the order of shas.
 func (c *Client) Blobs(ctx context.Context, shas []string) ([][]byte, error) {
 	var out api.Blobs

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/treeindex"
 	"github.com/majorcontext/motte/meta"
 )
 
@@ -296,12 +297,20 @@ func (s *Service) rememberWalk(repo Repo, key string, a walkAnswer, gen uint64) 
 }
 
 func (s *Service) keepWalk(repo Repo, key string, a walkAnswer, gen uint64) {
+	if s.createFenced(repo, key, encodeWalk(a, s.clk.Now()), "commit walk") {
+		s.keepWalkInMemory(key, a, gen)
+	}
+}
+
+// createFenced creates the kept object and reports whether it is kept: a failure to create it, and a repository that
+// does not exist after the create, leave nothing behind.
+func (s *Service) createFenced(repo Repo, key string, data []byte, what string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), blockTimeout)
 	defer cancel()
-	created, err := s.st.Create(ctx, key, encodeWalk(a, s.clk.Now()))
+	created, err := s.st.Create(ctx, key, data)
 	if err != nil {
-		s.logger.Warn("a commit walk was not kept", "error", err.Error())
-		return
+		s.logger.Warn("a "+what+" was not kept", "error", err.Error())
+		return false
 	}
 	// BeginDelete changes no row for a key that is no retired file and fails with ErrRepoDeleted for a deleted
 	// repository on every backend: the one read-only fence of the PackIndex seam.
@@ -311,15 +320,15 @@ func (s *Service) keepWalk(repo Repo, key string, a walkAnswer, gen uint64) {
 			clean, cancel := context.WithTimeout(context.Background(), blockTimeout)
 			defer cancel()
 			if derr := s.deleteKey(clean, key); derr != nil {
-				s.logger.Warn("a commit walk of an unchecked repository was not removed", "error", derr.Error())
+				s.logger.Warn("a "+what+" of an unchecked repository was not removed", "error", derr.Error())
 			}
 		}
 		if errors.Is(err, meta.ErrRepoDeleted) {
 			s.Forget(repo, nil)
 		}
-		return
+		return false
 	}
-	s.keepWalkInMemory(key, a, gen)
+	return true
 }
 
 func (s *Service) dropWalk(ctx context.Context, name string) {
@@ -331,10 +340,21 @@ func (s *Service) dropWalk(ctx context.Context, name string) {
 // pruneWalks deletes the kept walks of the repository that are older than walkMemoAge, and the oldest ones beyond
 // walkMemoMax. A failure is logged and the next pass tries again: the kept walks are an optimisation.
 func (s *Service) pruneWalks(ctx context.Context, repo Repo) {
+	s.pruneKept(ctx, repo, "walks", walkHeader, func(b []byte) (time.Time, bool) { at, _, ok := walkHead(b); return at, ok })
+	s.pruneKept(ctx, repo, "trees", treeindex.HeaderLen, treeHead)
+}
+
+func treeHead(b []byte) (time.Time, bool) {
+	at, _, _, err := treeindex.Head(b)
+	return at, err == nil
+}
+
+func (s *Service) pruneKept(ctx context.Context, repo Repo, dir string, headLen int, headAt func([]byte) (time.Time, bool)) {
 	prefix, err := repoPrefix(repo)
 	if err != nil {
 		return
 	}
+	cursor := prefix + "/" + dir
 	type memo struct {
 		name string
 		at   time.Time
@@ -342,18 +362,18 @@ func (s *Service) pruneWalks(ctx context.Context, repo Repo) {
 	var keep []memo
 	now := s.clk.Now()
 	s.mu.Lock()
-	after := s.pruned[prefix]
-	delete(s.pruned, prefix)
+	after := s.pruned[cursor]
+	delete(s.pruned, cursor)
 	s.mu.Unlock()
 	for range walkPrunePages {
-		names, err := s.st.List(ctx, prefix+"/walks/", after, 1000)
+		names, err := s.st.List(ctx, cursor+"/", after, 1000)
 		if err != nil {
 			s.logger.Warn("the kept commit walks were not listed", "error", err.Error())
 			return
 		}
 		for _, n := range names {
-			head, err := s.st.GetRange(ctx, n, 0, walkHeader)
-			at, _, ok := walkHead(head)
+			head, err := s.st.GetRange(ctx, n, 0, int64(headLen))
+			at, ok := headAt(head)
 			if err != nil || !ok || now.Sub(at) > walkMemoAge {
 				s.dropWalk(ctx, n)
 				continue
@@ -375,7 +395,7 @@ func (s *Service) pruneWalks(ctx context.Context, repo Repo) {
 		s.pruned = map[string]string{}
 	}
 	if len(s.pruned) < walkPruneRepos {
-		s.pruned[prefix] = after
+		s.pruned[cursor] = after
 	}
 	s.mu.Unlock()
 }

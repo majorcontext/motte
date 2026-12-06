@@ -58,7 +58,7 @@ func (c *Cache) PrefetchTrees(ctx context.Context, root gitpack.SHA, maxEntries 
 	loaded := 0
 	if !c.treesCached(root) {
 		out.Calls++
-		ts, err := c.Store.TreeBulk(ctx, root, maxEntries)
+		ts, err := c.firstTrees(ctx, root, maxEntries)
 		if err != nil {
 			return out, err
 		}
@@ -104,6 +104,31 @@ func (c *Cache) PrefetchTrees(ctx context.Context, root gitpack.SHA, maxEntries 
 	}
 	out.Complete = true
 	return out, nil
+}
+
+// TreeIndexer is a store that serves the trees of a commit as one checked object.
+type TreeIndexer interface {
+	TreeIndex(ctx context.Context, root gitpack.SHA) ([]*Tree, error)
+}
+
+// firstTrees reads the trees below root from the index when the store has one that holds at most maxEntries entries,
+// and in bulk otherwise.
+func (c *Cache) firstTrees(ctx context.Context, root gitpack.SHA, maxEntries int) ([]*Tree, error) {
+	if ix, ok := c.Store.(TreeIndexer); ok {
+		ts, err := ix.TreeIndex(ctx, root)
+		if err == nil {
+			n := 0
+			for _, t := range ts {
+				n += len(t.Entries)
+			}
+			if n <= maxEntries {
+				return ts, nil
+			}
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return c.Store.TreeBulk(ctx, root, maxEntries)
 }
 
 func (c *Cache) treesCached(root gitpack.SHA) bool {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/treeindex"
 )
 
 // The inputs of the walk that a client asks for by default, and the only ones that the service computes before a
@@ -87,6 +88,7 @@ func (s *Service) precomputeWalks() {
 		s.preBusy[key] = true
 		s.preMu.Unlock()
 		s.precomputeWalk(job)
+		s.precomputeTree(job)
 		s.preMu.Lock()
 		delete(s.preBusy, key)
 		s.preMu.Unlock()
@@ -140,14 +142,14 @@ func (s *Service) precomputeWalk(job walkJob) {
 	}
 	if ok {
 		s.keepWalk(job.repo, key, a, gen)
-		s.pruneAfterKeep(ctx, job.repo)
+		s.pruneAfterKeep(ctx, job.repo, "walks")
 	}
 }
 
 // pruneAfterKeep prunes on the first kept walk of a repository in the process, which also covers walks that an earlier
 // process left, and then on every walkPruneEvery of them, as maintenance is off by default.
-func (s *Service) pruneAfterKeep(ctx context.Context, repo Repo) {
-	name := repo.String()
+func (s *Service) pruneAfterKeep(ctx context.Context, repo Repo, kind string) {
+	name := repo.String() + "\x00" + kind
 	s.preMu.Lock()
 	n, seen := s.preKept[name]
 	if !seen && len(s.preKept) >= walkSeenMax {
@@ -157,7 +159,7 @@ func (s *Service) pruneAfterKeep(ctx context.Context, repo Repo) {
 	due := !seen || s.preKept[name] == 0
 	s.preMu.Unlock()
 	if due {
-		s.pruneWalks(ctx, repo)
+		s.pruneKept(ctx, repo, kind, kindHeader[kind].len, kindHeader[kind].at)
 	}
 }
 
@@ -219,4 +221,12 @@ func (s *Service) StopKept() {
 	s.preOrder = nil
 	s.preMu.Unlock()
 	s.clk.AfterFunc(walkStopGrace, s.preStop)
+}
+
+var kindHeader = map[string]struct {
+	len int
+	at  func([]byte) (time.Time, bool)
+}{
+	"walks": {walkHeader, func(b []byte) (time.Time, bool) { at, _, ok := walkHead(b); return at, ok }},
+	"trees": {treeindex.HeaderLen, treeHead},
 }

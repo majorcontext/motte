@@ -20,6 +20,7 @@ type objects interface {
 	CommitWalk(ctx context.Context, repo store.Repo, sha gitpack.SHA, limit int, maxBytes int64, grow func(held, footprint int64) error) ([]store.RawCommit, error)
 	WaitKept()
 	StopKept()
+	TreeIndex(ctx context.Context, repo store.Repo, tree gitpack.SHA, ensure func(int64) error) ([]byte, error)
 	KeepWalk(repo store.Repo, ref string, gen int64, tip gitpack.SHA)
 	Blobs(ctx context.Context, repo store.Repo, shas []gitpack.SHA, grow func(size int64) error) ([][]byte, error)
 	BlobsEach(ctx context.Context, repo store.Repo, shas []gitpack.SHA, grow func(size int64) error, fn func(sha gitpack.SHA, data []byte) error) error
