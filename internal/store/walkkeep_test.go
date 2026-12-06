@@ -38,9 +38,9 @@ type walkReads struct {
 }
 
 func (b *walkReads) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
-	if strings.Contains(key, "/walks/") {
+	if strings.Contains(key, "/walks/") && n >= 1<<10 {
 		b.n.Add(1)
-	} else if n >= 64<<10 {
+	} else if !strings.Contains(key, "/walks/") && n >= 64<<10 {
 		b.wide.Add(1)
 	}
 	return b.Store.GetRange(ctx, key, off, n)
@@ -162,4 +162,62 @@ func TestRapidMovesOfOneRefKeepTheFirstAndTheNewestTip(t *testing.T) {
 			t.Errorf("no walk kept for %s: %v", sha, names)
 		}
 	}
+}
+
+func TestPrecomputedWalksStayAtTheRetentionBoundWithoutMaintenance(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	shas := commitChain(t, w, 3*store.WalkRetention, 20)
+	svc := newService(w, w.spy)
+	for i, sha := range shas {
+		svc.KeepWalk(repo, "main", int64(i+1), sha)
+		svc.WaitKept()
+		if got := len(walkNames(t, w)); got > store.WalkRetention {
+			t.Fatalf("after %d moves %d walks are kept, want at most %d", i+1, got, store.WalkRetention)
+		}
+	}
+	if got := len(walkNames(t, w)); got < 32 {
+		t.Fatalf("%d walks kept, want the newest 32 at least", got)
+	}
+}
+
+func TestALateEnqueueOfAnOlderGenerationIsRefusedWhileANewerOneRuns(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	shas := commitChain(t, w, 8, 50)
+	g := &gatedPackBucket{Store: w.spy, reached: make(chan struct{}, 1), release: make(chan struct{})}
+	svc := newService(w, g)
+	svc.KeepWalk(repo, "main", 5, shas[5])
+	<-g.reached
+	svc.KeepWalk(repo, "main", 4, shas[4])
+	close(g.release)
+	svc.WaitKept()
+	svc.KeepWalk(repo, "main", 3, shas[3])
+	svc.WaitKept()
+	names := strings.Join(walkNames(t, w), " ")
+	if !strings.Contains(names, shas[5].String()) || strings.Contains(names, shas[4].String()) || strings.Contains(names, shas[3].String()) {
+		t.Fatalf("kept %s, want only the walk of generation 5", names)
+	}
+}
+
+func TestAnOlderGenerationNeverReplacesAQueuedNewerOneAfterTheHighWaterMapIsCleared(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	shas := commitChain(t, w, 8, 50)
+	g := &gatedPackBucket{Store: w.spy, reached: make(chan struct{}, 2), release: make(chan struct{})}
+	svc := newService(w, g)
+	svc.KeepWalk(repo, "main", 1, shas[1])
+	svc.KeepWalk(repo, "other", 1, shas[1])
+	<-g.reached
+	svc.KeepWalk(repo, "dev", 7, shas[7])
+	for i := range 4200 {
+		svc.KeepWalk(repo, fmt.Sprintf("filler%d", i), 1, shas[1])
+	}
+	svc.KeepWalk(repo, "dev", 6, shas[6])
+	if tip, ok := store.PendingTip(svc, repo, "dev"); !ok || tip != shas[7] {
+		t.Fatalf("queued tip of dev = %v, %v, want the newer generation 7", tip, ok)
+	}
+	svc.StopKept()
+	close(g.release)
+	svc.WaitKept()
 }

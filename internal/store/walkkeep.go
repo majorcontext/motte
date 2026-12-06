@@ -23,6 +23,9 @@ const (
 	walkPrecomputers  = 2
 	walkPrecomputeFor = 2 * time.Minute
 	walkPrecomputeMem = 1 << 20
+	walkPruneEvery    = 16
+	walkSeenMax       = 4096
+	walkStopGrace     = 5 * time.Second
 )
 
 type walkJob struct {
@@ -32,7 +35,7 @@ type walkJob struct {
 }
 
 // KeepWalk asks for the default walk of tip, the new value of ref of repo at generation gen, to be computed and kept in the background.
-// A request for a ref that a job already holds replaces its tip unless its generation is older, so a burst of moves leaves one job with the newest
+// A request for a ref that a job already holds replaces its tip, and a request with a generation older than one that the service has seen for the ref is refused, so a burst of moves leaves one job with the newest
 // tip, and a ref has one job running at a time, so the walk of a tip finds the kept walk of its parent. The queue is bounded: a request that finds it full is dropped, which costs the first reader a walk and nothing
 // else. It never blocks and never fails.
 func (s *Service) KeepWalk(repo Repo, ref string, gen int64, tip gitpack.SHA) {
@@ -42,6 +45,13 @@ func (s *Service) KeepWalk(repo Repo, ref string, gen int64, tip gitpack.SHA) {
 	if s.preClosed {
 		return
 	}
+	if gen < s.preSeen[key] {
+		return
+	}
+	if len(s.preSeen) >= walkSeenMax {
+		clear(s.preSeen)
+	}
+	s.preSeen[key] = gen
 	if cur, queued := s.prePending[key]; queued {
 		if gen >= cur.gen {
 			s.prePending[key] = walkJob{repo, tip, gen}
@@ -130,6 +140,24 @@ func (s *Service) precomputeWalk(job walkJob) {
 	}
 	if ok {
 		s.keepWalk(job.repo, key, a, gen)
+		s.pruneAfterKeep(ctx, job.repo)
+	}
+}
+
+// pruneAfterKeep prunes on the first kept walk of a repository in the process, which also covers walks that an earlier
+// process left, and then on every walkPruneEvery of them, as maintenance is off by default.
+func (s *Service) pruneAfterKeep(ctx context.Context, repo Repo) {
+	name := repo.String()
+	s.preMu.Lock()
+	n, seen := s.preKept[name]
+	if !seen && len(s.preKept) >= walkSeenMax {
+		clear(s.preKept)
+	}
+	s.preKept[name] = (n + 1) % walkPruneEvery
+	due := !seen || s.preKept[name] == 0
+	s.preMu.Unlock()
+	if due {
+		s.pruneWalks(ctx, repo)
 	}
 }
 
@@ -181,13 +209,14 @@ func (s *Service) deriveWalk(ctx context.Context, gen uint64, job walkJob, limit
 // WaitKept waits until the walks that the service keeps in the background, and the walks that it precomputes, are stored.
 func (s *Service) WaitKept() { s.keepers.Wait() }
 
-// StopKept makes KeepWalk refuse new work, drops the queued computations and cancels the running ones, so a service
-// that shuts down waits only for the computations to notice. A walk that a request keeps is not affected.
+// StopKept makes KeepWalk refuse new work, drops the queued computations and cancels the running ones after a grace time, so a service
+// that shuts down waits for the computations that are about to end and not for the queue. A call that is cut off in the middle
+// of a metadata write can leave the store busy, which the grace time avoids. A walk that a request keeps is not affected.
 func (s *Service) StopKept() {
 	s.preMu.Lock()
 	s.preClosed = true
 	s.prePending = map[string]walkJob{}
 	s.preOrder = nil
 	s.preMu.Unlock()
-	s.preStop()
+	s.clk.AfterFunc(walkStopGrace, s.preStop)
 }

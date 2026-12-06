@@ -46,3 +46,13 @@ func WalkBytes(s *Service, repo Repo, tip gitpack.SHA, limit int, maxBytes int64
 	}
 	return encodeWalk(a, time.Time{}), ok, err
 }
+
+const WalkRetention = walkMemoMax + walkPruneEvery
+
+// PendingTip is the tip of the queued job of the ref, and whether there is one.
+func PendingTip(s *Service, repo Repo, ref string) (gitpack.SHA, bool) {
+	s.preMu.Lock()
+	defer s.preMu.Unlock()
+	j, ok := s.prePending[repo.String()+"\x00"+ref]
+	return j.tip, ok
+}
