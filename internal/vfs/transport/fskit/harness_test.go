@@ -36,7 +36,7 @@ const (
 type faultDisk struct {
 	upperstore.Disk
 	mode atomic.Int32
-	// failAt fails every segment flush from the failAt-th on. Zero never fails.
+	// A failAt of zero fails no flush.
 	failAt, syncs atomic.Int32
 }
 
@@ -66,8 +66,7 @@ type daemon struct {
 	srv  *fskit.Server
 	disk *faultDisk
 	sock string
-	// big receives when the server starts to write a frame of 1 MiB or more.
-	big chan struct{}
+	big  chan struct{}
 }
 
 type spyListener struct {
@@ -136,21 +135,19 @@ func (d *daemon) dial() net.Conn {
 	return c
 }
 
-// rawFrame builds a frame with no limit check, to send what a faulty client would.
+// rawFrame skips the limits of fskitwire.WriteFrame, so a test can send a frame that a faulty client would.
 func rawFrame(header, body []byte) []byte {
 	b := binary.BigEndian.AppendUint32(nil, uint32(4+len(header)+len(body)))
 	b = binary.BigEndian.AppendUint32(b, uint32(len(header)))
 	return append(append(b, header...), body...)
 }
 
-// client is the test side of the socket: it keeps ids, and it matches answers to requests in any order.
 type client struct {
 	t       *testing.T
 	c       net.Conn
 	next    uint64
 	pending chan map[uint64]chan reply
-	// ended closes when the connection no longer yields answers.
-	ended chan struct{}
+	ended   chan struct{}
 }
 
 type reply struct {
@@ -188,7 +185,6 @@ func (cl *client) readLoop() {
 	}
 }
 
-// start sends a request and returns the channel of its answer.
 func (cl *client) start(req fskitwire.Request, body []byte) <-chan reply {
 	cl.t.Helper()
 	p := <-cl.pending
@@ -228,7 +224,6 @@ func (cl *client) hello() {
 
 func (r reply) node() uint64 { return uint64(r.hdr["node"].(float64)) }
 
-// wait returns the answer of a request, and fails the test when none comes.
 func wait(t *testing.T, ch <-chan reply) reply {
 	t.Helper()
 	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)

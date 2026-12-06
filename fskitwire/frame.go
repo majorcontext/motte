@@ -1,6 +1,4 @@
-// Package fskitwire is the protocol between motte-vfsd and the Swift module of the FSKit transport: the frame
-// codec, the requests and answers, and the error names. It is the one definition; the daemon, the Go test client
-// and the fixtures of testdata/fskit use it.
+// Package fskitwire is the protocol between motte-vfsd and the Swift module of the FSKit transport.
 package fskitwire
 
 import (
@@ -23,7 +21,7 @@ var (
 	ErrMalformed     = errors.New("fskitwire: malformed frame")
 )
 
-// WriteFrame writes one frame. It writes nothing when a limit fails.
+// WriteFrame writes nothing when a limit fails, so a refused frame leaves the stream in step.
 func WriteFrame(w io.Writer, header, body []byte) error {
 	switch {
 	case len(body) > MaxBody:
@@ -38,8 +36,7 @@ func WriteFrame(w io.Writer, header, body []byte) error {
 	return err
 }
 
-// ReadFrame reads one frame. A frame over the limit is refused after four bytes, and the stream is no longer in
-// step. A body over the limit is read whole and refused with its header, so the stream stays in step.
+// ReadFrame leaves the stream out of step after a frame over the limit, and in step after a body over the limit.
 func ReadFrame(r io.Reader) (header, body []byte, err error) {
 	var n [4]byte
 	if _, err = io.ReadFull(r, n[:]); err != nil {
