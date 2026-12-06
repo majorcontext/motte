@@ -1,0 +1,320 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000000000000000000001 /* MotteApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* MotteApp.swift */; };
+		A10000000000000000000002 /* MotteFSExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* MotteFSExtension.swift */; };
+		A10000000000000000000003 /* MotteFSKitV1 in Frameworks */ = {isa = PBXBuildFile; productRef = A60000000000000000000001 /* MotteFSKitV1 */; };
+		A10000000000000000000004 /* MotteFS.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* MotteFS.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		A30000000000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A90000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A40000000000000000000002;
+			remoteInfo = MotteFS;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		A50000000000000000000001 /* Embed ExtensionKit Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(EXTENSIONS_FOLDER_PATH)";
+			dstSubfolderSpec = 16;
+			files = (
+				A10000000000000000000004 /* MotteFS.appex in Embed ExtensionKit Extensions */,
+			);
+			name = "Embed ExtensionKit Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		A20000000000000000000001 /* MotteApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotteApp.swift; sourceTree = "<group>"; };
+		A20000000000000000000002 /* MotteFSExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotteFSExtension.swift; sourceTree = "<group>"; };
+		A20000000000000000000003 /* Motte.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Motte.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000000000000000000004 /* MotteFS.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.extensionkit-extension"; includeInIndex = 0; path = MotteFS.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000000000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A20000000000000000000006 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A20000000000000000000007 /* MotteFS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MotteFS.entitlements; sourceTree = "<group>"; };
+		A20000000000000000000008 /* Shared.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Shared.xcconfig; sourceTree = "<group>"; };
+		A20000000000000000000009 /* MotteFSKit */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = MotteFSKit; path = MotteFSKit; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A70000000000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A70000000000000000000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000003 /* MotteFSKitV1 in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A80000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				A80000000000000000000002 /* Config */,
+				A80000000000000000000003 /* Motte */,
+				A80000000000000000000004 /* MotteFS */,
+				A20000000000000000000009 /* MotteFSKit */,
+				A80000000000000000000005 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A80000000000000000000002 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				A20000000000000000000008 /* Shared.xcconfig */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		A80000000000000000000003 /* Motte */ = {
+			isa = PBXGroup;
+			children = (
+				A20000000000000000000001 /* MotteApp.swift */,
+				A20000000000000000000005 /* Info.plist */,
+			);
+			path = Motte;
+			sourceTree = "<group>";
+		};
+		A80000000000000000000004 /* MotteFS */ = {
+			isa = PBXGroup;
+			children = (
+				A20000000000000000000002 /* MotteFSExtension.swift */,
+				A20000000000000000000006 /* Info.plist */,
+				A20000000000000000000007 /* MotteFS.entitlements */,
+			);
+			path = MotteFS;
+			sourceTree = "<group>";
+		};
+		A80000000000000000000005 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A20000000000000000000003 /* Motte.app */,
+				A20000000000000000000004 /* MotteFS.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A40000000000000000000001 /* Motte */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AB0000000000000000000002 /* Build configuration list for PBXNativeTarget "Motte" */;
+			buildPhases = (
+				A90000000000000000000011 /* Sources */,
+				A70000000000000000000001 /* Frameworks */,
+				A50000000000000000000001 /* Embed ExtensionKit Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A30000000000000000000002 /* PBXTargetDependency */,
+			);
+			name = Motte;
+			productName = Motte;
+			productReference = A20000000000000000000003 /* Motte.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A40000000000000000000002 /* MotteFS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AB0000000000000000000003 /* Build configuration list for PBXNativeTarget "MotteFS" */;
+			buildPhases = (
+				A90000000000000000000012 /* Sources */,
+				A70000000000000000000002 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = MotteFS;
+			packageProductDependencies = (
+				A60000000000000000000001 /* MotteFSKitV1 */,
+			);
+			productName = MotteFS;
+			productReference = A20000000000000000000004 /* MotteFS.appex */;
+			productType = "com.apple.product-type.extensionkit-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A90000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+			};
+			buildConfigurationList = AB0000000000000000000001 /* Build configuration list for PBXProject "Motte" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A80000000000000000000001;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				A60000000000000000000002 /* XCLocalSwiftPackageReference "MotteFSKit" */,
+			);
+			productRefGroup = A80000000000000000000005 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A40000000000000000000001 /* Motte */,
+				A40000000000000000000002 /* MotteFS */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A90000000000000000000011 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000001 /* MotteApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A90000000000000000000012 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000002 /* MotteFSExtension.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A30000000000000000000002 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A40000000000000000000002 /* MotteFS */;
+			targetProxy = A30000000000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		AC0000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A20000000000000000000008 /* Shared.xcconfig */;
+			buildSettings = {
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		AC0000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A20000000000000000000008 /* Shared.xcconfig */;
+			buildSettings = {
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		AC0000000000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = Motte/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(MOTTE_APP_BUNDLE_ID)";
+				PRODUCT_NAME = Motte;
+			};
+			name = Debug;
+		};
+		AC0000000000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = Motte/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(MOTTE_APP_BUNDLE_ID)";
+				PRODUCT_NAME = Motte;
+			};
+			name = Release;
+		};
+		AC0000000000000000000005 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = MotteFS/MotteFS.entitlements;
+				INFOPLIST_FILE = MotteFS/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(MOTTE_EXTENSION_BUNDLE_ID)";
+				PRODUCT_NAME = MotteFS;
+			};
+			name = Debug;
+		};
+		AC0000000000000000000006 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = MotteFS/MotteFS.entitlements;
+				INFOPLIST_FILE = MotteFS/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(MOTTE_EXTENSION_BUNDLE_ID)";
+				PRODUCT_NAME = MotteFS;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AB0000000000000000000001 /* Build configuration list for PBXProject "Motte" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AC0000000000000000000001 /* Debug */,
+				AC0000000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AB0000000000000000000002 /* Build configuration list for PBXNativeTarget "Motte" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AC0000000000000000000003 /* Debug */,
+				AC0000000000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AB0000000000000000000003 /* Build configuration list for PBXNativeTarget "MotteFS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AC0000000000000000000005 /* Debug */,
+				AC0000000000000000000006 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A60000000000000000000002 /* XCLocalSwiftPackageReference "MotteFSKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = MotteFSKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A60000000000000000000001 /* MotteFSKitV1 */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MotteFSKitV1;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A90000000000000000000001 /* Project object */;
+}

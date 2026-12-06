@@ -1059,7 +1059,7 @@ The packages under `internal/vfs` pin the daemon over an in-memory upper directo
 
 ## macOS workspace
 
-This section specifies the workspace daemon for macOS. A macOS host has no overlayfs and no FUSE, so the daemon serves a merged file system itself and gives it to the kernel through Apple FSKit. The Go transport (`internal/vfs/transport/fskit` and the wire package `fskitwire`) and the Swift package `macos/MotteFSKit` are built. The host app, the extension bundle and the V3 adapter are not. The Linux path in Virtual workspace daemon does not change.
+This section specifies the workspace daemon for macOS. A macOS host has no overlayfs and no FUSE, so the daemon serves a merged file system itself and gives it to the kernel through Apple FSKit. The Go transport (`internal/vfs/transport/fskit` and the wire package `fskitwire`), the Swift package `macos/MotteFSKit`, the host app and the extension bundle are built. The V3 adapter is not. The Linux path in Virtual workspace daemon does not change.
 
 The decisions, in short:
 
@@ -1449,7 +1449,7 @@ The macOS tree lives in `macos/`:
 | `macos/MotteFSKit/` | The Swift package. Its targets are `FSKitWire` (the wire codec), `VolumeCore` (the core and the daemon connection) and `MotteFSKitV1` (the V1 adapter). The V3 adapter is planned. It builds with `swift build` and tests without FSKit, against the fixtures. |
 | `macos/Motte.xcodeproj` | The host app target `Motte.app` and the extension target `MotteFS.appex`. |
 | `macos/Config/Shared.xcconfig` | Committed settings: bundle identifiers, deployment target 26.0, hardened runtime. |
-| `macos/Local.xcconfig` | Not committed (an entry in `.gitignore`). It sets `DEVELOPMENT_TEAM` and `CODE_SIGN_IDENTITY`. `macos/Local.xcconfig.example` lists the names with no values. |
+| `macos/Local.xcconfig` | Not committed (an entry in `.gitignore`). It sets `DEVELOPMENT_TEAM`, `CODE_SIGN_IDENTITY` and `MOTTE_APP_GROUP` (the team-prefixed group name, which fills the extension entitlement and the Info.plist key `MotteAppGroup`). `macos/Local.xcconfig.example` lists the names with no values. |
 
 No committed file holds a team ID, an identity name or a certificate. A script or a command that signs takes them from `Local.xcconfig` or from the environment variables `MOTTE_TEAM_ID` and `MOTTE_SIGN_IDENTITY`.
 
