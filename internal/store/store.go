@@ -158,6 +158,7 @@ type Service struct {
 	// fillBlobs is the blobs that a bulk tree read gathers before it starts a fill of their sizes.
 	fillBlobs int
 	rcache    *rangeCache
+	warmChunk int
 	// rflight bounds the bytes of the bucket reads that outlive the requests that began them.
 	rflight        *semaphore.Weighted
 	readBudget     int64
@@ -296,7 +297,7 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 }
 
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
-	s := &Service{st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), rflight: semaphore.NewWeighted(DefaultReadBudget), readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
+	s := &Service{st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
 	for _, o := range opts {
 		o(s)
 	}
@@ -1027,6 +1028,26 @@ func parseCommitInfo(t gitpack.Type, d []byte) (CommitInfo, error) {
 // other in a pack, so one read serves many.
 const commitWalkWindow = 256 << 10
 
+// preloadLayers is the most layers that a walk loads at once before its first lookup.
+const preloadLayers = 16
+
+// preload starts to load the newest layers of the view together, and does not wait for them: a walk that needs a layer
+// joins the load that is under way, and a walk that does not need it is not held up by it. A layer that fails to load
+// fails the lookup that needs it.
+func (v *view) preload(ctx context.Context) {
+	go func() {
+		var g errgroup.Group
+		g.SetLimit(readWorkers)
+		for i := len(v.layers) - 1; i >= 0 && i >= len(v.layers)-preloadLayers; i-- {
+			g.Go(func() error {
+				_, _ = v.handle(ctx, i)
+				return nil
+			})
+		}
+		_ = g.Wait()
+	}()
+}
+
 // RawCommit is a commit as the object store holds it.
 type RawCommit struct {
 	SHA  gitpack.SHA
@@ -1045,6 +1066,8 @@ func (s *Service) CommitWalk(ctx context.Context, repo Repo, sha gitpack.SHA, li
 		return nil, err
 	}
 	v.window = commitWalkWindow
+	ctx = withWarm(ctx)
+	v.preload(ctx)
 	var out []RawCommit
 	seen := map[gitpack.SHA]bool{}
 	queue := []gitpack.SHA{sha}

@@ -2,15 +2,19 @@ package store_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/store"
 )
@@ -191,5 +195,103 @@ func TestCommitWalkReadsAHistoryInFewBucketReads(t *testing.T) {
 		if reads := w.spy.reads.Load() - before; reads > 6 {
 			t.Fatalf("newest first %v: a walk of 1000 commits made %d bucket reads, want a few: each read is a store round trip", newestFirst, reads)
 		}
+	}
+}
+
+func importCommits(t *testing.T, w *world, objs []gitpack.Object) {
+	t.Helper()
+	pack, idx, _ := gitpack.Build(objs)
+	sum := sha256.Sum256(pack)
+	if err := w.svc.ImportPack(t.Context(), repo, hex.EncodeToString(sum[:]), idx, pack); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func commitObjects(prefix string, n int) ([]gitpack.Object, []gitpack.SHA) {
+	tree := gitpack.Hash(gitpack.Tree, nil)
+	objs := make([]gitpack.Object, 0, n)
+	var shas []gitpack.SHA
+	for i := range n {
+		body := fmt.Sprintf("tree %s\n", tree)
+		if i > 0 {
+			body += fmt.Sprintf("parent %s\n", shas[i-1])
+		}
+		body += fmt.Sprintf("author a <a@x> %d +0000\ncommitter a <a@x> %d +0000\n\n%s%d %s\n", 1700000000+i, 1700000000+i, prefix, i, strings.Repeat("x", 300))
+		o := gitpack.Object{Type: gitpack.Commit, Data: []byte(body)}
+		objs = append(objs, o)
+		shas = append(shas, gitpack.Hash(o.Type, o.Data))
+	}
+	slices.Reverse(objs)
+	return objs, shas
+}
+
+func TestCommitWalkOverAMergedLayerReadsItsRecordsInFewBucketReads(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	history, shas := commitObjects("h", 1000)
+	other, _ := commitObjects("o", 9000)
+	importCommits(t, w, append(history, gitpack.Object{Type: gitpack.Tree}))
+	importCommits(t, w, other)
+	for range 3 {
+		if err := w.svc.Maintain(t.Context(), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	before := w.spy.reads.Load()
+	got, err := svc.CommitWalk(t.Context(), repo, shas[999], 1000, 4<<20, nil)
+	if err != nil || len(got) != 1000 {
+		t.Fatalf("walk: %d commits, %v", len(got), err)
+	}
+	if reads := w.spy.reads.Load() - before; reads > 8 {
+		t.Fatalf("a walk of 1,000 commits over a merged layer of 10,000 made %d bucket reads (layers %q), want a few: the records of the layer must be read whole, not a block of 7 KiB at a time", reads, w.classes())
+	}
+}
+
+type gaugeBucket struct {
+	bucket.Store
+	cur, most atomic.Int64
+}
+
+func (g *gaugeBucket) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	if strings.HasSuffix(key, ".pack") || n < 16<<10 {
+		return g.Store.GetRange(ctx, key, off, n)
+	}
+	now := g.cur.Add(n)
+	for {
+		m := g.most.Load()
+		if now <= m || g.most.CompareAndSwap(m, now) {
+			break
+		}
+	}
+	for range 200 {
+		runtime.Gosched()
+	}
+	defer g.cur.Add(-n)
+	return g.Store.GetRange(ctx, key, off, n)
+}
+
+func TestWarmReadsOfALayerStayInsideTheReadBudget(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	history, shas := commitObjects("h", 1000)
+	other, _ := commitObjects("o", 3000)
+	importCommits(t, w, append(history, gitpack.Object{Type: gitpack.Tree}))
+	importCommits(t, w, other)
+	for range 3 {
+		if err := w.svc.Maintain(t.Context(), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const chunkBlocks = 4
+	chunk := int64(chunkBlocks * 256 * 28)
+	g := &gaugeBucket{Store: w.spy}
+	svc := store.New(g, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithWarmChunkBlocks(chunkBlocks), store.WithRawReadBudget(3*chunk+chunk/2))
+	got, err := svc.CommitWalk(t.Context(), repo, shas[999], 1000, 4<<20, nil)
+	if err != nil || len(got) != 1000 {
+		t.Fatalf("walk: %d commits, %v", len(got), err)
+	}
+	if most := g.most.Load(); most > chunk {
+		t.Fatalf("%d bytes of the record region were in flight at once, want at most one read of %d: each read holds 3 times its length of a budget that admits one", most, chunk)
 	}
 }

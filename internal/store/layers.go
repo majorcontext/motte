@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -222,11 +223,80 @@ func (s *Service) blocks(ctx context.Context, h *layerH, idx []int) ([][]byte, e
 	return out, g.Wait()
 }
 
+type warmKey struct{}
+
+// withWarm marks the request as one that reads records all over a layer, such as a walk of commits whose names are
+// spread by their hashes: a miss of a block reads the whole record region of a layer that is small enough, in few reads.
+func withWarm(ctx context.Context) context.Context { return context.WithValue(ctx, warmKey{}, true) }
+
+func warm(ctx context.Context) bool { return ctx.Value(warmKey{}) != nil }
+
+// warmLayerBytes bounds the record region of a layer that a warm request reads whole.
+const warmLayerBytes = 8 << 20
+
+// defaultWarmChunk is the number of blocks of one read of the record region: about 900 KiB. Each read holds three times
+// its length of the read budget, so the budget bounds how many run at once.
+const defaultWarmChunk = 128
+
+// warmLayer reads the record region of a directory layer into the index cache in a few concurrent reads. Requests that
+// ask for it together share one flight, which no single request cancels.
+func (s *Service) warmLayer(ctx context.Context, h *layerH) error {
+	ch := s.loads.DoChan("warm|"+h.key, func() (any, error) {
+		load, cancel := context.WithTimeout(context.WithoutCancel(ctx), layerLoadTimeout)
+		defer cancel()
+		var g errgroup.Group
+		g.SetLimit(readWorkers)
+		for first := 0; first < h.dir.Blocks(); first += s.warmChunk {
+			g.Go(func() error {
+				last := min(first+s.warmChunk, h.dir.Blocks())
+				off, _ := h.dir.BlockRange(first)
+				endOff, endN := h.dir.BlockRange(last - 1)
+				held := min(readBudgetFactor*(endOff+endN-off), s.readBudget)
+				if err := s.rflight.Acquire(load, held); err != nil {
+					return err
+				}
+				defer s.rflight.Release(held)
+				c, cancel := context.WithTimeout(load, blockTimeout)
+				defer cancel()
+				b, err := s.st.GetRange(c, h.key, off, endOff+endN-off)
+				if err != nil {
+					return mapNotFound(err)
+				}
+				if int64(len(b)) != endOff+endN-off {
+					return midx.ErrCorrupt
+				}
+				s.idxBytes.Add(int64(len(b)))
+				for blk := first; blk < last; blk++ {
+					bo, bn := h.dir.BlockRange(blk)
+					s.icache.put(blockKey{h.key, blk}, bytes.Clone(b[bo-off:bo-off+bn]), int(bn))
+				}
+				return nil
+			})
+		}
+		return nil, g.Wait()
+	})
+	select {
+	case r := <-ch:
+		return r.Err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (s *Service) block(ctx context.Context, h *layerH, i int) ([]byte, error) {
 	k := blockKey{h.key, i}
 	if b, ok := s.icache.get(k); ok {
 		s.ihits.Add(1)
 		return b.([]byte), nil
+	}
+	if warm(ctx) && h.dir != nil && int64(h.dir.N)*midx.RecordSize <= warmLayerBytes {
+		if err := s.warmLayer(ctx, h); err != nil {
+			return nil, err
+		}
+		if b, ok := s.icache.get(k); ok {
+			s.ihits.Add(1)
+			return b.([]byte), nil
+		}
 	}
 	s.imisses.Add(1)
 	off, n := h.dir.BlockRange(i)
