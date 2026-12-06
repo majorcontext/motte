@@ -252,12 +252,16 @@ func TestOneUnmountInFlightAndDetachLeavesWithItsContext(t *testing.T) {
 	}
 	r.m.mu.Unlock()
 	r.m.hook(nil)
+	trap := clk.Trap().AfterFunc()
+	defer trap.Close()
 	r.mu.Lock()
 	lost := r.conns[0]
 	r.mu.Unlock()
 	_ = lost.Close()
+	trap.MustWait(t.Context()).MustRelease(t.Context())
+	trap.MustWait(t.Context()).MustRelease(t.Context())
 	recv(t, first)
-	for left := time.Minute; left > 0; {
+	for left := 30 * time.Second; left > 0; {
 		step := left
 		if next, ok := clk.Peek(); ok {
 			step = min(step, next)
@@ -265,6 +269,7 @@ func TestOneUnmountInFlightAndDetachLeavesWithItsContext(t *testing.T) {
 		clk.Advance(step).MustWait(t.Context())
 		left -= step
 	}
+	trap.MustWait(t.Context()).MustRelease(t.Context())
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- att.Detach(ctx) }()

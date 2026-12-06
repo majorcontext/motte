@@ -287,7 +287,8 @@ func (a *Attachment) unmount(ctx context.Context) error {
 	return nil
 }
 
-// unmountOnce keeps one unmount call in flight. A call that ctx left runs on, and the next call waits for it.
+// unmountOnce keeps one unmount call in flight. A call that ctx left runs on, and the next call waits for it. A
+// call that ended since the caller read the table is not repeated: the table is read again before a new call.
 func (a *Attachment) unmountOnce(ctx context.Context, dir string) error {
 	if a.um != nil {
 		select {
@@ -302,6 +303,9 @@ func (a *Attachment) unmountOnce(ctx context.Context, dir string) error {
 				return err
 			}
 			continue
+		}
+		if up, err := a.mnt.Mounted(dir); err != nil || !up {
+			return err
 		}
 		c := &unmountCall{dir: dir, done: make(chan struct{})}
 		a.um = c
