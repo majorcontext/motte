@@ -85,4 +85,28 @@ private func fileReply(_ id: UInt64, _ node: UInt64, fileID: UInt64 = 7) -> Stri
         }
         #expect(ids[0] != ids[1])
     }
+
+    @Test func aRetiredFileIsLookedUpAsANewItemBeforeItsForgetIsSent() async throws {
+        let (core, daemon) = try await FakeDaemon.connectedCore()
+        var found: [Item] = []
+        var retired: VolumeCore.RetiredHandle?
+        for node: UInt64 in [5, 6] {
+            let lookup = start { try await core.lookup(name: Data("a".utf8), in: core.root) }
+            let request = try #require(await daemon.receive()).request
+            try await daemon.reply(fileReply(request.id, node))
+            found.append(try await lookup.value)
+            if node == 5 { retired = core.retire(found[0].id) }
+        }
+        let handle = try #require(retired)
+        #expect(found[1].isNew)
+        #expect(found[1].id != found[0].id)
+        await #expect(throws: VolumeError.stale) { _ = try await core.attributes(of: found[0].id, wanted: []) }
+
+        let forgetting = start { await core.forget(handle) }
+        let forget = try #require(await daemon.receive()).request
+        #expect(forget.op == .forget)
+        #expect(forget.node == 5)
+        try await daemon.reply(#"{"id":\#(forget.id)}"#)
+        try await forgetting.value
+    }
 }

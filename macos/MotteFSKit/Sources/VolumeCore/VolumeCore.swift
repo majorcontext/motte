@@ -1,5 +1,6 @@
 import FSKitWire
 import Foundation
+import Synchronization
 
 /// The volume operations over one daemon connection. Every method is one request.
 public actor VolumeCore {
@@ -21,7 +22,7 @@ public actor VolumeCore {
     public let root: ItemID
 
     private let connection: DaemonConnection
-    private var table = HandleTable()
+    private let table = Mutex(HandleTable())
     /// Xattr writes run one at a time, so no write lands between a precondition check and the set it guards.
     private var xattrWriteHeld = false
     private var xattrWriters: [CheckedContinuation<Void, Never>] = []
@@ -30,7 +31,7 @@ public actor VolumeCore {
         self.connection = connection
         boot = hello.boot
         maxFrame = hello.maxFrame
-        root = table.insertRoot(hello.root)
+        root = table.withLock { $0.insertRoot(hello.root) }
     }
 
     /// Sends `hello` and returns only when the daemon accepted the protocol. A volume that fails here is not
@@ -65,7 +66,7 @@ public actor VolumeCore {
 
     public func activate() async throws(VolumeError) -> Item {
         let (reply, _) = try await call(Request(op: .activate), as: NodeReply.self)
-        return Item(id: table.insertRoot(reply.node), attributes: ItemAttributes(reply.attr))
+        return Item(id: table.withLock { $0.insertRoot(reply.node) }, attributes: ItemAttributes(reply.attr))
     }
 
     public func mounted() async throws(VolumeError) {
@@ -232,11 +233,26 @@ public actor VolumeCore {
         _ = try await call(request, as: EmptyReply.self)
     }
 
-    /// Forgets the handle of an item that the kernel dropped. The daemon keeps the node and its data. A forget
-    /// that fails leaves the handle with the daemon until the connection ends.
+    /// The daemon handle of an item that the kernel dropped, taken out of the table.
+    public struct RetiredHandle: Sendable {
+        let rawValue: UInt64
+    }
+
+    /// Takes the item out of the table at once, so that a lookup of the same file makes a new item. It is
+    /// synchronous, so that an adapter runs it inside the critical section that FSKit asks for. The root has
+    /// no handle to retire.
+    public nonisolated func retire(_ item: ItemID) -> RetiredHandle? {
+        table.withLock { $0.remove(item) }.map(RetiredHandle.init)
+    }
+
+    /// Tells the daemon to forget a retired handle. The daemon keeps the node and its data. A forget that fails
+    /// leaves the handle with the daemon until the connection ends.
+    public func forget(_ retired: RetiredHandle) async {
+        await forget(handle: retired.rawValue)
+    }
+
     public func reclaim(_ item: ItemID) async {
-        guard let handle = table.remove(item) else { return }
-        await forget(handle: handle)
+        if let retired = retire(item) { await forget(retired) }
     }
 
     // MARK: Data
@@ -327,8 +343,11 @@ public actor VolumeCore {
     /// each id.
     private func adopt(_ reply: NodeReply) -> Item {
         let attributes = ItemAttributes(reply.attr)
-        let (id, isNew) = table.insert(reply.node, fileID: attributes.fileID)
-        if !isNew, table.held(id) != reply.node {
+        let (id, isNew, held) = table.withLock { table in
+            let (id, isNew) = table.insert(reply.node, fileID: attributes.fileID)
+            return (id, isNew, table.held(id))
+        }
+        if !isNew, held != reply.node {
             Task { await forget(handle: reply.node) }
         }
         return Item(id: id, attributes: attributes, isNew: isNew)
@@ -357,8 +376,8 @@ public actor VolumeCore {
     }
 
     private func handle(of item: ItemID) async throws(VolumeError) -> UInt64 {
-        if await connection.isLost { table.removeAll() }
-        return try table.handle(for: item)
+        if await connection.isLost { table.withLock { $0.removeAll() } }
+        return try table.withLock { table throws(VolumeError) in try table.handle(for: item) }
     }
 
     private func call<Reply: Decodable & Sendable>(
