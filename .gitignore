@@ -2,3 +2,4 @@
 /deploy/cloudflare/*/node_modules/
 /deploy/cloudflare/*/.wrangler/
 /macos/Local.xcconfig
+/macos/MotteFSKit/.build/
