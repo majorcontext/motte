@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,10 +15,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/meta"
 )
 
 func commitChain(t *testing.T, w *world, n int, pad int) []gitpack.SHA {
@@ -254,7 +258,7 @@ type gaugeBucket struct {
 }
 
 func (g *gaugeBucket) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
-	if strings.HasSuffix(key, ".pack") || n < 16<<10 {
+	if strings.HasSuffix(key, ".pack") || strings.Contains(key, "/walks/") || n < 16<<10 {
 		return g.Store.GetRange(ctx, key, off, n)
 	}
 	now := g.cur.Add(n)
@@ -293,5 +297,337 @@ func TestWarmReadsOfALayerStayInsideTheReadBudget(t *testing.T) {
 	}
 	if most := g.most.Load(); most > chunk {
 		t.Fatalf("%d bytes of the record region were in flight at once, want at most one read of %d: each read holds 3 times its length of a budget that admits one", most, chunk)
+	}
+}
+
+func walkNames(t *testing.T, w *world) []string {
+	t.Helper()
+	names, err := w.mem.List(t.Context(), "repos/native/", "", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, n := range names {
+		if strings.Contains(n, "/walks/") {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func TestACompleteWalkIsKeptAndAnotherServiceReadsItInOneObject(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	shas := commitChain(t, w, 50, 100)
+	first := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	want, err := first.CommitWalk(t.Context(), repo, shas[49], 1000, 4<<20, nil)
+	if err != nil || len(want) != 50 {
+		t.Fatalf("first walk: %d commits, %v", len(want), err)
+	}
+	store.WaitForKeptWalks(first)
+	if got := walkNames(t, w); len(got) != 1 {
+		t.Fatalf("kept walks %v, want one", got)
+	}
+	second := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	before := w.spy.reads.Load()
+	got, err := second.CommitWalk(t.Context(), repo, shas[49], 1000, 4<<20, nil)
+	if err != nil || len(got) != 50 {
+		t.Fatalf("second walk: %d commits, %v", len(got), err)
+	}
+	for i := range got {
+		if got[i].SHA != want[i].SHA || !bytes.Equal(got[i].Data, want[i].Data) {
+			t.Fatalf("commit %d differs from the first walk", i)
+		}
+	}
+	if reads := w.spy.reads.Load() - before; reads != 1 {
+		t.Fatalf("a kept walk cost %d bucket reads, want 1", reads)
+	}
+	if other, err := second.CommitWalk(t.Context(), repo, shas[49], 20, 4<<20, nil); err != nil || len(other) != 20 {
+		t.Fatalf("another limit: %d commits, %v: the key must hold the inputs", len(other), err)
+	}
+}
+
+func TestAKeptWalkThatFailsItsCheckIsDroppedAndTheWalkIsRedone(t *testing.T) {
+	t.Parallel()
+	for name, damage := range map[string]func([]byte) []byte{
+		"garbage":        func([]byte) []byte { return []byte("MWK2garbage") },
+		"truncated":      func(b []byte) []byte { return b[:len(b)-7] },
+		"wrong reason":   func(b []byte) []byte { b[20] = 1; return b },
+		"changed commit": func(b []byte) []byte { b[len(b)-3] ^= 1; return b },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			shas := commitChain(t, w, 20, 100)
+			first := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+			want, err := first.CommitWalk(t.Context(), repo, shas[19], 1000, 4<<20, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.WaitForKeptWalks(first)
+			names := walkNames(t, w)
+			if len(names) != 1 {
+				t.Fatalf("kept walks %v", names)
+			}
+			b, err := w.mem.Get(t.Context(), names[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			ver, err := w.mem.Version(t.Context(), names[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := w.mem.Delete(t.Context(), names[0], ver); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.mem.Create(t.Context(), names[0], damage(slices.Clone(b))); err != nil {
+				t.Fatal(err)
+			}
+			second := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+			got, err := second.CommitWalk(t.Context(), repo, shas[19], 1000, 4<<20, nil)
+			if err != nil || len(got) != len(want) {
+				t.Fatalf("walk over a damaged kept walk: %d commits, %v", len(got), err)
+			}
+			for i := range got {
+				if got[i].SHA != want[i].SHA {
+					t.Fatalf("commit %d: %s, want %s", i, got[i].SHA, want[i].SHA)
+				}
+			}
+			store.WaitForKeptWalks(second)
+			if again := walkNames(t, w); len(again) != 1 {
+				t.Fatalf("kept walks %v after the redo, want the damaged one replaced by one good one", again)
+			}
+		})
+	}
+}
+
+func TestAKeptWalkThatStoppedAtTheByteBoundIsKeptAndRead(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	shas := commitChain(t, w, 40, 100)
+	first := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	want, err := first.CommitWalk(t.Context(), repo, shas[39], 1000, 3000, nil)
+	if err != nil || len(want) == 0 || len(want) >= 40 {
+		t.Fatalf("bounded walk: %d commits, %v", len(want), err)
+	}
+	store.WaitForKeptWalks(first)
+	second := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	before := w.spy.reads.Load()
+	got, err := second.CommitWalk(t.Context(), repo, shas[39], 1000, 3000, nil)
+	if err != nil || len(got) != len(want) {
+		t.Fatalf("second bounded walk: %d commits, %v, want %d", len(got), err, len(want))
+	}
+	if reads := w.spy.reads.Load() - before; reads != 1 {
+		t.Fatalf("a kept bounded walk cost %d bucket reads, want 1", reads)
+	}
+}
+
+func TestAKeptWalkThatForgesItsByteBoundIsDropped(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	shas := commitChain(t, w, 40, 100)
+	first := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	want, err := first.CommitWalk(t.Context(), repo, shas[39], 1000, 3000, nil)
+	if err != nil || len(want) >= 40 {
+		t.Fatalf("bounded walk: %d commits, %v", len(want), err)
+	}
+	store.WaitForKeptWalks(first)
+	names := walkNames(t, w)
+	b, err := w.mem.Get(t.Context(), names[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ver, err := w.mem.Version(t.Context(), names[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.mem.Delete(t.Context(), names[0], ver); err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)-1] ^= 1
+	b[22] ^= 1
+	if _, err := w.mem.Create(t.Context(), names[0], b); err != nil {
+		t.Fatal(err)
+	}
+	second := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	got, err := second.CommitWalk(t.Context(), repo, shas[39], 1000, 3000, nil)
+	if err != nil || len(got) != len(want) {
+		t.Fatalf("walk over a forged kept walk: %d commits, %v, want %d", len(got), err, len(want))
+	}
+}
+
+func TestAWalkThatMeetsAMissingParentIsNotKept(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	tree := gitpack.Hash(gitpack.Tree, nil)
+	missing := gitpack.Hash(gitpack.Commit, []byte("not stored"))
+	o := gitpack.Object{Type: gitpack.Commit, Data: fmt.Appendf(nil, "tree %s\nparent %s\nauthor a <a@x> 1 +0000\ncommitter a <a@x> 1 +0000\n\nroot\n", tree, missing)}
+	if _, err := w.svc.PutObjects(t.Context(), repo, []gitpack.Object{{Type: gitpack.Tree}, o}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.CommitWalk(t.Context(), repo, gitpack.Hash(o.Type, o.Data), 10, 4<<20, nil); err != nil {
+		t.Fatal(err)
+	}
+	store.WaitForKeptWalks(w.svc)
+	if got := walkNames(t, w); len(got) != 0 {
+		t.Fatalf("a walk that stopped at a parent that the store lacks was kept: %v: the parent may arrive later", got)
+	}
+}
+
+func TestMaintenanceDeletesOldAndSurplusKeptWalks(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	commitChain(t, w, 3, 10)
+	prefix := "repos/native/" + base64.RawURLEncoding.EncodeToString([]byte(repo.Path)) + "/walks/"
+	now := w.clock.Now()
+	add := func(i int, at time.Time) string {
+		n := fmt.Sprintf("%s%040x.1000.4194304", prefix, i)
+		b := binary.BigEndian.AppendUint64([]byte("MWK2"), uint64(at.UnixNano()))
+		b = binary.BigEndian.AppendUint64(b, 21)
+		if _, err := w.mem.Create(t.Context(), n, append(b, 0)); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	old := add(0, now.Add(-8*24*time.Hour))
+	var fresh []string
+	for i := 1; i <= 35; i++ {
+		fresh = append(fresh, add(i, now.Add(-time.Duration(40-i)*time.Minute)))
+	}
+	if err := w.svc.Maintain(t.Context(), repo); err != nil {
+		t.Fatal(err)
+	}
+	left := walkNames(t, w)
+	if len(left) != 32 {
+		t.Fatalf("%d kept walks left, want the 32 newest", len(left))
+	}
+	if slices.Contains(left, old) || slices.Contains(left, fresh[0]) || !slices.Contains(left, fresh[34]) {
+		t.Fatalf("kept walks %v: the old one and the oldest surplus must go, the newest stay", left)
+	}
+}
+
+type fencedIndex struct{ store.PackIndex }
+
+func (fencedIndex) BeginDelete(context.Context, string, []string, time.Time, time.Time, time.Time) ([]string, error) {
+	return nil, meta.ErrRepoDeleted
+}
+
+func TestAWalkKeptAfterTheRepositoryWasDeletedLeavesNothing(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	shas := commitChain(t, w, 10, 100)
+	svc := store.New(w.spy, fencedIndex{w.meta}, store.WithClock(w.clock), store.WithGrace(grace))
+	if got, err := svc.CommitWalk(t.Context(), repo, shas[9], 1000, 4<<20, nil); err != nil || len(got) != 10 {
+		t.Fatalf("walk: %d commits, %v", len(got), err)
+	}
+	store.WaitForKeptWalks(svc)
+	if got := walkNames(t, w); len(got) != 0 {
+		t.Fatalf("kept walks %v after the repository was deleted", got)
+	}
+	before := w.spy.reads.Load()
+	if _, err := svc.CommitWalk(t.Context(), repo, shas[9], 1000, 4<<20, nil); err != nil {
+		t.Fatal(err)
+	}
+	if w.spy.reads.Load()-before <= 1 {
+		t.Fatal("the answer of a deleted repository was served from memory")
+	}
+}
+
+type failingFence struct{ store.PackIndex }
+
+func (failingFence) BeginDelete(context.Context, string, []string, time.Time, time.Time, time.Time) ([]string, error) {
+	return nil, errors.New("backend down")
+}
+
+func TestAWalkWhoseRepositoryCheckFailsIsRemovedAndNotServedFromMemory(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	shas := commitChain(t, w, 10, 100)
+	svc := store.New(w.spy, failingFence{w.meta}, store.WithClock(w.clock), store.WithGrace(grace))
+	if got, err := svc.CommitWalk(t.Context(), repo, shas[9], 1000, 4<<20, nil); err != nil || len(got) != 10 {
+		t.Fatalf("walk: %d commits, %v", len(got), err)
+	}
+	store.WaitForKeptWalks(svc)
+	if got := walkNames(t, w); len(got) != 0 {
+		t.Fatalf("kept walks %v after a failed repository check", got)
+	}
+}
+
+func TestMaintenanceContinuesPruningWhereTheLastPassStopped(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	commitChain(t, w, 3, 10)
+	prefix := "repos/native/" + base64.RawURLEncoding.EncodeToString([]byte(repo.Path)) + "/walks/"
+	for i := range 10_100 {
+		n := fmt.Sprintf("%s%040x.1000.4194304", prefix, i)
+		if _, err := w.mem.Create(t.Context(), n, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := w.svc.Maintain(t.Context(), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if left := walkNames(t, w); len(left) != 0 {
+		t.Fatalf("%d objects without a valid header are left after two passes over 10100", len(left))
+	}
+}
+
+type gatedWalkBucket struct {
+	bucket.Store
+	reached chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedWalkBucket) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	b, err := g.Store.GetRange(ctx, key, off, n)
+	if strings.Contains(key, "/walks/") {
+		select {
+		case g.reached <- struct{}{}:
+			<-g.release
+		default:
+		}
+	}
+	return b, err
+}
+
+func TestAKeptWalkReadWhileTheRepositoryIsForgottenIsNotKeptInMemory(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	shas := commitChain(t, w, 10, 100)
+	first := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	if _, err := first.CommitWalk(t.Context(), repo, shas[9], 1000, 4<<20, nil); err != nil {
+		t.Fatal(err)
+	}
+	store.WaitForKeptWalks(first)
+	g := &gatedWalkBucket{Store: w.spy, reached: make(chan struct{}, 1), release: make(chan struct{})}
+	svc := store.New(g, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.CommitWalk(t.Context(), repo, shas[9], 1000, 4<<20, nil)
+		done <- err
+	}()
+	<-g.reached
+	svc.Forget(repo, nil)
+	close(g.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range walkNames(t, w) {
+		ver, err := w.mem.Version(t.Context(), n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.mem.Delete(t.Context(), n, ver); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := w.spy.reads.Load()
+	if _, err := svc.CommitWalk(t.Context(), repo, shas[9], 1000, 4<<20, nil); err != nil {
+		t.Fatal(err)
+	}
+	if w.spy.reads.Load() == before {
+		t.Fatal("a walk that was read before the repository was forgotten was served from memory afterwards")
 	}
 }

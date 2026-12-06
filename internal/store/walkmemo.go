@@ -1,0 +1,384 @@
+package store
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/meta"
+)
+
+const (
+	walkMagic = "MWK2"
+	// walkHeader is the magic, the creation time, the length of the whole object and the reason that the walk stopped.
+	walkHeader = 4 + 8 + 8 + 1
+	// walkFirstRead is what a lookup reads of a kept walk before it knows the length of the object.
+	walkFirstRead = 1 << 20
+	// walkMaxObject bounds a kept walk: the byte bound of a walk, one first commit, and the framing.
+	walkMaxObject = 20 << 20
+	// walkCacheBytes bounds what the service keeps of walks in memory, entries included, and walkCacheEntryMax what one
+	// entry may charge.
+	walkCacheBytes    = 32 << 20
+	walkCacheEntryMax = 8 << 20
+	walkEntryCost     = 128
+	walkMemoMax       = 32
+	walkKeepers       = 2
+	walkPrunePages    = 10
+	walkPruneRepos    = 1024
+	walkMemoAge       = 7 * 24 * time.Hour
+)
+
+// The reasons that a walk stopped.
+const (
+	stopDone  byte = iota // no commit was left to read
+	stopLimit             // the limit of commits was reached
+	stopBytes             // the next commit would have passed the byte bound
+)
+
+type walkCacheKey struct{ key string }
+
+// walkAnswer is a walk. When the walk stopped at the byte bound before a commit, boundary is that commit.
+type walkAnswer struct {
+	commits  []RawCommit
+	stop     byte
+	boundary []byte
+}
+
+func walkKey(repo Repo, sha gitpack.SHA, limit int, maxBytes int64) (string, error) {
+	prefix, err := repoPrefix(repo)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s/walks/%s.%d.%d", prefix, sha, limit, maxBytes), nil
+}
+
+func walkBytes(commits []RawCommit) int64 {
+	var n int64
+	for _, c := range commits {
+		n += int64(len(c.Data))
+	}
+	return n
+}
+
+func encodeWalk(a walkAnswer, at time.Time) []byte {
+	body := binary.AppendUvarint(nil, uint64(len(a.boundary)))
+	body = append(body, a.boundary...)
+	body = binary.AppendUvarint(body, uint64(len(a.commits)))
+	for _, c := range a.commits {
+		body = binary.AppendUvarint(body, uint64(len(c.Data)))
+		body = append(body, c.Data...)
+	}
+	out := append([]byte(walkMagic), binary.BigEndian.AppendUint64(nil, uint64(at.UnixNano()))...)
+	out = binary.BigEndian.AppendUint64(out, uint64(walkHeader+len(body)))
+	out = append(out, a.stop)
+	return append(out, body...)
+}
+
+// walkHead reads the creation time and the length of an object from its first bytes.
+func walkHead(b []byte) (at time.Time, total int64, ok bool) {
+	if len(b) < walkHeader || string(b[:4]) != walkMagic {
+		return time.Time{}, 0, false
+	}
+	return time.Unix(0, int64(binary.BigEndian.Uint64(b[4:12]))), int64(binary.BigEndian.Uint64(b[12:20])), true
+}
+
+// decodeWalk reads an object and accepts it only when it is the answer that a walk from start with these bounds gives:
+// it replays the walk over the commits that the object holds, and the sequence, the reason that the walk stopped and
+// the length of the object must all agree. An object that was cut, reordered or changed fails.
+func decodeWalk(b []byte, start gitpack.SHA, limit int, maxBytes int64) (walkAnswer, bool) {
+	_, total, ok := walkHead(b)
+	if !ok || total != int64(len(b)) {
+		return walkAnswer{}, false
+	}
+	a := walkAnswer{stop: b[walkHeader-1]}
+	rest := b[walkHeader:]
+	bl, k := binary.Uvarint(rest)
+	if k <= 0 || bl > uint64(len(rest)-k) {
+		return walkAnswer{}, false
+	}
+	a.boundary, rest = rest[k:k+int(bl)], rest[k+int(bl):]
+	n, k := binary.Uvarint(rest)
+	if k <= 0 || n == 0 || n > uint64(limit) {
+		return walkAnswer{}, false
+	}
+	rest = rest[k:]
+	listed := make([]RawCommit, 0, n)
+	byID := make(map[gitpack.SHA][]byte, n)
+	for i := uint64(0); i < n; i++ {
+		l, k := binary.Uvarint(rest)
+		if k <= 0 || l > uint64(len(rest)-k) {
+			return walkAnswer{}, false
+		}
+		data := rest[k : k+int(l)]
+		rest = rest[k+int(l):]
+		id := gitpack.Hash(gitpack.Commit, data)
+		if _, dup := byID[id]; dup {
+			return walkAnswer{}, false
+		}
+		byID[id] = data
+		listed = append(listed, RawCommit{SHA: id, Data: data})
+	}
+	if len(rest) != 0 {
+		return walkAnswer{}, false
+	}
+	var out []RawCommit
+	var held int64
+	var cause byte = stopDone
+	seen := map[gitpack.SHA]bool{}
+	queue := []gitpack.SHA{start}
+walk:
+	for len(queue) > 0 {
+		if len(out) >= limit {
+			cause = stopLimit
+			break
+		}
+		id := queue[0]
+		queue = queue[1:]
+		if seen[id] {
+			continue
+		}
+		if len(out) > 0 && held >= maxBytes {
+			cause = stopBytes
+			if len(a.boundary) != 0 {
+				return walkAnswer{}, false
+			}
+			break walk
+		}
+		seen[id] = true
+		d, have := byID[id]
+		if !have {
+			if len(out) == 0 || len(a.boundary) == 0 || gitpack.Hash(gitpack.Commit, a.boundary) != id || held+int64(len(a.boundary)) <= maxBytes {
+				return walkAnswer{}, false
+			}
+			cause = stopBytes
+			break walk
+		}
+		if len(out) > 0 && held+int64(len(d)) > maxBytes {
+			return walkAnswer{}, false
+		}
+		info, err := parseCommitInfo(gitpack.Commit, d)
+		if err != nil {
+			return walkAnswer{}, false
+		}
+		out = append(out, RawCommit{SHA: id, Data: d})
+		held += int64(len(d))
+		queue = append(queue, info.Parents...)
+	}
+	if cause != stopBytes && len(a.boundary) != 0 || cause != a.stop || len(out) != len(listed) {
+		return walkAnswer{}, false
+	}
+	for i := range out {
+		if out[i].SHA != listed[i].SHA {
+			return walkAnswer{}, false
+		}
+	}
+	a.commits = out
+	return a, true
+}
+
+func walkCharge(key string, a walkAnswer) int {
+	data := int(walkBytes(a.commits)) + len(a.boundary)
+	return data + data/8 + walkEntryCost*len(a.commits) + len(key) + 512
+}
+
+// exact copies b into a buffer whose capacity is its length; the allocator may still round the size up by an eighth,
+// which walkCharge counts.
+func exact(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	c := make([]byte, len(b))
+	copy(c, b)
+	return c
+}
+
+// keepWalkInMemory stores copies of the answer, each of exact size, so that the charge is what the entry retains and
+// the commits do not hold the larger buffers that they were read into.
+func (s *Service) keepWalkInMemory(key string, a walkAnswer, gen uint64) {
+	c := walkCharge(key, a)
+	if c > walkCacheEntryMax {
+		return
+	}
+	own := walkAnswer{commits: make([]RawCommit, len(a.commits)), stop: a.stop, boundary: exact(a.boundary)}
+	for i, rc := range a.commits {
+		own.commits[i] = RawCommit{SHA: rc.SHA, Data: exact(rc.Data)}
+	}
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if s.wgen == gen {
+		s.wcache.put(walkCacheKey{key}, own, c)
+	}
+}
+
+// recallWalk returns the kept answer for the inputs, from memory or from the bucket. grow reserves memory before the
+// bytes of an object that is larger than the first read are read.
+func (s *Service) recallWalk(ctx context.Context, gen uint64, key string, start gitpack.SHA, limit int, maxBytes int64, grow func(held, footprint int64) error) (walkAnswer, bool, error) {
+	if v, ok := s.wcache.get(walkCacheKey{key}); ok {
+		return v.(walkAnswer), true, nil
+	}
+	b, err := s.readWalk(ctx, key, 0, walkFirstRead)
+	if err != nil {
+		return walkAnswer{}, false, ctx.Err()
+	}
+	if b == nil {
+		return walkAnswer{}, false, nil
+	}
+	_, total, ok := walkHead(b)
+	if !ok || total > walkMaxObject || total < int64(len(b)) {
+		s.dropWalk(ctx, key)
+		return walkAnswer{}, false, nil
+	}
+	if total > int64(len(b)) {
+		if grow != nil {
+			if err := grow(0, total); err != nil {
+				return walkAnswer{}, false, err
+			}
+		}
+		rest, err := s.readWalk(ctx, key, int64(len(b)), total-int64(len(b)))
+		if err != nil || rest == nil {
+			return walkAnswer{}, false, ctx.Err()
+		}
+		b = append(b, rest...)
+	}
+	a, ok := decodeWalk(b, start, limit, maxBytes)
+	if !ok {
+		s.dropWalk(ctx, key)
+		return walkAnswer{}, false, nil
+	}
+	s.keepWalkInMemory(key, a, gen)
+	return a, true, nil
+}
+
+// readWalk reads a range of a kept walk while it holds the read budget. It returns nil bytes when the object is gone or
+// cannot be read: the caller then walks.
+func (s *Service) readWalk(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	cost := min(readBudgetFactor*n, s.readBudget)
+	if err := s.rflight.Acquire(ctx, cost); err != nil {
+		return nil, err
+	}
+	defer s.rflight.Release(cost)
+	ctx, cancel := context.WithTimeout(ctx, blockTimeout)
+	defer cancel()
+	b, err := s.st.GetRange(ctx, key, off, n)
+	if err != nil || len(b) == 0 {
+		return nil, nil
+	}
+	return b, nil
+}
+
+// rememberWalk keeps the answer in the background, for at most walkKeepers answers at once, so the request does not
+// wait for the bucket. A failure to keep it costs a later request a walk and nothing else.
+func (s *Service) rememberWalk(repo Repo, key string, a walkAnswer, gen uint64) {
+	cost := 3 * (walkBytes(a.commits) + int64(len(a.boundary)))
+	if cost > MemoryBudget || !s.keeping.TryAcquire(1) {
+		return
+	}
+	if !s.budget.TryAcquire(cost) {
+		s.keeping.Release(1)
+		return
+	}
+	s.keepers.Add(1)
+	go func() {
+		defer s.keepers.Done()
+		defer s.keeping.Release(1)
+		defer s.budget.Release(cost)
+		s.keepWalk(repo, key, a, gen)
+	}()
+}
+
+func (s *Service) keepWalk(repo Repo, key string, a walkAnswer, gen uint64) {
+	ctx, cancel := context.WithTimeout(context.Background(), blockTimeout)
+	defer cancel()
+	created, err := s.st.Create(ctx, key, encodeWalk(a, s.clk.Now()))
+	if err != nil {
+		s.logger.Warn("a commit walk was not kept", "error", err.Error())
+		return
+	}
+	// BeginDelete changes no row for a key that is no retired file and fails with ErrRepoDeleted for a deleted
+	// repository on every backend: the one read-only fence of the PackIndex seam.
+	now := s.clk.Now()
+	if _, err := s.index.BeginDelete(ctx, repo.String(), []string{key}, now, now, now); err != nil {
+		if created {
+			clean, cancel := context.WithTimeout(context.Background(), blockTimeout)
+			defer cancel()
+			if derr := s.deleteKey(clean, key); derr != nil {
+				s.logger.Warn("a commit walk of an unchecked repository was not removed", "error", derr.Error())
+			}
+		}
+		if errors.Is(err, meta.ErrRepoDeleted) {
+			s.Forget(repo, nil)
+		}
+		return
+	}
+	s.keepWalkInMemory(key, a, gen)
+}
+
+func (s *Service) dropWalk(ctx context.Context, name string) {
+	if err := s.deleteKey(ctx, name); err != nil {
+		s.logger.Warn("a kept commit walk was not removed", "error", err.Error())
+	}
+}
+
+// pruneWalks deletes the kept walks of the repository that are older than walkMemoAge, and the oldest ones beyond
+// walkMemoMax. A failure is logged and the next pass tries again: the kept walks are an optimisation.
+func (s *Service) pruneWalks(ctx context.Context, repo Repo) {
+	prefix, err := repoPrefix(repo)
+	if err != nil {
+		return
+	}
+	type memo struct {
+		name string
+		at   time.Time
+	}
+	var keep []memo
+	now := s.clk.Now()
+	s.mu.Lock()
+	after := s.pruned[prefix]
+	delete(s.pruned, prefix)
+	s.mu.Unlock()
+	for range walkPrunePages {
+		names, err := s.st.List(ctx, prefix+"/walks/", after, 1000)
+		if err != nil {
+			s.logger.Warn("the kept commit walks were not listed", "error", err.Error())
+			return
+		}
+		for _, n := range names {
+			head, err := s.st.GetRange(ctx, n, 0, walkHeader)
+			at, _, ok := walkHead(head)
+			if err != nil || !ok || now.Sub(at) > walkMemoAge {
+				s.dropWalk(ctx, n)
+				continue
+			}
+			i, _ := slices.BinarySearchFunc(keep, at, func(m memo, at time.Time) int { return at.Compare(m.at) })
+			keep = slices.Insert(keep, i, memo{n, at})
+			if len(keep) > walkMemoMax {
+				s.dropWalk(ctx, keep[len(keep)-1].name)
+				keep = keep[:len(keep)-1]
+			}
+		}
+		if len(names) < 1000 {
+			return
+		}
+		after = names[len(names)-1]
+	}
+	s.mu.Lock()
+	if s.pruned == nil {
+		s.pruned = map[string]string{}
+	}
+	if len(s.pruned) < walkPruneRepos {
+		s.pruned[prefix] = after
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) forgetWalks(prefix string) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	s.wgen++
+	s.wcache.removeIf(func(k any) bool { w, ok := k.(walkCacheKey); return ok && strings.HasPrefix(w.key, prefix+"/") }, nil)
+}

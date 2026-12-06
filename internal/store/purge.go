@@ -159,6 +159,7 @@ func (s *Service) forgetPrefix(p string) {
 	}, nil)
 	s.ocache.removeIf(func(k any) bool { o, ok := k.(objKey); return ok && o.prefix == p }, nil)
 	s.rcache.dropPrefix(p + "/")
+	s.forgetWalks(p)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := 0; i < len(s.order); {

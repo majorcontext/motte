@@ -26,3 +26,6 @@ func WithWarmChunkBlocks(n int) Option { return func(s *Service) { s.warmChunk =
 func WithRawReadBudget(n int64) Option {
 	return func(s *Service) { s.readBudget, s.rflight = n, semaphore.NewWeighted(n) }
 }
+
+// WaitForKeptWalks waits until the walks that the service keeps in the background are stored.
+func WaitForKeptWalks(s *Service) { s.keepers.Wait() }
