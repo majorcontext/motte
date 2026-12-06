@@ -86,11 +86,24 @@ func (s *Server) readBlob(ctx context.Context, rq request) any {
 	if err != nil {
 		return internal(err)
 	}
-	buf := make([]byte, max(0, min(rq.Length, fi.Size()-*rq.Offset)))
-	if _, err := f.ReadAt(buf, *rq.Offset); err != nil && !errors.Is(err, io.EOF) {
+	buf, err := readSpan(f, *rq.Offset, min(rq.Length, fi.Size()-*rq.Offset))
+	if err != nil {
 		return internal(err)
 	}
 	return sizeData{fi.Size(), base64.StdEncoding.EncodeToString(buf)}
+}
+
+// readSpan reads n bytes at off, or none when n is not positive. A file that ends inside the span fails the read, so
+// the reply never holds bytes that the file did not give.
+func readSpan(r io.ReaderAt, off, n int64) ([]byte, error) {
+	buf := make([]byte, max(0, n))
+	if m, err := r.ReadAt(buf, off); m < len(buf) {
+		if err == nil || errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	return buf, nil
 }
 
 // blobOpen answers blobopen: the handle of an upload of a blob of rq.Size bytes.

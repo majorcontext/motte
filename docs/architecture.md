@@ -965,7 +965,7 @@ A success answer holds exactly the fields that the table names. A field is never
 | `putop` | `type` (`operations` or `views`), `sha`, `data` (base64) | `{}` |
 | `getop` | `type`, `sha` | `data` (base64) |
 | `getbatch` | `shas`, at most 4096, `max_size` (optional) | `datas` in request order; `large`: indices of blobs over `max_size`, whose `datas` entry is empty |
-| `readblob` | `sha`, `offset` (at least 0), `length` (1 to 8 MiB) | `size`, the size of the blob, and `data` (base64): up to `length` bytes from `offset`, none when `offset` is at or past the end |
+| `readblob` | `sha`, `offset` (at least 0), `length` (1 to 8 MiB) | `size`, the size of the blob, and `data` (base64): up to `length` bytes from `offset`, none when `offset` is at or past the end. A cache file that ends inside the span answers an internal error, and never bytes that the file did not give |
 | `blobopen` | `size`, from 0 to 256 MiB | `handle` |
 | `blobappend` | `handle`, `data` (base64, at most 8 MiB before encoding) | `{}` |
 | `blobclose` | `handle` | `sha`, the name of the blob |
