@@ -200,6 +200,9 @@ private final class Replay {
     var core: VolumeCore?
     var root: ItemID?
     var items: [UInt64: ItemID] = [:]
+    /// The handles of files that the core already held. The core forgets them on its own.
+    var duplicates: Set<UInt64> = []
+    private var files: [String: Int64] = [:]
     var driven = 0
     var codecOnly: [String] = []
 
@@ -209,7 +212,17 @@ private final class Replay {
         daemon = FakeDaemon(server)
     }
 
+    /// A lookup of one name in one directory finds one file, and every other op that makes a node makes a new one.
+    private func file(of request: Request) -> Int64 {
+        let key = request.op == .lookup ? "\(request.dir)/\(request.name.base64EncodedString())" : "\(files.count)"
+        if let known = files[key] { return known }
+        let made = Int64(100 + files.count)
+        files[key] = made
+        return made
+    }
+
     func run(_ step: FixtureStep) async throws {
+        var step = step
         guard let wanted = step.request else { return }
         guard let request = try? JSONDecoder().decode(Request.self, from: wanted.data()) else {
             codecOnly.append(step.name)
@@ -232,6 +245,7 @@ private final class Replay {
             return
         }
         driven += 1
+        step.ino = file(of: request)
         try await exchange(request, step: step, wanted: wanted)
     }
 
@@ -257,6 +271,10 @@ private final class Replay {
 
     private func exchange(_ request: Request, step: FixtureStep, wanted: JSONValue) async throws {
         guard let core else { return }
+        if request.op == .forget, duplicates.remove(request.node) != nil {
+            try await answer(step, wanted: wanted)
+            return
+        }
         let driver = Driver(core: core, items: items, body: step.requestBody)
         let call = start { try await driver.call(request) }
         if !refusedLocally(request, step: step) { try await answer(step, wanted: wanted) }
@@ -275,7 +293,9 @@ private final class Replay {
             return
         }
         #expect(observed == expected(step, op: request.op), "\(step.name): the result")
-        if let found, let node = unsigned(step.concreteAnswer["node"]) { items[node] = found.id }
+        if let found, let node = unsigned(step.concreteAnswer["node"]) {
+            if found.isNew { items[node] = found.id } else { duplicates.insert(node) }
+        }
     }
 
     /// The core never sends a request for an item it does not hold, or a body over the limit, or a forget of

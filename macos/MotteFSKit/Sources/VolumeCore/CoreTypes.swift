@@ -59,6 +59,8 @@ public struct ItemAttributes: Sendable, Equatable {
 public struct Item: Sendable, Equatable {
     public var id: ItemID
     public var attributes: ItemAttributes
+    /// False when the daemon answered a file that the table already holds under `id`.
+    public var isNew: Bool = true
 }
 
 public struct AttributeChange: Sendable, Equatable {

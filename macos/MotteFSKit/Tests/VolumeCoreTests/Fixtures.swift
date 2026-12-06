@@ -31,7 +31,10 @@ struct FixtureStep: Decodable {
     }
 
     /// The daemon answers `*` in a field whose value varies. The tests give the field a fixed value.
-    var concreteAnswer: JSONValue { answer.concretized }
+    var concreteAnswer: JSONValue { answer.concretized(ino: ino) }
+
+    /// The value for `"ino": "*"`. The replay gives each file of a fixture its own.
+    var ino: Int64 = 7
 }
 
 struct Fixture: Decodable {
@@ -53,18 +56,20 @@ enum Fixtures {
 }
 
 extension JSONValue {
-    var concretized: JSONValue {
+    func concretized(ino: Int64) -> JSONValue {
         switch self {
         case .object(let fields):
             return .object(fields.reduce(into: [:]) { out, field in
-                if field.value == .string("*"), let stand = Self.stand(in: field.key) {
+                if field.key == "ino", field.value == .string("*") {
+                    out[field.key] = .integer(ino)
+                } else if field.value == .string("*"), let stand = Self.stand(in: field.key) {
                     out[field.key] = stand
                 } else {
-                    out[field.key] = field.value.concretized
+                    out[field.key] = field.value.concretized(ino: ino)
                 }
             })
         case .array(let items):
-            return .array(items.map(\.concretized))
+            return .array(items.map { $0.concretized(ino: ino) })
         default:
             return self
         }
@@ -73,7 +78,6 @@ extension JSONValue {
     private static func stand(in key: String) -> JSONValue? {
         switch key {
         case "msg": .string("message")
-        case "ino": .integer(7)
         case "parent": .integer(1)
         case "mode": .integer(493)
         case "atime", "mtime", "ctime", "btime": .array([.integer(1_700_000_000), .integer(5)])

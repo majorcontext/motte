@@ -3,9 +3,9 @@ import Testing
 
 @testable import VolumeCore
 
-private func fileReply(_ id: UInt64, _ node: UInt64) -> String {
+private func fileReply(_ id: UInt64, _ node: UInt64, fileID: UInt64 = 7) -> String {
     """
-    {"id":\(id),"node":\(node),"attr":{"ino":7,"type":"file","mode":420,"nlink":1,"uid":1,"gid":1,"size":0,\
+    {"id":\(id),"node":\(node),"attr":{"ino":\(fileID),"type":"file","mode":420,"nlink":1,"uid":1,"gid":1,"size":0,\
     "alloc":0,"atime":[1,0],"mtime":[1,0],"ctime":[1,0],"btime":[1,0],"flags":0,"parent":2}}
     """
 }
@@ -48,14 +48,40 @@ private func fileReply(_ id: UInt64, _ node: UInt64) -> String {
         #expect(try await attributes.value.kind == .directory)
     }
 
-    @Test func twoLookupsOfOneNameMakeTwoItemsEachWithItsOwnForget() async throws {
+    @Test func twoLookupsOfOneFileMakeOneItemAndTheSecondDaemonHandleIsForgotten() async throws {
         let (core, daemon) = try await FakeDaemon.connectedCore()
-        var ids: [ItemID] = []
+        var items: [Item] = []
         for node: UInt64 in [5, 6] {
-            let item = start { try await core.lookup(name: Data("a".utf8), in: core.root) }
+            let lookup = start { try await core.lookup(name: Data("a".utf8), in: core.root) }
             let request = try #require(await daemon.receive()).request
             try await daemon.reply(fileReply(request.id, node))
-            ids.append(try await item.value.id)
+            items.append(try await lookup.value)
+        }
+        try #require(items[0].id == items[1].id)
+        #expect(items.map(\.isNew) == [true, false])
+
+        let duplicate = try #require(await daemon.receive()).request
+        #expect(duplicate.op == .forget)
+        #expect(duplicate.node == 6)
+        try await daemon.reply(#"{"id":\#(duplicate.id)}"#)
+
+        let first = items[0].id
+        let reclaimed = start { await core.reclaim(first) }
+        let forget = try #require(await daemon.receive()).request
+        #expect(forget.op == .forget)
+        #expect(forget.node == 5)
+        try await daemon.reply(#"{"id":\#(forget.id)}"#)
+        try await reclaimed.value
+    }
+
+    @Test func lookupsOfTwoFilesMakeTwoItems() async throws {
+        let (core, daemon) = try await FakeDaemon.connectedCore()
+        var ids: [ItemID] = []
+        for (node, fileID) in [(UInt64(5), UInt64(7)), (6, 8)] {
+            let lookup = start { try await core.lookup(name: Data("a".utf8), in: core.root) }
+            let request = try #require(await daemon.receive()).request
+            try await daemon.reply(fileReply(request.id, node, fileID: fileID))
+            ids.append(try await lookup.value.id)
         }
         #expect(ids[0] != ids[1])
     }

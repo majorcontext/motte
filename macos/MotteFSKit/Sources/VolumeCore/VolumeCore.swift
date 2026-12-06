@@ -91,7 +91,7 @@ public actor VolumeCore {
         request.dir = try await handle(of: directory)
         request.name = name
         let (reply, _) = try await call(request, as: NodeReply.self)
-        return Item(id: table.insert(reply.node), attributes: ItemAttributes(reply.attr))
+        return adopt(reply)
     }
 
     public func attributes(of item: ItemID, wanted: Set<AttributeName>) async throws(VolumeError) -> ItemAttributes {
@@ -187,7 +187,7 @@ public actor VolumeCore {
         }
         request.mode = mode
         let (reply, _) = try await call(request, as: NodeReply.self)
-        return Item(id: table.insert(reply.node), attributes: ItemAttributes(reply.attr))
+        return adopt(reply)
     }
 
     public func createSymbolicLink(
@@ -200,7 +200,7 @@ public actor VolumeCore {
         request.name = name
         request.target = target
         let (reply, _) = try await call(request, as: NodeReply.self)
-        return Item(id: table.insert(reply.node), attributes: ItemAttributes(reply.attr))
+        return adopt(reply)
     }
 
     public func readSymbolicLink(_ item: ItemID) async throws(VolumeError) -> Data {
@@ -236,9 +236,7 @@ public actor VolumeCore {
     /// that fails leaves the handle with the daemon until the connection ends.
     public func reclaim(_ item: ItemID) async {
         guard let handle = table.remove(item) else { return }
-        var request = Request(op: .forget)
-        request.node = handle
-        _ = try? await call(request, as: EmptyReply.self)
+        await forget(handle: handle)
     }
 
     // MARK: Data
@@ -324,6 +322,23 @@ public actor VolumeCore {
     }
 
     // MARK: Plumbing
+
+    /// A second handle for a file that the table holds is forgotten at once, so the daemon keeps one handle for
+    /// each id.
+    private func adopt(_ reply: NodeReply) -> Item {
+        let attributes = ItemAttributes(reply.attr)
+        let (id, isNew) = table.insert(reply.node, fileID: attributes.fileID)
+        if !isNew, table.held(id) != reply.node {
+            Task { await forget(handle: reply.node) }
+        }
+        return Item(id: id, attributes: attributes, isNew: isNew)
+    }
+
+    private func forget(handle: UInt64) async {
+        var request = Request(op: .forget)
+        request.node = handle
+        _ = try? await call(request, as: EmptyReply.self)
+    }
 
     private func holdXattrWrites() async {
         if xattrWriteHeld {
