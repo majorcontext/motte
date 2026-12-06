@@ -11,35 +11,55 @@ import (
 	"github.com/majorcontext/motte/signing"
 )
 
-// runMint is `motte operator-grant --key FILE --kid KID [--ttl D]`. It prints an operator grant that the key signs,
-// so an administrator needs no other system to start.
+// runMint is `motte operator-grant --key FILE --kid KID [--scope S] [--repo R] [--ws W --epoch N] [--ttl D]`. It prints a grant
+// that the key signs, so an administrator needs no other system to start. The scope is operator, read, import or node.
 func runMint(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("operator-grant", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	keyFile := fs.String("key", "", "PKCS#8 PEM file of the private key")
 	kid := fs.String("kid", "", "key ID that MOTTE_TRUSTED_KEYS lists")
 	ttl := fs.Duration("ttl", time.Hour, "lifetime of the grant")
-	if fs.Parse(args) != nil || fs.NArg() != 0 || *keyFile == "" || *kid == "" || *ttl <= 0 {
-		fmt.Fprintln(stderr, "usage: motte operator-grant --key FILE --kid KID [--ttl D]")
+	scope := fs.String("scope", "operator", "operator, read, import or node")
+	repo := fs.String("repo", "", "repository text such as native:repo_X, for read, import and node")
+	ws := fs.String("ws", "", "workspace ID, for node")
+	epoch := fs.Uint64("epoch", 0, "claim epoch, for node")
+	const usage = "usage: motte operator-grant --key FILE --kid KID [--scope operator|read|import|node] [--repo R] [--ws W --epoch N] [--ttl D]"
+	if fs.Parse(args) != nil || fs.NArg() != 0 || *keyFile == "" || *kid == "" || *ttl <= 0 || !mintable(grant.Scope(*scope)) {
+		fmt.Fprintln(stderr, usage)
 		return 2
 	}
-	tok, err := mintOperator(*keyFile, *kid, *ttl)
+	c := grant.Claims{Scope: grant.Scope(*scope), Repo: *repo, WS: *ws, Epoch: *epoch}
+	if c.Scope == grant.ScopeOperator && (c.Repo != "" || c.WS != "" || c.Epoch != 0) || c.Scope != grant.ScopeNode && (c.WS != "" || c.Epoch != 0) {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	signer, err := loadSigner(*keyFile, *kid)
 	if err != nil {
 		fmt.Fprintln(stderr, "motte operator-grant:", err)
 		return 1
+	}
+	c.Exp = time.Now().Add(*ttl).Unix()
+	tok, err := signer.Mint(c)
+	if err != nil {
+		fmt.Fprintln(stderr, usage)
+		return 2
 	}
 	fmt.Fprintln(stdout, tok)
 	return 0
 }
 
-func mintOperator(keyFile, kid string, ttl time.Duration) (string, error) {
+func mintable(s grant.Scope) bool {
+	return s == grant.ScopeOperator || s == grant.ScopeRead || s == grant.ScopeImport || s == grant.ScopeNode
+}
+
+func loadSigner(keyFile, kid string) (grant.Signer, error) {
 	raw, err := os.ReadFile(keyFile)
 	if err != nil {
-		return "", err
+		return grant.Signer{}, err
 	}
 	priv, err := signing.ParsePrivate(string(raw))
 	if err != nil {
-		return "", fmt.Errorf("key file %s: kid %q: %w", keyFile, kid, err)
+		return grant.Signer{}, fmt.Errorf("key file %s: kid %q: %w", keyFile, kid, err)
 	}
-	return grant.Signer{Kid: kid, Key: priv}.Mint(grant.Claims{Scope: grant.ScopeOperator, Exp: time.Now().Add(ttl).Unix()})
+	return grant.Signer{Kid: kid, Key: priv}, nil
 }
