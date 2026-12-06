@@ -2,6 +2,7 @@ package lower
 
 import (
 	"context"
+	"errors"
 	"io"
 	"io/fs"
 
@@ -89,12 +90,18 @@ func (b *BaseFile) ReadAt(p []byte, off int64) (int, error) {
 	if off >= b.f.N {
 		return 0, io.EOF
 	}
-	n := min(int64(len(p)), b.f.N-off)
+	n := int(min(int64(len(p)), b.f.N-off))
 	m, err := b.f.F.ReadAt(p[:n], b.f.Off+off)
-	if err == nil && m < len(p) {
-		err = io.EOF
+	if m < n {
+		if err == nil || errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return m, err
 	}
-	return m, err
+	if n < len(p) {
+		return m, io.EOF
+	}
+	return m, nil
 }
 
 func (b *BaseFile) Close() error { b.f.Close(); return nil }

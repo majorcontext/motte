@@ -45,14 +45,13 @@ func (n *Node) Open(ctx context.Context, flags uint32) (_ fs.FileHandle, _ uint3
 	if err != nil {
 		return nil, 0, ioErrno(err)
 	}
-	return &fhandle{v: v, f: bf, fd: bf.F.Fd()}, fuse.FOPEN_KEEP_CACHE, 0
+	return &fhandle{v: v, f: bf}, fuse.FOPEN_KEEP_CACHE, 0
 }
 
 // fhandle is an open cached blob: a whole file, or the bytes of a segment file.
 type fhandle struct {
-	v  *VFS
-	f  store.BlobFile
-	fd uintptr
+	v *VFS
+	f store.BlobFile
 }
 
 func (h *fhandle) Read(ctx context.Context, dest []byte, off int64) (res fuse.ReadResult, rerr syscall.Errno) {
@@ -61,7 +60,25 @@ func (h *fhandle) Read(ctx context.Context, dest []byte, off int64) (res fuse.Re
 	if off < 0 || off >= h.f.N {
 		return fuse.ReadResultData(nil), 0
 	}
-	return fuse.ReadResultFd(h.fd, h.f.Off+off, int(min(int64(len(dest)), h.f.N-off))), 0
+	return h.v.readBlobSpan(ctx, h.f, dest, off)
+}
+
+// readBlobSpan fills dest from the blob and answers EIO when the file gives fewer bytes than the blob has. A reply
+// that is short in the middle of a blob reads as the end of the file to the kernel, so it never goes out as a success.
+func (v *VFS) readBlobSpan(ctx context.Context, bf store.BlobFile, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	n := int(min(int64(len(dest)), bf.N-off))
+	m, err := bf.F.ReadAt(dest[:n], bf.Off+off)
+	if m < n {
+		if err == nil || errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		v.tel.LogError(ctx, "vfs.read.short", err, "offset", off, "asked", n, "got", m, "blob_bytes", bf.N)
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, syscall.EIO
+		}
+		return nil, fs.ToErrno(err)
+	}
+	return fuse.ReadResultData(dest[:n]), 0
 }
 
 // Flush answers ENOSYS so the kernel stops sending FLUSH.
@@ -120,9 +137,5 @@ func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64
 	if off < 0 || off >= bf.N {
 		return fuse.ReadResultData(nil), 0
 	}
-	m, err := bf.F.ReadAt(dest[:min(int64(len(dest)), bf.N-off)], bf.Off+off)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, fs.ToErrno(err)
-	}
-	return fuse.ReadResultData(dest[:m]), 0
+	return n.v.readBlobSpan(ctx, bf, dest, off)
 }

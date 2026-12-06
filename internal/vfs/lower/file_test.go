@@ -4,6 +4,10 @@ package lower
 
 import (
 	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 
@@ -41,7 +45,7 @@ func TestAHandleOfABlobInASegmentStopsAtTheEndOfTheBlob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &fhandle{v: v, f: bf, fd: bf.F.Fd()}
+	h := &fhandle{v: v, f: bf}
 	defer h.Release(t.Context())
 	buf := make([]byte, 64)
 	res, errno := h.Read(t.Context(), buf, 6)
@@ -56,5 +60,43 @@ func TestAHandleOfABlobInASegmentStopsAtTheEndOfTheBlob(t *testing.T) {
 	}
 	if _, errno := h.Lseek(t.Context(), 10, unix.SEEK_DATA); errno != syscall.ENXIO {
 		t.Errorf("SEEK_DATA at the end = %v, want ENXIO", errno)
+	}
+}
+
+// TestAHandleWhoseFileIsShorterThanItsBlobAnswersEIO: a read that returns fewer bytes than the blob has, with no
+// error, reads as the end of the file to the kernel, so the file looks cut at that byte.
+func TestAHandleWhoseFileIsShorterThanItsBlobAnswersEIO(t *testing.T) {
+	t.Parallel()
+	v, _ := overlayFixture(t)
+	f, err := os.Create(filepath.Join(t.TempDir(), "blob"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	if _, err := f.WriteString("0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	h := &fhandle{v: v, f: store.BlobFile{F: f, N: 100}}
+	buf := make([]byte, 50)
+	if res, errno := h.Read(t.Context(), buf, 0); errno != syscall.EIO {
+		t.Errorf("Read of a cut file = %d bytes, %v; want EIO", readSize(res), errno)
+	}
+}
+
+// TestABaseFileWhoseFileIsShorterThanItsBlobFailsTheRead: end of file inside a blob must fail, so the merged layer
+// cannot return a short success.
+func TestABaseFileWhoseFileIsShorterThanItsBlobFailsTheRead(t *testing.T) {
+	t.Parallel()
+	f, err := os.Create(filepath.Join(t.TempDir(), "blob"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	if _, err := f.WriteString("0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	b := &BaseFile{f: store.BlobFile{F: f, N: 100}, size: 100}
+	if _, err := b.ReadAt(make([]byte, 50), 0); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("ReadAt of a cut file = %v, want io.ErrUnexpectedEOF", err)
 	}
 }
