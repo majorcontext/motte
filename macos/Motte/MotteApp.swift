@@ -2,10 +2,22 @@ import SwiftUI
 
 @main
 struct MotteApp: App {
+    @State private var model = SetupModel(
+        source: FSKitStatusSource(),
+        guide: GuidePanelController(),
+        bundleID: Self.extensionBundleID,
+        openSettings: ExtensionSettings.open
+    )
+
     var body: some Scene {
-        WindowGroup {
-            Text("Enable MotteFS in System Settings, Login Items & Extensions, File System Extensions.")
-                .padding()
+        Window("Motte", id: "setup") {
+            SetupView(model: model)
         }
+        .windowResizability(.contentSize)
+    }
+
+    private static var extensionBundleID: String {
+        let appex = Bundle.main.bundleURL.appending(path: "Contents/Extensions/MotteFS.appex")
+        return Bundle(url: appex)?.bundleIdentifier ?? (Bundle.main.bundleIdentifier ?? "") + ".fs"
     }
 }

@@ -11,6 +11,10 @@
 		A10000000000000000000002 /* MotteFSExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* MotteFSExtension.swift */; };
 		A10000000000000000000003 /* MotteFSKitV1 in Frameworks */ = {isa = PBXBuildFile; productRef = A60000000000000000000001 /* MotteFSKitV1 */; };
 		A10000000000000000000004 /* MotteFS.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* MotteFS.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		A10000000000000000000100 /* FSKitStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000100 /* FSKitStatus.swift */; };
+		A10000000000000000000101 /* SetupModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000101 /* SetupModel.swift */; };
+		A10000000000000000000102 /* SetupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000102 /* SetupView.swift */; };
+		A10000000000000000000103 /* GuidePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000103 /* GuidePanel.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -47,6 +51,10 @@
 		A20000000000000000000007 /* MotteFS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MotteFS.entitlements; sourceTree = "<group>"; };
 		A20000000000000000000008 /* Shared.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Shared.xcconfig; sourceTree = "<group>"; };
 		A20000000000000000000009 /* MotteFSKit */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = MotteFSKit; path = MotteFSKit; sourceTree = "<group>"; };
+		A20000000000000000000100 /* FSKitStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FSKitStatus.swift; sourceTree = "<group>"; };
+		A20000000000000000000101 /* SetupModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupModel.swift; sourceTree = "<group>"; };
+		A20000000000000000000102 /* SetupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupView.swift; sourceTree = "<group>"; };
+		A20000000000000000000103 /* GuidePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuidePanel.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -91,6 +99,10 @@
 			isa = PBXGroup;
 			children = (
 				A20000000000000000000001 /* MotteApp.swift */,
+				A20000000000000000000103 /* GuidePanel.swift */,
+				A20000000000000000000102 /* SetupView.swift */,
+				A20000000000000000000101 /* SetupModel.swift */,
+				A20000000000000000000100 /* FSKitStatus.swift */,
 				A20000000000000000000005 /* Info.plist */,
 			);
 			path = Motte;
@@ -193,6 +205,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000001 /* MotteApp.swift in Sources */,
+				A10000000000000000000103 /* GuidePanel.swift in Sources */,
+				A10000000000000000000102 /* SetupView.swift in Sources */,
+				A10000000000000000000101 /* SetupModel.swift in Sources */,
+				A10000000000000000000100 /* FSKitStatus.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
