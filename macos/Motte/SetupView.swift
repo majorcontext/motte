@@ -65,6 +65,11 @@ struct SetupView: View {
                 .keyboardShortcut(.defaultAction)
 
             StatusRow(status: model.status)
+            if !model.hasGroupContainer {
+                Text("Motte couldn't create its shared folder, so mounts will fail.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             Spacer(minLength: 0)
         }
     }

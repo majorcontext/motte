@@ -55,6 +55,7 @@
 		A20000000000000000000101 /* SetupModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupModel.swift; sourceTree = "<group>"; };
 		A20000000000000000000102 /* SetupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupView.swift; sourceTree = "<group>"; };
 		A20000000000000000000103 /* GuidePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuidePanel.swift; sourceTree = "<group>"; };
+		A20000000000000000000110 /* Motte.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Motte.entitlements; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -104,6 +105,7 @@
 				A20000000000000000000101 /* SetupModel.swift */,
 				A20000000000000000000100 /* FSKitStatus.swift */,
 				A20000000000000000000005 /* Info.plist */,
+				A20000000000000000000110 /* Motte.entitlements */,
 			);
 			path = Motte;
 			sourceTree = "<group>";
@@ -251,6 +253,7 @@
 		AC0000000000000000000003 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Motte/Motte.entitlements;
 				INFOPLIST_FILE = Motte/Info.plist;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(MOTTE_APP_BUNDLE_ID)";
 				PRODUCT_NAME = Motte;
@@ -260,6 +263,7 @@
 		AC0000000000000000000004 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Motte/Motte.entitlements;
 				INFOPLIST_FILE = Motte/Info.plist;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(MOTTE_APP_BUNDLE_ID)";
 				PRODUCT_NAME = Motte;

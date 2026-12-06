@@ -26,6 +26,7 @@ enum ExtensionStatus: Equatable {
 final class SetupModel {
     private(set) var status = ExtensionStatus.checking
     private(set) var isGuideOpen = false
+    let hasGroupContainer: Bool
 
     private let source: any ExtensionStatusSource
     private let guide: any GuidePresenting
@@ -42,12 +43,14 @@ final class SetupModel {
         guide: any GuidePresenting,
         bundleID: String,
         openSettings: @escaping @MainActor () -> Bool,
+        hasGroupContainer: Bool,
         clock: any Clock<Duration> = ContinuousClock()
     ) {
         self.source = source
         self.guide = guide
         self.bundleID = bundleID
         self.openSettings = openSettings
+        self.hasGroupContainer = hasGroupContainer
         self.clock = clock
     }
 

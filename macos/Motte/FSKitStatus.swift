@@ -1,5 +1,6 @@
 import AppKit
 import FSKit
+import os
 
 struct FSKitStatusSource: ExtensionStatusSource {
     func isEnabled(bundleID: String) async throws -> Bool? {
@@ -21,5 +22,18 @@ enum ExtensionSettings {
             return FSClient.shared.openFileSystemExtensionsSettings()
         }
         return NSWorkspace.shared.open(loginItemsURL)
+    }
+}
+
+enum GroupContainer {
+    @discardableResult
+    static func create() -> Bool {
+        guard let group = Bundle.main.object(forInfoDictionaryKey: "MotteAppGroup") as? String,
+              FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) != nil
+        else {
+            Logger(subsystem: "com.majorcontext.motte", category: "setup").error("app group container is unavailable")
+            return false
+        }
+        return true
     }
 }

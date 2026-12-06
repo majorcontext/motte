@@ -6,7 +6,8 @@ struct MotteApp: App {
         source: FSKitStatusSource(),
         guide: GuidePanelController(),
         bundleID: Self.extensionBundleID,
-        openSettings: ExtensionSettings.open
+        openSettings: ExtensionSettings.open,
+        hasGroupContainer: GroupContainer.create()
     )
 
     var body: some Scene {
