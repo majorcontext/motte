@@ -628,6 +628,8 @@ type view struct {
 	lerr atomic.Pointer[error]
 	// ahead holds what the prefetches of the request read.
 	ahead *aheadBuf
+	// window is the size of the aligned ranges that the reads of the request make; zero reads what each object needs.
+	window int64
 	// before is a time before the view read the manifest, and after a time after it. A write that ended before
 	// before is in the view, and a view of a later before holds what this view read.
 	before, after time.Time
@@ -680,7 +682,7 @@ func (v *view) find(ctx context.Context, sha gitpack.SHA) (*gitpack.Pack, error)
 	if err != nil {
 		return nil, err
 	}
-	return e.p.Bind(reqReader{b: e.b, ctx: ctx, ahead: v.ahead}).WithLookup(func(name gitpack.SHA) (int64, bool) {
+	return e.p.Bind(reqReader{b: e.b, ctx: ctx, ahead: v.ahead, window: v.window}).WithLookup(func(name gitpack.SHA) (int64, bool) {
 		_, off, ok, err := v.s.lookup(ctx, h, name, ord)
 		if err != nil {
 			v.lerr.Store(&err)
@@ -1021,6 +1023,10 @@ func parseCommitInfo(t gitpack.Type, d []byte) (CommitInfo, error) {
 	return info, nil
 }
 
+// commitWalkWindow is the size of the aligned pack ranges that a commit walk reads: the commits of a history lie near each
+// other in a pack, so one read serves many.
+const commitWalkWindow = 256 << 10
+
 // RawCommit is a commit as the object store holds it.
 type RawCommit struct {
 	SHA  gitpack.SHA
@@ -1038,6 +1044,7 @@ func (s *Service) CommitWalk(ctx context.Context, repo Repo, sha gitpack.SHA, li
 	if err != nil {
 		return nil, err
 	}
+	v.window = commitWalkWindow
 	var out []RawCommit
 	seen := map[gitpack.SHA]bool{}
 	queue := []gitpack.SHA{sha}

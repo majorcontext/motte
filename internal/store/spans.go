@@ -65,12 +65,15 @@ type reqReader struct {
 	b     *packReader
 	ctx   context.Context
 	ahead *aheadBuf
+	// window, when it is not zero, is the size of the aligned ranges that a miss reads, so a request that reads
+	// objects that lie near each other makes one bucket read for many.
+	window int64
 }
 
 func (r reqReader) Size() int64 { return r.b.size }
 
 func (r reqReader) ReadAt(p []byte, off int64) (int, error) {
-	return r.b.readAt(r.ctx, r.ahead, p, off)
+	return r.b.readAt(r.ctx, r.ahead, p, off, r.window)
 }
 
 // aheadBuf holds the ranges that the prefetches of one request read, at most aheadKeep bytes, oldest out first. A
@@ -121,7 +124,7 @@ func (a *aheadBuf) keep(b *packReader, off int64, d []byte) {
 	a.held += len(d)
 }
 
-func (b *packReader) readAt(ctx context.Context, a *aheadBuf, p []byte, off int64) (int, error) {
+func (b *packReader) readAt(ctx context.Context, a *aheadBuf, p []byte, off, window int64) (int, error) {
 	if off < 0 {
 		return 0, io.EOF
 	}
@@ -132,14 +135,20 @@ func (b *packReader) readAt(ctx context.Context, a *aheadBuf, p []byte, off int6
 			d = b.cover(off, off+1)
 		}
 		if d == nil {
+			start := off
 			end := min(max(off+int64(len(p)-n), off+minRead), b.size)
+			if window > 0 {
+				start = off - off%window
+				end = min(max(start+window, off+int64(len(p)-n)), b.size)
+			}
 			var err error
-			if d, err = b.fetch(ctx, off, end); err != nil {
+			if d, err = b.fetch(ctx, start, end); err != nil {
 				return n, err
 			}
-			if len(d) == 0 {
+			if int64(len(d)) <= off-start {
 				return n, io.ErrUnexpectedEOF
 			}
+			d = d[off-start:]
 		}
 		c := copy(p[n:], d)
 		n += c

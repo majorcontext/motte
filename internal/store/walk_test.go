@@ -156,3 +156,40 @@ func TestCommitWalkReadsNoParentAfterAFirstCommitThatPassesTheByteBound(t *testi
 		t.Fatalf("%d commits after %d reads, %v, want the first commit alone after one read: no read once the data passes the bound", len(got), reads, err)
 	}
 }
+
+func TestCommitWalkReadsAHistoryInFewBucketReads(t *testing.T) {
+	t.Parallel()
+	for _, newestFirst := range []bool{true, false} {
+		w := newWorld(t)
+		tree := gitpack.Hash(gitpack.Tree, nil)
+		objs := []gitpack.Object{{Type: gitpack.Tree}}
+		var shas []gitpack.SHA
+		for i := range 1000 {
+			body := fmt.Sprintf("tree %s\n", tree)
+			if i > 0 {
+				body += fmt.Sprintf("parent %s\n", shas[i-1])
+			}
+			body += fmt.Sprintf("author a <a@x> %d +0000\ncommitter a <a@x> %d +0000\n\nc%d %s\n", 1700000000+i, 1700000000+i, i, strings.Repeat("x", 400))
+			o := gitpack.Object{Type: gitpack.Commit, Data: []byte(body)}
+			objs = append(objs, o)
+			shas = append(shas, gitpack.Hash(o.Type, o.Data))
+		}
+		if newestFirst {
+			slices.Reverse(objs)
+		}
+		pack, idx, _ := gitpack.Build(objs)
+		sum := sha256.Sum256(pack)
+		if err := w.svc.ImportPack(t.Context(), repo, hex.EncodeToString(sum[:]), idx, pack); err != nil {
+			t.Fatal(err)
+		}
+		svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+		before := w.spy.reads.Load()
+		got, err := svc.CommitWalk(t.Context(), repo, shas[999], 1000, 4<<20, nil)
+		if err != nil || len(got) != 1000 {
+			t.Fatalf("walk: %d commits, %v", len(got), err)
+		}
+		if reads := w.spy.reads.Load() - before; reads > 6 {
+			t.Fatalf("newest first %v: a walk of 1000 commits made %d bucket reads, want a few: each read is a store round trip", newestFirst, reads)
+		}
+	}
+}
