@@ -631,3 +631,48 @@ func TestAKeptWalkReadWhileTheRepositoryIsForgottenIsNotKeptInMemory(t *testing.
 		t.Fatal("a walk that was read before the repository was forgotten was served from memory afterwards")
 	}
 }
+
+type layerGauge struct {
+	bucket.Store
+	cur, most atomic.Int64
+}
+
+func (g *layerGauge) enter(n int64) func() {
+	now := g.cur.Add(n)
+	for {
+		m := g.most.Load()
+		if now <= m || g.most.CompareAndSwap(m, now) {
+			break
+		}
+	}
+	for range 200 {
+		runtime.Gosched()
+	}
+	return func() { g.cur.Add(-n) }
+}
+
+func (g *layerGauge) Get(ctx context.Context, key string) ([]byte, error) {
+	if strings.Contains(key, "/layers/") || strings.HasSuffix(key, ".idx") {
+		defer g.enter(1)()
+	}
+	return g.Store.Get(ctx, key)
+}
+
+func TestLayerLoadsOfAWalkHoldTheReadBudget(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	var shas []gitpack.SHA
+	for i := range 12 {
+		h, s := commitObjects(fmt.Sprintf("l%d", i), 40)
+		importCommits(t, w, append(h, gitpack.Object{Type: gitpack.Tree}))
+		shas = append(shas, s[39])
+	}
+	g := &layerGauge{Store: w.spy}
+	svc := store.New(g, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithRawReadBudget(1<<10))
+	if _, err := svc.CommitWalk(t.Context(), repo, shas[11], 1000, 4<<20, nil); err != nil {
+		t.Fatal(err)
+	}
+	if most := g.most.Load(); most > 1 {
+		t.Fatalf("%d layer reads were in flight at once, want 1: a layer load holds 3 times its length of a read budget that admits one", most)
+	}
+}

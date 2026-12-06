@@ -46,6 +46,11 @@ func (s *Service) layer(ctx context.Context, prefix string, e midx.Entry) (*laye
 		s.imisses.Add(1)
 		load, cancel := context.WithTimeout(context.WithoutCancel(ctx), layerLoadTimeout)
 		defer cancel()
+		release, err := s.admitLayerRead(load, layerReadBytes(e))
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		h, size, err := s.loadLayer(load, key, e)
 		if err != nil {
 			return nil, err
@@ -79,6 +84,25 @@ func (v *view) handle(ctx context.Context, i int) (*layerH, error) {
 	w := weak.Make(h)
 	v.handles[i].Store(&w)
 	return h, nil
+}
+
+// admitLayerRead holds the read budget for a read of n bytes of a layer, as every read of a pack range does, so that
+// the loads that a walk starts for layers it may need, and that outlive the request, stay inside the service bound.
+func (s *Service) admitLayerRead(ctx context.Context, n int64) (func(), error) {
+	cost := min(readBudgetFactor*n, s.readBudget)
+	if err := s.rflight.Acquire(ctx, cost); err != nil {
+		return nil, err
+	}
+	return func() { s.rflight.Release(cost) }, nil
+}
+
+// layerReadBytes is what a load of the layer reads and parses. The entry of an index layer has no size: a v2 index is
+// 1072 bytes, 28 for each object and 8 more for each offset that does not fit in 31 bits, at most 36 for each object.
+func layerReadBytes(e midx.Entry) int64 {
+	if e.IsIndex() {
+		return 1072 + 36*int64(e.Objects)
+	}
+	return int64(e.Dir)
 }
 
 func (s *Service) loadLayer(ctx context.Context, key string, e midx.Entry) (*layerH, int, error) {

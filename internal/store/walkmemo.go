@@ -66,17 +66,21 @@ func walkBytes(commits []RawCommit) int64 {
 }
 
 func encodeWalk(a walkAnswer, at time.Time) []byte {
-	body := binary.AppendUvarint(nil, uint64(len(a.boundary)))
-	body = append(body, a.boundary...)
-	body = binary.AppendUvarint(body, uint64(len(a.commits)))
-	for _, c := range a.commits {
-		body = binary.AppendUvarint(body, uint64(len(c.Data)))
-		body = append(body, c.Data...)
-	}
-	out := append([]byte(walkMagic), binary.BigEndian.AppendUint64(nil, uint64(at.UnixNano()))...)
-	out = binary.BigEndian.AppendUint64(out, uint64(walkHeader+len(body)))
+	size := walkHeader + 10*(2+len(a.commits)) + len(a.boundary) + int(walkBytes(a.commits))
+	out := make([]byte, 0, size)
+	out = append(out, walkMagic...)
+	out = binary.BigEndian.AppendUint64(out, uint64(at.UnixNano()))
+	out = binary.BigEndian.AppendUint64(out, 0)
 	out = append(out, a.stop)
-	return append(out, body...)
+	out = binary.AppendUvarint(out, uint64(len(a.boundary)))
+	out = append(out, a.boundary...)
+	out = binary.AppendUvarint(out, uint64(len(a.commits)))
+	for _, c := range a.commits {
+		out = binary.AppendUvarint(out, uint64(len(c.Data)))
+		out = append(out, c.Data...)
+	}
+	binary.BigEndian.PutUint64(out[12:20], uint64(len(out)))
+	return out
 }
 
 // walkHead reads the creation time and the length of an object from its first bytes.
