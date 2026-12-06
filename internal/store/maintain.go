@@ -201,6 +201,7 @@ func (s *Service) Maintain(ctx context.Context, repo Repo) error {
 	if err := s.locked(ctx, repo, func() error { return s.collect(ctx, repo) }); err != nil {
 		return s.failed(err)
 	}
+	s.pruneWalks(ctx, repo)
 	if m, _, err := s.loadManifest(ctx, repo); err == nil {
 		s.seeLayers(repo, len(m.Layers))
 	}

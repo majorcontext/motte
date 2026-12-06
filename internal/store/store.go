@@ -159,6 +159,12 @@ type Service struct {
 	fillBlobs int
 	rcache    *rangeCache
 	warmChunk int
+	wcache    *clockCache
+	keeping   *semaphore.Weighted
+	keepers   sync.WaitGroup
+	pruned    map[string]string
+	wmu       sync.Mutex
+	wgen      uint64
 	// rflight bounds the bytes of the bucket reads that outlive the requests that began them.
 	rflight        *semaphore.Weighted
 	readBudget     int64
@@ -297,7 +303,7 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 }
 
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
-	s := &Service{st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
+	s := &Service{st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
 	for _, o := range opts {
 		o(s)
 	}
@@ -1026,6 +1032,8 @@ func parseCommitInfo(t gitpack.Type, d []byte) (CommitInfo, error) {
 
 // commitWalkWindow is the size of the aligned pack ranges that a commit walk reads: the commits of a history lie near each
 // other in a pack, so one read serves many.
+const commitWalkBoundaryMax = 4 << 20
+
 const commitWalkWindow = 256 << 10
 
 // preloadLayers is the most layers that a walk loads at once before its first lookup.
@@ -1061,24 +1069,58 @@ type RawCommit struct {
 // that the read may need, which is more than the data for a commit that the pack stores as a delta. A client that
 // walks with Commit and the same limit visits the same commits, as far as the byte bound lets it.
 func (s *Service) CommitWalk(ctx context.Context, repo Repo, sha gitpack.SHA, limit int, maxBytes int64, grow func(held, footprint int64) error) ([]RawCommit, error) {
-	v, err := s.view(ctx, repo)
+	key, err := walkKey(repo, sha, limit, maxBytes)
 	if err != nil {
 		return nil, err
+	}
+	s.wmu.Lock()
+	gen := s.wgen
+	s.wmu.Unlock()
+	if a, ok, err := s.recallWalk(ctx, gen, key, sha, limit, maxBytes, grow); err != nil {
+		return nil, err
+	} else if ok {
+		if grow != nil {
+			if err := grow(walkBytes(a.commits), 0); err != nil {
+				return nil, err
+			}
+		}
+		return a.commits, nil
+	}
+	a, complete, err := s.walkCommits(ctx, repo, sha, limit, maxBytes, grow)
+	if err != nil {
+		return nil, err
+	}
+	if complete {
+		s.rememberWalk(repo, key, a, gen)
+	}
+	return a.commits, nil
+}
+
+func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, limit int, maxBytes int64, grow func(held, footprint int64) error) (a walkAnswer, complete bool, err error) {
+	v, err := s.view(ctx, repo)
+	if err != nil {
+		return a, false, err
 	}
 	v.window = commitWalkWindow
 	ctx = withWarm(ctx)
 	v.preload(ctx)
-	var out []RawCommit
+	complete = true
+	out := []RawCommit(nil)
 	seen := map[gitpack.SHA]bool{}
 	queue := []gitpack.SHA{sha}
 	var total int64
-	for len(queue) > 0 && len(out) < limit {
+	for len(queue) > 0 {
+		if len(out) >= limit {
+			a.stop = stopLimit
+			break
+		}
 		id := queue[0]
 		queue = queue[1:]
 		if seen[id] {
 			continue
 		}
 		if len(out) > 0 && total >= maxBytes {
+			a.stop = stopBytes
 			break
 		}
 		seen[id] = true
@@ -1088,23 +1130,29 @@ func (s *Service) CommitWalk(ctx context.Context, repo Repo, sha gitpack.SHA, li
 		}
 		t, d, err := v.getSized(ctx, id, before)
 		if errors.Is(err, ErrNotFound) && len(out) > 0 {
+			complete = false
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return a, false, err
 		}
 		if len(out) > 0 && total+int64(len(d)) > maxBytes {
+			a.stop, a.boundary = stopBytes, d
+			if len(d) > commitWalkBoundaryMax {
+				complete = false
+			}
 			break
 		}
 		info, err := parseCommitInfo(t, d)
 		if err != nil {
-			return nil, err
+			return a, false, err
 		}
 		out = append(out, RawCommit{SHA: id, Data: d})
 		total += int64(len(d))
 		queue = append(queue, info.Parents...)
 	}
-	return out, nil
+	a.commits = out
+	return a, complete, nil
 }
 
 // ErrNoPath is the failure of File for a path that names no file of the commit.
