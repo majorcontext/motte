@@ -48,4 +48,8 @@ func (h *landHub) Close() {
 
 // Close stops the leaders of lands and waits for them. Call it after the server stops taking requests and before the
 // metadata store closes.
-func (s *Server) Close() { s.hub.Close() }
+func (s *Server) Close() {
+	s.hub.Close()
+	s.objects.StopKept()
+	s.objects.WaitKept()
+}

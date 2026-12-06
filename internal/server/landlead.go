@@ -363,6 +363,7 @@ func (b *batchRun) attempt(ctx context.Context) (retry bool, err error) {
 		return false, err
 	}
 	s.notify()
+	s.keepWalk(b.key.Repo, b.key.Ref, moved.Generation, moved.Commit)
 	b.tell(moved.Generation)
 	return false, nil
 }

@@ -211,6 +211,7 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 	verifier := grant.NewVerifier(
 		grant.Key{Kid: "cp", Public: cpPub, Scopes: []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWrite, grant.ScopeImport, grant.ScopeOperator, grant.ScopeMerge}},
 		grant.Key{Kid: "node", Public: nodePub, Scopes: []grant.Scope{grant.ScopeNode}})
+	var settles []func()
 	build := func(instance string) *httptest.Server {
 		testcount.Add(t, testcount.Servers)
 		cfg := server.Config{Meta: store, Bucket: bkt, Verifier: verifier, Events: server.EventsConfig{Instance: instance}, RangeCacheBytes: mstore.DefaultRangeCacheBytes}
@@ -221,6 +222,7 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 			o.change(&cfg)
 		}
 		srv := server.New(cfg)
+		settles = append(settles, srv.Settle)
 		ts := httptest.NewServer(srv.Handler())
 		t.Cleanup(srv.Close)
 		t.Cleanup(ts.Close)
@@ -230,7 +232,11 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 		store: store, Operator: grant.Signer{Kid: "cp", Key: cpKey}, Node: grant.Signer{Kid: "node", Key: nodeKey},
 		Expire: time.Now().Add(time.Hour),
 	}
-	testhook.Register(s, testhook.Stack{Meta: store, Bucket: bkt, Verifier: verifier})
+	testhook.Register(s, testhook.Stack{Meta: store, Bucket: bkt, Verifier: verifier, Settle: func() {
+		for _, f := range settles {
+			f()
+		}
+	}})
 	t.Cleanup(func() { testhook.Unregister(s) })
 	s.URL = build("").URL
 	for i := range o.replicas {

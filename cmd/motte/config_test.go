@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ func TestLoadConfigChoosesBackendsAndRefusesUnknownOnes(t *testing.T) {
 	t.Parallel()
 	keys := `[{"kid":"k","key":"` + publicKeyText(t) + `","scopes":["node"]}]`
 	rangeCacheMiB := map[string]int{"postgres by default": 256, "range cache set": 512}
+	walkRefs := map[string][]string{"postgres by default": nil, "walk refs set": {"main", "dev"}, "walk refs off": {}}
 	hedge := map[string]bool{"postgres by default": true, "hedge on": true, "hedge off": false, "hedge old percent": true, "hedge old zero": false}
 	warned := map[string]int{"gcs clients set": 1, "hedge old percent": 1, "hedge old zero": 1, "hedge delays set": 2, "pprof contention set": 1}
 	for name, c := range map[string]struct {
@@ -44,6 +46,8 @@ func TestLoadConfigChoosesBackendsAndRefusesUnknownOnes(t *testing.T) {
 		"oidc needs an issuer": {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_OIDC_AUDIENCE": "a"}, false},
 		"tls needs both":       {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_TLS_CERT": "c.pem"}, false},
 		"range cache set":      {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_RANGE_CACHE_MIB": "512"}, true},
+		"walk refs set":        {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_WALK_REFS": "main, dev"}, true},
+		"walk refs off":        {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_WALK_REFS": "off"}, true},
 		"layer caps set":       {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_LAYER_ROWS": "32", "MOTTE_LAYER_GIB": "64", "MOTTE_LAYER_AGE": "48h"}, true},
 		"layer rows zero":      {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_LAYER_ROWS": "0"}, false},
 		"layer age bad":        {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_LAYER_AGE": "soon"}, false},
@@ -70,6 +74,9 @@ func TestLoadConfigChoosesBackendsAndRefusesUnknownOnes(t *testing.T) {
 		}
 		if want, ok := rangeCacheMiB[name]; ok && cfg.rangeCacheMiB != want {
 			t.Errorf("%s: range cache = %d MiB, want %d", name, cfg.rangeCacheMiB, want)
+		}
+		if want, ok := walkRefs[name]; ok && !slices.Equal(cfg.walkRefs, want) {
+			t.Errorf("%s: walk refs = %q, want %q", name, cfg.walkRefs, want)
 		}
 		if want, ok := hedge[name]; ok && cfg.hedge != want {
 			t.Errorf("%s: hedge = %v, want %v", name, cfg.hedge, want)

@@ -437,8 +437,8 @@ func TestLandKeepsOneTerminalResultWhenTheFailureIsNotRecorded(t *testing.T) {
 	eachBackend(t, func(t *testing.T, l *landEnv) {
 		store := &failFinish{Store: l.Meta}
 		store.left.Store(4)
-		srv := httptest.NewServer(server.New(server.Config{Meta: store, Bucket: l.Bucket, Verifier: l.Verifier,
-			Lands: server.LandsConfig{Poll: 2 * time.Millisecond}}).Handler())
+		srv := httptest.NewServer(closing(t, server.New(server.Config{Meta: store, Bucket: l.Bucket, Verifier: l.Verifier,
+			Lands: server.LandsConfig{Poll: 2 * time.Millisecond}})).Handler())
 		t.Cleanup(srv.Close)
 		c := client.New(srv.URL, client.StaticGrant(l.MergeGrant(t, l.repo)))
 		_, err := c.Land(context.Background(), l.repo, api.LandRequest{Ref: "main", Base: l.root, Head: l.root})
@@ -467,8 +467,8 @@ func TestLandRetriesWhenTheProtectedListCannotBeRead(t *testing.T) {
 		if _, err := l.merge.SwapRef(context.Background(), "feature", 0, l.root); err != nil {
 			t.Fatal(err)
 		}
-		srv := httptest.NewServer(server.New(server.Config{Meta: &failProtected{Store: l.Meta}, Bucket: l.Bucket, Verifier: l.Verifier,
-			Lands: server.LandsConfig{Poll: 2 * time.Millisecond}}).Handler())
+		srv := httptest.NewServer(closing(t, server.New(server.Config{Meta: &failProtected{Store: l.Meta}, Bucket: l.Bucket, Verifier: l.Verifier,
+			Lands: server.LandsConfig{Poll: 2 * time.Millisecond}})).Handler())
 		t.Cleanup(srv.Close)
 		c := client.New(srv.URL, client.StaticGrant(l.WriteGrant(t, l.repo)))
 		if _, err := c.Land(context.Background(), l.repo, api.LandRequest{Ref: "feature", Base: l.root, Head: head}); err != nil {
@@ -490,8 +490,8 @@ func TestLandLeaderWaitsForTheLeaseOfAnotherOwnerAndThenLands(t *testing.T) {
 			t.Fatal(err)
 		}
 		// The lease outlasts any batch: a batch that outlasts its lease loses it at the ref move, and the next leader fails the same way.
-		srv := httptest.NewServer(server.New(server.Config{Meta: l.Meta, Bucket: l.Bucket, Verifier: l.Verifier,
-			Lands: server.LandsConfig{Lease: time.Hour, Poll: time.Millisecond, Timeout: 5 * time.Second}}).Handler())
+		srv := httptest.NewServer(closing(t, server.New(server.Config{Meta: l.Meta, Bucket: l.Bucket, Verifier: l.Verifier,
+			Lands: server.LandsConfig{Lease: time.Hour, Poll: time.Millisecond, Timeout: 5 * time.Second}})).Handler())
 		t.Cleanup(srv.Close)
 		c := client.New(srv.URL, client.StaticGrant(l.MergeGrant(t, l.repo)))
 		var wg sync.WaitGroup
@@ -521,8 +521,8 @@ func TestLandLeaderTakesTheLeaseAtTheEndOfAnotherOwnersLease(t *testing.T) {
 		if end, err := l.Meta.AcquireLandLease(ctx, l.repo, "main", "other-owner", now, now.Add(100*time.Millisecond)); err != nil || !end.Equal(now.Add(100*time.Millisecond)) {
 			t.Fatalf("acquire = %v, %v", end, err)
 		}
-		srv := httptest.NewServer(server.New(server.Config{Meta: l.Meta, Bucket: l.Bucket, Verifier: l.Verifier, Events: server.EventsConfig{Clock: clk},
-			Lands: server.LandsConfig{Lease: time.Hour, Poll: time.Hour, Timeout: 2 * time.Hour}}).Handler())
+		srv := httptest.NewServer(closing(t, server.New(server.Config{Meta: l.Meta, Bucket: l.Bucket, Verifier: l.Verifier, Events: server.EventsConfig{Clock: clk},
+			Lands: server.LandsConfig{Lease: time.Hour, Poll: time.Hour, Timeout: 2 * time.Hour}})).Handler())
 		t.Cleanup(srv.Close)
 		timers := clk.Trap().NewTimer()
 		done := make(chan error, 1)

@@ -71,7 +71,7 @@ func newLeaseBubble(t *testing.T) *leaseBubble {
 	pub := key.Public()
 	b := &leaseBubble{t: t, meta: db, hook: new(atomic.Pointer[func(context.Context)])}
 	b.srv = server.New(server.Config{
-		Meta: db, Bucket: slowBucket{root.Bucket("motte"), b.hook}, Events: server.EventsConfig{Instance: "a"},
+		Meta: db, Bucket: slowBucket{root.Bucket("motte"), b.hook}, WalkRefs: []string{}, Events: server.EventsConfig{Instance: "a"},
 		Lands:    server.LandsConfig{Lease: batchLease, Poll: time.Second, Timeout: 30 * time.Second},
 		Verifier: grant.NewVerifier(grant.Key{Kid: "cp", Public: pub, Scopes: []grant.Scope{grant.ScopeImport, grant.ScopeMerge}}),
 	})

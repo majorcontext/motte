@@ -139,8 +139,8 @@ func (s *Server) getCommit(w http.ResponseWriter, r *http.Request, c call) error
 // answer) plus the footprint of the next read, and it grows again to cover the answer before the answer is built.
 const (
 	maxCommitWalk      = 2000
-	defaultCommitWalk  = 1000
-	maxCommitWalkBytes = 4 << 20
+	defaultCommitWalk  = store.WalkDefaultLimit
+	maxCommitWalkBytes = store.WalkDefaultBytes
 	commitWalkCost     = 5
 )
 

@@ -15,6 +15,8 @@ type Stack struct {
 	Meta     meta.Store
 	Bucket   bucket.Store
 	Verifier *grant.Verifier
+	// Settle waits for the background work that the requests so far started on every server of the stack.
+	Settle func()
 }
 
 var stacks sync.Map

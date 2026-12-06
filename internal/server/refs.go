@@ -7,6 +7,7 @@ import (
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/grant"
+	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/refname"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/meta"
@@ -34,8 +35,26 @@ func (s *Server) writeRefAs(ctx context.Context, c call, w refWrite) (meta.Ref, 
 	ref, err := s.moveRef(ctx, c, w)
 	if err == nil {
 		s.notify()
+		s.keepWalk(c.claims.Repo, ref.Name, ref.Generation, ref.Commit)
 	}
 	return ref, err
+}
+
+// keepWalk asks the object service to keep the default commit walk of the new tip of a ref that the service keeps
+// walks for. It does nothing for a ref that was removed, and no failure of it reaches the write.
+func (s *Server) keepWalk(repoText, ref string, gen int64, commit string) {
+	if !s.walkRefs[ref] || commit == "" {
+		return
+	}
+	repo, err := store.ParseRepo(repoText)
+	if err != nil {
+		return
+	}
+	tip, err := gitpack.ParseSHA(commit)
+	if err != nil {
+		return
+	}
+	s.objects.KeepWalk(repo, ref, gen, tip)
 }
 
 func (s *Server) moveRef(ctx context.Context, c call, w refWrite) (meta.Ref, error) {

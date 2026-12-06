@@ -1,6 +1,10 @@
 package store
 
 import (
+	"context"
+	"time"
+
+	"github.com/majorcontext/motte/internal/gitpack"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/majorcontext/motte/internal/midx"
@@ -29,3 +33,16 @@ func WithRawReadBudget(n int64) Option {
 
 // WaitForKeptWalks waits until the walks that the service keeps in the background are stored.
 func WaitForKeptWalks(s *Service) { s.keepers.Wait() }
+
+// WalkBytes is the encoded walk of tip: derived from the kept walk of its parent, or computed in full.
+func WalkBytes(s *Service, repo Repo, tip gitpack.SHA, limit int, maxBytes int64, derive bool) ([]byte, bool, error) {
+	var a walkAnswer
+	ok := true
+	var err error
+	if derive {
+		a, ok, err = s.deriveWalk(context.Background(), 0, walkJob{repo: repo, tip: tip}, limit, maxBytes, nil)
+	} else {
+		a, ok, err = s.walkCommits(context.Background(), repo, tip, limit, maxBytes, nil)
+	}
+	return encodeWalk(a, time.Time{}), ok, err
+}

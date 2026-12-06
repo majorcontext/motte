@@ -29,9 +29,9 @@ calibrate 0.037
 
 # Each limit is the measured count plus a small margin. Servers and schemas are the contract tests, which start a
 # server on a PostgreSQL schema or a SQLite file each. Processes are the git commands of the test helpers.
-count internal/server servers 126
-count internal/server schemas 77
-count internal/server processes 169
+count internal/server servers 131
+count internal/server schemas 79
+count internal/server processes 173
 count cmd/motte servers 1
 count testserver servers 9
 count cmd/motte-loadtest servers 1

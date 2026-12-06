@@ -60,6 +60,8 @@ type config struct {
 	warnings []string
 	// rangeCacheMiB is the memory of the range cache in MiB; 0 turns it off.
 	rangeCacheMiB int
+	// walkRefs are the refs whose commit walk the service computes after each move; nil means the default branch.
+	walkRefs []string
 	// Zero takes the server default.
 	layerRows int
 	layerGiB  int
@@ -93,6 +95,7 @@ type config struct {
 //	MOTTE_COMPACTION       false (default) or true; true runs pack compaction, layer merges and file deletion on this replica
 //	MOTTE_COMPACTION_INTERVAL  wait between maintenance passes, a Go duration, default 30s
 //	MOTTE_COMPACTION_GRACE     how long a retired file stays before deletion, a Go duration, default 1h
+//	MOTTE_WALK_REFS            optional; comma-separated refs whose default commit walk is computed after each move, default the default branch; off turns it off
 //	MOTTE_RANGE_CACHE_MIB      memory of the cache of pack ranges that requests share, in MiB, default 256; 0 turns it off
 //	MOTTE_LAYER_ROWS           most workspace layer rows of one repository, default 16
 //	MOTTE_LAYER_GIB            most GiB that the layers of one repository name, default 16
@@ -161,6 +164,14 @@ func loadConfig(getenv func(string) string) (config, error) {
 				return config{}, errors.New(v.name + " must be a positive duration")
 			}
 			*v.to = d
+		}
+	}
+	if text := getenv("MOTTE_WALK_REFS"); text != "" {
+		c.walkRefs = []string{}
+		for _, r := range strings.Split(text, ",") {
+			if r = strings.TrimSpace(r); r != "" && r != "off" {
+				c.walkRefs = append(c.walkRefs, r)
+			}
 		}
 	}
 	c.rangeCacheMiB = store.DefaultRangeCacheBytes >> 20

@@ -21,6 +21,7 @@ import (
 	"github.com/majorcontext/motte/internal/access"
 	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/clock"
+	"github.com/majorcontext/motte/internal/repos"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/meta"
 )
@@ -48,6 +49,9 @@ type Config struct {
 	RangeCacheBytes int64
 	// Limits are the size limits of the requests. Zero fields take the defaults.
 	Limits Limits
+	// WalkRefs are the refs whose default commit walk the service computes after each move. Nil means the default
+	// branch; an empty list turns the precompute off.
+	WalkRefs []string
 	// Warm makes the server answer /ready with 503 until Warm has opened every pack index.
 	Warm bool
 	// Clock paces the retry of Warm. It defaults to the real clock.
@@ -56,6 +60,7 @@ type Config struct {
 
 type Server struct {
 	limits     Limits
+	walkRefs   map[string]bool
 	index      meta.Store
 	objects    objects
 	bearer     authenticate
@@ -108,6 +113,14 @@ func New(cfg Config) *Server {
 	limits := cfg.Limits.withDefaults()
 	s := &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock)}
 	s.cold.Store(cfg.Warm)
+	refs := cfg.WalkRefs
+	if refs == nil {
+		refs = []string{repos.DefaultBranch}
+	}
+	s.walkRefs = make(map[string]bool, len(refs))
+	for _, r := range refs {
+		s.walkRefs[r] = true
+	}
 	if s.now == nil {
 		s.now = time.Now
 	}
@@ -265,3 +278,6 @@ func (s *Server) registerCacheMetrics() {
 	mgauge("motte_manifest_layers_sum", "Layers of all repositories that maintenance has seen.", func(m store.MaintStats) int64 { return m.LayersSum })
 	mgauge("motte_manifest_repos", "Repositories that maintenance has seen.", func(m store.MaintStats) int64 { return m.Repos })
 }
+
+// Settle waits until the background work on commit walks that earlier requests started has ended.
+func (s *Server) Settle() { s.objects.WaitKept() }

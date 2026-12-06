@@ -63,8 +63,8 @@ func TestCloseEndsALeaderThatWaitsForAnotherLease(t *testing.T) {
 		if _, err := l.Meta.AcquireLandLease(ctx, l.repo, "main", "other-replica", now, now.Add(time.Hour)); err != nil {
 			t.Fatal(err)
 		}
-		replica := server.New(server.Config{Meta: l.Meta, Bucket: l.Bucket, Verifier: l.Verifier, Events: server.EventsConfig{Instance: "replica-3"},
-			Lands: server.LandsConfig{Lease: time.Hour, Poll: time.Millisecond, Timeout: 50 * time.Millisecond}})
+		replica := closing(t, server.New(server.Config{Meta: l.Meta, Bucket: l.Bucket, Verifier: l.Verifier, Events: server.EventsConfig{Instance: "replica-3"},
+			Lands: server.LandsConfig{Lease: time.Hour, Poll: time.Millisecond, Timeout: 50 * time.Millisecond}}))
 		ts := httptest.NewServer(replica.Handler())
 		defer ts.Close()
 		var o objSet
@@ -189,8 +189,8 @@ func TestAWaitingRequestFindsTheTombstoneOfItsLand(t *testing.T) {
 		if _, err := l.Meta.AcquireLandLease(ctx, l.repo, "main", "other-replica", now, now.Add(time.Hour)); err != nil {
 			t.Fatal(err)
 		}
-		srv := httptest.NewServer(server.New(server.Config{Meta: l.Meta, Bucket: l.Bucket, Verifier: l.Verifier, Events: server.EventsConfig{Clock: clk},
-			Lands: server.LandsConfig{Lease: 2 * time.Hour, Poll: time.Minute, Timeout: 3 * time.Hour}}).Handler())
+		srv := httptest.NewServer(closing(t, server.New(server.Config{Meta: l.Meta, Bucket: l.Bucket, Verifier: l.Verifier, Events: server.EventsConfig{Clock: clk},
+			Lands: server.LandsConfig{Lease: 2 * time.Hour, Poll: time.Minute, Timeout: 3 * time.Hour}})).Handler())
 		t.Cleanup(srv.Close)
 		timers := clk.Trap().NewTimer()
 		done := make(chan error, 1)

@@ -156,15 +156,23 @@ type Service struct {
 	// heldCheck is the most objects of a put that allHeld looks up first.
 	heldCheck int
 	// fillBlobs is the blobs that a bulk tree read gathers before it starts a fill of their sizes.
-	fillBlobs int
-	rcache    *rangeCache
-	warmChunk int
-	wcache    *clockCache
-	keeping   *semaphore.Weighted
-	keepers   sync.WaitGroup
-	pruned    map[string]string
-	wmu       sync.Mutex
-	wgen      uint64
+	fillBlobs  int
+	rcache     *rangeCache
+	warmChunk  int
+	wcache     *clockCache
+	keeping    *semaphore.Weighted
+	keepers    sync.WaitGroup
+	pruned     map[string]string
+	wmu        sync.Mutex
+	wgen       uint64
+	preMu      sync.Mutex
+	prePending map[string]walkJob
+	preOrder   []string
+	preRunning int
+	preBusy    map[string]bool
+	preClosed  bool
+	preCtx     context.Context
+	preStop    context.CancelFunc
 	// rflight bounds the bytes of the bucket reads that outlive the requests that began them.
 	rflight        *semaphore.Weighted
 	readBudget     int64
@@ -303,7 +311,8 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 }
 
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
-	s := &Service{st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
+	preCtx, preStop := context.WithCancel(context.Background())
+	s := &Service{preCtx: preCtx, preStop: preStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
 	for _, o := range opts {
 		o(s)
 	}
@@ -1096,14 +1105,26 @@ func (s *Service) CommitWalk(ctx context.Context, repo Repo, sha gitpack.SHA, li
 	return a.commits, nil
 }
 
-func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, limit int, maxBytes int64, grow func(held, footprint int64) error) (a walkAnswer, complete bool, err error) {
+func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, limit int, maxBytes int64, grow func(held, footprint int64) error) (walkAnswer, bool, error) {
 	v, err := s.view(ctx, repo)
 	if err != nil {
-		return a, false, err
+		return walkAnswer{}, false, err
 	}
 	v.window = commitWalkWindow
 	ctx = withWarm(ctx)
 	v.preload(ctx)
+	return runWalk(sha, limit, maxBytes, func(id gitpack.SHA, held int64) (gitpack.Type, []byte, error) {
+		var before func(int64) error
+		if grow != nil {
+			before = func(footprint int64) error { return grow(held, footprint) }
+		}
+		return v.getSized(ctx, id, before)
+	})
+}
+
+// runWalk is the walk itself over a source of commits: a full walk reads the repository, a derived one reads the answer
+// of the parent. get returns ErrNotFound for a commit that the source lacks.
+func runWalk(sha gitpack.SHA, limit int, maxBytes int64, get func(id gitpack.SHA, held int64) (gitpack.Type, []byte, error)) (a walkAnswer, complete bool, err error) {
 	complete = true
 	out := []RawCommit(nil)
 	seen := map[gitpack.SHA]bool{}
@@ -1124,11 +1145,7 @@ func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, l
 			break
 		}
 		seen[id] = true
-		var before func(int64) error
-		if grow != nil {
-			before = func(footprint int64) error { return grow(total, footprint) }
-		}
-		t, d, err := v.getSized(ctx, id, before)
+		t, d, err := get(id, total)
 		if errors.Is(err, ErrNotFound) && len(out) > 0 {
 			complete = false
 			continue
