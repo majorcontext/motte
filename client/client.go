@@ -282,6 +282,24 @@ func (c *Client) Object(ctx context.Context, sha string) (Object, error) {
 	return Object{Type: out.Type, Data: data}, err
 }
 
+// CommitWalk returns the raw commit sha and its ancestors, breadth first, at most limit commits. The service bounds the
+// answer in count and in bytes, so it can return fewer than limit when the history is longer.
+func (c *Client) CommitWalk(ctx context.Context, sha string, limit int) ([][]byte, error) {
+	var out api.CommitWalk
+	if err := c.do(ctx, http.MethodGet, "/v1/vcs/commit-walk"+segs(sha)+"?limit="+strconv.Itoa(limit), nil, &out); err != nil {
+		return nil, err
+	}
+	commits := make([][]byte, len(out.Commits))
+	for i, o := range out.Commits {
+		data, err := unb64(o.Data)
+		if err != nil {
+			return nil, err
+		}
+		commits[i] = data
+	}
+	return commits, nil
+}
+
 // Has reports for each sha whether the repository holds it.
 func (c *Client) Has(ctx context.Context, shas []string) ([]bool, error) {
 	var out api.Has

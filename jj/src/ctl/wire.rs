@@ -181,6 +181,10 @@ pub enum Request {
     },
     Stats,
     Whoami,
+    Walk {
+        sha: String,
+        limit: usize,
+    },
 }
 
 impl Request {

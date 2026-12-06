@@ -983,6 +983,10 @@ func (v *view) commit(ctx context.Context, sha gitpack.SHA, grow func(size int64
 	if err != nil {
 		return CommitInfo{}, err
 	}
+	return parseCommitInfo(t, d)
+}
+
+func parseCommitInfo(t gitpack.Type, d []byte) (CommitInfo, error) {
 	if t != gitpack.Commit || !bytes.HasPrefix(d, []byte("tree ")) || len(d) < 45 {
 		return CommitInfo{}, ErrInvalid
 	}
@@ -1015,6 +1019,62 @@ func (v *view) commit(ctx context.Context, sha gitpack.SHA, grow func(size int64
 	}
 	info.Time = time.Unix(sec, 0).UTC()
 	return info, nil
+}
+
+// RawCommit is a commit as the object store holds it.
+type RawCommit struct {
+	SHA  gitpack.SHA
+	Data []byte
+}
+
+// CommitWalk returns the commit sha and its ancestors breadth first, parents in the order of the commit, at most limit
+// commits and maxBytes of commit data: it stops before a commit that would pass maxBytes, but always returns the
+// first commit. A parent that the repository lacks ends that branch and is looked up once; the start commit must
+// exist. Before it reads a commit it calls grow with the bytes of commit data that it holds so far and the footprint
+// that the read may need, which is more than the data for a commit that the pack stores as a delta. A client that
+// walks with Commit and the same limit visits the same commits, as far as the byte bound lets it.
+func (s *Service) CommitWalk(ctx context.Context, repo Repo, sha gitpack.SHA, limit int, maxBytes int64, grow func(held, footprint int64) error) ([]RawCommit, error) {
+	v, err := s.view(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	var out []RawCommit
+	seen := map[gitpack.SHA]bool{}
+	queue := []gitpack.SHA{sha}
+	var total int64
+	for len(queue) > 0 && len(out) < limit {
+		id := queue[0]
+		queue = queue[1:]
+		if seen[id] {
+			continue
+		}
+		if len(out) > 0 && total >= maxBytes {
+			break
+		}
+		seen[id] = true
+		var before func(int64) error
+		if grow != nil {
+			before = func(footprint int64) error { return grow(total, footprint) }
+		}
+		t, d, err := v.getSized(ctx, id, before)
+		if errors.Is(err, ErrNotFound) && len(out) > 0 {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(out) > 0 && total+int64(len(d)) > maxBytes {
+			break
+		}
+		info, err := parseCommitInfo(t, d)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, RawCommit{SHA: id, Data: d})
+		total += int64(len(d))
+		queue = append(queue, info.Parents...)
+	}
+	return out, nil
 }
 
 // ErrNoPath is the failure of File for a path that names no file of the commit.

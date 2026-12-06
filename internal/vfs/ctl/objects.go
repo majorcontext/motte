@@ -3,6 +3,7 @@ package ctl
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 
 	"github.com/majorcontext/motte/api"
@@ -144,4 +145,38 @@ func (s *Server) putObjects(ctx context.Context, in []api.Object) ([]string, *fa
 		}
 	}
 	return shas, nil
+}
+
+const (
+	defaultWalk = 1000
+	maxWalk     = 2000
+)
+
+// walk answers the commit and its ancestors in one reply and keeps them, so that the reads that follow need no store
+// round trip. The store bounds the count and the bytes; a shorter answer than the limit is valid.
+func (s *Server) walk(ctx context.Context, w store.CommitWalker, rq request) any {
+	shas, bad := parseSHAs([]string{rq.SHA})
+	if bad != nil {
+		return *bad
+	}
+	limit := rq.Limit
+	if limit == 0 {
+		limit = defaultWalk
+	}
+	if limit < 1 || limit > maxWalk {
+		return invalid("ctl: limit %d is not from 1 to %d", rq.Limit, maxWalk)
+	}
+	commits, err := w.CommitWalk(ctx, shas[0], limit)
+	if errors.Is(err, store.ErrNoCommitWalk) {
+		return newFailure(CodeUnknownOp, "unknown op")
+	}
+	if err != nil {
+		return storeFail(err)
+	}
+	out := walkAnswer{Objects: make([]api.Object, len(commits))}
+	for i, c := range commits {
+		s.known.add(gitpack.Hash(gitpack.Commit, c.Data), gitpack.Commit, c.Data)
+		out.Objects[i] = api.Object{Type: gitpack.Commit.String(), Data: base64.StdEncoding.EncodeToString(c.Data)}
+	}
+	return out
 }

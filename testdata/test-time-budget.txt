@@ -41,8 +41,9 @@ count meta/d1 servers 53
 count meta/d1 processes 2
 count internal/meta/postgres schemas 58
 count internal/meta/postgres processes 1
-count internal/vfs/ctl servers 27
-count internal/vfs/ctl schemas 27
+# TestWalkAnswersACommitChainInOneReplyAndKeepsItForGet starts one more daemon.
+count internal/vfs/ctl servers 28
+count internal/vfs/ctl schemas 28
 count internal/vfs/ctl processes 1
 count internal/vfs/merged servers 20
 count internal/vfs/merged schemas 20

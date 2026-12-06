@@ -298,6 +298,24 @@ func (s *HTTPStore) Object(ctx context.Context, sha gitpack.SHA) (gitpack.Type, 
 	return t, o.Data, nil
 }
 
+// CommitWalk reads the commit sha and its ancestors in one request.
+func (s *HTTPStore) CommitWalk(ctx context.Context, sha gitpack.SHA, limit int) ([]gitpack.Object, error) {
+	ctx, cl := s.begin(ctx, "vcs.client.commit.walk", "/v1/vcs/commit-walk/{sha}")
+	raw, err := s.c().CommitWalk(ctx, sha.String(), limit)
+	var ce *client.Error
+	if errors.As(err, &ce) && (ce.Status == http.StatusMethodNotAllowed || ce.Status == http.StatusNotFound && ce.Message == http.StatusText(http.StatusNotFound)) {
+		err = ErrNoCommitWalk
+	}
+	if err = cl.end(ctx, len(raw), err); err != nil {
+		return nil, err
+	}
+	out := make([]gitpack.Object, len(raw))
+	for i, d := range raw {
+		out[i] = gitpack.Object{Type: gitpack.Commit, Data: d}
+	}
+	return out, nil
+}
+
 // PutObjects uploads objs in requests of at most maxPutBytes and maxPutObjects. One snapshot is one request unless it is larger.
 func (s *HTTPStore) PutObjects(ctx context.Context, objs []gitpack.Object) error {
 	for len(objs) > 0 {

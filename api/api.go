@@ -167,6 +167,11 @@ type Commit struct {
 	Parents []string `json:"parents"`
 }
 
+// CommitWalk is the answer of a commit walk: the raw commits breadth first, each as an Object of type commit.
+type CommitWalk struct {
+	Commits []Object `json:"commits"`
+}
+
 // File is one file of a commit. Data is the base64 of the content.
 type File struct {
 	SHA  string `json:"sha"`

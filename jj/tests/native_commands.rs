@@ -835,3 +835,92 @@ fn an_init_whose_identity_request_fails_fails() {
     );
     assert!(!ok, "{text}");
 }
+
+fn init_over_a_chain(f: &Fixture, length: u32) {
+    let tree = f.tree(&files());
+    let mut tip = f.commit(tree.clone(), 1);
+    for seed in 2..=length {
+        tip = f.commit_on(&[CommitId::try_from_hex(&tip).unwrap()], tree.clone(), seed);
+    }
+    f.daemon.state.lock().unwrap().base_tree = tree.hex();
+    let mount = f.dir.path().join("mount");
+    let jj_root = f.dir.path().join("jjroot");
+    std::fs::create_dir(&mount).unwrap();
+    for (name, body) in files() {
+        std::fs::write(mount.join(name), body).unwrap();
+    }
+    let sock = f.daemon.path().to_str().unwrap();
+    let mut args = vec![
+        "motte",
+        "init",
+        "--sock",
+        sock,
+        "--commit",
+        &tip,
+        "--jj-root",
+        jj_root.to_str().unwrap(),
+    ];
+    args.extend_from_slice(&NATIVE);
+    f.jj(&mount, &args);
+}
+
+#[test]
+fn a_fresh_init_reads_the_history_for_its_shallow_roots_in_one_walk() {
+    const LENGTH: u32 = 60;
+    let walking = Fixture::with(FakeDaemon::full());
+    init_over_a_chain(&walking, LENGTH);
+    let serial = Fixture::with(FakeDaemon::full());
+    serial
+        .daemon
+        .state
+        .lock()
+        .unwrap()
+        .unsupported
+        .insert("walk".into());
+    init_over_a_chain(&serial, LENGTH);
+    assert_eq!(walking.daemon.ops("walk"), 1);
+    let (with, without) = (walking.daemon.ops("get"), serial.daemon.ops("get"));
+    assert!(
+        with + u64::from(LENGTH) / 2 <= without,
+        "init read {with} commits one at a time with the walk and {without} without it: the walk of the history is still serial"
+    );
+}
+
+fn init_against_a_bad_walk(set: impl Fn(&mut common::State)) -> String {
+    let f = Fixture::with(FakeDaemon::full());
+    set(&mut f.daemon.state.lock().unwrap());
+    let tree = f.tree(&files());
+    let first = f.commit(tree.clone(), 1);
+    let tip = f.commit_on(&[CommitId::try_from_hex(&first).unwrap()], tree.clone(), 2);
+    f.daemon.state.lock().unwrap().base_tree = tree.hex();
+    let mount = f.dir.path().join("mount");
+    std::fs::create_dir(&mount).unwrap();
+    for (name, body) in files() {
+        std::fs::write(mount.join(name), body).unwrap();
+    }
+    let jj_root = f.dir.path().join("jjroot");
+    let (ok, text) = f.jj_try(
+        &mount,
+        &[
+            "motte",
+            "init",
+            "--sock",
+            f.daemon.path().to_str().unwrap(),
+            "--commit",
+            &tip,
+            "--jj-root",
+            jj_root.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!ok, "{text}");
+    text
+}
+
+#[test]
+fn a_walk_that_answers_another_history_or_a_commit_twice_fails_init() {
+    let text = init_against_a_bad_walk(|st| st.walk_unrelated = true);
+    assert!(text.contains("wrong walk"), "{text}");
+    let text = init_against_a_bad_walk(|st| st.walk_repeats = true);
+    assert!(text.contains("answered twice"), "{text}");
+}

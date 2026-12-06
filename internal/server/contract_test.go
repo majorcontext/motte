@@ -379,6 +379,21 @@ func contractFileReadAndCommitParents(t *testing.T, on backend) {
 	refuses(t, err, client.ErrRepoForbidden, 403)
 	_, err = e.Client(e.WriteGrant(t, repoText)).File(ctx, repoText, first, "a.txt")
 	refuses(t, err, client.ErrRepoForbidden, 403)
+	walked, err := rd.CommitWalk(ctx, merge, 10)
+	if err != nil || len(walked) != 3 || !bytes.HasPrefix(walked[0], []byte("tree ")) {
+		t.Errorf("walk from the merge = %d commits, %v; want the merge, the second and the first", len(walked), err)
+	}
+	if two, err := rd.CommitWalk(ctx, merge, 2); err != nil || len(two) != 2 {
+		t.Errorf("walk with limit 2 = %d commits, %v", len(two), err)
+	}
+	for _, limit := range []int{0, 2001} {
+		_, err = rd.CommitWalk(ctx, merge, limit)
+		refuses(t, err, client.ErrObjectInvalid, 400)
+	}
+	_, err = rd.CommitWalk(ctx, commitA, 10)
+	refuses(t, err, client.ErrNotFound, 404)
+	_, err = e.Client(e.WriteGrant(t, repoText)).CommitWalk(ctx, merge, 10)
+	refuses(t, err, client.ErrRepoForbidden, 403)
 }
 
 func contractEventsSubscriptionsAndRepoIDs(t *testing.T, on backend) {

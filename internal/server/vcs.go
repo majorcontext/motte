@@ -35,6 +35,7 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 	node := []grant.Scope{grant.ScopeNode}
 	s.handle(mux, "GET /v1/vcs/commits/{sha}", s.getCommit, reader...)
 	s.handle(mux, "GET /v1/vcs/trees/{sha}", s.getTrees, reader...)
+	s.handle(mux, "GET /v1/vcs/commit-walk/{sha}", s.getCommitWalk, reader...)
 	s.handle(mux, "GET /v1/vcs/objects/{sha}", s.getObject, reader...)
 	s.handle(mux, "POST /v1/vcs/blobs/batch", s.getBlobs, reader...)
 	s.handle(mux, "GET /v1/vcs/refs", s.listRefs, refs...)
@@ -130,6 +131,55 @@ func (s *Server) getCommit(w http.ResponseWriter, r *http.Request, c call) error
 		parents[i] = p.String()
 	}
 	s.writeJSON(w, http.StatusOK, api.Commit{Tree: info.Tree.String(), Time: info.Time.Format(time.RFC3339), Parents: parents})
+	return nil
+}
+
+// Bounds of one commit walk: the most commits, and the bytes that it returns. A walk that reaches the byte bound returns
+// what it has. The reservation grows with the commit data that the walk holds (the raw commits, their base64 and the buffer of the
+// answer) plus the footprint of the next read, and it grows again to cover the answer before the answer is built.
+const (
+	maxCommitWalk      = 2000
+	defaultCommitWalk  = 1000
+	maxCommitWalkBytes = 4 << 20
+	commitWalkCost     = 5
+)
+
+func (s *Server) getCommitWalk(w http.ResponseWriter, r *http.Request, c call) error {
+	release, err := s.reserve(r, s.limits.TreeReserve)
+	if err != nil {
+		return err
+	}
+	hold := s.holding(r, s.limits.TreeReserve, release)
+	defer hold.drop()
+	sha, err := parseSHA(r.PathValue("sha"))
+	if err != nil {
+		return err
+	}
+	limit := defaultCommitWalk
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if limit, err = strconv.Atoi(v); err != nil || limit < 1 || limit > maxCommitWalk {
+			return store.ErrInvalid
+		}
+	}
+	grow := func(held, footprint int64) error {
+		return hold.grow(readCost(footprint, 3) + commitWalkCost*held)
+	}
+	commits, err := s.objects.CommitWalk(r.Context(), c.repo, sha, limit, maxCommitWalkBytes, grow)
+	if err != nil {
+		return err
+	}
+	var held int64
+	for _, cm := range commits {
+		held += int64(len(cm.Data))
+	}
+	if err := hold.grow(commitWalkCost * held); err != nil {
+		return err
+	}
+	out := api.CommitWalk{Commits: make([]api.Object, len(commits))}
+	for i, cm := range commits {
+		out.Commits[i] = api.Object{Type: gitpack.Commit.String(), Data: b64(cm.Data)}
+	}
+	s.writeJSON(w, http.StatusOK, out)
 	return nil
 }
 

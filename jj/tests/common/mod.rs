@@ -5,7 +5,7 @@
 
 mod blobs;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -65,6 +65,10 @@ pub struct State {
     pub epoch: u64,
     /// Ops that answer `unknown_op`, like a daemon that lacks them.
     pub unsupported: BTreeSet<String>,
+    /// `walk` answers an unrelated commit instead of the history.
+    pub walk_unrelated: bool,
+    /// `walk` answers the start commit twice.
+    pub walk_repeats: bool,
     /// Answers every error without a `code`, like a daemon that sends none.
     pub codeless: bool,
     /// The op whose next request takes effect and gets no answer: the connection closes.
@@ -285,6 +289,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
             Ok(json!({"present": present}))
         }
         "getbatch" => getbatch(st, rq),
+        "walk" => walk(st, rq),
         "readblob" | "blobopen" | "blobappend" | "blobclose" => blob_op(st, rq, up),
         "opheads" => opheads(st, rq),
         "refs" | "swapref" => refs(st, rq),
@@ -393,6 +398,52 @@ fn workspace(st: &mut State, rq: &Value) -> Answer {
     st.reports
         .push((sha.to_owned(), commit.to_owned(), generation));
     Ok(json!({}))
+}
+
+fn walk(st: &mut State, rq: &Value) -> Answer {
+    let start = rq["sha"].as_str().unwrap_or("");
+    if st.walk_repeats
+        && let Some((kind, data)) = st.objects.get(start)
+        && kind == "commit"
+    {
+        let one = json!({"type": "commit", "data": B64.encode(data)});
+        return Ok(json!({"objects": [one.clone(), one]}));
+    }
+    if st.walk_unrelated {
+        let other = st
+            .objects
+            .iter()
+            .find(|(sha, (kind, _))| kind == "commit" && sha.as_str() != start);
+        if let Some((_, (_, data))) = other {
+            return Ok(json!({"objects": [{"type": "commit", "data": B64.encode(data)}]}));
+        }
+    }
+    let limit = usize::try_from(rq["limit"].as_u64().unwrap_or(1000)).unwrap_or(1000);
+    let mut queue = std::collections::VecDeque::from([start.to_owned()]);
+    let (mut held, mut out) = (HashSet::new(), vec![]);
+    while out.len() < limit {
+        let Some(id) = queue.pop_front() else { break };
+        if held.contains(&id) {
+            continue;
+        }
+        match st.objects.get(&id) {
+            Some((kind, data)) if kind == "commit" => {
+                for line in String::from_utf8_lossy(data).lines() {
+                    match line.strip_prefix("parent ") {
+                        Some(parent) => queue.push_back(parent.to_owned()),
+                        None if line.is_empty() => break,
+                        None => {}
+                    }
+                }
+                out.push(json!({"type": "commit", "data": B64.encode(data)}));
+                held.insert(id);
+            }
+            Some(_) => return Err(invalid("not a commit")),
+            None if out.is_empty() => return Err(not_found()),
+            None => {}
+        }
+    }
+    Ok(json!({"objects": out}))
 }
 
 fn getbatch(st: &mut State, rq: &Value) -> Answer {

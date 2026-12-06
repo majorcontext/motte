@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sort"
 	"strconv"
@@ -69,6 +70,15 @@ type BlobStreamBatcher interface {
 // BlobPutter is an optional method of Store: it stores a blob over gitpack.MaxObjectBytes from a stream.
 type BlobPutter interface {
 	PutBlob(ctx context.Context, sha gitpack.SHA, size int64, r io.Reader) error
+}
+
+// CommitWalker is an optional method of Store: it returns the commit sha and its ancestors, raw and breadth first, at
+// most limit of them. The store may return fewer when the history is longer than its bounds.
+// ErrNoCommitWalk is the answer of a store that has no commit walk route, as an older service.
+var ErrNoCommitWalk = errors.New("vfs: the store has no commit walk")
+
+type CommitWalker interface {
+	CommitWalk(ctx context.Context, sha gitpack.SHA, limit int) ([]gitpack.Object, error)
 }
 
 // HasStore reports which objects the store holds, without reading them.

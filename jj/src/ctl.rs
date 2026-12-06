@@ -173,6 +173,12 @@ pub trait ObjectStore: Send + Sync + Debug {
     fn flush_deferred(&self) -> StoreResult<()> {
         Ok(())
     }
+    /// Reads the commit `id` and its ancestors in one round trip, breadth first, at most `limit`
+    /// commits. The daemon keeps them, so a `get` of one of them is local. A daemon without the op
+    /// answers `None`; it may also answer fewer commits than the history holds.
+    fn walk(&self, _id: &gix::ObjectId, _limit: usize) -> StoreResult<Option<Vec<Vec<u8>>>> {
+        Ok(None)
+    }
     /// Reads up to `len` bytes of the blob from `offset`, and the size of the blob. A blob over
     /// 16 MiB reads only this way. A store without the op fails with `unknown_op`.
     fn read_blob(
@@ -244,6 +250,30 @@ pub fn flush_all_deferred() {
 /// The most bytes and objects that one socket defers; past it an object goes to the daemon now.
 const DEFER_BYTES: usize = 4 << 20;
 const DEFER_OBJECTS: usize = 1024;
+
+/// Checks that a walk answered the commit `start` first and then only commits that an earlier commit names as a
+/// parent, which is what a breadth-first walk of its ancestry answers.
+fn check_ancestry(start: &gix::ObjectId, commits: &[Vec<u8>]) -> StoreResult<()> {
+    let wrong = |what: &str| StoreError::Protocol(format!("daemon sent a wrong walk: {what}"));
+    let mut expected: HashSet<gix::ObjectId> = HashSet::from([*start]);
+    let mut returned: HashSet<gix::ObjectId> = HashSet::new();
+    for (i, raw) in commits.iter().enumerate() {
+        let id = hash_object(Kind::Commit, raw);
+        if !returned.insert(id) {
+            return Err(wrong(&format!("commit {id} is answered twice")));
+        }
+        if !expected.contains(&id) || (i == 0 && id != *start) {
+            return Err(wrong(&format!("commit {id} is not an ancestor of {start}")));
+        }
+        let commit = gix::objs::CommitRef::from_bytes(raw, HASH_KIND)
+            .map_err(|e| wrong(&format!("commit {id}: {e}")))?;
+        expected.extend(commit.parents());
+    }
+    if commits.is_empty() {
+        return Err(wrong("no commits"));
+    }
+    Ok(())
+}
 
 pub fn hash_object(kind: Kind, data: &[u8]) -> gix::ObjectId {
     gix::objs::compute_hash(HASH_KIND, kind, data).expect("sha1 hashing cannot fail")
@@ -882,6 +912,32 @@ impl ObjectStore for CtlClient {
         }
         steps.into_iter().for_each(|step| step());
         Ok(())
+    }
+
+    fn walk(&self, id: &gix::ObjectId, limit: usize) -> StoreResult<Option<Vec<Vec<u8>>>> {
+        #[derive(Deserialize)]
+        struct Walked {
+            objects: Vec<wire::TypeData>,
+        }
+        let req = Request::Walk {
+            sha: id.to_string(),
+            limit,
+        };
+        let reply: Walked = match self.call_as(&req) {
+            Err(e) if e.is(&Code::UnknownOp) => return Ok(None),
+            Err(e) if e.is(&Code::NotFound) => return Err(StoreError::NotFound(id.to_string())),
+            other => other?,
+        };
+        let mut commits = Vec::with_capacity(reply.objects.len());
+        for o in reply.objects {
+            if parse_kind(&o.kind)? != Kind::Commit {
+                return Err(StoreError::Protocol("walk answered a non-commit".into()));
+            }
+            commits.push(decode(&o.data)?);
+        }
+        check_ancestry(id, &commits)?;
+        crate::trace::count(1, commits.iter().map(|c| c.len() as u64).sum());
+        Ok(Some(commits))
     }
 
     fn get(&self, id: &gix::ObjectId) -> StoreResult<(Kind, Vec<u8>)> {

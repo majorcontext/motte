@@ -43,6 +43,7 @@ type request struct {
 	Data    string       `json:"data"`
 	Objects []api.Object `json:"objects"`
 	SHAs    []string     `json:"shas"`
+	Limit   int          `json:"limit"`
 	MaxSize int64        `json:"max_size"`
 
 	Offset *int64 `json:"offset"`
@@ -112,6 +113,10 @@ var bootID = func() string {
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }()
+
+type walkAnswer struct {
+	Objects []api.Object `json:"objects"`
+}
 
 type whoamiAnswer struct {
 	Workspace string `json:"workspace"`

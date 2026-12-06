@@ -273,6 +273,9 @@ pub(crate) fn shallow_boundary(
     start: gix::ObjectId,
     limit: usize,
 ) -> Result<Vec<CommitId>, CommandError> {
+    if let Some(commits) = ctl.walk(&start, limit).map_err(cmd_err)? {
+        return boundary_of(&commits);
+    }
     let mut held = HashSet::new();
     let mut missing = HashSet::new();
     let mut shallow = HashSet::new();
@@ -302,6 +305,23 @@ pub(crate) fn shallow_boundary(
         .into_iter()
         .map(|id: gix::ObjectId| CommitId::from_bytes(id.as_bytes()))
         .collect())
+}
+
+/// The held commits of a walk that have a parent that the walk lacks: it ended at the limit or the store lacks the parent.
+fn boundary_of(commits: &[Vec<u8>]) -> Result<Vec<CommitId>, CommandError> {
+    let held: HashSet<gix::ObjectId> = commits
+        .iter()
+        .map(|raw| motte_jj::ctl::hash_object(gix::objs::Kind::Commit, raw))
+        .collect();
+    let mut shallow = vec![];
+    for raw in commits {
+        let commit = gix::objs::CommitRef::from_bytes(raw, HASH_KIND).map_err(cmd_err)?;
+        if commit.parents().any(|parent| !held.contains(&parent)) {
+            let id = motte_jj::ctl::hash_object(gix::objs::Kind::Commit, raw);
+            shallow.push(CommitId::from_bytes(id.as_bytes()));
+        }
+    }
+    Ok(shallow)
 }
 
 /// Creates the repo and workspace of `.jj` under `jj_root` for the mount, with the native backend

@@ -142,3 +142,35 @@ func TestHTTPStoreSpanRecordsTheStatusAndBytes(t *testing.T) {
 		t.Errorf("span attributes %v, want status 201 and 11 bytes in", got)
 	}
 }
+
+// TestHTTPStoreReadsAServiceWithoutTheCommitWalkRouteAsUnsupported: an older service answers 404 "Not Found" or 405 to
+// the route, which must not look like a missing commit, or a fresh init would fail against it.
+func TestHTTPStoreReadsAServiceWithoutTheCommitWalkRouteAsUnsupported(t *testing.T) {
+	t.Parallel()
+	for name, h := range map[string]http.HandlerFunc{
+		"404 Not Found": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"vcs_not_found","message":"Not Found"}}`))
+		},
+		"405": func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "no", http.StatusMethodNotAllowed) },
+	} {
+		srv := httptest.NewServer(h)
+		st := &store.HTTPStore{BaseURL: srv.URL, Grant: client.StaticGrant("g")}
+		_, err := st.CommitWalk(t.Context(), gitpack.Hash(gitpack.Commit, []byte("c")), 10)
+		srv.Close()
+		if !errors.Is(err, store.ErrNoCommitWalk) {
+			t.Errorf("%s: CommitWalk = %v, want ErrNoCommitWalk", name, err)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"code":"vcs_not_found","message":"object not found"}}`))
+	}))
+	defer srv.Close()
+	st := &store.HTTPStore{BaseURL: srv.URL, Grant: client.StaticGrant("g")}
+	if _, err := st.CommitWalk(t.Context(), gitpack.Hash(gitpack.Commit, []byte("c")), 10); errors.Is(err, store.ErrNoCommitWalk) || err == nil {
+		t.Errorf("a missing start commit answered %v, want a not found error that is not ErrNoCommitWalk", err)
+	}
+}
