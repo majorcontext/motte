@@ -5,7 +5,6 @@ package repos
 import (
 	"context"
 	"errors"
-	"sort"
 	"sync"
 	"syscall"
 	"time"
@@ -49,18 +48,9 @@ type Config struct {
 	MaxOwners, MaxNames int
 }
 
-type state int
-
-const (
-	statePending state = iota
-	stateReady
-	stateFinal
-)
-
 // entry is the attach of one name. done closes when the attach reaches a result; a result that is not final removes
 // the entry, so that a later lookup asks again.
 type entry struct {
-	state state
 	done  chan struct{}
 	errno syscall.Errno
 	vfs   *lower.VFS
@@ -166,31 +156,10 @@ func (n *rootNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) 
 	return ino, 0
 }
 
+// Readdir of the root and of an owner fails, because a sandbox in exclusive caching mode makes a listing authoritative and
+// then answers ENOENT for a name that the listing lacks, without asking the daemon.
 func (n *rootNode) Readdir(context.Context) (fs.DirStream, syscall.Errno) {
-	f := n.f
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	seen := map[string]bool{}
-	for name, e := range f.names {
-		if e.state == stateReady {
-			seen[ownerOf(name)] = true
-		}
-	}
-	out := make([]fuse.DirEntry, 0, len(seen))
-	for o := range seen {
-		out = append(out, fuse.DirEntry{Name: o, Mode: syscall.S_IFDIR})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return fs.NewListDirStream(out), 0
-}
-
-func ownerOf(name string) string {
-	for i := range name {
-		if name[i] == '/' {
-			return name[:i]
-		}
-	}
-	return name
+	return nil, syscall.ENOTSUP
 }
 
 type ownerNode struct {
@@ -206,17 +175,7 @@ func (n *ownerNode) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.AttrOu
 }
 
 func (n *ownerNode) Readdir(context.Context) (fs.DirStream, syscall.Errno) {
-	f := n.f
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []fuse.DirEntry
-	for name, e := range f.names {
-		if e.state == stateReady && ownerOf(name) == n.owner {
-			out = append(out, fuse.DirEntry{Name: name[len(n.owner)+1:], Mode: syscall.S_IFDIR})
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return fs.NewListDirStream(out), 0
+	return nil, syscall.ENOTSUP
 }
 
 func (n *ownerNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
@@ -279,7 +238,7 @@ func (f *FS) begin(name string) *entry {
 	if len(f.names) >= f.cfg.MaxNames {
 		return nil
 	}
-	e := &entry{state: statePending, done: make(chan struct{})}
+	e := &entry{done: make(chan struct{})}
 	f.names[name] = e
 	f.wg.Add(1)
 	go f.run(name, e)
@@ -292,12 +251,7 @@ func (f *FS) run(name string, e *entry) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		e.errno = errno
-		switch {
-		case errno == 0:
-			e.state = stateReady
-		case final:
-			e.state = stateFinal
-		default:
+		if errno != 0 && !final {
 			delete(f.names, name)
 		}
 		close(e.done)

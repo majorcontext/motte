@@ -295,24 +295,33 @@ func TestTwoRepositoriesWithTheSamePathsHaveDistinctInodes(t *testing.T) {
 	}
 }
 
-func TestReaddirListsOnlyTheReadyNames(t *testing.T) {
+func (h *harness) readdir(id uint64) syscall.Errno {
+	h.t.Helper()
+	var o fuse.OpenOut
+	if st := h.raw.OpenDir(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: id}}, &o); st != 0 {
+		return syscall.Errno(st)
+	}
+	l := fuse.NewDirEntryList(make([]byte, 1<<14), 0)
+	return syscall.Errno(h.raw.ReadDir(nil, &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: id}, Fh: o.Fh}, l))
+}
+
+func TestTheRootAndTheOwnerLevelCannotBeListedAndALookupAfterwardsStillAttaches(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t, time.Minute, map[string]map[string]string{"acme/b": {"x": "1"}, "acme/a": {"x": "1"}})
-	h.ready("acme/a")
-	h.ready("acme/b")
-	h.att.Set("acme/c", attach.Response{Status: attach.Denied})
+	h := newHarness(t, time.Minute, map[string]map[string]string{"acme/widgets": {"README": "hello"}, "acme/gadgets": {"a": "A"}})
+	h.ready("acme/widgets")
+	h.ready("acme/gadgets")
 	owner := h.wantLookup(1, "acme", 0)
-	if got := h.fs.ListOwner("acme"); len(got) != 0 {
-		t.Fatalf("before any lookup the owner lists %v", got)
+	h.wantLookup(owner, "widgets", 0)
+	for name, id := range map[string]uint64{"root": 1, "owner": owner} {
+		if got := h.readdir(id); got != syscall.ENOTSUP {
+			t.Errorf("readdir of the %s level answered %v, want ENOTSUP: a listing would make a sandbox that caches it answer ENOENT for the names that it lacks", name, got)
+		}
 	}
-	h.wantLookup(owner, "a", 0)
-	h.wantLookup(owner, "b", 0)
-	h.wantLookup(owner, "c", syscall.EACCES)
-	if got := strings.Join(h.fs.ListOwner("acme"), " "); got != "a b" {
-		t.Fatalf("the owner lists %q, want the ready names a b", got)
-	}
-	if got := strings.Join(h.fs.ListRoot(), " "); got != "acme" {
-		t.Fatalf("the root lists %q, want acme", got)
+	h.wantLookup(owner, "gadgets", 0)
+	h.wantLookup(1, "other", 0)
+	repo := h.wantLookup(owner, "widgets", 0)
+	if got := h.readdir(repo); got != 0 {
+		t.Errorf("readdir inside an attached tree answered %v, want its listing", got)
 	}
 }
 

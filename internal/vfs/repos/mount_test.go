@@ -39,8 +39,9 @@ func kernelMountAllowed(t *testing.T) {
 func TestAKernelMountShowsOnlyWhatTheAttachAllows(t *testing.T) {
 	t.Parallel()
 	kernelMountAllowed(t)
-	h := newHarness(t, time.Minute, map[string]map[string]string{"acme/widgets": {"README": "hello", "d/x": "X"}})
+	h := newHarness(t, time.Minute, map[string]map[string]string{"acme/widgets": {"README": "hello", "d/x": "X"}, "acme/gadgets": {"a": "A"}})
 	h.ready("acme/widgets")
+	h.ready("acme/gadgets")
 	h.att.Set("acme/secret", attach.Response{Status: attach.Denied})
 	target := t.TempDir()
 	srv, err := h.fs.Mount(target, true)
@@ -53,6 +54,14 @@ func TestAKernelMountShowsOnlyWhatTheAttachAllows(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(target, "acme", "widgets", "d", "x")); err != nil || string(b) != "X" {
 		t.Fatalf("d/x = %q, %v", b, err)
+	}
+	for _, dir := range []string{target, filepath.Join(target, "acme")} {
+		if _, err := os.ReadDir(dir); !errors.Is(err, syscall.ENOTSUP) {
+			t.Fatalf("a listing of %s answers %v, want ENOTSUP", dir, err)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(target, "acme", "gadgets", "a")); err != nil || string(b) != "A" {
+		t.Fatalf("a name that was not asked before the failed listings = %q, %v", b, err)
 	}
 	if _, err := os.Stat(filepath.Join(target, "acme", "secret")); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("a denied name answers %v, want EACCES", err)
