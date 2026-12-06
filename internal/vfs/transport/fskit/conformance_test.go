@@ -32,8 +32,13 @@ func (c conformant) Attach(ctx context.Context, w transport.Workspace) (transpor
 	return c.Transport.Attach(ctx, w)
 }
 
-func (c conformant) FailDetach(*testing.T, transport.Attachment) func() {
+func (c conformant) FailDetach(t *testing.T, a transport.Attachment) func() {
 	c.disk.failAt.Store(c.disk.syncs.Load() + 2)
+	t.Cleanup(func() {
+		if out, err := exec.Command("umount", a.Path()).CombinedOutput(); err != nil {
+			t.Errorf("umount of the attachment that a failed Detach left served: %v: %s", err, out)
+		}
+	})
 	return nil
 }
 
