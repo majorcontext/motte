@@ -243,6 +243,48 @@ func TestAttachWaitsUntilThePathIsReadable(t *testing.T) {
 	}
 }
 
+// A mount command that never returns must not hold Attach when the caller sets no deadline.
+func TestAMountThatNeverReturnsEndsAfterThirtySeconds(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	clk := quartz.NewMock(t)
+	trap := clk.Trap().AfterFunc()
+	ctx, stop := context.WithCancel(t.Context())
+	released := make(chan struct{})
+	defer func() { stop(); <-released; trap.Close() }()
+	go func() {
+		defer close(released)
+		for {
+			c, err := trap.Wait(ctx)
+			if err != nil {
+				return
+			}
+			c.MustRelease(ctx)
+		}
+	}()
+	r.w.Clock = clk
+	entered := make(chan struct{})
+	r.m.onMount = func(ctx context.Context, _ string) error {
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	errc := make(chan error, 1)
+	go func() { _, err := r.transport().Attach(t.Context(), r.w); errc <- err }()
+	recv(t, entered)
+	for left := 30 * time.Second; left > 0; {
+		step := left
+		if next, ok := clk.Peek(); ok {
+			step = min(step, next)
+		}
+		clk.Advance(step).MustWait(t.Context())
+		left -= step
+	}
+	if err := recv(t, errc); !errors.Is(err, transport.ErrUnavailable) {
+		t.Fatalf("Attach answers %v, want ErrUnavailable", err)
+	}
+}
+
 // sync(2) makes the kernel send its cached writes, and the server must answer them while Barrier waits. A Barrier
 // that skips sync(2) leaves the file out of the dirty set.
 func TestBarrierLetsTheServerAnswerTheWritesOfSync(t *testing.T) {

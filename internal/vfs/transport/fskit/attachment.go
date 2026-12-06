@@ -248,7 +248,12 @@ func (a *Attachment) detach(ctx context.Context) error {
 // mountAt mounts the volume at dir, which holds no mount of this attachment, and waits until dir can be read. A
 // failure after the mount leaves it mounted, as the record says.
 func (a *Attachment) mountAt(ctx context.Context, dir string) error {
-	err := a.mnt.Mount(ctx, a.url, dir)
+	mctx, done := a.bounded(ctx, mountTimeout)
+	err := a.mnt.Mount(mctx, a.url, dir)
+	if err != nil && ctx.Err() == nil && mctx.Err() != nil {
+		err = transport.Wrap(transport.ErrUnavailable, "mounting %s took more than %s", dir, mountTimeout)
+	}
+	done()
 	if err != nil {
 		if up, terr := a.mnt.Mounted(dir); terr == nil && !up {
 			return err
