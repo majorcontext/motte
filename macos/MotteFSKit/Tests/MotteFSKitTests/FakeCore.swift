@@ -36,7 +36,7 @@ enum FakeCore {
     static func make() async throws -> (VolumeCore, SilentTransport) {
         let transport = SilentTransport()
         let core = try await VolumeCore.connect(
-            transport: transport, clock: ContinuousClock(), configuration: .init(os: "26.0.0", api: .v2))
+            transport: transport, clock: ContinuousClock(), configuration: .init(os: "27.0.0", api: .v3))
         return (core, transport)
     }
 }

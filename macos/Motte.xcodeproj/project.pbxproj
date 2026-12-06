@@ -9,7 +9,7 @@
 /* Begin PBXBuildFile section */
 		A10000000000000000000001 /* MotteApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* MotteApp.swift */; };
 		A10000000000000000000002 /* MotteFSExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* MotteFSExtension.swift */; };
-		A10000000000000000000003 /* MotteFSKitV1 in Frameworks */ = {isa = PBXBuildFile; productRef = A60000000000000000000001 /* MotteFSKitV1 */; };
+		A10000000000000000000003 /* MotteFSKit in Frameworks */ = {isa = PBXBuildFile; productRef = A60000000000000000000001 /* MotteFSKit */; };
 		A10000000000000000000004 /* MotteFS.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* MotteFS.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A10000000000000000000100 /* FSKitStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000100 /* FSKitStatus.swift */; };
 		A10000000000000000000101 /* SetupModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000101 /* SetupModel.swift */; };
@@ -70,7 +70,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				A10000000000000000000003 /* MotteFSKitV1 in Frameworks */,
+				A10000000000000000000003 /* MotteFSKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -163,7 +163,7 @@
 			);
 			name = MotteFS;
 			packageProductDependencies = (
-				A60000000000000000000001 /* MotteFSKitV1 */,
+				A60000000000000000000001 /* MotteFSKit */,
 			);
 			productName = MotteFS;
 			productReference = A20000000000000000000004 /* MotteFS.appex */;
@@ -330,9 +330,9 @@
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		A60000000000000000000001 /* MotteFSKitV1 */ = {
+		A60000000000000000000001 /* MotteFSKit */ = {
 			isa = XCSwiftPackageProductDependency;
-			productName = MotteFSKitV1;
+			productName = MotteFSKit;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

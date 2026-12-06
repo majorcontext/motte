@@ -7,7 +7,7 @@ final class GuidePanelController: NSObject, GuidePresenting, NSWindowDelegate {
     private var onClose: (@MainActor () -> Void)?
     private var isBesideSettings = false
 
-    private static let size = NSSize(width: 320, height: ExtensionSettings.needsInfoButtonHint ? 150 : 112)
+    private static let size = NSSize(width: 320, height: 112)
     private static let gap: CGFloat = 12
 
     func show(onClose: @escaping @MainActor () -> Void) {
@@ -55,7 +55,7 @@ final class GuidePanelController: NSObject, GuidePresenting, NSWindowDelegate {
         panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.standardWindowButton(.zoomButton)?.isHidden = true
         panel.delegate = self
-        panel.contentView = NSHostingView(rootView: GuideView(showsInfoHint: ExtensionSettings.needsInfoButtonHint))
+        panel.contentView = NSHostingView(rootView: GuideView())
         return panel
     }
 
@@ -108,17 +108,10 @@ private final class FloatingPanel: NSPanel {
 }
 
 struct GuideView: View {
-    let showsInfoHint: Bool
-
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Switch on MotteFS")
                 .font(.headline)
-            if showsInfoHint {
-                Label("Click ⓘ next to File System Extensions first", systemImage: "info.circle")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
             HStack(spacing: 10) {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable()

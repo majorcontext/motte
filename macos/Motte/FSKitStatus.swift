@@ -1,4 +1,3 @@
-import AppKit
 import FSKit
 import os
 
@@ -10,18 +9,9 @@ struct FSKitStatusSource: ExtensionStatusSource {
 }
 
 enum ExtensionSettings {
-    static let loginItemsURL = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")!
-
-    static var needsInfoButtonHint: Bool {
-        if #available(macOS 27.0, *) { false } else { true }
-    }
-
     @MainActor
     static func open() -> Bool {
-        if #available(macOS 27.0, *) {
-            return FSClient.shared.openFileSystemExtensionsSettings()
-        }
-        return NSWorkspace.shared.open(loginItemsURL)
+        FSClient.shared.openFileSystemExtensionsSettings()
     }
 }
 

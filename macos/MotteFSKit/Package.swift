@@ -10,26 +10,18 @@ let strict: [SwiftSetting] = [
 
 let package = Package(
     name: "MotteFSKit",
-    platforms: [.macOS(.v26)],
+    platforms: [.macOS("27.0")],
     products: [
         .library(name: "FSKitWire", targets: ["FSKitWire"]),
         .library(name: "VolumeCore", targets: ["VolumeCore"]),
-        .library(name: "MotteFSKitV1", targets: ["MotteFSKitV1"]),
+        .library(name: "MotteFSKit", targets: ["MotteFSKit"]),
     ],
     targets: [
         .target(name: "FSKitWire", swiftSettings: strict),
         .target(name: "VolumeCore", dependencies: ["FSKitWire"], swiftSettings: strict),
-        .target(
-            name: "MotteFSKitV1",
-            dependencies: ["VolumeCore", "FSKitWire"],
-            swiftSettings: [
-                .swiftLanguageMode(.v6),
-                .enableUpcomingFeature("ExistentialAny"),
-                .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
-            ]
-        ),
+        .target(name: "MotteFSKit", dependencies: ["VolumeCore", "FSKitWire"], swiftSettings: strict),
         .testTarget(name: "FSKitWireTests", dependencies: ["FSKitWire"], swiftSettings: strict),
-        .testTarget(name: "MotteFSKitV1Tests", dependencies: ["MotteFSKitV1", "VolumeCore"]),
+        .testTarget(name: "MotteFSKitTests", dependencies: ["MotteFSKit", "VolumeCore"], swiftSettings: strict),
         .testTarget(name: "VolumeCoreTests", dependencies: ["VolumeCore", "FSKitWire"], swiftSettings: strict),
     ]
 )

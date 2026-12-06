@@ -14,6 +14,8 @@ func wanted(_ request: FSItem.GetAttributesRequest?) -> Set<AttributeName> {
     return Set(attributeNames.filter { request.isAttributeWanted($0.0) }.map(\.1))
 }
 
+let everyAttribute = Set(AttributeName.allCases)
+
 func fsAttributes(_ consumed: Set<AttributeName>) -> FSItem.Attribute {
     attributeNames.filter { consumed.contains($0.1) }.reduce(into: []) { $0.insert($1.0) }
 }
@@ -35,7 +37,7 @@ private func timestamp(_ spec: timespec) -> Timestamp {
     Timestamp(seconds: Int64(spec.tv_sec), nanoseconds: Int64(spec.tv_nsec))
 }
 
-/// Every attribute that the daemon answered is set. The volume reports limited xattr support on every item.
+/// Every attribute that the daemon answered is set. The volume supports every xattr name, so limited support is off.
 func fsAttributes(_ attributes: ItemAttributes) -> FSItem.Attributes {
     let out = FSItem.Attributes()
     if let kind = attributes.kind { out.type = itemType(kind) }
@@ -52,7 +54,7 @@ func fsAttributes(_ attributes: ItemAttributes) -> FSItem.Attributes {
     if let time = attributes.modifyTime { out.modifyTime = timespec(time) }
     if let time = attributes.changeTime { out.changeTime = timespec(time) }
     if let time = attributes.birthTime { out.birthTime = timespec(time) }
-    out.supportsLimitedXAttrs = true
+    out.supportsLimitedXAttrs = false
     return out
 }
 

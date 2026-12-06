@@ -28,7 +28,7 @@ public final class MotteFS: FSUnaryFileSystem, FSUnaryFileSystemOperations {
         let core = try await platform {
             try await VolumeCore.connect(
                 transport: transport, clock: ContinuousClock(),
-                configuration: .init(os: Self.productVersion, api: .v2))
+                configuration: .init(os: Self.productVersion, api: .v3))
         }
         loaded.withLock { $0 = core }
         containerStatus = .ready

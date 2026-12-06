@@ -25,7 +25,7 @@
 		<key>EXExtensionPointIdentifier</key>
 		<string>com.apple.fskit.fsmodule</string>
 		<key>EXExtensionPrincipalClass</key>
-		<string>MotteFSKitV1.MotteFS</string>
+		<string>MotteFSKit.MotteFS</string>
 		<key>FSActivateOptionSyntax</key>
 		<dict>
 			<key>shortOptions</key>

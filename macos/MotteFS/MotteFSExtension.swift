@@ -1,5 +1,5 @@
 import FSKit
-import MotteFSKitV1
+import MotteFSKit
 
 @main
 struct MotteFSExtension: UnaryFileSystemExtension {
