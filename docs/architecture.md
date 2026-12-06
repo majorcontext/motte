@@ -1291,7 +1291,7 @@ The volume operations and the requests:
 | `read(from:at:length:into:replyHandler:)` (`ReadWriteOperations`) | `read` | The body of the answer goes into the `FSMutableFileDataBuffer`. |
 | `write(contents:to:at:replyHandler:)` | `write` | The data is the body of the request. |
 | `getXattr`, `setXattr`, `listXattrs`, `supportedXattrNames(for:)` (`XattrOperations`) | `xattr_get`, `xattr_set`, `xattr_list` | |
-| `openItem`, `closeItem` (`OpenCloseOperations`) | `open`, `close` | The daemon counts opens of a node, for a file removed while it is open. |
+| `openItem`, `closeItem` (`OpenCloseOperations`) | `open`, `close` | The daemon counts opens of a node, for a file removed while it is open. The module answers the open and the close of a directory itself and sends no request, because `open` names a file. |
 | `synchronize(flags:replyHandler:)` | `sync` | Flushes the upper store. Measured: macOS 26.7.3 never calls it, not for `sync(2)`, `fsync(2)` or `F_FULLFSYNC`. The module implements it, and nothing depends on it. |
 | `reclaimItem(_:replyHandler:)` | `forget` | Calls `FSItem.tryReclaim` (V3) when it exists. |
 | `mount(options:replyHandler:)`, `unmount(replyHandler:)`, `deactivate(options:replyHandler:)` | `mounted`, `unmounted`, `deactivate` | |

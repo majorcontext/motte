@@ -1,8 +1,10 @@
 import Foundation
+import Synchronization
 import VolumeCore
 
-private final class SilentTransport: Transport {
+final class SilentTransport: Transport {
     let incoming: AsyncStream<Data>
+    let ops = Mutex<[String]>([])
     private let inbox: AsyncStream<Data>.Continuation
 
     init() {
@@ -11,6 +13,9 @@ private final class SilentTransport: Transport {
 
     func send(_ bytes: Data) async throws(TransportError) {
         let text = String(decoding: bytes.dropFirst(8), as: UTF8.self)
+        if let op = text.range(of: #""op":"[a-z_]+""#, options: .regularExpression) {
+            ops.withLock { $0.append(String(text[op].dropFirst(6).dropLast())) }
+        }
         guard let id = text.range(of: #""id":\d+"#, options: .regularExpression).map({ text[$0].dropFirst(5) }) else { return }
         let reply = #"{"id":\#(id),"proto":1,"boot":"b","max_frame":9437184,"root":2}"#
         var frame = Data()
@@ -28,7 +33,7 @@ private final class SilentTransport: Transport {
 
 enum FakeCore {
     /// A core whose daemon answers `hello` and nothing else.
-    static func make() async throws -> (VolumeCore, any Transport) {
+    static func make() async throws -> (VolumeCore, SilentTransport) {
         let transport = SilentTransport()
         let core = try await VolumeCore.connect(
             transport: transport, clock: ContinuousClock(), configuration: .init(os: "26.0.0", api: .v2))

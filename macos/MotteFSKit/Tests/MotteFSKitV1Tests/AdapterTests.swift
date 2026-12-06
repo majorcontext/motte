@@ -57,4 +57,16 @@ import VolumeCore
         if access.contains("write") { modes.insert(.write) }
         #expect(posixAccessMode(modes) == flags)
     }
+
+    @Test func aDirectoryOpensAndClosesWithoutARequestBecauseTheDaemonOpensFilesOnly() async throws {
+        let (core, transport) = try await FakeCore.make()
+        let volume = MotteVolume(
+            core: core, volumeID: FSVolume.Identifier(uuid: UUID()), name: FSFileName(string: "w"))
+        let directory = MotteItem(id: await core.root, kind: .directory)
+        try await volume.openItem(directory, modes: .read)
+        try await volume.closeItem(directory, modes: .read)
+        let file = MotteItem(id: await core.root, kind: .file)
+        try await volume.openItem(file, modes: .read)
+        #expect(transport.ops.withLock { $0 } == ["hello", "open"])
+    }
 }
