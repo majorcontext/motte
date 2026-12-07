@@ -2,8 +2,6 @@ package server_test
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -209,30 +207,32 @@ func TestBackfillOfOneRefThatFailsDoesNotStopTheNextRefs(t *testing.T) {
 }
 
 func TestRemovingThePatternUnnumbersTheRefAndALargeRefMoveIsStaged(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
-		var o objSet
-		head := l.root
-		for i := range meta.InlinePositions + 5 {
-			head = o.commit(map[string]string{"a": "1"}, "", fmt.Sprint("c", i), head)
-		}
-		pack, idx, _ := gitpack.Build(o.objs)
-		sum := sha256.Sum256(pack)
-		slowImport := l.Client(l.importGrant(l.repo), client.WithBudget(time.Minute))
-		if err := slowImport.ImportPack(context.Background(), hex.EncodeToString(sum[:]), idx, pack); err != nil {
-			t.Fatal(err)
-		}
-		l.numbered(t, "main")
-		slow := l.Client(l.MergeGrant(t, l.repo), client.WithBudget(time.Minute))
-		if _, err := slow.SwapRef(context.Background(), "main", l.tip("main").Generation, head); err != nil {
-			t.Fatal(err)
-		}
-		if got, err := l.at("main", meta.InlinePositions+6); err != nil || got.SHA != head {
-			t.Errorf("last position = %+v, %v, want %s", got, err, head)
-		}
-		l.numbered(t)
-		_, err := l.at("main", 1)
-		refuses(t, err, client.ErrNotFound, 404)
-	})
+	t.Parallel()
+	const page = 8
+	limits := testserver.WithLimits(testserver.Limits{PositionPage: page})
+	for name, opts := range map[string][]testserver.Option{"sqlite": nil, "postgres": {testserver.WithPostgres("")}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ts := testserver.Start(t, append(opts, limits)...)
+			l := newLandEnv(t, &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node})
+			var o objSet
+			head := l.root
+			for i := range page + 5 {
+				head = o.commit(map[string]string{"a": "1"}, "", fmt.Sprint("c", i), head)
+			}
+			o.upload(t, l.env, l.repo)
+			l.numbered(t, "main")
+			if _, err := l.merge.SwapRef(context.Background(), "main", l.tip("main").Generation, head); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := l.at("main", page+6); err != nil || got.SHA != head {
+				t.Errorf("last position = %+v, %v, want %s", got, err, head)
+			}
+			l.numbered(t)
+			_, err := l.at("main", 1)
+			refuses(t, err, client.ErrNotFound, 404)
+		})
+	}
 }
 
 func TestRebasedLandGivesItsNewCommitsThePositions(t *testing.T) {

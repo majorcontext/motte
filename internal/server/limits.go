@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/meta"
 )
 
 // Limits are the size limits of one server. A zero field takes its default, which is the value of the spec.
@@ -28,6 +29,8 @@ type Limits struct {
 	LayerTimeout time.Duration
 	// LayerBulkBytes is the most tree bytes that one bulk read of the closure check holds.
 	LayerBulkBytes int64
+	// PositionPage is the most positions that one unit or one backfill page writes. A larger write is staged in pages.
+	PositionPage int
 	// WriteStall is the longest that a write of one chunk of a response waits for its client to read. Zero takes 5 seconds.
 	WriteStall time.Duration
 }
@@ -65,6 +68,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.LayerTimeout <= 0 {
 		l.LayerTimeout = 5 * time.Minute
+	}
+	if l.PositionPage <= 0 {
+		l.PositionPage = meta.InlinePositions
 	}
 	if l.LayerAge <= 0 {
 		l.LayerAge = 30 * 24 * time.Hour

@@ -105,16 +105,17 @@ func (s *Server) numberingStart(ctx context.Context, rd *store.Reader, repo, ref
 }
 
 // numbering returns the unit part that writes the positions of shas, oldest first, after the commit after. A batch that
-// is larger than meta.InlinePositions goes to the staging table first, in pages.
+// is larger than Limits.PositionPage goes to the staging table first, in pages.
 func (s *Server) numbering(ctx context.Context, repo, ref, after string, shas []string) (meta.Numbering, error) {
-	if len(shas) <= meta.InlinePositions {
+	page := s.limits.PositionPage
+	if len(shas) <= page {
 		return meta.Numbering{After: after, Shas: shas}, nil
 	}
 	stage := typeid.New("stg")
 	now := s.events.Clock.Now()
-	for i := 0; i < len(shas); i += meta.InlinePositions {
-		page := shas[i:min(i+meta.InlinePositions, len(shas))]
-		if err := s.index.StagePositions(ctx, repo, ref, stage, int64(i+1), page, now); err != nil {
+	for i := 0; i < len(shas); i += page {
+		part := shas[i:min(i+page, len(shas))]
+		if err := s.index.StagePositions(ctx, repo, ref, stage, int64(i+1), part, now); err != nil {
 			return meta.Numbering{}, err
 		}
 	}

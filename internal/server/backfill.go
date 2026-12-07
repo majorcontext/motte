@@ -265,7 +265,7 @@ func (s *Server) numberChain(ctx context.Context, rd *store.Reader, repo, ref, o
 	shas := shaTexts(chain)
 	for len(shas) > 0 && *pages > 0 {
 		*pages--
-		page := shas[:min(len(shas), meta.InlinePositions)]
+		page := shas[:min(len(shas), s.limits.PositionPage)]
 		ok, err := s.index.AppendPositions(ctx, repo, ref, owner, s.events.Clock.Now(), after, page)
 		if err != nil || !ok {
 			return false, err

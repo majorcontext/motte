@@ -70,6 +70,8 @@ type Limits struct {
 	LayerAge       time.Duration
 	LayerTimeout   time.Duration
 	LayerBulkBytes int64
+	// PositionPage is the most positions that one unit or one backfill page writes.
+	PositionPage int
 	// WriteStall is the longest that a write of one chunk of a response waits for its client to read.
 	WriteStall time.Duration
 }
@@ -162,7 +164,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 			if prev != nil {
 				prev(c)
 			}
-			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, WriteStall: l.WriteStall}
+			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall}
 		}
 	}
 	if o.meta != nil && (o.postgres || o.memory) {
