@@ -38,12 +38,6 @@ func TestTheTreeIndexOfAMovedDefaultBranchIsKeptAndEqualsTheBulkTrees(t *testing
 		c2 := o.commit(map[string]string{"a": "1", "dir/b": "22", "dir/sub/c": "3333", "z": "z"}, "", "two", c1)
 		c3 := o.commit(map[string]string{"q": "feature"}, "", "feature", l.root)
 		o.upload(t, l.env, l.repo)
-		if _, err := l.merge.SwapRef(ctx, "main", 1, c1); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := l.land(l.merge, "main", c1, c2); err != nil {
-			t.Fatal(err)
-		}
 		tree := func(c string) gitpack.SHA {
 			info, err := l.reader.Commit(ctx, c)
 			if err != nil {
@@ -52,10 +46,17 @@ func TestTheTreeIndexOfAMovedDefaultBranchIsKeptAndEqualsTheBulkTrees(t *testing
 			sha, _ := gitpack.ParseSHA(info.Tree)
 			return sha
 		}
-		for _, c := range []string{c1, c2} {
-			if got := keptTrees(t, l.env); !strings.Contains(got, tree(c).String()) {
-				t.Fatalf("the index of %s is not kept: %s", c, got)
-			}
+		if _, err := l.merge.SwapRef(ctx, "main", 1, c1); err != nil {
+			t.Fatal(err)
+		}
+		if got := keptTrees(t, l.env); !strings.Contains(got, tree(c1).String()) {
+			t.Fatalf("the index of %s is not kept after a swap: %s", c1, got)
+		}
+		if _, err := l.land(l.merge, "main", c1, c2); err != nil {
+			t.Fatal(err)
+		}
+		if got := keptTrees(t, l.env); !strings.Contains(got, tree(c2).String()) {
+			t.Fatalf("the index of %s is not kept after a land: %s", c2, got)
 		}
 		b, err := l.reader.TreeIndex(ctx, tree(c2).String(), treeindex.MaxObject)
 		if err != nil {
