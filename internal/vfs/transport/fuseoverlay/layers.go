@@ -200,8 +200,12 @@ func startPacks(e layerEnv, target string, y *layer) {
 	if !ok || e.packs == nil {
 		return
 	}
+	root, err := os.OpenRoot(target)
+	if err != nil {
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	svc := layers.New(ctx, os.DirFS(target), st, layerpack.Limits{Files: 1 << 20, Bytes: 8 << 30}, layerDecls(ctx, e))
+	svc := layers.New(ctx, root.FS(), st, layerpack.Limits{Files: 1 << 20, Bytes: 8 << 30}, layerDecls(ctx, e))
 	svc.Tel = e.tel
 	mounted := map[string]layers.Mount{}
 	for _, lm := range y.extra {
@@ -213,7 +217,7 @@ func startPacks(e layerEnv, target string, y *layer) {
 	}
 	svc.SetMounts(mounted, infos)
 	e.packs(svc)
-	y.stopPacks = func() { cancel(); svc.Close() }
+	y.stopPacks = func() { cancel(); svc.Close(); _ = root.Close() }
 }
 
 func mountLayer(ctx context.Context, m mounter, e layerEnv, i int, key string) (*layerMount, error) {

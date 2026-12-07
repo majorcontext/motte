@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -322,6 +324,7 @@ func TestPackRefusesWhatATreeCannotHold(t *testing.T) {
 		"too big":      {fstest.MapFS{"nm/a": {Data: []byte("xxxx")}}, func(o *Options) { o.Limits.Bytes = 3 }, ErrTooLarge},
 		"no file":      {fstest.MapFS{"nm/d": {Mode: fs.ModeDir | 0o755}}, nil, ErrEmpty},
 		"missing root": {fstest.MapFS{}, nil, ErrEmpty},
+		"linked root":  {fstest.MapFS{"nm": {Data: []byte("elsewhere"), Mode: fs.ModeSymlink}, "elsewhere/f": {Data: []byte("x")}}, nil, ErrUnsupported},
 	} {
 		o := Options{Mount: "/work/app", Roots: []string{"nm"}}
 		if tc.edit != nil {
@@ -534,4 +537,43 @@ func TestAFailedBatchPutEndsAPackThatWaitsInALargeUpload(t *testing.T) {
 			t.Fatalf("error = %v, want the failed put", err)
 		}
 	})
+}
+
+// A pod can swap a declared root, or a directory on the way to it, for a link. A pack over the confined file system
+// of the mount refuses every such link, whether it leaves the mount or stays inside it, and stores no file below it.
+func TestPackOverARootedMountNeverFollowsALinkOnTheWayToARoot(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		roots []string
+		link  func(base string) string
+	}{
+		"root out of the mount":   {[]string{"nm"}, func(b string) string { return filepath.Join(b, "outside") }},
+		"parent out of the mount": {[]string{"nm/inner"}, func(b string) string { return filepath.Join(b, "outside") }},
+		"root inside the mount":   {[]string{"nm"}, func(string) string { return "real" }},
+		"parent inside the mount": {[]string{"nm/inner"}, func(string) string { return "real" }},
+	} {
+		base := t.TempDir()
+		mount := filepath.Join(base, "mount")
+		for _, d := range []string{filepath.Join(mount, "real", "inner"), filepath.Join(base, "outside", "inner")} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(d, "secret"), []byte("grant key"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(tc.link(base), filepath.Join(mount, "nm")); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(mount)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := newStore()
+		_, err = Pack(t.Context(), root.FS(), st, Options{Mount: "/work/app", Roots: tc.roots})
+		_ = root.Close()
+		if !errors.Is(err, ErrUnsupported) || len(st.objs) != 0 {
+			t.Errorf("%s: Pack = %v with %d stored objects, want ErrUnsupported and no object", name, err, len(st.objs))
+		}
+	}
 }

@@ -113,7 +113,12 @@ func Pack(ctx context.Context, fsys fs.FS, st Store, o Options) (Result, error) 
 	root := &node{mode: dirMode}
 	endWalk := phase(ctx, "vfs.layer.walk")
 	for _, r := range o.Roots {
-		if _, err := fs.Lstat(fsys, r); errors.Is(err, fs.ErrNotExist) {
+		missing, err := linkedOnTheWay(fsys, r)
+		if err != nil {
+			endWalk(err)
+			return Result{}, err
+		}
+		if missing {
 			continue
 		}
 		d, err := p.dir(r)
@@ -199,6 +204,23 @@ func graft(parent *node, parts []string, d *node) {
 	}
 	d.name = parts[len(parts)-1]
 	parent.children = append(parent.children, d)
+}
+
+// linkedOnTheWay reports whether the root r is missing, and fails with ErrUnsupported when r or a directory on its path
+// is a symlink. A link that stays in the mount would still give the layer a path other than its name.
+func linkedOnTheWay(fsys fs.FS, r string) (missing bool, err error) {
+	parts := strings.Split(r, "/")
+	for i := range parts {
+		sub := strings.Join(parts[:i+1], "/")
+		fi, err := fs.Lstat(fsys, sub)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return true, nil
+		case err == nil && fi.Mode()&fs.ModeSymlink != 0:
+			return false, fmt.Errorf("%w: %s on the path of the root %s is a symlink", ErrUnsupported, sub, r)
+		}
+	}
+	return false, nil
 }
 
 func (p *packer) dir(dir string) (*node, error) {
