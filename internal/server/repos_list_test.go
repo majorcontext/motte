@@ -108,23 +108,25 @@ func contractListReposAnswersWhatTheCredentialNames(t *testing.T, on backend) {
 		t.Errorf("the operator sees %v, want the three native repositories and %s", got, repoText)
 	}
 
-	var seen []string
-	pages := 0
-	for cursor := ""; ; pages++ {
-		page, next, err := op.ReposPage(ctx, cursor, 2)
-		if err != nil || len(page) > 2 || pages > 2 {
-			t.Fatalf("page %d: %d repositories, %v", pages, len(page), err)
+	for _, size := range []int{1, 3} {
+		var seen []string
+		pages := 0
+		for cursor := ""; ; pages++ {
+			page, next, err := op.ReposPage(ctx, cursor, size)
+			if err != nil || len(page) > size || pages > 4 {
+				t.Fatalf("limit %d page %d: %d repositories, %v", size, pages, len(page), err)
+			}
+			for _, r := range page {
+				seen = append(seen, r.Repo)
+			}
+			if next == "" {
+				break
+			}
+			cursor = next
 		}
-		for _, r := range page {
-			seen = append(seen, r.Path)
+		if want := (4 + size - 1) / size; pages+1 != want || len(seen) != 4 || len(slices.Compact(slices.Sorted(slices.Values(seen)))) != 4 || seen[3] != repoText {
+			t.Errorf("limit %d: %d pages and %v: want %d pages, each repository once, the imported one last", size, pages+1, seen, want)
 		}
-		if next == "" {
-			break
-		}
-		cursor = next
-	}
-	if pages != 1 || len(seen) != 4 || len(slices.Compact(slices.Sorted(slices.Values(seen)))) != 4 {
-		t.Errorf("%d pages and %v: want 2 pages of 2 and each repository once", pages+1, seen)
 	}
 	for _, bad := range []string{"cursor=!!", "cursor=e30", "cursor=eyJwIjoieCJ9", "limit=0", "limit=1001", "limit=x"} {
 		if r := e.call("GET", "/v1/repos?"+bad, e.operator(), nil); r.status != 400 || r.code != "invalid_body" {
