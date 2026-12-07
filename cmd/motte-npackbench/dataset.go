@@ -182,10 +182,15 @@ func BuildDataset(ctx context.Context, name, repo, work string, layers int, b bu
 		return nil, err
 	}
 	d := &Dataset{Name: name, Layers: layers, GitPack: packs, Tip: tip, Repo: repo}
+	var earlier npack.Layers
+	gen := func(s gitpack.SHA) uint32 {
+		c, _, _ := earlier.Commit(ctx, s)
+		return c.Gen
+	}
 	for i, files := range packs {
 		pr, pw := io.Pipe()
 		go func() {
-			w := npack.NewWriter(pw, npack.WriterOptions{})
+			w := npack.NewWriter(pw, npack.WriterOptions{Generation: gen})
 			err := eachObject(repo, files, func(s gitpack.SHA, k gitpack.Type, body []byte) error {
 				if _, err := w.Add(k, body); err != nil {
 					return err
@@ -204,7 +209,13 @@ func BuildDataset(ctx context.Context, name, repo, work string, layers int, b bu
 		if _, err := b.CreateFrom(ctx, key, pr); err != nil {
 			return nil, err
 		}
-		d.Native[len(d.Native)-1].Key = key
+		n := &d.Native[len(d.Native)-1]
+		n.Key = key
+		p, err := npack.Open(ctx, KeySource{B: b, Key: key, Len: n.Info.Length}, n.Info.TrailerSHA256, npack.Options{})
+		if err != nil {
+			return nil, err
+		}
+		earlier = append(npack.Layers{p}, earlier...)
 	}
 	return d, nil
 }

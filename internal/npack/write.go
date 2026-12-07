@@ -13,6 +13,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/midx"
 )
 
 var (
@@ -24,8 +25,10 @@ var (
 )
 
 type WriterOptions struct {
-	Have     func(gitpack.SHA) bool
-	NoFilter bool
+	Have       func(gitpack.SHA) bool
+	Generation func(gitpack.SHA) uint32
+	NoFilter   bool
+	NoGraph    bool
 }
 
 type Writer struct {
@@ -35,13 +38,17 @@ type Writer struct {
 	entries []Entry
 	seen    map[gitpack.SHA]struct{}
 	have    func(gitpack.SHA) bool
+	gen     func(gitpack.SHA) uint32
+	commits []midx.Commit
 	filter  bool
+	graph   bool
 	err     error
 	closed  bool
 }
 
 func NewWriter(w io.Writer, opt WriterOptions) *Writer {
-	x := &Writer{w: w, sum: sha256.New(), seen: map[gitpack.SHA]struct{}{}, have: opt.Have, filter: !opt.NoFilter}
+	x := &Writer{w: w, sum: sha256.New(), seen: map[gitpack.SHA]struct{}{}, have: opt.Have, gen: opt.Generation,
+		filter: !opt.NoFilter, graph: !opt.NoGraph}
 	x.write(header())
 	return x
 }
@@ -78,8 +85,14 @@ func (w *Writer) Add(kind gitpack.Type, body []byte) (gitpack.SHA, error) {
 		return w.AddReader(kind, int64(len(body)), bytes.NewReader(body))
 	}
 	oid := gitpack.Hash(kind, body)
-	if _, ok := w.seen[oid]; !ok {
-		w.direct(oid, kind, body)
+	if _, ok := w.seen[oid]; ok {
+		return oid, w.err
+	}
+	w.direct(oid, kind, body)
+	if kind == gitpack.Commit && w.graph && w.err == nil {
+		if c, ok := midx.ParseCommit(oid, body); ok && len(c.Parents) <= MaxParents {
+			w.commits = append(w.commits, c)
+		}
 	}
 	return oid, w.err
 }
@@ -179,7 +192,13 @@ func (w *Writer) Close() (Info, error) {
 	}
 	w.closed = true
 	slices.SortFunc(w.entries, func(a, b Entry) int { return bytes.Compare(a.OID[:], b.OID[:]) })
-	var filterOff, filterLen uint64
+	var graphOff, graphLen, filterOff, filterLen uint64
+	if len(w.commits) > 0 {
+		if region := buildGraph(w.commits, w.gen); region != nil {
+			graphOff, graphLen = w.off, uint64(len(region))
+			w.write(region)
+		}
+	}
 	if w.filter && len(w.entries) > 0 {
 		keys := make([]uint64, 0, len(w.entries))
 		for _, e := range w.entries {
@@ -204,7 +223,7 @@ func (w *Writer) Close() (Info, error) {
 		w.write(page)
 	}
 	t := trailer{dirOff: w.off, dirLen: uint64(len(dir)), objects: uint64(len(w.entries)), dirSum: sum256(dir),
-		filterOff: filterOff, filterLen: filterLen}
+		filterOff: filterOff, filterLen: filterLen, graphOff: graphOff, graphLen: graphLen}
 	t.length = t.dirOff + t.dirLen + TrailerSize
 	w.write(dir)
 	tb := t.put()

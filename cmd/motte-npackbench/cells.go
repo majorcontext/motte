@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -180,6 +181,20 @@ func (n natWalker) parents(ctx context.Context, s gitpack.SHA) ([]gitpack.SHA, e
 	return parents(b), err
 }
 
+type graphWalker struct{ l npack.Layers }
+
+func (g graphWalker) parents(ctx context.Context, s gitpack.SHA) ([]gitpack.SHA, error) {
+	c, ok, err := g.l.Commit(ctx, s)
+	if err == nil && !ok {
+		err = npack.ErrNotFound
+	}
+	ps := make([]gitpack.SHA, len(c.Parents))
+	for i, p := range c.Parents {
+		ps[i] = gitpack.SHA(p)
+	}
+	return ps, err
+}
+
 type walkResult struct {
 	order []gitpack.SHA
 	par   map[gitpack.SHA][]gitpack.SHA
@@ -267,32 +282,138 @@ func cpuNow() time.Duration {
 func (w *World) Walks(ctx context.Context, sizes []int, reps int) error {
 	d := w.P.Dataset
 	for _, size := range sizes {
-		for _, impl := range []string{"current", "native"} {
+		for _, impl := range []string{"current", "native", "native-objects"} {
 			c := Cell{Dataset: d.Name, Layers: d.Layers, Impl: impl, Op: fmt.Sprintf("walk %d", size), State: "cold"}
 			var wk walker
 			var cpu time.Duration
 			var got int
-			c = w.run(c, reps, func(int) error {
-				if impl == "current" {
+			var openGETs int64
+			var prep func(int) error
+			if impl == "current" {
+				prep = func(int) error {
 					r, err := w.fresh().Reader(ctx, benchRepo)
 					wk = curWalker{r}
 					return err
 				}
-				l, err := d.OpenNative(ctx, w.Sim, NewNativeCaches(), len(d.Native))
-				wk = natWalker{l}
-				return err
-			}, func(i int) (int64, error) {
+			}
+			c = w.run(c, reps, prep, func(i int) (int64, error) {
+				if impl != "current" {
+					l, err := d.OpenNative(ctx, w.Sim, NewNativeCaches(), len(d.Native))
+					if err != nil {
+						return 0, err
+					}
+					g, _, _ := w.Sim.Probe.Counts()
+					openGETs += g
+					wk = natWalker{l}
+					if impl == "native" {
+						wk = graphWalker{l}
+					}
+				}
 				t0 := cpuNow()
 				res, err := walk(ctx, wk, d.Tip, size)
 				cpu += cpuNow() - t0
 				got = len(res.order)
 				return 0, err
 			})
-			w.Cells[len(w.Cells)-1].Note = fmt.Sprintf("commits %d, commits/s(virtual) %.0f, cpu/commit %.1fus",
-				got, float64(got)/(c.LatMS.P50/1000), float64(cpu.Microseconds())/float64(max(reps, 1)*max(got, 1)))
+			w.Cells[len(w.Cells)-1].Note = fmt.Sprintf("commits %d, commits/s(virtual) %.0f, cpu/commit %.1fus, open GETs %.1f",
+				got, float64(got)/(c.LatMS.P50/1000), float64(cpu.Microseconds())/float64(max(reps, 1)*max(got, 1)),
+				float64(openGETs)/float64(max(reps, 1)))
 		}
 	}
 	return nil
+}
+
+func (w *World) GraphCost(ctx context.Context, size int) (string, error) {
+	d := w.P.Dataset
+	w.Sim.Probe.Off(true)
+	defer w.Sim.Probe.Off(false)
+	caches := NewNativeCaches()
+	load := func() (npack.Layers, int, error) {
+		l, err := d.OpenNative(ctx, w.Sim, caches, len(d.Native))
+		if err != nil {
+			return nil, 0, err
+		}
+		commits := 0
+		for _, p := range l {
+			g, err := p.Graph(ctx)
+			if err != nil {
+				return nil, 0, err
+			}
+			if g != nil {
+				commits += g.Len()
+			}
+		}
+		return l, commits, nil
+	}
+	if _, _, err := load(); err != nil {
+		return "", err
+	}
+	var l npack.Layers
+	var commits, parsed int
+	var parse time.Duration
+	for parse < time.Second {
+		t0 := cpuNow()
+		var err error
+		if l, commits, err = load(); err != nil {
+			return "", err
+		}
+		parse += cpuNow() - t0
+		parsed += commits
+	}
+	held := 0
+	for _, p := range l {
+		held += p.GraphBytes()
+	}
+	var walked, rounds, seen int
+	var cpu time.Duration
+	var retained int64
+	for cpu < time.Second {
+		var m1, m2 runtime.MemStats
+		runtime.GC()
+		t1 := cpuNow()
+		set, n, err := leanWalk(ctx, l, d.Tip, size)
+		if err != nil {
+			return "", err
+		}
+		cpu += cpuNow() - t1
+		runtime.GC()
+		runtime.ReadMemStats(&m1)
+		walked, seen, rounds = n, len(set), rounds+1
+		runtime.KeepAlive(set)
+		set = nil
+		runtime.GC()
+		runtime.ReadMemStats(&m2)
+		retained = int64(m1.HeapAlloc) - int64(m2.HeapAlloc)
+	}
+	return fmt.Sprintf("%d commits in the graphs of %d files, %.1f B/commit held; warm parse %.0f commits/s/core; "+
+		"warm walk of %d commits %.0f commits/s/core, walker %.1f B/commit retained over %d seen",
+		commits, len(l), float64(held)/float64(max(commits, 1)), float64(parsed)/parse.Seconds(),
+		walked, float64(walked*rounds)/cpu.Seconds(), float64(retained)/float64(max(seen, 1)),
+		seen), nil
+}
+
+func leanWalk(ctx context.Context, l npack.Layers, start gitpack.SHA, limit int) (map[gitpack.SHA]struct{}, int, error) {
+	seen := map[gitpack.SHA]struct{}{start: {}}
+	queue := []gitpack.SHA{start}
+	n := 0
+	for len(queue) > 0 && n < limit {
+		c, ok, err := l.Commit(ctx, queue[0])
+		queue = queue[1:]
+		if err != nil {
+			return seen, n, err
+		}
+		n++
+		if !ok {
+			continue
+		}
+		for _, p := range c.Parents {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				queue = append(queue, p)
+			}
+		}
+	}
+	return seen, n, nil
 }
 
 func (w *World) Generations(ctx context.Context, truth map[gitpack.SHA][]gitpack.SHA) (string, error) {
@@ -306,24 +427,32 @@ func (w *World) Generations(ctx context.Context, truth map[gitpack.SHA][]gitpack
 		if err != nil {
 			return "", err
 		}
-		res, err := walk(ctx, natWalker{l}, d.Tip, len(truth)+1)
+		seen, walked, err := leanWalk(ctx, l, d.Tip, len(truth)+1)
 		if err != nil {
 			return "", err
 		}
-		present := func(s gitpack.SHA) bool { _, _, err := l.Lookup(ctx, s); return err == nil }
-		got := generations(res.par, present)
-		known, wrong := 0, 0
-		for c, g := range got {
-			if g == 0 {
+		found, zero, missed, wrong := 0, 0, 0, 0
+		for c := range seen {
+			got, ok, err := l.Commit(ctx, c)
+			if err != nil {
+				return "", err
+			}
+			if !ok {
 				continue
 			}
-			known++
-			if want[c] != g {
+			found++
+			switch {
+			case got.Gen == 0 && want[c] != 0:
+				zero++
+				missed++
+			case got.Gen == 0:
+				zero++
+			case got.Gen != want[c]:
 				wrong++
 			}
 		}
-		lines = append(lines, fmt.Sprintf("newest %d of %d layers: %d commits walked, %d with known generation, %d wrong",
-			keep, len(d.Native), len(res.order), known, wrong))
+		lines = append(lines, fmt.Sprintf("newest %d of %d layers: %d commits walked, %d found, %d with generation 0 (%.2f%%), "+
+			"%d of them known to git, %d wrong", keep, len(d.Native), walked, found, zero, 100*float64(zero)/float64(max(found, 1)), missed, wrong))
 	}
 	return strings.Join(lines, "; "), nil
 }

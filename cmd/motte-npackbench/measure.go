@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -271,6 +272,7 @@ type Result struct {
 	Cells       []Cell  `json:"cells"`
 	Storage     Storage `json:"storage"`
 	Generations string  `json:"generations"`
+	Graph       string  `json:"graph"`
 }
 
 func Measure(t *testing.T, name, repo, out string, layers int, o Options, bubble func(*testing.T, func(*testing.T))) error {
@@ -310,6 +312,11 @@ func Measure(t *testing.T, name, repo, out string, layers int, o Options, bubble
 			{"lookup", func() error { return w.Lookups(ctx, o.N, min(o.N, o.ColdN)) }},
 			{"list", func() error { return w.Listings(ctx, min(o.N, o.ColdN)) }},
 			{"walk", func() error { return w.Walks(ctx, o.WalkSizes, o.WalkReps) }},
+			{"graph", func() error {
+				var err error
+				res.Graph, err = w.GraphCost(ctx, slices.Max(append([]int{10000}, o.WalkSizes...)))
+				return err
+			}},
 			{"gen", func() error {
 				var err error
 				res.Generations, err = w.Generations(ctx, truth)
@@ -331,7 +338,7 @@ func Measure(t *testing.T, name, repo, out string, layers int, o Options, bubble
 		return runErr
 	}
 	printCells(os.Stdout, res.Cells)
-	fmt.Printf("storage: %+v\ngenerations: %s\n", res.Storage, res.Generations)
+	fmt.Printf("storage: %+v\ngenerations: %s\ngraph: %s\n", res.Storage, res.Generations, res.Graph)
 	fmt.Printf("current layers: %d, native layers: %d\n", p.Dataset.Current, len(p.Dataset.Native))
 	f, err := os.Create(filepath.Join(out, fmt.Sprintf("%s-s%d.json", tag, o.Seed)))
 	if err != nil {

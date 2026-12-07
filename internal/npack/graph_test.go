@@ -1,0 +1,99 @@
+package npack_test
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"testing"
+
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/midx"
+	"github.com/majorcontext/motte/internal/npack"
+)
+
+func commit(when int, parents ...gitpack.SHA) obj {
+	b := fmt.Appendf(nil, "tree %s\n", gitpack.Hash(gitpack.Tree, nil))
+	for _, p := range parents {
+		b = fmt.Appendf(b, "parent %s\n", p)
+	}
+	b = fmt.Appendf(b, "author A <a> %d +0000\ncommitter C <c> %d +0000\n\nm\n", when, when)
+	return obj{gitpack.Commit, b}
+}
+
+func TestGraphAnswersAsTheCommitObjects(t *testing.T) {
+	t.Parallel()
+	id := func(o obj) gitpack.SHA { return gitpack.Hash(o.kind, o.body) }
+	lost, lost2 := gitpack.SHA{1}, gitpack.SHA{2}
+	r := commit(1)
+	a, b := commit(2, id(r)), commit(3, id(r))
+	m := commit(4, id(a), id(b))
+	o := commit(5, id(a), id(b), id(m))
+	u1 := commit(6, lost)
+	u2 := commit(7, id(u1))
+	u3 := commit(8, id(u2))
+	wide := commit(9, slices.Repeat([]gitpack.SHA{id(r)}, npack.MaxParents+1)...)
+	blob := obj{gitpack.Blob, []byte("not a commit")}
+	n, k, p := commit(10, id(o)), commit(11, id(u3)), commit(12, lost2, id(r))
+	want := map[gitpack.SHA]uint32{id(r): 1, id(a): 2, id(b): 2, id(m): 3, id(o): 4, id(n): 5}
+
+	oldB, oldInfo := build(t, []obj{u3, o, r, a, m, b, u1, u2, wide, blob}, npack.WriterOptions{})
+	older := npack.Layers{open(t, oldB, oldInfo)}
+	gen := func(s gitpack.SHA) uint32 {
+		c, _, err := older.Commit(t.Context(), s)
+		if err != nil {
+			t.Error(err)
+		}
+		return c.Gen
+	}
+	newB, newInfo := build(t, []obj{n, k, p}, npack.WriterOptions{Generation: gen})
+	src := &counting{Bytes: newB}
+	l := npack.Layers{open(t, src, newInfo), older[0]}
+	check := func(cs ...obj) {
+		for _, c := range cs {
+			got, ok, err := l.Commit(t.Context(), id(c))
+			w, _ := midx.ParseCommit(id(c), c.body)
+			w.Gen = want[id(c)]
+			if err != nil || !ok || got.Tree != w.Tree || got.Time != w.Time || got.Gen != w.Gen || !slices.Equal(got.Parents, w.Parents) {
+				t.Errorf("commit %s: %+v %v %v, want %+v", id(c), got, ok, err, w)
+			}
+		}
+	}
+	check(r, a, b, m, o, u1, u2, u3, n, k, p)
+	if reads := src.reads.Load(); reads != 2 {
+		t.Errorf("%d reads of the newer file, want the open and the graph", reads)
+	}
+	check(wide)
+	if g, err := older[0].Graph(t.Context()); err != nil || g.Len() != 8 {
+		t.Errorf("graph of the older file: %v, want 8 commits without the wide one", err)
+	}
+	if _, ok, err := l.Commit(t.Context(), lost); ok || err != nil {
+		t.Errorf("an absent commit: %v %v", ok, err)
+	}
+	if _, _, err := l.Commit(t.Context(), id(blob)); !errors.Is(err, npack.ErrNotCommit) {
+		t.Errorf("a blob: %v, want ErrNotCommit", err)
+	}
+	plainB, plainInfo := build(t, []obj{r, a}, npack.WriterOptions{NoGraph: true})
+	plain := open(t, plainB, plainInfo)
+	if g, err := plain.Graph(t.Context()); g != nil || err != nil {
+		t.Errorf("NoGraph: %v %v", g, err)
+	}
+	if c, ok, err := (npack.Layers{plain}).Commit(t.Context(), id(a)); !ok || err != nil || c.Parents[0] != id(r) || c.Gen != 0 {
+		t.Errorf("a commit read as an object: %+v %v %v", c, ok, err)
+	}
+}
+
+func TestGenerationsStopBelowTheLimit(t *testing.T) {
+	t.Parallel()
+	for outside, want := range map[uint32][2]uint32{math.MaxUint32 - 3: {math.MaxUint32 - 2, math.MaxUint32 - 1}, math.MaxUint32 - 2: {math.MaxUint32 - 1, 0}, math.MaxUint32 - 1: {}} {
+		top := commit(1, gitpack.SHA{3})
+		child := commit(2, gitpack.Hash(top.kind, top.body))
+		b, info := build(t, []obj{child, top}, npack.WriterOptions{Generation: func(gitpack.SHA) uint32 { return outside }})
+		l := npack.Layers{open(t, b, info)}
+		for i, c := range []obj{top, child} {
+			if got, _, err := l.Commit(t.Context(), gitpack.Hash(c.kind, c.body)); err != nil || got.Gen != want[i] {
+				t.Errorf("outside %d, commit %d: generation %d %v, want %d", outside, i, got.Gen, err, want[i])
+			}
+		}
+	}
+}

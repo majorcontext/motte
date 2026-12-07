@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"sort"
-	"sync"
 	"sync/atomic"
 
 	"github.com/klauspost/compress/zstd"
@@ -49,11 +48,12 @@ type Pack struct {
 	recordEnd  uint64
 	filterOff  uint64
 	filterLen  uint64
+	graphOff   uint64
+	graphLen   uint64
 	pages      *PageCache
 
-	mu      sync.Mutex
-	filter  *fuse
-	loading chan struct{}
+	filter held[fuse]
+	graph  held[Graph]
 }
 
 func Open(ctx context.Context, src Source, trailerSum [32]byte, opt Options) (*Pack, error) {
@@ -104,12 +104,16 @@ func Open(ctx context.Context, src Source, trailerSum [32]byte, opt Options) (*P
 			return nil, ErrCorrupt
 		}
 	}
-	if total != t.objects || t.filterLen != 0 && t.filterOff+t.filterLen != p.indexStart {
-		return nil, ErrCorrupt
-	}
-	p.filterOff, p.filterLen, p.recordEnd = t.filterOff, t.filterLen, p.indexStart
+	p.filterOff, p.filterLen, p.graphOff, p.graphLen, p.recordEnd = t.filterOff, t.filterLen, t.graphOff, t.graphLen, p.indexStart
 	if t.filterLen != 0 {
 		p.recordEnd = t.filterOff
+	}
+	if total != t.objects || t.filterLen != 0 && t.filterOff+t.filterLen != p.indexStart ||
+		t.graphLen != 0 && t.graphOff+t.graphLen != p.recordEnd {
+		return nil, ErrCorrupt
+	}
+	if t.graphLen != 0 {
+		p.recordEnd = t.graphOff
 	}
 	return p, nil
 }
@@ -162,54 +166,47 @@ func (p *Pack) page(ctx context.Context, i int) ([]Entry, error) {
 }
 
 func (p *Pack) FilterBytes() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.filter == nil {
-		return 0
+	if f := p.filter.peek(); f != nil {
+		return len(f.fp)
 	}
-	return len(p.filter.fp)
+	return 0
 }
 
 func (p *Pack) mayHold(ctx context.Context, oid gitpack.SHA) (bool, error) {
 	if p.filterLen == 0 {
 		return true, nil
 	}
-	for {
-		p.mu.Lock()
-		f, wait := p.filter, p.loading
-		if f == nil && wait == nil {
-			p.loading = make(chan struct{})
+	f, err := p.filter.get(ctx, func(ctx context.Context) (*fuse, error) {
+		b, err := read(ctx, p.src, int64(p.filterOff), int64(p.filterLen))
+		if err != nil {
+			return nil, err
 		}
-		p.mu.Unlock()
-		if f != nil {
-			return f.contains(fuseKey(oid)), nil
-		}
-		if wait == nil {
-			return p.loadFilter(ctx, oid)
-		}
-		select {
-		case <-wait:
-		case <-ctx.Done():
-			return false, ctx.Err()
-		}
-	}
-}
-
-func (p *Pack) loadFilter(ctx context.Context, oid gitpack.SHA) (bool, error) {
-	b, err := read(ctx, p.src, int64(p.filterOff), int64(p.filterLen))
-	var f *fuse
-	if err == nil {
-		f, err = parseFuse(b)
-	}
-	p.mu.Lock()
-	p.filter = f
-	close(p.loading)
-	p.loading = nil
-	p.mu.Unlock()
+		return parseFuse(b)
+	})
 	if err != nil {
 		return false, err
 	}
 	return f.contains(fuseKey(oid)), nil
+}
+
+func (p *Pack) Graph(ctx context.Context) (*Graph, error) {
+	if p.graphLen == 0 {
+		return nil, nil
+	}
+	return p.graph.get(ctx, func(ctx context.Context) (*Graph, error) {
+		b, err := read(ctx, p.src, int64(p.graphOff), int64(p.graphLen))
+		if err != nil {
+			return nil, err
+		}
+		return parseGraph(b)
+	})
+}
+
+func (p *Pack) GraphBytes() int {
+	if g := p.graph.peek(); g != nil {
+		return g.Bytes()
+	}
+	return 0
 }
 
 func (p *Pack) Lookup(ctx context.Context, oid gitpack.SHA) (Entry, bool, error) {

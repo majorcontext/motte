@@ -14,7 +14,7 @@ const (
 	HeaderSize  = 16
 	EntrySize   = 80
 	FenceSize   = 64
-	TrailerSize = 96
+	TrailerSize = 112
 	PageEntries = 128
 	ChunkSize   = 1 << 20
 	MaxLogical  = 1 << 40
@@ -63,6 +63,7 @@ type fence struct {
 type trailer struct {
 	dirOff, dirLen, objects, length uint64
 	filterOff, filterLen            uint64
+	graphOff, graphLen              uint64
 	dirSum                          [32]byte
 }
 
@@ -144,6 +145,8 @@ func (t *trailer) put() []byte {
 	copy(b[48:], t.dirSum[:])
 	le.PutUint64(b[80:], t.filterOff)
 	le.PutUint64(b[88:], t.filterLen)
+	le.PutUint64(b[96:], t.graphOff)
+	le.PutUint64(b[104:], t.graphLen)
 	return b
 }
 
@@ -155,8 +158,8 @@ func parseTrailer(b []byte, length uint64) (trailer, error) {
 	t.dirOff, t.dirLen, t.objects, t.length = le.Uint64(b[16:]), le.Uint64(b[24:]), le.Uint64(b[32:]), le.Uint64(b[40:])
 	copy(t.dirSum[:], b[48:])
 	t.filterOff, t.filterLen = le.Uint64(b[80:]), le.Uint64(b[88:])
-	if t.filterLen == 0 && t.filterOff != 0 || t.filterLen != 0 && (t.filterOff < HeaderSize || t.filterOff > t.dirOff ||
-		t.filterLen > t.dirOff-t.filterOff) {
+	t.graphOff, t.graphLen = le.Uint64(b[96:]), le.Uint64(b[104:])
+	if !region(t.filterOff, t.filterLen, t.dirOff) || !region(t.graphOff, t.graphLen, t.dirOff) {
 		return t, ErrCorrupt
 	}
 	if t.length != length || t.dirLen%FenceSize != 0 || t.dirOff < HeaderSize || t.dirOff > length-TrailerSize ||
@@ -164,6 +167,10 @@ func parseTrailer(b []byte, length uint64) (trailer, error) {
 		return t, ErrCorrupt
 	}
 	return t, nil
+}
+
+func region(off, n, end uint64) bool {
+	return n == 0 && off == 0 || n != 0 && off >= HeaderSize && off <= end && n <= end-off
 }
 
 func sum256(b []byte) [32]byte { return sha256.Sum256(b) }

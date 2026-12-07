@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/midx"
 )
 
 const (
@@ -27,19 +28,47 @@ type Stat struct {
 	Found   bool
 }
 
-func (l Layers) loadFilters(ctx context.Context) error {
+func (l Layers) load(ctx context.Context, graphs bool) error {
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(filterFanout)
 	for _, p := range l {
-		if p.filterLen != 0 && p.FilterBytes() == 0 {
+		if !graphs && p.filterLen != 0 && p.filter.peek() == nil {
 			g.Go(func() error { _, err := p.mayHold(gctx, gitpack.SHA{}); return err })
+		}
+		if graphs && p.graphLen != 0 && p.graph.peek() == nil {
+			g.Go(func() error { _, err := p.Graph(gctx); return err })
 		}
 	}
 	return g.Wait()
 }
 
+func (l Layers) Commit(ctx context.Context, oid gitpack.SHA) (midx.Commit, bool, error) {
+	if err := l.load(ctx, true); err != nil {
+		return midx.Commit{}, false, err
+	}
+	for _, p := range l {
+		if g := p.graph.peek(); g != nil {
+			if c, ok := g.Commit(oid); ok {
+				return c, true, nil
+			}
+		}
+	}
+	kind, body, err := l.Object(ctx, oid, MaxLogical)
+	if errors.Is(err, ErrNotFound) {
+		return midx.Commit{}, false, nil
+	}
+	if err != nil {
+		return midx.Commit{}, false, err
+	}
+	c, ok := midx.ParseCommit(oid, body)
+	if kind != gitpack.Commit || !ok {
+		return midx.Commit{}, false, ErrNotCommit
+	}
+	return c, true, nil
+}
+
 func (l Layers) Lookup(ctx context.Context, oid gitpack.SHA) (Entry, *Pack, error) {
-	if err := l.loadFilters(ctx); err != nil {
+	if err := l.load(ctx, false); err != nil {
 		return Entry{}, nil, err
 	}
 	for _, p := range l {
@@ -55,7 +84,7 @@ func (l Layers) Lookup(ctx context.Context, oid gitpack.SHA) (Entry, *Pack, erro
 }
 
 func (l Layers) StatMany(ctx context.Context, oids []gitpack.SHA) ([]Stat, error) {
-	if err := l.loadFilters(ctx); err != nil {
+	if err := l.load(ctx, false); err != nil {
 		return nil, err
 	}
 	out := make([]Stat, len(oids))
