@@ -23,6 +23,20 @@ The reference corpus is the tip of the Linux kernel. The reference machine is on
 | B7 | Correctness: the results of the index equal the results of a brute-force grep over the same tree, for every query of the query set, after a full build and after each of 500 updates | exact |
 | B8 | Build cost for motte: what a dependency adds to `cmd/motte` | at most 8 MiB of binary, no cgo, no provider SDK, no new process |
 
+### Classes of B1
+
+The measurements below show that no index meets B1 p99 for every query, because a query must verify every candidate file until it has its answer. The coordinator accepted a split of B1 into classes. The boundaries and limits below were fixed before plan step 1 measured anything, in their own commit, so the budget does not follow the result.
+
+The verification bytes of a query are the bytes of the files that the trigram plan of the query selects (the candidates, refused files included), in path order, from the first candidate up to and including the candidate that completes the answer (the file that reaches `limit`, or the last candidate). They depend on the tree, the request and the planner, not on the implementation or the cache, so the oracle of the benchmark computes them.
+
+| Class | Verification bytes | Warm p50 | Warm p99 | Cold (B2) p99 |
+|---|---|---|---|---|
+| V1 | at most 16 MiB | 50 ms | 250 ms | 3 s |
+| V2 | over 16 MiB, at most 256 MiB | 500 ms | 2 s | 6 s |
+| V3 | over 256 MiB | 10 s, the deadline: the answer is complete, or it is a true path-ordered prefix with `complete` false and `reason` `deadline` | the same | the same |
+
+B1 and B2 above apply as V1. A query of the query set is in the class of its verification bytes on the corpus where it runs. B6 changes to "at most 10 min, and at most 128 MiB of the service budget" (accepted).
+
 ## Corpora, query set and method
 
 | Corpus | Commit | Files (no symlinks) | Source | Text that an index takes (at most 2 MiB, no NUL byte) |
@@ -217,7 +231,7 @@ The recommendation is conditional. The prototype has not yet shown B2, B5 and B7
 
 ### Scope
 
-The service indexes the tree of the tip of each ref that it keeps walks for (`MOTTE_WALK_REFS`, default the default branch), in the job that runs after each move, as it keeps the tree index (see the tree-index route). Not every commit gets an index. A request for another commit is answered from the index of the ref plus an overlay (see Query). The state of the index lives in the meta store, as the pack manifest does, and the layer files are immutable bucket files that the retire rule of the packs deletes (see Publication and Lifecycle).
+The service indexes the tree of the tip of each ref that it keeps walks for (`MOTTE_WALK_REFS`, default the default branch), in the job that runs after each move, as it keeps the tree index (see the tree-index route). Not every commit gets an index. A request for another commit is answered from the index of the default branch plus an overlay (see Query). The state of the index lives in the meta store, as the pack manifest does, and the layer files are immutable bucket files that the retire rule of the packs deletes (see Publication and Lifecycle).
 
 ### Eligibility
 
@@ -278,8 +292,8 @@ A reader checks the header of each layer against the state (root tree, size, hea
 4. Merge the documents of all layers and the searched overlay paths into one stream in path order, by a k-way merge of the sorted streams of the layers, in windows of 4,096 candidates, so no list of all candidates is held. Verify the candidates of a window in that order, 256 at a time, through the blob read path that `POST /v1/vcs/blobs/stream` uses.
 5. Match each candidate with a whole-file matcher (multi-line mode). A file matches when the pattern matches in it. Its lines are the lines where a match starts, at most 100 for each file (`lines_cut` is set when there are more); a match that crosses a line end reports its first line, with its range clipped to the end of that line.
 6. Clip the text of a line to a window of 512 bytes that starts 128 bytes before the first match of the line (or at the line start), cut at UTF-8 boundaries; `ranges` are byte offsets in the window, clipped to it, and `cut` says that the line was clipped. So one file adds at most about 100 times 700 bytes of encoded JSON to the answer, well under its cap.
-7. Add files in path order. Before a file is added, the service counts its encoded JSON. It stops before the file that would bring the answer over 4 MiB (`truncated` is `bytes`) or after the file that reaches `limit` files (`truncated` is `limit`); `limit` is checked first. A file is in the answer whole or not at all. These rules depend only on the tree and the request, so every implementation gives the same answer.
-8. A deadline of 10 s ends the request with 503 `vcs_search_timeout` and no partial answer, so a timeout never looks like a short answer.
+7. Add files in path order. Before a file is added, the service counts its encoded JSON. It stops before the file that would bring the answer over 4 MiB (`reason` `bytes`) or after the file that reaches `limit` files (`reason` `limit`); `limit` is checked first. A file is in the answer whole or not at all. These rules depend only on the tree and the request, so every implementation gives the same answer.
+8. At the deadline of 10 s, the service answers 200 with the files of the verified prefix, `complete` false and `reason` `deadline`. The suite compares such an answer with the oracle as a prefix: every file of it is the same, and no matching file before its last verified candidate is missing. A deadline before the first candidate is verified, or a failure before any answer, answers 503 `vcs_search_unavailable`.
 
 ### Memory and background work
 
@@ -318,9 +332,9 @@ Request (JSON, at most 1 MiB):
 | `exclude` | Optional list of at most 4,096 paths to leave out (the dirty set of a workspace). |
 | `limit` | Files to return, 1 to 1,000, default 100. |
 
-Answer 200: `{commit, tree, index_tree, files: [{path, blob, lines_cut, lines: [{number, text, cut, ranges}]}], truncated}`. `files` are in path order. `truncated` is empty, `limit` or `bytes`. When it is empty, the answer holds every matching searched file of the tree less `exclude`; otherwise it holds the first matching files in path order. A pattern that matches the empty string (such as `x*`) matches every searched file, at its line 1.
+Answer 200: `{commit, tree, index_tree, files: [{path, blob, lines_cut, lines: [{number, text, cut, ranges}]}], skipped, complete, reason}`. `files` are in path order. `skipped` is the number of files of the tree (less `exclude`) that are not searched by the eligibility rule, so a caller knows what was not searched. `complete` is true when the answer holds every matching searched file of the tree less `exclude`. Otherwise `reason` is `limit` or `bytes` (the first matching files in path order) or `deadline` (the matching files among the candidates verified before the deadline, which are a true prefix in path order, because verification runs in path order and a candidate counts as verified only when every candidate before it is). A pattern that matches the empty string (such as `x*`) matches every searched file, at its line 1.
 
-Errors: 400 `vcs_search_invalid` (a pattern that does not parse, a field out of range); 404 `vcs_not_found` (a commit that the repository lacks); 409 `vcs_search_unindexed` (no index within 4,096 changed paths and a tree too large to scan); 503 `vcs_search_timeout` (the deadline). The four codes are new in the error table.
+Errors: 400 `vcs_search_invalid` (a pattern that does not parse, a field out of range); 404 `vcs_not_found` (a commit that the repository lacks); 409 `vcs_search_unindexed` (no index within 4,096 changed paths and a tree too large to scan), with `state` `building` (a job for the tip runs or is queued) or `absent` (no ref of `MOTTE_WALK_REFS` reaches the tree, so no job will build it), and for `building` a `Retry-After` header and `retry_after_s`, from the time the last build of the repository took; 503 `vcs_search_unavailable` (nothing could be served before the deadline, or the store failed). The four codes are new in the error table.
 
 ### Seam
 
@@ -330,7 +344,7 @@ The index is not an external provider, but a second implementation is what makes
 |---|---|---|---|
 | code-search | `internal/search.Index` | `internal/search/searchtest.Run` | `internal/search/trigram`, `internal/search/scan` |
 
-`scan` is the brute-force search over the blobs of a tree. The suite has its own oracle, written for the suite: a whole-file matcher with an explicit map from byte offsets to lines, and the eligibility rule above. It runs the query classes above, files of 0, 1 and 2 bytes, files over the trigram bound, Unicode case folding, patterns that match the empty string, matches that cross a line end, long lines, generated patterns, and a sequence of updates with every case of the hide rule. It requires the same answer, lines, ranges and `truncated` included, from the oracle and both implementations. The service uses `scan` for the overlay and for a small tree without an index.
+`scan` is the brute-force search over the blobs of a tree. The suite has its own oracle, written for the suite: a whole-file matcher with an explicit map from byte offsets to lines, and the eligibility rule above. It runs the query classes above, files of 0, 1 and 2 bytes, files over the trigram bound, Unicode case folding, patterns that match the empty string, matches that cross a line end, long lines, generated patterns, and a sequence of updates with every case of the hide rule. It requires the same answer, lines, ranges, `skipped`, `complete` and `reason` included, from the oracle and both implementations, and the prefix rule for an answer with `reason` `deadline`. The service uses `scan` for the overlay and for a small tree without an index.
 
 ### Clients
 
@@ -347,15 +361,15 @@ The pack format is in its measurement phase and has another owner. The indexer n
 3. The size of a blob without a read of the blob (the size files of the layers have it), so that a build skips a file over 2 MiB.
 4. Nothing in the search index points into a pack. It names blobs by id, so a repack or a compaction does not invalidate it.
 
-## Open questions for the coordinator
+## Decisions of the coordinator
 
-1. The route: `POST /v1/vcs/search` with the fields above, or a GET without `exclude`?
-2. Result order: path order and "the first `limit` files", with no ranking?
-3. A commit without an index: the overlay over the newest index, `scan` for a small tree, and 409 beyond that?
-4. The rule for files not searched: over 2 MiB, or a NUL byte.
-5. A deadline: 503 `vcs_search_timeout` with no partial answer, or a partial answer marked `time`?
-6. Budget changes: a class for B1 by verification bytes, from the feasibility numbers; B6 becomes 128 MiB of the service budget.
-7. A dependency on `github.com/google/codesearch` for the planner, or a vendored copy of its 600 lines with the license?
+1. The route is `POST /v1/vcs/search` with an `exclude` list.
+2. Results are in path order, the first `limit` files, with no ranking in this version.
+3. A commit without an index: the overlay over the newest index, then `scan` for at most 20,000 searched files, else 409 `vcs_search_unindexed` with `state` and a retry hint.
+4. Files over 2 MiB or with a NUL byte are not searched, and the answer counts them in `skipped`.
+5. At the deadline, the answer is the verified path-ordered prefix with `complete` false and `reason` `deadline` (200); 503 only when nothing could be served.
+6. B1 is split into the classes of "Classes of B1", fixed before step 1; B6 is 128 MiB of the service budget.
+7. `github.com/google/codesearch` is a module dependency, pinned in `go.mod`, not vendored.
 
 ## Plan of changes
 
