@@ -32,13 +32,20 @@ func TestGroupOfStopsAtTheRecordAndByteLimits(t *testing.T) {
 	add := func(objects int, bytes int64) *manifestReq {
 		return &manifestReq{add: &pendingAdd{entry: midx.Entry{Objects: objects, Bytes: bytes}}}
 	}
-	if got := groupOf([]*manifestReq{add(10, 1), add(inlineMaxObjects, 1), add(1, 1)}); len(got) != 1 {
+	if got := groupOf([]*manifestReq{add(10, 1), add(inlineMaxObjects, 1), add(1, 1)}, 0); len(got) != 1 {
 		t.Errorf("a group over the record limit has %d adds; want the first only", len(got))
 	}
-	if got := groupOf([]*manifestReq{add(1, 1), add(1, CompactMaxBytes), add(1, 1)}); len(got) != 1 {
+	if got := groupOf([]*manifestReq{add(1, 1), add(1, CompactMaxBytes), add(1, 1)}, 0); len(got) != 1 {
 		t.Errorf("a group over the byte limit has %d adds; want the first only", len(got))
 	}
-	if got := groupOf([]*manifestReq{add(1, 1), add(1, 1), add(1, 1)}); len(got) != 3 {
+	if got := groupOf([]*manifestReq{add(1, 1), add(1, 1), add(1, 1)}, 0); len(got) != 3 {
 		t.Errorf("a small group has %d adds; want 3", len(got))
+	}
+	many := make([]*manifestReq, 40)
+	for i := range many {
+		many[i] = add(1, 100)
+	}
+	if got := groupOf(many, tailMaxPacks); len(got) != tailMaxPacks {
+		t.Errorf("a group of small packs has %d adds; want the cap of %d", len(got), tailMaxPacks)
 	}
 }

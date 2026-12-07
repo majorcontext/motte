@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/coder/quartz"
+
 	"github.com/majorcontext/motte/internal/midx"
 )
 
@@ -16,6 +18,7 @@ type Budget struct {
 	Objects int
 	Files   int
 	Conc    int
+	Packs   int
 }
 
 type Budgets struct {
@@ -29,16 +32,18 @@ type Result struct {
 }
 
 const (
-	shrinkFloorBytes   = 1 << 20
-	shrinkFloorObjects = 1 << 14
-	maxShrink          = 6
-	mergeStepObjects   = 1 << 21
-	collectSliceFiles  = 128
-	defaultPackReads   = 4
-	writeAllowance     = 30 * time.Second
-	finalReadBudget    = 5 * time.Second
-	retryBase          = 30 * time.Second
-	retryMax           = time.Hour
+	shrinkFloorBytes    = 1 << 20
+	shrinkFloorObjects  = 1 << 14
+	maxShrink           = 6
+	mergeStepObjects    = 1 << 21
+	collectSliceFiles   = 128
+	defaultPackReads    = 4
+	lonePackTime        = 100 * time.Millisecond
+	defaultCompactPacks = 128
+	writeAllowance      = 30 * time.Second
+	finalReadBudget     = 5 * time.Second
+	retryBase           = 30 * time.Second
+	retryMax            = time.Hour
 )
 
 const (
@@ -57,13 +62,15 @@ type stepKey struct{}
 
 type stepState struct {
 	parent context.Context
+	base   time.Duration
+	timer  *quartz.Timer
 	wrote  atomic.Bool
 }
 
 func DefaultBudgets() Budgets {
 	return Budgets{
 		Pass:    maintainBudget,
-		Compact: Budget{Time: 10 * time.Second, Bytes: CompactMaxBytes, Objects: MaxLayerObjects, Conc: defaultPackReads},
+		Compact: Budget{Time: 10 * time.Second, Bytes: CompactMaxBytes, Objects: MaxLayerObjects, Conc: defaultPackReads, Packs: defaultCompactPacks},
 		Merge:   Budget{Time: 10 * time.Second, Objects: mergeStepObjects},
 		Collect: Budget{Time: 5 * time.Second, Files: 512},
 		Prune:   Budget{Time: 3 * time.Second},
@@ -159,9 +166,10 @@ func (s *Service) forgetShrink(repo Repo) {
 }
 
 func (s *Service) stepCtx(ctx context.Context, d time.Duration) (context.Context, func()) {
-	st := &stepState{parent: ctx}
+	st := &stepState{parent: ctx, base: d}
 	c, cancel := context.WithCancelCause(context.WithValue(ctx, stepKey{}, st))
 	t := s.clk.AfterFunc(d, func() { cancel(errBudget) })
+	st.timer = t
 	return c, func() { t.Stop(); cancel(nil) }
 }
 
@@ -174,6 +182,12 @@ func (s *Service) writePhase(ctx context.Context) (context.Context, func()) {
 	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeAllowance)
 	stop := context.AfterFunc(st.parent, cancel)
 	return c, func() { stop(); cancel() }
+}
+
+func (s *Service) extendStep(ctx context.Context, extra time.Duration) {
+	if st, ok := ctx.Value(stepKey{}).(*stepState); ok && st.timer != nil {
+		st.timer.Reset(st.base + extra)
+	}
 }
 
 func (s *Service) spent(ctx context.Context) bool { return context.Cause(ctx) == errBudget }
@@ -238,7 +252,7 @@ func (s *Service) MaintainWithin(ctx context.Context, repo Repo, b Budgets) (Res
 		return false, true, s.failed(err)
 	}
 	compact := func(c context.Context, bud Budget) (bool, error) {
-		return s.compactWithin(c, repo, formatGit, bud.Bytes, bud.Objects, bud.Conc, 0)
+		return s.compactWithin(c, repo, formatGit, bud.Bytes, bud.Objects, bud.Conc, bud.Packs, true)
 	}
 	merge := func(c context.Context, bud Budget) (bool, error) { return s.mergeOnce(c, repo, bud.Objects, false) }
 	var slice int
@@ -307,7 +321,7 @@ compacting:
 	s.stats.stepNanos[stepPrune].Add(int64(s.clk.Since(began)))
 	s.stats.stepRuns[stepPrune].Add(1)
 	if s.spent(pctx) {
-		yield(&s.stats.yieldPrune)
+		s.stats.yieldPrune.n.Add(1)
 	}
 	done()
 	lctx, done := s.stepCtx(ctx, finalReadBudget)

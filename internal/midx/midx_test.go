@@ -194,14 +194,45 @@ func TestPlansFollowTheGeometricRule(t *testing.T) {
 		{"small packs past the compaction cap are compacted before they merge", []Entry{{Key: "a", Objects: 400000, Bytes: 8 << 20, NPacks: 800}, {Key: "b", Objects: 400000, Bytes: 8 << 20, NPacks: 800}}, Plan{}, Plan{1, 2}},
 		{"over the cap stays", []Entry{e(1<<20, 1), e(1<<20, 1)}, Plan{}, Plan{}},
 	} {
-		got, ok := PlanMerge(c.layers, 1<<20, 64, 10<<20)
+		got, ok := PlanMerge(c.layers, 1<<20, 64, 10<<20, 0, 0)
 		if (c.merge != Plan{}) != ok || (ok && got != c.merge) {
 			t.Errorf("%s: merge = %+v, %v; want %+v", c.name, got, ok, c.merge)
 		}
-		got, ok = PlanCompact(c.layers, 10<<20, 1<<20, 64)
+		got, ok = PlanCompact(c.layers, 10<<20, 1<<20, 64, 0, false)
 		if (c.compact != Plan{}) != ok || (ok && got != c.compact) {
 			t.Errorf("%s: compact = %+v, %v; want %+v", c.name, got, ok, c.compact)
 		}
+	}
+}
+
+func TestPlansHonourThePackCap(t *testing.T) {
+	t.Parallel()
+	e := func(packs int) Entry {
+		return Entry{Key: "k", Objects: packs * 10, Bytes: int64(packs) * 100, NPacks: packs}
+	}
+	if _, ok := PlanMerge([]Entry{e(20), e(20)}, 1<<20, 64, 10<<20, 32, 16<<20); ok {
+		t.Error("two layers of 20 small packs were merged into a layer of 40")
+	}
+	if got, ok := PlanMerge([]Entry{e(16), e(16)}, 1<<20, 64, 10<<20, 32, 16<<20); !ok || got != (Plan{0, 2}) {
+		t.Errorf("two layers of 16 small packs: %+v, %v", got, ok)
+	}
+	wide := Entry{Key: "w", Objects: 100, Bytes: 12 << 20, NPacks: 16}
+	if _, ok := PlanMerge([]Entry{wide, wide}, 1<<20, 64, 1<<40, 32, 16<<20); ok {
+		t.Error("two layers of 16 packs of 768 KiB were merged into 24 MiB, more than the tail compaction takes")
+	}
+	big := Entry{Key: "b", Objects: 1000, Bytes: 100 << 20, NPacks: 40}
+	if _, ok := PlanMerge([]Entry{big, big}, 1<<20, 64, 1<<40, 32, 16<<20); !ok {
+		t.Error("layers of large packs were held back by the cap of small packs")
+	}
+	if _, ok := PlanCompact([]Entry{e(40)}, 10<<20, 1<<20, 64, 32, false); ok {
+		t.Error("a layer of 40 packs is a window over a cap of 32")
+	}
+	if got, ok := PlanCompact([]Entry{e(40)}, 10<<20, 1<<20, 64, 32, true); !ok || got != (Plan{0, 1}) {
+		t.Errorf("a lone layer above the cap with loneAboveCap: %+v, %v", got, ok)
+	}
+	got, ok := PlanCompact([]Entry{e(40), e(10), e(10)}, 10<<20, 1<<20, 64, 32, false)
+	if !ok || got != (Plan{1, 3}) {
+		t.Errorf("the packs after a layer over the cap: %+v, %v, want the two small layers", got, ok)
 	}
 }
 

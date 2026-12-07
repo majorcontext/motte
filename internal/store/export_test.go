@@ -115,3 +115,9 @@ func (s *Service) PutPackUnchecked(ctx context.Context, repo Repo, id string, id
 func SetTailLimits(s *Service, trigger, packs int) { s.tailMin, s.tailPacks = trigger, packs }
 
 func SetMaxTreeBytes(s *Service, n int64) { s.maxTreeBytes = n }
+func SmallPacks(s *Service, repo Repo) int {
+	n, _ := s.smallPacks(context.Background(), repo)
+	return n
+}
+
+func SetMergePacks(s *Service, n int) { s.mergePacks = n }

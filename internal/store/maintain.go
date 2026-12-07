@@ -291,7 +291,7 @@ func (s *Service) mergeOnce(ctx context.Context, repo Repo, maxObjects int, try 
 		if class == midx.ClassLarge {
 			compact = math.MaxInt64
 		}
-		return midx.PlanMerge(l, maxObjects, maxFanIn, compact)
+		return midx.PlanMerge(l, maxObjects, maxFanIn, compact, s.mergePacks, tailMaxBytes)
 	})
 	if !ok {
 		return false, nil
@@ -321,10 +321,10 @@ var errPackFormat = errors.New("store: no compaction for this kind of pack")
 // compactBounded compacts the newest window of layers whose packs hold at most maxBytes, and at most maxPacks packs when
 // that is not 0: it leaves a larger window to the maintenance pass. The output is a pack of the given format.
 func (s *Service) compactBounded(ctx context.Context, repo Repo, format packFormat, maxBytes int64, maxPacks int) (bool, error) {
-	return s.compactWithin(ctx, repo, format, maxBytes, MaxLayerObjects, defaultPackReads, maxPacks)
+	return s.compactWithin(ctx, repo, format, maxBytes, MaxLayerObjects, defaultPackReads, maxPacks, false)
 }
 
-func (s *Service) compactWithin(ctx context.Context, repo Repo, format packFormat, maxBytes int64, maxObjects, conc, maxPacks int) (bool, error) {
+func (s *Service) compactWithin(ctx context.Context, repo Repo, format packFormat, maxBytes int64, maxObjects, conc, maxPacks int, lone bool) (bool, error) {
 	if format != formatGit {
 		return false, errPackFormat
 	}
@@ -333,18 +333,13 @@ func (s *Service) compactWithin(ctx context.Context, repo Repo, format packForma
 		return false, err
 	}
 	run, ok := planByClass(m.Layers, compactClasses, func(_ string, l []midx.Entry) (midx.Plan, bool) {
-		return midx.PlanCompact(l, maxBytes, maxObjects, maxFanIn)
+		return midx.PlanCompact(l, maxBytes, maxObjects, maxFanIn, maxPacks, lone)
 	})
 	if !ok {
 		return false, nil
 	}
-	if packs := 0; maxPacks > 0 {
-		for _, e := range run {
-			packs += e.NPacks
-		}
-		if packs > maxPacks {
-			return false, nil
-		}
+	if lone && maxPacks > 0 && len(run) == 1 && run[0].NPacks > maxPacks {
+		s.extendStep(ctx, time.Duration(run[0].NPacks)*lonePackTime)
 	}
 	ctx, end := StartRootSpan(ctx, "vcs.maintain.compact", attribute.Int("layers", len(run)), attribute.String("class", run[0].Class))
 	var did opCount

@@ -326,3 +326,143 @@ func TestACompactionReadsItsPacksInParallelWithinItsConcurrencyBudget(t *testing
 		t.Fatalf("1 read at a time took %v and 4 took %v: reading the packs of a run one after the other is the cost", took[1], took[4])
 	}
 }
+
+func TestTheTailCompactionLeavesFewSmallPacksBecauseMergesNeverBuildALayerAboveItsCap(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	landChain(t, w, 100)
+	if before := store.SmallPacks(w.svc, repo); before < 100 {
+		t.Fatalf("%d small packs of 100 lands", before)
+	}
+	if !w.svc.CompactTailForTest(repo) {
+		t.Fatal("nothing was compacted")
+	}
+	if after := store.SmallPacks(w.svc, repo); after >= 16 {
+		t.Fatalf("%d small packs after one tail job: a layer of more than 32 packs blocks the packs that come after it", after)
+	}
+}
+
+func legacyLayers(t *testing.T) *world {
+	t.Helper()
+	w := newWorld(t)
+	store.SetMergePacks(w.svc, 0)
+	landChain(t, w, 70)
+	store.SetMergePacks(w.svc, 32)
+	return w
+}
+
+func TestAMaintenanceStepCompactsALayerThatAnOlderReleaseBuiltAboveItsPackBudgetAlone(t *testing.T) {
+	t.Parallel()
+	w := legacyLayers(t)
+	b := store.DefaultBudgets()
+	b.Compact.Packs = 16
+	if _, err := w.svc.MaintainWithin(t.Context(), repo, b); err != nil {
+		t.Fatal(err)
+	}
+	if left := store.SmallPacks(w.svc, repo); left >= 16 {
+		t.Fatalf("%d small packs left: a layer above the budget of 16 packs must be compacted alone", left)
+	}
+}
+
+type heldPacks struct {
+	bucket.Store
+	hold    chan struct{}
+	entered chan struct{}
+}
+
+func (g *heldPacks) Get(ctx context.Context, key string) ([]byte, error) {
+	if strings.HasSuffix(key, ".pack") {
+		select {
+		case g.entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-g.hold:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return g.Store.Get(ctx, key)
+}
+
+func TestTheStepOfALayerAboveItsPackBudgetGetsMoreTimeThanTheBudget(t *testing.T) {
+	t.Parallel()
+	w := legacyLayers(t)
+	w.svc.CompactTailForTest(repo)
+	gate := &heldPacks{Store: w.spy, hold: make(chan struct{}), entered: make(chan struct{}, 1)}
+	svc := newService(w, gate)
+	b := store.DefaultBudgets()
+	b.Compact.Packs, b.Compact.Time = 16, time.Second
+	trap := w.clock.Trap().AfterFunc()
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.MaintainWithin(t.Context(), repo, b)
+		done <- err
+	}()
+	call := trap.MustWait(t.Context())
+	call.MustRelease(t.Context())
+	trap.Close()
+	<-gate.entered
+	w.clock.Advance(2 * time.Second).MustWait(t.Context())
+	close(gate.hold)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if st := svc.MaintStats(); st.YieldTime != 0 || st.CompactRuns == 0 {
+		t.Fatalf("time yields %d and %d compactions: a layer above the pack budget must not be cut by a time budget of 1 s", st.YieldTime, st.CompactRuns)
+	}
+}
+
+type listGate struct {
+	bucket.Store
+	entered chan struct{}
+}
+
+func (g *listGate) List(ctx context.Context, prefix, after string, limit int) ([]string, error) {
+	select {
+	case g.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestAPruneThatIsCutCountsAsAYieldButDoesNotAskForAnotherPassAtOnce(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	landChain(t, w, 5)
+	gate := &listGate{Store: w.spy, entered: make(chan struct{}, 1)}
+	svc := newService(w, gate)
+	b := store.DefaultBudgets()
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	trap := w.clock.Trap().AfterFunc()
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		for {
+			call, err := trap.Wait(ctx)
+			if err != nil {
+				return
+			}
+			call.MustRelease(t.Context())
+		}
+	}()
+	done := make(chan store.Result, 1)
+	go func() {
+		res, err := svc.MaintainWithin(t.Context(), repo, b)
+		if err != nil {
+			t.Error(err)
+		}
+		done <- res
+	}()
+	<-gate.entered
+	stop()
+	<-released
+	trap.Close()
+	w.clock.Advance(b.Prune.Time).MustWait(t.Context())
+	res := <-done
+	if res.Yielded || svc.MaintStats().YieldPrune != 1 {
+		t.Fatalf("yielded %v and %d prune cuts, want the cut counted and no request for another pass", res.Yielded, svc.MaintStats().YieldPrune)
+	}
+}

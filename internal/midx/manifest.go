@@ -103,10 +103,23 @@ func plan(layers []Entry, size func(Entry) int64, limit int64, fanIn int, fits, 
 	return Plan{}, false
 }
 
+// SmallPackBytes is the average pack size under which the packs of a layer count as small, so the tail compaction takes
+// them and a merge counts them.
+const SmallPackBytes = 1 << 20
+
+// SmallRunTooBig reports whether packs, of bytes in all, are small packs, with an average under SmallPackBytes, that
+// more than maxPacks packs or more than maxBytes bytes make too many for one compaction run: a layer that holds them
+// could not be compacted by the tail compaction. A maxPacks of 0 turns the rule off.
+func SmallRunTooBig(packs int, bytes int64, maxPacks int, maxBytes int64) bool {
+	return maxPacks > 0 && bytes/int64(max(packs, 1)) < SmallPackBytes && (packs > maxPacks || bytes > maxBytes)
+}
+
 // PlanMerge picks the newest window of layers to merge into one layer file, by object count. The merged layer holds at
 // most maxObjects records and the window at most fanIn layers. A window whose packs hold more than compactBytes, with
 // an average pack under half of it, is not merged: a layer that big is never compacted, so its small packs would stay.
-func PlanMerge(layers []Entry, maxObjects, fanIn int, compactBytes int64) (Plan, bool) {
+// A window of small packs that SmallRunTooBig refuses is not merged either, because the tail compaction takes at most
+// that many packs and bytes, so a layer above it could not be compacted.
+func PlanMerge(layers []Entry, maxObjects, fanIn int, compactBytes int64, maxSmallPacks int, maxSmallBytes int64) (Plan, bool) {
 	fits := func(lo, hi int) bool {
 		var bytes int64
 		packs := 0
@@ -114,21 +127,34 @@ func PlanMerge(layers []Entry, maxObjects, fanIn int, compactBytes int64) (Plan,
 			bytes += e.Bytes
 			packs += e.NPacks
 		}
+		if SmallRunTooBig(packs, bytes, maxSmallPacks, maxSmallBytes) {
+			return false
+		}
 		return bytes <= compactBytes || bytes/int64(max(packs, 1)) >= compactBytes/2
 	}
 	return plan(layers, func(e Entry) int64 { return int64(e.Objects) }, int64(maxObjects), fanIn, fits, func(lo, hi int) bool { return hi-lo >= 2 })
 }
 
 // PlanCompact picks the newest window of layers whose packs to rewrite as one pack, by pack bytes. The new pack has at
-// most maxBytes and at most maxObjects objects, and the window holds at least two packs. A single layer that holds
-// several packs, which merges of the index alone made, is a window.
-func PlanCompact(layers []Entry, maxBytes int64, maxObjects, fanIn int) (Plan, bool) {
-	return plan(layers, func(e Entry) int64 { return e.Bytes }, maxBytes, fanIn, func(int, int) bool { return true }, func(lo, hi int) bool {
-		packs, objects := 0, 0
+// most maxBytes and at most maxObjects objects, and the window holds at least two packs and, when maxPacks is not 0, at
+// most maxPacks. A single layer that holds several packs, which merges of the index alone made, is a window. A window
+// that would pass maxPacks stops growing, and a single layer above it is no window unless loneAboveCap is true, so the
+// packs that come before it can still be compacted.
+func PlanCompact(layers []Entry, maxBytes int64, maxObjects, fanIn, maxPacks int, loneAboveCap bool) (Plan, bool) {
+	packsOf := func(lo, hi int) (n int) {
 		for _, e := range layers[lo:hi] {
-			packs += e.NPacks
+			n += e.NPacks
+		}
+		return n
+	}
+	fits := func(lo, hi int) bool { return maxPacks == 0 || packsOf(lo, hi) <= maxPacks }
+	worthPacks := func(lo, hi int) bool { return fits(lo, hi) || loneAboveCap && hi-lo == 1 }
+	return plan(layers, func(e Entry) int64 { return e.Bytes }, maxBytes, fanIn, fits, func(lo, hi int) bool {
+		objects := 0
+		for _, e := range layers[lo:hi] {
 			objects += e.Objects
 		}
-		return packs >= 2 && objects <= maxObjects
+		packs := packsOf(lo, hi)
+		return packs >= 2 && worthPacks(lo, hi) && objects <= maxObjects
 	})
 }

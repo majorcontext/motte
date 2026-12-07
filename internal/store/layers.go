@@ -527,7 +527,7 @@ func (s *Service) applyBatch(ctx context.Context, repo Repo, batch []*manifestRe
 		}
 	}
 	step := batch[0].step
-	if adds := groupOf(addsOf(batch)); len(adds) >= 2 {
+	if adds := groupOf(addsOf(batch), s.mergePacks); len(adds) >= 2 {
 		if e, err := s.combineAdds(ctx, repo, adds); err == nil {
 			combined = &e
 			var superseded []string
@@ -668,13 +668,15 @@ func (s *Service) addPack(ctx context.Context, repo Repo, pk midx.Pack, idx []by
 
 // groupOf returns the longest run of adds, from the oldest, that one layer may take: at most inlineMaxObjects records, as
 // a tail merge may make, and at most CompactMaxBytes of packs, so the layer keeps the byte guard of a merge, which
-// would otherwise leave small packs in a layer that no compaction takes. The other adds make their own layers.
-func groupOf(adds []*manifestReq) []*manifestReq {
-	objects, bytes := 0, int64(0)
+// would otherwise leave small packs in a layer that no compaction takes, and at most the small packs that the tail
+// compaction takes. The other adds make their own layers.
+func groupOf(adds []*manifestReq, maxSmallPacks int) []*manifestReq {
+	objects, packs, bytes := 0, 0, int64(0)
 	for i, r := range adds {
 		objects += r.add.entry.Objects
+		packs += max(r.add.entry.NPacks, 1)
 		bytes += r.add.entry.Bytes
-		if objects > inlineMaxObjects || bytes > CompactMaxBytes {
+		if objects > inlineMaxObjects || bytes > CompactMaxBytes || midx.SmallRunTooBig(packs, bytes, maxSmallPacks, tailMaxBytes) {
 			return adds[:i]
 		}
 	}
