@@ -15,6 +15,7 @@ import (
 	"github.com/majorcontext/motte/internal/meta/postgres"
 	"github.com/majorcontext/motte/internal/server"
 	mstore "github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/internal/workers"
 	"github.com/majorcontext/motte/meta"
 	"github.com/majorcontext/motte/meta/sqlite"
 )
@@ -127,11 +128,14 @@ func runServe(ctx context.Context, args []string) error {
 	scopes := []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWrite, grant.ScopeImport, grant.ScopeOperator, grant.ScopeMerge}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	srv := server.New(server.Config{Meta: ms, Bucket: store, Verifier: grant.NewVerifier(grant.Key{Kid: *kid, Public: pub, Scopes: scopes}), Logger: log, Warm: true, RangeCacheBytes: mstore.DefaultRangeCacheBytes})
-	go func() { _ = srv.Run(ctx) }()
-	go srv.Warm(ctx)
-	if *compaction {
-		go srv.Compact(ctx)
+	group := workers.New(ctx)
+	if err := srv.Start(group, *compaction); err != nil {
+		return err
 	}
+	defer func() {
+		_ = group.Drain(context.WithoutCancel(ctx))
+		srv.Close()
+	}()
 	hs := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

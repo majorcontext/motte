@@ -17,6 +17,7 @@ import (
 	"github.com/majorcontext/motte/grant"
 	"github.com/majorcontext/motte/identity/oidc"
 	"github.com/majorcontext/motte/internal/server"
+	"github.com/majorcontext/motte/internal/workers"
 )
 
 func main() {
@@ -51,10 +52,6 @@ func run(log *slog.Logger) error {
 	for _, w := range cfg.warnings {
 		log.Warn(w)
 	}
-	if cfg.pprof != "" {
-		go servePprof(log, cfg.pprof)
-	}
-
 	db, closeMeta, err := openMeta(ctx, cfg)
 	if err != nil {
 		return err
@@ -73,6 +70,13 @@ func run(log *slog.Logger) error {
 	}
 	srv := server.New(scfg)
 	defer srv.Close()
+	group := workers.New(context.WithoutCancel(ctx))
+	defer drain(group, log)
+	if cfg.pprof != "" {
+		if err := group.Go("pprof", func(ctx context.Context) { servePprof(ctx, log, cfg.pprof) }); err != nil {
+			return err
+		}
+	}
 	if cfg.otlp {
 		shutdown, err := startMetrics(ctx, srv.Registry())
 		if err != nil {
@@ -80,14 +84,8 @@ func run(log *slog.Logger) error {
 		}
 		defer shutdown()
 	}
-	workCtx, stopWork := context.WithCancel(ctx)
-	workers := make(chan struct{})
-	go func() { _ = srv.Run(workCtx); close(workers) }()
-	defer func() { stopWork(); <-workers }()
-	go srv.Warm(workCtx)
-	go srv.Sweep(workCtx)
-	if cfg.compaction {
-		go srv.Compact(workCtx)
+	if err := srv.Start(group, cfg.compaction); err != nil {
+		return err
 	}
 	hs := &http.Server{Addr: cfg.listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)
@@ -107,9 +105,20 @@ func run(log *slog.Logger) error {
 	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	if err := hs.Shutdown(shutdown); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		_ = hs.Close()
 		return err
 	}
 	return nil
+}
+
+const drainTimeout = 30 * time.Second
+
+func drain(g *workers.Group, log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancel()
+	if err := g.Drain(ctx); err != nil {
+		log.Error("background workers did not stop", "error", err)
+	}
 }
 
 func rangeCacheBytes(mib int) int64 { return int64(mib) << 20 }

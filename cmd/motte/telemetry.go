@@ -71,7 +71,7 @@ func flush(shutdown func(context.Context) error) {
 
 // servePprof serves the profiles on addr, a listener of its own: the public handler never carries them.
 // It also turns on the mutex and block profiles.
-func servePprof(log *slog.Logger, addr string) {
+func servePprof(ctx context.Context, log *slog.Logger, addr string) {
 	runtime.SetMutexProfileFraction(100)
 	runtime.SetBlockProfileRate(1000000)
 	mux := http.NewServeMux()
@@ -82,7 +82,15 @@ func servePprof(log *slog.Logger, addr string) {
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	log.Info("motte profiles listening", "addr", addr)
 	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Error("profile listener stopped", "error", err)
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	select {
+	case err := <-errc:
+		if err != http.ErrServerClosed {
+			log.Error("profile listener stopped", "error", err)
+		}
+	case <-ctx.Done():
+		_ = srv.Close()
+		<-errc
 	}
 }
