@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -44,14 +45,16 @@ func pool(t testing.TB, dsn string, required bool) *pgxpool.Pool {
 	}
 	testcount.Add(t, testcount.Schemas)
 	ctx := context.Background()
+	if disposable {
+		if admin := sharedAdmin(ctx, dsn); admin != nil {
+			if p := copyOfTemplate(ctx, t, admin, dsn); p != nil {
+				return p
+			}
+		}
+	}
 	admin, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if disposable {
-		if p := copyOfTemplate(ctx, t, admin, dsn); p != nil {
-			return p
-		}
 	}
 	return privateSchema(ctx, t, admin, dsn)
 }
@@ -141,10 +144,33 @@ func copyOfTemplate(ctx context.Context, t testing.TB, admin *pgxpool.Pool, dsn 
 	if err != nil {
 		t.Fatal(err)
 	}
+	n := created.Add(1)
 	t.Cleanup(func() {
 		p.Close()
-		_, _ = admin.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
-		admin.Close()
+		if n > keepDatabases {
+			_, _ = admin.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
+		}
 	})
 	return p
+}
+
+var (
+	admins  sync.Map
+	created atomic.Int64
+)
+
+// keepDatabases is how many databases of one process stay until the cluster ends. A drop is a checkpoint, and a database
+// is 8.5 MB, so the first databases stay and later ones go.
+const keepDatabases = 64
+
+func sharedAdmin(ctx context.Context, dsn string) *pgxpool.Pool {
+	once, _ := admins.LoadOrStore(dsn, sync.OnceValue(func() *pgxpool.Pool {
+		p, err := pgxpool.New(ctx, dsn)
+		if err != nil {
+			return nil
+		}
+		testcount.AtExit(p.Close)
+		return p
+	}))
+	return once.(func() *pgxpool.Pool)()
 }
