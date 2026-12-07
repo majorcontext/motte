@@ -13,6 +13,8 @@ import (
 	"testing/fstest"
 	"testing/synctest"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/vfs/store"
 )
@@ -179,24 +181,40 @@ func TestAFailedPutNeverLeavesATreeThatNamesAMissingObject(t *testing.T) {
 	t.Parallel()
 	fsys := tree()
 	fsys["node_modules/big"] = &fstest.MapFile{Data: bytes.Repeat([]byte("l"), gitpack.MaxObjectBytes+1)}
-	for failAt := 1; ; failAt++ {
+	pack := func(failAt int) (*memStore, error) {
 		m := newStore()
 		m.failAt = failAt
 		o := opts()
 		o.Workers, o.BatchObjects = 1, 2
 		_, err := Pack(t.Context(), fsys, m, o)
-		if n := m.danglingTrees(); n != 0 {
-			t.Fatalf("failure at put %d left %d dangling tree entries", failAt, n)
-		}
-		if err == nil {
-			if failAt < 5 {
-				t.Fatalf("only %d puts: the batches and the large blob were not all failed in turn", failAt-1)
+		return m, err
+	}
+	whole, err := pack(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := whole.danglingTrees(); n != 0 {
+		t.Fatalf("a whole pack left %d dangling tree entries", n)
+	}
+	puts := whole.puts
+	if puts < 4 {
+		t.Fatalf("only %d puts: the batches and the large blob were not all failed in turn", puts)
+	}
+	var g errgroup.Group
+	for failAt := 1; failAt <= puts; failAt++ {
+		g.Go(func() error {
+			m, err := pack(failAt)
+			if n := m.danglingTrees(); n != 0 {
+				return fmt.Errorf("failure at put %d left %d dangling tree entries", failAt, n)
 			}
-			return
-		}
-		if !errors.Is(err, errBoom) {
-			t.Fatal(err)
-		}
+			if !errors.Is(err, errBoom) {
+				return fmt.Errorf("failure at put %d: %v", failAt, err)
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		t.Fatal(err)
 	}
 }
 
