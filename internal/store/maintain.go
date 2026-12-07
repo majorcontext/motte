@@ -327,15 +327,40 @@ func (s *Service) mergeOnce(ctx context.Context, repo Repo, maxObjects int, try 
 }
 
 func (s *Service) compactOnce(ctx context.Context, repo Repo) (bool, error) {
+	return s.compactBounded(ctx, repo, formatGit, CompactMaxBytes, 0)
+}
+
+// packFormat is the kind of pack that a compaction writes. Git packs, with their index and commit graph, are the only
+// kind so far; another kind is a case of compactBounded.
+type packFormat string
+
+const formatGit packFormat = "git"
+
+var errPackFormat = errors.New("store: no compaction for this kind of pack")
+
+// compactBounded compacts the newest window of layers whose packs hold at most maxBytes, and at most maxPacks packs when
+// that is not 0: it leaves a larger window to the maintenance pass. The output is a pack of the given format.
+func (s *Service) compactBounded(ctx context.Context, repo Repo, format packFormat, maxBytes int64, maxPacks int) (bool, error) {
+	if format != formatGit {
+		return false, errPackFormat
+	}
 	m, _, err := s.loadManifest(ctx, repo)
 	if err != nil {
 		return false, err
 	}
 	run, ok := planByClass(m.Layers, compactClasses, func(_ string, l []midx.Entry) (midx.Plan, bool) {
-		return midx.PlanCompact(l, CompactMaxBytes, MaxLayerObjects, maxFanIn)
+		return midx.PlanCompact(l, maxBytes, MaxLayerObjects, maxFanIn)
 	})
 	if !ok {
 		return false, nil
+	}
+	if packs := 0; maxPacks > 0 {
+		for _, e := range run {
+			packs += e.NPacks
+		}
+		if packs > maxPacks {
+			return false, nil
+		}
 	}
 	ctx, end := StartRootSpan(ctx, "vcs.maintain.compact", attribute.Int("layers", len(run)), attribute.String("class", run[0].Class))
 	var did opCount

@@ -86,3 +86,8 @@ func DeriveForTest(s *Service, repo Repo, commit gitpack.SHA, ensure func(int64)
 	}
 	return s.deriveTreeIndex(context.Background(), repo, info, ensure)
 }
+
+// CompactTailForTest runs the compaction of the small packs and reports whether it compacted.
+func (s *Service) CompactTailForTest(repo Repo) bool {
+	return s.compactTail(context.Background(), repo)
+}

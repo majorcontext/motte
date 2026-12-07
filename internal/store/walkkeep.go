@@ -89,6 +89,7 @@ func (s *Service) precomputeWalks() {
 		s.preMu.Unlock()
 		s.precomputeWalk(job)
 		s.precomputeTree(job)
+		s.compactTailFor(job)
 		s.preMu.Lock()
 		delete(s.preBusy, key)
 		s.preMu.Unlock()
@@ -229,4 +230,10 @@ var kindHeader = map[string]struct {
 }{
 	"walks": {walkHeader, func(b []byte) (time.Time, bool) { at, _, ok := walkHead(b); return at, ok }},
 	"trees": {treeindex.HeaderLen, treeHead},
+}
+
+func (s *Service) compactTailFor(job walkJob) {
+	ctx, cancel := context.WithTimeout(s.preCtx, walkPrecomputeFor)
+	defer cancel()
+	s.compactTail(ctx, job.repo)
 }
