@@ -95,7 +95,7 @@ type config struct {
 //	MOTTE_TLS_CERT      optional; PEM certificate chain; serves TLS with MOTTE_TLS_KEY
 //	MOTTE_TLS_KEY       optional; PEM private key
 //	MOTTE_EVENT_RETENTION  how long a ref event is kept, a Go duration, default 336h
-//	MOTTE_MAINTENANCE      pause (default) or on; on runs pack compaction, layer merges and file deletion on this replica
+//	MOTTE_MAINTENANCE      on (default) or pause; on runs pack compaction, layer merges and file deletion on this replica
 //	MOTTE_COMPACTION       deprecated: true is on and false is pause
 //	MOTTE_COMPACTION_INTERVAL  wait between maintenance passes, a Go duration, default 30s
 //	MOTTE_COMPACTION_GRACE     how long a retired file stays before deletion, a Go duration, default 1h
@@ -256,10 +256,11 @@ var removedVariables = []struct{ name, use string }{
 const compactionRemovedIn = "0.53"
 
 func loadMaintenance(getenv func(string) string, c *config) error {
+	c.maintenance = true
 	switch getenv("MOTTE_MAINTENANCE") {
-	case "", "pause":
-	case "on":
-		c.maintenance = true
+	case "", "on":
+	case "pause":
+		c.maintenance = false
 	default:
 		return errors.New("MOTTE_MAINTENANCE must be on or pause")
 	}

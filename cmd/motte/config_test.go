@@ -153,7 +153,7 @@ func TestMaintenanceVariablesAndTheDeprecatedCompactionName(t *testing.T) {
 		on       bool
 		warnings int
 	}{
-		"paused by default":          {map[string]string{}, true, false, 0},
+		"on by default":              {map[string]string{}, true, true, 0},
 		"on":                         {map[string]string{"MOTTE_MAINTENANCE": "on"}, true, true, 0},
 		"pause":                      {map[string]string{"MOTTE_MAINTENANCE": "pause"}, true, false, 0},
 		"unknown word":               {map[string]string{"MOTTE_MAINTENANCE": "true"}, false, false, 0},
@@ -161,9 +161,9 @@ func TestMaintenanceVariablesAndTheDeprecatedCompactionName(t *testing.T) {
 		"old false":                  {map[string]string{"MOTTE_COMPACTION": "false"}, true, false, 1},
 		"old bad":                    {map[string]string{"MOTTE_COMPACTION": "yes"}, false, false, 0},
 		"new name wins over the old": {map[string]string{"MOTTE_MAINTENANCE": "pause", "MOTTE_COMPACTION": "true"}, true, false, 1},
-		"workers":                    {map[string]string{"MOTTE_MAINTENANCE_WORKERS": "4"}, true, false, 0},
+		"workers":                    {map[string]string{"MOTTE_MAINTENANCE_WORKERS": "4"}, true, true, 0},
 		"workers zero":               {map[string]string{"MOTTE_MAINTENANCE_WORKERS": "0"}, false, false, 0},
-		"step":                       {map[string]string{"MOTTE_MAINTENANCE_STEP": "3s"}, true, false, 0},
+		"step":                       {map[string]string{"MOTTE_MAINTENANCE_STEP": "3s"}, true, true, 0},
 		"step not a duration":        {map[string]string{"MOTTE_MAINTENANCE_STEP": "3"}, false, false, 0},
 	} {
 		env := map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_TRUSTED_KEYS": keys}
