@@ -99,13 +99,15 @@ func takeoverRun(t *testing.T, lease, poll time.Duration, phase time.Duration) t
 	a := newReplica("a", hook, replicaMeta{Store: db, owner: "a", dead: &dead})
 	b := newReplica("b", plain, replicaMeta{Store: db, owner: "b", dead: new(atomic.Bool), tookOver: &tookOver, crashed: &crashed, took: tookCh})
 	var wg sync.WaitGroup
-	stop := func() {}
-	for _, s := range []*server.Server{a, b} {
-		run, cancel := context.WithCancel(ctx)
-		wg.Go(func() { _ = s.Run(run) })
-		prev := stop
-		stop = func() { prev(); cancel() }
-	}
+	run, stop := context.WithCancel(ctx)
+	wg.Go(func() { _ = a.Run(run) })
+	wg.Go(func() {
+		select {
+		case <-crashedCh:
+			_ = b.Run(run)
+		case <-run.Done():
+		}
+	})
 	defer func() {
 		stop()
 		wg.Wait()
@@ -152,11 +154,12 @@ func takeoverRun(t *testing.T, lease, poll time.Duration, phase time.Duration) t
 	ca := via(a.Handler())
 	wg.Go(func() { _, _ = ca.Land(ctx, repoText, api.LandRequest{Ref: "main", Base: rootC, Head: c2}) })
 	giveUp := time.After(4 * lease) //lint:allow wallclock runs only inside synctest.Test
-	for _, ch := range []chan struct{}{crashedCh, tookCh} {
+	for i, ch := range []chan struct{}{crashedCh, tookCh} {
 		select {
 		case <-ch:
 		case <-giveUp:
-			t.Fatalf("no takeover within %v of the start", 4*lease)
+			pend, _ := db.LandPending(ctx)
+			t.Fatalf("no takeover within %v of the start: waiting for step %d, crashed=%v, pending=%v", 4*lease, i, crashed.Load() != nil, pend)
 		}
 	}
 	t0, t1 := *crashed.Load(), *tookOver.Load()
