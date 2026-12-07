@@ -121,7 +121,7 @@ func (s *Service) reportDue(repo Repo, count int, more bool, oldest time.Duratio
 	}
 	s.stats.mu.Unlock()
 	if first {
-		s.logger.Info("retired files are past the grace and this pass deletes them", "repo", repo.String(), "files", count, "at_least", more, "oldest_age", oldest.Round(time.Second).String(), "grace", s.grace.String())
+		s.logger.Info("deleted retired files that were past the grace", "repo", repo.String(), "files", count, "more_due", more, "oldest_age", oldest.Round(time.Second).String(), "grace", s.grace.String())
 	}
 }
 

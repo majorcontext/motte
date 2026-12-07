@@ -11,6 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/coder/quartz"
+
 	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/meta"
@@ -173,10 +175,10 @@ func TestAStepThatPassesItsTimeBudgetYieldsWithoutFailureAndTheNextRunIsSmaller(
 func TestAShrunkBudgetHalvesBytesAndObjectsAndKeepsAFloor(t *testing.T) {
 	t.Parallel()
 	b := store.Budget{Time: time.Second, Bytes: 64 << 20, Objects: 1 << 20, Files: 100}
-	if got := store.ShrinkBudget(b, 2); got.Bytes != 16<<20 || got.Objects != 1<<18 || got.Time != time.Second || got.Files != 100 {
+	if got := store.ShrinkBudget(b, 2); got.Bytes != 16<<20 || got.Objects != 1<<18 || got.Time != time.Second || got.Files != 25 {
 		t.Fatalf("level 2: %+v", got)
 	}
-	if got := store.ShrinkBudget(b, 30); got.Bytes < 1<<20 || got.Objects < 1<<14 {
+	if got := store.ShrinkBudget(b, 30); got.Bytes < 1<<20 || got.Objects < 1<<14 || got.Files != 1 {
 		t.Fatalf("level 30 went under the floor: %+v", got)
 	}
 }
@@ -282,7 +284,7 @@ func TestAWriteThatFailsAfterTheCutIsAFailureAndDoesNotShrinkTheNextStep(t *test
 func TestAStepAtItsFloorWaitsForTheBackoffInsteadOfTimingOutOnEveryPass(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	for range 6 {
+	for range 8 {
 		store.ShrinkCut(w.svc, repo)
 	}
 	if !store.ShrinkHeld(w.svc, repo) {
@@ -540,7 +542,7 @@ func (r *recordedLogs) files() (out []int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, rec := range r.logs {
-		if rec.Message != "retired files are past the grace and this pass deletes them" {
+		if rec.Message != "deleted retired files that were past the grace" {
 			continue
 		}
 		rec.Attrs(func(a slog.Attr) bool {
@@ -617,5 +619,123 @@ func TestAFailedReadOfTheDueFilesKeepsTheLastReportOfTheOldestFile(t *testing.T)
 	_, _ = svc.MaintainWithin(t.Context(), repo, b)
 	if got := svc.MaintStats().OldestDue; got < grace {
 		t.Fatalf("oldest due age %v after a failed read, want the last known age of at least the grace", got)
+	}
+}
+
+type slowVersions struct {
+	bucket.Store
+	clock quartz.Clock
+	wait  time.Duration
+}
+
+func (b slowVersions) Version(ctx context.Context, key string) (string, error) {
+	t := b.clock.NewTimer(b.wait)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	return b.Store.Version(ctx, key)
+}
+
+func TestCollectionOnABucketWhereTwoVersionReadsPassTheBudgetStillDeletesFilesOneByOne(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	retireManyFiles(t, w)
+	svc := newService(w, slowVersions{Store: w.spy, clock: w.clock, wait: 2600 * time.Millisecond})
+	trap := w.clock.Trap().NewTimer()
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	driven := make(chan struct{})
+	go func() {
+		defer close(driven)
+		for {
+			call, err := trap.Wait(ctx)
+			if err != nil {
+				return
+			}
+			call.MustRelease(t.Context())
+			w.clock.AdvanceNext()
+		}
+	}()
+	for pass := range 16 {
+		b := store.DefaultBudgets()
+		b.Collect.Files = 128
+		if _, err := svc.MaintainWithin(t.Context(), repo, b); err != nil {
+			t.Fatal(err)
+		}
+		if svc.MaintStats().Deleted > 0 {
+			stop()
+			<-driven
+			trap.Close()
+			return
+		}
+		_ = pass
+	}
+	stop()
+	<-driven
+	trap.Close()
+	t.Fatal("no file was deleted in 16 passes: with 2.6 s for a version read only a slice of one file ends inside the budget of 5 s, and the retries did not shrink the slice that far")
+}
+
+type failingDelete struct {
+	bucket.Store
+	fail atomic.Bool
+}
+
+func (b *failingDelete) Delete(ctx context.Context, key, version string) error {
+	if b.fail.Load() {
+		return errors.New("bucket down")
+	}
+	return b.Store.Delete(ctx, key, version)
+}
+
+func TestTheReportOfDeletedFilesWaitsForARealDeletionAfterASliceThatFailed(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	retireManyFiles(t, w)
+	logs := &recordedLogs{}
+	gate := &failingDelete{Store: w.spy}
+	gate.fail.Store(true)
+	svc := store.New(gate, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithLogger(slog.New(logs)))
+	if _, err := svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err == nil {
+		t.Fatal("a failed delete was not reported")
+	}
+	if got := logs.files(); len(got) != 0 {
+		t.Fatalf("reported %v deleted files after a slice that deleted nothing", got)
+	}
+	gate.fail.Store(false)
+	w.clock.Advance(11 * time.Minute)
+	if _, err := svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err != nil {
+		t.Fatal(err)
+	}
+	if got := logs.files(); len(got) == 0 || got[0] == 0 {
+		t.Fatalf("reports %v, want a report with the files that were deleted", got)
+	}
+}
+
+func TestTheReportOfDeletedFilesIgnoresFilesThatWereAlreadyGone(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	retireManyFiles(t, w)
+	now := w.clock.Now()
+	due, err := w.meta.RetiredFiles(t.Context(), repo.String(), now.Add(-grace), now.Add(time.Hour), 4096)
+	if err != nil || len(due) == 0 {
+		t.Fatalf("%d due files, error %v", len(due), err)
+	}
+	prefix := "repos/native/" + b64("repo_x") + "/"
+	for _, r := range due {
+		if v, err := w.mem.Version(t.Context(), prefix+r.Key); err == nil {
+			_ = w.mem.Delete(t.Context(), prefix+r.Key, v)
+		}
+	}
+	logs := &recordedLogs{}
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithLogger(slog.New(logs)))
+	if _, err := svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err != nil {
+		t.Fatal(err)
+	}
+	if got := logs.files(); len(got) != 0 {
+		t.Fatalf("reported %v deleted files for files that were gone already", got)
 	}
 }

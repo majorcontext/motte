@@ -34,7 +34,7 @@ type Result struct {
 const (
 	shrinkFloorBytes    = 1 << 20
 	shrinkFloorObjects  = 1 << 14
-	maxShrink           = 6
+	maxShrink           = 7
 	mergeStepObjects    = 1 << 21
 	collectSliceFiles   = 128
 	defaultPackReads    = 4
@@ -85,11 +85,15 @@ func shrinkBudget(b Budget, level int) Budget {
 	if b.Objects > 0 {
 		b.Objects = max(b.Objects>>level, min(b.Objects, shrinkFloorObjects))
 	}
+	if b.Files > 0 {
+		b.Files = max(b.Files>>level, 1)
+	}
 	return b
 }
 
 type shrinkState struct {
 	level, cuts int
+	floorCut    bool
 	retryAt     time.Time
 }
 
@@ -124,6 +128,9 @@ func (s *Service) updateShrink(repo Repo, step string, f func(*shrinkState)) {
 func (s *Service) shrinkCut(repo Repo, step string) {
 	now := s.clk.Now()
 	s.updateShrink(repo, step, func(st *shrinkState) {
+		if st.level >= maxShrink {
+			st.floorCut = true
+		}
 		st.level = min(st.level+1, maxShrink)
 		st.cuts = min(st.cuts+1, 8)
 		st.retryAt = now.Add(min(retryBase<<(st.cuts-1), retryMax))
@@ -131,7 +138,13 @@ func (s *Service) shrinkCut(repo Repo, step string) {
 }
 
 func (s *Service) shrinkDone(repo Repo, step string) {
-	s.updateShrink(repo, step, func(st *shrinkState) { *st = shrinkState{} })
+	s.updateShrink(repo, step, func(st *shrinkState) {
+		if st.level--; st.level <= 0 {
+			*st = shrinkState{}
+			return
+		}
+		st.floorCut = false
+	})
 }
 
 func (s *Service) shrinkIdle(repo Repo, step string) (blocked bool) {
@@ -143,6 +156,7 @@ func (s *Service) shrinkIdle(repo Repo, step string) (blocked bool) {
 		blocked = true
 		if !now.Before(st.retryAt) {
 			st.level--
+			st.floorCut = false
 			st.retryAt = now.Add(min(retryBase<<(st.cuts-1), retryMax))
 		}
 	})
@@ -154,7 +168,7 @@ func (s *Service) shrinkHeld(repo Repo, step string) bool {
 	s.stats.mu.Lock()
 	defer s.stats.mu.Unlock()
 	st := s.sched.shrink[shrinkKey(repo, step)]
-	return st.level >= maxShrink && now.Before(st.retryAt)
+	return st.floorCut && now.Before(st.retryAt)
 }
 
 func (s *Service) forgetShrink(repo Repo) {

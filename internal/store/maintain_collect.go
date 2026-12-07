@@ -34,13 +34,17 @@ func (s *Service) collectSlice(ctx context.Context, repo Repo, files int) (n int
 		s.refreshDue(ctx, repo, now, cut)
 		return 0, false, nil
 	}
-	s.seeDue(repo, now.Sub(retired[0].At))
-	s.reportDue(repo, len(retired), len(retired) >= files, now.Sub(retired[0].At))
+	oldest := now.Sub(retired[0].At)
+	s.seeDue(repo, oldest)
 	due := make([]string, len(retired))
 	for i, r := range retired {
 		due[i] = r.Key
 	}
-	if err := s.collectDue(ctx, repo, prefix, due, now, cut); err != nil {
+	deleted, err := s.collectDue(ctx, repo, prefix, due, now, cut)
+	if deleted > 0 {
+		s.reportDue(repo, deleted, len(due) >= files, oldest)
+	}
+	if err != nil {
 		return len(due), false, err
 	}
 	s.refreshDue(ctx, repo, now, cut)
@@ -63,7 +67,7 @@ func (s *Service) refreshDue(ctx context.Context, repo Repo, now, cut time.Time)
 const collectBatch = 4096
 
 // collectDue deletes the files of due, which are retired and past the grace, by the rule of collect.
-func (s *Service) collectDue(ctx context.Context, repo Repo, prefix string, due []string, now, cut time.Time) (err error) {
+func (s *Service) collectDue(ctx context.Context, repo Repo, prefix string, due []string, now, cut time.Time) (deleted int, err error) {
 	versions := make(map[string]string, len(due))
 	for _, key := range due {
 		v, err := s.st.Version(ctx, prefix+"/"+key)
@@ -71,27 +75,26 @@ func (s *Service) collectDue(ctx context.Context, repo Repo, prefix string, due 
 			continue
 		}
 		if err != nil {
-			return err
+			return 0, err
 		}
 		versions[key] = v
 	}
 	taken, err := s.index.BeginDelete(ctx, repo.String(), due, now, now.Add(-deleteLease), cut)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if len(taken) == 0 {
-		return nil
+		return 0, nil
 	}
 	ctx, end := StartRootSpan(ctx, "vcs.maintain.collect", attribute.Int("files", len(taken)))
-	var deleted int64
-	defer func() { end(err, attribute.Int64("deleted", deleted)) }()
+	defer func() { end(err, attribute.Int64("deleted", int64(deleted))) }()
 	m, _, err := s.loadManifest(ctx, repo)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	held, err := s.heldPacks(ctx, prefix, m.Layers)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	keys := map[string]bool{}
 	for _, p := range held {
@@ -117,15 +120,15 @@ func (s *Service) collectDue(ctx context.Context, repo Repo, prefix string, due 
 			if err := s.st.Delete(ctx, prefix+"/"+key, v); errors.Is(err, bucket.ErrChanged) {
 				continue
 			} else if err != nil {
-				return err
+				return deleted, err
 			}
+			deleted++
 		}
 		done = append(done, key)
 		if isPack {
 			s.rcache.dropPack(prefix + "/" + key)
 		}
 		s.stats.deleted.Add(1)
-		deleted++
 	}
-	return s.index.ForgetRetired(ctx, repo.String(), done)
+	return deleted, s.index.ForgetRetired(ctx, repo.String(), done)
 }
