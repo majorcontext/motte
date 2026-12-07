@@ -210,12 +210,13 @@ func (s *HTTPStore) TreeBulk(ctx context.Context, sha gitpack.SHA, maxEntries in
 
 // TreeIndex reads the index of the tree as one object and checks it against the tree: every tree id in it must be
 // the hash of its entries, and the root the one that is asked for. Any failure leaves the caller to read the trees in
-// bulk.
-func (s *HTTPStore) TreeIndex(ctx context.Context, root gitpack.SHA) ([]*Tree, error) {
+// bulk. An index with more than maxEntries entries is refused for that reason too.
+func (s *HTTPStore) TreeIndex(ctx context.Context, root gitpack.SHA, maxEntries int) ([]*Tree, error) {
 	ctx, cl := s.begin(ctx, "vcs.client.tree_index", "/v1/vcs/tree-index/{sha}")
 	b, err := s.c().TreeIndex(ctx, root.String(), treeindex.MaxObject)
 	cl.in.Add(int64(len(b)))
 	var out []*Tree
+	entries := 0
 	if err == nil {
 		var ix *treeindex.Index
 		if ix, err = treeindex.Open(b); err == nil {
@@ -226,20 +227,38 @@ func (s *HTTPStore) TreeIndex(ctx context.Context, root gitpack.SHA) ([]*Tree, e
 					for i, e := range t.Entries {
 						es[i] = Entry{Name: e.Name, Mode: e.Mode, SHA: e.ID, Size: e.Size}
 					}
+					entries += len(es)
 					out = append(out, NewTree(t.ID, es))
+				}
+				if entries > maxEntries {
+					out, err = nil, treeindex.ErrTooBig
 				}
 			}
 		}
 	}
-	entries := 0
-	for _, t := range out {
-		entries += len(t.Entries)
+	cl.span.SetAttributes(attribute.Int("trees", len(out)), attribute.String("outcome", indexOutcome(err)), attribute.Int("bytes", len(b)), attribute.Int("entries", entries), attribute.Float64("duration_ms", float64(time.Since(cl.started))/1e6))
+	if err != nil {
+		cl.span.AddEvent("exception", trace.WithAttributes(attribute.String("exception.type", fmt.Sprintf("%T", err))))
 	}
-	cl.span.SetAttributes(attribute.Int("trees", len(out)))
 	if err = cl.end(ctx, entries, err); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+func indexOutcome(err error) string {
+	var ce *client.Error
+	switch {
+	case err == nil:
+		return "index"
+	case errors.Is(err, treeindex.ErrTooBig), errors.Is(err, client.ErrObjectTooLarge):
+		return "fallback_too_big"
+	case errors.Is(err, treeindex.ErrCorrupt), errors.Is(err, treeindex.ErrVersion):
+		return "fallback_invalid"
+	case errors.As(err, &ce) && (ce.Status == http.StatusNotFound || ce.Status == http.StatusMethodNotAllowed):
+		return "fallback_absent"
+	}
+	return "fallback_error"
 }
 
 func decodeTree(vt api.Tree) (*Tree, error) {

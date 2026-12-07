@@ -207,7 +207,7 @@ type indexStore struct {
 	indexed int
 }
 
-func (s *indexStore) TreeIndex(ctx context.Context, root gitpack.SHA) ([]*store.Tree, error) {
+func (s *indexStore) TreeIndex(ctx context.Context, root gitpack.SHA, _ int) ([]*store.Tree, error) {
 	s.indexed++
 	if s.err != nil {
 		return nil, s.err

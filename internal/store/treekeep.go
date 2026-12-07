@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/treeindex"
 )
@@ -77,7 +79,10 @@ func (s *Service) ownReservation() (ensure func(int64) error, release func()) {
 // object. A tree that the repository lacks, one with more than treeindex.MaxEntries entries or MaxTreeBytes of tree
 // objects, and a failed check of the index it builds answer ErrNotFound: the caller reads the trees in bulk. ensure
 // raises the reservation of the request to at least the bytes that it is given.
-func (s *Service) TreeIndex(ctx context.Context, repo Repo, tree gitpack.SHA, ensure func(int64) error) ([]byte, error) {
+func (s *Service) TreeIndex(ctx context.Context, repo Repo, tree gitpack.SHA, ensure func(int64) error) (out []byte, err error) {
+	ctx, end := StartSpan(ctx, "vcs.tree_index")
+	source := "kept"
+	defer func() { end(err, attribute.String("source", source), attribute.Int("bytes", len(out))) }()
 	key, err := treeKey(repo, tree)
 	if err != nil {
 		return nil, err
@@ -85,7 +90,8 @@ func (s *Service) TreeIndex(ctx context.Context, repo Repo, tree gitpack.SHA, en
 	if b, err := s.readTreeIndex(ctx, key, tree, ensure); err != nil || b != nil {
 		return b, err
 	}
-	built, err, _ := s.treeBuilds.Do(key, func() (any, error) {
+	source = "built_on_request"
+	built, err, shared := s.treeBuilds.Do(key, func() (any, error) {
 		if err := s.treeBuild.Acquire(ctx, 1); err != nil {
 			return nil, err
 		}
@@ -94,6 +100,9 @@ func (s *Service) TreeIndex(ctx context.Context, repo Repo, tree gitpack.SHA, en
 		defer release()
 		return s.buildTreeIndex(ctx, repo, tree, own)
 	})
+	if shared {
+		source = "coalesced"
+	}
 	if err != nil {
 		return nil, err
 	}

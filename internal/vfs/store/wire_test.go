@@ -61,7 +61,7 @@ func TestHTTPStoreSpeaksTheStoreWire(t *testing.T) {
 	if err != nil || len(trees) != 1 || len(trees[0].Entries) != 1 || trees[0].Entries[0].Name != "a.txt" || trees[0].Entries[0].SHA != blobSHA {
 		t.Fatalf("TreeBulk = %+v %v", trees, err)
 	}
-	if idx, err := st.TreeIndex(ctx, treeSHA); err != nil || len(idx) != 1 || idx[0].SHA != treeSHA || idx[0].Entries[0] != trees[0].Entries[0] {
+	if idx, err := st.TreeIndex(ctx, treeSHA, 1<<20); err != nil || len(idx) != 1 || idx[0].SHA != treeSHA || idx[0].Entries[0] != trees[0].Entries[0] {
 		t.Fatalf("TreeIndex = %+v %v, want the trees of TreeBulk", idx, err)
 	}
 	var long []treeindex.Entry
@@ -87,7 +87,7 @@ func TestHTTPStoreSpeaksTheStoreWire(t *testing.T) {
 			break
 		}
 	}
-	if idx, err := st.TreeIndex(ctx, longRoot); !placed || !errors.Is(err, treeindex.ErrTooBig) || idx != nil {
+	if idx, err := st.TreeIndex(ctx, longRoot, 1<<20); !placed || !errors.Is(err, treeindex.ErrTooBig) || idx != nil {
 		t.Fatalf("TreeIndex of 25 MB of names = %v, %v, want a refusal so that the mount reads the trees in bulk", idx, err)
 	}
 	if blobs, err := st.Blobs(ctx, []gitpack.SHA{blobSHA}); err != nil || string(blobs[0]) != "hello\n" {
@@ -205,5 +205,52 @@ func TestHTTPStoreReadsAServiceWithoutTheCommitWalkRouteAsUnsupported(t *testing
 	st := &store.HTTPStore{BaseURL: srv.URL, Grant: client.StaticGrant("g")}
 	if _, err := st.CommitWalk(t.Context(), gitpack.Hash(gitpack.Commit, []byte("c")), 10); errors.Is(err, store.ErrNoCommitWalk) || err == nil {
 		t.Errorf("a missing start commit answered %v, want a not found error that is not ErrNoCommitWalk", err)
+	}
+}
+
+func TestHTTPStoreTreeIndexSpanNamesTheOutcome(t *testing.T) {
+	t.Parallel()
+	blob := gitpack.Hash(gitpack.Blob, []byte("x"))
+	es := []treeindex.Entry{{Name: "a", Mode: 0o100644, ID: blob, Size: 1}, {Name: "b", Mode: 0o100644, ID: blob, Size: 1}}
+	root := gitpack.Hash(gitpack.Tree, treeindex.TreeBytes(es))
+	obj, err := treeindex.Encode(root, []treeindex.Tree{{ID: root, Entries: es}}, time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		h    http.HandlerFunc
+		max  int
+		want string
+	}{
+		"index":    {func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(obj) }, 10, "index"},
+		"too many": {func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(obj) }, 1, "fallback_too_big"},
+		"absent":   {func(w http.ResponseWriter, _ *http.Request) { http.NotFound(w, nil) }, 10, "fallback_absent"},
+		"no route": {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusMethodNotAllowed) }, 10, "fallback_absent"},
+		"invalid":  {func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("not an index")) }, 10, "fallback_invalid"},
+		"error":    {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) }, 10, "fallback_error"},
+	} {
+		rec := tracetest.NewSpanRecorder()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+		srv := httptest.NewServer(c.h)
+		st := &store.HTTPStore{BaseURL: srv.URL, Grant: client.StaticGrant("g"), Tel: tel.Telemetry{Tracer: tp.Tracer("test")}}
+		_, _ = st.TreeIndex(t.Context(), root, c.max)
+		srv.Close()
+		got := map[string]string{}
+		for _, s := range rec.Ended() {
+			if s.Name() == "vcs.client.tree_index" {
+				for _, a := range s.Attributes() {
+					got[string(a.Key)] = a.Value.Emit()
+				}
+			}
+		}
+		if (c.want != "index") != (len(rec.Ended()[0].Events()) == 1) {
+			t.Errorf("%s: %d events, want the exception event exactly for a fallback", name, len(rec.Ended()[0].Events()))
+		}
+		if got["outcome"] != c.want {
+			t.Errorf("%s: outcome %q, want %q (attributes %v)", name, got["outcome"], c.want, got)
+		}
+		if name == "index" && (got["bytes"] != fmt.Sprint(len(obj)) || got["entries"] != "2") {
+			t.Errorf("index: bytes %s and entries %s, want %d and 2", got["bytes"], got["entries"], len(obj))
+		}
 	}
 }
