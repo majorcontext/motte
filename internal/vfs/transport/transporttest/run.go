@@ -113,6 +113,10 @@ func Run(t *testing.T, newTransport func(t *testing.T) transport.Transport) {
 		t.Parallel()
 		runValidate(t, newTransport)
 	})
+	t.Run("operation statistics", func(t *testing.T) {
+		t.Parallel()
+		runOperationStats(t, newTransport)
+	})
 	t.Run("failed detach", func(t *testing.T) {
 		t.Parallel()
 		runFailedDetach(t, newTransport)
@@ -276,6 +280,7 @@ type view interface {
 	rename(from, to string) error
 	remove(p string, dir bool) error
 	read(p string) (string, error)
+	list(p string) ([]string, error)
 }
 
 func viewOf(t *testing.T, a transport.Attachment) view {
@@ -328,6 +333,15 @@ func (v osView) remove(p string, _ bool) error     { return os.Remove(v.path(p))
 func (v osView) read(p string) (string, error) {
 	b, err := os.ReadFile(v.path(p))
 	return string(b), err
+}
+
+func (v osView) list(p string) ([]string, error) {
+	es, err := os.ReadDir(v.path(p))
+	names := make([]string, len(es))
+	for i, e := range es {
+		names[i] = e.Name()
+	}
+	return names, err
 }
 
 type fsView struct {
@@ -435,6 +449,19 @@ func (v fsView) read(p string) (string, error) {
 	}
 	b, err := v.f.Read(v.ctx, e.Handle, 0, int(e.Size))
 	return string(b), err
+}
+
+func (v fsView) list(p string) ([]string, error) {
+	e, err := v.walk(p)
+	if err != nil {
+		return nil, err
+	}
+	es, err := v.f.ReadDir(v.ctx, e.Handle)
+	names := make([]string, len(es))
+	for i, c := range es {
+		names[i] = c.Name
+	}
+	return names, err
 }
 
 type memStore struct {
