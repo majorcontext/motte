@@ -66,9 +66,9 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request, c call) erro
 	if c.claims.Scope == grant.ScopeRead {
 		only = c.claims.Repo
 	}
-	limit := int64(eventsDefault)
+	limit := eventsDefault
 	if v := r.URL.Query().Get("limit"); v != "" {
-		if limit, err = strconv.ParseInt(v, 10, 64); err != nil || limit < 1 || limit > eventsMax {
+		if limit, err = strconv.Atoi(v); err != nil || limit < 1 || limit > eventsMax {
 			return errBody
 		}
 	}
@@ -80,9 +80,9 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request, c call) erro
 	}
 	scanned := 0
 	live := map[string]bool{}
-	for p := 0; p < meta.Partitions && len(out.Events) < int(limit) && scanned < eventsScan; p++ {
-		for heads[p] != cursor[p] && len(out.Events) < int(limit) && scanned < eventsScan {
-			n := int(limit) - len(out.Events)
+	for p := 0; p < meta.Partitions && len(out.Events) < limit && scanned < eventsScan; p++ {
+		for heads[p] != cursor[p] && len(out.Events) < limit && scanned < eventsScan {
+			n := limit - len(out.Events)
 			if only != "" {
 				n = min(eventsScan-scanned, eventsMax)
 			}
@@ -94,7 +94,7 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request, c call) erro
 				break
 			}
 			for i, e := range evs {
-				if only != "" && len(out.Events) == int(limit) {
+				if only != "" && len(out.Events) == limit {
 					evs = evs[:i]
 					break
 				}

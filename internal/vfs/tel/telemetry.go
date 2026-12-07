@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
@@ -32,7 +33,7 @@ func (c Correlation) SpanAttrs() []attribute.KeyValue {
 		}
 	}
 	if c.Epoch > 0 {
-		out = append(out, attribute.Int64("claim_epoch", int64(c.Epoch)))
+		out = append(out, attribute.String("claim_epoch", strconv.FormatUint(c.Epoch, 10)))
 	}
 	return out
 }

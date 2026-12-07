@@ -243,7 +243,7 @@ func TestEventRouteRules(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	ahead := base64.RawURLEncoding.EncodeToString([]byte("1" + strings.Repeat(",0", 63)))
-	for _, q := range []string{"cursor=x", "cursor=MSwy", "cursor=" + ahead, "limit=0", "limit=1001", "limit=x"} {
+	for _, q := range []string{"cursor=x", "cursor=MSwy", "cursor=" + ahead, "limit=0", "limit=1001", "limit=9999999999999", "limit=99999999999999999999", "limit=x"} {
 		e.want(e.call("GET", "/v1/events?"+q, e.operator(), nil), 400, "invalid_body")
 	}
 	e.want(e.claim("ws1", 1, repoText), 200, "")
