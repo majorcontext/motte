@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/majorcontext/motte/grant"
+	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/store"
 )
 
@@ -77,3 +78,22 @@ func MaintainRepos(s *Server, ctx context.Context, repos []store.Repo) bool {
 }
 
 func CompactPass(s *Server, ctx context.Context) bool { return s.compactPass(ctx) }
+
+func IndexSearch(s *Server, ctx context.Context, repoText, ref string, gen int64, tip string) error {
+	repo, err := store.ParseRepo(repoText)
+	if err != nil {
+		return err
+	}
+	sha, err := gitpack.ParseSHA(tip)
+	if err != nil {
+		return err
+	}
+	s.indexSearch(ctx, repo, ref, gen, sha)
+	return nil
+}
+
+func SetSearchRunLimit(s *Server, n int64) { s.searchRunLimit = n }
+
+func SetScratchFree(s *Server, free func(dir string) (int64, error)) { s.scratch.free = free }
+
+func ScratchFilesMade(s *Server) int64 { return s.scratch.made.Load() }

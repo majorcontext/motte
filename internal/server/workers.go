@@ -8,6 +8,7 @@ import (
 )
 
 func (s *Server) Start(g *workers.Group, compaction bool) error {
+	s.maintaining.Store(compaction)
 	err := errors.Join(
 		g.Go("deliver", func(ctx context.Context) { _ = s.Run(ctx) }),
 		g.Go("warm", s.Warm),

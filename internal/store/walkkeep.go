@@ -31,6 +31,7 @@ const (
 
 type walkJob struct {
 	repo Repo
+	ref  string
 	tip  gitpack.SHA
 	gen  int64
 }
@@ -55,14 +56,14 @@ func (s *Service) KeepWalk(repo Repo, ref string, gen int64, tip gitpack.SHA) {
 	s.preSeen[key] = gen
 	if cur, queued := s.prePending[key]; queued {
 		if gen >= cur.gen {
-			s.prePending[key] = walkJob{repo, tip, gen}
+			s.prePending[key] = walkJob{repo, ref, tip, gen}
 		}
 		return
 	}
 	if len(s.prePending) >= walkQueueMax {
 		return
 	}
-	s.prePending[key] = walkJob{repo, tip, gen}
+	s.prePending[key] = walkJob{repo, ref, tip, gen}
 	s.preOrder = append(s.preOrder, key)
 	if s.preRunning < walkPrecomputers {
 		s.preRunning++
@@ -88,7 +89,9 @@ func (s *Service) precomputeWalks() {
 		s.preBusy[key] = true
 		s.preMu.Unlock()
 		s.precomputeWalk(job)
-		s.precomputeTree(job)
+		if s.precomputeTree(job) && s.kept != nil {
+			s.kept(s.preCtx, job.repo, job.ref, job.gen, job.tip)
+		}
 		s.compactTailFor(job)
 		s.preMu.Lock()
 		delete(s.preBusy, key)

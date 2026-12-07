@@ -159,7 +159,7 @@ func (p *searchPaths) Next(context.Context) ([]search.Candidate, error) {
 	return p.out, nil
 }
 
-func (p *searchPaths) Close() { p.stack, p.out = nil, nil }
+func (p *searchPaths) Close() { p.stack, p.out, p.byID, p.path = nil, nil, nil, nil }
 
 type searchBlobs struct {
 	s    *Server

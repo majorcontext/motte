@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"github.com/majorcontext/motte/internal/bucket"
 	"io"
 
 	"github.com/majorcontext/motte/api"
@@ -14,6 +15,10 @@ import (
 type objects interface {
 	Reserve(ctx context.Context, bytes int64) (release func(), err error)
 	TryReserve(bytes int64) (release func(), ok bool)
+	RepoBucket(repo store.Repo) (bucket.Store, error)
+	KeptTreeIndex(ctx context.Context, repo store.Repo, tree gitpack.SHA, ensure func(int64) error) ([]byte, error)
+	CollectRetired(ctx context.Context, repo store.Repo, files int) (int, error)
+	FenceSearch(ctx context.Context, repo store.Repo, key string) error
 	ReserveLand(ctx context.Context, bytes int64) (release func(), err error)
 	Commit(ctx context.Context, repo store.Repo, sha gitpack.SHA, grow func(size int64) error) (store.CommitInfo, error)
 	File(ctx context.Context, repo store.Repo, commit gitpack.SHA, path string, max int64, grow func(size int64) error) ([]byte, error)

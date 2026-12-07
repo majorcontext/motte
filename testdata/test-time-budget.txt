@@ -39,11 +39,13 @@ calibrate 0.037
 # The list of repositories contract runs on every backend: 5 servers.
 # The tree index route test of a build that starts while a request waits for memory starts one.
 # The person routes contract case starts one server with the identity, search and run options.
-count internal/server servers 234
+# The search index job tests start thirteen: a move that publishes on SQLite and PostgreSQL, two replicas that index one move, a job that dies before its swap, a close during a job, the collection of an attempt without maintenance, a tree of many files, a build that spills, a job over its scratch cap, a job with too little free space, the sweep of the scratch of dead processes, a layer that lands after a repository delete, and a move from a tree whose index is gone.
+count internal/server servers 247
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
-count internal/server schemas 94
+# The search index job test of a move that publishes runs on PostgreSQL too: 1 schema.
+count internal/server schemas 95
 count internal/server processes 17
 # The git interop tests have a package of their own, with the counts that they had in internal/server and one more process for its PostgreSQL cluster.
 count internal/server/gitinterop servers 20

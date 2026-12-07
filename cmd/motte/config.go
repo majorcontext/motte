@@ -13,6 +13,7 @@ import (
 	"github.com/majorcontext/motte/identity"
 	"github.com/majorcontext/motte/identity/oidc"
 	"github.com/majorcontext/motte/internal/bucket/s3"
+	"github.com/majorcontext/motte/internal/search/trigram"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/signing"
 )
@@ -66,6 +67,9 @@ type config struct {
 	// walkRefs are the refs whose commit walk the service computes after each move; nil means the default branch.
 	walkRefs []string
 	search   bool
+
+	searchScratch    string
+	searchScratchMiB int
 	// Zero takes the server default.
 	layerRows int
 	layerGiB  int
@@ -100,7 +104,9 @@ type config struct {
 //	MOTTE_COMPACTION       deprecated: true is on and false is pause
 //	MOTTE_COMPACTION_INTERVAL  wait between maintenance passes, a Go duration, default 30s
 //	MOTTE_COMPACTION_GRACE     how long a retired file stays before deletion, a Go duration, default 1h
-//	MOTTE_SEARCH               experimental; on or off (default); on registers POST /v1/vcs/search
+//	MOTTE_SEARCH               experimental; on or off (default); on registers POST /v1/vcs/search and builds the search index
+//	MOTTE_SEARCH_SCRATCH       directory of the scratch files of a search index job, default the temporary directory
+//	MOTTE_SEARCH_SCRATCH_MIB   most scratch bytes of one search index job, in MiB, default 2048
 //	MOTTE_WALK_REFS            optional; comma-separated refs whose default commit walk is computed after each move, default the default branch; off turns it off
 //	MOTTE_RANGE_CACHE_MIB      memory of the cache of pack ranges that requests share, in MiB, default 256; 0 turns it off
 //	MOTTE_LAYER_ROWS           most workspace layer rows of one repository, default 16
@@ -168,8 +174,8 @@ func loadConfig(getenv func(string) string) (config, error) {
 			*v.to = d
 		}
 	}
-	if c.compactGrace != 0 && c.compactGrace < 2*store.MaxReadLifetime {
-		return config{}, errors.New("MOTTE_COMPACTION_GRACE must be at least " + (2 * store.MaxReadLifetime).String() + ", twice the longest read that the service plans for")
+	if minGrace := max(2*store.MaxReadLifetime, trigram.DefaultDeadline+trigram.MaxClockSkew); c.compactGrace != 0 && c.compactGrace < minGrace {
+		return config{}, errors.New("MOTTE_COMPACTION_GRACE must be at least " + minGrace.String() + ": twice the longest read that the service plans for (" + (2 * store.MaxReadLifetime).String() + "), and the deadline of a search index job with the clock skew that the service allows for (" + (trigram.DefaultDeadline + trigram.MaxClockSkew).String() + ")")
 	}
 	switch getenv("MOTTE_ENFORCE_IMPORT_GRANT_LIFE") {
 	case "", "false":
@@ -184,6 +190,14 @@ func loadConfig(getenv func(string) string) (config, error) {
 		c.search = true
 	default:
 		return config{}, errors.New("MOTTE_SEARCH must be on or off")
+	}
+	c.searchScratch = getenv("MOTTE_SEARCH_SCRATCH")
+	if text := getenv("MOTTE_SEARCH_SCRATCH_MIB"); text != "" {
+		n, err := strconv.Atoi(text)
+		if err != nil || n <= 0 {
+			return config{}, errors.New("MOTTE_SEARCH_SCRATCH_MIB must be a positive number of MiB")
+		}
+		c.searchScratchMiB = n
 	}
 	if text := getenv("MOTTE_WALK_REFS"); text != "" {
 		c.walkRefs = []string{}

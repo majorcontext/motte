@@ -187,6 +187,7 @@ type Service struct {
 	tailMin, tailPacks int
 	maxTreeBytes       int64
 	preCtx             context.Context
+	kept               func(ctx context.Context, repo Repo, ref string, gen int64, tip gitpack.SHA)
 	preStop            context.CancelFunc
 	// rflight bounds the bytes of the bucket reads that outlive the requests that began them.
 	rflight        *semaphore.Weighted
@@ -278,6 +279,12 @@ type Option func(*Service)
 
 // WithClock sets the clock that stamps retired files. It defaults to the real clock.
 func WithClock(c clock.Clock) Option { return func(s *Service) { s.clk = c } }
+
+// WithKept sets work that the precompute worker runs after it kept the tree index of a move, and only then, with the
+// context that Close cancels, so the work shares the bound on running workers and ends with the service.
+func WithKept(f func(ctx context.Context, repo Repo, ref string, gen int64, tip gitpack.SHA)) Option {
+	return func(s *Service) { s.kept = f }
+}
 
 // WithLogger sets the logger of the warnings of maintenance. It defaults to the default logger.
 func WithLogger(l *slog.Logger) Option {

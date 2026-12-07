@@ -52,4 +52,7 @@ func (s *Server) Close() {
 	s.hub.Close()
 	s.objects.StopKept()
 	s.objects.WaitKept()
+	if s.scratch != nil {
+		s.scratch.close()
+	}
 }

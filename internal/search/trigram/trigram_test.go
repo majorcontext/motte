@@ -723,3 +723,35 @@ func TestTwoRefsThatIndexOneTreeNameNoCommonLayer(t *testing.T) {
 		}
 	}
 }
+
+func TestAJobOnAClockBehindTheWallClockStillUploads(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	tree := src.add(corpus(20))
+	behind := func() time.Time { return time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC) }
+	pub := &trigram.MemPublisher{Now: behind}
+	j := job(ctxBucket{mem.New()}, pub, src, src)
+	j.Now = behind
+	if _, err := j.Update(context.Background(), tree, 1); err != nil {
+		t.Fatalf("a job whose clock reads 2024: %v", err)
+	}
+	if st, _ := pub.Load(context.Background(), "main"); st.Tree != tree {
+		t.Errorf("the state names %q, want %q", st.Tree, tree)
+	}
+}
+
+type ctxBucket struct{ bucket.Store }
+
+func (b ctxBucket) Create(ctx context.Context, key string, data []byte) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return b.Store.Create(ctx, key, data)
+}
+
+func (b ctxBucket) CreateFrom(ctx context.Context, key string, r io.Reader) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return b.Store.CreateFrom(ctx, key, r)
+}

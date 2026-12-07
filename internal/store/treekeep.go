@@ -342,13 +342,13 @@ func (s *Service) deriveTreeIndex(ctx context.Context, repo Repo, info CommitInf
 }
 
 // precomputeTree keeps the index of the tree of the commit of the job.
-func (s *Service) precomputeTree(job walkJob) {
+func (s *Service) precomputeTree(job walkJob) (kept bool) {
 	ctx, cancel := context.WithTimeout(s.preCtx, walkPrecomputeFor)
 	defer cancel()
 	ensure, release := s.ownReservation()
 	defer release()
 	if ensure(walkPrecomputeMem) != nil {
-		return
+		return false
 	}
 	info, err := s.Commit(ctx, job.repo, job.tip, func(size int64) error { return ensure(3 * size) })
 	if err == nil {
@@ -358,7 +358,7 @@ func (s *Service) precomputeTree(job walkJob) {
 			if head, err = s.readWalk(ctx, key, 0, treeindex.HeaderLen); err == nil && head != nil {
 				if _, _, root, herr := treeindex.Head(head); herr == nil && root == info.Tree {
 					s.pruneAfterKeep(ctx, job.repo, "trees")
-					return
+					return true
 				}
 			}
 			var b []byte
@@ -369,6 +369,7 @@ func (s *Service) precomputeTree(job walkJob) {
 				if err = ensure(3 * int64(len(b))); err == nil {
 					if s.createFenced(job.repo, key, b, "tree index") {
 						s.pruneAfterKeep(ctx, job.repo, "trees")
+						kept = true
 					}
 				}
 			}
@@ -377,4 +378,19 @@ func (s *Service) precomputeTree(job walkJob) {
 	if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, errWalkMemory) && ctx.Err() == nil {
 		s.logger.Warn("a tree index was not computed", "error", err.Error())
 	}
+	return kept
+}
+
+// KeptTreeIndex returns the kept index of tree, or ErrNotFound when none is kept. It never builds one, so a caller that
+// holds memory can read it without waiting for the memory of a build.
+func (s *Service) KeptTreeIndex(ctx context.Context, repo Repo, tree gitpack.SHA, ensure func(int64) error) ([]byte, error) {
+	key, err := treeKey(repo, tree)
+	if err != nil {
+		return nil, err
+	}
+	b, err := s.readTreeIndex(ctx, key, tree, ensure)
+	if err == nil && b == nil {
+		return nil, ErrNotFound
+	}
+	return b, err
 }

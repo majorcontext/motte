@@ -22,6 +22,7 @@ import (
 	"github.com/majorcontext/motte/internal/access"
 	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/clock"
+	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/repos"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/meta"
@@ -54,6 +55,10 @@ type Config struct {
 	// branch; an empty list turns the precompute off.
 	WalkRefs []string
 	Search   bool
+	// SearchScratch is the directory under which a search index job writes its scratch files, and SearchScratchBytes
+	// the most bytes that one job writes there. They default to os.TempDir() and 2 GiB.
+	SearchScratch      string
+	SearchScratchBytes int64
 	// Warm makes the server answer /ready with 503 until Warm has opened every pack index.
 	Warm bool
 	// Clock paces the retry of Warm. It defaults to the real clock.
@@ -63,35 +68,38 @@ type Config struct {
 }
 
 type Server struct {
-	limits     Limits
-	walkRefs   map[string]bool
-	search     bool
-	index      meta.Store
-	objects    objects
-	bearer     authenticate
-	bearerGit  authenticate
-	gitHuman   access.Authenticator
-	personAuth access.Authenticator
-	namer      access.Namer
-	logger     *slog.Logger
-	now        func() time.Time
-	events     EventsConfig
-	lands      LandsConfig
-	compaction CompactionConfig
-	maint      maintState
-	maintain   func(context.Context, store.Repo, store.Budgets) (store.Result, error)
-	sweepPage  atomic.Int64
-	landing    landing
-	hub        *landHub
-	wake       chan struct{}
-	clock      clock.Clock
-	cold       atomic.Bool
-	afterPass  func()
-	gone       boundedSet
-	evicted    boundedSet
-	pending    atomic.Int64
-	finished   atomic.Int64
-	leaseWait  prometheus.Histogram
+	limits         Limits
+	walkRefs       map[string]bool
+	maintaining    atomic.Bool
+	scratch        *scratchRoot
+	searchRunLimit int64
+	search         bool
+	index          meta.Store
+	objects        objects
+	bearer         authenticate
+	bearerGit      authenticate
+	gitHuman       access.Authenticator
+	personAuth     access.Authenticator
+	namer          access.Namer
+	logger         *slog.Logger
+	now            func() time.Time
+	events         EventsConfig
+	lands          LandsConfig
+	compaction     CompactionConfig
+	maint          maintState
+	maintain       func(context.Context, store.Repo, store.Budgets) (store.Result, error)
+	sweepPage      atomic.Int64
+	landing        landing
+	hub            *landHub
+	wake           chan struct{}
+	clock          clock.Clock
+	cold           atomic.Bool
+	afterPass      func()
+	gone           boundedSet
+	evicted        boundedSet
+	pending        atomic.Int64
+	finished       atomic.Int64
+	leaseWait      prometheus.Histogram
 
 	requests *prometheus.CounterVec
 	latency  *prometheus.HistogramVec
@@ -122,7 +130,14 @@ func New(cfg Config) *Server {
 		}
 	})
 	limits := cfg.Limits.withDefaults()
-	s := &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search}
+	var s *Server
+	var kept func(ctx context.Context, repo store.Repo, ref string, gen int64, tip gitpack.SHA)
+	if cfg.Search {
+		kept = func(ctx context.Context, repo store.Repo, ref string, gen int64, tip gitpack.SHA) {
+			s.indexSearch(ctx, repo, ref, gen, tip)
+		}
+	}
+	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
 	s.maintain = s.objects.MaintainWithin
 	s.cold.Store(cfg.Warm)
 	s.afterPass = cfg.AfterPositionPass

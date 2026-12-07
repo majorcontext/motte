@@ -31,6 +31,10 @@ const changeCost = 192
 
 const DefaultDeadline = 10 * time.Minute
 
+// MaxClockSkew is the skew between two clocks that the rules of retirement allow for: the grace of the collector must
+// exceed DefaultDeadline by more than it.
+const MaxClockSkew = time.Minute
+
 var ErrDeadline = errors.New("trigram: the job passed its deadline and publishes nothing")
 
 type Job struct {
@@ -97,7 +101,7 @@ func (j *Job) layer(ctx context.Context, w window, tree string, docs search.Stre
 		docs.Close()
 		return Layer{}, err
 	}
-	up, cancel := context.WithDeadline(ctx, w.notAfter)
+	up, cancel := context.WithTimeout(ctx, w.notAfter.Sub(w.now()))
 	defer cancel()
 	l, err := j.Build.write(up, key, tree, docs, tombs)
 	if w.now().After(w.notAfter) {
@@ -158,7 +162,13 @@ func (j *Job) Update(ctx context.Context, tree string, refGen int64) (Outcome, e
 		if limit := min(lim.MaxDiff, lim.MaxHidden-hidden); limit <= 0 {
 			base = true
 		} else if !base {
-			changes, err = diff(ctx, st.Tree, tree, limit, led.take)
+			changes, err = diff(ctx, st.Tree, tree, limit, func(n int64) error {
+				if n < 0 {
+					led.give(-n)
+					return nil
+				}
+				return led.take(n)
+			})
 			if errors.Is(err, ErrTooManyChanges) {
 				base, err = true, nil
 			}
@@ -317,8 +327,23 @@ func keysOf(ls []Layer) []string {
 func blobHex(b [20]byte) string { return hex.EncodeToString(b[:]) }
 
 func TreeDiff(t search.Tree) Differ {
-	return func(ctx context.Context, from, to string, limit int, charge func(int64) error) ([]Change, error) {
-		if err := charge(2 * search.WindowBytes); err != nil {
+	return func(ctx context.Context, from, to string, limit int, charge func(int64) error) (out []Change, err error) {
+		var used int64
+		take := func(n int64) error {
+			if err := charge(n); err != nil {
+				return err
+			}
+			used += n
+			return nil
+		}
+		defer func() {
+			if err != nil {
+				_ = charge(-used)
+			} else {
+				_ = charge(-2 * search.WindowBytes)
+			}
+		}()
+		if err := take(2 * search.WindowBytes); err != nil {
 			return nil, err
 		}
 		a, err := t.Files(ctx, from)
@@ -332,9 +357,8 @@ func TreeDiff(t search.Tree) Differ {
 		}
 		defer b.Close()
 		pa, pb := &peeker{s: a}, &peeker{s: b}
-		var out []Change
 		add := func(c Change) error {
-			if err := charge(changeCost + int64(len(c.Path))); err != nil {
+			if err := take(changeCost + int64(len(c.Path))); err != nil {
 				return err
 			}
 			out = append(out, c)
