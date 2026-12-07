@@ -24,6 +24,7 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/lower"
 	"github.com/majorcontext/motte/internal/vfs/merged"
 	"github.com/majorcontext/motte/internal/vfs/store"
+	"github.com/majorcontext/motte/internal/vfs/tel"
 	"github.com/majorcontext/motte/internal/vfs/upperdir"
 	"github.com/majorcontext/motte/testserver"
 )
@@ -71,6 +72,10 @@ func match(got, want any) bool {
 // startDaemon serves the control protocol over a real service and a merged file system on the base of the
 // fixtures: a:"1" and d/x:"2".
 func startDaemon(t *testing.T) (*fx, net.Conn, *bufio.Reader) {
+	return startDaemonWith(t, tel.Telemetry{})
+}
+
+func startDaemonWith(t *testing.T, telemetry tel.Telemetry) (*fx, net.Conn, *bufio.Reader) {
 	t.Helper()
 	const repo = "gh:acme/widgets"
 	srv := testserver.Start(t, testserver.WithPostgres(""))
@@ -96,7 +101,7 @@ func startDaemon(t *testing.T) (*fx, net.Conn, *bufio.Reader) {
 	}, st, layerpack.Limits{}, []layers.Declaration{{Platform: "linux/amd64/glibc", Mount: "/work/app", Roots: []string{"node_modules"}, Files: []string{"pnpm-lock.yaml"}}})
 	lay.SetMounts(map[string]layers.Mount{"e351e3da624489c7b14a883bfd25fe209c9624ddcf8d1ec665b36a51a047d594": {Base: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}, []layers.MountInfo{{Index: 0, Key: "e351e3da624489c7b14a883bfd25fe209c9624ddcf8d1ec665b36a51a047d594", Mount: layers.Mount{Base: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, Roots: []string{"node_modules"}}})
 	t.Cleanup(lay.Close)
-	v, err := lower.New(t.Context(), lower.Config{Store: st, CacheDir: t.TempDir(), Base: gitpack.Hash(commit.Type, commit.Data), UpperFS: upperdir.NewMemFS()})
+	v, err := lower.New(t.Context(), lower.Config{Store: st, CacheDir: t.TempDir(), Base: gitpack.Hash(commit.Type, commit.Data), UpperFS: upperdir.NewMemFS(), Telemetry: telemetry})
 	if err != nil {
 		t.Fatal(err)
 	}

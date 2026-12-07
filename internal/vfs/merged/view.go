@@ -3,6 +3,7 @@ package merged
 import (
 	"context"
 	"fmt"
+	"github.com/majorcontext/motte/internal/vfs/tel"
 	"io/fs"
 	"strings"
 
@@ -20,6 +21,8 @@ func (t token) String(boot string) string { return fmt.Sprintf("%s:%d", boot, ui
 func (f *FS) BaseTree() string { return f.v.BaseTree() }
 
 func (f *FS) Stats() ctl.Stats { return f.v.Stats() }
+
+func (f *FS) CallStats() *tel.CallStats { return f.v.CallStats() }
 
 func (f *FS) Token(_ []string) (ctl.Token, error) { return token(f.st.Seq()), nil }
 

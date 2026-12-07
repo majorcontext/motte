@@ -2,13 +2,16 @@ package direct_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/majorcontext/motte/internal/vfs/ctl"
 	"github.com/majorcontext/motte/internal/vfs/merged"
+	telemetry "github.com/majorcontext/motte/internal/vfs/tel"
 	"github.com/majorcontext/motte/internal/vfs/transport"
 	"github.com/majorcontext/motte/internal/vfs/transport/direct"
 	"github.com/majorcontext/motte/internal/vfs/transport/transporttest"
@@ -162,5 +165,32 @@ func TestDetachLogsTheFailureOfTheLastCheckpointOnce(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "the last checkpoint of the upper store failed"); n != 1 {
 		t.Fatalf("the failure was logged %d times: %q", n, logs.String())
+	}
+}
+
+type serveHost struct{ served ctl.Workspace }
+
+func (*serveHost) Prepare() error            { return nil }
+func (*serveHost) Open() error               { return nil }
+func (*serveHost) Listen() error             { return nil }
+func (h *serveHost) Serve(w ctl.Workspace)   { h.served = w }
+func (*serveHost) SetLayers(ctl.LayerPacker) {}
+func (*serveHost) Stop()                     {}
+func (*serveHost) Close()                    {}
+
+// A served workspace that hides the recorder of its base makes the control server skip the call statistics.
+func TestServedWorkspaceReportsCallStats(t *testing.T) {
+	t.Parallel()
+	h := &serveHost{}
+	w := transporttest.NewWorkspace(t, nil)
+	w.Host = h
+	att, err := direct.Transport{}.Attach(t.Context(), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = att.Detach(context.Background()) })
+	cs, ok := h.served.(interface{ CallStats() *telemetry.CallStats })
+	if !ok || cs.CallStats() == nil {
+		t.Fatalf("served workspace %T has no call statistics", h.served)
 	}
 }

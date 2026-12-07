@@ -187,4 +187,5 @@ func (a *Attachment) Changes(ctx context.Context) ([]ctl.ChangeEntry, ctl.Token,
 	return a.fs.Changes(ctx)
 }
 
-func (a *Attachment) Stats() ctl.Stats { return a.fs.Stats() }
+func (a *Attachment) Stats() ctl.Stats                { return a.fs.Stats() }
+func (a *Attachment) CallStats() *telemetry.CallStats { return a.fs.CallStats() }
