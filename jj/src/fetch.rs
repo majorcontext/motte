@@ -89,6 +89,39 @@ pub async fn run(ui: &mut Ui, helper: &CommandHelper, args: FetchArgs) -> Result
     result.map_err(Fail::into_error)
 }
 
+fn list_missing(
+    git: &Git,
+    tracked: &[String],
+    remote: &mut crate::push_git::Remote,
+) -> Result<(), Fail> {
+    let mut more: Vec<String> = tracked.to_vec();
+    more.extend(remote.default_branch.clone());
+    more.retain(|n| !remote.tips.contains_key(n));
+    more.sort();
+    more.dedup();
+    if !more.is_empty() {
+        remote.tips.extend(git.ls_remote(&more)?.tips);
+    }
+    Ok(())
+}
+
+fn start_listing(
+    helper: &CommandHelper,
+    names: &[String],
+    native: bool,
+) -> Option<std::thread::JoinHandle<Result<crate::push_git::Remote, Fail>>> {
+    let asked: Vec<String> = if names.is_empty() {
+        DEFAULT_FALLBACK.iter().map(|d| (*d).to_owned()).collect()
+    } else {
+        names.to_vec()
+    };
+    if native {
+        return None;
+    }
+    Origin::from_settings(helper.settings())
+        .map(|o| std::thread::spawn(move || Git::ls_remote_url(&o.url, &asked)))
+}
+
 async fn fetch(ui: &mut Ui, helper: &CommandHelper, args: &FetchArgs) -> Result<(), Fail> {
     if args.remote != REMOTE {
         return Err(Fail::new(
@@ -99,14 +132,15 @@ async fn fetch(ui: &mut Ui, helper: &CommandHelper, args: &FetchArgs) -> Result<
     let mut names = args.bookmark.clone();
     names.sort();
     names.dedup();
+    let native =
+        repo_config::native(helper.settings()).map_err(|e| Fail::new(Outcome::Refused, e))?;
+    let early = start_listing(helper, &names, native.is_some());
     let mut ws = if QUIET.load(std::sync::atomic::Ordering::Relaxed) {
         helper.workspace_helper_no_snapshot(ui).await?
     } else {
         helper.workspace_helper(ui).await?
     };
-    if let Some(native) =
-        repo_config::native(helper.settings()).map_err(|e| Fail::new(Outcome::Refused, e))?
-    {
+    if let Some(native) = native {
         return native_fetch::fetch(ui, &mut ws, &names, &native.default_branch).await;
     }
     let origin = Origin::from_settings(helper.settings()).ok_or_else(|| {
@@ -119,8 +153,16 @@ async fn fetch(ui: &mut Ui, helper: &CommandHelper, args: &FetchArgs) -> Result<
 
     push::claim(&ctl, "fetched")?;
     let mut git = Git::open(ws.repo_path(), &origin.url)?;
-    let remote = git.ls_remote(&names)?;
+    let ls_span = trace::span("jj.fetch.ls_remote");
+    let mut remote = early
+        .ok_or_else(|| Fail::new(Outcome::Refused, "the origin list was not started"))?
+        .join()
+        .map_err(|_| Fail::new(Outcome::Network, "git ls-remote stopped"))??;
+    drop(ls_span);
     let tracked = tracked(ws.repo());
+    if names.is_empty() {
+        list_missing(&git, &tracked, &mut remote)?;
+    }
     let wanted = wanted(
         ui,
         &names,
@@ -217,14 +259,18 @@ async fn fetch_stage(
     if pending.is_empty() {
         return up_to_date(ui, wanted);
     }
+    let obtain_span = trace::span("jj.fetch.obtain");
     let Fetched {
         tips,
         commits,
         shallow,
     } = obtain(git, ctl, &repo, &pending, depths).await?;
+    drop(obtain_span);
     git.check_time()?;
     push::claim(ctl, "fetched")?;
+    let store_span = trace::span("jj.fetch.store");
     let stored = fetch_objects::store(ctl, git, &push::open_odb(git)?, &commits)?;
+    drop(store_span);
     writeln!(
         ui.status(),
         "Fetched {} commits ({} objects, {} bytes) from {REMOTE}",
@@ -237,6 +283,7 @@ async fn fetch_stage(
     let got = Landing {
         tips: &tips,
         shallow: &shallow,
+        raw: None,
         settle: !stage.deferred,
     };
     record(ui, ws, wanted, &old, &got, &[]).await?;
@@ -250,6 +297,7 @@ async fn fetch_stage(
 pub(crate) struct Landing<'a> {
     pub tips: &'a [Tip],
     pub shallow: &'a [gix::ObjectId],
+    pub raw: Option<&'a std::collections::HashMap<gix::ObjectId, Vec<u8>>>,
     pub settle: bool,
 }
 
@@ -391,15 +439,6 @@ pub(crate) fn wanted(
     );
     if !include_others {
         out.truncate(MAX_BOOKMARKS);
-        if tips.len() > out.len() {
-            writeln!(
-                ui.warning_default(),
-                "{REMOTE} has {} bookmarks; fetching {}: the default branch and the ones you track. Name the others with -b",
-                tips.len(),
-                out.len(),
-            )
-            .map_err(CommandError::from)?;
-        }
         return Ok(Wanted {
             names: out,
             default,
@@ -444,7 +483,10 @@ async fn obtain(
 ) -> Result<Fetched, Fail> {
     let known = known_roots(repo)?;
     for (n, depth) in depths.iter().copied().enumerate() {
+        let mut span = trace::span("jj.fetch.git");
+        span.set("depth", depth as i64);
         git.fetch_heads(pending, depth)?;
+        drop(span);
         let fetched = git.fetched()?;
         let mut tips = vec![];
         for name in pending {
@@ -460,8 +502,10 @@ async fn obtain(
         let ids: Vec<gix::ObjectId> = tips.iter().map(|t| push::to_oid(&t.id)).collect();
         let odb = push::open_odb(git)?;
         let last = n + 1 == depths.len();
-        if let Walk::Done { commits, shallow } =
-            fetch_objects::walk(ctl, Some(&odb), repo.index(), &known, &ids, last).await?
+        let walked = fetch_objects::walk(ctl, Some(&odb), repo.index(), &known, &ids, last).await?;
+        if let Walk::Done {
+            commits, shallow, ..
+        } = walked
         {
             return Ok(Fetched {
                 tips,
@@ -489,7 +533,7 @@ pub(crate) async fn record(
 ) -> Result<(), Fail> {
     let (tips, shallow) = (got.tips, got.shallow);
     let mut tx = ws.start_transaction();
-    add_tips(&mut tx, tips, shallow).await?;
+    add_tips(&mut tx, tips, shallow, got.raw).await?;
     let mut lines = vec![];
     for (name, previous) in wanted.iter().zip(old) {
         let Some(tip) = tips.iter().find(|t| &t.name == name) else {
@@ -579,6 +623,7 @@ pub(crate) async fn settle_landed(
 ) -> Result<Vec<(CommitId, CommitId)>, Fail> {
     let mut settled: Vec<(CommitId, CommitId)> = vec![];
     let mut seen = HashSet::new();
+    warm_landed_walk(tx, tips, before).await;
     for (tip, before) in tips.iter().zip(before) {
         let mut next = Some(tip.id.clone());
         for _ in 0..LANDED_WALK {
@@ -629,6 +674,34 @@ pub(crate) async fn settle_landed(
         tx.repo_mut().rebase_descendants().await.map_err(refused)?;
     }
     Ok(settled)
+}
+
+async fn warm_landed_walk(
+    tx: &jj_cli::cli_util::WorkspaceCommandTransaction<'_>,
+    tips: &[Tip],
+    before: &[Option<CommitId>],
+) {
+    use futures::TryStreamExt as _;
+    use jj_lib::revset::ResolvedRevsetExpression as Expr;
+    let heads = Expr::commits(tips.iter().map(|t| t.id.clone()).collect());
+    let known = Expr::commits(before.iter().flatten().cloned().collect()).ancestors();
+    let chain = heads
+        .first_ancestors_range(0..LANDED_WALK as u64)
+        .minus(&known);
+    let Ok(revset) = chain.evaluate(tx.repo()) else {
+        return;
+    };
+    let Ok(ids) = revset.stream().try_collect::<Vec<CommitId>>().await else {
+        return;
+    };
+    if let Some(native) = tx
+        .repo()
+        .store()
+        .backend()
+        .downcast_ref::<motte_jj::backend::NativeBackend>()
+    {
+        native.prefetch_commits(&ids, motte_jj::stores::prefetch_width());
+    }
 }
 
 fn refused(e: impl std::fmt::Display) -> Fail {
@@ -702,6 +775,7 @@ async fn add_tips(
     tx: &mut jj_cli::cli_util::WorkspaceCommandTransaction<'_>,
     tips: &[Tip],
     shallow: &[gix::ObjectId],
+    raw: Option<&std::collections::HashMap<gix::ObjectId, Vec<u8>>>,
 ) -> Result<(), Fail> {
     if !shallow.is_empty() {
         let ids: Vec<CommitId> = shallow
@@ -715,6 +789,19 @@ async fn add_tips(
         native
             .add_shallow(&ids)
             .map_err(|e| Fail::new(Outcome::Refused, format!("cannot record the roots: {e}")))?;
+    }
+    if let Some(raw) = raw
+        && let Some(native) = tx
+            .repo()
+            .store()
+            .backend()
+            .downcast_ref::<motte_jj::backend::NativeBackend>()
+    {
+        let held: Vec<(CommitId, &[u8])> = raw
+            .iter()
+            .map(|(id, data)| (CommitId::from_bytes(id.as_bytes()), data.as_slice()))
+            .collect();
+        native.seed_commits(held.iter().map(|(id, data)| (id, *data)));
     }
     let mut commits = vec![];
     for t in tips {

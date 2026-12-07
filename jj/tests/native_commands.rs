@@ -279,6 +279,60 @@ fn a_native_fetch_imports_the_commits_of_a_new_ref_and_records_it() {
 }
 
 #[test]
+fn a_native_fetch_reads_a_chain_of_new_commits_with_a_few_requests() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = native(&f);
+    let tree = f.tree(&[("a", "1"), ("b", "2"), ("c", "3")].into());
+    let mut tip = CommitId::try_from_hex(&ws.commit).unwrap();
+    for seed in 2..42 {
+        tip = CommitId::try_from_hex(f.commit_on(&[tip], tree.clone(), seed)).unwrap();
+    }
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .refs
+        .insert("topic".into(), (tip.hex(), 2));
+    f.daemon.state.lock().unwrap().log.clear();
+    let (_, text, outcome) = run(&f, &ws, &["motte", "fetch", "-b", "topic"]);
+    assert_eq!(outcome, "ok", "{text}");
+    let log = ops(&f);
+    let reads = log
+        .iter()
+        .filter(|o| ["get", "getbatch", "walk"].contains(&o.as_str()))
+        .count();
+    assert!(reads <= 6, "{reads} read requests for 40 commits: {log:?}");
+}
+
+#[test]
+fn a_native_fetch_reads_held_history_on_many_connections() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = native(&f);
+    let tree = f.tree(&[("a", "1"), ("b", "2"), ("c", "3")].into());
+    let mut tip = CommitId::try_from_hex(&ws.commit).unwrap();
+    for seed in 2..42 {
+        tip = CommitId::try_from_hex(f.commit_on(&[tip], tree.clone(), seed)).unwrap();
+    }
+    let top = f.commit_on(&[tip.clone()], tree.clone(), 100);
+    let mut st = f.daemon.state.lock().unwrap();
+    st.refs.insert("base".into(), (tip.hex(), 2));
+    drop(st);
+    let (_, text, outcome) = run(&f, &ws, &["motte", "fetch", "-b", "base"]);
+    assert_eq!(outcome, "ok", "{text}");
+    let mut st = f.daemon.state.lock().unwrap();
+    st.refs.insert("topic".into(), (top, 3));
+    (st.read_delay_ms, st.reads_peak) = (20, Default::default());
+    drop(st);
+    let (_, text, outcome) = run(&f, &ws, &["motte", "fetch", "-b", "topic"]);
+    assert_eq!(outcome, "ok", "{text}");
+    let peak = f.daemon.state.lock().unwrap().reads_peak.clone();
+    assert!(
+        peak.get("get").copied().unwrap_or(0) >= 2,
+        "reads of one at a time: {peak:?}"
+    );
+}
+
+#[test]
 fn a_native_fetch_without_names_takes_at_most_100_bookmarks_and_the_default_first() {
     let f = Fixture::with(FakeDaemon::full());
     let ws = native(&f);

@@ -504,6 +504,14 @@ impl NativeBackend {
         });
     }
 
+    pub fn seed_commits<'a>(&self, commits: impl IntoIterator<Item = (&'a CommitId, &'a [u8])>) {
+        for (id, data) in commits.into_iter().take(COMMIT_CACHE / 2) {
+            if let Ok(commit) = self.commit_from_data(id, data) {
+                self.commit_cache.lock().unwrap().put(id.clone(), commit);
+            }
+        }
+    }
+
     fn read_extra(&self, id: &CommitId) -> Option<Extra> {
         let mut t = self.extras.lock().unwrap();
         if let Some(e) = t.map.get(id) {

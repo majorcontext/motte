@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use common::{FakeDaemon, Fixture, Workspace};
+use gix::objs::Kind;
 use jj_lib::backend::CommitId;
 
 const URL: &str = "https://origin.test/r.git";
@@ -484,10 +485,7 @@ fn a_git_fetch_without_names_takes_only_the_default_branch_and_the_tracked_ones(
         .collect();
     std::fs::write(s.origin.dir.join("packed-refs"), lines).unwrap();
     let (ok, text) = s.jj(&["motte", "fetch"]);
-    assert!(
-        ok && text.contains("has 151 bookmarks; fetching 1: the default branch and the ones you track. Name the others with -b"),
-        "{text}"
-    );
+    assert!(ok && !text.contains("bookmarks;"), "{text}");
     assert_eq!(remote_names(&s), ["main"]);
 }
 
@@ -521,6 +519,113 @@ fn origin_commit(s: &Setup, parents: &[CommitId], seed: u32) -> String {
     let id = s.f.commit_on(parents, tree, seed);
     s.origin.take_objects(&s.f);
     id
+}
+
+#[test]
+fn a_git_fetch_brings_only_the_blobs_that_the_daemon_lacks() {
+    let s = Setup::new();
+    let moved = origin_commit(&s, &[CommitId::try_from_hex(&s.ws.commit).unwrap()], 2);
+    git(
+        &s.origin.dir,
+        &["update-ref", "refs/heads/main", &moved],
+        None,
+    );
+    let blob = |body: &str| motte_jj::ctl::hash_object(Kind::Blob, body.as_bytes()).to_string();
+    s.f.daemon.state.lock().unwrap().objects.remove(&blob("3"));
+    let (ok, text) = s.jj(&["motte", "fetch"]);
+    assert!(ok, "{text}");
+    assert!(
+        s.f.daemon
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&blob("3")),
+        "the new blob did not reach the daemon: {text}"
+    );
+    let transport = s.ws.mount.join(".jj/repo/motte_git");
+    let has = |body: &str| {
+        std::process::Command::new("git")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .arg("--git-dir")
+            .arg(&transport)
+            .args(["cat-file", "-e", &blob(body)])
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(
+        has("3") && !has("1"),
+        "the transport repo holds a blob that did not change"
+    );
+}
+
+#[test]
+fn a_git_fetch_from_an_origin_that_refuses_blob_wants_falls_back_to_the_heads() {
+    let s = Setup::new();
+    git(
+        &s.origin.dir,
+        &["config", "uploadpack.allowAnySHA1InWant", "false"],
+        None,
+    );
+    let moved = origin_commit(&s, &[CommitId::try_from_hex(&s.ws.commit).unwrap()], 2);
+    git(
+        &s.origin.dir,
+        &["update-ref", "refs/heads/main", &moved],
+        None,
+    );
+    let blob = motte_jj::ctl::hash_object(Kind::Blob, b"3").to_string();
+    s.f.daemon.state.lock().unwrap().objects.remove(&blob);
+    let (ok, text) = s.jj(&["motte", "fetch"]);
+    assert!(ok, "{text}");
+    assert!(
+        s.f.daemon.state.lock().unwrap().objects.contains_key(&blob),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_git_fetch_of_a_merge_stores_the_blobs_of_its_second_parent() {
+    let s = Setup::new();
+    let held: Vec<String> =
+        s.f.daemon
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .keys()
+            .cloned()
+            .collect();
+    let base = CommitId::try_from_hex(&s.ws.commit).unwrap();
+    let side_tree = s.f.tree(&[("a", "1"), ("b", "2"), ("d", "4")].into());
+    let side =
+        CommitId::try_from_hex(s.f.commit_on(std::slice::from_ref(&base), side_tree, 5)).unwrap();
+    let first = CommitId::try_from_hex(origin_commit(&s, &[base], 2)).unwrap();
+    let tree =
+        s.f.tree(&[("a", "1"), ("b", "2"), ("c", "3"), ("d", "4")].into());
+    let merge = s.f.commit_on(&[first, side], tree, 6);
+    s.origin.take_objects(&s.f);
+    s.f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .retain(|sha, _| held.contains(sha));
+    git(
+        &s.origin.dir,
+        &["update-ref", "refs/heads/main", &merge],
+        None,
+    );
+    let (ok, text) = s.jj(&["motte", "fetch"]);
+    assert!(ok, "{text}");
+    let st = s.f.daemon.state.lock().unwrap();
+    for body in ["3", "4"] {
+        let id = motte_jj::ctl::hash_object(Kind::Blob, body.as_bytes()).to_string();
+        assert!(
+            st.objects.contains_key(&id),
+            "blob {body} is missing: {text}"
+        );
+    }
 }
 
 #[test]
@@ -575,7 +680,7 @@ fn wrapped_git(s: &Setup, on_others: &str) -> Vec<(String, String)> {
     let wrapper = bin.join("git");
     std::fs::write(
         &wrapper,
-        format!("#!/bin/sh\ncase \"$*\" in *refs/heads/b0*) {on_others};; esac\nexec /usr/bin/env -S PATH=\"$REAL_PATH\" git \"$@\"\n"),
+        format!("#!/bin/sh\ncase \"$*\" in *fetch*refs/heads/b0*) {on_others};; esac\nexec /usr/bin/env -S PATH=\"$REAL_PATH\" git \"$@\"\n"),
     )
     .unwrap();
     std::fs::set_permissions(
@@ -831,10 +936,7 @@ fn a_git_fetch_without_names_warns_when_the_cap_drops_a_tracked_bookmark() {
         );
     }
     let (ok, text) = s.jj(&["motte", "fetch"]);
-    assert!(
-        ok && text.contains("has 103 bookmarks; fetching 100"),
-        "{text}"
-    );
+    assert!(ok && !text.contains("bookmarks;"), "{text}");
     let at = |name: &str| {
         s.f.jj(
             &s.ws.mount,

@@ -29,6 +29,7 @@ pub struct Git {
     deadline: Instant,
     limit: Duration,
     timed_out: AtomicBool,
+    heads: std::sync::Mutex<Option<(Vec<String>, usize)>>,
 }
 
 pub struct Finished {
@@ -56,6 +57,7 @@ impl Git {
             deadline: Instant::now() + TIMEOUT,
             limit: TIMEOUT,
             timed_out: AtomicBool::new(false),
+            heads: std::sync::Mutex::new(None),
         };
         if !git.dir.join("HEAD").exists() {
             let dir = git.dir.to_string_lossy().into_owned();
@@ -91,6 +93,7 @@ impl Git {
             .process_group(0)
             .spawn()
             .map_err(|e| Fail::new(Outcome::Network, format!("cannot run git: {e}")))?;
+        let mut poll = Poll::default();
         loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => return Ok(()),
@@ -101,7 +104,7 @@ impl Git {
                     ));
                 }
                 Ok(None) if Instant::now() < self.deadline => {
-                    thread::sleep(Duration::from_millis(20))
+                    thread::sleep(poll.next());
                 }
                 _ => {
                     // SAFETY: the child leads its own process group.
@@ -149,13 +152,38 @@ impl Git {
     }
 
     pub fn ls_remote(&self, names: &[String]) -> Result<Remote, Fail> {
-        let mut args = vec!["ls-remote".to_owned(), "--symref".into(), "origin".into()];
+        self.list("origin", names, true)
+    }
+
+    pub fn ls_remote_url(url: &str, names: &[String]) -> Result<Remote, Fail> {
+        Self {
+            dir: PathBuf::new(),
+            deadline: Instant::now() + TIMEOUT,
+            limit: TIMEOUT,
+            timed_out: AtomicBool::new(false),
+            heads: std::sync::Mutex::new(None),
+        }
+        .list(url, names, false)
+    }
+
+    fn list(&self, from: &str, names: &[String], in_repo: bool) -> Result<Remote, Fail> {
+        let mut args = vec![
+            "-c".to_owned(),
+            "protocol.version=1".into(),
+            "ls-remote".into(),
+            "--symref".into(),
+            from.to_owned(),
+        ];
         args.push("HEAD".into());
         if names.is_empty() {
             args.push("refs/heads/*".into());
         }
         args.extend(names.iter().map(|n| format!("refs/heads/{n}")));
-        let out = self.remote("ls-remote", &args, false)?;
+        let out = if in_repo {
+            self.remote("ls-remote", &args, false)?
+        } else {
+            self.checked("ls-remote", self.exec(&args, false)?)?
+        };
         let mut remote = Remote {
             default_branch: None,
             tips: HashMap::new(),
@@ -229,16 +257,19 @@ impl Git {
 
     /// Fetches the heads `names` with `depth` commits of history each into `refs/motte/origin/`.
     /// The refs of earlier fetches go first: a name that became a directory cannot lock its ref.
-    /// A filtered base fetch of a push leaves blobs out of commits that origin then treats as
-    /// held, so `--refetch --no-filter` follows the removal of its refs.
     pub fn fetch_heads(&self, names: &[String], depth: usize) -> Result<(), Fail> {
         self.clear_refs("refs/motte/origin/")?;
-        let filtered = self.clear_refs("refs/motte/base/")? > 0;
-        let mut args = ["fetch", "--no-tags", "--no-filter"]
-            .map(str::to_owned)
-            .to_vec();
-        if filtered {
-            args.push("--refetch".into());
+        self.clear_refs("refs/motte/base/")?;
+        *self.heads.lock().unwrap() = Some((names.to_vec(), depth));
+        self.fetch_named(names, depth, false)
+    }
+
+    fn fetch_named(&self, names: &[String], depth: usize, full: bool) -> Result<(), Fail> {
+        let mut args = ["fetch", "--no-tags"].map(str::to_owned).to_vec();
+        if full {
+            args.extend(["--no-filter".into(), "--refetch".into()]);
+        } else {
+            args.push("--filter=blob:none".into());
         }
         args.push(format!("--depth={depth}"));
         args.push("origin".into());
@@ -248,6 +279,32 @@ impl Git {
                 .map(|n| format!("+refs/heads/{n}:refs/motte/origin/{n}")),
         );
         self.remote("fetch", &args, false).map(|_| ())
+    }
+
+    pub fn fetch_blobs(&self, ids: &[gix::ObjectId]) -> Result<(), Fail> {
+        let args = [
+            "--git-dir",
+            &self.dir.to_string_lossy(),
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
+            "fetch",
+            "origin",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "--filter=blob:none",
+            "--stdin",
+        ]
+        .map(str::to_owned);
+        let input = ids.iter().map(|i| format!("{i}\n")).collect::<String>();
+        let done = self.exec_with(&args, false, Some(input))?;
+        let heads = self.heads.lock().unwrap().clone();
+        match (self.checked("fetch", done), heads) {
+            (Err(f), Some((names, depth))) if f.outcome == Outcome::Network => {
+                self.fetch_named(&names, depth, true)
+            }
+            (other, _) => other.map(|_| ()),
+        }
     }
 
     /// The commit that each head fetched by `fetch_heads` has now.
@@ -317,6 +374,15 @@ impl Git {
     }
 
     fn exec(&self, args: &[String], relay: bool) -> Result<Finished, Fail> {
+        self.exec_with(args, relay, None)
+    }
+
+    fn exec_with(
+        &self,
+        args: &[String],
+        relay: bool,
+        input: Option<String>,
+    ) -> Result<Finished, Fail> {
         let mut child = Command::new("git")
             .args(args)
             .env_remove("GIT_DIR")
@@ -324,12 +390,21 @@ impl Git {
             .env_remove("GIT_INDEX_FILE")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_NO_LAZY_FETCH", "1")
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
             .spawn()
             .map_err(|e| Fail::new(Outcome::Network, format!("cannot run git: {e}")))?;
+        if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+            thread::spawn(move || {
+                let _ = stdin.write_all(text.as_bytes());
+            });
+        }
         let mut stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
         let out = thread::spawn(move || {
@@ -349,11 +424,12 @@ impl Git {
             }
             String::from_utf8_lossy(&text).into_owned()
         });
+        let mut poll = Poll::default();
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) if Instant::now() < self.deadline => {
-                    thread::sleep(Duration::from_millis(20))
+                    thread::sleep(poll.next());
                 }
                 _ => {
                     // SAFETY: the child leads its own process group.
@@ -375,6 +451,17 @@ impl Git {
             }),
             None => Err(self.timeout()),
         }
+    }
+}
+
+#[derive(Default)]
+struct Poll(u32);
+
+impl Poll {
+    fn next(&mut self) -> Duration {
+        let ms = (1u64 << self.0).min(20);
+        self.0 = (self.0 + 1).min(5);
+        Duration::from_millis(ms)
     }
 }
 

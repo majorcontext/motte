@@ -9,6 +9,8 @@ use jj_lib::ref_name::RemoteName;
 use jj_lib::repo::Repo as _;
 use motte_jj::ctl::{ObjectStore as _, StoreError};
 
+use motte_jj::trace;
+
 use crate::daemon;
 use crate::fetch::{self, Tip};
 use crate::fetch_objects::{self, Walk};
@@ -50,12 +52,53 @@ fn choose(
     })
 }
 
-fn landing<'a>(tips: &'a [Tip], shallow: &'a [gix::ObjectId]) -> fetch::Landing<'a> {
+fn landing<'a>(
+    tips: &'a [Tip],
+    shallow: &'a [gix::ObjectId],
+    raw: Option<&'a HashMap<gix::ObjectId, Vec<u8>>>,
+) -> fetch::Landing<'a> {
     fetch::Landing {
         tips,
         shallow,
+        raw,
         settle: true,
     }
+}
+
+fn pending_tips(
+    ctl: &motte_jj::ctl::CtlClient,
+    pending: &[String],
+    stored: &HashMap<String, String>,
+) -> Result<Vec<Tip>, Fail> {
+    let mut tips = vec![];
+    for name in pending {
+        let id = CommitId::try_from_hex(&stored[name]).ok_or_else(|| {
+            Fail::new(
+                Outcome::Refused,
+                format!("the ref {name} does not name a commit"),
+            )
+        })?;
+        match ctl.get(&push::to_oid(&id)) {
+            Ok((Kind::Commit, _)) => tips.push(Tip {
+                name: name.clone(),
+                id,
+            }),
+            Ok(_) => {
+                return Err(Fail::new(
+                    Outcome::Refused,
+                    format!("the ref {name} names {}, which is not a commit", id.hex()),
+                ));
+            }
+            Err(StoreError::NotFound(_)) => {
+                return Err(Fail::new(
+                    Outcome::Refused,
+                    format!("the store has no commit {} for bookmark {name}", id.hex()),
+                ));
+            }
+            Err(e) => return Err(store_fail(e, "fetched")),
+        }
+    }
+    Ok(tips)
 }
 
 pub async fn fetch(
@@ -94,40 +137,14 @@ pub async fn fetch(
             return fetch::up_to_date(ui, &wanted);
         }
         push::claim(&ctl, "fetched")?;
-        return fetch::record(ui, ws, &wanted, &old, &landing(&[], &[]), &gone).await;
+        return fetch::record(ui, ws, &wanted, &old, &landing(&[], &[], None), &gone).await;
     }
 
-    let mut tips = vec![];
-    for name in &pending {
-        let id = CommitId::try_from_hex(&stored[name]).ok_or_else(|| {
-            Fail::new(
-                Outcome::Refused,
-                format!("the ref {name} does not name a commit"),
-            )
-        })?;
-        match ctl.get(&push::to_oid(&id)) {
-            Ok((Kind::Commit, _)) => tips.push(Tip {
-                name: name.clone(),
-                id,
-            }),
-            Ok(_) => {
-                return Err(Fail::new(
-                    Outcome::Refused,
-                    format!("the ref {name} names {}, which is not a commit", id.hex()),
-                ));
-            }
-            Err(StoreError::NotFound(_)) => {
-                return Err(Fail::new(
-                    Outcome::Refused,
-                    format!("the store has no commit {} for bookmark {name}", id.hex()),
-                ));
-            }
-            Err(e) => return Err(store_fail(e, "fetched")),
-        }
-    }
+    let tips = pending_tips(&ctl, &pending, &stored)?;
     let ids: Vec<gix::ObjectId> = tips.iter().map(|t| push::to_oid(&t.id)).collect();
     let known = fetch::known_roots(&repo)?;
-    let Walk::Done { shallow, .. } =
+    let walk_span = trace::span("jj.fetch.walk");
+    let Walk::Done { shallow, raw, .. } =
         fetch_objects::walk(&ctl, None, repo.index(), &known, &ids, true).await?
     else {
         return Err(Fail::new(
@@ -135,6 +152,15 @@ pub async fn fetch(
             "the store does not hold the commits of the fetched bookmarks",
         ));
     };
+    drop(walk_span);
     push::claim(&ctl, "fetched")?;
-    fetch::record(ui, ws, &wanted, &old, &landing(&tips, &shallow), &gone).await
+    fetch::record(
+        ui,
+        ws,
+        &wanted,
+        &old,
+        &landing(&tips, &shallow, Some(&raw)),
+        &gone,
+    )
+    .await
 }
