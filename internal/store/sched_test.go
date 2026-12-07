@@ -801,7 +801,7 @@ func TestAPruneThatIsCutResumesWhereItStoppedAndLogsNoWarningForTheWalksItLeaves
 		}
 	}
 	logs := &recordedLogs{}
-	svc := store.New(slowRanges{Store: w.spy, clock: w.clock, wait: time.Second}, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithLogger(slog.New(logs)))
+	svc := store.New(slowRanges{Store: w.spy, clock: w.clock, wait: 700 * time.Millisecond}, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithLogger(slog.New(logs)))
 	trap := w.clock.Trap().NewTimer()
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
@@ -835,7 +835,7 @@ func TestAPruneThatIsCutResumesWhereItStoppedAndLogsNoWarningForTheWalksItLeaves
 	<-driven
 	trap.Close()
 	if left != 32 {
-		t.Fatalf("%d kept walks left after 80 passes of a prune that reads 3 headers inside its budget, want 32: a prune that starts again at the first name never reaches the others", left)
+		t.Fatalf("%d kept walks left after 80 passes of a prune that reads 4 headers inside its budget, none ending at the instant of the cut, want 32: a prune that starts again at the first name never reaches the others", left)
 	}
 	if n := logs.count(slog.LevelWarn); n != 0 {
 		t.Fatalf("%d warnings for walks that a cut prune left", n)
@@ -872,9 +872,12 @@ func TestAPruneWhoseHeaderReadPassesTheBudgetStillMovesPastTheNameAndDeletesNoth
 		}
 	}()
 	moved, started := false, false
-	for range 12 {
+	for pass := range 24 {
 		if _, err := svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err != nil {
 			t.Fatal(err)
+		}
+		if after, _ := store.PruneCursor(svc, repo); pass == 0 && after != "" {
+			t.Fatalf("the cursor moved to %q after one cut: a name is skipped only at the second cut in a row", after)
 		}
 		if _, saved := store.PruneCursor(svc, repo); saved {
 			started = true

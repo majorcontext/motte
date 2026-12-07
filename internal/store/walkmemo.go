@@ -365,6 +365,7 @@ type pruneResume struct {
 	keep    []keptWalk
 	pending []string
 	seen    int
+	cutAt   string
 }
 
 func (s *Service) pruneKept(ctx context.Context, repo Repo, dir string, headLen int, headAt func([]byte) (time.Time, bool)) {
@@ -446,15 +447,19 @@ func (s *Service) pruneKept(ctx context.Context, repo Repo, dir string, headLen 
 			head, err := s.st.GetRange(ctx, n, 0, int64(headLen))
 			if ctx.Err() != nil {
 				if read == 0 && !progress {
-					st.after = n
-					failed++
+					if st.cutAt == n {
+						st.after, st.cutAt = n, ""
+						failed++
+					} else {
+						st.cutAt = n
+					}
 				}
 				save()
 				return
 			}
 			read++
 			st.seen++
-			st.after = n
+			st.after, st.cutAt = n, ""
 			if errors.Is(err, bucket.ErrNotFound) {
 				continue
 			}
