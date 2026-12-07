@@ -225,6 +225,12 @@ func (p *Pack) OnCacheChange(f func()) { p.c.changed = f }
 // that each delta chain is read once, and it stops at a budget of inflated
 // bytes or when ctx ends.
 func (p *Pack) Verify(ctx context.Context, idx, pack []byte) error {
+	return p.VerifyEach(ctx, idx, pack, nil)
+}
+
+// VerifyEach is Verify that also calls each, when it is not nil, with the type and the data of every object once the
+// object hashes to its name. An error of each ends the check and is the error of VerifyEach.
+func (p *Pack) VerifyEach(ctx context.Context, idx, pack []byte, each func(Type, []byte) error) error {
 	if len(pack) < 32 || string(pack[:4]) != "PACK" || (binary.BigEndian.Uint32(pack[4:8]) != 2 && binary.BigEndian.Uint32(pack[4:8]) != 3) || int(binary.BigEndian.Uint32(pack[8:12])) != p.n {
 		return ErrCorrupt
 	}
@@ -264,6 +270,11 @@ func (p *Pack) Verify(ctx context.Context, idx, pack []byte) error {
 		}
 		if err != nil || Hash(r.t, r.data) != it.name {
 			return ErrCorrupt
+		}
+		if each != nil {
+			if err := each(r.t, r.data); err != nil {
+				return err
+			}
 		}
 	}
 	spans, err := ScanWithin(ctx, pack, maxVerifyWork)

@@ -309,6 +309,8 @@ The service keeps the ranges that requests read from packs in one cache for all 
 
 The store does not check the shape of a commit that a push, an import or `POST /v1/vcs/objects` stores, as git does not unless `receive.fsckObjects` is set: a refusal would also refuse the old histories that an import carries. Every reader of a commit therefore reads it as git does: the tree is the first line, the parents are the `parent` lines that follow it, and a `tree` or `parent` line after the first other header is an opaque header that no reader uses. The commit endpoint, the commit graph, the fetch walk and the land all return the same tree and parents for one commit.
 
+The store refuses a tree that names an entry twice. A push, an import and `POST /v1/vcs/objects` answer 400 `vcs_object_invalid` with the message `a tree names an entry twice` (a push reports `pack has a tree that names an entry twice`), and a read of a tree that an earlier release stored with two entries of one name, such as `GET /v1/vcs/trees/{sha}`, answers the same. A client that checks out the tree therefore never meets two entries of one name, such as a symlink and a file, in one directory. The check compares the bytes of the names, so it does not cover names that differ only in case.
+
 | Route | Scopes |
 |---|---|
 | `GET /v1/vcs/commits/{sha}` returns `{tree, time, parents}`, the parents in commit order | `node`, `read` |

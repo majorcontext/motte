@@ -45,6 +45,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeLandPending, "the land has no result yet", nil)
 	case errors.Is(err, store.ErrNoPath):
 		s.writeError(w, api.CodePathNotFound, "the commit has no file at the path", nil)
+	case errors.Is(err, store.ErrDuplicateName):
+		s.writeError(w, api.CodeObjectInvalid, "a tree names an entry twice", nil)
 	case errors.Is(err, store.ErrInvalid):
 		s.writeError(w, api.CodeObjectInvalid, "invalid object name or content", nil)
 	case errors.Is(err, store.ErrTooLarge), errors.Is(err, gitproto.ErrTooLarge):
@@ -104,6 +106,8 @@ func (s *Server) streamError(r *http.Request, err error) api.Error {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		return api.Error{Code: api.CodeNotFound, Message: "not found"}
+	case errors.Is(err, store.ErrDuplicateName):
+		return api.Error{Code: api.CodeObjectInvalid, Message: "a tree names an entry twice"}
 	case errors.Is(err, store.ErrInvalid):
 		return api.Error{Code: api.CodeObjectInvalid, Message: "invalid object name or content"}
 	case errors.Is(err, store.ErrTooLarge):

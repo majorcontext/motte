@@ -458,6 +458,8 @@ func (s *Server) storePush(ctx context.Context, c call, push gitproto.Push, held
 	}
 	err := s.objects.ReceivePack(ctx, c.repo, push.Pack, held)
 	switch {
+	case errors.Is(err, store.ErrDuplicateName):
+		return "pack has a tree that names an entry twice", nil
 	case errors.Is(err, store.ErrInvalid):
 		return "invalid pack", nil
 	case errors.Is(err, store.ErrTooLarge):

@@ -40,6 +40,8 @@ var (
 	ErrNotFound = errors.New("store: object not found")
 	ErrInvalid  = errors.New("store: invalid object name or content")
 	ErrTooLarge = errors.New("store: object too large")
+	// ErrDuplicateName is a tree that names an entry twice. It is also an ErrInvalid.
+	ErrDuplicateName = fmt.Errorf("%w: a tree names an entry twice", ErrInvalid)
 	// ErrBulkStop is the answer of the grow function of TreeBulk that ends the read early, with the trees that it has. For
 	// the first tree, TreeBulk reads on as if grow had answered nil. Any other error of grow ends the read with that error.
 	ErrBulkStop = errors.New("store: end the bulk read")
@@ -407,6 +409,9 @@ func (s *Service) PutObjects(ctx context.Context, repo Repo, objs []gitpack.Obje
 		if len(o.Data) > gitpack.MaxObjectBytes {
 			return nil, ErrTooLarge
 		}
+		if o.Type == gitpack.Tree && hasDuplicateName(o.Data) {
+			return nil, ErrDuplicateName
+		}
 		size += len(o.Data)
 	}
 	if size > MaxPackBytes {
@@ -440,7 +445,7 @@ func (s *Service) ImportPack(ctx context.Context, repo Repo, id string, idx, pac
 	if err != nil {
 		return ErrInvalid
 	}
-	if err := p.Verify(ctx, idx, pack); err != nil {
+	if err := p.VerifyEach(ctx, idx, pack, refuseDuplicateNames); err != nil {
 		if errors.Is(err, gitpack.ErrCorrupt) {
 			return ErrInvalid
 		}
@@ -483,6 +488,11 @@ func (s *Service) ReceivePack(ctx context.Context, repo Repo, pack []byte, held 
 		return err
 	case len(objs) == 0:
 		return nil
+	}
+	for _, o := range objs {
+		if err := refuseDuplicateNames(o.Type, o.Data); err != nil {
+			return err
+		}
 	}
 	built, idx, names := gitpack.Build(objs)
 	sum := sha256.Sum256(built)
@@ -1404,8 +1414,55 @@ func sortedShas(shas []gitpack.SHA) []gitpack.SHA {
 
 func isBlobEntry(e Entry) bool { return e.Mode != 0o40000 && e.Mode != 0o160000 }
 
+// refuseDuplicateNames is ErrDuplicateName for a tree that names an entry twice, and nil for any other object.
+func refuseDuplicateNames(t gitpack.Type, data []byte) error {
+	if t == gitpack.Tree && hasDuplicateName(data) {
+		return ErrDuplicateName
+	}
+	return nil
+}
+
+// hasDuplicateName reports whether the tree in data names an entry twice. Data that does not decode as a tree names none.
+// Names in strictly rising byte order are distinct, so only a tree that leaves that order costs a set of its names.
+func hasDuplicateName(data []byte) bool {
+	rest, rising := data, true
+	var prev []byte
+	for first := true; len(rest) > 0; first = false {
+		sp, nul := bytes.IndexByte(rest, ' '), bytes.IndexByte(rest, 0)
+		if sp < 0 || nul < sp || len(rest) < nul+21 {
+			return false
+		}
+		name := rest[sp+1 : nul]
+		if !first && bytes.Compare(prev, name) >= 0 {
+			rising = false
+			break
+		}
+		prev, rest = name, rest[nul+21:]
+	}
+	if rising {
+		return false
+	}
+	seen := map[string]struct{}{}
+	for len(data) > 0 {
+		sp, nul := bytes.IndexByte(data, ' '), bytes.IndexByte(data, 0)
+		if sp < 0 || nul < sp || len(data) < nul+21 {
+			return false
+		}
+		name := string(data[sp+1 : nul])
+		if _, dup := seen[name]; dup {
+			return true
+		}
+		seen[name] = struct{}{}
+		data = data[nul+21:]
+	}
+	return false
+}
+
 // parseEntries decodes the entries of a tree. It leaves the size of each blob entry at 0.
 func parseEntries(ctx context.Context, sha gitpack.SHA, data []byte) (Tree, error) {
+	if hasDuplicateName(data) {
+		return Tree{}, ErrDuplicateName
+	}
 	tree := Tree{SHA: sha}
 	for len(data) > 0 {
 		if err := ctx.Err(); err != nil {

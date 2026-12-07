@@ -34,7 +34,7 @@ calibrate 0.037
 # TestContract runs on the D1 fake and the in-memory composition too, and the scope matrix starts one server.
 # The invariant cases run on four compositions, which is 40 servers with the D1 proxy of each, and the wire cases start six more.
 # The commit position contract tests add servers, schemas and git processes: each runs on SQLite and PostgreSQL, one pushes with git, and two more start a server for the reader and the bucket error cases.
-count internal/server servers 233
+count internal/server servers 234
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 count internal/server schemas 101
 count internal/server processes 184
