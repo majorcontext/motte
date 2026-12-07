@@ -306,6 +306,8 @@ func (s *Server) registerCacheMetrics() {
 	mgauge("motte_manifest_layers_max", "Most layers of any repository that maintenance has seen.", func(m store.MaintStats) int64 { return m.LayersMax })
 	mgauge("motte_manifest_layers_sum", "Layers of all repositories that maintenance has seen.", func(m store.MaintStats) int64 { return m.LayersSum })
 	s.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "motte_retired_oldest_due_age_seconds", Help: "Age of the oldest retired file that is past the grace and that a collection has not deleted yet, over the repositories."}, func() float64 { return s.objects.MaintStats().OldestDue.Seconds() }))
+	mgauge("motte_kept_walks_last_cycle", "Kept commit walks and tree indexes that the last complete prune cycle of each repository read, over the repositories.", func(m store.MaintStats) int64 { return m.KeptWalksLastCycle })
+	mcounter("motte_kept_walks_pruned_total", "Delete calls of the prune that the bucket accepted for kept commit walks and tree indexes; two replicas that delete one object both count it.", func(m store.MaintStats) int64 { return m.WalksPruned })
 	mgauge("motte_manifest_repos", "Repositories that maintenance has seen.", func(m store.MaintStats) int64 { return m.Repos })
 }
 

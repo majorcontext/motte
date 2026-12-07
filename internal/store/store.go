@@ -167,7 +167,9 @@ type Service struct {
 	wcache     *clockCache
 	keeping    *semaphore.Weighted
 	keepers    sync.WaitGroup
-	pruned     map[string]string
+	pruned     map[string]pruneResume
+	pruneGen   map[string]uint64
+	pruning    map[string]bool
 	wmu        sync.Mutex
 	wgen       uint64
 	preMu      sync.Mutex

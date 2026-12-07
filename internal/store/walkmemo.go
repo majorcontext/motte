@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/treeindex"
 	"github.com/majorcontext/motte/meta"
@@ -331,10 +332,15 @@ func (s *Service) createFenced(repo Repo, key string, data []byte, what string) 
 	return true
 }
 
-func (s *Service) dropWalk(ctx context.Context, name string) {
-	if err := s.deleteKey(ctx, name); err != nil {
+func (s *Service) dropWalk(ctx context.Context, name string) (removed, retry bool) {
+	removed, err := s.removeKey(ctx, name)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, true
+		}
 		s.logger.Warn("a kept commit walk was not removed", "error", err.Error())
 	}
+	return removed, false
 }
 
 // pruneWalks deletes the kept walks of the repository that are older than walkMemoAge, and the oldest ones beyond
@@ -349,55 +355,144 @@ func treeHead(b []byte) (time.Time, bool) {
 	return at, err == nil
 }
 
+type keptWalk struct {
+	name string
+	at   time.Time
+}
+
+type pruneResume struct {
+	after   string
+	keep    []keptWalk
+	pending []string
+	seen    int
+}
+
 func (s *Service) pruneKept(ctx context.Context, repo Repo, dir string, headLen int, headAt func([]byte) (time.Time, bool)) {
 	prefix, err := repoPrefix(repo)
 	if err != nil {
 		return
 	}
 	cursor := prefix + "/" + dir
-	type memo struct {
-		name string
-		at   time.Time
-	}
-	var keep []memo
 	now := s.clk.Now()
 	s.mu.Lock()
-	after := s.pruned[cursor]
+	if s.pruning[cursor] {
+		s.mu.Unlock()
+		return
+	}
+	if s.pruning == nil {
+		s.pruning, s.pruneGen = map[string]bool{}, map[string]uint64{}
+	}
+	s.pruning[cursor] = true
+	resume := s.pruned[cursor]
 	delete(s.pruned, cursor)
+	gen := s.pruneGen[cursor]
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.pruning, cursor)
+		delete(s.pruneGen, cursor)
+		s.mu.Unlock()
+	}()
+	st := resume
+	var read, dropped, failed int
+	save := func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.pruneGen[cursor] != gen {
+			return
+		}
+		if s.pruned == nil {
+			s.pruned = map[string]pruneResume{}
+		}
+		if len(s.pruned) < walkPruneRepos {
+			s.pruned[cursor] = st
+		}
+	}
+	drop := func(name string) {
+		removed, retry := s.dropWalk(ctx, name)
+		if retry {
+			st.pending = append(st.pending, name)
+		}
+		if removed {
+			dropped++
+			s.stats.walksPruned.Add(1)
+		}
+	}
+	defer func() {
+		if ctx.Err() != nil && read+dropped > 0 {
+			s.logger.Debug("the prune of kept commit objects stopped before the end of the list and goes on at the next pass", "dir", dir, "read", read, "dropped", dropped, "failed", failed)
+		}
+	}()
+	pending := st.pending
+	st.pending = nil
+	for _, name := range pending {
+		drop(name)
+	}
+	progress := len(pending) > 0 && len(st.pending) < len(pending)
 	for range walkPrunePages {
-		names, err := s.st.List(ctx, cursor+"/", after, 1000)
+		names, err := s.st.List(ctx, cursor+"/", st.after, 1000)
 		if err != nil {
-			s.logger.Warn("the kept commit walks were not listed", "error", err.Error())
+			if ctx.Err() == nil {
+				s.logger.Warn("the kept commit walks were not listed", "error", err.Error())
+			}
+			save()
 			return
 		}
 		for _, n := range names {
+			if ctx.Err() != nil {
+				save()
+				return
+			}
 			head, err := s.st.GetRange(ctx, n, 0, int64(headLen))
-			at, ok := headAt(head)
-			if err != nil || !ok || now.Sub(at) > walkMemoAge {
-				s.dropWalk(ctx, n)
+			if ctx.Err() != nil {
+				if read == 0 && !progress {
+					st.after = n
+					failed++
+				}
+				save()
+				return
+			}
+			read++
+			st.seen++
+			st.after = n
+			if errors.Is(err, bucket.ErrNotFound) {
 				continue
 			}
-			i, _ := slices.BinarySearchFunc(keep, at, func(m memo, at time.Time) int { return at.Compare(m.at) })
-			keep = slices.Insert(keep, i, memo{n, at})
-			if len(keep) > walkMemoMax {
-				s.dropWalk(ctx, keep[len(keep)-1].name)
-				keep = keep[:len(keep)-1]
+			if err != nil {
+				failed++
+				continue
+			}
+			at, ok := headAt(head)
+			if !ok || now.Sub(at) > walkMemoAge {
+				drop(n)
+				continue
+			}
+			i, _ := slices.BinarySearchFunc(st.keep, at, func(m keptWalk, at time.Time) int { return at.Compare(m.at) })
+			st.keep = slices.Insert(st.keep, i, keptWalk{n, at})
+			if len(st.keep) > walkMemoMax {
+				drop(st.keep[len(st.keep)-1].name)
+				st.keep = st.keep[:len(st.keep)-1]
 			}
 		}
 		if len(names) < 1000 {
+			s.stats.mu.Lock()
+			s.mu.Lock()
+			if s.pruneGen[cursor] == gen {
+				if s.stats.keptCycle == nil {
+					s.stats.keptCycle = map[string]int{}
+				}
+				s.stats.keptCycle[cursor] = st.seen
+			}
+			s.mu.Unlock()
+			s.stats.mu.Unlock()
+			if len(st.pending) > 0 {
+				st = pruneResume{pending: st.pending}
+				save()
+			}
 			return
 		}
-		after = names[len(names)-1]
 	}
-	s.mu.Lock()
-	if s.pruned == nil {
-		s.pruned = map[string]string{}
-	}
-	if len(s.pruned) < walkPruneRepos {
-		s.pruned[cursor] = after
-	}
-	s.mu.Unlock()
+	save()
 }
 
 func (s *Service) forgetWalks(prefix string) {

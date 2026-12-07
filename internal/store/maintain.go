@@ -55,6 +55,8 @@ type maintStats struct {
 	mu                                        sync.Mutex
 	layers                                    map[string]int
 	reported                                  map[string]bool
+	keptCycle                                 map[string]int
+	walksPruned                               atomic.Int64
 }
 
 // MaintStats counts the work of Maintain, the layers of the repos that it has seen, and the swaps of manifests that
@@ -69,6 +71,7 @@ type MaintStats struct {
 	ManifestSwaps, ManifestConflicts          [manifestSteps]int64
 	Repos, LayersMax, LayersSum               int64
 	OldestDue                                 time.Duration
+	KeptWalksLastCycle, WalksPruned           int64
 }
 
 // MaintStats returns the counters of Maintain.
@@ -86,6 +89,10 @@ func (s *Service) MaintStats() MaintStats {
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	for _, n := range st.keptCycle {
+		out.KeptWalksLastCycle += int64(n)
+	}
+	out.WalksPruned = st.walksPruned.Load()
 	for _, age := range st.oldestDue {
 		out.OldestDue = max(out.OldestDue, age)
 	}

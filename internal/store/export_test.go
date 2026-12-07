@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/binary"
 	"time"
 
 	"github.com/majorcontext/motte/internal/gitpack"
@@ -121,3 +122,30 @@ func SmallPacks(s *Service, repo Repo) int {
 }
 
 func SetMergePacks(s *Service, n int) { s.mergePacks = n }
+
+func PutKeptWalk(s *Service, repo Repo, name string, at time.Time) error {
+	prefix, err := repoPrefix(repo)
+	if err != nil {
+		return err
+	}
+	head := make([]byte, walkHeader)
+	copy(head, walkMagic)
+	binary.BigEndian.PutUint64(head[4:12], uint64(at.UnixNano()))
+	binary.BigEndian.PutUint64(head[12:20], walkHeader)
+	_, err = s.st.Create(context.Background(), prefix+"/walks/"+name, head)
+	return err
+}
+
+func PruneCursor(s *Service, repo Repo) (string, bool) {
+	prefix, _ := repoPrefix(repo)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.pruned[prefix+"/walks"]
+	return r.after, ok
+}
+
+func PruneFences(s *Service) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.pruneGen)
+}

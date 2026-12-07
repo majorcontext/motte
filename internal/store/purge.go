@@ -53,17 +53,24 @@ func (s *Service) purgeKeys(ctx context.Context, prefix, after string, limit int
 // deleteKey removes the object under key. A key that is gone or was stored again is not an error: a later scan lists
 // what remains.
 func (s *Service) deleteKey(ctx context.Context, key string) error {
+	_, err := s.removeKey(ctx, key)
+	return err
+}
+
+func (s *Service) removeKey(ctx context.Context, key string) (bool, error) {
 	v, err := s.st.Version(ctx, key)
 	if errors.Is(err, bucket.ErrNotFound) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := s.st.Delete(ctx, key, v); err != nil && !errors.Is(err, bucket.ErrChanged) {
-		return err
+	if err := s.st.Delete(ctx, key, v); errors.Is(err, bucket.ErrChanged) {
+		return false, nil
+	} else if err != nil {
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 // discard deletes the keys that a failed writer stored, below the prefix of repo, when err is ErrRepoDeleted, and
@@ -130,6 +137,19 @@ func (s *Service) Forget(repo Repo, workspaces []string) {
 	delete(s.stats.layers, name)
 	delete(s.stats.oldestDue, name)
 	delete(s.stats.reported, name)
+	if p, err := repoPrefix(repo); err == nil {
+		delete(s.stats.keptCycle, p+"/walks")
+		delete(s.stats.keptCycle, p+"/trees")
+		s.mu.Lock()
+		for _, dir := range []string{"/walks", "/trees"} {
+			if s.pruning[p+dir] {
+				s.pruneGen[p+dir]++
+			}
+		}
+		delete(s.pruned, p+"/walks")
+		delete(s.pruned, p+"/trees")
+		s.mu.Unlock()
+	}
 	s.stats.mu.Unlock()
 	if p, err := repoPrefix(repo); err == nil {
 		s.forgetPrefix(p)

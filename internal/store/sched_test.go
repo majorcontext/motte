@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -759,5 +760,309 @@ func TestTheTailCompactionJobIsCutAtItsTimeBudgetBeforeItsWrites(t *testing.T) {
 	}
 	if st := svc.MaintStats(); st.CompactRuns != 0 {
 		t.Fatalf("%d compactions after a job that was cut", st.CompactRuns)
+	}
+}
+
+type slowRanges struct {
+	bucket.Store
+	clock quartz.Clock
+	wait  time.Duration
+}
+
+func (b slowRanges) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	t := b.clock.NewTimer(b.wait)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return b.Store.GetRange(ctx, key, off, n)
+}
+
+func (r *recordedLogs) count(level slog.Level) (n int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, rec := range r.logs {
+		if rec.Level >= level {
+			n++
+		}
+	}
+	return n
+}
+
+func TestAPruneThatIsCutResumesWhereItStoppedAndLogsNoWarningForTheWalksItLeaves(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	const walks = 80
+	for i := range walks {
+		if err := store.PutKeptWalk(w.svc, repo, fmt.Sprintf("w%03d", i), w.clock.Now().Add(-time.Duration(i)*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logs := &recordedLogs{}
+	svc := store.New(slowRanges{Store: w.spy, clock: w.clock, wait: time.Second}, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithLogger(slog.New(logs)))
+	trap := w.clock.Trap().NewTimer()
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	driven := make(chan struct{})
+	go func() {
+		defer close(driven)
+		for {
+			call, err := trap.Wait(ctx)
+			if err != nil {
+				return
+			}
+			call.MustRelease(t.Context())
+			if d, ok := w.clock.Peek(); ok {
+				w.clock.Advance(d).MustWait(t.Context())
+			}
+		}
+	}()
+	prefix := "repos/native/" + b64("repo_x") + "/walks/"
+	left := walks
+	for pass := 0; pass < 80 && (left > 32 || svc.MaintStats().KeptWalksLastCycle == 0); pass++ {
+		if _, err := svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err != nil {
+			t.Fatal(err)
+		}
+		names, err := w.spy.List(t.Context(), prefix, "", 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		left = len(names)
+	}
+	stop()
+	<-driven
+	trap.Close()
+	if left != 32 {
+		t.Fatalf("%d kept walks left after 80 passes of a prune that reads 3 headers inside its budget, want 32: a prune that starts again at the first name never reaches the others", left)
+	}
+	if n := logs.count(slog.LevelWarn); n != 0 {
+		t.Fatalf("%d warnings for walks that a cut prune left", n)
+	}
+	if st := svc.MaintStats(); st.KeptWalksLastCycle != walks || st.WalksPruned != walks-32 || st.YieldPrune == 0 {
+		t.Fatalf("last cycle %d walks, %d pruned, %d cuts: want %d, %d and some cuts", st.KeptWalksLastCycle, st.WalksPruned, st.YieldPrune, walks, walks-32)
+	}
+}
+
+func TestAPruneWhoseHeaderReadPassesTheBudgetStillMovesPastTheNameAndDeletesNothingUnread(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	for i := range 8 {
+		if err := store.PutKeptWalk(w.svc, repo, fmt.Sprintf("w%03d", i), w.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := store.New(slowRanges{Store: w.spy, clock: w.clock, wait: 4 * time.Second}, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	trap := w.clock.Trap().NewTimer()
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	driven := make(chan struct{})
+	go func() {
+		defer close(driven)
+		for {
+			call, err := trap.Wait(ctx)
+			if err != nil {
+				return
+			}
+			call.MustRelease(t.Context())
+			if d, ok := w.clock.Peek(); ok {
+				w.clock.Advance(d).MustWait(t.Context())
+			}
+		}
+	}()
+	moved, started := false, false
+	for range 12 {
+		if _, err := svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err != nil {
+			t.Fatal(err)
+		}
+		if _, saved := store.PruneCursor(svc, repo); saved {
+			started = true
+		} else if started {
+			moved = true
+			break
+		}
+	}
+	stop()
+	<-driven
+	trap.Close()
+	names, err := w.spy.List(t.Context(), "repos/native/"+b64("repo_x")+"/walks/", "", 100)
+	if err != nil || len(names) != 8 || !moved {
+		t.Fatalf("%d walks left (error %v) and the cycle ended: %v; want 8 walks and a cycle that ended: a header read of 4 s against a budget of 3 s pinned the cursor", len(names), err, moved)
+	}
+}
+
+type slowOps struct {
+	bucket.Store
+	clock         quartz.Clock
+	header, probe time.Duration
+}
+
+func (b slowOps) after(ctx context.Context, d time.Duration) error {
+	t := b.clock.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (b slowOps) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	if err := b.after(ctx, b.header); err != nil {
+		return nil, err
+	}
+	return b.Store.GetRange(ctx, key, off, n)
+}
+
+func (b slowOps) Version(ctx context.Context, key string) (string, error) {
+	if err := b.after(ctx, b.probe); err != nil {
+		return "", err
+	}
+	return b.Store.Version(ctx, key)
+}
+
+func TestAPruneDoesTheDeleteThatItsBudgetCutBeforeItReadsAnotherHeader(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	const walks = 6
+	for i := range walks {
+		if err := store.PutKeptWalk(w.svc, repo, fmt.Sprintf("w%03d", i), w.clock.Now().Add(-8*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := store.New(slowOps{Store: w.spy, clock: w.clock, header: 2 * time.Second, probe: 1500 * time.Millisecond}, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	trap := w.clock.Trap().NewTimer()
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	driven := make(chan struct{})
+	go func() {
+		defer close(driven)
+		for {
+			call, err := trap.Wait(ctx)
+			if err != nil {
+				return
+			}
+			call.MustRelease(t.Context())
+			if d, ok := w.clock.Peek(); ok {
+				w.clock.Advance(d).MustWait(t.Context())
+			}
+		}
+	}()
+	prefix := "repos/native/" + b64("repo_x") + "/walks/"
+	left := walks
+	for pass := 0; pass < 40 && left > 0; pass++ {
+		if _, err := svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err != nil {
+			t.Fatal(err)
+		}
+		names, err := w.spy.List(t.Context(), prefix, "", 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		left = len(names)
+	}
+	stop()
+	<-driven
+	trap.Close()
+	if left != 0 {
+		t.Fatalf("%d expired walks left: a header read of 2 s and a delete of 1.5 s each fit a budget of 3 s, but the delete that a cut stopped was lost", left)
+	}
+}
+
+type blockedRanges struct {
+	bucket.Store
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b blockedRanges) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	<-b.release
+	return b.Store.GetRange(ctx, key, off, n)
+}
+
+func TestAPruneThatRunsWhileARepositoryIsForgottenLeavesNoStateOfTheRepository(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	for i := range 3 {
+		if err := store.PutKeptWalk(w.svc, repo, fmt.Sprintf("w%03d", i), w.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gate := blockedRanges{Store: w.spy, entered: make(chan struct{}, 1), release: make(chan struct{})}
+	svc := store.New(gate, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets())
+		done <- err
+	}()
+	<-gate.entered
+	store.ForgetRepo(svc, repo)
+	close(gate.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := store.PruneCursor(svc, repo); saved || svc.MaintStats().KeptWalksLastCycle != 0 {
+		t.Fatalf("the prune published the state of a forgotten repository: cursor saved %v, last cycle %d", saved, svc.MaintStats().KeptWalksLastCycle)
+	}
+}
+
+type countedRanges struct {
+	bucket.Store
+	calls   atomic.Int32
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *countedRanges) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	b.calls.Add(1)
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	<-b.release
+	return b.Store.GetRange(ctx, key, off, n)
+}
+
+func TestTwoPrunesOfOnePrefixDoNotRunAtTheSameTime(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	for i := range 3 {
+		if err := store.PutKeptWalk(w.svc, repo, fmt.Sprintf("w%03d", i), w.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gate := &countedRanges{Store: w.spy, entered: make(chan struct{}, 1), release: make(chan struct{})}
+	svc := store.New(gate, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	first := make(chan error, 1)
+	go func() {
+		_, err := svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets())
+		first <- err
+	}()
+	<-gate.entered
+	if _, err := svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err != nil {
+		t.Fatal(err)
+	}
+	if n := gate.calls.Load(); n != 1 {
+		t.Fatalf("%d header reads while one prune of the prefix was running, want only the read of the first", n)
+	}
+	close(gate.release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestForgettingRepositoriesThatNoPruneRunsOnKeepsNoFence(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	for i := range 5 {
+		store.ForgetRepo(w.svc, store.Repo{Prefix: "native", Path: fmt.Sprintf("repo_%d", i)})
+	}
+	if n := store.PruneFences(w.svc); n != 0 {
+		t.Fatalf("%d fences kept after forgetting 5 repositories that no prune runs on", n)
 	}
 }
