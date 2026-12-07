@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/majorcontext/motte/internal/midx"
 )
 
 type Budget struct {
@@ -12,6 +15,7 @@ type Budget struct {
 	Bytes   int64
 	Objects int
 	Files   int
+	Conc    int
 }
 
 type Budgets struct {
@@ -30,6 +34,7 @@ const (
 	maxShrink          = 6
 	mergeStepObjects   = 1 << 21
 	collectSliceFiles  = 128
+	defaultPackReads   = 4
 	writeAllowance     = 30 * time.Second
 	finalReadBudget    = 5 * time.Second
 	retryBase          = 30 * time.Second
@@ -58,7 +63,7 @@ type stepState struct {
 func DefaultBudgets() Budgets {
 	return Budgets{
 		Pass:    maintainBudget,
-		Compact: Budget{Time: 10 * time.Second, Bytes: CompactMaxBytes, Objects: MaxLayerObjects},
+		Compact: Budget{Time: 10 * time.Second, Bytes: CompactMaxBytes, Objects: MaxLayerObjects, Conc: defaultPackReads},
 		Merge:   Budget{Time: 10 * time.Second, Objects: mergeStepObjects},
 		Collect: Budget{Time: 5 * time.Second, Files: 512},
 		Prune:   Budget{Time: 3 * time.Second},
@@ -233,7 +238,7 @@ func (s *Service) MaintainWithin(ctx context.Context, repo Repo, b Budgets) (Res
 		return false, true, s.failed(err)
 	}
 	compact := func(c context.Context, bud Budget) (bool, error) {
-		return s.compactWithin(c, repo, formatGit, bud.Bytes, bud.Objects, 0)
+		return s.compactWithin(c, repo, formatGit, bud.Bytes, bud.Objects, bud.Conc, 0)
 	}
 	merge := func(c context.Context, bud Budget) (bool, error) { return s.mergeOnce(c, repo, bud.Objects, false) }
 	var slice int
@@ -309,4 +314,33 @@ compacting:
 		yield(&s.stats.yieldTime)
 	}
 	return res, nil
+}
+
+type fetched struct {
+	data []byte
+	err  error
+}
+
+func (s *Service) prefetchPacks(ctx context.Context, prefix string, packs []midx.Pack, conc int) (func(int) ([]byte, error), func()) {
+	conc = max(conc, 1)
+	ctx, cancel := context.WithCancel(ctx)
+	slots := make([]chan fetched, len(packs))
+	started := 0
+	var wg sync.WaitGroup
+	next := func(u int) ([]byte, error) {
+		for ; started < min(u+conc, len(packs)); started++ {
+			at := started
+			slots[at] = make(chan fetched, 1)
+			wg.Go(func() {
+				data, err := s.st.Get(ctx, prefix+"/"+packs[at].FileKey())
+				if err != nil {
+					err = mapNotFound(err)
+				}
+				slots[at] <- fetched{data, err}
+			})
+		}
+		f := <-slots[u]
+		return f.data, f.err
+	}
+	return next, func() { cancel(); wg.Wait() }
 }

@@ -321,10 +321,10 @@ var errPackFormat = errors.New("store: no compaction for this kind of pack")
 // compactBounded compacts the newest window of layers whose packs hold at most maxBytes, and at most maxPacks packs when
 // that is not 0: it leaves a larger window to the maintenance pass. The output is a pack of the given format.
 func (s *Service) compactBounded(ctx context.Context, repo Repo, format packFormat, maxBytes int64, maxPacks int) (bool, error) {
-	return s.compactWithin(ctx, repo, format, maxBytes, MaxLayerObjects, maxPacks)
+	return s.compactWithin(ctx, repo, format, maxBytes, MaxLayerObjects, defaultPackReads, maxPacks)
 }
 
-func (s *Service) compactWithin(ctx context.Context, repo Repo, format packFormat, maxBytes int64, maxObjects, maxPacks int) (bool, error) {
+func (s *Service) compactWithin(ctx context.Context, repo Repo, format packFormat, maxBytes int64, maxObjects, conc, maxPacks int) (bool, error) {
 	if format != formatGit {
 		return false, errPackFormat
 	}
@@ -348,7 +348,7 @@ func (s *Service) compactWithin(ctx context.Context, repo Repo, format packForma
 	}
 	ctx, end := StartRootSpan(ctx, "vcs.maintain.compact", attribute.Int("layers", len(run)), attribute.String("class", run[0].Class))
 	var did opCount
-	err = s.compactRun(ctx, repo, run, &did)
+	err = s.compactRun(ctx, repo, run, conc, &did)
 	end(err, attribute.Int64("bytes_written", did.bytes), attribute.Int64("objects", did.objects))
 	if errors.Is(err, errStale) {
 		return false, nil
@@ -547,7 +547,7 @@ type packOut struct {
 	graph []midx.Commit
 }
 
-func (s *Service) compactRun(ctx context.Context, repo Repo, layers []midx.Entry, did *opCount) error {
+func (s *Service) compactRun(ctx context.Context, repo Repo, layers []midx.Entry, conc int, did *opCount) error {
 	prefix, err := repoPrefix(repo)
 	if err != nil {
 		return err
@@ -564,7 +564,7 @@ func (s *Service) compactRun(ctx context.Context, repo Repo, layers []midx.Entry
 	for _, p := range r.packs {
 		biggest = max(biggest, p.Bytes)
 	}
-	need := total + biggest + (3*int64(midx.RecordSize)+2*sizeBytes)*int64(r.objects()) + 4<<20 + 3*graphBytes(layers)
+	need := total + 2*biggest*int64(max(conc, 1)) + (3*int64(midx.RecordSize)+2*sizeBytes)*int64(r.objects()) + 4<<20 + 3*graphBytes(layers)
 	class := layers[0].Class
 	splitNeed := need + 2*total + splitEntryBytes*int64(r.objects()) + 2*gitpack.MaxObjectBytes
 	split := class != midx.ClassBlob && splitNeed <= MemoryBudget/2
@@ -578,11 +578,11 @@ func (s *Service) compactRun(ctx context.Context, repo Repo, layers []midx.Entry
 	defer release()
 	var outs []packOut
 	if split {
-		outs, err = s.splitPacks(ctx, repo, prefix, r)
+		outs, err = s.splitPacks(ctx, repo, prefix, r, conc)
 	}
 	if !split || errors.Is(err, errInflated) {
 		var o packOut
-		if o, err = s.copyPacks(ctx, prefix, r, class); err == nil {
+		if o, err = s.copyPacks(ctx, prefix, r, class, conc); err == nil {
 			outs = []packOut{o}
 		}
 	}
@@ -664,14 +664,16 @@ func (s *Service) finishPack(ctx context.Context, body []byte, count int, class 
 }
 
 // copyPacks copies the entries of the packs of r, in order and unchanged, into one pack of the class.
-func (s *Service) copyPacks(ctx context.Context, prefix string, r *run, class string) (packOut, error) {
+func (s *Service) copyPacks(ctx context.Context, prefix string, r *run, class string, conc int) (packOut, error) {
 	out := make([]byte, 12, r.bytes()+16)
 	shift := make([]int64, len(r.packs))
 	count := 0
+	fetch, stop := s.prefetchPacks(ctx, prefix, r.packs, conc)
+	defer stop()
 	for u, p := range r.packs {
-		data, err := s.st.Get(ctx, prefix+"/"+p.FileKey())
+		data, err := fetch(u)
 		if err != nil {
-			return packOut{}, mapNotFound(err)
+			return packOut{}, err
 		}
 		n, err := packEntries(data, p.Bytes)
 		if err != nil {

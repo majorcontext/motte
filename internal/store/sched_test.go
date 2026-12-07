@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/majorcontext/motte/internal/bucket"
@@ -286,5 +287,42 @@ func TestAStepAtItsFloorWaitsForTheBackoffInsteadOfTimingOutOnEveryPass(t *testi
 	w.clock.Advance(time.Hour + time.Second)
 	if store.ShrinkHeld(w.svc, repo) {
 		t.Fatal("the step was still held after the backoff")
+	}
+}
+
+type latePack struct {
+	bucket.Store
+	wait time.Duration
+}
+
+func (b latePack) Get(ctx context.Context, key string) ([]byte, error) {
+	if strings.HasSuffix(key, ".pack") {
+		time.Sleep(b.wait) //lint:allow wallclock the only caller runs inside synctest.Test
+	}
+	return b.Store.Get(ctx, key)
+}
+
+func TestACompactionReadsItsPacksInParallelWithinItsConcurrencyBudget(t *testing.T) {
+	t.Parallel()
+	took := map[int]time.Duration{}
+	for _, conc := range []int{1, 4} {
+		synctest.Test(t, func(t *testing.T) {
+			w := newWorld(t)
+			landChain(t, w, 60)
+			svc := newService(w, latePack{Store: w.spy, wait: 20 * time.Millisecond})
+			b := store.DefaultBudgets()
+			b.Compact.Conc = conc
+			start := time.Now()
+			if _, err := svc.MaintainWithin(t.Context(), repo, b); err != nil {
+				t.Fatal(err)
+			}
+			took[conc] = time.Since(start)
+			if svc.MaintStats().CompactRuns == 0 {
+				t.Fatal("no compaction ran")
+			}
+		})
+	}
+	if took[1] < 3*took[4] {
+		t.Fatalf("1 read at a time took %v and 4 took %v: reading the packs of a run one after the other is the cost", took[1], took[4])
 	}
 }

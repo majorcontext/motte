@@ -92,7 +92,7 @@ func (f filterIter) Next() (midx.Record, bool, error) {
 // splitPacks rewrites the packs of r as a pack of metadata and a pack of blobs. The metadata objects are written whole,
 // in the order of orderMeta. The blob entries are copied unchanged, except that the distance of an offset delta
 // follows the move of its base.
-func (s *Service) splitPacks(ctx context.Context, repo Repo, prefix string, r *run) ([]packOut, error) {
+func (s *Service) splitPacks(ctx context.Context, repo Repo, prefix string, r *run, conc int) ([]packOut, error) {
 	names := make([]map[gitpack.SHA]int64, len(r.packs))
 	byOff := make([]map[int64]gitpack.SHA, len(r.packs))
 	for u := range r.packs {
@@ -124,10 +124,12 @@ func (s *Service) splitPacks(ctx context.Context, repo Repo, prefix string, r *r
 	var metaObjs []gitpack.Object
 	blobCount := 0
 	var inflated int64
+	fetch, stop := s.prefetchPacks(ctx, prefix, r.packs, conc)
+	defer stop()
 	for u, p := range r.packs {
-		data, err := s.st.Get(ctx, prefix+"/"+p.FileKey())
+		data, err := fetch(u)
 		if err != nil {
-			return nil, mapNotFound(err)
+			return nil, err
 		}
 		if _, err := packEntries(data, p.Bytes); err != nil {
 			return nil, fmt.Errorf("store: pack %s: %w", p.ID, err)
