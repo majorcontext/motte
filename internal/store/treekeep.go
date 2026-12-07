@@ -72,9 +72,11 @@ func (s *Service) ownReservation() (ensure func(int64) error, release func()) {
 	return ensure, func() { s.budget.Release(reserved) }
 }
 
-// TreeIndex returns the index of the tree, kept or built now. A build takes its memory from the service budget without waiting and fails when the budget lacks it, and the first reservation of a request is held only for a read of a kept object. A tree that the repository lacks, one with more than
-// 4,194,304 entries, and a failed check of the index it builds answer ErrNotFound: the caller reads the trees
-// in bulk. ensure raises the reservation of the request to at least the bytes that it is given.
+// TreeIndex returns the index of the tree, kept or built now. A build takes its memory from the service budget without
+// waiting and fails when the budget lacks it, and the first reservation of a request is held only for a read of a kept
+// object. A tree that the repository lacks, one with more than treeindex.MaxEntries entries or MaxTreeBytes of tree
+// objects, and a failed check of the index it builds answer ErrNotFound: the caller reads the trees in bulk. ensure
+// raises the reservation of the request to at least the bytes that it is given.
 func (s *Service) TreeIndex(ctx context.Context, repo Repo, tree gitpack.SHA, ensure func(int64) error) ([]byte, error) {
 	key, err := treeKey(repo, tree)
 	if err != nil {

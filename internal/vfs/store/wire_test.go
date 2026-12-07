@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/client"
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/testhook"
+	"github.com/majorcontext/motte/internal/treeindex"
 	"github.com/majorcontext/motte/internal/vfs/store"
 	"github.com/majorcontext/motte/internal/vfs/tel"
 	"github.com/majorcontext/motte/testserver"
@@ -59,6 +63,32 @@ func TestHTTPStoreSpeaksTheStoreWire(t *testing.T) {
 	}
 	if idx, err := st.TreeIndex(ctx, treeSHA); err != nil || len(idx) != 1 || idx[0].SHA != treeSHA || idx[0].Entries[0] != trees[0].Entries[0] {
 		t.Fatalf("TreeIndex = %+v %v, want the trees of TreeBulk", idx, err)
+	}
+	var long []treeindex.Entry
+	for i := range 256 {
+		long = append(long, treeindex.Entry{Name: fmt.Sprintf("%0100000d", i), Mode: 0o100644, ID: blobSHA})
+	}
+	longRoot := gitpack.Hash(gitpack.Tree, treeindex.TreeBytes(long))
+	longObj, err := treeindex.Encode(longRoot, []treeindex.Tree{{ID: longRoot, Entries: long}}, time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := testhook.Of(srv).Bucket.List(ctx, "", "", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placed := false
+	for _, n := range names {
+		if strings.HasSuffix(n, ".idx") {
+			if created, err := testhook.Of(srv).Bucket.Create(ctx, n[:strings.LastIndex(n, "/")]+"/trees/"+longRoot.String()+".1", longObj); err != nil || !created {
+				t.Fatalf("the long index was not placed: %v, %v", created, err)
+			}
+			placed = true
+			break
+		}
+	}
+	if idx, err := st.TreeIndex(ctx, longRoot); !placed || !errors.Is(err, treeindex.ErrTooBig) || idx != nil {
+		t.Fatalf("TreeIndex of 25 MB of names = %v, %v, want a refusal so that the mount reads the trees in bulk", idx, err)
 	}
 	if blobs, err := st.Blobs(ctx, []gitpack.SHA{blobSHA}); err != nil || string(blobs[0]) != "hello\n" {
 		t.Fatalf("Blobs = %q %v", blobs, err)
