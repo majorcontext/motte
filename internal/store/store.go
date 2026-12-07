@@ -255,6 +255,14 @@ func (s *Service) Reserve(ctx context.Context, bytes int64) (release func(), err
 	return func() { s.budget.Release(n) }, nil
 }
 
+func (s *Service) TryReserve(bytes int64) (release func(), ok bool) {
+	n := min(bytes, MemoryBudget)
+	if !s.budget.TryAcquire(n) {
+		return nil, false
+	}
+	return func() { s.budget.Release(n) }, true
+}
+
 // ReserveLand takes bytes of LandBudget, at most the whole budget, and waits while the budget is spent. The caller
 // releases it.
 func (s *Service) ReserveLand(ctx context.Context, bytes int64) (release func(), err error) {

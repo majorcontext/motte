@@ -169,7 +169,9 @@ func answer(idx search.Index, src *source, tree string, req search.Request) (sea
 	if err != nil {
 		return search.Result{}, err
 	}
-	return search.Verify(context.Background(), src, nil, s, q, time.Time{})
+	res, err := search.Verify(context.Background(), src, nil, s, q, time.Time{})
+	res.Verified = 0
+	return res, err
 }
 
 func agrees(t *testing.T, idx search.Index, src *source, tree, what string) {

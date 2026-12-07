@@ -17,10 +17,20 @@ func Verify(ctx context.Context, src Blobs, c clock.Clock, s Stream, q *Query, d
 	defer s.Close()
 	c = clock.Or(c)
 	col := q.collect()
-	late := func() bool { return !deadline.IsZero() && !c.Now().Before(deadline) }
+	late := func() bool {
+		return errors.Is(ctx.Err(), context.DeadlineExceeded) || (!deadline.IsZero() && !c.Now().Before(deadline))
+	}
 	last := ""
 	for !col.done() {
+		if late() {
+			col.deadline()
+			break
+		}
 		window, err := s.Next(ctx)
+		if errors.Is(err, context.DeadlineExceeded) || err == nil && len(window) == 0 && late() {
+			col.deadline()
+			break
+		}
 		if err != nil {
 			return Result{}, err
 		}
@@ -42,7 +52,9 @@ func Verify(ctx context.Context, src Blobs, c clock.Clock, s Stream, q *Query, d
 					read = append(read, cd)
 				}
 			}
-			if err := verifyPart(ctx, src, read, q, col, late); err != nil {
+			if err := verifyPart(ctx, src, read, q, col, late); errors.Is(err, context.DeadlineExceeded) {
+				col.deadline()
+			} else if err != nil {
 				return Result{}, err
 			}
 		}
@@ -59,6 +71,7 @@ func verifyPart(ctx context.Context, src Blobs, part []Candidate, q *Query, col 
 			if part[next].Unsearched || part[next].Size > MaxFileBytes {
 				col.skip()
 			}
+			col.res.Verified++
 		}
 		return !col.done()
 	}
@@ -92,6 +105,7 @@ func verifyPart(ctx context.Context, src Blobs, part []Candidate, q *Query, col 
 			return errStop
 		}
 		cd := part[k]
+		col.res.Verified++
 		if !Searched(data) {
 			col.skip()
 		} else if f, ok := q.Match(cd.Path, cd.Blob, data); ok {

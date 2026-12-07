@@ -14,6 +14,7 @@ import (
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/grant"
 	"github.com/majorcontext/motte/internal/server"
+	"github.com/majorcontext/motte/testserver"
 )
 
 type specRoute struct {
@@ -82,7 +83,7 @@ func sorted(s []grant.Scope) []grant.Scope {
 
 func TestSpecRouteTableMatchesTheRegisteredRoutes(t *testing.T) {
 	t.Parallel()
-	srv := server.New(server.Config{})
+	srv := server.New(server.Config{Search: true})
 	t.Cleanup(srv.Close)
 	registered := map[string][]grant.Scope{}
 	for _, r := range server.Routes(srv) {
@@ -172,7 +173,7 @@ var matrixScopes = []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWr
 
 func TestEveryRouteAcceptsExactlyTheScopesOfTheSpecTable(t *testing.T) {
 	t.Parallel()
-	e := newEnvOn(t, sqliteBackend)
+	e := newEnvOn(t, func(t testing.TB) *testserver.Server { return testserver.Start(t, testserver.WithSearch()) })
 	e.want(e.claim("ws1", 1, repoText), 200, "")
 	tokens := map[grant.Scope]string{
 		grant.ScopeNode: e.nodeGrant("ws1", 1), grant.ScopeRead: e.readGrant(repoText), grant.ScopeWrite: e.WriteGrant(t, repoText),

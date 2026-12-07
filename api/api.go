@@ -40,9 +40,15 @@ const (
 	CodeBusy               Code = "vcs_busy"
 	CodeInternal           Code = "internal_error"
 	CodeMethodNotAllowed   Code = "method_not_allowed"
+	CodeSearchInvalid      Code = "vcs_search_invalid"
+	CodeSearchUnindexed    Code = "vcs_search_unindexed"
+	CodeSearchUnavailable  Code = "vcs_search_unavailable"
 )
 
 var statuses = map[Code]int{
+	CodeSearchInvalid:      http.StatusBadRequest,
+	CodeSearchUnindexed:    http.StatusConflict,
+	CodeSearchUnavailable:  http.StatusServiceUnavailable,
 	CodeNotFound:           http.StatusNotFound,
 	CodePathNotFound:       http.StatusNotFound,
 	CodeGenerationConflict: http.StatusConflict,
@@ -495,3 +501,37 @@ const (
 	HeaderPartition = "X-Motte-Partition"
 	HeaderSequence  = "X-Motte-Sequence"
 )
+
+type SearchRequest struct {
+	Commit     string   `json:"commit"`
+	Pattern    string   `json:"pattern"`
+	Regex      bool     `json:"regex"`
+	IgnoreCase bool     `json:"ignore_case"`
+	Path       string   `json:"path"`
+	Exclude    []string `json:"exclude"`
+	Limit      int      `json:"limit"`
+}
+
+type SearchLine struct {
+	Number int      `json:"number"`
+	Text   string   `json:"text"`
+	Cut    bool     `json:"cut"`
+	Ranges [][2]int `json:"ranges"`
+}
+
+type SearchFile struct {
+	Path     string       `json:"path"`
+	Blob     string       `json:"blob"`
+	LinesCut bool         `json:"lines_cut"`
+	Lines    []SearchLine `json:"lines"`
+}
+
+type SearchResponse struct {
+	Commit    string       `json:"commit"`
+	Tree      string       `json:"tree"`
+	IndexTree string       `json:"index_tree"`
+	Files     []SearchFile `json:"files"`
+	Skipped   int          `json:"skipped"`
+	Complete  bool         `json:"complete"`
+	Reason    string       `json:"reason"`
+}

@@ -17,7 +17,9 @@ const (
 	WalkDefaultBytes = 4 << 20
 )
 
-var errWalkMemory = errors.New("store: no memory for a precomputed commit walk")
+var ErrNoMemory = errors.New("store: no memory for a precomputed commit walk")
+
+var errWalkMemory = ErrNoMemory
 
 const (
 	walkQueueMax      = 1024

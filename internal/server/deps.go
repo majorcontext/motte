@@ -13,6 +13,7 @@ import (
 // objects is the object service that the handlers call.
 type objects interface {
 	Reserve(ctx context.Context, bytes int64) (release func(), err error)
+	TryReserve(bytes int64) (release func(), ok bool)
 	ReserveLand(ctx context.Context, bytes int64) (release func(), err error)
 	Commit(ctx context.Context, repo store.Repo, sha gitpack.SHA, grow func(size int64) error) (store.CommitInfo, error)
 	File(ctx context.Context, repo store.Repo, commit gitpack.SHA, path string, max int64, grow func(size int64) error) ([]byte, error)

@@ -57,6 +57,9 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 	s.handle(mux, "PUT /v1/vcs/blobs/{sha}", s.putBlob, grant.ScopeNode, grant.ScopeImport)
 	s.handle(mux, "GET /v1/vcs/blobs/{sha}", s.getBlob, reader...)
 	s.handle(mux, "POST /v1/vcs/blobs/stream", s.streamBlobs, reader...)
+	if s.search {
+		s.handle(mux, "POST /v1/vcs/search", s.searchTree, reader...)
+	}
 }
 
 func b64(data []byte) string { return base64.StdEncoding.EncodeToString(data) }

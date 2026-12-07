@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCompileRefusesAnInvalidRequest(t *testing.T) {
@@ -21,6 +23,9 @@ func TestCompileRefusesAnInvalidRequest(t *testing.T) {
 		{Pattern: "a", Limit: -1},
 		{Pattern: "a", MaxBytes: MaxAnswerBytes + 1},
 		{Pattern: "a", Exclude: make([]string, MaxExclude+1)},
+		{Pattern: "a", Path: strings.Repeat("a", MaxPatternBytes+1)},
+		{Pattern: strings.Repeat(".{1000}", 21), Regex: true},
+		{Pattern: "a", Path: strings.Repeat(".{1000}", 21)},
 	} {
 		if _, err := Compile(r); !errors.Is(err, ErrInvalid) {
 			t.Errorf("Compile(pattern %.20q, limit %d) = %v, want ErrInvalid", r.Pattern, r.Limit, err)
@@ -116,5 +121,85 @@ func TestMergeDropsItsBuffersAtClose(t *testing.T) {
 	m.Close()
 	if m.out != nil || m.bufs != nil || m.in != nil {
 		t.Error("Close kept the buffers of the join")
+	}
+}
+
+type stalling struct{ after int }
+
+func (s stalling) Blobs(ctx context.Context, ids []string, fn func(int, []byte) error) error {
+	for i := range ids {
+		if i == s.after {
+			return context.DeadlineExceeded
+		}
+		if err := fn(i, []byte("a\n")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestADeadlineInsideABlobReadEndsAPrefix(t *testing.T) {
+	t.Parallel()
+	var w []Candidate
+	for i := range 5 {
+		w = append(w, Candidate{Entry: Entry{Path: fmt.Sprintf("f%d", i), Blob: fmt.Sprint(i), Size: 2}})
+	}
+	q, _ := Compile(Request{Pattern: "a"})
+	res, err := Verify(context.Background(), stalling{after: 2}, nil, &fixedStream{w}, q, time.Time{})
+	if err != nil || len(res.Files) != 2 || res.Verified != 2 || res.Complete || res.Reason != ReasonDeadline {
+		t.Errorf("%+v %v", res, err)
+	}
+}
+
+func TestAnExpiredContextStopsVerificationOfLocalBlobs(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithDeadline(context.Background(), time.Unix(1, 0))
+	defer cancel()
+	q, _ := Compile(Request{Pattern: "a"})
+	w := []Candidate{{Entry: Entry{Path: "a", Blob: "1", Size: 2}}}
+	res, err := Verify(ctx, stalling{after: 9}, nil, &fixedStream{w}, q, time.Time{})
+	if err != nil || res.Verified != 0 || res.Reason != ReasonDeadline {
+		t.Errorf("%+v %v", res, err)
+	}
+}
+
+func TestAnExpiredDeadlineEndsAnEmptyOrFilteredStream(t *testing.T) {
+	t.Parallel()
+	gone, cancel := context.WithDeadline(context.Background(), time.Unix(1, 0))
+	defer cancel()
+	w := []Candidate{{Entry: Entry{Path: "a", Blob: "1", Size: 2}}}
+	all, _ := Compile(Request{Pattern: "a"})
+	none, _ := Compile(Request{Pattern: "a", Path: "^z$"})
+	for name, tc := range map[string]struct {
+		ctx      context.Context
+		deadline time.Time
+		q        *Query
+		s        Stream
+	}{
+		"empty, context":    {gone, time.Time{}, all, &fixedStream{}},
+		"empty, clock":      {context.Background(), time.Unix(1, 0), all, &fixedStream{}},
+		"filtered, context": {gone, time.Time{}, none, &fixedStream{w}},
+		"filtered, clock":   {context.Background(), time.Unix(1, 0), none, &fixedStream{w}},
+	} {
+		res, err := Verify(tc.ctx, stalling{after: 9}, nil, tc.s, tc.q, tc.deadline)
+		if err != nil || res.Verified != 0 || res.Complete || res.Reason != ReasonDeadline {
+			t.Errorf("%s: %+v %v", name, res, err)
+		}
+	}
+}
+
+func TestCompileAllocatesLessThanItsCharge(t *testing.T) {
+	for _, unit := range []string{`\pL|`, `\pL`, `(\pL)`, `\pL{1000}`, `.{1000}`, `(?s:.){1000}`, `[\pL\pN]{1000}`} {
+		for _, n := range []int{len(unit), 64, MaxPatternBytes} {
+			expr := strings.Repeat(unit, n/len(unit))
+			r := Request{Pattern: expr, Regex: true, IgnoreCase: true, Path: expr}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := Compile(r)
+			runtime.ReadMemStats(&after)
+			if used := int64(after.TotalAlloc - before.TotalAlloc); err == nil && used > CompileBytes(r) {
+				t.Errorf("%q times %d: Compile allocated %d bytes, over its charge of %d", unit, n/len(unit), used, CompileBytes(r))
+			}
+		}
 	}
 }

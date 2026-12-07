@@ -11,12 +11,17 @@ const (
 	MaxFileBytes    = 2 << 20
 	MaxPatternBytes = 1024
 	MaxExclude      = 4096
+	MaxProgram      = 20000
 	DefaultLimit    = 100
 	MaxLimit        = 1000
 	MaxAnswerBytes  = 4 << 20
 	MaxFileLines    = 100
 	LineWindow      = 512
 	lineLead        = 128
+
+	compileFixedBytes   = 4 << 20
+	compileBytesPerByte = 64 << 10
+	excludeEntryBytes   = 64
 )
 
 var ErrInvalid = errors.New("search: invalid request")
@@ -50,6 +55,9 @@ func Compile(r Request) (*Query, error) {
 	if len(r.Pattern) == 0 || len(r.Pattern) > MaxPatternBytes {
 		return nil, invalid("pattern has %d bytes, want 1 to %d", len(r.Pattern), MaxPatternBytes)
 	}
+	if len(r.Path) > MaxPatternBytes {
+		return nil, invalid("path has %d bytes, want at most %d", len(r.Path), MaxPatternBytes)
+	}
 	if len(r.Exclude) > MaxExclude {
 		return nil, invalid("exclude has %d paths, want at most %d", len(r.Exclude), MaxExclude)
 	}
@@ -74,11 +82,11 @@ func Compile(r Request) (*Query, error) {
 	if r.IgnoreCase {
 		flags = "(?mi)"
 	}
-	re, err := regexp.Compile(flags + pat)
+	parsed, err := parseBounded("pattern", flags+pat)
 	if err != nil {
-		return nil, invalid("pattern: %v", err)
+		return nil, err
 	}
-	parsed, err := syntax.Parse(flags+pat, syntax.Perl)
+	re, err := regexp.Compile(flags + pat)
 	if err != nil {
 		return nil, invalid("pattern: %v", err)
 	}
@@ -89,6 +97,9 @@ func Compile(r Request) (*Query, error) {
 	q.plan = planOf(parsed)
 	q.multiline = spansLines(parsed)
 	if r.Path != "" {
+		if _, err := parseBounded("path", r.Path); err != nil {
+			return nil, err
+		}
 		if q.path, err = regexp.Compile(r.Path); err != nil {
 			return nil, invalid("path: %v", err)
 		}
@@ -97,6 +108,46 @@ func Compile(r Request) (*Query, error) {
 		q.exclude[p] = true
 	}
 	return q, nil
+}
+
+func parseBounded(name, expr string) (*syntax.Regexp, error) {
+	re, err := syntax.Parse(expr, syntax.Perl)
+	if err != nil {
+		return nil, invalid("%s: %v", name, err)
+	}
+	if n := programSize(re); n > MaxProgram {
+		return nil, invalid("%s expands to more than %d instructions", name, MaxProgram)
+	}
+	return re, nil
+}
+
+func programSize(re *syntax.Regexp) int {
+	n := 1
+	for _, sub := range re.Sub {
+		n += programSize(sub)
+		if n > MaxProgram {
+			return n
+		}
+	}
+	if re.Op == syntax.OpLiteral {
+		n += len(re.Rune)
+	}
+	if re.Op == syntax.OpRepeat {
+		reps := re.Max
+		if reps < 0 {
+			reps = re.Min + 1
+		}
+		n *= max(reps, 1)
+	}
+	return n
+}
+
+func CompileBytes(r Request) int64 {
+	n := compileFixedBytes + compileBytesPerByte*(int64(len(r.Pattern))+int64(len(r.Path)))
+	for _, p := range r.Exclude {
+		n += 2*int64(len(p)) + excludeEntryBytes
+	}
+	return n
 }
 
 func (q *Query) Limit() int { return q.limit }

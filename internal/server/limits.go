@@ -32,10 +32,18 @@ type Limits struct {
 	// PositionPage is the most positions that one unit or one backfill page writes. A larger write is staged in pages.
 	PositionPage int
 	// WriteStall is the longest that a write of one chunk of a response waits for its client to read. Zero takes 5 seconds.
-	WriteStall time.Duration
+	WriteStall     time.Duration
+	SearchFiles    int
+	SearchDeadline time.Duration
 }
 
 func (l Limits) withDefaults() Limits {
+	if l.SearchFiles <= 0 {
+		l.SearchFiles = searchScanFiles
+	}
+	if l.SearchDeadline <= 0 {
+		l.SearchDeadline = searchDeadline
+	}
 	if l.Object <= 0 {
 		l.Object = gitpack.MaxObjectBytes
 	}

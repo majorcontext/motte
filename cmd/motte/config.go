@@ -65,6 +65,7 @@ type config struct {
 	rangeCacheMiB int
 	// walkRefs are the refs whose commit walk the service computes after each move; nil means the default branch.
 	walkRefs []string
+	search   bool
 	// Zero takes the server default.
 	layerRows int
 	layerGiB  int
@@ -99,6 +100,7 @@ type config struct {
 //	MOTTE_COMPACTION       deprecated: true is on and false is pause
 //	MOTTE_COMPACTION_INTERVAL  wait between maintenance passes, a Go duration, default 30s
 //	MOTTE_COMPACTION_GRACE     how long a retired file stays before deletion, a Go duration, default 1h
+//	MOTTE_SEARCH               experimental; on or off (default); on registers POST /v1/vcs/search
 //	MOTTE_WALK_REFS            optional; comma-separated refs whose default commit walk is computed after each move, default the default branch; off turns it off
 //	MOTTE_RANGE_CACHE_MIB      memory of the cache of pack ranges that requests share, in MiB, default 256; 0 turns it off
 //	MOTTE_LAYER_ROWS           most workspace layer rows of one repository, default 16
@@ -175,6 +177,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 		c.importBound = true
 	default:
 		return config{}, errors.New("MOTTE_ENFORCE_IMPORT_GRANT_LIFE must be true or false")
+	}
+	switch getenv("MOTTE_SEARCH") {
+	case "", "off":
+	case "on":
+		c.search = true
+	default:
+		return config{}, errors.New("MOTTE_SEARCH must be on or off")
 	}
 	if text := getenv("MOTTE_WALK_REFS"); text != "" {
 		c.walkRefs = []string{}

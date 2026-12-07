@@ -35,9 +35,11 @@ calibrate 0.037
 # The invariant cases run on four compositions, which is 40 servers with the D1 proxy of each, and the wire cases start six more.
 # The commit position contract tests add servers, schemas and git processes: each runs on SQLite and PostgreSQL, one pushes with git, and two more start a server for the reader and the bucket error cases.
 # The failed-ref backfill, late-identity-header and wide-merge tests each run on both backends: 2 servers and 1 schema each.
-count internal/server servers 220
+# The search route tests start seven: the route off and on, the search contract on SQLite and PostgreSQL, the faults, load and deadline case, the deadline on a mock clock, and searches whose compile charges fill the budget.
+count internal/server servers 227
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
-count internal/server schemas 92
+# The search contract runs on PostgreSQL too: 1 schema.
+count internal/server schemas 93
 count internal/server processes 17
 # The git interop tests have a package of their own, with the counts that they had in internal/server and one more process for its PostgreSQL cluster.
 count internal/server/gitinterop servers 20

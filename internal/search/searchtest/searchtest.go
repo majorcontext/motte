@@ -408,6 +408,7 @@ func updates(t *testing.T, newIndex NewIndex, base map[string]string) {
 }
 
 func equal(a, b search.Result) bool {
+	a.Verified, b.Verified = 0, 0
 	if len(a.Files) == 0 && len(b.Files) == 0 {
 		a.Files, b.Files = nil, nil
 	}

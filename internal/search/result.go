@@ -18,6 +18,7 @@ type Result struct {
 	Skipped  int
 	Complete bool
 	Reason   Reason
+	Verified int
 }
 
 type Entry struct {

@@ -4,6 +4,7 @@ package testserver
 import (
 	"context"
 	"fmt"
+	"github.com/coder/quartz"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -73,7 +74,9 @@ type Limits struct {
 	// PositionPage is the most positions that one unit or one backfill page writes.
 	PositionPage int
 	// WriteStall is the longest that a write of one chunk of a response waits for its client to read.
-	WriteStall time.Duration
+	WriteStall     time.Duration
+	SearchFiles    int
+	SearchDeadline time.Duration
 }
 
 type options struct {
@@ -84,6 +87,7 @@ type options struct {
 	memory   bool
 	meta     meta.Store
 	limits   *Limits
+	search   bool
 	replicas int
 	faults   *Faults
 	change   func(*server.Config)
@@ -111,6 +115,20 @@ func InMemory() Option { return func(o *options) { o.memory = true } }
 // WithMeta runs the server on the metadata store st, with a filesystem bucket. It cannot be combined with
 // WithPostgres or InMemory.
 func WithMeta(st meta.Store) Option { return func(o *options) { o.meta = st } }
+
+func WithClock(c quartz.Clock) Option {
+	return func(o *options) {
+		prev := o.change
+		o.change = func(cfg *server.Config) {
+			if prev != nil {
+				prev(cfg)
+			}
+			cfg.Clock = c
+		}
+	}
+}
+
+func WithSearch() Option { return func(o *options) { o.search = true } }
 
 // WithLimits lowers the size limits of the server for the test.
 func WithLimits(l Limits) Option { return func(o *options) { o.limits = &l } }
@@ -158,13 +176,22 @@ func Start(t testing.TB, opts ...Option) *Server {
 	for _, opt := range opts {
 		opt(&o)
 	}
+	if o.search {
+		prev := o.change
+		o.change = func(c *server.Config) {
+			if prev != nil {
+				prev(c)
+			}
+			c.Search = true
+		}
+	}
 	if l := o.limits; l != nil {
 		prev := o.change
 		o.change = func(c *server.Config) {
 			if prev != nil {
 				prev(c)
 			}
-			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall}
+			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall, SearchFiles: l.SearchFiles, SearchDeadline: l.SearchDeadline}
 		}
 	}
 	if o.meta != nil && (o.postgres || o.memory) {
