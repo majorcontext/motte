@@ -1,0 +1,184 @@
+package search
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/majorcontext/motte/internal/clock"
+)
+
+const verifyBatch = 256
+
+var errStop = errors.New("search: stop")
+
+func Verify(ctx context.Context, src Blobs, c clock.Clock, s Stream, q *Query, deadline time.Time) (Result, error) {
+	defer s.Close()
+	c = clock.Or(c)
+	col := q.collect()
+	late := func() bool { return !deadline.IsZero() && !c.Now().Before(deadline) }
+	last := ""
+	for !col.done() {
+		window, err := s.Next(ctx)
+		if err != nil {
+			return Result{}, err
+		}
+		if len(window) == 0 {
+			break
+		}
+		if err := checkWindow(window); err != nil {
+			return Result{}, err
+		}
+		for lo := 0; lo < len(window) && !col.done(); lo += verifyBatch {
+			part := window[lo:min(lo+verifyBatch, len(window))]
+			var read []Candidate
+			for _, cd := range part {
+				if cd.Path <= last {
+					return Result{}, fmt.Errorf("search: candidate %q after %q", cd.Path, last)
+				}
+				last = cd.Path
+				if q.Wants(cd.Path) {
+					read = append(read, cd)
+				}
+			}
+			if err := verifyPart(ctx, src, read, q, col, late); err != nil {
+				return Result{}, err
+			}
+		}
+	}
+	return col.result(), nil
+}
+
+func verifyPart(ctx context.Context, src Blobs, part []Candidate, q *Query, col *collector, late func() bool) error {
+	var ids []string
+	var idx []int
+	next := 0
+	settle := func(upto int) bool {
+		for ; next < upto && !col.done(); next++ {
+			if part[next].Unsearched || part[next].Size > MaxFileBytes {
+				col.skip()
+			}
+		}
+		return !col.done()
+	}
+	for i, cd := range part {
+		if !cd.Unsearched && cd.Size <= MaxFileBytes {
+			ids = append(ids, cd.Blob)
+			idx = append(idx, i)
+		}
+	}
+	if late() {
+		col.deadline()
+		return nil
+	}
+	if len(ids) == 0 {
+		settle(len(part))
+		return nil
+	}
+	want := 0
+	err := src.Blobs(ctx, ids, func(i int, data []byte) error {
+		if i != want || i >= len(ids) {
+			return fmt.Errorf("search: blob %d delivered, want %d", i, want)
+		}
+		want++
+		k := idx[i]
+		if !settle(k) {
+			return errStop
+		}
+		next = k + 1
+		if late() {
+			col.deadline()
+			return errStop
+		}
+		cd := part[k]
+		if !Searched(data) {
+			col.skip()
+		} else if f, ok := q.Match(cd.Path, cd.Blob, data); ok {
+			col.add(f)
+		}
+		if col.done() {
+			return errStop
+		}
+		return nil
+	})
+	if errors.Is(err, errStop) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if want != len(ids) {
+		return fmt.Errorf("search: %d of %d blobs delivered", want, len(ids))
+	}
+	settle(len(part))
+	return nil
+}
+
+type merged struct {
+	in   []Stream
+	bufs [][]Candidate
+	done []bool
+}
+
+func Merge(streams ...Stream) Stream {
+	return &merged{in: streams, bufs: make([][]Candidate, len(streams)), done: make([]bool, len(streams))}
+}
+
+func checkWindow(w []Candidate) error {
+	n := 0
+	for _, c := range w {
+		n += WindowCost(c)
+	}
+	if len(w) > WindowFiles || n > WindowBytes {
+		return fmt.Errorf("search: window of %d files and %d bytes", len(w), n)
+	}
+	return nil
+}
+
+func (m *merged) Close() {
+	for _, s := range m.in {
+		s.Close()
+	}
+}
+
+func (m *merged) Next(ctx context.Context) ([]Candidate, error) {
+	var out []Candidate
+	size := 0
+	for len(out) < WindowFiles {
+		best := -1
+		for i := range m.in {
+			if len(m.bufs[i]) == 0 && !m.done[i] {
+				b, err := m.in[i].Next(ctx)
+				if err == nil {
+					err = checkWindow(b)
+				}
+				if err != nil {
+					return nil, err
+				}
+				m.bufs[i], m.done[i] = b, len(b) == 0
+			}
+			if len(m.bufs[i]) > 0 && (best < 0 || m.bufs[i][0].Path < m.bufs[best][0].Path) {
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		cd := m.bufs[best][0]
+		if size+WindowCost(cd) > WindowBytes {
+			if len(out) == 0 {
+				return nil, fmt.Errorf("search: candidate %q passes the window bound", cd.Path)
+			}
+			break
+		}
+		size += WindowCost(cd)
+		for i := range m.in {
+			if len(m.bufs[i]) > 0 && m.bufs[i][0].Path == cd.Path {
+				m.bufs[i] = m.bufs[i][1:]
+			}
+		}
+		out = append(out, cd)
+	}
+	return out, nil
+}
