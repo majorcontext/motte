@@ -16,11 +16,12 @@ import (
 	"github.com/majorcontext/motte/signing"
 )
 
-const usage = `usage: motte-loadtest gen|run|serve|bench [flags]
+const usage = `usage: motte-loadtest gen|run|serve|bench|baseline [flags]
   gen    build a repository of -objects objects and write its manifest and samples to -out
   run    drive the clients of -mix, or the agents of -scenario agents, against the repository of -out and print a report
   serve  run a local service on a filesystem bucket and SQLite, with -latency added to each bucket read
-  bench  run a service, PostgreSQL and the load client in containers of this host on a real bucket, alone or as A/B pairs`
+  bench  run a service, PostgreSQL and the load client in containers of this host on a real bucket, alone or as A/B pairs
+  baseline  record the baselines of the native read, write, land, maintenance and delete paths on a local service with injected bucket latency`
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -37,6 +38,8 @@ func main() {
 		err = runLoad(ctx, os.Args[2:])
 	case "serve":
 		err = runServe(ctx, os.Args[2:])
+	case "baseline":
+		err = runBaseline(ctx, os.Args[2:])
 	case "bench":
 		err = runBench(ctx, os.Args[2:])
 	default:

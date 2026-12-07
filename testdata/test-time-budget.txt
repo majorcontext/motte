@@ -40,7 +40,8 @@ count internal/server schemas 101
 count internal/server processes 184
 count cmd/motte servers 1
 count testserver servers 9
-count cmd/motte-loadtest servers 1
+# The baseline tests run every scenario on a tiny corpus, and each scenario starts a service for each repetition.
+count cmd/motte-loadtest servers 31
 # TestMountFSKitServesTheCommitAndUnmountsOnSIGTERM starts one service and one daemon process.
 count cmd/motte-vfsd servers 1
 count cmd/motte-vfsd processes 1
