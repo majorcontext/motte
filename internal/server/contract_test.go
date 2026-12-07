@@ -451,8 +451,8 @@ func contractEventsSubscriptionsAndRepoIDs(t *testing.T, on backend) {
 	_, err = op.CreateRepoWithID(ctx, "create-key-1", "other", "o1")
 	refuses(t, err, client.ErrInvalidBody, 400)
 	repos, _ := op.Repos(ctx)
-	if len(repos) != 1 {
-		t.Errorf("repos = %d, want 1", len(repos))
+	if native := len(slices.DeleteFunc(repos, func(r api.Repo) bool { return r.Path == "" })); native != 1 {
+		t.Errorf("native repos = %d, want 1", native)
 	}
 }
 
@@ -634,6 +634,7 @@ func TestContract(t *testing.T) {
 		"flush order":       contractFlushOrdersByGenerationUnderTheEpochFence,
 		"file read":         contractFileReadAndCommitParents,
 		"events and ids":    contractEventsSubscriptionsAndRepoIDs,
+		"list repos":        contractListReposAnswersWhatTheCredentialNames,
 	})
 }
 

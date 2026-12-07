@@ -71,9 +71,9 @@ func TestGitOIDCIdentityPushesBranchesAndNeverProtectedRefs(t *testing.T) {
 	for _, c := range []struct {
 		method, email string
 		want          int
-	}{{"POST", "admin@example.test", 201}, {"POST", "dev@example.test", 401}, {"GET", "admin@example.test", 401}} {
+	}{{"POST", "admin@example.test", 201}, {"POST", "dev@example.test", 401}, {"GET", "admin@example.test", 200}} {
 		if got := do(c.method, "/v1/repos", c.email); got != c.want {
-			t.Errorf("%s /v1/repos as %s = %d, want %d: only an administrator creates, and no identity reads the control plane", c.method, c.email, got, c.want)
+			t.Errorf("%s /v1/repos as %s = %d, want %d: only an administrator creates, and an administrator lists every repository", c.method, c.email, got, c.want)
 		}
 	}
 }

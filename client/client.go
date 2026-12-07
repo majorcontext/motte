@@ -489,11 +489,36 @@ func (c *Client) DeleteRepo(ctx context.Context, path string) (bool, error) {
 	return resp.StatusCode == http.StatusNoContent, nil
 }
 
-// Repos lists the repositories, newest first.
+// Repos lists the repositories that the credential names, newest first, in pages until the end.
 func (c *Client) Repos(ctx context.Context) ([]api.Repo, error) {
+	all := []api.Repo{}
+	for cursor := ""; ; {
+		page, next, err := c.ReposPage(ctx, cursor, 0)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, page...)
+		if next == "" {
+			return all, nil
+		}
+		cursor = next
+	}
+}
+
+// ReposPage returns up to limit of the repositories that the credential names, newest first, after cursor, and the
+// cursor of the next page, which is empty at the end. An empty cursor starts at the newest, and a zero limit takes the
+// default of the service.
+func (c *Client) ReposPage(ctx context.Context, cursor string, limit int) ([]api.Repo, string, error) {
+	q := url.Values{}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
 	var out api.Repos
-	err := c.do(ctx, http.MethodGet, "/v1/repos", nil, &out)
-	return out.Repos, err
+	err := c.do(ctx, http.MethodGet, "/v1/repos?"+q.Encode(), nil, &out)
+	return out.Repos, out.Cursor, err
 }
 
 // Repo returns one repository.

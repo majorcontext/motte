@@ -267,6 +267,7 @@ type DeleteRepoResponse struct {
 
 // Repo is one repository of the store.
 type Repo struct {
+	Repo      string `json:"repo"`
 	Path      string `json:"path"`
 	Name      string `json:"name"`
 	Owner     string `json:"owner"`
@@ -274,7 +275,8 @@ type Repo struct {
 }
 
 type Repos struct {
-	Repos []Repo `json:"repos"`
+	Repos  []Repo `json:"repos"`
+	Cursor string `json:"cursor"`
 }
 
 // CreateUserTokenRequest is the body of POST /v1/tokens. Scope is read or write with at least one repository text in

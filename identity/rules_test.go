@@ -1,6 +1,7 @@
 package identity_test
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/majorcontext/motte/identity"
@@ -52,5 +53,23 @@ func TestValidateAdmitsOnlyReadWriteAndAdmin(t *testing.T) {
 		if bad == nil {
 			t.Error("an invalid rule was accepted")
 		}
+	}
+}
+
+func TestNamesReturnsTheRepositoriesAndTheHighestScopeOfTheRulesThatMatch(t *testing.T) {
+	t.Parallel()
+	rules := identity.Rules{
+		{Principals: []string{"a@b.test"}, Repos: []string{"r1", "r2"}, Scope: identity.ScopeRead},
+		{Principals: []string{"@b.test"}, Repos: []string{"r2", "r3"}, Scope: identity.ScopeWrite},
+		{Principals: []string{"c@d.test"}, Repos: []string{"r9"}, Scope: identity.ScopeRead},
+		{Principals: []string{"a@b.test"}, Scope: identity.ScopeAdmin},
+	}
+	p := identity.Principal{Subject: "a@b.test", Email: "a@b.test", EmailVerified: true}
+	admin, scope, repos := rules.Names(p)
+	if !admin || scope != identity.ScopeWrite || !slices.Equal(repos, []string{"r1", "r2", "r3"}) {
+		t.Errorf("names = %v, %q, %v, want admin, write and r1 r2 r3", admin, scope, repos)
+	}
+	if admin, scope, repos := rules.Names(identity.Principal{Subject: "x"}); admin || scope != "" || len(repos) != 0 {
+		t.Errorf("a stranger names %v, %q, %v", admin, scope, repos)
 	}
 }

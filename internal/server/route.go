@@ -81,6 +81,16 @@ func (s *Server) handle(mux *http.ServeMux, pattern string, fn handlerFunc, scop
 // register is handle with the way that the route reads its credential. A route with a challenge answers a refused
 // credential with a WWW-Authenticate header of it.
 func (s *Server) register(mux *http.ServeMux, pattern string, fn handlerFunc, scopes []grant.Scope, authn authenticate, challenge string) {
+	s.serve(mux, pattern, fn, scopes, authn, challenge, false)
+}
+
+// registerNamed is register for a route that any credential may call and that answers by the repositories that the
+// credential names: the claims need not name a repository.
+func (s *Server) registerNamed(mux *http.ServeMux, pattern string, fn handlerFunc, scopes []grant.Scope, authn authenticate) {
+	s.serve(mux, pattern, fn, scopes, authn, "", true)
+}
+
+func (s *Server) serve(mux *http.ServeMux, pattern string, fn handlerFunc, scopes []grant.Scope, authn authenticate, challenge string, named bool) {
 	op := opName(pattern)
 	s.routes = append(s.routes, routeScopes{pattern: pattern, scopes: slices.Clone(scopes)})
 	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -111,7 +121,7 @@ func (s *Server) register(mux *http.ServeMux, pattern string, fn handlerFunc, sc
 				}
 			}
 		}()
-		c, err := s.auth(r, authn, scopes, challenge == "")
+		c, err := s.auth(r, authn, scopes, challenge == "", named)
 		if err == nil {
 			err = fn(sw, r, c)
 		}
@@ -130,7 +140,7 @@ func (s *Server) register(mux *http.ServeMux, pattern string, fn handlerFunc, sc
 // authenticate turns the credential of a request into claims.
 type authenticate func(r *http.Request) (grant.Claims, error)
 
-func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope, checkRepo bool) (call, error) {
+func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope, checkRepo, named bool) (call, error) {
 	claims, err := authn(r)
 	if err != nil {
 		return call{}, errUnauthorized
@@ -139,7 +149,7 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope,
 		return call{}, errWrongScope
 	}
 	c := call{claims: claims}
-	if claims.Scope == grant.ScopeOperator {
+	if claims.Scope == grant.ScopeOperator || named && claims.Scope != grant.ScopeNode {
 		return c, nil
 	}
 	if c.repo, err = store.ParseRepo(claims.Repo); err != nil {

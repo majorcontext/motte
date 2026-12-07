@@ -87,7 +87,7 @@ The store plane serves the node daemon and the jj backend. The control plane ser
 
 ### Routes and scopes
 
-A test compares this table with the routes that the service registers, so a route that changes its scopes or has no row fails the build. A route needs one of its scopes in a grant that the service trusts for that scope; a grant of another scope answers 403 `vcs_repo_forbidden`, and a grant that the service does not accept answers 401 `unauthorized`. `POST /v1/repos`, and the `git` routes, also accept a person (see Human identities). The scope `attach` belongs to the node daemon and no route of the service accepts it.
+A test compares this table with the routes that the service registers, so a route that changes its scopes or has no row fails the build. A route needs one of its scopes in a grant that the service trusts for that scope; a grant of another scope answers 403 `vcs_repo_forbidden`, and a grant that the service does not accept answers 401 `unauthorized`. `POST /v1/repos`, `GET /v1/repos` and the `git` routes also accept a person (see Human identities). The scope `attach` belongs to the node daemon and no route of the service accepts it.
 
 | Route | Scopes | Family |
 |---|---|---|
@@ -117,7 +117,7 @@ A test compares this table with the routes that the service registers, so a rout
 | `POST /v1/vcs/blobs/stream` | `node`, `read` | blobs |
 | `POST /v1/vcs/search` | `node`, `read` | search |
 | `POST /v1/repos` | `operator` | repos |
-| `GET /v1/repos` | `operator` | repos |
+| `GET /v1/repos` | `operator`, `read`, `write`, `merge`, `import`, `node` | repos |
 | `GET /v1/repos/{path}` | `operator` | repos |
 | `DELETE /v1/repos/{path}` | `operator` | repos |
 | `PUT /v1/workspaces/{id}/claim` | `operator` | workspaces |
@@ -390,7 +390,7 @@ Ordinary `git` clones, fetches and pushes a repository over HTTPS. The routes ne
 | Route | Scope |
 |---|---|
 | `POST /v1/repos` with `{id?, name, owner}` answers 201 with `{path}`. An `id` (8 to 64 characters of letters, digits, `_` and `-`) is an idempotency key: the path derives from it, a repeat with the same name and owner answers the same path, and a repeat with another name or owner answers 400 `invalid_body`. | `operator` |
-| `GET /v1/repos` lists repositories, newest first | `operator` |
+| `GET /v1/repos?cursor=<cursor>&limit=<n>` returns `{repos, cursor}`: the repositories that the credential names, newest first. A grant of any scope that the route lists names the one repository that it holds. A per-user token and a person that an OIDC rule maps name the repositories of the token or of the rules. An `operator` grant, an `admin` token and a person of an `admin` rule name every repository. The service adds no visibility rule: it reads only what the credential says. Each entry has `repo`, the repository text (`native:<path>` or the text of an imported repository, such as `gh:owner/name`). A native repository also has `path`, `name`, `owner` and `created_at`, and an imported repository has `repo` only, with the other fields empty, because the service keeps no record of it besides its packs. An imported repository is listed when it holds a manifest, and it sorts after every native repository, by its text. A native repository that was deleted, and a name that holds nothing, are not listed. An `operator` caller sees every native repository and every imported repository. `limit` defaults to 100 and is at most 1000, else 400 `invalid_body`. `cursor` is opaque: it is empty in the answer at the end of the list, and a malformed `cursor` answers 400 `invalid_body`. The service does not sign a cursor. A grant of the scope `node` is accepted only while its workspace is live. The service reads the repositories of an operator in one read of the store for each page, so the cost grows with the number of repositories. | `operator`, `read`, `write`, `merge`, `import`, `node` |
 | `GET /v1/repos/{path}` | `operator` |
 | `DELETE /v1/repos/{path}` deletes the repository and everything that it owns. It answers 202 with `{path, state: "deleting"}` while the delete runs, 204 when it has finished, and 404 `vcs_not_found` for a path that never named a repository. See Repository delete. A signed `operator` grant only: a person with the scope `admin` is refused. | `operator` |
 | `PUT /v1/workspaces/{id}/claim` with `{epoch, owner, repo}` returns `{epoch, op, snapshot}` | `operator` |
@@ -1005,7 +1005,7 @@ The swaps are not atomic across refs: the first failure stops the push, and the 
 
 ### Human identities
 
-A person uses `git` on the git routes with no grant in one of two ways, and neither needs a vendor. Each is an `identity.Verifier`, tried after the grant. A verifier gives an `identity.Principal` (`Subject`, `Email`, `EmailVerified`, `Exp`); `Rules.Match` or the record of a token gives the scope; the service turns the principal and the scope into the claims of a grant (`internal/access`). The packages `identity`, `identity/oidc` and `identity/usertoken` are public. The same rules apply to both: a person never holds `merge`, `operator`, `import` or `node`, never mints a grant and never reaches a route except git and repository creation. A `write` person pushes as a `write` grant does, so a protected ref refuses it (see Protected refs). A deployment that gives `write` protects the default branch of each repository, so that only the control plane lands it with a `merge` grant.
+A person uses `git` on the git routes with no grant in one of two ways, and neither needs a vendor. Each is an `identity.Verifier`, tried after the grant. A verifier gives an `identity.Principal` (`Subject`, `Email`, `EmailVerified`, `Exp`); `Rules.Match` or the record of a token gives the scope; the service turns the principal and the scope into the claims of a grant (`internal/access`). The packages `identity`, `identity/oidc` and `identity/usertoken` are public. The same rules apply to both: a person never holds `merge`, `operator`, `import` or `node`, never mints a grant and never reaches a route except git, repository creation and the list of repositories. A `write` person pushes as a `write` grant does, so a protected ref refuses it (see Protected refs). A deployment that gives `write` protects the default branch of each repository, so that only the control plane lands it with a `merge` grant.
 
 OIDC identity (`identity/oidc`). The service verifies a JWT from the issuer that `MOTTE_OIDC_ISSUER` names. It trusts no header that is not a valid JWT.
 
@@ -1017,7 +1017,7 @@ OIDC identity (`identity/oidc`). The service verifies a JWT from the issuer that
 Per-user tokens (`identity/usertoken`). They need no issuer. An administrator with an `operator` grant issues one with `POST /v1/tokens`, or `motte token create --principal P --scope S [--repo R]... [--ttl D]`. A person cannot issue one, whatever the identity.
 
 - A token is `mtu_` and 43 characters of base64url from 32 random bytes. The response shows it once. The service keeps the SHA-256 hex of it with the principal, the scope, the repositories, the expiry and the revocation time (`user_tokens`). The record has an ID `ut_<16 hex>`.
-- The scope is `read` or `write` with at least one repository, or `admin` with none. A token with `admin` creates a repository (`POST /v1/repos` accepts it as an `operator` grant) and nothing else. A token answers only for the repositories that it lists.
+- The scope is `read` or `write` with at least one repository, or `admin` with none. A token with `admin` creates a repository and lists every repository (`POST /v1/repos` and `GET /v1/repos` accept it as an `operator` grant) and nothing else. A token answers only for the repositories that it lists, and `GET /v1/repos` lists exactly those.
 - A token is accepted as `Authorization: Bearer <token>` or as the password of HTTP Basic, so `git clone https://user:<token>@host/git/<path>.git` works. A token that is unknown, revoked or past its expiry answers 401.
 - `motte token list` and `motte token revoke ID` call `GET /v1/tokens` and `DELETE /v1/tokens/{id}`.
 

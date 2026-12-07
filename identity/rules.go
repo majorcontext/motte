@@ -45,19 +45,8 @@ func (rs Rules) Validate() error {
 // and only a rule of scope admin answers it. The subject matches exactly. A verified email matches without case, and
 // a @domain principal matches the domain of a verified email.
 func (rs Rules) Match(p Principal, repo string) (scope string, ok bool) {
-	email, domain := "", ""
-	if i := strings.LastIndex(p.Email, "@"); p.EmailVerified && i >= 0 {
-		email, domain = strings.ToLower(p.Email), strings.ToLower(p.Email[i:])
-	}
 	for _, r := range rs {
-		if (repo == "") != (r.Scope == ScopeAdmin) || repo != "" && !slices.Contains(r.Repos, repo) ||
-			!slices.ContainsFunc(r.Principals, func(pr string) bool {
-				if pr == p.Subject && p.Subject != "" && !strings.HasPrefix(pr, "@") {
-					return true
-				}
-				pr = strings.ToLower(pr)
-				return email != "" && (pr == email || pr == domain)
-			}) {
+		if (repo == "") != (r.Scope == ScopeAdmin) || repo != "" && !slices.Contains(r.Repos, repo) || !r.matches(p) {
 			continue
 		}
 		if !ok || r.Scope == ScopeWrite {
@@ -65,4 +54,42 @@ func (rs Rules) Match(p Principal, repo string) (scope string, ok bool) {
 		}
 	}
 	return scope, ok
+}
+
+// Names returns what the rules say that p may reach without naming a repository: whether a rule of scope admin
+// matches p, the highest scope of the other rules that match p, and the repositories that those rules name, once each
+// and in the order of the rules.
+func (rs Rules) Names(p Principal) (admin bool, scope string, repos []string) {
+	for _, r := range rs {
+		if !r.matches(p) {
+			continue
+		}
+		if r.Scope == ScopeAdmin {
+			admin = true
+			continue
+		}
+		if scope == "" || r.Scope == ScopeWrite {
+			scope = r.Scope
+		}
+		for _, name := range r.Repos {
+			if !slices.Contains(repos, name) {
+				repos = append(repos, name)
+			}
+		}
+	}
+	return admin, scope, repos
+}
+
+func (r Rule) matches(p Principal) bool {
+	email, domain := "", ""
+	if i := strings.LastIndex(p.Email, "@"); p.EmailVerified && i >= 0 {
+		email, domain = strings.ToLower(p.Email), strings.ToLower(p.Email[i:])
+	}
+	return slices.ContainsFunc(r.Principals, func(pr string) bool {
+		if pr == p.Subject && p.Subject != "" && !strings.HasPrefix(pr, "@") {
+			return true
+		}
+		pr = strings.ToLower(pr)
+		return email != "" && (pr == email || pr == domain)
+	})
 }

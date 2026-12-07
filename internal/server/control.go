@@ -1,12 +1,21 @@
 package server
 
 import (
+	"cmp"
+	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/grant"
+	"github.com/majorcontext/motte/internal/access"
 	"github.com/majorcontext/motte/internal/repos"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/meta"
@@ -14,7 +23,10 @@ import (
 
 func (s *Server) registerControlPlane(mux *http.ServeMux) {
 	s.register(mux, "POST /v1/repos", s.createRepo, []grant.Scope{grant.ScopeOperator}, s.adminAuthenticate, "")
-	s.handle(mux, "GET /v1/repos", s.listRepos, grant.ScopeOperator)
+	s.registerNamed(mux, "GET /v1/repos", s.listRepos, []grant.Scope{grant.ScopeOperator, grant.ScopeRead, grant.ScopeWrite, grant.ScopeMerge, grant.ScopeImport, grant.ScopeNode}, func(r *http.Request) (grant.Claims, error) {
+		c, _, err := s.namer.Names(r)
+		return c, err
+	})
 	s.handle(mux, "GET /v1/repos/{path}", s.getRepo, grant.ScopeOperator)
 	s.handle(mux, "DELETE /v1/repos/{path}", s.deleteRepo, grant.ScopeOperator)
 	s.handle(mux, "PUT /v1/workspaces/{id}/claim", s.claim, grant.ScopeOperator)
@@ -28,7 +40,7 @@ func (s *Server) registerControlPlane(mux *http.ServeMux) {
 }
 
 func repoView(r meta.Repo) api.Repo {
-	return api.Repo{Path: r.Path, Name: r.Name, Owner: r.Owner, CreatedAt: r.CreatedAt.UTC().Format(time.RFC3339)}
+	return api.Repo{Repo: repos.Prefix + ":" + r.Path, Path: r.Path, Name: r.Name, Owner: r.Owner, CreatedAt: r.CreatedAt.UTC().Format(time.RFC3339)}
 }
 
 func (s *Server) createRepo(w http.ResponseWriter, r *http.Request, _ call) error {
@@ -96,14 +108,131 @@ func (s *Server) createRepoAgain(w http.ResponseWriter, r *http.Request, path, n
 	return nil
 }
 
+const (
+	reposDefault = 100
+	reposMax     = 1000
+)
+
+type repoCursor struct {
+	At   *int64 `json:"t"`
+	Path string `json:"p"`
+}
+
+type listedRepo struct {
+	at   int64
+	key  string
+	view api.Repo
+}
+
+func encodeRepoCursor(r listedRepo) string {
+	b, _ := json.Marshal(repoCursor{At: &r.at, Path: r.key})
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func decodeRepoCursor(text string) (at int64, key string, err error) {
+	if text == "" {
+		return math.MaxInt64, "", nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(text)
+	var c repoCursor
+	if err != nil || json.Unmarshal(b, &c) != nil || c.Path == "" || c.At == nil || *c.At < 0 {
+		return 0, "", errBody
+	}
+	return *c.At, c.Path, nil
+}
+
+func nativeListed(row meta.Repo) listedRepo {
+	view := repoView(row)
+	return listedRepo{at: row.CreatedAt.UnixMicro(), key: row.Path, view: view}
+}
+
+func importedListed(text string) listedRepo {
+	return listedRepo{key: text, view: api.Repo{Repo: text}}
+}
+
+func (s *Server) namedRepos(ctx context.Context, v access.Visible) ([]listedRepo, error) {
+	var out []listedRepo
+	if v.All {
+		rows, err := s.index.Repos(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			out = append(out, nativeListed(row))
+		}
+		texts, err := s.index.ManifestRepos(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, text := range texts {
+			if repo, err := store.ParseRepo(text); err == nil && repo.Prefix != repos.Prefix {
+				out = append(out, importedListed(text))
+			}
+		}
+	} else {
+		for _, name := range v.Repos {
+			repo, err := store.ParseRepo(name)
+			if err != nil || slices.ContainsFunc(out, func(l listedRepo) bool { return l.view.Repo == name }) {
+				continue
+			}
+			if repo.Prefix != repos.Prefix {
+				switch _, err := s.index.Manifest(ctx, name); {
+				case err == nil:
+					out = append(out, importedListed(name))
+				case !errors.Is(err, meta.ErrNotFound):
+					return nil, err
+				}
+				continue
+			}
+			row, err := s.index.Repo(ctx, repo.Path)
+			if errors.Is(err, meta.ErrNotFound) || errors.Is(err, meta.ErrRepoDeleted) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, nativeListed(row))
+		}
+	}
+	slices.SortFunc(out, func(a, b listedRepo) int {
+		if a.at != b.at {
+			return cmp.Compare(b.at, a.at)
+		}
+		return strings.Compare(b.key, a.key)
+	})
+	return out, nil
+}
+
 func (s *Server) listRepos(w http.ResponseWriter, r *http.Request, _ call) error {
-	rows, err := s.index.Repos(r.Context())
+	q := r.URL.Query()
+	afterAt, afterKey, err := decodeRepoCursor(q.Get("cursor"))
 	if err != nil {
 		return err
 	}
-	out := api.Repos{Repos: make([]api.Repo, len(rows))}
+	limit := reposDefault
+	if v := q.Get("limit"); v != "" {
+		if limit, err = strconv.Atoi(v); err != nil || limit < 1 || limit > reposMax {
+			return errBody
+		}
+	}
+	_, visible, err := s.namer.Names(r)
+	if err != nil {
+		return errUnauthorized
+	}
+	rows, err := s.namedRepos(r.Context(), visible)
+	if err != nil {
+		return err
+	}
+	rows = slices.DeleteFunc(rows, func(row listedRepo) bool {
+		return row.at > afterAt || row.at == afterAt && afterKey != "" && row.key >= afterKey
+	})
+	out := api.Repos{Repos: []api.Repo{}}
 	for i, row := range rows {
-		out.Repos[i] = repoView(row)
+		if i == limit {
+			out.Cursor = encodeRepoCursor(rows[i-1])
+			break
+		}
+		out.Repos = append(out.Repos, row.view)
 	}
 	s.writeJSON(w, http.StatusOK, out)
 	return nil

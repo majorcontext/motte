@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -59,5 +60,36 @@ func TestUserTokenAnswersOnlyItsRepositories(t *testing.T) {
 		if _, err := u.Authenticate(r, repo); !errors.Is(err, grant.ErrGrant) {
 			t.Errorf("repo %q: err = %v, want grant.ErrGrant", repo, err)
 		}
+	}
+}
+
+func TestNamesGivesTheRepositoriesThatEachCredentialNames(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_000_000, 0)
+	r, _ := http.NewRequest(http.MethodGet, "http://example.test/", nil)
+	h := access.Human{Verifier: fixed{Subject: "a@b.test", Exp: now.Add(time.Hour)}, Rules: identity.Rules{
+		{Principals: []string{"a@b.test"}, Repos: []string{"r1", "r2"}, Scope: identity.ScopeRead}}}
+	if c, v, err := h.Names(r); err != nil || v.All || !slices.Equal(v.Repos, []string{"r1", "r2"}) || c.Scope != grant.ScopeRead || c.Repo != "" {
+		t.Errorf("person: %+v %+v %v", c, v, err)
+	}
+	admin := access.Human{Verifier: fixed{Subject: "a@b.test", Exp: now.Add(time.Hour)}, Rules: identity.Rules{{Principals: []string{"a@b.test"}, Scope: identity.ScopeAdmin}}}
+	if c, v, err := admin.Names(r); err != nil || !v.All || c.Scope != grant.ScopeOperator {
+		t.Errorf("admin person: %+v %+v %v", c, v, err)
+	}
+	if _, _, err := (access.Human{Verifier: fixed{Subject: "x"}, Rules: identity.Rules{}}).Names(r); !errors.Is(err, grant.ErrGrant) {
+		t.Errorf("a person with no rule: %v", err)
+	}
+	tok, _, hash, _ := usertoken.New()
+	v := usertoken.Verifier{Now: func() time.Time { return now }, Token: func(*http.Request) string { return tok }, Store: store{hash: {Principal: "p", Scope: identity.ScopeWrite, Repos: []string{"r"}}}}
+	if c, vis, err := (access.UserToken{Verifier: v}).Names(r); err != nil || vis.All || !slices.Equal(vis.Repos, []string{"r"}) || c.Scope != grant.ScopeWrite {
+		t.Errorf("token: %+v %+v %v", c, vis, err)
+	}
+	v.Store = store{hash: {Principal: "p", Scope: identity.ScopeAdmin}}
+	if c, vis, err := (access.UserToken{Verifier: v}).Names(r); err != nil || !vis.All || c.Scope != grant.ScopeOperator {
+		t.Errorf("admin token: %+v %+v %v", c, vis, err)
+	}
+	chain := access.ChainNamers(nil, access.UserToken{Verifier: v})
+	if _, vis, err := chain.Names(r); err != nil || !vis.All {
+		t.Errorf("chain: %+v %v", vis, err)
 	}
 }
