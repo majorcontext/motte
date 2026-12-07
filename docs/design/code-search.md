@@ -209,6 +209,60 @@ The oracle has two limits. It uses the document check of zoekt, so it leaves out
 
 No candidate meets B1 p99 on the whole query set: a regular expression whose literals are in thousands of files must verify those files. B1 is therefore missed as written. re-define and lit-icase stay unmet for the trigram index until the feasibility step shows otherwise. A budget class for B1 needs a measure of verification cost (bytes that a query must verify at its limit), not only a candidate count; the feasibility step proposes one from its numbers, for the coordinator to accept.
 
+## Feasibility (plan step 1)
+
+The prototype ran on the read path of a real service: one `cmd/motte` server in the process of the benchmark, over SQLite and a filesystem bucket with the latency model, with the repository imported through `PUT /v1/vcs/packs`, the tree read through `GET /v1/vcs/tree-index`, and every blob, for the build and for verification, read through `POST /v1/vcs/blobs/stream` with a `read` grant (4 streams for each batch of 256). The index layers live in the same bucket, and the postings go through a range cache of 256 MiB. The B1 classes were fixed before this run. The code and the raw results are on the bookmark `scratch/search-feasibility`, which is never landed.
+
+### Linux tip, query set, 20 warm runs and 3 cold runs of each query (each cold run on a new service with empty caches)
+
+| Query | Class (verification bytes) | Exact | Warm p50 / p99 ms | Cold max ms | Candidates / verified |
+|---|---|---|---|---|---|
+| lit-common | V1 (4.3 MiB) | yes | 39.5 / 40.3 | 1,072 | 3,798 / 106 |
+| lit-mid | V1 (4.8 MiB) | yes | 44.6 / 45.4 | 1,072 | 1,435 / 108 |
+| lit-rare | V1 (6.6 MiB) | yes | 41.0 / 41.5 | 696 | 97 / 97 |
+| re-probe | V1 (4.6 MiB) | yes | 44.7 / 48.6 | 1,104 | 5,887 / 127 |
+| re-init | V1 (2.8 MiB) | yes | 93.4 / 95.3 | 957 | 8,881 / 129 |
+| path-lit | V1 (4.8 MiB) | yes | 42.0 / 44.7 | 1,131 | 1,190 / 100 |
+| nomatch | V1 (2.3 MiB) | yes | 21.0 / 22.1 | 489 | 4 / 4 |
+| short | V1 (0.8 MiB) | yes | 23.4 / 24.9 | 721 | 97,230 / 169 |
+| lit-icase | V2 (37.5 MiB) | yes | 514 / 532 | 2,596 | 328 / 133 |
+| re-define | V2 (91.5 MiB) | yes | 661 / 785 | 3,649 | 6,341 / 2,140 |
+| re-noliteral | V2 (19.1 MiB) | yes | 243 / 339 | 3,543 | 97,230 / 4,591 |
+| re-alt | V2 (48.6 MiB) | yes | 128 / 213 | 3,109 | 441 / 441 |
+
+| Budget | Fixed limit | Measured | Result |
+|---|---|---|---|
+| B1 V1 (8 queries, 160 warm runs) | p50 50 ms, p99 250 ms | p50 41.3 ms, p99 95.3 ms | met |
+| B1 V2 (4 queries, 80 warm runs) | p50 500 ms, p99 2 s | p50 480 ms, p99 785 ms | met, with 4 % margin at p50 |
+| B1 V3 | deadline 10 s, true prefix | no query of the set is V3 | not shown |
+| B2 V1 (24 cold runs) | p99 3 s | p50 0.90 s, p99 1.10 s (includes 0.2 s to open the layer) | met |
+| B2 V2 (12 cold runs) | p99 6 s | p50 3.1 s, p99 3.6 s | met |
+| B3 | 1.5x | 135 MB layer for 1.6 GiB of source: 0.080x | met |
+| B6 time | 10 min | 78.5 s for the full build over the blob stream | met |
+| B6 memory | 128 MiB of the service budget | postings held before a spill: 76 MiB peak; process heap peak 638 MiB, which counts garbage and the stream buffers; the prototype makes no reservation | not shown |
+| B4 | 256 MiB | reader state (dictionary and document table) 19.7 MiB; process heap peak of one query 18 to 625 MiB, which counts garbage; no reservation | reader met; request bound not shown |
+| B7 (tip) | exact | 12 of 12 queries, files, line numbers and match offsets | met |
+
+The searched files are 97,230; 63 are not searched (over 2 MiB or with a NUL byte), and 4 were refused by the trigram bound and stayed candidates.
+
+### Go, 500 first-parent commits as updates (`644e8ae2` to `78b766c9`)
+
+Each commit is imported as a pack, the ref moves, and the job reads the new tree index, diffs it against the old file list, streams the changed blobs, writes a delta layer and publishes it. After every update, the 12 queries run against the layers and the oracle.
+
+| Budget | Fixed limit | Measured | Result |
+|---|---|---|---|
+| B5 | p50 5 s, p99 30 s | from the ref move to the published layer: p50 363 ms, p99 615 ms, max 963 ms (changed paths p50 6, max 208) | met |
+| B7 (updates) | exact after each of 500 updates | 6,000 of 6,000 checks exact, through 71 merges of the delta layers | met |
+
+A merge ran after its publish and took p50 1.3 s, max 6.3 s; it grows with the paths changed since the base, because the prototype has no new-base rule.
+
+### Limits of this run
+
+- The oracle selects files without the index (every searched file of the tree), but it shares the line-mapping function of the prototype, so a fault in that function would not show. The suite of step 2 needs an oracle with its own line mapping.
+- The prototype implements no memory reservation, no meta-store state (the layer list is in memory), no new-base rule, and it spills runs to local files, not to the bucket. B4 for a request and B6 memory are therefore not shown.
+- One process, one replica, no concurrent queries. The blob decode of the service is the largest cost: on Go with no latency, 2.6 MiB of blobs took 20 to 27 ms through one stream.
+- The prototype stops at `limit` files with `complete` false even when no later file matches, so it need not verify the rest. The design says "complete is true when the answer holds every matching file"; this run uses the cheaper rule, which the route should adopt: `reason` `limit` whenever the answer has `limit` files.
+
 ## Recommendation
 
 Build a motte-native trigram index. Use the query planner of codesearch (`github.com/google/codesearch/index.RegexpQuery`, BSD-3-Clause, no dependencies) as a library. Do not use zoekt as a library, and do not fork it.
