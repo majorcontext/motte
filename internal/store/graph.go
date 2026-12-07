@@ -56,6 +56,20 @@ func commitRecord(sha gitpack.SHA, data []byte) (midx.Commit, bool) {
 	return c, haveTree && c.Tree != (gitpack.SHA{})
 }
 
+// CommitParents reads the parents of a commit object as the commit graph does: the leading tree and parent headers, and
+// no check of the identity headers. ok is false for a commit that a graph cannot record.
+func CommitParents(data []byte) (parents []gitpack.SHA, ok bool) {
+	c, ok := commitRecord(gitpack.SHA{}, data)
+	if !ok {
+		return nil, false
+	}
+	parents = make([]gitpack.SHA, len(c.Parents))
+	for i, p := range c.Parents {
+		parents[i] = p
+	}
+	return parents, true
+}
+
 // graphOf returns the graph records of the commits of objs, named by names, with generations.
 func (s *Service) graphOf(ctx context.Context, repo Repo, objs []gitpack.Object, names []gitpack.SHA) []midx.Commit {
 	var commits []midx.Commit

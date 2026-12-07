@@ -159,6 +159,32 @@ func TestBackfillNumbersTheFirstParentChainOfAnImportedHistory(t *testing.T) {
 	})
 }
 
+func TestBackfillNumbersACommitWithLateIdentityHeadersThatNoGraphHolds(t *testing.T) {
+	eachRunBackend(t, func(t *testing.T, l *landEnv) {
+		var o objSet
+		tree := o.tree(map[string]string{"a": "1"})
+		late := o.add(gitpack.Commit, []byte("tree "+tree+"\nparent "+l.root+"\ncommitter Grace <grace@example.com> 1600000001 +0200\nauthor Ada <ada@example.com> 1600000000 +0100\n\nlate\n"))
+		var objs []client.Object
+		for _, x := range o.objs {
+			objs = append(objs, client.Object{Type: x.Type.String(), Data: x.Data})
+		}
+		l.want(l.claim("ws1", 1, l.repo), 200, "")
+		if _, err := l.Client(l.nodeGrant("ws1", 1)).PutObjects(context.Background(), objs); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.merge.SwapRef(context.Background(), "main", l.tip("main").Generation, late); err != nil {
+			t.Fatal(err)
+		}
+		l.numbered(t, "main")
+		for range 3 {
+			<-l.PositionPasses
+		}
+		if got, err := l.positionOf("main", late); err != nil || got.N != 2 {
+			t.Errorf("position of the commit = %+v, %v, want 2: no graph holds a commit that the store received as an object", got, err)
+		}
+	})
+}
+
 func TestBackfillOfOneRefThatFailsDoesNotStopTheNextRefs(t *testing.T) {
 	eachRunBackend(t, func(t *testing.T, l *landEnv) {
 		ctx := context.Background()

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/land"
 	"github.com/majorcontext/motte/internal/refname"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/internal/typeid"
@@ -41,11 +40,11 @@ func parentsOf(ctx context.Context, rd *store.Reader, sha gitpack.SHA) ([]gitpac
 	if t != gitpack.Commit {
 		return nil, errNotFastForward
 	}
-	c, err := land.ParseCommit(data)
-	if err != nil {
-		return nil, err
+	parents, ok := store.CommitParents(data)
+	if !ok {
+		return nil, errNotFastForward
 	}
-	return c.Parents, nil
+	return parents, nil
 }
 
 // chainTo returns the commits after stop up to tip, oldest first. Every commit of the chain has exactly one parent, and
