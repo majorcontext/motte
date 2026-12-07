@@ -65,12 +65,17 @@ func randomDir(n *dirNode, r *rand.Rand) dirNode {
 
 func treeHistory(t *testing.T, w *world, r *rand.Rand, steps int) []gitpack.SHA {
 	t.Helper()
+	return treeHistorySized(t, w, r, steps, 4, 5, 6)
+}
+
+func treeHistorySized(t *testing.T, w *world, r *rand.Rand, steps, dirs, subs, files int) []gitpack.SHA {
+	t.Helper()
 	base := dirNode{}
-	for i := range 4 {
+	for i := range dirs {
 		sub := dirNode{}
-		for j := range 5 {
+		for j := range subs {
 			leaf := dirNode{}
-			for k := range 6 {
+			for k := range files {
 				leaf[fmt.Sprintf("f%d.js", k)] = strings.Repeat("x", 10+i+j+k)
 			}
 			sub[fmt.Sprintf("p%d", j)] = leaf
@@ -203,7 +208,7 @@ func TestTheMoveOfARefKeepsTheTreeIndexAndAFreshReaderReadsOneObject(t *testing.
 func TestTreeIndexesBuiltOnRequestStayAtTheRetentionBound(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	commits := treeHistory(t, w, rand.New(rand.NewPCG(4, 4)), 3*store.WalkRetention/2)
+	commits := treeHistorySized(t, w, rand.New(rand.NewPCG(4, 4)), 3*store.WalkRetention/2, 1, 2, 2)
 	svc := newService(w, w.spy)
 	count := func() int {
 		names, err := w.mem.List(t.Context(), "repos/native/", "", 10000)
@@ -235,9 +240,9 @@ func TestATreeWithVeryLongNamesGetsNoIndexAndTheMemoryStaysBounded(t *testing.T)
 	blob := gitpack.Object{Type: gitpack.Blob, Data: []byte("x")}
 	objs := []gitpack.Object{blob}
 	var top []treeindex.Entry
-	for i := range 100 {
+	for i := range 5 {
 		var es []treeindex.Entry
-		for j := range 1000 {
+		for j := range 300 {
 			es = append(es, treeindex.Entry{Name: fmt.Sprintf("%0230d", j) + fmt.Sprint(i), Mode: 0o100644, ID: gitpack.Hash(blob.Type, blob.Data)})
 		}
 		data := treeindex.TreeBytes(es)
@@ -250,8 +255,13 @@ func TestATreeWithVeryLongNamesGetsNoIndexAndTheMemoryStaysBounded(t *testing.T)
 	if _, err := w.svc.PutObjects(t.Context(), repo, objs); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.svc.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil }); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("an index of 25 MiB of tree objects: %v, want ErrNotFound", err)
+	low := newService(w, w.spy)
+	store.SetMaxTreeBytes(low, 256<<10)
+	if _, err := low.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil }); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("an index of 400 KB of tree objects under a bound of 256 KiB: %v, want ErrNotFound", err)
+	}
+	if _, err := w.svc.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil }); err != nil {
+		t.Fatalf("the index of the same trees under the default bound: %v", err)
 	}
 }
 

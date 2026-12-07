@@ -111,3 +111,7 @@ func ShrinkHeld(s *Service, repo Repo) bool { return s.shrinkHeld(repo, "compact
 func (s *Service) PutPackUnchecked(ctx context.Context, repo Repo, id string, idx, pack []byte) error {
 	return s.putPack(ctx, repo, id, idx, pack, nil, nil)
 }
+
+func SetTailLimits(s *Service, trigger, packs int) { s.tailMin, s.tailPacks = trigger, packs }
+
+func SetMaxTreeBytes(s *Service, n int64) { s.maxTreeBytes = n }

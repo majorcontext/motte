@@ -38,7 +38,7 @@ func (s *Service) compactTail(ctx context.Context, repo Repo) bool {
 	any := false
 	for range tailMaxRuns {
 		n, err := s.smallPacks(ctx, repo)
-		if err != nil || n < tailMinPacks {
+		if err != nil || n < s.tailMin {
 			return any
 		}
 		cctx, end := StartRootSpan(ctx, "vcs.tail_compact", attribute.Int("small_packs", n))
@@ -47,10 +47,10 @@ func (s *Service) compactTail(ctx context.Context, repo Repo) bool {
 		err = s.locked(cctx, repo, func() (err error) {
 			start := time.Now()
 			defer func() { held = time.Since(start) }()
-			if now, err := s.smallPacks(cctx, repo); err != nil || now < tailMinPacks {
+			if now, err := s.smallPacks(cctx, repo); err != nil || now < s.tailMin {
 				return err
 			}
-			did, err = s.compactBounded(cctx, repo, formatGit, tailMaxBytes, tailMaxPacks)
+			did, err = s.compactBounded(cctx, repo, formatGit, tailMaxBytes, s.tailPacks)
 			return err
 		})
 		end(err, attribute.Bool("compacted", did), attribute.Float64("lock_ms", float64(held)/1e6))

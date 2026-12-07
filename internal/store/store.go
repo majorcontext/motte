@@ -33,6 +33,7 @@ import (
 	"github.com/majorcontext/motte/internal/clock"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/midx"
+	"github.com/majorcontext/motte/internal/treeindex"
 	"github.com/majorcontext/motte/meta"
 )
 
@@ -178,8 +179,12 @@ type Service struct {
 	preKept    map[string]int
 	treeBuilds singleflight.Group
 	treeBuild  *semaphore.Weighted
-	preCtx     context.Context
-	preStop    context.CancelFunc
+	// tailMin and tailPacks are the trigger and the pack cap of the tail compaction, and maxTreeBytes the bound of the
+	// tree objects of an index; the tests of their limits lower them.
+	tailMin, tailPacks int
+	maxTreeBytes       int64
+	preCtx             context.Context
+	preStop            context.CancelFunc
 	// rflight bounds the bytes of the bucket reads that outlive the requests that began them.
 	rflight        *semaphore.Weighted
 	readBudget     int64
@@ -319,7 +324,7 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
 	preCtx, preStop := context.WithCancel(context.Background())
-	s := &Service{preCtx: preCtx, preStop: preStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
+	s := &Service{preCtx: preCtx, preStop: preStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
 	for _, o := range opts {
 		o(s)
 	}

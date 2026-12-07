@@ -15,7 +15,6 @@ const (
 	treeEntryCost      = 300
 	treeIndexFirstRead = 1 << 20
 	treeBuilders       = 2
-	maxTreeIndexBytes  = treeindex.MaxTreeBytes
 )
 
 func treeKey(repo Repo, tree gitpack.SHA) (string, error) {
@@ -136,11 +135,11 @@ func (s *Service) rememberTree(repo Repo, key string, b []byte) {
 	}()
 }
 
-// treeGrow reserves for a bulk read of trees and ends it once the trees hold more than maxTreeIndexBytes, so that the
+// treeGrow reserves for a bulk read of trees and ends it once the trees hold more than s.maxTreeBytes, so that the
 // index of a tree with very long names is not built.
-func treeGrow(ensure func(int64) error) func(int64) error {
+func (s *Service) treeGrow(ensure func(int64) error) func(int64) error {
 	return func(treeBytes int64) error {
-		if treeBytes > maxTreeIndexBytes {
+		if treeBytes > s.maxTreeBytes {
 			return ErrBulkStop
 		}
 		return ensure(8 * treeBytes)
@@ -186,7 +185,7 @@ func (s *Service) checked(tree gitpack.SHA, ts []treeindex.Tree) ([]byte, error)
 }
 
 func (s *Service) buildTreeIndex(ctx context.Context, repo Repo, tree gitpack.SHA, ensure func(int64) error) ([]byte, error) {
-	ts, err := s.TreeBulk(ctx, repo, tree, treeindex.MaxEntries+1, treeGrow(ensure))
+	ts, err := s.TreeBulk(ctx, repo, tree, treeindex.MaxEntries+1, s.treeGrow(ensure))
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +253,7 @@ func (s *Service) deriveTreeIndex(ctx context.Context, repo Repo, info CommitInf
 		entries += int64(len(t.Entries))
 	}
 	grown := func() error {
-		if treeBytes > maxTreeIndexBytes || entries > treeindex.MaxEntries {
+		if treeBytes > s.maxTreeBytes || entries > treeindex.MaxEntries {
 			return ErrNotFound
 		}
 		return ensure(max(8*treeBytes, entries*treeEntryCost) + 3*int64(len(pb)))
@@ -271,7 +270,7 @@ func (s *Service) deriveTreeIndex(ctx context.Context, repo Repo, info CommitInf
 		seen[id] = true
 		t, ok := known[id]
 		if !ok {
-			got, err := s.TreeBulk(ctx, repo, id, 1, treeGrow(ensure))
+			got, err := s.TreeBulk(ctx, repo, id, 1, s.treeGrow(ensure))
 			if err != nil || len(got) == 0 {
 				return err
 			}

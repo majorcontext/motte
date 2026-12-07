@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/store"
 )
 
 func landChain(t *testing.T, w *world, n int) gitpack.SHA {
@@ -21,23 +22,24 @@ func TestAJobAfterEachBatchOfLandsLeavesAWalkWithFewBucketReadsWithoutMaintenanc
 	t.Parallel()
 	w := newWorld(t)
 	svc := newService(w, w.spy)
+	store.SetTailLimits(svc, 4, 8)
 	var parent []gitpack.SHA
 	var tip gitpack.SHA
-	for i := range 400 {
+	for i := range 120 {
 		tip = extend(t, w, parent, i, 300)
 		parent = []gitpack.SHA{tip}
-		if i%16 == 15 {
+		if i%4 == 3 {
 			svc.KeepWalk(repo, "main", int64(i), tip)
 			svc.WaitKept()
 		}
 	}
 	fresh := newService(w, w.spy)
 	before := w.spy.reads.Load()
-	if got, err := fresh.CommitWalk(t.Context(), repo, tip, 399, 4<<20, nil); err != nil || len(got) != 399 {
+	if got, err := fresh.CommitWalk(t.Context(), repo, tip, 119, 4<<20, nil); err != nil || len(got) != 119 {
 		t.Fatalf("walk: %d commits, %v", len(got), err)
 	}
-	if reads := w.spy.reads.Load() - before; reads > 12 {
-		t.Fatalf("a walk of 399 commits after 400 lands and a job for each 16 made %d bucket reads, want at most 12: a read for each pack is the cost", reads)
+	if reads := w.spy.reads.Load() - before; reads > 16 {
+		t.Fatalf("a walk of 119 commits after 120 lands and a job for each 4 made %d bucket reads, want at most 16, not about 120: a read for each pack is the cost", reads)
 	}
 }
 
