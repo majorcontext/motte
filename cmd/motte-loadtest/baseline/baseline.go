@@ -1,4 +1,4 @@
-package main
+package baseline
 
 import (
 	"context"
@@ -375,7 +375,7 @@ type scenario struct {
 	run  func(ctx context.Context, h *harness, reps int) ([]measurement, error)
 }
 
-func runBaseline(ctx context.Context, args []string) error {
+func Run(ctx context.Context, args []string) error {
 	fs2 := flag.NewFlagSet("baseline", flag.ContinueOnError)
 	var f baselineFlags
 	var names, latency string

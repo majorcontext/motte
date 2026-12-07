@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/majorcontext/motte/client"
+	"github.com/majorcontext/motte/cmd/motte-loadtest/baseline"
 	"github.com/majorcontext/motte/grant"
 	"github.com/majorcontext/motte/signing"
 )
@@ -39,7 +40,7 @@ func main() {
 	case "serve":
 		err = runServe(ctx, os.Args[2:])
 	case "baseline":
-		err = runBaseline(ctx, os.Args[2:])
+		err = baseline.Run(ctx, os.Args[2:])
 	case "bench":
 		err = runBench(ctx, os.Args[2:])
 	default:
