@@ -3,6 +3,8 @@ package server_test
 import (
 	"context"
 	"errors"
+	"github.com/majorcontext/motte/internal/server/servertest"
+	"github.com/majorcontext/motte/internal/testhook"
 	"strings"
 	"testing"
 
@@ -12,10 +14,10 @@ import (
 
 const keptWalkSuffix = ".1000.4194304"
 
-func keptWalks(t *testing.T, e *env) []string {
+func keptWalks(t *testing.T, st testhook.Stack) []string {
 	t.Helper()
-	e.Settle()
-	names, err := e.Bucket.List(context.Background(), "", "", 10000)
+	st.Settle()
+	names, err := st.Bucket.List(context.Background(), "", "", 10000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,19 +42,19 @@ func TestAMoveOfTheDefaultBranchKeepsTheWalkOfTheNewTipOnEveryRoute(t *testing.T
 		if _, err := l.merge.SwapRef(ctx, "main", 1, c1); err != nil {
 			t.Fatal(err)
 		}
-		if got := keptWalks(t, l.env); !strings.Contains(strings.Join(got, " "), c1) {
+		if got := keptWalks(t, l.Stack); !strings.Contains(strings.Join(got, " "), c1) {
 			t.Fatalf("after a swap of main to %s the kept walks are %v", c1, got)
 		}
 		if _, err := l.land(l.merge, "main", c1, c2); err != nil {
 			t.Fatal(err)
 		}
-		if got := keptWalks(t, l.env); !strings.Contains(strings.Join(got, " "), c2) {
+		if got := keptWalks(t, l.Stack); !strings.Contains(strings.Join(got, " "), c2) {
 			t.Fatalf("after a land of %s the kept walks are %v", c2, got)
 		}
 		if _, err := l.merge.SwapRef(ctx, "feature", 0, c3); err != nil {
 			t.Fatal(err)
 		}
-		if got := keptWalks(t, l.env); strings.Contains(strings.Join(got, " "), c3) {
+		if got := keptWalks(t, l.Stack); strings.Contains(strings.Join(got, " "), c3) {
 			t.Fatalf("a move of a ref that is not the default branch kept a walk: %v", got)
 		}
 	})
@@ -77,7 +79,7 @@ func TestAFailedPrecomputeNeverFailsTheMoveOfTheRef(t *testing.T) {
 			if _, err := l.merge.SwapRef(context.Background(), "main", 1, c1); err != nil {
 				t.Fatalf("a swap of main whose walk cannot be kept: %v", err)
 			}
-			if got := keptWalks(t, l.env); len(got) != 0 {
+			if got := keptWalks(t, l.Stack); len(got) != 0 {
 				t.Fatalf("kept %v although every create of a walk failed", got)
 			}
 		})
@@ -92,12 +94,13 @@ var failWalkCreate = testserver.Faults{BucketCreate: func(_ context.Context, key
 }}
 
 func TestAGitPushOfTheDefaultBranchKeepsTheWalkOfTheNewTip(t *testing.T) {
-	g := newGitEnvOn(t, sqliteBackend)
-	writer := g.clone(g.WriteGrant(t, g.text))
-	g.commit(writer, "a.txt", "a")
-	g.git(writer, true, "push", "-q", "origin", "HEAD:main")
-	head := g.head(writer)
-	if got := keptWalks(t, g.env); !strings.Contains(strings.Join(got, " "), head) {
+	t.Parallel()
+	g := servertest.NewGitEnvOn(t, sqliteBackend)
+	writer := g.Clone(g.WriteGrant(t, g.Text))
+	g.Commit(writer, "a.txt", "a")
+	g.Git(writer, true, "push", "-q", "origin", "HEAD:main")
+	head := g.Head(writer)
+	if got := keptWalks(t, g.Stack); !strings.Contains(strings.Join(got, " "), head) {
 		t.Fatalf("after a push of main to %s the kept walks are %v", head, got)
 	}
 }

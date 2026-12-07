@@ -1,7 +1,8 @@
-package server_test
+package gitinterop
 
 import (
 	"context"
+	"github.com/majorcontext/motte/internal/server/servertest"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -12,40 +13,41 @@ import (
 )
 
 func TestLandedCommitsAreValidForGit(t *testing.T) {
-	g := newGitEnv(t)
+	t.Parallel()
+	g := servertest.NewGitEnv(t)
 	ctx := context.Background()
-	merge := g.Client(g.MergeGrant(t, g.text))
-	write := g.WriteGrant(t, g.text)
-	one, two := g.clone(write), g.clone(write)
-	root := g.head(one)
+	merge := g.Client(g.MergeGrant(t, g.Text))
+	write := g.WriteGrant(t, g.Text)
+	one, two := g.Clone(write), g.Clone(write)
+	root := g.Head(one)
 	for _, dir := range []string{one, two} {
 		if err := os.MkdirAll(filepath.Join(dir, "src", "deep"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	g.commit(one, "src/a.txt", "a")
-	g.git(one, true, "push", "-q", "origin", "HEAD:refs/heads/one")
-	g.commit(two, "src/b.txt", "b1")
-	g.commit(two, "src/deep/c.txt", "c")
-	g.commit(two, "src/b.txt", "b2")
-	g.git(two, true, "push", "-q", "origin", "HEAD:refs/heads/two")
-	headTwo := g.head(two)
+	g.Commit(one, "src/a.txt", "a")
+	g.Git(one, true, "push", "-q", "origin", "HEAD:refs/heads/one")
+	g.Commit(two, "src/b.txt", "b1")
+	g.Commit(two, "src/deep/c.txt", "c")
+	g.Commit(two, "src/b.txt", "b2")
+	g.Git(two, true, "push", "-q", "origin", "HEAD:refs/heads/two")
+	headTwo := g.Head(two)
 
-	first, err := merge.Land(ctx, g.text, api.LandRequest{Ref: "main", Base: root, Head: g.head(one)})
+	first, err := merge.Land(ctx, g.Text, api.LandRequest{Ref: "main", Base: root, Head: g.Head(one)})
 	if err != nil || !first.FastForward {
 		t.Fatalf("first land = %+v, %v", first, err)
 	}
-	second, err := merge.Land(ctx, g.text, api.LandRequest{Ref: "main", Base: root, Head: headTwo})
+	second, err := merge.Land(ctx, g.Text, api.LandRequest{Ref: "main", Base: root, Head: headTwo})
 	if err != nil || second.FastForward || len(second.Commits) != 3 || second.Commits[2].Old != headTwo {
 		t.Fatalf("second land = %+v, %v", second, err)
 	}
 
-	check := g.clone(g.readGrant(g.text))
-	g.git(check, true, "fsck", "--strict")
-	if got := g.head(check); got != second.Tip {
+	check := g.Clone(g.ReadToken(g.Text))
+	g.Git(check, true, "fsck", "--strict")
+	if got := g.Head(check); got != second.Tip {
 		t.Errorf("clone is at %s, want the landed tip %s", got, second.Tip)
 	}
-	history := strings.Split(g.git(check, true, "log", "--format=%s|%an <%ae> %cn <%ce>", "--first-parent"), "\n")
+	history := strings.Split(g.Git(check, true, "log", "--format=%s|%an <%ae> %cn <%ce>", "--first-parent"), "\n")
 	var subjects []string
 	for _, line := range history {
 		subjects = append(subjects, strings.SplitN(line, "|", 2)[0])

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"github.com/majorcontext/motte/internal/server/servertest"
 	"io"
 	"net"
 	"net/http"
@@ -77,7 +78,7 @@ func TestALargeBlobRoundTripsThroughTheBlobRoutes(t *testing.T) {
 		}
 	}
 	dir := t.TempDir()
-	(&gitEnv{env: e}).git(dir, true, "clone", "-q", "--filter=blob:none", strings.Replace(e.url, "http://", "http://git:"+e.readGrant(repoText)+"@", 1)+"/git/gh/acme/widgets.git", "c")
+	(&servertest.GitEnv{Env: servertest.EnvOf(t, e.Server)}).Git(dir, true, "clone", "-q", "--filter=blob:none", strings.Replace(e.url, "http://", "http://git:"+e.readGrant(repoText)+"@", 1)+"/git/gh/acme/widgets.git", "c")
 	if got, err := os.ReadFile(dir + "/c/big.bin"); err != nil || !bytes.Equal(got, big) {
 		t.Errorf("clone: %v, equal %v", err, bytes.Equal(got, big))
 	}

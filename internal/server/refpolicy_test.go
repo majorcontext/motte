@@ -5,14 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/majorcontext/motte/internal/server/servertest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/client"
 	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/testserver"
 )
 
 func TestProtectedRefsAdmitOnlyAMergeGrant(t *testing.T) {
@@ -113,7 +112,7 @@ func TestMergeGrantStaysInItsRepoAndCheckedKey(t *testing.T) {
 	refuses(t, err, client.ErrUnauthorized, 401)
 
 	e.want(e.claim("ws1", 1, repoText), 200, "")
-	bare := e.Client(mergeWithoutRefs(e.Server, repoText))
+	bare := e.Client(servertest.MergeWithoutRefs(e.Server, repoText))
 	_, err = bare.SwapRef(ctx, "main", 0, commitA)
 	refuses(t, err, client.ErrUnauthorized, 401)
 	refuses(t, bare.DeleteRef(ctx, "main", 1), client.ErrUnauthorized, 401)
@@ -122,13 +121,6 @@ func TestMergeGrantStaysInItsRepoAndCheckedKey(t *testing.T) {
 	if _, err := e.Client(e.nodeGrant("ws1", 1)).SwapRef(ctx, "feature/n", 0, commitA); err != nil {
 		t.Errorf("a node grant swap: %v", err)
 	}
-}
-
-// mergeWithoutRefs signs a merge grant that names no refs, which Mint refuses to make.
-func mergeWithoutRefs(s *testserver.Server, repo string) string {
-	payload := base64.RawURLEncoding.EncodeToString(fmt.Appendf(nil, `{"kid":%q,"scope":"merge","repo":%q,"exp":%d}`, s.Operator.Kid, repo, time.Now().Add(time.Minute).Unix()))
-	sign, _ := s.Operator.Key.Sign(grant.Context, []byte(payload))
-	return "mg1." + payload + "." + base64.RawURLEncoding.EncodeToString(sign)
 }
 
 func TestMainOfANewRepoIsNotProtected(t *testing.T) {
