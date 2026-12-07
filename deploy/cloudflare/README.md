@@ -83,6 +83,15 @@ The R2 token is an account-owned token (`cloudflare_account_token`), not a user-
 
 The Access application has two policies. The `allow` policy lets in `access_emails`. The `non_identity` policy lets in the service token, for a non-browser client that sends `CF-Access-Client-Id` and `CF-Access-Client-Secret`. The Access JWT of a service token has no `email` claim, so a rule of `MOTTE_OIDC_RULES` that matches `email` does not match it.
 
+A `motte-vfsd` daemon reaches the store through Access with the service token. Write the two outputs to a file with mode 0600 and name it in `MOTTE_VFS_HEADERS_FILE`:
+
+```
+CF-Access-Client-Id: <service_token_client_id>
+CF-Access-Client-Secret: <service_token_client_secret>
+```
+
+The daemon sends these lines on every store request and keeps its own `Authorization: Bearer` grant. Access lets the request in, and motte checks the grant, so the daemon also needs a `node` or `read` grant that a trusted key signed (`MOTTE_TRUSTED_KEYS`). A person's Access identity does not reach `/v1/vcs`.
+
 ## 2. Deploy d1proxy
 
 Put `d1_database_id` and `d1_database_name` in `d1proxy/wrangler.jsonc`, then:

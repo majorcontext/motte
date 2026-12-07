@@ -111,7 +111,11 @@ func (s *storeFlags) open(mode string) (*store.HTTPStore, gitpack.SHA, error) {
 	if err != nil {
 		return nil, sha, fmt.Errorf("-commit: %w", err)
 	}
-	return &store.HTTPStore{BaseURL: s.api, Grant: client.StaticGrant(grant), Client: &http.Client{Timeout: 2 * time.Minute}, Tel: s.telemetry(mode)}, sha, nil
+	headers, err := store.HeadersFromEnv()
+	if err != nil {
+		return nil, sha, err
+	}
+	return &store.HTTPStore{BaseURL: s.api, Grant: client.StaticGrant(grant), Client: &http.Client{Timeout: 2 * time.Minute}, Headers: headers, Tel: s.telemetry(mode)}, sha, nil
 }
 
 func runImport(ctx context.Context, args []string) error {
@@ -127,7 +131,11 @@ func runImport(ctx context.Context, args []string) error {
 	if *api == "" || *remote == "" || grant == "" {
 		return fmt.Errorf("-api, -remote and %s are required", volume.GrantEnv)
 	}
-	st := &store.HTTPStore{BaseURL: *api, Grant: client.StaticGrant(grant), Client: &http.Client{Timeout: 5 * time.Minute}}
+	headers, err := store.HeadersFromEnv()
+	if err != nil {
+		return err
+	}
+	st := &store.HTTPStore{BaseURL: *api, Grant: client.StaticGrant(grant), Client: &http.Client{Timeout: 5 * time.Minute}, Headers: headers}
 	if *depth == 0 {
 		sha, stats, err := importer.ImportHistory(ctx, st, *remote, *ref, func(format string, args ...any) { logger.Info(fmt.Sprintf(format, args...)) })
 		if err != nil {

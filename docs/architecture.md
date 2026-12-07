@@ -854,6 +854,8 @@ The packages under `internal/vfs` are the node daemon of the virtual workspace. 
 
 `HTTPStore` is the store client of the daemon. It is `client.Client` with the spans of the daemon, so it follows no redirect, trims a trailing `/` of the base URL, and matches errors with `errors.Is` on the sentinels of `client`. It answers a `vcs_repo_forbidden` answer with `ErrGrantRefused`, which no retry passes. A call has no budget of its own; the timeout of the HTTP client bounds it. A grant that fails to mint fails the call, and no request leaves with an empty token. A test drives `HTTPStore` against the real service.
 
+`HTTPStore.Headers` are extra request headers that go on every request that lacks them; the grant in `Authorization` is never replaced. `mount`, `mount-fskit` and `import` fill it from the file that `MOTTE_VFS_HEADERS_FILE` names: one `Name: value` per line, blank lines skipped, a line with no `:` or no name refused at start. The file holds the values, so the process list shows none. The client follows no redirect, so a header goes only to the host of `-api`. This is how a daemon reaches a store behind a proxy that checks a header of its own. The Cloudflare Worker with Access is one configuration: the file holds `CF-Access-Client-Id: <id>` and `CF-Access-Client-Secret: <secret>`, the outputs `service_token_client_id` and `service_token_client_secret` of the tofu module (see `deploy/cloudflare/README.md`). Access then passes the request and the service checks the grant as before.
+
 ### Commands
 
 | Command | Meaning |

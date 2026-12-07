@@ -53,6 +53,8 @@ type HTTPStore struct {
 	// A grant that fails fails the call.
 	Grant  client.GrantFunc
 	Client *http.Client
+	// Headers are added to every request that lacks them.
+	Headers http.Header
 	// Tel carries the correlation attributes and the logger of the spans and records the client writes.
 	Tel tel.Telemetry
 
@@ -108,6 +110,9 @@ func (s *HTTPStore) c() *client.Client {
 		}
 		if hc.Transport == nil {
 			hc.Transport = http.DefaultTransport
+		}
+		if len(s.Headers) > 0 {
+			hc.Transport = headerTransport{hc.Transport, s.Headers}
 		}
 		hc.Transport = countingTransport{hc.Transport, &s.calls}
 		s.cl = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&hc), client.WithBudget(0))
