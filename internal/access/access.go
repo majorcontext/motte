@@ -2,6 +2,8 @@
 package access
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"time"
@@ -18,6 +20,8 @@ type Authenticator interface {
 	Authenticate(r *http.Request, repo string) (grant.Claims, error)
 }
 
+var ErrDenied = fmt.Errorf("%w: the credential gives nothing on the repository", grant.ErrGrant)
+
 type chain []Authenticator
 
 // Chain returns an Authenticator that answers with the first claims that one of auths gives, and grant.ErrGrant when
@@ -33,10 +37,16 @@ func Chain(auths ...Authenticator) Authenticator {
 }
 
 func (c chain) Authenticate(r *http.Request, repo string) (grant.Claims, error) {
+	denied := false
 	for _, a := range c {
-		if cl, err := a.Authenticate(r, repo); err == nil {
+		cl, err := a.Authenticate(r, repo)
+		if err == nil {
 			return cl, nil
 		}
+		denied = denied || errors.Is(err, ErrDenied)
+	}
+	if denied {
+		return grant.Claims{}, ErrDenied
 	}
 	return grant.Claims{}, grant.ErrGrant
 }
@@ -54,7 +64,7 @@ func (h Human) Authenticate(r *http.Request, repo string) (grant.Claims, error) 
 	}
 	scope, ok := h.Rules.Match(p, repo)
 	if !ok {
-		return grant.Claims{}, grant.ErrGrant
+		return grant.Claims{}, ErrDenied
 	}
 	return humanClaims(scope, repo, p.Subject, p.Exp), nil
 }
@@ -64,8 +74,11 @@ type UserToken struct{ Verifier usertoken.Verifier }
 
 func (u UserToken) Authenticate(r *http.Request, repo string) (grant.Claims, error) {
 	rec, err := u.Verifier.Lookup(r)
-	if err != nil || (repo == "") != (rec.Scope == identity.ScopeAdmin) || repo != "" && !slices.Contains(rec.Repos, repo) {
+	if err != nil {
 		return grant.Claims{}, grant.ErrGrant
+	}
+	if (repo == "") != (rec.Scope == identity.ScopeAdmin) || repo != "" && !slices.Contains(rec.Repos, repo) {
+		return grant.Claims{}, ErrDenied
 	}
 	p := u.Verifier.Principal(rec)
 	return humanClaims(rec.Scope, repo, p.Subject, p.Exp), nil

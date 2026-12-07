@@ -309,5 +309,5 @@ func (s *Server) adminAuthenticate(r *http.Request) (grant.Claims, error) {
 	if c, err := s.bearer(r); err == nil {
 		return c, nil
 	}
-	return s.adminHuman.Authenticate(r, "")
+	return s.personAuth.Authenticate(r, "")
 }

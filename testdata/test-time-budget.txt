@@ -37,7 +37,8 @@ calibrate 0.037
 # The failed-ref backfill, late-identity-header and wide-merge tests each run on both backends: 2 servers and 1 schema each.
 # The search route tests start seven: the route off and on, the search contract on SQLite and PostgreSQL, the faults, load and deadline case, the deadline on a mock clock, and searches whose compile charges fill the budget.
 # The list of repositories contract runs on every backend: 5 servers.
-count internal/server servers 232
+# The person routes contract case starts one server with the identity, search and run options.
+count internal/server servers 233
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
