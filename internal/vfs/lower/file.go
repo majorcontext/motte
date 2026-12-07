@@ -41,7 +41,7 @@ func (n *Node) Open(ctx context.Context, flags uint32) (_ fs.FileHandle, _ uint3
 	if vw.isDir {
 		return nil, 0, syscall.EISDIR
 	}
-	bf, err := v.c.Open(ctx, vw.be, v.readAhead(p))
+	bf, err := v.openBlob(ctx, p, vw.be)
 	if err != nil {
 		return nil, 0, ioErrno(err)
 	}
@@ -129,7 +129,7 @@ func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64
 	if vw.isDir {
 		return nil, syscall.EISDIR
 	}
-	bf, err := v.c.Open(ctx, vw.be, v.readAhead(p))
+	bf, err := v.openBlob(ctx, p, vw.be)
 	if err != nil {
 		return nil, ioErrno(err)
 	}

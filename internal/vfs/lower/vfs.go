@@ -251,6 +251,12 @@ func (v *VFS) walkFiles(t *store.Tree, yield func(store.Entry) bool) bool {
 	return true
 }
 
+// openBlob opens the blob of the entry e at the base path p. The first open of a file fetches the small blobs of its
+// neighbours with it, so that a transport that opens the files of a directory pays one round trip, not one for each.
+func (v *VFS) openBlob(ctx context.Context, p string, e store.Entry) (store.BlobFile, error) {
+	return v.c.Open(ctx, e, v.readAhead(p))
+}
+
 // readAhead yields blobs worth fetching with the one at p: all files under the highest ancestor
 // directory whose subtree fits one batch, else the entries that follow p in depth-first order.
 func (v *VFS) readAhead(p string) func(yield func(store.Entry) bool) {

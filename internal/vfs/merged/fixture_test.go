@@ -8,6 +8,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,9 +26,13 @@ import (
 type memStore struct {
 	store.Store
 	blobs map[gitpack.SHA][]byte
+	calls *atomic.Int64
 }
 
 func (m memStore) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	if m.calls != nil {
+		m.calls.Add(1)
+	}
 	out := make([][]byte, len(shas))
 	for i, s := range shas {
 		b, ok := m.blobs[s]
@@ -69,9 +74,13 @@ func coldBase(t testing.TB, leaves map[string]string) *lower.VFS {
 }
 
 func buildBaseOf(t testing.TB, leaves map[string]string, sizes map[string]int64, cold bool) *lower.VFS {
+	return buildBaseCounted(t, leaves, sizes, cold, nil)
+}
+
+func buildBaseCounted(t testing.TB, leaves map[string]string, sizes map[string]int64, cold bool, calls *atomic.Int64) *lower.VFS {
 	t.Helper()
 	c := store.NewCache(nil, t.TempDir())
-	ms := memStore{blobs: map[gitpack.SHA][]byte{}}
+	ms := memStore{blobs: map[gitpack.SHA][]byte{}, calls: calls}
 	c.Store = ms
 	root := &dirNode{kids: map[string]*dirNode{}}
 	for p, body := range leaves {
@@ -138,7 +147,12 @@ type fx struct {
 
 func newFx(t *testing.T, leaves map[string]string) *fx {
 	t.Helper()
-	x := &fx{t: t, disk: upperstore.NewFakeDisk(), base: buildBase(t, leaves, nil), clk: quartz.NewMock(t)}
+	return newFxOn(t, buildBase(t, leaves, nil))
+}
+
+func newFxOn(t *testing.T, base *lower.VFS) *fx {
+	t.Helper()
+	x := &fx{t: t, disk: upperstore.NewFakeDisk(), base: base, clk: quartz.NewMock(t)}
 	x.open()
 	return x
 }

@@ -108,7 +108,7 @@ func (b *BaseFile) Close() error { b.f.Close(); return nil }
 
 // BaseOpen opens the blob of a file or symlink. The cache fetches it with the size and hash check of its name.
 func (v *VFS) BaseOpen(ctx context.Context, n BaseNode) (*BaseFile, error) {
-	f, err := v.c.Open(ctx, n.e, nil)
+	f, err := v.openBlob(ctx, n.path, n.e)
 	if err != nil {
 		return nil, err
 	}
