@@ -77,3 +77,12 @@ func (s *Service) KeepTreeIndexForTest(repo Repo, tree gitpack.SHA, b []byte) bo
 	key, err := treeKey(repo, tree)
 	return err == nil && s.createFenced(repo, key, b, "tree index")
 }
+
+// DeriveForTest derives the index of the tree of a commit with the reservation that ensure gives.
+func DeriveForTest(s *Service, repo Repo, commit gitpack.SHA, ensure func(int64) error) ([]byte, error) {
+	info, err := s.Commit(context.Background(), repo, commit, nil)
+	if err != nil {
+		return nil, err
+	}
+	return s.deriveTreeIndex(context.Background(), repo, info, ensure)
+}

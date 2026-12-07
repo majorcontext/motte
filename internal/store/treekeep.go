@@ -13,7 +13,7 @@ const (
 	treeEntryCost      = 300
 	treeIndexFirstRead = 1 << 20
 	treeBuilders       = 2
-	maxTreeIndexBytes  = 24 << 20
+	maxTreeIndexBytes  = treeindex.MaxTreeBytes
 )
 
 func treeKey(repo Repo, tree gitpack.SHA) (string, error) {
@@ -165,7 +165,7 @@ func (s *Service) checked(tree gitpack.SHA, ts []treeindex.Tree) ([]byte, error)
 	}
 	ix, err := treeindex.Open(b)
 	if err == nil {
-		_, err = ix.Trees(tree)
+		_, err = ix.Trees(tree, nil)
 	}
 	if err != nil {
 		s.logger.Warn("a tree index failed its own check", "error", err.Error())
@@ -218,8 +218,18 @@ func (s *Service) deriveTreeIndex(ctx context.Context, repo Repo, info CommitInf
 	if err := ensure(int64(ix.NumEntries())*treeEntryCost + 3*int64(len(pb))); err != nil {
 		return nil, err
 	}
-	old, err := ix.Trees(pinfo.Tree)
-	if err != nil {
+	nents := int64(ix.NumEntries())
+	var refused error
+	old, err := ix.Trees(pinfo.Tree, func(names int64) error {
+		refused = ensure(max(8*(names+29*nents), nents*treeEntryCost) + 3*int64(len(pb)))
+		return refused
+	})
+	switch {
+	case refused != nil:
+		return nil, refused
+	case errors.Is(err, treeindex.ErrTooBig):
+		return nil, ErrNotFound
+	case err != nil:
 		return nil, nil
 	}
 	known := make(map[gitpack.SHA]treeindex.Tree, len(old))

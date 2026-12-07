@@ -215,7 +215,7 @@ func (s *HTTPStore) TreeIndex(ctx context.Context, root gitpack.SHA) ([]*Tree, e
 		var ix *treeindex.Index
 		if ix, err = treeindex.Open(b); err == nil {
 			var ts []treeindex.Tree
-			if ts, err = ix.Trees(root); err == nil {
+			if ts, err = ix.Trees(root, nil); err == nil {
 				for _, t := range ts {
 					es := make([]Entry, len(t.Entries))
 					for i, e := range t.Entries {

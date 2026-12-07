@@ -61,7 +61,7 @@ func TestTheTreeIndexOfAMovedDefaultBranchIsKeptAndEqualsTheBulkTrees(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := ix.Trees(tree(c2))
+		got, err := ix.Trees(tree(c2), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

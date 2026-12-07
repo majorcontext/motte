@@ -22,7 +22,9 @@ const (
 	MaxObject = 32 << 20
 	// MaxEntries bounds the entries of an index, counted once for each place that a directory appears.
 	MaxEntries = 1 << 19
-	maxBlock   = 512
+	// MaxTreeBytes bounds the size of the tree objects of an index: the expanded names and 29 bytes of each entry.
+	MaxTreeBytes = 24 << 20
+	maxBlock     = 512
 	// BlockEntries is the entries that a block holds at least before the next directory starts a new block.
 	BlockEntries = 256
 	restart      = 16
@@ -64,7 +66,6 @@ func modeClass(m uint32) byte {
 
 var (
 	zenc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
-	zdec, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(8<<20))
 )
 
 // gitOrder sorts entries as a tree object does: a directory sorts as its name and a slash.
@@ -266,9 +267,84 @@ type block struct {
 	odds                          map[int]uint32
 }
 
-func readBlock(comp []byte) (*block, error) {
-	raw, err := zdec.DecodeAll(comp, nil)
+// frameSlack is what a decoder can pass its limit by before it refuses a frame: it checks the size after each block of
+// the frame, and a block is at most 128 KiB.
+const frameSlack = 256 << 10
+
+// oneFrame reports whether comp is exactly one frame, found from its block headers, so that no frame follows the first
+// one.
+func oneFrame(comp []byte, h zstd.Header) bool {
+	o := h.HeaderSize
+	for {
+		if o+3 > len(comp) {
+			return false
+		}
+		bh := uint32(comp[o]) | uint32(comp[o+1])<<8 | uint32(comp[o+2])<<16
+		o += 3
+		size := int(bh >> 3)
+		if bh>>1&3 != 1 {
+			o += size
+		} else {
+			o++
+		}
+		if bh&1 == 1 {
+			break
+		}
+	}
+	if h.HasCheckSum {
+		o += 4
+	}
+	return o == len(comp)
+}
+
+// blockClasses are the limits of the decoders of blocks: a decoder refuses to make more bytes than its limit from any
+// number of frames, so the limit that is charged is the most that a block can make.
+var blockClasses = []int64{64 << 10, 512 << 10, 4 << 20, maxBlockRaw}
+
+var blockDecoders = func() []*zstd.Decoder {
+	var out []*zstd.Decoder
+	for _, c := range blockClasses {
+		d, _ := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(uint64(c)))
+		out = append(out, d)
+	}
+	return out
+}()
+
+// inflate decompresses comp with the decoder of the smallest class that holds size bytes.
+func inflate(comp []byte, class int) ([]byte, error) {
+	raw, err := blockDecoders[class].DecodeAll(comp, nil)
 	if err != nil {
+		return nil, ErrCorrupt
+	}
+	return raw, nil
+}
+
+// maxBlockRaw bounds a block after decompression.
+const maxBlockRaw = 8 << 20
+
+// readBlock decompresses a block. The size after decompression is read from the frame header, when the frame has one
+// (the encoder omits it below about 1 KiB, and maxBlockRaw stands for it then). The charge is the limit of the decoder
+// class that holds that size, and is made before any byte is decompressed.
+func readBlock(comp []byte, charge func(raw int64) error) (*block, error) {
+	var h zstd.Header
+	if err := h.Decode(comp); err != nil || h.Skippable || h.HasFCS && h.FrameContentSize > maxBlockRaw || !oneFrame(comp, h) {
+		return nil, ErrCorrupt
+	}
+	size := int64(maxBlockRaw)
+	if h.HasFCS {
+		size = int64(h.FrameContentSize)
+	}
+	class := 0
+	for blockClasses[class] < size {
+		class++
+	}
+	if charge != nil {
+		if err := charge(blockClasses[class] + frameSlack); err != nil {
+			return nil, err
+		}
+	}
+	raw, err := inflate(comp, class)
+	if err != nil || h.HasFCS && int64(len(raw)) != size {
 		return nil, ErrCorrupt
 	}
 	n, k := binary.Uvarint(raw)
@@ -277,10 +353,10 @@ func readBlock(comp []byte) (*block, error) {
 	if k <= 0 || k2 <= 0 || k3 <= 0 || n == 0 || n > maxBlock {
 		return nil, ErrCorrupt
 	}
-	h := k + k2 + k3
+	hl := k + k2 + k3
 	g := (int(n) + restart - 1) / restart
-	b := &block{raw: raw, n: int(n), tab: h}
-	b.names = h + g*8
+	b := &block{raw: raw, n: int(n), tab: hl}
+	b.names = hl + g*8
 	b.modes = b.names + int(nl)
 	b.sizes = b.modes + int(n)
 	b.ids = b.sizes + int(sl)
@@ -413,6 +489,42 @@ func (d *block) entry(i int) Entry {
 	return e
 }
 
+// nameBytes is the total length of the names of the entries [a,z), read from the lengths in the block without making a
+// name.
+func (d *block) nameBytes(a, z int) (int64, bool) {
+	var total int64
+	for g := a / restart; g <= (z-1)/restart; g++ {
+		o := d.nameOff(g)
+		prev := 0
+		for i := g * restart; i < min((g+1)*restart, d.n); i++ {
+			var n int
+			if i%restart == 0 {
+				l, k := binary.Uvarint(d.raw[o:])
+				if k <= 0 || l > uint64(len(d.raw)) {
+					return 0, false
+				}
+				n, o = int(l), o+k+int(l)
+			} else {
+				sh, k := binary.Uvarint(d.raw[o:])
+				if k <= 0 || sh > uint64(prev) {
+					return 0, false
+				}
+				o += k
+				l, k := binary.Uvarint(d.raw[o:])
+				if k <= 0 || l > uint64(len(d.raw)) {
+					return 0, false
+				}
+				n, o = int(sh)+int(l), o+k+int(l)
+			}
+			prev = n
+			if i >= a && i < z {
+				total += int64(n)
+			}
+		}
+	}
+	return total, true
+}
+
 func (d *block) entries(a, z int) []Entry {
 	out := make([]Entry, 0, z-a)
 	var scratch [256]byte
@@ -484,7 +596,7 @@ func Open(b []byte) (ix *Index, err error) {
 	if ix.isDir, rest, ok = readBitVec(rest); !ok {
 		return nil, ErrCorrupt
 	}
-	if ix.ndirs == 0 || ix.dirOff.n != ix.ndirs+1 || ix.isDir.n != ix.nents || len(rest) < nblocks*8+4 {
+	if ix.ndirs == 0 || ix.dirOff.n != ix.ndirs+1 || ix.isDir.n != ix.nents || len(rest) < nblocks*8+4 || ix.checkDirs() != nil {
 		return nil, ErrCorrupt
 	}
 	for i := range nblocks {
@@ -498,6 +610,9 @@ func Open(b []byte) (ix *Index, err error) {
 	if int(ix.boff[nblocks]) != len(ix.data) {
 		return nil, ErrCorrupt
 	}
+	if nblocks > 0 && (ix.bstart[0] != 0 || int(ix.bstart[nblocks-1]) >= ix.nents) {
+		return nil, ErrCorrupt
+	}
 	for i := range nblocks {
 		if ix.boff[i] > ix.boff[i+1] || (i > 0 && ix.bstart[i] <= ix.bstart[i-1]) {
 			return nil, ErrCorrupt
@@ -506,8 +621,29 @@ func Open(b []byte) (ix *Index, err error) {
 	return ix, nil
 }
 
-func (ix *Index) block(i int) (*block, error) {
-	return readBlock(ix.data[ix.boff[i]:ix.boff[i+1]])
+// block reads block i and checks that it holds exactly the entries from its start to the start of the next block, so
+// that the blocks cover the entries once and a range of entries is not decoded again for each block that it meets.
+// checkDirs checks that the directories start at the first entry and end at the last one.
+func (ix *Index) checkDirs() error {
+	if ix.dirOff.Get(0) != 0 || int(ix.dirOff.Get(ix.ndirs)) != ix.nents {
+		return ErrCorrupt
+	}
+	return nil
+}
+
+func (ix *Index) block(i int, charge func(raw int64) error) (*block, error) {
+	b, err := readBlock(ix.data[ix.boff[i]:ix.boff[i+1]], charge)
+	if err != nil {
+		return nil, err
+	}
+	end := ix.nents
+	if i+1 < len(ix.bstart) {
+		end = int(ix.bstart[i+1])
+	}
+	if b.n != end-int(ix.bstart[i]) {
+		return nil, ErrCorrupt
+	}
+	return b, nil
 }
 
 func (ix *Index) blockOf(entry int) int {
@@ -517,12 +653,16 @@ func (ix *Index) blockOf(entry int) int {
 func (ix *Index) find(dir int, name string) (g int, b *block, i int, err error) {
 	lo, hi := int(ix.dirOff.Get(dir)), int(ix.dirOff.Get(dir+1))
 	for bi := ix.blockOf(lo); bi >= 0 && bi < len(ix.bstart) && int(ix.bstart[bi]) < hi; bi++ {
-		b, err := ix.block(bi)
+		b, err := ix.block(bi, nil)
 		if err != nil {
 			return 0, nil, 0, err
 		}
 		first := int(ix.bstart[bi])
-		if i := b.search(max(lo-first, 0), min(hi-first, b.n), name); i >= 0 {
+		a, z := max(lo-first, 0), min(hi-first, b.n)
+		if nb, ok := b.nameBytes(a, z); !ok || nb+29*int64(z-a) > MaxTreeBytes {
+			return 0, nil, 0, ErrCorrupt
+		}
+		if i := b.search(a, z, name); i >= 0 {
 			return first + i, b, i, nil
 		}
 	}
@@ -577,14 +717,19 @@ func (ix *Index) ReadDir(segs []string) (out []Entry, ok bool, err error) {
 func (ix *Index) readDir(dir int) ([]Entry, error) {
 	lo, hi := int(ix.dirOff.Get(dir)), int(ix.dirOff.Get(dir+1))
 	var out []Entry
+	var listed int64
 	for bi := ix.blockOf(lo); bi >= 0 && bi < len(ix.bstart) && int(ix.bstart[bi]) < hi; bi++ {
-		b, err := ix.block(bi)
+		b, err := ix.block(bi, nil)
 		if err != nil {
 			return nil, err
 		}
 		first := int(ix.bstart[bi])
 		a, z := max(lo-first, 0), min(hi-first, b.n)
 		if a < z {
+			nb, ok := b.nameBytes(a, z)
+			if listed += nb + 29*int64(z-a); !ok || listed > MaxTreeBytes {
+				return nil, ErrCorrupt
+			}
 			out = append(out, b.entries(a, z)...)
 		}
 	}
@@ -594,7 +739,7 @@ func (ix *Index) readDir(dir int) ([]Entry, error) {
 // Trees decodes every directory and checks the index against the root tree: each tree is rebuilt in the order of a
 // tree object and hashed from the leaves up, so every tree id in the index and the root must be the one that its
 // entries give. It returns the trees in breadth-first order with their entries in the order of the tree object.
-func (ix *Index) Trees(root gitpack.SHA) (trees []Tree, err error) {
+func (ix *Index) Trees(root gitpack.SHA, charge func(nameBytes int64) error) (trees []Tree, err error) {
 	defer func() {
 		if recover() != nil {
 			trees, err = nil, ErrCorrupt
@@ -605,6 +750,7 @@ func (ix *Index) Trees(root gitpack.SHA) (trees []Tree, err error) {
 	}
 	dirs := make([][]Entry, ix.ndirs)
 	cache := map[int]*block{}
+	var names int64
 	for d := range ix.ndirs {
 		lo, hi := int(ix.dirOff.Get(d)), int(ix.dirOff.Get(d+1))
 		if lo > hi || hi > ix.nents {
@@ -614,7 +760,12 @@ func (ix *Index) Trees(root gitpack.SHA) (trees []Tree, err error) {
 			b, ok := cache[bi]
 			if !ok {
 				var err error
-				if b, err = ix.block(bi); err != nil {
+				if b, err = ix.block(bi, func(raw int64) error {
+					if charge == nil {
+						return nil
+					}
+					return charge(names + raw)
+				}); err != nil {
 					return nil, err
 				}
 				cache = map[int]*block{bi: b}
@@ -622,6 +773,15 @@ func (ix *Index) Trees(root gitpack.SHA) (trees []Tree, err error) {
 			first := int(ix.bstart[bi])
 			a, z := max(lo-first, 0), min(hi-first, b.n)
 			if a < z {
+				nb, ok := b.nameBytes(a, z)
+				if names += nb; !ok || names+29*int64(ix.nents) > MaxTreeBytes {
+					return nil, ErrTooBig
+				}
+				if charge != nil {
+					if err := charge(names); err != nil {
+						return nil, err
+					}
+				}
 				dirs[d] = append(dirs[d], b.entries(a, z)...)
 			}
 		}

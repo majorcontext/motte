@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/gitpack"
@@ -189,7 +190,7 @@ func TestTheMoveOfARefKeepsTheTreeIndexAndAFreshReaderReadsOneObject(t *testing.
 	}
 	ix, err := treeindex.Open(b)
 	if err == nil {
-		_, err = ix.Trees(tree)
+		_, err = ix.Trees(tree, nil)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -278,5 +279,44 @@ func TestABuildThatFindsTheBudgetSpentFailsAtOnceAndWorksOnceMemoryIsFree(t *tes
 	release()
 	if _, err := w.svc.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil }); err != nil {
 		t.Fatalf("after the memory was freed: %v", err)
+	}
+}
+
+func TestADerivationChargesTheExpandedNamesBeforeItDecodesThem(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	long := strings.Repeat("p", 60000)
+	var es []treeindex.Entry
+	for i := range 256 {
+		es = append(es, treeindex.Entry{Name: fmt.Sprintf("%s%04d", long, i), Mode: 0o100644, ID: gitpack.Hash(gitpack.Blob, []byte{byte(i)})})
+	}
+	data := treeindex.TreeBytes(es)
+	parentTree := gitpack.Hash(gitpack.Tree, data)
+	obj, err := treeindex.Encode(parentTree, []treeindex.Tree{{ID: parentTree, Entries: es}}, time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !w.svc.KeepTreeIndexForTest(repo, parentTree, obj) {
+		t.Fatal("the parent index was not kept")
+	}
+	commit := func(tree gitpack.SHA, parent string) gitpack.Object {
+		body := fmt.Sprintf("tree %s\n%sauthor a <a@x> 1 +0000\ncommitter a <a@x> 1 +0000\n\nc\n", tree, parent)
+		return gitpack.Object{Type: gitpack.Commit, Data: []byte(body)}
+	}
+	p := commit(parentTree, "")
+	c := commit(gitpack.Hash(gitpack.Tree, []byte("another")), "parent "+gitpack.Hash(gitpack.Commit, p.Data).String()+"\n")
+	if _, err := w.svc.PutObjects(t.Context(), repo, []gitpack.Object{p, c}); err != nil {
+		t.Fatal(err)
+	}
+	var asked int64
+	_, err = store.DeriveForTest(w.svc, repo, gitpack.Hash(gitpack.Commit, c.Data), func(n int64) error {
+		asked = max(asked, n)
+		if n > 64<<20 {
+			return errors.New("the budget is spent")
+		}
+		return nil
+	})
+	if err == nil || asked < 8*15_000_000 {
+		t.Fatalf("derive = %v after it reserved %d bytes, want a refusal that follows a reservation for the expanded names", err, asked)
 	}
 }
