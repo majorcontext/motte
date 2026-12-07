@@ -253,7 +253,7 @@ var removedVariables = []struct{ name, use string }{
 
 // loadHedge reads MOTTE_GCS_HEDGE. Hedging is on by default. A number from an earlier release, a percent, is read as
 // off for 0 and as on for the rest, with a warning, and never stops the server.
-const compactionRemovedIn = "0.48"
+const compactionRemovedIn = "0.53"
 
 func loadMaintenance(getenv func(string) string, c *config) error {
 	switch getenv("MOTTE_MAINTENANCE") {

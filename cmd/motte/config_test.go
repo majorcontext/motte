@@ -176,7 +176,7 @@ func TestMaintenanceVariablesAndTheDeprecatedCompactionName(t *testing.T) {
 		if err == nil && (cfg.maintenance != c.on || len(cfg.warnings) != c.warnings) {
 			t.Errorf("%s: maintenance = %v, warnings = %q, want %v and %d", name, cfg.maintenance, cfg.warnings, c.on, c.warnings)
 		}
-		if err == nil && c.warnings > 0 && !strings.Contains(cfg.warnings[0], "0.48") {
+		if err == nil && c.warnings > 0 && !strings.Contains(cfg.warnings[0], "0.53") {
 			t.Errorf("%s: the warning does not name the removal release: %q", name, cfg.warnings[0])
 		}
 	}
