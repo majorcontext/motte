@@ -104,3 +104,17 @@ func TestMergeRefusesAWindowOverItsBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeDropsItsBuffersAtClose(t *testing.T) {
+	t.Parallel()
+	a := fixedStream{{{Entry: Entry{Path: "a"}}, {Entry: Entry{Path: "c"}}}}
+	b := fixedStream{{{Entry: Entry{Path: "b"}}}}
+	m := Merge(&a, &b).(*merged)
+	if w, err := m.Next(context.Background()); err != nil || len(w) != 3 {
+		t.Fatalf("merge: %v %v", w, err)
+	}
+	m.Close()
+	if m.out != nil || m.bufs != nil || m.in != nil {
+		t.Error("Close kept the buffers of the join")
+	}
+}

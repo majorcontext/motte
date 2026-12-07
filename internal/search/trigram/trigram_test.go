@@ -1,0 +1,687 @@
+package trigram_test
+
+import (
+	"context"
+	"crypto/sha1"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"reflect"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/majorcontext/motte/internal/bucket"
+	"github.com/majorcontext/motte/internal/bucket/mem"
+	"github.com/majorcontext/motte/internal/mtsx"
+	"github.com/majorcontext/motte/internal/search"
+	"github.com/majorcontext/motte/internal/search/scan"
+	"github.com/majorcontext/motte/internal/search/searchtest"
+	"github.com/majorcontext/motte/internal/search/trigram"
+)
+
+var keys atomic.Int64
+
+func job(store bucket.Store, pub trigram.Publisher, tree search.Tree, blobs search.Blobs) *trigram.Job {
+	return &trigram.Job{
+		Build:  trigram.Builder{Store: store, Blobs: blobs, Scratch: func() mtsx.Scratch { return &mtsx.MemScratch{} }, RunLimit: 64 << 10},
+		Pub:    pub,
+		Ref:    "main",
+		Tree:   tree,
+		Diff:   trigram.TreeDiff(tree),
+		NewKey: func() string { return fmt.Sprintf("layers/%d", keys.Add(1)) },
+	}
+}
+
+type adapter struct {
+	tree  search.Tree
+	blobs search.Blobs
+	store bucket.Store
+	mu    sync.Mutex
+	pubs  map[string]*trigram.MemPublisher
+	cur   *trigram.MemPublisher
+	gen   int64
+}
+
+func (a *adapter) Candidates(ctx context.Context, tree string, q *search.Query) (search.Stream, error) {
+	a.mu.Lock()
+	pub, ok := a.pubs[tree]
+	if !ok {
+		pub = &trigram.MemPublisher{}
+		a.pubs[tree], a.cur = pub, pub
+		if _, err := job(a.store, pub, a.tree, a.blobs).Update(ctx, tree, 1); err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+	}
+	a.mu.Unlock()
+	return (&trigram.Index{Store: a.store, Pub: pub, Ref: "main"}).Candidates(ctx, tree, q)
+}
+
+func (a *adapter) Update(ctx context.Context, tree string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.gen++
+	if _, err := job(a.store, a.cur, a.tree, a.blobs).Update(ctx, tree, a.gen+1); err != nil {
+		return err
+	}
+	a.pubs[tree] = a.cur
+	return nil
+}
+
+func TestTrigram(t *testing.T) {
+	t.Parallel()
+	searchtest.Run(t, func(_ *testing.T, tree search.Tree, blobs search.Blobs) search.Index {
+		return &adapter{tree: tree, blobs: blobs, store: mem.New(), pubs: map[string]*trigram.MemPublisher{}}
+	})
+}
+
+type source struct {
+	mu    sync.Mutex
+	trees map[string][]search.Entry
+	blobs map[string][]byte
+	skip  string
+	twice bool
+}
+
+type entries struct{ rest []search.Candidate }
+
+func (e *entries) Next(context.Context) ([]search.Candidate, error) {
+	n := min(len(e.rest), 100)
+	w := e.rest[:n]
+	e.rest = e.rest[n:]
+	return w, nil
+}
+
+func (e *entries) Close() {}
+
+func (s *source) Files(_ context.Context, tree string) (search.Stream, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var cs []search.Candidate
+	for _, e := range s.trees[tree] {
+		cs = append(cs, search.Candidate{Entry: e})
+	}
+	return &entries{rest: cs}, nil
+}
+
+func (s *source) Blobs(_ context.Context, ids []string, fn func(int, []byte) error) error {
+	s.mu.Lock()
+	skip, twice := s.skip, s.twice
+	s.mu.Unlock()
+	for i, id := range ids {
+		if id == skip {
+			continue
+		}
+		if err := fn(i, s.blobs[id]); err != nil {
+			return err
+		}
+		if twice {
+			if err := fn(i, s.blobs[id]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *source) add(files map[string]string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var es []search.Entry
+	for _, p := range slices.Sorted(maps.Keys(files)) {
+		id := fmt.Sprintf("%x", sha1.Sum([]byte(files[p])))
+		s.blobs[id] = []byte(files[p])
+		es = append(es, search.Entry{Path: p, Blob: id, Size: int64(len(files[p]))})
+	}
+	tree := fmt.Sprintf("%040x", len(s.trees)+1)
+	s.trees[tree] = es
+	return tree
+}
+
+func newSource() *source {
+	return &source{trees: map[string][]search.Entry{}, blobs: map[string][]byte{}}
+}
+
+func corpus(n int) map[string]string {
+	files := map[string]string{}
+	for i := range n {
+		files[fmt.Sprintf("d%d/f%04d.txt", i%7, i)] = fmt.Sprintf("alpha %d beta\nkappa_%d\n", i, i%13)
+	}
+	return files
+}
+
+var patterns = []search.Request{
+	{Pattern: `kappa_1\d*`, Regex: true, Limit: search.MaxLimit},
+	{Pattern: `(?:x|kappa_1)`, Regex: true, Limit: search.MaxLimit},
+	{Pattern: "beta", Limit: search.MaxLimit},
+}
+
+func answer(idx search.Index, src *source, tree string, req search.Request) (search.Result, error) {
+	q, err := search.Compile(req)
+	if err != nil {
+		return search.Result{}, err
+	}
+	s, err := idx.Candidates(context.Background(), tree, q)
+	if err != nil {
+		return search.Result{}, err
+	}
+	return search.Verify(context.Background(), src, nil, s, q, time.Time{})
+}
+
+func agrees(t *testing.T, idx search.Index, src *source, tree, what string) {
+	t.Helper()
+	for _, req := range patterns {
+		got, err := answer(idx, src, tree, req)
+		want, _ := answer(scan.New(src), src, tree, req)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s, %q: the index does not agree with a scan of the tree: %v", what, req.Pattern, err)
+		}
+	}
+}
+
+type crashing struct {
+	*trigram.MemPublisher
+	failSwap  func(retired []string) bool
+	delay     func()
+	swapCalls atomic.Int32
+}
+
+func (c *crashing) Swap(ctx context.Context, ref string, gen int64, next trigram.State, retired []string, notAfter time.Time) error {
+	c.swapCalls.Add(1)
+	if c.failSwap != nil && c.failSwap(retired) {
+		c.failSwap = nil
+		return errors.New("crashed before the publish")
+	}
+	if c.delay != nil {
+		c.delay()
+	}
+	return c.MemPublisher.Swap(ctx, ref, gen, next, retired, notAfter)
+}
+
+type failStore struct {
+	bucket.Store
+	creates atomic.Int32
+	at      atomic.Int32
+	early   error
+	before  func()
+	after   func()
+}
+
+func (f *failStore) CreateFrom(ctx context.Context, key string, r io.Reader) (bool, error) {
+	if f.early != nil {
+		return false, f.early
+	}
+	if n := f.creates.Add(1); n == f.at.Load() {
+		_, _ = io.Copy(io.Discard, r)
+		return false, errors.New("crashed while writing")
+	}
+	if f.before != nil {
+		f.before()
+	}
+	created, err := f.Store.CreateFrom(ctx, key, r)
+	if f.after != nil {
+		f.after()
+	}
+	return created, err
+}
+
+func TestCrashesLeaveTheOldStateAuthoritativeAndTheirFilesRetired(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	files := corpus(400)
+	store := &failStore{Store: mem.New()}
+	pub := &crashing{MemPublisher: &trigram.MemPublisher{}}
+	j := job(store, pub, src, src)
+	if _, err := j.Update(context.Background(), src.add(files), 1); err != nil {
+		t.Fatal(err)
+	}
+	merges, crashes := 0, 0
+	for step := 2; step <= 3*trigram.MergeAt; step++ {
+		files[fmt.Sprintf("d0/f%04d.txt", step)] = fmt.Sprintf("kappa_1%d changed %d\n", step, step)
+		delete(files, fmt.Sprintf("d1/f%04d.txt", step+100))
+		tree := src.add(files)
+		before, _ := pub.Load(context.Background(), "main")
+		switch step {
+		case 3:
+			pub.failSwap = func([]string) bool { return true }
+		case 5:
+			store.at.Store(store.creates.Load() + 1)
+		case 2 * trigram.MergeAt:
+			pub.failSwap = func(retired []string) bool { return len(retired) > 1 }
+		case 2*trigram.MergeAt + 2:
+			pub.failSwap = func(retired []string) bool { return false }
+			store.at.Store(-1)
+		}
+		out, err := j.Update(context.Background(), tree, int64(step))
+		after, _ := pub.Load(context.Background(), "main")
+		if err != nil {
+			crashes++
+			if after.Generation != before.Generation || out.Published || len(out.Retired) != 0 {
+				t.Fatalf("step %d: a failed update changed the state or retired %v", step, out.Retired)
+			}
+			onlyNamed(t, pub, store, step)
+			agrees(t, &trigram.Index{Store: store, Pub: pub, Ref: "main"}, src, before.Tree, fmt.Sprintf("step %d after a crash", step))
+			continue
+		}
+		if out.Merged {
+			merges++
+		}
+		onlyNamed(t, pub, store, step)
+		agrees(t, &trigram.Index{Store: store, Pub: pub, Ref: "main"}, src, tree, fmt.Sprintf("step %d", step))
+	}
+	if merges < 2 || crashes < 3 {
+		t.Errorf("%d merges and %d crashes, want at least 2 and 3", merges, crashes)
+	}
+}
+
+func onlyNamed(t *testing.T, pub *crashing, store bucket.Store, step int) {
+	t.Helper()
+	if _, err := pub.Collect(context.Background(), store, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := pub.Load(context.Background(), "main")
+	named := map[string]bool{}
+	for _, l := range st.Layers {
+		named[l.Key] = true
+	}
+	stored, err := store.List(context.Background(), "layers/", "", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range stored {
+		if !named[k] {
+			t.Errorf("step %d: %s stays after the collector, and the state does not name it", step, k)
+		}
+	}
+	if len(stored) != len(st.Layers) {
+		t.Errorf("step %d: %d layer files for a state of %d layers", step, len(stored), len(st.Layers))
+	}
+}
+
+func TestTwoMovesThatRaceKeepTheIndexOfTheTreeThatItNames(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	files := corpus(200)
+	store, pub := mem.New(), &trigram.MemPublisher{}
+	if _, err := job(store, pub, src, src).Update(context.Background(), src.add(files), 1); err != nil {
+		t.Fatal(err)
+	}
+	files["d0/f0001.txt"] = "kappa_1 b\n"
+	b := src.add(files)
+	files["d1/f0002.txt"] = "kappa_1 c\n"
+	delete(files, "d2/f0003.txt")
+	c := src.add(files)
+	var wg sync.WaitGroup
+	for i, tree := range []string{b, c} {
+		wg.Go(func() {
+			for {
+				_, err := job(store, pub, src, src).Update(context.Background(), tree, int64(i+2))
+				if !errors.Is(err, trigram.ErrConflict) {
+					if err != nil {
+						t.Error(err)
+					}
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	st, _ := pub.Load(context.Background(), "main")
+	if st.Tree != c {
+		t.Errorf("the state names %s after the newer move to %s", st.Tree, c)
+	}
+	agrees(t, &trigram.Index{Store: store, Pub: pub, Ref: "main"}, src, st.Tree, "after two racing moves")
+	if out, err := job(store, pub, src, src).Update(context.Background(), b, 2); err != nil || out.Published {
+		t.Errorf("a stale move published: %v", err)
+	}
+}
+
+func TestLimitsDecideBetweenADeltaAMergeAndABase(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	files := corpus(300)
+	store, pub := mem.New(), &trigram.MemPublisher{}
+	j := job(store, pub, src, src)
+	j.Limits = trigram.Limits{MergeAt: 3, MaxDiff: 5, MaxHidden: 12}
+	if _, err := j.Update(context.Background(), src.add(files), 1); err != nil {
+		t.Fatal(err)
+	}
+	type want struct{ base, merged bool }
+	for step, w := range []want{{}, {}, {false, true}, {}, {base: true}, {}, {base: true}} {
+		n := 1
+		switch step {
+		case 4:
+			n = 6
+		case 6:
+			n = 140
+		}
+		for i := range n {
+			files[fmt.Sprintf("d%d/f%04d.txt", i%7, (i*7+step)%300)] = fmt.Sprintf("kappa_1 step %d %d\n", step, i)
+		}
+		tree := src.add(files)
+		out, err := j.Update(context.Background(), tree, int64(step+2))
+		if err != nil || out.Base != w.base || out.Merged != w.merged {
+			t.Fatalf("step %d: base %v merged %v, want %+v: %v", step, out.Base, out.Merged, w, err)
+		}
+		agrees(t, &trigram.Index{Store: store, Pub: pub, Ref: "main"}, src, tree, fmt.Sprintf("limits step %d", step))
+	}
+}
+
+func TestBadBlobCallbacksAndUploadsPublishNothing(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	tree := src.add(corpus(30))
+	for name, setup := range map[string]func(*source, *failStore){
+		"missing":   func(s *source, _ *failStore) { s.skip = s.trees[tree][3].Blob },
+		"twice":     func(s *source, _ *failStore) { s.twice = true },
+		"cancelled": func(_ *source, f *failStore) { f.early = context.Canceled },
+	} {
+		s := &source{trees: src.trees, blobs: src.blobs}
+		store := &failStore{Store: mem.New()}
+		setup(s, store)
+		pub := &trigram.MemPublisher{}
+		_, err := job(store, pub, s, s).Update(context.Background(), tree, 1)
+		st, _ := pub.Load(context.Background(), "main")
+		if err == nil || st.Generation != 0 || (name == "cancelled" && !errors.Is(err, context.Canceled)) {
+			t.Errorf("%s: %v, generation %d", name, err, st.Generation)
+		}
+	}
+}
+
+func TestADamagedLayerIsRefused(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	tree := src.add(corpus(50))
+	store, pub := mem.New(), &trigram.MemPublisher{}
+	if _, err := job(store, pub, src, src).Update(context.Background(), tree, 1); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := pub.Load(context.Background(), "main")
+	st.Layers[0].ID.Checksum++
+	if err := pub.Swap(context.Background(), "main", st.Generation, st, nil, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := answer(&trigram.Index{Store: store, Pub: pub, Ref: "main"}, src, tree, patterns[0]); !errors.Is(err, mtsx.ErrCorrupt) {
+		t.Errorf("a layer that the state does not name: %v", err)
+	}
+}
+
+type budget struct {
+	mu                sync.Mutex
+	limit, held, peak int64
+}
+
+func (b *budget) charge(n int64) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n > 0 && b.held+n > b.limit {
+		return errors.New("over budget")
+	}
+	b.held += n
+	b.peak = max(b.peak, b.held)
+	return nil
+}
+
+func TestQueriesStayInsideTheirBudget(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	files := corpus(3000)
+	tree := src.add(files)
+	store, pub := mem.New(), &trigram.MemPublisher{}
+	j := job(store, pub, src, src)
+	b := &budget{limit: 256 << 20}
+	j.Build.Charge = b.charge
+	if _, err := j.Update(context.Background(), tree, 1); err != nil || b.held != 0 {
+		t.Fatalf("base: %v, held %d", err, b.held)
+	}
+	files["d0/f0000.txt"] = "kappa_1 x\n"
+	next := src.add(files)
+	if _, err := j.Update(context.Background(), next, 2); err != nil || b.held != 0 {
+		t.Fatalf("delta: %v, held %d", err, b.held)
+	}
+	agrees(t, &trigram.Index{Store: store, Pub: pub, Ref: "main", PostingCap: 4}, src, next, "postings over their cap")
+	for _, limit := range []int64{1 << 10, 64 << 10, 4 << 20, 16 << 20} {
+		qb := &budget{limit: limit}
+		idx := &trigram.Index{Store: store, Pub: pub, Ref: "main", Charge: qb.charge}
+		for _, req := range patterns {
+			got, err := answer(idx, src, next, req)
+			want, _ := answer(scan.New(src), src, next, req)
+			if (err == nil && !reflect.DeepEqual(got, want)) || qb.held != 0 || qb.peak > limit {
+				t.Errorf("budget %d, %q: %v, held %d, peak %d", limit, req.Pattern, err, qb.held, qb.peak)
+			}
+		}
+	}
+}
+
+func TestAMalformedStateIsRefused(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	tree := src.add(corpus(20))
+	store, pub := mem.New(), &trigram.MemPublisher{}
+	if err := pub.Swap(context.Background(), "main", 0, trigram.State{Tree: tree, RefGen: 1}, nil, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := answer(&trigram.Index{Store: store, Pub: pub, Ref: "main"}, src, tree, patterns[0]); !errors.Is(err, mtsx.ErrCorrupt) {
+		t.Errorf("query of a state with no layers: %v", err)
+	}
+	if out, err := job(store, pub, src, src).Update(context.Background(), tree, 2); !errors.Is(err, mtsx.ErrCorrupt) || out.Published {
+		t.Errorf("job over a state with no layers: %v, published %v", err, out.Published)
+	}
+}
+
+func TestTheNamedPathLimitHoldsAcrossDeltasAndMerges(t *testing.T) {
+	t.Parallel()
+	for _, mergeAt := range []int{8, 2} {
+		src := newSource()
+		files := corpus(100)
+		store, pub := mem.New(), &trigram.MemPublisher{}
+		j := job(store, pub, src, src)
+		j.Limits = trigram.Limits{MergeAt: mergeAt, MaxHidden: 6}
+		if _, err := j.Update(context.Background(), src.add(files), 1); err != nil {
+			t.Fatal(err)
+		}
+		for step, n := range []int{3, 3, 1} {
+			for i := range n {
+				files[fmt.Sprintf("d%d/f%04d.txt", i, step*10+i)] = fmt.Sprintf("kappa_1 %d %d\n", step, i)
+			}
+			before, _ := pub.Load(context.Background(), "main")
+			named := 0
+			for _, l := range before.Layers[1:] {
+				named += l.Names
+			}
+			out, err := j.Update(context.Background(), src.add(files), int64(step+2))
+			if err != nil || out.Base != (named+n > 6) {
+				t.Errorf("merge at %d, step %d: %d named and %d changes gave base %v: %v", mergeAt, step, named, n, out.Base, err)
+			}
+		}
+	}
+}
+
+func TestJobsStayInsideTheirBudget(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	files := corpus(200)
+	base := src.add(files)
+	for i := range 40 {
+		files[fmt.Sprintf("d%d/f%04d.txt", i%7, i)] = fmt.Sprintf("kappa_1 moved %d\n", i)
+	}
+	next := src.add(files)
+	for _, limit := range []int64{64 << 10, 4 << 20, 5 << 20, 6 << 20, 8 << 20, 64 << 20} {
+		for _, mergeAt := range []int{8, 1} {
+			store, pub := mem.New(), &trigram.MemPublisher{}
+			if _, err := job(store, pub, src, src).Update(context.Background(), base, 1); err != nil {
+				t.Fatal(err)
+			}
+			b := &budget{limit: limit}
+			j := job(store, pub, src, src)
+			j.Build.Charge, j.Limits = b.charge, trigram.Limits{MergeAt: mergeAt}
+			out, err := j.Update(context.Background(), next, 2)
+			st, _ := pub.Load(context.Background(), "main")
+			if b.held != 0 || b.peak > limit || (err != nil && (out.Published || st.Tree != base)) || (err == nil && st.Tree != next) {
+				t.Errorf("budget %d, merge at %d: %v, held %d, peak %d, state %s", limit, mergeAt, err, b.held, b.peak, st.Tree)
+			}
+		}
+	}
+}
+
+func TestTheCollectorSparesTheFilesOfARunningJob(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	files := corpus(60)
+	first := src.add(files)
+	files["d0/f0000.txt"] = "kappa_1 moved\n"
+	second := src.add(files)
+	for _, when := range []string{"before", "after"} {
+		store := &failStore{Store: mem.New()}
+		pub := &crashing{MemPublisher: &trigram.MemPublisher{}}
+		collect := func() {
+			if _, err := pub.Collect(context.Background(), store, time.Now().Add(-time.Minute)); err != nil {
+				t.Error(err)
+			}
+		}
+		if when == "before" {
+			store.before = collect
+		} else {
+			store.after = collect
+		}
+		if _, err := job(store, pub, src, src).Update(context.Background(), first, 1); err != nil {
+			t.Fatal(err)
+		}
+		agrees(t, &trigram.Index{Store: store, Pub: pub, Ref: "main"}, src, first, "collected "+when+" the upload")
+		pub.failSwap = func([]string) bool { return true }
+		if _, err := job(store, pub, src, src).Update(context.Background(), second, 2); err == nil {
+			t.Fatal("the swap did not fail")
+		}
+		onlyNamed(t, pub, store, 2)
+	}
+	var mu sync.Mutex
+	clock := time.Now()
+	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	store := mem.New()
+	pub := &crashing{MemPublisher: &trigram.MemPublisher{Now: now}}
+	j := job(store, pub, src, src)
+	j.Diff, j.Deadline, j.Now = nil, time.Minute, now
+	if _, err := j.Update(context.Background(), first, 1); err != nil {
+		t.Fatal(err)
+	}
+	pub.delay = func() { mu.Lock(); clock = clock.Add(2 * time.Minute); mu.Unlock() }
+	if out, err := j.Update(context.Background(), second, 2); !errors.Is(err, trigram.ErrDeadline) || out.Published {
+		t.Errorf("a swap delayed past the deadline: %v, published %v", err, out.Published)
+	}
+	pub.delay = nil
+	if _, err := pub.Collect(context.Background(), store, now()); err != nil {
+		t.Fatal(err)
+	}
+	onlyNamed(t, pub, store, 3)
+	late := &failStore{Store: store}
+	late.before = func() {
+		mu.Lock()
+		clock = clock.Add(3 * time.Minute)
+		mu.Unlock()
+		if _, err := pub.Collect(context.Background(), store, now().Add(-2*time.Minute)); err != nil {
+			t.Error(err)
+		}
+	}
+	j.Build.Store = late
+	if out, err := j.Update(context.Background(), second, 3); !errors.Is(err, trigram.ErrDeadline) || out.Published {
+		t.Errorf("an upload that ends after the grace: %v, published %v", err, out.Published)
+	}
+	late.before = nil
+	onlyNamed(t, pub, store, 4)
+	retires := 0
+	pub.Fail = func([]string) error {
+		if retires++; retires == 2 {
+			return errors.New("crashed after the upload committed")
+		}
+		return nil
+	}
+	late.before = func() {
+		mu.Lock()
+		clock = clock.Add(3 * time.Minute)
+		mu.Unlock()
+		if _, err := pub.Collect(context.Background(), store, now().Add(-2*time.Minute)); err != nil {
+			t.Error(err)
+		}
+	}
+	if _, err := j.Update(context.Background(), second, 4); !errors.Is(err, trigram.ErrDeadline) {
+		t.Errorf("a crash after a late upload: %v", err)
+	}
+	late.before, pub.Fail = nil, nil
+	if _, err := pub.Collect(context.Background(), store, now().Add(-2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	onlyNamed(t, pub, store, 5)
+	agrees(t, &trigram.Index{Store: store, Pub: pub, Ref: "main"}, src, first, "after a swap past its deadline")
+}
+
+func TestDefaultsAndTheSizeOfADelta(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	files := corpus(10)
+	store, pub := mem.New(), &trigram.MemPublisher{}
+	j := job(store, pub, src, src)
+	j.Diff = nil
+	first := src.add(files)
+	for gen, tree := range []string{first, first} {
+		if out, err := j.Update(context.Background(), tree, int64(gen+1)); err != nil || !out.Published {
+			t.Fatalf("move %d to the same tree: %v, published %v", gen, err, out.Published)
+		}
+	}
+	for i := range 40 {
+		files[fmt.Sprintf("big/f%04d.txt", i)] = fmt.Sprintf("kappa_1 new file %d with words\n", i)
+	}
+	big := src.add(files)
+	out, err := j.Update(context.Background(), big, 3)
+	st, _ := pub.Load(context.Background(), "main")
+	if err != nil || !out.Base || len(st.Layers) != 1 {
+		t.Errorf("a delta over half the base: %v, base %v, %d layers", err, out.Base, len(st.Layers))
+	}
+	agrees(t, &trigram.Index{Store: store, Pub: pub, Ref: "main"}, src, big, "after a base for a large move")
+}
+
+type countingScratch struct {
+	mtsx.MemScratch
+	n *atomic.Int32
+}
+
+func (c *countingScratch) Create(name string) (mtsx.ScratchFile, error) {
+	c.n.Add(1)
+	return c.MemScratch.Create(name)
+}
+
+func TestOneAttemptCreatesAtMostTheScratchFilesOfThreeWriters(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	files := corpus(10)
+	first := src.add(files)
+	for i := range 60 {
+		files[fmt.Sprintf("big/f%04d.txt", i)] = fmt.Sprintf("kappa_1 new file %d with words\n", i)
+	}
+	big := src.add(files)
+	for _, fail := range []bool{false, true} {
+		store := mem.New()
+		pub := &crashing{MemPublisher: &trigram.MemPublisher{}}
+		j := job(store, pub, src, src)
+		j.Limits.MergeAt = 1
+		if _, err := j.Update(context.Background(), first, 1); err != nil {
+			t.Fatal(err)
+		}
+		var n atomic.Int32
+		j.Build.Scratch = func() mtsx.Scratch { return &countingScratch{n: &n} }
+		j.Build.RunLimit = 4 << 10
+		if fail {
+			pub.failSwap = func([]string) bool { return true }
+		}
+		out, err := j.Update(context.Background(), big, 2)
+		if (err == nil) == fail || (!fail && !(out.Base && !out.Merged)) {
+			t.Errorf("fail %v: %v, outcome %+v", fail, err, out)
+		}
+		if got, most := n.Load(), int32(3*(mtsx.MaxRuns+2)); got < 7 || got > most {
+			t.Errorf("fail %v: the attempt created %d scratch files, want 7 to %d", fail, got, most)
+		}
+	}
+}

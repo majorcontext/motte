@@ -1,0 +1,508 @@
+package trigram
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"slices"
+
+	"github.com/majorcontext/motte/internal/bucket"
+	"github.com/majorcontext/motte/internal/mtsx"
+	"github.com/majorcontext/motte/internal/search"
+)
+
+const (
+	DefaultPostingCap = 64 << 20
+	layerWindowFiles  = 512
+	layerWindowBytes  = 1 << 20
+	hiddenOverhead    = 64
+)
+
+type Index struct {
+	Store      bucket.Store
+	Pub        Publisher
+	Ref        string
+	Charge     func(int64) error
+	PostingCap int64
+}
+
+type ledger struct {
+	charge func(int64) error
+	held   int64
+}
+
+func (l *ledger) take(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	if l.charge != nil {
+		if err := l.charge(n); err != nil {
+			return err
+		}
+	}
+	l.held += n
+	return nil
+}
+
+func (l *ledger) give(n int64) {
+	n = min(n, l.held)
+	if n <= 0 {
+		return
+	}
+	l.held -= n
+	if l.charge != nil {
+		_ = l.charge(-n)
+	}
+}
+
+func (l *ledger) release() { l.give(l.held) }
+
+type readerAt struct {
+	ctx   context.Context
+	store bucket.Store
+	key   string
+	led   *ledger
+}
+
+func (r readerAt) ReadAt(p []byte, off int64) (int, error) {
+	if err := r.led.take(int64(len(p))); err != nil {
+		return 0, err
+	}
+	defer r.led.give(int64(len(p)))
+	b, err := r.store.GetRange(r.ctx, r.key, off, int64(len(p)))
+	if err != nil {
+		return 0, err
+	}
+	return copy(p, b), nil
+}
+
+func open(ctx context.Context, store bucket.Store, l Layer, led *ledger) (*mtsx.Reader, error) {
+	x, err := mtsx.OpenWithin(readerAt{ctx, store, l.Key, led}, l.ID.Size, led.take)
+	if err != nil {
+		return nil, err
+	}
+	if x.Identity() != l.ID {
+		return nil, fmt.Errorf("%w: layer %s is not the one that the state names", mtsx.ErrCorrupt, l.Key)
+	}
+	return x, nil
+}
+
+func checkState(st State, maxHidden int) error {
+	if len(st.Layers) == 0 {
+		return fmt.Errorf("%w: a state with no layers", mtsx.ErrCorrupt)
+	}
+	hidden := 0
+	for _, l := range st.Layers[1:] {
+		hidden += l.Names
+	}
+	if len(st.Layers) > MergeAt+1 || hidden > maxHidden {
+		return fmt.Errorf("%w: a state of %d layers that hide %d paths", mtsx.ErrCorrupt, len(st.Layers), hidden)
+	}
+	return nil
+}
+
+type query struct {
+	ctx context.Context
+	led *ledger
+	cap int64
+}
+
+func (x *Index) Candidates(ctx context.Context, tree string, q *search.Query) (search.Stream, error) {
+	st, err := x.Pub.Load(ctx, x.Ref)
+	if err != nil {
+		return nil, err
+	}
+	if st.Generation == 0 || st.Tree != tree {
+		return nil, ErrNoIndex
+	}
+	if err := checkState(st, MaxHidden); err != nil {
+		return nil, err
+	}
+	led := &ledger{charge: x.Charge}
+	ok := false
+	defer func() {
+		if !ok {
+			led.release()
+		}
+	}()
+	qr := query{ctx: ctx, led: led, cap: x.PostingCap}
+	if qr.cap <= 0 {
+		qr.cap = DefaultPostingCap
+	}
+	readers := make([]*mtsx.Reader, len(st.Layers))
+	for i, l := range st.Layers {
+		if readers[i], err = open(ctx, x.Store, l, led); err != nil {
+			return nil, err
+		}
+	}
+	top, err := qr.named(readers[1:])
+	if err != nil {
+		return nil, err
+	}
+	if err := led.take(search.WindowBytes); err != nil {
+		return nil, err
+	}
+	var streams []search.Stream
+	for i := len(readers) - 1; i >= 0; i-- {
+		set, err := qr.candidates(readers[i], q.Plan())
+		if err != nil {
+			return nil, err
+		}
+		if err := led.take(mtsx.MaxBlock + layerWindowBytes); err != nil {
+			return nil, err
+		}
+		streams = append(streams, &layerStream{r: readers[i], set: set, layer: i, top: top, q: q})
+	}
+	ok = true
+	return &closing{Stream: search.Merge(streams...), streams: streams, led: led}, nil
+}
+
+type closing struct {
+	search.Stream
+	streams []search.Stream
+	led     *ledger
+}
+
+func (c *closing) Close() {
+	c.Stream.Close()
+	for _, s := range c.streams {
+		*s.(*layerStream) = layerStream{}
+	}
+	c.streams = nil
+	c.led.release()
+}
+
+func (qr query) named(rs []*mtsx.Reader) (map[string]int, error) {
+	top := map[string]int{}
+	add := func(p string, layer int) error {
+		if _, ok := top[p]; !ok {
+			if err := qr.led.take(int64(len(p)) + hiddenOverhead); err != nil {
+				return err
+			}
+		}
+		top[p] = layer
+		return nil
+	}
+	if err := qr.led.take(mtsx.MaxBlock); err != nil {
+		return nil, err
+	}
+	defer qr.led.give(mtsx.MaxBlock)
+	for i, r := range rs {
+		for b := range r.DocBlocks() {
+			docs, err := r.DocBlock(b)
+			if err != nil {
+				return nil, err
+			}
+			for _, d := range docs {
+				if err := add(d.Path, i+1); err != nil {
+					return nil, err
+				}
+			}
+		}
+		for b := range r.TombBlocks() {
+			paths, err := r.TombBlock(b)
+			if err != nil {
+				return nil, err
+			}
+			for _, p := range paths {
+				if err := add(p, i+1); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return top, nil
+}
+
+type idSet struct {
+	all bool
+	n   int
+	ids []uint32
+}
+
+func (qr query) alloc(n int) ([]uint32, error) {
+	if err := qr.led.take(int64(n) * 4); err != nil {
+		return nil, err
+	}
+	return make([]uint32, 0, n), nil
+}
+
+func (qr query) free(s []uint32) { qr.led.give(int64(cap(s)) * 4) }
+
+func collect(p *search.Plan, out map[uint32]bool) {
+	for _, t := range p.Trigrams {
+		out[t] = true
+	}
+	for _, s := range p.Sub {
+		collect(s, out)
+	}
+}
+
+func (qr query) candidates(r *mtsx.Reader, plan *search.Plan) (idSet, error) {
+	need := map[uint32]bool{}
+	collect(plan, need)
+	type sized struct {
+		t       uint32
+		n, size int
+	}
+	var ts []sized
+	var total int64
+	for t := range need {
+		n, size, ok := r.Lookup(t)
+		if !ok {
+			n, size = 0, 0
+		}
+		ts = append(ts, sized{t, n, size})
+		total += int64(n) * 4
+	}
+	slices.SortFunc(ts, func(a, b sized) int { return b.n - a.n })
+	dropped := map[uint32]bool{}
+	for _, s := range ts {
+		if total <= qr.cap {
+			break
+		}
+		dropped[s.t] = true
+		total -= int64(s.n) * 4
+	}
+	lists := map[uint32][]uint32{}
+	defer func() {
+		for _, l := range lists {
+			qr.free(l)
+		}
+	}()
+	for _, s := range ts {
+		if dropped[s.t] || s.n == 0 {
+			continue
+		}
+		if err := qr.led.take(int64(s.n)*4 + int64(s.size)); err != nil {
+			return idSet{}, err
+		}
+		l, err := r.Postings(s.t)
+		qr.led.give(int64(s.size))
+		if err != nil {
+			qr.led.give(int64(s.n) * 4)
+			return idSet{}, err
+		}
+		lists[s.t] = l
+	}
+	res, err := qr.eval(plan, lists, dropped)
+	if err != nil {
+		return idSet{}, err
+	}
+	if res.all {
+		qr.free(res.ids)
+		return idSet{all: true, n: r.Docs()}, nil
+	}
+	for _, k := range []uint32{mtsx.KeyUnsearched, mtsx.KeyRefused} {
+		n, size, ok := r.Lookup(k)
+		if !ok {
+			continue
+		}
+		if err := qr.led.take(int64(n)*4 + int64(size)); err != nil {
+			qr.free(res.ids)
+			return idSet{}, err
+		}
+		l, err := r.Postings(k)
+		qr.led.give(int64(size))
+		if err != nil {
+			qr.free(res.ids)
+			qr.led.give(int64(n) * 4)
+			return idSet{}, err
+		}
+		u, err := qr.union(res.ids, l)
+		qr.free(res.ids)
+		qr.led.give(int64(n) * 4)
+		if err != nil {
+			return idSet{}, err
+		}
+		res.ids = u
+	}
+	return res, nil
+}
+
+func (qr query) eval(p *search.Plan, lists map[uint32][]uint32, dropped map[uint32]bool) (idSet, error) {
+	switch p.Op {
+	case search.OpAll:
+		return idSet{all: true}, nil
+	case search.OpNone:
+		return idSet{}, nil
+	}
+	and := p.Op == search.OpAnd
+	var cur []uint32
+	have := false
+	fail := func(err error) (idSet, error) {
+		if have {
+			qr.free(cur)
+		}
+		return idSet{}, err
+	}
+	combine := func(s idSet, owned bool) error {
+		switch {
+		case s.all && and:
+			return nil
+		case s.all:
+			if have {
+				qr.free(cur)
+			}
+			cur, have = nil, false
+			return errAll
+		case !have:
+			if owned {
+				cur = s.ids
+			} else {
+				c, err := qr.alloc(len(s.ids))
+				if err != nil {
+					return err
+				}
+				cur = append(c, s.ids...)
+			}
+			have = true
+			return nil
+		}
+		var next []uint32
+		var err error
+		if and {
+			next, err = qr.intersect(cur, s.ids)
+		} else {
+			next, err = qr.union(cur, s.ids)
+		}
+		if owned {
+			qr.free(s.ids)
+		}
+		if err != nil {
+			return err
+		}
+		qr.free(cur)
+		cur = next
+		return nil
+	}
+	for _, t := range p.Trigrams {
+		s := idSet{ids: lists[t]}
+		if dropped[t] {
+			s = idSet{all: true}
+		}
+		if err := combine(s, false); err == errAll {
+			return idSet{all: true}, nil
+		} else if err != nil {
+			return fail(err)
+		}
+	}
+	for _, sub := range p.Sub {
+		s, err := qr.eval(sub, lists, dropped)
+		if err != nil {
+			return fail(err)
+		}
+		if err := combine(s, true); err == errAll {
+			return idSet{all: true}, nil
+		} else if err != nil {
+			return fail(err)
+		}
+	}
+	if !have {
+		return idSet{all: and}, nil
+	}
+	return idSet{ids: cur}, nil
+}
+
+var errAll = fmt.Errorf("trigram: all documents")
+
+func (qr query) intersect(a, b []uint32) ([]uint32, error) {
+	o, err := qr.alloc(min(len(a), len(b)))
+	if err != nil {
+		return nil, err
+	}
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		switch {
+		case a[i] == b[j]:
+			o = append(o, a[i])
+			i, j = i+1, j+1
+		case a[i] < b[j]:
+			i++
+		default:
+			j++
+		}
+	}
+	return o, nil
+}
+
+func (qr query) union(a, b []uint32) ([]uint32, error) {
+	o, err := qr.alloc(len(a) + len(b))
+	if err != nil {
+		return nil, err
+	}
+	i, j := 0, 0
+	for i < len(a) || j < len(b) {
+		switch {
+		case j >= len(b) || (i < len(a) && a[i] < b[j]):
+			o = append(o, a[i])
+			i++
+		case i >= len(a) || b[j] < a[i]:
+			o = append(o, b[j])
+			j++
+		default:
+			o = append(o, a[i])
+			i, j = i+1, j+1
+		}
+	}
+	return o, nil
+}
+
+type layerStream struct {
+	r     *mtsx.Reader
+	set   idSet
+	pos   int
+	layer int
+	top   map[string]int
+	q     *search.Query
+	block int
+	docs  []mtsx.Doc
+	out   []search.Candidate
+}
+
+func (s *layerStream) Close() {}
+
+func (s *layerStream) next() (uint32, bool) {
+	if s.set.all {
+		return uint32(s.pos), s.pos < s.set.n
+	}
+	if s.pos < len(s.set.ids) {
+		return s.set.ids[s.pos], true
+	}
+	return 0, false
+}
+
+func (s *layerStream) Next(context.Context) ([]search.Candidate, error) {
+	s.out = s.out[:0]
+	size := 0
+	for len(s.out) < layerWindowFiles {
+		id, ok := s.next()
+		if !ok {
+			break
+		}
+		b := int(id) / mtsx.BlockEntries
+		if s.docs == nil || s.block != b {
+			docs, err := s.r.DocBlock(b)
+			if err != nil {
+				return nil, err
+			}
+			s.docs, s.block = docs, b
+		}
+		k := int(id) % mtsx.BlockEntries
+		if k >= len(s.docs) {
+			return nil, fmt.Errorf("%w: document %d past its block", mtsx.ErrCorrupt, id)
+		}
+		d := s.docs[k]
+		if t, hidden := s.top[d.Path]; (hidden && t > s.layer) || !s.q.Wants(d.Path) {
+			s.pos++
+			continue
+		}
+		c := search.Candidate{Entry: search.Entry{Path: d.Path, Blob: hex.EncodeToString(d.Blob[:]), Size: int64(d.Size)}, Unsearched: d.Unsearched}
+		if size+search.WindowCost(c) > layerWindowBytes {
+			break
+		}
+		size += search.WindowCost(c)
+		s.out = append(s.out, c)
+		s.pos++
+	}
+	return s.out, nil
+}

@@ -164,10 +164,19 @@ func window(data []byte, lineStart, lineEnd, first int) (int, int) {
 }
 
 func render(data []byte, number, lineStart, lineEnd, ws, we int, ranges [][2]int) Line {
-	var text []byte
-	at := make(map[int]int)
+	marks := make([]int, 0, 2*len(ranges))
+	for _, rg := range ranges {
+		marks = append(marks, rg[0], rg[1])
+	}
+	slices.Sort(marks)
+	shown := make(map[int]int, len(marks))
+	text := make([]byte, 0, we-ws)
+	k := 0
 	for i := ws; ; {
-		at[i] = len(text)
+		for k < len(marks) && marks[k] == i {
+			shown[i] = len(text)
+			k++
+		}
 		if i >= we {
 			break
 		}
@@ -177,7 +186,7 @@ func render(data []byte, number, lineStart, lineEnd, ws, we int, ranges [][2]int
 	}
 	l := Line{Number: number, Text: string(text), Cut: ws > lineStart || we < lineEnd}
 	for _, rg := range ranges {
-		l.Ranges = append(l.Ranges, [2]int{at[rg[0]], at[rg[1]]})
+		l.Ranges = append(l.Ranges, [2]int{shown[rg[0]], shown[rg[1]]})
 	}
 	return l
 }

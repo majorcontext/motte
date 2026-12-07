@@ -119,6 +119,7 @@ type merged struct {
 	in   []Stream
 	bufs [][]Candidate
 	done []bool
+	out  []Candidate
 }
 
 func Merge(streams ...Stream) Stream {
@@ -140,10 +141,12 @@ func (m *merged) Close() {
 	for _, s := range m.in {
 		s.Close()
 	}
+	m.in, m.bufs, m.done, m.out = nil, nil, nil, nil
 }
 
 func (m *merged) Next(ctx context.Context) ([]Candidate, error) {
-	var out []Candidate
+	out := m.out[:0]
+	defer func() { m.out = out }()
 	size := 0
 	for len(out) < WindowFiles {
 		best := -1

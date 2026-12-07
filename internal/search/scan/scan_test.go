@@ -10,5 +10,5 @@ import (
 
 func TestScan(t *testing.T) {
 	t.Parallel()
-	searchtest.Run(t, func(_ *testing.T, tree search.Tree) search.Index { return scan.New(tree) })
+	searchtest.Run(t, func(_ *testing.T, tree search.Tree, _ search.Blobs) search.Index { return scan.New(tree) })
 }

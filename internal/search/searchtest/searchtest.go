@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -23,7 +25,17 @@ import (
 	"github.com/majorcontext/motte/internal/search"
 )
 
-type NewIndex func(t *testing.T, tree search.Tree) search.Index
+type NewIndex func(t *testing.T, tree search.Tree, blobs search.Blobs) search.Index
+
+type Updater interface {
+	Update(ctx context.Context, tree string) error
+}
+
+const link = "LINK:"
+
+func tid(label string) string { return fmt.Sprintf("%x", sha1.Sum([]byte(label))) }
+
+var t1, t2, t3 = tid("t1"), tid("t2"), tid("t3")
 
 type memSource struct {
 	trees   map[string][]search.Entry
@@ -34,6 +46,7 @@ type memSource struct {
 	sent    atomic.Int32
 	shuffle bool
 	extra   bool
+	ids     map[string]string
 }
 
 type sliceStream struct {
@@ -50,10 +63,14 @@ func (s *sliceStream) Next(context.Context) ([]search.Candidate, error) {
 
 func (s *sliceStream) Close() {}
 
+func (m *memSource) linked(e search.Entry) bool {
+	return strings.HasPrefix(string(m.blobs[e.Blob]), link)
+}
+
 func (m *memSource) Files(_ context.Context, tree string) (search.Stream, error) {
 	var cs []search.Candidate
 	for _, e := range m.trees[tree] {
-		cs = append(cs, search.Candidate{Entry: e})
+		cs = append(cs, search.Candidate{Entry: e, Unsearched: m.linked(e)})
 	}
 	if m.shuffle {
 		rand.New(rand.NewPCG(9, 9)).Shuffle(len(cs), func(i, j int) { cs[i], cs[j] = cs[j], cs[i] })
@@ -80,7 +97,7 @@ func (m *memSource) Blobs(_ context.Context, ids []string, fn func(int, []byte) 
 	return nil
 }
 
-func run(t *testing.T, idx search.Index, src *memSource, tree string, req search.Request, c clock.Clock, deadline time.Time) search.Result {
+func stream(t *testing.T, idx search.Index, tree string, req search.Request) (*search.Query, search.Stream) {
 	q, err := search.Compile(req)
 	if err != nil {
 		t.Fatalf("compile %+v: %v", req, err)
@@ -89,6 +106,11 @@ func run(t *testing.T, idx search.Index, src *memSource, tree string, req search
 	if err != nil {
 		t.Fatal(err)
 	}
+	return q, s
+}
+
+func run(t *testing.T, idx search.Index, src *memSource, tree string, req search.Request, c clock.Clock, deadline time.Time) search.Result {
+	q, s := stream(t, idx, tree, req)
 	res, err := search.Verify(context.Background(), src, c, s, q, deadline)
 	if err != nil {
 		t.Fatalf("request %+v: %v", req, err)
@@ -99,8 +121,15 @@ func run(t *testing.T, idx search.Index, src *memSource, tree string, req search
 func (m *memSource) add(tree string, files map[string]string) {
 	var es []search.Entry
 	for p, body := range files {
-		id := fmt.Sprintf("%x", sha1.Sum([]byte(body)))
-		m.blobs[id] = []byte(body)
+		id, ok := m.ids[body]
+		if !ok {
+			id = fmt.Sprintf("%x", sha1.Sum([]byte(body)))
+			if m.ids == nil {
+				m.ids = map[string]string{}
+			}
+			m.ids[body] = id
+			m.blobs[id] = []byte(body)
+		}
 		es = append(es, search.Entry{Path: p, Blob: id, Size: int64(len(body))})
 	}
 	sort.Slice(es, func(i, j int) bool { return es[i].Path < es[j].Path })
@@ -147,8 +176,8 @@ func corpus() map[string]string {
 func Run(t *testing.T, newIndex NewIndex) {
 	src := &memSource{trees: map[string][]search.Entry{}, blobs: map[string][]byte{}}
 	files := corpus()
-	src.add("t1", files)
-	src.add("t3", map[string]string{
+	src.add(t1, files)
+	src.add(t3, map[string]string{
 		"big.txt":   strings.Repeat("alpha\n", search.MaxFileBytes/6+1),
 		"limit.txt": strings.Repeat("y", search.MaxFileBytes-6) + "alpha\n",
 		"small.txt": "alpha\n",
@@ -158,7 +187,7 @@ func Run(t *testing.T, newIndex NewIndex) {
 		tree string
 		req  search.Request
 	}
-	cases := []tcase{{"t3", search.Request{Pattern: "alpha"}}, {"t3", search.Request{Pattern: `alpha$`, Regex: true}}, {"t3", search.Request{Pattern: "b"}}}
+	cases := []tcase{{t3, search.Request{Pattern: "alpha"}}, {t3, search.Request{Pattern: `alpha$`, Regex: true}}, {t3, search.Request{Pattern: "b"}}}
 	reqs := []search.Request{
 		{Pattern: "alpha"},
 		{Pattern: "alpha", Limit: 1},
@@ -185,14 +214,14 @@ func Run(t *testing.T, newIndex NewIndex) {
 		{Pattern: `"alpha"`},
 		{Pattern: `q|w\nbeta|beta`, Regex: true, Path: `^a/jump`},
 	}
-	full := oracle(src, "t1", search.Request{Pattern: "alpha"})
+	full := oracle(src, t1, search.Request{Pattern: "alpha"})
 	cum := 0
 	for _, f := range full.Files[:3] {
 		cum += oracleBytes(f)
 		reqs = append(reqs, search.Request{Pattern: "alpha", MaxBytes: cum}, search.Request{Pattern: "alpha", MaxBytes: cum - 1})
 	}
 	r := rand.New(rand.NewPCG(3, 4))
-	entries := src.trees["t1"]
+	entries := src.trees[t1]
 	for range 60 {
 		body := string(src.blobs[entries[r.IntN(len(entries))].Blob])
 		if len(body) < 2 || len(body) > 1<<16 {
@@ -209,13 +238,13 @@ func Run(t *testing.T, newIndex NewIndex) {
 		reqs = append(reqs, search.Request{Pattern: body[at:end], IgnoreCase: r.IntN(3) == 0, Limit: 1 + r.IntN(40)})
 	}
 	for _, req := range reqs {
-		cases = append(cases, tcase{"t1", req})
+		cases = append(cases, tcase{t1, req})
 	}
 	for i, tc := range cases {
 		req := tc.req
 		t.Run(fmt.Sprintf("%02d", i), func(t *testing.T) {
 			t.Parallel()
-			got := run(t, newIndex(t, src), src, tc.tree, req, nil, time.Time{})
+			got := run(t, newIndex(t, src, src), src, tc.tree, req, nil, time.Time{})
 			want := oracle(src, tc.tree, req)
 			for _, f := range got.Files {
 				for _, l := range f.Lines {
@@ -240,11 +269,15 @@ func Run(t *testing.T, newIndex NewIndex) {
 		req := search.Request{Pattern: "alpha", Limit: search.MaxLimit}
 		for _, k := range []int{0, 1, 2, 300} {
 			ds := &memSource{trees: map[string][]search.Entry{}, blobs: map[string][]byte{}}
-			ds.add("t2", big)
-			all := oracle(ds, "t2", req)
+			ds.add(t2, big)
+			all := oracle(ds, t2, req)
+			q, st := stream(t, newIndex(t, ds, ds), t2, req)
 			mock := quartz.NewMock(t)
 			ds.onBlob = func() { mock.Advance(time.Second) }
-			got := run(t, newIndex(t, ds), ds, "t2", req, mock, mock.Now().Add(time.Duration(k)*time.Second))
+			got, err := search.Verify(context.Background(), ds, mock, st, q, mock.Now().Add(time.Duration(k)*time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
 			want := max(k-1, 0)
 			if got.Complete || got.Reason != search.ReasonDeadline || len(got.Files) != want || (want > 0 && !reflect.DeepEqual(got.Files, all.Files[:want])) {
 				t.Errorf("deadline at %d s: %d files, complete %v, reason %q; want the first %d files and reason deadline", k, len(got.Files), got.Complete, got.Reason, want)
@@ -253,9 +286,14 @@ func Run(t *testing.T, newIndex NewIndex) {
 	})
 	t.Run("stop", func(t *testing.T) {
 		t.Parallel()
-		ds := &memSource{trees: src.trees, blobs: src.blobs, failAt: 2}
+		ds := &memSource{trees: src.trees, blobs: src.blobs}
 		req := search.Request{Pattern: "alpha", Limit: 1}
-		if got, want := run(t, newIndex(t, ds), ds, "t1", req, nil, time.Time{}), oracle(src, "t1", req); !equal(got, want) || ds.sent.Load() != 1 {
+		q, st := stream(t, newIndex(t, ds, ds), t1, req)
+		ds.calls.Store(0)
+		ds.sent.Store(0)
+		ds.failAt = 2
+		got, err := search.Verify(context.Background(), ds, nil, st, q, time.Time{})
+		if want := oracle(src, t1, req); err != nil || !equal(got, want) || ds.sent.Load() != 1 {
 			t.Errorf("limit 1 read %d blobs, want 1:\n got  %s\n want %s", ds.sent.Load(), show(got), show(want))
 		}
 	})
@@ -263,29 +301,110 @@ func Run(t *testing.T, newIndex NewIndex) {
 		t.Parallel()
 		for _, ds := range []*memSource{{trees: src.trees, blobs: src.blobs, shuffle: true}, {trees: src.trees, blobs: src.blobs, extra: true}} {
 			q, _ := search.Compile(search.Request{Pattern: "no_such_word"})
-			s, _ := newIndex(t, ds).Candidates(context.Background(), "t1", q)
-			if _, err := search.Verify(context.Background(), ds, nil, s, q, time.Time{}); err == nil {
+			s, err := newIndex(t, ds, ds).Candidates(context.Background(), t1, q)
+			if err == nil {
+				_, err = search.Verify(context.Background(), ds, nil, s, q, time.Time{})
+			}
+			if err == nil {
 				t.Errorf("Verify accepted a source out of order (shuffle %v, extra callback %v)", ds.shuffle, ds.extra)
 			}
 		}
 	})
+	t.Run("updates", func(t *testing.T) {
+		t.Parallel()
+		updates(t, newIndex, files)
+	})
 	t.Run("merge", func(t *testing.T) {
 		t.Parallel()
 		ds := &memSource{trees: map[string][]search.Entry{}, blobs: src.blobs}
-		for i, e := range src.trees["t1"] {
-			k := fmt.Sprintf("part%d", i%2)
+		for i, e := range src.trees[t1] {
+			k := tid(fmt.Sprintf("part%d", i%2))
 			ds.trees[k] = append(ds.trees[k], e)
 		}
 		req := search.Request{Pattern: "beta", Limit: search.MaxLimit}
 		q, _ := search.Compile(req)
-		idx := newIndex(t, ds)
-		a, _ := idx.Candidates(context.Background(), "part0", q)
-		b, _ := idx.Candidates(context.Background(), "part1", q)
+		idx := newIndex(t, ds, ds)
+		a, _ := idx.Candidates(context.Background(), tid("part0"), q)
+		b, _ := idx.Candidates(context.Background(), tid("part1"), q)
 		got, err := search.Verify(context.Background(), ds, nil, search.Merge(a, b), q, time.Time{})
-		if want := oracle(src, "t1", req); err != nil || !equal(got, want) {
+		if want := oracle(src, t1, req); err != nil || !equal(got, want) {
 			t.Errorf("merge of two halves: %v\n got  %s\n want %s", err, show(got), show(want))
 		}
 	})
+}
+
+func updates(t *testing.T, newIndex NewIndex, base map[string]string) {
+	ds := &memSource{trees: map[string][]search.Entry{}, blobs: map[string][]byte{}}
+	cur := maps.Clone(base)
+	tree := tid("u0")
+	ds.add(tree, cur)
+	idx := newIndex(t, ds, ds)
+	u, updatable := idx.(Updater)
+	reqs := []search.Request{{Pattern: "alpha", Limit: search.MaxLimit}, {Pattern: `kappa\w*`, Regex: true, Limit: search.MaxLimit}}
+	check := func(step int) {
+		for _, req := range reqs {
+			if got, want := run(t, idx, ds, tree, req, nil, time.Time{}), oracle(ds, tree, req); !equal(got, want) {
+				t.Fatalf("step %d, request %+v:\n got  %s\n want %s", step, req, show(got), show(want))
+			}
+		}
+	}
+	check(0)
+	r := rand.New(rand.NewPCG(21, 22))
+	var deleted []string
+	for step := 1; step <= 18; step++ {
+		next := maps.Clone(cur)
+		pick := func() string {
+			keys := slices.Sorted(maps.Keys(next))
+			return keys[r.IntN(len(keys))]
+		}
+		for range 3 {
+			k := pick()
+			next[k] += "alpha zeta\n"
+		}
+		for range 2 {
+			k := pick()
+			delete(next, k)
+			deleted = append(deleted, k)
+		}
+		for i := range 2 {
+			next[fmt.Sprintf("new/%02d/%d", step, i)] = "kappa_new alpha\n"
+		}
+		k := pick()
+		next["moved/"+k], next[k] = next[k], ""
+		delete(next, k)
+		var links []string
+		for p, v := range next {
+			if strings.HasPrefix(v, link) {
+				links = append(links, p)
+			}
+		}
+		slices.Sort(links)
+		switch {
+		case step%3 == 0:
+			p := pick()
+			next[p] = link + "alpha " + strings.TrimPrefix(next[p], link)
+		case step%3 == 1 && len(links) > 0:
+			next[links[0]] = strings.TrimPrefix(next[links[0]], link)
+		}
+		switch {
+		case step%7 == 0:
+			next[pick()] = "alpha\x00binary"
+		case step%11 == 0:
+			next[pick()] = strings.Repeat("alpha\n", search.MaxFileBytes/6+1)
+		case step%5 == 0:
+			next[deleted[0]] = "alpha readded\n"
+			deleted = deleted[1:]
+		}
+		tree = tid(fmt.Sprintf("u%d", step))
+		ds.add(tree, next)
+		if updatable {
+			if err := u.Update(context.Background(), tree); err != nil {
+				t.Fatalf("step %d: %v", step, err)
+			}
+		}
+		check(step)
+		cur = next
+	}
 }
 
 func equal(a, b search.Result) bool {
@@ -333,7 +452,7 @@ func oracle(src *memSource, tree string, req search.Request) search.Result {
 			break
 		}
 		data := src.blobs[e.Blob]
-		if len(data) > search.MaxFileBytes || bytes.Contains(data, []byte{0}) {
+		if len(data) > search.MaxFileBytes || bytes.Contains(data, []byte{0}) || src.linked(e) {
 			res.Skipped++
 			continue
 		}
