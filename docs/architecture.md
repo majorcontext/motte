@@ -1372,6 +1372,7 @@ The decisions, in short:
 - A consumer-owned interface, `Transport`, hides how the kernel reaches the workspace. The FUSE and overlay path and an FSKit path implement it.
 - The FSKit path is a Swift module in a signed host app. It bridges each volume operation to `motte-vfsd` over a unix socket, with the wire protocol of package `fskitwire`.
 - The jj shims need no new op. The `jj` binary on macOS differs from Linux in the barrier before `dirty` only.
+- A macOS workspace mounts no workspace layers (see Workspace layers). The merged view has one base tree: the tree of the commit. The FSKit and direct transports ignore `.motte/layers.json` and the volume attribute `layer-env`. They serve no layer under the commit. The macOS daemon has no layer service, so its control socket answers `unknown_op` to the layer ops. The workspace builds its ignored directories itself.
 
 ### Targets and sources of fact
 
