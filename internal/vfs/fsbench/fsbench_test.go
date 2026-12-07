@@ -13,7 +13,12 @@ func smallConfig() Config {
 	return Config{Files: 30, PayloadBytes: 16, Depth: 2, Fanout: 3, LargeMiB: 2, SyncWrites: 4, SyncReps: 2}
 }
 
-type dropEntry struct{ OS }
+// noSync keeps the sync workload but not a sync(2) of the whole machine, whose cost depends on every other process.
+type noSync struct{ OS }
+
+func (noSync) Sync() error { return nil }
+
+type dropEntry struct{ noSync }
 
 func (dropEntry) ReadDir(p string) ([]fs.DirEntry, error) {
 	e, err := os.ReadDir(p)
@@ -78,7 +83,7 @@ func TestEveryWorkloadCountsAndCleansUp(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	cfg := smallConfig()
-	res, err := RunOnce(OS{}, dir, Names(), cfg, "")
+	res, err := RunOnce(noSync{}, dir, Names(), cfg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
