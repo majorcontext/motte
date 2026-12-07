@@ -34,6 +34,9 @@ type Commit struct {
 
 type header struct{ key, raw string }
 
+// identityKeys are the headers that git reads only in their place, before any other header.
+var identityKeys = map[string]bool{"tree": true, "parent": true, "author": true, "committer": true}
+
 var signatureKeys = map[string]bool{"gpgsig": true, "gpgsig-sha256": true}
 
 // ParseCommit reads the headers and the message of a commit object.
@@ -68,7 +71,7 @@ func ParseCommit(data []byte) (Commit, error) {
 			c.Author, haveAuthor = value, true
 		case key == "committer" && haveAuthor && !haveCommitter:
 			c.Committer, haveCommitter = value, true
-		case haveCommitter:
+		case haveCommitter && !identityKeys[key]:
 			c.extra = append(c.extra, header{key: key, raw: line})
 		default:
 			return Commit{}, Invalid("commit headers are not in the git order")

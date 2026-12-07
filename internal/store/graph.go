@@ -21,26 +21,27 @@ import (
 // commit with more parents than a graph holds is not recorded.
 func commitRecord(sha gitpack.SHA, data []byte) (midx.Commit, bool) {
 	c := midx.Commit{SHA: sha}
-	var haveTree bool
+	var haveTree, past, haveCommitter bool
 	for len(data) > 0 {
 		line, rest, _ := bytes.Cut(data, []byte("\n"))
 		data = rest
 		switch {
 		case len(line) == 0:
 			return c, haveTree && c.Tree != (gitpack.SHA{})
-		case bytes.HasPrefix(line, []byte("tree ")):
+		case !past && !haveTree && bytes.HasPrefix(line, []byte("tree ")):
 			t, err := gitpack.ParseSHA(string(line[5:]))
 			if err != nil {
 				return c, false
 			}
 			c.Tree, haveTree = t, true
-		case bytes.HasPrefix(line, []byte("parent ")):
+		case !past && haveTree && bytes.HasPrefix(line, []byte("parent ")):
 			p, err := gitpack.ParseSHA(string(line[7:]))
 			if err != nil || len(c.Parents) == midx.MaxGraphParents {
 				return c, false
 			}
 			c.Parents = append(c.Parents, p)
-		case bytes.HasPrefix(line, []byte("committer ")):
+		case !haveCommitter && bytes.HasPrefix(line, []byte("committer ")):
+			haveCommitter, past = true, true
 			if i := bytes.LastIndexByte(line, '>'); i >= 0 {
 				f := bytes.TrimLeftFunc(line[i+1:], unicode.IsSpace)
 				if j := bytes.IndexFunc(f, unicode.IsSpace); j >= 0 {
@@ -48,6 +49,8 @@ func commitRecord(sha gitpack.SHA, data []byte) (midx.Commit, bool) {
 				}
 				c.Time, _ = strconv.ParseInt(string(f), 10, 64)
 			}
+		default:
+			past = true
 		}
 	}
 	return c, haveTree && c.Tree != (gitpack.SHA{})

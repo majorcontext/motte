@@ -83,30 +83,35 @@ func (c *collector) limit() error {
 
 func parseCommit(sha gitpack.SHA, data []byte) (*commitNode, bool) {
 	n := &commitNode{sha: sha}
+	var haveTree, past, haveCommitter bool
 	for rest := data; len(rest) > 0; {
 		line, after, _ := bytes.Cut(rest, []byte("\n"))
 		rest = after
 		switch {
 		case len(line) == 0:
 			rest = nil
-		case bytes.HasPrefix(line, []byte("tree ")):
+		case !past && !haveTree && bytes.HasPrefix(line, []byte("tree ")):
 			t, err := gitpack.ParseSHA(string(line[5:]))
 			if err != nil {
 				return nil, false
 			}
-			n.tree = t
-		case bytes.HasPrefix(line, []byte("parent ")):
+			n.tree, haveTree = t, true
+		case !past && haveTree && bytes.HasPrefix(line, []byte("parent ")):
 			p, err := gitpack.ParseSHA(string(line[7:]))
 			if err != nil {
 				return nil, false
 			}
 			n.parents = append(n.parents, p)
-		case bytes.HasPrefix(line, []byte("committer ")):
+		case !haveCommitter && bytes.HasPrefix(line, []byte("committer ")):
+			haveCommitter = true
 			if i := bytes.LastIndexByte(line, '>'); i >= 0 {
 				if f := bytes.Fields(line[i+1:]); len(f) > 0 {
 					n.when, _ = strconv.ParseInt(string(f[0]), 10, 64)
 				}
 			}
+			past = true
+		default:
+			past = true
 		}
 	}
 	return n, n.tree != gitpack.SHA{}
