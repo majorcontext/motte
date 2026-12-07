@@ -50,8 +50,19 @@ func Start(t testing.TB) string {
 // when it has stopped, and release lets it go on.
 type Pause func() (reached <-chan struct{}, release func())
 
+// PauseAt is Pause before the statement with index n of the next batch request, after the statements before it ran
+// in the open transaction of the batch.
+type PauseAt func(n int) (reached <-chan struct{}, release func())
+
 // StartPausable is Start with a Pause for the batch requests.
 func StartPausable(t testing.TB) (string, Pause) {
+	t.Helper()
+	url, at := StartPausableAt(t)
+	return url, func() (<-chan struct{}, func()) { return at(0) }
+}
+
+// StartPausableAt is Start with a PauseAt for the batch requests.
+func StartPausableAt(t testing.TB) (string, PauseAt) {
 	t.Helper()
 	testcount.Add(t, testcount.Servers)
 	db, err := sql.Open("sqlite", "file:"+strings.ReplaceAll(t.Name(), "/", "_")+"?mode=memory&_pragma=foreign_keys(1)")
@@ -60,8 +71,8 @@ func StartPausable(t testing.TB) (string, Pause) {
 	}
 	db.SetMaxOpenConns(1)
 	f := &fake{db: db}
-	pause := func() (<-chan struct{}, func()) {
-		g := &gate{reached: make(chan struct{}), release: make(chan struct{})}
+	pause := func(n int) (<-chan struct{}, func()) {
+		g := &gate{at: n, reached: make(chan struct{}), release: make(chan struct{})}
 		f.gate.Store(g)
 		return g.reached, func() { close(g.release) }
 	}
@@ -73,7 +84,17 @@ func StartPausable(t testing.TB) (string, Pause) {
 	return srv.URL, pause
 }
 
-type gate struct{ reached, release chan struct{} }
+type gate struct {
+	at               int
+	reached, release chan struct{}
+}
+
+func (g *gate) wait(i int) {
+	if g != nil && g.at == i {
+		close(g.reached)
+		<-g.release
+	}
+}
 
 type fake struct {
 	db   *sql.DB
@@ -113,9 +134,10 @@ func (f *fake) batch(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("D1_ERROR: too many queries in one invocation: %d", len(in.Statements))})
 		return
 	}
-	if g := f.gate.Swap(nil); g != nil {
-		close(g.reached)
-		<-g.release
+	g := f.gate.Swap(nil)
+	if g != nil && g.at == 0 {
+		g.wait(0)
+		g = nil
 	}
 	var blobs, bound int
 	for _, st := range in.Statements {
@@ -138,7 +160,8 @@ func (f *fake) batch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	results := make([]result, 0, len(in.Statements))
-	for _, s := range in.Statements {
+	for i, s := range in.Statements {
+		g.wait(i)
 		res, err := run(r.Context(), tx, s)
 		if err != nil {
 			_ = tx.Rollback()

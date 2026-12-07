@@ -93,7 +93,12 @@ func (p *MemPublisher) Swap(_ context.Context, ref string, generation int64, nex
 	if p.states[ref].Generation != generation {
 		return ErrConflict
 	}
-	p.mark(retired)
+	for _, l := range next.Layers {
+		delete(p.retired, l.Key)
+	}
+	p.mark(slices.DeleteFunc(slices.Clone(retired), func(k string) bool {
+		return slices.ContainsFunc(next.Layers, func(l Layer) bool { return l.Key == k })
+	}))
 	next.Generation = generation + 1
 	next.Layers = slices.Clone(next.Layers)
 	p.states[ref] = next

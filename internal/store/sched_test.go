@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1067,5 +1068,41 @@ func TestForgettingRepositoriesThatNoPruneRunsOnKeepsNoFence(t *testing.T) {
 	}
 	if n := store.PruneFences(w.svc); n != 0 {
 		t.Fatalf("%d fences kept after forgetting 5 repositories that no prune runs on", n)
+	}
+}
+
+func TestCollectionKeepsTheRecordOfAnAbsentSearchFileForTheHold(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	landChain(t, w, 2)
+	keys := func() []string {
+		rs, err := w.meta.RetiredFiles(t.Context(), repo.String(), w.clock.Now().Add(time.Hour), w.clock.Now().Add(time.Hour), 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, r := range rs {
+			if r.Key == store.SearchPrefix+"layers/late.mtsx" || r.Key == "absent.pack" {
+				out = append(out, r.Key)
+			}
+		}
+		return out
+	}
+	if err := w.meta.RetireFiles(t.Context(), repo.String(), []string{store.SearchPrefix + "layers/late.mtsx", "absent.pack"}, w.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	w.clock.Advance(grace + time.Minute)
+	if err := w.svc.Maintain(t.Context(), repo); err != nil {
+		t.Fatal(err)
+	}
+	if got := keys(); !slices.Equal(got, []string{store.SearchPrefix + "layers/late.mtsx"}) {
+		t.Fatalf("records after the grace: %v, want only the absent search file", got)
+	}
+	w.clock.Advance(store.SearchAbsentHold)
+	if err := w.svc.Maintain(t.Context(), repo); err != nil {
+		t.Fatal(err)
+	}
+	if got := keys(); len(got) != 0 {
+		t.Errorf("records after the hold: %v", got)
 	}
 }

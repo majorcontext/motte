@@ -37,10 +37,14 @@ func (s *Service) collectSlice(ctx context.Context, repo Repo, files int) (n int
 	oldest := now.Sub(retired[0].At)
 	s.seeDue(repo, oldest)
 	due := make([]string, len(retired))
+	held := map[string]bool{}
 	for i, r := range retired {
 		due[i] = r.Key
+		if strings.HasPrefix(r.Key, SearchPrefix) && r.At.After(now.Add(-SearchAbsentHold)) {
+			held[r.Key] = true
+		}
 	}
-	deleted, err := s.collectDue(ctx, repo, prefix, due, now, cut)
+	deleted, err := s.collectDue(ctx, repo, prefix, due, held, now, cut)
 	if deleted > 0 {
 		s.reportDue(repo, deleted, len(due) >= files, oldest)
 	}
@@ -63,11 +67,18 @@ func (s *Service) refreshDue(ctx context.Context, repo Repo, now, cut time.Time)
 	s.seeDue(repo, now.Sub(rest[0].At))
 }
 
+// SearchPrefix starts the key of every file of a search index, relative to the prefix of its repository.
+const SearchPrefix = "search/"
+
+// SearchAbsentHold is how long collect keeps the record of a retired search file that it does not find: a job may
+// upload the file after it was recorded, for as long as an upload can run late, so the record must outlive it.
+const SearchAbsentHold = 24 * time.Hour
+
 // collectBatch is the most retired files that one step of collect takes. A pass repeats the step while it finds that many.
 const collectBatch = 4096
 
 // collectDue deletes the files of due, which are retired and past the grace, by the rule of collect.
-func (s *Service) collectDue(ctx context.Context, repo Repo, prefix string, due []string, now, cut time.Time) (deleted int, err error) {
+func (s *Service) collectDue(ctx context.Context, repo Repo, prefix string, due []string, absentHeld map[string]bool, now, cut time.Time) (deleted int, err error) {
 	versions := make(map[string]string, len(due))
 	for _, key := range due {
 		v, err := s.st.Version(ctx, prefix+"/"+key)
@@ -116,7 +127,11 @@ func (s *Service) collectDue(ctx context.Context, repo Repo, prefix string, due 
 			done = append(done, key)
 			continue
 		}
-		if v, ok := versions[key]; ok {
+		v, ok := versions[key]
+		if !ok && absentHeld[key] {
+			continue
+		}
+		if ok {
 			if err := s.st.Delete(ctx, prefix+"/"+key, v); errors.Is(err, bucket.ErrChanged) {
 				continue
 			} else if err != nil {

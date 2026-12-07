@@ -58,6 +58,8 @@ func Run(t *testing.T, newStore func(t *testing.T) meta.Store) {
 		{"a conditional layer delete keeps a row that was used since", layerDeleteIfUnused},
 		{"a touch and a conditional delete race to one outcome", layerTouchAgainstConditionalDelete},
 		{"layers by base key, newest first, first writer keeps the base", layersByBase},
+		{"a search manifest swap is a compare and swap that keeps the files that it names out of the retired files", searchManifest},
+		{"a search manifest swap and a collector never both take a file", searchSwapAgainstCollector},
 		{"layers list by use, touch moves forward only, delete is idempotent", layerListing},
 		{"pack removal, retired files, a large manifest and the manifest swap", packMaintenance},
 	} {

@@ -2,8 +2,12 @@ package pgtest
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
@@ -12,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/majorcontext/tools/testcount"
 )
@@ -65,12 +70,18 @@ func launch(initdb, postgres string) (string, error) {
 		return "", err
 	}
 	var cmd *exec.Cmd
+	trashed := make(chan struct{})
+	go func() {
+		defer close(trashed)
+		emptyTrash()
+	}()
 	stop := func() {
 		if cmd != nil && cmd.Process != nil {
 			_ = cmd.Process.Signal(syscall.SIGQUIT)
 			_ = cmd.Wait()
 		}
-		_ = os.RemoveAll(dir)
+		<-trashed
+		discard(dir)
 	}
 	if !testcount.AtExit(stop) {
 		_ = os.RemoveAll(dir)
@@ -78,10 +89,8 @@ func launch(initdb, postgres string) (string, error) {
 	}
 	data := filepath.Join(dir, "data")
 	env := append(os.Environ(), "LC_ALL=C")
-	init := exec.Command(initdb, "-D", data, "-E", "UTF8", "-U", "postgres", "-A", "trust", "--no-sync")
-	init.Env = env
-	if out, err := init.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("initdb: %w\n%s", err, out)
+	if err := initData(initdb, postgres, data, env); err != nil {
+		return "", err
 	}
 	cmd = exec.Command(postgres, "-D", data, "-k", dir,
 		"-c", "listen_addresses=", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off",
@@ -123,4 +132,110 @@ func missingDatabase(t testing.TB, required bool) {
 		t.Fatal(msg)
 	}
 	t.Skip(msg)
+}
+
+func cacheRoot() string { return filepath.Join(os.TempDir(), "motte-pgtest") }
+
+func cacheKey(bins ...string) (string, error) {
+	h := sha256.New()
+	for _, b := range bins {
+		fi, err := os.Stat(b)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s %d %d\n", b, fi.Size(), fi.ModTime().UnixNano())
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16], nil
+}
+
+// initData copies a data directory that initdb made once for these binaries, because initdb costs much more than
+// the copy and every package that uses PostgreSQL starts a cluster.
+func initData(initdb, postgres, data string, env []string) error {
+	key, err := cacheKey(initdb, postgres)
+	if err != nil {
+		return err
+	}
+	cached := filepath.Join(cacheRoot(), "initdb-"+key)
+	if _, err := os.Stat(cached); err != nil {
+		if err := os.MkdirAll(cacheRoot(), 0o700); err != nil {
+			return err
+		}
+		tmp, err := os.MkdirTemp(cacheRoot(), "build-")
+		if err != nil {
+			return err
+		}
+		init := exec.Command(initdb, "-D", filepath.Join(tmp, "data"), "-E", "UTF8", "-U", "postgres", "-A", "trust", "--no-sync")
+		init.Env = env
+		if out, err := init.CombinedOutput(); err != nil {
+			_ = os.RemoveAll(tmp)
+			return fmt.Errorf("initdb: %w\n%s", err, out)
+		}
+		if err := os.Rename(filepath.Join(tmp, "data"), cached); err != nil && !errors.Is(err, fs.ErrExist) {
+			if _, serr := os.Stat(cached); serr != nil {
+				_ = os.RemoveAll(tmp)
+				return err
+			}
+		}
+		_ = os.RemoveAll(tmp)
+	}
+	return copyDir(cached, data)
+}
+
+func copyDir(from, to string) error {
+	return filepath.WalkDir(from, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(from, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(to, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o700)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			_ = out.Close()
+			return err
+		}
+		return out.Close()
+	})
+}
+
+// discard moves a stopped cluster to the trash, which a later cluster empties while its tests run, because removing
+// the files of every database of a package takes about half a second at its end.
+func discard(dir string) {
+	trash := filepath.Join(cacheRoot(), "trash")
+	if os.MkdirAll(trash, 0o700) == nil && os.Rename(dir, filepath.Join(trash, filepath.Base(dir))) == nil {
+		return
+	}
+	_ = os.RemoveAll(dir)
+}
+
+// emptyTrash also removes a build of the initdb cache that a crashed process left an hour ago or earlier.
+func emptyTrash() {
+	if entries, err := os.ReadDir(filepath.Join(cacheRoot(), "trash")); err == nil {
+		for _, e := range entries {
+			_ = os.RemoveAll(filepath.Join(cacheRoot(), "trash", e.Name()))
+		}
+	}
+	builds, _ := filepath.Glob(filepath.Join(cacheRoot(), "build-*"))
+	for _, b := range builds {
+		if fi, err := os.Stat(b); err == nil && time.Since(fi.ModTime()) > time.Hour {
+			_ = os.RemoveAll(b)
+		}
+	}
 }

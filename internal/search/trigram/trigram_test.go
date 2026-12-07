@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/quartz"
+
 	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/bucket/mem"
 	"github.com/majorcontext/motte/internal/mtsx"
@@ -21,6 +23,7 @@ import (
 	"github.com/majorcontext/motte/internal/search/scan"
 	"github.com/majorcontext/motte/internal/search/searchtest"
 	"github.com/majorcontext/motte/internal/search/trigram"
+	"github.com/majorcontext/motte/internal/searchmeta/pubtest"
 )
 
 var keys atomic.Int64
@@ -70,6 +73,14 @@ func (a *adapter) Update(ctx context.Context, tree string) error {
 	}
 	a.pubs[tree] = a.cur
 	return nil
+}
+
+func TestMemPublisher(t *testing.T) {
+	t.Parallel()
+	pubtest.Run(t, func(_ *testing.T, clk *quartz.Mock) (trigram.Publisher, pubtest.Retired) {
+		p := &trigram.MemPublisher{Now: func() time.Time { return clk.Now() }}
+		return p, p
+	})
 }
 
 func TestTrigram(t *testing.T) {
@@ -684,6 +695,31 @@ func TestOneAttemptCreatesAtMostTheScratchFilesOfThreeWriters(t *testing.T) {
 		}
 		if got, most := n.Load(), int32(3*(mtsx.MaxRuns+2)); got < 7 || got > most {
 			t.Errorf("fail %v: the attempt created %d scratch files, want 7 to %d", fail, got, most)
+		}
+	}
+}
+
+func TestTwoRefsThatIndexOneTreeNameNoCommonLayer(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	tree := src.add(corpus(50))
+	store, pub := mem.New(), &trigram.MemPublisher{}
+	keys := map[string]string{}
+	for _, ref := range []string{"main", "dev"} {
+		j := job(store, pub, src, src)
+		j.Ref = ref
+		if _, err := j.Update(context.Background(), tree, 1); err != nil {
+			t.Fatal(err)
+		}
+		st, err := pub.Load(context.Background(), ref)
+		if err != nil || len(st.Layers) == 0 {
+			t.Fatalf("the state of %s: %+v %v", ref, st, err)
+		}
+		for _, l := range st.Layers {
+			if other, ok := keys[l.Key]; ok {
+				t.Errorf("refs %s and %s both name layer %s", other, ref, l.Key)
+			}
+			keys[l.Key] = ref
 		}
 	}
 }

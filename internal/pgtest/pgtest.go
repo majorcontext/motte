@@ -19,6 +19,10 @@ import (
 // DSNEnv is the environment variable that Pool reads when it gets no DSN.
 const DSNEnv = "MOTTE_TEST_DATABASE_URL"
 
+// DisposableEnv set to 1 says that the server of DSNEnv is thrown away after the tests, so Pool may leave databases
+// on it, and gives each test a copy of a template database there, as it does on the throwaway cluster.
+const DisposableEnv = "MOTTE_TEST_DATABASE_DISPOSABLE"
+
 // Pool creates a fresh schema in the database at dsn, applies the migrations and returns a pool on it. An empty dsn
 // is read from DSNEnv. When that is empty too, Pool starts one throwaway cluster for the package from the binaries
 // of BinEnv or PATH. Without binaries it skips the test, or fails it when RequireEnv is 1. Cleanup drops the schema.
@@ -32,7 +36,7 @@ func pool(t testing.TB, dsn string, required bool) *pgxpool.Pool {
 	if dsn == "" {
 		dsn = os.Getenv(DSNEnv)
 	}
-	disposable := false
+	disposable, external := os.Getenv(DisposableEnv) == "1", dsn != ""
 	if dsn == "" {
 		var err error
 		if dsn, err = startCluster(t); err != nil {
@@ -47,7 +51,7 @@ func pool(t testing.TB, dsn string, required bool) *pgxpool.Pool {
 	ctx := context.Background()
 	if disposable {
 		if admin := sharedAdmin(ctx, dsn); admin != nil {
-			if p := copyOfTemplate(ctx, t, admin, dsn); p != nil {
+			if p := copyOfTemplate(ctx, t, admin, dsn, external); p != nil {
 				return p
 			}
 		}
@@ -99,7 +103,7 @@ type template struct {
 }
 
 // A killed test process leaves its databases behind, so only the disposable cluster of startCluster gets them.
-func copyOfTemplate(ctx context.Context, t testing.TB, admin *pgxpool.Pool, dsn string) *pgxpool.Pool {
+func copyOfTemplate(ctx context.Context, t testing.TB, admin *pgxpool.Pool, dsn string, external bool) *pgxpool.Pool {
 	t.Helper()
 	once, _ := templates.LoadOrStore(dsn, sync.OnceValue(func() template {
 		name := randomName("tmpl_")
@@ -107,12 +111,23 @@ func copyOfTemplate(ctx context.Context, t testing.TB, admin *pgxpool.Pool, dsn 
 		if err != nil {
 			return template{err: err}
 		}
+		if external {
+			for _, set := range []string{"fsync", "synchronous_commit", "full_page_writes"} {
+				_, _ = own.Exec(ctx, "ALTER SYSTEM SET "+set+" = off")
+			}
+			_, _ = own.Exec(ctx, "SELECT pg_reload_conf()")
+		}
 		if _, err := own.Exec(ctx, "CREATE DATABASE "+name); err != nil {
 			own.Close()
 			return template{err: err}
 		}
 		testcount.AtExit(func() {
-			_, _ = own.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
+			madeMu.Lock()
+			names := append([]string{name}, made...)
+			madeMu.Unlock()
+			for _, n := range names {
+				_, _ = own.Exec(ctx, "DROP DATABASE IF EXISTS "+n+" WITH (FORCE)")
+			}
 			own.Close()
 		})
 		cfg, err := pgxpool.ParseConfig(dsn)
@@ -145,6 +160,11 @@ func copyOfTemplate(ctx context.Context, t testing.TB, admin *pgxpool.Pool, dsn 
 		t.Fatal(err)
 	}
 	n := created.Add(1)
+	if external {
+		madeMu.Lock()
+		made = append(made, name)
+		madeMu.Unlock()
+	}
 	t.Cleanup(func() {
 		p.Close()
 		if n > keepDatabases {
@@ -157,6 +177,8 @@ func copyOfTemplate(ctx context.Context, t testing.TB, admin *pgxpool.Pool, dsn 
 var (
 	admins  sync.Map
 	created atomic.Int64
+	madeMu  sync.Mutex
+	made    []string
 )
 
 // keepDatabases is how many databases of one process stay until the cluster ends. A drop is a checkpoint, and a database

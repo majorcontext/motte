@@ -25,6 +25,9 @@ jobs:
           --health-retries 10
     env:
       MOTTE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      # The service container is thrown away after the job: pgtest gives each test a copy of a template database
+      # there and turns off fsync, as on its own throwaway cluster.
+      MOTTE_TEST_DATABASE_DISPOSABLE: "1"
       SEAMS_REQUIRED: "1"
       # Throwaway credentials of the MinIO container that the next steps start.
       MOTTE_TEST_S3_ENDPOINT: http://localhost:9000

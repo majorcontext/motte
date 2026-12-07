@@ -30,6 +30,8 @@ var (
 	ErrEventsPruned = errors.New("meta: events pruned")
 	// ErrManifestStale is a manifest write whose expected generation is not the stored one.
 	ErrManifestStale = errors.New("meta: manifest generation conflict")
+	// ErrSearchLate is a search manifest swap after its deadline, or one that names a file that a collector deletes.
+	ErrSearchLate = errors.New("meta: search manifest swap too late")
 	// ErrLeaseHeld is a lease or cursor write by an owner that does not hold the lease.
 	ErrLeaseHeld = errors.New("meta: lease held by another owner")
 	// ErrRepoDeleted is a read or write of a repository that DeleteRepo deleted. It wraps ErrNotFound.
@@ -326,7 +328,19 @@ type Store interface {
 	ForgetRetired(ctx context.Context, repo string, keys []string) error
 	// ManifestRepos lists the text of every repo that has a manifest, in byte order.
 	ManifestRepos(ctx context.Context) ([]string, error)
+	// SearchManifest returns the search manifest of a ref of a repo, or ErrNotFound.
+	SearchManifest(ctx context.Context, repo, ref string) (Manifest, error)
+	// SwapSearchManifest stores body, at most MaxSearchManifest bytes, as the search manifest of a ref when the stored
+	// generation is expect (0 when none is stored), and returns the new generation. In the same transaction it removes
+	// named from the retired files and records retired as retired at at. It refuses with ErrSearchLate when its deadline
+	// notAfter has passed, or when a collector deletes a key of named, so a file that a collector may delete is never
+	// named. SQLite and PostgreSQL read the wall clock of the process last before the write commits; D1 reads the clock
+	// of the database once, in the statement that moves the generation. A lost swap is ErrManifestStale.
+	SwapSearchManifest(ctx context.Context, repo, ref string, expect int64, body []byte, named, retired []string, at, notAfter time.Time) (int64, error)
 }
+
+// MaxSearchManifest is the largest body of a search manifest.
+const MaxSearchManifest = 16 << 10
 
 // Fence is the state of a workspace row that every fenced write checks. A
 // backend reads it after a conditional write changed nothing, and these
