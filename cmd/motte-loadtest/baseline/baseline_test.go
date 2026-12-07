@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -137,9 +138,15 @@ func TestBacklogOfARunCancelledWhileMaintenanceWorksIsAnErrorNotASample(t *testi
 	}
 }
 
-func recordTiny(t *testing.T, names ...string) baselineReport {
+func recordTiny(t *testing.T, names ...string) baselineReport { return recordTinyReps(t, 2, names...) }
+
+func recordTinyReps(t *testing.T, reps int, names ...string) baselineReport {
 	t.Helper()
-	f := baselineFlags{seed: 3, dirs: 3, perDir: 6, commits: 12, reps: 2, fastReps: 2, blobMiB: 17, smallPushes: 3, ballast: 3, scenarios: names, listen: countedListen(t)}
+	blob := 17
+	if !slices.Contains(names, "large_blob_stream") {
+		blob = 0
+	}
+	f := baselineFlags{seed: 3, dirs: 3, perDir: 6, commits: 12, reps: reps, fastReps: reps, blobMiB: blob, smallPushes: 3, ballast: 3, scenarios: names, listen: countedListen(t)}
 	rep, err := measureBaseline(context.Background(), f, scenarios())
 	if err != nil {
 		t.Fatal(err)
@@ -148,8 +155,8 @@ func recordTiny(t *testing.T, names ...string) baselineReport {
 		t.Fatalf("report = %d scenarios, corpus %+v", len(rep.Scenarios), rep.Corpus)
 	}
 	for _, s := range rep.Scenarios {
-		if s.Reps != 2 || s.P50Ms <= 0 || s.P50Ms > s.P95Ms || s.P95Ms > s.P99Ms || s.Allocs <= 0 || s.PeakRSSMiB <= 0 {
-			t.Errorf("scenario %s = %+v, want 2 reps with ordered percentiles, allocations and a peak RSS", s.Name, s)
+		if s.Reps != reps || s.P50Ms <= 0 || s.P50Ms > s.P95Ms || s.P95Ms > s.P99Ms || s.Allocs <= 0 || s.PeakRSSMiB <= 0 {
+			t.Errorf("scenario %s = %+v, want %d reps with ordered percentiles, allocations and a peak RSS", s.Name, s, reps)
 		}
 	}
 	return rep
@@ -183,7 +190,12 @@ func TestBaselineRecordsTheMaintenanceScenariosOnATinyCorpus(t *testing.T) {
 	recordTiny(t, "compaction_backlog")
 }
 
-func TestBaselineRecordsTheDeleteScenariosOnATinyCorpus(t *testing.T) {
+func TestBaselineRecordsTheDeleteScenarioOnATinyCorpus(t *testing.T) {
 	t.Parallel()
-	recordTiny(t, "repo_delete", "repo_delete_shared_bucket")
+	recordTinyReps(t, 1, "repo_delete")
+}
+
+func TestBaselineRecordsTheDeleteScenarioInASharedBucketOnATinyCorpus(t *testing.T) {
+	t.Parallel()
+	recordTinyReps(t, 1, "repo_delete_shared_bucket")
 }

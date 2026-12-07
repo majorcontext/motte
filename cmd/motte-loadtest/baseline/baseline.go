@@ -337,13 +337,15 @@ func (h *harness) setup(ctx context.Context) (corpusInfo, error) {
 	if err := h.pushCorpus(ctx, svc, h.repoText(), objs, h.cp.tip); err != nil {
 		return corpusInfo{}, err
 	}
-	h.blob, h.blobSHA = largeBlob(h.f.blobMiB<<20, h.f.seed)
-	node, err := h.nodeFor(ctx, svc, h.repoText(), "ws-setup")
-	if err != nil {
-		return corpusInfo{}, err
-	}
-	if err := node.PutBlob(ctx, h.blobSHA, int64(len(h.blob)), bytesReader(h.blob)); err != nil {
-		return corpusInfo{}, err
+	if h.f.blobMiB > 0 {
+		h.blob, h.blobSHA = largeBlob(h.f.blobMiB<<20, h.f.seed)
+		node, err := h.nodeFor(ctx, svc, h.repoText(), "ws-setup")
+		if err != nil {
+			return corpusInfo{}, err
+		}
+		if err := node.PutBlob(ctx, h.blobSHA, int64(len(h.blob)), bytesReader(h.blob)); err != nil {
+			return corpusInfo{}, err
+		}
 	}
 	return corpusInfo{Files: len(h.cp.files), Commits: len(h.cp.commits), Objects: len(objs), PackBytes: len(pack), BlobBytes: int64(len(h.blob))}, nil
 }
