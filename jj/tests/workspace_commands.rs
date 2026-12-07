@@ -1280,3 +1280,24 @@ fn a_refused_swap_drops_its_record_and_an_uncertain_one_keeps_it() {
 fn flush_with(f: &Fixture, ws: &Workspace, flag: &str) -> Value {
     parse_flush(&f.jj_env(&ws.mount, &["motte", "flush", flag], &[]))
 }
+
+/// Catches a phantom workspace: jj commits and publishes the operation that adds a workspace
+/// before the working-copy factory refuses it, so a failed `jj workspace add` changed the op log.
+#[test]
+fn a_refused_workspace_add_publishes_no_operation() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    let first = flush(&f, &ws)["op"].as_str().unwrap().to_owned();
+    let dest = f.dir.path().join("second");
+    let dest = dest.to_str().unwrap();
+    let (ok, text) = f.jj_try(&ws.mount, &["workspace", "add", dest], &[]);
+    assert!(!ok, "the add must fail: {text}");
+    assert_eq!(
+        f.daemon.state.lock().unwrap().opheads.clone().unwrap().1,
+        std::slice::from_ref(&first),
+        "the refused add published an operation"
+    );
+    assert_eq!(local_heads(&ws), [first]);
+    assert!(!std::path::Path::new(dest).exists());
+    assert!(text.contains("jj new"), "{text}");
+}

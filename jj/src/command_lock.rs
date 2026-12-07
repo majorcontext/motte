@@ -103,6 +103,12 @@ pub async fn hook(
     helper: &CommandHelper,
     next: BoxedAsyncCliDispatch<'_>,
 ) -> Result<(), CommandError> {
+    if adds_a_workspace(helper) {
+        return Err(user_error(
+            "`jj workspace add` is not supported: a motte workspace has one working copy. Keep \
+             several changes in it and switch between them with `jj new` or `jj edit`",
+        ));
+    }
     let subcommand = motte_subcommand(helper);
     if subcommand == Some("sync") {
         return next.call(ui, helper).await;
@@ -130,6 +136,18 @@ pub async fn hook(
         }
     };
     next.call(ui, helper).await
+}
+
+fn adds_a_workspace(helper: &CommandHelper) -> bool {
+    let adds = helper
+        .matches()
+        .subcommand()
+        .filter(|(name, _)| *name == "workspace")
+        .is_some_and(|(_, m)| m.subcommand_name() == Some("add"));
+    adds && helper.workspace_loader().is_ok_and(|l| {
+        std::fs::read_to_string(l.workspace_root().join(".jj/working_copy/type"))
+            .is_ok_and(|t| t.trim() == motte_jj::wc::WC_NAME)
+    })
 }
 
 /// Whether the workspace that the command loaded has a rebuild of its `.jj` that did not finish.
