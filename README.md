@@ -80,6 +80,13 @@ The limits:
 - SQLite and a directory serve one service process. Several replicas need PostgreSQL or D1 and a shared object store.
 - The service answers `/ready` only after it has loaded the pack indexes of every repository.
 
+## Upgrading to 0.51
+
+- Maintenance runs by default. The service compacts packs, merges layers and deletes the retired pack and layer files after the grace (`MOTTE_COMPACTION_GRACE`, default 1 hour). To stop it, set `MOTTE_MAINTENANCE=pause` on every replica. A paused replica starts no new work. It does not bring back a file that a replica deleted before.
+- The service refuses to start when `MOTTE_COMPACTION_GRACE` is less than 20 minutes.
+- `MOTTE_COMPACTION` is deprecated. 0.51 and 0.52 read it (`true` is `on`, `false` is `pause`) and log a warning, and `MOTTE_MAINTENANCE` wins when both are set. 0.53 removes it. Use `MOTTE_MAINTENANCE=on` or `MOTTE_MAINTENANCE=pause`.
+- Protected refs are numbered from 0.51. During a rolling deploy or a rollback, a 0.50 replica must not force-update or delete a protected ref, because it could give a position twice. Keep the window of mixed versions short. Do not roll back below 0.51 while the repositories have numbered refs.
+
 ## Use a shared deployment
 
 On a deployment that an administrator runs, you need no identity provider, no tunnel and no other service. `URL` is the address of the deployment and `REPO` is the repository path.
