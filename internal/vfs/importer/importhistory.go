@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -97,10 +98,21 @@ func ImportHistory(ctx context.Context, st HistoryStore, remote, ref string, log
 	return commit, stats, nil
 }
 
+// gitRepo runs git with gitBounds and a thread count of the CPUs that the process may use on every call. A default
+// git holds a window of objects of up to 16 MiB for each thread and maps the pack in large windows.
 type gitRepo struct{ dir string }
 
+var gitBounds = []string{
+	"-c", "pack.windowMemory=32m",
+	"-c", "pack.deltaCacheSize=16m",
+	"-c", "core.deltaBaseCacheLimit=32m",
+	"-c", "core.packedGitLimit=128m",
+	"-c", "core.packedGitWindowSize=16m",
+}
+
 func (g gitRepo) cmd(ctx context.Context, stdin io.Reader, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	bounds := append(slices.Clone(gitBounds), "-c", "pack.threads="+strconv.Itoa(runtime.GOMAXPROCS(0)))
+	cmd := exec.CommandContext(ctx, "git", append(bounds, args...)...)
 	cmd.Dir, cmd.Stdin = g.dir, stdin
 	return cmd
 }
@@ -110,9 +122,21 @@ func (g gitRepo) run(ctx context.Context, stdin io.Reader, args ...string) (stri
 	cmd := g.cmd(ctx, stdin, args...)
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("vfs: git %s: %w: %s", args[0], err, strings.TrimSpace(out.String()))
+		return "", gitError(args[0], err, strings.TrimSpace(out.String()))
 	}
 	return strings.TrimSpace(out.String()), nil
+}
+
+// ErrTempFull marks a git call that failed because the temporary directory is full. The directory holds the whole
+// fetched history, so the space that an import needs grows with the repository.
+var ErrTempFull = errors.New("vfs: the temporary directory is full: give the import more storage or point TMPDIR at a larger one")
+
+func gitError(command string, err error, output string) error {
+	err = fmt.Errorf("vfs: git %s: %w: %s", command, err, output)
+	if strings.Contains(output, "No space left on device") {
+		return errors.Join(ErrTempFull, err)
+	}
+	return err
 }
 
 func (g gitRepo) lines(ctx context.Context, args ...string) ([]string, error) {

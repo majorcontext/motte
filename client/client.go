@@ -84,13 +84,26 @@ func (c *Client) doWithin(ctx context.Context, budget time.Duration, method, pat
 		defer cancel()
 	}
 	var body io.Reader
-	size, kind := int64(0), ""
+	size := int64(0)
 	if in != nil {
 		raw, err := json.Marshal(in)
 		if err != nil {
 			return err
 		}
-		body, size, kind = bytes.NewReader(raw), int64(len(raw)), "application/json"
+		body, size = bytes.NewReader(raw), int64(len(raw))
+	}
+	return c.doBody(ctx, 0, method, path, body, size, out)
+}
+
+func (c *Client) doBody(ctx context.Context, budget time.Duration, method, path string, body io.Reader, size int64, out any) error {
+	if budget > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
+	}
+	kind := ""
+	if body != nil {
+		kind = "application/json"
 	}
 	resp, err := c.send(ctx, method, path, body, size, kind)
 	if err != nil {
@@ -116,6 +129,9 @@ func (c *Client) send(ctx context.Context, method, path string, body io.Reader, 
 	}
 	if body != nil {
 		req.ContentLength = size
+	}
+	if rb, ok := body.(replayBody); ok {
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(rb.fresh()), nil }
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	if contentType != "" {
@@ -338,7 +354,50 @@ func (c *Client) PutObjects(ctx context.Context, objs []Object) ([]string, error
 
 // ImportPack stores a pack and its v2 index. packID is the lowercase hex SHA-256 of pack.
 func (c *Client) ImportPack(ctx context.Context, packID string, index, pack []byte) error {
-	return c.do(ctx, http.MethodPut, "/v1/vcs/packs"+segs(packID), api.ImportPackRequest{Index: b64(index), Pack: b64(pack)}, nil)
+	body, size := importPackBody(index, pack)
+	return c.doBody(ctx, c.budget, http.MethodPut, "/v1/vcs/packs"+segs(packID), body, size, nil)
+}
+
+type replayBody struct {
+	io.Reader
+	fresh func() io.Reader
+}
+
+// importPackBody is the JSON of api.ImportPackRequest, encoded while it is read, so the base64 text of a pack of tens
+// of MiB is never held whole. It can be replayed, as the transport needs to retry on a stale connection.
+func importPackBody(index, pack []byte) (io.Reader, int64) {
+	const head, mid, tail = `{"index":"`, `","pack":"`, `"}`
+	size := int64(len(head)+len(mid)+len(tail)) + int64(base64.StdEncoding.EncodedLen(len(index))+base64.StdEncoding.EncodedLen(len(pack)))
+	fresh := func() io.Reader {
+		return io.MultiReader(strings.NewReader(head), &b64Reader{src: index}, strings.NewReader(mid), &b64Reader{src: pack}, strings.NewReader(tail))
+	}
+	return replayBody{fresh(), fresh}, size
+}
+
+type b64Reader struct {
+	src  []byte
+	rest []byte
+}
+
+func (r *b64Reader) Read(p []byte) (int, error) {
+	if len(r.rest) > 0 {
+		n := copy(p, r.rest)
+		r.rest = r.rest[n:]
+		return n, nil
+	}
+	if len(r.src) == 0 {
+		return 0, io.EOF
+	}
+	if len(p) < 4 {
+		r.rest = base64.StdEncoding.AppendEncode(nil, r.src[:min(3, len(r.src))])
+		r.src = r.src[min(3, len(r.src)):]
+		return r.Read(p)
+	}
+	n := min(len(r.src), len(p)/4*3)
+	m := base64.StdEncoding.EncodedLen(n)
+	base64.StdEncoding.Encode(p[:m], r.src[:n])
+	r.src = r.src[n:]
+	return m, nil
 }
 
 // PutBlob stores the blob sha of size bytes, over 16 MiB and at most 256 MiB, which it streams from r. The budget of

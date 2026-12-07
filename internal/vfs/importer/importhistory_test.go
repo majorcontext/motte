@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -160,5 +161,30 @@ func TestChunkObjectsBoundsBytesAndCount(t *testing.T) {
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("%s: chunk sizes %v; want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestGitCallsCarryMemoryBounds: a git call that runs without the pack and mapping limits holds a window of
+// objects for each CPU and maps the pack whole, so its memory follows the objects and the CPU count.
+func TestGitCallsCarryMemoryBounds(t *testing.T) {
+	t.Parallel()
+	args := gitRepo{dir: t.TempDir()}.cmd(t.Context(), nil, "pack-objects").Args
+	i := slices.Index(args, "pack-objects")
+	for _, key := range []string{"pack.windowMemory=", "core.packedGitLimit=", "core.packedGitWindowSize=", "core.deltaBaseCacheLimit=", "pack.deltaCacheSize=", "pack.threads="} {
+		if !slices.ContainsFunc(args[:i], func(a string) bool { return len(a) > len(key) && a[:len(key)] == key }) {
+			t.Errorf("git call has no %s before its command: %v", key, args)
+		}
+	}
+}
+
+// TestGitFailureOnAFullDiskNamesTheTempDirectory: a git call that fails with ENOSPC returns ErrTempFull, so an
+// operator sees what to resize and not a bare git status.
+func TestGitFailureOnAFullDiskNamesTheTempDirectory(t *testing.T) {
+	t.Parallel()
+	if err := gitError("fetch", io.EOF, "fatal: write error: No space left on device"); !errors.Is(err, ErrTempFull) {
+		t.Fatalf("err = %v, want ErrTempFull", err)
+	}
+	if err := gitError("fetch", io.EOF, "fatal: bad object"); errors.Is(err, ErrTempFull) {
+		t.Fatalf("err = %v, want no ErrTempFull", err)
 	}
 }

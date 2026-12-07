@@ -2,6 +2,7 @@ package client_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -169,5 +171,49 @@ func TestBlobStreamRefusesAStreamThatDoesNotMatchItsRequest(t *testing.T) {
 		if err := client.New(srv.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).BlobStream(t.Context(), names, func(string, []byte) error { return nil }); err == nil {
 			t.Errorf("%s: the stream was accepted", name)
 		}
+	}
+}
+
+func TestImportPackBodyIsTheJSONOfTheRequest(t *testing.T) {
+	t.Parallel()
+	index, pack := []byte("idx\x00\xff"), []byte(strings.Repeat("pack\x01", 1000))
+	want, err := json.Marshal(api.ImportPackRequest{Index: base64.StdEncoding.EncodeToString(index), Pack: base64.StdEncoding.EncodeToString(pack)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	var length int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ = io.ReadAll(r.Body)
+		length = r.ContentLength
+	}))
+	defer ts.Close()
+	if err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).ImportPack(context.Background(), "p", index, pack); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) || length != int64(len(want)) {
+		t.Fatalf("body %d bytes, length %d; want the %d bytes of the JSON request", len(got), length, len(want))
+	}
+}
+
+type slowBody struct{ got, again []byte }
+
+func (b *slowBody) RoundTrip(r *http.Request) (*http.Response, error) {
+	b.got, _ = io.ReadAll(iotest.OneByteReader(r.Body))
+	if r.GetBody == nil {
+		return nil, errors.New("request has no GetBody")
+	}
+	again, _ := r.GetBody()
+	b.again, _ = io.ReadAll(again)
+	return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Request: r}, nil
+}
+
+func TestImportPackBodyReadsInAnySizeAndReplays(t *testing.T) {
+	t.Parallel()
+	tr := &slowBody{}
+	err := client.New("http://x.test", client.StaticGrant("g"), client.WithHTTPClient(&http.Client{Transport: tr})).ImportPack(context.Background(), "p", []byte("ab"), []byte("pack"))
+	want := `{"index":"YWI=","pack":"cGFjaw=="}`
+	if err != nil || string(tr.got) != want || string(tr.again) != want {
+		t.Fatalf("err %v, body %q, replay %q; want %q twice", err, tr.got, tr.again, want)
 	}
 }
