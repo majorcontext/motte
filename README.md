@@ -2,7 +2,7 @@
 
 motte is a version control store and a set of virtual workspaces for coding agents. It is built on [jj](https://github.com/jj-vcs/jj).
 
-- **Lazy-loaded workspaces.** On Linux, a workspace shows the full tree of a commit with no clone and no sparse checkout. The daemon fetches the content of a file when a process reads it.
+- **Lazy-loaded workspaces.** On Linux, and on macOS 27 from a source build, a workspace shows the full tree of a commit with no clone and no sparse checkout. The daemon fetches the content of a file when a process reads it.
 - **Workspaces that you can restore on another machine.** motte stores the history and the snapshots of each workspace, so the saved state does not depend on one disk.
 - **Built for large repositories.** One repository can be large, and many clients can clone, fetch and push at the same time. The design target is tens of millions of objects in one repository.
 
@@ -64,16 +64,20 @@ What works:
 - Native repositories, and git over HTTP (protocol v2): clone, fetch and push with ordinary `git`.
 - The jj backend (`jj motte`) and the workspace daemon `motte-vfsd`.
 - Protected refs: only a land with a `merge` grant changes a protected ref such as `main`.
+- Commit positions: each commit on the first-parent chain of a protected ref gets a number that only goes up, as in Chromium's `main@{#123456}`. The number sits beside the hash and never changes it.
 - A land API that rebases a change onto the current tip and merges non-conflicting edits to the same file. A land fails with a conflict when both sides change the same lines, and when the caller sets an expected tree that no longer matches.
 - Ref events and subscriptions.
+- Workspace layers: the ignored directories that an install built, such as `node_modules`, are stored once and mounted in place in a later workspace with the same inputs.
+- A read-only repos volume that shows each repository that a control plane allows, attached on the first lookup.
+- Maintenance runs by default: the service compacts packs and merges index layers.
 - Metadata in PostgreSQL, SQLite or Cloudflare D1. Objects in Cloud Storage, an S3-compatible store or a directory.
 - Per-user tokens, and sign-in through an OIDC issuer.
 - Releases: the container images of the service and the daemon, and the `jj` binary for Linux amd64 and arm64. A release does not attach the `motte` and `motte-vfsd` binaries. Build them with `go install`.
 
 The limits:
 
-- Workspaces run on Linux only. macOS support is in progress and is not released. On other systems `motte-vfsd` prints a message and exits.
-- The daemon mounts with FUSE and needs root, or a host that lets it read `trusted.*` file attributes.
+- A release ships the Linux daemon only. On macOS 27 the daemon serves a workspace through FSKit, but you build and sign the `Motte` app in `macos/` yourself. On other systems `motte-vfsd` prints a message and exits.
+- On Linux the daemon mounts with FUSE and needs root, or a host that lets it read `trusted.*` file attributes.
 - The service does not offer shallow fetches. Clone without `--depth`.
 - An object is at most 16 MiB, except a large blob: it can be up to 256 MiB, and only through the blob routes. A blob over 256 MiB cannot be stored.
 - One deployment serves one tenant. motte has no web interface, no review model and no user accounts. The caller decides who may do what.
