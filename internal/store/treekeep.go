@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 
 	"go.opentelemetry.io/otel/attribute"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/treeindex"
@@ -73,12 +76,15 @@ func (s *Service) ownReservation() (ensure func(int64) error, release func()) {
 	return ensure, func() { s.budget.Release(reserved) }
 }
 
-// TreeIndex returns the index of the tree, kept or built now. A build takes its memory from the service budget without
-// waiting and fails when the budget lacks it, and the first reservation of a request is held only for a read of a kept
-// object. A tree that the repository lacks, one with more than treeindex.MaxEntries entries or MaxTreeBytes of tree
-// objects, and a failed check of the index it builds answer ErrNotFound: the caller reads the trees in bulk. ensure
-// raises the reservation of the request to at least the bytes that it is given.
-func (s *Service) TreeIndex(ctx context.Context, repo Repo, tree gitpack.SHA, ensure func(int64) error) (out []byte, err error) {
+// TreeIndex returns the index of the tree, kept or built now. A build charges its memory to the reservation of the
+// request through ensure, so it waits for memory as the request does. idle releases that reservation: the request calls
+// it before it waits for a build that another request runs or for a build slot, so that no request holds memory while
+// it waits for another one. A request whose own build fails returns that failure; a request whose shared build of
+// another request fails builds again itself, at most twice. A tree that the repository lacks, one with more than
+// treeindex.MaxEntries entries or MaxTreeBytes of tree objects, and a failed check of the index it builds answer
+// ErrNotFound: the caller reads the trees in bulk. ensure raises the reservation of the request to at least the bytes
+// that it is given.
+func (s *Service) TreeIndex(ctx context.Context, repo Repo, tree gitpack.SHA, ensure func(int64) error, idle func()) (out []byte, err error) {
 	ctx, end := StartSpan(ctx, "vcs.tree_index")
 	source := "kept"
 	defer func() { end(err, attribute.String("source", source), attribute.Int("bytes", len(out))) }()
@@ -90,17 +96,54 @@ func (s *Service) TreeIndex(ctx context.Context, repo Repo, tree gitpack.SHA, en
 		return b, err
 	}
 	source = "built_on_request"
-	built, err, shared := s.treeBuilds.Do(key, func() (any, error) {
-		if err := s.treeBuild.Acquire(ctx, 1); err != nil {
-			return nil, err
+	var mu sync.Mutex
+	gone := false
+	defer func() {
+		mu.Lock()
+		gone = true
+		mu.Unlock()
+	}()
+	own := func(n int64) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if gone {
+			return context.Canceled
 		}
-		defer s.treeBuild.Release(1)
-		own, release := s.ownReservation()
-		defer release()
-		return s.buildTreeIndex(ctx, repo, tree, own)
-	})
-	if shared {
-		source = "coalesced"
+		return ensure(n)
+	}
+	var built any
+	for attempt := 0; ; attempt++ {
+		if idle != nil {
+			idle()
+		}
+		var ran atomic.Bool
+		ch := s.treeBuilds.DoChan(key, func() (any, error) {
+			ran.Store(true)
+			if err := s.treeBuild.Acquire(ctx, 1); err != nil {
+				return nil, err
+			}
+			defer s.treeBuild.Release(1)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return s.buildTreeIndex(ctx, repo, tree, own)
+		})
+		var res singleflight.Result
+		select {
+		case res = <-ch:
+		case <-ctx.Done():
+			if !ran.Load() {
+				return nil, ctx.Err()
+			}
+			res = <-ch
+		}
+		if !ran.Load() {
+			source = "coalesced"
+		}
+		built, err = res.Val, res.Err
+		if err == nil || ran.Load() || errors.Is(err, ErrNotFound) || ctx.Err() != nil || attempt == 2 {
+			break
+		}
 	}
 	if err != nil {
 		return nil, err

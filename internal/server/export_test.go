@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -17,6 +18,25 @@ func HoldBudget(t testing.TB, s *Server, n int64) {
 		t.Fatal(err)
 	}
 	t.Cleanup(release)
+}
+
+func QueueReserve(t testing.TB, s *Server, n int64) (done <-chan struct{}) {
+	t.Helper()
+	ch := make(chan struct{})
+	go func() {
+		defer close(ch)
+		if release, err := s.objects.Reserve(t.Context(), n); err == nil {
+			release()
+		}
+	}()
+	for {
+		release, ok := s.objects.TryReserve(1)
+		if !ok {
+			return ch
+		}
+		release()
+		runtime.Gosched()
+	}
 }
 
 // SetSweepRows sets the page of rows that a sweep pass purges. Zero restores the default.

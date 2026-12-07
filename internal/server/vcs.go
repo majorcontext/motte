@@ -239,7 +239,7 @@ func (s *Server) getTreeIndex(w http.ResponseWriter, r *http.Request, c call) er
 	if err != nil {
 		return err
 	}
-	b, err := s.objects.TreeIndex(r.Context(), c.repo, sha, hold.grow)
+	b, err := s.objects.TreeIndex(r.Context(), c.repo, sha, hold.grow, hold.drop)
 	if err != nil {
 		return err
 	}

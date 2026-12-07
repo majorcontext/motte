@@ -37,6 +37,7 @@ type searchHold struct {
 	fixed    int64
 	releases []func()
 	need     int64
+	resume   int64
 }
 
 func (h *searchHold) take(ctx context.Context, n int64) error {
@@ -243,22 +244,17 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 		}
 		return err
 	}
-	q, err := search.Compile(sreq)
-	if err != nil {
+	if _, err := search.Compile(sreq); err != nil {
 		s.writeError(w, api.CodeSearchInvalid, err.Error(), nil)
 		return nil
 	}
 	var out api.SearchResponse
 	for attempt := 0; ; attempt++ {
-		out, err = s.searchOnce(ctx, c, commit, q, hold, deadline)
-		if errors.Is(err, store.ErrNoMemory) {
-			hold.need, err = max(hold.need, hold.held), errSearchMore
-		}
+		out, err = s.searchOnce(ctx, c, commit, sreq, hold, deadline)
 		if !errors.Is(err, errSearchMore) || attempt+1 == searchAttempts {
 			break
 		}
 		need := max(hold.need, hold.fixed+reserveRead+searchAnswerBytes+searchWindowCost+searchBlobBound)
-		q = nil
 		hold.drop()
 		hold.need = 0
 		if need > store.MemoryBudget {
@@ -266,9 +262,6 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 			break
 		}
 		if err = hold.take(ctx, need); err != nil {
-			break
-		}
-		if q, err = search.Compile(sreq); err != nil {
 			break
 		}
 	}
@@ -289,7 +282,7 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 	return nil
 }
 
-func (s *Server) searchOnce(ctx context.Context, c call, commit gitpack.SHA, q *search.Query, hold *searchHold, deadline time.Time) (api.SearchResponse, error) {
+func (s *Server) searchOnce(ctx context.Context, c call, commit gitpack.SHA, sreq search.Request, hold *searchHold, deadline time.Time) (api.SearchResponse, error) {
 	base := hold.fixed + reserveRead
 	const rest = searchAnswerBytes + searchWindowCost + searchBlobBound
 	var peak int64
@@ -308,7 +301,20 @@ func (s *Server) searchOnce(ctx context.Context, c call, commit gitpack.SHA, q *
 	if err != nil {
 		return api.SearchResponse{}, err
 	}
-	raw, err := s.objects.TreeIndex(ctx, c.repo, info.Tree, func(n int64) error { return grow(base + 3*n) })
+	idle := func() {
+		hold.resume = max(hold.resume, hold.held)
+		hold.drop()
+	}
+	ensure := func(n int64) error {
+		if hold.held == 0 && hold.resume > 0 {
+			if err := hold.take(ctx, hold.resume); err != nil {
+				return err
+			}
+			hold.resume = 0
+		}
+		return grow(base + 3*n)
+	}
+	raw, err := s.objects.TreeIndex(ctx, c.repo, info.Tree, ensure, idle)
 	if errors.Is(err, store.ErrNotFound) {
 		has, herr := s.objects.Has(ctx, c.repo, []gitpack.SHA{info.Tree})
 		if herr != nil {
@@ -334,6 +340,10 @@ func (s *Server) searchOnce(ctx context.Context, c call, commit gitpack.SHA, q *
 		return api.SearchResponse{}, err
 	}
 	if err := hold.grow(peak + rest); err != nil {
+		return api.SearchResponse{}, err
+	}
+	q, err := search.Compile(sreq)
+	if err != nil {
 		return api.SearchResponse{}, err
 	}
 	files, longest := countFiles(trees, info.Tree)

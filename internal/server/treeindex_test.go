@@ -5,13 +5,21 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/majorcontext/motte/client"
+	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/server"
+	"github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/internal/testhook"
 	"github.com/majorcontext/motte/internal/treeindex"
+	"github.com/majorcontext/motte/testserver"
 )
 
 func keptTrees(t *testing.T, e *env) string {
@@ -179,4 +187,53 @@ func longNameIndex(t *testing.T) longIndex {
 		t.Fatal(err)
 	}
 	return longIndex{root, obj}
+}
+
+type gatedBucket struct {
+	bucket.Store
+	gate func(key string)
+}
+
+func (b gatedBucket) Get(ctx context.Context, key string) ([]byte, error) {
+	b.gate(key)
+	return b.Store.Get(ctx, key)
+}
+
+func (b gatedBucket) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	b.gate(key)
+	return b.Store.GetRange(ctx, key, off, n)
+}
+
+func TestATreeIndexBuildStartsWhileARequestWaitsForMemory(t *testing.T) {
+	t.Parallel()
+	ts := testserver.Start(t)
+	var armed atomic.Pointer[string]
+	reached, open := make(chan struct{}), make(chan struct{})
+	srv := server.New(server.Config{Meta: testhook.Of(ts).Meta, Verifier: testhook.Of(ts).Verifier, Bucket: gatedBucket{testhook.Of(ts).Bucket, func(key string) {
+		if p := armed.Load(); p != nil && strings.Contains(key, "/trees/"+*p) && armed.CompareAndSwap(p, nil) {
+			close(reached)
+			<-open
+		}
+	}}})
+	t.Cleanup(srv.Close)
+	web := httptest.NewServer(srv.Handler())
+	t.Cleanup(web.Close)
+	ts.URL = web.URL
+	e := newEnvOn(t, func(testing.TB) *testserver.Server { return ts })
+	var o objSet
+	files := map[string]string{"a": "alpha", "d/b": "beta"}
+	o.commit(files, "", "one")
+	tree := o.tree(files)
+	o.upload(t, e, repoText)
+	armed.Store(&tree)
+	got := make(chan reply, 1)
+	tok := e.readGrant(repoText)
+	go func() { got <- e.call(http.MethodGet, "/v1/vcs/tree-index/"+tree, tok, nil) }()
+	<-reached
+	waited := server.QueueReserve(t, srv, store.MemoryBudget)
+	close(open)
+	if r := <-got; r.status != http.StatusOK {
+		t.Errorf("a build behind a request that waits for memory: %d %q", r.status, r.code)
+	}
+	<-waited
 }

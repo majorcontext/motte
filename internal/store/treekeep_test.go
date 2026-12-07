@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -189,7 +191,7 @@ func TestTheMoveOfARefKeepsTheTreeIndexAndAFreshReaderReadsOneObject(t *testing.
 	reader := newService(w, w.spy)
 	tree := commitTree(t, w, commits[3])
 	before := w.spy.reads.Load()
-	b, err := reader.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil })
+	b, err := reader.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil }, nil)
 	if err != nil || w.spy.reads.Load()-before != 1 {
 		t.Fatalf("a fresh read of the index made %d bucket reads, %v, want 1", w.spy.reads.Load()-before, err)
 	}
@@ -200,7 +202,7 @@ func TestTheMoveOfARefKeepsTheTreeIndexAndAFreshReaderReadsOneObject(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reader.TreeIndex(t.Context(), repo, gitpack.Hash(gitpack.Tree, []byte("absent")), func(int64) error { return nil }); err == nil {
+	if _, err := reader.TreeIndex(t.Context(), repo, gitpack.Hash(gitpack.Tree, []byte("absent")), func(int64) error { return nil }, nil); err == nil {
 		t.Fatal("an index of a missing tree was returned")
 	}
 }
@@ -224,7 +226,7 @@ func TestTreeIndexesBuiltOnRequestStayAtTheRetentionBound(t *testing.T) {
 		return n
 	}
 	for _, c := range commits {
-		if _, err := svc.TreeIndex(t.Context(), repo, commitTree(t, w, c), func(int64) error { return nil }); err != nil {
+		if _, err := svc.TreeIndex(t.Context(), repo, commitTree(t, w, c), func(int64) error { return nil }, nil); err != nil {
 			t.Fatal(err)
 		}
 		svc.WaitKept()
@@ -257,39 +259,60 @@ func TestATreeWithVeryLongNamesGetsNoIndexAndTheMemoryStaysBounded(t *testing.T)
 	}
 	low := newService(w, w.spy)
 	store.SetMaxTreeBytes(low, 256<<10)
-	if _, err := low.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil }); !errors.Is(err, store.ErrNotFound) {
+	if _, err := low.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil }, nil); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("an index of 400 KB of tree objects under a bound of 256 KiB: %v, want ErrNotFound", err)
 	}
-	if _, err := w.svc.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil }); err != nil {
+	if _, err := w.svc.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil }, nil); err != nil {
 		t.Fatalf("the index of the same trees under the default bound: %v", err)
 	}
 }
 
-func TestABuildThatFindsTheBudgetSpentFailsAtOnceAndWorksOnceMemoryIsFree(t *testing.T) {
+func TestABuildChargesItsRequestAndStartsWhileOthersWaitForMemory(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	commits := treeHistory(t, w, rand.New(rand.NewPCG(6, 6)), 2)
-	tree := commitTree(t, w, commits[1])
-	release, err := w.svc.Reserve(t.Context(), store.MemoryBudget)
+	commits := treeHistory(t, w, rand.New(rand.NewPCG(6, 6)), 3)
+	held, err := w.svc.Reserve(t.Context(), 64<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan error, 8)
-	for range 8 {
-		go func() {
-			_, err := w.svc.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil })
-			done <- err
-		}()
-	}
-	for range 8 {
-		if err := <-done; err == nil {
-			t.Fatal("an index was built with no memory left in the budget")
+	waited := make(chan struct{})
+	go func() {
+		defer close(waited)
+		if release, err := w.svc.Reserve(t.Context(), store.MemoryBudget); err == nil {
+			release()
 		}
+	}()
+	for {
+		release, ok := w.svc.TryReserve(1)
+		if !ok {
+			break
+		}
+		release()
+		runtime.Gosched()
 	}
-	release()
-	if _, err := w.svc.TreeIndex(t.Context(), repo, tree, func(int64) error { return nil }); err != nil {
-		t.Fatalf("after the memory was freed: %v", err)
+	if _, err := w.svc.TreeIndex(t.Context(), repo, commitTree(t, w, commits[1]), func(int64) error { return nil }, nil); err != nil {
+		t.Fatalf("a build whose request holds its memory, behind a request that waits: %v", err)
 	}
+	var mine func()
+	fair := func(n int64) error {
+		if mine != nil {
+			mine()
+		}
+		var err error
+		mine, err = w.svc.Reserve(t.Context(), n)
+		return err
+	}
+	built := make(chan error, 1)
+	go func() {
+		_, err := w.svc.TreeIndex(t.Context(), repo, commitTree(t, w, commits[2]), fair, nil)
+		built <- err
+	}()
+	held()
+	if err := <-built; err != nil {
+		t.Fatalf("a build that waits for memory while it holds nothing: %v", err)
+	}
+	mine()
+	<-waited
 }
 
 func TestADerivationChargesTheExpandedNamesBeforeItDecodesThem(t *testing.T) {
@@ -328,5 +351,145 @@ func TestADerivationChargesTheExpandedNamesBeforeItDecodesThem(t *testing.T) {
 	})
 	if err == nil || asked < 8*15_000_000 {
 		t.Fatalf("derive = %v after it reserved %d bytes, want a refusal that follows a reservation for the expanded names", err, asked)
+	}
+}
+
+type request struct {
+	svc   *store.Service
+	extra int64
+	held  int64
+	rel   func()
+	wait  func()
+	calls int
+}
+
+func (r *request) hold(t *testing.T, n int64) {
+	t.Helper()
+	rel, err := r.svc.Reserve(t.Context(), n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.rel, r.held = rel, n
+}
+
+func (r *request) ensure(n int64) error {
+	r.calls++
+	if r.wait != nil {
+		r.wait()
+	}
+	n += r.extra
+	if n <= r.held {
+		return nil
+	}
+	r.idle()
+	rel, err := r.svc.Reserve(context.Background(), n)
+	if err != nil {
+		return err
+	}
+	r.rel, r.held = rel, n
+	return nil
+}
+
+func (r *request) idle() {
+	if r.rel != nil {
+		r.rel()
+	}
+	r.rel, r.held = nil, 0
+}
+
+func coldTree(t *testing.T, w *world, n int) gitpack.SHA {
+	t.Helper()
+	var objs []gitpack.Object
+	tree := putDir(&objs, dirNode{"d": dirNode{"f": fmt.Sprintf("tree %d", n)}, "g": strings.Repeat("g", n)})
+	if _, err := w.svc.PutObjects(t.Context(), repo, objs); err != nil {
+		t.Fatal(err)
+	}
+	return tree
+}
+
+func TestRequestsThatWaitForABuildHoldNoMemoryTheBuildNeeds(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	same, a, b, c := coldTree(t, w, 1), coldTree(t, w, 2), coldTree(t, w, 3), coldTree(t, w, 4)
+	reqs := make([]*request, 120)
+	for i := range reqs {
+		reqs[i] = &request{svc: w.svc, extra: 64 << 20}
+		reqs[i].hold(t, 4<<20)
+	}
+	errs := make(chan error, len(reqs))
+	for _, r := range reqs {
+		go func() { _, err := w.svc.TreeIndex(t.Context(), repo, same, r.ensure, r.idle); r.idle(); errs <- err }()
+	}
+	for range reqs {
+		if err := <-errs; err != nil {
+			t.Fatalf("one of 120 requests for one tree: %v", err)
+		}
+	}
+	building := make(chan struct{}, 2)
+	gate := make(chan struct{})
+	slots := []*request{{svc: w.svc, extra: 250 << 20}, {svc: w.svc, extra: 250 << 20}}
+	for i, r := range slots {
+		r.wait = func() {
+			if r.calls == 1 {
+				building <- struct{}{}
+				<-gate
+			}
+		}
+		go func() {
+			_, err := w.svc.TreeIndex(t.Context(), repo, []gitpack.SHA{a, b}[i], r.ensure, r.idle)
+			r.idle()
+			errs <- err
+		}()
+	}
+	<-building
+	<-building
+	waiter := &request{svc: w.svc}
+	waiter.hold(t, 300<<20)
+	go func() {
+		_, err := w.svc.TreeIndex(t.Context(), repo, c, waiter.ensure, waiter.idle)
+		waiter.idle()
+		errs <- err
+	}()
+	close(gate)
+	for range 3 {
+		if err := <-errs; err != nil {
+			t.Fatalf("two builds and a request that waits for a build slot: %v", err)
+		}
+	}
+}
+
+func TestTheRequestThatRunsASharedBuildReturnsItsOwnFailure(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	tree := coldTree(t, w, 5)
+	errMore := errors.New("more memory")
+	building, joined := make(chan struct{}), make(chan struct{})
+	leaderCalls := 0
+	leader := func(int64) error {
+		leaderCalls++
+		if leaderCalls == 1 {
+			close(building)
+			<-joined
+			for range 10000 {
+				runtime.Gosched()
+			}
+			return errMore
+		}
+		return nil
+	}
+	got := make(chan error, 1)
+	go func() { _, err := w.svc.TreeIndex(t.Context(), repo, tree, leader, nil); got <- err }()
+	<-building
+	follower := &request{svc: w.svc}
+	var once sync.Once
+	if _, err := w.svc.TreeIndex(t.Context(), repo, tree, follower.ensure, func() {
+		once.Do(func() { close(joined) })
+		follower.idle()
+	}); err != nil {
+		t.Errorf("the request that shared the failed build: %v", err)
+	}
+	follower.idle()
+	if err := <-got; !errors.Is(err, errMore) || leaderCalls != 1 {
+		t.Errorf("the request that ran the build: %v after %d calls of its ensure, want its own failure after 1", err, leaderCalls)
 	}
 }

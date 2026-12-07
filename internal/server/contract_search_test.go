@@ -216,8 +216,6 @@ func TestSearchesThatHoldLargeCompileChargesAllAnswer(t *testing.T) {
 	o.upload(t, e, repoText)
 	tok := e.readGrant(repoText)
 	pattern := "alpha|" + strings.Repeat("q", 826)
-	e.want(e.call(http.MethodPost, "/v1/vcs/search", tok, map[string]any{"commit": commit, "pattern": "alpha"}), 200, "")
-	e.Settle()
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
