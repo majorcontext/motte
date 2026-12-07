@@ -2,8 +2,6 @@
 
 motte is a version control store and a set of virtual workspaces for coding agents. It is built on [jj](https://github.com/jj-vcs/jj).
 
-A coding agent that works on a large repository must first clone it. The clone is slow and uses the disk of one machine. The state of the agent's work lives on that disk too, so the work cannot move to another machine when the first one goes away. motte removes both costs: it serves a repository to many agents at once, and it keeps the state of each workspace in the store.
-
 - **Lazy-loaded workspaces.** On Linux, a workspace shows the full tree of a commit with no clone and no sparse checkout. The daemon fetches the content of a file when a process reads it.
 - **Workspaces that you can restore on another machine.** motte stores the history and the snapshots of each workspace, so the saved state does not depend on one disk.
 - **Built for large repositories.** One repository can be large, and many clients can clone, fetch and push at the same time. The design target is tens of millions of objects in one repository. That is a target: the repository holds no measurement at that size.
