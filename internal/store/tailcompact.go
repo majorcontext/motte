@@ -33,8 +33,11 @@ func (s *Service) smallPacks(ctx context.Context, repo Repo) (int, error) {
 // compactTail rewrites the newest small packs of the repository, run by run, while there are at least tailMinPacks of
 // them, at most tailMaxRuns times, whether or not maintenance runs, so that a repository that lands built does not make
 // a walk read a pack for each commit. Each run holds the repository lock alone, for at most tailMaxBytes of packs, so
-// a tail merge of a write can run between runs. It reports whether it compacted.
+// a tail merge of a write can run between runs. The job has the time budget tailStepTime, and a run that the budget cuts
+// before its writes writes nothing. It reports whether it compacted.
 func (s *Service) compactTail(ctx context.Context, repo Repo) bool {
+	ctx, done := s.stepCtx(ctx, tailStepTime)
+	defer done()
 	any := false
 	for range tailMaxRuns {
 		n, err := s.smallPacks(ctx, repo)

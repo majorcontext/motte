@@ -739,3 +739,25 @@ func TestTheReportOfDeletedFilesIgnoresFilesThatWereAlreadyGone(t *testing.T) {
 		t.Fatalf("reported %v deleted files for files that were gone already", got)
 	}
 }
+
+func TestTheTailCompactionJobIsCutAtItsTimeBudgetBeforeItsWrites(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	landChain(t, w, 40)
+	gate := &heldPacks{Store: w.spy, hold: make(chan struct{}), entered: make(chan struct{}, 1)}
+	svc := newService(w, gate)
+	trap := w.clock.Trap().AfterFunc()
+	done := make(chan bool, 1)
+	go func() { done <- svc.CompactTailForTest(repo) }()
+	call := trap.MustWait(t.Context())
+	call.MustRelease(t.Context())
+	trap.Close()
+	<-gate.entered
+	w.clock.Advance(10 * time.Second).MustWait(t.Context())
+	if did := <-done; did {
+		t.Fatal("a job that its budget cut before its writes reports a compaction")
+	}
+	if st := svc.MaintStats(); st.CompactRuns != 0 {
+		t.Fatalf("%d compactions after a job that was cut", st.CompactRuns)
+	}
+}

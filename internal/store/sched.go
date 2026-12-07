@@ -38,6 +38,7 @@ const (
 	mergeStepObjects    = 1 << 21
 	collectSliceFiles   = 128
 	defaultPackReads    = 4
+	tailStepTime        = 10 * time.Second
 	lonePackTime        = 100 * time.Millisecond
 	defaultCompactPacks = 128
 	writeAllowance      = 30 * time.Second
