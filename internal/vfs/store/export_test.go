@@ -36,3 +36,5 @@ func (c *TreeCache) Add(t *Tree) { c.put(t) }
 func (s *SegStore) OpenFiles() int64 { return s.open.Load() }
 
 func PrefetchWaiting() int64 { return prefetchWaiting.Load() }
+
+var DecodeTree = decodeTree

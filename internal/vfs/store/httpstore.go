@@ -267,6 +267,7 @@ func decodeTree(vt api.Tree) (*Tree, error) {
 		return nil, err
 	}
 	es := make([]Entry, len(vt.Entries))
+	seen := make(map[string]struct{}, len(vt.Entries))
 	for i, ve := range vt.Entries {
 		name, err := base64.StdEncoding.DecodeString(ve.Name)
 		if err != nil {
@@ -275,6 +276,10 @@ func decodeTree(vt api.Tree) (*Tree, error) {
 		if !validName(name) {
 			return nil, fmt.Errorf("vfs: tree %s holds the entry name %q", vt.SHA, name)
 		}
+		if _, dup := seen[string(name)]; dup {
+			return nil, fmt.Errorf("vfs: tree %s holds the duplicate entry name %q", vt.SHA, name)
+		}
+		seen[string(name)] = struct{}{}
 		mode, err := strconv.ParseUint(ve.Mode, 8, 32)
 		if err != nil {
 			return nil, err

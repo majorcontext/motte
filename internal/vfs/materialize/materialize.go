@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -152,11 +153,14 @@ func writeLarge(ctx context.Context, st store.Store, f matFile, full string, whe
 	if f.e.IsExec() {
 		mode = 0o755
 	}
-	out, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	out, err := createFile(full, mode)
 	if err != nil {
 		return err
 	}
 	err = store.CopyBlob(ctx, st, f.e.SHA, f.e.Size, out)
+	if err == nil {
+		err = out.Chmod(mode)
+	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
@@ -164,13 +168,16 @@ func writeLarge(ctx context.Context, st store.Store, f matFile, full string, whe
 		_ = os.Remove(full)
 		return err
 	}
-	if err := os.Chmod(full, mode); err != nil {
-		return err
-	}
 	if err := os.Lchown(full, uid, gid); err != nil {
 		return err
 	}
 	return os.Chtimes(full, when, when)
+}
+
+// createFile makes a new file and never opens an existing path, so an entry that an earlier entry of the checkout
+// made as a symlink cannot redirect the write.
+func createFile(full string, mode os.FileMode) (*os.File, error) {
+	return os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, mode)
 }
 
 func writeEntry(full string, e store.Entry, data []byte, when time.Time, uid, gid int) error {
@@ -184,10 +191,18 @@ func writeEntry(full string, e store.Entry, data []byte, when time.Time, uid, gi
 	if e.IsExec() {
 		mode = 0o755
 	}
-	if err := os.WriteFile(full, data, mode); err != nil {
+	out, err := createFile(full, mode)
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(full, mode); err != nil {
+	_, err = out.Write(data)
+	if err == nil {
+		err = out.Chmod(mode)
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		return err
 	}
 	if err := os.Lchown(full, uid, gid); err != nil {
