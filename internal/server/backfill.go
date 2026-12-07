@@ -146,18 +146,26 @@ func (s *Server) sweepPositions(ctx context.Context) {
 	}
 	for _, repo := range repos {
 		refs, err := s.index.Refs(ctx, repo)
+		if err != nil {
+			s.logBackfill(ctx, repo, "", err)
+			continue
+		}
 		for _, ref := range refs {
-			if err != nil || ctx.Err() != nil {
-				break
+			if ctx.Err() != nil {
+				return
 			}
-			var numbered bool
-			if numbered, err = s.numberedRef(ctx, repo, ref.Name); err == nil && numbered {
+			numbered, err := s.numberedRef(ctx, repo, ref.Name)
+			if err == nil && numbered {
 				err = s.backfill(ctx, repo, ref.Name)
 			}
+			s.logBackfill(ctx, repo, ref.Name, err)
 		}
-		if err != nil && ctx.Err() == nil && !errors.Is(err, meta.ErrNotFound) {
-			s.logger.ErrorContext(ctx, "position backfill failed", "error", logSafe(err))
-		}
+	}
+}
+
+func (s *Server) logBackfill(ctx context.Context, repo, ref string, err error) {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, meta.ErrNotFound) {
+		s.logger.ErrorContext(ctx, "position backfill failed", "repo", repo, "ref", ref, "error", logSafe(err))
 	}
 }
 

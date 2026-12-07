@@ -159,6 +159,29 @@ func TestBackfillNumbersTheFirstParentChainOfAnImportedHistory(t *testing.T) {
 	})
 }
 
+func TestBackfillOfOneRefThatFailsDoesNotStopTheNextRefs(t *testing.T) {
+	eachRunBackend(t, func(t *testing.T, l *landEnv) {
+		ctx := context.Background()
+		var o, lost objSet
+		c1 := o.commit(map[string]string{"a": "1"}, "", "c1", l.root)
+		gone := lost.commit(map[string]string{"a": "2"}, "", "gone", c1)
+		o.upload(t, l.env, l.repo)
+		if _, err := l.merge.SwapRef(ctx, "a-bad", 0, gone); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.merge.SwapRef(ctx, "main", l.tip("main").Generation, c1); err != nil {
+			t.Fatal(err)
+		}
+		l.numbered(t, "a-bad", "main")
+		for range 3 {
+			<-l.PositionPasses
+		}
+		if got, err := l.positionOf("main", c1); err != nil || got.N != 2 {
+			t.Errorf("position of c1 on main = %+v, %v, want 2: the ref a-bad that sorts first has a missing object", got, err)
+		}
+	})
+}
+
 func TestRemovingThePatternUnnumbersTheRefAndALargeRefMoveIsStaged(t *testing.T) {
 	eachBackend(t, func(t *testing.T, l *landEnv) {
 		var o objSet
