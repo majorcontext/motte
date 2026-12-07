@@ -20,7 +20,7 @@ The CI job `leak` runs `go tool leaklint` (majorcontext/tools) against the secre
 - Added test lines stay at or below added code lines, except the failing-first proof of a fix, which has no line limit.
 - No wall-clock waits in tests: `time.Sleep` and `time.After` only inside a `synctest.Test` bubble; otherwise use channels. A wait that no bubble can hold, such as a cross-process wait, carries a `//lint:allow wallclock REASON` comment on its line. The analyzer `wallclock` of majorcontext/tools enforces this (`go tool lint`).
 - Run Go tests with `-race`.
-- Before every land, run the strict `testtime` check (allowance 1.00) on each package that you changed and on each package that imports a test helper that you changed, with the PostgreSQL variables of Checks: `MOTTE_TEST_PG_BIN=/usr/lib/postgresql/17/bin MOTTE_TEST_REQUIRE_PG=1 go test -race -count=1 -p 1 -json ./internal/server ./internal/store | go tool testtime`. It must pass. The check of the land runner allows 1.15 times the budget and so hides an overrun that CI reports.
+- Before every land, run the strict `testtime` check (allowance 1.00) on each package that you changed and on each package that imports a test helper that you changed, with the variables of Checks: `MOTTE_TEST_PG_BIN=/usr/lib/postgresql/17/bin MOTTE_TEST_REQUIRE_PG=1 GORACE=atexit_sleep_ms=0 go test -race -count=1 -p 1 -json ./internal/server ./internal/store | go tool testtime`. It must pass. `GORACE=atexit_sleep_ms=0` stops the race detector from sleeping 1 s when each test binary exits, as CI and the land runner do, so a package time is the time of its tests. The check of the land runner allows 1.15 times the budget and so hides an overrun that CI reports.
 - A test is at most 10 s and a package at most 10 s, unless `testdata/test-time-budget.txt` says more. Make a slow test fast; raise a budget only with a stated reason in the same change. `testtime` of `majorcontext/tools` enforces the budget in CI. CI times each package alone (`go test -p 1`), so a package time is its own cost.
 
 ### Test cost
@@ -72,7 +72,7 @@ GOOS=darwin go build ./...
 go vet ./...
 GOOS=darwin go vet ./...
 go tool lint ./...
-MOTTE_TEST_PG_BIN=/usr/lib/postgresql/17/bin MOTTE_TEST_REQUIRE_PG=1 go test -race -count=1 -p 1 -json ./... | go tool testtime
+MOTTE_TEST_PG_BIN=/usr/lib/postgresql/17/bin MOTTE_TEST_REQUIRE_PG=1 GORACE=atexit_sleep_ms=0 go test -race -count=1 -p 1 -json ./... | go tool testtime
 test -z "$(gofmt -l .)"
 LEAK_DENYLIST="$(cat denylist.txt)" go tool leaklint
 ```
