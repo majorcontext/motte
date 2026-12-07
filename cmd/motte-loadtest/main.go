@@ -42,6 +42,8 @@ func main() {
 		err = runServe(ctx, os.Args[2:])
 	case "baseline":
 		err = baseline.Run(ctx, os.Args[2:])
+	case "searchfeas":
+		err = baseline.RunSearchFeas(ctx, os.Args[2:])
 	case "bench":
 		err = runBench(ctx, os.Args[2:])
 	case "maintbench":

@@ -1,0 +1,53 @@
+{
+ "corpus": "go",
+ "tip": "78b766c92fc97802f8e2d62adf213c8a0baa6092",
+ "latency": true,
+ "import_packs": 3,
+ "import_pack_bytes": 39427643,
+ "import_seconds": 4.2358769689999995,
+ "tree_files": 16387,
+ "build": {
+  "seconds": 7.695878164,
+  "docs": 15594,
+  "refused": 8,
+  "skipped": 793,
+  "source_bytes": 121151123,
+  "layer_bytes": 24848509,
+  "postings_held_peak_mib": 75.8302230834961,
+  "process_heap_peak_mib": 314.2496871948242,
+  "runs": 1
+ },
+ "reader_heap_mib": 0,
+ "open_cold_ms": 0,
+ "queries": null,
+ "updates": {
+  "commits": 500,
+  "changed_paths_p50": 6,
+  "changed_paths_max": 208,
+  "freshness_p50_p99_max_ms": [
+   362.551,
+   615.146,
+   963.495
+  ],
+  "import_p50_p99_ms": [
+   55.181,
+   270.949
+  ],
+  "merges": 71,
+  "merge_p50_max_ms": [
+   1300.459,
+   6259.636
+  ],
+  "checks": 6000,
+  "mismatches": 0,
+  "first_failure": "",
+  "query_p50_p99_ms_during_updates": [
+   86.111,
+   1406.408
+  ],
+  "final_layers": 4
+ },
+ "searched_files": 0,
+ "skipped_files": 0,
+ "classes": {}
+}

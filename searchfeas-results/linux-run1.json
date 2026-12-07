@@ -1,0 +1,255 @@
+{
+ "corpus": "linux",
+ "tip": "292ac9b693fa0ccb541abb54c60a8507507ce364",
+ "latency": true,
+ "import_packs": 14,
+ "import_pack_bytes": 300420467,
+ "import_seconds": 28.424320539,
+ "tree_files": 97293,
+ "build": {
+  "seconds": 80.792930139,
+  "docs": 97230,
+  "refused": 4,
+  "skipped": 63,
+  "source_bytes": 1281611009,
+  "layer_bytes": 134961773,
+  "postings_held_peak_mib": 75.85965347290039,
+  "process_heap_peak_mib": 682.6604385375977,
+  "runs": 10
+ },
+ "reader_heap_mib": -283.9050979614258,
+ "open_cold_ms": 238.361,
+ "queries": [
+  {
+   "name": "lit-common",
+   "class": "V1",
+   "class_bytes": 4515192,
+   "files": 100,
+   "complete": false,
+   "reason": "limit",
+   "exact": "exact",
+   "cold_ms": 868.038,
+   "cold_open_ms": 195.05,
+   "warm_p50_p99_ms": [
+    40.616,
+    42.187
+   ],
+   "candidates": 3798,
+   "verified": 106,
+   "verified_bytes": 4515192,
+   "query_heap_peak_mib": 59.49156188964844
+  },
+  {
+   "name": "lit-mid",
+   "class": "V1",
+   "class_bytes": 5054762,
+   "files": 100,
+   "complete": false,
+   "reason": "limit",
+   "exact": "exact",
+   "cold_ms": 955.856,
+   "cold_open_ms": 203.199,
+   "warm_p50_p99_ms": [
+    45.761,
+    46.95
+   ],
+   "candidates": 1435,
+   "verified": 108,
+   "verified_bytes": 5054762,
+   "query_heap_peak_mib": 63.61822509765625
+  },
+  {
+   "name": "lit-rare",
+   "class": "V1",
+   "class_bytes": 6965065,
+   "files": 17,
+   "complete": true,
+   "reason": "",
+   "exact": "exact",
+   "cold_ms": 661.303,
+   "cold_open_ms": 219.917,
+   "warm_p50_p99_ms": [
+    41.601,
+    42.404
+   ],
+   "candidates": 97,
+   "verified": 97,
+   "verified_bytes": 6965065,
+   "query_heap_peak_mib": 39.842498779296875
+  },
+  {
+   "name": "lit-icase",
+   "class": "V2",
+   "class_bytes": 39283586,
+   "files": 100,
+   "complete": false,
+   "reason": "limit",
+   "exact": "exact",
+   "cold_ms": 1784.844,
+   "cold_open_ms": 195.611,
+   "warm_p50_p99_ms": [
+    523.094,
+    568.274
+   ],
+   "candidates": 328,
+   "verified": 133,
+   "verified_bytes": 39283586,
+   "query_heap_peak_mib": 260.4469985961914
+  },
+  {
+   "name": "re-probe",
+   "class": "V1",
+   "class_bytes": 4810309,
+   "files": 100,
+   "complete": false,
+   "reason": "limit",
+   "exact": "exact",
+   "cold_ms": 1045.626,
+   "cold_open_ms": 241.572,
+   "warm_p50_p99_ms": [
+    45.011,
+    50.763
+   ],
+   "candidates": 5887,
+   "verified": 127,
+   "verified_bytes": 4810309,
+   "query_heap_peak_mib": 86.81156158447266
+  },
+  {
+   "name": "re-define",
+   "class": "V2",
+   "class_bytes": 95954147,
+   "files": 100,
+   "complete": false,
+   "reason": "limit",
+   "exact": "exact",
+   "cold_ms": 3561.89,
+   "cold_open_ms": 211.751,
+   "warm_p50_p99_ms": [
+    655.943,
+    840.62
+   ],
+   "candidates": 6341,
+   "verified": 2140,
+   "verified_bytes": 95954147,
+   "query_heap_peak_mib": 623.1744232177734
+  },
+  {
+   "name": "re-init",
+   "class": "V1",
+   "class_bytes": 2947814,
+   "files": 100,
+   "complete": false,
+   "reason": "limit",
+   "exact": "exact",
+   "cold_ms": 1129.73,
+   "cold_open_ms": 210.883,
+   "warm_p50_p99_ms": [
+    94.198,
+    97.577
+   ],
+   "candidates": 8881,
+   "verified": 129,
+   "verified_bytes": 2947814,
+   "query_heap_peak_mib": 46.53626251220703
+  },
+  {
+   "name": "path-lit",
+   "class": "V1",
+   "class_bytes": 5078809,
+   "files": 100,
+   "complete": false,
+   "reason": "limit",
+   "exact": "exact",
+   "cold_ms": 1056.071,
+   "cold_open_ms": 220.765,
+   "warm_p50_p99_ms": [
+    43.697,
+    47.629
+   ],
+   "candidates": 1190,
+   "verified": 100,
+   "verified_bytes": 5078809,
+   "query_heap_peak_mib": 72.9575424194336
+  },
+  {
+   "name": "nomatch",
+   "class": "V1",
+   "class_bytes": 2401742,
+   "files": 0,
+   "complete": true,
+   "reason": "",
+   "exact": "exact",
+   "cold_ms": 547.071,
+   "cold_open_ms": 211.981,
+   "warm_p50_p99_ms": [
+    21.247,
+    24.342
+   ],
+   "candidates": 4,
+   "verified": 4,
+   "verified_bytes": 2401742,
+   "query_heap_peak_mib": 17.241928100585938
+  },
+  {
+   "name": "short",
+   "class": "V1",
+   "class_bytes": 801657,
+   "files": 100,
+   "complete": false,
+   "reason": "limit",
+   "exact": "exact",
+   "cold_ms": 708.306,
+   "cold_open_ms": 206.364,
+   "warm_p50_p99_ms": [
+    23.507,
+    24.615
+   ],
+   "candidates": 97230,
+   "verified": 169,
+   "verified_bytes": 801657,
+   "query_heap_peak_mib": 44.39825439453125
+  },
+  {
+   "name": "re-noliteral",
+   "class": "V2",
+   "class_bytes": 20056275,
+   "files": 100,
+   "complete": false,
+   "reason": "limit",
+   "exact": "exact",
+   "cold_ms": 3502.302,
+   "cold_open_ms": 193.79,
+   "warm_p50_p99_ms": [
+    252.865,
+    345.797
+   ],
+   "candidates": 97230,
+   "verified": 4591,
+   "verified_bytes": 20056275,
+   "query_heap_peak_mib": 373.55718994140625
+  },
+  {
+   "name": "re-alt",
+   "class": "V2",
+   "class_bytes": 50984125,
+   "files": 2,
+   "complete": true,
+   "reason": "",
+   "exact": "exact",
+   "cold_ms": 3126.617,
+   "cold_open_ms": 191.261,
+   "warm_p50_p99_ms": [
+    147.702,
+    216.169
+   ],
+   "candidates": 441,
+   "verified": 441,
+   "verified_bytes": 50984125,
+   "query_heap_peak_mib": 279.8498992919922
+  }
+ ],
+ "searched_files": 97230,
+ "skipped_files": 63,
+ "classes": {}
+}

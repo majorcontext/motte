@@ -1,0 +1,12 @@
+imported 3 packs 37 MiB in 4.2s
+built base: {Seconds:7.695878164 Docs:15594 Refused:8 Skipped:793 SourceBytes:121151123 LayerBytes:24848509 PeakHeldMiB:75.8302230834961 PeakHeapMiB:314.2496871948242 Runs:1}
+update 50: fresh p50 [343.52], layers 2, checks 600 mismatches 0
+update 100: fresh p50 [343.52], layers 3, checks 1200 mismatches 0
+update 150: fresh p50 [345.052], layers 4, checks 1800 mismatches 0
+update 200: fresh p50 [346.16], layers 5, checks 2400 mismatches 0
+update 250: fresh p50 [348.161], layers 6, checks 3000 mismatches 0
+update 300: fresh p50 [362.838], layers 7, checks 3600 mismatches 0
+update 350: fresh p50 [361.956], layers 8, checks 4200 mismatches 0
+update 400: fresh p50 [365.634], layers 2, checks 4800 mismatches 0
+update 450: fresh p50 [362.858], layers 3, checks 5400 mismatches 0
+update 500: fresh p50 [362.551], layers 4, checks 6000 mismatches 0
