@@ -1,0 +1,293 @@
+package npack
+
+import (
+	"bytes"
+	"context"
+	"sort"
+	"sync"
+	"sync/atomic"
+
+	"github.com/klauspost/compress/zstd"
+
+	"github.com/majorcontext/motte/internal/gitpack"
+)
+
+const OpenRead = 32 << 10
+
+var (
+	decoder, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(ChunkSize),
+		zstd.WithDecoderMaxWindow(ChunkSize))
+	packIDs atomic.Uint64
+)
+
+type Source interface {
+	ReadRange(ctx context.Context, off, n int64) ([]byte, error)
+	Size() int64
+}
+
+type Bytes []byte
+
+func (b Bytes) Size() int64 { return int64(len(b)) }
+
+func (b Bytes) ReadRange(_ context.Context, off, n int64) ([]byte, error) {
+	if off < 0 || n < 0 || off > int64(len(b)) || n > int64(len(b))-off {
+		return nil, ErrCorrupt
+	}
+	return b[off : off+n], nil
+}
+
+type Options struct {
+	Pages *PageCache
+}
+
+type Pack struct {
+	id         uint64
+	src        Source
+	fences     []fence
+	objects    uint64
+	indexStart uint64
+	recordEnd  uint64
+	filterOff  uint64
+	filterLen  uint64
+	pages      *PageCache
+
+	mu      sync.Mutex
+	filter  *fuse
+	loading chan struct{}
+}
+
+func Open(ctx context.Context, src Source, trailerSum [32]byte, opt Options) (*Pack, error) {
+	size := src.Size()
+	if size < HeaderSize+TrailerSize {
+		return nil, ErrCorrupt
+	}
+	n := min(size, OpenRead)
+	tail, err := read(ctx, src, size-n, n)
+	if err != nil {
+		return nil, err
+	}
+	tb := tail[n-TrailerSize:]
+	if sum256(tb) != trailerSum {
+		return nil, ErrCorrupt
+	}
+	t, err := parseTrailer(tb, uint64(size))
+	if err != nil {
+		return nil, err
+	}
+	var dir []byte
+	if t.dirLen <= uint64(n-TrailerSize) {
+		dir = tail[uint64(n-TrailerSize)-t.dirLen : n-TrailerSize]
+	} else if dir, err = read(ctx, src, int64(t.dirOff), int64(t.dirLen)); err != nil {
+		return nil, err
+	}
+	if sum256(dir) != t.dirSum {
+		return nil, ErrCorrupt
+	}
+	p := &Pack{id: packIDs.Add(1), src: src, objects: t.objects, indexStart: t.dirOff, pages: opt.Pages}
+	if p.pages == nil {
+		p.pages = NewPageCache(0)
+	}
+	p.fences = make([]fence, t.dirLen/FenceSize)
+	end, total := uint64(0), uint64(0)
+	for i := range p.fences {
+		f := parseFence(dir[i*FenceSize:])
+		if f.count == 0 || f.count > PageEntries || i > 0 && bytes.Compare(p.fences[i-1].first[:], f.first[:]) >= 0 ||
+			i == 0 && f.off < HeaderSize || i > 0 && f.off != end || f.off > t.dirOff ||
+			uint64(f.count)*EntrySize > t.dirOff-f.off {
+			return nil, ErrCorrupt
+		}
+		p.fences[i], end, total = f, f.off+uint64(f.count)*EntrySize, total+uint64(f.count)
+	}
+	if len(p.fences) > 0 {
+		p.indexStart = p.fences[0].off
+		if end != t.dirOff {
+			return nil, ErrCorrupt
+		}
+	}
+	if total != t.objects || t.filterLen != 0 && t.filterOff+t.filterLen != p.indexStart {
+		return nil, ErrCorrupt
+	}
+	p.filterOff, p.filterLen, p.recordEnd = t.filterOff, t.filterLen, p.indexStart
+	if t.filterLen != 0 {
+		p.recordEnd = t.filterOff
+	}
+	return p, nil
+}
+
+func read(ctx context.Context, src Source, off, n int64) ([]byte, error) {
+	b, err := src.ReadRange(ctx, off, n)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) != n {
+		return nil, ErrCorrupt
+	}
+	return b, nil
+}
+
+func (p *Pack) Count() int { return int(p.objects) }
+
+func (p *Pack) DirectoryBytes() int { return len(p.fences) * FenceSize }
+
+func (p *Pack) pageOf(oid gitpack.SHA) int {
+	return sort.Search(len(p.fences), func(i int) bool { return bytes.Compare(p.fences[i].first[:], oid[:]) > 0 }) - 1
+}
+
+func (p *Pack) page(ctx context.Context, i int) ([]Entry, error) {
+	if es, ok := p.pages.get(p.id, i); ok {
+		return es, nil
+	}
+	f := p.fences[i]
+	b, err := read(ctx, p.src, int64(f.off), int64(f.count)*EntrySize)
+	if err != nil {
+		return nil, err
+	}
+	if sum256(b) != f.sum {
+		return nil, ErrCorrupt
+	}
+	es := make([]Entry, f.count)
+	for j := range es {
+		if es[j], err = parseEntry(b[j*EntrySize:], p.recordEnd); err != nil {
+			return nil, err
+		}
+		if j > 0 && bytes.Compare(es[j-1].OID[:], es[j].OID[:]) >= 0 {
+			return nil, ErrCorrupt
+		}
+	}
+	if es[0].OID != f.first || i+1 < len(p.fences) && bytes.Compare(es[len(es)-1].OID[:], p.fences[i+1].first[:]) >= 0 {
+		return nil, ErrCorrupt
+	}
+	p.pages.put(p.id, i, es)
+	return es, nil
+}
+
+func (p *Pack) FilterBytes() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.filter == nil {
+		return 0
+	}
+	return len(p.filter.fp)
+}
+
+func (p *Pack) mayHold(ctx context.Context, oid gitpack.SHA) (bool, error) {
+	if p.filterLen == 0 {
+		return true, nil
+	}
+	for {
+		p.mu.Lock()
+		f, wait := p.filter, p.loading
+		if f == nil && wait == nil {
+			p.loading = make(chan struct{})
+		}
+		p.mu.Unlock()
+		if f != nil {
+			return f.contains(fuseKey(oid)), nil
+		}
+		if wait == nil {
+			return p.loadFilter(ctx, oid)
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+}
+
+func (p *Pack) loadFilter(ctx context.Context, oid gitpack.SHA) (bool, error) {
+	b, err := read(ctx, p.src, int64(p.filterOff), int64(p.filterLen))
+	var f *fuse
+	if err == nil {
+		f, err = parseFuse(b)
+	}
+	p.mu.Lock()
+	p.filter = f
+	close(p.loading)
+	p.loading = nil
+	p.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	return f.contains(fuseKey(oid)), nil
+}
+
+func (p *Pack) Lookup(ctx context.Context, oid gitpack.SHA) (Entry, bool, error) {
+	if ok, err := p.mayHold(ctx, oid); !ok || err != nil {
+		return Entry{}, false, err
+	}
+	i := p.pageOf(oid)
+	if i < 0 {
+		return Entry{}, false, nil
+	}
+	es, err := p.page(ctx, i)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	j, ok := sort.Find(len(es), func(j int) int { return bytes.Compare(oid[:], es[j].OID[:]) })
+	if !ok {
+		return Entry{}, false, nil
+	}
+	return es[j], true, nil
+}
+
+func (p *Pack) Record(ctx context.Context, e Entry) ([]byte, error) {
+	b := []byte{}
+	if e.Stored > 0 {
+		var err error
+		if b, err = read(ctx, p.src, int64(e.Offset), int64(e.Stored)); err != nil {
+			return nil, err
+		}
+	}
+	if sum256(b) != e.Sum {
+		return nil, ErrCorrupt
+	}
+	return b, nil
+}
+
+func (p *Pack) body(ctx context.Context, e Entry) ([]byte, error) {
+	rec, err := p.Record(ctx, e)
+	if err != nil || e.Rep == Raw {
+		return rec, err
+	}
+	return decode(rec, e.Logical)
+}
+
+func decode(rec []byte, logical uint64) ([]byte, error) {
+	var h zstd.Header
+	if err := h.Decode(rec); err != nil || h.Skippable || h.DictionaryID != 0 || h.HasFCS && h.FrameContentSize != logical ||
+		logical > ChunkSize || frameEnd(rec, h) != len(rec) {
+		return nil, ErrCorrupt
+	}
+	out, err := decoder.DecodeAll(rec, make([]byte, 0, logical))
+	if err != nil || uint64(len(out)) != logical {
+		return nil, ErrCorrupt
+	}
+	return out, nil
+}
+
+func frameEnd(rec []byte, h zstd.Header) int {
+	at := h.HeaderSize
+	for {
+		if at+3 > len(rec) {
+			return -1
+		}
+		bh := int(rec[at]) | int(rec[at+1])<<8 | int(rec[at+2])<<16
+		at += 3
+		switch bh >> 1 & 3 {
+		case 0, 2:
+			at += bh >> 3
+		case 1:
+			at++
+		default:
+			return -1
+		}
+		if bh&1 == 1 {
+			break
+		}
+	}
+	if h.HasCheckSum {
+		at += 4
+	}
+	return at
+}
