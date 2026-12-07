@@ -219,7 +219,7 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 	t.Helper()
 	var bkt bucket.Store = mem.New()
 	if !o.memory {
-		root, err := fs.New(t.TempDir())
+		root, err := fs.NewUnsynced(t, t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}

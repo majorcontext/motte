@@ -17,7 +17,7 @@ import (
 	"github.com/majorcontext/motte/internal/gitpack"
 )
 
-const largeBlob = 17 << 20
+const largeBlob = gitpack.MaxObjectBytes + 16
 
 func largeBlobData() ([]byte, string) {
 	data := bytes.Repeat([]byte("0123456789abcdef"), largeBlob/16)
@@ -50,25 +50,29 @@ func (e *env) rawPut(path, token string, length int64, body []byte) (int, string
 	return resp.StatusCode, string(env.Error.Code)
 }
 
-func TestLargeBlobUploadEndedEarlyStoresNothing(t *testing.T) {
+func TestLargeBlobUploadsAndDownloadsThatEndEarlyLeaveTheBlobWhole(t *testing.T) {
 	t.Parallel()
 	e := newEnvOn(t, sqliteBackend)
 	e.want(e.claim("ws1", 1, repoText), 200, "")
 	data, sha := largeBlobData()
 	node := e.nodeGrant("ws1", 1)
+	c := e.Client(node)
+	ctx := context.Background()
 	status, code := e.rawPut("/v1/vcs/blobs/"+sha, node, int64(len(data)), data[:3<<20])
 	if !(status == http.StatusBadRequest && code == string(api.CodeInvalidBody)) && status != 499 {
 		t.Errorf("a body that ended before its length answered %d %q, want 400 invalid_body or 499", status, code)
 	}
-	c := e.Client(node)
 	_, _, err := openAndClose(c, sha)
 	refuses(t, err, client.ErrNotFound, 404)
-	if err := c.PutBlob(context.Background(), sha, int64(len(data)), bytes.NewReader(data)); err != nil {
+	if err := c.PutBlob(ctx, sha, int64(len(data)), bytes.NewReader(data)); err != nil {
 		t.Fatalf("the retry of the whole upload failed: %v", err)
+	}
+	if n, _, err := openAndClose(c, sha); err != nil || n != int64(len(data)) {
+		t.Fatalf("first read = %d, %v; want the length %d", n, err, len(data))
 	}
 	got, err := readBlob(c, sha)
 	if err != nil || !bytes.Equal(got, data) {
-		t.Errorf("blob after the retry = %d bytes, %v; want the %d bytes that were sent", len(got), err, len(data))
+		t.Errorf("blob after a retry and a cut read = %d bytes, %v; want the %d bytes that were sent", len(got), err, len(data))
 	}
 }
 
@@ -90,24 +94,6 @@ func readBlob(c *client.Client, sha string) ([]byte, error) {
 	}
 	defer rc.Close()
 	return io.ReadAll(rc)
-}
-
-func TestLargeBlobDownloadCutByTheReaderLeavesTheBlobWhole(t *testing.T) {
-	t.Parallel()
-	e := newEnvOn(t, sqliteBackend)
-	e.want(e.claim("ws1", 1, repoText), 200, "")
-	data, sha := largeBlobData()
-	c := e.Client(e.nodeGrant("ws1", 1))
-	if err := c.PutBlob(context.Background(), sha, int64(len(data)), bytes.NewReader(data)); err != nil {
-		t.Fatal(err)
-	}
-	if n, _, err := openAndClose(c, sha); err != nil || n != int64(len(data)) {
-		t.Fatalf("first read = %d, %v; want the length %d", n, err, len(data))
-	}
-	got, err := readBlob(c, sha)
-	if err != nil || !bytes.Equal(got, data) {
-		t.Errorf("read after a cut read = %d bytes, %v; want the whole blob", len(got), err)
-	}
 }
 
 func TestBlobUploadLengthRules(t *testing.T) {

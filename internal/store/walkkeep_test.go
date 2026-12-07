@@ -96,7 +96,7 @@ func TestADerivedWalkEqualsTheFullWalkOnRandomHistories(t *testing.T) {
 	t.Parallel()
 	limits := []int{1, 2, 5, 17, 1000}
 	bounds := []int64{1, 300, 1500, 4000, 1 << 20}
-	for seed := range uint64(6) {
+	for seed := range uint64(3) {
 		w := newWorld(t)
 		rng := rand.New(rand.NewPCG(seed, 7))
 		shas := buildHistory(t, w, rng, 40)

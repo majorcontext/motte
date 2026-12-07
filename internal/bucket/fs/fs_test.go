@@ -21,6 +21,17 @@ func TestConformance(t *testing.T) {
 	}, buckettest.Caps{ConditionalDelete: true})
 }
 
+func TestUnsyncedConformance(t *testing.T) {
+	t.Parallel()
+	buckettest.Run(t, func(t *testing.T) bucket.Store {
+		r, err := NewUnsynced(t, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Bucket("test-bucket")
+	}, buckettest.Caps{ConditionalDelete: true})
+}
+
 func TestFileLayoutIsAHeaderBlockThenTheData(t *testing.T) {
 	t.Parallel()
 	r, err := New(t.TempDir())

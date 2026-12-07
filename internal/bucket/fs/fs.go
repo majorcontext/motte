@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/majorcontext/motte/internal/bucket"
@@ -42,12 +43,17 @@ type attrs struct {
 
 // Root keeps objects under one directory. Use one process per root.
 type Root struct {
-	root string
-	mu   sync.Mutex
-	gen  atomic.Int64
+	root   string
+	noSync bool
+	mu     sync.Mutex
+	gen    atomic.Int64
 }
 
-func New(root string) (*Root, error) {
+func New(root string) (*Root, error) { return open(root, false) }
+
+func NewUnsynced(_ testing.TB, root string) (*Root, error) { return open(root, true) }
+
+func open(root string, noSync bool) (*Root, error) {
 	root, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
@@ -55,7 +61,7 @@ func New(root string) (*Root, error) {
 	if err := os.MkdirAll(filepath.Join(root, ".tmp"), 0o700); err != nil {
 		return nil, err
 	}
-	return &Root{root: root}, nil
+	return &Root{root: root, noSync: noSync}, nil
 }
 
 // Bucket opens one bucket of the directory.
@@ -127,8 +133,10 @@ func (b dirBucket) CreateFrom(_ context.Context, key string, r io.Reader) (bool,
 	if _, err := tmp.WriteAt(block[:], 0); err != nil {
 		return false, err
 	}
-	if err := tmp.Sync(); err != nil {
-		return false, err
+	if !b.r.noSync {
+		if err := tmp.Sync(); err != nil {
+			return false, err
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(final), 0o700); err != nil {
 		return false, err
@@ -141,6 +149,9 @@ func (b dirBucket) CreateFrom(_ context.Context, key string, r io.Reader) (bool,
 			return false, nil
 		}
 		return false, err
+	}
+	if b.r.noSync {
+		return true, nil
 	}
 	return true, b.syncDirs(final)
 }

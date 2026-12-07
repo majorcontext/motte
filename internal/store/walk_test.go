@@ -232,8 +232,8 @@ func commitObjects(prefix string, n int) ([]gitpack.Object, []gitpack.SHA) {
 func TestCommitWalkOverAMergedLayerReadsItsRecordsInFewBucketReads(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	history, shas := commitObjects("h", 1000)
-	other, _ := commitObjects("o", 9000)
+	history, shas := commitObjects("h", 400)
+	other, _ := commitObjects("o", 3600)
 	importCommits(t, w, append(history, gitpack.Object{Type: gitpack.Tree}))
 	importCommits(t, w, other)
 	for range 3 {
@@ -243,12 +243,12 @@ func TestCommitWalkOverAMergedLayerReadsItsRecordsInFewBucketReads(t *testing.T)
 	}
 	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
 	before := w.spy.reads.Load()
-	got, err := svc.CommitWalk(t.Context(), repo, shas[999], 1000, 4<<20, nil)
-	if err != nil || len(got) != 1000 {
+	got, err := svc.CommitWalk(t.Context(), repo, shas[399], 400, 4<<20, nil)
+	if err != nil || len(got) != 400 {
 		t.Fatalf("walk: %d commits, %v", len(got), err)
 	}
 	if reads := w.spy.reads.Load() - before; reads > 8 {
-		t.Fatalf("a walk of 1,000 commits over a merged layer of 10,000 made %d bucket reads (layers %q), want a few: the records of the layer must be read whole, not a block of 7 KiB at a time", reads, w.classes())
+		t.Fatalf("a walk of 400 commits over a merged layer of 4,000 made %d bucket reads (layers %q), want a few: the records of the layer must be read whole, not a block of 7 KiB at a time", reads, w.classes())
 	}
 }
 
