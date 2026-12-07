@@ -84,24 +84,6 @@ The limits:
 - SQLite and a directory serve one service process. Several replicas need PostgreSQL or D1 and a shared object store.
 - The service answers `/ready` only after it has loaded the pack indexes of every repository.
 
-## Upgrading to 0.52
-
-- `meta.LandStore` has a new method, `LandPendingPage(ctx, after, limit)`. A `meta.Store` that you implement outside this repository must add it. Without it, your code does not build.
-- The method lists pairs of repo and ref that have a land that is not done. It lists them in order, by repo and then by ref. It lists at most `limit` pairs. The cursor `after` is exclusive. The zero pair starts at the first pair. A `limit` under 1 lists none.
-- Keeping `LandPending` does not keep your source compatible. The stores for PostgreSQL, SQLite and D1 in this repository have the new method.
-- New metric `motte_land_lease_wait_seconds`: the time that a land leader waited for a lease that another replica held. It shows contention. It is not the takeover time.
-- New gauge `motte_kept_walks_last_cycle`: the number of kept walks and tree indexes that the last complete prune cycle read. It includes the objects that the prune kept.
-- New counter `motte_kept_walks_pruned_total`: the delete calls that the bucket accepted during the prune. Two replicas that delete one object both count it. Use the gauge and the counter together to watch the backlog, not as an exact count.
-- The prune of kept walks resumes where its time budget cut it. A cut no longer logs a warning for each walk.
-- A tail compaction job has a time budget of 10 seconds.
-
-## Upgrading to 0.51
-
-- Maintenance runs by default. The service compacts packs, merges layers and deletes the retired pack and layer files after the grace (`MOTTE_COMPACTION_GRACE`, default 1 hour). To stop it, set `MOTTE_MAINTENANCE=pause` on every replica. A paused replica starts no new work. It does not bring back a file that a replica deleted before.
-- The service refuses to start when `MOTTE_COMPACTION_GRACE` is less than 20 minutes.
-- `MOTTE_COMPACTION` is deprecated. 0.51 and 0.52 read it (`true` is `on`, `false` is `pause`) and log a warning, and `MOTTE_MAINTENANCE` wins when both are set. 0.53 removes it. Use `MOTTE_MAINTENANCE=on` or `MOTTE_MAINTENANCE=pause`.
-- Protected refs are numbered from 0.51. During a rolling deploy or a rollback, a 0.50 replica must not force-update or delete a protected ref, because it could give a position twice. Keep the window of mixed versions short. Do not roll back below 0.51 while the repositories have numbered refs.
-
 ## Use a shared deployment
 
 On a deployment that an administrator runs, you need no identity provider, no tunnel and no other service. `URL` is the address of the deployment and `REPO` is the repository path.
