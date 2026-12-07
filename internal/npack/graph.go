@@ -284,33 +284,45 @@ func (g *Graph) Len() int { return g.n }
 
 func (g *Graph) Bytes() int { return len(g.oids) + len(g.recs) + len(g.ext) + len(g.edges) }
 
-func (g *Graph) Commit(oid gitpack.SHA) (midx.Commit, bool) {
+func (g *Graph) find(oid midx.SHA) (int, bool) {
 	i := sort.Search(g.n, func(i int) bool { return bytes.Compare(g.oids[20*i:20*i+20], oid[:]) >= 0 })
-	if i == g.n || !bytes.Equal(g.oids[20*i:20*i+20], oid[:]) {
+	return i, i < g.n && bytes.Equal(g.oids[20*i:20*i+20], oid[:])
+}
+
+func (g *Graph) gen(i int) uint32 { return le.Uint32(g.recs[graphRecord*i+28:]) }
+
+func (g *Graph) Commit(oid gitpack.SHA) (midx.Commit, bool) {
+	i, ok := g.find(oid)
+	if !ok {
 		return midx.Commit{}, false
 	}
 	r := g.recs[graphRecord*i:]
-	c := midx.Commit{SHA: oid, Time: int64(le.Uint64(r[20:])), Gen: le.Uint32(r[28:])}
+	c := midx.Commit{SHA: oid, Time: int64(le.Uint64(r[20:])), Gen: g.gen(i), Parents: g.parents(i)}
 	copy(c.Tree[:], r)
+	return c, true
+}
+
+func (g *Graph) parents(i int) []midx.SHA {
+	r := g.recs[graphRecord*i:]
 	p1, p2 := le.Uint32(r[32:]), le.Uint32(r[36:])
 	if p1 == noParent {
-		return c, true
+		return nil
 	}
-	c.Parents = append(c.Parents, g.ref(p1))
+	ps := []midx.SHA{g.ref(p1)}
 	switch {
 	case p2 == noParent:
 	case p2&lastEdge == 0:
-		c.Parents = append(c.Parents, g.ref(p2))
+		ps = append(ps, g.ref(p2))
 	default:
 		for k := p2 &^ lastEdge; ; k++ {
 			v := le.Uint32(g.edges[4*k:])
-			c.Parents = append(c.Parents, g.ref(v&^lastEdge))
+			ps = append(ps, g.ref(v&^lastEdge))
 			if v&lastEdge != 0 {
 				break
 			}
 		}
 	}
-	return c, true
+	return ps
 }
 
 func (g *Graph) ref(v uint32) midx.SHA {

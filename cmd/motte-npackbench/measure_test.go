@@ -101,3 +101,28 @@ func TestDelayOfARequestIgnoresOtherRequests(t *testing.T) {
 		}
 	})
 }
+
+func TestBackfill(t *testing.T) {
+	t.Parallel()
+	repo, out := os.Getenv("MOTTE_NPACK_BACKFILL"), os.Getenv("MOTTE_NPACK_OUT")
+	if repo == "" || out == "" {
+		t.Skip("set MOTTE_NPACK_BACKFILL to a bare repository with its full history and MOTTE_NPACK_OUT to a work directory")
+	}
+	layers, _ := strconv.Atoi(os.Getenv("MOTTE_NPACK_LAYERS"))
+	name := filepath.Base(repo) + "-" + strings.ReplaceAll(os.Getenv("MOTTE_NPACK_CHUNKS"), " ", "_")
+	steps, err := Backfill(t.Context(), repo, filepath.Join(out, name), max(layers, 1), os.Getenv("MOTTE_NPACK_CHUNKS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(filepath.Join(out, name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := writeJSON(f, steps); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range steps {
+		t.Logf("%+v", s)
+	}
+}

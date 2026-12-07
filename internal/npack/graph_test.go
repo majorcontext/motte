@@ -97,3 +97,144 @@ func TestGenerationsStopBelowTheLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestResolverFillsGenerationsOnceTheAncestryArrives(t *testing.T) {
+	t.Parallel()
+	id := func(o obj) gitpack.SHA { return gitpack.Hash(o.kind, o.body) }
+	r := commit(1)
+	a := commit(2, id(r))
+	tip := commit(3, id(a))
+	one := func(gen func(gitpack.SHA) uint32, objs ...obj) *npack.Pack {
+		b, info := build(t, objs, npack.WriterOptions{Generation: gen})
+		return open(t, b, info)
+	}
+	res := npack.NewResolver(100)
+	add := func(ps ...*npack.Pack) {
+		if err := res.Add(t.Context(), ps...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(pending int, gens ...uint32) {
+		t.Helper()
+		if n := res.Pending(); n != pending {
+			t.Errorf("%d pending, want %d", n, pending)
+		}
+		for i, c := range []obj{r, a, tip} {
+			if g := res.Generation(id(c)); g != gens[i] {
+				t.Errorf("commit %d: generation %d, want %d", i, g, gens[i])
+			}
+		}
+	}
+	pt, pa := one(nil, tip), one(nil, a)
+	add(pt)
+	p9 := one(nil, commit(9))
+	add(pa, p9)
+	check(2, 0, 0, 0)
+	compact := one(nil, a, tip)
+	add(compact)
+	res.Remove(pt, pa)
+	check(2, 0, 0, 0)
+	pr := one(nil, r)
+	add(pr)
+	check(0, 0, 2, 3)
+	gen := func(s gitpack.SHA) uint32 { return res.Generation(s) }
+	if c, _, _ := (npack.Layers{one(gen, commit(4, id(tip)))}).Commit(t.Context(), id(commit(4, id(tip)))); c.Gen != 4 {
+		t.Errorf("a child written through the resolver: generation %d, want 4", c.Gen)
+	}
+	res.Remove(compact)
+	check(0, 0, 0, 0)
+	orphan := one(nil, commit(5, gitpack.SHA{7}))
+	add(orphan)
+	res.Remove(orphan)
+	check(0, 0, 0, 0)
+	fresh := npack.NewResolver(100)
+	if err := fresh.Add(t.Context(), p9, pr); err != nil || res.Bytes() != fresh.Bytes() {
+		t.Errorf("%d bytes after the removals, want %d as a new resolver of the same files: %v", res.Bytes(), fresh.Bytes(), err)
+	}
+
+	res = npack.NewResolver(100)
+	add(one(nil, a), pr)
+	res.Remove(pr)
+	check(0, 0, 2, 0)
+
+	res = npack.NewResolver(100)
+	add(one(nil, tip), one(nil, a))
+	add(one(func(gitpack.SHA) uint32 { return 1 }, a))
+	check(0, 0, 2, 3)
+
+	res = npack.NewResolver(1)
+	add(one(nil, tip), one(nil, a))
+	add(pr)
+	check(0, 0, 0, 0)
+}
+
+func TestResolverTakesAKnownCopyInAnyOrder(t *testing.T) {
+	t.Parallel()
+	id := func(o obj) gitpack.SHA { return gitpack.Hash(o.kind, o.body) }
+	m := commit(1)
+	a := commit(2, id(m), id(m))
+	b := commit(3, id(a))
+	one := func(gen uint32, objs ...obj) *npack.Pack {
+		bs, info := build(t, objs, npack.WriterOptions{Generation: func(gitpack.SHA) uint32 { return gen }})
+		return open(t, bs, info)
+	}
+	for name, order := range map[string][][]int{"known first": {{0}, {1}}, "shallow first": {{1}, {0}}, "one call": {{0, 1}}, "one call, shallow first": {{1, 0}}} {
+		packs := []*npack.Pack{one(1, a), one(0, a, b), one(0, m)}
+		res := npack.NewResolver(10)
+		for _, step := range append(order, []int{2}) {
+			ps := make([]*npack.Pack, len(step))
+			for i, j := range step {
+				ps[i] = packs[j]
+			}
+			if err := res.Add(t.Context(), ps...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if ga, gb, n, left := res.Generation(id(a)), res.Generation(id(b)), res.Pending(), npack.Leftover(res); ga != 2 || gb != 3 || n != 0 || left > 3 {
+			t.Errorf("%s: generations %d %d, %d pending, %d waits and slots left; want 2 3, 0 and at most the slots of a, b and the name they waited on", name, ga, gb, n, left)
+		}
+	}
+
+	var kids []obj
+	for i := range 2000 {
+		kids = append(kids, commit(10+i, id(m)))
+	}
+	res := npack.NewResolver(5000)
+	for _, p := range []*npack.Pack{one(0, kids...), one(1, kids...)} {
+		if err := res.Add(t.Context(), p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if left := npack.Leftover(res); left != 0 {
+		t.Errorf("%d waits and slots left after the siblings settled, want 0", left)
+	}
+}
+
+func TestResolverReadsDuringAdd(t *testing.T) {
+	t.Parallel()
+	objs := []obj{commit(0)}
+	for i := 1; i < 200; i++ {
+		objs = append(objs, commit(i, gitpack.Hash(gitpack.Commit, objs[i-1].body)))
+	}
+	b, info := build(t, objs[1:], npack.WriterOptions{})
+	rb, rinfo := build(t, objs[:1], npack.WriterOptions{})
+	res := npack.NewResolver(1000)
+	if err := res.Add(t.Context(), open(t, b, info)); err != nil {
+		t.Fatal(err)
+	}
+	last := gitpack.Hash(gitpack.Commit, objs[199].body)
+	done := make(chan uint32)
+	go func() {
+		var g uint32
+		for g == 0 {
+			g = res.Generation(last)
+		}
+		done <- g
+	}()
+	if err := res.Add(t.Context(), open(t, rb, rinfo)); err != nil {
+		t.Fatal(err)
+	}
+	if g := <-done; g != 200 {
+		t.Errorf("generation %d, want 200 or 0", g)
+	}
+}
