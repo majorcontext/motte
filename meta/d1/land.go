@@ -112,24 +112,37 @@ func (s *Store) LandPending(ctx context.Context) ([]meta.LandKey, error) {
 	var after meta.LandKey
 	n := s.page(2000)
 	for {
-		rows, err := s.read(ctx, "list pending lands", `
-			SELECT DISTINCT repo, ref FROM land_queue WHERE state <> 'done' AND (repo > ?1 OR (repo = ?1 AND ref > ?2))
-			ORDER BY repo, ref LIMIT ?3`, after.Repo, after.Ref, n)
+		page, err := s.LandPendingPage(ctx, after, n)
 		if err != nil {
 			return nil, err
 		}
-		for _, row := range rows {
-			var k meta.LandKey
-			if err := row.Scan(&k.Repo, &k.Ref); err != nil {
-				return nil, fmt.Errorf("d1: list pending lands: %w", err)
-			}
-			after = k
-			out = append(out, k)
-		}
-		if len(rows) < n {
+		out = append(out, page...)
+		if len(page) < n {
 			return out, nil
 		}
+		after = page[len(page)-1]
 	}
+}
+
+func (s *Store) LandPendingPage(ctx context.Context, after meta.LandKey, limit int) ([]meta.LandKey, error) {
+	if limit < 1 {
+		return nil, nil
+	}
+	rows, err := s.read(ctx, "list pending lands", `
+		SELECT DISTINCT repo, ref FROM land_queue WHERE state <> 'done' AND (repo > ?1 OR (repo = ?1 AND ref > ?2))
+		ORDER BY repo, ref LIMIT ?3`, after.Repo, after.Ref, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]meta.LandKey, 0, len(rows))
+	for _, row := range rows {
+		var k meta.LandKey
+		if err := row.Scan(&k.Repo, &k.Ref); err != nil {
+			return nil, fmt.Errorf("d1: list pending lands: %w", err)
+		}
+		out = append(out, k)
+	}
+	return out, nil
 }
 
 func (s *Store) AcquireLandLease(ctx context.Context, repo, ref, owner string, now, until time.Time) (time.Time, error) {

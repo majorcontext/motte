@@ -88,6 +88,9 @@ type LandStore interface {
 	LandItem(ctx context.Context, repo, id string) (LandItem, error)
 	// LandPending lists the refs that have an item that is not done.
 	LandPending(ctx context.Context) ([]LandKey, error)
+	// LandPendingPage lists at most limit of the refs that LandPending lists, in the order of (repo, ref), that come
+	// after the ref after. The zero LandKey starts at the first ref. A page shorter than limit is the last one, and a limit under 1 returns no ref.
+	LandPendingPage(ctx context.Context, after LandKey, limit int) ([]LandKey, error)
 	// AcquireLandLease gives owner the lease of a ref until the time until, when no owner holds it at now or owner holds
 	// it, and returns until. It returns ErrLeaseHeld otherwise, with the end of the lease of the other owner, so a
 	// caller can wait for the rest of it.

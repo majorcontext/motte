@@ -72,6 +72,21 @@ func (s *Store) LandPending(ctx context.Context) ([]meta.LandKey, error) {
 	return out, nil
 }
 
+func (s *Store) LandPendingPage(ctx context.Context, after meta.LandKey, limit int) ([]meta.LandKey, error) {
+	if limit < 1 {
+		return nil, nil
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT DISTINCT repo, ref FROM land_queue WHERE state <> 'done' AND (repo > $1 OR (repo = $1 AND ref > $2)) ORDER BY repo, ref LIMIT $3`, after.Repo, after.Ref, limit)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list pending lands: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowToStructByPos[meta.LandKey])
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list pending lands: %w", err)
+	}
+	return out, nil
+}
+
 func (s *Store) AcquireLandLease(ctx context.Context, repo, ref, owner string, now, until time.Time) (time.Time, error) {
 	var tag pgconn.CommandTag
 	err := s.fenced(ctx, func(tx pgx.Tx) (err error) {

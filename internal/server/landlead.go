@@ -11,6 +11,7 @@ import (
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/grant"
+	"github.com/majorcontext/motte/internal/clock"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/land"
 	"github.com/majorcontext/motte/internal/store"
@@ -27,6 +28,8 @@ const (
 	landResultRetention = 30 * 24 * time.Hour
 	// landWarmers bounds the lands that read their objects while they wait.
 	landWarmers = 8
+	// landPageSize bounds the refs that one read of the pending lands returns.
+	landPageSize = 256
 )
 
 var errLeaseLost = errors.New("server: land lease lost")
@@ -88,11 +91,19 @@ func (s *Server) lead(ctx context.Context, key meta.LandKey, l *leader) {
 	owner := s.events.Instance
 	fails := 0
 	defer l.holding.Store(false)
+	var blockedSince time.Time
 	for idle := 0; ; {
 		now := s.events.Clock.Now()
 		items, heldUntil, err := s.claimLands(ctx, key, owner, now)
 		l.holding.Store(err == nil)
+		if err == nil && !blockedSince.IsZero() {
+			s.leaseWait.Observe(now.Sub(blockedSince).Seconds())
+			blockedSince = time.Time{}
+		}
 		if errors.Is(err, meta.ErrLeaseHeld) {
+			if blockedSince.IsZero() {
+				blockedSince = now
+			}
 			if !s.waitLease(ctx, l, heldUntil.Sub(s.events.Clock.Now())) {
 				s.dropLead(key, l)
 				return
@@ -553,23 +564,42 @@ func chained(rows []meta.LandLogRow, base, start gitpack.SHA) bool {
 	return len(rows) > 0 && prev == start.String() && total <= land.DefaultMaxChangedPaths
 }
 
-// sweepLands starts a leader here for every ref that has queued lands, so a land that a crashed replica accepted does
-// not wait for a request. It also removes old results.
-func (s *Server) sweepLands(ctx context.Context, prune bool) {
-	if prune {
-		if err := s.index.PruneLands(ctx, s.events.Clock.Now().Add(-landResultRetention)); err != nil && ctx.Err() == nil {
-			s.logger.ErrorContext(ctx, "land prune failed", "error", logSafe(err))
+// recoverLands starts a leader here for every ref that has queued lands, so a land that a crashed replica accepted does
+// not wait for a request. It reads the refs in pages of landPageSize, and it also removes old results.
+func (s *Server) recoverLands(ctx context.Context) {
+	var pruned time.Time
+	for {
+		now := s.events.Clock.Now()
+		if pruned.IsZero() || now.Sub(pruned) >= pruneEvery {
+			if err := s.index.PruneLands(ctx, now.Add(-landResultRetention)); err != nil && ctx.Err() == nil {
+				s.logger.ErrorContext(ctx, "land prune failed", "error", logSafe(err))
+			}
+			pruned = now
+		}
+		s.kickPendingPages(ctx)
+		if clock.Wait(ctx, s.events.Clock, s.events.Poll) != nil {
+			return
 		}
 	}
-	keys, err := s.index.LandPending(ctx)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.logger.ErrorContext(ctx, "land sweep failed", "error", logSafe(err))
+}
+
+func (s *Server) kickPendingPages(ctx context.Context) {
+	var after meta.LandKey
+	for {
+		page, err := s.index.LandPendingPage(ctx, after, landPageSize)
+		if err != nil {
+			if ctx.Err() == nil {
+				s.logger.ErrorContext(ctx, "land sweep failed", "error", logSafe(err))
+			}
+			return
 		}
-		return
-	}
-	for _, k := range keys {
-		s.kickLeader(k)
+		for _, k := range page {
+			s.kickLeader(k)
+		}
+		if len(page) < landPageSize {
+			return
+		}
+		after = page[len(page)-1]
 	}
 }
 

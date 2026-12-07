@@ -88,6 +88,7 @@ type Server struct {
 	evicted    boundedSet
 	pending    atomic.Int64
 	finished   atomic.Int64
+	leaseWait  prometheus.Histogram
 
 	requests *prometheus.CounterVec
 	latency  *prometheus.HistogramVec
@@ -268,6 +269,8 @@ func (s *Server) registerCacheMetrics() {
 	gauge("motte_index_cache_bytes", "Bytes charged to the layer cache.", func(c store.CacheStats) int64 { return c.IndexResident })
 	gauge("motte_pack_cache_open_packs", "Packs in the open-pack cache.", func(c store.CacheStats) int64 { return c.OpenPacks })
 	gauge("motte_pack_cache_open_bytes", "Bytes charged to the open-pack cache.", func(c store.CacheStats) int64 { return c.OpenBytes })
+	s.leaseWait = prometheus.NewHistogram(prometheus.HistogramOpts{Name: "motte_land_lease_wait_seconds", Help: "Time that a land leader of this replica waited for a lease that another replica held, until it claimed the ref.", Buckets: []float64{0.1, 0.5, 1, 2, 5, 8, 10, 12, 15, 30, 60}})
+	s.registry.MustRegister(s.leaseWait)
 	s.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "motte_repo_deletions_pending", Help: "Repositories that the last delete pass found unfinished."}, func() float64 { return float64(s.pending.Load()) }))
 	s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "motte_repo_deletes_finished_total", Help: "Repository deletes that this replica finished."}, func() float64 { return float64(s.finished.Load()) }))
 	mcounter := func(name, help string, f func(store.MaintStats) int64) {

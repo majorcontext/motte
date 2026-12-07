@@ -51,12 +51,12 @@ count cmd/motte-loadtest/baseline servers 28
 # TestMountFSKitServesTheCommitAndUnmountsOnSIGTERM starts one service and one daemon process.
 count cmd/motte-vfsd servers 1
 count cmd/motte-vfsd processes 1
-# meta/d1 starts one fake proxy server for each conformance case and each of its own tests, with the 8 position conformance cases.
-count meta/d1 servers 61
+# meta/d1 starts one fake proxy server for each conformance case and each of its own tests, with the 8 position conformance cases and the paged listing of pending lands.
+count meta/d1 servers 62
 # TestRealProxy starts one wrangler process for each of its two cases when MOTTE_D1_WRANGLER=1; CI does not set it.
 count meta/d1 processes 2
-# One schema for each conformance case, with the 8 position conformance cases.
-count internal/meta/postgres schemas 66
+# One schema for each conformance case, with the 8 position conformance cases and the paged listing of pending lands.
+count internal/meta/postgres schemas 67
 count internal/meta/postgres processes 1
 # TestWalkAnswersACommitChainInOneReplyAndKeepsItForGet starts one more daemon.
 count internal/vfs/ctl servers 28

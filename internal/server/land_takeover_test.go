@@ -178,7 +178,24 @@ func takeoverRun(t *testing.T, lease, poll time.Duration, phase time.Duration) t
 		}
 	}
 	done := time.Now()
+	if got := leaseWaits(t, b); got == 0 {
+		t.Fatal("the replica that took over did not record the time that it waited for the lease")
+	}
 	return takeoverSample{takeover: t1.Sub(t0), completion: done.Sub(t1)}
+}
+
+func leaseWaits(t *testing.T, s *server.Server) uint64 {
+	t.Helper()
+	families, err := s.Registry().Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() == "motte_land_lease_wait_seconds" && len(f.GetMetric()) > 0 {
+			return f.GetMetric()[0].GetHistogram().GetSampleCount()
+		}
+	}
+	return 0
 }
 
 func percentile(sorted []time.Duration, p float64) time.Duration {

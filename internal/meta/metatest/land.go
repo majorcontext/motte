@@ -25,6 +25,7 @@ var landCases = []struct {
 	fn   func(*testing.T, meta.Store)
 }{
 	{"a land is queued once for each id and claimed in arrival order", landQueueOrder},
+	{"pending refs are listed in pages in the order of repo and ref", landPendingPages},
 	{"one owner leads a ref until its lease ends", landLeaseExclusive},
 	{"a new leader claims what a lost leader did not end", landCrashRecovery},
 	{"a land batch moves the ref, logs, ends its items and appends one event in one unit", landBatchIsAtomic},
@@ -91,6 +92,40 @@ func landQueueOrder(t *testing.T, s meta.Store) {
 	lead(t, s, "o1")
 	if got := claimIDs(t, s, "o1", 2); fmt.Sprint(got) != "[a b]" {
 		t.Errorf("first claim = %v, want [a b]", got)
+	}
+}
+
+func landPendingPages(t *testing.T, s meta.Store) {
+	refs := []string{"refs/heads/c", "refs/heads/a", "refs/heads/b"}
+	for i, ref := range refs {
+		_, err := s.EnqueueLand(ctx, meta.LandRequest{ID: fmt.Sprint("p", i), Repo: repoText, Ref: ref, Base: commitA, Head: commitB, Kind: meta.WriterMerge}, t0)
+		ok(t, err)
+	}
+	var got []meta.LandKey
+	var after meta.LandKey
+	for {
+		page, err := s.LandPendingPage(ctx, after, 2)
+		ok(t, err)
+		if len(page) > 2 {
+			t.Fatalf("a page of %d keys, want at most 2", len(page))
+		}
+		got = append(got, page...)
+		if len(page) < 2 {
+			break
+		}
+		after = page[len(page)-1]
+	}
+	for _, limit := range []int{0, -1} {
+		none, err := s.LandPendingPage(ctx, meta.LandKey{}, limit)
+		ok(t, err)
+		if len(none) != 0 {
+			t.Errorf("a limit of %d returned %v", limit, none)
+		}
+	}
+	all, err := s.LandPending(ctx)
+	ok(t, err)
+	if len(got) != 3 || len(all) != 3 || got[0].Ref != "refs/heads/a" || got[1].Ref != "refs/heads/b" || got[2].Ref != "refs/heads/c" {
+		t.Errorf("pages = %v, all = %v, want a, b, c in order", got, all)
 	}
 }
 

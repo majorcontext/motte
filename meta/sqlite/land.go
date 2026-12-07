@@ -63,6 +63,26 @@ func (s *Store) LandPending(ctx context.Context) ([]meta.LandKey, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) LandPendingPage(ctx context.Context, after meta.LandKey, limit int) ([]meta.LandKey, error) {
+	if limit < 1 {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT repo, ref FROM land_queue WHERE state <> 'done' AND (repo > ?1 OR (repo = ?1 AND ref > ?2)) ORDER BY repo, ref LIMIT ?3`, after.Repo, after.Ref, limit)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list pending lands: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []meta.LandKey
+	for rows.Next() {
+		var k meta.LandKey
+		if err := rows.Scan(&k.Repo, &k.Ref); err != nil {
+			return nil, fmt.Errorf("sqlite: list pending lands: %w", err)
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) AcquireLandLease(ctx context.Context, repo, ref, owner string, now, until time.Time) (time.Time, error) {
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO land_leases (repo, ref, owner, lease_until) SELECT ?1, ?2, ?3, ?5 WHERE `+sqlcore.NotDeleted("?1")+`
