@@ -20,6 +20,12 @@ import (
 // commitRecord reads the tree, the parents and the commit time of a commit object, line by line. Gen is left at 0. A
 // commit with more parents than a graph holds is not recorded.
 func commitRecord(sha gitpack.SHA, data []byte) (midx.Commit, bool) {
+	c, ok := readCommit(sha, data)
+	return c, ok && len(c.Parents) <= midx.MaxGraphParents
+}
+
+// readCommit is commitRecord without the limit on the parents.
+func readCommit(sha gitpack.SHA, data []byte) (midx.Commit, bool) {
 	c := midx.Commit{SHA: sha}
 	var haveTree, past, haveCommitter bool
 	for len(data) > 0 {
@@ -36,7 +42,7 @@ func commitRecord(sha gitpack.SHA, data []byte) (midx.Commit, bool) {
 			c.Tree, haveTree = t, true
 		case !past && haveTree && bytes.HasPrefix(line, []byte("parent ")):
 			p, err := gitpack.ParseSHA(string(line[7:]))
-			if err != nil || len(c.Parents) == midx.MaxGraphParents {
+			if err != nil {
 				return c, false
 			}
 			c.Parents = append(c.Parents, p)
@@ -57,9 +63,9 @@ func commitRecord(sha gitpack.SHA, data []byte) (midx.Commit, bool) {
 }
 
 // CommitParents reads the parents of a commit object as the commit graph does: the leading tree and parent headers, and
-// no check of the identity headers. ok is false for a commit that a graph cannot record.
+// no check of the identity headers and no limit on the parents.
 func CommitParents(data []byte) (parents []gitpack.SHA, ok bool) {
-	c, ok := commitRecord(gitpack.SHA{}, data)
+	c, ok := readCommit(gitpack.SHA{}, data)
 	if !ok {
 		return nil, false
 	}

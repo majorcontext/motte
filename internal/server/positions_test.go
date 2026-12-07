@@ -183,6 +183,36 @@ func TestBackfillNumbersACommitWithLateIdentityHeadersThatNoGraphHolds(t *testin
 	})
 }
 
+func TestBackfillNumbersAMergeOfMoreParentsThanAGraphHoldsAndNoGraphHolds(t *testing.T) {
+	eachRunBackend(t, func(t *testing.T, l *landEnv) {
+		var o objSet
+		tree := o.tree(map[string]string{"a": "1"})
+		text := "tree " + tree + "\nparent " + l.root + "\n"
+		for i := range 64 {
+			text += "parent " + gitpack.Hash(gitpack.Blob, []byte(fmt.Sprint("side", i))).String() + "\n"
+		}
+		wide := o.add(gitpack.Commit, []byte(text+"author Ada <ada@example.com> 1600000000 +0100\ncommitter Grace <grace@example.com> 1600000001 +0200\n\nwide\n"))
+		var objs []client.Object
+		for _, x := range o.objs {
+			objs = append(objs, client.Object{Type: x.Type.String(), Data: x.Data})
+		}
+		l.want(l.claim("ws1", 1, l.repo), 200, "")
+		if _, err := l.Client(l.nodeGrant("ws1", 1)).PutObjects(context.Background(), objs); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.merge.SwapRef(context.Background(), "main", l.tip("main").Generation, wide); err != nil {
+			t.Fatal(err)
+		}
+		l.numbered(t, "main")
+		for range 3 {
+			<-l.PositionPasses
+		}
+		if got, err := l.positionOf("main", wide); err != nil || got.N != 2 {
+			t.Errorf("position of the merge = %+v, %v, want 2: its first-parent chain is the root and the merge", got, err)
+		}
+	})
+}
+
 func TestBackfillOfOneRefThatFailsDoesNotStopTheNextRefs(t *testing.T) {
 	eachRunBackend(t, func(t *testing.T, l *landEnv) {
 		ctx := context.Background()
