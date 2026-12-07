@@ -21,6 +21,8 @@ package internal/server 25
 package internal/store 20
 # The large blob tests send blobs of many MiB through the upload and read ops.
 package internal/vfs/ctl 15
+# The tests of e2e/macos build motte-vfsd and run four real mounts one after the other.
+package e2e/macos 15
 # meta/d1 runs every conformance case through loopback HTTP to a fake D1 proxy.
 package meta/d1 12
 
@@ -61,3 +63,9 @@ count internal/vfs/store schemas 2
 count internal/vfs/store processes 3
 count internal/vfs/importer processes 16
 count internal/repocheck processes 2
+# One service, by TestBarrierSnapshotRecordsEveryWrite. The 17 processes are the pluginkit probe of each of the 4
+# tests (4), the mapping helper and the two shell helpers of the writers that TestBarrier and the snapshot test start
+# (6), the mapping helper of TestBarrierMappedPageWrittenAgain (1), the rewriting helper of the snapshot test (1), and
+# go build of motte-vfsd, mount-fskit and the three jj commands of the snapshot test (5).
+count e2e/macos servers 1
+count e2e/macos processes 17

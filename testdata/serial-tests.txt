@@ -5,3 +5,7 @@
 internal/vfs/materialize TestMaterializeFlushesBeforeTheMarkerAndWritesNoMarkerOnFailure swaps the package variable syncFS, which Materialize reads
 internal/vfs/store TestPrefetchRunsAtMostTwoBlobPrefetchesInAProcess counts the callers of the process-wide prefetch slots, which any parallel prefetch test also takes
 internal/treeindex TestTheNamesOfASmallIndexAreCountedBeforeTheyAreMade measures the allocation of the whole process, which a parallel test would change
+e2e/macos TestBarrier syncs the whole machine with sync(2), so a parallel test would flush the pending writes that this test needs undelivered
+e2e/macos TestBarrierMappedPageWrittenAgain syncs the whole machine with sync(2), so a parallel test would flush the pending writes that this test needs undelivered
+e2e/macos TestBarrierWithRacingWriters syncs the whole machine with sync(2), so a parallel test would flush the pending writes that this test needs undelivered
+e2e/macos TestBarrierSnapshotRecordsEveryWrite syncs the whole machine with sync(2), so a parallel test would flush the pending writes that this test needs undelivered
