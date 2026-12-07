@@ -204,7 +204,7 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h, pattern := s.mux.Handler(r)
 		if pattern != "" {
-			s.mux.ServeHTTP(w, r)
+			s.serveStalled(s.mux, w, r)
 			return
 		}
 		probe := &statusProbe{header: w.Header()}

@@ -28,6 +28,8 @@ type Limits struct {
 	LayerTimeout time.Duration
 	// LayerBulkBytes is the most tree bytes that one bulk read of the closure check holds.
 	LayerBulkBytes int64
+	// WriteStall is the longest that a write of one chunk of a response waits for its client to read. Zero takes 5 seconds.
+	WriteStall time.Duration
 }
 
 func (l Limits) withDefaults() Limits {
