@@ -602,10 +602,17 @@ func TestObjectsBodyStartingWithAHugeTokenAnswersTooLarge(t *testing.T) {
 func onBothBackends(t *testing.T, cases map[string]func(*testing.T, backend)) {
 	t.Helper()
 	t.Parallel()
-	for _, bk := range []struct {
-		name string
-		b    backend
-	}{{"sqlite", sqliteBackend}, {"postgres", postgresBackend}} {
+	runOn(t, []namedBackend{{"sqlite", sqliteBackend}, {"postgres", postgresBackend}}, cases)
+}
+
+type namedBackend struct {
+	name string
+	b    backend
+}
+
+func runOn(t *testing.T, backends []namedBackend, cases map[string]func(*testing.T, backend)) {
+	t.Helper()
+	for _, bk := range backends {
 		t.Run(bk.name, func(t *testing.T) {
 			t.Parallel()
 			for name, fn := range cases {
@@ -617,7 +624,7 @@ func onBothBackends(t *testing.T, cases map[string]func(*testing.T, backend)) {
 
 // The scenarios that pin the fence, the generations and the repo rules hold on both backends.
 func TestContract(t *testing.T) {
-	onBothBackends(t, map[string]func(*testing.T, backend){
+	onEveryBackend(t, map[string]func(*testing.T, backend){
 		"stale epoch":       contractStaleEpochWritesAreRefusedAfterAClaimRaise,
 		"ref generation":    contractRefGenerationIsACompareAndSwapThatNeverRepeats,
 		"imported pack":     contractImportedPackServesObjects,

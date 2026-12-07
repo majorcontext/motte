@@ -87,6 +87,7 @@ type Server struct {
 	latency  *prometheus.HistogramVec
 	registry *prometheus.Registry
 	mux      *http.ServeMux
+	routes   []routeScopes
 	readers  chan struct{}
 	// largePuts holds a value for each large blob whose body is being read.
 	largePuts chan struct{}
@@ -164,8 +165,8 @@ func New(cfg Config) *Server {
 	s.registerStorePlane(s.mux)
 	s.registerControlPlane(s.mux)
 	s.registerGit(s.mux)
-	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	s.mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
+	s.open("GET /health", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	s.open("GET /ready", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		if s.cold.Load() || s.index.Ping(ctx) != nil {
@@ -174,8 +175,13 @@ func New(cfg Config) *Server {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	s.mux.Handle("GET /metrics", promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{}))
+	s.open("GET /metrics", promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{}).ServeHTTP)
 	return s
+}
+
+func (s *Server) open(pattern string, h http.HandlerFunc) {
+	s.routes = append(s.routes, routeScopes{pattern: pattern})
+	s.mux.HandleFunc(pattern, h)
 }
 
 // notify wakes the delivery worker of this replica. It never blocks, and a wake that is already pending covers this one.

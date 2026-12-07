@@ -82,6 +82,97 @@ Non-goals:
 
 The store plane serves the node daemon and the jj backend. The control plane serves the caller. Every route needs a grant in the `Authorization: Bearer` header. The git routes also take it as the password of HTTP Basic. A grant names the repository and the workspace. No route takes either from the request.
 
+### Routes and scopes
+
+A test compares this table with the routes that the service registers, so a route that changes its scopes or has no row fails the build. A route needs one of its scopes in a grant that the service trusts for that scope; a grant of another scope answers 403 `vcs_repo_forbidden`, and a grant that the service does not accept answers 401 `unauthorized`. `POST /v1/repos`, and the `git` routes, also accept a person (see Human identities). The scope `attach` belongs to the node daemon and no route of the service accepts it.
+
+| Route | Scopes | Family |
+|---|---|---|
+| `GET /v1/vcs/commits/{sha}` | `node`, `read` | objects |
+| `GET /v1/vcs/trees/{sha}` | `node`, `read` | objects |
+| `GET /v1/vcs/commit-walk/{sha}` | `node`, `read` | objects |
+| `GET /v1/vcs/tree-index/{sha}` | `node`, `read` | objects |
+| `GET /v1/vcs/objects/{sha}` | `node`, `read` | objects |
+| `POST /v1/vcs/blobs/batch` | `node`, `read` | objects |
+| `GET /v1/vcs/refs` | `node`, `read`, `merge` | refs |
+| `GET /v1/vcs/refs/{name...}` | `node`, `read`, `merge` | refs |
+| `POST /v1/vcs/objects/has` | `node`, `read`, `import` | objects |
+| `POST /v1/vcs/objects` | `node` | objects |
+| `PUT /v1/vcs/ops/{kind}/{id}` | `node` | ops |
+| `GET /v1/vcs/ops/{kind}/{id}` | `node` | ops |
+| `GET /v1/vcs/op-heads` | `node` | ops |
+| `PUT /v1/vcs/op-heads` | `node` | ops |
+| `PUT /v1/vcs/workspace` | `node` | workspaces |
+| `GET /v1/vcs/layers` | `node`, `read` | layers |
+| `GET /v1/vcs/layers/{key}` | `node`, `read` | layers |
+| `PUT /v1/vcs/layers/{key}` | `node` | layers |
+| `PUT /v1/vcs/refs/{name...}` | `node`, `merge` | refs |
+| `DELETE /v1/vcs/refs/{name...}` | `node`, `merge` | refs |
+| `PUT /v1/vcs/packs/{pack_id}` | `import` | import |
+| `PUT /v1/vcs/blobs/{sha}` | `node`, `import` | blobs |
+| `GET /v1/vcs/blobs/{sha}` | `node`, `read` | blobs |
+| `POST /v1/vcs/blobs/stream` | `node`, `read` | blobs |
+| `POST /v1/repos` | `operator` | repos |
+| `GET /v1/repos` | `operator` | repos |
+| `GET /v1/repos/{path}` | `operator` | repos |
+| `DELETE /v1/repos/{path}` | `operator` | repos |
+| `PUT /v1/workspaces/{id}/claim` | `operator` | workspaces |
+| `POST /v1/workspaces/{id}/flush` | `operator` | workspaces |
+| `DELETE /v1/workspaces/{id}` | `operator` | workspaces |
+| `POST /v1/tokens` | `operator` | tokens |
+| `GET /v1/tokens` | `operator` | tokens |
+| `DELETE /v1/tokens/{id}` | `operator` | tokens |
+| `PUT /v1/repos/{repo}/protected-refs` | `operator` | refs |
+| `GET /v1/repos/{repo}/protected-refs` | `operator` | refs |
+| `POST /v1/repos/{repo}/lands` | `merge`, `write` | lands |
+| `POST /v1/repos/{repo}/lands:trial` | `merge`, `write` | lands |
+| `DELETE /v1/repos/{repo}/lands/{id}` | `merge`, `write` | lands |
+| `GET /v1/repos/{repo}/files/{commit}/{path...}` | `read` | files |
+| `GET /v1/events` | `operator`, `read` | events |
+| `POST /v1/subscriptions` | `operator` | events |
+| `PUT /v1/subscriptions/{name}` | `operator` | events |
+| `GET /v1/subscriptions` | `operator` | events |
+| `DELETE /v1/subscriptions/{id}` | `operator` | events |
+| `GET /git/{path...}` | `read`, `write`, `merge` | git |
+| `POST /git/{path...}` | `read`, `write`, `merge` | git |
+| `GET /health` | none | open |
+| `GET /ready` | none | open |
+| `GET /metrics` | none | open |
+
+### Error codes
+
+A test compares this table with the status of each wire error code.
+
+| Code | Status |
+|---|---|
+| `vcs_not_found` | 404 |
+| `vcs_path_not_found` | 404 |
+| `vcs_generation_conflict` | 409 |
+| `vcs_claim_lost` | 409 |
+| `vcs_object_invalid` | 400 |
+| `vcs_object_too_large` | 413 |
+| `vcs_repo_forbidden` | 403 |
+| `vcs_workspace_conflict` | 409 |
+| `vcs_workspace_deleted` | 410 |
+| `vcs_ref_protected` | 403 |
+| `vcs_layer_incomplete` | 409 |
+| `vcs_layer_quota` | 507 |
+| `vcs_layer_timeout` | 504 |
+| `vcs_repo_deleted` | 410 |
+| `vcs_events_pruned` | 410 |
+| `vcs_land_conflict` | 409 |
+| `vcs_land_stale` | 409 |
+| `vcs_land_invalid` | 400 |
+| `vcs_land_timeout` | 504 |
+| `vcs_land_pending` | 409 |
+| `vcs_land_acknowledged` | 410 |
+| `unauthorized` | 401 |
+| `invalid_body` | 400 |
+| `vcs_busy` | 503 |
+| `internal_error` | 500 |
+| `method_not_allowed` | 405 |
+
+
 ### Service
 
 `cmd/motte` reads its configuration from the environment:

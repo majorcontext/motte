@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"slices"
 	"testing"
 
+	"github.com/majorcontext/motte/grant"
 	"github.com/majorcontext/motte/internal/store"
 )
 
@@ -31,4 +33,17 @@ func BudgetFree(ctx context.Context, s *Server) error {
 	}
 	release()
 	return nil
+}
+
+type Route struct {
+	Pattern string
+	Scopes  []grant.Scope
+}
+
+func Routes(s *Server) []Route {
+	out := make([]Route, len(s.routes))
+	for i, r := range s.routes {
+		out[i] = Route{Pattern: r.pattern, Scopes: slices.Clone(r.scopes)}
+	}
+	return out
 }

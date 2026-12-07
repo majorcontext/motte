@@ -30,6 +30,11 @@ type call struct {
 	repo   store.Repo
 }
 
+type routeScopes struct {
+	pattern string
+	scopes  []grant.Scope
+}
+
 type handlerFunc func(w http.ResponseWriter, r *http.Request, c call) error
 
 // opName names the route of a request for spans: the literal path segments after /v1, led by the method of a write.
@@ -77,6 +82,7 @@ func (s *Server) handle(mux *http.ServeMux, pattern string, fn handlerFunc, scop
 // credential with a WWW-Authenticate header of it.
 func (s *Server) register(mux *http.ServeMux, pattern string, fn handlerFunc, scopes []grant.Scope, authn authenticate, challenge string) {
 	op := opName(pattern)
+	s.routes = append(s.routes, routeScopes{pattern: pattern, scopes: slices.Clone(scopes)})
 	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		ctx := r.Context()

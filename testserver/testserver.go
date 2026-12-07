@@ -75,6 +75,7 @@ type options struct {
 	required bool
 	template string
 	memory   bool
+	meta     meta.Store
 	limits   *Limits
 	replicas int
 	faults   *Faults
@@ -97,6 +98,10 @@ func Template(path string) Option { return func(o *options) { o.template = path 
 // InMemory keeps the metadata and the objects of a SQLite server in memory, so no commit waits for a disk. It cannot
 // be combined with WithPostgres, and it makes Template redundant: the database starts from the migrated image.
 func InMemory() Option { return func(o *options) { o.memory = true } }
+
+// WithMeta runs the server on the metadata store st, with a filesystem bucket. It cannot be combined with
+// WithPostgres or InMemory.
+func WithMeta(st meta.Store) Option { return func(o *options) { o.meta = st } }
 
 // WithLimits lowers the size limits of the server for the test.
 func WithLimits(l Limits) Option { return func(o *options) { o.limits = &l } }
@@ -144,6 +149,12 @@ func Start(t testing.TB, opts ...Option) *Server {
 			}
 			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes}
 		}
+	}
+	if o.meta != nil && (o.postgres || o.memory) {
+		t.Fatal("testserver: WithMeta excludes WithPostgres and InMemory")
+	}
+	if o.meta != nil {
+		return run(t, o.meta, o)
 	}
 	if o.postgres && o.memory {
 		t.Fatal("testserver: InMemory and WithPostgres exclude each other")
