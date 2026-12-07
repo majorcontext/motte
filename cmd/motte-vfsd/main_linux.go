@@ -1,0 +1,147 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fuse"
+
+	"github.com/majorcontext/motte/internal/vfs/csi"
+	"github.com/majorcontext/motte/internal/vfs/ctl"
+	"github.com/majorcontext/motte/internal/vfs/lower"
+	"github.com/majorcontext/motte/internal/vfs/nodegrant"
+	"github.com/majorcontext/motte/internal/vfs/store"
+	"github.com/majorcontext/motte/internal/vfs/tel"
+	"github.com/majorcontext/motte/internal/vfs/transport/fuseoverlay"
+	"github.com/majorcontext/motte/internal/vfs/upperdir"
+)
+
+func init() {
+	platformCommands["mount"] = runMount
+	platformCommands["csi"] = runCSI
+}
+
+func runCSI(ctx context.Context, args []string) error {
+	fl := flag.NewFlagSet("csi", flag.ExitOnError)
+	endpoint := fl.String("endpoint", "/csi/csi.sock", "unix socket of the plugin")
+	driver := fl.String("driver", "vfs.motte.dev", "CSI driver name")
+	node := fl.String("node-id", "node", "node name")
+	state := fl.String("state", "/var/lib/motte-vfsd", "directory of the blob cache and the overlays")
+	cacheBytes := fl.Int64("cache-bytes", 0, "size of the node blob cache above which the plugin evicts the least recently used segments and the oldest files; 0 evicts nothing")
+	api := fl.String("api", "", "store base URL")
+	keyFile := fl.String("grant-key-file", "", `file with the JSON {"kid","key"} of the key that signs node grants; key is a PKCS#8 PEM block of an ML-DSA-65 private key (from motte keygen)`)
+	attachKey := fl.String("attach-key-file", "", `file with the JSON {"kid","key"} of the public key that verifies attach grants; key is the standard base64 of a raw ML-DSA-65 public key. Without it the plugin refuses a repos volume`)
+	namespaces := fl.String("allowed-namespaces", "", "comma-separated namespaces whose pods may publish a volume; the plugin refuses every other pod")
+	uid := fl.Uint("uid", 1000, "owner of base files")
+	gid := fl.Uint("gid", 1000, "group of base files")
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	var allowed []string
+	for _, ns := range strings.Split(*namespaces, ",") {
+		if ns = strings.TrimSpace(ns); ns != "" {
+			allowed = append(allowed, ns)
+		}
+	}
+	if *api == "" || *keyFile == "" || len(allowed) == 0 {
+		return errors.New("-api, -grant-key-file and -allowed-namespaces are required")
+	}
+	if err := fuseoverlay.CheckHostPID(os.Readlink); err != nil {
+		return err
+	}
+	minter, err := nodegrant.Load(*keyFile)
+	if err != nil {
+		return err
+	}
+	p := &csi.NodePlugin{
+		DriverName: *driver, NodeID: *node, StateDir: *state, APIURL: *api,
+		Grant: minter.Mint, AllowedNamespaces: allowed, Transport: fuseoverlay.New(),
+		UID: uint32(*uid), GID: uint32(*gid), HTTP: &http.Client{Timeout: 2 * time.Minute}, Logger: logger, CacheBytes: *cacheBytes,
+	}
+	if *attachKey != "" {
+		verifier, err := nodegrant.LoadAttachVerifier(*attachKey)
+		if err != nil {
+			return err
+		}
+		kid, key := minter.Key()
+		p.Attach = &csi.AttachConfig{Kid: kid, Key: key, Verifier: verifier}
+	}
+	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions}).Run(ctx)
+	logger.Info("serving", "driver", *driver, "endpoint", *endpoint)
+	return p.Serve(ctx, *endpoint)
+}
+
+func runMount(ctx context.Context, args []string) error {
+	fl := flag.NewFlagSet("mount", flag.ExitOnError)
+	var sf storeFlags
+	sf.register(fl)
+	mnt := fl.String("mnt", "", "mount point")
+	cacheDir := fl.String("cache", "/var/lib/motte-vfsd/cache", "node blob cache")
+	upper := fl.String("upper", "", "upper directory of the kernel overlay over the mount: the daemon serves a read-only lower layer and reads the dirty set from this directory")
+	uid := fl.Uint("uid", 1000, "owner of base files")
+	gid := fl.Uint("gid", 1000, "group of base files")
+	ctlSock := fl.String("ctl-sock", "", "unix socket that serves the control protocol; its directory must be private to the workspace (mode 0700 or 0750)")
+	noOpen := fl.Bool("noopen", false, "answer OPEN with ENOSYS so the kernel skips OPEN and RELEASE")
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	if *mnt == "" || *upper == "" || *ctlSock == "" {
+		return errors.New("-mnt, -upper and -ctl-sock are required")
+	}
+	if err := upperdir.ProbeTrustedBeside(*upper); err != nil {
+		return err
+	}
+	st, sha, err := sf.open("mount")
+	if err != nil {
+		return err
+	}
+	tl := sf.telemetry("mount")
+	h := &tel.Health{Logger: logger, Node: sf.node, Mounts: func() int { return 1 }, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions}
+	go h.Run(ctx)
+	v, err := lower.New(ctx, lower.Config{Telemetry: tl, Store: st, CacheDir: *cacheDir, UpperDir: *upper, Base: sha, UID: uint32(*uid), GID: uint32(*gid), NoOpen: *noOpen})
+	if err != nil {
+		return err
+	}
+	defer v.Close()
+	if err := os.MkdirAll(*mnt, 0o755); err != nil {
+		return err
+	}
+	ln, err := ctl.Listen(*ctlSock, int(*uid), int(*gid))
+	if err != nil {
+		return fmt.Errorf("control socket: %w", err)
+	}
+	srv, err := v.MountFUSE(ctx, *mnt, lower.MountOpts{DefaultPermission: true})
+	if err != nil {
+		if srv != nil {
+			_ = srv.Unmount()
+		}
+		_ = ln.Close()
+		return fmt.Errorf("mount: %w", err)
+	}
+	logger.Info("mounted", "commit", sha.String(), "mnt", *mnt)
+	go func() {
+		if err := (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, ID: sf.workspace}).Serve(ctx, ln); err != nil {
+			logger.Error("control socket failed", "error", err.Error())
+		}
+	}()
+	serve(ctx, srv)
+	return nil
+}
+
+func serve(ctx context.Context, srv *fuse.Server) {
+	go func() {
+		<-ctx.Done()
+		if err := srv.Unmount(); err != nil {
+			logger.Warn("unmount failed", "error", err.Error())
+		}
+	}()
+	srv.Wait()
+}

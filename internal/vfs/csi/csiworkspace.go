@@ -5,12 +5,9 @@ package csi
 import (
 	"context"
 	"errors"
-	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -18,6 +15,7 @@ import (
 
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/vfs/ctl"
+	"github.com/majorcontext/motte/internal/vfs/ctlhost"
 	"github.com/majorcontext/motte/internal/vfs/store"
 	telemetry "github.com/majorcontext/motte/internal/vfs/tel"
 	"github.com/majorcontext/motte/internal/vfs/transport"
@@ -26,74 +24,8 @@ import (
 
 type attached struct {
 	att   transport.Attachment
-	host  *host
+	host  *ctlhost.Host
 	epoch *ctl.Epoch
-}
-
-type host struct {
-	p      *NodePlugin
-	srv    *ctl.Server
-	cache  *store.Cache
-	volDir string
-	ctlDir string
-	tel    telemetry.Telemetry
-
-	mu     sync.Mutex
-	l      net.Listener
-	stop   func()
-	closed bool
-}
-
-func (h *host) Prepare() error { return h.p.recordCtlDir(h.volDir, h.ctlDir) }
-
-func (h *host) Open() error {
-	if err := h.cache.UseSegments(); err != nil {
-		return fmt.Errorf("node cache: %w", err)
-	}
-	return nil
-}
-
-func (h *host) Listen() error {
-	l, err := ctl.Listen(filepath.Join(h.ctlDir, volattr.CtlSocket), int(h.p.UID), int(h.p.GID))
-	if err != nil {
-		return err
-	}
-	h.mu.Lock()
-	h.l = l
-	h.mu.Unlock()
-	return nil
-}
-
-func (h *host) Serve(w ctl.Workspace) {
-	h.srv.Workspace = w
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.stop = serveCtl(h.srv, h.l, h.tel)
-}
-
-func (h *host) SetLayers(lp ctl.LayerPacker) { h.srv.SetLayers(lp) }
-
-func (h *host) Stop() {
-	h.mu.Lock()
-	l, stop := h.l, h.stop
-	h.l, h.stop = nil, nil
-	h.mu.Unlock()
-	switch {
-	case stop != nil:
-		stop()
-	case l != nil:
-		_ = l.Close()
-	}
-}
-
-func (h *host) Close() {
-	h.mu.Lock()
-	done := h.closed
-	h.closed = true
-	h.mu.Unlock()
-	if !done {
-		_ = h.cache.Close()
-	}
 }
 
 func (p *NodePlugin) workspaceOf(id, target string, tel telemetry.Telemetry) transport.Workspace {
@@ -161,27 +93,14 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 	cache := store.NewCache(st, filepath.Join(p.StateDir, "cache"))
 	cache.Trees = store.SharedTrees
 	srv := &ctl.Server{Store: st, Cache: cache, Epoch: epoch, ID: pub.Workspace}
-	h := &host{p: p, srv: srv, cache: cache, volDir: ws.StateDir, ctlDir: ctlDir, tel: tel}
+	h := &ctlhost.Host{Srv: srv, Cache: cache, Sock: filepath.Join(ctlDir, volattr.CtlSocket), UID: int(p.UID), GID: int(p.GID), Tel: tel, Segments: true,
+		OnPrepare: func() error { return p.recordCtlDir(ws.StateDir, ctlDir) }}
 	ws.Cache, ws.Base, ws.LayerEnv, ws.Host = cache, base, pub.LayerEnv, h
 	att, err := p.Transport.Attach(ctx, ws)
 	if err != nil {
 		return nil, grpcError(err)
 	}
 	return &volume{ready: true, lay: &attached{att: att, host: h, epoch: epoch}, tel: tel}, nil
-}
-
-// serveCtl answers the control protocol on l until the returned stop function runs. Stop returns after every control
-// connection is closed.
-func serveCtl(srv *ctl.Server, l net.Listener, tel telemetry.Telemetry) func() {
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if err := srv.Serve(ctx, l); err != nil {
-			tel.LogError(ctx, "control socket failed", err)
-		}
-	}()
-	return func() { cancel(); <-done }
 }
 
 func (p *NodePlugin) removeWorkspace(ctx context.Context, ws transport.Workspace, rec transport.Reclaimer) (*csi.NodeUnpublishVolumeResponse, error) {
