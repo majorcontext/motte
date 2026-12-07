@@ -91,3 +91,18 @@ func DeriveForTest(s *Service, repo Repo, commit gitpack.SHA, ensure func(int64)
 func (s *Service) CompactTailForTest(repo Repo) bool {
 	return s.compactTail(context.Background(), repo)
 }
+
+func ShrinkLevel(s *Service, repo Repo) int { return s.shrinkLevel(repo, "compact") }
+
+func LayerCount(s *Service, repo Repo) (int, error) {
+	m, _, err := s.loadManifest(context.Background(), repo)
+	return len(m.Layers), err
+}
+
+var ShrinkBudget = shrinkBudget
+
+func ShrinkCut(s *Service, repo Repo)       { s.shrinkCut(repo, "compact") }
+func ShrinkIdle(s *Service, repo Repo) bool { return s.shrinkIdle(repo, "compact") }
+func ForgetRepo(s *Service, repo Repo)      { s.Forget(repo, nil) }
+
+func ShrinkHeld(s *Service, repo Repo) bool { return s.shrinkHeld(repo, "compact") }

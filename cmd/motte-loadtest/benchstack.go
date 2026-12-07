@@ -46,7 +46,7 @@ func (s stack) startServer(ctx context.Context, compaction bool) error {
 	args := []string{"run", "-d", "--name", "lt-motte", "--network", "ltnet", "--cpuset-cpus", s.o.srvCPUs,
 		"-e", "MOTTE_BUCKET_KIND=gcs", "-e", "MOTTE_BUCKET=" + s.o.bucket, "-v", "/etc/ssl/certs:/etc/ssl/certs:ro",
 		"-e", "MOTTE_DATABASE_URL=postgres://postgres:postgres@lt-pg:5432/postgres?sslmode=disable",
-		"-e", "MOTTE_COMPACTION=" + strconv.FormatBool(compaction), "-e", "MOTTE_LISTEN=:8080", "-e", "MOTTE_TRUSTED_KEYS=" + s.key}
+		"-e", "MOTTE_MAINTENANCE=" + map[bool]string{true: "on", false: "pause"}[compaction], "-e", "MOTTE_LISTEN=:8080", "-e", "MOTTE_TRUSTED_KEYS=" + s.key}
 	if adc, _ := filepath.Abs(os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")); os.Getenv("GOOGLE_APPLICATION_CREDENTIALS") != "" {
 		args = append(args, "-v", adc+":/adc.json:ro", "-e", "GOOGLE_APPLICATION_CREDENTIALS=/adc.json")
 	}

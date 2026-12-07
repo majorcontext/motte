@@ -33,7 +33,7 @@ type objects interface {
 	PutBlob(ctx context.Context, repo store.Repo, sha gitpack.SHA, size int64, r io.Reader) error
 	OpenBlob(ctx context.Context, repo store.Repo, sha gitpack.SHA, grow func(size int64) error) (int64, io.ReadCloser, error)
 	Warm(ctx context.Context, repos []store.Repo, parallel int) error
-	Maintain(ctx context.Context, repo store.Repo) error
+	MaintainWithin(ctx context.Context, repo store.Repo, b store.Budgets) (store.Result, error)
 	PurgeRepoKeys(ctx context.Context, repo store.Repo, after string, limit int) (last string, n int, err error)
 	PurgeOpKeys(ctx context.Context, ws, after string, limit int) (last string, n int, err error)
 	Forget(repo store.Repo, workspaces []string)

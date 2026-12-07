@@ -125,6 +125,7 @@ func (s *Service) Forget(repo Repo, workspaces []string) {
 	s.maint.Delete(name)
 	s.manifestQueues.Delete(name)
 	s.tailAgain.Delete(name)
+	s.forgetShrink(repo)
 	s.stats.mu.Lock()
 	delete(s.stats.layers, name)
 	s.stats.mu.Unlock()

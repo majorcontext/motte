@@ -61,7 +61,7 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	scfg := server.Config{Meta: db, Bucket: bucket, Verifier: verifier(cfg), Logger: log, Events: server.EventsConfig{Retention: cfg.retention}, Compaction: server.CompactionConfig{Interval: cfg.compactEvery, Grace: cfg.compactGrace}, RangeCacheBytes: rangeCacheBytes(cfg.rangeCacheMiB), WalkRefs: cfg.walkRefs, Warm: true, Limits: server.Limits{LayerRows: cfg.layerRows, LayerBytes: int64(cfg.layerGiB) << 30, LayerAge: cfg.layerAge}}
+	scfg := server.Config{Meta: db, Bucket: bucket, Verifier: verifier(cfg), Logger: log, Events: server.EventsConfig{Retention: cfg.retention}, Compaction: server.CompactionConfig{Interval: cfg.compactEvery, Grace: cfg.compactGrace, Workers: cfg.maintWorkers, Step: cfg.maintStep}, RangeCacheBytes: rangeCacheBytes(cfg.rangeCacheMiB), WalkRefs: cfg.walkRefs, Warm: true, Limits: server.Limits{LayerRows: cfg.layerRows, LayerBytes: int64(cfg.layerGiB) << 30, LayerAge: cfg.layerAge}}
 	if cfg.oidc != nil {
 		if scfg.Identity, err = oidc.New(*cfg.oidc); err != nil {
 			return err
@@ -84,7 +84,7 @@ func run(log *slog.Logger) error {
 		}
 		defer shutdown()
 	}
-	if err := srv.Start(group, cfg.compaction); err != nil {
+	if err := srv.Start(group, cfg.maintenance); err != nil {
 		return err
 	}
 	hs := &http.Server{Addr: cfg.listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}

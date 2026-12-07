@@ -1,0 +1,312 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"time"
+)
+
+type Budget struct {
+	Time    time.Duration
+	Bytes   int64
+	Objects int
+	Files   int
+}
+
+type Budgets struct {
+	Pass                           time.Duration
+	Compact, Merge, Collect, Prune Budget
+}
+
+type Result struct {
+	Yielded bool
+	Layers  int
+}
+
+const (
+	shrinkFloorBytes   = 1 << 20
+	shrinkFloorObjects = 1 << 14
+	maxShrink          = 6
+	mergeStepObjects   = 1 << 21
+	collectSliceFiles  = 128
+	writeAllowance     = 30 * time.Second
+	finalReadBudget    = 5 * time.Second
+	retryBase          = 30 * time.Second
+	retryMax           = time.Hour
+)
+
+const (
+	stepCompact = iota
+	stepMerge
+	stepCollect
+	stepPrune
+	maintSteps
+)
+
+var StepNames = [maintSteps]string{"compact", "merge", "collect", "prune"}
+
+var errBudget = errors.New("store: step budget spent")
+
+type stepKey struct{}
+
+type stepState struct {
+	parent context.Context
+	wrote  atomic.Bool
+}
+
+func DefaultBudgets() Budgets {
+	return Budgets{
+		Pass:    maintainBudget,
+		Compact: Budget{Time: 10 * time.Second, Bytes: CompactMaxBytes, Objects: MaxLayerObjects},
+		Merge:   Budget{Time: 10 * time.Second, Objects: mergeStepObjects},
+		Collect: Budget{Time: 5 * time.Second, Files: 512},
+		Prune:   Budget{Time: 3 * time.Second},
+	}
+}
+
+func shrinkBudget(b Budget, level int) Budget {
+	level = min(level, maxShrink)
+	if b.Bytes > 0 {
+		b.Bytes = max(b.Bytes>>level, min(b.Bytes, shrinkFloorBytes))
+	}
+	if b.Objects > 0 {
+		b.Objects = max(b.Objects>>level, min(b.Objects, shrinkFloorObjects))
+	}
+	return b
+}
+
+type shrinkState struct {
+	level, cuts int
+	retryAt     time.Time
+}
+
+type schedState struct {
+	shrink map[string]shrinkState
+}
+
+func shrinkKey(repo Repo, step string) string { return repo.String() + "\x00" + step }
+
+func (s *Service) shrinkLevel(repo Repo, step string) int {
+	s.stats.mu.Lock()
+	defer s.stats.mu.Unlock()
+	return s.sched.shrink[shrinkKey(repo, step)].level
+}
+
+func (s *Service) updateShrink(repo Repo, step string, f func(*shrinkState)) {
+	s.stats.mu.Lock()
+	defer s.stats.mu.Unlock()
+	key := shrinkKey(repo, step)
+	st := s.sched.shrink[key]
+	f(&st)
+	if st == (shrinkState{}) {
+		delete(s.sched.shrink, key)
+		return
+	}
+	if s.sched.shrink == nil {
+		s.sched.shrink = map[string]shrinkState{}
+	}
+	s.sched.shrink[key] = st
+}
+
+func (s *Service) shrinkCut(repo Repo, step string) {
+	now := s.clk.Now()
+	s.updateShrink(repo, step, func(st *shrinkState) {
+		st.level = min(st.level+1, maxShrink)
+		st.cuts = min(st.cuts+1, 8)
+		st.retryAt = now.Add(min(retryBase<<(st.cuts-1), retryMax))
+	})
+}
+
+func (s *Service) shrinkDone(repo Repo, step string) {
+	s.updateShrink(repo, step, func(st *shrinkState) { *st = shrinkState{} })
+}
+
+func (s *Service) shrinkIdle(repo Repo, step string) (blocked bool) {
+	now := s.clk.Now()
+	s.updateShrink(repo, step, func(st *shrinkState) {
+		if st.level == 0 {
+			return
+		}
+		blocked = true
+		if !now.Before(st.retryAt) {
+			st.level--
+			st.retryAt = now.Add(min(retryBase<<(st.cuts-1), retryMax))
+		}
+	})
+	return blocked
+}
+
+func (s *Service) shrinkHeld(repo Repo, step string) bool {
+	now := s.clk.Now()
+	s.stats.mu.Lock()
+	defer s.stats.mu.Unlock()
+	st := s.sched.shrink[shrinkKey(repo, step)]
+	return st.level >= maxShrink && now.Before(st.retryAt)
+}
+
+func (s *Service) forgetShrink(repo Repo) {
+	s.stats.mu.Lock()
+	defer s.stats.mu.Unlock()
+	for _, name := range StepNames {
+		delete(s.sched.shrink, shrinkKey(repo, name))
+	}
+}
+
+func (s *Service) stepCtx(ctx context.Context, d time.Duration) (context.Context, func()) {
+	st := &stepState{parent: ctx}
+	c, cancel := context.WithCancelCause(context.WithValue(ctx, stepKey{}, st))
+	t := s.clk.AfterFunc(d, func() { cancel(errBudget) })
+	return c, func() { t.Stop(); cancel(nil) }
+}
+
+func (s *Service) writePhase(ctx context.Context) (context.Context, func()) {
+	st, ok := ctx.Value(stepKey{}).(*stepState)
+	if !ok || ctx.Err() != nil {
+		return ctx, func() {}
+	}
+	st.wrote.Store(true)
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeAllowance)
+	stop := context.AfterFunc(st.parent, cancel)
+	return c, func() { stop(); cancel() }
+}
+
+func (s *Service) spent(ctx context.Context) bool { return context.Cause(ctx) == errBudget }
+
+func (s *Service) cutBeforeWrites(ctx context.Context) bool {
+	st, ok := ctx.Value(stepKey{}).(*stepState)
+	return ok && s.spent(ctx) && !st.wrote.Load()
+}
+
+func (s *Service) MaintainWithin(ctx context.Context, repo Repo, b Budgets) (Result, error) {
+	passEnd := s.clk.Now().Add(b.Pass)
+	var res Result
+	yield := func(reason *yieldCounter) {
+		reason.n.Add(1)
+		res.Yielded = true
+	}
+	step := func(idx int, bud Budget, inPass bool, f func(context.Context, Budget) (bool, error)) (did, stop bool, err error) {
+		name := StepNames[idx]
+		left := bud.Time
+		if inPass {
+			if left = min(left, passEnd.Sub(s.clk.Now())); left <= 0 {
+				yield(&s.stats.yieldPass)
+				return false, true, nil
+			}
+		}
+		if s.shrinkHeld(repo, name) {
+			s.stats.blocked.Add(1)
+			return false, false, nil
+		}
+		bud = shrinkBudget(bud, s.shrinkLevel(repo, name))
+		began := s.clk.Now()
+		defer func() {
+			s.stats.stepNanos[idx].Add(int64(s.clk.Since(began)))
+			s.stats.stepRuns[idx].Add(1)
+		}()
+		cctx, done := s.stepCtx(ctx, left)
+		defer done()
+		started := false
+		err = s.locked(cctx, repo, func() (err error) {
+			started = true
+			did, err = f(cctx, bud)
+			return err
+		})
+		switch {
+		case err == nil:
+			if did {
+				s.shrinkDone(repo, name)
+			} else if s.shrinkIdle(repo, name) {
+				s.stats.blocked.Add(1)
+			}
+			if s.spent(cctx) {
+				yield(&s.stats.yieldTime)
+			}
+			return did, false, nil
+		case ctx.Err() == nil && s.cutBeforeWrites(cctx):
+			if started {
+				s.shrinkCut(repo, name)
+			}
+			yield(&s.stats.yieldTime)
+			return false, true, nil
+		}
+		return false, true, s.failed(err)
+	}
+	compact := func(c context.Context, bud Budget) (bool, error) {
+		return s.compactWithin(c, repo, formatGit, bud.Bytes, bud.Objects, 0)
+	}
+	merge := func(c context.Context, bud Budget) (bool, error) { return s.mergeOnce(c, repo, bud.Objects, false) }
+	var slice int
+	collect := func(c context.Context, bud Budget) (bool, error) {
+		n, more, err := s.collectSlice(c, repo, bud.Files)
+		slice = n
+		return more, err
+	}
+compacting:
+	for compacted := true; compacted; {
+		did, stop, err := step(stepCompact, b.Compact, true, compact)
+		if err != nil {
+			return res, err
+		}
+		if stop {
+			break
+		}
+		compacted = did
+		for merged := true; merged; {
+			did, stop, err = step(stepMerge, b.Merge, true, merge)
+			if err != nil {
+				return res, err
+			}
+			if stop {
+				break compacting
+			}
+			merged = did
+			compacted = compacted || did
+		}
+	}
+	collectEnd := s.clk.Now().Add(b.Collect.Time)
+	for left := b.Collect.Files; ; {
+		bud := Budget{Time: collectEnd.Sub(s.clk.Now()), Files: min(left, collectSliceFiles)}
+		if bud.Time <= 0 {
+			yield(&s.stats.yieldTime)
+			break
+		}
+		if bud.Files <= 0 {
+			yield(&s.stats.yieldFiles)
+			break
+		}
+		more, stop, err := step(stepCollect, bud, false, collect)
+		if err != nil {
+			return res, err
+		}
+		if stop {
+			break
+		}
+		if left -= slice; !more {
+			break
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	pctx, done := s.stepCtx(ctx, b.Prune.Time)
+	began := s.clk.Now()
+	s.pruneWalks(pctx, repo)
+	s.stats.stepNanos[stepPrune].Add(int64(s.clk.Since(began)))
+	s.stats.stepRuns[stepPrune].Add(1)
+	if s.spent(pctx) {
+		yield(&s.stats.yieldPrune)
+	}
+	done()
+	lctx, done := s.stepCtx(ctx, finalReadBudget)
+	defer done()
+	m, _, err := s.loadManifest(lctx, repo)
+	switch {
+	case err == nil:
+		s.seeLayers(repo, len(m.Layers))
+		res.Layers = len(m.Layers)
+	case ctx.Err() == nil:
+		yield(&s.stats.yieldTime)
+	}
+	return res, nil
+}

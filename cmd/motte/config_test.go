@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -141,4 +142,42 @@ func publicKeyText(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return k.Public().String()
+}
+
+func TestMaintenanceVariablesAndTheDeprecatedCompactionName(t *testing.T) {
+	t.Parallel()
+	keys := `[{"kid":"k","key":"` + publicKeyText(t) + `","scopes":["node"]}]`
+	for name, c := range map[string]struct {
+		env      map[string]string
+		ok       bool
+		on       bool
+		warnings int
+	}{
+		"paused by default":          {map[string]string{}, true, false, 0},
+		"on":                         {map[string]string{"MOTTE_MAINTENANCE": "on"}, true, true, 0},
+		"pause":                      {map[string]string{"MOTTE_MAINTENANCE": "pause"}, true, false, 0},
+		"unknown word":               {map[string]string{"MOTTE_MAINTENANCE": "true"}, false, false, 0},
+		"old true":                   {map[string]string{"MOTTE_COMPACTION": "true"}, true, true, 1},
+		"old false":                  {map[string]string{"MOTTE_COMPACTION": "false"}, true, false, 1},
+		"old bad":                    {map[string]string{"MOTTE_COMPACTION": "yes"}, false, false, 0},
+		"new name wins over the old": {map[string]string{"MOTTE_MAINTENANCE": "pause", "MOTTE_COMPACTION": "true"}, true, false, 1},
+		"workers":                    {map[string]string{"MOTTE_MAINTENANCE_WORKERS": "4"}, true, false, 0},
+		"workers zero":               {map[string]string{"MOTTE_MAINTENANCE_WORKERS": "0"}, false, false, 0},
+		"step":                       {map[string]string{"MOTTE_MAINTENANCE_STEP": "3s"}, true, false, 0},
+		"step not a duration":        {map[string]string{"MOTTE_MAINTENANCE_STEP": "3"}, false, false, 0},
+	} {
+		env := map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_TRUSTED_KEYS": keys}
+		maps.Copy(env, c.env)
+		cfg, err := loadConfig(func(k string) string { return env[k] })
+		if (err == nil) != c.ok {
+			t.Errorf("%s: error = %v, want ok = %v", name, err, c.ok)
+			continue
+		}
+		if err == nil && (cfg.maintenance != c.on || len(cfg.warnings) != c.warnings) {
+			t.Errorf("%s: maintenance = %v, warnings = %q, want %v and %d", name, cfg.maintenance, cfg.warnings, c.on, c.warnings)
+		}
+		if err == nil && c.warnings > 0 && !strings.Contains(cfg.warnings[0], "0.48") {
+			t.Errorf("%s: the warning does not name the removal release: %q", name, cfg.warnings[0])
+		}
+	}
 }

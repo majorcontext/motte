@@ -72,6 +72,8 @@ type Server struct {
 	events     EventsConfig
 	lands      LandsConfig
 	compaction CompactionConfig
+	maint      maintState
+	maintain   func(context.Context, store.Repo, store.Budgets) (store.Result, error)
 	sweepPage  atomic.Int64
 	landing    landing
 	hub        *landHub
@@ -113,6 +115,7 @@ func New(cfg Config) *Server {
 	})
 	limits := cfg.Limits.withDefaults()
 	s := &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock)}
+	s.maintain = s.objects.MaintainWithin
 	s.cold.Store(cfg.Warm)
 	refs := cfg.WalkRefs
 	if refs == nil {
@@ -274,6 +277,18 @@ func (s *Server) registerCacheMetrics() {
 	mcounter("motte_layer_merge_runs_total", "Merges of layers into one layer.", func(m store.MaintStats) int64 { return m.MergeRuns })
 	mcounter("motte_layer_merge_objects_total", "Records that layer merges read.", func(m store.MaintStats) int64 { return m.MergeObjects })
 	mcounter("motte_retired_files_deleted_total", "Retired pack and layer files deleted after their grace.", func(m store.MaintStats) int64 { return m.Deleted })
+	for _, y := range []struct {
+		reason string
+		of     func(store.MaintStats) int64
+	}{{"time", func(m store.MaintStats) int64 { return m.YieldTime }}, {"pass", func(m store.MaintStats) int64 { return m.YieldPass }}, {"files", func(m store.MaintStats) int64 { return m.YieldFiles }}, {"prune", func(m store.MaintStats) int64 { return m.YieldPrune }}} {
+		s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "motte_maintenance_yields_total", Help: "Maintenance steps that stopped before their work ended, by the budget that was spent.", ConstLabels: prometheus.Labels{"reason": y.reason}}, func() float64 { return float64(y.of(s.objects.MaintStats())) }))
+	}
+	for i, name := range store.StepNames {
+		l := prometheus.Labels{"step": name}
+		s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "motte_maintenance_step_seconds_total", Help: "Time that maintenance steps took, including the wait for the repository lock, by step.", ConstLabels: l}, func() float64 { return float64(s.objects.MaintStats().StepNanos[i]) / 1e9 }))
+		s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "motte_maintenance_steps_total", Help: "Maintenance steps that ran, by step.", ConstLabels: l}, func() float64 { return float64(s.objects.MaintStats().StepRuns[i]) }))
+	}
+	mcounter("motte_maintenance_blocked_total", "Steps that found no run to do while a cut-off had shrunk their budget.", func(m store.MaintStats) int64 { return m.Blocked })
 	mcounter("motte_maintenance_failures_total", "Maintenance passes of a repository that failed.", func(m store.MaintStats) int64 { return m.Failures })
 	for i, step := range store.ManifestSteps {
 		l := prometheus.Labels{"step": step}

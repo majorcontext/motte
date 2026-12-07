@@ -51,7 +51,9 @@ type config struct {
 	oidcRules    identity.Rules
 	tlsCert      string
 	tlsKey       string
-	compaction   bool
+	maintenance  bool
+	maintWorkers int
+	maintStep    time.Duration
 	compactEvery time.Duration
 	compactGrace time.Duration
 	pprof        string
@@ -93,7 +95,8 @@ type config struct {
 //	MOTTE_TLS_CERT      optional; PEM certificate chain; serves TLS with MOTTE_TLS_KEY
 //	MOTTE_TLS_KEY       optional; PEM private key
 //	MOTTE_EVENT_RETENTION  how long a ref event is kept, a Go duration, default 336h
-//	MOTTE_COMPACTION       false (default) or true; true runs pack compaction, layer merges and file deletion on this replica
+//	MOTTE_MAINTENANCE      pause (default) or on; on runs pack compaction, layer merges and file deletion on this replica
+//	MOTTE_COMPACTION       deprecated: true is on and false is pause
 //	MOTTE_COMPACTION_INTERVAL  wait between maintenance passes, a Go duration, default 30s
 //	MOTTE_COMPACTION_GRACE     how long a retired file stays before deletion, a Go duration, default 1h
 //	MOTTE_WALK_REFS            optional; comma-separated refs whose default commit walk is computed after each move, default the default branch; off turns it off
@@ -148,12 +151,8 @@ func loadConfig(getenv func(string) string) (config, error) {
 		}
 		c.retention = d
 	}
-	switch getenv("MOTTE_COMPACTION") {
-	case "", "false":
-	case "true":
-		c.compaction = true
-	default:
-		return config{}, errors.New("MOTTE_COMPACTION must be true or false")
+	if err := loadMaintenance(getenv, &c); err != nil {
+		return config{}, err
 	}
 	for _, v := range []struct {
 		name string
@@ -254,6 +253,46 @@ var removedVariables = []struct{ name, use string }{
 
 // loadHedge reads MOTTE_GCS_HEDGE. Hedging is on by default. A number from an earlier release, a percent, is read as
 // off for 0 and as on for the rest, with a warning, and never stops the server.
+const compactionRemovedIn = "0.48"
+
+func loadMaintenance(getenv func(string) string, c *config) error {
+	switch getenv("MOTTE_MAINTENANCE") {
+	case "", "pause":
+	case "on":
+		c.maintenance = true
+	default:
+		return errors.New("MOTTE_MAINTENANCE must be on or pause")
+	}
+	if old := getenv("MOTTE_COMPACTION"); old != "" {
+		if old != "true" && old != "false" {
+			return errors.New("MOTTE_COMPACTION must be true or false")
+		}
+		text := "MOTTE_COMPACTION is deprecated and is read until release " + compactionRemovedIn + ": use MOTTE_MAINTENANCE=on or MOTTE_MAINTENANCE=pause"
+		if getenv("MOTTE_MAINTENANCE") != "" {
+			text += "; MOTTE_MAINTENANCE is set, so MOTTE_COMPACTION is ignored"
+		} else {
+			c.maintenance = old == "true"
+		}
+		c.warnings = append(c.warnings, text)
+	}
+	c.maintWorkers = 2
+	if text := getenv("MOTTE_MAINTENANCE_WORKERS"); text != "" {
+		n, err := strconv.Atoi(text)
+		if err != nil || n < 1 {
+			return errors.New("MOTTE_MAINTENANCE_WORKERS must be a positive number")
+		}
+		c.maintWorkers = n
+	}
+	if text := getenv("MOTTE_MAINTENANCE_STEP"); text != "" {
+		d, err := time.ParseDuration(text)
+		if err != nil || d <= 0 {
+			return errors.New("MOTTE_MAINTENANCE_STEP must be a positive duration")
+		}
+		c.maintStep = d
+	}
+	return nil
+}
+
 func loadHedge(getenv func(string) string, c *config) (bool, error) {
 	text := getenv("MOTTE_GCS_HEDGE")
 	switch text {

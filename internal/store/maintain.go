@@ -38,10 +38,15 @@ const (
 	deleteLease = 10 * time.Minute
 )
 
+type yieldCounter struct{ n atomic.Int64 }
+
 type maintStats struct {
 	compactRuns, compactBytes, compactObjects atomic.Int64
 	mergeRuns, mergeObjects                   atomic.Int64
-	deleted, failures                         atomic.Int64
+	deleted, failures, blocked                atomic.Int64
+	yieldTime, yieldPass, yieldFiles          yieldCounter
+	yieldPrune                                yieldCounter
+	stepNanos, stepRuns                       [maintSteps]atomic.Int64
 	manifestSwaps, manifestConflicts          [manifestSteps]atomic.Int64
 	mu                                        sync.Mutex
 	layers                                    map[string]int
@@ -52,7 +57,10 @@ type maintStats struct {
 type MaintStats struct {
 	CompactRuns, CompactBytes, CompactObjects int64
 	MergeRuns, MergeObjects                   int64
-	Deleted, Failures                         int64
+	Deleted, Failures, Blocked                int64
+	YieldTime, YieldPass, YieldFiles          int64
+	YieldPrune                                int64
+	StepNanos, StepRuns                       [maintSteps]int64
 	ManifestSwaps, ManifestConflicts          [manifestSteps]int64
 	Repos, LayersMax, LayersSum               int64
 }
@@ -62,7 +70,10 @@ func (s *Service) MaintStats() MaintStats {
 	st := &s.stats
 	out := MaintStats{
 		CompactRuns: st.compactRuns.Load(), CompactBytes: st.compactBytes.Load(), CompactObjects: st.compactObjects.Load(),
-		MergeRuns: st.mergeRuns.Load(), MergeObjects: st.mergeObjects.Load(), Deleted: st.deleted.Load(), Failures: st.failures.Load(),
+		MergeRuns: st.mergeRuns.Load(), MergeObjects: st.mergeObjects.Load(), Deleted: st.deleted.Load(), Failures: st.failures.Load(), Blocked: st.blocked.Load(), YieldTime: st.yieldTime.n.Load(), YieldPass: st.yieldPass.n.Load(), YieldFiles: st.yieldFiles.n.Load(), YieldPrune: st.yieldPrune.n.Load(),
+	}
+	for i := range maintSteps {
+		out.StepNanos[i], out.StepRuns[i] = st.stepNanos[i].Load(), st.stepRuns[i].Load()
 	}
 	for i := range manifestSteps {
 		out.ManifestSwaps[i], out.ManifestConflicts[i] = st.manifestSwaps[i].Load(), st.manifestConflicts[i].Load()
@@ -172,40 +183,9 @@ func planByClass(layers []midx.Entry, classes []string, plan func(class string, 
 	return nil, false
 }
 
-// Maintain does one bounded pass over repo: it adds the packs that the manifest lacks, compacts packs, merges layers
-// and deletes the retired files whose grace has passed. It repeats the compactions and the merges until no run is left
-// or maintainBudget has passed, so a burst of writes does not outrun it. Every step ends in one compare and swap of the
-// manifest, so a crash between steps loses nothing, and a repeat finishes the work. Each step holds the repository lock
-// alone, so a tail merge of a write can run between steps. It is safe to run on many replicas, which only repeat work.
 func (s *Service) Maintain(ctx context.Context, repo Repo) error {
-	end := s.clk.Now().Add(maintainBudget)
-	step := func(f func() (bool, error)) (bool, error) {
-		var did bool
-		err := s.locked(ctx, repo, func() (err error) { did, err = f(); return err })
-		return did, err
-	}
-	compact := func() (bool, error) { return s.compactOnce(ctx, repo) }
-	merge := func() (bool, error) { return s.mergeOnce(ctx, repo, MaxLayerObjects, false) }
-	for compacted := true; compacted && s.clk.Now().Before(end); {
-		var err error
-		if compacted, err = step(compact); err != nil {
-			return s.failed(err)
-		}
-		for merged := true; merged && s.clk.Now().Before(end); {
-			if merged, err = step(merge); err != nil {
-				return s.failed(err)
-			}
-			compacted = compacted || merged
-		}
-	}
-	if err := s.locked(ctx, repo, func() error { return s.collect(ctx, repo) }); err != nil {
-		return s.failed(err)
-	}
-	s.pruneWalks(ctx, repo)
-	if m, _, err := s.loadManifest(ctx, repo); err == nil {
-		s.seeLayers(repo, len(m.Layers))
-	}
-	return nil
+	_, err := s.MaintainWithin(ctx, repo, DefaultBudgets())
+	return err
 }
 
 func (s *Service) locked(ctx context.Context, repo Repo, f func() error) error {
@@ -341,6 +321,10 @@ var errPackFormat = errors.New("store: no compaction for this kind of pack")
 // compactBounded compacts the newest window of layers whose packs hold at most maxBytes, and at most maxPacks packs when
 // that is not 0: it leaves a larger window to the maintenance pass. The output is a pack of the given format.
 func (s *Service) compactBounded(ctx context.Context, repo Repo, format packFormat, maxBytes int64, maxPacks int) (bool, error) {
+	return s.compactWithin(ctx, repo, format, maxBytes, MaxLayerObjects, maxPacks)
+}
+
+func (s *Service) compactWithin(ctx context.Context, repo Repo, format packFormat, maxBytes int64, maxObjects, maxPacks int) (bool, error) {
 	if format != formatGit {
 		return false, errPackFormat
 	}
@@ -349,7 +333,7 @@ func (s *Service) compactBounded(ctx context.Context, repo Repo, format packForm
 		return false, err
 	}
 	run, ok := planByClass(m.Layers, compactClasses, func(_ string, l []midx.Entry) (midx.Plan, bool) {
-		return midx.PlanCompact(l, maxBytes, MaxLayerObjects, maxFanIn)
+		return midx.PlanCompact(l, maxBytes, maxObjects, maxFanIn)
 	})
 	if !ok {
 		return false, nil
@@ -456,6 +440,8 @@ func (s *Service) mergeRun(ctx context.Context, repo Repo, layers []midx.Entry, 
 	if seen != r.objects() {
 		return fmt.Errorf("store: merge read %d records of %d", seen, r.objects())
 	}
+	ctx, endWrite := s.writePhase(ctx)
+	defer endWrite()
 	var entry midx.Entry
 	var zkey string
 	var pg errgroup.Group
@@ -603,6 +589,8 @@ func (s *Service) compactRun(ctx context.Context, repo Repo, layers []midx.Entry
 	if err != nil {
 		return err
 	}
+	ctx, endWrite := s.writePhase(ctx)
+	defer endWrite()
 	var entries []midx.Entry
 	var bytes int64
 	objects := 0

@@ -143,6 +143,7 @@ type Service struct {
 	index  PackIndex
 	clk    clock.Clock
 	grace  time.Duration
+	sched  schedState
 	logger *slog.Logger
 
 	budget *semaphore.Weighted

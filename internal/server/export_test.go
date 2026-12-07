@@ -47,3 +47,13 @@ func Routes(s *Server) []Route {
 	}
 	return out
 }
+
+func SetMaintain(s *Server, f func(context.Context, store.Repo, store.Budgets) (store.Result, error)) {
+	s.maintain = f
+}
+
+func MaintainRepos(s *Server, ctx context.Context, repos []store.Repo) bool {
+	return s.maintainRepos(ctx, repos)
+}
+
+func CompactPass(s *Server, ctx context.Context) bool { return s.compactPass(ctx) }

@@ -14,7 +14,7 @@ The Worker passes these values to `cmd/motte`. A value that is not listed is fix
 | `R2_ACCESS_KEY_ID` | secret | `AWS_ACCESS_KEY_ID` |
 | `R2_SECRET_ACCESS_KEY` | secret | `AWS_SECRET_ACCESS_KEY` |
 | `MOTTE_TRUSTED_KEYS` and `MOTTE_TRUSTED_KEYS_SUFFIX` | secret, each a JSON array; at least one | `MOTTE_TRUSTED_KEYS`, the arrays merged in name order |
-| any other `MOTTE_*` | var or secret, optional | the same name, for example `MOTTE_OIDC_ISSUER` or `MOTTE_COMPACTION` |
+| any other `MOTTE_*` | var or secret, optional | the same name, for example `MOTTE_OIDC_ISSUER` or `MOTTE_MAINTENANCE` |
 
 A var named `MOTTE_LISTEN`, `MOTTE_META`, `MOTTE_D1_URL`, `MOTTE_BUCKET_KIND`, `MOTTE_BUCKET` or `MOTTE_S3_*` stops the container from starting, with an error that names the var.
 

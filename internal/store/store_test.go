@@ -941,7 +941,9 @@ func TestACollectorThatStallsPastTheLeaseLeavesAFileStoredAgainReadable(t *testi
 	}
 	w.pastGrace()
 	slow := make(chan error, 1)
-	go func() { slow <- w.svc.Maintain(t.Context(), repo) }()
+	patient := store.DefaultBudgets()
+	patient.Collect.Time = 24 * time.Hour
+	go func() { _, err := w.svc.MaintainWithin(t.Context(), repo, patient); slow <- err }()
 	<-stalled
 	w.clock.Advance(11 * time.Minute).MustWait(t.Context())
 	other := w.cold()

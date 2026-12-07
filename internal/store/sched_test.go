@@ -1,0 +1,290 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/majorcontext/motte/internal/bucket"
+	"github.com/majorcontext/motte/internal/store"
+)
+
+func retireManyFiles(t *testing.T, w *world) {
+	t.Helper()
+	landChain(t, w, 200)
+	for range 6 {
+		if err := w.svc.Maintain(t.Context(), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.clock.Advance(grace + time.Minute)
+}
+
+func TestACollectionSliceDeletesAtMostItsFileBudgetAndTheRestWaitsForTheNextPass(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	retireManyFiles(t, w)
+	b := store.DefaultBudgets()
+	b.Collect.Files = 10
+	total := int64(0)
+	for pass := 0; ; pass++ {
+		before := w.svc.MaintStats().Deleted
+		res, err := w.svc.MaintainWithin(t.Context(), repo, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := w.svc.MaintStats().Deleted - before
+		if got > 10 {
+			t.Fatalf("pass %d deleted %d files with a budget of 10", pass, got)
+		}
+		total += got
+		if !res.Yielded {
+			break
+		}
+		if pass > 1000 {
+			t.Fatal("collection never finished")
+		}
+	}
+	if total <= 10 {
+		t.Fatalf("deleted %d files in all, want more than one slice: the test holds no retired files", total)
+	}
+}
+
+func TestACompactionRunStaysWithinItsByteBudget(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		bytes int64
+		runs  int64
+	}{{7000, 0}, {10000, 1}} {
+		w := newWorld(t)
+		landChain(t, w, 200)
+		b := store.DefaultBudgets()
+		b.Compact.Bytes = c.bytes
+		if _, err := w.svc.MaintainWithin(t.Context(), repo, b); err != nil {
+			t.Fatal(err)
+		}
+		if st := w.svc.MaintStats(); st.CompactRuns != c.runs || st.CompactBytes > c.bytes {
+			t.Fatalf("budget %d: %d runs wrote %d bytes, want %d runs of at most the budget", c.bytes, st.CompactRuns, st.CompactBytes, c.runs)
+		}
+	}
+}
+
+type packGate struct {
+	bucket.Store
+	armed   atomic.Bool
+	holdOn  atomic.Bool
+	failOn  atomic.Bool
+	hold    chan struct{}
+	entered chan struct{}
+}
+
+func (g *packGate) Create(ctx context.Context, key string, data []byte) (bool, error) {
+	if g.hold != nil && g.holdOn.Load() {
+		select {
+		case g.entered <- struct{}{}:
+		default:
+		}
+		<-g.hold
+	}
+	if g.failOn.Load() {
+		return false, errors.New("bucket write failed")
+	}
+	return g.Store.Create(ctx, key, data)
+}
+
+func (g *packGate) block(ctx context.Context, key string) error {
+	if g.armed.Load() && strings.HasSuffix(key, ".pack") {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (g *packGate) Get(ctx context.Context, key string) ([]byte, error) {
+	if err := g.block(ctx, key); err != nil {
+		return nil, err
+	}
+	return g.Store.Get(ctx, key)
+}
+
+func (g *packGate) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	if err := g.block(ctx, key); err != nil {
+		return nil, err
+	}
+	return g.Store.GetRange(ctx, key, off, n)
+}
+
+func TestAStepThatPassesItsTimeBudgetYieldsWithoutFailureAndTheNextRunIsSmaller(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	landChain(t, w, 200)
+	gate := &packGate{Store: w.spy}
+	svc := newService(w, gate)
+	before, err := store.LayerCount(svc, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := store.DefaultBudgets()
+	gate.armed.Store(true)
+	trap := w.clock.Trap().AfterFunc()
+	type out struct {
+		res store.Result
+		err error
+	}
+	done := make(chan out, 1)
+	go func() {
+		res, err := svc.MaintainWithin(t.Context(), repo, b)
+		done <- out{res, err}
+	}()
+	call := trap.MustWait(t.Context())
+	call.MustRelease(t.Context())
+	trap.Close()
+	w.clock.Advance(b.Compact.Time).MustWait(t.Context())
+	got := <-done
+	if got.err != nil || !got.res.Yielded {
+		t.Fatalf("result %+v, error %v: a step that passes its time budget yields", got.res, got.err)
+	}
+	if after, _ := store.LayerCount(svc, repo); after != before {
+		t.Fatalf("layers %d before and %d after a step that was cut off", before, after)
+	}
+	if f := svc.MaintStats().Failures; f != 0 {
+		t.Fatalf("%d failures for a budget stop", f)
+	}
+	if lvl := store.ShrinkLevel(svc, repo); lvl != 1 {
+		t.Fatalf("shrink level %d after one cut-off, want 1", lvl)
+	}
+	gate.armed.Store(false)
+	if _, err := svc.MaintainWithin(t.Context(), repo, b); err != nil {
+		t.Fatal(err)
+	}
+	if lvl := store.ShrinkLevel(svc, repo); lvl != 0 {
+		t.Fatalf("shrink level %d after a step that finished, want 0", lvl)
+	}
+}
+
+func TestAShrunkBudgetHalvesBytesAndObjectsAndKeepsAFloor(t *testing.T) {
+	t.Parallel()
+	b := store.Budget{Time: time.Second, Bytes: 64 << 20, Objects: 1 << 20, Files: 100}
+	if got := store.ShrinkBudget(b, 2); got.Bytes != 16<<20 || got.Objects != 1<<18 || got.Time != time.Second || got.Files != 100 {
+		t.Fatalf("level 2: %+v", got)
+	}
+	if got := store.ShrinkBudget(b, 30); got.Bytes < 1<<20 || got.Objects < 1<<14 {
+		t.Fatalf("level 30 went under the floor: %+v", got)
+	}
+}
+
+func TestACutBudgetDoesNotRetryAtTheSameBoundBeforeItsBackoffEnds(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	store.ShrinkCut(w.svc, repo)
+	if !store.ShrinkIdle(w.svc, repo) || store.ShrinkLevel(w.svc, repo) != 1 {
+		t.Fatalf("a step that found no run at a shrunk bound grew its budget before the backoff ended: level %d", store.ShrinkLevel(w.svc, repo))
+	}
+	w.clock.Advance(31 * time.Second)
+	store.ShrinkIdle(w.svc, repo)
+	if store.ShrinkLevel(w.svc, repo) != 0 {
+		t.Fatalf("level %d after the backoff, want 0", store.ShrinkLevel(w.svc, repo))
+	}
+	store.ShrinkCut(w.svc, repo)
+	store.ShrinkCut(w.svc, repo)
+	w.clock.Advance(31 * time.Second)
+	store.ShrinkIdle(w.svc, repo)
+	if store.ShrinkLevel(w.svc, repo) != 2 {
+		t.Fatalf("level %d: the second cut must wait longer than the first", store.ShrinkLevel(w.svc, repo))
+	}
+	store.ShrinkCut(w.svc, repo)
+	w.clock.Advance(241 * time.Second)
+	store.ShrinkIdle(w.svc, repo)
+	store.ShrinkIdle(w.svc, repo)
+	if store.ShrinkLevel(w.svc, repo) != 2 {
+		t.Fatalf("level %d: a growth must start the wait again, after a wait that the cuts so far doubled", store.ShrinkLevel(w.svc, repo))
+	}
+	store.ForgetRepo(w.svc, repo)
+	if store.ShrinkLevel(w.svc, repo) != 0 {
+		t.Fatal("forgetting a repository kept its shrink state")
+	}
+}
+
+func TestACutDuringTheWritesLetsTheStepFinishAndLeavesNoOrphan(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	landChain(t, w, 200)
+	gate := &packGate{Store: w.spy, hold: make(chan struct{}), entered: make(chan struct{}, 1)}
+	svc := newService(w, gate)
+	b := store.DefaultBudgets()
+	gate.holdOn.Store(true)
+	trap := w.clock.Trap().AfterFunc()
+	type out struct {
+		res store.Result
+		err error
+	}
+	done := make(chan out, 1)
+	go func() {
+		res, err := svc.MaintainWithin(t.Context(), repo, b)
+		done <- out{res, err}
+	}()
+	call := trap.MustWait(t.Context())
+	call.MustRelease(t.Context())
+	trap.Close()
+	<-gate.entered
+	w.clock.Advance(b.Compact.Time).MustWait(t.Context())
+	gate.holdOn.Store(false)
+	close(gate.hold)
+	got := <-done
+	if got.err != nil || !got.res.Yielded {
+		t.Fatalf("result %+v, error %v: a step cut during its writes finishes and reports the yield", got.res, got.err)
+	}
+	if svc.MaintStats().CompactRuns == 0 {
+		t.Fatal("the step that was cut during its writes did not commit")
+	}
+	if st := svc.MaintStats(); st.Failures != 0 || st.YieldTime == 0 {
+		t.Fatalf("failures %d, time yields %d", st.Failures, st.YieldTime)
+	}
+}
+
+func TestAWriteThatFailsAfterTheCutIsAFailureAndDoesNotShrinkTheNextStep(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	landChain(t, w, 200)
+	gate := &packGate{Store: w.spy, hold: make(chan struct{}), entered: make(chan struct{}, 1)}
+	svc := newService(w, gate)
+	b := store.DefaultBudgets()
+	gate.holdOn.Store(true)
+	trap := w.clock.Trap().AfterFunc()
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.MaintainWithin(t.Context(), repo, b)
+		done <- err
+	}()
+	call := trap.MustWait(t.Context())
+	call.MustRelease(t.Context())
+	trap.Close()
+	<-gate.entered
+	w.clock.Advance(b.Compact.Time).MustWait(t.Context())
+	gate.failOn.Store(true)
+	close(gate.hold)
+	if err := <-done; err == nil {
+		t.Fatal("a failed write after the cut was not reported")
+	}
+	if lvl, f := store.ShrinkLevel(svc, repo), svc.MaintStats().Failures; lvl != 0 || f != 1 {
+		t.Fatalf("shrink level %d and %d failures, want 0 and 1: a failed write is not a budget cut", lvl, f)
+	}
+}
+
+func TestAStepAtItsFloorWaitsForTheBackoffInsteadOfTimingOutOnEveryPass(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	for range 6 {
+		store.ShrinkCut(w.svc, repo)
+	}
+	if !store.ShrinkHeld(w.svc, repo) {
+		t.Fatal("a step cut at its floor was not held for the backoff")
+	}
+	w.clock.Advance(time.Hour + time.Second)
+	if store.ShrinkHeld(w.svc, repo) {
+		t.Fatal("the step was still held after the backoff")
+	}
+}

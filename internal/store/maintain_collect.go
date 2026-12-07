@@ -11,34 +11,33 @@ import (
 	"github.com/majorcontext/motte/internal/bucket"
 )
 
-// collect deletes the retired files whose grace has passed, and forgets them. It reads the version of each due file,
+// collectSlice deletes at most files of the retired files whose grace has passed, and forgets them. It reads the version of each due file,
 // then marks it as deleting in the metadata store, and then checks the manifest. It deletes only the version that it
 // read, so a file that a writer stored again after a stall is kept, and its record stays for a later pass. A writer that stores the file again claims it first, so a file
 // that the manifest will hold is never deleted. A file that a layer holds already, such as a file of a swap that was
 // lost, is forgotten and kept.
-func (s *Service) collect(ctx context.Context, repo Repo) (err error) {
+func (s *Service) collectSlice(ctx context.Context, repo Repo, files int) (n int, more bool, err error) {
+	if files <= 0 || files > collectBatch {
+		files = collectBatch
+	}
 	prefix, err := repoPrefix(repo)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	now := s.clk.Now()
 	cut := now.Add(-s.grace)
-	for {
-		retired, err := s.index.RetiredFiles(ctx, repo.String(), cut, now.Add(-deleteLease), collectBatch)
-		if err != nil {
-			return err
-		}
-		due := make([]string, len(retired))
-		for i, r := range retired {
-			due[i] = r.Key
-		}
-		if len(due) == 0 {
-			return nil
-		}
-		if err := s.collectDue(ctx, repo, prefix, due, now, cut); err != nil || len(due) < collectBatch {
-			return err
-		}
+	retired, err := s.index.RetiredFiles(ctx, repo.String(), cut, now.Add(-deleteLease), files)
+	if err != nil || len(retired) == 0 {
+		return 0, false, err
 	}
+	due := make([]string, len(retired))
+	for i, r := range retired {
+		due[i] = r.Key
+	}
+	if err := s.collectDue(ctx, repo, prefix, due, now, cut); err != nil {
+		return len(due), false, err
+	}
+	return len(due), len(due) >= files, nil
 }
 
 // collectBatch is the most retired files that one step of collect takes. A pass repeats the step while it finds that many.
