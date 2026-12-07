@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"reflect"
@@ -35,7 +37,7 @@ func randomLayer(r *rand.Rand, docs, tombs, keys int) *Layer {
 	for range keys {
 		var p []uint32
 		for d := range docs {
-			if r.IntN(3) == 0 {
+			if r.IntN(3) == 0 && !l.Docs[d].Unsearched && !l.Docs[d].Refused {
 				p = append(p, uint32(d))
 			}
 		}
@@ -52,6 +54,7 @@ func readAll(b []byte) (*Layer, error) {
 		return nil, err
 	}
 	l := &Layer{Root: x.Identity().Root, Postings: map[uint32][]uint32{}}
+	reserved := 0
 	for i := range x.DocBlocks() {
 		d, err := x.DocBlock(i)
 		if err != nil {
@@ -74,7 +77,24 @@ func readAll(b []byte) (*Layer, error) {
 		if n, _, _ := x.Lookup(k); n != len(p) {
 			return nil, fmt.Errorf("lookup of %d says %d documents, the list has %d", k, n, len(p))
 		}
+		if k >= trigramSpace {
+			for _, d := range p {
+				if flagged := l.Docs[d].Unsearched && k == KeyUnsearched || l.Docs[d].Refused && k == KeyRefused; !flagged {
+					return nil, fmt.Errorf("document %d in reserved list %d without its flag", d, k)
+				}
+			}
+			reserved += len(p)
+			continue
+		}
 		l.Postings[k] = p
+	}
+	for _, d := range l.Docs {
+		if d.Unsearched || d.Refused {
+			reserved--
+		}
+	}
+	if reserved != 0 {
+		return nil, fmt.Errorf("%d flagged documents missing from the reserved lists", -reserved)
 	}
 	return l, nil
 }
@@ -328,4 +348,215 @@ func FuzzParsersBelowTheChecksums(f *testing.F) {
 			_ = x.parseMeta(b, int(n)%64, uint64(n))
 		}
 	})
+}
+
+type budget struct {
+	limit, held, peak int64
+}
+
+func (b *budget) charge(n int64) error {
+	if n > 0 && b.held+n > b.limit {
+		return errors.New("over budget")
+	}
+	b.held += n
+	b.peak = max(b.peak, b.held)
+	return nil
+}
+
+func write(l *Layer, runLimit int64, b *budget, sc Scratch) ([]byte, error) {
+	w, err := NewWriter(l.Root, sc, b.charge, runLimit)
+	if err != nil {
+		return nil, err
+	}
+	per := map[int][]uint32{}
+	for _, k := range slices.Sorted(maps.Keys(l.Postings)) {
+		for _, d := range l.Postings[k] {
+			per[int(d)] = append(per[int(d)], k)
+		}
+	}
+	for i, d := range l.Docs {
+		if err := w.Doc(d, per[i]); err != nil {
+			w.Abort()
+			return nil, err
+		}
+	}
+	for _, p := range l.Tombs {
+		if err := w.Tomb(p); err != nil {
+			w.Abort()
+			return nil, err
+		}
+	}
+	var out bytes.Buffer
+	_, err = w.Finish(&out)
+	return out.Bytes(), err
+}
+
+type failScratch struct {
+	MemScratch
+	createAt, writeAt, closeAt, calls int
+	injected                          error
+	flip                              int
+}
+
+type failFile struct {
+	ScratchFile
+	s *failScratch
+}
+
+func (f failFile) Write(p []byte) (int, error) {
+	if f.s.calls++; f.s.calls == f.s.writeAt {
+		return 0, f.s.injected
+	}
+	return f.ScratchFile.Write(p)
+}
+
+func (f failFile) Close() error {
+	if f.s.calls++; f.s.calls == f.s.closeAt {
+		return f.s.injected
+	}
+	return f.ScratchFile.Close()
+}
+
+func (s *failScratch) Open(name string) (io.ReadCloser, error) {
+	r, err := s.MemScratch.Open(name)
+	if err != nil || s.flip == 0 || name != "run00" {
+		return r, err
+	}
+	b, _ := io.ReadAll(r)
+	b[(s.flip-1)%len(b)] ^= 0x41
+	return io.NopCloser(bytes.NewReader(b)), nil
+}
+
+func (s *failScratch) Create(name string) (ScratchFile, error) {
+	if s.calls++; s.calls == s.createAt {
+		return nil, s.injected
+	}
+	f, err := s.MemScratch.Create(name)
+	return failFile{f, s}, err
+}
+
+func TestWriterSpillsRunsWithinItsBudget(t *testing.T) {
+	t.Parallel()
+	l := randomLayer(rand.New(rand.NewPCG(13, 14)), 200, 30, 1500)
+	want := mustEncode(t, l)
+	b := &budget{limit: 64 << 20}
+	got, err := write(l, 256<<10, b, &MemScratch{})
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("spilled layer differs from one run: %v", err)
+	}
+	if b.held != 0 || b.peak > b.limit {
+		t.Errorf("held %d after Finish, peak %d of %d", b.held, b.peak, b.limit)
+	}
+	for limit := int64(1 << 10); limit < b.peak; limit += b.peak / 13 {
+		small, sc := &budget{limit: limit}, &MemScratch{}
+		if _, err := write(l, 256<<10, small, sc); err == nil || small.held != 0 || sc.Live() != 0 {
+			t.Errorf("a budget of %d: %v, held %d, open scratch files %d", limit, err, small.held, sc.Live())
+		}
+	}
+	for at := 1; at < 40; at += 4 {
+		for _, sc := range []*failScratch{{createAt: at, injected: errors.New("create failed")}, {writeAt: at, injected: errors.New("write failed")}, {closeAt: at, injected: errors.New("close failed")}} {
+			b := &budget{limit: 64 << 20}
+			_, err := write(l, 256<<10, b, sc)
+			if err != nil && !errors.Is(err, sc.injected) || b.held != 0 || sc.Live() != 0 {
+				t.Errorf("failure at call %d: %v, held %d, open scratch files %d", at, err, b.held, sc.Live())
+			}
+		}
+	}
+}
+
+func TestWriterRefusesMoreKeysThanALayerHolds(t *testing.T) {
+	t.Parallel()
+	b := &budget{limit: 64 << 20}
+	w, _ := NewWriter([20]byte{}, &MemScratch{}, b.charge, 0)
+	w.keyLimit = 3
+	for i, tris := range [][]uint32{{1, 2}, {3}, {4}} {
+		if err := w.Doc(Doc{Path: fmt.Sprint(i)}, tris); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.Finish(io.Discard); err == nil || b.held != 0 {
+		t.Errorf("four keys over a limit of three: %v, held %d", err, b.held)
+	}
+}
+
+func TestWriterRefusesADamagedRun(t *testing.T) {
+	t.Parallel()
+	l := randomLayer(rand.New(rand.NewPCG(15, 16)), 20, 0, 6)
+	for flip := 1; flip < 400; flip += 3 {
+		sc := &failScratch{flip: flip}
+		if _, err := write(l, 0, &budget{limit: 64 << 20}, sc); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("flip %d of the run: %v", flip, err)
+		}
+	}
+}
+
+func TestWriterChargesTheCapacityThatItHolds(t *testing.T) {
+	t.Parallel()
+	b := &budget{limit: 1 << 30}
+	w, _ := NewWriter([20]byte{}, &MemScratch{}, b.charge, 1<<30)
+	for i := range 3000 {
+		if err := w.Doc(Doc{Path: fmt.Sprintf("%05d", i)}, []uint32{7, uint32(i%5 + 9)}); err != nil {
+			t.Fatal(err)
+		}
+		held := int64(0)
+		for _, l := range w.run {
+			held += int64(cap(l))*4 + keyOverhead
+		}
+		if held != w.runBytes {
+			t.Fatalf("document %d: posting lists hold %d bytes, charged %d", i, held, w.runBytes)
+		}
+	}
+	for i := range 40 * BlockEntries {
+		if err := w.Tomb(fmt.Sprintf("t%06d", i)); err != nil {
+			t.Fatal(err)
+		}
+		want := int64(2*MaxBlock+copyBuffer) + w.runBytes
+		for _, bw := range []*blockWriter{w.docs, w.tombs} {
+			want += int64(cap(bw.offs.s))*8 + int64(cap(bw.firsts.s))*16
+			for _, f := range bw.firsts.s {
+				want += int64(len(f))
+			}
+		}
+		if want != b.held {
+			t.Fatalf("tombstone %d: the writer holds %d bytes, charged %d", i, want, b.held)
+		}
+	}
+	w.Abort()
+	if err := w.Doc(Doc{Path: "x"}, nil); !errors.Is(err, errAborted) || b.held != 0 {
+		t.Errorf("after Abort: %v, held %d", err, b.held)
+	}
+}
+
+func TestWriterRefusesWhatTheFormatCannotHold(t *testing.T) {
+	t.Parallel()
+	for _, k := range []uint32{trigramSpace + 2, 1<<32 - 1} {
+		if _, err := Encode(&Layer{Docs: []Doc{{Path: "a"}}, Postings: map[uint32][]uint32{k: {0}}}); err == nil {
+			t.Errorf("Encode accepted key %d", k)
+		}
+	}
+	if _, err := parseDocs(append(appendName(nil, "", "a", 0), append(make([]byte, 21), flagUnsearch|flagRefused)...), 1, "a", ""); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("a document with both flags: %v", err)
+	}
+	w, err := NewWriter([20]byte{}, &MemScratch{}, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Doc(Doc{Path: "b"}, []uint32{3, 2}); err == nil {
+		t.Error("trigrams out of order")
+	}
+	for name, step := range map[string]func(*Writer) error{
+		"path order":    func(w *Writer) error { _ = w.Doc(Doc{Path: "b"}, nil); return w.Doc(Doc{Path: "a"}, nil) },
+		"tomb order":    func(w *Writer) error { _ = w.Tomb("b"); return w.Tomb("b") },
+		"not indexed":   func(w *Writer) error { return w.Doc(Doc{Path: "a", Unsearched: true}, []uint32{1}) },
+		"trigram range": func(w *Writer) error { return w.Doc(Doc{Path: "a"}, []uint32{trigramSpace}) },
+		"empty path":    func(w *Writer) error { return w.Doc(Doc{}, nil) },
+		"both flags":    func(w *Writer) error { return w.Doc(Doc{Path: "a", Unsearched: true, Refused: true}, nil) },
+	} {
+		w, _ := NewWriter([20]byte{}, &MemScratch{}, nil, 0)
+		if err := step(w); err == nil {
+			t.Errorf("%s: accepted", name)
+		} else if _, err := w.Finish(io.Discard); err == nil {
+			t.Errorf("%s: Finish after a failure succeeded", name)
+		}
+	}
 }

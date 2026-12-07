@@ -1,6 +1,7 @@
 package mtsx
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -22,6 +23,9 @@ const (
 	maxCount      = 1 << 24
 	maxPostings   = 1<<32 - 1
 	trigramSpace  = 1 << 24
+	KeyUnsearched = trigramSpace
+	KeyRefused    = trigramSpace + 1
+	keySpace      = trigramSpace + 2
 	restartPeriod = 16
 	flagUnsearch  = 1
 	flagRefused   = 2
@@ -72,39 +76,6 @@ func seal(b []byte, start int) []byte {
 	return binary.LittleEndian.AppendUint32(b, crc32.Checksum(b[start:], castagnoli))
 }
 
-func sortedPaths(ps []string, what string) error {
-	for i, p := range ps {
-		if len(p) == 0 || len(p) > MaxPath || (i > 0 && p <= ps[i-1]) {
-			return fmt.Errorf("mtsx: %s %d path %q out of order or size", what, i, p)
-		}
-	}
-	return nil
-}
-
-func appendBlocks(out []byte, names []string, fields func(dst []byte, i int) []byte) ([]byte, []uint64, []string, error) {
-	base := len(out)
-	offs := []uint64{0}
-	var firsts []string
-	for lo := 0; lo < len(names); lo += BlockEntries {
-		start := len(out)
-		out = binary.AppendUvarint(out, uint64(min(BlockEntries, len(names)-lo)))
-		for i := lo; i < min(lo+BlockEntries, len(names)); i++ {
-			prev := ""
-			if i > lo {
-				prev = names[i-1]
-			}
-			out = fields(appendName(out, prev, names[i], i-lo), i)
-		}
-		out = seal(out, start)
-		if len(out)-start > MaxBlock {
-			return nil, nil, nil, errors.New("mtsx: block too large")
-		}
-		offs = append(offs, uint64(len(out)-base))
-		firsts = append(firsts, names[lo])
-	}
-	return out, offs, firsts, nil
-}
-
 func appendNames(dst []byte, names []string) []byte {
 	for i, n := range names {
 		prev := ""
@@ -117,84 +88,52 @@ func appendNames(dst []byte, names []string) []byte {
 }
 
 func Encode(l *Layer) ([]byte, error) {
-	if len(l.Docs) > maxCount || len(l.Tombs) > maxCount || len(l.Postings) > maxCount {
+	if len(l.Docs) > maxCount || len(l.Postings) > maxCount {
 		return nil, errors.New("mtsx: layer too large")
 	}
-	paths := make([]string, len(l.Docs))
-	for i, d := range l.Docs {
-		paths[i] = d.Path
-	}
-	if err := sortedPaths(paths, "document"); err != nil {
-		return nil, err
-	}
-	if err := sortedPaths(l.Tombs, "tombstone"); err != nil {
-		return nil, err
-	}
+	per := make([][]uint32, len(l.Docs))
 	keys := make([]uint32, 0, len(l.Postings))
 	for k := range l.Postings {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
-	var out []byte
-	postOffs, cum := []uint64{0}, []uint32{0}
 	for _, k := range keys {
 		p := l.Postings[k]
-		if k >= trigramSpace || len(p) == 0 || uint64(cum[len(cum)-1])+uint64(len(p)) > maxPostings {
-			return nil, fmt.Errorf("mtsx: trigram %d with %d documents", k, len(p))
+		if k == KeyUnsearched || k == KeyRefused {
+			continue
+		}
+		if k >= trigramSpace {
+			return nil, fmt.Errorf("mtsx: key %d is no trigram", k)
+		}
+		if len(p) == 0 {
+			return nil, fmt.Errorf("mtsx: trigram %d with no documents", k)
 		}
 		for i, d := range p {
 			if int(d) >= len(l.Docs) || (i > 0 && d <= p[i-1]) {
 				return nil, fmt.Errorf("mtsx: posting list of trigram %d out of order or range", k)
 			}
+			per[d] = append(per[d], k)
 		}
-		start := len(out)
-		out = seal(appendEF(out, p, uint64(len(l.Docs))), start)
-		postOffs = append(postOffs, uint64(len(out)))
-		cum = append(cum, cum[len(cum)-1]+uint32(len(p)))
 	}
-	postEnd := uint64(len(out))
-	out, docOff, docFirst, err := appendBlocks(out, paths, func(dst []byte, i int) []byte {
-		d := l.Docs[i]
-		dst = binary.AppendUvarint(append(dst, d.Blob[:]...), d.Size)
-		var f byte
-		if d.Unsearched {
-			f |= flagUnsearch
-		}
-		if d.Refused {
-			f |= flagRefused
-		}
-		return append(dst, f)
-	})
+	w, err := NewWriter(l.Root, &MemScratch{}, nil, 1<<62)
 	if err != nil {
 		return nil, err
 	}
-	docEnd := uint64(len(out))
-	out, tombOff, tombFirst, err := appendBlocks(out, l.Tombs, func(dst []byte, _ int) []byte { return dst })
-	if err != nil {
+	for i, d := range l.Docs {
+		if err := w.Doc(d, per[i]); err != nil {
+			return nil, err
+		}
+	}
+	for _, t := range l.Tombs {
+		if err := w.Tomb(t); err != nil {
+			return nil, err
+		}
+	}
+	var out bytes.Buffer
+	if _, err := w.Finish(&out); err != nil {
 		return nil, err
 	}
-	tombEnd := uint64(len(out))
-	meta := appendEF(nil, docOff, docEnd-postEnd+1)
-	meta = appendEF(meta, tombOff, tombEnd-docEnd+1)
-	meta = appendNames(meta, docFirst)
-	meta = appendNames(meta, tombFirst)
-	meta = appendEF(meta, keys, trigramSpace)
-	meta = appendEF(meta, postOffs, postEnd+1)
-	meta = appendEF(meta, cum, uint64(cum[len(cum)-1])+1)
-	if len(meta) > MaxMeta || uint64(len(out)+len(meta)+FooterSize) > MaxFile {
-		return nil, errors.New("mtsx: layer too large")
-	}
-	out = append(out, meta...)
-	f := append([]byte(Magic), Version, 0, 0, 0)
-	f = append(f, l.Root[:]...)
-	for _, v := range []uint32{uint32(len(l.Docs)), uint32(len(l.Tombs)), uint32(len(keys))} {
-		f = binary.LittleEndian.AppendUint32(f, v)
-	}
-	for _, v := range []uint64{uint64(cum[len(cum)-1]), postEnd, docEnd, tombEnd, uint64(len(out))} {
-		f = binary.LittleEndian.AppendUint64(f, v)
-	}
-	f = binary.LittleEndian.AppendUint32(f, crc32.Checksum(meta, castagnoli))
-	return append(out, seal(f, 0)...), nil
+	return out.Bytes(), nil
 }
 
 type Reader struct {
@@ -355,7 +294,7 @@ func (x *Reader) parseMeta(meta []byte, nkeys int, total uint64) error {
 	if x.tombFirst, err = takeNames(&meta, blocks(x.tombs)); err != nil {
 		return err
 	}
-	if x.keys, err = takeEF[uint32](&meta, nkeys, trigramSpace); err != nil {
+	if x.keys, err = takeEF[uint32](&meta, nkeys, keySpace); err != nil {
 		return err
 	}
 	if x.postOffs, err = takeEF[uint64](&meta, nkeys+1, x.postEnd+1); err != nil {
@@ -499,7 +438,7 @@ func parseDocs(b []byte, n int, first, next string) ([]Doc, error) {
 		copy(d.Blob[:], b)
 		b = b[20:]
 		size, k := binary.Uvarint(b)
-		if k <= 0 || len(b) < k+1 || b[k]&^(flagUnsearch|flagRefused) != 0 {
+		if k <= 0 || len(b) < k+1 || b[k]&^(flagUnsearch|flagRefused) != 0 || b[k] == flagUnsearch|flagRefused {
 			return nil, corrupt("document fields")
 		}
 		d.Size, d.Unsearched, d.Refused = size, b[k]&flagUnsearch != 0, b[k]&flagRefused != 0
