@@ -38,7 +38,8 @@ calibrate 0.037
 # The search route tests start seven: the route off and on, the search contract on SQLite and PostgreSQL, the faults, load and deadline case, the deadline on a mock clock, and searches whose compile charges fill the budget.
 # The list of repositories contract runs on every backend: 5 servers.
 # The tree index route test of a build that starts while a request waits for memory starts one.
-count internal/server servers 233
+# The person routes contract case starts one server with the identity, search and run options.
+count internal/server servers 234
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.

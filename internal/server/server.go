@@ -71,7 +71,7 @@ type Server struct {
 	bearer     authenticate
 	bearerGit  authenticate
 	gitHuman   access.Authenticator
-	adminHuman access.Authenticator
+	personAuth access.Authenticator
 	namer      access.Namer
 	logger     *slog.Logger
 	now        func() time.Time
@@ -147,7 +147,7 @@ func New(cfg Config) *Server {
 	}
 	userTokens := tokenStore{cfg.Meta}
 	s.gitHuman = access.Chain(human, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: gitToken}})
-	s.adminHuman = access.Chain(human, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: bearerToken}})
+	s.personAuth = access.Chain(human, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: bearerToken}})
 	var humanNames access.Namer
 	if cfg.Identity != nil {
 		humanNames = access.Human{Verifier: cfg.Identity, Rules: cfg.Rules}

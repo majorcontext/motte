@@ -17,6 +17,7 @@ import (
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/grant"
+	"github.com/majorcontext/motte/internal/access"
 	"github.com/majorcontext/motte/internal/repos"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/meta"
@@ -75,13 +76,60 @@ func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 // for a node grant the workspace fence, runs fn and answers a failure. The
 // span and the metrics carry the route, never the grant or a path.
 func (s *Server) handle(mux *http.ServeMux, pattern string, fn handlerFunc, scopes ...grant.Scope) {
-	s.register(mux, pattern, fn, scopes, s.bearer, "")
+	authn := s.bearer
+	if personReads[pattern] {
+		authn = s.readAuthenticate
+	}
+	s.register(mux, pattern, fn, scopes, authn, "")
 }
 
 // register is handle with the way that the route reads its credential. A route with a challenge answers a refused
 // credential with a WWW-Authenticate header of it.
 func (s *Server) register(mux *http.ServeMux, pattern string, fn handlerFunc, scopes []grant.Scope, authn authenticate, challenge string) {
 	s.serve(mux, pattern, fn, scopes, authn, challenge, false)
+}
+
+var personReads = map[string]bool{
+	"GET /v1/vcs/commits/{sha}":                     true,
+	"GET /v1/vcs/trees/{sha}":                       true,
+	"GET /v1/vcs/commit-walk/{sha}":                 true,
+	"GET /v1/vcs/tree-index/{sha}":                  true,
+	"GET /v1/vcs/objects/{sha}":                     true,
+	"POST /v1/vcs/blobs/batch":                      true,
+	"GET /v1/vcs/refs":                              true,
+	"GET /v1/vcs/refs/{name...}":                    true,
+	"GET /v1/vcs/blobs/{sha}":                       true,
+	"POST /v1/vcs/blobs/stream":                     true,
+	"POST /v1/vcs/search":                           true,
+	"GET /v1/repos/{repo}/files/{commit}/{path...}": true,
+	"GET /v1/repos/{repo}/positions/{ref}/{n}":      true,
+	"GET /v1/repos/{repo}/commits/{sha}/position":   true,
+	"GET /v1/events":                                true,
+}
+
+func (s *Server) readAuthenticate(r *http.Request) (grant.Claims, error) {
+	named := r.PathValue("repo")
+	if named == "" {
+		named = r.URL.Query().Get("repo")
+	}
+	if c, err := s.bearer(r); err == nil {
+		if c.Repo != "" && named != "" && c.Repo != named {
+			return grant.Claims{}, errForbidden
+		}
+		return c, nil
+	}
+	if named == "" {
+		return grant.Claims{}, errUnauthorized
+	}
+	c, err := s.personAuth.Authenticate(r, named)
+	switch {
+	case errors.Is(err, access.ErrDenied):
+		return grant.Claims{}, errForbidden
+	case err != nil:
+		return grant.Claims{}, errUnauthorized
+	}
+	c.Scope = grant.ScopeRead
+	return c, nil
 }
 
 // registerNamed is register for a route that any credential may call and that answers by the repositories that the
@@ -142,6 +190,9 @@ type authenticate func(r *http.Request) (grant.Claims, error)
 
 func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope, checkRepo, named bool) (call, error) {
 	claims, err := authn(r)
+	if errors.Is(err, errForbidden) {
+		return call{}, errForbidden
+	}
 	if err != nil {
 		return call{}, errUnauthorized
 	}
