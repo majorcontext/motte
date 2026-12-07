@@ -21,6 +21,7 @@ const BATCH_BYTES: usize = 8 << 20;
 const RAW_BYTES: usize = 64 << 20;
 const COMMIT_SEED: usize = 4096;
 const PREFETCH_COMMITS: usize = 16384;
+const PREFETCH_WORKERS: usize = 8;
 
 pub enum Walk {
     /// The new commits, parents first, and those among them whose parents origin did not send
@@ -90,7 +91,10 @@ async fn prefetch(
     let next = AtomicUsize::new(0);
     let bytes = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        for _ in 0..motte_jj::stores::prefetch_width().min(todo.len()) {
+        for _ in 0..motte_jj::stores::prefetch_width()
+            .min(PREFETCH_WORKERS)
+            .min(todo.len())
+        {
             scope.spawn(|| {
                 while let Some(tip) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
                     if let Ok(Some(commits)) = ctl.walk(tip, WALK_LIMIT) {
