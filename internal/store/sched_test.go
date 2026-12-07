@@ -3,7 +3,9 @@ package store_test
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -11,6 +13,8 @@ import (
 
 	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/meta"
+	"github.com/majorcontext/motte/meta/sqlite"
 )
 
 func retireManyFiles(t *testing.T, w *world) {
@@ -464,5 +468,154 @@ func TestAPruneThatIsCutCountsAsAYieldButDoesNotAskForAnotherPassAtOnce(t *testi
 	res := <-done
 	if res.Yielded || svc.MaintStats().YieldPrune != 1 {
 		t.Fatalf("yielded %v and %d prune cuts, want the cut counted and no request for another pass", res.Yielded, svc.MaintStats().YieldPrune)
+	}
+}
+
+func TestTheOldestFilePastTheGraceIsReportedUntilCollectionDeletesIt(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	retireManyFiles(t, w)
+	b := store.DefaultBudgets()
+	b.Collect.Files = 10
+	if _, err := w.svc.MaintainWithin(t.Context(), repo, b); err != nil {
+		t.Fatal(err)
+	}
+	if age := w.svc.MaintStats().OldestDue; age < grace {
+		t.Fatalf("oldest due age %v after a pass that left files to delete, want at least the grace %v", age, grace)
+	}
+	for range 1000 {
+		res, err := w.svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.Yielded {
+			break
+		}
+	}
+	if age := w.svc.MaintStats().OldestDue; age != 0 {
+		t.Fatalf("oldest due age %v after every file was deleted, want 0", age)
+	}
+}
+
+func TestAFileThatAnotherCollectorHoldsStaysInTheReportOfTheOldestFilePastTheGrace(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	retireManyFiles(t, w)
+	now := w.clock.Now()
+	held, err := w.meta.RetiredFiles(t.Context(), repo.String(), now.Add(-grace), now.Add(time.Hour), 1000)
+	if err != nil || len(held) == 0 {
+		t.Fatalf("%d retired files past the grace, error %v", len(held), err)
+	}
+	keys := make([]string, len(held))
+	for i, r := range held {
+		keys[i] = r.Key
+	}
+	if _, err := w.meta.BeginDelete(t.Context(), repo.String(), keys, now, now.Add(-10*time.Minute), now.Add(-grace)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err != nil {
+		t.Fatal(err)
+	}
+	if age := w.svc.MaintStats().OldestDue; age < grace {
+		t.Fatalf("oldest due age %v while another collector holds every due file, want at least the grace", age)
+	}
+}
+
+type recordedLogs struct {
+	mu   sync.Mutex
+	logs []slog.Record
+}
+
+func (r *recordedLogs) Enabled(context.Context, slog.Level) bool { return true }
+func (r *recordedLogs) WithAttrs([]slog.Attr) slog.Handler       { return r }
+func (r *recordedLogs) WithGroup(string) slog.Handler            { return r }
+func (r *recordedLogs) Handle(_ context.Context, rec slog.Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.logs = append(r.logs, rec)
+	return nil
+}
+
+func (r *recordedLogs) files() (out []int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, rec := range r.logs {
+		if rec.Message != "retired files are past the grace and this pass deletes them" {
+			continue
+		}
+		rec.Attrs(func(a slog.Attr) bool {
+			if a.Key == "files" {
+				out = append(out, a.Value.Int64())
+			}
+			return true
+		})
+	}
+	return out
+}
+
+func TestTheReportOfFilesPastTheGraceWaitsForASliceThatDeletesAndCountsItsFiles(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	retireManyFiles(t, w)
+	logs := &recordedLogs{}
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithLogger(slog.New(logs)))
+	now := w.clock.Now()
+	due, err := w.meta.RetiredFiles(t.Context(), repo.String(), now.Add(-grace), now.Add(time.Hour), 1000)
+	if err != nil || len(due) == 0 {
+		t.Fatalf("%d due files, error %v", len(due), err)
+	}
+	keys := make([]string, len(due))
+	for i, r := range due {
+		keys[i] = r.Key
+	}
+	if _, err := w.meta.BeginDelete(t.Context(), repo.String(), keys, now, now.Add(-10*time.Minute), now.Add(-grace)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err != nil {
+		t.Fatal(err)
+	}
+	if got := logs.files(); len(got) != 0 {
+		t.Fatalf("reported %v files while another collector held every file", got)
+	}
+	w.clock.Advance(11 * time.Minute)
+	if _, err := svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err != nil {
+		t.Fatal(err)
+	}
+	if got := logs.files(); len(got) != 1 || got[0] == 0 {
+		t.Fatalf("reports %v, want one report with the files of the slice", got)
+	}
+}
+
+type failingDue struct {
+	*sqlite.Store
+	fail atomic.Bool
+}
+
+func (f *failingDue) RetiredFiles(ctx context.Context, repo string, retiredBefore, staleBefore time.Time, limit int) ([]meta.Retired, error) {
+	if f.fail.Load() && limit == 1 {
+		return nil, errors.New("metadata store down")
+	}
+	return f.Store.RetiredFiles(ctx, repo, retiredBefore, staleBefore, limit)
+}
+
+func TestAFailedReadOfTheDueFilesKeepsTheLastReportOfTheOldestFile(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	retireManyFiles(t, w)
+	db := &failingDue{Store: w.meta}
+	svc := store.New(w.spy, db, store.WithClock(w.clock), store.WithGrace(grace))
+	b := store.DefaultBudgets()
+	b.Collect.Files = 10
+	if _, err := svc.MaintainWithin(t.Context(), repo, b); err != nil {
+		t.Fatal(err)
+	}
+	before := svc.MaintStats().OldestDue
+	if before < grace {
+		t.Fatalf("oldest due age %v, want at least the grace", before)
+	}
+	db.fail.Store(true)
+	_, _ = svc.MaintainWithin(t.Context(), repo, b)
+	if got := svc.MaintStats().OldestDue; got < grace {
+		t.Fatalf("oldest due age %v after a failed read, want the last known age of at least the grace", got)
 	}
 }

@@ -166,6 +166,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 			*v.to = d
 		}
 	}
+	if c.compactGrace != 0 && c.compactGrace < 2*store.MaxReadLifetime {
+		return config{}, errors.New("MOTTE_COMPACTION_GRACE must be at least " + (2 * store.MaxReadLifetime).String() + ", twice the longest read that the service plans for")
+	}
 	switch getenv("MOTTE_ENFORCE_IMPORT_GRANT_LIFE") {
 	case "", "false":
 	case "true":

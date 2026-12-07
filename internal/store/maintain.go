@@ -23,6 +23,9 @@ import (
 const (
 	// DefaultGrace is how long a retired file stays before it is deleted.
 	DefaultGrace = time.Hour
+	// MaxReadLifetime is the longest read that holds a manifest which the service plans for. A grace under twice this
+	// time is refused, so a read that began just before a file was retired still ends before the file is deleted.
+	MaxReadLifetime = 10 * time.Minute
 	// CompactMaxBytes bounds the pack that one compaction writes.
 	CompactMaxBytes = MaxPackBytes
 	// MaxLayerObjects bounds the records of one layer file.
@@ -44,12 +47,14 @@ type maintStats struct {
 	compactRuns, compactBytes, compactObjects atomic.Int64
 	mergeRuns, mergeObjects                   atomic.Int64
 	deleted, failures, blocked                atomic.Int64
+	oldestDue                                 map[string]time.Duration
 	yieldTime, yieldPass, yieldFiles          yieldCounter
 	yieldPrune                                yieldCounter
 	stepNanos, stepRuns                       [maintSteps]atomic.Int64
 	manifestSwaps, manifestConflicts          [manifestSteps]atomic.Int64
 	mu                                        sync.Mutex
 	layers                                    map[string]int
+	reported                                  map[string]bool
 }
 
 // MaintStats counts the work of Maintain, the layers of the repos that it has seen, and the swaps of manifests that
@@ -63,6 +68,7 @@ type MaintStats struct {
 	StepNanos, StepRuns                       [maintSteps]int64
 	ManifestSwaps, ManifestConflicts          [manifestSteps]int64
 	Repos, LayersMax, LayersSum               int64
+	OldestDue                                 time.Duration
 }
 
 // MaintStats returns the counters of Maintain.
@@ -80,12 +86,43 @@ func (s *Service) MaintStats() MaintStats {
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	for _, age := range st.oldestDue {
+		out.OldestDue = max(out.OldestDue, age)
+	}
 	for _, n := range st.layers {
 		out.Repos++
 		out.LayersSum += int64(n)
 		out.LayersMax = max(out.LayersMax, int64(n))
 	}
 	return out
+}
+
+func (s *Service) seeDue(repo Repo, oldest time.Duration) {
+	s.stats.mu.Lock()
+	defer s.stats.mu.Unlock()
+	if oldest <= 0 {
+		delete(s.stats.oldestDue, repo.String())
+		return
+	}
+	if s.stats.oldestDue == nil {
+		s.stats.oldestDue = map[string]time.Duration{}
+	}
+	s.stats.oldestDue[repo.String()] = oldest
+}
+
+func (s *Service) reportDue(repo Repo, count int, more bool, oldest time.Duration) {
+	s.stats.mu.Lock()
+	first := !s.stats.reported[repo.String()]
+	if first {
+		if s.stats.reported == nil {
+			s.stats.reported = map[string]bool{}
+		}
+		s.stats.reported[repo.String()] = true
+	}
+	s.stats.mu.Unlock()
+	if first {
+		s.logger.Info("retired files are past the grace and this pass deletes them", "repo", repo.String(), "files", count, "at_least", more, "oldest_age", oldest.Round(time.Second).String(), "grace", s.grace.String())
+	}
 }
 
 func (s *Service) seeLayers(repo Repo, n int) {

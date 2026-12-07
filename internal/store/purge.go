@@ -128,6 +128,8 @@ func (s *Service) Forget(repo Repo, workspaces []string) {
 	s.forgetShrink(repo)
 	s.stats.mu.Lock()
 	delete(s.stats.layers, name)
+	delete(s.stats.oldestDue, name)
+	delete(s.stats.reported, name)
 	s.stats.mu.Unlock()
 	if p, err := repoPrefix(repo); err == nil {
 		s.forgetPrefix(p)

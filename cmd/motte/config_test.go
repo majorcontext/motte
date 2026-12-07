@@ -181,3 +181,14 @@ func TestMaintenanceVariablesAndTheDeprecatedCompactionName(t *testing.T) {
 		}
 	}
 }
+
+func TestTheGraceOfRetiredFilesIsAtLeastTwiceTheLongestRead(t *testing.T) {
+	t.Parallel()
+	keys := `[{"kid":"k","key":"` + publicKeyText(t) + `","scopes":["node"]}]`
+	for grace, ok := range map[string]bool{"": true, "1h": true, "20m": true, "19m59s": false, "1s": false} {
+		env := map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_TRUSTED_KEYS": keys, "MOTTE_COMPACTION_GRACE": grace}
+		if _, err := loadConfig(func(k string) string { return env[k] }); (err == nil) != ok {
+			t.Errorf("grace %q: error = %v, want ok = %v", grace, err, ok)
+		}
+	}
+}

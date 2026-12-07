@@ -27,9 +27,15 @@ func (s *Service) collectSlice(ctx context.Context, repo Repo, files int) (n int
 	now := s.clk.Now()
 	cut := now.Add(-s.grace)
 	retired, err := s.index.RetiredFiles(ctx, repo.String(), cut, now.Add(-deleteLease), files)
-	if err != nil || len(retired) == 0 {
+	if err != nil {
 		return 0, false, err
 	}
+	if len(retired) == 0 {
+		s.refreshDue(ctx, repo, now, cut)
+		return 0, false, nil
+	}
+	s.seeDue(repo, now.Sub(retired[0].At))
+	s.reportDue(repo, len(retired), len(retired) >= files, now.Sub(retired[0].At))
 	due := make([]string, len(retired))
 	for i, r := range retired {
 		due[i] = r.Key
@@ -37,7 +43,20 @@ func (s *Service) collectSlice(ctx context.Context, repo Repo, files int) (n int
 	if err := s.collectDue(ctx, repo, prefix, due, now, cut); err != nil {
 		return len(due), false, err
 	}
+	s.refreshDue(ctx, repo, now, cut)
 	return len(due), len(due) >= files, nil
+}
+
+func (s *Service) refreshDue(ctx context.Context, repo Repo, now, cut time.Time) {
+	rest, err := s.index.RetiredFiles(ctx, repo.String(), cut, now.Add(time.Hour), 1)
+	if err != nil {
+		return
+	}
+	if len(rest) == 0 {
+		s.seeDue(repo, 0)
+		return
+	}
+	s.seeDue(repo, now.Sub(rest[0].At))
 }
 
 // collectBatch is the most retired files that one step of collect takes. A pass repeats the step while it finds that many.
