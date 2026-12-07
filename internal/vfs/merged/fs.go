@@ -97,7 +97,11 @@ func Open(ctx context.Context, o Options) (*FS, error) {
 func (f *FS) Detach(context.Context) error { return f.st.Close() }
 
 // Sync makes every operation that returned before the call durable.
-func (f *FS) Sync(ctx context.Context) error { return errno(f.st.Flush()) }
+func (f *FS) Sync(ctx context.Context) (err error) {
+	_, op := f.v.BeginOp(ctx, lower.OpFsync)
+	defer func() { op.End(err, 0) }()
+	return errno(f.st.Flush())
+}
 
 // Checkpoint compacts the journal of the store.
 func (f *FS) Checkpoint() error { return errno(f.st.Checkpoint()) }

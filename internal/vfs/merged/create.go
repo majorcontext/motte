@@ -2,6 +2,7 @@ package merged
 
 import (
 	"context"
+	"github.com/majorcontext/motte/internal/vfs/lower"
 	"syscall"
 
 	"github.com/majorcontext/motte/internal/vfs/upperstore"
@@ -49,20 +50,28 @@ func (f *FS) make(ctx context.Context, d Handle, name string, nn upperstore.NewN
 	return out, err
 }
 
-func (f *FS) Create(ctx context.Context, d Handle, name string, mode uint32) (Entry, error) {
+func (f *FS) Create(ctx context.Context, d Handle, name string, mode uint32) (_ Entry, err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpCreate)
+	defer func() { op.End(err, 0) }()
 	return f.make(ctx, d, name, upperstore.NewNode{Kind: upperstore.KindFile, Mode: mode & 0o7777})
 }
 
-func (f *FS) Mkdir(ctx context.Context, d Handle, name string, mode uint32) (Entry, error) {
+func (f *FS) Mkdir(ctx context.Context, d Handle, name string, mode uint32) (_ Entry, err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpMkdir)
+	defer func() { op.End(err, 0) }()
 	return f.make(ctx, d, name, upperstore.NewNode{Kind: upperstore.KindDir, Mode: mode & 0o7777})
 }
 
-func (f *FS) Symlink(ctx context.Context, d Handle, name, target string) (Entry, error) {
+func (f *FS) Symlink(ctx context.Context, d Handle, name, target string) (_ Entry, err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpSymlink)
+	defer func() { op.End(err, 0) }()
 	return f.make(ctx, d, name, upperstore.NewNode{Kind: upperstore.KindSymlink, Mode: 0o777, Target: target})
 }
 
 // Mknod makes a node that the view keeps and no tool reads: a fifo, a socket or a device.
-func (f *FS) Mknod(ctx context.Context, d Handle, name string, mode uint32) (Entry, error) {
+func (f *FS) Mknod(ctx context.Context, d Handle, name string, mode uint32) (_ Entry, err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpCreate)
+	defer func() { op.End(err, 0) }()
 	return f.make(ctx, d, name, upperstore.NewNode{Kind: upperstore.KindSpecial, Mode: mode & 0o7777})
 }
 
@@ -102,11 +111,15 @@ func lastSlash(p string) int {
 	return -1
 }
 
-func (f *FS) Unlink(ctx context.Context, d Handle, name string) error {
+func (f *FS) Unlink(ctx context.Context, d Handle, name string) (err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpUnlink)
+	defer func() { op.End(err, 0) }()
 	return f.remove(ctx, d, name, false)
 }
 
-func (f *FS) Rmdir(ctx context.Context, d Handle, name string) error {
+func (f *FS) Rmdir(ctx context.Context, d Handle, name string) (err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpRmdir)
+	defer func() { op.End(err, 0) }()
 	return f.remove(ctx, d, name, true)
 }
 

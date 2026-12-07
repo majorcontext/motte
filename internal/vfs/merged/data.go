@@ -82,7 +82,9 @@ func (f *FS) warm(ctx context.Context, n *node) error {
 }
 
 // Open checks that a handle names a file that a caller can read or write.
-func (f *FS) Open(ctx context.Context, h Handle, flags int) error {
+func (f *FS) Open(ctx context.Context, h Handle, flags int) (err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpOpen)
+	defer func() { op.End(err, 0) }()
 	n, err := f.node(h)
 	if err != nil {
 		return err
@@ -100,7 +102,9 @@ func (f *FS) Close(h Handle) error {
 }
 
 // Read returns up to n bytes at off. It returns fewer only at the end of the file.
-func (f *FS) Read(ctx context.Context, h Handle, off int64, n int) ([]byte, error) {
+func (f *FS) Read(ctx context.Context, h Handle, off int64, n int) (res []byte, err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpRead)
+	defer func() { op.End(err, int64(len(res))) }()
 	nd, err := f.node(h)
 	if err != nil {
 		return nil, err
@@ -132,7 +136,9 @@ func (f *FS) Read(ctx context.Context, h Handle, off int64, n int) ([]byte, erro
 }
 
 // Write stores p at off and returns len(p). A file of the base copies up in the same operation.
-func (f *FS) Write(ctx context.Context, h Handle, off int64, p []byte) (int, error) {
+func (f *FS) Write(ctx context.Context, h Handle, off int64, p []byte) (res int, err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpWrite)
+	defer func() { op.End(err, int64(res)) }()
 	n, err := f.node(h)
 	if err != nil {
 		return 0, err

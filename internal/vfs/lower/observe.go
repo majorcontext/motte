@@ -2,6 +2,7 @@ package lower
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -13,6 +14,9 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
+
+// OpTimer times one operation of a transport. The operation reports its result with End.
+type OpTimer = opTimer
 
 // opTimer times one FUSE operation. The operation reports its result with done.
 type opTimer struct {
@@ -28,6 +32,25 @@ type opTimer struct {
 func (v *VFS) begin(ctx context.Context, op opKind) (context.Context, *opTimer) {
 	ctx, ot := tel.NewOpTrace(ctx)
 	return ctx, &opTimer{v: v, op: op, start: time.Now(), ot: ot, depth: -1}
+}
+
+// BeginOp starts timing an operation of a transport that has no FUSE node, such as a call of the merged view. The
+// context lets the store calls of the operation link to its slow-operation span.
+func (v *VFS) BeginOp(ctx context.Context, op OpKind) (context.Context, *OpTimer) {
+	return v.begin(ctx, op)
+}
+
+// End records the result of the operation: its error, as the errno that a FUSE operation would answer, and the bytes
+// that it moved.
+func (t *opTimer) End(err error, n int64) {
+	var errno syscall.Errno
+	switch {
+	case err == nil:
+	case errors.As(err, &errno):
+	default:
+		errno = syscall.EIO
+	}
+	t.done(errno, n)
 }
 
 // at records the depth of the path of the operation. A slow-operation span carries the depth, never the path.

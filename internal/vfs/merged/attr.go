@@ -57,7 +57,9 @@ func (f *FS) lowerAttr(kind Kind, b lower.BaseNode) Attr {
 }
 
 // Lookup finds a name of a directory and makes a handle for it.
-func (f *FS) Lookup(ctx context.Context, d Handle, name string) (Entry, error) {
+func (f *FS) Lookup(ctx context.Context, d Handle, name string) (_ Entry, err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpLookup)
+	defer func() { op.End(err, 0) }()
 	dir, err := f.dirNode(d)
 	if err != nil {
 		return Entry{}, err
@@ -85,7 +87,9 @@ func (f *FS) Lookup(ctx context.Context, d Handle, name string) (Entry, error) {
 	return out, err
 }
 
-func (f *FS) GetAttr(ctx context.Context, h Handle) (Attr, error) {
+func (f *FS) GetAttr(ctx context.Context, h Handle) (_ Attr, err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpGetattr)
+	defer func() { op.End(err, 0) }()
 	n, err := f.node(h)
 	if err != nil {
 		return Attr{}, err
@@ -95,7 +99,9 @@ func (f *FS) GetAttr(ctx context.Context, h Handle) (Attr, error) {
 
 // SetAttr changes the mode, the size and the times of a node. A size change copies a base file up in the same
 // operation as the change.
-func (f *FS) SetAttr(ctx context.Context, h Handle, a SetAttr) (Attr, error) {
+func (f *FS) SetAttr(ctx context.Context, h Handle, a SetAttr) (_ Attr, err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpSetattr)
+	defer func() { op.End(err, 0) }()
 	n, err := f.node(h)
 	if err != nil {
 		return Attr{}, err
@@ -158,7 +164,9 @@ func (f *FS) ReadDir(ctx context.Context, h Handle) ([]DirEntry, error) {
 // ReadDirSeq is ReadDir and the sequence of the store that the entries match. The sequence and the unode that picks
 // the listing are read under mu, which a promotion holds from its commit to its record of the unode, so one
 // sequence names one listing. The entries come after, so a change after the sequence shows in a later one.
-func (f *FS) ReadDirSeq(ctx context.Context, h Handle) ([]DirEntry, uint64, error) {
+func (f *FS) ReadDirSeq(ctx context.Context, h Handle) (_ []DirEntry, _ uint64, err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpReaddir)
+	defer func() { op.End(err, 0) }()
 	n, err := f.dirNode(h)
 	if err != nil {
 		return nil, 0, err
@@ -249,7 +257,9 @@ func (f *FS) Parent(h Handle) (uint64, error) {
 }
 
 // ReadLink returns the target of a symlink.
-func (f *FS) ReadLink(ctx context.Context, h Handle) (string, error) {
+func (f *FS) ReadLink(ctx context.Context, h Handle) (_ string, err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpReadlink)
+	defer func() { op.End(err, 0) }()
 	n, err := f.node(h)
 	if err != nil {
 		return "", err

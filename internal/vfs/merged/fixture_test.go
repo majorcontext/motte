@@ -18,6 +18,7 @@ import (
 	"github.com/majorcontext/motte/internal/vfs/lower"
 	"github.com/majorcontext/motte/internal/vfs/merged"
 	"github.com/majorcontext/motte/internal/vfs/store"
+	"github.com/majorcontext/motte/internal/vfs/tel"
 	"github.com/majorcontext/motte/internal/vfs/transport"
 	"github.com/majorcontext/motte/internal/vfs/transport/direct"
 	"github.com/majorcontext/motte/internal/vfs/upperstore"
@@ -78,6 +79,10 @@ func buildBaseOf(t testing.TB, leaves map[string]string, sizes map[string]int64,
 }
 
 func buildBaseCounted(t testing.TB, leaves map[string]string, sizes map[string]int64, cold bool, calls *atomic.Int64) *lower.VFS {
+	return buildBaseWith(t, leaves, sizes, cold, calls, tel.Telemetry{})
+}
+
+func buildBaseWith(t testing.TB, leaves map[string]string, sizes map[string]int64, cold bool, calls *atomic.Int64, telemetry tel.Telemetry) *lower.VFS {
 	t.Helper()
 	c := store.NewCache(nil, t.TempDir())
 	ms := memStore{blobs: map[gitpack.SHA][]byte{}, calls: calls}
@@ -124,7 +129,7 @@ func buildBaseCounted(t testing.TB, leaves map[string]string, sizes map[string]i
 		}
 		return sha
 	}
-	v, err := lower.New(t.Context(), lower.Config{Store: ms, Cache: c, Tree: encode(root), TreeTime: time.Unix(1700000000, 0), UID: 501, GID: 20})
+	v, err := lower.New(t.Context(), lower.Config{Store: ms, Cache: c, Tree: encode(root), TreeTime: time.Unix(1700000000, 0), UID: 501, GID: 20, Telemetry: telemetry})
 	if err != nil {
 		t.Fatal(err)
 	}

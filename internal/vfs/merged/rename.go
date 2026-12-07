@@ -2,6 +2,7 @@ package merged
 
 import (
 	"context"
+	"github.com/majorcontext/motte/internal/vfs/lower"
 	"syscall"
 
 	"github.com/majorcontext/motte/internal/vfs/upperstore"
@@ -9,7 +10,9 @@ import (
 
 // Rename moves an entry and replaces the target. A base entry moves without a copy: the moved node keeps its
 // origin, and a whiteout hides the old name. The checks and the change run in one critical section.
-func (f *FS) Rename(ctx context.Context, od Handle, oldName string, nd Handle, newName string) error {
+func (f *FS) Rename(ctx context.Context, od Handle, oldName string, nd Handle, newName string) (err error) {
+	ctx, op := f.v.BeginOp(ctx, lower.OpRename)
+	defer func() { op.End(err, 0) }()
 	from, err := f.dirNode(od)
 	if err != nil {
 		return err

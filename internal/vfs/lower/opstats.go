@@ -40,6 +40,27 @@ const (
 	numOps
 )
 
+// OpKind names a transport operation in the statistics of a mount.
+type OpKind = opKind
+
+const (
+	OpLookup   = opLookup
+	OpGetattr  = opGetattr
+	OpReaddir  = opReaddir
+	OpReadlink = opReadlink
+	OpOpen     = opOpen
+	OpRead     = opRead
+	OpWrite    = opWrite
+	OpCreate   = opCreate
+	OpMkdir    = opMkdir
+	OpSymlink  = opSymlink
+	OpUnlink   = opUnlink
+	OpRmdir    = opRmdir
+	OpRename   = opRename
+	OpSetattr  = opSetattr
+	OpFsync    = opFsync
+)
+
 var opNames = [numOps]string{
 	"lookup", "getattr", "readdir", "readlink", "open", "read", "write", "create", "mkdir", "symlink",
 	"unlink", "rmdir", "rename", "setattr", "fsync", "release", "flush", "statfs", "allocate",
