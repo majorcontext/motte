@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/majorcontext/motte/internal/meta/d1test"
+	"github.com/majorcontext/motte/internal/testhook"
 	"github.com/majorcontext/motte/meta/d1"
 	"github.com/majorcontext/motte/testserver"
 )
@@ -26,4 +27,9 @@ func onEveryBackend(t *testing.T, cases map[string]func(*testing.T, backend)) {
 	t.Helper()
 	t.Parallel()
 	runOn(t, everyBackend, cases)
+}
+
+func newEnvFrom(t *testing.T, ts *testserver.Server) *env {
+	t.Helper()
+	return &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node}
 }
