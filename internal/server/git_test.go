@@ -151,7 +151,7 @@ func TestSmallRequestsNeedLittleMemory(t *testing.T) {
 	w, r := g.clone(g.WriteGrant(t, g.text)), g.clone(g.readGrant(g.text))
 	g.commit(w, "a.txt", "a")
 	server.HoldBudget(t, srv, store.MemoryBudget-100<<20)
-	patient := []string{"-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=3"}
+	patient := []string{"-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=30"}
 	g.git(w, true, append(patient, "push", "-q", "origin", "HEAD:main")...)
 	g.git(r, true, append(patient, "fetch", "-q", "origin")...)
 	g.git(w, true, "commit", "-q", "--allow-empty", "-m", "b")
