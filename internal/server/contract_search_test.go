@@ -111,12 +111,15 @@ func contractSearchAnswersInPathOrder(t *testing.T, on backend) {
 
 func TestSearchAnswersForMissingTreesLongPathsLoadAndDeadlines(t *testing.T) {
 	t.Parallel()
-	var slow atomic.Bool
+	mock := quartz.NewMock(t)
+	var armed atomic.Pointer[string]
 	e := newEnvOn(t, func(t testing.TB) *testserver.Server {
-		return testserver.Start(t, testserver.WithSearch(), testserver.WithLimits(testserver.Limits{SearchDeadline: 300 * time.Millisecond}), testserver.WithFaults(testserver.Faults{
+		return testserver.Start(t, testserver.WithSearch(), testserver.WithClock(mock), testserver.WithFaults(testserver.Faults{
 			BucketGet: func(ctx context.Context, key string) error {
-				if slow.Load() {
-					time.Sleep(400 * time.Millisecond) //lint:allow wallclock the server's own deadline must pass inside a bucket read, which no bubble of the test holds
+				if p := armed.Load(); p != nil && strings.Contains(key, "/trees/"+*p) && armed.CompareAndSwap(p, nil) {
+					mock.Advance(10 * time.Second)
+					<-ctx.Done()
+					return ctx.Err()
 				}
 				return nil
 			},
@@ -131,6 +134,8 @@ func TestSearchAnswersForMissingTreesLongPathsLoadAndDeadlines(t *testing.T) {
 		many[fmt.Sprintf("d%02d/f%03d.go", i%17, i)] = fmt.Sprintf("alpha %d\n", i)
 	}
 	wide := o.commit(many, "", "wide")
+	fresh := map[string]string{"z": "alpha"}
+	stalled := o.commit(fresh, "", "fresh")
 	o.upload(t, e, repoText)
 	tok := e.readGrant(repoText)
 	e.want(e.call(http.MethodPost, "/v1/vcs/search", tok, map[string]any{"commit": lost, "pattern": "x"}), 404, "vcs_not_found")
@@ -139,30 +144,34 @@ func TestSearchAnswersForMissingTreesLongPathsLoadAndDeadlines(t *testing.T) {
 	for range 8 {
 		wg.Go(func() {
 			r := e.call(http.MethodPost, "/v1/vcs/search", tok, map[string]any{"commit": wide, "pattern": "alpha", "limit": 1000})
-			if r.status != 200 || len(r.body["files"].([]any)) != 300 {
+			if r.status != 200 || len(r.body["files"].([]any)) != 300 || r.body["complete"] != true {
 				t.Errorf("one of eight searches at once: %d %v", r.status, r.code)
 			}
 		})
 	}
 	wg.Wait()
+	ctx := context.Background()
+	trap := mock.Trap().AfterFunc("search")
+	defer trap.Close()
 	conn, err := net.Dial("tcp", strings.TrimPrefix(e.url, "http://"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	fmt.Fprintf(conn, "POST /v1/vcs/search HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"commit\":", tok)
+	trap.MustWait(ctx).MustRelease(ctx)
+	trap.Close()
+	mock.Advance(10 * time.Second).MustWait(ctx)
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	if err != nil || resp.StatusCode != 503 {
 		t.Errorf("a body that stalls: %v %v", resp, err)
 	}
-	slow.Store(true)
-	var p objSet
-	fresh := p.commit(map[string]string{"z": "alpha"}, "", "fresh")
-	slow.Store(false)
-	p.upload(t, e, repoText)
-	slow.Store(true)
-	e.want(e.call(http.MethodPost, "/v1/vcs/search", tok, map[string]any{"commit": fresh, "pattern": "alpha"}), 503, "vcs_search_unavailable")
+	tree := o.tree(fresh)
+	armed.Store(&tree)
+	e.want(e.call(http.MethodPost, "/v1/vcs/search", tok, map[string]any{"commit": stalled, "pattern": "alpha"}), 503, "vcs_search_unavailable")
+	if armed.Load() != nil {
+		t.Error("no read of the stalled search reached the store")
+	}
 }
 
 func TestTheDeadlineOfASearchCountsFromItsStart(t *testing.T) {
@@ -173,7 +182,7 @@ func TestTheDeadlineOfASearchCountsFromItsStart(t *testing.T) {
 		return testserver.Start(t, testserver.WithSearch(), testserver.WithClock(mock), testserver.WithFaults(testserver.Faults{
 			BucketGet: func(_ context.Context, key string) error {
 				if p := armed.Load(); p != nil && strings.Contains(key, "/trees/"+*p) && armed.CompareAndSwap(p, nil) {
-					mock.Advance(11 * time.Second)
+					mock.Advance(10 * time.Second)
 				}
 				return nil
 			},
@@ -207,6 +216,8 @@ func TestSearchesThatHoldLargeCompileChargesAllAnswer(t *testing.T) {
 	o.upload(t, e, repoText)
 	tok := e.readGrant(repoText)
 	pattern := "alpha|" + strings.Repeat("q", 826)
+	e.want(e.call(http.MethodPost, "/v1/vcs/search", tok, map[string]any{"commit": commit, "pattern": "alpha"}), 200, "")
+	e.Settle()
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {

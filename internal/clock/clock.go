@@ -4,6 +4,8 @@ package clock
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"time"
 
 	"github.com/coder/quartz"
@@ -32,5 +34,50 @@ func Wait(ctx context.Context, c Clock, d time.Duration) error {
 		return ctx.Err()
 	case <-t.C:
 		return nil
+	}
+}
+
+type timeoutCtx struct {
+	context.Context
+	done     chan struct{}
+	once     sync.Once
+	deadline time.Time
+}
+
+func (c *timeoutCtx) Done() <-chan struct{} { return c.done }
+
+func (c *timeoutCtx) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func (c *timeoutCtx) end() { c.once.Do(func() { close(c.done) }) }
+
+func (c *timeoutCtx) Err() error {
+	select {
+	case <-c.done:
+	default:
+		return nil
+	}
+	err := c.Context.Err()
+	if errors.Is(err, context.Canceled) && context.Cause(c.Context) == context.DeadlineExceeded {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+func WithTimeout(parent context.Context, c Clock, d time.Duration, tags ...string) (context.Context, context.CancelFunc) {
+	inner, cancel := context.WithCancelCause(parent)
+	at := time.Now().Add(d)
+	if p, ok := parent.Deadline(); ok && p.Before(at) {
+		at = p
+	}
+	ctx := &timeoutCtx{Context: inner, done: make(chan struct{}), deadline: at}
+	context.AfterFunc(inner, ctx.end)
+	t := c.AfterFunc(d, func() {
+		cancel(context.DeadlineExceeded)
+		ctx.end()
+	}, tags...)
+	return ctx, func() {
+		t.Stop()
+		cancel(context.Canceled)
+		ctx.end()
 	}
 }

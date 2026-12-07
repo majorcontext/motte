@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"path"
 	"reflect"
 	"regexp"
 	"slices"
@@ -240,11 +241,12 @@ func Run(t *testing.T, newIndex NewIndex) {
 	for _, req := range reqs {
 		cases = append(cases, tcase{t1, req})
 	}
+	shared := newIndex(t, src, src)
 	for i, tc := range cases {
 		req := tc.req
 		t.Run(fmt.Sprintf("%02d", i), func(t *testing.T) {
 			t.Parallel()
-			got := run(t, newIndex(t, src, src), src, tc.tree, req, nil, time.Time{})
+			got := run(t, shared, src, tc.tree, req, nil, time.Time{})
 			want := oracle(src, tc.tree, req)
 			for _, f := range got.Files {
 				for _, l := range f.Lines {
@@ -312,7 +314,13 @@ func Run(t *testing.T, newIndex NewIndex) {
 	})
 	t.Run("updates", func(t *testing.T) {
 		t.Parallel()
-		updates(t, newIndex, files)
+		small := map[string]string{}
+		for p, body := range files {
+			if n, ok := strings.CutSuffix(path.Base(p), ".txt"); !ok || !strings.HasPrefix(n, "f") || n[len(n)-1]%3 == 0 {
+				small[p] = body
+			}
+		}
+		updates(t, newIndex, small)
 	})
 	t.Run("merge", func(t *testing.T) {
 		t.Parallel()

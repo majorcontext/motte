@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/majorcontext/motte/api"
+	"github.com/majorcontext/motte/internal/clock"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/search"
 	"github.com/majorcontext/motte/internal/search/scan"
@@ -191,13 +193,27 @@ func (f *searchFailure) Error() string { return f.msg }
 
 func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) error {
 	deadline := s.clock.Now().Add(s.limits.SearchDeadline)
-	ctx, cancel := context.WithTimeout(r.Context(), s.limits.SearchDeadline)
+	ctx, cancel := clock.WithTimeout(r.Context(), s.clock, s.limits.SearchDeadline, "search")
 	defer cancel()
+	var mu sync.Mutex
+	reading := true
+	stop := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if reading {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+		}
+	})
+	defer stop()
 	r = r.WithContext(ctx)
 	var req api.SearchRequest
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(s.limits.SearchDeadline))
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	err := decodeBody(w, r, smallBodyMax, &req)
+	mu.Lock()
+	reading = false
+	mu.Unlock()
+	if err != nil {
 		if ctx.Err() != nil {
+			w.Header().Set("Connection", "close")
 			s.writeError(w, api.CodeSearchUnavailable, "the request body did not arrive before the deadline of the search", nil)
 			return nil
 		}
@@ -263,7 +279,7 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 		return nil
 	case errors.Is(err, errSearchMore):
 		return store.ErrBusy
-	case errors.Is(err, context.DeadlineExceeded) && r.Context().Err() != nil:
+	case err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
 		s.writeError(w, api.CodeSearchUnavailable, "the search found nothing before its deadline", nil)
 		return nil
 	case err != nil:
@@ -275,10 +291,15 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 
 func (s *Server) searchOnce(ctx context.Context, c call, commit gitpack.SHA, q *search.Query, hold *searchHold, deadline time.Time) (api.SearchResponse, error) {
 	base := hold.fixed + reserveRead
+	const rest = searchAnswerBytes + searchWindowCost + searchBlobBound
 	var peak int64
 	grow := func(n int64) error {
 		peak = max(peak, n)
-		return hold.grow(n)
+		err := hold.grow(n)
+		if errors.Is(err, errSearchMore) {
+			hold.need = max(hold.need, n+rest)
+		}
+		return err
 	}
 	if err := grow(base); err != nil {
 		return api.SearchResponse{}, err
@@ -312,7 +333,7 @@ func (s *Server) searchOnce(ctx context.Context, c call, commit gitpack.SHA, q *
 	if err != nil {
 		return api.SearchResponse{}, err
 	}
-	if err := grow(peak + searchAnswerBytes + searchWindowCost + searchBlobBound); err != nil {
+	if err := hold.grow(peak + rest); err != nil {
 		return api.SearchResponse{}, err
 	}
 	files, longest := countFiles(trees, info.Tree)
