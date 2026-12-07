@@ -220,8 +220,8 @@ func (p *Pack) CachedBytes() int {
 // cache. Call it before the pack is shared.
 func (p *Pack) OnCacheChange(f func()) { p.c.changed = f }
 
-// Verify checks that pack is the pack that the index describes and that
-// every object hashes to its name. It resolves the objects in pack order so
+// Verify checks that pack is the pack that the index describes, that the offsets of the index are the starts of the
+// entries that a sequential scan of the pack finds, and that every object hashes to its name. It resolves the objects in pack order so
 // that each delta chain is read once, and it stops at a budget of inflated
 // bytes or when ctx ends.
 func (p *Pack) Verify(ctx context.Context, idx, pack []byte) error {
@@ -263,6 +263,18 @@ func (p *Pack) Verify(ctx context.Context, idx, pack []byte) error {
 			return err
 		}
 		if err != nil || Hash(r.t, r.data) != it.name {
+			return ErrCorrupt
+		}
+	}
+	spans, err := ScanWithin(ctx, pack, maxVerifyWork)
+	switch {
+	case errors.Is(err, ErrTooLarge), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return err
+	case err != nil || len(spans) != len(items):
+		return ErrCorrupt
+	}
+	for i, sp := range spans {
+		if sp.Off != items[i].off {
 			return ErrCorrupt
 		}
 	}

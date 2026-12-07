@@ -247,11 +247,18 @@ func (s *Service) MaintainWithin(ctx context.Context, repo Repo, b Budgets) (Res
 		slice = n
 		return more, err
 	}
+	var compactErr error
 compacting:
 	for compacted := true; compacted; {
 		did, stop, err := step(stepCompact, b.Compact, true, compact)
 		if err != nil {
-			return res, err
+			if ctx.Err() != nil {
+				return res, err
+			}
+			if compactErr == nil {
+				compactErr = err
+			}
+			did, stop = false, false
 		}
 		if stop {
 			break
@@ -313,7 +320,7 @@ compacting:
 	case ctx.Err() == nil:
 		yield(&s.stats.yieldTime)
 	}
-	return res, nil
+	return res, compactErr
 }
 
 type fetched struct {

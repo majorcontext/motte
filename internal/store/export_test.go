@@ -106,3 +106,8 @@ func ShrinkIdle(s *Service, repo Repo) bool { return s.shrinkIdle(repo, "compact
 func ForgetRepo(s *Service, repo Repo)      { s.Forget(repo, nil) }
 
 func ShrinkHeld(s *Service, repo Repo) bool { return s.shrinkHeld(repo, "compact") }
+
+// PutPackUnchecked stores a pack and its index with no check of either.
+func (s *Service) PutPackUnchecked(ctx context.Context, repo Repo, id string, idx, pack []byte) error {
+	return s.putPack(ctx, repo, id, idx, pack, nil, nil)
+}

@@ -3,9 +3,11 @@ package gitpack
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 )
 
 // Span is the extent of one entry of a pack and what its header says.
@@ -22,7 +24,11 @@ type Span struct {
 }
 
 // Scan lists the entries of a checked pack in order, without keeping their data.
-func Scan(pack []byte) ([]Span, error) {
+func Scan(pack []byte) ([]Span, error) { return ScanWithin(context.Background(), pack, math.MaxInt64) }
+
+// ScanWithin is Scan for a pack that is not checked. It ends with the error of ctx, and with ErrTooLarge when the
+// entries inflate to more than limit bytes.
+func ScanWithin(ctx context.Context, pack []byte, limit int64) ([]Span, error) {
 	if len(pack) < 32 || string(pack[:4]) != "PACK" {
 		return nil, ErrCorrupt
 	}
@@ -32,7 +38,7 @@ func Scan(pack []byte) ([]Span, error) {
 	pos := func() int64 { return r.Size() - int64(r.Len()) }
 	out := make([]Span, 0, min(n, 1<<20))
 	for range n {
-		s, err := scanEntry(r, pos)
+		s, err := scanEntry(ctx, r, pos, &limit)
 		if err != nil {
 			return nil, err
 		}
@@ -44,7 +50,7 @@ func Scan(pack []byte) ([]Span, error) {
 	return out, nil
 }
 
-func scanEntry(r *bytes.Reader, pos func() int64) (Span, error) {
+func scanEntry(ctx context.Context, r *bytes.Reader, pos func() int64, limit *int64) (Span, error) {
 	s := Span{Off: pos()}
 	c, err := r.ReadByte()
 	if err != nil {
@@ -89,8 +95,21 @@ func scanEntry(r *bytes.Reader, pos func() int64) (Span, error) {
 		return s, ErrCorrupt
 	}
 	defer func() { _ = zr.Close() }()
-	if _, err := io.Copy(io.Discard, zr); err != nil && !errors.Is(err, io.EOF) {
-		return s, ErrCorrupt
+	buf := make([]byte, 32<<10)
+	for {
+		if err := ctx.Err(); err != nil {
+			return s, err
+		}
+		n, err := zr.Read(buf)
+		if *limit -= int64(n); *limit < 0 {
+			return s, ErrTooLarge
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return s, ErrCorrupt
+		}
 	}
 	s.End = pos()
 	return s, nil
