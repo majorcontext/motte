@@ -494,6 +494,12 @@ func (s *Server) applyCommand(ctx context.Context, c call, cmd gitproto.Command,
 		return "stale info", nil
 	case errors.Is(err, errProtected):
 		return "protected", nil
+	case errors.Is(err, errMissingObject):
+		return "missing necessary objects", nil
+	case errors.Is(err, errRangeTooLarge):
+		return "range too large", nil
+	case errors.Is(err, errNotFastForward):
+		return "non-fast-forward", nil
 	case errors.Is(err, errRefNotGranted):
 		return "not in the grant", nil
 	}

@@ -174,13 +174,16 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
-		return err == nil, err
+		if err != nil {
+			return false, err
+		}
+		return true, applyNumbering(ctx, tx, m.Repo, m.Ref, m.New, part, seq, m.Num)
 	})
 	if err != nil {
 		return meta.Ref{}, opErr("land ref", err)
 	}
 	if wrote {
-		return meta.Ref{Name: m.Ref, Commit: m.New, Generation: generation}, nil
+		return s.numbered(ctx, meta.Ref{Name: m.Ref, Commit: m.New, Generation: generation}, m.Repo, m.Num), nil
 	}
 	if err := sqlcore.LandLeaseLost(ctx, s.probe(), m.Repo, m.Ref, owner, now); err != nil {
 		return meta.Ref{}, err

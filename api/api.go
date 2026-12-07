@@ -32,6 +32,9 @@ const (
 	CodeLandTimeout        Code = "vcs_land_timeout"
 	CodeLandPending        Code = "vcs_land_pending"
 	CodeLandAcknowledged   Code = "vcs_land_acknowledged"
+	CodeNotFastForward     Code = "vcs_ref_not_fast_forward"
+	CodeRangeTooLarge      Code = "vcs_range_too_large"
+	CodePositionsPending   Code = "vcs_positions_pending"
 	CodeUnauthorized       Code = "unauthorized"
 	CodeInvalidBody        Code = "invalid_body"
 	CodeBusy               Code = "vcs_busy"
@@ -66,6 +69,9 @@ var statuses = map[Code]int{
 	CodeBusy:               http.StatusServiceUnavailable,
 	CodeInternal:           http.StatusInternalServerError,
 	CodeMethodNotAllowed:   http.StatusMethodNotAllowed,
+	CodeNotFastForward:     http.StatusConflict,
+	CodeRangeTooLarge:      http.StatusRequestEntityTooLarge,
+	CodePositionsPending:   http.StatusConflict,
 }
 
 // Status is the HTTP status of c. An unknown code is 500.
@@ -340,6 +346,8 @@ type Event struct {
 	Generation int64  `json:"generation"`
 	Kind       string `json:"kind"`
 	Time       string `json:"time"`
+	// Position is the position of New on the ref, absent when the write gave none.
+	Position int64 `json:"position,omitempty"`
 }
 
 // LandRequest is the body of POST /v1/repos/{repo}/lands. Base..Head is a linear range of commits that the repository
@@ -420,6 +428,32 @@ type LandResponse struct {
 	Tip         string         `json:"tip"`
 	FastForward bool           `json:"fast_forward"`
 	Commits     []LandedCommit `json:"commits"`
+	// Positions is the first and last position of the commits that the land added to a numbered ref.
+	Positions *Positions `json:"positions,omitempty"`
+}
+
+// Positions is a range of commit positions, first to last.
+type Positions struct {
+	First int64 `json:"first"`
+	Last  int64 `json:"last"`
+}
+
+// BranchedFrom names the numbered ref and the position that a numbered ref was created at.
+type BranchedFrom struct {
+	Ref string `json:"ref"`
+	N   int64  `json:"n"`
+}
+
+// PositionCommit is the answer of GET /v1/repos/{repo}/positions/{ref}/{n}.
+type PositionCommit struct {
+	SHA          string        `json:"sha"`
+	BranchedFrom *BranchedFrom `json:"branched_from,omitempty"`
+}
+
+// CommitPosition is the answer of GET /v1/repos/{repo}/commits/{sha}/position.
+type CommitPosition struct {
+	N            int64         `json:"n"`
+	BranchedFrom *BranchedFrom `json:"branched_from,omitempty"`
 }
 
 // Events is the answer of GET /v1/events. Cursor is opaque. A consumer passes it

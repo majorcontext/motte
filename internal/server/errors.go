@@ -68,6 +68,14 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeRepoForbidden, "the scope of the grant does not allow this call", nil)
 	case errors.Is(err, errNotWritable):
 		s.writeError(w, api.CodeRepoForbidden, "the grant does not allow writes", nil)
+	case errors.Is(err, errMissingObject):
+		s.writeError(w, api.CodeNotFound, "an object of the range is missing: the repository does not store the new commits", nil)
+	case errors.Is(err, errRangeTooLarge):
+		s.writeError(w, api.CodeRangeTooLarge, "the write numbers more commits than one ref write can", nil)
+	case errors.Is(err, errNotFastForward):
+		s.writeError(w, api.CodeNotFastForward, "a numbered ref moves only along one-parent commits from its tip, and is not deleted", nil)
+	case errors.Is(err, errPositionsPending):
+		s.writeError(w, api.CodePositionsPending, "the positions of the ref are not written yet", nil)
 	case errors.Is(err, errProtected):
 		s.writeError(w, api.CodeRefProtected, "the ref is protected", nil)
 	case errors.Is(err, meta.ErrEventsPruned):

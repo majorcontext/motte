@@ -52,7 +52,9 @@ func TestGitPushHonorsProtectedRefsAndRecordsEvents(t *testing.T) {
 	g.git(w, false, "push", "origin", ":refs/heads/main")
 	g.git(w, true, "push", "-q", merge, "HEAD:refs/heads/main")
 	g.git(w, true, "push", "-q", merge, "HEAD:refs/heads/release/1")
-	g.git(w, true, "push", "-q", merge, ":release/1")
+	if out := g.git(w, false, "push", merge, ":release/1"); !strings.Contains(out, "non-fast-forward") {
+		t.Errorf("merge delete of a numbered ref: %q, want a per-ref refusal that says non-fast-forward", out)
+	}
 	if got, head := g.git(w, true, "ls-remote", "origin", "refs/heads/main"), g.head(w); !strings.HasPrefix(got, head) {
 		t.Errorf("main after the merge push = %q, want %s", got, head)
 	}
@@ -65,13 +67,37 @@ func TestGitPushHonorsProtectedRefsAndRecordsEvents(t *testing.T) {
 	for _, e := range evs {
 		kinds[e.Ref] = append(kinds[e.Ref], e.Kind)
 	}
-	want := map[string]string{"main": "[operator merge]", "feature": "[write]", "release/1": "[merge merge]"}
+	want := map[string]string{"main": "[operator merge]", "feature": "[write]", "release/1": "[merge]"}
 	for ref, w := range want {
 		if got := strings.Join(kinds[ref], " "); "["+got+"]" != w {
 			t.Errorf("events of %s = %s, want %s: every accepted push has one, a refused push none", ref, kinds[ref], w)
 		}
 	}
-	if len(evs) != 5 {
-		t.Errorf("events = %+v, want 5", evs)
+	if len(evs) != 4 {
+		t.Errorf("events = %+v, want 4", evs)
+	}
+}
+
+func TestGitPushToANumberedRefRefusesARewriteAndAMerge(t *testing.T) {
+	g := newGitEnv(t)
+	if err := g.Client(g.operator()).SetProtectedRefs(context.Background(), g.text, []string{"main"}); err != nil {
+		t.Fatal(err)
+	}
+	merge := g.remote(g.path, g.MergeGrant(t, g.text))
+	w := g.clone(g.WriteGrant(t, g.text))
+	g.commit(w, "a.txt", "a")
+	g.git(w, true, "push", "-q", merge, "HEAD:refs/heads/main")
+	pushed := g.head(w)
+	g.git(w, true, "reset", "-q", "--hard", "HEAD~1")
+	g.commit(w, "b.txt", "b")
+	if out := g.git(w, false, "push", "--force", merge, "HEAD:refs/heads/main"); !strings.Contains(out, "non-fast-forward") {
+		t.Errorf("a rewrite of a numbered ref: %q, want a per-ref refusal that says non-fast-forward", out)
+	}
+	g.git(w, true, "merge", "-q", "--no-ff", "-m", "m", pushed)
+	if out := g.git(w, false, "push", merge, "HEAD:refs/heads/main"); !strings.Contains(out, "non-fast-forward") {
+		t.Errorf("a merge commit on a numbered ref: %q, want a per-ref refusal that says non-fast-forward", out)
+	}
+	if got := g.git(w, true, "ls-remote", "origin", "refs/heads/main"); !strings.HasPrefix(got, pushed) {
+		t.Errorf("main = %q, want it unmoved at %s", got, pushed)
 	}
 }

@@ -40,6 +40,9 @@ type Server struct {
 	// Replicas are the URLs of the extra servers that WithReplicas started on the state and keys of this one.
 	Replicas []string
 	store    meta.Store
+	// PositionPasses receives a value after a backfill pass of a server that WithRun started, and drops a value when it
+	// holds one already.
+	PositionPasses <-chan struct{}
 	// Operator is the control-plane signer.
 	Operator grant.Signer
 	// Node is the node signer.
@@ -80,6 +83,8 @@ type options struct {
 	replicas int
 	faults   *Faults
 	change   func(*server.Config)
+	run      bool
+	wrap     func(meta.Store) meta.Store
 }
 
 // Option changes how New starts a server.
@@ -132,6 +137,14 @@ func WithFaults(f Faults) Option { return func(o *options) { o.faults = &f } }
 // WithReplicas starts n more servers on the state and keys of the first, each with its own instance name. Their URLs
 // are Server.Replicas.
 func WithReplicas(n int) Option { return func(o *options) { o.replicas = n } }
+
+// WithRun runs the background loop of each server, with a poll of 20 milliseconds: backfills, event delivery and lands
+// that a replica left.
+func WithRun() Option { return func(o *options) { o.run = true } }
+
+// WithMetaWrap runs the servers over the store that wrap returns for the store of the test, for a test that acts between
+// two reads of the server.
+func WithMetaWrap(wrap func(meta.Store) meta.Store) Option { return func(o *options) { o.wrap = wrap } }
 
 // Start runs a server on a temporary SQLite database and a temporary filesystem bucket, or on PostgreSQL with
 // WithPostgres.
@@ -223,6 +236,7 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 		grant.Key{Kid: "cp", Public: cpPub, Scopes: []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWrite, grant.ScopeImport, grant.ScopeOperator, grant.ScopeMerge}},
 		grant.Key{Kid: "node", Public: nodePub, Scopes: []grant.Scope{grant.ScopeNode}})
 	var settles []func()
+	passes := make(chan struct{}, 1)
 	build := func(instance string) *httptest.Server {
 		testcount.Add(t, testcount.Servers)
 		cfg := server.Config{Meta: store, Bucket: bkt, Verifier: verifier, Events: server.EventsConfig{Instance: instance}, RangeCacheBytes: mstore.DefaultRangeCacheBytes}
@@ -232,15 +246,35 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 		if o.change != nil {
 			o.change(&cfg)
 		}
+		if o.wrap != nil {
+			cfg.Meta = o.wrap(cfg.Meta)
+		}
+		if o.run {
+			cfg.AfterPositionPass = func() {
+				select {
+				case passes <- struct{}{}:
+				default:
+				}
+			}
+		}
+		if o.run {
+			cfg.Events.Poll = 20 * time.Millisecond
+		}
 		srv := server.New(cfg)
 		settles = append(settles, srv.Settle)
 		ts := httptest.NewServer(srv.Handler())
 		t.Cleanup(srv.Close)
 		t.Cleanup(ts.Close)
+		if o.run {
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() { _ = srv.Run(ctx); close(done) }()
+			t.Cleanup(func() { cancel(); <-done })
+		}
 		return ts
 	}
 	s := &Server{
-		store: store, Operator: grant.Signer{Kid: "cp", Key: cpKey}, Node: grant.Signer{Kid: "node", Key: nodeKey},
+		store: store, PositionPasses: passes, Operator: grant.Signer{Kid: "cp", Key: cpKey}, Node: grant.Signer{Kid: "node", Key: nodeKey},
 		Expire: time.Now().Add(time.Hour),
 	}
 	testhook.Register(s, testhook.Stack{Meta: store, Bucket: bkt, Verifier: verifier, Settle: func() {

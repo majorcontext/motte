@@ -543,11 +543,11 @@ var (
 )
 
 func (s *Store) SwapRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
-	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha)
+	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha, meta.Numbering{})
 }
 
 func (s *Store) MergeRef(ctx context.Context, repo, name string, expect int64, sha string) (meta.Ref, error) {
-	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha)
+	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, meta.Numbering{})
 }
 
 func (s *Store) DeleteRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64) error {
@@ -561,7 +561,7 @@ func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect in
 // swapRef takes every generation from the row 'ref_generation' of counters, which the same transaction increments, so
 // a deleted and recreated ref never repeats one. The event insert has the condition of the ref write and runs first;
 // a ref write that changes no row rolls the transaction back, and the event with it.
-func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
+func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string, num meta.Numbering) (meta.Ref, error) {
 	var generation int64
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		now := micros()
@@ -579,11 +579,14 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 			if _, err := tx.ExecContext(ctx, sqlcore.BumpSeq, args[8]); err != nil {
 				return err
 			}
-			return tx.QueryRowContext(ctx, `
+			if err := tx.QueryRowContext(ctx, `
 				INSERT INTO refs (repo, name, commit_sha, generation, updated_at)
 				SELECT ?3, ?4, ?5, `+sqlcore.NextGeneration+`, ?7 WHERE `+w.fence+`
 				ON CONFLICT (repo, name) DO NOTHING
-				RETURNING generation`, args...).Scan(&generation)
+				RETURNING generation`, args...).Scan(&generation); err != nil {
+				return err
+			}
+			return execStmts(ctx, tx, sqlcore.PositionStmts(meta.Partition(repo, name), repo, name, sha, num))
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at)
@@ -594,13 +597,16 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 		if _, err := tx.ExecContext(ctx, sqlcore.BumpSeq, args[8]); err != nil {
 			return err
 		}
-		return tx.QueryRowContext(ctx, `
+		if err := tx.QueryRowContext(ctx, `
 			UPDATE refs SET commit_sha = ?5, generation = `+sqlcore.NextGeneration+`, updated_at = ?7
 			WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.fence+`
-			RETURNING generation`, args...).Scan(&generation)
+			RETURNING generation`, args...).Scan(&generation); err != nil {
+			return err
+		}
+		return execStmts(ctx, tx, sqlcore.PositionStmts(meta.Partition(repo, name), repo, name, sha, num))
 	})
 	if err == nil {
-		return meta.Ref{Name: name, Commit: sha, Generation: generation}, nil
+		return s.numbered(ctx, meta.Ref{Name: name, Commit: sha, Generation: generation}, repo, num), nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, fmt.Errorf("sqlite: swap ref: %w", err)
@@ -645,19 +651,9 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 	})
 }
 
-// dropLandMeta removes the land log, head and lease of a deleted ref in the transaction of the delete.
-func dropLandMeta(ctx context.Context, tx *sql.Tx, repo, name string) error {
-	for _, table := range []string{"land_log", "land_heads", "land_leases"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE repo = ? AND ref = ?`, repo, name); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// UpdateRef compares on the commit of the ref instead of its generation. Its event insert has the condition of the
-// write and runs first, as in swapRef.
-func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string) (meta.Ref, error) {
+// UpdateRefNumbered compares on the commit of the ref instead of its generation. Its event insert has the condition of
+// the write and runs first, as in swapRef.
+func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num meta.Numbering) (meta.Ref, error) {
 	var generation int64
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		part := meta.Partition(repo, name)
@@ -694,10 +690,10 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 		if new == "" {
 			return dropLandMeta(ctx, tx, repo, name)
 		}
-		return nil
+		return execStmts(ctx, tx, sqlcore.PositionStmts(part, repo, name, new, num))
 	})
 	if err == nil {
-		return meta.Ref{Name: name, Commit: new, Generation: generation}, nil
+		return s.numbered(ctx, meta.Ref{Name: name, Commit: new, Generation: generation}, repo, num), nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, fmt.Errorf("sqlite: update ref: %w", err)

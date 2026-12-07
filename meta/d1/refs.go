@@ -51,11 +51,15 @@ var (
 )
 
 func (s *Store) SwapRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
-	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha)
+	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha, meta.Numbering{})
 }
 
 func (s *Store) MergeRef(ctx context.Context, repo, name string, expect int64, sha string) (meta.Ref, error) {
-	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha)
+	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, meta.Numbering{})
+}
+
+func (s *Store) MergeRefNumbered(ctx context.Context, repo, name string, expect int64, sha string, num meta.Numbering) (meta.Ref, error) {
+	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, num)
 }
 
 func (s *Store) DeleteRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64) error {
@@ -71,7 +75,7 @@ const insertEvent = `INSERT INTO events (partition, seq, repo, ref, old_commit, 
 // swapRef is one batch. A batch rolls back on an error and never on a statement that changed no row, so the event
 // insert and the ref write carry the same condition and the generation and event number of a lost write are the only
 // effect of it. The last statement returns the generation when it changed the ref.
-func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
+func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string, num meta.Numbering) (meta.Ref, error) {
 	part := meta.Partition(repo, name)
 	args := []any{ws, epoch, repo, name, sha, expect, micros(), w.kind, part}
 	stmts := []Stmt{Q(sqlcore.BumpGeneration)}
@@ -93,13 +97,14 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 				WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.fence+`
 				RETURNING generation`, args...))
 	}
+	stmts = append(stmts[:len(stmts)-1:len(stmts)-1], append(positionStmts(part, repo, name, sha, num), stmts[len(stmts)-1])...)
 	res, err := s.write(ctx, "swap ref", stmts...)
 	if err != nil {
 		return meta.Ref{}, err
 	}
 	var generation int64
 	if err := scanFirst(res[len(res)-1].Rows, "swap ref", []any{&generation}); err == nil {
-		return meta.Ref{Name: name, Commit: sha, Generation: generation}, nil
+		return s.numbered(ctx, meta.Ref{Name: name, Commit: sha, Generation: generation}, repo, num), nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, err
 	}
@@ -136,7 +141,7 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 // of a leader, alone.
 func dropLandMeta(where string, args ...any) []Stmt {
 	var out []Stmt
-	for _, table := range []string{"land_log", "land_heads", "land_leases"} {
+	for _, table := range append([]string{"land_log", "land_heads", "land_leases"}, sqlcore.PositionTables...) {
 		out = append(out, Q(`DELETE FROM `+table+` WHERE `+where, args...))
 	}
 	return out
@@ -145,6 +150,10 @@ func dropLandMeta(where string, args ...any) []Stmt {
 // UpdateRef compares on the commit of the ref instead of its generation. Its event insert has the condition of the
 // write and runs first, as in swapRef.
 func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string) (meta.Ref, error) {
+	return s.UpdateRefNumbered(ctx, repo, name, old, new, kind, meta.Numbering{})
+}
+
+func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num meta.Numbering) (meta.Ref, error) {
 	part := meta.Partition(repo, name)
 	args := []any{repo, name, old, new, micros(), kind, part}
 	seq := sqlcore.NextSeq("?7")
@@ -168,13 +177,16 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 		stmts = append(stmts, dropLandMeta(`repo = ?1 AND ref = ?2 AND EXISTS (SELECT 1 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3) AND `+alive, args...)...)
 	}
 	stmts = append(stmts, Q(write, args...))
+	if new != "" {
+		stmts = append(stmts[:len(stmts)-1:len(stmts)-1], append(positionStmts(part, repo, name, new, num), stmts[len(stmts)-1])...)
+	}
 	res, err := s.write(ctx, "update ref", stmts...)
 	if err != nil {
 		return meta.Ref{}, err
 	}
 	var generation int64
 	if err := scanFirst(res[len(res)-1].Rows, "update ref", []any{&generation}); err == nil {
-		return meta.Ref{Name: name, Commit: new, Generation: generation}, nil
+		return s.numbered(ctx, meta.Ref{Name: name, Commit: new, Generation: generation}, repo, num), nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, err
 	}

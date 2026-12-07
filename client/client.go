@@ -552,6 +552,22 @@ func (c *Client) ProtectedRefs(ctx context.Context, repo string) ([]string, erro
 	return out.Patterns, err
 }
 
+// PositionCommit returns the commit at position n of the numbered ref of repo, the repository text, and the branch point
+// of the ref. A ref that is not numbered, or a position that no commit holds, is ErrNotFound. While the positions of the
+// ref are not all written it is ErrPositionsPending.
+func (c *Client) PositionCommit(ctx context.Context, repo, ref string, n int64) (api.PositionCommit, error) {
+	var out api.PositionCommit
+	err := c.do(ctx, http.MethodGet, "/v1/repos"+segs(repo, "positions", ref, strconv.FormatInt(n, 10)), nil, &out)
+	return out, err
+}
+
+// CommitPosition returns the position of the commit on the numbered ref of repo, with the errors of PositionCommit.
+func (c *Client) CommitPosition(ctx context.Context, repo, ref, commit string) (api.CommitPosition, error) {
+	var out api.CommitPosition
+	err := c.do(ctx, http.MethodGet, "/v1/repos"+segs(repo, "commits", commit, "position")+"?ref="+url.QueryEscape(ref), nil, &out)
+	return out, err
+}
+
 // Land lands the commits base..head of req on the ref of req. repo is the repository text of the grant, and the grant
 // has the merge scope, or the write scope for an unprotected ref. The call waits for the result, at most
 // DefaultLandBudget unless WithBudget sets another. A conflict is ErrLandConflict and ConflictPaths returns its paths.

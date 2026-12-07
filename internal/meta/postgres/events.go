@@ -42,7 +42,7 @@ func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []st
 // silent gap.
 func (s *Store) Events(ctx context.Context, partition int, after int64, limit int) ([]meta.Event, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT partition, seq, repo, ref, old_commit, new_commit, generation, kind, at
+		SELECT partition, seq, repo, ref, old_commit, new_commit, generation, kind, at, position
 		FROM events WHERE partition = $1 AND seq > $2 ORDER BY seq LIMIT $3`, partition, after, limit)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list events: %w", err)

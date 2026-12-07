@@ -56,6 +56,8 @@ type Config struct {
 	Warm bool
 	// Clock paces the retry of Warm. It defaults to the real clock.
 	Clock clock.Clock
+	// AfterPositionPass, when set, runs after each backfill pass of Run.
+	AfterPositionPass func()
 }
 
 type Server struct {
@@ -80,6 +82,7 @@ type Server struct {
 	wake       chan struct{}
 	clock      clock.Clock
 	cold       atomic.Bool
+	afterPass  func()
 	gone       boundedSet
 	evicted    boundedSet
 	pending    atomic.Int64
@@ -117,6 +120,7 @@ func New(cfg Config) *Server {
 	s := &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock)}
 	s.maintain = s.objects.MaintainWithin
 	s.cold.Store(cfg.Warm)
+	s.afterPass = cfg.AfterPositionPass
 	refs := cfg.WalkRefs
 	if refs == nil {
 		refs = []string{repos.DefaultBranch}

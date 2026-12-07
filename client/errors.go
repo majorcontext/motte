@@ -30,6 +30,9 @@ var (
 	ErrLandTimeout        = errors.New("motte: land timeout")
 	ErrLandPending        = errors.New("motte: land pending")
 	ErrLandAcknowledged   = errors.New("motte: land acknowledged")
+	ErrNotFastForward     = errors.New("motte: ref move is not a fast-forward")
+	ErrRangeTooLarge      = errors.New("motte: range too large")
+	ErrPositionsPending   = errors.New("motte: positions are not written yet")
 	ErrUnauthorized       = errors.New("motte: unauthorized")
 	ErrInvalidBody        = errors.New("motte: invalid body")
 	ErrBusy               = errors.New("motte: busy")
@@ -62,6 +65,9 @@ var sentinels = map[api.Code]error{
 	api.CodeLandTimeout:        ErrLandTimeout,
 	api.CodeLandPending:        ErrLandPending,
 	api.CodeLandAcknowledged:   ErrLandAcknowledged,
+	api.CodeNotFastForward:     ErrNotFastForward,
+	api.CodePositionsPending:   ErrPositionsPending,
+	api.CodeRangeTooLarge:      ErrRangeTooLarge,
 	api.CodeUnauthorized:       ErrUnauthorized,
 	api.CodeInvalidBody:        ErrInvalidBody,
 	api.CodeBusy:               ErrBusy,

@@ -82,6 +82,20 @@ func (s *Server) Run(ctx context.Context) error {
 	running := map[string]bool{}
 	var pruned time.Time
 	defer wg.Wait()
+	kick := make(chan struct{}, 1)
+	wg.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-kick:
+				s.sweepPositions(ctx)
+				if s.afterPass != nil {
+					s.afterPass()
+				}
+			}
+		}
+	})
 	for {
 		now := s.events.Clock.Now()
 		s.sweepLands(ctx, pruned.IsZero() || now.Sub(pruned) >= pruneEvery)
@@ -90,6 +104,13 @@ func (s *Server) Run(ctx context.Context) error {
 				s.logger.ErrorContext(ctx, "event prune failed", "error", logSafe(err))
 			}
 			pruned = now
+			if err := s.index.PruneStagedPositions(ctx, now.Add(-stagedRetention)); err != nil && ctx.Err() == nil {
+				s.logger.ErrorContext(ctx, "staged position prune failed", "error", logSafe(err))
+			}
+		}
+		select {
+		case kick <- struct{}{}:
+		default:
 		}
 		subs, err := s.index.Subscriptions(ctx)
 		var heads []int64

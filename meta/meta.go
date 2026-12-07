@@ -88,6 +88,8 @@ type Ref struct {
 	Name       string
 	Commit     string
 	Generation int64
+	// Position is the position that a numbered write gave to Commit, and 0 when it gave none.
+	Position int64
 }
 
 // OpHeads is the head set of the op log of a workspace.
@@ -123,6 +125,8 @@ type Event struct {
 	Generation int64
 	Kind       string
 	At         time.Time
+	// Position is the position of New on the ref, and 0 when the write gave none.
+	Position int64
 }
 
 // Subscription is a registered receiver. Cursors holds one cursor for each
@@ -302,6 +306,7 @@ type Store interface {
 
 	LandStore
 	UserTokenStore
+	PositionStore
 
 	// Manifest returns the manifest of a repo, or ErrNotFound.
 	Manifest(ctx context.Context, repo string) (Manifest, error)

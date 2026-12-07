@@ -70,13 +70,20 @@ func (s *Server) moveRef(ctx context.Context, c call, w refWrite) (meta.Ref, err
 	if err := s.refProtected(ctx, scope, repo, w.Name); err != nil {
 		return meta.Ref{}, err
 	}
+	var num meta.Numbering
+	if scope == grant.ScopeMerge {
+		var err error
+		if num, err = s.numberWrite(ctx, c, w); err != nil {
+			return meta.Ref{}, err
+		}
+	}
 	switch {
 	case w.ByCommit:
-		return s.index.UpdateRef(ctx, repo, w.Name, w.Old, w.New, scopeKind(scope))
+		return s.index.UpdateRefNumbered(ctx, repo, w.Name, w.Old, w.New, scopeKind(scope), num)
 	case scope == grant.ScopeMerge && w.Remove:
 		return meta.Ref{}, s.index.MergeDeleteRef(ctx, repo, w.Name, w.Expect)
 	case scope == grant.ScopeMerge:
-		return s.index.MergeRef(ctx, repo, w.Name, w.Expect, w.SHA)
+		return s.index.MergeRefNumbered(ctx, repo, w.Name, w.Expect, w.SHA, num)
 	case w.Remove:
 		return meta.Ref{}, s.index.DeleteRef(ctx, c.claims.WS, c.claims.Epoch, repo, w.Name, w.Expect)
 	}

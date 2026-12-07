@@ -20,6 +20,10 @@ func TestProtectedRefsAdmitOnlyAMergeGrant(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	e.want(e.claim("ws1", 1, repoText), 200, "")
+	var o objSet
+	commitA := o.commit(nil, "", "a")
+	commitB := o.commit(map[string]string{"f": "1"}, "", "b", commitA)
+	o.upload(t, e, repoText)
 	op, node, merge := e.Client(e.operator()), e.Client(e.nodeGrant("ws1", 1)), e.Client(e.MergeGrant(t, repoText))
 	main, err := node.SwapRef(ctx, "main", 0, commitA)
 	if err != nil {
@@ -59,9 +63,7 @@ func TestProtectedRefsAdmitOnlyAMergeGrant(t *testing.T) {
 	if _, err := merge.SwapRef(ctx, "release/2", 0, commitB); err != nil {
 		t.Errorf("merge create: %v", err)
 	}
-	if err := merge.DeleteRef(ctx, "release/1", rel.Generation); err != nil {
-		t.Errorf("merge delete: %v", err)
-	}
+	refuses(t, merge.DeleteRef(ctx, "release/1", rel.Generation), client.ErrNotFastForward, 409)
 	if err := op.SetProtectedRefs(ctx, repoText, nil); err != nil {
 		t.Fatal(err)
 	}

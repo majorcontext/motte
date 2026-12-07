@@ -33,20 +33,22 @@ calibrate 0.037
 # server on a PostgreSQL schema or a SQLite file each. Processes are the git commands of the test helpers.
 # TestContract runs on the D1 fake and the in-memory composition too, and the scope matrix starts one server.
 # The invariant cases run on four compositions, which is 40 servers with the D1 proxy of each, and the wire cases start six more.
-count internal/server servers 212
-count internal/server schemas 90
-count internal/server processes 173
+# The commit position contract tests add servers, schemas and git processes: each runs on SQLite and PostgreSQL, one pushes with git, and two more start a server for the reader and the bucket error cases.
+count internal/server servers 232
+count internal/server schemas 100
+count internal/server processes 184
 count cmd/motte servers 1
 count testserver servers 9
 count cmd/motte-loadtest servers 1
 # TestMountFSKitServesTheCommitAndUnmountsOnSIGTERM starts one service and one daemon process.
 count cmd/motte-vfsd servers 1
 count cmd/motte-vfsd processes 1
-# meta/d1 starts one fake proxy server for each conformance case and each of its own tests.
-count meta/d1 servers 53
+# meta/d1 starts one fake proxy server for each conformance case and each of its own tests, with the 8 position conformance cases.
+count meta/d1 servers 61
 # TestRealProxy starts one wrangler process for each of its two cases when MOTTE_D1_WRANGLER=1; CI does not set it.
 count meta/d1 processes 2
-count internal/meta/postgres schemas 58
+# One schema for each conformance case, with the 8 position conformance cases.
+count internal/meta/postgres schemas 66
 count internal/meta/postgres processes 1
 # TestWalkAnswersACommitChainInOneReplyAndKeepsItForGet starts one more daemon.
 count internal/vfs/ctl servers 28

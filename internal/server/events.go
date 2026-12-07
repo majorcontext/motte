@@ -32,7 +32,7 @@ func (s *Server) registerEvents(mux *http.ServeMux) {
 }
 
 func eventView(e meta.Event) api.Event {
-	return api.Event{Partition: e.Partition, Seq: e.Seq, Repo: e.Repo, Ref: e.Ref, Old: e.Old, New: e.New, Generation: e.Generation, Kind: e.Kind, Time: e.At.UTC().Format(time.RFC3339Nano)}
+	return api.Event{Partition: e.Partition, Seq: e.Seq, Repo: e.Repo, Ref: e.Ref, Old: e.Old, New: e.New, Generation: e.Generation, Kind: e.Kind, Time: e.At.UTC().Format(time.RFC3339Nano), Position: e.Position}
 }
 
 func subscriptionView(s meta.Subscription) api.Subscription {

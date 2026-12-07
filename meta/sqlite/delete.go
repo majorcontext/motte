@@ -114,6 +114,9 @@ func (s *Store) RepoWorkspaces(ctx context.Context, repo, after string, limit in
 
 // purgePages deletes at most ?2 rows of a table of repo ?1, picked by the key order of the table.
 var purgePages = []string{
+	`DELETE FROM commit_positions WHERE (repo, ref, n) IN (SELECT repo, ref, n FROM commit_positions WHERE repo = ?1 ORDER BY ref, n LIMIT ?2)`,
+	`DELETE FROM commit_positions_stage WHERE (repo, ref, stage, i) IN (SELECT repo, ref, stage, i FROM commit_positions_stage WHERE repo = ?1 ORDER BY ref, stage, i LIMIT ?2)`,
+	`DELETE FROM position_branches WHERE (repo, ref) IN (SELECT repo, ref FROM position_branches WHERE repo = ?1 ORDER BY ref LIMIT ?2)`,
 	`DELETE FROM refs WHERE (repo, name) IN (SELECT repo, name FROM refs WHERE repo = ?1 ORDER BY name LIMIT ?2)`,
 	`DELETE FROM events WHERE (partition, seq) IN (SELECT partition, seq FROM events WHERE repo = ?1 ORDER BY partition, seq LIMIT ?2)`,
 	`DELETE FROM protected_refs WHERE repo = ?1`,

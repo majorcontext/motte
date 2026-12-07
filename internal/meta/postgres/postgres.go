@@ -367,7 +367,11 @@ func (s *Store) Refs(ctx context.Context, repo string) ([]meta.Ref, error) {
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list refs: %w", err)
 	}
-	out, err := pgx.CollectRows(rows, pgx.RowToStructByPos[meta.Ref])
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (meta.Ref, error) {
+		var ref meta.Ref
+		err := r.Scan(&ref.Name, &ref.Commit, &ref.Generation)
+		return ref, err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list refs: %w", err)
 	}
@@ -387,11 +391,15 @@ var (
 )
 
 func (s *Store) SwapRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
-	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha)
+	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha, meta.Numbering{})
 }
 
 func (s *Store) MergeRef(ctx context.Context, repo, name string, expect int64, sha string) (meta.Ref, error) {
-	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha)
+	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, meta.Numbering{})
+}
+
+func (s *Store) MergeRefNumbered(ctx context.Context, repo, name string, expect int64, sha string, num meta.Numbering) (meta.Ref, error) {
+	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, num)
 }
 
 func (s *Store) DeleteRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64) error {
@@ -440,7 +448,7 @@ func (s *Store) withEventLocked(ctx context.Context, repo, path string, partitio
 
 // swapRef takes every generation from one sequence, so a deleted and recreated ref never repeats one. The ref write
 // and its event commit together.
-func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
+func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string, num meta.Numbering) (meta.Ref, error) {
 	var generation int64
 	wrote, err := s.withEvent(ctx, repo, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
 		var err error
@@ -470,13 +478,16 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
-		return err == nil, err
+		if err != nil {
+			return false, err
+		}
+		return true, applyNumbering(ctx, tx, repo, name, sha, meta.Partition(repo, name), seq, num)
 	})
 	if err != nil {
 		return meta.Ref{}, opErr("swap ref", err)
 	}
 	if wrote {
-		return meta.Ref{Name: name, Commit: sha, Generation: generation}, nil
+		return s.numbered(ctx, meta.Ref{Name: name, Commit: sha, Generation: generation}, repo, num), nil
 	}
 	return meta.Ref{}, sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
 }
@@ -509,7 +520,7 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 
 // dropLandMeta removes the land log, head and lease of a deleted ref in the transaction of the delete.
 func dropLandMeta(ctx context.Context, tx pgx.Tx, repo, name string) error {
-	for _, table := range []string{"land_log", "land_heads", "land_leases"} {
+	for _, table := range []string{"land_log", "land_heads", "land_leases", "commit_positions", "commit_positions_stage", "position_branches"} {
 		if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE repo = $1 AND ref = $2`, repo, name); err != nil {
 			return err
 		}
@@ -519,6 +530,10 @@ func dropLandMeta(ctx context.Context, tx pgx.Tx, repo, name string) error {
 
 // UpdateRef compares on the commit of the ref instead of its generation. The write and its event commit together.
 func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string) (meta.Ref, error) {
+	return s.UpdateRefNumbered(ctx, repo, name, old, new, kind, meta.Numbering{})
+}
+
+func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num meta.Numbering) (meta.Ref, error) {
 	var generation int64
 	wrote, err := s.withEvent(ctx, repo, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
 		part := meta.Partition(repo, name)
@@ -555,6 +570,8 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 		}
 		if new == "" {
 			err = dropLandMeta(ctx, tx, repo, name)
+		} else {
+			err = applyNumbering(ctx, tx, repo, name, new, part, seq, num)
 		}
 		return err == nil, err
 	})
@@ -562,7 +579,7 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 		return meta.Ref{}, opErr("update ref", err)
 	}
 	if wrote {
-		return meta.Ref{Name: name, Commit: new, Generation: generation}, nil
+		return s.numbered(ctx, meta.Ref{Name: name, Commit: new, Generation: generation}, repo, num), nil
 	}
 	return meta.Ref{}, sqlcore.RefConflict(ctx, s.probe(), repo, name)
 }

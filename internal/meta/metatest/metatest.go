@@ -66,7 +66,7 @@ func Run(t *testing.T, newStore func(t *testing.T) meta.Store) {
 			c.fn(t, newStore(t))
 		})
 	}
-	for _, c := range append(append(policyCases, landCases...), userTokenCases...) {
+	for _, c := range append(append(append(policyCases, landCases...), positionCases...), userTokenCases...) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			c.fn(t, newStore(t))

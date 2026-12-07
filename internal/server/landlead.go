@@ -272,6 +272,14 @@ type batchRun struct {
 	told    map[string]landOutcome
 	rows    []meta.LandLogRow
 	kind    string
+
+	// reader, after, next, fresh and shas hold the positions of the batch: next is the position of the next new commit,
+	// 0 when the ref is not numbered or is behind, and shas are the new commits so far, oldest first.
+	reader *store.Reader
+	after  string
+	next   int64
+	fresh  bool
+	shas   []string
 }
 
 func (b *batchRun) end(it meta.LandItem, out landOutcome, landed bool) {
@@ -309,6 +317,12 @@ func (b *batchRun) attempt(ctx context.Context) (retry bool, err error) {
 	if err != nil {
 		return false, err
 	}
+	b.reader, b.after, b.next, b.fresh, b.shas = reader, "", 0, false, nil
+	if errors.Is(protected, errProtected) {
+		if b.after, b.next, b.fresh, err = s.numberingStart(ctx, reader, b.key.Repo, b.key.Ref, tip); err != nil {
+			return false, err
+		}
+	}
 	batch := land.NewBatch(landSource{reader}, b.res.growLand, tip, s.landHistory(b.key, tip), land.Options{})
 	when := s.events.Clock.Now()
 	for _, it := range b.items {
@@ -342,8 +356,12 @@ func (b *batchRun) attempt(ctx context.Context) (retry bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, context.Cause(ctx)
 	}
+	num, err := b.numbering(ctx, ref.Commit)
+	if err != nil {
+		return false, err
+	}
 	_, endSwap := store.StartSpan(ctx, "vcs.land.swap", attribute.Int("rows", len(b.rows)))
-	moved, err := s.index.LandRef(ctx, meta.LandMove{Repo: b.key.Repo, Ref: b.key.Ref, Old: ref.Commit, New: batch.Tip().String(), Kind: b.kind, Rows: b.rows, Results: b.results}, b.owner, s.events.Clock.Now())
+	moved, err := s.index.LandRef(ctx, meta.LandMove{Repo: b.key.Repo, Ref: b.key.Ref, Old: ref.Commit, New: batch.Tip().String(), Kind: b.kind, Num: num, Rows: b.rows, Results: b.results}, b.owner, s.events.Clock.Now())
 	var conflict *meta.RefConflict
 	isConflict := errors.As(err, &conflict)
 	if isConflict {
@@ -386,6 +404,7 @@ func (b *batchRun) land(ctx context.Context, batch *land.Batch, it meta.LandItem
 		expect = &tree
 	}
 	_, endMerge := store.StartSpan(ctx, "vcs.land.merge", attribute.Bool("expect_tree", expect != nil))
+	before := batch.Tip()
 	l, err := batch.LandExpecting(ctx, base, head, when, expect)
 	if err != nil {
 		out, ok := outcomeOf(err)
@@ -408,6 +427,9 @@ func (b *batchRun) land(ctx context.Context, batch *land.Batch, it meta.LandItem
 		b.end(it, landOutcome{Land: resp}, moved)
 		return nil
 	}
+	if err := b.addPositions(ctx, resp, l, before); err != nil {
+		return err
+	}
 	paths := l.Paths
 	if paths == nil && !l.Overflow {
 		paths = []string{}
@@ -418,6 +440,44 @@ func (b *batchRun) land(ctx context.Context, batch *land.Batch, it meta.LandItem
 	}
 	b.end(it, landOutcome{Land: resp}, true)
 	return nil
+}
+
+// addPositions gives the commits that a land adds to a numbered ref their positions. The commits are a chain of one-parent
+// commits from the running tip: a fast-forward range, or the commits of a rebase. Any other shape is a failure of the
+// land, which moves nothing.
+func (b *batchRun) addPositions(ctx context.Context, resp *api.LandResponse, l land.Landed, before gitpack.SHA) error {
+	if b.next == 0 {
+		return nil
+	}
+	var added []string
+	if l.FastForward {
+		chain, err := chainTo(ctx, b.reader, l.New, before, maxRefRange)
+		if err != nil {
+			return err
+		}
+		added = shaTexts(chain)
+	}
+	for _, c := range l.Commits {
+		added = append(added, c.New.String())
+	}
+	if len(added) > 0 {
+		resp.Positions = &api.Positions{First: b.next, Last: b.next + int64(len(added)) - 1}
+	}
+	b.next += int64(len(added))
+	b.shas = append(b.shas, added...)
+	return nil
+}
+
+// numbering is the unit part that writes the positions of the batch. A fresh ref numbers its root tip first.
+func (b *batchRun) numbering(ctx context.Context, old string) (meta.Numbering, error) {
+	if b.next == 0 || len(b.shas) == 0 {
+		return meta.Numbering{}, nil
+	}
+	shas := b.shas
+	if b.fresh {
+		shas = append([]string{old}, shas...)
+	}
+	return b.s.numbering(ctx, b.key.Repo, b.key.Ref, b.after, shas)
 }
 
 func landKind(l land.Landed) string {

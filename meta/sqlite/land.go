@@ -182,13 +182,16 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 		if _, err := tx.ExecContext(ctx, `UPDATE refs SET commit_sha = ?7, generation = `+sqlcore.NextGeneration+`, updated_at = ?5 WHERE repo = ?2 AND name = ?3 AND commit_sha = ?6 AND `+applied, args...); err != nil {
 			return err
 		}
+		if err := execStmts(ctx, tx, sqlcore.PositionStmts(part, m.Repo, m.Ref, m.New, m.Num)); err != nil {
+			return err
+		}
 		return tx.QueryRowContext(ctx, `SELECT `+applied+`, `+sqlcore.NextGeneration, args[:1]...).Scan(&ok, &generation)
 	})
 	if err != nil {
 		return meta.Ref{}, fmt.Errorf("sqlite: land ref: %w", err)
 	}
 	if ok {
-		return meta.Ref{Name: m.Ref, Commit: m.New, Generation: generation}, nil
+		return s.numbered(ctx, meta.Ref{Name: m.Ref, Commit: m.New, Generation: generation}, m.Repo, m.Num), nil
 	}
 	if err := s.repoDeleted(ctx, m.Repo); err != nil {
 		return meta.Ref{}, err

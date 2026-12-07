@@ -49,7 +49,7 @@ func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []st
 // silent gap.
 func (s *Store) Events(ctx context.Context, partition int, after int64, limit int) ([]meta.Event, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT partition, seq, repo, ref, old_commit, new_commit, generation, kind, at
+		SELECT partition, seq, repo, ref, old_commit, new_commit, generation, kind, at, position
 		FROM events WHERE partition = ? AND seq > ? ORDER BY seq LIMIT ?`, partition, after, limit)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list events: %w", err)
@@ -59,7 +59,7 @@ func (s *Store) Events(ctx context.Context, partition int, after int64, limit in
 	for rows.Next() {
 		var e meta.Event
 		var at int64
-		if err := rows.Scan(&e.Partition, &e.Seq, &e.Repo, &e.Ref, &e.Old, &e.New, &e.Generation, &e.Kind, &at); err != nil {
+		if err := rows.Scan(&e.Partition, &e.Seq, &e.Repo, &e.Ref, &e.Old, &e.New, &e.Generation, &e.Kind, &at, &e.Position); err != nil {
 			return nil, fmt.Errorf("sqlite: list events: %w", err)
 		}
 		e.At = time.UnixMicro(at).UTC()

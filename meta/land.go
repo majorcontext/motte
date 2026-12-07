@@ -67,6 +67,7 @@ type LandLogRow struct {
 type LandMove struct {
 	Repo, Ref, Old, New, Kind string
 	Keep                      int
+	Num                       Numbering
 	Rows                      []LandLogRow
 	Results                   []LandDone
 }
