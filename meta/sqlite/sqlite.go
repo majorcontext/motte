@@ -36,7 +36,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if path != Memory {
 		seedFile(path)
 	}
-	db, err := open(path)
+	db, cache, err := open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -50,6 +50,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	cache.on.Store(true)
 	return &Store{db: db}, nil
 }
 
@@ -73,15 +74,16 @@ func seedFile(path string) {
 	_ = os.Link(tmp.Name(), path)
 }
 
-func open(path string) (*sql.DB, error) {
+func open(path string) (*sql.DB, *stmtCache, error) {
 	escaped := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path)
-	db, err := sql.Open("sqlite", "file:"+escaped+"?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)")
+	cache, err := newStmtCache("file:" + escaped + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)")
 	if err != nil {
-		return nil, fmt.Errorf("sqlite: open: %w", err)
+		return nil, nil, fmt.Errorf("sqlite: open: %w", err)
 	}
+	db := sql.OpenDB(cache)
 	// One connection orders every write, and keeps an in-memory database alive.
 	db.SetMaxOpenConns(1)
-	return db, nil
+	return db, cache, nil
 }
 
 type serializer interface {
@@ -93,7 +95,7 @@ type serializer interface {
 // costs much more than the copy, and tests open many in-memory databases.
 var memoryImage = sync.OnceValues(func() ([]byte, error) {
 	ctx := context.Background()
-	db, err := open(Memory)
+	db, _, err := open(Memory)
 	if err != nil {
 		return nil, err
 	}
