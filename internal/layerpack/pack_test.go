@@ -33,6 +33,15 @@ type memStore struct {
 
 var errBoom = errors.New("store failed")
 
+var heavySlot = make(chan struct{}, 1)
+
+// heavy lets one test at a time hold blobs over gitpack.MaxObjectBytes, which bounds the memory of the package.
+func heavy(t *testing.T) {
+	t.Helper()
+	heavySlot <- struct{}{}
+	t.Cleanup(func() { <-heavySlot })
+}
+
 func newStore() *memStore { return &memStore{objs: map[gitpack.SHA]gitpack.Object{}} }
 
 func (m *memStore) Has(_ context.Context, shas []gitpack.SHA) ([]bool, error) {
@@ -61,8 +70,15 @@ func (m *memStore) PutObjects(_ context.Context, objs []gitpack.Object) error {
 }
 
 func (m *memStore) PutBlob(_ context.Context, sha gitpack.SHA, size int64, r io.Reader) error {
-	data, err := io.ReadAll(r)
-	if err != nil || int64(len(data)) != size || gitpack.Hash(gitpack.Blob, data) != sha {
+	data := make([]byte, size)
+	_, err := io.ReadFull(r, data)
+	if err == nil {
+		var extra [1]byte
+		if n, _ := r.Read(extra[:]); n != 0 {
+			err = errors.New("blob is longer than its size")
+		}
+	}
+	if err != nil || gitpack.Hash(gitpack.Blob, data) != sha {
 		return errors.Join(err, errors.New("blob does not match"))
 	}
 	m.mu.Lock()
@@ -181,6 +197,7 @@ func TestPackIsDeterministicAndRepeatStoresNothing(t *testing.T) {
 
 func TestAFailedPutNeverLeavesATreeThatNamesAMissingObject(t *testing.T) {
 	t.Parallel()
+	heavy(t)
 	fsys := tree()
 	fsys["node_modules/big"] = &fstest.MapFile{Data: bytes.Repeat([]byte("l"), gitpack.MaxObjectBytes+1)}
 	pack := func(failAt int) (*memStore, error) {
@@ -203,6 +220,7 @@ func TestAFailedPutNeverLeavesATreeThatNamesAMissingObject(t *testing.T) {
 		t.Fatalf("only %d puts: the batches and the large blob were not all failed in turn", puts)
 	}
 	var g errgroup.Group
+	g.SetLimit(2)
 	for failAt := 1; failAt <= puts; failAt++ {
 		g.Go(func() error {
 			m, err := pack(failAt)
@@ -222,6 +240,7 @@ func TestAFailedPutNeverLeavesATreeThatNamesAMissingObject(t *testing.T) {
 
 func TestBatchesStayWithinTheirLimits(t *testing.T) {
 	t.Parallel()
+	heavy(t)
 	fsys := fstest.MapFS{}
 	for i := range 4 {
 		fsys[fmt.Sprintf("nm/b%d", i)] = &fstest.MapFile{Data: bytes.Repeat([]byte{byte('a' + i)}, 15<<20)}
@@ -288,6 +307,7 @@ func (c *changingFS) Open(name string) (fs.File, error) {
 
 func TestAFileThatChangesIsAnErrorAndNeverASilentSkip(t *testing.T) {
 	t.Parallel()
+	heavy(t)
 	big := bytes.Repeat([]byte("l"), gitpack.MaxObjectBytes+1)
 	for name, c := range map[string]*changingFS{
 		"a file vanishes after the walk":   {MapFS: fstest.MapFS{"nm/a": {Data: []byte("1")}, "nm/b": {Data: []byte("2")}}, gone: "nm/b"},
@@ -349,6 +369,7 @@ func TestPackAllowsALinkInsideARootAndOutsideTheMount(t *testing.T) {
 
 func TestPackStreamsALargeBlob(t *testing.T) {
 	t.Parallel()
+	heavy(t)
 	big := bytes.Repeat([]byte("l"), gitpack.MaxObjectBytes+1)
 	m := newStore()
 	res, err := Pack(t.Context(), fstest.MapFS{"nm/big": {Data: big}}, m, Options{Mount: "/w", Roots: []string{"nm"}})
@@ -393,6 +414,7 @@ func (c countingFS) Open(name string) (fs.File, error) {
 
 func TestACanceledUploadDoesNotReadTheRestOfTheFile(t *testing.T) {
 	t.Parallel()
+	heavy(t)
 	size := gitpack.MaxObjectBytes + 1
 	var read int64
 	fsys := countingFS{fstest.MapFS{"nm/big": {Data: bytes.Repeat([]byte("l"), size)}}, &read}
@@ -505,6 +527,7 @@ func bigFile(b byte) *fstest.MapFile {
 
 func TestLargeUploadsShareTheLimitOfPuts(t *testing.T) {
 	t.Parallel()
+	heavy(t)
 	synctest.Test(t, func(t *testing.T) {
 		fsys := fstest.MapFS{"nm/a": bigFile('a'), "nm/b": bigFile('b'), "nm/c": bigFile('c'), "nm/d": bigFile('d')}
 		g := &blobGate{memStore: newStore(), hold: make(chan struct{})}
