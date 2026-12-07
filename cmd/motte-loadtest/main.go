@@ -67,7 +67,7 @@ func loadSigner(keyFile, kid string) (grant.Signer, error) {
 }
 
 func (g signer) mint(scope grant.Scope) string {
-	c := grant.Claims{Scope: scope, Repo: g.repo, Exp: time.Now().Add(24 * time.Hour).Unix()}
+	c := grant.Claims{Scope: scope, Repo: g.repo, Exp: time.Now().Add(grant.MaxLife(scope)).Unix()}
 	if scope == grant.ScopeMerge {
 		c.Refs = []string{"*"}
 	}
@@ -78,17 +78,20 @@ func (g signer) mint(scope grant.Scope) string {
 	return tok
 }
 
+func (g signer) source(scope grant.Scope) func() string {
+	return func() string { return g.mint(scope) }
+}
+
 // nodeClient returns a client with the node grant of workspace ws at epoch, as the workspace daemon holds it.
 func (g signer) nodeClient(url, ws string, epoch uint64) *client.Client {
-	tok, err := g.s.Mint(grant.Claims{Scope: grant.ScopeNode, WS: ws, Epoch: epoch, Repo: g.repo, Exp: time.Now().Add(24 * time.Hour).Unix()})
-	if err != nil {
-		panic(err)
+	node := func(context.Context) (string, error) {
+		return g.s.Mint(grant.Claims{Scope: grant.ScopeNode, WS: ws, Epoch: epoch, Repo: g.repo, Exp: time.Now().Add(grant.NodeLife).Unix()})
 	}
-	return client.New(url, client.StaticGrant(tok), client.WithBudget(2*time.Minute), client.WithHTTPClient(sharedHTTP))
+	return client.New(url, node, client.WithBudget(2*time.Minute), client.WithHTTPClient(sharedHTTP))
 }
 
 func (g signer) client(url string, scope grant.Scope) *client.Client {
-	return client.New(url, client.StaticGrant(g.mint(scope)), client.WithBudget(2*time.Minute), client.WithHTTPClient(sharedHTTP))
+	return client.New(url, func(context.Context) (string, error) { return g.mint(scope), nil }, client.WithBudget(2*time.Minute), client.WithHTTPClient(sharedHTTP))
 }
 
 // Manifest describes a generated repository for the run phase.

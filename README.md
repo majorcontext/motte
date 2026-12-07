@@ -8,16 +8,16 @@ motte is a version control store and a set of virtual workspaces for coding agen
 
 ## Quickstart
 
-This runs motte on one Linux machine with SQLite and a directory. It needs `git`, FUSE, `curl` and [Go 1.27.4 or newer](https://go.dev/dl/). The mount step needs root.
+This runs motte on one Linux machine with SQLite and a directory. It needs `git`, FUSE, `curl`, `jq` and [Go 1.27.4 or newer](https://go.dev/dl/). The mount step needs root. `motte keygen` writes the private key to standard output, so the quickstart creates each key file under `umask 077`: a key file that other users can read lets them mint grants. Every grant lives 60 seconds; `motte-vfsd` reads a key file and signs a new grant for each call to the store.
 
 ```
-sudo apt-get install -y git curl fuse3
+sudo apt-get install -y git curl jq fuse3
 go install github.com/majorcontext/motte/cmd/motte@latest
 go install github.com/majorcontext/motte/cmd/motte-vfsd@latest
 export PATH="$PATH:$(go env GOPATH)/bin"
 
 mkdir motte-demo && cd motte-demo
-motte keygen --public motte.pub > motte.key
+(umask 077; motte keygen --public motte.pub > motte.key; jq -Rs '{kid: "local", key: .}' motte.key > vfsd.key)
 MOTTE_META=sqlite MOTTE_SQLITE_PATH=motte.db MOTTE_BUCKET_KIND=fs MOTTE_BUCKET=objects \
 MOTTE_TRUSTED_KEYS="[{\"kid\":\"local\",\"key\":\"$(cat motte.pub)\",\"scopes\":[\"read\",\"import\",\"operator\"]}]" \
   motte > motte.log 2>&1 &
@@ -29,16 +29,15 @@ Make a repository, and import the history of a public repository into it:
 export MOTTE_URL=http://localhost:8080
 export MOTTE_TOKEN=$(motte operator-grant --key motte.key --kid local)
 REPO=$(motte repo create demo)
-COMMIT=$(MOTTE_VFS_GRANT=$(motte operator-grant --key motte.key --kid local --scope import --repo native:$REPO) \
-  motte-vfsd import -api $MOTTE_URL -remote https://github.com/majorcontext/motte -depth 1)
+COMMIT=$(motte-vfsd import -api $MOTTE_URL -grant-key-file vfsd.key -repo native:$REPO \
+  -remote https://github.com/majorcontext/motte -depth 1)
 ```
 
 Open a workspace at that commit. The daemon serves the tree as a read-only lazy layer:
 
 ```
 mkdir -p ws/ctl ws/mnt ws/upper && chmod 700 ws/ctl
-sudo env MOTTE_VFS_GRANT=$(motte operator-grant --key motte.key --kid local --scope read --repo native:$REPO) \
-  $(which motte-vfsd) mount -api $MOTTE_URL -commit $COMMIT -mnt $PWD/ws/mnt -upper $PWD/ws/upper -ctl-sock $PWD/ws/ctl/sock &
+sudo $(which motte-vfsd) mount -api $MOTTE_URL -grant-key-file $PWD/vfsd.key -repo native:$REPO -commit $COMMIT -mnt $PWD/ws/mnt -upper $PWD/ws/upper -ctl-sock $PWD/ws/ctl/sock &
 ```
 
 Read the tree, and count the blob requests that the service has served:

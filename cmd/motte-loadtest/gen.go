@@ -288,7 +288,7 @@ func generate(ctx context.Context, f genFlags) error {
 	repo := "native:" + path
 	g := signer{s: sg, repo: repo}
 	imp, merge := g.client(f.url, grant.ScopeImport), g.client(f.url, grant.ScopeMerge)
-	hg := newHTTPGit(f.url, path, g.mint(grant.ScopeRead), g.mint(grant.ScopeWrite))
+	hg := newHTTPGit(f.url, path, g.source(grant.ScopeRead), g.source(grant.ScopeWrite))
 
 	sf, err := os.Create(f.out + "/samples.txt")
 	if err != nil {

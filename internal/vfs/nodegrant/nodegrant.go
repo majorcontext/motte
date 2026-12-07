@@ -2,19 +2,23 @@
 package nodegrant
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"time"
 
+	"github.com/majorcontext/motte/client"
 	"github.com/majorcontext/motte/grant"
+	"github.com/majorcontext/motte/internal/vfs/grantsource"
+	"github.com/majorcontext/motte/internal/vfs/grantsource/urlsource"
 	"github.com/majorcontext/motte/signing"
 	"github.com/majorcontext/motte/volume"
 )
 
 // TTL is the life of a node grant. The store keeps a rotated key for as long.
-const TTL = time.Hour
+const TTL = grant.NodeLife
 
 // Minter signs the node grant of a workspace volume.
 type Minter struct {
@@ -63,4 +67,44 @@ func LoadAttachVerifier(path string) (*grant.Verifier, error) {
 // Mint returns a node grant for the workspace, epoch and repository of pub. It fails when the claims are incomplete.
 func (m *Minter) Mint(pub volume.Publication) (string, error) {
 	return m.signer.Mint(grant.Claims{Scope: grant.ScopeNode, WS: pub.Workspace, Epoch: pub.Epoch, Repo: pub.Repo, Exp: m.now().Add(TTL).Unix()})
+}
+
+func (m *Minter) Source(scope grant.Scope, repo string) KeySource {
+	return KeySource{m: m, scope: scope, repo: repo}
+}
+
+type KeySource struct {
+	m     *Minter
+	scope grant.Scope
+	repo  string
+}
+
+var _ grantsource.Source = KeySource{}
+
+func (k KeySource) Grant(context.Context) (string, error) {
+	return k.m.signer.Mint(grant.Claims{Scope: k.scope, Repo: k.repo, Exp: k.m.now().Add(grant.ShortLife).Unix()})
+}
+
+func Resolve(keyFile string, scope grant.Scope, repo string, getenv func(string) string) (client.GrantFunc, error) {
+	if keyFile != "" {
+		if repo == "" {
+			return nil, errors.New("-repo is required with a grant key file")
+		}
+		m, err := Load(keyFile)
+		if err != nil {
+			return nil, err
+		}
+		return m.Source(scope, repo).Grant, nil
+	}
+	u, err := urlsource.FromEnv(getenv("MOTTE_VFS_GRANT_URL"), getenv("MOTTE_VFS_GRANT_BEARER"), getenv("MOTTE_VFS_GRANT_BEARER_FILE"))
+	if err != nil {
+		return nil, err
+	}
+	if u != nil {
+		return u.Grant, nil
+	}
+	if static := getenv(volume.GrantEnv); static != "" {
+		return client.StaticGrant(static), nil
+	}
+	return nil, errors.New("a grant key file, MOTTE_VFS_GRANT_URL or MOTTE_VFS_GRANT is required")
 }

@@ -122,12 +122,12 @@ func (b *bubble) replica(name string, cfg server.EventsConfig) (stop func(), han
 }
 
 func (b *bubble) client(h http.Handler, c grant.Claims) *client.Client {
-	c.Exp = time.Now().Add(1000 * 24 * time.Hour).Unix()
-	tok, err := grant.Signer{Kid: "cp", Key: b.key}.Mint(c)
-	if err != nil {
-		b.t.Fatal(err)
+	signer := grant.Signer{Kid: "cp", Key: b.key}
+	mint := func(context.Context) (string, error) {
+		c.Exp = time.Now().Add(grant.ShortLife).Unix()
+		return signer.Mint(c)
 	}
-	return client.New("http://motte.invalid", client.StaticGrant(tok), client.WithHTTPClient(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+	return client.New("http://motte.invalid", mint, client.WithHTTPClient(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, r)
 		return rec.Result(), nil

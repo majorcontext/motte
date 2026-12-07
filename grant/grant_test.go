@@ -3,6 +3,7 @@ package grant
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -31,12 +32,12 @@ func TestVerify(t *testing.T) {
 	now := time.Unix(1000, 0)
 	privA, privB := mlKey(t), mlKey(t)
 	pubA, pubB := privA.Public(), privB.Public()
-	all := []Scope{ScopeNode, ScopeRead, ScopeWrite, ScopeImport, ScopeOperator, ScopeMerge}
+	all := []Scope{ScopeNode, ScopeRead, ScopeWrite, ScopeImport, ScopeOperator, ScopeMerge, ScopeAttach}
 	v := NewVerifier(
 		Key{Kid: "cp", Public: pubA, Scopes: all},
 		Key{Kid: "node", Public: pubB, Scopes: []Scope{ScopeNode}},
 	)
-	node := Claims{Scope: ScopeNode, WS: "w1", Epoch: 2, Repo: "n:a", Exp: 2000}
+	node := Claims{Scope: ScopeNode, WS: "w1", Epoch: 2, Repo: "n:a", Exp: 1060}
 	cp, nodeKey := Signer{Kid: "cp", Key: privA}, Signer{Kid: "node", Key: privB}
 	mint := func(s Signer, c Claims) string {
 		tok, err := s.Mint(c)
@@ -48,7 +49,7 @@ func TestVerify(t *testing.T) {
 	forged := mint(nodeKey, node)
 	forged = strings.Replace(forged, ".", "x.", 1)
 	_, ed, _ := ed25519.GenerateKey(nil)
-	edPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"kid":"node","scope":"node","ws":"w1","epoch":2,"repo":"n:a","exp":2000}`))
+	edPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"kid":"node","scope":"node","ws":"w1","epoch":2,"repo":"n:a","exp":1060}`))
 	edToken := prefix + edPayload + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(ed, []byte(edPayload)))
 	cases := []struct {
 		name  string
@@ -56,12 +57,23 @@ func TestVerify(t *testing.T) {
 		ok    bool
 	}{
 		{"node key node scope", mint(nodeKey, node), true},
-		{"control key any scope", mint(cp, Claims{Scope: ScopeOperator, Exp: 2000}), true},
-		{"control key merge scope", mint(cp, Claims{Scope: ScopeMerge, Repo: "n:a", Refs: []string{"*"}, Exp: 2000}), true},
-		{"node key merge scope", mint(nodeKey, Claims{Scope: ScopeMerge, Repo: "n:a", Refs: []string{"*"}, Exp: 2000}), false},
-		{"node key import scope", mint(nodeKey, Claims{Scope: ScopeImport, Repo: "n:a", Exp: 2000}), false},
-		{"write scope with a repo", mint(cp, Claims{Scope: ScopeWrite, Repo: "n:a", Exp: 2000}), true},
-		{"node key write scope", mint(nodeKey, Claims{Scope: ScopeWrite, Repo: "n:a", Exp: 2000}), false},
+		{"control key any scope", mint(cp, Claims{Scope: ScopeOperator, Exp: 1060}), true},
+		{"control key merge scope", mint(cp, Claims{Scope: ScopeMerge, Repo: "n:a", Refs: []string{"*"}, Exp: 1060}), true},
+		{"node key merge scope", mint(nodeKey, Claims{Scope: ScopeMerge, Repo: "n:a", Refs: []string{"*"}, Exp: 1060}), false},
+		{"node key import scope", mint(nodeKey, Claims{Scope: ScopeImport, Repo: "n:a", Exp: 1060}), false},
+		{"write scope with a repo", mint(cp, Claims{Scope: ScopeWrite, Repo: "n:a", Exp: 1060}), true},
+		{"node key write scope", mint(nodeKey, Claims{Scope: ScopeWrite, Repo: "n:a", Exp: 1060}), false},
+		{"read grant of 48 hours", mint(cp, Claims{Scope: ScopeRead, Repo: "n:a", Exp: 1000 + 48*3600}), false},
+		{"read grant of 90 seconds", mint(cp, Claims{Scope: ScopeRead, Repo: "n:a", Exp: 1090}), true},
+		{"read grant of 91 seconds", mint(cp, Claims{Scope: ScopeRead, Repo: "n:a", Exp: 1091}), false},
+		{"operator grant of 91 seconds", mint(cp, Claims{Scope: ScopeOperator, Exp: 1091}), false},
+		{"import grant of 1 hour, bound off", mint(cp, Claims{Scope: ScopeImport, Repo: "n:a", Exp: 1000 + 3600}), true},
+		{"node grant of 1 hour and 30 seconds", mint(nodeKey, Claims{Scope: ScopeNode, WS: "w1", Epoch: 2, Repo: "n:a", Exp: 1000 + 3630}), true},
+		{"node grant over 1 hour", mint(nodeKey, Claims{Scope: ScopeNode, WS: "w1", Epoch: 2, Repo: "n:a", Exp: 1000 + 3631}), false},
+		{"read grant that expires at the end of time", mint(cp, Claims{Scope: ScopeRead, Repo: "n:a", Exp: math.MaxInt64}), false},
+		{"node grant at the largest expiry that wraps", mint(nodeKey, Claims{Scope: ScopeNode, WS: "w1", Epoch: 2, Repo: "n:a", Exp: 1000 + 9223372037}), false},
+		{"attach grant of 5 minutes", mint(cp, Claims{Scope: ScopeAttach, WS: "w1", Epoch: 2, Repo: "n:a", Commit: "c", PodUID: "p", VolumeID: "v", Name: "o/n", Exp: 1000 + 300}), true},
+		{"attach grant of 5 minutes and 1 second", mint(cp, Claims{Scope: ScopeAttach, WS: "w1", Epoch: 2, Repo: "n:a", Commit: "c", PodUID: "p", VolumeID: "v", Name: "o/n", Exp: 1000 + 301}), false},
 		{"expired", mint(cp, Claims{Scope: ScopeRead, Repo: "n:a", Exp: 1000}), false},
 		{"unknown kid", mint(Signer{Kid: "old", Key: privA}, node), false},
 		{"wrong key for kid", mint(Signer{Kid: "cp", Key: privB}, node), false},
@@ -99,12 +111,12 @@ func TestRefsBelongToMergeGrantsAndMustBePatterns(t *testing.T) {
 			t.Errorf("Mint(%+v) accepted", c)
 		}
 	}
-	tok, err := s.Mint(Claims{Scope: ScopeMerge, Repo: "n:a", Refs: []string{"main", "feature/*"}, Exp: 2000})
+	tok, err := s.Mint(Claims{Scope: ScopeMerge, Repo: "n:a", Refs: []string{"main", "feature/*"}, Exp: 1060})
 	got, verr := v.Verify(tok, time.Unix(1000, 0))
 	if err != nil || verr != nil || !got.MovesRef("main") || !got.MovesRef("feature/x") || got.MovesRef("release/1") || got.MovesRef("mainx") {
 		t.Errorf("claims = %+v, %v, %v: want main and feature/* only", got, err, verr)
 	}
-	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"kid":"k","scope":"merge","repo":"n:a","exp":2000}`))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"kid":"k","scope":"merge","repo":"n:a","exp":1060}`))
 	signed := "mg1." + payload + "." + base64.RawURLEncoding.EncodeToString(must(priv.Sign(Context, []byte(payload))))
 	if _, err := v.Verify(signed, time.Unix(1000, 0)); err == nil {
 		t.Error("Verify accepted a merge grant with no refs")
@@ -115,7 +127,7 @@ func TestRotation(t *testing.T) {
 	t.Parallel()
 	privOld, privNew := mlKey(t), mlKey(t)
 	pubOld, pubNew := privOld.Public(), privNew.Public()
-	c := Claims{Scope: ScopeOperator, Exp: 2000}
+	c := Claims{Scope: ScopeOperator, Exp: 1060}
 	old, _ := Signer{Kid: "k1", Key: privOld}.Mint(c)
 	fresh, _ := Signer{Kid: "k2", Key: privNew}.Mint(c)
 	scopes := []Scope{ScopeOperator}
@@ -136,7 +148,7 @@ func TestMLDSASignatureBindsItsContextAndSize(t *testing.T) {
 	t.Parallel()
 	priv := mlKey(t)
 	v := NewVerifier(Key{"k", priv.Public(), []Scope{ScopeOperator}})
-	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"kid":"k","scope":"operator","exp":2000}`))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"kid":"k","scope":"operator","exp":1060}`))
 	sign := func(ctx string) string {
 		return prefix + payload + "." + base64.RawURLEncoding.EncodeToString(must(priv.Sign(ctx, []byte(payload))))
 	}
@@ -153,12 +165,12 @@ func TestMLDSASignatureBindsItsContextAndSize(t *testing.T) {
 	if _, err := (Signer{Kid: "k", Key: priv}).Mint(long); err != nil {
 		t.Errorf("the largest merge grant: %v", err)
 	}
-	big := base64.RawURLEncoding.EncodeToString([]byte(`{"kid":"k","scope":"operator","exp":2000,"subject":"` + strings.Repeat("a", MaxTokenBytes) + `"}`))
+	big := base64.RawURLEncoding.EncodeToString([]byte(`{"kid":"k","scope":"operator","exp":1060,"subject":"` + strings.Repeat("a", MaxTokenBytes) + `"}`))
 	signed := prefix + big + "." + base64.RawURLEncoding.EncodeToString(must(priv.Sign(Context, []byte(big))))
 	if _, err := v.Verify(signed, time.Unix(1000, 0)); err == nil {
 		t.Error("a signed grant over the size limit was read")
 	}
-	if _, err := (Signer{Kid: "k", Key: priv}).Mint(Claims{Scope: ScopeOperator, Subject: strings.Repeat("a", MaxTokenBytes), Exp: 2000}); err == nil {
+	if _, err := (Signer{Kid: "k", Key: priv}).Mint(Claims{Scope: ScopeOperator, Subject: strings.Repeat("a", MaxTokenBytes), Exp: 1060}); err == nil {
 		t.Error("an oversized grant was minted")
 	}
 }
@@ -167,7 +179,7 @@ func TestAnAttachGrantNamesItsPodVolumeNameAndCommit(t *testing.T) {
 	t.Parallel()
 	priv := mlKey(t)
 	s, v := Signer{Kid: "k", Key: priv}, NewVerifier(Key{"k", priv.Public(), []Scope{ScopeAttach}})
-	full := Claims{Scope: ScopeAttach, WS: "w1", Epoch: 1, Repo: "n:a", Commit: strings.Repeat("a", 40), PodUID: "p", VolumeID: "v", Name: "o/n", Exp: 2000}
+	full := Claims{Scope: ScopeAttach, WS: "w1", Epoch: 1, Repo: "n:a", Commit: strings.Repeat("a", 40), PodUID: "p", VolumeID: "v", Name: "o/n", Exp: 1060}
 	tok, err := s.Mint(full)
 	if err != nil {
 		t.Fatal(err)
@@ -193,5 +205,21 @@ func TestAnAttachGrantNamesItsPodVolumeNameAndCommit(t *testing.T) {
 	other := mlKey(t)
 	if _, err := NewVerifier(Key{"k", other.Public(), []Scope{ScopeNode}}).Verify(tok, time.Unix(1000, 0)); err == nil {
 		t.Error("a key that may sign node grants only accepted an attach grant")
+	}
+}
+
+func TestBoundImportLifeRefusesALongImportGrant(t *testing.T) {
+	t.Parallel()
+	priv := mlKey(t)
+	v := NewVerifier(Key{Kid: "cp", Public: priv.Public(), Scopes: []Scope{ScopeImport}}).BoundImportLife()
+	now := time.Unix(1000, 0)
+	for exp, ok := range map[int64]bool{1090: true, 1091: false, 1000 + 3600: false, math.MaxInt64: false} {
+		tok, err := Signer{Kid: "cp", Key: priv}.Mint(Claims{Scope: ScopeImport, Repo: "n:a", Exp: exp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.Verify(tok, now); (err == nil) != ok {
+			t.Errorf("exp %d: err = %v, want ok = %v", exp, err, ok)
+		}
 	}
 }

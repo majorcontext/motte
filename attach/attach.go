@@ -24,7 +24,7 @@ const (
 	// Window is how far the time of a request may lie from the time of the receiver, in both directions.
 	Window = time.Minute
 	// GrantLife is the longest life of an attach grant.
-	GrantLife = 5 * time.Minute
+	GrantLife = grant.AttachLife
 	// MaxBody is the longest request or answer body.
 	MaxBody = 64 << 10
 )

@@ -44,7 +44,7 @@ type Server struct {
 	Operator grant.Signer
 	// Node is the node signer.
 	Node grant.Signer
-	// Expire is the expiry of the grants that the helpers mint.
+	// Expire is the latest expiry of the grants that the helpers mint; a grant also expires within the life that its scope allows.
 	Expire time.Time
 }
 
@@ -258,7 +258,7 @@ func (s *Server) PruneEvents(t testing.TB, before time.Time) {
 func (s *Server) Mint(t testing.TB, signer grant.Signer, c grant.Claims) string {
 	t.Helper()
 	if c.Exp == 0 {
-		c.Exp = s.Expire.Unix()
+		c.Exp = min(s.Expire.Unix(), time.Now().Add(grant.MaxLife(c.Scope)).Unix())
 	}
 	tok, err := signer.Mint(c)
 	if err != nil {

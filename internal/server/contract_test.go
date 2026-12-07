@@ -464,7 +464,7 @@ func TestGrantScopeRefusals(t *testing.T) {
 	nodeOther := e.mint(e.node, grant.Claims{Scope: grant.ScopeNode, WS: "ws1", Epoch: 1, Repo: "gh:acme/other"})
 	cpNode := e.mint(e.cp, grant.Claims{Scope: grant.ScopeNode, WS: "ws1", Epoch: 1, Repo: repoText})
 	nodeKeyOperator := func() string {
-		tok, err := e.node.Mint(grant.Claims{Scope: grant.ScopeOperator, Exp: e.Expire.Unix()})
+		tok, err := e.node.Mint(grant.Claims{Scope: grant.ScopeOperator, Exp: time.Now().Add(time.Minute).Unix()})
 		if err != nil {
 			t.Fatal(err)
 		}

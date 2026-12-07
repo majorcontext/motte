@@ -51,7 +51,7 @@ func start(t *testing.T) *harness {
 		Meta: &postgres.Store{Pool: pool}, Bucket: root.Bucket("motte"), Logger: slog.New(slog.NewJSONHandler(h.logs, nil)),
 		Verifier: grant.NewVerifier(grant.Key{Kid: "cp", Public: pub, Scopes: []grant.Scope{grant.ScopeOperator}}),
 	})
-	h.token, err = grant.Signer{Kid: "cp", Key: key}.Mint(grant.Claims{Scope: grant.ScopeOperator, Exp: time.Now().Add(time.Hour).Unix()})
+	h.token, err = grant.Signer{Kid: "cp", Key: key}.Mint(grant.Claims{Scope: grant.ScopeOperator, Exp: time.Now().Add(time.Minute).Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}

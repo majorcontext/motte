@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/client"
@@ -123,7 +124,7 @@ func TestMergeGrantStaysInItsRepoAndCheckedKey(t *testing.T) {
 
 // mergeWithoutRefs signs a merge grant that names no refs, which Mint refuses to make.
 func mergeWithoutRefs(s *testserver.Server, repo string) string {
-	payload := base64.RawURLEncoding.EncodeToString(fmt.Appendf(nil, `{"kid":%q,"scope":"merge","repo":%q,"exp":%d}`, s.Operator.Kid, repo, s.Expire.Unix()))
+	payload := base64.RawURLEncoding.EncodeToString(fmt.Appendf(nil, `{"kid":%q,"scope":"merge","repo":%q,"exp":%d}`, s.Operator.Kid, repo, time.Now().Add(time.Minute).Unix()))
 	sign, _ := s.Operator.Key.Sign(grant.Context, []byte(payload))
 	return "mg1." + payload + "." + base64.RawURLEncoding.EncodeToString(sign)
 }

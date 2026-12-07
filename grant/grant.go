@@ -45,6 +45,24 @@ const (
 	MaxTokenBytes = 32 << 10
 )
 
+const (
+	ShortLife  = time.Minute
+	NodeLife   = time.Hour
+	AttachLife = 5 * time.Minute
+)
+
+const Skew = 30 * time.Second
+
+func MaxLife(s Scope) time.Duration {
+	switch s {
+	case ScopeNode:
+		return NodeLife
+	case ScopeAttach:
+		return AttachLife
+	}
+	return ShortLife
+}
+
 // Claims name what a bearer may do. Epoch is the claim epoch of the workspace
 // when the grant was minted. Subject is for traces and grants nothing.
 type Claims struct {
@@ -136,7 +154,24 @@ type Key struct {
 
 // Verifier accepts grants signed by one of its keys.
 type Verifier struct {
-	keys map[string]Key
+	keys        map[string]Key
+	importBound bool
+}
+
+func (v *Verifier) BoundImportLife() *Verifier {
+	v.importBound = true
+	return v
+}
+
+func (v *Verifier) tooLong(c Claims, now time.Time) bool {
+	if c.Scope == ScopeImport && !v.importBound {
+		return false
+	}
+	skew := Skew
+	if c.Scope == ScopeAttach {
+		skew = 0
+	}
+	return c.Exp-now.Unix() > int64((MaxLife(c.Scope)+skew)/time.Second)
 }
 
 func NewVerifier(keys ...Key) *Verifier {
@@ -148,7 +183,7 @@ func NewVerifier(keys ...Key) *Verifier {
 }
 
 // Verify returns the claims of token when a known key signed it, the scope is
-// allowed for that key, the claims are complete and now is before Exp.
+// allowed for that key, the claims are complete, now is before Exp and Exp is within MaxLife and Skew of now.
 func (v *Verifier) Verify(token string, now time.Time) (Claims, error) {
 	if len(token) > MaxTokenBytes {
 		return Claims{}, ErrGrant
@@ -171,7 +206,7 @@ func (v *Verifier) Verify(token string, now time.Time) (Claims, error) {
 	if !ok || err != nil || !key.Public.Verify(Context, []byte(payload), sig) {
 		return Claims{}, ErrGrant
 	}
-	if !slices.Contains(key.Scopes, c.Scope) || now.Unix() >= c.Exp || !c.valid() {
+	if !slices.Contains(key.Scopes, c.Scope) || now.Unix() >= c.Exp || v.tooLong(c, now) || !c.valid() {
 		return Claims{}, ErrGrant
 	}
 	return c, nil

@@ -135,13 +135,13 @@ func opFetchDelta(ctx context.Context, e *env, w *worker) (bool, error) {
 type httpGit struct {
 	hc          *http.Client
 	base        string
-	readTok     string
-	writeTok    string
+	readTok     func() string
+	writeTok    func() string
 	fetchBytes  atomic.Int64
 	pushCounter atomic.Int64
 }
 
-func newHTTPGit(url, path, read, write string) *httpGit {
+func newHTTPGit(url, path string, read, write func() string) *httpGit {
 	tr := &http.Transport{MaxIdleConnsPerHost: 256, MaxConnsPerHost: 0, IdleConnTimeout: 30 * time.Second}
 	return &httpGit{hc: &http.Client{Transport: tr}, base: url + "/git/native/" + path + ".git", readTok: read, writeTok: write}
 }
@@ -168,7 +168,7 @@ func (h *httpGit) fetchN(ctx context.Context, want, have string, partial bool) (
 	pw.Flush()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, h.base+"/git-upload-pack", &b)
 	req.Header.Set("Git-Protocol", "version=2")
-	req.Header.Set("Authorization", "Bearer "+h.readTok)
+	req.Header.Set("Authorization", "Bearer "+h.readTok())
 	req.Header.Set("Content-Type", "application/x-git-upload-pack-request")
 	resp, err := h.hc.Do(req)
 	if err != nil {
@@ -193,7 +193,7 @@ func (h *httpGit) push(ctx context.Context, ref, old, newSHA string, pack []byte
 	pw.Flush()
 	b.Write(pack)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, h.base+"/git-receive-pack", &b)
-	req.Header.Set("Authorization", "Bearer "+h.writeTok)
+	req.Header.Set("Authorization", "Bearer "+h.writeTok())
 	req.Header.Set("Content-Type", "application/x-git-receive-pack-request")
 	resp, err := h.hc.Do(req)
 	if err != nil {

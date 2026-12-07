@@ -269,7 +269,7 @@ func setup(ctx context.Context, f runFlags) (*env, error) {
 	}
 	e.read = e.sg.client(f.url, grant.ScopeRead)
 	e.merge = e.sg.client(f.url, grant.ScopeMerge)
-	e.http = newHTTPGit(f.url, m.Path, e.sg.mint(grant.ScopeRead), e.sg.mint(grant.ScopeWrite))
+	e.http = newHTTPGit(f.url, m.Path, e.sg.source(grant.ScopeRead), e.sg.source(grant.ScopeWrite))
 	for i := range f.casRefs {
 		name := "lt/cas/" + strconv.Itoa(i)
 		if err := e.ensureRef(ctx, name); err != nil {

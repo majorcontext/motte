@@ -80,7 +80,7 @@ func newLeaseBubble(t *testing.T) *leaseBubble {
 	go func() { _ = b.srv.Run(run); close(done) }()
 	b.stopServer = func() { cancel(); <-done; b.srv.Close() }
 	mint := func(s grant.Scope) string {
-		c := grant.Claims{Scope: s, Repo: repoText, Exp: time.Now().Add(time.Hour).Unix()}
+		c := grant.Claims{Scope: s, Repo: repoText, Exp: time.Now().Add(time.Minute).Unix()}
 		if s == grant.ScopeMerge {
 			c.Refs = []string{"*"}
 		}

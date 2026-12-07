@@ -24,13 +24,13 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
-	"github.com/majorcontext/motte/client"
+	"github.com/majorcontext/motte/grant"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/vfs/importer"
 	"github.com/majorcontext/motte/internal/vfs/materialize"
+	"github.com/majorcontext/motte/internal/vfs/nodegrant"
 	"github.com/majorcontext/motte/internal/vfs/store"
 	"github.com/majorcontext/motte/internal/vfs/tel"
-	"github.com/majorcontext/motte/volume"
 )
 
 var logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -78,11 +78,14 @@ func run() int {
 	return 0
 }
 
+const grantKeyUsage = `file with the JSON {"kid","key"} of a key that signs a new 60 second grant for each store call; key is a PKCS#8 PEM block of an ML-DSA-65 private key (from motte keygen). Needs -repo. Without it the command uses MOTTE_VFS_GRANT_URL with its bearer, else the static MOTTE_VFS_GRANT`
+
 // storeFlags are the flags both commands need to reach the store.
 type storeFlags struct {
 	api, commit                             string
 	workspace, repo, runtime, mountID, node string
 	epoch                                   uint64
+	keyFile                                 string
 }
 
 // telemetry names the mount in the spans and records of the command.
@@ -94,7 +97,8 @@ func (s *storeFlags) register(fl *flag.FlagSet) {
 	fl.StringVar(&s.api, "api", "", "store base URL")
 	fl.StringVar(&s.commit, "commit", "", "commit to serve")
 	fl.StringVar(&s.workspace, "workspace", "", "workspace ID, for telemetry")
-	fl.StringVar(&s.repo, "repo", "", "repo, for telemetry")
+	fl.StringVar(&s.repo, "repo", "", "repository text such as native:repo_X; with -grant-key-file it names the repository of the grants, else it is for telemetry")
+	fl.StringVar(&s.keyFile, "grant-key-file", "", grantKeyUsage)
 	fl.StringVar(&s.runtime, "runtime", "", "sandbox runtime, for telemetry")
 	fl.StringVar(&s.mountID, "mount-id", "", "mount ID, for telemetry")
 	fl.StringVar(&s.node, "node", os.Getenv("NODE_NAME"), "node name, for telemetry")
@@ -103,9 +107,12 @@ func (s *storeFlags) register(fl *flag.FlagSet) {
 
 // open returns the store client and the commit. The grant comes from the environment, so it stays out of the process list.
 func (s *storeFlags) open(mode string) (*store.HTTPStore, gitpack.SHA, error) {
-	grant := os.Getenv(volume.GrantEnv)
-	if s.api == "" || grant == "" {
-		return nil, gitpack.SHA{}, fmt.Errorf("-api and %s are required", volume.GrantEnv)
+	if s.api == "" {
+		return nil, gitpack.SHA{}, errors.New("-api is required")
+	}
+	grants, err := nodegrant.Resolve(s.keyFile, grant.ScopeRead, s.repo, os.Getenv)
+	if err != nil {
+		return nil, gitpack.SHA{}, err
 	}
 	sha, err := gitpack.ParseSHA(s.commit)
 	if err != nil {
@@ -115,7 +122,7 @@ func (s *storeFlags) open(mode string) (*store.HTTPStore, gitpack.SHA, error) {
 	if err != nil {
 		return nil, sha, err
 	}
-	return &store.HTTPStore{BaseURL: s.api, Grant: client.StaticGrant(grant), Client: &http.Client{Timeout: 2 * time.Minute}, Headers: headers, Tel: s.telemetry(mode)}, sha, nil
+	return &store.HTTPStore{BaseURL: s.api, Grant: grants, Client: &http.Client{Timeout: 2 * time.Minute}, Headers: headers, Tel: s.telemetry(mode)}, sha, nil
 }
 
 func runImport(ctx context.Context, args []string) error {
@@ -124,18 +131,23 @@ func runImport(ctx context.Context, args []string) error {
 	remote := fl.String("remote", "", "repository to fetch")
 	ref := fl.String("ref", "HEAD", "ref to import")
 	depth := fl.Int("depth", 1, "history depth; zero imports the whole history as packs of at most about 48 MiB and skips the ranges that the store holds")
+	repo := fl.String("repo", "", "repository text such as native:repo_X; required with -grant-key-file")
+	keyFile := fl.String("grant-key-file", "", grantKeyUsage)
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
-	grant := os.Getenv(volume.GrantEnv)
-	if *api == "" || *remote == "" || grant == "" {
-		return fmt.Errorf("-api, -remote and %s are required", volume.GrantEnv)
+	if *api == "" || *remote == "" {
+		return errors.New("-api and -remote are required")
+	}
+	grants, err := nodegrant.Resolve(*keyFile, grant.ScopeImport, *repo, os.Getenv)
+	if err != nil {
+		return err
 	}
 	headers, err := store.HeadersFromEnv()
 	if err != nil {
 		return err
 	}
-	st := &store.HTTPStore{BaseURL: *api, Grant: client.StaticGrant(grant), Client: &http.Client{Timeout: 5 * time.Minute}, Headers: headers}
+	st := &store.HTTPStore{BaseURL: *api, Grant: grants, Client: &http.Client{Timeout: 5 * time.Minute}, Headers: headers}
 	if *depth == 0 {
 		sha, stats, err := importer.ImportHistory(ctx, st, *remote, *ref, func(format string, args ...any) { logger.Info(fmt.Sprintf(format, args...)) })
 		if err != nil {

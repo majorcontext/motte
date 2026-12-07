@@ -45,6 +45,7 @@ type config struct {
 	s3           s3.Options
 	keys         []grant.Key
 	otlp         bool
+	importBound  bool
 	retention    time.Duration
 	oidc         *oidc.Config
 	oidcRules    identity.Rules
@@ -165,6 +166,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 			}
 			*v.to = d
 		}
+	}
+	switch getenv("MOTTE_ENFORCE_IMPORT_GRANT_LIFE") {
+	case "", "false":
+	case "true":
+		c.importBound = true
+	default:
+		return config{}, errors.New("MOTTE_ENFORCE_IMPORT_GRANT_LIFE must be true or false")
 	}
 	if text := getenv("MOTTE_WALK_REFS"); text != "" {
 		c.walkRefs = []string{}

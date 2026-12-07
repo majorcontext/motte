@@ -640,7 +640,7 @@ func (s *delShared) overtakenCreate(t *testing.T) {
 		first <- err
 	}()
 	<-g.entered
-	s.sw.skew.Store(int64(time.Minute))
+	s.sw.skew.Store(int64(20 * time.Second))
 	defer s.sw.skew.Store(0)
 	path, err := r.op.CreateRepoWithID(ctx, "id-again-repo", "w", "o1")
 	if err != nil {
