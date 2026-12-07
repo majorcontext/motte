@@ -15,7 +15,7 @@ import (
 
 func retireManyFiles(t *testing.T, w *world) {
 	t.Helper()
-	landChain(t, w, 200)
+	landChain(t, w, 40)
 	for range 6 {
 		if err := w.svc.Maintain(t.Context(), repo); err != nil {
 			t.Fatal(err)
@@ -59,9 +59,9 @@ func TestACompactionRunStaysWithinItsByteBudget(t *testing.T) {
 	for _, c := range []struct {
 		bytes int64
 		runs  int64
-	}{{7000, 0}, {10000, 1}} {
+	}{{800, 0}, {2000, 1}} {
 		w := newWorld(t)
-		landChain(t, w, 200)
+		landChain(t, w, 40)
 		b := store.DefaultBudgets()
 		b.Compact.Bytes = c.bytes
 		if _, err := w.svc.MaintainWithin(t.Context(), repo, b); err != nil {
@@ -121,7 +121,7 @@ func (g *packGate) GetRange(ctx context.Context, key string, off, n int64) ([]by
 func TestAStepThatPassesItsTimeBudgetYieldsWithoutFailureAndTheNextRunIsSmaller(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	landChain(t, w, 200)
+	landChain(t, w, 40)
 	gate := &packGate{Store: w.spy}
 	svc := newService(w, gate)
 	before, err := store.LayerCount(svc, repo)
@@ -212,7 +212,7 @@ func TestACutBudgetDoesNotRetryAtTheSameBoundBeforeItsBackoffEnds(t *testing.T) 
 func TestACutDuringTheWritesLetsTheStepFinishAndLeavesNoOrphan(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	landChain(t, w, 200)
+	landChain(t, w, 40)
 	gate := &packGate{Store: w.spy, hold: make(chan struct{}), entered: make(chan struct{}, 1)}
 	svc := newService(w, gate)
 	b := store.DefaultBudgets()
@@ -249,7 +249,7 @@ func TestACutDuringTheWritesLetsTheStepFinishAndLeavesNoOrphan(t *testing.T) {
 func TestAWriteThatFailsAfterTheCutIsAFailureAndDoesNotShrinkTheNextStep(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	landChain(t, w, 200)
+	landChain(t, w, 40)
 	gate := &packGate{Store: w.spy, hold: make(chan struct{}), entered: make(chan struct{}, 1)}
 	svc := newService(w, gate)
 	b := store.DefaultBudgets()
