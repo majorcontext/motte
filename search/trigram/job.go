@@ -96,15 +96,14 @@ type window struct {
 	notAfter time.Time
 }
 
-func (j *Job) layer(ctx context.Context, w window, tree string, docs search.Stream, tombs []string) (Layer, error) {
+func (j *Job) layer(ctx context.Context, w window, write func(ctx context.Context, key string) (Layer, error)) (Layer, error) {
 	key := j.NewKey()
 	if err := j.Pub.Retire(ctx, []string{key}); err != nil {
-		docs.Close()
 		return Layer{}, err
 	}
 	up, cancel := context.WithTimeout(ctx, w.notAfter.Sub(w.now()))
 	defer cancel()
-	l, err := j.Build.write(up, key, tree, docs, tombs)
+	l, err := write(up, key)
 	if w.now().After(w.notAfter) {
 		if rerr := j.Pub.Retire(ctx, []string{key}); rerr != nil {
 			return Layer{}, errors.Join(ErrDeadline, rerr)
@@ -203,40 +202,37 @@ func (j *Job) update(ctx context.Context, tree string, refGen int64, d *Damage) 
 			return out, err
 		}
 		next.Layers = append(slices.Clone(st.Layers), delta)
-		deltas := next.Layers[1:]
-		var bytes int64
-		for _, d := range deltas {
-			bytes += d.ID.Size
-		}
-		if len(deltas) >= lim.MergeAt || 8*bytes >= next.Layers[0].ID.Size {
-			merged, err := j.merge(ctx, win, tree, deltas, led)
+		act := lim.Check(next)
+		if act == Merge {
+			deltas := next.Layers[1:]
+			merged, err := j.layer(ctx, win, func(ctx context.Context, key string) (Layer, error) {
+				return j.Build.Merge(ctx, key, tree, deltas)
+			})
 			if err != nil {
 				return out, err
 			}
-			for _, d := range deltas {
-				retired = append(retired, d.Key)
-			}
+			retired = keysOf(deltas)
 			next.Layers = []Layer{next.Layers[0], merged}
 			out.Merged = true
+			act = lim.Check(next)
 		}
-		for _, d := range next.Layers[1:] {
-			base = base || 2*d.ID.Size > next.Layers[0].ID.Size
-		}
-		if base {
+		if act == Rebuild {
 			for _, d := range next.Layers[1:] {
 				if !slices.Contains(retired, d.Key) {
 					retired = append(retired, d.Key)
 				}
 			}
-			out.Merged = false
+			base, out.Merged = true, false
 		}
 	}
 	if base {
-		docs, err := j.Tree.Files(ctx, tree)
-		if err != nil {
-			return out, err
-		}
-		l, err := j.layer(ctx, win, tree, docs, nil)
+		l, err := j.layer(ctx, win, func(ctx context.Context, key string) (Layer, error) {
+			docs, err := j.Tree.Files(ctx, tree)
+			if err != nil {
+				return Layer{}, err
+			}
+			return j.Build.Write(ctx, key, tree, docs, nil)
+		})
 		if err != nil {
 			return out, err
 		}
@@ -270,68 +266,9 @@ func (j *Job) delta(ctx context.Context, win window, tree string, changes []Chan
 			docs = append(docs, *c.Cand)
 		}
 	}
-	return j.layer(ctx, win, tree, &sliceStream{rest: docs}, tombs)
-}
-
-func (j *Job) merge(ctx context.Context, win window, tree string, deltas []Layer, led *ledger) (Layer, error) {
-	decided := map[string]*search.Candidate{}
-	if err := led.take(mtsx.MaxBlock); err != nil {
-		return Layer{}, err
-	}
-	for i := len(deltas) - 1; i >= 0; i-- {
-		r, err := open(ctx, j.Build.Store, deltas[i], led, nil)
-		if err != nil {
-			return Layer{}, err
-		}
-		decide := func(p string, c *search.Candidate) error {
-			if _, ok := decided[p]; ok {
-				return nil
-			}
-			if err := led.take(int64(len(p))*2 + 128); err != nil {
-				return err
-			}
-			decided[p] = c
-			return nil
-		}
-		for b := range r.DocBlocks() {
-			docs, err := r.DocBlock(b)
-			if err != nil {
-				return Layer{}, err
-			}
-			for _, d := range docs {
-				c := candidateOf(d)
-				if err := decide(d.Path, &c); err != nil {
-					return Layer{}, err
-				}
-			}
-		}
-		for b := range r.TombBlocks() {
-			paths, err := r.TombBlock(b)
-			if err != nil {
-				return Layer{}, err
-			}
-			for _, p := range paths {
-				if err := decide(p, nil); err != nil {
-					return Layer{}, err
-				}
-			}
-		}
-	}
-	if err := led.take(int64(len(decided)) * changeCost); err != nil {
-		return Layer{}, err
-	}
-	tombs := make([]string, 0, len(decided))
-	for p := range decided {
-		tombs = append(tombs, p)
-	}
-	slices.Sort(tombs)
-	docs := make([]search.Candidate, 0, len(tombs))
-	for _, p := range tombs {
-		if c := decided[p]; c != nil {
-			docs = append(docs, *c)
-		}
-	}
-	return j.layer(ctx, win, tree, &sliceStream{rest: docs}, tombs)
+	return j.layer(ctx, win, func(ctx context.Context, key string) (Layer, error) {
+		return j.Build.Write(ctx, key, tree, &sliceStream{rest: docs}, tombs)
+	})
 }
 
 func keysOf(ls []Layer) []string {

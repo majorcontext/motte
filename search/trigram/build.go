@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/majorcontext/motte/mtsx"
 	"github.com/majorcontext/motte/search"
@@ -44,7 +45,11 @@ func rootOf(tree string) ([20]byte, error) {
 	return r, nil
 }
 
-func (b *Builder) write(ctx context.Context, key, tree string, docs search.Stream, tombs []string) (Layer, error) {
+// Write writes under key the layer of tree that holds docs and tombs, each in strictly increasing path order, reading
+// the content of each searched document through Blobs. Names counts the distinct paths of both. A layer that no
+// state names is the caller's to delete: a writer records key as retired before it writes, so that a failed or
+// abandoned write is collected.
+func (b *Builder) Write(ctx context.Context, key, tree string, docs search.Stream, tombs []string) (Layer, error) {
 	defer docs.Close()
 	root, err := rootOf(tree)
 	if err != nil {
@@ -129,7 +134,7 @@ func (b *Builder) doc(w *mtsx.Writer, c search.Candidate, body []byte, read bool
 }
 
 func (b *Builder) feed(ctx context.Context, w *mtsx.Writer, docs search.Stream, tombs []string) (int, error) {
-	docsN := 0
+	names, t := 0, 0
 	for {
 		win, err := docs.Next(ctx)
 		if err != nil {
@@ -138,17 +143,25 @@ func (b *Builder) feed(ctx context.Context, w *mtsx.Writer, docs search.Stream, 
 		if len(win) == 0 {
 			break
 		}
-		docsN += len(win)
+		for _, c := range win {
+			for t < len(tombs) && tombs[t] < c.Path {
+				t, names = t+1, names+1
+			}
+			if t < len(tombs) && tombs[t] == c.Path {
+				t++
+			}
+			names++
+		}
 		if err := b.window(ctx, w, win); err != nil {
 			return 0, err
 		}
 	}
-	for _, t := range tombs {
-		if err := w.Tomb(t); err != nil {
+	for _, p := range tombs {
+		if err := w.Tomb(p); err != nil {
 			return 0, err
 		}
 	}
-	return max(docsN, len(tombs)), nil
+	return names + len(tombs) - t, nil
 }
 
 func (b *Builder) window(ctx context.Context, w *mtsx.Writer, win []search.Candidate) error {
@@ -193,4 +206,69 @@ func (b *Builder) window(ctx context.Context, w *mtsx.Writer, win []search.Candi
 		}
 	}
 	return skip(len(win))
+}
+
+// Merge writes under key one delta that holds the paths of deltas, oldest first, each as the newest of them names it,
+// with the content read again through Blobs.
+func (b *Builder) Merge(ctx context.Context, key, tree string, deltas []Layer) (Layer, error) {
+	led := &ledger{charge: b.Charge}
+	defer led.release()
+	decided := map[string]*search.Candidate{}
+	if err := led.take(mtsx.MaxBlock); err != nil {
+		return Layer{}, err
+	}
+	for i := len(deltas) - 1; i >= 0; i-- {
+		r, err := open(ctx, b.Store, deltas[i], led, nil)
+		if err != nil {
+			return Layer{}, err
+		}
+		decide := func(p string, c *search.Candidate) error {
+			if _, ok := decided[p]; ok {
+				return nil
+			}
+			if err := led.take(int64(len(p))*2 + 128); err != nil {
+				return err
+			}
+			decided[p] = c
+			return nil
+		}
+		for b := range r.DocBlocks() {
+			docs, err := r.DocBlock(b)
+			if err != nil {
+				return Layer{}, err
+			}
+			for _, d := range docs {
+				c := candidateOf(d)
+				if err := decide(d.Path, &c); err != nil {
+					return Layer{}, err
+				}
+			}
+		}
+		for b := range r.TombBlocks() {
+			paths, err := r.TombBlock(b)
+			if err != nil {
+				return Layer{}, err
+			}
+			for _, p := range paths {
+				if err := decide(p, nil); err != nil {
+					return Layer{}, err
+				}
+			}
+		}
+	}
+	if err := led.take(int64(len(decided)) * changeCost); err != nil {
+		return Layer{}, err
+	}
+	tombs := make([]string, 0, len(decided))
+	for p := range decided {
+		tombs = append(tombs, p)
+	}
+	slices.Sort(tombs)
+	docs := make([]search.Candidate, 0, len(tombs))
+	for _, p := range tombs {
+		if c := decided[p]; c != nil {
+			docs = append(docs, *c)
+		}
+	}
+	return b.Write(ctx, key, tree, &sliceStream{rest: docs}, tombs)
 }
