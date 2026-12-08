@@ -67,6 +67,7 @@ type config struct {
 	// walkRefs are the refs whose commit walk the service computes after each move; nil means the default branch.
 	walkRefs []string
 	search   bool
+	native   func(store.Repo) bool
 
 	searchScratch    string
 	searchScratchMiB int
@@ -104,6 +105,7 @@ type config struct {
 //	MOTTE_COMPACTION       deprecated: true is on and false is pause
 //	MOTTE_COMPACTION_INTERVAL  wait between maintenance passes, a Go duration, default 30s
 //	MOTTE_COMPACTION_GRACE     how long a retired file stays before deletion, a Go duration, default 1h
+//	MOTTE_NATIVE_PACK          experimental; off (default), on, or repos:<repo>,<repo>; the repositories whose writes make native pack layers
 //	MOTTE_SEARCH               experimental; on or off (default); on registers POST /v1/vcs/search and builds the search index
 //	MOTTE_SEARCH_SCRATCH       directory of the scratch files of a search index job, default the temporary directory
 //	MOTTE_SEARCH_SCRATCH_MIB   most scratch bytes of one search index job, in MiB, default 2048
@@ -191,6 +193,11 @@ func loadConfig(getenv func(string) string) (config, error) {
 	default:
 		return config{}, errors.New("MOTTE_SEARCH must be on or off")
 	}
+	native, err := parseNative(getenv("MOTTE_NATIVE_PACK"))
+	if err != nil {
+		return config{}, err
+	}
+	c.native = native
 	c.searchScratch = getenv("MOTTE_SEARCH_SCRATCH")
 	if text := getenv("MOTTE_SEARCH_SCRATCH_MIB"); text != "" {
 		n, err := strconv.Atoi(text)
@@ -393,3 +400,25 @@ func parseKeys(text string) ([]grant.Key, error) {
 }
 
 func getenv(k string) string { return os.Getenv(k) }
+
+func parseNative(text string) (func(store.Repo) bool, error) {
+	bad := errors.New("MOTTE_NATIVE_PACK must be off, on, or repos: and a comma-separated list of repositories")
+	switch list, ok := strings.CutPrefix(text, "repos:"); {
+	case text == "" || text == "off":
+		return nil, nil
+	case text == "on":
+		return func(store.Repo) bool { return true }, nil
+	case !ok:
+		return nil, bad
+	default:
+		set := map[store.Repo]bool{}
+		for item := range strings.SplitSeq(list, ",") {
+			r, err := store.ParseRepo(item)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %q: %v", bad, item, err)
+			}
+			set[r] = true
+		}
+		return func(r store.Repo) bool { return set[r] }, nil
+	}
+}

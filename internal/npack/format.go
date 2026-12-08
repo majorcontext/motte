@@ -51,6 +51,7 @@ type Info struct {
 	SHA256        [32]byte
 	TrailerSHA256 [32]byte
 	Objects       int
+	FilterLen     int64
 }
 
 type fence struct {

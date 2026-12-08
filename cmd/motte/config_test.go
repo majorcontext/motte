@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/signing"
 )
 
@@ -51,6 +52,12 @@ func TestLoadConfigChoosesBackendsAndRefusesUnknownOnes(t *testing.T) {
 		"import life bad":      {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_ENFORCE_IMPORT_GRANT_LIFE": "yes"}, false},
 		"walk refs set":        {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_WALK_REFS": "main, dev"}, true},
 		"walk refs off":        {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_WALK_REFS": "off"}, true},
+		"native on":            {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_NATIVE_PACK": "on"}, true},
+		"native repos":         {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_NATIVE_PACK": "repos:native:repo_a,gh:o/n"}, true},
+		"native bad":           {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_NATIVE_PACK": "maybe"}, false},
+		"native no repos":      {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_NATIVE_PACK": "repos:"}, false},
+		"native empty item":    {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_NATIVE_PACK": "repos:native:repo_a,"}, false},
+		"native bad repo":      {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_NATIVE_PACK": "repos:bad"}, false},
 		"search on":            {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_SEARCH": "on"}, true},
 		"search bad":           {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_SEARCH": "yes"}, false},
 		"search scratch":       {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_SEARCH_SCRATCH": "/s", "MOTTE_SEARCH_SCRATCH_MIB": "512"}, true},
@@ -194,5 +201,15 @@ func TestTheGraceOfRetiredFilesIsAtLeastTwiceTheLongestRead(t *testing.T) {
 		if _, err := loadConfig(func(k string) string { return env[k] }); (err == nil) != ok {
 			t.Errorf("grace %q: error = %v, want ok = %v", grace, err, ok)
 		}
+	}
+}
+
+func TestNativeWritesSelectTheListedRepositories(t *testing.T) {
+	t.Parallel()
+	on, err := parseNative("repos:native:repo_a,gh:o/n")
+	a, _ := store.ParseRepo("native:repo_a")
+	b, _ := store.ParseRepo("native:repo_b")
+	if off, _ := parseNative("off"); err != nil || !on(a) || on(b) || off != nil {
+		t.Errorf("selection of repo_a %v, of repo_b %v, off %v, %v", on(a), on(b), off != nil, err)
 	}
 }

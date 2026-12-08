@@ -76,7 +76,7 @@ startupProbe:
 resources:
   requests:
     cpu: 100m
-    memory: 1856Mi
+    memory: 1866Mi
 
 nodeSelector: {}
 tolerations: []

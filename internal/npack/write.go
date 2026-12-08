@@ -5,10 +5,11 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"hash"
 	"io"
 	"slices"
+	"strconv"
+	"unsafe"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -17,23 +18,84 @@ import (
 )
 
 var (
-	encoder, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderCRC(false),
-		zstd.WithEncoderConcurrency(1))
+	encoder   = newEncoder()
 	ErrKind   = errors.New("npack: unknown object kind")
 	ErrClosed = errors.New("npack: the writer is closed")
 	ErrSize   = errors.New("npack: the reader does not hold the stated number of bytes")
 )
+
+func newEncoder() *zstd.Encoder {
+	e, _ := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderCRC(false),
+		zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(ChunkSize))
+	return e
+}
 
 type WriterOptions struct {
 	Have       func(gitpack.SHA) bool
 	Generation func(gitpack.SHA) uint32
 	NoFilter   bool
 	NoGraph    bool
+	Plan       *Plan
 }
+
+const (
+	CodecBytes   = 10 << 20
+	seenBytes    = 64
+	writeSlack   = 1 << 20
+	fuseAttempts = 64
+)
+
+type Plan struct {
+	entries, data, recipes, largest int64
+}
+
+func (p *Plan) Add(size int64) {
+	p.data += size
+	if size > ChunkSize {
+		n := int64(chunkCount(uint64(size)))
+		p.entries += n + 1
+		p.recipes += 20 * n
+		p.largest = max(p.largest, ChunkSize)
+		return
+	}
+	p.entries++
+	p.largest = max(p.largest, size)
+}
+
+func (p *Plan) Entries() int { return int(p.entries) }
+
+func (p *Plan) FileBytes() int64 {
+	fences := (p.entries + PageEntries - 1) / PageEntries
+	return HeaderSize + p.data + p.recipes + p.entries*EntrySize + fences*FenceSize + fuseBound(int(p.entries)) + TrailerSize
+}
+
+func (p *Plan) WriteBytes() int64 {
+	e := p.entries
+	slots := fuseSlots(int(e))
+	fuse := 8*e + slots*(1+4+8) + 8*(slots+3*e) + 16*e + fuseBound(int(e))
+	scratch := zstdBound(p.largest) + p.largest + p.recipes
+	if p.recipes > 0 {
+		scratch += ChunkSize
+	}
+	dir := (e+PageEntries-1)/PageEntries*FenceSize + PageEntries*EntrySize
+	return p.FileBytes() + e*(int64(unsafe.Sizeof(Entry{}))+seenBytes) + fuse + scratch + dir + writeSlack
+}
+
+func zstdBound(n int64) int64 { return n + n/128 + 1024 }
 
 type Writer struct {
 	w       io.Writer
 	sum     hash.Hash
+	idh     hash.Hash
+	objh    hash.Hash
+	hdr     []byte
+	dig     []byte
+	one     []byte
+	chunk   []byte
+	recipe  []byte
+	z       []byte
+	verify  []byte
+	attempt int
 	off     uint64
 	entries []Entry
 	seen    map[gitpack.SHA]struct{}
@@ -47,8 +109,15 @@ type Writer struct {
 }
 
 func NewWriter(w io.Writer, opt WriterOptions) *Writer {
-	x := &Writer{w: w, sum: sha256.New(), seen: map[gitpack.SHA]struct{}{}, have: opt.Have, gen: opt.Generation,
-		filter: !opt.NoFilter, graph: !opt.NoGraph}
+	var plan Plan
+	if opt.Plan != nil {
+		plan = *opt.Plan
+	}
+	x := &Writer{w: w, sum: sha256.New(), idh: sha1.New(), objh: sha1.New(), hdr: make([]byte, 0, 32),
+		dig: make([]byte, 0, sha1.Size), one: make([]byte, 1), entries: make([]Entry, 0, plan.entries),
+		seen: make(map[gitpack.SHA]struct{}, plan.entries), z: make([]byte, 0, zstdBound(plan.largest)),
+		verify: make([]byte, 0, plan.largest), recipe: make([]byte, 0, plan.recipes), have: opt.Have, gen: opt.Generation,
+		filter: !opt.NoFilter, graph: !opt.NoGraph, attempt: fuseAttempts}
 	x.write(header())
 	return x
 }
@@ -84,7 +153,7 @@ func (w *Writer) Add(kind gitpack.Type, body []byte) (gitpack.SHA, error) {
 	if len(body) > ChunkSize {
 		return w.AddReader(kind, int64(len(body)), bytes.NewReader(body))
 	}
-	oid := gitpack.Hash(kind, body)
+	oid := w.hash(kind, body)
 	if _, ok := w.seen[oid]; ok {
 		return oid, w.err
 	}
@@ -103,36 +172,53 @@ func (w *Writer) AddReader(kind gitpack.Type, size int64, r io.Reader) (gitpack.
 	}
 	if size <= ChunkSize {
 		body := make([]byte, size)
-		if err := readExact(r, body, true); err != nil {
+		if err := w.readExact(r, body, true); err != nil {
 			return gitpack.SHA{}, err
 		}
 		return w.Add(kind, body)
 	}
-	h := sha1.New()
-	fmt.Fprintf(h, "%s %d\x00", kind, size)
+	h := w.objh
+	h.Reset()
+	h.Write(w.header(kind, size))
 	n := chunkCount(uint64(size))
-	recipe := make([]byte, 0, 20*n)
-	buf := make([]byte, ChunkSize)
+	if w.chunk == nil {
+		w.chunk = make([]byte, ChunkSize)
+	}
+	recipe := slices.Grow(w.recipe[:0], int(20*n))
 	for c := range n {
-		chunk := buf[:min(ChunkSize, uint64(size)-c*ChunkSize)]
-		if err := readExact(r, chunk, c == n-1); err != nil {
+		chunk := w.chunk[:min(ChunkSize, uint64(size)-c*ChunkSize)]
+		if err := w.readExact(r, chunk, c == n-1); err != nil {
 			return gitpack.SHA{}, err
 		}
 		h.Write(chunk)
-		cid := gitpack.Hash(gitpack.Blob, chunk)
+		cid := w.hash(gitpack.Blob, chunk)
 		recipe = append(recipe, cid[:]...)
 		if _, ok := w.seen[cid]; !ok && (c == 0 || w.have == nil || !w.have(cid)) {
 			w.direct(cid, gitpack.Blob, chunk)
 		}
 	}
-	oid := gitpack.SHA(h.Sum(nil))
+	w.recipe = recipe
+	oid := gitpack.SHA(h.Sum(w.dig[:0]))
 	if _, ok := w.seen[oid]; !ok {
 		w.record(Entry{OID: oid, Logical: uint64(size), Kind: kind, Rep: Concat}, recipe)
 	}
 	return oid, w.err
 }
 
-func readExact(r io.Reader, b []byte, last bool) error {
+func (w *Writer) header(kind gitpack.Type, size int64) []byte {
+	w.hdr = append(append(w.hdr[:0], kind.String()...), ' ')
+	w.hdr = append(strconv.AppendInt(w.hdr, size, 10), 0)
+	return w.hdr
+}
+
+func (w *Writer) hash(kind gitpack.Type, body []byte) gitpack.SHA {
+	w.idh.Reset()
+	w.idh.Write(w.header(kind, int64(len(body))))
+	w.idh.Write(body)
+	return gitpack.SHA(w.idh.Sum(w.dig[:0]))
+}
+
+func (w *Writer) readExact(r io.Reader, b []byte, last bool) error {
 	for n := 0; n < len(b); {
 		m, err := r.Read(b[n:])
 		n += m
@@ -147,7 +233,7 @@ func readExact(r io.Reader, b []byte, last bool) error {
 		}
 	}
 	for last {
-		m, err := r.Read(make([]byte, 1))
+		m, err := r.Read(w.one)
 		switch {
 		case m > 0:
 			return ErrSize
@@ -163,10 +249,14 @@ func readExact(r io.Reader, b []byte, last bool) error {
 
 func (w *Writer) direct(oid gitpack.SHA, kind gitpack.Type, body []byte) {
 	e := Entry{OID: oid, Logical: uint64(len(body)), Kind: kind, Rep: Raw}
-	z := encoder.EncodeAll(body, nil)
+	z := encoder.EncodeAll(body, w.z[:0])
+	w.z = z
 	if saved := len(body) - len(z); saved >= 64 && saved >= len(body)/16 {
-		back, err := decode(z, uint64(len(body)))
-		if err != nil || gitpack.Hash(kind, back) != oid {
+		back, err := decodeInto(z, uint64(len(body)), w.verify[:0])
+		if cap(back) > cap(w.verify) {
+			w.verify = back
+		}
+		if err != nil || w.hash(kind, back) != oid {
 			w.err = errors.New("npack: a compressed record does not rebuild its object")
 			return
 		}
@@ -206,13 +296,15 @@ func (w *Writer) Close() (Info, error) {
 				keys = append(keys, k)
 			}
 		}
-		region := buildFuse(keys)
-		filterOff, filterLen = w.off, uint64(len(region))
-		w.write(region)
+		if region := buildFuse(keys, w.attempt); region != nil {
+			filterOff, filterLen = w.off, uint64(len(region))
+			w.write(region)
+		}
 	}
-	var dir []byte
+	dir := make([]byte, 0, (len(w.entries)+PageEntries-1)/PageEntries*FenceSize)
+	buf := make([]byte, PageEntries*EntrySize)
 	for p := range slices.Chunk(w.entries, PageEntries) {
-		page := make([]byte, len(p)*EntrySize)
+		page := buf[:len(p)*EntrySize]
 		for i := range p {
 			p[i].put(page[i*EntrySize:])
 		}
@@ -231,7 +323,7 @@ func (w *Writer) Close() (Info, error) {
 	if w.err != nil {
 		return Info{}, w.err
 	}
-	info := Info{Length: int64(w.off), TrailerSHA256: sum256(tb), Objects: len(w.entries)}
-	copy(info.SHA256[:], w.sum.Sum(nil))
+	info := Info{Length: int64(w.off), TrailerSHA256: sum256(tb), Objects: len(w.entries), FilterLen: int64(filterLen)}
+	w.sum.Sum(info.SHA256[:0])
 	return info, nil
 }

@@ -46,14 +46,26 @@ func fuseShape(n int) (segLen, segCnt uint64) {
 	return segLen, segCnt
 }
 
-func buildFuse(keys []uint64) []byte {
+func fuseSlots(n int) int64 {
+	segLen, segCnt := fuseShape(n)
+	return int64((segCnt + fuseAttempts/16 + 2) * segLen)
+}
+
+func fuseBound(n int) int64 { return fuseHead + fuseSlots(n) + 32 }
+
+func buildFuse(keys []uint64, attempts int) []byte {
 	segLen, segCnt := fuseShape(len(keys))
-	for attempt := uint64(1); ; attempt++ {
+	slots := fuseSlots(len(keys))
+	sc := &peelScratch{fp: make([]byte, slots), count: make([]uint32, slots), xor: make([]uint64, slots),
+		queue: make([]uint64, 0, slots+3*int64(len(keys))), order: make([]peelStep, 0, len(keys))}
+	for attempt := uint64(1); attempt <= uint64(attempts); attempt++ {
 		if attempt%16 == 0 {
 			segCnt++
 		}
-		f := &fuse{seed: murmur64(attempt), segLen: segLen, segCnt: segCnt, fp: make([]byte, (segCnt+2)*segLen)}
-		if f.peel(keys) {
+		n := (segCnt + 2) * segLen
+		f := &fuse{seed: murmur64(attempt), segLen: segLen, segCnt: segCnt, fp: sc.fp[:n]}
+		clear(f.fp)
+		if f.peel(keys, sc) {
 			b := make([]byte, fuseHead, fuseHead+len(f.fp)+32)
 			le.PutUint64(b, f.seed)
 			le.PutUint32(b[8:], uint32(segLen))
@@ -63,11 +75,23 @@ func buildFuse(keys []uint64) []byte {
 			return append(b, s[:]...)
 		}
 	}
+	return nil
 }
 
-func (f *fuse) peel(keys []uint64) bool {
-	count := make([]uint32, len(f.fp))
-	xor := make([]uint64, len(f.fp))
+type peelStep struct{ slot, hash uint64 }
+
+type peelScratch struct {
+	fp    []byte
+	count []uint32
+	xor   []uint64
+	queue []uint64
+	order []peelStep
+}
+
+func (f *fuse) peel(keys []uint64, sc *peelScratch) bool {
+	count, xor := sc.count[:len(f.fp)], sc.xor[:len(f.fp)]
+	clear(count)
+	clear(xor)
 	for _, k := range keys {
 		h, s := f.slots(k)
 		for _, i := range s {
@@ -75,14 +99,13 @@ func (f *fuse) peel(keys []uint64) bool {
 			xor[i] ^= h
 		}
 	}
-	var queue []uint64
+	queue := sc.queue[:0]
 	for i, c := range count {
 		if c == 1 {
 			queue = append(queue, uint64(i))
 		}
 	}
-	type step struct{ slot, hash uint64 }
-	order := make([]step, 0, len(keys))
+	order := sc.order[:0]
 	for len(queue) > 0 {
 		i := queue[len(queue)-1]
 		queue = queue[:len(queue)-1]
@@ -90,7 +113,7 @@ func (f *fuse) peel(keys []uint64) bool {
 			continue
 		}
 		h := xor[i]
-		order = append(order, step{i, h})
+		order = append(order, peelStep{i, h})
 		_, s := f.slotsOfHash(h)
 		for _, j := range s {
 			count[j]--

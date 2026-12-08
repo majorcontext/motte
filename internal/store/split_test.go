@@ -14,10 +14,11 @@ import (
 
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/midx"
+	"github.com/majorcontext/motte/internal/store"
 )
 
-func (w *world) classes() (out []string) {
-	row, err := w.meta.Manifest(w.t.Context(), repo.String())
+func (w *world) classes(in ...store.Repo) (out []string) {
+	row, err := w.meta.Manifest(w.t.Context(), append(in, repo)[0].String())
 	if err != nil {
 		w.t.Fatal(err)
 	}
