@@ -155,10 +155,8 @@ func (s *Service) graph(ctx context.Context, prefix string, e midx.Entry) (*midx
 		s.ihits.Add(1)
 		return g.(*midx.Graph), nil
 	}
-	ch := s.loads.DoChan(ck, func() (any, error) {
+	ch := s.shared(ctx, ck, layerLoadTimeout, func(load context.Context) (any, error) {
 		s.imisses.Add(1)
-		load, cancel := context.WithTimeout(context.WithoutCancel(ctx), layerLoadTimeout)
-		defer cancel()
 		if e.GraphSize <= 0 {
 			return nil, midx.ErrCorruptGraph
 		}

@@ -53,6 +53,20 @@ func (m slowMeta) Manifest(ctx context.Context, repo string) (meta.Manifest, err
 	return m.Store.Manifest(ctx, repo)
 }
 
+type slowRanges struct {
+	bucket.Store
+	hook *atomic.Pointer[func(context.Context)]
+}
+
+func (b slowRanges) Unwrap() bucket.Store { return b.Store }
+
+func (b slowRanges) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	if h := b.hook.Load(); h != nil {
+		(*h)(ctx)
+	}
+	return b.Store.GetRange(ctx, key, off, n)
+}
+
 // leaseBubble is a server whose writes of objects run a hook, with the commits root, c1 and c2, and main at c1.
 type leaseBubble struct {
 	t          *testing.T
@@ -60,7 +74,10 @@ type leaseBubble struct {
 	meta       *sqlite.Store
 	hook       *atomic.Pointer[func(context.Context)]
 	manifest   *atomic.Pointer[func(context.Context)]
+	ranges     *atomic.Pointer[func(context.Context)]
 	merge      *client.Client
+	cfg        server.Config
+	mint       func(grant.Scope) string
 	root, c1   string
 	c2         string
 	stopServer func()
@@ -83,17 +100,18 @@ func newLeaseBubble(t *testing.T) *leaseBubble {
 		t.Fatal(err)
 	}
 	pub := key.Public()
-	b := &leaseBubble{t: t, meta: db, hook: new(atomic.Pointer[func(context.Context)]), manifest: new(atomic.Pointer[func(context.Context)])}
-	b.srv = server.New(server.Config{
-		Meta: slowMeta{db, b.manifest}, Bucket: slowBucket{root.Bucket("motte"), b.hook}, WalkRefs: []string{}, Events: server.EventsConfig{Instance: "a"},
+	b := &leaseBubble{t: t, meta: db, hook: new(atomic.Pointer[func(context.Context)]), manifest: new(atomic.Pointer[func(context.Context)]), ranges: new(atomic.Pointer[func(context.Context)])}
+	b.cfg = server.Config{
+		Meta: slowMeta{db, b.manifest}, Bucket: slowBucket{slowRanges{root.Bucket("motte"), b.ranges}, b.hook}, WalkRefs: []string{}, Events: server.EventsConfig{Instance: "a"},
 		Lands:    server.LandsConfig{Lease: batchLease, Poll: time.Second, Timeout: 30 * time.Second},
-		Verifier: grant.NewVerifier(grant.Key{Kid: "cp", Public: pub, Scopes: []grant.Scope{grant.ScopeImport, grant.ScopeMerge}}),
-	})
+		Verifier: grant.NewVerifier(grant.Key{Kid: "cp", Public: pub, Scopes: []grant.Scope{grant.ScopeImport, grant.ScopeMerge, grant.ScopeRead}}),
+	}
+	b.srv = server.New(b.cfg)
 	run, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { _ = b.srv.Run(run); close(done) }()
 	b.stopServer = func() { cancel(); <-done; b.srv.Close() }
-	mint := func(s grant.Scope) string {
+	b.mint = func(s grant.Scope) string {
 		c := grant.Claims{Scope: s, Repo: repoText, Exp: time.Now().Add(time.Minute).Unix()}
 		if s == grant.ScopeMerge {
 			c.Refs = []string{"*"}
@@ -110,11 +128,11 @@ func newLeaseBubble(t *testing.T) *leaseBubble {
 	b.c2 = o.commit(map[string]string{"f2": "2"}, "", "two", b.root)
 	pack, idx, _ := gitpack.Build(o.objs)
 	sum := sha256.Sum256(pack)
-	if err := importPack(b.srv.Handler(), mint(grant.ScopeImport), hex.EncodeToString(sum[:]), idx, pack); err != nil {
+	if err := importPack(b.srv.Handler(), b.mint(grant.ScopeImport), hex.EncodeToString(sum[:]), idx, pack); err != nil {
 		t.Fatal(err)
 	}
 	h := b.srv.Handler()
-	b.merge = client.New("http://motte.invalid", client.StaticGrant(mint(grant.ScopeMerge)), client.WithHTTPClient(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+	b.merge = client.New("http://motte.invalid", client.StaticGrant(b.mint(grant.ScopeMerge)), client.WithHTTPClient(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, r)
 		return rec.Result(), nil
@@ -189,6 +207,54 @@ func TestALandReturnsAfterItsWarmReadsEnd(t *testing.T) {
 		if n := running.Load(); n != 0 {
 			t.Errorf("%d warm reads of a land ran after the land returned, want 0", n)
 		}
+		b.stopServer()
+	})
+}
+
+func TestCloseEndsASharedLoadThatItsRequestLeft(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		b := newLeaseBubble(t)
+		replica := server.New(b.cfg)
+		h := replica.Handler()
+		read := client.New("http://motte.invalid", client.StaticGrant(b.mint(grant.ScopeRead)), client.WithHTTPClient(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, r)
+			return rec.Result(), nil
+		})}))
+		var running atomic.Int32
+		started := make(chan struct{}, 1)
+		hold := func(ctx context.Context) {
+			running.Add(1)
+			defer running.Add(-1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Minute):
+			}
+		}
+		b.ranges.Store(&hold)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = read.Object(ctx, b.c2)
+		}()
+		select {
+		case <-started:
+		case <-time.After(time.Hour):
+			t.Fatal("the read of the replica made no bucket read")
+		}
+		cancel()
+		<-done
+		replica.Close()
+		if n := running.Load(); n != 0 {
+			t.Errorf("%d bucket reads of a shared load ran after Close returned, want 0", n)
+		}
+		b.ranges.Store(nil)
 		b.stopServer()
 	})
 }

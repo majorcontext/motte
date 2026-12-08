@@ -375,10 +375,8 @@ func (s *Service) nativeGraph(ctx context.Context, prefix string, e midx.Entry) 
 		s.ihits.Add(1)
 		return g.(*npack.Graph), nil
 	}
-	ch := s.loads.DoChan(ck, func() (any, error) {
+	ch := s.shared(ctx, ck, layerLoadTimeout, func(load context.Context) (any, error) {
 		s.imisses.Add(1)
-		load, cancel := context.WithTimeout(context.WithoutCancel(ctx), layerLoadTimeout)
-		defer cancel()
 		h, err := s.layer(load, prefix, e)
 		if errors.Is(err, ErrInvalid) {
 			return nil, midx.ErrCorruptGraph

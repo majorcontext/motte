@@ -45,10 +45,8 @@ func (s *Service) layer(ctx context.Context, prefix string, e midx.Entry) (*laye
 		s.ihits.Add(1)
 		return h.(*layerH), nil
 	}
-	ch := s.loads.DoChan(key, func() (any, error) {
+	ch := s.shared(ctx, key, layerLoadTimeout, func(load context.Context) (any, error) {
 		s.imisses.Add(1)
-		load, cancel := context.WithTimeout(context.WithoutCancel(ctx), layerLoadTimeout)
-		defer cancel()
 		if e.IsNative() {
 			h, size, release, err := s.loadNative(load, key, e)
 			if err != nil {
@@ -228,9 +226,7 @@ const defaultWarmChunk = 128
 // warmLayer reads the record region of a directory layer into the index cache in a few concurrent reads. Requests that
 // ask for it together share one flight, which no single request cancels.
 func (s *Service) warmLayer(ctx context.Context, h *layerH, l *dirLayer) error {
-	ch := s.loads.DoChan("warm|"+h.key, func() (any, error) {
-		load, cancel := context.WithTimeout(context.WithoutCancel(ctx), layerLoadTimeout)
-		defer cancel()
+	ch := s.shared(ctx, "warm|"+h.key, layerLoadTimeout, func(load context.Context) (any, error) {
 		var g errgroup.Group
 		g.SetLimit(readWorkers)
 		for first := 0; first < l.dir.Blocks(); first += s.warmChunk {

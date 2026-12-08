@@ -136,10 +136,8 @@ func (s *Service) sizesWhole(ctx context.Context, prefix string, e midx.Entry) *
 		s.ihits.Add(1)
 		return z.(*midx.Sizes)
 	}
-	ch := s.loads.DoChan(ck, func() (any, error) {
+	ch := s.shared(ctx, ck, layerLoadTimeout, func(load context.Context) (any, error) {
 		s.imisses.Add(1)
-		load, cancel := context.WithTimeout(context.WithoutCancel(ctx), layerLoadTimeout)
-		defer cancel()
 		n := midx.SizesFileLen(e.Objects) + 1
 		if readBudgetFactor*n > s.readBudget {
 			return nil, ErrNotFound

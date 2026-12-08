@@ -209,7 +209,7 @@ func (b *packReader) read(ctx context.Context, off, end int64) ([]byte, error) {
 		return d, nil
 	}
 	svc, st := b.svc, b.st
-	ch := svc.loads.DoChan(fmt.Sprintf("range|%s|%d|%d", b.key, off, end), func() (any, error) { return svc.loadRange(ctx, st, k) })
+	ch := svc.shared(ctx, fmt.Sprintf("range|%s|%d|%d", b.key, off, end), blockTimeout, func(load context.Context) (any, error) { return svc.loadRange(load, st, k) })
 	select {
 	case r := <-ch:
 		if r.Err != nil {
@@ -229,8 +229,6 @@ const readBudgetFactor = 3
 // cache has stored it. It holds bytes of the read budget while it reads. It runs after the request that began it may
 // have gone, so it keeps only the service, the bucket and the key, not the reader of the pack.
 func (s *Service) loadRange(ctx context.Context, st bucket.Store, k rangeKey) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), blockTimeout)
-	defer cancel()
 	if d, ok := s.rcache.peek(k); ok {
 		return d, nil
 	}

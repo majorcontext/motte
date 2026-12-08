@@ -46,12 +46,13 @@ func (h *landHub) Close() {
 	h.wg.Wait()
 }
 
-// Close stops the leaders of lands and waits for them. Call it after the server stops taking requests and before the
-// metadata store closes.
+// Close stops the leaders of lands, the kept-walk work and the shared loads of the object store, and waits for them.
+// Call it after the server stops taking requests and before the metadata store closes.
 func (s *Server) Close() {
 	s.hub.Close()
 	s.objects.StopKept()
 	s.objects.WaitKept()
+	s.objects.StopLoads()
 	if s.scratch != nil {
 		s.scratch.close()
 	}
