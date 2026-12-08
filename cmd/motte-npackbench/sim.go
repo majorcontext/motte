@@ -24,6 +24,9 @@ type Model struct {
 var BucketModel = Model{Median: 20 * time.Millisecond, P99: 80 * time.Millisecond, BytesPerS: 100e6, InFlight: 64, Seed: 1}
 
 func (m Model) delay(key string, off, n int64, sample, repeat uint64) time.Duration {
+	if m.Median == 0 {
+		return 0
+	}
 	h := fnv.New64a()
 	var b [40]byte
 	binary.LittleEndian.PutUint64(b[0:], m.Seed)
@@ -57,6 +60,33 @@ type Probe struct {
 	depth    int
 	ends     []getEnd
 	disabled bool
+	inflight int
+	idle     *sync.Cond
+	trace    func(key string, off, n int64, depth int)
+}
+
+func (p *Probe) SetTrace(f func(key string, off, n int64, depth int)) {
+	p.mu.Lock()
+	p.trace = f
+	p.mu.Unlock()
+}
+
+// Wait returns when no read of the probe is in flight. A read checks its context under the lock in the step that
+// puts it in flight, so a read ahead that a closed stream cancelled either is in flight before Wait, and counts in
+// its own sample, or never counts: it cannot count in the next sample.
+func (p *Probe) Wait() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.inflight > 0 {
+		p.cond().Wait()
+	}
+}
+
+func (p *Probe) cond() *sync.Cond {
+	if p.idle == nil {
+		p.idle = sync.NewCond(&p.mu)
+	}
+	return p.idle
 }
 
 type getEnd struct {
@@ -100,6 +130,10 @@ func (s *SimBucket) do(ctx context.Context, key string, off int64, read func() (
 		p.mu.Unlock()
 		return read()
 	}
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return nil, err
+	}
 	start := time.Now()
 	depth := 1
 	for _, e := range p.ends {
@@ -113,22 +147,77 @@ func (s *SimBucket) do(ctx context.Context, key string, off int64, read func() (
 	id := reqID{key, off}
 	p.repeats[id]++
 	sample, repeat := p.sample, p.repeats[id]
+	p.inflight++
 	p.mu.Unlock()
+	defer func() {
+		p.inflight--
+		p.cond().Broadcast()
+		p.mu.Unlock()
+	}()
 	select {
 	case s.slots <- struct{}{}:
 	case <-ctx.Done():
+		p.mu.Lock()
 		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-s.slots
+		p.mu.Lock()
+		return nil, err
 	}
 	b, err := read()
 	time.Sleep(s.Model.delay(key, off, int64(len(b)), sample, repeat))
 	<-s.slots
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.gets++
 	p.bytes += int64(len(b))
 	p.depth = max(p.depth, depth)
 	p.ends = append(p.ends, getEnd{at: time.Now(), depth: depth})
+	if p.trace != nil {
+		p.trace(key, off, int64(len(b)), depth)
+	}
 	return b, err
+}
+
+func (s *SimBucket) upload(ctx context.Context, key string, n int64) error {
+	select {
+	case s.slots <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	time.Sleep(s.Model.delay(key, 0, n, 0, 0))
+	<-s.slots
+	return nil
+}
+
+// Create and CreateFrom pay the latency of the model too, so that a write path that uploads more or larger objects
+// costs more, as against a remote bucket.
+func (s *SimBucket) Create(ctx context.Context, key string, data []byte) (bool, error) {
+	ok, err := s.Store.Create(ctx, key, data)
+	if err == nil {
+		err = s.upload(ctx, key, int64(len(data)))
+	}
+	return ok, err
+}
+
+func (s *SimBucket) CreateFrom(ctx context.Context, key string, r io.Reader) (bool, error) {
+	cr := &countReader{r: r}
+	ok, err := s.Store.CreateFrom(ctx, key, cr)
+	if err == nil {
+		err = s.upload(ctx, key, cr.n)
+	}
+	return ok, err
+}
+
+type countReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countReader) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.n += int64(n)
+	return n, err
 }
 
 func (s *SimBucket) Get(ctx context.Context, key string) ([]byte, error) {

@@ -24,22 +24,25 @@ type Dist struct {
 }
 
 type Cell struct {
-	Dataset string  `json:"dataset"`
-	Impl    string  `json:"impl"`
-	Op      string  `json:"op"`
-	Layers  int     `json:"layers"`
-	CurL    int     `json:"current_layers"`
-	State   string  `json:"state"`
-	N       int     `json:"n"`
-	Errors  int     `json:"errors"`
-	LatMS   Dist    `json:"latency_ms"`
-	GETs    Dist    `json:"gets"`
-	Depth   Dist    `json:"serial_depth"`
-	KiB     Dist    `json:"fetched_kib"`
-	Excess  Dist    `json:"excess_kib"`
-	CacheMB float64 `json:"cache_mib"`
-	Seed    uint64  `json:"seed"`
-	Note    string  `json:"note,omitempty"`
+	Dataset  string  `json:"dataset"`
+	Impl     string  `json:"impl"`
+	Op       string  `json:"op"`
+	Layers   int     `json:"layers"`
+	CurL     int     `json:"current_layers"`
+	State    string  `json:"state"`
+	N        int     `json:"n"`
+	Errors   int     `json:"errors"`
+	LatMS    Dist    `json:"latency_ms"`
+	GETs     Dist    `json:"gets"`
+	Depth    Dist    `json:"serial_depth"`
+	KiB      Dist    `json:"fetched_kib"`
+	Excess   Dist    `json:"excess_kib"`
+	CacheMB  float64 `json:"cache_mib"`
+	Seed     uint64  `json:"seed"`
+	Note     string  `json:"note,omitempty"`
+	CPUms    Dist    `json:"cpu_ms"`
+	AllocMiB Dist    `json:"alloc_mib"`
+	Value    Dist    `json:"value"`
 }
 
 func dist(xs []float64, seed uint64) Dist {

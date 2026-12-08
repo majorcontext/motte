@@ -45,7 +45,7 @@ func Prepare(ctx context.Context, name, repo, dir string, layers int, maintain b
 		}
 		return p, p.Dataset.loadObjects(filepath.Join(dir, "objects.bin"))
 	}
-	if p.Dataset, err = BuildDataset(ctx, name, repo, dir, layers, b); err != nil {
+	if p.Dataset, err = BuildDataset(ctx, name, repo, dir, layers, b, func(i int) string { return fmt.Sprintf("native/%s/l%03d.mnp", name, i) }); err != nil {
 		return nil, err
 	}
 	m, err := sqlite.Open(ctx, meta)

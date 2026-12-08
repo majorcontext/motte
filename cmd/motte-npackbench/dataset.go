@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -43,6 +45,7 @@ type Dataset struct {
 	Native  []NativeLayer
 	GitPack [][]gitPackFile
 	Objects []Ref `json:"-"`
+	First   []int `json:"-"`
 	Tip     gitpack.SHA
 	Current int
 	Repo    string
@@ -143,7 +146,12 @@ func eachObject(repo string, files []gitPackFile, f func(gitpack.SHA, gitpack.Ty
 			fh.Close()
 			return err
 		}
-		for s := range p.Names() {
+		names, err := packOrder(idx)
+		if err != nil {
+			fh.Close()
+			return err
+		}
+		for _, s := range names {
 			k, b, err := getAny(repo, p, s)
 			if err == nil {
 				err = f(s, k, b)
@@ -156,6 +164,40 @@ func eachObject(repo string, files []gitPackFile, f func(gitpack.SHA, gitpack.Ty
 		fh.Close()
 	}
 	return nil
+}
+
+func packOrder(idx []byte) ([]gitpack.SHA, error) {
+	n, err := gitpack.IdxCount(idx)
+	if err != nil {
+		return nil, err
+	}
+	it := gitpack.NewIdxIter(context.Background(), n, func(_ context.Context, off, n int64) ([]byte, error) {
+		if off < 0 || off+n > int64(len(idx)) {
+			return nil, gitpack.ErrCorrupt
+		}
+		return idx[off : off+n], nil
+	})
+	type at struct {
+		sha gitpack.SHA
+		off int64
+	}
+	var all []at
+	for {
+		s, off, ok, err := it.Next()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		all = append(all, at{s, off})
+	}
+	slices.SortFunc(all, func(a, b at) int { return cmp.Compare(a.off, b.off) })
+	out := make([]gitpack.SHA, len(all))
+	for i, a := range all {
+		out[i] = a.sha
+	}
+	return out, nil
 }
 
 func getAny(repo string, p *gitpack.Pack, s gitpack.SHA) (gitpack.Type, []byte, error) {
@@ -176,7 +218,7 @@ func getAny(repo string, p *gitpack.Pack, s gitpack.SHA) (gitpack.Type, []byte, 
 	return k, b, err
 }
 
-func BuildDataset(ctx context.Context, name, repo, work string, layers int, b bucket.Store) (*Dataset, error) {
+func BuildDataset(ctx context.Context, name, repo, work string, layers int, b bucket.Store, keyOf func(i int) string) (*Dataset, error) {
 	packs, tip, err := rangePacks(repo, filepath.Join(work, "git"), layers, 60)
 	if err != nil {
 		return nil, err
@@ -188,6 +230,7 @@ func BuildDataset(ctx context.Context, name, repo, work string, layers int, b bu
 		return c.Gen
 	}
 	for i, files := range packs {
+		d.First = append(d.First, len(d.Objects))
 		pr, pw := io.Pipe()
 		go func() {
 			w := npack.NewWriter(pw, npack.WriterOptions{Generation: gen})
@@ -205,7 +248,7 @@ func BuildDataset(ctx context.Context, name, repo, work string, layers int, b bu
 			}
 			pw.CloseWithError(err)
 		}()
-		key := fmt.Sprintf("native/%s/l%03d.mnp", name, i)
+		key := keyOf(i)
 		if _, err := b.CreateFrom(ctx, key, pr); err != nil {
 			return nil, err
 		}
