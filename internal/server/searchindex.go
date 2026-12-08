@@ -136,7 +136,15 @@ func (t *searchTips) retryAfter(repo string) int {
 	return int(min(max(d, time.Second), searchRetryMax).Round(time.Second) / time.Second)
 }
 
-func (s *Server) searchRefs() []string { return slices.Sorted(maps.Keys(s.walkRefs)) }
+// searchRefs are the walk refs and their upstream tips, in name order.
+func (s *Server) searchRefs() []string {
+	refs := slices.Sorted(maps.Keys(s.walkRefs))
+	for _, r := range refs[:len(refs):len(refs)] {
+		refs = append(refs, upstreamPrefix+r)
+	}
+	slices.Sort(refs)
+	return refs
+}
 
 func (s *Server) searchIndexOf(ctx context.Context, repo store.Repo, tree gitpack.SHA) (*trigram.Index, trigram.State, string, error) {
 	pub := &searchmeta.Publisher{Meta: s.index, Repo: repo.String(), Clock: s.clock}

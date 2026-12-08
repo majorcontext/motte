@@ -4,7 +4,8 @@
 // version control store as the read-only FUSE lower layer of a kernel overlay and "csi" serves the CSI node plugin
 // that mounts a workspace for each workspace pod of a node. On macOS, "mount-fskit" serves a workspace through the
 // MotteFS module. On both, "materialize" writes the checkout of a commit to a directory and "import" uploads a
-// repository from a remote to the store with an import grant.
+// repository from a remote to the store with an import grant, and "upstream" records an imported commit as the
+// upstream tip of a branch.
 package main
 
 import (
@@ -39,6 +40,7 @@ var logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
 var platformCommands = map[string]func(context.Context, []string) error{
 	"materialize": runMaterialize,
 	"import":      runImport,
+	"upstream":    runUpstream,
 }
 
 func main() { os.Exit(run()) }
@@ -46,7 +48,7 @@ func main() { os.Exit(run()) }
 // run enables trace export when OTEL_EXPORTER_OTLP_ENDPOINT is set, then runs the command.
 func run() int {
 	if len(os.Args) < 2 {
-		logger.Error("usage: motte-vfsd COMMAND [flags]; COMMAND is one of mount, csi, mount-fskit, materialize, import")
+		logger.Error("usage: motte-vfsd COMMAND [flags]; COMMAND is one of mount, csi, mount-fskit, materialize, import, upstream")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -162,6 +164,42 @@ func runImport(ctx context.Context, args []string) error {
 		return err
 	}
 	fmt.Println(sha)
+	return nil
+}
+
+func runUpstream(ctx context.Context, args []string) error {
+	fl := flag.NewFlagSet("upstream", flag.ExitOnError)
+	api := fl.String("api", "", "store base URL")
+	remote := fl.String("remote", "", "repository that the branch belongs to")
+	branch := fl.String("branch", "", "branch whose upstream tip the commit is; empty is the branch that HEAD of the remote names")
+	commit := fl.String("commit", "", "commit that the store holds")
+	repo := fl.String("repo", "", "repository text such as native:repo_X; required with -grant-key-file")
+	keyFile := fl.String("grant-key-file", "", grantKeyUsage)
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	if *api == "" || *remote == "" {
+		return errors.New("-api and -remote are required")
+	}
+	sha, err := gitpack.ParseSHA(*commit)
+	if err != nil {
+		return fmt.Errorf("-commit: %w", err)
+	}
+	grants, err := nodegrant.Resolve(*keyFile, grant.ScopeImport, *repo, os.Getenv)
+	if err != nil {
+		return err
+	}
+	headers, err := store.HeadersFromEnv()
+	if err != nil {
+		return err
+	}
+	st := &store.HTTPStore{BaseURL: *api, Grant: grants, Client: &http.Client{Timeout: 5 * time.Minute}, Headers: headers}
+	start := time.Now()
+	res, err := importer.RecordUpstream(ctx, st, *remote, *branch, sha)
+	if err != nil {
+		return err
+	}
+	logger.Info("upstream recorded", "branch", res.Branch, "outcome", res.Outcome, "bytes", res.Bytes, "seconds", time.Since(start).Seconds())
 	return nil
 }
 

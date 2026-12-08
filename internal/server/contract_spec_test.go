@@ -148,7 +148,7 @@ func TestSpecErrorTableMatchesTheWireCodes(t *testing.T) {
 
 var pathValue = map[string]string{
 	"sha": strings.Repeat("0", 40), "name": "main", "kind": "view", "id": "nosuchid", "key": strings.Repeat("0", 64),
-	"pack_id": strings.Repeat("0", 64), "path": "nosuchrepo", "repo": url.PathEscape(repoText), "commit": commitA, "ref": "main", "n": "1",
+	"pack_id": strings.Repeat("0", 64), "path": "nosuchrepo", "repo": url.PathEscape(repoText), "commit": commitA, "ref": "main", "n": "1", "branch": "main",
 }
 
 func routePath(t *testing.T, pattern string) string {

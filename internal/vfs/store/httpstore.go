@@ -415,6 +415,27 @@ func (s *HTTPStore) ImportPack(ctx context.Context, idx, pack []byte) error {
 	return err
 }
 
+// Upstream returns the upstream tip of branch.
+func (s *HTTPStore) Upstream(ctx context.Context, branch string) (gitpack.SHA, error) {
+	ctx, cl := s.begin(ctx, "vcs.client.upstream.get", "/v1/vcs/upstream/{branch}")
+	ref, err := s.c().Upstream(ctx, branch)
+	if err = cl.end(ctx, 0, err); err != nil {
+		return gitpack.SHA{}, err
+	}
+	return gitpack.ParseSHA(ref.Commit)
+}
+
+// SetUpstream records commit as the upstream tip of branch; a non-zero replace is the tip of a rewritten branch.
+func (s *HTTPStore) SetUpstream(ctx context.Context, branch string, commit, replace gitpack.SHA) error {
+	ctx, cl := s.begin(ctx, "vcs.client.upstream.put", "/v1/vcs/upstream/{branch}")
+	req := api.UpstreamRequest{Commit: commit.String()}
+	if replace != (gitpack.SHA{}) {
+		req.Replace = replace.String()
+	}
+	_, err := s.c().SetUpstream(ctx, branch, req)
+	return cl.end(ctx, 0, err)
+}
+
 // PutBlob stores one blob over the in-memory limit of the store, of size bytes that it streams from r.
 func (s *HTTPStore) PutBlob(ctx context.Context, sha gitpack.SHA, size int64, r io.Reader) error {
 	ctx, cl := s.begin(ctx, "vcs.client.blob.put", "/v1/vcs/blobs/{sha}")

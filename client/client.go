@@ -503,6 +503,26 @@ func (c *Client) Ref(ctx context.Context, name string) (api.Ref, error) {
 	return out, err
 }
 
+// Upstream returns the upstream tip of branch, the ref refs/upstream/{branch}, with an import grant.
+func (c *Client) Upstream(ctx context.Context, branch string) (api.Ref, error) {
+	var out api.Ref
+	err := c.do(ctx, http.MethodGet, upstreamPath(branch), nil, &out)
+	return out, err
+}
+
+// SetUpstream records req.Commit as the upstream tip of branch, with an import grant. A commit that the store does
+// not prove to descend from the tip is ErrNotFastForward; with req.Replace, a stored tip that is not req.Replace is
+// ErrGenerationConflict.
+func (c *Client) SetUpstream(ctx context.Context, branch string, req api.UpstreamRequest) (api.Ref, error) {
+	var out api.Ref
+	err := c.do(ctx, http.MethodPut, upstreamPath(branch), req, &out)
+	return out, err
+}
+
+func upstreamPath(branch string) string {
+	return "/v1/vcs/upstream" + segs(strings.Split(branch, "/")...)
+}
+
 // SwapRef points the ref at commit when its stored generation is expect. Use 0 to create the ref. A conflict
 // is ErrGenerationConflict, and CurrentRef returns the stored ref. A client with a merge grant writes any ref of its
 // repository with no workspace. A client with a node grant gets ErrRefProtected for a protected ref.

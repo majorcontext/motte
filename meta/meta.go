@@ -45,6 +45,7 @@ const (
 	WriterMerge    = "merge"
 	WriterWrite    = "write"
 	WriterOperator = "operator"
+	WriterImport   = "import"
 )
 
 // RefConflict is a lost ref compare-and-swap. Current is nil when the ref is absent.
