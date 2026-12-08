@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -49,6 +50,10 @@ func run(log *slog.Logger) error {
 		defer shutdown()
 	}
 	otel.SetTextMapPropagator(propagation.TraceContext{})
+	if n := goMemoryLimit(getenv, os.ReadFile); n > 0 {
+		debug.SetMemoryLimit(n)
+		log.Info("memory limit set", "bytes", n)
+	}
 	for _, w := range cfg.warnings {
 		log.Warn(w)
 	}

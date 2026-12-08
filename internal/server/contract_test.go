@@ -212,7 +212,7 @@ func contractImportedPackServesObjects(t *testing.T, on backend) {
 	}
 	defer resp.Body.Close()
 	text, _ := io.ReadAll(resp.Body)
-	for _, name := range []string{"motte_pack_cache_misses_total", "motte_bucket_index_read_bytes_total"} {
+	for _, name := range []string{"motte_pack_cache_misses_total", "motte_bucket_index_read_bytes_total", "go_memstats_heap_inuse_bytes", "go_gc_gomemlimit_bytes", "process_start_time_seconds"} {
 		if !regexp.MustCompile(name + ` [1-9]`).Match(text) {
 			t.Errorf("metrics show no %s", name)
 		}
