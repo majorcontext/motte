@@ -95,3 +95,6 @@ count internal/repocheck processes 2
 # go build of motte-vfsd, mount-fskit and the three jj commands of the snapshot test (5).
 count e2e/macos servers 1
 count e2e/macos processes 17
+# The test of e2e/linux mounts one motte-vfsd and runs jj four times; it builds motte-vfsd when no binary is given.
+count e2e/linux servers 1
+count e2e/linux processes 6

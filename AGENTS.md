@@ -66,6 +66,8 @@ Write no comment by default. A comment states why: a constraint, a hazard, or a 
 
 ward lands a branch onto `main` only after it runs the checks of `.ward/checks.json`; the file mirrors the commands below in two checks, because the runner runs the checks of a repository one after another: `static` (build and vet for Linux and for darwin, lint, gofmt) and `budget`, which runs every test with `-race` and so covers a plain `go test`. Its check `budget` runs the `testtime` command with `-time-allowance 1.15`, because the land runners are slower than the CI reference: the counts of processes, servers and schemas stay strict, and the time limits grow by that factor beside the calibration factor. CI keeps the strict limits. The CI job `tofu` runs the last command below: it validates `deploy/cloudflare/tofu` against its committed lock file. It is not a ward check, because the init downloads the provider and a ward check has no network.
 
+The CI workflow `compat` runs the release check of operations.md: it builds the motte-vfsd of the previous release tag and the jj of the commit, and runs `e2e/linux` as root under `testtime`, because the test mounts FUSE and overlayfs. It is not a ward check, because a ward check has no root. Without root the test skips, so the check `budget` runs it as a skip.
+
 ```bash
 go build ./...
 GOOS=darwin go build ./...
