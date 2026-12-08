@@ -257,6 +257,10 @@ type searchMetrics struct {
 	verified *prometheus.CounterVec
 	bytes    *prometheus.CounterVec
 	seconds  *prometheus.HistogramVec
+
+	started    prometheus.Counter
+	jobs       *prometheus.HistogramVec
+	jobScratch prometheus.Histogram
 }
 
 func newSearchMetrics(r *prometheus.Registry) *searchMetrics {
@@ -266,13 +270,29 @@ func newSearchMetrics(r *prometheus.Registry) *searchMetrics {
 		bytes:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_search_verified_bytes_total", Help: "Blob bytes that the search route read to verify candidates, by the source of the candidates."}, []string{"source"}),
 		seconds:  prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "motte_search_duration_seconds", Help: "Time of the answers of the search route, by the source of their candidates.", Buckets: []float64{0.01, 0.025, 0.05, 0.1, 0.2, 0.3, 0.45, 0.6, 1, 2.5, 5, 10}}, []string{"source"}),
 	}
+	m.started = prometheus.NewCounter(prometheus.CounterOpts{Name: "motte_search_jobs_started_total", Help: "Search index jobs that started."})
+	m.jobs = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "motte_search_job_seconds", Help: "Time of the search index jobs that ended, by outcome: done, failed or skipped.", Buckets: []float64{0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600}}, []string{"outcome"})
+	m.jobScratch = prometheus.NewHistogram(prometheus.HistogramOpts{Name: "motte_search_job_scratch_bytes", Help: "Scratch bytes that each search index job wrote.", Buckets: prometheus.ExponentialBuckets(1<<20, 4, 8)})
 	for _, src := range []string{"index", "scan"} {
 		m.answers.WithLabelValues(src)
 		m.verified.WithLabelValues(src)
 		m.bytes.WithLabelValues(src)
 	}
-	r.MustRegister(m.answers, m.verified, m.bytes, m.seconds)
+	for _, o := range []string{"done", "failed", "skipped"} {
+		m.jobs.WithLabelValues(o)
+	}
+	r.MustRegister(m.answers, m.verified, m.bytes, m.seconds, m.started, m.jobs, m.jobScratch)
 	return m
+}
+
+func (m *searchMetrics) jobEnded(outcome string, took time.Duration, scratch int64, ran bool) {
+	if m == nil {
+		return
+	}
+	m.jobs.WithLabelValues(outcome).Observe(took.Seconds())
+	if ran {
+		m.jobScratch.Observe(float64(scratch))
+	}
 }
 
 func (m *searchMetrics) observe(src string, verified int, bytes int64, took time.Duration) {
