@@ -526,8 +526,8 @@ func (s *Service) putLayer(ctx context.Context, repo Repo, prefix string, l midx
 func (s *Service) recordIters(ctx context.Context, r *run) ([]midx.Iter, error) {
 	out := make([]midx.Iter, len(r.hs))
 	for i, h := range r.hs {
-		if h.dir != nil {
-			out[i] = midx.NewIter(ctx, h.dir, s.readLayer(h))
+		if l, ok := h.rd.(*dirLayer); ok {
+			out[i] = midx.NewIter(ctx, l.dir, s.readLayer(h))
 			continue
 		}
 		out[i] = idxRecords{gitpack.NewIdxIter(ctx, h.entry.Objects, s.readLayer(h))}

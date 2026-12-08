@@ -257,39 +257,9 @@ func (v *view) indexedSizes(ctx context.Context, shas []gitpack.SHA) map[gitpack
 		if err != nil {
 			return out
 		}
-		found, pos := make([]bool, len(pending)), make([]int, len(pending))
-		if h.idx != nil {
-			for j, sha := range pending {
-				pos[j], found[j] = h.idx.Index(sha)
-			}
-		} else {
-			names := make([]midx.SHA, len(pending))
-			for j, sha := range pending {
-				names[j] = sha
-			}
-			_, f, p, err := h.dir.LookupManyPos(ctx, names, func(ctx context.Context, idx []int) ([][]byte, error) {
-				return v.s.blocks(ctx, h, idx)
-			})
-			if err != nil {
-				return out
-			}
-			found, pos = f, p
-		}
-		keep := pending[:0]
-		var hit []gitpack.SHA
-		var at []int
-		for j, sha := range pending {
-			if found[j] {
-				hit, at = append(hit, sha), append(at, pos[j])
-			} else {
-				keep = append(keep, sha)
-			}
-		}
-		pending = keep
-		for k, val := range v.storedSizes(ctx, v.layers[i], at) {
-			if n, ok := midx.DecodeSize(val); ok {
-				out[hit[k]] = n
-			}
+		var ok bool
+		if pending, ok = h.rd.sizes(ctx, layerAt{v, i, h}, pending, out); !ok {
+			return out
 		}
 	}
 	return out

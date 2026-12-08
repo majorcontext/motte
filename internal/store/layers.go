@@ -27,8 +27,9 @@ type layerH struct {
 	key   string
 	entry midx.Entry
 	packs []midx.Pack
-	idx   *gitpack.Pack
-	dir   *midx.Dir
+	rd    layerReader
+	il    idxLayer
+	dl    dirLayer
 }
 
 type blockKey struct {
@@ -120,7 +121,8 @@ func (s *Service) loadLayer(ctx context.Context, key string, e midx.Entry) (*lay
 		if err != nil {
 			return nil, 0, err
 		}
-		h.idx, h.packs = p, e.Packs
+		h.il.idx, h.packs = p, e.Packs
+		h.rd = &h.il
 		return h, len(data), nil
 	}
 	if e.Dir <= 0 || int64(e.Dir) > e.Size {
@@ -138,7 +140,8 @@ func (s *Service) loadLayer(ctx context.Context, key string, e midx.Entry) (*lay
 	if d.N != e.Objects || len(d.Packs) != e.NPacks {
 		return nil, 0, midx.ErrCorrupt
 	}
-	h.dir, h.packs = d, d.Packs
+	h.dl.dir, h.packs = d, d.Packs
+	h.rd = &h.dl
 	if len(e.Packs) == len(d.Packs) {
 		h.packs = slices.Clone(d.Packs)
 		for i, p := range e.Packs {
@@ -148,19 +151,6 @@ func (s *Service) loadLayer(ctx context.Context, key string, e midx.Entry) (*lay
 		}
 	}
 	return h, len(tail), nil
-}
-
-// lookup finds sha in a layer, in the pack ord of the layer, or in any pack when ord is negative.
-func (s *Service) lookup(ctx context.Context, h *layerH, sha gitpack.SHA, ord int) (int, int64, bool, error) {
-	if h.idx != nil {
-		if ord > 0 {
-			return 0, 0, false, nil
-		}
-		off, ok := h.idx.Lookup(sha)
-		return 0, off, ok, nil
-	}
-	r, ok, err := h.dir.Lookup(ctx, sha, ord, func(ctx context.Context, i int) ([]byte, error) { return s.block(ctx, h, i) })
-	return int(r.Ord), int64(r.Off), ok, err
 }
 
 // place finds the pack and offset of each name of shas, sorted and distinct, newest layer first. A layer probes its
@@ -184,63 +174,34 @@ type placed struct {
 	off  int64
 }
 
-// placeNamed is place that keeps the name of each object, and returns the names that no layer holds.
+// placeNamed is place that keeps the name of each object, and returns the names that it cannot place: those that no
+// layer holds, and those that a layer holds with no pack entry.
 func (v *view) placeNamed(ctx context.Context, shas []gitpack.SHA, open bool) ([]placed, []gitpack.SHA, error) {
-	place := func(sha gitpack.SHA, pk midx.Pack, meta bool, off int64) placed {
-		p := placed{sha: sha, pk: pk, meta: meta, off: off}
-		if open {
-			p.e = v.s.openPack(v.prefix, pk, meta)
-		}
-		return p
-	}
 	var out []placed
+	var rest []gitpack.SHA
 	pending := slices.Clone(shas)
 	for i := len(v.layers) - 1; i >= 0 && len(pending) > 0; i-- {
 		h, err := v.handle(ctx, i)
 		if err != nil {
 			return nil, nil, err
 		}
-		keep := pending[:0]
-		if h.idx != nil {
-			for _, sha := range pending {
-				if off, ok := h.idx.Lookup(sha); ok {
-					out = append(out, place(sha, h.packs[0], h.entry.Class == midx.ClassMeta, off))
-				} else {
-					keep = append(keep, sha)
-				}
-			}
-			pending = keep
-			continue
-		}
-		names := make([]midx.SHA, len(pending))
-		for j, sha := range pending {
-			names[j] = sha
-		}
-		recs, found, err := h.dir.LookupMany(ctx, names, func(ctx context.Context, idx []int) ([][]byte, error) {
-			return v.s.blocks(ctx, h, idx)
-		})
+		var byName []gitpack.SHA
+		out, byName, pending, err = h.rd.place(ctx, layerAt{v, i, h}, pending, open, out)
 		if err != nil {
 			return nil, nil, err
 		}
-		for j, sha := range pending {
-			if found[j] {
-				out = append(out, place(sha, h.packs[recs[j].Ord], h.entry.Class == midx.ClassMeta, int64(recs[j].Off)))
-			} else {
-				keep = append(keep, sha)
-			}
-		}
-		pending = keep
+		rest = append(rest, byName...)
 	}
-	return out, pending, nil
+	return out, append(rest, pending...), nil
 }
 
-func (s *Service) blocks(ctx context.Context, h *layerH, idx []int) ([][]byte, error) {
+func (s *Service) blocks(ctx context.Context, h *layerH, l *dirLayer, idx []int) ([][]byte, error) {
 	out := make([][]byte, len(idx))
 	var g errgroup.Group
 	g.SetLimit(readWorkers)
 	for i, b := range idx {
 		g.Go(func() (err error) {
-			out[i], err = s.block(ctx, h, b)
+			out[i], err = s.block(ctx, h, l, b)
 			return err
 		})
 	}
@@ -264,17 +225,17 @@ const defaultWarmChunk = 128
 
 // warmLayer reads the record region of a directory layer into the index cache in a few concurrent reads. Requests that
 // ask for it together share one flight, which no single request cancels.
-func (s *Service) warmLayer(ctx context.Context, h *layerH) error {
+func (s *Service) warmLayer(ctx context.Context, h *layerH, l *dirLayer) error {
 	ch := s.loads.DoChan("warm|"+h.key, func() (any, error) {
 		load, cancel := context.WithTimeout(context.WithoutCancel(ctx), layerLoadTimeout)
 		defer cancel()
 		var g errgroup.Group
 		g.SetLimit(readWorkers)
-		for first := 0; first < h.dir.Blocks(); first += s.warmChunk {
+		for first := 0; first < l.dir.Blocks(); first += s.warmChunk {
 			g.Go(func() error {
-				last := min(first+s.warmChunk, h.dir.Blocks())
-				off, _ := h.dir.BlockRange(first)
-				endOff, endN := h.dir.BlockRange(last - 1)
+				last := min(first+s.warmChunk, l.dir.Blocks())
+				off, _ := l.dir.BlockRange(first)
+				endOff, endN := l.dir.BlockRange(last - 1)
 				held := min(readBudgetFactor*(endOff+endN-off), s.readBudget)
 				if err := s.rflight.Acquire(load, held); err != nil {
 					return err
@@ -291,7 +252,7 @@ func (s *Service) warmLayer(ctx context.Context, h *layerH) error {
 				}
 				s.idxBytes.Add(int64(len(b)))
 				for blk := first; blk < last; blk++ {
-					bo, bn := h.dir.BlockRange(blk)
+					bo, bn := l.dir.BlockRange(blk)
 					s.icache.put(blockKey{h.key, blk}, bytes.Clone(b[bo-off:bo-off+bn]), int(bn))
 				}
 				return nil
@@ -307,14 +268,14 @@ func (s *Service) warmLayer(ctx context.Context, h *layerH) error {
 	}
 }
 
-func (s *Service) block(ctx context.Context, h *layerH, i int) ([]byte, error) {
+func (s *Service) block(ctx context.Context, h *layerH, l *dirLayer, i int) ([]byte, error) {
 	k := blockKey{h.key, i}
 	if b, ok := s.icache.get(k); ok {
 		s.ihits.Add(1)
 		return b.([]byte), nil
 	}
-	if warm(ctx) && h.dir != nil && int64(h.dir.N)*midx.RecordSize <= warmLayerBytes {
-		if err := s.warmLayer(ctx, h); err != nil {
+	if warm(ctx) && int64(l.dir.N)*midx.RecordSize <= warmLayerBytes {
+		if err := s.warmLayer(ctx, h, l); err != nil {
 			return nil, err
 		}
 		if b, ok := s.icache.get(k); ok {
@@ -323,7 +284,7 @@ func (s *Service) block(ctx context.Context, h *layerH, i int) ([]byte, error) {
 		}
 	}
 	s.imisses.Add(1)
-	off, n := h.dir.BlockRange(i)
+	off, n := l.dir.BlockRange(i)
 	ctx, cancel := context.WithTimeout(ctx, blockTimeout)
 	defer cancel()
 	b, err := s.st.GetRange(ctx, h.key, off, n)

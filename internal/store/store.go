@@ -714,53 +714,33 @@ func (s *Service) view(ctx context.Context, repo Repo) (*view, error) {
 	return &view{s: s, prefix: prefix, layers: m.Layers, handles: make([]atomic.Pointer[weak.Pointer[layerH]], len(m.Layers)), graphs: make([]atomic.Pointer[weak.Pointer[midx.Graph]], len(m.Layers)), ahead: &aheadBuf{}, before: before, after: time.Now()}, nil
 }
 
-// locate returns the pack that holds sha, probing the newest layer first, with the layer and the number of the pack in
-// it. A layer costs at most one block read.
-func (v *view) locate(ctx context.Context, sha gitpack.SHA) (*openPack, *layerH, int, int64, error) {
+// locate returns the object sha of the newest layer that holds it. A layer costs at most one block read.
+func (v *view) locate(ctx context.Context, sha gitpack.SHA) (object, error) {
 	st := statsFrom(ctx)
 	for i := len(v.layers) - 1; i >= 0; i-- {
 		st.layer()
 		h, err := v.handle(ctx, i)
 		if err != nil {
-			return nil, nil, 0, 0, err
+			return nil, err
 		}
-		ord, off, ok, err := v.s.lookup(ctx, h, sha, -1)
+		o, ok, err := h.rd.find(ctx, layerAt{v, i, h}, sha)
 		if err != nil {
-			return nil, nil, 0, 0, err
+			return nil, err
 		}
 		if ok {
-			return v.s.openPack(v.prefix, h.packs[ord], h.entry.Class == midx.ClassMeta), h, ord, off, nil
+			return o, nil
 		}
 	}
-	return nil, nil, 0, 0, ErrNotFound
-}
-
-func (v *view) find(ctx context.Context, sha gitpack.SHA) (*gitpack.Pack, *baseErr, error) {
-	e, h, ord, _, err := v.locate(ctx, sha)
-	if err != nil {
-		return nil, nil, err
-	}
-	be := &baseErr{}
-	return e.p.Bind(reqReader{b: e.b, ctx: ctx, ahead: v.ahead, window: v.window}).WithLookup(func(name gitpack.SHA) (int64, bool) {
-		_, off, ok, err := v.s.lookup(ctx, h, name, ord)
-		if err != nil {
-			be.err.Store(&err)
-		}
-		return off, ok && err == nil
-	}), be, nil
+	return nil, ErrNotFound
 }
 
 // size is the inflated size of sha, from the pack header.
 func (v *view) size(ctx context.Context, sha gitpack.SHA) (int64, error) {
-	p, be, err := v.find(ctx, sha)
+	o, err := v.locate(ctx, sha)
 	if err != nil {
 		return 0, err
 	}
-	n, _, err := p.Size(sha)
-	if errors.Is(err, gitpack.ErrNotFound) {
-		return 0, be.missing()
-	}
-	return n, err
+	return o.size()
 }
 
 func (v *view) get(ctx context.Context, sha gitpack.SHA) (gitpack.Type, []byte, error) {
@@ -788,8 +768,7 @@ type prepared struct {
 	cached bool
 	t      gitpack.Type
 	data   []byte
-	p      *gitpack.Pack
-	be     *baseErr
+	obj    object
 	err    error
 }
 
@@ -799,8 +778,8 @@ func (v *view) prepare(ctx context.Context, sha gitpack.SHA, sized bool) *prepar
 		pr.cached, pr.t, pr.data, pr.size = true, t, d, int64(len(d))
 		return pr
 	}
-	if pr.p, pr.be, pr.err = v.find(ctx, sha); pr.err == nil && sized {
-		pr.size, pr.err = footprintOf(pr.p, pr.be, sha)
+	if pr.obj, pr.err = v.locate(ctx, sha); pr.err == nil && sized {
+		pr.size, pr.err = pr.obj.footprint()
 	}
 	return pr
 }
@@ -809,31 +788,11 @@ func (v *view) inflate(ctx context.Context, pr *prepared) (gitpack.Type, []byte,
 	if pr.cached {
 		return pr.t, pr.data, nil
 	}
-	t, d, depth, err := pr.p.GetDepth(pr.sha)
-	statsFrom(ctx).object(len(d), depth)
+	t, d, err := pr.obj.get(statsFrom(ctx))
 	if err == nil {
 		v.s.keepObject(v.prefix, pr.sha, t, d, v.after)
 	}
-	switch {
-	case errors.Is(err, gitpack.ErrNotFound):
-		return 0, nil, pr.be.missing()
-	case errors.Is(err, gitpack.ErrTooLarge):
-		return 0, nil, ErrTooLarge
-	case errors.Is(err, gitpack.ErrCorrupt):
-		return 0, nil, ErrInvalid
-	}
 	return t, d, err
-}
-
-func footprintOf(p *gitpack.Pack, be *baseErr, sha gitpack.SHA) (int64, error) {
-	n, err := p.Footprint(sha)
-	switch {
-	case errors.Is(err, gitpack.ErrNotFound):
-		return 0, be.missing()
-	case errors.Is(err, gitpack.ErrTooLarge):
-		return 0, ErrTooLarge
-	}
-	return n, err
 }
 
 type objKey struct {
@@ -964,7 +923,7 @@ func (r *Reader) prefetch(ctx context.Context, shas []gitpack.SHA, whole bool, w
 func (r *Reader) Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error) {
 	out := make([]bool, len(shas))
 	for i, sha := range shas {
-		_, _, err := r.v.find(ctx, sha)
+		_, err := r.v.locate(ctx, sha)
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return nil, err
 		}
@@ -1713,11 +1672,11 @@ func (v *view) fillSizes(ctx context.Context, rd *Reader, trees []Tree) error {
 			if _, ok := sizes[sha]; ok {
 				continue
 			}
-			p, _, err := v.find(ctx, sha)
+			o, err := v.locate(ctx, sha)
 			if err != nil {
 				return err
 			}
-			n, _, err := p.Size(sha)
+			n, err := o.size()
 			if err != nil {
 				return ErrNotFound
 			}

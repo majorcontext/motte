@@ -39,7 +39,7 @@ func (s *Service) PutBlob(ctx context.Context, repo Repo, sha gitpack.SHA, size 
 	if err != nil {
 		return err
 	}
-	if _, _, _, _, err := v.locate(ctx, sha); err == nil || !errors.Is(err, ErrNotFound) {
+	if _, err := v.locate(ctx, sha); err == nil || !errors.Is(err, ErrNotFound) {
 		return err
 	}
 	prefix, err := repoPrefix(repo)
@@ -179,23 +179,12 @@ func (r *Reader) OpenBlob(ctx context.Context, sha gitpack.SHA, grow func(size i
 }
 
 func (v *view) openBlob(ctx context.Context, sha gitpack.SHA, grow func(size int64) error) (int64, io.ReadCloser, error) {
-	s := v.s
-	e, _, _, off, err := v.locate(ctx, sha)
+	o, err := v.locate(ctx, sha)
 	if err != nil {
 		return 0, nil, err
 	}
-	sctx, cancel := context.WithCancel(ctx)
-	p := e.p.Bind(&largeReader{s: s, ctx: sctx, key: e.b.key, size: e.b.size}).WithLookup(func(name gitpack.SHA) (int64, bool) {
-		return off, name == sha
-	})
-	streaming := false
-	defer func() {
-		if !streaming {
-			cancel()
-		}
-	}()
-	t, size, rc, err := p.Stream(sha)
-	if errors.Is(err, gitpack.ErrDelta) {
+	t, size, rc, err := o.stream(ctx)
+	if errors.Is(err, errWhole) {
 		var d []byte
 		switch t, d, err = v.getSized(ctx, sha, grow); {
 		case err != nil:
@@ -206,20 +195,13 @@ func (v *view) openBlob(ctx context.Context, sha gitpack.SHA, grow func(size int
 		return int64(len(d)), io.NopCloser(bytes.NewReader(d)), nil
 	}
 	switch {
-	case errors.Is(err, gitpack.ErrNotFound):
-		return 0, nil, ErrNotFound
-	case errors.Is(err, gitpack.ErrTooLarge):
-		return 0, nil, ErrTooLarge
-	case errors.Is(err, gitpack.ErrCorrupt):
-		return 0, nil, ErrInvalid
 	case err != nil:
 		return 0, nil, err
 	case t != gitpack.Blob:
 		_ = rc.Close()
 		return 0, nil, ErrInvalid
 	}
-	streaming = true
-	return size, cancelCloser{rc, cancel}, nil
+	return size, rc, nil
 }
 
 // cancelCloser ends the reads that a stream started ahead when the stream closes.
