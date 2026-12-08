@@ -271,11 +271,8 @@ func (p *Pack) Record(ctx context.Context, e Entry) ([]byte, error) {
 }
 
 func DecodeRecord(e Entry, rec []byte) ([]byte, error) {
-	if err := checkEntry(e, math.MaxUint64); err != nil || e.Rep != Raw && e.Rep != Zstd {
-		return nil, ErrCorrupt
-	}
-	if uint64(len(rec)) != e.Stored || sum256(rec) != e.Sum {
-		return nil, ErrCorrupt
+	if err := checkRecord(e, rec); err != nil {
+		return nil, err
 	}
 	body := rec
 	if e.Rep == Zstd {
@@ -290,6 +287,43 @@ func DecodeRecord(e Entry, rec []byte) ([]byte, error) {
 		return nil, ErrCorrupt
 	}
 	return body, nil
+}
+
+// DecodeRecordInto never writes past cap(dst), so that callers can decode records into disjoint slots of one buffer at
+// once. The decoder's memory limit of ChunkSize bounds what a frame that decodes past cap(dst) allocates before it fails.
+func DecodeRecordInto(e Entry, rec, dst []byte) ([]byte, error) {
+	if err := checkRecord(e, rec); err != nil {
+		return nil, err
+	}
+	if uint64(cap(dst)) < e.Logical || len(dst) != 0 {
+		return nil, ErrCorrupt
+	}
+	body := dst[:e.Logical]
+	if e.Rep == Zstd {
+		out, err := decodeInto(rec, e.Logical, dst)
+		if err != nil {
+			return nil, err
+		}
+		if len(out) > 0 && &out[0] != &body[0] {
+			return nil, ErrCorrupt
+		}
+	} else {
+		copy(body, rec)
+	}
+	if gitpack.Hash(e.Kind, body) != e.OID {
+		return nil, ErrCorrupt
+	}
+	return body, nil
+}
+
+func checkRecord(e Entry, rec []byte) error {
+	if err := checkEntry(e, math.MaxUint64); err != nil || e.Rep != Raw && e.Rep != Zstd {
+		return ErrCorrupt
+	}
+	if uint64(len(rec)) != e.Stored || sum256(rec) != e.Sum {
+		return ErrCorrupt
+	}
+	return nil
 }
 
 func (p *Pack) Body(ctx context.Context, e Entry) ([]byte, error) { return p.body(ctx, e) }

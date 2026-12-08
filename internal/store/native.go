@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"golang.org/x/sync/errgroup"
 	"io"
 	"slices"
 	"unsafe"
@@ -207,50 +208,73 @@ func (o *nativeObject) concat() ([]byte, error) {
 	if int64(len(recipe)) != 20*n {
 		return nil, npack.ErrCorrupt
 	}
-	out := make([]byte, 0, o.e.Logical)
+	out := make([]byte, o.e.Logical)
+	missing := make([]int64, n)
 	for c := range n {
-		data, err := o.chunk(gitpack.SHA(recipe[20*c:20*c+20]), min(int64(o.e.Logical)-c*npack.ChunkSize, npack.ChunkSize))
-		if err != nil {
-			return nil, err
+		missing[c] = c
+	}
+	missing, err = o.chunksIn(o.p, recipe, out, missing)
+	v := o.at.v
+	for j := o.at.i - 1; j >= 0 && err == nil && len(missing) > 0; j-- {
+		if !v.layers[j].IsNative() {
+			continue
 		}
-		out = append(out, data...)
+		h, herr := v.handle(o.ctx, j)
+		if herr != nil {
+			return nil, herr
+		}
+		missing, err = o.chunksIn(h.nl.p, recipe, out, missing)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(missing) > 0 {
+		return nil, npack.ErrNotFound
 	}
 	return out, nil
 }
 
-func (o *nativeObject) chunk(cid gitpack.SHA, want int64) ([]byte, error) {
-	if d, ok, err := chunkIn(o.ctx, o.p, cid, want); ok || err != nil {
-		return d, err
+const concatReaders = 4
+
+// Each slot has the capacity of its chunk only, so a bad record cannot write into the slot of another worker.
+func (o *nativeObject) chunksIn(p *npack.Pack, recipe, out []byte, missing []int64) ([]int64, error) {
+	ids := make([]gitpack.SHA, len(missing))
+	for i, c := range missing {
+		ids[i] = gitpack.SHA(recipe[20*c : 20*c+20])
 	}
-	v := o.at.v
-	for j := o.at.i - 1; j >= 0; j-- {
-		if !v.layers[j].IsNative() {
+	found, err := npack.Layers{p}.EntryMany(o.ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	g, ctx := errgroup.WithContext(o.ctx)
+	g.SetLimit(concatReaders)
+	rest := missing[:0:0]
+	for i, c := range missing {
+		e := found[i]
+		if !e.OK {
+			rest = append(rest, c)
 			continue
 		}
-		h, err := v.handle(o.ctx, j)
-		if err != nil {
-			return nil, err
-		}
-		if d, ok, err := chunkIn(o.ctx, h.nl.p, cid, want); ok || err != nil {
-			return d, err
-		}
+		g.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			from, to := c*npack.ChunkSize, min(int64(len(out)), (c+1)*npack.ChunkSize)
+			if e.Kind != gitpack.Blob || e.Rep == npack.Concat || e.OID != ids[i] || int64(e.Logical) != to-from {
+				return npack.ErrCorrupt
+			}
+			rec, err := p.Record(ctx, e.Entry)
+			if err != nil {
+				return err
+			}
+			_, err = npack.DecodeRecordInto(e.Entry, rec, out[from:from:to])
+			return err
+		})
 	}
-	return nil, npack.ErrNotFound
-}
-
-func chunkIn(ctx context.Context, p *npack.Pack, cid gitpack.SHA, want int64) ([]byte, bool, error) {
-	e, ok, err := p.Lookup(ctx, cid)
-	if err != nil || !ok {
-		return nil, false, err
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
-	if e.Kind != gitpack.Blob || e.Rep == npack.Concat || int64(e.Logical) != want {
-		return nil, true, npack.ErrCorrupt
-	}
-	d, err := p.Body(ctx, e)
-	if err == nil && gitpack.Hash(gitpack.Blob, d) != cid {
-		err = npack.ErrCorrupt
-	}
-	return d, true, err
+	return rest, nil
 }
 
 func (o *nativeObject) stream(context.Context) (gitpack.Type, int64, io.ReadCloser, error) {

@@ -166,3 +166,12 @@ func (s *Service) SetNativeCapForTest(n int) { s.ncap = n }
 func DropLayers(s *Service) { s.icache.removeIf(func(any) bool { return true }, nil) }
 
 func (r *Reader) NativeStatsForTest() NativeStats { return r.v.s.NativeStats() }
+
+var AheadBatch = aheadBatch
+
+const WalkAheadCharge = walkAheadCharge
+
+// WithMemoryBudget sets the request memory budget that walks and their precompute reserve from.
+func WithMemoryBudget(n int64) Option {
+	return func(s *Service) { s.budget = semaphore.NewWeighted(n) }
+}

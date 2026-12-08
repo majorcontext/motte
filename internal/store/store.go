@@ -922,6 +922,24 @@ func (r *Reader) prefetch(ctx context.Context, shas []gitpack.SHA, whole bool, w
 	sorted = slices.Compact(sorted)
 	sorted = slices.DeleteFunc(sorted, func(sha gitpack.SHA) bool { _, _, ok := r.v.s.cached(r.v.prefix, sha, r.v.before); return ok })
 	found, _, _ := r.v.placeNamed(ctx, sorted, true)
+	r.fetchFound(ctx, found, whole, workers)
+}
+
+func (r *Reader) prefetchKept(ctx context.Context, shas []gitpack.SHA) map[gitpack.SHA]bool {
+	sorted := slices.Clone(shas)
+	slices.SortFunc(sorted, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
+	found, _, _ := r.v.placeNamed(ctx, sorted, true)
+	r.fetchFound(ctx, found, true, readWorkers)
+	kept := make(map[gitpack.SHA]bool, len(found))
+	for _, p := range found {
+		if !p.nat || r.v.ahead.coverKey(r.v.prefix+"/"+p.pk.Key, int64(p.ne.Offset), int64(p.ne.Offset+p.ne.Stored)) != nil {
+			kept[p.sha] = true
+		}
+	}
+	return kept
+}
+
+func (r *Reader) fetchFound(ctx context.Context, found []placed, whole bool, workers int) {
 	byPack := map[*openPack][]int64{}
 	native := map[midx.Pack][]npack.Entry{}
 	for _, p := range found {
@@ -1327,11 +1345,23 @@ func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, l
 	v.window = commitWalkWindow
 	ctx = withWarm(ctx)
 	v.preload(ctx)
+	ahead, charge := v.graphAhead(ctx, limit), int64(walkAheadCharge)
+	if ahead != nil && grow != nil && grow(0, charge) != nil {
+		ahead = nil
+	}
+	if ahead == nil {
+		charge = 0
+	}
+	n := 0
 	return runWalk(sha, limit, maxBytes, func(id gitpack.SHA, held int64) (gitpack.Type, []byte, error) {
 		var before func(int64) error
 		if grow != nil {
-			before = func(footprint int64) error { return grow(held, footprint) }
+			before = func(footprint int64) error { return grow(held, footprint+charge) }
 		}
+		if ahead != nil {
+			ahead(id, n)
+		}
+		n++
 		return v.getSized(ctx, id, before)
 	})
 }
@@ -1739,4 +1769,63 @@ func (v *view) fillSizes(ctx context.Context, rd *Reader, trees []Tree) error {
 		}
 	}
 	return nil
+}
+
+const (
+	walkAhead       = 256
+	walkAheadCharge = 2<<20 + 64<<10
+)
+
+func (v *view) graphAhead(ctx context.Context, limit int) func(id gitpack.SHA, walked int) {
+	if !slices.ContainsFunc(v.layers, func(l midx.Entry) bool { return l.IsNative() && graphID(l) != "" }) {
+		return nil
+	}
+	r := newReader(v)
+	var kept map[gitpack.SHA]bool
+	parents := func(c gitpack.SHA) ([]gitpack.SHA, bool) {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		gc, ok, err := v.graphCommit(ctx, c)
+		if err != nil || !ok {
+			return nil, ok && err == nil
+		}
+		ps := make([]gitpack.SHA, len(gc.Parents))
+		for i, p := range gc.Parents {
+			ps[i] = gitpack.SHA(p)
+		}
+		return ps, true
+	}
+	return func(id gitpack.SHA, walked int) {
+		if kept[id] || ctx.Err() != nil {
+			return
+		}
+		batch := aheadBatch(id, min(walkAhead, limit-walked), parents)
+		kept = r.prefetchKept(ctx, batch)
+	}
+}
+
+func aheadBatch(start gitpack.SHA, want int, parents func(gitpack.SHA) ([]gitpack.SHA, bool)) []gitpack.SHA {
+	var batch []gitpack.SHA
+	seen := map[gitpack.SHA]bool{start: true}
+	queue := []gitpack.SHA{start}
+	for probes := 0; len(queue) > 0 && len(batch) < want && probes < 2*walkAhead; probes++ {
+		c := queue[0]
+		queue = queue[1:]
+		batch = append(batch, c)
+		ps, ok := parents(c)
+		if !ok {
+			continue
+		}
+		for _, p := range ps {
+			if len(seen) >= 2*walkAhead {
+				break
+			}
+			if !seen[p] {
+				seen[p] = true
+				queue = append(queue, p)
+			}
+		}
+	}
+	return batch
 }

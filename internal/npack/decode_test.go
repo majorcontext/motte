@@ -38,6 +38,20 @@ func TestDecodeRecordChecksTheEntryBeforeItDecodes(t *testing.T) {
 		if err != nil || body == nil || !bytes.Equal(body, objs[i].body) {
 			t.Fatalf("valid record %d: %d bytes, %v", i, len(body), err)
 		}
+		n := len(objs[i].body)
+		buf := bytes.Repeat([]byte{0xee}, n+2)
+		body, err = npack.DecodeRecordInto(es[i], recs[i], buf[1:1:1+n])
+		if err != nil || !bytes.Equal(body, objs[i].body) || buf[0] != 0xee || buf[n+1] != 0xee {
+			t.Fatalf("valid record %d into a slot: %d bytes, guards %x %x, %v", i, len(body), buf[0], buf[n+1], err)
+		}
+		if n > 0 && &body[0] != &buf[1] {
+			t.Errorf("record %d was decoded outside its slot", i)
+		}
+		if n > 0 {
+			if _, err := npack.DecodeRecordInto(es[i], recs[i], buf[1:1:n]); !errors.Is(err, npack.ErrCorrupt) {
+				t.Errorf("record %d into a slot one byte short: %v, want ErrCorrupt", i, err)
+			}
+		}
 	}
 	big := make([]byte, npack.ChunkSize+1)
 	bad := map[string]func(e *npack.Entry, rec []byte) []byte{
@@ -70,6 +84,9 @@ func TestDecodeRecordChecksTheEntryBeforeItDecodes(t *testing.T) {
 			e.Sum = sha256.Sum256(rec)
 			if _, err := npack.DecodeRecord(e, rec); !errors.Is(err, npack.ErrCorrupt) {
 				t.Errorf("%s on record %d: %v, want ErrCorrupt", name, i, err)
+			}
+			if _, err := npack.DecodeRecordInto(e, rec, make([]byte, 0, npack.ChunkSize)); !errors.Is(err, npack.ErrCorrupt) {
+				t.Errorf("%s on record %d into a slot: %v, want ErrCorrupt", name, i, err)
 			}
 		}
 	}
