@@ -43,6 +43,10 @@ func (c *contended) TreeIndex(_ context.Context, _ store.Repo, _ gitpack.SHA, en
 	return c.raw, ensure(int64(len(c.raw)))
 }
 
+func (c *contended) BlobsEachWith(ctx context.Context, repo store.Repo, shas []gitpack.SHA, grow func(int64) error, _ store.BlobPool, fn func(gitpack.SHA, []byte) error) error {
+	return c.BlobsEach(ctx, repo, shas, grow, fn)
+}
+
 func (c *contended) BlobsEach(_ context.Context, _ store.Repo, shas []gitpack.SHA, grow func(int64) error, fn func(gitpack.SHA, []byte) error) error {
 	for _, sha := range shas {
 		if err := grow(int64(len(c.blob))); err != nil {

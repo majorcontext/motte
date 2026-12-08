@@ -1,0 +1,174 @@
+package store_test
+
+import (
+	"bytes"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/store"
+)
+
+func TestBlobsEachWithDeliversInOrderInsideItsPool(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.push(40)
+	var want [][]byte
+	for _, objs := range w.sent {
+		for _, o := range objs {
+			want = append(want, o.Data)
+		}
+	}
+	trees, err := w.svc.PutObjects(t.Context(), repo, []gitpack.Object{{Type: gitpack.Tree}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := gitpack.Hash(gitpack.Blob, []byte("absent"))
+	big, err := w.svc.PutObjects(t.Context(), repo, []gitpack.Object{{Type: gitpack.Blob, Data: bytes.Repeat([]byte("b"), 4096)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("refused")
+	with := func(at int, sha gitpack.SHA) []gitpack.SHA {
+		return append(append(append([]gitpack.SHA{}, w.have[:at]...), sha), w.have[at:]...)
+	}
+	for _, c := range []struct {
+		name string
+		shas []gitpack.SHA
+		upto int
+		err  error
+	}{
+		{"blobs", w.have, len(w.have), nil},
+		{"a tree read ahead", with(25, trees[0]), 25, store.ErrInvalid},
+		{"a missing blob", with(10, missing), 10, store.ErrNotFound},
+		{"a blob that grow refuses", with(12, big[0]), 12, refused},
+	} {
+		var costs, got, grows atomic.Int64
+		held := int64(0)
+		pool := store.BlobPool{Workers: 4, Bytes: 3, Cost: func(int64) int64 { costs.Add(1); return 1 }}
+		grow := func(n int64) error {
+			grows.Add(1)
+			if n >= 4096 {
+				return refused
+			}
+			return nil
+		}
+		err := w.cold().BlobsEachWith(t.Context(), repo, c.shas, grow, pool, func(sha gitpack.SHA, data []byte) error {
+			i := got.Add(1) - 1
+			held = max(held, costs.Load()-i)
+			if !bytes.Equal(data, want[i]) {
+				t.Errorf("%s: blob %d is %q, want %q", c.name, i, data, want[i])
+			}
+			return nil
+		})
+		if c.err == refused && grows.Load() != int64(c.upto)+1 {
+			t.Errorf("%s: grow called %d times, want once for each blob up to the one that it refuses", c.name, grows.Load())
+		}
+		if !errors.Is(err, c.err) || got.Load() != int64(c.upto) || held > pool.Bytes+1 {
+			t.Errorf("%s: %v after %d blobs, %d costed and not delivered, want %v after %d, at most the pool and the blob that waits for it, %d", c.name, err, got.Load(), held, c.err, c.upto, pool.Bytes+1)
+		}
+	}
+}
+
+func TestBlobsEachWithLeavesNoWorkerAfterFnStops(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.push(40)
+	stop := errors.New("stop")
+	synctest.Test(t, func(t *testing.T) {
+		n := 0
+		pool := store.BlobPool{Workers: 4, Bytes: 8, Cost: func(int64) int64 { return 1 }}
+		err := w.svc.BlobsEachWith(t.Context(), repo, w.have, nil, pool, func(gitpack.SHA, []byte) error {
+			if n++; n == 5 {
+				return stop
+			}
+			return nil
+		})
+		if !errors.Is(err, stop) || n != 5 {
+			t.Errorf("%v after %d blobs, want the error of fn after 5", err, n)
+		}
+	})
+}
+
+func TestBlobsEachWithReadsADeltaOfALargeBaseInItsTurn(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.push(8)
+	base := bytes.Repeat([]byte("base "), 16<<10)
+	small := []byte("a small blob stored as a delta of a large base")
+	body := []byte("PACK\x00\x00\x00\x02\x00\x00\x00\x02")
+	at := len(body)
+	body = append(body, entryBytes(3, nil, base)...)
+	off := len(body)
+	body = append(body, entryBytes(6, gitpack.EncodeOfs(int64(off-at)), insertDelta(len(base), small))...)
+	sum := sha1.Sum(body)
+	pack := append(body, sum[:]...)
+	sb, ss := gitpack.Hash(gitpack.Blob, base), gitpack.Hash(gitpack.Blob, small)
+	es := []gitpack.IdxEntry{{Name: sb, Off: uint32(at)}, {Name: ss, Off: uint32(off)}}
+	slices.SortFunc(es, func(a, b gitpack.IdxEntry) int { return bytes.Compare(a.Name[:], b.Name[:]) })
+	id := sha256.Sum256(pack)
+	if err := w.svc.ImportPack(t.Context(), repo, hex.EncodeToString(id[:]), gitpack.BuildIdx(es, sum), pack); err != nil {
+		t.Fatal(err)
+	}
+	shas := append(append(append([]gitpack.SHA{}, w.have[:4]...), ss), w.have[4:]...)
+	var got [][]byte
+	pool := store.BlobPool{Workers: 4, Bytes: 1 << 20, Cost: func(n int64) int64 { return 3 * n }}
+	err := w.cold().BlobsEachWith(t.Context(), repo, shas, nil, pool, func(_ gitpack.SHA, data []byte) error {
+		got = append(got, data)
+		return nil
+	})
+	if err != nil || len(got) != len(shas) || !bytes.Equal(got[4], small) {
+		t.Errorf("%v, %d blobs, the delta read as %q, want %d blobs and %q", err, len(got), got[min(4, len(got)-1)], len(shas), small)
+	}
+}
+
+func TestAStopOfFnCancelsThePrefetchOfTheNextBatch(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.push(256)
+	before := w.mem.keys()
+	w.push(4)
+	second := ""
+	for _, k := range w.mem.keys() {
+		if !slices.Contains(before, k) && strings.HasSuffix(k, ".pack") {
+			second = k
+		}
+	}
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	stop := errors.New("stop")
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		w.spy.hold = func(key string) chan struct{} {
+			if key == second {
+				return release
+			}
+			return nil
+		}
+		pool := store.BlobPool{Workers: 4, Bytes: 8, Cost: func(int64) int64 { return 1 }}
+		start := time.Now()
+		err := svc.BlobsEachWith(t.Context(), repo, w.have, nil, pool, func(gitpack.SHA, []byte) error { return stop })
+		waited := time.Since(start)
+		close(release)
+		if second == "" || !errors.Is(err, stop) || waited != 0 {
+			t.Errorf("pack %q, %v after %v, want the error of fn at once, without the read of the next batch", second, err, waited)
+		}
+	})
+}
+
+func (b *memBucket) keys() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []string
+	for k := range b.m {
+		out = append(out, k)
+	}
+	return out
+}

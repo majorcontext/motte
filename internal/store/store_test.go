@@ -37,6 +37,7 @@ type spy struct {
 	writes, reads    atomic.Int64
 	failAt           int64
 	onDelete         func(key string)
+	hold             func(key string) chan struct{}
 	afterLanding     bool
 	unconditional    bool
 	mu               sync.Mutex
@@ -76,12 +77,32 @@ func (b *spy) Delete(ctx context.Context, key, version string) error {
 	return b.write(func() error { b.mu.Lock(); b.deletions++; b.mu.Unlock(); return b.Store.Delete(ctx, key, version) })
 }
 
+func (b *spy) wait(ctx context.Context, key string) error {
+	if b.hold == nil {
+		return nil
+	}
+	if release := b.hold(key); release != nil {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
 func (b *spy) Get(ctx context.Context, key string) ([]byte, error) {
+	if err := b.wait(ctx, key); err != nil {
+		return nil, err
+	}
 	b.reads.Add(1)
 	return b.Store.Get(ctx, key)
 }
 
 func (b *spy) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	if err := b.wait(ctx, key); err != nil {
+		return nil, err
+	}
 	b.reads.Add(1)
 	return b.Store.GetRange(ctx, key, off, n)
 }

@@ -678,8 +678,6 @@ type view struct {
 	// noGraph holds the keys of the graphs that this request found missing or corrupt, so a walk does not load one again
 	// for each commit.
 	noGraph sync.Map
-	// lerr is the last failed read of a delta base, which the pack reports as a missing name.
-	lerr atomic.Pointer[error]
 	// ahead holds what the prefetches of the request read.
 	ahead *aheadBuf
 	// window is the size of the aligned ranges that the reads of the request make; zero reads what each object needs.
@@ -689,10 +687,16 @@ type view struct {
 	before, after time.Time
 }
 
+// baseErr holds the failed read of a delta base of one read, which the pack reports as a missing name. Each read has
+// its own, so reads that run at the same time do not report the error of another.
+type baseErr struct{ err atomic.Pointer[error] }
+
 // missing is the error for a name that a pack lacks: the failed read of a delta base when there was one.
-func (v *view) missing() error {
-	if e := v.lerr.Load(); e != nil {
-		return *e
+func (b *baseErr) missing() error {
+	if b != nil {
+		if e := b.err.Load(); e != nil {
+			return *e
+		}
 	}
 	return ErrNotFound
 }
@@ -731,29 +735,30 @@ func (v *view) locate(ctx context.Context, sha gitpack.SHA) (*openPack, *layerH,
 	return nil, nil, 0, 0, ErrNotFound
 }
 
-func (v *view) find(ctx context.Context, sha gitpack.SHA) (*gitpack.Pack, error) {
+func (v *view) find(ctx context.Context, sha gitpack.SHA) (*gitpack.Pack, *baseErr, error) {
 	e, h, ord, _, err := v.locate(ctx, sha)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	be := &baseErr{}
 	return e.p.Bind(reqReader{b: e.b, ctx: ctx, ahead: v.ahead, window: v.window}).WithLookup(func(name gitpack.SHA) (int64, bool) {
 		_, off, ok, err := v.s.lookup(ctx, h, name, ord)
 		if err != nil {
-			v.lerr.Store(&err)
+			be.err.Store(&err)
 		}
 		return off, ok && err == nil
-	}), nil
+	}), be, nil
 }
 
 // size is the inflated size of sha, from the pack header.
 func (v *view) size(ctx context.Context, sha gitpack.SHA) (int64, error) {
-	p, err := v.find(ctx, sha)
+	p, be, err := v.find(ctx, sha)
 	if err != nil {
 		return 0, err
 	}
 	n, _, err := p.Size(sha)
 	if errors.Is(err, gitpack.ErrNotFound) {
-		return 0, v.missing()
+		return 0, be.missing()
 	}
 	return n, err
 }
@@ -765,46 +770,70 @@ func (v *view) get(ctx context.Context, sha gitpack.SHA) (gitpack.Type, []byte, 
 // getSized is get that tells before the size of the object, from the pack header, so a caller can reserve memory
 // before the object is inflated.
 func (v *view) getSized(ctx context.Context, sha gitpack.SHA, before func(size int64) error) (gitpack.Type, []byte, error) {
-	if t, d, ok := v.s.cached(v.prefix, sha, v.before); ok {
-		if before != nil {
-			if err := before(int64(len(d))); err != nil {
-				return 0, nil, err
-			}
-		}
-		return t, d, nil
-	}
-	p, err := v.find(ctx, sha)
-	if err != nil {
-		return 0, nil, err
+	pr := v.prepare(ctx, sha, before != nil)
+	if pr.err != nil {
+		return 0, nil, pr.err
 	}
 	if before != nil {
-		n, err := p.Footprint(sha)
-		switch {
-		case errors.Is(err, gitpack.ErrNotFound):
-			return 0, nil, v.missing()
-		case errors.Is(err, gitpack.ErrTooLarge):
-			return 0, nil, ErrTooLarge
-		case err != nil:
-			return 0, nil, err
-		}
-		if err := before(n); err != nil {
+		if err := before(pr.size); err != nil {
 			return 0, nil, err
 		}
 	}
-	t, d, depth, err := p.GetDepth(sha)
+	return v.inflate(ctx, pr)
+}
+
+type prepared struct {
+	sha    gitpack.SHA
+	size   int64
+	cached bool
+	t      gitpack.Type
+	data   []byte
+	p      *gitpack.Pack
+	be     *baseErr
+	err    error
+}
+
+func (v *view) prepare(ctx context.Context, sha gitpack.SHA, sized bool) *prepared {
+	pr := &prepared{sha: sha}
+	if t, d, ok := v.s.cached(v.prefix, sha, v.before); ok {
+		pr.cached, pr.t, pr.data, pr.size = true, t, d, int64(len(d))
+		return pr
+	}
+	if pr.p, pr.be, pr.err = v.find(ctx, sha); pr.err == nil && sized {
+		pr.size, pr.err = footprintOf(pr.p, pr.be, sha)
+	}
+	return pr
+}
+
+func (v *view) inflate(ctx context.Context, pr *prepared) (gitpack.Type, []byte, error) {
+	if pr.cached {
+		return pr.t, pr.data, nil
+	}
+	t, d, depth, err := pr.p.GetDepth(pr.sha)
 	statsFrom(ctx).object(len(d), depth)
 	if err == nil {
-		v.s.keepObject(v.prefix, sha, t, d, v.after)
+		v.s.keepObject(v.prefix, pr.sha, t, d, v.after)
 	}
 	switch {
 	case errors.Is(err, gitpack.ErrNotFound):
-		return 0, nil, v.missing()
+		return 0, nil, pr.be.missing()
 	case errors.Is(err, gitpack.ErrTooLarge):
 		return 0, nil, ErrTooLarge
 	case errors.Is(err, gitpack.ErrCorrupt):
 		return 0, nil, ErrInvalid
 	}
 	return t, d, err
+}
+
+func footprintOf(p *gitpack.Pack, be *baseErr, sha gitpack.SHA) (int64, error) {
+	n, err := p.Footprint(sha)
+	switch {
+	case errors.Is(err, gitpack.ErrNotFound):
+		return 0, be.missing()
+	case errors.Is(err, gitpack.ErrTooLarge):
+		return 0, ErrTooLarge
+	}
+	return n, err
 }
 
 type objKey struct {
@@ -935,7 +964,7 @@ func (r *Reader) prefetch(ctx context.Context, shas []gitpack.SHA, whole bool, w
 func (r *Reader) Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error) {
 	out := make([]bool, len(shas))
 	for i, sha := range shas {
-		_, err := r.v.find(ctx, sha)
+		_, _, err := r.v.find(ctx, sha)
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return nil, err
 		}
@@ -967,14 +996,27 @@ func (s *Service) Blobs(ctx context.Context, repo Repo, shas []gitpack.SHA, grow
 	return out, nil
 }
 
+type BlobPool struct {
+	Workers int
+	Bytes   int64
+	Cost    func(size int64) int64
+}
+
 // BlobsEach calls fn with each blob of shas, in order, as soon as it is read, and never holds the blobs that fn has seen.
 // Before it reads a blob, it calls grow, when it is set, with the size that this one holds while it is read. An error of
 // fn stops the read. Each blob is a slice of its own, so fn may keep it.
 func (s *Service) BlobsEach(ctx context.Context, repo Repo, shas []gitpack.SHA, grow func(size int64) error, fn func(sha gitpack.SHA, data []byte) error) error {
+	return s.BlobsEachWith(ctx, repo, shas, grow, BlobPool{}, fn)
+}
+
+// BlobsEachWith calls grow and fn from the goroutine of its caller and in the order of shas, as BlobsEach does, so a
+// caller needs no lock; the error of a blob inflated ahead is returned only when fn would reach that blob.
+func (s *Service) BlobsEachWith(ctx context.Context, repo Repo, shas []gitpack.SHA, grow func(size int64) error, pool BlobPool, fn func(sha gitpack.SHA, data []byte) error) error {
 	v, err := s.view(ctx, repo)
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	rd := newReader(v)
 	ahead := func(from int) chan struct{} {
 		done := make(chan struct{})
@@ -987,22 +1029,149 @@ func (s *Service) BlobsEach(ctx context.Context, repo Repo, shas []gitpack.SHA, 
 		return done
 	}
 	cur := ahead(0)
-	defer func() { <-cur }()
+	defer func() {
+		cancel()
+		<-cur
+	}()
 	for from := 0; from < len(shas); from += blobAhead {
 		nxt := ahead(from + blobAhead)
 		<-cur
 		cur = nxt
-		for i := from; i < min(from+blobAhead, len(shas)); i++ {
-			t, d, err := v.getSized(ctx, shas[i], grow)
-			if err != nil {
+		if err := v.eachInOrder(ctx, shas[from:min(from+blobAhead, len(shas))], grow, pool, fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type inflated struct {
+	pr         *prepared
+	cost       int64
+	dispatched bool
+	done       chan struct{}
+	t          gitpack.Type
+	data       []byte
+	err        error
+}
+
+func (v *view) eachInOrder(ctx context.Context, shas []gitpack.SHA, grow func(size int64) error, pool BlobPool, fn func(sha gitpack.SHA, data []byte) error) error {
+	deliver := func(sha gitpack.SHA, t gitpack.Type, d []byte, err error) error {
+		if err != nil {
+			return err
+		}
+		if t != gitpack.Blob {
+			return ErrInvalid
+		}
+		return fn(sha, d)
+	}
+	if pool.Workers < 2 || pool.Cost == nil {
+		for _, sha := range shas {
+			t, d, err := v.getSized(ctx, sha, grow)
+			if err := deliver(sha, t, d, err); err != nil {
 				return err
 			}
-			if t != gitpack.Blob {
-				return ErrInvalid
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+	preps := make(chan *prepared, 4*pool.Workers)
+	wg.Go(func() {
+		for _, sha := range shas {
+			select {
+			case preps <- v.prepare(ctx, sha, true):
+			case <-ctx.Done():
+				return
 			}
-			if err := fn(shas[i], d); err != nil {
+		}
+	})
+	busy := make(chan struct{}, pool.Workers)
+	slots := make([]*inflated, len(shas))
+	var used int64
+	taken, next := 0, 0
+	take := func(wait bool) (bool, error) {
+		var pr *prepared
+		if wait {
+			select {
+			case pr = <-preps:
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		} else {
+			select {
+			case pr = <-preps:
+			default:
+				return false, nil
+			}
+		}
+		in := &inflated{pr: pr}
+		if pr.err == nil && grow != nil {
+			pr.err = grow(pr.size)
+		}
+		if pr.err == nil {
+			in.cost = pool.Cost(pr.size)
+		}
+		slots[taken] = in
+		taken++
+		return true, nil
+	}
+	dispatch := func() {
+		for next < len(shas) {
+			if next == taken {
+				if ok, _ := take(false); !ok {
+					return
+				}
+			}
+			in := slots[next]
+			if in.pr.err != nil || in.cost > pool.Bytes || used+in.cost > pool.Bytes {
+				return
+			}
+			select {
+			case busy <- struct{}{}:
+			default:
+				return
+			}
+			in.dispatched, in.done = true, make(chan struct{})
+			used += in.cost
+			wg.Go(func() {
+				defer func() {
+					<-busy
+					close(in.done)
+				}()
+				in.t, in.data, in.err = v.inflate(ctx, in.pr)
+			})
+			next++
+		}
+	}
+	for i, sha := range shas {
+		if i == taken {
+			if _, err := take(true); err != nil {
 				return err
 			}
+		}
+		dispatch()
+		in := slots[i]
+		slots[i] = nil
+		if !in.dispatched {
+			next = max(next, i+1)
+			if in.pr.err != nil {
+				return in.pr.err
+			}
+			t, d, err := v.inflate(ctx, in.pr)
+			if err := deliver(sha, t, d, err); err != nil {
+				return err
+			}
+			continue
+		}
+		<-in.done
+		err := deliver(sha, in.t, in.data, in.err)
+		used -= in.cost
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1544,7 +1713,7 @@ func (v *view) fillSizes(ctx context.Context, rd *Reader, trees []Tree) error {
 			if _, ok := sizes[sha]; ok {
 				continue
 			}
-			p, err := v.find(ctx, sha)
+			p, _, err := v.find(ctx, sha)
 			if err != nil {
 				return err
 			}

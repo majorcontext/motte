@@ -207,7 +207,7 @@ func (v *view) openBlob(ctx context.Context, sha gitpack.SHA, grow func(size int
 	}
 	switch {
 	case errors.Is(err, gitpack.ErrNotFound):
-		return 0, nil, v.missing()
+		return 0, nil, ErrNotFound
 	case errors.Is(err, gitpack.ErrTooLarge):
 		return 0, nil, ErrTooLarge
 	case errors.Is(err, gitpack.ErrCorrupt):

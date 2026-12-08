@@ -27,9 +27,14 @@ const (
 	searchEntryCost   = 160
 	searchWindowCost  = search.WindowBytes + search.WindowFiles*96
 	searchBlobBound   = 3*gitpack.MaxObjectBytes + store.ReadAheadBytes
+	searchBlobPool    = 4 * reserveRead
+	searchVerifyBound = searchBlobBound + searchBlobPool
+	searchWorkers     = 4
 	searchAttempts    = 4
 	searchAnswerBytes = 2 * search.MaxAnswerBytes
 )
+
+var searchPool = store.BlobPool{Workers: searchWorkers, Bytes: searchBlobPool, Cost: func(size int64) int64 { return readCost(size, 3) }}
 
 var errSearchMore = errors.New("server: the search needs a larger reservation")
 
@@ -166,6 +171,7 @@ func (p *searchPaths) Close() { p.stack, p.out, p.byID, p.path = nil, nil, nil, 
 type searchBlobs struct {
 	s    *Server
 	repo store.Repo
+	pool store.BlobPool
 }
 
 func (b searchBlobs) Blobs(ctx context.Context, ids []string, fn func(int, []byte) error) error {
@@ -174,12 +180,12 @@ func (b searchBlobs) Blobs(ctx context.Context, ids []string, fn func(int, []byt
 		return err
 	}
 	i := 0
-	return b.s.objects.BlobsEach(ctx, b.repo, shas, func(size int64) error {
+	return b.s.objects.BlobsEachWith(ctx, b.repo, shas, func(size int64) error {
 		if readCost(size, 3)+store.ReadAheadBytes > searchBlobBound {
 			return store.ErrTooLarge
 		}
 		return nil
-	}, func(_ gitpack.SHA, data []byte) error {
+	}, b.pool, func(_ gitpack.SHA, data []byte) error {
 		err := fn(i, data)
 		i++
 		return err
@@ -257,7 +263,7 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 		if !errors.Is(err, errSearchMore) || attempt+1 == searchAttempts {
 			break
 		}
-		need := max(hold.need, hold.fixed+reserveRead+searchAnswerBytes+searchWindowCost+searchBlobBound)
+		need := max(hold.need, hold.fixed+reserveRead+searchAnswerBytes+searchWindowCost+searchVerifyBound)
 		hold.drop()
 		hold.need = 0
 		if need > store.MemoryBudget {
@@ -290,7 +296,7 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 
 func (s *Server) searchOnce(ctx context.Context, c call, commit gitpack.SHA, sreq search.Request, hold *searchHold, deadline time.Time) (api.SearchResponse, error) {
 	base := hold.fixed + reserveRead
-	const rest = searchAnswerBytes + searchWindowCost + searchBlobBound
+	const rest = searchAnswerBytes + searchWindowCost + searchVerifyBound
 	var peak int64
 	grow := func(n int64) error {
 		peak = max(peak, n)
@@ -402,7 +408,7 @@ func (s *Server) searchIndexed(ctx context.Context, c call, commit, tree gitpack
 	if err != nil {
 		return api.SearchResponse{}, false, err
 	}
-	if err := hold.grow(*peak + searchAnswerBytes + searchBlobBound); err != nil {
+	if err := hold.grow(*peak + searchAnswerBytes + searchVerifyBound); err != nil {
 		stream.Close()
 		return api.SearchResponse{}, true, err
 	}
@@ -412,7 +418,7 @@ func (s *Server) searchIndexed(ctx context.Context, c call, commit, tree gitpack
 
 func (s *Server) verifySearch(ctx context.Context, c call, commit, tree gitpack.SHA, indexTree string, stream search.Stream, q *search.Query, deadline time.Time) (api.SearchResponse, error) {
 	var read int64
-	res, err := search.Verify(ctx, countedBlobs{src: searchBlobs{s: s, repo: c.repo}, bytes: &read}, s.clock, stream, q, deadline)
+	res, err := search.Verify(ctx, countedBlobs{src: searchBlobs{s: s, repo: c.repo, pool: searchPool}, bytes: &read}, s.clock, stream, q, deadline)
 	if err != nil {
 		return api.SearchResponse{}, err
 	}

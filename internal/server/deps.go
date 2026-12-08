@@ -30,6 +30,7 @@ type objects interface {
 	KeepWalk(repo store.Repo, ref string, gen int64, tip gitpack.SHA)
 	Blobs(ctx context.Context, repo store.Repo, shas []gitpack.SHA, grow func(size int64) error) ([][]byte, error)
 	BlobsEach(ctx context.Context, repo store.Repo, shas []gitpack.SHA, grow func(size int64) error, fn func(sha gitpack.SHA, data []byte) error) error
+	BlobsEachWith(ctx context.Context, repo store.Repo, shas []gitpack.SHA, grow func(size int64) error, pool store.BlobPool, fn func(sha gitpack.SHA, data []byte) error) error
 	Has(ctx context.Context, repo store.Repo, shas []gitpack.SHA) ([]bool, error)
 	Get(ctx context.Context, repo store.Repo, sha gitpack.SHA) (gitpack.Type, []byte, error)
 	PutObjects(ctx context.Context, repo store.Repo, objs []gitpack.Object) ([]gitpack.SHA, error)
