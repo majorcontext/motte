@@ -12,11 +12,11 @@ import (
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/internal/clock"
 	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/search"
-	"github.com/majorcontext/motte/internal/search/scan"
-	"github.com/majorcontext/motte/internal/search/trigram"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/internal/treeindex"
+	"github.com/majorcontext/motte/search"
+	"github.com/majorcontext/motte/search/scan"
+	"github.com/majorcontext/motte/search/trigram"
 )
 
 const (

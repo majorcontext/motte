@@ -7,15 +7,27 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/mtsx"
-	"github.com/majorcontext/motte/internal/search"
+	"github.com/majorcontext/motte/mtsx"
+	"github.com/majorcontext/motte/search"
 )
 
 const MaxTrigrams = 20000
 
+// Files reads the layer files of an index. GetRange returns up to n bytes from off, fewer at the end of the file.
+type Files interface {
+	Get(ctx context.Context, key string) ([]byte, error)
+	GetRange(ctx context.Context, key string, off, n int64) ([]byte, error)
+}
+
+// Store also writes a layer file. CreateFrom stores the bytes of r under key only when key is absent, reports whether
+// it did, and stores nothing on an error of r or of the write.
+type Store interface {
+	Files
+	CreateFrom(ctx context.Context, key string, r io.Reader) (created bool, err error)
+}
+
 type Builder struct {
-	Store    bucket.Store
+	Store    Store
 	Blobs    search.Blobs
 	Scratch  func() mtsx.Scratch
 	Charge   func(int64) error

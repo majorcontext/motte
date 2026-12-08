@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/majorcontext/motte/internal/mtsx"
-	"github.com/majorcontext/motte/internal/search"
+	"github.com/majorcontext/motte/mtsx"
+	"github.com/majorcontext/motte/search"
 )
 
 const (

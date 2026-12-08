@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/internal/mtsx"
-	"github.com/majorcontext/motte/internal/search/trigram"
 	"github.com/majorcontext/motte/meta"
+	"github.com/majorcontext/motte/mtsx"
+	"github.com/majorcontext/motte/search/trigram"
 )
 
 type Publisher struct {

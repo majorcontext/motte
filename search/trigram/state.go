@@ -7,8 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/mtsx"
+	"github.com/majorcontext/motte/mtsx"
 )
 
 var (
@@ -36,6 +35,8 @@ type Layer struct {
 	Names int
 }
 
+// State is the index of one immutable snapshot, Tree, named by the hex of a 20-byte id. A Publisher changes it only
+// by a compare and swap on Generation; Generation 0 is no index.
 type State struct {
 	Generation int64
 	RefGen     int64
@@ -130,7 +131,9 @@ func (p *MemPublisher) Retired() []string {
 	return out
 }
 
-func (p *MemPublisher) Collect(ctx context.Context, store bucket.Store, cut time.Time) ([]string, error) {
+// Collect deletes the retired files whose retirement is not after cut. remove deletes one file and reports found
+// false for a file that is absent, which Collect forgets once AbsentHold has passed.
+func (p *MemPublisher) Collect(ctx context.Context, remove func(ctx context.Context, key string) (found bool, err error), cut time.Time) ([]string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	named := map[string]bool{}
@@ -148,18 +151,15 @@ func (p *MemPublisher) Collect(ctx context.Context, store bucket.Store, cut time
 		if at.After(cut) {
 			continue
 		}
-		v, err := store.Version(ctx, k)
-		if errors.Is(err, bucket.ErrNotFound) {
+		found, err := remove(ctx, k)
+		if err != nil {
+			return deleted, err
+		}
+		if !found {
 			if !at.After(cut.Add(-AbsentHold)) {
 				delete(p.retired, k)
 			}
 			continue
-		}
-		if err != nil {
-			return deleted, err
-		}
-		if err := store.Delete(ctx, k, v); err != nil {
-			return deleted, err
 		}
 		delete(p.retired, k)
 		deleted = append(deleted, k)

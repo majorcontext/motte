@@ -13,8 +13,8 @@ import (
 	"github.com/majorcontext/motte/identity"
 	"github.com/majorcontext/motte/identity/oidc"
 	"github.com/majorcontext/motte/internal/bucket/s3"
-	"github.com/majorcontext/motte/internal/search/trigram"
 	"github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/search/trigram"
 	"github.com/majorcontext/motte/signing"
 )
 

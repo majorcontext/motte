@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/coder/quartz"
 	"github.com/majorcontext/motte/internal/clock"
 )
 
@@ -13,7 +14,7 @@ const verifyBatch = 256
 
 var errStop = errors.New("search: stop")
 
-func Verify(ctx context.Context, src Blobs, c clock.Clock, s Stream, q *Query, deadline time.Time) (Result, error) {
+func Verify(ctx context.Context, src Blobs, c quartz.Clock, s Stream, q *Query, deadline time.Time) (Result, error) {
 	defer s.Close()
 	c = clock.Or(c)
 	col := q.collect()

@@ -21,13 +21,13 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/search"
-	"github.com/majorcontext/motte/internal/search/trigram"
 	"github.com/majorcontext/motte/internal/searchmeta"
 	"github.com/majorcontext/motte/internal/server"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/internal/testhook"
 	"github.com/majorcontext/motte/meta"
+	"github.com/majorcontext/motte/search"
+	"github.com/majorcontext/motte/search/trigram"
 	"github.com/majorcontext/motte/testserver"
 )
 

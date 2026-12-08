@@ -19,12 +19,12 @@ import (
 
 	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/bucket/mem"
-	"github.com/majorcontext/motte/internal/mtsx"
-	"github.com/majorcontext/motte/internal/search"
-	"github.com/majorcontext/motte/internal/search/scan"
-	"github.com/majorcontext/motte/internal/search/searchtest"
-	"github.com/majorcontext/motte/internal/search/trigram"
 	"github.com/majorcontext/motte/internal/searchmeta/pubtest"
+	"github.com/majorcontext/motte/mtsx"
+	"github.com/majorcontext/motte/search"
+	"github.com/majorcontext/motte/search/scan"
+	"github.com/majorcontext/motte/search/searchtest"
+	"github.com/majorcontext/motte/search/trigram"
 )
 
 var keys atomic.Int64
@@ -294,7 +294,7 @@ func TestCrashesLeaveTheOldStateAuthoritativeAndTheirFilesRetired(t *testing.T) 
 
 func onlyNamed(t *testing.T, pub *crashing, store bucket.Store, step int) {
 	t.Helper()
-	if _, err := pub.Collect(context.Background(), store, time.Now().Add(time.Hour)); err != nil {
+	if _, err := pub.Collect(context.Background(), removeFrom(store), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	st, _ := pub.Load(context.Background(), "main")
@@ -577,7 +577,7 @@ func TestTheCollectorSparesTheFilesOfARunningJob(t *testing.T) {
 		store := &failStore{Store: mem.New()}
 		pub := &crashing{MemPublisher: &trigram.MemPublisher{}}
 		collect := func() {
-			if _, err := pub.Collect(context.Background(), store, time.Now().Add(-time.Minute)); err != nil {
+			if _, err := pub.Collect(context.Background(), removeFrom(store), time.Now().Add(-time.Minute)); err != nil {
 				t.Error(err)
 			}
 		}
@@ -611,7 +611,7 @@ func TestTheCollectorSparesTheFilesOfARunningJob(t *testing.T) {
 		t.Errorf("a swap delayed past the deadline: %v, published %v", err, out.Published)
 	}
 	pub.delay = nil
-	if _, err := pub.Collect(context.Background(), store, now()); err != nil {
+	if _, err := pub.Collect(context.Background(), removeFrom(store), now()); err != nil {
 		t.Fatal(err)
 	}
 	onlyNamed(t, pub, store, 3)
@@ -620,7 +620,7 @@ func TestTheCollectorSparesTheFilesOfARunningJob(t *testing.T) {
 		mu.Lock()
 		clock = clock.Add(3 * time.Minute)
 		mu.Unlock()
-		if _, err := pub.Collect(context.Background(), store, now().Add(-2*time.Minute)); err != nil {
+		if _, err := pub.Collect(context.Background(), removeFrom(store), now().Add(-2*time.Minute)); err != nil {
 			t.Error(err)
 		}
 	}
@@ -641,7 +641,7 @@ func TestTheCollectorSparesTheFilesOfARunningJob(t *testing.T) {
 		mu.Lock()
 		clock = clock.Add(3 * time.Minute)
 		mu.Unlock()
-		if _, err := pub.Collect(context.Background(), store, now().Add(-2*time.Minute)); err != nil {
+		if _, err := pub.Collect(context.Background(), removeFrom(store), now().Add(-2*time.Minute)); err != nil {
 			t.Error(err)
 		}
 	}
@@ -649,7 +649,7 @@ func TestTheCollectorSparesTheFilesOfARunningJob(t *testing.T) {
 		t.Errorf("a crash after a late upload: %v", err)
 	}
 	late.before, pub.Fail = nil, nil
-	if _, err := pub.Collect(context.Background(), store, now().Add(-2*time.Minute)); err != nil {
+	if _, err := pub.Collect(context.Background(), removeFrom(store), now().Add(-2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	onlyNamed(t, pub, store, 5)
@@ -934,5 +934,18 @@ func TestAQueryWithWarmCachesReadsNoLayerAgain(t *testing.T) {
 	}
 	if reads[0] == 0 || reads[1] != 0 {
 		t.Errorf("reads of a query with a cold and a warm range cache: %v, want none the second time", reads)
+	}
+}
+
+func removeFrom(store bucket.Store) func(context.Context, string) (bool, error) {
+	return func(ctx context.Context, key string) (bool, error) {
+		v, err := store.Version(ctx, key)
+		if errors.Is(err, bucket.ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, store.Delete(ctx, key, v)
 	}
 }

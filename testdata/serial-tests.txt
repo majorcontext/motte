@@ -9,6 +9,6 @@ e2e/macos TestBarrier syncs the whole machine with sync(2), so a parallel test w
 e2e/macos TestBarrierMappedPageWrittenAgain syncs the whole machine with sync(2), so a parallel test would flush the pending writes that this test needs undelivered
 e2e/macos TestBarrierWithRacingWriters syncs the whole machine with sync(2), so a parallel test would flush the pending writes that this test needs undelivered
 e2e/macos TestBarrierSnapshotRecordsEveryWrite syncs the whole machine with sync(2), so a parallel test would flush the pending writes that this test needs undelivered
-internal/mtsx TestOpenOfAHostileFooterAllocatesLittle measures the bytes that the process allocates, which parallel tests would add to
-internal/search TestCompileAllocatesLessThanItsCharge reads the allocation count of the whole process, which a parallel test would raise
-internal/search/trigram TestARangeThatTheCacheRefusesIsNotCopied counts allocations with testing.AllocsPerRun, which counts the allocations of the whole process, so a parallel test would add to them
+mtsx TestOpenOfAHostileFooterAllocatesLittle measures the bytes that the process allocates, which parallel tests would add to
+search TestCompileAllocatesLessThanItsCharge reads the allocation count of the whole process, which a parallel test would raise
+search/trigram TestARangeThatTheCacheRefusesIsNotCopied counts allocations with testing.AllocsPerRun, which counts the allocations of the whole process, so a parallel test would add to them

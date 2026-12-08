@@ -50,6 +50,7 @@ type Layer struct {
 	Postings map[uint32][]uint32
 }
 
+// Identity names one layer file. Root is the opaque 20-byte id of the snapshot that the layer indexes.
 type Identity struct {
 	Root     [20]byte
 	Size     int64

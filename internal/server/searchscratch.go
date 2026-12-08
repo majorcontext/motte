@@ -12,7 +12,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/majorcontext/motte/internal/mtsx"
+	"github.com/majorcontext/motte/mtsx"
 )
 
 const (

@@ -14,12 +14,12 @@ import (
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/mtsx"
-	"github.com/majorcontext/motte/internal/search"
-	"github.com/majorcontext/motte/internal/search/trigram"
 	"github.com/majorcontext/motte/internal/searchmeta"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/meta"
+	"github.com/majorcontext/motte/mtsx"
+	"github.com/majorcontext/motte/search"
+	"github.com/majorcontext/motte/search/trigram"
 )
 
 const (

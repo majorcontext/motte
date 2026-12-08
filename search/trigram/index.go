@@ -9,9 +9,8 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/mtsx"
-	"github.com/majorcontext/motte/internal/search"
+	"github.com/majorcontext/motte/mtsx"
+	"github.com/majorcontext/motte/search"
 )
 
 const (
@@ -23,8 +22,10 @@ const (
 	readAheadBytes    = 1 << 20
 )
 
+// Charge of Index and Builder takes n bytes of a budget of the caller for n > 0, may refuse with an error, and gives
+// back n bytes for n < 0; a nil Charge is no budget.
 type Index struct {
-	Store      bucket.Store
+	Store      Files
 	Pub        Publisher
 	Ref        string
 	Charge     func(int64) error
@@ -75,7 +76,7 @@ func (l *ledger) release() {
 
 type readerAt struct {
 	ctx   context.Context
-	store bucket.Store
+	store Files
 	key   string
 	led   *ledger
 	cache *Readers
@@ -99,7 +100,7 @@ func (r readerAt) ReadAt(p []byte, off int64) (int, error) {
 	return copy(p, b), nil
 }
 
-func open(ctx context.Context, store bucket.Store, l Layer, led *ledger, cache *Readers) (*mtsx.Reader, error) {
+func open(ctx context.Context, store Files, l Layer, led *ledger, cache *Readers) (*mtsx.Reader, error) {
 	at := readerAt{ctx, store, l.Key, led, cache}
 	key := cache.readerKey(l)
 	if x := cache.get(key); x != nil {

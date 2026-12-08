@@ -24,9 +24,9 @@ import (
 	"github.com/majorcontext/motte/internal/clock"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/repos"
-	"github.com/majorcontext/motte/internal/search/trigram"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/meta"
+	"github.com/majorcontext/motte/search/trigram"
 )
 
 // Config is the dependencies of a Server. New builds the object service from Meta and Bucket, so every composition

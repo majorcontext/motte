@@ -21,6 +21,8 @@ type Result struct {
 	Verified int
 }
 
+// Entry is one file. Path sorts in byte order, and Blob is the lower-case hex of a 20-byte id that names one
+// immutable content: a source must give the same bytes for a blob id every time.
 type Entry struct {
 	Path string
 	Blob string
@@ -32,14 +34,19 @@ type Candidate struct {
 	Unsearched bool
 }
 
+// Tree lists the files of an immutable snapshot, named by the hex of a 20-byte id, in path order.
 type Tree interface {
 	Files(ctx context.Context, tree string) (Stream, error)
 }
 
+// Blobs delivers the content of ids in their order, calling fn with i from 0 up. data belongs to the source and is
+// valid only until fn returns. An error of fn stops the read and is returned.
 type Blobs interface {
 	Blobs(ctx context.Context, ids []string, fn func(i int, data []byte) error) error
 }
 
+// Stream gives windows of candidates in strictly increasing path order, each within WindowFiles and WindowBytes, and
+// an empty window at the end. A window is valid only until the next call. Close releases what the stream holds.
 type Stream interface {
 	Next(ctx context.Context) ([]Candidate, error)
 	Close()
