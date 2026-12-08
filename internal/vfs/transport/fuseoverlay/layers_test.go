@@ -3,6 +3,7 @@
 package fuseoverlay
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,8 +11,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/layerrow"
 	"github.com/majorcontext/motte/internal/vfs/layers"
+	"github.com/majorcontext/motte/internal/vfs/lower"
 	"github.com/majorcontext/motte/internal/vfs/transport"
 	volattr "github.com/majorcontext/motte/volume"
 )
@@ -69,7 +72,7 @@ func TestLayerSitsBelowTheBaseAndMountsOnlyForItsKey(t *testing.T) {
 	if len(f.opened) != 2 || f.opened[0] != layerTree || f.opened[1] != layerTree2 {
 		t.Errorf("opened trees = %v", f.opened)
 	}
-	if b, _ := os.ReadFile(filepath.Join(f.volDir(), "layers")); string(b) != keyOf(t, "lock v1")+"\n"+keyFor(t, layerDecl2, "lock v1") {
+	if b, _ := os.ReadFile(filepath.Join(f.volDir(), "layers")); string(b) != keyOf(t, "lock v1")+" tree "+layerTree+"\n"+keyFor(t, layerDecl2, "lock v1")+" tree "+layerTree2 {
 		t.Errorf("layer record = %q", b)
 	}
 	f.calls = nil
@@ -80,7 +83,7 @@ func TestLayerSitsBelowTheBaseAndMountsOnlyForItsKey(t *testing.T) {
 			order = append(order, c)
 		}
 	}
-	want := []string{"unmount T 0", "layer.unmount", "layer.close", "layer.unmount", "layer.close", "lower.unmount", "lower.close"}
+	want := []string{"unmount T 0", "unmount S/vol/v1/layer1 0", "layer.unmount", "layer.close", "unmount S/vol/v1/layer0 0", "layer.unmount", "layer.close", "lower.unmount", "lower.close"}
 	if strings.Join(order, ",") != strings.Join(want, ",") {
 		t.Errorf("release order = %q, want %q", order, want)
 	}
@@ -160,7 +163,7 @@ func TestAFailedOverlayMountReleasesTheLayersFromTheLast(t *testing.T) {
 			order = append(order, c)
 		}
 	}
-	if got := strings.Join(order, ","); got != "layer.unmount,layer.unmount,lower.unmount" {
+	if got := strings.Join(order, ","); got != "unmount S/vol/v1/layer1 0,layer.unmount,unmount S/vol/v1/layer0 0,layer.unmount,lower.unmount" {
 		t.Errorf("rollback order = %q", got)
 	}
 }
@@ -241,7 +244,7 @@ func TestAFailedLayerUnmountStaysUntilARetrySucceeds(t *testing.T) {
 	t.Parallel()
 	p, f := layerPlugin(t, "lock v1")
 	must(t, publishLayers(p, f))
-	f.fail["layer.unmount"] = errors.New("busy")
+	f.fail["unmount S/vol/v1/layer1 0"] = errors.New("busy")
 	f.fail["unmount S/vol/v1/layer1 2"] = errors.New("busy")
 	if err := f.att.Detach(t.Context()); err == nil {
 		t.Fatal("a failed layer unmount answered nil")
@@ -249,7 +252,150 @@ func TestAFailedLayerUnmountStaysUntilARetrySucceeds(t *testing.T) {
 	clear(f.fail)
 	f.calls = nil
 	must(t, f.att.Detach(t.Context()))
-	if got := withoutHost(f.calls); !slices.Equal(got, []string{"unmount T 0", "mounts", "layer.unmount", "layer.close", "lower.unmount", "lower.close"}) {
+	if got := withoutHost(f.calls); !slices.Equal(got, []string{"unmount T 0", "mounts", "unmount S/vol/v1/layer1 0", "layer.unmount", "layer.close", "lower.unmount", "lower.close"}) {
 		t.Fatalf("the retry forgot the failed layer: %q", got)
+	}
+}
+
+func attachSecond(t *testing.T, p *Transport, f *fakeMnt) transport.Attachment {
+	t.Helper()
+	w := f.workspace(testCommit)
+	w.StateDir, w.Target = filepath.Join(f.state, "vol", "v2"), filepath.Join(f.state, "target2")
+	att, err := p.Attach(t.Context(), w)
+	must(t, err)
+	return att
+}
+
+func TestVolumesOfOneNodeShareTheMountOfALayer(t *testing.T) {
+	t.Parallel()
+	p, f := layerPlugin(t, "lock v1")
+	must(t, publishLayers(p, f))
+	first := f.att
+	second := attachSecond(t, p, f)
+	if len(f.opened) != 2 {
+		t.Fatalf("opened %v, want one mount for each of the two layers", f.opened)
+	}
+	binds := 0
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "bind S/shared/") {
+			binds++
+		}
+	}
+	if binds != 4 {
+		t.Errorf("%d binds, want 4 for two volumes of two layers", binds)
+	}
+	f.calls = nil
+	must(t, first.Detach(t.Context()))
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "layer.") {
+			t.Fatalf("the first detach touched a shared mount that the second volume holds: %q", f.calls)
+		}
+	}
+	must(t, second.Detach(t.Context()))
+	if n := strings.Count(strings.Join(f.calls, ","), "layer.close"); n != 2 {
+		t.Errorf("%d layer closes after the last detach, want 2: %q", n, f.calls)
+	}
+}
+
+func TestAVolumeWithEditsMountsTheRecordedTreeWithoutItsRow(t *testing.T) {
+	t.Parallel()
+	p, f := layerPlugin(t, "lock v1")
+	must(t, os.MkdirAll(filepath.Join(f.volDir(), "upper"), 0o755))
+	must(t, os.WriteFile(filepath.Join(f.volDir(), "upper", "edit"), []byte("x"), 0o644))
+	must(t, os.WriteFile(filepath.Join(f.volDir(), "base"), []byte(testCommit), 0o600))
+	must(t, os.WriteFile(filepath.Join(f.volDir(), "layers"), []byte(keyOf(t, "lock v1")+" tree "+layerTree2), 0o600))
+	f.rows = nil
+	must(t, publishLayers(p, f))
+	if len(f.opened) != 1 || f.opened[0] != layerTree2 {
+		t.Errorf("opened %v, want the tree of the record", f.opened)
+	}
+}
+
+func TestReleaseOfADeadVolumeReclaimsTheSharedMountsOfADeadProcess(t *testing.T) {
+	t.Parallel()
+	p, f := layerPlugin(t, "lock v1")
+	must(t, os.MkdirAll(filepath.Join(f.volDir(), "layer0"), 0o755))
+	must(t, os.WriteFile(filepath.Join(f.volDir(), "base"), []byte(testCommit), 0o600))
+	shared := filepath.Join(f.state, "shared", layerTree+"-7000000000")
+	f.ents = []mountEntry{
+		{Mountpoint: filepath.Join(f.volDir(), "lower"), FSType: "fuse.motte-vfs"},
+		{Mountpoint: filepath.Join(f.volDir(), "layer0"), FSType: "fuse.motte-vfs"},
+		{Mountpoint: shared, FSType: "fuse.motte-vfs"},
+	}
+	must(t, unpublish(p, f))
+	if strings.Count(strings.Join(f.calls, ","), "unmount S/shared/") != 1 {
+		t.Errorf("calls %q, want one unmount of the dead shared mount", f.calls)
+	}
+}
+
+func TestAFailedOpenOfASharedMountLeavesNothingAndTheNextVolumeRetries(t *testing.T) {
+	t.Parallel()
+	p, f := layerPlugin(t, "lock v1")
+	f.fail["layer.mount"] = errors.New("boom")
+	must(t, publishLayers(p, f))
+	if got := overlayOpts(f); strings.Contains(got, "layer0") || len(p.shared.m) != 0 {
+		t.Fatalf("options %q, %d shared entries: a failed open must leave no layer and no entry", got, len(p.shared.m))
+	}
+	clear(f.fail)
+	f.calls = nil
+	must(t, unpublish(p, f))
+	must(t, publishLayers(p, f))
+	if got := overlayOpts(f); !strings.Contains(got, "layer1") {
+		t.Errorf("options = %q, want both layers after the retry", got)
+	}
+}
+
+func TestVolumesOfAnotherOwnerShareNoLayerMount(t *testing.T) {
+	t.Parallel()
+	p, f := layerPlugin(t, "lock v1")
+	o, err := pathsOf(f.volDir())
+	must(t, err)
+	tree, _ := gitpack.ParseSHA(layerTree)
+	for _, uid := range []uint32{1, 1, 2} {
+		e := layerEnv{cfg: lower.Config{UID: uid}, base: fakeLower{f, "lower."}, o: o}
+		if _, err := p.shared.acquire(t.Context(), f, e, tree); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(f.opened) != 2 {
+		t.Errorf("opened %v, want one mount for each owner", f.opened)
+	}
+}
+
+func TestReleaseOfADeadVolumeSparesTheSharedMountsOfLiveVolumes(t *testing.T) {
+	t.Parallel()
+	p, f := layerPlugin(t, "lock v1")
+	must(t, publishLayers(p, f))
+	dead := filepath.Join(f.state, "vol", "v2")
+	must(t, os.MkdirAll(dead, 0o755))
+	must(t, os.WriteFile(filepath.Join(dead, "base"), []byte(testCommit), 0o600))
+	w := f.workspace(testCommit)
+	w.StateDir = dead
+	f.calls = nil
+	if _, err := p.Release(t.Context(), w); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(f.calls, ","), "unmount S/shared/") {
+		t.Errorf("calls %q: a live shared mount was unmounted", f.calls)
+	}
+}
+
+func TestAWaiterThatIsCancelledDropsItsReferenceOnly(t *testing.T) {
+	t.Parallel()
+	p, f := layerPlugin(t, "lock v1")
+	o, err := pathsOf(f.volDir())
+	must(t, err)
+	tree, _ := gitpack.ParseSHA(layerTree)
+	e := layerEnv{cfg: lower.Config{}, base: fakeLower{f, "lower."}, o: o}
+	k := sharedKey{tree: layerTree, time: e.base.time().UnixNano()}
+	sh := &shared{key: k, dir: filepath.Join(f.state, "shared", "x"), refs: &refStore{}, n: 1, ready: make(chan struct{})}
+	p.shared.m = map[sharedKey]*shared{k: sh}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := p.shared.acquire(ctx, f, e, tree); !errors.Is(err, context.Canceled) {
+		t.Fatalf("acquire = %v, want the cancellation", err)
+	}
+	if sh.n != 1 || p.shared.m[k] != sh {
+		t.Errorf("n = %d, entry kept = %v: the waiter must drop only its own reference", sh.n, p.shared.m[k] == sh)
 	}
 }

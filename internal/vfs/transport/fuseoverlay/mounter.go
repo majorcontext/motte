@@ -5,6 +5,7 @@ package fuseoverlay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"syscall"
 	"time"
 
@@ -26,6 +27,7 @@ type mounter interface {
 	// layersByBase reads the rows of the layers with the base key from the store of cfg, most recently used first.
 	layersByBase(ctx context.Context, cfg lower.Config, base string) ([]layerrow.Row, error)
 	mountOverlay(target, options string) error
+	bindReadOnly(src, dst string) error
 	unmount(target string, flags int) error
 	mounts() ([]mountEntry, error)
 }
@@ -75,6 +77,17 @@ func (osMounter) layersByBase(ctx context.Context, cfg lower.Config, base string
 
 func (osMounter) mountOverlay(target, options string) error {
 	return syscall.Mount("overlay", target, "overlay", 0, options)
+}
+
+func (osMounter) bindReadOnly(src, dst string) error {
+	if err := syscall.Mount(src, dst, "", syscall.MS_BIND, ""); err != nil {
+		return fmt.Errorf("bind %s: %w", dst, err)
+	}
+	if err := syscall.Mount("", dst, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV, ""); err != nil {
+		_ = syscall.Unmount(dst, syscall.MNT_DETACH)
+		return fmt.Errorf("remount %s read only: %w", dst, err)
+	}
+	return nil
 }
 
 func (osMounter) unmount(target string, flags int) error { return syscall.Unmount(target, flags) }

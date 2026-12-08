@@ -66,6 +66,7 @@ type layer struct {
 	host      transport.Host
 	mounted   bool
 	extra     []*layerMount
+	tel       tel.Telemetry
 	stopPacks func()
 }
 
@@ -79,11 +80,11 @@ func (y *layer) endPacks() {
 // release unmounts the layers and the FUSE lower, stops the control socket and closes the VFS and then the node
 // cache. It never touches the overlay. A lower that does not unmount is detached, which is safe only because the
 // caller has unmounted the overlay. A layer or the lower that stays keeps its state, so a retry finishes the job.
-func (y *layer) release(m mounter, dir string) error {
+func (y *layer) release(m mounter, set *sharedMounts, dir string) error {
 	y.endPacks()
 	var first error
 	for _, lm := range slices.Backward(y.extra) {
-		if err := lm.release(m); err != nil && first == nil {
+		if err := lm.release(m, set, y.tel); err != nil && first == nil {
 			first = err
 		}
 	}

@@ -23,7 +23,8 @@ import (
 
 // Transport mounts workspaces as overlays. The zero value is ready; New names it.
 type Transport struct {
-	mnt mounter
+	mnt    mounter
+	shared sharedMounts
 }
 
 var (
@@ -112,9 +113,9 @@ func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o ov
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", w.Base, err)
 	}
-	y := &layer{lower: ll, host: w.Host}
+	y := &layer{lower: ll, host: w.Host, tel: w.Telemetry}
 	undo := func(err error) (*attachment, error) {
-		if rerr := y.release(m, o.lower); rerr != nil {
+		if rerr := y.release(m, &t.shared, o.lower); rerr != nil {
 			w.Telemetry.LogError(ctx, "undo of a failed publish", rerr)
 		}
 		return nil, err
@@ -141,7 +142,7 @@ func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o ov
 	if err != nil {
 		return undo(err)
 	}
-	env := layerEnv{cfg: cfg, base: ll, env: w.LayerEnv, o: o, edits: edits, tel: w.Telemetry}
+	env := layerEnv{cfg: cfg, base: ll, env: w.LayerEnv, o: o, edits: edits, tel: w.Telemetry, set: &t.shared}
 	if w.Host != nil {
 		env.packs = w.Host.SetLayers
 	}
@@ -184,7 +185,10 @@ func (t *Transport) Release(ctx context.Context, w transport.Workspace) (bool, e
 			}
 		}
 	}
-	return true, unmountLower(m, o.lower)
+	if err := unmountLower(m, o.lower); err != nil {
+		return true, err
+	}
+	return true, t.shared.reclaim(m, ents, o)
 }
 
 // Remove deletes upper, work and the other files of the volume. It never walks into a lower mount point.
@@ -246,7 +250,7 @@ func (a *attachment) Detach(context.Context) error {
 	if err := noOverlayRefs(ents, a.o); err != nil {
 		return err
 	}
-	if err := a.lay.release(m, a.o.lower); err != nil {
+	if err := a.lay.release(m, &a.t.shared, a.o.lower); err != nil {
 		return fmt.Errorf("unmount %s: %w", a.o.lower, err)
 	}
 	a.done = true

@@ -1,0 +1,157 @@
+//go:build linux
+
+package fuseoverlay
+
+import (
+	"context"
+	"errors"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/majorcontext/motte/client"
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/vfs/store"
+)
+
+var errNoRefs = errors.New("the shared layer has no live reference")
+
+type storeRef struct {
+	id   string
+	st   store.Store
+	dead bool
+}
+
+type refStore struct {
+	mu   sync.Mutex
+	refs []*storeRef
+}
+
+func (s *refStore) add(id string, st store.Store) *storeRef {
+	r := &storeRef{id: id, st: st}
+	s.mu.Lock()
+	s.refs = append(s.refs, r)
+	s.mu.Unlock()
+	return r
+}
+
+func (s *refStore) remove(r *storeRef) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, x := range s.refs {
+		if x == r {
+			s.refs = append(s.refs[:i:i], s.refs[i+1:]...)
+			return
+		}
+	}
+}
+
+func (s *refStore) live() []*storeRef {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*storeRef
+	for _, r := range s.refs {
+		if !r.dead {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func fenced(err error) bool {
+	return errors.Is(err, store.ErrGrantRefused) || errors.Is(err, client.ErrClaimLost) || errors.Is(err, client.ErrRepoForbidden)
+}
+
+func try[T any](ctx context.Context, s *refStore, fn func(store.Store) (T, error)) (T, error) {
+	var zero T
+	err := errNoRefs
+	for _, r := range s.live() {
+		v, e := fn(r.st)
+		if e == nil {
+			return v, nil
+		}
+		if ctx.Err() != nil {
+			return zero, e
+		}
+		if fenced(e) {
+			s.mu.Lock()
+			r.dead = true
+			s.mu.Unlock()
+		}
+		err = e
+	}
+	return zero, err
+}
+
+func (s *refStore) Commit(ctx context.Context, sha gitpack.SHA) (gitpack.SHA, time.Time, error) {
+	type c struct {
+		tree gitpack.SHA
+		when time.Time
+	}
+	v, err := try(ctx, s, func(st store.Store) (c, error) {
+		t, w, err := st.Commit(ctx, sha)
+		return c{t, w}, err
+	})
+	return v.tree, v.when, err
+}
+
+func (s *refStore) TreeBulk(ctx context.Context, sha gitpack.SHA, n int) ([]*store.Tree, error) {
+	return try(ctx, s, func(st store.Store) ([]*store.Tree, error) { return st.TreeBulk(ctx, sha, n) })
+}
+
+func (s *refStore) Blobs(ctx context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	return try(ctx, s, func(st store.Store) ([][]byte, error) { return st.Blobs(ctx, shas) })
+}
+
+func (s *refStore) PutObjects(context.Context, []gitpack.Object) error {
+	return errors.New("a shared layer mount is read only")
+}
+
+func (s *refStore) Object(ctx context.Context, sha gitpack.SHA) (gitpack.Type, []byte, error) {
+	type o struct {
+		t gitpack.Type
+		d []byte
+	}
+	v, err := try(ctx, s, func(st store.Store) (o, error) {
+		t, d, err := st.Object(ctx, sha)
+		return o{t, d}, err
+	})
+	return v.t, v.d, err
+}
+
+func (s *refStore) OpenBlob(ctx context.Context, sha gitpack.SHA) (int64, io.ReadCloser, error) {
+	type b struct {
+		n int64
+		r io.ReadCloser
+	}
+	v, err := try(ctx, s, func(st store.Store) (b, error) {
+		bs, ok := st.(store.BlobStreamer)
+		if !ok {
+			return b{}, store.ErrNoBlobStream
+		}
+		n, r, err := bs.OpenBlob(ctx, sha)
+		return b{n, r}, err
+	})
+	return v.n, v.r, err
+}
+
+func (s *refStore) StreamBlobs(ctx context.Context, shas []gitpack.SHA, fn func(gitpack.SHA, []byte) error) error {
+	_, err := try(ctx, s, func(st store.Store) (struct{}, error) {
+		bs, ok := st.(store.BlobStreamBatcher)
+		if !ok {
+			return struct{}{}, store.ErrNoBlobStream
+		}
+		return struct{}{}, bs.StreamBlobs(ctx, shas, fn)
+	})
+	return err
+}
+
+func (s *refStore) TreeIndex(ctx context.Context, root gitpack.SHA, maxEntries int) ([]*store.Tree, error) {
+	return try(ctx, s, func(st store.Store) ([]*store.Tree, error) {
+		ix, ok := st.(store.TreeIndexer)
+		if !ok {
+			return nil, store.ErrNoBlobStream
+		}
+		return ix.TreeIndex(ctx, root, maxEntries)
+	})
+}

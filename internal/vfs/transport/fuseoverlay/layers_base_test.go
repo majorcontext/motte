@@ -36,7 +36,7 @@ func TestAMissMountsTheNearestLayerOfTheBaseAsAStartingPointAndNeverAsAHit(t *te
 		t.Fatalf("opened %v, want the tree of the base layer", f.opened)
 	}
 	fresh := keyOf(t, "lock v2")
-	if b, _ := os.ReadFile(filepath.Join(f.volDir(), "layers")); string(b) != "base "+old+" "+fresh {
+	if b, _ := os.ReadFile(filepath.Join(f.volDir(), "layers")); string(b) != "base "+old+" "+fresh+" tree "+layerTree {
 		t.Errorf("record = %q", b)
 	}
 	if m := mountOf(f, fresh); m.Hit || m.Base != old {

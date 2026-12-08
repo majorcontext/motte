@@ -107,6 +107,15 @@ func (f *fakeMnt) mountOverlay(target, opts string) error {
 	}
 	return err
 }
+func (f *fakeMnt) bindReadOnly(src, dst string) error {
+	err := f.rec("bind %s %s", src, dst)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil {
+		f.ents = append(f.ents, mountEntry{Mountpoint: dst, FSType: "fuse.motte-vfs", Opts: map[string]string{"bind": "1"}})
+	}
+	return err
+}
 func (f *fakeMnt) unmount(path string, flags int) error {
 	if f.gate != nil {
 		f.gate(path)
@@ -157,7 +166,8 @@ func (l fakeLower) unmount() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.ents = slices.DeleteFunc(l.ents, func(e mountEntry) bool {
-		return e.FSType == "fuse.motte-vfs" && (l.kind == "layer.") == isLayerName(filepath.Base(e.Mountpoint))
+		_, bind := e.Opts["bind"]
+		return e.FSType == "fuse.motte-vfs" && !bind && (l.kind == "layer.") == (filepath.Base(filepath.Dir(e.Mountpoint)) == "shared")
 	})
 	return nil
 }

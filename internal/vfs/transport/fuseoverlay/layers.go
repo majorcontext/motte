@@ -24,8 +24,9 @@ import (
 )
 
 type layerMount struct {
-	lower   lowerLayer
+	ref     *sharedRef
 	dir     string
+	tree    string
 	mounted bool
 	closed  bool
 	// declared is the key that the layer stands for. base is the key of the tree that the mount serves when that tree
@@ -34,19 +35,21 @@ type layerMount struct {
 	base     string
 }
 
-func (lm *layerMount) release(m mounter) error {
+func (lm *layerMount) release(m mounter, s *sharedMounts, tl tel.Telemetry) error {
 	if lm.closed {
 		return nil
 	}
 	if lm.mounted {
-		if err := lm.lower.unmount(); err != nil {
+		if err := umount(m, lm.dir); err != nil {
 			if derr := m.unmount(lm.dir, syscall.MNT_DETACH); derr != nil {
 				return err
 			}
 		}
 		lm.mounted = false
 	}
-	lm.lower.close()
+	if err := s.release(m, tl, lm.ref); err != nil {
+		return err
+	}
 	lm.closed = true
 	return nil
 }
@@ -59,10 +62,11 @@ type layerEnv struct {
 	edits bool
 	tel   tel.Telemetry
 	packs func(ctl.LayerPacker)
+	set   *sharedMounts
 }
 
 // want is one layer to mount. A want with base set mounts the tree of base as a starting point for key.
-type want struct{ key, base string }
+type want struct{ key, base, id string }
 
 func (w want) tree() string {
 	if w.base != "" {
@@ -84,19 +88,19 @@ func mountLayers(ctx context.Context, m mounter, e layerEnv) ([]*layerMount, err
 	var mounted []want
 	fail := func(err error) ([]*layerMount, error) {
 		for _, lm := range slices.Backward(out) {
-			if rerr := lm.release(m); rerr != nil {
+			if rerr := lm.release(m, e.set, e.tel); rerr != nil {
 				e.tel.LogError(ctx, "undo of a layer mount", rerr)
 			}
 		}
 		return nil, err
 	}
 	add := func(lm *layerMount, w want) {
-		lm.declared, lm.base = w.key, w.base
+		lm.declared, lm.base, w.id = w.key, w.base, lm.tree
 		out, mounted = append(out, lm), append(mounted, w)
 	}
 	if e.edits {
 		for _, w := range recorded {
-			lm, err := mountLayer(ctx, m, e, len(out), w.tree())
+			lm, err := mountRecorded(ctx, m, e, len(out), w)
 			if err != nil {
 				return fail(transport.Wrap(transport.ErrUnavailable, "layer %s of the volume does not mount: %v", w.tree(), err))
 			}
@@ -220,35 +224,51 @@ func startPacks(e layerEnv, target string, y *layer) {
 	y.stopPacks = func() { cancel(); svc.Close(); _ = root.Close() }
 }
 
+func mountRecorded(ctx context.Context, m mounter, e layerEnv, i int, w want) (*layerMount, error) {
+	if w.id != "" {
+		return mountTree(ctx, m, e, i, w.id)
+	}
+	return mountLayer(ctx, m, e, i, w.tree())
+}
+
 func mountLayer(ctx context.Context, m mounter, e layerEnv, i int, key string) (*layerMount, error) {
 	row, err := m.layerRow(ctx, e.cfg, key)
 	if err != nil {
 		return nil, err
 	}
-	tree, err := gitpack.ParseSHA(row.Tree)
+	return mountTree(ctx, m, e, i, row.Tree)
+}
+
+func mountTree(ctx context.Context, m mounter, e layerEnv, i int, id string) (*layerMount, error) {
+	tree, err := gitpack.ParseSHA(id)
 	if err != nil {
 		return nil, err
 	}
-	cfg := e.cfg
-	cfg.Tree, cfg.TreeTime, cfg.Prefetch = tree, e.base.time(), true
-	lower, err := m.openLower(ctx, cfg)
+	ref, err := e.set.acquire(ctx, m, e, tree)
 	if err != nil {
 		return nil, err
 	}
-	lm := &layerMount{lower: lower, dir: e.o.layerDir(i)}
+	lm := &layerMount{ref: ref, dir: e.o.layerDir(i), tree: tree.String()}
+	undo := func(err error) (*layerMount, error) {
+		if rerr := lm.release(m, e.set, e.tel); rerr != nil {
+			e.tel.LogError(ctx, "undo of a layer bind", rerr)
+		}
+		return nil, err
+	}
 	if err := os.Mkdir(lm.dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
-		lower.close()
-		return nil, err
+		return undo(err)
 	}
-	if err := lower.mount(ctx, lm.dir); err != nil {
-		lower.close()
-		return nil, err
+	if err := m.bindReadOnly(ref.sh.dir, lm.dir); err != nil {
+		return undo(err)
 	}
 	lm.mounted = true
 	return lm, nil
 }
 
-var layerKeyHex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var (
+	layerKeyHex  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	layerTreeHex = regexp.MustCompile(`^[0-9a-f]{40}$`)
+)
 
 // readKeys reads the record, one layer on each line: the key of a layer that the volume mounted, or `base BASE KEY` for
 // the tree of BASE that it mounted as a starting point for KEY. A volume with no record has no layers. Any other
@@ -264,12 +284,16 @@ func readKeys(file string) ([]want, error) {
 	var out []want
 	for _, line := range strings.Split(string(raw), "\n") {
 		f := strings.Fields(line)
+		var id string
+		if n := len(f); n >= 3 && f[n-2] == "tree" && layerTreeHex.MatchString(f[n-1]) {
+			id, f = f[n-1], f[:n-2]
+		}
 		switch {
 		case len(f) == 0:
 		case len(f) == 1 && layerKeyHex.MatchString(f[0]):
-			out = append(out, want{key: f[0]})
+			out = append(out, want{key: f[0], id: id})
 		case len(f) == 3 && f[0] == "base" && layerKeyHex.MatchString(f[1]) && layerKeyHex.MatchString(f[2]):
-			out = append(out, want{key: f[2], base: f[1]})
+			out = append(out, want{key: f[2], base: f[1], id: id})
 		default:
 			return nil, fmt.Errorf("the record holds %q, which is no layer", line)
 		}
@@ -283,6 +307,9 @@ func writeKeys(o overlayPaths, ws []want) error {
 		lines[i] = w.key
 		if w.base != "" {
 			lines[i] = "base " + w.base + " " + w.key
+		}
+		if w.id != "" {
+			lines[i] += " tree " + w.id
 		}
 	}
 	if err := writeDurable(o.vol, o.layers, strings.Join(lines, "\n")); err != nil {
