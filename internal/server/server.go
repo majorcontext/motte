@@ -184,6 +184,7 @@ func New(cfg Config) *Server {
 	s.latency = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "motte_http_request_duration_seconds", Help: "Request time by route.", Buckets: append(slices.Clone(prometheus.DefBuckets), 30, 60, 120, 300, 600, 1800, 3600)}, []string{"route"})
 	s.registry.MustRegister(s.requests, s.latency, readLatency, readErrors)
 	s.searches = newSearchMetrics(s.registry)
+	s.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "motte_search_scratch_bytes", Help: "Scratch bytes that the running search index jobs wrote and have not removed."}, func() float64 { return float64(s.scratch.live.Load()) }))
 	if cfg.Search {
 		s.layerReaders = trigram.NewReaders(searchReaderBytes, searchRangeBytes)
 	}

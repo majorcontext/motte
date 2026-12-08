@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -34,7 +35,15 @@ var (
 
 func (s *Server) indexSearch(ctx context.Context, repo store.Repo, ref string, gen int64, tip gitpack.SHA) {
 	began, start, done := s.tips.begin(), s.clock.Now(), false
-	defer func() { s.tips.end(searchTipKey(repo, ref, gen), repo.String(), began, s.clock.Since(start), done) }()
+	outcome, written, ran := "skipped", int64(0), false
+	if s.searches != nil {
+		s.searches.started.Inc()
+	}
+	defer func() {
+		took := s.clock.Since(start)
+		s.tips.end(searchTipKey(repo, ref, gen), repo.String(), began, took, done)
+		s.searches.jobEnded(outcome, took, written, ran)
+	}()
 	release, ok := s.objects.TryReserve(searchJobBytes)
 	if !ok {
 		return
@@ -49,17 +58,25 @@ func (s *Server) indexSearch(ctx context.Context, repo store.Repo, ref string, g
 	}
 	scratch, err := s.scratch.job()
 	if err != nil {
-		s.logger.DebugContext(ctx, "search index job skipped", "repo", repo.String(), "ref", ref, "error", err.Error())
+		s.logger.WarnContext(ctx, "search index job skipped", "repo", repo.String(), "ref", ref, "error", logSafe(err))
 		return
 	}
 	defer scratch.remove()
 	jctx, cancel := clock.WithTimeout(ctx, s.clock, trigram.DefaultDeadline)
 	defer cancel()
 	err = s.runSearchJob(jctx, repo, ref, gen, tip, scratch)
-	if err != nil {
-		s.logger.DebugContext(ctx, "search index job ended", "repo", repo.String(), "ref", ref, "error", err.Error())
+	written, ran, done = scratch.written.Load(), true, err == nil
+	if done {
+		outcome = "done"
+		s.logger.InfoContext(ctx, "search index job done", "repo", repo.String(), "ref", ref, "seconds", s.clock.Since(start).Seconds(), "scratch_bytes", written)
+		return
 	}
-	done = err == nil
+	outcome = "failed"
+	level := slog.LevelWarn
+	if ctx.Err() != nil {
+		level = slog.LevelDebug
+	}
+	s.logger.Log(ctx, level, "search index job failed", "repo", repo.String(), "ref", ref, "seconds", s.clock.Since(start).Seconds(), "scratch_bytes", written, "error", logSafe(err))
 }
 
 func (s *Server) runSearchJob(ctx context.Context, repo store.Repo, ref string, gen int64, tip gitpack.SHA, scratch *jobScratch) error {

@@ -36,6 +36,7 @@ type scratchRoot struct {
 	bytes  int64
 	free   func(dir string) (int64, error)
 	made   atomic.Int64
+	live   atomic.Int64
 	locked func()
 	named  func(init string) string
 
@@ -175,15 +176,27 @@ func (r *scratchRoot) close() {
 	}
 }
 
+// jobScratch keeps two counts: used is the cap ledger, which a write charges before it runs, and onDisk and written
+// count only the bytes that writes stored, for the gauge and the job histogram.
 type jobScratch struct {
-	root *scratchRoot
-	dir  string
-	used atomic.Int64
+	root    *scratchRoot
+	dir     string
+	used    atomic.Int64
+	onDisk  atomic.Int64
+	written atomic.Int64
 }
 
 func (j *jobScratch) writer() mtsx.Scratch { return &localScratch{job: j} }
 
-func (j *jobScratch) remove() { _ = os.RemoveAll(j.dir) }
+func (j *jobScratch) stored(n int64) {
+	j.onDisk.Add(n)
+	j.root.live.Add(n)
+}
+
+func (j *jobScratch) remove() {
+	_ = os.RemoveAll(j.dir)
+	j.stored(-j.onDisk.Load())
+}
 
 type localScratch struct {
 	job  *jobScratch
@@ -210,17 +223,23 @@ func (s *localScratch) Open(name string) (io.ReadCloser, error) {
 }
 
 type localFile struct {
-	f    *os.File
-	job  *jobScratch
-	once sync.Once
-	err  error
+	f        *os.File
+	job      *jobScratch
+	n        int64
+	once     sync.Once
+	err      error
+	canceled sync.Once
 }
 
 func (f *localFile) Write(p []byte) (int, error) {
 	if f.job.used.Add(int64(len(p))) > f.job.root.bytes {
 		return 0, errScratchFull
 	}
-	return f.f.Write(p)
+	n, err := f.f.Write(p)
+	f.n += int64(n)
+	f.job.written.Add(int64(n))
+	f.job.stored(int64(n))
+	return n, err
 }
 
 func (f *localFile) Close() error {
@@ -229,6 +248,10 @@ func (f *localFile) Close() error {
 }
 
 func (f *localFile) Cancel() {
-	_ = f.Close()
-	_ = os.Remove(f.f.Name())
+	f.canceled.Do(func() {
+		_ = f.Close()
+		if os.Remove(f.f.Name()) == nil {
+			f.job.stored(-f.n)
+		}
+	})
 }

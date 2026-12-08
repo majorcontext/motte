@@ -1,16 +1,20 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -415,7 +419,21 @@ func TestAJobThatSpillsManyRunsUnderItsBudgetPublishes(t *testing.T) {
 	t.Parallel()
 	ts, e, _, commits, gen := movedRepo(t, manyFiles(400))
 	root := t.TempDir()
-	srv := scratchServer(t, ts, root, 0, nil, nil)
+	var srv *server.Server
+	var live, disk float64
+	faults := searchFaults{Store: testhook.Of(ts).Bucket, created: func(context.Context, string) error {
+		live = metricValue(t, srv, "motte_search_scratch_bytes")
+		return filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+			if err == nil && d.Type().IsRegular() {
+				info, err := d.Info()
+				if err == nil {
+					disk += float64(info.Size())
+				}
+			}
+			return err
+		})
+	}}
+	srv = scratchServer(t, ts, root, 0, faults, nil)
 	server.SetSearchRunLimit(srv, 64<<10)
 	if err := server.IndexSearch(srv, context.Background(), repoText, "main", gen, commits[0]); err != nil {
 		t.Fatal(err)
@@ -423,6 +441,10 @@ func TestAJobThatSpillsManyRunsUnderItsBudgetPublishes(t *testing.T) {
 	if named, _, _ := searchFiles(t, e); len(named) == 0 {
 		t.Fatal("no index after a build that spills")
 	}
+	if live <= 0 || live > disk {
+		t.Errorf("during the upload the gauge showed %v scratch bytes and the scratch held %v", live, disk)
+	}
+	wantMetrics(t, srv, `motte_search_job_seconds_count{outcome="done"} 1`, "motte_search_scratch_bytes 0")
 	if made := server.ScratchFilesMade(srv); made < 5 {
 		t.Errorf("the build made %d scratch files, want spilled runs beside its 2 block files", made)
 	}
@@ -435,7 +457,10 @@ func TestAJobOverItsScratchCapFailsAndRemovesItsScratch(t *testing.T) {
 	t.Parallel()
 	ts, e, _, commits, gen := movedRepo(t, manyFiles(100))
 	root := t.TempDir()
-	srv := scratchServer(t, ts, root, 4<<10, nil, nil)
+	h := testhook.Of(ts)
+	var logs syncBuffer
+	srv := server.New(server.Config{Meta: h.Meta, Bucket: h.Bucket, Verifier: h.Verifier, Search: true, SearchScratch: root, SearchScratchBytes: 4 << 10, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	t.Cleanup(srv.Close)
 	if err := server.IndexSearch(srv, context.Background(), repoText, "main", gen, commits[0]); err != nil {
 		t.Fatal(err)
 	}
@@ -444,6 +469,41 @@ func TestAJobOverItsScratchCapFailsAndRemovesItsScratch(t *testing.T) {
 	}
 	if left := scratchJobs(t, root); len(left) != 0 {
 		t.Errorf("the job left its scratch %v", left)
+	}
+	wantMetrics(t, srv, "motte_search_jobs_started_total 1", `motte_search_job_seconds_count{outcome="failed"} 1`, "motte_search_job_scratch_bytes_count 1", "motte_search_scratch_bytes 0")
+	if sum := metricValue(t, srv, "motte_search_job_scratch_bytes_sum"); sum <= 0 || sum > 4<<10 {
+		t.Errorf("the job counted %v scratch bytes, want the stored bytes under its cap of 4096", sum)
+	}
+	if out := logs.String(); !strings.Contains(out, "search index job failed") || strings.Contains(out, "than its cap") {
+		t.Errorf("the failure log holds the error text or no line: %s", out)
+	}
+}
+
+func metricValue(t *testing.T, srv *server.Server, name string) float64 {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for l := range strings.SplitSeq(rec.Body.String(), "\n") {
+		if v, ok := strings.CutPrefix(l, name+" "); ok {
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return f
+		}
+	}
+	t.Fatalf("the metrics lack %s", name)
+	return 0
+}
+
+func wantMetrics(t *testing.T, srv *server.Server, lines ...string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, l := range lines {
+		if !strings.Contains(rec.Body.String(), "\n"+l+"\n") {
+			t.Errorf("the metrics lack %q", l)
+		}
 	}
 }
 
@@ -458,6 +518,7 @@ func TestAJobThatFindsTooLittleFreeSpaceIsSkipped(t *testing.T) {
 	if named, stored, retired := searchFiles(t, e); len(named)+len(stored)+len(retired) != 0 {
 		t.Errorf("a skipped job left named %v, stored %v, retired %v", named, stored, retired)
 	}
+	wantMetrics(t, srv, `motte_search_job_seconds_count{outcome="skipped"} 1`, "motte_search_job_scratch_bytes_count 0")
 }
 
 func TestAJobSweepsTheScratchOfDeadProcessesAndKeepsALiveOne(t *testing.T) {
@@ -566,4 +627,21 @@ func (m *swapFails) SwapSearchManifest(ctx context.Context, repo, ref string, ex
 		return 0, errors.New("the job died before its swap")
 	}
 	return m.Store.SwapSearchManifest(ctx, repo, ref, expect, body, named, retired, at, notAfter)
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
