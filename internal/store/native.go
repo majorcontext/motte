@@ -116,18 +116,22 @@ func (l *nativeLayer) stat(ctx context.Context, names []gitpack.SHA) ([]npack.St
 	return st, nativeErr(err)
 }
 
-func (l *nativeLayer) place(ctx context.Context, _ layerAt, names []gitpack.SHA, _ bool, out []placed) ([]placed, []gitpack.SHA, []gitpack.SHA, error) {
-	st, err := l.stat(ctx, names)
+func (l *nativeLayer) place(ctx context.Context, at layerAt, names []gitpack.SHA, _ bool, out []placed) ([]placed, []gitpack.SHA, []gitpack.SHA, error) {
+	fs, err := npack.Layers{l.p}.EntryMany(ctx, names)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nativeErr(err)
 	}
 	var held []gitpack.SHA
 	absent := names[:0]
+	pk := midx.Pack{Key: at.h.entry.Key, Bytes: at.h.entry.Size}
 	for j, sha := range names {
-		if st[j].Found {
-			held = append(held, sha)
-		} else {
+		switch f := fs[j]; {
+		case !f.OK:
 			absent = append(absent, sha)
+		case f.Rep == npack.Raw || f.Rep == npack.Zstd:
+			out = append(out, placed{sha: sha, pk: pk, off: int64(f.Offset), nat: true, ne: f.Entry})
+		default:
+			held = append(held, sha)
 		}
 	}
 	return out, held, absent, nil
@@ -171,13 +175,17 @@ func (o *nativeObject) get(st *Stats) (gitpack.Type, []byte, error) {
 	}
 	var d []byte
 	var err error
-	if o.e.Rep == npack.Concat {
+	rec := o.at.v.ahead.coverKey(o.at.h.key, int64(o.e.Offset), int64(o.e.Offset+o.e.Stored))
+	switch {
+	case o.e.Rep == npack.Concat:
 		d, err = o.concat()
-	} else {
+	case rec != nil:
+		d, err = npack.DecodeRecord(o.e, rec)
+	default:
 		d, err = o.p.Body(o.ctx, o.e)
 	}
 	st.object(len(d), 0)
-	if err == nil && gitpack.Hash(o.e.Kind, d) != o.e.OID {
+	if err == nil && o.e.Rep == npack.Concat && gitpack.Hash(o.e.Kind, d) != o.e.OID {
 		err = npack.ErrCorrupt
 	}
 	if err != nil {

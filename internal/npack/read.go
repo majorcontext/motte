@@ -3,6 +3,7 @@ package npack
 import (
 	"bytes"
 	"context"
+	"math"
 	"sort"
 	"sync/atomic"
 	"unsafe"
@@ -269,14 +270,42 @@ func (p *Pack) Record(ctx context.Context, e Entry) ([]byte, error) {
 	return b, nil
 }
 
+func DecodeRecord(e Entry, rec []byte) ([]byte, error) {
+	if err := checkEntry(e, math.MaxUint64); err != nil || e.Rep != Raw && e.Rep != Zstd {
+		return nil, ErrCorrupt
+	}
+	if uint64(len(rec)) != e.Stored || sum256(rec) != e.Sum {
+		return nil, ErrCorrupt
+	}
+	body := rec
+	if e.Rep == Zstd {
+		var err error
+		if body, err = decode(rec, e.Logical); err != nil {
+			return nil, err
+		}
+	} else if body == nil {
+		body = []byte{}
+	}
+	if gitpack.Hash(e.Kind, body) != e.OID {
+		return nil, ErrCorrupt
+	}
+	return body, nil
+}
+
 func (p *Pack) Body(ctx context.Context, e Entry) ([]byte, error) { return p.body(ctx, e) }
 
 func (p *Pack) body(ctx context.Context, e Entry) ([]byte, error) {
-	rec, err := p.Record(ctx, e)
-	if err != nil || e.Rep == Raw {
-		return rec, err
+	if e.Rep != Raw && e.Rep != Zstd {
+		return nil, ErrCorrupt
 	}
-	return decode(rec, e.Logical)
+	rec := []byte{}
+	if e.Stored > 0 {
+		var err error
+		if rec, err = read(ctx, p.src, int64(e.Offset), int64(e.Stored)); err != nil {
+			return nil, err
+		}
+	}
+	return DecodeRecord(e, rec)
 }
 
 func decode(rec []byte, logical uint64) ([]byte, error) {

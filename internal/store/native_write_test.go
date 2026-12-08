@@ -53,15 +53,20 @@ func TestWritesGoNativeForTheSelectedRepositories(t *testing.T) {
 			t.Errorf("cold read %d: %d bytes, %v", i, len(got), err)
 		}
 	}
-	whole := 0
-	err = errors.Join(err, rd.Copy(t.Context(), want[1:2], 0, nil, func(_ gitpack.SHA, raw *gitpack.Raw) error {
-		if raw == nil {
-			whole++
+	var got []string
+	err = errors.Join(err, rd.Copy(t.Context(), want, 0, nil, func(sha gitpack.SHA, raw *gitpack.Raw) error {
+		switch {
+		case raw == nil:
+			got = append(got, "get")
+		case raw.Whole != nil && gitpack.Hash(raw.Type, raw.Whole) == sha && raw.Size == int64(len(raw.Whole)):
+			got = append(got, "whole")
+		default:
+			got = append(got, "wrong")
 		}
 		return nil
 	}))
-	if err != nil || whole != 1 {
-		t.Errorf("a native object copies whole: %d, %v", whole, err)
+	if slices.Sort(got); err != nil || !slices.Equal(got, []string{"get", "whole", "whole", "whole"}) {
+		t.Errorf("a copy of the native objects: %q, %v; want the chunked one read with Get and the others whole", got, err)
 	}
 	if _, err := cold.PutObjects(t.Context(), repo, []gitpack.Object{blob([]byte("off"))}); err != nil {
 		t.Fatal(err)

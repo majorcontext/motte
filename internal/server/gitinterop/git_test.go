@@ -182,6 +182,21 @@ func gitServesAnImportedPack(t *testing.T, on servertest.Backend) {
 	}
 }
 
+func TestGitOnNativeLayers(t *testing.T) {
+	t.Parallel()
+	for name, fn := range map[string]func(*testing.T, servertest.Backend){
+		"clone fetch push": gitCloneFetchAndPush,
+		"partial clone":    gitPartialClone,
+		"tags":             gitAnnotatedTags,
+		"land":             landedCommitsAreValidForGit,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fn(t, servertest.Native)
+		})
+	}
+}
+
 func TestGitOnBothBackends(t *testing.T) {
 	t.Parallel()
 	servertest.OnBothBackends(t, map[string]func(*testing.T, servertest.Backend){

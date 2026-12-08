@@ -40,14 +40,7 @@ func writePack(ctx context.Context, w io.Writer, objs Objects, shas []gitpack.SH
 	if err != nil {
 		return err
 	}
-	whole := func(sha gitpack.SHA) error {
-		t, data, err := objs.Get(ctx, sha)
-		if st, ok := objs.(Streamer); ok && errors.Is(err, ErrLarge) {
-			return streamObject(ctx, mw, zw, st, sha)
-		}
-		if err != nil {
-			return err
-		}
+	deflate := func(t gitpack.Type, data []byte) error {
 		if _, err := mw.Write(entryHeader(byte(t), int64(len(data)))); err != nil {
 			return err
 		}
@@ -57,13 +50,29 @@ func writePack(ctx context.Context, w io.Writer, objs Objects, shas []gitpack.SH
 		}
 		return zw.Close()
 	}
+	whole := func(sha gitpack.SHA) error {
+		t, data, err := objs.Get(ctx, sha)
+		if st, ok := objs.(Streamer); ok && errors.Is(err, ErrLarge) {
+			return streamObject(ctx, mw, zw, st, sha)
+		}
+		if err != nil {
+			return err
+		}
+		return deflate(t, data)
+	}
 	if cp, ok := objs.(Copier); ok {
 		err = cp.Copy(ctx, shas, func(sha gitpack.SHA, raw *gitpack.Raw) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if raw == nil {
+			switch {
+			case raw == nil:
 				return whole(sha)
+			case raw.Whole != nil:
+				if raw.Zlib != nil || raw.Delta || raw.Size != int64(len(raw.Whole)) {
+					return fmt.Errorf("gitproto: object %s is a whole object that does not match its entry", sha)
+				}
+				return deflate(raw.Type, raw.Whole)
 			}
 			if _, err := mw.Write(entryHeader(byte(raw.Type), raw.Size)); err != nil {
 				return err

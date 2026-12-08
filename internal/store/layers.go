@@ -15,6 +15,7 @@ import (
 
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/midx"
+	"github.com/majorcontext/motte/internal/npack"
 	"github.com/majorcontext/motte/meta"
 )
 
@@ -163,17 +164,6 @@ func (s *Service) loadLayer(ctx context.Context, key string, e midx.Entry) (*lay
 	return h, len(tail), nil
 }
 
-// place finds the pack and offset of each name of shas, sorted and distinct, newest layer first. A layer probes its
-// names in one pass and reads each block of records once, at most readWorkers at a time.
-func (v *view) place(ctx context.Context, shas []gitpack.SHA) (map[*openPack][]int64, error) {
-	out := map[*openPack][]int64{}
-	found, _, err := v.placeNamed(ctx, shas, true)
-	for _, p := range found {
-		out[p.e] = append(out[p.e], p.off)
-	}
-	return out, err
-}
-
 // placed is the place of one object: its pack and offset. e is the open pack when the caller asked for it. A caller that
 // keeps many places asks for none and opens a pack from pk when it reads, so the places hold no cache of a pack.
 type placed struct {
@@ -182,6 +172,8 @@ type placed struct {
 	meta bool
 	e    *openPack
 	off  int64
+	nat  bool
+	ne   npack.Entry
 }
 
 // placeNamed is place that keeps the name of each object, and returns the names that it cannot place: those that no

@@ -65,8 +65,9 @@ type CommitSource interface {
 }
 
 // Copier is an optional method of Objects. Copy calls fn once for each of shas, in an order of its own choice, with
-// the stored pack entry of the object when a pack can copy it as it is, and with nil when the caller must read the
-// object with Get. The entry is valid until fn returns.
+// the stored pack entry of the object when a pack can copy it as it is, with an entry that holds the whole object when
+// the caller must deflate it, and with nil when the caller must read the object with Get. The entry is valid until fn
+// returns.
 type Copier interface {
 	Copy(ctx context.Context, shas []gitpack.SHA, fn func(sha gitpack.SHA, raw *gitpack.Raw) error) error
 }

@@ -88,6 +88,7 @@ type options struct {
 	meta     meta.Store
 	limits   *Limits
 	search   bool
+	native   bool
 	replicas int
 	faults   *Faults
 	change   func(*server.Config)
@@ -129,6 +130,9 @@ func WithClock(c quartz.Clock) Option {
 }
 
 func WithSearch() Option { return func(o *options) { o.search = true } }
+
+// WithNativePack makes the server write native pack layers for every repository, as MOTTE_NATIVE_PACK=on does.
+func WithNativePack() Option { return func(o *options) { o.native = true } }
 
 // WithLimits lowers the size limits of the server for the test.
 func WithLimits(l Limits) Option { return func(o *options) { o.limits = &l } }
@@ -175,6 +179,15 @@ func Start(t testing.TB, opts ...Option) *Server {
 	var o options
 	for _, opt := range opts {
 		opt(&o)
+	}
+	if o.native {
+		prev := o.change
+		o.change = func(c *server.Config) {
+			if prev != nil {
+				prev(c)
+			}
+			c.NativeWrites = func(mstore.Repo) bool { return true }
+		}
 	}
 	if o.search {
 		prev := o.change

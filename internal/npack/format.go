@@ -94,31 +94,38 @@ func parseEntry(b []byte, limit uint64) (Entry, error) {
 	e.Offset, e.Stored, e.Logical = le.Uint64(b[20:]), le.Uint64(b[28:]), le.Uint64(b[36:])
 	e.Kind, e.Rep = gitpack.Type(b[44]), Rep(b[45])
 	copy(e.Sum[:], b[48:])
-	if b[46] != 0 || b[47] != 0 || e.Kind < gitpack.Commit || e.Kind > gitpack.Tag {
+	if b[46] != 0 || b[47] != 0 {
 		return e, ErrCorrupt
 	}
+	return e, checkEntry(e, limit)
+}
+
+func checkEntry(e Entry, limit uint64) error {
+	if e.Kind < gitpack.Commit || e.Kind > gitpack.Tag {
+		return ErrCorrupt
+	}
 	if e.Offset < HeaderSize || e.Offset > limit || e.Stored > limit-e.Offset {
-		return e, ErrCorrupt
+		return ErrCorrupt
 	}
 	switch e.Rep {
 	case Raw:
 		if e.Logical > ChunkSize || e.Stored != e.Logical {
-			return e, ErrCorrupt
+			return ErrCorrupt
 		}
 	case Zstd:
 		if e.Logical > ChunkSize || e.Stored == 0 || e.Stored > e.Logical {
-			return e, ErrCorrupt
+			return ErrCorrupt
 		}
 	case Concat:
 		if e.Logical <= ChunkSize || e.Logical > MaxLogical || e.Stored != 20*chunkCount(e.Logical) {
-			return e, ErrCorrupt
+			return ErrCorrupt
 		}
 	case Delta:
-		return e, ErrDelta
+		return ErrDelta
 	default:
-		return e, ErrCorrupt
+		return ErrCorrupt
 	}
-	return e, nil
+	return nil
 }
 
 func (f *fence) put(b []byte) {

@@ -83,16 +83,36 @@ func (l Layers) Lookup(ctx context.Context, oid gitpack.SHA) (Entry, *Pack, erro
 	return Entry{}, nil, ErrNotFound
 }
 
+type Found struct {
+	Entry
+	Pack int
+	OK   bool
+}
+
 func (l Layers) StatMany(ctx context.Context, oids []gitpack.SHA) ([]Stat, error) {
-	if err := l.load(ctx, false); err != nil {
+	fs, err := l.EntryMany(ctx, oids)
+	if err != nil {
 		return nil, err
 	}
 	out := make([]Stat, len(oids))
+	for i, f := range fs {
+		if f.OK {
+			out[i] = Stat{Kind: f.Kind, Logical: int64(f.Logical), Found: true}
+		}
+	}
+	return out, nil
+}
+
+func (l Layers) EntryMany(ctx context.Context, oids []gitpack.SHA) ([]Found, error) {
+	if err := l.load(ctx, false); err != nil {
+		return nil, err
+	}
+	out := make([]Found, len(oids))
 	left := make([]int, len(oids))
 	for i := range left {
 		left[i] = i
 	}
-	for _, p := range l {
+	for k, p := range l {
 		if len(left) == 0 {
 			break
 		}
@@ -107,7 +127,6 @@ func (l Layers) StatMany(ctx context.Context, oids []gitpack.SHA) ([]Stat, error
 				byPage[pg] = append(byPage[pg], i)
 			}
 		}
-		found := make([]bool, len(oids))
 		g, gctx := errgroup.WithContext(ctx)
 		g.SetLimit(fanout)
 		for _, pg := range slices.Sorted(maps.Keys(byPage)) {
@@ -119,7 +138,7 @@ func (l Layers) StatMany(ctx context.Context, oids []gitpack.SHA) ([]Stat, error
 				}
 				for _, i := range idx {
 					if j, ok := sort.Find(len(es), func(j int) int { return bytes.Compare(oids[i][:], es[j].OID[:]) }); ok {
-						out[i], found[i] = Stat{Kind: es[j].Kind, Logical: int64(es[j].Logical), Found: true}, true
+						out[i] = Found{Entry: es[j], Pack: k, OK: true}
 					}
 				}
 				return nil
@@ -130,7 +149,7 @@ func (l Layers) StatMany(ctx context.Context, oids []gitpack.SHA) ([]Stat, error
 		}
 		next := left[:0]
 		for _, i := range left {
-			if !found[i] {
+			if !out[i].OK {
 				next = append(next, i)
 			}
 		}

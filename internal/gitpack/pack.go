@@ -843,12 +843,15 @@ func hashObj(t string, data []byte) SHA {
 }
 
 // Raw is a stored pack entry of a whole object that a writer can copy as it is: the type, the inflated size that the
-// entry header names, and the zlib stream. A delta has Delta set and no stream.
+// entry header names, and the zlib stream. A delta has Delta set and no stream. A Raw with Whole set holds the inflated
+// object instead of a stream: Zlib is nil, Delta is false and Size is the length of Whole, which is not nil for an
+// empty object, and the writer deflates it.
 type Raw struct {
 	Type  Type
 	Size  int64
 	Delta bool
 	Zlib  []byte
+	Whole []byte
 }
 
 // RawEntry parses the pack entry at the start of data. For a whole object it returns the entry, whose stream is a

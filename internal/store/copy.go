@@ -10,6 +10,7 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/majorcontext/motte/internal/midx"
+	"github.com/majorcontext/motte/internal/npack"
 
 	"github.com/majorcontext/motte/internal/gitpack"
 )
@@ -41,6 +42,7 @@ type copyRun struct {
 type copyPlace struct {
 	sha  gitpack.SHA
 	pack uint32
+	ent  int32
 	off  int64
 }
 
@@ -52,8 +54,9 @@ type packRef struct {
 }
 
 // Copy calls fn once for each of shas, with the stored pack entry of the object when a writer can copy it as it is,
-// and with nil for an object that it cannot: a delta, an object that the commit and tree cache holds, and an object
-// that no pack of the reader holds. It calls fn for the copyable objects first, in the physical order of the packs,
+// with an entry that holds the whole object for a record of a native layer, which the writer deflates, and with nil
+// for an object that it cannot read so: a delta, an object that the commit and tree cache holds, a chunked native
+// object, and an object that no layer of the reader holds. It calls fn for the copyable objects first, in the physical order of the packs,
 // and reads each pack once from front to back in runs of at most maxRun, reading the next runs while fn runs on the
 // current one, with at most ahead bytes of runs read or being read.
 // before is called with the size of an entry before the entry is read on its own. The entry that fn gets is valid
@@ -72,18 +75,25 @@ func (r *Reader) Copy(ctx context.Context, shas []gitpack.SHA, ahead int64, befo
 	packs := make([]packRef, 0, r.Packs())
 	at := make(map[string]uint32, r.Packs())
 	found := make([]copyPlace, 0, len(cold))
+	ents := make(nativeEntries, 0, (len(cold)+placeBatch-1)/placeBatch)
 	for batch := range slices.Chunk(cold, placeBatch) {
 		f, m, err := r.v.placeNamed(ctx, batch, false)
 		if err != nil {
 			return err
 		}
+		ents.add(f)
+		j := 0
 		for _, p := range f {
 			i, ok := at[p.pk.FileKey()]
 			if !ok {
 				i = uint32(len(packs))
 				packs, at[p.pk.FileKey()] = append(packs, packRef{p.pk, p.meta}), i
 			}
-			found = append(found, copyPlace{p.sha, i, p.off})
+			ent := int32(-1)
+			if p.nat {
+				ent, j = int32((len(ents)-1)*placeBatch+j), j+1
+			}
+			found = append(found, copyPlace{p.sha, i, ent, p.off})
 		}
 		fall = append(fall, m...)
 	}
@@ -93,8 +103,8 @@ func (r *Reader) Copy(ctx context.Context, shas []gitpack.SHA, ahead int64, befo
 		}
 		return int(a.off - b.off)
 	})
-	runs := planCopy(found, packs)
-	if err := r.copyRuns(ctx, runs, packs, max(ahead, maxRun), before, fn, &fall); err != nil {
+	runs := planCopy(found, packs, ents)
+	if err := r.copyRuns(ctx, runs, packs, ents, max(ahead, maxRun), before, fn, &fall); err != nil {
 		return err
 	}
 	return r.copyRest(ctx, fall, fn)
@@ -134,7 +144,7 @@ type copied struct {
 }
 
 // copyRuns reads runs in order, up to ahead bytes of them at once, and copies each in turn.
-func (r *Reader) copyRuns(ctx context.Context, runs []copyRun, packs []packRef, ahead int64, before func(size int64) error, fn func(gitpack.SHA, *gitpack.Raw) error, fallback *[]gitpack.SHA) error {
+func (r *Reader) copyRuns(ctx context.Context, runs []copyRun, packs []packRef, ents nativeEntries, ahead int64, before func(size int64) error, fn func(gitpack.SHA, *gitpack.Raw) error, fallback *[]gitpack.SHA) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	flight := semaphore.NewWeighted(ahead)
@@ -179,7 +189,7 @@ func (r *Reader) copyRuns(ctx context.Context, runs []copyRun, packs []packRef, 
 	for _, run := range runs {
 		c := <-<-queue
 		if c.err == nil {
-			c.err = r.copyRun(ctx, run, packs[run.pack], c.data, before, fn, fallback)
+			c.err = r.copyRun(ctx, run, packs[run.pack], ents, c.data, before, fn, fallback)
 		}
 		if c.err != nil {
 			return c.err
@@ -196,8 +206,14 @@ func (r *Reader) packReader(ref packRef) *packReader {
 	return &packReader{svc: r.v.s, st: r.v.s.st, key: r.v.prefix + "/" + ref.pk.FileKey(), size: ref.pk.Bytes}
 }
 
-func (r *Reader) copyRun(ctx context.Context, run copyRun, ref packRef, d []byte, before func(size int64) error, fn func(gitpack.SHA, *gitpack.Raw) error, fallback *[]gitpack.SHA) error {
+func (r *Reader) copyRun(ctx context.Context, run copyRun, ref packRef, ents nativeEntries, d []byte, before func(size int64) error, fn func(gitpack.SHA, *gitpack.Raw) error, fallback *[]gitpack.SHA) error {
 	for _, o := range run.objs {
+		if o.ent >= 0 {
+			if err := copyNative(ctx, o, ents.at(o.ent), run, d, before, fn, fallback); err != nil {
+				return err
+			}
+			continue
+		}
 		raw, _, need, err := gitpack.RawEntry(d[o.off-run.start:])
 		if need > 0 {
 			if before != nil {
@@ -224,15 +240,58 @@ func (r *Reader) copyRun(ctx context.Context, run copyRun, ref packRef, d []byte
 	return nil
 }
 
+const _ = uint(maxRun - npack.ChunkSize)
+
+type nativeEntries [][]npack.Entry
+
+func (t *nativeEntries) add(f []placed) {
+	n := 0
+	for _, p := range f {
+		if p.nat {
+			n++
+		}
+	}
+	b := make([]npack.Entry, 0, n)
+	for _, p := range f {
+		if p.nat {
+			b = append(b, p.ne)
+		}
+	}
+	*t = append(*t, b)
+}
+
+func (t nativeEntries) at(i int32) npack.Entry { return t[i/placeBatch][i%placeBatch] }
+
+func copyNative(ctx context.Context, o copyPlace, e npack.Entry, run copyRun, d []byte, before func(size int64) error, fn func(gitpack.SHA, *gitpack.Raw) error, fallback *[]gitpack.SHA) error {
+	if before != nil {
+		if err := before(int64(e.Logical)); err != nil {
+			return err
+		}
+	}
+	body, err := npack.DecodeRecord(e, d[o.off-run.start:o.off+int64(e.Stored)-run.start])
+	if err != nil {
+		*fallback = append(*fallback, o.sha)
+		return nil
+	}
+	statsFrom(ctx).object(len(body), 0)
+	return fn(o.sha, &gitpack.Raw{Type: e.Kind, Size: int64(len(body)), Whole: body})
+}
+
 // planCopy cuts the objects, sorted by pack and offset, into runs: objects less than spanGap apart join a run of at
-// most maxRun, and a run ends minRead bytes after its last object, where the header and most of a small object lie.
-func planCopy(found []copyPlace, packs []packRef) []copyRun {
+// most maxRun, and a run ends minRead bytes after its last pack entry, where the header and most of a small object
+// lie, or at the end of its last native record, which is never longer than maxRun.
+func planCopy(found []copyPlace, packs []packRef, ents nativeEntries) []copyRun {
+	reach := func(o copyPlace) int64 {
+		if o.ent >= 0 {
+			return o.off + int64(ents.at(o.ent).Stored)
+		}
+		return min(o.off+minRead, packs[o.pack].pk.Bytes)
+	}
 	cut := func(i int) (j int, run copyRun) {
-		size := packs[found[i].pack].pk.Bytes
 		start := found[i].off
-		end := min(start+minRead, size)
-		for j = i + 1; j < len(found) && found[j].pack == found[i].pack && found[j].off <= end+spanGap && min(found[j].off+minRead, size)-start <= maxRun; j++ {
-			end = max(end, min(found[j].off+minRead, size))
+		end := reach(found[i])
+		for j = i + 1; j < len(found) && found[j].pack == found[i].pack && found[j].off <= end+spanGap && reach(found[j])-start <= maxRun; j++ {
+			end = max(end, reach(found[j]))
 		}
 		return j, copyRun{found[i].pack, start, end, found[i:j]}
 	}

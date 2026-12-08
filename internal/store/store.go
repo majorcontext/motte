@@ -914,9 +914,36 @@ func (r *Reader) prefetch(ctx context.Context, shas []gitpack.SHA, whole bool, w
 	slices.SortFunc(sorted, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
 	sorted = slices.Compact(sorted)
 	sorted = slices.DeleteFunc(sorted, func(sha gitpack.SHA) bool { _, _, ok := r.v.s.cached(r.v.prefix, sha, r.v.before); return ok })
-	byPack, _ := r.v.place(ctx, sorted)
+	found, _, _ := r.v.placeNamed(ctx, sorted, true)
+	byPack := map[*openPack][]int64{}
+	native := map[midx.Pack][]npack.Entry{}
+	for _, p := range found {
+		switch {
+		case !p.nat:
+			byPack[p.e] = append(byPack[p.e], p.off)
+		case whole:
+			native[p.pk] = append(native[p.pk], p.ne)
+		}
+	}
 	var g errgroup.Group
 	g.SetLimit(workers)
+	for pk, es := range native {
+		key := r.v.prefix + "/" + pk.Key
+		b := &packReader{svc: r.v.s, st: r.v.s.st, key: key, size: pk.Bytes}
+		for _, run := range r.v.ahead.planNative(key, es) {
+			if r.flight.Acquire(ctx, run.end-run.start) != nil {
+				break
+			}
+			g.Go(func() error {
+				defer r.flight.Release(run.end - run.start)
+				d, err := b.read(ctx, run.start, run.end)
+				if err == nil && int64(len(d)) == run.end-run.start {
+					keepRecords(r.v.ahead, key, run, d)
+				}
+				return nil
+			})
+		}
+	}
 	for e, offs := range byPack {
 		for _, run := range e.b.plan(offs, r.v.ahead) {
 			if r.flight.Acquire(ctx, run.end-run.start) != nil {

@@ -14,7 +14,11 @@ import (
 
 func TestLandedCommitsAreValidForGit(t *testing.T) {
 	t.Parallel()
-	g := servertest.NewGitEnv(t)
+	landedCommitsAreValidForGit(t, servertest.Postgres)
+}
+
+func landedCommitsAreValidForGit(t *testing.T, on servertest.Backend) {
+	g := servertest.NewGitEnvOn(t, on)
 	ctx := context.Background()
 	merge := g.Client(g.MergeGrant(t, g.Text))
 	write := g.WriteGrant(t, g.Text)

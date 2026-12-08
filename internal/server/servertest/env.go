@@ -1,6 +1,7 @@
 package servertest
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/majorcontext/motte/grant"
 
+	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/internal/testhook"
 	"github.com/majorcontext/motte/testserver"
 )
@@ -18,6 +20,16 @@ func SQLite(t testing.TB) *testserver.Server { return testserver.Start(t) }
 
 func Postgres(t testing.TB) *testserver.Server {
 	return testserver.Start(t, testserver.WithPostgres(""))
+}
+
+func Native(t testing.TB) *testserver.Server {
+	ts := testserver.Start(t, testserver.WithNativePack())
+	t.Cleanup(func() {
+		if repos, err := store.NativeRepos(context.Background(), testhook.Of(ts).Meta); err != nil || len(repos) == 0 {
+			t.Errorf("native repositories %v, %v: the server wrote no native layer", repos, err)
+		}
+	})
+	return ts
 }
 
 type Env struct {

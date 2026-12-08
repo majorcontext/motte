@@ -30,10 +30,10 @@ const (
 	fetchObject    = 1 << 20
 	fetchPerObject = 128
 	// The pack write keeps copyPerObject bytes for each object of its list: the name in the list (20) and in the sorted
-	// copy (20), the place of the object (32), its run (48), the slot of the run in the queue (8) and the name of an
-	// object that it cannot copy (20), which is 148 and rounds up to 160. It reads copyAheadPerObject more bytes of runs ahead for each object, at most
-	// copyAheadMax, beyond the read-ahead.
-	copyPerObject      = 160
+	// copy (20), the place of the object (40), its run (48), the slot of the run in the queue (8), the name of an
+	// object that it cannot copy (20) and the index entry of a native record (88), which is 244 and rounds up to 256.
+	// It reads copyAheadPerObject more bytes of runs ahead for each object, at most copyAheadMax, beyond the read-ahead.
+	copyPerObject      = 256
 	copyAheadPerObject = 32
 	copyAheadMax       = 16 << 20
 	// The plan also keeps copyPerPack bytes for each pack of the repository: the reference to the pack, its id and the

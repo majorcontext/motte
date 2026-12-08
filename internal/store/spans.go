@@ -85,7 +85,8 @@ type aheadBuf struct {
 }
 
 type aheadSpan struct {
-	b *packReader
+	b   *packReader
+	key string
 	span
 }
 
@@ -104,6 +105,21 @@ func (a *aheadBuf) cover(b *packReader, start, end int64) []byte {
 	return nil
 }
 
+func (a *aheadBuf) coverKey(key string, start, end int64) []byte {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i := len(a.spans) - 1; i >= 0; i-- {
+		s := a.spans[i]
+		if s.b == nil && s.key == key && s.off <= start && end <= s.off+int64(len(s.data)) {
+			return s.data[start-s.off : end-s.off]
+		}
+	}
+	return nil
+}
+
 // reset drops what the buffer holds.
 func (a *aheadBuf) reset() {
 	a.mu.Lock()
@@ -113,6 +129,15 @@ func (a *aheadBuf) reset() {
 }
 
 func (a *aheadBuf) keep(b *packReader, off int64, d []byte) {
+	a.keepSpan(aheadSpan{b: b, span: span{off, d}})
+}
+
+func (a *aheadBuf) keepKey(key string, off int64, d []byte) {
+	a.keepSpan(aheadSpan{key: key, span: span{off, d}})
+}
+
+func (a *aheadBuf) keepSpan(sp aheadSpan) {
+	d := sp.data
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for a.held+len(d) > aheadKeep && len(a.spans) > 0 {
@@ -120,7 +145,7 @@ func (a *aheadBuf) keep(b *packReader, off int64, d []byte) {
 		a.spans[0] = aheadSpan{}
 		a.spans = a.spans[1:]
 	}
-	a.spans = append(a.spans, aheadSpan{b, span{off, d}})
+	a.spans = append(a.spans, sp)
 	a.held += len(d)
 }
 

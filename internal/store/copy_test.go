@@ -27,6 +27,22 @@ func (o copyObjects) Copy(ctx context.Context, shas []gitpack.SHA, fn func(gitpa
 	return o.Reader.Copy(ctx, shas, store.ReadAheadBytes, nil, fn)
 }
 
+type countedCopy struct {
+	plainObjects
+	nils, wholes atomic.Int64
+}
+
+func (o *countedCopy) Copy(ctx context.Context, shas []gitpack.SHA, fn func(gitpack.SHA, *gitpack.Raw) error) error {
+	return o.Reader.Copy(ctx, shas, store.ReadAheadBytes, nil, func(sha gitpack.SHA, raw *gitpack.Raw) error {
+		if raw == nil {
+			o.nils.Add(1)
+		} else if raw.Whole != nil {
+			o.wholes.Add(1)
+		}
+		return fn(sha, raw)
+	})
+}
+
 type phaseWriter struct {
 	bytes.Buffer
 	reads  func() int64
@@ -85,7 +101,7 @@ func TestACopyOfTreesReadsLargeRunsAndTheRunsItIsAllowedAhead(t *testing.T) {
 	tip, want := copyFixture(t, w)
 	t.Run("a pack write reads the trees in few large runs", func(t *testing.T) {
 		t.Parallel()
-		packWriteReadsFewLargeRuns(t, w, tip, want)
+		packWriteReadsFewLargeRuns(t, w, tip, want, 0)
 	})
 	t.Run("a copy reads the runs it is allowed ahead", func(t *testing.T) {
 		t.Parallel()
@@ -93,13 +109,24 @@ func TestACopyOfTreesReadsLargeRunsAndTheRunsItIsAllowedAhead(t *testing.T) {
 	})
 }
 
-func packWriteReadsFewLargeRuns(t *testing.T, w *world, tip gitpack.SHA, want map[gitpack.SHA]gitpack.Object) {
+func TestAFetchOfNativeLayersReadsTheirRecordsInRuns(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.svc = store.New(w.mem, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithNativeWrites(func(store.Repo) bool { return true }))
+	tip, want := copyFixture(t, w)
+	if got := w.classes(); !slices.Contains(got, "n") {
+		t.Fatalf("layer classes %q: the fixture wrote no native layer", got)
+	}
+	packWriteReadsFewLargeRuns(t, w, tip, want, 40)
+}
+
+func packWriteReadsFewLargeRuns(t *testing.T, w *world, tip gitpack.SHA, want map[gitpack.SHA]gitpack.Object, total int64) {
 	svc := store.New(w.mem, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithRangeCache(1<<20))
 	rd, err := svc.Reader(t.Context(), repo)
 	if err != nil {
 		t.Fatal(err)
 	}
-	objs := copyObjects{plainObjects{rd}}
+	objs := &countedCopy{plainObjects: plainObjects{rd}}
 	var req bytes.Buffer
 	pw := pktline.NewWriter(&req)
 	pw.Linef("command=fetch\n")
@@ -140,7 +167,10 @@ func packWriteReadsFewLargeRuns(t *testing.T, w *world, tip gitpack.SHA, want ma
 	if len(seen) != len(want) {
 		t.Fatalf("pack has %d objects, want %d", len(seen), len(want))
 	}
-	t.Logf("%d range reads while the pack is written", writeReads)
+	t.Logf("%d range reads while the pack is written, %d in all, %d whole and %d read with Get", writeReads, svc.CacheStats().RangeReads, objs.wholes.Load(), objs.nils.Load())
+	if total > 0 && (svc.CacheStats().RangeReads > total || objs.nils.Load() > 2) {
+		t.Errorf("the fetch made %d range reads, want at most %d, and read %d objects with Get, want at most 2", svc.CacheStats().RangeReads, total, objs.nils.Load())
+	}
 	if writeReads > 8 {
 		t.Errorf("the pack write made %d range reads for 3 MiB of trees, want at most 8: it must read each pack in large runs", writeReads)
 	}
