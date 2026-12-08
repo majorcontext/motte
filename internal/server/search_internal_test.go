@@ -15,6 +15,7 @@ import (
 	"github.com/majorcontext/motte/internal/bucket/mem"
 	"github.com/majorcontext/motte/internal/clock"
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/search/trigram"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/internal/treeindex"
 )
@@ -156,5 +157,17 @@ func TestAScratchRootWhoseNameIsTakenLeavesTheOtherDirectory(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(filepath.Join(root, scratchInit+"*")); len(left) != 0 {
 		t.Errorf("the root left its staging directories %v", left)
+	}
+}
+
+func TestAnOlderDamageKeepsTheNewerMark(t *testing.T) {
+	t.Parallel()
+	var tips searchTips
+	if !tips.markDamaged("r", trigram.Damage{Generation: 2}) || tips.markDamaged("r", trigram.Damage{Generation: 1}) {
+		t.Fatal("the marks of generations 2 then 1")
+	}
+	tips.resolve("r", 1)
+	if d, ok := tips.damagedAt("r"); !ok || d.Generation != 2 {
+		t.Errorf("the mark after an older damage and its resolve: %+v, %v", d, ok)
 	}
 }

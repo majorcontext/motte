@@ -97,7 +97,22 @@ func (s *Server) runSearchJob(ctx context.Context, repo store.Repo, ref string, 
 		NewKey: func() string { return store.SearchPrefix + "layers/" + randomID() + ".mtsx" },
 		Now:    func() time.Time { return s.clock.Now() },
 	}
-	_, err = job.Update(ctx, info.Tree.String(), gen)
+	key := searchRefKey(repo, ref)
+	observed, damaged := s.tips.damagedAt(key)
+	if !damaged {
+		_, err = job.Update(ctx, info.Tree.String(), gen)
+		return err
+	}
+	out, err := job.Repair(ctx, info.Tree.String(), gen, observed)
+	if err != nil {
+		return err
+	}
+	if out.Published || out.Superseded {
+		s.tips.resolve(key, observed.Generation)
+	}
+	if out.Superseded {
+		_, err = job.Update(ctx, info.Tree.String(), gen)
+	}
 	return err
 }
 

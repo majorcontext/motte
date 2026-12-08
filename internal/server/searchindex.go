@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/majorcontext/motte/api"
+	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/mtsx"
 	"github.com/majorcontext/motte/internal/search"
@@ -35,10 +36,51 @@ type searchTip struct {
 }
 
 type searchTips struct {
-	mu   sync.Mutex
-	seq  uint64
-	tips map[string]searchTip
-	took map[string]time.Duration
+	mu      sync.Mutex
+	seq     uint64
+	tips    map[string]searchTip
+	took    map[string]time.Duration
+	damaged map[string]trigram.Damage
+}
+
+func searchRefKey(repo store.Repo, ref string) string { return repo.String() + "\x00" + ref }
+
+func (t *searchTips) markDamaged(key string, d trigram.Damage) (first bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if cur, ok := t.damaged[key]; ok && cur.Generation >= d.Generation {
+		return false
+	}
+	if t.damaged == nil || len(t.damaged) >= searchTipsMax {
+		t.damaged = make(map[string]trigram.Damage)
+	}
+	t.damaged[key] = d
+	return true
+}
+
+func (t *searchTips) damagedAt(key string) (trigram.Damage, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	d, ok := t.damaged[key]
+	return d, ok
+}
+
+func (t *searchTips) resolve(key string, gen int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if d, ok := t.damaged[key]; ok && d.Generation == gen {
+		delete(t.damaged, key)
+	}
+}
+
+func (t *searchTips) renew(key string, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.tips == nil || len(t.tips) >= searchTipsMax {
+		t.tips = make(map[string]searchTip)
+	}
+	t.seq++
+	t.tips[key] = searchTip{asked: t.seq, at: now}
 }
 
 func searchTipKey(repo store.Repo, ref string, gen int64) string {
@@ -94,27 +136,65 @@ func (t *searchTips) retryAfter(repo string) int {
 
 func (s *Server) searchRefs() []string { return slices.Sorted(maps.Keys(s.walkRefs)) }
 
-func (s *Server) searchIndexOf(ctx context.Context, repo store.Repo, tree gitpack.SHA) (*trigram.Index, trigram.State, error) {
+func (s *Server) searchIndexOf(ctx context.Context, repo store.Repo, tree gitpack.SHA) (*trigram.Index, trigram.State, string, error) {
 	pub := &searchmeta.Publisher{Meta: s.index, Repo: repo.String(), Clock: s.clock}
 	for _, ref := range s.searchRefs() {
 		st, err := pub.Load(ctx, ref)
-		if errors.Is(err, mtsx.ErrCorrupt) {
+		var corrupt *trigram.CorruptState
+		if errors.As(err, &corrupt) {
 			s.logger.WarnContext(ctx, "a search state failed its check; the request does not read it", "repo", repo.String(), "ref", ref, "error", err.Error())
+			s.repairSearch(ctx, repo, ref, trigram.Damage{Generation: corrupt.Generation})
 			continue
 		}
 		if err != nil {
-			return nil, trigram.State{}, err
+			return nil, trigram.State{}, "", err
 		}
 		if st.Generation == 0 || st.Tree != tree.String() {
 			continue
 		}
 		b, err := s.objects.RepoBucket(repo)
 		if err != nil {
-			return nil, trigram.State{}, err
+			return nil, trigram.State{}, "", err
 		}
-		return &trigram.Index{Store: b}, st, nil
+		return &trigram.Index{Store: b}, st, ref, nil
 	}
-	return nil, trigram.State{}, nil
+	return nil, trigram.State{}, "", nil
+}
+
+func (s *Server) repairSearch(ctx context.Context, repo store.Repo, name string, d trigram.Damage) {
+	if !s.tips.markDamaged(searchRefKey(repo, name), d) {
+		return
+	}
+	ref, err := s.index.Ref(ctx, repo.String(), name)
+	if err == nil {
+		var tip gitpack.SHA
+		if tip, err = gitpack.ParseSHA(ref.Commit); err == nil {
+			s.tips.renew(searchTipKey(repo, name, ref.Generation), s.clock.Now())
+			s.objects.KeepWalk(repo, name, ref.Generation, tip)
+			return
+		}
+	}
+	s.logger.WarnContext(ctx, "the repair of a search index waits for the next move", "repo", repo.String(), "ref", name, "error", err.Error())
+}
+
+type indexDamage struct{ err error }
+
+func (d *indexDamage) Error() string { return d.err.Error() }
+
+func (d *indexDamage) Unwrap() error { return d.err }
+
+func isIndexDamage(err error) bool {
+	return errors.Is(err, mtsx.ErrCorrupt) || errors.Is(err, bucket.ErrNotFound)
+}
+
+type damageStream struct{ search.Stream }
+
+func (d damageStream) Next(ctx context.Context) ([]search.Candidate, error) {
+	w, err := d.Stream.Next(ctx)
+	if isIndexDamage(err) {
+		err = &indexDamage{err}
+	}
+	return w, err
 }
 
 func (s *Server) askSearchJob(ctx context.Context, repo store.Repo, commit gitpack.SHA) (bool, error) {

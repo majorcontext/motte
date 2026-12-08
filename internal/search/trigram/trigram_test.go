@@ -481,9 +481,33 @@ func TestAMalformedStateIsRefused(t *testing.T) {
 	if _, err := answer(&trigram.Index{Store: store, Pub: pub, Ref: "main"}, src, tree, patterns[0]); !errors.Is(err, mtsx.ErrCorrupt) {
 		t.Errorf("query of a state with no layers: %v", err)
 	}
-	if out, err := job(store, pub, src, src).Update(context.Background(), tree, 2); !errors.Is(err, mtsx.ErrCorrupt) || out.Published {
-		t.Errorf("job over a state with no layers: %v, published %v", err, out.Published)
+	out, err := job(store, pub, src, src).Update(context.Background(), tree, 2)
+	if err != nil || !out.Published || !out.Base || len(out.Retired) != 0 {
+		t.Fatalf("job over a state with no layers: %v, %+v", err, out)
 	}
+	agrees(t, &trigram.Index{Store: store, Pub: pub, Ref: "main"}, src, tree, "after a base replaced a state with no layers")
+}
+
+func TestARepairPublishesOnlyOverTheStateThatItObserved(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	src := newSource()
+	tree := src.add(corpus(20))
+	store, pub := mem.New(), &trigram.MemPublisher{}
+	j := job(store, pub, src, src)
+	if _, err := j.Update(ctx, tree, 1); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := pub.Load(ctx, "main")
+	if out, err := j.Repair(ctx, tree, 1, trigram.Damage{Generation: st.Generation - 1, Keys: []string{"layers/gone"}}); err != nil || out.Published || !out.Superseded {
+		t.Fatalf("a repair of an older state whose layers are gone: %v, %+v", err, out)
+	}
+	out, err := j.Repair(ctx, tree, 1, trigram.Damage{Generation: st.Generation - 1, Keys: []string{st.Layers[0].Key}})
+	next, _ := pub.Load(ctx, "main")
+	if err != nil || !out.Published || !out.Base || next.Generation != st.Generation+1 || next.RefGen != 1 || !slices.Equal(out.Retired, []string{st.Layers[0].Key}) {
+		t.Fatalf("a repair of the state that it observed: %v, %+v, %+v", err, out, next)
+	}
+	agrees(t, &trigram.Index{Store: store, Pub: pub, Ref: "main"}, src, tree, "after a repair")
 }
 
 func TestTheNamedPathLimitHoldsAcrossDeltasAndMerges(t *testing.T) {

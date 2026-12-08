@@ -16,6 +16,20 @@ var (
 	ErrNoIndex  = errors.New("trigram: no index of the tree")
 )
 
+type Damage struct {
+	Generation int64
+	Keys       []string
+}
+
+type CorruptState struct {
+	Generation int64
+	Err        error
+}
+
+func (c *CorruptState) Error() string { return c.Err.Error() }
+
+func (c *CorruptState) Unwrap() error { return c.Err }
+
 type Layer struct {
 	Key   string
 	ID    mtsx.Identity

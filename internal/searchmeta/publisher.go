@@ -55,16 +55,16 @@ func (p *Publisher) Load(ctx context.Context, ref string) (trigram.State, error)
 	}
 	var w wireState
 	if err := json.Unmarshal(m.Body, &w); err != nil {
-		return trigram.State{}, fmt.Errorf("%w: the search state of %s: %v", mtsx.ErrCorrupt, ref, err)
+		return trigram.State{}, &trigram.CorruptState{Generation: m.Generation, Err: fmt.Errorf("%w: the search state of %s: %v", mtsx.ErrCorrupt, ref, err)}
 	}
 	s := trigram.State{Generation: m.Generation, RefGen: w.RefGen, Tree: w.Tree}
 	for _, l := range w.Layers {
 		var id mtsx.Identity
 		if len(l.Root) != hex.EncodedLen(len(id.Root)) || l.Key == "" || l.Size < 0 || l.Names < 0 {
-			return trigram.State{}, fmt.Errorf("%w: a layer of the search state of %s", mtsx.ErrCorrupt, ref)
+			return trigram.State{}, &trigram.CorruptState{Generation: m.Generation, Err: fmt.Errorf("%w: a layer of the search state of %s", mtsx.ErrCorrupt, ref)}
 		}
 		if _, err := hex.Decode(id.Root[:], []byte(l.Root)); err != nil {
-			return trigram.State{}, fmt.Errorf("%w: a layer root of the search state of %s", mtsx.ErrCorrupt, ref)
+			return trigram.State{}, &trigram.CorruptState{Generation: m.Generation, Err: fmt.Errorf("%w: a layer root of the search state of %s", mtsx.ErrCorrupt, ref)}
 		}
 		id.Size, id.Checksum = l.Size, l.Checksum
 		s.Layers = append(s.Layers, trigram.Layer{Key: l.Key, ID: id, Names: l.Names})

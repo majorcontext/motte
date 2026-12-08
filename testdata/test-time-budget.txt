@@ -41,7 +41,8 @@ calibrate 0.037
 # The person routes contract case starts one server with the identity, search and run options.
 # The search index job tests start thirteen: a move that publishes on SQLite and PostgreSQL, two replicas that index one move, a job that dies before its swap, a close during a job, the collection of an attempt without maintenance, a tree of many files, a build that spills, a job over its scratch cap, a job with too little free space, the sweep of the scratch of dead processes, a layer that lands after a repository delete, and a move from a tree whose index is gone.
 # The search route tests over the index start seven: a skipped job that a request starts, a tip whose job requests start once, a missing layer, a malformed state, a failed ref read, and a server and its replica for a blob read that fails under an index.
-count internal/server servers 254
+# The repair tests start five: a damaged block in the middle of a search, a malformed state on a quiet ref and before a move, a repair that another server finished first, and a late repair after a delta over the damaged base.
+count internal/server servers 259
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.

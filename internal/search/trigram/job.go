@@ -67,10 +67,11 @@ func (l Limits) or() Limits {
 }
 
 type Outcome struct {
-	Published bool
-	Base      bool
-	Merged    bool
-	Retired   []string
+	Published  bool
+	Superseded bool
+	Base       bool
+	Merged     bool
+	Retired    []string
 }
 
 type sliceStream struct {
@@ -114,6 +115,15 @@ func (j *Job) layer(ctx context.Context, w window, tree string, docs search.Stre
 }
 
 func (j *Job) Update(ctx context.Context, tree string, refGen int64) (Outcome, error) {
+	return j.update(ctx, tree, refGen, nil)
+}
+
+func (j *Job) Repair(ctx context.Context, tree string, refGen int64, d Damage) (Outcome, error) {
+	return j.update(ctx, tree, refGen, &d)
+}
+
+func (j *Job) update(ctx context.Context, tree string, refGen int64, d *Damage) (Outcome, error) {
+	repair := d != nil
 	var out Outcome
 	lim := j.Limits.or()
 	now, deadline := j.Now, j.Deadline
@@ -132,18 +142,26 @@ func (j *Job) Update(ctx context.Context, tree string, refGen int64) (Outcome, e
 	led := &ledger{charge: j.Build.Charge}
 	defer led.release()
 	st, err := j.Pub.Load(ctx, j.Ref)
+	var corrupt *CorruptState
+	if errors.As(err, &corrupt) {
+		st, err = State{Generation: corrupt.Generation}, nil
+	} else if err == nil && st.Generation > 0 && checkState(st, lim.MaxHidden) != nil {
+		st = State{Generation: st.Generation}
+		corrupt = &CorruptState{Generation: st.Generation}
+	}
 	if err != nil {
 		return out, err
 	}
-	if st.Generation > 0 {
-		if err := checkState(st, lim.MaxHidden); err != nil {
-			return out, err
-		}
-		if st.RefGen >= refGen {
+	if repair && corrupt == nil && st.Generation != d.Generation && !slices.ContainsFunc(st.Layers, func(l Layer) bool { return slices.Contains(d.Keys, l.Key) }) {
+		out.Superseded = true
+		return out, nil
+	}
+	if st.Generation > 0 && corrupt == nil {
+		if st.RefGen > refGen || st.RefGen == refGen && !repair {
 			return out, nil
 		}
 	}
-	if st.Generation > 0 && st.Tree == tree {
+	if st.Generation > 0 && st.Tree == tree && !repair && corrupt == nil {
 		st.RefGen = refGen
 		if err := j.Pub.Swap(ctx, j.Ref, st.Generation, st, nil, win.notAfter); err != nil {
 			return out, err
@@ -152,7 +170,7 @@ func (j *Job) Update(ctx context.Context, tree string, refGen int64) (Outcome, e
 		return out, nil
 	}
 	var changes []Change
-	base := st.Generation == 0
+	base := st.Generation == 0 || repair || corrupt != nil
 	if !base {
 		hidden := 0
 		for _, l := range st.Layers[1:] {

@@ -10,10 +10,8 @@ import (
 	"time"
 
 	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/clock"
 	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/mtsx"
 	"github.com/majorcontext/motte/internal/search"
 	"github.com/majorcontext/motte/internal/search/scan"
 	"github.com/majorcontext/motte/internal/search/trigram"
@@ -309,16 +307,22 @@ func (s *Server) searchOnce(ctx context.Context, c call, commit gitpack.SHA, sre
 	if err != nil {
 		return api.SearchResponse{}, err
 	}
-	six, st, err := s.searchIndexOf(ctx, c.repo, info.Tree)
+	six, st, ref, err := s.searchIndexOf(ctx, c.repo, info.Tree)
 	if err != nil {
 		return api.SearchResponse{}, err
 	}
 	if six != nil {
 		out, opened, err := s.searchIndexed(ctx, c, commit, info.Tree, six, st, sreq, hold, base, grow, &peak, deadline)
-		if opened || !errors.Is(err, mtsx.ErrCorrupt) && !errors.Is(err, bucket.ErrNotFound) {
+		var damage *indexDamage
+		if !errors.As(err, &damage) && (opened || !isIndexDamage(err)) {
 			return out, err
 		}
-		s.logger.WarnContext(ctx, "a search index failed its check; the request scans", "repo", c.repo.String(), "error", err.Error())
+		s.logger.WarnContext(ctx, "a search index failed its check; the request scans", "repo", c.repo.String(), "ref", ref, "error", err.Error())
+		keys := make([]string, len(st.Layers))
+		for i, l := range st.Layers {
+			keys[i] = l.Key
+		}
+		s.repairSearch(ctx, c.repo, ref, trigram.Damage{Generation: st.Generation, Keys: keys})
 	}
 	idle := func() {
 		hold.resume = max(hold.resume, hold.held)
@@ -402,7 +406,7 @@ func (s *Server) searchIndexed(ctx context.Context, c call, commit, tree gitpack
 		stream.Close()
 		return api.SearchResponse{}, true, err
 	}
-	out, err := s.verifySearch(ctx, c, commit, tree, st.Tree, stream, q, deadline)
+	out, err := s.verifySearch(ctx, c, commit, tree, st.Tree, damageStream{stream}, q, deadline)
 	return out, true, err
 }
 
