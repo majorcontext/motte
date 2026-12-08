@@ -40,25 +40,32 @@ func Import(ctx context.Context, st HistoryStore, remote, ref string, depth int)
 	if err != nil {
 		return commit, err
 	}
-	out, err := g.run(ctx, nil, "rev-list", "--objects", "--no-object-names", omitBlobs, "--filter-print-omitted", importRef)
+	_, err = g.uploadRevs(ctx, st, head[:12], importRef)
+	return commit, err
+}
+
+// uploadRevs uploads the objects that the revisions name, as Import does, and returns the bytes of the packs.
+func (g gitRepo) uploadRevs(ctx context.Context, st HistoryStore, label string, revs ...string) (int64, error) {
+	out, err := g.run(ctx, nil, append([]string{"rev-list", "--objects", "--no-object-names", omitBlobs, "--filter-print-omitted"}, revs...)...)
 	if err != nil {
-		return commit, err
+		return 0, err
 	}
 	var stats HistoryStats
 	logf := func(string, ...any) {}
 	objects, err := g.putLarge(ctx, st, out, logf)
 	if err != nil {
-		return commit, err
+		return 0, err
 	}
 	pack, idx, size, err := g.packObjects(ctx, objects)
 	if err != nil {
-		return commit, err
+		return 0, err
 	}
 	defer func() { _ = os.Remove(pack); _ = os.Remove(idx) }()
 	if size <= historyPackBytes {
-		if err = sendPack(ctx, st, pack, idx, &stats, logf, head[:12]); !errors.Is(err, store.ErrPackTooLarge) {
-			return commit, err
+		if err = sendPack(ctx, st, pack, idx, &stats, logf, label); !errors.Is(err, store.ErrPackTooLarge) {
+			return stats.Bytes, err
 		}
 	}
-	return commit, g.uploadChunks(ctx, st, objects, &stats, logf, head[:12])
+	err = g.uploadChunks(ctx, st, objects, &stats, logf, label)
+	return stats.Bytes, err
 }

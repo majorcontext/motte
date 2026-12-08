@@ -43,7 +43,7 @@ func (s *Server) writeRefAs(ctx context.Context, c call, w refWrite) (meta.Ref, 
 // keepWalk asks the object service to keep the default commit walk of the new tip of a ref that the service keeps
 // walks for. It does nothing for a ref that was removed, and no failure of it reaches the write.
 func (s *Server) keepWalk(repoText, ref string, gen int64, commit string) {
-	if !s.walkRefs[ref] || commit == "" {
+	if !s.keptRef(ref) || commit == "" {
 		return
 	}
 	repo, err := store.ParseRepo(repoText)
@@ -93,6 +93,9 @@ func (s *Server) moveRef(ctx context.Context, c call, w refWrite) (meta.Ref, err
 // refProtected is errProtected when a protected pattern of the repo matches the ref and the scope may not write a
 // protected ref. A merge grant may.
 func (s *Server) refProtected(ctx context.Context, scope grant.Scope, repo, name string) error {
+	if _, upstream := upstreamBranch(name); upstream {
+		return errProtected
+	}
 	if scope == grant.ScopeMerge {
 		return nil
 	}
@@ -147,4 +150,12 @@ func (s *Server) writePatterns(w http.ResponseWriter, r *http.Request) error {
 	}
 	s.writeJSON(w, http.StatusOK, api.ProtectedRefs{Patterns: append([]string{}, patterns...)})
 	return nil
+}
+
+// keptRef is true for a ref of the walk refs and for the upstream tip of one.
+func (s *Server) keptRef(ref string) bool {
+	if branch, ok := upstreamBranch(ref); ok {
+		ref = branch
+	}
+	return s.walkRefs[ref]
 }

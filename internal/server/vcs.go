@@ -54,6 +54,8 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 	s.handle(mux, "PUT /v1/vcs/refs/{name...}", s.swapRef, refWriter...)
 	s.handle(mux, "DELETE /v1/vcs/refs/{name...}", s.deleteRef, refWriter...)
 	s.handle(mux, "PUT /v1/vcs/packs/{pack_id}", s.importPack, grant.ScopeImport)
+	s.handle(mux, "GET /v1/vcs/upstream/{branch...}", s.getUpstream, grant.ScopeImport)
+	s.handle(mux, "PUT /v1/vcs/upstream/{branch...}", s.setUpstream, grant.ScopeImport)
 	s.handle(mux, "PUT /v1/vcs/blobs/{sha}", s.putBlob, grant.ScopeNode, grant.ScopeImport)
 	s.handle(mux, "GET /v1/vcs/blobs/{sha}", s.getBlob, reader...)
 	s.handle(mux, "POST /v1/vcs/blobs/stream", s.streamBlobs, reader...)

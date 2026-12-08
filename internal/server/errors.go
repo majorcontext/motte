@@ -74,6 +74,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeNotFound, "an object of the range is missing: the repository does not store the new commits", nil)
 	case errors.Is(err, errRangeTooLarge):
 		s.writeError(w, api.CodeRangeTooLarge, "the write numbers more commits than one ref write can", nil)
+	case errors.Is(err, errUpstreamBehind):
+		s.writeError(w, api.CodeNotFastForward, "the upstream tip moves only to a commit that the store proves to descend from it", nil)
 	case errors.Is(err, errNotFastForward):
 		s.writeError(w, api.CodeNotFastForward, "a numbered ref moves only along one-parent commits from its tip, and is not deleted", nil)
 	case errors.Is(err, errPositionsPending):

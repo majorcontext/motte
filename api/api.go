@@ -168,6 +168,14 @@ type SwapRefRequest struct {
 	Commit string `json:"commit"`
 }
 
+// UpstreamRequest is the body of PUT /v1/vcs/upstream/{branch}. Replace, when
+// set, is the stored tip that the caller saw on a branch that its forge
+// rewrote: the service then moves the tip with no ancestry walk.
+type UpstreamRequest struct {
+	Commit  string `json:"commit"`
+	Replace string `json:"replace,omitempty"`
+}
+
 type OpObject struct {
 	Data string `json:"data"`
 }
