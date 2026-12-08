@@ -78,8 +78,8 @@ enum MotteCommand {
     Follow(follow_cmd::FollowArgs),
 }
 
-pub(crate) fn cmd_err(e: impl std::fmt::Display) -> CommandError {
-    user_error(e.to_string())
+pub(crate) fn cmd_err(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> CommandError {
+    user_error(e)
 }
 
 /// The client of the daemon of the workspace whose repo directory is `repo_path`.
@@ -184,4 +184,18 @@ fn main() -> std::process::ExitCode {
     motte_jj::ctl::flush_all_deferred();
     motte_jj::trace::shutdown();
     code.into()
+}
+
+#[cfg(test)]
+mod tests {
+    #[derive(Debug, thiserror::Error)]
+    #[error("Failed to commit new operation")]
+    struct Outer(#[source] std::io::Error);
+
+    #[test]
+    fn cmd_err_keeps_the_cause_of_an_error() {
+        let e = super::cmd_err(Outer(std::io::Error::other("disk full")));
+        let cause = std::error::Error::source(&*e.error).map(ToString::to_string);
+        assert_eq!(cause.as_deref(), Some("disk full"));
+    }
 }
