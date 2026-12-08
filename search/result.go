@@ -13,12 +13,15 @@ const (
 	ReasonDeadline Reason = "deadline"
 )
 
+// Result is the answer of Verify. Last is the path of the last candidate that it settled, or the After of the
+// request: a request with After set to Last resumes the search after it.
 type Result struct {
 	Files    []File
 	Skipped  int
 	Complete bool
 	Reason   Reason
 	Verified int
+	Last     string
 }
 
 // Entry is one file. Path sorts in byte order, and Blob is the lower-case hex of a 20-byte id that names one
@@ -70,25 +73,26 @@ type collector struct {
 }
 
 func (q *Query) collect() *collector {
-	return &collector{q: q, res: Result{Complete: true}}
+	return &collector{q: q, res: Result{Complete: true, Last: q.after}}
 }
 
 func (c *collector) done() bool { return c.res.Reason != ReasonNone }
 
-func (c *collector) add(f File) {
+func (c *collector) add(f File) bool {
 	if c.done() {
-		return
+		return false
 	}
 	n := f.EncodedBytes()
 	if c.bytes+n > c.q.maxBytes {
 		c.stop(ReasonBytes)
-		return
+		return false
 	}
 	c.bytes += n
 	c.res.Files = append(c.res.Files, f)
 	if len(c.res.Files) == c.q.limit {
 		c.stop(ReasonLimit)
 	}
+	return true
 }
 
 func (c *collector) skip() {

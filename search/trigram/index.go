@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 
 	"golang.org/x/sync/errgroup"
@@ -526,6 +527,7 @@ type layerStream struct {
 	wg         *sync.WaitGroup
 	out        []search.Candidate
 	aheadBytes int64
+	sought     bool
 }
 
 func (s *layerStream) Close() {}
@@ -610,7 +612,41 @@ func (s *layerStream) load(b int) error {
 	return nil
 }
 
+func (s *layerStream) seek(after string) error {
+	b := s.r.DocBlockOf(after)
+	s.skipTo(b * mtsx.BlockEntries)
+	if id, ok := s.next(); !ok || int(id)/mtsx.BlockEntries != b {
+		return nil
+	}
+	if err := s.load(b); err != nil {
+		return err
+	}
+	k, _ := slices.BinarySearchFunc(s.docs, after, func(d mtsx.Doc, p string) int { return strings.Compare(d.Path, p) })
+	if k < len(s.docs) && s.docs[k].Path == after {
+		k++
+	}
+	s.skipTo(b*mtsx.BlockEntries + k)
+	return nil
+}
+
+func (s *layerStream) skipTo(id int) {
+	if s.set.all {
+		s.pos = max(s.pos, id)
+		return
+	}
+	i, _ := slices.BinarySearch(s.set.ids, uint32(id))
+	s.pos = max(s.pos, i)
+}
+
 func (s *layerStream) Next(context.Context) ([]search.Candidate, error) {
+	if !s.sought {
+		s.sought = true
+		if after := s.q.After(); after != "" {
+			if err := s.seek(after); err != nil {
+				return nil, err
+			}
+		}
+	}
 	s.out = s.out[:0]
 	size := 0
 	for len(s.out) < layerWindowFiles {

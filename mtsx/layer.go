@@ -341,6 +341,16 @@ func (x *Reader) Tombs() int { return x.tombs }
 
 func (x *Reader) DocBlocks() int { return len(x.docFirst) }
 
+// DocBlockOf returns the document block that holds path when the layer holds it: the last block whose first path is
+// not after path, or 0.
+func (x *Reader) DocBlockOf(path string) int {
+	i, _ := slices.BinarySearch(x.docFirst, path)
+	if i < len(x.docFirst) && x.docFirst[i] == path {
+		return i
+	}
+	return max(i-1, 0)
+}
+
 func (x *Reader) TombBlocks() int { return len(x.tombFirst) }
 
 func (x *Reader) Trigrams() int { return len(x.keys) }

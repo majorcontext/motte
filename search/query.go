@@ -11,6 +11,7 @@ const (
 	MaxFileBytes    = 2 << 20
 	MaxPatternBytes = 1024
 	MaxExclude      = 4096
+	MaxPathBytes    = 4096
 	MaxProgram      = 20000
 	DefaultLimit    = 100
 	MaxLimit        = 1000
@@ -34,6 +35,7 @@ type Request struct {
 	Exclude    []string
 	Limit      int
 	MaxBytes   int
+	After      string
 }
 
 type Query struct {
@@ -45,6 +47,7 @@ type Query struct {
 	exclude   map[string]bool
 	limit     int
 	maxBytes  int
+	after     string
 	plan      *Plan
 }
 
@@ -62,7 +65,10 @@ func Compile(r Request) (*Query, error) {
 	if len(r.Exclude) > MaxExclude {
 		return nil, invalid("exclude has %d paths, want at most %d", len(r.Exclude), MaxExclude)
 	}
-	q := &Query{limit: r.Limit, maxBytes: r.MaxBytes, exclude: make(map[string]bool, len(r.Exclude))}
+	if len(r.After) > MaxPathBytes {
+		return nil, invalid("after has %d bytes, want at most %d", len(r.After), MaxPathBytes)
+	}
+	q := &Query{limit: r.Limit, maxBytes: r.MaxBytes, after: r.After, exclude: make(map[string]bool, len(r.Exclude))}
 	if q.limit == 0 {
 		q.limit = DefaultLimit
 	}
@@ -145,7 +151,7 @@ func programSize(re *syntax.Regexp) int {
 }
 
 func CompileBytes(r Request) int64 {
-	n := compileFixedBytes + compileBytesPerByte*(int64(len(r.Pattern))+int64(len(r.Path)))
+	n := compileFixedBytes + compileBytesPerByte*(int64(len(r.Pattern))+int64(len(r.Path))) + int64(len(r.After))
 	for _, p := range r.Exclude {
 		n += 2*int64(len(p)) + excludeEntryBytes
 	}
@@ -156,6 +162,8 @@ func (q *Query) Limit() int { return q.limit }
 
 func (q *Query) Plan() *Plan { return q.plan }
 
+func (q *Query) After() string { return q.after }
+
 func (q *Query) Wants(path string) bool {
-	return !q.exclude[path] && (q.path == nil || q.path.MatchString(path))
+	return path > q.after && !q.exclude[path] && (q.path == nil || q.path.MatchString(path))
 }

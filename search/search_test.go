@@ -203,3 +203,17 @@ func TestCompileAllocatesLessThanItsCharge(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyRefusesAPathThatCannotBeAnAfter(t *testing.T) {
+	t.Parallel()
+	q, _ := Compile(Request{Pattern: "a", Limit: 1})
+	long := strings.Repeat("p", MaxPathBytes+1)
+	w := []Candidate{{Entry: Entry{Path: long, Blob: "1", Size: 2}}}
+	res, err := Verify(context.Background(), stalling{after: 9}, nil, &fixedStream{w}, q, time.Time{})
+	if err == nil {
+		t.Fatalf("a path of %d bytes gave %d files and last of %d bytes", len(long), len(res.Files), len(res.Last))
+	}
+	if _, err := Compile(Request{Pattern: "a", After: long[1:]}); err != nil {
+		t.Fatalf("an After of %d bytes: %v", MaxPathBytes, err)
+	}
+}

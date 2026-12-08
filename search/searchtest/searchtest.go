@@ -214,6 +214,8 @@ func Run(t *testing.T, newIndex NewIndex) {
 		{Pattern: "\uFFFD", Path: `^a/`},
 		{Pattern: `"alpha"`},
 		{Pattern: `q|w\nbeta|beta`, Regex: true, Path: `^a/jump`},
+		{Pattern: "alpha", After: "a/many"},
+		{Pattern: "beta", After: "src/f003.txt", Limit: 5},
 	}
 	full := oracle(src, t1, search.Request{Pattern: "alpha"})
 	cum := 0
@@ -283,6 +285,47 @@ func Run(t *testing.T, newIndex NewIndex) {
 			want := max(k-1, 0)
 			if got.Complete || got.Reason != search.ReasonDeadline || len(got.Files) != want || (want > 0 && !reflect.DeepEqual(got.Files, all.Files[:want])) {
 				t.Errorf("deadline at %d s: %d files, complete %v, reason %q; want the first %d files and reason deadline", k, len(got.Files), got.Complete, got.Reason, want)
+			}
+		}
+	})
+	t.Run("continue", func(t *testing.T) {
+		t.Parallel()
+		ds := &memSource{trees: src.trees, blobs: src.blobs}
+		idx, mock := newIndex(t, ds, ds), quartz.NewMock(t)
+		ds.onBlob = func() { mock.Advance(time.Second) }
+		ex, m, big := []string{"a/one", "src/f001.txt"}, search.MaxLimit, 0
+		for _, f := range oracle(src, t1, search.Request{Pattern: "a", Limit: m}).Files {
+			big = max(big, oracleBytes(f))
+		}
+		for _, c := range []struct {
+			req   search.Request
+			secs  int
+			stuck bool
+		}{
+			{search.Request{Limit: 7, Exclude: ex}, 0, false}, {search.Request{Limit: m, MaxBytes: big + 1, Path: `^(a|src)/`}, 0, false},
+			{search.Request{Limit: m}, 2, false}, {search.Request{Limit: m, MaxBytes: 1}, 0, true}, {search.Request{Limit: m}, -1, true},
+		} {
+			req, got := c.req, search.Result{}
+			req.Pattern = "a"
+			all := oracle(src, t1, search.Request{Pattern: "a", Limit: m, Path: req.Path, Exclude: req.Exclude})
+			for range len(src.trees[t1]) + 1 {
+				q, st := stream(t, idx, t1, req)
+				deadline := mock.Now().Add(time.Duration(c.secs) * time.Second)
+				if c.secs == 0 {
+					deadline = time.Time{}
+				}
+				res, err := search.Verify(context.Background(), ds, mock, st, q, deadline)
+				stuck := res.Last == req.After && !res.Complete
+				if err != nil || res.Last < req.After || stuck != c.stuck || res.Reason == search.ReasonLimit && res.Files[len(res.Files)-1].Path != res.Last {
+					t.Fatalf("%+v at %d s: %s %v", req, c.secs, show(res), err)
+				}
+				got.Files, got.Skipped, got.Complete, req.After = append(got.Files, res.Files...), got.Skipped+res.Skipped, res.Complete, res.Last
+				if res.Complete || stuck {
+					break
+				}
+			}
+			if !c.stuck && !equal(got, all) {
+				t.Errorf("continuation of %+v at %d s:\n got  %s\n want %s", c.req, c.secs, show(got), show(all))
 			}
 		}
 	})
@@ -416,7 +459,7 @@ func updates(t *testing.T, newIndex NewIndex, base map[string]string) {
 }
 
 func equal(a, b search.Result) bool {
-	a.Verified, b.Verified = 0, 0
+	a.Verified, b.Verified, a.Last, b.Last = 0, 0, "", ""
 	if len(a.Files) == 0 && len(b.Files) == 0 {
 		a.Files, b.Files = nil, nil
 	}
@@ -454,7 +497,7 @@ func oracle(src *memSource, tree string, req search.Request) search.Result {
 	res := search.Result{Complete: true}
 	used := 0
 	for _, e := range src.trees[tree] {
-		if excluded[e.Path] || (path != nil && !path.MatchString(e.Path)) {
+		if e.Path <= req.After || excluded[e.Path] || (path != nil && !path.MatchString(e.Path)) {
 			continue
 		}
 		if res.Reason != search.ReasonNone {

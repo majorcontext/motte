@@ -182,7 +182,7 @@ func answer(idx search.Index, src *source, tree string, req search.Request) (sea
 		return search.Result{}, err
 	}
 	res, err := search.Verify(context.Background(), src, nil, s, q, time.Time{})
-	res.Verified = 0
+	res.Verified, res.Last = 0, ""
 	return res, err
 }
 
@@ -947,5 +947,29 @@ func removeFrom(store bucket.Store) func(context.Context, string) (bool, error) 
 			return false, err
 		}
 		return true, store.Delete(ctx, key, v)
+	}
+}
+
+func TestAQueryAfterAPathReadsOnlyTheBlocksPastIt(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	files := corpus(20 * mtsx.BlockEntries)
+	tree := src.add(files)
+	store, pub := &countingStore{Store: mem.New()}, &trigram.MemPublisher{}
+	if _, err := job(store, pub, src, src).Update(context.Background(), tree, 1); err != nil {
+		t.Fatal(err)
+	}
+	idx := &trigram.Index{Store: store, Pub: pub, Ref: "main", Readers: trigram.NewReaders(1<<20, 0)}
+	paths := slices.Sorted(maps.Keys(files))
+	req := search.Request{Pattern: "a", Limit: search.MaxLimit, After: paths[len(paths)-10]}
+	want, _ := answer(scan.New(src), src, tree, req)
+	answer(idx, src, tree, search.Request{Pattern: "no_such_word"})
+	store.reads.Store(0)
+	got, err := answer(idx, src, tree, req)
+	if err != nil || !reflect.DeepEqual(got, want) || len(got.Files) == 0 {
+		t.Fatalf("after %q: %v\n got  %+v\n want %+v", req.After, err, got, want)
+	}
+	if n := store.reads.Load(); n > 2 {
+		t.Errorf("after %q the query read %d ranges, want at most 2 of 20 blocks", req.After, n)
 	}
 }

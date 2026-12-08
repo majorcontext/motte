@@ -21,7 +21,7 @@ func Verify(ctx context.Context, src Blobs, c quartz.Clock, s Stream, q *Query, 
 	late := func() bool {
 		return errors.Is(ctx.Err(), context.DeadlineExceeded) || (!deadline.IsZero() && !c.Now().Before(deadline))
 	}
-	last := ""
+	last := q.after
 	for !col.done() {
 		if late() {
 			col.deadline()
@@ -43,17 +43,16 @@ func Verify(ctx context.Context, src Blobs, c quartz.Clock, s Stream, q *Query, 
 		}
 		for lo := 0; lo < len(window) && !col.done(); lo += verifyBatch {
 			part := window[lo:min(lo+verifyBatch, len(window))]
-			var read []Candidate
 			for _, cd := range part {
 				if cd.Path <= last {
 					return Result{}, fmt.Errorf("search: candidate %q after %q", cd.Path, last)
 				}
-				last = cd.Path
-				if q.Wants(cd.Path) {
-					read = append(read, cd)
+				if len(cd.Path) > MaxPathBytes {
+					return Result{}, fmt.Errorf("search: candidate path of %d bytes, want at most %d", len(cd.Path), MaxPathBytes)
 				}
+				last = cd.Path
 			}
-			if err := verifyPart(ctx, src, read, q, col, late); errors.Is(err, context.DeadlineExceeded) {
+			if err := verifyPart(ctx, src, part, q, col, late); errors.Is(err, context.DeadlineExceeded) {
 				col.deadline()
 			} else if err != nil {
 				return Result{}, err
@@ -69,15 +68,19 @@ func verifyPart(ctx context.Context, src Blobs, part []Candidate, q *Query, col 
 	next := 0
 	settle := func(upto int) bool {
 		for ; next < upto && !col.done(); next++ {
-			if part[next].Unsearched || part[next].Size > MaxFileBytes {
-				col.skip()
+			cd := part[next]
+			if q.Wants(cd.Path) {
+				if cd.Unsearched || cd.Size > MaxFileBytes {
+					col.skip()
+				}
+				col.res.Verified++
 			}
-			col.res.Verified++
+			col.res.Last = cd.Path
 		}
 		return !col.done()
 	}
 	for i, cd := range part {
-		if !cd.Unsearched && cd.Size <= MaxFileBytes {
+		if q.Wants(cd.Path) && !cd.Unsearched && cd.Size <= MaxFileBytes {
 			ids = append(ids, cd.Blob)
 			idx = append(idx, i)
 		}
@@ -100,18 +103,22 @@ func verifyPart(ctx context.Context, src Blobs, part []Candidate, q *Query, col 
 		if !settle(k) {
 			return errStop
 		}
-		next = k + 1
 		if late() {
 			col.deadline()
 			return errStop
 		}
 		cd := part[k]
 		col.res.Verified++
+		settled := true
 		if !Searched(data) {
 			col.skip()
 		} else if f, ok := q.Match(cd.Path, cd.Blob, data); ok {
-			col.add(f)
+			settled = col.add(f)
 		}
+		if settled {
+			col.res.Last = cd.Path
+		}
+		next = k + 1
 		if col.done() {
 			return errStop
 		}
