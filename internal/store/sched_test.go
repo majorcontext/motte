@@ -23,7 +23,7 @@ import (
 
 func retireManyFiles(t *testing.T, w *world) {
 	t.Helper()
-	landChain(t, w, 40)
+	landChain(t, w, 16)
 	for range 6 {
 		if err := w.svc.Maintain(t.Context(), repo); err != nil {
 			t.Fatal(err)

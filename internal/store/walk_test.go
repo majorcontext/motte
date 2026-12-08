@@ -229,11 +229,11 @@ func commitObjects(prefix string, n int) ([]gitpack.Object, []gitpack.SHA) {
 	return objs, shas
 }
 
-func TestCommitWalkOverAMergedLayerReadsItsRecordsInFewBucketReads(t *testing.T) {
+func TestCommitWalksOverAMergedLayer(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	history, shas := commitObjects("h", 400)
-	other, _ := commitObjects("o", 3600)
+	history, shas := commitObjects("h", 1000)
+	other, _ := commitObjects("o", 3000)
 	importCommits(t, w, append(history, gitpack.Object{Type: gitpack.Tree}))
 	importCommits(t, w, other)
 	for range 3 {
@@ -241,15 +241,30 @@ func TestCommitWalkOverAMergedLayerReadsItsRecordsInFewBucketReads(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
-	before := w.spy.reads.Load()
-	got, err := svc.CommitWalk(t.Context(), repo, shas[399], 400, 4<<20, nil)
-	if err != nil || len(got) != 400 {
-		t.Fatalf("walk: %d commits, %v", len(got), err)
-	}
-	if reads := w.spy.reads.Load() - before; reads > 8 {
-		t.Fatalf("a walk of 400 commits over a merged layer of 4,000 made %d bucket reads (layers %q), want a few: the records of the layer must be read whole, not a block of 7 KiB at a time", reads, w.classes())
-	}
+	t.Run("a walk reads the records of the layer in few bucket reads", func(t *testing.T) {
+		reads := &spy{Store: w.mem}
+		svc := store.New(reads, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+		got, err := svc.CommitWalk(t.Context(), repo, shas[999], 400, 4<<20, nil)
+		if err != nil || len(got) != 400 {
+			t.Fatalf("walk: %d commits, %v", len(got), err)
+		}
+		if n := reads.reads.Load(); n > 8 {
+			t.Fatalf("a walk of 400 commits over a merged layer of 4,000 made %d bucket reads (layers %q), want a few: the records of the layer must be read whole, not a block of 7 KiB at a time", n, w.classes())
+		}
+	})
+	t.Run("warm reads of the layer stay inside the read budget", func(t *testing.T) {
+		const chunkBlocks = 4
+		chunk := int64(chunkBlocks * 256 * 28)
+		g := &gaugeBucket{Store: w.mem}
+		svc := store.New(g, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithWarmChunkBlocks(chunkBlocks), store.WithRawReadBudget(3*chunk+chunk/2))
+		got, err := svc.CommitWalk(t.Context(), repo, shas[999], 1000, 4<<20, nil)
+		if err != nil || len(got) != 1000 {
+			t.Fatalf("walk: %d commits, %v", len(got), err)
+		}
+		if most := g.most.Load(); most > chunk || most == 0 {
+			t.Fatalf("%d bytes of the record region were in flight at once, want at most one read of %d: each read holds 3 times its length of a budget that admits one", most, chunk)
+		}
+	})
 }
 
 type gaugeBucket struct {
@@ -273,31 +288,6 @@ func (g *gaugeBucket) GetRange(ctx context.Context, key string, off, n int64) ([
 	}
 	defer g.cur.Add(-n)
 	return g.Store.GetRange(ctx, key, off, n)
-}
-
-func TestWarmReadsOfALayerStayInsideTheReadBudget(t *testing.T) {
-	t.Parallel()
-	w := newWorld(t)
-	history, shas := commitObjects("h", 1000)
-	other, _ := commitObjects("o", 3000)
-	importCommits(t, w, append(history, gitpack.Object{Type: gitpack.Tree}))
-	importCommits(t, w, other)
-	for range 3 {
-		if err := w.svc.Maintain(t.Context(), repo); err != nil {
-			t.Fatal(err)
-		}
-	}
-	const chunkBlocks = 4
-	chunk := int64(chunkBlocks * 256 * 28)
-	g := &gaugeBucket{Store: w.spy}
-	svc := store.New(g, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithWarmChunkBlocks(chunkBlocks), store.WithRawReadBudget(3*chunk+chunk/2))
-	got, err := svc.CommitWalk(t.Context(), repo, shas[999], 1000, 4<<20, nil)
-	if err != nil || len(got) != 1000 {
-		t.Fatalf("walk: %d commits, %v", len(got), err)
-	}
-	if most := g.most.Load(); most > chunk {
-		t.Fatalf("%d bytes of the record region were in flight at once, want at most one read of %d: each read holds 3 times its length of a budget that admits one", most, chunk)
-	}
 }
 
 func walkNames(t *testing.T, w *world) []string {

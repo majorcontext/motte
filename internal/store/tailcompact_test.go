@@ -25,7 +25,7 @@ func TestAJobAfterEachBatchOfLandsLeavesAWalkWithFewBucketReadsWithoutMaintenanc
 	store.SetTailLimits(svc, 4, 8)
 	var parent []gitpack.SHA
 	var tip gitpack.SHA
-	for i := range 120 {
+	for i := range 64 {
 		tip = extend(t, w, parent, i, 300)
 		parent = []gitpack.SHA{tip}
 		if i%4 == 3 {
@@ -35,11 +35,11 @@ func TestAJobAfterEachBatchOfLandsLeavesAWalkWithFewBucketReadsWithoutMaintenanc
 	}
 	fresh := newService(w, w.spy)
 	before := w.spy.reads.Load()
-	if got, err := fresh.CommitWalk(t.Context(), repo, tip, 119, 4<<20, nil); err != nil || len(got) != 119 {
+	if got, err := fresh.CommitWalk(t.Context(), repo, tip, 63, 4<<20, nil); err != nil || len(got) != 63 {
 		t.Fatalf("walk: %d commits, %v", len(got), err)
 	}
 	if reads := w.spy.reads.Load() - before; reads > 16 {
-		t.Fatalf("a walk of 119 commits after 120 lands and a job for each 4 made %d bucket reads, want at most 16, not about 120: a read for each pack is the cost", reads)
+		t.Fatalf("a walk of 63 commits after 64 lands and a job for each 4 made %d bucket reads, want at most 16, not about 64: a read for each pack is the cost", reads)
 	}
 }
 

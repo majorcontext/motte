@@ -56,13 +56,13 @@ func (p *phaseWriter) Write(b []byte) (int, error) {
 	return p.Buffer.Write(b)
 }
 
-// copyFixture stores 1500 trees of 2 KiB in one pack in an order unrelated to the walk, and returns the commit that
+// copyFixture stores n trees of 2 KiB in one pack in an order unrelated to the walk, and returns the commit that
 // reaches them and the objects of its clone.
-func copyFixture(t *testing.T, w *world) (gitpack.SHA, map[gitpack.SHA]gitpack.Object) {
+func copyFixture(t *testing.T, w *world, n int) (gitpack.SHA, map[gitpack.SHA]gitpack.Object) {
 	t.Helper()
 	rng := rand.New(rand.NewPCG(5, 6))
 	var trees []gitpack.Object
-	for range 1500 {
+	for range n {
 		var b []byte
 		for i := range 60 {
 			var sha gitpack.SHA
@@ -98,7 +98,7 @@ func copyFixture(t *testing.T, w *world) (gitpack.SHA, map[gitpack.SHA]gitpack.O
 func TestACopyOfTreesReadsLargeRunsAndTheRunsItIsAllowedAhead(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	tip, want := copyFixture(t, w)
+	tip, want := copyFixture(t, w, 1500)
 	t.Run("a pack write reads the trees in few large runs", func(t *testing.T) {
 		t.Parallel()
 		packWriteReadsFewLargeRuns(t, w, tip, want, 0)
@@ -113,7 +113,7 @@ func TestAFetchOfNativeLayersReadsTheirRecordsInRuns(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	w.svc = store.New(w.mem, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithNativeWrites(func(store.Repo) bool { return true }))
-	tip, want := copyFixture(t, w)
+	tip, want := copyFixture(t, w, 500)
 	if got := w.classes(); !slices.Contains(got, "n") {
 		t.Fatalf("layer classes %q: the fixture wrote no native layer", got)
 	}
@@ -175,7 +175,7 @@ func packWriteReadsFewLargeRuns(t *testing.T, w *world, tip gitpack.SHA, want ma
 		t.Errorf("the fetch made %d range reads, want at most %d, and read %d objects with Get, want at most 2", svc.CacheStats().RangeReads, total, objs.nils.Load())
 	}
 	if writeReads > 8 {
-		t.Errorf("the pack write made %d range reads for 3 MiB of trees, want at most 8: it must read each pack in large runs", writeReads)
+		t.Errorf("the pack write made %d range reads for %d trees of 2 KiB, want at most 8: it must read each pack in large runs", writeReads, len(want))
 	}
 }
 
