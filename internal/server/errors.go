@@ -9,10 +9,10 @@ import (
 	"net/http"
 	"syscall"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/internal/gitproto"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/internal/gitproto"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/meta"
 )
 
 // retryAfterBusy is the Retry-After of a vcs_busy answer, in seconds.

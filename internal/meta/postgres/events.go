@@ -10,8 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/majorcontext/motte/internal/meta/sqlcore"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/meta/sqlcore"
+	"go.majorcontext.com/motte/meta"
 )
 
 func (s *Store) ProtectedRefs(ctx context.Context, repo string) ([]string, error) {

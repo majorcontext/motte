@@ -8,11 +8,11 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/internal/typeid"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/internal/typeid"
+	"go.majorcontext.com/motte/meta"
 )
 
 const (

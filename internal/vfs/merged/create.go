@@ -2,10 +2,10 @@ package merged
 
 import (
 	"context"
-	"github.com/majorcontext/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/lower"
 	"syscall"
 
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 // make creates a new node in a directory and makes a handle for it.

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 // Invalid is a change that cannot land, whatever the state of the ref. Its text names the reason.

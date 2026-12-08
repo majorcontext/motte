@@ -9,7 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"github.com/majorcontext/motte/internal/server/servertest"
+	"go.majorcontext.com/motte/internal/server/servertest"
 	"io"
 	"net/http"
 	"os"
@@ -18,8 +18,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 func bigText(n int, tail string) string {

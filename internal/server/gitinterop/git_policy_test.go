@@ -2,11 +2,11 @@ package gitinterop
 
 import (
 	"context"
-	"github.com/majorcontext/motte/internal/server/servertest"
+	"go.majorcontext.com/motte/internal/server/servertest"
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/grant"
+	"go.majorcontext.com/motte/grant"
 )
 
 func TestGitPushMovesOnlyTheRefsOfAMergeGrantThatNamesRefs(t *testing.T) {

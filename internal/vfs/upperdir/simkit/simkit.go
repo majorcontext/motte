@@ -11,7 +11,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/majorcontext/motte/internal/vfs/upperdir"
+	"go.majorcontext.com/motte/internal/vfs/upperdir"
 )
 
 func join(dir, name string) string {

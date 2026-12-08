@@ -11,9 +11,9 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/majorcontext/motte/internal/vfs/transport"
-	"github.com/majorcontext/motte/internal/vfs/transport/fuseoverlay"
-	"github.com/majorcontext/motte/internal/vfs/transport/transporttest"
+	"go.majorcontext.com/motte/internal/vfs/transport"
+	"go.majorcontext.com/motte/internal/vfs/transport/fuseoverlay"
+	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
 )
 
 func TestTransportConformance(t *testing.T) {

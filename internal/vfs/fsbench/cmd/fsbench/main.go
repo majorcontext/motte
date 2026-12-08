@@ -10,7 +10,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/majorcontext/motte/internal/vfs/fsbench"
+	"go.majorcontext.com/motte/internal/vfs/fsbench"
 )
 
 func main() {

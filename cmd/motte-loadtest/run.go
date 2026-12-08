@@ -17,9 +17,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/grant"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/grant"
 )
 
 type runFlags struct {

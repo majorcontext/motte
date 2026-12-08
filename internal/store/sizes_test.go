@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/midx"
-	"github.com/majorcontext/motte/internal/store"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/midx"
+	"go.majorcontext.com/motte/internal/store"
 )
 
 // stripSizes drops the size file of each layer that keep rejects, as a layer of an older release has none.

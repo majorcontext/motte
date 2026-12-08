@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/pktline"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/pktline"
 )
 
 const (

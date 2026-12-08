@@ -20,8 +20,8 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
 var (
@@ -169,7 +169,7 @@ func phase(ctx context.Context, name string) func(err error, attrs ...attribute.
 	if !parent.IsRecording() {
 		return func(error, ...attribute.KeyValue) {}
 	}
-	_, sp := parent.TracerProvider().Tracer("github.com/majorcontext/motte/internal/layerpack").Start(ctx, name)
+	_, sp := parent.TracerProvider().Tracer("go.majorcontext.com/motte/internal/layerpack").Start(ctx, name)
 	return func(err error, attrs ...attribute.KeyValue) {
 		sp.SetAttributes(attrs...)
 		if err != nil {

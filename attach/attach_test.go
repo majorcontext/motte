@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/attach"
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/signing"
+	"go.majorcontext.com/motte/attach"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/signing"
 )
 
 func key(t *testing.T) *signing.Private {

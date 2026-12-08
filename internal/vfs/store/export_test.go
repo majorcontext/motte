@@ -3,7 +3,7 @@ package store
 import (
 	"syscall"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 type SegStore = segStore

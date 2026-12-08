@@ -8,10 +8,10 @@ import (
 	"testing"
 	"testing/synctest"
 
-	"github.com/majorcontext/motte/internal/bucket/mem"
-	"github.com/majorcontext/motte/internal/server"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/meta/sqlite"
+	"go.majorcontext.com/motte/internal/bucket/mem"
+	"go.majorcontext.com/motte/internal/server"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/meta/sqlite"
 )
 
 func maintServer(t *testing.T, workers int) *server.Server {

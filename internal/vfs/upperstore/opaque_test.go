@@ -5,7 +5,7 @@ import (
 	"io/fs"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 func TestOpaqueDirectoryIsOneGroupWithItsCreate(t *testing.T) {

@@ -12,15 +12,15 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/layerpack"
-	"github.com/majorcontext/motte/internal/layerrow"
-	"github.com/majorcontext/motte/internal/vfs/ctl"
-	"github.com/majorcontext/motte/internal/vfs/layers"
-	"github.com/majorcontext/motte/internal/vfs/lower"
-	"github.com/majorcontext/motte/internal/vfs/tel"
-	"github.com/majorcontext/motte/internal/vfs/transport"
-	volattr "github.com/majorcontext/motte/volume"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/layerpack"
+	"go.majorcontext.com/motte/internal/layerrow"
+	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/layers"
+	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/transport"
+	volattr "go.majorcontext.com/motte/volume"
 )
 
 type layerMount struct {

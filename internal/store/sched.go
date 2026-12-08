@@ -9,7 +9,7 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/internal/midx"
+	"go.majorcontext.com/motte/internal/midx"
 )
 
 type Budget struct {

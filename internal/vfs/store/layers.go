@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/layerrow"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/layerrow"
 )
 
 func (s *HTTPStore) PutLayer(ctx context.Context, key, base, tree string, files, bytes int64) (layerrow.Row, error) {

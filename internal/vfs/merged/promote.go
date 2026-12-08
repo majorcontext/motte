@@ -4,7 +4,7 @@ import (
 	"hash/fnv"
 	"syscall"
 
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 const upperTag = 1 << 63

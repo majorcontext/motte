@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/identity"
-	"github.com/majorcontext/motte/identity/usertoken"
-	"github.com/majorcontext/motte/internal/access"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/identity"
+	"go.majorcontext.com/motte/identity/usertoken"
+	"go.majorcontext.com/motte/internal/access"
 )
 
 type fixed identity.Principal

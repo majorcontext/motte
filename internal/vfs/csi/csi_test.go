@@ -21,10 +21,10 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
-	"github.com/majorcontext/motte/internal/vfs/ctl"
-	"github.com/majorcontext/motte/internal/vfs/store"
-	"github.com/majorcontext/motte/internal/vfs/transport"
-	volattr "github.com/majorcontext/motte/volume"
+	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/transport"
+	volattr "go.majorcontext.com/motte/volume"
 )
 
 const testCommit = "0123456789abcdef0123456789abcdef01234567"

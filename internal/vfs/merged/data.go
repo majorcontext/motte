@@ -7,8 +7,8 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/majorcontext/motte/internal/vfs/lower"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 // baseSource serves base blobs to the upper store by their origin path. A blob opens on its first read, so a

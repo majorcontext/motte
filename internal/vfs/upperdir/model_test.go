@@ -3,7 +3,7 @@ package upperdir_test
 import (
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/upperdir/simkit"
+	"go.majorcontext.com/motte/internal/vfs/upperdir/simkit"
 )
 
 // TestScanMatchesOverlayModel runs random edit sequences against a model of the merged view and an upper

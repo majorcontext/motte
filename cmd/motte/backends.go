@@ -7,14 +7,14 @@ import (
 
 	"cloud.google.com/go/storage"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/bucket/fs"
-	"github.com/majorcontext/motte/internal/bucket/gcs"
-	"github.com/majorcontext/motte/internal/bucket/s3"
-	"github.com/majorcontext/motte/internal/meta/postgres"
-	"github.com/majorcontext/motte/meta"
-	"github.com/majorcontext/motte/meta/d1"
-	"github.com/majorcontext/motte/meta/sqlite"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/bucket/fs"
+	"go.majorcontext.com/motte/internal/bucket/gcs"
+	"go.majorcontext.com/motte/internal/bucket/s3"
+	"go.majorcontext.com/motte/internal/meta/postgres"
+	"go.majorcontext.com/motte/meta"
+	"go.majorcontext.com/motte/meta/d1"
+	"go.majorcontext.com/motte/meta/sqlite"
 )
 
 // gcsClients is how many Cloud Storage clients share the reads. One client funnels every read through the connections

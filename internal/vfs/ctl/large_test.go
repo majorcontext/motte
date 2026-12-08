@@ -9,7 +9,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 // A blob over 16 MiB must go in by blobappend chunks and come out by readblob chunks, byte for byte, and reach the

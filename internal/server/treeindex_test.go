@@ -12,14 +12,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/server"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/internal/testhook"
-	"github.com/majorcontext/motte/internal/treeindex"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/server"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/internal/treeindex"
+	"go.majorcontext.com/motte/testserver"
 )
 
 func keptTrees(t *testing.T, e *env) string {

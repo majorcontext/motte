@@ -7,7 +7,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/majorcontext/motte/api"
+	"go.majorcontext.com/motte/api"
 )
 
 func TestBlobFramesRoundTripAndATruncatedStreamIsAnError(t *testing.T) {

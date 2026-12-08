@@ -13,13 +13,13 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/vfs/ctl"
-	"github.com/majorcontext/motte/internal/vfs/ctlhost"
-	"github.com/majorcontext/motte/internal/vfs/store"
-	telemetry "github.com/majorcontext/motte/internal/vfs/tel"
-	"github.com/majorcontext/motte/internal/vfs/transport"
-	volattr "github.com/majorcontext/motte/volume"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/ctlhost"
+	"go.majorcontext.com/motte/internal/vfs/store"
+	telemetry "go.majorcontext.com/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/transport"
+	volattr "go.majorcontext.com/motte/volume"
 )
 
 type attached struct {

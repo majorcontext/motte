@@ -11,11 +11,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/merged"
-	"github.com/majorcontext/motte/internal/vfs/transport"
-	"github.com/majorcontext/motte/internal/vfs/transport/fskit"
-	"github.com/majorcontext/motte/internal/vfs/transport/transporttest"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/internal/vfs/transport"
+	"go.majorcontext.com/motte/internal/vfs/transport/fskit"
+	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 // conformant gives each attachment a workspace name of its own, because the volumes of one URL cannot mount twice.

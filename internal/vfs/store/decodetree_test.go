@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
 // A tree that lists one name twice must not decode: a checkout would write the second entry through the first.

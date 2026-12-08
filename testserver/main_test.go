@@ -4,7 +4,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/testserver"
 )
 
 func TestMain(m *testing.M) { os.Exit(testserver.Shared(m)) }

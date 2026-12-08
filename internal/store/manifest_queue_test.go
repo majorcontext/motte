@@ -3,7 +3,7 @@ package store
 import (
 	"testing"
 
-	"github.com/majorcontext/motte/internal/midx"
+	"go.majorcontext.com/motte/internal/midx"
 )
 
 // The lead is a token that handoff sends to the oldest waiting write. A write that has the token and leaves must pass it

@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/vfs/ctl"
-	"github.com/majorcontext/motte/internal/vfs/merged"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 func (x *fx) changes() string {

@@ -8,9 +8,9 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/midx"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/midx"
+	"go.majorcontext.com/motte/meta"
 )
 
 // PurgeRepoKeys deletes at most limit keys under the prefix of repo that sort after the key after, and returns the

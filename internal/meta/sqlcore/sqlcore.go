@@ -7,7 +7,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/meta"
 )
 
 // Probe reads the rows that the checks need. Each method wraps a database error with the name of its backend.

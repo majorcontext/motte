@@ -6,8 +6,8 @@ import (
 	"io/fs"
 	"syscall"
 
-	"github.com/majorcontext/motte/internal/vfs/lower"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 // attr reads the attributes of an object. The caller may hold mu: it reads the store and no base tree.

@@ -6,8 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/merged"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 func once(d *upperstore.FakeDisk, point string, f func()) {

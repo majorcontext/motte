@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/internal/bucket/mem"
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/motte/internal/bucket/mem"
+	"go.majorcontext.com/tools/testcount"
 )
 
 func TestFirstByteLatencyHitsTheThreeQuantilesOfTheModel(t *testing.T) {

@@ -17,7 +17,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 )
 
-var tracer = otel.Tracer("github.com/majorcontext/motte/internal/vfs/tel")
+var tracer = otel.Tracer("go.majorcontext.com/motte/internal/vfs/tel")
 
 // Correlation names the workspace and the mount in every span and log record of the daemon.
 type Correlation struct {

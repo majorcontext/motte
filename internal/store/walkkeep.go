@@ -6,8 +6,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/treeindex"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/treeindex"
 )
 
 // The inputs of the walk that a client asks for by default, and the only ones that the service computes before a

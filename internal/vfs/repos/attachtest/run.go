@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/attach"
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/vfs/repos"
-	"github.com/majorcontext/motte/signing"
+	"go.majorcontext.com/motte/attach"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/vfs/repos"
+	"go.majorcontext.com/motte/signing"
 )
 
 // Env is what the suite fixes for the implementation under test: the pod, the volume, the workspace, the key that

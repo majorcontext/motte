@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/internal/bucket/mem"
-	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/internal/treeindex"
-	"github.com/majorcontext/motte/search/trigram"
+	"go.majorcontext.com/motte/internal/bucket/mem"
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/internal/treeindex"
+	"go.majorcontext.com/motte/search/trigram"
 )
 
 type contended struct {

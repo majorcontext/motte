@@ -9,12 +9,12 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/bucket/mem"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/midx"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/bucket/mem"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/midx"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/meta"
 )
 
 // Writers of one repository in one process queue for its manifest and lose no swap to each other, and each of their

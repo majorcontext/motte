@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/testserver"
 )
 
 const layerKey = "0000000000000000000000000000000000000000000000000000000000000001"

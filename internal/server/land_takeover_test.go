@@ -17,15 +17,15 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/bucket/fs"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/server"
-	"github.com/majorcontext/motte/meta/sqlite"
-	"github.com/majorcontext/motte/signing"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/bucket/fs"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/server"
+	"go.majorcontext.com/motte/meta/sqlite"
+	"go.majorcontext.com/motte/signing"
 )
 
 type replicaMeta struct {

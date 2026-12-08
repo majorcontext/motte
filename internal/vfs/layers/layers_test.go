@@ -16,14 +16,14 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/layerpack"
-	"github.com/majorcontext/motte/internal/layerrow"
-	"github.com/majorcontext/motte/internal/vfs/store"
-	"github.com/majorcontext/motte/internal/vfs/tel"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/layerpack"
+	"go.majorcontext.com/motte/internal/layerrow"
+	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/testserver"
 )
 
 const repo = "gh:acme/widgets"

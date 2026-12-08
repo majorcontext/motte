@@ -6,7 +6,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 func TestFuseHasNoFalseNegativesAndFewFalsePositives(t *testing.T) {

@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/majorcontext/motte/identity"
+	"go.majorcontext.com/motte/identity"
 )
 
 // Fixture is a Verifier and the requests that it must judge. Each request func returns a new request.

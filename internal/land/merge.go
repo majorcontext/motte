@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/linemerge"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/linemerge"
 )
 
 var errNoMerge = errors.New("land: the path cannot merge")

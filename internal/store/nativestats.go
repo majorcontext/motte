@@ -4,7 +4,7 @@ import (
 	"errors"
 	"sync/atomic"
 
-	"github.com/majorcontext/motte/internal/npack"
+	"go.majorcontext.com/motte/internal/npack"
 )
 
 var NativeFallbackReasons = [...]string{"objects", "budget", "load", "cap"}

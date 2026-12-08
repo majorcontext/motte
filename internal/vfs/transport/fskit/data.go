@@ -4,8 +4,8 @@ import (
 	"slices"
 	"syscall"
 
-	"github.com/majorcontext/motte/fskitwire"
-	"github.com/majorcontext/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/fskitwire"
+	"go.majorcontext.com/motte/internal/vfs/merged"
 )
 
 var dataOps = []string{fskitwire.OpOpen, fskitwire.OpClose, fskitwire.OpRead, fskitwire.OpWrite, fskitwire.OpXattrGet,

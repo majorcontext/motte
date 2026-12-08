@@ -23,7 +23,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 const (

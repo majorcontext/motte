@@ -16,8 +16,8 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
 )
 
 func TestWireCodesMapToSentinels(t *testing.T) {

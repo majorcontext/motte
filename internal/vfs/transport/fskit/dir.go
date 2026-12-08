@@ -5,8 +5,8 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/majorcontext/motte/fskitwire"
-	"github.com/majorcontext/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/fskitwire"
+	"go.majorcontext.com/motte/internal/vfs/merged"
 )
 
 const maxListings = 64

@@ -10,8 +10,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/typeid"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/typeid"
 )
 
 // Prefix is the repository prefix of a repository that the store keeps.

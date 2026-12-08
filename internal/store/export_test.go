@@ -5,11 +5,11 @@ import (
 	"encoding/binary"
 	"time"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 	"golang.org/x/sync/semaphore"
 
-	"github.com/majorcontext/motte/internal/midx"
-	"github.com/majorcontext/motte/internal/npack"
+	"go.majorcontext.com/motte/internal/midx"
+	"go.majorcontext.com/motte/internal/npack"
 )
 
 var MergeNeed = mergeNeed

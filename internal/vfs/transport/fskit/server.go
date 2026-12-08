@@ -11,8 +11,8 @@ import (
 	"net"
 	"sync"
 
-	"github.com/majorcontext/motte/fskitwire"
-	"github.com/majorcontext/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/fskitwire"
+	"go.majorcontext.com/motte/internal/vfs/merged"
 )
 
 // maxInFlight bounds the requests that one connection runs at once, so a client cannot hold 8 MiB bodies without

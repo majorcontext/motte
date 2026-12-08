@@ -3,9 +3,9 @@ package scan_test
 import (
 	"testing"
 
-	"github.com/majorcontext/motte/search"
-	"github.com/majorcontext/motte/search/scan"
-	"github.com/majorcontext/motte/search/searchtest"
+	"go.majorcontext.com/motte/search"
+	"go.majorcontext.com/motte/search/scan"
+	"go.majorcontext.com/motte/search/searchtest"
 )
 
 func TestScan(t *testing.T) {

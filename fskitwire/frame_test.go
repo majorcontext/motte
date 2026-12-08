@@ -6,7 +6,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/majorcontext/motte/fskitwire"
+	"go.majorcontext.com/motte/fskitwire"
 )
 
 func TestFrameRoundTrip(t *testing.T) {

@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/coder/quartz"
-	"github.com/majorcontext/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/tel"
 )
 
 // TestCallStatsTimesWithTheInjectedClock: a total or maximum that reads the wall clock makes every stats test flaky.

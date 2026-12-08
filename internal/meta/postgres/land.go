@@ -11,8 +11,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/majorcontext/motte/internal/meta/sqlcore"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/meta/sqlcore"
+	"go.majorcontext.com/motte/meta"
 )
 
 type logJSON struct {

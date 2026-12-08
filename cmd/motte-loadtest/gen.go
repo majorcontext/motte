@@ -21,8 +21,8 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 const maxPackObjects = 90000

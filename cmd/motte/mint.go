@@ -7,9 +7,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/signing"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/signing"
 )
 
 // runMint is `motte operator-grant --key FILE --kid KID [--scope S] [--repo R] [--ws W --epoch N] [--ttl D]`. It prints a grant

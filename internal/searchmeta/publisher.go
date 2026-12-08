@@ -9,10 +9,10 @@ import (
 	"slices"
 	"time"
 
-	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/meta"
-	"github.com/majorcontext/motte/mtsx"
-	"github.com/majorcontext/motte/search/trigram"
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/meta"
+	"go.majorcontext.com/motte/mtsx"
+	"go.majorcontext.com/motte/search/trigram"
 )
 
 type Publisher struct {

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/volume"
+	"go.majorcontext.com/motte/volume"
 )
 
 func TestResolveJoinsTheFileWithTheEnvironment(t *testing.T) {

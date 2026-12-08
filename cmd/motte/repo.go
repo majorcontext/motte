@@ -10,10 +10,10 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/devicelogin"
-	"github.com/majorcontext/motte/internal/clock"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/devicelogin"
+	"go.majorcontext.com/motte/internal/clock"
 )
 
 // runCLI runs the command line subcommands and reports ok false for a name that is not one.

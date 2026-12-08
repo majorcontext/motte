@@ -12,7 +12,7 @@ import (
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 
-	"github.com/majorcontext/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
 func readSize(r fuse.ReadResult) int64 {

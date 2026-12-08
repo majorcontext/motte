@@ -19,13 +19,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/tools/testcount"
 	"golang.org/x/sys/unix"
 
-	"github.com/majorcontext/motte/internal/vfs/merged"
-	"github.com/majorcontext/motte/internal/vfs/transport"
-	"github.com/majorcontext/motte/internal/vfs/transport/fskit"
-	"github.com/majorcontext/motte/internal/vfs/transport/transporttest"
+	"go.majorcontext.com/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/internal/vfs/transport"
+	"go.majorcontext.com/motte/internal/vfs/transport/fskit"
+	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
 )
 
 const payloadBytes = 40000

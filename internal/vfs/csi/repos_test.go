@@ -11,11 +11,11 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/gitpack"
-	telemetry "github.com/majorcontext/motte/internal/vfs/tel"
-	"github.com/majorcontext/motte/internal/vfs/transport/transporttest"
-	volattr "github.com/majorcontext/motte/volume"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/gitpack"
+	telemetry "go.majorcontext.com/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
+	volattr "go.majorcontext.com/motte/volume"
 )
 
 func publishRepos(p *NodePlugin, id, target string, mod func(map[string]string)) error {

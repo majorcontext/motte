@@ -15,15 +15,15 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/access"
-	"github.com/majorcontext/motte/internal/repos"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/access"
+	"go.majorcontext.com/motte/internal/repos"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/meta"
 )
 
-var tracer = otel.Tracer("github.com/majorcontext/motte/internal/server")
+var tracer = otel.Tracer("go.majorcontext.com/motte/internal/server")
 
 // call is an authenticated request. repo is set for every scope but operator.
 type call struct {

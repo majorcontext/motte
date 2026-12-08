@@ -16,14 +16,14 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/bucket/fs"
-	"github.com/majorcontext/motte/internal/meta/postgres"
-	"github.com/majorcontext/motte/internal/pgtest"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/meta"
-	"github.com/majorcontext/motte/signing"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/bucket/fs"
+	"go.majorcontext.com/motte/internal/meta/postgres"
+	"go.majorcontext.com/motte/internal/pgtest"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/meta"
+	"go.majorcontext.com/motte/signing"
 )
 
 type harness struct {

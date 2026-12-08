@@ -11,15 +11,15 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/searchmeta"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/meta"
-	"github.com/majorcontext/motte/mtsx"
-	"github.com/majorcontext/motte/search"
-	"github.com/majorcontext/motte/search/trigram"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/searchmeta"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/meta"
+	"go.majorcontext.com/motte/mtsx"
+	"go.majorcontext.com/motte/search"
+	"go.majorcontext.com/motte/search/trigram"
 )
 
 const (

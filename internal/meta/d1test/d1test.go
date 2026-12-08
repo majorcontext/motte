@@ -17,10 +17,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/tools/testcount"
 	_ "modernc.org/sqlite"
 
-	"github.com/majorcontext/motte/meta/d1"
+	"go.majorcontext.com/motte/meta/d1"
 )
 
 // The limits of D1 that the fake enforces: the bytes of a statement, its bound parameters, a bound string or blob, and the

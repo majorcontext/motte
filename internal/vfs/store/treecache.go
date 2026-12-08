@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 // DefaultTreeEntries is the entries that a tree cache holds: about 200 MiB.

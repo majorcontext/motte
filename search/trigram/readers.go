@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/majorcontext/motte/mtsx"
+	"go.majorcontext.com/motte/mtsx"
 )
 
 const cacheEntryBytes = 256

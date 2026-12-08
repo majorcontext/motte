@@ -15,12 +15,12 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/fskitwire"
-	"github.com/majorcontext/motte/internal/vfs/merged"
-	"github.com/majorcontext/motte/internal/vfs/transport/direct"
-	"github.com/majorcontext/motte/internal/vfs/transport/fskit"
-	"github.com/majorcontext/motte/internal/vfs/transport/transporttest"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/fskitwire"
+	"go.majorcontext.com/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/internal/vfs/transport/direct"
+	"go.majorcontext.com/motte/internal/vfs/transport/fskit"
+	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 var baseLeaves = map[string]string{"a": "A", "b": "B", "f": "F", "g": "G", "d/x": "X", "e/y": "Y"}

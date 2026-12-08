@@ -24,7 +24,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/bucket"
 )
 
 // headerSize is the fixed block that precedes the bytes of an object file: a 4-byte big-endian length and the JSON

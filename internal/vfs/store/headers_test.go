@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
 // A request that leaves without the configured header is refused at an edge that checks it; one that leaves with the

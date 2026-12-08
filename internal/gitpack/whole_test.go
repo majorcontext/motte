@@ -3,7 +3,7 @@ package gitpack_test
 import (
 	"testing"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 type bytesAt []byte

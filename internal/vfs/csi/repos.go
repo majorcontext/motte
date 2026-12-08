@@ -15,15 +15,15 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/vfs/lower"
-	"github.com/majorcontext/motte/internal/vfs/repos"
-	"github.com/majorcontext/motte/internal/vfs/repos/httpattach"
-	"github.com/majorcontext/motte/internal/vfs/store"
-	telemetry "github.com/majorcontext/motte/internal/vfs/tel"
-	"github.com/majorcontext/motte/signing"
-	volattr "github.com/majorcontext/motte/volume"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/repos"
+	"go.majorcontext.com/motte/internal/vfs/repos/httpattach"
+	"go.majorcontext.com/motte/internal/vfs/store"
+	telemetry "go.majorcontext.com/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/signing"
+	volattr "go.majorcontext.com/motte/volume"
 )
 
 // AttachConfig lets a repos volume ask the control plane for an attach: the key that signs the request and the

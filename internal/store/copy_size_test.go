@@ -4,7 +4,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/majorcontext/motte/internal/npack"
+	"go.majorcontext.com/motte/internal/npack"
 )
 
 func TestTheCopyPlanFitsTheBytesThatTheFetchReservesForEachObject(t *testing.T) {

@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/majorcontext/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/bucket"
 )
 
 type Model struct {

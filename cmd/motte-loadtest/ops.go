@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/pktline"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/pktline"
 )
 
 var zeroSHA = strings.Repeat("0", 40)

@@ -10,12 +10,12 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/gitproto"
-	"github.com/majorcontext/motte/internal/repos"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitproto"
+	"go.majorcontext.com/motte/internal/repos"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/meta"
 )
 
 const (

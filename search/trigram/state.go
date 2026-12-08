@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/majorcontext/motte/mtsx"
+	"go.majorcontext.com/motte/mtsx"
 )
 
 var (

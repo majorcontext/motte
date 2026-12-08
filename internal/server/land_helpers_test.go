@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/testhook"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/testserver"
 )
 
 // objSet builds git objects in memory for a test.

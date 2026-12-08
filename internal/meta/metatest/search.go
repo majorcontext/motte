@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/meta"
 )
 
 func searchManifest(t *testing.T, s meta.Store) {

@@ -13,15 +13,15 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/tools/testcount"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/vfs/store"
-	"github.com/majorcontext/motte/internal/vfs/transport/transporttest"
-	"github.com/majorcontext/motte/testserver"
-	"github.com/majorcontext/motte/volume"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
+	"go.majorcontext.com/motte/testserver"
+	"go.majorcontext.com/motte/volume"
 )
 
 // jjBinary is the jj of the crate: MOTTE_TEST_JJ, or jj/target/release/jj. MOTTE_TEST_REQUIRE_JJ=1 makes a missing
@@ -84,7 +84,7 @@ func TestBarrierSnapshotRecordsEveryWrite(t *testing.T) {
 	base := gitpack.Hash(commit.Type, commit.Data).String()
 
 	vfsd := filepath.Join(t.TempDir(), "motte-vfsd")
-	build := testcount.Command(t, "go", "build", "-o", vfsd, "github.com/majorcontext/motte/cmd/motte-vfsd")
+	build := testcount.Command(t, "go", "build", "-o", vfsd, "go.majorcontext.com/motte/cmd/motte-vfsd")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build motte-vfsd: %v\n%s", err, out)
 	}

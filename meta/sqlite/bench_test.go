@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/meta"
-	"github.com/majorcontext/motte/meta/sqlite"
+	"go.majorcontext.com/motte/meta"
+	"go.majorcontext.com/motte/meta/sqlite"
 )
 
 const benchRepo = "gh:acme/widgets"

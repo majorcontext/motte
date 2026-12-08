@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/majorcontext/motte/api"
+	"go.majorcontext.com/motte/api"
 )
 
 var (

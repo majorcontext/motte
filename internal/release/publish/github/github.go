@@ -4,7 +4,7 @@ package github
 import (
 	"errors"
 
-	"github.com/majorcontext/motte/internal/release/publish"
+	"go.majorcontext.com/motte/internal/release/publish"
 )
 
 var _ publish.Publisher = Publisher{}

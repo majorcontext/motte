@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/majorcontext/motte/internal/meta/sqlcore"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/meta/sqlcore"
+	"go.majorcontext.com/motte/meta"
 )
 
 // Store keeps the metadata in a D1 database that the proxy at the client's address serves.

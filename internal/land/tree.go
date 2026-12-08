@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 const dirMode = 0o40000

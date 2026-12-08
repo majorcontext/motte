@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/majorcontext/motte/attach"
-	"github.com/majorcontext/motte/grant"
+	"go.majorcontext.com/motte/attach"
+	"go.majorcontext.com/motte/grant"
 )
 
 // Attacher asks the control plane to attach one repository by name ("owner/name"). The package owns the interface.

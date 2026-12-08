@@ -15,8 +15,8 @@ import (
 	"testing/iotest"
 	"testing/synctest"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/npack"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/npack"
 )
 
 type obj struct {

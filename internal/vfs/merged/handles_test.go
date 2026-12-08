@@ -5,8 +5,8 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/merged"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 // A handle that keeps the blob after a promotion reads A, and a resolution of the base path after the unlink

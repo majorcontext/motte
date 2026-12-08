@@ -15,7 +15,7 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/clock"
 )
 
 // RootUnode is the unode of the root directory.

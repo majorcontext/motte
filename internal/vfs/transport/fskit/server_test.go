@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/fskitwire"
-	"github.com/majorcontext/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/fskitwire"
+	"go.majorcontext.com/motte/internal/vfs/merged"
 )
 
 func lookup(cl *client, dir uint64, n string) uint64 {

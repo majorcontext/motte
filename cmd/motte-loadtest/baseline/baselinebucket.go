@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/majorcontext/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/bucket"
 )
 
 const (

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/meta"
 )
 
 const tombstoneColumns = `repo, deleted_at, finished_at, cursor`

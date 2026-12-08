@@ -6,7 +6,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"github.com/majorcontext/motte/internal/server/servertest"
+	"go.majorcontext.com/motte/internal/server/servertest"
 	"io"
 	"net"
 	"net/http"
@@ -15,8 +15,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 // A blob over 16 MiB must go in by PUT /v1/vcs/blobs and come back whole by GET and by a git clone, whose checkout

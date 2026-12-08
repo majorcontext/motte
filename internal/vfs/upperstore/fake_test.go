@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 var _ upperstore.Disk = (*upperstore.FakeDisk)(nil)

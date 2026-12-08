@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/server"
-	"github.com/majorcontext/motte/internal/testhook"
-	"github.com/majorcontext/motte/meta"
-	"github.com/majorcontext/motte/search/trigram"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/server"
+	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/meta"
+	"go.majorcontext.com/motte/search/trigram"
+	"go.majorcontext.com/motte/testserver"
 )
 
 func starvedSearch(t *testing.T) (*env, func() reply, func(), string) {

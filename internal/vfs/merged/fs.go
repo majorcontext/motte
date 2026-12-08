@@ -6,9 +6,9 @@ import (
 	"sync/atomic"
 	"syscall"
 
-	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/internal/vfs/lower"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 // Options configures Open. Base, Disk, Dir and Boot are required.

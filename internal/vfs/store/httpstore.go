@@ -20,12 +20,12 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/treeindex"
-	"github.com/majorcontext/motte/internal/vfs/tel"
-	volattr "github.com/majorcontext/motte/volume"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/treeindex"
+	"go.majorcontext.com/motte/internal/vfs/tel"
+	volattr "go.majorcontext.com/motte/volume"
 )
 
 // ErrGrantRefused is the store answer 403 to a grant: the store holds no read of the repo for the grant, and no

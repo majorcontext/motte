@@ -6,10 +6,10 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/attach"
-	"github.com/majorcontext/motte/internal/vfs/repos"
-	"github.com/majorcontext/motte/internal/vfs/repos/attachtest"
-	"github.com/majorcontext/motte/internal/vfs/repos/memattach"
+	"go.majorcontext.com/motte/attach"
+	"go.majorcontext.com/motte/internal/vfs/repos"
+	"go.majorcontext.com/motte/internal/vfs/repos/attachtest"
+	"go.majorcontext.com/motte/internal/vfs/repos/memattach"
 )
 
 type control struct{ a *memattach.Attacher }

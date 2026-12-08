@@ -4,8 +4,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/meta"
 )
 
 type faultMeta struct {

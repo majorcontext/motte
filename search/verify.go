@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/coder/quartz"
-	"github.com/majorcontext/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/clock"
 )
 
 const verifyBatch = 256

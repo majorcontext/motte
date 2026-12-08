@@ -3,7 +3,7 @@ package store
 import (
 	"context"
 
-	"github.com/majorcontext/motte/api"
+	"go.majorcontext.com/motte/api"
 )
 
 // RefStore reads and swaps the refs of the native repo that the grant names. A lost swap is

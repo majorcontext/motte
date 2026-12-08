@@ -13,8 +13,8 @@ import (
 	"hash/crc32"
 	"io"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/midx"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/midx"
 )
 
 // largeRangeBytes is the range that a stream of a blob reads from the bucket at a time.

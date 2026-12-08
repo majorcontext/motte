@@ -8,7 +8,7 @@ import (
 	"runtime/metrics"
 	"time"
 
-	"github.com/majorcontext/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/clock"
 )
 
 const defaultHealthEvery = 60 * time.Second

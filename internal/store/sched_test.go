@@ -15,10 +15,10 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/meta"
-	"github.com/majorcontext/motte/meta/sqlite"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/meta"
+	"go.majorcontext.com/motte/meta/sqlite"
 )
 
 func retireManyFiles(t *testing.T, w *world) {

@@ -4,9 +4,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/vfs/grantsource"
-	"github.com/majorcontext/motte/internal/vfs/grantsource/grantsourcetest"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/vfs/grantsource"
+	"go.majorcontext.com/motte/internal/vfs/grantsource/grantsourcetest"
 )
 
 func TestStaticConformance(t *testing.T) {

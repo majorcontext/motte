@@ -14,8 +14,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/majorcontext/motte/internal/vfs/tel"
-	"github.com/majorcontext/motte/internal/vfs/transport"
+	"go.majorcontext.com/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/transport"
 )
 
 const (

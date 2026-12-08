@@ -9,12 +9,12 @@ import (
 	"os"
 	"time"
 
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/vfs/grantsource"
-	"github.com/majorcontext/motte/internal/vfs/grantsource/urlsource"
-	"github.com/majorcontext/motte/signing"
-	"github.com/majorcontext/motte/volume"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/vfs/grantsource"
+	"go.majorcontext.com/motte/internal/vfs/grantsource/urlsource"
+	"go.majorcontext.com/motte/signing"
+	"go.majorcontext.com/motte/volume"
 )
 
 // TTL is the life of a node grant. The store keeps a rotated key for as long.

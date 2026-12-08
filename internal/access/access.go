@@ -8,9 +8,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/identity"
-	"github.com/majorcontext/motte/identity/usertoken"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/identity"
+	"go.majorcontext.com/motte/identity/usertoken"
 )
 
 // Authenticator reads the credential of r and returns the claims that it gives. repo is the repository text that the

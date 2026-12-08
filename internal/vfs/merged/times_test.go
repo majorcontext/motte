@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/internal/vfs/merged"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 func (x *fx) attr(p string) merged.Attr {

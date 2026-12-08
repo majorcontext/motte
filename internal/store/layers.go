@@ -13,10 +13,10 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/midx"
-	"github.com/majorcontext/motte/internal/npack"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/midx"
+	"go.majorcontext.com/motte/internal/npack"
+	"go.majorcontext.com/motte/meta"
 )
 
 // layerLoadTimeout bounds a layer load that callers share, which no single caller cancels.

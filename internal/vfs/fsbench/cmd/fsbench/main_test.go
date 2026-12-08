@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/fsbench"
+	"go.majorcontext.com/motte/internal/vfs/fsbench"
 )
 
 // A failed cleanup must fail the run and leave no JSON report.

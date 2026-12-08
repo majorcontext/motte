@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/internal/server"
-	"github.com/majorcontext/motte/internal/testhook"
-	"github.com/majorcontext/motte/internal/workers"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/internal/server"
+	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/internal/workers"
+	"go.majorcontext.com/motte/testserver"
 )
 
 func TestDrainJoinsEveryBackgroundWorker(t *testing.T) {

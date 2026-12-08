@@ -3,7 +3,7 @@ package land
 import (
 	"context"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 // warmBytes bounds the object bytes that Warm reads.

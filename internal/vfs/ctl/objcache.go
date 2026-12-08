@@ -3,7 +3,7 @@ package ctl
 import (
 	"sync"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 // objectCacheBytes bounds the objects that one server keeps. A jj command reads the commits and trees along its

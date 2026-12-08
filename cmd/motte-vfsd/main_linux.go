@@ -14,14 +14,14 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 
-	"github.com/majorcontext/motte/internal/vfs/csi"
-	"github.com/majorcontext/motte/internal/vfs/ctl"
-	"github.com/majorcontext/motte/internal/vfs/lower"
-	"github.com/majorcontext/motte/internal/vfs/nodegrant"
-	"github.com/majorcontext/motte/internal/vfs/store"
-	"github.com/majorcontext/motte/internal/vfs/tel"
-	"github.com/majorcontext/motte/internal/vfs/transport/fuseoverlay"
-	"github.com/majorcontext/motte/internal/vfs/upperdir"
+	"go.majorcontext.com/motte/internal/vfs/csi"
+	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/nodegrant"
+	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/transport/fuseoverlay"
+	"go.majorcontext.com/motte/internal/vfs/upperdir"
 )
 
 func init() {

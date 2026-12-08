@@ -3,7 +3,7 @@ package sqlcore
 import (
 	"encoding/json"
 
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/meta"
 )
 
 // Stmt is one statement with its arguments.

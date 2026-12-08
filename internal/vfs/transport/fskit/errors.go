@@ -4,9 +4,9 @@ import (
 	"errors"
 	"syscall"
 
-	"github.com/majorcontext/motte/fskitwire"
-	"github.com/majorcontext/motte/internal/vfs/ctl"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/fskitwire"
+	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 var codes = map[syscall.Errno]fskitwire.Code{

@@ -6,8 +6,8 @@ import (
 	"io/fs"
 	"sort"
 
-	"github.com/majorcontext/motte/internal/strictjson"
-	"github.com/majorcontext/motte/volume"
+	"go.majorcontext.com/motte/internal/strictjson"
+	"go.majorcontext.com/motte/volume"
 )
 
 const FilePath = ".motte/layers.json"

@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/testserver"
 )
 
 func TestRawTreeRebuildsTheBytesThatNameAnEditedTree(t *testing.T) {

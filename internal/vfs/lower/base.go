@@ -6,7 +6,7 @@ import (
 	"io"
 	"io/fs"
 
-	"github.com/majorcontext/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
 // BaseNode is an entry of the base tree that a lookup found. A directory holds its decoded tree, so a later

@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/identity"
-	"github.com/majorcontext/motte/identity/identitytest"
-	"github.com/majorcontext/motte/identity/oidc"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/testhook"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/identity"
+	"go.majorcontext.com/motte/identity/identitytest"
+	"go.majorcontext.com/motte/identity/oidc"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/testserver"
 )
 
 const otherRepoText = "gh:acme/other"

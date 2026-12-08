@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/meta"
 )
 
 type execer interface {

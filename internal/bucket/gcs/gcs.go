@@ -15,7 +15,7 @@ import (
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 
-	"github.com/majorcontext/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/bucket"
 )
 
 type gcsBucket struct {

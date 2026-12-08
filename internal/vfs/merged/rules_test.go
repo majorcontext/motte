@@ -9,7 +9,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/internal/vfs/merged"
 )
 
 func (x *fx) versionFiles() int {

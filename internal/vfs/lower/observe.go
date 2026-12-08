@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/majorcontext/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/tel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )

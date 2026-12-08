@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/tools/testcount"
 
-	"github.com/majorcontext/motte/meta"
-	"github.com/majorcontext/motte/meta/d1"
+	"go.majorcontext.com/motte/meta"
+	"go.majorcontext.com/motte/meta/d1"
 )
 
 // TestRealProxy runs the Worker of deploy/cloudflare/d1proxy on local D1. It needs `npm install` in that directory and

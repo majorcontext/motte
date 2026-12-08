@@ -4,9 +4,9 @@ import (
 	"context"
 	"regexp"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/internal/refname"
-	"github.com/majorcontext/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/internal/refname"
+	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
 var commitHex = regexp.MustCompile(`^[0-9a-f]{40}$`)

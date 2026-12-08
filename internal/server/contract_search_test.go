@@ -12,13 +12,13 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 
 	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/testserver"
 )
 
 func searchOn(t testing.TB) *testserver.Server { return testserver.Start(t, testserver.WithSearch()) }

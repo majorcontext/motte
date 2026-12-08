@@ -11,9 +11,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/majorcontext/motte/identity"
-	"github.com/majorcontext/motte/identity/identitytest"
-	"github.com/majorcontext/motte/identity/oidc"
+	"go.majorcontext.com/motte/identity"
+	"go.majorcontext.com/motte/identity/identitytest"
+	"go.majorcontext.com/motte/identity/oidc"
 )
 
 var _ identity.Verifier = (*oidc.Verifier)(nil)

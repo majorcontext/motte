@@ -8,8 +8,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/refname"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/refname"
 )
 
 // Agent is the agent capability of both services.

@@ -9,14 +9,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/searchmeta"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/internal/treeindex"
-	"github.com/majorcontext/motte/search"
-	"github.com/majorcontext/motte/search/trigram"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/searchmeta"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/internal/treeindex"
+	"go.majorcontext.com/motte/search"
+	"go.majorcontext.com/motte/search/trigram"
 )
 
 const (

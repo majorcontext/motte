@@ -10,13 +10,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/layerkey"
-	"github.com/majorcontext/motte/internal/layerpack"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/layerkey"
+	"go.majorcontext.com/motte/internal/layerpack"
 	"go.opentelemetry.io/otel/attribute"
 
-	"github.com/majorcontext/motte/internal/layerrow"
-	"github.com/majorcontext/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/layerrow"
+	"go.majorcontext.com/motte/internal/vfs/tel"
 )
 
 var (

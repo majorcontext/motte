@@ -11,10 +11,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/majorcontext/motte/internal/meta/metatest"
-	"github.com/majorcontext/motte/internal/meta/postgres"
-	"github.com/majorcontext/motte/internal/pgtest"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/meta/metatest"
+	"go.majorcontext.com/motte/internal/meta/postgres"
+	"go.majorcontext.com/motte/internal/pgtest"
+	"go.majorcontext.com/motte/meta"
 )
 
 func TestConformance(t *testing.T) {

@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/gitproto"
-	"github.com/majorcontext/motte/internal/pktline"
-	"github.com/majorcontext/motte/internal/store"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitproto"
+	"go.majorcontext.com/motte/internal/pktline"
+	"go.majorcontext.com/motte/internal/store"
 )
 
 type plainObjects struct{ *store.Reader }

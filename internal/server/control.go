@@ -13,12 +13,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/access"
-	"github.com/majorcontext/motte/internal/repos"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/access"
+	"go.majorcontext.com/motte/internal/repos"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/meta"
 )
 
 func (s *Server) registerControlPlane(mux *http.ServeMux) {

@@ -5,10 +5,10 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/land"
-	"github.com/majorcontext/motte/internal/store"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/land"
+	"go.majorcontext.com/motte/internal/store"
 )
 
 // landTrial lands the changes one after the other on the tip of the request, and writes the objects that they make. It

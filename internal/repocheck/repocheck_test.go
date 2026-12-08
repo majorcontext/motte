@@ -4,8 +4,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/majorcontext/tools/seams"
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/tools/seams"
+	"go.majorcontext.com/tools/testcount"
 )
 
 func TestMain(m *testing.M) { os.Exit(testcount.Run(m)) }

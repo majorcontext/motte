@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/signing"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/signing"
 )
 
 func TestOperatorGrantMintsTheScopeThatTheFlagsName(t *testing.T) {

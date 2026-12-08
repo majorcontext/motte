@@ -5,7 +5,7 @@ import (
 	"cmp"
 	"slices"
 
-	"github.com/majorcontext/motte/internal/npack"
+	"go.majorcontext.com/motte/internal/npack"
 )
 
 type nativeRun struct {

@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/vfs/ctl"
-	"github.com/majorcontext/motte/internal/vfs/store"
-	"github.com/majorcontext/motte/internal/vfs/tel"
-	volattr "github.com/majorcontext/motte/volume"
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/tel"
+	volattr "go.majorcontext.com/motte/volume"
 )
 
 type Transport interface {

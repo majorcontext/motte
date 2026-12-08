@@ -14,10 +14,10 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/identity/oidc"
-	"github.com/majorcontext/motte/internal/server"
-	"github.com/majorcontext/motte/internal/workers"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/identity/oidc"
+	"go.majorcontext.com/motte/internal/server"
+	"go.majorcontext.com/motte/internal/workers"
 )
 
 func main() {

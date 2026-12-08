@@ -9,13 +9,13 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/ctl"
-	"github.com/majorcontext/motte/internal/vfs/merged"
-	telemetry "github.com/majorcontext/motte/internal/vfs/tel"
-	"github.com/majorcontext/motte/internal/vfs/transport"
-	"github.com/majorcontext/motte/internal/vfs/transport/direct"
-	"github.com/majorcontext/motte/internal/vfs/transport/transporttest"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/merged"
+	telemetry "go.majorcontext.com/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/transport"
+	"go.majorcontext.com/motte/internal/vfs/transport/direct"
+	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 // faultDisk fails every flush from the failAt-th segment fsync on. A failAt of 0 never fails. after runs once, in

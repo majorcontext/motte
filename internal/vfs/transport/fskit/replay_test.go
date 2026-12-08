@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/fskitwire"
+	"go.majorcontext.com/motte/fskitwire"
 )
 
 type step struct {

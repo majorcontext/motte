@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/merged"
-	"github.com/majorcontext/motte/internal/vfs/testdata/overlaykit"
-	"github.com/majorcontext/motte/internal/vfs/upperdir/simkit"
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/internal/vfs/testdata/overlaykit"
+	"go.majorcontext.com/motte/internal/vfs/upperdir/simkit"
+	"go.majorcontext.com/tools/testcount"
 )
 
 // materialize writes the merged view below dir.

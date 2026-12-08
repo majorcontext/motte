@@ -20,11 +20,11 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/midx"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/meta/sqlite"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/midx"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/meta/sqlite"
 )
 
 var repo = store.Repo{Prefix: "native", Path: "repo_x"}

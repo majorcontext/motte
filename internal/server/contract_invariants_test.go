@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
 )
 
 func TestContractInvariants(t *testing.T) {

@@ -9,13 +9,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/identity"
-	"github.com/majorcontext/motte/identity/oidc"
-	"github.com/majorcontext/motte/internal/bucket/s3"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/search/trigram"
-	"github.com/majorcontext/motte/signing"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/identity"
+	"go.majorcontext.com/motte/identity/oidc"
+	"go.majorcontext.com/motte/internal/bucket/s3"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/search/trigram"
+	"go.majorcontext.com/motte/signing"
 )
 
 func loadS3(getenv func(string) string, c *config) error {

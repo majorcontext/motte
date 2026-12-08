@@ -2,14 +2,14 @@ package gitinterop
 
 import (
 	"context"
-	"github.com/majorcontext/motte/internal/server/servertest"
+	"go.majorcontext.com/motte/internal/server/servertest"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/api"
+	"go.majorcontext.com/motte/api"
 )
 
 func TestLandedCommitsAreValidForGit(t *testing.T) {

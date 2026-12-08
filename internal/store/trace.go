@@ -12,7 +12,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-var tracer = otel.Tracer("github.com/majorcontext/motte/internal/store")
+var tracer = otel.Tracer("go.majorcontext.com/motte/internal/store")
 
 // Stats counts what one request read from the store. A handler puts one in the context with WithStats and reads it when
 // the request ends. A nil *Stats counts nothing.

@@ -4,7 +4,7 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 const (

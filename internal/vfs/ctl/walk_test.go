@@ -13,9 +13,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/vfs/ctl"
-	"github.com/majorcontext/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
 func chain(t *testing.T, d *daemon, n int) []gitpack.SHA {

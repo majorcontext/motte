@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/internal/vfs/transport"
-	"github.com/majorcontext/motte/internal/vfs/transport/direct"
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/vfs/transport"
+	"go.majorcontext.com/motte/internal/vfs/transport/direct"
 )
 
 // Attachment is the handle of one mounted workspace. One goroutine, run, owns the mount state: the mounted path,

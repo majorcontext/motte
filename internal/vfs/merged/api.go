@@ -11,7 +11,7 @@ import (
 	"io/fs"
 	"syscall"
 
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 // Handle is the table key of an item that a lookup or create returned, until Forget.

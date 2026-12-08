@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/merged"
-	"github.com/majorcontext/motte/internal/vfs/upperdir"
-	"github.com/majorcontext/motte/internal/vfs/upperdir/simkit"
+	"go.majorcontext.com/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/internal/vfs/upperdir"
+	"go.majorcontext.com/motte/internal/vfs/upperdir/simkit"
 )
 
 func simLeaves() map[string]string {

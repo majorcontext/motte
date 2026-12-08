@@ -3,7 +3,7 @@ package scan
 import (
 	"context"
 
-	"github.com/majorcontext/motte/search"
+	"go.majorcontext.com/motte/search"
 )
 
 type Index struct {

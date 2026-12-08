@@ -15,8 +15,8 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/fskitwire"
-	"github.com/majorcontext/motte/internal/vfs/transport"
+	"go.majorcontext.com/motte/fskitwire"
+	"go.majorcontext.com/motte/internal/vfs/transport"
 )
 
 // drive advances the mock clock for every timer that the code under test starts, until done yields. A timer that

@@ -5,13 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"github.com/majorcontext/motte/internal/server/servertest"
+	"go.majorcontext.com/motte/internal/server/servertest"
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/grant"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/grant"
 )
 
 func TestProtectedRefsAdmitOnlyAMergeGrant(t *testing.T) {

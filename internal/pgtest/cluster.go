@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/tools/testcount"
 )
 
 // BinEnv names a directory that holds initdb and postgres. Without it, Pool looks for both on PATH.

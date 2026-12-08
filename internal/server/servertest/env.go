@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/grant"
+	"go.majorcontext.com/motte/grant"
 
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/internal/testhook"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/testserver"
 )
 
 type Backend = func(testing.TB) *testserver.Server

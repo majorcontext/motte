@@ -5,7 +5,7 @@ import (
 	"errors"
 	"regexp"
 
-	"github.com/majorcontext/motte/internal/vfs/layers"
+	"go.majorcontext.com/motte/internal/vfs/layers"
 )
 
 var layerKeyHex = regexp.MustCompile(`^[0-9a-f]{64}$`)

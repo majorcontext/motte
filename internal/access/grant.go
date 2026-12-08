@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/majorcontext/motte/grant"
+	"go.majorcontext.com/motte/grant"
 )
 
 // Grant verifies the grant that Token reads from the request.

@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/store"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/store"
 )
 
 const uploadTimeout = 2 * time.Minute

@@ -14,12 +14,12 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/fskitwire"
-	"github.com/majorcontext/motte/internal/vfs/merged"
-	"github.com/majorcontext/motte/internal/vfs/transport"
-	"github.com/majorcontext/motte/internal/vfs/transport/fskit"
-	"github.com/majorcontext/motte/internal/vfs/transport/transporttest"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/fskitwire"
+	"go.majorcontext.com/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/internal/vfs/transport"
+	"go.majorcontext.com/motte/internal/vfs/transport/fskit"
+	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 // fakeMounter stands in for mount(8): it records the calls and runs the hook of each.

@@ -19,8 +19,8 @@ import (
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 
-	"github.com/majorcontext/motte/internal/meta/sqlcore"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/meta/sqlcore"
+	"go.majorcontext.com/motte/meta"
 )
 
 // Store keeps the metadata in one SQLite database.

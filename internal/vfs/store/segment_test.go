@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
 func segBlobs(n int) []store.SegBlob {

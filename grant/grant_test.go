@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/signing"
+	"go.majorcontext.com/motte/signing"
 )
 
 func mlKey(t *testing.T) *signing.Private {

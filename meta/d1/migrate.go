@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/majorcontext/motte/internal/meta/sqlcore"
+	"go.majorcontext.com/motte/internal/meta/sqlcore"
 )
 
 //go:embed migrations/*.up.sql

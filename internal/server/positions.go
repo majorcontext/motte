@@ -6,11 +6,11 @@ import (
 	"slices"
 	"time"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/refname"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/internal/typeid"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/refname"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/internal/typeid"
+	"go.majorcontext.com/motte/meta"
 )
 
 const (

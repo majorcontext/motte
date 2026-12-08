@@ -15,9 +15,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/meta"
 )
 
 // EventsConfig tunes the delivery and the retention of ref events. A zero field takes its default.

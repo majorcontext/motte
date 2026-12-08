@@ -17,14 +17,14 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/bucket/mem"
-	"github.com/majorcontext/motte/internal/searchmeta/pubtest"
-	"github.com/majorcontext/motte/mtsx"
-	"github.com/majorcontext/motte/search"
-	"github.com/majorcontext/motte/search/scan"
-	"github.com/majorcontext/motte/search/searchtest"
-	"github.com/majorcontext/motte/search/trigram"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/bucket/mem"
+	"go.majorcontext.com/motte/internal/searchmeta/pubtest"
+	"go.majorcontext.com/motte/mtsx"
+	"go.majorcontext.com/motte/search"
+	"go.majorcontext.com/motte/search/scan"
+	"go.majorcontext.com/motte/search/searchtest"
+	"go.majorcontext.com/motte/search/trigram"
 )
 
 var keys atomic.Int64

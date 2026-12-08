@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/layers"
+	"go.majorcontext.com/motte/internal/vfs/layers"
 )
 
 func withBase(t *testing.T, f *fakeMnt, d layers.Declaration, lock string) (key, base string) {

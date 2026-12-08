@@ -3,8 +3,8 @@ package access
 import (
 	"net/http"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/identity"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/identity"
 )
 
 // Visible is the set of repositories that a credential names: every repository for an operator, otherwise the listed

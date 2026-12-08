@@ -7,7 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/majorcontext/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/bucket"
 )
 
 type slow struct {

@@ -12,8 +12,8 @@ This runs motte on one Linux machine with SQLite and a directory. It needs `git`
 
 ```
 sudo apt-get install -y git curl jq fuse3
-go install github.com/majorcontext/motte/cmd/motte@latest
-go install github.com/majorcontext/motte/cmd/motte-vfsd@latest
+go install go.majorcontext.com/motte/cmd/motte@latest
+go install go.majorcontext.com/motte/cmd/motte-vfsd@latest
 export PATH="$PATH:$(go env GOPATH)/bin"
 
 mkdir motte-demo && cd motte-demo

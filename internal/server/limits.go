@@ -3,8 +3,8 @@ package server
 import (
 	"time"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/meta"
 )
 
 // Limits are the size limits of one server. A zero field takes its default, which is the value of the spec.

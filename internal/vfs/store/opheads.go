@@ -5,8 +5,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
 )
 
 // OpHeadsStore reads and swaps the op heads of the workspace that the grant names.

@@ -2,18 +2,18 @@ package gitinterop
 
 import (
 	"context"
-	"github.com/majorcontext/motte/internal/server/servertest"
+	"go.majorcontext.com/motte/internal/server/servertest"
 	"net/http"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/identity"
-	"github.com/majorcontext/motte/identity/identitytest"
-	"github.com/majorcontext/motte/identity/oidc"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/identity"
+	"go.majorcontext.com/motte/identity/identitytest"
+	"go.majorcontext.com/motte/identity/oidc"
+	"go.majorcontext.com/motte/testserver"
 )
 
 func TestGitOIDCIdentityPushesBranchesAndNeverProtectedRefs(t *testing.T) {

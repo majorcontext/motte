@@ -12,8 +12,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/tools/testcount"
 )
 
 type packSink struct {

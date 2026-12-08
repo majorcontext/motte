@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 func TestCommitReadersTakeOnlyTheLeadingTreeAndParents(t *testing.T) {

@@ -6,7 +6,7 @@ import (
 	"log/slog"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/tel"
 )
 
 func TestControlCallsOfMergedAreCountedWithTheirStoreCalls(t *testing.T) {

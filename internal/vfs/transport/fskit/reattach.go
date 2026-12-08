@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/majorcontext/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/clock"
 )
 
 const (

@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/server"
-	"github.com/majorcontext/motte/internal/testhook"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/server"
+	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/testserver"
 )
 
 // memBucket keeps objects in memory, so a benchmark measures the land and not the sync of a disk.

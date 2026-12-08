@@ -13,8 +13,8 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
 // maxBlobChunk is the most bytes of one readblob answer or blobappend request, before base64.

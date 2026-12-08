@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 
-	"github.com/majorcontext/motte/internal/meta/sqlcore"
+	"go.majorcontext.com/motte/internal/meta/sqlcore"
 )
 
 // migrate applies the migrations that the database lacks, in name order, each with its record in one transaction.

@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/release/publish"
-	"github.com/majorcontext/motte/internal/release/publish/publishtest"
+	"go.majorcontext.com/motte/internal/release/publish"
+	"go.majorcontext.com/motte/internal/release/publish/publishtest"
 )
 
 func TestConformance(t *testing.T) {

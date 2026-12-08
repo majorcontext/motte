@@ -8,7 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/majorcontext/motte/internal/midx"
+	"go.majorcontext.com/motte/internal/midx"
 )
 
 const (

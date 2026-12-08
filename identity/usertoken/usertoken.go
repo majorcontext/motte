@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/majorcontext/motte/identity"
+	"go.majorcontext.com/motte/identity"
 )
 
 // Prefix starts every token, so that a credential of another kind never reaches the store.

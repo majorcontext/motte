@@ -9,8 +9,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/majorcontext/motte/internal/meta/sqlcore"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/meta/sqlcore"
+	"go.majorcontext.com/motte/meta"
 )
 
 // D1 limits that bound a land. A log row keeps its paths only while their JSON is at most maxLogPaths bytes: a change

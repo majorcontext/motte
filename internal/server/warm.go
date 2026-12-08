@@ -4,8 +4,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/internal/store"
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/store"
 )
 
 const (

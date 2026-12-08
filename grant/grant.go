@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/majorcontext/motte/internal/refname"
-	"github.com/majorcontext/motte/signing"
+	"go.majorcontext.com/motte/internal/refname"
+	"go.majorcontext.com/motte/signing"
 )
 
 // ErrGrant is the one error of a rejected grant. It never says why.

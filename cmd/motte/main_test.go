@@ -11,8 +11,8 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/testserver"
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/motte/testserver"
+	"go.majorcontext.com/tools/testcount"
 )
 
 func TestMain(m *testing.M) { os.Exit(testcount.Run(m)) }

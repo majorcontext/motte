@@ -2,6 +2,6 @@
 
 package lower
 
-import "github.com/majorcontext/motte/internal/vfs/upperdir"
+import "go.majorcontext.com/motte/internal/vfs/upperdir"
 
 func defaultUpperFS(string) upperdir.FS { return nil }

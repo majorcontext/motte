@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/majorcontext/motte/client"
+	"go.majorcontext.com/motte/client"
 )
 
 // A tree that names an entry twice is refused with 400 vcs_object_invalid and a message that says why, so a checkout

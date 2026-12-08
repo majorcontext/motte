@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/signing"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/signing"
 )
 
 func TestParseKeysRefusesAnUnknownScope(t *testing.T) {

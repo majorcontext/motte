@@ -6,7 +6,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 func TestXattrListAndRemoveAreDurable(t *testing.T) {

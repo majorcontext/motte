@@ -7,9 +7,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/store"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/store"
 )
 
 // HoldBudget takes n bytes of the memory budget of s until the test ends.

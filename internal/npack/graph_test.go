@@ -7,9 +7,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/midx"
-	"github.com/majorcontext/motte/internal/npack"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/midx"
+	"go.majorcontext.com/motte/internal/npack"
 )
 
 func commit(when int, parents ...gitpack.SHA) obj {

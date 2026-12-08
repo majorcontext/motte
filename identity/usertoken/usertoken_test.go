@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/identity"
-	"github.com/majorcontext/motte/identity/identitytest"
-	"github.com/majorcontext/motte/identity/usertoken"
+	"go.majorcontext.com/motte/identity"
+	"go.majorcontext.com/motte/identity/identitytest"
+	"go.majorcontext.com/motte/identity/usertoken"
 )
 
 var _ identity.Verifier = usertoken.Verifier{}

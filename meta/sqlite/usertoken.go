@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/meta"
 )
 
 const userTokenColumns = `id, principal, scope, repos, created_at, expires_at, revoked_at`

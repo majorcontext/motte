@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/majorcontext/motte/identity"
+	"go.majorcontext.com/motte/identity"
 )
 
 const (

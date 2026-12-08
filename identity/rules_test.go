@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/majorcontext/motte/identity"
+	"go.majorcontext.com/motte/identity"
 )
 
 func TestMatchGivesTheHighestScopeToTheRightPrincipals(t *testing.T) {

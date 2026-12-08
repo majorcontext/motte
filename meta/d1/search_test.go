@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/internal/meta/d1test"
-	"github.com/majorcontext/motte/meta"
-	"github.com/majorcontext/motte/meta/d1"
+	"go.majorcontext.com/motte/internal/meta/d1test"
+	"go.majorcontext.com/motte/meta"
+	"go.majorcontext.com/motte/meta/d1"
 )
 
 func TestALosingSearchSwapChangesNothingWhenItsTimeAndBodyMatchTheWinner(t *testing.T) {

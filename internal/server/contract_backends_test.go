@@ -4,10 +4,10 @@ import (
 	"context"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/meta/d1test"
-	"github.com/majorcontext/motte/internal/testhook"
-	"github.com/majorcontext/motte/meta/d1"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/internal/meta/d1test"
+	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/meta/d1"
+	"go.majorcontext.com/motte/testserver"
 )
 
 var (

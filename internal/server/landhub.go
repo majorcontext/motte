@@ -4,7 +4,7 @@ import (
 	"context"
 	"sync"
 
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/meta"
 )
 
 // landHub owns the leaders of this replica. Close ends them and waits for them, so no leader reads the metadata store

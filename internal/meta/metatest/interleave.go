@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/meta"
 )
 
 // Pausable is a store that Run also drives through the interleaving cases. Pause arms one pause for the next call of

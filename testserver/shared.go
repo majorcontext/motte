@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/tools/testcount"
 )
 
 var (

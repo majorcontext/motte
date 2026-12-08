@@ -10,8 +10,8 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/majorcontext/motte/mtsx"
-	"github.com/majorcontext/motte/search"
+	"go.majorcontext.com/motte/mtsx"
+	"go.majorcontext.com/motte/search"
 )
 
 const (

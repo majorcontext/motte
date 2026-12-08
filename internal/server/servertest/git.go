@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/tools/testcount"
 )
 
 type GitEnv struct {

@@ -11,12 +11,12 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/internal/searchmeta"
-	"github.com/majorcontext/motte/internal/searchmeta/pubtest"
-	"github.com/majorcontext/motte/meta"
-	"github.com/majorcontext/motte/meta/sqlite"
-	"github.com/majorcontext/motte/mtsx"
-	"github.com/majorcontext/motte/search/trigram"
+	"go.majorcontext.com/motte/internal/searchmeta"
+	"go.majorcontext.com/motte/internal/searchmeta/pubtest"
+	"go.majorcontext.com/motte/meta"
+	"go.majorcontext.com/motte/meta/sqlite"
+	"go.majorcontext.com/motte/mtsx"
+	"go.majorcontext.com/motte/search/trigram"
 )
 
 type retired struct {

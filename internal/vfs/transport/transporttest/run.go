@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/vfs/merged"
-	"github.com/majorcontext/motte/internal/vfs/store"
-	"github.com/majorcontext/motte/internal/vfs/transport"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/merged"
+	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/transport"
 )
 
 var baseLeaves = map[string]string{"a": "A", "b": "B", "f": "F", "g": "G", "d/x": "X", "e/y": "Y"}

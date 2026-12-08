@@ -1,4 +1,4 @@
-module github.com/majorcontext/motte
+module go.majorcontext.com/motte
 
 go 1.27.4
 
@@ -14,8 +14,8 @@ require (
 	github.com/hanwen/go-fuse/v2 v2.11.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/klauspost/compress v1.20.1
-	github.com/majorcontext/tools v0.3.1-0.20261207054621-42494e452710
 	github.com/prometheus/client_golang v1.25.0
+	go.majorcontext.com/tools v0.3.1-0.20261208181447-768c4f722092
 	go.opentelemetry.io/contrib/bridges/prometheus v0.72.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp v1.47.0
@@ -107,7 +107,7 @@ require (
 )
 
 tool (
-	github.com/majorcontext/tools/cmd/leaklint
-	github.com/majorcontext/tools/cmd/lint
-	github.com/majorcontext/tools/cmd/testtime
+	go.majorcontext.com/tools/cmd/leaklint
+	go.majorcontext.com/tools/cmd/lint
+	go.majorcontext.com/tools/cmd/testtime
 )

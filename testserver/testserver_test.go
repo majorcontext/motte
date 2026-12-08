@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/meta/sqlite"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/meta/sqlite"
+	"go.majorcontext.com/motte/testserver"
 )
 
 func TestLimitsLowerTheObjectLimit(t *testing.T) {

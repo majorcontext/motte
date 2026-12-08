@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/majorcontext/motte/internal/store"
+	"go.majorcontext.com/motte/internal/store"
 )
 
 func runNativeLayers(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {

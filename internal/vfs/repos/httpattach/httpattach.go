@@ -12,11 +12,11 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/majorcontext/motte/attach"
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/internal/vfs/repos"
-	"github.com/majorcontext/motte/signing"
+	"go.majorcontext.com/motte/attach"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/vfs/repos"
+	"go.majorcontext.com/motte/signing"
 )
 
 // Client asks URL for an attach and signs the request with Key under Kid. Verifier accepts the attach grant of the

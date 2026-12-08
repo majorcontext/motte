@@ -16,7 +16,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 type oracleWriter struct {

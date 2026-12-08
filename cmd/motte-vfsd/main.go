@@ -24,13 +24,13 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/vfs/importer"
-	"github.com/majorcontext/motte/internal/vfs/materialize"
-	"github.com/majorcontext/motte/internal/vfs/nodegrant"
-	"github.com/majorcontext/motte/internal/vfs/store"
-	"github.com/majorcontext/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/importer"
+	"go.majorcontext.com/motte/internal/vfs/materialize"
+	"go.majorcontext.com/motte/internal/vfs/nodegrant"
+	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/tel"
 )
 
 var logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))

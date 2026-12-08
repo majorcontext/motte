@@ -14,8 +14,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/majorcontext/motte/attach"
-	"github.com/majorcontext/motte/internal/vfs/transport/transporttest"
+	"go.majorcontext.com/motte/attach"
+	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
 )
 
 func kernelMountAllowed(t *testing.T) {

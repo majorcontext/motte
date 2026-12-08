@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/vfs/grantsource"
-	"github.com/majorcontext/motte/internal/vfs/grantsource/grantsourcetest"
-	"github.com/majorcontext/motte/signing"
-	"github.com/majorcontext/motte/volume"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/vfs/grantsource"
+	"go.majorcontext.com/motte/internal/vfs/grantsource/grantsourcetest"
+	"go.majorcontext.com/motte/signing"
+	"go.majorcontext.com/motte/volume"
 )
 
 func TestLoadAndMint(t *testing.T) {

@@ -6,8 +6,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/pktline"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/pktline"
 )
 
 // MaxCommands bounds the ref commands of one push.

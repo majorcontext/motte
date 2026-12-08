@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 // maxBlobBatch matches the byte limit of one blob batch of the store.

@@ -12,8 +12,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/majorcontext/motte/internal/meta/postgres"
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/motte/internal/meta/postgres"
+	"go.majorcontext.com/tools/testcount"
 )
 
 // DSNEnv is the environment variable that Pool reads when it gets no DSN.

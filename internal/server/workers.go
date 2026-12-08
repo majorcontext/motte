@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/majorcontext/motte/internal/workers"
+	"go.majorcontext.com/motte/internal/workers"
 )
 
 func (s *Server) Start(g *workers.Group, compaction bool) error {

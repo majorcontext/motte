@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/bucket/mem"
-	"github.com/majorcontext/motte/mtsx"
-	"github.com/majorcontext/motte/search/trigram"
+	"go.majorcontext.com/motte/internal/bucket/mem"
+	"go.majorcontext.com/motte/mtsx"
+	"go.majorcontext.com/motte/search/trigram"
 )
 
 func TestCheckMergesOnlyManyDeltasAndPublishesOnlyWhatAReaderTakes(t *testing.T) {

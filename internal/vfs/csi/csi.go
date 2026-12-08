@@ -25,11 +25,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/internal/vfs/store"
-	telemetry "github.com/majorcontext/motte/internal/vfs/tel"
-	"github.com/majorcontext/motte/internal/vfs/transport"
-	volattr "github.com/majorcontext/motte/volume"
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/vfs/store"
+	telemetry "go.majorcontext.com/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/transport"
+	volattr "go.majorcontext.com/motte/volume"
 )
 
 // NodePlugin is the CSI node plugin of the virtual workspace. NodePublishVolume attaches the tree of one commit for

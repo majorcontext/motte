@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/cmd/motte-loadtest/baseline"
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/signing"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/cmd/motte-loadtest/baseline"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/signing"
 )
 
 const usage = `usage: motte-loadtest gen|run|serve|bench|baseline|maintbench [flags]

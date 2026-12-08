@@ -3,14 +3,14 @@ package merged
 import (
 	"context"
 	"fmt"
-	"github.com/majorcontext/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/tel"
 	"io/fs"
 	"strings"
 
-	"github.com/majorcontext/motte/internal/vfs/ctl"
-	"github.com/majorcontext/motte/internal/vfs/lower"
-	"github.com/majorcontext/motte/internal/vfs/upperdir"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/upperdir"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 // token is the change token: the journal sequence behind the boot ID that the caller names.

@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 type tnode struct {

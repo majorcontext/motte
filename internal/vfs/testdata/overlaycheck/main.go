@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/majorcontext/motte/internal/vfs/testdata/overlaykit"
+	"go.majorcontext.com/motte/internal/vfs/testdata/overlaykit"
 )
 
 var (

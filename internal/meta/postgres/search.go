@@ -9,7 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/meta"
 )
 
 func (s *Store) SearchManifest(ctx context.Context, repo, ref string) (meta.Manifest, error) {

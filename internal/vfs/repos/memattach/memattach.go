@@ -6,10 +6,10 @@ import (
 	"context"
 	"sync"
 
-	"github.com/majorcontext/motte/attach"
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/internal/vfs/repos"
+	"go.majorcontext.com/motte/attach"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/vfs/repos"
 )
 
 // Attacher answers from Responses and Errors. A name in neither is not found. Delay, when set, is called before each

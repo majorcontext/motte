@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/majorcontext/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/tel"
 )
 
 // opKind names a FUSE operation in the per-mount statistics.

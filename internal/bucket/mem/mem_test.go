@@ -3,8 +3,8 @@ package mem
 import (
 	"testing"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/bucket/buckettest"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/bucket/buckettest"
 )
 
 func TestConformance(t *testing.T) {

@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/server"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/internal/testhook"
-	"github.com/majorcontext/motte/testserver"
-	"github.com/majorcontext/tools/testcount"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/server"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/testserver"
+	"go.majorcontext.com/tools/testcount"
 )
 
 // Clients that send a read of a large blob and never read the answer must not hold the memory budget for as long as

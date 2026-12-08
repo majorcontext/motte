@@ -2,7 +2,7 @@
 package dir
 
 import (
-	"github.com/majorcontext/motte/internal/release/publish"
+	"go.majorcontext.com/motte/internal/release/publish"
 	"os"
 	"path/filepath"
 )

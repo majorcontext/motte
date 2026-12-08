@@ -3,7 +3,7 @@ package server
 import (
 	"testing"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 func TestSplitObjectsKeepsOrderAndBothLimits(t *testing.T) {

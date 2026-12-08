@@ -3,8 +3,8 @@ package store_test
 import (
 	"testing"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/store"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/store"
 )
 
 func landChain(t *testing.T, w *world, n int) gitpack.SHA {

@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 // TestObjectCacheBoundsManyTinyObjects: a cache that charged only the data of an object would keep millions of tiny

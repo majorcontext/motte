@@ -11,14 +11,14 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/land"
-	"github.com/majorcontext/motte/internal/refname"
-	"github.com/majorcontext/motte/internal/store"
-	"github.com/majorcontext/motte/internal/typeid"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/land"
+	"go.majorcontext.com/motte/internal/refname"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/internal/typeid"
+	"go.majorcontext.com/motte/meta"
 )
 
 // LandsConfig tunes the batched land. A zero field takes its default.

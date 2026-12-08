@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/majorcontext/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/bucket"
 )
 
 type object struct {

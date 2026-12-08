@@ -9,10 +9,10 @@ import (
 
 	"golang.org/x/sync/semaphore"
 
-	"github.com/majorcontext/motte/internal/midx"
-	"github.com/majorcontext/motte/internal/npack"
+	"go.majorcontext.com/motte/internal/midx"
+	"go.majorcontext.com/motte/internal/npack"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 // copyReaders bounds the runs that a copy reads or holds at once, whatever their sizes, so a fetch of many small runs

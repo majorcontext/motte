@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/internal/pktline"
-	"github.com/majorcontext/motte/internal/server"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/pktline"
+	"go.majorcontext.com/motte/internal/server"
+	"go.majorcontext.com/motte/meta"
 )
 
 func (s *delShared) overtakenClaim(t *testing.T) {

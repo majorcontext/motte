@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/majorcontext/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 // orderMeta puts the commits first, newest first, then the tags, then the trees in breadth-first order from the

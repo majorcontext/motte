@@ -7,8 +7,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/majorcontext/motte/internal/vfs/lower"
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 // found is what a probe learns of one name of a directory. It is read from the store and the base tree without

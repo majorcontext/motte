@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
 )
 
 // Code is the machine-readable cause of an error answer. The store codes of package api pass through, so the

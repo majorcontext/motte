@@ -11,7 +11,7 @@ import (
 	"runtime"
 	"syscall"
 
-	"github.com/majorcontext/motte/internal/vfs/transport"
+	"go.majorcontext.com/motte/internal/vfs/transport"
 )
 
 // Mounter mounts the volume that the server serves. The system implementation runs mount(8) and unmount(2), reads

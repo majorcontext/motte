@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/vfs/upperstore"
+	"go.majorcontext.com/motte/internal/vfs/upperstore"
 )
 
 var errBoom = errors.New("boom")

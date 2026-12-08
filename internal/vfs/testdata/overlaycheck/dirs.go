@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/majorcontext/motte/internal/vfs/testdata/overlaykit"
+	"go.majorcontext.com/motte/internal/vfs/testdata/overlaykit"
 	"golang.org/x/sys/unix"
 )
 

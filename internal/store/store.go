@@ -29,13 +29,13 @@ import (
 	"golang.org/x/sync/semaphore"
 	"golang.org/x/sync/singleflight"
 
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/midx"
-	"github.com/majorcontext/motte/internal/npack"
-	"github.com/majorcontext/motte/internal/treeindex"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/midx"
+	"go.majorcontext.com/motte/internal/npack"
+	"go.majorcontext.com/motte/internal/treeindex"
+	"go.majorcontext.com/motte/meta"
 )
 
 var (
@@ -338,7 +338,7 @@ func WithReadBudget(bytes int64) Option {
 
 // WithTracerProvider makes the service record its slow read spans with tp, not with the global tracer provider.
 func WithTracerProvider(tp trace.TracerProvider) Option {
-	return func(s *Service) { s.tracer = tp.Tracer("github.com/majorcontext/motte/internal/store") }
+	return func(s *Service) { s.tracer = tp.Tracer("go.majorcontext.com/motte/internal/store") }
 }
 
 // WithRangeCache sets the memory of the cache of pack ranges that requests share. A value of zero or less turns the

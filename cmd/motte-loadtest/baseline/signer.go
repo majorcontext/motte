@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/grant"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/grant"
 )
 
 type signer struct {

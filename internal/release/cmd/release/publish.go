@@ -9,9 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/majorcontext/motte/internal/release/publish"
-	dirpub "github.com/majorcontext/motte/internal/release/publish/dir"
-	"github.com/majorcontext/motte/internal/release/publish/github"
+	"go.majorcontext.com/motte/internal/release/publish"
+	dirpub "go.majorcontext.com/motte/internal/release/publish/dir"
+	"go.majorcontext.com/motte/internal/release/publish/github"
 )
 
 // publishCmd sends every file of -dir to -dest. A dest is "github", which

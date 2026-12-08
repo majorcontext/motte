@@ -10,8 +10,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/majorcontext/motte/internal/meta/sqlcore"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/meta/sqlcore"
+	"go.majorcontext.com/motte/meta"
 )
 
 // manifestChunk is the size of one stored piece of a manifest. D1 caps a value and a row at 2,000,000 bytes, so a

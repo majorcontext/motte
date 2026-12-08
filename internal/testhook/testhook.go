@@ -5,9 +5,9 @@ package testhook
 import (
 	"sync"
 
-	"github.com/majorcontext/motte/grant"
-	"github.com/majorcontext/motte/internal/bucket"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/meta"
 )
 
 // Stack is the state and the keys of one testserver.Server.

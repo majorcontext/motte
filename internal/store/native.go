@@ -11,10 +11,10 @@ import (
 	"slices"
 	"unsafe"
 
-	"github.com/majorcontext/motte/internal/gitpack"
-	"github.com/majorcontext/motte/internal/midx"
-	"github.com/majorcontext/motte/internal/npack"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/midx"
+	"go.majorcontext.com/motte/internal/npack"
+	"go.majorcontext.com/motte/meta"
 )
 
 const nativePageBytes = 32 << 20

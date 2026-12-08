@@ -22,8 +22,8 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/internal/clock"
-	"github.com/majorcontext/motte/search"
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/search"
 )
 
 type NewIndex func(t *testing.T, tree search.Tree, blobs search.Blobs) search.Index

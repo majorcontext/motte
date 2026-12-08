@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/majorcontext/motte/internal/vfs/grantsource"
+	"go.majorcontext.com/motte/internal/vfs/grantsource"
 )
 
 const (

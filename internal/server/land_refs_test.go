@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
-	"github.com/majorcontext/motte/api"
-	"github.com/majorcontext/motte/client"
-	"github.com/majorcontext/motte/grant"
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/grant"
 )
 
 func TestMergeGrantWithRefsMovesOnlyMatchingRefs(t *testing.T) {

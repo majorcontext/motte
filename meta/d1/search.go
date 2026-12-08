@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/majorcontext/motte/internal/meta/sqlcore"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/meta/sqlcore"
+	"go.majorcontext.com/motte/meta"
 )
 
 func (s *Store) SearchManifest(ctx context.Context, repo, ref string) (meta.Manifest, error) {

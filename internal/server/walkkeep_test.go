@@ -3,13 +3,13 @@ package server_test
 import (
 	"context"
 	"errors"
-	"github.com/majorcontext/motte/internal/server/servertest"
-	"github.com/majorcontext/motte/internal/testhook"
+	"go.majorcontext.com/motte/internal/server/servertest"
+	"go.majorcontext.com/motte/internal/testhook"
 	"strings"
 	"testing"
 
-	"github.com/majorcontext/motte/internal/server"
-	"github.com/majorcontext/motte/testserver"
+	"go.majorcontext.com/motte/internal/server"
+	"go.majorcontext.com/motte/testserver"
 )
 
 const keptWalkSuffix = ".1000.4194304"

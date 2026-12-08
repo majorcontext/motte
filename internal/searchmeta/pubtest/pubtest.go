@@ -9,8 +9,8 @@ import (
 
 	"github.com/coder/quartz"
 
-	"github.com/majorcontext/motte/mtsx"
-	"github.com/majorcontext/motte/search/trigram"
+	"go.majorcontext.com/motte/mtsx"
+	"go.majorcontext.com/motte/search/trigram"
 )
 
 type Retired interface {

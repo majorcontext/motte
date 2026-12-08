@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/majorcontext/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/clock"
 )
 
 // CallStats counts calls by kind between two reads, and since it was made. Each call is counted, never sampled.

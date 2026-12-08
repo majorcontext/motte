@@ -10,9 +10,9 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/majorcontext/motte/internal/meta/postgres"
-	"github.com/majorcontext/motte/internal/pgtest"
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/internal/meta/postgres"
+	"go.majorcontext.com/motte/internal/pgtest"
+	"go.majorcontext.com/motte/meta"
 )
 
 const (

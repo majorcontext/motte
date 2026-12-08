@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/majorcontext/motte/signing"
+	"go.majorcontext.com/motte/signing"
 )
 
 // runKeygen is `motte keygen --public FILE`. It writes a new ML-DSA-65 private key as PKCS#8 PEM to standard output and its

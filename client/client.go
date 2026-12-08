@@ -18,7 +18,7 @@ import (
 
 	"go.opentelemetry.io/otel/propagation"
 
-	"github.com/majorcontext/motte/api"
+	"go.majorcontext.com/motte/api"
 )
 
 // DefaultBudget is the time limit of one call unless WithBudget sets another.

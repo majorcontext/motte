@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/majorcontext/motte/meta"
+	"go.majorcontext.com/motte/meta"
 )
 
 // encodeCursor is the opaque form of a position in every event partition: the base64url text of one decimal Seq for
