@@ -159,8 +159,10 @@ func (s *Server) enqueueAndWait(ctx context.Context, req meta.LandRequest) (res 
 		select {
 		case s.warmers <- struct{}{}:
 			warm, stop := context.WithCancel(ctx)
-			defer stop()
+			done := make(chan struct{})
+			defer func() { stop(); <-done }()
 			go func() {
+				defer close(done)
 				defer func() { <-s.warmers }()
 				s.warmLand(warm, req)
 			}()

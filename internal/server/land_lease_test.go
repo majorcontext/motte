@@ -19,6 +19,7 @@ import (
 	"github.com/majorcontext/motte/internal/bucket/fs"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/server"
+	"github.com/majorcontext/motte/meta"
 	"github.com/majorcontext/motte/meta/sqlite"
 	"github.com/majorcontext/motte/signing"
 )
@@ -40,12 +41,25 @@ func (b slowBucket) Create(ctx context.Context, key string, data []byte) (bool, 
 	return b.Store.Create(ctx, key, data)
 }
 
+type slowMeta struct {
+	*sqlite.Store
+	hook *atomic.Pointer[func(context.Context)]
+}
+
+func (m slowMeta) Manifest(ctx context.Context, repo string) (meta.Manifest, error) {
+	if h := m.hook.Load(); h != nil {
+		(*h)(ctx)
+	}
+	return m.Store.Manifest(ctx, repo)
+}
+
 // leaseBubble is a server whose writes of objects run a hook, with the commits root, c1 and c2, and main at c1.
 type leaseBubble struct {
 	t          *testing.T
 	srv        *server.Server
 	meta       *sqlite.Store
 	hook       *atomic.Pointer[func(context.Context)]
+	manifest   *atomic.Pointer[func(context.Context)]
 	merge      *client.Client
 	root, c1   string
 	c2         string
@@ -69,9 +83,9 @@ func newLeaseBubble(t *testing.T) *leaseBubble {
 		t.Fatal(err)
 	}
 	pub := key.Public()
-	b := &leaseBubble{t: t, meta: db, hook: new(atomic.Pointer[func(context.Context)])}
+	b := &leaseBubble{t: t, meta: db, hook: new(atomic.Pointer[func(context.Context)]), manifest: new(atomic.Pointer[func(context.Context)])}
 	b.srv = server.New(server.Config{
-		Meta: db, Bucket: slowBucket{root.Bucket("motte"), b.hook}, WalkRefs: []string{}, Events: server.EventsConfig{Instance: "a"},
+		Meta: slowMeta{db, b.manifest}, Bucket: slowBucket{root.Bucket("motte"), b.hook}, WalkRefs: []string{}, Events: server.EventsConfig{Instance: "a"},
 		Lands:    server.LandsConfig{Lease: batchLease, Poll: time.Second, Timeout: 30 * time.Second},
 		Verifier: grant.NewVerifier(grant.Key{Kid: "cp", Public: pub, Scopes: []grant.Scope{grant.ScopeImport, grant.ScopeMerge}}),
 	})
@@ -148,6 +162,32 @@ func TestABatchLongerThanTheLeaseStillLands(t *testing.T) {
 		got, err := b.merge.Land(context.Background(), repoText, api.LandRequest{Ref: "main", Base: b.root, Head: b.c2})
 		if err != nil || got.Tip != b.tip() || got.Tip == b.c1 {
 			t.Errorf("land = %+v, %v, want the merge on main: the lease outlasts a batch that renews it", got, err)
+		}
+		b.stopServer()
+	})
+}
+
+type warmKey struct{}
+
+func TestALandReturnsAfterItsWarmReadsEnd(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		b := newLeaseBubble(t)
+		var running atomic.Int32
+		slow := func(ctx context.Context) {
+			if ctx.Value(warmKey{}) != nil {
+				running.Add(1)
+				defer running.Add(-1)
+				time.Sleep(time.Minute)
+			}
+		}
+		b.manifest.Store(&slow)
+		ctx := context.WithValue(context.Background(), warmKey{}, true)
+		if _, err := b.merge.Land(ctx, repoText, api.LandRequest{Ref: "main", Base: b.root, Head: b.c2}); err != nil {
+			t.Fatal(err)
+		}
+		if n := running.Load(); n != 0 {
+			t.Errorf("%d warm reads of a land ran after the land returned, want 0", n)
 		}
 		b.stopServer()
 	})
