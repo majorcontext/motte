@@ -39,6 +39,7 @@ type Request struct {
 type Query struct {
 	re        *regexp.Regexp
 	ctx       *regexp.Regexp
+	lit       *literal
 	multiline bool
 	path      *regexp.Regexp
 	exclude   map[string]bool
@@ -94,6 +95,7 @@ func Compile(r Request) (*Query, error) {
 		return nil, invalid("pattern: %v", err)
 	}
 	q.re = re
+	q.lit = literalOf(parsed)
 	q.plan = planOf(parsed)
 	q.multiline = spansLines(parsed)
 	if r.Path != "" {

@@ -45,6 +45,9 @@ func spansLines(re *syntax.Regexp) bool {
 }
 
 func (q *Query) find(data []byte, pos int) (int, int, bool) {
+	if q.lit != nil {
+		return q.lit.index(data, pos)
+	}
 	if pos == 0 {
 		loc := q.re.FindIndex(data)
 		if loc == nil {
