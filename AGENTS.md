@@ -64,7 +64,7 @@ Write no comment by default. A comment states why: a constraint, a hazard, or a 
 
 ## Checks
 
-ward lands a branch onto `main` only after it runs the checks of `.ward/checks.json`; the file mirrors the commands below in two checks, because the runner runs the checks of a repository one after another: `static` (build and vet for Linux and for darwin, lint, gofmt) and `budget`, which runs every test with `-race` and so covers a plain `go test`. Its check `budget` runs the `testtime` command with `-time-allowance 1.15`, because the land runners are slower than the CI reference: the counts of processes, servers and schemas stay strict, and the time limits grow by that factor beside the calibration factor. CI keeps the strict limits.
+ward lands a branch onto `main` only after it runs the checks of `.ward/checks.json`; the file mirrors the commands below in two checks, because the runner runs the checks of a repository one after another: `static` (build and vet for Linux and for darwin, lint, gofmt) and `budget`, which runs every test with `-race` and so covers a plain `go test`. Its check `budget` runs the `testtime` command with `-time-allowance 1.15`, because the land runners are slower than the CI reference: the counts of processes, servers and schemas stay strict, and the time limits grow by that factor beside the calibration factor. CI keeps the strict limits. The CI job `tofu` runs the last command below: it validates `deploy/cloudflare/tofu` against its committed lock file. It is not a ward check, because the init downloads the provider and a ward check has no network.
 
 ```bash
 go build ./...
@@ -75,4 +75,5 @@ go tool lint ./...
 MOTTE_TEST_PG_BIN=/usr/lib/postgresql/17/bin MOTTE_TEST_REQUIRE_PG=1 GORACE=atexit_sleep_ms=0 go test -race -count=1 -p 1 -json ./... | go tool testtime
 test -z "$(gofmt -l .)"
 LEAK_DENYLIST="$(cat denylist.txt)" go tool leaklint
+tofu -chdir=deploy/cloudflare/tofu init -backend=false -lockfile=readonly && tofu -chdir=deploy/cloudflare/tofu validate
 ```
