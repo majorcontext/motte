@@ -248,33 +248,114 @@ func (o *nativeObject) stream(context.Context) (gitpack.Type, int64, io.ReadClos
 	return 0, 0, nil, errWhole
 }
 
+const (
+	maxNativeLayers    = 64
+	nativeMaxObjects   = 1 << 20
+	nativeWriteLoadMax = 8 << 20
+)
+
+var errNativeFull = errors.New("store: the repository holds the most native layers")
+
+func (s *Service) putNativeObjects(ctx context.Context, repo Repo, objs []gitpack.Object) ([]gitpack.SHA, bool, error) {
+	if s.nwrites == nil || !s.nwrites(repo) {
+		return nil, false, nil
+	}
+	if len(objs) > nativeMaxObjects {
+		return s.toGit(repo, "objects")
+	}
+	var plan npack.Plan
+	for _, o := range objs {
+		plan.Add(int64(len(o.Data)))
+	}
+	if plan.WriteBytes() > MemoryBudget {
+		return s.toGit(repo, "budget")
+	}
+	release, ok := s.TryReserve(plan.WriteBytes())
+	if !ok {
+		return s.toGit(repo, "budget")
+	}
+	defer release()
+	buf := bytes.NewBuffer(make([]byte, 0, plan.FileBytes()))
+	names, info, err := writeNative(buf, objs, npack.WriterOptions{NoGraph: true, Plan: &plan})
+	if err != nil {
+		return nil, false, err
+	}
+	if nativeLoadNeed(info) > nativeWriteLoadMax {
+		return s.toGit(repo, "load")
+	}
+	if _, err := s.publishNative(ctx, repo, buf.Bytes(), info); errors.Is(err, errNativeFull) {
+		return s.toGit(repo, "cap")
+	} else if err != nil {
+		return nil, false, err
+	}
+	return names, true, nil
+}
+
+func (s *Service) toGit(repo Repo, reason string) ([]gitpack.SHA, bool, error) {
+	s.logger.Debug("store: a native write goes to git", "repo", repo.String(), "reason", reason)
+	return nil, false, nil
+}
+
+func nativeLoadNeed(info npack.Info) int64 {
+	fences := int64((info.Objects + npack.PageEntries - 1) / npack.PageEntries)
+	return nativeFixedBytes + fences*int64(npack.DecodedFenceBytes) + info.FilterLen
+}
+
+func writeNative(buf *bytes.Buffer, objs []gitpack.Object, opt npack.WriterOptions) ([]gitpack.SHA, npack.Info, error) {
+	w := npack.NewWriter(buf, opt)
+	names := make([]gitpack.SHA, len(objs))
+	for i, o := range objs {
+		oid, err := w.Add(o.Type, o.Data)
+		if err != nil {
+			return nil, npack.Info{}, err
+		}
+		names[i] = oid
+	}
+	info, err := w.Close()
+	return names, info, err
+}
+
 func (s *Service) putNative(ctx context.Context, repo Repo, objs []gitpack.Object, opt npack.WriterOptions) (midx.Entry, error) {
+	var buf bytes.Buffer
+	_, info, err := writeNative(&buf, objs, opt)
+	if err != nil {
+		return midx.Entry{}, err
+	}
+	return s.publishNative(ctx, repo, buf.Bytes(), info)
+}
+
+func (s *Service) publishNative(ctx context.Context, repo Repo, file []byte, info npack.Info) (midx.Entry, error) {
 	prefix, err := repoPrefix(repo)
 	if err != nil {
 		return midx.Entry{}, err
 	}
-	var buf bytes.Buffer
-	w := npack.NewWriter(&buf, opt)
-	for _, o := range objs {
-		if _, err := w.Add(o.Type, o.Data); err != nil {
-			return midx.Entry{}, err
-		}
-	}
-	info, err := w.Close()
-	if err != nil {
-		return midx.Entry{}, err
-	}
 	key := uniqueKey("npack/"+hex.EncodeToString(info.SHA256[:])+".npack", writeID())
-	if _, err := s.st.Create(ctx, prefix+"/"+key, buf.Bytes()); err != nil {
+	if _, err := s.st.Create(ctx, prefix+"/"+key, file); err != nil {
 		return midx.Entry{}, err
 	}
 	e := midx.Entry{Key: key, Objects: info.Objects, Bytes: info.Length, Size: info.Length, Class: midx.ClassNative,
 		FileSum: hex.EncodeToString(info.SHA256[:]), TrailerSum: hex.EncodeToString(info.TrailerSHA256[:])}
 	r := &manifestReq{step: stepAdd, f: func(m *midx.Manifest) (bool, error) {
+		n := 0
+		for _, l := range m.Layers {
+			if l.IsNative() {
+				n++
+			}
+		}
+		if n >= s.ncap {
+			return false, errNativeFull
+		}
 		m.Layers = append(m.Layers, e)
 		return true, nil
 	}}
-	if err := s.queueManifest(ctx, repo, r); err != nil {
+	err = s.queueManifest(ctx, repo, r)
+	if errors.Is(err, errNativeFull) {
+		if rerr := s.index.RetireFiles(ctx, repo.String(), []string{key}, s.clk.Now()); rerr != nil {
+			return midx.Entry{}, rerr
+		}
+		return midx.Entry{}, err
+	}
+	if err != nil {
 		return midx.Entry{}, s.discard(ctx, repo, err, key)
 	}
 	return e, nil

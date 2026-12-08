@@ -227,28 +227,30 @@ func TestNativeLayerLoadsWaitForTheirShareOfTheLoadBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	synctest.Test(t, func(t *testing.T) {
-		held := &heldNative{Store: w.mem, release: make(chan struct{})}
-		svc := store.New(held, w.meta)
-		svc.SetNativeLoadBudgetForTest(store.NativeFixedBytes + 16<<10)
-		done := make(chan error, len(repos))
-		for i, r := range repos {
-			go func() {
-				_, _, err := svc.Get(t.Context(), r, gitpack.Hash(gitpack.Blob, noise(uint64(i), 100)))
-				done <- err
-			}()
-		}
-		synctest.Wait()
-		if n := held.waiting.Load(); n != 1 {
-			t.Errorf("%d loads read at once, want 1 inside a budget for one", n)
-		}
-		close(held.release)
-		for range repos {
-			if err := <-done; err != nil {
-				t.Error(err)
+	for budget, want := range map[int64]int64{store.NativeFixedBytes + 16<<10: 1, 2 * store.NativeFixedBytes: 2} {
+		synctest.Test(t, func(t *testing.T) {
+			held := &heldNative{Store: w.mem, release: make(chan struct{})}
+			svc := store.New(held, w.meta)
+			svc.SetNativeLoadBudgetForTest(budget)
+			done := make(chan error, len(repos))
+			for i, r := range repos {
+				go func() {
+					_, _, err := svc.Get(t.Context(), r, gitpack.Hash(gitpack.Blob, noise(uint64(i), 100)))
+					done <- err
+				}()
 			}
-		}
-	})
+			synctest.Wait()
+			if n := held.waiting.Load(); n != want {
+				t.Errorf("budget %d: %d loads read at once, want %d", budget, n, want)
+			}
+			close(held.release)
+			for range repos {
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
 }
 
 func TestANativeLayerOverTheLoadBudgetIsRefused(t *testing.T) {

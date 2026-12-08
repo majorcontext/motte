@@ -54,8 +54,9 @@ type Config struct {
 	Limits Limits
 	// WalkRefs are the refs whose default commit walk the service computes after each move. Nil means the default
 	// branch; an empty list turns the precompute off.
-	WalkRefs []string
-	Search   bool
+	WalkRefs     []string
+	Search       bool
+	NativeWrites func(store.Repo) bool
 	// SearchScratch is the directory under which a search index job writes its scratch files, and SearchScratchBytes
 	// the most bytes that one job writes there. They default to os.TempDir() and 2 GiB.
 	SearchScratch      string
@@ -141,7 +142,7 @@ func New(cfg Config) *Server {
 			s.indexSearch(ctx, repo, ref, gen, tip)
 		}
 	}
-	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
+	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
 	s.maintain = s.objects.MaintainWithin
 	s.cold.Store(cfg.Warm)
 	s.afterPass = cfg.AfterPositionPass

@@ -160,3 +160,5 @@ func (s *Service) SetNativeLoadBudgetForTest(n int64) {
 }
 
 const NativeFixedBytes = nativeFixedBytes
+
+func (s *Service) SetNativeCapForTest(n int) { s.ncap = n }

@@ -167,6 +167,8 @@ type Service struct {
 	npages     *npack.PageCache
 	nload      *semaphore.Weighted
 	nloadMax   int64
+	nwrites    func(Repo) bool
+	ncap       int
 	warmChunk  int
 	wcache     *clockCache
 	keeping    *semaphore.Weighted
@@ -290,6 +292,8 @@ func WithKept(f func(ctx context.Context, repo Repo, ref string, gen int64, tip 
 	return func(s *Service) { s.kept = f }
 }
 
+func WithNativeWrites(f func(Repo) bool) Option { return func(s *Service) { s.nwrites = f } }
+
 // WithLogger sets the logger of the warnings of maintenance. It defaults to the default logger.
 func WithLogger(l *slog.Logger) Option {
 	return func(s *Service) {
@@ -346,7 +350,7 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
 	preCtx, preStop := context.WithCancel(context.Background())
-	s := &Service{preCtx: preCtx, preStop: preStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
+	s := &Service{preCtx: preCtx, preStop: preStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
 	for _, o := range opts {
 		o(s)
 	}
@@ -447,10 +451,21 @@ func (s *Service) PutObjects(ctx context.Context, repo Repo, objs []gitpack.Obje
 	if names, ok := s.allHeld(ctx, repo, objs); ok {
 		return names, nil
 	}
-	pack, idx, names := gitpack.Build(objs)
-	sum := sha256.Sum256(pack)
-	if err := s.putPack(ctx, repo, hex.EncodeToString(sum[:]), idx, pack, nil, objectSizes(objs, names)); err != nil {
+	return s.storeObjects(ctx, repo, objs)
+}
+
+func (s *Service) storeObjects(ctx context.Context, repo Repo, objs []gitpack.Object) ([]gitpack.SHA, error) {
+	names, ok, err := s.putNativeObjects(ctx, repo, objs)
+	if err != nil {
 		return nil, err
+	}
+	if !ok {
+		pack, idx, built := gitpack.Build(objs)
+		sum := sha256.Sum256(pack)
+		if err := s.putPack(ctx, repo, hex.EncodeToString(sum[:]), idx, pack, nil, objectSizes(objs, built)); err != nil {
+			return nil, err
+		}
+		names = built
 	}
 	s.keepObjects(repo, objs, names)
 	return names, nil
@@ -521,13 +536,8 @@ func (s *Service) ReceivePack(ctx context.Context, repo Repo, pack []byte, held 
 			return err
 		}
 	}
-	built, idx, names := gitpack.Build(objs)
-	sum := sha256.Sum256(built)
-	if err := s.putPack(ctx, repo, hex.EncodeToString(sum[:]), idx, built, nil, objectSizes(objs, names)); err != nil {
-		return err
-	}
-	s.keepObjects(repo, objs, names)
-	return nil
+	_, err = s.storeObjects(ctx, repo, objs)
+	return err
 }
 
 func (s *Service) putPack(ctx context.Context, repo Repo, id string, idx, pack []byte, graph []midx.Commit, sizes []uint32) error {

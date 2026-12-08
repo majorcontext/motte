@@ -15,10 +15,15 @@ import (
 const OpenRead = 32 << 10
 
 var (
-	decoder, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(ChunkSize),
-		zstd.WithDecoderMaxWindow(ChunkSize))
+	decoder = newDecoder()
 	packIDs atomic.Uint64
 )
+
+func newDecoder() *zstd.Decoder {
+	d, _ := zstd.NewReader(nil, zstd.WithDecoderConcurrency(4), zstd.WithDecoderMaxMemory(ChunkSize),
+		zstd.WithDecoderMaxWindow(ChunkSize))
+	return d
+}
 
 type Source interface {
 	ReadRange(ctx context.Context, off, n int64) ([]byte, error)
@@ -271,12 +276,16 @@ func (p *Pack) body(ctx context.Context, e Entry) ([]byte, error) {
 }
 
 func decode(rec []byte, logical uint64) ([]byte, error) {
+	return decodeInto(rec, logical, make([]byte, 0, logical))
+}
+
+func decodeInto(rec []byte, logical uint64, dst []byte) ([]byte, error) {
 	var h zstd.Header
 	if err := h.Decode(rec); err != nil || h.Skippable || h.DictionaryID != 0 || h.HasFCS && h.FrameContentSize != logical ||
 		logical > ChunkSize || frameEnd(rec, h) != len(rec) {
 		return nil, ErrCorrupt
 	}
-	out, err := decoder.DecodeAll(rec, make([]byte, 0, logical))
+	out, err := decoder.DecodeAll(rec, dst)
 	if err != nil || uint64(len(out)) != logical {
 		return nil, ErrCorrupt
 	}
