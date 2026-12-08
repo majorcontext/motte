@@ -115,6 +115,13 @@ func (x *Index) Candidates(ctx context.Context, tree string, q *search.Query) (s
 	if st.Generation == 0 || st.Tree != tree {
 		return nil, ErrNoIndex
 	}
+	return x.CandidatesOf(ctx, st, q)
+}
+
+func (x *Index) CandidatesOf(ctx context.Context, st State, q *search.Query) (search.Stream, error) {
+	if st.Generation == 0 {
+		return nil, ErrNoIndex
+	}
 	if err := checkState(st, MaxHidden); err != nil {
 		return nil, err
 	}
@@ -130,6 +137,7 @@ func (x *Index) Candidates(ctx context.Context, tree string, q *search.Query) (s
 		qr.cap = DefaultPostingCap
 	}
 	readers := make([]*mtsx.Reader, len(st.Layers))
+	var err error
 	for i, l := range st.Layers {
 		if readers[i], err = open(ctx, x.Store, l, led); err != nil {
 			return nil, err

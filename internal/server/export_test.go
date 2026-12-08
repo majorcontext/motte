@@ -4,6 +4,7 @@ import (
 	"context"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/majorcontext/motte/grant"
@@ -97,3 +98,12 @@ func SetSearchRunLimit(s *Server, n int64) { s.searchRunLimit = n }
 func SetScratchFree(s *Server, free func(dir string) (int64, error)) { s.scratch.free = free }
 
 func ScratchFilesMade(s *Server) int64 { return s.scratch.made.Load() }
+
+func StarveSearchJobs(t testing.TB, s *Server) (release func()) {
+	t.Helper()
+	rel, ok := s.objects.TryReserve(store.MemoryBudget - searchJobBytes + 1)
+	if !ok {
+		t.Fatal("the budget is in use")
+	}
+	return sync.OnceFunc(rel)
+}

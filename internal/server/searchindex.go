@@ -1,0 +1,196 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/majorcontext/motte/api"
+	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/mtsx"
+	"github.com/majorcontext/motte/internal/search"
+	"github.com/majorcontext/motte/internal/search/trigram"
+	"github.com/majorcontext/motte/internal/searchmeta"
+	"github.com/majorcontext/motte/internal/store"
+	"github.com/majorcontext/motte/meta"
+)
+
+const (
+	searchRetryDefault = 30 * time.Second
+	searchRetryMax     = 10 * time.Minute
+	searchTipsMax      = 4096
+	searchAskAgain     = 15 * time.Minute
+)
+
+type searchTip struct {
+	asked uint64
+	at    time.Time
+	ended bool
+}
+
+type searchTips struct {
+	mu   sync.Mutex
+	seq  uint64
+	tips map[string]searchTip
+	took map[string]time.Duration
+}
+
+func searchTipKey(repo store.Repo, ref string, gen int64) string {
+	return repo.String() + "\x00" + ref + "\x00" + strconv.FormatInt(gen, 10)
+}
+
+func (t *searchTips) ask(key string, now time.Time) (first, pending bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if tip, ok := t.tips[key]; ok && (tip.ended || now.Sub(tip.at) < searchAskAgain) {
+		return false, !tip.ended
+	}
+	if t.tips == nil || len(t.tips) >= searchTipsMax {
+		t.tips = make(map[string]searchTip)
+	}
+	t.seq++
+	t.tips[key] = searchTip{asked: t.seq, at: now}
+	return true, true
+}
+
+func (t *searchTips) begin() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.seq++
+	return t.seq
+}
+
+func (t *searchTips) end(key, repo string, began uint64, took time.Duration, done bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if tip, ok := t.tips[key]; ok && began > tip.asked {
+		tip.ended = true
+		t.tips[key] = tip
+	}
+	if !done {
+		return
+	}
+	if t.took == nil || len(t.took) >= searchTipsMax {
+		t.took = make(map[string]time.Duration)
+	}
+	t.took[repo] = took
+}
+
+func (t *searchTips) retryAfter(repo string) int {
+	t.mu.Lock()
+	d, ok := t.took[repo]
+	t.mu.Unlock()
+	if !ok {
+		d = searchRetryDefault
+	}
+	return int(min(max(d, time.Second), searchRetryMax).Round(time.Second) / time.Second)
+}
+
+func (s *Server) searchRefs() []string { return slices.Sorted(maps.Keys(s.walkRefs)) }
+
+func (s *Server) searchIndexOf(ctx context.Context, repo store.Repo, tree gitpack.SHA) (*trigram.Index, trigram.State, error) {
+	pub := &searchmeta.Publisher{Meta: s.index, Repo: repo.String(), Clock: s.clock}
+	for _, ref := range s.searchRefs() {
+		st, err := pub.Load(ctx, ref)
+		if errors.Is(err, mtsx.ErrCorrupt) {
+			s.logger.WarnContext(ctx, "a search state failed its check; the request does not read it", "repo", repo.String(), "ref", ref, "error", err.Error())
+			continue
+		}
+		if err != nil {
+			return nil, trigram.State{}, err
+		}
+		if st.Generation == 0 || st.Tree != tree.String() {
+			continue
+		}
+		b, err := s.objects.RepoBucket(repo)
+		if err != nil {
+			return nil, trigram.State{}, err
+		}
+		return &trigram.Index{Store: b}, st, nil
+	}
+	return nil, trigram.State{}, nil
+}
+
+func (s *Server) askSearchJob(ctx context.Context, repo store.Repo, commit gitpack.SHA) (bool, error) {
+	for _, name := range s.searchRefs() {
+		ref, err := s.index.Ref(ctx, repo.String(), name)
+		if errors.Is(err, meta.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if ref.Commit != commit.String() {
+			continue
+		}
+		first, pending := s.tips.ask(searchTipKey(repo, name, ref.Generation), s.clock.Now())
+		if first {
+			s.objects.KeepWalk(repo, name, ref.Generation, commit)
+		}
+		return pending, nil
+	}
+	return false, nil
+}
+
+func (s *Server) unindexed(ctx context.Context, repo store.Repo, commit gitpack.SHA, msg string) error {
+	pending, err := s.askSearchJob(ctx, repo, commit)
+	if err != nil {
+		return err
+	}
+	if !pending {
+		return &searchFailure{code: api.CodeSearchUnindexed, msg: msg, det: map[string]any{"state": "absent"}}
+	}
+	retry := s.tips.retryAfter(repo.String())
+	return &searchFailure{code: api.CodeSearchUnindexed, msg: msg, det: map[string]any{"state": "building", "retry_after_s": retry}, retry: retry}
+}
+
+type countedBlobs struct {
+	src   search.Blobs
+	bytes *int64
+}
+
+func (b countedBlobs) Blobs(ctx context.Context, ids []string, fn func(int, []byte) error) error {
+	return b.src.Blobs(ctx, ids, func(i int, data []byte) error {
+		*b.bytes += int64(len(data))
+		return fn(i, data)
+	})
+}
+
+type searchMetrics struct {
+	answers  *prometheus.CounterVec
+	verified *prometheus.CounterVec
+	bytes    *prometheus.CounterVec
+	seconds  *prometheus.HistogramVec
+}
+
+func newSearchMetrics(r *prometheus.Registry) *searchMetrics {
+	m := &searchMetrics{
+		answers:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_search_answers_total", Help: "Answers of the search route, by the source of their candidates."}, []string{"source"}),
+		verified: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_search_verified_files_total", Help: "Candidate files that the search route verified, by the source of the candidates."}, []string{"source"}),
+		bytes:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_search_verified_bytes_total", Help: "Blob bytes that the search route read to verify candidates, by the source of the candidates."}, []string{"source"}),
+		seconds:  prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "motte_search_duration_seconds", Help: "Time of the answers of the search route, by the source of their candidates.", Buckets: []float64{0.01, 0.025, 0.05, 0.1, 0.2, 0.3, 0.45, 0.6, 1, 2.5, 5, 10}}, []string{"source"}),
+	}
+	for _, src := range []string{"index", "scan"} {
+		m.answers.WithLabelValues(src)
+		m.verified.WithLabelValues(src)
+		m.bytes.WithLabelValues(src)
+	}
+	r.MustRegister(m.answers, m.verified, m.bytes, m.seconds)
+	return m
+}
+
+func (m *searchMetrics) observe(src string, verified int, bytes int64, took time.Duration) {
+	if m == nil {
+		return
+	}
+	m.answers.WithLabelValues(src).Inc()
+	m.verified.WithLabelValues(src).Add(float64(verified))
+	m.bytes.WithLabelValues(src).Add(float64(bytes))
+	m.seconds.WithLabelValues(src).Observe(took.Seconds())
+}

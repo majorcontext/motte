@@ -33,6 +33,8 @@ var (
 )
 
 func (s *Server) indexSearch(ctx context.Context, repo store.Repo, ref string, gen int64, tip gitpack.SHA) {
+	began, start, done := s.tips.begin(), s.clock.Now(), false
+	defer func() { s.tips.end(searchTipKey(repo, ref, gen), repo.String(), began, s.clock.Since(start), done) }()
 	release, ok := s.objects.TryReserve(searchJobBytes)
 	if !ok {
 		return
@@ -53,9 +55,11 @@ func (s *Server) indexSearch(ctx context.Context, repo store.Repo, ref string, g
 	defer scratch.remove()
 	jctx, cancel := clock.WithTimeout(ctx, s.clock, trigram.DefaultDeadline)
 	defer cancel()
-	if err := s.runSearchJob(jctx, repo, ref, gen, tip, scratch); err != nil {
+	err = s.runSearchJob(jctx, repo, ref, gen, tip, scratch)
+	if err != nil {
 		s.logger.DebugContext(ctx, "search index job ended", "repo", repo.String(), "ref", ref, "error", err.Error())
 	}
+	done = err == nil
 }
 
 func (s *Server) runSearchJob(ctx context.Context, repo store.Repo, ref string, gen int64, tip gitpack.SHA, scratch *jobScratch) error {

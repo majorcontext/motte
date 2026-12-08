@@ -5,14 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/majorcontext/motte/api"
+	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/clock"
 	"github.com/majorcontext/motte/internal/gitpack"
+	"github.com/majorcontext/motte/internal/mtsx"
 	"github.com/majorcontext/motte/internal/search"
 	"github.com/majorcontext/motte/internal/search/scan"
+	"github.com/majorcontext/motte/internal/search/trigram"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/internal/treeindex"
 )
@@ -185,9 +189,10 @@ func (b searchBlobs) Blobs(ctx context.Context, ids []string, fn func(int, []byt
 }
 
 type searchFailure struct {
-	code api.Code
-	msg  string
-	det  map[string]any
+	code  api.Code
+	msg   string
+	det   map[string]any
+	retry int
 }
 
 func (f *searchFailure) Error() string { return f.msg }
@@ -258,7 +263,7 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 		hold.drop()
 		hold.need = 0
 		if need > store.MemoryBudget {
-			err = &searchFailure{api.CodeSearchUnindexed, "the tree needs more memory than the service has to scan it", map[string]any{"state": "absent"}}
+			err = s.unindexed(ctx, c.repo, commit, "the tree needs more memory than the service has to scan it")
 			break
 		}
 		if err = hold.take(ctx, need); err != nil {
@@ -268,6 +273,9 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 	var fail *searchFailure
 	switch {
 	case errors.As(err, &fail):
+		if fail.retry > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(fail.retry))
+		}
 		s.writeError(w, fail.code, fail.msg, fail.det)
 		return nil
 	case errors.Is(err, errSearchMore):
@@ -301,6 +309,17 @@ func (s *Server) searchOnce(ctx context.Context, c call, commit gitpack.SHA, sre
 	if err != nil {
 		return api.SearchResponse{}, err
 	}
+	six, st, err := s.searchIndexOf(ctx, c.repo, info.Tree)
+	if err != nil {
+		return api.SearchResponse{}, err
+	}
+	if six != nil {
+		out, opened, err := s.searchIndexed(ctx, c, commit, info.Tree, six, st, sreq, hold, base, grow, &peak, deadline)
+		if opened || !errors.Is(err, mtsx.ErrCorrupt) && !errors.Is(err, bucket.ErrNotFound) {
+			return out, err
+		}
+		s.logger.WarnContext(ctx, "a search index failed its check; the request scans", "repo", c.repo.String(), "error", err.Error())
+	}
 	idle := func() {
 		hold.resume = max(hold.resume, hold.held)
 		hold.drop()
@@ -323,7 +342,7 @@ func (s *Server) searchOnce(ctx context.Context, c call, commit gitpack.SHA, sre
 		if len(has) == 1 && !has[0] {
 			return api.SearchResponse{}, store.ErrNotFound
 		}
-		return api.SearchResponse{}, &searchFailure{api.CodeSearchUnindexed, "the tree has no index: it is too large, or the repository lacks one of its trees", map[string]any{"state": "absent"}}
+		return api.SearchResponse{}, &searchFailure{code: api.CodeSearchUnindexed, msg: "the tree has no index: it is too large, or the repository lacks one of its trees", det: map[string]any{"state": "absent"}}
 	}
 	if err != nil {
 		return api.SearchResponse{}, err
@@ -348,20 +367,60 @@ func (s *Server) searchOnce(ctx context.Context, c call, commit gitpack.SHA, sre
 	}
 	files, longest := countFiles(trees, info.Tree)
 	if files > s.limits.SearchFiles || longest > searchPathMax {
-		return api.SearchResponse{}, &searchFailure{api.CodeSearchUnindexed, fmt.Sprintf("the tree has %d files, the longest path has %d bytes, and it has no index; a scan reads at most %d files with paths of at most %d bytes", files, longest, s.limits.SearchFiles, searchPathMax), map[string]any{"state": "absent"}}
+		return api.SearchResponse{}, s.unindexed(ctx, c.repo, commit, fmt.Sprintf("the tree has %d files, the longest path has %d bytes, and it has no index; a scan reads at most %d files with paths of at most %d bytes", files, longest, s.limits.SearchFiles, searchPathMax))
+	}
+	if _, err := s.askSearchJob(ctx, c.repo, commit); err != nil {
+		return api.SearchResponse{}, err
 	}
 	stream, err := scan.New(newSearchPaths(trees, info.Tree)).Candidates(ctx, info.Tree.String(), q)
 	if err != nil {
 		return api.SearchResponse{}, err
 	}
-	res, err := search.Verify(ctx, searchBlobs{s: s, repo: c.repo}, s.clock, stream, q, deadline)
+	return s.verifySearch(ctx, c, commit, info.Tree, "", stream, q, deadline)
+}
+
+func (s *Server) searchIndexed(ctx context.Context, c call, commit, tree gitpack.SHA, ix *trigram.Index, st trigram.State, sreq search.Request, hold *searchHold, base int64, grow func(int64) error, peak *int64, deadline time.Time) (api.SearchResponse, bool, error) {
+	var held int64
+	ix.Charge = func(n int64) error {
+		if n > 0 {
+			if err := grow(base + held + n); err != nil {
+				return err
+			}
+		}
+		held = max(held+n, 0)
+		return nil
+	}
+	q, err := search.Compile(sreq)
+	if err != nil {
+		return api.SearchResponse{}, true, err
+	}
+	stream, err := ix.CandidatesOf(ctx, st, q)
+	if err != nil {
+		return api.SearchResponse{}, false, err
+	}
+	if err := hold.grow(*peak + searchAnswerBytes + searchBlobBound); err != nil {
+		stream.Close()
+		return api.SearchResponse{}, true, err
+	}
+	out, err := s.verifySearch(ctx, c, commit, tree, st.Tree, stream, q, deadline)
+	return out, true, err
+}
+
+func (s *Server) verifySearch(ctx context.Context, c call, commit, tree gitpack.SHA, indexTree string, stream search.Stream, q *search.Query, deadline time.Time) (api.SearchResponse, error) {
+	var read int64
+	res, err := search.Verify(ctx, countedBlobs{src: searchBlobs{s: s, repo: c.repo}, bytes: &read}, s.clock, stream, q, deadline)
 	if err != nil {
 		return api.SearchResponse{}, err
 	}
 	if res.Reason == search.ReasonDeadline && res.Verified == 0 {
-		return api.SearchResponse{}, &searchFailure{api.CodeSearchUnavailable, "the search verified no file before its deadline", nil}
+		return api.SearchResponse{}, &searchFailure{code: api.CodeSearchUnavailable, msg: "the search verified no file before its deadline"}
 	}
-	out := api.SearchResponse{Commit: commit.String(), Tree: info.Tree.String(), Files: make([]api.SearchFile, len(res.Files)), Skipped: res.Skipped, Complete: res.Complete, Reason: string(res.Reason)}
+	src := "scan"
+	if indexTree != "" {
+		src = "index"
+	}
+	s.searches.observe(src, res.Verified, read, s.clock.Now().Sub(deadline.Add(-s.limits.SearchDeadline)))
+	out := api.SearchResponse{Commit: commit.String(), Tree: tree.String(), IndexTree: indexTree, Files: make([]api.SearchFile, len(res.Files)), Skipped: res.Skipped, Complete: res.Complete, Reason: string(res.Reason)}
 	for i, f := range res.Files {
 		sf := api.SearchFile{Path: f.Path, Blob: f.Blob, LinesCut: f.LinesCut, Lines: make([]api.SearchLine, len(f.Lines))}
 		for j, l := range f.Lines {

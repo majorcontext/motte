@@ -74,6 +74,7 @@ type Server struct {
 	scratch        *scratchRoot
 	searchRunLimit int64
 	search         bool
+	tips           searchTips
 	index          meta.Store
 	objects        objects
 	bearer         authenticate
@@ -103,6 +104,7 @@ type Server struct {
 
 	requests *prometheus.CounterVec
 	latency  *prometheus.HistogramVec
+	searches *searchMetrics
 	registry *prometheus.Registry
 	mux      *http.ServeMux
 	routes   []routeScopes
@@ -179,6 +181,7 @@ func New(cfg Config) *Server {
 	s.requests = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_http_requests_total", Help: "Requests by route and status."}, []string{"route", "status"})
 	s.latency = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "motte_http_request_duration_seconds", Help: "Request time by route.", Buckets: append(slices.Clone(prometheus.DefBuckets), 30, 60, 120, 300, 600, 1800, 3600)}, []string{"route"})
 	s.registry.MustRegister(s.requests, s.latency, readLatency, readErrors)
+	s.searches = newSearchMetrics(s.registry)
 	if h, ok := cfg.Bucket.(interface{ HedgeStats() bucket.HedgeStats }); ok {
 		for _, m := range []struct {
 			name, help string
