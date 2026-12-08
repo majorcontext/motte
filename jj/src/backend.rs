@@ -189,6 +189,8 @@ pub struct NativeBackend {
     write_change_id_header: bool,
     prefetched: Mutex<HashMap<gix::ObjectId, Vec<u8>>>,
     tree_cache: Mutex<clru::CLruCache<TreeId, Tree>>,
+    bulk_trees: Mutex<BulkTrees>,
+    cold_trees: Mutex<ColdTrees>,
     commit_cache: Mutex<clru::CLruCache<CommitId, Commit>>,
 }
 
@@ -248,6 +250,24 @@ impl Debug for NativeBackend {
 }
 
 const COMMIT_CACHE: usize = 8192;
+const COLD_SIBLINGS: usize = 3;
+const TREES_BYTES: u64 = 16 << 20;
+const BULK_BYTES: usize = 64 << 20;
+const TRACKED_TREES: usize = 16384;
+
+#[derive(Default)]
+struct ColdTrees {
+    parent: HashMap<TreeId, TreeId>,
+    cold: HashSet<TreeId>,
+    children: HashMap<TreeId, usize>,
+    asked: HashSet<TreeId>,
+}
+
+#[derive(Default)]
+struct BulkTrees {
+    objects: HashMap<gix::ObjectId, Vec<u8>>,
+    bytes: usize,
+}
 
 fn cache_cap(n: usize) -> std::num::NonZeroUsize {
     std::num::NonZeroUsize::new(n).unwrap()
@@ -280,6 +300,8 @@ impl NativeBackend {
             write_change_id_header,
             prefetched: Mutex::new(HashMap::new()),
             tree_cache: Mutex::new(clru::CLruCache::new(cache_cap(16384))),
+            bulk_trees: Mutex::new(BulkTrees::default()),
+            cold_trees: Mutex::new(ColdTrees::default()),
             commit_cache: Mutex::new(clru::CLruCache::new(cache_cap(COMMIT_CACHE))),
         })
     }
@@ -420,6 +442,11 @@ impl NativeBackend {
         {
             return Ok(data);
         }
+        if want == Kind::Tree
+            && let Some(data) = self.take_bulk_tree(&oid)
+        {
+            return Ok(data);
+        }
         let (kind, data) = self
             .store
             .get(&oid)
@@ -502,6 +529,67 @@ impl NativeBackend {
                 });
             }
         });
+    }
+
+    fn take_bulk_tree(&self, oid: &gix::ObjectId) -> Option<Vec<u8>> {
+        let mut bulk = self.bulk_trees.lock().unwrap();
+        let data = bulk.objects.remove(oid)?;
+        bulk.bytes -= data.len();
+        Some(data)
+    }
+
+    /// Counts a read of a tree that no cache held, by the tree that lists it. The third distinct
+    /// tree under one parent shows a walk that fans out, and asks the daemon for all the trees
+    /// below that parent at once, so that a walk over the whole tree needs one round trip, while a
+    /// read of one path, which reads one tree under each parent, never does. A tree that two
+    /// parents list counts under the first that was parsed, so a path through shared trees can
+    /// ask once more than it needs. A daemon without the op, or a failed read, leaves the reads to
+    /// go one at a time. The state is dropped when it passes TRACKED_TREES trees.
+    fn note_cold_tree(&self, id: &TreeId) {
+        let parent = {
+            let mut cold = self.cold_trees.lock().unwrap();
+            let Some(parent) = cold.parent.get(id).cloned() else {
+                return;
+            };
+            if !cold.cold.insert(id.clone()) {
+                return;
+            }
+            let seen = cold.children.entry(parent.clone()).or_default();
+            *seen += 1;
+            if *seen < COLD_SIBLINGS || !cold.asked.insert(parent.clone()) {
+                return;
+            }
+            parent
+        };
+        let Ok(oid) = self.oid(&parent) else { return };
+        let _op = crate::trace::span("jj.trees");
+        if let Ok(Some(trees)) = self.store.trees(&oid, TREES_BYTES) {
+            let mut bulk = self.bulk_trees.lock().unwrap();
+            for (id, data) in trees {
+                if bulk.bytes + data.len() > BULK_BYTES {
+                    break;
+                }
+                bulk.bytes += data.len();
+                if let Some(old) = bulk.objects.insert(id, data) {
+                    bulk.bytes -= old.len();
+                }
+            }
+        }
+    }
+
+    fn list_children(&self, id: &TreeId, entries: &[(RepoPathComponentBuf, TreeValue)]) {
+        let mut cold = self.cold_trees.lock().unwrap();
+        for (_, value) in entries {
+            if cold.parent.len() > TRACKED_TREES {
+                *cold = ColdTrees::default();
+                return;
+            }
+            if let TreeValue::Tree(child) = value {
+                cold.parent
+                    .entry(child.clone())
+                    .or_insert_with(|| id.clone());
+            }
+        }
     }
 
     pub fn seed_commits<'a>(&self, commits: impl IntoIterator<Item = (&'a CommitId, &'a [u8])>) {
@@ -862,6 +950,15 @@ impl Backend for NativeBackend {
             return Ok(t.clone());
         }
         let _op = crate::trace::span("jj.read_tree");
+        if !self
+            .bulk_trees
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&self.oid(id)?)
+        {
+            self.note_cold_tree(id);
+        }
         let data = self.get_object(id, Kind::Tree)?;
         let git_tree = gix::objs::TreeRef::from_bytes(&data, HASH_KIND)
             .map_err(|e| to_read_err(e, "tree", id.hex()))?;
@@ -905,6 +1002,7 @@ impl Backend for NativeBackend {
         if !entries.is_sorted_by_key(|(name, _)| name) {
             entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         }
+        self.list_children(id, &entries);
         let tree = Tree::from_sorted_entries(entries);
         self.tree_cache
             .lock()

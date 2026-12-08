@@ -56,7 +56,7 @@ func (c *Cache) PrefetchTrees(ctx context.Context, root gitpack.SHA, maxEntries 
 	}
 	defer releaseSlot(treePrefetchSlots)
 	loaded := 0
-	if !c.treesCached(root) {
+	if !c.treesCached(ctx, root) {
 		out.Calls++
 		ts, err := c.firstTrees(ctx, root, maxEntries)
 		if err != nil {
@@ -72,6 +72,9 @@ func (c *Cache) PrefetchTrees(ctx context.Context, root gitpack.SHA, maxEntries 
 	for len(stack) > 0 {
 		if out.Entries >= maxEntries {
 			return out, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return out, err
 		}
 		sha := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -126,14 +129,14 @@ func (c *Cache) firstTrees(ctx context.Context, root gitpack.SHA, maxEntries int
 	return c.Store.TreeBulk(ctx, root, maxEntries)
 }
 
-func (c *Cache) treesCached(root gitpack.SHA) bool {
+func (c *Cache) treesCached(ctx context.Context, root gitpack.SHA) bool {
 	seen := map[gitpack.SHA]struct{}{root: {}}
 	stack := []gitpack.SHA{root}
 	for len(stack) > 0 {
 		sha := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		t := c.CachedTree(sha)
-		if t == nil {
+		if t == nil || ctx.Err() != nil {
 			return false
 		}
 		for _, e := range t.Entries {

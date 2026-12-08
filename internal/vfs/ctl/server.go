@@ -128,14 +128,18 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 			ans = newFailure(CodeLineTooLong, "ctl: the request line is longer than the limit")
 		case json.Unmarshal(line, &rq) != nil:
 			ans = invalid("ctl: the request is not a JSON object")
-		case rq.Op == "readblob" || rq.Op == "blobclose":
+		case rq.Op == "readblob" || rq.Op == "blobclose" || rq.Op == "trees":
 			hctx, stop := untilHangup(ctx, c)
 			ans = s.handle(hctx, state, rq)
 			stop()
 		default:
 			ans = s.handle(ctx, state, rq)
 		}
-		if enc.Encode(ans) != nil {
+		err = enc.Encode(ans)
+		if r, ok := ans.(treesAnswer); ok {
+			r.release()
+		}
+		if err != nil {
 			return
 		}
 	}
@@ -196,7 +200,7 @@ var knownOps = map[string]bool{
 	"token": true, "dirty": true, "changes": true, "stats": true, "getbatch": true, "get": true, "put": true,
 	"putbatch": true, "opheads": true, "refs": true, "swapref": true, "putop": true, "getop": true, "has": true,
 	"workspace": true, "readblob": true, "blobopen": true, "blobappend": true, "blobclose": true, "rebind": true,
-	"layerpack": true, "layerstate": true, "walk": true, "layermounts": true, "whoami": true,
+	"layerpack": true, "layerstate": true, "walk": true, "trees": true, "layermounts": true, "whoami": true,
 }
 
 func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
@@ -262,6 +266,8 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 		if st, ok := s.Store.(store.OpObjectStore); ok {
 			return serveOp(ctx, st, rq)
 		}
+	case "trees":
+		return s.trees(ctx, rq)
 	case "walk":
 		if w, ok := s.Store.(store.CommitWalker); ok {
 			return s.walk(ctx, w, rq)

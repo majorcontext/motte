@@ -66,9 +66,9 @@ count meta/d1 processes 2
 # One schema for each conformance case, with the 8 position conformance cases, the paged listing of pending lands, and the search manifest swap and its race against a collector.
 count internal/meta/postgres schemas 69
 count internal/meta/postgres processes 1
-# TestWalkAnswersACommitChainInOneReplyAndKeepsItForGet starts one more daemon.
-count internal/vfs/ctl servers 28
-count internal/vfs/ctl schemas 28
+# TestWalkAnswersACommitChainInOneReplyAndKeepsItForGet and TestTreesAnswersTheTreesBelowARootKeepsThemForGetAndStopsAtTheBound each start one more daemon.
+count internal/vfs/ctl servers 29
+count internal/vfs/ctl schemas 29
 count internal/vfs/ctl processes 1
 count internal/vfs/merged servers 20
 count internal/vfs/merged schemas 20

@@ -185,6 +185,10 @@ pub enum Request {
         sha: String,
         limit: usize,
     },
+    Trees {
+        sha: String,
+        max_size: u64,
+    },
 }
 
 impl Request {

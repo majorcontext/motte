@@ -9,6 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use common::{FakeDaemon, Fixture, UNSET, Workspace, collector};
 use gix::objs::Kind;
+use jj_lib::backend::Backend as _;
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use motte_jj::ctl::hash_object;
@@ -977,4 +978,98 @@ fn a_walk_that_answers_another_history_or_a_commit_twice_fails_init() {
     assert!(text.contains("wrong walk"), "{text}");
     let text = init_against_a_bad_walk(|st| st.walk_repeats = true);
     assert!(text.contains("answered twice"), "{text}");
+}
+
+fn wide_reads(unsupported: bool, args: &[&str]) -> (u64, u64, String) {
+    let f = Fixture::new();
+    if unsupported {
+        f.daemon
+            .state
+            .lock()
+            .unwrap()
+            .unsupported
+            .insert("trees".into());
+    }
+    let owned: Vec<(String, String)> = (0..30)
+        .map(|i| (format!("d{i}/f"), i.to_string()))
+        .chain([("x/x/x/x/x/x/f".into(), "9".into())])
+        .collect();
+    let files: BTreeMap<&str, &str> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let ws = f.workspace(&files, &NATIVE);
+    let (gets, trees) = (f.daemon.ops("get"), f.daemon.ops("trees"));
+    let mut full = vec!["file", args[0], "-r", &ws.commit, "--ignore-working-copy"];
+    full.extend(&args[1..]);
+    let out = f.jj(&ws.mount, &full);
+    (
+        f.daemon.ops("get") - gets,
+        f.daemon.ops("trees") - trees,
+        out,
+    )
+}
+
+#[test]
+fn a_full_walk_reads_the_trees_in_one_request() {
+    let (gets, trees, out) = wide_reads(false, &["list"]);
+    assert_eq!((trees, out.lines().count()), (1, 31));
+    assert!(gets < 10, "the walk read {gets} objects one at a time");
+}
+
+#[test]
+fn a_walk_of_a_daemon_without_trees_reads_one_at_a_time() {
+    let (gets, trees, out) = wide_reads(true, &["list"]);
+    assert_eq!((trees, out.lines().count()), (1, 31));
+    assert!(gets >= 30, "the walk read only {gets} objects");
+}
+
+#[test]
+fn a_read_of_one_path_does_not_ask_for_the_trees() {
+    assert_eq!(wide_reads(false, &["show", "x/x/x/x/x/x/f"]).1, 0);
+}
+
+#[test]
+fn walks_of_two_roots_ask_for_their_own_trees() {
+    let f = Fixture::new();
+    let tree = |tag: &str| {
+        let owned: Vec<(String, String)> = (0..9)
+            .map(|i| (format!("d{i}/f"), format!("{tag}{i}")))
+            .collect();
+        f.tree(
+            &owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect(),
+        )
+    };
+    let (a, b) = (tree("a"), tree("b"));
+    f.backend.object_store().flush_deferred().unwrap();
+    let store: std::sync::Arc<dyn motte_jj::ctl::ObjectStore> =
+        std::sync::Arc::new(motte_jj::ctl::CtlClient::new(f.daemon.path()));
+    let dir = tempfile::tempdir().unwrap();
+    let cold = motte_jj::backend::NativeBackend::new(store, dir.path(), true).unwrap();
+    let read = |p: &jj_lib::repo_path::RepoPath, id: &jj_lib::backend::TreeId| {
+        pollster::block_on(cold.read_tree(p, id)).unwrap()
+    };
+    let (ta, tb) = (
+        read(jj_lib::repo_path::RepoPath::root(), &a),
+        read(jj_lib::repo_path::RepoPath::root(), &b),
+    );
+    let kids = |t: &jj_lib::backend::Tree| {
+        t.entries()
+            .filter_map(|e| match e.value() {
+                jj_lib::backend::TreeValue::Tree(id) => Some((e.name().to_owned(), id.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for (name, id) in kids(&ta).into_iter().take(3) {
+        read(&jj_lib::repo_path::RepoPath::root().join(&name), &id);
+    }
+    assert_eq!(f.daemon.ops("trees"), 1);
+    for (name, id) in kids(&tb).into_iter().take(3) {
+        read(&jj_lib::repo_path::RepoPath::root().join(&name), &id);
+    }
+    assert_eq!(f.daemon.ops("trees"), 2);
 }

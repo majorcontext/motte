@@ -290,6 +290,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         }
         "getbatch" => getbatch(st, rq),
         "walk" => walk(st, rq),
+        "trees" => trees(st, rq),
         "readblob" | "blobopen" | "blobappend" | "blobclose" => blob_op(st, rq, up),
         "opheads" => opheads(st, rq),
         "refs" | "swapref" => refs(st, rq),
@@ -398,6 +399,34 @@ fn workspace(st: &mut State, rq: &Value) -> Answer {
     st.reports
         .push((sha.to_owned(), commit.to_owned(), generation));
     Ok(json!({}))
+}
+
+fn trees(st: &State, rq: &Value) -> Answer {
+    let root = rq["sha"].as_str().unwrap_or("");
+    let max = rq["max_size"].as_u64().unwrap_or(u64::MAX);
+    let mut queue = std::collections::VecDeque::from([root.to_owned()]);
+    let (mut out, mut total) = (vec![], 0u64);
+    while let Some(id) = queue.pop_front() {
+        match st.objects.get(&id) {
+            Some((kind, data)) if kind == "tree" => {
+                total += data.len() as u64;
+                if total > max && !out.is_empty() {
+                    break;
+                }
+                let tree = gix::objs::TreeRef::from_bytes(data, gix::hash::Kind::Sha1).unwrap();
+                queue.extend(
+                    tree.entries
+                        .iter()
+                        .filter(|e| e.mode.is_tree())
+                        .map(|e| e.oid.to_string()),
+                );
+                out.push(json!({"type": "tree", "data": B64.encode(data)}));
+            }
+            None if out.is_empty() => return Err(not_found()),
+            _ => {}
+        }
+    }
+    Ok(json!({"objects": out}))
 }
 
 fn walk(st: &mut State, rq: &Value) -> Answer {

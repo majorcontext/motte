@@ -161,6 +161,9 @@ pub enum RefSwap {
     Conflict(Option<RefInfo>),
 }
 
+/// Tree objects with their names, root first.
+pub type TreeObjects = Vec<(gix::ObjectId, Vec<u8>)>;
+
 /// Raw git object storage (payloads without the `<type> <len>\0` header).
 pub trait ObjectStore: Send + Sync + Debug {
     fn get(&self, id: &gix::ObjectId) -> StoreResult<(Kind, Vec<u8>)>;
@@ -177,6 +180,12 @@ pub trait ObjectStore: Send + Sync + Debug {
     /// commits. The daemon keeps them, so a `get` of one of them is local. A daemon without the op
     /// answers `None`; it may also answer fewer commits than the history holds.
     fn walk(&self, _id: &gix::ObjectId, _limit: usize) -> StoreResult<Option<Vec<Vec<u8>>>> {
+        Ok(None)
+    }
+    /// Reads the tree `id` and the trees below it in one round trip, breadth first, at most
+    /// `max_size` bytes of tree objects (the root is always answered). A daemon without the op
+    /// answers `None`; it may answer fewer trees than the tree holds.
+    fn trees(&self, _id: &gix::ObjectId, _max_size: u64) -> StoreResult<Option<TreeObjects>> {
         Ok(None)
     }
     /// Reads up to `len` bytes of the blob from `offset`, and the size of the blob. A blob over
@@ -938,6 +947,37 @@ impl ObjectStore for CtlClient {
         check_ancestry(id, &commits)?;
         crate::trace::count(1, commits.iter().map(|c| c.len() as u64).sum());
         Ok(Some(commits))
+    }
+
+    fn trees(&self, id: &gix::ObjectId, max_size: u64) -> StoreResult<Option<TreeObjects>> {
+        #[derive(Deserialize)]
+        struct Trees {
+            objects: Vec<wire::TypeData>,
+        }
+        let req = Request::Trees {
+            sha: id.to_string(),
+            max_size,
+        };
+        let reply: Trees = match self.call_as(&req) {
+            Err(e) if e.is(&Code::UnknownOp) => return Ok(None),
+            Err(e) if e.is(&Code::NotFound) => return Err(StoreError::NotFound(id.to_string())),
+            other => other?,
+        };
+        let mut trees = Vec::with_capacity(reply.objects.len());
+        for o in reply.objects {
+            if parse_kind(&o.kind)? != Kind::Tree {
+                return Err(StoreError::Protocol("trees answered a non-tree".into()));
+            }
+            let data = decode(&o.data)?;
+            trees.push((hash_object(Kind::Tree, &data), data));
+        }
+        if trees.first().is_none_or(|(first, _)| first != id) {
+            return Err(StoreError::Protocol(
+                "trees did not answer the root first".into(),
+            ));
+        }
+        crate::trace::count(1, trees.iter().map(|(_, d)| d.len() as u64).sum());
+        Ok(Some(trees))
     }
 
     fn get(&self, id: &gix::ObjectId) -> StoreResult<(Kind, Vec<u8>)> {

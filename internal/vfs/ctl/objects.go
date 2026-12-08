@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strconv"
+	"sync/atomic"
+	"time"
 
 	"github.com/majorcontext/motte/api"
 	"github.com/majorcontext/motte/internal/gitpack"
@@ -179,4 +182,122 @@ func (s *Server) walk(ctx context.Context, w store.CommitWalker, rq request) any
 		out.Objects[i] = api.Object{Type: gitpack.Commit.String(), Data: base64.StdEncoding.EncodeToString(c.Data)}
 	}
 	return out
+}
+
+const (
+	treesReplyBytes   = 16 << 20
+	treesReplyBudget  = 96 << 20
+	treesReplyFactor  = 3
+	treesRootFloor    = 1 << 20
+	treesWait         = 3 * time.Second
+	treesEntriesBound = store.DefaultPrefetchTreeEntries
+)
+
+// treeReplies counts the bytes that the replies of trees hold in this process, whatever the number of servers.
+var treeReplies atomic.Int64
+
+// treesAnswer is the answer of trees. The server calls release after it has written the answer, so that the budget
+// covers the bytes until they leave the daemon.
+type treesAnswer struct {
+	walkAnswer
+	release func()
+}
+
+// trees answers the tree objects below one root tree in breadth-first order, each tree once, as many as fit in the
+// reply bound and at least the root, and keeps them for get. The daemon reads them with one tree index request, or
+// in bulk when the store has no index, so a client that walks a whole tree needs no store read for each directory.
+// A tree that the reply leaves out stays for get. The work is an optimisation for the client, so it is short: the
+// request fails as busy when the reply budget is taken or the prefetch takes more than treesWait, and the client
+// reads the trees one at a time. Replies share one memory budget that counts the base64 text and the encoder buffer
+// of each, and holds it until the server has written the reply.
+func (s *Server) trees(ctx context.Context, rq request) any {
+	shas, bad := parseSHAs([]string{rq.SHA})
+	if bad != nil {
+		return *bad
+	}
+	if s.Cache == nil {
+		return newFailure(CodeUnknownOp, "unknown op")
+	}
+	bound := int64(treesReplyBytes)
+	if rq.MaxSize > 0 && rq.MaxSize < bound {
+		bound = rq.MaxSize
+	}
+	held := max(bound, treesRootFloor) * treesReplyFactor
+	if treeReplies.Add(held) > treesReplyBudget {
+		treeReplies.Add(-held)
+		return newFailure(CodeBusy, "ctl: the trees replies in flight hold the memory budget")
+	}
+	done := false
+	defer func() {
+		if !done {
+			treeReplies.Add(-held)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(ctx, treesWait)
+	defer cancel()
+	if _, err := s.Cache.PrefetchTrees(ctx, shas[0], treesEntriesBound); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return newFailure(CodeBusy, "ctl: the trees prefetch is busy")
+		}
+		return storeFail(err)
+	}
+	var datas [][]byte
+	var names []gitpack.SHA
+	var total int64
+	queue := []gitpack.SHA{shas[0]}
+	seen := map[gitpack.SHA]struct{}{shas[0]: {}}
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return newFailure(CodeBusy, "ctl: the trees request ended")
+		}
+		sha := queue[0]
+		queue = queue[1:]
+		t := s.Cache.CachedTree(sha)
+		if t == nil {
+			continue
+		}
+		size := treeBytes(t.Entries)
+		if len(datas) > 0 && total+size > bound {
+			break
+		}
+		if len(datas) == 0 {
+			if need := size * treesReplyFactor; need > held {
+				if treeReplies.Add(need-held) > treesReplyBudget {
+					treeReplies.Add(-(need - held))
+					return newFailure(CodeBusy, "ctl: the trees replies in flight hold the memory budget")
+				}
+				held = need
+			}
+		}
+		data := store.EncodeTree(t.Entries)
+		if gitpack.Hash(gitpack.Tree, data) != sha {
+			continue
+		}
+		total += size
+		datas, names = append(datas, data), append(names, sha)
+		for _, e := range t.Entries {
+			if _, dup := seen[e.SHA]; e.IsDir() && !dup {
+				seen[e.SHA] = struct{}{}
+				queue = append(queue, e.SHA)
+			}
+		}
+	}
+	if len(datas) == 0 {
+		return newFailure(CodeInternal, "ctl: the root tree does not hash to its name")
+	}
+	out := walkAnswer{Objects: make([]api.Object, len(datas))}
+	for i, data := range datas {
+		s.known.add(names[i], gitpack.Tree, data)
+		out.Objects[i] = api.Object{Type: gitpack.Tree.String(), Data: base64.StdEncoding.EncodeToString(data)}
+	}
+	done = true
+	return treesAnswer{out, func() { treeReplies.Add(-held) }}
+}
+
+func treeBytes(es []store.Entry) int64 {
+	n := int64(0)
+	for _, e := range es {
+		n += int64(len(strconv.FormatUint(uint64(e.Mode), 8)) + len(e.Name) + 2 + len(e.SHA))
+	}
+	return n
 }
