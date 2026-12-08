@@ -10,9 +10,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"github.com/majorcontext/motte/internal/server/servertest"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -189,11 +191,32 @@ func TestGitOnNativeLayers(t *testing.T) {
 		"partial clone":    gitPartialClone,
 		"tags":             gitAnnotatedTags,
 		"land":             landedCommitsAreValidForGit,
+		"metrics":          gitNativeMetrics,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			fn(t, servertest.Native)
 		})
+	}
+}
+
+func gitNativeMetrics(t *testing.T, on servertest.Backend) {
+	g := servertest.NewGitEnvOn(t, on)
+	writer := g.Clone(g.WriteGrant(t, g.Text))
+	g.Commit(writer, "a.txt", "a\n")
+	g.Git(writer, true, "push", "-q", "origin", "HEAD:main")
+	g.Clone(g.ReadToken(g.Text))
+	resp, err := http.Get(g.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	for re, n := range map[string]int{`motte_native_writes_total [1-9]\d*`: 1, `motte_native_copy_objects_total [1-9]\d*`: 1, `motte_native_record_reads_total\{source="(ahead|body)"\} \d+`: 2,
+		`motte_native_corruption_detections_total 0`: 1, `motte_native_write_fallbacks_total\{reason="(objects|budget|load|cap)"\} 0`: 4} {
+		if got := len(regexp.MustCompile(`(?m)^`+re+`$`).FindAll(text, -1)); got != n {
+			t.Errorf("metrics have %d lines %s, want %d", got, re, n)
+		}
 	}
 }
 

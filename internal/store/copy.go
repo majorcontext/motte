@@ -51,6 +51,7 @@ type copyPlace struct {
 type packRef struct {
 	pk   midx.Pack
 	meta bool
+	nat  bool
 }
 
 // Copy calls fn once for each of shas, with the stored pack entry of the object when a writer can copy it as it is,
@@ -87,7 +88,7 @@ func (r *Reader) Copy(ctx context.Context, shas []gitpack.SHA, ahead int64, befo
 			i, ok := at[p.pk.FileKey()]
 			if !ok {
 				i = uint32(len(packs))
-				packs, at[p.pk.FileKey()] = append(packs, packRef{p.pk, p.meta}), i
+				packs, at[p.pk.FileKey()] = append(packs, packRef{p.pk, p.meta, p.nat}), i
 			}
 			ent := int32(-1)
 			if p.nat {
@@ -175,6 +176,10 @@ func (r *Reader) copyRuns(ctx context.Context, runs []copyRun, packs []packRef, 
 				if err == nil && int64(len(d)) != run.end-run.start {
 					err = errors.New("store: short read of a pack run")
 				}
+				if err == nil && packs[run.pack].nat {
+					r.v.s.nst.copyRuns.Add(1)
+					r.v.s.nst.copyRunBytes.Add(run.end - run.start)
+				}
 				ch <- copied{data: d, err: err}
 			}()
 		}
@@ -209,7 +214,7 @@ func (r *Reader) packReader(ref packRef) *packReader {
 func (r *Reader) copyRun(ctx context.Context, run copyRun, ref packRef, ents nativeEntries, d []byte, before func(size int64) error, fn func(gitpack.SHA, *gitpack.Raw) error, fallback *[]gitpack.SHA) error {
 	for _, o := range run.objs {
 		if o.ent >= 0 {
-			if err := copyNative(ctx, o, ents.at(o.ent), run, d, before, fn, fallback); err != nil {
+			if err := r.copyNative(ctx, o, ents.at(o.ent), run, d, before, fn, fallback); err != nil {
 				return err
 			}
 			continue
@@ -262,7 +267,7 @@ func (t *nativeEntries) add(f []placed) {
 
 func (t nativeEntries) at(i int32) npack.Entry { return t[i/placeBatch][i%placeBatch] }
 
-func copyNative(ctx context.Context, o copyPlace, e npack.Entry, run copyRun, d []byte, before func(size int64) error, fn func(gitpack.SHA, *gitpack.Raw) error, fallback *[]gitpack.SHA) error {
+func (r *Reader) copyNative(ctx context.Context, o copyPlace, e npack.Entry, run copyRun, d []byte, before func(size int64) error, fn func(gitpack.SHA, *gitpack.Raw) error, fallback *[]gitpack.SHA) error {
 	if before != nil {
 		if err := before(int64(e.Logical)); err != nil {
 			return err
@@ -270,11 +275,17 @@ func copyNative(ctx context.Context, o copyPlace, e npack.Entry, run copyRun, d 
 	}
 	body, err := npack.DecodeRecord(e, d[o.off-run.start:o.off+int64(e.Stored)-run.start])
 	if err != nil {
+		r.v.s.nst.corruptions.Add(1)
 		*fallback = append(*fallback, o.sha)
 		return nil
 	}
 	statsFrom(ctx).object(len(body), 0)
-	return fn(o.sha, &gitpack.Raw{Type: e.Kind, Size: int64(len(body)), Whole: body})
+	if err := fn(o.sha, &gitpack.Raw{Type: e.Kind, Size: int64(len(body)), Whole: body}); err != nil {
+		return err
+	}
+	r.v.s.nst.copyObjects.Add(1)
+	r.v.s.nst.copyBytes.Add(int64(len(body)))
+	return nil
 }
 
 // planCopy cuts the objects, sorted by pack and offset, into runs: objects less than spanGap apart join a run of at

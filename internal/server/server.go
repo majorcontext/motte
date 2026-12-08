@@ -341,6 +341,28 @@ func (s *Server) registerCacheMetrics() {
 	mgauge("motte_kept_walks_last_cycle", "Kept commit walks and tree indexes that the last complete prune cycle of each repository read, over the repositories.", func(m store.MaintStats) int64 { return m.KeptWalksLastCycle })
 	mcounter("motte_kept_walks_pruned_total", "Delete calls of the prune that the bucket accepted for kept commit walks and tree indexes; two replicas that delete one object both count it.", func(m store.MaintStats) int64 { return m.WalksPruned })
 	mgauge("motte_manifest_repos", "Repositories that maintenance has seen.", func(m store.MaintStats) int64 { return m.Repos })
+	mgauge("motte_manifest_native_layers_sum", "Native layers of the repositories, as maintenance last read their manifests.", func(m store.MaintStats) int64 { return m.NativeLayersSum })
+	mgauge("motte_manifest_native_layers_max", "Most native layers of one repository, as maintenance last read the manifests.", func(m store.MaintStats) int64 { return m.NativeLayersMax })
+	s.registerNativeMetrics()
+}
+
+func (s *Server) registerNativeMetrics() {
+	counter := func(name, help string, l prometheus.Labels, f func(store.NativeStats) int64) {
+		s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: name, Help: help, ConstLabels: l}, func() float64 { return float64(f(s.objects.NativeStats())) }))
+	}
+	counter("motte_native_writes_total", "Writes that stored a native layer.", nil, func(n store.NativeStats) int64 { return n.Writes })
+	counter("motte_native_write_objects_total", "Objects of the writes that stored a native layer.", nil, func(n store.NativeStats) int64 { return n.WriteObjects })
+	counter("motte_native_write_bytes_total", "Bytes of the native files that writes stored.", nil, func(n store.NativeStats) int64 { return n.WriteBytes })
+	for i, reason := range store.NativeFallbackReasons {
+		counter("motte_native_write_fallbacks_total", "Writes of a repository with native writes on that stored a git pack, by reason.", prometheus.Labels{"reason": reason}, func(n store.NativeStats) int64 { return n.Fallbacks[i] })
+	}
+	counter("motte_native_record_reads_total", "Reads of a whole native record of an object, by source: the read-ahead buffer of the request or a read of the record.", prometheus.Labels{"source": "ahead"}, func(n store.NativeStats) int64 { return n.AheadReads })
+	counter("motte_native_record_reads_total", "Reads of a whole native record of an object, by source: the read-ahead buffer of the request or a read of the record.", prometheus.Labels{"source": "body"}, func(n store.NativeStats) int64 { return n.BodyReads })
+	counter("motte_native_copy_runs_total", "Runs of native files that the pack write of a fetch read.", nil, func(n store.NativeStats) int64 { return n.CopyRuns })
+	counter("motte_native_copy_run_bytes_total", "Bytes of the runs of native files that the pack write of a fetch read.", nil, func(n store.NativeStats) int64 { return n.CopyRunBytes })
+	counter("motte_native_copy_objects_total", "Objects of native records that the pack write of a fetch got whole and deflated.", nil, func(n store.NativeStats) int64 { return n.CopyObjects })
+	counter("motte_native_copy_bytes_total", "Logical bytes of the objects of native records that the pack write of a fetch got whole.", nil, func(n store.NativeStats) int64 { return n.CopyBytes })
+	counter("motte_native_corruption_detections_total", "Damage that a read of a native layer found: a record, a missing chunk, the trailer or count of a file, or its graph region.", nil, func(n store.NativeStats) int64 { return n.Corruptions })
 }
 
 // Settle waits until the background work on commit walks that earlier requests started has ended.

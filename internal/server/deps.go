@@ -47,6 +47,7 @@ type objects interface {
 	Forget(repo store.Repo, workspaces []string)
 	CacheStats() store.CacheStats
 	MaintStats() store.MaintStats
+	NativeStats() store.NativeStats
 	GetOp(ctx context.Context, ws string, kind store.OpKind, id string) ([]byte, error)
 	PutOpLive(ctx context.Context, ws string, kind store.OpKind, id string, data []byte, live func(context.Context) error) error
 	WithRepoLock(ctx context.Context, repo store.Repo, f func() error) error

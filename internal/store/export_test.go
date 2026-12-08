@@ -164,3 +164,5 @@ const NativeFixedBytes = nativeFixedBytes
 func (s *Service) SetNativeCapForTest(n int) { s.ncap = n }
 
 func DropLayers(s *Service) { s.icache.removeIf(func(any) bool { return true }, nil) }
+
+func (r *Reader) NativeStatsForTest() NativeStats { return r.v.s.NativeStats() }

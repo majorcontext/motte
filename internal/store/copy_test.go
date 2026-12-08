@@ -168,6 +168,9 @@ func packWriteReadsFewLargeRuns(t *testing.T, w *world, tip gitpack.SHA, want ma
 		t.Fatalf("pack has %d objects, want %d", len(seen), len(want))
 	}
 	t.Logf("%d range reads while the pack is written, %d in all, %d whole and %d read with Get", writeReads, svc.CacheStats().RangeReads, objs.wholes.Load(), objs.nils.Load())
+	if st := svc.NativeStats(); total > 0 && (st.CopyObjects != objs.wholes.Load() || st.CopyRuns < 1 || st.CopyRuns > 4) {
+		t.Errorf("native copy counters %+v for %d whole objects, want them all in 1 to 4 runs", st, objs.wholes.Load())
+	}
 	if total > 0 && (svc.CacheStats().RangeReads > total || objs.nils.Load() > 2) {
 		t.Errorf("the fetch made %d range reads, want at most %d, and read %d objects with Get, want at most 2", svc.CacheStats().RangeReads, total, objs.nils.Load())
 	}

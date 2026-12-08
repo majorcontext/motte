@@ -157,6 +157,12 @@ func TestMaintenanceWorksAroundNativeLayers(t *testing.T) {
 	if after := packs(); after >= beforePacks || !slices.EqualFunc(kept, natives, func(a, b midx.Entry) bool { return fmt.Sprint(a) == fmt.Sprint(b) }) {
 		t.Errorf("%d packs before, %d after; native layers %v, want %v unchanged", beforePacks, after, kept, natives)
 	}
+	if st := w.svc.MaintStats(); st.NativeLayersMax != int64(len(natives)) || st.NativeLayersSum != int64(len(natives)) {
+		t.Errorf("native layers seen by maintenance: max %d, sum %d, want %d", st.NativeLayersMax, st.NativeLayersSum, len(natives))
+	}
+	if store.ForgetRepo(w.svc, repo); w.svc.MaintStats().NativeLayersSum != 0 {
+		t.Errorf("a forgotten repository still counts %d native layers", w.svc.MaintStats().NativeLayersSum)
+	}
 	w.reachable(w.cold())
 	for i, e := range natives {
 		if _, _, err := w.cold().Get(t.Context(), repo, gitpack.Hash(gitpack.Blob, noise(uint64(10+4*i), 100))); err != nil {
@@ -315,6 +321,9 @@ func TestCollectingANativeFileDropsItsRanges(t *testing.T) {
 	w.clock.Advance(grace + time.Minute)
 	if err := w.svc.Maintain(t.Context(), repo); err != nil {
 		t.Fatal(err)
+	}
+	if st := w.svc.MaintStats(); st.Repos != 1 || st.NativeLayersMax != 0 {
+		t.Errorf("a repository with no native layer left counts %d of them", st.NativeLayersMax)
 	}
 	if st := w.svc.CacheStats(); st.RangeCacheBytes != 0 || len(w.mem.keys()) != 0 {
 		t.Errorf("after the collection: %d bytes of ranges, files %v", st.RangeCacheBytes, w.mem.keys())

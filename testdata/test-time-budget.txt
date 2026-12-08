@@ -54,10 +54,10 @@ count internal/server servers 259
 count internal/server schemas 95
 count internal/server processes 17
 # The git interop tests have a package of their own, with the counts that they had in internal/server and one more process for its PostgreSQL cluster.
-# TestGitOnNativeLayers runs 4 git cases on a SQLite server that writes native layers: 4 servers and 42 git processes.
-count internal/server/gitinterop servers 24
+# TestGitOnNativeLayers runs 5 git cases on a SQLite server that writes native layers: 5 servers and 47 git processes.
+count internal/server/gitinterop servers 25
 count internal/server/gitinterop schemas 11
-count internal/server/gitinterop processes 210
+count internal/server/gitinterop processes 215
 count cmd/motte servers 1
 count testserver servers 9
 count cmd/motte-loadtest servers 1

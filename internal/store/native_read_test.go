@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/gitpack"
@@ -77,6 +78,13 @@ func TestARecordReadAheadSurvivesAReloadOfItsLayer(t *testing.T) {
 	if record > 0 {
 		t.Errorf("the reads after the reload made %d record reads of %d reads: the read ahead must answer them", record, len(reads.offs))
 	}
+	if st := svc.NativeStats(); st.AheadReads != 101 || st.BodyReads != 0 {
+		t.Errorf("record reads from the read ahead %d and of the body %d, want 101 and 0", st.AheadReads, st.BodyReads)
+	}
+	cold := store.New(w.mem, w.meta)
+	if _, _, err := cold.Get(t.Context(), repo, names[0]); err != nil || cold.NativeStats().BodyReads != 1 || cold.NativeStats().AheadReads != 0 {
+		t.Errorf("a read with no read ahead: %+v, %v; want one body read", cold.NativeStats(), err)
+	}
 }
 
 func TestACopyOfNativeRecordsStopsOnItsReservationAndOnDamage(t *testing.T) {
@@ -89,10 +97,16 @@ func TestACopyOfNativeRecordsStopsOnItsReservationAndOnDamage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := rd.Copy(t.Context(), names, 0, nil, func(gitpack.SHA, *gitpack.Raw) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if st := rd.NativeStatsForTest(); st.CopyRuns != 1 || st.CopyRunBytes != 20*2500 || st.CopyObjects != 21 || st.CopyBytes != 20*2500 {
+		t.Errorf("a copy of 21 contiguous records: %+v, want 1 run of %d bytes and 21 objects", st, 20*2500)
+	}
 	calls := 0
 	err = rd.Copy(t.Context(), names, 0, func(int64) error { return stop }, func(gitpack.SHA, *gitpack.Raw) error { calls++; return nil })
-	if !errors.Is(err, stop) || calls != 0 {
-		t.Errorf("a copy whose reservation fails: %v after %d objects, want the error before any object", err, calls)
+	if st := rd.NativeStatsForTest(); !errors.Is(err, stop) || calls != 0 || st.CopyObjects != 21 || st.CopyBytes != 20*2500 {
+		t.Errorf("a copy whose reservation fails: %v after %d objects, %+v; want the error before any object", err, calls, st)
 	}
 	sizes := []int{1000, 900 << 10, 1000, 900 << 10, 1000}
 	var objs []gitpack.Object
@@ -126,6 +140,7 @@ func TestACopyOfNativeRecordsStopsOnItsReservationAndOnDamage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	before := rd.NativeStatsForTest().Corruptions
 	err = rd.Copy(t.Context(), names, 0, nil, func(sha gitpack.SHA, raw *gitpack.Raw) error {
 		if raw == nil {
 			_, _, err := rd.Get(t.Context(), sha)
@@ -136,7 +151,40 @@ func TestACopyOfNativeRecordsStopsOnItsReservationAndOnDamage(t *testing.T) {
 		}
 		return nil
 	})
-	if !errors.Is(err, store.ErrInvalid) {
-		t.Errorf("a copy of a damaged record: %v, want ErrInvalid", err)
+	if n := rd.NativeStatsForTest().Corruptions - before; !errors.Is(err, store.ErrInvalid) || n != 2 {
+		t.Errorf("a copy of a damaged record: %v with %d corruptions, want ErrInvalid with 2: the copy and the read", err, n)
 	}
+}
+
+func TestACopyCountsANativeRunReadAheadOfAFailedObject(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.svc = store.New(w.mem, w.meta, store.WithNativeWrites(func(store.Repo) bool { return true }))
+	var names []gitpack.SHA
+	for i := range 2 {
+		ns, err := w.svc.PutObjects(t.Context(), repo, []gitpack.Object{blob(noise(uint64(900+i), 2500))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, ns...)
+	}
+	var bytes int64
+	for _, l := range w.manifest().Layers {
+		bytes += l.Bytes
+	}
+	if st := w.svc.NativeStats(); st.Writes != 2 || st.WriteObjects != 2 || st.WriteBytes != bytes {
+		t.Errorf("two native writes: %+v, want 2 writes of 2 objects and %d bytes", st, bytes)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		svc := store.New(w.mem, w.meta, store.WithRangeCache(0))
+		rd, err := svc.Reader(t.Context(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := errors.New("stop")
+		err = rd.Copy(t.Context(), names, 4<<20, nil, func(gitpack.SHA, *gitpack.Raw) error { synctest.Wait(); return stop })
+		if st := svc.NativeStats(); !errors.Is(err, stop) || st.CopyRuns != 2 || st.CopyRunBytes != 5000 || st.CopyObjects != 0 {
+			t.Errorf("a copy that stops at its first object after two run reads: %v, %+v; want 2 runs of 5000 bytes and no object", err, st)
+		}
+	})
 }

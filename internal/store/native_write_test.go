@@ -112,6 +112,10 @@ func TestTheNativeCapHoldsForConcurrentWriters(t *testing.T) {
 	if got := w.classes(); len(got) != 4 || strings.Count(strings.Join(got, ","), "n") != 3 {
 		t.Errorf("layer classes %q, want 3 native and 1 git", got)
 	}
+	a, b := svcs[0].NativeStats(), svcs[1].NativeStats()
+	if a.Writes+b.Writes != 1 || a.Fallbacks[3]+b.Fallbacks[3] != 1 || store.NativeFallbackReasons[3] != "cap" {
+		t.Errorf("native writes %d and cap fallbacks %d, want 1 and 1", a.Writes+b.Writes, a.Fallbacks[3]+b.Fallbacks[3])
+	}
 	conflicts := svcs[0].MaintStats().ManifestConflicts[0] + svcs[1].MaintStats().ManifestConflicts[0]
 	retired, err := w.meta.RetiredFiles(t.Context(), repo.String(), w.clock.Now(), time.Time{}, 10)
 	if err != nil || conflicts < 1 || len(retired) != 1 || !strings.HasSuffix(retired[0].Key, ".npack") {

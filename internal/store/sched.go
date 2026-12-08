@@ -344,7 +344,7 @@ compacting:
 	m, _, err := s.loadManifest(lctx, repo)
 	switch {
 	case err == nil:
-		s.seeLayers(repo, len(m.Layers))
+		s.seeLayers(repo, m.Layers)
 		res.Layers = len(m.Layers)
 	case ctx.Err() == nil:
 		yield(&s.stats.yieldTime)
