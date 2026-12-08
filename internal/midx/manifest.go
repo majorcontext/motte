@@ -30,7 +30,9 @@ type Entry struct {
 	GraphSize int64  `json:"gs,omitempty"`
 	// Sizes is the key of the size file of the layer: the inflated size of each of its records. A layer that has none
 	// has no key, and a release that does not know the field ignores it.
-	Sizes string `json:"z,omitempty"`
+	Sizes      string `json:"z,omitempty"`
+	FileSum    string `json:"fs,omitempty"`
+	TrailerSum string `json:"ts,omitempty"`
 }
 
 // The classes of a layer. Metadata is commits, trees and tags.
@@ -39,8 +41,11 @@ const (
 	ClassBlob = "b"
 	// ClassLarge is the layer of a pack that holds one blob over the in-memory limit of a read. Maintenance never merges
 	// or compacts it, because a compaction reads its packs whole.
-	ClassLarge = "l"
+	ClassLarge  = "l"
+	ClassNative = "n"
 )
+
+func (e Entry) IsNative() bool { return e.Class == ClassNative }
 
 // IsIndex reports whether the layer is the v2 index of one pack.
 func (e Entry) IsIndex() bool { return strings.HasSuffix(e.Key, ".idx") }

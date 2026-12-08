@@ -9,6 +9,7 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/majorcontext/motte/internal/midx"
+	"github.com/majorcontext/motte/internal/npack"
 )
 
 var MergeNeed = mergeNeed
@@ -149,3 +150,13 @@ func PruneFences(s *Service) int {
 	defer s.mu.Unlock()
 	return len(s.pruneGen)
 }
+
+func (s *Service) PutNativeForTest(ctx context.Context, repo Repo, objs []gitpack.Object, have func(gitpack.SHA) bool) (midx.Entry, error) {
+	return s.putNative(ctx, repo, objs, npack.WriterOptions{Have: have})
+}
+
+func (s *Service) SetNativeLoadBudgetForTest(n int64) {
+	s.nload, s.nloadMax = semaphore.NewWeighted(n), n
+}
+
+const NativeFixedBytes = nativeFixedBytes

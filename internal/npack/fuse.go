@@ -130,6 +130,7 @@ func parseFuse(b []byte) (*fuse, error) {
 		(f.segCnt+2)*f.segLen != uint64(len(body)-fuseHead) {
 		return nil, ErrCorrupt
 	}
-	f.fp = body[fuseHead:]
+	f.fp = make([]byte, len(body)-fuseHead)
+	copy(f.fp, body[fuseHead:])
 	return f, nil
 }

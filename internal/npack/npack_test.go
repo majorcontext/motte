@@ -364,3 +364,16 @@ func FuzzOpen(f *testing.F) {
 }
 
 func sha(b []byte) [32]byte { return sha256.Sum256(b) }
+
+func TestHeldBytesCountsWhatThePackKeeps(t *testing.T) {
+	t.Parallel()
+	b, info := build(t, synthetic(), npack.WriterOptions{})
+	p := open(t, b, info)
+	if err := p.LoadFilter(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f := p.FilterBytes()
+	if f == 0 || f > 2*p.Count()+64 || p.HeldBytes() != p.DirectoryBytes()/npack.FenceSize*72+f {
+		t.Errorf("held %d with a filter of %d bytes for %d objects and %d of directory", p.HeldBytes(), f, p.Count(), p.DirectoryBytes())
+	}
+}

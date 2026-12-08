@@ -122,7 +122,7 @@ func (s *Service) collectDue(ctx context.Context, repo Repo, prefix string, due 
 	}
 	done := make([]string, 0, len(taken))
 	for _, key := range taken {
-		isPack := strings.HasSuffix(key, ".pack")
+		isPack := strings.HasSuffix(key, ".pack") || strings.HasSuffix(key, ".npack")
 		if keys[key] {
 			done = append(done, key)
 			continue

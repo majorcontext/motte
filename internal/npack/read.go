@@ -5,6 +5,7 @@ import (
 	"context"
 	"sort"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -36,7 +37,8 @@ func (b Bytes) ReadRange(_ context.Context, off, n int64) ([]byte, error) {
 }
 
 type Options struct {
-	Pages *PageCache
+	Pages   *PageCache
+	Reserve func(held int64) error
 }
 
 type Pack struct {
@@ -73,6 +75,11 @@ func Open(ctx context.Context, src Source, trailerSum [32]byte, opt Options) (*P
 	t, err := parseTrailer(tb, uint64(size))
 	if err != nil {
 		return nil, err
+	}
+	if opt.Reserve != nil {
+		if err := opt.Reserve(int64(t.dirLen/FenceSize)*int64(DecodedFenceBytes) + int64(t.filterLen)); err != nil {
+			return nil, err
+		}
 	}
 	var dir []byte
 	if t.dirLen <= uint64(n-TrailerSize) {
@@ -167,9 +174,20 @@ func (p *Pack) page(ctx context.Context, i int) ([]Entry, error) {
 
 func (p *Pack) FilterBytes() int {
 	if f := p.filter.peek(); f != nil {
-		return len(f.fp)
+		return cap(f.fp)
 	}
 	return 0
+}
+
+const DecodedFenceBytes = int(unsafe.Sizeof(fence{}))
+
+func (p *Pack) HeldBytes() int {
+	return len(p.fences)*DecodedFenceBytes + p.FilterBytes() + p.GraphBytes()
+}
+
+func (p *Pack) LoadFilter(ctx context.Context) error {
+	_, err := p.mayHold(ctx, gitpack.SHA{})
+	return err
 }
 
 func (p *Pack) mayHold(ctx context.Context, oid gitpack.SHA) (bool, error) {
@@ -241,6 +259,8 @@ func (p *Pack) Record(ctx context.Context, e Entry) ([]byte, error) {
 	}
 	return b, nil
 }
+
+func (p *Pack) Body(ctx context.Context, e Entry) ([]byte, error) { return p.body(ctx, e) }
 
 func (p *Pack) body(ctx context.Context, e Entry) ([]byte, error) {
 	rec, err := p.Record(ctx, e)

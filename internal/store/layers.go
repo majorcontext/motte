@@ -30,6 +30,7 @@ type layerH struct {
 	rd    layerReader
 	il    idxLayer
 	dl    dirLayer
+	nl    nativeLayer
 }
 
 type blockKey struct {
@@ -47,6 +48,15 @@ func (s *Service) layer(ctx context.Context, prefix string, e midx.Entry) (*laye
 		s.imisses.Add(1)
 		load, cancel := context.WithTimeout(context.WithoutCancel(ctx), layerLoadTimeout)
 		defer cancel()
+		if e.IsNative() {
+			h, size, release, err := s.loadNative(load, key, e)
+			if err != nil {
+				return nil, err
+			}
+			defer release()
+			s.icache.put(key, h, size)
+			return h, nil
+		}
 		release, err := s.admitLayerRead(load, layerReadBytes(e))
 		if err != nil {
 			return nil, err
