@@ -146,6 +146,7 @@ type Reader struct {
 	keys                     []uint32
 	postOffs                 []uint64
 	cum                      []uint32
+	mem                      int64
 }
 
 func blocks(n int) int { return (n + BlockEntries - 1) / BlockEntries }
@@ -223,7 +224,16 @@ func OpenWithin(r io.ReaderAt, size int64, charge func(bytes int64) error) (*Rea
 	if err := x.parseMeta(meta, nkeys, total); err != nil {
 		return nil, err
 	}
+	x.mem = int64(metaEnd-x.tombEnd) + need
 	return x, nil
+}
+
+func (x *Reader) Footprint() int64 { return x.mem }
+
+func (x *Reader) With(r io.ReaderAt) *Reader {
+	y := *x
+	y.r = r
+	return &y
 }
 
 func takeEF[T uint32 | uint64](meta *[]byte, n int, u uint64) ([]T, error) {
@@ -359,12 +369,23 @@ func (x *Reader) Postings(tri uint32) ([]uint32, error) {
 }
 
 func (x *Reader) block(base uint64, off []uint64, firsts []string, i, total int) ([]byte, int, string, string, error) {
-	if i < 0 || i >= len(firsts) || off[i+1]-off[i] > MaxBlock {
-		return nil, 0, "", "", corrupt("block %d", i)
-	}
-	raw, err := readAt(x.r, base+off[i], off[i+1]-off[i])
+	raw, err := x.raw(base, off, firsts, i)
 	if err != nil {
 		return nil, 0, "", "", err
+	}
+	return parseBlock(raw, off, firsts, i, total)
+}
+
+func (x *Reader) raw(base uint64, off []uint64, firsts []string, i int) ([]byte, error) {
+	if i < 0 || i >= len(firsts) || off[i+1]-off[i] > MaxBlock {
+		return nil, corrupt("block %d", i)
+	}
+	return readAt(x.r, base+off[i], off[i+1]-off[i])
+}
+
+func parseBlock(raw []byte, off []uint64, firsts []string, i, total int) ([]byte, int, string, string, error) {
+	if i < 0 || i >= len(firsts) || uint64(len(raw)) != off[i+1]-off[i] {
+		return nil, 0, "", "", corrupt("block %d", i)
 	}
 	b, err := unseal(raw)
 	if err != nil {
@@ -410,7 +431,26 @@ func bounded(name string, j, n int, first, next string) error {
 }
 
 func (x *Reader) DocBlock(i int) ([]Doc, error) {
-	b, n, first, next, err := x.block(x.postEnd, x.docOff, x.docFirst, i, x.docs)
+	raw, err := x.DocBlockRaw(i)
+	if err != nil {
+		return nil, err
+	}
+	return x.ParseDocBlock(i, raw)
+}
+
+func (x *Reader) DocBlockSize(i int) int64 {
+	if i < 0 || i >= len(x.docFirst) {
+		return 0
+	}
+	return int64(x.docOff[i+1] - x.docOff[i])
+}
+
+func (x *Reader) DocBlockRaw(i int) ([]byte, error) {
+	return x.raw(x.postEnd, x.docOff, x.docFirst, i)
+}
+
+func (x *Reader) ParseDocBlock(i int, raw []byte) ([]Doc, error) {
+	b, n, first, next, err := parseBlock(raw, x.docOff, x.docFirst, i, x.docs)
 	if err != nil {
 		return nil, err
 	}

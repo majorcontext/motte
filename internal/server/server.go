@@ -24,6 +24,7 @@ import (
 	"github.com/majorcontext/motte/internal/clock"
 	"github.com/majorcontext/motte/internal/gitpack"
 	"github.com/majorcontext/motte/internal/repos"
+	"github.com/majorcontext/motte/internal/search/trigram"
 	"github.com/majorcontext/motte/internal/store"
 	"github.com/majorcontext/motte/meta"
 )
@@ -75,6 +76,7 @@ type Server struct {
 	searchRunLimit int64
 	search         bool
 	tips           searchTips
+	layerReaders   *trigram.Readers
 	index          meta.Store
 	objects        objects
 	bearer         authenticate
@@ -182,6 +184,9 @@ func New(cfg Config) *Server {
 	s.latency = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "motte_http_request_duration_seconds", Help: "Request time by route.", Buckets: append(slices.Clone(prometheus.DefBuckets), 30, 60, 120, 300, 600, 1800, 3600)}, []string{"route"})
 	s.registry.MustRegister(s.requests, s.latency, readLatency, readErrors)
 	s.searches = newSearchMetrics(s.registry)
+	if cfg.Search {
+		s.layerReaders = trigram.NewReaders(searchReaderBytes, searchRangeBytes)
+	}
 	if h, ok := cfg.Bucket.(interface{ HedgeStats() bucket.HedgeStats }); ok {
 		for _, m := range []struct {
 			name, help string

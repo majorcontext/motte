@@ -9,6 +9,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -778,4 +779,160 @@ func (b ctxBucket) CreateFrom(ctx context.Context, key string, r io.Reader) (boo
 		return false, err
 	}
 	return b.Store.CreateFrom(ctx, key, r)
+}
+
+type countingStore struct {
+	bucket.Store
+	reads  atomic.Int64
+	fail   atomic.Int64
+	failAt atomic.Int64
+	last   atomic.Int64
+	spare  int
+}
+
+var errRead = errors.New("read failed")
+
+func (c *countingStore) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	if f, r := c.fail.Load(), c.reads.Add(1); (f > 0 && r >= f) || (off > 0 && off == c.failAt.Load()) {
+		return nil, errRead
+	}
+	for l := c.last.Load(); off > l && !c.last.CompareAndSwap(l, off); l = c.last.Load() {
+	}
+	b, err := c.Store.GetRange(ctx, key, off, n)
+	if err != nil || c.spare == 0 {
+		return b, err
+	}
+	return append(make([]byte, 0, len(b)+c.spare), b...), nil
+}
+
+func TestTwoNamespacesThatNameOneKeyReadTheirOwnLayers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srcA, srcB := newSource(), newSource()
+	other := corpus(50)
+	for k, v := range other {
+		other[k] = strings.ReplaceAll(v, "alpha", "gamma")
+	}
+	treeA, treeB := srcA.add(corpus(50)), srcB.add(other)
+	storeA, storeB, pubA, pubB := mem.New(), mem.New(), &trigram.MemPublisher{}, &trigram.MemPublisher{}
+	if _, err := job(storeA, pubA, srcA, srcA).Update(ctx, treeA, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := job(storeB, pubB, srcB, srcB).Update(ctx, treeB, 1); err != nil {
+		t.Fatal(err)
+	}
+	stA, _ := pubA.Load(ctx, "main")
+	stB, _ := pubB.Load(ctx, "main")
+	data, err := storeB.Get(ctx, stB.Layers[0].Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeB.Create(ctx, stA.Layers[0].Key, data); err != nil {
+		t.Fatal(err)
+	}
+	stB.Layers[0].Key = stA.Layers[0].Key
+	if err := pubB.Swap(ctx, "main", stB.Generation, stB, nil, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	shared := trigram.NewReaders(1<<20, 1<<20)
+	agrees(t, &trigram.Index{Store: storeA, Pub: pubA, Ref: "main", Readers: shared.Within("a")}, srcA, treeA, "the first namespace")
+	agrees(t, &trigram.Index{Store: storeB, Pub: pubB, Ref: "main", Readers: shared.Within("b")}, srcB, treeB, "the second namespace")
+}
+
+func TestAWarmReaderIsChargedAsAColdOne(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	tree := src.add(corpus(50))
+	store, pub := mem.New(), &trigram.MemPublisher{}
+	if _, err := job(store, pub, src, src).Update(context.Background(), tree, 1); err != nil {
+		t.Fatal(err)
+	}
+	q, _ := search.Compile(patterns[2])
+	shared := trigram.NewReaders(1<<20, 0)
+	var held [2]int64
+	for i := range held {
+		b := &budget{limit: 1 << 30}
+		s, err := (&trigram.Index{Store: store, Pub: pub, Ref: "main", Readers: shared, Charge: b.charge}).Candidates(context.Background(), tree, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held[i] = b.held
+		s.Close()
+	}
+	if held[1] != held[0] {
+		t.Errorf("charge of a query with a cold and a warm reader: %v, want equal", held)
+	}
+}
+
+func TestCandidatesInManyBlocksAgreeAndAFailedReadAheadFailsTheQuery(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	n := 20 * mtsx.BlockEntries
+	tree := src.add(corpus(n))
+	store, pub := &countingStore{Store: mem.New()}, &trigram.MemPublisher{}
+	if _, err := job(store, pub, src, src).Update(context.Background(), tree, 1); err != nil {
+		t.Fatal(err)
+	}
+	idx := &trigram.Index{Store: store, Pub: pub, Ref: "main", Readers: trigram.NewReaders(1<<20, 0)}
+	agrees(t, idx, src, tree, "candidates in many blocks")
+	lastFile := search.Request{Pattern: fmt.Sprintf("alpha %d beta", n-1-(n-1)%7+6-7), Limit: search.MaxLimit}
+	store.last.Store(0)
+	before := store.reads.Load()
+	if res, err := answer(idx, src, tree, lastFile); err != nil || len(res.Files) != 1 {
+		t.Fatalf("the last file: %v", err)
+	}
+	reads := store.reads.Load() - before
+	store.reads.Store(0)
+	store.fail.Store(reads - 2)
+	if _, err := answer(idx, src, tree, lastFile); !errors.Is(err, errRead) {
+		t.Errorf("a failed read of a block ahead: %v, want the read error", err)
+	}
+	store.fail.Store(0)
+	store.failAt.Store(store.last.Load())
+	q, _ := search.Compile(patterns[2])
+	stream, err := idx.Candidates(context.Background(), tree, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := stream.Next(context.Background()); err != nil || len(c) == 0 {
+		t.Errorf("a window that ends before a block that fails: %d candidates, %v", len(c), err)
+	}
+	stream.Close()
+	if _, err := answer(idx, src, tree, lastFile); !errors.Is(err, errRead) {
+		t.Errorf("a query that reaches a block that fails: %v, want the read error", err)
+	}
+}
+
+func TestAQueryWithWarmCachesReadsNoLayerAgain(t *testing.T) {
+	t.Parallel()
+	src := newSource()
+	tree := src.add(corpus(50))
+	store, pub := &countingStore{Store: mem.New()}, &trigram.MemPublisher{}
+	if _, err := job(store, pub, src, src).Update(context.Background(), tree, 1); err != nil {
+		t.Fatal(err)
+	}
+	idx := &trigram.Index{Store: store, Pub: pub, Ref: "main", Readers: trigram.NewReaders(1<<20, 0)}
+	var reads [2]int64
+	for i := range reads {
+		before := store.reads.Load()
+		if _, err := answer(idx, src, tree, patterns[2]); err != nil {
+			t.Fatal(err)
+		}
+		reads[i] = store.reads.Load() - before
+	}
+	if reads[1] != reads[0]-2 {
+		t.Errorf("reads of a query with a cold and a warm reader cache: %v, want the second without the footer and the metadata", reads)
+	}
+	agrees(t, idx, src, tree, "with a warm reader cache")
+	idx.Readers = trigram.NewReaders(1<<20, 1<<20)
+	for i := range reads {
+		before := store.reads.Load()
+		if _, err := answer(idx, src, tree, patterns[2]); err != nil {
+			t.Fatal(err)
+		}
+		reads[i] = store.reads.Load() - before
+	}
+	if reads[0] == 0 || reads[1] != 0 {
+		t.Errorf("reads of a query with a cold and a warm range cache: %v, want none the second time", reads)
+	}
 }

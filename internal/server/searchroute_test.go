@@ -69,6 +69,11 @@ func TestASkippedSearchJobThenARequestThenTheIndexAnswers(t *testing.T) {
 		t.Fatalf("a request for the tip of a skipped job: %v", det)
 	}
 	e.Settle()
+	damageBlock(t, e)
+	if det := searchState409(t, e, ask()); det["state"] != "building" {
+		t.Fatalf("a request that starts a repair of the tip: %v", det)
+	}
+	e.Settle()
 	r := ask()
 	e.want(r, 200, "")
 	if r.body["index_tree"] != tree || !slices.Equal(files(r), []string{"a.go", "c.go"}) {
@@ -82,10 +87,6 @@ func TestASkippedSearchJobThenARequestThenTheIndexAnswers(t *testing.T) {
 	text, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(text), `motte_search_answers_total{source="index"} 1`) {
 		t.Errorf("the metrics count no answer from the index")
-	}
-	damageBlock(t, e)
-	if det := searchState409(t, e, ask()); det["state"] != "building" {
-		t.Errorf("a request that starts a repair of the tip: %v", det)
 	}
 }
 

@@ -27,6 +27,8 @@ const (
 	searchRetryMax     = 10 * time.Minute
 	searchTipsMax      = 4096
 	searchAskAgain     = 15 * time.Minute
+	searchReaderBytes  = 32 << 20
+	searchRangeBytes   = 32 << 20
 )
 
 type searchTip struct {
@@ -156,7 +158,7 @@ func (s *Server) searchIndexOf(ctx context.Context, repo store.Repo, tree gitpac
 		if err != nil {
 			return nil, trigram.State{}, "", err
 		}
-		return &trigram.Index{Store: b}, st, ref, nil
+		return &trigram.Index{Store: b, Readers: s.layerReaders.Within(repo.String())}, st, ref, nil
 	}
 	return nil, trigram.State{}, "", nil
 }

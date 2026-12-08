@@ -279,7 +279,7 @@ func (j *Job) merge(ctx context.Context, win window, tree string, deltas []Layer
 		return Layer{}, err
 	}
 	for i := len(deltas) - 1; i >= 0; i-- {
-		r, err := open(ctx, j.Build.Store, deltas[i], led)
+		r, err := open(ctx, j.Build.Store, deltas[i], led, nil)
 		if err != nil {
 			return Layer{}, err
 		}

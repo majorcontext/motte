@@ -5,6 +5,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"sync"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/majorcontext/motte/internal/bucket"
 	"github.com/majorcontext/motte/internal/mtsx"
@@ -16,6 +19,8 @@ const (
 	layerWindowFiles  = 512
 	layerWindowBytes  = 1 << 20
 	hiddenOverhead    = 64
+	fetchFanOut       = 16
+	readAheadBytes    = 1 << 20
 )
 
 type Index struct {
@@ -24,9 +29,11 @@ type Index struct {
 	Ref        string
 	Charge     func(int64) error
 	PostingCap int64
+	Readers    *Readers
 }
 
 type ledger struct {
+	mu     sync.Mutex
 	charge func(int64) error
 	held   int64
 }
@@ -35,6 +42,8 @@ func (l *ledger) take(n int64) error {
 	if n <= 0 {
 		return nil
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.charge != nil {
 		if err := l.charge(n); err != nil {
 			return err
@@ -45,6 +54,8 @@ func (l *ledger) take(n int64) error {
 }
 
 func (l *ledger) give(n int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	n = min(n, l.held)
 	if n <= 0 {
 		return
@@ -55,16 +66,25 @@ func (l *ledger) give(n int64) {
 	}
 }
 
-func (l *ledger) release() { l.give(l.held) }
+func (l *ledger) release() {
+	l.mu.Lock()
+	n := l.held
+	l.mu.Unlock()
+	l.give(n)
+}
 
 type readerAt struct {
 	ctx   context.Context
 	store bucket.Store
 	key   string
 	led   *ledger
+	cache *Readers
 }
 
 func (r readerAt) ReadAt(p []byte, off int64) (int, error) {
+	if r.cache.rangeOf(r.key, off, p) {
+		return len(p), nil
+	}
 	if err := r.led.take(int64(len(p))); err != nil {
 		return 0, err
 	}
@@ -73,17 +93,29 @@ func (r readerAt) ReadAt(p []byte, off int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if len(b) == len(p) {
+		r.cache.keepRange(r.key, off, b)
+	}
 	return copy(p, b), nil
 }
 
-func open(ctx context.Context, store bucket.Store, l Layer, led *ledger) (*mtsx.Reader, error) {
-	x, err := mtsx.OpenWithin(readerAt{ctx, store, l.Key, led}, l.ID.Size, led.take)
+func open(ctx context.Context, store bucket.Store, l Layer, led *ledger, cache *Readers) (*mtsx.Reader, error) {
+	at := readerAt{ctx, store, l.Key, led, cache}
+	key := cache.readerKey(l)
+	if x := cache.get(key); x != nil {
+		if err := led.take(x.Footprint()); err != nil {
+			return nil, err
+		}
+		return x.With(at), nil
+	}
+	x, err := mtsx.OpenWithin(at, l.ID.Size, led.take)
 	if err != nil {
 		return nil, err
 	}
 	if x.Identity() != l.ID {
 		return nil, fmt.Errorf("%w: layer %s is not the one that the state names", mtsx.ErrCorrupt, l.Key)
 	}
+	cache.put(key, x)
 	return x, nil
 }
 
@@ -126,9 +158,11 @@ func (x *Index) CandidatesOf(ctx context.Context, st State, q *search.Query) (se
 		return nil, err
 	}
 	led := &ledger{charge: x.Charge}
+	ctx, cancel := context.WithCancel(ctx)
 	ok := false
 	defer func() {
 		if !ok {
+			cancel()
 			led.release()
 		}
 	}()
@@ -139,7 +173,7 @@ func (x *Index) CandidatesOf(ctx context.Context, st State, q *search.Query) (se
 	readers := make([]*mtsx.Reader, len(st.Layers))
 	var err error
 	for i, l := range st.Layers {
-		if readers[i], err = open(ctx, x.Store, l, led); err != nil {
+		if readers[i], err = open(ctx, x.Store, l, led, x.Readers); err != nil {
 			return nil, err
 		}
 	}
@@ -151,28 +185,33 @@ func (x *Index) CandidatesOf(ctx context.Context, st State, q *search.Query) (se
 		return nil, err
 	}
 	var streams []search.Stream
+	wg := &sync.WaitGroup{}
 	for i := len(readers) - 1; i >= 0; i-- {
 		set, err := qr.candidates(readers[i], q.Plan())
 		if err != nil {
 			return nil, err
 		}
-		if err := led.take(mtsx.MaxBlock + layerWindowBytes); err != nil {
+		if err := led.take(mtsx.MaxBlock + layerWindowBytes + readAheadBytes); err != nil {
 			return nil, err
 		}
-		streams = append(streams, &layerStream{r: readers[i], set: set, layer: i, top: top, q: q})
+		streams = append(streams, &layerStream{r: readers[i], set: set, layer: i, top: top, q: q, wg: wg})
 	}
 	ok = true
-	return &closing{Stream: search.Merge(streams...), streams: streams, led: led}, nil
+	return &closing{Stream: search.Merge(streams...), streams: streams, led: led, cancel: cancel, wg: wg}, nil
 }
 
 type closing struct {
 	search.Stream
 	streams []search.Stream
 	led     *ledger
+	cancel  context.CancelFunc
+	wg      *sync.WaitGroup
 }
 
 func (c *closing) Close() {
 	c.Stream.Close()
+	c.cancel()
+	c.wg.Wait()
 	for _, s := range c.streams {
 		*s.(*layerStream) = layerStream{}
 	}
@@ -278,20 +317,38 @@ func (qr query) candidates(r *mtsx.Reader, plan *search.Plan) (idSet, error) {
 			qr.free(l)
 		}
 	}()
+	var fetch []sized
 	for _, s := range ts {
-		if dropped[s.t] || s.n == 0 {
-			continue
+		if !dropped[s.t] && s.n > 0 {
+			fetch = append(fetch, s)
 		}
-		if err := qr.led.take(int64(s.n)*4 + int64(s.size)); err != nil {
-			return idSet{}, err
+	}
+	got := make([][]uint32, len(fetch))
+	g := errgroup.Group{}
+	g.SetLimit(fetchFanOut)
+	for i, s := range fetch {
+		g.Go(func() error {
+			if err := qr.led.take(int64(s.n)*4 + int64(s.size)); err != nil {
+				return err
+			}
+			l, err := r.Postings(s.t)
+			qr.led.give(int64(s.size))
+			if err != nil {
+				qr.led.give(int64(s.n) * 4)
+				return err
+			}
+			got[i] = l
+			return nil
+		})
+	}
+	err := g.Wait()
+	for i, s := range fetch {
+		if got[i] != nil {
+			lists[s.t] = got[i]
 		}
-		l, err := r.Postings(s.t)
-		qr.led.give(int64(s.size))
-		if err != nil {
-			qr.led.give(int64(s.n) * 4)
-			return idSet{}, err
-		}
-		lists[s.t] = l
+	}
+	if err != nil {
+		return idSet{}, err
 	}
 	res, err := qr.eval(plan, lists, dropped)
 	if err != nil {
@@ -456,15 +513,18 @@ func (qr query) union(a, b []uint32) ([]uint32, error) {
 }
 
 type layerStream struct {
-	r     *mtsx.Reader
-	set   idSet
-	pos   int
-	layer int
-	top   map[string]int
-	q     *search.Query
-	block int
-	docs  []mtsx.Doc
-	out   []search.Candidate
+	r          *mtsx.Reader
+	set        idSet
+	pos        int
+	layer      int
+	top        map[string]int
+	q          *search.Query
+	block      int
+	docs       []mtsx.Doc
+	ahead      map[int]*pending
+	wg         *sync.WaitGroup
+	out        []search.Candidate
+	aheadBytes int64
 }
 
 func (s *layerStream) Close() {}
@@ -479,6 +539,76 @@ func (s *layerStream) next() (uint32, bool) {
 	return 0, false
 }
 
+type pending struct {
+	done chan struct{}
+	raw  []byte
+	err  error
+	n    int64
+}
+
+func (s *layerStream) prefetch() {
+	last := -1
+	for i := s.pos; len(s.ahead) < fetchFanOut && i < s.pos+fetchFanOut*mtsx.BlockEntries; i++ {
+		var id int
+		if s.set.all {
+			if i >= s.set.n {
+				return
+			}
+			id = i
+		} else {
+			if i >= len(s.set.ids) {
+				return
+			}
+			id = int(s.set.ids[i])
+		}
+		b := id / mtsx.BlockEntries
+		if b == last || (s.docs != nil && b == s.block) {
+			continue
+		}
+		last = b
+		if _, ok := s.ahead[b]; ok {
+			continue
+		}
+		n := s.r.DocBlockSize(b)
+		if s.aheadBytes+n > readAheadBytes {
+			return
+		}
+		if s.ahead == nil {
+			s.ahead = make(map[int]*pending, fetchFanOut)
+		}
+		p := &pending{done: make(chan struct{}), n: n}
+		s.ahead[b] = p
+		s.aheadBytes += n
+		r := s.r
+		s.wg.Go(func() {
+			defer close(p.done)
+			p.raw, p.err = r.DocBlockRaw(b)
+		})
+	}
+}
+
+func (s *layerStream) load(b int) error {
+	s.prefetch()
+	var docs []mtsx.Doc
+	var err error
+	if p, ok := s.ahead[b]; ok {
+		<-p.done
+		delete(s.ahead, b)
+		s.aheadBytes -= p.n
+		if p.err != nil {
+			return p.err
+		}
+		docs, err = s.r.ParseDocBlock(b, p.raw)
+	} else {
+		docs, err = s.r.DocBlock(b)
+	}
+	if err != nil {
+		return err
+	}
+	s.docs, s.block = docs, b
+	return nil
+}
+
 func (s *layerStream) Next(context.Context) ([]search.Candidate, error) {
 	s.out = s.out[:0]
 	size := 0
@@ -489,11 +619,9 @@ func (s *layerStream) Next(context.Context) ([]search.Candidate, error) {
 		}
 		b := int(id) / mtsx.BlockEntries
 		if s.docs == nil || s.block != b {
-			docs, err := s.r.DocBlock(b)
-			if err != nil {
+			if err := s.load(b); err != nil {
 				return nil, err
 			}
-			s.docs, s.block = docs, b
 		}
 		k := int(id) % mtsx.BlockEntries
 		if k >= len(s.docs) {
