@@ -2,6 +2,7 @@ package baseline
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -373,7 +374,9 @@ func (h *harness) smallRepo(ctx context.Context, svc *service, name string, extr
 	return path, nil
 }
 
-var fastMaintenance = server.CompactionConfig{Interval: 2 * time.Millisecond, Grace: time.Millisecond}
+func (f baselineFlags) maintenance() server.CompactionConfig {
+	return server.CompactionConfig{Interval: cmp.Or(f.maintainEvery, 2*time.Millisecond), Grace: time.Millisecond}
+}
 
 func compactionBacklog(ctx context.Context, h *harness, reps int) ([]measurement, error) {
 	var out []measurement
@@ -443,7 +446,7 @@ func backlogRep(ctx context.Context, f baselineFlags, i int) (measurement, error
 	t := timer{h: ih}
 	deadline := time.Now().Add(wait)
 	t.begin()
-	svc := ih.service(ctx, fastMaintenance, true)
+	svc := ih.service(ctx, f.maintenance(), true)
 	defer svc.stop()
 	for {
 		if err := ctx.Err(); err != nil {
@@ -507,7 +510,7 @@ func repoDeleteSharedBucket(ctx context.Context, h *harness, reps int) ([]measur
 }
 
 func deleteRep(ctx context.Context, h *harness, i int) (measurement, error) {
-	svc := h.service(ctx, fastMaintenance, true)
+	svc := h.service(ctx, h.f.maintenance(), true)
 	defer svc.stop()
 	path, err := h.smallRepo(ctx, svc, fmt.Sprintf("delete%d", i), 2<<20, h.f.smallPushes, false)
 	if err != nil {

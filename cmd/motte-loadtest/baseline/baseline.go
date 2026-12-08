@@ -55,6 +55,7 @@ type baselineFlags struct {
 	listen        func(http.Handler) *httptest.Server
 	backlogWait   time.Duration
 	backlogTarget *int
+	maintainEvery time.Duration
 	scenarios     []string
 }
 

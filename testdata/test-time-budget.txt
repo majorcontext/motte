@@ -25,6 +25,10 @@ package internal/vfs/ctl 15
 package e2e/macos 15
 # meta/d1 runs every conformance case through loopback HTTP to a fake D1 proxy.
 package meta/d1 12
+# The baseline tests run each scenario on a tiny corpus in parallel and are CPU bound: about 10 CPU-s under -race.
+# On a runner with one core or less, each test takes about the package time, and the default 10 s fails.
+package cmd/motte-loadtest/baseline 15
+test cmd/motte-loadtest/baseline TestBaseline 15
 
 # Measured on the ubuntu-latest go job; read the line "Calibration: ..." of that job to update it.
 calibrate 0.037

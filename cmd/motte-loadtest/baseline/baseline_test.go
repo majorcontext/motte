@@ -84,7 +84,7 @@ func TestLatencyBucketWaitsTheDrawnTimeAndHoldsAtMostSixtyFourReads(t *testing.T
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := b.Get(context.Background(), "k"); err != nil {
+			if _, err := b.GetRange(context.Background(), "k", 0, 1); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -96,6 +96,9 @@ func TestLatencyBucketWaitsTheDrawnTimeAndHoldsAtMostSixtyFourReads(t *testing.T
 	wg.Wait()
 	if peak.Load() != latencyMaxGets {
 		t.Errorf("reads in flight peaked at %d, want %d", peak.Load(), latencyMaxGets)
+	}
+	if _, err := b.Get(context.Background(), "k"); err != nil {
+		t.Fatal(err)
 	}
 	if d := time.Duration(waited.Load()); d < 100*time.Millisecond {
 		t.Errorf("a read of 10 MB waited %v, want at least the 100 ms of transfer at 100 MB/s", d)
@@ -146,7 +149,7 @@ func recordTinyReps(t *testing.T, reps int, names ...string) baselineReport {
 	if !slices.Contains(names, "large_blob_stream") {
 		blob = 0
 	}
-	f := baselineFlags{seed: 3, dirs: 3, perDir: 6, commits: 12, reps: reps, fastReps: reps, blobMiB: blob, smallPushes: 3, ballast: 3, scenarios: names, listen: countedListen(t)}
+	f := baselineFlags{seed: 3, dirs: 3, perDir: 6, commits: 12, reps: reps, fastReps: reps, blobMiB: blob, smallPushes: 3, ballast: 3, scenarios: names, listen: countedListen(t), maintainEvery: 100 * time.Millisecond}
 	rep, err := measureBaseline(context.Background(), f, scenarios())
 	if err != nil {
 		t.Fatal(err)
