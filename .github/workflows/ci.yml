@@ -106,6 +106,9 @@ jobs:
       - run: helm lint charts/motte -f charts/motte/ci/keys-secret.yaml
       - run: helm lint charts/motte -f charts/motte/ci/s3.yaml
       - run: helm template motte charts/motte -f charts/motte/ci/values.yaml > /dev/null
+      - run: helm template motte charts/motte -f charts/motte/ci/values.yaml | grep -q 'mountPath: /var/lib/motte-search'
+      - run: |
+          helm template motte charts/motte -f charts/motte/ci/values.yaml --set searchScratch.mib=0 2>&1 | grep -q 'searchScratch.mib must be'
       - run: helm template motte charts/motte -f charts/motte/ci/internal-lb.yaml > /dev/null
       - run: |
           out=$(helm template motte charts/motte -f charts/motte/ci/values.yaml)

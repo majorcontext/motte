@@ -73,10 +73,20 @@ startupProbe:
   periodSeconds: 10
   failureThreshold: 60
 
+# The ephemeral-storage request covers the search scratch volume at its default limit and 512Mi for the logs of the
+# container. A larger searchScratch.mib needs a larger request.
 resources:
   requests:
     cpu: 100m
     memory: 1866Mi
+    ephemeral-storage: 5Gi
+
+# searchScratch is the emptyDir volume at /var/lib/motte-search that MOTTE_SEARCH_SCRATCH names, because the root file
+# system is read-only. mib sets MOTTE_SEARCH_SCRATCH_MIB, the most scratch of one search index job. The size limit of the
+# volume is 2 x mib + 512 MiB and not a value: at most 2 jobs run at once, the kubelet evicts the pod when the volume
+# passes its limit, and a job checks only the free space of the file system, which does not see the limit.
+searchScratch:
+  mib: 2048
 
 nodeSelector: {}
 tolerations: []

@@ -2,6 +2,8 @@
 {{- $bucket := required "bucket.url is required" .Values.bucket.url -}}
 {{- if not (has .Values.bucket.kind (list "gcs" "s3" "fs")) }}{{ fail "bucket.kind must be gcs, s3 or fs" }}{{ end -}}
 {{- if and (eq .Values.bucket.kind "fs") (gt (int .Values.replicas) 1) }}{{ fail "bucket.kind fs needs replicas 1" }}{{ end -}}
+{{- $scratchMiB := int64 .Values.searchScratch.mib -}}
+{{- if or (kindIs "bool" .Values.searchScratch.mib) (lt $scratchMiB 1) (gt $scratchMiB 1048576) (ne (float64 $scratchMiB) (float64 .Values.searchScratch.mib)) }}{{ fail "searchScratch.mib must be a whole number of MiB from 1 to 1048576" }}{{ end -}}
 {{- $keySources := add (ternary 1 0 (not (empty .Values.trustedKeys))) (ternary 1 0 (not (empty .Values.trustedKeysConfigMap.name))) (ternary 1 0 (not (empty .Values.trustedKeysSecret.name))) -}}
 {{- if ne (int $keySources) 1 }}{{ fail "set exactly one of trustedKeys, trustedKeysConfigMap.name and trustedKeysSecret.name" }}{{ end -}}
 apiVersion: apps/v1
@@ -98,6 +100,10 @@ spec:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ . | quote }}
             {{- end }}
+            - name: MOTTE_SEARCH_SCRATCH
+              value: /var/lib/motte-search
+            - name: MOTTE_SEARCH_SCRATCH_MIB
+              value: {{ $scratchMiB | toString | quote }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -117,16 +123,21 @@ spec:
               port: http
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- if eq .Values.bucket.kind "fs" }}
           volumeMounts:
+            - name: search-scratch
+              mountPath: /var/lib/motte-search
+            {{- if eq .Values.bucket.kind "fs" }}
             - name: bucket
               mountPath: {{ $bucket | quote }}
-          {{- end }}
-      {{- if eq .Values.bucket.kind "fs" }}
+            {{- end }}
       volumes:
+        - name: search-scratch
+          emptyDir:
+            sizeLimit: {{ add (mul 2 $scratchMiB) 512 }}Mi
+        {{- if eq .Values.bucket.kind "fs" }}
         - name: bucket
           emptyDir: {}
-      {{- end }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
