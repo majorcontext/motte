@@ -225,6 +225,10 @@ func (p *Pack) Graph(ctx context.Context) (*Graph, error) {
 	})
 }
 
+func (p *Pack) GraphRegion() (off, n int64) { return int64(p.graphOff), int64(p.graphLen) }
+
+func ParseGraph(b []byte) (*Graph, error) { return parseGraph(b) }
+
 func (p *Pack) GraphBytes() int {
 	if g := p.graph.peek(); g != nil {
 		return g.Bytes()

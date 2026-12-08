@@ -39,17 +39,24 @@ type WriterOptions struct {
 }
 
 const (
-	CodecBytes   = 10 << 20
-	seenBytes    = 64
-	writeSlack   = 1 << 20
-	fuseAttempts = 64
+	CodecBytes = 10 << 20
+	seenBytes  = 64
+	writeSlack = 1 << 20
+
+	graphCommitBytes = 512
+	graphParentBytes = 256
+	fuseAttempts     = 64
 )
 
 type Plan struct {
-	entries, data, recipes, largest int64
+	entries, data, recipes, largest, commits, parents int64
 }
 
-func (p *Plan) Add(size int64) {
+func (p *Plan) Add(kind gitpack.Type, size int64) {
+	if kind == gitpack.Commit {
+		p.commits++
+		p.parents += size / 48
+	}
 	p.data += size
 	if size > ChunkSize {
 		n := int64(chunkCount(uint64(size)))
@@ -66,7 +73,14 @@ func (p *Plan) Entries() int { return int(p.entries) }
 
 func (p *Plan) FileBytes() int64 {
 	fences := (p.entries + PageEntries - 1) / PageEntries
-	return HeaderSize + p.data + p.recipes + p.entries*EntrySize + fences*FenceSize + fuseBound(int(p.entries)) + TrailerSize
+	return HeaderSize + p.data + p.recipes + p.entries*EntrySize + fences*FenceSize + fuseBound(int(p.entries)) + p.graphBytes() + TrailerSize
+}
+
+func (p *Plan) graphBytes() int64 {
+	if p.commits == 0 {
+		return 0
+	}
+	return graphHeader + (20+graphRecord)*p.commits + 24*p.parents + 32
 }
 
 func (p *Plan) WriteBytes() int64 {
@@ -78,7 +92,8 @@ func (p *Plan) WriteBytes() int64 {
 		scratch += ChunkSize
 	}
 	dir := (e+PageEntries-1)/PageEntries*FenceSize + PageEntries*EntrySize
-	return p.FileBytes() + e*(int64(unsafe.Sizeof(Entry{}))+seenBytes) + fuse + scratch + dir + writeSlack
+	graph := p.commits*graphCommitBytes + p.parents*graphParentBytes
+	return p.FileBytes() + e*(int64(unsafe.Sizeof(Entry{}))+seenBytes) + fuse + scratch + dir + graph + writeSlack
 }
 
 func zstdBound(n int64) int64 { return n + n/128 + 1024 }
@@ -116,7 +131,8 @@ func NewWriter(w io.Writer, opt WriterOptions) *Writer {
 	x := &Writer{w: w, sum: sha256.New(), idh: sha1.New(), objh: sha1.New(), hdr: make([]byte, 0, 32),
 		dig: make([]byte, 0, sha1.Size), one: make([]byte, 1), entries: make([]Entry, 0, plan.entries),
 		seen: make(map[gitpack.SHA]struct{}, plan.entries), z: make([]byte, 0, zstdBound(plan.largest)),
-		verify: make([]byte, 0, plan.largest), recipe: make([]byte, 0, plan.recipes), have: opt.Have, gen: opt.Generation,
+		verify: make([]byte, 0, plan.largest), recipe: make([]byte, 0, plan.recipes),
+		commits: make([]midx.Commit, 0, plan.commits), have: opt.Have, gen: opt.Generation,
 		filter: !opt.NoFilter, graph: !opt.NoGraph, attempt: fuseAttempts}
 	x.write(header())
 	return x
@@ -323,7 +339,7 @@ func (w *Writer) Close() (Info, error) {
 	if w.err != nil {
 		return Info{}, w.err
 	}
-	info := Info{Length: int64(w.off), TrailerSHA256: sum256(tb), Objects: len(w.entries), FilterLen: int64(filterLen)}
+	info := Info{Length: int64(w.off), TrailerSHA256: sum256(tb), Objects: len(w.entries), FilterLen: int64(filterLen), GraphLen: int64(graphLen)}
 	w.sum.Sum(info.SHA256[:0])
 	return info, nil
 }

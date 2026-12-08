@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -115,6 +116,53 @@ func TestTheNativeCapHoldsForConcurrentWriters(t *testing.T) {
 	for i := range svcs {
 		if _, _, err := cold.Get(t.Context(), repo, gitpack.Hash(gitpack.Blob, noise(uint64(30+i), 64))); err != nil {
 			t.Errorf("write %d: %v", i, err)
+		}
+	}
+}
+
+func TestNativeGraphsAnswerWalksAndADamagedOneHidesOnlyItself(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	svc := store.New(w.mem, w.meta, store.WithNativeWrites(func(store.Repo) bool { return true }))
+	tree := []byte{}
+	var tip gitpack.SHA
+	var shas []gitpack.SHA
+	for i := range 4 {
+		c := fmt.Appendf(nil, "tree %s\nparent %s\nauthor a <a> 1 +0000\ncommitter a <a> %d +0000\n\nm\n", gitpack.Hash(gitpack.Tree, tree), tip, i)
+		if _, err := svc.PutObjects(t.Context(), repo, []gitpack.Object{{Type: gitpack.Tree, Data: tree}, {Type: gitpack.Commit, Data: c}}); err != nil {
+			t.Fatal(err)
+		}
+		tip = gitpack.Hash(gitpack.Commit, c)
+		shas = append(shas, tip)
+	}
+	cold := w.cold()
+	if _, _, err := cold.Get(t.Context(), repo, shas[1]); err != nil {
+		t.Fatal(err)
+	}
+	rd, err := cold.Reader(t.Context(), repo)
+	before := cold.CacheStats().IndexResident
+	_, parents, _, ok, gerr := rd.GraphCommit(t.Context(), shas[1])
+	if err := errors.Join(err, gerr); err != nil || !ok || len(parents) != 1 || parents[0] != shas[0] || cold.CacheStats().IndexResident-before < 100 {
+		t.Fatalf("graph commit %v %v, charged %d, %v", ok, parents, cold.CacheStats().IndexResident-before, err)
+	}
+	for _, damage := range []func(){
+		func() { w.flip(".npack", shas[3][:]) },
+		func() {
+			w.mem.mu.Lock()
+			defer w.mem.mu.Unlock()
+			for k, v := range w.mem.m {
+				if strings.HasSuffix(k, ".npack") && bytes.Contains(v, shas[3][:]) {
+					v[len(v)-1] ^= 0xff
+				}
+			}
+		},
+	} {
+		damage()
+		rd, err = w.cold().Reader(t.Context(), repo)
+		for i, want := range []bool{true, true, true, false} {
+			if _, _, _, ok, gerr := rd.GraphCommit(t.Context(), shas[i]); ok != want || gerr != nil || err != nil {
+				t.Errorf("commit %d from the graph: %v, want %v (%v, %v)", i, ok, want, gerr, err)
+			}
 		}
 	}
 }

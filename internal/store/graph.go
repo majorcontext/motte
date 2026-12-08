@@ -200,22 +200,47 @@ func (s *Service) graph(ctx context.Context, prefix string, e midx.Entry) (*midx
 // graph that cannot be read, does not hold it, so the caller reads the object.
 func (v *view) graphCommit(ctx context.Context, sha gitpack.SHA) (midx.Commit, bool, error) {
 	for _, i := range graphLayers(v.layers) {
-		if _, bad := v.noGraph.Load(v.layers[i].Graph); bad {
+		id := graphID(v.layers[i])
+		if _, bad := v.noGraph.Load(id); bad {
 			continue
 		}
-		g, err := v.graphAt(ctx, i)
+		c, ok, err := v.graphLookup(ctx, i, sha)
 		if errors.Is(err, ErrNotFound) || errors.Is(err, midx.ErrCorruptGraph) {
-			v.noGraph.Store(v.layers[i].Graph, true)
+			v.noGraph.Store(id, true)
 			continue
 		}
-		if err != nil {
-			return midx.Commit{}, false, err
-		}
-		if c, ok := g.Lookup(sha); ok {
-			return c, true, nil
+		if err != nil || ok {
+			return c, ok, err
 		}
 	}
 	return midx.Commit{}, false, nil
+}
+
+func (v *view) graphLookup(ctx context.Context, i int, sha gitpack.SHA) (midx.Commit, bool, error) {
+	if v.layers[i].IsNative() {
+		g, err := v.s.nativeGraph(ctx, v.prefix, v.layers[i])
+		if err != nil {
+			return midx.Commit{}, false, err
+		}
+		c, ok := g.Commit(sha)
+		return c, ok, nil
+	}
+	g, err := v.graphAt(ctx, i)
+	if err != nil {
+		return midx.Commit{}, false, err
+	}
+	c, ok := g.Lookup(sha)
+	return c, ok, nil
+}
+
+func graphID(e midx.Entry) string {
+	if !e.IsNative() {
+		return e.Graph
+	}
+	if e.GraphSize > 0 {
+		return e.Key + "#graph"
+	}
+	return ""
 }
 
 // graphAt returns the graph of layer i of the view. The first probe of a request goes through the layer cache; the next
@@ -355,7 +380,7 @@ func graphLayers(layers []midx.Entry) []int {
 	var out []int
 	var total int64
 	for i := len(layers) - 1; i >= 0; i-- {
-		if layers[i].Graph == "" {
+		if graphID(layers[i]) == "" {
 			continue
 		}
 		if total += layers[i].GraphSize; total > maxGraphWorkingBytes {

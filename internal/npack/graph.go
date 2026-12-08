@@ -71,10 +71,10 @@ func (h *held[T]) get(ctx context.Context, load func(context.Context) (*T, error
 	}
 }
 
-func generations(cs []midx.Commit, at map[midx.SHA]int, outside func(gitpack.SHA) uint32) []uint32 {
+func generations(cs []midx.Commit, at map[midx.SHA]int, outside func(gitpack.SHA) uint32, parents int) []uint32 {
 	gen := make([]uint32, len(cs))
 	state := make([]uint8, len(cs))
-	var stack []int
+	stack := make([]int, 0, len(cs)+parents)
 	for root := range cs {
 		stack = append(stack[:0], root)
 		for len(stack) > 0 {
@@ -119,7 +119,11 @@ func buildGraph(cs []midx.Commit, outside func(gitpack.SHA) uint32) []byte {
 	for i, c := range cs {
 		at[c.SHA] = i
 	}
-	var ext []midx.SHA
+	parents := 0
+	for _, c := range cs {
+		parents += len(c.Parents)
+	}
+	ext := make([]midx.SHA, 0, parents)
 	for _, c := range cs {
 		for _, p := range c.Parents {
 			if _, ok := at[p]; !ok {
@@ -139,8 +143,8 @@ func buildGraph(cs []midx.Commit, outside func(gitpack.SHA) uint32) []byte {
 		j, _ := slices.BinarySearchFunc(ext, p, func(a, b midx.SHA) int { return bytes.Compare(a[:], b[:]) })
 		return uint32(len(cs) + j)
 	}
-	gen := generations(cs, at, outside)
-	var edges []uint32
+	gen := generations(cs, at, outside, parents)
+	edges := make([]uint32, 0, parents)
 	recs := make([]byte, graphRecord*len(cs))
 	oids := make([]byte, 0, 20*len(cs))
 	for i, c := range cs {

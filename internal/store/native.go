@@ -265,7 +265,7 @@ func (s *Service) putNativeObjects(ctx context.Context, repo Repo, objs []gitpac
 	}
 	var plan npack.Plan
 	for _, o := range objs {
-		plan.Add(int64(len(o.Data)))
+		plan.Add(o.Type, int64(len(o.Data)))
 	}
 	if plan.WriteBytes() > MemoryBudget {
 		return s.toGit(repo, "budget")
@@ -276,7 +276,7 @@ func (s *Service) putNativeObjects(ctx context.Context, repo Repo, objs []gitpac
 	}
 	defer release()
 	buf := bytes.NewBuffer(make([]byte, 0, plan.FileBytes()))
-	names, info, err := writeNative(buf, objs, npack.WriterOptions{NoGraph: true, Plan: &plan})
+	names, info, err := writeNative(buf, objs, npack.WriterOptions{Plan: &plan})
 	if err != nil {
 		return nil, false, err
 	}
@@ -333,7 +333,7 @@ func (s *Service) publishNative(ctx context.Context, repo Repo, file []byte, inf
 	if _, err := s.st.Create(ctx, prefix+"/"+key, file); err != nil {
 		return midx.Entry{}, err
 	}
-	e := midx.Entry{Key: key, Objects: info.Objects, Bytes: info.Length, Size: info.Length, Class: midx.ClassNative,
+	e := midx.Entry{Key: key, Objects: info.Objects, Bytes: info.Length, Size: info.Length, Class: midx.ClassNative, GraphSize: info.GraphLen,
 		FileSum: hex.EncodeToString(info.SHA256[:]), TrailerSum: hex.EncodeToString(info.TrailerSHA256[:])}
 	r := &manifestReq{step: stepAdd, f: func(m *midx.Manifest) (bool, error) {
 		n := 0
@@ -359,6 +359,58 @@ func (s *Service) publishNative(ctx context.Context, repo Repo, file []byte, inf
 		return midx.Entry{}, s.discard(ctx, repo, err, key)
 	}
 	return e, nil
+}
+
+func (s *Service) nativeGraph(ctx context.Context, prefix string, e midx.Entry) (*npack.Graph, error) {
+	ck := "cg|" + prefix + "/" + graphID(e)
+	if g, ok := s.icache.get(ck); ok {
+		s.ihits.Add(1)
+		return g.(*npack.Graph), nil
+	}
+	ch := s.loads.DoChan(ck, func() (any, error) {
+		s.imisses.Add(1)
+		load, cancel := context.WithTimeout(context.WithoutCancel(ctx), layerLoadTimeout)
+		defer cancel()
+		h, err := s.layer(load, prefix, e)
+		if errors.Is(err, ErrInvalid) {
+			return nil, midx.ErrCorruptGraph
+		}
+		if err != nil {
+			return nil, err
+		}
+		off, size := h.nl.p.GraphRegion()
+		n := readBudgetFactor * (size + 1)
+		switch {
+		case size != e.GraphSize || size <= 0:
+			return nil, midx.ErrCorruptGraph
+		case n > s.readBudget:
+			return nil, fmt.Errorf("%w: the graph needs more than the read budget", ErrNotFound)
+		}
+		if err := s.rflight.Acquire(load, n); err != nil {
+			return nil, err
+		}
+		defer s.rflight.Release(n)
+		data, err := s.st.GetRange(load, prefix+"/"+e.Key, off, size)
+		if err != nil {
+			return nil, mapNotFound(err)
+		}
+		g, err := npack.ParseGraph(data)
+		if err != nil || int64(len(data)) != size {
+			return nil, midx.ErrCorruptGraph
+		}
+		s.idxBytes.Add(size)
+		s.icache.put(ck, g, cap(data)+int(unsafe.Sizeof(npack.Graph{})))
+		return g, nil
+	})
+	select {
+	case r := <-ch:
+		if r.Err != nil {
+			return nil, r.Err
+		}
+		return r.Val.(*npack.Graph), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 type NativeRepo struct {
