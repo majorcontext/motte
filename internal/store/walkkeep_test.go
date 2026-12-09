@@ -29,6 +29,7 @@ func extend(t *testing.T, w *world, parents []gitpack.SHA, n, pad int) gitpack.S
 	if _, err := w.svc.PutObjects(t.Context(), repo, []gitpack.Object{o}); err != nil {
 		t.Fatal(err)
 	}
+	w.svc.WaitKept()
 	return gitpack.Hash(o.Type, o.Data)
 }
 

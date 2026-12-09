@@ -324,6 +324,12 @@ func (s *Server) registerCacheMetrics() {
 	mcounter("motte_compaction_objects_total", "Objects that compaction copied.", func(m store.MaintStats) int64 { return m.CompactObjects })
 	mcounter("motte_layer_merge_runs_total", "Merges of layers into one layer.", func(m store.MaintStats) int64 { return m.MergeRuns })
 	mcounter("motte_layer_merge_objects_total", "Records that layer merges read.", func(m store.MaintStats) int64 { return m.MergeObjects })
+	for _, t := range []struct {
+		mode string
+		of   func(store.MaintStats) int64
+	}{{"async", func(m store.MaintStats) int64 { return m.TailMergesAsync }}, {"inline", func(m store.MaintStats) int64 { return m.TailMergesInline }}} {
+		s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "motte_tail_merges_total", Help: "Writes that left a tail of layers to merge, by mode: async (the merge runs after the write returns) or inline (the tail passed the bound, and the write waits for the merge).", ConstLabels: prometheus.Labels{"mode": t.mode}}, func() float64 { return float64(t.of(s.objects.MaintStats())) }))
+	}
 	mcounter("motte_retired_files_deleted_total", "Retired pack and layer files deleted after their grace.", func(m store.MaintStats) int64 { return m.Deleted })
 	for _, y := range []struct {
 		reason string

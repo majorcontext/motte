@@ -514,9 +514,11 @@ type manifestReq struct {
 	// add is set for a write of a plain pack, which a batch may take into one layer.
 	add      *pendingAdd
 	combined bool
-	wake     chan struct{}
-	done     chan struct{}
-	err      error
+	// tail is the tail run of the manifest that the batch of the request stored.
+	tail int
+	wake chan struct{}
+	done chan struct{}
+	err  error
 }
 
 // pendingAdd is the layer of one pushed pack with the bytes of its index and its size file, so that a batch of such
@@ -654,6 +656,12 @@ func (s *Service) applyBatch(ctx context.Context, repo Repo, batch []*manifestRe
 		}
 		_, err = s.index.SwapManifest(ctx, repo.String(), gen, body)
 		s.stats.manifestSwaps[step].Add(1)
+		if err == nil {
+			tail := s.tailRun(m.Layers)
+			for _, r := range batch {
+				r.tail = tail
+			}
+		}
 		if !errors.Is(err, meta.ErrManifestStale) {
 			finish(err)
 			return
@@ -737,7 +745,7 @@ func (s *Service) addPack(ctx context.Context, repo Repo, pk midx.Pack, idx []by
 	if err := s.queueManifest(ctx, repo, r); err != nil {
 		return false, s.discard(ctx, repo, err, append(entryKeys(e), pk.FileKey(), pk.IdxKey())...)
 	}
-	s.mergeTail(ctx, repo)
+	s.afterWrite(ctx, repo, r.tail)
 	return added, nil
 }
 

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -189,12 +191,96 @@ func TestLayersStayLogarithmicAfterABurstOfConcurrentWrites(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		m, err := midx.DecodeManifest(idx.body)
+		defer svc.WaitKept()
+		row, err := idx.Manifest(t.Context(), repo.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := midx.DecodeManifest(row.Body)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(m.Layers) > 10 {
 			t.Errorf("%d layers after %d concurrent writes of one object; want at most 10 (log2 of %d is 7)", len(m.Layers), writers*rounds, writers*rounds)
 		}
+	})
+}
+
+// gateBucket holds every write of a layer file until open is closed, as a tail merge on a slow bucket.
+type gateBucket struct {
+	bucket.Store
+	open chan struct{}
+}
+
+func (b gateBucket) Create(ctx context.Context, key string, data []byte) (bool, error) {
+	if strings.HasSuffix(key, ".midx") {
+		<-b.open
+	}
+	return b.Store.Create(ctx, key, data)
+}
+
+// A write whose tail run is short returns before its tail merge ends, and a write whose tail run passes the bound
+// waits for the merge, so the tail stays bounded while the merges are slow.
+func TestAWriteWaitsForTheTailMergeOnlyWhenItsTailPassesTheBound(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		idx := &memIndex{}
+		gate := gateBucket{mem.New(), make(chan struct{})}
+		svc := store.New(gate, idx)
+		var returned atomic.Int64
+		go func() {
+			for i := range 5 {
+				if _, err := svc.PutObjects(t.Context(), repo, []gitpack.Object{{Type: gitpack.Blob, Data: fmt.Appendf(nil, "tail %d", i)}}); err != nil {
+					t.Error(err)
+				}
+				returned.Add(1)
+			}
+		}()
+		synctest.Wait()
+		if n := returned.Load(); n != 4 {
+			t.Errorf("%d writes returned while the tail merge was held, want 4: tails of 2 to 4 layers do not wait, a tail of 5 does", n)
+		}
+		close(gate.open)
+		synctest.Wait()
+		svc.WaitKept()
+		if n := returned.Load(); n != 5 {
+			t.Fatalf("%d writes returned after the merge ended, want 5", n)
+		}
+		m, err := midx.DecodeManifest(idx.body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := svc.MaintStats()
+		if len(m.Layers) != 1 || st.TailMergesAsync != 3 || st.TailMergesInline != 1 {
+			t.Errorf("%d layers, %d async and %d inline tail merges; want 1 layer, 3 async, 1 inline", len(m.Layers), st.TailMergesAsync, st.TailMergesInline)
+		}
+	})
+}
+
+// After StopKept, a write of a short tail starts no background merge, so WaitKept does not wait for one that
+// started after the stop.
+func TestAWriteAfterStopKeptStartsNoBackgroundMerge(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		gate := gateBucket{mem.New(), make(chan struct{})}
+		svc := store.New(gate, &memIndex{})
+		svc.StopKept()
+		for i := range 2 {
+			if _, err := svc.PutObjects(t.Context(), repo, []gitpack.Object{{Type: gitpack.Blob, Data: fmt.Appendf(nil, "late %d", i)}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		done := make(chan struct{})
+		go func() {
+			svc.WaitKept()
+			close(done)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Error("WaitKept waits for a background merge that started after StopKept")
+		}
+		close(gate.open)
 	})
 }

@@ -191,6 +191,7 @@ func TestAPushStoresItsPackIndexAndSizesTogetherAndItsTailMergeReadsNoSizeFile(t
 	for i := 1; i < 6; i++ {
 		push(i)
 	}
+	svc.WaitKept()
 	if w.layers() > 3 {
 		t.Fatalf("%d layers: the tail merge did not run", w.layers())
 	}

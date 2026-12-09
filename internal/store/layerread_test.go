@@ -86,6 +86,7 @@ func (w *world) damage(kp kindPack) {
 
 func (w *world) manifest() midx.Manifest {
 	w.t.Helper()
+	w.svc.WaitKept()
 	row, err := w.meta.Manifest(w.t.Context(), repo.String())
 	if err != nil {
 		w.t.Fatal(err)

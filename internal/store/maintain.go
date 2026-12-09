@@ -18,6 +18,7 @@ import (
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/midx"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -52,6 +53,7 @@ type maintStats struct {
 	yieldPrune                                yieldCounter
 	stepNanos, stepRuns                       [maintSteps]atomic.Int64
 	manifestSwaps, manifestConflicts          [manifestSteps]atomic.Int64
+	tailAsync, tailInline                     atomic.Int64
 	mu                                        sync.Mutex
 	layers                                    map[string]int
 	native                                    map[string]int
@@ -70,6 +72,7 @@ type MaintStats struct {
 	YieldPrune                                int64
 	StepNanos, StepRuns                       [maintSteps]int64
 	ManifestSwaps, ManifestConflicts          [manifestSteps]int64
+	TailMergesAsync, TailMergesInline         int64
 	Repos, LayersMax, LayersSum               int64
 	NativeLayersMax, NativeLayersSum          int64
 	OldestDue                                 time.Duration
@@ -86,6 +89,7 @@ func (s *Service) MaintStats() MaintStats {
 	for i := range maintSteps {
 		out.StepNanos[i], out.StepRuns[i] = st.stepNanos[i].Load(), st.stepRuns[i].Load()
 	}
+	out.TailMergesAsync, out.TailMergesInline = st.tailAsync.Load(), st.tailInline.Load()
 	for i := range manifestSteps {
 		out.ManifestSwaps[i], out.ManifestConflicts[i] = st.manifestSwaps[i].Load(), st.manifestConflicts[i].Load()
 	}
@@ -181,36 +185,120 @@ func (s *Service) repoLock(repo Repo) repoMutex {
 	return l.(repoMutex)
 }
 
+// tailState is the tail merge of one repository in this process: again asks the running merge to look again, and
+// running is closed when the merge that runs ends.
+type tailState struct {
+	again   atomic.Bool
+	mu      sync.Mutex
+	running chan struct{}
+}
+
+func (s *Service) tailOf(repo Repo) *tailState {
+	v, _ := s.tailAgain.LoadOrStore(repo.String(), &tailState{})
+	return v.(*tailState)
+}
+
+// afterWrite merges the tail of repo after a write that left a tail run of tail layers. A run of at most maxAsyncTail
+// layers merges after the write returns, so the write does not wait for it. A longer run merges before the write
+// returns, and waits for the tail merge of the process that runs, so a burst of writes that outruns the merges waits
+// for them. After StopKept, a short run merges nothing: the next write or maintenance merges it.
+func (s *Service) afterWrite(ctx context.Context, repo Repo, tail int) {
+	if tail < 2 {
+		return
+	}
+	mode := "async"
+	if tail > maxAsyncTail {
+		mode = "inline"
+	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int("tail_layers", tail), attribute.String("tail_merge", mode))
+	if tail > maxAsyncTail {
+		s.stats.tailInline.Add(1)
+		s.mergeTail(ctx, repo, true)
+		return
+	}
+	s.stats.tailAsync.Add(1)
+	s.preMu.Lock()
+	if s.preClosed {
+		s.preMu.Unlock()
+		return
+	}
+	s.keepers.Add(1)
+	s.preMu.Unlock()
+	go func() {
+		defer s.keepers.Done()
+		s.mergeTail(s.preCtx, repo, false)
+	}()
+}
+
+// maxAsyncTail is the longest tail run that merges after its write returns: 99 % of the tail merges of production take
+// at most 4 layers.
+const maxAsyncTail = 4
+
 // mergeTail merges the small layers at the tail of repo. It asks for a merge, and when another merge of the repo runs it
-// returns at once, because that merge looks again after it ends: it takes every request that came while it ran, and it
-// repeats after a merge that ran, because a merge can make the next run. So a burst of writes that add layers faster
-// than one merge runs still leaves the layers logarithmic, which a single try for each write did not. One call runs at
-// most maxTailMerges, so a write is not held for ever by a burst; the next write goes on. A failure leaves the layers
-// as they are, and Maintain merges them later.
-func (s *Service) mergeTail(ctx context.Context, repo Repo) {
-	v, _ := s.tailAgain.LoadOrStore(repo.String(), new(atomic.Bool))
-	again := v.(*atomic.Bool)
-	again.Store(true)
-	l := s.repoLock(repo)
-	for budget := maxTailMerges; budget > 0; {
-		if !l.tryLock() {
-			return
-		}
-		for budget > 0 && again.Swap(false) {
-			budget--
-			merged, err := s.mergeOnce(ctx, repo, inlineMaxObjects, true)
-			if err != nil {
-				break
+// returns at once, or, with wait set, waits for that merge to end, because that merge looks again after it ends: it
+// takes every request that came while it ran, and it repeats after a merge that ran, because a merge can make the
+// next run. One call runs at most maxTailMerges in all, so a write is not held for ever by a burst; the next write
+// goes on. A failure
+// leaves the layers as they are, and Maintain merges them later.
+func (s *Service) mergeTail(ctx context.Context, repo Repo, wait bool) {
+	t := s.tailOf(repo)
+	t.again.Store(true)
+	budget := maxTailMerges
+	for {
+		t.mu.Lock()
+		if ch := t.running; ch != nil {
+			t.mu.Unlock()
+			if !wait {
+				return
 			}
-			if merged {
-				again.Store(true)
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return
 			}
+			if !t.again.Load() {
+				return
+			}
+			continue
 		}
-		l.unlock()
-		if !again.Load() {
+		ch := make(chan struct{})
+		t.running = ch
+		t.mu.Unlock()
+		left := s.runTail(ctx, repo, t, &budget)
+		t.mu.Lock()
+		t.running = nil
+		close(ch)
+		more := t.again.Load()
+		t.mu.Unlock()
+		if !more || !left {
 			return
 		}
 	}
+}
+
+// runTail runs the merges that t asks for under the lock of repo, at most budget of them, and reports whether it may
+// run again: false when it spent the budget, met a failure or found the lock held.
+func (s *Service) runTail(ctx context.Context, repo Repo, t *tailState, budget *int) bool {
+	l := s.repoLock(repo)
+	if !l.tryLock() {
+		return false
+	}
+	defer l.unlock()
+	for t.again.Swap(false) {
+		if *budget == 0 {
+			t.again.Store(true)
+			return false
+		}
+		*budget--
+		merged, err := s.mergeOnce(ctx, repo, inlineMaxObjects, true)
+		if err != nil {
+			return false
+		}
+		if merged {
+			t.again.Store(true)
+		}
+	}
+	return true
 }
 
 // maxTailMerges is the most merges that one call of mergeTail runs.
@@ -333,6 +421,26 @@ func afterLastGraph(layers []midx.Entry) []midx.Entry {
 	return layers
 }
 
+func (s *Service) planMerge(layers []midx.Entry, maxObjects int) ([]midx.Entry, bool) {
+	return planByClass(layers, mergeClasses, func(class string, l []midx.Entry) (midx.Plan, bool) {
+		// The bytes rule of PlanMerge keeps small packs apart for a compaction, which a large layer never has.
+		compact := int64(CompactMaxBytes)
+		if class == midx.ClassLarge {
+			compact = math.MaxInt64
+		}
+		return midx.PlanMerge(l, maxObjects, maxFanIn, compact, s.mergePacks, tailMaxBytes)
+	})
+}
+
+// tailRun is the number of layers that a tail merge of a manifest of layers would take, or 0.
+func (s *Service) tailRun(layers []midx.Entry) int {
+	run, ok := s.planMerge(afterLastGraph(layers), inlineMaxObjects)
+	if !ok {
+		return 0
+	}
+	return len(run)
+}
+
 func (s *Service) mergeOnce(ctx context.Context, repo Repo, maxObjects int, try bool) (bool, error) {
 	m, _, err := s.loadManifest(ctx, repo)
 	if err != nil {
@@ -342,14 +450,7 @@ func (s *Service) mergeOnce(ctx context.Context, repo Repo, maxObjects int, try 
 	if try {
 		layers = afterLastGraph(layers)
 	}
-	run, ok := planByClass(layers, mergeClasses, func(class string, l []midx.Entry) (midx.Plan, bool) {
-		// The bytes rule of PlanMerge keeps small packs apart for a compaction, which a large layer never has.
-		compact := int64(CompactMaxBytes)
-		if class == midx.ClassLarge {
-			compact = math.MaxInt64
-		}
-		return midx.PlanMerge(l, maxObjects, maxFanIn, compact, s.mergePacks, tailMaxBytes)
-	})
+	run, ok := s.planMerge(layers, maxObjects)
 	if !ok {
 		return false, nil
 	}

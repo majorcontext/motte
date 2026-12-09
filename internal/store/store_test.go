@@ -143,12 +143,14 @@ func (w *world) push(objects int) {
 	if err != nil {
 		w.t.Fatal(err)
 	}
+	w.svc.WaitKept()
 	w.have = append(w.have, names...)
 	w.sent = append(w.sent, objs)
 }
 
 func (w *world) layers() int {
 	w.t.Helper()
+	w.svc.WaitKept()
 	row, err := w.meta.Manifest(w.t.Context(), repo.String())
 	if err != nil {
 		w.t.Fatal(err)
