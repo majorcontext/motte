@@ -238,3 +238,9 @@ const MidxBlockBytes = midx.BlockRecords * midx.RecordSize
 const BlockTimeout = blockTimeout
 
 func SetStreamBlockBytes(s *Service, n int64) { s.scache = newClockCache(n) }
+
+// BuildMarked reports whether a bucket read of ctx takes the read share of history builds.
+func BuildMarked(ctx context.Context) bool { return ctx.Value(historyReadsKey{}) != nil }
+
+// WithHistoryLargeBytes lowers the bound of the large frame of history answers.
+func WithHistoryLargeBytes(n int64) Option { return func(s *Service) { s.hist.large = n } }

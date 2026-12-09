@@ -78,6 +78,8 @@ type Limits struct {
 	WriteStall     time.Duration
 	SearchFiles    int
 	SearchDeadline time.Duration
+	// History bounds the builds of history packs.
+	History mstore.HistoryLimits
 }
 
 type options struct {
@@ -89,6 +91,7 @@ type options struct {
 	meta     meta.Store
 	limits   *Limits
 	search   bool
+	history  bool
 	native   bool
 	replicas int
 	faults   *Faults
@@ -132,6 +135,9 @@ func WithClock(c quartz.Clock) Option {
 }
 
 func WithSearch() Option { return func(o *options) { o.search = true } }
+
+// WithHistoryPack registers the history pack route, as MOTTE_HISTORY_PACK=on does.
+func WithHistoryPack() Option { return func(o *options) { o.history = true } }
 
 func WithSmallCommit() Option { return func(o *options) { o.small = true } }
 
@@ -202,6 +208,15 @@ func Start(t testing.TB, opts ...Option) *Server {
 			c.SmallCommit = true
 		}
 	}
+	if o.history {
+		prev := o.change
+		o.change = func(c *server.Config) {
+			if prev != nil {
+				prev(c)
+			}
+			c.HistoryPack = true
+		}
+	}
 	if o.search {
 		prev := o.change
 		o.change = func(c *server.Config) {
@@ -217,7 +232,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 			if prev != nil {
 				prev(c)
 			}
-			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall, SearchFiles: l.SearchFiles, SearchDeadline: l.SearchDeadline}
+			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall, SearchFiles: l.SearchFiles, SearchDeadline: l.SearchDeadline, History: l.History}
 		}
 	}
 	if o.meta != nil && (o.postgres || o.memory) {

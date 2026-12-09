@@ -260,11 +260,11 @@ func (s *Service) recallWalk(ctx context.Context, gen uint64, key string, start 
 // readWalk reads a range of a kept walk while it holds the read budget. It returns nil bytes when the object is gone or
 // cannot be read: the caller then walks.
 func (s *Service) readWalk(ctx context.Context, key string, off, n int64) ([]byte, error) {
-	cost := min(readBudgetFactor*n, s.readBudget)
-	if err := s.rflight.Acquire(ctx, cost); err != nil {
+	release, err := s.admitRead(ctx, readBudgetFactor*n)
+	if err != nil {
 		return nil, err
 	}
-	defer s.rflight.Release(cost)
+	defer release()
 	ctx, cancel := context.WithTimeout(ctx, blockTimeout)
 	defer cancel()
 	b, err := s.st.GetRange(ctx, key, off, n)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"compress/zlib"
 	"context"
 	"crypto/sha1"
@@ -83,6 +84,8 @@ func storeBench(args []string) error {
 	only := fl.String("only", "", "comma-separated ops to run, all when empty")
 	trace := fl.Bool("trace", false, "print the bucket reads of the first sample of each cell")
 	gcsName := fl.String("gcs", "", "a GCS bucket in place of the local file system, with no latency model")
+	dump := fl.String("history-dump", "", "write the history pack of the tip, with -history-n commits, to this file, in the wire framing of the route")
+	dumpN := fl.Int("history-n", 8, "commits of the -history-dump window")
 	keep := fl.Bool("keep", false, "keep the bucket, the meta store and the git packs of each layer count")
 	if err := fl.Parse(args); err != nil {
 		return err
@@ -120,6 +123,11 @@ func storeBench(args []string) error {
 			return err
 		}
 		w.n, w.only, w.trace = *n, onlys, *trace
+		if *dump != "" {
+			if err := w.dumpHistory(ctx, *dump, *dumpN); err != nil {
+				return err
+			}
+		}
 		st, err := w.storage(ctx, *repo)
 		if err != nil {
 			return err
@@ -536,6 +544,13 @@ func (w *storeWorld) run(ctx context.Context, walks int, skip map[string]bool) (
 			cells = append(cells, c)
 		}
 	}
+	if !skip["history"] && (len(w.only) == 0 || w.only["history"]) {
+		hc, err := w.historyCells(ctx, walks)
+		cells = append(cells, hc...)
+		if err != nil {
+			return cells, sizes, err
+		}
+	}
 	if !skip["fetch"] && (len(w.only) == 0 || w.only["fetch"]) {
 		for _, side := range []store.Repo{w.git, w.native} {
 			c, err := w.fetch(ctx, side)
@@ -754,4 +769,14 @@ func traceKey(key string) string {
 		k = k[:18] + ".." + k[len(k)-20:]
 	}
 	return k
+}
+
+func (w *storeWorld) dumpHistory(ctx context.Context, path string, n int) error {
+	svc := store.New(w.sim, w.meta)
+	defer svc.StopKept()
+	var out bytes.Buffer
+	if _, err := writeHistoryAnswer(ctx, svc, w.git, w.d.Tip, n, &out); err != nil {
+		return err
+	}
+	return os.WriteFile(path, out.Bytes(), 0o644)
 }

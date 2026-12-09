@@ -53,6 +53,9 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeObjectInvalid, "invalid object name or content", nil)
 	case errors.Is(err, store.ErrTooLarge), errors.Is(err, gitproto.ErrTooLarge):
 		s.writeError(w, api.CodeObjectTooLarge, "object too large", nil)
+	case errors.Is(err, store.ErrHistoryBusy):
+		w.Header().Set("Retry-After", retryAfterBusy)
+		s.writeError(w, api.CodeBusy, "too many history pack builds at once; read the objects one at a time or try again", nil)
 	case errors.Is(err, store.ErrBusy):
 		w.Header().Set("Retry-After", retryAfterBusy)
 		s.writeError(w, api.CodeBusy, "the repository has too many writes at once; try again", nil)

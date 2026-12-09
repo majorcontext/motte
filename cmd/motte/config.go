@@ -67,6 +67,7 @@ type config struct {
 	// walkRefs are the refs whose commit walk the service computes after each move; nil means the default branch.
 	walkRefs    []string
 	search      bool
+	historyPack bool
 	smallCommit bool
 	native      func(store.Repo) bool
 
@@ -108,6 +109,7 @@ type config struct {
 //	MOTTE_COMPACTION_GRACE     how long a retired file stays before deletion, a Go duration, default 1h
 //	MOTTE_NATIVE_PACK          experimental; off (default), on, or repos:<repo>,<repo>; the repositories whose writes make native pack layers
 //	MOTTE_SEARCH               experimental; on or off (default); on registers POST /v1/vcs/search and builds the search index
+//	MOTTE_HISTORY_PACK         experimental; on or off (default); on registers GET /v1/vcs/history-pack/{sha}
 //	MOTTE_SMALL_COMMIT         experimental; on or off (default); on registers POST /v1/vcs/commit-small and reads inline bodies; needs PostgreSQL or SQLite
 //	MOTTE_SEARCH_SCRATCH       directory of the scratch files of a search index job, default the temporary directory
 //	MOTTE_SEARCH_SCRATCH_MIB   most scratch bytes of one search index job, in MiB, default 2048
@@ -201,6 +203,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 		c.search = true
 	default:
 		return config{}, errors.New("MOTTE_SEARCH must be on or off")
+	}
+	switch getenv("MOTTE_HISTORY_PACK") {
+	case "", "off":
+	case "on":
+		c.historyPack = true
+	default:
+		return config{}, errors.New("MOTTE_HISTORY_PACK must be on or off")
 	}
 	native, err := parseNative(getenv("MOTTE_NATIVE_PACK"))
 	if err != nil {

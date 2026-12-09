@@ -164,10 +164,11 @@ func (s *Service) graph(ctx context.Context, prefix string, e midx.Entry) (*midx
 		if n > s.readBudget {
 			return nil, fmt.Errorf("%w: the graph needs more than the read budget", ErrNotFound)
 		}
-		if err := s.rflight.Acquire(load, n); err != nil {
+		release, err := s.admitRead(load, n)
+		if err != nil {
 			return nil, err
 		}
-		defer s.rflight.Release(n)
+		defer release()
 		data, err := s.st.GetRange(load, key, 0, e.GraphSize+1)
 		if err != nil {
 			return nil, mapNotFound(err)

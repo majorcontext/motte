@@ -24,6 +24,10 @@ import (
 // DefaultBudget is the time limit of one call unless WithBudget sets another.
 const DefaultBudget = 2 * time.Second
 
+// HistoryBudget is the wait for each frame of HistoryPack unless WithBudget sets another. The service sends its headers
+// after the plan of the build, which can wait 30 seconds for a slot and run for up to the 30 seconds of a build.
+const HistoryBudget = 65 * time.Second
+
 // LayerBudget bounds PutLayer, whose closure check reads every tree of the layer. It is above the default time limit
 // of the server, so the server answers first.
 const LayerBudget = 6 * time.Minute
@@ -315,7 +319,7 @@ type HistoryPack struct {
 // HistoryPack reads the history pack of the first-parent chain of commit: at most n commits, or the default of the
 // service when n is 0, ending before since when since is not empty. It calls pack with each pack of the answer, in
 // order, after the window. A call that fails after pack has seen some packs has read part of the answer only, and the
-// caller drops them. The budget of the client bounds the wait for each frame. A service without the route answers 404
+// caller drops them. HistoryBudget, or the budget that WithBudget sets, bounds the wait for each frame. A service without the route answers 404
 // or 405, and a service that has no slot for a build answers 503 with ErrBusy.
 func (c *Client) HistoryPack(ctx context.Context, commit string, n int, since string, pack func(window api.HistoryWindow, data []byte) error) (HistoryPack, error) {
 	q := url.Values{}
@@ -333,9 +337,13 @@ func (c *Client) HistoryPack(ctx context.Context, commit string, n int, since st
 	defer cancel()
 	idle := time.AfterFunc(time.Hour, cancel)
 	defer idle.Stop()
+	budget := c.budget
+	if !c.set {
+		budget = HistoryBudget
+	}
 	wait := func() {
-		if c.budget > 0 {
-			idle.Reset(c.budget)
+		if budget > 0 {
+			idle.Reset(budget)
 		} else {
 			idle.Stop()
 		}

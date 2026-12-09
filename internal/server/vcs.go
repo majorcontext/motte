@@ -67,6 +67,9 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 	if s.search {
 		s.handle(mux, "POST /v1/vcs/search", s.searchTree, reader...)
 	}
+	if s.historyPack {
+		s.handle(mux, "GET /v1/vcs/history-pack/{sha}", s.getHistoryPack, reader...)
+	}
 	if s.small != nil {
 		s.noLive["POST /v1/vcs/commit-small"] = true
 		s.handle(mux, "POST /v1/vcs/commit-small", s.commitSmall, node...)

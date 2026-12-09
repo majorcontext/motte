@@ -159,7 +159,6 @@ func (a *aheadBuf) coverKey(key string, start, end int64) []byte {
 	return nil
 }
 
-// reset drops what the buffer holds.
 func (a *aheadBuf) reset() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -239,7 +238,8 @@ func (b *packReader) cover(start, end int64) []byte {
 
 // read returns [off, end) of the pack, from the range cache when an earlier request read it. Requests that ask for one
 // range together make one bucket read, which no single request cancels. That read outlives the request that began it,
-// so it holds bytes of the service-owned read budget, not of a request, until it ends.
+// so it holds bytes of the service-owned read budget, not of a request, until it ends. A history build reads its
+// ranges in flights of its own, so a request never waits behind the read share of builds.
 func (b *packReader) read(ctx context.Context, off, end int64) ([]byte, error) {
 	k := rangeKey{b.key, off, end}
 	d, hit := b.svc.rcache.get(k)
@@ -248,7 +248,14 @@ func (b *packReader) read(ctx context.Context, off, end int64) ([]byte, error) {
 		return d, nil
 	}
 	svc, st := b.svc, b.st
-	ch := svc.shared(ctx, fmt.Sprintf("range|%s|%d|%d", b.key, off, end), blockTimeout, func(load context.Context) (any, error) { return svc.loadRange(load, st, k) })
+	build := ctx.Value(historyReadsKey{})
+	flight := "range|"
+	if build != nil {
+		flight = "build-range|"
+	}
+	ch := svc.shared(ctx, fmt.Sprintf("%s%s|%d|%d", flight, b.key, off, end), blockTimeout, func(load context.Context) (any, error) {
+		return svc.loadRange(context.WithValue(load, historyReadsKey{}, build), st, k)
+	})
 	select {
 	case r := <-ch:
 		if r.Err != nil {
@@ -271,11 +278,11 @@ func (s *Service) loadRange(ctx context.Context, st bucket.Store, k rangeKey) ([
 	if d, ok := s.rcache.peek(k); ok {
 		return d, nil
 	}
-	n := min(readBudgetFactor*(k.end-k.off), s.readBudget)
-	if err := s.rflight.Acquire(ctx, n); err != nil {
+	release, err := s.admitRead(ctx, readBudgetFactor*(k.end-k.off))
+	if err != nil {
 		return nil, err
 	}
-	defer s.rflight.Release(n)
+	defer release()
 	v := s.rcache.version()
 	d, err := s.readRange(ctx, st, k)
 	if err == nil {

@@ -92,6 +92,13 @@ type loadedLayer struct {
 	read int64
 }
 
+// handleKept reports whether a cache holds the handle of key, without a mark of use.
+func (s *Service) handleKept(key string) bool {
+	_, inHandles := s.hcache.peek(key)
+	_, inLayers := s.icache.peek(key)
+	return inHandles || inLayers
+}
+
 // keepHandle charges a handle to the handle cache, or to the layer cache when it alone is larger than the bound of the
 // handle cache, so that the handle cache never holds more than its bound and every handle stays charged. It counts the
 // large handles whose charge evicted from the layer cache, which the warm-up reads as handle evictions.
@@ -125,11 +132,7 @@ func (v *view) handle(ctx context.Context, i int) (*layerH, error) {
 // admitLayerRead holds the read budget for a read of n bytes of a layer, as every read of a pack range does, so that
 // the loads that a walk starts for layers it may need, and that outlive the request, stay inside the service bound.
 func (s *Service) admitLayerRead(ctx context.Context, n int64) (func(), error) {
-	cost := min(readBudgetFactor*n, s.readBudget)
-	if err := s.rflight.Acquire(ctx, cost); err != nil {
-		return nil, err
-	}
-	return func() { s.rflight.Release(cost) }, nil
+	return s.admitRead(ctx, readBudgetFactor*n)
 }
 
 // layerReadBytes is what a load of the layer reads and parses. The entry of an index layer has no size: a v2 index is
@@ -198,6 +201,13 @@ type placed struct {
 	off  int64
 	nat  bool
 	ne   npack.Entry
+}
+
+func (p placed) at() int64 {
+	if p.nat {
+		return int64(p.ne.Offset)
+	}
+	return p.off
 }
 
 // placeNamed is place that keeps the name of each object, and returns the names that it cannot place: those that no
@@ -282,11 +292,11 @@ func (s *Service) warmLayer(ctx context.Context, h *layerH, l *dirLayer) error {
 				last := min(first+s.warmChunk, l.dir.Blocks())
 				off, _ := l.dir.BlockRange(first)
 				endOff, endN := l.dir.BlockRange(last - 1)
-				held := min(readBudgetFactor*(endOff+endN-off), s.readBudget)
-				if err := s.rflight.Acquire(load, held); err != nil {
+				release, err := s.admitRead(load, readBudgetFactor*(endOff+endN-off))
+				if err != nil {
 					return err
 				}
-				defer s.rflight.Release(held)
+				defer release()
 				c, cancel := context.WithTimeout(load, blockTimeout)
 				defer cancel()
 				b, err := s.st.GetRange(c, h.key, off, endOff+endN-off)
@@ -346,11 +356,11 @@ func (s *Service) readRuns(ctx context.Context, key, ckey string, need []int, sp
 			off, _ := span(run[0])
 			lastOff, lastN := span(run[len(run)-1])
 			n := lastOff + lastN - off
-			held := min(readBudgetFactor*n, s.readBudget)
-			if err := s.rflight.Acquire(ctx, held); err != nil {
+			release, err := s.admitRead(ctx, readBudgetFactor*n)
+			if err != nil {
 				return err
 			}
-			defer s.rflight.Release(held)
+			defer release()
 			c, cancel := context.WithTimeout(ctx, blockTimeout)
 			defer cancel()
 			b, err := s.st.GetRange(c, key, off, n)

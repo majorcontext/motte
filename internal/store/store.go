@@ -5,6 +5,7 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -167,6 +168,7 @@ type Service struct {
 	logger     *slog.Logger
 
 	budget *semaphore.Weighted
+	hist   *historyBuilds
 	inline *semaphore.Weighted
 	landed *semaphore.Weighted
 
@@ -389,7 +391,7 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
 	preCtx, preStop := context.WithCancel(context.Background())
 	loadCtx, loadStop := context.WithCancel(context.Background())
-	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), scache: newClockCache(maxStreamBlockBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), opSlots: semaphore.NewWeighted(opAnswers), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, runGap: runGapBlocks, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
+	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), hist: newHistoryBuilds(DefaultHistoryLimits), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), scache: newClockCache(maxStreamBlockBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, runGap: runGapBlocks, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits, opSlots: semaphore.NewWeighted(opAnswers)}
 	for _, o := range opts {
 		o(s)
 	}
@@ -806,8 +808,10 @@ func (v *view) locate(ctx context.Context, sha gitpack.SHA) (object, error) {
 func (v *view) locateFrom(ctx context.Context, sha gitpack.SHA, rows bool) (object, error) {
 	st := statsFrom(ctx)
 	skipped := false
+	next := len(v.layers)
 	for i := len(v.layers) - 1; i >= 0; i-- {
 		st.layer()
+		next = v.loadAhead(ctx, i, next)
 		h, err := v.handle(ctx, i)
 		if err != nil {
 			return nil, err
@@ -837,6 +841,22 @@ func (v *view) locateFrom(ctx context.Context, sha gitpack.SHA, rows bool) (obje
 		return v.locateFrom(ctx, sha, false)
 	}
 	return v.locateInline(ctx, sha)
+}
+
+// handlesAhead is the number of layers, from the one that a lookup probes on, whose handles it loads at once.
+const handlesAhead = 8
+
+// loadAhead starts the loads of the handles of layers i down to i-handlesAhead+1 that no cache holds, from next down,
+// so a lookup on a cold service waits for its layers together and not one after another. It returns the next layer to
+// start. A load goes on when the lookup finds its object before that layer, as a shared load does.
+func (v *view) loadAhead(ctx context.Context, i, next int) int {
+	for next > max(0, i-handlesAhead+1) {
+		next--
+		if j := next; j < i && !v.s.handleKept(v.prefix+"/"+v.layers[j].Key) {
+			go func() { _, _ = v.handle(ctx, j) }()
+		}
+	}
+	return next
 }
 
 // size is the inflated size of sha, from the pack header.
@@ -1012,6 +1032,75 @@ func (r *Reader) prefetch(ctx context.Context, shas []gitpack.SHA, whole bool, w
 	found, _, _ := r.v.placeNamed(ctx, sorted, true)
 	statsFrom(ctx).probe(r.v.s.clk.Since(start))
 	r.fetchFound(ctx, found, whole, workers)
+}
+
+// prefetchSlices places shas once, then prefetches them a slice at a time and calls read with the names of each slice
+// after its prefetch, so the read-ahead still holds a slice when read takes it. The names go in the order of their
+// packs and offsets, and a slice ends at maxCount names or before the bytes that its native runs span would pass the
+// budget of one native prefetch: the plan of a native prefetch drops the entries past that budget, gaps included. Last,
+// read gets the names that the prefetch skips: those in the cache and those that no layer places.
+func (r *Reader) prefetchSlices(ctx context.Context, shas []gitpack.SHA, maxCount int, read func([]gitpack.SHA) error) error {
+	sorted := slices.Clone(shas)
+	slices.SortFunc(sorted, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
+	sorted = slices.Compact(sorted)
+	var rest []gitpack.SHA
+	sorted = slices.DeleteFunc(sorted, func(sha gitpack.SHA) bool {
+		_, _, ok := r.v.s.cached(r.v.prefix, sha, r.v.before)
+		if ok {
+			rest = append(rest, sha)
+		}
+		return ok
+	})
+	start := r.v.s.clk.Now()
+	found, missing, _ := r.v.placeNamed(ctx, sorted, true)
+	statsFrom(ctx).probe(r.v.s.clk.Since(start))
+	rest = append(rest, missing...)
+	slices.SortStableFunc(found, func(a, b placed) int {
+		return cmp.Or(cmp.Compare(a.pk.ID, b.pk.ID), cmp.Compare(a.pk.Key, b.pk.Key), cmp.Compare(a.at(), b.at()))
+	})
+	for len(found) > 0 {
+		n := nativeSlice(found, maxCount)
+		slice := found[:n]
+		found = found[n:]
+		r.fetchFound(ctx, slice, true, readWorkers)
+		names := make([]gitpack.SHA, len(slice))
+		for i, p := range slice {
+			names[i] = p.sha
+		}
+		if err := read(names); err != nil {
+			return err
+		}
+	}
+	if len(rest) == 0 {
+		return nil
+	}
+	return read(rest)
+}
+
+// nativeSlice is the number of names at the head of found, which is in the order of packs and offsets, that one read
+// ahead plans whole: at most maxCount, and no more than the bytes that planNative lets the runs of one file span.
+func nativeSlice(found []placed, maxCount int) int {
+	n, spanned, end := 0, int64(0), int64(0)
+	for n < len(found) && n < maxCount {
+		if p := found[n]; p.nat {
+			from, to := int64(p.ne.Offset), int64(p.ne.Offset+p.ne.Stored)
+			cost, joined := to-from, n > 0 && found[n-1].nat && found[n-1].pk == p.pk && from <= end+spanGap
+			if joined {
+				cost = max(0, to-end)
+			}
+			if n > 0 && spanned+cost > maxSpanBytes/2 {
+				break
+			}
+			spanned = spanned + cost
+			if joined {
+				end = max(end, to)
+			} else {
+				end = to
+			}
+		}
+		n++
+	}
+	return n
 }
 
 func (r *Reader) prefetchKept(ctx context.Context, shas []gitpack.SHA) map[gitpack.SHA]bool {

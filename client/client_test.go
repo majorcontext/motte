@@ -319,13 +319,19 @@ func TestHistoryPackEndsWithinItsBudgetWhenTheServiceStalls(t *testing.T) {
 	var window bytes.Buffer
 	_ = api.WriteHistoryFrame(&window, api.FrameHistoryWindow, []byte(`{"v":1}`))
 	for name, tr := range map[string]stalledTransport{"before the headers": {}, "after the window": {window.Bytes()}} {
-		synctest.Test(t, func(t *testing.T) {
-			c := client.New("http://motte", client.StaticGrant("g"), client.WithBudget(time.Second), client.WithHTTPClient(&http.Client{Transport: tr}))
-			start := time.Now()
-			_, err := c.HistoryPack(context.Background(), "c", 0, "", func(api.HistoryWindow, []byte) error { return nil })
-			if err == nil || time.Since(start) != time.Second {
-				t.Errorf("%s: %v after %v, want an error after the budget of 1s", name, err, time.Since(start))
-			}
-		})
+		for _, budget := range []time.Duration{time.Second, 0} {
+			synctest.Test(t, func(t *testing.T) {
+				opts := []client.Option{client.WithHTTPClient(&http.Client{Transport: tr})}
+				want := client.HistoryBudget
+				if budget > 0 {
+					opts, want = append(opts, client.WithBudget(budget)), budget
+				}
+				start := time.Now()
+				_, err := client.New("http://motte", client.StaticGrant("g"), opts...).HistoryPack(context.Background(), "c", 0, "", func(api.HistoryWindow, []byte) error { return nil })
+				if err == nil || time.Since(start) != want {
+					t.Errorf("%s: %v after %v, want an error after %v", name, err, time.Since(start), want)
+				}
+			})
+		}
 	}
 }

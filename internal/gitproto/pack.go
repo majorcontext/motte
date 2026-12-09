@@ -150,3 +150,8 @@ func streamObject(ctx context.Context, mw io.Writer, zw *zlib.Writer, st Streame
 	}
 	return zw.Close()
 }
+
+// WritePack makes no thin deltas, so the pack holds every base that it needs.
+func WritePack(ctx context.Context, w io.Writer, objs Objects, shas []gitpack.SHA) error {
+	return writePack(ctx, w, objs, shas)
+}

@@ -150,7 +150,7 @@ func TestHandlerPanicIsLoggedAndAnswered(t *testing.T) {
 
 func TestLimitDefaultsAreTheSpecValues(t *testing.T) {
 	t.Parallel()
-	if l := (Limits{}).withDefaults(); l != (Limits{Object: 16 << 20, DecodeWindow: 24 << 20, TreeReserve: 8 << 20, TreeSlack: 8 << 20, FetchLarge: 32 << 20, FetchSlots: 4, LayerBulk: 1 << 20, LayerRows: 16, LayerBytes: 16 << 30, LayerAge: 30 * 24 * time.Hour, LayerTimeout: 5 * time.Minute, LayerBulkBytes: 32 << 20, PositionPage: meta.InlinePositions, SearchFiles: 20000, SearchDeadline: 10 * time.Second}) || smallBodyMax != 1<<20 {
+	if l := (Limits{}).withDefaults(); l != (Limits{Object: 16 << 20, DecodeWindow: 24 << 20, TreeReserve: 8 << 20, TreeSlack: 8 << 20, FetchLarge: 32 << 20, FetchSlots: 4, LayerBulk: 1 << 20, LayerRows: 16, LayerBytes: 16 << 30, LayerAge: 30 * 24 * time.Hour, LayerTimeout: 5 * time.Minute, LayerBulkBytes: 32 << 20, PositionPage: meta.InlinePositions, SearchFiles: 20000, SearchDeadline: 10 * time.Second, History: store.HistoryLimits{Jobs: 2, Queue: 8, QueueWait: 30 * time.Second, Deadline: 30 * time.Second, Budget: 192 << 20, ReadBytes: 16 << 20, ReadSlots: 16, PlanBytes: 64 << 20, AnswerBytes: 64 << 20}}) || smallBodyMax != 1<<20 {
 		t.Errorf("limits = %+v %d, want 16 MiB, 24 MiB, 8 MiB, 8 MiB, 32 MiB, 4 slots, 1048576 layer entries, 20000 search files, 1 MiB", l, smallBodyMax)
 	}
 }

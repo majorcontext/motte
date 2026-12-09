@@ -142,10 +142,11 @@ func (s *Service) sizesWhole(ctx context.Context, prefix string, e midx.Entry) *
 		if readBudgetFactor*n > s.readBudget {
 			return nil, ErrNotFound
 		}
-		if err := s.rflight.Acquire(load, readBudgetFactor*n); err != nil {
+		release, err := s.admitRead(load, readBudgetFactor*n)
+		if err != nil {
 			return nil, err
 		}
-		defer s.rflight.Release(readBudgetFactor * n)
+		defer release()
 		data, err := s.st.GetRange(load, key, 0, n)
 		if err != nil {
 			return nil, err

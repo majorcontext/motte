@@ -1,6 +1,7 @@
 package server
 
 import (
+	"go.majorcontext.com/motte/internal/store"
 	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
@@ -35,11 +36,16 @@ type Limits struct {
 	WriteStall     time.Duration
 	SearchFiles    int
 	SearchDeadline time.Duration
+	// History bounds the builds of history packs. The zero value is store.DefaultHistoryLimits.
+	History store.HistoryLimits
 }
 
 func (l Limits) withDefaults() Limits {
 	if l.SearchFiles <= 0 {
 		l.SearchFiles = searchScanFiles
+	}
+	if l.History == (store.HistoryLimits{}) {
+		l.History = store.DefaultHistoryLimits
 	}
 	if l.SearchDeadline <= 0 {
 		l.SearchDeadline = searchDeadline

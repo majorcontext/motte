@@ -66,7 +66,7 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	scfg := server.Config{Meta: db, Bucket: bucket, Verifier: verifier(cfg), Logger: log, Events: server.EventsConfig{Retention: cfg.retention}, Compaction: server.CompactionConfig{Interval: cfg.compactEvery, Grace: cfg.compactGrace, Workers: cfg.maintWorkers, Step: cfg.maintStep}, RangeCacheBytes: rangeCacheBytes(cfg.rangeCacheMiB), WalkRefs: cfg.walkRefs, Search: cfg.search, SmallCommit: cfg.smallCommit, NativeWrites: cfg.native, SearchScratch: cfg.searchScratch, SearchScratchBytes: int64(cfg.searchScratchMiB) << 20, Warm: true, Limits: server.Limits{LayerRows: cfg.layerRows, LayerBytes: int64(cfg.layerGiB) << 30, LayerAge: cfg.layerAge}}
+	scfg := server.Config{Meta: db, Bucket: bucket, Verifier: verifier(cfg), Logger: log, Events: server.EventsConfig{Retention: cfg.retention}, Compaction: server.CompactionConfig{Interval: cfg.compactEvery, Grace: cfg.compactGrace, Workers: cfg.maintWorkers, Step: cfg.maintStep}, RangeCacheBytes: rangeCacheBytes(cfg.rangeCacheMiB), WalkRefs: cfg.walkRefs, Search: cfg.search, HistoryPack: cfg.historyPack, SmallCommit: cfg.smallCommit, NativeWrites: cfg.native, SearchScratch: cfg.searchScratch, SearchScratchBytes: int64(cfg.searchScratchMiB) << 20, Warm: true, Limits: server.Limits{LayerRows: cfg.layerRows, LayerBytes: int64(cfg.layerGiB) << 30, LayerAge: cfg.layerAge}}
 	if cfg.oidc != nil {
 		if scfg.Identity, err = oidc.New(*cfg.oidc); err != nil {
 			return err

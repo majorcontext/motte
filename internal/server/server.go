@@ -56,9 +56,12 @@ type Config struct {
 	Limits Limits
 	// WalkRefs are the refs whose default commit walk the service computes after each move. Nil means the default
 	// branch; an empty list turns the precompute off.
-	WalkRefs     []string
-	Search       bool
-	SmallCommit  bool
+	WalkRefs    []string
+	Search      bool
+	SmallCommit bool
+	// HistoryPack registers GET /v1/vcs/history-pack/{sha}. Without it the route answers 404, as on a service that is
+	// older than the route, and a node reads objects one at a time.
+	HistoryPack  bool
 	NativeWrites func(store.Repo) bool
 	// SearchScratch is the directory under which a search index job writes its scratch files, and SearchScratchBytes
 	// the most bytes that one job writes there. They default to os.TempDir() and 2 GiB.
@@ -79,6 +82,7 @@ type Server struct {
 	scratch        *scratchRoot
 	searchRunLimit int64
 	search         bool
+	historyPack    bool
 	small          smallstore.Store
 	noLive         map[string]bool
 	tips           searchTips
@@ -156,7 +160,7 @@ func New(cfg Config) *Server {
 			s.indexSearch(ctx, repo, ref, gen, tip)
 		}
 	}
-	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites), store.WithOptions(smallOpts)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, small: small, noLive: map[string]bool{}, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
+	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites), store.WithHistoryLimits(limits.History), store.WithOptions(smallOpts)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, historyPack: cfg.HistoryPack, small: small, noLive: map[string]bool{}, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
 	s.maintain = s.objects.MaintainWithin
 	s.cold.Store(cfg.Warm)
 	s.afterPass = cfg.AfterPositionPass
@@ -390,6 +394,14 @@ func (s *Server) registerNativeMetrics() {
 	counter("motte_native_copy_run_bytes_total", "Bytes of the runs of native files that the pack write of a fetch read.", nil, func(n store.NativeStats) int64 { return n.CopyRunBytes })
 	counter("motte_native_copy_objects_total", "Objects of native records that the pack write of a fetch got whole and deflated.", nil, func(n store.NativeStats) int64 { return n.CopyObjects })
 	counter("motte_native_copy_bytes_total", "Logical bytes of the objects of native records that the pack write of a fetch got whole.", nil, func(n store.NativeStats) int64 { return n.CopyBytes })
+	hcounter := func(name, help string, f func(store.HistoryStats) int64) {
+		s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: name, Help: help}, func() float64 { return float64(f(s.objects.HistoryStats())) }))
+	}
+	hcounter("motte_history_builds_total", "History pack builds that the service started.", func(h store.HistoryStats) int64 { return h.Builds })
+	hcounter("motte_history_joins_total", "History pack requests that joined a build of the same inputs.", func(h store.HistoryStats) int64 { return h.Joins })
+	hcounter("motte_history_busy_total", "History pack builds that answered 503 vcs_busy: no slot, or a newest commit that passes the bounds of a build.", func(h store.HistoryStats) int64 { return h.Busy })
+	hcounter("motte_history_cut_total", "History pack answers that the bounds cut from the oldest end.", func(h store.HistoryStats) int64 { return h.Cut })
+	hcounter("motte_history_trees_alone_total", "Trees that a history plan read alone, because the prefetch of their slice no longer held them.", func(h store.HistoryStats) int64 { return h.Alone })
 	counter("motte_native_corruption_detections_total", "Damage that a read of a native layer found: a record, a missing chunk, the trailer or count of a file, or its graph region.", nil, func(n store.NativeStats) int64 { return n.Corruptions })
 }
 

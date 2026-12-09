@@ -24,6 +24,8 @@ type objects interface {
 	File(ctx context.Context, repo store.Repo, commit gitpack.SHA, path string, max int64, grow func(size int64) error) ([]byte, error)
 	TreeBulk(ctx context.Context, repo store.Repo, sha gitpack.SHA, maxEntries int, grow func(treeBytes int64) error) ([]store.Tree, error)
 	CommitWalk(ctx context.Context, repo store.Repo, sha gitpack.SHA, limit int, maxBytes int64, grow func(held, footprint int64) error) ([]store.RawCommit, error)
+	HistoryPack(ctx context.Context, repo store.Repo, tip gitpack.SHA, n int, since *gitpack.SHA) (*store.HistoryAnswer, error)
+	HistoryStats() store.HistoryStats
 	WaitKept()
 	StopKept()
 	StopLoads()

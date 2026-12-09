@@ -284,11 +284,11 @@ func (r *largeReader) start(at int64) *largeRange {
 	go func() {
 		defer close(rg.done)
 		k := rangeKey{pack: r.key, off: at, end: min(at+largeRangeBytes, r.size)}
-		cost := min(readBudgetFactor*(k.end-k.off), r.s.readBudget)
-		if rg.err = r.s.rflight.Acquire(r.ctx, cost); rg.err != nil {
+		release, err := r.s.admitRead(r.ctx, readBudgetFactor*(k.end-k.off))
+		if rg.err = err; err != nil {
 			return
 		}
-		defer r.s.rflight.Release(cost)
+		defer release()
 		d, err := r.s.readRange(r.ctx, r.s.st, k)
 		switch {
 		case err != nil:

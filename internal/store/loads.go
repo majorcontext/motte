@@ -22,7 +22,11 @@ func (s *Service) shared(ctx context.Context, key string, timeout time.Duration,
 		s.loadRuns.Add(1)
 		s.loadMu.Unlock()
 		defer s.loadRuns.Done()
-		load, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		// A shared load of an index serves every caller, so it reads on the budget of requests: on the share of builds,
+		// a request that joins a load that a build started would wait behind the builds. A read of a range of a pack
+		// puts the mark back, or the reads of builds would not take the share at all, and builds read their ranges in
+		// flights of their own, so a request never joins one: it reads the range again at worst.
+		load, cancel := context.WithTimeout(context.WithValue(context.WithoutCancel(ctx), historyReadsKey{}, nil), timeout)
 		defer cancel()
 		defer context.AfterFunc(s.loadCtx, cancel)()
 		return fn(load)

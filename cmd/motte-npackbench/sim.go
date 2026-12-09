@@ -1,13 +1,16 @@
 package main
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"encoding/binary"
 	"hash/fnv"
 	"io"
 	"math"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.majorcontext.com/motte/internal/bucket"
@@ -63,6 +66,14 @@ type Probe struct {
 	inflight int
 	idle     *sync.Cond
 	trace    func(key string, off, n int64, depth int)
+	// slotWaits and slotWaitNanos count the reads that waited more than a millisecond for one of the InFlight slots,
+	// the one limit of the model that the reads of different requests share.
+	slotWaits, slotWaitNanos atomic.Int64
+}
+
+// SlotWait returns the reads that waited for a slot of the model and the time that they waited.
+func (p *Probe) SlotWait() (int64, time.Duration) {
+	return p.slotWaits.Load(), time.Duration(p.slotWaitNanos.Load())
 }
 
 func (p *Probe) SetTrace(f func(key string, off, n int64, depth int)) {
@@ -89,9 +100,12 @@ func (p *Probe) cond() *sync.Cond {
 	return p.idle
 }
 
+// getEnd is the end of a read and the greatest depth of the reads that ended by then. The reads append their ends
+// under the lock in the order of time, so the ends that precede a start are a prefix, found by a binary search: a scan
+// of every end for each read made the probe cost grow with the reads of a cell, and so slowed the reads of a long one.
 type getEnd struct {
-	at    time.Time
-	depth int
+	at   time.Time
+	upTo int
 }
 
 func (p *Probe) Reset(sample uint64) {
@@ -136,10 +150,10 @@ func (s *SimBucket) do(ctx context.Context, key string, off int64, read func() (
 	}
 	start := time.Now()
 	depth := 1
-	for _, e := range p.ends {
-		if !e.at.After(start) && e.depth+1 > depth {
-			depth = e.depth + 1
-		}
+	if n, _ := slices.BinarySearchFunc(p.ends, start, func(e getEnd, t time.Time) int {
+		return cmp.Or(e.at.Compare(t), -1)
+	}); n > 0 {
+		depth = p.ends[n-1].upTo + 1
 	}
 	if p.repeats == nil {
 		p.repeats = map[reqID]uint64{}
@@ -154,11 +168,16 @@ func (s *SimBucket) do(ctx context.Context, key string, off int64, read func() (
 		p.cond().Broadcast()
 		p.mu.Unlock()
 	}()
+	waitFrom := time.Now()
 	select {
 	case s.slots <- struct{}{}:
 	case <-ctx.Done():
 		p.mu.Lock()
 		return nil, ctx.Err()
+	}
+	if w := time.Since(waitFrom); w > time.Millisecond {
+		p.slotWaits.Add(1)
+		p.slotWaitNanos.Add(int64(w))
 	}
 	if err := ctx.Err(); err != nil {
 		<-s.slots
@@ -172,7 +191,11 @@ func (s *SimBucket) do(ctx context.Context, key string, off int64, read func() (
 	p.gets++
 	p.bytes += int64(len(b))
 	p.depth = max(p.depth, depth)
-	p.ends = append(p.ends, getEnd{at: time.Now(), depth: depth})
+	upTo := depth
+	if n := len(p.ends); n > 0 {
+		upTo = max(upTo, p.ends[n-1].upTo)
+	}
+	p.ends = append(p.ends, getEnd{at: time.Now(), upTo: upTo})
 	if p.trace != nil {
 		p.trace(key, off, int64(len(b)), depth)
 	}
