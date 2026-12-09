@@ -64,7 +64,10 @@ const (
 	maxOpenBytes = 256 << 20
 	// maxIndexBytes is the memory of the layer cache: blocks of records, graphs, sizes and the handles that are larger
 	// than maxHandleBytes.
-	maxIndexBytes = 96 << 20
+	maxIndexBytes = 80 << 20
+	// maxStreamBlockBytes is the memory of the stream block cache: the blocks that blob streams read. Apart from
+	// maxIndexBytes, because a stream reads each block once and would otherwise evict the blocks that lookups reuse.
+	maxStreamBlockBytes = 16 << 20
 	// maxHandleBytes is the memory of the handle cache: layer directories, index layers and native layers. Apart from
 	// maxIndexBytes, because a request that reads many blocks once would otherwise evict the handles that every lookup
 	// needs.
@@ -162,6 +165,7 @@ type Service struct {
 
 	icache *clockCache
 	hcache *clockCache
+	scache *clockCache
 	ocache *clockCache
 	nst    nativeCounters
 	// opcache keeps op log objects by bucket key. An object never changes under its key: PutOp creates it once.
@@ -251,6 +255,8 @@ type CacheStats struct {
 	HandleEvictions         int64
 	HandleSpills            int64
 	HandleResident          int64
+	StreamBlockEvictions    int64
+	StreamBlockResident     int64
 	RangeCacheHits          int64
 	RangeCacheMisses        int64
 	RangeCacheBytes         int64
@@ -264,13 +270,14 @@ func (s *Service) CacheStats() CacheStats {
 	s.mu.Unlock()
 	resident, iev := s.icache.stats()
 	hres, hev := s.hcache.stats()
+	sres, sev := s.scache.stats()
 	rhits, rmisses, rused, revicted := s.rcache.stats()
 	return CacheStats{
 		Hits: s.hits.Load(), Misses: s.misses.Load(), Evictions: int64(ev), OpenPacks: int64(open), OpenBytes: int64(bytes),
 		IndexBytes: s.idxBytes.Load(), RangeReads: s.rangeReads.Load(), RangeBytes: s.rangeBytes.Load(),
 		IndexHits: s.ihits.Load(), IndexMisses: s.imisses.Load(), IndexEvictions: int64(iev), IndexResident: int64(resident),
 		HandleHits: s.hhits.Load(), HandleLoads: s.hloads.Load(), HandleEvictions: int64(hev), HandleSpills: s.hspills.Load(),
-		HandleResident: int64(hres),
+		HandleResident: int64(hres), StreamBlockEvictions: int64(sev), StreamBlockResident: int64(sres),
 		RangeCacheHits: rhits, RangeCacheMisses: rmisses, RangeCacheBytes: rused, RangeCacheEvictions: revicted,
 	}
 }
@@ -374,7 +381,7 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
 	preCtx, preStop := context.WithCancel(context.Background())
 	loadCtx, loadStop := context.WithCancel(context.Background())
-	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, runGap: runGapBlocks, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
+	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), scache: newClockCache(maxStreamBlockBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, runGap: runGapBlocks, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
 	for _, o := range opts {
 		o(s)
 	}
@@ -1126,7 +1133,7 @@ func (s *Service) BlobsEachWith(ctx context.Context, repo Repo, shas []gitpack.S
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(withStream(ctx))
 	rd := newReader(v)
 	ahead := func(from int) chan struct{} {
 		done := make(chan struct{})

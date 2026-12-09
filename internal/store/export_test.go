@@ -199,6 +199,7 @@ func (s *Service) SetNativeCapForTest(n int) { s.ncap = n }
 func DropLayers(s *Service) {
 	s.icache.removeIf(func(any) bool { return true }, nil)
 	s.hcache.removeIf(func(any) bool { return true }, nil)
+	s.scache.removeIf(func(any) bool { return true }, nil)
 }
 
 // WithLayerCacheBytes sets the bound of the layer cache.

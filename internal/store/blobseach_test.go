@@ -172,3 +172,24 @@ func (b *memBucket) keys() []string {
 	}
 	return out
 }
+
+// A blob stream reads index blocks that no later request reads again. Kept in the layer cache, the blocks of a
+// stream of thousands of blobs evicted the blocks that point lookups reuse.
+func TestABlobStreamKeepsItsBlocksOutOfTheLayerCache(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	for range 24 {
+		w.push(192)
+	}
+	svc := w.cold()
+	if _, blocks, _, _, err := store.DirBlocks(svc, repo, w.have); err != nil || blocks < 2 {
+		t.Fatalf("directory layer of %d blocks, %v: the test needs blocks", blocks, err)
+	}
+	store.DropLayers(svc)
+	if err := svc.BlobsEach(t.Context(), repo, w.have, func(int64) error { return nil }, func(gitpack.SHA, []byte) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if c := svc.CacheStats(); c.IndexResident != 0 || c.StreamBlockResident == 0 {
+		t.Errorf("a blob stream left %d bytes in the layer cache and %d in the stream block cache, want 0 and more", c.IndexResident, c.StreamBlockResident)
+	}
+}

@@ -242,6 +242,28 @@ func withWarm(ctx context.Context) context.Context { return context.WithValue(ct
 
 func warm(ctx context.Context) bool { return ctx.Value(warmKey{}) != nil }
 
+type streamKey struct{}
+
+func withStream(ctx context.Context) context.Context {
+	return context.WithValue(ctx, streamKey{}, true)
+}
+
+// blockCache is the cache that keeps the blocks that the request reads: the stream block cache for a blob stream, the
+// layer cache otherwise.
+func (s *Service) blockCache(ctx context.Context) *clockCache {
+	if ctx.Value(streamKey{}) != nil {
+		return s.scache
+	}
+	return s.icache
+}
+
+func (s *Service) cachedBlock(k blockKey) (any, bool) {
+	if b, ok := s.icache.get(k); ok {
+		return b, true
+	}
+	return s.scache.get(k)
+}
+
 // warmLayerBytes bounds the record region of a layer that a warm request reads whole.
 const warmLayerBytes = 8 << 20
 
@@ -303,7 +325,7 @@ const runGapBlocks = 8
 func (s *Service) readRuns(ctx context.Context, key, ckey string, need []int, span func(i int) (int64, int64), keep func(i int, b []byte) ([]byte, error)) error {
 	var missing []int
 	for _, b := range need {
-		if _, ok := s.icache.get(blockKey{ckey, b}); !ok {
+		if _, ok := s.cachedBlock(blockKey{ckey, b}); !ok {
 			missing = append(missing, b)
 		}
 	}
@@ -347,7 +369,7 @@ func (s *Service) readRuns(ctx context.Context, key, ckey string, need []int, sp
 				if err != nil {
 					return err
 				}
-				s.icache.put(blockKey{ckey, i}, v, cap(v))
+				s.blockCache(ctx).put(blockKey{ckey, i}, v, cap(v))
 			}
 			return nil
 		})
@@ -361,7 +383,7 @@ func (s *Service) readIndexRuns(ctx context.Context, h *layerH, l *dirLayer, nam
 
 func (s *Service) block(ctx context.Context, h *layerH, l *dirLayer, i int) ([]byte, error) {
 	k := blockKey{h.key, i}
-	if b, ok := s.icache.get(k); ok {
+	if b, ok := s.cachedBlock(k); ok {
 		s.ihits.Add(1)
 		return b.([]byte), nil
 	}
@@ -387,7 +409,7 @@ func (s *Service) block(ctx context.Context, h *layerH, l *dirLayer, i int) ([]b
 	}
 	s.idxBytes.Add(n)
 	statsFrom(ctx).indexRead(n)
-	s.icache.put(k, b, len(b))
+	s.blockCache(ctx).put(k, b, len(b))
 	return b, nil
 }
 

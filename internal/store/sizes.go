@@ -173,7 +173,7 @@ func (s *Service) sizesWhole(ctx context.Context, prefix string, e midx.Entry) *
 func (s *Service) sizeBlock(ctx context.Context, prefix string, e midx.Entry, i int) []byte {
 	key := prefix + "/" + e.Sizes
 	k := blockKey{"sz|" + key, i}
-	if b, ok := s.icache.get(k); ok {
+	if b, ok := s.cachedBlock(k); ok {
 		s.ihits.Add(1)
 		return b.([]byte)
 	}
@@ -191,7 +191,7 @@ func (s *Service) sizeBlock(ctx context.Context, prefix string, e midx.Entry, i 
 	}
 	s.idxBytes.Add(n)
 	statsFrom(ctx).indexRead(n)
-	s.icache.put(k, b, cap(b))
+	s.blockCache(ctx).put(k, b, cap(b))
 	return b
 }
 
