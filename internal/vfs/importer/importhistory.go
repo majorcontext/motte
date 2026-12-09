@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/store"
 )
@@ -22,8 +23,9 @@ import (
 // historyPackBytes is the size at which a range pack is split; the store refuses a pack of 64 MiB.
 // historyChunkBytes bounds one pack of a single commit. Tests lower both.
 var (
-	historyPackBytes  int64 = 48 << 20
-	historyChunkBytes int64 = 32 << 20
+	historyPackBytes    int64 = 48 << 20
+	historyChunkBytes   int64 = 32 << 20
+	historyRangeObjects       = 150_000
 )
 
 const (
@@ -34,24 +36,39 @@ const (
 	// historyChunkObjects bounds one pack of a single commit; the v2 index takes 28
 	// bytes for each object and the store refuses one over 8 MiB.
 	historyChunkObjects = 100_000
-	historyRangeObjects = 150_000
 	hasBatch            = 4096
 	// omitBlobs leaves out of the packs the blobs that a pack import refuses for their size; putLarge stores
 	// them alone.
 	omitBlobs = "--filter=blob:limit=16777217"
 )
 
-// HistoryStore is the part of the store that ImportHistory uses.
+// HistoryStore is the part of the store that ImportHistory uses. A zero commit is no history mark.
 type HistoryStore interface {
 	ImportPack(ctx context.Context, idx, pack []byte) error
 	Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error)
 	PutBlob(ctx context.Context, sha gitpack.SHA, size int64, r io.Reader) error
+	HistoryMark(ctx context.Context) (gitpack.SHA, int64, error)
+	SetHistoryMark(ctx context.Context, commit, expect gitpack.SHA, epoch int64) error
 }
 
-// HistoryStats counts the packs of one ImportHistory run.
+// The outcomes of the history mark in one ImportHistory run.
+const (
+	MarkUnread      = "unread"
+	MarkOldServer   = "old_server"
+	MarkNone        = "none"
+	MarkUnchecked   = "unchecked"
+	MarkMissing     = "missing"
+	MarkNotAncestor = "not_ancestor"
+	MarkFailed      = "failed"
+	MarkHit         = "hit"
+)
+
+// HistoryStats counts the packs of one ImportHistory run, the outcome of its history mark and the ranges that the
+// mark covered.
 type HistoryStats struct {
-	Uploaded, Skipped int
-	Bytes             int64
+	Uploaded, Skipped, Marked int
+	Bytes                     int64
+	Mark                      string
 }
 
 type historyRange struct{ first, last int }
@@ -60,15 +77,28 @@ type historyRange struct{ first, last int }
 // is cut along the first-parent chain of the commit: a range holds the commits that its last commit reaches
 // and the commit before the range does not, with their objects, but not a blob over 16 MiB. Each pack is self-contained, so the store
 // verifies it alone. A range whose commits the store all holds is skipped, so a later run uploads only the
-// ranges that gained commits. It returns the commit that ref named.
+// ranges that gained commits. The ranges whose commits the history mark of the store reaches are skipped with no
+// question to the store, and a run that ends with no error moves the mark to the commit. It returns the commit that
+// ref named.
 func ImportHistory(ctx context.Context, st HistoryStore, remote, ref string, logf func(format string, args ...any)) (gitpack.SHA, HistoryStats, error) {
-	var stats HistoryStats
+	stats := HistoryStats{Mark: MarkUnread}
 	dir, err := os.MkdirTemp("", "motte-import-")
 	if err != nil {
 		return gitpack.SHA{}, stats, err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	g := gitRepo{dir: dir}
+	mark, epoch, err := st.HistoryMark(ctx)
+	stats.Mark = MarkNone
+	switch {
+	case errors.Is(err, client.ErrNotFound):
+		stats.Mark = MarkOldServer
+	case err != nil:
+		logf("history mark: %v", err)
+		stats.Mark = MarkUnread
+	case mark != gitpack.SHA{}:
+		stats.Mark = MarkUnchecked
+	}
 	for _, args := range [][]string{{"init", "--bare", "--quiet"}, {"fetch", "--no-tags", "--quiet", remote, "+" + ref + ":" + importRef}} {
 		if _, err := g.run(ctx, nil, args...); err != nil {
 			return gitpack.SHA{}, stats, err
@@ -90,12 +120,59 @@ func ImportHistory(ctx context.Context, st HistoryStore, remote, ref string, log
 	if err != nil {
 		return commit, stats, err
 	}
-	for _, r := range ranges {
+	if stats.Mark == MarkUnchecked {
+		stats.Mark, stats.Marked = g.markedRanges(ctx, chain, ranges, mark.String(), head)
+	}
+	for _, r := range ranges[stats.Marked:] {
 		if err := g.importRange(ctx, st, chain, r, &stats, logf); err != nil {
 			return commit, stats, err
 		}
 	}
+	if stats.Mark != MarkUnread && stats.Mark != MarkOldServer && mark != commit {
+		if err := st.SetHistoryMark(ctx, commit, mark, epoch); err != nil {
+			logf("history mark not moved: %v", err)
+		}
+	}
 	return commit, stats, nil
+}
+
+// markedRanges returns the outcome of the mark and the number of leading ranges whose last commit the mark reaches:
+// each earlier range lies before that commit on the first-parent chain, so the ranges reached are a prefix. A failed
+// check ends the search at the last range that it proved.
+func (g gitRepo) markedRanges(ctx context.Context, chain []string, ranges []historyRange, mark, head string) (string, int) {
+	if _, err := g.run(ctx, nil, "cat-file", "-e", mark+"^{commit}"); err != nil {
+		return MarkMissing, 0
+	}
+	switch ok, err := g.isAncestor(ctx, mark, head); {
+	case err != nil:
+		return MarkFailed, 0
+	case !ok:
+		return MarkNotAncestor, 0
+	}
+	lo, hi := 0, len(ranges)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		ok, err := g.isAncestor(ctx, chain[ranges[mid].last], mark)
+		if err != nil {
+			return MarkFailed, lo
+		}
+		if ok {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return MarkHit, lo
+}
+
+// isAncestor runs git merge-base --is-ancestor, whose exit status 1 means no and any other failure is an error.
+func (g gitRepo) isAncestor(ctx context.Context, a, b string) (bool, error) {
+	err := g.cmd(ctx, nil, "merge-base", "--is-ancestor", a, b).Run()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // gitRepo runs git with gitBounds and a thread count of the CPUs that the process may use on every call. A default

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -151,11 +152,16 @@ func runImport(ctx context.Context, args []string) error {
 	}
 	st := &store.HTTPStore{BaseURL: *api, Grant: grants, Client: &http.Client{Timeout: 5 * time.Minute}, Headers: headers}
 	if *depth == 0 {
+		ctx, span := tel.Tracer().Start(ctx, "vcs.import.history")
 		sha, stats, err := importer.ImportHistory(ctx, st, *remote, *ref, func(format string, args ...any) { logger.Info(fmt.Sprintf(format, args...)) })
+		span.SetAttributes(attribute.String("mark.outcome", stats.Mark), attribute.Int("mark.ranges_skipped", stats.Marked))
+		tel.Finish(span, err)
+		attrs := []any{"packs", stats.Uploaded, "skipped", stats.Skipped, "bytes", stats.Bytes, "mark.outcome", stats.Mark, "mark.ranges_skipped", stats.Marked}
 		if err != nil {
+			logger.Error("history imported", append(attrs, "error", err.Error())...)
 			return err
 		}
-		logger.Info("history imported", "packs", stats.Uploaded, "skipped", stats.Skipped, "bytes", stats.Bytes)
+		logger.Info("history imported", attrs...)
 		fmt.Println(sha)
 		return nil
 	}

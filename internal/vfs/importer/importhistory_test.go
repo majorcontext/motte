@@ -34,6 +34,12 @@ func (s *packSink) Has(_ context.Context, shas []gitpack.SHA) ([]bool, error) {
 	return make([]bool, len(shas)), nil
 }
 
+func (*packSink) HistoryMark(context.Context) (gitpack.SHA, int64, error) {
+	return gitpack.SHA{}, 0, nil
+}
+
+func (*packSink) SetHistoryMark(context.Context, gitpack.SHA, gitpack.SHA, int64) error { return nil }
+
 func (s *packSink) ImportPack(_ context.Context, idx, pack []byte) error {
 	s.sizes = append(s.sizes, len(pack))
 	s.objects = append(s.objects, int(binary.BigEndian.Uint32(idx[8+255*4:])))

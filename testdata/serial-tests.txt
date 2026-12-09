@@ -14,3 +14,4 @@ search TestCompileAllocatesLessThanItsCharge reads the allocation count of the w
 search/trigram TestARangeThatTheCacheRefusesIsNotCopied counts allocations with testing.AllocsPerRun, which counts the allocations of the whole process, so a parallel test would add to them
 internal/npack TestAWriteStaysInsideItsPlan reads the bytes that the whole process allocates, which a parallel test would add to
 internal/npack TestTheCodecsStayInsideTheirTerm reads the heap of the whole process, which a parallel test would change
+internal/vfs/importer TestImportHistoryAsksOnlyForTheRangesAfterTheMark lowers the package variable historyRangeObjects, which every history import reads

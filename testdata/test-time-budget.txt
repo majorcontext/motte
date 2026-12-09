@@ -93,7 +93,8 @@ count internal/vfs/store servers 2
 count internal/vfs/store schemas 2
 count internal/vfs/store processes 3
 # The upstream record test runs one script that makes its remotes.
-count internal/vfs/importer processes 17
+# The history mark test makes its history with git init and two git fast-import runs: 3 processes.
+count internal/vfs/importer processes 20
 count internal/repocheck processes 2
 # One service, by TestBarrierSnapshotRecordsEveryWrite. The 17 processes are the pluginkit probe of each of the 4
 # tests (4), the mapping helper and the two shell helpers of the writers that TestBarrier and the snapshot test start

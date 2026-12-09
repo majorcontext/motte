@@ -436,6 +436,28 @@ func (s *HTTPStore) SetUpstream(ctx context.Context, branch string, commit, repl
 	return cl.end(ctx, 0, err)
 }
 
+// HistoryMark returns the history mark of the repository: a zero commit when none is recorded.
+func (s *HTTPStore) HistoryMark(ctx context.Context) (gitpack.SHA, int64, error) {
+	ctx, cl := s.begin(ctx, "vcs.client.history_mark.get", "/v1/vcs/history-mark")
+	m, err := s.c().HistoryMark(ctx)
+	if err = cl.end(ctx, 0, err); err != nil || m.Commit == "" {
+		return gitpack.SHA{}, m.Epoch, err
+	}
+	sha, err := gitpack.ParseSHA(m.Commit)
+	return sha, m.Epoch, err
+}
+
+// SetHistoryMark moves the history mark to commit when the stored mark is expect, a zero commit for none, at epoch.
+func (s *HTTPStore) SetHistoryMark(ctx context.Context, commit, expect gitpack.SHA, epoch int64) error {
+	ctx, cl := s.begin(ctx, "vcs.client.history_mark.put", "/v1/vcs/history-mark")
+	req := api.HistoryMarkRequest{Commit: commit.String(), ExpectEpoch: epoch}
+	if expect != (gitpack.SHA{}) {
+		req.ExpectCommit = expect.String()
+	}
+	_, err := s.c().SetHistoryMark(ctx, req)
+	return cl.end(ctx, 0, err)
+}
+
 // PutBlob stores one blob over the in-memory limit of the store, of size bytes that it streams from r.
 func (s *HTTPStore) PutBlob(ctx context.Context, sha gitpack.SHA, size int64, r io.Reader) error {
 	ctx, cl := s.begin(ctx, "vcs.client.blob.put", "/v1/vcs/blobs/{sha}")
