@@ -258,7 +258,8 @@ func (v *VFS) openBlob(ctx context.Context, p string, e store.Entry) (store.Blob
 }
 
 // readAhead yields blobs worth fetching with the one at p: all files under the highest ancestor
-// directory whose subtree fits one batch, else the entries that follow p in depth-first order.
+// directory whose subtree fits one batch, then the entries that follow that directory in depth-first order, or, when no
+// subtree fits, the entries that follow p in depth-first order. The caller stops it at its own limit.
 func (v *VFS) readAhead(p string) func(yield func(store.Entry) bool) {
 	return func(yield func(store.Entry) bool) {
 		comps := strings.Split(p, "/")
@@ -290,11 +291,15 @@ func (v *VFS) readAhead(p string) func(yield func(store.Entry) bool) {
 			t = nt
 		}
 		// candidate roots: the trees on the path, top-down (stack[0].t is the repository root).
-		for _, f := range stack {
+		for k, f := range stack {
 			st := v.stats(f.t)
 			if st.ok && st.files <= v.c.PrefetchN && st.bytes <= v.c.PrefetchB {
-				v.walkFiles(f.t, yield)
-				return
+				if !v.walkFiles(f.t, yield) || k == 0 {
+					return
+				}
+				v.c.ReadAheadFills.Add(1)
+				stack = stack[:k]
+				break
 			}
 		}
 		for len(stack) > 0 {

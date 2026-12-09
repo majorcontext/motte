@@ -207,8 +207,8 @@ type extraStats struct {
 	calls []tel.CallWindow
 }
 
-// cacheShare is the number of tree and blob reads that each tier served in an interval.
-type cacheShare struct{ treeMemory, treeStore, blobDisk, blobStore uint64 }
+// cacheShare is the number of tree and blob reads that each tier served, and of read-aheads that went on, in an interval.
+type cacheShare struct{ treeMemory, treeStore, blobDisk, blobStore, readAheadFills uint64 }
 
 // emitStats writes one vfs.stats record, or nothing when the interval had no activity. It returns whether it wrote.
 func emitStats(t tel.Telemetry, ctx context.Context, m *mountStats, x extraStats, final bool) bool {
@@ -243,6 +243,7 @@ func emitStats(t tel.Telemetry, ctx context.Context, m *mountStats, x extraStats
 		slog.Uint64("slow_spans_dropped", drops),
 		slog.Uint64("tree_memory_hits", x.cache.treeMemory), slog.Uint64("tree_store_reads", x.cache.treeStore),
 		slog.Uint64("blob_disk_hits", x.cache.blobDisk), slog.Uint64("blob_store_reads", x.cache.blobStore),
+		slog.Uint64("readahead_fills", x.cache.readAheadFills),
 		slog.Bool("final", final))
 	t.Log().InfoContext(ctx, "vfs.stats", args...)
 	return true

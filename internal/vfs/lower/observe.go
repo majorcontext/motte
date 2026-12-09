@@ -122,10 +122,11 @@ func (v *VFS) CallStats() *tel.CallStats { return v.calls }
 func (v *VFS) cacheShare() cacheShare {
 	v.shareMu.Lock()
 	defer v.shareMu.Unlock()
-	var now [4]uint64
+	var now [5]uint64
 	now[0], now[1] = uint64(v.c.TreeHits.Load()), uint64(v.c.TreeMisses.Load())
 	now[2], now[3] = uint64(v.c.BlobHits.Load()), uint64(v.c.BlobMisses.Load())
-	s := cacheShare{now[0] - v.lastShare[0], now[1] - v.lastShare[1], now[2] - v.lastShare[2], now[3] - v.lastShare[3]}
+	now[4] = uint64(v.c.ReadAheadFills.Load())
+	s := cacheShare{now[0] - v.lastShare[0], now[1] - v.lastShare[1], now[2] - v.lastShare[2], now[3] - v.lastShare[3], now[4] - v.lastShare[4]}
 	v.lastShare = now
 	return s
 }
@@ -137,7 +138,7 @@ type statsState struct {
 	firstRead atomic.Bool
 	published time.Time
 	shareMu   sync.Mutex
-	lastShare [4]uint64
+	lastShare [5]uint64
 }
 
 // pathDepth is the number of components of a slash-separated path; the empty path is the root.

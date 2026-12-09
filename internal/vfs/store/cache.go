@@ -52,6 +52,7 @@ type Cache struct {
 	inflight map[gitpack.SHA]chan struct{}
 
 	BlobHits, BlobMisses, TreeMisses, TreeHits atomic.Int64
+	ReadAheadFills                             atomic.Int64
 	// Tel carries the correlation attributes of the spans of this cache.
 	Tel tel.Telemetry
 }
