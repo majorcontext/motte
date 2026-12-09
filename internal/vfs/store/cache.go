@@ -286,6 +286,7 @@ func (c *Cache) publishSegment(s gitpack.SHA, h SegHandle) error {
 func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) bool)) error {
 	s := e.SHA
 	fetched := false
+	var ownErr error
 	for {
 		if h, ok := c.inSegment(e); ok {
 			h.Close()
@@ -295,6 +296,9 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 		if c.held(e) {
 			c.BlobHits.Add(1)
 			return nil
+		}
+		if ownErr != nil {
+			return ownErr
 		}
 		if fetched {
 			return fmt.Errorf("store: the blob %s has %d bytes in the cache, and its tree entry says %d", s, c.size(s), e.Size)
@@ -351,6 +355,10 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 			}
 		}
 		take(&batch, chs, &bytes)
+		var res chan error
+		if len(batch) > 1 && e.Size <= gitpack.MaxObjectBytes && !c.closed.Load() && c.acquireBackground() {
+			res = make(chan error, 1)
+		}
 		if e.Size <= gitpack.MaxObjectBytes && !c.closed.Load() {
 			for range c.Pipeline {
 				if ci >= len(cands) || !c.acquireBackground() {
@@ -363,11 +371,29 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 					break
 				}
 				c.bgWG.Add(1)
-				go c.fetchBackground(ctx, more, mchs, mbytes)
+				go c.fetchBackground(ctx, more, mchs, mbytes, nil)
 			}
+		}
+		own := chs[s]
+		if res != nil {
+			c.bgWG.Add(1)
+			go c.fetchBackground(ctx, batch, chs, bytes, res)
 		}
 		c.mu.Unlock()
 
+		if res != nil {
+			select {
+			case <-own:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			select {
+			case ownErr = <-res:
+			default:
+			}
+			fetched = true
+			continue
+		}
 		c.BlobMisses.Add(int64(len(batch)))
 		var n int
 		var err error
@@ -417,7 +443,7 @@ func (c *Cache) finish(chs map[gitpack.SHA]chan struct{}, batch []gitpack.SHA, n
 
 func (c *Cache) initBackground() {
 	c.bgOnce.Do(func() {
-		c.bg = make(chan struct{}, max(c.Pipeline, 1))
+		c.bg = make(chan struct{}, max(c.Pipeline, 0)+1)
 		c.stop = make(chan struct{})
 	})
 }
@@ -433,7 +459,7 @@ func (c *Cache) acquireBackground() bool {
 }
 
 // fetchBackground outlives the request of the miss, so only Close ends it.
-func (c *Cache) fetchBackground(req context.Context, batch []gitpack.SHA, chs map[gitpack.SHA]chan struct{}, bytes int64) {
+func (c *Cache) fetchBackground(req context.Context, batch []gitpack.SHA, chs map[gitpack.SHA]chan struct{}, bytes int64, own chan<- error) {
 	defer c.bgWG.Done()
 	defer func() { <-c.bg }()
 	ctx, cancel := context.WithCancel(context.WithoutCancel(req))
@@ -448,7 +474,10 @@ func (c *Cache) fetchBackground(req context.Context, batch []gitpack.SHA, chs ma
 		}
 	}()
 	c.BlobMisses.Add(int64(len(batch)))
-	n, _ := c.fetchTraced(ctx, batch, bytes, c.releaser(chs))
+	n, err := c.fetchTraced(ctx, batch, bytes, c.releaser(chs))
+	if own != nil {
+		own <- err
+	}
 	c.finish(chs, batch, n)
 }
 

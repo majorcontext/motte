@@ -502,3 +502,64 @@ func TestATreeReadReturnsTheTreeThatItReadWhateverTheCacheKeeps(t *testing.T) {
 		t.Errorf("Tree = %v, %v after %d reads, want the root after 1", got, err, st.reads.Load())
 	}
 }
+
+type stallStream struct {
+	store.Store
+	release chan struct{}
+	blobs   [][]byte
+}
+
+func (s *stallStream) StreamBlobs(ctx context.Context, shas []gitpack.SHA, fn func(gitpack.SHA, []byte) error) error {
+	for i, h := range shas {
+		if i == 1 {
+			select {
+			case <-s.release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if err := fn(h, s.blobs[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TestAMissReturnsAtItsOwnBlobWhileTheRestOfItsBatchIsStillRead: the stream stores the first blob of a batch at once, so
+// its reader must not wait for the blobs behind it, and Close must end the read of them.
+func TestAMissReturnsAtItsOwnBlobWhileTheRestOfItsBatchIsStillRead(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		st := &stallStream{release: make(chan struct{})}
+		var es []store.Entry
+		for _, body := range []string{"a", "b", "c"} {
+			st.blobs = append(st.blobs, []byte(body))
+			es = append(es, store.Entry{Mode: 0o100644, SHA: gitpack.Hash(gitpack.Blob, []byte(body)), Size: 1})
+		}
+		c := store.NewCache(st, t.TempDir())
+		if err := c.UseSegments(); err != nil {
+			t.Fatal(err)
+		}
+		c.Pipeline = 0
+		next := func(yield func(store.Entry) bool) {
+			_ = yield(es[1]) && yield(es[2])
+		}
+		returned := make(chan error, 1)
+		go func() {
+			_, err := c.Blob(t.Context(), es[0], next)
+			returned <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-returned:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("the read of the first blob waited for the rest of its batch")
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
