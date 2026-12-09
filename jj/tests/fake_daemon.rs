@@ -1064,6 +1064,80 @@ fn a_snapshot_asks_the_daemon_to_skip_only_ignored_layer_roots_that_the_tree_lac
 }
 
 #[test]
+fn a_snapshot_under_the_token_of_the_last_one_scans_nothing() {
+    let f = Fixture::new();
+    let files: BTreeMap<&str, &str> = [("a", "1"), ("b", "2")].into();
+    let ws = f.workspace(&files, &[]);
+    std::fs::write(ws.mount.join("b"), "two").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .push(serde_json::json!({"path": "b", "kind": "file"}));
+    let trace = f.dir.path().join("trace.log");
+    let env = [
+        ("MOTTE_JJ_TRACE", "1"),
+        ("MOTTE_JJ_TRACE_FILE", trace.to_str().unwrap()),
+    ];
+    let scans = || {
+        std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .matches("snapshot(overlay)")
+            .count()
+    };
+    let base = f.daemon.ops("dirty");
+    let dirty = || f.daemon.ops("dirty") - base;
+    f.jj_env(&ws.mount, &["st"], &env);
+    assert_eq!((dirty(), scans()), (1, 1));
+    let st = f.jj_env(&ws.mount, &["st"], &env);
+    assert!(st.contains("M b"), "{st}");
+    assert_eq!((dirty(), scans()), (1, 1));
+    f.daemon.state.lock().unwrap().token = "b0:2".into();
+    f.jj_env(&ws.mount, &["st"], &env);
+    assert_eq!((dirty(), scans()), (2, 2));
+    f.daemon.state.lock().unwrap().token = "b0:2:unsettled.7".into();
+    f.jj_env(&ws.mount, &["st"], &env);
+    f.jj_env(&ws.mount, &["st"], &env);
+    assert_eq!((dirty(), scans()), (4, 4));
+}
+
+#[test]
+fn a_force_track_request_is_not_answered_from_the_last_snapshot() {
+    let f = Fixture::new();
+    let files: BTreeMap<&str, &str> = [(".gitignore", "zz\n"), ("a", "1")].into();
+    let ws = f.workspace(&files, &[]);
+    std::fs::write(ws.mount.join("zz"), "x").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .push(serde_json::json!({"path": "zz", "kind": "file"}));
+    f.jj(&ws.mount, &["st"]);
+    assert!(!f.jj(&ws.mount, &["file", "list"]).contains("zz"));
+    f.jj(&ws.mount, &["file", "track", "--include-ignored", "zz"]);
+    assert!(f.jj(&ws.mount, &["file", "list"]).contains("zz"));
+}
+
+#[test]
+fn a_snapshot_over_another_base_tree_scans_again() {
+    let f = Fixture::new();
+    let files: BTreeMap<&str, &str> = [("a", "1")].into();
+    let ws = f.workspace(&files, &[]);
+    f.jj(&ws.mount, &["st"]);
+    let base = f.daemon.ops("dirty");
+    f.jj(&ws.mount, &["st"]);
+    assert_eq!(f.daemon.ops("dirty"), base);
+    let other = f.tree(&[("a", "2")].into());
+    f.daemon.state.lock().unwrap().base_tree = other.hex();
+    f.jj(&ws.mount, &["st"]);
+    assert_eq!(f.daemon.ops("dirty"), base + 1);
+}
+
+#[test]
 fn a_swap_that_cannot_connect_is_not_sent() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};

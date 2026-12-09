@@ -312,12 +312,12 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "dirty" => {
             note_skip(st, rq)?;
             Ok(
-                json!({"boot": "b0", "token": st.token, "base_tree": st.base_tree, "entries": st.entries}),
+                json!({"boot": "b0", "token": shown_token(st), "base_tree": st.base_tree, "entries": st.entries}),
             )
         }
         "token" if !st.token.is_empty() => {
             note_skip(st, rq)?;
-            Ok(json!({"boot": "b0", "token": st.token, "base_tree": st.base_tree}))
+            Ok(json!({"boot": "b0", "token": shown_token(st), "base_tree": st.base_tree}))
         }
         "changes" => Ok(
             json!({"boot": "b0", "token": st.token, "base_tree": st.base_tree, "changes": st.changes}),
@@ -325,6 +325,17 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "stats" => Ok(json!({"blob_hits": 0, "blob_misses": 0, "tree_calls": 0})),
         _ => Err(("unknown_op", "unknown op".to_owned())),
     }
+}
+
+/// The real token moves with the walk, so a test that edits the entries needs no second step to move it.
+fn shown_token(st: &State) -> String {
+    use std::hash::{Hash as _, Hasher as _};
+    if st.token.is_empty() {
+        return String::new();
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(&st.entries).unwrap().hash(&mut h);
+    format!("{}.{:x}", st.token, h.finish())
 }
 
 fn note_skip(st: &mut State, rq: &Value) -> Result<(), Failure> {

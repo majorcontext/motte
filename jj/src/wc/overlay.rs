@@ -8,12 +8,13 @@ use std::time::Instant;
 
 use futures::StreamExt as _;
 use jj_lib::backend::{MergedTreeValueExt as _, TreeId};
-use jj_lib::matchers::EverythingMatcher;
+use jj_lib::matchers::{EverythingMatcher, Visit};
 use jj_lib::merged_tree::{MergedTree, TreeDiffEntry};
-use jj_lib::repo_path::RepoPathBuf;
+use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::working_copy::{SnapshotError, SnapshotOptions, SnapshotStats};
 
 use super::cache::FileCache;
+use super::settled::{self, Settled};
 use super::{
     Built, FORCE_FULL, Item, LAST_SNAPSHOT, LockedVfsWorkingCopy, is_reserved, now_ns, snap_err,
 };
@@ -33,6 +34,7 @@ impl LockedVfsWorkingCopy {
         &mut self,
         options: &SnapshotOptions<'_>,
         reply: DirtyReply,
+        skip: Vec<String>,
         op: &mut crate::trace::Op,
         t_all: Instant,
     ) -> Result<(MergedTree, SnapshotStats), SnapshotError> {
@@ -51,6 +53,17 @@ impl LockedVfsWorkingCopy {
         let built = self
             .build_tree(options, &items, Some(&loaded), !full, start_ns)
             .await?;
+        let settled = Settled::of(
+            &self.st.mount,
+            &reply.token,
+            &reply.base_tree,
+            &built.tree,
+            options.max_new_file_size,
+            skip,
+        )
+        .filter(|_| {
+            built.stats.untracked_paths.is_empty() && built.stats.invalid_utf8_paths.is_empty()
+        });
         let Built {
             tree,
             stats,
@@ -68,6 +81,15 @@ impl LockedVfsWorkingCopy {
                 }
             });
         }
+        let state = self.state_path.clone();
+        self.ctl.after_flush(move || match settled {
+            Some(s) => {
+                if let Err(e) = s.save(&state) {
+                    eprintln!("warning: cannot write the settled token: {e}");
+                }
+            }
+            None => settled::discard(&state),
+        });
         if tree.tree_ids_and_labels() != self.tree.tree_ids_and_labels()
             || !self.st.unwritten.is_empty()
         {
@@ -84,6 +106,32 @@ impl LockedVfsWorkingCopy {
             t_all.elapsed()
         ));
         Ok((tree, stats))
+    }
+
+    /// A request to force-track a path never reuses a snapshot: the last one left the path out
+    /// under other options. The trust is that of the check that skips a publish and of the stamps:
+    /// a settled token that two walks share means no entry outside the skip list changed. A rule
+    /// outside the upper directory, such as the global ignore file, is not in the token.
+    pub(super) fn unchanged_since_last(
+        &self,
+        options: &SnapshotOptions<'_>,
+        op: &mut crate::trace::Op,
+    ) -> Option<(MergedTree, SnapshotStats)> {
+        if FORCE_FULL.load(Ordering::Relaxed)
+            || !self.st.unwritten.is_empty()
+            || options.force_tracking_matcher.visit(RepoPath::root()) != Visit::Nothing
+        {
+            return None;
+        }
+        let last = Settled::load(&self.state_path, &self.st.mount)?;
+        let shown = self.ctl.token(&last.skip).ok()?;
+        if !last.holds(&shown, &self.tree, options.max_new_file_size) {
+            return None;
+        }
+        op.set("unchanged", 1);
+        LAST_SNAPSHOT[0].store(0, Ordering::Relaxed);
+        LAST_SNAPSHOT[1].store(0, Ordering::Relaxed);
+        Some((self.tree.clone(), SnapshotStats::default()))
     }
 
     /// Every path to settle: the dirty set, and each path where the last snapshot tree differs from

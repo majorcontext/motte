@@ -1,0 +1,87 @@
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use jj_lib::merged_tree::MergedTree;
+use jj_lib::object_id::ObjectId as _;
+use serde::{Deserialize, Serialize};
+
+use crate::ctl::{TokenReply, token_settled};
+
+const FILE: &str = "motte_wc_settled.json";
+const VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Settled {
+    version: u32,
+    mount: PathBuf,
+    token: String,
+    base_tree: String,
+    tree_ids: Vec<String>,
+    labels: Vec<String>,
+    max_new_file_size: u64,
+    pub(crate) skip: Vec<String>,
+}
+
+fn ids(tree: &MergedTree) -> (Vec<String>, Vec<String>) {
+    (
+        tree.tree_ids().iter().map(|i| i.hex()).collect(),
+        tree.labels().as_slice().to_vec(),
+    )
+}
+
+impl Settled {
+    pub(crate) fn of(
+        mount: &Path,
+        token: &str,
+        base_tree: &str,
+        tree: &MergedTree,
+        max_new_file_size: u64,
+        skip: Vec<String>,
+    ) -> Option<Self> {
+        let (tree_ids, labels) = ids(tree);
+        token_settled(token).then(|| Self {
+            version: VERSION,
+            mount: mount.to_owned(),
+            token: token.to_owned(),
+            base_tree: base_tree.to_owned(),
+            tree_ids,
+            labels,
+            max_new_file_size,
+            skip,
+        })
+    }
+
+    pub(crate) fn load(state: &Path, mount: &Path) -> Option<Self> {
+        fs::read(state.join(FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
+            .filter(|s| s.version == VERSION && s.mount == mount)
+    }
+
+    pub(crate) fn holds(
+        &self,
+        shown: &TokenReply,
+        tree: &MergedTree,
+        max_new_file_size: u64,
+    ) -> bool {
+        let (tree_ids, labels) = ids(tree);
+        shown.settled()
+            && shown.token == self.token
+            && shown.base_tree == self.base_tree
+            && tree_ids == self.tree_ids
+            && labels == self.labels
+            && max_new_file_size == self.max_new_file_size
+    }
+
+    pub(crate) fn save(&self, state: &Path) -> io::Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(state)?;
+        tmp.write_all(&serde_json::to_vec(self).map_err(io::Error::other)?)?;
+        tmp.persist(state.join(FILE)).map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn discard(state: &Path) {
+    let _ = fs::remove_file(state.join(FILE));
+}

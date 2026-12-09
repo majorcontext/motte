@@ -50,6 +50,7 @@ use crate::spool::Held;
 
 mod cache;
 mod overlay;
+mod settled;
 pub mod skip;
 use cache::{FileCache, Stamp};
 
@@ -630,6 +631,7 @@ impl LockedVfsWorkingCopy {
         self.dirty = true;
         self.st.unwritten.clear();
         cache::discard(&self.state_path);
+        settled::discard(&self.state_path);
     }
 
     /// Records the marker length of each conflicted path that the mount shows with markers.
@@ -1048,6 +1050,9 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
         let mut op = crate::trace::span("jj.snapshot");
         let t_all = Instant::now();
         syncfs(self.mount()).map_err(|e| snap_err("syncfs on the mount failed", e))?;
+        if let Some(unchanged) = self.unchanged_since_last(options, &mut op) {
+            return Ok(unchanged);
+        }
         let skip = skip::skip_roots(
             &self.store,
             &self.tree,
@@ -1060,7 +1065,8 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
             .ctl
             .dirty(&skip)
             .map_err(|e| snap_err("daemon dirty query failed", e))?;
-        self.snapshot_overlay(options, reply, &mut op, t_all).await
+        self.snapshot_overlay(options, reply, skip, &mut op, t_all)
+            .await
     }
 
     async fn check_out(&mut self, commit: &Commit) -> Result<CheckoutStats, CheckoutError> {
