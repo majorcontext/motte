@@ -196,7 +196,24 @@ const NativeFixedBytes = nativeFixedBytes
 
 func (s *Service) SetNativeCapForTest(n int) { s.ncap = n }
 
-func DropLayers(s *Service) { s.icache.removeIf(func(any) bool { return true }, nil) }
+func DropLayers(s *Service) {
+	s.icache.removeIf(func(any) bool { return true }, nil)
+	s.hcache.removeIf(func(any) bool { return true }, nil)
+}
+
+// WithLayerCacheBytes sets the bound of the layer cache.
+func WithLayerCacheBytes(n int64) Option { return func(s *Service) { s.icache = newClockCache(n) } }
+
+// WithHandleCacheBytes sets the bound of the handle cache.
+func WithHandleCacheBytes(n int64) Option { return func(s *Service) { s.hcache = newClockCache(n) } }
+
+// ScanBlocksForTest charges blocks of records of n bytes in all to the layer cache, as a stream of many blobs does.
+func ScanBlocksForTest(s *Service, n int64) {
+	for i := 0; n > 0; i++ {
+		s.icache.put(blockKey{"scan", i}, []byte{0}, 64<<10)
+		n -= 64 << 10
+	}
+}
 
 func (r *Reader) NativeStatsForTest() NativeStats { return r.v.s.NativeStats() }
 

@@ -47,11 +47,11 @@ func TestPurgeDeletesEveryKeyOfTheRepoAndTheWorkspaceInPagesAndForgetEmptiesTheC
 	if _, _, err := w.svc.Get(t.Context(), repo, w.have[0]); err != nil {
 		t.Fatal(err)
 	}
-	if st := w.svc.CacheStats(); st.OpenPacks == 0 || st.IndexResident == 0 || w.svc.OpCacheUsed() == 0 {
+	if st := w.svc.CacheStats(); st.OpenPacks == 0 || st.IndexResident+st.HandleResident == 0 || w.svc.OpCacheUsed() == 0 {
 		t.Fatalf("caches are empty before Forget: %+v", st)
 	}
 	w.svc.Forget(repo, []string{"ws1"})
-	if st := w.svc.CacheStats(); st.OpenPacks != 0 || st.IndexResident != 0 || st.RangeCacheBytes != 0 || w.svc.OpCacheUsed() != 0 {
+	if st := w.svc.CacheStats(); st.OpenPacks != 0 || st.IndexResident != 0 || st.HandleResident != 0 || st.RangeCacheBytes != 0 || w.svc.OpCacheUsed() != 0 {
 		t.Fatalf("caches hold entries after Forget: %+v", st)
 	}
 	var total, pages int

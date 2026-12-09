@@ -52,21 +52,22 @@ func (c *clockCache) peek(k any) (any, bool) {
 	return v.(*clockEntry).val, true
 }
 
-func (c *clockCache) put(k, v any, size int) { c.putIf(k, v, int64(size), nil) }
+func (c *clockCache) put(k, v any, size int) int { return c.putIf(k, v, int64(size), nil) }
 
 // putIf keeps v under k and charges size, and evicts until the charge fits, though never the entry it just added. It
-// keeps nothing when admit is set and returns false; admit runs under mu. A key that is present only gets flagged.
-func (c *clockCache) putIf(k, v any, size int64, admit func() bool) {
+// keeps nothing when admit is set and returns false; admit runs under mu. A key that is present only gets flagged. It
+// returns the number of entries that this call evicted, counted under mu, so that a concurrent insert is never blamed.
+func (c *clockCache) putIf(k, v any, size int64, admit func() bool) (evicted int) {
 	e := &clockEntry{key: k, val: v, size: size}
 	e.visited.Store(true)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if admit != nil && !admit() {
-		return
+		return 0
 	}
 	if old, loaded := c.m.LoadOrStore(k, e); loaded {
 		old.(*clockEntry).visited.Store(true)
-		return
+		return 0
 	}
 	if c.hand == nil {
 		c.ring.PushBack(e)
@@ -83,7 +84,9 @@ func (c *clockCache) putIf(k, v any, size int64, admit func() bool) {
 		}
 		c.remove(c.hand)
 		c.evicted.Add(1)
+		evicted++
 	}
+	return evicted
 }
 
 // advance moves the hand to the next entry of the circle. The caller holds mu.

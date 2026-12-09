@@ -41,20 +41,25 @@ type blockKey struct {
 
 func (s *Service) layer(ctx context.Context, prefix string, e midx.Entry) (*layerH, error) {
 	key := prefix + "/" + e.Key
+	if h, ok := s.hcache.get(key); ok {
+		s.hhits.Add(1)
+		return h.(*layerH), nil
+	}
 	if h, ok := s.icache.get(key); ok {
-		s.ihits.Add(1)
+		s.hhits.Add(1)
 		return h.(*layerH), nil
 	}
 	ch := s.shared(ctx, key, layerLoadTimeout, func(load context.Context) (any, error) {
-		s.imisses.Add(1)
+		s.hloads.Add(1)
+		load, st := WithStats(load)
 		if e.IsNative() {
 			h, size, release, err := s.loadNative(load, key, e)
 			if err != nil {
 				return nil, err
 			}
 			defer release()
-			s.icache.put(key, h, size)
-			return h, nil
+			s.keepHandle(key, h, size)
+			return loadedLayer{h, st.RangeBytes.Load() + st.IndexBytes.Load()}, nil
 		}
 		release, err := s.admitLayerRead(load, layerReadBytes(e))
 		if err != nil {
@@ -65,18 +70,39 @@ func (s *Service) layer(ctx context.Context, prefix string, e midx.Entry) (*laye
 		if err != nil {
 			return nil, err
 		}
-		s.icache.put(key, h, size)
-		return h, nil
+		s.keepHandle(key, h, size)
+		return loadedLayer{h, int64(size)}, nil
 	})
 	select {
 	case r := <-ch:
 		if r.Err != nil {
 			return nil, r.Err
 		}
-		return r.Val.(*layerH), nil
+		l := r.Val.(loadedLayer)
+		statsFrom(ctx).handleLoad(l.read)
+		return l.h, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// loadedLayer is a loaded handle and the bytes that its load read from the bucket.
+type loadedLayer struct {
+	h    *layerH
+	read int64
+}
+
+// keepHandle charges a handle to the handle cache, or to the layer cache when it alone is larger than the bound of the
+// handle cache, so that the handle cache never holds more than its bound and every handle stays charged. It counts the
+// large handles whose charge evicted from the layer cache, which the warm-up reads as handle evictions.
+func (s *Service) keepHandle(key string, h *layerH, size int) {
+	if int64(size) > s.hcache.max {
+		if s.icache.put(key, h, size) > 0 {
+			s.hspills.Add(1)
+		}
+		return
+	}
+	s.hcache.put(key, h, size)
 }
 
 // handle returns layer i of the view. The first probe of a request goes through the layer cache; the next ones read a

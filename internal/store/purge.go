@@ -172,6 +172,7 @@ func (s *Service) forgetPrefix(p string) {
 	under := func(k string) bool {
 		return strings.HasPrefix(k, p+"/") || strings.HasPrefix(k, "sz|"+p+"/") || strings.HasPrefix(k, "cg|"+p+"/")
 	}
+	s.hcache.removeIf(func(k any) bool { key, _ := k.(string); return under(key) }, nil)
 	s.icache.removeIf(func(k any) bool {
 		switch k := k.(type) {
 		case string:

@@ -89,6 +89,87 @@ func TestHasReadsTheBlocksOfALayerTogether(t *testing.T) {
 	})
 }
 
+// A scan of more blocks than the layer cache holds evicted the layer handles, so every later lookup read its layers
+// from the bucket again.
+func TestABlockScanLeavesTheLayerHandlesCached(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.push(4)
+	b := &spy{Store: w.mem}
+	svc := store.New(b, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	if _, err := svc.Has(t.Context(), repo, w.have[:1]); err != nil {
+		t.Fatal(err)
+	}
+	store.ScanBlocksForTest(svc, 160<<20)
+	before := b.reads.Load()
+	if _, err := svc.Has(t.Context(), repo, w.have[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if n := b.reads.Load() - before; n != 0 {
+		t.Errorf("%d bucket reads after a block scan, want 0: the scan evicted a layer handle", n)
+	}
+}
+
+// A handle larger than the bound of the handle cache took the cache past its bound, and a request counted an estimate
+// of a load, not the bytes that it read.
+func TestALayerHandleLargerThanTheHandleCacheStaysChargedOutsideIt(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.push(64)
+	var idx int64
+	for _, k := range w.mem.keys() {
+		if strings.HasSuffix(k, ".idx") {
+			w.mem.mu.Lock()
+			idx += int64(len(w.mem.m[k]))
+			w.mem.mu.Unlock()
+		}
+	}
+	b := &spy{Store: w.mem}
+	svc := store.New(b, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithHandleCacheBytes(idx-1))
+	ctx, st := store.WithStats(t.Context())
+	if _, err := svc.Has(ctx, repo, w.have[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.HandleBytes.Load(); got != idx {
+		t.Errorf("handle_load_bytes %d, want the %d bytes of the index that the load read", got, idx)
+	}
+	if c := svc.CacheStats(); c.HandleResident > idx-1 || c.IndexResident < idx {
+		t.Errorf("handle cache %d bytes over a bound of %d, layer cache %d: want the handle charged to the layer cache", c.HandleResident, idx-1, c.IndexResident)
+	}
+	before := b.reads.Load()
+	if _, err := svc.Has(t.Context(), repo, w.have[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if n := b.reads.Load() - before; n != 0 {
+		t.Errorf("%d bucket reads for a kept handle, want 0", n)
+	}
+}
+
+// Large handles go to the layer cache, so a warm-up that watched only the handle cache kept loading large handles that
+// evicted each other.
+func TestWarmStopsWhenLargeHandlesEvictEachOther(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	store.SetTailLimits(w.svc, 100, 100)
+	store.SetMergePacks(w.svc, 1)
+	for range 6 {
+		w.push(4)
+	}
+	layers := int64(w.layers())
+	all := store.New(w.mem, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	if err := all.Warm(t.Context(), []store.Repo{repo}, 1); err != nil {
+		t.Fatal(err)
+	}
+	total := all.CacheStats().HandleResident
+	svc := store.New(w.mem, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithHandleCacheBytes(1), store.WithLayerCacheBytes(total*5/(2*layers)))
+	if err := svc.Warm(t.Context(), []store.Repo{repo}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if loads := svc.CacheStats().HandleLoads; layers < 6 || loads > 4 {
+		t.Errorf("the warm-up loaded %d of %d large handles into a layer cache that holds 2, want it to stop after the load that the first eviction found queued", loads, layers)
+	}
+}
+
 func TestHasAnswersAbsentWhenALayerFileIsGone(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)

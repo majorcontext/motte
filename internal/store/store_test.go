@@ -625,7 +625,7 @@ func TestGraphLookupsOfOneRequestTakeTheLayerCacheOncePerGraph(t *testing.T) {
 		}
 	}
 	after := svc.CacheStats()
-	if n := after.IndexHits + after.IndexMisses - before.IndexHits - before.IndexMisses; n > 8 {
+	if n := after.IndexHits + after.IndexMisses + after.HandleHits + after.HandleLoads - before.IndexHits - before.IndexMisses - before.HandleHits - before.HandleLoads; n > 8 {
 		t.Errorf("200 lookups took the layer cache %d times, want once for each graph of the request", n)
 	}
 }
@@ -914,7 +914,7 @@ func TestManyProbesOfOneRequestTakeTheLayerCacheOncePerLayer(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := cold.CacheStats()
-	if n := after.IndexHits + after.IndexMisses - before.IndexHits - before.IndexMisses; n > 4*layers {
+	if n := after.IndexHits + after.IndexMisses + after.HandleHits + after.HandleLoads - before.IndexHits - before.IndexMisses - before.HandleHits - before.HandleLoads; n > 4*layers {
 		t.Errorf("500 probes of %d layers took the layer cache %d times, want once for each layer", layers, n)
 	}
 }

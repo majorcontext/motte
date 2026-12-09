@@ -111,3 +111,28 @@ func TestAHotSetOutlivesAScan(t *testing.T) {
 		t.Errorf("hot set hit rate %.2f during a scan, want at least 0.95", rate)
 	}
 }
+
+func TestEachInsertReportsOnlyTheEvictionsItCaused(t *testing.T) {
+	t.Parallel()
+	c := newClockCache(500)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	sum := 0
+	for g := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			own := 0
+			for i := range 2000 {
+				own += c.put(g*2000+i, i, 10)
+			}
+			mu.Lock()
+			sum += own
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if sum != c.evictions() {
+		t.Errorf("inserts report %d evictions, the cache made %d", sum, c.evictions())
+	}
+}

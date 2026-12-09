@@ -121,13 +121,13 @@ func (s *delShared) evictsAfterElsewhere(t *testing.T, id string, load func(r *d
 	r.text = r.repo(true)
 	load(r)
 	loaded := server.CacheStats(s.srv)
-	if loaded.OpenPacks == 0 && loaded.IndexResident == 0 {
+	if loaded.OpenPacks == 0 && loaded.IndexResident+loaded.HandleResident == 0 {
 		t.Fatal("the load left no local cache entry")
 	}
 	r.finishElsewhere()
 	meet(r)
 	got := server.CacheStats(s.srv)
-	if got.OpenPacks >= loaded.OpenPacks && got.IndexResident >= loaded.IndexResident {
+	if got.OpenPacks >= loaded.OpenPacks && got.IndexResident+got.HandleResident >= loaded.IndexResident+loaded.HandleResident {
 		t.Errorf("caches after the tombstone hit = %+v, want fewer entries than %+v", got, loaded)
 	}
 }

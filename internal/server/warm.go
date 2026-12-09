@@ -47,8 +47,9 @@ func (s *Server) warm(ctx context.Context) error {
 		return err
 	}
 	after := s.objects.CacheStats()
-	s.logger.Info("pack index warm-up done", "repos", len(rs), "loads", after.IndexMisses-before.IndexMisses,
-		"cache_bytes", after.IndexResident, "stopped_at_eviction", after.IndexEvictions > before.IndexEvictions,
+	s.logger.Info("pack index warm-up done", "repos", len(rs), "loads", after.HandleLoads-before.HandleLoads,
+		"cache_bytes", after.HandleResident, "stopped_at_eviction",
+		after.HandleEvictions+after.HandleSpills > before.HandleEvictions+before.HandleSpills,
 		"duration_ms", s.clock.Since(start).Milliseconds())
 	return nil
 }

@@ -367,9 +367,9 @@ func graphBytes(layers []midx.Entry) int64 {
 	return n
 }
 
-// maxGraphWorkingBytes bounds the graph files that one lookup considers, which is half of the layer cache: graphs that
-// cannot all stay in the cache would evict each other at each lookup.
-const maxGraphWorkingBytes = maxIndexBytes / 2
+// maxGraphWorkingBytes bounds the graph files that one lookup considers, which is two thirds of the layer cache: graphs
+// that cannot all stay in the cache would evict each other at each lookup.
+const maxGraphWorkingBytes = 64 << 20
 
 // graphLayers returns the indexes of the layers whose graphs a lookup probes, newest first: the newest layers that
 // have a graph, while their files together stay within maxGraphWorkingBytes. A commit in an older layer is read as an

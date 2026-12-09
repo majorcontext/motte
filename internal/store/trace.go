@@ -17,7 +17,7 @@ var tracer = otel.Tracer("go.majorcontext.com/motte/internal/store")
 // Stats counts what one request read from the store. A handler puts one in the context with WithStats and reads it when
 // the request ends. A nil *Stats counts nothing.
 type Stats struct {
-	Objects, Bytes, Layers, RangeReads, RangeBytes, RangeHits, RangeMisses, IndexReads, IndexBytes, MaxDepth, SlotWaitNanos atomic.Int64
+	Objects, Bytes, Layers, RangeReads, RangeBytes, RangeHits, RangeMisses, IndexReads, IndexBytes, HandleLoads, HandleBytes, MaxDepth, SlotWaitNanos atomic.Int64
 }
 
 type statsKey struct{}
@@ -77,6 +77,13 @@ func (s *Stats) indexRead(n int64) {
 	}
 }
 
+func (s *Stats) handleLoad(n int64) {
+	if s != nil {
+		s.HandleLoads.Add(1)
+		s.HandleBytes.Add(n)
+	}
+}
+
 func (s *Stats) rangeCache(hit bool) {
 	switch {
 	case s == nil:
@@ -91,25 +98,26 @@ func (s *Stats) rangeCache(hit bool) {
 func (s *Stats) Attrs() []attribute.KeyValue { return s.snap().attrs() }
 
 type statSnap struct {
-	objects, bytes, layers, reads, readBytes, hits, misses, indexReads, indexBytes int64
+	objects, bytes, layers, reads, readBytes, hits, misses, indexReads, indexBytes, handleLoads, handleBytes int64
 }
 
 func (s *Stats) snap() statSnap {
 	if s == nil {
 		return statSnap{}
 	}
-	return statSnap{s.Objects.Load(), s.Bytes.Load(), s.Layers.Load(), s.RangeReads.Load(), s.RangeBytes.Load(), s.RangeHits.Load(), s.RangeMisses.Load(), s.IndexReads.Load(), s.IndexBytes.Load()}
+	return statSnap{s.Objects.Load(), s.Bytes.Load(), s.Layers.Load(), s.RangeReads.Load(), s.RangeBytes.Load(), s.RangeHits.Load(), s.RangeMisses.Load(), s.IndexReads.Load(), s.IndexBytes.Load(), s.HandleLoads.Load(), s.HandleBytes.Load()}
 }
 
 func (a statSnap) attrs() []attribute.KeyValue {
 	return []attribute.KeyValue{attribute.Int64("objects", a.objects), attribute.Int64("bytes", a.bytes), attribute.Int64("layers_probed", a.layers),
 		attribute.Int64("range_reads", a.reads), attribute.Int64("range_read_bytes", a.readBytes),
 		attribute.Int64("range_cache_hits", a.hits), attribute.Int64("range_cache_misses", a.misses),
-		attribute.Int64("index_reads", a.indexReads), attribute.Int64("index_read_bytes", a.indexBytes)}
+		attribute.Int64("index_reads", a.indexReads), attribute.Int64("index_read_bytes", a.indexBytes),
+		attribute.Int64("handle_loads", a.handleLoads), attribute.Int64("handle_load_bytes", a.handleBytes)}
 }
 
 func (a statSnap) since(b statSnap) statSnap {
-	return statSnap{a.objects - b.objects, a.bytes - b.bytes, a.layers - b.layers, a.reads - b.reads, a.readBytes - b.readBytes, a.hits - b.hits, a.misses - b.misses, a.indexReads - b.indexReads, a.indexBytes - b.indexBytes}
+	return statSnap{a.objects - b.objects, a.bytes - b.bytes, a.layers - b.layers, a.reads - b.reads, a.readBytes - b.readBytes, a.hits - b.hits, a.misses - b.misses, a.indexReads - b.indexReads, a.indexBytes - b.indexBytes, a.handleLoads - b.handleLoads, a.handleBytes - b.handleBytes}
 }
 
 func noSpan(error, ...attribute.KeyValue) {}

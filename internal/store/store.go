@@ -62,8 +62,13 @@ const (
 	MaxBatch     = 100000
 	maxTreeBytes = gitpack.MaxObjectBytes
 	maxOpenBytes = 256 << 20
-	// maxIndexBytes is the memory of the layer cache: layer directories, index layers and blocks of records.
-	maxIndexBytes = 128 << 20
+	// maxIndexBytes is the memory of the layer cache: blocks of records, graphs, sizes and the handles that are larger
+	// than maxHandleBytes.
+	maxIndexBytes = 96 << 20
+	// maxHandleBytes is the memory of the handle cache: layer directories, index layers and native layers. Apart from
+	// maxIndexBytes, because a request that reads many blocks once would otherwise evict the handles that every lookup
+	// needs.
+	maxHandleBytes = 32 << 20
 	// MemoryBudget is the bytes that requests may hold while they work, apart from the bodies that are still being read.
 	MemoryBudget = 512 << 20
 	// inlineBudget is the bytes that the tail merges of writes may hold, apart from MemoryBudget. A write that runs
@@ -156,6 +161,7 @@ type Service struct {
 	landed *semaphore.Weighted
 
 	icache *clockCache
+	hcache *clockCache
 	ocache *clockCache
 	nst    nativeCounters
 	// opcache keeps op log objects by bucket key. An object never changes under its key: PutOp creates it once.
@@ -222,6 +228,7 @@ type Service struct {
 
 	hits, misses, idxBytes, rangeReads, rangeBytes atomic.Int64
 	ihits, imisses                                 atomic.Int64
+	hhits, hloads, hspills                         atomic.Int64
 
 	slowAfter time.Duration
 	// tracer records the slow read spans of this service; nil takes the global tracer.
@@ -240,6 +247,10 @@ type CacheStats struct {
 	IndexHits, IndexMisses  int64
 	IndexEvictions          int64
 	IndexResident           int64
+	HandleHits, HandleLoads int64
+	HandleEvictions         int64
+	HandleSpills            int64
+	HandleResident          int64
 	RangeCacheHits          int64
 	RangeCacheMisses        int64
 	RangeCacheBytes         int64
@@ -252,11 +263,14 @@ func (s *Service) CacheStats() CacheStats {
 	open, bytes, ev := len(s.open), s.openBytes, s.evicted
 	s.mu.Unlock()
 	resident, iev := s.icache.stats()
+	hres, hev := s.hcache.stats()
 	rhits, rmisses, rused, revicted := s.rcache.stats()
 	return CacheStats{
 		Hits: s.hits.Load(), Misses: s.misses.Load(), Evictions: int64(ev), OpenPacks: int64(open), OpenBytes: int64(bytes),
 		IndexBytes: s.idxBytes.Load(), RangeReads: s.rangeReads.Load(), RangeBytes: s.rangeBytes.Load(),
 		IndexHits: s.ihits.Load(), IndexMisses: s.imisses.Load(), IndexEvictions: int64(iev), IndexResident: int64(resident),
+		HandleHits: s.hhits.Load(), HandleLoads: s.hloads.Load(), HandleEvictions: int64(hev), HandleSpills: s.hspills.Load(),
+		HandleResident: int64(hres),
 		RangeCacheHits: rhits, RangeCacheMisses: rmisses, RangeCacheBytes: rused, RangeCacheEvictions: revicted,
 	}
 }
@@ -360,7 +374,7 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
 	preCtx, preStop := context.WithCancel(context.Background())
 	loadCtx, loadStop := context.WithCancel(context.Background())
-	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, runGap: runGapBlocks, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
+	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, runGap: runGapBlocks, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
 	for _, o := range opts {
 		o(s)
 	}
@@ -667,14 +681,16 @@ func (s *Service) openPack(prefix string, ref midx.Pack, meta bool) *openPack {
 	return e
 }
 
-// Warm loads the layers of repos, newest layer first, with at most parallel reads at a time. It stops loading when the
-// layer cache first evicts, because a layer that it loads then only evicts another. It returns the first error.
+// Warm loads the layers of repos, newest layer first, with at most parallel reads at a time. It stops loading when a
+// handle first evicts, from the handle cache or, for a handle larger than its bound, from the layer cache, because a
+// layer that it loads then only evicts another. It returns the first error.
 func (s *Service) Warm(ctx context.Context, repos []Repo, parallel int) error {
 	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(parallel)
-	start := s.icache.evictions()
+	evictions := func() int64 { return int64(s.hcache.evictions()) + s.hspills.Load() }
+	start := evictions()
 	for _, repo := range repos {
-		if ctx.Err() != nil || s.icache.evictions() != start {
+		if ctx.Err() != nil || evictions() != start {
 			break
 		}
 		v, err := s.view(ctx, repo)
@@ -682,7 +698,7 @@ func (s *Service) Warm(ctx context.Context, repos []Repo, parallel int) error {
 			_ = g.Wait()
 			return err
 		}
-		for i := len(v.layers) - 1; i >= 0 && ctx.Err() == nil && s.icache.evictions() == start; i-- {
+		for i := len(v.layers) - 1; i >= 0 && ctx.Err() == nil && evictions() == start; i-- {
 			e := v.layers[i]
 			g.Go(func() error { _, err := s.layer(ctx, v.prefix, e); return err })
 		}
