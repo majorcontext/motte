@@ -506,7 +506,7 @@ func TestATreeReadReturnsTheTreeThatItReadWhateverTheCacheKeeps(t *testing.T) {
 type stallStream struct {
 	store.Store
 	release chan struct{}
-	blobs   [][]byte
+	blobs   map[gitpack.SHA][]byte
 }
 
 func (s *stallStream) StreamBlobs(ctx context.Context, shas []gitpack.SHA, fn func(gitpack.SHA, []byte) error) error {
@@ -518,7 +518,7 @@ func (s *stallStream) StreamBlobs(ctx context.Context, shas []gitpack.SHA, fn fu
 				return ctx.Err()
 			}
 		}
-		if err := fn(h, s.blobs[i]); err != nil {
+		if err := fn(h, s.blobs[h]); err != nil {
 			return err
 		}
 	}
@@ -530,11 +530,12 @@ func (s *stallStream) StreamBlobs(ctx context.Context, shas []gitpack.SHA, fn fu
 func TestAMissReturnsAtItsOwnBlobWhileTheRestOfItsBatchIsStillRead(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		st := &stallStream{release: make(chan struct{})}
+		st := &stallStream{release: make(chan struct{}), blobs: map[gitpack.SHA][]byte{}}
 		var es []store.Entry
 		for _, body := range []string{"a", "b", "c"} {
-			st.blobs = append(st.blobs, []byte(body))
-			es = append(es, store.Entry{Mode: 0o100644, SHA: gitpack.Hash(gitpack.Blob, []byte(body)), Size: 1})
+			sha := gitpack.Hash(gitpack.Blob, []byte(body))
+			st.blobs[sha] = []byte(body)
+			es = append(es, store.Entry{Mode: 0o100644, SHA: sha, Size: 1})
 		}
 		c := store.NewCache(st, t.TempDir())
 		if err := c.UseSegments(); err != nil {
@@ -557,6 +558,47 @@ func TestAMissReturnsAtItsOwnBlobWhileTheRestOfItsBatchIsStillRead(t *testing.T)
 			}
 		default:
 			t.Fatal("the read of the first blob waited for the rest of its batch")
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestAReaderOfABlobInAStalledBatchReadsItAlone: a batch may be far from a blob that a reader wants now, so the reader
+// reads that blob by itself and does not wait for the batch.
+func TestAReaderOfABlobInAStalledBatchReadsItAlone(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		st := &stallStream{release: make(chan struct{}), blobs: map[gitpack.SHA][]byte{}}
+		var es []store.Entry
+		for _, body := range []string{"a", "b", "c"} {
+			sha := gitpack.Hash(gitpack.Blob, []byte(body))
+			st.blobs[sha] = []byte(body)
+			es = append(es, store.Entry{Mode: 0o100644, SHA: sha, Size: 1})
+		}
+		c := store.NewCache(st, t.TempDir())
+		if err := c.UseSegments(); err != nil {
+			t.Fatal(err)
+		}
+		c.Pipeline = 0
+		next := func(yield func(store.Entry) bool) { _ = yield(es[1]) && yield(es[2]) }
+		if _, err := c.Blob(t.Context(), es[0], next); err != nil {
+			t.Fatal(err)
+		}
+		returned := make(chan error, 1)
+		go func() {
+			_, err := c.Blob(t.Context(), es[1], nil)
+			returned <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-returned:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("the read of a blob in a stalled batch waited for the batch")
 		}
 		if err := c.Close(); err != nil {
 			t.Fatal(err)

@@ -41,6 +41,7 @@ type Cache struct {
 	bgOnce   sync.Once
 	bgWG     sync.WaitGroup
 	bg       chan struct{}
+	singles  atomic.Int32
 	stop     chan struct{}
 
 	// Trees holds the decoded trees. A cache has its own, and the caches of one daemon share SharedTrees.
@@ -323,12 +324,13 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 		}
 		c.mu.Lock()
 		if ch, ok := c.inflight[s]; ok {
+			single := e.Size <= gitpack.MaxObjectBytes && !c.closed.Load() && c.acquireSingle()
 			c.mu.Unlock()
-			select {
-			case <-ch:
-			case <-ctx.Done():
-				return ctx.Err()
+			answered, err := c.awaitBlob(ctx, ch, s, single)
+			if err != nil {
+				return err
 			}
+			fetched = fetched || answered
 			continue
 		}
 		batch := []gitpack.SHA{s}
@@ -407,6 +409,56 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 			return err
 		}
 		fetched = true
+	}
+}
+
+const maxSingles = 8
+
+func (c *Cache) acquireSingle() bool {
+	if c.singles.Add(1) > maxSingles {
+		c.singles.Add(-1)
+		return false
+	}
+	c.bgWG.Add(1)
+	return true
+}
+
+// awaitBlob waits for a batch that has the blob s in flight. A foreground reader with a single token also reads the blob
+// alone and takes the first answer, because a batch may be a long way from its blob. It reports whether the single read stored the
+// blob, so that a blob of the wrong size fails the reader and does not start another single read.
+func (c *Cache) awaitBlob(ctx context.Context, ch <-chan struct{}, s gitpack.SHA, single bool) (bool, error) {
+	var res chan error
+	if single {
+		c.initBackground()
+		sctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		res = make(chan error, 1)
+		go func() {
+			select {
+			case <-c.stop:
+				cancel()
+			case <-sctx.Done():
+			}
+		}()
+		go func() {
+			defer c.bgWG.Done()
+			defer c.singles.Add(-1)
+			_, err := c.fetchBlobs(sctx, []gitpack.SHA{s}, nil)
+			res <- err
+		}()
+	}
+	for {
+		select {
+		case <-ch:
+			return false, nil
+		case err := <-res:
+			if err == nil {
+				return true, nil
+			}
+			res = nil
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
 	}
 }
 
