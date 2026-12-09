@@ -985,15 +985,51 @@ func (r *Reader) fetchFound(ctx context.Context, found []placed, whole bool, wor
 	_ = g.Wait()
 }
 
-// Has reports for each sha whether the repo holds it, from the pack indexes only.
+// Has reports for each sha whether the repo holds it, from the pack indexes only. It asks each layer, newest first,
+// for every name that no newer layer holds, so the blocks that a layer reads for them are read together.
 func (r *Reader) Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error) {
+	pending := slices.Clone(shas)
+	slices.SortFunc(pending, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
+	pending = slices.Compact(pending)
+	st := statsFrom(ctx)
+	for i := len(r.v.layers) - 1; i >= 0 && len(pending) > 0; i-- {
+		st.layer()
+		h, err := r.v.handle(ctx, i)
+		var rest []gitpack.SHA
+		if err == nil {
+			rest, err = h.rd.absent(ctx, layerAt{r.v, i, h}, pending)
+		}
+		if errors.Is(err, ErrNotFound) {
+			if pending, err = r.unlocated(ctx, pending); err != nil {
+				return nil, err
+			}
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		pending = rest
+	}
 	out := make([]bool, len(shas))
 	for i, sha := range shas {
+		_, absent := slices.BinarySearchFunc(pending, sha, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
+		out[i] = !absent
+	}
+	return out, nil
+}
+
+// unlocated looks each name up alone and returns those that no layer holds, as Has answers when a layer cannot answer
+// for all of its names at once.
+func (r *Reader) unlocated(ctx context.Context, shas []gitpack.SHA) ([]gitpack.SHA, error) {
+	var out []gitpack.SHA
+	for _, sha := range shas {
 		_, err := r.v.locate(ctx, sha)
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return nil, err
 		}
-		out[i] = err == nil
+		if err != nil {
+			out = append(out, sha)
+		}
 	}
 	return out, nil
 }

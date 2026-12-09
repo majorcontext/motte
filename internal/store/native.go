@@ -106,6 +106,27 @@ func nativeErr(err error) error {
 	return mapNotFound(err)
 }
 
+// hasChunk bounds the names of one presence lookup in a native layer, because its answer holds an entry for each name.
+const hasChunk = 512
+
+func (l *nativeLayer) absent(ctx context.Context, at layerAt, names []gitpack.SHA) ([]gitpack.SHA, error) {
+	var out []gitpack.SHA
+	for len(names) > 0 {
+		chunk := names[:min(hasChunk, len(names))]
+		fs, err := npack.Layers{l.p}.EntryMany(ctx, chunk)
+		if err != nil {
+			return nil, at.v.s.nativeErr(err)
+		}
+		for j, sha := range chunk {
+			if !fs[j].OK {
+				out = append(out, sha)
+			}
+		}
+		names = names[len(chunk):]
+	}
+	return out, nil
+}
+
 func (l *nativeLayer) find(ctx context.Context, at layerAt, sha gitpack.SHA) (object, bool, error) {
 	e, ok, err := l.p.Lookup(ctx, sha)
 	if err != nil || !ok {

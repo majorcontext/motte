@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/midx"
@@ -13,6 +14,7 @@ type layerReader interface {
 	find(ctx context.Context, at layerAt, sha gitpack.SHA) (object, bool, error)
 	place(ctx context.Context, at layerAt, names []gitpack.SHA, open bool, out []placed) ([]placed, []gitpack.SHA, []gitpack.SHA, error)
 	sizes(ctx context.Context, at layerAt, names []gitpack.SHA, out map[gitpack.SHA]int64) ([]gitpack.SHA, bool)
+	absent(ctx context.Context, at layerAt, names []gitpack.SHA) ([]gitpack.SHA, error)
 }
 
 type layerAt struct {
@@ -104,6 +106,26 @@ func (l *dirLayer) place(ctx context.Context, at layerAt, names []gitpack.SHA, o
 		}
 	}
 	return out, nil, absent, nil
+}
+
+func (l *idxLayer) absent(_ context.Context, _ layerAt, names []gitpack.SHA) ([]gitpack.SHA, error) {
+	return slices.DeleteFunc(names, func(sha gitpack.SHA) bool { _, ok := l.idx.Lookup(sha); return ok }), nil
+}
+
+func (l *dirLayer) absent(ctx context.Context, at layerAt, names []gitpack.SHA) ([]gitpack.SHA, error) {
+	_, found, err := l.dir.LookupMany(ctx, midxNames(names), func(ctx context.Context, idx []int) ([][]byte, error) {
+		return at.v.s.blocks(ctx, at.h, l, idx)
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := names[:0]
+	for j, sha := range names {
+		if !found[j] {
+			out = append(out, sha)
+		}
+	}
+	return out, nil
 }
 
 func (at layerAt) placed(sha gitpack.SHA, ord int, off int64, open bool) placed {

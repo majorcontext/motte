@@ -12,6 +12,9 @@ import (
 	"strconv"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/gitpack"
@@ -352,6 +355,7 @@ func (s *Server) hasObjects(w http.ResponseWriter, r *http.Request, c call) erro
 	if err != nil {
 		return err
 	}
+	trace.SpanFromContext(r.Context()).SetAttributes(attribute.Int("shas", len(shas)))
 	present, err := s.objects.Has(r.Context(), c.repo, shas)
 	if err != nil {
 		return err
