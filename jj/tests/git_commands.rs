@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use common::{FakeDaemon, Fixture, Workspace};
 use gix::objs::Kind;
 use jj_lib::backend::CommitId;
+use jj_lib::object_id::ObjectId as _;
 
 const URL: &str = "https://origin.test/r.git";
 
@@ -203,8 +204,12 @@ struct Setup {
 
 impl Setup {
     fn new() -> Self {
+        Self::with_files(&files())
+    }
+
+    fn with_files(files: &BTreeMap<&str, &str>) -> Self {
         let f = Fixture::with(FakeDaemon::full());
-        let ws = f.workspace(&files(), &["--origin-url", URL, "--origin-branch", "main"]);
+        let ws = f.workspace(files, &["--origin-url", URL, "--origin-branch", "main"]);
         let origin = Origin::new(&f, &ws.commit);
         Self { f, ws, origin }
     }
@@ -558,6 +563,40 @@ fn a_git_fetch_brings_only_the_blobs_that_the_daemon_lacks() {
         has("3") && !has("1"),
         "the transport repo holds a blob that did not change"
     );
+}
+
+/// A fetch diffs each new tree against the tree of its parent, which only the daemon holds on a
+/// fresh workspace. Its plan and its write each walked that diff, so every old tree on a changed
+/// path cost two daemon reads, one round trip each.
+#[test]
+fn a_git_fetch_reads_each_old_tree_from_the_daemon_once() {
+    let base: BTreeMap<&str, &str> = [("a", "1"), ("x/y/z/f", "1")].into();
+    let s = Setup::with_files(&base);
+    let tree = s.f.tree(&[("a", "1"), ("x/y/z/f", "2")].into());
+    let moved =
+        s.f.commit_on(&[CommitId::try_from_hex(&s.ws.commit).unwrap()], tree, 2);
+    s.origin.take_objects(&s.f);
+    git(
+        &s.origin.dir,
+        &["update-ref", "refs/heads/main", &moved],
+        None,
+    );
+    let old: Vec<String> = [
+        s.f.tree(&[("y/z/f", "1")].into()),
+        s.f.tree(&[("z/f", "1")].into()),
+        s.f.tree(&[("f", "1")].into()),
+    ]
+    .iter()
+    .map(|t| t.hex())
+    .collect();
+    let before = s.f.daemon.state.lock().unwrap().gets.len();
+    let (ok, text) = s.jj(&["motte", "fetch"]);
+    assert!(ok, "{text}");
+    let st = s.f.daemon.state.lock().unwrap();
+    for id in &old {
+        let reads = st.gets[before..].iter().filter(|g| *g == id).count();
+        assert_eq!(reads, 1, "old tree {id} read {reads} times from the daemon");
+    }
 }
 
 #[test]

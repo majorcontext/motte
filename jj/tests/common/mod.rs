@@ -50,6 +50,8 @@ pub struct State {
     /// `unknown_op` and `dirty` carries no token.
     pub token: String,
     pub ops: HashMap<String, u64>,
+    /// The sha of each `get`, in order.
+    pub gets: Vec<String>,
     pub workspace: String,
     pub traceparents: Vec<String>,
     /// The generation and heads of the remote op heads; unset answers `unknown_op`.
@@ -270,6 +272,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
     match op {
         "get" => {
             let sha = rq["sha"].as_str().filter(|s| is_sha(s));
+            st.gets.extend(sha.map(str::to_owned));
             let (k, d) = st
                 .objects
                 .get(sha.ok_or_else(|| invalid("bad sha"))?)

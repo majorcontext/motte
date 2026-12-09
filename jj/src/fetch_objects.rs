@@ -22,6 +22,37 @@ const RAW_BYTES: usize = 64 << 20;
 const COMMIT_SEED: usize = 4096;
 const PREFETCH_COMMITS: usize = 16384;
 const PREFETCH_WORKERS: usize = 8;
+/// Most bytes of daemon reads that the first pass of `store` keeps for the second; a fetch that
+/// changes many directories reads the rest from the daemon again rather than hold every old tree.
+const FETCHED_BYTES: usize = 64 << 20;
+
+#[derive(Default)]
+struct Fetched {
+    objects: HashMap<gix::ObjectId, Vec<u8>>,
+    bytes: usize,
+    cap: usize,
+}
+
+impl Fetched {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            ..Self::default()
+        }
+    }
+
+    fn get(&self, id: &gix::ObjectId) -> Option<&Vec<u8>> {
+        self.objects.get(id)
+    }
+
+    fn keep(&mut self, id: gix::ObjectId, data: &[u8]) {
+        if self.bytes + data.len() > self.cap || self.objects.contains_key(&id) {
+            return;
+        }
+        self.bytes += data.len();
+        self.objects.insert(id, data.to_vec());
+    }
+}
 
 pub enum Walk {
     /// The new commits, parents first, and those among them whose parents origin did not send
@@ -235,6 +266,7 @@ pub fn store(
 ) -> Result<Stored, Fail> {
     let mut plan = Writer::new(ctl, git, odb, true);
     plan.pass(commits)?;
+    let plan_fetched = std::mem::take(&mut plan.fetched);
     let wanted: Vec<gix::ObjectId> = plan
         .blobs
         .into_iter()
@@ -256,6 +288,7 @@ pub fn store(
         }
     }
     let mut w = Writer::new(ctl, git, odb, false);
+    w.fetched = plan_fetched;
     w.pass(commits)?;
     w.flush()?;
     Ok(w.done)
@@ -271,6 +304,8 @@ struct Writer<'a> {
     done: Stored,
     planning: bool,
     blobs: Vec<gix::ObjectId>,
+    /// Daemon reads of one call of `store`, so the write pass does not repeat those of the plan.
+    fetched: Fetched,
 }
 
 impl<'a> Writer<'a> {
@@ -288,14 +323,25 @@ impl<'a> Writer<'a> {
             },
             planning,
             blobs: vec![],
+            fetched: Fetched::new(FETCHED_BYTES),
         }
     }
 
+    fn read(&mut self, id: &gix::ObjectId) -> Result<Option<(Vec<u8>, bool)>, Fail> {
+        if let Some(data) = self.fetched.get(id) {
+            return Ok(Some((data.clone(), false)));
+        }
+        let got = read(self.ctl, Some(self.odb), id)?;
+        if let Some((data, false)) = &got {
+            self.fetched.keep(*id, data);
+        }
+        Ok(got)
+    }
+
     fn pass(&mut self, commits: &[gix::ObjectId]) -> Result<(), Fail> {
-        let (ctl, odb) = (self.ctl, self.odb);
         let mut trees: HashMap<gix::ObjectId, gix::ObjectId> = HashMap::new();
         for id in commits {
-            let (raw, local) = read(ctl, Some(odb), id)?.expect("the walk read it");
+            let (raw, local) = self.read(id)?.expect("the walk read it");
             let (tree, first) = {
                 let commit = parse(id, &raw)?;
                 (commit.tree(), commit.parents().next())
@@ -303,7 +349,8 @@ impl<'a> Writer<'a> {
             let old = match first {
                 Some(p) => match trees.get(&p) {
                     Some(t) => Some(*t),
-                    None => read(ctl, Some(odb), &p)?
+                    None => self
+                        .read(&p)?
                         .and_then(|(r, _)| parse(&p, &r).ok().map(|c| c.tree())),
                 },
                 None => None,
@@ -382,7 +429,7 @@ impl<'a> Writer<'a> {
         if !self.seen.insert(id) {
             return Ok(());
         }
-        let Some((raw, local)) = read(self.ctl, Some(self.odb), &id)? else {
+        let Some((raw, local)) = self.read(&id)? else {
             return Err(Fail::new(
                 Outcome::Network,
                 format!("origin did not send tree {id}"),
@@ -392,7 +439,7 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         let old_raw = match old {
-            Some(o) => read(self.ctl, Some(self.odb), &o)?.map(|(r, _)| r),
+            Some(o) => self.read(&o)?.map(|(r, _)| r),
             None => None,
         };
         let old_entries: HashMap<&gix::bstr::BStr, (gix::objs::tree::EntryMode, gix::ObjectId)> =
@@ -444,5 +491,24 @@ impl<'a> Writer<'a> {
             }
         }
         self.queue(Kind::Tree, raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a bound, a fetch that changes many directories keeps every old tree until it ends.
+    #[test]
+    fn the_kept_reads_of_a_fetch_stay_within_their_bound() {
+        let id = |b: u8| gix::ObjectId::from_bytes_or_panic(&[b; 20]);
+        let mut f = Fetched::new(10);
+        f.keep(id(1), &[0; 6]);
+        f.keep(id(2), &[0; 6]);
+        f.keep(id(3), &[0; 4]);
+        assert_eq!(f.get(&id(1)).map(Vec::len), Some(6));
+        assert!(f.get(&id(2)).is_none(), "a read past the bound was kept");
+        assert_eq!(f.get(&id(3)).map(Vec::len), Some(4));
+        assert_eq!(f.bytes, 10);
     }
 }
