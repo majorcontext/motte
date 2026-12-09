@@ -18,6 +18,12 @@ import (
 	"go.majorcontext.com/motte/internal/gitpack"
 )
 
+// MinBytes is the smallest budget of a history directory.
+const MinBytes = 256 << 20
+
+// Budget is the budget of the history directories of a node: a tenth of the bound of the node cache, and at least MinBytes.
+func Budget(cacheBytes int64) int64 { return max(cacheBytes/10, MinBytes) }
+
 var (
 	// ErrFull is the answer of Publish for a range that does not fit the budget even when the directory is empty.
 	ErrFull = errors.New("hist: the range does not fit the budget")
@@ -26,7 +32,7 @@ var (
 )
 
 type Stats struct {
-	Hits, Misses, BadObjects, BadPacks, Evictions atomic.Int64
+	Hits, Misses, BadObjects, BadPacks, FetchFailures, Evictions atomic.Int64
 }
 
 type sized struct {
@@ -59,7 +65,7 @@ type Dir struct {
 	cap  int64
 	tick atomic.Uint64
 	pub  sync.Mutex
-	hyd  sync.Mutex
+	hyd  chan struct{}
 
 	mu     sync.RWMutex
 	ranges []*rng
@@ -90,7 +96,7 @@ const (
 // Open reads the directory at path. It drops a range whose files are missing or do not match, and removes every file that
 // the catalog does not name.
 func Open(path string, capBytes int64) (*Dir, error) {
-	d := &Dir{path: path, cap: capBytes}
+	d := &Dir{path: path, cap: capBytes, hyd: make(chan struct{}, 1)}
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		return nil, err
 	}
@@ -255,6 +261,16 @@ func (d *Dir) Bytes() int64 {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.live
+}
+
+// Newest returns the newest commit of the newest range.
+func (d *Dir) Newest() (gitpack.SHA, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if len(d.ranges) == 0 {
+		return gitpack.SHA{}, false
+	}
+	return d.ranges[len(d.ranges)-1].commits[0], true
 }
 
 // Published is what a Publish made visible.

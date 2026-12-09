@@ -4,6 +4,8 @@ package csi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/ctlhost"
+	"go.majorcontext.com/motte/internal/vfs/hist"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	telemetry "go.majorcontext.com/motte/internal/vfs/tel"
 	"go.majorcontext.com/motte/internal/vfs/transport"
@@ -95,12 +98,24 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 	srv := &ctl.Server{Store: st, Cache: cache, Epoch: epoch, ID: pub.Workspace}
 	h := &ctlhost.Host{Srv: srv, Cache: cache, Sock: filepath.Join(ctlDir, volattr.CtlSocket), UID: int(p.UID), GID: int(p.GID), Tel: tel, Segments: true,
 		OnPrepare: func() error { return p.recordCtlDir(ws.StateDir, ctlDir) }}
+	if hd, herr := hist.Acquire(p.histDir(pub.Repo), hist.Budget(p.CacheBytes)); herr != nil {
+		tel.LogError(ctx, "history directory", herr)
+	} else {
+		srv.History, h.Hist, h.Commit = hd, hd, base
+	}
 	ws.Cache, ws.Base, ws.LayerEnv, ws.Host = cache, base, pub.LayerEnv, h
 	att, err := p.Transport.Attach(ctx, ws)
 	if err != nil {
+		h.Close()
 		return nil, grpcError(err)
 	}
 	return &volume{ready: true, lay: &attached{att: att, host: h, epoch: epoch}, tel: tel}, nil
+}
+
+// histDir is the history directory of a repository. Its name is a hash, so that no repository name can name another path.
+func (p *NodePlugin) histDir(repo string) string {
+	sum := sha256.Sum256([]byte(repo))
+	return filepath.Join(p.StateDir, "cache", store.HistDir, hex.EncodeToString(sum[:]))
 }
 
 func (p *NodePlugin) removeWorkspace(ctx context.Context, ws transport.Workspace, rec transport.Reclaimer) (*csi.NodeUnpublishVolumeResponse, error) {

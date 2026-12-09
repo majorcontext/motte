@@ -16,6 +16,7 @@ import (
 
 	"go.majorcontext.com/motte/internal/vfs/csi"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/hist"
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/nodegrant"
 	"go.majorcontext.com/motte/internal/vfs/store"
@@ -74,7 +75,7 @@ func runCSI(ctx context.Context, args []string) error {
 		kid, key := minter.Key()
 		p.Attach = &csi.AttachConfig{Kid: kid, Key: key, Verifier: verifier}
 	}
-	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions}).Run(ctx)
+	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Hist: histFigures}).Run(ctx)
 	logger.Info("serving", "driver", *driver, "endpoint", *endpoint)
 	return p.Serve(ctx, *endpoint)
 }
@@ -144,4 +145,9 @@ func serve(ctx context.Context, srv *fuse.Server) {
 		}
 	}()
 	srv.Wait()
+}
+
+func histFigures() tel.HistFigures {
+	t := hist.Sum()
+	return tel.HistFigures{Hits: t.Hits, Misses: t.Misses, BadObjects: t.BadObjects, BadPacks: t.BadPacks, FetchFailures: t.FetchFailures, Bytes: t.Bytes, Evictions: t.Evictions}
 }

@@ -3,6 +3,7 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/testhook"
 	"go.majorcontext.com/motte/internal/treeindex"
+	"go.majorcontext.com/motte/internal/vfs/hist"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
 	"go.majorcontext.com/motte/testserver"
@@ -252,5 +254,51 @@ func TestHTTPStoreTreeIndexSpanNamesTheOutcome(t *testing.T) {
 		if name == "index" && (got["bytes"] != fmt.Sprint(len(obj)) || got["entries"] != "2") {
 			t.Errorf("index: bytes %s and entries %s, want %d and 2", got["bytes"], got["entries"], len(obj))
 		}
+	}
+}
+
+// TestHTTPStoreReadsAHistoryPackAndMapsTheAnswersOfAnOlderOrBusyService: the window and the packs of the answer reach the
+// caller in order, a service without the route is unsupported and not a missing commit, and a busy service is busy.
+func TestHTTPStoreReadsAHistoryPackAndMapsTheAnswersOfAnOlderOrBusyService(t *testing.T) {
+	t.Parallel()
+	body := []byte("history blob")
+	pack, _, _ := gitpack.Build([]gitpack.Object{{Type: gitpack.Blob, Data: body}})
+	commit := gitpack.Hash(gitpack.Commit, []byte("c"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Query().Get("n") == "7":
+			w.Header().Set("Content-Type", api.HistoryPackType)
+			win, _ := json.Marshal(api.HistoryWindow{V: 1, Commits: []string{commit.String()}, SinceFound: true, Complete: true})
+			_ = api.WriteHistoryFrame(w, api.FrameHistoryWindow, win)
+			_ = api.WriteHistoryFrame(w, api.FrameHistoryPack, pack)
+			_ = api.WriteEndFrame(w)
+		case r.URL.Query().Get("n") == "8":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"vcs_busy","message":"busy"}}`))
+		case r.URL.Query().Get("n") == "9":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"vcs_not_found","message":"commit not found"}}`))
+		default:
+			http.Error(w, "no", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+	st := &store.HTTPStore{BaseURL: srv.URL, Grant: client.StaticGrant("g")}
+	got, err := st.HistoryPack(t.Context(), commit, 7, nil, 1<<20)
+	if err != nil || len(got.Window) != 1 || got.Window[0] != commit || !got.Complete || len(got.Packs) != 1 || !bytes.Equal(got.Packs[0], pack) {
+		t.Fatalf("HistoryPack = %+v, %v", got, err)
+	}
+	for n, want := range map[int]error{8: hist.ErrBusy, 100: hist.ErrUnsupported} {
+		if _, err := st.HistoryPack(t.Context(), commit, n, nil, 1<<20); !errors.Is(err, want) {
+			t.Errorf("n=%d: err %v, want %v", n, err, want)
+		}
+	}
+	if _, err := st.HistoryPack(t.Context(), commit, 7, nil, int64(len(pack)-1)); !errors.Is(err, hist.ErrFull) {
+		t.Errorf("an answer over the limit gave %v, want ErrFull", err)
+	}
+	if _, err := st.HistoryPack(t.Context(), commit, 9, nil, 1<<20); err == nil || errors.Is(err, hist.ErrUnsupported) {
+		t.Errorf("a missing commit answered %v, want an error that is not ErrUnsupported", err)
 	}
 }

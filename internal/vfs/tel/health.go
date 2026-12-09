@@ -23,10 +23,17 @@ type Health struct {
 	// Tier2 returns the bytes in the node blob cache, and Tier2Evictions the segments and files that it removed.
 	Tier2          func() int64
 	Tier2Evictions func() int64
-	Every          time.Duration
-	Clock          clock.Clock
+	// Hist, when set, returns the figures of the history directories of the process.
+	Hist  func() HistFigures
+	Every time.Duration
+	Clock clock.Clock
 
 	prevPauses []uint64
+}
+
+// HistFigures are the figures of the history directories that vfs.health reports.
+type HistFigures struct {
+	Hits, Misses, BadObjects, BadPacks, FetchFailures, Bytes, Evictions int64
 }
 
 var healthMetrics = []string{"/sched/goroutines:goroutines", "/memory/classes/heap/objects:bytes", "/sched/pauses/total/gc:seconds"}
@@ -48,6 +55,12 @@ func (h *Health) emit(ctx context.Context) {
 	metrics.Read(samples)
 	args := []any{slog.String("node", h.Node), slog.Int("mounts", h.Mounts()), slog.Int("open_fds", openFDs()),
 		slog.Int64("tier2_bytes", h.Tier2()), slog.Int64("tier2_evictions", h.evictions())}
+	if h.Hist != nil {
+		f := h.Hist()
+		args = append(args, slog.Int64("hist_hits", f.Hits), slog.Int64("hist_misses", f.Misses), slog.Int64("hist_bad_objects", f.BadObjects),
+			slog.Int64("hist_bad_packs", f.BadPacks), slog.Int64("hist_fetch_failures", f.FetchFailures), slog.Int64("hist_bytes", f.Bytes),
+			slog.Int64("hist_evictions", f.Evictions))
+	}
 	if v := samples[0].Value; v.Kind() == metrics.KindUint64 {
 		args = append(args, slog.Uint64("goroutines", v.Uint64()))
 	}

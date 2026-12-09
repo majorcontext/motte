@@ -24,6 +24,7 @@ import (
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/treeindex"
+	"go.majorcontext.com/motte/internal/vfs/hist"
 	"go.majorcontext.com/motte/internal/vfs/tel"
 	volattr "go.majorcontext.com/motte/volume"
 )
@@ -62,6 +63,7 @@ type HTTPStore struct {
 	cl     *client.Client
 	stream *client.Client
 	idle   *client.Client
+	hist   *client.Client
 	calls  atomic.Int64
 }
 
@@ -122,6 +124,7 @@ func (s *HTTPStore) c() *client.Client {
 		stream.Timeout = 0
 		s.stream = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithBudget(0))
 		s.idle = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithBudget(streamIdle))
+		s.hist = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream))
 	})
 	return s.cl
 }
@@ -475,4 +478,45 @@ func (s *HTTPStore) OpenBlob(ctx context.Context, sha gitpack.SHA) (int64, io.Re
 // validName reports whether name is one path component that a checkout can hold.
 func validName(name []byte) bool {
 	return len(name) > 0 && !bytes.ContainsAny(name, "/\x00") && string(name) != "." && string(name) != ".."
+}
+
+// HistoryPack reads the history pack of commit, as the route of the same name answers it. A service without the route
+// answers hist.ErrUnsupported, and a service with no build slot left answers hist.ErrBusy. The call keeps the budget
+// that the client gives the route, which covers the queue and the build that come before the first frame. A call that
+// fails after some packs arrived returns none of them, and one whose packs pass limit bytes stops with hist.ErrFull.
+func (s *HTTPStore) HistoryPack(ctx context.Context, commit gitpack.SHA, n int, since *gitpack.SHA, limit int64) (hist.Answer, error) {
+	ctx, cl := s.begin(ctx, "vcs.client.history.pack", "/v1/vcs/history-pack/{commit}")
+	s.c()
+	from := ""
+	if since != nil {
+		from = since.String()
+	}
+	var packs [][]byte
+	var held int64
+	got, err := s.hist.HistoryPack(ctx, commit.String(), n, from, func(_ api.HistoryWindow, data []byte) error {
+		if held += int64(len(data)); held > limit {
+			return hist.ErrFull
+		}
+		packs = append(packs, data)
+		return nil
+	})
+	var ce *client.Error
+	switch {
+	case errors.Is(err, client.ErrBusy):
+		err = hist.ErrBusy
+	case errors.As(err, &ce) && (ce.Status == http.StatusMethodNotAllowed || ce.Status == http.StatusNotFound && ce.Message == http.StatusText(http.StatusNotFound)):
+		err = hist.ErrUnsupported
+	}
+	if err != nil {
+		return hist.Answer{}, cl.end(ctx, 0, err)
+	}
+	ans := hist.Answer{SinceFound: got.Window.SinceFound, Complete: got.Window.Complete, Packs: packs}
+	for _, h := range got.Window.Commits {
+		c, perr := gitpack.ParseSHA(h)
+		if perr != nil {
+			return hist.Answer{}, cl.end(ctx, 0, perr)
+		}
+		ans.Window = append(ans.Window, c)
+	}
+	return ans, cl.end(ctx, len(ans.Window), nil)
 }
