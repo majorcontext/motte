@@ -33,9 +33,20 @@ type Limits struct {
 	// PositionPage is the most positions that one unit or one backfill page writes. A larger write is staged in pages.
 	PositionPage int
 	// WriteStall is the longest that a write of one chunk of a response waits for its client to read. Zero takes 5 seconds.
-	WriteStall     time.Duration
-	SearchFiles    int
-	SearchDeadline time.Duration
+	WriteStall           time.Duration
+	SearchFiles          int
+	SearchDeadline       time.Duration
+	HistoryDeadline      time.Duration
+	HistoryPage          int64
+	HistoryTrees         int64
+	HistoryEntries       int
+	HistoryCommitData    int64
+	HistoryCommitChanges int64
+	HistoryCommitTrees   int64
+	HistoryCommitEntries int
+	HistorySteps         int
+	HistoryCommits       int
+	HistoryPath          int
 	// History bounds the builds of history packs. The zero value is store.DefaultHistoryLimits.
 	History store.HistoryLimits
 }
@@ -49,6 +60,39 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.SearchDeadline <= 0 {
 		l.SearchDeadline = searchDeadline
+	}
+	if l.HistoryDeadline <= 0 {
+		l.HistoryDeadline = 10 * time.Second
+	}
+	if l.HistoryPage <= 0 {
+		l.HistoryPage = 4 << 20
+	}
+	if l.HistoryTrees <= 0 {
+		l.HistoryTrees = 32 << 20
+	}
+	if l.HistoryEntries <= 0 {
+		l.HistoryEntries = 1 << 20
+	}
+	if l.HistoryCommitData <= 0 {
+		l.HistoryCommitData = 256 << 10
+	}
+	if l.HistoryCommitChanges <= 0 {
+		l.HistoryCommitChanges = 1 << 20
+	}
+	if l.HistoryCommitTrees <= 0 {
+		l.HistoryCommitTrees = 8 << 20
+	}
+	if l.HistoryCommitEntries <= 0 {
+		l.HistoryCommitEntries = 262144
+	}
+	if l.HistorySteps <= 0 {
+		l.HistorySteps = 262144
+	}
+	if l.HistoryCommits <= 0 {
+		l.HistoryCommits = 65536
+	}
+	if l.HistoryPath <= 0 {
+		l.HistoryPath = 4096
 	}
 	if l.Object <= 0 {
 		l.Object = gitpack.MaxObjectBytes

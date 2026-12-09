@@ -46,10 +46,16 @@ const (
 	CodeSearchInvalid      Code = "vcs_search_invalid"
 	CodeSearchUnindexed    Code = "vcs_search_unindexed"
 	CodeSearchUnavailable  Code = "vcs_search_unavailable"
+	CodeHistoryIncomplete  Code = "vcs_history_incomplete"
+	CodeHistoryTooLarge    Code = "vcs_history_too_large"
+	CodeHistoryTimeout     Code = "vcs_history_timeout"
 )
 
 var statuses = map[Code]int{
 	CodeSearchInvalid:      http.StatusBadRequest,
+	CodeHistoryIncomplete:  http.StatusConflict,
+	CodeHistoryTooLarge:    http.StatusRequestEntityTooLarge,
+	CodeHistoryTimeout:     http.StatusGatewayTimeout,
 	CodeSearchUnindexed:    http.StatusConflict,
 	CodeSearchUnavailable:  http.StatusServiceUnavailable,
 	CodeNotFound:           http.StatusNotFound,
@@ -239,6 +245,47 @@ type Commit struct {
 // CommitWalk is the answer of a commit walk: the raw commits breadth first, each as an Object of type commit.
 type CommitWalk struct {
 	Commits []Object `json:"commits"`
+}
+
+type HistorySide struct {
+	Mode string `json:"mode"`
+	ID   string `json:"id"`
+}
+
+type HistoryChange struct {
+	Path    string       `json:"path,omitempty"`
+	PathB64 string       `json:"path_b64,omitempty"`
+	Old     *HistorySide `json:"old"`
+	New     *HistorySide `json:"new"`
+}
+
+type Diff struct {
+	From    *string         `json:"from"`
+	To      string          `json:"to"`
+	Changes []HistoryChange `json:"changes"`
+	Next    *string         `json:"next"`
+}
+
+type LogCommit struct {
+	ID      string          `json:"id"`
+	Size    int64           `json:"size"`
+	Data    *string         `json:"data"`
+	State   string          `json:"state,omitempty"`
+	Changes []HistoryChange `json:"changes,omitempty"`
+}
+
+type Log struct {
+	Commits []LogCommit `json:"commits"`
+	Next    *string     `json:"next"`
+	End     *string     `json:"end"`
+}
+
+type MergeBaseRequest struct {
+	Commits []string `json:"commits"`
+}
+
+type MergeBase struct {
+	Bases []string `json:"bases"`
 }
 
 // File is one file of a commit. Data is the base64 of the content.

@@ -26,7 +26,7 @@ func TestAPersonWithAReadGrantReadsTheRepositoryOverThePersonRoutes(t *testing.T
 	iss := identitytest.NewIssuer(t, "k1")
 	v, _ := oidc.New(oidc.Config{Issuer: "https://t.test", Audience: "a", KeysURL: iss.URL, Header: "Cf-Access-Jwt-Assertion"})
 	rules := identity.Rules{{Principals: []string{"r@x.test"}, Repos: []string{repoText}, Scope: "read"}, {Principals: []string{"w@x.test"}, Repos: []string{repoText}, Scope: "write"}, {Principals: []string{"a@x.test"}, Scope: "admin"}}
-	ts := testserver.Start(t, testserver.WithRun(), testserver.WithSearch(), testserver.WithIdentity(v, rules))
+	ts := testserver.Start(t, testserver.WithRun(), testserver.WithSearch(), testserver.WithHistory(), testserver.WithIdentity(v, rules))
 	e := &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node}
 	l := newLandEnv(t, e)
 	var o, p objSet
@@ -42,19 +42,30 @@ func TestAPersonWithAReadGrantReadsTheRepositoryOverThePersonRoutes(t *testing.T
 	tok, _ := l.Client(e.operator()).CreateUserToken(t.Context(), api.CreateUserTokenRequest{Principal: "d@x.test", Scope: "read", Repos: []string{repoText}})
 	fill := func(path, repo string) string {
 		r := strings.NewReplacer("/trees/{sha}", "/trees/"+commit.Tree, "/tree-index/{sha}", "/tree-index/"+commit.Tree, "/blobs/{sha}", "/blobs/"+blob, "{sha}", c1, "{commit}", c1, "{name...}", "main", "{ref}", "main", "{n}", "1", "{path...}", "a", "{repo}", url.PathEscape(repo))
-		return r.Replace(path) + "?ref=main&repo=" + url.QueryEscape(repo)
+		query := "?ref=main&repo="
+		switch {
+		case strings.Contains(path, "/diff"):
+			query = "?to=" + c1 + "&first_parent=1&repo="
+		case strings.Contains(path, "/log/"):
+			query = "?first_parent=1&repo="
+		}
+		return r.Replace(path) + query + url.QueryEscape(repo)
 	}
 	body := map[string]any{"shas": []string{blob}, "commit": c1, "pattern": "1"}
 	src, err := os.ReadFile("../../docs/architecture.md")
 	listed := regexp.MustCompile("(?m)^Person routes: .*$").FindString(string(src))
 	routes := regexp.MustCompile("`((?:GET|POST) [^`]+)`").FindAllStringSubmatch(listed, -1)
-	if err != nil || len(routes) != 15 {
-		t.Fatalf("the spec lists %d person routes, %v, want 15", len(routes), err)
+	if err != nil || len(routes) != 18 {
+		t.Fatalf("the spec lists %d person routes, %v, want 18", len(routes), err)
 	}
 	for _, m := range routes {
 		method, path, _ := strings.Cut(m[1], " ")
 		for repo, want := range map[string]int{repoText: 200, otherRepoText: 403} {
-			if r := e.call(method, fill(path, repo), tok.Token, body); r.status != want {
+			send := any(body)
+			if strings.Contains(path, "merge-base") {
+				send = map[string]any{"commits": []string{c1, c1}}
+			}
+			if r := e.call(method, fill(path, repo), tok.Token, send); r.status != want {
 				t.Errorf("%s of %s answered %d, want %d", m[1], repo, r.status, want)
 			}
 		}

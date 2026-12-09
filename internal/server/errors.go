@@ -56,6 +56,12 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, store.ErrHistoryBusy):
 		w.Header().Set("Retry-After", retryAfterBusy)
 		s.writeError(w, api.CodeBusy, "too many history pack builds at once; read the objects one at a time or try again", nil)
+	case errors.Is(err, errHistoryIncomplete):
+		s.writeError(w, api.CodeHistoryIncomplete, "the repository lacks a commit or a tree that the answer needs", nil)
+	case errors.Is(err, errHistoryTooLarge):
+		s.writeError(w, api.CodeHistoryTooLarge, "the request needs more work than a history request may do", nil)
+	case errors.Is(err, errHistoryTimeout):
+		s.writeError(w, api.CodeHistoryTimeout, "the request passed the time limit of a history request", nil)
 	case errors.Is(err, store.ErrBusy):
 		w.Header().Set("Retry-After", retryAfterBusy)
 		s.writeError(w, api.CodeBusy, "the repository has too many writes at once; try again", nil)

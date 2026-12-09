@@ -75,6 +75,11 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 		s.handle(mux, "POST /v1/vcs/commit-small", s.commitSmall, node...)
 		s.handle(mux, "GET /v1/vcs/commit-small/{id}", s.smallOutcome, node...)
 	}
+	if s.history {
+		s.handle(mux, "GET /v1/vcs/diff", s.getDiff, reader...)
+		s.handle(mux, "GET /v1/vcs/log/{sha}", s.getLog, reader...)
+		s.handle(mux, "POST /v1/vcs/merge-base", s.postMergeBase, reader...)
+	}
 }
 
 func b64(data []byte) string { return base64.StdEncoding.EncodeToString(data) }

@@ -36,6 +36,10 @@ const LayerBudget = 6 * time.Minute
 // the server waits for a land.
 const DefaultLandBudget = 35 * time.Second
 
+// DefaultHistoryBudget is the time limit of a history call unless WithBudget sets another. It is above the 10 seconds
+// of the service.
+const DefaultHistoryBudget = 12 * time.Second
+
 const errorBodyMax = 1 << 20
 
 // GrantFunc returns the bearer grant of one call. The client calls it before each request.
@@ -202,6 +206,63 @@ func (c *Client) Commit(ctx context.Context, sha string) (api.Commit, error) {
 	var out api.Commit
 	err := c.do(ctx, http.MethodGet, "/v1/vcs/commits"+segs(sha), nil, &out)
 	return out, err
+}
+
+type DiffOptions struct {
+	From        string
+	FirstParent bool
+	After       string
+	Limit       int
+}
+
+type LogOptions struct {
+	Limit   int
+	Changes bool
+}
+
+func (c *Client) historyBudget() time.Duration {
+	if c.set {
+		return c.budget
+	}
+	return DefaultHistoryBudget
+}
+
+func (c *Client) Diff(ctx context.Context, to string, o DiffOptions) (api.Diff, error) {
+	q := url.Values{"to": {to}}
+	if o.FirstParent {
+		q.Set("first_parent", "1")
+	}
+	if o.From != "" {
+		q.Set("from", o.From)
+	}
+	if o.After != "" {
+		q.Set("after", o.After)
+	}
+	if o.Limit > 0 {
+		q.Set("limit", strconv.Itoa(o.Limit))
+	}
+	var out api.Diff
+	err := c.doWithin(ctx, c.historyBudget(), http.MethodGet, "/v1/vcs/diff?"+q.Encode(), nil, &out)
+	return out, err
+}
+
+func (c *Client) Log(ctx context.Context, sha string, o LogOptions) (api.Log, error) {
+	q := url.Values{"first_parent": {"1"}}
+	if o.Changes {
+		q.Set("changes", "names")
+	}
+	if o.Limit > 0 {
+		q.Set("limit", strconv.Itoa(o.Limit))
+	}
+	var out api.Log
+	err := c.doWithin(ctx, c.historyBudget(), http.MethodGet, "/v1/vcs/log"+segs(sha)+"?"+q.Encode(), nil, &out)
+	return out, err
+}
+
+func (c *Client) MergeBase(ctx context.Context, a, b string) ([]string, error) {
+	var out api.MergeBase
+	err := c.doWithin(ctx, c.historyBudget(), http.MethodPost, "/v1/vcs/merge-base", api.MergeBaseRequest{Commits: []string{a, b}}, &out)
+	return out.Bases, err
 }
 
 // Trees returns the tree sha and the trees under it, at most maxEntries entries in all. Zero takes the server default.

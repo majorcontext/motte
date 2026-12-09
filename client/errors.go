@@ -36,6 +36,9 @@ var (
 	ErrUnauthorized       = errors.New("motte: unauthorized")
 	ErrInvalidBody        = errors.New("motte: invalid body")
 	ErrBusy               = errors.New("motte: busy")
+	ErrHistoryIncomplete  = errors.New("motte: history incomplete")
+	ErrHistoryTooLarge    = errors.New("motte: history query too large")
+	ErrHistoryTimeout     = errors.New("motte: history query timeout")
 	ErrInternal           = errors.New("motte: internal error")
 	// ErrRedirect is the error of a 3xx answer. The client follows no redirect, so a grant never leaves the base URL.
 	ErrRedirect = errors.New("motte: unexpected redirect")
@@ -71,6 +74,9 @@ var sentinels = map[api.Code]error{
 	api.CodeUnauthorized:       ErrUnauthorized,
 	api.CodeInvalidBody:        ErrInvalidBody,
 	api.CodeBusy:               ErrBusy,
+	api.CodeHistoryIncomplete:  ErrHistoryIncomplete,
+	api.CodeHistoryTooLarge:    ErrHistoryTooLarge,
+	api.CodeHistoryTimeout:     ErrHistoryTimeout,
 	api.CodeInternal:           ErrInternal,
 }
 

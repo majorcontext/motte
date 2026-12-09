@@ -62,6 +62,7 @@ type Config struct {
 	// HistoryPack registers GET /v1/vcs/history-pack/{sha}. Without it the route answers 404, as on a service that is
 	// older than the route, and a node reads objects one at a time.
 	HistoryPack  bool
+	History      bool
 	NativeWrites func(store.Repo) bool
 	// NativeConvert lets maintenance convert the oldest native layers of a repository to git layers.
 	NativeConvert bool
@@ -87,6 +88,8 @@ type Server struct {
 	historyPack    bool
 	small          smallstore.Store
 	noLive         map[string]bool
+	history        bool
+	hmetrics       *historyMetrics
 	tips           searchTips
 	layerReaders   *trigram.Readers
 	index          meta.Store
@@ -162,7 +165,7 @@ func New(cfg Config) *Server {
 			s.indexSearch(ctx, repo, ref, gen, tip)
 		}
 	}
-	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites), store.WithNativeConvert(cfg.NativeConvert), store.WithHistoryLimits(limits.History), store.WithOptions(smallOpts)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, historyPack: cfg.HistoryPack, small: small, noLive: map[string]bool{}, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
+	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites), store.WithNativeConvert(cfg.NativeConvert), store.WithHistoryLimits(limits.History), store.WithOptions(smallOpts)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, history: cfg.History, historyPack: cfg.HistoryPack, small: small, noLive: map[string]bool{}, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
 	s.maintain = s.objects.MaintainWithin
 	s.cold.Store(cfg.Warm)
 	s.afterPass = cfg.AfterPositionPass
@@ -205,6 +208,7 @@ func New(cfg Config) *Server {
 	s.latency = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "motte_http_request_duration_seconds", Help: "Request time by route.", Buckets: append(slices.Clone(prometheus.DefBuckets), 30, 60, 120, 300, 600, 1800, 3600)}, []string{"route"})
 	s.registry.MustRegister(s.requests, s.latency, readLatency, readErrors, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	s.searches = newSearchMetrics(s.registry)
+	s.hmetrics = newHistoryMetrics(s.registry)
 	s.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "motte_search_scratch_bytes", Help: "Scratch bytes that the running search index jobs wrote and have not removed."}, func() float64 { return float64(s.scratch.live.Load()) }))
 	if cfg.Search {
 		s.layerReaders = trigram.NewReaders(searchReaderBytes, searchRangeBytes)

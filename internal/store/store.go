@@ -2085,3 +2085,5 @@ func (v *view) graphAhead(ctx context.Context, limit int) func(id gitpack.SHA, f
 // reaches through them. Each read ahead then fetches a few git commits, one after another, ahead of the windows that the
 // walk would read. A read ahead that places a native record never stops it, because a native layer has no windows.
 const walkAheadMinRun = 32
+
+func DuplicateName(data []byte) bool { return hasDuplicateName(data) }

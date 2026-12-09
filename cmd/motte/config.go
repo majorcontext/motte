@@ -68,6 +68,7 @@ type config struct {
 	walkRefs    []string
 	search      bool
 	historyPack bool
+	history     bool
 	convert     bool
 	smallCommit bool
 	native      func(store.Repo) bool
@@ -112,6 +113,7 @@ type config struct {
 //	MOTTE_NATIVE_CONVERT       experimental; on or off (default); on lets maintenance convert the oldest native layers of a repository to git layers
 //	MOTTE_SEARCH               experimental; on or off (default); on registers POST /v1/vcs/search and builds the search index
 //	MOTTE_HISTORY_PACK         experimental; on or off (default); on registers GET /v1/vcs/history-pack/{sha}
+//	MOTTE_HISTORY              experimental; on or off (default); on registers GET /v1/vcs/diff, GET /v1/vcs/log/{sha} and POST /v1/vcs/merge-base
 //	MOTTE_SMALL_COMMIT         experimental; on or off (default); on registers POST /v1/vcs/commit-small and reads inline bodies; needs PostgreSQL or SQLite
 //	MOTTE_SEARCH_SCRATCH       directory of the scratch files of a search index job, default the temporary directory
 //	MOTTE_SEARCH_SCRATCH_MIB   most scratch bytes of one search index job, in MiB, default 2048
@@ -219,6 +221,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 		c.convert = true
 	default:
 		return config{}, errors.New("MOTTE_NATIVE_CONVERT must be on or off")
+	}
+	switch getenv("MOTTE_HISTORY") {
+	case "", "off":
+	case "on":
+		c.history = true
+	default:
+		return config{}, errors.New("MOTTE_HISTORY must be on or off")
 	}
 	native, err := parseNative(getenv("MOTTE_NATIVE_PACK"))
 	if err != nil {

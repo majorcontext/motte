@@ -28,6 +28,7 @@ func TestLoadConfigChoosesBackendsAndRefusesUnknownOnes(t *testing.T) {
 	rangeCacheMiB := map[string]int{"postgres by default": 256, "range cache set": 512}
 	walkRefs := map[string][]string{"postgres by default": nil, "walk refs set": {"main", "dev"}, "walk refs off": {}}
 	hedge := map[string]bool{"postgres by default": true, "hedge on": true, "hedge off": false, "hedge old percent": true, "hedge old zero": false}
+	history := map[string]bool{"history on": true, "history pack on": false, "postgres by default": false}
 	warned := map[string]int{"gcs clients set": 1, "hedge old percent": 1, "hedge old zero": 1, "hedge delays set": 2, "pprof contention set": 1}
 	for name, c := range map[string]struct {
 		env map[string]string
@@ -64,6 +65,8 @@ func TestLoadConfigChoosesBackendsAndRefusesUnknownOnes(t *testing.T) {
 		"history pack bad":     {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_HISTORY_PACK": "yes"}, false},
 		"native convert on":    {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_NATIVE_CONVERT": "on"}, true},
 		"native convert bad":   {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_NATIVE_CONVERT": "yes"}, false},
+		"history on":           {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_HISTORY": "on"}, true},
+		"history bad":          {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_HISTORY": "yes"}, false},
 		"search scratch":       {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_SEARCH_SCRATCH": "/s", "MOTTE_SEARCH_SCRATCH_MIB": "512"}, true},
 		"search scratch bad":   {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_SEARCH_SCRATCH_MIB": "0"}, false},
 		"layer caps set":       {map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_LAYER_ROWS": "32", "MOTTE_LAYER_GIB": "64", "MOTTE_LAYER_AGE": "48h"}, true},
@@ -98,6 +101,9 @@ func TestLoadConfigChoosesBackendsAndRefusesUnknownOnes(t *testing.T) {
 		}
 		if want, ok := hedge[name]; ok && cfg.hedge != want {
 			t.Errorf("%s: hedge = %v, want %v", name, cfg.hedge, want)
+		}
+		if want, ok := history[name]; ok && cfg.history != want {
+			t.Errorf("%s: history = %v, want %v", name, cfg.history, want)
 		}
 		if len(cfg.warnings) != warned[name] {
 			t.Errorf("%s: warnings = %q, want %d", name, cfg.warnings, warned[name])

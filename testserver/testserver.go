@@ -75,30 +75,42 @@ type Limits struct {
 	// PositionPage is the most positions that one unit or one backfill page writes.
 	PositionPage int
 	// WriteStall is the longest that a write of one chunk of a response waits for its client to read.
-	WriteStall     time.Duration
-	SearchFiles    int
-	SearchDeadline time.Duration
+	WriteStall           time.Duration
+	SearchFiles          int
+	SearchDeadline       time.Duration
+	HistoryDeadline      time.Duration
+	HistoryPage          int64
+	HistoryTrees         int64
+	HistoryEntries       int
+	HistoryCommitData    int64
+	HistoryCommitChanges int64
+	HistoryCommitTrees   int64
+	HistoryCommitEntries int
+	HistorySteps         int
+	HistoryCommits       int
+	HistoryPath          int
 	// History bounds the builds of history packs.
 	History mstore.HistoryLimits
 }
 
 type options struct {
-	postgres bool
-	dsn      string
-	required bool
-	template string
-	memory   bool
-	meta     meta.Store
-	limits   *Limits
-	search   bool
-	history  bool
-	native   bool
-	replicas int
-	faults   *Faults
-	change   func(*server.Config)
-	small    bool
-	run      bool
-	wrap     func(meta.Store) meta.Store
+	postgres      bool
+	dsn           string
+	required      bool
+	template      string
+	memory        bool
+	meta          meta.Store
+	limits        *Limits
+	search        bool
+	history       bool
+	historyRoutes bool
+	native        bool
+	replicas      int
+	faults        *Faults
+	change        func(*server.Config)
+	small         bool
+	run           bool
+	wrap          func(meta.Store) meta.Store
 }
 
 // Option changes how New starts a server.
@@ -140,6 +152,8 @@ func WithSearch() Option { return func(o *options) { o.search = true } }
 func WithHistoryPack() Option { return func(o *options) { o.history = true } }
 
 func WithSmallCommit() Option { return func(o *options) { o.small = true } }
+
+func WithHistory() Option { return func(o *options) { o.historyRoutes = true } }
 
 // WithNativePack makes the server write native pack layers for every repository, as MOTTE_NATIVE_PACK=on does.
 func WithNativePack() Option { return func(o *options) { o.native = true } }
@@ -226,13 +240,22 @@ func Start(t testing.TB, opts ...Option) *Server {
 			c.Search = true
 		}
 	}
+	if o.historyRoutes {
+		prev := o.change
+		o.change = func(c *server.Config) {
+			if prev != nil {
+				prev(c)
+			}
+			c.History = true
+		}
+	}
 	if l := o.limits; l != nil {
 		prev := o.change
 		o.change = func(c *server.Config) {
 			if prev != nil {
 				prev(c)
 			}
-			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall, SearchFiles: l.SearchFiles, SearchDeadline: l.SearchDeadline, History: l.History}
+			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall, SearchFiles: l.SearchFiles, SearchDeadline: l.SearchDeadline, History: l.History, HistoryDeadline: l.HistoryDeadline, HistoryPage: l.HistoryPage, HistoryTrees: l.HistoryTrees, HistoryEntries: l.HistoryEntries, HistoryCommitData: l.HistoryCommitData, HistoryCommitChanges: l.HistoryCommitChanges, HistoryCommitTrees: l.HistoryCommitTrees, HistoryCommitEntries: l.HistoryCommitEntries, HistorySteps: l.HistorySteps, HistoryCommits: l.HistoryCommits, HistoryPath: l.HistoryPath}
 		}
 	}
 	if o.meta != nil && (o.postgres || o.memory) {
