@@ -301,8 +301,8 @@ func TestTheReadAheadOfAWalkStaysInsideItsBounds(t *testing.T) {
 		return []gitpack.SHA{sha(0)}, true
 	}
 	batch := store.AheadBatch(sha(0), 2000, parents)
-	if len(batch) != 512 || probes != 512 {
-		t.Fatalf("a merge of 1000 parents gave a batch of %d after %d probes, want 512 and 512", len(batch), probes)
+	if len(batch) != 257 || probes != 257 {
+		t.Fatalf("a merge of 1000 parents, each named twice, gave a batch of %d after %d probes, want 257 and 257: the 512 names that a plan queues hold 256 commits", len(batch), probes)
 	}
 	seen := map[gitpack.SHA]bool{}
 	for _, c := range batch {

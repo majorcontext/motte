@@ -167,7 +167,11 @@ func DropLayers(s *Service) { s.icache.removeIf(func(any) bool { return true }, 
 
 func (r *Reader) NativeStatsForTest() NativeStats { return r.v.s.NativeStats() }
 
-var AheadBatch = aheadBatch
+func AheadBatch(start gitpack.SHA, want int, parents func(gitpack.SHA) ([]gitpack.SHA, bool)) []gitpack.SHA {
+	f := newFrontier(start)
+	id, _ := f.next()
+	return f.plan(id, want, parents)
+}
 
 const WalkAheadCharge = walkAheadCharge
 

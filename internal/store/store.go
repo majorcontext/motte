@@ -1406,13 +1406,13 @@ func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, l
 		charge = 0
 	}
 	n := 0
-	return runWalk(sha, limit, maxBytes, func(id gitpack.SHA, held int64) (gitpack.Type, []byte, error) {
+	return runWalk(sha, limit, maxBytes, func(id gitpack.SHA, held int64, f *frontier) (gitpack.Type, []byte, error) {
 		var before func(int64) error
 		if grow != nil {
 			before = func(footprint int64) error { return grow(held, footprint+charge) }
 		}
 		if ahead != nil {
-			ahead(id, n)
+			ahead(id, f, n)
 		}
 		n++
 		t, d, err := v.getSized(ctx, id, before)
@@ -1425,28 +1425,25 @@ func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, l
 
 // runWalk is the walk itself over a source of commits: a full walk reads the repository, a derived one reads the answer
 // of the parent. get returns ErrNotFound for a commit that the source lacks.
-func runWalk(sha gitpack.SHA, limit int, maxBytes int64, get func(id gitpack.SHA, held int64) (gitpack.Type, []byte, error)) (a walkAnswer, complete bool, err error) {
+func runWalk(sha gitpack.SHA, limit int, maxBytes int64, get func(id gitpack.SHA, held int64, f *frontier) (gitpack.Type, []byte, error)) (a walkAnswer, complete bool, err error) {
 	complete = true
 	out := []RawCommit(nil)
-	seen := map[gitpack.SHA]bool{}
-	queue := []gitpack.SHA{sha}
+	f := newFrontier(sha)
 	var total int64
-	for len(queue) > 0 {
+	for f.more() {
 		if len(out) >= limit {
 			a.stop = stopLimit
 			break
 		}
-		id := queue[0]
-		queue = queue[1:]
-		if seen[id] {
-			continue
+		id, ok := f.next()
+		if !ok {
+			break
 		}
 		if len(out) > 0 && total >= maxBytes {
 			a.stop = stopBytes
 			break
 		}
-		seen[id] = true
-		t, d, err := get(id, total)
+		t, d, err := get(id, total, f)
 		if errors.Is(err, ErrNotFound) && len(out) > 0 {
 			complete = false
 			continue
@@ -1467,7 +1464,7 @@ func runWalk(sha gitpack.SHA, limit int, maxBytes int64, get func(id gitpack.SHA
 		}
 		out = append(out, RawCommit{SHA: id, Data: d})
 		total += int64(len(d))
-		queue = append(queue, info.Parents...)
+		f.expand(info.Parents)
 	}
 	a.commits = out
 	return a, complete, nil
@@ -1833,7 +1830,7 @@ const (
 	walkAheadCharge = 2<<20 + 64<<10
 )
 
-func (v *view) graphAhead(ctx context.Context, limit int) func(id gitpack.SHA, walked int) {
+func (v *view) graphAhead(ctx context.Context, limit int) func(id gitpack.SHA, f *frontier, walked int) {
 	if !slices.ContainsFunc(v.layers, func(l midx.Entry) bool { return l.IsNative() && graphID(l) != "" }) {
 		return nil
 	}
@@ -1853,36 +1850,10 @@ func (v *view) graphAhead(ctx context.Context, limit int) func(id gitpack.SHA, w
 		}
 		return ps, true
 	}
-	return func(id gitpack.SHA, walked int) {
+	return func(id gitpack.SHA, f *frontier, walked int) {
 		if kept[id] || ctx.Err() != nil {
 			return
 		}
-		batch := aheadBatch(id, min(walkAhead, limit-walked), parents)
-		kept = r.prefetchKept(ctx, batch)
+		kept = r.prefetchKept(ctx, f.plan(id, min(walkAhead, limit-walked), parents))
 	}
-}
-
-func aheadBatch(start gitpack.SHA, want int, parents func(gitpack.SHA) ([]gitpack.SHA, bool)) []gitpack.SHA {
-	var batch []gitpack.SHA
-	seen := map[gitpack.SHA]bool{start: true}
-	queue := []gitpack.SHA{start}
-	for probes := 0; len(queue) > 0 && len(batch) < want && probes < 2*walkAhead; probes++ {
-		c := queue[0]
-		queue = queue[1:]
-		batch = append(batch, c)
-		ps, ok := parents(c)
-		if !ok {
-			continue
-		}
-		for _, p := range ps {
-			if len(seen) >= 2*walkAhead {
-				break
-			}
-			if !seen[p] {
-				seen[p] = true
-				queue = append(queue, p)
-			}
-		}
-	}
-	return batch
 }

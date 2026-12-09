@@ -135,18 +135,16 @@ func decodeWalk(b []byte, start gitpack.SHA, limit int, maxBytes int64) (walkAns
 	var out []RawCommit
 	var held int64
 	var cause byte = stopDone
-	seen := map[gitpack.SHA]bool{}
-	queue := []gitpack.SHA{start}
+	f := newFrontier(start)
 walk:
-	for len(queue) > 0 {
+	for f.more() {
 		if len(out) >= limit {
 			cause = stopLimit
 			break
 		}
-		id := queue[0]
-		queue = queue[1:]
-		if seen[id] {
-			continue
+		id, ok := f.next()
+		if !ok {
+			break
 		}
 		if len(out) > 0 && held >= maxBytes {
 			cause = stopBytes
@@ -155,7 +153,6 @@ walk:
 			}
 			break walk
 		}
-		seen[id] = true
 		d, have := byID[id]
 		if !have {
 			if len(out) == 0 || len(a.boundary) == 0 || gitpack.Hash(gitpack.Commit, a.boundary) != id || held+int64(len(a.boundary)) <= maxBytes {
@@ -173,7 +170,7 @@ walk:
 		}
 		out = append(out, RawCommit{SHA: id, Data: d})
 		held += int64(len(d))
-		queue = append(queue, info.Parents...)
+		f.expand(info.Parents)
 	}
 	if cause != stopBytes && len(a.boundary) != 0 || cause != a.stop || len(out) != len(listed) {
 		return walkAnswer{}, false

@@ -202,7 +202,7 @@ func (s *Service) deriveWalk(ctx context.Context, gen uint64, job walkJob, limit
 	if len(pa.boundary) != 0 {
 		known[gitpack.Hash(gitpack.Commit, pa.boundary)] = pa.boundary
 	}
-	a, complete, err := runWalk(job.tip, limit, maxBytes, func(id gitpack.SHA, _ int64) (gitpack.Type, []byte, error) {
+	a, complete, err := runWalk(job.tip, limit, maxBytes, func(id gitpack.SHA, _ int64, _ *frontier) (gitpack.Type, []byte, error) {
 		d, have := known[id]
 		if !have {
 			return 0, nil, ErrNotFound
