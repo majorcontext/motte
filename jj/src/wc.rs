@@ -53,6 +53,7 @@ mod overlay;
 mod settled;
 pub mod skip;
 use cache::{FileCache, Stamp};
+pub use settled::ignored_roots;
 
 pub const WC_NAME: &str = "motte-vfs";
 const STATE_FILE: &str = "motte_wc.json";
@@ -401,6 +402,8 @@ pub(crate) struct Built {
     pub(crate) bytes: u64,
     pub(crate) stamps: BTreeMap<String, Stamp>,
     pub(crate) timing: String,
+    pub(crate) ignored: u64,
+    pub(crate) ignored_roots: Vec<String>,
 }
 
 type ReadPut = io::Result<(gix::ObjectId, Option<Vec<u8>>)>;
@@ -684,6 +687,8 @@ impl LockedVfsWorkingCopy {
         let options = w.options;
         let mut untracked = false;
         if !options.force_tracking_matcher.matches(rp) && w.ignore.is_ignored(rp)? {
+            w.ignored += 1;
+            w.note_ignored_root(rp)?;
             untracked = true;
         } else if !options.start_tracking_matcher.matches(rp) {
             w.stats
@@ -734,6 +739,8 @@ impl LockedVfsWorkingCopy {
             file_roots: Default::default(),
             cleared: Default::default(),
             bytes: 0,
+            ignored: 0,
+            ignored_roots: Default::default(),
         };
         for (path, item) in items {
             if under(&w.file_roots, path) {
@@ -990,6 +997,8 @@ impl LockedVfsWorkingCopy {
             bytes: w.bytes,
             stamps: w.stamps,
             timing,
+            ignored: w.ignored,
+            ignored_roots: w.ignored_roots.into_iter().collect(),
         })
     }
 }
@@ -1010,9 +1019,30 @@ struct Walk<'a> {
     /// Subtrees that the builder dropped. A path below one is written whatever the old tree held.
     cleared: std::collections::HashSet<String>,
     bytes: u64,
+    ignored: u64,
+    ignored_roots: std::collections::BTreeSet<String>,
 }
 
 impl Walk<'_> {
+    /// The highest ignored directory above `rp`, which a later snapshot can leave out of the scan.
+    fn note_ignored_root(&mut self, rp: &RepoPath) -> Result<(), SnapshotError> {
+        let mut chain: Vec<&RepoPath> = std::iter::successors(rp.parent(), |p| p.parent())
+            .filter(|p| !p.is_root())
+            .collect();
+        chain.reverse();
+        for dir in chain {
+            let name = dir.as_internal_file_string();
+            if self.ignored_roots.contains(name) {
+                return Ok(());
+            }
+            if self.ignore.dir_ignored(dir)? {
+                self.ignored_roots.insert(name.to_owned());
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     fn set(&mut self, rp: RepoPathBuf, value: MergedTreeValue) -> Result<(), SnapshotError> {
         self.builder
             .set_or_remove_merge(rp, value)
@@ -1050,7 +1080,8 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
         let mut op = crate::trace::span("jj.snapshot");
         let t_all = Instant::now();
         syncfs(self.mount()).map_err(|e| snap_err("syncfs on the mount failed", e))?;
-        if let Some(unchanged) = self.unchanged_since_last(options, &mut op) {
+        let last = settled::Settled::load(&self.state_path, &self.st.mount);
+        if let Some(unchanged) = self.unchanged_since_last(options, last.as_ref(), &mut op) {
             return Ok(unchanged);
         }
         let skip = skip::skip_roots(
@@ -1059,6 +1090,7 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
             self.mount(),
             options.base_ignores.clone(),
             options.force_tracking_matcher,
+            last.as_ref().map_or(&[][..], |l| &l.roots),
         )
         .await?;
         let reply = self

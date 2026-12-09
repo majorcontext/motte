@@ -16,7 +16,7 @@ use motte_jj::backend::NativeBackend;
 use motte_jj::ctl::{CtlClient, TokenReply};
 use motte_jj::trace;
 use motte_jj::wc::skip::skip_roots;
-use motte_jj::wc::{FORCE_FULL, LAST_SNAPSHOT, syncfs};
+use motte_jj::wc::{FORCE_FULL, LAST_SNAPSHOT, ignored_roots, syncfs};
 use serde::Serialize;
 
 use crate::command_lock::try_exclusive;
@@ -155,12 +155,15 @@ async fn skip_of(ws: &WorkspaceCommandHelper) -> Result<Vec<String>, CommandErro
         return Ok(vec![]);
     };
     let tree = store.get_commit(id).map_err(cmd_err)?.tree();
+    let state = ws.repo_path().parent().map(|p| p.join("working_copy"));
+    let found = state.map_or_else(Vec::new, |s| ignored_roots(&s, ws.workspace_root()));
     skip_roots(
         store,
         &tree,
         ws.workspace_root(),
         ws.base_ignores().map_err(cmd_err)?,
         &NothingMatcher,
+        &found,
     )
     .await
     .map_err(cmd_err)

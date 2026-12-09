@@ -1137,6 +1137,151 @@ fn a_snapshot_over_another_base_tree_scans_again() {
     assert_eq!(f.daemon.ops("dirty"), base + 1);
 }
 
+fn trace_candidates(trace: &Path) -> Vec<usize> {
+    std::fs::read_to_string(trace)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("snapshot(overlay)"))
+        .filter_map(|l| {
+            l.split("candidates=")
+                .nth(1)?
+                .split(' ')
+                .next()?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+#[test]
+fn a_snapshot_leaves_out_an_ignored_directory_that_an_earlier_one_found() {
+    let f = Fixture::new();
+    let files: BTreeMap<&str, &str> = [(".gitignore", "node_modules/\n"), ("a", "1")].into();
+    let ws = f.workspace(&files, &[]);
+    let dir = ws.mount.join("node_modules");
+    std::fs::create_dir(&dir).unwrap();
+    let mut entries = vec![];
+    for i in 0..10_000 {
+        std::fs::write(dir.join(format!("f{i}")), "x").unwrap();
+        entries.push(serde_json::json!({"path": format!("node_modules/f{i}"), "kind": "file"}));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    f.daemon.state.lock().unwrap().entries = entries;
+    let trace = f.dir.path().join("trace.log");
+    let env = [
+        ("MOTTE_JJ_TRACE", "1"),
+        ("MOTTE_JJ_TRACE_FILE", trace.to_str().unwrap()),
+    ];
+    f.jj_env(&ws.mount, &["st"], &env);
+    std::fs::write(ws.mount.join("a"), "2").unwrap();
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .push(serde_json::json!({"path": "a", "kind": "file"}));
+    let st = f.jj_env(&ws.mount, &["st"], &env);
+    assert!(st.contains("M a"), "{st}");
+    assert_eq!(trace_candidates(&trace), [10_000, 1]);
+    let skips = f.daemon.state.lock().unwrap().skips.clone();
+    assert_eq!(skips.last().unwrap(), &["node_modules"], "{skips:?}");
+}
+
+fn found_root_workspace(f: &Fixture) -> common::Workspace {
+    let files: BTreeMap<&str, &str> = [(".gitignore", "node_modules/\n"), ("a", "1")].into();
+    let ws = f.workspace(&files, &[]);
+    std::fs::create_dir(ws.mount.join("node_modules")).unwrap();
+    std::fs::write(ws.mount.join("node_modules/x"), "x").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let mut st = f.daemon.state.lock().unwrap();
+    st.entries = vec![serde_json::json!({"path": "node_modules/x", "kind": "file"})];
+    drop(st);
+    f.jj(&ws.mount, &["st"]);
+    std::fs::write(ws.mount.join("a"), "2").unwrap();
+    let entry = serde_json::json!({"path": "a", "kind": "file"});
+    f.daemon.state.lock().unwrap().entries.push(entry);
+    f.jj(&ws.mount, &["st"]);
+    ws
+}
+
+#[test]
+fn a_found_ignored_directory_is_scanned_again_once_it_is_not_ignored() {
+    let f = Fixture::new();
+    let ws = found_root_workspace(&f);
+    f.jj(&ws.mount, &["st"]);
+    assert_eq!(
+        f.daemon.state.lock().unwrap().skips.last().unwrap(),
+        &["node_modules"]
+    );
+    std::fs::write(ws.mount.join(".gitignore"), "").unwrap();
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .push(serde_json::json!({"path": ".gitignore", "kind": "file"}));
+    let st = f.jj(&ws.mount, &["st"]);
+    assert!(
+        f.daemon
+            .state
+            .lock()
+            .unwrap()
+            .skips
+            .last()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(st.contains("A node_modules/x"), "{st}");
+}
+
+#[test]
+fn a_force_track_inside_a_found_ignored_directory_is_scanned() {
+    let f = Fixture::new();
+    let ws = found_root_workspace(&f);
+    f.jj(
+        &ws.mount,
+        &["file", "track", "--include-ignored", "node_modules/x"],
+    );
+    assert!(
+        f.daemon
+            .state
+            .lock()
+            .unwrap()
+            .skips
+            .last()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        f.jj(&ws.mount, &["file", "list"])
+            .contains("node_modules/x")
+    );
+}
+
+#[test]
+fn a_global_unignore_is_seen_by_a_snapshot_under_the_recorded_token() {
+    let f = Fixture::new();
+    let global = f.dir.path().join("git/ignore");
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    std::fs::write(&global, "node_modules/\n").unwrap();
+    let files: BTreeMap<&str, &str> = [("a", "1")].into();
+    let ws = f.workspace(&files, &[]);
+    std::fs::create_dir(ws.mount.join("node_modules")).unwrap();
+    std::fs::write(ws.mount.join("node_modules/x"), "x").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let entry = serde_json::json!({"path": "node_modules/x", "kind": "file"});
+    f.daemon.state.lock().unwrap().entries = vec![entry];
+    f.jj(&ws.mount, &["st"]);
+    std::fs::write(ws.mount.join("a"), "2").unwrap();
+    let edit = serde_json::json!({"path": "a", "kind": "file"});
+    f.daemon.state.lock().unwrap().entries.push(edit);
+    f.jj(&ws.mount, &["st"]);
+    f.jj(&ws.mount, &["st"]);
+    std::fs::write(&global, "").unwrap();
+    let st = f.jj(&ws.mount, &["st"]);
+    assert!(st.contains("A node_modules/x"), "{st}");
+}
+
 #[test]
 fn a_swap_that_cannot_connect_is_not_sent() {
     use std::sync::atomic::{AtomicBool, Ordering};

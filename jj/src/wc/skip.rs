@@ -65,20 +65,24 @@ async fn declared_roots(store: &Arc<Store>, tree: &MergedTree) -> Vec<String> {
     roots.into_iter().take(MAX_SKIP).collect()
 }
 
-/// The directories that the daemon need not scan: each root of the layer file that the ignore
-/// rules cover, that no force-tracking rule reaches and that `tree` lacks. The daemon drops a root
-/// that the base tree has. A root that fails any test stays in the scan, so the skip never hides a
-/// path that jj would track.
+/// The directories that the daemon need not scan: each root of the layer file, and each `found`
+/// root that an earlier snapshot saw, that the ignore rules cover now, that no force-tracking rule
+/// reaches and that `tree` lacks. The daemon drops a root that the base tree has. A root that fails
+/// any test stays in the scan, so the skip never hides a path that jj would track.
 pub async fn skip_roots(
     store: &Arc<Store>,
     tree: &MergedTree,
     mount: &Path,
     base_ignores: Arc<GitIgnoreFile>,
     force: &dyn Matcher,
+    found: &[String],
 ) -> Result<Vec<String>, SnapshotError> {
     let mut ignore = IgnoreCtx::new(mount, base_ignores);
     let mut skip = vec![];
-    for root in declared_roots(store, tree).await {
+    let mut roots = declared_roots(store, tree).await;
+    roots.extend(found.iter().filter(|r| clean(r)).cloned());
+    let roots: BTreeSet<String> = roots.into_iter().collect();
+    for root in roots.into_iter().take(MAX_SKIP) {
         let rp = RepoPathBuf::from_internal_string(root.clone())
             .map_err(|e| snap_err(format!("invalid layer root {root:?}"), e))?;
         if force.visit(&rp) != Visit::Nothing

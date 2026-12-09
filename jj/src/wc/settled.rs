@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::ctl::{TokenReply, token_settled};
 
+pub fn ignored_roots(state: &Path, mount: &Path) -> Vec<String> {
+    Settled::load(state, mount).map_or_else(Vec::new, |s| s.roots)
+}
+
 const FILE: &str = "motte_wc_settled.json";
 const VERSION: u32 = 1;
 
@@ -21,6 +25,8 @@ pub(crate) struct Settled {
     labels: Vec<String>,
     max_new_file_size: u64,
     pub(crate) skip: Vec<String>,
+    #[serde(default)]
+    pub(crate) roots: Vec<String>,
 }
 
 fn ids(tree: &MergedTree) -> (Vec<String>, Vec<String>) {
@@ -38,18 +44,24 @@ impl Settled {
         tree: &MergedTree,
         max_new_file_size: u64,
         skip: Vec<String>,
-    ) -> Option<Self> {
+        roots: Vec<String>,
+    ) -> Self {
         let (tree_ids, labels) = ids(tree);
-        token_settled(token).then(|| Self {
+        Self {
             version: VERSION,
             mount: mount.to_owned(),
-            token: token.to_owned(),
+            token: if token_settled(token) {
+                token.to_owned()
+            } else {
+                String::new()
+            },
             base_tree: base_tree.to_owned(),
             tree_ids,
             labels,
             max_new_file_size,
             skip,
-        })
+            roots,
+        }
     }
 
     pub(crate) fn load(state: &Path, mount: &Path) -> Option<Self> {

@@ -14,11 +14,14 @@ use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::working_copy::{SnapshotError, SnapshotOptions, SnapshotStats};
 
 use super::cache::FileCache;
-use super::settled::{self, Settled};
+use super::settled::Settled;
 use super::{
-    Built, FORCE_FULL, Item, LAST_SNAPSHOT, LockedVfsWorkingCopy, is_reserved, now_ns, snap_err,
+    Built, FORCE_FULL, IgnoreCtx, Item, LAST_SNAPSHOT, LockedVfsWorkingCopy, is_reserved, now_ns,
+    snap_err,
 };
 use crate::ctl::{DirtyEntry, DirtyReply};
+
+const MAX_ROOTS: usize = 256;
 
 fn removed_by_ancestor(items: &BTreeMap<String, Item>, path: &str) -> bool {
     path.match_indices('/').any(|(i, _)| {
@@ -53,17 +56,27 @@ impl LockedVfsWorkingCopy {
         let built = self
             .build_tree(options, &items, Some(&loaded), !full, start_ns)
             .await?;
+        op.set("total_entries", n_entries as i64);
+        op.set("ignored_entries", built.ignored as i64);
+        let recordable =
+            built.stats.untracked_paths.is_empty() && built.stats.invalid_utf8_paths.is_empty();
+        let roots: Vec<String> = skip
+            .iter()
+            .chain(&built.ignored_roots)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(MAX_ROOTS)
+            .cloned()
+            .collect();
         let settled = Settled::of(
             &self.st.mount,
-            &reply.token,
+            if recordable { &reply.token } else { "" },
             &reply.base_tree,
             &built.tree,
             options.max_new_file_size,
             skip,
-        )
-        .filter(|_| {
-            built.stats.untracked_paths.is_empty() && built.stats.invalid_utf8_paths.is_empty()
-        });
+            roots,
+        );
         let Built {
             tree,
             stats,
@@ -71,6 +84,7 @@ impl LockedVfsWorkingCopy {
             bytes,
             stamps,
             timing,
+            ..
         } = built;
         let next = loaded.with_files(stamps);
         if next != loaded {
@@ -82,13 +96,10 @@ impl LockedVfsWorkingCopy {
             });
         }
         let state = self.state_path.clone();
-        self.ctl.after_flush(move || match settled {
-            Some(s) => {
-                if let Err(e) = s.save(&state) {
-                    eprintln!("warning: cannot write the settled token: {e}");
-                }
+        self.ctl.after_flush(move || {
+            if let Err(e) = settled.save(&state) {
+                eprintln!("warning: cannot write the settled token: {e}");
             }
-            None => settled::discard(&state),
         });
         if tree.tree_ids_and_labels() != self.tree.tree_ids_and_labels()
             || !self.st.unwritten.is_empty()
@@ -108,13 +119,15 @@ impl LockedVfsWorkingCopy {
         Ok((tree, stats))
     }
 
-    /// A request to force-track a path never reuses a snapshot: the last one left the path out
+    /// A skipped directory is not in the token, so a rule that stops ignoring one must be seen
+    /// here. A request to force-track a path never reuses a snapshot: the last one left the path out
     /// under other options. The trust is that of the check that skips a publish and of the stamps:
     /// a settled token that two walks share means no entry outside the skip list changed. A rule
     /// outside the upper directory, such as the global ignore file, is not in the token.
     pub(super) fn unchanged_since_last(
         &self,
         options: &SnapshotOptions<'_>,
+        last: Option<&Settled>,
         op: &mut crate::trace::Op,
     ) -> Option<(MergedTree, SnapshotStats)> {
         if FORCE_FULL.load(Ordering::Relaxed)
@@ -123,7 +136,14 @@ impl LockedVfsWorkingCopy {
         {
             return None;
         }
-        let last = Settled::load(&self.state_path, &self.st.mount)?;
+        let last = last?;
+        let mut ignore = IgnoreCtx::new(&self.st.mount, options.base_ignores.clone());
+        for root in &last.skip {
+            let rp = RepoPathBuf::from_internal_string(root.clone()).ok()?;
+            if !ignore.dir_ignored(&rp).ok()? {
+                return None;
+            }
+        }
         let shown = self.ctl.token(&last.skip).ok()?;
         if !last.holds(&shown, &self.tree, options.max_new_file_size) {
             return None;

@@ -312,7 +312,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "dirty" => {
             note_skip(st, rq)?;
             Ok(
-                json!({"boot": "b0", "token": shown_token(st), "base_tree": st.base_tree, "entries": st.entries}),
+                json!({"boot": "b0", "token": shown_token(st), "base_tree": st.base_tree, "entries": visible(st)}),
             )
         }
         "token" if !st.token.is_empty() => {
@@ -327,6 +327,18 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
     }
 }
 
+fn visible(st: &State) -> Vec<Value> {
+    let skip = st.skips.last().cloned().unwrap_or_default();
+    let hidden = |e: &Value| {
+        let path = e["path"].as_str().unwrap_or_default();
+        skip.iter().any(|d| {
+            path.strip_prefix(d.as_str())
+                .is_some_and(|r| r.starts_with('/'))
+        })
+    };
+    st.entries.iter().filter(|e| !hidden(e)).cloned().collect()
+}
+
 /// The real token moves with the walk, so a test that edits the entries needs no second step to move it.
 fn shown_token(st: &State) -> String {
     use std::hash::{Hash as _, Hasher as _};
@@ -334,7 +346,7 @@ fn shown_token(st: &State) -> String {
         return String::new();
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    serde_json::to_string(&st.entries).unwrap().hash(&mut h);
+    serde_json::to_string(&visible(st)).unwrap().hash(&mut h);
     format!("{}.{:x}", st.token, h.finish())
 }
 
