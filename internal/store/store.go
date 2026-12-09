@@ -703,6 +703,8 @@ type view struct {
 	ahead *aheadBuf
 	// window is the size of the aligned ranges that the reads of the request make; zero reads what each object needs.
 	window int64
+	// walk is set for a commit walk only, which reads commits from the locations of native graphs.
+	walk *walkLocs
 	// before is a time before the view read the manifest, and after a time after it. A write that ended before
 	// before is in the view, and a view of a later before holds what this view read.
 	before, after time.Time
@@ -743,6 +745,15 @@ func (v *view) locate(ctx context.Context, sha gitpack.SHA) (object, error) {
 		h, err := v.handle(ctx, i)
 		if err != nil {
 			return nil, err
+		}
+		if v.rowsAt(i, sha) {
+			e, ok, err := v.located(ctx, i, h, sha)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				return &nativeObject{ctx: ctx, at: layerAt{v, i, h}, p: h.nl.p, e: e}, nil
+			}
 		}
 		o, ok, err := h.rd.find(ctx, layerAt{v, i, h}, sha)
 		if err != nil {
@@ -928,7 +939,12 @@ func (r *Reader) prefetch(ctx context.Context, shas []gitpack.SHA, whole bool, w
 func (r *Reader) prefetchKept(ctx context.Context, shas []gitpack.SHA) map[gitpack.SHA]bool {
 	sorted := slices.Clone(shas)
 	slices.SortFunc(sorted, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
-	found, _, _ := r.v.placeNamed(ctx, sorted, true)
+	var found []placed
+	if r.v.walk != nil {
+		found, _ = r.v.placeLocated(ctx, sorted)
+	} else {
+		found, _, _ = r.v.placeNamed(ctx, sorted, true)
+	}
 	r.fetchFound(ctx, found, true, readWorkers)
 	kept := make(map[gitpack.SHA]bool, len(found))
 	for _, p := range found {
@@ -1379,6 +1395,7 @@ func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, l
 		return walkAnswer{}, false, err
 	}
 	v.window = commitWalkWindow
+	v.walk = &walkLocs{misses: map[int]int{}, direct: map[gitpack.SHA]bool{}}
 	ctx = withWarm(ctx)
 	v.preload(ctx)
 	ahead, charge := v.graphAhead(ctx, limit), int64(walkAheadCharge)
@@ -1398,7 +1415,11 @@ func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, l
 			ahead(id, n)
 		}
 		n++
-		return v.getSized(ctx, id, before)
+		t, d, err := v.getSized(ctx, id, before)
+		if errors.Is(err, errRelocate) {
+			return v.getSized(ctx, id, before)
+		}
+		return t, d, err
 	})
 }
 

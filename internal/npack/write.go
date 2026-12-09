@@ -80,7 +80,7 @@ func (p *Plan) graphBytes() int64 {
 	if p.commits == 0 {
 		return 0
 	}
-	return graphHeader + (20+graphRecord)*p.commits + 24*p.parents + 32
+	return graphHeader + (20+graphRecord+locationRow)*p.commits + 24*p.parents + 8 + 32
 }
 
 func (p *Plan) WriteBytes() int64 {
@@ -92,7 +92,7 @@ func (p *Plan) WriteBytes() int64 {
 		scratch += ChunkSize
 	}
 	dir := (e+PageEntries-1)/PageEntries*FenceSize + PageEntries*EntrySize
-	graph := p.commits*graphCommitBytes + p.parents*graphParentBytes
+	graph := p.commits*(graphCommitBytes+int64(unsafe.Sizeof(location{}))) + p.parents*graphParentBytes
 	return p.FileBytes() + e*(int64(unsafe.Sizeof(Entry{}))+seenBytes) + fuse + scratch + dir + graph + writeSlack
 }
 
@@ -117,6 +117,7 @@ type Writer struct {
 	have    func(gitpack.SHA) bool
 	gen     func(gitpack.SHA) uint32
 	commits []midx.Commit
+	locs    []location
 	filter  bool
 	graph   bool
 	err     error
@@ -132,7 +133,7 @@ func NewWriter(w io.Writer, opt WriterOptions) *Writer {
 		dig: make([]byte, 0, sha1.Size), one: make([]byte, 1), entries: make([]Entry, 0, plan.entries),
 		seen: make(map[gitpack.SHA]struct{}, plan.entries), z: make([]byte, 0, zstdBound(plan.largest)),
 		verify: make([]byte, 0, plan.largest), recipe: make([]byte, 0, plan.recipes),
-		commits: make([]midx.Commit, 0, plan.commits), have: opt.Have, gen: opt.Generation,
+		commits: make([]midx.Commit, 0, plan.commits), locs: make([]location, 0, plan.commits), have: opt.Have, gen: opt.Generation,
 		filter: !opt.NoFilter, graph: !opt.NoGraph, attempt: fuseAttempts}
 	x.write(header())
 	return x
@@ -176,7 +177,12 @@ func (w *Writer) Add(kind gitpack.Type, body []byte) (gitpack.SHA, error) {
 	w.direct(oid, kind, body)
 	if kind == gitpack.Commit && w.graph && w.err == nil {
 		if c, ok := midx.ParseCommit(oid, body); ok && len(c.Parents) <= MaxParents {
-			w.commits = append(w.commits, c)
+			e := w.entries[len(w.entries)-1]
+			l := location{off: e.Offset, stored: uint32(e.Stored), logical: uint32(e.Logical)}
+			if e.Rep == Zstd {
+				l.stored |= zstdBit
+			}
+			w.commits, w.locs = append(w.commits, c), append(w.locs, l)
 		}
 	}
 	return oid, w.err
@@ -300,7 +306,7 @@ func (w *Writer) Close() (Info, error) {
 	slices.SortFunc(w.entries, func(a, b Entry) int { return bytes.Compare(a.OID[:], b.OID[:]) })
 	var graphOff, graphLen, filterOff, filterLen uint64
 	if len(w.commits) > 0 {
-		if region := buildGraph(w.commits, w.gen); region != nil {
+		if region := buildGraphWith(w.commits, w.locs, w.gen); region != nil {
 			graphOff, graphLen = w.off, uint64(len(region))
 			w.write(region)
 		}

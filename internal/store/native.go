@@ -201,6 +201,8 @@ func (o *nativeObject) get(st *Stats) (gitpack.Type, []byte, error) {
 	var err error
 	rec := o.at.v.ahead.coverKey(o.at.h.key, int64(o.e.Offset), int64(o.e.Offset+o.e.Stored))
 	switch {
+	case o.e.Located:
+		d, err = o.locatedBody(rec)
 	case o.e.Rep == npack.Concat:
 		d, err = o.concat()
 	case rec != nil:
@@ -454,10 +456,13 @@ func (s *Service) nativeGraph(ctx context.Context, prefix string, e midx.Entry) 
 		if err != nil {
 			return nil, mapNotFound(err)
 		}
-		g, err := npack.ParseGraph(data)
+		g, err := h.nl.p.ParseGraph(data)
 		if err != nil || int64(len(data)) != size {
 			s.nst.corruptions.Add(1)
 			return nil, midx.ErrCorruptGraph
+		}
+		if g.LocationsDamaged() {
+			s.nst.corruptions.Add(1)
 		}
 		s.idxBytes.Add(size)
 		s.icache.put(ck, g, cap(data)+int(unsafe.Sizeof(npack.Graph{})))

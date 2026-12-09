@@ -19,16 +19,28 @@ const (
 	MaxParents  = 64
 	noParent    = math.MaxUint32
 	lastEdge    = 1 << 31
+	zstdBit     = 1 << 31
+	locationsID = 1
+	locationRow = 16
 )
+
+type location struct {
+	off     uint64
+	stored  uint32
+	logical uint32
+}
 
 var ErrNotCommit = errors.New("npack: the object is not a commit that a walk can read")
 
 type Graph struct {
-	n, m  int
-	oids  []byte
-	recs  []byte
-	ext   []byte
-	edges []byte
+	n, m    int
+	oids    []byte
+	recs    []byte
+	ext     []byte
+	edges   []byte
+	locs    []byte
+	locsBad bool
+	tail    int
 }
 
 type held[T any] struct {
@@ -114,7 +126,28 @@ func generations(cs []midx.Commit, at map[midx.SHA]int, outside func(gitpack.SHA
 }
 
 func buildGraph(cs []midx.Commit, outside func(gitpack.SHA) uint32) []byte {
-	slices.SortFunc(cs, func(a, b midx.Commit) int { return bytes.Compare(a.SHA[:], b.SHA[:]) })
+	return buildGraphWith(cs, nil, outside)
+}
+
+type byName struct {
+	cs   []midx.Commit
+	locs []location
+}
+
+func (s byName) Len() int           { return len(s.cs) }
+func (s byName) Less(i, j int) bool { return bytes.Compare(s.cs[i].SHA[:], s.cs[j].SHA[:]) < 0 }
+func (s byName) Swap(i, j int) {
+	s.cs[i], s.cs[j] = s.cs[j], s.cs[i]
+	if s.locs != nil {
+		s.locs[i], s.locs[j] = s.locs[j], s.locs[i]
+	}
+}
+
+func buildGraphWith(cs []midx.Commit, locs []location, outside func(gitpack.SHA) uint32) []byte {
+	if len(locs) != len(cs) {
+		locs = nil
+	}
+	sort.Sort(byName{cs, locs})
 	at := make(map[midx.SHA]int, len(cs))
 	for i, c := range cs {
 		at[c.SHA] = i
@@ -173,10 +206,13 @@ func buildGraph(cs []midx.Commit, outside func(gitpack.SHA) uint32) []byte {
 		le.PutUint32(r[32:], p1)
 		le.PutUint32(r[36:], p2)
 	}
-	out := make([]byte, graphHeader, graphHeader+len(oids)+len(recs)+20*len(ext)+4*len(edges)+32)
+	out := make([]byte, graphHeader, graphHeader+len(oids)+len(recs)+20*len(ext)+4*len(edges)+8+locationRow*len(locs)+32)
 	le.PutUint32(out[0:], uint32(len(cs)))
 	le.PutUint32(out[4:], uint32(len(ext)))
 	le.PutUint32(out[8:], uint32(len(edges)))
+	if locs != nil {
+		le.PutUint32(out[12:], 1)
+	}
 	out = append(out, oids...)
 	out = append(out, recs...)
 	for _, p := range ext {
@@ -185,11 +221,21 @@ func buildGraph(cs []midx.Commit, outside func(gitpack.SHA) uint32) []byte {
 	for _, v := range edges {
 		out = le.AppendUint32(out, v)
 	}
+	if locs != nil {
+		out = le.AppendUint32(le.AppendUint32(out, locationsID), uint32(locationRow*len(locs)))
+		for _, l := range locs {
+			out = le.AppendUint32(le.AppendUint32(le.AppendUint64(out, l.off), l.stored), l.logical)
+		}
+	}
 	sum := sum256(out)
 	return append(out, sum[:]...)
 }
 
-func parseGraph(b []byte) (*Graph, error) {
+func parseGraph(b []byte) (*Graph, error) { return parseGraphAt(b, 0, false) }
+
+func parseGraphIn(b []byte, recEnd uint64) (*Graph, error) { return parseGraphAt(b, recEnd, true) }
+
+func parseGraphAt(b []byte, recEnd uint64, locate bool) (*Graph, error) {
 	if len(b) < graphHeader+32 || sum256(b[:len(b)-32]) != [32]byte(b[len(b)-32:]) {
 		return nil, ErrCorrupt
 	}
@@ -198,7 +244,7 @@ func parseGraph(b []byte) (*Graph, error) {
 	if n == 0 || n+m >= lastEdge || end > uint64(len(b)-32) || !extensions(b[end:len(b)-32], x) {
 		return nil, ErrCorrupt
 	}
-	g := &Graph{n: int(n), m: int(m)}
+	g := &Graph{n: int(n), m: int(m), tail: len(b) - 32 - int(end)}
 	at := uint64(graphHeader)
 	g.oids, at = b[at:at+20*n], at+20*n
 	g.recs, at = b[at:at+graphRecord*n], at+graphRecord*n
@@ -243,7 +289,47 @@ func parseGraph(b []byte) (*Graph, error) {
 	if uint64(used) != e {
 		return nil, ErrCorrupt
 	}
+	if locate {
+		if d, ok := extension(b[end:len(b)-32], x, locationsID); ok {
+			g.locs, g.locsBad = d, !validLocations(d, g.n, recEnd)
+			if g.locsBad {
+				g.locs = nil
+			}
+		}
+	}
 	return g, nil
+}
+
+func extension(b []byte, count uint32, want uint64) ([]byte, bool) {
+	for range count {
+		id, n := uint64(le.Uint32(b)), uint64(le.Uint32(b[4:]))
+		if id == want {
+			return b[8 : 8+n], true
+		}
+		b = b[8+n:]
+	}
+	return nil, false
+}
+
+func validLocations(d []byte, n int, end uint64) bool {
+	if uint64(len(d)) != locationRow*uint64(n) {
+		return false
+	}
+	for i := range n {
+		if e := rowEntry(d[locationRow*i:]); e.Stored == 0 || checkEntry(e, end) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func rowEntry(r []byte) Entry {
+	stored := le.Uint32(r[8:])
+	e := Entry{Offset: le.Uint64(r), Stored: uint64(stored &^ zstdBit), Logical: uint64(le.Uint32(r[12:])), Kind: gitpack.Commit, Rep: Raw, Located: true}
+	if stored&zstdBit != 0 {
+		e.Rep = Zstd
+	}
+	return e
 }
 
 func extensions(b []byte, count uint32) bool {
@@ -286,7 +372,25 @@ func disjoint(a, b []byte) bool {
 
 func (g *Graph) Len() int { return g.n }
 
-func (g *Graph) Bytes() int { return len(g.oids) + len(g.recs) + len(g.ext) + len(g.edges) }
+func (g *Graph) Bytes() int {
+	return len(g.oids) + len(g.recs) + len(g.ext) + len(g.edges) + g.tail
+}
+
+func (g *Graph) LocationsDamaged() bool { return g.locsBad }
+
+// Locate gives an entry with no record sum: only DecodeLocated and LocatedBody may read it.
+func (g *Graph) Locate(oid gitpack.SHA) (Entry, bool) {
+	if g.locs == nil {
+		return Entry{}, false
+	}
+	i, ok := g.find(midx.SHA(oid))
+	if !ok {
+		return Entry{}, false
+	}
+	e := rowEntry(g.locs[locationRow*i:])
+	e.OID = oid
+	return e, true
+}
 
 func (g *Graph) find(oid midx.SHA) (int, bool) {
 	i := sort.Search(g.n, func(i int) bool { return bytes.Compare(g.oids[20*i:20*i+20], oid[:]) >= 0 })

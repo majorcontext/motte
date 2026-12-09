@@ -61,6 +61,7 @@ type storeWorld struct {
 	n           int
 	big         [][]Ref
 	starts      []gitpack.SHA
+	sides       []gitpack.SHA
 	only        map[string]bool
 	trace       bool
 	trees1k     []gitpack.SHA
@@ -246,6 +247,17 @@ func newStoreWorld(ctx context.Context, buckets benchBuckets, name, repo, dir st
 	for _, f := range strings.Fields(out) {
 		if s, err := gitpack.ParseSHA(f); err == nil {
 			w.starts = append(w.starts, s)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	merges, err := gitOut(repo, "", "rev-list", "--first-parent", "--merges", "--parents", "-n", "4000", w.d.Tip.String())
+	for line := range strings.SplitSeq(merges, "\n") {
+		if f := strings.Fields(line); len(f) > 2 {
+			if s, err := gitpack.ParseSHA(f[2]); err == nil {
+				w.sides = append(w.sides, s)
+			}
 		}
 	}
 	sim.Probe.Off(false)
@@ -442,10 +454,14 @@ func (w *storeWorld) run(ctx context.Context, walks int, skip map[string]bool) (
 		r := rand.New(rand.NewPCG(w.seed, uint64(i)+2<<32))
 		return w.starts[r.IntN(len(w.starts))]
 	}
-	walk := func(ctx context.Context, svc *store.Service, side store.Repo, i int) (int64, error) {
-		cs, err := svc.CommitWalk(ctx, side, start(i), 10000, 1<<30, func(int64, int64) error { return nil })
-		return int64(len(cs)), err
+	walkFrom := func(starts []gitpack.SHA) func(context.Context, *store.Service, store.Repo, int) (int64, error) {
+		return func(ctx context.Context, svc *store.Service, side store.Repo, i int) (int64, error) {
+			r := rand.New(rand.NewPCG(w.seed, uint64(i)+2<<32))
+			cs, err := svc.CommitWalk(ctx, side, starts[r.IntN(len(starts))], 10000, 1<<30, func(int64, int64) error { return nil })
+			return int64(len(cs)), err
+		}
 	}
+	walk := walkFrom(w.starts)
 	graphWalk := func(ctx context.Context, svc *store.Service, side store.Repo, i int) (int64, error) {
 		rd, err := svc.Reader(ctx, side)
 		if err != nil {
@@ -501,6 +517,9 @@ func (w *storeWorld) run(ctx context.Context, walks int, skip map[string]bool) (
 		{"list100k", "cold", walks, list100k},
 		{"walk10k", "cold", walks, walk},
 		{"graphwalk10k", "cold", walks, graphWalk},
+	}
+	if len(w.sides) > 0 {
+		ops = append(ops, storeOp{"sidewalk10k", "cold", walks, walkFrom(w.sides)})
 	}
 	if len(w.big) > 0 {
 		ops = append(ops, storeOp{"firstbyte", "cold", min(walks, 4*len(w.big)), first})

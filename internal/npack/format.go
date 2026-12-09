@@ -26,6 +26,7 @@ var (
 	ErrCorrupt  = errors.New("npack: the file is damaged")
 	ErrNotFound = errors.New("npack: object not found")
 	ErrDelta    = errors.New("npack: the file has a delta record, which this reader does not support")
+	ErrLocation = errors.New("npack: a commit location does not give its commit")
 )
 
 type Rep uint8
@@ -45,6 +46,8 @@ type Entry struct {
 	Kind    gitpack.Type
 	Rep     Rep
 	Sum     [32]byte
+	// Located is never written: a located entry has no record sum.
+	Located bool
 }
 type Info struct {
 	Length        int64

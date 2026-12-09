@@ -3,6 +3,7 @@ package npack
 import (
 	"bytes"
 	"context"
+	"errors"
 	"math"
 	"sort"
 	"sync/atomic"
@@ -196,6 +197,10 @@ func (p *Pack) LoadFilter(ctx context.Context) error {
 	return err
 }
 
+func (p *Pack) MayHold(ctx context.Context, oid gitpack.SHA) (bool, error) {
+	return p.mayHold(ctx, oid)
+}
+
 func (p *Pack) mayHold(ctx context.Context, oid gitpack.SHA) (bool, error) {
 	if p.filterLen == 0 {
 		return true, nil
@@ -230,6 +235,8 @@ func (p *Pack) GraphRegion() (off, n int64) { return int64(p.graphOff), int64(p.
 
 func ParseGraph(b []byte) (*Graph, error) { return parseGraph(b) }
 
+func (p *Pack) ParseGraph(b []byte) (*Graph, error) { return parseGraphIn(b, p.recordEnd) }
+
 func (p *Pack) GraphBytes() int {
 	if g := p.graph.peek(); g != nil {
 		return g.Bytes()
@@ -257,6 +264,9 @@ func (p *Pack) Lookup(ctx context.Context, oid gitpack.SHA) (Entry, bool, error)
 }
 
 func (p *Pack) Record(ctx context.Context, e Entry) ([]byte, error) {
+	if e.Located {
+		return nil, ErrLocation
+	}
 	b := []byte{}
 	if e.Stored > 0 {
 		var err error
@@ -317,6 +327,9 @@ func DecodeRecordInto(e Entry, rec, dst []byte) ([]byte, error) {
 }
 
 func checkRecord(e Entry, rec []byte) error {
+	if e.Located {
+		return ErrLocation
+	}
 	if err := checkEntry(e, math.MaxUint64); err != nil || e.Rep != Raw && e.Rep != Zstd {
 		return ErrCorrupt
 	}
@@ -328,7 +341,41 @@ func checkRecord(e Entry, rec []byte) error {
 
 func (p *Pack) Body(ctx context.Context, e Entry) ([]byte, error) { return p.body(ctx, e) }
 
+func DecodeLocated(e Entry, rec []byte) ([]byte, error) {
+	if !e.Located || e.Kind != gitpack.Commit || checkEntry(e, math.MaxUint64) != nil || uint64(len(rec)) != e.Stored {
+		return nil, ErrLocation
+	}
+	body := rec
+	if e.Rep == Zstd {
+		var err error
+		if body, err = decode(rec, e.Logical); err != nil {
+			return nil, ErrLocation
+		}
+	}
+	if gitpack.Hash(gitpack.Commit, body) != e.OID {
+		return nil, ErrLocation
+	}
+	return body, nil
+}
+
+func (p *Pack) LocatedBody(ctx context.Context, e Entry) ([]byte, error) {
+	if !e.Located || e.Stored == 0 || e.Stored > ChunkSize {
+		return nil, ErrLocation
+	}
+	rec, err := read(ctx, p.src, int64(e.Offset), int64(e.Stored))
+	if errors.Is(err, ErrCorrupt) {
+		return nil, ErrLocation
+	}
+	if err != nil {
+		return nil, err
+	}
+	return DecodeLocated(e, rec)
+}
+
 func (p *Pack) body(ctx context.Context, e Entry) ([]byte, error) {
+	if e.Located {
+		return nil, ErrLocation
+	}
 	if e.Rep != Raw && e.Rep != Zstd {
 		return nil, ErrCorrupt
 	}
