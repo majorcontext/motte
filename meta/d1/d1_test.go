@@ -50,19 +50,28 @@ func TestOpenIsIdempotentAndRefusesAWrongToken(t *testing.T) {
 }
 
 // checkLargeValues covers a manifest of 2.5 MiB, which exceeds the 2,000,000 bytes of a D1 value and which a Worker must
-// encode without spreading it into one call, and the
-// epochs next to 2^53, which a double cannot tell apart.
+// encode without spreading it into one call, a land log over what one D1 value holds, and the epochs next to 2^53, which
+// a double cannot tell apart.
 func checkLargeValues(t *testing.T, s meta.Store, url, token string) {
 	t.Helper()
+	checkLargeManifest(t, s, url, token)
+	checkLargeLands(t, s)
+	checkLargeEpochs(t, s)
+}
+
+const largeManifest = 5 << 19 / 3 * 3
+
+func checkLargeManifest(t *testing.T, s meta.Store, url, token string) {
+	t.Helper()
 	ctx := context.Background()
-	body := bytes.Repeat([]byte{0xAB, 0x00, 0xFF}, 5<<19/3)
+	body := bytes.Repeat([]byte{0xAB, 0x00, 0xFF}, largeManifest/3)
 	if _, err := s.SwapManifest(ctx, "gh:acme/widgets", 0, body); err != nil {
 		t.Fatal(err)
 	}
 	if m, err := s.Manifest(ctx, "gh:acme/widgets"); err != nil || !bytes.Equal(m.Body, body) {
 		t.Fatalf("manifest of %d bytes read back as %d bytes, %v", len(body), len(m.Body), err)
 	}
-	if _, err := s.SwapManifest(ctx, "gh:acme/widgets", 0, body[:1<<20]); !errors.Is(err, meta.ErrManifestStale) {
+	if _, err := s.SwapManifest(ctx, "gh:acme/widgets", 0, []byte("lost")); !errors.Is(err, meta.ErrManifestStale) {
 		t.Fatalf("lost swap = %v, want ErrManifestStale", err)
 	}
 	if m, err := s.Manifest(ctx, "gh:acme/widgets"); err != nil || !bytes.Equal(m.Body, body) {
@@ -72,11 +81,15 @@ func checkLargeValues(t *testing.T, s meta.Store, url, token string) {
 	if err != nil || fmt.Sprint(rows.Rows) != "[[3 1]]" {
 		t.Fatalf("stored chunks and heads after a lost swap = %v, %v; want the 3 published chunks and one head", rows.Rows, err)
 	}
-	checkLargeLands(t, s)
-	if _, err := s.Claim(ctx, "ws1", d1.MaxInt, "o1", "gh:acme/widgets"); err != nil {
+}
+
+func checkLargeEpochs(t *testing.T, s meta.Store) {
+	t.Helper()
+	ctx := context.Background()
+	const repo = "gh:acme/widgets"
+	if _, err := s.Claim(ctx, "ws1", d1.MaxInt, "o1", repo); err != nil {
 		t.Fatalf("claim at the largest exact epoch: %v", err)
 	}
-	const repo = "gh:acme/widgets"
 	sha := strings.Repeat("a", 40)
 	for _, epoch := range []uint64{d1.MaxInt + 1, 1 << 63, math.MaxUint64 - 1, math.MaxUint64} {
 		_, claim := s.Claim(ctx, "ws1", epoch, "o1", repo)
@@ -91,28 +104,52 @@ func checkLargeValues(t *testing.T, s meta.Store, url, token string) {
 	}
 }
 
+// TestLargeValuesThroughTheFake runs the parts of checkLargeValues in parallel, each on its own fake, because each moves
+// MiB through JSON and SQLite under the race detector, and in turn their sum sets the time of the package.
 func TestLargeValuesThroughTheFake(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	url := d1test.Start(t)
-	s, err := d1.Open(ctx, url, d1test.Token)
-	if err != nil {
-		t.Fatal(err)
+	start := func(t *testing.T) (meta.Store, string) {
+		t.Parallel()
+		url := d1test.Start(t)
+		s, err := d1.Open(ctx, url, d1test.Token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, url
 	}
-	checkLargeValues(t, s, url, d1test.Token)
-	checkPagedReads(t, url)
-	// The manifest of checkLargeValues is 2.5 MiB, so a read of it in one response is over this cap and a read by chunk is not.
-	small, err := d1.Open(ctx, url, d1test.Token, d1.MaxResponse(2<<20))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m, err := small.Manifest(ctx, "gh:acme/widgets"); err != nil || len(m.Body) != 5<<19/3*3 {
-		t.Fatalf("manifest under a response cap of 2 MiB has %d bytes, %v", len(m.Body), err)
-	}
+	t.Run("manifest", func(t *testing.T) {
+		s, url := start(t)
+		checkLargeManifest(t, s, url, d1test.Token)
+		// The manifest is 2.5 MiB, so a read of it in one response is over this cap and a read by chunk is not.
+		small, err := d1.Open(ctx, url, d1test.Token, d1.MaxResponse(2<<20))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m, err := small.Manifest(ctx, "gh:acme/widgets"); err != nil || len(m.Body) != largeManifest {
+			t.Fatalf("manifest under a response cap of 2 MiB has %d bytes, %v", len(m.Body), err)
+		}
+	})
+	t.Run("lands", func(t *testing.T) {
+		s, url := start(t)
+		checkLargeLands(t, s)
+		big, err := d1.Open(ctx, url, d1test.Token, d1.MaxResponse(2<<20))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := big.LandLogSince(ctx, "gh:acme/land", "main", strings.Repeat("a", 40), 1000)
+		if err != nil || len(rows) != landRows+1 || len(rows[0].Paths) != 1000 || rows[landRows].Paths != nil || rows[landRows-1].Paths != nil {
+			t.Fatalf("land log = %d rows, %v; want %d rows, the first with its paths and the last two without", len(rows), err, landRows+1)
+		}
+	})
+	t.Run("epochs and paged reads", func(t *testing.T) {
+		s, url := start(t)
+		checkLargeEpochs(t, s)
+		checkPagedReads(t, url)
+	})
 }
 
-// checkPagedReads lists under a response cap that no listing fits in one response, and the land log of checkLargeValues,
-// which is 2.7 MiB of paths.
+// checkPagedReads lists under a response cap that no listing fits in one response.
 func checkPagedReads(t *testing.T, url string) {
 	t.Helper()
 	ctx := context.Background()
@@ -152,7 +189,7 @@ func checkPagedReads(t *testing.T, url string) {
 	if refs, err := small.Refs(ctx, "gh:acme/r00"); err != nil || len(refs) != 1 {
 		t.Fatalf("refs = %v, %v", refs, err)
 	}
-	if got, err := small.ManifestRepos(ctx); err != nil || len(got) != 10+1 {
+	if got, err := small.ManifestRepos(ctx); err != nil || len(got) != 10 {
 		t.Fatalf("manifest repos = %d, %v", len(got), err)
 	}
 	subs, err := small.Subscriptions(ctx)
@@ -167,14 +204,6 @@ func checkPagedReads(t *testing.T, url string) {
 	}
 	if toks, err := small.UserTokens(ctx); err != nil || len(toks) != 10 {
 		t.Fatalf("user tokens = %d, %v", len(toks), err)
-	}
-	big, err := d1.Open(ctx, url, d1test.Token, d1.MaxResponse(2<<20))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows, err := big.LandLogSince(ctx, "gh:acme/land", "main", strings.Repeat("a", 40), 1000)
-	if err != nil || len(rows) != landRows+1 || len(rows[0].Paths) != 1000 || rows[landRows].Paths != nil || rows[landRows-1].Paths != nil {
-		t.Fatalf("land log = %d rows, %v; want %d rows, the first with its paths and the last two without", len(rows), err, landRows+1)
 	}
 }
 

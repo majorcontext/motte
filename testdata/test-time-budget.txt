@@ -71,7 +71,8 @@ count cmd/motte-vfsd servers 1
 count cmd/motte-vfsd processes 1
 # meta/d1 starts one fake proxy server for each conformance case and each of its own tests, with the 8 position conformance cases, the paged listing of pending lands, the search manifest swap and its race against a collector, and the tests of a losing search swap and of a swap that passes its deadline while its batch runs.
 # The two history mark conformance cases start one fake proxy each.
-count meta/d1 servers 68
+# TestLargeValuesThroughTheFake runs its three parts on three fakes in parallel, so that the longest part, not their sum, sets the package time.
+count meta/d1 servers 70
 # TestRealProxy starts one wrangler process for each of its two cases when MOTTE_D1_WRANGLER=1; CI does not set it.
 count meta/d1 processes 2
 # One schema for each conformance case, with the 8 position conformance cases, the paged listing of pending lands, and the search manifest swap and its race against a collector.
