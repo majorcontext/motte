@@ -29,6 +29,9 @@ func SetFillBlobs(s *Service, n int) { s.fillBlobs = n }
 // bound, so a test can make a layer need several reads that the budget admits one at a time.
 func WithWarmChunkBlocks(n int) Option { return func(s *Service) { s.warmChunk = n } }
 
+// WithWarmLayerBytes sets the largest record region of a layer that a warm request reads whole.
+func WithWarmLayerBytes(n int64) Option { return func(s *Service) { s.warmBytes = n } }
+
 // WithRunGapBlocks sets the largest gap between missing blocks that one run of a lookup of many names reads.
 func WithRunGapBlocks(n int) Option { return func(s *Service) { s.runGap = n } }
 

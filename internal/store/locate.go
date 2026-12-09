@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/midx"
@@ -15,9 +16,10 @@ const locationMisses = 8
 
 // walkLocs holds no graph: a held graph would outlive its eviction from the charged cache.
 type walkLocs struct {
-	mu     sync.Mutex
-	misses map[int]int
-	direct map[gitpack.SHA]bool
+	mu         sync.Mutex
+	misses     map[int]int
+	direct     map[gitpack.SHA]bool
+	blobLogged atomic.Bool
 }
 
 // errRelocate makes the walk read the commit again through the directory, so that the read reserves the length that

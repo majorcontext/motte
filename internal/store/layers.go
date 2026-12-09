@@ -387,7 +387,7 @@ func (s *Service) block(ctx context.Context, h *layerH, l *dirLayer, i int) ([]b
 		s.ihits.Add(1)
 		return b.([]byte), nil
 	}
-	if warm(ctx) && int64(l.dir.N)*midx.RecordSize <= warmLayerBytes {
+	if warm(ctx) && int64(l.dir.N)*midx.RecordSize <= s.warmBytes {
 		if err := s.warmLayer(ctx, h, l); err != nil {
 			return nil, err
 		}
@@ -397,6 +397,11 @@ func (s *Service) block(ctx context.Context, h *layerH, l *dirLayer, i int) ([]b
 		}
 	}
 	s.imisses.Add(1)
+	if s.chunk(ctx, h, l, i) {
+		if b, ok := s.icache.get(k); ok {
+			return b.([]byte), nil
+		}
+	}
 	off, n := l.dir.BlockRange(i)
 	ctx, cancel := context.WithTimeout(ctx, blockTimeout)
 	defer cancel()

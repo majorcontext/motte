@@ -184,6 +184,7 @@ type Service struct {
 	ndamaged   sync.Map
 	ncap       int
 	warmChunk  int
+	warmBytes  int64
 	runGap     int
 	wcache     *clockCache
 	keeping    *semaphore.Weighted
@@ -241,6 +242,13 @@ type Service struct {
 	// graphCap is the most commits that the graph of an imported pack holds.
 	graphCap int
 	slowAt   atomic.Int64
+	wst      walkCounters
+}
+
+type walkCounters struct {
+	chunkReads, chunkBytes atomic.Int64
+	batchedNames           atomic.Int64
+	blobSkips, blobFinds   atomic.Int64
 }
 
 // CacheStats counts the open-pack cache, the layer cache and the bucket reads that fill them.
@@ -262,6 +270,13 @@ type CacheStats struct {
 	RangeCacheMisses        int64
 	RangeCacheBytes         int64
 	RangeCacheEvictions     int64
+	// WalkChunkReads and WalkChunkBytes count the chunks of index blocks that walks read from a layer over the warm
+	// limit, WalkBatchedNames the names of a wide frontier that a walk looked up at once, WalkBlobSkips the layers of
+	// class blob that the commit lookups of walks skipped, and WalkBlobFinds the commits that a walk found only in such a
+	// layer, which a right manifest never gives.
+	WalkChunkReads, WalkChunkBytes int64
+	WalkBatchedNames               int64
+	WalkBlobSkips, WalkBlobFinds   int64
 }
 
 // CacheStats returns the counters of the open-pack cache.
@@ -280,6 +295,8 @@ func (s *Service) CacheStats() CacheStats {
 		HandleHits: s.hhits.Load(), HandleLoads: s.hloads.Load(), HandleEvictions: int64(hev), HandleSpills: s.hspills.Load(),
 		HandleResident: int64(hres), StreamBlockEvictions: int64(sev), StreamBlockResident: int64(sres),
 		RangeCacheHits: rhits, RangeCacheMisses: rmisses, RangeCacheBytes: rused, RangeCacheEvictions: revicted,
+		WalkChunkReads: s.wst.chunkReads.Load(), WalkChunkBytes: s.wst.chunkBytes.Load(), WalkBatchedNames: s.wst.batchedNames.Load(),
+		WalkBlobSkips: s.wst.blobSkips.Load(), WalkBlobFinds: s.wst.blobFinds.Load(),
 	}
 }
 
@@ -382,7 +399,7 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
 	preCtx, preStop := context.WithCancel(context.Background())
 	loadCtx, loadStop := context.WithCancel(context.Background())
-	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), scache: newClockCache(maxStreamBlockBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, runGap: runGapBlocks, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
+	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), scache: newClockCache(maxStreamBlockBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, warmBytes: warmLayerBytes, runGap: runGapBlocks, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
 	for _, o := range opts {
 		o(s)
 	}
@@ -773,8 +790,13 @@ func (v *view) locate(ctx context.Context, sha gitpack.SHA) (object, error) {
 // resolves is looked up again without rows, because a skip says nothing of an object of another type.
 func (v *view) locateFrom(ctx context.Context, sha gitpack.SHA, rows bool) (object, error) {
 	st := statsFrom(ctx)
-	skipped := false
+	skipped, blobs := false, false
 	for i := len(v.layers) - 1; i >= 0; i-- {
+		if rows && v.layers[i].Class == midx.ClassBlob {
+			v.s.wst.blobSkips.Add(1)
+			blobs = true
+			continue
+		}
 		st.layer()
 		h, err := v.handle(ctx, i)
 		if err != nil {
@@ -801,10 +823,37 @@ func (v *view) locateFrom(ctx context.Context, sha gitpack.SHA, rows bool) (obje
 			return o, nil
 		}
 	}
+	if blobs {
+		if o, err := v.locateIn(ctx, sha, midx.ClassBlob); err != nil || o != nil {
+			if o != nil && v.s.wst.blobFinds.Add(1) > 0 && v.walk.blobLogged.CompareAndSwap(false, true) {
+				v.s.logger.Error("store: a walk found a commit in a layer of class blob", "repo", v.prefix, "sha", sha.String())
+			}
+			return o, err
+		}
+	}
 	if skipped {
 		return v.locateFrom(ctx, sha, false)
 	}
 	return nil, ErrNotFound
+}
+
+// locateIn finds sha in the layers of class only. A walk skips the layers of class midx.ClassBlob, because they hold no
+// commit; locateIn reads them when the other layers lack the commit, so a wrong class costs reads and not a commit.
+func (v *view) locateIn(ctx context.Context, sha gitpack.SHA, class string) (object, error) {
+	for i := len(v.layers) - 1; i >= 0; i-- {
+		if v.layers[i].Class != class {
+			continue
+		}
+		h, err := v.handle(ctx, i)
+		if err != nil {
+			return nil, err
+		}
+		o, ok, err := h.rd.find(ctx, layerAt{v, i, h}, sha)
+		if err != nil || ok {
+			return o, err
+		}
+	}
+	return nil, nil
 }
 
 // size is the inflated size of sha, from the pack header.
@@ -1462,13 +1511,15 @@ func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, l
 	v.window = commitWalkWindow
 	v.walk = &walkLocs{misses: map[int]int{}, direct: map[gitpack.SHA]bool{}}
 	ctx = withWarm(ctx)
+	ctx, chunks := withWalkChunks(ctx, limit)
 	v.preload(ctx)
 	ahead, charge := v.graphAhead(ctx, limit), int64(walkAheadCharge)
 	if ahead != nil && grow != nil && grow(0, charge) != nil {
 		ahead = nil
 	}
+	var wide func(*frontier)
 	if ahead == nil {
-		charge = 0
+		charge, wide = 0, v.frontierAhead(ctx)
 	}
 	n := 0
 	return runWalk(sha, limit, maxBytes, func(id gitpack.SHA, held int64, f *frontier) (gitpack.Type, []byte, error) {
@@ -1478,8 +1529,11 @@ func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, l
 		}
 		if ahead != nil {
 			ahead(id, f, n)
+		} else {
+			wide(f)
 		}
 		n++
+		chunks.walked.Store(int64(n))
 		t, d, err := v.getSized(ctx, id, before)
 		if errors.Is(err, errRelocate) {
 			return v.getSized(ctx, id, before)

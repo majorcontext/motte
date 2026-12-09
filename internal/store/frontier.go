@@ -9,6 +9,8 @@ type frontier struct {
 	base  map[gitpack.SHA]bool
 	room  int
 	added int
+	// pushed counts the names that expand queued, so a reader of the queue can find the names queued since it looked.
+	pushed int
 }
 
 func newFrontier(start gitpack.SHA) *frontier {
@@ -40,6 +42,7 @@ func (f *frontier) expand(parents []gitpack.SHA) {
 			return
 		}
 		f.added++
+		f.pushed++
 		f.queue = append(f.queue, p)
 	}
 }
