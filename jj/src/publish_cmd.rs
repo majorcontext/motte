@@ -390,6 +390,7 @@ pub(crate) async fn publish(
     ops.map_err(cmd_err)?;
     shallow.map_err(cmd_err)?;
     listed.map_err(cmd_err)?;
+    motte_jj::stores::publish_deferred().map_err(cmd_err)?;
     let _lock = repo.op_heads_store().lock().await.map_err(cmd_err)?;
     if read_heads(ws.repo_path()).map_err(cmd_err)? != [head.clone()] {
         return Ok(None);

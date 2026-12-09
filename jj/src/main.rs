@@ -181,6 +181,10 @@ fn main() -> std::process::ExitCode {
         .add_subcommand(run_custom_command)
         .add_dispatch_hook(command_lock::hook)
         .run();
+    let published = motte_jj::stores::publish_deferred();
+    if let Err(e) = &published {
+        eprintln!("Error: cannot publish the operation of this command: {e}");
+    }
     let stored = motte_jj::ctl::flush_all_deferred();
     match &stored {
         Ok(()) => motte_jj::stores::settle_unswapped(),
@@ -190,7 +194,7 @@ fn main() -> std::process::ExitCode {
         }
     }
     motte_jj::trace::shutdown();
-    if stored.is_err() && code == 0 {
+    if (stored.is_err() || published.is_err()) && code == 0 {
         return std::process::ExitCode::FAILURE;
     }
     code.into()

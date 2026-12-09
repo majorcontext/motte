@@ -831,6 +831,173 @@ fn in_budget(deadline: Instant) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// An update of the op heads that a command has written and that no swap has published yet. The
+/// next update of the same command, a read of the op heads, the end of the command or the end of
+/// `DEFER_BOUND` publishes it, whichever comes first.
+struct Deferred {
+    dir: PathBuf,
+    old: Vec<OperationId>,
+    new: OperationId,
+    id: u64,
+}
+
+#[derive(Default)]
+struct Gate {
+    pending: Option<Deferred>,
+    failed: Option<String>,
+    next: u64,
+}
+
+static DEFERRED: Mutex<Gate> = Mutex::new(Gate {
+    pending: None,
+    failed: None,
+    next: 0,
+});
+
+/// The time that the swap of an operation may wait for the next operation of its command after the
+/// objects of the first are stored.
+const DEFER_BOUND: Duration = Duration::from_millis(250);
+
+/// `MOTTE_JJ_DEFER_BOUND_MS` replaces `DEFER_BOUND`, so that a test controls the timer.
+fn defer_bound() -> Duration {
+    std::env::var("MOTTE_JJ_DEFER_BOUND_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(DEFER_BOUND, Duration::from_millis)
+}
+
+/// Publishes the update that this process deferred, at the end of the command, and fails when it
+/// or an earlier publication by the timer cannot. It runs under the lock that the timer holds
+/// while it publishes, so no failure of the timer escapes it.
+pub fn publish_deferred() -> Result<(), StoreError> {
+    let mut gate = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    let failed = gate.failed.take();
+    if let Some(d) = gate.pending.take() {
+        MotteOpHeadsStore::load(&d.dir)
+            .apply(&d.old, &d.new, &d.new)
+            .map_err(|e| StoreError::Local(e.to_string()))?;
+    }
+    failed.map_or(Ok(()), |e| Err(StoreError::Local(e)))
+}
+
+impl MotteOpHeadsStore {
+    /// Defers the swap of a snapshot operation, which changes no file of the working copy, after
+    /// its objects are stored, so that the working copy state never names a commit that the store
+    /// lacks. It publishes any other update at once, because a command that changes the working
+    /// copy does so after its swap.
+    fn defer_or_apply(
+        &self,
+        gate: &mut Gate,
+        old: &[OperationId],
+        new: &OperationId,
+        snapshot: bool,
+    ) -> Result<(), OpHeadsStoreError> {
+        if snapshot {
+            if let Err(e) = crate::ctl::join_background(MIRROR_BUDGET) {
+                discard_unswapped_ops();
+                return Err(OpHeadsStoreError::Write {
+                    new_op_id: new.clone(),
+                    source: e.into(),
+                });
+            }
+            settle_unswapped();
+            self.defer(gate, old, new);
+            Ok(())
+        } else {
+            self.apply(old, new, new)
+        }
+    }
+
+    fn is_snapshot(&self, id: &OperationId) -> bool {
+        let Some(repo) = self.repo_dir() else {
+            return false;
+        };
+        let store = SimpleOpStore::load(
+            &repo.join("op_store"),
+            RootOperationData {
+                root_commit_id: CommitId::from_bytes(&[0; 20]),
+            },
+        );
+        pollster::block_on(store.read_operation(id))
+            .is_ok_and(|op| op.metadata.description == "snapshot working copy")
+    }
+
+    fn defer(&self, gate: &mut Gate, old: &[OperationId], new: &OperationId) {
+        gate.next += 1;
+        let id = gate.next;
+        gate.pending = Some(Deferred {
+            dir: self.dir.clone(),
+            old: old.to_vec(),
+            new: new.clone(),
+            id,
+        });
+        let dir = self.dir.clone();
+        let bound = defer_bound();
+        std::thread::spawn(move || {
+            std::thread::sleep(bound);
+            let store = MotteOpHeadsStore::load(&dir);
+            let mut gate = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+            if gate.pending.as_ref().is_some_and(|d| d.id == id) {
+                let d = gate.pending.take().expect("checked above");
+                if let Err(e) = store.apply(&d.old, &d.new, &d.new) {
+                    gate.failed = Some(e.to_string());
+                }
+            }
+        });
+    }
+
+    /// Publishes the deferred update of this repo, if there is one.
+    fn publish_deferred(&self) -> Result<(), OpHeadsStoreError> {
+        let mut gate = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.pending.as_ref().is_some_and(|d| d.dir == self.dir) {
+            let d = gate.pending.take().expect("checked above");
+            return self.apply(&d.old, &d.new, &d.new);
+        }
+        Ok(())
+    }
+
+    /// Writes the intent, stores the operations that `upload` reaches, swaps the remote heads
+    /// from `old_ids` to `new_id` and writes the local head.
+    fn apply(
+        &self,
+        old_ids: &[OperationId],
+        new_id: &OperationId,
+        upload: &OperationId,
+    ) -> Result<(), OpHeadsStoreError> {
+        let write = |e: Box<dyn std::error::Error + Send + Sync>| OpHeadsStoreError::Write {
+            new_op_id: new_id.clone(),
+            source: e,
+        };
+        let Some(ctl) = self.ctl() else {
+            return pollster::block_on(self.local.update_op_heads(old_ids, new_id));
+        };
+        let intent = match self
+            .repo_dir()
+            .map(|repo| write_intent(repo, old_ids, new_id))
+        {
+            Some(Err(e)) => return Err(write(Box::new(e))),
+            Some(Ok(intent)) => intent,
+            None => None,
+        };
+        let sent = Arc::new(AtomicBool::new(false));
+        let result = self.update_remote(ctl, old_ids, new_id, upload, sent.clone());
+        if let (Err(_), Some(intent)) = (&result, &intent)
+            && !sent.load(Ordering::SeqCst)
+        {
+            let _ = std::fs::remove_file(&intent.path);
+        }
+        match result {
+            Err(e) if e.is(&Code::UnknownOp) => warn_local_only("the daemon has no op heads"),
+            other => other.map_err(|e| write(e.into()))?,
+        }
+        pollster::block_on(self.local.update_op_heads(old_ids, new_id))?;
+        if let Some(intent) = intent {
+            let _ = std::fs::remove_file(&intent.path);
+        }
+        Ok(())
+    }
+}
+
 impl MotteOpHeadsStore {
     /// Stores the pending operations and views, then swaps the remote op heads by merge and retry,
     /// before the local head is written. The daemon is the truth: a failure here fails the update
@@ -840,6 +1007,7 @@ impl MotteOpHeadsStore {
         ctl: CtlClient,
         old_ids: &[OperationId],
         new_id: &OperationId,
+        upload: &OperationId,
         sent: Arc<AtomicBool>,
     ) -> Result<(), StoreError> {
         let repo = self
@@ -847,7 +1015,7 @@ impl MotteOpHeadsStore {
             .ok_or_else(|| StoreError::Local("the op heads have no repo dir".into()))?
             .to_owned();
         let new = new_id.hex();
-        let new_id = new_id.clone();
+        let upload = upload.clone();
         let old: Vec<String> = old_ids.iter().map(|id| id.hex()).collect();
         let deadline = Instant::now() + MIRROR_BUDGET;
         let loaded = LOADED
@@ -857,11 +1025,11 @@ impl MotteOpHeadsStore {
         let dir = self.dir.clone();
         within(deadline, move || {
             drain_legacy(&ctl, &repo, deadline)?;
-            refuse_pending_ops(&repo, std::slice::from_ref(&new_id))?;
+            refuse_pending_ops(&repo, std::slice::from_ref(&upload))?;
             let put = put_ops(
                 &ctl,
                 &repo,
-                &unstored_closure(&repo, &new_id)?,
+                &unstored_closure(&repo, &upload)?,
                 Some(deadline),
             );
             if let Err(e) =
@@ -1004,45 +1172,31 @@ impl OpHeadsStore for MotteOpHeadsStore {
         new_id: &OperationId,
     ) -> Result<(), OpHeadsStoreError> {
         let _op = crate::trace::span("jj.op_heads.update");
-        let mut intent = None;
-        if let Some(ctl) = self.ctl() {
-            intent = match self
-                .repo_dir()
-                .map(|repo| write_intent(repo, old_ids, new_id))
-            {
-                Some(Err(e)) => {
-                    return Err(OpHeadsStoreError::Write {
-                        new_op_id: new_id.clone(),
-                        source: Box::new(e),
-                    });
-                }
-                Some(Ok(intent)) => intent,
-                None => None,
-            };
-            let sent = Arc::new(AtomicBool::new(false));
-            let result = self.update_remote(ctl, old_ids, new_id, sent.clone());
-            if let (Err(_), Some(intent)) = (&result, &intent)
-                && !sent.load(Ordering::SeqCst)
-            {
-                let _ = std::fs::remove_file(&intent.path);
-            }
-            match result {
-                Err(e) if e.is(&Code::UnknownOp) => {
-                    warn_local_only("the daemon has no op heads");
-                }
-                other => other.map_err(|e| OpHeadsStoreError::Write {
-                    new_op_id: new_id.clone(),
-                    source: e.into(),
-                })?,
-            }
+        if self.ctl().is_none() {
+            return self.local.update_op_heads(old_ids, new_id).await;
         }
-        self.local.update_op_heads(old_ids, new_id).await?;
-        if let Some(intent) = intent {
-            let _ = std::fs::remove_file(&intent.path);
+        let mut gate = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(failed) = gate.failed.take() {
+            return Err(OpHeadsStoreError::Write {
+                new_op_id: new_id.clone(),
+                source: failed.into(),
+            });
         }
-        Ok(())
+        let snapshot = self.is_snapshot(new_id);
+        match gate.pending.take() {
+            Some(d) if d.dir == self.dir && old_ids == [d.new.clone()] => {
+                self.apply(&d.old, &d.new, new_id)?;
+                self.apply(old_ids, new_id, new_id)
+            }
+            Some(d) => {
+                self.apply(&d.old, &d.new, &d.new)?;
+                self.defer_or_apply(&mut gate, old_ids, new_id, snapshot)
+            }
+            None => self.defer_or_apply(&mut gate, old_ids, new_id, snapshot),
+        }
     }
     async fn get_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
+        self.publish_deferred()?;
         let local = self.local.get_op_heads().await?;
         let Some(ctl) = self.ctl() else {
             return Ok(local);
