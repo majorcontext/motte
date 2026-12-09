@@ -331,30 +331,7 @@ func (d *Dir) LookupMany(ctx context.Context, shas []SHA, fetch FetchMany) ([]Re
 
 // LookupManyPos is LookupMany that also returns the position of each record in the layer.
 func (d *Dir) LookupManyPos(ctx context.Context, shas []SHA, fetch FetchMany) ([]Record, []bool, []int, error) {
-	recs, found, pos := make([]Record, len(shas)), make([]bool, len(shas)), make([]int, len(shas))
-	nb := d.Blocks()
-	var at, of, blocks []int
-	lo := 0
-	for i, s := range shas {
-		if !d.MayContain(s) {
-			continue
-		}
-		want := Record{SHA: s}
-		lo += sort.Search(nb-lo, func(j int) bool { return getRecord(d.fence[RecordSize*(lo+j):]).compare(want) >= 0 })
-		if lo < nb {
-			if r := getRecord(d.fence[RecordSize*lo:]); r.SHA == s {
-				recs[i], found[i], pos[i] = r, true, lo*BlockRecords
-				continue
-			}
-		}
-		if lo == 0 {
-			continue
-		}
-		at, of = append(at, i), append(of, lo-1)
-		if len(blocks) == 0 || blocks[len(blocks)-1] != lo-1 {
-			blocks = append(blocks, lo-1)
-		}
-	}
+	recs, found, pos, at, of, blocks := d.plan(shas)
 	if len(at) == 0 {
 		return recs, found, pos, nil
 	}
@@ -386,4 +363,37 @@ func (d *Dir) LookupManyPos(ctx context.Context, shas []SHA, fetch FetchMany) ([
 		}
 	}
 	return recs, found, pos, nil
+}
+
+// BlocksFor returns the blocks that LookupMany of shas reads, in increasing order.
+func (d *Dir) BlocksFor(shas []SHA) []int {
+	_, _, _, _, _, blocks := d.plan(shas)
+	return blocks
+}
+
+func (d *Dir) plan(shas []SHA) (recs []Record, found []bool, pos, at, of, blocks []int) {
+	recs, found, pos = make([]Record, len(shas)), make([]bool, len(shas)), make([]int, len(shas))
+	nb := d.Blocks()
+	lo := 0
+	for i, s := range shas {
+		if !d.MayContain(s) {
+			continue
+		}
+		want := Record{SHA: s}
+		lo += sort.Search(nb-lo, func(j int) bool { return getRecord(d.fence[RecordSize*(lo+j):]).compare(want) >= 0 })
+		if lo < nb {
+			if r := getRecord(d.fence[RecordSize*lo:]); r.SHA == s {
+				recs[i], found[i], pos[i] = r, true, lo*BlockRecords
+				continue
+			}
+		}
+		if lo == 0 {
+			continue
+		}
+		at, of = append(at, i), append(of, lo-1)
+		if len(blocks) == 0 || blocks[len(blocks)-1] != lo-1 {
+			blocks = append(blocks, lo-1)
+		}
+	}
+	return recs, found, pos, at, of, blocks
 }

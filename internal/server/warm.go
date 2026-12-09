@@ -42,5 +42,13 @@ func (s *Server) warm(ctx context.Context) error {
 		}
 		rs = append(rs, repo)
 	}
-	return s.objects.Warm(ctx, rs, warmParallel)
+	start, before := s.clock.Now(), s.objects.CacheStats()
+	if err := s.objects.Warm(ctx, rs, warmParallel); err != nil {
+		return err
+	}
+	after := s.objects.CacheStats()
+	s.logger.Info("pack index warm-up done", "repos", len(rs), "loads", after.IndexMisses-before.IndexMisses,
+		"cache_bytes", after.IndexResident, "stopped_at_eviction", after.IndexEvictions > before.IndexEvictions,
+		"duration_ms", s.clock.Since(start).Milliseconds())
+	return nil
 }

@@ -190,6 +190,7 @@ func (s *Service) sizeBlock(ctx context.Context, prefix string, e midx.Entry, i 
 		return nil
 	}
 	s.idxBytes.Add(n)
+	statsFrom(ctx).indexRead(n)
 	s.icache.put(k, b, cap(b))
 	return b
 }
@@ -219,6 +220,8 @@ func (v *view) storedSizes(ctx context.Context, e midx.Entry, pos []int) []uint3
 		}
 	}
 	slices.Sort(blocks)
+	key := v.prefix + "/" + e.Sizes
+	_ = v.s.readRuns(ctx, key, "sz|"+key, blocks, func(i int) (int64, int64) { return midx.SizesBlockRange(i, e.Objects) }, midx.BlockValues)
 	for w := 0; w < len(blocks); w += midx.FetchWindow {
 		win := blocks[w:min(w+midx.FetchWindow, len(blocks))]
 		data := make(map[int][]byte, len(win))

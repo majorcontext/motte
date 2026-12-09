@@ -91,7 +91,11 @@ func (l *idxLayer) place(_ context.Context, at layerAt, names []gitpack.SHA, ope
 }
 
 func (l *dirLayer) place(ctx context.Context, at layerAt, names []gitpack.SHA, open bool, out []placed) ([]placed, []gitpack.SHA, []gitpack.SHA, error) {
-	recs, found, err := l.dir.LookupMany(ctx, midxNames(names), func(ctx context.Context, idx []int) ([][]byte, error) {
+	ns := midxNames(names)
+	if err := at.v.s.readIndexRuns(ctx, at.h, l, ns); err != nil {
+		return nil, nil, nil, err
+	}
+	recs, found, err := l.dir.LookupMany(ctx, ns, func(ctx context.Context, idx []int) ([][]byte, error) {
 		return at.v.s.blocks(ctx, at.h, l, idx)
 	})
 	if err != nil {
@@ -113,7 +117,11 @@ func (l *idxLayer) absent(_ context.Context, _ layerAt, names []gitpack.SHA) ([]
 }
 
 func (l *dirLayer) absent(ctx context.Context, at layerAt, names []gitpack.SHA) ([]gitpack.SHA, error) {
-	_, found, err := l.dir.LookupMany(ctx, midxNames(names), func(ctx context.Context, idx []int) ([][]byte, error) {
+	ns := midxNames(names)
+	if err := at.v.s.readIndexRuns(ctx, at.h, l, ns); err != nil {
+		return nil, err
+	}
+	_, found, err := l.dir.LookupMany(ctx, ns, func(ctx context.Context, idx []int) ([][]byte, error) {
 		return at.v.s.blocks(ctx, at.h, l, idx)
 	})
 	if err != nil {
@@ -146,7 +154,11 @@ func (l *idxLayer) sizes(ctx context.Context, at layerAt, names []gitpack.SHA, o
 }
 
 func (l *dirLayer) sizes(ctx context.Context, at layerAt, names []gitpack.SHA, out map[gitpack.SHA]int64) ([]gitpack.SHA, bool) {
-	_, found, pos, err := l.dir.LookupManyPos(ctx, midxNames(names), func(ctx context.Context, idx []int) ([][]byte, error) {
+	ns := midxNames(names)
+	if err := at.v.s.readIndexRuns(ctx, at.h, l, ns); err != nil {
+		return nil, false
+	}
+	_, found, pos, err := l.dir.LookupManyPos(ctx, ns, func(ctx context.Context, idx []int) ([][]byte, error) {
 		return at.v.s.blocks(ctx, at.h, l, idx)
 	})
 	if err != nil {

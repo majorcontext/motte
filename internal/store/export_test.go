@@ -29,6 +29,39 @@ func SetFillBlobs(s *Service, n int) { s.fillBlobs = n }
 // bound, so a test can make a layer need several reads that the budget admits one at a time.
 func WithWarmChunkBlocks(n int) Option { return func(s *Service) { s.warmChunk = n } }
 
+// WithRunGapBlocks sets the largest gap between missing blocks that one run of a lookup of many names reads.
+func WithRunGapBlocks(n int) Option { return func(s *Service) { s.runGap = n } }
+
+// DirBlocks is the key, the number of blocks and the record region bytes of the directory layer of repo with the most
+// blocks, and for each name the block that a lookup of it alone reads, or -1.
+func DirBlocks(s *Service, repo Repo, names []gitpack.SHA) (key string, blocks int, region int64, need []int, err error) {
+	v, err := s.view(context.Background(), repo)
+	if err != nil {
+		return "", 0, 0, nil, err
+	}
+	var best *dirLayer
+	for i := range v.layers {
+		h, err := v.handle(context.Background(), i)
+		if err != nil {
+			return "", 0, 0, nil, err
+		}
+		if l, ok := h.rd.(*dirLayer); ok && (best == nil || l.dir.Blocks() > best.dir.Blocks()) {
+			best, key = l, h.key
+		}
+	}
+	if best == nil {
+		return "", 0, 0, nil, ErrNotFound
+	}
+	need = make([]int, len(names))
+	for j, sha := range names {
+		need[j] = -1
+		if b := best.dir.BlocksFor([]midx.SHA{sha}); len(b) == 1 {
+			need[j] = b[0]
+		}
+	}
+	return key, best.dir.Blocks(), int64(best.dir.N) * midx.RecordSize, need, nil
+}
+
 func WithRawReadBudget(n int64) Option {
 	return func(s *Service) { s.readBudget, s.rflight = n, semaphore.NewWeighted(n) }
 }
@@ -182,3 +215,6 @@ func WithMemoryBudget(n int64) Option {
 
 // WithNativeEdit changes each native file that s writes before s checks it, so a test can stand for a writer defect.
 func WithNativeEdit(f func([]byte)) Option { return func(s *Service) { s.nedit = f } }
+
+const MidxBlockBytes = midx.BlockRecords * midx.RecordSize
+const BlockTimeout = blockTimeout

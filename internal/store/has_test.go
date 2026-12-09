@@ -7,8 +7,10 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/store"
 )
 
@@ -53,7 +55,7 @@ func TestHasReadsTheBlocksOfALayerTogether(t *testing.T) {
 	}
 	synctest.Test(t, func(t *testing.T) {
 		h := &heldBlocks{Store: w.mem}
-		svc := store.New(h, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+		svc := store.New(h, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithRunGapBlocks(-1))
 		if _, err := svc.Has(t.Context(), repo, w.have[:1]); err != nil {
 			t.Fatal(err)
 		}
@@ -125,4 +127,151 @@ func TestHasAnswersAbsentWhenABlockIsGoneAfterItsLayerLoaded(t *testing.T) {
 	if err != nil || !got[0] || !slices.Contains(got, false) {
 		t.Errorf("%v, first name present: %v, every name present: %v, want the name of the cached block present and the names of the gone blocks absent", err, got[0], !slices.Contains(got, false))
 	}
+}
+
+type rangeLog struct {
+	bucket.Store
+	key   string
+	mu    sync.Mutex
+	sizes []int64
+}
+
+func (r *rangeLog) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	if key == r.key {
+		r.mu.Lock()
+		r.sizes = append(r.sizes, n)
+		r.mu.Unlock()
+	}
+	return r.Store.GetRange(ctx, key, off, n)
+}
+
+// A has of names spread over a cold directory layer waits for one bucket read for each block. It reads the missing
+// blocks that it needs in runs instead: near blocks in one read, a run of at most warmChunk blocks.
+func TestHasReadsNearMissingBlocksInOneRun(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	for range 24 {
+		w.push(192)
+	}
+	probe := w.cold()
+	key, blocks, _, need, err := store.DirBlocks(probe, repo, w.have)
+	if err != nil || blocks < 11 {
+		t.Fatalf("directory layer of %d blocks, %v: the test needs at least 11", blocks, err)
+	}
+	byBlock := map[int][]gitpack.SHA{}
+	for j, b := range need {
+		byBlock[b] = append(byBlock[b], w.have[j])
+	}
+	from := func(bs ...int) []gitpack.SHA {
+		var out []gitpack.SHA
+		for _, b := range bs {
+			if len(byBlock[b]) == 0 {
+				t.Fatalf("no name needs block %d", b)
+			}
+			out = append(out, byBlock[b][0])
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name  string
+		names []gitpack.SHA
+		chunk int
+		reads int
+	}{
+		{"gap of 8 blocks", from(0, 9), 0, 1},
+		{"gap of 9 blocks", from(0, 10), 0, 2},
+		{"run at the cap", from(0, 1, 2), 3, 1},
+		{"run over the cap", from(0, 1, 2, 3), 3, 2},
+	} {
+		log := &rangeLog{Store: w.mem, key: key}
+		opts := []store.Option{store.WithClock(w.clock), store.WithGrace(grace)}
+		if tc.chunk > 0 {
+			opts = append(opts, store.WithWarmChunkBlocks(tc.chunk))
+		}
+		svc := store.New(log, w.meta, opts...)
+		if _, _, _, _, err := store.DirBlocks(svc, repo, nil); err != nil {
+			t.Fatal(err)
+		}
+		log.sizes = nil
+		ctx, st := store.WithStats(t.Context())
+		got, err := svc.Has(ctx, repo, tc.names)
+		if err != nil || slices.Contains(got, false) {
+			t.Fatalf("%s: %v, every name present: %v", tc.name, err, !slices.Contains(got, false))
+		}
+		if len(log.sizes) != tc.reads {
+			t.Errorf("%s: %d reads of the layer %v, want %d", tc.name, len(log.sizes), log.sizes, tc.reads)
+		}
+		var sum int64
+		for _, n := range log.sizes {
+			sum += n
+		}
+		if st.IndexReads.Load() < int64(len(log.sizes)) || st.IndexBytes.Load() < sum {
+			t.Errorf("%s: the request counted %d index reads of %d bytes, want at least %d of %d", tc.name, st.IndexReads.Load(), st.IndexBytes.Load(), len(log.sizes), sum)
+		}
+	}
+}
+
+type failFirstRun struct {
+	bucket.Store
+	key    string
+	mu     sync.Mutex
+	failed bool
+}
+
+func (f *failFirstRun) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	if key != f.key || n <= store.MidxBlockBytes {
+		return f.Store.GetRange(ctx, key, off, n)
+	}
+	f.mu.Lock()
+	first := !f.failed
+	f.failed = true
+	f.mu.Unlock()
+	if first {
+		return nil, bucket.ErrNotFound
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A failed run must end the other runs of its lookup: a run that waits on the bucket after the failure would hold the
+// lookup, and its fallback, until its own read times out.
+func TestHasEndsTheOtherRunsWhenARunFails(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	for range 24 {
+		w.push(192)
+	}
+	probe := w.cold()
+	key, _, _, need, err := store.DirBlocks(probe, repo, w.have)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := map[int]gitpack.SHA{}
+	for j, b := range need {
+		if _, ok := first[b]; !ok && b >= 0 {
+			first[b] = w.have[j]
+		}
+	}
+	var names []gitpack.SHA
+	for _, b := range []int{0, 1, 3, 4, 6, 7} {
+		sha, ok := first[b]
+		if !ok {
+			t.Fatalf("no name needs block %d", b)
+		}
+		names = append(names, sha)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		svc := store.New(&failFirstRun{Store: w.mem, key: key}, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithRunGapBlocks(0))
+		if _, _, _, _, err := store.DirBlocks(svc, repo, nil); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		got, err := svc.Has(t.Context(), repo, names)
+		if err != nil || slices.Contains(got, false) {
+			t.Fatalf("%v, every name present: %v, want the answers of the lookup of each name alone", err, !slices.Contains(got, false))
+		}
+		if d := time.Since(start); d >= store.BlockTimeout {
+			t.Errorf("the lookup took %v, want the other runs ended at the failure, before their read timeout of %v", d, store.BlockTimeout)
+		}
+	})
 }

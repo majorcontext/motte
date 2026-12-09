@@ -249,6 +249,7 @@ func (s *Service) warmLayer(ctx context.Context, h *layerH, l *dirLayer) error {
 					return midx.ErrCorrupt
 				}
 				s.idxBytes.Add(int64(len(b)))
+				statsFrom(ctx).indexRead(int64(len(b)))
 				for blk := first; blk < last; blk++ {
 					bo, bn := l.dir.BlockRange(blk)
 					s.icache.put(blockKey{h.key, blk}, bytes.Clone(b[bo-off:bo-off+bn]), int(bn))
@@ -264,6 +265,72 @@ func (s *Service) warmLayer(ctx context.Context, h *layerH, l *dirLayer) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// runGapBlocks is the largest gap between two missing blocks that a lookup of many names reads in one run: a read of
+// up to 8 blocks of 7 KiB that it does not need costs less than a second bucket round trip. A run holds at most
+// warmChunk blocks.
+const runGapBlocks = 8
+
+// readRuns reads the blocks of need that the layer cache lacks in runs of near blocks, before a lookup of many names
+// asks for them one window at a time. Each run takes three times its length of the read budget before its read.
+func (s *Service) readRuns(ctx context.Context, key, ckey string, need []int, span func(i int) (int64, int64), keep func(i int, b []byte) ([]byte, error)) error {
+	var missing []int
+	for _, b := range need {
+		if _, ok := s.icache.get(blockKey{ckey, b}); !ok {
+			missing = append(missing, b)
+		}
+	}
+	if len(missing) < 2 {
+		return nil
+	}
+	st := statsFrom(ctx)
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(readWorkers)
+	for start := 0; start < len(missing) && ctx.Err() == nil; {
+		end := start + 1
+		for end < len(missing) && missing[end]-missing[end-1]-1 <= s.runGap && missing[end]-missing[start] < s.warmChunk {
+			end++
+		}
+		run := missing[start:end]
+		start = end
+		g.Go(func() error {
+			off, _ := span(run[0])
+			lastOff, lastN := span(run[len(run)-1])
+			n := lastOff + lastN - off
+			held := min(readBudgetFactor*n, s.readBudget)
+			if err := s.rflight.Acquire(ctx, held); err != nil {
+				return err
+			}
+			defer s.rflight.Release(held)
+			c, cancel := context.WithTimeout(ctx, blockTimeout)
+			defer cancel()
+			b, err := s.st.GetRange(c, key, off, n)
+			if err != nil {
+				return mapNotFound(err)
+			}
+			if int64(len(b)) != n {
+				return midx.ErrCorrupt
+			}
+			s.idxBytes.Add(n)
+			s.imisses.Add(int64(len(run)))
+			st.indexRead(n)
+			for _, i := range run {
+				bo, bn := span(i)
+				v, err := keep(i, bytes.Clone(b[bo-off:bo-off+bn]))
+				if err != nil {
+					return err
+				}
+				s.icache.put(blockKey{ckey, i}, v, cap(v))
+			}
+			return nil
+		})
+	}
+	return g.Wait()
+}
+
+func (s *Service) readIndexRuns(ctx context.Context, h *layerH, l *dirLayer, names []midx.SHA) error {
+	return s.readRuns(ctx, h.key, h.key, l.dir.BlocksFor(names), l.dir.BlockRange, func(_ int, b []byte) ([]byte, error) { return b, nil })
 }
 
 func (s *Service) block(ctx context.Context, h *layerH, l *dirLayer, i int) ([]byte, error) {
@@ -293,6 +360,7 @@ func (s *Service) block(ctx context.Context, h *layerH, l *dirLayer, i int) ([]b
 		return nil, midx.ErrCorrupt
 	}
 	s.idxBytes.Add(n)
+	statsFrom(ctx).indexRead(n)
 	s.icache.put(k, b, len(b))
 	return b, nil
 }
