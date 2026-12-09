@@ -126,7 +126,7 @@ func newWorld(t *testing.T) *world {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
-	w := &world{t: t, meta: m, mem: &memBucket{m: map[string][]byte{}}, clock: quartz.NewMock(t)}
+	w := &world{t: t, meta: m, mem: &memBucket{m: map[string][]byte{}}, clock: quartz.NewMock(t).WithLogger(quartz.NoOpLogger)}
 	w.spy = &spy{Store: w.mem}
 	w.svc = store.New(w.spy, m, store.WithClock(w.clock), store.WithGrace(grace))
 	return w

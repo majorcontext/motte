@@ -17,9 +17,8 @@ package default 10
 
 # The git tests run the real git binary, and the contract tests start a PostgreSQL schema each.
 package internal/server 25
-# The large blob tests stream blobs of many MiB through a bucket and a maintenance merge. At the reference speed the
-# package takes 17 to 22 s, with every test parallel and the cores of the runner busy, so 20 s left no margin for noise.
-package internal/store 24
+# The large blob tests stream blobs of many MiB through a bucket and a maintenance merge.
+package internal/store 20
 # The large blob tests send blobs of many MiB through the upload and read ops.
 package internal/vfs/ctl 15
 # The tests of e2e/macos build motte-vfsd and run four real mounts one after the other.

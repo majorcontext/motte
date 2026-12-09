@@ -31,7 +31,8 @@ var _ meta.Store = (*Store)(nil)
 // Memory is the path of a database that lives as long as its Store.
 const Memory = ":memory:"
 
-// Open opens the database file at path, or creates it, and applies the migrations.
+// Open opens the database file at path, or creates it, and applies the migrations. A memory database copies a migrated
+// image instead.
 func Open(ctx context.Context, path string) (*Store, error) {
 	if path != Memory {
 		seedFile(path)
@@ -42,8 +43,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 	if path == Memory {
 		err = restoreMemoryImage(ctx, db)
-	}
-	if err == nil {
+	} else {
 		err = migrate(ctx, db)
 	}
 	if err != nil {

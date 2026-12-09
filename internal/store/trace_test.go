@@ -13,7 +13,7 @@ import (
 func TestSlowReadsGetASpanAtMostOnceASecond(t *testing.T) {
 	t.Parallel()
 	spans := tracetest.NewInMemoryExporter()
-	clk := quartz.NewMock(t)
+	clk := quartz.NewMock(t).WithLogger(quartz.NoOpLogger)
 	s := &Service{clk: clk, slowAfter: slowReadAfter}
 	WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)))(s)
 	k := rangeKey{pack: "p", end: 10}
