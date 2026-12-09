@@ -167,6 +167,25 @@ pub type TreeObjects = Vec<(gix::ObjectId, Vec<u8>)>;
 /// Raw git object storage (payloads without the `<type> <len>\0` header).
 pub trait ObjectStore: Send + Sync + Debug {
     fn get(&self, id: &gix::ObjectId) -> StoreResult<(Kind, Vec<u8>)>;
+    /// Reads blobs together. A blob over `max_size`, and a blob that the store refuses as too
+    /// large, is `None`, and an object of another kind fails the call.
+    fn get_many_blobs(
+        &self,
+        ids: &[gix::ObjectId],
+        max_size: u64,
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        ids.iter()
+            .map(|id| match self.get(id) {
+                Ok((Kind::Blob, data)) if data.len() as u64 > max_size => Ok(None),
+                Ok((Kind::Blob, data)) => Ok(Some(data)),
+                Ok((kind, _)) => Err(StoreError::Protocol(format!(
+                    "{id} is a {kind}, not a blob"
+                ))),
+                Err(e) if e.is(&Code::ObjectTooLarge) => Ok(None),
+                Err(e) => Err(e),
+            })
+            .collect()
+    }
     fn put(&self, kind: Kind, data: &[u8]) -> StoreResult<gix::ObjectId>;
     /// Hands an object over to be stored before the next `flush_deferred`; the default stores it now.
     fn put_deferred(&self, kind: Kind, data: &[u8]) -> StoreResult<gix::ObjectId> {
@@ -389,6 +408,25 @@ pub fn token_settled(token: &str) -> bool {
 }
 
 const GET_BATCH: usize = 64;
+const READ_BATCH: usize = 256;
+/// The largest blob that the reads of the backend send in a batch, and the largest that a checkout
+/// does. A batch holds at most `MAX_OBJECT_BYTES` of blobs, the limit of one answer, so it never
+/// splits and no read holds more than one answer of memory; a larger blob is read alone.
+pub const READ_BATCH_BLOB: u64 = 64 << 10;
+pub const WINDOW_BATCH_BLOB: u64 = 256 << 10;
+
+/// The blobs of at most `max_size` bytes that one batch carries.
+pub const fn batch_len(max_size: u64) -> usize {
+    if max_size == 0 {
+        return READ_BATCH;
+    }
+    let n = MAX_OBJECT_BYTES / max_size;
+    if n > READ_BATCH as u64 {
+        READ_BATCH
+    } else {
+        n as usize
+    }
+}
 const HAS_BATCH: usize = 4096;
 
 /// One file whose view content differs from the daemon's base tree. Modes are git modes; an
@@ -804,7 +842,7 @@ impl CtlClient {
         };
         let reply: wire::Datas = match self.call_as(&req) {
             Err(e) if e.is(&Code::UnknownOp) => {
-                return ids.iter().map(|id| self.get_one(id)).collect();
+                return ids.iter().map(|id| self.get_one(id, max_size)).collect();
             }
             Err(e) if e.is(&Code::ObjectTooLarge) => {
                 if ids.len() == 1 {
@@ -840,9 +878,13 @@ impl CtlClient {
         Ok(out)
     }
 
-    fn get_one(&self, id: &gix::ObjectId) -> StoreResult<Option<Vec<u8>>> {
+    fn get_one(&self, id: &gix::ObjectId, max_size: u64) -> StoreResult<Option<Vec<u8>>> {
         match self.get(id) {
-            Ok((_, data)) => Ok(Some(data)),
+            Ok((Kind::Blob, data)) if data.len() as u64 > max_size => Ok(None),
+            Ok((Kind::Blob, data)) => Ok(Some(data)),
+            Ok((kind, _)) => Err(StoreError::Protocol(format!(
+                "{id} is a {kind}, not a blob"
+            ))),
             Err(e) if e.is(&Code::ObjectTooLarge) => Ok(None),
             Err(e) => Err(e),
         }
@@ -863,6 +905,18 @@ fn not_overlay(e: StoreError) -> StoreError {
 }
 
 impl ObjectStore for CtlClient {
+    fn get_many_blobs(
+        &self,
+        ids: &[gix::ObjectId],
+        max_size: u64,
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(batch_len(max_size).max(1)) {
+            out.extend(self.get_batch(chunk, max_size)?);
+        }
+        Ok(out)
+    }
+
     fn put_blob_file(&self, size: u64, src: &mut File) -> StoreResult<gix::ObjectId> {
         self.upload_blob(size, src)
     }

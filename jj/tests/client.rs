@@ -274,3 +274,33 @@ fn a_conflict_the_daemon_answered_proves_no_swap_when_nothing_else_is_in_doubt()
     let (err, sent) = swap_flag(path);
     assert!(err.is(&Code::ClaimLost) && !sent, "{err}, sent={sent}");
 }
+
+/// Catches a daemon without `getbatch` that hands back a tree as a blob, or a blob over the limit
+/// of the call.
+#[test]
+fn reads_one_by_one_keep_the_kind_and_the_size_limit_of_a_batch() {
+    let d = FakeDaemon::full();
+    d.state
+        .lock()
+        .unwrap()
+        .unsupported
+        .insert("getbatch".into());
+    let c = CtlClient::new(d.path());
+    let blob = c.put(Kind::Blob, b"0123456789").unwrap();
+    let tree = c.put(Kind::Tree, b"").unwrap();
+    assert_eq!(
+        c.get_blobs(&[blob], 10).unwrap(),
+        [Some(b"0123456789".to_vec())]
+    );
+    assert_eq!(c.get_blobs(&[blob], 9).unwrap(), [None]);
+    assert!(c.get_blobs(&[tree], 10).is_err());
+}
+
+/// Catches a batch read that divides by its size limit: a limit of zero makes every blob large.
+#[test]
+fn a_batch_read_with_a_zero_limit_answers_every_blob_as_large() {
+    let d = FakeDaemon::full();
+    let c = CtlClient::new(d.path());
+    let blob = c.put(Kind::Blob, b"x").unwrap();
+    assert_eq!(c.get_many_blobs(&[blob], 0).unwrap(), [None]);
+}

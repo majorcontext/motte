@@ -3,6 +3,7 @@ pub mod blob_stream;
 pub mod changes;
 pub mod ctl;
 pub mod head_index;
+pub mod read_pool;
 pub mod spool;
 pub mod stores;
 pub mod trace;

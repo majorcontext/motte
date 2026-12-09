@@ -45,6 +45,7 @@ use crate::ctl::{
     Code, CtlClient, HASH_KIND, IDENTITY_TIMEOUT, ObjectStore, SOCK_FILE, StoreError,
     WORKSPACE_FILE, socket_path,
 };
+use crate::read_pool::ReadPool;
 use crate::spool::Held;
 
 pub const BACKEND_NAME: &str = "motte-objects";
@@ -192,6 +193,7 @@ pub struct NativeBackend {
     bulk_trees: Mutex<BulkTrees>,
     cold_trees: Mutex<ColdTrees>,
     commit_cache: Mutex<clru::CLruCache<CommitId, Commit>>,
+    reads: std::sync::OnceLock<ReadPool>,
 }
 
 impl NativeBackend {
@@ -250,6 +252,7 @@ impl Debug for NativeBackend {
 }
 
 const COMMIT_CACHE: usize = 8192;
+const PREFETCH_BATCH: usize = crate::ctl::batch_len(crate::ctl::WINDOW_BATCH_BLOB);
 const COLD_SIBLINGS: usize = 3;
 const TREES_BYTES: u64 = 16 << 20;
 const BULK_BYTES: usize = 64 << 20;
@@ -303,6 +306,7 @@ impl NativeBackend {
             bulk_trees: Mutex::new(BulkTrees::default()),
             cold_trees: Mutex::new(ColdTrees::default()),
             commit_cache: Mutex::new(clru::CLruCache::new(cache_cap(COMMIT_CACHE))),
+            reads: std::sync::OnceLock::new(),
         })
     }
 
@@ -402,16 +406,48 @@ impl NativeBackend {
         if todo.len() < 4 {
             return;
         }
+        let chunks: Vec<&[gix::ObjectId]> = todo.chunks(PREFETCH_BATCH).collect();
+        let large = Mutex::new(Vec::new());
+        self.prefetch_each(&chunks, workers, |chunk| {
+            let Ok(datas) = self
+                .store
+                .get_many_blobs(chunk, crate::ctl::WINDOW_BATCH_BLOB)
+            else {
+                return;
+            };
+            let mut have = self.prefetched.lock().unwrap();
+            for (id, data) in chunk.iter().zip(datas) {
+                match data {
+                    Some(data) => {
+                        have.insert(*id, data);
+                    }
+                    None => large.lock().unwrap().push(*id),
+                }
+            }
+        });
+        let large = large.into_inner().unwrap();
+        let singles: Vec<&[gix::ObjectId]> = large.chunks(1).collect();
+        self.prefetch_each(&singles, workers, |one| {
+            if let Ok((Kind::Blob, data)) = self.store.get(&one[0]) {
+                self.prefetched.lock().unwrap().insert(one[0], data);
+            }
+        });
+    }
+
+    fn prefetch_each(
+        &self,
+        work: &[&[gix::ObjectId]],
+        workers: usize,
+        run: impl Fn(&[gix::ObjectId]) + Sync,
+    ) {
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
-            for _ in 0..workers.min(todo.len()) {
+            for _ in 0..workers.min(work.len()) {
                 s.spawn(|| {
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(id) = todo.get(i) else { break };
-                        if let Ok((Kind::Blob, data)) = self.store.get(id) {
-                            self.prefetched.lock().unwrap().insert(*id, data);
-                        }
+                        let Some(item) = work.get(i) else { break };
+                        run(item);
                     }
                 });
             }
@@ -450,6 +486,41 @@ impl NativeBackend {
         let (kind, data) = self
             .store
             .get(&oid)
+            .map_err(|e| map_store_err(e, &id.object_type(), id.hex()))?;
+        if kind != want {
+            return Err(to_read_err(
+                format!("expected {want} but found {kind}"),
+                &id.object_type(),
+                id.hex(),
+            ));
+        }
+        Ok(data)
+    }
+
+    /// Like `get_object`, but the read suspends, so that the reads of jj-lib are in flight together.
+    async fn get_object_async(
+        &self,
+        id: &(impl jj_lib::object_id::ObjectId + Sync),
+        want: Kind,
+    ) -> BackendResult<Vec<u8>> {
+        let oid = self.oid(id)?;
+        if want == Kind::Blob
+            && let Some(data) = self.prefetched.lock().unwrap().remove(&oid)
+        {
+            return Ok(data);
+        }
+        if want == Kind::Tree
+            && let Some(data) = self.take_bulk_tree(&oid)
+        {
+            return Ok(data);
+        }
+        let rx = self
+            .reads
+            .get_or_init(|| ReadPool::start(self.store.clone()))
+            .submit(oid, want);
+        let (kind, data) = rx
+            .await
+            .map_err(|e| to_read_err(e, &id.object_type(), id.hex()))?
             .map_err(|e| map_store_err(e, &id.object_type(), id.hex()))?;
         if kind != want {
             return Err(to_read_err(
@@ -875,7 +946,7 @@ impl Backend for NativeBackend {
     }
 
     fn concurrency(&self) -> usize {
-        8
+        256
     }
 
     async fn read_file(
@@ -883,7 +954,7 @@ impl Backend for NativeBackend {
         _path: &RepoPath,
         id: &FileId,
     ) -> BackendResult<Pin<Box<dyn AsyncRead + Send>>> {
-        match self.get_object(id, Kind::Blob) {
+        match self.get_object_async(id, Kind::Blob).await {
             Ok(data) => Ok(Box::pin(Cursor::new(data))),
             Err(e) if is_too_large(&e) => {
                 Ok(Box::pin(BlobReader::new(self.store.clone(), self.oid(id)?)))
@@ -911,7 +982,7 @@ impl Backend for NativeBackend {
     }
 
     async fn read_symlink(&self, _path: &RepoPath, id: &SymlinkId) -> BackendResult<String> {
-        let data = self.get_object(id, Kind::Blob)?;
+        let data = self.get_object_async(id, Kind::Blob).await?;
         String::from_utf8(data).map_err(|err| BackendError::InvalidUtf8 {
             object_type: id.object_type(),
             hash: id.hex(),
@@ -949,17 +1020,20 @@ impl Backend for NativeBackend {
         if let Some(t) = self.tree_cache.lock().unwrap().get(id) {
             return Ok(t.clone());
         }
-        let _op = crate::trace::span("jj.read_tree");
-        if !self
-            .bulk_trees
-            .lock()
-            .unwrap()
-            .objects
-            .contains_key(&self.oid(id)?)
         {
-            self.note_cold_tree(id);
+            // Spans nest by the order that they open in, so no guard may live across the await.
+            let _op = crate::trace::span("jj.read_tree");
+            if !self
+                .bulk_trees
+                .lock()
+                .unwrap()
+                .objects
+                .contains_key(&self.oid(id)?)
+            {
+                self.note_cold_tree(id);
+            }
         }
-        let data = self.get_object(id, Kind::Tree)?;
+        let data = self.get_object_async(id, Kind::Tree).await?;
         let git_tree = gix::objs::TreeRef::from_bytes(&data, HASH_KIND)
             .map_err(|e| to_read_err(e, "tree", id.hex()))?;
         let mut entries: Vec<_> = git_tree
@@ -1055,7 +1129,7 @@ impl Backend for NativeBackend {
         if let Some(c) = self.commit_cache.lock().unwrap().get(id) {
             return Ok(c.clone());
         }
-        let data = self.get_object(id, Kind::Commit)?;
+        let data = self.get_object_async(id, Kind::Commit).await?;
         let commit = self.commit_from_data(id, &data)?;
         self.commit_cache
             .lock()

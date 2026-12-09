@@ -111,6 +111,9 @@ pub struct State {
     pub read_delay_ms: u64,
     /// When not empty, only a read whose request names one of these is delayed.
     pub delay_only: Vec<String>,
+    /// A `get` that `delay_only` allows waits up to a second until this many are in flight.
+    pub hold_gets: usize,
+    pub gets_held: usize,
     pub reads_inflight: HashMap<String, usize>,
     /// The most delayed reads of each op in flight at once.
     pub reads_peak: HashMap<String, usize>,
@@ -645,6 +648,12 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
             st.lose_answer_of = None;
             return;
         }
+        if st.hold_gets > 0
+            && delayed
+            && serde_json::from_str::<Value>(&line).is_ok_and(|v| v["op"] == "get")
+        {
+            st = hold_get(&state, st);
+        }
         let held = st.hold_putops > 0
             && serde_json::from_str::<Value>(&line).is_ok_and(|v| v["op"] == "putop");
         if held {
@@ -675,6 +684,21 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
             return;
         }
     }
+}
+
+fn hold_get<'a>(state: &'a Mutex<State>, mut st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+    st.gets_held += 1;
+    let held = st.gets_held;
+    let peak = st.reads_peak.entry("get".into()).or_default();
+    *peak = (*peak).max(held);
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while st.gets_held < st.hold_gets && std::time::Instant::now() < give_up {
+        drop(st);
+        std::thread::yield_now();
+        st = state.lock().unwrap();
+    }
+    st.gets_held -= 1;
+    st
 }
 
 fn stall<'a>(
