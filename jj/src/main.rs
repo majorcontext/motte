@@ -181,8 +181,18 @@ fn main() -> std::process::ExitCode {
         .add_subcommand(run_custom_command)
         .add_dispatch_hook(command_lock::hook)
         .run();
-    motte_jj::ctl::flush_all_deferred();
+    let stored = motte_jj::ctl::flush_all_deferred();
+    match &stored {
+        Ok(()) => motte_jj::stores::settle_unswapped(),
+        Err(e) => {
+            eprintln!("Error: cannot store the objects that this command wrote: {e}");
+            motte_jj::stores::discard_unswapped_ops();
+        }
+    }
     motte_jj::trace::shutdown();
+    if stored.is_err() && code == 0 {
+        return std::process::ExitCode::FAILURE;
+    }
     code.into()
 }
 

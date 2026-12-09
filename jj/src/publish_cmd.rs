@@ -17,7 +17,7 @@ use motte_jj::ctl::{Code, CtlClient, ObjectStore, StoreError};
 use motte_jj::head_index;
 use motte_jj::stores::{
     RESTORE_LIST_MAX, RestoreList, flushed_set, get_restore_list, put_ops, put_restore_list,
-    put_shallow, read_heads,
+    put_shallow, read_heads, refuse_pending_ops,
 };
 use motte_jj::wc::materialized_tree;
 
@@ -354,6 +354,7 @@ pub(crate) async fn publish(
         .ok_or_else(|| cmd_err("no working-copy commit"))?
         .clone();
     let commit = mount_commit(&repo, &wc_id, ctl, settings).await?;
+    refuse_pending_ops(ws.repo_path(), &[repo.operation().id().clone()]).map_err(cmd_err)?;
     let pending = unflushed(&repo, ws.repo_path(), &[repo.operation().id().clone()]).await?;
     let head = repo.operation().id().hex();
     let roots = repo

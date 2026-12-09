@@ -106,6 +106,17 @@ pub struct State {
     /// A `putbatch` answers this many milliseconds late, and counts as answered after the wait.
     pub delay_putbatch_ms: u64,
     pub putbatches_answered: usize,
+    /// The `putbatch` requests that wait out their delay now.
+    pub putbatches_waiting: usize,
+    /// A `putbatch` waits, up to ten seconds, until a test clears this.
+    pub hold_putbatch: bool,
+    /// A `putop` waits, up to ten seconds, until a test clears this.
+    pub hold_putop: bool,
+    /// The `putop` requests and the op-heads swaps that arrived while a `putbatch` waited.
+    pub putops_during_putbatch: usize,
+    pub swaps_during_putbatch: usize,
+    /// The `putbatch` answers that reached the caller.
+    pub putbatches_acked: usize,
     /// Each `get`, `getop` and `getbatch` answers this many milliseconds late, outside the state
     /// lock, as a daemon that reads every object over the network does.
     pub read_delay_ms: u64,
@@ -628,6 +639,22 @@ fn refs(st: &mut State, rq: &Value) -> Answer {
     Ok(json!({"ref": view(name, &next)}))
 }
 
+fn meet_putops<'a>(
+    state: &'a Mutex<State>,
+    mut st: std::sync::MutexGuard<'a, State>,
+) -> std::sync::MutexGuard<'a, State> {
+    st.putops_inflight += 1;
+    st.putops_peak = st.putops_peak.max(st.putops_inflight);
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while st.putops_inflight < st.hold_putops && std::time::Instant::now() < give_up {
+        drop(st);
+        std::thread::yield_now();
+        st = state.lock().unwrap();
+    }
+    st.putops_inflight -= 1;
+    st
+}
+
 fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
     let mut w = conn.try_clone().unwrap();
     let mut uploads = Uploads::default();
@@ -643,10 +670,12 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
             return;
         }
         let rs = reply(&mut st, &line, &mut uploads);
-        let read = serde_json::from_str::<Value>(&line)
-            .ok()
-            .and_then(|v| v["op"].as_str().map(str::to_owned))
-            .filter(|op| matches!(op.as_str(), "get" | "getop" | "getbatch"));
+        let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
+        note_overlap(&mut st, &request);
+        let read = request["op"]
+            .as_str()
+            .filter(|op| matches!(*op, "get" | "getop" | "getbatch"))
+            .map(str::to_owned);
         let delayed = st.delay_only.is_empty() || st.delay_only.iter().any(|k| line.contains(k));
         if let Some(op) = read.filter(|_| st.read_delay_ms > 0 && delayed) {
             let delay = std::time::Duration::from_millis(st.read_delay_ms);
@@ -671,34 +700,27 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
             st.lose_answer_of = None;
             return;
         }
-        if st.hold_gets > 0
-            && delayed
-            && serde_json::from_str::<Value>(&line).is_ok_and(|v| v["op"] == "get")
-        {
+        if st.hold_gets > 0 && delayed && request["op"] == "get" {
             st = hold_get(&state, st);
         }
-        let held = st.hold_putops > 0
-            && serde_json::from_str::<Value>(&line).is_ok_and(|v| v["op"] == "putop");
-        if held {
-            st.putops_inflight += 1;
-            st.putops_peak = st.putops_peak.max(st.putops_inflight);
-            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            while st.putops_inflight < st.hold_putops && std::time::Instant::now() < give_up {
-                drop(st);
-                std::thread::yield_now();
-                st = state.lock().unwrap();
-            }
-            st.putops_inflight -= 1;
+        if st.hold_putops > 0 && request["op"] == "putop" {
+            st = meet_putops(&state, st);
         }
         st = stall(&state, st, &line);
-        let delay = st.delay_putbatch_ms > 0
-            && serde_json::from_str::<Value>(&line).is_ok_and(|v| v["op"] == "putbatch");
+        if st.hold_putop && request["op"] == "putop" {
+            drop(st);
+            hold_while(&state, |st| st.hold_putop);
+            st = state.lock().unwrap();
+        }
+        let delay = (st.delay_putbatch_ms > 0 || st.hold_putbatch) && request["op"] == "putbatch";
         if delay {
             let ms = st.delay_putbatch_ms;
             drop(st);
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-            state.lock().unwrap().putbatches_answered += 1;
-            st = state.lock().unwrap();
+            wait_putbatch(&state, ms);
+            let mut after = state.lock().unwrap();
+            after.putbatches_answered += 1;
+            after.putbatches_waiting -= 1;
+            st = after;
         }
         drop(st);
         let mut out = serde_json::to_vec(&rs).unwrap();
@@ -706,6 +728,39 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
         if w.write_all(&out).is_err() {
             return;
         }
+        if request["op"] == "putbatch" {
+            state.lock().unwrap().putbatches_acked += 1;
+        }
+    }
+}
+
+fn wait_putbatch(state: &Mutex<State>, ms: u64) {
+    if ms > 0 {
+        return std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    hold_while(state, |st| st.hold_putbatch);
+}
+
+fn hold_while(state: &Mutex<State>, held: impl Fn(&State) -> bool) {
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while held(&state.lock().unwrap()) && std::time::Instant::now() < give_up {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+fn note_overlap(st: &mut State, request: &Value) {
+    let waiting = st.putbatches_waiting > 0;
+    match request["op"].as_str() {
+        Some("putop") if waiting => st.putops_during_putbatch += 1,
+        Some("opheads")
+            if waiting && request["heads"].as_array().is_some_and(|h| !h.is_empty()) =>
+        {
+            st.swaps_during_putbatch += 1;
+        }
+        Some("putbatch") if st.delay_putbatch_ms > 0 || st.hold_putbatch => {
+            st.putbatches_waiting += 1;
+        }
+        _ => {}
     }
 }
 

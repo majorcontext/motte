@@ -324,21 +324,52 @@ impl MotteOpStore {
         }))
     }
 
-    /// Sends the objects that the backend deferred. It runs before a view or an operation is
-    /// written, because the daemon must hold every object that a local operation names.
-    fn flush_objects(&self) -> OpStoreResult<()> {
-        if local_only() {
-            return Ok(());
+    /// Records on disk, before the operation file exists, that the operation is written and its
+    /// objects may not be stored. The id comes from a scratch copy of the write, so that the
+    /// marker is there at every moment that the operation file is.
+    async fn mark_pending(&self, contents: &Operation) -> OpStoreResult<()> {
+        let other = |e: String| OpStoreError::Other(e.into());
+        let scratch = tempfile::Builder::new()
+            .prefix(".motte-scratch")
+            .tempdir_in(&self.1)
+            .map_err(|e| other(e.to_string()))?;
+        for sub in ["operations", "views"] {
+            std::fs::create_dir(scratch.path().join(sub)).map_err(|e| other(e.to_string()))?;
         }
+        let id = SimpleOpStore::load(scratch.path(), self.2.clone())
+            .write_operation(contents)
+            .await?
+            .hex();
         let Some(repo) = self.1.parent() else {
             return Ok(());
         };
-        let Ok(sock) = socket_path(&repo.join("store")) else {
-            return Ok(());
+        let (marker, held) = write_pending(repo, &id).map_err(|e| other(e.to_string()))?;
+        UNSWAPPED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Pending {
+                op: self.1.join("operations").join(id),
+                marker,
+                _held: held,
+            });
+        Ok(())
+    }
+
+    /// Starts to send the objects that the backend deferred. It runs before a view or an operation
+    /// is written, and the update of the op heads waits for it before the swap, because the daemon
+    /// must hold every object that a remote op head names.
+    fn flush_objects(&self) -> OpStoreResult<bool> {
+        if local_only() {
+            return Ok(false);
+        }
+        let Some(repo) = self.1.parent() else {
+            return Ok(false);
         };
-        crate::ctl::ObjectStore::flush_deferred(&CtlClient::new(sock)).map_err(|e| {
-            OpStoreError::Other(format!("cannot store the objects of the operation: {e}").into())
-        })
+        let Ok(sock) = socket_path(&repo.join("store")) else {
+            return Ok(false);
+        };
+        crate::ctl::flush_in_background(sock);
+        Ok(true)
     }
 }
 
@@ -387,7 +418,9 @@ impl OpStore for MotteOpStore {
         Ok(op)
     }
     async fn write_operation(&self, contents: &Operation) -> OpStoreResult<OperationId> {
-        self.flush_objects()?;
+        if self.flush_objects()? {
+            self.mark_pending(contents).await?;
+        }
         self.0.write_operation(contents).await
     }
     async fn resolve_operation_id_prefix(
@@ -631,12 +664,133 @@ pub fn drain_legacy(
     for head in &heads {
         let id = OperationId::try_from_hex(head)
             .ok_or_else(|| StoreError::Local(format!("bad operation id {head}")))?;
+        refuse_pending_ops(repo, std::slice::from_ref(&id))?;
         put_ops(ctl, repo, &unstored_closure(repo, &id)?, Some(deadline))?;
     }
     in_budget(deadline)?;
     mirror(ctl, ctl.opheads(None)?, &[], &heads, deadline)?;
     remove_legacy(repo).map_err(local)?;
     Ok(heads.last().cloned())
+}
+
+const PENDING_DIR: &str = "motte_pending";
+
+/// An operation that this command wrote and no swap has stored yet. Its objects go up in the
+/// background, so until they are stored a file in `motte_pending`, named after the operation and
+/// locked by this process, says that the operation must not be published. The kernel drops the
+/// lock when the process dies, and a file that no process locks is a command that ended before its
+/// objects were stored.
+struct Pending {
+    op: PathBuf,
+    marker: PathBuf,
+    _held: std::fs::File,
+}
+
+static UNSWAPPED: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
+
+fn write_pending(repo: &Path, op: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let dir = repo.join(PENDING_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let staged = dir.join(format!("{op}.{}.tmp", std::process::id()));
+    std::fs::write(&staged, op)?;
+    let held = std::fs::File::open(&staged)?;
+    held.sync_all()?;
+    flock(&held, libc::LOCK_EX)?;
+    let marker = dir.join(op);
+    std::fs::rename(&staged, &marker)?;
+    std::fs::File::open(&dir)?.sync_all()?;
+    Ok((marker, held))
+}
+
+/// Ends the markers of the operations whose objects are stored. It runs before the swap, so a
+/// process that dies after the swap leaves no marker that blocks history that the remote holds.
+pub fn settle_unswapped() {
+    for pending in std::mem::take(&mut *UNSWAPPED.lock().unwrap_or_else(|e| e.into_inner())) {
+        let _ = std::fs::remove_file(pending.marker);
+    }
+}
+
+/// Removes the operation files that no swap stored, and their markers, because their objects may
+/// be lost. A marker stays when its operation file cannot be removed.
+pub fn discard_unswapped_ops() {
+    for pending in std::mem::take(&mut *UNSWAPPED.lock().unwrap_or_else(|e| e.into_inner())) {
+        match std::fs::remove_file(&pending.op) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => continue,
+        }
+        let _ = std::fs::remove_file(pending.marker);
+    }
+}
+
+/// Fails when `heads` reach an operation that has a marker and that this process did not write:
+/// its writer either ended before its objects were stored or still sends them, and this process
+/// has no flush of those objects to wait for, so publishing it could name objects that the store
+/// lacks. The operations of this process are safe because its swap waits for its own flush. A
+/// marker that cannot be inspected fails the check. Every path that publishes a head runs it, also
+/// for operations that the flushed file lists.
+pub fn refuse_pending_ops(repo: &Path, heads: &[OperationId]) -> Result<(), StoreError> {
+    let local = |e: std::io::Error| StoreError::Local(format!("cannot inspect {PENDING_DIR}: {e}"));
+    let entries = match std::fs::read_dir(repo.join(PENDING_DIR)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(local(e)),
+    };
+    let own: HashSet<std::ffi::OsString> = UNSWAPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|p| p.marker.file_name().map(ToOwned::to_owned))
+        .collect();
+    let mut foreign: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for entry in entries {
+        let entry = entry.map_err(local)?;
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".tmp") || own.contains(&name) {
+            continue;
+        }
+        let file = match std::fs::File::open(entry.path()) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(local(e)),
+        };
+        let ended = match flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(e) => return Err(local(e)),
+        };
+        foreign.insert(name.to_string_lossy().into_owned(), ended);
+    }
+    if foreign.is_empty() {
+        return Ok(());
+    }
+    let store = SimpleOpStore::load(
+        &repo.join("op_store"),
+        RootOperationData {
+            root_commit_id: CommitId::from_bytes(&[0; 20]),
+        },
+    );
+    let (mut seen, mut todo) = (HashSet::new(), heads.to_vec());
+    while let Some(id) = todo.pop() {
+        let hex = id.hex();
+        if !seen.insert(hex.clone()) {
+            continue;
+        }
+        if let Some(ended) = foreign.get(&hex) {
+            let state = if *ended {
+                "was written by a command that ended before its objects were stored"
+            } else {
+                "is written by a command that has not stored its objects yet"
+            };
+            return Err(StoreError::Local(format!(
+                "the operation {hex} {state}, so it is not published; remove the file {PENDING_DIR}/{hex} in the repo directory only when the store holds its commits"
+            )));
+        }
+        if let Ok(op) = pollster::block_on(store.read_operation(&id)) {
+            todo.extend(op.parents);
+        }
+    }
+    Ok(())
 }
 
 /// The time that an update of the op heads may spend on the remote: the upload of its operations,
@@ -700,19 +854,36 @@ impl MotteOpHeadsStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.dir);
+        let dir = self.dir.clone();
         within(deadline, move || {
             drain_legacy(&ctl, &repo, deadline)?;
-            put_ops(
+            refuse_pending_ops(&repo, std::slice::from_ref(&new_id))?;
+            let put = put_ops(
                 &ctl,
                 &repo,
                 &unstored_closure(&repo, &new_id)?,
                 Some(deadline),
-            )?;
+            );
+            if let Err(e) =
+                crate::ctl::join_background(deadline.saturating_duration_since(Instant::now()))
+            {
+                discard_unswapped_ops();
+                return Err(e);
+            }
+            settle_unswapped();
+            put?;
             let remote = match loaded {
                 Some(remote) => remote,
                 None => ctl.opheads(None)?,
             };
-            mirror_noting(&ctl, remote, &old, &[new], deadline, &sent)
+            mirror_noting(&ctl, remote, &old, &[new], deadline, &sent)?;
+            if let Some(now) = ctl.last_opheads() {
+                LOADED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(dir, now);
+            }
+            Ok(())
         })
     }
 }

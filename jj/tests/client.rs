@@ -304,3 +304,53 @@ fn a_batch_read_with_a_zero_limit_answers_every_blob_as_large() {
     let blob = c.put(Kind::Blob, b"x").unwrap();
     assert_eq!(c.get_many_blobs(&[blob], 0).unwrap(), [None]);
 }
+
+/// Catches a flush that takes its objects out of the deferred set before the daemon holds them, so
+/// that a read of one of them, while the flush goes on in the background, finds nothing. The daemon
+/// holds the answer of the flush until the test lets it go.
+#[test]
+fn an_object_that_a_flush_is_sending_stays_readable() {
+    let d = FakeDaemon::full();
+    d.state.lock().unwrap().hold_putbatch = true;
+    let c = std::sync::Arc::new(CtlClient::new(d.path()));
+    let id = c.put_deferred(Kind::Blob, b"in flight").unwrap();
+    let flushing = {
+        let c = c.clone();
+        std::thread::spawn(move || c.flush_deferred().unwrap())
+    };
+    while d.ops("putbatch") == 0 {
+        std::thread::yield_now();
+    }
+    d.state.lock().unwrap().objects.clear();
+    assert_eq!(c.get(&id).unwrap().1, b"in flight");
+    d.state.lock().unwrap().hold_putbatch = false;
+    flushing.join().unwrap();
+}
+
+/// Catches a wait for the flushes that forgets a flush when a caller gives up waiting: the end of
+/// the command must still wait for it, and a flush that failed must fail that wait.
+#[test]
+fn a_flush_in_the_background_stays_visible_to_every_waiter() {
+    use std::time::Duration;
+    let d = FakeDaemon::full();
+    d.state.lock().unwrap().hold_putbatch = true;
+    let c = CtlClient::new(d.path());
+    c.put_deferred(Kind::Blob, b"in flight").unwrap();
+    motte_jj::ctl::flush_in_background(d.path().to_owned());
+    while d.ops("putbatch") == 0 {
+        std::thread::yield_now();
+    }
+    for _ in 0..2 {
+        assert!(motte_jj::ctl::join_background(Duration::from_millis(50)).is_err());
+    }
+    d.state.lock().unwrap().hold_putbatch = false;
+    motte_jj::ctl::join_background(Duration::from_secs(10)).unwrap();
+    c.put_deferred(Kind::Blob, b"refused").unwrap();
+    d.state
+        .lock()
+        .unwrap()
+        .failing
+        .insert("putbatch".into(), "internal".into());
+    motte_jj::ctl::flush_in_background(d.path().to_owned());
+    assert!(motte_jj::ctl::join_background(Duration::from_secs(10)).is_err());
+}

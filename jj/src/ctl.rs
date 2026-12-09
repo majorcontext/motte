@@ -10,8 +10,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -252,10 +252,59 @@ type Step = Box<dyn FnOnce() + Send>;
 struct Batch {
     held: Held,
     steps: Vec<Step>,
+    /// The objects that a flush has taken and the daemon may not hold yet. They stay readable, and
+    /// the same lock covers both sets, so no read sees them in neither.
+    sending: Option<Arc<Held>>,
 }
 
 static DEFERRED: Mutex<BTreeMap<PathBuf, Batch>> = Mutex::new(BTreeMap::new());
 static FLUSHING: Mutex<()> = Mutex::new(());
+
+#[derive(Default)]
+struct Background {
+    pending: usize,
+    failed: Option<StoreError>,
+}
+
+static BACKGROUND: Mutex<Background> = Mutex::new(Background {
+    pending: 0,
+    failed: None,
+});
+static BACKGROUND_IDLE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Starts `flush_deferred` for the socket on its own thread, so that the caller goes on while the
+/// objects go up. Whoever swaps the op heads or ends the command calls `join_background`.
+pub fn flush_in_background(path: PathBuf) {
+    BACKGROUND.lock().unwrap().pending += 1;
+    std::thread::spawn(move || {
+        let done = std::panic::catch_unwind(|| CtlClient::new(path).flush_deferred())
+            .unwrap_or_else(|_| Err(StoreError::Local("an object flush panicked".into())));
+        let mut state = BACKGROUND.lock().unwrap();
+        state.pending -= 1;
+        if let Err(e) = done {
+            state.failed.get_or_insert(e);
+        }
+        BACKGROUND_IDLE.notify_all();
+    });
+}
+
+/// Waits at most `timeout` until no flush that `flush_in_background` started is running, and
+/// returns the first failure of those since the last call. A flush that is still running stays
+/// visible to every later caller.
+pub fn join_background(timeout: std::time::Duration) -> StoreResult<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut state = BACKGROUND.lock().unwrap();
+    while state.pending > 0 {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(StoreError::Local(
+                "the object flush did not finish in time".into(),
+            ));
+        }
+        state = BACKGROUND_IDLE.wait_timeout(state, left).unwrap().0;
+    }
+    state.failed.take().map_or(Ok(()), Err)
+}
 
 /// Drops what every socket defers, unsent. Only a caller that never lets a stored object name one
 /// of them may call it.
@@ -266,13 +315,22 @@ pub fn discard_deferred() {
 /// Sends what every socket still defers. A command runs it when it ends, so that no object that it
 /// wrote dies with the process when the command wrote no operation, which is what sends them
 /// otherwise. A failure is a warning, because the command has already reported its outcome.
-pub fn flush_all_deferred() {
+/// The wait of the end of a command for the flushes that it started.
+const END_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The failure of a flush that ran in the background fails the command, because it wrote an
+/// operation whose objects the daemon may lack; the caller discards the operations that no swap
+/// stored. A flush that is still running after `END_WAIT` holds the one flush lock, so no flush
+/// of the end runs then.
+pub fn flush_all_deferred() -> StoreResult<()> {
+    join_background(END_WAIT)?;
     let paths: Vec<PathBuf> = DEFERRED.lock().unwrap().keys().cloned().collect();
     for path in paths {
         if let Err(e) = CtlClient::new(&path).flush_deferred() {
             eprintln!("warning: cannot store the objects that this command wrote: {e}");
         }
     }
+    Ok(())
 }
 
 /// The most bytes and objects that one socket defers; past it an object goes to the daemon now.
@@ -957,22 +1015,32 @@ impl ObjectStore for CtlClient {
 
     fn flush_deferred(&self) -> StoreResult<()> {
         let _one_at_a_time = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-        let Batch { held, steps } = DEFERRED
-            .lock()
-            .unwrap()
-            .remove(&self.path)
-            .unwrap_or_default();
-        if !held.is_empty() {
+        let (held, steps) = {
+            let mut all = DEFERRED.lock().unwrap();
+            let batch = all.entry(self.path.clone()).or_default();
+            let held = Arc::new(std::mem::take(&mut batch.held));
+            batch.sending = Some(held.clone());
+            (held, std::mem::take(&mut batch.steps))
+        };
+        let sent = if held.is_empty() {
+            Ok(Vec::new())
+        } else {
             let objects: Vec<(Kind, &[u8])> =
                 held.iter().map(|(_, k, d)| (*k, d.as_slice())).collect();
-            if let Err(e) = self.put_many(&objects) {
-                let mut all = DEFERRED.lock().unwrap();
-                let back = all.entry(self.path.clone()).or_default();
-                back.held.extend(held);
-                back.steps.extend(steps);
-                return Err(e);
-            }
+            self.put_many(&objects)
+        };
+        let mut all = DEFERRED.lock().unwrap();
+        let batch = all.entry(self.path.clone()).or_default();
+        batch.sending = None;
+        if let Err(e) = sent {
+            batch.held.extend(held.iter().cloned());
+            batch.steps.extend(steps);
+            return Err(e);
         }
+        if batch.held.is_empty() && batch.steps.is_empty() {
+            all.remove(&self.path);
+        }
+        drop(all);
         steps.into_iter().for_each(|step| step());
         Ok(())
     }
@@ -1036,8 +1104,10 @@ impl ObjectStore for CtlClient {
 
     fn get(&self, id: &gix::ObjectId) -> StoreResult<(Kind, Vec<u8>)> {
         let held = DEFERRED.lock().unwrap().get(&self.path).and_then(|b| {
+            let sending = b.sending.iter().flat_map(|s| s.iter());
             b.held
                 .iter()
+                .chain(sending)
                 .find(|(i, _, _)| i == id)
                 .map(|(_, k, d)| (*k, d.clone()))
         });
