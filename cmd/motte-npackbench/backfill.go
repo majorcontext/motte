@@ -75,7 +75,7 @@ func Backfill(ctx context.Context, repo, work string, layers int, spec string) (
 		return nil, err
 	}
 	tipFiles := []gitPackFile{{pack: base + "-" + strings.TrimSpace(out) + ".pack", idx: base + "-" + strings.TrimSpace(out) + ".idx"}}
-	packs, tip, err := rangePacks(repo, filepath.Join(work, "git"), layers, 60)
+	packs, tip, err := rangePacks(repo, filepath.Join(work, "git"), "HEAD", layers, 60)
 	if err != nil {
 		return nil, err
 	}

@@ -47,12 +47,14 @@ type StoreStorage struct {
 	Fetched   int64 `json:"git_clone_pack_bytes"`
 	GitLayers int   `json:"git_layers"`
 	GitGraphs int   `json:"git_layers_with_graph"`
+	NatLayers int   `json:"native_layers"`
 }
 
 type storeWorld struct {
 	git, native store.Repo
 	name        string
 	layers      int
+	cur         int
 	sim         *SimBucket
 	meta        *sqlite.Store
 	d           *Dataset
@@ -84,6 +86,8 @@ func storeBench(args []string) error {
 	trace := fl.Bool("trace", false, "print the bucket reads of the first sample of each cell")
 	gcsName := fl.String("gcs", "", "a GCS bucket in place of the local file system, with no latency model")
 	keep := fl.Bool("keep", false, "keep the bucket, the meta store and the git packs of each layer count")
+	tail := fl.Int("tail", 0, "lands on a git import base in place of the layer counts, 0 for none")
+	tailPush := fl.Int("tail-push", 1, "lands in one native write of the tail")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
@@ -105,6 +109,12 @@ func storeBench(args []string) error {
 		if s != "" {
 			onlys[s] = true
 		}
+	}
+	if *tail > 0 {
+		if *tailPush <= 0 {
+			return errors.New("store: -tail-push must be positive")
+		}
+		return tailBench(ctx, buckets, rep, *name, *repo, *out, *tail, *tailPush, *seed, *n, *walks, onlys, skips, *trace, *keep)
 	}
 	for _, f := range strings.Split(*layerList, ",") {
 		layers, err := strconv.Atoi(f)
@@ -205,7 +215,7 @@ func newStoreWorld(ctx context.Context, buckets benchBuckets, name, repo, dir st
 	if err != nil {
 		return nil, err
 	}
-	w := &storeWorld{git: store.Repo{Prefix: "native", Path: fmt.Sprintf("repo_git_%s_%d", buckets.run, layers)}, native: store.Repo{Prefix: "native", Path: fmt.Sprintf("repo_npack_%s_%d", buckets.run, layers)}, name: name, layers: layers, sim: sim, meta: m, r: rand.New(rand.NewPCG(seed, 7)), seed: seed}
+	w := &storeWorld{git: store.Repo{Prefix: "native", Path: fmt.Sprintf("repo_git_%s_%d", buckets.run, layers)}, native: store.Repo{Prefix: "native", Path: fmt.Sprintf("repo_npack_%s_%d", buckets.run, layers)}, name: name, layers: layers, cur: layers, sim: sim, meta: m, r: rand.New(rand.NewPCG(seed, 7)), seed: seed}
 	keys := make([]string, layers)
 	rb, err := store.New(sim, m).RepoBucket(w.native)
 	if err != nil {
@@ -365,6 +375,9 @@ func (w *storeWorld) storage(ctx context.Context, repo string) (StoreStorage, er
 		if l.Graph != "" {
 			st.GitGraphs++
 		}
+	}
+	if st.NatLayers, err = w.nativeLayers(ctx); err != nil {
+		return st, err
 	}
 	for _, side := range []struct {
 		r   store.Repo
@@ -556,7 +569,7 @@ func (w *storeWorld) impl(side store.Repo) string {
 }
 
 func (w *storeWorld) cell(ctx context.Context, op storeOp, side store.Repo) (Cell, error) {
-	c := Cell{Dataset: w.name, Impl: w.impl(side), Op: op.name, Layers: w.layers, CurL: w.layers, State: op.state, Seed: w.seed}
+	c := Cell{Dataset: w.name, Impl: w.impl(side), Op: op.name, Layers: w.layers, CurL: w.cur, State: op.state, Seed: w.seed}
 	var ss []Sample
 	errs := 0
 	var shared *store.Service
@@ -614,7 +627,7 @@ func (w *storeWorld) cell(ctx context.Context, op storeOp, side store.Repo) (Cel
 }
 
 func (w *storeWorld) fetch(ctx context.Context, side store.Repo) (Cell, error) {
-	c := Cell{Dataset: w.name, Impl: w.impl(side), Op: "fetch", Layers: w.layers, CurL: w.layers, State: "cold", Seed: w.seed}
+	c := Cell{Dataset: w.name, Impl: w.impl(side), Op: "fetch", Layers: w.layers, CurL: w.cur, State: "cold", Seed: w.seed}
 	last := w.d.Objects[w.d.First[len(w.d.First)-1]:]
 	shas := make([]gitpack.SHA, 0, len(last))
 	for _, o := range last {

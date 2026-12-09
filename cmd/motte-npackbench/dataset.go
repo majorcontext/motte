@@ -84,8 +84,8 @@ func gitOut(dir string, stdin string, args ...string) (string, error) {
 	return string(out), nil
 }
 
-func rangePacks(repo, work string, layers, maxPackMiB int) ([][]gitPackFile, gitpack.SHA, error) {
-	out, err := gitOut(repo, "", "rev-list", "--first-parent", "--reverse", "HEAD")
+func rangePacks(repo, work, rev string, layers, maxPackMiB int) ([][]gitPackFile, gitpack.SHA, error) {
+	out, err := gitOut(repo, "", "rev-list", "--first-parent", "--reverse", rev)
 	if err != nil {
 		return nil, gitpack.SHA{}, err
 	}
@@ -219,7 +219,7 @@ func getAny(repo string, p *gitpack.Pack, s gitpack.SHA) (gitpack.Type, []byte, 
 }
 
 func BuildDataset(ctx context.Context, name, repo, work string, layers int, b bucket.Store, keyOf func(i int) string) (*Dataset, error) {
-	packs, tip, err := rangePacks(repo, filepath.Join(work, "git"), layers, 60)
+	packs, tip, err := rangePacks(repo, filepath.Join(work, "git"), "HEAD", layers, 60)
 	if err != nil {
 		return nil, err
 	}
