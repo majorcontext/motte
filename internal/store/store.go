@@ -1156,12 +1156,26 @@ func (s *Service) BlobsEachWith(ctx context.Context, repo Repo, shas []gitpack.S
 		}()
 		return done
 	}
-	cur := ahead(0)
+	first := 0
+	cur := ahead(1)
 	defer func() {
 		cancel()
 		<-cur
 	}()
-	for from := 0; from < len(shas); from += blobAhead {
+	if len(shas) > 0 {
+		t, d, err := v.getSized(ctx, shas[0], grow)
+		if err == nil && t != gitpack.Blob {
+			err = ErrInvalid
+		}
+		if err == nil {
+			err = fn(shas[0], d)
+		}
+		if err != nil {
+			return err
+		}
+		first = 1
+	}
+	for from := first; from < len(shas); from += blobAhead {
 		nxt := ahead(from + blobAhead)
 		<-cur
 		cur = nxt

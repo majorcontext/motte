@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -118,15 +119,17 @@ func TestBlobsEachWithReadsADeltaOfALargeBaseInItsTurn(t *testing.T) {
 	if err := w.svc.ImportPack(t.Context(), repo, hex.EncodeToString(id[:]), gitpack.BuildIdx(es, sum), pack); err != nil {
 		t.Fatal(err)
 	}
-	shas := append(append(append([]gitpack.SHA{}, w.have[:4]...), ss), w.have[4:]...)
-	var got [][]byte
-	pool := store.BlobPool{Workers: 4, Bytes: 1 << 20, Cost: func(n int64) int64 { return 3 * n }}
-	err := w.cold().BlobsEachWith(t.Context(), repo, shas, nil, pool, func(_ gitpack.SHA, data []byte) error {
-		got = append(got, data)
-		return nil
-	})
-	if err != nil || len(got) != len(shas) || !bytes.Equal(got[4], small) {
-		t.Errorf("%v, %d blobs, the delta read as %q, want %d blobs and %q", err, len(got), got[min(4, len(got)-1)], len(shas), small)
+	for _, pos := range []int{4, 0} {
+		shas := slices.Insert(slices.Clone(w.have), pos, ss)
+		var got [][]byte
+		pool := store.BlobPool{Workers: 4, Bytes: 1 << 20, Cost: func(n int64) int64 { return 3 * n }}
+		err := w.cold().BlobsEachWith(t.Context(), repo, shas, nil, pool, func(_ gitpack.SHA, data []byte) error {
+			got = append(got, data)
+			return nil
+		})
+		if err != nil || len(got) != len(shas) || !bytes.Equal(got[pos], small) {
+			t.Errorf("%v, %d blobs, the delta at %d read as %q, want %d blobs and %q", err, len(got), pos, got[min(pos, len(got)-1)], len(shas), small)
+		}
 	}
 }
 
@@ -231,4 +234,48 @@ func TestABlobStreamSharesTheLayerCacheByDefault(t *testing.T) {
 	if c := svc.CacheStats(); c.IndexResident == 0 || c.StreamBlockResident != 0 {
 		t.Errorf("a blob stream left %d bytes in the layer cache and %d in the stream block cache, want more and 0", c.IndexResident, c.StreamBlockResident)
 	}
+}
+
+// TestAStreamDeliversItsFirstBlobBeforeItsFirstWindowIsRead: the first frame of a stream waited for the read-ahead of the
+// whole window, so one slow read of the window held back a blob that was ready.
+func TestAStreamDeliversItsFirstBlobBeforeItsFirstWindowIsRead(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.push(1)
+	before := w.mem.keys()
+	w.push(4)
+	second := ""
+	for _, k := range w.mem.keys() {
+		if !slices.Contains(before, k) && strings.HasSuffix(k, ".pack") {
+			second = k
+		}
+	}
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		w.spy.hold = func(key string) chan struct{} {
+			if key == second {
+				return release
+			}
+			return nil
+		}
+		first, done := make(chan struct{}), make(chan error, 1)
+		var once sync.Once
+		go func() {
+			done <- svc.BlobsEach(t.Context(), repo, w.have, nil, func(gitpack.SHA, []byte) error {
+				once.Do(func() { close(first) })
+				return nil
+			})
+		}()
+		synctest.Wait()
+		select {
+		case <-first:
+		default:
+			t.Error("the first blob waited for the reads of the rest of its window")
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
