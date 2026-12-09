@@ -127,6 +127,9 @@ func roundtrip(args []string) error {
 			if err != nil {
 				return fmt.Errorf("open %s: %w", p.path, err)
 			}
+			if err := pk.CheckGraphCoverage(ctx); err != nil {
+				return fmt.Errorf("check %s: %w", p.path, err)
+			}
 			readers[i] = append(readers[i], pk)
 		}
 	}

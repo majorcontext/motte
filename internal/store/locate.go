@@ -46,20 +46,35 @@ func (v *view) rowsAt(i int, sha gitpack.SHA) bool {
 	return !bad
 }
 
-func (v *view) located(ctx context.Context, i int, h *layerH, sha gitpack.SHA) (npack.Entry, bool, error) {
+type lookup int
+
+const (
+	lookDirectory lookup = iota
+	lookLocated
+	lookAbsent
+)
+
+// located answers lookAbsent only from the graph's proof that the file holds no commit of that name; every other
+// doubt goes to the directory of the same layer.
+func (v *view) located(ctx context.Context, i int, h *layerH, sha gitpack.SHA) (npack.Entry, lookup, error) {
 	if may, err := h.nl.p.MayHold(ctx, sha); err != nil || !may {
-		return npack.Entry{}, false, v.s.nativeErr(err)
+		return npack.Entry{}, lookDirectory, v.s.nativeErr(err)
 	}
 	g, err := v.s.nativeGraph(ctx, v.prefix, v.layers[i])
 	switch {
 	case errors.Is(err, ErrNotFound), errors.Is(err, midx.ErrCorruptGraph):
 		v.noGraph.Store(graphID(v.layers[i]), true)
-		return npack.Entry{}, false, nil
+		return npack.Entry{}, lookDirectory, nil
 	case err != nil:
-		return npack.Entry{}, false, err
+		return npack.Entry{}, lookDirectory, err
 	}
-	e, ok := g.Locate(sha)
-	return e, ok, nil
+	if e, ok := g.Locate(sha); ok {
+		return e, lookLocated, nil
+	}
+	if g.HasLocations() && g.Absent(sha) {
+		return npack.Entry{}, lookAbsent, nil
+	}
+	return npack.Entry{}, lookDirectory, nil
 }
 
 func (v *view) placeLocated(ctx context.Context, shas []gitpack.SHA) ([]placed, error) {
@@ -75,11 +90,11 @@ next:
 			if err != nil {
 				return nil, err
 			}
-			e, ok, err := v.located(ctx, i, h, sha)
+			e, how, err := v.located(ctx, i, h, sha)
 			if err != nil {
 				return nil, err
 			}
-			if ok {
+			if how == lookLocated {
 				out = append(out, placed{sha: sha, nat: true, pk: midx.Pack{Key: h.entry.Key, Bytes: h.entry.Size}, ne: e})
 				continue next
 			}
@@ -89,7 +104,6 @@ next:
 	more, _, err := v.placeNamed(ctx, rest, true)
 	return append(out, more...), err
 }
-
 func (o *nativeObject) locatedBody(rec []byte) ([]byte, error) {
 	var d []byte
 	var err error

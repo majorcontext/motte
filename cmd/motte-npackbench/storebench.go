@@ -669,15 +669,15 @@ func (w *storeWorld) fetch(ctx context.Context, side store.Repo) (Cell, error) {
 }
 
 type WriteCell struct {
-	Impl      string   `json:"impl"`
-	Batch     string   `json:"batch"`
-	N         int      `json:"n"`
-	Objects   float64  `json:"objects_per_put"`
-	LatMS     Dist     `json:"latency_ms"`
-	CPUms     Dist     `json:"cpu_ms"`
-	Uploads   float64  `json:"uploads_per_put"`
-	Native    int64    `json:"native_writes"`
-	Fallbacks [4]int64 `json:"native_fallbacks"`
+	Impl      string                                  `json:"impl"`
+	Batch     string                                  `json:"batch"`
+	N         int                                     `json:"n"`
+	Objects   float64                                 `json:"objects_per_put"`
+	LatMS     Dist                                    `json:"latency_ms"`
+	CPUms     Dist                                    `json:"cpu_ms"`
+	Uploads   float64                                 `json:"uploads_per_put"`
+	Native    int64                                   `json:"native_writes"`
+	Fallbacks [len(store.NativeFallbackReasons)]int64 `json:"native_fallbacks"`
 }
 
 func writeRow(ctx context.Context, buckets benchBuckets, repo, dir string, lands, push int, seed uint64) ([]WriteCell, error) {

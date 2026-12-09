@@ -219,7 +219,23 @@ func (o *nativeObject) get(st *Stats) (gitpack.Type, []byte, error) {
 	if err != nil {
 		return 0, nil, o.at.v.s.nativeErr(err)
 	}
+	if o.e.Kind == gitpack.Commit && !o.e.Located {
+		o.uncovered()
+	}
 	return o.e.Kind, d, nil
+}
+
+// uncovered counts a commit that the cached graph of its file neither holds nor lists: a walk would skip the file
+// for it. It reads nothing.
+func (o *nativeObject) uncovered() {
+	l := o.at.v.layers[o.at.i]
+	if graphID(l) == "" {
+		return
+	}
+	g, ok := o.at.v.s.icache.get("cg|" + o.at.v.prefix + "/" + graphID(l))
+	if ok && g.(*npack.Graph).Absent(o.e.OID) {
+		o.at.v.s.nst.corruptions.Add(1)
+	}
 }
 
 func (o *nativeObject) concat() ([]byte, error) {
@@ -335,7 +351,11 @@ func (s *Service) putNativeObjects(ctx context.Context, repo Repo, objs []gitpac
 	}
 	defer release()
 	buf := bytes.NewBuffer(make([]byte, 0, plan.FileBytes()))
-	names, info, err := writeNative(buf, objs, npack.WriterOptions{Plan: &plan})
+	names, info, err := writeNative(buf, objs, npack.WriterOptions{Plan: &plan}, s.nedit)
+	if errors.Is(err, npack.ErrCoverage) {
+		s.logger.Error("store: a native file does not account for every commit; the write goes to git", "repo", repo.String())
+		return s.toGit(repo, fallbackCoverage)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -364,7 +384,9 @@ func nativeLoadNeed(info npack.Info) int64 {
 	return nativeFixedBytes + fences*int64(npack.DecodedFenceBytes) + info.FilterLen
 }
 
-func writeNative(buf *bytes.Buffer, objs []gitpack.Object, opt npack.WriterOptions) ([]gitpack.SHA, npack.Info, error) {
+// writeNative checks the file that it wrote before any caller uploads it: a commit that the graph neither holds nor
+// lists would make a walk skip the file.
+func writeNative(buf *bytes.Buffer, objs []gitpack.Object, opt npack.WriterOptions, edit func([]byte)) ([]gitpack.SHA, npack.Info, error) {
 	w := npack.NewWriter(buf, opt)
 	names := make([]gitpack.SHA, len(objs))
 	for i, o := range objs {
@@ -375,12 +397,25 @@ func writeNative(buf *bytes.Buffer, objs []gitpack.Object, opt npack.WriterOptio
 		names[i] = oid
 	}
 	info, err := w.Close()
-	return names, info, err
+	if err != nil {
+		return nil, npack.Info{}, err
+	}
+	if edit != nil {
+		edit(buf.Bytes())
+	}
+	p, err := npack.Open(context.Background(), npack.Bytes(buf.Bytes()), info.TrailerSHA256, npack.Options{})
+	if err == nil {
+		err = p.CheckGraphCoverage(context.Background())
+	}
+	if err != nil {
+		return nil, npack.Info{}, fmt.Errorf("%w: %w", npack.ErrCoverage, err)
+	}
+	return names, info, nil
 }
 
 func (s *Service) putNative(ctx context.Context, repo Repo, objs []gitpack.Object, opt npack.WriterOptions) (midx.Entry, error) {
 	var buf bytes.Buffer
-	_, info, err := writeNative(&buf, objs, opt)
+	_, info, err := writeNative(&buf, objs, opt, s.nedit)
 	if err != nil {
 		return midx.Entry{}, err
 	}
@@ -461,7 +496,7 @@ func (s *Service) nativeGraph(ctx context.Context, prefix string, e midx.Entry) 
 			s.nst.corruptions.Add(1)
 			return nil, midx.ErrCorruptGraph
 		}
-		if g.LocationsDamaged() {
+		if g.LocationsDamaged() || g.OmittedDamaged() {
 			s.nst.corruptions.Add(1)
 		}
 		s.idxBytes.Add(size)

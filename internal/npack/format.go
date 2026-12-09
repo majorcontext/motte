@@ -27,6 +27,7 @@ var (
 	ErrNotFound = errors.New("npack: object not found")
 	ErrDelta    = errors.New("npack: the file has a delta record, which this reader does not support")
 	ErrLocation = errors.New("npack: a commit location does not give its commit")
+	ErrCoverage = errors.New("npack: the graph does not account for every commit of the file")
 )
 
 type Rep uint8

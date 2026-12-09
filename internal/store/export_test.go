@@ -179,3 +179,6 @@ const WalkAheadCharge = walkAheadCharge
 func WithMemoryBudget(n int64) Option {
 	return func(s *Service) { s.budget = semaphore.NewWeighted(n) }
 }
+
+// WithNativeEdit changes each native file that s writes before s checks it, so a test can stand for a writer defect.
+func WithNativeEdit(f func([]byte)) Option { return func(s *Service) { s.nedit = f } }

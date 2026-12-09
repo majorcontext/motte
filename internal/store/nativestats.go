@@ -7,13 +7,14 @@ import (
 	"go.majorcontext.com/motte/internal/npack"
 )
 
-var NativeFallbackReasons = [...]string{"objects", "budget", "load", "cap"}
+var NativeFallbackReasons = [...]string{"objects", "budget", "load", "cap", "coverage"}
 
 const (
 	fallbackObjects = iota
 	fallbackBudget
 	fallbackLoad
 	fallbackCap
+	fallbackCoverage
 )
 
 type NativeStats struct {

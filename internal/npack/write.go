@@ -80,7 +80,7 @@ func (p *Plan) graphBytes() int64 {
 	if p.commits == 0 {
 		return 0
 	}
-	return graphHeader + (20+graphRecord+locationRow)*p.commits + 24*p.parents + 8 + 32
+	return graphHeader + (20+graphRecord+locationRow)*p.commits + 24*p.parents + 8 + 12 + 32
 }
 
 func (p *Plan) WriteBytes() int64 {
@@ -118,6 +118,7 @@ type Writer struct {
 	gen     func(gitpack.SHA) uint32
 	commits []midx.Commit
 	locs    []location
+	omitted []gitpack.SHA
 	filter  bool
 	graph   bool
 	err     error
@@ -183,6 +184,8 @@ func (w *Writer) Add(kind gitpack.Type, body []byte) (gitpack.SHA, error) {
 				l.stored |= zstdBit
 			}
 			w.commits, w.locs = append(w.commits, c), append(w.locs, l)
+		} else {
+			w.omitted = append(w.omitted, oid)
 		}
 	}
 	return oid, w.err
@@ -223,6 +226,9 @@ func (w *Writer) AddReader(kind gitpack.Type, size int64, r io.Reader) (gitpack.
 	oid := gitpack.SHA(h.Sum(w.dig[:0]))
 	if _, ok := w.seen[oid]; !ok {
 		w.record(Entry{OID: oid, Logical: uint64(size), Kind: kind, Rep: Concat}, recipe)
+		if kind == gitpack.Commit && w.graph && w.err == nil {
+			w.omitted = append(w.omitted, oid)
+		}
 	}
 	return oid, w.err
 }
@@ -306,7 +312,7 @@ func (w *Writer) Close() (Info, error) {
 	slices.SortFunc(w.entries, func(a, b Entry) int { return bytes.Compare(a.OID[:], b.OID[:]) })
 	var graphOff, graphLen, filterOff, filterLen uint64
 	if len(w.commits) > 0 {
-		if region := buildGraphWith(w.commits, w.locs, w.gen); region != nil {
+		if region := buildGraphWith(w.commits, w.locs, w.omitted, w.gen); region != nil {
 			graphOff, graphLen = w.off, uint64(len(region))
 			w.write(region)
 		}

@@ -22,6 +22,7 @@ const (
 	zstdBit     = 1 << 31
 	locationsID = 1
 	locationRow = 16
+	omittedID   = 2
 )
 
 type location struct {
@@ -40,6 +41,9 @@ type Graph struct {
 	edges   []byte
 	locs    []byte
 	locsBad bool
+	omit    []byte
+	omitOK  bool
+	omitBad bool
 	tail    int
 }
 
@@ -126,7 +130,7 @@ func generations(cs []midx.Commit, at map[midx.SHA]int, outside func(gitpack.SHA
 }
 
 func buildGraph(cs []midx.Commit, outside func(gitpack.SHA) uint32) []byte {
-	return buildGraphWith(cs, nil, outside)
+	return buildGraphWith(cs, nil, nil, outside)
 }
 
 type byName struct {
@@ -143,10 +147,13 @@ func (s byName) Swap(i, j int) {
 	}
 }
 
-func buildGraphWith(cs []midx.Commit, locs []location, outside func(gitpack.SHA) uint32) []byte {
+func buildGraphWith(cs []midx.Commit, locs []location, omitted []gitpack.SHA, outside func(gitpack.SHA) uint32) []byte {
 	if len(locs) != len(cs) {
 		locs = nil
 	}
+	omitted = slices.Clone(omitted)
+	slices.SortFunc(omitted, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
+	omitted = slices.Compact(omitted)
 	sort.Sort(byName{cs, locs})
 	at := make(map[midx.SHA]int, len(cs))
 	for i, c := range cs {
@@ -206,12 +213,12 @@ func buildGraphWith(cs []midx.Commit, locs []location, outside func(gitpack.SHA)
 		le.PutUint32(r[32:], p1)
 		le.PutUint32(r[36:], p2)
 	}
-	out := make([]byte, graphHeader, graphHeader+len(oids)+len(recs)+20*len(ext)+4*len(edges)+8+locationRow*len(locs)+32)
+	out := make([]byte, graphHeader, graphHeader+len(oids)+len(recs)+20*len(ext)+4*len(edges)+8+locationRow*len(locs)+12+20*len(omitted)+32)
 	le.PutUint32(out[0:], uint32(len(cs)))
 	le.PutUint32(out[4:], uint32(len(ext)))
 	le.PutUint32(out[8:], uint32(len(edges)))
 	if locs != nil {
-		le.PutUint32(out[12:], 1)
+		le.PutUint32(out[12:], 2)
 	}
 	out = append(out, oids...)
 	out = append(out, recs...)
@@ -225,6 +232,11 @@ func buildGraphWith(cs []midx.Commit, locs []location, outside func(gitpack.SHA)
 		out = le.AppendUint32(le.AppendUint32(out, locationsID), uint32(locationRow*len(locs)))
 		for _, l := range locs {
 			out = le.AppendUint32(le.AppendUint32(le.AppendUint64(out, l.off), l.stored), l.logical)
+		}
+		out = le.AppendUint32(le.AppendUint32(out, omittedID), uint32(4+20*len(omitted)))
+		out = le.AppendUint32(out, uint32(len(omitted)))
+		for _, o := range omitted {
+			out = append(out, o[:]...)
 		}
 	}
 	sum := sum256(out)
@@ -289,6 +301,13 @@ func parseGraphAt(b []byte, recEnd uint64, locate bool) (*Graph, error) {
 	if uint64(used) != e {
 		return nil, ErrCorrupt
 	}
+	if d, ok := extension(b[end:len(b)-32], x, omittedID); ok {
+		if validOmitted(d, g.oids) {
+			g.omit, g.omitOK = d[4:], true
+		} else {
+			g.omitBad = true
+		}
+	}
 	if locate {
 		if d, ok := extension(b[end:len(b)-32], x, locationsID); ok {
 			g.locs, g.locsBad = d, !validLocations(d, g.n, recEnd)
@@ -321,6 +340,13 @@ func validLocations(d []byte, n int, end uint64) bool {
 		}
 	}
 	return true
+}
+
+func validOmitted(d, oids []byte) bool {
+	if len(d) < 4 || uint64(len(d)) != 4+20*uint64(le.Uint32(d)) {
+		return false
+	}
+	return ascending(d[4:]) && disjoint(d[4:], oids)
 }
 
 func rowEntry(r []byte) Entry {
@@ -377,6 +403,26 @@ func (g *Graph) Bytes() int {
 }
 
 func (g *Graph) LocationsDamaged() bool { return g.locsBad }
+
+func (g *Graph) OmittedDamaged() bool { return g.omitBad }
+
+func (g *Graph) HasLocations() bool { return g.locs != nil }
+
+// Absent reports that the file holds no commit of that name: the graph lists the commits that it omits, and the
+// name is in neither. It says nothing of an object of another type.
+func (g *Graph) Absent(oid gitpack.SHA) bool {
+	if !g.omitOK {
+		return false
+	}
+	_, in := g.find(midx.SHA(oid))
+	return !in && !g.Omitted(oid)
+}
+
+func (g *Graph) Omitted(oid gitpack.SHA) bool {
+	n := len(g.omit) / 20
+	i := sort.Search(n, func(i int) bool { return bytes.Compare(g.omit[20*i:20*i+20], oid[:]) >= 0 })
+	return i < n && bytes.Equal(g.omit[20*i:20*i+20], oid[:])
+}
 
 // Locate gives an entry with no record sum: only DecodeLocated and LocatedBody may read it.
 func (g *Graph) Locate(oid gitpack.SHA) (Entry, bool) {

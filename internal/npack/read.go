@@ -12,6 +12,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/midx"
 )
 
 const OpenRead = 32 << 10
@@ -430,4 +431,46 @@ func frameEnd(rec []byte, h zstd.Header) int {
 		at += 4
 	}
 	return at
+}
+
+// CheckGraphCoverage checks that every commit of a file whose graph lists its omitted commits is in the graph or on
+// the list, and in only one: a walk skips a file for a commit that is in neither. A file that makes no such claim
+// passes.
+func (p *Pack) CheckGraphCoverage(ctx context.Context) error {
+	if p.graphLen == 0 {
+		return nil
+	}
+	b, err := read(ctx, p.src, int64(p.graphOff), int64(p.graphLen))
+	if err != nil {
+		return err
+	}
+	g, err := parseGraphIn(b, p.recordEnd)
+	switch {
+	case err != nil:
+		return err
+	case g.omitBad:
+		return ErrCoverage
+	case !g.omitOK:
+		return nil
+	}
+	commits := 0
+	for i := range p.fences {
+		es, err := p.page(ctx, i)
+		if err != nil {
+			return err
+		}
+		for _, e := range es {
+			if e.Kind != gitpack.Commit {
+				continue
+			}
+			commits++
+			if _, in := g.find(midx.SHA(e.OID)); in == g.Omitted(e.OID) {
+				return ErrCoverage
+			}
+		}
+	}
+	if commits != g.n+len(g.omit)/20 {
+		return ErrCoverage
+	}
+	return nil
 }

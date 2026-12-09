@@ -169,6 +169,7 @@ type Service struct {
 	nload      *semaphore.Weighted
 	nloadMax   int64
 	nwrites    func(Repo) bool
+	nedit      func([]byte)
 	ncap       int
 	warmChunk  int
 	wcache     *clockCache
@@ -739,20 +740,31 @@ func (s *Service) view(ctx context.Context, repo Repo) (*view, error) {
 
 // locate returns the object sha of the newest layer that holds it. A layer costs at most one block read.
 func (v *view) locate(ctx context.Context, sha gitpack.SHA) (object, error) {
+	return v.locateFrom(ctx, sha, v.walk != nil)
+}
+
+// locateFrom with rows may skip a layer that proves it holds no commit of the name; a name that no layer then
+// resolves is looked up again without rows, because a skip says nothing of an object of another type.
+func (v *view) locateFrom(ctx context.Context, sha gitpack.SHA, rows bool) (object, error) {
 	st := statsFrom(ctx)
+	skipped := false
 	for i := len(v.layers) - 1; i >= 0; i-- {
 		st.layer()
 		h, err := v.handle(ctx, i)
 		if err != nil {
 			return nil, err
 		}
-		if v.rowsAt(i, sha) {
-			e, ok, err := v.located(ctx, i, h, sha)
+		if rows && v.rowsAt(i, sha) {
+			e, how, err := v.located(ctx, i, h, sha)
 			if err != nil {
 				return nil, err
 			}
-			if ok {
+			switch how {
+			case lookLocated:
 				return &nativeObject{ctx: ctx, at: layerAt{v, i, h}, p: h.nl.p, e: e}, nil
+			case lookAbsent:
+				skipped = true
+				continue
 			}
 		}
 		o, ok, err := h.rd.find(ctx, layerAt{v, i, h}, sha)
@@ -762,6 +774,9 @@ func (v *view) locate(ctx context.Context, sha gitpack.SHA) (object, error) {
 		if ok {
 			return o, nil
 		}
+	}
+	if skipped {
+		return v.locateFrom(ctx, sha, false)
 	}
 	return nil, ErrNotFound
 }
