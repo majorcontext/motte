@@ -605,3 +605,45 @@ func TestAReaderOfABlobInAStalledBatchReadsItAlone(t *testing.T) {
 		}
 	})
 }
+
+// TestAMissWithNoSlotLeftStillReturnsAtItsOwnBlob: batches that stall in the background must not hold back a later miss,
+// which takes the slot of its own, and a third miss with no slot reads its blob alone.
+func TestAMissWithNoSlotLeftStillReturnsAtItsOwnBlob(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		st := &stallStream{release: make(chan struct{}), blobs: map[gitpack.SHA][]byte{}}
+		c := store.NewCache(st, t.TempDir())
+		if err := c.UseSegments(); err != nil {
+			t.Fatal(err)
+		}
+		c.Pipeline = 0
+		for _, g := range []string{"a", "b", "c"} {
+			var es []store.Entry
+			for _, n := range []string{"0", "1", "2"} {
+				sha := gitpack.Hash(gitpack.Blob, []byte(g+n))
+				st.blobs[sha] = []byte(g + n)
+				es = append(es, store.Entry{Mode: 0o100644, SHA: sha, Size: 2})
+			}
+			returned := make(chan error, 1)
+			go func() {
+				_, err := c.Blob(t.Context(), es[0], func(yield func(store.Entry) bool) { _ = yield(es[1]) && yield(es[2]) })
+				returned <- err
+			}()
+			synctest.Wait()
+			select {
+			case err := <-returned:
+				if err != nil {
+					t.Fatal(err)
+				}
+			default:
+				t.Fatalf("the read of the blob of miss %s waited for its batch", g)
+			}
+		}
+		if own, lone := c.OwnSlotUses.Load(), c.LoneReads.Load(); own != 1 || lone != 1 {
+			t.Errorf("own slot uses %d and lone reads %d, want 1 and 1", own, lone)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

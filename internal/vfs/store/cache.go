@@ -41,6 +41,7 @@ type Cache struct {
 	bgOnce   sync.Once
 	bgWG     sync.WaitGroup
 	bg       chan struct{}
+	own      chan struct{}
 	singles  atomic.Int32
 	stop     chan struct{}
 
@@ -53,6 +54,7 @@ type Cache struct {
 
 	BlobHits, BlobMisses, TreeMisses, TreeHits atomic.Int64
 	ReadAheadFills                             atomic.Int64
+	OwnSlotUses, LoneReads                     atomic.Int64
 	// Tel carries the correlation attributes of the spans of this cache.
 	Tel tel.Telemetry
 }
@@ -357,10 +359,26 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 				*bytes += e.Size
 			}
 		}
-		take(&batch, chs, &bytes)
+		detach := e.Size <= gitpack.MaxObjectBytes && !c.closed.Load()
+		var slot chan struct{}
+		if detach {
+			slot = c.acquireOwner()
+		}
+		if slot != nil || !detach {
+			take(&batch, chs, &bytes)
+		} else if len(cands) > 0 {
+			c.LoneReads.Add(1)
+		}
 		var res chan error
-		if len(batch) > 1 && e.Size <= gitpack.MaxObjectBytes && !c.closed.Load() && c.acquireBackground() {
-			res = make(chan error, 1)
+		if slot != nil {
+			if len(batch) > 1 {
+				res = make(chan error, 1)
+				if slot == c.own {
+					c.OwnSlotUses.Add(1)
+				}
+			} else {
+				<-slot
+			}
 		}
 		if e.Size <= gitpack.MaxObjectBytes && !c.closed.Load() {
 			for range c.Pipeline {
@@ -374,13 +392,13 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 					break
 				}
 				c.bgWG.Add(1)
-				go c.fetchBackground(ctx, more, mchs, mbytes, nil)
+				go c.fetchBackground(ctx, more, mchs, mbytes, c.bg, nil)
 			}
 		}
 		own := chs[s]
 		if res != nil {
 			c.bgWG.Add(1)
-			go c.fetchBackground(ctx, batch, chs, bytes, res)
+			go c.fetchBackground(ctx, batch, chs, bytes, slot, res)
 		}
 		c.mu.Unlock()
 
@@ -497,8 +515,23 @@ func (c *Cache) finish(chs map[gitpack.SHA]chan struct{}, batch []gitpack.SHA, n
 func (c *Cache) initBackground() {
 	c.bgOnce.Do(func() {
 		c.bg = make(chan struct{}, max(c.Pipeline, 0)+1)
+		c.own = make(chan struct{}, 1)
 		c.stop = make(chan struct{})
 	})
+}
+
+// acquireOwner returns the slot for the batch of a miss: the slot that only misses use, else a background slot, else nil.
+func (c *Cache) acquireOwner() chan struct{} {
+	c.initBackground()
+	select {
+	case c.own <- struct{}{}:
+		return c.own
+	default:
+	}
+	if c.acquireBackground() {
+		return c.bg
+	}
+	return nil
 }
 
 func (c *Cache) acquireBackground() bool {
@@ -512,9 +545,9 @@ func (c *Cache) acquireBackground() bool {
 }
 
 // fetchBackground outlives the request of the miss, so only Close ends it.
-func (c *Cache) fetchBackground(req context.Context, batch []gitpack.SHA, chs map[gitpack.SHA]chan struct{}, bytes int64, own chan<- error) {
+func (c *Cache) fetchBackground(req context.Context, batch []gitpack.SHA, chs map[gitpack.SHA]chan struct{}, bytes int64, slot chan struct{}, own chan<- error) {
 	defer c.bgWG.Done()
-	defer func() { <-c.bg }()
+	defer func() { <-slot }()
 	ctx, cancel := context.WithCancel(context.WithoutCancel(req))
 	defer cancel()
 	done := make(chan struct{})
