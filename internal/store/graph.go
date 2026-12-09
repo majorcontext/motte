@@ -367,7 +367,7 @@ func graphBytes(layers []midx.Entry) int64 {
 	return n
 }
 
-// maxGraphWorkingBytes bounds the graph files that one lookup considers, which is four fifths of the layer cache: graphs
+// maxGraphWorkingBytes bounds the graph files that one lookup considers, which is two thirds of the layer cache: graphs
 // that cannot all stay in the cache would evict each other at each lookup.
 const maxGraphWorkingBytes = 64 << 20
 

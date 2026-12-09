@@ -248,10 +248,10 @@ func withStream(ctx context.Context) context.Context {
 	return context.WithValue(ctx, streamKey{}, true)
 }
 
-// blockCache is the cache that keeps the blocks that the request reads: the stream block cache for a blob stream, the
-// layer cache otherwise.
+// blockCache is the cache that keeps the blocks that the request reads: the stream block cache for a blob stream when it
+// has a bound, the layer cache otherwise.
 func (s *Service) blockCache(ctx context.Context) *clockCache {
-	if ctx.Value(streamKey{}) != nil {
+	if s.scache.max > 0 && ctx.Value(streamKey{}) != nil {
 		return s.scache
 	}
 	return s.icache

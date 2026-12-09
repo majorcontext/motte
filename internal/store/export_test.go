@@ -236,3 +236,5 @@ func WithNativeEdit(f func([]byte)) Option { return func(s *Service) { s.nedit =
 
 const MidxBlockBytes = midx.BlockRecords * midx.RecordSize
 const BlockTimeout = blockTimeout
+
+func SetStreamBlockBytes(s *Service, n int64) { s.scache = newClockCache(n) }

@@ -183,6 +183,7 @@ func TestABlobStreamKeepsItsBlocksOutOfTheLayerCache(t *testing.T) {
 		w.push(192)
 	}
 	svc := w.cold()
+	store.SetStreamBlockBytes(svc, 16<<20)
 	if _, blocks, _, _, err := store.DirBlocks(svc, repo, w.have); err != nil || blocks < 2 {
 		t.Fatalf("directory layer of %d blocks, %v: the test needs blocks", blocks, err)
 	}
@@ -212,5 +213,22 @@ func TestABlobStreamNamesTheCauseOfEachRangeRead(t *testing.T) {
 	}
 	if a["prefetch_reads"] == 0 || a["packs_touched"] == 0 || a["prefetch_reads"]+a["demand_reads"]+a["miss_reads"]+a["base_reads"] != a["range_reads"] {
 		t.Errorf("range reads %d by cause %v, want them all named and some by prefetch", a["range_reads"], a)
+	}
+}
+
+func TestABlobStreamSharesTheLayerCacheByDefault(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	store.SetTailLimits(w.svc, 3, 3)
+	for range 3 {
+		w.push(192)
+	}
+	svc := w.cold()
+	store.DropLayers(svc)
+	if err := svc.BlobsEach(t.Context(), repo, w.have, func(int64) error { return nil }, func(gitpack.SHA, []byte) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if c := svc.CacheStats(); c.IndexResident == 0 || c.StreamBlockResident != 0 {
+		t.Errorf("a blob stream left %d bytes in the layer cache and %d in the stream block cache, want more and 0", c.IndexResident, c.StreamBlockResident)
 	}
 }

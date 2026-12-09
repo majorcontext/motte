@@ -64,10 +64,11 @@ const (
 	maxOpenBytes = 256 << 20
 	// maxIndexBytes is the memory of the layer cache: blocks of records, graphs, sizes and the handles that are larger
 	// than maxHandleBytes.
-	maxIndexBytes = 80 << 20
-	// maxStreamBlockBytes is the memory of the stream block cache: the blocks that blob streams read. Apart from
-	// maxIndexBytes, because a stream reads each block once and would otherwise evict the blocks that lookups reuse.
-	maxStreamBlockBytes = 16 << 20
+	maxIndexBytes = 96 << 20
+	// maxStreamBlockBytes is the memory of the stream block cache: the blocks that blob streams read, apart from the
+	// layer cache. At 0, the streams keep their blocks in the layer cache: a fixed bound below what a burst of
+	// concurrent streams reads makes each stream read its evicted blocks again.
+	maxStreamBlockBytes = 0
 	// maxHandleBytes is the memory of the handle cache: layer directories, index layers and native layers. Apart from
 	// maxIndexBytes, because a request that reads many blocks once would otherwise evict the handles that every lookup
 	// needs.
