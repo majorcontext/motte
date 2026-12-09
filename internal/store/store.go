@@ -1020,7 +1020,9 @@ func (r *Reader) fetchFound(ctx context.Context, found []placed, whole bool, wor
 	for pk, es := range native {
 		key := r.v.prefix + "/" + pk.Key
 		b := &packReader{svc: r.v.s, st: r.v.s.st, key: key, size: pk.Bytes}
-		for _, run := range r.v.ahead.planNative(key, es) {
+		runs, skipped := r.v.ahead.planNative(key, es)
+		r.v.s.nst.aheadSkipped.Add(int64(skipped))
+		for _, run := range runs {
 			if r.flight.Acquire(ctx, run.end-run.start) != nil {
 				break
 			}

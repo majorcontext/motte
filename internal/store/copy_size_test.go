@@ -23,11 +23,12 @@ func TestTheCopyPlanFitsTheBytesThatTheFetchReservesForEachObject(t *testing.T) 
 		t.Errorf("native entries %v: each batch must take its own entries and no more", ents)
 	}
 	var planned int64
-	for _, run := range new(aheadBuf).planNative("k", []npack.Entry{{Offset: 16, Stored: 9e5}, {Offset: 900016, Stored: 9e5}, {Offset: 1800016, Stored: 9e5}}) {
+	runs, skipped := new(aheadBuf).planNative("k", []npack.Entry{{Offset: 16, Stored: 9e5}, {Offset: 900016, Stored: 9e5}, {Offset: 1800016, Stored: 9e5}})
+	for _, run := range runs {
 		planned += run.end - run.start
 	}
-	if planned > maxSpanBytes/2 {
-		t.Errorf("a read ahead planned %d bytes of one file, more than %d", planned, maxSpanBytes/2)
+	if planned > maxSpanBytes/2 || len(runs)+skipped != 3 {
+		t.Errorf("a read ahead planned %d bytes of one file in %d runs and left out %d entries, want at most %d bytes and every entry planned or left out", planned, len(runs), skipped, maxSpanBytes/2)
 	}
 	if got := unsafe.Sizeof(copyRun{}); got != 48 {
 		t.Errorf("copyRun takes %d bytes, the reservation of the pack write counts 48", got)

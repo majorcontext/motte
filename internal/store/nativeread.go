@@ -13,7 +13,7 @@ type nativeRun struct {
 	recs       []npack.Entry
 }
 
-func (a *aheadBuf) planNative(key string, es []npack.Entry) []nativeRun {
+func (a *aheadBuf) planNative(key string, es []npack.Entry) ([]nativeRun, int) {
 	es = slices.DeleteFunc(es, func(e npack.Entry) bool {
 		return e.Stored == 0 || a.coverKey(key, int64(e.Offset), int64(e.Offset+e.Stored)) != nil
 	})
@@ -27,13 +27,13 @@ func (a *aheadBuf) planNative(key string, es []npack.Entry) []nativeRun {
 			end = max(end, int64(es[j].Offset+es[j].Stored))
 		}
 		if end-start > budget {
-			break
+			return runs, len(es) - i
 		}
 		runs = append(runs, nativeRun{start, end, es[i:j]})
 		budget -= end - start
 		i = j
 	}
-	return runs
+	return runs, 0
 }
 
 func keepRecords(a *aheadBuf, key string, run nativeRun, d []byte) {
