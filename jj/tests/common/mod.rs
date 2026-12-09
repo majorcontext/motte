@@ -110,6 +110,8 @@ pub struct State {
     pub putbatches_waiting: usize,
     /// A `putbatch` waits, up to ten seconds, until a test clears this.
     pub hold_putbatch: bool,
+    /// The first putbatch requests that a held daemon lets pass before it holds the next.
+    pub pass_putbatches: usize,
     /// A `putop` waits, up to ten seconds, until a test clears this.
     pub hold_putop: bool,
     /// The `putop` requests and the op-heads swaps that arrived while a `putbatch` waited.
@@ -671,7 +673,7 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
         }
         let rs = reply(&mut st, &line, &mut uploads);
         let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
-        note_overlap(&mut st, &request);
+        let batch_held = note_overlap(&mut st, &request);
         let read = request["op"]
             .as_str()
             .filter(|op| matches!(*op, "get" | "getop" | "getbatch"))
@@ -712,8 +714,7 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
             hold_while(&state, |st| st.hold_putop);
             st = state.lock().unwrap();
         }
-        let delay = (st.delay_putbatch_ms > 0 || st.hold_putbatch) && request["op"] == "putbatch";
-        if delay {
+        if batch_held {
             let ms = st.delay_putbatch_ms;
             drop(st);
             wait_putbatch(&state, ms);
@@ -748,7 +749,7 @@ fn hold_while(state: &Mutex<State>, held: impl Fn(&State) -> bool) {
     }
 }
 
-fn note_overlap(st: &mut State, request: &Value) {
+fn note_overlap(st: &mut State, request: &Value) -> bool {
     let waiting = st.putbatches_waiting > 0;
     match request["op"].as_str() {
         Some("putop") if waiting => st.putops_during_putbatch += 1,
@@ -758,10 +759,16 @@ fn note_overlap(st: &mut State, request: &Value) {
             st.swaps_during_putbatch += 1;
         }
         Some("putbatch") if st.delay_putbatch_ms > 0 || st.hold_putbatch => {
+            if st.delay_putbatch_ms == 0 && st.pass_putbatches > 0 {
+                st.pass_putbatches -= 1;
+                return false;
+            }
             st.putbatches_waiting += 1;
+            return true;
         }
         _ => {}
     }
+    false
 }
 
 fn hold_get<'a>(state: &'a Mutex<State>, mut st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {

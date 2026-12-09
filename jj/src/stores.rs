@@ -1185,8 +1185,7 @@ impl OpHeadsStore for MotteOpHeadsStore {
         let snapshot = self.is_snapshot(new_id);
         match gate.pending.take() {
             Some(d) if d.dir == self.dir && old_ids == [d.new.clone()] => {
-                self.apply(&d.old, &d.new, new_id)?;
-                self.apply(old_ids, new_id, new_id)
+                self.apply(&d.old, new_id, new_id)
             }
             Some(d) => {
                 self.apply(&d.old, &d.new, &d.new)?;

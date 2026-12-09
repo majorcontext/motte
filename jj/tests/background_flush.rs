@@ -47,15 +47,25 @@ fn describe(f: &Fixture, ws: &Workspace, extra: &[&str]) -> std::process::Child 
 #[test]
 fn the_objects_go_up_with_the_operations_and_the_swap_waits_for_them() {
     let (f, ws) = started();
-    {
+    let puts = {
         let mut st = f.daemon.state.lock().unwrap();
         st.hold_putbatch = true;
+        st.pass_putbatches = 1;
         st.hold_putop = true;
-    }
-    let mut child = describe(&f, &ws, &[]);
-    until(&f, "an op put and the objects at the daemon", |st| {
-        st.putbatches_waiting >= 1 && st.ops.get("putop").copied().unwrap_or(0) >= 1
-    });
+        st.ops.get("putop").copied().unwrap_or(0)
+    };
+    let mut child = f.command(
+        &ws.mount,
+        &["describe", "-m", "x"],
+        &[("MOTTE_JJ_DEFER_BOUND_MS", "600000")],
+    );
+    child.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = child.spawn().unwrap();
+    until(
+        &f,
+        "a new op put and the objects of the command at the daemon",
+        |st| st.putbatches_waiting >= 1 && st.ops.get("putop").copied().unwrap_or(0) > puts,
+    );
     f.daemon.state.lock().unwrap().hold_putop = false;
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
@@ -143,15 +153,16 @@ fn a_refused_flush_fails_the_command_and_leaves_no_operation() {
 /// Catches a command that writes two operations and reads the remote op heads again for the second,
 /// although its own swap answered them.
 #[test]
-fn the_second_update_of_a_command_reuses_the_answer_of_the_first_swap() {
+fn a_command_that_writes_two_operations_reads_the_remote_heads_once_and_swaps_once() {
     let (f, ws) = started();
-    f.jj(&ws.mount, &["describe", "-m", "x"]);
+    f.jj_env(
+        &ws.mount,
+        &["describe", "-m", "x"],
+        &[("MOTTE_JJ_DEFER_BOUND_MS", "600000")],
+    );
     let log = f.daemon.state.lock().unwrap().log.clone();
     let reads = log.iter().filter(|o| *o == "opheads").count();
-    assert_eq!(
-        reads, 3,
-        "one read, then one swap for each of the two operations"
-    );
+    assert_eq!(reads, 2, "one read, then one swap for the two operations");
 }
 
 /// Catches a command that dies while its objects are on their way and leaves an operation that a
@@ -193,9 +204,9 @@ fn an_operation_whose_writer_still_sends_its_objects_is_not_published() {
 }
 
 /// Catches a command that publishes its snapshot operation before it has written its own
-/// operation, which makes a second block of uploads wait behind the first swap.
+/// operation: the second block of uploads waits behind the first swap, and the command swaps twice.
 #[test]
-fn both_operations_of_a_command_go_up_before_either_swap() {
+fn both_operations_of_a_command_go_up_before_their_one_swap() {
     let (f, ws) = started();
     let (ok, text) = f.jj_try(
         &ws.mount,
@@ -205,14 +216,11 @@ fn both_operations_of_a_command_go_up_before_either_swap() {
     assert!(ok, "{text}");
     let log = f.daemon.state.lock().unwrap().log.clone();
     let last_put = log.iter().rposition(|o| o == "putop").unwrap();
-    let swaps = log
-        .iter()
-        .skip(last_put)
-        .filter(|o| *o == "opheads")
-        .count();
-    assert_eq!(
-        swaps, 2,
-        "a swap came before the last operation was stored: {log:?}"
+    let first_swap = log.iter().rposition(|o| o == "opheads").unwrap();
+    let all = log.iter().filter(|o| *o == "opheads").count();
+    assert!(
+        last_put < first_swap && all == 2,
+        "one read and one swap after every operation was stored: {log:?}"
     );
 }
 
@@ -422,4 +430,60 @@ fn a_publication_that_the_timer_failed_fails_the_command() {
     std::fs::write(&gate, "").unwrap();
     assert!(!child.wait().unwrap().success());
     assert_eq!(f.daemon.state.lock().unwrap().swaps, before);
+}
+
+fn held_chain(f: &Fixture, ws: &Workspace) -> std::process::Child {
+    let puts = {
+        let mut st = f.daemon.state.lock().unwrap();
+        st.hold_putop = true;
+        st.ops.get("putop").copied().unwrap_or(0)
+    };
+    let mut cmd = f.command(
+        &ws.mount,
+        &["describe", "-m", "x"],
+        &[("MOTTE_JJ_DEFER_BOUND_MS", "600000")],
+    );
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let child = cmd.spawn().unwrap();
+    until(f, "the operations at the daemon before the swap", |st| {
+        st.ops.get("putop").copied().unwrap_or(0) > puts
+    });
+    child
+}
+
+/// Catches a single swap that names the generation of the read at the start of the command and
+/// fails the command when the claim moved while the operations were going up.
+#[test]
+fn the_one_swap_of_a_command_survives_a_claim_that_moved_before_it() {
+    let (f, ws) = started();
+    let before = f.daemon.state.lock().unwrap().swaps;
+    let mut child = held_chain(&f, &ws);
+    {
+        let mut st = f.daemon.state.lock().unwrap();
+        let (generation, heads) = st.opheads.clone().unwrap();
+        st.opheads = Some((generation + 1, heads));
+        st.hold_putop = false;
+    }
+    assert!(child.wait().unwrap().success());
+    let st = f.daemon.state.lock().unwrap();
+    assert_eq!(st.opheads.as_ref().unwrap().1.len(), 1, "{:?}", st.opheads);
+    assert_eq!(st.swaps - before, 1);
+}
+
+/// Catches a retry after the one swap whose answer was lost that swaps again or fails the command.
+#[test]
+fn a_lost_answer_of_the_one_swap_leaves_one_head_and_a_command_that_succeeds() {
+    let (f, ws) = started();
+    let before = f.daemon.state.lock().unwrap().swaps;
+    let mut child = held_chain(&f, &ws);
+    {
+        let mut st = f.daemon.state.lock().unwrap();
+        st.lose_answer_of = Some("opheads".into());
+        st.hold_putop = false;
+    }
+    assert!(child.wait().unwrap().success());
+    let st = f.daemon.state.lock().unwrap();
+    assert_eq!(st.opheads.as_ref().unwrap().1.len(), 1, "{:?}", st.opheads);
+    assert!(st.swapped_unstored.is_empty(), "{:?}", st.swapped_unstored);
+    assert_eq!(st.swaps - before, 1);
 }
