@@ -68,7 +68,7 @@ func findGit(ctx context.Context, at layerAt, g gitLayer, sha gitpack.SHA) (obje
 	}
 	e := v.s.openPack(v.prefix, h.packs[ord], h.entry.Class == midx.ClassMeta)
 	o := &gitObject{sha: sha, e: e, off: off}
-	o.p = e.p.Bind(reqReader{b: e.b, ctx: ctx, ahead: v.ahead, window: v.window}).WithLookup(func(name gitpack.SHA) (int64, bool) {
+	o.p = e.p.Bind(reqReader{b: e.b, ctx: ctx, ahead: v.ahead, own: off, window: v.window}).WithLookup(func(name gitpack.SHA) (int64, bool) {
 		_, off, ok, err := g.lookup(ctx, v.s, h, name, ord)
 		if err != nil {
 			o.be.err.Store(&err)

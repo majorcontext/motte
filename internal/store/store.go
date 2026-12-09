@@ -672,7 +672,7 @@ func (s *Service) openPack(prefix string, ref midx.Pack, meta bool) *openPack {
 	s.mu.Unlock()
 	s.misses.Add(1)
 	br := &packReader{svc: s, st: s.st, key: prefix + "/" + ref.FileKey(), size: ref.Bytes}
-	e := &openPack{meta: meta, b: br, p: gitpack.NewAt(reqReader{b: br, ctx: context.Background()})}
+	e := &openPack{meta: meta, b: br, p: gitpack.NewAt(reqReader{b: br, ctx: context.Background(), own: -1})}
 	br.changed = func() { s.recharge(e) }
 	e.p.OnCacheChange(func() { s.recharge(e) })
 	s.mu.Lock()
@@ -850,7 +850,10 @@ func (v *view) prepare(ctx context.Context, sha gitpack.SHA, sized bool) *prepar
 		pr.cached, pr.t, pr.data, pr.size = true, t, d, int64(len(d))
 		return pr
 	}
-	if pr.obj, pr.err = v.locate(ctx, sha); pr.err == nil && sized {
+	start := v.s.clk.Now()
+	pr.obj, pr.err = v.locate(ctx, sha)
+	statsFrom(ctx).probe(v.s.clk.Since(start))
+	if pr.err == nil && sized {
 		pr.size, pr.err = pr.obj.footprint()
 	}
 	return pr
@@ -972,7 +975,9 @@ func (r *Reader) prefetch(ctx context.Context, shas []gitpack.SHA, whole bool, w
 	slices.SortFunc(sorted, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
 	sorted = slices.Compact(sorted)
 	sorted = slices.DeleteFunc(sorted, func(sha gitpack.SHA) bool { _, _, ok := r.v.s.cached(r.v.prefix, sha, r.v.before); return ok })
+	start := r.v.s.clk.Now()
 	found, _, _ := r.v.placeNamed(ctx, sorted, true)
+	statsFrom(ctx).probe(r.v.s.clk.Since(start))
 	r.fetchFound(ctx, found, whole, workers)
 }
 
@@ -980,11 +985,13 @@ func (r *Reader) prefetchKept(ctx context.Context, shas []gitpack.SHA) map[gitpa
 	sorted := slices.Clone(shas)
 	slices.SortFunc(sorted, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
 	var found []placed
+	start := r.v.s.clk.Now()
 	if r.v.walk != nil {
 		found, _ = r.v.placeLocated(ctx, sorted)
 	} else {
 		found, _, _ = r.v.placeNamed(ctx, sorted, true)
 	}
+	statsFrom(ctx).probe(r.v.s.clk.Since(start))
 	r.fetchFound(ctx, found, true, readWorkers)
 	kept := make(map[gitpack.SHA]bool, len(found))
 	for _, p := range found {
@@ -996,6 +1003,7 @@ func (r *Reader) prefetchKept(ctx context.Context, shas []gitpack.SHA) map[gitpa
 }
 
 func (r *Reader) fetchFound(ctx context.Context, found []placed, whole bool, workers int) {
+	ctx = withCause(ctx, causePrefetch)
 	byPack := map[*openPack][]int64{}
 	native := map[midx.Pack][]npack.Entry{}
 	for _, p := range found {
@@ -1033,7 +1041,9 @@ func (r *Reader) fetchFound(ctx context.Context, found []placed, whole bool, wor
 			release := sync.OnceFunc(func() { r.flight.Release(run.end - run.start) })
 			g.Go(func() error {
 				defer release()
-				_ = e.b.fetchRun(ctx, r.v.ahead, run, whole, release, r.flight)
+				if e.b.fetchRun(ctx, r.v.ahead, run, whole, release, r.flight) == nil {
+					r.v.ahead.read(e.b.key, run.offs)
+				}
 				return nil
 			})
 		}

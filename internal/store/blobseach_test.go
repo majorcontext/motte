@@ -193,3 +193,23 @@ func TestABlobStreamKeepsItsBlocksOutOfTheLayerCache(t *testing.T) {
 		t.Errorf("a blob stream left %d bytes in the layer cache and %d in the stream block cache, want 0 and more", c.IndexResident, c.StreamBlockResident)
 	}
 }
+
+// A stream's range reads had no cause, so a span could not tell prefetch runs from reads that bypassed them.
+func TestABlobStreamNamesTheCauseOfEachRangeRead(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	for range 4 {
+		w.push(192)
+	}
+	ctx, st := store.WithStats(t.Context())
+	if err := w.cold().BlobsEach(ctx, repo, w.have, func(int64) error { return nil }, func(gitpack.SHA, []byte) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	a := map[string]int64{}
+	for _, kv := range st.Attrs() {
+		a[string(kv.Key)] = kv.Value.AsInt64()
+	}
+	if a["prefetch_reads"] == 0 || a["packs_touched"] == 0 || a["prefetch_reads"]+a["demand_reads"]+a["miss_reads"]+a["base_reads"] != a["range_reads"] {
+		t.Errorf("range reads %d by cause %v, want them all named and some by prefetch", a["range_reads"], a)
+	}
+}

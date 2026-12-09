@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,6 +19,24 @@ var tracer = otel.Tracer("go.majorcontext.com/motte/internal/store")
 // the request ends. A nil *Stats counts nothing.
 type Stats struct {
 	Objects, Bytes, Layers, RangeReads, RangeBytes, RangeHits, RangeMisses, IndexReads, IndexBytes, HandleLoads, HandleBytes, MaxDepth, SlotWaitNanos atomic.Int64
+	PrefetchReads, DemandReads, MissReads, BaseReads, Packs, ProbeNanos, ReadNanos                                                                    atomic.Int64
+	packs                                                                                                                                             sync.Map
+}
+
+// readCause is why a request reads a range of a pack.
+type readCause int
+
+const (
+	causeDemand readCause = iota
+	causePrefetch
+	causeMiss
+	causeBase
+)
+
+type causeKey struct{}
+
+func withCause(ctx context.Context, c readCause) context.Context {
+	return context.WithValue(ctx, causeKey{}, c)
 }
 
 type statsKey struct{}
@@ -63,10 +82,23 @@ func (s *Stats) object(n, depth int) {
 	}
 }
 
-func (s *Stats) rangeRead(n int) {
+func (s *Stats) rangeRead(ctx context.Context, pack string, n int, took time.Duration) {
+	if s == nil {
+		return
+	}
+	s.RangeReads.Add(1)
+	s.RangeBytes.Add(int64(n))
+	s.ReadNanos.Add(int64(took))
+	if _, seen := s.packs.LoadOrStore(pack, struct{}{}); !seen {
+		s.Packs.Add(1)
+	}
+	c, _ := ctx.Value(causeKey{}).(readCause)
+	[...]*atomic.Int64{causeDemand: &s.DemandReads, causePrefetch: &s.PrefetchReads, causeMiss: &s.MissReads, causeBase: &s.BaseReads}[c].Add(1)
+}
+
+func (s *Stats) probe(took time.Duration) {
 	if s != nil {
-		s.RangeReads.Add(1)
-		s.RangeBytes.Add(int64(n))
+		s.ProbeNanos.Add(int64(took))
 	}
 }
 
@@ -99,25 +131,35 @@ func (s *Stats) Attrs() []attribute.KeyValue { return s.snap().attrs() }
 
 type statSnap struct {
 	objects, bytes, layers, reads, readBytes, hits, misses, indexReads, indexBytes, handleLoads, handleBytes int64
+	prefetch, demand, miss, base, packs, probe, read                                                         int64
 }
 
 func (s *Stats) snap() statSnap {
 	if s == nil {
 		return statSnap{}
 	}
-	return statSnap{s.Objects.Load(), s.Bytes.Load(), s.Layers.Load(), s.RangeReads.Load(), s.RangeBytes.Load(), s.RangeHits.Load(), s.RangeMisses.Load(), s.IndexReads.Load(), s.IndexBytes.Load(), s.HandleLoads.Load(), s.HandleBytes.Load()}
+	prefetch, demand, miss, base := s.PrefetchReads.Load(), s.DemandReads.Load(), s.MissReads.Load(), s.BaseReads.Load()
+	return statSnap{s.Objects.Load(), s.Bytes.Load(), s.Layers.Load(), prefetch + demand + miss + base, s.RangeBytes.Load(), s.RangeHits.Load(), s.RangeMisses.Load(), s.IndexReads.Load(), s.IndexBytes.Load(), s.HandleLoads.Load(), s.HandleBytes.Load(),
+		prefetch, demand, miss, base, s.Packs.Load(), s.ProbeNanos.Load(), s.ReadNanos.Load()}
 }
 
 func (a statSnap) attrs() []attribute.KeyValue {
-	return []attribute.KeyValue{attribute.Int64("objects", a.objects), attribute.Int64("bytes", a.bytes), attribute.Int64("layers_probed", a.layers),
+	kv := []attribute.KeyValue{attribute.Int64("objects", a.objects), attribute.Int64("bytes", a.bytes), attribute.Int64("layers_probed", a.layers),
 		attribute.Int64("range_reads", a.reads), attribute.Int64("range_read_bytes", a.readBytes),
 		attribute.Int64("range_cache_hits", a.hits), attribute.Int64("range_cache_misses", a.misses),
 		attribute.Int64("index_reads", a.indexReads), attribute.Int64("index_read_bytes", a.indexBytes),
-		attribute.Int64("handle_loads", a.handleLoads), attribute.Int64("handle_load_bytes", a.handleBytes)}
+		attribute.Int64("handle_loads", a.handleLoads), attribute.Int64("handle_load_bytes", a.handleBytes),
+		attribute.Int64("prefetch_reads", a.prefetch), attribute.Int64("demand_reads", a.demand), attribute.Int64("miss_reads", a.miss),
+		attribute.Int64("base_reads", a.base), attribute.Int64("probe_us", a.probe/1e3), attribute.Int64("read_us", a.read/1e3)}
+	if a.packs >= 0 {
+		kv = append(kv, attribute.Int64("packs_touched", a.packs))
+	}
+	return kv
 }
 
 func (a statSnap) since(b statSnap) statSnap {
-	return statSnap{a.objects - b.objects, a.bytes - b.bytes, a.layers - b.layers, a.reads - b.reads, a.readBytes - b.readBytes, a.hits - b.hits, a.misses - b.misses, a.indexReads - b.indexReads, a.indexBytes - b.indexBytes, a.handleLoads - b.handleLoads, a.handleBytes - b.handleBytes}
+	return statSnap{a.objects - b.objects, a.bytes - b.bytes, a.layers - b.layers, a.reads - b.reads, a.readBytes - b.readBytes, a.hits - b.hits, a.misses - b.misses, a.indexReads - b.indexReads, a.indexBytes - b.indexBytes, a.handleLoads - b.handleLoads, a.handleBytes - b.handleBytes,
+		a.prefetch - b.prefetch, a.demand - b.demand, a.miss - b.miss, a.base - b.base, -1, a.probe - b.probe, a.read - b.read}
 }
 
 func noSpan(error, ...attribute.KeyValue) {}

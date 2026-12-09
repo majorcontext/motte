@@ -65,6 +65,8 @@ type reqReader struct {
 	b     *packReader
 	ctx   context.Context
 	ahead *aheadBuf
+	// own is the offset of the object that the reader reads, or -1. A read below it is of a delta base.
+	own int64
 	// window, when it is not zero, is the size of the aligned ranges that a miss reads, so a request that reads
 	// objects that lie near each other makes one bucket read for many.
 	window int64
@@ -73,7 +75,7 @@ type reqReader struct {
 func (r reqReader) Size() int64 { return r.b.size }
 
 func (r reqReader) ReadAt(p []byte, off int64) (int, error) {
-	return r.b.readAt(r.ctx, r.ahead, p, off, r.window)
+	return r.b.readAt(r.ctx, r.ahead, p, off, r.own, r.window)
 }
 
 // aheadBuf holds the ranges that the prefetches of one request read, at most aheadKeep bytes, oldest out first. A
@@ -82,6 +84,43 @@ type aheadBuf struct {
 	mu    sync.Mutex
 	spans []aheadSpan
 	held  int
+	// done holds the objects that the prefetches of the request read, so a later read of one is a miss.
+	done map[aheadAt]bool
+}
+
+type aheadAt struct {
+	key string
+	off int64
+}
+
+func (a *aheadBuf) read(key string, offs []int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.done == nil {
+		a.done = map[aheadAt]bool{}
+	}
+	for _, o := range offs {
+		a.done[aheadAt{key, o}] = true
+	}
+}
+
+// cause names a read at off of the object at own: a miss when a prefetch of the request read the object and no longer
+// holds it, a delta base when it lies below the object.
+func (a *aheadBuf) cause(key string, off, own int64) readCause {
+	switch {
+	case own < 0:
+		return causeDemand
+	case off < own:
+		return causeBase
+	case a == nil || off != own:
+		return causeDemand
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.done[aheadAt{key, own}] {
+		return causeMiss
+	}
+	return causeDemand
 }
 
 type aheadSpan struct {
@@ -125,7 +164,7 @@ func (a *aheadBuf) reset() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	clear(a.spans)
-	a.spans, a.held = nil, 0
+	a.spans, a.held, a.done = nil, 0, nil
 }
 
 func (a *aheadBuf) keep(b *packReader, off int64, d []byte) {
@@ -149,7 +188,7 @@ func (a *aheadBuf) keepSpan(sp aheadSpan) {
 	a.held += len(d)
 }
 
-func (b *packReader) readAt(ctx context.Context, a *aheadBuf, p []byte, off, window int64) (int, error) {
+func (b *packReader) readAt(ctx context.Context, a *aheadBuf, p []byte, off, own, window int64) (int, error) {
 	if off < 0 {
 		return 0, io.EOF
 	}
@@ -167,7 +206,7 @@ func (b *packReader) readAt(ctx context.Context, a *aheadBuf, p []byte, off, win
 				end = min(max(start+window, off+int64(len(p)-n)), b.size)
 			}
 			var err error
-			if d, err = b.fetch(ctx, start, end); err != nil {
+			if d, err = b.fetch(withCause(ctx, a.cause(b.key, off, own)), start, end); err != nil {
 				return n, err
 			}
 			if int64(len(d)) <= off-start {
@@ -251,7 +290,7 @@ func (s *Service) readRange(ctx context.Context, st bucket.Store, k rangeKey) ([
 	defer cancel()
 	start := s.clk.Now()
 	d, err := st.GetRange(ctx, k.pack, k.off, k.end-k.off)
-	statsFrom(ctx).rangeRead(len(d))
+	statsFrom(ctx).rangeRead(ctx, k.pack, len(d), s.clk.Since(start))
 	s.rangeReads.Add(1)
 	s.rangeBytes.Add(int64(len(d)))
 	s.slowRead(ctx, k, start, len(d), err)
