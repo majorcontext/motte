@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/hist"
 	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
@@ -15,11 +16,19 @@ type countStore struct {
 	store.Store
 	body    []byte
 	objects atomic.Int64
+	asked   atomic.Int64
+	walks   atomic.Int64
 	release chan struct{}
 }
 
-func (s *countStore) Blobs(context.Context, []gitpack.SHA) ([][]byte, error) {
+func (s *countStore) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	s.asked.Add(int64(len(shas)))
 	return [][]byte{s.body}, nil
+}
+
+func (s *countStore) CommitWalk(context.Context, gitpack.SHA, int) ([]gitpack.Object, error) {
+	s.walks.Add(1)
+	return nil, nil
 }
 
 func (s *countStore) Object(context.Context, gitpack.SHA) (gitpack.Type, []byte, error) {
@@ -76,5 +85,61 @@ func TestGetReadsTheStoreWhenAHeldBlobDoesNotHashToItsName(t *testing.T) {
 	}
 	if a := get(s, blob); a != (objectAnswer{"blob", "aGVsZA=="}) || st.objects.Load() != 1 {
 		t.Errorf("answer = %+v after %d store requests, want the blob from one", a, st.objects.Load())
+	}
+}
+
+func historyOf(t *testing.T, n int) (*hist.Dir, []gitpack.SHA, gitpack.SHA, gitpack.SHA) {
+	t.Helper()
+	blob := gitpack.Object{Type: gitpack.Blob, Data: []byte("in history")}
+	bsha := gitpack.Hash(gitpack.Blob, blob.Data)
+	tree := gitpack.Object{Type: gitpack.Tree, Data: append([]byte("100644 f\x00"), bsha[:]...)}
+	tsha := gitpack.Hash(gitpack.Tree, tree.Data)
+	objs := []gitpack.Object{blob, tree}
+	var commits []gitpack.SHA
+	parent := ""
+	for i := range n {
+		c := gitpack.Object{Type: gitpack.Commit, Data: []byte("tree " + tsha.String() + "\n" + parent + "\nc" + string(rune('a'+i)) + "\n")}
+		objs = append(objs, c)
+		commits = append([]gitpack.SHA{gitpack.Hash(gitpack.Commit, c.Data)}, commits...)
+		parent = "parent " + commits[0].String() + "\n"
+	}
+	pack, _, _ := gitpack.Build(objs)
+	d, err := hist.Open(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Publish(t.Context(), commits, [][]byte{pack}); err != nil {
+		t.Fatal(err)
+	}
+	return d, commits, bsha, tsha
+}
+
+// TestHistoryAnswersGetGetbatchAndWalkBeforeTheStore: what the node holds as recent history costs no store request, and a
+// walk that needs a commit that the node lacks is answered by the store whole.
+func TestHistoryAnswersGetGetbatchAndWalkBeforeTheStore(t *testing.T) {
+	t.Parallel()
+	st := &countStore{body: []byte("from the store"), release: make(chan struct{})}
+	close(st.release)
+	d, commits, blob, tree := historyOf(t, 3)
+	s := &Server{Store: st, Cache: store.NewCache(st, t.TempDir()), History: d}
+	for sha, typ := range map[gitpack.SHA]string{commits[0]: "commit", tree: "tree", blob: "blob"} {
+		if a, _ := get(s, sha).(objectAnswer); a.Type != typ {
+			t.Errorf("get %s = %+v, want a %s", sha, a, typ)
+		}
+	}
+	other := gitpack.Hash(gitpack.Blob, []byte("elsewhere"))
+	if got := s.getBlobs(t.Context(), []string{blob.String(), other.String()}, 0); got == nil || st.asked.Load() != 1 {
+		t.Errorf("getbatch asked the store for %d blobs, want only the one that history lacks", st.asked.Load())
+	}
+	if a, ok := s.walk(t.Context(), st, request{SHA: commits[0].String(), Limit: 10}).(walkAnswer); !ok || len(a.Objects) != 3 || st.walks.Load() != 0 {
+		t.Errorf("walk = %+v after %d store walks, want the 3 commits from history", a, st.walks.Load())
+	}
+	empty, err := hist.Open(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.History = empty
+	if _ = s.walk(t.Context(), st, request{SHA: commits[0].String(), Limit: 10}); st.walks.Load() != 1 {
+		t.Errorf("a walk that history cannot answer made %d store walks, want 1", st.walks.Load())
 	}
 }

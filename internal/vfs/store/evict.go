@@ -10,6 +10,10 @@ import (
 	"time"
 )
 
+// HistDir is the directory of the node cache that holds the history packs, one directory for each repository. It has a
+// budget of its own, so the eviction of the blobs skips it.
+const HistDir = "hist"
+
 var lastEviction sync.Map
 
 type cacheFile struct {
@@ -24,7 +28,7 @@ func cacheFiles(dir string) (evictable []cacheFile, total int64) {
 		case err != nil:
 			return nil
 		case d.IsDir():
-			if d.Name() == "spool" {
+			if d.Name() == "spool" || d.Name() == HistDir {
 				return filepath.SkipDir
 			}
 		case strings.HasPrefix(d.Name(), tmpPrefix):

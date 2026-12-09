@@ -427,6 +427,33 @@ func TestEvictionReadsTheSizeOfTheDirectoryAndRemovesTheOldestFiles(t *testing.T
 	}
 }
 
+// TestEvictionLeavesTheHistoryDirectoryToItsOwnBudget: the history packs have a budget of their own, so the eviction of the
+// blobs neither counts them nor removes them.
+func TestEvictionLeavesTheHistoryDirectoryToItsOwnBudget(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	pack := filepath.Join(dir, "hist", "repo", "r-0-0.pack")
+	blob := filepath.Join(dir, "ab", "blob")
+	for p, age := range map[string]time.Duration{pack: -2 * time.Hour, blob: 0} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, make([]byte, 100), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, time.Now().Add(age), time.Now().Add(age)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.EvictTo(150, dir)
+	if _, err := os.Stat(pack); err != nil {
+		t.Errorf("the eviction of the blobs removed a history pack: %v", err)
+	}
+	if _, err := os.Stat(blob); err != nil {
+		t.Errorf("the blob is gone although the blobs hold 100 of 150 bytes: %v", err)
+	}
+}
+
 // TestManySmallSegmentsDoNotKeepManyFilesOpen: a node that makes a segment for each small fetch must not use up the file
 // descriptors of the daemon, whether the process wrote the segments or adopted them.
 func TestManySmallSegmentsDoNotKeepManyFilesOpen(t *testing.T) {

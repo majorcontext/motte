@@ -28,6 +28,17 @@ func (s *Server) getBlobs(ctx context.Context, names []string, maxSize int64) an
 	for i, sha := range shas {
 		f, ok := s.Cache.OpenHeld(sha)
 		if !ok {
+			if s.History != nil {
+				if t, data, ok := s.History.Object(sha); ok && t == gitpack.Blob {
+					if !r.skip(i, int64(len(data)), maxSize) {
+						if r.total > maxBlobBatch {
+							return tooLarge
+						}
+						blobs[i] = data
+					}
+					continue
+				}
+			}
 			missing, at = append(missing, sha), append(at, i)
 			continue
 		}

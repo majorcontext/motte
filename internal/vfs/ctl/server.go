@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/layers"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
@@ -41,6 +42,13 @@ type LayerPacker interface {
 	Mounts() []layers.MountInfo
 }
 
+// History is the recent history that the node holds for the repository of the workspace. Walk answers only when it
+// holds every commit that the answer needs.
+type History interface {
+	Object(sha gitpack.SHA) (gitpack.Type, []byte, bool)
+	Walk(commit gitpack.SHA, limit int) ([]gitpack.Object, bool)
+}
+
 // Server serves the control protocol of one workspace.
 type Server struct {
 	Store     store.Store
@@ -55,6 +63,9 @@ type Server struct {
 	// server takes its service from SetLayers.
 	Layers LayerPacker
 	ID     string
+
+	// History, when set, answers get, getbatch and walk from the packs of the node before the store.
+	History History
 
 	layersMu sync.RWMutex
 
