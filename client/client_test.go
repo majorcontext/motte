@@ -1,8 +1,10 @@
 package client_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -215,5 +218,114 @@ func TestImportPackBodyReadsInAnySizeAndReplays(t *testing.T) {
 	want := `{"index":"YWI=","pack":"cGFjaw=="}`
 	if err != nil || string(tr.got) != want || string(tr.again) != want {
 		t.Fatalf("err %v, body %q, replay %q; want %q twice", err, tr.got, tr.again, want)
+	}
+}
+
+// A node reads a history pack in the framing of the route and refuses frames out of order or over their bounds, and an
+// older or busy service answers an error that tells the node to read objects one at a time.
+func TestHistoryPackReadsTheFramesAndRefusesAnAnswerOutOfShape(t *testing.T) {
+	t.Parallel()
+	window := func(w io.Writer) {
+		_ = api.WriteHistoryFrame(w, api.FrameHistoryWindow, []byte(`{"v":1,"commits":["c"],"complete":true}`))
+	}
+	pack := func(w io.Writer) { _ = api.WriteHistoryFrame(w, api.FrameHistoryPack, []byte("PACK")) }
+	large := func(w io.Writer) {
+		_ = api.WriteHistoryFrame(w, api.FrameHistoryLarge, []byte(`{"large":[{"sha":"b","size":3}]}`))
+	}
+	end := func(w io.Writer) { _ = api.WriteEndFrame(w) }
+	serve := func(status int, frames ...func(io.Writer)) (client.HistoryPack, int, error) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/vcs/history-pack/c" || r.URL.RawQuery != "n=2&since=s" {
+				t.Errorf("request %s", r.URL)
+			}
+			w.Header().Set("Content-Type", api.HistoryPackType)
+			w.WriteHeader(status)
+			for _, f := range frames {
+				f(w)
+			}
+		}))
+		defer srv.Close()
+		packs := 0
+		got, err := client.New(srv.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).HistoryPack(t.Context(), "c", 2, "s", func(w api.HistoryWindow, data []byte) error {
+			if w.Commits[0] != "c" || len(data) == 4 && string(data) != "PACK" {
+				t.Errorf("pack %.8q with window %+v", data, w)
+			}
+			packs++
+			return nil
+		})
+		return got, packs, err
+	}
+	got, packs, err := serve(200, window, pack, pack, large, end)
+	if err != nil || !got.Window.Complete || packs != 2 || got.Large[0].Size != 3 {
+		t.Fatalf("answer %+v with %d packs, %v; want the window, 2 packs and the large blob", got, packs, err)
+	}
+	huge := func(w io.Writer) {
+		_ = api.WriteHistoryFrame(w, api.FrameHistoryLarge, []byte(`{"large":[`+strings.Repeat(" ", api.MaxHistoryLargeFrame)+`]}`))
+	}
+	full := func(w io.Writer) {
+		head := []byte{api.FrameHistoryPack, 0, 0, 0, 0}
+		binary.BigEndian.PutUint32(head[1:], api.MaxHistoryPackFrame)
+		for range api.MaxHistoryPacks/api.MaxHistoryPackFrame + 1 {
+			_, _ = w.Write(head)
+			_, _ = io.CopyN(w, zeros{}, api.MaxHistoryPackFrame)
+		}
+	}
+	for name, frames := range map[string][]func(io.Writer){
+		"a pack before the window":       {pack, window, end},
+		"a pack after the large":         {window, large, pack, end},
+		"no end frame":                   {window, pack},
+		"a large frame over 8 MiB":       {window, huge, end},
+		"packs over the bound of answer": {window, full, end},
+	} {
+		if _, _, err := serve(200, frames...); err == nil {
+			t.Errorf("%s: the answer was accepted", name)
+		}
+	}
+	busy := func(w io.Writer) { _ = json.NewEncoder(w).Encode(api.ErrorBody{Error: api.Error{Code: api.CodeBusy}}) }
+	older := func(w io.Writer) { _, _ = io.WriteString(w, "404 page not found\n") }
+	for status, want := range map[int]error{503: client.ErrBusy, 405: nil, 404: nil} {
+		_, _, err := serve(status, map[int]func(io.Writer){503: busy, 405: older, 404: older}[status])
+		var ce *client.Error
+		if !errors.As(err, &ce) || ce.Status != status || want != nil && !errors.Is(err, want) {
+			t.Errorf("status %d: error %v, want a client error with that status", status, err)
+		}
+	}
+}
+
+type zeros struct{}
+
+func (zeros) Read(b []byte) (int, error) { clear(b); return len(b), nil }
+
+type stalledTransport struct{ frames []byte }
+
+func (s stalledTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if s.frames == nil {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	}
+	body, w := io.Pipe()
+	go func() {
+		_, _ = w.Write(s.frames)
+		<-r.Context().Done()
+		_ = w.CloseWithError(r.Context().Err())
+	}()
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {api.HistoryPackType}}, Body: body}, nil
+}
+
+// A service that stops before its headers or between two frames ends the call within the budget of the client, so a
+// node falls back instead of waiting.
+func TestHistoryPackEndsWithinItsBudgetWhenTheServiceStalls(t *testing.T) {
+	t.Parallel()
+	var window bytes.Buffer
+	_ = api.WriteHistoryFrame(&window, api.FrameHistoryWindow, []byte(`{"v":1}`))
+	for name, tr := range map[string]stalledTransport{"before the headers": {}, "after the window": {window.Bytes()}} {
+		synctest.Test(t, func(t *testing.T) {
+			c := client.New("http://motte", client.StaticGrant("g"), client.WithBudget(time.Second), client.WithHTTPClient(&http.Client{Transport: tr}))
+			start := time.Now()
+			_, err := c.HistoryPack(context.Background(), "c", 0, "", func(api.HistoryWindow, []byte) error { return nil })
+			if err == nil || time.Since(start) != time.Second {
+				t.Errorf("%s: %v after %v, want an error after the budget of 1s", name, err, time.Since(start))
+			}
+		})
 	}
 }

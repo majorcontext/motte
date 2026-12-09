@@ -306,6 +306,94 @@ func (c *Client) BlobStream(ctx context.Context, shas []string, fn func(sha stri
 	}
 }
 
+// HistoryPack is the window of a history pack and the blobs that its packs leave out because of their size.
+type HistoryPack struct {
+	Window api.HistoryWindow
+	Large  []api.HistoryLargeBlob
+}
+
+// HistoryPack reads the history pack of the first-parent chain of commit: at most n commits, or the default of the
+// service when n is 0, ending before since when since is not empty. It calls pack with each pack of the answer, in
+// order, after the window. A call that fails after pack has seen some packs has read part of the answer only, and the
+// caller drops them. The budget of the client bounds the wait for each frame. A service without the route answers 404
+// or 405, and a service that has no slot for a build answers 503 with ErrBusy.
+func (c *Client) HistoryPack(ctx context.Context, commit string, n int, since string, pack func(window api.HistoryWindow, data []byte) error) (HistoryPack, error) {
+	q := url.Values{}
+	if n != 0 {
+		q.Set("n", strconv.Itoa(n))
+	}
+	if since != "" {
+		q.Set("since", since)
+	}
+	path := "/v1/vcs/history-pack" + segs(commit)
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	idle := time.AfterFunc(time.Hour, cancel)
+	defer idle.Stop()
+	wait := func() {
+		if c.budget > 0 {
+			idle.Reset(c.budget)
+		} else {
+			idle.Stop()
+		}
+	}
+	wait()
+	resp, err := c.send(ctx, http.MethodGet, path, nil, 0, "")
+	if err != nil {
+		return HistoryPack{}, err
+	}
+	defer resp.Body.Close()
+	if resp.Header.Get("Content-Type") != api.HistoryPackType {
+		return HistoryPack{}, &Error{Status: resp.StatusCode, cause: ErrUnexpected}
+	}
+	in := bufio.NewReaderSize(resp.Body, 64<<10)
+	var out HistoryPack
+	var packs int64
+	for i := 0; ; i++ {
+		wait()
+		f, err := api.ReadHistoryFrame(in)
+		if err != nil {
+			return HistoryPack{}, err
+		}
+		idle.Stop()
+		switch {
+		case f.Tag == api.FrameEnd && i > 0:
+			return out, nil
+		case f.Tag == api.FrameError:
+			cause, ok := sentinels[f.Err.Code]
+			if !ok {
+				cause = ErrUnexpected
+			}
+			return HistoryPack{}, &Error{Status: f.Err.Code.Status(), Code: f.Err.Code, Message: f.Err.Message, Details: f.Err.Details, cause: cause}
+		case f.Tag == api.FrameHistoryWindow && i == 0:
+			if err := json.Unmarshal(f.Data, &out.Window); err != nil {
+				return HistoryPack{}, err
+			}
+		case f.Tag == api.FrameHistoryPack && i > 0 && out.Large == nil:
+			if packs += int64(len(f.Data)); packs > api.MaxHistoryPacks {
+				return HistoryPack{}, fmt.Errorf("motte: a history pack answer of more than %d bytes of packs", api.MaxHistoryPacks)
+			}
+			if err := pack(out.Window, f.Data); err != nil {
+				return HistoryPack{}, err
+			}
+		case f.Tag == api.FrameHistoryLarge && i > 0 && out.Large == nil:
+			var l api.HistoryLarge
+			if err := json.Unmarshal(f.Data, &l); err != nil {
+				return HistoryPack{}, err
+			}
+			out.Large = l.Large
+			if out.Large == nil {
+				out.Large = []api.HistoryLargeBlob{}
+			}
+		default:
+			return HistoryPack{}, fmt.Errorf("motte: a history pack frame with tag %d out of order", f.Tag)
+		}
+	}
+}
+
 // Object returns the type and content of one object.
 func (c *Client) Object(ctx context.Context, sha string) (Object, error) {
 	var out api.Object
