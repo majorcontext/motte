@@ -127,7 +127,7 @@ func TestNativeLayersReadLikeGitLayers(t *testing.T) {
 	}
 }
 
-func TestMaintenanceWorksAroundNativeLayers(t *testing.T) {
+func TestMaintenanceCompactsNativeLayersAcrossGitLayers(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	var natives []midx.Entry
@@ -154,11 +154,11 @@ func TestMaintenanceWorksAroundNativeLayers(t *testing.T) {
 			kept = append(kept, e)
 		}
 	}
-	if after := packs(); after >= beforePacks || !slices.EqualFunc(kept, natives, func(a, b midx.Entry) bool { return fmt.Sprint(a) == fmt.Sprint(b) }) {
-		t.Errorf("%d packs before, %d after; native layers %v, want %v unchanged", beforePacks, after, kept, natives)
+	if after := packs(); after >= beforePacks || len(kept) != 1 || kept[0].Objects != len(natives) {
+		t.Errorf("%d packs before, %d after; native layers %v, want the %d native files compacted into one", beforePacks, after, kept, len(natives))
 	}
-	if st := w.svc.MaintStats(); st.NativeLayersMax != int64(len(natives)) || st.NativeLayersSum != int64(len(natives)) {
-		t.Errorf("native layers seen by maintenance: max %d, sum %d, want %d", st.NativeLayersMax, st.NativeLayersSum, len(natives))
+	if st := w.svc.MaintStats(); st.NativeLayersMax != 1 || st.NativeLayersSum != 1 {
+		t.Errorf("native layers seen by maintenance: max %d, sum %d, want 1", st.NativeLayersMax, st.NativeLayersSum)
 	}
 	if store.ForgetRepo(w.svc, repo); w.svc.MaintStats().NativeLayersSum != 0 {
 		t.Errorf("a forgotten repository still counts %d native layers", w.svc.MaintStats().NativeLayersSum)

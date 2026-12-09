@@ -170,6 +170,7 @@ type Service struct {
 	nloadMax   int64
 	nwrites    func(Repo) bool
 	nedit      func([]byte)
+	ndamaged   sync.Map
 	ncap       int
 	warmChunk  int
 	runGap     int

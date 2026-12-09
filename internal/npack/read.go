@@ -148,6 +148,11 @@ func (p *Pack) Count() int { return int(p.objects) }
 
 func (p *Pack) DirectoryBytes() int { return len(p.fences) * FenceSize }
 
+func (p *Pack) Pages() int { return len(p.fences) }
+
+// Page returns the entries of index page i, sorted by object ID, through the page cache.
+func (p *Pack) Page(ctx context.Context, i int) ([]Entry, error) { return p.page(ctx, i) }
+
 func (p *Pack) pageOf(oid gitpack.SHA) int {
 	return sort.Search(len(p.fences), func(i int) bool { return bytes.Compare(p.fences[i].first[:], oid[:]) > 0 }) - 1
 }
@@ -455,6 +460,9 @@ func (p *Pack) CheckGraphCoverage(ctx context.Context) error {
 	}
 	commits := 0
 	for i := range p.fences {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		es, err := p.page(ctx, i)
 		if err != nil {
 			return err

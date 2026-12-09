@@ -300,3 +300,31 @@ func TestALookupOfManyNamesAsksForFewBlocksAtATime(t *testing.T) {
 		}
 	}
 }
+
+func TestANativePlanStaysBetweenBarriers(t *testing.T) {
+	t.Parallel()
+	n := func(key string, objects int) Entry {
+		return Entry{Key: key, Objects: objects, Bytes: int64(objects) * 10, Class: ClassNative}
+	}
+	damaged := func(e Entry) bool { return e.Key == "x" }
+	for _, c := range []struct {
+		name   string
+		layers []Entry
+		want   Plan
+	}{
+		{"native entries have no packs and still join", []Entry{n("a", 100), n("b", 100), n("c", 100)}, Plan{0, 3}},
+		{"one file is no window", []Entry{n("a", 100)}, Plan{}},
+		{"a barrier splits the run", []Entry{n("a", 100), n("x", 100), n("c", 100)}, Plan{}},
+		{"the newest segment that is worth it", []Entry{n("a", 100), n("b", 100), n("x", 100), n("c", 100)}, Plan{0, 2}},
+		{"the geometric rule holds in a segment", []Entry{n("a", 1000), n("b", 100), n("c", 50), n("x", 1), n("d", 1)}, Plan{1, 3}},
+		{"the object bound stops the window", []Entry{n("a", 600), n("b", 600), n("c", 600)}, Plan{1, 3}},
+	} {
+		got, ok := PlanNative(c.layers, damaged, 1<<40, 1300, 64)
+		if (c.want != Plan{}) != ok || (ok && got != c.want) {
+			t.Errorf("%s: %+v, %v; want %+v", c.name, got, ok, c.want)
+		}
+	}
+	if got, ok := PlanNative([]Entry{n("a", 100), n("b", 100), n("c", 100)}, damaged, 1<<40, 1<<20, 2); !ok || got != (Plan{1, 3}) {
+		t.Errorf("fan-in 2: %+v, %v", got, ok)
+	}
+}

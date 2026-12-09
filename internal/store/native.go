@@ -400,17 +400,27 @@ func writeNative(buf *bytes.Buffer, objs []gitpack.Object, opt npack.WriterOptio
 	if err != nil {
 		return nil, npack.Info{}, err
 	}
-	if edit != nil {
-		edit(buf.Bytes())
-	}
-	p, err := npack.Open(context.Background(), npack.Bytes(buf.Bytes()), info.TrailerSHA256, npack.Options{})
-	if err == nil {
-		err = p.CheckGraphCoverage(context.Background())
-	}
-	if err != nil {
-		return nil, npack.Info{}, fmt.Errorf("%w: %w", npack.ErrCoverage, err)
+	if err := checkNative(context.Background(), buf.Bytes(), info, edit); err != nil {
+		return nil, npack.Info{}, err
 	}
 	return names, info, nil
+}
+
+func checkNative(ctx context.Context, file []byte, info npack.Info, edit func([]byte)) error {
+	if edit != nil {
+		edit(file)
+	}
+	p, err := npack.Open(ctx, npack.Bytes(file), info.TrailerSHA256, npack.Options{})
+	if err == nil {
+		err = p.CheckGraphCoverage(ctx)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", npack.ErrCoverage, err)
+	}
+	return nil
 }
 
 func (s *Service) putNative(ctx context.Context, repo Repo, objs []gitpack.Object, opt npack.WriterOptions) (midx.Entry, error) {
@@ -422,17 +432,25 @@ func (s *Service) putNative(ctx context.Context, repo Repo, objs []gitpack.Objec
 	return s.publishNative(ctx, repo, buf.Bytes(), info)
 }
 
+func nativeEntry(key string, info npack.Info) midx.Entry {
+	return midx.Entry{Key: key, Objects: info.Objects, Bytes: info.Length, Size: info.Length, Class: midx.ClassNative, GraphSize: info.GraphLen,
+		FileSum: hex.EncodeToString(info.SHA256[:]), TrailerSum: hex.EncodeToString(info.TrailerSHA256[:])}
+}
+
+func nativeKey(info npack.Info) string {
+	return uniqueKey("npack/"+hex.EncodeToString(info.SHA256[:])+".npack", writeID())
+}
+
 func (s *Service) publishNative(ctx context.Context, repo Repo, file []byte, info npack.Info) (midx.Entry, error) {
 	prefix, err := repoPrefix(repo)
 	if err != nil {
 		return midx.Entry{}, err
 	}
-	key := uniqueKey("npack/"+hex.EncodeToString(info.SHA256[:])+".npack", writeID())
+	key := nativeKey(info)
 	if _, err := s.st.Create(ctx, prefix+"/"+key, file); err != nil {
 		return midx.Entry{}, err
 	}
-	e := midx.Entry{Key: key, Objects: info.Objects, Bytes: info.Length, Size: info.Length, Class: midx.ClassNative, GraphSize: info.GraphLen,
-		FileSum: hex.EncodeToString(info.SHA256[:]), TrailerSum: hex.EncodeToString(info.TrailerSHA256[:])}
+	e := nativeEntry(key, info)
 	r := &manifestReq{step: stepAdd, f: func(m *midx.Manifest) (bool, error) {
 		n := 0
 		for _, l := range m.Layers {

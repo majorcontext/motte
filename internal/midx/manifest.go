@@ -163,3 +163,31 @@ func PlanCompact(layers []Entry, maxBytes int64, maxObjects, fanIn, maxPacks int
 		return packs >= 2 && worthPacks(lo, hi) && objects <= maxObjects
 	})
 }
+
+// PlanNative picks the newest window of native layers to rewrite as one native file, by stored bytes. layers is the
+// native sequence of a manifest, oldest first, and no window holds or crosses a layer for which barrier is true:
+// a concatenated object finds its later chunks only in its own file and older native files, so a window that skipped
+// a native layer could move a chunk above a recipe that needs it. The window holds at least two files, at most fanIn,
+// at most maxBytes and at most maxObjects objects.
+func PlanNative(layers []Entry, barrier func(Entry) bool, maxBytes int64, maxObjects, fanIn int) (Plan, bool) {
+	hi := len(layers)
+	for hi > 0 {
+		lo := hi
+		for lo > 0 && !barrier(layers[lo-1]) {
+			lo--
+		}
+		seg := layers[lo:hi]
+		objects := func(a, b int) (n int) {
+			for _, e := range seg[a:b] {
+				n += e.Objects
+			}
+			return n
+		}
+		fits := func(a, b int) bool { return objects(a, b) <= maxObjects }
+		if p, ok := plan(seg, func(e Entry) int64 { return e.Bytes }, maxBytes, fanIn, fits, func(a, b int) bool { return b-a >= 2 && fits(a, b) }); ok {
+			return Plan{lo + p.Lo, lo + p.Hi}, true
+		}
+		hi = lo - 1
+	}
+	return Plan{}, false
+}

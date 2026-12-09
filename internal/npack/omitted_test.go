@@ -2,6 +2,8 @@ package npack_test
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -63,5 +65,15 @@ func TestTheGraphListsEachCommitThatItOmits(t *testing.T) {
 	src, info = build(t, []obj{r, z}, npack.WriterOptions{NoGraph: true})
 	if err := open(t, src, info).CheckGraphCoverage(t.Context()); err != nil {
 		t.Errorf("NoGraph: CheckGraphCoverage = %v", err)
+	}
+}
+
+func TestCoverageStopsWhenItsContextEnds(t *testing.T) {
+	t.Parallel()
+	src, info := build(t, []obj{commit(1)}, npack.WriterOptions{})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := open(t, src, info).CheckGraphCoverage(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("CheckGraphCoverage with a cancelled context = %v, want context.Canceled", err)
 	}
 }
