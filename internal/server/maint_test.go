@@ -40,7 +40,8 @@ func TestMaintenanceRunsAtMostItsWorkersAtOnce(t *testing.T) {
 		release := make(chan struct{})
 		server.SetMaintain(srv, func(ctx context.Context, _ store.Repo, _ store.Budgets) (store.Result, error) {
 			n := cur.Add(1)
-			peak.Store(max(peak.Load(), n))
+			for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+			}
 			<-release
 			cur.Add(-1)
 			return store.Result{}, nil
