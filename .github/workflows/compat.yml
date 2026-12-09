@@ -58,11 +58,18 @@ jobs:
       - name: Build jj
         working-directory: jj
         run: cargo build --release --locked --bin jj
+      # Root and the runner user share one module cache. A runner-user go that
+      # downloads while root does fails on the root-owned directories, so the
+      # runner user fills the cache and builds testtime before root runs.
+      - name: Download modules and build testtime
+        run: |
+          go mod download
+          go build -o "$RUNNER_TEMP/testtime" go.majorcontext.com/tools/cmd/testtime
       - name: Run jj over the previous plugin
-        env:
-          GORACE: atexit_sleep_ms=0
         run: |
           set -o pipefail
-          sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" \
-            MOTTE_TEST_REQUIRE_COMPAT=1 MOTTE_TEST_JJ="$PWD/jj/target/release/jj" MOTTE_TEST_VFSD="$RUNNER_TEMP/motte-vfsd" \
-            go test -race -count=1 -p 1 -timeout 5m -json ./e2e/linux | go tool testtime
+          asroot=(sudo env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" GOTOOLCHAIN=local GOPROXY=off GORACE=atexit_sleep_ms=0)
+          "${asroot[@]}" go env GOROOT GOVERSION GOTOOLCHAIN
+          "${asroot[@]}" sh -c 'ls "$(go env GOROOT)/src/testing"'
+          "${asroot[@]}" MOTTE_TEST_REQUIRE_COMPAT=1 MOTTE_TEST_JJ="$PWD/jj/target/release/jj" MOTTE_TEST_VFSD="$RUNNER_TEMP/motte-vfsd" \
+            go test -race -count=1 -p 1 -timeout 5m -json ./e2e/linux | "$RUNNER_TEMP/testtime"
