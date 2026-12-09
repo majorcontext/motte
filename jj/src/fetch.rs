@@ -172,6 +172,7 @@ async fn fetch(ui: &mut Ui, helper: &CommandHelper, args: &FetchArgs) -> Result<
         false,
     )?;
     let mut landed = vec![];
+    let held: Vec<CommitId> = ws.repo().view().heads().iter().cloned().collect();
     let mut outcome = Ok(());
     for stage in stages(&names, wanted) {
         if stage.extra {
@@ -199,7 +200,7 @@ async fn fetch(ui: &mut Ui, helper: &CommandHelper, args: &FetchArgs) -> Result<
     if matches!(&outcome, Err(f) if f.outcome == Outcome::ClaimLost) {
         return outcome;
     }
-    let settled = settle_after(ui, &mut ws, &landed).await;
+    let settled = settle_after(ui, &mut ws, &landed, &held).await;
     outcome.and(settled)
 }
 
@@ -317,13 +318,19 @@ async fn settle_after(
     ui: &mut Ui,
     ws: &mut jj_cli::cli_util::WorkspaceCommandHelper,
     landed: &[(Tip, Option<CommitId>)],
+    held: &[CommitId],
 ) -> Result<(), Fail> {
     if landed.is_empty() || QUIET.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(());
     }
     let (tips, before): (Vec<Tip>, Vec<Option<CommitId>>) = landed.iter().cloned().unzip();
+    let held: Vec<CommitId> = before
+        .into_iter()
+        .flatten()
+        .chain(held.iter().cloned())
+        .collect();
     let mut tx = ws.start_transaction();
-    let settled = settle_landed(&mut tx, &tips, &before).await?;
+    let settled = settle_landed(&mut tx, &tips, &held).await?;
     if settled.is_empty() {
         return Ok(());
     }
@@ -567,7 +574,12 @@ pub(crate) async fn record(
     let settled = if QUIET.load(std::sync::atomic::Ordering::Relaxed) || !got.settle {
         vec![]
     } else {
-        settle_landed(&mut tx, tips, &before).await?
+        let held: Vec<CommitId> = before
+            .into_iter()
+            .flatten()
+            .chain(tx.base_repo().view().heads().iter().cloned())
+            .collect();
+        settle_landed(&mut tx, tips, &held).await?
     };
     for (local, landed) in settled {
         lines.push(format!(
@@ -609,8 +621,9 @@ const LANDED_WALK: usize = 64;
 
 /// Records each visible local commit that a fetched commit landed as rewritten into it, so the two
 /// do not show as divergent: a land that rebases a branch keeps the change ID and makes a new
-/// commit. The walk of each tip stops at the commit that the remote bookmark named before, in
-/// `before`, or at one of its ancestors, so it reads only the new commits. The local commit
+/// commit. The walk of each tip stops at an ancestor of a commit of `held`, which names the commit
+/// that the remote bookmark named before and the heads that the repository had before the fetch, so
+/// it reads only the new commits. The local commit
 /// qualifies when it shares the change ID of a commit on that walk, is neither its ancestor nor
 /// its descendant, and its change applied to the parent
 /// of the landed commit gives exactly the landed tree. A local commit that differs, such as one
@@ -619,25 +632,18 @@ const LANDED_WALK: usize = 64;
 pub(crate) async fn settle_landed(
     tx: &mut jj_cli::cli_util::WorkspaceCommandTransaction<'_>,
     tips: &[Tip],
-    before: &[Option<CommitId>],
+    held: &[CommitId],
 ) -> Result<Vec<(CommitId, CommitId)>, Fail> {
     let mut settled: Vec<(CommitId, CommitId)> = vec![];
     let mut seen = HashSet::new();
-    warm_landed_walk(tx, tips, before).await;
-    for (tip, before) in tips.iter().zip(before) {
+    let walk = landed_walk(tx, tips, held).await?;
+    for tip in tips {
         let mut next = Some(tip.id.clone());
         for _ in 0..LANDED_WALK {
             let Some(id) = next.take() else { break };
-            if id == *tx.repo().store().root_commit_id() || !seen.insert(id.clone()) {
-                break;
-            }
-            if let Some(b) = before
-                && tx
-                    .repo()
-                    .index()
-                    .is_ancestor(&id, b)
-                    .await
-                    .map_err(refused)?
+            if id == *tx.repo().store().root_commit_id()
+                || !walk.contains(&id)
+                || !seen.insert(id.clone())
             {
                 break;
             }
@@ -676,24 +682,27 @@ pub(crate) async fn settle_landed(
     Ok(settled)
 }
 
-async fn warm_landed_walk(
+/// The commits that `settle_landed` may visit, read ahead so that the time does not grow with the
+/// number of requests in series.
+async fn landed_walk(
     tx: &jj_cli::cli_util::WorkspaceCommandTransaction<'_>,
     tips: &[Tip],
-    before: &[Option<CommitId>],
-) {
+    held: &[CommitId],
+) -> Result<HashSet<CommitId>, Fail> {
     use futures::TryStreamExt as _;
     use jj_lib::revset::ResolvedRevsetExpression as Expr;
     let heads = Expr::commits(tips.iter().map(|t| t.id.clone()).collect());
-    let known = Expr::commits(before.iter().flatten().cloned().collect()).ancestors();
+    let known = Expr::commits(held.to_vec()).ancestors();
     let chain = heads
         .first_ancestors_range(0..LANDED_WALK as u64)
         .minus(&known);
-    let Ok(revset) = chain.evaluate(tx.repo()) else {
-        return;
-    };
-    let Ok(ids) = revset.stream().try_collect::<Vec<CommitId>>().await else {
-        return;
-    };
+    let ids: Vec<CommitId> = chain
+        .evaluate(tx.repo())
+        .map_err(refused)?
+        .stream()
+        .try_collect()
+        .await
+        .map_err(refused)?;
     if let Some(native) = tx
         .repo()
         .store()
@@ -702,6 +711,7 @@ async fn warm_landed_walk(
     {
         native.prefetch_commits(&ids, motte_jj::stores::prefetch_width());
     }
+    Ok(ids.into_iter().collect())
 }
 
 fn refused(e: impl std::fmt::Display) -> Fail {

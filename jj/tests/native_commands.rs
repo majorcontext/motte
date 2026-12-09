@@ -306,7 +306,7 @@ fn a_native_fetch_reads_a_chain_of_new_commits_with_a_few_requests() {
 }
 
 #[test]
-fn a_native_fetch_reads_held_history_on_many_connections() {
+fn a_follow_reads_the_history_that_a_fetch_only_run_left_on_many_connections() {
     let f = Fixture::with(FakeDaemon::full());
     let ws = native(&f);
     let tree = f.tree(&[("a", "1"), ("b", "2"), ("c", "3")].into());
@@ -314,18 +314,17 @@ fn a_native_fetch_reads_held_history_on_many_connections() {
     for seed in 2..42 {
         tip = CommitId::try_from_hex(f.commit_on(&[tip], tree.clone(), seed)).unwrap();
     }
-    let top = f.commit_on(&[tip.clone()], tree.clone(), 100);
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .refs
+        .insert("main".into(), (tip.hex(), 2));
+    assert_eq!(follow(&f, &ws, &["--fetch-only"])["skipped"], "fetch_only");
     let mut st = f.daemon.state.lock().unwrap();
-    st.refs.insert("base".into(), (tip.hex(), 2));
-    drop(st);
-    let (_, text, outcome) = run(&f, &ws, &["motte", "fetch", "-b", "base"]);
-    assert_eq!(outcome, "ok", "{text}");
-    let mut st = f.daemon.state.lock().unwrap();
-    st.refs.insert("topic".into(), (top, 3));
     (st.read_delay_ms, st.reads_peak) = (20, Default::default());
     drop(st);
-    let (_, text, outcome) = run(&f, &ws, &["motte", "fetch", "-b", "topic"]);
-    assert_eq!(outcome, "ok", "{text}");
+    follow(&f, &ws, &[]);
     let peak = f.daemon.state.lock().unwrap().reads_peak.clone();
     assert!(
         peak.get("get").copied().unwrap_or(0) >= 2,
@@ -891,11 +890,13 @@ fn an_init_whose_identity_request_fails_fails() {
     assert!(!ok, "{text}");
 }
 
-fn init_over_a_chain(f: &Fixture, length: u32) {
+fn init_over_a_chain(f: &Fixture, length: u32) -> Vec<String> {
     let tree = f.tree(&files());
     let mut tip = f.commit(tree.clone(), 1);
+    let mut chain = vec![tip.clone()];
     for seed in 2..=length {
         tip = f.commit_on(&[CommitId::try_from_hex(&tip).unwrap()], tree.clone(), seed);
+        chain.push(tip.clone());
     }
     f.daemon.state.lock().unwrap().base_tree = tree.hex();
     let mount = f.dir.path().join("mount");
@@ -917,6 +918,41 @@ fn init_over_a_chain(f: &Fixture, length: u32) {
     ];
     args.extend_from_slice(&NATIVE);
     f.jj(&mount, &args);
+    chain
+}
+
+/// The reads of commits of `chain` that `args` makes after the store moved `main` two commits past
+/// the commit that the workspace started on.
+fn held_reads_after_two_lands(args: &[&str]) -> usize {
+    let f = Fixture::with(FakeDaemon::full());
+    let chain = init_over_a_chain(&f, 80);
+    let tree = f.tree(&[("a", "3"), ("b", "2")].into());
+    let mut tip = CommitId::try_from_hex(chain.last().unwrap()).unwrap();
+    for seed in 100..102 {
+        tip = CommitId::try_from_hex(f.commit_on(&[tip], tree.clone(), seed)).unwrap();
+    }
+    let mut st = f.daemon.state.lock().unwrap();
+    st.refs.insert("main".into(), (tip.hex(), 2));
+    st.gets.clear();
+    drop(st);
+    f.jj(&f.dir.path().join("mount"), args);
+    let st = f.daemon.state.lock().unwrap();
+    st.gets.iter().filter(|g| chain.contains(g)).count()
+}
+
+/// Catches a settlement of landed commits that walks the history that the workspace held before:
+/// with no old tip to stop at, it read 62 held commits for each fetch and follow.
+#[test]
+fn a_fetch_and_a_follow_into_a_fresh_workspace_read_no_held_history() {
+    assert_eq!(
+        held_reads_after_two_lands(&["motte", "fetch", "-b", "main"]),
+        0
+    );
+    let follow = held_reads_after_two_lands(&["motte", "follow", "--json"]);
+    assert!(
+        follow <= 1,
+        "{follow} reads: only the rebase of @ reads its old parent"
+    );
 }
 
 #[test]

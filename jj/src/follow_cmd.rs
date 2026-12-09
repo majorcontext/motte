@@ -141,12 +141,19 @@ async fn rebase(
         name: branch.to_owned(),
         id: new.clone(),
     }];
-    // From the tip, not from the old tip: a `--fetch-only` run fetched the history that landed the
-    // local commits without settling it. The walk is bounded.
-    fetch::settle_landed(&mut tx, &tips, &[None])
+    let name = tx.base_workspace_helper().workspace_name().to_owned();
+    let wc = tx
+        .repo()
+        .view()
+        .get_wc_commit_id(&name)
+        .ok_or_else(|| cmd_err("the workspace has no working-copy commit"))?
+        .clone();
+    // Back to the working copy, not to the old tip: a `--fetch-only` run fetched the history that
+    // landed the local commits without settling it, and the working copy already builds on what
+    // an earlier follow settled.
+    fetch::settle_landed(&mut tx, &tips, std::slice::from_ref(&wc))
         .await
         .map_err(Fail::into_error)?;
-    let name = tx.base_workspace_helper().workspace_name().to_owned();
     let wc = tx
         .repo()
         .view()
