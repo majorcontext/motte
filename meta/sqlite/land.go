@@ -143,13 +143,9 @@ func (s *Store) ClaimLands(ctx context.Context, repo, ref, owner string, now tim
 func (s *Store) FinishLands(ctx context.Context, repo, ref, owner string, now time.Time, results []meta.LandDone) error {
 	var held, deleted bool
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, `UPDATE land_queue SET state = 'done', result = ?5, done_at = ?4 WHERE repo = ?1 AND id = ?6 AND state <> 'done' AND `+sqlcore.NotDeleted("?1")+` AND `+sqlcore.LeaseHeld)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = stmt.Close() }()
+		query := `UPDATE land_queue SET state = 'done', result = ?5, done_at = ?4 WHERE repo = ?1 AND id = ?6 AND state <> 'done' AND ` + sqlcore.NotDeleted("?1") + ` AND ` + sqlcore.LeaseHeld
 		for _, r := range results {
-			if _, err := stmt.ExecContext(ctx, repo, ref, owner, now.UnixMicro(), r.Result, r.ID); err != nil {
+			if _, err := tx.ExecContext(ctx, query, repo, ref, owner, now.UnixMicro(), r.Result, r.ID); err != nil {
 				return err
 			}
 		}
@@ -225,30 +221,22 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 // landRows appends the log rows and ends the items of m, one statement each, while applied holds. applied reads the
 // partition as ?1.
 func landRows(ctx context.Context, tx *sql.Tx, m meta.LandMove, part int, now int64, applied string) error {
-	rowStmt, err := tx.PrepareContext(ctx, `INSERT INTO land_log (repo, ref, n, old_tip, new_tip, paths)
-		SELECT ?2, ?3, (SELECT n FROM land_heads WHERE repo = ?2 AND ref = ?3) - ?4 + ?5, ?6, ?7, ?8 WHERE `+applied)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rowStmt.Close() }()
+	rowQuery := `INSERT INTO land_log (repo, ref, n, old_tip, new_tip, paths)
+		SELECT ?2, ?3, (SELECT n FROM land_heads WHERE repo = ?2 AND ref = ?3) - ?4 + ?5, ?6, ?7, ?8 WHERE ` + applied
 	for i, r := range m.Rows {
 		var paths any
 		if r.Paths != nil {
 			raw, _ := json.Marshal(r.Paths)
 			paths = string(raw)
 		}
-		if _, err := rowStmt.ExecContext(ctx, part, m.Repo, m.Ref, int64(len(m.Rows)), int64(i+1), r.Old, r.New, paths); err != nil {
+		if _, err := tx.ExecContext(ctx, rowQuery, part, m.Repo, m.Ref, int64(len(m.Rows)), int64(i+1), r.Old, r.New, paths); err != nil {
 			return err
 		}
 	}
-	doneStmt, err := tx.PrepareContext(ctx, `UPDATE land_queue SET state = 'done', result = ?4, done_at = ?5, generation = CASE WHEN ?6 THEN `+sqlcore.NextGeneration+` END
-		WHERE repo = ?2 AND id = ?3 AND state <> 'done' AND `+applied)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = doneStmt.Close() }()
+	doneQuery := `UPDATE land_queue SET state = 'done', result = ?4, done_at = ?5, generation = CASE WHEN ?6 THEN ` + sqlcore.NextGeneration + ` END
+		WHERE repo = ?2 AND id = ?3 AND state <> 'done' AND ` + applied
 	for _, r := range m.Results {
-		if _, err := doneStmt.ExecContext(ctx, part, m.Repo, r.ID, r.Result, now, r.Landed); err != nil {
+		if _, err := tx.ExecContext(ctx, doneQuery, part, m.Repo, r.ID, r.Result, now, r.Landed); err != nil {
 			return err
 		}
 	}

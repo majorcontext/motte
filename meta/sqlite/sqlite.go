@@ -381,13 +381,9 @@ func (s *Store) RetireFiles(ctx context.Context, repo string, keys []string, at 
 		return nil
 	}
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, `INSERT INTO pack_retired (repo, key, retired_at) SELECT ?1, ?2, ?3 WHERE `+sqlcore.NotDeleted("?1")+` ON CONFLICT (repo, key) DO UPDATE SET retired_at = excluded.retired_at WHERE deleting_at IS NULL`)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = stmt.Close() }()
+		query := `INSERT INTO pack_retired (repo, key, retired_at) SELECT ?1, ?2, ?3 WHERE ` + sqlcore.NotDeleted("?1") + ` ON CONFLICT (repo, key) DO UPDATE SET retired_at = excluded.retired_at WHERE deleting_at IS NULL`
 		for _, k := range keys {
-			if _, err := stmt.ExecContext(ctx, repo, k, at.UnixMicro()); err != nil {
+			if _, err := tx.ExecContext(ctx, query, repo, k, at.UnixMicro()); err != nil {
 				return err
 			}
 		}
@@ -436,13 +432,9 @@ func (s *Store) BeginDelete(ctx context.Context, repo string, keys []string, now
 	var out []string
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		out = out[:0]
-		stmt, err := tx.PrepareContext(ctx, `UPDATE pack_retired SET deleting_at = ?1 WHERE repo = ?2 AND key = ?3 AND retired_at <= ?4 AND (deleting_at IS NULL OR deleting_at <= ?5) AND `+sqlcore.NotDeleted("?2"))
-		if err != nil {
-			return err
-		}
-		defer func() { _ = stmt.Close() }()
+		query := `UPDATE pack_retired SET deleting_at = ?1 WHERE repo = ?2 AND key = ?3 AND retired_at <= ?4 AND (deleting_at IS NULL OR deleting_at <= ?5) AND ` + sqlcore.NotDeleted("?2")
 		for _, k := range keys {
-			res, err := stmt.ExecContext(ctx, now.UnixMicro(), repo, k, retiredBefore.UnixMicro(), staleBefore.UnixMicro())
+			res, err := tx.ExecContext(ctx, query, now.UnixMicro(), repo, k, retiredBefore.UnixMicro(), staleBefore.UnixMicro())
 			if err != nil {
 				return err
 			}
@@ -466,13 +458,9 @@ func (s *Store) ForgetRetired(ctx context.Context, repo string, keys []string) e
 		return nil
 	}
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, `DELETE FROM pack_retired WHERE repo = ? AND key = ?`)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = stmt.Close() }()
+		query := `DELETE FROM pack_retired WHERE repo = ? AND key = ?`
 		for _, k := range keys {
-			if _, err := stmt.ExecContext(ctx, repo, k); err != nil {
+			if _, err := tx.ExecContext(ctx, query, repo, k); err != nil {
 				return err
 			}
 		}
