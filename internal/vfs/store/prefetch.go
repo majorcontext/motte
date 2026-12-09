@@ -270,13 +270,14 @@ func (c *Cache) PrefetchBlobs(ctx context.Context, root gitpack.SHA, maxEntries 
 		var n int64
 		for ; next < len(list) && len(batch) < c.PrefetchN; next++ {
 			b := list[next]
-			if n+b.size > c.PrefetchB {
-				break
-			}
 			_, have := c.have[b.sha]
 			_, flying := c.inflight[b.sha]
 			if have || flying {
 				continue
+			}
+			alone := b.size > c.PrefetchB
+			if alone && len(batch) > 0 || !alone && n+b.size > c.PrefetchB {
+				break
 			}
 			ch := make(chan struct{})
 			chs[b.sha] = ch
@@ -284,6 +285,10 @@ func (c *Cache) PrefetchBlobs(ctx context.Context, root gitpack.SHA, maxEntries 
 			batch = append(batch, b.sha)
 			sizes = append(sizes, b.size)
 			n += b.size
+			if alone {
+				next++
+				break
+			}
 		}
 		return batch, sizes, chs, n
 	}

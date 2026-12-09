@@ -233,3 +233,19 @@ func TestPrefetchTreesReadsTheIndexAndFallsBackToBulkWhenItFails(t *testing.T) {
 		}
 	}
 }
+
+// TestPrefetchBlobsGoesPastABlobThatFillsABatchAlone: a blob over the byte limit of a batch left every worker with an
+// empty batch, so the blobs after it were never read and the run still reported itself complete.
+func TestPrefetchBlobsGoesPastABlobThatFillsABatchAlone(t *testing.T) {
+	t.Parallel()
+	m := newMemStore()
+	root := m.dir("", m.file("a", "aa"), m.file("b", strings.Repeat("b", 30)), m.file("c", "cc"), m.file("d", "dd")).SHA
+	c := prefetchCache(t, m, t.TempDir(), store.NewTreeCache(store.DefaultTreeEntries))
+	c.PrefetchB = 10
+	if _, err := c.PrefetchTrees(t.Context(), root, store.DefaultPrefetchTreeEntries); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.PrefetchBlobs(t.Context(), root, store.DefaultPrefetchTreeEntries, store.DefaultPrefetchBlobBytes); err != nil || !got.Complete || got.Blobs != 4 {
+		t.Errorf("prefetch = %+v, %v, want the 4 blobs and a complete run", got, err)
+	}
+}
