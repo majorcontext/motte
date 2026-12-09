@@ -143,7 +143,8 @@ fn a_flush_rebuilds_from_a_head_that_a_command_advanced_and_from_no_head() {
 }
 
 /// Kills the flush and then its copy, which it starts, as soon as the daemon has answered `n` more
-/// requests, as a crash of the pod does.
+/// requests, as a crash of the pod does. The signal reaches the copy after the flush is reaped, and the copy
+/// holds the lock of the rebuild until it exits, so the call waits for that lock before it returns.
 fn crash_after(f: &Fixture, ws: &Workspace, args: &[&str], n: usize) -> bool {
     let start = f.daemon.state.lock().unwrap().log.len();
     let mut cmd = f.command(&ws.mount, args, &[]);
@@ -160,6 +161,11 @@ fn crash_after(f: &Fixture, ws: &Workspace, args: &[&str], n: usize) -> bool {
         }
     };
     let status = child.wait().unwrap();
+    if killed
+        && let Ok(marker) = std::fs::File::open(ws.jj_root.join(".jj.rebuilding"))
+    {
+        marker.lock_shared().unwrap();
+    }
     killed && std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL)
 }
 
