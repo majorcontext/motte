@@ -1367,7 +1367,7 @@ A success answer holds exactly the fields that the table names. A field is never
 
 | op | request | answer |
 |---|---|---|
-| `get` | `sha` | `type`, `data` (base64) |
+| `get` | `sha` | `type`, `data` (base64). The daemon looks in four places in this order and answers from the first that has the object. First, its object cache. Second, the blobs of the node cache: a blob of at most 16 MiB is read into memory and answered only when it hashes to its name. Third, the trees of the node cache that are in memory: the tree is encoded and answered only when it hashes to its name. Fourth, the store. Callers that ask for one object at the same time make one store read. That read ends after 30 seconds, and not when its callers close their connections. |
 | `put` | `type`, `data` (base64) | `sha` |
 | `putbatch` | `objects`: list of `{type, data}`, at most 4096 | `shas`, in request order |
 | `layerpack` | `index` (optional, from 0) | `keys`: the key of each layer that the commit declares, in the order of the file, or of the one at `index`. Starts the packs in the background and answers at once. |

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -77,6 +78,55 @@ func serveOp(ctx context.Context, s store.OpObjectStore, rq request) any {
 	return empty{}
 }
 
+// objectReadBudget bounds a store read that outlives its callers, so a stalled store cannot hold the name of an object.
+const objectReadBudget = 30 * time.Second
+
+// heldObject reads a blob or a tree from the node cache. A blob that does not hash to its name is a miss, because the
+// cache checks neither the hash nor the size of a held blob.
+func (s *Server) heldObject(sha gitpack.SHA) (gitpack.Type, []byte, bool) {
+	if f, ok := s.Cache.OpenHeld(sha); ok {
+		defer f.Close()
+		if f.N > gitpack.MaxObjectBytes {
+			return 0, nil, false
+		}
+		data := make([]byte, f.N)
+		if _, err := io.ReadFull(io.NewSectionReader(f.F, f.Off, f.N), data); err == nil && gitpack.Hash(gitpack.Blob, data) == sha {
+			return gitpack.Blob, data, true
+		}
+	}
+	if t := s.Cache.CachedTree(sha); t != nil {
+		data := store.EncodeTree(t.Entries)
+		if gitpack.Hash(gitpack.Tree, data) == sha {
+			return gitpack.Tree, data, true
+		}
+	}
+	return 0, nil, false
+}
+
+// fetchObject reads one object from the store, once for all the callers that ask for it at the same time. The read does
+// not end with the request that began it.
+func (s *Server) fetchObject(ctx context.Context, sha gitpack.SHA) (cachedObject, error) {
+	ch := s.flight.DoChan(sha.String(), func() (any, error) {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), objectReadBudget)
+		defer cancel()
+		t, data, err := s.Store.Object(rctx, sha)
+		if err != nil {
+			return nil, err
+		}
+		s.known.add(sha, t, data)
+		return cachedObject{t, data}, nil
+	})
+	select {
+	case r := <-ch:
+		if r.Err != nil {
+			return cachedObject{}, r.Err
+		}
+		return r.Val.(cachedObject), nil
+	case <-ctx.Done():
+		return cachedObject{}, ctx.Err()
+	}
+}
+
 // objects serves get, put and putbatch. The names of put objects are computed here, so a client cannot name an
 // object it did not write.
 func (s *Server) objects(ctx context.Context, rq request) any {
@@ -89,12 +139,14 @@ func (s *Server) objects(ctx context.Context, rq request) any {
 		if o, ok := s.known.get(shas[0]); ok {
 			return objectAnswer{o.t.String(), base64.StdEncoding.EncodeToString(o.data)}
 		}
-		t, data, err := s.Store.Object(ctx, shas[0])
+		if t, data, ok := s.heldObject(shas[0]); ok {
+			return objectAnswer{t.String(), base64.StdEncoding.EncodeToString(data)}
+		}
+		o, err := s.fetchObject(ctx, shas[0])
 		if err != nil {
 			return storeFail(err)
 		}
-		s.known.add(shas[0], t, data)
-		return objectAnswer{t.String(), base64.StdEncoding.EncodeToString(data)}
+		return objectAnswer{o.t.String(), base64.StdEncoding.EncodeToString(o.data)}
 	case "put":
 		shas, err := s.putObjects(ctx, []api.Object{{Type: rq.Type, Data: rq.Data}})
 		if err != nil {

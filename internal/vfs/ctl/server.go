@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 
+	"golang.org/x/sync/singleflight"
+
 	"go.majorcontext.com/motte/internal/vfs/layers"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
@@ -56,7 +58,8 @@ type Server struct {
 
 	layersMu sync.RWMutex
 
-	known objectCache
+	known  objectCache
+	flight singleflight.Group
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
