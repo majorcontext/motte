@@ -178,7 +178,8 @@ func (b *memBucket) keys() []string {
 func TestABlobStreamKeepsItsBlocksOutOfTheLayerCache(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	for range 24 {
+	store.SetTailLimits(w.svc, 3, 3)
+	for range 3 {
 		w.push(192)
 	}
 	svc := w.cold()
