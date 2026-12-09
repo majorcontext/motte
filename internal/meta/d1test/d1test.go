@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -38,8 +39,8 @@ const (
 // Token is the bearer secret of the fake.
 const Token = "d1test-secret"
 
-// Start serves an empty database and returns the address of the fake. The server stops with the test. A package that
-// calls it calls testcount.Run from its TestMain.
+// Start serves a database with the schema that d1.Open migrates to and returns the address of the fake. The server
+// stops with the test. A package that calls it calls testcount.Run from its TestMain.
 func Start(t testing.TB) string {
 	t.Helper()
 	url, _ := StartPausable(t)
@@ -81,7 +82,50 @@ func StartPausableAt(t testing.TB) (string, PauseAt) {
 	mux.HandleFunc("POST /query", f.query)
 	srv := httptest.NewServer(f.auth(mux))
 	t.Cleanup(func() { srv.Close(); _ = db.Close() })
+	if err := f.migrate(srv.URL); err != nil {
+		t.Fatal(err)
+	}
 	return srv.URL, pause
+}
+
+// schema is the database that d1.Open leaves in a fake, made once for each process. Under the race detector SQLite
+// parses the whole schema again after each statement of a migration, which makes a migration for each fake slow.
+var schema struct {
+	once sync.Once
+	db   []byte
+	err  error
+}
+
+func (f *fake) migrate(url string) error {
+	made := false
+	schema.once.Do(func() {
+		made = true
+		if _, schema.err = d1.Open(context.Background(), url, Token); schema.err != nil {
+			return
+		}
+		schema.err = f.raw(func(c sqliteConn) (err error) {
+			schema.db, err = c.Serialize()
+			return err
+		})
+	})
+	if schema.err != nil || made {
+		return schema.err
+	}
+	return f.raw(func(c sqliteConn) error { return c.Deserialize(schema.db) })
+}
+
+type sqliteConn interface {
+	Serialize() ([]byte, error)
+	Deserialize([]byte) error
+}
+
+func (f *fake) raw(fn func(sqliteConn) error) error {
+	c, err := f.db.Conn(context.Background())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+	return c.Raw(func(dc any) error { return fn(dc.(sqliteConn)) })
 }
 
 type gate struct {
