@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
@@ -51,16 +52,65 @@ func startTraces(ctx context.Context) (func(), error) {
 }
 
 // startMetrics exports the metrics of reg over OTLP, on the interval of OTEL_METRIC_EXPORT_INTERVAL, so /metrics and
-// the exporter report the same values.
+// the exporter report the same metrics.
 func startMetrics(ctx context.Context, reg promclient.Gatherer) (func(), error) {
 	exp, err := otlpmetrichttp.New(ctx)
 	if err != nil {
 		return nil, err
 	}
-	reader := sdkmetric.NewPeriodicReader(exp, sdkmetric.WithProducer(promebridge.NewMetricProducer(promebridge.WithGatherer(reg))))
+	reader := sdkmetric.NewPeriodicReader(exp, sdkmetric.WithProducer(metricProducer(reg)))
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader), sdkmetric.WithResource(processResource()))
 	otel.SetMeterProvider(mp)
 	return func() { flush(mp.Shutdown) }, nil
+}
+
+// metricProducer sends each monotonic counter as delta points, because the backend sums the points of a counter. The
+// temporality selector of the reader cannot do it: the bridge marks its points cumulative, and the reader passes the
+// points of a producer through unchanged.
+func metricProducer(reg promclient.Gatherer) sdkmetric.Producer {
+	return &deltaSums{inner: promebridge.NewMetricProducer(promebridge.WithGatherer(reg)), last: map[sumKey]sumPoint{}}
+}
+
+type sumKey struct {
+	scope, name string
+	attrs       attribute.Distinct
+}
+
+type sumPoint struct {
+	value       float64
+	start, time time.Time
+}
+
+type deltaSums struct {
+	inner sdkmetric.Producer
+	mu    sync.Mutex
+	last  map[sumKey]sumPoint
+}
+
+func (d *deltaSums) Produce(ctx context.Context) ([]metricdata.ScopeMetrics, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	sms, err := d.inner.Produce(ctx)
+	for i := range sms {
+		for j, m := range sms[i].Metrics {
+			s, ok := m.Data.(metricdata.Sum[float64])
+			if !ok || !s.IsMonotonic || s.Temporality != metricdata.CumulativeTemporality {
+				continue
+			}
+			for k, dp := range s.DataPoints {
+				key := sumKey{sms[i].Scope.Name, m.Name, dp.Attributes.Equivalent()}
+				prev, seen := d.last[key]
+				d.last[key] = sumPoint{dp.Value, dp.StartTime, dp.Time}
+				if seen && dp.StartTime.Equal(prev.start) && dp.Value >= prev.value {
+					s.DataPoints[k].Value -= prev.value
+					s.DataPoints[k].StartTime = prev.time
+				}
+			}
+			s.Temporality = metricdata.DeltaTemporality
+			sms[i].Metrics[j].Data = s
+		}
+	}
+	return sms, err
 }
 
 func flush(shutdown func(context.Context) error) {
