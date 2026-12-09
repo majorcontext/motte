@@ -176,6 +176,21 @@ type UpstreamRequest struct {
 	Replace string `json:"replace,omitempty"`
 }
 
+// HistoryMark is the answer of the history mark routes: the store holds every commit that Commit reaches. Commit is
+// empty when no mark is recorded. Epoch rises when a deletion invalidates the mark.
+type HistoryMark struct {
+	Commit string `json:"commit"`
+	Epoch  int64  `json:"epoch"`
+}
+
+// HistoryMarkRequest is the body of PUT /v1/vcs/history-mark: it moves the mark to Commit when the stored mark is
+// ExpectCommit at ExpectEpoch.
+type HistoryMarkRequest struct {
+	Commit       string `json:"commit"`
+	ExpectCommit string `json:"expect_commit"`
+	ExpectEpoch  int64  `json:"expect_epoch"`
+}
+
 type OpObject struct {
 	Data string `json:"data"`
 }

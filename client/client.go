@@ -519,6 +519,22 @@ func (c *Client) SetUpstream(ctx context.Context, branch string, req api.Upstrea
 	return out, err
 }
 
+// HistoryMark returns the history mark of the repository, with an import grant. Commit is empty when none is recorded.
+func (c *Client) HistoryMark(ctx context.Context) (api.HistoryMark, error) {
+	var out api.HistoryMark
+	err := c.do(ctx, http.MethodGet, "/v1/vcs/history-mark", nil, &out)
+	return out, err
+}
+
+// SetHistoryMark moves the history mark to req.Commit, with an import grant. A stored mark that is not req.ExpectCommit
+// at req.ExpectEpoch is ErrGenerationConflict, and a commit that the store does not prove to descend from
+// req.ExpectCommit is ErrNotFastForward.
+func (c *Client) SetHistoryMark(ctx context.Context, req api.HistoryMarkRequest) (api.HistoryMark, error) {
+	var out api.HistoryMark
+	err := c.do(ctx, http.MethodPut, "/v1/vcs/history-mark", req, &out)
+	return out, err
+}
+
 func upstreamPath(branch string) string {
 	return "/v1/vcs/upstream" + segs(strings.Split(branch, "/")...)
 }

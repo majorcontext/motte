@@ -132,6 +132,7 @@ var purgePages = []string{
 	`DELETE FROM refs WHERE (repo, name) IN (SELECT repo, name FROM refs WHERE repo = ?1 ORDER BY name LIMIT ?2)`,
 	`DELETE FROM events WHERE (partition, seq) IN (SELECT partition, seq FROM events WHERE repo = ?1 ORDER BY partition, seq LIMIT ?2)`,
 	`DELETE FROM protected_refs WHERE repo = ?1`,
+	`DELETE FROM history_marks WHERE repo = ?1`,
 	`DELETE FROM land_queue WHERE seq IN (SELECT seq FROM land_queue WHERE repo = ?1 ORDER BY id LIMIT ?2)`,
 	`DELETE FROM land_leases WHERE (repo, ref) IN (SELECT repo, ref FROM land_leases WHERE repo = ?1 ORDER BY ref LIMIT ?2)`,
 	`DELETE FROM land_heads WHERE (repo, ref) IN (SELECT repo, ref FROM land_heads WHERE repo = ?1 ORDER BY ref LIMIT ?2)`,

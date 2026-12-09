@@ -310,6 +310,7 @@ type Store interface {
 	LandStore
 	UserTokenStore
 	PositionStore
+	HistoryMarkStore
 
 	// Manifest returns the manifest of a repo, or ErrNotFound.
 	Manifest(ctx context.Context, repo string) (Manifest, error)

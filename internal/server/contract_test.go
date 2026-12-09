@@ -635,6 +635,7 @@ func TestContract(t *testing.T) {
 		"file read":         contractFileReadAndCommitParents,
 		"events and ids":    contractEventsSubscriptionsAndRepoIDs,
 		"list repos":        contractListReposAnswersWhatTheCredentialNames,
+		"history mark":      contractHistoryMarkMovesForwardUnderTheEpoch,
 	})
 }
 

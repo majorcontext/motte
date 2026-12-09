@@ -28,6 +28,7 @@ func (s *Server) writeError(w http.ResponseWriter, code api.Code, msg string, de
 func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	var refConflict *meta.RefConflict
 	var opConflict *meta.OpHeadsConflict
+	var markConflict *meta.HistoryMarkConflict
 	var badRequest gitproto.RequestError
 	switch {
 	case clientCanceled(r, err):
@@ -74,6 +75,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeNotFound, "an object of the range is missing: the repository does not store the new commits", nil)
 	case errors.Is(err, errRangeTooLarge):
 		s.writeError(w, api.CodeRangeTooLarge, "the write numbers more commits than one ref write can", nil)
+	case errors.Is(err, errMarkBehind):
+		s.writeError(w, api.CodeNotFastForward, "the history mark moves only to a commit that the store proves to descend from it", nil)
 	case errors.Is(err, errUpstreamBehind):
 		s.writeError(w, api.CodeNotFastForward, "the upstream tip moves only to a commit that the store proves to descend from it", nil)
 	case errors.Is(err, errNotFastForward):
@@ -96,6 +99,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 			d = map[string]any{"ref": refView(*refConflict.Current)}
 		}
 		s.writeError(w, api.CodeGenerationConflict, "ref generation conflict", d)
+	case errors.As(err, &markConflict):
+		s.writeError(w, api.CodeGenerationConflict, "history mark conflict", map[string]any{"mark": api.HistoryMark(markConflict.Current)})
 	case errors.As(err, &opConflict):
 		s.writeError(w, api.CodeGenerationConflict, "op heads generation conflict", nil)
 	default:

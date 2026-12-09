@@ -76,6 +76,7 @@ func seedRepo(t *testing.T, s meta.Store, path string, n int) []string {
 		_, err = s.PutLayer(ctx, ws, 1, rt, meta.Layer{Key: layerKey(i), Tree: treeA, Files: 3, Bytes: 9})
 		ok(t, err)
 	}
+	ok(t, s.SetHistoryMark(ctx, rt, commitA, meta.HistoryMark{}))
 	return ids
 }
 
@@ -99,6 +100,7 @@ func readState(s meta.Store, path string, wsIDs []string) string {
 	add := func(v any, err error) { out = append(out, v, fmt.Sprint(err)) }
 	add(s.Refs(ctx, rt))
 	add(s.ProtectedRefs(ctx, rt))
+	add(s.HistoryMark(ctx, rt))
 	add(s.Manifest(ctx, rt))
 	add(s.SearchManifest(ctx, rt, "main"))
 	add(s.RetiredFiles(ctx, rt, t0.Add(time.Hour), t0.Add(time.Hour), 100))
@@ -218,6 +220,8 @@ func fencedWritesRefuse(t *testing.T, s meta.Store, sfx string) {
 		}},
 		{"touch layer", func() error { return s.TouchLayer(ctx, rt, layerKey(0), time.Now().Add(time.Hour)) }},
 		{"set protected refs", func() error { return s.SetProtectedRefs(ctx, rt, []string{"x"}) }},
+		{"set history mark", func() error { return s.SetHistoryMark(ctx, rt, commitB, meta.HistoryMark{Commit: commitA}) }},
+		{"invalidate history mark", func() error { return s.InvalidateHistoryMarks(ctx, rt) }},
 		{"swap manifest", func() error { _, err := s.SwapManifest(ctx, rt, 1, []byte("new")); return err }},
 		{"swap search manifest", func() error {
 			_, err := s.SwapSearchManifest(ctx, rt, "main", 1, []byte("new"), nil, []string{"k9"}, t0, time.Now().Add(time.Hour))
@@ -361,6 +365,9 @@ func assertPurged(t *testing.T, s meta.Store, rt string, wsIDs []string) {
 	}
 	if p, _ := s.ProtectedRefs(ctx, rt); len(p) != 0 {
 		t.Errorf("protected refs = %v after the purge", p)
+	}
+	if m, err := s.HistoryMark(ctx, rt); err != nil || m != (meta.HistoryMark{}) {
+		t.Errorf("history mark = %+v, %v after the purge", m, err)
 	}
 	if _, err := s.Manifest(ctx, rt); !errors.Is(err, meta.ErrNotFound) {
 		t.Errorf("manifest error = %v after the purge, want ErrNotFound", err)
