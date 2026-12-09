@@ -1054,7 +1054,7 @@ impl OpHeadsStore for MotteOpHeadsStore {
                 "warning: cannot carry the legacy unsynced operations to the remote op heads: {e}"
             );
         }
-        let Ok(read) = ctl.opheads(None) else {
+        let Ok(read) = ctl.opheads_cached() else {
             return Ok(local);
         };
         let remote = read.1.clone();

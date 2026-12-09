@@ -74,6 +74,24 @@ fn a_lost_answer_of_an_idempotent_request_is_resent_once() {
 }
 
 #[test]
+fn only_the_start_of_command_op_heads_read_accepts_a_cached_answer() {
+    let d = FakeDaemon::full();
+    let c = CtlClient::new(d.path());
+    let cached = || d.state.lock().unwrap().cached_reads;
+    c.opheads(None).unwrap();
+    assert_eq!(cached(), 0);
+    c.opheads_cached().unwrap();
+    assert_eq!(cached(), 1);
+    d.state.lock().unwrap().lose_answer_of = Some("opheads".into());
+    c.opheads(Some((0, &["a1".to_owned()]))).unwrap();
+    assert_eq!(
+        cached(),
+        1,
+        "the read that judges a lost answer reads the store"
+    );
+}
+
+#[test]
 fn a_lost_op_heads_swap_is_read_back_when_it_landed_and_sent_again_when_it_did_not() {
     for landed in [true, false] {
         let d = FakeDaemon::full();

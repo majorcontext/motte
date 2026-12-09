@@ -50,6 +50,8 @@ pub struct State {
     /// `unknown_op` and `dirty` carries no token.
     pub token: String,
     pub ops: HashMap<String, u64>,
+    /// The `opheads` reads that accepted a cached answer.
+    pub cached_reads: u64,
     /// The sha of each `get`, in order.
     pub gets: Vec<String>,
     pub workspace: String,
@@ -538,6 +540,7 @@ fn opheads(st: &mut State, rq: &Value) -> Answer {
     let Some((generation, heads)) = st.opheads.clone() else {
         return Err(("unknown_op", "unknown op".to_owned()));
     };
+    st.cached_reads += u64::from(rq["cached"].as_bool() == Some(true));
     let swapped: Vec<String> = rq["heads"]
         .as_array()
         .map(|a| {

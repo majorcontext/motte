@@ -11,23 +11,6 @@ import (
 
 var commitHex = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-// serveOpHeads answers opheads: a read without heads, and a compare-and-swap on the generation expect with them.
-func serveOpHeads(ctx context.Context, s store.OpHeadsStore, rq request) any {
-	ctx, cancel := context.WithTimeout(ctx, store.OpHeadsBudget)
-	defer cancel()
-	var h api.OpHeads
-	var err error
-	if len(rq.Heads) == 0 {
-		h, err = s.OpHeads(ctx)
-	} else {
-		h, err = s.SwapOpHeads(ctx, rq.Expect, rq.Heads)
-	}
-	if err != nil {
-		return storeFail(err)
-	}
-	return opHeadsAnswer{h.Generation, nonNil(h.Heads)}
-}
-
 // serveRefs answers refs and swapref. A lost swap carries the stored ref, so the shim that loses the race can retry
 // from the winner.
 func serveRefs(ctx context.Context, s store.RefStore, rq request) any {

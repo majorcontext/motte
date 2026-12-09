@@ -69,8 +69,9 @@ type Server struct {
 
 	layersMu sync.RWMutex
 
-	known  objectCache
-	flight singleflight.Group
+	opHeads opHeadsCache
+	known   objectCache
+	flight  singleflight.Group
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
@@ -186,6 +187,13 @@ func readLine(r *bufio.Reader, max int) (line []byte, tooLong bool, err error) {
 	}
 }
 
+func (s *Server) epoch() uint64 {
+	if s.Epoch == nil {
+		return 0
+	}
+	return s.Epoch.Load()
+}
+
 func (s *Server) tokenAnswer(tok Token) tokenAnswer {
 	return tokenAnswer{Boot: bootID, Token: tok.String(bootID), BaseTree: s.Workspace.BaseTree()}
 }
@@ -197,6 +205,14 @@ type callStatser interface{ CallStats() *tel.CallStats }
 // handle serves one request, counts it by op, and returns the answer to encode. The store calls that the request
 // makes count under the recorder of the workspace too.
 func (s *Server) handle(ctx context.Context, c *conn, rq request) any {
+	ans := s.handleCounted(ctx, c, rq)
+	if f, ok := ans.(failure); ok && f.Code == CodeClaimLost {
+		s.opHeads.drop()
+	}
+	return ans
+}
+
+func (s *Server) handleCounted(ctx context.Context, c *conn, rq request) any {
 	cs, _ := s.Workspace.(callStatser)
 	if cs == nil || cs.CallStats() == nil {
 		return s.dispatch(ctx, c, rq)
@@ -266,11 +282,13 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 		return s.blobClose(ctx, c, rq)
 	case "rebind":
 		if s.Epoch != nil {
-			return s.rebind(rq)
+			ans := s.rebind(rq)
+			s.opHeads.drop()
+			return ans
 		}
 	case "opheads":
 		if st, ok := s.Store.(store.OpHeadsStore); ok {
-			return serveOpHeads(ctx, st, rq)
+			return s.opHeads.serve(ctx, st, s.epoch(), rq)
 		}
 	case "refs", "swapref":
 		if st, ok := s.Store.(store.RefStore); ok {

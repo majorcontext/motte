@@ -110,6 +110,8 @@ pub enum Request {
         expect: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         heads: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cached: bool,
     },
     Refs {
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -25,7 +25,7 @@ func TestControlCallsOfMergedAreCountedWithTheirStoreCalls(t *testing.T) {
 	}
 	send(`{"op":"put","type":"blob","data":"eA=="}`)
 	send(`{"op":"opheads"}`)
-	send(`{"op":"opheads"}`)
+	send(`{"op":"opheads","cached":true}`)
 	calls, _ := send(`{"op":"stats"}`)["calls"].(map[string]any)
 	for kind, want := range map[string]float64{"ctl_put": 1, "ctl_opheads": 2, "store_object_put": 1} {
 		if c, _ := calls[kind].(map[string]any); c["count"] != want {
@@ -34,7 +34,7 @@ func TestControlCallsOfMergedAreCountedWithTheirStoreCalls(t *testing.T) {
 	}
 	x.base.Close()
 	rec := statsOf(t, logs.String(), "merged-ctl-stats")
-	for k, want := range map[string]float64{"ctl_put_count": 1, "ctl_opheads_count": 2, "store_object_put_count": 1, "store_op_heads_get_count": 2} {
+	for k, want := range map[string]float64{"ctl_put_count": 1, "ctl_opheads_count": 2, "store_object_put_count": 1, "store_op_heads_get_count": 1, "store_op_heads_cached_count": 1} {
 		if rec[k] != want {
 			t.Errorf("%s = %v, want %v", k, rec[k], want)
 		}

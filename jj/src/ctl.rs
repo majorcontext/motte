@@ -676,9 +676,25 @@ impl CtlClient {
     /// a read: it landed when the generation moved on to exactly these heads, it is sent again
     /// when the generation is still `expect`, and it lost otherwise.
     pub fn opheads(&self, swap: Option<(i64, &[String])>) -> StoreResult<(i64, Vec<String>)> {
+        self.opheads_as(swap, false)
+    }
+
+    /// Reads the remote op heads and accepts the answer that the daemon verified up to a second
+    /// ago. Only the read at the start of a command may be that old; a read that decides on what
+    /// it finds, such as the claim probe, must use `opheads`.
+    pub fn opheads_cached(&self) -> StoreResult<(i64, Vec<String>)> {
+        self.opheads_as(None, true)
+    }
+
+    fn opheads_as(
+        &self,
+        swap: Option<(i64, &[String])>,
+        cached: bool,
+    ) -> StoreResult<(i64, Vec<String>)> {
         let req = Request::OpHeads {
             expect: swap.map(|(e, _)| e),
             heads: swap.map(|(_, h)| h.to_vec()),
+            cached,
         };
         let reply: OpHeadsReply = match self.call_as(&req) {
             Err(lost @ StoreError::AnswerLost { .. }) => {
@@ -686,6 +702,7 @@ impl CtlClient {
                 let Ok(now) = self.call_as::<OpHeadsReply>(&Request::OpHeads {
                     expect: None,
                     heads: None,
+                    cached: false,
                 }) else {
                     return Err(lost);
                 };

@@ -82,7 +82,7 @@ func TestStatsRecordCountsControlAndStoreCalls(t *testing.T) {
 	d := startDaemonLogged(t, 0, slog.New(slog.NewJSONHandler(&buf, nil)))
 	d.send(`{"op":"put","type":"blob","data":"eA=="}`)
 	d.send(`{"op":"opheads"}`)
-	d.send(`{"op":"opheads"}`)
+	d.send(`{"op":"opheads","cached":true}`)
 	d.send(`{"op":"layerstate","key":"0000000000000000000000000000000000000000000000000000000000000001"}`)
 	calls, _ := d.send(`{"op":"stats"}`)["calls"].(map[string]any)
 	for kind, want := range map[string]float64{"ctl_put": 1, "ctl_opheads": 2, "ctl_layerstate": 1, "store_object_put": 1} {
@@ -98,7 +98,7 @@ func TestStatsRecordCountsControlAndStoreCalls(t *testing.T) {
 			rec = r
 		}
 	}
-	want := map[string]float64{"ctl_put_count": 1, "ctl_opheads_count": 2, "store_object_put_count": 1, "store_op_heads_get_count": 2}
+	want := map[string]float64{"ctl_put_count": 1, "ctl_opheads_count": 2, "store_object_put_count": 1, "store_op_heads_get_count": 1, "store_op_heads_cached_count": 1}
 	for k, v := range want {
 		if rec[k] != v {
 			t.Errorf("%s = %v, want %v", k, rec[k], v)
