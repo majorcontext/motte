@@ -5,6 +5,7 @@ package lower
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -47,6 +48,9 @@ type dirInfo struct {
 	sha     gitpack.SHA
 	path    string
 	gitlink bool
+	// kinds records, for each entry of the tree once this bridge loaded it, whether the entry is a directory or a
+	// gitlink (1) or another object (0), so that an id is judged without the tree after the cache dropped it.
+	kinds atomic.Pointer[[]byte]
 }
 
 func newRawFS(v *VFS, ttl time.Duration, log nodeid.Log) *rawFS {
@@ -82,10 +86,26 @@ func (b *rawFS) dirTree(ctx context.Context, d *dirInfo) (*store.Tree, syscall.E
 	if err != nil {
 		return nil, ioErrno(err)
 	}
+	d.remember(t)
 	return t, 0
 }
 
-// known reports whether id is one that this table issued.
+func (d *dirInfo) remember(t *store.Tree) {
+	if t == nil || d.kinds.Load() != nil {
+		return
+	}
+	k := make([]byte, len(t.Entries))
+	for i, e := range t.Entries {
+		if e.IsDir() || e.IsGitlink() {
+			k[i] = 1
+		}
+	}
+	d.kinds.CompareAndSwap(nil, &k)
+}
+
+// known reports whether id is one that this table issued, as far as this bridge knows the directory that holds it. It
+// never reads the store: it uses the kinds that the bridge recorded when it loaded the tree of the parent, and accepts
+// a file id under a parent that it has not loaded, which only a bridge that took over a connection can see.
 func (b *rawFS) known(id uint64) syscall.Errno {
 	ref, err := nodeid.Decode(nodeid.ID(id))
 	if err != nil {
@@ -98,14 +118,19 @@ func (b *rawFS) known(id uint64) syscall.Errno {
 		return 0
 	}
 	pd, ok := b.dir(ref.Parent)
-	if !ok {
+	if !ok || pd.gitlink {
 		return syscall.ESTALE
 	}
-	t, errno := b.dirTree(context.Background(), pd)
-	if errno != 0 {
-		return errno
+	if pd.slot == nodeid.RootSlot {
+		pd.remember(b.v.rootTree)
+	} else if pd.kinds.Load() == nil {
+		pd.remember(b.v.c.CachedTree(pd.sha))
 	}
-	if t == nil || int(ref.Index) >= len(t.Entries) || t.Entries[ref.Index].IsDir() || t.Entries[ref.Index].IsGitlink() {
+	k := pd.kinds.Load()
+	if k == nil {
+		return 0
+	}
+	if int(ref.Index) >= len(*k) || (*k)[ref.Index] != 0 {
 		return syscall.ESTALE
 	}
 	return 0
@@ -185,7 +210,8 @@ func (b *rawFS) child(ctx context.Context, d *dirInfo, t *store.Tree, idx int) (
 	if err != nil {
 		return 0, "", view{}, syscall.EIO
 	}
-	b.dirs.LoadOrStore(slot, &dirInfo{slot: slot, sha: e.SHA, path: p, gitlink: !e.IsDir()})
+	di, _ := b.dirs.LoadOrStore(slot, &dirInfo{slot: slot, sha: e.SHA, path: p, gitlink: !e.IsDir()})
+	di.(*dirInfo).remember(vw.baseTree)
 	id, err := nodeid.DirID(slot)
 	if err != nil {
 		return 0, "", view{}, syscall.EIO
@@ -438,6 +464,19 @@ func (b *rawFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
 	b.mu.Unlock()
 	if f != nil {
 		f.h.Release(fctx(cancel, &in.InHeader))
+	}
+}
+
+// OnUnmount releases the blobs of the handles that the kernel never released because the connection ended: a
+// segment that a handle holds stays pinned in the shared cache until the handle closes.
+func (b *rawFS) OnUnmount() {
+	b.mu.Lock()
+	files := b.files
+	b.files = map[uint64]*openFile{}
+	b.dirHandles = map[uint64]*dirHandle{}
+	b.mu.Unlock()
+	for _, f := range files {
+		f.h.Release(context.Background())
 	}
 }
 

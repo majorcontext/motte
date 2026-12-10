@@ -31,8 +31,14 @@ type VFS struct {
 	rootTree *store.Tree
 	// inoFn replaces inoOf in tests that force two paths to one inode number.
 	inoFn func(string) uint64
-	// nodeLog is the file log of the raw bridge, closed with v.
-	nodeLog io.Closer
+	// nodeLog is the file log of the raw bridge, closed with v. logState says what the mount of v does with it; Close
+	// waits for a mount in progress and ends the state for good. A leaked log stays open, because its server may run.
+	logMu     sync.Mutex
+	logCond   *sync.Cond
+	logState  logState
+	nodeLog   io.Closer
+	logKey    string
+	logLeaked bool
 
 	// upperFS reads the upper directory of the kernel overlay that mounts over this lower layer.
 	upperFS upperdir.FS
@@ -135,12 +141,48 @@ func (v *VFS) Close() {
 		v.prefetchWG.Wait()
 	}
 	v.emitStats(true)
-	if v.nodeLog != nil {
-		_ = v.nodeLog.Close()
+	v.logMu.Lock()
+	for v.logState == logMounting {
+		v.logCondLocked().Wait()
+	}
+	l, leaked := v.nodeLog, v.logLeaked
+	v.nodeLog, v.logState = nil, logClosed
+	v.logMu.Unlock()
+	if l != nil && !leaked {
+		_ = l.Close()
+		nodeLogOwners.Lock()
+		for k, o := range nodeLogOwners.paths {
+			if o == v {
+				delete(nodeLogOwners.paths, k)
+			}
+		}
+		nodeLogOwners.Unlock()
 	}
 	if v.ownCache {
 		_ = v.c.Close()
 	}
+}
+
+// nodeLogOwners holds the node log paths that a VFS of this process owns, from the mount attempt to Close.
+var nodeLogOwners = struct {
+	sync.Mutex
+	paths map[string]*VFS
+}{paths: map[string]*VFS{}}
+
+type logState int
+
+const (
+	logIdle logState = iota
+	logMounting
+	logServing
+	logClosed
+)
+
+func (v *VFS) logCondLocked() *sync.Cond {
+	if v.logCond == nil {
+		v.logCond = sync.NewCond(&v.logMu)
+	}
+	return v.logCond
 }
 
 // view is the state of one path in the base tree.
