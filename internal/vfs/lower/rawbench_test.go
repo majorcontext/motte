@@ -24,7 +24,7 @@ type benchTree struct {
 	jsons []string
 }
 
-func buildBenchTree(b *testing.B) *benchTree {
+func buildBenchTree(b *testing.B, nRoots, nPkgs int) *benchTree {
 	bt := &benchTree{cache: store.NewCache(nil, b.TempDir())}
 	blobs := map[gitpack.SHA][]byte{}
 	file := func(name string, n int) store.Entry {
@@ -39,10 +39,10 @@ func buildBenchTree(b *testing.B) *benchTree {
 		return sha
 	}
 	var roots []store.Entry
-	for ri := range layerRoots {
+	for ri := range nRoots {
 		rname := fmt.Sprintf("root%02d", ri)
 		var pkgs []store.Entry
-		for pi := range layerPkgs {
+		for pi := range nPkgs {
 			pname := fmt.Sprintf("pkg%04d", pi)
 			base := path.Join(rname, pname)
 			top := []store.Entry{file("LICENSE", 1100), file("README.md", 300), file("index.js", 300), file("package.json", 200)}
@@ -119,7 +119,7 @@ func (w *benchWalker) lookupPath(b *testing.B, p string) uint64 {
 }
 
 func BenchmarkRawBridge(b *testing.B) {
-	bt := buildBenchTree(b)
+	bt := buildBenchTree(b, layerRoots, layerPkgs)
 	v, err := New(b.Context(), Config{Store: bt.cache.Store, Cache: bt.cache, Tree: bt.root, TreeTime: time.Unix(1, 0)})
 	if err != nil {
 		b.Fatal(err)

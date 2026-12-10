@@ -26,3 +26,7 @@ jobs:
           GORACE: atexit_sleep_ms=0
         run: |
           sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" MOTTE_TEST_REQUIRE_FUSE=1 go test -race -count=1 -p 1 ./internal/vfs/...
+      - name: Mounted rows of the lower layer, node bridge and raw bridge
+        run: |
+          set -o pipefail
+          sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" MOTTE_TEST_REQUIRE_FUSE=1 go test -run '^$' -bench 'MountedLower' -benchtime 1x -count 3 ./internal/vfs/lower | go run ./internal/vfs/fsbench/cmd/benchrows -samples 3
