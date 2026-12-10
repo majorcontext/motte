@@ -245,6 +245,45 @@ fn a_git_push_sends_the_new_commit_to_origin_and_records_the_bookmark() {
     assert!(listed.contains("@origin: "), "{listed}");
 }
 
+#[test]
+fn a_git_push_whose_op_heads_swap_stalls_once_retries_and_records_the_bookmark() {
+    let s = Setup::new();
+    let commit = s.bookmark("feature", "one");
+    s.f.daemon.state.lock().unwrap().stall_swap_ms = Some(450);
+    let mut env = s.origin.env();
+    env.push(("MOTTE_OPHEADS_BUDGET_MS".to_owned(), "300".to_owned()));
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (ok, text) =
+        s.f.jj_try(&s.ws.mount, &["motte", "push", "-b", "feature"], &env);
+    assert!(ok, "{text}");
+    assert_eq!(s.origin.tip("feature"), commit);
+    let listed = s.f.jj(&s.ws.mount, &["bookmark", "list", "-a", "feature"]);
+    assert!(listed.contains("@origin: "), "{listed}");
+}
+
+#[test]
+fn a_git_push_whose_upload_of_an_operation_stalls_is_not_retried() {
+    let s = Setup::new();
+    s.bookmark("feature", "one");
+    s.f.daemon.state.lock().unwrap().stall_putop_ms = Some(450);
+    let mut env = s.origin.env();
+    env.push(("MOTTE_OPHEADS_BUDGET_MS".to_owned(), "300".to_owned()));
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (ok, text) =
+        s.f.jj_try(&s.ws.mount, &["motte", "push", "-b", "feature"], &env);
+    assert!(!ok && text.contains("could not be confirmed"), "{text}");
+}
+
+#[test]
+fn a_git_push_whose_op_heads_swap_fails_says_that_the_record_is_unconfirmed() {
+    let s = Setup::new();
+    s.bookmark("feature", "one");
+    s.f.daemon.state.lock().unwrap().fail_swap = Some("vcs_claim_lost".into());
+    let (ok, text) = s.jj(&["motte", "push", "-b", "feature"]);
+    assert!(!ok && text.contains("could not be confirmed"), "{text}");
+    assert!(!text.contains("not recorded"), "{text}");
+}
+
 /// About 20 MiB of text, which is valid UTF-8 so that a test can read it back as a string.
 fn big_text() -> String {
     let mut text = String::with_capacity(21 << 20);

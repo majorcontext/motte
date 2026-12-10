@@ -28,6 +28,7 @@ pub struct CommandContext {
     pub abandoned: AtomicBool,
     pub(crate) ended: AtomicBool,
     pub(crate) closed: AtomicBool,
+    pub(crate) retry_stalled_update: AtomicBool,
     pub quiet: AtomicBool,
     pub force_full: AtomicBool,
     pub last_snapshot: [AtomicU64; 2],

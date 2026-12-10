@@ -5,8 +5,8 @@
 use std::collections::HashSet;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
@@ -843,6 +843,58 @@ pub fn refuse_pending_ops(
 /// the read of the remote heads and the swap. A command whose update spends it fails.
 pub const MIRROR_BUDGET: Duration = Duration::from_secs(10);
 
+const RETRY_BUDGET: Duration = Duration::from_secs(5);
+
+/// Lets one op heads update of the command run once more after its budget ran out, with a shorter
+/// one, while the permit lives. A push asks for it around the record of its bookmarks, which have
+/// moved at the remote before the update starts.
+pub fn allow_a_retry(ctx: &Arc<crate::context::CommandContext>) -> RetryPermit {
+    ctx.retry_stalled_update.store(true, Ordering::SeqCst);
+    RetryPermit(ctx.clone())
+}
+
+pub struct RetryPermit(Arc<crate::context::CommandContext>);
+
+impl Drop for RetryPermit {
+    fn drop(&mut self) {
+        self.0.retry_stalled_update.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The budget of an update; `MOTTE_OPHEADS_BUDGET_MS` replaces both the first and the retry budget.
+fn update_budget(retry: bool) -> Duration {
+    std::env::var("MOTTE_OPHEADS_BUDGET_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(if retry { RETRY_BUDGET } else { MIRROR_BUDGET })
+}
+
+/// The step of an update that is running and when it began, for the span of a stalled update.
+#[derive(Default)]
+struct Progress(Mutex<(&'static str, Option<Instant>)>);
+
+impl Progress {
+    fn step(&self, name: &'static str) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = (name, Some(Instant::now()));
+    }
+
+    fn running(&self) -> (&'static str, i64) {
+        let (name, since) = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (name, since.map_or(0, |t| t.elapsed().as_millis() as i64))
+    }
+}
+
+/// Each try keeps its own flag, because an abandoned worker can clear its flag when its late answer
+/// refuses or conflicts, and that says nothing about the swap of the other try.
+fn a_swap_may_have_taken_effect(first: &AtomicBool, retry: Option<&AtomicBool>) -> bool {
+    first.load(Ordering::SeqCst) || retry.is_some_and(|r| r.load(Ordering::SeqCst))
+}
+
+fn budget_ran_out(e: &StoreError) -> bool {
+    matches!(e, StoreError::Local(m) if m.contains("budget ran out") || m.contains("did not finish in time"))
+}
+
 /// Runs `call` on a thread and waits until `deadline`, because a daemon call has no timeout of
 /// its own. A call that answers nothing in time fails, and the context records that a thread was
 /// abandoned.
@@ -899,6 +951,8 @@ impl MotteOpHeadsStore {
         old_ids: &[OperationId],
         new_id: &OperationId,
         sent: Arc<AtomicBool>,
+        progress: Arc<Progress>,
+        budget: Duration,
     ) -> Result<(), StoreError> {
         let repo = self
             .repo_dir()
@@ -907,7 +961,7 @@ impl MotteOpHeadsStore {
         let new = new_id.hex();
         let new_id = new_id.clone();
         let old: Vec<String> = old_ids.iter().map(|id| id.hex()).collect();
-        let deadline = Instant::now() + MIRROR_BUDGET;
+        let deadline = Instant::now() + budget;
         let ctx = self.ctx.clone();
         let outer = ctx.clone();
         let loaded = ctx
@@ -917,14 +971,17 @@ impl MotteOpHeadsStore {
             .remove(&self.dir);
         let dir = self.dir.clone();
         within(&outer, deadline, move || {
+            progress.step("drain_legacy");
             drain_legacy(&ctl, &repo, deadline)?;
             refuse_pending_ops(&ctx, &repo, std::slice::from_ref(&new_id))?;
+            progress.step("put_ops");
             let put = put_ops(
                 &ctl,
                 &repo,
                 &unstored_closure(&ctx, &repo, &new_id)?,
                 Some(deadline),
             );
+            progress.step("join_background");
             if let Err(e) = crate::ctl::join_background(
                 &ctx,
                 deadline.saturating_duration_since(Instant::now()),
@@ -934,10 +991,12 @@ impl MotteOpHeadsStore {
             }
             settle_unswapped(&ctx);
             put?;
+            progress.step("opheads_read");
             let remote = match loaded {
                 Some(remote) => remote,
                 None => ctl.opheads(None)?,
             };
+            progress.step("swap");
             mirror_noting(&ctl, remote, &old, &[new], deadline, &sent)?;
             if let Some(now) = ctl.last_opheads() {
                 ctx.loaded
@@ -1065,7 +1124,7 @@ impl OpHeadsStore for MotteOpHeadsStore {
         old_ids: &[OperationId],
         new_id: &OperationId,
     ) -> Result<(), OpHeadsStoreError> {
-        let _op = crate::trace::span("jj.op_heads.update");
+        let mut _op = crate::trace::span("jj.op_heads.update");
         let mut intent = None;
         if let Some(ctl) = self.ctl() {
             intent = match self
@@ -1082,9 +1141,42 @@ impl OpHeadsStore for MotteOpHeadsStore {
                 None => None,
             };
             let sent = Arc::new(AtomicBool::new(false));
-            let result = self.update_remote(ctl, old_ids, new_id, sent.clone());
+            let progress = Arc::new(Progress::default());
+            let mut retry_sent = None;
+            let mut result = self.update_remote(
+                CtlClient::new_in(self.ctx.clone(), ctl.path().to_owned()),
+                old_ids,
+                new_id,
+                sent.clone(),
+                progress.clone(),
+                update_budget(false),
+            );
+            if let Err(e) = &result
+                && budget_ran_out(e)
+            {
+                let (step, ms) = progress.running();
+                _op.set_str("stalled_step", step);
+                _op.set("stalled_ms", ms);
+                _op.set("swap_sent", i64::from(sent.load(Ordering::SeqCst)));
+                if matches!(step, "opheads_read" | "swap")
+                    && self.ctx.retry_stalled_update.swap(false, Ordering::SeqCst)
+                {
+                    _op.set("retried", 1);
+                    let again = Arc::new(AtomicBool::new(sent.load(Ordering::SeqCst)));
+                    retry_sent = Some(again.clone());
+                    result = self.update_remote(
+                        self.ctl().unwrap_or(ctl),
+                        old_ids,
+                        new_id,
+                        again,
+                        Arc::new(Progress::default()),
+                        update_budget(true),
+                    );
+                }
+            }
+            let swapped = a_swap_may_have_taken_effect(&sent, retry_sent.as_deref());
             if let (Err(_), Some(intent)) = (&result, &intent)
-                && !sent.load(Ordering::SeqCst)
+                && !swapped
             {
                 let _ = std::fs::remove_file(&intent.path);
             }
@@ -1181,6 +1273,7 @@ fn unsent(e: &StoreError) -> bool {
 }
 
 /// `sent` is true from before a swap is attempted until the swap is known not to have taken effect.
+/// A flag that is already true says that an earlier try may have swapped, and it stays true.
 /// An abandoned worker checks the budget after it sets the flag and before it sends, so a caller
 /// that reads it false after a failure knows that no swap took effect and none will.
 pub fn mirror_noting(
@@ -1191,7 +1284,7 @@ pub fn mirror_noting(
     deadline: Instant,
     sent: &AtomicBool,
 ) -> Result<(), StoreError> {
-    let mut doubt = false;
+    let mut doubt = sent.load(Ordering::SeqCst);
     loop {
         let (generation, current) = remote;
         let heads = merged(current, old, new);
@@ -1672,5 +1765,32 @@ mod intent_tests {
         let heads = pollster::block_on(store.local.get_op_heads()).unwrap();
         assert_eq!(heads, [new]);
         assert!(!path.exists());
+    }
+}
+
+#[cfg(test)]
+mod swap_flag_tests {
+    use super::*;
+
+    #[test]
+    fn a_retry_permit_belongs_to_the_context_that_took_it() {
+        let a = Arc::<crate::context::CommandContext>::default();
+        let b = Arc::<crate::context::CommandContext>::default();
+        let permit = allow_a_retry(&a);
+        assert!(!b.retry_stalled_update.load(Ordering::SeqCst));
+        let _other = allow_a_retry(&b);
+        drop(permit);
+        assert!(!a.retry_stalled_update.load(Ordering::SeqCst));
+        assert!(b.retry_stalled_update.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_late_clear_of_the_first_flag_keeps_the_swap_of_the_retry_possible() {
+        let first = AtomicBool::new(true);
+        let retry = AtomicBool::new(true);
+        first.store(false, Ordering::SeqCst);
+        assert!(a_swap_may_have_taken_effect(&first, Some(&retry)));
+        retry.store(false, Ordering::SeqCst);
+        assert!(!a_swap_may_have_taken_effect(&first, Some(&retry)));
     }
 }

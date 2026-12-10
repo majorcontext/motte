@@ -82,6 +82,17 @@ impl Fail {
         }
     }
 
+    /// Says that the bookmarks moved at the remote and that the record of this operation is not confirmed.
+    pub fn unrecorded(self) -> Self {
+        let message = self.error.error.to_string();
+        Self {
+            outcome: self.outcome,
+            error: user_error(format!(
+                "{message}; the bookmarks moved at {REMOTE} but the record of this operation could not be confirmed, and the next fetch shows them as moved"
+            )),
+        }
+    }
+
     pub fn into_error(self) -> CommandError {
         self.error
     }
@@ -453,6 +464,8 @@ pub(crate) async fn record(
     targets: &[Target],
     already: bool,
 ) -> Result<(), Fail> {
+    let _permit =
+        (!already).then(|| motte_jj::stores::allow_a_retry(&motte_jj::context::current()));
     let mut tx = ws.start_transaction();
     for t in targets {
         let symbol = RefName::new(&t.name).to_remote_symbol(RemoteName::new(REMOTE));
@@ -466,7 +479,11 @@ pub(crate) async fn record(
     }
     let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
     tx.finish(ui, format!("push {} to {REMOTE}", names.join(", ")))
-        .await?;
+        .await
+        .map_err(|e| {
+            let fail = Fail::from(e);
+            if already { fail } else { fail.unrecorded() }
+        })?;
     let line = if already {
         format!("{} already at {REMOTE}", names.join(", "))
     } else {

@@ -14,7 +14,7 @@ use gix::objs::Kind;
 use jj_lib::object_id::ObjectId as _;
 use motte_jj::backend::NativeBackend;
 use motte_jj::ctl::{Code, CtlClient, ObjectStore, hash_object};
-use motte_jj::stores::{mirror, put_ops};
+use motte_jj::stores::{mirror, mirror_noting, put_ops};
 
 fn blobs(n: usize) -> Vec<Vec<u8>> {
     (0..n).map(|i| format!("blob {i}\n").into_bytes()).collect()
@@ -768,6 +768,18 @@ fn a_step_does_not_run_after_a_failed_send_and_runs_after_the_retry() {
     d.state.lock().unwrap().failing.clear();
     c.flush_deferred().unwrap();
     assert!(ran.load(SeqCst));
+}
+
+#[test]
+fn a_swap_flag_that_an_earlier_try_set_survives_a_conflict_and_a_spent_budget() {
+    let d = FakeDaemon::start(true);
+    d.state.lock().unwrap().fail_swap = Some("vcs_generation_conflict".into());
+    let c = CtlClient::new(d.path());
+    let sent = std::sync::atomic::AtomicBool::new(true);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+    let swap = mirror_noting(&c, (0, vec![]), &[], &["head".to_owned()], deadline, &sent);
+    assert!(swap.is_err());
+    assert!(sent.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[test]

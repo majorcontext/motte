@@ -92,6 +92,10 @@ pub struct State {
     pub swapped_unstored: Vec<String>,
     /// The code that every swap of the op heads fails with, a read of them still working.
     pub fail_swap: Option<String>,
+    /// The milliseconds that the next swap of the op heads waits before it answers.
+    pub stall_swap_ms: Option<u64>,
+    /// The milliseconds that the next put of an operation waits before it answers.
+    pub stall_putop_ms: Option<u64>,
     /// The swaps of the op heads that the daemon took.
     pub swaps: u64,
     /// A directory that the next swap of the op heads makes read-only, so the checkout after the
@@ -584,6 +588,9 @@ fn opheads(st: &mut State, rq: &Value) -> Answer {
             Err((code, "the swap is set to fail".to_owned()))
         }
         Some(e) if !swapped.is_empty() => {
+            if let Some(ms) = st.stall_swap_ms.take() {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
             if e != generation {
                 return Err(("vcs_generation_conflict", "the generation moved".to_owned()));
             }
@@ -615,6 +622,11 @@ fn opheads(st: &mut State, rq: &Value) -> Answer {
 }
 
 fn op_object(st: &mut State, rq: &Value) -> Answer {
+    if rq["op"].as_str() == Some("putop")
+        && let Some(ms) = st.stall_putop_ms.take()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
     let kind = rq["type"]
         .as_str()
         .filter(|k| ["operations", "views"].contains(k));
