@@ -277,6 +277,10 @@ func (s *Service) cachedBlock(k blockKey) (any, bool) {
 // warmLayerBytes bounds the record region of a layer that a warm request reads whole.
 const warmLayerBytes = 8 << 20
 
+// warmSpanBlocks bounds what one miss of a warm request reads from a layer above warmLayerBytes to about 224 KiB, while a
+// walk that needs most of the blocks still reads the layer in few reads.
+const warmSpanBlocks = 32
+
 // defaultWarmChunk is the number of blocks of one read of the record region: about 900 KiB. Each read holds three times
 // its length of the read budget, so the budget bounds how many run at once.
 const defaultWarmChunk = 128
@@ -388,7 +392,31 @@ func (s *Service) readRuns(ctx context.Context, key, ckey string, need []int, sp
 }
 
 func (s *Service) readIndexRuns(ctx context.Context, h *layerH, l *dirLayer, names []midx.SHA) error {
-	return s.readRuns(ctx, h.key, h.key, l.dir.BlocksFor(names), l.dir.BlockRange, func(_ int, b []byte) ([]byte, error) { return b, nil })
+	return s.readBlocks(ctx, h, l, s.spans(ctx, l, l.dir.BlocksFor(names)))
+}
+
+func (s *Service) readBlocks(ctx context.Context, h *layerH, l *dirLayer, need []int) error {
+	return s.readRuns(ctx, h.key, h.key, need, l.dir.BlockRange, func(_ int, b []byte) ([]byte, error) { return b, nil })
+}
+
+// spans widens the blocks of a warm request on a layer that is too large to warm whole to the aligned spans that hold
+// them: the names of a history are spread over the layer by their hashes, so a walk would otherwise read about one
+// block for each commit.
+func (s *Service) spans(ctx context.Context, l *dirLayer, need []int) []int {
+	if !warm(ctx) || int64(l.dir.N)*midx.RecordSize <= s.warmMax || s.warmSpan <= 1 {
+		return need
+	}
+	var out []int
+	for _, b := range need {
+		first := b / s.warmSpan * s.warmSpan
+		if len(out) > 0 && out[len(out)-1] >= first {
+			continue
+		}
+		for i := first; i < min(first+s.warmSpan, l.dir.Blocks()); i++ {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 func (s *Service) block(ctx context.Context, h *layerH, l *dirLayer, i int) ([]byte, error) {
@@ -397,11 +425,20 @@ func (s *Service) block(ctx context.Context, h *layerH, l *dirLayer, i int) ([]b
 		s.ihits.Add(1)
 		return b.([]byte), nil
 	}
-	if warm(ctx) && int64(l.dir.N)*midx.RecordSize <= warmLayerBytes {
+	if warm(ctx) && int64(l.dir.N)*midx.RecordSize <= s.warmMax {
 		if err := s.warmLayer(ctx, h, l); err != nil {
 			return nil, err
 		}
 		if b, ok := s.icache.get(k); ok {
+			s.ihits.Add(1)
+			return b.([]byte), nil
+		}
+	}
+	if span := s.spans(ctx, l, []int{i}); len(span) > 1 {
+		if err := s.readBlocks(ctx, h, l, span); err != nil {
+			return nil, err
+		}
+		if b, ok := s.cachedBlock(k); ok {
 			s.ihits.Add(1)
 			return b.([]byte), nil
 		}

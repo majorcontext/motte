@@ -32,6 +32,10 @@ func WithWarmChunkBlocks(n int) Option { return func(s *Service) { s.warmChunk =
 // WithRunGapBlocks sets the largest gap between missing blocks that one run of a lookup of many names reads.
 func WithRunGapBlocks(n int) Option { return func(s *Service) { s.runGap = n } }
 
+func WithWarmLayerBytes(n int64) Option { return func(s *Service) { s.warmMax = n } }
+
+func WithWarmSpanBlocks(n int) Option { return func(s *Service) { s.warmSpan = n } }
+
 // DirBlocks is the key, the number of blocks and the record region bytes of the directory layer of repo with the most
 // blocks, and for each name the block that a lookup of it alone reads, or -1.
 func DirBlocks(s *Service, repo Repo, names []gitpack.SHA) (key string, blocks int, region int64, need []int, err error) {
