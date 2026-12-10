@@ -25,13 +25,6 @@ func WithOptions(opts []Option) Option {
 
 func WithSmall(st smallstore.Store) Option { return func(s *Service) { s.small = st } }
 
-func (s *Service) pendingGuess() int64 {
-	if s.small != nil {
-		return 1
-	}
-	return 0
-}
-
 type inlineObject struct {
 	t    gitpack.Type
 	data []byte
@@ -130,16 +123,27 @@ func (s *Service) GetOpIn(ctx context.Context, repo Repo, ws string, kind OpKind
 	if v, ok := s.opcache.get(key); ok {
 		return v.([]byte), nil
 	}
-	if s.small != nil {
-		sv, err := s.small.SmallRead(ctx, repo.String(), ws, []smallstore.Key{{Workspace: true, Kind: string(kind), ID: id}})
-		if err != nil {
-			return nil, err
-		}
-		if len(sv.Hits) > 0 {
-			return sv.Hits[0].Data, nil
-		}
+	if s.small == nil {
+		return s.GetOp(ctx, ws, kind, id)
 	}
-	return s.GetOp(ctx, ws, kind, id)
+	type inline struct {
+		view smallstore.View
+		err  error
+	}
+	got := make(chan inline, 1)
+	go func() {
+		v, err := s.small.SmallRead(ctx, repo.String(), ws, []smallstore.Key{{Workspace: true, Kind: string(kind), ID: id}})
+		got <- inline{v, err}
+	}()
+	data, err := s.GetOp(ctx, ws, kind, id)
+	in := <-got
+	if in.err == nil && len(in.view.Hits) > 0 {
+		return in.view.Hits[0].Data, nil
+	}
+	if in.err != nil && err != nil {
+		return nil, in.err
+	}
+	return data, err
 }
 
 func References(t gitpack.Type, data []byte) ([]gitpack.SHA, error) {

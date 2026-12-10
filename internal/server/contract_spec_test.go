@@ -180,7 +180,9 @@ var matrixScopes = []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWr
 
 func TestEveryRouteAcceptsExactlyTheScopesOfTheSpecTable(t *testing.T) {
 	t.Parallel()
-	e := newEnvOn(t, func(t testing.TB) *testserver.Server { return testserver.Start(t, testserver.WithSearch(), testserver.WithSmallCommit()) })
+	e := newEnvOn(t, func(t testing.TB) *testserver.Server {
+		return testserver.Start(t, testserver.WithSearch(), testserver.WithSmallCommit())
+	})
 	e.want(e.claim("ws1", 1, repoText), 200, "")
 	tokens := map[grant.Scope]string{
 		grant.ScopeNode: e.nodeGrant("ws1", 1), grant.ScopeRead: e.readGrant(repoText), grant.ScopeWrite: e.WriteGrant(t, repoText),

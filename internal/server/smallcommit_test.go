@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -157,7 +158,14 @@ func TestSmallCommitRefusesBadInputWithoutADecision(t *testing.T) {
 	big.op("operations", opOne, []byte("o"))
 	e.want(post(big.request("bad6", 1, 0, opOne)), 413, "vcs_object_too_large")
 
-	for _, id := range []string{"bad1", "bad2", "bad3", "bad4", "bad5", "bad6"} {
+	upper := &smallChain{}
+	upper.git(gitpack.Blob, []byte("upper\n"))
+	upper.op("operations", opOne, []byte("o"))
+	req := upper.request("bad7", 1, 0, opOne)
+	req.Items[0].ID = strings.ToUpper(req.Items[0].ID)
+	e.want(post(req), 400, "vcs_object_invalid")
+
+	for _, id := range []string{"bad1", "bad2", "bad3", "bad4", "bad5", "bad6", "bad7"} {
 		e.want(e.call(http.MethodGet, "/v1/vcs/commit-small/"+id, tok, nil), 404, "vcs_not_found")
 	}
 	if h := e.call(http.MethodGet, "/v1/vcs/op-heads", tok, nil); h.status != 404 {
@@ -329,5 +337,74 @@ func TestSmallCommitIsReadableOnEveryWorkspaceRoute(t *testing.T) {
 	}
 	if walk, err := cl.CommitWalk(ctx, commit.String(), 10); err != nil || len(walk) != 2 {
 		t.Fatalf("walk = %d commits, %v", len(walk), err)
+	}
+}
+
+func TestSmallCommitTakesEmptyObjectsToAFreshRepoAndHoldsTheStoredBound(t *testing.T) {
+	t.Parallel()
+	e := smallEnv(t)
+	e.want(e.claim("ws1", 1, repoText), 200, "")
+	tok := e.nodeGrant("ws1", 1)
+	post := func(c *smallChain, id string, expect int64) reply {
+		return e.call(http.MethodPost, "/v1/vcs/commit-small", tok, c.request(id, 1, expect, opOne))
+	}
+	edge := &smallChain{}
+	edge.git(gitpack.Blob, bytes.Repeat([]byte{'x'}, smallstore.MaxBody))
+	edge.op("operations", opOne, []byte("o"))
+	e.want(post(edge, "edge", 0), 413, "vcs_object_too_large")
+
+	c := &smallChain{}
+	empty := c.git(gitpack.Blob, nil)
+	tree := c.git(gitpack.Tree, nil)
+	commit := c.git(gitpack.Commit, commitOf(tree, gitpack.SHA{}, "empty"))
+	c.op("operations", opOne, bytes.Repeat([]byte{'o'}, smallstore.MaxBody-1))
+	e.want(post(c, "fresh", 0), 413, "vcs_object_too_large")
+	c.items, c.body = c.items[:3], c.body[:len(c.body)-(smallstore.MaxBody-1)]
+	c.op("operations", opOne, []byte("o"))
+	e.want(post(c, "fresh2", 0), 200, "")
+	cl := e.Client(tok)
+	if has, err := cl.Has(context.Background(), []string{empty.String(), tree.String(), commit.String()}); err != nil || !has[0] || !has[1] || !has[2] {
+		t.Fatalf("has = %v, %v", has, err)
+	}
+	if got, err := cl.Blobs(context.Background(), []string{empty.String()}); err != nil || len(got) != 1 || len(got[0]) != 0 {
+		t.Fatalf("blobs = %q, %v", got, err)
+	}
+}
+
+func TestSmallCommitEditsOfABigDirectoryStayInlineAcrossCommits(t *testing.T) {
+	t.Parallel()
+	e := smallEnv(t)
+	e.want(e.claim("ws1", 1, repoText), 200, "")
+	tok := e.nodeGrant("ws1", 1)
+	var objs []client.Object
+	var entries []byte
+	for i := range 2000 {
+		data := []byte(fmt.Sprintf("file %d\n", i))
+		sha := gitpack.Hash(gitpack.Blob, data)
+		objs = append(objs, client.Object{Type: "blob", Data: data})
+		entries = append(entries, treeOf(fmt.Sprintf("f%04d", i), sha)...)
+	}
+	tree := gitpack.Hash(gitpack.Tree, entries)
+	cm := commitOf(tree, gitpack.SHA{}, "big")
+	base := gitpack.Hash(gitpack.Commit, cm)
+	objs = append(objs, client.Object{Type: "tree", Data: entries}, client.Object{Type: "commit", Data: cm})
+	if _, err := e.Client(tok).PutObjects(context.Background(), objs); err != nil {
+		t.Fatal(err)
+	}
+	edit := func(parent gitpack.SHA, dir []byte, tag, op string) (*smallChain, []byte, gitpack.SHA) {
+		c := &smallChain{}
+		blob := c.git(gitpack.Blob, []byte("edit "+tag+"\n"))
+		next := append(append([]byte{}, dir...), treeOf("g"+tag, blob)...)
+		tr := c.git(gitpack.Tree, next)
+		commit := c.git(gitpack.Commit, commitOf(tr, parent, tag))
+		c.op("operations", op, []byte("operation-"+tag))
+		return c, next, commit
+	}
+	c1, dir1, commit1 := edit(base, entries, "one", opOne)
+	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", tok, c1.request("c1", 1, 0, opOne)), 200, "")
+	c2, _, commit2 := edit(commit1, dir1, "two", opTwo)
+	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", tok, c2.request("c2", 1, 1, opTwo)), 200, "")
+	if has, err := e.Client(tok).Has(context.Background(), []string{commit1.String(), commit2.String()}); err != nil || !has[0] || !has[1] {
+		t.Fatalf("has = %v, %v", has, err)
 	}
 }

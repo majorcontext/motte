@@ -15,7 +15,7 @@ import (
 const (
 	smallBodyBytes      = smallstore.MaxBody
 	smallRequestMax     = smallBodyBytes*4/3 + 64<<10
-	smallEdgeMax        = 512
+	smallEdgeMax        = 4096
 	smallRetention      = 24 * time.Hour
 	smallWorkspaceCount = 256
 	smallWorkspaceBytes = 8 << 20
@@ -71,7 +71,7 @@ func (s *Server) checkSmall(r *http.Request, c call, req api.CommitSmallRequest,
 	ops := map[string]bool{}
 	var refs []gitpack.SHA
 	for _, it := range req.Items {
-		if it.Offset < 0 || it.Length <= 0 || it.Offset > len(data) || it.Length > len(data)-it.Offset {
+		if it.Offset < 0 || it.Length < 0 || it.Offset > len(data) || it.Length > len(data)-it.Offset {
 			return nil, nil, store.ErrInvalid
 		}
 		raw := data[it.Offset : it.Offset+it.Length]
@@ -80,7 +80,7 @@ func (s *Server) checkSmall(r *http.Request, c call, req api.CommitSmallRequest,
 		case it.Scope == "repo" && it.Kind == store.SmallGit:
 			t := gitpack.ParseType(it.Type)
 			sha, err := gitpack.ParseSHA(it.ID)
-			if t == 0 || err != nil || gitpack.Hash(t, raw) != sha {
+			if t == 0 || err != nil || sha.String() != it.ID || gitpack.Hash(t, raw) != sha {
 				return nil, nil, store.ErrInvalid
 			}
 			found, err := store.References(t, raw)
@@ -93,7 +93,7 @@ func (s *Server) checkSmall(r *http.Request, c call, req api.CommitSmallRequest,
 			stored = append(stored, raw...)
 			items = append(items, smallstore.Item{Key: smallstore.Key{Kind: store.SmallGit, ID: it.ID}, Offset: start, Length: len(stored) - start})
 		case it.Scope == "workspace" && (it.Kind == string(store.OpOperation) || it.Kind == string(store.OpView)):
-			if !store.ValidOpID(it.ID) {
+			if !store.ValidOpID(it.ID) || len(raw) == 0 {
 				return nil, nil, store.ErrInvalid
 			}
 			if it.Kind == string(store.OpOperation) {
@@ -104,6 +104,9 @@ func (s *Server) checkSmall(r *http.Request, c call, req api.CommitSmallRequest,
 		default:
 			return nil, nil, store.ErrInvalid
 		}
+	}
+	if len(stored) > smallstore.MaxBody {
+		return nil, nil, smallstore.ErrTooLarge
 	}
 	for _, h := range req.Heads {
 		if ops[h] {

@@ -431,10 +431,13 @@ func (s *Service) loadManifest(ctx context.Context, repo Repo) (midx.Manifest, i
 func (s *Service) loadManifestRow(ctx context.Context, repo Repo) (midx.Manifest, meta.Manifest, error) {
 	row, err := s.index.Manifest(ctx, repo.String())
 	if errors.Is(err, meta.ErrNotFound) {
-		return midx.Manifest{}, meta.Manifest{Pending: s.pendingGuess()}, nil
+		return midx.Manifest{}, meta.Manifest{}, nil
 	}
 	if err != nil {
 		return midx.Manifest{}, meta.Manifest{}, err
+	}
+	if len(row.Body) == 0 {
+		return midx.Manifest{}, meta.Manifest{Generation: row.Generation, Pending: row.Pending}, nil
 	}
 	m, err := midx.DecodeManifest(row.Body)
 	return m, meta.Manifest{Generation: row.Generation, Pending: row.Pending}, err

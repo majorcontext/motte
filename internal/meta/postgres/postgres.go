@@ -254,12 +254,13 @@ func (s *Store) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo s
 
 func (s *Store) Manifest(ctx context.Context, repo string) (meta.Manifest, error) {
 	var m meta.Manifest
-	err := s.Pool.QueryRow(ctx, `SELECT generation, body, COALESCE((SELECT bodies FROM small_usage WHERE scope = 'r:' || $1), 0) FROM pack_manifests WHERE repo = $1`, repo).Scan(&m.Generation, &m.Body, &m.Pending)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return meta.Manifest{}, meta.ErrNotFound
-	}
+	var found bool
+	err := s.Pool.QueryRow(ctx, `SELECT COALESCE(m.generation, 0), COALESCE(m.body, ''::bytea), COALESCE(u.bodies, 0), m.repo IS NOT NULL FROM (SELECT $1::text AS repo) r LEFT JOIN pack_manifests m ON m.repo = r.repo LEFT JOIN small_usage u ON u.scope = 'r:' || r.repo`, repo).Scan(&m.Generation, &m.Body, &m.Pending, &found)
 	if err != nil {
 		return meta.Manifest{}, fmt.Errorf("postgres: read manifest: %w", err)
+	}
+	if !found && m.Pending == 0 {
+		return meta.Manifest{}, meta.ErrNotFound
 	}
 	return m, nil
 }
