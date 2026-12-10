@@ -1110,7 +1110,7 @@ func nativeSlice(found []placed, maxCount int) int {
 	return n
 }
 
-func (r *Reader) prefetchKept(ctx context.Context, shas []gitpack.SHA) map[gitpack.SHA]bool {
+func (r *Reader) prefetchKept(ctx context.Context, shas []gitpack.SHA) (kept map[gitpack.SHA]bool, native bool) {
 	sorted := slices.Clone(shas)
 	slices.SortFunc(sorted, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
 	var found []placed
@@ -1122,13 +1122,14 @@ func (r *Reader) prefetchKept(ctx context.Context, shas []gitpack.SHA) map[gitpa
 	}
 	statsFrom(ctx).probe(r.v.s.clk.Since(start))
 	r.fetchFound(ctx, found, true, readWorkers)
-	kept := make(map[gitpack.SHA]bool, len(found))
+	kept = make(map[gitpack.SHA]bool, len(found))
 	for _, p := range found {
+		native = native || p.nat
 		if !p.nat || r.v.ahead.coverKey(r.v.prefix+"/"+p.pk.Key, int64(p.ne.Offset), int64(p.ne.Offset+p.ne.Stored)) != nil {
 			kept[p.sha] = true
 		}
 	}
-	return kept
+	return kept, native
 }
 
 func (r *Reader) fetchFound(ctx context.Context, found []placed, whole bool, workers int) {
@@ -2049,10 +2050,24 @@ func (v *view) graphAhead(ctx context.Context, limit int) func(id gitpack.SHA, f
 		}
 		return ps, true
 	}
+	last, off, native := -1, false, true
 	return func(id gitpack.SHA, f *frontier, walked int) {
-		if kept[id] || ctx.Err() != nil {
+		if off || kept[id] || ctx.Err() != nil {
 			return
 		}
-		kept = r.prefetchKept(ctx, f.plan(id, min(walkAhead, limit-walked), parents))
+		if last >= 0 && walked-last < walkAheadMinRun && !native {
+			off = true
+			v.s.nst.aheadOff.Add(1)
+			return
+		}
+		last = walked
+		kept, native = r.prefetchKept(ctx, f.plan(id, min(walkAhead, limit-walked), parents))
 	}
 }
+
+// walkAheadMinRun is the fewest commits that the walk must pop between two read aheads that place only names of git
+// layers for the read ahead to go on. A graph that lacks commits, such as the graph of an import, which leaves out the
+// commits that the pack stores as deltas, gives no parents for them, so the read aheads miss the commits that the walk
+// reaches through them. Each read ahead then fetches a few git commits, one after another, ahead of the windows that the
+// walk would read. A read ahead that places a native record never stops it, because a native layer has no windows.
+const walkAheadMinRun = 32
