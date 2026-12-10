@@ -69,7 +69,8 @@ impl Server {
                 .unwrap()
                 .flatten()
                 .map(|e| e.path())
-                .find(|p| p.extension().is_some_and(|x| x == "sock"))
+                .find(|p| p.extension().is_some_and(|x| x == "pid"))
+                .map(|p| p.with_extension("sock"))
                 .unwrap_or_default();
             std::thread::yield_now();
         }
