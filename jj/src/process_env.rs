@@ -50,6 +50,28 @@ pub fn caller_no_system() -> Option<Option<OsString>> {
     CALLER_NO_SYSTEM.get().cloned()
 }
 
+/// The environment of a program that this binary starts without `Command`, with the `GIT_CONFIG_NOSYSTEM` of the
+/// caller, as `KEY=VALUE` strings.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn child_env() -> Vec<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let caller = CALLER_NO_SYSTEM.get();
+    let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(k, _)| caller.is_none() || k != NO_SYSTEM)
+        .collect();
+    if let Some(Some(value)) = caller {
+        env.push((NO_SYSTEM.into(), value.clone()));
+    }
+    env.into_iter()
+        .filter_map(|(k, v)| {
+            let mut pair = k.as_bytes().to_vec();
+            pair.push(b'=');
+            pair.extend_from_slice(v.as_bytes());
+            std::ffi::CString::new(pair).ok()
+        })
+        .collect()
+}
+
 fn restore<'a>(cmd: &'a mut Command, caller: Option<&std::ffi::OsStr>) -> &'a mut Command {
     match caller {
         Some(value) => cmd.env(NO_SYSTEM, value),

@@ -185,6 +185,10 @@ pub enum Request {
     },
     Stats,
     Whoami,
+    Spans {
+        data: String,
+        count: u64,
+    },
     Walk {
         sha: String,
         limit: usize,
@@ -202,6 +206,7 @@ impl Request {
         !matches!(
             self,
             Self::SwapRef { .. }
+                | Self::Spans { .. }
                 | Self::OpHeads { heads: Some(_), .. }
                 | Self::BlobOpen { .. }
                 | Self::BlobAppend { .. }

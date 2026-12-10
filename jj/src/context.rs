@@ -338,7 +338,6 @@ impl CommandContext {
                 crate::stores::discard_unswapped_ops(self);
             }
         }
-        self.close();
         self.startup_done();
         *self
             .stall
@@ -353,6 +352,7 @@ impl CommandContext {
                 .take(),
         );
         crate::trace::shutdown(self);
+        self.close();
         stored
     }
 }

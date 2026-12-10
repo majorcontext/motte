@@ -613,6 +613,8 @@ impl CtlClient {
         let w = UnixStream::connect(&self.path).map_err(|e| self.io_err(e))?;
         w.set_read_timeout(self.read_timeout)
             .map_err(|e| self.io_err(e))?;
+        w.set_write_timeout(self.read_timeout)
+            .map_err(|e| self.io_err(e))?;
         let r = w.try_clone().map_err(|e| self.io_err(e))?;
         Ok(Conn {
             w,
@@ -713,6 +715,20 @@ impl CtlClient {
             return Err(StoreError::Protocol(NOT_OVERLAY.into()));
         }
         Ok(reply)
+    }
+
+    /// Hands the finished spans of the command to the daemon, which exports them. `Ok(false)` is a daemon that
+    /// has no span relay or that refused the body, and the caller exports them itself.
+    pub fn spans(&self, body: &[u8], count: u64) -> StoreResult<bool> {
+        let req = Request::Spans {
+            data: B64.encode(body),
+            count,
+        };
+        match self.call(&req) {
+            Ok(_) => Ok(true),
+            Err(e) if matches!(e.code(), Some(Code::UnknownOp | Code::InvalidRequest)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn whoami(&self) -> StoreResult<Option<String>> {

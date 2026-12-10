@@ -98,6 +98,8 @@ pub struct State {
     pub stall_putop_ms: Option<u64>,
     /// An operation of the daemon and the milliseconds that its next call waits before it answers.
     pub stall_op: Option<(String, u64)>,
+    /// The bodies and counts of the `spans` requests, when the daemon has a span relay.
+    pub span_relay: Option<Vec<(Vec<u8>, u64)>>,
     /// The swaps of the op heads that the daemon took.
     pub swaps: u64,
     /// A directory that the next swap of the op heads makes read-only, so the checkout after the
@@ -301,6 +303,23 @@ fn store(st: &mut State, kind: &Value, data: &Value) -> Result<String, Failure> 
     Ok(sha)
 }
 
+fn take_spans(st: &mut State, rq: &Value) -> Value {
+    let body = B64
+        .decode(rq["data"].as_str().unwrap_or(""))
+        .unwrap_or_default();
+    let count = rq["count"].as_u64().unwrap_or(0);
+    st.span_relay.as_mut().expect("checked").push((body, count));
+    json!({"queued": true})
+}
+
+fn has(st: &State, rq: &Value) -> Answer {
+    let present: Vec<bool> = sha_list(rq)?
+        .iter()
+        .map(|s| st.objects.contains_key(*s))
+        .collect();
+    Ok(json!({"present": present}))
+}
+
 fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
     let op = rq["op"].as_str().unwrap_or("");
     if st
@@ -330,13 +349,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         }
         "put" => Ok(json!({"sha": store(st, &rq["type"], &rq["data"])?})),
         "putbatch" => putbatch(st, rq),
-        "has" => {
-            let present: Vec<bool> = sha_list(rq)?
-                .iter()
-                .map(|s| st.objects.contains_key(*s))
-                .collect();
-            Ok(json!({"present": present}))
-        }
+        "has" => has(st, rq),
         "getbatch" => getbatch(st, rq),
         "walk" => walk(st, rq),
         "trees" => trees(st, rq),
@@ -348,6 +361,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "rebind" => rebind(st, rq),
         "layerpack" => layer_pack(rq),
         "layerstate" => layer_state(rq),
+        "spans" if st.span_relay.is_some() => Ok(take_spans(st, rq)),
         "whoami" if !st.workspace.is_empty() => Ok(json!({"workspace": st.workspace})),
         "layermounts" => Ok(
             json!({"layers": [{"index": 0, "key": "e351e3da624489c7b14a883bfd25fe209c9624ddcf8d1ec665b36a51a047d594", "hit": false, "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "roots": ["node_modules"]}]}),

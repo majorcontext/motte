@@ -153,7 +153,7 @@ fn parent_context(parent: Option<&SpanContext>) -> Context {
 
 /// Ends the command span and starts a detached export of the finished spans. It never waits for
 /// the network.
-pub fn shutdown(ctx: &CommandContext) {
+pub fn shutdown(ctx: &Arc<CommandContext>) {
     let Some(st) = ctx.trace.get() else { return };
     if let Some(mut root) = st.root.lock().unwrap().take() {
         if let Some(f) = st.stack.lock().unwrap().first() {
@@ -185,6 +185,7 @@ pub fn shutdown(ctx: &CommandContext) {
         root.end();
     }
     let spans = std::mem::take(&mut *st.spans.0.lock().unwrap());
+    let spans_len = spans.len() as u64;
     if st.provider.is_some() && !spans.is_empty() {
         let request = ExportTraceServiceRequest {
             resource_spans: group_spans_by_resource_and_scope(
@@ -192,7 +193,7 @@ pub fn shutdown(ctx: &CommandContext) {
                 &ResourceAttributesWithSchema::from(&st.resource),
             ),
         };
-        crate::trace_export::spawn(&request.encode_to_vec());
+        crate::trace_export::export(ctx, &request.encode_to_vec(), spans_len);
     }
 }
 

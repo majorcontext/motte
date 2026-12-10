@@ -1,6 +1,8 @@
 //! The export of the trace of a command to an HTTPS endpoint. The command hands its spans to a
 //! detached copy of itself, so each test waits on a channel for the request, never on the clock.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
@@ -152,4 +154,171 @@ fn an_https_proxy_with_credentials_carries_the_request() {
         "{head}"
     );
     assert!(rx.recv().unwrap().1.windows(10).any(|w| w == b"jj.command"));
+}
+
+fn endpoint_env(t: &Tls, port: u16) -> Vec<(String, String)> {
+    vec![
+        (
+            "SSL_CERT_FILE".into(),
+            t.dir.path().join("ca.pem").display().to_string(),
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_ENDPOINT".into(),
+            format!("https://127.0.0.1:{port}"),
+        ),
+    ]
+}
+
+#[test]
+fn a_daemon_with_a_span_relay_takes_the_spans_and_no_exporter_starts() {
+    let t = tls();
+    let (_hold, release) = channel::<()>();
+    let (port, rx) = serve(&t, release);
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    f.daemon.state.lock().unwrap().span_relay = Some(vec![]);
+    let ws = f.workspace(&[("a", "1")].into(), &[]);
+    let env = endpoint_env(&t, port);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (ok, text) = f.jj_try(
+        &ws.mount,
+        &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
+        &env,
+    );
+    assert!(ok, "{text}");
+    let relayed = f.daemon.state.lock().unwrap().span_relay.clone().unwrap();
+    assert_eq!(relayed.len(), 1);
+    assert!(relayed[0].1 >= 1 && relayed[0].0.windows(10).any(|w| w == b"jj.command"));
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)).is_err(),
+        "an exporter sent the spans too"
+    );
+}
+
+#[test]
+fn a_daemon_without_a_span_relay_leaves_the_export_to_the_exporter() {
+    let t = tls();
+    let (_hold, release) = channel::<()>();
+    let (port, rx) = serve(&t, release);
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    let ws = f.workspace(&[("a", "1")].into(), &[]);
+    let env = endpoint_env(&t, port);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (ok, text) = f.jj_try(
+        &ws.mount,
+        &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
+        &env,
+    );
+    assert!(ok, "{text}");
+    let (head, body) = rx.recv().unwrap();
+    assert!(head.starts_with("POST /v1/traces "), "{head}");
+    assert!(body.windows(10).any(|w| w == b"jj.command"));
+}
+
+#[test]
+fn a_daemon_that_refuses_the_spans_leaves_the_export_to_the_exporter() {
+    let t = tls();
+    let (_hold, release) = channel::<()>();
+    let (port, rx) = serve(&t, release);
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    {
+        let mut st = f.daemon.state.lock().unwrap();
+        st.span_relay = Some(vec![]);
+        st.failing.insert("spans".into(), "invalid_request".into());
+    }
+    let ws = f.workspace(&[("a", "1")].into(), &[]);
+    let env = endpoint_env(&t, port);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (ok, text) = f.jj_try(
+        &ws.mount,
+        &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
+        &env,
+    );
+    assert!(ok, "{text}");
+    let (_, body) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert!(body.windows(10).any(|w| w == b"jj.command"));
+}
+
+#[test]
+fn a_daemon_that_withholds_the_spans_answer_does_not_hold_the_command() {
+    let t = tls();
+    let (_hold, release) = channel::<()>();
+    let (port, rx) = serve(&t, release);
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    {
+        let mut st = f.daemon.state.lock().unwrap();
+        st.span_relay = Some(vec![]);
+        st.stall_op = Some(("spans".into(), 12000));
+    }
+    let ws = f.workspace(&[("a", "1")].into(), &[]);
+    let env = endpoint_env(&t, port);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let started = std::time::Instant::now();
+    let (ok, text) = f.jj_try(
+        &ws.mount,
+        &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
+        &env,
+    );
+    assert!(ok, "{text}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let (_, body) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert!(body.windows(10).any(|w| w == b"jj.command"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_exporter_holds_none_of_the_descriptors_of_the_caller() {
+    use std::os::unix::process::CommandExt as _;
+    let t = tls();
+    let (_hold, release) = channel::<()>();
+    let (port, rx) = serve(&t, release);
+    let mut ends = [0; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    let (read, write) = (ends[0], ends[1]);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jj"));
+    cmd.arg("version")
+        .env("HOME", t.dir.path())
+        .envs(endpoint_env(&t, port));
+    for k in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "ALL_PROXY",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+    ] {
+        cmd.env_remove(k);
+    }
+    unsafe {
+        cmd.pre_exec(move || {
+            let moved = if write == 9 {
+                libc::fcntl(9, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(write, 9)
+            };
+            if moved < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    unsafe { libc::close(write) };
+    assert!(child.wait().unwrap().success());
+    rx.recv().unwrap();
+    let mut fd = libc::pollfd {
+        fd: read,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut fd, 1, 5000) };
+    assert_eq!(
+        ready, 1,
+        "the exporter still holds the descriptor of the caller"
+    );
+    unsafe { libc::close(read) };
 }
