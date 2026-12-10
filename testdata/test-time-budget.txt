@@ -49,8 +49,8 @@ calibrate 0.037
 # The upstream tip test starts one search server.
 # The history mark contract runs on four backends: 4 servers, and the fake D1 proxy of its d1 run: 1 server.
 # The small commit contract tests start 11 servers on SQLite and PostgreSQL, and the route matrix server turns the switch on: 12 servers.
-# The history pack contract starts five: the route with the default bounds, a server whose answer bound cuts a window, a server with no queue for builds, a server that holds the first pack read to show that the window frame goes out first, and a server with the switch off.
-count internal/server servers 282
+# The history pack contract starts six: the route with the default bounds, a server whose answer bound cuts a window, a server with no queue for builds, a server that holds the first pack read to show that the window frame goes out first, a server with the switch off, and a server whose memory budget is almost full to show that the check of since grows its reservation.
+count internal/server servers 283
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.

@@ -7,15 +7,20 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/server"
 	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/internal/testhook"
 	"go.majorcontext.com/motte/testserver"
 )
 
@@ -293,5 +298,48 @@ func TestAServerWithTheHistoryPackSwitchOffAnswersLikeAServerWithoutTheRoute(t *
 	}
 	if a := e.historyPack(e.nodeGrant("w1", 1), gitpack.Hash(gitpack.Commit, c).String()); a.status != http.StatusNotFound {
 		t.Errorf("a history pack request with the switch off got %d, want 404", a.status)
+	}
+}
+
+func TestTheSinceCheckOfAHistoryPackGrowsTheReservationOfItsRequest(t *testing.T) {
+	t.Parallel()
+	ts := testserver.Start(t)
+	srv := server.New(server.Config{Meta: testhook.Of(ts).Meta, Bucket: testhook.Of(ts).Bucket, Verifier: testhook.Of(ts).Verifier, HistoryPack: true})
+	web := httptest.NewServer(srv.Handler())
+	t.Cleanup(web.Close)
+	if _, err := client.New(web.URL, client.StaticGrant(ts.OperatorGrant(t))).Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repoText}); err != nil {
+		t.Fatal(err)
+	}
+	node := client.New(web.URL, client.StaticGrant(ts.NodeGrant(t, "w1", 1, repoText)))
+	root := func(msg string) []byte {
+		return []byte("tree " + gitpack.Hash(gitpack.Tree, nil).String() + "\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\n" + msg + "\n")
+	}
+	since, tip := root(strings.Repeat("x", 3<<20)), root("tip")
+	if _, err := node.PutObjects(t.Context(), []client.Object{{Type: "tree"}, {Type: "commit", Data: since}, {Type: "commit", Data: tip}}); err != nil {
+		t.Fatal(err)
+	}
+	server.HoldBudget(t, srv, store.MemoryBudget-6<<20)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan int, 1)
+	go func() {
+		status := -1
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, web.URL+"/v1/vcs/history-pack/"+gitpack.Hash(gitpack.Commit, tip).String()+"?since="+gitpack.Hash(gitpack.Commit, since).String(), nil)
+		if err == nil {
+			req.Header.Set("Authorization", "Bearer "+ts.NodeGrant(t, "w1", 1, repoText))
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				status = resp.StatusCode
+				_ = resp.Body.Close()
+			}
+		}
+		done <- status
+	}()
+	for !server.BudgetWaited(srv) {
+		select {
+		case status := <-done:
+			t.Fatalf("a since check of a commit of 3 MiB with 6 MiB of the budget free answered %d and grew nothing", status)
+		default:
+			runtime.Gosched()
+		}
 	}
 }

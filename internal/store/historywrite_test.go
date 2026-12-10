@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/adler32"
 	"hash/crc32"
@@ -121,5 +122,28 @@ func TestAHistoryPackReadOfASmallDeltaOnALargeBaseTakesTheRestFromTheBudget(t *t
 	l.Budget, l.PlanBytes = 40<<20, 2<<20
 	if _, _, err := historyOf(t, w, l, c.name, 1); err == nil {
 		t.Error("a read of a delta whose base passes the hold and the free budget took memory that no bound counts")
+	}
+}
+
+func TestAHistoryPlanCountsThreeTimesTheFootprintOfADeltaThatItReads(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	f0, f1 := []byte("zero\n"), []byte("one\n")
+	b0, b1 := whole(gitpack.Blob, f0, deflated(f0)), whole(gitpack.Blob, f1, deflated(f1))
+	full, _ := commitOf(b0.name, b1.name)
+	data := append([]byte("100644 f0\x00"), b0.name[:]...)
+	delta := binary.AppendUvarint(binary.AppendUvarint(nil, uint64(full.size)), uint64(len(data)))
+	delta = append(delta, 0x80|0x10, byte(len(data)))
+	tree := rawEntry{name: gitpack.Hash(gitpack.Tree, data), typ: 7, size: len(delta), base: &full.name, z: deflated(delta)}
+	c := []byte(fmt.Sprintf("tree %s\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nc\n", tree.name))
+	commit := whole(gitpack.Commit, c, deflated(c))
+	importRaw(t, w, []rawEntry{b0, b1, full, tree, commit})
+	if _, _, err := historyOf(t, w, store.DefaultHistoryLimits, commit.name, 1); err != nil {
+		t.Fatalf("a plan that reads a tree stored as a delta: %v", err)
+	}
+	l := store.DefaultHistoryLimits
+	l.PlanBytes = 40 << 20
+	if _, _, err := historyOf(t, w, l, commit.name, 1); !errors.Is(err, store.ErrBusy) {
+		t.Errorf("a plan of 40 MiB that reads a delta of a footprint of 16 MiB got %v, want busy", err)
 	}
 }

@@ -54,3 +54,11 @@ func TestAHistoryPlanDiffsASubtreeThatItReachesAtTwoDepthsOnce(t *testing.T) {
 		t.Errorf("a plan of 3 trees diffed %d tree pairs, want 3", p.pairs)
 	}
 }
+
+func TestTheHoldOfAHistoryAnswerCountsThePlacesOfEachPackWriter(t *testing.T) {
+	t.Parallel()
+	objects := 2 * placeBatch
+	if got, want := historyHold(0, 0, objects, 0)-historyHold(0, 0, 0, 0)-256*int64(objects), historyPackWriters*CopyPlaceBytes(objects); got < want {
+		t.Errorf("the hold of %d objects counts %d bytes of places, want %d for %d writers", objects, got, want, historyPackWriters)
+	}
+}

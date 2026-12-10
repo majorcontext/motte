@@ -243,7 +243,7 @@ func (p *historyPlan) fit(commits int, caps historyCaps) (int, map[gitpack.SHA]b
 // window follows the first parents of tip, from the commits of the default commit walk of tip and then one commit at a
 // time when the chain leaves that walk.
 func (p *historyPlan) window(ctx context.Context, s *Service, repo Repo, tip gitpack.SHA, n int, since *gitpack.SHA) (History, error) {
-	walk, err := s.CommitWalk(ctx, repo, tip, historyWalkLimit, historyWalkBytes, func(held, footprint int64) error { return p.fits(2*held + footprint) })
+	walk, err := s.CommitWalk(ctx, repo, tip, historyWalkLimit, historyWalkBytes, func(held, footprint int64) error { return p.fits(2*held + historyReadTimes*footprint) })
 	if err == nil {
 		err = p.charge(2*walkBytes(walk) + int64(len(walk))*historyEntryBytes)
 	}
@@ -399,7 +399,7 @@ func (p *historyPlan) readCommit(ctx context.Context, sha gitpack.SHA) (CommitIn
 		p.commit[sha] = info
 		return info, nil
 	}
-	t, d, err := p.v.getSized(ctx, sha, p.fits)
+	t, d, err := p.v.getSized(ctx, sha, p.readFits)
 	if err != nil {
 		return CommitInfo{}, err
 	}
@@ -414,13 +414,20 @@ func (p *historyPlan) readCommit(ctx context.Context, sha gitpack.SHA) (CommitIn
 	return info, nil
 }
 
-// fits refuses a read whose footprint, which the read holds only while it runs, would pass the cap of the plan.
-func (p *historyPlan) fits(footprint int64) error {
-	if p.held+footprint > p.cap {
+// fits refuses a read that would hold n bytes while it runs and pass the cap of the plan.
+func (p *historyPlan) fits(n int64) error {
+	if p.held+n > p.cap {
 		return errHistoryPlanFull
 	}
 	return nil
 }
+
+// readFits refuses a read whose footprint would pass the cap of the plan: the inflation of a delta holds its base and
+// its result at once, historyReadTimes its footprint.
+func (p *historyPlan) readFits(footprint int64) error { return p.fits(historyReadTimes * footprint) }
+
+// historyReadTimes is the memory of a read for each byte of its footprint, as a request counts it.
+const historyReadTimes = 3
 
 // add records sha for the commit at index owner of the window, or for a newer commit that already brought it.
 func (p *historyPlan) add(sha gitpack.SHA, owner int) error {
@@ -469,7 +476,7 @@ func (p *historyPlan) readTreeSlice(ctx context.Context, need []gitpack.SHA, pre
 	st := statsFrom(ctx)
 	for _, sha := range need {
 		before := st.DemandReads.Load() + st.MissReads.Load() + st.BaseReads.Load()
-		t, d, err := p.v.getSized(ctx, sha, p.fits)
+		t, d, err := p.v.getSized(ctx, sha, p.readFits)
 		if prefetched && st.DemandReads.Load()+st.MissReads.Load()+st.BaseReads.Load() > before {
 			p.alone++
 		}

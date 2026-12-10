@@ -273,14 +273,12 @@ func historyHold(raw, largest int64, objects, large int) int64 {
 }
 
 const (
-	// historyFrameBytes is the largest pack of a pack frame of the answer.
 	historyFrameBytes = 32 << 20
 	// historyLargeBytes bounds the JSON of the large frame, so the request that encodes it stays within its own
 	// reservation.
 	historyLargeBytes = 1 << 20
 )
 
-// historyPackWriters is the number of packs of one answer that a build writes at once.
 const historyPackWriters = 2
 
 func (a *HistoryAnswer) broadcast() {
@@ -380,7 +378,7 @@ func (o *historyObjects) drop() {
 func (o *historyObjects) Get(ctx context.Context, sha gitpack.SHA) (gitpack.Type, []byte, error) {
 	o.drop()
 	return o.r.GetSized(ctx, sha, func(footprint int64) error {
-		if need := 3 * footprint; need > o.alone {
+		if need := historyReadTimes * footprint; need > o.alone {
 			if !o.mem.TryAcquire(need - o.alone) {
 				return fmt.Errorf("%w: a history pack read of %d bytes passes the %d bytes of its hold", ErrHistoryTooLarge, need, o.alone)
 			}

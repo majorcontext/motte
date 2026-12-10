@@ -107,3 +107,12 @@ func StarveSearchJobs(t testing.TB, s *Server) (release func()) {
 	}
 	return sync.OnceFunc(rel)
 }
+
+// BudgetWaited reports whether a request of s waits for the memory budget: a waiter makes every other take fail.
+func BudgetWaited(s *Server) bool {
+	release, ok := s.objects.TryReserve(1)
+	if ok {
+		release()
+	}
+	return !ok
+}
