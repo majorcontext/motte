@@ -23,7 +23,7 @@ type MountOpts struct {
 	Debug             bool
 	DefaultPermission bool
 	DirectMount       bool
-	// Bridge selects the FUSE server: BridgeRaw, the default, or BridgeFS, the go-fuse node bridge.
+	// Bridge selects the FUSE server: BridgeFS, the default, or BridgeRaw.
 	Bridge string
 }
 
@@ -43,17 +43,31 @@ func (v *VFS) MountFUSE(ctx context.Context, mnt string, o MountOpts) (*fuse.Ser
 	return srv, err
 }
 
+// bridgeOf picks the FUSE server: the mount option, else the configuration, else the node bridge.
+func bridgeOf(opt, cfg string) (string, error) {
+	b := opt
+	if b == "" {
+		b = cfg
+	}
+	switch b {
+	case "":
+		return BridgeFS, nil
+	case BridgeRaw, BridgeFS:
+		return b, nil
+	}
+	return "", fmt.Errorf("vfs: unknown FUSE bridge %q", b)
+}
+
 func (v *VFS) mountFUSE(mnt string, o MountOpts) (*fuse.Server, error) {
 	if o.TTL == 0 {
 		o.TTL = time.Hour
 	}
 	ttl := o.TTL
-	if o.Bridge == "" {
-		o.Bridge = v.cfg.Bridge
+	bridge, err := bridgeOf(o.Bridge, v.cfg.Bridge)
+	if err != nil {
+		return nil, err
 	}
-	if o.Bridge != "" && o.Bridge != BridgeRaw && o.Bridge != BridgeFS {
-		return nil, fmt.Errorf("vfs: unknown FUSE bridge %q", o.Bridge)
-	}
+	o.Bridge = bridge
 	opts := &fs.Options{
 		MountOptions: fuse.MountOptions{
 			AllowOther: true, FsName: "motte-vfs", Name: "motte-vfs", Debug: o.Debug,

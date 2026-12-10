@@ -88,30 +88,34 @@ func TestAKernelMountServesEveryBlobFromItsSegment(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(v.Close)
-	mnt := t.TempDir()
-	srv, err := v.MountFUSE(t.Context(), mnt, MountOpts{DirectMount: true})
-	if err != nil {
-		skipOrFail(t, fmt.Sprintf("the kernel mount failed: %v", err))
-	}
-	t.Cleanup(func() { _ = srv.Unmount() })
-	if err := srv.WaitMount(); err != nil {
-		skipOrFail(t, fmt.Sprintf("the kernel mount failed: %v", err))
-	}
-	var wg sync.WaitGroup
-	for w := range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range files {
-				f := files[(i+w*5)%len(files)]
-				if err := checkFuseFile(filepath.Join(mnt, f.path), f.data); err != nil {
-					t.Errorf("%s: %v", f.path, err)
-					return
-				}
+	for _, bridge := range []string{"", BridgeRaw} {
+		t.Run("bridge="+bridge, func(t *testing.T) {
+			mnt := t.TempDir()
+			srv, err := v.MountFUSE(t.Context(), mnt, MountOpts{DirectMount: true, Bridge: bridge})
+			if err != nil {
+				skipOrFail(t, fmt.Sprintf("the kernel mount failed: %v", err))
 			}
-		}()
+			t.Cleanup(func() { _ = srv.Unmount() })
+			if err := srv.WaitMount(); err != nil {
+				skipOrFail(t, fmt.Sprintf("the kernel mount failed: %v", err))
+			}
+			var wg sync.WaitGroup
+			for w := range 8 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := range files {
+						f := files[(i+w*5)%len(files)]
+						if err := checkFuseFile(filepath.Join(mnt, f.path), f.data); err != nil {
+							t.Errorf("%s: %v", f.path, err)
+							return
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		})
 	}
-	wg.Wait()
 }
 
 func checkFuseFile(path string, want []byte) error {

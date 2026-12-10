@@ -43,7 +43,7 @@ func runCSI(ctx context.Context, args []string) error {
 	namespaces := fl.String("allowed-namespaces", "", "comma-separated namespaces whose pods may publish a volume; the plugin refuses every other pod")
 	uid := fl.Uint("uid", 1000, "owner of base files")
 	gid := fl.Uint("gid", 1000, "group of base files")
-	bridge := fl.String("fuse-bridge", "raw", "FUSE server of the lower layers: raw, or fs for the go-fuse node bridge")
+	bridge := fl.String("fuse-bridge", "fs", "FUSE server of the lower layers: fs for the go-fuse node bridge, or raw")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
@@ -93,7 +93,7 @@ func runMount(ctx context.Context, args []string) error {
 	gid := fl.Uint("gid", 1000, "group of base files")
 	ctlSock := fl.String("ctl-sock", "", "unix socket that serves the control protocol; its directory must be private to the workspace (mode 0700 or 0750)")
 	noOpen := fl.Bool("noopen", false, "answer OPEN with ENOSYS so the kernel skips OPEN and RELEASE")
-	bridge := fl.String("fuse-bridge", "raw", "FUSE server: raw, or fs for the go-fuse node bridge")
+	bridge := fl.String("fuse-bridge", "fs", "FUSE server: fs for the go-fuse node bridge, or raw")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}

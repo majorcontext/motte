@@ -23,7 +23,7 @@ import (
 
 // Transport mounts workspaces as overlays. The zero value is ready; New names it.
 type Transport struct {
-	// Bridge selects the FUSE server of the lower layers: lower.BridgeRaw or, for a rollback, lower.BridgeFS. Empty is raw.
+	// Bridge selects the FUSE server of the lower layers: lower.BridgeFS, or lower.BridgeRaw. Empty is the node bridge.
 	Bridge string
 	mnt    mounter
 	shared sharedMounts
