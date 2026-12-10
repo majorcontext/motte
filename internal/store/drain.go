@@ -181,7 +181,7 @@ func (s *Service) verifyPacked(ctx context.Context, repo Repo, shas []gitpack.SH
 		if err != nil {
 			return fmt.Errorf("store: a drained object is not in a pack: %w: %v", ErrBusy, err)
 		}
-		t, data, err := o.get(statsFrom(ctx))
+		t, data, err := o.get(statsFrom(ctx), func(int64) error { return nil })
 		if err != nil {
 			return fmt.Errorf("store: a drained object does not read from its pack: %w: %v", ErrBusy, err)
 		}
