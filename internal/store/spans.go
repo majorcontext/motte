@@ -187,6 +187,13 @@ func (a *aheadBuf) keepSpan(sp aheadSpan) {
 	a.held += len(d)
 }
 
+// The bases of one delta chain lie close to each other, so one read below the first base gets the rest of the chain.
+// The read never starts inside the 12 byte pack header.
+const (
+	baseBack       = 64 << 10
+	packHeaderSize = 12
+)
+
 func (b *packReader) readAt(ctx context.Context, a *aheadBuf, p []byte, off, own, window int64) (int, error) {
 	if off < 0 {
 		return 0, io.EOF
@@ -200,6 +207,9 @@ func (b *packReader) readAt(ctx context.Context, a *aheadBuf, p []byte, off, own
 		if d == nil {
 			start := off
 			end := min(max(off+int64(len(p)-n), off+minRead), b.size)
+			if own >= 0 && off < own && window == 0 {
+				start = max(min(off, packHeaderSize), off-baseBack)
+			}
 			if window > 0 {
 				start = off - off%window
 				end = min(max(start+window, off+int64(len(p)-n)), b.size)
