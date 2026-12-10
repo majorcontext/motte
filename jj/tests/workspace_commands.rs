@@ -161,9 +161,7 @@ fn crash_after(f: &Fixture, ws: &Workspace, args: &[&str], n: usize) -> bool {
         }
     };
     let status = child.wait().unwrap();
-    if killed
-        && let Ok(marker) = std::fs::File::open(ws.jj_root.join(".jj.rebuilding"))
-    {
+    if killed && let Ok(marker) = std::fs::File::open(ws.jj_root.join(".jj.rebuilding")) {
         marker.lock_shared().unwrap();
     }
     killed && std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL)
