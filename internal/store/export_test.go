@@ -262,6 +262,15 @@ func GraphCommits(s *Service, repo Repo) (int, error) {
 
 func SetConvertForTest(s *Service, high, low int) { s.convertHigh, s.convertLow = high, low }
 
+func SetConvertPartForTest(s *Service, n int64) { s.convertPart = n }
+
+func ConvertStepForTest(ctx context.Context, s *Service, repo Repo, d time.Duration) (did, cut bool, err error) {
+	c, stop := s.stepCtx(ctx, d)
+	defer stop()
+	did, err = s.convertNative(c, repo, DefaultBudgets().Compact)
+	return did, s.cutBeforeWrites(c), err
+}
+
 func ConvertForTest(ctx context.Context, s *Service, repo Repo, bytes int64) (bool, error) {
 	b := DefaultBudgets().Compact
 	if bytes > 0 {

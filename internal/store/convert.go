@@ -22,21 +22,26 @@ const (
 var errNotSelfContained = errors.New("store: a native input of a conversion needs a chunk of another file")
 
 type convertScan struct {
-	small   int64
-	objects int64
-	large   int
+	small      int64
+	objects    int64
+	large      int
+	largeBytes int64
 }
 
-// convertCharge is the most memory that a conversion of the scans holds at once: the objects, and the body and the
-// pack that gitpack.Build holds together for them; the placement list, the records of the index and the graph; and
-// one concatenated object.
-func convertCharge(scans []convertScan) int64 {
+// convertCharge is the most memory that a conversion of the scans holds at once: the objects of its largest part, and
+// the body and the pack that gitpack.Build holds together for them; the placement list of the run, and the records of
+// the index and the graph; and one concatenated object.
+func convertCharge(scans []convertScan, part int64) int64 {
 	var small, objects int64
 	for _, c := range scans {
 		small, objects = small+c.small, objects+c.objects+int64(c.large)
 	}
-	return 3*small + objects*convertObjectBytes + gitpack.MaxObjectBytes + maxRun + 4<<20
+	return 3*min(small, part) + objects*convertObjectBytes + gitpack.MaxObjectBytes + maxRun + 4<<20
 }
+
+// convertPartBytes bounds the small objects of one part of a conversion. A part is built and written before the next
+// is read, so the memory of a conversion does not grow with its layers.
+const convertPartBytes = 64 << 20
 
 // convertObjectBytes is the memory of one object beside its data: its gitpack.Object, its place, its index and
 // layer records and its graph record.
@@ -82,23 +87,23 @@ func (s *Service) convertNative(ctx context.Context, repo Repo, bud Budget) (boo
 	}
 	var run []int
 	var scans []convertScan
-	var small, objects int64
+	var size, objects int64
 	for _, i := range at[start:] {
 		c, err := s.scanConvert(ctx, v, i)
 		if err != nil {
 			return false, err
 		}
-		if len(run) > 0 && (small+c.small > bud.Bytes || objects+c.objects+int64(c.large) > int64(bud.Objects)) {
+		if len(run) > 0 && (size+c.small+c.largeBytes > bud.Bytes || objects+c.objects+int64(c.large) > int64(bud.Objects)) {
 			break
 		}
-		if convertCharge(append(scans, c)) > MemoryBudget/2 {
+		if convertCharge(append(scans, c), s.convertPart) > MemoryBudget/2 {
 			if len(run) == 0 {
 				return false, s.nativeDamage(v, i, ErrTooLarge)
 			}
 			break
 		}
 		run, scans = append(run, i), append(scans, c)
-		small, objects = small+c.small, objects+c.objects+int64(c.large)
+		size, objects = size+c.small+c.largeBytes, objects+c.objects+int64(c.large)
 	}
 	if len(run) == 0 {
 		return false, nil
@@ -117,7 +122,7 @@ func (s *Service) convertNative(ctx context.Context, repo Repo, bud Budget) (boo
 			return false, err
 		}
 	}
-	release, ok := s.TryReserve(convertCharge(scans))
+	release, ok := s.TryReserve(convertCharge(scans, s.convertPart))
 	if !ok {
 		return false, nil
 	}
@@ -142,6 +147,7 @@ func (s *Service) scanConvert(ctx context.Context, v *view, i int) (convertScan,
 	err = s.eachNative(ctx, v, []int{i}, true, func(_ int, e npack.Entry) error {
 		if e.Logical > gitpack.MaxObjectBytes {
 			c.large++
+			c.largeBytes += int64(e.Logical)
 		} else {
 			c.small += int64(e.Logical)
 			c.objects++
@@ -166,47 +172,35 @@ func (s *Service) buildConvert(ctx context.Context, repo Repo, v *view, run []in
 	slices.SortFunc(places, func(a, b nativePlace) int {
 		return cmp.Or(cmp.Compare(a.in, b.in), cmp.Compare(a.e.Offset, b.e.Offset))
 	})
-	var meta, blobs []gitpack.Object
-	if err := s.nativeRuns(ctx, v, run, places, func(p nativePlace, rec []byte) error {
-		if p.e.Logical > gitpack.MaxObjectBytes {
-			large = append(large, p)
-			return nil
+	var outs []convertOut
+	var entries []midx.Entry
+	var err error
+	endWrite := func() {}
+	defer func() { endWrite() }()
+	writing := false
+	write := func() {
+		if !writing {
+			writing = true
+			ctx, endWrite = s.writePhase(ctx)
 		}
-		body, err := s.convertBody(ctx, v, run[p.in], p.e, rec)
-		if err != nil {
-			return err
-		}
-		o := gitpack.Object{Type: p.e.Kind, Data: body}
-		if p.e.Kind == gitpack.Blob {
-			blobs = append(blobs, o)
-		} else {
-			meta = append(meta, o)
-		}
-		return nil
-	}); err != nil {
-		return err
 	}
-	var outs []packOut
-	for _, b := range []struct {
-		objs  []gitpack.Object
-		class string
-	}{{blobs, midx.ClassBlob}, {meta, midx.ClassMeta}} {
-		if len(b.objs) == 0 {
-			continue
+	for len(places) > 0 && err == nil {
+		n := s.convertPartLen(places)
+		var parts []packOut
+		parts, err = s.buildPart(ctx, repo, v, run, places[:n], &large)
+		places = places[n:]
+		var es []midx.Entry
+		if err == nil && len(parts) > 0 {
+			write()
+			es, err = s.writeOuts(ctx, repo, v.prefix, parts, nil)
 		}
-		o, err := s.wholeOut(ctx, repo, b.objs, b.class)
-		if err != nil {
-			return err
+		entries = append(entries, es...)
+		for _, o := range parts[:len(es)] {
+			outs = append(outs, convertOut{o.class, o.objects, int64(len(o.pack))})
 		}
-		outs = append(outs, o)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	ctx, endWrite := s.writePhase(ctx)
-	defer endWrite()
-	entries, err := s.writeOuts(ctx, repo, v.prefix, outs, nil)
 	if err == nil {
+		write()
 		var e midx.Entry
 		for _, p := range large {
 			if e, err = s.convertLarge(ctx, v, run[p.in], p.e); err != nil {
@@ -232,11 +226,11 @@ func (s *Service) buildConvert(ctx context.Context, repo Repo, v *view, run []in
 		return s.discard(ctx, repo, err, keys...)
 	}
 	for _, o := range outs {
-		did.bytes, did.objects = did.bytes+int64(len(o.pack)), did.objects+int64(o.objects)
+		did.bytes, did.objects = did.bytes+o.bytes, did.objects+int64(o.objects)
 		if o.class == midx.ClassMeta {
-			s.nst.convertMeta.Add(int64(len(o.pack)))
+			s.nst.convertMeta.Add(o.bytes)
 		} else {
-			s.nst.convertBlob.Add(int64(len(o.pack)))
+			s.nst.convertBlob.Add(o.bytes)
 		}
 	}
 	for _, e := range entries[len(outs):] {
@@ -245,6 +239,66 @@ func (s *Service) buildConvert(ctx context.Context, repo Repo, v *view, run []in
 	}
 	s.nst.conversions.Add(1)
 	return nil
+}
+
+type convertOut struct {
+	class   string
+	objects int
+	bytes   int64
+}
+
+func (s *Service) convertPartLen(places []nativePlace) int {
+	var n int
+	var size int64
+	for ; n < len(places); n++ {
+		l := int64(places[n].e.Logical)
+		if l > gitpack.MaxObjectBytes {
+			continue
+		}
+		if n > 0 && size+l > s.convertPart {
+			break
+		}
+		size += l
+	}
+	return n
+}
+
+func (s *Service) buildPart(ctx context.Context, repo Repo, v *view, run []int, part []nativePlace, large *[]nativePlace) ([]packOut, error) {
+	var meta, blobs []gitpack.Object
+	if err := s.nativeRuns(ctx, v, run, part, func(p nativePlace, rec []byte) error {
+		if p.e.Logical > gitpack.MaxObjectBytes {
+			*large = append(*large, p)
+			return nil
+		}
+		body, err := s.convertBody(ctx, v, run[p.in], p.e, rec)
+		if err != nil {
+			return err
+		}
+		o := gitpack.Object{Type: p.e.Kind, Data: body}
+		if p.e.Kind == gitpack.Blob {
+			blobs = append(blobs, o)
+		} else {
+			meta = append(meta, o)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	var outs []packOut
+	for _, b := range []struct {
+		objs  []gitpack.Object
+		class string
+	}{{blobs, midx.ClassBlob}, {meta, midx.ClassMeta}} {
+		if len(b.objs) == 0 {
+			continue
+		}
+		o, err := s.wholeOut(ctx, repo, b.objs, b.class)
+		if err != nil {
+			return nil, err
+		}
+		outs = append(outs, o)
+	}
+	return outs, ctx.Err()
 }
 
 // convertBody returns the object of the record rec of the native layer i. A concatenated object takes its chunks
