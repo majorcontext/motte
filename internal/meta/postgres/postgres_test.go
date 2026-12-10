@@ -405,6 +405,7 @@ func TestTheSequenceMigrationRefusesABodyThatHasNoCommitOrder(t *testing.T) {
 		`DELETE FROM schema_migrations WHERE version = '0021_small_bodies_seq'`,
 		`DROP INDEX small_bodies_repo_seq`,
 		`ALTER TABLE small_bodies DROP COLUMN seq`,
+		`CREATE INDEX small_bodies_repo ON small_bodies (repo, created_at)`,
 		`INSERT INTO small_bodies (workspace_id, generation, repo, digest, bytes, body) VALUES ('w', 1, 'r', 'd', 1, '\x00')`,
 	} {
 		if _, err := pool.Exec(ctx, q); err != nil {
