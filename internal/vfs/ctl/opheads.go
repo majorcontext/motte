@@ -13,7 +13,6 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/tel"
 )
 
-// opHeadsFresh is how long the daemon answers an op-heads read from the answer that it verified against the store.
 const opHeadsFresh = time.Second
 
 // opHeadsCache holds the last op-heads answer that the daemon verified. A read that asks for a cached answer and that

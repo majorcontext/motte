@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -290,10 +291,13 @@ func TestHTTPStoreReadsAHistoryPackAndMapsTheAnswersOfAnOlderOrBusyService(t *te
 	if err != nil || len(got.Window) != 1 || got.Window[0] != commit || !got.Complete || len(got.Packs) != 1 || !bytes.Equal(got.Packs[0], pack) {
 		t.Fatalf("HistoryPack = %+v, %v", got, err)
 	}
-	for n, want := range map[int]error{8: hist.ErrBusy, 100: hist.ErrUnsupported} {
-		if _, err := st.HistoryPack(t.Context(), commit, n, nil, 1<<20); !errors.Is(err, want) {
-			t.Errorf("n=%d: err %v, want %v", n, err, want)
-		}
+	if _, err := st.HistoryPack(t.Context(), commit, 8, nil, 1<<20); !errors.Is(err, hist.ErrBusy) {
+		t.Errorf("a busy service answered %v, want ErrBusy", err)
+	}
+	var logs bytes.Buffer
+	st.Tel.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	if _, err := st.HistoryPack(t.Context(), commit, 100, nil, 1<<20); !errors.Is(err, hist.ErrUnsupported) || logs.Len() != 0 {
+		t.Errorf("a service without the route answered %v and logged %q, want ErrUnsupported and no log", err, logs.String())
 	}
 	if _, err := st.HistoryPack(t.Context(), commit, 7, nil, int64(len(pack)-1)); !errors.Is(err, hist.ErrFull) {
 		t.Errorf("an answer over the limit gave %v, want ErrFull", err)

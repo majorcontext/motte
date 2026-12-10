@@ -1,7 +1,10 @@
 package ctlhost
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"testing"
 	"testing/synctest"
 
@@ -9,6 +12,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/hist"
 	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/tel"
 )
 
 type source struct {
@@ -52,16 +56,24 @@ func TestServeFetchesTheHistoryOfTheMountOnceForTheNodeAndAFailureLeavesTheMount
 		if !d.Holds(src.commit) || src.calls != 1 {
 			t.Errorf("held %v after %d requests for two workspaces, want held after 1", d.Holds(src.commit), src.calls)
 		}
-		failing := newSource(hist.ErrUnsupported)
-		other, err := hist.Open(t.TempDir(), 1<<20)
-		if err != nil {
-			t.Fatal(err)
-		}
-		h := &Host{Srv: &ctl.Server{Store: &hostStore{source: failing}}, Hist: other, Commit: failing.commit}
-		stops = append(stops, h.startHydrate())
-		synctest.Wait()
-		if n := other.Stats.FetchFailures.Load(); n != 1 || other.Bytes() != 0 {
-			t.Errorf("fetch failures %d, bytes %d, want 1 and 0", n, other.Bytes())
+		for _, c := range []struct {
+			err      error
+			failures int64
+			logged   bool
+		}{{errors.New("reset"), 1, true}, {hist.ErrUnsupported, 0, false}} {
+			failing := newSource(c.err)
+			other, err := hist.Open(t.TempDir(), 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var logs bytes.Buffer
+			h := &Host{Srv: &ctl.Server{Store: &hostStore{source: failing}}, Hist: other, Commit: failing.commit,
+				Tel: tel.Telemetry{Logger: slog.New(slog.NewJSONHandler(&logs, nil))}}
+			stops = append(stops, h.startHydrate())
+			synctest.Wait()
+			if n := other.Stats.FetchFailures.Load(); n != c.failures || other.Bytes() != 0 || (logs.Len() != 0) != c.logged {
+				t.Errorf("%v: fetch failures %d, bytes %d, log %q, want %d, 0 and logged %v", c.err, n, other.Bytes(), logs.String(), c.failures, c.logged)
+			}
 		}
 		if (&Host{Srv: &ctl.Server{}, Hist: d}).startHydrate() != nil {
 			t.Error("a host whose store has no history route started a hydrate")

@@ -97,8 +97,13 @@ func (h *Host) startHydrate() func() {
 		if res.Since != nil {
 			since = res.Since.String()
 		}
+		unsupported := errors.Is(err, hist.ErrUnsupported)
+		if unsupported {
+			err = nil
+		}
 		tel.FinishTyped(span, err, attribute.Bool("requested", res.Requested), attribute.Int("commits", res.Commits),
-			attribute.Int("objects", res.Objects), attribute.Int64("bytes", res.Bytes), attribute.String("since", since))
+			attribute.Int("objects", res.Objects), attribute.Int64("bytes", res.Bytes), attribute.String("since", since),
+			attribute.Bool("unsupported", unsupported))
 		if err != nil && !errors.Is(err, context.Canceled) {
 			h.Tel.LogError(ctx, "vfs.hydrate failed", err)
 		}
