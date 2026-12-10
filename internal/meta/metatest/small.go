@@ -45,6 +45,7 @@ func RunSmall(t *testing.T, newStore func(t *testing.T) SmallBackend) {
 		{"a repeat wins over a higher claim and a tombstone wins over a repeat", smallRepeatPrecedence},
 		{"a losing commit leaves no row, charge or decision", smallLoserLeaksNothing},
 		{"one racer of many commits at one generation", smallOneRacerWins},
+		{"two writers commit one object name and both succeed with one row", smallSameName},
 		{"a claim and a commit race to one outcome", smallClaimRace},
 		{"the body and item bounds hold at the exact limit", smallBounds},
 		{"the quota refuses at the cap and leaves nothing", smallQuota},
@@ -475,5 +476,37 @@ func smallPendingOrder(t *testing.T, s SmallBackend) {
 	ok(t, err)
 	if len(bodies) != 2 || bodies[0].Workspace != "B1" || bodies[1].Workspace != "a1" {
 		t.Errorf("pending = %+v, want B1 before a1", bodies)
+	}
+}
+
+func smallSameName(t *testing.T, s SmallBackend) {
+	claim(t, s, "ws1", 1)
+	claim(t, s, "ws2", 1)
+	errs := race(func(i int) error {
+		ws := fmt.Sprintf("ws%d", i%2+1)
+		c := smallCommit(ws, 1, 0, fmt.Sprintf("n%d", i))
+		c.Items[0].ID = "same"
+		_, err := s.CommitSmall(ctx, c)
+		return err
+	})
+	committed := map[string]bool{}
+	for i, err := range errs {
+		ws := fmt.Sprintf("ws%d", i%2+1)
+		var c *meta.OpHeadsConflict
+		switch {
+		case err == nil:
+			committed[ws] = true
+		case errors.As(err, &c):
+		default:
+			t.Fatalf("writer %d got %v", i, err)
+		}
+	}
+	if len(committed) != 2 {
+		t.Fatalf("committed workspaces = %v, want both", committed)
+	}
+	v, err := s.SmallRead(ctx, repoText, "ws1", []smallstore.Key{{Kind: "git", ID: "same"}})
+	ok(t, err)
+	if len(v.Hits) != 1 {
+		t.Errorf("hits for the shared name = %d, want 1", len(v.Hits))
 	}
 }

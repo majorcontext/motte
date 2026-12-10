@@ -15,6 +15,9 @@ const (
 	CodePathNotFound       Code = "vcs_path_not_found"
 	CodeGenerationConflict Code = "vcs_generation_conflict"
 	CodeClaimLost          Code = "vcs_claim_lost"
+	CodeSmallFull          Code = "vcs_small_full"
+	CodeSmallRefused       Code = "vcs_small_refused"
+	CodeSmallExpired       Code = "vcs_small_expired"
 	CodeObjectInvalid      Code = "vcs_object_invalid"
 	CodeObjectTooLarge     Code = "vcs_object_too_large"
 	CodeRepoForbidden      Code = "vcs_repo_forbidden"
@@ -53,6 +56,9 @@ var statuses = map[Code]int{
 	CodePathNotFound:       http.StatusNotFound,
 	CodeGenerationConflict: http.StatusConflict,
 	CodeClaimLost:          http.StatusConflict,
+	CodeSmallFull:          http.StatusServiceUnavailable,
+	CodeSmallRefused:       http.StatusConflict,
+	CodeSmallExpired:       http.StatusGone,
 	CodeObjectInvalid:      http.StatusBadRequest,
 	CodeObjectTooLarge:     http.StatusRequestEntityTooLarge,
 	CodeRepoForbidden:      http.StatusForbidden,
@@ -114,6 +120,41 @@ type OpHeads struct {
 type SwapOpHeadsRequest struct {
 	ExpectGeneration int64    `json:"expect_generation"`
 	Heads            []string `json:"heads"`
+}
+
+// CommitSmallItem names one object of a small commit. Scope is "repo" for a git object and "workspace" for an op or a
+// view. Kind is "git" for a git object, else "operations" or "views". Type is the git type name of a git object. Offset
+// and Length select the content in the body.
+type CommitSmallItem struct {
+	Scope  string `json:"scope"`
+	Kind   string `json:"kind"`
+	ID     string `json:"id"`
+	Type   string `json:"type,omitempty"`
+	Offset int    `json:"offset"`
+	Length int    `json:"length"`
+}
+
+// CommitSmallRequest is the body of POST /v1/vcs/commit-small. ID names the command, Epoch is the claim epoch of the
+// body and must be that of the grant, and ExpectGeneration is that of the op heads. Digest is the SHA-256 hex of Body.
+type CommitSmallRequest struct {
+	ID               string            `json:"id"`
+	Digest           string            `json:"digest"`
+	Epoch            uint64            `json:"epoch"`
+	ExpectGeneration int64             `json:"expect_generation"`
+	Heads            []string          `json:"heads"`
+	Items            []CommitSmallItem `json:"items"`
+	Body             string            `json:"body"`
+}
+
+// CommitSmallReceipt is the answer of a small commit. Repeat is set when the answer is the stored decision of an
+// earlier request with the same ID.
+type CommitSmallReceipt struct {
+	ID         string   `json:"id"`
+	Digest     string   `json:"digest"`
+	Epoch      uint64   `json:"epoch"`
+	Generation int64    `json:"generation"`
+	Heads      []string `json:"heads"`
+	Repeat     bool     `json:"repeat"`
 }
 
 // SetWorkspaceRequest is the body of PUT /v1/vcs/workspace. Generation is that

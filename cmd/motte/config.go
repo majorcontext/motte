@@ -65,9 +65,10 @@ type config struct {
 	// rangeCacheMiB is the memory of the range cache in MiB; 0 turns it off.
 	rangeCacheMiB int
 	// walkRefs are the refs whose commit walk the service computes after each move; nil means the default branch.
-	walkRefs []string
-	search   bool
-	native   func(store.Repo) bool
+	walkRefs    []string
+	search      bool
+	smallCommit bool
+	native      func(store.Repo) bool
 
 	searchScratch    string
 	searchScratchMiB int
@@ -107,6 +108,7 @@ type config struct {
 //	MOTTE_COMPACTION_GRACE     how long a retired file stays before deletion, a Go duration, default 1h
 //	MOTTE_NATIVE_PACK          experimental; off (default), on, or repos:<repo>,<repo>; the repositories whose writes make native pack layers
 //	MOTTE_SEARCH               experimental; on or off (default); on registers POST /v1/vcs/search and builds the search index
+//	MOTTE_SMALL_COMMIT         experimental; on or off (default); on registers POST /v1/vcs/commit-small and reads inline bodies; needs PostgreSQL or SQLite
 //	MOTTE_SEARCH_SCRATCH       directory of the scratch files of a search index job, default the temporary directory
 //	MOTTE_SEARCH_SCRATCH_MIB   most scratch bytes of one search index job, in MiB, default 2048
 //	MOTTE_WALK_REFS            optional; comma-separated refs whose default commit walk is computed after each move, default the default branch; off turns it off
@@ -185,6 +187,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 		c.importBound = true
 	default:
 		return config{}, errors.New("MOTTE_ENFORCE_IMPORT_GRANT_LIFE must be true or false")
+	}
+	switch getenv("MOTTE_SMALL_COMMIT") {
+	case "", "off":
+	case "on":
+		c.smallCommit = true
+	default:
+		return config{}, errors.New("MOTTE_SMALL_COMMIT must be on or off")
 	}
 	switch getenv("MOTTE_SEARCH") {
 	case "", "off":

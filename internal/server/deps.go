@@ -50,6 +50,7 @@ type objects interface {
 	NativeStats() store.NativeStats
 	CachedOp(ctx context.Context, ws string, kind store.OpKind, id string) (data []byte, release func(), err error)
 	GetOp(ctx context.Context, ws string, kind store.OpKind, id string) ([]byte, error)
+	GetOpIn(ctx context.Context, repo store.Repo, ws string, kind store.OpKind, id string) ([]byte, error)
 	PutOpLive(ctx context.Context, ws string, kind store.OpKind, id string, data []byte, live func(context.Context) error) error
 	WithRepoLock(ctx context.Context, repo store.Repo, f func() error) error
 }

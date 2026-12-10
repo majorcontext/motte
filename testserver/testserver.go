@@ -92,6 +92,7 @@ type options struct {
 	replicas int
 	faults   *Faults
 	change   func(*server.Config)
+	small    bool
 	run      bool
 	wrap     func(meta.Store) meta.Store
 }
@@ -130,6 +131,8 @@ func WithClock(c quartz.Clock) Option {
 }
 
 func WithSearch() Option { return func(o *options) { o.search = true } }
+
+func WithSmallCommit() Option { return func(o *options) { o.small = true } }
 
 // WithNativePack makes the server write native pack layers for every repository, as MOTTE_NATIVE_PACK=on does.
 func WithNativePack() Option { return func(o *options) { o.native = true } }
@@ -187,6 +190,15 @@ func Start(t testing.TB, opts ...Option) *Server {
 				prev(c)
 			}
 			c.NativeWrites = func(mstore.Repo) bool { return true }
+		}
+	}
+	if o.small {
+		prev := o.change
+		o.change = func(c *server.Config) {
+			if prev != nil {
+				prev(c)
+			}
+			c.SmallCommit = true
 		}
 	}
 	if o.search {

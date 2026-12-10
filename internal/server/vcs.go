@@ -67,6 +67,11 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 	if s.search {
 		s.handle(mux, "POST /v1/vcs/search", s.searchTree, reader...)
 	}
+	if s.small != nil {
+		s.noLive["POST /v1/vcs/commit-small"] = true
+		s.handle(mux, "POST /v1/vcs/commit-small", s.commitSmall, node...)
+		s.handle(mux, "GET /v1/vcs/commit-small/{id}", s.smallOutcome, node...)
+	}
 }
 
 func b64(data []byte) string { return base64.StdEncoding.EncodeToString(data) }
@@ -545,7 +550,7 @@ func (s *Server) getOp(w http.ResponseWriter, r *http.Request, c call) error {
 		}
 		defer release()
 		start = time.Now()
-		data, err = s.objects.GetOp(r.Context(), c.claims.WS, kind, id)
+		data, err = s.objects.GetOpIn(r.Context(), c.repo, c.claims.WS, kind, id)
 		span.SetAttributes(attribute.Int64("get_us", time.Since(start).Microseconds()))
 		if err != nil {
 			return err

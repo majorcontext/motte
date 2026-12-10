@@ -206,6 +206,9 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope,
 	if c.repo, err = store.ParseRepo(claims.Repo); err != nil {
 		return call{}, errUnauthorized
 	}
+	if claims.Scope == grant.ScopeNode && s.noLive[r.Pattern] {
+		return c, nil
+	}
 	if claims.Scope != grant.ScopeNode {
 		if checkRepo && c.repo.Prefix == repos.Prefix {
 			if _, err := s.index.Repo(r.Context(), c.repo.Path); err != nil {

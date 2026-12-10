@@ -32,6 +32,7 @@ import (
 	"go.majorcontext.com/motte/internal/bucket"
 	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/meta/smallstore"
 	"go.majorcontext.com/motte/internal/midx"
 	"go.majorcontext.com/motte/internal/npack"
 	"go.majorcontext.com/motte/internal/treeindex"
@@ -158,6 +159,7 @@ var (
 type Service struct {
 	st         bucket.Store
 	index      PackIndex
+	small      smallstore.Store
 	clk        clock.Clock
 	grace      time.Duration
 	sched      schedState
@@ -763,6 +765,8 @@ type view struct {
 	// before is a time before the view read the manifest, and after a time after it. A write that ended before
 	// before is in the view, and a view of a later before holds what this view read.
 	before, after time.Time
+	repo          Repo
+	gen, pending  int64
 }
 
 // baseErr holds the failed read of a delta base of one read, which the pack reports as a missing name. Each read has
@@ -785,11 +789,11 @@ func (s *Service) view(ctx context.Context, repo Repo) (*view, error) {
 		return nil, err
 	}
 	before := time.Now()
-	m, _, err := s.loadManifest(ctx, repo)
+	m, row, err := s.loadManifestRow(ctx, repo)
 	if err != nil {
 		return nil, err
 	}
-	return &view{s: s, prefix: prefix, layers: m.Layers, handles: make([]atomic.Pointer[weak.Pointer[layerH]], len(m.Layers)), graphs: make([]atomic.Pointer[weak.Pointer[midx.Graph]], len(m.Layers)), ahead: &aheadBuf{}, before: before, after: time.Now()}, nil
+	return &view{repo: repo, gen: row.Generation, pending: row.Pending, s: s, prefix: prefix, layers: m.Layers, handles: make([]atomic.Pointer[weak.Pointer[layerH]], len(m.Layers)), graphs: make([]atomic.Pointer[weak.Pointer[midx.Graph]], len(m.Layers)), ahead: &aheadBuf{}, before: before, after: time.Now()}, nil
 }
 
 // locate returns the object sha of the newest layer that holds it. A layer costs at most one block read.
@@ -832,7 +836,7 @@ func (v *view) locateFrom(ctx context.Context, sha gitpack.SHA, rows bool) (obje
 	if skipped {
 		return v.locateFrom(ctx, sha, false)
 	}
-	return nil, ErrNotFound
+	return v.locateInline(ctx, sha)
 }
 
 // size is the inflated size of sha, from the pack header.
@@ -1106,6 +1110,10 @@ func (r *Reader) Has(ctx context.Context, shas []gitpack.SHA) ([]bool, error) {
 			return nil, err
 		}
 		pending = rest
+	}
+	pending, err := r.inlineHas(ctx, pending)
+	if err != nil {
+		return nil, err
 	}
 	out := make([]bool, len(shas))
 	for i, sha := range shas {

@@ -104,7 +104,7 @@ func (s *Store) CommitSmall(ctx context.Context, c smallstore.Commit) (smallstor
 			return err
 		}
 		for _, it := range c.Items {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO small_locators (scope, kind, object_id, workspace_id, generation, off, len) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			if _, err := tx.ExecContext(ctx, `INSERT INTO small_locators (scope, kind, object_id, workspace_id, generation, off, len) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (scope, kind, object_id) DO NOTHING`,
 				it.Scope(c.Repo, c.Workspace), it.Kind, it.ID, c.Workspace, gen, it.Offset, it.Length); err != nil {
 				return err
 			}

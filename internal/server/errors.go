@@ -11,6 +11,7 @@ import (
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/internal/gitproto"
+	"go.majorcontext.com/motte/internal/meta/smallstore"
 	"go.majorcontext.com/motte/internal/store"
 	"go.majorcontext.com/motte/meta"
 )
@@ -57,6 +58,17 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeBusy, "the repository has too many writes at once; try again", nil)
 	case errors.Is(err, errIDDeleted):
 		s.writeError(w, api.CodeRepoDeleted, "the repository id was used by a repository that is deleted", nil)
+	case errors.Is(err, smallstore.ErrFull):
+		w.Header().Set("Retry-After", retryAfterBusy)
+		s.writeError(w, api.CodeSmallFull, "the small commit quota is full", nil)
+	case errors.Is(err, smallstore.ErrRefused):
+		s.writeError(w, api.CodeSmallRefused, "the request id belongs to another command", nil)
+	case errors.Is(err, smallstore.ErrExpired):
+		s.writeError(w, api.CodeSmallExpired, "the decision of the request id expired", nil)
+	case errors.Is(err, smallstore.ErrTooLarge):
+		s.writeError(w, api.CodeObjectTooLarge, "the small commit is too large", nil)
+	case errors.Is(err, smallstore.ErrInvalid):
+		s.writeError(w, api.CodeObjectInvalid, "the small commit is not valid", nil)
 	case errors.Is(err, meta.ErrClaimLost):
 		s.writeError(w, api.CodeClaimLost, "the claim epoch is not the live one", nil)
 	case errors.Is(err, meta.ErrGone):

@@ -113,6 +113,10 @@ func (o *opObjects) CachedOp(context.Context, string, store.OpKind, string) ([]b
 	return []byte("op\x00\xff"), func() {}, nil
 }
 
+func (o *opObjects) GetOpIn(context.Context, store.Repo, string, store.OpKind, string) ([]byte, error) {
+	return []byte("op\x00\xff"), nil
+}
+
 func (o *opObjects) GetOp(context.Context, string, store.OpKind, string) ([]byte, error) {
 	return []byte("op\x00\xff"), nil
 }

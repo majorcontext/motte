@@ -424,15 +424,20 @@ func (s *Service) readLayer(h *layerH) midx.ReadFunc {
 // loadManifest returns the manifest of repo and its generation. A repo with no manifest has an empty manifest of
 // generation 0.
 func (s *Service) loadManifest(ctx context.Context, repo Repo) (midx.Manifest, int64, error) {
+	m, row, err := s.loadManifestRow(ctx, repo)
+	return m, row.Generation, err
+}
+
+func (s *Service) loadManifestRow(ctx context.Context, repo Repo) (midx.Manifest, meta.Manifest, error) {
 	row, err := s.index.Manifest(ctx, repo.String())
 	if errors.Is(err, meta.ErrNotFound) {
-		return midx.Manifest{}, 0, nil
+		return midx.Manifest{}, meta.Manifest{Pending: s.pendingGuess()}, nil
 	}
 	if err != nil {
-		return midx.Manifest{}, 0, err
+		return midx.Manifest{}, meta.Manifest{}, err
 	}
 	m, err := midx.DecodeManifest(row.Body)
-	return m, row.Generation, err
+	return m, meta.Manifest{Generation: row.Generation, Pending: row.Pending}, err
 }
 
 func indexEntry(p midx.Pack, objects int) midx.Entry {

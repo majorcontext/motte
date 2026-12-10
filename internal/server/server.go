@@ -24,6 +24,7 @@ import (
 	"go.majorcontext.com/motte/internal/bucket"
 	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/meta/smallstore"
 	"go.majorcontext.com/motte/internal/repos"
 	"go.majorcontext.com/motte/internal/store"
 	"go.majorcontext.com/motte/meta"
@@ -57,6 +58,7 @@ type Config struct {
 	// branch; an empty list turns the precompute off.
 	WalkRefs     []string
 	Search       bool
+	SmallCommit  bool
 	NativeWrites func(store.Repo) bool
 	// SearchScratch is the directory under which a search index job writes its scratch files, and SearchScratchBytes
 	// the most bytes that one job writes there. They default to os.TempDir() and 2 GiB.
@@ -77,6 +79,8 @@ type Server struct {
 	scratch        *scratchRoot
 	searchRunLimit int64
 	search         bool
+	small          smallstore.Store
+	noLive         map[string]bool
 	tips           searchTips
 	layerReaders   *trigram.Readers
 	index          meta.Store
@@ -136,6 +140,15 @@ func New(cfg Config) *Server {
 		}
 	})
 	limits := cfg.Limits.withDefaults()
+	var small smallstore.Store
+	var smallOpts []store.Option
+	if cfg.SmallCommit {
+		sm, ok := cfg.Meta.(smallstore.Store)
+		if !ok {
+			panic("server: SmallCommit needs a meta store that implements smallstore.Store")
+		}
+		small, smallOpts = sm, []store.Option{store.WithSmall(sm)}
+	}
 	var s *Server
 	var kept func(ctx context.Context, repo store.Repo, ref string, gen int64, tip gitpack.SHA)
 	if cfg.Search {
@@ -143,7 +156,7 @@ func New(cfg Config) *Server {
 			s.indexSearch(ctx, repo, ref, gen, tip)
 		}
 	}
-	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
+	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites), store.WithOptions(smallOpts)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, small: small, noLive: map[string]bool{}, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
 	s.maintain = s.objects.MaintainWithin
 	s.cold.Store(cfg.Warm)
 	s.afterPass = cfg.AfterPositionPass

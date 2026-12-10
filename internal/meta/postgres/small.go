@@ -71,7 +71,9 @@ func (s *Store) CommitSmall(ctx context.Context, c smallstore.Commit) (smallstor
 		scopes, kinds, ids, offs, lens := locatorColumns(c)
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO small_locators (scope, kind, object_id, workspace_id, generation, off, len)
-			SELECT s, k, i, $1, $2, o, l FROM unnest($3::text[], $4::text[], $5::text[], $6::int[], $7::int[]) AS t(s, k, i, o, l)`,
+			SELECT s, k, i, $1, $2, o, l FROM unnest($3::text[], $4::text[], $5::text[], $6::int[], $7::int[]) AS t(s, k, i, o, l)
+			ORDER BY s COLLATE "C", k COLLATE "C", i COLLATE "C"
+			ON CONFLICT (scope, kind, object_id) DO NOTHING`,
 			c.Workspace, gen, scopes, kinds, ids, offs, lens); err != nil {
 			return err
 		}

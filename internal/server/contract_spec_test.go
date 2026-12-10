@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/server"
+	"go.majorcontext.com/motte/meta/sqlite"
 	"go.majorcontext.com/motte/testserver"
 )
 
@@ -83,7 +85,12 @@ func sorted(s []grant.Scope) []grant.Scope {
 
 func TestSpecRouteTableMatchesTheRegisteredRoutes(t *testing.T) {
 	t.Parallel()
-	srv := server.New(server.Config{Search: true})
+	db, err := sqlite.Open(context.Background(), sqlite.Memory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	srv := server.New(server.Config{Search: true, SmallCommit: true, Meta: db})
 	t.Cleanup(srv.Close)
 	registered := map[string][]grant.Scope{}
 	for _, r := range server.Routes(srv) {
@@ -173,7 +180,7 @@ var matrixScopes = []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWr
 
 func TestEveryRouteAcceptsExactlyTheScopesOfTheSpecTable(t *testing.T) {
 	t.Parallel()
-	e := newEnvOn(t, func(t testing.TB) *testserver.Server { return testserver.Start(t, testserver.WithSearch()) })
+	e := newEnvOn(t, func(t testing.TB) *testserver.Server { return testserver.Start(t, testserver.WithSearch(), testserver.WithSmallCommit()) })
 	e.want(e.claim("ws1", 1, repoText), 200, "")
 	tokens := map[grant.Scope]string{
 		grant.ScopeNode: e.nodeGrant("ws1", 1), grant.ScopeRead: e.readGrant(repoText), grant.ScopeWrite: e.WriteGrant(t, repoText),
