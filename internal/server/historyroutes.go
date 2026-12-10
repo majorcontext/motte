@@ -142,7 +142,7 @@ type histReq struct {
 }
 
 func (s *Server) newHistReq(r *http.Request, route string) *histReq {
-	ctx, cancel := clock.WithTimeout(r.Context(), s.clock, s.limits.HistoryDeadline)
+	ctx, cancel := clock.WithTimeout(r.Context(), s.clock, s.limits.HistoryDeadline, "history")
 	q := &histReq{s: s, r: r, route: route, ctx: ctx, cancel: cancel}
 	q.mem = histMem{s: s, rows: &q.rows, cap: historyBase + 4*int64(s.limits.Object)}
 	if route == "diff" {

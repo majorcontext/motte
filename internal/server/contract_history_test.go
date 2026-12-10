@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/coder/quartz"
 
@@ -880,7 +881,7 @@ func historyRequestsAreBounded(t *testing.T, start historyStart) {
 	mock := quartz.NewMock(t)
 	var hold atomic.Bool
 	var triggers atomic.Pointer[[]string]
-	var fire atomic.Bool
+	var fire, inflight atomic.Bool
 	var heldIDs atomic.Pointer[[]string]
 	release := make(chan struct{})
 	entered := make(chan struct{}, 1)
@@ -888,8 +889,7 @@ func historyRequestsAreBounded(t *testing.T, start historyStart) {
 		if ids := triggers.Load(); ids != nil && strings.HasSuffix(key, ".pack") {
 			for _, id := range *ids {
 				if strings.Contains(key, id) {
-					// A read of a stray background task has no request timer pending and must not use the one shot.
-					if _, pending := mock.Peek(); pending && fire.CompareAndSwap(true, false) {
+					if inflight.Load() && fire.CompareAndSwap(true, false) {
 						until := mock.Now().Add(lowHistory.HistoryDeadline)
 						for mock.Now().Before(until) {
 							_, w := mock.AdvanceNext()
@@ -997,21 +997,37 @@ func historyRequestsAreBounded(t *testing.T, start historyStart) {
 	close(release)
 	heldIDs.Store(nil)
 
+	trap := mock.Trap().AfterFunc("history")
+	inRequest := func(f func()) {
+		ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+		defer stop()
+		released := make(chan struct{})
+		go func() {
+			defer close(released)
+			call := trap.MustWait(ctx)
+			inflight.Store(true)
+			fire.Store(true)
+			call.MustRelease(ctx)
+		}()
+		f()
+		<-released
+		inflight.Store(false)
+	}
 	triggers.Store(&packs)
-	fire.Store(true)
 	read = e.readGrant(repoText)
-	reply := e.logPageAt(t, read, before.mid, "first_parent=1&changes=names&limit=5")
+	var reply logReply
+	inRequest(func() { reply = e.logPageAt(t, read, before.mid, "first_parent=1&changes=names&limit=5") })
 	if reply.status != 504 || errCode(reply.body) != "vcs_history_timeout" {
 		t.Errorf("a deadline before the first row answered %d %s, want 504 vcs_history_timeout", reply.status, reply.body)
 	}
-	fire.Store(true)
 	read = e.readGrant(repoText)
-	reply = e.logPageAt(t, read, after.tip, "first_parent=1&changes=names&limit=5")
+	inRequest(func() { reply = e.logPageAt(t, read, after.tip, "first_parent=1&changes=names&limit=5") })
 	var l hlog
 	_ = json.Unmarshal(reply.body, &l)
 	if reply.status != 200 || len(l.Commits) != 1 || l.Commits[0].ID != after.tip || l.Commits[0].State != "ok" || l.Next == nil || *l.Next != after.mid {
 		t.Errorf("a deadline after the first row: %d %s, want the tip alone and next the middle commit", reply.status, reply.body)
 	}
+	trap.Close()
 	triggers.Store(nil)
 	read = e.readGrant(repoText)
 	whole := e.logPages(read, after.tip, "first_parent=1&changes=names&limit=5")
