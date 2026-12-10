@@ -467,7 +467,7 @@ func (q *histReq) diff(w http.ResponseWriter, c call) error {
 		}
 		cur = &dc
 	}
-	reader, err := q.s.objects.Reader(q.ctx, c.repo)
+	reader, err := q.reader(c.repo)
 	if err != nil {
 		return q.mapCtx(err)
 	}
@@ -644,7 +644,7 @@ func (q *histReq) log(w http.ResponseWriter, c call) error {
 	if err != nil {
 		return err
 	}
-	reader, err := q.s.objects.Reader(q.ctx, c.repo)
+	reader, err := q.reader(c.repo)
 	if err != nil {
 		return q.mapCtx(err)
 	}
@@ -942,7 +942,7 @@ func (q *histReq) mergeBase(w http.ResponseWriter, c call) error {
 	if err != nil {
 		return err
 	}
-	reader, err := q.s.objects.Reader(q.ctx, c.repo)
+	reader, err := q.reader(c.repo)
 	if err != nil {
 		return q.mapCtx(err)
 	}
@@ -995,4 +995,12 @@ func (q *histReq) mergeBase(w http.ResponseWriter, c call) error {
 	q.pageEnd = "end"
 	q.writeBody(w, body)
 	return nil
+}
+
+func (q *histReq) reader(repo store.Repo) (*store.Reader, error) {
+	r, err := q.s.objects.Reader(q.ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	return r.WithRangeSlots(q.s.limits.HistoryRequestRanges, q.s.hpool.acquire), nil
 }

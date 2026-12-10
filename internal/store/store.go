@@ -1010,6 +1010,24 @@ func (s *Service) Get(ctx context.Context, repo Repo, sha gitpack.SHA) (gitpack.
 type Reader struct {
 	v      *view
 	flight *semaphore.Weighted
+	ranges int
+	slot   func(context.Context) (func(), error)
+}
+
+// WithRangeSlots returns a reader whose prefetch reads at most ranges ranges at a time and takes a slot from slot
+// for each range, which the shared flight of the range takes when it starts and holds until its bucket read ends, also when the request has left. A range that gets no slot is
+// left to the Get that needs it.
+func (r *Reader) WithRangeSlots(ranges int, slot func(context.Context) (func(), error)) *Reader {
+	c := *r
+	c.ranges, c.slot = max(ranges, 1), slot
+	return &c
+}
+
+func (r *Reader) inRange(ctx context.Context) context.Context {
+	if r.slot == nil {
+		return ctx
+	}
+	return withLoadSlot(ctx, r.slot)
 }
 
 func newReader(v *view) *Reader {
@@ -1180,6 +1198,9 @@ func (r *Reader) fetchFound(ctx context.Context, found []placed, whole bool, wor
 		}
 	}
 	var g errgroup.Group
+	if r.ranges > 0 {
+		workers = r.ranges
+	}
 	g.SetLimit(workers)
 	for pk, es := range native {
 		key := r.v.prefix + "/" + pk.Key
@@ -1192,7 +1213,7 @@ func (r *Reader) fetchFound(ctx context.Context, found []placed, whole bool, wor
 			}
 			g.Go(func() error {
 				defer r.flight.Release(run.end - run.start)
-				d, err := b.read(ctx, run.start, run.end)
+				d, err := b.read(r.inRange(ctx), run.start, run.end)
 				if err == nil && int64(len(d)) == run.end-run.start {
 					keepRecords(r.v.ahead, key, run, d)
 				}
@@ -1208,7 +1229,7 @@ func (r *Reader) fetchFound(ctx context.Context, found []placed, whole bool, wor
 			release := sync.OnceFunc(func() { r.flight.Release(run.end - run.start) })
 			g.Go(func() error {
 				defer release()
-				if e.b.fetchRun(ctx, r.v.ahead, run, whole, release, r.flight) == nil {
+				if e.b.fetchRun(r.inRange(ctx), r.v.ahead, run, whole, release, r.flight) == nil {
 					r.v.ahead.read(e.b.key, run.offs)
 				}
 				return nil
