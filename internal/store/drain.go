@@ -179,11 +179,11 @@ func (s *Service) verifyPacked(ctx context.Context, repo Repo, shas []gitpack.SH
 	for _, sha := range shas {
 		o, err := v.locate(ctx, sha)
 		if err != nil {
-			return fmt.Errorf("store: a drained object is not in a pack: %w: %w", ErrBusy, err)
+			return fmt.Errorf("store: a drained object is not in a pack: %w: %v", ErrBusy, err)
 		}
 		t, data, err := o.get(statsFrom(ctx))
 		if err != nil {
-			return fmt.Errorf("store: a drained object does not read from its pack: %w: %w", ErrBusy, err)
+			return fmt.Errorf("store: a drained object does not read from its pack: %w: %v", ErrBusy, err)
 		}
 		if want := objs[sha]; t != want.Type || !bytes.Equal(data, want.Data) {
 			return fmt.Errorf("store: a drained object reads back with other bytes: %w", ErrBusy)
@@ -204,27 +204,35 @@ func (s *Service) PackStateOf(ctx context.Context, repo Repo, shas []gitpack.SHA
 	if len(shas) == 0 {
 		return Packed, nil
 	}
-	packed, err := s.packOnlyHas(ctx, repo, shas)
-	if err != nil || !slices.Contains(packed, false) {
-		return Packed, err
-	}
 	v, err := s.view(ctx, repo)
 	if err != nil {
 		return Packed, err
 	}
-	all, err := newReader(v).Has(ctx, shas)
+	pending := v.pending
+	v.pending = 0
+	packed, err := newReader(v).Has(ctx, shas)
 	if err != nil {
 		return Packed, err
 	}
-	state := Packed
-	for i := range shas {
-		switch {
-		case packed[i]:
-		case all[i]:
-			state = max(state, BodyOnly)
-		default:
-			return Absent, nil
+	var missing []gitpack.SHA
+	for i, sha := range shas {
+		if !packed[i] {
+			missing = append(missing, sha)
 		}
 	}
-	return state, nil
+	if len(missing) == 0 {
+		return Packed, nil
+	}
+	if pending == 0 {
+		return Absent, nil
+	}
+	v.pending = pending
+	rest, err := newReader(v).inlineHas(ctx, missing)
+	if err != nil {
+		return Packed, err
+	}
+	if len(rest) > 0 {
+		return Absent, nil
+	}
+	return BodyOnly, nil
 }

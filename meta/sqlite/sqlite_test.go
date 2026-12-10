@@ -2,6 +2,7 @@ package sqlite_test
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -95,5 +96,39 @@ func TestReopenKeepsTheState(t *testing.T) {
 	defer m.Close()
 	if err := m.Ping(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTheSequenceMigrationRefusesABodyThatHasNoCommitOrder(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "meta.db")
+	s, err := sqlite.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		`DELETE FROM schema_migrations WHERE version = '0021_small_bodies_seq'`,
+		`DROP TABLE small_bodies`,
+		`CREATE TABLE small_bodies (workspace_id TEXT NOT NULL, generation INTEGER NOT NULL, repo TEXT NOT NULL, digest TEXT NOT NULL, bytes INTEGER NOT NULL, body BLOB NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (workspace_id, generation)) WITHOUT ROWID`,
+		`INSERT INTO small_bodies VALUES ('w', 1, 'r', 'd', 1, x'00', 1)`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s, err := sqlite.Open(ctx, path); err == nil {
+		_ = s.Close()
+		t.Fatal("a migration over a stored body succeeded")
+	}
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM small_bodies`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("bodies after the refused migration = %d, %v; want 1", n, err)
 	}
 }

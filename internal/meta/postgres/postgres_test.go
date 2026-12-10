@@ -396,3 +396,32 @@ func TestTwoStoresDrainingOneRepoOnPostgresRetireEachBodyOnce(t *testing.T) {
 		t.Fatalf("commit past the cap = %v, want ErrFull: a double retire left the usage low", err)
 	}
 }
+
+func TestTheSequenceMigrationRefusesABodyThatHasNoCommitOrder(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.Pool(t, "")
+	ctx := t.Context()
+	for _, q := range []string{
+		`DELETE FROM schema_migrations WHERE version = '0021_small_bodies_seq'`,
+		`DROP INDEX small_bodies_repo_seq`,
+		`ALTER TABLE small_bodies DROP COLUMN seq`,
+		`INSERT INTO small_bodies (workspace_id, generation, repo, digest, bytes, body) VALUES ('w', 1, 'r', 'd', 1, '\x00')`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := postgres.Migrate(ctx, pool); err == nil {
+		t.Fatal("a migration over a stored body succeeded")
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM small_bodies`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("bodies after the refused migration = %d, %v; want 1", n, err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM small_bodies`); err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+}

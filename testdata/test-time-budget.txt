@@ -51,8 +51,8 @@ calibrate 0.037
 # The small commit contract tests start 11 servers on SQLite and PostgreSQL, and the route matrix server turns the switch on: 12 servers.
 # The history pack contract starts six: the route with the default bounds, a server whose answer bound cuts a window, a server with no queue for builds, a server that holds the first pack read to show that the window frame goes out first, a server with the switch off, and a server whose memory budget is almost full to show that the check of since grows its reservation.
 # Fifteen land and positions tests run on one server of each backend that they share, each in a repository of its own: two servers and one schema in place of thirty servers and fifteen schemas.
-# Eight contract cases and six invariant cases run on one server of each backend that they share, each in a repository of its own; the events, list, create-repository, cursor-prune, delete and reserve cases keep a server each.
-count internal/server servers 183
+# The drain tests start 8 servers on PostgreSQL: ref and land drains, a failed drain, a bounded drain, 64 extra blobs, the hidden-body target check (2 servers), the closed admission, and a ref to a commit that is nowhere. The land replay, 503 and manifest read count tests start 3 more.
+count internal/server servers 305
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
@@ -95,7 +95,7 @@ count meta/d1 processes 2
 # The two history mark conformance cases: 2 schemas.
 # The 15 small commit conformance cases (one more: two writers of one object name) and the paged purge test: 16 schemas.
 # The retire lock test and the two-store drain test use one schema each.
-count internal/meta/postgres schemas 89
+count internal/meta/postgres schemas 90
 count internal/meta/postgres processes 1
 # The durability test of a small commit starts a PostgreSQL cluster with fsync on of its own, because the cluster of pgtest turns fsync off: initdb, the first postgres and the postgres that it starts again after a kill -9: 3 processes.
 count internal/meta/postgres/durable processes 3

@@ -122,7 +122,7 @@ func (s *Server) land(w http.ResponseWriter, r *http.Request, c call) error {
 			return err
 		}
 	}
-	out, err := s.enqueueAndWait(r.Context(), meta.LandRequest{ID: req.ID, Repo: repo, Ref: req.Ref, Base: req.Base, Head: req.Head, ExpectTree: req.ExpectTree, Kind: scopeKind(c.claims.Scope)})
+	out, err := s.enqueueAndWait(r.Context(), meta.LandRequest{ID: req.ID, Repo: repo, Ref: req.Ref, Base: req.Base, Head: req.Head, ExpectTree: req.ExpectTree, Kind: scopeKind(c.claims.Scope)}, !known)
 	if err != nil {
 		return err
 	}
@@ -134,16 +134,18 @@ func (s *Server) land(w http.ResponseWriter, r *http.Request, c call) error {
 	return nil
 }
 
-// enqueueAndWait queues the land and waits for its result. The request that finds a free ref leads it, and else the
+// enqueueAndWait queues the land, after a drain of the small commits when drain is set, and waits for its result. The request that finds a free ref leads it, and else the
 // leader of another replica ends the item, and this request finds the result by its poll.
-func (s *Server) enqueueAndWait(ctx context.Context, req meta.LandRequest) (res landOutcome, waitErr error) {
+func (s *Server) enqueueAndWait(ctx context.Context, req meta.LandRequest, drain bool) (res landOutcome, waitErr error) {
 	key := meta.LandKey{Repo: req.Repo, Ref: req.Ref}
 	ch := make(chan landOutcome, 1)
 	unwatch := s.watchLand(landWaiter{req.Repo, req.ID}, ch)
 	defer unwatch()
 	clk := s.events.Clock
-	if err := s.drainBefore(ctx, req.Repo, req.Head); err != nil {
-		return landOutcome{}, err
+	if drain {
+		if err := s.drainBefore(ctx, req.Repo, req.Head); err != nil {
+			return landOutcome{}, err
+		}
 	}
 	_, endEnqueue := store.StartSpan(ctx, "vcs.land.enqueue")
 	item, err := s.index.EnqueueLand(ctx, req, clk.Now())

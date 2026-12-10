@@ -1,11 +1,14 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -22,13 +25,19 @@ import (
 type drainEnv struct {
 	*env
 	down atomic.Bool
+	gone atomic.Bool
 	tok  string
 }
 
 func newDrainEnv(t *testing.T, opts ...testserver.Option) *drainEnv {
 	t.Helper()
 	d := &drainEnv{}
-	faults := testserver.Faults{BucketCreate: func(context.Context, string) error {
+	faults := testserver.Faults{BucketGet: func(context.Context, string) error {
+		if d.gone.Load() {
+			return fmt.Errorf("pack unreadable: %w", mstore.ErrNotFound)
+		}
+		return nil
+	}, BucketCreate: func(context.Context, string) error {
 		if d.down.Load() {
 			return errors.New("bucket down")
 		}
@@ -259,6 +268,105 @@ func TestARefToACommitThatNoPackAndNoBodyHoldsIsNotFound(t *testing.T) {
 		t.Fatal("the ref exists")
 	}
 	if _, err := d.Client(d.tok).SwapRef(context.Background(), "main", 0, base.String()); err != nil {
-		t.Fatalf("swap to a commit that the strict path stored: %v", err)
+		t.Fatalf("swap to a commit that a pack holds: %v", err)
+	}
+}
+
+func TestADrainWhoseVerificationCannotReadAPackAnswers503WithRetryAfterAndKeepsTheBodies(t *testing.T) {
+	t.Parallel()
+	d := newDrainEnv(t)
+	commit := d.inline(t, "c1", 0, gitpack.SHA{}, opOne)
+	d.gone.Store(true)
+	body, _ := json.Marshal(map[string]any{"expect": 0, "commit": commit.String()})
+	req, _ := http.NewRequest(http.MethodPut, d.url+"/v1/vcs/refs/topic", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+d.tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("swap = %d with Retry-After %q, want 503 with one", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	d.gone.Store(false)
+	if n := d.pending(t); n != 1 {
+		t.Fatalf("pending = %d after the failed verification, want 1", n)
+	}
+	if _, err := d.Client(d.tok).Ref(context.Background(), "topic"); err == nil {
+		t.Fatal("the ref exists after a failed verification")
+	}
+}
+
+func TestALandReplayWithTheDrainFailingAnswersFromTheStoredLandAndNeverDrains(t *testing.T) {
+	t.Parallel()
+	d := newDrainEnv(t)
+	l := newLandEnv(t, d.env)
+	root, err := gitpack.ParseSHA(l.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := d.inline(t, "c1", 0, root, opOne)
+	ctx := context.Background()
+	req := api.LandRequest{ID: "replay-land-1", Ref: "main", Base: l.root, Head: first.String()}
+	if _, err := l.merge.Land(ctx, l.repo, req); err != nil {
+		t.Fatal(err)
+	}
+	d.inline(t, "c2", 1, first, opTwo)
+	d.down.Store(true)
+	if _, err := l.merge.Land(ctx, l.repo, req); err != nil {
+		t.Fatalf("replay with the drain failing = %v, want the stored result", err)
+	}
+	other := req
+	other.Head = strings.Repeat("0", 40)
+	_, err = l.merge.Land(ctx, l.repo, other)
+	refuses(t, err, client.ErrInvalidBody, 400)
+	if err := l.merge.AckLand(ctx, l.repo, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = l.merge.Land(ctx, l.repo, req)
+	refuses(t, err, client.ErrLandAcknowledged, 410)
+	if n := d.pending(t); n != 1 {
+		t.Fatalf("pending = %d, want the one body that no replay drained", n)
+	}
+}
+
+type manifestMeta struct {
+	countingMeta
+	manifests *atomic.Int64
+}
+
+func (m manifestMeta) Manifest(ctx context.Context, repo string) (meta.Manifest, error) {
+	m.manifests.Add(1)
+	return m.countingMeta.Manifest(ctx, repo)
+}
+
+func TestARefWriteWithNoBodyPendingReadsTheManifestTwiceAndNoBody(t *testing.T) {
+	t.Parallel()
+	var reads, manifests atomic.Int64
+	ts := testserver.Start(t, testserver.WithPostgres(""), testserver.WithSmallCommit(), testserver.WithMetaWrap(func(s meta.Store) meta.Store {
+		return manifestMeta{countingMeta{Store: s, sm: s.(smallstore.Store), reads: &reads}, &manifests}
+	}))
+	e := newEnvOn(t, func(testing.TB) *testserver.Server { return ts })
+	e.want(e.claim("ws1", 1, repoText), 200, "")
+	tok := e.nodeGrant("ws1", 1)
+	_, _, base := seedBase(t, e, tok)
+	ctx := context.Background()
+	swap := func(ref string, sha string) error { _, err := e.Client(tok).SwapRef(ctx, ref, 0, sha); return err }
+	manifests.Store(0)
+	if err := swap("present", base.String()); err != nil {
+		t.Fatal(err)
+	}
+	present := manifests.Load()
+	manifests.Store(0)
+	var apiErr *client.Error
+	if err := swap("absent", strings.Repeat("1", 40)); !errors.As(err, &apiErr) || apiErr.Code != api.CodeNotFound {
+		t.Fatalf("swap to an absent commit = %v, want vcs_not_found", err)
+	}
+	absent := manifests.Load()
+	if present != 2 || absent != 2 {
+		t.Errorf("manifest reads: present target %d, absent target %d; want 2 each", present, absent)
+	}
+	if n := reads.Load(); n != 0 {
+		t.Errorf("body reads = %d with no body pending, want 0", n)
 	}
 }
