@@ -1,0 +1,178 @@
+package server_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"sync/atomic"
+	"testing"
+
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/internal/gitpack"
+	mstore "go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/testserver"
+)
+
+type drainEnv struct {
+	*env
+	down atomic.Bool
+	tok  string
+}
+
+func newDrainEnv(t *testing.T, opts ...testserver.Option) *drainEnv {
+	t.Helper()
+	d := &drainEnv{}
+	faults := testserver.Faults{BucketCreate: func(context.Context, string) error {
+		if d.down.Load() {
+			return errors.New("bucket down")
+		}
+		return nil
+	}}
+	opts = append([]testserver.Option{testserver.WithPostgres(""), testserver.WithSmallCommit(), testserver.WithFaults(faults)}, opts...)
+	ts := testserver.Start(t, opts...)
+	d.env = newEnvOn(t, func(testing.TB) *testserver.Server { return ts })
+	d.want(d.claim("ws1", 1, repoText), 200, "")
+	d.tok = d.nodeGrant("ws1", 1)
+	return d
+}
+
+func (d *drainEnv) pending(t *testing.T) int64 {
+	t.Helper()
+	m, err := d.Meta.Manifest(context.Background(), repoText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m.Pending
+}
+
+func (d *drainEnv) inline(t *testing.T, id string, expect int64, parent gitpack.SHA, op string) gitpack.SHA {
+	t.Helper()
+	c := &smallChain{}
+	blob := c.git(gitpack.Blob, []byte("edit "+id+"\n"))
+	tree := c.git(gitpack.Tree, treeOf("f", blob))
+	commit := c.git(gitpack.Commit, commitOf(tree, parent, id))
+	c.op("operations", op, []byte("operation-"+id))
+	d.want(d.call(http.MethodPost, "/v1/vcs/commit-small", d.tok, c.request(id, 1, expect, op)), 200, "")
+	return commit
+}
+
+func TestARefSwapPacksTheInlineBodiesFirst(t *testing.T) {
+	t.Parallel()
+	d := newDrainEnv(t)
+	_, _, base := seedBase(t, d.env, d.tok)
+	commit := d.inline(t, "c1", 0, base, opOne)
+	if n := d.pending(t); n != 1 {
+		t.Fatalf("pending = %d before the swap, want 1", n)
+	}
+	cl := d.Client(d.tok)
+	if _, err := cl.SwapRef(context.Background(), "main", 0, commit.String()); err != nil {
+		t.Fatal(err)
+	}
+	if n := d.pending(t); n != 0 {
+		t.Fatalf("pending = %d after the swap, want 0: the ref moved before the bodies were packed", n)
+	}
+	if got, err := cl.Op(context.Background(), "operations", opOne); err != nil || string(got) != "operation-c1" {
+		t.Fatalf("op = %q, %v", got, err)
+	}
+	if has, err := cl.Has(context.Background(), []string{commit.String()}); err != nil || !has[0] {
+		t.Fatalf("has = %v, %v", has, err)
+	}
+}
+
+func TestAFailedDrainMovesNoRefAndQueuesNoLand(t *testing.T) {
+	t.Parallel()
+	d := newDrainEnv(t)
+	l := newLandEnv(t, d.env)
+	_, _, base := seedBase(t, d.env, d.tok)
+	commit := d.inline(t, "c1", 0, base, opOne)
+	root, err := gitpack.ParseSHA(l.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	landed := d.inline(t, "c2", 1, root, opTwo)
+	d.down.Store(true)
+	ctx := context.Background()
+	swapErr := func() error { _, err := d.Client(d.tok).SwapRef(ctx, "topic", 0, commit.String()); return err }()
+	var apiErr *client.Error
+	if !errors.As(swapErr, &apiErr) || apiErr.Code != api.CodeBusy {
+		t.Fatalf("swap with the bucket down = %v, want vcs_busy", swapErr)
+	}
+	if _, err := d.Client(d.tok).Ref(ctx, "topic"); err == nil {
+		t.Fatal("the ref exists after a failed drain")
+	}
+	_, landErr := l.merge.Land(ctx, l.repo, api.LandRequest{Ref: "main", Base: l.root, Head: landed.String()})
+	if !errors.As(landErr, &apiErr) || apiErr.Code != api.CodeBusy {
+		t.Fatalf("land with the bucket down = %v, want vcs_busy", landErr)
+	}
+	if tip := l.tip("main"); tip.Commit != l.root {
+		t.Fatalf("main = %s after a failed drain, want the root", tip.Commit)
+	}
+	if n := d.pending(t); n != 2 {
+		t.Fatalf("pending = %d after the failed drains, want 2", n)
+	}
+	d.down.Store(false)
+	if _, err := d.Client(d.tok).SwapRef(ctx, "topic", 0, commit.String()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestADrainBehindALargeBacklogIsBoundedAndTheNextOneFinishes(t *testing.T) {
+	t.Parallel()
+	d := newDrainEnv(t, testserver.WithLimits(testserver.Limits{SmallDrain: mstore.DrainLimits{Bodies: 2, Bytes: 1 << 30}}))
+	_, _, parent := seedBase(t, d.env, d.tok)
+	ops := []string{opOne, opTwo, "00000000000000000000000000000003", "00000000000000000000000000000004"}
+	var commit gitpack.SHA
+	for i, op := range ops {
+		parent = d.inline(t, "c"+op[len(op)-1:], int64(i), parent, op)
+		commit = parent
+	}
+	cl := d.Client(d.tok)
+	ctx := context.Background()
+	var apiErr *client.Error
+	if _, err := cl.SwapRef(ctx, "main", 0, commit.String()); !errors.As(err, &apiErr) || apiErr.Code != api.CodeBusy {
+		t.Fatalf("swap behind 4 bodies with a bound of 2 = %v, want vcs_busy", err)
+	}
+	if n := d.pending(t); n != 2 {
+		t.Fatalf("pending = %d, want the 2 bodies that the bounded drain left", n)
+	}
+	if _, err := cl.SwapRef(ctx, "main", 0, commit.String()); err != nil {
+		t.Fatalf("the retry: %v", err)
+	}
+}
+
+func TestACommitWithSixtyFourExtraBlobsHalfStoredPassesAndPacksOnce(t *testing.T) {
+	t.Parallel()
+	d := newDrainEnv(t)
+	_, _, base := seedBase(t, d.env, d.tok)
+	var stored []client.Object
+	c := &smallChain{}
+	var names []string
+	for i := range 64 {
+		data := []byte(fmt.Sprintf("extra %d\n", i))
+		if i%2 == 0 {
+			stored = append(stored, client.Object{Type: "blob", Data: data})
+		}
+		names = append(names, c.git(gitpack.Blob, data).String())
+	}
+	if _, err := d.Client(d.tok).PutObjects(context.Background(), stored); err != nil {
+		t.Fatal(err)
+	}
+	blob := c.git(gitpack.Blob, []byte("edit\n"))
+	tree := c.git(gitpack.Tree, treeOf("f", blob))
+	commit := c.git(gitpack.Commit, commitOf(tree, base, "edit"))
+	c.op("operations", opOne, []byte("o"))
+	d.want(d.call(http.MethodPost, "/v1/vcs/commit-small", d.tok, c.request("c1", 1, 0, opOne)), 200, "")
+	cl := d.Client(d.tok)
+	if _, err := cl.SwapRef(context.Background(), "main", 0, commit.String()); err != nil {
+		t.Fatal(err)
+	}
+	if n := d.pending(t); n != 0 {
+		t.Fatalf("pending = %d after the swap", n)
+	}
+	if has, err := cl.Has(context.Background(), names); err != nil || slices.Contains(has, false) {
+		t.Fatalf("has = %v, %v", has, err)
+	}
+}

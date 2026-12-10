@@ -21,6 +21,7 @@ type Store struct {
 	fenceHook      func()
 	afterReadHook  func()
 	afterFenceHook func()
+	retireHook     func()
 }
 
 var _ meta.Store = (*Store)(nil)

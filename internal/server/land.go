@@ -142,6 +142,9 @@ func (s *Server) enqueueAndWait(ctx context.Context, req meta.LandRequest) (res 
 	unwatch := s.watchLand(landWaiter{req.Repo, req.ID}, ch)
 	defer unwatch()
 	clk := s.events.Clock
+	if err := s.drainBefore(ctx, req.Repo); err != nil {
+		return landOutcome{}, err
+	}
 	_, endEnqueue := store.StartSpan(ctx, "vcs.land.enqueue")
 	item, err := s.index.EnqueueLand(ctx, req, clk.Now())
 	endEnqueue(err)

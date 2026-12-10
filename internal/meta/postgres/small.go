@@ -281,6 +281,9 @@ func (s *Store) SmallRetire(ctx context.Context, repo string, bodies []smallstor
 		if err != nil {
 			return err
 		}
+		if s.retireHook != nil {
+			s.retireHook()
+		}
 		rows, err := tx.Query(ctx, `
 			DELETE FROM small_bodies b USING unnest($2::text[], $3::bigint[]) AS t(w, g)
 			WHERE b.repo = $1 AND b.workspace_id = t.w AND b.generation = t.g RETURNING b.workspace_id, b.generation, b.bytes`, repo, wss, gens)

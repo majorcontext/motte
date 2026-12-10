@@ -180,6 +180,7 @@ type Service struct {
 	nst    nativeCounters
 	// opcache keeps op log objects by bucket key. An object never changes under its key: PutOp creates it once.
 	opcache *clockCache
+	drains  sync.Map
 	opSlots *semaphore.Weighted
 	// heldCheck is the most objects of a put that allHeld looks up first.
 	heldCheck int

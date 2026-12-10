@@ -97,6 +97,9 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	})
 	wg.Go(func() { s.recoverLands(ctx) })
+	if s.small != nil {
+		wg.Go(func() { s.runSmall(ctx) })
+	}
 	for {
 		now := s.events.Clock.Now()
 		if pruned.IsZero() || now.Sub(pruned) >= pruneEvery {

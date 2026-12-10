@@ -50,6 +50,9 @@ func (s *Server) commitSmall(w http.ResponseWriter, r *http.Request, c call) err
 	if err != nil {
 		return err
 	}
+	if !s.admission.open(c.claims.Repo) {
+		return smallstore.ErrFull
+	}
 	now := s.now()
 	rec, err := s.small.CommitSmall(r.Context(), smallstore.Commit{
 		Workspace: c.claims.WS, Epoch: c.claims.Epoch, Repo: c.claims.Repo, ID: req.ID, Digest: req.Digest,
@@ -59,6 +62,9 @@ func (s *Server) commitSmall(w http.ResponseWriter, r *http.Request, c call) err
 	})
 	if err != nil {
 		return err
+	}
+	if !rec.Repeat {
+		s.admission.added(c.claims.Repo, int64(len(stored)))
 	}
 	s.writeJSON(w, http.StatusOK, api.CommitSmallReceipt{ID: rec.ID, Digest: rec.Digest, Epoch: rec.Epoch, Generation: rec.Generation, Heads: rec.Heads, Repeat: rec.Repeat})
 	return nil

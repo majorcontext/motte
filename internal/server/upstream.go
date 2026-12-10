@@ -77,6 +77,9 @@ func (s *Server) setUpstream(w http.ResponseWriter, r *http.Request, c call) err
 	if err != nil {
 		return err
 	}
+	if err := s.drainBefore(ctx, c.claims.Repo); err != nil {
+		return err
+	}
 	if _, err := s.objects.Commit(ctx, c.repo, tip, before); err != nil {
 		return err
 	}

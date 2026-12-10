@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,10 +12,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/sync/errgroup"
 
+	"go.majorcontext.com/motte/internal/bucket/mem"
+	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/meta/metatest"
 	"go.majorcontext.com/motte/internal/meta/postgres"
 	"go.majorcontext.com/motte/internal/meta/smallstore"
 	"go.majorcontext.com/motte/internal/pgtest"
+	mstore "go.majorcontext.com/motte/internal/store"
 	"go.majorcontext.com/motte/meta"
 )
 
@@ -281,5 +285,114 @@ func TestPurgeLeavesNoSmallRow(t *testing.T) {
 		if err := pool.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&n); err != nil || n != 0 {
 			t.Errorf("%s has %d rows after the purge, %v", table, n, err)
 		}
+	}
+}
+
+func TestARetireWaitsForTheRepoUsageRowBeforeItDeletesBodies(t *testing.T) {
+	t.Parallel()
+	pool, ctx := pgtest.Pool(t, ""), t.Context()
+	s := &postgres.Store{Pool: pool}
+	rt := "native:retirelock"
+	if err := s.CreateRepo(ctx, meta.Repo{Path: "retirelock", Name: "n", Owner: "o"}, rt, "1111111111111111111111111111111111111111"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Claim(ctx, "ws1", 1, "o1", rt); err != nil {
+		t.Fatal(err)
+	}
+	lim := smallstore.Limits{WorkspaceBodies: 9, WorkspaceBytes: 99, RepoBodies: 9, RepoBytes: 99}
+	var refs []smallstore.Ref
+	for i := range 2 {
+		items := []smallstore.Item{{Key: smallstore.Key{Kind: "git", ID: fmt.Sprint("a", i)}, Offset: 0, Length: 1}}
+		if _, err := s.CommitSmall(ctx, smallstore.Commit{Workspace: "ws1", Epoch: 1, Repo: rt, ID: fmt.Sprint("i", i), Digest: "d", Expect: int64(i), Heads: []string{"h"}, Body: []byte("x"), Items: items, Limits: lim, Now: time.Now(), Expires: time.Now().Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, smallstore.Ref{Workspace: "ws1", Generation: int64(i + 1)})
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	s.SetRetireHook(func() {
+		if first.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	})
+	var g errgroup.Group
+	g.Go(func() error { return s.SmallRetire(ctx, rt, refs) })
+	<-entered
+	g.Go(func() error { return s.SmallRetire(ctx, rt, []smallstore.Ref{refs[1], refs[0]}) })
+	waiting := false
+	for range 500 {
+		if waiting {
+			break
+		}
+		if err := pool.QueryRow(ctx, `SELECT COALESCE(bool_or(query LIKE '%small_usage%FOR UPDATE%' AND wait_event_type = 'Lock'), false) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond) //lint:allow wallclock the second retire is another connection, which no bubble can hold
+	}
+	close(release)
+	if err := g.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if !waiting {
+		t.Fatal("the second retire did not wait for the repo usage row held by the first")
+	}
+	if v, err := s.SmallRead(ctx, rt, "ws1", nil); err != nil || v.Pending != 0 {
+		t.Fatalf("pending = %d, %v after both retires", v.Pending, err)
+	}
+}
+
+func TestTwoStoresDrainingOneRepoOnPostgresRetireEachBodyOnce(t *testing.T) {
+	t.Parallel()
+	pool, ctx := pgtest.Pool(t, ""), t.Context()
+	meta1, meta2 := &postgres.Store{Pool: pool}, &postgres.Store{Pool: pool}
+	rt := "native:drainpg"
+	if err := meta1.CreateRepo(ctx, meta.Repo{Path: "drainpg", Name: "n", Owner: "o"}, rt, "1111111111111111111111111111111111111111"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := meta1.Claim(ctx, "ws1", 1, "o1", rt); err != nil {
+		t.Fatal(err)
+	}
+	const bodies = 6
+	limits := smallstore.Limits{WorkspaceBodies: 100, WorkspaceBytes: 1 << 20, RepoBodies: bodies, RepoBytes: 1 << 20}
+	commit := func(i int) error {
+		blob := fmt.Appendf(nil, "inline %d\n", i)
+		body := mstore.EncodeInline(gitpack.Blob, blob)
+		_, err := meta1.CommitSmall(ctx, smallstore.Commit{
+			Workspace: "ws1", Epoch: 1, Repo: rt, ID: fmt.Sprint("c", i), Digest: "d", Expect: int64(i), Heads: []string{fmt.Sprintf("%032x", i+1)}, Body: body,
+			Items:  []smallstore.Item{{Key: smallstore.Key{Kind: mstore.SmallGit, ID: gitpack.Hash(gitpack.Blob, blob).String()}, Offset: 0, Length: len(body)}},
+			Limits: limits, Now: time.Now(), Expires: time.Now().Add(time.Hour),
+		})
+		return err
+	}
+	for i := range bodies {
+		if err := commit(i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bkt := mem.New()
+	repo := mstore.Repo{Prefix: "native", Path: "drainpg"}
+	a := mstore.New(bkt, meta1, mstore.WithSmall(meta1))
+	b := mstore.New(bkt, meta2, mstore.WithSmall(meta2))
+	var g errgroup.Group
+	for _, svc := range []*mstore.Service{a, b} {
+		g.Go(func() error {
+			_, err := svc.Drain(ctx, repo, mstore.DrainLimits{Bodies: 10, Bytes: 1 << 20})
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := a.Pending(ctx, repo); err != nil || n != 0 {
+		t.Fatalf("pending = %d, %v after two drains", n, err)
+	}
+	for i := bodies; i < 2*bodies; i++ {
+		if err := commit(i); err != nil {
+			t.Fatalf("commit %d after the drains: %v", i, err)
+		}
+	}
+	if err := commit(2 * bodies); !errors.Is(err, smallstore.ErrFull) {
+		t.Fatalf("commit past the cap = %v, want ErrFull: a double retire left the usage low", err)
 	}
 }

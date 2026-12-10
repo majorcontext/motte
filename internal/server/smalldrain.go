@@ -1,0 +1,145 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+
+	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/store"
+)
+
+const (
+	smallDrainBodies  = 256
+	smallDrainBytes   = 32 << 20
+	smallDrainTimeout = 10 * time.Second
+	smallPackEvery    = 5 * time.Second
+	smallPruneEvery   = time.Hour
+	smallPrunePage    = 1000
+	smallHighWater    = smallRepoBytes / 4 * 3
+	smallLowWater     = smallRepoBytes / 2
+)
+
+type smallAdmission struct {
+	mu      sync.Mutex
+	held    map[string]int64
+	blocked map[string]bool
+}
+
+func newSmallAdmission() *smallAdmission {
+	return &smallAdmission{held: map[string]int64{}, blocked: map[string]bool{}}
+}
+
+func (a *smallAdmission) open(repo string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.blocked[repo]
+}
+
+func (a *smallAdmission) added(repo string, n int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.held[repo] += n
+	if a.held[repo] > smallHighWater {
+		a.blocked[repo] = true
+	}
+}
+
+func (a *smallAdmission) drained(repo string, n int64, empty bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.held[repo] = max(a.held[repo]-n, 0)
+	if empty {
+		a.held[repo] = 0
+	}
+	if a.held[repo] < smallLowWater {
+		delete(a.blocked, repo)
+	}
+	if a.held[repo] == 0 {
+		delete(a.held, repo)
+	}
+}
+
+func (s *Server) drainRepo(ctx context.Context, repoText string, lim store.DrainLimits) error {
+	repo, err := store.ParseRepo(repoText)
+	if err != nil {
+		return nil
+	}
+	start := time.Now()
+	ctx, end := store.StartSpan(ctx, "vcs.small.drain")
+	res, err := s.objects.Drain(ctx, repo, lim)
+	end(err, attribute.Int("bodies", res.Bodies), attribute.Int("bytes", res.Bytes), attribute.Int64("duration_us", time.Since(start).Microseconds()))
+	s.admission.drained(repoText, int64(res.Bytes), res.Empty)
+	return err
+}
+
+func (s *Server) drainBefore(ctx context.Context, repoText string) error {
+	if s.small == nil {
+		return nil
+	}
+	dctx, cancel := context.WithTimeout(ctx, smallDrainTimeout)
+	defer cancel()
+	err := s.drainRepo(dctx, repoText, s.limits.SmallDrain)
+	switch {
+	case err == nil, errors.Is(err, store.ErrBusy):
+		return err
+	case ctx.Err() != nil:
+		return ctx.Err()
+	}
+	s.logger.ErrorContext(ctx, "drain before a ref write failed", "error", logSafe(err))
+	return fmt.Errorf("%w: %w", store.ErrBusy, err)
+}
+
+func (s *Server) runSmall(ctx context.Context) {
+	var pruned time.Time
+	for {
+		s.packSmall(ctx)
+		if now := s.clock.Now(); pruned.IsZero() || now.Sub(pruned) >= smallPruneEvery {
+			pruned = now
+			s.pruneSmall(ctx, now)
+		}
+		if clock.Wait(ctx, s.clock, smallPackEvery) != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) packSmall(ctx context.Context) {
+	repos, err := s.small.SmallRepos(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logger.ErrorContext(ctx, "small repo list failed", "error", logSafe(err))
+		}
+		return
+	}
+	for _, repo := range repos {
+		if ctx.Err() != nil {
+			return
+		}
+		dctx, cancel := context.WithTimeout(ctx, smallDrainTimeout)
+		err := s.drainRepo(dctx, repo, store.DrainLimits{Bodies: smallDrainBodies, Bytes: smallDrainBytes})
+		cancel()
+		if err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrBusy) {
+			s.logger.ErrorContext(ctx, "small drain failed", "error", logSafe(err))
+		}
+	}
+}
+
+func (s *Server) pruneSmall(ctx context.Context, now time.Time) {
+	for {
+		n, err := s.small.PruneSmallDecisions(ctx, now, smallPrunePage)
+		if err != nil {
+			if ctx.Err() == nil {
+				s.logger.ErrorContext(ctx, "small decision prune failed", "error", logSafe(err))
+			}
+			return
+		}
+		if n < smallPrunePage {
+			return
+		}
+	}
+}

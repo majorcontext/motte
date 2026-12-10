@@ -49,6 +49,8 @@ type Limits struct {
 	HistoryPath          int
 	HistoryRanges        int
 	HistoryRequestRanges int
+	// SmallDrain bounds the drain of one ref or land request. A zero field takes its default.
+	SmallDrain store.DrainLimits
 	// History bounds the builds of history packs. The zero value is store.DefaultHistoryLimits.
 	History store.HistoryLimits
 }
@@ -59,6 +61,12 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.History == (store.HistoryLimits{}) {
 		l.History = store.DefaultHistoryLimits
+	}
+	if l.SmallDrain.Bodies <= 0 {
+		l.SmallDrain.Bodies = smallDrainBodies
+	}
+	if l.SmallDrain.Bytes <= 0 {
+		l.SmallDrain.Bytes = smallDrainBytes
 	}
 	if l.SearchDeadline <= 0 {
 		l.SearchDeadline = searchDeadline

@@ -94,8 +94,11 @@ count meta/d1 processes 2
 # One schema for each conformance case, with the 8 position conformance cases, the paged listing of pending lands, and the search manifest swap and its race against a collector.
 # The two history mark conformance cases: 2 schemas.
 # The 15 small commit conformance cases (one more: two writers of one object name) and the paged purge test: 16 schemas.
-count internal/meta/postgres schemas 87
+# The retire lock test and the two-store drain test use one schema each.
+count internal/meta/postgres schemas 89
 count internal/meta/postgres processes 1
+# The durability test of a small commit starts a PostgreSQL cluster with fsync on of its own, because the cluster of pgtest turns fsync off: initdb, the first postgres and the postgres that it starts again after a kill -9: 3 processes.
+count internal/meta/postgres/durable processes 3
 # TestWalkAnswersACommitChainInOneReplyAndKeepsItForGet and TestTreesAnswersTheTreesBelowARootKeepsThemForGetAndStopsAtTheBound each start one more daemon.
 count internal/vfs/ctl servers 29
 count internal/vfs/ctl schemas 29

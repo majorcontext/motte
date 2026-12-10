@@ -70,6 +70,11 @@ func (s *Server) moveRef(ctx context.Context, c call, w refWrite) (meta.Ref, err
 	if err := s.refProtected(ctx, scope, repo, w.Name); err != nil {
 		return meta.Ref{}, err
 	}
+	if !w.Remove {
+		if err := s.drainBefore(ctx, repo); err != nil {
+			return meta.Ref{}, err
+		}
+	}
 	var num meta.Numbering
 	if scope == grant.ScopeMerge {
 		var err error
