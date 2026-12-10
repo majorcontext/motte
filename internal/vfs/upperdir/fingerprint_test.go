@@ -46,7 +46,7 @@ func TestFingerprintSettleRule(t *testing.T) {
 	put(u, "late", 1, SettleWindow/2)
 	one, _ := Fingerprint(u, "", at, nil)
 	two, _ := Fingerprint(u, "", at, nil)
-	if one.Settled || one.Same(one) || one.Same(two) || one.String("b") == two.String("b") {
+	if one.Settled || one.Same(one) || one.Same(two) || one.String("b") == two.String("b") || one.UpperEntries() != 4 {
 		t.Fatalf("unsettled tokens must never agree: %+v %+v", one, two)
 	}
 }

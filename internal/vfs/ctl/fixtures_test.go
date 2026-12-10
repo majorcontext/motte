@@ -197,6 +197,7 @@ func TestControlProtocolFixtures(t *testing.T) {
 					t.Fatal(err)
 				}
 				got := d.send(line)
+				delete(got, "upper_entries")
 				if !match(got, want) {
 					t.Errorf("%s: request %s\n got  %v\n want %s", s.Name, line, got, s.Answer)
 				}

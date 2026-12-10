@@ -60,7 +60,8 @@ type request struct {
 	Remove []string `json:"remove"`
 	Clear  bool     `json:"clear"`
 
-	Skip []string `json:"skip"`
+	Skip  []string `json:"skip"`
+	Since string   `json:"since"`
 
 	Cached bool `json:"cached"`
 }
@@ -125,14 +126,16 @@ type whoamiAnswer struct {
 }
 
 type tokenAnswer struct {
-	Boot     string `json:"boot"`
-	Token    string `json:"token"`
-	BaseTree string `json:"base_tree"`
+	Boot         string `json:"boot"`
+	Token        string `json:"token"`
+	BaseTree     string `json:"base_tree"`
+	UpperEntries *int64 `json:"upper_entries,omitempty"`
 }
 
 type dirtyAnswer struct {
 	tokenAnswer
-	Entries []DirtyEntry `json:"entries"`
+	Entries   []DirtyEntry `json:"entries"`
+	Unchanged bool         `json:"unchanged,omitempty"`
 }
 
 type changesAnswer struct {

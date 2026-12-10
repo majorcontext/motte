@@ -54,3 +54,52 @@ func TestScanStable(t *testing.T) {
 		t.Fatalf("unsettled first token: %+v, %d scans, %v", tok, m.calls, err)
 	}
 }
+
+type counting struct {
+	*MemFS
+	stats, xattrs *int
+}
+
+type countDir struct {
+	Dir
+	c counting
+}
+
+func (c counting) Open(p string) (Dir, error) {
+	d, err := c.MemFS.Open(p)
+	return countDir{d, c}, err
+}
+
+func (d countDir) Stat() (Dirent, error) { *d.c.stats++; return d.Dir.Stat() }
+
+func (d countDir) Xattr(name, attr string) (string, bool, error) {
+	*d.c.xattrs++
+	return d.Dir.Xattr(name, attr)
+}
+
+func TestScanStableIfReadsOneFingerprintAndNoScanForTheSameTokenAndTheUsualWalksOtherwise(t *testing.T) {
+	t.Parallel()
+	now := func() time.Time { return time.Unix(1000, 0) }
+	var stats, xattrs int
+	c := counting{upper("f x"), &stats, &xattrs}
+	cur, _ := Fingerprint(c, "", now(), nil)
+	type row = struct {
+		name string
+		skip Skip
+		same func(Token) bool
+		want bool
+		walk int
+	}
+	for _, tc := range []row{
+		{"same token", nil, cur.Same, true, 1},
+		{"other token", nil, func(Token) bool { return false }, false, 2},
+		{"token under another skip set", NewSkip([]string{"x"}), cur.Same, false, 2},
+		{"no token", nil, nil, false, 2},
+	} {
+		stats, xattrs = 0, 0
+		es, tok, unchanged, err := ScanStableIf(t.Context(), c, "", newBase(), now, tc.skip, tc.same)
+		if err != nil || unchanged != tc.want || (len(es) == 0) != tc.want || stats != tc.walk || (xattrs == 0) != tc.want || (tc.want && tok.UpperEntries() != 1) {
+			t.Errorf("%s: %d entries, unchanged %v, %d fingerprints, %d xattr reads, %v", tc.name, len(es), unchanged, stats, xattrs, err)
+		}
+	}
+}

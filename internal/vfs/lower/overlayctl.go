@@ -61,18 +61,27 @@ func (v *VFS) skipSet(ctx context.Context, skip []string) (upperdir.Skip, error)
 
 // Dirty is the dirty set of the upper directory against the base tree.
 func (v *VFS) Dirty(ctx context.Context, skip []string) ([]ctl.DirtyEntry, ctl.Token, error) {
+	es, tok, _, err := v.DirtySince(ctx, skip, nil)
+	return es, tok, err
+}
+
+func (v *VFS) DirtySince(ctx context.Context, skip []string, same func(ctl.Token) bool) ([]ctl.DirtyEntry, ctl.Token, bool, error) {
 	if v.upperFS == nil {
-		return nil, upperdir.Token{}, ErrNoUpper
+		return nil, upperdir.Token{}, false, ErrNoUpper
 	}
 	sk, err := v.skipSet(ctx, skip)
 	if err != nil {
-		return nil, upperdir.Token{}, err
+		return nil, upperdir.Token{}, false, err
 	}
-	es, tok, err := upperdir.ScanStable(ctx, v.upperFS, "", UpperBase(v.c, v.base), v.now, sk)
+	var accept func(upperdir.Token) bool
+	if same != nil {
+		accept = func(t upperdir.Token) bool { return same(t) }
+	}
+	es, tok, unchanged, err := upperdir.ScanStableIf(ctx, v.upperFS, "", UpperBase(v.c, v.base), v.now, sk, accept)
 	if err != nil {
-		return nil, tok, err
+		return nil, tok, false, err
 	}
-	return DirtyFromUpper(es), tok, nil
+	return DirtyFromUpper(es), tok, unchanged, nil
 }
 
 // Stats returns the counters of the node cache.

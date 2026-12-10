@@ -196,7 +196,51 @@ func (s *Server) epoch() uint64 {
 }
 
 func (s *Server) tokenAnswer(tok Token) tokenAnswer {
-	return tokenAnswer{Boot: bootID, Token: tok.String(bootID), BaseTree: s.Workspace.BaseTree()}
+	a := tokenAnswer{Boot: bootID, Token: tok.String(bootID), BaseTree: s.Workspace.BaseTree()}
+	if c, ok := tok.(interface{ UpperEntries() int64 }); ok {
+		n := c.UpperEntries()
+		a.UpperEntries = &n
+	}
+	return a
+}
+
+type sinceDirtier interface {
+	DirtySince(ctx context.Context, skip []string, same func(Token) bool) ([]DirtyEntry, Token, bool, error)
+}
+
+const maxSince = 256
+
+func (s *Server) dirty(ctx context.Context, rq request) any {
+	if f := checkSkip(rq.Skip); f != nil {
+		return f
+	}
+	if len(rq.Since) > maxSince {
+		return invalid("since is longer than %d bytes", maxSince)
+	}
+	var same func(Token) bool
+	if rq.Since != "" {
+		same = func(t Token) bool { return t.String(bootID) == rq.Since }
+	}
+	var es []DirtyEntry
+	var tok Token
+	var unchanged bool
+	var err error
+	if d, ok := s.Workspace.(sinceDirtier); ok {
+		es, tok, unchanged, err = d.DirtySince(ctx, rq.Skip, same)
+	} else {
+		if same != nil {
+			if tok, err = s.Workspace.Token(rq.Skip); err == nil && same(tok) {
+				return dirtyAnswer{s.tokenAnswer(tok), []DirtyEntry{}, true}
+			}
+		}
+		if err == nil {
+			es, tok, err = s.Workspace.Dirty(ctx, rq.Skip)
+		}
+	}
+	if err != nil {
+		return internal(err)
+	}
+	return dirtyAnswer{s.tokenAnswer(tok), nonNil(es), unchanged}
 }
 
 // callStatser is an optional part of Workspace: the recorder of the calls that the workspace reports in its
@@ -247,14 +291,7 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 		}
 		return s.tokenAnswer(tok)
 	case "dirty":
-		if f := checkSkip(rq.Skip); f != nil {
-			return f
-		}
-		es, tok, err := s.Workspace.Dirty(ctx, rq.Skip)
-		if err != nil {
-			return internal(err)
-		}
-		return dirtyAnswer{s.tokenAnswer(tok), nonNil(es)}
+		return s.dirty(ctx, rq)
 	case "changes":
 		cs, tok, err := s.Workspace.Changes(ctx)
 		if err != nil {

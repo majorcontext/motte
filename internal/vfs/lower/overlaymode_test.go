@@ -372,3 +372,5 @@ func TestOverlaySkipLeavesOutOnlyWhatTheBaseLacks(t *testing.T) {
 		t.Errorf("a change below a skipped directory of the base did not move the token")
 	}
 }
+
+var _ func(*VFS, context.Context, []string, func(ctl.Token) bool) ([]ctl.DirtyEntry, ctl.Token, bool, error) = (*VFS).DirtySince

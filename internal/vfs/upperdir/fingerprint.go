@@ -41,7 +41,9 @@ func (t Token) String(boot string) string {
 	return fmt.Sprintf("%s:%d.%d.%d.%x.%x", boot, t.Entries, t.Ctime, t.Bytes, t.SumCtime, t.SumIno)
 }
 
-func unsettledToken() Token { return Token{nonce: unsettledSeq.Add(1)} }
+func unsettledToken(entries int64) Token { return Token{Entries: entries, nonce: unsettledSeq.Add(1)} }
+
+func (t Token) UpperEntries() int64 { return t.Entries }
 
 // Fingerprint walks the upper directory with lstat only. now is the start of the walk. The root entries
 // that Scan skips do not count. The token does not see a second store through a mapping that is already
@@ -62,7 +64,7 @@ func Fingerprint(fsys FS, root string, now time.Time, skip Skip) (Token, error) 
 	}
 	t.Settled = now.UnixNano()-t.Ctime >= int64(SettleWindow)
 	if !t.Settled {
-		t = unsettledToken()
+		t = unsettledToken(t.Entries)
 	}
 	return t, nil
 }
