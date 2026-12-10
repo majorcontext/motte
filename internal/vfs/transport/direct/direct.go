@@ -136,7 +136,10 @@ type Attachment struct {
 	done bool
 }
 
-var _ transport.Attachment = (*Attachment)(nil)
+var (
+	_ transport.Attachment = (*Attachment)(nil)
+	_ ctl.MergedView       = (*Attachment)(nil)
+)
 
 func (a *Attachment) FS() *merged.FS { return a.fs }
 
@@ -176,6 +179,8 @@ func (a *Attachment) Detach(ctx context.Context) error {
 }
 
 func (a *Attachment) BaseTree() string { return a.fs.BaseTree() }
+
+func (a *Attachment) MergedView() {}
 
 func (a *Attachment) Token(skip []string) (ctl.Token, error) { return a.fs.Token(skip) }
 

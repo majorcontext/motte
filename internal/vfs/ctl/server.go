@@ -38,6 +38,10 @@ type Workspace interface {
 	Stats() Stats
 }
 
+// MergedView marks a Workspace that a merged-view daemon serves. Such a daemon answers spans with unknown_op even when
+// it has a relay, so that its client exports its spans itself.
+type MergedView interface{ MergedView() }
+
 type LayerPacker interface {
 	PackDeclared(ctx context.Context, index *int) ([]string, error)
 	State(ctx context.Context, key string) layers.State
@@ -358,7 +362,7 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 			return serveLayers(ctx, l, rq)
 		}
 	case "spans":
-		if s.Spans != nil {
+		if _, merged := s.Workspace.(MergedView); s.Spans != nil && !merged {
 			return s.spans(rq)
 		}
 	case "has":

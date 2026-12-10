@@ -89,3 +89,17 @@ func TestTwoSpansRequestsReachTheEndpointInOneBatch(t *testing.T) {
 		t.Fatalf("the endpoint got %q and %d more posts, want one post of both requests", b, len(got))
 	}
 }
+
+type mergedWorkspace struct{ Workspace }
+
+func (mergedWorkspace) MergedView() {}
+
+func TestAMergedViewDaemonAnswersSpansWithUnknownOpEvenWithARelay(t *testing.T) {
+	t.Parallel()
+	sink := &fakeSpans{}
+	s := &Server{Spans: sink, Workspace: mergedWorkspace{}}
+	data := base64.StdEncoding.EncodeToString([]byte(otlp("\x2a\x01n")))
+	if f, ok := s.dispatch(t.Context(), nil, request{Op: "spans", Data: data, Count: 1}).(failure); !ok || f.Code != CodeUnknownOp || len(sink.bodies) != 0 {
+		t.Errorf("a merged-view daemon with a relay answered %+v and queued %d bodies, want unknown_op and none, so the client exports its spans itself", f, len(sink.bodies))
+	}
+}
