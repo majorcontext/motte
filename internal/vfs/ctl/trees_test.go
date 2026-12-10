@@ -36,7 +36,7 @@ func TestTreesAnswersTheTreesBelowARootKeepsThemForGetAndStopsAtTheBound(t *test
 	t.Parallel()
 	d := startDaemon(t, 0)
 	root, subs := nested(t, d, 3)
-	ans := d.send(fmt.Sprintf(`{"op":"trees","sha":%q}`, root))
+	ans := d.send(fmt.Sprintf(`{"op":"trees","sha":%q,"max_size":65536}`, root))
 	objs, _ := ans["objects"].([]any)
 	if len(objs) != 1+3+1 {
 		t.Fatalf("trees answered %v, want the root, 3 trees below it and their one leaf", ans)
@@ -60,7 +60,7 @@ func TestTreesAnswersTheTreesBelowARootKeepsThemForGetAndStopsAtTheBound(t *test
 		t.Fatalf("trees with a bound of 1 byte answered %v, want only the root", ans)
 	}
 	for range 8 {
-		if got := d.send(fmt.Sprintf(`{"op":"trees","sha":%q}`, root)); got["objects"] == nil {
+		if got := d.send(fmt.Sprintf(`{"op":"trees","sha":%q,"max_size":65536}`, root)); got["objects"] == nil {
 			t.Fatalf("a trees request after earlier replies answered %v, want the budget back", got)
 		}
 	}

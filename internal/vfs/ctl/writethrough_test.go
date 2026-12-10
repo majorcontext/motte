@@ -83,7 +83,7 @@ func TestTreesOfARootThatThisDaemonStoredReadsNothingFromTheStore(t *testing.T) 
 	root := gitpack.Object{Type: gitpack.Tree, Data: store.EncodeTree([]store.Entry{
 		{Name: "a", Mode: 0o40000, SHA: freshSHA}, {Name: "b", Mode: 0o40000, SHA: otherSHA}})}
 	putWire(t, s, fresh, root)
-	ans, ok := s.trees(t.Context(), request{Op: "trees", SHA: gitpack.Hash(gitpack.Tree, root.Data).String()}).(treesAnswer)
+	ans, ok := s.trees(t.Context(), request{Op: "trees", SHA: gitpack.Hash(gitpack.Tree, root.Data).String(), MaxSize: 64 << 10}).(treesAnswer)
 	if !ok || len(ans.Objects) != 3 || st.bulk.Load() != 0 || s.Cache.CachedTree(freshSHA) != nil {
 		t.Fatalf("trees = %+v (%v), store bulk reads %d, want the root and 2 trees from no store read and no put tree in the decoded trees", ans, ok, st.bulk.Load())
 	}
@@ -98,7 +98,7 @@ func TestTreesLeavesOutAnObjectCacheTreeThatDoesNotHashToItsName(t *testing.T) {
 	}
 	rootSHA := gitpack.Hash(gitpack.Tree, entry("f"))
 	s.known.add(rootSHA, gitpack.Tree, entry("g"))
-	got := s.trees(t.Context(), request{Op: "trees", SHA: rootSHA.String()})
+	got := s.trees(t.Context(), request{Op: "trees", SHA: rootSHA.String(), MaxSize: 64 << 10})
 	if _, ok := got.(treesAnswer); ok || st.bulk.Load() != 1 {
 		t.Errorf("trees = %+v after %d bulk reads, want a failure after one store read, not the wrong bytes", got, st.bulk.Load())
 	}
