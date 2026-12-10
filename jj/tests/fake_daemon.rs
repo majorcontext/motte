@@ -1367,10 +1367,17 @@ fn the_snapshot_span_times_the_daemon_walk_that_it_made() {
             }
         };
         let has = |k: &[u8]| body.windows(k.len()).any(|w| w == k);
-        (has(b"token_us"), has(b"dirty_us"))
+        (has(b"token_us"), has(b"dirty_us"), has(b"upper_entries"))
     };
-    assert_eq!(attrs(), (false, true));
-    assert_eq!(attrs(), (true, false));
+    assert_eq!(attrs(), (false, true, false));
+    assert_eq!(attrs(), (true, false, false));
+    {
+        let mut st = f.daemon.state.lock().unwrap();
+        st.fold = true;
+        st.token = "b0:2".into();
+    }
+    assert_eq!(attrs(), (true, true, true));
+    assert_eq!(attrs(), (false, true, true));
 }
 
 #[test]
@@ -1453,4 +1460,70 @@ fn a_small_second_edit_is_sent_without_asking_whether_the_store_has_it() {
 fn a_second_edit_past_the_count_or_byte_limit_still_asks() {
     assert!(has_calls_of_a_second_edit(65, 8) > 0);
     assert!(has_calls_of_a_second_edit(1, 70 << 10) > 0);
+}
+
+fn folded_workspace(fold: bool) -> (Fixture, common::Workspace) {
+    let f = Fixture::new();
+    let files: BTreeMap<&str, &str> = [("a", "1"), ("b", "2")].into();
+    let ws = f.workspace(&files, &[]);
+    std::fs::write(ws.mount.join("b"), "two").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let mut st = f.daemon.state.lock().unwrap();
+    st.fold = fold;
+    st.entries
+        .push(serde_json::json!({"path": "b", "kind": "file"}));
+    st.sinces.clear();
+    drop(st);
+    (f, ws)
+}
+
+fn sinces(f: &Fixture) -> Vec<bool> {
+    let st = f.daemon.state.lock().unwrap();
+    st.sinces.iter().map(Option::is_some).collect()
+}
+
+#[test]
+fn a_daemon_with_the_fold_gets_one_dirty_call_in_place_of_token_and_dirty() {
+    let (f, ws) = folded_workspace(true);
+    let token = f.daemon.ops("token");
+    f.jj(&ws.mount, &["st"]);
+    f.jj(&ws.mount, &["st"]);
+    assert_eq!(
+        f.daemon.ops("token"),
+        token,
+        "a folded snapshot asked token"
+    );
+    assert_eq!(sinces(&f), [false, true]);
+}
+
+#[test]
+fn a_daemon_without_the_fold_keeps_the_token_call_and_never_gets_since() {
+    let (f, ws) = folded_workspace(false);
+    let token = f.daemon.ops("token");
+    f.jj(&ws.mount, &["st"]);
+    f.jj(&ws.mount, &["st"]);
+    assert_eq!(f.daemon.ops("token"), token + 1);
+    assert_eq!(sinces(&f), [false]);
+}
+
+#[test]
+fn a_snapshot_under_an_unsettled_token_sends_no_since() {
+    let (f, ws) = folded_workspace(true);
+    f.daemon.state.lock().unwrap().token = "b0:2:unsettled.7".into();
+    f.jj(&ws.mount, &["st"]);
+    f.jj(&ws.mount, &["st"]);
+    assert_eq!(sinces(&f), [false, false]);
+}
+
+#[test]
+fn a_changed_snapshot_after_the_fold_is_recorded_sends_since_and_scans() {
+    let (f, ws) = folded_workspace(true);
+    f.jj(&ws.mount, &["st"]);
+    std::fs::write(ws.mount.join("a"), "uno").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let entry = serde_json::json!({"path": "a", "kind": "file"});
+    f.daemon.state.lock().unwrap().entries.push(entry);
+    let st = f.jj(&ws.mount, &["st"]);
+    assert!(st.contains("M a") && st.contains("M b"), "{st}");
+    assert_eq!(sinces(&f), [false, true]);
 }

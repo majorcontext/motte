@@ -176,6 +176,8 @@ pub enum Request {
     Dirty {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skip: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
     },
     Token {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

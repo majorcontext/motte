@@ -6,7 +6,7 @@ use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::ObjectId as _;
 use serde::{Deserialize, Serialize};
 
-use crate::ctl::{TokenReply, token_settled};
+use crate::ctl::{DirtyReply, token_settled};
 
 pub fn ignored_roots(state: &Path, mount: &Path) -> Vec<String> {
     Settled::load(state, mount).map_or_else(Vec::new, |s| s.roots)
@@ -19,7 +19,7 @@ const VERSION: u32 = 1;
 pub(crate) struct Settled {
     version: u32,
     mount: PathBuf,
-    token: String,
+    pub(crate) token: String,
     base_tree: String,
     tree_ids: Vec<String>,
     labels: Vec<String>,
@@ -27,6 +27,8 @@ pub(crate) struct Settled {
     pub(crate) skip: Vec<String>,
     #[serde(default)]
     pub(crate) roots: Vec<String>,
+    #[serde(default)]
+    pub(crate) fold: bool,
 }
 
 fn ids(tree: &MergedTree) -> (Vec<String>, Vec<String>) {
@@ -39,8 +41,8 @@ fn ids(tree: &MergedTree) -> (Vec<String>, Vec<String>) {
 impl Settled {
     pub(crate) fn of(
         mount: &Path,
-        token: &str,
-        base_tree: &str,
+        reply: &DirtyReply,
+        recordable: bool,
         tree: &MergedTree,
         max_new_file_size: u64,
         skip: Vec<String>,
@@ -50,17 +52,18 @@ impl Settled {
         Self {
             version: VERSION,
             mount: mount.to_owned(),
-            token: if token_settled(token) {
-                token.to_owned()
+            token: if recordable && token_settled(&reply.token) {
+                reply.token.clone()
             } else {
                 String::new()
             },
-            base_tree: base_tree.to_owned(),
+            base_tree: reply.base_tree.clone(),
             tree_ids,
             labels,
             max_new_file_size,
             skip,
             roots,
+            fold: reply.upper_entries.is_some(),
         }
     }
 
@@ -73,15 +76,20 @@ impl Settled {
 
     pub(crate) fn holds(
         &self,
-        shown: &TokenReply,
+        token: &str,
+        base_tree: &str,
         tree: &MergedTree,
         max_new_file_size: u64,
     ) -> bool {
+        token_settled(token)
+            && token == self.token
+            && base_tree == self.base_tree
+            && self.same_inputs(tree, max_new_file_size)
+    }
+
+    pub(crate) fn same_inputs(&self, tree: &MergedTree, max_new_file_size: u64) -> bool {
         let (tree_ids, labels) = ids(tree);
-        shown.settled()
-            && shown.token == self.token
-            && shown.base_tree == self.base_tree
-            && tree_ids == self.tree_ids
+        tree_ids == self.tree_ids
             && labels == self.labels
             && max_new_file_size == self.max_new_file_size
     }

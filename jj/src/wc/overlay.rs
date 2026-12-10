@@ -36,7 +36,7 @@ impl LockedVfsWorkingCopy {
     pub(super) async fn snapshot_overlay(
         &mut self,
         options: &SnapshotOptions<'_>,
-        reply: DirtyReply,
+        mut reply: DirtyReply,
         skip: Vec<String>,
         op: &mut crate::trace::Op,
         t_all: Instant,
@@ -48,7 +48,9 @@ impl LockedVfsWorkingCopy {
             .ok_or_else(|| snap_err("the daemon names no base tree", reply.base_tree.clone()))?;
         let base = MergedTree::resolved(self.store.clone(), base_id);
         let n_entries = reply.entries.len();
-        let items = self.overlay_items(&base, reply.entries).await?;
+        let items = self
+            .overlay_items(&base, std::mem::take(&mut reply.entries))
+            .await?;
         op.set("dirty_files", n_entries as i64);
         LAST_SNAPSHOT[0].store(n_entries as u64, Ordering::Relaxed);
         LAST_SNAPSHOT[1].store(0, Ordering::Relaxed);
@@ -61,18 +63,11 @@ impl LockedVfsWorkingCopy {
         op.set("ignored_entries", built.ignored as i64);
         let recordable =
             built.stats.untracked_paths.is_empty() && built.stats.invalid_utf8_paths.is_empty();
-        let roots: Vec<String> = skip
-            .iter()
-            .chain(&built.ignored_roots)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .take(MAX_ROOTS)
-            .cloned()
-            .collect();
+        let roots = recorded_roots(&skip, &built.ignored_roots);
         let settled = Settled::of(
             &self.st.mount,
-            if recordable { &reply.token } else { "" },
-            &reply.base_tree,
+            &reply,
+            recordable,
             &built.tree,
             options.max_new_file_size,
             skip,
@@ -131,10 +126,7 @@ impl LockedVfsWorkingCopy {
         last: Option<&Settled>,
         op: &mut crate::trace::Op,
     ) -> Option<(MergedTree, SnapshotStats)> {
-        if FORCE_FULL.load(Ordering::Relaxed)
-            || !self.st.unwritten.is_empty()
-            || options.force_tracking_matcher.visit(RepoPath::root()) != Visit::Nothing
-        {
+        if !self.short_path_open(options) {
             return None;
         }
         let last = last?;
@@ -149,13 +141,65 @@ impl LockedVfsWorkingCopy {
         let shown = self.ctl.token(&last.skip);
         op.set("token_us", asked.elapsed().as_micros() as i64);
         let shown = shown.ok()?;
-        if !last.holds(&shown, &self.tree, options.max_new_file_size) {
+        if !last.holds(
+            &shown.token,
+            &shown.base_tree,
+            &self.tree,
+            options.max_new_file_size,
+        ) {
             return None;
         }
+        Some(self.unchanged_result(op))
+    }
+
+    fn short_path_open(&self, options: &SnapshotOptions<'_>) -> bool {
+        !FORCE_FULL.load(Ordering::Relaxed)
+            && self.st.unwritten.is_empty()
+            && options.force_tracking_matcher.visit(RepoPath::root()) == Visit::Nothing
+    }
+
+    fn unchanged_result(&self, op: &mut crate::trace::Op) -> (MergedTree, SnapshotStats) {
         op.set("unchanged", 1);
         LAST_SNAPSHOT[0].store(0, Ordering::Relaxed);
         LAST_SNAPSHOT[1].store(0, Ordering::Relaxed);
-        Some((self.tree.clone(), SnapshotStats::default()))
+        (self.tree.clone(), SnapshotStats::default())
+    }
+
+    /// The token to send as `since` with the `dirty` call, when the last snapshot settled one, its
+    /// daemon understands `since`, and the short path is open under the same `skip`. `skip` comes
+    /// from `skip_roots`, which has already dropped each root that is no longer ignored.
+    pub(super) fn fold_since<'a>(
+        &self,
+        options: &SnapshotOptions<'_>,
+        last: Option<&'a Settled>,
+        skip: &[String],
+    ) -> Option<&'a str> {
+        let last = last.filter(|l| l.fold && !l.token.is_empty())?;
+        let same =
+            skip.iter().collect::<BTreeSet<_>>() == last.skip.iter().collect::<BTreeSet<_>>();
+        (self.short_path_open(options)
+            && same
+            && last.same_inputs(&self.tree, options.max_new_file_size))
+        .then_some(last.token.as_str())
+    }
+
+    /// The snapshot that a folded `dirty` answer stands for, when it found the upper directory
+    /// under the token of the last snapshot and the same base tree.
+    pub(super) fn folded_unchanged(
+        &self,
+        options: &SnapshotOptions<'_>,
+        last: Option<&Settled>,
+        reply: &DirtyReply,
+        op: &mut crate::trace::Op,
+    ) -> Option<(MergedTree, SnapshotStats)> {
+        let held = reply.unchanged
+            && last?.holds(
+                &reply.token,
+                &reply.base_tree,
+                &self.tree,
+                options.max_new_file_size,
+            );
+        held.then(|| self.unchanged_result(op))
     }
 
     /// Every path to settle: the dirty set, and each path where the last snapshot tree differs from
@@ -217,4 +261,14 @@ impl LockedVfsWorkingCopy {
         items.extend(settled);
         Ok(items)
     }
+}
+
+fn recorded_roots(skip: &[String], found: &[String]) -> Vec<String> {
+    skip.iter()
+        .chain(found)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .take(MAX_ROOTS)
+        .cloned()
+        .collect()
 }

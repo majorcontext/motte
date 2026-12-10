@@ -438,6 +438,13 @@ pub struct DirtyReply {
     pub token: String,
     #[serde(default)]
     pub entries: Vec<DirtyEntry>,
+    /// True when the daemon found the upper directory under the token that the request named in
+    /// `since`; `entries` is then empty and no scan ran.
+    #[serde(default)]
+    pub unchanged: bool,
+    /// The entries that the walk of the daemon counted. A daemon that sends it understands `since`.
+    #[serde(default)]
+    pub upper_entries: Option<u64>,
 }
 
 /// What a client sees from a daemon that does not run in overlay mode.
@@ -639,9 +646,10 @@ impl CtlClient {
     /// The dirty set: every path where the upper directory differs from the base tree, with the
     /// change token of the walk that listed it. The daemon leaves out each directory of `skip`
     /// that the base tree lacks, and a daemon without the field leaves out none.
-    pub fn dirty(&self, skip: &[String]) -> StoreResult<DirtyReply> {
+    pub fn dirty(&self, skip: &[String], since: Option<&str>) -> StoreResult<DirtyReply> {
         let req = Request::Dirty {
             skip: skip.to_vec(),
+            since: since.map(str::to_owned),
         };
         let reply: DirtyReply = self.call_as(&req).map_err(not_overlay)?;
         if reply.token.is_empty() {

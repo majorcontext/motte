@@ -50,6 +50,11 @@ pub struct State {
     /// `unknown_op` and `dirty` carries no token.
     pub token: String,
     pub ops: HashMap<String, u64>,
+    /// `dirty` plays a daemon with the fold: it counts the entries and answers a `since` that
+    /// equals its settled token as unchanged.
+    pub fold: bool,
+    /// The `since` of each `dirty` request, in order.
+    pub sinces: Vec<Option<String>>,
     /// The `opheads` reads that accepted a cached answer.
     pub cached_reads: u64,
     /// The sha of each `get`, in order.
@@ -324,8 +329,22 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         ),
         "dirty" => {
             note_skip(st, rq)?;
+            let since = rq["since"].as_str().map(str::to_owned);
+            st.sinces.push(since.clone());
+            let token = shown_token(st);
+            if !st.fold {
+                return Ok(
+                    json!({"boot": "b0", "token": token, "base_tree": st.base_tree, "entries": visible(st)}),
+                );
+            }
+            let n = visible(st).len();
+            if since.as_deref() == Some(token.as_str()) && !token.contains(":unsettled.") {
+                return Ok(
+                    json!({"boot": "b0", "token": token, "base_tree": st.base_tree, "entries": [], "unchanged": true, "upper_entries": n}),
+                );
+            }
             Ok(
-                json!({"boot": "b0", "token": shown_token(st), "base_tree": st.base_tree, "entries": visible(st)}),
+                json!({"boot": "b0", "token": token, "base_tree": st.base_tree, "entries": visible(st), "upper_entries": n}),
             )
         }
         "token" if !st.token.is_empty() => {

@@ -133,7 +133,7 @@ fn dirty(ui: &mut Ui, helper: &CommandHelper) -> Result<(), CommandError> {
         .unwrap_or_default();
     let r = daemon(&repo_path)
         .map_err(cmd_err)?
-        .dirty(&[])
+        .dirty(&[], None)
         .map_err(cmd_err)?;
     writeln!(
         ui.stdout(),

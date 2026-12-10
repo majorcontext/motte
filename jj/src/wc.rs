@@ -45,7 +45,9 @@ use jj_lib::working_copy::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::ctl::{CtlClient, MAX_LARGE_OBJECT_BYTES, MAX_OBJECT_BYTES, ObjectStore as _};
+use crate::ctl::{
+    CtlClient, DirtyReply, MAX_LARGE_OBJECT_BYTES, MAX_OBJECT_BYTES, ObjectStore as _,
+};
 use crate::spool::Held;
 
 mod cache;
@@ -418,6 +420,22 @@ const PUT_BATCH_FILES: usize = 64;
 /// round trip that an edit of a known file rarely needs, since its new blob is almost always absent.
 const SEND_FILES: usize = PUT_BATCH_FILES;
 const SEND_BYTES: u64 = 64 << 10;
+
+fn dirty_timed(
+    ctl: &CtlClient,
+    skip: &[String],
+    since: Option<&str>,
+    op: &mut crate::trace::Op,
+) -> Result<DirtyReply, SnapshotError> {
+    let asked = Instant::now();
+    let reply = ctl.dirty(skip, since);
+    op.set("dirty_us", asked.elapsed().as_micros() as i64);
+    let reply = reply.map_err(|e| snap_err("daemon dirty query failed", e))?;
+    if let Some(n) = reply.upper_entries {
+        op.set("upper_entries", n as i64);
+    }
+    Ok(reply)
+}
 
 fn sends_unasked(pending: &[Pending]) -> bool {
     let (files, bytes) = pending
@@ -1095,7 +1113,10 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
         let t_all = Instant::now();
         syncfs(self.mount()).map_err(|e| snap_err("syncfs on the mount failed", e))?;
         let last = settled::Settled::load(&self.state_path, &self.st.mount);
-        if let Some(unchanged) = self.unchanged_since_last(options, last.as_ref(), &mut op) {
+        let folds = last.as_ref().is_some_and(|l| l.fold && !l.token.is_empty());
+        if !folds
+            && let Some(unchanged) = self.unchanged_since_last(options, last.as_ref(), &mut op)
+        {
             return Ok(unchanged);
         }
         let skip = skip::skip_roots(
@@ -1107,10 +1128,14 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
             last.as_ref().map_or(&[][..], |l| &l.roots),
         )
         .await?;
-        let asked = Instant::now();
-        let reply = self.ctl.dirty(&skip);
-        op.set("dirty_us", asked.elapsed().as_micros() as i64);
-        let reply = reply.map_err(|e| snap_err("daemon dirty query failed", e))?;
+        let since = self.fold_since(options, last.as_ref(), &skip);
+        let mut reply = dirty_timed(&self.ctl, &skip, since, &mut op)?;
+        if let Some(unchanged) = self.folded_unchanged(options, last.as_ref(), &reply, &mut op) {
+            return Ok(unchanged);
+        }
+        if reply.unchanged {
+            reply = dirty_timed(&self.ctl, &skip, None, &mut op)?;
+        }
         self.snapshot_overlay(options, reply, skip, &mut op, t_all)
             .await
     }
