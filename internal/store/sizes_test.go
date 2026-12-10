@@ -21,6 +21,7 @@ import (
 // stripSizes drops the size file of each layer that keep rejects, as a layer of an older release has none.
 func (w *world) stripSizes(keep func(i int) bool) {
 	w.t.Helper()
+	w.svc.WaitKept()
 	row, err := w.meta.Manifest(w.t.Context(), repo.String())
 	if err != nil {
 		w.t.Fatal(err)
