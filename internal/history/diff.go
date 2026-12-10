@@ -29,15 +29,20 @@ const (
 )
 
 type walker struct {
-	src   Source
-	after []byte
-	emit  func(Change) Verdict
-	stop  bool
+	src     Source
+	after   []byte
+	maxPath int
+	emit    func(Change) Verdict
+	stop    bool
+	path    []byte
 }
 
-func Diff(ctx context.Context, src Source, oldTree, newTree *SHA, after []byte, emit func(Change) Verdict) (complete bool, err error) {
-	w := &walker{src: src, after: after, emit: emit}
-	if err := w.dir(ctx, nil, oldTree, newTree); err != nil {
+// Diff walks the trees and calls emit for each change in the order of the paths. A tree that lies deeper than maxPath
+// bytes of path ends the walk with one Change that carries the path of the tree and no side, and a Refuse from emit
+// ends it; the walk holds one path buffer and at most maxPath+3 frames, because a tree entry may have an empty name. A maxPath of zero sets no bound.
+func Diff(ctx context.Context, src Source, oldTree, newTree *SHA, after []byte, maxPath int, emit func(Change) Verdict) (complete bool, err error) {
+	w := &walker{src: src, after: after, maxPath: maxPath, emit: emit}
+	if err := w.dir(ctx, oldTree, newTree); err != nil {
 		return false, err
 	}
 	return !w.stop, nil
@@ -58,17 +63,13 @@ func (w *walker) skipLeaf(path []byte) bool {
 	return w.after != nil && bytes.Compare(path, w.after) <= 0
 }
 
-func join(prefix, name []byte, dir bool) []byte {
-	out := make([]byte, 0, len(prefix)+len(name)+1)
-	out = append(append(out, prefix...), name...)
-	if dir {
-		out = append(out, '/')
-	}
-	return out
-}
-
-func (w *walker) dir(ctx context.Context, prefix []byte, a, b *SHA) error {
+func (w *walker) dir(ctx context.Context, a, b *SHA) error {
 	if a != nil && b != nil && *a == *b {
+		return nil
+	}
+	if w.maxPath > 0 && len(w.path)-1 > w.maxPath {
+		w.stop = true
+		w.emit(Change{Path: bytes.Clone(w.path)})
 		return nil
 	}
 	ea, err := w.read(ctx, a)
@@ -103,21 +104,23 @@ func (w *walker) dir(ctx context.Context, prefix []byte, a, b *SHA) error {
 		if y != nil {
 			j++
 		}
-		if err := w.pair(ctx, prefix, x, y); err != nil {
+		if err := w.pair(ctx, x, y); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (w *walker) pair(ctx context.Context, prefix []byte, x, y *Entry) error {
+func (w *walker) pair(ctx context.Context, x, y *Entry) error {
 	e := x
 	if e == nil {
 		e = y
 	}
 	if e.IsDir() {
-		sub := join(prefix, e.Name, true)
-		if w.skipDir(sub) {
+		keep := len(w.path)
+		w.path = append(append(w.path, e.Name...), '/')
+		defer func() { w.path = w.path[:keep] }()
+		if w.skipDir(w.path) {
 			return nil
 		}
 		var a, b *SHA
@@ -127,12 +130,12 @@ func (w *walker) pair(ctx context.Context, prefix []byte, x, y *Entry) error {
 		if y != nil {
 			b = &y.SHA
 		}
-		return w.dir(ctx, sub, a, b)
+		return w.dir(ctx, a, b)
 	}
 	if x != nil && y != nil && x.Mode == y.Mode && x.SHA == y.SHA {
 		return nil
 	}
-	path := join(prefix, e.Name, false)
+	path := append(bytes.Clone(w.path), e.Name...)
 	if w.skipLeaf(path) {
 		return nil
 	}

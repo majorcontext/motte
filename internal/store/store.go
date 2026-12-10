@@ -1073,8 +1073,11 @@ func (r *Reader) prefetchSlices(ctx context.Context, shas []gitpack.SHA, maxCoun
 		return ok
 	})
 	start := r.v.s.clk.Now()
-	found, missing, _ := r.v.placeNamed(ctx, sorted, true)
+	found, missing, err := r.v.placeNamed(ctx, sorted, true)
 	statsFrom(ctx).probe(r.v.s.clk.Since(start))
+	if err != nil {
+		return err
+	}
 	rest = append(rest, missing...)
 	slices.SortStableFunc(found, func(a, b placed) int {
 		return cmp.Or(cmp.Compare(a.pk.ID, b.pk.ID), cmp.Compare(a.pk.Key, b.pk.Key), cmp.Compare(a.at(), b.at()))

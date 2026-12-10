@@ -526,7 +526,7 @@ func (q *histReq) diffPage(reader *store.Reader, c call, to, from history.SHA, f
 		}
 		return history.Take
 	}
-	complete, err := history.Diff(q.ctx, src, oldTree, &toC.commit.Tree, after, emit)
+	complete, err := history.Diff(q.ctx, src, oldTree, &toC.commit.Tree, after, lim.HistoryPath, emit)
 	if err != nil {
 		switch {
 		case q.rows > 0 && (errors.Is(err, errPageMemory) || errors.Is(err, errPeak)):
@@ -839,7 +839,7 @@ func (q *histReq) commitChanges(reader *store.Reader, c history.Commit) (commitC
 		n++
 		return history.Take
 	}
-	complete, err := history.Diff(q.ctx, src, oldTree, &c.Tree, nil, emit)
+	complete, err := history.Diff(q.ctx, src, oldTree, &c.Tree, nil, lim.HistoryPath, emit)
 	q.mem.objects -= src.bytes
 	switch {
 	case errors.Is(err, history.ErrMissing):

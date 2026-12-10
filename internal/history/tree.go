@@ -41,16 +41,19 @@ func ParseCommit(data []byte) (Commit, error) {
 	}
 	c := Commit{Tree: tree}
 	head, _, _ := bytes.Cut(data, []byte("\n\n"))
-	for _, line := range bytes.Split(head, []byte("\n"))[1:] {
-		rest, ok := bytes.CutPrefix(line, []byte("parent "))
+	_, rest, more := bytes.Cut(head, []byte("\n"))
+	for more {
+		var line []byte
+		line, rest, more = bytes.Cut(rest, []byte("\n"))
+		p, ok := bytes.CutPrefix(line, []byte("parent "))
 		if !ok {
 			break
 		}
-		p, err := gitpack.ParseSHA(string(rest))
+		sha, err := gitpack.ParseSHA(string(p))
 		if err != nil {
 			return Commit{}, ErrInvalid
 		}
-		c.Parents = append(c.Parents, p)
+		c.Parents = append(c.Parents, sha)
 	}
 	return c, nil
 }

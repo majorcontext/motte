@@ -15,3 +15,4 @@ search/trigram TestARangeThatTheCacheRefusesIsNotCopied counts allocations with 
 internal/npack TestAWriteStaysInsideItsPlan reads the bytes that the whole process allocates, which a parallel test would add to
 internal/npack TestTheCodecsStayInsideTheirTerm reads the heap of the whole process, which a parallel test would change
 internal/vfs/importer TestImportHistoryAsksOnlyForTheRangesAfterTheMark lowers the package variable historyRangeObjects, which every history import reads
+internal/history TestParseCommitReadsTheHeaderWithoutSplittingIt reads the heap counters of the process, which a parallel test changes
