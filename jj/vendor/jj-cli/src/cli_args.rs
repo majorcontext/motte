@@ -346,6 +346,13 @@ fn resolve_aliases(
     defined_aliases: &HashMap<&str, Vec<String>>,
     mut string_args: Vec<String>,
 ) -> Result<Vec<String>, CommandError> {
+    let names_an_alias = string_args
+        .iter()
+        .skip(1)
+        .any(|arg| defined_aliases.contains_key(arg.as_str()));
+    if !names_an_alias {
+        return Ok(string_args);
+    }
     let mut recursion_check_stack: Vec<(&str, Range<usize>)> = Vec::new();
 
     loop {
