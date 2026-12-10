@@ -160,6 +160,8 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 go.majorcontext.com/tools v0.3.1-0.20261210134526-51ca72006715 h1:Q8XYtUel9mjTU3NoTvql0jMYyw3QQQsQ2XJ9Z1hITYs=
 go.majorcontext.com/tools v0.3.1-0.20261210134526-51ca72006715/go.mod h1:Mbz8simenGXoUrNDWw6E+B+FkCmRzs5ENj5APgvzH2A=
+go.majorcontext.com/tools v0.3.1-0.20261210140724-33cf21cc6f7b h1:9UF8dUedTtx5JriC/GRSiB+x2ENP+qolPQvF3M5IrPo=
+go.majorcontext.com/tools v0.3.1-0.20261210140724-33cf21cc6f7b/go.mod h1:Mbz8simenGXoUrNDWw6E+B+FkCmRzs5ENj5APgvzH2A=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=
 go.opentelemetry.io/auto/sdk v1.2.1/go.mod h1:KRTj+aOaElaLi+wW1kO/DZRXwkF4C5xPbEe3ZiIhN7Y=
 go.opentelemetry.io/contrib/bridges/prometheus v0.72.0 h1:OUIUu7ovHCEvG4IE5LQd2PNBH2eVYh50w/1ROwHEM7M=
