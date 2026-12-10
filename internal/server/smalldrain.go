@@ -105,12 +105,15 @@ func (s *Server) drainBefore(ctx context.Context, repoText string, targets ...st
 			break
 		}
 		lim.Bodies, lim.Bytes = lim.Bodies-res.Bodies, lim.Bytes-res.Bytes
-		var packed bool
-		if packed, err = s.objects.Packed(dctx, repo, shas); err != nil {
+		var state store.PackState
+		if state, err = s.objects.PackStateOf(dctx, repo, shas); err != nil {
 			break
 		}
-		if packed {
+		if state == store.Packed {
 			return nil
+		}
+		if state == store.Absent {
+			return store.ErrNotFound
 		}
 		err = store.ErrBusy
 		if lim.Bodies <= 0 || lim.Bytes <= 0 {
@@ -118,7 +121,7 @@ func (s *Server) drainBefore(ctx context.Context, repoText string, targets ...st
 		}
 	}
 	switch {
-	case errors.Is(err, store.ErrBusy):
+	case errors.Is(err, store.ErrBusy), errors.Is(err, store.ErrNotFound):
 		return err
 	case ctx.Err() != nil:
 		return ctx.Err()

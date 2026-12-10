@@ -53,7 +53,7 @@ type objects interface {
 	NativeRepos() []store.NativeRepoStats
 	CachedOp(ctx context.Context, ws string, kind store.OpKind, id string) (data []byte, release func(), err error)
 	GetOp(ctx context.Context, ws string, kind store.OpKind, id string) ([]byte, error)
-	Packed(ctx context.Context, repo store.Repo, shas []gitpack.SHA) (bool, error)
+	PackStateOf(ctx context.Context, repo store.Repo, shas []gitpack.SHA) (store.PackState, error)
 	Drain(ctx context.Context, repo store.Repo, lim store.DrainLimits) (store.DrainResult, error)
 	GetOpIn(ctx context.Context, repo store.Repo, ws string, kind store.OpKind, id string) ([]byte, error)
 	PutOpLive(ctx context.Context, ws string, kind store.OpKind, id string, data []byte, live func(context.Context) error) error

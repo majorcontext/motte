@@ -192,13 +192,39 @@ func (s *Service) verifyPacked(ctx context.Context, repo Repo, shas []gitpack.SH
 	return nil
 }
 
-func (s *Service) Packed(ctx context.Context, repo Repo, shas []gitpack.SHA) (bool, error) {
+type PackState int
+
+const (
+	Packed PackState = iota
+	BodyOnly
+	Absent
+)
+
+func (s *Service) PackStateOf(ctx context.Context, repo Repo, shas []gitpack.SHA) (PackState, error) {
 	if len(shas) == 0 {
-		return true, nil
+		return Packed, nil
 	}
-	have, err := s.packOnlyHas(ctx, repo, shas)
+	packed, err := s.packOnlyHas(ctx, repo, shas)
+	if err != nil || !slices.Contains(packed, false) {
+		return Packed, err
+	}
+	v, err := s.view(ctx, repo)
 	if err != nil {
-		return false, err
+		return Packed, err
 	}
-	return !slices.Contains(have, false), nil
+	all, err := newReader(v).Has(ctx, shas)
+	if err != nil {
+		return Packed, err
+	}
+	state := Packed
+	for i := range shas {
+		switch {
+		case packed[i]:
+		case all[i]:
+			state = max(state, BodyOnly)
+		default:
+			return Absent, nil
+		}
+	}
+	return state, nil
 }

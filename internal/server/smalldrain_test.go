@@ -243,3 +243,22 @@ func TestAClosedAdmissionStillAnswersAnAcceptedRequestAndRefusesANewOne(t *testi
 	c2, _ := editChain(base, "two")
 	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", tok, c2.request("c2", 1, 1, opOne)), 503, "vcs_small_full")
 }
+
+func TestARefToACommitThatNoPackAndNoBodyHoldsIsNotFound(t *testing.T) {
+	t.Parallel()
+	d := newDrainEnv(t)
+	_, _, base := seedBase(t, d.env, d.tok)
+	d.inline(t, "c1", 0, base, opOne)
+	ghost := gitpack.Hash(gitpack.Commit, []byte("never stored"))
+	var apiErr *client.Error
+	_, err := d.Client(d.tok).SwapRef(context.Background(), "main", 0, ghost.String())
+	if !errors.As(err, &apiErr) || apiErr.Code != api.CodeNotFound {
+		t.Fatalf("swap to a commit that is nowhere = %v, want vcs_not_found", err)
+	}
+	if _, err := d.Client(d.tok).Ref(context.Background(), "main"); err == nil {
+		t.Fatal("the ref exists")
+	}
+	if _, err := d.Client(d.tok).SwapRef(context.Background(), "main", 0, base.String()); err != nil {
+		t.Fatalf("swap to a commit that the strict path stored: %v", err)
+	}
+}
