@@ -20,6 +20,7 @@ import (
 	"go.majorcontext.com/motte/internal/bucket/fs"
 	"go.majorcontext.com/motte/internal/bucket/mem"
 	"go.majorcontext.com/motte/internal/meta/postgres"
+	"go.majorcontext.com/motte/internal/meta/smallstore"
 	"go.majorcontext.com/motte/internal/pgtest"
 	"go.majorcontext.com/motte/internal/server"
 	mstore "go.majorcontext.com/motte/internal/store"
@@ -298,6 +299,12 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 		cfg := server.Config{Meta: store, Bucket: bkt, Verifier: verifier, Events: server.EventsConfig{Instance: instance}, RangeCacheBytes: mstore.DefaultRangeCacheBytes}
 		if f := o.faults; f != nil {
 			cfg.Meta, cfg.Bucket = faultMeta{store, *f}, faultBucket{bkt, *f}
+			if sm, ok := store.(smallstore.Store); ok {
+				cfg.Meta = struct {
+					faultMeta
+					smallstore.Store
+				}{faultMeta{store, *f}, sm}
+			}
 		}
 		if o.change != nil {
 			o.change(&cfg)

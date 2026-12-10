@@ -141,11 +141,14 @@ func (s *Service) GetOpIn(ctx context.Context, repo Repo, ws string, kind OpKind
 	if err == nil {
 		return data, nil
 	}
-	if in.err == nil && len(in.view.Hits) > 0 {
-		return in.view.Hits[0].Data, nil
+	if !errors.Is(err, ErrNotFound) {
+		return nil, err
 	}
-	if in.err != nil && errors.Is(err, ErrNotFound) {
+	if in.err != nil {
 		return nil, in.err
+	}
+	if len(in.view.Hits) > 0 {
+		return in.view.Hits[0].Data, nil
 	}
 	return nil, err
 }

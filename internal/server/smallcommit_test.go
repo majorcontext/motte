@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -417,7 +418,16 @@ func TestSmallCommitEditsOfABigDirectoryStayInlineAcrossCommits(t *testing.T) {
 
 func TestAnOpInTheBucketWinsOverAnInlineOpOfTheSameId(t *testing.T) {
 	t.Parallel()
-	e := smallEnv(t)
+	var down atomic.Bool
+	ts := testserver.Start(t, testserver.WithPostgres(""), testserver.WithSmallCommit(), testserver.WithFaults(testserver.Faults{
+		BucketGet: func(context.Context, string) error {
+			if down.Load() {
+				return errors.New("bucket down")
+			}
+			return nil
+		},
+	}))
+	e := newEnvOn(t, func(testing.TB) *testserver.Server { return ts })
 	e.want(e.claim("ws1", 1, repoText), 200, "")
 	tok := e.nodeGrant("ws1", 1)
 	cl := e.Client(tok)
@@ -428,6 +438,11 @@ func TestAnOpInTheBucketWinsOverAnInlineOpOfTheSameId(t *testing.T) {
 	c := &smallChain{}
 	c.op("operations", opOne, []byte("inline"))
 	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", tok, c.request("c1", 1, 0, opOne)), 200, "")
+	down.Store(true)
+	if got, err := cl.Op(ctx, "operations", opOne); err == nil {
+		t.Fatalf("op = %q with the bucket down, want an error", got)
+	}
+	down.Store(false)
 	for range 2 {
 		if got, err := cl.Op(ctx, "operations", opOne); err != nil || string(got) != "bucket" {
 			t.Fatalf("op = %q, %v", got, err)
