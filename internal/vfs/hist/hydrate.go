@@ -24,7 +24,6 @@ type Source interface {
 	HistoryPack(ctx context.Context, commit gitpack.SHA, n int, since *gitpack.SHA, limit int64) (Answer, error)
 }
 
-// DefaultCommits is the window of the hydrate at mount.
 const DefaultCommits = 200
 
 // ErrBusy is the answer of a Source whose service has no slot for the build: Hydrate asks once more after busyWait.
@@ -34,6 +33,8 @@ const busyWait = time.Second
 
 // ErrUnsupported is the answer of a Source whose service has no history pack route.
 var ErrUnsupported = errors.New("hist: the service has no history pack route")
+
+const unsupportedWait = 10 * time.Minute
 
 // Result describes one Hydrate for its span. Requested is false when the directory already held the commit.
 type Result struct {
@@ -76,6 +77,9 @@ func (d *Dir) Hydrate(ctx context.Context, src Source, commit gitpack.SHA, n int
 	if d.Holds(commit) {
 		return Result{}, nil
 	}
+	if !d.unsupportedAt.IsZero() && time.Since(d.unsupportedAt) < unsupportedWait {
+		return Result{}, ErrUnsupported
+	}
 	if err := take(ctx, slots); err != nil {
 		return Result{}, err
 	}
@@ -96,6 +100,10 @@ func (d *Dir) Hydrate(ctx context.Context, src Source, commit gitpack.SHA, n int
 			case <-ctx.Done():
 				err = ctx.Err()
 			}
+		}
+		if errors.Is(err, ErrUnsupported) {
+			d.unsupportedAt = time.Now()
+			return res, err
 		}
 		if err != nil {
 			return res, d.failed(ctx, err)

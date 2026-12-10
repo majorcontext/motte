@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
 )
@@ -66,6 +67,8 @@ type Dir struct {
 	tick atomic.Uint64
 	pub  sync.Mutex
 	hyd  chan struct{}
+	// unsupportedAt is guarded by hyd.
+	unsupportedAt time.Time
 
 	mu     sync.RWMutex
 	ranges []*rng

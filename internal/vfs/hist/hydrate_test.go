@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
 )
@@ -97,10 +98,30 @@ func TestAnAnswerThatFailsItsChecksIsFetchedOnceMoreWithoutSince(t *testing.T) {
 func TestAFailedRequestLeavesNothingAndIsCounted(t *testing.T) {
 	t.Parallel()
 	d, c := open(t, 1<<20), makeChain("a", 3)
-	src := &fakeSource{err: ErrUnsupported}
-	if _, err := d.Hydrate(t.Context(), src, c.window[0], 200); !errors.Is(err, ErrUnsupported) || d.Bytes() != 0 || d.Stats.FetchFailures.Load() != 1 {
+	fail := errors.New("reset")
+	src := &fakeSource{err: fail}
+	if _, err := d.Hydrate(t.Context(), src, c.window[0], 200); !errors.Is(err, fail) || d.Bytes() != 0 || d.Stats.FetchFailures.Load() != 1 {
 		t.Errorf("err %v, bytes %d, failures %d", err, d.Bytes(), d.Stats.FetchFailures.Load())
 	}
+}
+
+func TestAServiceWithoutTheRouteIsAskedAgainOnlyAfterTheWait(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d, c := open(t, 1<<20), makeChain("a", 3)
+		src := &fakeSource{err: ErrUnsupported}
+		for i, want := range []int{1, 1, 2} {
+			if i == 2 {
+				time.Sleep(unsupportedWait)
+			}
+			if _, err := d.Hydrate(t.Context(), src, c.window[0], 200); !errors.Is(err, ErrUnsupported) || len(src.since) != want {
+				t.Fatalf("hydrate %d: err %v after %d requests, want ErrUnsupported after %d", i, err, len(src.since), want)
+			}
+		}
+		if n := d.Stats.FetchFailures.Load(); n != 0 {
+			t.Errorf("a service without the route counted %d fetch failures, want 0", n)
+		}
+	})
 }
 
 func TestABusyServiceIsAskedOnceMoreAndThenGivenUp(t *testing.T) {

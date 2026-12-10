@@ -505,7 +505,9 @@ func (s *HTTPStore) HistoryPack(ctx context.Context, commit gitpack.SHA, n int, 
 	case errors.Is(err, client.ErrBusy):
 		err = hist.ErrBusy
 	case errors.As(err, &ce) && (ce.Status == http.StatusMethodNotAllowed || ce.Status == http.StatusNotFound && ce.Message == http.StatusText(http.StatusNotFound)):
-		err = hist.ErrUnsupported
+		cl.span.SetAttributes(attribute.Bool("unsupported", true))
+		_ = cl.end(ctx, 0, nil)
+		return hist.Answer{}, hist.ErrUnsupported
 	}
 	if err != nil {
 		return hist.Answer{}, cl.end(ctx, 0, err)
