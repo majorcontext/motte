@@ -1,0 +1,227 @@
+mod common;
+
+use std::collections::BTreeMap;
+use std::process::{Command, Stdio};
+
+use common::{FakeDaemon, Fixture, Workspace};
+
+fn files() -> BTreeMap<&'static str, &'static str> {
+    [("a", "1"), ("b", "2")].into()
+}
+
+fn server_dir(f: &Fixture) -> std::path::PathBuf {
+    f.dir.path().join("servers")
+}
+
+fn through_server(f: &Fixture, ws: &Workspace, args: &[&str], extra: &[(&str, &str)]) -> Command {
+    let dir = server_dir(f);
+    let mut env = vec![
+        ("MOTTE_JJ_SERVER", "eager"),
+        ("MOTTE_JJ_SERVER_DIR", dir.to_str().unwrap()),
+        ("MOTTE_JJ_SERVER_IDLE_SECS", "30"),
+    ];
+    env.extend_from_slice(extra);
+    let mut cmd = f.command(&ws.mount, args, &env);
+    cmd.stdin(Stdio::null());
+    cmd
+}
+
+fn run(mut cmd: Command) -> (i32, String) {
+    let out = cmd.output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code().unwrap_or(-1), text)
+}
+
+fn local(f: &Fixture, ws: &Workspace, args: &[&str], extra: &[(&str, &str)]) -> (i32, String) {
+    run(f.command(&ws.mount, args, extra))
+}
+
+fn server_pid(f: &Fixture) -> Option<u32> {
+    std::fs::read_dir(server_dir(f))
+        .ok()?
+        .flatten()
+        .find(|e| e.path().extension().is_some_and(|x| x == "pid"))
+        .and_then(|e| std::fs::read_to_string(e.path()).ok()?.parse().ok())
+}
+
+fn served(f: &Fixture) -> u64 {
+    std::fs::read_dir(server_dir(f))
+        .ok()
+        .and_then(|d| {
+            d.flatten()
+                .find(|e| e.path().extension().is_some_and(|x| x == "served"))
+        })
+        .and_then(|e| std::fs::read_to_string(e.path()).ok()?.parse().ok())
+        .unwrap_or(0)
+}
+
+fn gone(pid: u32) -> bool {
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+fn workspace() -> (Fixture, Workspace) {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    (f, ws)
+}
+
+#[test]
+fn a_command_through_the_server_prints_and_exits_as_a_local_run() {
+    let (f, ws) = workspace();
+    let commands: [&[&str]; 6] = [
+        &["log", "--no-graph", "-T", "description ++ \"\\n\""],
+        &["status"],
+        &[
+            "show",
+            "--ignore-working-copy",
+            "--no-patch",
+            "-T",
+            "description",
+        ],
+        &["file", "show", "--ignore-working-copy", "a"],
+        &["bookmark", "list"],
+        &["log", "-r", "nothing_like_this"],
+    ];
+    for (n, args) in commands.into_iter().enumerate() {
+        let answer = run(through_server(&f, &ws, args, &[]));
+        assert_eq!(served(&f), n as u64 + 1, "{args:?} did not use the server");
+        assert_eq!(answer, local(&f, &ws, args, &[]), "{args:?}");
+    }
+}
+
+#[test]
+fn a_status_through_the_server_leaves_the_same_operations_as_a_local_status() {
+    let (with_server, ws_served) = workspace();
+    let (plain, ws_plain) = workspace();
+    run(through_server(&with_server, &ws_served, &["status"], &[]));
+    assert_eq!(served(&with_server), 1);
+    local(&plain, &ws_plain, &["status"], &[]);
+    let ops = |f: &Fixture, ws: &Workspace| {
+        local(
+            f,
+            ws,
+            &["op", "log", "--no-graph", "-T", "description ++ \"\\n\""],
+            &[],
+        )
+    };
+    assert_eq!(ops(&with_server, &ws_served), ops(&plain, &ws_plain));
+}
+
+#[test]
+fn a_config_change_between_two_commands_reaches_the_second_command() {
+    let (f, ws) = workspace();
+    let config = f.dir.path().join("config.toml");
+    let path = config.to_str().unwrap();
+    let show = |f: &Fixture, ws: &Workspace| {
+        run(through_server(
+            f,
+            ws,
+            &["log", "--no-graph", "-r", "@", "-T", "greet()"],
+            &[("JJ_CONFIG", path)],
+        ))
+    };
+    std::fs::write(&config, "[template-aliases]\n'greet()' = '\"one\"'\n").unwrap();
+    assert_eq!(show(&f, &ws), (0, "one".to_owned()));
+    let pid = server_pid(&f).expect("the first command started a server");
+    std::fs::write(&config, "[template-aliases]\n'greet()' = '\"two\"'\n").unwrap();
+    assert_eq!(show(&f, &ws), (0, "two".to_owned()));
+    assert_eq!(server_pid(&f), Some(pid), "the same server ran both");
+    assert_eq!(served(&f), 2);
+}
+
+#[test]
+fn a_changed_environment_makes_the_client_run_the_command_itself() {
+    let (f, ws) = workspace();
+    run(through_server(&f, &ws, &["status"], &[]));
+    let pid = server_pid(&f).unwrap();
+    let ran = run(through_server(&f, &ws, &["status"], &[("MOTTE_X", "1")]));
+    assert_eq!(ran, local(&f, &ws, &["status"], &[("MOTTE_X", "1")]));
+    assert_eq!(server_pid(&f), Some(pid), "the server was not replaced");
+    assert_eq!(served(&f), 1, "the changed environment was served");
+}
+
+fn start_stalled_status(f: &Fixture, ws: &Workspace) -> std::process::Child {
+    run(through_server(f, ws, &["status"], &[]));
+    f.daemon.state.lock().unwrap().stall = Some("token".into());
+    let child = through_server(f, ws, &["status"], &[])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    while !f.daemon.state.lock().unwrap().stalled {
+        std::thread::yield_now();
+    }
+    child
+}
+
+#[test]
+fn a_second_client_runs_its_command_while_the_server_is_busy() {
+    let (f, ws) = workspace();
+    let mut first = start_stalled_status(&f, &ws);
+    let (code, text) = run(through_server(
+        &f,
+        &ws,
+        &[
+            "log",
+            "--ignore-working-copy",
+            "--no-graph",
+            "-r",
+            "@",
+            "-T",
+            "\"second\"",
+        ],
+        &[],
+    ));
+    assert_eq!((code, text.as_str()), (0, "second"));
+    assert_eq!(served(&f), 1, "the second client was served or queued");
+    f.daemon.state.lock().unwrap().stall = None;
+    assert!(first.wait().unwrap().success());
+}
+
+#[test]
+fn a_client_killed_in_a_command_ends_the_server() {
+    let (f, ws) = workspace();
+    let mut client = start_stalled_status(&f, &ws);
+    let pid = server_pid(&f).expect("a server runs the command");
+    client.kill().unwrap();
+    client.wait().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !gone(pid) && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    f.daemon.state.lock().unwrap().stall = None;
+    assert!(gone(pid), "the server still runs");
+    assert_eq!(served(&f), 1, "the killed command counted as served");
+    let (code, text) = local(&f, &ws, &["status"], &[]);
+    assert_eq!(code, 0, "{text}");
+}
+
+#[test]
+fn two_served_commands_see_a_write_between_them() {
+    let (f, ws) = workspace();
+    let show = |f: &Fixture, ws: &Workspace| {
+        run(through_server(
+            f,
+            ws,
+            &[
+                "log",
+                "--ignore-working-copy",
+                "--no-graph",
+                "-r",
+                "@",
+                "-T",
+                "description",
+            ],
+            &[],
+        ))
+    };
+    assert_eq!(show(&f, &ws), (0, String::new()));
+    assert_eq!(local(&f, &ws, &["describe", "-m", "written"], &[]).0, 0);
+    assert_eq!(show(&f, &ws), (0, "written\n".to_owned()));
+    assert_eq!(served(&f), 2);
+}

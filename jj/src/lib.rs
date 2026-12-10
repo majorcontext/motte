@@ -6,6 +6,7 @@ pub mod ctl;
 pub mod head_index;
 pub mod process_env;
 pub mod read_pool;
+pub mod resident;
 pub mod spool;
 pub mod stores;
 pub mod trace;

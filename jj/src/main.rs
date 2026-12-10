@@ -160,36 +160,46 @@ const VERSION: &str = match option_env!("MOTTE_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
-fn main() -> std::process::ExitCode {
-    // SAFETY: this is the first statement of main, so no other thread exists.
-    unsafe { motte_jj::process_env::spare_helper_spawns() };
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|a| a == motte_jj::trace_export::ARG)
-    {
-        motte_jj::trace_export::run();
-        return std::process::ExitCode::SUCCESS;
-    }
-    let (ctx, _guard) = motte_jj::context::begin();
-    ctx.start_stall_watch();
-    motte_jj::trace::init(&ctx);
+fn command_runner() -> CliRunner<'static> {
     let mut wcf = WorkingCopyFactories::new();
     wcf.insert(
         WC_NAME.to_owned(),
         Box::new(VfsWorkingCopyFactory { init: None }),
     );
-    let code = CliRunner::init()
+    CliRunner::init()
         .version(VERSION)
         .add_store_factories(store_factories())
         .add_working_copy_factories(wcf)
         .add_subcommand(run_custom_command)
         .add_dispatch_hook(command_lock::hook)
-        .run();
-    let stored = ctx.finish();
-    if stored.is_err() && code == 0 {
-        return std::process::ExitCode::FAILURE;
+}
+
+fn main() -> std::process::ExitCode {
+    // SAFETY: this is the first statement of main, so no other thread exists.
+    unsafe { motte_jj::process_env::spare_helper_spawns() };
+    let mut args = std::env::args_os().skip(1);
+    match args.next() {
+        Some(a) if a == motte_jj::trace_export::ARG => {
+            motte_jj::trace_export::run();
+            return std::process::ExitCode::SUCCESS;
+        }
+        Some(a) if a == motte_jj::resident::SERVER_ARG => {
+            let Some(root) = args.next() else {
+                return std::process::ExitCode::FAILURE;
+            };
+            let code = motte_jj::resident::serve(std::path::Path::new(&root), |args, cwd| {
+                motte_jj::resident::run_command(|| command_runner().run_with(args, Ok(cwd)))
+            });
+            return code.into();
+        }
+        _ => {}
     }
-    code.into()
+    if let Some(code) = motte_jj::resident::try_client() {
+        return code.into();
+    }
+    motte_jj::resident::run_command(|| command_runner().run())
+        .code
+        .into()
 }
 
 #[cfg(test)]

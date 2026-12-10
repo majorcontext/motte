@@ -234,3 +234,35 @@ fn a_retry_after_the_command_closed_sends_no_request() {
     assert!(err.to_string().contains("closed"), "{err}");
     assert_eq!(d.ops("get"), 0);
 }
+
+/// Catches a store that outlives its command: a backend built in one command must name that
+/// command's state, never the state of the command that runs after it in the same process.
+#[test]
+fn a_store_built_in_a_command_belongs_to_that_command() {
+    use motte_jj::backend::NativeBackend;
+    let d = FakeDaemon::full();
+    let dir = tempfile::tempdir().unwrap();
+    let build = || {
+        let store: Arc<dyn ObjectStore> = Arc::new(CtlClient::new(d.path()));
+        NativeBackend::new(store, dir.path(), true).unwrap()
+    };
+    let (first, first_guard) = context::begin();
+    let first_backend = build();
+    assert!(Arc::ptr_eq(
+        &first_backend.command_context().unwrap(),
+        &first
+    ));
+    drop(first_guard);
+    let (second, _guard) = context::begin();
+    second.force_full.store(true, Ordering::Relaxed);
+    let second_backend = build();
+    assert!(Arc::ptr_eq(
+        &second_backend.command_context().unwrap(),
+        &second
+    ));
+    assert!(!Arc::ptr_eq(
+        &first_backend.command_context().unwrap(),
+        &second
+    ));
+    assert!(Arc::ptr_eq(&context::current(), &second));
+}

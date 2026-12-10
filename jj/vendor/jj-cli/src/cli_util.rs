@@ -4461,8 +4461,6 @@ impl<'a> CliRunner<'a> {
         self.run_with(env::args_os().collect(), env::current_dir())
     }
 
-    /// Runs the command that `args_os` and `cwd` name, in place of the
-    /// arguments and the working directory of the process.
     #[must_use]
     #[instrument(skip_all)]
     pub fn run_with(mut self, args_os: Vec<OsString>, cwd: io::Result<PathBuf>) -> u8 {

@@ -46,6 +46,10 @@ pub fn caller_git_config(cmd: &mut Command) -> &mut Command {
     }
 }
 
+pub fn caller_no_system() -> Option<Option<OsString>> {
+    CALLER_NO_SYSTEM.get().cloned()
+}
+
 fn restore<'a>(cmd: &'a mut Command, caller: Option<&std::ffi::OsStr>) -> &'a mut Command {
     match caller {
         Some(value) => cmd.env(NO_SYSTEM, value),
