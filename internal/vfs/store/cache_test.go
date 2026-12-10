@@ -329,11 +329,15 @@ type fakeStream struct {
 	streams atomic.Int64
 	batches atomic.Int64
 	corrupt bool
+	hold    chan struct{}
 }
 
 func (s *fakeStream) StreamBlobs(_ context.Context, shas []gitpack.SHA, fn func(gitpack.SHA, []byte) error) error {
 	s.streams.Add(1)
 	for i, h := range shas {
+		if s.hold != nil && i == 1 {
+			<-s.hold
+		}
 		if s.failErr != nil && i == s.failAt {
 			return s.failErr
 		}
@@ -387,13 +391,23 @@ func TestACacheStoresTheBlobsOfAStreamAsTheyArriveAndFallsBackToTheBatch(t *test
 			}
 		}
 	}
-	st := &fakeStream{failAt: 3, failErr: errors.New("connection reset")}
+	st := &fakeStream{failAt: 3, failErr: errors.New("connection reset"), hold: make(chan struct{})}
 	c, es := mk(st)
 	if _, err := c.Blob(t.Context(), es[0], rest(es)); err != nil {
 		t.Fatalf("a stream that fails after 3 blobs failed the read of the first: %v", err)
 	}
+	if c.HasBlob(es[1].SHA) {
+		t.Fatal("a read returned after the stream gave the blobs that it waits for")
+	}
+	reader := store.NewCache(st, c.Dir)
+	if err := reader.UseSegments(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	close(st.hold)
+	_ = c.Close()
 	for i, e := range es {
-		if c.HasBlob(e.SHA) != (i < 3) {
+		if reader.HasBlob(e.SHA) != (i < 3) {
 			t.Errorf("blob %d held = %v after a stream that failed at 3", i, !(i < 3))
 		}
 	}
