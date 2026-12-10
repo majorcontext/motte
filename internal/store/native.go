@@ -188,14 +188,14 @@ type nativeObject struct {
 
 func (o *nativeObject) size() (int64, error) { return int64(o.e.Logical), nil }
 
-func (o *nativeObject) footprint() (int64, error) {
+func (o *nativeObject) footprint(bool) (int64, error) {
 	if o.e.Logical > gitpack.MaxObjectBytes {
 		return 0, ErrTooLarge
 	}
 	return int64(o.e.Logical), nil
 }
 
-func (o *nativeObject) get(st *Stats) (gitpack.Type, []byte, error) {
+func (o *nativeObject) get(st *Stats, _ func(int64) error) (gitpack.Type, []byte, error) {
 	if o.e.Logical > gitpack.MaxObjectBytes {
 		return 0, nil, ErrTooLarge
 	}

@@ -896,7 +896,14 @@ func (v *view) get(ctx context.Context, sha gitpack.SHA) (gitpack.Type, []byte, 
 // getSized is get that tells before the size of the object, from the pack header, so a caller can reserve memory
 // before the object is inflated.
 func (v *view) getSized(ctx context.Context, sha gitpack.SHA, before func(size int64) error) (gitpack.Type, []byte, error) {
-	pr := v.prepare(ctx, sha, before != nil)
+	return v.getBounded(ctx, sha, before, false)
+}
+
+// getBounded is getSized that, with lazy set, calls before with the bytes that the read holds at that moment before
+// each allocation of a delta rebuild, in place of one call with the largest object for a delta. A call can be lower
+// than an earlier one; a caller that adds up its calls must not set lazy.
+func (v *view) getBounded(ctx context.Context, sha gitpack.SHA, before func(size int64) error, lazy bool) (gitpack.Type, []byte, error) {
+	pr := v.prepare(ctx, sha, before != nil, lazy)
 	if pr.err != nil {
 		return 0, nil, pr.err
 	}
@@ -905,7 +912,10 @@ func (v *view) getSized(ctx context.Context, sha gitpack.SHA, before func(size i
 			return 0, nil, err
 		}
 	}
-	return v.inflate(ctx, pr)
+	if !lazy {
+		before = nil
+	}
+	return v.inflate(ctx, pr, before)
 }
 
 type prepared struct {
@@ -918,7 +928,7 @@ type prepared struct {
 	err    error
 }
 
-func (v *view) prepare(ctx context.Context, sha gitpack.SHA, sized bool) *prepared {
+func (v *view) prepare(ctx context.Context, sha gitpack.SHA, sized, lazy bool) *prepared {
 	pr := &prepared{sha: sha}
 	if t, d, ok := v.s.cached(v.prefix, sha, v.before); ok {
 		pr.cached, pr.t, pr.data, pr.size = true, t, d, int64(len(d))
@@ -928,16 +938,16 @@ func (v *view) prepare(ctx context.Context, sha gitpack.SHA, sized bool) *prepar
 	pr.obj, pr.err = v.locate(ctx, sha)
 	statsFrom(ctx).probe(v.s.clk.Since(start))
 	if pr.err == nil && sized {
-		pr.size, pr.err = pr.obj.footprint()
+		pr.size, pr.err = pr.obj.footprint(lazy)
 	}
 	return pr
 }
 
-func (v *view) inflate(ctx context.Context, pr *prepared) (gitpack.Type, []byte, error) {
+func (v *view) inflate(ctx context.Context, pr *prepared, charge func(int64) error) (gitpack.Type, []byte, error) {
 	if pr.cached {
 		return pr.t, pr.data, nil
 	}
-	t, d, err := pr.obj.get(statsFrom(ctx))
+	t, d, err := pr.obj.get(statsFrom(ctx), charge)
 	if err == nil {
 		v.s.keepObject(v.prefix, pr.sha, t, d, v.after)
 	}
@@ -1027,9 +1037,16 @@ func (r *Reader) Get(ctx context.Context, sha gitpack.SHA) (gitpack.Type, []byte
 }
 
 // GetSized is Get that calls before with the size of the object before it reads the object. An error of before stops
-// the read.
+// the read. For an object that a pack stores as a delta the size is the largest object.
 func (r *Reader) GetSized(ctx context.Context, sha gitpack.SHA, before func(size int64) error) (gitpack.Type, []byte, error) {
 	return r.v.getSized(ctx, sha, before)
+}
+
+// GetCharged is GetSized for a caller whose before takes the bytes that the read holds at that moment, not the bytes
+// it adds. For a delta it runs before each allocation of the rebuild, and a call can be lower than an earlier one, so
+// before keeps the largest value. An error of before stops the read and is returned as it is.
+func (r *Reader) GetCharged(ctx context.Context, sha gitpack.SHA, before func(size int64) error) (gitpack.Type, []byte, error) {
+	return r.v.getBounded(ctx, sha, before, true)
 }
 
 // Prefetch reads the pack bytes that Get of shas will need, in few large ranges that it reads at most readWorkers at
@@ -1377,7 +1394,7 @@ func (v *view) eachInOrder(ctx context.Context, shas []gitpack.SHA, grow func(si
 	wg.Go(func() {
 		for _, sha := range shas {
 			select {
-			case preps <- v.prepare(ctx, sha, true):
+			case preps <- v.prepare(ctx, sha, true, false):
 			case <-ctx.Done():
 				return
 			}
@@ -1436,7 +1453,7 @@ func (v *view) eachInOrder(ctx context.Context, shas []gitpack.SHA, grow func(si
 					<-busy
 					close(in.done)
 				}()
-				in.t, in.data, in.err = v.inflate(ctx, in.pr)
+				in.t, in.data, in.err = v.inflate(ctx, in.pr, nil)
 			})
 			next++
 		}
@@ -1455,7 +1472,7 @@ func (v *view) eachInOrder(ctx context.Context, shas []gitpack.SHA, grow func(si
 			if in.pr.err != nil {
 				return in.pr.err
 			}
-			t, d, err := v.inflate(ctx, in.pr)
+			t, d, err := v.inflate(ctx, in.pr, nil)
 			if err := deliver(sha, t, d, err); err != nil {
 				return err
 			}

@@ -46,6 +46,7 @@ func TestContractHistory(t *testing.T) {
 		"oversized changes": logCommitWithOversizedChangesIsMarkedAndPagesThroughDiff,
 		"oversized data":    logCommitWithOversizedRawDataIsOmittedAndTheFirstCommitAlwaysFits,
 		"empty terminal":    emptyTerminalPagesSucceed,
+		"deltified":         historyOverObjectsStoredAsDeltas,
 	})
 }
 
@@ -1109,4 +1110,38 @@ func (f *hfix) model2tree(commit string) string {
 		}
 	}
 	return ""
+}
+
+func historyOverObjectsStoredAsDeltas(t *testing.T, h *historyShared) {
+	t.Parallel()
+	e, repoText := h.repo(t)
+	var f hfix
+	var ids []string
+	var parents []string
+	for i := range 6 {
+		m := hfiles("a", "1", "b", "2", "c", "3").with("d/e", hleaf{"100644", fmt.Sprint("v", i)})
+		id := f.commit(m, fmt.Sprint("c", i), parents...)
+		parents = []string{id}
+		ids = append(ids, id)
+	}
+	uploadDeltified(t, e, repoText, f.objs)
+	read := e.readGrant(repoText)
+	tip := ids[len(ids)-1]
+	pages := e.logPages(read, tip, "first_parent=1&changes=names&limit=10")
+	var got []hlogCommit
+	for _, p := range pages {
+		got = append(got, p.Commits...)
+	}
+	if len(got) != len(ids) {
+		t.Fatalf("a log of %d commits whose objects are deltas answered %d", len(ids), len(got))
+	}
+	for i, c := range got {
+		if c.State != "ok" || c.ID != ids[len(ids)-1-i] {
+			t.Errorf("commit %d: %s %s, want %s ok", i, c.ID, c.State, ids[len(ids)-1-i])
+		}
+	}
+	sameWants(t, "a diff over deltified trees", joined(t, e.diffPages(read, "to="+tip+"&from="+ids[0], 10)), oracle(f.model[ids[0]], f.model[tip]))
+	if got := e.bases(read, tip, ids[2]); len(got) != 1 || got[0] != ids[2] {
+		t.Errorf("a merge base over deltified commits answered %v, want %s", got, ids[2])
+	}
 }

@@ -125,7 +125,7 @@ func TestAHistoryPackReadOfASmallDeltaOnALargeBaseTakesTheRestFromTheBudget(t *t
 	}
 }
 
-func TestAHistoryPlanCountsThreeTimesTheFootprintOfADeltaThatItReads(t *testing.T) {
+func TestAHistoryPlanCountsThreeTimesTheBytesThatADeltaHoldsAtOnce(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	f0, f1 := []byte("zero\n"), []byte("one\n")
@@ -143,7 +143,49 @@ func TestAHistoryPlanCountsThreeTimesTheFootprintOfADeltaThatItReads(t *testing.
 	}
 	l := store.DefaultHistoryLimits
 	l.PlanBytes = 40 << 20
+	if _, _, err := historyOf(t, w, l, commit.name, 1); err != nil {
+		t.Errorf("a plan of 40 MiB that reads a delta that holds a few hundred bytes at once got %v, want its answer", err)
+	}
+	l.PlanBytes = 1 << 10
 	if _, _, err := historyOf(t, w, l, commit.name, 1); !errors.Is(err, store.ErrBusy) {
-		t.Errorf("a plan of 40 MiB that reads a delta of a footprint of 16 MiB got %v, want busy", err)
+		t.Errorf("a plan of 1 KiB that reads a delta got %v, want busy", err)
+	}
+}
+
+func TestAChargedReadOfADeltaCostsTheBucketReadsOfAPlainRead(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	base := noise(9, 6<<10)
+	b := whole(gitpack.Blob, base, deflated(base))
+	small := base[:200]
+	delta := binary.AppendUvarint(binary.AppendUvarint(nil, uint64(len(base))), uint64(len(small)))
+	delta = append(delta, 0x80|0x10, byte(len(small)))
+	d := rawEntry{name: gitpack.Hash(gitpack.Blob, small), typ: 7, size: len(delta), base: &b.name, z: deflated(delta)}
+	importRaw(t, w, []rawEntry{b, d})
+	read := func(charged bool) (int64, int64) {
+		svc := w.cold()
+		rd, err := svc.Reader(t.Context(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := w.spy.reads.Load()
+		var peak int64
+		note := func(n int64) error { peak = max(peak, n); return nil }
+		get := rd.GetSized
+		if charged {
+			get = rd.GetCharged
+		}
+		if _, got, err := get(t.Context(), d.name, note); err != nil || !bytes.Equal(got, small) {
+			t.Fatalf("read of the delta: %d bytes, %v", len(got), err)
+		}
+		return w.spy.reads.Load() - before, peak
+	}
+	plain, plainPeak := read(false)
+	charged, chargedPeak := read(true)
+	if plain != charged {
+		t.Errorf("a charged read took %d bucket reads, a plain read %d, want the same", charged, plain)
+	}
+	if plainPeak != gitpack.MaxObjectBytes || chargedPeak != int64(len(base)+len(delta)+len(small)) {
+		t.Errorf("the peak charged is %d for a plain read and %d for a charged read, want the largest object and %d", plainPeak, chargedPeak, len(base)+len(delta)+len(small))
 	}
 }

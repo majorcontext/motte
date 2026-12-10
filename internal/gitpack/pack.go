@@ -264,7 +264,7 @@ func (p *Pack) VerifyEach(ctx context.Context, idx, pack []byte, each func(SHA, 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		r, err := p.objAt(it.off, nil)
+		r, err := p.objAt(it.off, nil, nil)
 		if errors.Is(err, ErrTooLarge) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
@@ -543,18 +543,28 @@ func (p *Pack) Size(s SHA) (int64, Type, error) {
 // Footprint is the bytes that Get of s holds at most for its result: the size of an object that the pack stores whole,
 // and MaxObjectBytes for a delta, because its base is inflated first and can be of any size.
 func (p *Pack) Footprint(s SHA) (int64, error) {
+	n, delta, err := p.Opening(s)
+	if err == nil && delta {
+		return MaxObjectBytes, nil
+	}
+	return n, err
+}
+
+// Opening is the bytes that Get of s holds for its result when its header says so: the size of an object that the pack
+// stores whole, and zero for a delta, which is reported by delta, whose peak GetCharged charges link by link.
+func (p *Pack) Opening(s SHA) (size int64, delta bool, err error) {
 	off, ok := p.find(s)
 	if !ok {
-		return 0, ErrNotFound
+		return 0, false, ErrNotFound
 	}
 	h, err := p.readHeader(off)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if h.delta != 0 {
-		return MaxObjectBytes, nil
+		return 0, true, nil
 	}
-	return h.size, nil
+	return h.size, false, nil
 }
 
 // SizeAt returns the inflated size of the entry at off, whole or delta, without resolving a base.
@@ -638,11 +648,19 @@ func (p *Pack) Get(s SHA) (Type, []byte, error) {
 
 // GetDepth is Get that also returns the length of the delta chain that produced the object; zero is a whole object.
 func (p *Pack) GetDepth(s SHA) (Type, []byte, int, error) {
+	return p.GetCharged(s, nil)
+}
+
+// GetCharged is GetDepth that calls charge, before each allocation of the rebuild of s, with the bytes that the rebuild
+// holds at that moment: the base that it holds, the inflated delta and the result. An error of charge stops the read
+// and is returned as it is. The calls come from the headers of the entries that the read needs anyway, so the charge
+// adds no read of the pack.
+func (p *Pack) GetCharged(s SHA, charge func(int64) error) (Type, []byte, int, error) {
 	off, ok := p.find(s)
 	if !ok {
 		return 0, nil, 0, ErrNotFound
 	}
-	r, err := p.objAt(off, nil)
+	r, err := p.objAt(off, nil, charge)
 	if err != nil {
 		return 0, nil, 0, err
 	}
@@ -669,13 +687,18 @@ func (p *Pack) spend(n int64) error {
 // objAt resolves the object at off. chain holds the offsets of the deltas
 // being resolved, which stops a cycle and bounds the depth. The base of a
 // delta is resolved before the delta is inflated.
-func (p *Pack) objAt(off int64, chain []int64) (*resolved, error) {
+func (p *Pack) objAt(off int64, chain []int64, charge func(int64) error) (*resolved, error) {
 	if len(chain) > maxDeltaDepth || slices.Contains(chain, off) {
 		return nil, ErrCorrupt
 	}
 	p.c.mu.Lock()
 	if r, ok := p.c.m[off]; ok {
 		p.c.mu.Unlock()
+		if charge != nil {
+			if err := charge(int64(len(r.data))); err != nil {
+				return nil, err
+			}
+		}
 		return r, nil
 	}
 	p.c.mu.Unlock()
@@ -692,7 +715,16 @@ func (p *Pack) objAt(off int64, chain []int64) (*resolved, error) {
 				return nil, ErrNotFound
 			}
 		}
-		if base, err = p.objAt(boff, append(chain, off)); err != nil {
+		if base, err = p.objAt(boff, append(chain, off), charge); err != nil {
+			return nil, err
+		}
+	}
+	held := h.size
+	if base != nil {
+		held += int64(len(base.data))
+	}
+	if charge != nil {
+		if err := charge(held); err != nil {
 			return nil, err
 		}
 	}
@@ -707,6 +739,11 @@ func (p *Pack) objAt(off int64, chain []int64) (*resolved, error) {
 	if base != nil {
 		_, k := uvarint(data)
 		dst, _ := uvarint(data[min(k, len(data)):])
+		if charge != nil {
+			if err := charge(held + int64(min(dst, MaxObjectBytes+1))); err != nil {
+				return nil, err
+			}
+		}
 		if err := p.spend(int64(min(dst, MaxObjectBytes+1))); err != nil {
 			return nil, err
 		}

@@ -14,9 +14,14 @@ func TestAHistoryReadIsCheckedAgainstWhatTheRequestHoldsAndItsPeak(t *testing.T)
 	}
 	m.objects = 6
 	var rs restart
-	if err := m.check(10); !errors.As(err, &rs) || rs.need != historyBase+4*16 {
-		t.Errorf("a read past the reservation on an empty page: %v, want a restart that needs %d", err, historyBase+4*16)
+	if err := m.check(10); !errors.As(err, &rs) || rs.need != historyBase+4*20 {
+		t.Errorf("a read past the reservation on an empty page: %v, want a restart that needs the cap, %d", err, historyBase+4*20)
 	}
+	m.cap, m.held, m.objects = 100<<20, 16<<20, 0
+	if err := m.check(5 << 20); !errors.As(err, &rs) || rs.need != 32<<20 {
+		t.Errorf("a read that needs a little more than the reservation: %v, want a restart that doubles it to %d", err, 32<<20)
+	}
+	m.cap, m.held, m.objects = historyBase+4*20, historyBase+4*10, 6
 	if err := m.check(15); !errors.Is(err, errPeak) {
 		t.Errorf("a read past the peak: %v, want errPeak", err)
 	}

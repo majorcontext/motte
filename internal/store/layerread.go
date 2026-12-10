@@ -24,8 +24,8 @@ type layerAt struct {
 }
 type object interface {
 	size() (int64, error)
-	footprint() (int64, error)
-	get(st *Stats) (gitpack.Type, []byte, error)
+	footprint(lazy bool) (int64, error)
+	get(st *Stats, charge func(int64) error) (gitpack.Type, []byte, error)
 	stream(ctx context.Context) (gitpack.Type, int64, io.ReadCloser, error)
 }
 
@@ -210,8 +210,14 @@ func (o *gitObject) size() (int64, error) {
 	return n, err
 }
 
-func (o *gitObject) footprint() (int64, error) {
-	n, err := o.p.Footprint(o.sha)
+func (o *gitObject) footprint(lazy bool) (int64, error) {
+	var n int64
+	var err error
+	if lazy {
+		n, _, err = o.p.Opening(o.sha)
+	} else {
+		n, err = o.p.Footprint(o.sha)
+	}
 	switch {
 	case errors.Is(err, gitpack.ErrNotFound):
 		return 0, o.be.missing()
@@ -221,8 +227,8 @@ func (o *gitObject) footprint() (int64, error) {
 	return n, err
 }
 
-func (o *gitObject) get(st *Stats) (gitpack.Type, []byte, error) {
-	t, d, depth, err := o.p.GetDepth(o.sha)
+func (o *gitObject) get(st *Stats, charge func(int64) error) (gitpack.Type, []byte, error) {
+	t, d, depth, err := o.p.GetCharged(o.sha, charge)
 	st.object(len(d), depth)
 	switch {
 	case errors.Is(err, gitpack.ErrNotFound):

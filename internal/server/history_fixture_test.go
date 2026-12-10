@@ -2,9 +2,12 @@ package server_test
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -280,6 +283,70 @@ func uploadObjects(t testing.TB, e *env, repo string, objs []gitpack.Object) str
 		t.Fatal(err)
 	}
 	return id
+}
+
+func uploadDeltified(t testing.TB, e *env, repo string, objs []gitpack.Object) {
+	t.Helper()
+	pack, idx := deltifiedPack(t, objs)
+	sum := sha256.Sum256(pack)
+	if err := e.Client(e.importGrant(repo)).ImportPack(context.Background(), hex.EncodeToString(sum[:]), idx, pack); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func deltifiedPack(t testing.TB, objs []gitpack.Object) (pack, idx []byte) {
+	t.Helper()
+	var entries [][]byte
+	prev := map[gitpack.Type]gitpack.Object{}
+	seen := map[gitpack.SHA]bool{}
+	for _, o := range objs {
+		if name := gitpack.Hash(o.Type, o.Data); seen[name] {
+			continue
+		} else {
+			seen[name] = true
+		}
+		b, ok := prev[o.Type]
+		prev[o.Type] = o
+		if !ok || o.Type == gitpack.Blob {
+			entries = append(entries, packEntry(byte(o.Type), o.Data, nil))
+			continue
+		}
+		name := gitpack.Hash(b.Type, b.Data)
+		d := append(binary.AppendUvarint(nil, uint64(len(b.Data))), binary.AppendUvarint(nil, uint64(len(o.Data)))...)
+		for r := o.Data; len(r) > 0; {
+			n := min(len(r), 127)
+			d = append(append(d, byte(n)), r[:n]...)
+			r = r[n:]
+		}
+		entries = append(entries, packEntry(7, d, name[:]))
+	}
+	body := binary.BigEndian.AppendUint32([]byte("PACK\x00\x00\x00\x02"), uint32(len(entries)))
+	body = append(body, bytes.Join(entries, nil)...)
+	sum := sha1.Sum(body)
+	pack = append(body, sum[:]...)
+	idx, _, err := gitpack.IndexPack(context.Background(), pack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pack, idx
+}
+
+func packEntry(typ byte, data, extra []byte) []byte {
+	var b bytes.Buffer
+	size := len(data)
+	c := typ<<4 | byte(size&15)
+	size >>= 4
+	for size > 0 {
+		b.WriteByte(c | 0x80)
+		c = byte(size & 0x7f)
+		size >>= 7
+	}
+	b.WriteByte(c)
+	b.Write(extra)
+	zw := zlib.NewWriter(&b)
+	_, _ = zw.Write(data)
+	_ = zw.Close()
+	return b.Bytes()
 }
 
 func (f *hfix) split(ids ...string) (in, out []gitpack.Object) {

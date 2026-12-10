@@ -399,7 +399,7 @@ func (p *historyPlan) readCommit(ctx context.Context, sha gitpack.SHA) (CommitIn
 		p.commit[sha] = info
 		return info, nil
 	}
-	t, d, err := p.v.getSized(ctx, sha, p.readFits)
+	t, d, err := p.v.getBounded(ctx, sha, p.readFits, true)
 	if err != nil {
 		return CommitInfo{}, err
 	}
@@ -422,8 +422,8 @@ func (p *historyPlan) fits(n int64) error {
 	return nil
 }
 
-// readFits refuses a read whose footprint would pass the cap of the plan: the inflation of a delta holds its base and
-// its result at once, historyReadTimes its footprint.
+// readFits refuses a read that would hold more than the cap of the plan: a read calls it with the bytes that it holds,
+// the base, the inflated delta and the result of a link at once, and the plan counts historyReadTimes of them.
 func (p *historyPlan) readFits(footprint int64) error { return p.fits(historyReadTimes * footprint) }
 
 // historyReadTimes is the memory of a read for each byte of its footprint, as a request counts it.
@@ -476,7 +476,7 @@ func (p *historyPlan) readTreeSlice(ctx context.Context, need []gitpack.SHA, pre
 	st := statsFrom(ctx)
 	for _, sha := range need {
 		before := st.DemandReads.Load() + st.MissReads.Load() + st.BaseReads.Load()
-		t, d, err := p.v.getSized(ctx, sha, p.readFits)
+		t, d, err := p.v.getBounded(ctx, sha, p.readFits, true)
 		if prefetched && st.DemandReads.Load()+st.MissReads.Load()+st.BaseReads.Load() > before {
 			p.alone++
 		}

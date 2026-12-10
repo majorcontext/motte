@@ -111,7 +111,7 @@ func (m *histMem) check(size int64) error {
 		return nil
 	}
 	if *m.rows == 0 {
-		return restart{need: want}
+		return restart{need: min(m.cap, max(want, 2*m.held))}
 	}
 	rel, ok := m.s.objects.TryReserve(want - m.held)
 	if !ok {
@@ -238,7 +238,7 @@ func (t *histSource) Tree(ctx context.Context, id history.SHA) ([]history.Entry,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	typ, data, err := t.reader.GetSized(ctx, id, t.q.mem.check)
+	typ, data, err := t.reader.GetCharged(ctx, id, t.q.mem.check)
 	if err != nil {
 		return nil, mapMissing(err)
 	}
@@ -284,7 +284,7 @@ func (q *histReq) readCommit(reader *store.Reader, sha history.SHA, keep bool) (
 	if err := q.ctx.Err(); err != nil {
 		return commitRead{}, err
 	}
-	typ, data, err := reader.GetSized(q.ctx, sha, q.mem.check)
+	typ, data, err := reader.GetCharged(q.ctx, sha, q.mem.check)
 	if err != nil {
 		return commitRead{}, err
 	}
@@ -868,7 +868,7 @@ func (g histGraph) Node(ctx context.Context, id history.SHA) (history.Node, erro
 		}
 		return history.Node{Parents: parents, Time: when}, nil
 	}
-	typ, data, err := g.reader.GetSized(ctx, id, g.q.mem.check)
+	typ, data, err := g.reader.GetCharged(ctx, id, g.q.mem.check)
 	if err != nil {
 		return history.Node{}, mapMissing(err)
 	}

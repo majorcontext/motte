@@ -31,10 +31,12 @@ type inlineObject struct {
 	data []byte
 }
 
-func (o inlineObject) size() (int64, error)      { return int64(len(o.data)), nil }
-func (o inlineObject) footprint() (int64, error) { return int64(len(o.data)), nil }
+func (o inlineObject) size() (int64, error)          { return int64(len(o.data)), nil }
+func (o inlineObject) footprint(bool) (int64, error) { return int64(len(o.data)), nil }
 
-func (o inlineObject) get(*Stats) (gitpack.Type, []byte, error) { return o.t, o.data, nil }
+func (o inlineObject) get(*Stats, func(int64) error) (gitpack.Type, []byte, error) {
+	return o.t, o.data, nil
+}
 
 func (o inlineObject) stream(context.Context) (gitpack.Type, int64, io.ReadCloser, error) {
 	return o.t, int64(len(o.data)), io.NopCloser(bytes.NewReader(o.data)), nil
