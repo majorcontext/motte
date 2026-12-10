@@ -18,37 +18,44 @@ const (
 	classBusy
 )
 
-// entryClasses gives each entry of a pack the class of the object that it holds. A delta has the class of its base. A
-// delta whose base the pack lacks counts as a blob, so it stays with its bytes.
-func entryClasses(spans []gitpack.Span, names map[gitpack.SHA]int64) []int8 {
+// entryClasses gives each entry of a pack the class of the object that it holds. A delta has the class of its base. It
+// reports false when the pack does not prove the class of an entry: a delta whose base the pack lacks, or a cycle of
+// deltas. A split of such a pack could put a commit or a tree in a layer of class midx.ClassBlob, which a walk skips.
+func entryClasses(spans []gitpack.Span, names map[gitpack.SHA]int64) ([]int8, bool) {
 	at := make(map[int64]int, len(spans))
 	for i, sp := range spans {
 		at[sp.Off] = i
 	}
 	cls := make([]int8, len(spans))
+	proven := true
 	var of func(i int) int8
 	of = func(i int) int8 {
 		if cls[i] != classNone {
 			if cls[i] == classBusy {
-				return classBlob
+				proven = false
+				return classMeta
 			}
 			return cls[i]
 		}
 		sp := spans[i]
 		cls[i] = classBusy
-		var c int8 = classBlob
+		var c int8 = classMeta
 		switch {
-		case sp.Delta == 0 && sp.Type != gitpack.Blob:
-			c = classMeta
+		case sp.Delta == 0 && sp.Type == gitpack.Blob:
+			c = classBlob
+		case sp.Delta == 0:
 		case sp.Delta == 6:
 			if b, ok := at[sp.BaseOff]; ok {
 				c = of(b)
+			} else {
+				proven = false
 			}
 		case sp.Delta == 7:
-			if off, ok := names[sp.BaseName]; ok {
-				if b, ok := at[off]; ok {
-					c = of(b)
-				}
+			off, named := names[sp.BaseName]
+			if b, ok := at[off]; named && ok {
+				c = of(b)
+			} else {
+				proven = false
 			}
 		}
 		cls[i] = c
@@ -57,12 +64,16 @@ func entryClasses(spans []gitpack.Span, names map[gitpack.SHA]int64) []int8 {
 	for i := range spans {
 		of(i)
 	}
-	return cls
+	return cls, proven
 }
 
 // errInflated reports that the metadata of a run holds more bytes than its packs, so a split cannot keep to the
 // memory that the run reserved.
 var errInflated = errors.New("store: metadata of the run is too large to split")
+
+// errUnproven reports that a pack of the run does not prove the class of an entry. A guess could put a metadata
+// object into a layer of class b.
+var errUnproven = errors.New("store: a pack of the run does not prove the class of an entry")
 
 // filterIter passes the records that keep accepts, with the record that it returns, and counts the others.
 type filterIter struct {
@@ -138,7 +149,10 @@ func (s *Service) splitPacks(ctx context.Context, repo Repo, prefix string, r *r
 		if err != nil {
 			return nil, fmt.Errorf("store: pack %s: %w", p.ID, err)
 		}
-		cls := entryClasses(spans, names[u])
+		cls, proven := entryClasses(spans, names[u])
+		if !proven {
+			return nil, errUnproven
+		}
 		pk := gitpack.NewAt(bytesReader(data)).WithLookup(func(n gitpack.SHA) (int64, bool) { off, ok := names[u][n]; return off, ok })
 		newOff[u] = map[int64]int64{}
 		for i, sp := range spans {

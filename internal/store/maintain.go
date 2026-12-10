@@ -742,7 +742,7 @@ func (s *Service) compactRun(ctx context.Context, repo Repo, layers []midx.Entry
 	if split {
 		outs, err = s.splitPacks(ctx, repo, prefix, r, conc)
 	}
-	if !split || errors.Is(err, errInflated) {
+	if !split || errors.Is(err, errInflated) || errors.Is(err, errUnproven) {
 		var o packOut
 		if o, err = s.copyPacks(ctx, prefix, r, class, conc); err == nil {
 			outs = []packOut{o}
