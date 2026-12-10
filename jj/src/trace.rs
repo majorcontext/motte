@@ -166,6 +166,10 @@ pub fn shutdown(ctx: &CommandContext) {
                 f.bytes.load(Ordering::Relaxed) as i64,
             ));
         }
+        if let Some((step, ms)) = ctx.blocked() {
+            root.set_attribute(KeyValue::new("blocked_step", step));
+            root.set_attribute(KeyValue::new("blocked_ms", ms as i64));
+        }
         root.end();
     }
     let spans = std::mem::take(&mut *st.spans.0.lock().unwrap());

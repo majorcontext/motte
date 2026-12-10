@@ -415,6 +415,16 @@ impl std::fmt::Debug for Conn {
     }
 }
 
+/// The name of the operation that an encoded request carries, for the blocking step of its call.
+fn op_of(line: &[u8]) -> String {
+    let text = String::from_utf8_lossy(&line[..line.len().min(48)]);
+    text.split("\"op\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("")
+        .to_owned()
+}
+
 /// Client for the daemon control socket.
 #[derive(Debug)]
 pub struct CtlClient {
@@ -636,6 +646,7 @@ impl CtlClient {
     /// one socket.
     fn exchange(&self, req: &Request) -> StoreResult<Value> {
         let line = self.encode(req);
+        let _step = self.ctx.step("daemon", op_of(&line));
         let tries = if req.is_idempotent() { 2 } else { 1 };
         let mut last = None;
         for _ in 0..tries {

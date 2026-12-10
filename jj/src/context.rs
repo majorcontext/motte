@@ -9,6 +9,160 @@ use crate::ctl::{Background, Batch};
 use crate::stores::Pending;
 use crate::trace::State;
 
+/// The wait of a blocking step that the command records on its span.
+const BLOCKED_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+type Open = (u64, &'static str, String, std::time::Instant);
+
+/// The blocking steps that a command has open, the longest wait that it saw, and the channel
+/// that ends the stall report when the command ends.
+#[derive(Default)]
+pub(crate) struct Stall {
+    open: Mutex<Vec<Open>>,
+    next: AtomicU64,
+    blocked: Mutex<Option<(String, u64)>>,
+    stop: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    startup: Mutex<Option<Step>>,
+    finished: Mutex<bool>,
+}
+
+/// A blocking step of a command: a lock wait, the load of the workspace or a daemon call. It
+/// ends when the guard drops, and a step that took a second or more is kept for the span of the
+/// command.
+pub struct Step(Option<(Arc<CommandContext>, u64)>);
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        let Some((ctx, id)) = self.0.take() else {
+            return;
+        };
+        let mut open = ctx.stall.open.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(at) = open.iter().rposition(|o| o.0 == id) else {
+            return;
+        };
+        let (_, label, detail, since) = open.remove(at);
+        drop(open);
+        let spent = since.elapsed();
+        if spent >= BLOCKED_AFTER {
+            let ms = spent.as_millis() as u64;
+            let mut blocked = ctx.stall.blocked.lock().unwrap_or_else(|e| e.into_inner());
+            if blocked.as_ref().is_none_or(|(_, longest)| ms > *longest) {
+                let named = if label == "daemon" {
+                    format!("{label} {detail}")
+                } else {
+                    label.to_owned()
+                };
+                *blocked = Some((named, ms));
+            }
+        }
+    }
+}
+
+impl CommandContext {
+    pub fn step(self: &Arc<Self>, label: &'static str, detail: impl Into<String>) -> Step {
+        self.step_since(label, detail, std::time::Instant::now())
+    }
+
+    fn step_since(
+        self: &Arc<Self>,
+        label: &'static str,
+        detail: impl Into<String>,
+        since: std::time::Instant,
+    ) -> Step {
+        let id = self
+            .stall
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stall
+            .open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, label, detail.into(), since));
+        Step(Some((self.clone(), id)))
+    }
+
+    /// The longest blocking step that took a second or more, with its time in milliseconds.
+    pub fn blocked(&self) -> Option<(String, u64)> {
+        self.stall
+            .blocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Opens the step that covers the start of the command, until the dispatch hook runs, and
+    /// starts the stall report when `MOTTE_JJ_STALL_REPORT_S` asks for one.
+    pub fn start_stall_watch(self: &Arc<Self>) {
+        *self.stall.startup.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(self.step("startup", ""));
+        let Some(secs) = std::env::var("MOTTE_JJ_STALL_REPORT_S")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|s| *s > 0)
+        else {
+            return;
+        };
+        let (stop, wait) = std::sync::mpsc::channel::<()>();
+        *self.stall.stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop);
+        let ctx = self.clone();
+        std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                wait.recv_timeout(std::time::Duration::from_secs(secs))
+            {
+                ctx.report_if_running(secs);
+            }
+        });
+    }
+
+    /// Prints the stall report unless the command has finished. It holds the flag while it prints, so
+    /// the end of the command waits for a report that is under way and none comes after it.
+    fn report_if_running(&self, secs: u64) -> bool {
+        let finished = self
+            .stall
+            .finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *finished {
+            return false;
+        }
+        eprintln!("{}", self.stall_report(secs));
+        true
+    }
+
+    pub fn startup_done(&self) {
+        drop(
+            self.stall
+                .startup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
+    }
+
+    fn stall_report(&self, secs: u64) -> String {
+        let open = self.stall.open.lock().unwrap_or_else(|e| e.into_inner());
+        let mut text = format!("jj: still running after {secs} s;");
+        if open.is_empty() {
+            text.push_str(" no blocking step is open, so the wait is in jj's own code");
+        }
+        for (_, label, detail, since) in open.iter().rev() {
+            text.push_str(&format!(
+                " in {label} {detail} for {} ms;",
+                since.elapsed().as_millis()
+            ));
+        }
+        text
+    }
+}
+
+/// Opens a blocking step on the current command, or none when no command runs on the thread.
+pub fn step(label: &'static str, detail: impl Into<String>) -> Step {
+    match try_current() {
+        Some(ctx) => ctx.step(label, detail),
+        None => Step(None),
+    }
+}
+
 type OpHeads = BTreeMap<PathBuf, (i64, Vec<String>)>;
 
 #[derive(Default)]
@@ -29,6 +183,7 @@ pub struct CommandContext {
     pub(crate) ended: AtomicBool,
     pub(crate) closed: AtomicBool,
     pub(crate) retry_stalled_update: AtomicBool,
+    pub(crate) stall: Stall,
     pub quiet: AtomicBool,
     pub force_full: AtomicBool,
     pub last_snapshot: [AtomicU64; 2],
@@ -137,6 +292,19 @@ impl CommandContext {
             }
         }
         self.close();
+        self.startup_done();
+        *self
+            .stall
+            .finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = true;
+        drop(
+            self.stall
+                .stop
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
         crate::trace::shutdown(self);
         stored
     }
@@ -145,5 +313,44 @@ impl CommandContext {
 impl std::fmt::Debug for CommandContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CommandContext")
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+
+    #[test]
+    fn a_step_of_a_second_or_more_is_kept_with_its_time_and_the_longest_wins() {
+        let ctx = Arc::<CommandContext>::default();
+        let long = std::time::Instant::now() - std::time::Duration::from_secs(3);
+        let short = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        drop(ctx.step("daemon", "get"));
+        assert_eq!(ctx.blocked(), None);
+        drop(ctx.step_since("command_lock", "/secret/path", short));
+        assert_eq!(ctx.blocked().unwrap().0, "command_lock");
+        drop(ctx.step_since("daemon", "token", long));
+        drop(ctx.step_since("daemon", "dirty", short));
+        let (step, ms) = ctx.blocked().unwrap();
+        assert_eq!(step, "daemon token");
+        assert!((3000..4000).contains(&ms), "{ms}");
+    }
+
+    #[test]
+    fn a_command_that_never_dispatches_releases_its_context_when_it_finishes() {
+        let ctx = Arc::<CommandContext>::default();
+        ctx.start_stall_watch();
+        let weak = Arc::downgrade(&ctx);
+        ctx.finish().unwrap();
+        drop(ctx);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_stall_report_does_not_print_after_the_command_finished() {
+        let ctx = Arc::<CommandContext>::default();
+        assert!(ctx.report_if_running(1));
+        ctx.finish().unwrap();
+        assert!(!ctx.report_if_running(1));
     }
 }

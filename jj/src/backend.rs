@@ -1217,8 +1217,10 @@ impl Backend for NativeBackend {
 
         let extras = Extra::of(&contents);
 
+        let step = crate::context::step("extras_lock", self.store_path.display().to_string());
         let _lock = FileLock::lock(self.store_path.join(EXTRAS_LOCK))
             .map_err(|e| BackendError::Other(e.into()))?;
+        drop(step);
         self.extras
             .lock()
             .unwrap()

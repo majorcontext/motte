@@ -96,6 +96,8 @@ pub struct State {
     pub stall_swap_ms: Option<u64>,
     /// The milliseconds that the next put of an operation waits before it answers.
     pub stall_putop_ms: Option<u64>,
+    /// An operation of the daemon and the milliseconds that its next call waits before it answers.
+    pub stall_op: Option<(String, u64)>,
     /// The swaps of the op heads that the daemon took.
     pub swaps: u64,
     /// A directory that the next swap of the op heads makes read-only, so the checkout after the
@@ -300,6 +302,14 @@ fn store(st: &mut State, kind: &Value, data: &Value) -> Result<String, Failure> 
 
 fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
     let op = rq["op"].as_str().unwrap_or("");
+    if st
+        .stall_op
+        .as_ref()
+        .is_some_and(|(stalled, _)| stalled == op)
+        && let Some((_, ms)) = st.stall_op.take()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
     if let Some(code) = st.failing.get(op) {
         let code: &'static str = Box::leak(code.clone().into_boxed_str());
         return Err((code, "the daemon is set to fail".to_owned()));

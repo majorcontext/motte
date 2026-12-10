@@ -171,6 +171,7 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     let (ctx, _guard) = motte_jj::context::begin();
+    ctx.start_stall_watch();
     motte_jj::trace::init(&ctx);
     let mut wcf = WorkingCopyFactories::new();
     wcf.insert(

@@ -50,7 +50,7 @@ fn until(f: &Fixture, what: &str, done: impl Fn(&common::State) -> bool) {
 fn describe(f: &Fixture, ws: &Workspace, extra: &[&str]) -> std::process::Child {
     let mut args = extra.to_vec();
     args.extend(["describe", "-m", "x"]);
-    let mut cmd = f.command(&ws.mount, &args, &[]);
+    let mut cmd = f.command(&ws.mount, &args, &[("MOTTE_JJ_STALL_REPORT_S", "3")]);
     let err = ws.mount.with_extension("describe.err");
     cmd.stdout(Stdio::null())
         .stderr(std::fs::File::create(&err).unwrap());

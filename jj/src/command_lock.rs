@@ -68,6 +68,7 @@ fn open(repo_path: &Path) -> std::io::Result<File> {
 
 fn lock_shared(repo_path: &Path, wait: Wait) -> Result<File, LockError> {
     let file = open(repo_path).map_err(LockError::Io)?;
+    let _step = motte_jj::context::step("command_lock", repo_path.display().to_string());
     let Wait::Within(limit) = wait else {
         file.lock_shared().map_err(LockError::Io)?;
         return Ok(file);
@@ -109,6 +110,7 @@ pub async fn hook(
              several changes in it and switch between them with `jj new` or `jj edit`",
         ));
     }
+    motte_jj::context::try_current().inspect(|ctx| ctx.startup_done());
     let subcommand = motte_subcommand(helper);
     if subcommand == Some("sync") {
         return next.call(ui, helper).await;

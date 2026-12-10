@@ -641,6 +641,7 @@ fn legacy_lock(repo: &Path) -> std::io::Result<std::fs::File> {
         .truncate(false)
         .write(true)
         .open(repo.join("motte_legacy.lock"))?;
+    let _step = crate::context::step("legacy_lock", repo.display().to_string());
     if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -1231,6 +1232,7 @@ impl OpHeadsStore for MotteOpHeadsStore {
         Ok(heads)
     }
     async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
+        let _step = crate::context::step("op_heads_lock", self.dir.display().to_string());
         self.local.lock().await
     }
 }

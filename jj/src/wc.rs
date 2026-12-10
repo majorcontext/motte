@@ -264,8 +264,10 @@ impl WorkingCopy for VfsWorkingCopy {
     }
 
     async fn start_mutation(&self) -> Result<Box<dyn LockedWorkingCopy>, WorkingCopyStateError> {
+        let step = crate::context::step("working_copy_lock", self.state_path.display().to_string());
         let lock = FileLock::lock(self.state_path.join(LOCK_FILE))
             .map_err(|e| wc_err("Failed to lock working copy", e))?;
+        drop(step);
         let st = read_state(&self.state_path)?;
         let tree = load_tree(&self.store, &st)?;
         let ctl = conn_for(&self.store)?;

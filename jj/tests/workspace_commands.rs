@@ -1305,3 +1305,18 @@ fn a_refused_workspace_add_publishes_no_operation() {
     assert!(!std::path::Path::new(dest).exists());
     assert!(text.contains("jj new"), "{text}");
 }
+
+#[test]
+fn a_command_that_waits_on_the_daemon_reports_the_step_when_asked() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    f.daemon.state.lock().unwrap().stall_op = Some(("opheads".into(), 2500));
+    let (ok, text) = f.jj_try(
+        &ws.mount,
+        &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
+        &[("MOTTE_JJ_STALL_REPORT_S", "1")],
+    );
+    assert!(ok, "{text}");
+    assert!(text.contains("jj: still running after 1 s;"), "{text}");
+    assert!(text.contains("in daemon opheads for"), "{text}");
+}
