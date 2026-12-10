@@ -121,6 +121,12 @@ var purgePages = []string{
 	`DELETE FROM search_manifests WHERE (repo, ref) IN (SELECT repo, ref FROM search_manifests WHERE repo = $1 ORDER BY ref COLLATE "C" LIMIT $2)`,
 	`DELETE FROM layers WHERE (repo, key) IN (SELECT repo, key FROM layers WHERE repo = $1 ORDER BY key LIMIT $2)`,
 	`DELETE FROM pack_retired WHERE (repo, key) IN (SELECT repo, key FROM pack_retired WHERE repo = $1 ORDER BY key LIMIT $2)`,
+	`DELETE FROM small_locators WHERE (scope, kind, object_id, workspace_id, generation) IN (
+		SELECT l.scope, l.kind, l.object_id, l.workspace_id, l.generation FROM small_locators l JOIN small_bodies b ON b.workspace_id = l.workspace_id AND b.generation = l.generation WHERE b.repo = $1 ORDER BY l.workspace_id COLLATE "C", l.generation, l.scope COLLATE "C", l.kind COLLATE "C", l.object_id COLLATE "C" LIMIT $2)`,
+	`DELETE FROM small_bodies WHERE (workspace_id, generation) IN (SELECT b.workspace_id, b.generation FROM small_bodies b WHERE b.repo = $1 AND NOT EXISTS (SELECT 1 FROM small_locators l WHERE l.workspace_id = b.workspace_id AND l.generation = b.generation) ORDER BY b.workspace_id COLLATE "C", b.generation LIMIT $2)`,
+	`DELETE FROM write_decisions WHERE (workspace_id, id) IN (SELECT d.workspace_id, d.id FROM write_decisions d JOIN workspaces w ON w.id = d.workspace_id WHERE w.repo COLLATE "C" = $1 ORDER BY d.workspace_id COLLATE "C", d.id COLLATE "C" LIMIT $2)`,
+	`DELETE FROM small_usage WHERE scope = 'r:' || $1 AND NOT EXISTS (SELECT 1 FROM small_bodies WHERE repo = $1) AND $2::bigint > 0`,
+	`DELETE FROM small_usage WHERE scope IN (SELECT u.scope FROM small_usage u JOIN workspaces w ON u.scope = 'w:' || w.id WHERE w.repo COLLATE "C" = $1 AND NOT EXISTS (SELECT 1 FROM small_bodies b WHERE b.workspace_id = w.id) ORDER BY u.scope COLLATE "C" LIMIT $2)`,
 	`DELETE FROM op_heads WHERE workspace_id IN (SELECT w.id FROM workspaces w JOIN op_heads h ON h.workspace_id = w.id WHERE w.repo COLLATE "C" = $1 ORDER BY w.id COLLATE "C" LIMIT $2)`,
 	`UPDATE workspaces SET owner = '', op = '', snapshot = '' WHERE id IN (
 		SELECT id FROM workspaces WHERE repo COLLATE "C" = $1 AND (owner <> '' OR op <> '' OR snapshot <> '') ORDER BY id COLLATE "C" LIMIT $2)`,

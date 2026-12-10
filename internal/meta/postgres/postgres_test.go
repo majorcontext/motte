@@ -13,6 +13,7 @@ import (
 
 	"go.majorcontext.com/motte/internal/meta/metatest"
 	"go.majorcontext.com/motte/internal/meta/postgres"
+	"go.majorcontext.com/motte/internal/meta/smallstore"
 	"go.majorcontext.com/motte/internal/pgtest"
 	"go.majorcontext.com/motte/meta"
 )
@@ -20,6 +21,11 @@ import (
 func TestConformance(t *testing.T) {
 	t.Parallel()
 	metatest.Run(t, func(t *testing.T) meta.Store { return &fencePausing{&postgres.Store{Pool: pgtest.Pool(t, "")}} })
+}
+
+func TestSmallConformance(t *testing.T) {
+	t.Parallel()
+	metatest.RunSmall(t, func(t *testing.T) metatest.SmallBackend { return &postgres.Store{Pool: pgtest.Pool(t, "")} })
 }
 
 func TestAWriteDoesNotWaitForAnotherPartition(t *testing.T) {
@@ -238,5 +244,42 @@ func TestTextKeysOrderByByteWhateverTheCollation(t *testing.T) {
 	layers, err := s.Layers(ctx, "gh:a/b")
 	if err != nil || len(layers) != 2 || layers[0].Key != "B" {
 		t.Fatalf("layers = %+v, %v; want B first, the byte order of SQLite and D1", layers, err)
+	}
+}
+
+func TestPurgeLeavesNoSmallRow(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.Pool(t, "")
+	s := &postgres.Store{Pool: pool}
+	ctx := context.Background()
+	rt := "native:smallorphan"
+	if err := s.CreateRepo(ctx, meta.Repo{Path: "smallorphan", Name: "n", Owner: "o"}, rt, "1111111111111111111111111111111111111111"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Claim(ctx, "ws1", 1, "o1", rt); err != nil {
+		t.Fatal(err)
+	}
+	items := []smallstore.Item{{Key: smallstore.Key{Kind: "git", ID: "a"}, Offset: 0, Length: 1}, {Key: smallstore.Key{Workspace: true, Kind: "op", ID: "b"}, Offset: 1, Length: 1}}
+	lim := smallstore.Limits{WorkspaceBodies: 9, WorkspaceBytes: 99, RepoBodies: 9, RepoBytes: 99}
+	if _, err := s.CommitSmall(ctx, smallstore.Commit{Workspace: "ws1", Epoch: 1, Repo: rt, ID: "i", Digest: "d", Heads: []string{"h"}, Body: []byte("xy"), Items: items, Limits: lim, Now: time.Now(), Expires: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteRepo(ctx, "smallorphan", rt, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		res, err := s.PurgeRepo(ctx, rt, 1, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Changed == 0 {
+			break
+		}
+	}
+	for _, table := range []string{"small_locators", "small_bodies", "small_usage", "write_decisions"} {
+		var n int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&n); err != nil || n != 0 {
+			t.Errorf("%s has %d rows after the purge, %v", table, n, err)
+		}
 	}
 }

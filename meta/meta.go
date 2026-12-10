@@ -161,6 +161,7 @@ type Retired struct {
 type Manifest struct {
 	Generation int64
 	Body       []byte
+	Pending    int64
 }
 
 // Layer is the record of a workspace layer: the tree of the ignored directories that a workspace packed, named by the key

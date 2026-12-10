@@ -349,7 +349,7 @@ func (s *Store) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo s
 
 func (s *Store) Manifest(ctx context.Context, repo string) (meta.Manifest, error) {
 	var m meta.Manifest
-	err := s.db.QueryRowContext(ctx, `SELECT generation, body FROM pack_manifests WHERE repo = ?`, repo).Scan(&m.Generation, &m.Body)
+	err := s.db.QueryRowContext(ctx, `SELECT generation, body, COALESCE((SELECT bodies FROM small_usage WHERE scope = 'r:' || ?1), 0) FROM pack_manifests WHERE repo = ?1`, repo).Scan(&m.Generation, &m.Body, &m.Pending)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.Manifest{}, meta.ErrNotFound
 	}

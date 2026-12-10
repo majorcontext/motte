@@ -23,6 +23,18 @@ func TestConformance(t *testing.T) {
 	})
 }
 
+func TestSmallConformance(t *testing.T) {
+	t.Parallel()
+	metatest.RunSmall(t, func(t *testing.T) metatest.SmallBackend {
+		s, err := sqlite.Open(context.Background(), filepath.Join(t.TempDir(), "meta.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	})
+}
+
 type pausing struct {
 	meta.Store
 	method        string

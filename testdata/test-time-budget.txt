@@ -77,7 +77,8 @@ count meta/d1 servers 70
 count meta/d1 processes 2
 # One schema for each conformance case, with the 8 position conformance cases, the paged listing of pending lands, and the search manifest swap and its race against a collector.
 # The two history mark conformance cases: 2 schemas.
-count internal/meta/postgres schemas 71
+# The 14 small commit conformance cases and the paged purge test: 15 schemas.
+count internal/meta/postgres schemas 86
 count internal/meta/postgres processes 1
 # TestWalkAnswersACommitChainInOneReplyAndKeepsItForGet and TestTreesAnswersTheTreesBelowARootKeepsThemForGetAndStopsAtTheBound each start one more daemon.
 count internal/vfs/ctl servers 29
