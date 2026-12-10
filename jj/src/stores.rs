@@ -1367,11 +1367,9 @@ fn with_flushed<T>(
 ) -> T {
     let mut cache = ctx.flushed.lock().unwrap_or_else(|e| e.into_inner());
     if cache.as_ref().is_none_or(|(path, _)| path != repo_path) {
-        let set = std::fs::read_to_string(repo_path.join(FLUSHED_FILE))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect();
+        let text = std::fs::read_to_string(repo_path.join(FLUSHED_FILE)).unwrap_or_default();
+        ctx.note_flushed(text.lines().count() as u64);
+        let set: HashSet<String> = text.lines().map(str::to_owned).collect();
         *cache = Some((repo_path.to_owned(), set));
     }
     f(&mut cache.as_mut().expect("loaded above").1)
@@ -1636,6 +1634,15 @@ mod restore_list_tests {
         flushed_set(&ctx, dir.path());
         std::fs::write(&file, "b").unwrap();
         assert!(flushed_set(&ctx, dir.path()).contains("a"));
+    }
+
+    #[test]
+    fn the_flushed_count_is_the_lines_read_duplicates_included() {
+        let (ctx, _guard) = crate::context::begin();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FLUSHED_FILE), "a\nb\na\n").unwrap();
+        flushed_set(&ctx, dir.path());
+        assert_eq!(ctx.flushed_lines(), Some(3));
     }
 
     #[test]

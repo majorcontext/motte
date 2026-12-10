@@ -175,6 +175,9 @@ pub fn shutdown(ctx: &CommandContext) {
             root.set_attribute(KeyValue::new("local_bookmarks", local as i64));
             root.set_attribute(KeyValue::new("remote_bookmarks", remote as i64));
         }
+        if let Some(lines) = ctx.flushed_lines() {
+            root.set_attribute(KeyValue::new("flushed_lines", lines as i64));
+        }
         if let Some((step, ms)) = ctx.blocked() {
             root.set_attribute(KeyValue::new("blocked_step", step));
             root.set_attribute(KeyValue::new("blocked_ms", ms as i64));

@@ -15,6 +15,7 @@ use crate::trace::State;
 struct Counts {
     extras: OnceLock<(u64, u64)>,
     view: OnceLock<(u64, u64)>,
+    flushed: OnceLock<u64>,
 }
 
 /// The wait of a blocking step that the command records on its span.
@@ -97,6 +98,15 @@ impl CommandContext {
 
     pub fn note_view(&self, local_bookmarks: u64, remote_bookmarks: u64) {
         let _ = self.counts.view.set((local_bookmarks, remote_bookmarks));
+    }
+
+    pub fn note_flushed(&self, lines: u64) {
+        let _ = self.counts.flushed.set(lines);
+    }
+
+    /// The lines of the flushed file that the command read, or `None` when it did not read it.
+    pub fn flushed_lines(&self) -> Option<u64> {
+        self.counts.flushed.get().copied()
     }
 
     /// The side table of the commits as (entries, bytes), and the first view as (local bookmarks,
@@ -357,6 +367,10 @@ mod stall_tests {
         ctx.note_view(2, 5);
         ctx.note_view(7, 7);
         assert_eq!(ctx.store_counts(), (Some((3, 120)), Some((2, 5))));
+        assert_eq!(ctx.flushed_lines(), None);
+        ctx.note_flushed(4);
+        ctx.note_flushed(8);
+        assert_eq!(ctx.flushed_lines(), Some(4));
     }
 
     #[test]
