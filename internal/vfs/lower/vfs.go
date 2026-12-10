@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"hash/fnv"
-	"io"
 	"strings"
 	"sync"
 	"syscall"
@@ -14,12 +13,19 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
+	"github.com/hanwen/go-fuse/v2/fuse"
 	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
 	"go.majorcontext.com/motte/internal/vfs/upperdir"
 )
+
+type rawServer interface {
+	Serve()
+	WaitMount() error
+	Unmount() error
+}
 
 type VFS struct {
 	cfg      Config
@@ -30,9 +36,12 @@ type VFS struct {
 	base     gitpack.SHA
 	rootTree *store.Tree
 	// inoFn replaces inoOf in tests that force two paths to one inode number.
-	inoFn func(string) uint64
-	// nodeLog is the file log of the raw bridge, closed with v.
-	nodeLog io.Closer
+	inoFn   func(string) uint64
+	mountMu sync.Mutex
+	live    int
+	closing bool
+	closed  chan struct{}
+	served  bool
 
 	// upperFS reads the upper directory of the kernel overlay that mounts over this lower layer.
 	upperFS upperdir.FS
@@ -42,6 +51,8 @@ type VFS struct {
 	clk clock.Clock
 	statsState
 	cancelStats context.CancelFunc
+
+	startServer func(fuse.RawFileSystem, string, *fuse.MountOptions) (rawServer, error)
 
 	statMu   sync.Mutex
 	statMemo map[gitpack.SHA]subStats
@@ -68,7 +79,7 @@ func open(ctx context.Context, cfg Config) (_ *VFS, rerr error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	v := &VFS{cfg: cfg, c: cfg.Cache, statMemo: map[gitpack.SHA]subStats{}}
+	v := &VFS{cfg: cfg, closed: make(chan struct{}), c: cfg.Cache, statMemo: map[gitpack.SHA]subStats{}}
 	v.tel, v.clk = cfg.Telemetry, clock.Or(cfg.Clock)
 	v.calls = tel.NewCallStats(v.clk)
 	v.published = v.clk.Now()
@@ -126,8 +137,27 @@ func open(ctx context.Context, cfg Config) (_ *VFS, rerr error) {
 	return v, nil
 }
 
-// Close writes the last vfs.stats record. The upper directory stays on disk.
+// Close writes the last vfs.stats record and releases what the VFS owns. The upper directory stays on disk. While a raw
+// mount is live, Close only records the request and returns; the mount does the teardown when its server has ended.
+// Closed is closed when the teardown is done.
 func (v *VFS) Close() {
+	v.mountMu.Lock()
+	if v.closing {
+		v.mountMu.Unlock()
+		return
+	}
+	v.closing = true
+	live := v.live > 0
+	v.mountMu.Unlock()
+	if !live {
+		v.teardown()
+	}
+}
+
+func (v *VFS) Closed() <-chan struct{} { return v.closed }
+
+func (v *VFS) teardown() {
+	defer close(v.closed)
 	v.cancelStats()
 	if v.cancelPrefetch != nil {
 		v.stopCap()
@@ -135,9 +165,6 @@ func (v *VFS) Close() {
 		v.prefetchWG.Wait()
 	}
 	v.emitStats(true)
-	if v.nodeLog != nil {
-		_ = v.nodeLog.Close()
-	}
 	if v.ownCache {
 		_ = v.c.Close()
 	}

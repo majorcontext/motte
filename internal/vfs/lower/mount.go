@@ -5,8 +5,8 @@ package lower
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
-	"os"
 	"syscall"
 	"time"
 
@@ -87,37 +87,84 @@ func (v *VFS) mountFUSE(mnt string, o MountOpts) (*fuse.Server, error) {
 	if o.Bridge == BridgeFS {
 		return fs.Mount(mnt, v.Root(), opts)
 	}
-	raw, closeLog, err := v.newRaw(ttl)
-	if err != nil {
+	srv, err := v.mountRaw(mnt, &opts.MountOptions, ttl)
+	fsrv, _ := srv.(*fuse.Server)
+	return fsrv, err
+}
+
+func startFuse(raw fuse.RawFileSystem, mnt string, o *fuse.MountOptions) (rawServer, error) {
+	return fuse.NewServer(raw, mnt, o)
+}
+
+func (v *VFS) mountRaw(mnt string, o *fuse.MountOptions, ttl time.Duration) (rawServer, error) {
+	if err := v.beginMount(); err != nil {
 		return nil, err
 	}
-	srv, err := fuse.NewServer(raw, mnt, &opts.MountOptions)
+	raw, lg, err := v.newRaw(ttl)
 	if err != nil {
-		closeLog()
+		v.endMount()
 		return nil, err
 	}
-	go srv.Serve()
+	start := v.startServer
+	if start == nil {
+		start = startFuse
+	}
+	srv, err := start(raw, mnt, o)
+	if err != nil {
+		err = errors.Join(err, lg.rollback())
+		v.endMount()
+		return nil, err
+	}
+	v.mountMu.Lock()
+	v.served = true
+	v.mountMu.Unlock()
+	go func() {
+		srv.Serve()
+		lg.close()
+		v.endMount()
+	}()
 	if err := srv.WaitMount(); err != nil {
-		closeLog()
-		return nil, err
+		_ = srv.Unmount()
+		return srv, err
 	}
 	return srv, nil
 }
 
-func (v *VFS) newRaw(ttl time.Duration) (*rawFS, func(), error) {
+func (v *VFS) beginMount() error {
+	v.mountMu.Lock()
+	defer v.mountMu.Unlock()
+	if v.closing {
+		return errors.New("vfs: the VFS is closed")
+	}
+	if v.live > 0 || (v.served && v.cfg.NodeLog != "") {
+		return errors.New("vfs: this VFS already serves a FUSE connection")
+	}
+	v.live++
+	return nil
+}
+
+func (v *VFS) endMount() {
+	v.mountMu.Lock()
+	v.live--
+	last := v.live == 0 && v.closing
+	v.mountMu.Unlock()
+	if last {
+		v.teardown()
+	}
+}
+
+func (v *VFS) newRaw(ttl time.Duration) (*rawFS, *logHold, error) {
 	if v.cfg.NodeLog == "" {
-		return newRawFS(v, ttl, nil), func() {}, nil
+		return newRawFS(v, ttl, nil), &logHold{}, nil
 	}
 	h := nodeid.Header{Salt: v.cfg.InodeSalt}
 	copy(h.Base[:], v.base[:])
 	if _, err := rand.Read(h.Key[:]); err != nil {
 		return nil, nil, err
 	}
-	_ = os.Remove(v.cfg.NodeLog)
-	l, err := nodeid.CreateFileLog(v.cfg.NodeLog, h)
+	lg, err := createLog(v.cfg.NodeLog, h)
 	if err != nil {
 		return nil, nil, err
 	}
-	v.nodeLog = l
-	return newRawFS(v, ttl, l), func() { _ = l.Close() }, nil
+	return newRawFS(v, ttl, lg.l), lg, nil
 }

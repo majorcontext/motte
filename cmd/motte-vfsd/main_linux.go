@@ -139,6 +139,8 @@ func runMount(ctx context.Context, args []string) error {
 		}
 	}()
 	serve(ctx, srv)
+	v.Close()
+	<-v.Closed()
 	return nil
 }
 

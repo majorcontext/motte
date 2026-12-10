@@ -132,17 +132,26 @@ const growBytes = 1 << 20
 
 // CreateFileLog creates the log at path, which must not exist, and writes its header.
 func CreateFileLog(path string, h Header) (*FileLog, error) {
-	if len(h.Salt) > maxSalt {
-		return nil, errors.New("nodeid: inode salt too long")
-	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
 	}
+	l, err := NewFileLog(f, h)
+	if err != nil {
+		_ = os.Remove(path)
+	}
+	return l, err
+}
+
+// NewFileLog writes the header to the new empty file f and takes ownership of f, which it closes on an error.
+func NewFileLog(f *os.File, h Header) (*FileLog, error) {
+	if len(h.Salt) > maxSalt {
+		_ = f.Close()
+		return nil, errors.New("nodeid: inode salt too long")
+	}
 	l := &FileLog{f: f}
 	if err := l.growLocked(len(h.marshal())); err != nil {
 		_ = f.Close()
-		_ = os.Remove(path)
 		return nil, err
 	}
 	l.size = copy(l.data, h.marshal())
