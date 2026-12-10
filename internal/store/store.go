@@ -511,6 +511,18 @@ func (s *Service) allHeld(ctx context.Context, repo Repo, objs []gitpack.Object)
 	return names, true
 }
 
+// CheckObject is the content check that every route that stores an object makes: a known type, the size limit and, for a
+// tree, distinct entry names.
+func CheckObject(o gitpack.Object) error {
+	if o.Type < gitpack.Commit || o.Type > gitpack.Tag {
+		return ErrInvalid
+	}
+	if len(o.Data) > gitpack.MaxObjectBytes {
+		return ErrTooLarge
+	}
+	return refuseDuplicateNames(o.Type, o.Data)
+}
+
 // PutObjects stores objects as one pack and returns their names in order.
 func (s *Service) PutObjects(ctx context.Context, repo Repo, objs []gitpack.Object) ([]gitpack.SHA, error) {
 	if len(objs) == 0 || len(objs) > MaxBatch {
@@ -518,14 +530,8 @@ func (s *Service) PutObjects(ctx context.Context, repo Repo, objs []gitpack.Obje
 	}
 	size := 0
 	for _, o := range objs {
-		if o.Type < gitpack.Commit || o.Type > gitpack.Tag {
-			return nil, ErrInvalid
-		}
-		if len(o.Data) > gitpack.MaxObjectBytes {
-			return nil, ErrTooLarge
-		}
-		if o.Type == gitpack.Tree && hasDuplicateName(o.Data) {
-			return nil, ErrDuplicateName
+		if err := CheckObject(o); err != nil {
+			return nil, err
 		}
 		size += len(o.Data)
 	}

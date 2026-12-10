@@ -93,6 +93,9 @@ func (s *Server) checkSmall(r *http.Request, c call, req api.CommitSmallRequest,
 			if t == 0 || err != nil || sha.String() != it.ID || gitpack.Hash(t, raw) != sha {
 				return nil, nil, store.ErrInvalid
 			}
+			if err := store.CheckObject(gitpack.Object{Type: t, Data: raw}); err != nil {
+				return nil, nil, err
+			}
 			found, err := store.References(t, raw)
 			if err != nil {
 				return nil, nil, err

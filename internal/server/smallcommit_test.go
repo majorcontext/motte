@@ -171,7 +171,13 @@ func TestSmallCommitRefusesBadInputWithoutADecision(t *testing.T) {
 	overlap.items = append(overlap.items, api.CommitSmallItem{Scope: "workspace", Kind: "views", ID: opTwo, Length: 1})
 	e.want(post(overlap.request("bad8", 1, 0, opOne)), 400, "vcs_object_invalid")
 
-	for _, id := range []string{"bad1", "bad2", "bad3", "bad4", "bad5", "bad6", "bad7", "bad8"} {
+	twice := &smallChain{}
+	twin := twice.git(gitpack.Blob, []byte("twin\n"))
+	twice.git(gitpack.Tree, append(treeOf("f", twin), treeOf("f", twin)...))
+	twice.op("operations", opOne, []byte("o"))
+	e.want(post(twice.request("bad9", 1, 0, opOne)), 400, "vcs_object_invalid")
+
+	for _, id := range []string{"bad1", "bad2", "bad3", "bad4", "bad5", "bad6", "bad7", "bad8", "bad9"} {
 		e.want(e.call(http.MethodGet, "/v1/vcs/commit-small/"+id, tok, nil), 404, "vcs_not_found")
 	}
 	if h := e.call(http.MethodGet, "/v1/vcs/op-heads", tok, nil); h.status != 404 {
