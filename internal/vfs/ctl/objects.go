@@ -1,12 +1,12 @@
 package ctl
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -200,10 +200,17 @@ func (s *Server) putObjects(ctx context.Context, in []api.Object) ([]string, *fa
 			return nil, &f
 		}
 	}
+	var blobNames []gitpack.SHA
+	var blobs [][]byte
 	for i, o := range objs {
 		if o.Type != gitpack.Blob {
 			s.known.add(names[i], o.Type, o.Data)
+			continue
 		}
+		blobNames, blobs = append(blobNames, names[i]), append(blobs, o.Data)
+	}
+	if s.Cache != nil {
+		_ = s.Cache.Keep(blobNames, blobs)
 	}
 	return shas, nil
 }
@@ -302,51 +309,23 @@ func (s *Server) trees(ctx context.Context, rq request) any {
 	}()
 	ctx, cancel := context.WithTimeout(ctx, treesWait)
 	defer cancel()
-	if _, err := s.Cache.PrefetchTrees(ctx, shas[0], treesEntriesBound); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return newFailure(CodeBusy, "ctl: the trees prefetch is busy")
-		}
-		return storeFail(err)
-	}
 	var datas [][]byte
 	var names []gitpack.SHA
-	var total int64
-	queue := []gitpack.SHA{shas[0]}
-	seen := map[gitpack.SHA]struct{}{shas[0]: {}}
-	for len(queue) > 0 {
-		if err := ctx.Err(); err != nil {
-			return newFailure(CodeBusy, "ctl: the trees request ended")
+	for prefetched := false; ; prefetched = true {
+		var hole bool
+		var fail *failure
+		datas, names, hole, fail = s.collectTrees(ctx, shas[0], bound, &held, !prefetched)
+		if fail != nil {
+			return *fail
 		}
-		sha := queue[0]
-		queue = queue[1:]
-		t := s.Cache.CachedTree(sha)
-		if t == nil {
-			continue
-		}
-		size := treeBytes(t.Entries)
-		if len(datas) > 0 && total+size > bound {
+		if !hole {
 			break
 		}
-		if len(datas) == 0 {
-			if need := size * treesReplyFactor; need > held {
-				if treeReplies.Add(need-held) > treesReplyBudget {
-					treeReplies.Add(-(need - held))
-					return newFailure(CodeBusy, "ctl: the trees replies in flight hold the memory budget")
-				}
-				held = need
+		if _, err := s.Cache.PrefetchTrees(ctx, shas[0], treesEntriesBound); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return newFailure(CodeBusy, "ctl: the trees prefetch is busy")
 			}
-		}
-		data := store.EncodeTree(t.Entries)
-		if gitpack.Hash(gitpack.Tree, data) != sha {
-			continue
-		}
-		total += size
-		datas, names = append(datas, data), append(names, sha)
-		for _, e := range t.Entries {
-			if _, dup := seen[e.SHA]; e.IsDir() && !dup {
-				seen[e.SHA] = struct{}{}
-				queue = append(queue, e.SHA)
-			}
+			return storeFail(err)
 		}
 	}
 	if len(datas) == 0 {
@@ -361,10 +340,89 @@ func (s *Server) trees(ctx context.Context, rq request) any {
 	return treesAnswer{out, func() { treeReplies.Add(-held) }}
 }
 
-func treeBytes(es []store.Entry) int64 {
-	n := int64(0)
-	for _, e := range es {
-		n += int64(len(strconv.FormatUint(uint64(e.Mode), 8)) + len(e.Name) + 2 + len(e.SHA))
+func (s *Server) collectTrees(ctx context.Context, root gitpack.SHA, bound int64, held *int64, stopAtHole bool) (datas [][]byte, names []gitpack.SHA, hole bool, fail *failure) {
+	var total int64
+	queue := []gitpack.SHA{root}
+	seen := map[gitpack.SHA]struct{}{root: {}}
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			f := newFailure(CodeBusy, "ctl: the trees request ended")
+			return nil, nil, false, &f
+		}
+		sha := queue[0]
+		queue = queue[1:]
+		data, kids, ok := s.heldTree(sha)
+		if !ok {
+			if stopAtHole {
+				return nil, nil, true, nil
+			}
+			continue
+		}
+		size := int64(len(data))
+		if len(datas) > 0 && total+size > bound {
+			break
+		}
+		if len(datas) == 0 {
+			if need := size * treesReplyFactor; need > *held {
+				if treeReplies.Add(need-*held) > treesReplyBudget {
+					treeReplies.Add(-(need - *held))
+					f := newFailure(CodeBusy, "ctl: the trees replies in flight hold the memory budget")
+					return nil, nil, false, &f
+				}
+				*held = need
+			}
+		}
+		total += size
+		datas, names = append(datas, data), append(names, sha)
+		for _, k := range kids {
+			if _, dup := seen[k]; !dup {
+				seen[k] = struct{}{}
+				queue = append(queue, k)
+			}
+		}
 	}
-	return n
+	return datas, names, false, nil
+}
+
+func (s *Server) heldTree(sha gitpack.SHA) ([]byte, []gitpack.SHA, bool) {
+	if o, ok := s.known.get(sha); ok && o.t == gitpack.Tree && gitpack.Hash(gitpack.Tree, o.data) == sha {
+		if kids, ok := treeDirs(o.data); ok {
+			return o.data, kids, true
+		}
+	}
+	t := s.Cache.CachedTree(sha)
+	if t == nil {
+		return nil, nil, false
+	}
+	data := store.EncodeTree(t.Entries)
+	if gitpack.Hash(gitpack.Tree, data) != sha {
+		return nil, nil, false
+	}
+	var kids []gitpack.SHA
+	for _, e := range t.Entries {
+		if e.IsDir() {
+			kids = append(kids, e.SHA)
+		}
+	}
+	return data, kids, true
+}
+
+func treeDirs(data []byte) ([]gitpack.SHA, bool) {
+	var kids []gitpack.SHA
+	for len(data) > 0 {
+		sp := bytes.IndexByte(data, ' ')
+		if sp < 0 {
+			return nil, false
+		}
+		nul := bytes.IndexByte(data[sp:], 0)
+		if nul < 0 || len(data) < sp+nul+1+len(gitpack.SHA{}) {
+			return nil, false
+		}
+		rest := data[sp+nul+1:]
+		if string(data[:sp]) == "40000" {
+			kids = append(kids, gitpack.SHA(rest[:len(gitpack.SHA{})]))
+		}
+		data = rest[len(gitpack.SHA{}):]
+	}
+	return kids, true
 }

@@ -75,7 +75,7 @@ func runCSI(ctx context.Context, args []string) error {
 		kid, key := minter.Key()
 		p.Attach = &csi.AttachConfig{Kid: kid, Key: key, Verifier: verifier}
 	}
-	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Hist: histFigures}).Run(ctx)
+	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, Hist: histFigures}).Run(ctx)
 	logger.Info("serving", "driver", *driver, "endpoint", *endpoint)
 	return p.Serve(ctx, *endpoint)
 }
@@ -105,7 +105,7 @@ func runMount(ctx context.Context, args []string) error {
 		return err
 	}
 	tl := sf.telemetry("mount")
-	h := &tel.Health{Logger: logger, Node: sf.node, Mounts: func() int { return 1 }, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions}
+	h := &tel.Health{Logger: logger, Node: sf.node, Mounts: func() int { return 1 }, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures}
 	go h.Run(ctx)
 	v, err := lower.New(ctx, lower.Config{Telemetry: tl, Store: st, CacheDir: *cacheDir, UpperDir: *upper, Base: sha, UID: uint32(*uid), GID: uint32(*gid), NoOpen: *noOpen})
 	if err != nil {

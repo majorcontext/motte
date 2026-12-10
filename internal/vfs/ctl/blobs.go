@@ -65,6 +65,7 @@ func (s *Server) getBlobs(ctx context.Context, names []string, maxSize int64) an
 		if len(got) != len(missing) {
 			return newFailure(CodeStoreUnavailable, fmt.Sprintf("ctl: store answered %d of %d blobs", len(got), len(missing)))
 		}
+		_ = s.Cache.Keep(missing, got)
 		for j, i := range at {
 			if !r.skip(i, int64(len(got[j])), maxSize) {
 				blobs[i] = got[j]

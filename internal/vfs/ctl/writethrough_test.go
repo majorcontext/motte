@@ -1,0 +1,136 @@
+package ctl
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"sync/atomic"
+	"testing"
+
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/store"
+)
+
+type wtStore struct {
+	store.Store
+	held    map[gitpack.SHA][]byte
+	refuse  bool
+	objects atomic.Int64
+	blobs   atomic.Int64
+	bulk    atomic.Int64
+}
+
+func (s *wtStore) PutObjects(_ context.Context, objs []gitpack.Object) error {
+	if s.refuse {
+		return errors.New("refused")
+	}
+	for _, o := range objs {
+		s.held[gitpack.Hash(o.Type, o.Data)] = o.Data
+	}
+	return nil
+}
+
+func (s *wtStore) Object(_ context.Context, sha gitpack.SHA) (gitpack.Type, []byte, error) {
+	s.objects.Add(1)
+	return gitpack.Blob, s.held[sha], nil
+}
+
+func (s *wtStore) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	s.blobs.Add(1)
+	out := make([][]byte, len(shas))
+	for i, sha := range shas {
+		out[i] = s.held[sha]
+	}
+	return out, nil
+}
+
+func (s *wtStore) TreeBulk(context.Context, gitpack.SHA, int) ([]*store.Tree, error) {
+	s.bulk.Add(1)
+	return nil, errors.New("absent")
+}
+
+func wtServer(t *testing.T) (*Server, *wtStore) {
+	t.Helper()
+	st := &wtStore{held: map[gitpack.SHA][]byte{}}
+	return &Server{Store: st, Cache: store.NewCache(st, t.TempDir())}, st
+}
+
+func putWire(t *testing.T, s *Server, objs ...gitpack.Object) []string {
+	t.Helper()
+	in := make([]api.Object, len(objs))
+	for i, o := range objs {
+		in[i] = api.Object{Type: o.Type.String(), Data: base64.StdEncoding.EncodeToString(o.Data)}
+	}
+	names, f := s.putObjects(t.Context(), in)
+	if f != nil {
+		t.Fatal(f)
+	}
+	return names
+}
+
+func TestTreesOfARootThatThisDaemonStoredReadsNothingFromTheStore(t *testing.T) {
+	t.Parallel()
+	s, st := wtServer(t)
+	blob := gitpack.Hash(gitpack.Blob, []byte("b"))
+	other := []store.Entry{{Name: "f", Mode: 0o100644, SHA: blob, Size: 1}}
+	otherSHA := gitpack.Hash(gitpack.Tree, store.EncodeTree(other))
+	s.Cache.AddTree(store.NewTree(otherSHA, other))
+	fresh := gitpack.Object{Type: gitpack.Tree, Data: store.EncodeTree([]store.Entry{{Name: "g", Mode: 0o100644, SHA: blob}})}
+	freshSHA := gitpack.Hash(gitpack.Tree, fresh.Data)
+	root := gitpack.Object{Type: gitpack.Tree, Data: store.EncodeTree([]store.Entry{
+		{Name: "a", Mode: 0o40000, SHA: freshSHA}, {Name: "b", Mode: 0o40000, SHA: otherSHA}})}
+	putWire(t, s, fresh, root)
+	ans, ok := s.trees(t.Context(), request{Op: "trees", SHA: gitpack.Hash(gitpack.Tree, root.Data).String()}).(treesAnswer)
+	if !ok || len(ans.Objects) != 3 || st.bulk.Load() != 0 || s.Cache.CachedTree(freshSHA) != nil {
+		t.Fatalf("trees = %+v (%v), store bulk reads %d, want the root and 2 trees from no store read and no put tree in the decoded trees", ans, ok, st.bulk.Load())
+	}
+	ans.release()
+}
+
+func TestTreesLeavesOutAnObjectCacheTreeThatDoesNotHashToItsName(t *testing.T) {
+	t.Parallel()
+	s, st := wtServer(t)
+	entry := func(n string) []byte {
+		return store.EncodeTree([]store.Entry{{Name: n, Mode: 0o100644, SHA: gitpack.Hash(gitpack.Blob, []byte("b"))}})
+	}
+	rootSHA := gitpack.Hash(gitpack.Tree, entry("f"))
+	s.known.add(rootSHA, gitpack.Tree, entry("g"))
+	got := s.trees(t.Context(), request{Op: "trees", SHA: rootSHA.String()})
+	if _, ok := got.(treesAnswer); ok || st.bulk.Load() != 1 {
+		t.Errorf("trees = %+v after %d bulk reads, want a failure after one store read, not the wrong bytes", got, st.bulk.Load())
+	}
+}
+
+func TestABlobThatThisDaemonStoredOrReceivedNeedsNoReadBack(t *testing.T) {
+	t.Parallel()
+	for _, n := range []int{10, 300 << 10} {
+		s, st := wtServer(t)
+		sent, got := bytes.Repeat([]byte("w"), n), bytes.Repeat([]byte("r"), n)
+		names := putWire(t, s, gitpack.Object{Type: gitpack.Blob, Data: sent})
+		recv := gitpack.Hash(gitpack.Blob, got)
+		st.held[recv] = got
+		for range 2 {
+			if a, ok := s.getBlobs(t.Context(), append(names, recv.String()), 0).(datasAnswer); !ok || len(a.Datas) != 2 {
+				t.Fatalf("getbatch of %d bytes = %+v", n, a)
+			}
+		}
+		if a, _ := get(s, gitpack.Hash(gitpack.Blob, sent)).(objectAnswer); a.Type != "blob" || st.objects.Load() != 0 || st.blobs.Load() != 1 {
+			t.Errorf("%d bytes: get = %+v, store reads %d objects and %d batches, want none and 1 for the blob that was not sent", n, a, st.objects.Load(), st.blobs.Load())
+		}
+	}
+}
+
+func TestAPutTheStoreRefusedKeepsNothing(t *testing.T) {
+	t.Parallel()
+	s, st := wtServer(t)
+	st.refuse = true
+	if _, f := s.putObjects(t.Context(), []api.Object{{Type: "blob", Data: "cmVmdXNlZA=="}}); f == nil {
+		t.Fatal("put succeeded")
+	}
+	get(s, gitpack.Hash(gitpack.Blob, []byte("refused")))
+	if n := st.objects.Load(); n != 1 {
+		t.Errorf("get after a refused put made %d store reads, want 1", n)
+	}
+}

@@ -555,3 +555,18 @@ func TestASegmentThatCannotBeOpenedForNowIsKept(t *testing.T) {
 		t.Error("the store forgot a segment that was on disk")
 	}
 }
+
+func TestKeepCountsAFailedWriteAndNotABlobUnderAnotherName(t *testing.T) {
+	t.Parallel()
+	body := []byte("kept")
+	sha := gitpack.Hash(gitpack.Blob, body)
+	before := store.Tier2WriteFailures()
+	if err := store.NewCache(&countBlobs{}, t.TempDir()).Keep([]gitpack.SHA{gitpack.Hash(gitpack.Blob, []byte("other"))}, [][]byte{body}); err == nil || store.Tier2WriteFailures() != before {
+		t.Errorf("Keep of a blob under another name: err %v, failures %d, want an error that is not a failed write", err, store.Tier2WriteFailures()-before)
+	}
+	file := filepath.Join(t.TempDir(), "file")
+	_ = os.WriteFile(file, nil, 0o644)
+	if err := store.NewCache(&countBlobs{}, file).Keep([]gitpack.SHA{sha}, [][]byte{body}); err == nil || store.Tier2WriteFailures() != before+1 {
+		t.Errorf("Keep into a directory that cannot be made: err %v, failures %d, want an error and 1", err, store.Tier2WriteFailures()-before)
+	}
+}

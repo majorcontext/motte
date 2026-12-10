@@ -21,8 +21,9 @@ type Health struct {
 	// Mounts returns the number of mounts the process serves.
 	Mounts func() int
 	// Tier2 returns the bytes in the node blob cache, and Tier2Evictions the segments and files that it removed.
-	Tier2          func() int64
-	Tier2Evictions func() int64
+	Tier2              func() int64
+	Tier2Evictions     func() int64
+	Tier2WriteFailures func() int64
 	// Hist, when set, returns the figures of the history directories of the process.
 	Hist  func() HistFigures
 	Every time.Duration
@@ -55,6 +56,9 @@ func (h *Health) emit(ctx context.Context) {
 	metrics.Read(samples)
 	args := []any{slog.String("node", h.Node), slog.Int("mounts", h.Mounts()), slog.Int("open_fds", openFDs()),
 		slog.Int64("tier2_bytes", h.Tier2()), slog.Int64("tier2_evictions", h.evictions())}
+	if h.Tier2WriteFailures != nil {
+		args = append(args, slog.Int64("tier2_write_failures", h.Tier2WriteFailures()))
+	}
 	if h.Hist != nil {
 		f := h.Hist()
 		args = append(args, slog.Int64("hist_hits", f.Hits), slog.Int64("hist_misses", f.Misses), slog.Int64("hist_bad_objects", f.BadObjects),

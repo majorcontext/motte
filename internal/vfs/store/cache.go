@@ -807,6 +807,41 @@ func (c *Cache) fetchLarge(ctx context.Context, s gitpack.SHA, size int64) (int,
 	return 1, nil
 }
 
+func (c *Cache) Keep(names []gitpack.SHA, blobs [][]byte) error {
+	var small []segBlob
+	var errs []error
+	for i, b := range blobs {
+		if c.HasBlob(names[i]) {
+			continue
+		}
+		if got := gitpack.Hash(gitpack.Blob, b); got != names[i] {
+			errs = append(errs, fmt.Errorf("store: the blob kept for %s hashes to %s", names[i], got))
+			continue
+		}
+		if c.segs != nil && len(b) <= SegmentBlobMax {
+			small = append(small, segBlob{names[i], b})
+			continue
+		}
+		if err := c.publish(names[i], int64(len(b)), func(w io.Writer) error { _, err := w.Write(b); return err }); err != nil {
+			tier2WriteFailures.Add(1)
+			errs = append(errs, err)
+		}
+	}
+	if len(small) > 0 {
+		wrote, err := c.segs.Put(small)
+		tier2Written.Add(wrote)
+		if err != nil {
+			tier2WriteFailures.Add(1)
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+var tier2WriteFailures atomic.Int64
+
+func Tier2WriteFailures() int64 { return tier2WriteFailures.Load() }
+
 func (c *Cache) writeBlob(s gitpack.SHA, b []byte) error {
 	if got := gitpack.Hash(gitpack.Blob, b); got != s {
 		return fmt.Errorf("store: the blob answered for %s hashes to %s", s, got)

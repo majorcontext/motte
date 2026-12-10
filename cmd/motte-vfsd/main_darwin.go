@@ -73,7 +73,7 @@ func runMountFSKit(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("mount: %w", err)
 	}
-	go (&tel.Health{Logger: logger, Node: sf.node, Mounts: func() int { return 1 }, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions}).Run(ctx)
+	go (&tel.Health{Logger: logger, Node: sf.node, Mounts: func() int { return 1 }, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures}).Run(ctx)
 	logger.Info("mounted", "commit", sha.String(), "mnt", att.Path())
 	<-ctx.Done()
 	return detachUntilDone(context.WithoutCancel(ctx), att, retry)
