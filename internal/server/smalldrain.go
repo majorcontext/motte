@@ -10,6 +10,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/store"
 )
 
@@ -17,6 +18,7 @@ const (
 	smallDrainBodies  = 256
 	smallDrainBytes   = 32 << 20
 	smallDrainTimeout = 10 * time.Second
+	smallDrainTries   = 3
 	smallPackEvery    = 5 * time.Second
 	smallPruneEvery   = time.Hour
 	smallPrunePage    = 1000
@@ -24,14 +26,17 @@ const (
 	smallLowWater     = smallRepoBytes / 2
 )
 
+type SmallAdmission struct{ High, Low int64 }
+
 type smallAdmission struct {
+	marks   SmallAdmission
 	mu      sync.Mutex
 	held    map[string]int64
 	blocked map[string]bool
 }
 
-func newSmallAdmission() *smallAdmission {
-	return &smallAdmission{held: map[string]int64{}, blocked: map[string]bool{}}
+func newSmallAdmission(marks SmallAdmission) *smallAdmission {
+	return &smallAdmission{marks: marks, held: map[string]int64{}, blocked: map[string]bool{}}
 }
 
 func (a *smallAdmission) open(repo string) bool {
@@ -44,7 +49,7 @@ func (a *smallAdmission) added(repo string, n int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.held[repo] += n
-	if a.held[repo] > smallHighWater {
+	if a.held[repo] > a.marks.High {
 		a.blocked[repo] = true
 	}
 }
@@ -56,7 +61,7 @@ func (a *smallAdmission) drained(repo string, n int64, empty bool) {
 	if empty {
 		a.held[repo] = 0
 	}
-	if a.held[repo] < smallLowWater {
+	if a.held[repo] < a.marks.Low {
 		delete(a.blocked, repo)
 	}
 	if a.held[repo] == 0 {
@@ -77,15 +82,37 @@ func (s *Server) drainRepo(ctx context.Context, repoText string, lim store.Drain
 	return err
 }
 
-func (s *Server) drainBefore(ctx context.Context, repoText string) error {
+func (s *Server) drainBefore(ctx context.Context, repoText string, targets ...string) error {
 	if s.small == nil {
 		return nil
 	}
+	repo, err := store.ParseRepo(repoText)
+	if err != nil {
+		return nil
+	}
+	var shas []gitpack.SHA
+	for _, t := range targets {
+		if sha, err := gitpack.ParseSHA(t); err == nil {
+			shas = append(shas, sha)
+		}
+	}
 	dctx, cancel := context.WithTimeout(ctx, smallDrainTimeout)
 	defer cancel()
-	err := s.drainRepo(dctx, repoText, s.limits.SmallDrain)
+	for range smallDrainTries {
+		if err = s.drainRepo(dctx, repoText, s.limits.SmallDrain); err != nil {
+			break
+		}
+		var held bool
+		if held, err = s.objects.InlineOnly(dctx, repo, shas); err != nil {
+			break
+		}
+		if !held {
+			return nil
+		}
+		err = store.ErrBusy
+	}
 	switch {
-	case err == nil, errors.Is(err, store.ErrBusy):
+	case errors.Is(err, store.ErrBusy):
 		return err
 	case ctx.Err() != nil:
 		return ctx.Err()

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -51,10 +52,10 @@ func (s *Service) Drain(ctx context.Context, repo Repo, lim DrainLimits) (DrainR
 	}
 	defer slot.Release(1)
 	for {
-		room := min(drainBatch, lim.Bodies-res.Bodies)
-		if res.Bytes >= lim.Bytes {
-			room = 0
+		if err := ctx.Err(); err != nil {
+			return res, err
 		}
+		room := min(drainBatch, lim.Bodies-res.Bodies)
 		bodies, err := s.small.SmallPending(ctx, repo.String(), max(room, 1))
 		if err != nil {
 			return res, err
@@ -66,6 +67,17 @@ func (s *Service) Drain(ctx context.Context, repo Repo, lim DrainLimits) (DrainR
 		if room <= 0 {
 			return res, ErrBusy
 		}
+		fit, size := 0, 0
+		for _, b := range bodies {
+			if res.Bytes+size+len(b.Body) > lim.Bytes {
+				break
+			}
+			fit, size = fit+1, size+len(b.Body)
+		}
+		if fit == 0 {
+			return res, ErrBusy
+		}
+		bodies = bodies[:fit]
 		n, err := s.drainBodies(ctx, repo, bodies)
 		if err != nil {
 			return res, err
@@ -137,22 +149,69 @@ func (s *Service) drainBodies(ctx context.Context, repo Repo, bodies []smallstor
 			}
 		}
 	}
+	live := func(ctx context.Context) error {
+		_, err := s.small.SmallRead(ctx, repo.String(), "", nil)
+		return err
+	}
 	for _, op := range ops {
-		if err := s.PutOp(ctx, op.ws, op.kind, op.id, op.data); err != nil {
+		if err := s.PutOpLive(ctx, op.ws, op.kind, op.id, op.data, live); err != nil {
 			return 0, err
 		}
 	}
-	if len(shas) > 0 {
-		have, err := s.packOnlyHas(ctx, repo, shas)
-		if err != nil {
-			return 0, err
-		}
-		if slices.Contains(have, false) {
-			return 0, fmt.Errorf("store: a drained object is not in a pack: %w", ErrBusy)
-		}
+	if err := s.verifyPacked(ctx, repo, shas, objs); err != nil {
+		return 0, err
 	}
 	if err := s.small.SmallRetire(ctx, repo.String(), refs); err != nil {
 		return 0, err
 	}
 	return total, nil
+}
+
+func (s *Service) verifyPacked(ctx context.Context, repo Repo, shas []gitpack.SHA, objs map[gitpack.SHA]gitpack.Object) error {
+	if len(shas) == 0 {
+		return nil
+	}
+	v, err := s.view(ctx, repo)
+	if err != nil {
+		return err
+	}
+	v.pending = 0
+	for _, sha := range shas {
+		o, err := v.locate(ctx, sha)
+		if err != nil {
+			return fmt.Errorf("store: a drained object is not in a pack: %w: %w", ErrBusy, err)
+		}
+		t, data, err := o.get(statsFrom(ctx))
+		if err != nil {
+			return fmt.Errorf("store: a drained object does not read from its pack: %w: %w", ErrBusy, err)
+		}
+		if want := objs[sha]; t != want.Type || !bytes.Equal(data, want.Data) {
+			return fmt.Errorf("store: a drained object reads back with other bytes: %w", ErrBusy)
+		}
+	}
+	return nil
+}
+
+func (s *Service) InlineOnly(ctx context.Context, repo Repo, shas []gitpack.SHA) (bool, error) {
+	if len(shas) == 0 {
+		return false, nil
+	}
+	v, err := s.view(ctx, repo)
+	if err != nil || v.pending == 0 {
+		return false, err
+	}
+	all, err := newReader(v).Has(ctx, shas)
+	if err != nil {
+		return false, err
+	}
+	packed, err := s.packOnlyHas(ctx, repo, shas)
+	if err != nil {
+		return false, err
+	}
+	for i := range shas {
+		if all[i] && !packed[i] {
+			return true, nil
+		}
+	}
+	return false, nil
 }

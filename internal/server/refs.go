@@ -70,8 +70,8 @@ func (s *Server) moveRef(ctx context.Context, c call, w refWrite) (meta.Ref, err
 	if err := s.refProtected(ctx, scope, repo, w.Name); err != nil {
 		return meta.Ref{}, err
 	}
-	if !w.Remove {
-		if err := s.drainBefore(ctx, repo); err != nil {
+	if target := drainTarget(w); target != "" {
+		if err := s.drainBefore(ctx, repo, target); err != nil {
 			return meta.Ref{}, err
 		}
 	}
@@ -163,4 +163,11 @@ func (s *Server) keptRef(ref string) bool {
 		ref = branch
 	}
 	return s.walkRefs[ref]
+}
+
+func drainTarget(w refWrite) string {
+	if w.Remove {
+		return ""
+	}
+	return w.SHA + w.New
 }

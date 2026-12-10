@@ -51,6 +51,8 @@ type Limits struct {
 	HistoryRequestRanges int
 	// SmallDrain bounds the drain of one ref or land request. A zero field takes its default.
 	SmallDrain store.DrainLimits
+	// SmallAdmission holds the marks, in body bytes of one repo, at which a replica stops and again takes small commits.
+	SmallAdmission SmallAdmission
 	// History bounds the builds of history packs. The zero value is store.DefaultHistoryLimits.
 	History store.HistoryLimits
 }
@@ -67,6 +69,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.SmallDrain.Bytes <= 0 {
 		l.SmallDrain.Bytes = smallDrainBytes
+	}
+	if l.SmallAdmission == (SmallAdmission{}) {
+		l.SmallAdmission = SmallAdmission{High: smallHighWater, Low: smallLowWater}
 	}
 	if l.SearchDeadline <= 0 {
 		l.SearchDeadline = searchDeadline

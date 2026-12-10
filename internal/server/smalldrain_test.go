@@ -12,7 +12,10 @@ import (
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/meta/smallstore"
+	"go.majorcontext.com/motte/internal/server"
 	mstore "go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/meta"
 	"go.majorcontext.com/motte/testserver"
 )
 
@@ -175,4 +178,68 @@ func TestACommitWithSixtyFourExtraBlobsHalfStoredPassesAndPacksOnce(t *testing.T
 	if has, err := cl.Has(context.Background(), names); err != nil || slices.Contains(has, false) {
 		t.Fatalf("has = %v, %v", has, err)
 	}
+}
+
+type hidingMeta struct {
+	countingMeta
+	hide *atomic.Int64
+}
+
+func (m hidingMeta) SmallPending(ctx context.Context, repo string, limit int) ([]smallstore.Body, error) {
+	if m.hide.Add(-1) >= 0 {
+		return nil, nil
+	}
+	return m.countingMeta.SmallPending(ctx, repo, limit)
+}
+
+func hidingEnv(t *testing.T, hidden int64) *env {
+	t.Helper()
+	var hide, reads atomic.Int64
+	hide.Store(hidden)
+	ts := testserver.Start(t, testserver.WithPostgres(""), testserver.WithSmallCommit(), testserver.WithMetaWrap(func(s meta.Store) meta.Store {
+		return hidingMeta{countingMeta{Store: s, sm: s.(smallstore.Store), reads: &reads}, &hide}
+	}))
+	e := newEnvOn(t, func(testing.TB) *testserver.Server { return ts })
+	e.want(e.claim("ws1", 1, repoText), 200, "")
+	return e
+}
+
+func TestARefWriteNeverNamesACommitThatOnlyABodyHolds(t *testing.T) {
+	t.Parallel()
+	for _, hidden := range []int64{1, 1000} {
+		e := hidingEnv(t, hidden)
+		tok := e.nodeGrant("ws1", 1)
+		_, _, base := seedBase(t, e, tok)
+		c, commit := editChain(base, "x")
+		e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", tok, c.request("c1", 1, 0, opOne)), 200, "")
+		_, err := e.Client(tok).SwapRef(context.Background(), "main", 0, commit.String())
+		var apiErr *client.Error
+		switch {
+		case hidden == 1 && err != nil:
+			t.Errorf("a drain that missed the body once: %v, want the retry to pack it", err)
+		case hidden > 1 && (!errors.As(err, &apiErr) || apiErr.Code != api.CodeBusy):
+			t.Errorf("a drain that never sees the body = %v, want vcs_busy", err)
+		}
+		if _, err := e.Client(tok).Ref(context.Background(), "main"); (err == nil) != (hidden == 1) {
+			t.Errorf("hidden %d: ref lookup = %v", hidden, err)
+		}
+	}
+}
+
+func TestAClosedAdmissionStillAnswersAnAcceptedRequestAndRefusesANewOne(t *testing.T) {
+	t.Parallel()
+	ts := testserver.Start(t, testserver.WithPostgres(""), testserver.WithSmallCommit(), testserver.WithLimits(testserver.Limits{SmallAdmission: server.SmallAdmission{High: 1, Low: 0}}))
+	e := newEnvOn(t, func(testing.TB) *testserver.Server { return ts })
+	e.want(e.claim("ws1", 1, repoText), 200, "")
+	tok := e.nodeGrant("ws1", 1)
+	_, _, base := seedBase(t, e, tok)
+	c, _ := editChain(base, "one")
+	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", tok, c.request("c1", 1, 0, opOne)), 200, "")
+	r := e.call(http.MethodPost, "/v1/vcs/commit-small", tok, c.request("c1", 1, 0, opOne))
+	e.want(r, 200, "")
+	if r.body["repeat"] != true {
+		t.Fatalf("replay = %v, want the stored receipt", r.body)
+	}
+	c2, _ := editChain(base, "two")
+	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", tok, c2.request("c2", 1, 1, opOne)), 503, "vcs_small_full")
 }

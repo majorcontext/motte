@@ -51,7 +51,9 @@ func (s *Server) commitSmall(w http.ResponseWriter, r *http.Request, c call) err
 		return err
 	}
 	if !s.admission.open(c.claims.Repo) {
-		return smallstore.ErrFull
+		if _, err := s.small.SmallOutcome(r.Context(), c.claims.WS, req.ID); err != nil {
+			return smallstore.ErrFull
+		}
 	}
 	now := s.now()
 	rec, err := s.small.CommitSmall(r.Context(), smallstore.Commit{
