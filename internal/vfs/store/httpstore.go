@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -36,6 +37,9 @@ var ErrGrantRefused = errors.New(volattr.GrantRefused)
 // streamIdle is the longest that a blob stream may send nothing before the call fails.
 const streamIdle = 30 * time.Second
 
+// ErrBlobStalled is the failure of a blob download whose body waited streamIdle for a byte.
+var ErrBlobStalled = errors.New("vfs: the blob stream stalled")
+
 // ErrNoBlobStream is the answer of a store that has no blob stream route, as an older service.
 var ErrNoBlobStream = errors.New("vfs: the store has no blob stream")
 
@@ -59,13 +63,14 @@ type HTTPStore struct {
 	// Tel carries the correlation attributes and the logger of the spans and records the client writes.
 	Tel tel.Telemetry
 
-	once   sync.Once
-	cl     *client.Client
-	stream *client.Client
-	idle   *client.Client
-	hist   *client.Client
-	calls  atomic.Int64
-	refuse atomic.Pointer[func(api.Code)]
+	once     sync.Once
+	cl       *client.Client
+	stream   *client.Client
+	idle     *client.Client
+	hist     *client.Client
+	download *client.Client
+	calls    atomic.Int64
+	refuse   atomic.Pointer[func(api.Code)]
 }
 
 // OnRefusal sets the function that sees the code of each error that the store answers with, once for each answer, whether
@@ -130,10 +135,14 @@ func (s *HTTPStore) c() *client.Client {
 		if hc.Transport == nil {
 			hc.Transport = http.DefaultTransport
 		}
-		if len(s.Headers) > 0 {
-			hc.Transport = headerTransport{hc.Transport, s.Headers}
+		wrap := func(rt http.RoundTripper) http.RoundTripper {
+			if len(s.Headers) > 0 {
+				rt = headerTransport{rt, s.Headers}
+			}
+			return countingTransport{rt, &s.calls}
 		}
-		hc.Transport = countingTransport{hc.Transport, &s.calls}
+		base := hc.Transport
+		hc.Transport = wrap(hc.Transport)
 		s.cl = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&hc), client.WithBudget(0), client.WithErrorObserver(s.seen))
 		// A transfer of a large blob takes as long as its size, so no timeout of the client covers it: the context
 		// of the call bounds it.
@@ -142,6 +151,23 @@ func (s *HTTPStore) c() *client.Client {
 		s.stream = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithBudget(0), client.WithErrorObserver(s.seen))
 		s.idle = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithBudget(streamIdle), client.WithErrorObserver(s.seen))
 		s.hist = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithErrorObserver(s.seen))
+		s.download = s.stream
+		if t, ok := base.(*http.Transport); ok {
+			t = t.Clone()
+			t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+			t.ForceAttemptHTTP2 = false
+			t.Protocols = new(http.Protocols)
+			t.Protocols.SetHTTP1(true)
+			if t.TLSClientConfig != nil {
+				t.TLSClientConfig.NextProtos = []string{"http/1.1"}
+			}
+			if t.ResponseHeaderTimeout <= 0 || t.ResponseHeaderTimeout > streamIdle {
+				t.ResponseHeaderTimeout = streamIdle
+			}
+			dl := stream
+			dl.Transport = idleBodyTransport{wrap(t)}
+			s.download = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&dl), client.WithBudget(0), client.WithErrorObserver(s.seen))
+		}
 	})
 	return s.cl
 }
@@ -488,8 +514,110 @@ func (s *HTTPStore) PutBlob(ctx context.Context, sha gitpack.SHA, size int64, r 
 // OpenBlob returns the size and a reader of the blob sha, of any size. The span ends when the body starts.
 func (s *HTTPStore) OpenBlob(ctx context.Context, sha gitpack.SHA) (int64, io.ReadCloser, error) {
 	ctx, cl := s.begin(ctx, "vcs.client.blob.get", "/v1/vcs/blobs/{sha}")
-	size, rc, err := s.blobs().OpenBlob(ctx, sha.String())
+	s.c()
+	size, rc, err := s.download.OpenBlob(ctx, sha.String())
 	return size, rc, cl.end(ctx, 1, err)
+}
+
+// idleBodyTransport bounds each wait of a response body, an error body too, to streamIdle: it cancels the request
+// with the cause ErrBlobStalled, which closes the HTTP/1.1 connection and so wakes the blocked Read. The download
+// client uses it only over a clone of *http.Transport that speaks HTTP/1.1, because a custom transport may not wake a
+// Read on cancellation and the bundled HTTP/2 may not while a write blocks. The clone does not carry handlers of
+// RegisterProtocol; the store speaks http and https only.
+type idleBodyTransport struct{ rt http.RoundTripper }
+
+func (t idleBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(req.Context())
+	resp, err := t.rt.RoundTrip(req.WithContext(ctx))
+	if err != nil || resp.Body == nil {
+		cancel(nil)
+		return resp, err
+	}
+	resp.Body = newIdleBody(resp.Body, req.Context(), ctx, cancel)
+	return resp, nil
+}
+
+type idleBody struct {
+	rc     io.ReadCloser
+	parent context.Context
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	timer  *time.Timer
+
+	mu   sync.Mutex
+	err  error
+	once sync.Once
+}
+
+func newIdleBody(rc io.ReadCloser, parent, ctx context.Context, cancel context.CancelCauseFunc) *idleBody {
+	b := &idleBody{rc: rc, parent: parent, ctx: ctx, cancel: cancel}
+	b.timer = time.AfterFunc(time.Hour, func() { cancel(ErrBlobStalled) })
+	b.timer.Stop()
+	return b
+}
+
+func (b *idleBody) terminal() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.err
+}
+
+func (b *idleBody) fail(err error) {
+	b.mu.Lock()
+	if b.err == nil {
+		b.err = err
+	}
+	b.mu.Unlock()
+	b.cancel(nil)
+}
+
+// Read must not run concurrently with another Read. A caller whose deadline is no later than the end of this wait
+// keeps its own error: no stall timer is armed for the wait. A timer that fired while the read returned bytes ends the
+// body after those bytes.
+func (b *idleBody) Read(p []byte) (int, error) {
+	if err := b.terminal(); err != nil {
+		return 0, err
+	}
+	armed := true
+	if dl, ok := b.parent.Deadline(); ok && !dl.After(time.Now().Add(streamIdle)) {
+		armed = false
+	}
+	if armed {
+		b.timer.Reset(streamIdle)
+	}
+	n, err := b.rc.Read(p)
+	fired := armed && !b.timer.Stop()
+	if fired {
+		<-b.ctx.Done()
+	}
+	if err == nil && fired {
+		if perr := b.parent.Err(); perr != nil {
+			b.fail(perr)
+		} else {
+			b.fail(ErrBlobStalled)
+		}
+		return n, nil
+	}
+	if err != nil {
+		switch {
+		case err == io.EOF:
+		case b.parent.Err() != nil:
+			err = b.parent.Err()
+		case errors.Is(context.Cause(b.ctx), ErrBlobStalled):
+			err = ErrBlobStalled
+		}
+		b.fail(err)
+	}
+	return n, err
+}
+
+func (b *idleBody) Close() error {
+	var err error
+	b.once.Do(func() {
+		b.fail(http.ErrBodyReadAfterClose)
+		err = b.rc.Close()
+	})
+	return err
 }
 
 // validName reports whether name is one path component that a checkout can hold.
