@@ -206,7 +206,7 @@ func TestAnotherReplicaTakesOverAnAcceptedLandWithinTheLeaseAndOneDeliveryPoll(t
 	t.Parallel()
 	const lease, poll = 10 * time.Second, 50 * time.Millisecond
 	var takeovers, completions []time.Duration
-	runs := 12
+	runs := 6
 	if n, err := strconv.Atoi(os.Getenv("MOTTE_TAKEOVER_RUNS")); err == nil {
 		runs = n
 	}

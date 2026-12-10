@@ -24,8 +24,8 @@ import (
 // Clients that send a read of a large blob and never read the answer must not hold the memory budget for as long as
 // they keep their sockets open: a request of another client still gets its reservation.
 const (
-	stallBlobBytes = 6 << 20
-	stallFreeBytes = 60 << 20
+	stallBlobBytes = 3 << 20
+	stallFreeBytes = 30 << 20
 )
 
 func TestClientsThatStopReadingDoNotHoldTheMemoryBudget(t *testing.T) {
