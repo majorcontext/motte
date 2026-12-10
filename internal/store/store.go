@@ -832,6 +832,7 @@ func (v *view) locateFrom(ctx context.Context, sha gitpack.SHA, rows bool) (obje
 	next := len(v.layers)
 	for i := len(v.layers) - 1; i >= 0; i-- {
 		st.layer()
+		deepProbe(ctx, len(v.layers)-1-i)
 		next = v.loadAhead(ctx, i, next)
 		h, err := v.handle(ctx, i)
 		if err != nil {

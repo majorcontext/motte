@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 	"weak"
 
 	"go.opentelemetry.io/otel/attribute"
+	"golang.org/x/sync/errgroup"
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/midx"
@@ -198,7 +200,8 @@ func (s *Service) graph(ctx context.Context, prefix string, e midx.Entry) (*midx
 // graphCommit returns the graph record of sha from the newest layer whose graph holds it. A layer with no graph, or a
 // graph that cannot be read, does not hold it, so the caller reads the object.
 func (v *view) graphCommit(ctx context.Context, sha gitpack.SHA) (midx.Commit, bool, error) {
-	for _, i := range graphLayers(v.layers) {
+	for n, i := range graphLayers(v.layers) {
+		deepProbe(ctx, n)
 		id := graphID(v.layers[i])
 		if _, bad := v.noGraph.Load(id); bad {
 			continue
@@ -396,4 +399,58 @@ func graphLayers(layers []midx.Entry) []int {
 		out = append(out, i)
 	}
 	return out
+}
+
+// Warm loads the handle of each layer and the commit graph of each layer that holds one, at most workers at a time,
+// and waits for them. A lookup that finds its commit in an old layer otherwise loads these one after another. Each
+// load takes a slot from slot for as long as the load runs, also when the caller of Warm has gone: a load is shared
+// and outlives its first caller. A load that fails is left to the lookup, which handles it as it does without this
+// call. Warm starts no load once ctx is done.
+func (r *Reader) Warm(ctx context.Context, workers int, slot func(context.Context) (func(), error)) {
+	var g errgroup.Group
+	g.SetLimit(max(workers, 1))
+	lctx := withLoadSlot(ctx, slot)
+	run := func(f func()) {
+		g.Go(func() error {
+			if ctx.Err() == nil {
+				f()
+			}
+			return nil
+		})
+	}
+	for i := len(r.v.layers) - 1; i >= 0; i-- {
+		run(func() { _, _ = r.v.handle(lctx, i) })
+	}
+	for _, i := range graphLayers(r.v.layers) {
+		if _, bad := r.v.noGraph.Load(graphID(r.v.layers[i])); bad {
+			continue
+		}
+		run(func() {
+			if r.v.layers[i].IsNative() {
+				_, _ = r.v.s.nativeGraph(lctx, r.v.prefix, r.v.layers[i])
+			} else {
+				_, _ = r.v.graphAt(lctx, i)
+			}
+		})
+	}
+	_ = g.Wait()
+}
+
+type deepKey struct{}
+
+// deepProbes is the number of layers that a lookup probes before it calls the hook of WithDeepHook.
+const deepProbes = 3
+
+// WithDeepHook returns a context whose lookups call f, when one of them has probed deepProbes layers without a hit. A request that finds its commits in the newest layers never calls it.
+func WithDeepHook(ctx context.Context, f func()) context.Context {
+	return context.WithValue(ctx, deepKey{}, sync.OnceFunc(f))
+}
+
+func deepProbe(ctx context.Context, n int) {
+	if n < deepProbes {
+		return
+	}
+	if f, _ := ctx.Value(deepKey{}).(func()); f != nil {
+		f()
+	}
 }

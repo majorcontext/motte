@@ -89,6 +89,8 @@ type Limits struct {
 	HistorySteps         int
 	HistoryCommits       int
 	HistoryPath          int
+	HistoryRanges        int
+	HistoryRequestRanges int
 	// History bounds the builds of history packs.
 	History mstore.HistoryLimits
 }
@@ -255,7 +257,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 			if prev != nil {
 				prev(c)
 			}
-			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall, SearchFiles: l.SearchFiles, SearchDeadline: l.SearchDeadline, History: l.History, HistoryDeadline: l.HistoryDeadline, HistoryPage: l.HistoryPage, HistoryTrees: l.HistoryTrees, HistoryEntries: l.HistoryEntries, HistoryCommitData: l.HistoryCommitData, HistoryCommitChanges: l.HistoryCommitChanges, HistoryCommitTrees: l.HistoryCommitTrees, HistoryCommitEntries: l.HistoryCommitEntries, HistorySteps: l.HistorySteps, HistoryCommits: l.HistoryCommits, HistoryPath: l.HistoryPath}
+			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall, SearchFiles: l.SearchFiles, SearchDeadline: l.SearchDeadline, History: l.History, HistoryDeadline: l.HistoryDeadline, HistoryPage: l.HistoryPage, HistoryTrees: l.HistoryTrees, HistoryEntries: l.HistoryEntries, HistoryCommitData: l.HistoryCommitData, HistoryCommitChanges: l.HistoryCommitChanges, HistoryCommitTrees: l.HistoryCommitTrees, HistoryCommitEntries: l.HistoryCommitEntries, HistorySteps: l.HistorySteps, HistoryCommits: l.HistoryCommits, HistoryPath: l.HistoryPath, HistoryRanges: l.HistoryRanges, HistoryRequestRanges: l.HistoryRequestRanges}
 		}
 	}
 	if o.meta != nil && (o.postgres || o.memory) {

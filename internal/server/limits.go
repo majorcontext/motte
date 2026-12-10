@@ -47,6 +47,8 @@ type Limits struct {
 	HistorySteps         int
 	HistoryCommits       int
 	HistoryPath          int
+	HistoryRanges        int
+	HistoryRequestRanges int
 	// History bounds the builds of history packs. The zero value is store.DefaultHistoryLimits.
 	History store.HistoryLimits
 }
@@ -94,6 +96,14 @@ func (l Limits) withDefaults() Limits {
 	if l.HistoryPath <= 0 {
 		l.HistoryPath = 4096
 	}
+	if l.HistoryRanges <= 0 {
+		l.HistoryRanges = 64
+	}
+	l.HistoryRanges = min(l.HistoryRanges, 1024)
+	if l.HistoryRequestRanges <= 0 {
+		l.HistoryRequestRanges = 32
+	}
+	l.HistoryRequestRanges = min(l.HistoryRequestRanges, l.HistoryRanges)
 	if l.Object <= 0 {
 		l.Object = gitpack.MaxObjectBytes
 	}

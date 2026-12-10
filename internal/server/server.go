@@ -90,6 +90,7 @@ type Server struct {
 	noLive         map[string]bool
 	history        bool
 	hmetrics       *historyMetrics
+	hpool          *histPool
 	tips           searchTips
 	layerReaders   *trigram.Readers
 	index          meta.Store
@@ -209,6 +210,7 @@ func New(cfg Config) *Server {
 	s.registry.MustRegister(s.requests, s.latency, readLatency, readErrors, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	s.searches = newSearchMetrics(s.registry)
 	s.hmetrics = newHistoryMetrics(s.registry)
+	s.hpool = newHistPool(s.limits.HistoryRanges, s.hmetrics)
 	s.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "motte_search_scratch_bytes", Help: "Scratch bytes that the running search index jobs wrote and have not removed."}, func() float64 { return float64(s.scratch.live.Load()) }))
 	if cfg.Search {
 		s.layerReaders = trigram.NewReaders(searchReaderBytes, searchRangeBytes)

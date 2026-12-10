@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -51,6 +52,35 @@ type historyMetrics struct {
 	requests *prometheus.CounterVec
 	pageEnds *prometheus.CounterVec
 	commits  *prometheus.CounterVec
+	inflight prometheus.Gauge
+	waits    prometheus.Counter
+}
+
+type histPool struct {
+	sem chan struct{}
+	m   *historyMetrics
+}
+
+func newHistPool(n int, m *historyMetrics) *histPool {
+	return &histPool{sem: make(chan struct{}, n), m: m}
+}
+
+func (p *histPool) acquire(ctx context.Context) (func(), error) {
+	select {
+	case p.sem <- struct{}{}:
+	default:
+		p.m.waits.Inc()
+		select {
+		case p.sem <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	p.m.inflight.Inc()
+	return func() {
+		p.m.inflight.Dec()
+		<-p.sem
+	}, nil
 }
 
 func newHistoryMetrics(r *prometheus.Registry) *historyMetrics {
@@ -58,6 +88,8 @@ func newHistoryMetrics(r *prometheus.Registry) *historyMetrics {
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_history_requests_total", Help: "History requests by route and outcome."}, []string{"route", "outcome"}),
 		pageEnds: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_history_page_ends_total", Help: "History pages by route and the reason that ended them."}, []string{"route", "reason"}),
 		commits:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_history_log_commits_total", Help: "Commits of history log pages by state."}, []string{"state"}),
+		inflight: prometheus.NewGauge(prometheus.GaugeOpts{Name: "motte_history_ranges_in_flight", Help: "Bucket ranges that history requests read at this moment."}),
+		waits:    prometheus.NewCounter(prometheus.CounterOpts{Name: "motte_history_range_waits_total", Help: "Reads of history requests that waited for a free slot of the global limit."}),
 	}
 	for _, route := range []string{"diff", "log", "merge_base"} {
 		for _, o := range []string{"ok", "cap", "timeout", "incomplete", "busy", "invalid", "error"} {
@@ -70,7 +102,7 @@ func newHistoryMetrics(r *prometheus.Registry) *historyMetrics {
 	for _, st := range []string{"ok", "paged", "incomplete", "omitted"} {
 		m.commits.WithLabelValues(st)
 	}
-	r.MustRegister(m.requests, m.pageEnds, m.commits)
+	r.MustRegister(m.requests, m.pageEnds, m.commits, m.inflight, m.waits)
 	return m
 }
 
@@ -914,6 +946,22 @@ func (q *histReq) mergeBase(w http.ResponseWriter, c call) error {
 	if err != nil {
 		return q.mapCtx(err)
 	}
+	var warmOnce sync.Once
+	warmCtx, stopWarm := context.WithCancel(q.ctx)
+	var warmed sync.WaitGroup
+	defer func() {
+		stopWarm()
+		warmed.Wait()
+	}()
+	q.ctx = store.WithDeepHook(q.ctx, func() {
+		warmOnce.Do(func() {
+			warmed.Add(1)
+			go func() {
+				defer warmed.Done()
+				reader.Warm(warmCtx, q.s.limits.HistoryRequestRanges, q.s.hpool.acquire)
+			}()
+		})
+	})
 	var body []byte
 	err = q.run(func() error {
 		for _, id := range []history.SHA{a, b} {

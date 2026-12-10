@@ -1,8 +1,12 @@
 package server
 
 import (
+	"context"
 	"errors"
+	"runtime"
 	"testing"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func TestAHistoryReadIsCheckedAgainstWhatTheRequestHoldsAndItsPeak(t *testing.T) {
@@ -33,4 +37,66 @@ func TestAHistoryReadIsCheckedAgainstWhatTheRequestHoldsAndItsPeak(t *testing.T)
 	if m.objects != 0 || m.retained != 0 || m.held != 0 {
 		t.Errorf("after release: %d objects, %d retained, %d held; want none", m.objects, m.retained, m.held)
 	}
+}
+
+func TestTheHistoryPoolHoldsTheGlobalCapAndCountsWaits(t *testing.T) {
+	t.Parallel()
+	reg := prometheus.NewRegistry()
+	m := newHistoryMetrics(reg)
+	p := newHistPool(2, m)
+	r1, err := p.acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := p.acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := metricValue(t, reg, "motte_history_ranges_in_flight"); got != 2 {
+		t.Errorf("in flight %v, want 2", got)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	got := make(chan error)
+	go func() {
+		release, err := p.acquire(ctx)
+		if err == nil {
+			release()
+		}
+		got <- err
+	}()
+	for metricValue(t, reg, "motte_history_range_waits_total") == 0 {
+		runtime.Gosched()
+	}
+	r1()
+	r2()
+	if err := <-got; err != nil {
+		t.Errorf("a waiter after a release: %v", err)
+	}
+	cancel()
+	r3, _ := p.acquire(context.Background())
+	r4, _ := p.acquire(context.Background())
+	if _, err := p.acquire(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("a wait on a canceled request: %v, want canceled", err)
+	}
+	r3()
+	r4()
+}
+
+func metricValue(t *testing.T, reg *prometheus.Registry, name string) float64 {
+	t.Helper()
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range fams {
+		if f.GetName() == name {
+			m := f.GetMetric()[0]
+			if g := m.GetGauge(); g != nil {
+				return g.GetValue()
+			}
+			return m.GetCounter().GetValue()
+		}
+	}
+	t.Fatalf("no metric %s", name)
+	return 0
 }
