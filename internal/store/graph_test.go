@@ -73,17 +73,32 @@ func TestACommitOrAPackBeyondTheGraphLimitsIsLeftOut(t *testing.T) {
 	}
 	svc := New(nil, nil)
 	svc.graphCap = 100
-	objs := make([]gitpack.Object, svc.graphCap+1)
-	for i := range objs {
-		objs[i] = gitpack.Object{Type: gitpack.Commit, Data: fmt.Appendf(nil, "tree %s\ncommitter a <a@b> %d +0000\n\n", gitpack.SHA{1}, i)}
+	g := importGraph{max: svc.graphCap}
+	for i := range svc.graphCap + 1 {
+		data := fmt.Appendf(nil, "tree %s\ncommitter a <a@b> %d +0000\n\n", gitpack.SHA{1}, i)
+		g.add(gitpack.Hash(gitpack.Commit, data), gitpack.Commit, data)
 	}
-	pack, idx, _ := gitpack.Build(objs)
-	p, err := gitpack.NewPack(idx, bytesReader(pack))
-	if err != nil {
-		t.Fatal(err)
+	if got := svc.importGraphOf(t.Context(), Repo{}, &g); got != nil || svc.NativeStats().GraphCapGaps != 101 {
+		t.Errorf("a pack of 101 commits gave a graph of %d and %d gaps, want none, 101 gaps and no lookup of generations", len(got), svc.NativeStats().GraphCapGaps)
 	}
-	if got := svc.graphOfPack(t.Context(), Repo{}, p); got != nil {
-		t.Errorf("a pack of %d commits gave a graph of %d, want none and no lookup of generations", len(objs), len(got))
+}
+
+func TestAnImportGraphLeavesOutAPackWhoseParentsPassTheOverflowListThatTheWriterHolds(t *testing.T) {
+	t.Parallel()
+	svc := New(nil, nil)
+	g := importGraph{max: midx.MaxGraphCommits}
+	n := midx.MaxGraphOverflow/40 + 1
+	for i := range n {
+		data := fmt.Appendf(nil, "tree %s\nparent %s\nparent %s\nparent %s\ncommitter a <a@b> %d +0000\n\n", gitpack.SHA{1}, gitpack.SHA{2}, gitpack.SHA{3}, gitpack.SHA{4}, i)
+		if i == n-1 {
+			if _, err := midx.BuildGraph(g.commits); err != nil {
+				t.Fatalf("the writer refused %d commits of three parents that the import kept: %v", n-1, err)
+			}
+		}
+		g.add(gitpack.Hash(gitpack.Commit, data), gitpack.Commit, data)
+	}
+	if got := svc.importGraphOf(t.Context(), Repo{}, &g); got != nil || svc.NativeStats().GraphCapGaps != int64(n) {
+		t.Errorf("%d commits of three parents gave a graph of %d and %d gaps, want none and %d gaps", n, len(got), svc.NativeStats().GraphCapGaps, n)
 	}
 }
 

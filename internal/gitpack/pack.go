@@ -228,9 +228,9 @@ func (p *Pack) Verify(ctx context.Context, idx, pack []byte) error {
 	return p.VerifyEach(ctx, idx, pack, nil)
 }
 
-// VerifyEach is Verify that also calls each, when it is not nil, with the type and the data of every object once the
-// object hashes to its name. An error of each ends the check and is the error of VerifyEach.
-func (p *Pack) VerifyEach(ctx context.Context, idx, pack []byte, each func(Type, []byte) error) error {
+// VerifyEach is Verify that also calls each, when it is not nil, with the name, the type and the data of every object
+// once the object hashes to its name. An error of each ends the check and is the error of VerifyEach.
+func (p *Pack) VerifyEach(ctx context.Context, idx, pack []byte, each func(SHA, Type, []byte) error) error {
 	if len(pack) < 32 || string(pack[:4]) != "PACK" || (binary.BigEndian.Uint32(pack[4:8]) != 2 && binary.BigEndian.Uint32(pack[4:8]) != 3) || int(binary.BigEndian.Uint32(pack[8:12])) != p.n {
 		return ErrCorrupt
 	}
@@ -272,7 +272,7 @@ func (p *Pack) VerifyEach(ctx context.Context, idx, pack []byte, each func(Type,
 			return ErrCorrupt
 		}
 		if each != nil {
-			if err := each(r.t, r.data); err != nil {
+			if err := each(it.name, r.t, r.data); err != nil {
 				return err
 			}
 		}

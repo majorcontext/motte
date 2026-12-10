@@ -388,6 +388,7 @@ func (s *Server) registerNativeMetrics() {
 	counter("motte_native_record_reads_total", "Reads of a whole native record of an object, by source: the read-ahead buffer of the request or a read of the record.", prometheus.Labels{"source": "body"}, func(n store.NativeStats) int64 { return n.BodyReads })
 	counter("motte_native_prefetch_skipped_total", "Native entries that a read ahead left out for its bound on bytes.", nil, func(n store.NativeStats) int64 { return n.AheadSkipped })
 	counter("motte_walk_read_ahead_off_total", "Commit walks whose read ahead by the graph turned itself off.", nil, func(n store.NativeStats) int64 { return n.AheadOff })
+	counter("motte_import_graph_gaps_total", "Commits of imported packs that got no graph record, by reason: the pack passed the limits of a graph.", prometheus.Labels{"reason": "cap"}, func(n store.NativeStats) int64 { return n.GraphCapGaps })
 	counter("motte_native_copy_runs_total", "Runs of native files that the pack write of a fetch read.", nil, func(n store.NativeStats) int64 { return n.CopyRuns })
 	counter("motte_native_copy_run_bytes_total", "Bytes of the runs of native files that the pack write of a fetch read.", nil, func(n store.NativeStats) int64 { return n.CopyRunBytes })
 	counter("motte_native_copy_objects_total", "Objects of native records that the pack write of a fetch got whole and deflated.", nil, func(n store.NativeStats) int64 { return n.CopyObjects })

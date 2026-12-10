@@ -250,3 +250,12 @@ func BuildMarked(ctx context.Context) bool { return ctx.Value(historyReadsKey{})
 func WithHistoryLargeBytes(n int64) Option { return func(s *Service) { s.hist.large = n } }
 
 func (s *Service) ManifestDecodes() int64 { return s.manifestDecodes.Load() }
+
+func GraphCommits(s *Service, repo Repo) (int, error) {
+	m, _, err := s.loadManifest(context.Background(), repo)
+	n := 0
+	for _, l := range m.Layers {
+		n += l.Commits
+	}
+	return n, err
+}

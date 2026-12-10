@@ -321,37 +321,45 @@ func (s *Service) mergedGraph(ctx context.Context, repo Repo, prefix string, e m
 	return e, nil
 }
 
-// importGraphWork bounds the inflated bytes of the commits that an import reads for its graph. A pack over it gets no
-// graph, and a compaction adds one.
-const importGraphWork = 64 << 20
+// importGraph collects the graph records of the commits of a pack while ImportPack verifies it. The verification
+// resolves each object once, so a commit that the pack stores as a delta gets its record without a second inflate.
+type importGraph struct {
+	commits             []midx.Commit
+	max, seen, overflow int
+	full                bool
+}
 
-// graphOfPack returns the graph records of the commits of a pack that ImportPack verified, with generations. It reads
-// only the commits that the pack stores whole, so no delta chain is walked; a commit stored as a delta gets its record
-// when a compaction rewrites the pack. It parses each commit at once and keeps no object data, stops when the request ends, and gives up on the graph past
-// importGraphWork.
-func (s *Service) graphOfPack(ctx context.Context, repo Repo, p *gitpack.Pack) []midx.Commit {
-	var commits []midx.Commit
-	var work int64
-	for name := range p.Names() {
-		if ctx.Err() != nil {
-			return nil
-		}
-		t, n, whole := p.WholeType(name)
-		if !whole || t != gitpack.Commit {
-			continue
-		}
-		if work += n; work > importGraphWork {
-			return nil
-		}
-		if _, data, err := p.Get(name); err == nil {
-			if c, ok := commitRecord(name, data); ok {
-				if commits = append(commits, c); len(commits) > s.graphCap {
-					return nil
-				}
-			}
-		}
+// ImportGraphBytes bounds the memory of the graph of an import: a record and its generation entries for each commit a
+// graph holds, and its overflow list. The import route reserves it with the pack, because the records grow inside the
+// verification, which must not wait for the budget while it holds a part of it.
+const ImportGraphBytes = midx.MaxGraphCommits*256 + midx.MaxGraphOverflow
+
+func (g *importGraph) add(name gitpack.SHA, t gitpack.Type, data []byte) {
+	if t != gitpack.Commit {
+		return
 	}
-	return s.withGenerations(ctx, repo, commits)
+	if g.seen++; g.full {
+		return
+	}
+	c, ok := commitRecord(name, data)
+	if ok && len(c.Parents) > 2 {
+		g.overflow += 20 * (len(c.Parents) - 1)
+	}
+	if g.seen > g.max || g.overflow > midx.MaxGraphOverflow {
+		g.commits, g.full = nil, true
+		return
+	}
+	if ok {
+		g.commits = append(g.commits, c)
+	}
+}
+
+func (s *Service) importGraphOf(ctx context.Context, repo Repo, g *importGraph) []midx.Commit {
+	if g.full {
+		s.nst.graphCapGaps.Add(int64(g.seen))
+		return nil
+	}
+	return s.withGenerations(ctx, repo, g.commits)
 }
 
 // graphBytes is the size of the graph files that a merge or a compaction of layers reads: none when the layers hold

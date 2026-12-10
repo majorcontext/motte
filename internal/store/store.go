@@ -558,7 +558,11 @@ func (s *Service) ImportPack(ctx context.Context, repo Repo, id string, idx, pac
 	if err != nil {
 		return ErrInvalid
 	}
-	if err := p.VerifyEach(ctx, idx, pack, refuseDuplicateNames); err != nil {
+	g := importGraph{max: s.graphCap}
+	if err := p.VerifyEach(ctx, idx, pack, func(name gitpack.SHA, t gitpack.Type, data []byte) error {
+		g.add(name, t, data)
+		return refuseDuplicateNames(t, data)
+	}); err != nil {
 		if errors.Is(err, gitpack.ErrCorrupt) {
 			return ErrInvalid
 		}
@@ -567,7 +571,7 @@ func (s *Service) ImportPack(ctx context.Context, repo Repo, id string, idx, pac
 		}
 		return err
 	}
-	return s.putPack(ctx, repo, id, idx, pack, s.graphOfPack(ctx, repo, p), packSizes(p))
+	return s.putPack(ctx, repo, id, idx, pack, s.importGraphOf(ctx, repo, &g), packSizes(p))
 }
 
 // ReceivePack stores the objects of a pushed pack as one pack of the repo. The pack may be thin: the service

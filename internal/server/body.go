@@ -65,7 +65,7 @@ func objectsCost(n int64) int64 { return n + 5*n/2 + decodeSlack }
 
 func opCost(n int64) int64 { return 3 * n }
 
-func packCost(n int64) int64 { return 3*n + gitpack.VerifyWorkBytes }
+func packCost(n int64) int64 { return 3*n + gitpack.VerifyWorkBytes + store.ImportGraphBytes }
 
 // receive reads an upload body under the upload deadline and reserves cost(len(body)) bytes. The reader slot is held from before
 // the first byte until the reservation is made. The caller releases the reservation.
