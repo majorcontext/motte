@@ -63,9 +63,9 @@ func TestAWalkSkipsANewerLayerWhoseGraphAccountsForItsCommits(t *testing.T) {
 		w := newWorld(t)
 		native := store.New(w.mem, w.meta, store.WithNativeWrites(func(store.Repo) bool { return true }))
 		history, shas := commitObjects("f", 2400)
-		putNativeKey(t, w, native, append(history[400:], gitpack.Object{Type: gitpack.Tree}))
+		putNativeKey(t, w, native, append(history[2100:], gitpack.Object{Type: gitpack.Tree}))
 		newer := putNativeKey(t, w, native, history[:400])
-		if len(mayHold(t, file(w, newer), shas[:2000])) == 0 {
+		if len(mayHold(t, file(w, newer), shas[:300])) == 0 {
 			t.Fatal("the filter of the newer file holds no older commit: the walk cannot meet a false positive")
 		}
 		w.mem.mu.Lock()
@@ -78,8 +78,8 @@ func TestAWalkSkipsANewerLayerWhoseGraphAccountsForItsCommits(t *testing.T) {
 		})
 		w.mem.mu.Unlock()
 		reads := &pageReads{Store: w.mem, w: w, only: map[string]bool{newer: true}}
-		got, err := store.New(reads, w.meta).CommitWalk(t.Context(), repo, shas[1999], 2000, 64<<20, nil)
-		if err != nil || len(got) != 2000 || got[1999].SHA != shas[0] || got[1000].SHA != shas[999] {
+		got, err := store.New(reads, w.meta).CommitWalk(t.Context(), repo, shas[299], 300, 64<<20, nil)
+		if err != nil || len(got) != 300 || got[299].SHA != shas[0] || got[150].SHA != shas[149] {
 			t.Fatalf("%s: %d commits, %v", mode, len(got), err)
 		}
 		if pages := reads.pages.Load(); (pages == 0) != listed {

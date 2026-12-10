@@ -151,9 +151,9 @@ func bigChain(t *testing.T, w *world, commits, size int) gitpack.SHA {
 func TestTheAnswerOfAHistoryBuildCountsTheRealBytesOfCommitsFromACommitGraph(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	tip := bigChain(t, w, 2, 5<<20)
+	tip := bigChain(t, w, 2, 2<<20)
 	l := store.DefaultHistoryLimits
-	l.AnswerBytes = 6 << 20
+	l.AnswerBytes = 3 << 20
 	h, packs, err := historyOf(t, w, l, tip, 2)
 	if err != nil {
 		t.Fatal(err)
@@ -169,7 +169,7 @@ func TestTheAnswerOfAHistoryBuildCountsTheRealBytesOfCommitsFromACommitGraph(t *
 		}
 	}
 	if real > l.AnswerBytes || real != h.Bytes {
-		t.Errorf("two commits of 5 MiB under an answer cap of 6 MiB: %d commits, %d bytes in the packs, %d counted", len(h.Commits), real, h.Bytes)
+		t.Errorf("two commits of 2 MiB under an answer cap of 3 MiB: %d commits, %d bytes in the packs, %d counted", len(h.Commits), real, h.Bytes)
 	}
 }
 

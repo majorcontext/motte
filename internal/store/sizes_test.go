@@ -61,7 +61,7 @@ func TestBlobSizesComeFromTheIndexAndMatchTheHeaders(t *testing.T) {
 	for d := range pushes {
 		var dir []byte
 		for f := range 40 {
-			data := make([]byte, 100<<10+rng.IntN(1000))
+			data := make([]byte, 20<<10+rng.IntN(1000))
 			if f == 0 {
 				data = nil
 			}

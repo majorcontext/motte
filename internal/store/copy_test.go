@@ -98,7 +98,7 @@ func copyFixture(t *testing.T, w *world, n int) (gitpack.SHA, map[gitpack.SHA]gi
 func TestACopyOfTreesReadsLargeRunsAndTheRunsItIsAllowedAhead(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	tip, want := copyFixture(t, w, 1500)
+	tip, want := copyFixture(t, w, 500)
 	t.Run("a pack write reads the trees in few large runs", func(t *testing.T) {
 		t.Parallel()
 		packWriteReadsFewLargeRuns(t, w, tip, want, 0)

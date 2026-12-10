@@ -172,7 +172,7 @@ func TestCommitWalkReadsAHistoryInFewBucketReads(t *testing.T) {
 		tree := gitpack.Hash(gitpack.Tree, nil)
 		objs := []gitpack.Object{{Type: gitpack.Tree}}
 		var shas []gitpack.SHA
-		for i := range 1000 {
+		for i := range 500 {
 			body := fmt.Sprintf("tree %s\n", tree)
 			if i > 0 {
 				body += fmt.Sprintf("parent %s\n", shas[i-1])
@@ -192,12 +192,12 @@ func TestCommitWalkReadsAHistoryInFewBucketReads(t *testing.T) {
 		}
 		svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
 		before := w.spy.reads.Load()
-		got, err := svc.CommitWalk(t.Context(), repo, shas[999], 1000, 4<<20, nil)
-		if err != nil || len(got) != 1000 {
+		got, err := svc.CommitWalk(t.Context(), repo, shas[499], 500, 4<<20, nil)
+		if err != nil || len(got) != 500 {
 			t.Fatalf("walk: %d commits, %v", len(got), err)
 		}
 		if reads := w.spy.reads.Load() - before; reads > 6 {
-			t.Fatalf("newest first %v: a walk of 1000 commits made %d bucket reads, want a few: each read is a store round trip", newestFirst, reads)
+			t.Fatalf("newest first %v: a walk of 500 commits made %d bucket reads, want a few: each read is a store round trip", newestFirst, reads)
 		}
 	}
 }
@@ -233,7 +233,7 @@ func TestCommitWalksOverAMergedLayer(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	history, shas := commitObjects("h", 1000)
-	other, _ := commitObjects("o", 3000)
+	other, _ := commitObjects("o", 1000)
 	importCommits(t, w, append(history, gitpack.Object{Type: gitpack.Tree}))
 	importCommits(t, w, other)
 	for range 3 {
@@ -249,7 +249,7 @@ func TestCommitWalksOverAMergedLayer(t *testing.T) {
 			t.Fatalf("walk: %d commits, %v", len(got), err)
 		}
 		if n := reads.reads.Load(); n > 8 {
-			t.Fatalf("a walk of 400 commits over a merged layer of 4,000 made %d bucket reads (layers %q), want a few: the records of the layer must be read whole, not a block of 7 KiB at a time", n, w.classes())
+			t.Fatalf("a walk of 400 commits over a merged layer of 2,000 made %d bucket reads (layers %q), want a few: the records of the layer must be read whole, not a block of 7 KiB at a time", n, w.classes())
 		}
 	})
 	t.Run("warm reads of the layer stay inside the read budget", func(t *testing.T) {

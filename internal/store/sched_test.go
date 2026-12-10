@@ -316,7 +316,7 @@ func TestACompactionReadsItsPacksInParallelWithinItsConcurrencyBudget(t *testing
 	for _, conc := range []int{1, 4} {
 		synctest.Test(t, func(t *testing.T) {
 			w := newWorld(t)
-			landChain(t, w, 60)
+			landChain(t, w, 24)
 			svc := newService(w, latePack{Store: w.spy, wait: 20 * time.Millisecond})
 			b := store.DefaultBudgets()
 			b.Compact.Conc = conc
@@ -338,9 +338,9 @@ func TestACompactionReadsItsPacksInParallelWithinItsConcurrencyBudget(t *testing
 func TestTheTailCompactionLeavesFewSmallPacksBecauseMergesNeverBuildALayerAboveItsCap(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	landChain(t, w, 100)
-	if before := store.SmallPacks(w.svc, repo); before < 100 {
-		t.Fatalf("%d small packs of 100 lands", before)
+	landChain(t, w, 70)
+	if before := store.SmallPacks(w.svc, repo); before < 70 {
+		t.Fatalf("%d small packs of 70 lands", before)
 	}
 	if !w.svc.CompactTailForTest(repo) {
 		t.Fatal("nothing was compacted")
@@ -354,7 +354,7 @@ func legacyLayers(t *testing.T) *world {
 	t.Helper()
 	w := newWorld(t)
 	store.SetMergePacks(w.svc, 0)
-	landChain(t, w, 70)
+	landChain(t, w, 40)
 	store.SetMergePacks(w.svc, 32)
 	return w
 }

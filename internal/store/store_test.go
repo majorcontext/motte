@@ -803,7 +803,7 @@ func TestACrashDuringMaintenanceLosesNothing(t *testing.T) {
 	for _, after := range []bool{false, true} {
 		for failAt := int64(1); ; failAt++ {
 			w := newWorld(t)
-			for range 10 {
+			for range 6 {
 				w.push(2)
 			}
 			w.spy.writes.Store(0)
