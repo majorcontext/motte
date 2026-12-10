@@ -165,7 +165,12 @@ func TestSmallCommitRefusesBadInputWithoutADecision(t *testing.T) {
 	req.Items[0].ID = strings.ToUpper(req.Items[0].ID)
 	e.want(post(req), 400, "vcs_object_invalid")
 
-	for _, id := range []string{"bad1", "bad2", "bad3", "bad4", "bad5", "bad6", "bad7"} {
+	overlap := &smallChain{}
+	overlap.op("operations", opOne, []byte("o"))
+	overlap.items = append(overlap.items, api.CommitSmallItem{Scope: "workspace", Kind: "views", ID: opTwo, Length: 1})
+	e.want(post(overlap.request("bad8", 1, 0, opOne)), 400, "vcs_object_invalid")
+
+	for _, id := range []string{"bad1", "bad2", "bad3", "bad4", "bad5", "bad6", "bad7", "bad8"} {
 		e.want(e.call(http.MethodGet, "/v1/vcs/commit-small/"+id, tok, nil), 404, "vcs_not_found")
 	}
 	if h := e.call(http.MethodGet, "/v1/vcs/op-heads", tok, nil); h.status != 404 {
@@ -349,7 +354,7 @@ func TestSmallCommitTakesEmptyObjectsToAFreshRepoAndHoldsTheStoredBound(t *testi
 		return e.call(http.MethodPost, "/v1/vcs/commit-small", tok, c.request(id, 1, expect, opOne))
 	}
 	edge := &smallChain{}
-	edge.git(gitpack.Blob, bytes.Repeat([]byte{'x'}, smallstore.MaxBody))
+	edge.git(gitpack.Blob, bytes.Repeat([]byte{'x'}, smallstore.MaxBody-1))
 	edge.op("operations", opOne, []byte("o"))
 	e.want(post(edge, "edge", 0), 413, "vcs_object_too_large")
 
@@ -357,11 +362,12 @@ func TestSmallCommitTakesEmptyObjectsToAFreshRepoAndHoldsTheStoredBound(t *testi
 	empty := c.git(gitpack.Blob, nil)
 	tree := c.git(gitpack.Tree, nil)
 	commit := c.git(gitpack.Commit, commitOf(tree, gitpack.SHA{}, "empty"))
-	c.op("operations", opOne, bytes.Repeat([]byte{'o'}, smallstore.MaxBody-1))
-	e.want(post(c, "fresh", 0), 413, "vcs_object_too_large")
-	c.items, c.body = c.items[:3], c.body[:len(c.body)-(smallstore.MaxBody-1)]
 	c.op("operations", opOne, []byte("o"))
-	e.want(post(c, "fresh2", 0), 200, "")
+	e.want(post(c, "fresh", 0), 200, "")
+	exact := &smallChain{}
+	exact.git(gitpack.Blob, bytes.Repeat([]byte{'y'}, smallstore.MaxBody-2))
+	exact.op("operations", opTwo, []byte("o"))
+	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", tok, exact.request("exact", 1, 1, opTwo)), 200, "")
 	cl := e.Client(tok)
 	if has, err := cl.Has(context.Background(), []string{empty.String(), tree.String(), commit.String()}); err != nil || !has[0] || !has[1] || !has[2] {
 		t.Fatalf("has = %v, %v", has, err)
@@ -406,5 +412,25 @@ func TestSmallCommitEditsOfABigDirectoryStayInlineAcrossCommits(t *testing.T) {
 	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", tok, c2.request("c2", 1, 1, opTwo)), 200, "")
 	if has, err := e.Client(tok).Has(context.Background(), []string{commit1.String(), commit2.String()}); err != nil || !has[0] || !has[1] {
 		t.Fatalf("has = %v, %v", has, err)
+	}
+}
+
+func TestAnOpInTheBucketWinsOverAnInlineOpOfTheSameId(t *testing.T) {
+	t.Parallel()
+	e := smallEnv(t)
+	e.want(e.claim("ws1", 1, repoText), 200, "")
+	tok := e.nodeGrant("ws1", 1)
+	cl := e.Client(tok)
+	ctx := context.Background()
+	if err := cl.PutOp(ctx, "operations", opOne, []byte("bucket")); err != nil {
+		t.Fatal(err)
+	}
+	c := &smallChain{}
+	c.op("operations", opOne, []byte("inline"))
+	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", tok, c.request("c1", 1, 0, opOne)), 200, "")
+	for range 2 {
+		if got, err := cl.Op(ctx, "operations", opOne); err != nil || string(got) != "bucket" {
+			t.Fatalf("op = %q, %v", got, err)
+		}
 	}
 }

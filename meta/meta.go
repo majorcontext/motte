@@ -157,7 +157,8 @@ type Retired struct {
 	DeletingAt time.Time
 }
 
-// Manifest is the stored pack manifest of a repo. The store keeps Body as opaque bytes. Generation starts at 1.
+// Manifest is the stored pack manifest of a repo. The store keeps Body as opaque bytes. Generation starts at 1. A repo
+// that has only bodies that no pack holds has Generation 0, no Body and Pending above 0.
 type Manifest struct {
 	Generation int64
 	Body       []byte

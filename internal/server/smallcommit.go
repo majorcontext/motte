@@ -70,10 +70,12 @@ func (s *Server) checkSmall(r *http.Request, c call, req api.CommitSmallRequest,
 	inBody := map[gitpack.SHA]bool{}
 	ops := map[string]bool{}
 	var refs []gitpack.SHA
+	end := 0
 	for _, it := range req.Items {
-		if it.Offset < 0 || it.Length < 0 || it.Offset > len(data) || it.Length > len(data)-it.Offset {
+		if it.Offset < end || it.Length < 0 || it.Offset > len(data) || it.Length > len(data)-it.Offset {
 			return nil, nil, store.ErrInvalid
 		}
+		end = it.Offset + it.Length
 		raw := data[it.Offset : it.Offset+it.Length]
 		start := len(stored)
 		switch {

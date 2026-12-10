@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"io"
 
 	"go.majorcontext.com/motte/internal/gitpack"
@@ -137,13 +138,16 @@ func (s *Service) GetOpIn(ctx context.Context, repo Repo, ws string, kind OpKind
 	}()
 	data, err := s.GetOp(ctx, ws, kind, id)
 	in := <-got
+	if err == nil {
+		return data, nil
+	}
 	if in.err == nil && len(in.view.Hits) > 0 {
 		return in.view.Hits[0].Data, nil
 	}
-	if in.err != nil && err != nil {
+	if in.err != nil && errors.Is(err, ErrNotFound) {
 		return nil, in.err
 	}
-	return data, err
+	return nil, err
 }
 
 func References(t gitpack.Type, data []byte) ([]gitpack.SHA, error) {

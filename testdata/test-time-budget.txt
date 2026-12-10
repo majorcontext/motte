@@ -48,15 +48,15 @@ calibrate 0.037
 # The repair tests start five: a damaged block in the middle of a search, a malformed state on a quiet ref and before a move, a repair that another server finished first, and a late repair after a delta over the damaged base.
 # The upstream tip test starts one search server.
 # The history mark contract runs on four backends: 4 servers, and the fake D1 proxy of its d1 run: 1 server.
-# The small commit contract tests start 10 servers on SQLite and PostgreSQL, and the route matrix server turns the switch on: 11 servers.
-count internal/server servers 276
+# The small commit contract tests start 11 servers on SQLite and PostgreSQL, and the route matrix server turns the switch on: 12 servers.
+count internal/server servers 277
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
 # The search index job test of a move that publishes runs on PostgreSQL too: 1 schema.
 # The history mark contract runs on PostgreSQL too: 1 schema.
-# The small commit contract tests run 9 cases on PostgreSQL: 9 schemas.
-count internal/server schemas 105
+# The small commit contract tests run 10 cases on PostgreSQL: 10 schemas.
+count internal/server schemas 106
 count internal/server processes 17
 # The git interop tests have a package of their own, with the counts that they had in internal/server and one more process for its PostgreSQL cluster.
 # TestGitOnNativeLayers runs 5 git cases on a SQLite server that writes native layers: 5 servers and 47 git processes.

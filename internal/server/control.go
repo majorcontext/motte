@@ -176,10 +176,11 @@ func (s *Server) namedRepos(ctx context.Context, v access.Visible) ([]listedRepo
 				continue
 			}
 			if repo.Prefix != repos.Prefix {
-				switch _, err := s.index.Manifest(ctx, name); {
-				case err == nil:
+				m, err := s.index.Manifest(ctx, name)
+				switch {
+				case err == nil && m.Generation > 0:
 					out = append(out, importedListed(name))
-				case !errors.Is(err, meta.ErrNotFound):
+				case err != nil && !errors.Is(err, meta.ErrNotFound):
 					return nil, err
 				}
 				continue
