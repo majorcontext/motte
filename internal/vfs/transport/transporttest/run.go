@@ -125,7 +125,8 @@ func Run(t *testing.T, newTransport func(t *testing.T) transport.Transport) {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			att, err := newTransport(t).Attach(ctx, NewWorkspace(t, baseLeaves))
+			w := NewWorkspace(t, baseLeaves)
+			att, err := newTransport(t).Attach(ctx, w)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -137,6 +138,11 @@ func Run(t *testing.T, newTransport func(t *testing.T) transport.Transport) {
 					t.Errorf("second detach: %v", err)
 				}
 			})
+			defer func() {
+				if t.Failed() {
+					dumpMountState(t, w.StateDir, w.Target)
+				}
+			}()
 			e := env{v: viewOf(t, att), att: att}
 			dirty := render(t, att)
 			if dirty != "" {
@@ -538,5 +544,5 @@ func NewWorkspace(t *testing.T, leaves map[string]string) transport.Workspace {
 	}
 	ms.root = encode(root)
 	state := t.TempDir()
-	return transport.Workspace{Cache: c, Base: gitpack.Hash(gitpack.Commit, []byte("commit")), StateDir: filepath.Join(state, "vol"), Target: filepath.Join(state, "target"), UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}
+	return transport.Workspace{Cache: c, Base: gitpack.Hash(gitpack.Commit, []byte("commit")), StateDir: filepath.Join(state, "vol"), Target: filepath.Join(state, "target"), UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), Telemetry: capturedTelemetry(t)}
 }
