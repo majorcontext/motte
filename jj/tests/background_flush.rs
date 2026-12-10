@@ -6,6 +6,19 @@ use std::time::{Duration, Instant};
 
 use common::{FakeDaemon, Fixture, Workspace};
 
+thread_local! {
+    static CHILD_STDERR: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What the background command printed, for the message of a wait that gave up.
+fn child_said() -> String {
+    CHILD_STDERR
+        .with(|p| p.borrow().clone())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default()
+}
+
 fn files() -> BTreeMap<&'static str, &'static str> {
     [("a", "1"), ("b", "2")].into()
 }
@@ -25,7 +38,11 @@ fn started() -> (Fixture, Workspace) {
 fn until(f: &Fixture, what: &str, done: impl Fn(&common::State) -> bool) {
     let give_up = Instant::now() + Duration::from_secs(15);
     while !done(&f.daemon.state.lock().unwrap()) {
-        assert!(Instant::now() < give_up, "never: {what}");
+        assert!(
+            Instant::now() < give_up,
+            "never: {what}; the command said: {}",
+            child_said()
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -34,7 +51,10 @@ fn describe(f: &Fixture, ws: &Workspace, extra: &[&str]) -> std::process::Child 
     let mut args = extra.to_vec();
     args.extend(["describe", "-m", "x"]);
     let mut cmd = f.command(&ws.mount, &args, &[]);
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let err = ws.mount.with_extension("describe.err");
+    cmd.stdout(Stdio::null())
+        .stderr(std::fs::File::create(&err).unwrap());
+    CHILD_STDERR.with(|p| *p.borrow_mut() = Some(err));
     cmd.spawn().unwrap()
 }
 
@@ -104,7 +124,11 @@ fn marked_op(ws: &Workspace) -> String {
         }) {
             return op;
         }
-        assert!(Instant::now() < give_up, "no marker");
+        assert!(
+            Instant::now() < give_up,
+            "no marker; the command said: {}",
+            child_said()
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
 }
