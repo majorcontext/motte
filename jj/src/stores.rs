@@ -44,12 +44,11 @@ fn unstored_closure(
             root_commit_id: CommitId::from_bytes(&[0; 20]),
         },
     );
-    let flushed = flushed_set(ctx, repo);
     let root = store.root_operation_id().clone();
     let (mut seen, mut out, mut todo) = (HashSet::new(), Vec::new(), vec![head.clone()]);
     while let Some(id) = todo.pop() {
         let hex = id.hex();
-        if id == root || flushed.contains(&hex) || !seen.insert(hex.clone()) {
+        if id == root || is_flushed(ctx, repo, &hex) || !seen.insert(hex.clone()) {
             continue;
         }
         let op = match pollster::block_on(store.read_operation(&id)) {
@@ -356,6 +355,7 @@ impl MotteOpStore {
             return Ok(());
         };
         let (marker, held) = write_pending(repo, &id).map_err(|e| other(e.to_string()))?;
+        note_written(&self.4, repo, &id);
         self.4
             .unswapped
             .lock()
@@ -692,10 +692,9 @@ pub fn drain_legacy(
         remove_legacy(repo).map_err(local)?;
         return Ok(None);
     }
-    let flushed = flushed_set(ctl.context(), repo);
     for head in &heads {
         let held = repo.join("op_store").join("operations").join(head).exists();
-        if !held && !flushed.contains(head) {
+        if !held && !is_flushed(ctl.context(), repo, head) {
             return Err(StoreError::Local(format!(
                 "the legacy unsynced operation {head} is in no op store: pass --op with the operation of the workspace record to rebuild"
             )));
@@ -1356,23 +1355,82 @@ pub fn read_heads(repo: &Path) -> Result<Vec<String>, StoreError> {
 /// The ops of this op log that an earlier flush uploaded, one ID per line under the repo dir.
 pub const FLUSHED_FILE: &str = "motte_flushed";
 
+/// The bytes of the flushed file that one read takes, from its end.
+const FLUSHED_CHUNK: u64 = 64 * 1024;
+
+/// The length of a line of the flushed file: an operation ID of 128 hexadecimal digits and a
+/// newline.
+const FLUSHED_LINE: u64 = 129;
+
 fn with_flushed<T>(
     ctx: &CommandContext,
     repo_path: &Path,
-    f: impl FnOnce(&mut HashSet<String>) -> T,
+    f: impl FnOnce(&mut crate::context::Flushed) -> T,
 ) -> T {
-    let mut cache = ctx.flushed.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.as_ref().is_none_or(|(path, _)| path != repo_path) {
-        let text = std::fs::read_to_string(repo_path.join(FLUSHED_FILE)).unwrap_or_default();
-        ctx.note_flushed(text.lines().count() as u64);
-        let set: HashSet<String> = text.lines().map(str::to_owned).collect();
-        *cache = Some((repo_path.to_owned(), set));
+    let mut state = ctx.flushed.lock().unwrap_or_else(|e| e.into_inner());
+    if state.repo.as_deref() != Some(repo_path) {
+        let len = std::fs::metadata(repo_path.join(FLUSHED_FILE)).map_or(0, |m| m.len());
+        ctx.note_flushed(len.div_ceil(FLUSHED_LINE));
+        *state = crate::context::Flushed {
+            repo: Some(repo_path.to_owned()),
+            ..Default::default()
+        };
     }
-    f(&mut cache.as_mut().expect("loaded above").1)
+    f(&mut state)
 }
 
-pub fn flushed_set(ctx: &CommandContext, repo_path: &Path) -> HashSet<String> {
-    with_flushed(ctx, repo_path, |set| set.clone())
+/// Whether a line of the file is `id`, reading the file from its end in chunks. A chunk reaches
+/// back over the length of a line, so that a line that crosses a chunk boundary is whole in one
+/// of them. A line that the flush wrote last is the first found, and only an ID that the file does
+/// not list reads all of it.
+fn file_lists(path: &Path, id: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let needle = format!("\n{id}\n");
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let mut end = len;
+    while end > 0 {
+        let start = end.saturating_sub(FLUSHED_CHUNK);
+        let from = start.saturating_sub(needle.len() as u64);
+        let mut buf = vec![0; (end - from) as usize];
+        if file.seek(SeekFrom::Start(from)).is_err() || file.read_exact(&mut buf).is_err() {
+            return false;
+        }
+        let mut text = String::new();
+        if from == 0 {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&buf));
+        if text.contains(needle.as_str()) {
+            return true;
+        }
+        end = start;
+    }
+    false
+}
+
+/// Whether the flushed file lists `id`, or this command appended it. An operation that this
+/// command wrote is not listed, so the answer for it does not read the file.
+pub fn is_flushed(ctx: &CommandContext, repo_path: &Path, id: &str) -> bool {
+    let needle = format!("\n{id}\n");
+    let written = with_flushed(ctx, repo_path, |state| {
+        if state.appended.contains(&needle) {
+            return Some(true);
+        }
+        state.written.contains(id).then_some(false)
+    });
+    written.unwrap_or_else(|| file_lists(&repo_path.join(FLUSHED_FILE), id))
+}
+
+/// Notes that this command wrote operation `id`, which no flushed file lists yet.
+fn note_written(ctx: &CommandContext, repo_path: &Path, id: &str) {
+    with_flushed(ctx, repo_path, |state| {
+        state.written.insert(id.to_owned());
+    });
 }
 
 const PUT_PARALLEL: usize = 8;
@@ -1431,8 +1489,9 @@ pub fn put_ops(
         .open(repo_path.join(FLUSHED_FILE))
         .and_then(|mut f| std::io::Write::write_all(&mut f, sent.as_bytes()))
         .map_err(|e| StoreError::Local(format!("cannot list the uploaded operations: {e}")))?;
-    with_flushed(ctl.context(), repo_path, |set| {
-        set.extend(pending.iter().map(|(op, _)| op.clone()));
+    with_flushed(ctl.context(), repo_path, |state| {
+        state.appended.push('\n');
+        state.appended.push_str(&sent);
     });
     Ok(())
 }
@@ -1622,37 +1681,62 @@ mod restore_list_tests {
     }
 
     #[test]
-    fn the_flushed_file_is_read_once() {
+    fn a_line_of_the_flushed_file_is_found_across_chunks() {
         let (ctx, _guard) = crate::context::begin();
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(FLUSHED_FILE);
-        std::fs::write(&file, "a").unwrap();
-        flushed_set(&ctx, dir.path());
-        std::fs::write(&file, "b").unwrap();
-        assert!(flushed_set(&ctx, dir.path()).contains("a"));
+        let id = |i: u64| format!("{i:0128x}");
+        let text: String = (0..3000).map(|i| format!("{}\n", id(i))).collect();
+        std::fs::write(dir.path().join(FLUSHED_FILE), &text).unwrap();
+        assert!(text.len() as u64 > 4 * FLUSHED_CHUNK);
+        for i in 0..3000 {
+            assert!(is_flushed(&ctx, dir.path(), &id(i)), "{i}");
+        }
+        assert!(!is_flushed(&ctx, dir.path(), &id(3000)));
     }
 
     #[test]
-    fn the_flushed_count_is_the_lines_read_duplicates_included() {
+    fn only_a_whole_line_that_ends_in_a_newline_matches() {
         let (ctx, _guard) = crate::context::begin();
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(FLUSHED_FILE), "a\nb\na\n").unwrap();
-        flushed_set(&ctx, dir.path());
+        let file = dir.path().join(FLUSHED_FILE);
+        std::fs::write(&file, "abc\nxyz\nlas").unwrap();
+        assert!(is_flushed(&ctx, dir.path(), "abc") && is_flushed(&ctx, dir.path(), "xyz"));
+        assert!(!is_flushed(&ctx, dir.path(), "ab") && !is_flushed(&ctx, dir.path(), "bc"));
+        assert!(!is_flushed(&ctx, dir.path(), "las") && !is_flushed(&ctx, dir.path(), ""));
+        std::fs::write(&file, "abc\nxyz\nlast\n").unwrap();
+        assert!(is_flushed(&ctx, dir.path(), "last") && !is_flushed(&ctx, dir.path(), "las"));
+    }
+
+    #[test]
+    fn the_flushed_count_is_the_length_over_a_line_duplicates_included() {
+        let (ctx, _guard) = crate::context::begin();
+        let dir = tempfile::tempdir().unwrap();
+        let line = format!("{:0>128}\n", "a");
+        std::fs::write(dir.path().join(FLUSHED_FILE), line.repeat(3)).unwrap();
+        is_flushed(&ctx, dir.path(), "a");
         assert_eq!(ctx.flushed_lines(), Some(3));
+    }
+
+    #[test]
+    fn an_operation_that_the_command_wrote_is_not_found_in_the_file() {
+        let (ctx, _guard) = crate::context::begin();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FLUSHED_FILE), "a\n").unwrap();
+        note_written(&ctx, dir.path(), "a");
+        assert!(!is_flushed(&ctx, dir.path(), "a"));
     }
 
     #[test]
     fn the_flushed_file_is_read_again_by_the_next_command() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(FLUSHED_FILE);
-        std::fs::write(&file, "a").unwrap();
+        std::fs::write(&file, "a\n").unwrap();
         let (first, first_guard) = crate::context::begin();
-        flushed_set(&first, dir.path());
+        is_flushed(&first, dir.path(), "a");
         drop(first_guard);
-        std::fs::write(&file, "b").unwrap();
+        std::fs::write(&file, "b\n").unwrap();
         let (second, _guard) = crate::context::begin();
-        let set = flushed_set(&second, dir.path());
-        assert!(set.contains("b") && !set.contains("a"));
+        assert!(is_flushed(&second, dir.path(), "b") && !is_flushed(&second, dir.path(), "a"));
     }
 }
 

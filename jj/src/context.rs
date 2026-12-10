@@ -202,6 +202,15 @@ pub fn step(label: &'static str, detail: impl Into<String>) -> Step {
 
 type OpHeads = BTreeMap<PathBuf, (i64, Vec<String>)>;
 
+/// What a command knows of the flushed file besides its contents: the lines that it appended to the
+/// file itself, each after a newline, and the operations that it wrote, which no file lists yet.
+#[derive(Default)]
+pub(crate) struct Flushed {
+    pub(crate) repo: Option<PathBuf>,
+    pub(crate) appended: String,
+    pub(crate) written: HashSet<String>,
+}
+
 #[derive(Default)]
 pub struct CommandContext {
     pub(crate) deferred: Mutex<BTreeMap<PathBuf, Batch>>,
@@ -211,7 +220,7 @@ pub struct CommandContext {
     pub(crate) last_opheads: Mutex<OpHeads>,
     pub(crate) loaded: Mutex<OpHeads>,
     pub(crate) unswapped: Mutex<Vec<Pending>>,
-    pub(crate) flushed: Mutex<Option<(PathBuf, HashSet<String>)>>,
+    pub(crate) flushed: Mutex<Flushed>,
     pub(crate) local_only: AtomicBool,
     pub(crate) warned_local_only: AtomicBool,
     pub(crate) trace: OnceLock<State>,
