@@ -413,8 +413,17 @@ func (s *Service) readRuns(ctx context.Context, key, ckey string, need []int, sp
 	return g.Wait()
 }
 
+// readIndexRuns reads a warm layer below warmMax whole, as block does on a miss: the blocks that it would read here
+// leave block no miss, so a walk would read a few blocks for each batch of its read ahead.
 func (s *Service) readIndexRuns(ctx context.Context, h *layerH, l *dirLayer, names []midx.SHA) error {
-	return s.readBlocks(ctx, h, l, s.spans(ctx, l, l.dir.BlocksFor(names)))
+	need := l.dir.BlocksFor(names)
+	if warm(ctx) && int64(l.dir.N)*midx.RecordSize <= s.warmMax && slices.ContainsFunc(need, func(b int) bool {
+		_, ok := s.cachedBlock(blockKey{h.key, b})
+		return !ok
+	}) {
+		return s.warmLayer(ctx, h, l)
+	}
+	return s.readBlocks(ctx, h, l, s.spans(ctx, l, need))
 }
 
 func (s *Service) readBlocks(ctx context.Context, h *layerH, l *dirLayer, need []int) error {

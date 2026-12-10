@@ -1,8 +1,10 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"slices"
 	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
@@ -286,4 +288,15 @@ func LayerClasses(s *Service, repo Repo) ([]string, error) {
 		out = append(out, l.Class)
 	}
 	return out, err
+}
+
+func PlaceWarmForTest(ctx context.Context, s *Service, repo Repo, shas []gitpack.SHA) (int, error) {
+	v, err := s.view(ctx, repo)
+	if err != nil {
+		return 0, err
+	}
+	sorted := slices.Clone(shas)
+	slices.SortFunc(sorted, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
+	found, _, err := v.placeNamed(withWarm(ctx), sorted, false)
+	return len(found), err
 }

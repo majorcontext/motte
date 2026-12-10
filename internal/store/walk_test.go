@@ -276,6 +276,16 @@ func TestCommitWalksOverAMergedLayer(t *testing.T) {
 			t.Fatalf("a walk of 999 commits made %d reads of the records of a merged layer of 8 blocks, want 1 to 3: a layer above the warm bound must be read in spans of 4 blocks, not a block for each miss", n)
 		}
 	})
+	t.Run("a warm lookup of names in a layer below the warm bound reads the layer whole", func(t *testing.T) {
+		reads := &markedReads{Store: w.mem, reads: map[string][2]int{}}
+		svc := store.New(reads, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithWarmChunkBlocks(64), store.WithRunGapBlocks(0))
+		if n, err := store.PlaceWarmForTest(t.Context(), svc, repo, []gitpack.SHA{shas[0], shas[300], shas[600], shas[900]}); err != nil || n != 4 {
+			t.Fatalf("placed %d of 4 names: %v", n, err)
+		}
+		if n := reads.reads[".midx"][0]; n != 2 {
+			t.Fatalf("a warm lookup of 4 names made %d reads of a merged layer of 8 blocks, want 2 (its head and its records): a batch must read a layer below the warm bound whole, as a single lookup does", n)
+		}
+	})
 }
 
 type gaugeBucket struct {
