@@ -9,6 +9,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"io"
 	"slices"
+	"strings"
 	"unsafe"
 
 	"go.majorcontext.com/motte/internal/gitpack"
@@ -46,9 +47,10 @@ type nativeNeed struct{ n int64 }
 func (nativeNeed) Error() string { return "store: a native load needs more of its budget" }
 
 func (s *Service) loadNative(ctx context.Context, key string, e midx.Entry) (*layerH, int, func(), error) {
+	prefix := strings.TrimSuffix(key, "/"+e.Key)
 	sum, err := hex.DecodeString(e.TrailerSum)
 	if err != nil || len(sum) != 32 || e.Size <= 0 {
-		s.nst.corruptions.Add(1)
+		s.corrupt(prefix)
 		return nil, 0, nil, midx.ErrCorrupt
 	}
 	src := nativeSource{&packReader{svc: s, st: s.st, key: key, size: e.Size}}
@@ -79,7 +81,7 @@ func (s *Service) loadNative(ctx context.Context, key string, e midx.Entry) (*la
 			continue
 		}
 		if err == nil && p.Count() != e.Objects {
-			s.nst.corruptions.Add(1)
+			s.corrupt(prefix)
 			err = midx.ErrCorrupt
 		}
 		if err == nil {
@@ -87,7 +89,7 @@ func (s *Service) loadNative(ctx context.Context, key string, e midx.Entry) (*la
 		}
 		if err != nil {
 			release()
-			return nil, 0, nil, s.nativeErr(err)
+			return nil, 0, nil, s.nativeErr(prefix, err)
 		}
 		h := &layerH{key: key, entry: e}
 		h.nl.p = p
@@ -115,7 +117,7 @@ func (l *nativeLayer) absent(ctx context.Context, at layerAt, names []gitpack.SH
 		chunk := names[:min(hasChunk, len(names))]
 		fs, err := npack.Layers{l.p}.EntryMany(ctx, chunk)
 		if err != nil {
-			return nil, at.v.s.nativeErr(err)
+			return nil, at.v.s.nativeErr(at.v.prefix, err)
 		}
 		for j, sha := range chunk {
 			if !fs[j].OK {
@@ -130,20 +132,20 @@ func (l *nativeLayer) absent(ctx context.Context, at layerAt, names []gitpack.SH
 func (l *nativeLayer) find(ctx context.Context, at layerAt, sha gitpack.SHA) (object, bool, error) {
 	e, ok, err := l.p.Lookup(ctx, sha)
 	if err != nil || !ok {
-		return nil, false, at.v.s.nativeErr(err)
+		return nil, false, at.v.s.nativeErr(at.v.prefix, err)
 	}
 	return &nativeObject{ctx: ctx, at: at, p: l.p, e: e}, true, nil
 }
 
-func (l *nativeLayer) stat(ctx context.Context, s *Service, names []gitpack.SHA) ([]npack.Stat, error) {
+func (l *nativeLayer) stat(ctx context.Context, at layerAt, names []gitpack.SHA) ([]npack.Stat, error) {
 	st, err := npack.Layers{l.p}.StatMany(ctx, names)
-	return st, s.nativeErr(err)
+	return st, at.v.s.nativeErr(at.v.prefix, err)
 }
 
 func (l *nativeLayer) place(ctx context.Context, at layerAt, names []gitpack.SHA, _ bool, out []placed) ([]placed, []gitpack.SHA, []gitpack.SHA, error) {
 	fs, err := npack.Layers{l.p}.EntryMany(ctx, names)
 	if err != nil {
-		return nil, nil, nil, at.v.s.nativeErr(err)
+		return nil, nil, nil, at.v.s.nativeErr(at.v.prefix, err)
 	}
 	var held []gitpack.SHA
 	absent := names[:0]
@@ -162,7 +164,7 @@ func (l *nativeLayer) place(ctx context.Context, at layerAt, names []gitpack.SHA
 }
 
 func (l *nativeLayer) sizes(ctx context.Context, at layerAt, names []gitpack.SHA, out map[gitpack.SHA]int64) ([]gitpack.SHA, bool) {
-	st, err := l.stat(ctx, at.v.s, names)
+	st, err := l.stat(ctx, at, names)
 	if err != nil {
 		return nil, false
 	}
@@ -217,7 +219,7 @@ func (o *nativeObject) get(st *Stats) (gitpack.Type, []byte, error) {
 		err = npack.ErrCorrupt
 	}
 	if err != nil {
-		return 0, nil, o.at.v.s.nativeErr(err)
+		return 0, nil, o.at.v.s.nativeErr(o.at.v.prefix, err)
 	}
 	if o.e.Kind == gitpack.Commit && !o.e.Located {
 		o.uncovered()
@@ -234,7 +236,7 @@ func (o *nativeObject) uncovered() {
 	}
 	g, ok := o.at.v.s.icache.get("cg|" + o.at.v.prefix + "/" + graphID(l))
 	if ok && g.(*npack.Graph).Absent(o.e.OID) {
-		o.at.v.s.nst.corruptions.Add(1)
+		o.at.v.s.corrupt(o.at.v.prefix)
 	}
 }
 
@@ -368,6 +370,9 @@ func (s *Service) putNativeObjects(ctx context.Context, repo Repo, objs []gitpac
 		return nil, false, err
 	}
 	s.nst.writes.Add(1)
+	if p, err := repoPrefix(repo); err == nil {
+		s.nrepo(p).writes.Add(1)
+	}
 	s.nst.writeObjects.Add(int64(len(objs)))
 	s.nst.writeBytes.Add(info.Length)
 	return names, true, nil
@@ -375,6 +380,9 @@ func (s *Service) putNativeObjects(ctx context.Context, repo Repo, objs []gitpac
 
 func (s *Service) toGit(repo Repo, reason int) ([]gitpack.SHA, bool, error) {
 	s.nst.fallbacks[reason].Add(1)
+	if p, err := repoPrefix(repo); err == nil {
+		s.nrepo(p).fallbacks[reason].Add(1)
+	}
 	s.logger.Debug("store: a native write goes to git", "repo", repo.String(), "reason", NativeFallbackReasons[reason])
 	return nil, false, nil
 }
@@ -496,7 +504,7 @@ func (s *Service) nativeGraph(ctx context.Context, prefix string, e midx.Entry) 
 		n := readBudgetFactor * (size + 1)
 		switch {
 		case size != e.GraphSize || size <= 0:
-			s.nst.corruptions.Add(1)
+			s.corrupt(prefix)
 			return nil, midx.ErrCorruptGraph
 		case n > s.readBudget:
 			return nil, fmt.Errorf("%w: the graph needs more than the read budget", ErrNotFound)
@@ -512,11 +520,11 @@ func (s *Service) nativeGraph(ctx context.Context, prefix string, e midx.Entry) 
 		}
 		g, err := h.nl.p.ParseGraph(data)
 		if err != nil || int64(len(data)) != size {
-			s.nst.corruptions.Add(1)
+			s.corrupt(prefix)
 			return nil, midx.ErrCorruptGraph
 		}
 		if g.LocationsDamaged() || g.OmittedDamaged() {
-			s.nst.corruptions.Add(1)
+			s.corrupt(prefix)
 		}
 		s.idxBytes.Add(size)
 		s.icache.put(ck, g, cap(data)+int(unsafe.Sizeof(npack.Graph{})))

@@ -58,7 +58,7 @@ const (
 // doubt goes to the directory of the same layer.
 func (v *view) located(ctx context.Context, i int, h *layerH, sha gitpack.SHA) (npack.Entry, lookup, error) {
 	if may, err := h.nl.p.MayHold(ctx, sha); err != nil || !may {
-		return npack.Entry{}, lookDirectory, v.s.nativeErr(err)
+		return npack.Entry{}, lookDirectory, v.s.nativeErr(v.prefix, err)
 	}
 	g, err := v.s.nativeGraph(ctx, v.prefix, v.layers[i])
 	switch {
@@ -117,7 +117,7 @@ func (o *nativeObject) locatedBody(rec []byte) ([]byte, error) {
 	if !errors.Is(err, npack.ErrLocation) {
 		return d, err
 	}
-	o.at.v.s.nst.corruptions.Add(1)
+	o.at.v.s.corrupt(o.at.v.prefix)
 	o.at.v.walk.miss(o.at.i, o.e.OID)
 	return nil, errRelocate
 }

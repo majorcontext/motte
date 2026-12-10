@@ -381,12 +381,9 @@ func (s *Server) registerNativeMetrics() {
 	counter := func(name, help string, l prometheus.Labels, f func(store.NativeStats) int64) {
 		s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: name, Help: help, ConstLabels: l}, func() float64 { return float64(f(s.objects.NativeStats())) }))
 	}
-	counter("motte_native_writes_total", "Writes that stored a native layer.", nil, func(n store.NativeStats) int64 { return n.Writes })
+	s.registry.MustRegister(newNativeRepos(s.objects))
 	counter("motte_native_write_objects_total", "Objects of the writes that stored a native layer.", nil, func(n store.NativeStats) int64 { return n.WriteObjects })
 	counter("motte_native_write_bytes_total", "Bytes of the native files that writes stored.", nil, func(n store.NativeStats) int64 { return n.WriteBytes })
-	for i, reason := range store.NativeFallbackReasons {
-		counter("motte_native_write_fallbacks_total", "Writes of a repository with native writes on that stored a git pack, by reason.", prometheus.Labels{"reason": reason}, func(n store.NativeStats) int64 { return n.Fallbacks[i] })
-	}
 	counter("motte_native_record_reads_total", "Reads of a whole native record of an object, by source: the read-ahead buffer of the request or a read of the record.", prometheus.Labels{"source": "ahead"}, func(n store.NativeStats) int64 { return n.AheadReads })
 	counter("motte_native_record_reads_total", "Reads of a whole native record of an object, by source: the read-ahead buffer of the request or a read of the record.", prometheus.Labels{"source": "body"}, func(n store.NativeStats) int64 { return n.BodyReads })
 	counter("motte_native_prefetch_skipped_total", "Native entries that a read ahead left out for its bound on bytes.", nil, func(n store.NativeStats) int64 { return n.AheadSkipped })
@@ -402,7 +399,6 @@ func (s *Server) registerNativeMetrics() {
 	hcounter("motte_history_busy_total", "History pack builds that answered 503 vcs_busy: no slot, or a newest commit that passes the bounds of a build.", func(h store.HistoryStats) int64 { return h.Busy })
 	hcounter("motte_history_cut_total", "History pack answers that the bounds cut from the oldest end.", func(h store.HistoryStats) int64 { return h.Cut })
 	hcounter("motte_history_trees_alone_total", "Trees that a history plan read alone, because the prefetch of their slice no longer held them.", func(h store.HistoryStats) int64 { return h.Alone })
-	counter("motte_native_corruption_detections_total", "Damage that a read of a native layer found: a record, a missing chunk, the trailer or count of a file, or its graph region.", nil, func(n store.NativeStats) int64 { return n.Corruptions })
 }
 
 // Settle waits until the background work on commit walks that earlier requests started has ended.

@@ -212,8 +212,8 @@ func gitNativeMetrics(t *testing.T, on servertest.Backend) {
 	}
 	text, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	for re, n := range map[string]int{`motte_native_writes_total [1-9]\d*`: 1, `motte_native_copy_objects_total [1-9]\d*`: 1, `motte_native_record_reads_total\{source="(ahead|body)"\} \d+`: 2,
-		`motte_native_corruption_detections_total 0`: 1, `motte_native_write_fallbacks_total\{reason="(objects|budget|load|cap)"\} 0`: 4} {
+	for re, n := range map[string]int{`motte_native_writes_total\{repo="[^"]+"\} [1-9]\d*`: 1, `motte_native_copy_objects_total [1-9]\d*`: 1, `motte_native_record_reads_total\{source="(ahead|body)"\} \d+`: 2,
+		`motte_native_corruption_detections_total\{repo="[^"]+"\} 0`: 1, `motte_native_write_fallbacks_total\{reason="(objects|budget|load|cap)",repo="[^"]+"\} 0`: 4, `motte_native_tail_bytes\{repo="[^"]+"\} \d+`: 1} {
 		if got := len(regexp.MustCompile(`(?m)^`+re+`$`).FindAll(text, -1)); got != n {
 			t.Errorf("metrics have %d lines %s, want %d", got, re, n)
 		}

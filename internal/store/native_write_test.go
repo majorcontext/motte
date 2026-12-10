@@ -116,6 +116,18 @@ func TestTheNativeCapHoldsForConcurrentWriters(t *testing.T) {
 	if a.Writes+b.Writes != 1 || a.Fallbacks[3]+b.Fallbacks[3] != 1 || store.NativeFallbackReasons[3] != "cap" {
 		t.Errorf("native writes %d and cap fallbacks %d, want 1 and 1", a.Writes+b.Writes, a.Fallbacks[3]+b.Fallbacks[3])
 	}
+	var writes, caps int64
+	for _, svc := range svcs {
+		for _, r := range svc.NativeRepos() {
+			if r.Repo != repo.String() {
+				t.Errorf("native counters of %q, want %q", r.Repo, repo)
+			}
+			writes, caps = writes+r.Writes, caps+r.Fallbacks[3]
+		}
+	}
+	if writes != 1 || caps != 1 {
+		t.Errorf("native writes %d and cap fallbacks %d of the repository, want 1 and 1", writes, caps)
+	}
 	conflicts := svcs[0].MaintStats().ManifestConflicts[0] + svcs[1].MaintStats().ManifestConflicts[0]
 	retired, err := w.meta.RetiredFiles(t.Context(), repo.String(), w.clock.Now(), time.Time{}, 10)
 	if err != nil || conflicts < 1 || len(retired) != 1 || !strings.HasSuffix(retired[0].Key, ".npack") {

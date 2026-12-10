@@ -50,6 +50,7 @@ type objects interface {
 	CacheStats() store.CacheStats
 	MaintStats() store.MaintStats
 	NativeStats() store.NativeStats
+	NativeRepos() []store.NativeRepoStats
 	CachedOp(ctx context.Context, ws string, kind store.OpKind, id string) (data []byte, release func(), err error)
 	GetOp(ctx context.Context, ws string, kind store.OpKind, id string) ([]byte, error)
 	GetOpIn(ctx context.Context, repo store.Repo, ws string, kind store.OpKind, id string) ([]byte, error)

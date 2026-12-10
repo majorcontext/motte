@@ -115,6 +115,12 @@ func TestADamagedNativeLayerIsABarrier(t *testing.T) {
 	if n := nativeLayers(w.manifest()); n != 3 || w.svc.NativeStats().Corruptions != 1 {
 		t.Errorf("%d native layers, %d corruptions; want the 3 layers kept and the damage counted once", n, w.svc.NativeStats().Corruptions)
 	}
+	if rs := w.svc.NativeRepos(); len(rs) != 1 || rs[0].Repo != repo.String() || rs[0].Corruptions != 1 {
+		t.Errorf("native counters by repository %+v, want the damage counted once for the repository", rs)
+	}
+	if store.ForgetRepo(w.svc, repo); len(w.svc.NativeRepos()) != 0 {
+		t.Errorf("a forgotten repository keeps its native counters: %+v", w.svc.NativeRepos())
+	}
 	if _, d, err := w.cold().Get(t.Context(), repo, gitpack.Hash(recipe.Type, recipe.Data)); err != nil || string(d) != string(recipe.Data) {
 		t.Errorf("the object whose later chunk is in the oldest layer: %v", err)
 	}

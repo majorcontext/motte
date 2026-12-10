@@ -275,7 +275,7 @@ func (r *Reader) copyNative(ctx context.Context, o copyPlace, e npack.Entry, run
 	}
 	body, err := npack.DecodeRecord(e, d[o.off-run.start:o.off+int64(e.Stored)-run.start])
 	if err != nil {
-		r.v.s.nst.corruptions.Add(1)
+		r.v.s.corrupt(r.v.prefix)
 		*fallback = append(*fallback, o.sha)
 		return nil
 	}

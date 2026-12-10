@@ -56,7 +56,7 @@ type maintStats struct {
 	tailAsync, tailInline                     atomic.Int64
 	mu                                        sync.Mutex
 	layers                                    map[string]int
-	native                                    map[string]int
+	native                                    map[string]nativeTail
 	reported                                  map[string]bool
 	keptCycle                                 map[string]int
 	walksPruned                               atomic.Int64
@@ -107,9 +107,9 @@ func (s *Service) MaintStats() MaintStats {
 		out.LayersSum += int64(n)
 		out.LayersMax = max(out.LayersMax, int64(n))
 	}
-	for _, n := range st.native {
-		out.NativeLayersSum += int64(n)
-		out.NativeLayersMax = max(out.NativeLayersMax, int64(n))
+	for _, t := range st.native {
+		out.NativeLayersSum += int64(t.layers)
+		out.NativeLayersMax = max(out.NativeLayersMax, int64(t.layers))
 	}
 	return out
 }
@@ -142,17 +142,26 @@ func (s *Service) reportDue(repo Repo, count int, more bool, oldest time.Duratio
 	}
 }
 
+type nativeTail struct {
+	layers int
+	bytes  int64
+}
+
 func (s *Service) seeLayers(repo Repo, layers []midx.Entry) {
-	native := 0
+	var native nativeTail
 	for _, e := range layers {
 		if e.IsNative() {
-			native++
+			native.layers++
+			native.bytes += e.Size
 		}
+	}
+	if p, err := repoPrefix(repo); err == nil && native.layers > 0 {
+		s.nrepo(p)
 	}
 	s.stats.mu.Lock()
 	defer s.stats.mu.Unlock()
 	if s.stats.layers == nil {
-		s.stats.layers, s.stats.native = map[string]int{}, map[string]int{}
+		s.stats.layers, s.stats.native = map[string]int{}, map[string]nativeTail{}
 	}
 	s.stats.layers[repo.String()] = len(layers)
 	s.stats.native[repo.String()] = native

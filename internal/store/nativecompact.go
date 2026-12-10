@@ -135,7 +135,7 @@ func (s *Service) nativeDamage(v *view, i int, err error) error {
 	key := v.prefix + "/" + v.layers[i].Key
 	if _, seen := s.ndamaged.LoadOrStore(key, true); !seen {
 		if !counted {
-			s.nst.corruptions.Add(1)
+			s.corrupt(v.prefix)
 		}
 		s.logger.Error("store: a native layer cannot be compacted; compaction leaves it as it is", "key", key, "err", err)
 	}
