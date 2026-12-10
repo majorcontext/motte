@@ -323,15 +323,20 @@ func (p *historyPlan) diffChunk(ctx context.Context, from int, chunk []gitpack.S
 		}
 	}
 	for len(level) > 0 {
-		var shas []gitpack.SHA
+		names := int64(2*len(level)) * historyLevelNameBytes
+		if err := p.charge(names); err != nil {
+			return err
+		}
+		shas := make([]gitpack.SHA, 0, 2*len(level))
 		for _, pr := range level {
 			shas = append(shas, pr.c, pr.p)
 		}
-		if err := p.readTrees(ctx, shas); err != nil {
+		err := p.readTrees(ctx, shas)
+		p.held -= names
+		if err != nil {
 			return err
 		}
 		var next []treePair
-		var err error
 		seen = map[pairKey]int{}
 		for _, pr := range level {
 			p.pairs++
@@ -453,8 +458,8 @@ func (p *historyPlan) size(sha gitpack.SHA) (int64, bool) {
 
 // readTrees reads the trees of shas that the plan lacks, after a prefetch of a slice of them at a time.
 func (p *historyPlan) readTrees(ctx context.Context, shas []gitpack.SHA) error {
-	var need []gitpack.SHA
-	queued := map[gitpack.SHA]bool{}
+	need := make([]gitpack.SHA, 0, len(shas))
+	queued := make(map[gitpack.SHA]bool, len(shas))
 	for _, sha := range shas {
 		if _, ok := p.trees[sha]; !ok && sha != (gitpack.SHA{}) && !queued[sha] {
 			queued[sha] = true
@@ -464,13 +469,37 @@ func (p *historyPlan) readTrees(ctx context.Context, shas []gitpack.SHA) error {
 	if len(need) < 2 {
 		return p.readTreeSlice(ctx, need, false)
 	}
-	return p.rd.prefetchSlices(ctx, need, historySliceTrees, func(slice []gitpack.SHA) error {
-		return p.readTreeSlice(ctx, slice, true)
-	})
+	for len(need) > 0 {
+		batch := need[:min(len(need), historyPlaceTrees)]
+		need = need[len(batch):]
+		work := int64(len(batch)) * historyPlaceNameBytes
+		if err := p.charge(work); err != nil {
+			return err
+		}
+		err := p.rd.prefetchSlices(ctx, batch, historySliceTrees, func(slice []gitpack.SHA) error {
+			return p.readTreeSlice(ctx, slice, true)
+		})
+		p.held -= work
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // historySliceTrees bounds the trees of one prefetch, so that the read-ahead still holds a slice when the plan reads it.
 const historySliceTrees = 128
+
+// historyLevelNameBytes is the charge of one name of a level while the plan reads its trees. It covers the name in
+// the list of the level, in the list of the names that the plan lacks and in the map that removes repeats.
+const historyLevelNameBytes = 128
+
+// historyPlaceTrees bounds the names of one placement, so the charge of a batch stays small beside the cap of the plan.
+const historyPlaceTrees = 4096
+
+// historyPlaceNameBytes is the charge of one name of a placement batch. It covers a placed value of 200 bytes,
+// doubled while its slice grows, two copies of the name and a native lookup of 150 bytes.
+const historyPlaceNameBytes = 768
 
 func (p *historyPlan) readTreeSlice(ctx context.Context, need []gitpack.SHA, prefetched bool) error {
 	st := statsFrom(ctx)
