@@ -46,8 +46,8 @@ func TestCreateBoundsTheRetryOfAConflict(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			n, url := conflictServer(t, c.conflicts)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
+			watch, stop := context.WithCancel(t.Context())
+			defer stop()
 			client := s3.New(s3.Options{
 				BaseEndpoint: aws.String(url), Region: "us-east-1", UsePathStyle: true,
 				Credentials: credentials.NewStaticCredentialsProvider("k", "s", ""),
@@ -62,21 +62,21 @@ func TestCreateBoundsTheRetryOfAConflict(t *testing.T) {
 			}
 			done := make(chan result, 1)
 			go func() {
-				ok, err := b.Create(ctx, "k", []byte("x"))
+				ok, err := b.Create(t.Context(), "k", []byte("x"))
 				done <- result{ok, err}
-				cancel()
+				stop()
 			}()
 			for i, base := range c.wantBackoff {
-				call := trap.MustWait(ctx)
+				call := trap.MustWait(t.Context())
 				if call.Duration < base/2 || call.Duration > base {
 					t.Errorf("wait %d = %v, want between %v and %v", i, call.Duration, base/2, base)
 				}
-				call.MustRelease(ctx)
-				mock.Advance(call.Duration).MustWait(ctx)
+				call.MustRelease(t.Context())
+				mock.Advance(call.Duration).MustWait(t.Context())
 			}
 			extra := make(chan struct{})
 			go func() {
-				if _, err := trap.Wait(ctx); err == nil {
+				if _, err := trap.Wait(watch); err == nil {
 					close(extra)
 				}
 			}()
