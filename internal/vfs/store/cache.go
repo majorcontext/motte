@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -100,7 +101,7 @@ func (c *Cache) treeBulk(ctx context.Context, sha gitpack.SHA, bulk int) (*Tree,
 			}
 		}
 		c.TreeMisses.Add(1)
-		ts, err := c.Store.TreeBulk(ctx, sha, bulk)
+		ts, err := c.bulkTrees(ctx, sha, bulk)
 		c.Trees.finish(sha, ts, err == nil)
 		if err != nil {
 			return nil, 0, err
@@ -115,6 +116,71 @@ func (c *Cache) treeBulk(ctx context.Context, sha gitpack.SHA, bulk int) (*Tree,
 			}
 		}
 	}
+}
+
+func (c *Cache) bulkTrees(ctx context.Context, root gitpack.SHA, maxEntries int) ([]*Tree, error) {
+	ts, err := c.Store.TreeBulk(ctx, root, maxEntries)
+	if err != nil {
+		return nil, err
+	}
+	if len(ts) == 0 || ts[0].SHA != root {
+		return nil, fmt.Errorf("store: the tree answer for %s does not start with it", root)
+	}
+	for _, t := range ts {
+		if got := gitpack.Hash(gitpack.Tree, EncodeTree(t.Entries)); got == t.SHA {
+			continue
+		}
+		if !c.rawTreeMatches(ctx, t) {
+			return nil, fmt.Errorf("store: the tree answered for %s does not match its object", t.SHA)
+		}
+	}
+	return ts, nil
+}
+
+// rawTreeMatches checks a tree that does not encode to its name, as a tree with unsorted entries or a padded mode does,
+// against the stored bytes of the object, which hash to the name.
+func (c *Cache) rawTreeMatches(ctx context.Context, t *Tree) bool {
+	typ, data, err := c.Store.Object(ctx, t.SHA)
+	if err != nil || typ != gitpack.Tree || gitpack.Hash(gitpack.Tree, data) != t.SHA {
+		return false
+	}
+	type key struct {
+		name string
+		mode uint32
+		sha  gitpack.SHA
+	}
+	want := map[key]int{}
+	for _, e := range t.Entries {
+		want[key{e.Name, uint32(e.Mode), e.SHA}]++
+	}
+	for len(data) > 0 {
+		sp := bytes.IndexByte(data, ' ')
+		if sp < 0 {
+			return false
+		}
+		nul := bytes.IndexByte(data[sp:], 0)
+		if nul < 0 || len(data) < sp+nul+1+len(gitpack.SHA{}) {
+			return false
+		}
+		mode, err := strconv.ParseUint(string(data[:sp]), 8, 32)
+		if err != nil {
+			return false
+		}
+		name := string(data[sp+1 : sp+nul])
+		sha := gitpack.SHA(data[sp+nul+1 : sp+nul+1+len(gitpack.SHA{})])
+		data = data[sp+nul+1+len(gitpack.SHA{}):]
+		k := key{name, uint32(mode), sha}
+		if want[k] == 0 {
+			return false
+		}
+		want[k]--
+	}
+	for _, n := range want {
+		if n != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // AddTree puts a decoded tree in the memory tier.

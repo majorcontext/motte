@@ -432,12 +432,23 @@ func TestACacheStoresTheBlobsOfAStreamAsTheyArriveAndFallsBackToTheBatch(t *test
 type treeStore struct {
 	store.Store
 	trees   map[gitpack.SHA][]*store.Tree
+	raw     map[gitpack.SHA][]byte
+	once    bool
 	reads   atomic.Int64
 	commits atomic.Int64
 }
 
+func (s *treeStore) Object(_ context.Context, sha gitpack.SHA) (gitpack.Type, []byte, error) {
+	if raw, ok := s.raw[sha]; ok {
+		return gitpack.Tree, raw, nil
+	}
+	return 0, nil, errors.New("no object")
+}
+
 func (s *treeStore) TreeBulk(_ context.Context, sha gitpack.SHA, _ int) ([]*store.Tree, error) {
-	s.reads.Add(1)
+	if n := s.reads.Add(1); s.once && n > 1 {
+		return nil, errors.New("the tree was read again")
+	}
 	return s.trees[sha], nil
 }
 
@@ -660,4 +671,81 @@ func TestAMissWithNoSlotLeftStillReturnsAtItsOwnBlob(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestABulkAnswerThatIsWrongIsRefusedAndKeepsNoTree(t *testing.T) {
+	t.Parallel()
+	sub := treeOf("s", 2)
+	rootEntries := []store.Entry{{Name: "d", Mode: 0o40000, SHA: sub.SHA}}
+	root := store.NewTree(gitpack.Hash(gitpack.Tree, store.EncodeTree(rootEntries)), rootEntries)
+	lie := store.NewTree(sub.SHA, treeOf("other", 2).Entries)
+	other := treeOf("x", 1)
+	for name, answer := range map[string][]*store.Tree{
+		"a subtree that does not hash to its name": {root, lie},
+		"a root that does not hash to its name":    {store.NewTree(root.SHA, treeOf("other", 1).Entries), sub},
+		"no tree":                                  nil,
+		"trees of another root":                    {other, root, sub},
+	} {
+		for _, via := range []string{"tree", "prefetch"} {
+			t.Run(name+" through "+via, func(t *testing.T) {
+				t.Parallel()
+				st := &treeStore{trees: map[gitpack.SHA][]*store.Tree{root.SHA: answer}, once: true}
+				c := store.NewCache(st, t.TempDir())
+				var err error
+				if via == "tree" {
+					_, err = c.Tree(t.Context(), root.SHA)
+				} else {
+					_, err = c.PrefetchTrees(t.Context(), root.SHA, 100)
+				}
+				if err == nil || strings.Contains(err.Error(), "read again") {
+					t.Errorf("error = %v, want the answer refused at its first read", err)
+				}
+				for _, tr := range []*store.Tree{root, sub, other} {
+					if c.CachedTree(tr.SHA) != nil {
+						t.Error("a tree of a refused answer is in the cache")
+					}
+				}
+			})
+		}
+	}
+	st := &treeStore{trees: map[gitpack.SHA][]*store.Tree{root.SHA: {root, sub}}}
+	c := store.NewCache(st, t.TempDir())
+	if got, err := c.Tree(t.Context(), root.SHA); err != nil || got != root || c.CachedTree(sub.SHA) != sub {
+		t.Errorf("Tree after the right answer = %v, %v; want the root and the subtree cached", got, err)
+	}
+}
+
+func TestABulkTreeOfStoredBytesThatAreNotCanonicalIsAcceptedWhenTheObjectMatches(t *testing.T) {
+	t.Parallel()
+	blob := gitpack.Hash(gitpack.Blob, []byte("b"))
+	sub := gitpack.Hash(gitpack.Tree, nil)
+	var raw []byte
+	for _, e := range []struct {
+		mode, name string
+		sha        gitpack.SHA
+	}{{"100644", "z", blob}, {"040000", "a", sub}} {
+		raw = append(raw, e.mode+" "+e.name+"\x00"...)
+		raw = append(raw, e.sha[:]...)
+	}
+	name := gitpack.Hash(gitpack.Tree, raw)
+	got := store.NewTree(name, []store.Entry{{Name: "a", Mode: 0o40000, SHA: sub}, {Name: "z", Mode: 0o100644, SHA: blob}})
+	st := &treeStore{trees: map[gitpack.SHA][]*store.Tree{name: {got}}, raw: map[gitpack.SHA][]byte{name: raw}}
+	c := store.NewCache(st, t.TempDir())
+	if tr, err := c.Tree(t.Context(), name); err != nil || tr != got {
+		t.Fatalf("Tree = %v, %v; want the stored tree that has an unsorted order and a padded mode", tr, err)
+	}
+	wrongRaw := bytes.Replace(raw, []byte("100644 z"), []byte("0100644 z"), 1)
+	if bytes.Equal(wrongRaw, raw) {
+		t.Fatal("the fixture did not change")
+	}
+	st = &treeStore{trees: st.trees, raw: map[gitpack.SHA][]byte{name: wrongRaw}, once: true}
+	c = store.NewCache(st, t.TempDir())
+	if _, err := c.Tree(t.Context(), name); err == nil || c.CachedTree(name) != nil {
+		t.Errorf("a tree was accepted whose object bytes do not hash to its name: %v", err)
+	}
+	other := store.NewTree(name, []store.Entry{{Name: "a", Mode: 0o40000, SHA: sub}, {Name: "y", Mode: 0o100644, SHA: blob}})
+	st = &treeStore{trees: map[gitpack.SHA][]*store.Tree{name: {other}}, raw: map[gitpack.SHA][]byte{name: raw}}
+	if _, err := store.NewCache(st, t.TempDir()).Tree(t.Context(), name); err == nil {
+		t.Error("a tree of other entries was accepted because its object exists")
+	}
 }

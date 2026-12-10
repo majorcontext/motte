@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -62,7 +63,7 @@ func TestMaterializeStreamsAFileOverTheMemoryLimit(t *testing.T) {
 func TestMaterializeFlushesBeforeTheMarkerAndWritesNoMarkerOnFailure(t *testing.T) {
 	body := []byte("x")
 	e := store.Entry{Name: "f", Mode: 0o100644, SHA: gitpack.Hash(gitpack.Blob, body), Size: 1}
-	st := oneFile{e: e, body: body}
+	st := oneFile{tree: gitpack.Hash(gitpack.Tree, store.EncodeTree([]store.Entry{e})), e: e, body: body}
 	for _, flushErr := range []error{nil, errors.New("flush failed")} {
 		dir := t.TempDir()
 		dest, marker := filepath.Join(dir, "co"), filepath.Join(dir, "marker")
@@ -121,17 +122,21 @@ func TestMaterializeDoesNotWriteThroughASymlinkOfTheSameCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	link, payload := []byte(outside), []byte("PWNED")
+	es := []store.Entry{
+		{Name: "a", Mode: 0o120000, SHA: gitpack.Hash(gitpack.Blob, link), Size: int64(len(link))},
+		{Name: "a", Mode: 0o100755, SHA: gitpack.Hash(gitpack.Blob, payload), Size: int64(len(payload))},
+	}
 	st := dupTree{
-		tree: gitpack.Hash(gitpack.Tree, []byte("t")),
-		es: []store.Entry{
-			{Name: "a", Mode: 0o120000, SHA: gitpack.Hash(gitpack.Blob, link), Size: int64(len(link))},
-			{Name: "a", Mode: 0o100755, SHA: gitpack.Hash(gitpack.Blob, payload), Size: int64(len(payload))},
-		},
+		tree:  gitpack.Hash(gitpack.Tree, store.EncodeTree(es)),
+		es:    es,
 		blobs: map[gitpack.SHA][]byte{gitpack.Hash(gitpack.Blob, link): link, gitpack.Hash(gitpack.Blob, payload): payload},
 	}
 	err := Materialize(t.Context(), st, gitpack.Hash(gitpack.Commit, []byte("c")), filepath.Join(root, "co"), filepath.Join(root, "marker"), os.Getuid(), os.Getgid())
 	got, _ := os.ReadFile(outside)
 	fi, _ := os.Stat(outside)
+	if err == nil || !strings.Contains(err.Error(), "vfs: write a:") {
+		t.Fatalf("Materialize = %v, want the writer to refuse the second entry of the name", err)
+	}
 	if err == nil || string(got) != "keep" || fi.Mode().Perm() != 0o600 {
 		t.Errorf("Materialize = %v, outside file %q mode %v, want an error and the file unchanged", err, got, fi.Mode().Perm())
 	}

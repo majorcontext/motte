@@ -126,7 +126,7 @@ func (c *Cache) firstTrees(ctx context.Context, root gitpack.SHA, maxEntries int
 			return nil, ctx.Err()
 		}
 	}
-	return c.Store.TreeBulk(ctx, root, maxEntries)
+	return c.bulkTrees(ctx, root, maxEntries)
 }
 
 func (c *Cache) treesCached(ctx context.Context, root gitpack.SHA) bool {
