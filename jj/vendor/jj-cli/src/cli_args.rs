@@ -1,3 +1,4 @@
+// Modified: this file lets one process run more than one command.
 // Copyright 2026 The Jujutsu Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
