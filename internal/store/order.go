@@ -67,14 +67,19 @@ func orderMeta(objs []gitpack.Object) []gitpack.Object {
 
 func parseCommit(data []byte) (when int64, tree gitpack.SHA) {
 	head, _, _ := bytes.Cut(data, []byte("\n\n"))
-	for _, l := range bytes.Split(head, []byte("\n")) {
+	for len(head) > 0 {
+		var l []byte
+		l, head, _ = bytes.Cut(head, []byte("\n"))
 		switch {
-		case bytes.HasPrefix(l, []byte("tree ")):
+		case bytes.HasPrefix(l, []byte("tree ")) && len(l) == 45:
 			tree, _ = gitpack.ParseSHA(string(l[5:]))
 		case bytes.HasPrefix(l, []byte("committer ")):
-			f := bytes.Fields(l)
-			if len(f) >= 3 {
-				when, _ = strconv.ParseInt(string(f[len(f)-2]), 10, 64)
+			f := bytes.TrimRight(l, " ")
+			if i := bytes.LastIndexByte(f, ' '); i >= 0 {
+				f = bytes.TrimRight(f[:i], " ")
+				if j := bytes.LastIndexByte(f, ' '); j >= 0 && len(f)-j-1 <= 20 {
+					when, _ = strconv.ParseInt(string(f[j+1:]), 10, 64)
+				}
 			}
 		}
 	}

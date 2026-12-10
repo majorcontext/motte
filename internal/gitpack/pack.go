@@ -58,6 +58,9 @@ func (s SHA) String() string { return hex.EncodeToString(s[:]) }
 
 func ParseSHA(h string) (SHA, error) {
 	var s SHA
+	if len(h) != 40 {
+		return s, fmt.Errorf("bad sha of %d characters", len(h))
+	}
 	b, err := hex.DecodeString(h)
 	if err != nil || len(b) != 20 {
 		return s, fmt.Errorf("bad sha %q", h)

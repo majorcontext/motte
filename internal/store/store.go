@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 	"weak"
 
@@ -1554,10 +1555,16 @@ func parseCommitInfo(t gitpack.Type, d []byte) (CommitInfo, error) {
 	}
 	info := CommitInfo{Tree: tree}
 	head, _, _ := bytes.Cut(d, []byte("\n\n"))
-	for _, line := range bytes.Split(head, []byte("\n"))[1:] {
+	_, head, _ = bytes.Cut(head, []byte("\n"))
+	for len(head) > 0 {
+		var line []byte
+		line, head, _ = bytes.Cut(head, []byte("\n"))
 		rest, ok := bytes.CutPrefix(line, []byte("parent "))
 		if !ok {
 			break
+		}
+		if len(rest) != 40 {
+			return CommitInfo{}, ErrInvalid
 		}
 		p, err := gitpack.ParseSHA(string(rest))
 		if err != nil {
@@ -1572,7 +1579,8 @@ func parseCommitInfo(t gitpack.Type, d []byte) (CommitInfo, error) {
 			line = line[:j]
 		}
 		if j := bytes.LastIndexByte(line, '>'); j >= 0 {
-			_, _ = fmt.Sscanf(string(line[j+1:]), "%d", &sec)
+			f := bytes.TrimLeftFunc(line[j+1:], unicode.IsSpace)
+			_, _ = fmt.Sscanf(string(f[:min(len(f), midx.MaxTimeDigits)]), "%d", &sec)
 		}
 	}
 	info.Time = time.Unix(sec, 0).UTC()

@@ -8,6 +8,9 @@ import (
 	"go.majorcontext.com/motte/internal/gitpack"
 )
 
+// MaxTimeDigits bounds the time field that a parse converts, so a crafted field does not cost a copy of its length.
+const MaxTimeDigits = 32
+
 func ParseCommit(sha SHA, data []byte) (Commit, bool) {
 	c := Commit{SHA: sha}
 	var haveTree, past, haveCommitter bool
@@ -18,12 +21,18 @@ func ParseCommit(sha SHA, data []byte) (Commit, bool) {
 		case len(line) == 0:
 			return c, haveTree && c.Tree != (SHA{})
 		case !past && !haveTree && bytes.HasPrefix(line, []byte("tree ")):
+			if len(line) != 45 {
+				return c, false
+			}
 			t, err := gitpack.ParseSHA(string(line[5:]))
 			if err != nil {
 				return c, false
 			}
 			c.Tree, haveTree = t, true
 		case !past && haveTree && bytes.HasPrefix(line, []byte("parent ")):
+			if len(line) != 47 {
+				return c, false
+			}
 			p, err := gitpack.ParseSHA(string(line[7:]))
 			if err != nil {
 				return c, false
@@ -36,7 +45,9 @@ func ParseCommit(sha SHA, data []byte) (Commit, bool) {
 				if j := bytes.IndexFunc(f, unicode.IsSpace); j >= 0 {
 					f = f[:j]
 				}
-				c.Time, _ = strconv.ParseInt(string(f), 10, 64)
+				if len(f) <= MaxTimeDigits {
+					c.Time, _ = strconv.ParseInt(string(f), 10, 64)
+				}
 			}
 		default:
 			past = true
