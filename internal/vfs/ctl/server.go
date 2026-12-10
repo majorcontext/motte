@@ -3,6 +3,7 @@ package ctl
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -49,6 +50,12 @@ type History interface {
 	Walk(commit gitpack.SHA, limit int) ([]gitpack.Object, bool)
 }
 
+type SpanSink interface {
+	Enqueue(body []byte, count int)
+}
+
+const maxSpansBody = 1 << 20
+
 // Server serves the control protocol of one workspace.
 type Server struct {
 	Store     store.Store
@@ -63,6 +70,9 @@ type Server struct {
 	// server takes its service from SetLayers.
 	Layers LayerPacker
 	ID     string
+
+	// Spans, when set, relays the trace requests of the client. Without it the daemon answers spans with unknown_op.
+	Spans SpanSink
 
 	// History, when set, answers get, getbatch and walk from the packs of the node before the store.
 	History History
@@ -275,7 +285,7 @@ var knownOps = map[string]bool{
 	"token": true, "dirty": true, "changes": true, "stats": true, "getbatch": true, "get": true, "put": true,
 	"putbatch": true, "opheads": true, "refs": true, "swapref": true, "putop": true, "getop": true, "has": true,
 	"workspace": true, "readblob": true, "blobopen": true, "blobappend": true, "blobclose": true, "rebind": true,
-	"layerpack": true, "layerstate": true, "walk": true, "trees": true, "layermounts": true, "whoami": true,
+	"layerpack": true, "layerstate": true, "walk": true, "trees": true, "layermounts": true, "whoami": true, "spans": true,
 }
 
 func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
@@ -346,6 +356,10 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 		if l := s.layerService(); l != nil {
 			return serveLayers(ctx, l, rq)
 		}
+	case "spans":
+		if s.Spans != nil {
+			return s.spans(rq)
+		}
 	case "has":
 		if st, ok := s.Store.(store.HasStore); ok {
 			return s.has(ctx, st, rq.SHAs)
@@ -392,4 +406,16 @@ func nonNil[T any](s []T) []T {
 		return []T{}
 	}
 	return s
+}
+
+func (s *Server) spans(rq request) any {
+	if len(rq.Data) > base64.StdEncoding.EncodedLen(maxSpansBody) {
+		return invalid("spans needs a base64 body of 1 byte to 1 MiB and a count of 1 or more")
+	}
+	body, err := base64.StdEncoding.DecodeString(rq.Data)
+	if err != nil || len(body) == 0 || len(body) > maxSpansBody || rq.Count < 1 {
+		return invalid("spans needs a base64 body of 1 byte to 1 MiB and a count of 1 or more")
+	}
+	s.Spans.Enqueue(body, rq.Count)
+	return spansAnswer{true}
 }

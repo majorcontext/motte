@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	telemetry "go.majorcontext.com/motte/internal/vfs/tel"
 	"go.majorcontext.com/motte/internal/vfs/transport"
@@ -41,6 +42,8 @@ type NodePlugin struct {
 
 	DriverName string
 	NodeID     string
+	// Spans, when set, relays the trace requests that the control sockets of the workspaces receive.
+	Spans ctl.SpanSink
 	// StateDir holds the blob cache of the node and the volume directory of every workspace.
 	StateDir string
 	// APIURL is the store base URL. Grant signs the node grant of a volume; the plugin calls it for every

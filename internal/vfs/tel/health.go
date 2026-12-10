@@ -24,6 +24,8 @@ type Health struct {
 	Tier2              func() int64
 	Tier2Evictions     func() int64
 	Tier2WriteFailures func() int64
+	// Spans, when set, returns the spans that the relay exported, dropped from a full queue and lost to a failed send.
+	Spans func() (exported, dropped, failed int64)
 	// Hist, when set, returns the figures of the history directories of the process.
 	Hist  func() HistFigures
 	Every time.Duration
@@ -58,6 +60,10 @@ func (h *Health) emit(ctx context.Context) {
 		slog.Int64("tier2_bytes", h.Tier2()), slog.Int64("tier2_evictions", h.evictions())}
 	if h.Tier2WriteFailures != nil {
 		args = append(args, slog.Int64("tier2_write_failures", h.Tier2WriteFailures()))
+	}
+	if h.Spans != nil {
+		x, d, f := h.Spans()
+		args = append(args, slog.Int64("spans_exported", x), slog.Int64("spans_dropped", d), slog.Int64("spans_failed", f))
 	}
 	if h.Hist != nil {
 		f := h.Hist()

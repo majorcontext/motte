@@ -64,6 +64,8 @@ type request struct {
 	Since string   `json:"since"`
 
 	Cached bool `json:"cached"`
+
+	Count int `json:"count"`
 }
 
 // failure is the answer to a request that did not succeed. Ref is the stored ref of a lost ref swap.
@@ -130,6 +132,10 @@ type tokenAnswer struct {
 	Token        string `json:"token"`
 	BaseTree     string `json:"base_tree"`
 	UpperEntries *int64 `json:"upper_entries,omitempty"`
+}
+
+type spansAnswer struct {
+	Queued bool `json:"queued"`
 }
 
 type dirtyAnswer struct {

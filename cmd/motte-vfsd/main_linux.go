@@ -75,7 +75,8 @@ func runCSI(ctx context.Context, args []string) error {
 		kid, key := minter.Key()
 		p.Attach = &csi.AttachConfig{Kid: kid, Key: key, Verifier: verifier}
 	}
-	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, Hist: histFigures}).Run(ctx)
+	p.Spans = spanSink
+	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, Spans: spanCounts, Hist: histFigures}).Run(ctx)
 	logger.Info("serving", "driver", *driver, "endpoint", *endpoint)
 	return p.Serve(ctx, *endpoint)
 }
@@ -105,7 +106,7 @@ func runMount(ctx context.Context, args []string) error {
 		return err
 	}
 	tl := sf.telemetry("mount")
-	h := &tel.Health{Logger: logger, Node: sf.node, Mounts: func() int { return 1 }, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures}
+	h := &tel.Health{Logger: logger, Node: sf.node, Mounts: func() int { return 1 }, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, Spans: spanCounts}
 	go h.Run(ctx)
 	v, err := lower.New(ctx, lower.Config{Telemetry: tl, Store: st, CacheDir: *cacheDir, UpperDir: *upper, Base: sha, UID: uint32(*uid), GID: uint32(*gid), NoOpen: *noOpen})
 	if err != nil {
@@ -129,7 +130,7 @@ func runMount(ctx context.Context, args []string) error {
 	}
 	logger.Info("mounted", "commit", sha.String(), "mnt", *mnt)
 	go func() {
-		if err := (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, ID: sf.workspace}).Serve(ctx, ln); err != nil {
+		if err := (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, ID: sf.workspace, Spans: spanSink}).Serve(ctx, ln); err != nil {
 			logger.Error("control socket failed", "error", err.Error())
 		}
 	}()

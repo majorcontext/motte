@@ -28,9 +28,11 @@ import (
 
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/importer"
 	"go.majorcontext.com/motte/internal/vfs/materialize"
 	"go.majorcontext.com/motte/internal/vfs/nodegrant"
+	"go.majorcontext.com/motte/internal/vfs/spanexport"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
 )
@@ -44,6 +46,11 @@ var platformCommands = map[string]func(context.Context, []string) error{
 	"upstream":    runUpstream,
 }
 
+var (
+	spanSink   ctl.SpanSink
+	spanCounts func() (exported, dropped, failed int64)
+)
+
 func main() { os.Exit(run()) }
 
 // run enables trace export when OTEL_EXPORTER_OTLP_ENDPOINT is set, then runs the command.
@@ -54,6 +61,13 @@ func run() int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	var drainEnd time.Time
+	drain := func() (context.Context, context.CancelFunc) {
+		if drainEnd.IsZero() {
+			drainEnd = time.Now().Add(2 * time.Second)
+		}
+		return context.WithDeadline(context.Background(), drainEnd)
+	}
 	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" {
 		exp, err := otlptracehttp.New(ctx)
 		if err != nil {
@@ -63,9 +77,19 @@ func run() int {
 		tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exp))
 		otel.SetTracerProvider(tp)
 		defer func() {
-			fctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			dctx, cancel := drain()
 			defer cancel()
-			_ = tp.Shutdown(fctx)
+			_ = tp.Shutdown(dctx)
+		}()
+	}
+	if sender := spanexport.FromEnv(os.Getenv); sender != nil {
+		exp := &spanexport.Exporter{Sender: sender}
+		go exp.Run(ctx)
+		spanSink, spanCounts = exp, exp.Counts
+		defer func() {
+			dctx, cancel := drain()
+			defer cancel()
+			exp.Close(dctx)
 		}()
 	}
 	otel.SetTextMapPropagator(propagation.TraceContext{})

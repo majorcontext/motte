@@ -95,7 +95,7 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 	}}
 	cache := store.NewCache(st, filepath.Join(p.StateDir, "cache"))
 	cache.Trees = store.SharedTrees
-	srv := &ctl.Server{Store: st, Cache: cache, Epoch: epoch, ID: pub.Workspace}
+	srv := &ctl.Server{Store: st, Cache: cache, Epoch: epoch, ID: pub.Workspace, Spans: p.Spans}
 	h := &ctlhost.Host{Srv: srv, Cache: cache, Sock: filepath.Join(ctlDir, volattr.CtlSocket), UID: int(p.UID), GID: int(p.GID), Tel: tel, Segments: true,
 		OnPrepare: func() error { return p.recordCtlDir(ws.StateDir, ctlDir) }}
 	if hd, herr := hist.Acquire(p.histDir(pub.Repo), hist.Budget(p.CacheBytes)); herr != nil {
