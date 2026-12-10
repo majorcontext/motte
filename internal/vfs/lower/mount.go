@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
-	"os"
 	"syscall"
 	"time"
 
@@ -113,7 +112,6 @@ func (v *VFS) newRaw(ttl time.Duration) (*rawFS, func(), error) {
 	if _, err := rand.Read(h.Key[:]); err != nil {
 		return nil, nil, err
 	}
-	_ = os.Remove(v.cfg.NodeLog)
 	l, err := nodeid.CreateFileLog(v.cfg.NodeLog, h)
 	if err != nil {
 		return nil, nil, err
