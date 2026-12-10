@@ -36,6 +36,9 @@ var ErrGrantRefused = errors.New(volattr.GrantRefused)
 // streamIdle is the longest that a blob stream may send nothing before the call fails.
 const streamIdle = 30 * time.Second
 
+// ErrBlobStalled is the failure of a blob body that sent nothing for streamIdle.
+var ErrBlobStalled = errors.New("vfs: the blob stream stalled")
+
 // ErrNoBlobStream is the answer of a store that has no blob stream route, as an older service.
 var ErrNoBlobStream = errors.New("vfs: the store has no blob stream")
 
@@ -136,7 +139,7 @@ func (s *HTTPStore) c() *client.Client {
 		hc.Transport = countingTransport{hc.Transport, &s.calls}
 		s.cl = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&hc), client.WithBudget(0), client.WithErrorObserver(s.seen))
 		// A transfer of a large blob takes as long as its size, so no timeout of the client covers it: the context
-		// of the call bounds it.
+		// of the call bounds it, and OpenBlob cuts a wait of streamIdle for headers or bytes.
 		stream := hc
 		stream.Timeout = 0
 		s.stream = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithBudget(0), client.WithErrorObserver(s.seen))
@@ -488,8 +491,100 @@ func (s *HTTPStore) PutBlob(ctx context.Context, sha gitpack.SHA, size int64, r 
 // OpenBlob returns the size and a reader of the blob sha, of any size. The span ends when the body starts.
 func (s *HTTPStore) OpenBlob(ctx context.Context, sha gitpack.SHA) (int64, io.ReadCloser, error) {
 	ctx, cl := s.begin(ctx, "vcs.client.blob.get", "/v1/vcs/blobs/{sha}")
-	size, rc, err := s.blobs().OpenBlob(ctx, sha.String())
-	return size, rc, cl.end(ctx, 1, err)
+	cctx, cancel := context.WithCancel(ctx)
+	idle := &idleReader{parent: ctx, cancel: cancel}
+	idle.arm()
+	size, rc, err := s.blobs().OpenBlob(cctx, sha.String())
+	idle.disarm()
+	if err != nil {
+		cancel()
+		return size, nil, cl.end(ctx, 1, idle.cause(err))
+	}
+	idle.rc = rc
+	return size, idle, cl.end(ctx, 1, nil)
+}
+
+// idleReader fails a blob call that waits streamIdle for the response headers, or for bytes of the body, and cancels
+// the request. The stream client has no timeout, so a half-open connection would hold a reader for ever. The timer
+// runs only while a call waits on the network, so a slow consumer between two reads is never cut, and each wait gets
+// a full interval. One mutex orders arming, expiry and close, so an expiry that was already dispatched when a wait
+// ended cancels nothing.
+type idleReader struct {
+	rc     io.ReadCloser
+	parent context.Context
+	cancel context.CancelFunc
+
+	mu      sync.Mutex
+	timer   *time.Timer
+	seq     uint64
+	stalled bool
+	closed  bool
+}
+
+func (r *idleReader) arm() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	r.seq++
+	seq := r.seq
+	r.timer = time.AfterFunc(streamIdle, func() { r.expire(seq) })
+	return true
+}
+
+func (r *idleReader) expire(seq uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.seq != seq {
+		return
+	}
+	r.stalled = true
+	r.cancel()
+}
+
+func (r *idleReader) disarm() {
+	r.mu.Lock()
+	r.seq++
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	r.mu.Unlock()
+}
+
+// cause reports ErrBlobStalled only for a failure that the idle cancellation caused: not a caller that cancelled
+// first, not a refusal of the store, not the end of the body.
+func (r *idleReader) cause(err error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stalled && r.parent.Err() == nil && errors.Is(err, context.Canceled) {
+		return ErrBlobStalled
+	}
+	return err
+}
+
+func (r *idleReader) Read(p []byte) (int, error) {
+	if !r.arm() {
+		return 0, io.ErrClosedPipe
+	}
+	n, err := r.rc.Read(p)
+	r.disarm()
+	if err != nil && err != io.EOF {
+		err = r.cause(err)
+	}
+	return n, err
+}
+
+func (r *idleReader) Close() error {
+	r.mu.Lock()
+	r.closed = true
+	r.seq++
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	r.mu.Unlock()
+	r.cancel()
+	return r.rc.Close()
 }
 
 // validName reports whether name is one path component that a checkout can hold.
