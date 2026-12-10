@@ -1,3 +1,4 @@
+use motte_jj::process_env::restore_git_config;
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::process::CommandExt as _;
@@ -82,7 +83,7 @@ impl Git {
     /// Writes the blob `id` of the transport repo to `out` with `git cat-file`, so that no step holds
     /// it in memory.
     pub fn cat_blob(&self, id: &gix::ObjectId, out: std::fs::File) -> Result<(), Fail> {
-        let mut child = Command::new("git")
+        let mut child = restore_git_config(&mut Command::new("git"))
             .arg("--git-dir")
             .arg(&self.dir)
             .args(["cat-file", "blob", &id.to_string()])
@@ -383,7 +384,7 @@ impl Git {
         relay: bool,
         input: Option<String>,
     ) -> Result<Finished, Fail> {
-        let mut child = Command::new("git")
+        let mut child = restore_git_config(&mut Command::new("git"))
             .args(args)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")

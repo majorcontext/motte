@@ -161,6 +161,8 @@ const VERSION: &str = match option_env!("MOTTE_VERSION") {
 };
 
 fn main() -> std::process::ExitCode {
+    // SAFETY: this is the first statement of main, so no other thread exists.
+    unsafe { motte_jj::process_env::spare_helper_spawns() };
     if std::env::args_os()
         .nth(1)
         .is_some_and(|a| a == motte_jj::trace_export::ARG)

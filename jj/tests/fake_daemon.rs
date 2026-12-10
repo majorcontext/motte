@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use common::{FakeDaemon, Fixture, write_tree};
+use common::{FakeDaemon, Fixture, UNSET, write_tree};
 use gix::objs::Kind;
 use jj_lib::object_id::ObjectId as _;
 use motte_jj::backend::NativeBackend;
@@ -1371,4 +1371,42 @@ fn the_snapshot_span_times_the_daemon_walk_that_it_made() {
     };
     assert_eq!(attrs(), (false, true));
     assert_eq!(attrs(), (true, false));
+}
+
+#[test]
+fn a_command_starts_neither_git_nor_tput_to_find_its_settings() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+    let f = Fixture::new();
+    let files: BTreeMap<&str, &str> = [("a", "1")].into();
+    let ws = f.workspace(&files, &[]);
+    let bin = f.dir.path().join("stubs");
+    std::fs::create_dir(&bin).unwrap();
+    let log = f.dir.path().join("spawned");
+    for name in ["git", "tput"] {
+        let stub = bin.join(name);
+        std::fs::write(
+            &stub,
+            format!("#!/bin/sh\necho {name} >> {}\nexit 1\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let env = [
+        ("PATH", path.as_str()),
+        ("COLUMNS", UNSET),
+        ("TERM", UNSET),
+        ("GIT_CONFIG_NOSYSTEM", UNSET),
+    ];
+    let mut cmd = f.command(&ws.mount, &["log", "-r", "@"], &env);
+    // SAFETY: the closure calls only async-signal-safe functions between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    assert!(cmd.output().unwrap().status.success());
+    assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "");
 }
