@@ -27,6 +27,10 @@ type NativeStats struct {
 	AheadReads, BodyReads            int64
 	AheadSkipped, AheadOff           int64
 	GraphCapGaps                     int64
+	Conversions, ConvertDiscards     int64
+	ConvertBarriers                  int64
+	ConvertMeta, ConvertBlob         int64
+	ConvertLarge                     int64
 	CopyRuns, CopyRunBytes           int64
 	CopyObjects, CopyBytes           int64
 	Corruptions                      int64
@@ -38,6 +42,10 @@ type nativeCounters struct {
 	aheadReads, bodyReads            atomic.Int64
 	aheadSkipped, aheadOff           atomic.Int64
 	graphCapGaps                     atomic.Int64
+	conversions, convertDiscards     atomic.Int64
+	convertBarriers                  atomic.Int64
+	convertMeta, convertBlob         atomic.Int64
+	convertLarge                     atomic.Int64
 	copyRuns, copyRunBytes           atomic.Int64
 	copyObjects, copyBytes           atomic.Int64
 	corruptions                      atomic.Int64
@@ -123,7 +131,9 @@ func (s *Service) NativeStats() NativeStats {
 		Writes: c.writes.Load(), WriteObjects: c.writeObjects.Load(), WriteBytes: c.writeBytes.Load(),
 		AheadReads: c.aheadReads.Load(), BodyReads: c.bodyReads.Load(), AheadSkipped: c.aheadSkipped.Load(), AheadOff: c.aheadOff.Load(),
 		GraphCapGaps: c.graphCapGaps.Load(),
-		CopyRuns:     c.copyRuns.Load(), CopyRunBytes: c.copyRunBytes.Load(),
+		Conversions:  c.conversions.Load(), ConvertDiscards: c.convertDiscards.Load(), ConvertBarriers: c.convertBarriers.Load(),
+		ConvertMeta: c.convertMeta.Load(), ConvertBlob: c.convertBlob.Load(), ConvertLarge: c.convertLarge.Load(),
+		CopyRuns: c.copyRuns.Load(), CopyRunBytes: c.copyRunBytes.Load(),
 		CopyObjects: c.copyObjects.Load(), CopyBytes: c.copyBytes.Load(),
 		Corruptions: c.corruptions.Load(),
 	}

@@ -259,3 +259,22 @@ func GraphCommits(s *Service, repo Repo) (int, error) {
 	}
 	return n, err
 }
+
+func SetConvertForTest(s *Service, high, low int) { s.convertHigh, s.convertLow = high, low }
+
+func ConvertForTest(ctx context.Context, s *Service, repo Repo, bytes int64) (bool, error) {
+	b := DefaultBudgets().Compact
+	if bytes > 0 {
+		b.Bytes = bytes
+	}
+	return s.convertNative(ctx, repo, b)
+}
+
+func LayerClasses(s *Service, repo Repo) ([]string, error) {
+	m, _, err := s.loadManifest(context.Background(), repo)
+	var out []string
+	for _, l := range m.Layers {
+		out = append(out, l.Class)
+	}
+	return out, err
+}

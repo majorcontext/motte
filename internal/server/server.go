@@ -63,6 +63,8 @@ type Config struct {
 	// older than the route, and a node reads objects one at a time.
 	HistoryPack  bool
 	NativeWrites func(store.Repo) bool
+	// NativeConvert lets maintenance convert the oldest native layers of a repository to git layers.
+	NativeConvert bool
 	// SearchScratch is the directory under which a search index job writes its scratch files, and SearchScratchBytes
 	// the most bytes that one job writes there. They default to os.TempDir() and 2 GiB.
 	SearchScratch      string
@@ -160,7 +162,7 @@ func New(cfg Config) *Server {
 			s.indexSearch(ctx, repo, ref, gen, tip)
 		}
 	}
-	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites), store.WithHistoryLimits(limits.History), store.WithOptions(smallOpts)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, historyPack: cfg.HistoryPack, small: small, noLive: map[string]bool{}, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
+	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites), store.WithNativeConvert(cfg.NativeConvert), store.WithHistoryLimits(limits.History), store.WithOptions(smallOpts)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, historyPack: cfg.HistoryPack, small: small, noLive: map[string]bool{}, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
 	s.maintain = s.objects.MaintainWithin
 	s.cold.Store(cfg.Warm)
 	s.afterPass = cfg.AfterPositionPass
@@ -389,6 +391,12 @@ func (s *Server) registerNativeMetrics() {
 	counter("motte_native_prefetch_skipped_total", "Native entries that a read ahead left out for its bound on bytes.", nil, func(n store.NativeStats) int64 { return n.AheadSkipped })
 	counter("motte_walk_read_ahead_off_total", "Commit walks whose read ahead by the graph turned itself off.", nil, func(n store.NativeStats) int64 { return n.AheadOff })
 	counter("motte_import_graph_gaps_total", "Commits of imported packs that got no graph record, by reason: the pack passed the limits of a graph.", prometheus.Labels{"reason": "cap"}, func(n store.NativeStats) int64 { return n.GraphCapGaps })
+	counter("motte_native_conversions_total", "Conversions of native layers to git layers.", nil, func(n store.NativeStats) int64 { return n.Conversions })
+	counter("motte_native_convert_bytes_total", "Bytes of the packs that conversions of native layers wrote, by class.", prometheus.Labels{"class": "meta"}, func(n store.NativeStats) int64 { return n.ConvertMeta })
+	counter("motte_native_convert_bytes_total", "Bytes of the packs that conversions of native layers wrote, by class.", prometheus.Labels{"class": "blob"}, func(n store.NativeStats) int64 { return n.ConvertBlob })
+	counter("motte_native_convert_bytes_total", "Bytes of the packs that conversions of native layers wrote, by class.", prometheus.Labels{"class": "large"}, func(n store.NativeStats) int64 { return n.ConvertLarge })
+	counter("motte_native_convert_discards_total", "Conversions of native layers that discarded their uploads.", nil, func(n store.NativeStats) int64 { return n.ConvertDiscards })
+	counter("motte_native_convert_barriers_total", "Conversions of native layers that started after a damaged native layer.", nil, func(n store.NativeStats) int64 { return n.ConvertBarriers })
 	counter("motte_native_copy_runs_total", "Runs of native files that the pack write of a fetch read.", nil, func(n store.NativeStats) int64 { return n.CopyRuns })
 	counter("motte_native_copy_run_bytes_total", "Bytes of the runs of native files that the pack write of a fetch read.", nil, func(n store.NativeStats) int64 { return n.CopyRunBytes })
 	counter("motte_native_copy_objects_total", "Objects of native records that the pack write of a fetch got whole and deflated.", nil, func(n store.NativeStats) int64 { return n.CopyObjects })

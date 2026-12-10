@@ -53,10 +53,11 @@ const (
 	stepCollect
 	stepPrune
 	stepNative
+	stepConvert
 	maintSteps
 )
 
-var StepNames = [maintSteps]string{"compact", "merge", "collect", "prune", "compact-native"}
+var StepNames = [maintSteps]string{"compact", "merge", "collect", "prune", "compact-native", "convert-native"}
 
 var errBudget = errors.New("store: step budget spent")
 
@@ -272,6 +273,7 @@ func (s *Service) MaintainWithin(ctx context.Context, repo Repo, b Budgets) (Res
 	}
 	merge := func(c context.Context, bud Budget) (bool, error) { return s.mergeOnce(c, repo, bud.Objects, false) }
 	native := func(c context.Context, bud Budget) (bool, error) { return s.compactNative(c, repo, bud) }
+	convert := func(c context.Context, bud Budget) (bool, error) { return s.convertNative(c, repo, bud) }
 	var slice int
 	collect := func(c context.Context, bud Budget) (bool, error) {
 		n, more, err := s.collectSlice(c, repo, bud.Files)
@@ -296,6 +298,20 @@ compacting:
 		}
 		compacted = did
 		did, stop, err = step(stepNative, b.Compact, true, native)
+		if err != nil {
+			if ctx.Err() != nil {
+				return res, err
+			}
+			if compactErr == nil {
+				compactErr = err
+			}
+			did, stop = false, false
+		}
+		if stop {
+			break
+		}
+		compacted = compacted || did
+		did, stop, err = step(stepConvert, b.Compact, true, convert)
 		if err != nil {
 			if ctx.Err() != nil {
 				return res, err

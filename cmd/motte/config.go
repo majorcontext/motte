@@ -68,6 +68,7 @@ type config struct {
 	walkRefs    []string
 	search      bool
 	historyPack bool
+	convert     bool
 	smallCommit bool
 	native      func(store.Repo) bool
 
@@ -108,6 +109,7 @@ type config struct {
 //	MOTTE_COMPACTION_INTERVAL  wait between maintenance passes, a Go duration, default 30s
 //	MOTTE_COMPACTION_GRACE     how long a retired file stays before deletion, a Go duration, default 1h
 //	MOTTE_NATIVE_PACK          experimental; off (default), on, or repos:<repo>,<repo>; the repositories whose writes make native pack layers
+//	MOTTE_NATIVE_CONVERT       experimental; on or off (default); on lets maintenance convert the oldest native layers of a repository to git layers
 //	MOTTE_SEARCH               experimental; on or off (default); on registers POST /v1/vcs/search and builds the search index
 //	MOTTE_HISTORY_PACK         experimental; on or off (default); on registers GET /v1/vcs/history-pack/{sha}
 //	MOTTE_SMALL_COMMIT         experimental; on or off (default); on registers POST /v1/vcs/commit-small and reads inline bodies; needs PostgreSQL or SQLite
@@ -210,6 +212,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 		c.historyPack = true
 	default:
 		return config{}, errors.New("MOTTE_HISTORY_PACK must be on or off")
+	}
+	switch getenv("MOTTE_NATIVE_CONVERT") {
+	case "", "off":
+	case "on":
+		c.convert = true
+	default:
+		return config{}, errors.New("MOTTE_NATIVE_CONVERT must be on or off")
 	}
 	native, err := parseNative(getenv("MOTTE_NATIVE_PACK"))
 	if err != nil {

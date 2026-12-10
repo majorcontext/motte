@@ -46,6 +46,21 @@ func (s *Service) PutBlob(ctx context.Context, repo Repo, sha gitpack.SHA, size 
 	if err != nil {
 		return err
 	}
+	pk, idx, zkey, err := s.putSolo(ctx, prefix, sha, size, r)
+	if err != nil {
+		return err
+	}
+	added, err := s.addPack(ctx, repo, pk, idx, nil, zkey, nil, midx.ClassLarge)
+	if err != nil || added {
+		return err
+	}
+	err = s.index.RetireFiles(ctx, repo.String(), []string{pk.Key, pk.Idx}, s.clk.Now())
+	return s.discard(ctx, repo, err, pk.Key, pk.Idx, zkey)
+}
+
+// putSolo uploads the pack of the one blob sha of size bytes that r holds, its index and its size file, and returns
+// the pack, the index and the key of the size file.
+func (s *Service) putSolo(ctx context.Context, prefix string, sha gitpack.SHA, size int64, r io.Reader) (midx.Pack, []byte, string, error) {
 	id := sha256.Sum256([]byte("large\x00" + sha.String()))
 	pk := midx.Pack{ID: hex.EncodeToString(id[:])}
 	wid := writeID()
@@ -63,9 +78,9 @@ func (s *Service) PutBlob(ctx context.Context, repo Repo, sha gitpack.SHA, size 
 	case err != nil:
 		// The writer's ErrInvalid reaches here as the read error of the pipe. The writer may still be in a read of r,
 		// which only the owner of r can end, so the store does not wait for it.
-		return err
+		return pk, nil, "", err
 	case !created:
-		return fmt.Errorf("store: pack %s is present: %w", pk.Key, ErrInvalid)
+		return pk, nil, "", fmt.Errorf("store: pack %s is present: %w", pk.Key, ErrInvalid)
 	}
 	sp := <-done
 	pk.Bytes = sp.bytes
@@ -74,18 +89,13 @@ func (s *Service) PutBlob(ctx context.Context, repo Repo, sha gitpack.SHA, size 
 	zkey := sizeKey(zfile)
 	if zkey != "" {
 		if err := s.storeSizes(ctx, prefix, zkey, zfile, 1); err != nil {
-			return err
+			return pk, idx, "", err
 		}
 	}
 	if _, err := s.st.Create(ctx, prefix+"/"+pk.Idx, idx); err != nil {
-		return err
+		return pk, idx, zkey, err
 	}
-	added, err := s.addPack(ctx, repo, pk, idx, nil, zkey, nil, midx.ClassLarge)
-	if err != nil || added {
-		return err
-	}
-	err = s.index.RetireFiles(ctx, repo.String(), []string{pk.Key, pk.Idx}, s.clk.Now())
-	return s.discard(ctx, repo, err, pk.Key, pk.Idx, zkey)
+	return pk, idx, zkey, nil
 }
 
 var errPackAbandoned = errors.New("store: the upload of the pack ended")

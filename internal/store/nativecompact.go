@@ -89,7 +89,7 @@ func (s *Service) scanNative(ctx context.Context, v *view, run []int) (nativeSca
 	}
 	defer release()
 	var sc nativeScan
-	err = s.eachNative(ctx, v, run, func(_ int, e npack.Entry) error {
+	err = s.eachNative(ctx, v, run, false, func(_ int, e npack.Entry) error {
 		sc.plan.Add(e.Kind, int64(e.Logical))
 		sc.entries++
 		return nil
@@ -97,7 +97,9 @@ func (s *Service) scanNative(ctx context.Context, v *view, run []int) (nativeSca
 	return sc, err
 }
 
-func (s *Service) eachNative(ctx context.Context, v *view, run []int, f func(in int, e npack.Entry) error) error {
+// eachNative gives f the entries of the native layers run. A concatenated object over gitpack.MaxObjectBytes is damage,
+// except a blob of at most gitpack.MaxLargeObjectBytes when large is true.
+func (s *Service) eachNative(ctx context.Context, v *view, run []int, large bool, f func(in int, e npack.Entry) error) error {
 	for in, i := range run {
 		h, err := v.handle(ctx, i)
 		if err != nil {
@@ -112,7 +114,7 @@ func (s *Service) eachNative(ctx context.Context, v *view, run []int, f func(in 
 				return s.nativeDamage(v, i, err)
 			}
 			for _, e := range es {
-				if e.Rep == npack.Concat && e.Logical > gitpack.MaxObjectBytes {
+				if e.Rep == npack.Concat && e.Logical > gitpack.MaxObjectBytes && (!large || e.Kind != gitpack.Blob || e.Logical > gitpack.MaxLargeObjectBytes) {
 					return s.nativeDamage(v, i, npack.ErrCorrupt)
 				}
 				if err := f(in, e); err != nil {
@@ -128,7 +130,7 @@ func (s *Service) eachNative(ctx context.Context, v *view, run []int, f func(in 
 // load that can never fit. The load of a layer counts its own damage (ErrInvalid, midx.ErrCorrupt), so only damage
 // that the compaction found itself counts here, once for each file.
 func (s *Service) nativeDamage(v *view, i int, err error) error {
-	counted := errors.Is(err, ErrInvalid) || errors.Is(err, midx.ErrCorrupt) || errors.Is(err, ErrTooLarge)
+	counted := errors.Is(err, ErrInvalid) || errors.Is(err, midx.ErrCorrupt) || errors.Is(err, ErrTooLarge) || errors.Is(err, errNotSelfContained)
 	if !counted && !errors.Is(err, npack.ErrCorrupt) && !errors.Is(err, npack.ErrNotFound) && !errors.Is(err, errNativeDamaged) {
 		return err
 	}
@@ -149,7 +151,7 @@ func (s *Service) buildNative(ctx context.Context, repo Repo, v *view, run []int
 	}
 	defer release()
 	places := make([]nativePlace, 0, sc.entries)
-	if err := s.eachNative(ctx, v, run, func(in int, e npack.Entry) error {
+	if err := s.eachNative(ctx, v, run, false, func(in int, e npack.Entry) error {
 		places = append(places, nativePlace{e, in})
 		return nil
 	}); err != nil {
@@ -164,31 +166,10 @@ func (s *Service) buildNative(ctx context.Context, repo Repo, v *view, run []int
 	})
 	buf := bytes.NewBuffer(make([]byte, 0, sc.plan.FileBytes()))
 	w := npack.NewWriter(buf, npack.WriterOptions{Plan: &sc.plan})
-	for i := 0; i < len(places); {
-		in, start := places[i].in, places[i].e.Offset
-		j, end := i, start
-		for j < len(places) && places[j].in == in && places[j].e.Offset+places[j].e.Stored-start <= maxRun {
-			end = max(end, places[j].e.Offset+places[j].e.Stored)
-			j++
-		}
-		if j == i {
-			return s.nativeDamage(v, run[in], npack.ErrCorrupt)
-		}
-		l := v.layers[run[in]]
-		rd := &packReader{svc: s, st: s.st, key: v.prefix + "/" + l.Key, size: l.Bytes}
-		d, err := rd.read(ctx, int64(start), int64(end))
-		if err != nil {
-			return err
-		}
-		if uint64(len(d)) != end-start {
-			return errors.New("store: short read of a native run")
-		}
-		for _, p := range places[i:j] {
-			if err := s.addNative(ctx, v, run[p.in], w, p, d[p.e.Offset-start:p.e.Offset-start+p.e.Stored]); err != nil {
-				return s.nativeDamage(v, run[p.in], err)
-			}
-		}
-		i = j
+	if err := s.nativeRuns(ctx, v, run, places, func(p nativePlace, rec []byte) error {
+		return s.addNative(ctx, v, run[p.in], w, p, rec)
+	}); err != nil {
+		return err
 	}
 	info, err := w.Close()
 	if err != nil {
@@ -222,6 +203,38 @@ func (s *Service) buildNative(ctx context.Context, repo Repo, v *view, run []int
 	s.stats.compactRuns.Add(1)
 	s.stats.compactBytes.Add(info.Length)
 	s.stats.compactObjects.Add(int64(info.Objects))
+	return nil
+}
+
+// nativeRuns reads the records of places, which are sorted by input and offset, in runs of at most maxRun bytes, and
+// gives each record to f. An error of f marks the input as damaged.
+func (s *Service) nativeRuns(ctx context.Context, v *view, run []int, places []nativePlace, f func(p nativePlace, rec []byte) error) error {
+	for i := 0; i < len(places); {
+		in, start := places[i].in, places[i].e.Offset
+		j, end := i, start
+		for j < len(places) && places[j].in == in && places[j].e.Offset+places[j].e.Stored-start <= maxRun {
+			end = max(end, places[j].e.Offset+places[j].e.Stored)
+			j++
+		}
+		if j == i {
+			return s.nativeDamage(v, run[in], npack.ErrCorrupt)
+		}
+		l := v.layers[run[in]]
+		rd := &packReader{svc: s, st: s.st, key: v.prefix + "/" + l.Key, size: l.Bytes}
+		d, err := rd.read(ctx, int64(start), int64(end))
+		if err != nil {
+			return err
+		}
+		if uint64(len(d)) != end-start {
+			return errors.New("store: short read of a native run")
+		}
+		for _, p := range places[i:j] {
+			if err := f(p, d[p.e.Offset-start:p.e.Offset-start+p.e.Stored]); err != nil {
+				return s.nativeDamage(v, run[p.in], err)
+			}
+		}
+		i = j
+	}
 	return nil
 }
 

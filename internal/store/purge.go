@@ -140,6 +140,8 @@ func (s *Service) Forget(repo Repo, workspaces []string) {
 	delete(s.stats.reported, name)
 	if p, err := repoPrefix(repo); err == nil {
 		s.nst.repos.Delete(p)
+		s.converting.Delete(p)
+		s.nself.Delete(p)
 		delete(s.stats.keptCycle, p+"/walks")
 		delete(s.stats.keptCycle, p+"/trees")
 		s.mu.Lock()

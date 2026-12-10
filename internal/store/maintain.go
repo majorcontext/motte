@@ -753,34 +753,13 @@ func (s *Service) compactRun(ctx context.Context, repo Repo, layers []midx.Entry
 	}
 	ctx, endWrite := s.writePhase(ctx)
 	defer endWrite()
-	var entries []midx.Entry
+	entries, err := s.writeOuts(ctx, repo, prefix, outs, layers)
+	if err != nil {
+		return err
+	}
 	var bytes int64
 	objects := 0
 	for _, o := range outs {
-		wid := writeID()
-		pk := midx.Pack{ID: o.id, Bytes: int64(len(o.pack)), Key: uniqueKey(o.id+".pack", wid), Idx: uniqueKey(o.id+".idx", wid)}
-		layerKey := uniqueKey(o.layer.Key, wid)
-		for key, data := range map[string][]byte{pk.Key: o.pack, pk.Idx: o.idx, layerKey: o.layer.Data} {
-			if _, err := s.st.Create(ctx, prefix+"/"+key, data); err != nil {
-				return err
-			}
-		}
-		entry := midx.Entry{Key: layerKey, Objects: o.layer.Objects, Bytes: int64(len(o.pack)), NPacks: 1, Packs: []midx.Pack{pk}, Size: int64(len(o.layer.Data)), Dir: o.layer.Dir, Class: o.class}
-		if vals, err := layerSizes(o.layer, o.pack); err == nil {
-			if entry.Sizes, err = s.sizeObject(ctx, repo, prefix, midx.BuildSizes(vals), len(vals)); err != nil {
-				return err
-			}
-		}
-		switch {
-		case o.graph != nil:
-			entry, err = s.withGraph(ctx, repo, prefix, "", entry, o.graph)
-		case o.class != midx.ClassBlob:
-			entry, err = s.mergedGraph(ctx, repo, prefix, entry, layers)
-		}
-		if err != nil {
-			return err
-		}
-		entries = append(entries, entry)
 		bytes += int64(len(o.pack))
 		objects += o.objects
 	}
@@ -800,6 +779,40 @@ func (s *Service) compactRun(ctx context.Context, repo Repo, layers []midx.Entry
 	s.stats.compactBytes.Add(bytes)
 	s.stats.compactObjects.Add(int64(objects))
 	return nil
+}
+
+// writeOuts uploads the packs of outs with their index files and returns their layer entries. A metadata pack
+// without its own graph gets the union of the graphs of layers.
+func (s *Service) writeOuts(ctx context.Context, repo Repo, prefix string, outs []packOut, layers []midx.Entry) ([]midx.Entry, error) {
+	var entries []midx.Entry
+	for _, o := range outs {
+		wid := writeID()
+		pk := midx.Pack{ID: o.id, Bytes: int64(len(o.pack)), Key: uniqueKey(o.id+".pack", wid), Idx: uniqueKey(o.id+".idx", wid)}
+		layerKey := uniqueKey(o.layer.Key, wid)
+		for key, data := range map[string][]byte{pk.Key: o.pack, pk.Idx: o.idx, layerKey: o.layer.Data} {
+			if _, err := s.st.Create(ctx, prefix+"/"+key, data); err != nil {
+				return entries, err
+			}
+		}
+		entry := midx.Entry{Key: layerKey, Objects: o.layer.Objects, Bytes: int64(len(o.pack)), NPacks: 1, Packs: []midx.Pack{pk}, Size: int64(len(o.layer.Data)), Dir: o.layer.Dir, Class: o.class}
+		var err error
+		if vals, verr := layerSizes(o.layer, o.pack); verr == nil {
+			if entry.Sizes, err = s.sizeObject(ctx, repo, prefix, midx.BuildSizes(vals), len(vals)); err != nil {
+				return entries, err
+			}
+		}
+		switch {
+		case o.graph != nil:
+			entry, err = s.withGraph(ctx, repo, prefix, "", entry, o.graph)
+		case o.class != midx.ClassBlob:
+			entry, err = s.mergedGraph(ctx, repo, prefix, entry, layers)
+		}
+		if err != nil {
+			return entries, err
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
 }
 
 // finishPack seals the entries of a pack body, copied from sources, into a pack of count entries and its layer.

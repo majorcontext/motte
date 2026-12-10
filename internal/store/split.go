@@ -208,24 +208,11 @@ func (s *Service) splitPacks(ctx context.Context, repo Repo, prefix string, r *r
 		dropped = r.objects()
 	}
 	if len(metaObjs) > 0 {
-		ordered := orderMeta(metaObjs)
-		pack, idx, names := gitpack.Build(ordered)
-		it := idxRecords{gitpack.NewIdxIter(ctx, len(metaObjs), func(_ context.Context, off, n int64) ([]byte, error) {
-			if n < 0 {
-				return idx[off:], nil
-			}
-			return idx[off : off+n], nil
-		})}
-		idSum := sha256.Sum256(pack)
-		id := hex.EncodeToString(idSum[:])
-		l, n, err := midx.Merge(ctx, []midx.Iter{it}, []midx.Pack{midx.Pack{ID: id, Bytes: int64(len(pack))}.Keyed()}, len(metaObjs), func(_ int, rec midx.Record) (midx.Record, error) { return rec, nil })
+		o, err := s.wholeOut(ctx, repo, metaObjs, midx.ClassMeta)
 		if err != nil {
 			return nil, err
 		}
-		if n != len(metaObjs) {
-			return nil, fmt.Errorf("store: compaction wrote %d metadata records of %d", n, len(metaObjs))
-		}
-		outs = append(outs, packOut{id: id, pack: pack, idx: idx, layer: l, class: midx.ClassMeta, objects: len(metaObjs), graph: s.graphOf(ctx, repo, ordered, names)})
+		outs = append(outs, o)
 	}
 	metaRecords := 0
 	for _, o := range outs {
@@ -237,4 +224,33 @@ func (s *Service) splitPacks(ctx context.Context, repo Repo, prefix string, r *r
 		return nil, fmt.Errorf("store: compaction read %d records of %d", seen+dropped, r.objects())
 	}
 	return outs, nil
+}
+
+// wholeOut builds a pack of whole objects of class and its layer. A metadata pack is in history order, with the graph
+// of its commits.
+func (s *Service) wholeOut(ctx context.Context, repo Repo, objs []gitpack.Object, class string) (packOut, error) {
+	if class == midx.ClassMeta {
+		objs = orderMeta(objs)
+	}
+	pack, idx, names := gitpack.Build(objs)
+	it := idxRecords{gitpack.NewIdxIter(ctx, len(objs), func(_ context.Context, off, n int64) ([]byte, error) {
+		if n < 0 {
+			return idx[off:], nil
+		}
+		return idx[off : off+n], nil
+	})}
+	idSum := sha256.Sum256(pack)
+	id := hex.EncodeToString(idSum[:])
+	l, n, err := midx.Merge(ctx, []midx.Iter{it}, []midx.Pack{midx.Pack{ID: id, Bytes: int64(len(pack))}.Keyed()}, len(objs), func(_ int, rec midx.Record) (midx.Record, error) { return rec, nil })
+	if err != nil {
+		return packOut{}, err
+	}
+	if n != len(objs) {
+		return packOut{}, fmt.Errorf("store: a pack of %d objects has %d records", len(objs), n)
+	}
+	o := packOut{id: id, pack: pack, idx: idx, layer: l, class: class, objects: len(objs)}
+	if class == midx.ClassMeta {
+		o.graph = s.graphOf(ctx, repo, objs, names)
+	}
+	return o, nil
 }
