@@ -11,6 +11,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -194,6 +195,29 @@ pub struct NativeBackend {
     cold_trees: Mutex<ColdTrees>,
     commit_cache: Mutex<clru::CLruCache<CommitId, Commit>>,
     reads: std::sync::OnceLock<ReadPool>,
+    path_reads: AtomicUsize,
+    path_singles: AtomicUsize,
+}
+
+/// Held while a snapshot settles its paths: the trees that it reads lie along the changed paths, so the fan-out rule
+/// would ask for every tree below a parent for the sake of a few.
+pub struct PathReads(Arc<jj_lib::store::Store>);
+
+pub fn path_reads(store: &Arc<jj_lib::store::Store>) -> PathReads {
+    if let Some(b) = store.backend().downcast_ref::<NativeBackend>()
+        && b.path_reads.fetch_add(1, Ordering::Relaxed) == 0
+    {
+        b.path_singles.store(0, Ordering::Relaxed);
+    }
+    PathReads(store.clone())
+}
+
+impl Drop for PathReads {
+    fn drop(&mut self) {
+        if let Some(b) = self.0.backend().downcast_ref::<NativeBackend>() {
+            b.path_reads.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl NativeBackend {
@@ -254,6 +278,10 @@ impl Debug for NativeBackend {
 const COMMIT_CACHE: usize = 8192;
 const PREFETCH_BATCH: usize = crate::ctl::batch_len(crate::ctl::WINDOW_BATCH_BLOB);
 const COLD_SIBLINGS: usize = 3;
+/// A request for all the trees below a parent costs about as much as 80 single reads, and the settle of a snapshot
+/// near its base reads about 34 trees along the changed paths, so the first reads of a settle go one at a time and a
+/// settle far from its base falls back to the fan-out rule.
+const PATH_SINGLES: usize = 64;
 const TREES_BYTES: u64 = 16 << 20;
 const BULK_BYTES: usize = 64 << 20;
 const TRACKED_TREES: usize = 16384;
@@ -307,6 +335,8 @@ impl NativeBackend {
             cold_trees: Mutex::new(ColdTrees::default()),
             commit_cache: Mutex::new(clru::CLruCache::new(cache_cap(COMMIT_CACHE))),
             reads: std::sync::OnceLock::new(),
+            path_reads: AtomicUsize::new(0),
+            path_singles: AtomicUsize::new(0),
         })
     }
 
@@ -617,6 +647,11 @@ impl NativeBackend {
     /// ask once more than it needs. A daemon without the op, or a failed read, leaves the reads to
     /// go one at a time. The state is dropped when it passes TRACKED_TREES trees.
     fn note_cold_tree(&self, id: &TreeId) {
+        if self.path_reads.load(Ordering::Relaxed) > 0
+            && self.path_singles.fetch_add(1, Ordering::Relaxed) < PATH_SINGLES
+        {
+            return;
+        }
         let parent = {
             let mut cold = self.cold_trees.lock().unwrap();
             let Some(parent) = cold.parent.get(id).cloned() else {

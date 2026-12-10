@@ -1294,3 +1294,60 @@ fn a_swap_that_cannot_connect_is_not_sent() {
     assert!(got.is_err());
     assert!(!sent.load(Ordering::SeqCst), "no request left the client");
 }
+
+fn wide_workspace(f: &Fixture, dirs: usize) -> common::Workspace {
+    let owned: Vec<(String, String)> = (0..dirs)
+        .map(|i| (format!("d{i}/f"), i.to_string()))
+        .collect();
+    let files: BTreeMap<&str, &str> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    f.workspace(&files, &[])
+}
+
+fn edit_dirty(f: &Fixture, ws: &common::Workspace, dirs: impl Iterator<Item = usize>) {
+    for i in dirs {
+        let path = format!("d{i}/f");
+        std::fs::write(ws.mount.join(&path), "new").unwrap();
+        let entry = serde_json::json!({"path": path, "kind": "file"});
+        f.daemon.state.lock().unwrap().entries.push(entry);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(120));
+}
+
+#[test]
+fn a_snapshot_that_settles_a_few_paths_asks_for_no_bulk_trees() {
+    let f = Fixture::new();
+    let ws = wide_workspace(&f, 30);
+    edit_dirty(&f, &ws, (0..6).map(|i| i * 3));
+    f.jj(&ws.mount, &["describe", "-m", "x"]);
+    edit_dirty(&f, &ws, (0..6).map(|i| i * 3 + 1));
+    let before = f.daemon.ops("trees");
+    f.jj(&ws.mount, &["describe", "-m", "y"]);
+    assert_eq!(f.daemon.ops("trees"), before);
+}
+
+#[test]
+fn a_snapshot_that_settles_many_paths_still_asks_for_bulk_trees() {
+    let f = Fixture::new();
+    let ws = wide_workspace(&f, 200);
+    edit_dirty(&f, &ws, 0..150);
+    f.jj(&ws.mount, &["describe", "-m", "x"]);
+    edit_dirty(&f, &ws, 150..151);
+    let before = f.daemon.ops("trees");
+    f.jj(&ws.mount, &["describe", "-m", "y"]);
+    assert!(f.daemon.ops("trees") > before);
+}
+
+#[test]
+fn a_walk_after_a_settle_in_the_same_command_still_asks_for_bulk_trees() {
+    let f = Fixture::new();
+    let ws = wide_workspace(&f, 30);
+    edit_dirty(&f, &ws, 0..2);
+    f.jj(&ws.mount, &["describe", "-m", "x"]);
+    edit_dirty(&f, &ws, 2..3);
+    let before = f.daemon.ops("trees");
+    f.jj(&ws.mount, &["file", "list"]);
+    assert!(f.daemon.ops("trees") > before);
+}

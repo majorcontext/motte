@@ -42,6 +42,7 @@ impl LockedVfsWorkingCopy {
         t_all: Instant,
     ) -> Result<(MergedTree, SnapshotStats), SnapshotError> {
         let start_ns = now_ns();
+        let _paths = crate::backend::path_reads(&self.store);
         let base_id = TreeId::try_from_hex(&reply.base_tree)
             .filter(|_| reply.base_tree.len() == 40)
             .ok_or_else(|| snap_err("the daemon names no base tree", reply.base_tree.clone()))?;
