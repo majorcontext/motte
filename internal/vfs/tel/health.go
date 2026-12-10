@@ -34,7 +34,7 @@ type Health struct {
 
 // HistFigures are the figures of the history directories that vfs.health reports.
 type HistFigures struct {
-	Hits, Misses, BadObjects, BadPacks, FetchFailures, Bytes, Evictions int64
+	Hits, Misses, BadObjects, BadPacks, FetchFailures, Bytes, Evictions, Requests, Unsupported int64
 }
 
 var healthMetrics = []string{"/sched/goroutines:goroutines", "/memory/classes/heap/objects:bytes", "/sched/pauses/total/gc:seconds"}
@@ -63,7 +63,7 @@ func (h *Health) emit(ctx context.Context) {
 		f := h.Hist()
 		args = append(args, slog.Int64("hist_hits", f.Hits), slog.Int64("hist_misses", f.Misses), slog.Int64("hist_bad_objects", f.BadObjects),
 			slog.Int64("hist_bad_packs", f.BadPacks), slog.Int64("hist_fetch_failures", f.FetchFailures), slog.Int64("hist_bytes", f.Bytes),
-			slog.Int64("hist_evictions", f.Evictions))
+			slog.Int64("hist_evictions", f.Evictions), slog.Int64("hist_requests", f.Requests), slog.Int64("hist_unsupported", f.Unsupported))
 	}
 	if v := samples[0].Value; v.Kind() == metrics.KindUint64 {
 		args = append(args, slog.Uint64("goroutines", v.Uint64()))

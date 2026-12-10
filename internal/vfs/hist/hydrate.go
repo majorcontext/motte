@@ -91,6 +91,7 @@ func (d *Dir) Hydrate(ctx context.Context, src Source, commit gitpack.SHA, n int
 	res := Result{Requested: true}
 	var wasBusy, wasBad bool
 	for {
+		d.Stats.Requests.Add(1)
 		ans, err := src.HistoryPack(ctx, commit, n, since, d.cap)
 		if errors.Is(err, ErrBusy) && !wasBusy {
 			wasBusy = true
@@ -102,6 +103,7 @@ func (d *Dir) Hydrate(ctx context.Context, src Source, commit gitpack.SHA, n int
 			}
 		}
 		if errors.Is(err, ErrUnsupported) {
+			d.Stats.Unsupported.Add(1)
 			d.unsupportedAt = time.Now()
 			return res, err
 		}
@@ -191,7 +193,7 @@ func (d *Dir) Close() {
 
 // Totals are the figures of every directory that the process has open.
 type Totals struct {
-	Hits, Misses, BadObjects, BadPacks, FetchFailures, Evictions, Bytes int64
+	Hits, Misses, BadObjects, BadPacks, FetchFailures, Evictions, Bytes, Requests, Unsupported int64
 }
 
 // Sum adds the figures of the open directories.
@@ -208,6 +210,8 @@ func Sum() Totals {
 		t.FetchFailures += s.FetchFailures.Load()
 		t.Evictions += s.Evictions.Load()
 		t.Bytes += e.d.Bytes()
+		t.Requests += s.Requests.Load()
+		t.Unsupported += s.Unsupported.Load()
 	}
 	return t
 }

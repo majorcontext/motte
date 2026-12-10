@@ -33,7 +33,7 @@ var (
 )
 
 type Stats struct {
-	Hits, Misses, BadObjects, BadPacks, FetchFailures, Evictions atomic.Int64
+	Hits, Misses, BadObjects, BadPacks, FetchFailures, Evictions, Requests, Unsupported atomic.Int64
 }
 
 type sized struct {

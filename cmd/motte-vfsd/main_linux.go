@@ -149,5 +149,6 @@ func serve(ctx context.Context, srv *fuse.Server) {
 
 func histFigures() tel.HistFigures {
 	t := hist.Sum()
-	return tel.HistFigures{Hits: t.Hits, Misses: t.Misses, BadObjects: t.BadObjects, BadPacks: t.BadPacks, FetchFailures: t.FetchFailures, Bytes: t.Bytes, Evictions: t.Evictions}
+	return tel.HistFigures{Hits: t.Hits, Misses: t.Misses, BadObjects: t.BadObjects, BadPacks: t.BadPacks, FetchFailures: t.FetchFailures, Bytes: t.Bytes, Evictions: t.Evictions,
+		Requests: t.Requests, Unsupported: t.Unsupported}
 }

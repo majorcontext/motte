@@ -118,8 +118,8 @@ func TestAServiceWithoutTheRouteIsAskedAgainOnlyAfterTheWait(t *testing.T) {
 				t.Fatalf("hydrate %d: err %v after %d requests, want ErrUnsupported after %d", i, err, len(src.since), want)
 			}
 		}
-		if n := d.Stats.FetchFailures.Load(); n != 0 {
-			t.Errorf("a service without the route counted %d fetch failures, want 0", n)
+		if f, r, u := d.Stats.FetchFailures.Load(), d.Stats.Requests.Load(), d.Stats.Unsupported.Load(); f != 0 || r != 2 || u != 2 {
+			t.Errorf("fetch failures %d, requests %d, unsupported %d, want 0, 2 and 2", f, r, u)
 		}
 	})
 }
