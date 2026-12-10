@@ -235,6 +235,7 @@ func (ms *Server) CloseFD() error {
 		return errors.New("fuse: CloseFD after ServeFD started")
 	}
 	rc.state = rsDead
+	rc.cond.Broadcast()
 	ms.fuseFD.loops.Done()
 	return ms.fuseFD.close()
 }
@@ -315,6 +316,43 @@ func (ms *Server) disconnected() bool {
 	return dead
 }
 
+// watchDisconnect ends the server when the kernel aborts the connection while
+// the reader is stopped, because a handler that waits only for its
+// cancellation would otherwise keep a drain waiting. The returned function
+// stops the watch and waits for it.
+func (ms *Server) watchDisconnect() func() {
+	var pipe [2]int
+	if unix.Pipe2(pipe[:], unix.O_CLOEXEC) != nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var dead bool
+		ms.fuseFD.withFD(func(fd int) {
+			p := []unix.PollFd{{Fd: int32(fd)}, {Fd: int32(pipe[0]), Events: unix.POLLIN}}
+			for {
+				if _, err := unix.Poll(p, -1); err != unix.EINTR {
+					dead = p[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0
+					return
+				}
+			}
+		})
+		if dead {
+			ms.terminal(nil)
+			ms.cancelAll()
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			unix.Close(pipe[1])
+			<-done
+			unix.Close(pipe[0])
+		})
+	}
+}
+
 // ServeFD runs the request loop with one reader. It returns nil when the
 // kernel ended the connection or a DESTROY request arrived, the cause when a
 // read or a reply failed (wrapping ErrUnclean for a reply), and ErrQuiesced
@@ -330,6 +368,7 @@ func (ms *Server) ServeFD() (result error) {
 		return errors.New("fuse: ServeFD called twice or after CloseFD")
 	}
 	rc.state = rsRunning
+	rc.cond.Broadcast()
 	rc.mu.Unlock()
 	defer close(rc.done)
 	defer func() {
@@ -371,8 +410,8 @@ func (ms *Server) ServeFD() (result error) {
 			case errors.Is(rerr, os.ErrDeadlineExceeded):
 			case rerr == syscall.ENOENT || rerr == syscall.EINTR || rerr == syscall.EAGAIN:
 			case rerr == syscall.ENODEV || rerr == syscall.ECONNABORTED:
-				ms.cancelAll()
 				ms.terminal(nil)
+				ms.cancelAll()
 			default:
 				ms.opts.Logger.Printf("Failed to read from fuse conn: %v", rerr)
 				ms.terminal(fmt.Errorf("fuse: reading a request: %w", rerr))
@@ -448,9 +487,41 @@ func (ms *Server) serveOne(req *requestAlloc) {
 		completed = true
 		return
 	}
+	switch replyFailure(op, err) {
+	case failRetired:
+		completed = true
+		return
+	case failDisconnected:
+		ms.terminal(nil)
+		ms.cancelAll()
+		completed = true
+		return
+	}
 	ms.opts.Logger.Printf("writer: write failed, err: %v. opcode: %v", err, operationName(op))
 	ms.terminal(fmt.Errorf("%w: %v for %s", ErrUnclean, err, operationName(op)))
 	completed = true
+}
+
+type replyOutcome int
+
+const (
+	failUnclean replyOutcome = iota
+	failRetired
+	failDisconnected
+)
+
+// replyFailure classifies a failed reply write. The kernel answers ENOENT to
+// the reply of an INTERRUPT whose target it already completed, which is no
+// fault; ENODEV means that the connection ended. Any other failure of any
+// reply can leave a request unanswered.
+func replyFailure(op uint32, err error) replyOutcome {
+	switch {
+	case op == _OP_INTERRUPT && errors.Is(err, syscall.ENOENT):
+		return failRetired
+	case errors.Is(err, syscall.ENODEV):
+		return failDisconnected
+	}
+	return failUnclean
 }
 
 // writeChecked sends one complete reply frame with a single writev, retries
@@ -548,7 +619,20 @@ func (ms *Server) WaitParked(ctx context.Context) error {
 // abort the connection.
 func (ms *Server) Quiesce(ctx context.Context) (int, error) {
 	rc := ms.resume
+	stop := context.AfterFunc(ctx, func() {
+		rc.mu.Lock()
+		rc.cond.Broadcast()
+		rc.mu.Unlock()
+	})
+	defer stop()
 	rc.mu.Lock()
+	for rc.state == rsNew && ctx.Err() == nil {
+		rc.cond.Wait()
+	}
+	if err := ctx.Err(); err != nil && rc.state == rsNew {
+		rc.mu.Unlock()
+		return -1, err
+	}
 	switch rc.state {
 	case rsRunning:
 	case rsDead:
@@ -566,12 +650,8 @@ func (ms *Server) Quiesce(ctx context.Context) (int, error) {
 	rc.state = rsDraining
 	rc.mu.Unlock()
 	ms.fuseFD.file.SetReadDeadline(pastDeadline)
-	stop := context.AfterFunc(ctx, func() {
-		rc.mu.Lock()
-		rc.cond.Broadcast()
-		rc.mu.Unlock()
-	})
-	defer stop()
+	unwatch := ms.watchDisconnect()
+	defer unwatch()
 
 	rc.mu.Lock()
 	rollback := func(err error) (int, error) {
@@ -629,6 +709,7 @@ func (ms *Server) Quiesce(ctx context.Context) (int, error) {
 	rc.state = rsQuiesced
 	rc.cond.Broadcast()
 	rc.mu.Unlock()
+	unwatch()
 	<-rc.done
 	ms.fuseFD.close()
 	return dup, nil

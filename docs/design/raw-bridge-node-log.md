@@ -29,3 +29,5 @@ The mount returns a handle that owns the server, the log and the reservation tog
 - A failed unmount keeps the log open and the reservation held, and an append still succeeds afterwards.
 - A path with `..` after a symbolic link, and a directory that is replaced after the file was created, open and remove the right file.
 - Two directory names for one directory share one reservation.
+
+Parked: node-log ownership (a node that adopts or retires the log of a dead connection at startup) is not built. The bookmark `node-log-ownership` keeps the design and the code; the in-process handoff keeps the same bridge and needs no log.
