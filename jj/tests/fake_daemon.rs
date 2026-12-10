@@ -1058,6 +1058,27 @@ fn put_blob_file_refuses_a_file_that_grew_past_its_size() {
     assert!(err.to_string().contains("grew"), "{err}");
 }
 
+/// Catches an upload that sends its next chunk after the command has ended: the daemon holds the
+/// answer of the first chunk while the command finishes, and no request may follow it.
+#[test]
+fn a_command_that_ends_during_an_upload_sends_no_further_request() {
+    use std::io::Write as _;
+    let d = FakeDaemon::start(true);
+    let (ctx, _guard) = motte_jj::context::begin();
+    let c = CtlClient::new(d.path());
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&vec![b'x'; 20 << 20]).unwrap();
+    d.state.lock().unwrap().hold_blobappend = true;
+    let up = std::thread::spawn(move || c.put_blob_file(20 << 20, &mut file));
+    while d.ops("blobappend") == 0 {
+        std::thread::yield_now();
+    }
+    ctx.finish().unwrap();
+    d.state.lock().unwrap().hold_blobappend = false;
+    assert!(up.join().unwrap().is_err());
+    assert_eq!((d.ops("blobappend"), d.ops("blobclose")), (1, 0));
+}
+
 #[test]
 fn a_snapshot_asks_the_daemon_to_skip_only_ignored_layer_roots_that_the_tree_lacks() {
     let f = Fixture::new();

@@ -24,6 +24,7 @@ impl CtlClient {
         }
         let mut lost = None;
         for attempt in 0..2 {
+            self.check_live()?;
             let pooled = if attempt == 0 {
                 self.idle.lock().unwrap().pop()
             } else {
@@ -47,6 +48,7 @@ impl CtlClient {
     }
 
     fn send(&self, conn: &mut Conn, req: &Request) -> StoreResult<serde_json::Value> {
+        self.check_live()?;
         let v = self.call_once(conn, &self.encode(req))?;
         Self::answered(&v).map_or(Ok(v), Err)
     }

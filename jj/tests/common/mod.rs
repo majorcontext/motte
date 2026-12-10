@@ -127,6 +127,7 @@ pub struct State {
     pub hold_putbatch: bool,
     /// A `putop` waits, up to ten seconds, until a test clears this.
     pub hold_putop: bool,
+    pub hold_blobappend: bool,
     /// The `putop` requests and the op-heads swaps that arrived while a `putbatch` waited.
     pub putops_during_putbatch: usize,
     pub swaps_during_putbatch: usize,
@@ -767,6 +768,7 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
             hold_while(&state, |st| st.hold_putop);
             st = state.lock().unwrap();
         }
+        st = hold_blobappend(&state, st, &request);
         let delay = (st.delay_putbatch_ms > 0 || st.hold_putbatch) && request["op"] == "putbatch";
         if delay {
             let ms = st.delay_putbatch_ms;
@@ -794,6 +796,19 @@ fn wait_putbatch(state: &Mutex<State>, ms: u64) {
         return std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     hold_while(state, |st| st.hold_putbatch);
+}
+
+fn hold_blobappend<'a>(
+    state: &'a Mutex<State>,
+    st: MutexGuard<'a, State>,
+    request: &Value,
+) -> MutexGuard<'a, State> {
+    if !(st.hold_blobappend && request["op"] == "blobappend") {
+        return st;
+    }
+    drop(st);
+    hold_while(state, |st| st.hold_blobappend);
+    state.lock().unwrap()
 }
 
 fn hold_drop(state: &Mutex<State>, mut st: MutexGuard<'_, State>) {
@@ -1093,6 +1108,11 @@ impl Fixture {
             .env("JJ_EMAIL", "t@example.com")
             .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
             .env("MOTTE_VFS_SOCK", self.daemon.path());
+        if std::env::var_os("MOTTE_TEST_VIA_SERVER").is_some() {
+            cmd.env("MOTTE_JJ_SERVER", "eager")
+                .env("MOTTE_JJ_SERVER_DIR", self.dir.path().join("servers"))
+                .env("MOTTE_JJ_SERVER_IDLE_SECS", "60");
+        }
         for (k, v) in env {
             if *v == UNSET {
                 cmd.env_remove(k);
