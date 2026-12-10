@@ -51,11 +51,13 @@ const (
 )
 
 type resumeCtl struct {
-	mu       sync.Mutex
-	cond     *sync.Cond
-	state    resumeState
-	inflight int
-	cause    error
-	profile  Profile
-	done     chan struct{}
+	mu             sync.Mutex
+	cond           *sync.Cond
+	state          resumeState
+	inflight       int
+	quiesceWaiters int
+	makePipe       func([]int) error
+	cause          error
+	profile        Profile
+	done           chan struct{}
 }

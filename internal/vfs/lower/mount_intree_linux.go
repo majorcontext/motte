@@ -20,7 +20,7 @@ type serving struct {
 	err  error
 }
 
-// Intree is a mount that the in-tree resumable server serves. It needs root, because it mounts the device that it
+// Intree is a raw-bridge mount that the in-tree resumable server serves; the node bridge has no such mount. It needs root, because it mounts the device that it
 // opened. Handoff replaces the server and keeps the bridge, so node ids and handles do not change.
 type Intree struct {
 	mnt  string
@@ -44,7 +44,7 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 	if wrap != nil {
 		fsys = wrap(fsys)
 	}
-	mopt := fuse.MountOptions{MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, MaxBackground: 64, Debug: o.Debug, DisableSplice: true}
+	mopt := fuse.MountOptions{MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, MaxBackground: 64, Debug: o.Debug}
 	fd, err := unix.Open("/dev/fuse", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -64,6 +64,9 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 	}
 	m := &Intree{mnt: mnt, mopt: mopt, fsys: fsys, srv: srv}
 	m.serve()
+	if err := fuse.DisablePoll(mnt); err != nil {
+		return nil, errors.Join(err, m.Unmount())
+	}
 	return m, nil
 }
 
@@ -77,8 +80,11 @@ func (m *Intree) serve() {
 }
 
 // Handoff replaces the server over the same connection and the same bridge, in this process. It drains the old server,
-// then resumes on a duplicate of the device descriptor with no second FUSE_INIT. A failed drain leaves the old server
-// serving. A failure after the drain leaves the mount without a server; the caller unmounts it.
+// then resumes on a duplicate of the device descriptor with no second FUSE_INIT. A drain that does not finish, because
+// the context ended or the watcher could not start, leaves the old server serving; a drain that the end of the
+// connection interrupts reports that end. A failure after the drain releases the bridge and closes the last reference
+// to the device, which aborts the connection: queued requests get ECONNABORTED, later ones ENOTCONN, and the caller
+// unmounts. Callers must not open files of the new mount in this process until MountIntree returns.
 func (m *Intree) Handoff(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -90,6 +96,7 @@ func (m *Intree) Handoff(ctx context.Context) error {
 	srv, err := fuse.ResumeServerOnFD(m.fsys, fd, m.srv.Profile(), &m.mopt)
 	if err != nil {
 		unix.Close(fd)
+		m.fsys.OnUnmount()
 		return err
 	}
 	m.srv = srv
