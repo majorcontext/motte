@@ -88,6 +88,7 @@ type packGate struct {
 	failOn  atomic.Bool
 	hold    chan struct{}
 	entered chan struct{}
+	reading chan struct{}
 }
 
 func (g *packGate) Create(ctx context.Context, key string, data []byte) (bool, error) {
@@ -106,6 +107,10 @@ func (g *packGate) Create(ctx context.Context, key string, data []byte) (bool, e
 
 func (g *packGate) block(ctx context.Context, key string) error {
 	if g.armed.Load() && strings.HasSuffix(key, ".pack") {
+		select {
+		case g.reading <- struct{}{}:
+		default:
+		}
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -130,7 +135,7 @@ func TestAStepThatPassesItsTimeBudgetYieldsWithoutFailureAndTheNextRunIsSmaller(
 	t.Parallel()
 	w := newWorld(t)
 	landChain(t, w, 40)
-	gate := &packGate{Store: w.spy}
+	gate := &packGate{Store: w.spy, reading: make(chan struct{}, 1)}
 	svc := newService(w, gate)
 	before, err := store.LayerCount(svc, repo)
 	if err != nil {
@@ -151,6 +156,7 @@ func TestAStepThatPassesItsTimeBudgetYieldsWithoutFailureAndTheNextRunIsSmaller(
 	call := trap.MustWait(t.Context())
 	call.MustRelease(t.Context())
 	trap.Close()
+	<-gate.reading
 	w.clock.Advance(b.Compact.Time).MustWait(t.Context())
 	got := <-done
 	if got.err != nil || !got.res.Yielded {
