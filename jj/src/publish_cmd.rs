@@ -125,6 +125,7 @@ async fn rebuild_and_flush(
     let fd = std::os::fd::AsRawFd::as_raw_fd(&running);
     let mut child = std::process::Command::new(std::env::current_exe().map_err(cmd_err)?);
     child.args(std::env::args_os().skip(1)).env(REBUILT, "1");
+    motte_jj::process_env::caller_git_config(&mut child);
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(&mut child, move || {
             match libc::fcntl(fd, libc::F_SETFD, 0) {

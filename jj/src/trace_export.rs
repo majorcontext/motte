@@ -111,6 +111,7 @@ pub fn spawn(body: &[u8]) {
         return;
     };
     let mut cmd = Command::new(exe);
+    crate::process_env::caller_git_config(&mut cmd);
     cmd.arg(ARG)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
