@@ -36,16 +36,35 @@ func parseSHAs(names []string) ([]gitpack.SHA, *failure) {
 	return shas, nil
 }
 
-func serveHas(ctx context.Context, s store.HasStore, names []string) any {
+func (s *Server) has(ctx context.Context, st store.HasStore, names []string) any {
 	shas, bad := parseSHAs(names)
 	if bad != nil {
 		return *bad
 	}
-	present, err := s.Has(ctx, shas)
+	present := make([]bool, len(shas))
+	var rest []gitpack.SHA
+	var at []int
+	for i, sha := range shas {
+		if present[i] = s.knownPresent.has(sha); !present[i] {
+			rest, at = append(rest, sha), append(at, i)
+		}
+	}
+	if len(rest) == 0 {
+		return presentAnswer{present}
+	}
+	got, err := st.Has(ctx, rest)
 	if err != nil {
 		return storeFail(err)
 	}
-	return presentAnswer{nonNil(present)}
+	if len(got) != len(rest) {
+		return storeFail(fmt.Errorf("ctl: store answered %d of %d names", len(got), len(rest)))
+	}
+	for j, i := range at {
+		if present[i] = got[j]; got[j] {
+			s.knownPresent.add(rest[j])
+		}
+	}
+	return presentAnswer{present}
 }
 
 // serveWorkspace answers workspace: rq.SHA is the head operation, rq.Commit the commit of the mount and rq.Generation
@@ -114,6 +133,7 @@ func (s *Server) fetchObject(ctx context.Context, sha gitpack.SHA) (cachedObject
 			return nil, err
 		}
 		s.known.add(sha, t, data)
+		s.knownPresent.add(sha)
 		return cachedObject{t, data}, nil
 	})
 	select {
@@ -209,6 +229,7 @@ func (s *Server) putObjects(ctx context.Context, in []api.Object) ([]string, *fa
 		}
 		blobNames, blobs = append(blobNames, names[i]), append(blobs, o.Data)
 	}
+	s.knownPresent.add(names...)
 	if s.Cache != nil {
 		_ = s.Cache.Keep(blobNames, blobs)
 	}

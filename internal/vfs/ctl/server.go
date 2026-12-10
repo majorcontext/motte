@@ -69,9 +69,10 @@ type Server struct {
 
 	layersMu sync.RWMutex
 
-	opHeads opHeadsCache
-	known   objectCache
-	flight  singleflight.Group
+	opHeads      opHeadsCache
+	known        objectCache
+	knownPresent presence
+	flight       singleflight.Group
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
@@ -310,7 +311,7 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 		}
 	case "has":
 		if st, ok := s.Store.(store.HasStore); ok {
-			return serveHas(ctx, st, rq.SHAs)
+			return s.has(ctx, st, rq.SHAs)
 		}
 	case "workspace":
 		if st, ok := s.Store.(store.WorkspaceStore); ok {

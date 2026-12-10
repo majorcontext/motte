@@ -20,6 +20,7 @@ type wtStore struct {
 	objects atomic.Int64
 	blobs   atomic.Int64
 	bulk    atomic.Int64
+	asked   atomic.Int64
 }
 
 func (s *wtStore) PutObjects(_ context.Context, objs []gitpack.Object) error {
@@ -132,5 +133,70 @@ func TestAPutTheStoreRefusedKeepsNothing(t *testing.T) {
 	get(s, gitpack.Hash(gitpack.Blob, []byte("refused")))
 	if n := st.objects.Load(); n != 1 {
 		t.Errorf("get after a refused put made %d store reads, want 1", n)
+	}
+}
+
+func (s *wtStore) Has(_ context.Context, shas []gitpack.SHA) ([]bool, error) {
+	s.asked.Add(1)
+	out := make([]bool, len(shas))
+	for i, sha := range shas {
+		_, out[i] = s.held[sha]
+	}
+	return out, nil
+}
+
+func TestHasAnswersTheNamesThatThisDaemonKnowsToBePresentAndAsksTheStoreForTheRest(t *testing.T) {
+	t.Parallel()
+	s, st := wtServer(t)
+	names := putWire(t, s, gitpack.Object{Type: gitpack.Blob, Data: []byte("sent")})
+	absent := gitpack.Hash(gitpack.Blob, []byte("never sent")).String()
+	for range 2 {
+		got, _ := s.has(t.Context(), st, append(names, absent)).(presentAnswer)
+		if len(got.Present) != 2 || !got.Present[0] || got.Present[1] {
+			t.Fatalf("has = %+v, want the put blob present and the other absent", got)
+		}
+	}
+	if n := st.asked.Load(); n != 2 {
+		t.Errorf("two has made %d store calls, want 2: absent is never kept, and the put blob needs none", n)
+	}
+	st.held[gitpack.Hash(gitpack.Blob, []byte("late"))] = []byte("late")
+	late := gitpack.Hash(gitpack.Blob, []byte("late")).String()
+	for range 2 {
+		s.has(t.Context(), st, []string{late})
+	}
+	if n := st.asked.Load(); n != 3 {
+		t.Errorf("a name that the store answered present was asked again: %d store calls, want 3", n)
+	}
+}
+
+func TestHasAsksTheStoreAfterAPutThatTheStoreRefused(t *testing.T) {
+	t.Parallel()
+	s, st := wtServer(t)
+	st.refuse = true
+	data := []byte("refused")
+	if _, f := s.putObjects(t.Context(), []api.Object{{Type: "blob", Data: base64.StdEncoding.EncodeToString(data)}}); f == nil {
+		t.Fatal("put succeeded")
+	}
+	got, _ := s.has(t.Context(), st, []string{gitpack.Hash(gitpack.Blob, data).String()}).(presentAnswer)
+	if st.asked.Load() != 1 || len(got.Present) != 1 || got.Present[0] {
+		t.Errorf("has = %+v after %d store calls, want one call and absent", got, st.asked.Load())
+	}
+}
+
+func TestPresenceKeepsTwoGenerationsAndMovesAHitToTheNewer(t *testing.T) {
+	t.Parallel()
+	name := func(i uint32) gitpack.SHA { return gitpack.SHA{byte(i), byte(i >> 8), byte(i >> 16), 1} }
+	var p presence
+	for i := range uint32(presentNames/2 + 1) {
+		p.add(name(i))
+	}
+	if !p.has(name(0)) || !p.has(name(presentNames/2)) {
+		t.Fatal("a name of the older generation or the newest name is not held after one turn")
+	}
+	for i := range uint32(presentNames / 2) {
+		p.add(name(presentNames + i))
+	}
+	if p.has(name(1)) || !p.has(name(0)) {
+		t.Error("a name that was not read since the second turn is held, or the name that was read is lost")
 	}
 }
