@@ -47,10 +47,31 @@ func ParseCommit(data []byte) (Commit, error) {
 	}
 	c := Commit{Message: msg}
 	var haveTree, haveAuthor, haveCommitter bool
-	for _, line := range strings.Split(string(head), "\n") {
+	text := string(head)
+	var runs []string
+	runStart, runEnd := -1, -1
+	finish := func() {
+		if h := c.lastHeader(); h != nil {
+			h.raw = strings.Join(append(runs, text[runStart:runEnd]), "\n")
+		}
+		runs = nil
+	}
+	for at := 0; at <= len(text); {
+		end := strings.IndexByte(text[at:], '\n')
+		if end < 0 {
+			end = len(text)
+		} else {
+			end += at
+		}
+		line := text[at:end]
+		lineAt := at
+		at = end + 1
 		if strings.HasPrefix(line, " ") && c.lastHeader() != nil {
-			h := c.lastHeader()
-			h.raw += "\n" + line
+			if lineAt != runEnd+1 {
+				runs = append(runs, text[runStart:runEnd])
+				runStart = lineAt
+			}
+			runEnd = end
 			continue
 		}
 		key, value, _ := strings.Cut(line, " ")
@@ -72,7 +93,9 @@ func ParseCommit(data []byte) (Commit, error) {
 		case key == "committer" && haveAuthor && !haveCommitter:
 			c.Committer, haveCommitter = value, true
 		case haveCommitter && !identityKeys[key]:
+			finish()
 			c.extra = append(c.extra, header{key: key, raw: line})
+			runStart, runEnd = lineAt, end
 		default:
 			return Commit{}, Invalid("commit headers are not in the git order")
 		}
@@ -80,6 +103,7 @@ func ParseCommit(data []byte) (Commit, error) {
 	if !haveTree || !haveAuthor || !haveCommitter {
 		return Commit{}, Invalid("commit lacks a tree, an author or a committer")
 	}
+	finish()
 	return c, nil
 }
 

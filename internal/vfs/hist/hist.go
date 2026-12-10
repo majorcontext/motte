@@ -4,6 +4,7 @@
 package hist
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -511,12 +512,14 @@ func (d *Dir) Walk(commit gitpack.SHA, limit int) ([]gitpack.Object, bool) {
 
 func parents(commit []byte) []gitpack.SHA {
 	var out []gitpack.SHA
-	for _, line := range strings.Split(string(commit), "\n") {
-		if line == "" {
+	for rest := commit; len(rest) > 0; {
+		var line []byte
+		line, rest, _ = bytes.Cut(rest, []byte("\n"))
+		if len(line) == 0 {
 			break
 		}
-		if h, ok := strings.CutPrefix(line, "parent "); ok {
-			if s, err := gitpack.ParseSHA(h); err == nil {
+		if h, ok := bytes.CutPrefix(line, []byte("parent ")); ok && len(h) == 40 {
+			if s, err := gitpack.ParseSHA(string(h)); err == nil {
 				out = append(out, s)
 			}
 		}
