@@ -14,13 +14,27 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
-      - name: Kernel mount of the lower layer
+      - name: Kernel tests of the lower layer, one at a time
         env:
           GORACE: atexit_sleep_ms=0
         run: |
           set -o pipefail
           ls -l /dev/fuse
-          sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" MOTTE_TEST_REQUIRE_FUSE=1 go test -race -count=1 -p 1 -v -run 'Kernel' ./internal/vfs/lower
+          sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" MOTTE_TEST_REQUIRE_FUSE=1 go test -race -count=1 -p 1 -v -timeout 4m -run '^TestAKernelFailedHandoffReleasesTheBridgeOnce$' ./internal/vfs/lower
+          sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" MOTTE_TEST_REQUIRE_FUSE=1 go test -race -count=1 -p 1 -v -timeout 4m -run '^TestAKernelHandoffKeepsWhatWasPendingAndWhatWasOpen$' ./internal/vfs/lower
+          sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" MOTTE_TEST_REQUIRE_FUSE=1 go test -race -count=1 -p 1 -v -timeout 4m -run '^TestAKernelMountServesEveryBlobFromItsSegment$' ./internal/vfs/lower
+      - name: Kernel tests of the lower layer, together
+        env:
+          GORACE: atexit_sleep_ms=0
+        run: |
+          set -o pipefail
+          sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" MOTTE_TEST_REQUIRE_FUSE=1 go test -race -count=1 -p 1 -v -timeout 4m -run 'Kernel' ./internal/vfs/lower
+      - name: State of the FUSE connections after a failure
+        if: failure()
+        run: |
+          grep fuse /proc/self/mountinfo || true
+          for c in /sys/fs/fuse/connections/*; do echo "$c waiting=$(sudo cat $c/waiting)"; done
+          for p in $(pgrep -f 'lower.test|go test' || true); do echo "== $p"; sudo cat /proc/$p/stack 2>/dev/null || true; for t in /proc/$p/task/*; do sudo cat $t/stack 2>/dev/null | head -5; done; done
       - name: Privileged tests of the daemon
         env:
           GORACE: atexit_sleep_ms=0
