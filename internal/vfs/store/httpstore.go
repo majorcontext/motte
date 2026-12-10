@@ -65,6 +65,23 @@ type HTTPStore struct {
 	idle   *client.Client
 	hist   *client.Client
 	calls  atomic.Int64
+	refuse atomic.Pointer[func(api.Code)]
+}
+
+// OnRefusal sets the function that sees the code of each error that the store answers with, once for each answer, whether
+// the answer is a status or an error frame of a stream, and before its caller sees it.
+func (s *HTTPStore) OnRefusal(fn func(api.Code)) {
+	if fn == nil {
+		s.refuse.Store(nil)
+		return
+	}
+	s.refuse.Store(&fn)
+}
+
+func (s *HTTPStore) seen(e *client.Error) {
+	if fn := s.refuse.Load(); fn != nil {
+		(*fn)(e.Code)
+	}
 }
 
 // Calls is the number of store requests made so far.
@@ -117,14 +134,14 @@ func (s *HTTPStore) c() *client.Client {
 			hc.Transport = headerTransport{hc.Transport, s.Headers}
 		}
 		hc.Transport = countingTransport{hc.Transport, &s.calls}
-		s.cl = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&hc), client.WithBudget(0))
+		s.cl = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&hc), client.WithBudget(0), client.WithErrorObserver(s.seen))
 		// A transfer of a large blob takes as long as its size, so no timeout of the client covers it: the context
 		// of the call bounds it.
 		stream := hc
 		stream.Timeout = 0
-		s.stream = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithBudget(0))
-		s.idle = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithBudget(streamIdle))
-		s.hist = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream))
+		s.stream = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithBudget(0), client.WithErrorObserver(s.seen))
+		s.idle = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithBudget(streamIdle), client.WithErrorObserver(s.seen))
+		s.hist = client.New(s.BaseURL, s.Grant, client.WithHTTPClient(&stream), client.WithErrorObserver(s.seen))
 	})
 	return s.cl
 }

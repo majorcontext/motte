@@ -809,7 +809,6 @@ func (c *Cache) fetchLarge(ctx context.Context, s gitpack.SHA, size int64) (int,
 
 func (c *Cache) Keep(names []gitpack.SHA, blobs [][]byte) error { return c.keep(names, blobs, false) }
 
-// KeepVerified is Keep for blobs that the caller has already hashed to their names.
 func (c *Cache) KeepVerified(names []gitpack.SHA, blobs [][]byte) error {
 	return c.keep(names, blobs, true)
 }

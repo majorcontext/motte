@@ -132,7 +132,9 @@ func runMount(ctx context.Context, args []string) error {
 	}
 	logger.Info("mounted", "commit", sha.String(), "mnt", *mnt)
 	go func() {
-		if err := (&ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, ID: sf.workspace, Spans: spanSink}).Serve(ctx, ln); err != nil {
+		srv := &ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, ID: sf.workspace, Spans: spanSink}
+		st.OnRefusal(srv.ObserveRefusal)
+		if err := srv.Serve(ctx, ln); err != nil {
 			logger.Error("control socket failed", "error", err.Error())
 		}
 	}()

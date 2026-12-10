@@ -53,7 +53,19 @@ type Client struct {
 	http   *http.Client
 	budget time.Duration
 	// set is true after WithBudget.
-	set bool
+	set     bool
+	observe func(*Error)
+}
+
+// WithErrorObserver sets a function that sees each error that the store answered with a code, once, before the call
+// returns it, whether the answer is a status or an error frame of a stream.
+func WithErrorObserver(fn func(*Error)) Option { return func(c *Client) { c.observe = fn } }
+
+func (c *Client) seen(e *Error) *Error {
+	if c.observe != nil && e.Code != "" {
+		c.observe(e)
+	}
+	return e
 }
 
 type Option func(*Client)
@@ -160,9 +172,16 @@ func (c *Client) send(ctx context.Context, method, path string, body io.Reader, 
 		if err != nil {
 			return nil, err
 		}
-		return nil, decodeError(resp.StatusCode, raw)
+		return nil, c.seenErr(decodeError(resp.StatusCode, raw))
 	}
 	return resp, nil
+}
+
+func (c *Client) seenErr(err error) error {
+	if e, ok := err.(*Error); ok {
+		return c.seen(e)
+	}
+	return err
 }
 
 func decodeError(status int, raw []byte) error {
@@ -358,7 +377,7 @@ func (c *Client) BlobStream(ctx context.Context, shas []string, fn func(sha stri
 			if !ok {
 				cause = ErrUnexpected
 			}
-			return &Error{Status: f.Err.Code.Status(), Code: f.Err.Code, Message: f.Err.Message, Details: f.Err.Details, cause: cause}
+			return c.seen(&Error{Status: f.Err.Code.Status(), Code: f.Err.Code, Message: f.Err.Message, Details: f.Err.Details, cause: cause})
 		}
 		sha := hex.EncodeToString(f.SHA[:])
 		if next >= len(shas) || !strings.EqualFold(shas[next], sha) {
@@ -436,7 +455,7 @@ func (c *Client) HistoryPack(ctx context.Context, commit string, n int, since st
 			if !ok {
 				cause = ErrUnexpected
 			}
-			return HistoryPack{}, &Error{Status: f.Err.Code.Status(), Code: f.Err.Code, Message: f.Err.Message, Details: f.Err.Details, cause: cause}
+			return HistoryPack{}, c.seen(&Error{Status: f.Err.Code.Status(), Code: f.Err.Code, Message: f.Err.Message, Details: f.Err.Details, cause: cause})
 		case f.Tag == api.FrameHistoryWindow && i == 0:
 			if err := json.Unmarshal(f.Data, &out.Window); err != nil {
 				return HistoryPack{}, err

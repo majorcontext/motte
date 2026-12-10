@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/layers"
 	"go.majorcontext.com/motte/internal/vfs/otlpwire"
@@ -258,6 +259,13 @@ func (s *Server) dirty(ctx context.Context, rq request) any {
 	return dirtyAnswer{s.tokenAnswer(tok), nonNil(es), unchanged}
 }
 
+func (s *Server) ObserveRefusal(code api.Code) {
+	switch code {
+	case api.CodeClaimLost, api.CodeRepoDeleted, api.CodeWorkspaceDeleted, api.CodeRepoForbidden, api.CodeUnauthorized:
+		s.knownPresent.clear()
+	}
+}
+
 // callStatser is an optional part of Workspace: the recorder of the calls that the workspace reports in its
 // vfs.stats record.
 type callStatser interface{ CallStats() *tel.CallStats }
@@ -266,8 +274,10 @@ type callStatser interface{ CallStats() *tel.CallStats }
 // makes count under the recorder of the workspace too.
 func (s *Server) handle(ctx context.Context, c *conn, rq request) any {
 	ans := s.handleCounted(ctx, c, rq)
-	if f, ok := ans.(failure); ok && f.Code == CodeClaimLost {
-		s.opHeads.drop()
+	if f, ok := ans.(failure); ok {
+		if f.Code == CodeClaimLost {
+			s.opHeads.drop()
+		}
 	}
 	return ans
 }

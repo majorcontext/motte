@@ -4,12 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/layers"
 	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
@@ -21,6 +27,7 @@ type wtStore struct {
 	blobs   atomic.Int64
 	bulk    atomic.Int64
 	asked   atomic.Int64
+	onHas   func()
 }
 
 func (s *wtStore) PutObjects(_ context.Context, objs []gitpack.Object) error {
@@ -138,6 +145,9 @@ func TestAPutTheStoreRefusedKeepsNothing(t *testing.T) {
 
 func (s *wtStore) Has(_ context.Context, shas []gitpack.SHA) ([]bool, error) {
 	s.asked.Add(1)
+	if s.onHas != nil {
+		s.onHas()
+	}
 	out := make([]bool, len(shas))
 	for i, sha := range shas {
 		_, out[i] = s.held[sha]
@@ -188,13 +198,13 @@ func TestPresenceKeepsTwoGenerationsAndMovesAHitToTheNewer(t *testing.T) {
 	name := func(i uint32) gitpack.SHA { return gitpack.SHA{byte(i), byte(i >> 8), byte(i >> 16), 1} }
 	var p presence
 	for i := range uint32(presentNames/2 + 1) {
-		p.add(name(i))
+		p.add(0, name(i))
 	}
 	if !p.has(name(0)) || !p.has(name(presentNames/2)) {
 		t.Fatal("a name of the older generation or the newest name is not held after one turn")
 	}
 	for i := range uint32(presentNames / 2) {
-		p.add(name(presentNames + i))
+		p.add(0, name(presentNames+i))
 	}
 	if p.has(name(1)) || !p.has(name(0)) {
 		t.Error("a name that was not read since the second turn is held, or the name that was read is lost")
@@ -216,9 +226,11 @@ func TestAStoreAnswerThatDoesNotHashToItsNameIsRefusedAndKeepsAndMarksNothing(t 
 	if s.Cache.HasBlob(good) {
 		t.Error("the valid blob of a refused batch was kept")
 	}
-	s.has(t.Context(), st, []string{good.String(), bad.String()})
-	if n := st.asked.Load(); n != 1 {
-		t.Errorf("has made %d store calls after the refused answers, want 1: no name of them is known present", n)
+	for _, n := range []gitpack.SHA{good, bad} {
+		s.has(t.Context(), st, []string{n.String()})
+	}
+	if n := st.asked.Load(); n != 2 {
+		t.Errorf("has of each name made %d store calls after the refused answers, want 2: no name of them is known present", n)
 	}
 	st.held[bad] = []byte("wanted")
 	if a, ok := get(s, bad).(objectAnswer); !ok || a.Data != base64.StdEncoding.EncodeToString([]byte("wanted")) {
@@ -246,5 +258,204 @@ func TestAHistoryHitThatDoesNotHashToItsNameIsAMissAndIsNotKept(t *testing.T) {
 	}
 	if a, ok := s.getBlobs(t.Context(), []string{name.String()}, 0).(datasAnswer); !ok || len(a.Datas) != 1 || a.Datas[0] != want {
 		t.Errorf("getbatch = %+v, want the bytes of the store", a)
+	}
+}
+
+func hasRequest(names ...gitpack.SHA) request {
+	r := request{Op: "has"}
+	for _, n := range names {
+		r.SHAs = append(r.SHAs, n.String())
+	}
+	return r
+}
+
+type fenceHTTP struct {
+	refuse    atomic.Value
+	streamErr atomic.Value
+	asked     atomic.Int64
+}
+
+func (f *fenceHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if c, _ := f.refuse.Load().(api.Code); c != "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(c.Status())
+		_ = json.NewEncoder(w).Encode(api.ErrorBody{Error: api.Error{Code: c, Message: "refused"}})
+		return
+	}
+	if strings.HasSuffix(r.URL.Path, "/blobs/stream") {
+		w.Header().Set("Content-Type", api.BlobStreamType)
+		b := []byte("held")
+		_ = api.WriteBlobFrame(w, gitpack.Hash(gitpack.Blob, b), b)
+		if c, _ := f.streamErr.Load().(api.Code); c != "" {
+			_ = api.WriteErrorFrame(w, api.Error{Code: c, Message: "refused"})
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if strings.HasSuffix(r.URL.Path, "/objects/has") {
+		f.asked.Add(1)
+		var rq api.HasRequest
+		_ = json.NewDecoder(r.Body).Decode(&rq)
+		out := api.Has{Present: make([]bool, len(rq.SHAs))}
+		for i := range out.Present {
+			out.Present[i] = true
+		}
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
+	_, _ = w.Write([]byte("{}"))
+}
+
+type refusedPacker struct {
+	st   *store.HTTPStore
+	done chan struct{}
+}
+
+func (p refusedPacker) PackDeclared(context.Context, *int) ([]string, error) {
+	go func() {
+		defer close(p.done)
+		_, _ = p.st.Layer(context.Background(), strings.Repeat("a", 64))
+	}()
+	return []string{}, nil
+}
+
+func (refusedPacker) State(context.Context, string) layers.State { return layers.State{} }
+
+func (refusedPacker) Mounts() []layers.MountInfo { return nil }
+
+func TestABackgroundPackThatTheStoreRefusesClearsTheNamesKnownPresent(t *testing.T) {
+	t.Parallel()
+	s, f := fenceServer(t)
+	x := gitpack.Hash(gitpack.Blob, []byte("x"))
+	s.knownPresent.add(s.knownPresent.generation(), x)
+	p := refusedPacker{s.Store.(*store.HTTPStore), make(chan struct{})}
+	s.Layers = p
+	f.refuse.Store(api.CodeClaimLost)
+	if _, ok := s.handle(t.Context(), &conn{}, request{Op: "layerpack"}).(layerPackAnswer); !ok {
+		t.Fatal("layerpack did not start")
+	}
+	<-p.done
+	f.refuse.Store(api.Code(""))
+	s.handle(t.Context(), &conn{}, hasRequest(x))
+	if f.asked.Load() != 1 {
+		t.Errorf("has made %d store calls after the pack was refused, want 1", f.asked.Load())
+	}
+}
+
+func TestARefusalThatNoControlReplyCarriesStillClearsTheNamesKnownPresent(t *testing.T) {
+	t.Parallel()
+	x := gitpack.Hash(gitpack.Blob, []byte("x"))
+	for _, via := range []string{"layer", "stream"} {
+		s, f := fenceServer(t)
+		st := s.Store.(*store.HTTPStore)
+		var seen atomic.Int64
+		st.OnRefusal(func(c api.Code) { seen.Add(1); s.ObserveRefusal(c) })
+		s.knownPresent.add(s.knownPresent.generation(), x)
+		var err error
+		switch via {
+		case "layer":
+			f.refuse.Store(api.CodeClaimLost)
+			_, err = st.Layer(t.Context(), strings.Repeat("a", 64))
+		default:
+			f.streamErr.Store(api.CodeRepoDeleted)
+			got := 0
+			err = st.StreamBlobs(t.Context(), []gitpack.SHA{gitpack.Hash(gitpack.Blob, []byte("held"))}, func(gitpack.SHA, []byte) error { got++; return nil })
+			if got != 1 {
+				t.Errorf("stream gave %d blobs before the error frame, want 1", got)
+			}
+		}
+		var ce *client.Error
+		if !errors.As(err, &ce) || ce.Code == "" {
+			t.Fatalf("%s: caller error = %v, want the typed refusal", via, err)
+		}
+		if seen.Load() != 1 {
+			t.Errorf("%s: the observer saw %d refusals, want 1", via, seen.Load())
+		}
+		f.refuse.Store(api.Code(""))
+		s.handle(t.Context(), &conn{}, hasRequest(x))
+		if f.asked.Load() != 1 {
+			t.Errorf("%s: has made %d store calls after the refusal, want 1", via, f.asked.Load())
+		}
+	}
+}
+
+func fenceServer(t *testing.T) (*Server, *fenceHTTP) {
+	t.Helper()
+	f := &fenceHTTP{}
+	ts := httptest.NewServer(f)
+	t.Cleanup(ts.Close)
+	st := &store.HTTPStore{BaseURL: ts.URL, Grant: func(context.Context) (string, error) { return "g", nil }}
+	s := &Server{Store: st, Cache: store.NewCache(st, t.TempDir())}
+	st.OnRefusal(s.ObserveRefusal)
+	return s, f
+}
+
+func TestAnAnswerOfAFenceThatTheStoreRefusesClearsTheNamesKnownPresent(t *testing.T) {
+	t.Parallel()
+	x := gitpack.Hash(gitpack.Blob, []byte("x"))
+	for _, code := range []api.Code{api.CodeClaimLost, api.CodeRepoDeleted, api.CodeWorkspaceDeleted, api.CodeRepoForbidden, api.CodeUnauthorized} {
+		for _, via := range []string{"has", "put", "get"} {
+			s, f := fenceServer(t)
+			s.knownPresent.add(s.knownPresent.generation(), x)
+			f.refuse.Store(code)
+			switch via {
+			case "has":
+				s.handle(t.Context(), &conn{}, hasRequest(gitpack.Hash(gitpack.Blob, []byte("y"))))
+			case "put":
+				s.handle(t.Context(), &conn{}, request{Op: "put", Type: "blob", Data: "eQ=="})
+			default:
+				get(s, gitpack.Hash(gitpack.Blob, []byte("y")))
+			}
+			f.refuse.Store(api.Code(""))
+			s.handle(t.Context(), &conn{}, hasRequest(x))
+			if f.asked.Load() != 1 {
+				t.Errorf("%s through %s: has of a name learned before the refusal made %d store calls, want 1", code, via, f.asked.Load())
+			}
+		}
+	}
+}
+
+func TestANameThatAnAnswerLearnsWhileAFenceClearsTheSetIsNotKept(t *testing.T) {
+	t.Parallel()
+	s, st := wtServer(t)
+	z := gitpack.Hash(gitpack.Blob, []byte("z"))
+	st.held[z] = []byte("z")
+	st.onHas = s.knownPresent.clear
+	s.handle(t.Context(), &conn{}, hasRequest(z))
+	st.onHas = nil
+	before := st.asked.Load()
+	s.handle(t.Context(), &conn{}, hasRequest(z))
+	if st.asked.Load() != before+1 {
+		t.Errorf("a name learned across a clear was answered from the set: %d store calls, want 1", st.asked.Load()-before)
+	}
+}
+
+func TestARebindKeepsTheNamesKnownPresent(t *testing.T) {
+	t.Parallel()
+	s, st := wtServer(t)
+	s.Epoch = NewEpoch(1)
+	x := gitpack.Hash(gitpack.Blob, []byte("x"))
+	putWire(t, s, gitpack.Object{Type: gitpack.Blob, Data: []byte("x")})
+	if f, ok := s.handle(t.Context(), &conn{}, request{Op: "rebind", Epoch: 2}).(failure); ok {
+		t.Fatalf("rebind failed: %+v", f)
+	}
+	s.handle(t.Context(), &conn{}, hasRequest(x))
+	if st.asked.Load() != 0 {
+		t.Errorf("has after a rebind made %d store calls, want none", st.asked.Load())
+	}
+}
+
+func TestALowerRebindEpochClearsNothing(t *testing.T) {
+	t.Parallel()
+	s, st := wtServer(t)
+	s.Epoch = NewEpoch(2)
+	x := gitpack.Hash(gitpack.Blob, []byte("x"))
+	putWire(t, s, gitpack.Object{Type: gitpack.Blob, Data: []byte("x")})
+	if f, ok := s.handle(t.Context(), &conn{}, request{Op: "rebind", Epoch: 1}).(failure); !ok || f.Code != CodeClaimLost {
+		t.Fatalf("rebind to a lower epoch = %+v, want vcs_claim_lost", f)
+	}
+	s.handle(t.Context(), &conn{}, hasRequest(x))
+	if n := st.asked.Load(); n != 0 {
+		t.Errorf("a refused local rebind cleared the set: has made %d store calls, want none", n)
 	}
 }

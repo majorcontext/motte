@@ -56,7 +56,9 @@ func runMountFSKit(ctx context.Context, args []string) error {
 	}
 	cache := store.NewCache(st, *cacheDir)
 	cache.Trees = store.SharedTrees
-	h := &ctlhost.Host{Srv: &ctl.Server{Store: st, Cache: cache, ID: sf.workspace, Spans: spanSink}, Cache: cache, Sock: *ctlSock, UID: int(*uid), GID: int(*gid), Tel: tl}
+	srv := &ctl.Server{Store: st, Cache: cache, ID: sf.workspace, Spans: spanSink}
+	st.OnRefusal(srv.ObserveRefusal)
+	h := &ctlhost.Host{Srv: srv, Cache: cache, Sock: *ctlSock, UID: int(*uid), GID: int(*gid), Tel: tl}
 	w := transport.Workspace{Cache: cache, Base: sha, StateDir: *state, Target: *mnt, UID: uint32(*uid), GID: uint32(*gid), Telemetry: tl, Clock: clock.Real(), Host: h}
 	tr := fskit.New(fskit.Options{GroupDir: *group})
 	if _, err := tr.Release(ctx, w); err != nil {

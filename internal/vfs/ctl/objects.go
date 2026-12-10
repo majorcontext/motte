@@ -41,6 +41,7 @@ func (s *Server) has(ctx context.Context, st store.HasStore, names []string) any
 	if bad != nil {
 		return *bad
 	}
+	gen := s.knownPresent.generation()
 	present := make([]bool, len(shas))
 	var rest []gitpack.SHA
 	var at []int
@@ -61,7 +62,7 @@ func (s *Server) has(ctx context.Context, st store.HasStore, names []string) any
 	}
 	for j, i := range at {
 		if present[i] = got[j]; got[j] {
-			s.knownPresent.add(rest[j])
+			s.knownPresent.add(gen, rest[j])
 		}
 	}
 	return presentAnswer{present}
@@ -126,6 +127,7 @@ func (s *Server) heldObject(sha gitpack.SHA) (gitpack.Type, []byte, bool) {
 // not end with the request that began it.
 func (s *Server) fetchObject(ctx context.Context, sha gitpack.SHA) (cachedObject, error) {
 	ch := s.flight.DoChan(sha.String(), func() (any, error) {
+		gen := s.knownPresent.generation()
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), objectReadBudget)
 		defer cancel()
 		t, data, err := s.Store.Object(rctx, sha)
@@ -136,7 +138,7 @@ func (s *Server) fetchObject(ctx context.Context, sha gitpack.SHA) (cachedObject
 			return nil, fmt.Errorf("ctl: store answered %s for the object %s", h, sha)
 		}
 		s.known.add(sha, t, data)
-		s.knownPresent.add(sha)
+		s.knownPresent.add(gen, sha)
 		return cachedObject{t, data}, nil
 	})
 	select {
@@ -179,13 +181,13 @@ func (s *Server) objects(ctx context.Context, rq request) any {
 	case "put":
 		shas, err := s.putObjects(ctx, []api.Object{{Type: rq.Type, Data: rq.Data}})
 		if err != nil {
-			return err
+			return *err
 		}
 		return shaAnswer{shas[0]}
 	}
 	shas, err := s.putObjects(ctx, rq.Objects)
 	if err != nil {
-		return err
+		return *err
 	}
 	return shasAnswer{shas}
 }
@@ -195,6 +197,7 @@ func (s *Server) putObjects(ctx context.Context, in []api.Object) ([]string, *fa
 		f := tooMany()
 		return nil, &f
 	}
+	gen := s.knownPresent.generation()
 	objs := make([]gitpack.Object, len(in))
 	names := make([]gitpack.SHA, len(in))
 	shas := make([]string, len(in))
@@ -232,7 +235,7 @@ func (s *Server) putObjects(ctx context.Context, in []api.Object) ([]string, *fa
 		}
 		blobNames, blobs = append(blobNames, names[i]), append(blobs, o.Data)
 	}
-	s.knownPresent.add(names...)
+	s.knownPresent.add(gen, names...)
 	if s.Cache != nil {
 		_ = s.Cache.KeepVerified(blobNames, blobs)
 	}

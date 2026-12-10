@@ -335,3 +335,29 @@ func TestHistoryPackEndsWithinItsBudgetWhenTheServiceStalls(t *testing.T) {
 		}
 	}
 }
+
+func TestErrorObserverSeesEachStoreErrorOnceAndNoLocalError(t *testing.T) {
+	t.Parallel()
+	frames := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", api.HistoryPackType)
+		_ = api.WriteHistoryFrame(w, api.FrameHistoryWindow, []byte(`{"v":1,"commits":["c"],"complete":true}`))
+		_ = api.WriteHistoryFrame(w, api.FrameHistoryPack, []byte("PACK"))
+		raw, _ := json.Marshal(api.ErrorBody{Error: api.Error{Code: api.CodeRepoDeleted, Message: "gone"}})
+		_ = api.WriteHistoryFrame(w, api.FrameError, raw)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(frames))
+	defer srv.Close()
+	var seen []api.Code
+	cl := client.New(srv.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t)), client.WithErrorObserver(func(e *client.Error) { seen = append(seen, e.Code) }))
+	_, err := cl.HistoryPack(t.Context(), "c", 0, "", func(api.HistoryWindow, []byte) error { return nil })
+	var ce *client.Error
+	if !errors.As(err, &ce) || ce.Code != api.CodeRepoDeleted || len(seen) != 1 || seen[0] != api.CodeRepoDeleted {
+		t.Fatalf("error %v, observed %v; want %s once", err, seen, api.CodeRepoDeleted)
+	}
+	seen = nil
+	local := &client.Error{Code: api.CodeClaimLost}
+	_, err = cl.HistoryPack(t.Context(), "c", 0, "", func(api.HistoryWindow, []byte) error { return local })
+	if !errors.Is(err, local) || len(seen) != 0 {
+		t.Fatalf("error %v, observed %v; want the error of the callback and no observation", err, seen)
+	}
+}

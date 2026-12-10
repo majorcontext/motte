@@ -21,6 +21,7 @@ func (s *Server) getBlobs(ctx context.Context, names []string, maxSize int64) an
 	if bad != nil {
 		return *bad
 	}
+	gen := s.knownPresent.generation()
 	blobs := make([][]byte, len(shas))
 	var missing []gitpack.SHA
 	var at []int
@@ -70,7 +71,7 @@ func (s *Server) getBlobs(ctx context.Context, names []string, maxSize int64) an
 				return newFailure(CodeStoreUnavailable, fmt.Sprintf("ctl: store answered %s for the blob %s", h, missing[j]))
 			}
 		}
-		s.knownPresent.add(missing...)
+		s.knownPresent.add(gen, missing...)
 		_ = s.Cache.KeepVerified(missing, got)
 		for j, i := range at {
 			if !r.skip(i, int64(len(got[j])), maxSize) {
