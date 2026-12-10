@@ -36,6 +36,10 @@ type rawFS struct {
 	files      map[uint64]*openFile
 	dirHandles map[uint64]*dirHandle
 	nextFh     uint64
+	inc        uint32
+
+	fileLog *nodeid.FileLog
+	hdr     nodeid.Header
 }
 
 type openFile struct {
@@ -54,9 +58,24 @@ type dirInfo struct {
 }
 
 func newRawFS(v *VFS, ttl time.Duration, log nodeid.Log) *rawFS {
-	b := &rawFS{RawFileSystem: fuse.NewDefaultRawFileSystem(), v: v, ttl: ttl, tbl: nodeid.NewTable(log), files: map[uint64]*openFile{}, dirHandles: map[uint64]*dirHandle{}}
+	return newRawFSOn(v, ttl, nodeid.NewTable(log), 1)
+}
+
+func newRawFSOn(v *VFS, ttl time.Duration, tbl *nodeid.Table, incarnation uint32) *rawFS {
+	b := &rawFS{RawFileSystem: fuse.NewDefaultRawFileSystem(), v: v, ttl: ttl, tbl: tbl, files: map[uint64]*openFile{}, dirHandles: map[uint64]*dirHandle{}, inc: incarnation}
 	b.dirs.Store(nodeid.RootSlot, &dirInfo{slot: nodeid.RootSlot})
 	return b
+}
+
+const fhCounterBits = 40
+
+// newFhLocked returns a handle that no earlier incarnation of the bridge issued. The caller holds b.mu.
+func (b *rawFS) newFhLocked() (uint64, syscall.Errno) {
+	if b.nextFh >= 1<<fhCounterBits-1 {
+		return 0, syscall.EIO
+	}
+	b.nextFh++
+	return uint64(b.inc)<<fhCounterBits | b.nextFh, 0
 }
 
 func (b *rawFS) String() string { return "motte-vfs" }
@@ -67,12 +86,33 @@ func fctx(cancel <-chan struct{}, h *fuse.InHeader) *fuse.Context {
 	return &fuse.Context{Caller: h.Caller, Cancel: cancel}
 }
 
-func (b *rawFS) dir(slot uint64) (*dirInfo, bool) {
-	d, ok := b.dirs.Load(slot)
-	if !ok {
-		return nil, false
+// dir returns the directory with slot, and rebuilds it from the table and the tree when this bridge has not seen it,
+// as after a takeover.
+func (b *rawFS) dir(ctx context.Context, slot uint64) (*dirInfo, syscall.Errno) {
+	if d, ok := b.dirs.Load(slot); ok {
+		return d.(*dirInfo), 0
 	}
-	return d.(*dirInfo), true
+	k, ok := b.tbl.Lookup(slot)
+	if !ok {
+		return nil, syscall.ESTALE
+	}
+	parent, errno := b.dir(ctx, k.Parent)
+	if errno != 0 {
+		return nil, errno
+	}
+	t, errno := b.dirTree(ctx, parent)
+	if errno != 0 {
+		return nil, errno
+	}
+	if t == nil || int(k.Index) >= len(t.Entries) {
+		return nil, syscall.ESTALE
+	}
+	e := t.Entries[k.Index]
+	if !e.IsDir() && !e.IsGitlink() {
+		return nil, syscall.ESTALE
+	}
+	d, _ := b.dirs.LoadOrStore(slot, &dirInfo{slot: slot, sha: e.SHA, path: join(parent.path, e.Name), gitlink: !e.IsDir()})
+	return d.(*dirInfo), 0
 }
 
 func (b *rawFS) dirTree(ctx context.Context, d *dirInfo) (*store.Tree, syscall.Errno) {
@@ -111,14 +151,16 @@ func (b *rawFS) known(id uint64) syscall.Errno {
 	if err != nil {
 		return syscall.ESTALE
 	}
+	ctx := context.Background()
 	if ref.Dir {
-		if _, ok := b.dir(ref.Slot); !ok {
-			return syscall.ESTALE
-		}
-		return 0
+		_, errno := b.dir(ctx, ref.Slot)
+		return errno
 	}
-	pd, ok := b.dir(ref.Parent)
-	if !ok || pd.gitlink {
+	pd, errno := b.dir(ctx, ref.Parent)
+	if errno != 0 {
+		return errno
+	}
+	if pd.gitlink {
 		return syscall.ESTALE
 	}
 	if pd.slot == nodeid.RootSlot {
@@ -148,9 +190,9 @@ func (b *rawFS) resolve(ctx context.Context, id uint64) (rawNode, syscall.Errno)
 		return rawNode{}, syscall.ESTALE
 	}
 	if ref.Dir {
-		d, ok := b.dir(ref.Slot)
-		if !ok {
-			return rawNode{}, syscall.ESTALE
+		d, errno := b.dir(ctx, ref.Slot)
+		if errno != 0 {
+			return rawNode{}, errno
 		}
 		if d.slot != nodeid.RootSlot {
 			if errno := b.v.awaitTrees(ctx); errno != 0 {
@@ -163,9 +205,9 @@ func (b *rawFS) resolve(ctx context.Context, id uint64) (rawNode, syscall.Errno)
 		}
 		return rawNode{path: d.path, vw: view{isDir: true, baseTree: t}, dir: d}, 0
 	}
-	pd, ok := b.dir(ref.Parent)
-	if !ok {
-		return rawNode{}, syscall.ESTALE
+	pd, errno := b.dir(ctx, ref.Parent)
+	if errno != 0 {
+		return rawNode{}, errno
 	}
 	if errno := b.v.awaitTrees(ctx); errno != 0 {
 		return rawNode{}, errno
@@ -373,10 +415,14 @@ func (b *rawFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 	h, errno := b.open(ctx, t, in, out)
 	if errno == 0 {
 		b.mu.Lock()
-		b.nextFh++
-		out.Fh = b.nextFh
-		b.files[out.Fh] = &openFile{h: h, id: in.NodeId}
+		out.Fh, errno = b.newFhLocked()
+		if errno == 0 {
+			b.files[out.Fh] = &openFile{h: h, id: in.NodeId}
+		}
 		b.mu.Unlock()
+		if errno != 0 {
+			h.Release(ctx)
+		}
 	}
 	t.done(errno, 0)
 	return fuse.Status(errno)

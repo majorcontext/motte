@@ -36,6 +36,13 @@ func NewTable(log Log) *Table {
 	return &Table{byKey: map[Key]uint64{}, log: log}
 }
 
+// SetLog attaches log to a table that was rebuilt by Replay, so that its next allocation is appended.
+func (t *Table) SetLog(log Log) {
+	t.mu.Lock()
+	t.log = log
+	t.mu.Unlock()
+}
+
 // Slot returns the slot of the directory at entry idx of the directory with slot parent and allocates it on first
 // sight. The slot is visible to others only after the log has taken its record.
 func (t *Table) Slot(parent uint64, idx uint32) (uint64, error) {

@@ -119,5 +119,7 @@ func (v *VFS) newRaw(ttl time.Duration) (*rawFS, func(), error) {
 		return nil, nil, err
 	}
 	v.nodeLog = l
-	return newRawFS(v, ttl, l), func() { _ = l.Close() }, nil
+	raw := newRawFS(v, ttl, l)
+	raw.fileLog, raw.hdr = l, h
+	return raw, func() { _ = l.Close() }, nil
 }

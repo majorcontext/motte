@@ -308,3 +308,102 @@ func TestReserveByWriteExtendsWithoutTouchingTheFileHead(t *testing.T) {
 		t.Errorf("file of %d bytes starts %q", len(data), data[:8])
 	}
 }
+
+func openedLog(t *testing.T, n int) (string, Header, *FileLog, *Table) {
+	t.Helper()
+	hd := Header{Key: [16]byte{3}, Base: [20]byte{4}, Salt: "s"}
+	path := filepath.Join(t.TempDir(), "nodes.log")
+	fl, err := CreateFileLog(path, hd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tb := NewTable(fl)
+	for i := range n {
+		if _, err := tb.Slot(RootSlot, uint32(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path, hd, fl, tb
+}
+
+func TestAReleasedLogIsAdoptedAndTheOldOwnerCannotCutIt(t *testing.T) {
+	t.Parallel()
+	path, hd, a, live := openedLog(t, 5)
+	boundary, err := a.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, tb, err := OpenFileLog(path, hd, boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(tb.keys, live.keys) {
+		t.Fatal("the adopted table differs from the live one")
+	}
+	s, err := tb.Slot(RootSlot, 9)
+	if err != nil || s != 7 {
+		t.Fatalf("Slot = %d, %v", s, err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Release(); err == nil {
+		t.Fatal("a released log released twice")
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	if _, rep, err := Replay(data); err != nil || rep.Len() != 6 {
+		t.Fatalf("replay after the old owner closed: %d slots, %v", rep.Len(), err)
+	}
+}
+
+func TestOpenFileLogRefusesAnotherConnectionAndABadBoundary(t *testing.T) {
+	t.Parallel()
+	path, hd, a, _ := openedLog(t, 3)
+	boundary, _ := a.Release()
+	other := hd
+	other.Key[0]++
+	for name, c := range map[string]struct {
+		h Header
+		b int64
+	}{
+		"another key":        {other, boundary},
+		"inside a record":    {hd, boundary - 2},
+		"beyond the records": {hd, boundary + 8},
+		"outside the file":   {hd, 1 << 40},
+		"zero":               {hd, 0},
+	} {
+		if l, _, err := OpenFileLog(path, c.h, c.b); err == nil {
+			_ = l.Close()
+			t.Errorf("%s: the log was adopted", name)
+		}
+	}
+}
+
+func TestAdoptionClearsWhatTheOldOwnerWroteAfterTheBoundary(t *testing.T) {
+	t.Parallel()
+	path, hd, a, live := openedLog(t, 3)
+	boundary := a.Size()
+	for i := 3; i < 6; i++ {
+		if _, err := live.Slot(RootSlot, uint32(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.Release(); err != nil {
+		t.Fatal(err)
+	}
+	b, tb, err := OpenFileLog(path, hd, boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if tb.Len() != 3 {
+		t.Fatalf("the adopted table has %d slots, want 3", tb.Len())
+	}
+	data, _ := os.ReadFile(path)
+	if !allZero(data[boundary:]) {
+		t.Fatal("bytes after the boundary were kept")
+	}
+}

@@ -35,11 +35,13 @@ func (b *rawFS) OpenDir(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenO
 		return fuse.Status(errno)
 	}
 	b.mu.Lock()
-	b.nextFh++
-	out.Fh = b.nextFh
-	b.dirHandles[out.Fh] = &dirHandle{id: in.NodeId}
+	fh, errno := b.newFhLocked()
+	if errno == 0 {
+		out.Fh = fh
+		b.dirHandles[fh] = &dirHandle{id: in.NodeId}
+	}
 	b.mu.Unlock()
-	return fuse.OK
+	return fuse.Status(errno)
 }
 
 func (b *rawFS) ReleaseDir(in *fuse.ReleaseIn) {

@@ -227,46 +227,51 @@ func (e *ReplayError) Error() string {
 // Replay rebuilds the table of a log. It returns the table of the records before the first damaged one with a
 // *ReplayError that names it, or a nil error when the log is whole.
 func Replay(data []byte) (Header, *Table, error) {
+	h, t, _, err := replay(data)
+	return h, t, err
+}
+
+func replay(data []byte) (Header, *Table, int64, error) {
 	r := bytes.NewReader(data)
 	h, err := readHeader(data, r)
 	if err != nil {
-		return h, nil, err
+		return h, nil, 0, err
 	}
 	t := NewTable(nil)
 	off := func() int64 { return int64(len(data) - r.Len()) }
 	for r.Len() > 0 {
 		at := off()
 		if rest := data[at:]; rest[0] == 0 && allZero(rest) {
-			return h, t, nil
+			return h, t, at, nil
 		}
 		n, err := binary.ReadUvarint(r)
 		if err != nil || n == 0 || n > maxRecord || n+4 > uint64(r.Len()) {
-			return h, t, &ReplayError{at, "torn or oversized record"}
+			return h, t, at, &ReplayError{at, "torn or oversized record"}
 		}
 		p := make([]byte, n+4)
 		_, _ = io.ReadFull(r, p)
 		if crc32.Checksum(p[:n], crcTable) != binary.LittleEndian.Uint32(p[n:]) {
-			return h, t, &ReplayError{at, "checksum mismatch"}
+			return h, t, at, &ReplayError{at, "checksum mismatch"}
 		}
 		pr := bytes.NewReader(p[:n])
 		var v [3]uint64
 		for i := range v {
 			if v[i], err = binary.ReadUvarint(pr); err != nil {
-				return h, t, &ReplayError{at, "bad payload"}
+				return h, t, at, &ReplayError{at, "bad payload"}
 			}
 		}
 		if v[0] != uint64(t.Len())+2 || v[2] > MaxIndex {
-			return h, t, &ReplayError{at, "slot out of sequence"}
+			return h, t, at, &ReplayError{at, "slot out of sequence"}
 		}
 		var got [1]uint64
 		if err := t.Slots([]Key{{v[1], uint32(v[2])}}, got[:]); err != nil {
-			return h, t, &ReplayError{at, "unknown parent"}
+			return h, t, at, &ReplayError{at, "unknown parent"}
 		}
 		if got[0] != v[0] {
-			return h, t, &ReplayError{at, "duplicate directory"}
+			return h, t, at, &ReplayError{at, "duplicate directory"}
 		}
 	}
-	return h, t, nil
+	return h, t, int64(len(data)), nil
 }
 
 func allZero(b []byte) bool {
@@ -276,4 +281,75 @@ func allZero(b []byte) bool {
 		}
 	}
 	return true
+}
+
+// Size is the number of bytes that the log holds: the header and every record appended so far.
+func (l *FileLog) Size() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return int64(l.size)
+}
+
+// Release gives the file up without cutting it, and returns the size that it holds. The next owner opens the file
+// with OpenFileLog at that size. A later Append or Close of this log changes nothing in the file.
+func (l *FileLog) Release() (int64, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.f == nil {
+		return 0, os.ErrClosed
+	}
+	var err error
+	if l.data != nil {
+		err = syscall.Munmap(l.data)
+		l.data = nil
+	}
+	if cerr := l.f.Close(); err == nil {
+		err = cerr
+	}
+	l.f = nil
+	return int64(l.size), err
+}
+
+// OpenFileLog takes over the log at path from the owner that released it at boundary. The header must equal want and
+// the records up to boundary must replay whole and end exactly there; anything after boundary is cleared, because the
+// previous owner no longer writes. The returned table has the log attached, so the next allocation is appended.
+func OpenFileLog(path string, want Header, boundary int64) (*FileLog, *Table, error) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fail := func(err error) (*FileLog, *Table, error) {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return fail(err)
+	}
+	if boundary <= 0 || boundary > st.Size() {
+		return fail(fmt.Errorf("nodeid: boundary %d is outside the node log of %d bytes", boundary, st.Size()))
+	}
+	l := &FileLog{f: f}
+	data, err := syscall.Mmap(int(f.Fd()), 0, int(st.Size()), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		return fail(err)
+	}
+	l.data = data
+	h, t, end, err := replay(data[:boundary])
+	if err != nil {
+		_ = syscall.Munmap(data)
+		return fail(err)
+	}
+	if h != want {
+		_ = syscall.Munmap(data)
+		return fail(errors.New("nodeid: the node log belongs to another connection or tree"))
+	}
+	if end != boundary {
+		_ = syscall.Munmap(data)
+		return fail(fmt.Errorf("nodeid: the node log ends at %d, not at the boundary %d", end, boundary))
+	}
+	clear(data[boundary:])
+	l.size = int(boundary)
+	t.SetLog(l)
+	return l, t, nil
 }
