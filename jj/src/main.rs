@@ -84,7 +84,7 @@ pub(crate) fn cmd_err(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) ->
 
 /// The client of the daemon of the workspace whose repo directory is `repo_path`.
 pub(crate) fn daemon(repo_path: &std::path::Path) -> Result<CtlClient, String> {
-    socket_path(&repo_path.join("store"))
+    socket_path(&motte_jj::context::current(), &repo_path.join("store"))
         .map(CtlClient::new)
         .map_err(|e| format!("no daemon socket: {e}; set MOTTE_VFS_SOCK"))
 }
@@ -170,7 +170,8 @@ fn main() -> std::process::ExitCode {
         motte_jj::trace_export::run();
         return std::process::ExitCode::SUCCESS;
     }
-    motte_jj::trace::init();
+    let (ctx, _guard) = motte_jj::context::begin();
+    motte_jj::trace::init(&ctx);
     let mut wcf = WorkingCopyFactories::new();
     wcf.insert(
         WC_NAME.to_owned(),
@@ -183,15 +184,7 @@ fn main() -> std::process::ExitCode {
         .add_subcommand(run_custom_command)
         .add_dispatch_hook(command_lock::hook)
         .run();
-    let stored = motte_jj::ctl::flush_all_deferred();
-    match &stored {
-        Ok(()) => motte_jj::stores::settle_unswapped(),
-        Err(e) => {
-            eprintln!("Error: cannot store the objects that this command wrote: {e}");
-            motte_jj::stores::discard_unswapped_ops();
-        }
-    }
-    motte_jj::trace::shutdown();
+    let stored = ctx.finish();
     if stored.is_err() && code == 0 {
         return std::process::ExitCode::FAILURE;
     }

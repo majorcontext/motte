@@ -16,6 +16,7 @@ impl CtlClient {
     /// connection, so one connection carries the whole upload. After a lost connection the upload
     /// starts again from `blobopen` on a new one; it never repeats a `blobappend` on another.
     pub(super) fn upload_blob(&self, size: u64, src: &mut File) -> StoreResult<gix::ObjectId> {
+        self.check_live()?;
         if size > MAX_LARGE_OBJECT_BYTES {
             return Err(StoreError::Local(format!(
                 "a blob of {size} bytes passes the limit of {MAX_LARGE_OBJECT_BYTES} bytes (256 MiB)"
@@ -46,7 +47,7 @@ impl CtlClient {
     }
 
     fn send(&self, conn: &mut Conn, req: &Request) -> StoreResult<serde_json::Value> {
-        let v = self.call_once(conn, &Self::encode(req))?;
+        let v = self.call_once(conn, &self.encode(req))?;
         Self::answered(&v).map_or(Ok(v), Err)
     }
 

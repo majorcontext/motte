@@ -52,7 +52,10 @@ impl ReadPool {
         });
         for _ in 0..WORKERS {
             let (shared, store) = (shared.clone(), store.clone());
-            std::thread::spawn(move || work(&shared, store.as_ref()));
+            let ctx = store.command_context();
+            std::thread::spawn(crate::context::bound_with(ctx, move || {
+                work(&shared, store.as_ref())
+            }));
         }
         Self { shared }
     }
@@ -144,14 +147,17 @@ fn read_each(shared: &Shared, store: &dyn ObjectStore, jobs: Vec<Job>) {
     }
     std::thread::scope(|s| {
         for group in groups {
-            s.spawn(move || {
-                for job in group {
-                    if shared.stopped() {
-                        return;
+            s.spawn(crate::context::bound_with(
+                crate::context::try_current(),
+                move || {
+                    for job in group {
+                        if shared.stopped() {
+                            return;
+                        }
+                        let _ = job.tx.send(store.get(&job.id));
                     }
-                    let _ = job.tx.send(store.get(&job.id));
-                }
-            });
+                },
+            ));
         }
     });
 }

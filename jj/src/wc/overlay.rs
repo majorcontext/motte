@@ -15,10 +15,7 @@ use jj_lib::working_copy::{SnapshotError, SnapshotOptions, SnapshotStats};
 
 use super::cache::FileCache;
 use super::settled::Settled;
-use super::{
-    Built, FORCE_FULL, IgnoreCtx, Item, LAST_SNAPSHOT, LockedVfsWorkingCopy, is_reserved, now_ns,
-    snap_err,
-};
+use super::{Built, IgnoreCtx, Item, LockedVfsWorkingCopy, is_reserved, now_ns, snap_err};
 use crate::ctl::{DirtyEntry, DirtyReply};
 
 const MAX_ROOTS: usize = 256;
@@ -33,6 +30,31 @@ fn removed_by_ancestor(items: &BTreeMap<String, Item>, path: &str) -> bool {
 }
 
 impl LockedVfsWorkingCopy {
+    fn save_after_flush(
+        &self,
+        cache: Option<FileCache>,
+        settled: Settled,
+    ) -> Result<(), SnapshotError> {
+        let state = self.state_path.clone();
+        if let Some(cache) = cache {
+            let state = state.clone();
+            self.ctl
+                .after_flush(move || {
+                    if let Err(e) = cache.save(&state) {
+                        eprintln!("warning: cannot write the snapshot cache: {e}");
+                    }
+                })
+                .map_err(|e| snap_err("cannot register the snapshot cache write", e))?;
+        }
+        self.ctl
+            .after_flush(move || {
+                if let Err(e) = settled.save(&state) {
+                    eprintln!("warning: cannot write the settled token: {e}");
+                }
+            })
+            .map_err(|e| snap_err("cannot register the settled token write", e))
+    }
+
     pub(super) async fn snapshot_overlay(
         &mut self,
         options: &SnapshotOptions<'_>,
@@ -52,10 +74,11 @@ impl LockedVfsWorkingCopy {
             .overlay_items(&base, std::mem::take(&mut reply.entries))
             .await?;
         op.set("dirty_files", n_entries as i64);
-        LAST_SNAPSHOT[0].store(n_entries as u64, Ordering::Relaxed);
-        LAST_SNAPSHOT[1].store(0, Ordering::Relaxed);
+        let ctx = self.ctl.context().clone();
+        ctx.last_snapshot[0].store(n_entries as u64, Ordering::Relaxed);
+        ctx.last_snapshot[1].store(0, Ordering::Relaxed);
         let loaded = FileCache::load(&self.state_path, &reply.base_tree, &self.st.mount);
-        let full = FORCE_FULL.load(Ordering::Relaxed);
+        let full = ctx.force_full.load(Ordering::Relaxed);
         let built = self
             .build_tree(options, &items, Some(&loaded), !full, start_ns)
             .await?;
@@ -83,20 +106,7 @@ impl LockedVfsWorkingCopy {
             ..
         } = built;
         let next = loaded.with_files(stamps);
-        if next != loaded {
-            let state = self.state_path.clone();
-            self.ctl.after_flush(move || {
-                if let Err(e) = next.save(&state) {
-                    eprintln!("warning: cannot write the snapshot cache: {e}");
-                }
-            });
-        }
-        let state = self.state_path.clone();
-        self.ctl.after_flush(move || {
-            if let Err(e) = settled.save(&state) {
-                eprintln!("warning: cannot write the settled token: {e}");
-            }
-        });
+        self.save_after_flush((next != loaded).then_some(next), settled)?;
         if tree.tree_ids_and_labels() != self.tree.tree_ids_and_labels()
             || !self.st.unwritten.is_empty()
         {
@@ -106,7 +116,7 @@ impl LockedVfsWorkingCopy {
         self.st.unwritten.clear();
         self.prune_conflict_markers().await?;
         op.set("bytes_read", bytes as i64);
-        LAST_SNAPSHOT[1].store(bytes, Ordering::Relaxed);
+        ctx.last_snapshot[1].store(bytes, Ordering::Relaxed);
         super::trace_line_if(format!(
             "snapshot(overlay): dirty_entries={n_entries} candidates={} files_read={files} bytes={bytes} {timing} total={:?}",
             items.len(),
@@ -153,15 +163,16 @@ impl LockedVfsWorkingCopy {
     }
 
     fn short_path_open(&self, options: &SnapshotOptions<'_>) -> bool {
-        !FORCE_FULL.load(Ordering::Relaxed)
+        !self.ctl.context().force_full.load(Ordering::Relaxed)
             && self.st.unwritten.is_empty()
             && options.force_tracking_matcher.visit(RepoPath::root()) == Visit::Nothing
     }
 
     fn unchanged_result(&self, op: &mut crate::trace::Op) -> (MergedTree, SnapshotStats) {
         op.set("unchanged", 1);
-        LAST_SNAPSHOT[0].store(0, Ordering::Relaxed);
-        LAST_SNAPSHOT[1].store(0, Ordering::Relaxed);
+        let ctx = self.ctl.context();
+        ctx.last_snapshot[0].store(0, Ordering::Relaxed);
+        ctx.last_snapshot[1].store(0, Ordering::Relaxed);
         (self.tree.clone(), SnapshotStats::default())
     }
 

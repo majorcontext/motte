@@ -4,7 +4,7 @@
 mod upload;
 mod wire;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -34,26 +34,29 @@ pub const WORKSPACE_FILE: &str = "workspace";
 
 pub const IDENTITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-type Resolved = Mutex<BTreeMap<PathBuf, PathBuf>>;
-static SOCKETS: Resolved = Mutex::new(BTreeMap::new());
-
 /// The control socket of the workspace whose store directory is `store_dir`: the path in the file
 /// `ctl_sock` of the directory, else `MOTTE_VFS_SOCK`. When the file `workspace` names the
 /// workspace, a socket is used only if it answers `whoami` with that name; a pod may set the
 /// variable to the socket of another workspace.
-pub fn socket_path(store_dir: &Path) -> std::io::Result<PathBuf> {
-    if let Some(known) = SOCKETS.lock().unwrap().get(store_dir) {
+pub fn socket_path(
+    ctx: &Arc<crate::context::CommandContext>,
+    store_dir: &Path,
+) -> std::io::Result<PathBuf> {
+    if let Some(known) = ctx.sockets.lock().unwrap().get(store_dir) {
         return Ok(known.clone());
     }
-    let found = resolve_socket(store_dir)?;
-    SOCKETS
+    let found = resolve_socket(ctx, store_dir)?;
+    ctx.sockets
         .lock()
         .unwrap()
         .insert(store_dir.to_owned(), found.clone());
     Ok(found)
 }
 
-fn resolve_socket(store_dir: &Path) -> std::io::Result<PathBuf> {
+fn resolve_socket(
+    ctx: &Arc<crate::context::CommandContext>,
+    store_dir: &Path,
+) -> std::io::Result<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(named) = std::fs::read(store_dir.join(SOCK_FILE)) {
         candidates.push(String::from_utf8_lossy(&named).into_owned().into());
@@ -73,7 +76,7 @@ fn resolve_socket(store_dir: &Path) -> std::io::Result<PathBuf> {
         Some(want) => candidates
             .into_iter()
             .find(|c| {
-                CtlClient::speculative(c, IDENTITY_TIMEOUT)
+                CtlClient::speculative_in(ctx.clone(), c, IDENTITY_TIMEOUT)
                     .whoami()
                     .ok()
                     .flatten()
@@ -94,6 +97,12 @@ fn resolve_socket(store_dir: &Path) -> std::io::Result<PathBuf> {
                     "no ctl_sock file and MOTTE_VFS_SOCK is unset",
                 )
             }),
+    }
+}
+
+impl From<crate::context::NoContext> for StoreError {
+    fn from(e: crate::context::NoContext) -> Self {
+        Self::Local(e.to_string())
     }
 }
 
@@ -166,6 +175,9 @@ pub type TreeObjects = Vec<(gix::ObjectId, Vec<u8>)>;
 
 /// Raw git object storage (payloads without the `<type> <len>\0` header).
 pub trait ObjectStore: Send + Sync + Debug {
+    fn command_context(&self) -> Option<Arc<crate::context::CommandContext>> {
+        None
+    }
     fn get(&self, id: &gix::ObjectId) -> StoreResult<(Kind, Vec<u8>)>;
     /// Reads blobs together. A blob over `max_size`, and a blob that the store refuses as too
     /// large, is `None`, and an object of another kind fails the call.
@@ -232,10 +244,6 @@ pub trait ObjectStore: Send + Sync + Debug {
     }
 }
 
-/// The op heads that the last successful `opheads` call of this process saw for each socket.
-type Seen = Mutex<BTreeMap<PathBuf, (i64, Vec<String>)>>;
-static LAST_OPHEADS: Seen = Mutex::new(BTreeMap::new());
-
 /// The objects that `put_deferred` holds for a daemon socket until `flush_deferred` sends them in
 /// one request. A snapshot writes its blobs, trees and commit this way, and the op store flushes
 /// before it writes the operation, so no local operation names an object that the daemon lacks.
@@ -243,13 +251,13 @@ static LAST_OPHEADS: Seen = Mutex::new(BTreeMap::new());
 /// The completion steps that `after_flush` registers live in the same value as the objects, and a
 /// flush takes both under one lock. A step therefore runs only after the send of the batch that
 /// holds the objects it was registered after, whichever thread buffers more objects meanwhile. A
-/// failed send puts the objects and the steps back. One flush at a time for the process: a flush
+/// failed send puts the objects and the steps back. One flush at a time for the command: a flush
 /// that finds nothing to send must not run a step while another flush still uploads its objects.
 type Held = Vec<(gix::ObjectId, Kind, Vec<u8>)>;
 type Step = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
-struct Batch {
+pub(crate) struct Batch {
     held: Held,
     steps: Vec<Step>,
     /// The objects that a flush has taken and the daemon may not hold yet. They stay readable, and
@@ -257,76 +265,77 @@ struct Batch {
     sending: Option<Arc<Held>>,
 }
 
-static DEFERRED: Mutex<BTreeMap<PathBuf, Batch>> = Mutex::new(BTreeMap::new());
-static FLUSHING: Mutex<()> = Mutex::new(());
-
 #[derive(Default)]
-struct Background {
+pub(crate) struct Background {
     pending: usize,
     failed: Option<StoreError>,
 }
 
-static BACKGROUND: Mutex<Background> = Mutex::new(Background {
-    pending: 0,
-    failed: None,
-});
-static BACKGROUND_IDLE: std::sync::Condvar = std::sync::Condvar::new();
-
 /// Starts `flush_deferred` for the socket on its own thread, so that the caller goes on while the
 /// objects go up. Whoever swaps the op heads or ends the command calls `join_background`.
-pub fn flush_in_background(path: PathBuf) {
-    BACKGROUND.lock().unwrap().pending += 1;
-    std::thread::spawn(move || {
-        let done = std::panic::catch_unwind(|| CtlClient::new(path).flush_deferred())
-            .unwrap_or_else(|_| Err(StoreError::Local("an object flush panicked".into())));
-        let mut state = BACKGROUND.lock().unwrap();
+pub fn flush_in_background(ctx: &Arc<crate::context::CommandContext>, path: PathBuf) {
+    let ctx = ctx.clone();
+    ctx.background.lock().unwrap().pending += 1;
+    std::thread::spawn(crate::context::bound_with(Some(ctx.clone()), move || {
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            CtlClient::new_in(ctx.clone(), path).flush_deferred()
+        }))
+        .unwrap_or_else(|_| Err(StoreError::Local("an object flush panicked".into())));
+        let mut state = ctx.background.lock().unwrap();
         state.pending -= 1;
         if let Err(e) = done {
             state.failed.get_or_insert(e);
         }
-        BACKGROUND_IDLE.notify_all();
-    });
+        ctx.background_idle.notify_all();
+    }));
 }
 
 /// Waits at most `timeout` until no flush that `flush_in_background` started is running, and
 /// returns the first failure of those since the last call. A flush that is still running stays
 /// visible to every later caller.
-pub fn join_background(timeout: std::time::Duration) -> StoreResult<()> {
+pub fn join_background(
+    ctx: &crate::context::CommandContext,
+    timeout: std::time::Duration,
+) -> StoreResult<()> {
     let deadline = std::time::Instant::now() + timeout;
-    let mut state = BACKGROUND.lock().unwrap();
+    let mut state = ctx.background.lock().unwrap();
     while state.pending > 0 {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
+            ctx.abandoned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             return Err(StoreError::Local(
                 "the object flush did not finish in time".into(),
             ));
         }
-        state = BACKGROUND_IDLE.wait_timeout(state, left).unwrap().0;
+        state = ctx.background_idle.wait_timeout(state, left).unwrap().0;
     }
     state.failed.take().map_or(Ok(()), Err)
 }
 
 /// Drops what every socket defers, unsent. Only a caller that never lets a stored object name one
 /// of them may call it.
-pub fn discard_deferred() {
-    DEFERRED.lock().unwrap().clear();
+pub fn discard_deferred(ctx: &crate::context::CommandContext) {
+    let left = std::mem::take(&mut *ctx.deferred.lock().unwrap());
+    drop(left);
 }
 
-/// Sends what every socket still defers. A command runs it when it ends, so that no object that it
-/// wrote dies with the process when the command wrote no operation, which is what sends them
-/// otherwise. A failure is a warning, because the command has already reported its outcome.
 /// The wait of the end of a command for the flushes that it started.
 const END_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Sends what every socket still defers. A command runs it when it ends, so that no object that it
+/// wrote is lost with the command when it wrote no operation, which is what sends them otherwise.
+/// A failure to send is a warning, because the command has already reported its outcome.
+///
 /// The failure of a flush that ran in the background fails the command, because it wrote an
 /// operation whose objects the daemon may lack; the caller discards the operations that no swap
 /// stored. A flush that is still running after `END_WAIT` holds the one flush lock, so no flush
 /// of the end runs then.
-pub fn flush_all_deferred() -> StoreResult<()> {
-    join_background(END_WAIT)?;
-    let paths: Vec<PathBuf> = DEFERRED.lock().unwrap().keys().cloned().collect();
+pub fn flush_all_deferred(ctx: &Arc<crate::context::CommandContext>) -> StoreResult<()> {
+    join_background(ctx, END_WAIT)?;
+    let paths: Vec<PathBuf> = ctx.deferred.lock().unwrap().keys().cloned().collect();
     for path in paths {
-        if let Err(e) = CtlClient::new(&path).flush_deferred() {
+        if let Err(e) = CtlClient::new_in(ctx.clone(), &path).flush_deferred() {
             eprintln!("warning: cannot store the objects that this command wrote: {e}");
         }
     }
@@ -410,6 +419,7 @@ impl std::fmt::Debug for Conn {
 #[derive(Debug)]
 pub struct CtlClient {
     path: PathBuf,
+    ctx: Arc<crate::context::CommandContext>,
     idle: Mutex<Vec<Conn>>,
     known: Mutex<HashSet<gix::ObjectId>>,
     no_batch: AtomicBool,
@@ -525,8 +535,13 @@ pub struct ChangesReply {
 
 impl CtlClient {
     pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self::new_in(crate::context::current(), path)
+    }
+
+    pub fn new_in(ctx: Arc<crate::context::CommandContext>, path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
+            ctx,
             idle: Mutex::new(Vec::new()),
             known: Mutex::new(HashSet::new()),
             no_batch: AtomicBool::new(false),
@@ -537,10 +552,40 @@ impl CtlClient {
     /// A client whose reads of an answer fail after `timeout`, for reads that only speed a
     /// command up: an answer that never comes must not hold a command that does not need it.
     pub fn speculative(path: impl Into<PathBuf>, timeout: std::time::Duration) -> Self {
+        Self::speculative_in(crate::context::current(), path, timeout)
+    }
+
+    pub fn speculative_in(
+        ctx: Arc<crate::context::CommandContext>,
+        path: impl Into<PathBuf>,
+        timeout: std::time::Duration,
+    ) -> Self {
         Self {
             read_timeout: Some(timeout),
-            ..Self::new(path)
+            ..Self::new_in(ctx, path)
         }
+    }
+
+    pub fn context(&self) -> &Arc<crate::context::CommandContext> {
+        &self.ctx
+    }
+
+    fn check_open(&self) -> StoreResult<()> {
+        if self.ctx.ended.load(Ordering::SeqCst) {
+            return Err(StoreError::Local(
+                "this client belongs to a command that has ended".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_live(&self) -> StoreResult<()> {
+        if self.ctx.closed.load(Ordering::SeqCst) {
+            return Err(StoreError::Local(
+                "this client belongs to a command that has closed".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -575,10 +620,10 @@ impl CtlClient {
         serde_json::from_str(&buf).map_err(|e| StoreError::Protocol(e.to_string()))
     }
 
-    fn encode(req: &Request) -> Vec<u8> {
+    fn encode(&self, req: &Request) -> Vec<u8> {
         let line = wire::Line {
             request: req,
-            traceparent: crate::trace::traceparent(),
+            traceparent: crate::trace::traceparent(&self.ctx),
         };
         let mut line = serde_json::to_vec(&line).expect("a request encodes");
         line.push(b'\n');
@@ -590,10 +635,11 @@ impl CtlClient {
     /// with `AnswerLost`. Connections are pooled so that concurrent callers do not serialize on
     /// one socket.
     fn exchange(&self, req: &Request) -> StoreResult<Value> {
-        let line = Self::encode(req);
+        let line = self.encode(req);
         let tries = if req.is_idempotent() { 2 } else { 1 };
         let mut last = None;
         for _ in 0..tries {
+            self.check_live()?;
             let pooled = self.idle.lock().unwrap().pop();
             let mut conn = match pooled {
                 Some(c) => c,
@@ -741,7 +787,8 @@ impl CtlClient {
             }
             other => other?,
         };
-        LAST_OPHEADS
+        self.ctx
+            .last_opheads
             .lock()
             .unwrap()
             .insert(self.path.clone(), (reply.generation, reply.heads.clone()));
@@ -750,19 +797,24 @@ impl CtlClient {
 
     /// Runs `step` once the batch that holds every object deferred so far is stored; a failed send
     /// runs nothing and keeps the step for the next flush.
-    pub fn after_flush(&self, step: impl FnOnce() + Send + 'static) {
-        DEFERRED
-            .lock()
-            .unwrap()
-            .entry(self.path.clone())
+    pub fn after_flush(&self, step: impl FnOnce() + Send + 'static) -> StoreResult<()> {
+        let mut all = self.ctx.deferred.lock().unwrap();
+        self.check_open()?;
+        all.entry(self.path.clone())
             .or_default()
             .steps
             .push(Box::new(step));
+        Ok(())
     }
 
-    /// The generation and heads that this process last read or swapped, if any.
+    /// The generation and heads that this command last read or swapped, if any.
     pub fn last_opheads(&self) -> Option<(i64, Vec<String>)> {
-        LAST_OPHEADS.lock().unwrap().get(&self.path).cloned()
+        self.ctx
+            .last_opheads
+            .lock()
+            .unwrap()
+            .get(&self.path)
+            .cloned()
     }
 
     /// Records the head operation and the mount commit of the workspace with the control plane. A
@@ -955,7 +1007,7 @@ impl CtlClient {
                     "daemon sent wrong bytes for {id}"
                 )));
             }
-            crate::trace::count(1, data.len() as u64);
+            crate::trace::count(&self.ctx, 1, data.len() as u64);
             out.push(Some(data));
         }
         Ok(out)
@@ -988,6 +1040,10 @@ fn not_overlay(e: StoreError) -> StoreError {
 }
 
 impl ObjectStore for CtlClient {
+    fn command_context(&self) -> Option<Arc<crate::context::CommandContext>> {
+        Some(self.ctx.clone())
+    }
+
     fn get_many_blobs(
         &self,
         ids: &[gix::ObjectId],
@@ -1012,11 +1068,12 @@ impl ObjectStore for CtlClient {
         };
         let reply: wire::BlobChunk = self.call_as(&req)?;
         let data = decode(&reply.data)?;
-        crate::trace::count(1, data.len() as u64);
+        crate::trace::count(&self.ctx, 1, data.len() as u64);
         Ok((reply.size, data))
     }
 
     fn put_deferred(&self, kind: Kind, data: &[u8]) -> StoreResult<gix::ObjectId> {
+        self.check_open()?;
         let id = hash_object(kind, data);
         if data.len() as u64 > MAX_OBJECT_BYTES {
             return Err(too_large(data.len()));
@@ -1024,7 +1081,8 @@ impl ObjectStore for CtlClient {
         if self.no_batch.load(Ordering::Relaxed) || self.known.lock().unwrap().contains(&id) {
             return self.put(kind, data);
         }
-        let mut all = DEFERRED.lock().unwrap();
+        let mut all = self.ctx.deferred.lock().unwrap();
+        self.check_open()?;
         let held = &mut all.entry(self.path.clone()).or_default().held;
         let bytes: usize = held.iter().map(|(_, _, d)| d.len()).sum();
         if held.len() >= DEFER_OBJECTS || bytes + data.len() > DEFER_BYTES {
@@ -1039,9 +1097,9 @@ impl ObjectStore for CtlClient {
     }
 
     fn flush_deferred(&self) -> StoreResult<()> {
-        let _one_at_a_time = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
+        let _one_at_a_time = self.ctx.flushing.lock().unwrap_or_else(|e| e.into_inner());
         let (held, steps) = {
-            let mut all = DEFERRED.lock().unwrap();
+            let mut all = self.ctx.deferred.lock().unwrap();
             let batch = all.entry(self.path.clone()).or_default();
             let held = Arc::new(std::mem::take(&mut batch.held));
             batch.sending = Some(held.clone());
@@ -1054,19 +1112,26 @@ impl ObjectStore for CtlClient {
                 held.iter().map(|(_, k, d)| (*k, d.as_slice())).collect();
             self.put_many(&objects)
         };
-        let mut all = DEFERRED.lock().unwrap();
+        let mut all = self.ctx.deferred.lock().unwrap();
         let batch = all.entry(self.path.clone()).or_default();
         batch.sending = None;
         if let Err(e) = sent {
-            batch.held.extend(held.iter().cloned());
-            batch.steps.extend(steps);
+            if !self.ctx.closed.load(Ordering::SeqCst) {
+                batch.held.extend(held.iter().cloned());
+                batch.steps.extend(steps);
+            }
             return Err(e);
         }
         if batch.held.is_empty() && batch.steps.is_empty() {
             all.remove(&self.path);
         }
         drop(all);
-        steps.into_iter().for_each(|step| step());
+        for step in steps {
+            if self.ctx.closed.load(Ordering::SeqCst) {
+                break;
+            }
+            step();
+        }
         Ok(())
     }
 
@@ -1092,7 +1157,7 @@ impl ObjectStore for CtlClient {
             commits.push(decode(&o.data)?);
         }
         check_ancestry(id, &commits)?;
-        crate::trace::count(1, commits.iter().map(|c| c.len() as u64).sum());
+        crate::trace::count(&self.ctx, 1, commits.iter().map(|c| c.len() as u64).sum());
         Ok(Some(commits))
     }
 
@@ -1123,19 +1188,29 @@ impl ObjectStore for CtlClient {
                 "trees did not answer the root first".into(),
             ));
         }
-        crate::trace::count(1, trees.iter().map(|(_, d)| d.len() as u64).sum());
+        crate::trace::count(
+            &self.ctx,
+            1,
+            trees.iter().map(|(_, d)| d.len() as u64).sum(),
+        );
         Ok(Some(trees))
     }
 
     fn get(&self, id: &gix::ObjectId) -> StoreResult<(Kind, Vec<u8>)> {
-        let held = DEFERRED.lock().unwrap().get(&self.path).and_then(|b| {
-            let sending = b.sending.iter().flat_map(|s| s.iter());
-            b.held
-                .iter()
-                .chain(sending)
-                .find(|(i, _, _)| i == id)
-                .map(|(_, k, d)| (*k, d.clone()))
-        });
+        let held = self
+            .ctx
+            .deferred
+            .lock()
+            .unwrap()
+            .get(&self.path)
+            .and_then(|b| {
+                let sending = b.sending.iter().flat_map(|s| s.iter());
+                b.held
+                    .iter()
+                    .chain(sending)
+                    .find(|(i, _, _)| i == id)
+                    .map(|(_, k, d)| (*k, d.clone()))
+            });
         if let Some(found) = held {
             return Ok(found);
         }
@@ -1153,7 +1228,7 @@ impl ObjectStore for CtlClient {
                 "daemon sent wrong bytes for {id}"
             )));
         }
-        crate::trace::count(1, data.len() as u64);
+        crate::trace::count(&self.ctx, 1, data.len() as u64);
         Ok((kind, data))
     }
 
@@ -1176,7 +1251,7 @@ impl ObjectStore for CtlClient {
             )));
         }
         self.known.lock().unwrap().insert(id);
-        crate::trace::count(1, data.len() as u64);
+        crate::trace::count(&self.ctx, 1, data.len() as u64);
         Ok(id)
     }
 
@@ -1231,6 +1306,7 @@ impl ObjectStore for CtlClient {
             .unwrap()
             .extend(missing.iter().map(|&i| ids[i]));
         crate::trace::count(
+            &self.ctx,
             missing.len() as u64,
             missing.iter().map(|&i| objects[i].1.len() as u64).sum(),
         );

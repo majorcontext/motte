@@ -11,7 +11,6 @@ use std::io::{self, Seek as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -85,17 +84,11 @@ fn trace_line(line: String) {
     }
 }
 
-/// Set by `jj motte snapshot --force`: the snapshot reads every dirty file again.
-pub static FORCE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 fn now_ns() -> i128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i128)
 }
-
-/// Dirty entries and bytes read by the latest snapshot of this process.
-pub static LAST_SNAPSHOT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 fn trace_line_if(line: String) {
     if trace_on() {
@@ -206,9 +199,12 @@ fn conn_for(store: &Store) -> Result<Arc<CtlClient>, WorkingCopyStateError> {
         .backend()
         .downcast_ref::<crate::backend::NativeBackend>()
         .ok_or_else(|| wc_err("no daemon socket", "the repo has no native backend"))?;
-    let sock =
-        crate::ctl::socket_path(backend.store_path()).map_err(|e| wc_err("no daemon socket", e))?;
-    Ok(Arc::new(CtlClient::new(sock)))
+    let ctx = backend
+        .command_context()
+        .ok_or_else(|| wc_err("no daemon socket", "the backend has no command context"))?;
+    let sock = crate::ctl::socket_path(&ctx, backend.store_path())
+        .map_err(|e| wc_err("no daemon socket", e))?;
+    Ok(Arc::new(CtlClient::new_in(ctx, sock)))
 }
 
 pub struct VfsWorkingCopy {
@@ -218,6 +214,7 @@ pub struct VfsWorkingCopy {
     op_id: OperationId,
     ws_name: WorkspaceNameBuf,
     marker_style: ConflictMarkerStyle,
+    sparse: Vec<RepoPathBuf>,
 }
 
 impl VfsWorkingCopy {
@@ -239,6 +236,7 @@ impl VfsWorkingCopy {
             state_path,
             tree,
             marker_style,
+            sparse: vec![RepoPathBuf::root()],
         })
     }
 }
@@ -262,8 +260,7 @@ impl WorkingCopy for VfsWorkingCopy {
     }
 
     fn sparse_patterns(&self) -> Result<&[RepoPathBuf], WorkingCopyStateError> {
-        static ROOT: std::sync::OnceLock<Vec<RepoPathBuf>> = std::sync::OnceLock::new();
-        Ok(ROOT.get_or_init(|| vec![RepoPathBuf::root()]))
+        Ok(&self.sparse)
     }
 
     async fn start_mutation(&self) -> Result<Box<dyn LockedWorkingCopy>, WorkingCopyStateError> {
@@ -282,6 +279,7 @@ impl WorkingCopy for VfsWorkingCopy {
             st,
             ctl,
             marker_style: self.marker_style,
+            sparse: self.sparse.clone(),
             dirty: false,
             new_workspace_name: None,
             _lock: lock,
@@ -346,6 +344,7 @@ pub struct LockedVfsWorkingCopy {
     old_operation_id: OperationId,
     ctl: Arc<CtlClient>,
     marker_style: ConflictMarkerStyle,
+    sparse: Vec<RepoPathBuf>,
     dirty: bool,
     new_workspace_name: Option<WorkspaceNameBuf>,
     _lock: FileLock,
@@ -543,13 +542,13 @@ fn read_chunk(ctl: &CtlClient, jobs: &[Job], range: std::ops::Range<usize>, out:
 
 /// Reads each file and stores it as a blob, spread over worker threads with one daemon connection each.
 /// A worker sends the blobs of up to `PUT_BATCH_FILES` files (or `PUT_BATCH_BYTES`) in one request.
-fn read_and_put(sock: &Path, jobs: &[Job], workers: usize) -> Vec<ReadPut> {
+fn read_and_put(owner: &CtlClient, jobs: &[Job], workers: usize) -> Vec<ReadPut> {
     let n = jobs.len();
     let out: Slots = std::sync::Mutex::new((0..n).map(|_| None).collect());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let chunk = n.div_ceil(workers.max(1)).clamp(1, PUT_BATCH_FILES);
     let work = || {
-        let ctl = CtlClient::new(sock);
+        let ctl = CtlClient::new_in(owner.context().clone(), owner.path());
         loop {
             let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
             if start >= n {
@@ -564,7 +563,10 @@ fn read_and_put(sock: &Path, jobs: &[Job], workers: usize) -> Vec<ReadPut> {
         let work = &work;
         std::thread::scope(|s| {
             for _ in 0..workers.min(n) {
-                s.spawn(work);
+                s.spawn(crate::context::bound_with(
+                    Some(owner.context().clone()),
+                    work,
+                ));
             }
         });
     }
@@ -973,7 +975,7 @@ impl LockedVfsWorkingCopy {
             })
             .collect();
         let t_par = Instant::now();
-        let results = read_and_put(self.ctl.path(), &jobs, 8);
+        let results = read_and_put(&self.ctl, &jobs, 8);
         let d_fsread = t_par.elapsed();
         let t_put = Instant::now();
         let mut files = 0;
@@ -1170,8 +1172,7 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
     }
 
     fn sparse_patterns(&self) -> Result<&[RepoPathBuf], WorkingCopyStateError> {
-        static ROOT: std::sync::OnceLock<Vec<RepoPathBuf>> = std::sync::OnceLock::new();
-        Ok(ROOT.get_or_init(|| vec![RepoPathBuf::root()]))
+        Ok(&self.sparse)
     }
 
     async fn set_sparse_patterns(
@@ -1205,6 +1206,7 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
             store: self.store.clone(),
             state_path: self.state_path.clone(),
             marker_style: settings_style,
+            sparse: self.sparse.clone(),
         };
         Ok(Box::new(wc))
     }

@@ -230,6 +230,7 @@ fn checkout_back(
 /// Catches a checkout that reads the blobs of a window with one request for each blob.
 #[test]
 fn a_checkout_reads_the_blobs_of_a_window_in_batches() {
+    common::ensure_context();
     let f = Fixture::with(FakeDaemon::full());
     let names: Vec<String> = (0..600).map(|i| format!("f{i:04}")).collect();
     let bodies: Vec<String> = (0..600).map(|i| format!("body {i}")).collect();
@@ -255,6 +256,7 @@ fn a_checkout_reads_the_blobs_of_a_window_in_batches() {
 /// these reads until four are in flight, and gives up after a second.
 #[test]
 fn a_checkout_reads_the_blobs_over_the_batch_limit_in_parallel() {
+    common::ensure_context();
     let f = Fixture::with(FakeDaemon::full());
     let names: Vec<String> = (0..8).map(|i| format!("f{i}")).collect();
     let bodies: Vec<String> = (0..8)

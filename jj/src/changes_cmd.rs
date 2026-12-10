@@ -127,7 +127,8 @@ pub async fn run(
         .map(|(p, _)| p.as_internal_file_string().to_owned())
         .collect()
         .await;
-    let sock = socket_path(&store_dir).map_err(|e| cmd_err(format!("no daemon socket: {e}")))?;
+    let sock = socket_path(&motte_jj::context::current(), &store_dir)
+        .map_err(|e| cmd_err(format!("no daemon socket: {e}")))?;
     let ctl = CtlClient::new(sock);
     let view = ctl.changes().map_err(cmd_err)?;
     let materialize = ConflictMaterializeOptions {

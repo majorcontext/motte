@@ -192,12 +192,15 @@ pub fn put(
         let calls: Vec<_> = todo
             .iter()
             .map(|s| {
-                scope.spawn(move || {
-                    let data = std::fs::read(segments_dir(index_dir).join(s)).map_err(|e| {
-                        StoreError::Local(format!("cannot read index segment {s}: {e}"))
-                    })?;
-                    ctl.putop("views", &segment_name(s), &data)
-                })
+                scope.spawn(crate::context::bound_with(
+                    Some(ctl.context().clone()),
+                    move || {
+                        let data = std::fs::read(segments_dir(index_dir).join(s)).map_err(|e| {
+                            StoreError::Local(format!("cannot read index segment {s}: {e}"))
+                        })?;
+                        ctl.putop("views", &segment_name(s), &data)
+                    },
+                ))
             })
             .collect();
         calls.into_iter().try_for_each(|c| {
@@ -257,25 +260,28 @@ pub fn download(
     let failed = std::sync::Mutex::new(None);
     std::thread::scope(|scope| {
         for _ in 0..width.max(1).min(index.chain.len()) {
-            scope.spawn(|| {
-                while let Some(s) = index
-                    .chain
-                    .get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                {
-                    let got = ctl.getop("views", &segment_name(s)).and_then(|data| {
-                        if hex::encode(Blake2b512::digest(&data)) != *s {
-                            return Err(StoreError::Protocol(format!(
-                                "the daemon sent bytes that are not index segment {s}"
-                            )));
+            scope.spawn(crate::context::bound_with(
+                Some(ctl.context().clone()),
+                || {
+                    while let Some(s) = index
+                        .chain
+                        .get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let got = ctl.getop("views", &segment_name(s)).and_then(|data| {
+                            if hex::encode(Blake2b512::digest(&data)) != *s {
+                                return Err(StoreError::Protocol(format!(
+                                    "the daemon sent bytes that are not index segment {s}"
+                                )));
+                            }
+                            std::fs::write(dir.join(s), data)
+                                .map_err(|e| StoreError::Local(e.to_string()))
+                        });
+                        if let Err(e) = got {
+                            failed.lock().unwrap().get_or_insert(e);
                         }
-                        std::fs::write(dir.join(s), data)
-                            .map_err(|e| StoreError::Local(e.to_string()))
-                    });
-                    if let Err(e) = got {
-                        failed.lock().unwrap().get_or_insert(e);
                     }
-                }
-            });
+                },
+            ));
         }
     });
     if let Some(e) = failed.into_inner().unwrap() {

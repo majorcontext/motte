@@ -181,6 +181,7 @@ fn an_op_prefetch_keeps_no_more_than_its_byte_budget() {
 /// that never come: the command that runs it needs none of them.
 #[test]
 fn a_speculative_prefetch_ends_soon_after_its_deadline_when_the_daemon_does_not_answer() {
+    common::ensure_context();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sock");
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
@@ -261,6 +262,7 @@ const CLAIM_LOST: &str = r#"{"err":"refused","code":"vcs_claim_lost"}"#;
 
 #[test]
 fn a_refusal_after_a_lost_swap_answer_leaves_the_swap_uncertain_however_the_loss_resolves() {
+    common::ensure_context();
     let (_d, path) = scripted(|expect, _| match expect {
         Some(0) => None,
         None => Some(r#"{"gen":1,"heads":["b","c"]}"#),
@@ -285,6 +287,7 @@ fn a_refusal_after_a_lost_swap_answer_leaves_the_swap_uncertain_however_the_loss
 
 #[test]
 fn a_conflict_the_daemon_answered_proves_no_swap_when_nothing_else_is_in_doubt() {
+    common::ensure_context();
     let (_d, path) = scripted(|expect, _| match expect {
         Some(0) => Some(r#"{"err":"moved","code":"vcs_generation_conflict"}"#),
         _ => Some(r#"{"err":"down","code":"vcs_claim_lost"}"#),
@@ -351,24 +354,25 @@ fn an_object_that_a_flush_is_sending_stays_readable() {
 fn a_flush_in_the_background_stays_visible_to_every_waiter() {
     use std::time::Duration;
     let d = FakeDaemon::full();
+    let ctx = motte_jj::context::current();
     d.state.lock().unwrap().hold_putbatch = true;
     let c = CtlClient::new(d.path());
     c.put_deferred(Kind::Blob, b"in flight").unwrap();
-    motte_jj::ctl::flush_in_background(d.path().to_owned());
+    motte_jj::ctl::flush_in_background(&ctx, d.path().to_owned());
     while d.ops("putbatch") == 0 {
         std::thread::yield_now();
     }
     for _ in 0..2 {
-        assert!(motte_jj::ctl::join_background(Duration::from_millis(50)).is_err());
+        assert!(motte_jj::ctl::join_background(&ctx, Duration::from_millis(50)).is_err());
     }
     d.state.lock().unwrap().hold_putbatch = false;
-    motte_jj::ctl::join_background(Duration::from_secs(10)).unwrap();
+    motte_jj::ctl::join_background(&ctx, Duration::from_secs(10)).unwrap();
     c.put_deferred(Kind::Blob, b"refused").unwrap();
     d.state
         .lock()
         .unwrap()
         .failing
         .insert("putbatch".into(), "internal".into());
-    motte_jj::ctl::flush_in_background(d.path().to_owned());
-    assert!(motte_jj::ctl::join_background(Duration::from_secs(10)).is_err());
+    motte_jj::ctl::flush_in_background(&ctx, d.path().to_owned());
+    assert!(motte_jj::ctl::join_background(&ctx, Duration::from_secs(10)).is_err());
 }

@@ -2,15 +2,15 @@
 //! The remote op heads are the truth and the local ones are a cache: an update stores the new
 //! operations, swaps the remote heads by compare and swap, and only then writes the local head.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
-use jj_lib::backend::{BackendInitError, CommitId};
+use jj_lib::backend::{BackendInitError, BackendLoadError, CommitId};
 use jj_lib::object_id::HexPrefix;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::object_id::PrefixResolution;
@@ -23,30 +23,28 @@ use jj_lib::simple_op_heads_store::SimpleOpHeadsStore;
 use jj_lib::simple_op_store::SimpleOpStore;
 
 use crate::backend::{BACKEND_NAME, NativeBackend};
+use crate::context::CommandContext;
 use crate::ctl::{Code, CtlClient, StoreError, socket_path};
 
 pub const OP_STORE_NAME: &str = "motte-op-store";
 
-static LOCAL_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The remote heads that the last load of a repo read in this process, which its next update
-/// starts its swap from. A stale value costs a lost swap one more read, because the swap compares
-/// the generation.
-static LOADED: Mutex<BTreeMap<PathBuf, (i64, Vec<String>)>> = Mutex::new(BTreeMap::new());
-
 /// The operations that the op log of `head` reaches and the flushed file does not list, each with
-/// its view, read from the op store files in the repo directory. A head that a process names
-/// without writing it, such as `op integrate` of an operation that an earlier process wrote,
+/// its view, read from the op store files in the repo directory. A head that a command names
+/// without writing it, such as `op integrate` of an operation that an earlier command wrote,
 /// still has its whole unstored ancestry uploaded. An operation that the repo directory lacks came
 /// from the store, as the ancestry of a head-only restore does, and stops the walk.
-fn unstored_closure(repo: &Path, head: &OperationId) -> Result<Vec<(String, String)>, StoreError> {
+fn unstored_closure(
+    ctx: &CommandContext,
+    repo: &Path,
+    head: &OperationId,
+) -> Result<Vec<(String, String)>, StoreError> {
     let store = SimpleOpStore::load(
         &repo.join("op_store"),
         RootOperationData {
             root_commit_id: CommitId::from_bytes(&[0; 20]),
         },
     );
-    let flushed = flushed_set(repo);
+    let flushed = flushed_set(ctx, repo);
     let root = store.root_operation_id().clone();
     let (mut seen, mut out, mut todo) = (HashSet::new(), Vec::new(), vec![head.clone()]);
     while let Some(id) = todo.pop() {
@@ -69,36 +67,44 @@ fn unstored_closure(repo: &Path, head: &OperationId) -> Result<Vec<(String, Stri
     Ok(out)
 }
 
-/// Logs once per process that the op heads stay local because the daemon channel has no remote
+/// Logs once per command that the op heads stay local because the daemon channel has no remote
 /// op log. A production workspace never takes this path: its daemon serves op heads.
-fn warn_local_only(why: &str) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| eprintln!("warning: the op heads stay local: {why}"));
+fn warn_local_only(ctx: &CommandContext, why: &str) {
+    if !ctx
+        .warned_local_only
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        eprintln!("warning: the op heads stay local: {why}");
+    }
 }
 
 /// While it lives, the op store sends no deferred objects and the op heads store mirrors no
-/// update: the stores of the process stay local. A restore holds it while it creates the repo,
+/// update: the stores of the command stay local. A restore holds it while it creates the repo,
 /// whose first operation and working-copy commit it replaces at once with the op log of the store;
 /// sending them would cost a pack write and a swap of the remote op heads at every wake. Dropping
 /// it discards the objects that the backend deferred meanwhile.
-pub struct LocalOnly(());
+pub struct LocalOnly(Arc<CommandContext>);
 
 impl LocalOnly {
     pub fn enter() -> Self {
-        LOCAL_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
-        Self(())
+        let ctx = crate::context::current();
+        ctx.local_only
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(ctx)
     }
 }
 
 impl Drop for LocalOnly {
     fn drop(&mut self) {
-        crate::ctl::discard_deferred();
-        LOCAL_ONLY.store(false, std::sync::atomic::Ordering::SeqCst);
+        crate::ctl::discard_deferred(&self.0);
+        self.0
+            .local_only
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
-fn local_only() -> bool {
-    LOCAL_ONLY.load(std::sync::atomic::Ordering::SeqCst)
+fn local_only(ctx: &CommandContext) -> bool {
+    ctx.local_only.load(std::sync::atomic::Ordering::SeqCst)
 }
 pub const OP_HEADS_NAME: &str = "motte-op-heads";
 
@@ -137,6 +143,7 @@ pub struct MotteOpStore(
     PathBuf,
     RootOperationData,
     std::sync::atomic::AtomicBool,
+    Arc<CommandContext>,
 );
 
 /// The memory of the prefetch of the op log behind a restore of the head, and the most rounds it
@@ -162,25 +169,34 @@ pub const SPECULATIVE: Duration = Duration::from_secs(5);
 
 impl MotteOpStore {
     pub fn init(path: &Path, root: RootOperationData) -> Result<Self, BackendInitError> {
+        let ctx = crate::context::require().map_err(|e| BackendInitError(e.into()))?;
         Ok(Self(
             SimpleOpStore::init(path, root.clone())?,
             path.to_owned(),
             root,
             Default::default(),
+            ctx,
         ))
     }
     pub fn load(path: &Path, root: RootOperationData) -> Self {
+        Self::load_in(path, root, crate::context::current())
+    }
+    pub fn load_in(path: &Path, root: RootOperationData, ctx: Arc<CommandContext>) -> Self {
         Self(
             SimpleOpStore::load(path, root.clone()),
             path.to_owned(),
             root,
             Default::default(),
+            ctx,
         )
     }
 
     fn ctl(&self) -> Option<CtlClient> {
         let repo = self.1.parent()?;
-        Some(CtlClient::new(socket_path(&repo.join("store")).ok()?))
+        Some(CtlClient::new_in(
+            self.4.clone(),
+            socket_path(&self.4, &repo.join("store")).ok()?,
+        ))
     }
 
     /// At the first object that the store lacks, reads the op log behind each restore of the head
@@ -188,13 +204,13 @@ impl MotteOpStore {
     /// operation names the next. The restore lists of the boundary of the local op log name those
     /// objects. An object that fails to read or to check is left to the read of one object.
     async fn prefetch(&self) {
-        if self.3.swap(true, std::sync::atomic::Ordering::SeqCst) || local_only() {
+        if self.3.swap(true, std::sync::atomic::Ordering::SeqCst) || local_only(&self.4) {
             return;
         }
         let Some(sock) = self.ctl().map(|c| c.path().to_owned()) else {
             return;
         };
-        let ctl = CtlClient::speculative(sock, SPECULATIVE);
+        let ctl = CtlClient::speculative_in(self.4.clone(), sock, SPECULATIVE);
         let deadline = Instant::now() + SPECULATIVE;
         let heads = self.1.parent().map(|r| r.join("op_heads").join("heads"));
         let mut todo: Vec<OperationId> = std::fs::read_dir(heads.unwrap_or_default())
@@ -293,12 +309,12 @@ impl MotteOpStore {
         let Some(sock) = self
             .1
             .parent()
-            .and_then(|repo| socket_path(&repo.join("store")).ok())
+            .and_then(|repo| socket_path(&self.4, &repo.join("store")).ok())
         else {
             return Ok(None);
         };
         let other = |e: String| OpStoreError::Other(e.into());
-        let data = match CtlClient::new(sock).getop(kind, hex) {
+        let data = match CtlClient::new_in(self.4.clone(), sock).getop(kind, hex) {
             Ok(data) => data,
             Err(e) if e.is(&Code::NotFound) => return Ok(None),
             Err(e) => {
@@ -344,7 +360,8 @@ impl MotteOpStore {
             return Ok(());
         };
         let (marker, held) = write_pending(repo, &id).map_err(|e| other(e.to_string()))?;
-        UNSWAPPED
+        self.4
+            .unswapped
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Pending {
@@ -359,16 +376,16 @@ impl MotteOpStore {
     /// is written, and the update of the op heads waits for it before the swap, because the daemon
     /// must hold every object that a remote op head names.
     fn flush_objects(&self) -> OpStoreResult<bool> {
-        if local_only() {
+        if local_only(&self.4) {
             return Ok(false);
         }
         let Some(repo) = self.1.parent() else {
             return Ok(false);
         };
-        let Ok(sock) = socket_path(&repo.join("store")) else {
+        let Ok(sock) = socket_path(&self.4, &repo.join("store")) else {
             return Ok(false);
         };
-        crate::ctl::flush_in_background(sock);
+        crate::ctl::flush_in_background(&self.4, sock);
         Ok(true)
     }
 }
@@ -418,6 +435,11 @@ impl OpStore for MotteOpStore {
         Ok(op)
     }
     async fn write_operation(&self, contents: &Operation) -> OpStoreResult<OperationId> {
+        if self.4.ended.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(OpStoreError::Other(
+                "this op store belongs to a command that has ended".into(),
+            ));
+        }
         if self.flush_objects()? {
             self.mark_pending(contents).await?;
         }
@@ -451,32 +473,42 @@ impl OpStore for MotteOpStore {
 pub struct MotteOpHeadsStore {
     local: SimpleOpHeadsStore,
     dir: PathBuf,
+    ctx: Arc<CommandContext>,
 }
 
 impl MotteOpHeadsStore {
     pub fn init(dir: &Path, root_op_id: &OperationId) -> Result<Self, BackendInitError> {
+        let ctx = crate::context::require().map_err(|e| BackendInitError(e.into()))?;
         Ok(Self {
             local: SimpleOpHeadsStore::init(dir, root_op_id)?,
             dir: dir.to_owned(),
+            ctx,
         })
     }
     pub fn load(dir: &Path) -> Self {
+        Self::load_in(dir, crate::context::current())
+    }
+    pub fn load_in(dir: &Path, ctx: Arc<CommandContext>) -> Self {
         Self {
             local: SimpleOpHeadsStore::load(dir),
             dir: dir.to_owned(),
+            ctx,
         }
     }
 
     /// The daemon socket. Without one the update goes on with the local heads only and marks
     /// nothing as unsynced.
     fn ctl(&self) -> Option<CtlClient> {
-        if local_only() {
+        if local_only(&self.ctx) {
             return None;
         }
-        match socket_path(&self.dir.parent()?.join("store")) {
-            Ok(sock) => Some(CtlClient::new(sock)),
+        match socket_path(&self.ctx, &self.dir.parent()?.join("store")) {
+            Ok(sock) => Some(CtlClient::new_in(self.ctx.clone(), sock)),
             Err(e) => {
-                warn_local_only(&format!("no daemon socket for the remote op heads: {e}"));
+                warn_local_only(
+                    &self.ctx,
+                    &format!("no daemon socket for the remote op heads: {e}"),
+                );
                 None
             }
         }
@@ -652,7 +684,7 @@ pub fn drain_legacy(
         remove_legacy(repo).map_err(local)?;
         return Ok(None);
     }
-    let flushed = flushed_set(repo);
+    let flushed = flushed_set(ctl.context(), repo);
     for head in &heads {
         let held = repo.join("op_store").join("operations").join(head).exists();
         if !held && !flushed.contains(head) {
@@ -664,8 +696,13 @@ pub fn drain_legacy(
     for head in &heads {
         let id = OperationId::try_from_hex(head)
             .ok_or_else(|| StoreError::Local(format!("bad operation id {head}")))?;
-        refuse_pending_ops(repo, std::slice::from_ref(&id))?;
-        put_ops(ctl, repo, &unstored_closure(repo, &id)?, Some(deadline))?;
+        refuse_pending_ops(ctl.context(), repo, std::slice::from_ref(&id))?;
+        put_ops(
+            ctl,
+            repo,
+            &unstored_closure(ctl.context(), repo, &id)?,
+            Some(deadline),
+        )?;
     }
     in_budget(deadline)?;
     mirror(ctl, ctl.opheads(None)?, &[], &heads, deadline)?;
@@ -675,23 +712,27 @@ pub fn drain_legacy(
 
 const PENDING_DIR: &str = "motte_pending";
 
+static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// An operation that this command wrote and no swap has stored yet. Its objects go up in the
 /// background, so until they are stored a file in `motte_pending`, named after the operation and
-/// locked by this process, says that the operation must not be published. The kernel drops the
+/// held by this command, says that the operation must not be published. The kernel drops the
 /// lock when the process dies, and a file that no process locks is a command that ended before its
 /// objects were stored.
-struct Pending {
+pub(crate) struct Pending {
     op: PathBuf,
     marker: PathBuf,
     _held: std::fs::File,
 }
 
-static UNSWAPPED: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
-
 fn write_pending(repo: &Path, op: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
     let dir = repo.join(PENDING_DIR);
     std::fs::create_dir_all(&dir)?;
-    let staged = dir.join(format!("{op}.{}.tmp", std::process::id()));
+    let staged = dir.join(format!(
+        "{op}.{}.{}.tmp",
+        std::process::id(),
+        STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     std::fs::write(&staged, op)?;
     let held = std::fs::File::open(&staged)?;
     held.sync_all()?;
@@ -704,16 +745,16 @@ fn write_pending(repo: &Path, op: &str) -> std::io::Result<(PathBuf, std::fs::Fi
 
 /// Ends the markers of the operations whose objects are stored. It runs before the swap, so a
 /// process that dies after the swap leaves no marker that blocks history that the remote holds.
-pub fn settle_unswapped() {
-    for pending in std::mem::take(&mut *UNSWAPPED.lock().unwrap_or_else(|e| e.into_inner())) {
+pub fn settle_unswapped(ctx: &CommandContext) {
+    for pending in std::mem::take(&mut *ctx.unswapped.lock().unwrap_or_else(|e| e.into_inner())) {
         let _ = std::fs::remove_file(pending.marker);
     }
 }
 
 /// Removes the operation files that no swap stored, and their markers, because their objects may
 /// be lost. A marker stays when its operation file cannot be removed.
-pub fn discard_unswapped_ops() {
-    for pending in std::mem::take(&mut *UNSWAPPED.lock().unwrap_or_else(|e| e.into_inner())) {
+pub fn discard_unswapped_ops(ctx: &CommandContext) {
+    for pending in std::mem::take(&mut *ctx.unswapped.lock().unwrap_or_else(|e| e.into_inner())) {
         match std::fs::remove_file(&pending.op) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -723,20 +764,25 @@ pub fn discard_unswapped_ops() {
     }
 }
 
-/// Fails when `heads` reach an operation that has a marker and that this process did not write:
-/// its writer either ended before its objects were stored or still sends them, and this process
+/// Fails when `heads` reach an operation that has a marker and that this command did not write:
+/// its writer either ended before its objects were stored or still sends them, and this command
 /// has no flush of those objects to wait for, so publishing it could name objects that the store
-/// lacks. The operations of this process are safe because its swap waits for its own flush. A
+/// lacks. The operations of this command are safe because its swap waits for its own flush. A
 /// marker that cannot be inspected fails the check. Every path that publishes a head runs it, also
 /// for operations that the flushed file lists.
-pub fn refuse_pending_ops(repo: &Path, heads: &[OperationId]) -> Result<(), StoreError> {
+pub fn refuse_pending_ops(
+    ctx: &CommandContext,
+    repo: &Path,
+    heads: &[OperationId],
+) -> Result<(), StoreError> {
     let local = |e: std::io::Error| StoreError::Local(format!("cannot inspect {PENDING_DIR}: {e}"));
     let entries = match std::fs::read_dir(repo.join(PENDING_DIR)) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(local(e)),
     };
-    let own: HashSet<std::ffi::OsString> = UNSWAPPED
+    let own: HashSet<std::ffi::OsString> = ctx
+        .unswapped
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
@@ -798,27 +844,39 @@ pub fn refuse_pending_ops(repo: &Path, heads: &[OperationId]) -> Result<(), Stor
 pub const MIRROR_BUDGET: Duration = Duration::from_secs(10);
 
 /// Runs `call` on a thread and waits until `deadline`, because a daemon call has no timeout of
-/// its own. A call that answers nothing in time fails; the abandoned thread ends with the command.
+/// its own. A call that answers nothing in time fails, and the context records that a thread was
+/// abandoned.
 pub fn within<T: Send + 'static>(
+    ctx: &Arc<CommandContext>,
     deadline: Instant,
     call: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
 ) -> Result<T, StoreError> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    std::thread::spawn(crate::context::bound_with(Some(ctx.clone()), move || {
         let _ = tx.send(call());
-    });
+    }));
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .unwrap_or_else(|_| Err(StoreError::Local("the op heads budget ran out".into())))
+        .unwrap_or_else(|_| {
+            ctx.abandoned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(StoreError::Local("the op heads budget ran out".into()))
+        })
 }
 
 /// `drain_legacy` on a thread that the budget bounds, the lock wait and the daemon calls included.
 /// An abandoned drain keeps its lock until the command ends, and the marker stays.
-pub fn drain_legacy_within(repo: &Path, deadline: Instant) -> Result<Option<String>, StoreError> {
+pub fn drain_legacy_within(
+    ctx: &Arc<CommandContext>,
+    repo: &Path,
+    deadline: Instant,
+) -> Result<Option<String>, StoreError> {
     let repo = repo.to_owned();
-    within(deadline, move || {
-        let sock = socket_path(&repo.join("store"))
+    let owner = ctx.clone();
+    within(ctx, deadline, move || {
+        let ctx = owner;
+        let sock = socket_path(&ctx, &repo.join("store"))
             .map_err(|e| StoreError::Local(format!("no daemon socket: {e}")))?;
-        drain_legacy(&CtlClient::new(sock), &repo, deadline)
+        drain_legacy(&CtlClient::new_in(ctx, sock), &repo, deadline)
     })
 }
 
@@ -850,27 +908,31 @@ impl MotteOpHeadsStore {
         let new_id = new_id.clone();
         let old: Vec<String> = old_ids.iter().map(|id| id.hex()).collect();
         let deadline = Instant::now() + MIRROR_BUDGET;
-        let loaded = LOADED
+        let ctx = self.ctx.clone();
+        let outer = ctx.clone();
+        let loaded = ctx
+            .loaded
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.dir);
         let dir = self.dir.clone();
-        within(deadline, move || {
+        within(&outer, deadline, move || {
             drain_legacy(&ctl, &repo, deadline)?;
-            refuse_pending_ops(&repo, std::slice::from_ref(&new_id))?;
+            refuse_pending_ops(&ctx, &repo, std::slice::from_ref(&new_id))?;
             let put = put_ops(
                 &ctl,
                 &repo,
-                &unstored_closure(&repo, &new_id)?,
+                &unstored_closure(&ctx, &repo, &new_id)?,
                 Some(deadline),
             );
-            if let Err(e) =
-                crate::ctl::join_background(deadline.saturating_duration_since(Instant::now()))
-            {
-                discard_unswapped_ops();
+            if let Err(e) = crate::ctl::join_background(
+                &ctx,
+                deadline.saturating_duration_since(Instant::now()),
+            ) {
+                discard_unswapped_ops(&ctx);
                 return Err(e);
             }
-            settle_unswapped();
+            settle_unswapped(&ctx);
             put?;
             let remote = match loaded {
                 Some(remote) => remote,
@@ -878,7 +940,7 @@ impl MotteOpHeadsStore {
             };
             mirror_noting(&ctl, remote, &old, &[new], deadline, &sent)?;
             if let Some(now) = ctl.last_opheads() {
-                LOADED
+                ctx.loaded
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(dir, now);
@@ -1028,7 +1090,7 @@ impl OpHeadsStore for MotteOpHeadsStore {
             }
             match result {
                 Err(e) if e.is(&Code::UnknownOp) => {
-                    warn_local_only("the daemon has no op heads");
+                    warn_local_only(&self.ctx, "the daemon has no op heads");
                 }
                 other => other.map_err(|e| OpHeadsStoreError::Write {
                     new_op_id: new_id.clone(),
@@ -1048,7 +1110,7 @@ impl OpHeadsStore for MotteOpHeadsStore {
             return Ok(local);
         };
         if let Some(repo) = self.repo_dir()
-            && let Err(e) = drain_legacy_within(repo, Instant::now() + MIRROR_BUDGET)
+            && let Err(e) = drain_legacy_within(&self.ctx, repo, Instant::now() + MIRROR_BUDGET)
         {
             eprintln!(
                 "warning: cannot carry the legacy unsynced operations to the remote op heads: {e}"
@@ -1062,7 +1124,8 @@ impl OpHeadsStore for MotteOpHeadsStore {
             self.finish_intents(repo, &remote).await?;
         }
         let local = self.local.get_op_heads().await?;
-        LOADED
+        self.ctx
+            .loaded
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(self.dir.clone(), read);
@@ -1191,10 +1254,12 @@ pub fn read_heads(repo: &Path) -> Result<Vec<String>, StoreError> {
 /// The ops of this op log that an earlier flush uploaded, one ID per line under the repo dir.
 pub const FLUSHED_FILE: &str = "motte_flushed";
 
-static FLUSHED: Mutex<Option<(PathBuf, HashSet<String>)>> = Mutex::new(None);
-
-fn with_flushed<T>(repo_path: &Path, f: impl FnOnce(&mut HashSet<String>) -> T) -> T {
-    let mut cache = FLUSHED.lock().unwrap_or_else(|e| e.into_inner());
+fn with_flushed<T>(
+    ctx: &CommandContext,
+    repo_path: &Path,
+    f: impl FnOnce(&mut HashSet<String>) -> T,
+) -> T {
+    let mut cache = ctx.flushed.lock().unwrap_or_else(|e| e.into_inner());
     if cache.as_ref().is_none_or(|(path, _)| path != repo_path) {
         let set = std::fs::read_to_string(repo_path.join(FLUSHED_FILE))
             .unwrap_or_default()
@@ -1206,8 +1271,8 @@ fn with_flushed<T>(repo_path: &Path, f: impl FnOnce(&mut HashSet<String>) -> T) 
     f(&mut cache.as_mut().expect("loaded above").1)
 }
 
-pub fn flushed_set(repo_path: &Path) -> HashSet<String> {
-    with_flushed(repo_path, |set| set.clone())
+pub fn flushed_set(ctx: &CommandContext, repo_path: &Path) -> HashSet<String> {
+    with_flushed(ctx, repo_path, |set| set.clone())
 }
 
 const PUT_PARALLEL: usize = 8;
@@ -1244,10 +1309,13 @@ pub fn put_ops(
             let calls: Vec<_> = payloads
                 .iter()
                 .map(|(kind, obj, data)| {
-                    scope.spawn(move || {
-                        deadline.map_or(Ok(()), in_budget)?;
-                        ctl.putop(kind, obj, data)
-                    })
+                    scope.spawn(crate::context::bound_with(
+                        Some(ctl.context().clone()),
+                        move || {
+                            deadline.map_or(Ok(()), in_budget)?;
+                            ctl.putop(kind, obj, data)
+                        },
+                    ))
                 })
                 .collect();
             calls.into_iter().try_for_each(|c| {
@@ -1263,7 +1331,7 @@ pub fn put_ops(
         .open(repo_path.join(FLUSHED_FILE))
         .and_then(|mut f| std::io::Write::write_all(&mut f, sent.as_bytes()))
         .map_err(|e| StoreError::Local(format!("cannot list the uploaded operations: {e}")))?;
-    with_flushed(repo_path, |set| {
+    with_flushed(ctl.context(), repo_path, |set| {
         set.extend(pending.iter().map(|(op, _)| op.clone()));
     });
     Ok(())
@@ -1307,11 +1375,17 @@ pub fn store_factories() -> StoreFactories {
     );
     f.add_op_store(
         OP_STORE_NAME,
-        Box::new(|_settings, store_path, root| Ok(Box::new(MotteOpStore::load(store_path, root)))),
+        Box::new(|_settings, store_path, root| {
+            let ctx = crate::context::require().map_err(|e| BackendLoadError(e.into()))?;
+            Ok(Box::new(MotteOpStore::load_in(store_path, root, ctx)))
+        }),
     );
     f.add_op_heads_store(
         OP_HEADS_NAME,
-        Box::new(|_settings, store_path| Ok(Box::new(MotteOpHeadsStore::load(store_path)))),
+        Box::new(|_settings, store_path| {
+            let ctx = crate::context::require().map_err(|e| BackendLoadError(e.into()))?;
+            Ok(Box::new(MotteOpHeadsStore::load_in(store_path, ctx)))
+        }),
     );
     f
 }
@@ -1404,22 +1478,25 @@ pub fn prefetch_ops(
     let got = std::sync::Mutex::new((std::collections::HashMap::new(), 0usize));
     std::thread::scope(|scope| {
         for _ in 0..workers.min(jobs.len()) {
-            scope.spawn(|| {
-                // A worker takes no new read after the deadline; one read and its retry can run past it.
-                while let Some((kind, id)) = deadline
-                    .is_none_or(|d| Instant::now() < d)
-                    .then(|| jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
-                    .flatten()
-                {
-                    if let Ok(data) = ctl.getop(kind, id) {
-                        let (map, size) = &mut *got.lock().unwrap();
-                        if *size + data.len() <= max_bytes {
-                            *size += data.len();
-                            map.insert((*kind, (*id).to_owned()), data);
+            scope.spawn(crate::context::bound_with(
+                Some(ctl.context().clone()),
+                || {
+                    // A worker takes no new read after the deadline; one read and its retry can run past it.
+                    while let Some((kind, id)) = deadline
+                        .is_none_or(|d| Instant::now() < d)
+                        .then(|| jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+                        .flatten()
+                    {
+                        if let Ok(data) = ctl.getop(kind, id) {
+                            let (map, size) = &mut *got.lock().unwrap();
+                            if *size + data.len() <= max_bytes {
+                                *size += data.len();
+                                map.insert((*kind, (*id).to_owned()), data);
+                            }
                         }
                     }
-                }
-            });
+                },
+            ));
         }
     });
     got.into_inner().unwrap().0
@@ -1446,12 +1523,27 @@ mod restore_list_tests {
 
     #[test]
     fn the_flushed_file_is_read_once() {
+        let (ctx, _guard) = crate::context::begin();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(FLUSHED_FILE);
         std::fs::write(&file, "a").unwrap();
-        flushed_set(dir.path());
+        flushed_set(&ctx, dir.path());
         std::fs::write(&file, "b").unwrap();
-        assert!(flushed_set(dir.path()).contains("a"));
+        assert!(flushed_set(&ctx, dir.path()).contains("a"));
+    }
+
+    #[test]
+    fn the_flushed_file_is_read_again_by_the_next_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FLUSHED_FILE);
+        std::fs::write(&file, "a").unwrap();
+        let (first, first_guard) = crate::context::begin();
+        flushed_set(&first, dir.path());
+        drop(first_guard);
+        std::fs::write(&file, "b").unwrap();
+        let (second, _guard) = crate::context::begin();
+        let set = flushed_set(&second, dir.path());
+        assert!(set.contains("b") && !set.contains("a"));
     }
 }
 
@@ -1461,6 +1553,7 @@ mod closure_tests {
 
     #[test]
     fn the_closure_of_a_head_stops_at_an_operation_that_the_repo_lacks() {
+        let (ctx, _guard) = crate::context::begin();
         let dir = tempfile::tempdir().unwrap();
         let root = RootOperationData {
             root_commit_id: CommitId::from_bytes(&[0; 20]),
@@ -1482,10 +1575,38 @@ mod closure_tests {
         let a = write(vec![store.root_operation_id().clone()], &view);
         let b = write(vec![a.clone()], &view);
         std::fs::remove_file(ops.join("operations").join(a.hex())).unwrap();
-        let found = unstored_closure(dir.path(), &b).unwrap();
+        let found = unstored_closure(&ctx, dir.path(), &b).unwrap();
         assert_eq!(
             found.iter().map(|(op, _)| op.as_str()).collect::<Vec<_>>(),
             [b.hex()]
+        );
+    }
+}
+
+#[cfg(test)]
+mod ended_tests {
+    use super::*;
+
+    #[test]
+    fn an_op_store_of_an_ended_command_writes_no_operation() {
+        let (ctx, guard) = crate::context::begin();
+        let dir = tempfile::tempdir().unwrap();
+        let ops = dir.path().join("op_store");
+        let root = RootOperationData {
+            root_commit_id: CommitId::from_bytes(&[0; 20]),
+        };
+        std::fs::create_dir_all(&ops).unwrap();
+        let store = MotteOpStore::init(&ops, root).unwrap();
+        let view_id =
+            pollster::block_on(store.write_view(&View::make_root(CommitId::from_bytes(&[0; 20]))))
+                .unwrap();
+        let op = Operation::make_root(view_id);
+        ctx.finish().unwrap();
+        drop(guard);
+        assert!(pollster::block_on(store.write_operation(&op)).is_err());
+        assert_eq!(
+            std::fs::read_dir(ops.join("operations")).unwrap().count(),
+            0
         );
     }
 }
@@ -1502,6 +1623,7 @@ mod intent_tests {
     /// when a reader only added that head and the replaced head is still there.
     #[test]
     fn a_load_finishes_the_update_of_a_dead_writer_whose_new_head_a_reader_added() {
+        let (_ctx, _guard) = crate::context::begin();
         let repo = tempfile::tempdir().unwrap();
         let heads_dir = repo.path().join("op_heads");
         std::fs::create_dir(&heads_dir).unwrap();
@@ -1524,6 +1646,7 @@ mod intent_tests {
     /// then undoes with its own local write.
     #[test]
     fn a_load_leaves_the_intent_of_a_running_writer_and_finishes_that_of_a_dead_one() {
+        let (_ctx, _guard) = crate::context::begin();
         let repo = tempfile::tempdir().unwrap();
         let heads_dir = repo.path().join("op_heads");
         std::fs::create_dir(&heads_dir).unwrap();

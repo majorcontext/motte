@@ -16,7 +16,7 @@ use motte_jj::backend::NativeBackend;
 use motte_jj::ctl::{CtlClient, TokenReply};
 use motte_jj::trace;
 use motte_jj::wc::skip::skip_roots;
-use motte_jj::wc::{FORCE_FULL, LAST_SNAPSHOT, ignored_roots, syncfs};
+use motte_jj::wc::{ignored_roots, syncfs};
 use serde::Serialize;
 
 use crate::command_lock::try_exclusive;
@@ -99,7 +99,8 @@ async fn snapshot(
     syncfs(&mount).map_err(|e| cmd_err(format!("syncfs on the mount failed: {e}")))?;
     let pre = ctl.token(&skip_of(&ws).await?).map_err(cmd_err)?;
     drop(ws);
-    FORCE_FULL.store(force, Ordering::Relaxed);
+    let ctx = motte_jj::context::require().map_err(cmd_err)?;
+    ctx.force_full.store(force, Ordering::Relaxed);
     let ws = helper.workspace_helper(ui).await?;
     drop(lock);
     let op = ws.repo().operation().id().hex();
@@ -131,8 +132,8 @@ async fn snapshot(
     }
     let (dirty_files, bytes) = if took {
         (
-            LAST_SNAPSHOT[0].load(Ordering::Relaxed),
-            LAST_SNAPSHOT[1].load(Ordering::Relaxed),
+            ctx.last_snapshot[0].load(Ordering::Relaxed),
+            ctx.last_snapshot[1].load(Ordering::Relaxed),
         )
     } else {
         (0, 0)

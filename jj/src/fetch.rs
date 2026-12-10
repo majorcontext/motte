@@ -43,26 +43,28 @@ pub struct FetchArgs {
     remote: String,
 }
 
-/// Set while `jj motte follow` fetches: the fetch then takes no snapshot, records the refs only
-/// (follow settles landed commits itself, after its own snapshot), and writes its lines to
-/// stderr, so that the stdout of follow holds its report alone.
-static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Fetches the bookmark `branch` of origin as `jj motte fetch -b <branch>` does, with no snapshot
 /// and no settling of landed commits, writing its lines to stderr.
 pub(crate) async fn quietly(ui: &mut Ui, helper: &CommandHelper, branch: &str) -> Result<(), Fail> {
-    QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+    let ctx = motte_jj::context::require().map_err(crate::cmd_err)?;
+    ctx.quiet.store(true, std::sync::atomic::Ordering::Relaxed);
     let args = FetchArgs {
         bookmark: vec![branch.to_owned()],
         remote: REMOTE.to_owned(),
     };
     let result = fetch(ui, helper, &args).await;
-    QUIET.store(false, std::sync::atomic::Ordering::Relaxed);
+    ctx.quiet.store(false, std::sync::atomic::Ordering::Relaxed);
     result
 }
 
+fn is_quiet() -> bool {
+    motte_jj::context::current()
+        .quiet
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn report(ui: &mut Ui, line: &str) -> Result<(), Fail> {
-    let quiet = QUIET.load(std::sync::atomic::Ordering::Relaxed);
+    let quiet = is_quiet();
     if quiet {
         writeln!(ui.status(), "{line}").map_err(CommandError::from)?;
     } else {
@@ -135,7 +137,7 @@ async fn fetch(ui: &mut Ui, helper: &CommandHelper, args: &FetchArgs) -> Result<
     let native =
         repo_config::native(helper.settings()).map_err(|e| Fail::new(Outcome::Refused, e))?;
     let early = start_listing(helper, &names, native.is_some());
-    let mut ws = if QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+    let mut ws = if is_quiet() {
         helper.workspace_helper_no_snapshot(ui).await?
     } else {
         helper.workspace_helper(ui).await?
@@ -320,7 +322,7 @@ async fn settle_after(
     landed: &[(Tip, Option<CommitId>)],
     held: &[CommitId],
 ) -> Result<(), Fail> {
-    if landed.is_empty() || QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+    if landed.is_empty() || is_quiet() {
         return Ok(());
     }
     let (tips, before): (Vec<Tip>, Vec<Option<CommitId>>) = landed.iter().cloned().unzip();
@@ -571,7 +573,7 @@ pub(crate) async fn record(
         }
     }
     let before = before_tips(tips, wanted, old);
-    let settled = if QUIET.load(std::sync::atomic::Ordering::Relaxed) || !got.settle {
+    let settled = if is_quiet() || !got.settle {
         vec![]
     } else {
         let held: Vec<CommitId> = before
@@ -600,7 +602,7 @@ pub(crate) async fn record(
         lines.push(format!("{name}: deleted on {REMOTE}"));
     }
     let description = format!("fetch {} from {REMOTE}", names(tips, gone));
-    if QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+    if is_quiet() {
         // The refs only: finishing as a command would make a new working-copy commit when the
         // fetched branch reaches `@`, and check it out.
         tx.into_inner()
@@ -877,4 +879,21 @@ fn names(tips: &[Tip], gone: &[String]) -> String {
 
 fn short(hex: &str) -> String {
     hex[..12.min(hex.len())].to_owned()
+}
+
+#[cfg(test)]
+mod quiet_tests {
+    use super::is_quiet;
+
+    #[test]
+    fn quiet_of_one_command_is_not_quiet_of_the_next() {
+        let (first, first_guard) = motte_jj::context::begin();
+        first
+            .quiet
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(is_quiet());
+        drop(first_guard);
+        let (_second, _guard) = motte_jj::context::begin();
+        assert!(!is_quiet());
+    }
 }

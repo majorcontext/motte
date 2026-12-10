@@ -2,7 +2,9 @@
 //! standard `OTEL_*` variables. A span carries counts and sizes only, never paths or file contents.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+
+use crate::context::CommandContext;
 
 use opentelemetry::trace::{
     Span as _, SpanContext, SpanId, TraceContextExt as _, TraceFlags, TraceId, TraceState,
@@ -43,7 +45,7 @@ struct Frame {
     bytes: AtomicU64,
 }
 
-struct State {
+pub(crate) struct State {
     provider: Option<SdkTracerProvider>,
     spans: Collector,
     resource: Resource,
@@ -52,8 +54,6 @@ struct State {
     stack: Mutex<Vec<Arc<Frame>>>,
     root: Mutex<Option<Span>>,
 }
-
-static STATE: OnceLock<State> = OnceLock::new();
 
 fn parse_traceparent(s: &str) -> Option<SpanContext> {
     let mut parts = s.trim().split('-');
@@ -102,9 +102,9 @@ fn resource() -> Resource {
     resource.build()
 }
 
-/// Starts tracing for this process. `TRACEPARENT` names the parent of the command span.
-pub fn init() {
-    STATE.get_or_init(|| {
+/// Starts tracing for this command. `TRACEPARENT` names the parent of the command span.
+pub fn init(ctx: &CommandContext) {
+    ctx.trace.get_or_init(|| {
         let env_parent = std::env::var("TRACEPARENT")
             .ok()
             .and_then(|v| parse_traceparent(&v));
@@ -153,8 +153,8 @@ fn parent_context(parent: Option<&SpanContext>) -> Context {
 
 /// Ends the command span and starts a detached export of the finished spans. It never waits for
 /// the network.
-pub fn shutdown() {
-    let Some(st) = STATE.get() else { return };
+pub fn shutdown(ctx: &CommandContext) {
+    let Some(st) = ctx.trace.get() else { return };
     if let Some(mut root) = st.root.lock().unwrap().take() {
         if let Some(f) = st.stack.lock().unwrap().first() {
             root.set_attribute(KeyValue::new(
@@ -181,16 +181,16 @@ pub fn shutdown() {
 }
 
 /// The W3C `traceparent` for the next daemon request.
-pub fn traceparent() -> Option<String> {
-    let st = STATE.get()?;
+pub fn traceparent(ctx: &CommandContext) -> Option<String> {
+    let st = ctx.trace.get()?;
     let top = st.stack.lock().unwrap().last().map(|f| f.ctx.clone());
     top.or_else(|| st.env_parent.clone())
         .map(|c| format_traceparent(&c))
 }
 
 /// Adds to the counts of the innermost open span.
-pub fn count(objects: u64, bytes: u64) {
-    let Some(st) = STATE.get() else { return };
+pub fn count(ctx: &CommandContext, objects: u64, bytes: u64) {
+    let Some(st) = ctx.trace.get() else { return };
     if let Some(f) = st.stack.lock().unwrap().last() {
         f.objects.fetch_add(objects, Ordering::Relaxed);
         f.bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -200,14 +200,27 @@ pub fn count(objects: u64, bytes: u64) {
 /// One jj operation. The span ends when the guard drops.
 pub struct Op {
     span: Option<(Span, Arc<Frame>)>,
+    ctx: Option<Arc<CommandContext>>,
 }
 
 pub fn span(name: &'static str) -> Op {
-    let Some(st) = STATE.get() else {
-        return Op { span: None };
+    let Some(ctx) = crate::context::try_current() else {
+        return Op {
+            span: None,
+            ctx: None,
+        };
+    };
+    let Some(st) = ctx.trace.get() else {
+        return Op {
+            span: None,
+            ctx: None,
+        };
     };
     let Some(tracer) = &st.tracer else {
-        return Op { span: None };
+        return Op {
+            span: None,
+            ctx: None,
+        };
     };
     let mut stack = st.stack.lock().unwrap();
     let parent = stack
@@ -221,8 +234,10 @@ pub fn span(name: &'static str) -> Op {
         bytes: AtomicU64::new(0),
     });
     stack.push(frame.clone());
+    drop(stack);
     Op {
         span: Some((span, frame)),
+        ctx: Some(ctx.clone()),
     }
 }
 
@@ -254,7 +269,7 @@ impl Drop for Op {
             frame.bytes.load(Ordering::Relaxed) as i64,
         ));
         span.end();
-        if let Some(st) = STATE.get() {
+        if let Some(st) = self.ctx.as_ref().and_then(|c| c.trace.get()) {
             let mut stack = st.stack.lock().unwrap();
             if let Some(i) = stack.iter().rposition(|f| Arc::ptr_eq(f, &frame)) {
                 stack.remove(i);

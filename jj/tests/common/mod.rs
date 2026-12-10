@@ -84,6 +84,8 @@ pub struct State {
     pub lose_answer_of: Option<String>,
     /// The op whose next request is dropped before it takes effect: the connection closes.
     pub drop_request_of: Option<String>,
+    pub hold_drop: bool,
+    pub drop_waiting: bool,
     /// Ops that are answered with an error of the given code.
     pub failing: BTreeMap<String, String>,
     /// The heads that a swap named while the store lacked their operations.
@@ -145,6 +147,13 @@ pub struct FakeDaemon {
     _dir: tempfile::TempDir,
 }
 
+pub fn ensure_context() {
+    if motte_jj::context::try_current().is_none() {
+        let (_ctx, guard) = motte_jj::context::begin();
+        std::mem::forget(guard);
+    }
+}
+
 impl FakeDaemon {
     /// A daemon with the store ops of a minimal one: no op log, op heads or `stats`.
     /// `batch: false` answers `putbatch` with `unknown_op` as well.
@@ -170,6 +179,7 @@ impl FakeDaemon {
     }
 
     fn with(mut state: State) -> Self {
+        ensure_context();
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("ctl.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -689,6 +699,7 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
         });
         if dropped.is_some() {
             st.drop_request_of = None;
+            hold_drop(&state, st);
             return;
         }
         let rs = reply(&mut st, &line, &mut uploads);
@@ -761,6 +772,14 @@ fn wait_putbatch(state: &Mutex<State>, ms: u64) {
         return std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     hold_while(state, |st| st.hold_putbatch);
+}
+
+fn hold_drop(state: &Mutex<State>, mut st: MutexGuard<'_, State>) {
+    if st.hold_drop {
+        st.drop_waiting = true;
+        drop(st);
+        hold_while(state, |st| st.hold_drop);
+    }
 }
 
 fn hold_while(state: &Mutex<State>, held: impl Fn(&State) -> bool) {

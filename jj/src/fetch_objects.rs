@@ -126,20 +126,24 @@ async fn prefetch(
             .min(PREFETCH_WORKERS)
             .min(todo.len())
         {
-            scope.spawn(|| {
-                while let Some(tip) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if let Ok(Some(commits)) = ctl.walk(tip, WALK_LIMIT) {
-                        let mut held = held.lock().unwrap();
-                        for raw in commits {
-                            let total = bytes.fetch_add(raw.len(), Ordering::Relaxed) + raw.len();
-                            if total > RAW_BYTES || held.len() >= PREFETCH_COMMITS {
-                                break;
+            scope.spawn(motte_jj::context::bound_with(
+                Some(ctl.context().clone()),
+                || {
+                    while let Some(tip) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if let Ok(Some(commits)) = ctl.walk(tip, WALK_LIMIT) {
+                            let mut held = held.lock().unwrap();
+                            for raw in commits {
+                                let total =
+                                    bytes.fetch_add(raw.len(), Ordering::Relaxed) + raw.len();
+                                if total > RAW_BYTES || held.len() >= PREFETCH_COMMITS {
+                                    break;
+                                }
+                                held.insert(hash_object(Kind::Commit, &raw), raw);
                             }
-                            held.insert(hash_object(Kind::Commit, &raw), raw);
                         }
                     }
-                }
-            });
+                },
+            ));
         }
     });
     held.into_inner().unwrap()

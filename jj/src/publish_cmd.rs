@@ -76,7 +76,9 @@ fn drain_legacy_marker(helper: &CommandHelper) -> Result<Option<String>, Command
     if !motte_jj::stores::has_legacy_marker(&repo).map_err(cmd_err)? {
         return Ok(None);
     }
+    let ctx = motte_jj::context::require().map_err(cmd_err)?;
     motte_jj::stores::drain_legacy_within(
+        &ctx,
         &repo,
         std::time::Instant::now() + motte_jj::stores::MIRROR_BUDGET,
     )
@@ -181,7 +183,10 @@ pub(crate) async fn flush(
     }
     let repo_path = helper.workspace_loader()?.repo_path().to_owned();
     let ctl = daemon(&repo_path).map_err(cmd_err)?;
-    motte_jj::wc::FORCE_FULL.store(true, std::sync::atomic::Ordering::Relaxed);
+    motte_jj::context::require()
+        .map_err(cmd_err)?
+        .force_full
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     for _ in 0..FLUSH_TRIES {
         let ws = helper.workspace_helper(ui).await?;
         if let Some(published) = publish(&ws, &ctl, helper.settings(), false).await? {
@@ -355,8 +360,19 @@ pub(crate) async fn publish(
         .ok_or_else(|| cmd_err("no working-copy commit"))?
         .clone();
     let commit = mount_commit(&repo, &wc_id, ctl, settings).await?;
-    refuse_pending_ops(ws.repo_path(), &[repo.operation().id().clone()]).map_err(cmd_err)?;
-    let pending = unflushed(&repo, ws.repo_path(), &[repo.operation().id().clone()]).await?;
+    refuse_pending_ops(
+        ctl.context(),
+        ws.repo_path(),
+        &[repo.operation().id().clone()],
+    )
+    .map_err(cmd_err)?;
+    let pending = unflushed(
+        ctl.context(),
+        &repo,
+        ws.repo_path(),
+        &[repo.operation().id().clone()],
+    )
+    .await?;
     let head = repo.operation().id().hex();
     let roots = repo
         .store()
@@ -370,27 +386,19 @@ pub(crate) async fn publish(
     let index_dir = repo_path.join("index");
     let view = repo.operation().view_id().hex();
     let index = head_index::local(&index_dir, &head, &view).map_err(cmd_err)?;
-    let (ops, shallow, listed) = std::thread::scope(|scope| {
-        let shallow = scope.spawn(|| put_shallow(ctl, &head, &roots));
-        let listed = scope.spawn(|| {
-            put_restore_list(ctl, &head, &list)?;
-            index.as_ref().map_or(Ok(()), |index| {
-                head_index::put(ctl, &index_dir, &repo_path, &head, index)
-            })
-        });
-        let ops = put_ops(ctl, ws.repo_path(), &pending, None);
-        let joined = |r: std::thread::Result<Result<(), StoreError>>, what: &str| {
-            r.unwrap_or_else(|_| Err(StoreError::Local(format!("the {what} upload panicked"))))
-        };
-        (
-            ops,
-            joined(shallow.join(), "shallow"),
-            joined(listed.join(), "restore list"),
-        )
-    });
-    ops.map_err(cmd_err)?;
-    shallow.map_err(cmd_err)?;
-    listed.map_err(cmd_err)?;
+    upload_all(
+        ctl,
+        ws.repo_path(),
+        &UploadSet {
+            head: &head,
+            roots: &roots,
+            list: &list,
+            pending: &pending,
+            index: index.as_ref(),
+            index_dir: &index_dir,
+        },
+    )
+    .map_err(cmd_err)?;
     let _lock = repo.op_heads_store().lock().await.map_err(cmd_err)?;
     if read_heads(ws.repo_path()).map_err(cmd_err)? != [head.clone()] {
         return Ok(None);
@@ -413,6 +421,45 @@ pub(crate) async fn publish(
         generation,
         index,
     }))
+}
+
+struct UploadSet<'a> {
+    head: &'a str,
+    roots: &'a [CommitId],
+    list: &'a RestoreList,
+    pending: &'a [(String, String)],
+    index: Option<&'a head_index::HeadIndex>,
+    index_dir: &'a Path,
+}
+
+fn upload_all(ctl: &CtlClient, repo_path: &Path, set: &UploadSet<'_>) -> Result<(), StoreError> {
+    let (ops, shallow, listed) = std::thread::scope(|scope| {
+        let shallow = scope.spawn(motte_jj::context::bound_with(
+            Some(ctl.context().clone()),
+            || put_shallow(ctl, set.head, set.roots),
+        ));
+        let listed = scope.spawn(motte_jj::context::bound_with(
+            Some(ctl.context().clone()),
+            || {
+                put_restore_list(ctl, set.head, set.list)?;
+                set.index.map_or(Ok(()), |index| {
+                    head_index::put(ctl, set.index_dir, repo_path, set.head, index)
+                })
+            },
+        ));
+        let ops = put_ops(ctl, repo_path, set.pending, None);
+        let joined = |r: std::thread::Result<Result<(), StoreError>>, what: &str| {
+            r.unwrap_or_else(|_| Err(StoreError::Local(format!("the {what} upload panicked"))))
+        };
+        (
+            ops,
+            joined(shallow.join(), "shallow"),
+            joined(listed.join(), "restore list"),
+        )
+    });
+    ops?;
+    shallow?;
+    listed
 }
 
 /// The restore list of the loaded head: its operations back to the root, newest first, and the
@@ -452,7 +499,11 @@ async fn restore_list(
     }
     let mut listed: HashSet<String> = ops.iter().map(|(op, _)| op.clone()).collect();
     // Only a faster wake depends on these lists, so a failed or slow read does not fail the flush.
-    let ctl = CtlClient::speculative(ctl.path(), motte_jj::stores::SPECULATIVE);
+    let ctl = CtlClient::speculative_in(
+        ctl.context().clone(),
+        ctl.path(),
+        motte_jj::stores::SPECULATIVE,
+    );
     let deadline = std::time::Instant::now() + motte_jj::stores::SPECULATIVE;
     for head in edge {
         if std::time::Instant::now() > deadline {
@@ -480,11 +531,12 @@ async fn restore_list(
 
 /// The operations reachable from `heads` that the flushed file does not list, each with its view.
 async fn unflushed(
+    ctx: &motte_jj::context::CommandContext,
     repo: &jj_lib::repo::ReadonlyRepo,
     repo_path: &Path,
     heads: &[OperationId],
 ) -> Result<Vec<(String, String)>, CommandError> {
-    let flushed = flushed_set(repo_path);
+    let flushed = flushed_set(ctx, repo_path);
     let root = repo.op_store().root_operation_id().clone();
     let mut seen = HashSet::new();
     let mut pending = Vec::new();

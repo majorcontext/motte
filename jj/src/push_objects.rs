@@ -191,7 +191,10 @@ impl Copier<'_> {
             .ctl
             .read_blob(id, 0, 1)
             .map_err(|e| blob_fail(&e, "pushed"))?;
-        let store: Arc<dyn ObjectStore> = Arc::new(CtlClient::new(self.ctl.path()));
+        let store: Arc<dyn ObjectStore> = Arc::new(CtlClient::new_in(
+            self.ctl.context().clone(),
+            self.ctl.path(),
+        ));
         let mut reader = BlobReader::new(store, *id);
         let written = match self.loose.write_stream(Kind::Blob, size, &mut reader) {
             Ok(written) => written,

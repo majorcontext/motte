@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod blob_stream;
 pub mod changes;
+pub mod context;
 pub mod ctl;
 pub mod head_index;
 pub mod process_env;

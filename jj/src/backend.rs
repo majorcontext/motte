@@ -347,12 +347,13 @@ impl NativeBackend {
         sock: &Path,
         shallow: &[CommitId],
     ) -> Result<Self, BackendInitError> {
+        let ctx = crate::context::require().map_err(|e| BackendInitError(e.into()))?;
         fs::write(
             store_path.join(SOCK_FILE),
             sock.as_os_str().as_encoded_bytes(),
         )
         .map_err(|e| BackendInitError(e.into()))?;
-        let identity = CtlClient::speculative(sock, IDENTITY_TIMEOUT)
+        let identity = CtlClient::speculative_in(ctx.clone(), sock, IDENTITY_TIMEOUT)
             .whoami()
             .map_err(|e| BackendInitError(e.into()))?;
         if let Some(workspace) = identity {
@@ -362,18 +363,23 @@ impl NativeBackend {
         Self::set_shallow(store_path, shallow).map_err(|e| BackendInitError(e.into()))?;
         let git_settings =
             GitSettings::from_settings(settings).map_err(|e| BackendInitError(e.into()))?;
-        let store = Arc::new(CtlClient::new(sock));
+        let store = Arc::new(CtlClient::new_in(ctx, sock));
         Self::new(store, store_path, git_settings.write_change_id_header)
             .map_err(|e| BackendInitError(e.into()))
     }
 
     pub fn load(settings: &UserSettings, store_path: &Path) -> Result<Self, BackendLoadError> {
-        let sock = socket_path(store_path).map_err(|e| BackendLoadError(e.into()))?;
+        let ctx = crate::context::require().map_err(|e| BackendLoadError(e.into()))?;
+        let sock = socket_path(&ctx, store_path).map_err(|e| BackendLoadError(e.into()))?;
         let git_settings =
             GitSettings::from_settings(settings).map_err(|e| BackendLoadError(e.into()))?;
-        let store = Arc::new(CtlClient::new(sock));
+        let store = Arc::new(CtlClient::new_in(ctx, sock));
         Self::new(store, store_path, git_settings.write_change_id_header)
             .map_err(|e| BackendLoadError(e.into()))
+    }
+
+    pub fn command_context(&self) -> Option<Arc<crate::context::CommandContext>> {
+        self.store.command_context()
     }
 
     pub fn store_path(&self) -> &Path {
@@ -473,13 +479,16 @@ impl NativeBackend {
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..workers.min(work.len()) {
-                s.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(item) = work.get(i) else { break };
-                        run(item);
-                    }
-                });
+                s.spawn(crate::context::bound_with(
+                    self.store.command_context(),
+                    || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(item) = work.get(i) else { break };
+                            run(item);
+                        }
+                    },
+                ));
             }
         });
     }
@@ -612,22 +621,25 @@ impl NativeBackend {
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..workers.min(ids.len()) {
-                scope.spawn(|| {
-                    while let Some(id) =
-                        ids.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                    {
-                        if self.commit_cache.lock().unwrap().contains(*id) {
-                            continue;
+                scope.spawn(crate::context::bound_with(
+                    self.store.command_context(),
+                    || {
+                        while let Some(id) =
+                            ids.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                        {
+                            if self.commit_cache.lock().unwrap().contains(*id) {
+                                continue;
+                            }
+                            let Ok(commit) = self
+                                .get_object(*id, Kind::Commit)
+                                .and_then(|data| self.commit_from_data(id, &data))
+                            else {
+                                continue;
+                            };
+                            self.commit_cache.lock().unwrap().put((*id).clone(), commit);
                         }
-                        let Ok(commit) = self
-                            .get_object(*id, Kind::Commit)
-                            .and_then(|data| self.commit_from_data(id, &data))
-                        else {
-                            continue;
-                        };
-                        self.commit_cache.lock().unwrap().put((*id).clone(), commit);
-                    }
-                });
+                    },
+                ));
             }
         });
     }

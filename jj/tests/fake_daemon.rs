@@ -741,7 +741,7 @@ fn a_step_runs_only_after_the_send_of_its_own_batch() {
     c.put_deferred(gix::objs::Kind::Blob, b"y").unwrap();
     let ran = std::sync::Arc::new(AtomicBool::new(false));
     let flag = ran.clone();
-    c.after_flush(move || flag.store(true, SeqCst));
+    c.after_flush(move || flag.store(true, SeqCst)).unwrap();
     flushing.join().unwrap();
     assert!(!ran.load(SeqCst), "the first send does not hold the blob y");
     c.flush_deferred().unwrap();
@@ -762,7 +762,7 @@ fn a_step_does_not_run_after_a_failed_send_and_runs_after_the_retry() {
     c.put_deferred(gix::objs::Kind::Blob, b"x").unwrap();
     let ran = std::sync::Arc::new(AtomicBool::new(false));
     let flag = ran.clone();
-    c.after_flush(move || flag.store(true, SeqCst));
+    c.after_flush(move || flag.store(true, SeqCst)).unwrap();
     assert!(c.flush_deferred().is_err());
     assert!(!ran.load(SeqCst));
     d.state.lock().unwrap().failing.clear();
@@ -1284,6 +1284,7 @@ fn a_global_unignore_is_seen_by_a_snapshot_under_the_recorded_token() {
 
 #[test]
 fn a_swap_that_cannot_connect_is_not_sent() {
+    common::ensure_context();
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     let ctl = CtlClient::new("/nonexistent/ctl.sock");

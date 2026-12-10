@@ -97,8 +97,11 @@ pub(crate) async fn restore(
     // The record of the head needs only the head, like the shallow roots of init, so it is read
     // at the same time on a second connection when the width allows one; its phase then waits.
     let record = (width > 1).then(|| {
-        let (sock, head) = (sock.clone(), head.hex());
-        std::thread::spawn(move || head_index::get(&CtlClient::new(sock), &head))
+        let (sock, head, ctx) = (sock.clone(), head.hex(), ctl.context().clone());
+        std::thread::spawn(motte_jj::context::bound_with(
+            Some(ctx.clone()),
+            move || head_index::get(&CtlClient::new_in(ctx, sock), &head),
+        ))
     });
     let phase = span("jj.restore.init");
     let base_oid = gix::ObjectId::from_hex(args.base.as_bytes()).map_err(cmd_err)?;
@@ -117,7 +120,11 @@ pub(crate) async fn restore(
     let op_width = width - usize::from(width > 1);
     let mount_reads = (width > 1).then(|| {
         let (repo, sock, commit) = (repo.clone(), sock.clone(), args.commit.clone());
-        std::thread::spawn(move || read_mount_commit(&repo, &CtlClient::new(sock), &commit))
+        let ctx = ctl.context().clone();
+        std::thread::spawn(motte_jj::context::bound_with(
+            Some(ctx.clone()),
+            move || read_mount_commit(&repo, &CtlClient::new_in(ctx, sock), &commit),
+        ))
     });
 
     let repo_path = workspace.repo_path().to_owned();
@@ -440,7 +447,10 @@ fn fetch_head(
     }
     let op_width = if width < 4 { 1 } else { 2 };
     std::thread::scope(|scope| {
-        let segments = scope.spawn(|| download(width - op_width));
+        let segments = scope.spawn(motte_jj::context::bound_with(
+            Some(ctl.context().clone()),
+            || download(width - op_width),
+        ));
         let early = prefetch_ops(ctl, &ops, op_width, PREFETCH_BYTES, None);
         segments
             .join()
@@ -471,7 +481,10 @@ fn prefetch(
         return Ok(prefetch_ops(ctl, &list.ops, 1, PREFETCH_BYTES, None));
     }
     Ok(std::thread::scope(|scope| {
-        scope.spawn(|| backend.prefetch_commits(&list.commits, width / 2));
+        scope.spawn(motte_jj::context::bound_with(
+            Some(ctl.context().clone()),
+            || backend.prefetch_commits(&list.commits, width / 2),
+        ));
         prefetch_ops(ctl, &list.ops, width - width / 2, PREFETCH_BYTES, None)
     }))
 }
