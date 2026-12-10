@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type fakeSender struct {
@@ -303,4 +304,14 @@ func TestCloseReturnsAtItsDeadlineWhenTheFinalFlushIsStuckInASenderThatIgnoresIt
 	cancel()
 	<-closed
 	close(f.gate)
+}
+
+func TestTheRelayTimeoutIsOneHourAtMostAndOtherValuesKeepTheDefault(t *testing.T) {
+	t.Parallel()
+	for ms, want := range map[string]time.Duration{"3600000": time.Hour, "3600001": defaultTimeout, "18446744073709551": defaultTimeout, "9223372036854775807": defaultTimeout, "0": defaultTimeout, "x": defaultTimeout} {
+		env := map[string]string{"MOTTE_SPAN_RELAY_ENDPOINT": "http://x", "MOTTE_SPAN_RELAY_TIMEOUT": ms}
+		if got := FromEnv(func(k string) string { return env[k] }).client.Timeout; got != want {
+			t.Errorf("timeout %q gave %v, want %v", ms, got, want)
+		}
+	}
 }

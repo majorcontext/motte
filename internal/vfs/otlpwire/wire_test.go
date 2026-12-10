@@ -79,5 +79,8 @@ func TestSpanCountAgreesWithTheGeneratedDecoderOnWhatItAccepts(t *testing.T) {
 		if name != "good" && ours {
 			t.Errorf("%s: accepted", name)
 		}
+		if name == "good" && (!ours || !theirs) {
+			t.Errorf("good request: ours %v, generated decoder %v; want both to accept", ours, theirs)
+		}
 	}
 }

@@ -72,10 +72,18 @@ func TestTwoSpansRequestsReachTheEndpointInOneBatch(t *testing.T) {
 	env := map[string]string{"MOTTE_SPAN_RELAY_ENDPOINT": srv.URL}
 	exp := &spanexport.Exporter{Sender: spanexport.FromEnv(func(k string) string { return env[k] })}
 	s := &Server{Spans: exp}
+	var replies []bool
 	for _, b := range []string{otlp("\x2a\x01m"), string(msg(1, msg(2, msg(2, []byte("\x4a\x03\x0a\x01\xff"))))), otlp("\x2a\x01o")} {
-		s.dispatch(t.Context(), nil, request{Op: "spans", Data: base64.StdEncoding.EncodeToString([]byte(b)), Count: 1})
+		_, queued := s.dispatch(t.Context(), nil, request{Op: "spans", Data: base64.StdEncoding.EncodeToString([]byte(b)), Count: 1}).(spansAnswer)
+		replies = append(replies, queued)
+	}
+	if !replies[0] || replies[1] || !replies[2] {
+		t.Fatalf("queued replies %v, want true, false, true", replies)
 	}
 	exp.Flush(t.Context())
+	if len(got) != 1 {
+		t.Fatalf("%d posts after the flush, want 1", len(got))
+	}
 	b := <-got
 	if n, ok := otlpwire.SpanCount([]byte(b)); !ok || n != 2 || b != otlp("\x2a\x01m")+otlp("\x2a\x01o") || len(got) != 0 {
 		t.Fatalf("the endpoint got %q and %d more posts, want one post of both requests", b, len(got))

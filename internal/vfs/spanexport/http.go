@@ -17,6 +17,7 @@ import (
 
 const (
 	defaultTimeout = 10 * time.Second
+	maxTimeout     = time.Hour
 	maxAnswer      = 64 << 10
 )
 
@@ -34,7 +35,7 @@ func FromEnv(getenv func(string) string) *HTTPSender {
 		return nil
 	}
 	timeout := defaultTimeout
-	if ms, err := strconv.ParseUint(getenv("MOTTE_SPAN_RELAY_TIMEOUT"), 10, 64); err == nil && ms > 0 {
+	if ms, err := strconv.ParseUint(getenv("MOTTE_SPAN_RELAY_TIMEOUT"), 10, 64); err == nil && ms > 0 && ms <= uint64(maxTimeout/time.Millisecond) {
 		timeout = time.Duration(ms) * time.Millisecond
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
