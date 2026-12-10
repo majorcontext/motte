@@ -1093,10 +1093,10 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
             last.as_ref().map_or(&[][..], |l| &l.roots),
         )
         .await?;
-        let reply = self
-            .ctl
-            .dirty(&skip)
-            .map_err(|e| snap_err("daemon dirty query failed", e))?;
+        let asked = Instant::now();
+        let reply = self.ctl.dirty(&skip);
+        op.set("dirty_us", asked.elapsed().as_micros() as i64);
+        let reply = reply.map_err(|e| snap_err("daemon dirty query failed", e))?;
         self.snapshot_overlay(options, reply, skip, &mut op, t_all)
             .await
     }

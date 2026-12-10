@@ -145,7 +145,10 @@ impl LockedVfsWorkingCopy {
                 return None;
             }
         }
-        let shown = self.ctl.token(&last.skip).ok()?;
+        let asked = Instant::now();
+        let shown = self.ctl.token(&last.skip);
+        op.set("token_us", asked.elapsed().as_micros() as i64);
+        let shown = shown.ok()?;
         if !last.holds(&shown, &self.tree, options.max_new_file_size) {
             return None;
         }

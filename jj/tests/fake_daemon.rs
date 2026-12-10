@@ -1351,3 +1351,24 @@ fn a_walk_after_a_settle_in_the_same_command_still_asks_for_bulk_trees() {
     f.jj(&ws.mount, &["file", "list"]);
     assert!(f.daemon.ops("trees") > before);
 }
+
+#[test]
+fn the_snapshot_span_times_the_daemon_walk_that_it_made() {
+    let f = Fixture::new();
+    let files: BTreeMap<&str, &str> = [("a", "1")].into();
+    let ws = f.workspace(&files, &[]);
+    let (url, got) = fake_collector();
+    let attrs = || {
+        f.jj_env(&ws.mount, &["st"], &[("OTEL_EXPORTER_OTLP_ENDPOINT", &url)]);
+        let body = loop {
+            let (path, body) = got.recv().expect("no OTLP request");
+            if path == "/v1/traces" {
+                break body;
+            }
+        };
+        let has = |k: &[u8]| body.windows(k.len()).any(|w| w == k);
+        (has(b"token_us"), has(b"dirty_us"))
+    };
+    assert_eq!(attrs(), (false, true));
+    assert_eq!(attrs(), (true, false));
+}
