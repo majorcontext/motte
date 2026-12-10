@@ -413,6 +413,19 @@ type ReadPut = io::Result<(gix::ObjectId, Option<Vec<u8>>)>;
 type Job = (PathBuf, bool, Option<gix::ObjectId>, bool, u64);
 
 const PUT_BATCH_FILES: usize = 64;
+/// A snapshot whose files that would ask `has` number at most `SEND_FILES` and add up to at most `SEND_BYTES` sends
+/// them without asking: the call time of an upload does not depend on the size up to 64 KiB, and a `has` call is a
+/// round trip that an edit of a known file rarely needs, since its new blob is almost always absent.
+const SEND_FILES: usize = PUT_BATCH_FILES;
+const SEND_BYTES: u64 = 64 << 10;
+
+fn sends_unasked(pending: &[Pending]) -> bool {
+    let (files, bytes) = pending
+        .iter()
+        .filter(|p| p.ask_has)
+        .fold((0, 0), |(n, b), p| (n + 1, b + p.md.len()));
+    files <= SEND_FILES && bytes <= SEND_BYTES
+}
 const PUT_BATCH_BYTES: usize = 8 << 20;
 
 type Slots = std::sync::Mutex<Vec<Option<ReadPut>>>;
@@ -927,6 +940,7 @@ impl LockedVfsWorkingCopy {
         t: Instant,
         start_ns: i128,
     ) -> Result<Built, SnapshotError> {
+        let send_all = sends_unasked(&w.pending);
         let jobs: Vec<Job> = w
             .pending
             .iter()
@@ -935,7 +949,7 @@ impl LockedVfsWorkingCopy {
                     p.disk.clone(),
                     p.cur.as_resolved().is_none(),
                     p.known,
-                    p.ask_has,
+                    p.ask_has && !send_all,
                     p.md.len(),
                 )
             })

@@ -1410,3 +1410,47 @@ fn a_command_starts_neither_git_nor_tput_to_find_its_settings() {
     assert!(cmd.output().unwrap().status.success());
     assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "");
 }
+
+fn has_calls_of_a_second_edit(files: usize, bytes: usize) -> u64 {
+    let f = Fixture::new();
+    let owned: Vec<(String, String)> = (0..files).map(|i| (format!("f{i}"), "0".into())).collect();
+    let tree: BTreeMap<&str, &str> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let ws = f.workspace(&tree, &[]);
+    for round in 1..=2 {
+        for i in 0..files {
+            std::fs::write(
+                ws.mount.join(format!("f{i}")),
+                format!("{round}").repeat(bytes),
+            )
+            .unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        if round == 1 {
+            let entries =
+                (0..files).map(|i| serde_json::json!({"path": format!("f{i}"), "kind": "file"}));
+            f.daemon.state.lock().unwrap().entries.extend(entries);
+        } else {
+            f.daemon.state.lock().unwrap().token = "b0:2".into();
+        }
+        let before = f.daemon.ops("has");
+        f.jj(&ws.mount, &["st"]);
+        if round == 2 {
+            return f.daemon.ops("has") - before;
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn a_small_second_edit_is_sent_without_asking_whether_the_store_has_it() {
+    assert_eq!(has_calls_of_a_second_edit(1, 1024), 0);
+}
+
+#[test]
+fn a_second_edit_past_the_count_or_byte_limit_still_asks() {
+    assert!(has_calls_of_a_second_edit(65, 8) > 0);
+    assert!(has_calls_of_a_second_edit(1, 70 << 10) > 0);
+}
