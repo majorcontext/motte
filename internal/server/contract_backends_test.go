@@ -2,10 +2,10 @@ package server_test
 
 import (
 	"context"
-	"fmt"
 	"testing"
 
 	"go.majorcontext.com/motte/internal/meta/d1test"
+	"go.majorcontext.com/motte/internal/server/servertest"
 	"go.majorcontext.com/motte/internal/testhook"
 	"go.majorcontext.com/motte/meta/d1"
 	"go.majorcontext.com/motte/testserver"
@@ -33,8 +33,6 @@ func onEveryBackend(t *testing.T, cases map[string]func(*testing.T, backend)) {
 func newEnvFrom(t *testing.T, ts *testserver.Server) *env {
 	t.Helper()
 	e := &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node}
-	if _, ok := sharedSet.Load(ts); ok {
-		e.suffix = fmt.Sprintf("-s%d", sharedRepoSeq.Add(1))
-	}
+	e.suffix = servertest.Suffix(ts)
 	return e
 }

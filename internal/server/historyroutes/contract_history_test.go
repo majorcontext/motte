@@ -1,4 +1,4 @@
-package server_test
+package historyroutes_test
 
 import (
 	"context"

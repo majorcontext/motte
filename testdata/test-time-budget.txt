@@ -50,24 +50,33 @@ calibrate 0.037
 # The history mark contract runs on four backends: 4 servers, and the fake D1 proxy of its d1 run: 1 server.
 # The small commit contract tests start 11 servers on SQLite and PostgreSQL, and the route matrix server turns the switch on: 12 servers.
 # The history pack contract starts six: the route with the default bounds, a server whose answer bound cuts a window, a server with no queue for builds, a server that holds the first pack read to show that the window frame goes out first, a server with the switch off, and a server whose memory budget is almost full to show that the check of since grows its reservation.
-# The history routes contract runs five cases on a server of their own and seven cases on one shared server for each of four backends (SQLite, PostgreSQL, the fake D1 proxy, memory), each case with its own repository; the scope, additive and bounds cases start extra servers (a cold replica, a service with the routes off, a second server for a cancelled request); the person routes test and the spec test turn the routes on: 39 servers.
 # Fifteen land and positions tests run on one server of each backend that they share, each in a repository of its own: two servers and one schema in place of thirty servers and fifteen schemas.
 # Eight contract cases and six invariant cases run on one server of each backend that they share, each in a repository of its own; the events, list, create-repository, cursor-prune, delete and reserve cases keep a server each.
-count internal/server servers 227
+count internal/server servers 183
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
 # The search index job test of a move that publishes runs on PostgreSQL too: 1 schema.
 # The history mark contract runs on PostgreSQL too: 1 schema.
 # The small commit contract tests run 10 cases on PostgreSQL: 10 schemas.
-# The history routes contract runs on PostgreSQL too: 5 cases with a schema of their own and the shared server of the other 7: 6 schemas.
-count internal/server schemas 84
-count internal/server processes 17
+count internal/server schemas 76
+count internal/server processes 16
 # The git interop tests have a package of their own, with the counts that they had in internal/server and one more process for its PostgreSQL cluster.
 # TestGitOnNativeLayers runs 5 git cases on a SQLite server that writes native layers: 5 servers and 47 git processes.
 count internal/server/gitinterop servers 25
 count internal/server/gitinterop schemas 11
 count internal/server/gitinterop processes 215
+# The history routes tests have a package of their own, so that the history work and its budget do not weigh on internal/server.
+# The history routes contract runs five cases on a server of their own and seven cases on one shared server for each of four backends (SQLite, PostgreSQL, the fake D1 proxy, memory), each case with its own repository; the scope, additive and bounds cases start extra servers (a cold replica, a service with the routes off, a second server for a cancelled request); the person routes test and the spec test turn the routes on: 39 servers.
+count internal/server/historyroutes servers 39
+# The history routes contract runs on PostgreSQL too: 5 cases with a schema of their own and the shared server of the other 7: 6 schemas.
+count internal/server/historyroutes schemas 6
+count internal/server/historyroutes processes 1
+# The large blob tests of the blob routes have a package of their own: each streams blobs of many MiB through the routes, so that their time does not count against internal/server.
+# They start the blob route cases on SQLite, the large upload and early end cases, the blob length rules, and the slow upload test: 5 servers, 2 of them on PostgreSQL.
+count internal/server/bigblobs servers 5
+count internal/server/bigblobs schemas 2
+count internal/server/bigblobs processes 2
 count cmd/motte servers 1
 count testserver servers 9
 count cmd/motte-loadtest servers 1
