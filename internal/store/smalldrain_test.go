@@ -226,3 +226,62 @@ func TestADrainDoesNotRetireABodyWhoseIndexReadsButWhosePackDoesNot(t *testing.T
 		t.Fatalf("has = %v, %v", has, err)
 	}
 }
+
+type gatedRead struct {
+	*sqlite.Store
+	gate <-chan struct{}
+}
+
+func (g gatedRead) SmallRead(ctx context.Context, repo, ws string, keys []smallstore.Key) (smallstore.View, error) {
+	<-g.gate
+	return g.Store.SmallRead(ctx, repo, ws, keys)
+}
+
+type missFirstOp struct {
+	bucket.Store
+	missed chan struct{}
+	once   sync.Once
+}
+
+func (m *missFirstOp) Get(ctx context.Context, key string) ([]byte, error) {
+	if strings.Contains(key, "operations") {
+		first := false
+		m.once.Do(func() { first = true })
+		if first {
+			close(m.missed)
+			return nil, bucket.ErrNotFound
+		}
+	}
+	return m.Store.Get(ctx, key)
+}
+
+func TestAnOpThatADrainMovesToTheBucketDuringItsReadIsStillFound(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	ctx := t.Context()
+	if _, err := w.meta.Claim(ctx, "ws1", 1, "o1", repo.String()); err != nil {
+		t.Fatal(err)
+	}
+	inlineCommit(t, w, "op", 0, 100)
+	gate := make(chan struct{})
+	miss := &missFirstOp{Store: w.spy, missed: make(chan struct{})}
+	reader := store.New(miss, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(gatedRead{w.meta, gate}))
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		d, err := reader.GetOpIn(ctx, repo, "ws1", store.OpOperation, "00000000000000000000000000000001")
+		done <- result{d, err}
+	}()
+	<-miss.missed
+	drainer := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta))
+	if _, err := drainer.Drain(ctx, repo, store.DrainLimits{Bodies: 10, Bytes: 1 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	close(gate)
+	if r := <-done; r.err != nil {
+		t.Fatalf("op read during a drain = %v, want the op", r.err)
+	}
+}

@@ -152,7 +152,7 @@ func (s *Service) GetOpIn(ctx context.Context, repo Repo, ws string, kind OpKind
 	if len(in.view.Hits) > 0 {
 		return in.view.Hits[0].Data, nil
 	}
-	return nil, err
+	return s.GetOp(ctx, ws, kind, id)
 }
 
 func References(t gitpack.Type, data []byte) ([]gitpack.SHA, error) {
