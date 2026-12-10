@@ -200,3 +200,51 @@ func TestPresenceKeepsTwoGenerationsAndMovesAHitToTheNewer(t *testing.T) {
 		t.Error("a name that was not read since the second turn is held, or the name that was read is lost")
 	}
 }
+
+func TestAStoreAnswerThatDoesNotHashToItsNameIsRefusedAndKeepsAndMarksNothing(t *testing.T) {
+	t.Parallel()
+	s, st := wtServer(t)
+	good := gitpack.Hash(gitpack.Blob, []byte("good"))
+	bad := gitpack.Hash(gitpack.Blob, []byte("wanted"))
+	st.held[good], st.held[bad] = []byte("good"), []byte("other bytes")
+	if f, ok := s.getBlobs(t.Context(), []string{good.String(), bad.String()}, 0).(failure); !ok || f.Code != CodeStoreUnavailable {
+		t.Errorf("getbatch of a batch with a wrong blob = %+v, want store_unavailable", f)
+	}
+	if f, ok := get(s, bad).(failure); !ok || f.Code != CodeStoreUnavailable {
+		t.Errorf("get of a wrong blob = %+v, want store_unavailable", f)
+	}
+	if s.Cache.HasBlob(good) {
+		t.Error("the valid blob of a refused batch was kept")
+	}
+	s.has(t.Context(), st, []string{good.String(), bad.String()})
+	if n := st.asked.Load(); n != 1 {
+		t.Errorf("has made %d store calls after the refused answers, want 1: no name of them is known present", n)
+	}
+	st.held[bad] = []byte("wanted")
+	if a, ok := get(s, bad).(objectAnswer); !ok || a.Data != base64.StdEncoding.EncodeToString([]byte("wanted")) {
+		t.Errorf("get after the store answered the right bytes = %+v, want them: the refused read filled no cache", a)
+	}
+}
+
+type wrongHistory struct{}
+
+func (wrongHistory) Object(gitpack.SHA) (gitpack.Type, []byte, bool) {
+	return gitpack.Blob, []byte("other bytes"), true
+}
+
+func (wrongHistory) Walk(gitpack.SHA, int) ([]gitpack.Object, bool) { return nil, false }
+
+func TestAHistoryHitThatDoesNotHashToItsNameIsAMissAndIsNotKept(t *testing.T) {
+	t.Parallel()
+	s, st := wtServer(t)
+	s.History = wrongHistory{}
+	name := gitpack.Hash(gitpack.Blob, []byte("wanted"))
+	st.held[name] = []byte("wanted")
+	want := base64.StdEncoding.EncodeToString([]byte("wanted"))
+	if a, ok := get(s, name).(objectAnswer); !ok || a.Data != want {
+		t.Errorf("get = %+v, want the bytes of the store", a)
+	}
+	if a, ok := s.getBlobs(t.Context(), []string{name.String()}, 0).(datasAnswer); !ok || len(a.Datas) != 1 || a.Datas[0] != want {
+		t.Errorf("getbatch = %+v, want the bytes of the store", a)
+	}
+}

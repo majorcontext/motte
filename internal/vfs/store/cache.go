@@ -807,16 +807,25 @@ func (c *Cache) fetchLarge(ctx context.Context, s gitpack.SHA, size int64) (int,
 	return 1, nil
 }
 
-func (c *Cache) Keep(names []gitpack.SHA, blobs [][]byte) error {
+func (c *Cache) Keep(names []gitpack.SHA, blobs [][]byte) error { return c.keep(names, blobs, false) }
+
+// KeepVerified is Keep for blobs that the caller has already hashed to their names.
+func (c *Cache) KeepVerified(names []gitpack.SHA, blobs [][]byte) error {
+	return c.keep(names, blobs, true)
+}
+
+func (c *Cache) keep(names []gitpack.SHA, blobs [][]byte, verified bool) error {
 	var small []segBlob
 	var errs []error
 	for i, b := range blobs {
 		if c.HasBlob(names[i]) {
 			continue
 		}
-		if got := gitpack.Hash(gitpack.Blob, b); got != names[i] {
-			errs = append(errs, fmt.Errorf("store: the blob kept for %s hashes to %s", names[i], got))
-			continue
+		if !verified {
+			if got := gitpack.Hash(gitpack.Blob, b); got != names[i] {
+				errs = append(errs, fmt.Errorf("store: the blob kept for %s hashes to %s", names[i], got))
+				continue
+			}
 		}
 		if c.segs != nil && len(b) <= SegmentBlobMax {
 			small = append(small, segBlob{names[i], b})

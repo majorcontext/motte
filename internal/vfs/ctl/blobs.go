@@ -29,7 +29,7 @@ func (s *Server) getBlobs(ctx context.Context, names []string, maxSize int64) an
 		f, ok := s.Cache.OpenHeld(sha)
 		if !ok {
 			if s.History != nil {
-				if t, data, ok := s.History.Object(sha); ok && t == gitpack.Blob {
+				if t, data, ok := s.History.Object(sha); ok && t == gitpack.Blob && gitpack.Hash(t, data) == sha {
 					if !r.skip(i, int64(len(data)), maxSize) {
 						if r.total > maxBlobBatch {
 							return tooLarge
@@ -65,8 +65,13 @@ func (s *Server) getBlobs(ctx context.Context, names []string, maxSize int64) an
 		if len(got) != len(missing) {
 			return newFailure(CodeStoreUnavailable, fmt.Sprintf("ctl: store answered %d of %d blobs", len(got), len(missing)))
 		}
+		for j, b := range got {
+			if h := gitpack.Hash(gitpack.Blob, b); h != missing[j] {
+				return newFailure(CodeStoreUnavailable, fmt.Sprintf("ctl: store answered %s for the blob %s", h, missing[j]))
+			}
+		}
 		s.knownPresent.add(missing...)
-		_ = s.Cache.Keep(missing, got)
+		_ = s.Cache.KeepVerified(missing, got)
 		for j, i := range at {
 			if !r.skip(i, int64(len(got[j])), maxSize) {
 				blobs[i] = got[j]

@@ -132,6 +132,9 @@ func (s *Server) fetchObject(ctx context.Context, sha gitpack.SHA) (cachedObject
 		if err != nil {
 			return nil, err
 		}
+		if h := gitpack.Hash(t, data); h != sha {
+			return nil, fmt.Errorf("ctl: store answered %s for the object %s", h, sha)
+		}
 		s.known.add(sha, t, data)
 		s.knownPresent.add(sha)
 		return cachedObject{t, data}, nil
@@ -163,7 +166,7 @@ func (s *Server) objects(ctx context.Context, rq request) any {
 			return objectAnswer{t.String(), base64.StdEncoding.EncodeToString(data)}
 		}
 		if s.History != nil {
-			if t, data, ok := s.History.Object(shas[0]); ok {
+			if t, data, ok := s.History.Object(shas[0]); ok && gitpack.Hash(t, data) == shas[0] {
 				s.known.add(shas[0], t, data)
 				return objectAnswer{t.String(), base64.StdEncoding.EncodeToString(data)}
 			}
@@ -231,7 +234,7 @@ func (s *Server) putObjects(ctx context.Context, in []api.Object) ([]string, *fa
 	}
 	s.knownPresent.add(names...)
 	if s.Cache != nil {
-		_ = s.Cache.Keep(blobNames, blobs)
+		_ = s.Cache.KeepVerified(blobNames, blobs)
 	}
 	return shas, nil
 }

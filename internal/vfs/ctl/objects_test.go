@@ -127,8 +127,8 @@ func TestHistoryAnswersGetGetbatchAndWalkBeforeTheStore(t *testing.T) {
 			t.Errorf("get %s = %+v, want a %s", sha, a, typ)
 		}
 	}
-	other := gitpack.Hash(gitpack.Blob, []byte("elsewhere"))
-	if got := s.getBlobs(t.Context(), []string{blob.String(), other.String()}, 0); got == nil || st.asked.Load() != 1 {
+	other := gitpack.Hash(gitpack.Blob, st.body)
+	if got, ok := s.getBlobs(t.Context(), []string{blob.String(), other.String()}, 0).(datasAnswer); !ok || len(got.Datas) != 2 || st.asked.Load() != 1 {
 		t.Errorf("getbatch asked the store for %d blobs, want only the one that history lacks", st.asked.Load())
 	}
 	if a, ok := s.walk(t.Context(), st, request{SHA: commits[0].String(), Limit: 10}).(walkAnswer); !ok || len(a.Objects) != 3 || st.walks.Load() != 0 {
