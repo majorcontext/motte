@@ -490,26 +490,58 @@ func (s *Service) readLayer(h *layerH) midx.ReadFunc {
 	}
 }
 
-// loadManifest returns the manifest of repo and its generation. A repo with no manifest has an empty manifest of
-// generation 0.
+// loadManifest returns the manifest of repo and its generation, with a Layers slice that the caller may change. A repo
+// with no manifest has an empty manifest of generation 0.
 func (s *Service) loadManifest(ctx context.Context, repo Repo) (midx.Manifest, int64, error) {
 	m, row, err := s.loadManifestRow(ctx, repo)
+	m.Layers = slices.Clone(m.Layers)
 	return m, row.Generation, err
 }
 
+type manifestSince interface {
+	ManifestSince(ctx context.Context, repo string, have int64) (meta.Manifest, error)
+}
+
+// loadManifestRow returns the manifest of repo as the decoded value of the cache when the generation of the row is the
+// one that the cache holds, and decodes the body only when the generation differs. The caller must not change the
+// result. The generation is the truth: a cache entry that another service made stale costs one reload.
 func (s *Service) loadManifestRow(ctx context.Context, repo Repo) (midx.Manifest, meta.Manifest, error) {
-	row, err := s.index.Manifest(ctx, repo.String())
+	name := repo.String()
+	cached, have := s.mcache.get(name)
+	var row meta.Manifest
+	var err error
+	if r, ok := s.index.(manifestSince); ok && have {
+		row, err = r.ManifestSince(ctx, name, cached.gen)
+	} else {
+		row, err = s.index.Manifest(ctx, name)
+	}
 	if errors.Is(err, meta.ErrNotFound) {
+		s.mcache.drop(name)
 		return midx.Manifest{}, meta.Manifest{}, nil
 	}
 	if err != nil {
 		return midx.Manifest{}, meta.Manifest{}, err
 	}
-	if len(row.Body) == 0 {
-		return midx.Manifest{}, meta.Manifest{Generation: row.Generation, Pending: row.Pending}, nil
+	out := meta.Manifest{Generation: row.Generation, Pending: row.Pending}
+	if have && row.Generation < cached.gen {
+		s.mcache.drop(name)
 	}
+	if have && row.Generation == cached.gen {
+		statsFrom(ctx).manifest(cached.bytes, cached.packs)
+		return cached.m, out, nil
+	}
+	if len(row.Body) == 0 {
+		return midx.Manifest{}, out, nil
+	}
+	s.manifestDecodes.Add(1)
 	m, err := midx.DecodeManifest(row.Body)
-	return m, meta.Manifest{Generation: row.Generation, Pending: row.Pending}, err
+	if err != nil {
+		return m, out, err
+	}
+	e := &manifestEntry{repo: name, gen: row.Generation, m: m, bytes: int64(len(row.Body)), packs: manifestPacks(m)}
+	s.mcache.put(e)
+	statsFrom(ctx).manifest(e.bytes, e.packs)
+	return m, out, nil
 }
 
 func indexEntry(p midx.Pack, objects int) midx.Entry {
@@ -731,9 +763,10 @@ func (s *Service) applyBatch(ctx context.Context, repo Repo, batch []*manifestRe
 			finish(err)
 			return
 		}
-		_, err = s.index.SwapManifest(ctx, repo.String(), gen, body)
+		next, err := s.index.SwapManifest(ctx, repo.String(), gen, body)
 		s.stats.manifestSwaps[step].Add(1)
 		if err == nil {
+			s.mcache.put(&manifestEntry{repo: repo.String(), gen: next, m: m, bytes: int64(len(body)), packs: manifestPacks(m)})
 			tail := s.tailRun(m.Layers)
 			for _, r := range batch {
 				r.tail = tail

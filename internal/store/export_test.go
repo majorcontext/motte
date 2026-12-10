@@ -248,3 +248,5 @@ func BuildMarked(ctx context.Context) bool { return ctx.Value(historyReadsKey{})
 
 // WithHistoryLargeBytes lowers the bound of the large frame of history answers.
 func WithHistoryLargeBytes(n int64) Option { return func(s *Service) { s.hist.large = n } }
+
+func (s *Service) ManifestDecodes() int64 { return s.manifestDecodes.Load() }

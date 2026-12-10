@@ -265,6 +265,20 @@ func (s *Store) Manifest(ctx context.Context, repo string) (meta.Manifest, error
 	return m, nil
 }
 
+// ManifestSince is Manifest that leaves Body out when the generation is have, which the caller holds decoded.
+func (s *Store) ManifestSince(ctx context.Context, repo string, have int64) (meta.Manifest, error) {
+	var m meta.Manifest
+	var found bool
+	err := s.Pool.QueryRow(ctx, `SELECT COALESCE(m.generation, 0), CASE WHEN m.generation = $2 THEN ''::bytea ELSE COALESCE(m.body, ''::bytea) END, COALESCE(u.bodies, 0), m.repo IS NOT NULL FROM (SELECT $1::text AS repo) r LEFT JOIN pack_manifests m ON m.repo = r.repo LEFT JOIN small_usage u ON u.scope = 'r:' || r.repo`, repo, have).Scan(&m.Generation, &m.Body, &m.Pending, &found)
+	if err != nil {
+		return meta.Manifest{}, fmt.Errorf("postgres: read manifest: %w", err)
+	}
+	if !found && m.Pending == 0 {
+		return meta.Manifest{}, meta.ErrNotFound
+	}
+	return m, nil
+}
+
 func (s *Store) SwapManifest(ctx context.Context, repo string, expect int64, body []byte) (int64, error) {
 	var tag pgconn.CommandTag
 	err := s.fenced(ctx, func(tx pgx.Tx) (err error) {

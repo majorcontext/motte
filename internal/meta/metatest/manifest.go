@@ -2,6 +2,7 @@ package metatest
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -45,6 +46,17 @@ func largeManifest(t *testing.T, s meta.Store, repo string) {
 	_, err = s.SwapManifest(ctx, repo, 2, []byte{})
 	ok(t, err)
 	read(3, nil)
+	if r, has := s.(interface {
+		ManifestSince(context.Context, string, int64) (meta.Manifest, error)
+	}); has {
+		_, err = s.SwapManifest(ctx, repo, 3, second)
+		ok(t, err)
+		for have, wantBody := range map[int64][]byte{4: nil, 3: second, 0: second} {
+			if m, err := r.ManifestSince(ctx, repo, have); err != nil || m.Generation != 4 || !bytes.Equal(m.Body, wantBody) {
+				t.Fatalf("ManifestSince(%d) = generation %d, %d bytes, %v; want generation 4, %d bytes", have, m.Generation, len(m.Body), err, len(wantBody))
+			}
+		}
+	}
 }
 
 // manyRetiredFiles runs a pass of the size that maintenance makes: one call for each of 4096 keys, which a backend must
