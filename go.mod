@@ -111,3 +111,5 @@ tool (
 	go.majorcontext.com/tools/cmd/lint
 	go.majorcontext.com/tools/cmd/testtime
 )
+
+replace github.com/hanwen/go-fuse/v2 => ./third_party/go-fuse
