@@ -4462,7 +4462,9 @@ impl<'a> CliRunner<'a> {
                     };
                     Box::new(AsyncCliDispatchFn(f))
                 });
-        dispatch.call(ui, &command_helper).await
+        let result = dispatch.call(ui, &command_helper).await;
+        park(command_helper);
+        result
     }
 
     #[must_use]
@@ -4666,4 +4668,26 @@ mod tests {
         assert_eq!(parse("1", &candidates), Ok(0));
         assert_eq!(parse("2", &candidates), Ok(1));
     }
+}
+
+thread_local! {
+    static DEFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PARKED: std::cell::RefCell<Vec<Box<dyn std::any::Any>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Makes the command that this thread runs next keep its command helper, instead of dropping it
+/// before the exit code is known, until `take_parked` hands it to the caller.
+pub fn defer_drops(on: bool) {
+    DEFER.with(|d| d.set(on));
+}
+
+pub fn park<T: 'static>(value: T) {
+    if DEFER.with(std::cell::Cell::get) {
+        PARKED.with(|p| p.borrow_mut().push(Box::new(value)));
+    }
+}
+
+pub fn take_parked() -> Vec<Box<dyn std::any::Any>> {
+    PARKED.with(|p| std::mem::take(&mut *p.borrow_mut()))
 }

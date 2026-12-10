@@ -680,9 +680,25 @@ fn serve_one(
         return None;
     }
     let outcome = run_on(&conn, &fds, &cwd, request, run);
+    drop(fds);
     publish();
     let _ = (&conn).write_all(format!("{{\"exit\":{}}}\n", outcome.code).as_bytes());
+    let mut outcome = outcome;
+    outcome.abandoned |= !drop_parked();
     Some(outcome)
+}
+
+/// Drops what the command parked, after the caller has its exit code. The command is closed by
+/// now, so a drop that asks the daemon for anything is refused; a drop that panics ends the server.
+fn drop_parked() -> bool {
+    let parked = jj_cli::cli_util::take_parked();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(parked))) {
+        Ok(()) => true,
+        Err(payload) => {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+            false
+        }
+    }
 }
 
 struct Stdio3 {
@@ -806,7 +822,9 @@ fn run_on(
     let mask = unsafe { libc::umask(request.umask as libc::mode_t) };
     let args: Vec<OsString> = request.args.into_iter().map(OsString::from).collect();
     let cwd = cwd.to_owned();
+    jj_cli::cli_util::defer_drops(true);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(args, cwd)));
+    jj_cli::cli_util::defer_drops(false);
     let _ = std::io::stdout().flush();
     unsafe { libc::umask(mask) };
     let restored = unsafe { libc::fchdir(home.as_raw_fd()) } == 0;

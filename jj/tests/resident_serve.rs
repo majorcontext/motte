@@ -264,3 +264,70 @@ fn a_server_that_cannot_enter_the_directory_runs_no_command_and_ends() {
     assert_eq!(s.ran.load(Ordering::SeqCst), 0);
     assert_eq!(s.end(), 0);
 }
+
+struct LateAsk {
+    client: CtlClient,
+    gate: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    done: std::sync::mpsc::Sender<(bool, String)>,
+}
+
+impl Drop for LateAsk {
+    fn drop(&mut self) {
+        let gated = self
+            .gate
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30))
+            .is_ok();
+        let answer = self
+            .client
+            .put(Kind::Blob, b"late")
+            .err()
+            .map_or_else(String::new, |e| e.to_string());
+        let _ = self.done.send((gated, answer));
+    }
+}
+
+#[test]
+fn a_drop_after_the_reply_asks_the_daemon_and_is_refused() {
+    let daemon = FakeDaemon::full();
+    let (open, gate) = std::sync::mpsc::channel();
+    let (done, finished) = std::sync::mpsc::channel();
+    let gate = Arc::new(std::sync::Mutex::new(gate));
+    let path = daemon.path().to_owned();
+    let s = Server::start(move |_, _| {
+        motte_jj::resident::run_command(|| {
+            jj_cli::cli_util::park(LateAsk {
+                client: CtlClient::new(&path),
+                gate: gate.clone(),
+                done: done.clone(),
+            });
+            0
+        })
+    });
+    for _ in 0..2 {
+        assert!(matches!(s.ask(&["log"]), Ok(Handled::Done(0))));
+        open.send(()).unwrap();
+        let (gated, answer) = finished.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(gated, "the drop ran before the client had its reply");
+        assert!(answer.contains("closed"), "{answer}");
+    }
+    assert_eq!(daemon.ops("put"), 0);
+}
+
+#[test]
+fn a_panicking_drop_after_the_reply_ends_the_server() {
+    struct Boom;
+    impl Drop for Boom {
+        fn drop(&mut self) {
+            panic!("drop panicked");
+        }
+    }
+    let mut s = Server::start(|_, _| {
+        jj_cli::cli_util::park(Boom);
+        ok(0)
+    });
+    assert!(matches!(s.ask(&["log"]), Ok(Handled::Done(0))));
+    assert_eq!(s.end(), 0);
+    assert!(matches!(s.ask(&["log"]), Err(Fallback::NoServer)));
+}
