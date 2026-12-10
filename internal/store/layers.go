@@ -213,20 +213,42 @@ func (p placed) at() int64 {
 // placeNamed is place that keeps the name of each object, and returns the names that it cannot place: those that no
 // layer holds, and those that a layer holds with no pack entry.
 func (v *view) placeNamed(ctx context.Context, shas []gitpack.SHA, open bool) ([]placed, []gitpack.SHA, error) {
+	return v.placeSkipping(ctx, shas, open, nil)
+}
+
+func (v *view) placeSkipping(ctx context.Context, shas []gitpack.SHA, open bool, skip func(int, gitpack.SHA) bool) ([]placed, []gitpack.SHA, error) {
 	var out []placed
 	var rest []gitpack.SHA
 	pending := slices.Clone(shas)
 	for i := len(v.layers) - 1; i >= 0 && len(pending) > 0; i-- {
+		ask, held := pending, []gitpack.SHA(nil)
+		if skip != nil {
+			ask = nil
+			for _, sha := range pending {
+				if skip(i, sha) {
+					held = append(held, sha)
+				} else {
+					ask = append(ask, sha)
+				}
+			}
+			if len(ask) == 0 {
+				continue
+			}
+		}
 		h, err := v.handle(ctx, i)
 		if err != nil {
 			return nil, nil, err
 		}
 		var byName []gitpack.SHA
-		out, byName, pending, err = h.rd.place(ctx, layerAt{v, i, h}, pending, open, out)
+		out, byName, pending, err = h.rd.place(ctx, layerAt{v, i, h}, ask, open, out)
 		if err != nil {
 			return nil, nil, err
 		}
 		rest = append(rest, byName...)
+		if len(held) > 0 {
+			pending = append(pending, held...)
+			slices.SortFunc(pending, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
+		}
 	}
 	return out, append(rest, pending...), nil
 }

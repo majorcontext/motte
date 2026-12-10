@@ -1,8 +1,10 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"sync"
 
 	"go.majorcontext.com/motte/internal/gitpack"
@@ -77,9 +79,13 @@ func (v *view) located(ctx context.Context, i int, h *layerH, sha gitpack.SHA) (
 	return npack.Entry{}, lookDirectory, nil
 }
 
+// placeLocated places by name only in the layers whose graphs do not prove that they lack the commit, as locateFrom
+// does; a name that no layer then places is placed again in every layer, because a proof says nothing of an object of
+// another type.
 func (v *view) placeLocated(ctx context.Context, shas []gitpack.SHA) ([]placed, error) {
 	var out []placed
 	var rest []gitpack.SHA
+	absent := map[gitpack.SHA][]int{}
 next:
 	for _, sha := range shas {
 		for i := len(v.layers) - 1; i >= 0; i-- {
@@ -94,15 +100,24 @@ next:
 			if err != nil {
 				return nil, err
 			}
-			if how == lookLocated {
+			switch how {
+			case lookLocated:
 				out = append(out, placed{sha: sha, nat: true, pk: midx.Pack{Key: h.entry.Key, Bytes: h.entry.Size}, ne: e})
 				continue next
+			case lookAbsent:
+				absent[sha] = append(absent[sha], i)
 			}
 		}
 		rest = append(rest, sha)
 	}
-	more, _, err := v.placeNamed(ctx, rest, true)
-	return append(out, more...), err
+	more, missed, err := v.placeSkipping(ctx, rest, true, func(i int, sha gitpack.SHA) bool { return slices.Contains(absent[sha], i) })
+	if err != nil || len(absent) == 0 {
+		return append(out, more...), err
+	}
+	missed = slices.DeleteFunc(missed, func(sha gitpack.SHA) bool { return absent[sha] == nil })
+	slices.SortFunc(missed, func(a, b gitpack.SHA) int { return bytes.Compare(a[:], b[:]) })
+	again, _, err := v.placeNamed(ctx, missed, true)
+	return append(append(out, more...), again...), err
 }
 func (o *nativeObject) locatedBody(rec []byte) ([]byte, error) {
 	var d []byte

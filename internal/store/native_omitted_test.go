@@ -88,6 +88,26 @@ func TestAWalkSkipsANewerLayerWhoseGraphAccountsForItsCommits(t *testing.T) {
 	}
 }
 
+func TestTheReadAheadOfAWalkOverAGitBaseSkipsANativeTailThatAccountsForItsCommits(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	native := store.New(w.mem, w.meta, store.WithNativeWrites(func(store.Repo) bool { return true }))
+	history, shas := commitObjects("b", 2400)
+	importCommits(t, w, append(history[2100:], gitpack.Object{Type: gitpack.Tree}))
+	newer := putNativeKey(t, w, native, history[:400])
+	if len(mayHold(t, file(w, newer), shas[:300])) == 0 {
+		t.Fatal("the filter of the native tail holds no base commit: the read ahead cannot meet a false positive")
+	}
+	reads := &pageReads{Store: w.mem, w: w, only: map[string]bool{newer: true}}
+	got, err := store.New(reads, w.meta).CommitWalk(t.Context(), repo, shas[299], 300, 64<<20, nil)
+	if err != nil || len(got) != 300 || got[299].SHA != shas[0] {
+		t.Fatalf("walk: %d commits, %v", len(got), err)
+	}
+	if pages := reads.pages.Load(); pages != 0 {
+		t.Errorf("the walk of 300 base commits read %d directory pages of the native tail, want 0: the read ahead must skip a layer whose graph proves that it lacks the commit, as the walk does", pages)
+	}
+}
+
 func TestAWalkGetsANonCommitThatEveryLayerSkips(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
