@@ -70,3 +70,24 @@ func TestAPutReportsItsHeldCheckOnTheRequestSpan(t *testing.T) {
 		t.Errorf("held object: checked %d, held %d, want 1 and 1", st.HeldChecked.Load(), st.HeldAll.Load())
 	}
 }
+
+func TestAViewOfAnEmptyManifestStillReportsItsSize(t *testing.T) {
+	t.Parallel()
+	idx := &memIndex{}
+	if _, err := idx.SwapManifest(t.Context(), repo.String(), 0, []byte{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, st := store.WithStats(t.Context())
+	if _, err := store.New(mem.New(), idx).Has(ctx, repo, []gitpack.SHA{{}}); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, kv := range st.Attrs() {
+		got[string(kv.Key)] = kv.Value.AsInt64()
+	}
+	for _, k := range []string{"manifest_bytes", "manifest_packs"} {
+		if v, ok := got[k]; !ok || v != 0 {
+			t.Errorf("%s = %d, present %v, want present and 0", k, v, ok)
+		}
+	}
+}

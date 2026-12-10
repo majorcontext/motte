@@ -21,6 +21,7 @@ type Stats struct {
 	Objects, Bytes, Layers, RangeReads, RangeBytes, RangeHits, RangeMisses, IndexReads, IndexBytes, HandleLoads, HandleBytes, MaxDepth, SlotWaitNanos atomic.Int64
 	PrefetchReads, DemandReads, MissReads, BaseReads, Packs, ProbeNanos, ReadNanos                                                                    atomic.Int64
 	packs                                                                                                                                             sync.Map
+	ManifestRead                                                                                                                                      atomic.Bool
 	HeldChecked, HeldNanos, HeldAll                                                                                                                   atomic.Int64
 	ManifestBytes, ManifestPacks                                                                                                                      atomic.Int64
 }
@@ -131,7 +132,7 @@ func (s *Stats) rangeCache(hit bool) {
 // Attrs returns the counts of the request as span attributes.
 func (s *Stats) Attrs() []attribute.KeyValue {
 	kv := s.snap().attrs()
-	if s != nil && s.ManifestBytes.Load() > 0 {
+	if s != nil && s.ManifestRead.Load() {
 		kv = append(kv, attribute.Int64("manifest_bytes", s.ManifestBytes.Load()), attribute.Int64("manifest_packs", s.ManifestPacks.Load()))
 	}
 	if s != nil && s.HeldChecked.Load() > 0 {
@@ -151,6 +152,7 @@ func (s *Stats) heldCheck(n int, d time.Duration, all bool) {
 
 func (s *Stats) manifest(bytes, packs int64) {
 	if s != nil {
+		s.ManifestRead.Store(true)
 		s.ManifestBytes.Store(bytes)
 		s.ManifestPacks.Store(packs)
 	}

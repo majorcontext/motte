@@ -531,6 +531,9 @@ func (s *Service) loadManifestRow(ctx context.Context, repo Repo) (midx.Manifest
 		return cached.m, out, nil
 	}
 	if len(row.Body) == 0 {
+		if row.Generation > 0 {
+			statsFrom(ctx).manifest(0, 0)
+		}
 		return midx.Manifest{}, out, nil
 	}
 	s.manifestDecodes.Add(1)
