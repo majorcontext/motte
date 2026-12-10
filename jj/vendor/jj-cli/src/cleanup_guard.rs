@@ -11,6 +11,11 @@ type GuardTable = Slab<Box<dyn FnOnce() + Send>>;
 
 /// Prepare to run [`CleanupGuard`]s on `SIGINT`/`SIGTERM`/`SIGHUP`
 pub fn init() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(install_handler);
+}
+
+fn install_handler() {
     if let Err(e) = ctrlc::set_handler(|| {
         // We must hold the lock for the remainder of the process's lifetime to avoid a
         // race where a guard is created after we unlock but before we exit.

@@ -1140,7 +1140,7 @@ Every request carries the W3C `traceparent` of the innermost open span, or the `
 
 ### Vendored jj-cli
 
-The directory `jj/vendor/jj-cli` holds the source of the crate `jj-cli` at the exact version of `jj/Cargo.lock`, which is 0.47.1: its `src`, its build script, its license and the documents that its build embeds. The first commit that adds it changes no line of that source. A later commit changes it only to let one process run more than one command, and each such change is a commit of its own with one reason. Moving to a newer version of `jj-cli` replaces the directory with the source of that version and applies these commits again. The vendored crate adds no behavior that a caller can see.
+The directory `jj/vendor/jj-cli` holds the source of the crate `jj-cli` at the exact version of `jj/Cargo.lock`, which is 0.47.1: its `src`, its build script, its license and the documents that its build embeds. The first commit that adds it changes no line of that source. A later commit changes it only to let one process run more than one command, and each such change is a commit of its own with one reason. Moving to a newer version of `jj-cli` replaces the directory with the source of that version and applies these commits again. The vendored crate adds no behavior that a caller can see. The trace file of `JJ_TRACE` holds the first command of a process only.
 
 ### Command state
 

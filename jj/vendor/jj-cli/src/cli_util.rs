@@ -231,10 +231,24 @@ impl TracingSubscription {
     /// Initializes tracing with the default configuration. This should be
     /// called as early as possible.
     pub fn init() -> Self {
-        let filter = tracing_subscriber::EnvFilter::builder()
-            .with_default_directive(tracing::metadata::LevelFilter::ERROR.into())
-            .with_env_var(Self::ENV_VAR_NAME)
-            .from_env_lossy();
+        static INSTALLED: std::sync::Mutex<
+            Option<
+                tracing_subscriber::reload::Handle<
+                    tracing_subscriber::EnvFilter,
+                    tracing_subscriber::Registry,
+                >,
+            >,
+        > = std::sync::Mutex::new(None);
+        let mut installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = installed.as_ref() {
+            let reload_log_filter = handle.clone();
+            let _ = reload_log_filter.modify(|filter| *filter = Self::default_filter());
+            return Self {
+                reload_log_filter,
+                _chrome_tracing_flush_guard: ChromeTracingFlushGuard { _inner: None },
+            };
+        }
+        let filter = Self::default_filter();
         let (filter, reload_log_filter) = tracing_subscriber::reload::Layer::new(filter);
 
         let (chrome_tracing_layer, chrome_tracing_flush_guard) = match std::env::var("JJ_TRACE") {
@@ -273,10 +287,18 @@ impl TracingSubscription {
             )
             .with(chrome_tracing_layer)
             .init();
+        *installed = Some(reload_log_filter.clone());
         Self {
             reload_log_filter,
             _chrome_tracing_flush_guard: chrome_tracing_flush_guard,
         }
+    }
+
+    fn default_filter() -> tracing_subscriber::EnvFilter {
+        tracing_subscriber::EnvFilter::builder()
+            .with_default_directive(tracing::metadata::LevelFilter::ERROR.into())
+            .with_env_var(Self::ENV_VAR_NAME)
+            .from_env_lossy()
     }
 
     pub fn enable_debug_logging(&self) -> Result<(), CommandError> {
