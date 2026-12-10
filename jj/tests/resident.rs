@@ -135,6 +135,37 @@ fn a_config_change_between_two_commands_reaches_the_second_command() {
 }
 
 #[test]
+fn a_config_flag_of_one_served_command_is_not_the_default_of_the_next() {
+    let (f, ws) = workspace();
+    let flagged = run(through_server(
+        &f,
+        &ws,
+        &[
+            "log",
+            "--config=revset-aliases.leak=@",
+            "--no-graph",
+            "-r",
+            "leak",
+            "-T",
+            "\"ok\"",
+        ],
+        &[],
+    ));
+    assert_eq!(flagged, (0, "ok".to_owned()));
+    let pid = server_pid(&f).expect("the first command started a server");
+    let plain = run(through_server(
+        &f,
+        &ws,
+        &["log", "--no-graph", "-r", "leak"],
+        &[],
+    ));
+    assert_ne!(plain.0, 0, "{}", plain.1);
+    assert!(plain.1.contains("`leak` doesn't exist"), "{}", plain.1);
+    assert_eq!(server_pid(&f), Some(pid));
+    assert_eq!(served(&f), 2);
+}
+
+#[test]
 fn a_changed_environment_makes_the_client_run_the_command_itself() {
     let (f, ws) = workspace();
     run(through_server(&f, &ws, &["status"], &[]));

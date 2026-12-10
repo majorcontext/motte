@@ -4145,8 +4145,17 @@ impl<'a> CliRunner<'a> {
         crate::cleanup_guard::init();
         Self {
             tracing_subscription,
-            app: crate::commands::default_app(),
-            config_layers: crate::config::default_config_layers(),
+            app: {
+                static APP: std::sync::OnceLock<Command> = std::sync::OnceLock::new();
+                APP.get_or_init(crate::commands::default_app).clone()
+            },
+            config_layers: {
+                static LAYERS: std::sync::OnceLock<Vec<ConfigLayer>> =
+                    std::sync::OnceLock::new();
+                LAYERS
+                    .get_or_init(crate::config::default_config_layers)
+                    .clone()
+            },
             config_migrations: crate::config::default_config_migrations(),
             store_factories: default_backend_factories(),
             working_copy_factories: default_working_copy_factories(),
