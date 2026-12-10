@@ -99,6 +99,10 @@ func (ms *protocolServer) addInflight(req *request) {
 	defer ms.interruptMu.Unlock()
 	req.inflightIndex = len(ms.reqInflight)
 	ms.reqInflight = append(ms.reqInflight, req)
+	if ms.connectionDead && !req.interrupted {
+		close(req.cancel)
+		req.interrupted = true
+	}
 }
 
 func (ms *protocolServer) dropInflight(req *request) {

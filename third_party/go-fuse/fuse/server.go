@@ -72,6 +72,8 @@ type Server struct {
 
 	// for implementing single threaded processing.
 	requestProcessingMu sync.Mutex
+
+	resume *resumeCtl
 }
 
 // SetDebug is deprecated. Use MountOptions.Debug instead.
