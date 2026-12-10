@@ -3,3 +3,4 @@
 charts/motte/Chart.yaml # home and source URL of this project
 charts/motte-vfsd/Chart.yaml # home and source URL of this project
 .github/workflows/*.yml # workflows run on GitHub and publish to its registry and releases
+third_party/go-fuse/*/*.go # imported go-fuse source names its upstream repository in comments

@@ -5,6 +5,7 @@ ARG TARGETARCH
 WORKDIR /src
 
 COPY go.mod go.sum ./
+COPY third_party third_party
 RUN go mod download
 
 COPY . .

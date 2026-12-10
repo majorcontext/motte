@@ -8,6 +8,7 @@ on:
       - api/**
       - grant/**
       - volume/**
+      - third_party/**
       - cmd/**
       - internal/**
       - images/motte/**
