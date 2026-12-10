@@ -94,7 +94,7 @@ func TestLandOnANumberedRefAssignsPositionsAndTheLookupsAnswer(t *testing.T) {
 }
 
 func TestNumberedRefRefusesMergesNonFastForwardsAndDeletes(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		ctx := context.Background()
 		var o objSet
 		c1 := o.commit(map[string]string{"a": "1"}, "", "c1", l.root)
@@ -266,7 +266,7 @@ func TestRemovingThePatternUnnumbersTheRefAndALargeRefMoveIsStaged(t *testing.T)
 }
 
 func TestRebasedLandGivesItsNewCommitsThePositions(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		var o objSet
 		a := o.commit(map[string]string{"a": "1"}, "", "a", l.root)
 		b := o.commit(map[string]string{"b": "1"}, "", "b", l.root)
@@ -326,7 +326,7 @@ func TestPatternRemovalAndReMatchContinueOrRestartTheNumbers(t *testing.T) {
 }
 
 func TestMissingObjectsRefuseAWriteOfANumberedRef(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		ctx := context.Background()
 		var o objSet
 		c1 := o.commit(map[string]string{"a": "1"}, "", "c1", l.root)

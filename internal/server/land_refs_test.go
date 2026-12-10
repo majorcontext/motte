@@ -10,7 +10,7 @@ import (
 )
 
 func TestMergeGrantWithRefsMovesOnlyMatchingRefs(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		ctx := context.Background()
 		var o objSet
 		c1 := o.commit(map[string]string{"a": "1"}, "", "c1", l.root)

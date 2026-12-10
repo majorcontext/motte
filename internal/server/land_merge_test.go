@@ -79,7 +79,7 @@ func TestCloseEndsALeaderThatWaitsForAnotherLease(t *testing.T) {
 }
 
 func TestLandIgnoresAPathThatTheTargetAddedAndRemoved(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		var o objSet
 		adds := o.commit(map[string]string{"x": "1"}, "", "add x", l.root)
 		removes := o.commit(nil, "", "remove x", adds)
@@ -150,7 +150,7 @@ func TestLandTrialMatchesLandAndMovesNothing(t *testing.T) {
 }
 
 func TestLandResultStaysUntilTheCallerAcknowledgesIt(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		ctx := context.Background()
 		var o objSet
 		c1 := o.commit(map[string]string{"a": "1"}, "", "c1", l.root)

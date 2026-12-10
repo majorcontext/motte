@@ -89,13 +89,15 @@ type landEnv struct {
 	merge, write, reader *client.Client
 }
 
-func newLandEnv(t *testing.T, e *env) *landEnv {
+func newLandEnv(t *testing.T, e *env) *landEnv { return newLandEnvOf(t, e, repoText) }
+
+func newLandEnvOf(t *testing.T, e *env, repo string) *landEnv {
 	t.Helper()
-	l := &landEnv{env: e, repo: repoText}
-	l.merge, l.write, l.reader = e.Client(e.MergeGrant(t, repoText)), e.Client(e.WriteGrant(t, repoText)), e.Client(e.ReadGrant(t, repoText))
+	l := &landEnv{env: e, repo: repo}
+	l.merge, l.write, l.reader = e.Client(e.MergeGrant(t, repo)), e.Client(e.WriteGrant(t, repo)), e.Client(e.ReadGrant(t, repo))
 	var o objSet
 	l.root = o.commit(nil, "", "root")
-	o.upload(t, e, repoText)
+	o.upload(t, e, repo)
 	if _, err := l.merge.SwapRef(context.Background(), "main", 0, l.root); err != nil {
 		t.Fatal(err)
 	}
@@ -168,4 +170,19 @@ func eachBackend(t *testing.T, fn func(t *testing.T, l *landEnv)) {
 		fn(t, newLandEnv(t, &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node}))
 	})
 	t.Run("postgres", func(t *testing.T) { t.Parallel(); fn(t, newLandEnv(t, newEnv(t))) })
+}
+
+// eachSharedBackend runs fn on a server of each backend that every caller of it shares, in a repository of its own.
+func eachSharedBackend(t *testing.T, fn func(t *testing.T, l *landEnv)) {
+	t.Parallel()
+	t.Run("sqlite", func(t *testing.T) {
+		t.Parallel()
+		ts := sharedSQLite.get(t, sqliteBackend)
+		fn(t, newLandEnvOf(t, &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node}, uniqueRepo()))
+	})
+	t.Run("postgres", func(t *testing.T) {
+		t.Parallel()
+		ts := sharedPostgres.get(t, postgresBackend)
+		fn(t, newLandEnvOf(t, &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node}, uniqueRepo()))
+	})
 }

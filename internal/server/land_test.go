@@ -81,7 +81,7 @@ func TestLandFastForwardsThenRebasesAndMapsTheCommits(t *testing.T) {
 }
 
 func TestLandConflictNamesTheClashingPathsAndMovesNothing(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		landMergesLinesThatTwoLandsChangeApart(t, l)
 		var o objSet
 		start := o.commit(map[string]string{"a": "1", "b": "1", "d/x": "1"}, "", "start", l.root)
@@ -173,7 +173,7 @@ func TestLandBatchRefusesALaterLandThatClashesWithAnEarlierOne(t *testing.T) {
 }
 
 func TestLandRepeatOfAnAcceptedIDAnswersAfterProtectionChanges(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		var o objSet
 		req := api.LandRequest{ID: "repeat-protect", Ref: "main", Base: l.root, Head: o.commit(map[string]string{"f": "1"}, "", "c", l.root)}
 		o.upload(t, l.env, l.repo)
@@ -233,7 +233,7 @@ func TestLandScopesProtectionAndTheRepositoryOfTheGrant(t *testing.T) {
 }
 
 func TestLandRefusesARangeThatCannotLand(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		var o objSet
 		one := o.commit(map[string]string{"a": "1"}, "", "one", l.root)
 		two := o.commit(map[string]string{"b": "1"}, "", "two", l.root)
@@ -268,7 +268,7 @@ func TestLandRefusesARangeThatCannotLand(t *testing.T) {
 }
 
 func TestLandRepeatOfAnIdReturnsTheFirstResult(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		var o objSet
 		a := o.commit(map[string]string{"a": "1"}, "", "a", l.root)
 		b := o.commit(map[string]string{"b": "1"}, "", "b", l.root)
@@ -293,7 +293,7 @@ func TestLandRepeatOfAnIdReturnsTheFirstResult(t *testing.T) {
 
 func TestLandManyConcurrentAgentsLandOnceEachInALinearHistory(t *testing.T) {
 	const agents = 60
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		var o objSet
 		heads := make([]string, agents)
 		for i := range heads {

@@ -28,7 +28,7 @@ func (l *landEnv) treeOf(commit string) string {
 }
 
 func TestLandExpectTreeRefusesAStaleRebaseAndNamesTheTreeThatLandsWithoutIt(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		var o objSet
 		c1 := o.commit(map[string]string{"f1": "1"}, "", "one", l.root)
 		c2 := o.commit(map[string]string{"f2": "2"}, "", "two", l.root)
@@ -60,7 +60,7 @@ func TestLandExpectTreeRefusesAStaleRebaseAndNamesTheTreeThatLandsWithoutIt(t *t
 }
 
 func TestLandExpectTreeComparesTheTreeOfHeadOnAFastForwardAndTheTreeOfTheTipOnAHeadThatIsTheTip(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		var o objSet
 		c1 := o.commit(map[string]string{"f1": "1"}, "", "one", l.root)
 		c2 := o.commit(map[string]string{"f1": "1", "f2": "2"}, "", "two", c1)
@@ -126,7 +126,7 @@ func TestLandExpectTreeStaleItemMovesNothingAndDoesNotStopItsBatch(t *testing.T)
 }
 
 func TestLandExpectTreeRepeatOfAnIdMustCarryTheSameExpectTree(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		var o objSet
 		a := o.commit(map[string]string{"a": "1"}, "", "a", l.root)
 		o.upload(t, l.env, l.repo)
@@ -147,7 +147,7 @@ func TestLandExpectTreeRepeatOfAnIdMustCarryTheSameExpectTree(t *testing.T) {
 }
 
 func TestLandExpectTreeMustBeFortyLowercaseHexDigits(t *testing.T) {
-	eachBackend(t, func(t *testing.T, l *landEnv) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
 		var o objSet
 		a := o.commit(map[string]string{"a": "1"}, "", "a", l.root)
 		o.upload(t, l.env, l.repo)
