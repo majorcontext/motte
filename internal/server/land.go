@@ -109,20 +109,20 @@ func (s *Server) land(w http.ResponseWriter, r *http.Request, c call) error {
 	if c.claims.Scope == grant.ScopeMerge && !c.claims.MovesRef(req.Ref) {
 		return errRefNotGranted
 	}
-	known := false
+	var known *meta.LandItem
 	if req.ID == "" {
 		req.ID = typeid.New("land")
-	} else if _, err := s.index.LandItem(r.Context(), repo, req.ID); err == nil {
-		known = true
+	} else if it, err := s.index.LandItem(r.Context(), repo, req.ID); err == nil {
+		known = &it
 	} else if !errors.Is(err, meta.ErrNotFound) {
 		return err
 	}
-	if !known {
+	if known == nil {
 		if err := s.refProtected(r.Context(), c.claims.Scope, repo, req.Ref); err != nil {
 			return err
 		}
 	}
-	out, err := s.enqueueAndWait(r.Context(), meta.LandRequest{ID: req.ID, Repo: repo, Ref: req.Ref, Base: req.Base, Head: req.Head, ExpectTree: req.ExpectTree, Kind: scopeKind(c.claims.Scope)}, !known)
+	out, err := s.enqueueAndWait(r.Context(), meta.LandRequest{ID: req.ID, Repo: repo, Ref: req.Ref, Base: req.Base, Head: req.Head, ExpectTree: req.ExpectTree, Kind: scopeKind(c.claims.Scope)}, known)
 	if err != nil {
 		return err
 	}
@@ -134,24 +134,30 @@ func (s *Server) land(w http.ResponseWriter, r *http.Request, c call) error {
 	return nil
 }
 
-// enqueueAndWait queues the land, after a drain of the small commits when drain is set, and waits for its result. The request that finds a free ref leads it, and else the
-// leader of another replica ends the item, and this request finds the result by its poll.
-func (s *Server) enqueueAndWait(ctx context.Context, req meta.LandRequest, drain bool) (res landOutcome, waitErr error) {
+// enqueueAndWait waits for the result of the land. A land id that the queue holds (known) is never enqueued again, so no
+// replay can insert a row and none drains; a new one drains the small commits and is queued first. The request that
+// finds a free ref leads it, and else the leader of another replica ends the item, and this request finds the result by
+// its poll.
+func (s *Server) enqueueAndWait(ctx context.Context, req meta.LandRequest, known *meta.LandItem) (res landOutcome, waitErr error) {
 	key := meta.LandKey{Repo: req.Repo, Ref: req.Ref}
 	ch := make(chan landOutcome, 1)
 	unwatch := s.watchLand(landWaiter{req.Repo, req.ID}, ch)
 	defer unwatch()
 	clk := s.events.Clock
-	if drain {
+	var item meta.LandItem
+	if known != nil {
+		item = *known
+	} else {
 		if err := s.drainBefore(ctx, req.Repo, req.Head); err != nil {
 			return landOutcome{}, err
 		}
-	}
-	_, endEnqueue := store.StartSpan(ctx, "vcs.land.enqueue")
-	item, err := s.index.EnqueueLand(ctx, req, clk.Now())
-	endEnqueue(err)
-	if err != nil {
-		return landOutcome{}, err
+		_, endEnqueue := store.StartSpan(ctx, "vcs.land.enqueue")
+		var err error
+		item, err = s.index.EnqueueLand(ctx, req, clk.Now())
+		endEnqueue(err)
+		if err != nil {
+			return landOutcome{}, err
+		}
 	}
 	if item.Acked {
 		return landOutcome{Code: api.CodeLandAcknowledged, Message: acknowledgedMessage}, nil
@@ -192,6 +198,7 @@ func (s *Server) enqueueAndWait(ctx context.Context, req meta.LandRequest, drain
 			if s.leadingHere(key) {
 				continue
 			}
+			var err error
 			if item, err = s.index.LandItem(ctx, req.Repo, req.ID); err != nil {
 				return landOutcome{}, err
 			}

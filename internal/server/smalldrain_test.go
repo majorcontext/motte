@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
@@ -368,5 +369,41 @@ func TestARefWriteWithNoBodyPendingReadsTheManifestTwiceAndNoBody(t *testing.T) 
 	}
 	if n := reads.Load(); n != 0 {
 		t.Errorf("body reads = %d with no body pending, want 0", n)
+	}
+}
+
+type enqueueMeta struct {
+	countingMeta
+	enqueues *atomic.Int64
+}
+
+func (m enqueueMeta) EnqueueLand(ctx context.Context, r meta.LandRequest, now time.Time) (meta.LandItem, error) {
+	m.enqueues.Add(1)
+	return m.countingMeta.EnqueueLand(ctx, r, now)
+}
+
+func TestAReplayOfAKnownLandIdNeverReachesTheEnqueue(t *testing.T) {
+	t.Parallel()
+	var reads, enqueues atomic.Int64
+	ts := testserver.Start(t, testserver.WithPostgres(""), testserver.WithSmallCommit(), testserver.WithMetaWrap(func(s meta.Store) meta.Store {
+		return enqueueMeta{countingMeta{Store: s, sm: s.(smallstore.Store), reads: &reads}, &enqueues}
+	}))
+	e := newEnvOn(t, func(testing.TB) *testserver.Server { return ts })
+	e.want(e.claim("ws1", 1, repoText), 200, "")
+	l := newLandEnv(t, e)
+	var o objSet
+	head := o.commit(map[string]string{"a": "1"}, "", "a", l.root)
+	o.upload(t, e, l.repo)
+	req := api.LandRequest{ID: "replay-land-2", Ref: "main", Base: l.root, Head: head}
+	ctx := context.Background()
+	if _, err := l.merge.Land(ctx, l.repo, req); err != nil {
+		t.Fatal(err)
+	}
+	first := enqueues.Load()
+	if _, err := l.merge.Land(ctx, l.repo, req); err != nil {
+		t.Fatal(err)
+	}
+	if n := enqueues.Load(); n != first {
+		t.Fatalf("enqueues after the replay = %d, want %d", n, first)
 	}
 }
