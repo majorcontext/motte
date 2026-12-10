@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"hash/fnv"
+	"io"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,6 +29,10 @@ type VFS struct {
 
 	base     gitpack.SHA
 	rootTree *store.Tree
+	// inoFn replaces inoOf in tests that force two paths to one inode number.
+	inoFn func(string) uint64
+	// nodeLog is the file log of the raw bridge, closed with v.
+	nodeLog io.Closer
 
 	// upperFS reads the upper directory of the kernel overlay that mounts over this lower layer.
 	upperFS upperdir.FS
@@ -130,6 +135,9 @@ func (v *VFS) Close() {
 		v.prefetchWG.Wait()
 	}
 	v.emitStats(true)
+	if v.nodeLog != nil {
+		_ = v.nodeLog.Close()
+	}
 	if v.ownCache {
 		_ = v.c.Close()
 	}
@@ -327,10 +335,14 @@ func (v *VFS) readAhead(p string) func(yield func(store.Entry) bool) {
 }
 
 func (v *VFS) ino(p string) uint64 {
-	if v.cfg.InodeSalt == "" {
-		return inoOf(p)
+	f := inoOf
+	if v.inoFn != nil {
+		f = v.inoFn
 	}
-	return inoOf(v.cfg.InodeSalt + "\x00" + p)
+	if v.cfg.InodeSalt == "" {
+		return f(p)
+	}
+	return f(v.cfg.InodeSalt + "\x00" + p)
 }
 
 func inoOf(p string) uint64 {

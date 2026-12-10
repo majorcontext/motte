@@ -4,6 +4,9 @@ package lower
 
 import (
 	"context"
+	"crypto/rand"
+	"fmt"
+	"os"
 	"syscall"
 	"time"
 
@@ -11,6 +14,7 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"go.majorcontext.com/motte/internal/vfs/nodeid"
 	"go.majorcontext.com/motte/internal/vfs/tel"
 )
 
@@ -19,7 +23,14 @@ type MountOpts struct {
 	Debug             bool
 	DefaultPermission bool
 	DirectMount       bool
+	// Bridge selects the FUSE server: BridgeRaw, the default, or BridgeFS, the go-fuse node bridge.
+	Bridge string
 }
+
+const (
+	BridgeRaw = "raw"
+	BridgeFS  = "fs"
+)
 
 // MountFUSE mounts v at mnt through the host kernel FUSE.
 func (v *VFS) MountFUSE(ctx context.Context, mnt string, o MountOpts) (*fuse.Server, error) {
@@ -37,6 +48,12 @@ func (v *VFS) mountFUSE(mnt string, o MountOpts) (*fuse.Server, error) {
 		o.TTL = time.Hour
 	}
 	ttl := o.TTL
+	if o.Bridge == "" {
+		o.Bridge = v.cfg.Bridge
+	}
+	if o.Bridge != "" && o.Bridge != BridgeRaw && o.Bridge != BridgeFS {
+		return nil, fmt.Errorf("vfs: unknown FUSE bridge %q", o.Bridge)
+	}
 	opts := &fs.Options{
 		MountOptions: fuse.MountOptions{
 			AllowOther: true, FsName: "motte-vfs", Name: "motte-vfs", Debug: o.Debug,
@@ -53,5 +70,40 @@ func (v *VFS) mountFUSE(mnt string, o MountOpts) (*fuse.Server, error) {
 	} else {
 		opts.Options = append(opts.Options, "ro")
 	}
-	return fs.Mount(mnt, v.Root(), opts)
+	if o.Bridge == BridgeFS {
+		return fs.Mount(mnt, v.Root(), opts)
+	}
+	raw, closeLog, err := v.newRaw(ttl)
+	if err != nil {
+		return nil, err
+	}
+	srv, err := fuse.NewServer(raw, mnt, &opts.MountOptions)
+	if err != nil {
+		closeLog()
+		return nil, err
+	}
+	go srv.Serve()
+	if err := srv.WaitMount(); err != nil {
+		closeLog()
+		return nil, err
+	}
+	return srv, nil
+}
+
+func (v *VFS) newRaw(ttl time.Duration) (*rawFS, func(), error) {
+	if v.cfg.NodeLog == "" {
+		return newRawFS(v, ttl, nil), func() {}, nil
+	}
+	h := nodeid.Header{Salt: v.cfg.InodeSalt}
+	copy(h.Base[:], v.base[:])
+	if _, err := rand.Read(h.Key[:]); err != nil {
+		return nil, nil, err
+	}
+	_ = os.Remove(v.cfg.NodeLog)
+	l, err := nodeid.CreateFileLog(v.cfg.NodeLog, h)
+	if err != nil {
+		return nil, nil, err
+	}
+	v.nodeLog = l
+	return newRawFS(v, ttl, l), func() { _ = l.Close() }, nil
 }

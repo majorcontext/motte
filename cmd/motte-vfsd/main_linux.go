@@ -43,6 +43,7 @@ func runCSI(ctx context.Context, args []string) error {
 	namespaces := fl.String("allowed-namespaces", "", "comma-separated namespaces whose pods may publish a volume; the plugin refuses every other pod")
 	uid := fl.Uint("uid", 1000, "owner of base files")
 	gid := fl.Uint("gid", 1000, "group of base files")
+	bridge := fl.String("fuse-bridge", "raw", "FUSE server of the lower layers: raw, or fs for the go-fuse node bridge")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
@@ -64,7 +65,7 @@ func runCSI(ctx context.Context, args []string) error {
 	}
 	p := &csi.NodePlugin{
 		DriverName: *driver, NodeID: *node, StateDir: *state, APIURL: *api,
-		Grant: minter.Mint, AllowedNamespaces: allowed, Transport: fuseoverlay.New(),
+		Grant: minter.Mint, AllowedNamespaces: allowed, Transport: &fuseoverlay.Transport{Bridge: *bridge},
 		UID: uint32(*uid), GID: uint32(*gid), HTTP: &http.Client{Timeout: 2 * time.Minute}, Logger: logger, CacheBytes: *cacheBytes,
 	}
 	if *attachKey != "" {
@@ -92,6 +93,7 @@ func runMount(ctx context.Context, args []string) error {
 	gid := fl.Uint("gid", 1000, "group of base files")
 	ctlSock := fl.String("ctl-sock", "", "unix socket that serves the control protocol; its directory must be private to the workspace (mode 0700 or 0750)")
 	noOpen := fl.Bool("noopen", false, "answer OPEN with ENOSYS so the kernel skips OPEN and RELEASE")
+	bridge := fl.String("fuse-bridge", "raw", "FUSE server: raw, or fs for the go-fuse node bridge")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
@@ -108,7 +110,7 @@ func runMount(ctx context.Context, args []string) error {
 	tl := sf.telemetry("mount")
 	h := &tel.Health{Logger: logger, Node: sf.node, Mounts: func() int { return 1 }, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, Spans: spanCounts}
 	go h.Run(ctx)
-	v, err := lower.New(ctx, lower.Config{Telemetry: tl, Store: st, CacheDir: *cacheDir, UpperDir: *upper, Base: sha, UID: uint32(*uid), GID: uint32(*gid), NoOpen: *noOpen})
+	v, err := lower.New(ctx, lower.Config{Telemetry: tl, Store: st, CacheDir: *cacheDir, UpperDir: *upper, Base: sha, UID: uint32(*uid), GID: uint32(*gid), NoOpen: *noOpen, Bridge: *bridge})
 	if err != nil {
 		return err
 	}

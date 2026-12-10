@@ -37,6 +37,12 @@ func NewTree(sha gitpack.SHA, es []Entry) *Tree {
 	return t
 }
 
+// Index returns the position of the entry name in Entries.
+func (t *Tree) Index(name string) (int, bool) {
+	i, ok := t.byName[name]
+	return i, ok
+}
+
 func (t *Tree) Lookup(name string) (Entry, bool) {
 	i, ok := t.byName[name]
 	if !ok {

@@ -37,6 +37,10 @@ type Config struct {
 	PrefetchTreeEntries int
 	PrefetchWait        time.Duration
 	PrefetchBlobBytes   int64
+	// Bridge selects the FUSE server of the mount: BridgeRaw (empty is the same) or BridgeFS, the one-release rollback to the go-fuse node bridge.
+	Bridge string
+	// NodeLog is the path of the file that records the node ids that the raw bridge issues. Empty keeps them in memory.
+	NodeLog string
 	// UpperFS reads the upper directory. Nil reads UpperDir from the file system.
 	UpperFS upperdir.FS
 }

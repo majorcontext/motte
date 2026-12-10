@@ -163,15 +163,19 @@ func (n *Node) Readlink(ctx context.Context) (_ []byte, rerr syscall.Errno) {
 	return b, 0
 }
 
-func (n *Node) Statfs(ctx context.Context, out *fuse.StatfsOut) (rerr syscall.Errno) {
-	_, t := n.v.begin(ctx, opStatfs)
+func (n *Node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
+	return n.v.statfs(ctx, out)
+}
+
+func (v *VFS) statfs(ctx context.Context, out *fuse.StatfsOut) (rerr syscall.Errno) {
+	_, t := v.begin(ctx, opStatfs)
 	defer func() { t.done(rerr, 0) }()
-	if n.v.upper == "" {
+	if v.upper == "" {
 		out.Bsize, out.Frsize, out.NameLen = 4096, 4096, 255
 		return 0
 	}
 	var s syscall.Statfs_t
-	if err := syscall.Statfs(n.v.upper, &s); err != nil {
+	if err := syscall.Statfs(v.upper, &s); err != nil {
 		return fs.ToErrno(err)
 	}
 	out.FromStatfsT(&s)

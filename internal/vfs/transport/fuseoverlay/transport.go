@@ -23,6 +23,8 @@ import (
 
 // Transport mounts workspaces as overlays. The zero value is ready; New names it.
 type Transport struct {
+	// Bridge selects the FUSE server of the lower layers: lower.BridgeRaw or, for a rollback, lower.BridgeFS. Empty is raw.
+	Bridge string
 	mnt    mounter
 	shared sharedMounts
 }
@@ -100,7 +102,7 @@ func closeHost(w transport.Workspace) {
 // mountVolume undoes its steps in reverse order on failure and keeps the volume directory.
 func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o overlayPaths) (*attachment, error) {
 	m := t.mountOps()
-	cfg := lower.Config{Store: w.Cache.Store, CacheDir: w.Cache.Dir, Cache: w.Cache, UID: w.UID, GID: w.GID, Clock: w.Clock, Telemetry: w.Telemetry}
+	cfg := lower.Config{Store: w.Cache.Store, CacheDir: w.Cache.Dir, Cache: w.Cache, UID: w.UID, GID: w.GID, Clock: w.Clock, Telemetry: w.Telemetry, Bridge: t.Bridge}
 	base := cfg
 	base.UpperDir, base.Base = o.upper, w.Base
 	ll, err := m.openLower(ctx, base)
