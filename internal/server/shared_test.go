@@ -52,9 +52,28 @@ type sharedServer struct {
 }
 
 var (
-	sharedSQLite   sharedServer
-	sharedPostgres sharedServer
-	sharedRepoSeq  atomic.Uint64
+	sharedRepoSeq atomic.Uint64
+	sharedSet     sync.Map
+)
+
+// shareOf makes a backend that starts its server once and hands it to every caller, so that the callers run in
+// names of their own (env.nameOf).
+func shareOf(start backend) backend {
+	h := &sharedServer{}
+	return func(t testing.TB) *testserver.Server {
+		t.Helper()
+		ts := h.get(t, start)
+		sharedSet.Store(ts, true)
+		return ts
+	}
+}
+
+var (
+	sharedSQLiteBackend   = shareOf(sqliteBackend)
+	sharedPostgresBackend = shareOf(postgresBackend)
+	sharedD1Backend       = shareOf(d1Backend)
+	sharedMemBackend      = shareOf(memBackend)
+	sharedEvery           = []namedBackend{{"sqlite", sharedSQLiteBackend}, {"postgres", sharedPostgresBackend}, {"d1", sharedD1Backend}, {"mem", sharedMemBackend}}
 )
 
 func (s *sharedServer) get(t testing.TB, start backend) *testserver.Server {

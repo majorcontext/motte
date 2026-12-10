@@ -89,7 +89,7 @@ type landEnv struct {
 	merge, write, reader *client.Client
 }
 
-func newLandEnv(t *testing.T, e *env) *landEnv { return newLandEnvOf(t, e, repoText) }
+func newLandEnv(t *testing.T, e *env) *landEnv { return newLandEnvOf(t, e, e.repoName()) }
 
 func newLandEnvOf(t *testing.T, e *env, repo string) *landEnv {
 	t.Helper()
@@ -177,12 +177,12 @@ func eachSharedBackend(t *testing.T, fn func(t *testing.T, l *landEnv)) {
 	t.Parallel()
 	t.Run("sqlite", func(t *testing.T) {
 		t.Parallel()
-		ts := sharedSQLite.get(t, sqliteBackend)
+		ts := sharedSQLiteBackend(t)
 		fn(t, newLandEnvOf(t, &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node}, uniqueRepo()))
 	})
 	t.Run("postgres", func(t *testing.T) {
 		t.Parallel()
-		ts := sharedPostgres.get(t, postgresBackend)
+		ts := sharedPostgresBackend(t)
 		fn(t, newLandEnvOf(t, &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node}, uniqueRepo()))
 	})
 }

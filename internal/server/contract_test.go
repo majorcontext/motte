@@ -41,7 +41,13 @@ type env struct {
 	url  string
 	cp   grant.Signer
 	node grant.Signer
+	// suffix is added to every workspace and repository name of a test that shares its server with other tests.
+	suffix string
 }
+
+func (e *env) nameOf(name string) string { return name + e.suffix }
+
+func (e *env) repoName() string { return e.nameOf(repoText) }
 
 type reply struct {
 	status int
@@ -67,15 +73,16 @@ func newEnvLimits(t *testing.T, l testserver.Limits) *env {
 
 func newEnvOn(t *testing.T, b backend) *env {
 	t.Helper()
-	ts := b(t)
-	return &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node}
+	return newEnvFrom(t, b(t))
 }
 
 func (e *env) mint(s grant.Signer, c grant.Claims) string { return e.Mint(e.t, s, c) }
 
 func (e *env) operator() string { return e.OperatorGrant(e.t) }
 
-func (e *env) nodeGrant(ws string, epoch uint64) string { return e.NodeGrant(e.t, ws, epoch, repoText) }
+func (e *env) nodeGrant(ws string, epoch uint64) string {
+	return e.NodeGrant(e.t, ws, epoch, e.repoName())
+}
 
 func (e *env) readGrant(repo string) string { return e.ReadGrant(e.t, repo) }
 
@@ -126,11 +133,11 @@ func (e *env) want(r reply, status int, code string) {
 func contractStaleEpochWritesAreRefusedAfterAClaimRaise(t *testing.T, on backend) {
 	t.Parallel()
 	e := newEnvOn(t, on)
-	e.want(e.claim("ws1", 1, repoText), 200, "")
-	old := e.nodeGrant("ws1", 1)
+	e.want(e.claim(e.nameOf("ws1"), 1, e.repoName()), 200, "")
+	old := e.nodeGrant(e.nameOf("ws1"), 1)
 	e.want(e.call("PUT", "/v1/vcs/refs/keep", old, map[string]any{"expect": 0, "commit": commitA}), 200, "")
 	e.want(e.call("PUT", "/v1/vcs/op-heads", old, map[string]any{"expect_generation": 0, "heads": []string{"aaaaaaaaaaaaaaaa"}}), 200, "")
-	e.want(e.claim("ws1", 2, repoText), 200, "")
+	e.want(e.claim(e.nameOf("ws1"), 2, e.repoName()), 200, "")
 	writes := []struct {
 		name, method, path string
 		body               any
@@ -145,15 +152,15 @@ func contractStaleEpochWritesAreRefusedAfterAClaimRaise(t *testing.T, on backend
 	for _, w := range writes {
 		t.Run(w.name, func(t *testing.T) { e.want(e.call(w.method, w.path, old, w.body), 409, "vcs_claim_lost") })
 	}
-	e.want(e.claim("ws1", 1, repoText), 409, "vcs_claim_lost")
-	e.want(e.call("PUT", "/v1/vcs/refs/new", e.nodeGrant("ws1", 2), map[string]any{"expect": 0, "commit": commitA}), 200, "")
+	e.want(e.claim(e.nameOf("ws1"), 1, e.repoName()), 409, "vcs_claim_lost")
+	e.want(e.call("PUT", "/v1/vcs/refs/new", e.nodeGrant(e.nameOf("ws1"), 2), map[string]any{"expect": 0, "commit": commitA}), 200, "")
 }
 
 func contractRefGenerationIsACompareAndSwapThatNeverRepeats(t *testing.T, on backend) {
 	t.Parallel()
 	e := newEnvOn(t, on)
-	e.want(e.claim("ws1", 1, repoText), 200, "")
-	node := e.Client(e.nodeGrant("ws1", 1))
+	e.want(e.claim(e.nameOf("ws1"), 1, e.repoName()), 200, "")
+	node := e.Client(e.nodeGrant(e.nameOf("ws1"), 1))
 	ctx := context.Background()
 	first, err := node.SwapRef(ctx, "feature/x", 0, commitA)
 	if err != nil {
@@ -185,18 +192,18 @@ func contractRefGenerationIsACompareAndSwapThatNeverRepeats(t *testing.T, on bac
 func contractImportedPackServesObjects(t *testing.T, on backend) {
 	t.Parallel()
 	e := newEnvOn(t, on)
-	e.want(e.claim("ws1", 1, repoText), 200, "")
+	e.want(e.claim(e.nameOf("ws1"), 1, e.repoName()), 200, "")
 	pack, idx, names := gitpack.Build([]gitpack.Object{{Type: gitpack.Blob, Data: []byte("hello")}})
 	sum := sha256.Sum256(pack)
 	id := hex.EncodeToString(sum[:])
 	ctx := context.Background()
-	imp := e.Client(e.importGrant(repoText))
+	imp := e.Client(e.importGrant(e.repoName()))
 	refuses(t, imp.ImportPack(ctx, strings.Repeat("0", 64), idx, pack), client.ErrObjectInvalid, 400)
 	if err := imp.ImportPack(ctx, id, idx, pack); err != nil {
 		t.Fatal(err)
 	}
 	sha := names[0].String()
-	for name, c := range map[string]*client.Client{"node": e.Client(e.nodeGrant("ws1", 1)), "read": e.Client(e.readGrant(repoText))} {
+	for name, c := range map[string]*client.Client{"node": e.Client(e.nodeGrant(e.nameOf("ws1"), 1)), "read": e.Client(e.readGrant(e.repoName()))} {
 		if o, err := c.Object(ctx, sha); err != nil || o.Type != "blob" || string(o.Data) != "hello" {
 			t.Errorf("%s grant read = %v, %v", name, o, err)
 		}
@@ -204,7 +211,7 @@ func contractImportedPackServesObjects(t *testing.T, on backend) {
 	if p, err := imp.Has(ctx, []string{sha, commitA}); err != nil || len(p) != 2 || !p[0] || p[1] {
 		t.Errorf("has = %v, %v", p, err)
 	}
-	_, err := e.Client(e.readGrant("gh:acme/other")).Object(ctx, sha)
+	_, err := e.Client(e.readGrant(e.nameOf("gh:acme/other"))).Object(ctx, sha)
 	refuses(t, err, client.ErrNotFound, 404)
 	resp, err := http.Get(e.URL + "/metrics")
 	if err != nil {
@@ -225,11 +232,11 @@ func contractImportedPackServesObjects(t *testing.T, on backend) {
 func contractDeletedWorkspaceRefusesReadsAndWrites(t *testing.T, on backend) {
 	t.Parallel()
 	e := newEnvOn(t, on)
-	e.want(e.claim("ws1", 1, repoText), 200, "")
+	e.want(e.claim(e.nameOf("ws1"), 1, e.repoName()), 200, "")
 	ctx := context.Background()
-	node, op := e.Client(e.nodeGrant("ws1", 1)), e.Client(e.operator())
+	node, op := e.Client(e.nodeGrant(e.nameOf("ws1"), 1)), e.Client(e.operator())
 	for range 2 {
-		if err := op.DeleteWorkspace(ctx, "ws1"); err != nil {
+		if err := op.DeleteWorkspace(ctx, e.nameOf("ws1")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -237,7 +244,7 @@ func contractDeletedWorkspaceRefusesReadsAndWrites(t *testing.T, on backend) {
 	refuses(t, err, client.ErrUnauthorized, 401)
 	_, err = node.SwapRef(ctx, "x", 0, commitA)
 	refuses(t, err, client.ErrUnauthorized, 401)
-	_, err = op.Claim(ctx, "ws1", api.ClaimRequest{Epoch: 2, Owner: "o1", Repo: repoText})
+	_, err = op.Claim(ctx, e.nameOf("ws1"), api.ClaimRequest{Epoch: 2, Owner: "o1", Repo: e.repoName()})
 	refuses(t, err, client.ErrWorkspaceDeleted, 410)
 }
 
@@ -296,16 +303,16 @@ func contractClaimBindsOwnerAndRepoOnce(t *testing.T, on backend) {
 		_, err := op.Claim(ctx, ws, api.ClaimRequest{Epoch: 1, Owner: owner, Repo: repo})
 		return err
 	}
-	if err := claim("ws1", "o1", native); err != nil {
+	if err := claim(e.nameOf("ws1"), "o1", native); err != nil {
 		t.Fatal(err)
 	}
-	refuses(t, claim("ws2", "o2", native), client.ErrRepoForbidden, 403)
-	refuses(t, claim("ws1", "o2", native), client.ErrRepoForbidden, 403)
-	refuses(t, claim("ws3", "o1", "native:repo_unknown"), client.ErrRepoForbidden, 403)
-	if err := claim("ws4", "o1", repoText); err != nil {
+	refuses(t, claim(e.nameOf("ws2"), "o2", native), client.ErrRepoForbidden, 403)
+	refuses(t, claim(e.nameOf("ws1"), "o2", native), client.ErrRepoForbidden, 403)
+	refuses(t, claim(e.nameOf("ws3"), "o1", "native:repo_unknown"), client.ErrRepoForbidden, 403)
+	if err := claim(e.nameOf("ws4"), "o1", e.repoName()); err != nil {
 		t.Fatal(err)
 	}
-	refuses(t, claim("ws4", "o1", "gh:acme/other"), client.ErrWorkspaceConflict, 409)
+	refuses(t, claim(e.nameOf("ws4"), "o1", e.nameOf("gh:acme/other")), client.ErrWorkspaceConflict, 409)
 }
 
 func contractFlushOrdersByGenerationUnderTheEpochFence(t *testing.T, on backend) {
@@ -314,14 +321,14 @@ func contractFlushOrdersByGenerationUnderTheEpochFence(t *testing.T, on backend)
 	ctx := context.Background()
 	op := e.Client(e.operator())
 	claim := func(epoch uint64) api.ClaimResponse {
-		r, err := op.Claim(ctx, "ws1", api.ClaimRequest{Epoch: epoch, Owner: "o1", Repo: repoText})
+		r, err := op.Claim(ctx, e.nameOf("ws1"), api.ClaimRequest{Epoch: epoch, Owner: "o1", Repo: e.repoName()})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return r
 	}
 	flush := func(epoch uint64, gen int64, prev, id string) error {
-		return op.Flush(ctx, "ws1", api.FlushRequest{Epoch: epoch, Generation: gen, Prev: prev, Op: id, Snapshot: commitA})
+		return op.Flush(ctx, e.nameOf("ws1"), api.FlushRequest{Epoch: epoch, Generation: gen, Prev: prev, Op: id, Snapshot: commitA})
 	}
 	claim(1)
 	opA, opB, opC := strings.Repeat("a", 16), strings.Repeat("b", 16), strings.Repeat("c", 16)
@@ -356,9 +363,9 @@ func contractFileReadAndCommitParents(t *testing.T, on backend) {
 	merge := o.commit(map[string]string{"a.txt": "one"}, "", "merge", second, first)
 	link := append([]byte("160000 sub\x00"), make([]byte, 20)...)
 	withLink := o.add(gitpack.Commit, []byte("tree "+o.add(gitpack.Tree, link)+"\nauthor A <a@example.com> 1 +0000\ncommitter A <a@example.com> 1 +0000\n\nlink\n"))
-	o.upload(t, e, repoText)
-	rd := e.Client(e.readGrant(repoText))
-	_, err := rd.File(ctx, repoText, withLink, "sub/file")
+	o.upload(t, e, e.repoName())
+	rd := e.Client(e.readGrant(e.repoName()))
+	_, err := rd.File(ctx, e.repoName(), withLink, "sub/file")
 	refuses(t, err, client.ErrPathNotFound, 404)
 	for commit, want := range map[string][]string{first: {}, second: {first}, merge: {second, first}} {
 		c, err := rd.Commit(ctx, commit)
@@ -366,18 +373,18 @@ func contractFileReadAndCommitParents(t *testing.T, on backend) {
 			t.Errorf("parents of %s = %v, %v; want %v", commit, c.Parents, err, want)
 		}
 	}
-	if got, err := rd.File(ctx, repoText, first, "dir/b.txt"); err != nil || string(got) != "two" {
+	if got, err := rd.File(ctx, e.repoName(), first, "dir/b.txt"); err != nil || string(got) != "two" {
 		t.Errorf("file = %q, %v; want two", got, err)
 	}
 	for _, path := range []string{"missing", "dir", "a.txt/x", "dir/missing"} {
-		_, err := rd.File(ctx, repoText, first, path)
+		_, err := rd.File(ctx, e.repoName(), first, path)
 		refuses(t, err, client.ErrPathNotFound, 404)
 	}
-	_, err = rd.File(ctx, repoText, first, "big")
+	_, err = rd.File(ctx, e.repoName(), first, "big")
 	refuses(t, err, client.ErrObjectTooLarge, 413)
-	_, err = rd.File(ctx, "gh:acme/other", first, "a.txt")
+	_, err = rd.File(ctx, e.nameOf("gh:acme/other"), first, "a.txt")
 	refuses(t, err, client.ErrRepoForbidden, 403)
-	_, err = e.Client(e.WriteGrant(t, repoText)).File(ctx, repoText, first, "a.txt")
+	_, err = e.Client(e.WriteGrant(t, e.repoName())).File(ctx, e.repoName(), first, "a.txt")
 	refuses(t, err, client.ErrRepoForbidden, 403)
 	walked, err := rd.CommitWalk(ctx, merge, 10)
 	if err != nil || len(walked) != 3 || !bytes.HasPrefix(walked[0], []byte("tree ")) {
@@ -392,7 +399,7 @@ func contractFileReadAndCommitParents(t *testing.T, on backend) {
 	}
 	_, err = rd.CommitWalk(ctx, commitA, 10)
 	refuses(t, err, client.ErrNotFound, 404)
-	_, err = e.Client(e.WriteGrant(t, repoText)).CommitWalk(ctx, merge, 10)
+	_, err = e.Client(e.WriteGrant(t, e.repoName())).CommitWalk(ctx, merge, 10)
 	refuses(t, err, client.ErrRepoForbidden, 403)
 }
 
@@ -622,20 +629,28 @@ func runOn(t *testing.T, backends []namedBackend, cases map[string]func(*testing
 	}
 }
 
-// The scenarios that pin the fence, the generations and the repo rules hold on both backends.
+// The scenarios that pin the fence, the generations and the repo rules hold on every backend. The cases share one server
+// of each backend, each in workspace and repository names of its own.
 func TestContract(t *testing.T) {
-	onEveryBackend(t, map[string]func(*testing.T, backend){
+	t.Parallel()
+	runOn(t, sharedEvery, map[string]func(*testing.T, backend){
 		"stale epoch":       contractStaleEpochWritesAreRefusedAfterAClaimRaise,
 		"ref generation":    contractRefGenerationIsACompareAndSwapThatNeverRepeats,
 		"imported pack":     contractImportedPackServesObjects,
 		"deleted workspace": contractDeletedWorkspaceRefusesReadsAndWrites,
-		"create repo":       contractCreateRepoStartsOnARootCommitOfMain,
 		"claim binds":       contractClaimBindsOwnerAndRepoOnce,
 		"flush order":       contractFlushOrdersByGenerationUnderTheEpochFence,
 		"file read":         contractFileReadAndCommitParents,
-		"events and ids":    contractEventsSubscriptionsAndRepoIDs,
-		"list repos":        contractListReposAnswersWhatTheCredentialNames,
 		"history mark":      contractHistoryMarkMovesForwardUnderTheEpoch,
+	})
+}
+
+// The cases that read the event feed or the list of repositories, or that create repositories and list them, see the whole server, so each runs on a server of its own.
+func TestContractOnServersOfTheirOwn(t *testing.T) {
+	onEveryBackend(t, map[string]func(*testing.T, backend){
+		"events and ids": contractEventsSubscriptionsAndRepoIDs,
+		"list repos":     contractListReposAnswersWhatTheCredentialNames,
+		"create repo":    contractCreateRepoStartsOnARootCommitOfMain,
 	})
 }
 

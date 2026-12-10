@@ -15,13 +15,21 @@ import (
 )
 
 func TestContractInvariants(t *testing.T) {
+	t.Parallel()
+	runOn(t, sharedEvery, map[string]func(*testing.T, backend){
+		"op heads compare and swap": contractOpHeadsAreACompareAndSwap,
+		"racing ref creates":        contractRacingRefCreatesHaveOneWinner,
+		"racing op head swaps":      contractRacingOpHeadSwapsHaveOneWinner,
+		"higher claim fences":       contractHigherClaimFencesOlderWrites,
+		"land id and lost response": contractLandIDGivesOneLandAfterALostResponse,
+		"land id after ack":         contractLandIDStaysUsedAfterTheAck,
+	})
+}
+
+// Pruning the events and reserving the identifier of a deleted repository act on the whole server, so each case runs on a
+// server of its own.
+func TestContractInvariantsOnServersOfTheirOwn(t *testing.T) {
 	onEveryBackend(t, map[string]func(*testing.T, backend){
-		"op heads compare and swap":  contractOpHeadsAreACompareAndSwap,
-		"racing ref creates":         contractRacingRefCreatesHaveOneWinner,
-		"racing op head swaps":       contractRacingOpHeadSwapsHaveOneWinner,
-		"higher claim fences":        contractHigherClaimFencesOlderWrites,
-		"land id and lost response":  contractLandIDGivesOneLandAfterALostResponse,
-		"land id after ack":          contractLandIDStaysUsedAfterTheAck,
 		"events cursor pruned":       contractPrunedEventCursorAnswersGone,
 		"repo delete and id reserve": contractDeletedRepoIDIsNeverUsedAgain,
 	})
@@ -30,8 +38,8 @@ func TestContractInvariants(t *testing.T) {
 func contractOpHeadsAreACompareAndSwap(t *testing.T, on backend) {
 	t.Parallel()
 	e := newEnvOn(t, on)
-	e.want(e.claim("ws1", 1, repoText), 200, "")
-	node := e.Client(e.nodeGrant("ws1", 1))
+	e.want(e.claim(e.nameOf("ws1"), 1, e.repoName()), 200, "")
+	node := e.Client(e.nodeGrant(e.nameOf("ws1"), 1))
 	ctx := context.Background()
 	first, err := node.SwapOpHeads(ctx, 0, []string{opA})
 	if err != nil {
@@ -82,8 +90,8 @@ func race(n int, fn func(i int) error) (won int, lost []error) {
 func contractRacingRefCreatesHaveOneWinner(t *testing.T, on backend) {
 	t.Parallel()
 	e := newEnvOn(t, on)
-	e.want(e.claim("ws1", 1, repoText), 200, "")
-	node := e.Client(e.nodeGrant("ws1", 1))
+	e.want(e.claim(e.nameOf("ws1"), 1, e.repoName()), 200, "")
+	node := e.Client(e.nodeGrant(e.nameOf("ws1"), 1))
 	won, lost := race(8, func(i int) error {
 		commit := commitA
 		if i%2 == 1 {
@@ -103,8 +111,8 @@ func contractRacingRefCreatesHaveOneWinner(t *testing.T, on backend) {
 func contractRacingOpHeadSwapsHaveOneWinner(t *testing.T, on backend) {
 	t.Parallel()
 	e := newEnvOn(t, on)
-	e.want(e.claim("ws1", 1, repoText), 200, "")
-	node := e.Client(e.nodeGrant("ws1", 1))
+	e.want(e.claim(e.nameOf("ws1"), 1, e.repoName()), 200, "")
+	node := e.Client(e.nodeGrant(e.nameOf("ws1"), 1))
 	won, lost := race(8, func(int) error {
 		_, err := node.SwapOpHeads(context.Background(), 0, []string{opA})
 		return err
@@ -120,8 +128,8 @@ func contractRacingOpHeadSwapsHaveOneWinner(t *testing.T, on backend) {
 func contractHigherClaimFencesOlderWrites(t *testing.T, on backend) {
 	t.Parallel()
 	e := newEnvOn(t, on)
-	e.want(e.claim("ws1", 1, repoText), 200, "")
-	old := e.Client(e.nodeGrant("ws1", 1))
+	e.want(e.claim(e.nameOf("ws1"), 1, e.repoName()), 200, "")
+	old := e.Client(e.nodeGrant(e.nameOf("ws1"), 1))
 	const writers, afterClaim = 4, 3
 	var raised atomic.Bool
 	var names atomic.Int64
@@ -154,7 +162,7 @@ func contractHigherClaimFencesOlderWrites(t *testing.T, on backend) {
 		}()
 	}
 	started.Wait()
-	e.want(e.claim("ws1", 2, repoText), 200, "")
+	e.want(e.claim(e.nameOf("ws1"), 2, e.repoName()), 200, "")
 	raised.Store(true)
 	done.Wait()
 	for _, p := range problems {

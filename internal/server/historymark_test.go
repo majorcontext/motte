@@ -14,8 +14,8 @@ func contractHistoryMarkMovesForwardUnderTheEpoch(t *testing.T, on backend) {
 	one := o.commit(map[string]string{"a": "1\n"}, "", "one")
 	two := o.commit(map[string]string{"a": "2\n"}, "", "two", one)
 	side := o.commit(map[string]string{"b": "1\n"}, "", "side")
-	o.upload(t, e, repoText)
-	imp := e.importGrant(repoText)
+	o.upload(t, e, e.repoName())
+	imp := e.importGrant(e.repoName())
 	put := func(commit, expect string, epoch int64) reply {
 		return e.call(http.MethodPut, "/v1/vcs/history-mark", imp, map[string]any{"commit": commit, "expect_commit": expect, "expect_epoch": epoch})
 	}
@@ -27,7 +27,7 @@ func contractHistoryMarkMovesForwardUnderTheEpoch(t *testing.T, on backend) {
 		}
 	}
 	mark("", 0)
-	e.want(e.call(http.MethodGet, "/v1/vcs/history-mark", e.readGrant(repoText), nil), 403, string(api.CodeRepoForbidden))
+	e.want(e.call(http.MethodGet, "/v1/vcs/history-mark", e.readGrant(e.repoName()), nil), 403, string(api.CodeRepoForbidden))
 	e.want(put("ABC", "", 0), 400, string(api.CodeInvalidBody))
 	e.want(put(commitA, "", 0), 404, string(api.CodeNotFound))
 	e.want(put(one, "", 0), 200, "")
@@ -36,7 +36,7 @@ func contractHistoryMarkMovesForwardUnderTheEpoch(t *testing.T, on backend) {
 	e.want(put(two, one, 1), 409, string(api.CodeGenerationConflict))
 	e.want(put(two, one, 0), 200, "")
 	mark(two, 0)
-	if err := e.Meta.InvalidateHistoryMarks(t.Context(), repoText); err != nil {
+	if err := e.Meta.InvalidateHistoryMarks(t.Context(), e.repoName()); err != nil {
 		t.Fatal(err)
 	}
 	r := put(two, two, 0)
