@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -95,5 +97,63 @@ func TestTheReservationOfACommitWalkCoversTheAnswerThatItBuilds(t *testing.T) {
 	}
 	if most < 5*size {
 		t.Errorf("reservations %v: the largest is below 5 times the %d bytes of the answer, which the raw commit, its base64 and the encoder buffer need", w.reserved, size)
+	}
+}
+
+type opObjects struct {
+	objects
+	cached   bool
+	reserved []int64
+}
+
+func (o *opObjects) CachedOp(context.Context, string, store.OpKind, string) ([]byte, func(), error) {
+	if !o.cached {
+		return nil, nil, nil
+	}
+	return []byte("op\x00\xff"), func() {}, nil
+}
+
+func (o *opObjects) GetOp(context.Context, string, store.OpKind, string) ([]byte, error) {
+	return []byte("op\x00\xff"), nil
+}
+
+func (o *opObjects) Reserve(_ context.Context, n int64) (func(), error) {
+	o.reserved = append(o.reserved, n)
+	return func() {}, nil
+}
+
+func TestAnOpFromTheCacheTakesNoReservation(t *testing.T) {
+	t.Parallel()
+	for _, cached := range []bool{true, false} {
+		o := &opObjects{cached: cached}
+		rec := httptest.NewRecorder()
+		if err := (&Server{objects: o}).getOp(rec, httptest.NewRequest("GET", "/v1/vcs/ops/operations/x", nil), call{}); err != nil {
+			t.Fatal(err)
+		}
+		want, _ := json.Marshal(api.OpObject{Data: b64([]byte("op\x00\xff"))})
+		if reserved := len(o.reserved) > 0; reserved == cached || rec.Code != 200 || rec.Body.String() != string(want)+"\n" {
+			t.Errorf("cached %v: reservations %v, answer %d %q; want a reservation only for an op that is not cached, and %s", cached, o.reserved, rec.Code, rec.Body, want)
+		}
+	}
+}
+
+type chunkRecorder struct {
+	*httptest.ResponseRecorder
+	writes []int
+}
+
+func (c *chunkRecorder) Write(b []byte) (int, error) {
+	c.writes = append(c.writes, len(b))
+	return c.ResponseRecorder.Write(b)
+}
+
+// A cached op streams its answer, and the stall deadline of the server bounds each write, so a write of a few bytes
+// would let a slow reader hold an answer slot far below the rate that the deadline asks for.
+func TestACachedOpIsWrittenInWholeChunks(t *testing.T) {
+	t.Parallel()
+	rec := &chunkRecorder{ResponseRecorder: httptest.NewRecorder()}
+	writeOp(rec, make([]byte, 400<<10))
+	if n := len(rec.writes); n < 2 || slices.ContainsFunc(rec.writes[:n-1], func(w int) bool { return w != writeChunk }) {
+		t.Errorf("writes %v; want chunks of %d", rec.writes, writeChunk)
 	}
 }

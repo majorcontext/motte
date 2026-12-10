@@ -217,7 +217,9 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope,
 		}
 		return c, nil
 	}
+	start := time.Now()
 	err = s.index.Live(r.Context(), claims.WS, claims.Epoch, claims.Repo)
+	trace.SpanFromContext(r.Context()).SetAttributes(attribute.Int64("live_us", time.Since(start).Microseconds()))
 	if errors.Is(err, meta.ErrRepoDeleted) {
 		s.confirmDeleted(r.Context(), c.repo)
 	}

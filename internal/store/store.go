@@ -92,7 +92,11 @@ const (
 	maxCachedObject = 64 << 10
 	// maxOpCacheBytes is the memory of the cache of op log objects. A restore reads every operation and view of a
 	// workspace, each a bucket read, and the next restore of that workspace reads most of them again.
-	maxOpCacheBytes = 32 << 20
+	maxOpCacheBytes = 22 << 20
+	// opAnswers is the answers that stream a cached op log object at once. Each holds at most maxCachedOp, which the
+	// cache can drop while the answer runs, and a write buffer of 256 KiB, so the slots and the cache share the 32 MiB
+	// term of the op log cache.
+	opAnswers = 8
 	// maxCachedOp is the largest op log object that the cache keeps, so that one large view does not empty it.
 	maxCachedOp = 1 << 20
 	// readWorkers bounds the concurrent bucket reads of one prefetch or one batched lookup.
@@ -171,6 +175,7 @@ type Service struct {
 	nst    nativeCounters
 	// opcache keeps op log objects by bucket key. An object never changes under its key: PutOp creates it once.
 	opcache *clockCache
+	opSlots *semaphore.Weighted
 	// heldCheck is the most objects of a put that allHeld looks up first.
 	heldCheck int
 	// fillBlobs is the blobs that a bulk tree read gathers before it starts a fill of their sizes.
@@ -382,7 +387,7 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
 	preCtx, preStop := context.WithCancel(context.Background())
 	loadCtx, loadStop := context.WithCancel(context.Background())
-	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), scache: newClockCache(maxStreamBlockBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, runGap: runGapBlocks, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
+	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), scache: newClockCache(maxStreamBlockBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), opSlots: semaphore.NewWeighted(opAnswers), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, runGap: runGapBlocks, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits}
 	for _, o := range opts {
 		o(s)
 	}
@@ -415,6 +420,29 @@ func repoPrefix(r Repo) (string, error) {
 
 func (s *Service) PutOp(ctx context.Context, ws string, kind OpKind, id string, data []byte) error {
 	return s.PutOpLive(ctx, ws, kind, id, data, nil)
+}
+
+// CachedOp returns an op log object from the memory cache, without a read of the bucket, and a release of its answer
+// slot that the caller calls when its answer ends. A nil release means that the cache lacks the object. The call waits
+// for a free slot only when the cache holds the object, and takes the object after it took the slot, so a waiting call
+// holds no object that the cache may drop.
+func (s *Service) CachedOp(ctx context.Context, ws string, kind OpKind, id string) ([]byte, func(), error) {
+	key, err := opKey(ws, kind, id)
+	if err != nil {
+		return nil, nil, nil
+	}
+	if _, ok := s.opcache.get(key); !ok {
+		return nil, nil, nil
+	}
+	if err := s.opSlots.Acquire(ctx, 1); err != nil {
+		return nil, nil, err
+	}
+	v, ok := s.opcache.get(key)
+	if !ok {
+		s.opSlots.Release(1)
+		return nil, nil, nil
+	}
+	return v.([]byte), func() { s.opSlots.Release(1) }, nil
 }
 
 func (s *Service) GetOp(ctx context.Context, ws string, kind OpKind, id string) ([]byte, error) {

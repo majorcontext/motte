@@ -523,17 +523,52 @@ func (s *Server) importPack(w http.ResponseWriter, r *http.Request, c call) erro
 }
 
 func (s *Server) getOp(w http.ResponseWriter, r *http.Request, c call) error {
-	release, err := s.reserve(r, reserveOp)
+	span := trace.SpanFromContext(r.Context())
+	kind, id := store.OpKind(r.PathValue("kind")), r.PathValue("id")
+	start := time.Now()
+	data, done, err := s.objects.CachedOp(r.Context(), c.claims.WS, kind, id)
 	if err != nil {
 		return err
 	}
-	defer release()
-	data, err := s.objects.GetOp(r.Context(), c.claims.WS, store.OpKind(r.PathValue("kind")), r.PathValue("id"))
-	if err != nil {
-		return err
+	span.SetAttributes(attribute.Bool("op_cached", done != nil))
+	if done != nil {
+		defer done()
+		span.SetAttributes(attribute.Int64("reserve_wait_us", time.Since(start).Microseconds()))
+		start = time.Now()
+		writeOp(w, data)
+	} else {
+		start = time.Now()
+		release, err := s.reserve(r, reserveOp)
+		span.SetAttributes(attribute.Int64("reserve_wait_us", time.Since(start).Microseconds()))
+		if err != nil {
+			return err
+		}
+		defer release()
+		start = time.Now()
+		data, err = s.objects.GetOp(r.Context(), c.claims.WS, kind, id)
+		span.SetAttributes(attribute.Int64("get_us", time.Since(start).Microseconds()))
+		if err != nil {
+			return err
+		}
+		start = time.Now()
+		s.writeJSON(w, http.StatusOK, api.OpObject{Data: b64(data)})
 	}
-	s.writeJSON(w, http.StatusOK, api.OpObject{Data: b64(data)})
+	span.SetAttributes(attribute.Int("op_bytes", len(data)), attribute.Int64("write_us", time.Since(start).Microseconds()))
 	return nil
+}
+
+// writeOp writes the JSON of api.OpObject that writeJSON writes, with the base64 text encoded straight into w and no
+// copy of data. The buffer makes each write a whole chunk, so the stall deadline of a chunk still bounds a slow reader.
+func writeOp(w http.ResponseWriter, data []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	bw := bufio.NewWriterSize(w, writeChunk)
+	_, _ = bw.WriteString(`{"data":"`)
+	enc := base64.NewEncoder(base64.StdEncoding, bw)
+	_, _ = enc.Write(data)
+	_ = enc.Close()
+	_, _ = bw.WriteString("\"}\n")
+	_ = bw.Flush()
 }
 
 func (s *Server) putOp(w http.ResponseWriter, r *http.Request, c call) error {

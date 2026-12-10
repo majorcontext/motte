@@ -1350,3 +1350,37 @@ func TestABlobBatchReadsItsBlobsInFewBucketReads(t *testing.T) {
 		t.Errorf("a batch of 2000 blobs of 3 KiB made %d bucket reads, want at most 40", reads)
 	}
 }
+
+// TestACachedOpWaitsForAnAnswerSlot: a cached op that answered without a slot would hold memory that no term bounds,
+// and one that fell back to a read would reserve 40 MiB for an op that the cache holds.
+func TestACachedOpWaitsForAnAnswerSlot(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	id := strings.Repeat("ab", 64)
+	_ = w.svc.PutOp(t.Context(), "w1", store.OpView, id, []byte("v"))
+	_, _ = w.svc.GetOp(t.Context(), "w1", store.OpView, id)
+	synctest.Test(t, func(t *testing.T) {
+		var held []func()
+		for range 8 {
+			_, release, err := w.svc.CachedOp(t.Context(), "w1", store.OpView, id)
+			if release == nil || err != nil {
+				t.Fatalf("a free slot answered %v", err)
+			}
+			held = append(held, release)
+		}
+		got := make(chan []byte, 1)
+		go func() {
+			data, release, _ := w.svc.CachedOp(t.Context(), "w1", store.OpView, id)
+			release()
+			got <- data
+		}()
+		synctest.Wait()
+		if len(got) != 0 {
+			t.Fatal("a ninth answer did not wait for a slot")
+		}
+		held[0]()
+		if data := <-got; string(data) != "v" {
+			t.Errorf("the waiting answer got %q", data)
+		}
+	})
+}
