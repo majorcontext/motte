@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 jj-lib = { version = "=0.47.1" }
-jj-cli = { version = "=0.47.1", default-features = false, features = ["git"] }
+jj-cli = { path = "vendor/jj-cli", version = "=0.47.1", default-features = false, features = ["git"] }
 gix = { version = "=0.90.0", default-features = false, features = ["sha1"] }
 async-trait = "0.1"
 base64 = "0.22"

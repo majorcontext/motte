@@ -2481,8 +2481,6 @@ dependencies = [
 [[package]]
 name = "jj-cli"
 version = "0.47.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10f2f06511119772183fcb4d3370c439df83139539bef1906d17a73dd3bd715e"
 dependencies = [
  "ansi-to-tui",
  "bstr",
