@@ -3,6 +3,7 @@
 package lower
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -106,30 +107,15 @@ func (r *tracer) afterSwitch() string {
 	return strings.Join(out, "; ")
 }
 
-func (r *tracer) saw(op string, node, fh uint64, pastStart bool) bool {
+func (r *tracer) saw(op string, node, fh uint64, offset func(uint64) bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, o := range r.ops {
-		if (o.op == op || op == "READDIR" && o.op == "READDIRPLUS") && o.node == node && o.fh == fh && o.afterSwitch && (!pastStart || o.off > 0) {
+		if (o.op == op || op == "READDIR" && o.op == "READDIRPLUS") && o.node == node && o.fh == fh && o.afterSwitch && offset(o.off) {
 			return true
 		}
 	}
 	return false
-}
-
-func abortPath(t *testing.T, mnt string) string {
-	b, err := os.ReadFile("/proc/self/mountinfo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, l := range strings.Split(string(b), "\n") {
-		if f := strings.Fields(l); len(f) > 4 && f[4] == mnt {
-			_, minor, _ := strings.Cut(f[2], ":")
-			return "/sys/fs/fuse/connections/" + minor + "/abort"
-		}
-	}
-	t.Fatalf("no mount of %s in mountinfo", mnt)
-	return ""
 }
 
 // TestAKernelHandoffKeepsWhatWasPendingAndWhatWasOpen replaces the server of a mounted connection under an overlay
@@ -158,34 +144,53 @@ func handoffUnderOverlay(t *testing.T, overlayOpts string) {
 	}
 	t.Cleanup(v.Close)
 	lower, merged := t.TempDir(), t.TempDir()
-	m, err := v.mountIntree(t.Context(), lower, MountOpts{}, func(raw fuse.RawFileSystem) fuse.RawFileSystem {
+	mountCtx, cancelMount := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancelMount()
+	m, err := v.mountIntree(mountCtx, lower, MountOpts{}, func(raw fuse.RawFileSystem) fuse.RawFileSystem {
 		tr.RawFileSystem = raw
 		return tr
 	})
 	if err != nil {
 		skipOrFail(t, fmt.Sprintf("the kernel mount failed: %v", err))
 	}
-	conn := abortPath(t, lower)
-	abort := func() {
-		if err := os.WriteFile(conn, []byte("1"), 0o200); err != nil {
-			t.Errorf("abort: %v", err)
-		}
-	}
-	watchdog := time.AfterFunc(90*time.Second, abort) //lint:allow wallclock a hung mount has no event to wait for
-	t.Cleanup(func() { watchdog.Stop() })
-	data := "lowerdir=" + lower + ",upperdir=" + t.TempDir() + ",workdir=" + t.TempDir() + "," + overlayOpts
-	if err := syscall.Mount("overlay", merged, "overlay", 0, data); err != nil {
-		_ = m.Unmount()
-		skipOrFail(t, fmt.Sprintf("the overlay mount failed: %v", err))
-	}
+	var overlay atomic.Bool
+	var abortFile *os.File
+	var watchdog *time.Timer
+	watchdogDone := make(chan struct{})
 	t.Cleanup(func() {
-		if err := syscall.Unmount(merged, 0); err != nil {
-			t.Errorf("unmount overlay: %v", err)
+		if overlay.Load() {
+			if err := syscall.Unmount(merged, 0); err != nil {
+				t.Errorf("unmount overlay: %v", err)
+			}
 		}
 		if err := m.Unmount(); err != nil {
 			t.Errorf("unmount: %v", err)
 		}
+		if watchdog != nil && !watchdog.Stop() {
+			<-watchdogDone
+		}
+		if abortFile != nil {
+			abortFile.Close()
+		}
 	})
+	abortFile, err = os.OpenFile(m.abort, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abort := func() {
+		if _, err := abortFile.WriteString("1"); err != nil {
+			t.Errorf("abort: %v", err)
+		}
+	}
+	watchdog = time.AfterFunc(90*time.Second, func() { //lint:allow wallclock a hung mount has no event to wait for
+		abort()
+		close(watchdogDone)
+	})
+	data := "lowerdir=" + lower + ",upperdir=" + t.TempDir() + ",workdir=" + t.TempDir() + "," + overlayOpts
+	if err := syscall.Mount("overlay", merged, "overlay", 0, data); err != nil {
+		skipOrFail(t, fmt.Sprintf("the overlay mount failed: %v", err))
+	}
+	overlay.Store(true)
 	release := sync.OnceFunc(func() { close(tr.hold) })
 	t.Cleanup(release)
 	wait := func(what string, ch <-chan error) error {
@@ -227,9 +232,19 @@ func handoffUnderOverlay(t *testing.T, overlayOpts string) {
 		}
 		pending <- err
 	}()
-	entered := make(chan error, 1)
-	go func() { <-tr.entered; entered <- nil }()
-	wait("the read to reach the server", entered)
+	select {
+	case <-tr.entered:
+	case <-time.After(30 * time.Second): //lint:allow wallclock a hung mount has no event to wait for
+		abort()
+		t.Fatal("timed out waiting for the read to reach the server")
+	}
+	tr.mu.Lock()
+	readme, many := tr.nodes["README"], tr.nodes["many"]
+	rfh, dfh := tr.fhs[readme], tr.fhs[many]
+	tr.mu.Unlock()
+	if readme == 0 || many == 0 || rfh == 0 || dfh == 0 {
+		t.Fatalf("handles before the switch: README node %d fh %d, many node %d fh %d", readme, rfh, many, dfh)
+	}
 
 	old := m.srv
 	parked := make(chan error, 1)
@@ -257,23 +272,101 @@ func handoffUnderOverlay(t *testing.T, overlayOpts string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer unix.Munmap(page)
 	n, err := unix.Pread(int(f.Fd()), page[:8], 5)
 	if err != nil || string(head)+string(page[:n]) != "hello readme\n" {
 		t.Fatalf("the open file read %q after %q, %v", page[:n], head, err)
 	}
 	more, err := d.Readdirnames(-1)
-	if err != nil || len(first)+len(more) != 300 {
-		t.Fatalf("the directory stream gave %d + %d names, %v", len(first), len(more), err)
+	if err != nil {
+		t.Fatal(err)
 	}
-	tr.mu.Lock()
-	readme, many := tr.nodes["README"], tr.nodes["many"]
-	rfh, dfh := tr.fhs[readme], tr.fhs[many]
-	tr.mu.Unlock()
-	if !tr.saw("READ", readme, rfh, false) {
-		t.Errorf("the open file did not read from the server on its own handle %d", rfh)
+	seen := map[string]bool{}
+	for _, name := range append(first, more...) {
+		seen[name] = true
 	}
-	if !tr.saw("READDIR", many, dfh, true) {
-		t.Errorf("the directory did not continue on its own handle %d at a cookie", dfh)
+	for i := range 300 {
+		if name := fmt.Sprintf("f%03d", i); !seen[name] {
+			t.Fatalf("the directory stream lost %s", name)
+		}
+	}
+	if len(first)+len(more) != 300 || len(seen) != 300 {
+		t.Fatalf("the directory stream gave %d + %d names, %d distinct", len(first), len(more), len(seen))
+	}
+	if !tr.saw("READ", readme, rfh, func(off uint64) bool { return off == 5 }) {
+		t.Errorf("the open file did not read at offset 5 from the server on its handle %d", rfh)
+	}
+	if !tr.saw("READDIR", many, dfh, func(off uint64) bool { return off > 0 }) {
+		t.Errorf("the directory did not continue on its handle %d at a cookie", dfh)
 	}
 	t.Logf("the READ of sub/a.txt parked and was answered by the old server; after the handoff the server saw: %s", tr.afterSwitch())
+}
+
+type counting struct {
+	fuse.RawFileSystem
+	unmounts atomic.Int32
+}
+
+func (c *counting) OnUnmount() {
+	c.unmounts.Add(1)
+	c.RawFileSystem.OnUnmount()
+}
+
+// TestAKernelFailedHandoffReleasesTheBridgeOnce refuses the replacement server after the drain, with a file open, and checks
+// that the bridge is released once and the mount unmounts. The failed mount has no server, so the test aborts its
+// connection before it closes the file, because the close sends a FLUSH that nobody would answer.
+func TestAKernelFailedHandoffReleasesTheBridgeOnce(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() != 0 {
+		skipOrFail(t, "the test needs root")
+	}
+	rt := newRawTree(t)
+	v, err := New(t.Context(), Config{Store: rt.cache.Store, Cache: rt.cache, Tree: rt.root, TreeTime: time.Unix(1, 0), UID: 7, GID: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(v.Close)
+	var c counting
+	mountCtx, cancelMount := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancelMount()
+	m, err := v.mountIntree(mountCtx, t.TempDir(), MountOpts{}, func(raw fuse.RawFileSystem) fuse.RawFileSystem {
+		c.RawFileSystem = raw
+		return &c
+	})
+	if err != nil {
+		skipOrFail(t, fmt.Sprintf("the kernel mount failed: %v", err))
+	}
+	f, err := os.Open(m.mnt + "/README")
+	if err != nil {
+		_ = m.Unmount()
+		t.Fatal(err)
+	}
+	defer f.Close()
+	abortFile, err := os.OpenFile(m.abort, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer abortFile.Close()
+	watchdog := time.AfterFunc(60*time.Second, func() { _, _ = abortFile.WriteString("1") }) //lint:allow wallclock a hung mount has no event to wait for
+	defer watchdog.Stop()
+	m.mopt.MaxWrite /= 2
+	if err := m.Handoff(t.Context()); err == nil {
+		t.Fatal("a replacement with another maximum write size was accepted")
+	}
+	if n := c.unmounts.Load(); n != 1 {
+		t.Fatalf("the failed handoff released the bridge %d times, want 1", n)
+	}
+	closed := make(chan struct{})
+	go func() { f.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(30 * time.Second): //lint:allow wallclock a hung mount has no event to wait for
+		t.Fatal("close of an open file hung after a failed handoff")
+	}
+	if err := m.Unmount(); err != nil {
+		t.Fatalf("unmount after a failed handoff: %v", err)
+	}
+	if n := c.unmounts.Load(); n != 1 {
+		t.Fatalf("the bridge was released %d times after the unmount, want 1", n)
+	}
 }

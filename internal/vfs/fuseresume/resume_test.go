@@ -223,6 +223,9 @@ func TestQuiesceWaitsForTheRequestItRead(t *testing.T) {
 		done <- res{fd, err}
 	}()
 	<-pc.seen
+	if err := srv.WaitParked(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case r := <-done:
 		t.Fatalf("Quiesce returned %v before the request was answered", r.err)
@@ -532,5 +535,76 @@ func TestWaitParkedReturnsWhileAHandlerStillRuns(t *testing.T) {
 	k.recv(t)
 	if err := <-drained; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAnAbortDuringADrainEndsAHandlerThatWaitsOnlyForCancel(t *testing.T) {
+	t.Parallel()
+	k, sfd := newPair(t)
+	f := newFS(true)
+	srv := start(t, f, k, sfd)
+	served := make(chan error, 1)
+	go func() { served <- srv.ServeFD() }()
+	k.send(t, opRead, 2, readBody())
+	<-f.entered
+	drained := make(chan error, 1)
+	go func() {
+		_, err := srv.Quiesce(context.Background())
+		drained <- err
+	}()
+	if err := srv.WaitParked(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	k.close()
+	<-f.cancelled
+	if err := <-drained; !errors.Is(err, fuse.ErrDisconnected) {
+		t.Fatalf("Quiesce after an abort gave %v, want ErrDisconnected", err)
+	}
+	if err := <-served; err != nil {
+		t.Fatalf("ServeFD after an abort gave %v", err)
+	}
+	if n := f.unmounts.Load(); n != 1 {
+		t.Fatalf("OnUnmount ran %d times", n)
+	}
+}
+
+func TestQuiesceOnAServerThatHasNotStartedWaitsForIt(t *testing.T) {
+	t.Parallel()
+	k, sfd := newPair(t)
+	f := newFS(false)
+	srv := start(t, f, k, sfd)
+	type res struct {
+		fd  int
+		err error
+	}
+	drained := make(chan res, 1)
+	go func() {
+		fd, err := srv.Quiesce(t.Context())
+		drained <- res{fd, err}
+	}()
+	go srv.ServeFD()
+	r := <-drained
+	if r.err != nil {
+		t.Fatalf("a Quiesce that raced ServeFD gave %v", r.err)
+	}
+	unix.Close(r.fd)
+}
+
+func TestCloseFDWakesAQuiesceThatWaitsForTheStart(t *testing.T) {
+	t.Parallel()
+	k, sfd := newPair(t)
+	srv := start(t, newFS(false), k, sfd)
+	pc := &probeCtx{Context: context.Background(), seen: make(chan struct{})}
+	drained := make(chan error, 1)
+	go func() {
+		_, err := srv.Quiesce(pc)
+		drained <- err
+	}()
+	<-pc.seen
+	if err := srv.CloseFD(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-drained; !errors.Is(err, fuse.ErrDisconnected) {
+		t.Fatalf("Quiesce after CloseFD gave %v, want ErrDisconnected", err)
 	}
 }
