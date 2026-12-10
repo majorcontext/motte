@@ -9,6 +9,14 @@ use crate::ctl::{Background, Batch};
 use crate::stores::Pending;
 use crate::trace::State;
 
+/// The sizes of the stores that the command read, for its span: the side table of the commits
+/// (entries and bytes) and the first view that it read (local bookmarks and remote bookmarks).
+#[derive(Default)]
+struct Counts {
+    extras: OnceLock<(u64, u64)>,
+    view: OnceLock<(u64, u64)>,
+}
+
 /// The wait of a blocking step that the command records on its span.
 const BLOCKED_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -58,6 +66,8 @@ impl Drop for Step {
     }
 }
 
+pub type Pair = (u64, u64);
+
 impl CommandContext {
     pub fn step(self: &Arc<Self>, label: &'static str, detail: impl Into<String>) -> Step {
         self.step_since(label, detail, std::time::Instant::now())
@@ -79,6 +89,23 @@ impl CommandContext {
             .unwrap_or_else(|e| e.into_inner())
             .push((id, label, detail.into(), since));
         Step(Some((self.clone(), id)))
+    }
+
+    pub fn note_extras(&self, entries: u64, bytes: u64) {
+        let _ = self.counts.extras.set((entries, bytes));
+    }
+
+    pub fn note_view(&self, local_bookmarks: u64, remote_bookmarks: u64) {
+        let _ = self.counts.view.set((local_bookmarks, remote_bookmarks));
+    }
+
+    /// The side table of the commits as (entries, bytes), and the first view as (local bookmarks,
+    /// remote bookmarks); each is `None` when the command did not load it.
+    pub fn store_counts(&self) -> (Option<Pair>, Option<Pair>) {
+        (
+            self.counts.extras.get().copied(),
+            self.counts.view.get().copied(),
+        )
     }
 
     /// The longest blocking step that took a second or more, with its time in milliseconds.
@@ -184,6 +211,7 @@ pub struct CommandContext {
     pub(crate) closed: AtomicBool,
     pub(crate) retry_stalled_update: AtomicBool,
     pub(crate) stall: Stall,
+    counts: Counts,
     pub quiet: AtomicBool,
     pub force_full: AtomicBool,
     pub last_snapshot: [AtomicU64; 2],
@@ -319,6 +347,17 @@ impl std::fmt::Debug for CommandContext {
 #[cfg(test)]
 mod stall_tests {
     use super::*;
+
+    #[test]
+    fn the_first_counts_of_a_command_win() {
+        let (ctx, _guard) = begin();
+        assert_eq!(ctx.store_counts(), (None, None));
+        ctx.note_extras(3, 120);
+        ctx.note_extras(9, 900);
+        ctx.note_view(2, 5);
+        ctx.note_view(7, 7);
+        assert_eq!(ctx.store_counts(), (Some((3, 120)), Some((2, 5))));
+    }
 
     #[test]
     fn a_step_of_a_second_or_more_is_kept_with_its_time_and_the_longest_wins() {

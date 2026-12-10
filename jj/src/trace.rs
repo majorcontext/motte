@@ -166,6 +166,15 @@ pub fn shutdown(ctx: &CommandContext) {
                 f.bytes.load(Ordering::Relaxed) as i64,
             ));
         }
+        let (extras, view) = ctx.store_counts();
+        if let Some((entries, bytes)) = extras {
+            root.set_attribute(KeyValue::new("extras_entries", entries as i64));
+            root.set_attribute(KeyValue::new("extras_bytes", bytes as i64));
+        }
+        if let Some((local, remote)) = view {
+            root.set_attribute(KeyValue::new("local_bookmarks", local as i64));
+            root.set_attribute(KeyValue::new("remote_bookmarks", remote as i64));
+        }
         if let Some((step, ms)) = ctx.blocked() {
             root.set_attribute(KeyValue::new("blocked_step", step));
             root.set_attribute(KeyValue::new("blocked_ms", ms as i64));

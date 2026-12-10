@@ -399,19 +399,30 @@ impl OpStore for MotteOpStore {
         self.0.root_operation_id()
     }
     async fn read_view(&self, id: &ViewId) -> OpStoreResult<View> {
-        match self.0.read_view(id).await {
-            Err(OpStoreError::ObjectNotFound { .. }) => self.prefetch().await,
-            other => return other,
+        let view = async {
+            match self.0.read_view(id).await {
+                Err(OpStoreError::ObjectNotFound { .. }) => self.prefetch().await,
+                other => return other,
+            }
+            match self.0.read_view(id).await {
+                Err(OpStoreError::ObjectNotFound { .. }) => {}
+                other => return other,
+            }
+            let Some(scratch) = self.fetch("views", &id.hex())? else {
+                return self.0.read_view(id).await;
+            };
+            let view = scratch.store.read_view(id).await?;
+            scratch.publish(&view, id.as_bytes())?;
+            Ok(view)
         }
-        match self.0.read_view(id).await {
-            Err(OpStoreError::ObjectNotFound { .. }) => {}
-            other => return other,
-        }
-        let Some(scratch) = self.fetch("views", &id.hex())? else {
-            return self.0.read_view(id).await;
-        };
-        let view = scratch.store.read_view(id).await?;
-        scratch.publish(&view, id.as_bytes())?;
+        .await?;
+        self.4.note_view(
+            view.local_bookmarks.len() as u64,
+            view.remote_views
+                .values()
+                .map(|r| r.bookmarks.len() as u64)
+                .sum(),
+        );
         Ok(view)
     }
     async fn write_view(&self, contents: &View) -> OpStoreResult<ViewId> {
@@ -1703,6 +1714,26 @@ mod ended_tests {
             std::fs::read_dir(ops.join("operations")).unwrap().count(),
             0
         );
+    }
+
+    #[test]
+    fn reading_a_view_counts_its_bookmarks_for_the_command() {
+        let (ctx, _guard) = crate::context::begin();
+        let dir = tempfile::tempdir().unwrap();
+        let ops = dir.path().join("op_store");
+        let root = RootOperationData {
+            root_commit_id: CommitId::from_bytes(&[0; 20]),
+        };
+        std::fs::create_dir_all(&ops).unwrap();
+        let store = MotteOpStore::init(&ops, root).unwrap();
+        let mut view = View::make_root(CommitId::from_bytes(&[0; 20]));
+        view.local_bookmarks.insert(
+            "main".into(),
+            jj_lib::op_store::RefTarget::normal(CommitId::from_bytes(&[1; 20])),
+        );
+        let id = pollster::block_on(store.write_view(&view)).unwrap();
+        pollster::block_on(store.read_view(&id)).unwrap();
+        assert_eq!(ctx.store_counts().1, Some((1, 0)));
     }
 }
 

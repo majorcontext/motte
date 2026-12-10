@@ -320,6 +320,9 @@ impl NativeBackend {
             offset: 0,
         };
         extras.refresh()?;
+        if let Some(ctx) = crate::context::try_current() {
+            ctx.note_extras(extras.map.len() as u64, extras.offset);
+        }
         Ok(Self {
             store,
             store_path: store_path.to_owned(),
