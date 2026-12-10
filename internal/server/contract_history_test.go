@@ -888,7 +888,8 @@ func historyRequestsAreBounded(t *testing.T, start historyStart) {
 		if ids := triggers.Load(); ids != nil && strings.HasSuffix(key, ".pack") {
 			for _, id := range *ids {
 				if strings.Contains(key, id) {
-					if fire.CompareAndSwap(true, false) {
+					// A read of a stray background task has no request timer pending and must not use the one shot.
+					if _, pending := mock.Peek(); pending && fire.CompareAndSwap(true, false) {
 						until := mock.Now().Add(lowHistory.HistoryDeadline)
 						for mock.Now().Before(until) {
 							_, w := mock.AdvanceNext()
