@@ -16,6 +16,7 @@ import (
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/layers"
+	"go.majorcontext.com/motte/internal/vfs/otlpwire"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
 )
@@ -413,7 +414,8 @@ func (s *Server) spans(rq request) any {
 		return invalid("spans needs a base64 body of 1 byte to 1 MiB and a count of 1 or more")
 	}
 	body, err := base64.StdEncoding.DecodeString(rq.Data)
-	if err != nil || len(body) == 0 || len(body) > maxSpansBody || rq.Count < 1 {
+	spans, ok := otlpwire.SpanCount(body)
+	if err != nil || len(body) > maxSpansBody || rq.Count < 1 || rq.Count > spans || !ok {
 		return invalid("spans needs a base64 body of 1 byte to 1 MiB and a count of 1 or more")
 	}
 	s.Spans.Enqueue(body, rq.Count)

@@ -3,6 +3,7 @@ package spanexport
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,9 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"go.majorcontext.com/motte/internal/vfs/otlpwire"
 )
 
-const defaultTimeout = 10 * time.Second
+const (
+	defaultTimeout = 10 * time.Second
+	maxAnswer      = 64 << 10
+)
 
 type HTTPSender struct {
 	url     string
@@ -32,7 +38,7 @@ func FromEnv(getenv func(string) string) *HTTPSender {
 		timeout = time.Duration(ms) * time.Millisecond
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	return &HTTPSender{url: url, headers: headers(getenv("MOTTE_SPAN_RELAY_HEADERS")), client: &http.Client{Transport: tr, Timeout: timeout}}
+	return &HTTPSender{url: url, headers: headers(getenv("MOTTE_SPAN_RELAY_HEADERS")), client: &http.Client{Transport: tr, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 
 func headers(list string) http.Header {
@@ -54,10 +60,10 @@ func percentDecode(s string) string {
 	return s
 }
 
-func (s *HTTPSender) Send(ctx context.Context, body []byte) error {
+func (s *HTTPSender) Send(ctx context.Context, body []byte) (int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return 0, errors.New("spanexport: bad request")
 	}
 	for k, v := range s.headers {
 		req.Header[k] = v
@@ -65,12 +71,19 @@ func (s *HTTPSender) Send(ctx context.Context, body []byte) error {
 	req.Header.Set("Content-Type", "application/x-protobuf")
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return err
+		return 0, errors.New("spanexport: the relay did not answer")
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	_ = resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer+1))
+	if err != nil || len(b) > maxAnswer {
+		return 0, errors.New("spanexport: the answer of the relay broke off or is too long")
+	}
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("spanexport: the relay answered %d", resp.StatusCode)
+		return 0, fmt.Errorf("spanexport: the relay answered %d", resp.StatusCode)
 	}
-	return nil
+	rejected, ok := otlpwire.RejectedSpans(b)
+	if !ok {
+		return 0, errors.New("spanexport: the answer of the relay is not well formed")
+	}
+	return rejected, nil
 }

@@ -84,7 +84,7 @@ func run() int {
 	}
 	if sender := spanexport.FromEnv(os.Getenv); sender != nil {
 		exp := &spanexport.Exporter{Sender: sender}
-		go exp.Run(ctx)
+		go exp.Run(context.Background())
 		spanSink, spanCounts = exp, exp.Counts
 		defer func() {
 			dctx, cancel := drain()

@@ -13,10 +13,11 @@ const (
 	DefaultMaxBytes   = 4 << 20
 	DefaultFlushBytes = 256 << 10
 	DefaultEvery      = time.Second
+	itemOverhead      = 64
 )
 
 type Sender interface {
-	Send(ctx context.Context, body []byte) error
+	Send(ctx context.Context, body []byte) (rejected int64, err error)
 }
 
 type item struct {
@@ -37,6 +38,7 @@ type Exporter struct {
 	bytes  int
 	closed bool
 	live   bool
+	flush  chan struct{}
 	wake   chan struct{}
 	stop   chan struct{}
 	done   chan struct{}
@@ -64,6 +66,7 @@ func (e *Exporter) init() {
 	e.start.Do(func() {
 		e.defaults()
 		e.wake = make(chan struct{}, 1)
+		e.flush = make(chan struct{}, 1)
 		e.stop = make(chan struct{})
 		e.done = make(chan struct{})
 		e.sendCtx, e.sendCancel = context.WithCancel(context.Background())
@@ -77,17 +80,17 @@ func (e *Exporter) Counts() (exported, dropped, failed int64) {
 func (e *Exporter) Enqueue(body []byte, count int) {
 	e.init()
 	e.mu.Lock()
-	if e.closed || len(body) > e.MaxBytes {
+	if e.closed || len(body) == 0 || len(body)+itemOverhead > e.MaxBytes {
 		e.mu.Unlock()
 		e.dropped.Add(int64(count))
 		return
 	}
 	e.q = append(e.q, item{body, count})
-	e.bytes += len(body)
+	e.bytes += len(body) + itemOverhead
 	var lost int
 	for e.bytes > e.MaxBytes && len(e.q) > 0 {
 		lost += e.q[0].count
-		e.bytes -= len(e.q[0].body)
+		e.bytes -= len(e.q[0].body) + itemOverhead
 		e.q[0] = item{}
 		e.q = e.q[1:]
 	}
@@ -114,6 +117,12 @@ func (e *Exporter) take() []item {
 
 func (e *Exporter) Flush(ctx context.Context) {
 	e.init()
+	select {
+	case e.flush <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	defer func() { <-e.flush }()
 	items := e.take()
 	for len(items) > 0 {
 		n, size := 0, 0
@@ -128,11 +137,14 @@ func (e *Exporter) Flush(ctx context.Context) {
 			count += it.count
 		}
 		items = items[n:]
-		if err := e.Sender.Send(ctx, batch); err != nil {
+		rejected, err := e.Sender.Send(ctx, batch)
+		if err != nil {
 			e.failed.Add(int64(count))
 			continue
 		}
-		e.exported.Add(int64(count))
+		rejected = min(max(rejected, 0), int64(count))
+		e.exported.Add(int64(count) - rejected)
+		e.failed.Add(rejected)
 	}
 }
 
@@ -141,6 +153,10 @@ func (e *Exporter) Flush(ctx context.Context) {
 func (e *Exporter) Run(ctx context.Context) {
 	e.init()
 	e.mu.Lock()
+	if e.live {
+		e.mu.Unlock()
+		return
+	}
 	e.live = true
 	e.mu.Unlock()
 	defer close(e.done)
@@ -160,7 +176,8 @@ func (e *Exporter) Run(ctx context.Context) {
 }
 
 // Close stops the queue from taking requests and sends what is queued, until ctx ends. A send that ctx ends is
-// cancelled and its spans count as failed.
+// cancelled, without waiting for a sender that ignores its context, and its spans count as failed; requests still
+// queued then count as dropped.
 func (e *Exporter) Close(ctx context.Context) {
 	e.init()
 	e.mu.Lock()
@@ -175,9 +192,21 @@ func (e *Exporter) Close(ctx context.Context) {
 		case <-e.done:
 		case <-ctx.Done():
 			e.sendCancel()
-			<-e.done
 		}
 	}
-	e.Flush(ctx)
+	flushed := make(chan struct{})
+	go func() {
+		e.Flush(ctx)
+		close(flushed)
+	}()
+	select {
+	case <-flushed:
+	case <-ctx.Done():
+	}
 	e.sendCancel()
+	var lost int
+	for _, it := range e.take() {
+		lost += it.count
+	}
+	e.dropped.Add(int64(lost))
 }
