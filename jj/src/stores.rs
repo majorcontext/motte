@@ -67,6 +67,12 @@ fn unstored_closure(
     Ok(out)
 }
 
+/// The id that the simple op store gives an operation. A test holds it equal to the id of a write,
+/// so that a change of the rule in a new jj-lib fails there.
+fn operation_id(operation: &Operation) -> OperationId {
+    OperationId::new(jj_lib::content_hash::blake2b_hash(operation).to_vec())
+}
+
 /// Logs once per command that the op heads stay local because the daemon channel has no remote
 /// op log. A production workspace never takes this path: its daemon serves op heads.
 fn warn_local_only(ctx: &CommandContext, why: &str) {
@@ -341,21 +347,11 @@ impl MotteOpStore {
     }
 
     /// Records on disk, before the operation file exists, that the operation is written and its
-    /// objects may not be stored. The id comes from a scratch copy of the write, so that the
-    /// marker is there at every moment that the operation file is.
+    /// objects may not be stored. The id is the hash of the operation, as the simple op store
+    /// takes it, so that the marker is there at every moment that the operation file is.
     async fn mark_pending(&self, contents: &Operation) -> OpStoreResult<()> {
         let other = |e: String| OpStoreError::Other(e.into());
-        let scratch = tempfile::Builder::new()
-            .prefix(".motte-scratch")
-            .tempdir_in(&self.1)
-            .map_err(|e| other(e.to_string()))?;
-        for sub in ["operations", "views"] {
-            std::fs::create_dir(scratch.path().join(sub)).map_err(|e| other(e.to_string()))?;
-        }
-        let id = SimpleOpStore::load(scratch.path(), self.2.clone())
-            .write_operation(contents)
-            .await?
-            .hex();
+        let id = operation_id(contents).hex();
         let Some(repo) = self.1.parent() else {
             return Ok(());
         };
@@ -1721,6 +1717,25 @@ mod ended_tests {
             std::fs::read_dir(ops.join("operations")).unwrap().count(),
             0
         );
+    }
+
+    #[test]
+    fn the_computed_operation_id_is_the_id_of_the_write() {
+        let (_ctx, _guard) = crate::context::begin();
+        let dir = tempfile::tempdir().unwrap();
+        let ops = dir.path().join("op_store");
+        let root = RootOperationData {
+            root_commit_id: CommitId::from_bytes(&[0; 20]),
+        };
+        std::fs::create_dir_all(&ops).unwrap();
+        let store = MotteOpStore::init(&ops, root).unwrap();
+        let view =
+            pollster::block_on(store.write_view(&View::make_root(CommitId::from_bytes(&[0; 20]))))
+                .unwrap();
+        let mut op = Operation::make_root(view);
+        op.parents = vec![store.root_operation_id().clone()];
+        let written = pollster::block_on(store.write_operation(&op)).unwrap();
+        assert_eq!(operation_id(&op), written);
     }
 
     #[test]
