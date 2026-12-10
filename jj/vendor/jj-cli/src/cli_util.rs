@@ -3923,8 +3923,9 @@ fn handle_shell_completion(
     app: &Command,
     config: &StackedConfig,
     cwd: &Path,
+    args_os: Vec<OsString>,
 ) -> Result<(), CommandError> {
-    let mut orig_args = env::args_os();
+    let mut orig_args = args_os.into_iter();
 
     let mut args = vec![];
     // Take the first two arguments as is, they must be passed to clap_complete
@@ -4281,10 +4282,12 @@ impl<'a> CliRunner<'a> {
         self,
         ui: &mut Ui,
         mut raw_config: RawConfig,
+        args_os: Vec<OsString>,
+        cwd: io::Result<PathBuf>,
     ) -> Result<(), CommandError> {
         // `cwd` is canonicalized for consistency with `Workspace::workspace_root()` and
         // to easily compute relative paths between them.
-        let cwd = env::current_dir()
+        let cwd = cwd
             .and_then(dunce::canonicalize)
             .map_err(|_| {
                 user_error("Could not determine current directory").hinted(
@@ -4322,10 +4325,10 @@ impl<'a> CliRunner<'a> {
         ui.reset(&config)?;
 
         if env::var_os("COMPLETE").is_some_and(|v| !v.is_empty() && v != "0") {
-            return handle_shell_completion(&Ui::null(), &self.app, &config, &cwd);
+            return handle_shell_completion(&Ui::null(), &self.app, &config, &cwd, args_os);
         }
 
-        let string_args = expand_args(ui, &self.app, env::args_os(), &config)?;
+        let string_args = expand_args(ui, &self.app, args_os.clone(), &config)?;
         let (args, config_layers) = parse_early_args(&self.app, &string_args)?;
         if !config_layers.is_empty() {
             raw_config.as_mut().extend_layers(config_layers);
@@ -4335,7 +4338,7 @@ impl<'a> CliRunner<'a> {
         }
 
         if args.has_config_args() {
-            warn_if_args_mismatch(ui, &self.app, &config, &string_args)?;
+            warn_if_args_mismatch(ui, &self.app, &config, &args_os, &string_args)?;
         }
 
         let (matches, args) = parse_args(&self.app, &string_args)
@@ -4390,7 +4393,7 @@ impl<'a> CliRunner<'a> {
         }
 
         if args.global_args.repository.is_some() {
-            warn_if_args_mismatch(ui, &self.app, &config, &string_args)?;
+            warn_if_args_mismatch(ui, &self.app, &config, &args_os, &string_args)?;
         }
 
         let settings = UserSettings::from_config_and_home_dir(
@@ -4431,8 +4434,15 @@ impl<'a> CliRunner<'a> {
     }
 
     #[must_use]
-    #[instrument(skip(self))]
-    pub fn run(mut self) -> u8 {
+    pub fn run(self) -> u8 {
+        self.run_with(env::args_os().collect(), env::current_dir())
+    }
+
+    /// Runs the command that `args_os` and `cwd` name, in place of the
+    /// arguments and the working directory of the process.
+    #[must_use]
+    #[instrument(skip_all)]
+    pub fn run_with(mut self, args_os: Vec<OsString>, cwd: io::Result<PathBuf>) -> u8 {
         // Tell crossterm to ignore NO_COLOR (we check it ourselves)
         crossterm::style::force_color_output(true);
         let config = config_from_environment(self.config_layers.drain(..));
@@ -4440,7 +4450,9 @@ impl<'a> CliRunner<'a> {
         // If it had, the configuration will be fixed by the next ui.reset().
         let mut ui = Ui::with_config(config.as_ref())
             .expect("default config should be valid, env vars are stringly typed");
-        let result = self.run_internal(&mut ui, config).block_on();
+        let result = self
+            .run_internal(&mut ui, config, args_os, cwd)
+            .block_on();
         let exit_code = handle_command_result(&mut ui, result);
         ui.finalize_pager();
         exit_code

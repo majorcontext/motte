@@ -17,7 +17,6 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::env;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::ops::Range;
@@ -530,9 +529,10 @@ pub(crate) fn warn_if_args_mismatch(
     ui: &Ui,
     app: &Command,
     config: &StackedConfig,
+    args_os: &[OsString],
     expected_args: &[String],
 ) -> Result<(), CommandError> {
-    let new_string_args = expand_args(ui, app, env::args_os(), config).ok();
+    let new_string_args = expand_args(ui, app, args_os.iter().cloned(), config).ok();
     if new_string_args.as_deref() != Some(expected_args) {
         writeln!(
             ui.warning_default(),
