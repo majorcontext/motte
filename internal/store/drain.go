@@ -192,26 +192,13 @@ func (s *Service) verifyPacked(ctx context.Context, repo Repo, shas []gitpack.SH
 	return nil
 }
 
-func (s *Service) InlineOnly(ctx context.Context, repo Repo, shas []gitpack.SHA) (bool, error) {
+func (s *Service) Packed(ctx context.Context, repo Repo, shas []gitpack.SHA) (bool, error) {
 	if len(shas) == 0 {
-		return false, nil
+		return true, nil
 	}
-	v, err := s.view(ctx, repo)
-	if err != nil || v.pending == 0 {
-		return false, err
-	}
-	all, err := newReader(v).Has(ctx, shas)
+	have, err := s.packOnlyHas(ctx, repo, shas)
 	if err != nil {
 		return false, err
 	}
-	packed, err := s.packOnlyHas(ctx, repo, shas)
-	if err != nil {
-		return false, err
-	}
-	for i := range shas {
-		if all[i] && !packed[i] {
-			return true, nil
-		}
-	}
-	return false, nil
+	return !slices.Contains(have, false), nil
 }

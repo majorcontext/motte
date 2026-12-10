@@ -232,7 +232,7 @@ func (s *Store) SmallRepos(ctx context.Context) ([]string, error) {
 }
 
 func (s *Store) SmallPending(ctx context.Context, repo string, limit int) ([]smallstore.Body, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT workspace_id, generation, digest, body FROM small_bodies WHERE repo = $1 ORDER BY created_at, workspace_id COLLATE "C", generation LIMIT $2`, repo, limit)
+	rows, err := s.Pool.Query(ctx, `SELECT workspace_id, generation, digest, body FROM small_bodies WHERE repo = $1 ORDER BY seq LIMIT $2`, repo, limit)
 	if err != nil {
 		return nil, opErr("list small bodies", err)
 	}

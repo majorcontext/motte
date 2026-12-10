@@ -248,7 +248,7 @@ func (s *Store) SmallRepos(ctx context.Context) ([]string, error) {
 func (s *Store) SmallPending(ctx context.Context, repo string, limit int) ([]smallstore.Body, error) {
 	var out []smallstore.Body
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT workspace_id, generation, digest, body FROM small_bodies WHERE repo = ? ORDER BY created_at, workspace_id, generation LIMIT ?`, repo, limit)
+		rows, err := tx.QueryContext(ctx, `SELECT workspace_id, generation, digest, body FROM small_bodies WHERE repo = ? ORDER BY seq LIMIT ?`, repo, limit)
 		if err != nil {
 			return err
 		}

@@ -69,17 +69,17 @@ func (a *smallAdmission) drained(repo string, n int64, empty bool) {
 	}
 }
 
-func (s *Server) drainRepo(ctx context.Context, repoText string, lim store.DrainLimits) error {
+func (s *Server) drainRepo(ctx context.Context, repoText string, lim store.DrainLimits) (store.DrainResult, error) {
 	repo, err := store.ParseRepo(repoText)
 	if err != nil {
-		return nil
+		return store.DrainResult{}, nil
 	}
 	start := time.Now()
 	ctx, end := store.StartSpan(ctx, "vcs.small.drain")
 	res, err := s.objects.Drain(ctx, repo, lim)
 	end(err, attribute.Int("bodies", res.Bodies), attribute.Int("bytes", res.Bytes), attribute.Int64("duration_us", time.Since(start).Microseconds()))
 	s.admission.drained(repoText, int64(res.Bytes), res.Empty)
-	return err
+	return res, err
 }
 
 func (s *Server) drainBefore(ctx context.Context, repoText string, targets ...string) error {
@@ -98,18 +98,24 @@ func (s *Server) drainBefore(ctx context.Context, repoText string, targets ...st
 	}
 	dctx, cancel := context.WithTimeout(ctx, smallDrainTimeout)
 	defer cancel()
+	lim := s.limits.SmallDrain
 	for range smallDrainTries {
-		if err = s.drainRepo(dctx, repoText, s.limits.SmallDrain); err != nil {
+		var res store.DrainResult
+		if res, err = s.drainRepo(dctx, repoText, lim); err != nil {
 			break
 		}
-		var held bool
-		if held, err = s.objects.InlineOnly(dctx, repo, shas); err != nil {
+		lim.Bodies, lim.Bytes = lim.Bodies-res.Bodies, lim.Bytes-res.Bytes
+		var packed bool
+		if packed, err = s.objects.Packed(dctx, repo, shas); err != nil {
 			break
 		}
-		if !held {
+		if packed {
 			return nil
 		}
 		err = store.ErrBusy
+		if lim.Bodies <= 0 || lim.Bytes <= 0 {
+			break
+		}
 	}
 	switch {
 	case errors.Is(err, store.ErrBusy):
@@ -148,7 +154,7 @@ func (s *Server) packSmall(ctx context.Context) {
 			return
 		}
 		dctx, cancel := context.WithTimeout(ctx, smallDrainTimeout)
-		err := s.drainRepo(dctx, repo, store.DrainLimits{Bodies: smallDrainBodies, Bytes: smallDrainBytes})
+		_, err := s.drainRepo(dctx, repo, store.DrainLimits{Bodies: smallDrainBodies, Bytes: smallDrainBytes})
 		cancel()
 		if err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrBusy) {
 			s.logger.ErrorContext(ctx, "small drain failed", "error", logSafe(err))

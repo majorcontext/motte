@@ -52,7 +52,7 @@ func RunSmall(t *testing.T, newStore func(t *testing.T) SmallBackend) {
 		{"reads are scoped to the repo and the workspace", smallScopes},
 		{"retire removes bodies and charges once", smallRetire},
 		{"overlapping retires in opposite orders both finish and charge once", smallRetireRace},
-		{"pending bodies list in byte order", smallPendingOrder},
+		{"pending bodies list in commit order, whatever the time of the caller", smallPendingOrder},
 		{"an expired decision is refused and pruned", smallExpiry},
 		{"a purge removes every small row", smallPurge},
 	} {
@@ -466,16 +466,21 @@ func smallRetireRace(t *testing.T, s SmallBackend) {
 }
 
 func smallPendingOrder(t *testing.T, s SmallBackend) {
-	for _, ws := range []string{"a1", "B1"} {
+	for i, ws := range []string{"a1", "B1"} {
 		_, err := s.Claim(ctx, ws, 1, "o1", repoText)
 		ok(t, err)
-		_, err = s.CommitSmall(ctx, smallCommit(ws, 1, 0, "c-"+ws))
+		c := smallCommit(ws, 1, 0, "c-"+ws)
+		c.Now = smallNow.Add(-time.Duration(i) * time.Hour)
+		_, err = s.CommitSmall(ctx, c)
 		ok(t, err)
 	}
-	bodies, err := s.SmallPending(ctx, repoText, 10)
-	ok(t, err)
-	if len(bodies) != 2 || bodies[0].Workspace != "B1" || bodies[1].Workspace != "a1" {
-		t.Errorf("pending = %+v, want B1 before a1", bodies)
+	for i, want := range []string{"a1", "B1"} {
+		bodies, err := s.SmallPending(ctx, repoText, 1)
+		ok(t, err)
+		if len(bodies) != 1 || bodies[0].Workspace != want {
+			t.Fatalf("round %d lists %+v, want %s first: a body listed before the body that it depends on", i, bodies, want)
+		}
+		ok(t, s.SmallRetire(ctx, repoText, []smallstore.Ref{bodies[0].Ref}))
 	}
 }
 
