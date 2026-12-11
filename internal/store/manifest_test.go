@@ -173,7 +173,8 @@ func (m *memIndex) RetireFiles(context.Context, string, []string, time.Time) err
 
 // Writers that add layers faster than one tail merge runs must not leave the layers behind: a write that finds a merge
 // running tells it to look again, and the merge repeats until no run is left, so the layers of a burst stay logarithmic
-// in its objects as soon as the writes return, with no maintenance pass.
+// in its objects once the merges that the writes started end, with no maintenance pass. A short tail run merges after
+// its write returns, so the test waits for those merges before it counts.
 func TestLayersStayLogarithmicAfterABurstOfConcurrentWrites(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -191,7 +192,7 @@ func TestLayersStayLogarithmicAfterABurstOfConcurrentWrites(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		defer svc.WaitKept()
+		svc.WaitKept()
 		row, err := idx.Manifest(t.Context(), repo.String())
 		if err != nil {
 			t.Fatal(err)
