@@ -12,8 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanwen/go-fuse/v2/fuse"
-
 	"go.majorcontext.com/motte/internal/vfs/csi"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/hist"
@@ -94,11 +92,17 @@ func runMount(ctx context.Context, args []string) error {
 	ctlSock := fl.String("ctl-sock", "", "unix socket that serves the control protocol; its directory must be private to the workspace (mode 0700 or 0750)")
 	noOpen := fl.Bool("noopen", false, "answer OPEN with ENOSYS so the kernel skips OPEN and RELEASE")
 	bridge := fl.String("fuse-bridge", "fs", "FUSE server: fs for the go-fuse node bridge, or raw")
+	intree := fl.Bool("fuse-intree", false, "serve the raw bridge on a direct mount with the in-tree resumable server: linux amd64 or arm64, CAP_SYS_ADMIN, and -fuse-bridge does not apply")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	if *mnt == "" || *upper == "" || *ctlSock == "" {
 		return errors.New("-mnt, -upper and -ctl-sock are required")
+	}
+	if *intree {
+		if err := intreeSupported(); err != nil {
+			return err
+		}
 	}
 	if err := upperdir.ProbeTrustedBeside(*upper); err != nil {
 		return err
@@ -122,15 +126,28 @@ func runMount(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("control socket: %w", err)
 	}
-	srv, err := v.MountFUSE(ctx, *mnt, lower.MountOpts{DefaultPermission: true})
-	if err != nil {
-		if srv != nil {
-			_ = srv.Unmount()
+	var unmount func() error
+	var wait func() error
+	server, bridgeName := "go-fuse", *bridge
+	if *intree {
+		server, bridgeName = "intree", "raw"
+		var err error
+		if unmount, wait, err = mountIntree(ctx, v, *mnt); err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("mount: %w", err)
 		}
-		_ = ln.Close()
-		return fmt.Errorf("mount: %w", err)
+	} else {
+		srv, err := v.MountFUSE(ctx, *mnt, lower.MountOpts{DefaultPermission: true})
+		if err != nil {
+			if srv != nil {
+				_ = srv.Unmount()
+			}
+			_ = ln.Close()
+			return fmt.Errorf("mount: %w", err)
+		}
+		unmount, wait = srv.Unmount, func() error { srv.Wait(); return nil }
 	}
-	logger.Info("mounted", "commit", sha.String(), "mnt", *mnt)
+	logger.Info("mounted", "commit", sha.String(), "mnt", *mnt, "bridge", bridgeName, "server", server)
 	go func() {
 		srv := &ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, ID: sf.workspace, Spans: spanSink}
 		st.OnRefusal(srv.ObserveRefusal)
@@ -138,18 +155,45 @@ func runMount(ctx context.Context, args []string) error {
 			logger.Error("control socket failed", "error", err.Error())
 		}
 	}()
-	serve(ctx, srv)
-	return nil
+	return serve(ctx, unmount, wait, *intree)
 }
 
-func serve(ctx context.Context, srv *fuse.Server) {
+var unmountRetry = time.Second
+
+func serve(ctx context.Context, unmount func() error, wait func() error, retry bool) error {
+	ended, watcherDone := make(chan struct{}), make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		if err := srv.Unmount(); err != nil {
-			logger.Warn("unmount failed", "error", err.Error())
+		defer close(watcherDone)
+		select {
+		case <-ctx.Done():
+		case <-ended:
+			return
+		}
+		for {
+			select {
+			case <-ended:
+				return
+			default:
+			}
+			err := unmount()
+			if err == nil || !retry {
+				if err != nil {
+					logger.Warn("unmount failed", "error", err.Error())
+				}
+				return
+			}
+			logger.Warn("unmount failed, retrying", "error", err.Error())
+			select {
+			case <-ended:
+				return
+			case <-time.After(unmountRetry):
+			}
 		}
 	}()
-	srv.Wait()
+	err := wait()
+	close(ended)
+	<-watcherDone
+	return err
 }
 
 func histFigures() tel.HistFigures {

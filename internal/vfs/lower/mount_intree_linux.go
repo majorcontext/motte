@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,9 +30,14 @@ type Intree struct {
 	mopt fuse.MountOptions
 	fsys fuse.RawFileSystem
 
-	mu  sync.Mutex
-	srv *fuse.Server
-	run *serving
+	mu    sync.Mutex
+	srv   *fuse.Server
+	run   *serving
+	ended error
+
+	id        string
+	unmounted bool
+	attached  atomic.Int32
 }
 
 // MountIntree serves the mount from this process. While it serves, this process must not fork or exec with a
@@ -43,6 +51,12 @@ func (v *VFS) MountIntree(ctx context.Context, mnt string, o MountOpts) (*Intree
 func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap func(fuse.RawFileSystem) fuse.RawFileSystem) (*Intree, error) {
 	if err := refuseTempOnMount(mnt); err != nil {
 		return nil, err
+	}
+	if strings.HasSuffix(mnt, "/") || slices.Contains(strings.Split(mnt, "/"), "..") {
+		return nil, fmt.Errorf("%w: %s", ErrMountPathForm, mnt)
+	}
+	if fi, err := os.Lstat(mnt); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %s", ErrMountSymlink, mnt)
 	}
 	if o.TTL == 0 {
 		o.TTL = time.Hour
@@ -64,12 +78,17 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 		unix.Close(fd)
 		return nil, err
 	}
+	id, err := requireMountID(mountIDAt, mnt)
+	if err != nil {
+		unix.Close(fd)
+		return nil, errors.Join(err, syscall.Unmount(mnt, syscall.MNT_DETACH))
+	}
 	srv, err := fuse.NewServerOnFD(ctx, fsys, fd, &mopt)
 	if err != nil {
 		unix.Close(fd)
 		return nil, errors.Join(err, syscall.Unmount(mnt, syscall.MNT_DETACH))
 	}
-	m := &Intree{mnt: mnt, mopt: mopt, fsys: fsys, srv: srv}
+	m := &Intree{mnt: mnt, mopt: mopt, fsys: fsys, srv: srv, id: id}
 	m.serve()
 	if err := fuse.DisablePoll(mnt); err != nil {
 		return nil, errors.Join(err, m.Unmount())
@@ -104,11 +123,48 @@ func (m *Intree) Handoff(ctx context.Context) error {
 	if err != nil {
 		unix.Close(fd)
 		m.fsys.OnUnmount()
+		m.ended = err
 		return err
 	}
 	m.srv = srv
 	m.serve()
 	return nil
+}
+
+// Wait returns why the server ended: nil after an unmount, else the error of the connection, the server or a failed
+// handoff; a connection that ended while the mount, found by its mount ID, stays is an error that wraps fuse.ErrDisconnected. It releases the mutex before it blocks, because Handoff holds the mutex while it swaps the run.
+func (m *Intree) Wait() error {
+	for {
+		m.mu.Lock()
+		run := m.run
+		m.mu.Unlock()
+		m.attached.Add(1)
+		<-run.done
+		m.mu.Lock()
+		same := run == m.run
+		m.mu.Unlock()
+		if same {
+			m.mu.Lock()
+			ended := m.ended
+			m.mu.Unlock()
+			if ended != nil {
+				return ended
+			}
+			if errors.Is(run.err, fuse.ErrQuiesced) {
+				return nil
+			}
+			if run.err == nil && !m.unmountedByUs() && m.id != "" && mountListed(m.id) {
+				return fmt.Errorf("vfs: the connection ended and the mount %s stays at %s: %w", m.id, m.mnt, fuse.ErrDisconnected)
+			}
+			return run.err
+		}
+	}
+}
+
+func (m *Intree) unmountedByUs() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.unmounted
 }
 
 // Unmount unmounts the mount and returns the result of the server that ended with it. It never waits for a server that
@@ -119,6 +175,7 @@ func (m *Intree) Unmount() error {
 	if err := syscall.Unmount(m.mnt, 0); err != nil {
 		return err
 	}
+	m.unmounted = true
 	<-m.run.done
 	if errors.Is(m.run.err, fuse.ErrQuiesced) {
 		return nil

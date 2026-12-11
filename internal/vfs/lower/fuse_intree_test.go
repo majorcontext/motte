@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,8 +122,6 @@ func (r *tracer) saw(op string, node, fh uint64, offset func(uint64) bool) bool 
 	return false
 }
 
-var mountinfoPath = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
-
 func mountMinor(t *testing.T, mnt string) uint32 {
 	t.Helper()
 	parent, err := filepath.EvalSymlinks(filepath.Dir(mnt))
@@ -134,19 +133,21 @@ func mountMinor(t *testing.T, mnt string) uint32 {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var found string
 	for _, line := range strings.Split(string(info), "\n") {
 		f := strings.Fields(line)
 		if len(f) > 4 && mountinfoPath.Replace(f[4]) == real {
-			_, minor, _ := strings.Cut(f[2], ":")
-			n, err := strconv.ParseUint(minor, 10, 32)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return uint32(n)
+			_, found, _ = strings.Cut(f[2], ":")
 		}
 	}
-	t.Fatalf("no mount at %s", real)
-	return 0
+	if found == "" {
+		t.Fatalf("no mount at %s", real)
+	}
+	n, err := strconv.ParseUint(found, 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return uint32(n)
 }
 
 // watchdog aborts the connection of the mount at mnt after a minute, from a timer of this process. It starts no
@@ -387,12 +388,20 @@ func TestAKernelFailedHandoffReleasesTheBridgeOnce(t *testing.T) {
 	}
 	defer f.Close()
 	watchdog(t, m.mnt)
+	waited := make(chan error, 1)
+	go func() { waited <- m.Wait() }()
+	for m.attached.Load() < 1 {
+		runtime.Gosched()
+	}
 	m.mopt.MaxWrite /= 2
 	if err := m.Handoff(t.Context()); err == nil {
 		t.Fatal("a replacement with another maximum write size was accepted")
 	}
 	if n := c.unmounts.Load(); n != 1 {
 		t.Fatalf("the failed handoff released the bridge %d times, want 1", n)
+	}
+	if err := <-waited; err == nil {
+		t.Fatal("Wait returned nil after a handoff that failed")
 	}
 	if _, err := readRaw(m.mnt + "/run.sh"); !errors.Is(err, syscall.ENOTCONN) {
 		t.Fatalf("a call on a mount without a server returned %v, want ENOTCONN", err)
@@ -482,5 +491,129 @@ func TestAKernelTheMountDoesNotPoll(t *testing.T) {
 	}
 	if err := m.Unmount(); err != nil {
 		t.Fatalf("unmount: %v", err)
+	}
+}
+
+func TestAKernelWaitEndsOnlyWithTheMount(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() != 0 {
+		skipOrFail(t, "the test needs root")
+	}
+	rt := newRawTree(t)
+	v, err := New(t.Context(), Config{Store: rt.cache.Store, Cache: rt.cache, Tree: rt.root, TreeTime: time.Unix(1, 0), UID: 7, GID: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(v.Close)
+	m, err := v.mountIntree(t.Context(), t.TempDir(), MountOpts{}, nil)
+	if err != nil {
+		skipOrFail(t, fmt.Sprintf("the kernel mount failed: %v", err))
+	}
+	t.Cleanup(func() { _ = m.Unmount() })
+	watchdog(t, m.mnt)
+	returned := make(chan error, 1)
+	go func() { returned <- m.Wait() }()
+	attach := func(n int32) {
+		for m.attached.Load() < n {
+			select {
+			case err := <-returned:
+				t.Fatalf("Wait returned before attaching to run %d: %v", n, err)
+			default:
+				runtime.Gosched()
+			}
+		}
+	}
+	attach(1)
+	if err := m.Handoff(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	attach(2)
+	if err := m.Handoff(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	attach(3)
+	if err := m.Unmount(); err != nil {
+		t.Fatalf("unmount: %v", err)
+	}
+	if err := <-returned; err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+}
+
+func newWaitedMount(t *testing.T) (m *Intree, abort func(), returned chan error) {
+	t.Helper()
+	return newWaitedMountOver(t, t.TempDir())
+}
+
+func newWaitedMountOver(t *testing.T, dir string) (m *Intree, abort func(), returned chan error) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		skipOrFail(t, "the test needs root")
+	}
+	rt := newRawTree(t)
+	v, err := New(t.Context(), Config{Store: rt.cache.Store, Cache: rt.cache, Tree: rt.root, TreeTime: time.Unix(1, 0), UID: 7, GID: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(v.Close)
+	m, err = v.mountIntree(t.Context(), dir, MountOpts{}, nil)
+	if err != nil {
+		skipOrFail(t, fmt.Sprintf("the kernel mount failed: %v", err))
+	}
+	t.Cleanup(func() { _ = m.Unmount() })
+	abort = watchdog(t, m.mnt)
+	returned = make(chan error, 1)
+	go func() { returned <- m.Wait() }()
+	for m.attached.Load() < 1 {
+		runtime.Gosched()
+	}
+	return m, abort, returned
+}
+
+func TestAKernelWaitReportsAConnectionThatEndedWithTheMountStill(t *testing.T) {
+	t.Parallel()
+	m, abort, returned := newWaitedMount(t)
+	abort()
+	if err := <-returned; !errors.Is(err, fuse.ErrDisconnected) {
+		t.Fatalf("Wait after an abort returned %v, want an error that wraps ErrDisconnected", err)
+	}
+	if err := m.Unmount(); err != nil {
+		t.Fatalf("unmount of the dead mount: %v", err)
+	}
+}
+
+func TestAKernelWaitReturnsNilWhenSomeoneElseUnmounts(t *testing.T) {
+	t.Parallel()
+	m, _, returned := newWaitedMount(t)
+	if err := syscall.Unmount(m.mnt, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-returned; err != nil {
+		t.Fatalf("Wait after an unmount by another process returned %v, want nil", err)
+	}
+}
+
+func TestAKernelWaitLeavesAMountThatAnExternalUnmountExposed(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() != 0 {
+		skipOrFail(t, "the test needs root")
+	}
+	dir := t.TempDir()
+	if err := syscall.Mount("tmpfs", dir, "tmpfs", 0, ""); err != nil {
+		skipOrFail(t, fmt.Sprintf("the tmpfs mount failed: %v", err))
+	}
+	t.Cleanup(func() { _ = syscall.Unmount(dir, 0) })
+	if err := os.WriteFile(filepath.Join(dir, "marker"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, _, returned := newWaitedMountOver(t, dir)
+	if err := syscall.Unmount(m.mnt, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-returned; err != nil {
+		t.Fatalf("Wait after an unmount of our mount over another mount returned %v, want nil", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "marker")); err != nil {
+		t.Fatalf("the mount underneath did not survive: %v", err)
 	}
 }

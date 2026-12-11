@@ -76,6 +76,10 @@ func refuseTempOnMount(mnt string) error {
 // resolvePath resolves p component by component, as a lookup does: a dot-dot follows the directory that a link led
 // to, and a link whose target does not exist still leads to it. A component that cannot be looked up, or the fortieth link, ends the walk.
 func resolvePath(p string) string {
+	return resolveWith(os.Lstat, p)
+}
+
+func resolveWith(lstat func(string) (os.FileInfo, error), p string) string {
 	if !filepath.IsAbs(p) {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -91,7 +95,7 @@ func resolvePath(p string) string {
 			cur = filepath.Dir(cur)
 		default:
 			next := filepath.Join(cur, c)
-			fi, err := os.Lstat(next)
+			fi, err := lstat(next)
 			if err != nil {
 				return filepath.Join(append([]string{cur}, rest...)...)
 			}
@@ -183,3 +187,58 @@ func (v *VFS) newRaw(ttl time.Duration) (*rawFS, func(), error) {
 	v.nodeLog = l
 	return newRawFS(v, ttl, l), func() { _ = l.Close() }, nil
 }
+
+// mountPoint names the mount point as mountinfo lists it. It resolves the parent only: a lookup of the mount point
+// itself is a request to the server of a mount that this process serves, and the server may not run yet.
+func mountPoint(mnt string) string {
+	return mountPointWith(os.Lstat, mnt)
+}
+
+func mountPointWith(lstat func(string) (os.FileInfo, error), mnt string) string {
+	abs, err := filepath.Abs(mnt)
+	if err != nil {
+		return filepath.Clean(mnt)
+	}
+	return filepath.Join(resolveWith(lstat, filepath.Dir(abs)), filepath.Base(abs))
+}
+
+var ErrMountPathForm = errors.New("vfs: the mount point has a dot-dot component or a trailing slash")
+
+var ErrMountSymlink = errors.New("vfs: the mount point is a symbolic link")
+
+func requireMountID(lookup func(string) (string, bool), mnt string) (string, error) {
+	id, ok := lookup(mnt)
+	if !ok {
+		return "", fmt.Errorf("vfs: no mount is listed at %s after the mount", mnt)
+	}
+	return id, nil
+}
+
+func mountIDAt(mnt string) (string, bool) {
+	info, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return "", false
+	}
+	want, id := mountPoint(mnt), ""
+	for _, line := range strings.Split(string(info), "\n") {
+		if f := strings.Fields(line); len(f) > 4 && mountinfoPath.Replace(f[4]) == want {
+			id = f[0]
+		}
+	}
+	return id, id != ""
+}
+
+func mountListed(id string) bool {
+	info, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(info), "\n") {
+		if f := strings.Fields(line); len(f) > 0 && f[0] == id {
+			return true
+		}
+	}
+	return false
+}
+
+var mountinfoPath = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)

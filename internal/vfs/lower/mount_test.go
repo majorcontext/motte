@@ -69,3 +69,36 @@ func TestAMountRefusesATempDirOnTheMount(t *testing.T) {
 		}
 	}
 }
+
+func TestAMountPointIsNeverLookedUpItself(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	mnt := filepath.Join(dir, "m")
+	if err := os.Mkdir(mnt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	got := mountPointWith(func(p string) (os.FileInfo, error) {
+		seen = append(seen, p)
+		return os.Lstat(p)
+	}, mnt)
+	want := filepath.Join(resolvePath(dir), "m")
+	if got != want {
+		t.Fatalf("mountPoint = %q, want %q", got, want)
+	}
+	for _, p := range seen {
+		if p == mnt || p == got {
+			t.Fatalf("the lookup reached the mount point %q: %v", p, seen)
+		}
+	}
+}
+
+func TestAMountWithoutAListedIDIsAnError(t *testing.T) {
+	t.Parallel()
+	if _, err := requireMountID(func(string) (string, bool) { return "", false }, "/x"); err == nil {
+		t.Fatal("a mount that mountinfo does not list has no error")
+	}
+	if id, err := requireMountID(func(string) (string, bool) { return "7", true }, "/x"); err != nil || id != "7" {
+		t.Fatalf("requireMountID = %q, %v, want 7", id, err)
+	}
+}
