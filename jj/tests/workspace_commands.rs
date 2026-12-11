@@ -810,7 +810,10 @@ fn a_restore_refuses_op_bytes_that_do_not_hash_to_their_id() {
         &args.iter().map(String::as_str).collect::<Vec<_>>(),
         &[],
     );
-    assert!(!ok && text.contains("are not operation"), "{text}");
+    assert!(
+        !ok && text.contains("the daemon sent bytes that are not"),
+        "{text}"
+    );
 }
 
 #[test]

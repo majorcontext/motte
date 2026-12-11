@@ -72,6 +72,35 @@ fn operation_id(operation: &Operation) -> OperationId {
     OperationId::new(jj_lib::content_hash::blake2b_hash(operation).to_vec())
 }
 
+fn view_has_id(view: &View, id: &ViewId) -> bool {
+    jj_lib::content_hash::blake2b_hash(view).as_slice() == id.as_bytes()
+}
+
+/// A view file from before the migration of Git-tracking tags reads as a migrated view, so its ID
+/// is not the hash of what a read returns and no check can tell it from a damaged file.
+fn view_is_stored_as(view: &View, id: &ViewId, file: &[u8]) -> bool {
+    use prost::Message as _;
+    view_has_id(view, id)
+        || (!file.is_empty()
+            && jj_lib::protos::simple_op_store::View::decode(file)
+                .is_ok_and(|p| !p.has_git_refs_migrated_to_remote_tags))
+}
+
+/// An operation of a repo that predates the root operation has no parent on disk, and reads with
+/// the root as its parent: its ID is the hash of the operation without that parent.
+fn operation_has_id(op: &Operation, id: &OperationId, root: &OperationId) -> bool {
+    let hash = |op: &Operation| jj_lib::content_hash::blake2b_hash(op);
+    if hash(op).as_slice() == id.as_bytes() {
+        return true;
+    }
+    if op.parents.as_slice() != std::slice::from_ref(root) {
+        return false;
+    }
+    let mut bare = op.clone();
+    bare.parents.clear();
+    hash(&bare).as_slice() == id.as_bytes()
+}
+
 /// Logs once per command that the op heads stay local because the daemon channel has no remote
 /// op log. A production workspace never takes this path: its daemon serves op heads.
 fn warn_local_only(ctx: &CommandContext, why: &str) {
@@ -123,13 +152,13 @@ struct Scratch {
 }
 
 impl Scratch {
-    /// Moves the file into the op store when `object`, decoded from it, hashes to `id`.
-    fn publish<T: jj_lib::content_hash::ContentHash>(
-        &self,
-        object: &T,
-        id: &[u8],
-    ) -> OpStoreResult<()> {
-        if jj_lib::content_hash::blake2b_hash(object).as_slice() != id {
+    fn view_is_stored(&self, view: &View, id: &ViewId) -> bool {
+        std::fs::read(&self.file).is_ok_and(|file| view_is_stored_as(view, id, &file))
+    }
+
+    /// Moves the file into the op store when `valid`: the object, decoded from it, hashes to its ID.
+    fn publish(&self, valid: bool) -> OpStoreResult<()> {
+        if !valid {
             return Err(OpStoreError::Other(
                 format!(
                     "the daemon sent bytes that are not {}",
@@ -289,17 +318,23 @@ impl MotteOpStore {
             let (Ok(()), Ok(bytes)) = (written, hex::decode(&hex)) else {
                 continue;
             };
-            let hash = match kind {
-                "operations" => scratch
-                    .read_operation(&OperationId::new(bytes.clone()))
-                    .await
-                    .map(|o| jj_lib::content_hash::blake2b_hash(&o)),
-                _ => scratch
-                    .read_view(&ViewId::new(bytes.clone()))
-                    .await
-                    .map(|v| jj_lib::content_hash::blake2b_hash(&v)),
+            let valid = match kind {
+                "operations" => {
+                    let id = OperationId::new(bytes);
+                    scratch
+                        .read_operation(&id)
+                        .await
+                        .is_ok_and(|o| operation_has_id(&o, &id, scratch.root_operation_id()))
+                }
+                _ => {
+                    let id = ViewId::new(bytes);
+                    let view = scratch.read_view(&id).await;
+                    view.is_ok_and(|v| {
+                        std::fs::read(&file).is_ok_and(|f| view_is_stored_as(&v, &id, &f))
+                    })
+                }
             };
-            if hash.is_ok_and(|h| h.as_slice() == bytes) {
+            if valid {
                 let _ = std::fs::rename(&file, self.1.join(kind).join(&hex));
             }
         }
@@ -343,6 +378,35 @@ impl MotteOpStore {
             target: self.1.join(kind).join(hex),
             _dir: dir,
         }))
+    }
+
+    async fn view_is_valid(&self, view: &View, id: &ViewId) -> bool {
+        if view_has_id(view, id) {
+            return true;
+        }
+        let root = self.0.read_operation(self.0.root_operation_id()).await;
+        if root.is_ok_and(|op| op.view_id == *id) {
+            return true;
+        }
+        std::fs::read(self.1.join("views").join(id.hex()))
+            .is_ok_and(|file| view_is_stored_as(view, id, &file))
+    }
+
+    /// The daemon's copy of a local file that does not decode or does not hash to its ID. The local
+    /// file stays until `Scratch::publish` has checked the copy and renamed it over: it may be the
+    /// only copy of an operation that was never sent.
+    fn copy_of_damaged(&self, kind: &'static str, hex: &str) -> OpStoreResult<Scratch> {
+        let damaged = |why: &str| {
+            OpStoreError::Other(
+                format!(
+                    "{} is damaged and {why}",
+                    self.1.join(kind).join(hex).display()
+                )
+                .into(),
+            )
+        };
+        self.fetch(kind, hex)?
+            .ok_or_else(|| damaged("the daemon has no copy"))
     }
 
     /// Records on disk, before the operation file exists, that the operation is written and its
@@ -396,20 +460,29 @@ impl OpStore for MotteOpStore {
     }
     async fn read_view(&self, id: &ViewId) -> OpStoreResult<View> {
         let view = async {
-            match self.0.read_view(id).await {
-                Err(OpStoreError::ObjectNotFound { .. }) => self.prefetch().await,
-                other => return other,
+            let mut local = self.0.read_view(id).await;
+            if matches!(local, Err(OpStoreError::ObjectNotFound { .. })) {
+                self.prefetch().await;
+                local = self.0.read_view(id).await;
             }
-            match self.0.read_view(id).await {
-                Err(OpStoreError::ObjectNotFound { .. }) => {}
-                other => return other,
+            match local {
+                Ok(view) if self.view_is_valid(&view, id).await => Ok(view),
+                Err(OpStoreError::ObjectNotFound { .. }) => {
+                    let Some(scratch) = self.fetch("views", &id.hex())? else {
+                        return self.0.read_view(id).await;
+                    };
+                    let view = scratch.store.read_view(id).await?;
+                    scratch.publish(scratch.view_is_stored(&view, id))?;
+                    Ok(view)
+                }
+                Ok(_) | Err(OpStoreError::ReadObject { .. }) => {
+                    let scratch = self.copy_of_damaged("views", &id.hex())?;
+                    let view = scratch.store.read_view(id).await?;
+                    scratch.publish(scratch.view_is_stored(&view, id))?;
+                    Ok(view)
+                }
+                Err(e) => Err(e),
             }
-            let Some(scratch) = self.fetch("views", &id.hex())? else {
-                return self.0.read_view(id).await;
-            };
-            let view = scratch.store.read_view(id).await?;
-            scratch.publish(&view, id.as_bytes())?;
-            Ok(view)
         }
         .await?;
         self.4.note_view(
@@ -426,20 +499,34 @@ impl OpStore for MotteOpStore {
         self.0.write_view(contents).await
     }
     async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation> {
-        match self.0.read_operation(id).await {
-            Err(OpStoreError::ObjectNotFound { .. }) => self.prefetch().await,
-            other => return other,
+        let mut local = self.0.read_operation(id).await;
+        if matches!(local, Err(OpStoreError::ObjectNotFound { .. })) {
+            self.prefetch().await;
+            local = self.0.read_operation(id).await;
         }
-        match self.0.read_operation(id).await {
-            Err(OpStoreError::ObjectNotFound { .. }) => {}
-            other => return other,
+        match local {
+            Ok(op)
+                if id == self.root_operation_id()
+                    || operation_has_id(&op, id, self.root_operation_id()) =>
+            {
+                Ok(op)
+            }
+            Err(OpStoreError::ObjectNotFound { .. }) => {
+                let Some(scratch) = self.fetch("operations", &id.hex())? else {
+                    return self.0.read_operation(id).await;
+                };
+                let op = scratch.store.read_operation(id).await?;
+                scratch.publish(operation_has_id(&op, id, scratch.store.root_operation_id()))?;
+                Ok(op)
+            }
+            Ok(_) | Err(OpStoreError::ReadObject { .. }) => {
+                let scratch = self.copy_of_damaged("operations", &id.hex())?;
+                let op = scratch.store.read_operation(id).await?;
+                scratch.publish(operation_has_id(&op, id, scratch.store.root_operation_id()))?;
+                Ok(op)
+            }
+            Err(e) => Err(e),
         }
-        let Some(scratch) = self.fetch("operations", &id.hex())? else {
-            return self.0.read_operation(id).await;
-        };
-        let op = scratch.store.read_operation(id).await?;
-        scratch.publish(&op, id.as_bytes())?;
-        Ok(op)
     }
     async fn write_operation(&self, contents: &Operation) -> OpStoreResult<OperationId> {
         if self.4.ended.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1796,6 +1883,23 @@ mod closure_tests {
 mod ended_tests {
     use super::*;
 
+    /// Catches a check that rejects an operation of a repo from before the root operation: its file
+    /// has no parent, it reads with the root as parent, and its ID is the hash of the file's struct.
+    #[test]
+    fn an_operation_without_a_parent_on_disk_has_the_hash_of_that_struct() {
+        let root = OperationId::new(vec![0; 64]);
+        let bare = Operation::make_root(ViewId::new(vec![1; 64]));
+        let id = OperationId::new(jj_lib::content_hash::blake2b_hash(&bare).to_vec());
+        let mut read = bare.clone();
+        read.parents.push(root.clone());
+        assert!(operation_has_id(&read, &id, &root));
+        assert!(!operation_has_id(
+            &read,
+            &OperationId::new(vec![2; 64]),
+            &root
+        ));
+    }
+
     #[test]
     fn an_op_store_of_an_ended_command_writes_no_operation() {
         let (ctx, guard) = crate::context::begin();
@@ -1836,6 +1940,37 @@ mod ended_tests {
         op.parents = vec![store.root_operation_id().clone()];
         let written = pollster::block_on(store.write_operation(&op)).unwrap();
         assert_eq!(operation_id(&op), written);
+    }
+
+    /// Catches a check that fails a view file from before the migration of Git-tracking tags: it
+    /// reads as a migrated view, so it does not hash to its ID, and with no daemon it has no copy.
+    #[test]
+    fn a_view_file_in_the_format_before_the_tag_migration_is_read_without_a_daemon() {
+        use prost::Message as _;
+        let (_ctx, _guard) = crate::context::begin();
+        let dir = tempfile::tempdir().unwrap();
+        let ops = dir.path().join("op_store");
+        let root = RootOperationData {
+            root_commit_id: CommitId::from_bytes(&[0; 20]),
+        };
+        std::fs::create_dir_all(&ops).unwrap();
+        let store = MotteOpStore::init(&ops, root).unwrap();
+        let mut proto = jj_lib::protos::simple_op_store::View::default();
+        #[expect(deprecated)]
+        proto
+            .git_refs
+            .push(jj_lib::protos::simple_op_store::GitRef {
+                name: "refs/tags/v1".into(),
+                commit_id: vec![1; 20],
+                target: None,
+            });
+        let id = ViewId::new(vec![9; 64]);
+        let file = ops.join("views").join(id.hex());
+        std::fs::write(&file, proto.encode_to_vec()).unwrap();
+        let view = pollster::block_on(store.read_view(&id)).unwrap();
+        assert_eq!(view.remote_views.values().next().unwrap().tags.len(), 1);
+        std::fs::write(&file, b"").unwrap();
+        assert!(pollster::block_on(store.read_view(&id)).is_err());
     }
 
     #[test]
