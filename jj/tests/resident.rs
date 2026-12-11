@@ -166,6 +166,52 @@ fn a_config_flag_of_one_served_command_is_not_the_default_of_the_next() {
 }
 
 #[test]
+fn global_options_before_the_command_name_are_served() {
+    let (f, ws) = workspace();
+    let root = ws.mount.to_str().unwrap().to_owned();
+    let forms: [&[&str]; 4] = [
+        &[
+            "--color=never",
+            "log",
+            "--no-graph",
+            "-r",
+            "@",
+            "-T",
+            "\"x\"",
+        ],
+        &["--no-pager", "log", "--no-graph", "-r", "@", "-T", "\"x\""],
+        &[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-r",
+            "@",
+            "-T",
+            "\"x\"",
+        ],
+        &["-R", &root, "log", "--no-graph", "-r", "@", "-T", "\"x\""],
+    ];
+    for (i, form) in forms.iter().enumerate() {
+        assert_eq!(run(through_server(&f, &ws, form, &[])), (0, "x".to_owned()));
+        assert_eq!(served(&f), i as u64 + 1, "{form:?}");
+    }
+    let refused = [
+        "--config=ui.color=never",
+        "log",
+        "--no-graph",
+        "-r",
+        "@",
+        "-T",
+        "\"x\"",
+    ];
+    assert_eq!(
+        run(through_server(&f, &ws, &refused, &[])),
+        (0, "x".to_owned())
+    );
+    assert_eq!(served(&f), 4);
+}
+
+#[test]
 fn a_changed_environment_makes_the_client_run_the_command_itself() {
     let (f, ws) = workspace();
     run(through_server(&f, &ws, &["status"], &[]));

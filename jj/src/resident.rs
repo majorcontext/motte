@@ -77,17 +77,30 @@ struct Reply {
     exit: u8,
 }
 
-fn allowed(args: &[String]) -> bool {
+fn allowed(args: &[String], cwd: &Path) -> bool {
     let Some(rest) = args.get(1..) else {
         return false;
     };
-    if rest
-        .iter()
-        .any(|a| a == "--repository" || a.starts_with("--repository=") || a.starts_with("-R"))
-    {
+    if !repositories_name_this_workspace(rest, cwd) {
         return false;
     }
-    let words: Vec<&str> = rest.iter().take(2).map(String::as_str).collect();
+    let mut at = 0;
+    while let Some(arg) = rest.get(at).map(String::as_str) {
+        at += match arg {
+            "--ignore-working-copy" | "--quiet" | "--no-pager" => 1,
+            "--color" | "--at-op" | "--at-operation" | "-R" | "--repository" => 2,
+            _ if arg.starts_with("--color=")
+                || arg.starts_with("--at-op=")
+                || arg.starts_with("--at-operation=")
+                || arg.starts_with("--repository=")
+                || (arg.starts_with("-R") && arg.len() > 2) =>
+            {
+                1
+            }
+            _ => break,
+        };
+    }
+    let words: Vec<&str> = rest.iter().skip(at).take(2).map(String::as_str).collect();
     matches!(
         words.as_slice(),
         ["log" | "diff" | "status" | "st" | "show", ..]
@@ -95,6 +108,35 @@ fn allowed(args: &[String]) -> bool {
             | ["bookmark", "list" | "l", ..]
             | ["op", "log", ..]
     )
+}
+
+/// An option that names a repository is served only when it names the workspace of the working
+/// directory, so that the command runs on the workspace that the server holds.
+fn repositories_name_this_workspace(rest: &[String], cwd: &Path) -> bool {
+    let grouped = |a: &String| {
+        a.starts_with('-') && !a.starts_with("--") && !a.starts_with("-R") && a[1..].contains('R')
+    };
+    if rest.iter().any(|a| grouped(a) || a.starts_with("-R=")) {
+        return false;
+    }
+    let mut named = rest.iter().enumerate().filter_map(|(i, a)| {
+        if a == "--repository" || a == "-R" {
+            Some(rest.get(i + 1).map(String::as_str))
+        } else if let Some(v) = a.strip_prefix("--repository=") {
+            Some(Some(v))
+        } else {
+            a.strip_prefix("-R").map(Some)
+        }
+    });
+    let Some(first) = named.next() else {
+        return true;
+    };
+    let Some(root) = workspace_root(cwd).and_then(|r| std::fs::canonicalize(r).ok()) else {
+        return false;
+    };
+    std::iter::once(first)
+        .chain(named)
+        .all(|v| v.is_some_and(|v| std::fs::canonicalize(cwd.join(v)).is_ok_and(|p| p == root)))
 }
 
 fn workspace_root(cwd: &Path) -> Option<PathBuf> {
@@ -313,10 +355,10 @@ pub fn try_client() -> Option<u8> {
         .map(OsString::into_string)
         .collect::<Result<_, _>>()
         .ok()?;
-    if !allowed(&args) || terminal_on_stdio() {
+    let cwd = std::env::current_dir().ok()?;
+    if !allowed(&args, &cwd) || terminal_on_stdio() {
         return None;
     }
-    let cwd = std::env::current_dir().ok()?;
     let root = workspace_root(&cwd)?;
     let dir = socket_dir()?;
     let name = short_hash(std::os::unix::ffi::OsStrExt::as_bytes(root.as_os_str()));
@@ -661,7 +703,7 @@ fn serve_one(
     let cwd = PathBuf::from(&request.cwd);
     let fits = request.build == limits.exe
         && request.env == limits.env
-        && allowed(&request.args)
+        && allowed(&request.args, &cwd)
         && workspace_root(&cwd).as_deref() == Some(root)
         && !stale();
     if !fits {
@@ -849,6 +891,11 @@ mod tests {
 
     #[test]
     fn the_allow_list_holds_the_first_phase_commands_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".jj")).unwrap();
+        let cwd = dir.path();
+        let root = cwd.to_str().unwrap();
+        let allowed = |words: &[&str]| allowed(&args(words), cwd);
         for ok in [
             &["log"][..],
             &["st"],
@@ -856,20 +903,40 @@ mod tests {
             &["file", "show", "a"],
             &["bookmark", "list"],
             &["op", "log"],
+            &["--color=never", "log"],
+            &["--color", "never", "log"],
+            &["--no-pager", "status"],
+            &["--quiet", "--ignore-working-copy", "diff"],
+            &["--at-op", "@", "log"],
+            &["--at-operation=@", "log"],
+            &["-R", ".", "diff"],
+            &["--repository", root, "status"],
+            &["--repository=.", "log"],
+            &["log", "-R", root],
+            &["-R.", "log"],
         ] {
-            assert!(allowed(&args(ok)), "{ok:?}");
+            assert!(allowed(ok), "{ok:?}");
         }
         for no in [
             &[][..],
             &["new"],
             &["file", "list"],
             &["bookmark", "set", "a"],
-            &["--color", "never", "log"],
-            &["log", "-R", "x"],
-            &["log", "--repository=x"],
             &["op", "restore", "x"],
+            &["--config=ui.paginate=never", "log"],
+            &["--config-file", "x", "log"],
+            &["--debug", "log"],
+            &["--color"],
+            &["--color=never"],
+            &["-R", "/", "log"],
+            &["log", "-R", "x"],
+            &["diff", "-sR/x"],
+            &["-R=.", "log"],
+            &["log", "--repository=x"],
+            &["-R", "log"],
+            &["--unknown", "log"],
         ] {
-            assert!(!allowed(&args(no)), "{no:?}");
+            assert!(!allowed(no), "{no:?}");
         }
     }
 

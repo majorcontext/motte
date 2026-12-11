@@ -1210,7 +1210,7 @@ A resident server runs the commands of one workspace in one process, so that a c
 
 The client goes through the server only when all of these hold; otherwise it runs the command itself, and the result is the same as without the server:
 
-- the arguments are in the allow-list: `log`, `diff`, `status` (`st`), `show`, `file show`, `bookmark list` (`bookmark l`) and `op log`, as the first words, and no argument is `--repository`, starts with `--repository=` or starts with `-R`;
+- the arguments are in the allow-list: `log`, `diff`, `status` (`st`), `show`, `file show`, `bookmark list` (`bookmark l`) and `op log`, as the first words after the options that precede the name, and every option that names a repository (`-R`, `--repository`) names the workspace of the current directory. The options that may precede the name are `--color`, `--quiet`, `--no-pager`, `--ignore-working-copy`, `--at-operation` (`--at-op`) and the repository options. Any other option before the name, such as `--config`, `--config-file` and `--debug`, makes the client run the command itself;
 - no standard file is a terminal, `/dev/tty` cannot be opened, and `COMPLETE` is not set or is empty;
 - the current directory is in a workspace, whose root is the nearest directory with a `.jj` directory;
 - a socket of that workspace exists in the directory `MOTTE_JJ_SERVER_DIR`, else `motte-jj` in `XDG_RUNTIME_DIR`, else `/tmp/motte-jj-` and the user id, which the client creates with mode `0700` and which must be owned by the user with no group or other permission, and the server answers within 20 ms, counted from the start of the connection;
