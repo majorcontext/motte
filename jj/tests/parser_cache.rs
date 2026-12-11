@@ -54,3 +54,48 @@ fn the_usage_of_a_kept_parser_names_the_program_of_the_current_command() {
         "{second}"
     );
 }
+
+#[test]
+fn a_version_request_does_not_stop_the_next_parse() {
+    let slot = BuiltApp::new();
+    let strict = |c: Command| c.arg_required_else_help(true).subcommand_required(true);
+    let one = |a: &[&str]| slot.parse(&app("x").version("1"), strict, &words(a));
+    let err = one(&["t", "--version"]).unwrap_err();
+    assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+    assert_eq!(one(&["t", "x"]).unwrap().subcommand_name(), Some("x"));
+    assert!(one(&["t", "-v"]).is_err());
+}
+
+#[test]
+fn a_count_of_the_early_help_flag_starts_at_zero_for_each_parse() {
+    let slot = BuiltApp::new();
+    let early = |c: Command| {
+        c.disable_version_flag(true)
+            .disable_help_flag(true)
+            .arg(
+                Arg::new("help")
+                    .short('h')
+                    .long("help")
+                    .global(true)
+                    .action(ArgAction::Count),
+            )
+            .ignore_errors(true)
+    };
+    let one = |a: &[&str]| slot.parse(&app("x"), early, &words(a)).unwrap();
+    assert_eq!(one(&["t", "-hh", "x"]).get_count("help"), 2);
+    assert_eq!(one(&["t", "x", "--help", "--bogus"]).get_count("help"), 1);
+    assert_eq!(one(&["t", "x"]).get_count("help"), 0);
+    assert!(one(&["t", "-h", "--version"]).get_count("help") == 1);
+}
+
+#[test]
+fn an_external_name_does_not_make_the_next_parse_name_a_command() {
+    let slot = BuiltApp::new();
+    let probe = |c: Command| c.allow_external_subcommands(true).ignore_errors(true);
+    let one = |a: &[&str]| slot.parse(&app("x"), probe, &words(a)).unwrap();
+    assert_eq!(
+        one(&["t", "elsewhere"]).subcommand_name(),
+        Some("elsewhere")
+    );
+    assert_eq!(one(&["t"]).subcommand_name(), None);
+}
