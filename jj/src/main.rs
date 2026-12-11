@@ -14,6 +14,7 @@ mod native_check;
 mod native_delete;
 mod native_fetch;
 mod native_push;
+mod pre_push;
 mod publish_cmd;
 mod push;
 mod push_git;

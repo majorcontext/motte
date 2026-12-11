@@ -1109,3 +1109,82 @@ fn walks_of_two_roots_ask_for_their_own_trees() {
     }
     assert_eq!(f.daemon.ops("trees"), 2);
 }
+
+/// Sets `motte.pre-push` in the repo config to a script made of `body` and returns its marker
+/// file, which the script fills when the body writes to `$MARK`.
+fn hook(f: &Fixture, ws: &Workspace, body: &str) -> std::path::PathBuf {
+    let mark = ws.mount.join("..").join("pre-push-mark");
+    let script = ws.mount.join("hook.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nMARK='{}'\n{body}\n", mark.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let key = r#"["hook.sh"]"#;
+    f.jj(
+        &ws.mount,
+        &["config", "set", "--repo", "motte.pre-push", key],
+    );
+    mark
+}
+
+/// Catches a push that sends before the hook ran, a hook that gets arguments or the wrong
+/// directory, and a failing hook that does not stop the push.
+#[test]
+fn a_pre_push_hook_runs_first_in_the_root_with_no_arguments_and_a_failure_sends_nothing() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = native(&f);
+    bookmark(&f, &ws, "feature", "one");
+    let mark = hook(&f, &ws, "echo \"$# $(pwd)\" > \"$MARK\"; exit 3");
+    f.daemon.state.lock().unwrap().log.clear();
+    let (_, text, outcome) = run(&f, &ws, &["motte", "push", "-b", "feature"]);
+    assert_eq!(outcome, "refused", "{text}");
+    assert!(text.contains("pre-push failed"), "{text}");
+    let seen = std::fs::read_to_string(&mark).unwrap();
+    let root = ws.mount.canonicalize().unwrap();
+    assert_eq!(seen.trim(), format!("0 {}", root.display()));
+    let log = ops(&f);
+    assert!(
+        !log.iter()
+            .any(|o| o == "swapref" || o == "refs" || o == "has"),
+        "a push went on after the hook failed: {log:?}"
+    );
+}
+
+/// Catches a hook that is read once per workspace instead of from the repo that `-R` names, and
+/// a push at another operation that a hook cannot judge.
+#[test]
+fn a_pre_push_hook_follows_the_named_repo_and_refuses_a_push_at_another_operation() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = native(&f);
+    bookmark(&f, &ws, "feature", "one");
+    let mark = hook(&f, &ws, "echo ran > \"$MARK\"");
+    let root = ws.mount.to_str().unwrap();
+    let (ok, text) = f.jj_try(
+        f.dir.path(),
+        &["-R", root, "--at-op", "@", "motte", "push", "-b", "feature"],
+        &[],
+    );
+    assert!(!ok && text.contains("another operation"), "{text}");
+    assert!(!mark.exists(), "the hook ran for a refused push");
+    let (_, text, outcome) = run(&f, &ws, &["-R", root, "motte", "push", "-b", "feature"]);
+    assert_eq!(outcome, "ok", "{text}");
+    assert!(mark.exists(), "the hook of the named repo did not run");
+}
+
+/// Catches a configured hook whose program is missing that is skipped instead of refused.
+#[test]
+fn a_pre_push_hook_that_cannot_start_refuses_the_push() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = native(&f);
+    bookmark(&f, &ws, "feature", "one");
+    let key = r#"["missing-hook"]"#;
+    f.jj(
+        &ws.mount,
+        &["config", "set", "--repo", "motte.pre-push", key],
+    );
+    let (_, text, outcome) = run(&f, &ws, &["motte", "push", "-b", "feature"]);
+    assert_eq!(outcome, "refused", "{text}");
+    assert!(text.contains("failed to start"), "{text}");
+}

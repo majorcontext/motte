@@ -156,6 +156,7 @@ async fn push(ui: &mut Ui, helper: &CommandHelper, args: &PushArgs) -> Result<()
         ));
     }
     let mut ws = helper.workspace_helper(ui).await?;
+    crate::pre_push::run(helper, ws.workspace_root())?;
     if let Some(native) =
         repo_config::native(helper.settings()).map_err(|e| Fail::new(Outcome::Refused, e))?
     {
