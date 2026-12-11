@@ -277,6 +277,10 @@ func TestPerfJJSnapshotCommandsOverARealDaemon(t *testing.T) {
 	mustf(t, os.Mkdir(servers, 0o700), "server dir")
 	t.Cleanup(func() {
 		pids, _ := filepath.Glob(filepath.Join(servers, "*.pid"))
+		for _, k := range []string{"off", "on"} {
+			x, _ := filepath.Glob(filepath.Join(servers+"-keep-"+k, "*.pid"))
+			pids = append(pids, x...)
+		}
 		for _, p := range pids {
 			var pid int
 			if b, err := os.ReadFile(p); err == nil {
@@ -392,6 +396,51 @@ func TestPerfJJSnapshotCommandsOverARealDaemon(t *testing.T) {
 				say("%-8s %-6s %-7s %9v %9v  %s", strings.Join(args[:min(len(args), 2)], " "), mode, treeState, percentile(walls, 0.5).Round(10*time.Microsecond), percentile(walls, 0.9).Round(10*time.Microsecond), strings.Join(ops, "; "))
 			}
 		}
+	}
+	for f := range 10 {
+		p := filepath.Join(ws, "d00", fmt.Sprintf("f%03d", f))
+		mustf(t, os.WriteFile(p, []byte(fmt.Sprintf("file 0 %d\n", f)), 0o644), "restore a file")
+	}
+	runJJ(false, "status")
+	for _, k := range []string{"off", "on"} {
+		mustf(t, os.MkdirAll(servers+"-keep-"+k, 0o700), "keep server dir")
+	}
+	keepRun := func(keep string, args ...string) time.Duration {
+		c := testcount.Command(t, jj, append(append([]string(nil), args...), "--color=never")...)
+		c.Dir = ws
+		c.Env = append(os.Environ(), "JJ_CONFIG="+cfg, "MOTTE_JJ_SERVER=eager", "MOTTE_JJ_SERVER_DIR="+servers+"-keep-"+keep, "MOTTE_JJ_SERVER_IDLE_SECS=600", "MOTTE_JJ_KEEP="+keep)
+		start := time.Now()
+		out, err := c.CombinedOutput()
+		d := time.Since(start)
+		mustf(t, err, "jj keep pair: "+string(out))
+		return d
+	}
+	for _, args := range [][]string{{"log", "--no-graph", "-T", "commit_id"}, {"log", "--ignore-working-copy", "--no-graph", "-T", "commit_id"}, {"status"}} {
+		for range 6 {
+			keepRun("off", args...)
+			keepRun("on", args...)
+		}
+		walls := map[string][]time.Duration{}
+		var diffs []time.Duration
+		for i := range 4 * runs {
+			first, second := "off", "on"
+			if i%2 == 1 {
+				first, second = "on", "off"
+			}
+			a := keepRun(first, args...)
+			b := keepRun(second, args...)
+			walls[first] = append(walls[first], a)
+			walls[second] = append(walls[second], b)
+			if first == "off" {
+				diffs = append(diffs, a-b)
+			} else {
+				diffs = append(diffs, b-a)
+			}
+		}
+		say("keep pair %-28s off p50 %v p90 %v  on p50 %v p90 %v  paired off-on p50 %v p25 %v p75 %v (%d pairs, alternating, one job)", strings.Join(args[:min(len(args), 2)], " "),
+			percentile(walls["off"], 0.5).Round(10*time.Microsecond), percentile(walls["off"], 0.9).Round(10*time.Microsecond),
+			percentile(walls["on"], 0.5).Round(10*time.Microsecond), percentile(walls["on"], 0.9).Round(10*time.Microsecond),
+			percentile(diffs, 0.5).Round(10*time.Microsecond), percentile(diffs, 0.25).Round(10*time.Microsecond), percentile(diffs, 0.75).Round(10*time.Microsecond), len(diffs))
 	}
 	if path := os.Getenv("GITHUB_STEP_SUMMARY"); path != "" {
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644)

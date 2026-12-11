@@ -4,6 +4,7 @@ pub mod changes;
 pub mod context;
 pub mod ctl;
 pub mod head_index;
+pub mod keep;
 pub mod process_env;
 pub mod read_pool;
 pub mod resident;

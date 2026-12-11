@@ -1562,3 +1562,130 @@ fn a_changed_snapshot_after_the_fold_is_recorded_sends_since_and_scans() {
     assert!(st.contains("M a") && st.contains("M b"), "{st}");
     assert_eq!(sinces(&f), [false, true]);
 }
+
+fn daemon_with(workspace: &str, objects: &[(&gix::ObjectId, &[u8])]) -> FakeDaemon {
+    let d = FakeDaemon::full();
+    {
+        let mut st = d.state.lock().unwrap();
+        st.workspace = workspace.to_owned();
+        for (id, data) in objects {
+            st.objects
+                .insert(id.to_string(), ("blob".into(), data.to_vec()));
+        }
+    }
+    d
+}
+
+#[test]
+fn a_kept_identity_is_asked_of_the_daemon_once_and_asked_again_after_a_rebind() {
+    let d = daemon_with("w1", &[]);
+    let c = CtlClient::new(d.path());
+    assert_eq!(c.whoami().unwrap().as_deref(), Some("w1"));
+    assert_eq!(
+        CtlClient::new(d.path()).whoami().unwrap().as_deref(),
+        Some("w1")
+    );
+    assert_eq!(d.ops("whoami"), 1);
+    c.rebind(1).unwrap();
+    d.state.lock().unwrap().workspace = "w2".into();
+    assert_eq!(c.whoami().unwrap().as_deref(), Some("w2"));
+    assert_eq!(d.ops("whoami"), 2);
+}
+
+#[test]
+fn an_error_of_any_call_drops_the_kept_answers_and_a_missing_object_keeps_them() {
+    let id = hash_object(Kind::Blob, b"kept");
+    let d = daemon_with("w1", &[(&id, b"kept")]);
+    let c = CtlClient::new(d.path());
+    c.whoami().unwrap();
+    c.get(&id).unwrap();
+    assert!(c.get(&hash_object(Kind::Blob, b"absent")).is_err());
+    c.whoami().unwrap();
+    c.get(&id).unwrap();
+    assert_eq!((d.ops("whoami"), d.ops("get")), (1, 2));
+    d.state
+        .lock()
+        .unwrap()
+        .failing
+        .insert("refs".into(), "vcs_internal".into());
+    assert!(c.refs().is_err());
+    c.whoami().unwrap();
+    c.get(&id).unwrap();
+    assert_eq!((d.ops("whoami"), d.ops("get")), (2, 3));
+}
+
+#[test]
+fn bytes_that_do_not_hash_to_the_id_drop_what_was_kept() {
+    let id = hash_object(Kind::Blob, b"kept");
+    let bad = hash_object(Kind::Blob, b"wanted");
+    let d = daemon_with("w1", &[(&id, b"kept")]);
+    d.state
+        .lock()
+        .unwrap()
+        .objects
+        .insert(bad.to_string(), ("blob".into(), b"other".to_vec()));
+    let c = CtlClient::new(d.path());
+    c.get(&id).unwrap();
+    assert!(c.get(&bad).is_err());
+    c.get(&id).unwrap();
+    assert_eq!(d.ops("get"), 3);
+}
+
+#[test]
+fn a_socket_replaced_under_an_open_connection_never_gets_the_answers_of_the_old_one() {
+    let only_a = hash_object(Kind::Blob, b"only a");
+    let a = daemon_with("wa", &[(&only_a, b"only a")]);
+    let b = daemon_with("wb", &[]);
+    let c = CtlClient::new(a.path());
+    assert_eq!(c.whoami().unwrap().as_deref(), Some("wa"));
+    std::fs::remove_file(a.path()).unwrap();
+    std::fs::rename(b.path(), a.path()).unwrap();
+    assert_eq!(c.get(&only_a).unwrap().1, b"only a");
+    let fresh = CtlClient::new(a.path());
+    assert!(matches!(
+        fresh.get(&only_a).unwrap_err(),
+        motte_jj::ctl::StoreError::NotFound(_)
+    ));
+    assert_eq!(fresh.whoami().unwrap().as_deref(), Some("wb"));
+}
+
+#[test]
+fn an_object_that_a_read_got_is_kept_for_the_next_command_and_not_for_another_daemon() {
+    let id = hash_object(Kind::Blob, b"shared");
+    let one = daemon_with("w1", &[(&id, b"shared")]);
+    let other = daemon_with("w2", &[(&id, b"shared")]);
+    let c = CtlClient::new(one.path());
+    assert_eq!(c.get(&id).unwrap().1, b"shared");
+    assert_eq!(CtlClient::new(one.path()).get(&id).unwrap().1, b"shared");
+    assert_eq!(one.ops("get"), 1);
+    assert_eq!(CtlClient::new(other.path()).get(&id).unwrap().1, b"shared");
+    assert_eq!(
+        other.ops("get"),
+        1,
+        "the first daemon's entry does not answer for another"
+    );
+}
+
+#[test]
+fn a_read_that_fails_or_finds_nothing_keeps_no_entry() {
+    let id = hash_object(Kind::Blob, b"late");
+    let d = daemon_with("w1", &[(&id, b"late")]);
+    d.state.lock().unwrap().stall_op = Some(("get".into(), 400));
+    let ctx = CtlClient::new(d.path()).context().clone();
+    let quick = CtlClient::speculative_in(ctx, d.path(), std::time::Duration::from_millis(50));
+    assert!(quick.get(&id).is_err());
+    let c = CtlClient::new(d.path());
+    assert_eq!(c.get(&id).unwrap().1, b"late");
+    let asked = d.ops("get");
+    assert!(
+        asked >= 2,
+        "the cut read left nothing to serve the next one"
+    );
+    assert_eq!(c.get(&id).unwrap().1, b"late");
+    assert_eq!(d.ops("get"), asked, "the complete read is kept");
+    let missing = hash_object(Kind::Blob, b"absent");
+    let before = d.ops("get");
+    assert!(c.get(&missing).is_err());
+    assert!(c.get(&missing).is_err());
+    assert_eq!(d.ops("get"), before + 2);
+}
