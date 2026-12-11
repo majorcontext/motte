@@ -4,10 +4,10 @@ package lower
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -123,10 +123,11 @@ func (r *tracer) saw(op string, node, fh uint64, offset func(uint64) bool) bool 
 
 func mountMinor(t *testing.T, mnt string) uint32 {
 	t.Helper()
-	real, err := filepath.EvalSymlinks(mnt)
+	parent, err := filepath.EvalSymlinks(filepath.Dir(mnt))
 	if err != nil {
 		t.Fatal(err)
 	}
+	real := filepath.Join(parent, filepath.Base(mnt))
 	info, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
 		t.Fatal(err)
@@ -163,23 +164,26 @@ func readRaw(path string) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
-// watchdog aborts the connection of the mount at mnt from a process of its own after a minute, because a process that
-// froze in a stop-the-world cannot abort itself. The control file is named by the device number of the mount root. The
-// returned function aborts the connection at once.
+func abortConn(path string) error {
+	fd, err := unix.Open(path, unix.O_WRONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	_, err = unix.Write(fd, []byte("1"))
+	return errors.Join(err, unix.Close(fd))
+}
+
+// watchdog aborts the connection of the mount at mnt after a minute, from a timer of this process. It starts no
+// process: a fork that waits for its child to exec stops the world, the child waits for a server of this process
+// when it closes a descriptor of the mount, and the servers wait for the world. The control file is named by the
+// device number of the mount root. The returned function aborts the connection at once.
 func watchdog(t *testing.T, mnt string) (abort func()) {
 	t.Helper()
 	path := fmt.Sprintf("/sys/fs/fuse/connections/%d/abort", mountMinor(t, mnt))
-	sh := exec.Command("sh", "-c", `sleep 60 && echo 1 > "$1"`, "sh", path)
-	sh.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := sh.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = syscall.Kill(-sh.Process.Pid, syscall.SIGKILL)
-		go func() { _ = sh.Wait() }()
-	})
+	timer := time.AfterFunc(time.Minute, func() { _ = abortConn(path) }) //lint:allow wallclock a hung mount has no event to wait for
+	t.Cleanup(func() { timer.Stop() })
 	return func() {
-		if err := os.WriteFile(path, []byte("1"), 0o200); err != nil {
+		if err := abortConn(path); err != nil {
 			t.Errorf("abort: %v", err)
 		}
 	}
