@@ -227,6 +227,8 @@ pub struct CommandContext {
     pub(crate) trace: OnceLock<State>,
     pub(crate) marks: Mutex<BTreeMap<&'static str, std::time::Instant>>,
     pub(crate) sockets: Mutex<BTreeMap<PathBuf, PathBuf>>,
+    pub(crate) bindings: Mutex<BTreeMap<PathBuf, crate::ctl::Binding>>,
+    pub(crate) probes: Mutex<BTreeMap<PathBuf, crate::ctl::Conn>>,
     pub abandoned: AtomicBool,
     pub(crate) ended: AtomicBool,
     pub(crate) closed: AtomicBool,

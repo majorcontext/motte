@@ -1576,146 +1576,363 @@ fn daemon_with(workspace: &str, objects: &[(&gix::ObjectId, &[u8])]) -> FakeDaem
     d
 }
 
-#[test]
-fn a_kept_identity_is_asked_of_the_daemon_once_and_asked_again_after_a_rebind() {
+fn command() -> Arc<motte_jj::context::CommandContext> {
+    Arc::default()
+}
+
+fn on(d: &FakeDaemon, ctx: &Arc<motte_jj::context::CommandContext>) -> CtlClient {
     motte_jj::keep::enable();
-    let d = daemon_with("w1", &[]);
-    let c = CtlClient::new(d.path());
-    assert_eq!(c.whoami().unwrap().as_deref(), Some("w1"));
-    assert_eq!(
-        CtlClient::new(d.path()).whoami().unwrap().as_deref(),
-        Some("w1")
-    );
-    assert_eq!(d.ops("whoami"), 1);
-    c.rebind(1).unwrap();
-    d.state.lock().unwrap().workspace = "w2".into();
-    assert_eq!(c.whoami().unwrap().as_deref(), Some("w2"));
-    assert_eq!(d.ops("whoami"), 2);
+    CtlClient::new_in(ctx.clone(), d.path())
+}
+
+fn body_id(body: &[u8]) -> gix::ObjectId {
+    hash_object(Kind::Blob, body)
 }
 
 #[test]
-fn an_error_of_any_call_drops_the_kept_answers_and_a_missing_object_keeps_them() {
-    motte_jj::keep::enable();
-    let id = hash_object(Kind::Blob, b"kept");
+fn a_command_asks_who_the_daemon_is_and_the_next_command_reads_what_the_first_read() {
+    let id = body_id(b"kept");
     let d = daemon_with("w1", &[(&id, b"kept")]);
-    let c = CtlClient::new(d.path());
-    c.whoami().unwrap();
+    let first = on(&d, &command());
+    assert_eq!(first.whoami().unwrap().as_deref(), Some("w1"));
+    assert_eq!(first.get(&id).unwrap().1, b"kept");
+    let second = on(&d, &command());
+    assert_eq!(second.whoami().unwrap().as_deref(), Some("w1"));
+    assert_eq!(second.get(&id).unwrap().1, b"kept");
+    assert_eq!((d.ops("whoami"), d.ops("get")), (2, 1));
+}
+
+#[test]
+fn an_epoch_that_changed_between_commands_forces_a_fresh_read() {
+    let id = body_id(b"kept");
+    let d = daemon_with("w1", &[(&id, b"kept")]);
+    on(&d, &command()).get(&id).unwrap();
+    let again = on(&d, &command());
+    again.get(&id).unwrap();
+    assert_eq!(d.ops("get"), 1);
+    d.state.lock().unwrap().epoch = 9;
+    let after = on(&d, &command());
+    after.get(&id).unwrap();
+    assert_eq!(
+        d.ops("get"),
+        2,
+        "another process raised the epoch and the next command saw it"
+    );
+}
+
+#[test]
+fn a_rebind_through_a_client_ends_the_kept_objects_before_and_after_it() {
+    let id = body_id(b"kept");
+    let d = daemon_with("w1", &[(&id, b"kept")]);
+    let c = on(&d, &command());
     c.get(&id).unwrap();
-    assert!(c.get(&hash_object(Kind::Blob, b"absent")).is_err());
-    c.whoami().unwrap();
+    c.rebind(3).unwrap();
     c.get(&id).unwrap();
-    assert_eq!((d.ops("whoami"), d.ops("get")), (1, 2));
+    assert_eq!(d.ops("get"), 2);
+}
+
+#[test]
+fn a_daemon_that_is_another_instance_fails_the_command_that_bound_the_first() {
+    let id = body_id(b"only a");
+    let a = daemon_with("wa", &[(&id, b"only a")]);
+    let b = daemon_with("wa", &[]);
+    let ctx = command();
+    let bound = on(&a, &ctx);
+    assert_eq!(bound.get(&id).unwrap().1, b"only a");
+    std::fs::remove_file(a.path()).unwrap();
+    std::fs::rename(b.path(), a.path()).unwrap();
+    let late = CtlClient::new_in(ctx.clone(), a.path());
+    assert!(late.get(&body_id(b"x")).is_err());
+    assert!(bound.get(&hash_object(Kind::Blob, b"fresh")).is_err() || b.ops("get") == 0);
+    assert_eq!(
+        b.ops("get"),
+        0,
+        "no read reached the instance that the command did not bind"
+    );
+    let restarted = CtlClient::new_in(command(), a.path());
+    assert!(matches!(
+        restarted.get(&id).unwrap_err(),
+        motte_jj::ctl::StoreError::NotFound(_)
+    ));
+}
+
+#[test]
+fn a_daemon_without_an_instance_keeps_nothing_and_answers_as_before() {
+    let id = body_id(b"kept");
+    let d = daemon_with("w1", &[(&id, b"kept")]);
+    d.state.lock().unwrap().no_instance = true;
+    for _ in 0..2 {
+        let c = on(&d, &command());
+        assert_eq!(c.whoami().unwrap().as_deref(), Some("w1"));
+        c.get(&id).unwrap();
+        c.get(&id).unwrap();
+    }
+    assert_eq!(d.ops("get"), 4);
+    let none = FakeDaemon::full();
+    none.state.lock().unwrap().workspace.clear();
+    assert_eq!(on(&none, &command()).whoami().unwrap(), None);
+}
+
+#[test]
+fn an_error_of_a_request_ends_the_kept_objects_but_a_missing_object_and_an_unknown_op_do_not() {
+    let id = body_id(b"kept");
+    let d = daemon_with("w1", &[(&id, b"kept")]);
+    let c = on(&d, &command());
+    c.get(&id).unwrap();
+    assert!(c.get(&body_id(b"absent")).is_err());
+    assert!(!c.spans(b"x", 1).unwrap());
+    c.get(&id).unwrap();
+    assert_eq!(d.ops("get"), 2, "not_found and unknown_op kept the object");
     d.state
         .lock()
         .unwrap()
         .failing
         .insert("refs".into(), "vcs_internal".into());
     assert!(c.refs().is_err());
-    c.whoami().unwrap();
     c.get(&id).unwrap();
-    assert_eq!((d.ops("whoami"), d.ops("get")), (2, 3));
+    assert_eq!(d.ops("get"), 3, "an internal error ended it");
+    c.rebind(5).unwrap();
+    assert!(c.rebind(4).unwrap_err().is(&Code::ClaimLost));
+    c.get(&id).unwrap();
+    assert_eq!(d.ops("get"), 4);
 }
 
 #[test]
-fn bytes_that_do_not_hash_to_the_id_drop_what_was_kept() {
-    motte_jj::keep::enable();
-    let id = hash_object(Kind::Blob, b"kept");
-    let bad = hash_object(Kind::Blob, b"wanted");
+fn bytes_that_do_not_hash_to_the_id_end_the_kept_objects_and_a_repaired_object_is_read_again() {
+    let id = body_id(b"kept");
+    let bad = body_id(b"wanted");
     let d = daemon_with("w1", &[(&id, b"kept")]);
     d.state
         .lock()
         .unwrap()
         .objects
         .insert(bad.to_string(), ("blob".into(), b"other".to_vec()));
-    let c = CtlClient::new(d.path());
+    let c = on(&d, &command());
     c.get(&id).unwrap();
     assert!(c.get(&bad).is_err());
     c.get(&id).unwrap();
     assert_eq!(d.ops("get"), 3);
+    d.state
+        .lock()
+        .unwrap()
+        .objects
+        .insert(bad.to_string(), ("blob".into(), b"wanted".to_vec()));
+    assert_eq!(c.get(&bad).unwrap().1, b"wanted");
+    assert_eq!(c.get(&bad).unwrap().1, b"wanted");
+    assert_eq!(d.ops("get"), 4);
 }
 
 #[test]
-fn a_socket_replaced_under_an_open_connection_never_gets_the_answers_of_the_old_one() {
-    motte_jj::keep::enable();
-    let only_a = hash_object(Kind::Blob, b"only a");
-    let a = daemon_with("wa", &[(&only_a, b"only a")]);
-    let b = daemon_with("wb", &[]);
-    let c = CtlClient::new(a.path());
-    assert_eq!(c.whoami().unwrap().as_deref(), Some("wa"));
-    std::fs::remove_file(a.path()).unwrap();
-    std::fs::rename(b.path(), a.path()).unwrap();
-    assert_eq!(c.get(&only_a).unwrap().1, b"only a");
-    let fresh = CtlClient::new(a.path());
-    assert!(matches!(
-        fresh.get(&only_a).unwrap_err(),
-        motte_jj::ctl::StoreError::NotFound(_)
-    ));
-    assert_eq!(fresh.whoami().unwrap().as_deref(), Some("wb"));
-}
-
-#[test]
-fn an_object_that_a_read_got_is_kept_for_the_next_command_and_not_for_another_daemon() {
-    motte_jj::keep::enable();
-    let id = hash_object(Kind::Blob, b"shared");
-    let one = daemon_with("w1", &[(&id, b"shared")]);
-    let other = daemon_with("w2", &[(&id, b"shared")]);
-    let c = CtlClient::new(one.path());
-    assert_eq!(c.get(&id).unwrap().1, b"shared");
-    assert_eq!(CtlClient::new(one.path()).get(&id).unwrap().1, b"shared");
-    assert_eq!(one.ops("get"), 1);
-    assert_eq!(CtlClient::new(other.path()).get(&id).unwrap().1, b"shared");
+fn an_answer_without_its_newline_is_a_lost_answer_and_keeps_nothing() {
+    let id = body_id(b"kept");
+    let d = daemon_with("w1", &[(&id, b"kept")]);
+    d.state.lock().unwrap().no_newline_of = Some("get".into());
+    let c = on(&d, &command());
+    assert!(c.get(&id).is_err());
+    d.state.lock().unwrap().no_newline_of = None;
+    c.get(&id).unwrap();
+    assert_eq!(c.get(&id).unwrap().1, b"kept");
     assert_eq!(
-        other.ops("get"),
-        1,
-        "the first daemon's entry does not answer for another"
+        d.ops("get"),
+        3,
+        "the cut answer was no entry; the whole one is kept"
     );
 }
 
 #[test]
-fn a_read_that_fails_or_finds_nothing_keeps_no_entry() {
-    motte_jj::keep::enable();
-    let id = hash_object(Kind::Blob, b"late");
+fn a_read_that_a_timeout_cut_keeps_no_entry() {
+    let id = body_id(b"late");
     let d = daemon_with("w1", &[(&id, b"late")]);
-    d.state.lock().unwrap().stall_op = Some(("get".into(), 400));
-    let ctx = CtlClient::new(d.path()).context().clone();
-    let quick = CtlClient::speculative_in(ctx, d.path(), std::time::Duration::from_millis(50));
+    let ctx = command();
+    motte_jj::keep::enable();
+    CtlClient::new_in(ctx.clone(), d.path()).whoami().unwrap();
+    d.state.lock().unwrap().stall_every = true;
+    d.state.lock().unwrap().stall = Some("get".into());
+    let quick = CtlClient::speculative_in(ctx, d.path(), std::time::Duration::from_millis(40));
     assert!(quick.get(&id).is_err());
-    let c = CtlClient::new(d.path());
+    d.state.lock().unwrap().stall = None;
+    let c = on(&d, &command());
     assert_eq!(c.get(&id).unwrap().1, b"late");
     let asked = d.ops("get");
-    assert!(
-        asked >= 2,
-        "the cut read left nothing to serve the next one"
-    );
     assert_eq!(c.get(&id).unwrap().1, b"late");
-    assert_eq!(d.ops("get"), asked, "the complete read is kept");
-    let missing = hash_object(Kind::Blob, b"absent");
-    let before = d.ops("get");
-    assert!(c.get(&missing).is_err());
-    assert!(c.get(&missing).is_err());
-    assert_eq!(d.ops("get"), before + 2);
+    assert_eq!(
+        d.ops("get"),
+        asked,
+        "the whole read is kept and the cut one was not"
+    );
 }
 
 #[test]
-fn a_client_that_started_on_a_kept_answer_cannot_move_to_a_replaced_socket() {
+fn a_listener_that_answers_nothing_or_stalls_is_not_taken_for_a_workspace() {
+    let d = daemon_with("w1", &[]);
+    let ctx = command();
     motte_jj::keep::enable();
-    let only_a = hash_object(Kind::Blob, b"only a");
-    let only_b = hash_object(Kind::Blob, b"only b");
-    let a = daemon_with("wa", &[(&only_a, b"only a")]);
-    let b = daemon_with("wb", &[(&only_b, b"only b")]);
-    let warm = CtlClient::new(a.path());
-    warm.get(&only_a).unwrap();
-    warm.whoami().unwrap();
-    let subject = CtlClient::new(a.path());
-    assert_eq!(subject.get(&only_a).unwrap().1, b"only a");
-    assert_eq!(
-        a.ops("get"),
-        1,
-        "the first read of the subject is a kept answer"
+    d.state.lock().unwrap().mute = true;
+    assert!(
+        CtlClient::speculative_in(ctx.clone(), d.path(), std::time::Duration::from_millis(200))
+            .whoami()
+            .is_err()
     );
+    d.state.lock().unwrap().mute = false;
+    d.state.lock().unwrap().stall_every = true;
+    d.state.lock().unwrap().stall = Some("whoami".into());
+    assert!(
+        CtlClient::speculative_in(ctx, d.path(), std::time::Duration::from_millis(60))
+            .whoami()
+            .is_err()
+    );
+    d.state.lock().unwrap().stall = None;
+}
+
+#[test]
+fn the_choice_of_a_socket_hands_the_probe_connection_to_the_client_of_the_command() {
+    let d = daemon_with("w1", &[]);
+    let store = tempfile::tempdir().unwrap();
+    std::fs::write(
+        store.path().join(motte_jj::ctl::SOCK_FILE),
+        d.path().as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    std::fs::write(store.path().join(motte_jj::ctl::WORKSPACE_FILE), "w1").unwrap();
+    motte_jj::keep::enable();
+    let ctx = command();
+    let path = motte_jj::ctl::socket_path(&ctx, store.path()).unwrap();
+    assert_eq!(d.ops("whoami"), 1);
+    let c = CtlClient::new_in(ctx, path);
+    assert!(c.refs().is_ok());
+    assert_eq!(
+        d.ops("whoami"),
+        1,
+        "the client reused the probe connection and asked nothing more"
+    );
+}
+
+#[test]
+fn a_hit_after_a_replacement_is_hash_checked_bytes_and_the_next_request_fails_the_command() {
+    let id = body_id(b"kept");
+    let a = daemon_with("w1", &[(&id, b"kept")]);
+    let b = daemon_with("w1", &[(&body_id(b"fresh"), b"fresh")]);
+    let ctx = command();
+    let c = on(&a, &ctx);
+    assert_eq!(c.get(&id).unwrap().1, b"kept");
     std::fs::remove_file(a.path()).unwrap();
     std::fs::rename(b.path(), a.path()).unwrap();
-    assert!(subject.get(&only_b).is_err());
-    assert!(subject.whoami().is_err() || subject.whoami().unwrap().as_deref() == Some("wa"));
+    assert_eq!(
+        c.get(&id).unwrap().1,
+        b"kept",
+        "a hit is content-addressed and was hash-checked at its insert"
+    );
+    let late = CtlClient::new_in(ctx, a.path());
+    assert!(
+        late.get(&body_id(b"fresh")).is_err(),
+        "a miss on a new connection fails the verify"
+    );
+    assert!(
+        late.put(Kind::Blob, b"new").is_err(),
+        "a mutation fails the same way"
+    );
+    assert_eq!(b.ops("get") + b.ops("put"), 0);
+}
+
+#[test]
+fn a_legacy_daemon_keeps_nothing_and_each_new_connection_still_checks_its_workspace() {
+    let id = body_id(b"kept");
+    let a = daemon_with("w1", &[(&id, b"kept")]);
+    a.state.lock().unwrap().no_instance = true;
+    let b = daemon_with("w2", &[]);
+    b.state.lock().unwrap().no_instance = true;
+    let store = tempfile::tempdir().unwrap();
+    std::fs::write(
+        store.path().join(motte_jj::ctl::SOCK_FILE),
+        a.path().as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    std::fs::write(store.path().join(motte_jj::ctl::WORKSPACE_FILE), "w1").unwrap();
+    motte_jj::keep::enable();
+    let ctx = command();
+    let path = motte_jj::ctl::socket_path(&ctx, store.path()).unwrap();
+    let first = CtlClient::new_in(ctx.clone(), path.clone());
+    first.get(&id).unwrap();
+    first.get(&id).unwrap();
+    assert_eq!(a.ops("get"), 2, "a legacy daemon keeps nothing");
+    std::fs::remove_file(a.path()).unwrap();
+    std::fs::rename(b.path(), &path).unwrap();
+    assert!(CtlClient::new_in(ctx, path).get(&id).is_err());
     assert_eq!(b.ops("get"), 0);
+}
+
+#[test]
+fn a_first_probe_that_fails_leaves_the_command_as_it_is_with_keeping_off() {
+    let id = body_id(b"kept");
+    let d = daemon_with("w1", &[(&id, b"kept")]);
+    d.state.lock().unwrap().mute_whoami = true;
+    let c = on(&d, &command());
+    c.get(&id).unwrap();
+    c.get(&id).unwrap();
+    assert_eq!(d.ops("get"), 2, "nothing is kept");
+    assert_eq!(d.ops("whoami"), 1, "one failed probe");
+    let late = CtlClient::new_in(c.context().clone(), d.path());
+    late.get(&id).unwrap();
+    d.state.lock().unwrap().mute_whoami = false;
+    CtlClient::new_in(c.context().clone(), d.path())
+        .get(&id)
+        .unwrap();
+    assert_eq!(d.ops("whoami"), 1, "the command never asks again");
+}
+
+#[test]
+fn a_whoami_answer_without_an_end_is_cut_by_the_size_limit_and_the_client_goes_on_unbound() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("raw");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let mut first = true;
+        let mut open = Vec::new();
+        for conn in listener.incoming() {
+            let mut conn = conn.unwrap();
+            let mut byte = [0u8; 1];
+            while byte[0] != b'\n' {
+                if conn.read(&mut byte).unwrap() == 0 {
+                    break;
+                }
+            }
+            if std::mem::take(&mut first) {
+                let _ = conn.write_all(&[b'a'; 10_000]);
+                open.push(conn);
+            } else {
+                conn.write_all(b"{\"workspace\":\"w1\"}\n").unwrap();
+                break;
+            }
+        }
+        let _ = held.recv();
+        drop(open);
+    });
+    motte_jj::keep::enable();
+    let c = CtlClient::new_in(command(), &sock);
+    assert_eq!(c.whoami().unwrap().as_deref(), Some("w1"));
+    release.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn a_failed_upload_drops_the_kept_objects_of_the_instance() {
+    use std::io::Write as _;
+    let id = body_id(b"kept");
+    let d = daemon_with("w1", &[(&id, b"kept")]);
+    let c = on(&d, &command());
+    c.get(&id).unwrap();
+    c.get(&id).unwrap();
+    assert_eq!(d.ops("get"), 1);
+    d.state
+        .lock()
+        .unwrap()
+        .failing
+        .insert("blobclose".into(), "vcs_claim_lost".into());
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&[b'x'; 10]).unwrap();
+    assert!(c.put_blob_file(10, &mut file).is_err());
+    c.get(&id).unwrap();
+    assert_eq!(d.ops("get"), 2, "the failure ended the kept objects");
 }

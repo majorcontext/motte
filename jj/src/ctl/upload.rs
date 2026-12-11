@@ -40,11 +40,16 @@ impl CtlClient {
                     return Ok(id);
                 }
                 Err(StoreError::Io { path, source }) => lost = Some((path, source)),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.failed(&e);
+                    return Err(e);
+                }
             }
         }
         let (path, source) = lost.expect("one try ran");
-        Err(StoreError::Io { path, source })
+        let e = StoreError::Io { path, source };
+        self.failed(&e);
+        Err(e)
     }
 
     fn send(&self, conn: &mut Conn, req: &Request) -> StoreResult<serde_json::Value> {

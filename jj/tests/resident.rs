@@ -329,3 +329,39 @@ fn a_served_command_line_that_a_parser_rejects_or_answers_leaves_nothing_for_the
         assert_eq!(answer, run(plain), "{name} {args:?}");
     }
 }
+
+#[test]
+fn a_fresh_process_with_keeping_off_reads_everything_though_a_warm_resident_keeps() {
+    let (f, ws) = workspace();
+    let args = ["log", "--no-graph", "-r", "@", "-T", "description"];
+    let on = [("MOTTE_JJ_KEEP", "on")];
+    run(through_server(&f, &ws, &args, &on));
+    let gets = |f: &Fixture| f.daemon.ops("get") + f.daemon.ops("getbatch");
+    let before_warm = gets(&f);
+    run(through_server(&f, &ws, &args, &on));
+    let warm_reads = gets(&f) - before_warm;
+    let pid = server_pid(&f).unwrap();
+    let served_before = served(&f);
+    let before = gets(&f);
+    let off = [("MOTTE_JJ_KEEP", "off")];
+    let ran = run(through_server(&f, &ws, &args, &off));
+    let off_reads = gets(&f) - before;
+    assert_eq!(
+        served(&f),
+        served_before,
+        "the changed environment was served"
+    );
+    assert_eq!(server_pid(&f), Some(pid));
+    let again_before = gets(&f);
+    assert_eq!(run(through_server(&f, &ws, &args, &off)), ran);
+    assert!(off_reads > 0);
+    assert!(
+        warm_reads < off_reads,
+        "a warm run read {warm_reads} objects, an off run {off_reads}"
+    );
+    assert_eq!(
+        off_reads,
+        gets(&f) - again_before,
+        "a second off process read fewer objects than the first"
+    );
+}

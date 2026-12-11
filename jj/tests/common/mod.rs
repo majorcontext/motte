@@ -72,10 +72,18 @@ pub struct State {
     pub reports: Vec<(String, String, i64)>,
     /// The claim epoch in force, which `rebind` raises.
     pub epoch: u64,
+    /// Every request of the stalled op waits for the release, not only the first.
+    pub stall_every: bool,
+    /// `whoami` closes the connection without an answer.
+    pub mute_whoami: bool,
     /// The instance that `whoami` names; each daemon gets its own.
     pub instance: String,
     /// A daemon that answers `whoami` with the workspace only, like a release before the instance.
     pub no_instance: bool,
+    /// A daemon that closes each connection at its next request, answering nothing.
+    pub mute: bool,
+    /// The op whose answer is written without its final newline before the connection closes.
+    pub no_newline_of: Option<String>,
     /// Ops that answer `unknown_op`, like a daemon that lacks them.
     pub unsupported: BTreeSet<String>,
     /// `walk` answers an unrelated commit instead of the history.
@@ -335,6 +343,13 @@ fn has(st: &State, rq: &Value) -> Answer {
     Ok(json!({"present": present}))
 }
 
+fn whoami(st: &State) -> Value {
+    if st.no_instance {
+        return json!({"workspace": st.workspace});
+    }
+    json!({"workspace": st.workspace, "instance": st.instance, "epoch": st.epoch})
+}
+
 fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
     let op = rq["op"].as_str().unwrap_or("");
     if st
@@ -378,12 +393,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "layerpack" => layer_pack(rq),
         "layerstate" => layer_state(rq),
         "spans" if st.span_relay.is_some() => Ok(take_spans(st, rq)),
-        "whoami" if !st.workspace.is_empty() && st.no_instance => {
-            Ok(json!({"workspace": st.workspace}))
-        }
-        "whoami" if !st.workspace.is_empty() => {
-            Ok(json!({"workspace": st.workspace, "instance": st.instance, "epoch": st.epoch}))
-        }
+        "whoami" if !st.workspace.is_empty() => Ok(whoami(st)),
         "layermounts" => Ok(
             json!({"layers": [{"index": 0, "key": "e351e3da624489c7b14a883bfd25fe209c9624ddcf8d1ec665b36a51a047d594", "hit": false, "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "roots": ["node_modules"]}]}),
         ),
@@ -809,28 +819,12 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
         }
         let rs = reply(&mut st, &line, &mut uploads);
         let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
-        note_overlap(&mut st, &request);
-        let read = request["op"]
-            .as_str()
-            .filter(|op| matches!(*op, "get" | "getop" | "getbatch"))
-            .map(str::to_owned);
-        let delayed = st.delay_only.is_empty() || st.delay_only.iter().any(|k| line.contains(k));
-        if let Some(op) = read.filter(|_| st.read_delay_ms > 0 && delayed) {
-            let delay = std::time::Duration::from_millis(st.read_delay_ms);
-            let n = *st
-                .reads_inflight
-                .entry(op.clone())
-                .and_modify(|n| *n += 1)
-                .or_insert(1);
-            let peak = st.reads_peak.entry(op.clone()).or_default();
-            *peak = (*peak).max(n);
-            let all = st.reads_inflight.values().sum();
-            st.reads_peak_all = st.reads_peak_all.max(all);
-            drop(st);
-            std::thread::sleep(delay);
-            st = state.lock().unwrap();
-            *st.reads_inflight.get_mut(&op).unwrap() -= 1;
+        if st.mute || (st.mute_whoami && request["op"] == "whoami") {
+            return;
         }
+        note_overlap(&mut st, &request);
+        let delayed = st.delay_only.is_empty() || st.delay_only.iter().any(|k| line.contains(k));
+        st = delay_read(&state, st, &request, delayed);
         let lost = st.lose_answer_of.clone().filter(|op| {
             serde_json::from_str::<Value>(&line).is_ok_and(|v| v["op"] == op.as_str())
         });
@@ -861,18 +855,52 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
             after.putbatches_waiting -= 1;
             st = after;
         }
+        let no_newline = st.no_newline_of.clone();
         if reply_is_lost(st, &request) {
             return;
         }
         let mut out = serde_json::to_vec(&rs).unwrap();
         out.push(b'\n');
-        if w.write_all(&out).is_err() {
+        if no_newline.is_some() && no_newline.as_deref() == request["op"].as_str() {
+            out.pop();
+        }
+        if w.write_all(&out).is_err() || out.last() != Some(&b'\n') {
             return;
         }
         if request["op"] == "putbatch" {
             state.lock().unwrap().putbatches_acked += 1;
         }
     }
+}
+
+fn delay_read<'a>(
+    state: &'a Mutex<State>,
+    mut st: MutexGuard<'a, State>,
+    request: &Value,
+    delayed: bool,
+) -> MutexGuard<'a, State> {
+    let read = request["op"]
+        .as_str()
+        .filter(|op| matches!(*op, "get" | "getop" | "getbatch"))
+        .map(str::to_owned);
+    let Some(op) = read.filter(|_| st.read_delay_ms > 0 && delayed) else {
+        return st;
+    };
+    let delay = std::time::Duration::from_millis(st.read_delay_ms);
+    let n = *st
+        .reads_inflight
+        .entry(op.clone())
+        .and_modify(|n| *n += 1)
+        .or_insert(1);
+    let peak = st.reads_peak.entry(op.clone()).or_default();
+    *peak = (*peak).max(n);
+    let all = st.reads_inflight.values().sum();
+    st.reads_peak_all = st.reads_peak_all.max(all);
+    drop(st);
+    std::thread::sleep(delay);
+    let mut st = state.lock().unwrap();
+    *st.reads_inflight.get_mut(&op).unwrap() -= 1;
+    st
 }
 
 fn reply_is_lost(mut st: MutexGuard<'_, State>, request: &Value) -> bool {
@@ -957,7 +985,7 @@ fn stall<'a>(
     mut st: MutexGuard<'a, State>,
     line: &str,
 ) -> MutexGuard<'a, State> {
-    let named = !st.stalled
+    let named = (!st.stalled || st.stall_every)
         && st
             .stall
             .as_deref()
