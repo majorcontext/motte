@@ -7,38 +7,38 @@ permissions:
   contents: read
 
 jobs:
-  kernel-mount:
+  snapshot-commands:
+    name: jj snapshot commands over a real motte-vfsd
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
-      - name: Tests of the carried go-fuse patch that need its private names
-        timeout-minutes: 5
-        run: cd third_party/go-fuse && go test -race -count=1 ./fuse -run 'TestOnly|TestADrain'
-      - name: Kernel mount of the lower layer, under a watchdog
-        timeout-minutes: 10
-        env:
-          GORACE: atexit_sleep_ms=0
-        run: |
-          ls -l /dev/fuse
-          .github/fuse-guard.sh 'Kernel' 120
-      - name: Privileged tests of the daemon except the lower layer
-        timeout-minutes: 15
-        env:
-          GORACE: atexit_sleep_ms=0
-        run: |
-          pkgs=$(go list ./internal/vfs/... | grep -v '/internal/vfs/lower$')
-          sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" MOTTE_TEST_REQUIRE_FUSE=1 go test -race -count=1 -p 1 -timeout 8m $pkgs
-      - name: Every test of the lower layer as root, under a watchdog
-        timeout-minutes: 10
-        env:
-          GORACE: atexit_sleep_ms=0
-        run: .github/fuse-guard.sh '.' 240
-      - name: Mounted rows of the lower layer, node bridge and raw bridge
-        timeout-minutes: 15
+      - run: rustup toolchain install --profile minimal
+        working-directory: jj
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            jj/target
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('jj/Cargo.lock', 'jj/rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-release-${{ runner.os }}-
+      - name: Build motte-vfsd
+        run: go build -o "$RUNNER_TEMP/motte-vfsd" ./cmd/motte-vfsd
+      - name: Build jj
+        working-directory: jj
+        run: cargo build --release --locked --bin jj --bin jj-full
+      - name: Download modules
+        run: go mod download
+      - name: Measure
         run: |
           set -o pipefail
-          sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" MOTTE_TEST_REQUIRE_FUSE=1 go test -run '^$' -bench 'MountedLower' -benchtime 1x -count 3 ./internal/vfs/lower | go run ./internal/vfs/fsbench/cmd/benchrows -samples 3
+          asroot=(sudo env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" "GITHUB_STEP_SUMMARY=$GITHUB_STEP_SUMMARY" GOTOOLCHAIN=local GOPROXY=off)
+          "${asroot[@]}" MOTTE_TEST_PERFJJ=1 MOTTE_TEST_JJ="$PWD/jj/target/release/jj" MOTTE_TEST_VFSD="$RUNNER_TEMP/motte-vfsd" \
+            go test -count=1 -p 1 -timeout 40m -v -run 'TestPerfJJ' ./e2e/linux
