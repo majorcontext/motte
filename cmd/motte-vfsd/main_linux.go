@@ -82,14 +82,22 @@ func runCSI(ctx context.Context, args []string) error {
 	return p.Serve(ctx, *endpoint)
 }
 
-// dropCtl closes the listener of a failed start. Only a start that staged the replacement socket may remove the staging
-// name: it belongs to the process that staged it, and a start that failed before it bound anything must leave it.
-func dropCtl(ln net.Listener, staged bool, path string) {
+func checkCtlPath(path string, takeover bool) error {
+	if err := ctl.CheckPath(path); err != nil {
+		return err
+	}
+	if takeover {
+		return ctl.CheckStagePath(path)
+	}
+	return nil
+}
+
+func dropCtl(ln net.Listener, stage *ctl.Stage) {
+	if stage != nil {
+		stage.Abort()
+	}
 	if ln != nil {
 		_ = ln.Close()
-	}
-	if staged {
-		ctl.Unstage(path)
 	}
 }
 
@@ -123,6 +131,9 @@ func runMount(ctx context.Context, args []string) error {
 		if err := intreeSupported(); err != nil {
 			return err
 		}
+		if err := checkCtlPath(*ctlSock, *takeover); err != nil {
+			return err
+		}
 		if iopts.nodeLog == "" {
 			iopts.nodeLog = filepath.Join(filepath.Dir(*ctlSock), "nodes.log")
 		}
@@ -149,13 +160,14 @@ func runMount(ctx context.Context, args []string) error {
 		return err
 	}
 	var ln net.Listener
-	staged := false
+	var stage *ctl.Stage
 	bindCtl := func(replace bool) (func() error, error) {
 		var err error
 		commit := func() error { return nil }
 		if replace {
-			ln, commit, err = ctl.StageReplace(*ctlSock, int(*uid), int(*gid))
-			staged = err == nil
+			if stage, err = ctl.StageReplace(*ctlSock, int(*uid), int(*gid)); err == nil {
+				ln, commit = stage.Listener, stage.Commit
+			}
 		} else {
 			ln, err = ctl.Listen(*ctlSock, int(*uid), int(*gid))
 		}
@@ -174,7 +186,7 @@ func runMount(ctx context.Context, args []string) error {
 		server, bridgeName = "intree", "raw"
 		var err error
 		if unmount, wait, err = startIntree(ctx, v, iopts, *takeover, bindCtl); err != nil {
-			dropCtl(ln, staged, *ctlSock)
+			dropCtl(ln, stage)
 			return fmt.Errorf("mount: %w", err)
 		}
 	} else {

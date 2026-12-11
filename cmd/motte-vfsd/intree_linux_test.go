@@ -6,7 +6,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"go.majorcontext.com/motte/internal/vfs/ctl"
 )
 
 func TestTheNodeLogMayNotLieOnTheMountOrBeASymbolicLink(t *testing.T) {
@@ -45,18 +48,43 @@ func TestTheNodeLogMayNotLieOnTheMountOrBeASymbolicLink(t *testing.T) {
 	}
 }
 
-func TestAStartThatNeverStagedLeavesTheStagingSocketOfAnother(t *testing.T) {
+func TestAStartThatFailsAbortsOnlyItsOwnStage(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), "ctl.sock")
-	if err := os.WriteFile(path+".new", nil, 0o600); err != nil {
+	dir, err := os.MkdirTemp("", "cs")
+	if err != nil {
 		t.Fatal(err)
 	}
-	dropCtl(nil, false, path)
-	if _, err := os.Stat(path + ".new"); err != nil {
-		t.Fatalf("a start that did not stage removed the staging name: %v", err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "ctl.sock")
+	first, err := ctl.StageReplace(path, os.Getuid(), os.Getgid())
+	if err != nil {
+		t.Fatal(err)
 	}
-	dropCtl(nil, true, path)
-	if _, err := os.Stat(path + ".new"); !os.IsNotExist(err) {
-		t.Fatalf("a start that staged left the staging name: %v", err)
+	second, err := ctl.StageReplace(path, os.Getuid(), os.Getgid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	dropCtl(nil, nil)
+	dropCtl(first.Listener, first)
+	if names, _ := filepath.Glob(filepath.Join(dir, ".s.*")); len(names) != 1 {
+		t.Fatalf("staged names after the drop: %v, want only the second", names)
+	}
+	if err := second.Commit(); err != nil {
+		t.Fatalf("the stage of the other start after a failed start: %v", err)
+	}
+}
+
+func TestTheStagingLimitAppliesOnlyToATakeover(t *testing.T) {
+	t.Parallel()
+	long := "/" + strings.Repeat("d", 90) + "/ctl.sock"
+	if err := checkCtlPath(long, false); err != nil {
+		t.Fatalf("a start without takeover refused for a stage it never makes: %v", err)
+	}
+	if err := checkCtlPath(long, true); err == nil {
+		t.Fatal("a takeover start with no room for its stage was accepted")
+	}
+	if err := checkCtlPath("/"+strings.Repeat("d", 108)+"/c", false); err == nil {
+		t.Fatal("a live path over the socket name limit was accepted")
 	}
 }
