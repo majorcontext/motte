@@ -34,13 +34,16 @@ type Intree struct {
 
 // MountIntree serves the mount from this process. While it serves, this process must not fork or exec with a
 // descriptor of the mount open, because the child's close at exec sends a request that only this process can answer
-// and a fork stops the world that the servers need. Files of the mount that it opens through the os package are safe
-// because DisablePoll runs.
+// and a garbage collection that the fork waits for can stall the servers. DisablePoll prevents the poll deadlock of
+// files that the os package opens on the mount, and nothing else.
 func (v *VFS) MountIntree(ctx context.Context, mnt string, o MountOpts) (*Intree, error) {
 	return v.mountIntree(ctx, mnt, o, nil)
 }
 
 func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap func(fuse.RawFileSystem) fuse.RawFileSystem) (*Intree, error) {
+	if err := refuseTempOnMount(mnt); err != nil {
+		return nil, err
+	}
 	if o.TTL == 0 {
 		o.TTL = time.Hour
 	}

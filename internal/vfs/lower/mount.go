@@ -5,7 +5,11 @@ package lower
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -57,7 +61,67 @@ func bridgeOf(opt, cfg string) (string, error) {
 	return "", fmt.Errorf("vfs: unknown FUSE bridge %q", b)
 }
 
+// ErrTempOnMount reports a temporary directory on the mount that the daemon serves. The check runs once, at mount
+// time, and compares paths: it does not see a bind alias of the mount or a later change of TMPDIR.
+var ErrTempOnMount = errors.New("vfs: the temporary directory is on the mount that the daemon serves: point TMPDIR elsewhere")
+
+func refuseTempOnMount(mnt string) error {
+	tmp, mntReal := resolvePath(os.TempDir()), resolvePath(mnt)
+	if rel, err := filepath.Rel(mntReal, tmp); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%w: %s is on %s", ErrTempOnMount, tmp, mntReal)
+	}
+	return nil
+}
+
+// resolvePath resolves p component by component, as a lookup does: a dot-dot follows the directory that a link led
+// to, and a link whose target does not exist still leads to it. A component that cannot be looked up, or the fortieth link, ends the walk.
+func resolvePath(p string) string {
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return filepath.Clean(p)
+		}
+		p = wd + "/" + p
+	}
+	cur, rest := "/", strings.Split(p, "/")
+	for links := 0; len(rest) > 0; rest = rest[1:] {
+		switch c := rest[0]; c {
+		case "", ".":
+		case "..":
+			cur = filepath.Dir(cur)
+		default:
+			next := filepath.Join(cur, c)
+			fi, err := os.Lstat(next)
+			if err != nil {
+				return filepath.Join(append([]string{cur}, rest...)...)
+			}
+			if fi.Mode()&os.ModeSymlink == 0 {
+				cur = next
+				continue
+			}
+			target, err := os.Readlink(next)
+			if err != nil || links == 40 {
+				return filepath.Join(append([]string{cur}, rest...)...)
+			}
+			links++
+			if filepath.IsAbs(target) {
+				cur = "/"
+			}
+			rest = append(strings.Split(target, "/"), rest[1:]...)
+			rest = append([]string{""}, rest...)
+		}
+	}
+	return cur
+}
+
 func (v *VFS) mountFUSE(mnt string, o MountOpts) (*fuse.Server, error) {
+	target, err := filepath.Abs(mnt)
+	if err == nil {
+		err = refuseTempOnMount(target)
+	}
+	if err != nil {
+		return nil, err
+	}
 	if o.TTL == 0 {
 		o.TTL = time.Hour
 	}

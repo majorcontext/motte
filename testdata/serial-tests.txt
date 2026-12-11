@@ -18,3 +18,4 @@ internal/vfs/importer TestImportHistoryAsksOnlyForTheRangesAfterTheMark lowers t
 internal/history TestParseCommitReadsTheHeaderWithoutSplittingIt reads the heap counters of the process, which a parallel test changes
 internal/store TestACommitHeaderOfManyLinesParsesWithoutAnAllocationForEachLine reads the allocation count of the whole process, which a parallel test would add to
 internal/land TestParseCommitCopiesTheContinuationLinesOfAHeaderOnce reads the allocation count of the whole process, which a parallel test would add to
+internal/vfs/lower TestAMountRefusesATempDirOnTheMount sets TMPDIR, which every test that makes a temporary directory reads
