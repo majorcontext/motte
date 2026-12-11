@@ -71,14 +71,14 @@ func match(got, want any) bool {
 
 // startDaemon serves the control protocol over a real service and a merged file system on the base of the
 // fixtures: a:"1" and d/x:"2".
-func startDaemon(t *testing.T) (*fx, net.Conn, *bufio.Reader) {
-	return startDaemonWith(t, tel.Telemetry{})
+func startDaemon(t *testing.T, opts ...testserver.Option) (*fx, net.Conn, *bufio.Reader) {
+	return startDaemonWith(t, tel.Telemetry{}, opts...)
 }
 
-func startDaemonWith(t *testing.T, telemetry tel.Telemetry) (*fx, net.Conn, *bufio.Reader) {
+func startDaemonWith(t *testing.T, telemetry tel.Telemetry, opts ...testserver.Option) (*fx, net.Conn, *bufio.Reader) {
 	t.Helper()
 	const repo = "gh:acme/widgets"
-	srv := testserver.Start(t, testserver.WithPostgres(""))
+	srv := testserver.Start(t, append([]testserver.Option{testserver.WithPostgres("")}, opts...)...)
 	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
 	if _, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo}); err != nil {
 		t.Fatal(err)
@@ -160,7 +160,11 @@ func TestControlProtocolFixturesOnTheMergedFileSystem(t *testing.T) {
 			ok(t, err)
 			var fixture struct{ Steps []step }
 			ok(t, json.Unmarshal(raw, &fixture))
-			x, conn, rd := startDaemon(t)
+			var opts []testserver.Option
+			if strings.TrimSuffix(filepath.Base(file), ".json") == "commitsmall" {
+				opts = append(opts, testserver.WithSmallCommit())
+			}
+			x, conn, rd := startDaemon(t, opts...)
 			for _, s := range fixture.Steps {
 				if s.Given == "edited" {
 					x.edit()

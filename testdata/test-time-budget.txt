@@ -101,11 +101,12 @@ count internal/meta/postgres processes 1
 # The durability test of a small commit starts a PostgreSQL cluster with fsync on of its own, because the cluster of pgtest turns fsync off: initdb, the first postgres and the postgres that it starts again after a kill -9: 3 processes.
 count internal/meta/postgres/durable processes 3
 # TestWalkAnswersACommitChainInOneReplyAndKeepsItForGet and TestTreesAnswersTheTreesBelowARootKeepsThemForGetAndStopsAtTheBound each start one more daemon.
-count internal/vfs/ctl servers 29
-count internal/vfs/ctl schemas 29
+# The commitsmall fixture runs in ctl and in merged against a server with the small-commit route on, and TestCommitSmallAnswersUnknownOpWhenTheRealServerHasTheSwitchOff starts one more daemon with the route off.
+count internal/vfs/ctl servers 31
+count internal/vfs/ctl schemas 31
 count internal/vfs/ctl processes 1
-count internal/vfs/merged servers 20
-count internal/vfs/merged schemas 20
+count internal/vfs/merged servers 21
+count internal/vfs/merged schemas 21
 # TestMergedViewEqualsAPlainDirectory runs git for each of its 25 seeds: init, config, and add and write-tree for every comparison.
 count internal/vfs/merged processes 300
 count internal/vfs/layers servers 14

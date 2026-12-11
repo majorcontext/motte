@@ -129,6 +129,12 @@ pub struct State {
     pub hold_putbatch: bool,
     /// A `putop` waits, up to ten seconds, until a test clears this.
     pub hold_putop: bool,
+    /// Plays a daemon whose server refuses the small commit route: `commitsmall` answers `unknown_op`.
+    pub small_refused: bool,
+    /// Answers `commitsmall` with this code before it applies anything.
+    pub fail_small: Option<String>,
+    /// Applies the next request of this op and then closes the connection without an answer.
+    pub lose_reply_after_apply: Option<String>,
     pub hold_blobappend: bool,
     /// The `putop` requests and the op-heads swaps that arrived while a `putbatch` waited.
     pub putops_during_putbatch: usize,
@@ -355,6 +361,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "trees" => trees(st, rq),
         "readblob" | "blobopen" | "blobappend" | "blobclose" => blob_op(st, rq, up),
         "opheads" => opheads(st, rq),
+        "commitsmall" => commit_small(st, rq),
         "refs" | "swapref" => refs(st, rq),
         "putop" | "getop" => op_object(st, rq),
         "workspace" => workspace(st, rq),
@@ -646,6 +653,53 @@ fn opheads(st: &mut State, rq: &Value) -> Answer {
     }
 }
 
+fn commit_small(st: &mut State, rq: &Value) -> Answer {
+    if st.small_refused {
+        return Err(("unknown_op", "unknown op".to_owned()));
+    }
+    if let Some(code) = st.fail_small.clone() {
+        let code: &'static str = Box::leak(code.into_boxed_str());
+        return Err((code, code.to_owned()));
+    }
+    let (generation, _) = st
+        .opheads
+        .clone()
+        .ok_or_else(|| ("unknown_op", "unknown op".to_owned()))?;
+    let objects = rq["objects"]
+        .as_array()
+        .ok_or_else(|| invalid("bad objects"))?;
+    let ops = rq["ops"].as_array().ok_or_else(|| invalid("bad ops"))?;
+    if rq["id"].as_str().is_none_or(str::is_empty)
+        || rq["heads"].as_array().is_none_or(Vec::is_empty)
+        || objects.len() + ops.len() > 128
+        || rq["expect"].as_i64().is_none_or(|e| e < 0)
+    {
+        return Err(invalid("bad commitsmall"));
+    }
+    if rq["expect"].as_i64() != Some(generation) {
+        return Err(("vcs_generation_conflict", "the generation moved".to_owned()));
+    }
+    for o in objects {
+        store(st, &o["type"], &o["data"])?;
+    }
+    for o in ops {
+        let kind = o["type"]
+            .as_str()
+            .filter(|k| ["operations", "views"].contains(k));
+        let sha = o["sha"].as_str().filter(|s| is_hex(s));
+        let (Some(kind), Some(sha)) = (kind, sha) else {
+            return Err(invalid("bad op object name"));
+        };
+        let data = decode(&o["data"], "data is not base64")?;
+        st.op_objects
+            .insert((kind.to_owned(), sha.to_owned()), data);
+    }
+    opheads(
+        st,
+        &json!({"op": "opheads", "expect": generation, "heads": rq["heads"]}),
+    )
+}
+
 fn op_object(st: &mut State, rq: &Value) -> Answer {
     if rq["op"].as_str() == Some("putop")
         && let Some(ms) = st.stall_putop_ms.take()
@@ -793,7 +847,9 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
             after.putbatches_waiting -= 1;
             st = after;
         }
-        drop(st);
+        if reply_is_lost(st, &request) {
+            return;
+        }
         let mut out = serde_json::to_vec(&rs).unwrap();
         out.push(b'\n');
         if w.write_all(&out).is_err() {
@@ -803,6 +859,17 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
             state.lock().unwrap().putbatches_acked += 1;
         }
     }
+}
+
+fn reply_is_lost(mut st: MutexGuard<'_, State>, request: &Value) -> bool {
+    let lost = st
+        .lose_reply_after_apply
+        .as_deref()
+        .is_some_and(|op| request["op"].as_str() == Some(op));
+    if lost {
+        st.lose_reply_after_apply = None;
+    }
+    lost
 }
 
 fn wait_putbatch(state: &Mutex<State>, ms: u64) {

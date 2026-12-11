@@ -625,6 +625,12 @@ func (c *Client) SwapOpHeads(ctx context.Context, expectGeneration int64, heads 
 	return out, err
 }
 
+func (c *Client) CommitSmall(ctx context.Context, req api.CommitSmallRequest) (api.CommitSmallReceipt, error) {
+	var out api.CommitSmallReceipt
+	err := c.do(ctx, http.MethodPost, "/v1/vcs/commit-small", req, &out)
+	return out, err
+}
+
 // SetWorkspace reports the op and commit of the workspace. generation is that of the op-heads swap of op.
 func (c *Client) SetWorkspace(ctx context.Context, op, commit string, generation int64) error {
 	return c.do(ctx, http.MethodPut, "/v1/vcs/workspace", api.SetWorkspaceRequest{Op: op, Commit: commit, Generation: generation}, nil)

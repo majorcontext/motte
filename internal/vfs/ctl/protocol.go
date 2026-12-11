@@ -66,6 +66,15 @@ type request struct {
 	Cached bool `json:"cached"`
 
 	Count int `json:"count"`
+
+	ID  string    `json:"id"`
+	Ops []smallOp `json:"ops"`
+}
+
+type smallOp struct {
+	Type string `json:"type"`
+	SHA  string `json:"sha"`
+	Data string `json:"data"`
 }
 
 // failure is the answer to a request that did not succeed. Ref is the stored ref of a lost ref swap.

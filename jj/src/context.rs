@@ -230,6 +230,7 @@ pub struct CommandContext {
     pub(crate) ended: AtomicBool,
     pub(crate) closed: AtomicBool,
     pub(crate) retry_stalled_update: AtomicBool,
+    pub(crate) small_refused: AtomicBool,
     pub(crate) stall: Stall,
     counts: Counts,
     pub quiet: AtomicBool,

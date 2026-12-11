@@ -15,6 +15,10 @@ type OpHeadsStore interface {
 	SwapOpHeads(ctx context.Context, expect int64, heads []string) (api.OpHeads, error)
 }
 
+type SmallCommitter interface {
+	CommitSmall(ctx context.Context, req api.CommitSmallRequest) (api.CommitSmallReceipt, error)
+}
+
 // OpHeadsBudget bounds one store call, because the shim waits on it while jj
 // holds its op-heads lock.
 const OpHeadsBudget = 2 * time.Second
@@ -55,4 +59,10 @@ func (s *HTTPStore) SwapOpHeads(ctx context.Context, expect int64, heads []strin
 	ctx, cl := s.begin(ctx, "vcs.client.op_heads.swap", "/v1/vcs/op-heads")
 	out, err := s.c().SwapOpHeads(ctx, expect, heads)
 	return out, cl.end(ctx, len(heads), err)
+}
+
+func (s *HTTPStore) CommitSmall(ctx context.Context, req api.CommitSmallRequest) (api.CommitSmallReceipt, error) {
+	ctx, cl := s.begin(ctx, "vcs.client.commit_small", "/v1/vcs/commit-small")
+	out, err := s.c().CommitSmall(ctx, req)
+	return out, cl.end(ctx, len(req.Items), err)
 }

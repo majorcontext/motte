@@ -186,32 +186,10 @@ func (s *Server) objects(ctx context.Context, rq request) any {
 }
 
 func (s *Server) putObjects(ctx context.Context, in []api.Object) ([]string, *failure) {
-	if len(in) > maxObjects {
-		f := tooMany()
-		return nil, &f
-	}
 	gen := s.knownPresent.generation()
-	objs := make([]gitpack.Object, len(in))
-	names := make([]gitpack.SHA, len(in))
-	shas := make([]string, len(in))
-	for i, o := range in {
-		t := gitpack.ParseType(o.Type)
-		if t == 0 {
-			f := invalid("ctl: object type %q", o.Type)
-			return nil, &f
-		}
-		data, err := base64.StdEncoding.DecodeString(o.Data)
-		if err != nil {
-			f := invalid("ctl: data is not base64: %v", err)
-			return nil, &f
-		}
-		if len(data) > gitpack.MaxObjectBytes {
-			f := newFailure(CodeObjectTooLarge, fmt.Sprintf("ctl: an object is over %d bytes", gitpack.MaxObjectBytes))
-			return nil, &f
-		}
-		objs[i] = gitpack.Object{Type: t, Data: data}
-		names[i] = gitpack.Hash(t, data)
-		shas[i] = names[i].String()
+	objs, names, shas, bad := decodeObjects(in)
+	if bad != nil {
+		return nil, bad
 	}
 	if len(objs) > 0 {
 		if err := s.Store.PutObjects(ctx, objs); err != nil {
@@ -219,6 +197,41 @@ func (s *Server) putObjects(ctx context.Context, in []api.Object) ([]string, *fa
 			return nil, &f
 		}
 	}
+	s.keepObjects(gen, objs, names)
+	return shas, nil
+}
+
+func decodeObjects(in []api.Object) ([]gitpack.Object, []gitpack.SHA, []string, *failure) {
+	if len(in) > maxObjects {
+		f := tooMany()
+		return nil, nil, nil, &f
+	}
+	objs := make([]gitpack.Object, len(in))
+	names := make([]gitpack.SHA, len(in))
+	shas := make([]string, len(in))
+	for i, o := range in {
+		t := gitpack.ParseType(o.Type)
+		if t == 0 {
+			f := invalid("ctl: object type %q", o.Type)
+			return nil, nil, nil, &f
+		}
+		data, err := base64.StdEncoding.DecodeString(o.Data)
+		if err != nil {
+			f := invalid("ctl: data is not base64: %v", err)
+			return nil, nil, nil, &f
+		}
+		if len(data) > gitpack.MaxObjectBytes {
+			f := newFailure(CodeObjectTooLarge, fmt.Sprintf("ctl: an object is over %d bytes", gitpack.MaxObjectBytes))
+			return nil, nil, nil, &f
+		}
+		objs[i] = gitpack.Object{Type: t, Data: data}
+		names[i] = gitpack.Hash(t, data)
+		shas[i] = names[i].String()
+	}
+	return objs, names, shas, nil
+}
+
+func (s *Server) keepObjects(gen uint64, objs []gitpack.Object, names []gitpack.SHA) {
 	var blobNames []gitpack.SHA
 	var blobs [][]byte
 	for i, o := range objs {
@@ -232,7 +245,6 @@ func (s *Server) putObjects(ctx context.Context, in []api.Object) ([]string, *fa
 	if s.Cache != nil {
 		_ = s.Cache.KeepVerified(blobNames, blobs)
 	}
-	return shas, nil
 }
 
 const (

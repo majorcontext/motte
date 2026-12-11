@@ -114,21 +114,29 @@ func (c *opHeadsCache) serve(ctx context.Context, s store.OpHeadsStore, epoch ui
 func (c *opHeadsCache) swap(ctx context.Context, s store.OpHeadsStore, epoch uint64, rq request) any {
 	ctx, cancel := context.WithTimeout(ctx, store.OpHeadsBudget)
 	defer cancel()
-	c.mu.Lock()
-	gen := c.gen
-	c.mu.Unlock()
-	start := time.Now()
+	gen, start := c.begin(), time.Now()
 	h, err := s.SwapOpHeads(ctx, rq.Expect, rq.Heads)
 	if err != nil {
 		c.drop()
 		return storeFail(err)
 	}
+	c.settled(gen, h, start, epoch)
+	return opHeadsAnswer{h.Generation, nonNil(h.Heads)}
+}
+
+func (c *opHeadsCache) begin() uint64 {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gen
+}
+
+// settled stores the answer of a swap only when no other event came since begin, which returned gen.
+func (c *opHeadsCache) settled(gen uint64, h api.OpHeads, at time.Time, epoch uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.entry = nil
 	if c.gen == gen {
-		c.entry = &opHeadsEntry{heads: h, at: start, epoch: epoch}
+		c.entry = &opHeadsEntry{heads: h, at: at, epoch: epoch}
 	}
 	c.gen++
-	c.mu.Unlock()
-	return opHeadsAnswer{h.Generation, nonNil(h.Heads)}
 }

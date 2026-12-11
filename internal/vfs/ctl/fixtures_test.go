@@ -52,10 +52,10 @@ type daemon struct {
 
 func startDaemon(t *testing.T, maxLine int) *daemon { return startDaemonLogged(t, maxLine, nil) }
 
-func startDaemonLogged(t *testing.T, maxLine int, log *slog.Logger) *daemon {
+func startDaemonLogged(t *testing.T, maxLine int, log *slog.Logger, opts ...testserver.Option) *daemon {
 	t.Helper()
 	const repo = "gh:acme/widgets"
-	srv := testserver.Start(t, testserver.WithPostgres(""))
+	srv := testserver.Start(t, append([]testserver.Option{testserver.WithPostgres("")}, opts...)...)
 	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
 	if _, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo}); err != nil {
 		t.Fatal(err)
@@ -182,7 +182,11 @@ func TestControlProtocolFixtures(t *testing.T) {
 			if err := json.Unmarshal(raw, &fx); err != nil {
 				t.Fatal(err)
 			}
-			d := startDaemon(t, 0)
+			var opts []testserver.Option
+			if strings.TrimSuffix(filepath.Base(f), ".json") == "commitsmall" {
+				opts = append(opts, testserver.WithSmallCommit())
+			}
+			d := startDaemonLogged(t, 0, nil, opts...)
 			for _, s := range fx.Steps {
 				if s.Given == "edited" {
 					d.up.Put("a", memFile("one"))

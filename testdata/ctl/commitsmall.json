@@ -1,0 +1,9 @@
+{
+  "group": "commitsmall",
+  "steps": [
+    {"name": "store an operation, its view and a blob and swap the heads", "request": {"op": "commitsmall", "id": "c1c1c1c1c1c1c1c1", "expect": 0, "heads": ["a1a1a1a1a1a1a1a1"], "objects": [{"type": "blob", "data": "aGVsbG8="}], "ops": [{"type": "views", "sha": "b2b2b2b2b2b2b2b2", "data": "dmlldw=="}, {"type": "operations", "sha": "a1a1a1a1a1a1a1a1", "data": "b3A="}]}, "answer": {"gen": 1, "heads": ["a1a1a1a1a1a1a1a1"]}},
+    {"name": "the heads moved", "request": {"op": "opheads"}, "answer": {"gen": 1, "heads": ["a1a1a1a1a1a1a1a1"]}},
+    {"name": "a stale generation", "request": {"op": "commitsmall", "id": "c2c2c2c2c2c2c2c2", "expect": 0, "heads": ["a1a1a1a1a1a1a1a1"], "objects": [], "ops": [{"type": "operations", "sha": "a1a1a1a1a1a1a1a1", "data": "b3A="}]}, "answer": {"err": "*", "code": "vcs_generation_conflict"}},
+    {"name": "no heads", "request": {"op": "commitsmall", "id": "c3c3c3c3c3c3c3c3", "expect": 1, "heads": [], "objects": [], "ops": []}, "answer": {"err": "*", "code": "invalid_request"}}
+  ]
+}

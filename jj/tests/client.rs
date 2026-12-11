@@ -376,3 +376,16 @@ fn a_flush_in_the_background_stays_visible_to_every_waiter() {
     motte_jj::ctl::flush_in_background(&ctx, d.path().to_owned());
     assert!(motte_jj::ctl::join_background(&ctx, Duration::from_secs(10)).is_err());
 }
+
+/// Catches a small commit that is sent again after a lost answer: the first try may have swapped,
+/// and a second failure would report a bare `Io` that a caller reads as "nothing was sent".
+#[test]
+fn a_lost_small_commit_answer_is_not_resent_and_may_have_taken_effect() {
+    let d = FakeDaemon::full();
+    d.state.lock().unwrap().lose_answer_of = Some("commitsmall".into());
+    let c = CtlClient::new(d.path());
+    let ops = [("operations", head('a'), b"op".to_vec())];
+    let err = c.commit_small("c1", 0, &[head('a')], &ops).unwrap_err();
+    assert!(matches!(err, StoreError::AnswerLost { .. }), "{err}");
+    assert_eq!(d.state.lock().unwrap().lines, 1, "the request was resent");
+}
