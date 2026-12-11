@@ -46,11 +46,13 @@ pub fn socket_path(
         return Ok(known.clone());
     }
     let found = resolve_socket(ctx, store_dir)?;
-    ctx.sockets
+    Ok(ctx
+        .sockets
         .lock()
         .unwrap()
-        .insert(store_dir.to_owned(), found.clone());
-    Ok(found)
+        .entry(store_dir.to_owned())
+        .or_insert(found)
+        .clone())
 }
 
 fn resolve_socket(
@@ -75,20 +77,19 @@ fn resolve_socket(
     match want {
         Some(want) => candidates
             .into_iter()
-            .find(|c| {
-                CtlClient::speculative_in(ctx.clone(), c, IDENTITY_TIMEOUT)
-                    .whoami()
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(want.as_str())
-            })
+            .find(|c| probe_candidate(ctx, c, &want))
             .ok_or_else(|| {
                 std::io::Error::other(format!("no control socket serves the workspace {want}"))
             }),
         None => candidates
             .iter()
-            .find(|c| UnixStream::connect(c).is_ok())
+            .find(|c| {
+                if crate::keep::enabled() {
+                    connect_by(c, std::time::Instant::now() + IDENTITY_TIMEOUT).is_ok()
+                } else {
+                    UnixStream::connect(c).is_ok()
+                }
+            })
             .or(candidates.first())
             .cloned()
             .ok_or_else(|| {
@@ -98,6 +99,119 @@ fn resolve_socket(
                 )
             }),
     }
+}
+
+fn sockaddr_of(path: &Path) -> std::io::Result<libc::sockaddr_un> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    addr.sun_family = libc::AF_UNIX as _;
+    for (to, from) in addr.sun_path.iter_mut().zip(bytes) {
+        *to = *from as _;
+    }
+    Ok(addr)
+}
+
+fn connect_by(path: &Path, deadline: std::time::Instant) -> std::io::Result<UnixStream> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::time::Instant;
+    let timed_out = || std::io::Error::from(std::io::ErrorKind::TimedOut);
+    let addr = sockaddr_of(path)?;
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let raw = owned.as_raw_fd();
+    let flagged = unsafe {
+        libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+            && libc::fcntl(raw, libc::F_SETFL, libc::O_NONBLOCK) == 0
+    };
+    if !flagged {
+        return Err(std::io::Error::last_os_error());
+    }
+    let wait = |events: libc::c_short, cap_ms: u128| -> std::io::Result<libc::c_short> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(timed_out());
+        }
+        let mut pfd = libc::pollfd {
+            fd: raw,
+            events,
+            revents: 0,
+        };
+        let ms = left.as_millis().clamp(1, cap_ms) as libc::c_int;
+        unsafe { libc::poll(&mut pfd, 1, ms) };
+        Ok(pfd.revents)
+    };
+    loop {
+        let rc = unsafe {
+            libc::connect(
+                raw,
+                (&raw const addr).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EINPROGRESS) => {
+                while wait(libc::POLLOUT, 50)? == 0 {}
+                let mut code: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                unsafe {
+                    libc::getsockopt(
+                        raw,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&raw mut code).cast(),
+                        &mut len,
+                    )
+                };
+                if code == 0 {
+                    break;
+                }
+                return Err(std::io::Error::from_raw_os_error(code));
+            }
+            Some(libc::EAGAIN) => {
+                wait(0, 2)?;
+            }
+            _ => return Err(err),
+        }
+    }
+    let stream = UnixStream::from(owned);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+fn probe_candidate(ctx: &Arc<crate::context::CommandContext>, path: &Path, want: &str) -> bool {
+    if !crate::keep::enabled() {
+        let probe = CtlClient::speculative_in(ctx.clone(), path, IDENTITY_TIMEOUT);
+        let chosen = probe.whoami().ok().flatten().as_deref() == Some(want);
+        if chosen {
+            probe.hand_over();
+        }
+        return chosen;
+    }
+    let client = CtlClient::build(ctx.clone(), path.to_owned());
+    let Ok((conn, who)) = client.identified() else {
+        return false;
+    };
+    let served = match &who {
+        Who::Named { workspace, .. } => Some(workspace.as_str()),
+        Who::Legacy { workspace } => workspace.as_deref(),
+    };
+    if served != Some(want) || client.admit(&who, Some(want)).is_err() {
+        return false;
+    }
+    ctx.probes.lock().unwrap().insert(path.to_owned(), conn);
+    true
 }
 
 impl From<crate::context::NoContext> for StoreError {
@@ -411,9 +525,41 @@ fn decode(data: &str) -> StoreResult<Vec<u8>> {
         .map_err(|e| StoreError::Protocol(e.to_string()))
 }
 
-struct Conn {
+pub(crate) struct Conn {
     w: UnixStream,
     r: BufReader<UnixStream>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Daemon {
+    Instance(crate::keep::Instance),
+    Legacy,
+    Unverified,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Binding {
+    daemon: Daemon,
+    workspace: Option<Arc<str>>,
+}
+
+enum Who {
+    Named {
+        workspace: String,
+        instance: crate::keep::Instance,
+        epoch: u64,
+    },
+    Legacy {
+        workspace: Option<String>,
+    },
+}
+
+const WHO_LINE_LIMIT: usize = 4096;
+const INSTANCE_LIMIT: usize = 64;
+
+#[derive(Debug)]
+struct Identity {
+    workspace: Option<String>,
 }
 
 impl std::fmt::Debug for Conn {
@@ -442,7 +588,7 @@ pub struct CtlClient {
     no_batch: AtomicBool,
     has_sent: std::sync::atomic::AtomicUsize,
     read_timeout: Option<std::time::Duration>,
-    endpoint: std::sync::OnceLock<Option<crate::keep::SockId>>,
+    identity: std::sync::OnceLock<Identity>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -560,15 +706,26 @@ impl CtlClient {
     }
 
     pub fn new_in(ctx: Arc<crate::context::CommandContext>, path: impl Into<PathBuf>) -> Self {
+        let client = Self::build(ctx, path.into());
+        let adopted = client.ctx.probes.lock().unwrap().remove(&client.path);
+        if let Some(conn) = adopted {
+            let _ = conn.w.set_read_timeout(None);
+            let _ = conn.w.set_write_timeout(None);
+            client.idle.lock().unwrap().push(conn);
+        }
+        client
+    }
+
+    fn build(ctx: Arc<crate::context::CommandContext>, path: PathBuf) -> Self {
         Self {
-            path: path.into(),
+            path,
             ctx,
             idle: Mutex::new(Vec::new()),
             known: Mutex::new(HashSet::new()),
             no_batch: AtomicBool::new(false),
             has_sent: std::sync::atomic::AtomicUsize::new(0),
             read_timeout: None,
-            endpoint: std::sync::OnceLock::new(),
+            identity: std::sync::OnceLock::new(),
         }
     }
 
@@ -585,7 +742,7 @@ impl CtlClient {
     ) -> Self {
         Self {
             read_timeout: Some(timeout),
-            ..Self::new_in(ctx, path)
+            ..Self::build(ctx, path.into())
         }
     }
 
@@ -630,44 +787,71 @@ impl CtlClient {
         }
     }
 
-    /// The socket file that every connection of this client reached, when the file was the same
-    /// before and after the connect. A client never talks to two endpoints.
-    fn endpoint(&self) -> Option<&crate::keep::SockId> {
-        self.endpoint.get().and_then(Option::as_ref)
+    pub(crate) fn binding(&self) -> Option<Binding> {
+        self.ctx.bindings.lock().unwrap().get(&self.path).cloned()
     }
 
-    fn bind(&self, id: &crate::keep::SockId) -> bool {
-        self.endpoint.get_or_init(|| Some(id.clone())).as_ref() == Some(id)
+    fn instance(&self) -> Option<crate::keep::Instance> {
+        if !crate::keep::enabled() {
+            return None;
+        }
+        match self.binding()?.daemon {
+            Daemon::Instance(i) => Some(i),
+            _ => None,
+        }
     }
 
-    fn keep_id(&self) -> Option<crate::keep::SockId> {
-        let now = crate::keep::SockId::of(&self.path)?;
-        match self.endpoint.get() {
-            None => Some(now),
-            Some(Some(e)) if *e == now => Some(now),
-            Some(_) => None,
+    fn bound_instance(&self) -> Option<crate::keep::Instance> {
+        if crate::keep::enabled()
+            && self.binding().is_none()
+            && let Ok(conn) = self.connect()
+        {
+            self.idle.lock().unwrap().push(conn);
+        }
+        self.instance()
+    }
+
+    fn drops(e: &StoreError) -> bool {
+        match e {
+            StoreError::Local(_) | StoreError::NotFound(_) => false,
+            StoreError::Daemon { code, .. } => !matches!(
+                code,
+                Code::NotFound | Code::UnknownOp | Code::InvalidRequest | Code::GenerationConflict
+            ),
+            _ => true,
         }
     }
 
     fn failed(&self, e: &StoreError) {
-        if !e.is(&Code::NotFound)
-            && let Some(id) = self.endpoint()
+        if Self::drops(e)
+            && let Some(instance) = self.instance()
         {
-            crate::keep::drop_sock(id);
+            crate::keep::drop_instance(&instance);
         }
     }
 
-    fn connect(&self) -> StoreResult<Conn> {
-        let before = crate::keep::SockId::of(&self.path);
-        let w = UnixStream::connect(&self.path).map_err(|e| self.io_err(e))?;
-        let after = crate::keep::SockId::of(&self.path);
-        let reached = if before == after { before } else { None };
-        let kept = self.endpoint.get_or_init(|| reached.clone());
-        if *kept != reached {
-            return Err(self.io_err(std::io::Error::other(
-                "the control socket was replaced while this command ran",
-            )));
+    fn validated<T>(&self, r: StoreResult<T>) -> StoreResult<T> {
+        if let Err(e @ StoreError::Protocol(_)) = &r {
+            self.failed(e);
         }
+        r
+    }
+
+    fn dial(&self) -> StoreResult<Conn> {
+        let w = if crate::keep::enabled() {
+            self.dial_by(std::time::Instant::now() + self.bound())?
+        } else {
+            UnixStream::connect(&self.path).map_err(|e| self.io_err(e))?
+        };
+        self.wrap(w)
+    }
+
+    fn bound(&self) -> std::time::Duration {
+        self.read_timeout
+            .map_or(IDENTITY_TIMEOUT, |t| t.min(IDENTITY_TIMEOUT))
+    }
+
+    fn wrap(&self, w: UnixStream) -> StoreResult<Conn> {
         w.set_read_timeout(self.read_timeout)
             .map_err(|e| self.io_err(e))?;
         w.set_write_timeout(self.read_timeout)
@@ -677,6 +861,212 @@ impl CtlClient {
             w,
             r: BufReader::with_capacity(1 << 20, r),
         })
+    }
+
+    fn connect(&self) -> StoreResult<Conn> {
+        if !crate::keep::enabled() {
+            return self.dial();
+        }
+        self.check_live()?;
+        let bound = self.binding();
+        let checked = bound.as_ref().is_none_or(|b| match b.daemon {
+            Daemon::Unverified => false,
+            Daemon::Legacy => b.workspace.is_some(),
+            Daemon::Instance(_) => true,
+        });
+        if !checked {
+            return self.dial();
+        }
+        match self.identified() {
+            Ok((conn, who)) => self.admit(&who, None).map(|()| conn),
+            Err(e) if bound.is_none() => {
+                if self.bind(Daemon::Unverified, None).daemon == Daemon::Unverified {
+                    self.dial()
+                } else {
+                    Err(self.handshake_error(e))
+                }
+            }
+            Err(e) => Err(self.handshake_error(e)),
+        }
+    }
+
+    fn handshake_error(&self, e: StoreError) -> StoreError {
+        match e {
+            e @ StoreError::Io { .. } => e,
+            e => self.io_err(std::io::Error::other(format!(
+                "the daemon of the control socket did not answer whoami: {e}"
+            ))),
+        }
+    }
+
+    fn mismatch(&self, what: &str) -> StoreError {
+        self.io_err(std::io::Error::other(format!(
+            "the daemon of the control socket changed while this command ran: {what}"
+        )))
+    }
+
+    fn bind(&self, daemon: Daemon, workspace: Option<Arc<str>>) -> Binding {
+        self.ctx
+            .bindings
+            .lock()
+            .unwrap()
+            .entry(self.path.clone())
+            .or_insert(Binding { daemon, workspace })
+            .clone()
+    }
+
+    /// One deadline covers the dial and the whole reply, so a listener that stalls at any step
+    /// cannot hold a command longer than `IDENTITY_TIMEOUT`.
+    fn identified(&self) -> StoreResult<(Conn, Who)> {
+        self.check_live()?;
+        let deadline = std::time::Instant::now() + self.bound();
+        let mut conn = self.wrap(self.dial_by(deadline)?)?;
+        self.check_live()?;
+        let who = self.ask_who(&mut conn, deadline)?;
+        let _ = conn.w.set_read_timeout(self.read_timeout);
+        let _ = conn.w.set_write_timeout(self.read_timeout);
+        Ok((conn, who))
+    }
+
+    fn left(&self, deadline: std::time::Instant) -> StoreResult<std::time::Duration> {
+        Some(deadline.saturating_duration_since(std::time::Instant::now()))
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| self.io_err(std::io::ErrorKind::TimedOut.into()))
+    }
+
+    fn dial_by(&self, deadline: std::time::Instant) -> StoreResult<UnixStream> {
+        connect_by(&self.path, deadline).map_err(|e| self.io_err(e))
+    }
+
+    fn ask_who(&self, conn: &mut Conn, deadline: std::time::Instant) -> StoreResult<Who> {
+        #[derive(Deserialize)]
+        struct Reply {
+            workspace: String,
+            #[serde(default)]
+            instance: Option<String>,
+            #[serde(default)]
+            epoch: Option<u64>,
+        }
+        conn.w
+            .set_write_timeout(Some(self.left(deadline)?))
+            .map_err(|e| self.io_err(e))?;
+        conn.w
+            .write_all(&self.encode(&Request::Whoami))
+            .map_err(|e| self.io_err(e))?;
+        let mut line = Vec::new();
+        loop {
+            conn.w
+                .set_read_timeout(Some(self.left(deadline)?))
+                .map_err(|e| self.io_err(e))?;
+            let buf = conn.r.fill_buf().map_err(|e| self.io_err(e))?;
+            if buf.is_empty() {
+                return Err(self.io_err(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+            let end = buf.iter().position(|b| *b == b'\n');
+            let take = end.map_or(buf.len(), |i| i + 1);
+            if line.len() + take > WHO_LINE_LIMIT {
+                return Err(StoreError::Protocol("the whoami answer is too long".into()));
+            }
+            line.extend_from_slice(&buf[..take]);
+            conn.r.consume(take);
+            if end.is_some() {
+                break;
+            }
+        }
+        let v: Value =
+            serde_json::from_slice(&line).map_err(|e| StoreError::Protocol(e.to_string()))?;
+        match Self::answered(&v) {
+            Some(e) if e.is(&Code::UnknownOp) => return Ok(Who::Legacy { workspace: None }),
+            Some(e) => return Err(e),
+            None => {}
+        }
+        let r: Reply =
+            serde_json::from_value(v).map_err(|e| StoreError::Protocol(e.to_string()))?;
+        match r.instance.filter(|i| !i.is_empty()) {
+            Some(i) if i.len() > INSTANCE_LIMIT => {
+                Err(StoreError::Protocol("the instance is too long".into()))
+            }
+            Some(i) => Ok(Who::Named {
+                workspace: r.workspace,
+                instance: i.into(),
+                epoch: r.epoch.unwrap_or(0),
+            }),
+            None => Ok(Who::Legacy {
+                workspace: Some(r.workspace),
+            }),
+        }
+    }
+
+    fn daemon_of(who: &Who) -> (Daemon, Option<&str>, Option<u64>) {
+        match who {
+            Who::Named {
+                workspace,
+                instance,
+                epoch,
+            } => (
+                Daemon::Instance(instance.clone()),
+                Some(workspace.as_str()),
+                Some(*epoch),
+            ),
+            Who::Legacy { workspace } => (Daemon::Legacy, workspace.as_deref(), None),
+        }
+    }
+
+    fn agrees(b: &Binding, daemon: &Daemon, workspace: Option<&str>) -> bool {
+        b.daemon == *daemon && b.workspace.as_deref() == workspace
+    }
+
+    fn claim(&self, daemon: &Daemon, workspace: Option<&str>, want: Option<&str>) -> bool {
+        let mut bound = self.ctx.bindings.lock().unwrap();
+        match bound.get(&self.path) {
+            Some(b) => {
+                Self::agrees(b, daemon, workspace) && want.is_none_or(|w| workspace == Some(w))
+            }
+            None if want.is_some_and(|w| workspace != Some(w)) => false,
+            None => {
+                bound.insert(
+                    self.path.clone(),
+                    Binding {
+                        daemon: daemon.clone(),
+                        workspace: workspace.map(Into::into),
+                    },
+                );
+                true
+            }
+        }
+    }
+
+    /// The fence comes before the binding so that no reader sees the instance bound while an older
+    /// epoch of it is still cached.
+    fn admit(&self, who: &Who, want: Option<&str>) -> StoreResult<()> {
+        let (daemon, workspace, epoch) = Self::daemon_of(who);
+        if self
+            .binding()
+            .is_some_and(|b| !Self::agrees(&b, &daemon, workspace))
+        {
+            return Err(self.mismatch("another daemon"));
+        }
+        if let (Daemon::Instance(i), Some(epoch)) = (&daemon, epoch) {
+            crate::keep::observe(i, epoch);
+        }
+        if !self.claim(&daemon, workspace, want) {
+            return Err(self.mismatch("another daemon"));
+        }
+        let _ = self.identity.set(Identity {
+            workspace: workspace.map(str::to_owned),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn hand_over(&self) {
+        let conn = self.idle.lock().unwrap().pop();
+        if let Some(conn) = conn {
+            self.ctx
+                .probes
+                .lock()
+                .unwrap()
+                .insert(self.path.clone(), conn);
+        }
     }
 
     fn call_once(&self, conn: &mut Conn, line: &[u8]) -> StoreResult<Value> {
@@ -708,13 +1098,23 @@ impl CtlClient {
         let _step = self.ctx.step("daemon", op_of(&line));
         let tries = if req.is_idempotent() { 2 } else { 1 };
         let mut last = None;
+        let mut sent = false;
         for _ in 0..tries {
             self.check_live()?;
             let pooled = self.idle.lock().unwrap().pop();
             let mut conn = match pooled {
                 Some(c) => c,
-                None => self.connect()?,
+                None => match self.connect() {
+                    Ok(c) => c,
+                    Err(StoreError::Io { path, source }) => {
+                        last = Some((path, source));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
             };
+            self.check_live()?;
+            sent = true;
             match self.call_once(&mut conn, &line) {
                 Ok(v) => {
                     self.idle.lock().unwrap().push(conn);
@@ -728,7 +1128,7 @@ impl CtlClient {
             }
         }
         let (path, source) = last.expect("one try ran");
-        Err(if req.is_idempotent() {
+        Err(if req.is_idempotent() || !sent {
             StoreError::Io { path, source }
         } else {
             StoreError::AnswerLost { path, source }
@@ -770,15 +1170,17 @@ impl CtlClient {
     /// change token of the walk that listed it. The daemon leaves out each directory of `skip`
     /// that the base tree lacks, and a daemon without the field leaves out none.
     pub fn dirty(&self, skip: &[String], since: Option<&str>) -> StoreResult<DirtyReply> {
-        let req = Request::Dirty {
-            skip: skip.to_vec(),
-            since: since.map(str::to_owned),
-        };
-        let reply: DirtyReply = self.call_as(&req).map_err(not_overlay)?;
-        if reply.token.is_empty() {
-            return Err(StoreError::Protocol(NOT_OVERLAY.into()));
-        }
-        Ok(reply)
+        self.validated((|| {
+            let req = Request::Dirty {
+                skip: skip.to_vec(),
+                since: since.map(str::to_owned),
+            };
+            let reply: DirtyReply = self.call_as(&req).map_err(not_overlay)?;
+            if reply.token.is_empty() {
+                return Err(StoreError::Protocol(NOT_OVERLAY.into()));
+            }
+            Ok(reply)
+        })())
     }
 
     /// Hands the finished spans of the command to the daemon, which exports them. `Ok(false)` is a daemon that
@@ -795,33 +1197,39 @@ impl CtlClient {
         }
     }
 
+    fn checked_whoami(&self) -> StoreResult<Option<String>> {
+        self.check_live()?;
+        if let Some(known) = self.identity.get() {
+            return Ok(known.workspace.clone());
+        }
+        if let Some(b) = self.binding() {
+            return match b.daemon {
+                Daemon::Unverified => Err(self.handshake_error(StoreError::Local(
+                    "the first check of the daemon failed".into(),
+                ))),
+                _ => Ok(b.workspace.as_deref().map(str::to_owned)),
+            };
+        }
+        let (conn, who) = self.identified().map_err(|e| self.handshake_error(e))?;
+        self.check_live()?;
+        self.admit(&who, None)?;
+        self.idle.lock().unwrap().push(conn);
+        Ok(self.identity.get().and_then(|k| k.workspace.clone()))
+    }
+
     pub fn whoami(&self) -> StoreResult<Option<String>> {
         #[derive(Deserialize)]
         struct Who {
             workspace: String,
         }
-        let id = self.keep_id();
-        if let Some(kept) = id.as_ref().and_then(crate::keep::who) {
-            UnixStream::connect(&self.path).map_err(|e| self.io_err(e))?;
-            if self.keep_id() == id && id.as_ref().is_some_and(|i| self.bind(i)) {
-                return Ok(kept);
-            }
+        if crate::keep::enabled() {
+            return self.checked_whoami();
         }
-        let seen = id
-            .as_ref()
-            .map_or_else(Default::default, crate::keep::generation);
-        let answer = match self.call_as::<Who>(&Request::Whoami) {
-            Ok(w) => Some(w.workspace),
-            Err(e) if e.code() == Some(&Code::UnknownOp) => None,
-            Err(e) => return Err(e),
-        };
-        if let Some(id) = id
-            && self.endpoint() == Some(&id)
-            && self.check_live().is_ok()
-        {
-            crate::keep::keep_who(id, seen, answer.clone());
+        match self.call_as::<Who>(&Request::Whoami) {
+            Ok(w) => Ok(Some(w.workspace)),
+            Err(e) if e.code() == Some(&Code::UnknownOp) => Ok(None),
+            Err(e) => Err(e),
         }
-        Ok(answer)
     }
 
     /// The change token of the upper directory, without the directories of `skip` that the base
@@ -1054,12 +1462,13 @@ impl CtlClient {
     /// Raises the claim epoch of the mount, which signs the node grants of the daemon, and returns
     /// the epoch in force. The daemon refuses a lower epoch with `vcs_claim_lost`.
     pub fn rebind(&self, epoch: u64) -> StoreResult<u64> {
-        if let Some(id) = self.keep_id() {
-            crate::keep::drop_sock(&id);
+        let instance = self.instance();
+        if let Some(i) = &instance {
+            crate::keep::drop_instance(i);
         }
         let answer = self.call_as::<wire::EpochReply>(&Request::Rebind { epoch });
-        if let Some(id) = self.endpoint() {
-            crate::keep::drop_sock(id);
+        if let Some(i) = instance.or_else(|| self.instance()) {
+            crate::keep::drop_instance(&i);
         }
         Ok(answer?.epoch)
     }
@@ -1116,25 +1525,27 @@ impl CtlClient {
     }
 
     fn swap_once(&self, req: &Request) -> StoreResult<RefSwap> {
-        let v = self.exchange(req).inspect_err(|e| self.failed(e))?;
-        let Some(e) = Self::answered(&v) else {
-            let delete = matches!(req, Request::SwapRef { delete: true, .. });
-            return Ok(RefSwap::Swapped(if delete {
-                None
-            } else {
-                Some(parse::<wire::RefReply>(v)?.stored)
-            }));
-        };
-        if !e.is(&Code::GenerationConflict) {
-            self.failed(&e);
-            return Err(e);
-        }
-        let stored = v
-            .get("ref")
-            .map(|r| serde_json::from_value(r.clone()))
-            .transpose()
-            .map_err(|e| StoreError::Protocol(e.to_string()))?;
-        Ok(RefSwap::Conflict(stored))
+        self.validated((|| {
+            let v = self.exchange(req).inspect_err(|e| self.failed(e))?;
+            let Some(e) = Self::answered(&v) else {
+                let delete = matches!(req, Request::SwapRef { delete: true, .. });
+                return Ok(RefSwap::Swapped(if delete {
+                    None
+                } else {
+                    Some(parse::<wire::RefReply>(v)?.stored)
+                }));
+            };
+            if !e.is(&Code::GenerationConflict) {
+                self.failed(&e);
+                return Err(e);
+            }
+            let stored = v
+                .get("ref")
+                .map(|r| serde_json::from_value(r.clone()))
+                .transpose()
+                .map_err(|e| StoreError::Protocol(e.to_string()))?;
+            Ok(RefSwap::Conflict(stored))
+        })())
     }
 
     /// Stores one object of the op log of the workspace; `kind` is "operations" or "views".
@@ -1179,66 +1590,70 @@ impl CtlClient {
     /// Asks the daemon which objects the store holds, without reading them. A daemon without the
     /// `has` op fails with the code `unknown_op`.
     pub fn has(&self, ids: &[gix::ObjectId]) -> StoreResult<Vec<bool>> {
-        let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(HAS_BATCH) {
-            let shas = chunk.iter().map(ToString::to_string).collect();
-            self.has_sent.fetch_add(1, Ordering::Relaxed);
-            let present = self
-                .call_as::<wire::Present>(&Request::Has { shas })?
-                .present;
-            if present.len() != chunk.len() {
-                return Err(StoreError::Protocol("has answered another count".into()));
+        self.validated((|| {
+            let mut out = Vec::with_capacity(ids.len());
+            for chunk in ids.chunks(HAS_BATCH) {
+                let shas = chunk.iter().map(ToString::to_string).collect();
+                self.has_sent.fetch_add(1, Ordering::Relaxed);
+                let present = self
+                    .call_as::<wire::Present>(&Request::Has { shas })?
+                    .present;
+                if present.len() != chunk.len() {
+                    return Err(StoreError::Protocol("has answered another count".into()));
+                }
+                out.extend(present);
             }
-            out.extend(present);
-        }
-        Ok(out)
+            Ok(out)
+        })())
     }
 
     fn get_batch(&self, ids: &[gix::ObjectId], max_size: u64) -> StoreResult<Vec<Option<Vec<u8>>>> {
-        let req = Request::GetBatch {
-            shas: ids.iter().map(ToString::to_string).collect(),
-            max_size: Some(max_size),
-        };
-        let reply: wire::Datas = match self.call_as(&req) {
-            Err(e) if e.is(&Code::UnknownOp) => {
-                return ids.iter().map(|id| self.get_one(id, max_size)).collect();
-            }
-            Err(e) if e.is(&Code::ObjectTooLarge) => {
-                if ids.len() == 1 {
-                    return Ok(vec![None]);
+        self.validated((|| {
+            let req = Request::GetBatch {
+                shas: ids.iter().map(ToString::to_string).collect(),
+                max_size: Some(max_size),
+            };
+            let reply: wire::Datas = match self.call_as(&req) {
+                Err(e) if e.is(&Code::UnknownOp) => {
+                    return ids.iter().map(|id| self.get_one(id, max_size)).collect();
                 }
-                let (a, b) = ids.split_at(ids.len() / 2);
-                let mut out = self.get_batch(a, max_size)?;
-                out.extend(self.get_batch(b, max_size)?);
-                return Ok(out);
+                Err(e) if e.is(&Code::ObjectTooLarge) => {
+                    if ids.len() == 1 {
+                        return Ok(vec![None]);
+                    }
+                    let (a, b) = ids.split_at(ids.len() / 2);
+                    let mut out = self.get_batch(a, max_size)?;
+                    out.extend(self.get_batch(b, max_size)?);
+                    return Ok(out);
+                }
+                other => other?,
+            };
+            if reply.datas.len() != ids.len() {
+                return Err(StoreError::Protocol(
+                    "getbatch answered another count".into(),
+                ));
             }
-            other => other?,
-        };
-        if reply.datas.len() != ids.len() {
-            return Err(StoreError::Protocol(
-                "getbatch answered another count".into(),
-            ));
-        }
-        let mut out = Vec::with_capacity(ids.len());
-        for (i, (id, d)) in ids.iter().zip(&reply.datas).enumerate() {
-            if reply.large.contains(&(i as u64)) {
-                out.push(None);
-                continue;
+            let mut out = Vec::with_capacity(ids.len());
+            for (i, (id, d)) in ids.iter().zip(&reply.datas).enumerate() {
+                if reply.large.contains(&(i as u64)) {
+                    out.push(None);
+                    continue;
+                }
+                let data = decode(d)?;
+                if hash_object(Kind::Blob, &data) != *id {
+                    return Err(StoreError::Protocol(format!(
+                        "daemon sent wrong bytes for {id}"
+                    )));
+                }
+                crate::trace::count(&self.ctx, 1, data.len() as u64);
+                out.push(Some(data));
             }
-            let data = decode(d)?;
-            if hash_object(Kind::Blob, &data) != *id {
-                return Err(StoreError::Protocol(format!(
-                    "daemon sent wrong bytes for {id}"
-                )));
-            }
-            crate::trace::count(&self.ctx, 1, data.len() as u64);
-            out.push(Some(data));
-        }
-        Ok(out)
+            Ok(out)
+        })())
     }
 
     fn get_one(&self, id: &gix::ObjectId, max_size: u64) -> StoreResult<Option<Vec<u8>>> {
-        match self.get(id) {
+        self.validated(match self.get(id) {
             Ok((Kind::Blob, data)) if data.len() as u64 > max_size => Ok(None),
             Ok((Kind::Blob, data)) => Ok(Some(data)),
             Ok((kind, _)) => Err(StoreError::Protocol(format!(
@@ -1246,7 +1661,7 @@ impl CtlClient {
             ))),
             Err(e) if e.is(&Code::ObjectTooLarge) => Ok(None),
             Err(e) => Err(e),
-        }
+        })
     }
 }
 
@@ -1360,205 +1775,236 @@ impl ObjectStore for CtlClient {
     }
 
     fn walk(&self, id: &gix::ObjectId, limit: usize) -> StoreResult<Option<Vec<Vec<u8>>>> {
-        #[derive(Deserialize)]
-        struct Walked {
-            objects: Vec<wire::TypeData>,
-        }
-        let req = Request::Walk {
-            sha: id.to_string(),
-            limit,
-        };
-        let reply: Walked = match self.call_as(&req) {
-            Err(e) if e.is(&Code::UnknownOp) => return Ok(None),
-            Err(e) if e.is(&Code::NotFound) => return Err(StoreError::NotFound(id.to_string())),
-            other => other?,
-        };
-        let mut commits = Vec::with_capacity(reply.objects.len());
-        for o in reply.objects {
-            if parse_kind(&o.kind)? != Kind::Commit {
-                return Err(StoreError::Protocol("walk answered a non-commit".into()));
+        self.validated((|| {
+            #[derive(Deserialize)]
+            struct Walked {
+                objects: Vec<wire::TypeData>,
             }
-            commits.push(decode(&o.data)?);
-        }
-        check_ancestry(id, &commits)?;
-        crate::trace::count(&self.ctx, 1, commits.iter().map(|c| c.len() as u64).sum());
-        Ok(Some(commits))
+            let req = Request::Walk {
+                sha: id.to_string(),
+                limit,
+            };
+            let reply: Walked = match self.call_as(&req) {
+                Err(e) if e.is(&Code::UnknownOp) => return Ok(None),
+                Err(e) if e.is(&Code::NotFound) => {
+                    return Err(StoreError::NotFound(id.to_string()));
+                }
+                other => other?,
+            };
+            let mut commits = Vec::with_capacity(reply.objects.len());
+            for o in reply.objects {
+                if parse_kind(&o.kind)? != Kind::Commit {
+                    return Err(StoreError::Protocol("walk answered a non-commit".into()));
+                }
+                commits.push(decode(&o.data)?);
+            }
+            check_ancestry(id, &commits)?;
+            crate::trace::count(&self.ctx, 1, commits.iter().map(|c| c.len() as u64).sum());
+            Ok(Some(commits))
+        })())
     }
 
     fn trees(&self, id: &gix::ObjectId, max_size: u64) -> StoreResult<Option<TreeObjects>> {
-        #[derive(Deserialize)]
-        struct Trees {
-            objects: Vec<wire::TypeData>,
-        }
-        let req = Request::Trees {
-            sha: id.to_string(),
-            max_size,
-        };
-        let reply: Trees = match self.call_as(&req) {
-            Err(e) if e.is(&Code::UnknownOp) => return Ok(None),
-            Err(e) if e.is(&Code::NotFound) => return Err(StoreError::NotFound(id.to_string())),
-            other => other?,
-        };
-        let mut trees = Vec::with_capacity(reply.objects.len());
-        for o in reply.objects {
-            if parse_kind(&o.kind)? != Kind::Tree {
-                return Err(StoreError::Protocol("trees answered a non-tree".into()));
+        self.validated((|| {
+            #[derive(Deserialize)]
+            struct Trees {
+                objects: Vec<wire::TypeData>,
             }
-            let data = decode(&o.data)?;
-            trees.push((hash_object(Kind::Tree, &data), data));
-        }
-        if trees.first().is_none_or(|(first, _)| first != id) {
-            return Err(StoreError::Protocol(
-                "trees did not answer the root first".into(),
-            ));
-        }
-        crate::trace::count(
-            &self.ctx,
-            1,
-            trees.iter().map(|(_, d)| d.len() as u64).sum(),
-        );
-        Ok(Some(trees))
+            let req = Request::Trees {
+                sha: id.to_string(),
+                max_size,
+            };
+            let reply: Trees = match self.call_as(&req) {
+                Err(e) if e.is(&Code::UnknownOp) => return Ok(None),
+                Err(e) if e.is(&Code::NotFound) => {
+                    return Err(StoreError::NotFound(id.to_string()));
+                }
+                other => other?,
+            };
+            let mut trees = Vec::with_capacity(reply.objects.len());
+            for o in reply.objects {
+                if parse_kind(&o.kind)? != Kind::Tree {
+                    return Err(StoreError::Protocol("trees answered a non-tree".into()));
+                }
+                let data = decode(&o.data)?;
+                trees.push((hash_object(Kind::Tree, &data), data));
+            }
+            if trees.first().is_none_or(|(first, _)| first != id) {
+                return Err(StoreError::Protocol(
+                    "trees did not answer the root first".into(),
+                ));
+            }
+            crate::trace::count(
+                &self.ctx,
+                1,
+                trees.iter().map(|(_, d)| d.len() as u64).sum(),
+            );
+            Ok(Some(trees))
+        })())
     }
 
     fn get(&self, id: &gix::ObjectId) -> StoreResult<(Kind, Vec<u8>)> {
-        let held = self
-            .ctx
-            .deferred
-            .lock()
-            .unwrap()
-            .get(&self.path)
-            .and_then(|b| {
-                let sending = b.sending.iter().flat_map(|s| s.iter());
-                b.held
-                    .iter()
-                    .chain(sending)
-                    .find(|(i, _, _)| i == id)
-                    .map(|(_, k, d)| (*k, d.clone()))
-            });
-        if let Some(found) = held {
-            return Ok(found);
-        }
-        let sock = self.keep_id().filter(|_| self.check_live().is_ok());
-        if let Some(s) = &sock
-            && let Some(found) = crate::keep::object(s, id)
-            && self.bind(s)
-        {
-            return Ok(found);
-        }
-        let seen = sock
-            .as_ref()
-            .map_or_else(Default::default, crate::keep::generation);
-        let req = Request::Get {
-            sha: id.to_string(),
-        };
-        let reply: wire::TypeData = match self.call_as(&req) {
-            Err(e) if e.is(&Code::NotFound) => return Err(StoreError::NotFound(id.to_string())),
-            other => other?,
-        };
-        let checked = parse_kind(&reply.kind).and_then(|kind| {
+        self.validated((|| {
+            let held = self
+                .ctx
+                .deferred
+                .lock()
+                .unwrap()
+                .get(&self.path)
+                .and_then(|b| {
+                    let sending = b.sending.iter().flat_map(|s| s.iter());
+                    b.held
+                        .iter()
+                        .chain(sending)
+                        .find(|(i, _, _)| i == id)
+                        .map(|(_, k, d)| (*k, d.clone()))
+                });
+            if let Some(found) = held {
+                return Ok(found);
+            }
+            let instance = self
+                .check_live()
+                .ok()
+                .and_then(|()| self.bound_instance())
+                .filter(|_| self.check_live().is_ok());
+            if let Some(i) = &instance
+                && let Some(found) = crate::keep::object(i, id)
+            {
+                return Ok(found);
+            }
+            let seen = instance.as_ref().map(crate::keep::token_of);
+            let req = Request::Get {
+                sha: id.to_string(),
+            };
+            let reply: wire::TypeData = match self.call_as(&req) {
+                Err(e) if e.is(&Code::NotFound) => {
+                    return Err(StoreError::NotFound(id.to_string()));
+                }
+                other => other?,
+            };
+            let kind = parse_kind(&reply.kind)?;
             let data = decode(&reply.data)?;
             if hash_object(kind, &data) != *id {
                 return Err(StoreError::Protocol(format!(
                     "daemon sent wrong bytes for {id}"
                 )));
             }
-            Ok((kind, data))
-        });
-        let (kind, data) = match checked {
-            Ok(found) => found,
-            Err(e) => {
-                self.failed(&e);
-                return Err(e);
+            crate::trace::count(&self.ctx, 1, data.len() as u64);
+            if let Some(i) = &instance
+                && let Some(seen) = seen
+                && self.instance().as_ref() == Some(i)
+                && self.check_live().is_ok()
+            {
+                crate::keep::keep_object(i, seen, *id, kind, &data);
             }
-        };
-        crate::trace::count(&self.ctx, 1, data.len() as u64);
-        if let Some(sock) = sock
-            && self.endpoint() == Some(&sock)
-            && self.check_live().is_ok()
-        {
-            crate::keep::keep_object(sock, seen, *id, kind, &data);
-        }
-        Ok((kind, data))
+            Ok((kind, data))
+        })())
     }
 
     fn put(&self, kind: Kind, data: &[u8]) -> StoreResult<gix::ObjectId> {
-        let id = hash_object(kind, data);
-        if self.known.lock().unwrap().contains(&id) {
-            return Ok(id);
-        }
-        if data.len() as u64 > MAX_OBJECT_BYTES {
-            return Err(too_large(data.len()));
-        }
-        let req = Request::Put {
-            kind: kind_name(kind).to_owned(),
-            data: B64.encode(data),
-        };
-        let sha = self.call_as::<wire::Sha>(&req)?.sha;
-        if id.to_hex() != sha {
-            return Err(StoreError::Protocol(format!(
-                "daemon sha {sha} != local {id}"
-            )));
-        }
-        self.known.lock().unwrap().insert(id);
-        crate::trace::count(&self.ctx, 1, data.len() as u64);
-        Ok(id)
+        self.validated((|| {
+            let id = hash_object(kind, data);
+            if self.known.lock().unwrap().contains(&id) {
+                return Ok(id);
+            }
+            if data.len() as u64 > MAX_OBJECT_BYTES {
+                return Err(too_large(data.len()));
+            }
+            let req = Request::Put {
+                kind: kind_name(kind).to_owned(),
+                data: B64.encode(data),
+            };
+            let sha = self.call_as::<wire::Sha>(&req)?.sha;
+            if id.to_hex() != sha {
+                return Err(StoreError::Protocol(format!(
+                    "daemon sha {sha} != local {id}"
+                )));
+            }
+            self.known.lock().unwrap().insert(id);
+            crate::trace::count(&self.ctx, 1, data.len() as u64);
+            Ok(id)
+        })())
     }
 
     fn put_many(&self, objects: &[(Kind, &[u8])]) -> StoreResult<Vec<gix::ObjectId>> {
-        let ids: Vec<_> = objects.iter().map(|(k, d)| hash_object(*k, d)).collect();
-        if self.no_batch.load(Ordering::Relaxed) {
-            return objects.iter().map(|(k, d)| self.put(*k, d)).collect();
-        }
-        let mut seen = HashSet::new();
-        let missing: Vec<usize> = {
-            let known = self.known.lock().unwrap();
-            (0..ids.len())
-                .filter(|&i| !known.contains(&ids[i]) && seen.insert(ids[i]))
-                .collect()
-        };
-        if missing.is_empty() {
-            return Ok(ids);
-        }
-        if let Some(&i) = missing
-            .iter()
-            .find(|&&i| objects[i].1.len() as u64 > MAX_OBJECT_BYTES)
-        {
-            return Err(too_large(objects[i].1.len()));
-        }
-        let list = missing
-            .iter()
-            .map(|&i| WireObject {
-                kind: kind_name(objects[i].0).to_owned(),
-                data: B64.encode(objects[i].1),
-            })
-            .collect();
-        let reply = match self.call_as::<wire::Shas>(&Request::PutBatch { objects: list }) {
-            Err(e) if e.is(&Code::UnknownOp) => {
-                self.no_batch.store(true, Ordering::Relaxed);
+        self.validated((|| {
+            let ids: Vec<_> = objects.iter().map(|(k, d)| hash_object(*k, d)).collect();
+            if self.no_batch.load(Ordering::Relaxed) {
                 return objects.iter().map(|(k, d)| self.put(*k, d)).collect();
             }
-            other => other?,
-        };
-        let shas = reply.shas;
-        if shas.len() != missing.len()
-            || missing
+            let mut seen = HashSet::new();
+            let missing: Vec<usize> = {
+                let known = self.known.lock().unwrap();
+                (0..ids.len())
+                    .filter(|&i| !known.contains(&ids[i]) && seen.insert(ids[i]))
+                    .collect()
+            };
+            if missing.is_empty() {
+                return Ok(ids);
+            }
+            if let Some(&i) = missing
                 .iter()
-                .zip(&shas)
-                .any(|(&i, s)| ids[i].to_hex() != *s)
-        {
-            return Err(StoreError::Protocol(
-                "putbatch shas differ from local hashes".into(),
-            ));
-        }
-        self.known
-            .lock()
-            .unwrap()
-            .extend(missing.iter().map(|&i| ids[i]));
-        crate::trace::count(
-            &self.ctx,
-            missing.len() as u64,
-            missing.iter().map(|&i| objects[i].1.len() as u64).sum(),
-        );
-        Ok(ids)
+                .find(|&&i| objects[i].1.len() as u64 > MAX_OBJECT_BYTES)
+            {
+                return Err(too_large(objects[i].1.len()));
+            }
+            let list = missing
+                .iter()
+                .map(|&i| WireObject {
+                    kind: kind_name(objects[i].0).to_owned(),
+                    data: B64.encode(objects[i].1),
+                })
+                .collect();
+            let reply = match self.call_as::<wire::Shas>(&Request::PutBatch { objects: list }) {
+                Err(e) if e.is(&Code::UnknownOp) => {
+                    self.no_batch.store(true, Ordering::Relaxed);
+                    return objects.iter().map(|(k, d)| self.put(*k, d)).collect();
+                }
+                other => other?,
+            };
+            let shas = reply.shas;
+            if shas.len() != missing.len()
+                || missing
+                    .iter()
+                    .zip(&shas)
+                    .any(|(&i, s)| ids[i].to_hex() != *s)
+            {
+                return Err(StoreError::Protocol(
+                    "putbatch shas differ from local hashes".into(),
+                ));
+            }
+            self.known
+                .lock()
+                .unwrap()
+                .extend(missing.iter().map(|&i| ids[i]));
+            crate::trace::count(
+                &self.ctx,
+                missing.len() as u64,
+                missing.iter().map(|&i| objects[i].1.len() as u64).sum(),
+            );
+            Ok(ids)
+        })())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_claims_of_different_workspaces_at_one_path_have_one_winner() {
+        let ctx: Arc<crate::context::CommandContext> = Arc::default();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let claim = |want: &'static str| {
+            let (ctx, barrier) = (ctx.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                let client = CtlClient::build(ctx, "/p".into());
+                barrier.wait();
+                client.claim(&Daemon::Legacy, Some(want), Some(want))
+            })
+        };
+        let (one, two) = (claim("w1"), claim("w2"));
+        let wins = [one.join().unwrap(), two.join().unwrap()];
+        assert_eq!(wins.iter().filter(|w| **w).count(), 1, "{wins:?}");
     }
 }

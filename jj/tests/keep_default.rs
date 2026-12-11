@@ -5,7 +5,7 @@ use std::process::Command;
 use common::FakeDaemon;
 use gix::objs::Kind;
 use motte_jj::ctl::{CtlClient, ObjectStore, hash_object};
-use motte_jj::keep::{self, SockId};
+use motte_jj::keep;
 
 fn child(name: &str, env: Option<&str>) {
     let mut c = Command::new(std::env::current_exe().unwrap());
@@ -24,13 +24,6 @@ fn child(name: &str, env: Option<&str>) {
     );
 }
 
-fn socket_file() -> (tempfile::TempDir, std::path::PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("s");
-    std::fs::write(&path, b"").unwrap();
-    (dir, path)
-}
-
 #[test]
 fn no_answer_is_kept_unless_the_environment_turns_the_keeping_on() {
     child("the_keeping_is_off_in_the_child", None);
@@ -44,9 +37,7 @@ fn the_keeping_is_off_in_the_child() {
     if std::env::var_os("KEEP_DEFAULT_CHILD").is_none() {
         return;
     }
-    let (_dir, path) = socket_file();
     assert!(!keep::enabled());
-    assert!(SockId::of(&path).is_none());
 }
 
 #[test]
@@ -54,9 +45,7 @@ fn the_keeping_is_on_in_the_child() {
     if std::env::var_os("KEEP_DEFAULT_CHILD").is_none() {
         return;
     }
-    let (_dir, path) = socket_file();
     assert!(keep::enabled());
-    assert!(SockId::of(&path).is_some());
 }
 
 fn requests_of_two_reads(kept: bool) {

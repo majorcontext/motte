@@ -86,7 +86,7 @@ fn the_fake_daemon_answers_every_fixture_step_as_the_contract_says() {
                 Some(raw) => raw.as_str().unwrap().to_owned(),
                 None => step["request"].to_string(),
             };
-            writeln!(w, "{line}").unwrap();
+            writeln!(w, "{line}").unwrap_or_else(|e| panic!("{group}: {line}: {e}"));
             let mut buf = String::new();
             r.read_line(&mut buf).unwrap();
             let got: Value = serde_json::from_str(&buf).unwrap();
