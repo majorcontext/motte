@@ -51,5 +51,12 @@ func (s *Server) warm(ctx context.Context) error {
 		"cache_bytes", after.HandleResident, "stopped_at_eviction",
 		after.HandleEvictions+after.HandleSpills > before.HandleEvictions+before.HandleSpills,
 		"duration_ms", s.clock.Since(start).Milliseconds())
+	start = s.clock.Now()
+	rec, err := s.objects.WarmRecords(ctx, rs, store.WarmRecordLayerBytes, store.WarmRecordTotalBytes)
+	if err != nil {
+		return err
+	}
+	s.logger.Info("midx records warmed", "layers", rec.Layers, "bytes", rec.Bytes,
+		"duration_ms", s.clock.Since(start).Milliseconds())
 	return nil
 }

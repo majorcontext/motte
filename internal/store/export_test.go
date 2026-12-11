@@ -300,3 +300,7 @@ func PlaceWarmForTest(ctx context.Context, s *Service, repo Repo, shas []gitpack
 	found, _, err := v.placeNamed(withWarm(ctx), sorted, false)
 	return len(found), err
 }
+
+func WithIndexCacheBytesForTest(n int64) Option {
+	return func(s *Service) { s.icache = newClockCache(n) }
+}
