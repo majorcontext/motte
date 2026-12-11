@@ -457,7 +457,6 @@ func (s *segStore) mapIndex(name string, size int64) (*segment, error) {
 
 // recover reads a segment that has no valid index, as the writer died before it sealed it: it keeps the whole records
 // up to the first one that is short or whose bytes do not hash to its name, cuts the file there and writes the index.
-// A segment whose writer lives holds its lock, and recover leaves it.
 func (s *segStore) recover(name string) (*segment, error) {
 	f, err := os.OpenFile(s.path(name, segExt), os.O_RDWR, 0)
 	if err != nil {
@@ -568,6 +567,11 @@ func (s *segStore) Put(items []segBlob) (int64, error) {
 	}
 	var wrote int64
 	for len(fresh) > 0 {
+		if s.active != nil && s.active.size >= SegmentBytes {
+			if err := s.sealLocked(); err != nil {
+				return wrote, err
+			}
+		}
 		if s.active == nil {
 			if err := s.startLocked(); err != nil {
 				return wrote, err

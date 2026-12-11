@@ -570,3 +570,39 @@ func TestKeepCountsAFailedWriteAndNotABlobUnderAnotherName(t *testing.T) {
 		t.Errorf("Keep into a directory that cannot be made: err %v, failures %d, want an error and 1", err, store.Tier2WriteFailures()-before)
 	}
 }
+
+func TestASegmentWhoseSealFailedTakesNoMoreRecords(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("a directory mode does not stop root")
+	}
+	dir := t.TempDir()
+	s, err := store.OpenSegStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Abandon)
+	blob := func(i int) store.SegBlob {
+		b := make([]byte, store.SegmentBlobMax)
+		copy(b, fmt.Sprintf("blob %d", i))
+		return store.NewSegBlob(b)
+	}
+	if _, err := s.Put([]store.SegBlob{blob(0)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	var sealErr error
+	for i := 1; sealErr == nil && i < 2*store.SegmentBytes/store.SegmentBlobMax; i++ {
+		_, sealErr = s.Put([]store.SegBlob{blob(i)})
+	}
+	if sealErr == nil {
+		t.Fatal("no seal failed")
+	}
+	late := blob(1 << 20)
+	if _, err := s.Put([]store.SegBlob{late}); err == nil || s.Has(late.SHA()) {
+		t.Errorf("Put after a failed seal = %v, Has = %v; want a refusal and no record in the full segment", err, s.Has(late.SHA()))
+	}
+}

@@ -937,8 +937,9 @@ func (c *Cache) ensureDir(dir string) error {
 	return nil
 }
 
-// publish writes the size bytes that fill produces to the file of the blob s, so that the file has its name only when
-// it is whole: a file that a crash or a failed fill leaves is never under the name of the blob.
+// publish writes the size bytes that fill produces to the file of the blob s and renames the file to its name when the
+// fill ends. The rename is not synced, so a power loss can leave a short or wrong file under the name, and a reader that
+// needs the bytes checks them.
 func (c *Cache) publish(s gitpack.SHA, size int64, fill func(io.Writer) error) error {
 	p := c.BlobPath(s)
 	dir := filepath.Dir(p)
