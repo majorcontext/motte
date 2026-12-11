@@ -70,7 +70,7 @@ func TestAdoptedLogOutlivesTheFileOfTheCaller(t *testing.T) {
 	rt := newRawTree(t)
 	p := filepath.Join(t.TempDir(), "a.log")
 	s, f := handoffOf(t, logVFS(t, rt, p), p)
-	l, _, err := rt.open(t, "").adoptLog(f, s)
+	l, _, err := rt.open(t, "").adoptLog(f, s, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,13 +96,13 @@ func TestAdoptRefusesALogOfAnotherTreeOrSalt(t *testing.T) {
 	s, f := handoffOf(t, logVFS(t, rt, p), p)
 	tree := rt.open(t, "")
 	tree.base[0] ^= 1
-	if _, _, err := tree.adoptLog(f, s); !errors.Is(err, ErrHandoffLog) {
+	if _, _, err := tree.adoptLog(f, s, nil); !errors.Is(err, ErrHandoffLog) {
 		t.Errorf("a log of another base tree: %v, want ErrHandoffLog", err)
 	}
-	if _, _, err := rt.open(t, "salt").adoptLog(f, s); !errors.Is(err, ErrHandoffLog) {
+	if _, _, err := rt.open(t, "salt").adoptLog(f, s, nil); !errors.Is(err, ErrHandoffLog) {
 		t.Errorf("a log of another inode salt: %v, want ErrHandoffLog", err)
 	}
-	l, _, err := rt.open(t, "").adoptLog(f, s)
+	l, _, err := rt.open(t, "").adoptLog(f, s, nil)
 	if err != nil {
 		t.Fatalf("the log of the same tree and salt: %v", err)
 	}
@@ -178,7 +178,7 @@ func TestTheOldVFSCloseKeepsTheRecordsOfTheNewOwner(t *testing.T) {
 	ob := logVFS(t, rt, p)
 	s, f := handoffOf(t, ob, p)
 	nv := rt.open(t, "")
-	l, tbl, err := nv.adoptLog(f, s)
+	l, tbl, err := nv.adoptLog(f, s, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestAKnownDirectoryNeedsNoStore(t *testing.T) {
 	}
 	defer f.Close()
 	nv := rt.open(t, "")
-	l, tbl, err := nv.adoptLog(f, s)
+	l, tbl, err := nv.adoptLog(f, s, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +256,7 @@ func TestAFlushOfAMovedHandleReadsNoStore(t *testing.T) {
 	}
 	defer f.Close()
 	nv := rt.open(t, "")
-	l, tbl, err := nv.adoptLog(f, s)
+	l, tbl, err := nv.adoptLog(f, s, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

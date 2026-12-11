@@ -106,7 +106,7 @@ func TestAHandoffMovesTheBridgeOverASocketpair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, tbl, err := adoptNodeLog(files[0], ns)
+	l, tbl, err := adoptNodeLog(files[0], ns, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,14 +219,14 @@ func TestAHandoffStateIsRefusedWithAnotherNodeLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(other.Name())
-	if _, _, err := adoptNodeLog(other, s); !errors.Is(err, ErrHandoffLog) {
+	if _, _, err := adoptNodeLog(other, s, nil); !errors.Is(err, ErrHandoffLog) {
 		t.Fatalf("a state met a log of another connection: %v, want ErrHandoffLog", err)
 	}
 	if after, _ := os.ReadFile(other.Name()); !bytes.Equal(before, after) {
 		t.Fatal("a refused log was changed")
 	}
 	s.Records++
-	if _, _, err := adoptNodeLog(ofile, s); !errors.Is(err, ErrHandoffLog) {
+	if _, _, err := adoptNodeLog(ofile, s, nil); !errors.Is(err, ErrHandoffLog) {
 		t.Fatalf("a state that expects more records than the log holds: %v, want ErrHandoffLog", err)
 	}
 	s.Records--
@@ -236,7 +236,7 @@ func TestAHandoffStateIsRefusedWithAnotherNodeLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = again.Close() })
-	if _, _, err := adoptNodeLog(again, s); !errors.Is(err, ErrHandoffLog) {
+	if _, _, err := adoptNodeLog(again, s, nil); !errors.Is(err, ErrHandoffLog) {
 		t.Fatalf("a state that expects another end of the log: %v, want ErrHandoffLog", err)
 	}
 }

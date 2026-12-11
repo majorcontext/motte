@@ -36,7 +36,7 @@ jobs:
         timeout-minutes: 10
         env:
           GORACE: atexit_sleep_ms=0
-        run: .github/fuse-guard.sh '.' 240
+        run: .github/fuse-guard.sh '.' 360
       - name: Mounted rows of the lower layer, node bridge and raw bridge
         timeout-minutes: 15
         run: |

@@ -106,6 +106,8 @@ count internal/meta/postgres/durable processes 3
 count internal/vfs/ctl servers 31
 count internal/vfs/ctl schemas 31
 count internal/vfs/ctl processes 1
+# The kernel takeover tests run only as root, in the fuse workflow: each starts the old and the new process by re-executing the test binary.
+count internal/vfs/lower processes 4
 count internal/vfs/merged servers 21
 count internal/vfs/merged schemas 21
 # TestMergedViewEqualsAPlainDirectory runs git for each of its 25 seeds: init, config, and add and write-tree for every comparison.

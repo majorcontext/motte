@@ -127,6 +127,17 @@ func (m *Intree) resumeLocked(fd int) error {
 // its own. It refuses a log whose base tree or inode salt differs from this VFS, because the node ids would name other
 // objects.
 func (v *VFS) AdoptIntree(ctx context.Context, mnt string, o MountOpts, dev, log *os.File, state []byte) (*Intree, error) {
+	m, err := v.AdoptIntreeHeld(ctx, mnt, o, dev, log, state, nil)
+	if err != nil {
+		return nil, err
+	}
+	m.Start()
+	return m, nil
+}
+
+// AdoptIntreeHeld is AdoptIntree without the start: the server reads no request until Start, and Abandon gives up the
+// adoption. pre, when not nil and made from the same log, spares the replay of the records that it holds.
+func (v *VFS) AdoptIntreeHeld(ctx context.Context, mnt string, o MountOpts, dev, log *os.File, state []byte, pre *PreReplay) (*Intree, error) {
 	if strings.HasSuffix(mnt, "/") || slices.Contains(strings.Split(mnt, "/"), "..") {
 		return nil, fmt.Errorf("%w: %s", ErrMountPathForm, mnt)
 	}
@@ -134,7 +145,7 @@ func (v *VFS) AdoptIntree(ctx context.Context, mnt string, o MountOpts, dev, log
 	if err != nil {
 		return nil, err
 	}
-	l, tbl, err := v.adoptLog(log, s)
+	l, tbl, err := v.adoptLog(log, s, pre)
 	if err != nil {
 		return nil, err
 	}
@@ -160,19 +171,43 @@ func (v *VFS) AdoptIntree(ctx context.Context, mnt string, o MountOpts, dev, log
 		return nil, errors.Join(err, l.Release())
 	}
 	v.nodeLog = l
-	m := &Intree{mnt: mnt, mopt: mopt, fsys: b, srv: srv, ref: ref}
+	m := &Intree{mnt: mnt, mopt: mopt, fsys: b, srv: srv, ref: ref, held: true}
 	m.cond = sync.NewCond(&m.mu)
-	m.serve()
 	return m, nil
 }
 
-func (v *VFS) adoptLog(log *os.File, s *handoffState) (*nodeid.FileLog, *nodeid.Table, error) {
+// Start begins to serve an adoption that AdoptIntreeHeld made.
+func (m *Intree) Start() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.held {
+		m.held = false
+		m.serve()
+	}
+}
+
+// Abandon gives up an adoption that was not started: it closes the device and releases the node log without cutting
+// it, because the old process serves again and appends to it. It does nothing after Start.
+func (m *Intree) Abandon() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.held {
+		return nil
+	}
+	m.held = false
+	if b, ok := m.fsys.(*rawFS); ok {
+		b.v.logHandedOff.Store(true)
+	}
+	return m.srv.CloseFD()
+}
+
+func (v *VFS) adoptLog(log *os.File, s *handoffState, pre *PreReplay) (*nodeid.FileLog, *nodeid.Table, error) {
 	fd, err := unix.FcntlInt(log.Fd(), unix.F_DUPFD_CLOEXEC, 3)
 	if err != nil {
 		return nil, nil, err
 	}
 	f := os.NewFile(uintptr(fd), log.Name())
-	l, tbl, err := adoptNodeLog(f, s)
+	l, tbl, err := adoptNodeLog(f, s, pre)
 	if err != nil {
 		return nil, nil, err
 	}

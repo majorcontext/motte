@@ -7,8 +7,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -80,6 +82,17 @@ func runCSI(ctx context.Context, args []string) error {
 	return p.Serve(ctx, *endpoint)
 }
 
+// dropCtl closes the listener of a failed start. Only a start that staged the replacement socket may remove the staging
+// name: it belongs to the process that staged it, and a start that failed before it bound anything must leave it.
+func dropCtl(ln net.Listener, staged bool, path string) {
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if staged {
+		ctl.Unstage(path)
+	}
+}
+
 func runMount(ctx context.Context, args []string) error {
 	fl := flag.NewFlagSet("mount", flag.ExitOnError)
 	var sf storeFlags
@@ -92,6 +105,9 @@ func runMount(ctx context.Context, args []string) error {
 	ctlSock := fl.String("ctl-sock", "", "unix socket that serves the control protocol; its directory must be private to the workspace (mode 0700 or 0750)")
 	noOpen := fl.Bool("noopen", false, "answer OPEN with ENOSYS so the kernel skips OPEN and RELEASE")
 	bridge := fl.String("fuse-bridge", "fs", "FUSE server: fs for the go-fuse node bridge, or raw")
+	nodeLog := fl.String("node-log", "", "with -fuse-intree: file that records the node ids; default nodes.log beside -ctl-sock. It may not lie on the mount and may not be a symbolic link")
+	handoffSock := fl.String("handoff-sock", "", "with -fuse-intree: unix socket where a new process takes this mount over; default handoff.sock beside -ctl-sock")
+	takeover := fl.Bool("takeover", false, "with -fuse-intree: take the mount over from the process that serves it at -handoff-sock; mount afresh when no process listens there")
 	intree := fl.Bool("fuse-intree", false, "serve the raw bridge on a direct mount with the in-tree resumable server: linux amd64 or arm64, CAP_SYS_ADMIN, and -fuse-bridge does not apply")
 	if err := fl.Parse(args); err != nil {
 		return err
@@ -99,9 +115,19 @@ func runMount(ctx context.Context, args []string) error {
 	if *mnt == "" || *upper == "" || *ctlSock == "" {
 		return errors.New("-mnt, -upper and -ctl-sock are required")
 	}
+	if (*takeover || *nodeLog != "" || *handoffSock != "") && !*intree {
+		return errors.New("-takeover, -node-log and -handoff-sock need -fuse-intree")
+	}
+	iopts := intreeOpts{mnt: *mnt, nodeLog: *nodeLog, handoffSock: *handoffSock}
 	if *intree {
 		if err := intreeSupported(); err != nil {
 			return err
+		}
+		if iopts.nodeLog == "" {
+			iopts.nodeLog = filepath.Join(filepath.Dir(*ctlSock), "nodes.log")
+		}
+		if iopts.handoffSock == "" {
+			iopts.handoffSock = filepath.Join(filepath.Dir(*ctlSock), "handoff.sock")
 		}
 	}
 	if err := upperdir.ProbeTrustedBeside(*upper); err != nil {
@@ -122,9 +148,24 @@ func runMount(ctx context.Context, args []string) error {
 	if err := os.MkdirAll(*mnt, 0o755); err != nil {
 		return err
 	}
-	ln, err := ctl.Listen(*ctlSock, int(*uid), int(*gid))
-	if err != nil {
-		return fmt.Errorf("control socket: %w", err)
+	var ln net.Listener
+	staged := false
+	bindCtl := func(replace bool) (func() error, error) {
+		var err error
+		commit := func() error { return nil }
+		if replace {
+			ln, commit, err = ctl.StageReplace(*ctlSock, int(*uid), int(*gid))
+			staged = err == nil
+		} else {
+			ln, err = ctl.Listen(*ctlSock, int(*uid), int(*gid))
+		}
+		if err != nil {
+			return nil, fmt.Errorf("control socket: %w", err)
+		}
+		if *intree {
+			ln.(*net.UnixListener).SetUnlinkOnClose(false)
+		}
+		return commit, nil
 	}
 	var unmount func() error
 	var wait func() error
@@ -132,11 +173,14 @@ func runMount(ctx context.Context, args []string) error {
 	if *intree {
 		server, bridgeName = "intree", "raw"
 		var err error
-		if unmount, wait, err = mountIntree(ctx, v, *mnt); err != nil {
-			_ = ln.Close()
+		if unmount, wait, err = startIntree(ctx, v, iopts, *takeover, bindCtl); err != nil {
+			dropCtl(ln, staged, *ctlSock)
 			return fmt.Errorf("mount: %w", err)
 		}
 	} else {
+		if _, err := bindCtl(false); err != nil {
+			return err
+		}
 		srv, err := v.MountFUSE(ctx, *mnt, lower.MountOpts{DefaultPermission: true})
 		if err != nil {
 			if srv != nil {

@@ -161,11 +161,41 @@ func (b *rawFS) snapshot(prof fuse.Profile) (*handoffState, error) {
 	return s, nil
 }
 
+// PreReplay is a node log that a process replayed before the handoff, so that adoption replays only the records after
+// the end that it knows.
+type PreReplay struct {
+	h   nodeid.Header
+	t   *nodeid.Table
+	end int
+}
+
+// PreReplayLog replays the log at path. The old process may still append to it: adoption replays what came after.
+func PreReplayLog(path string) (*PreReplay, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	h, t, end, err := nodeid.ReplayTo(data)
+	if err != nil {
+		return nil, err
+	}
+	return &PreReplay{h: h, t: t, end: end}, nil
+}
+
 // adoptNodeLog replays the log that f holds and checks that it is the log that s was made from, up to the record
 // that the old process had written: a log of another connection or one that ends early is refused. It takes f: on every
 // error it has closed f, and on success the returned log owns it.
-func adoptNodeLog(f *os.File, s *handoffState) (*nodeid.FileLog, *nodeid.Table, error) {
-	l, h, t, err := nodeid.OpenFileLog(f)
+func adoptNodeLog(f *os.File, s *handoffState, pre *PreReplay) (*nodeid.FileLog, *nodeid.Table, error) {
+	var l *nodeid.FileLog
+	var h nodeid.Header
+	var t *nodeid.Table
+	var err error
+	if pre != nil && pre.h.Key == s.Key && pre.h.Base == s.Base {
+		h = pre.h
+		l, t, err = nodeid.OpenFileLogFrom(f, pre.h, pre.t, pre.end)
+	} else {
+		l, h, t, err = nodeid.OpenFileLog(f)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrHandoffLog, errors.Join(err, f.Close()))
 	}

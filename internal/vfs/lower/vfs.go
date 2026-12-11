@@ -7,6 +7,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 
 	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/nodeid"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
 	"go.majorcontext.com/motte/internal/vfs/upperdir"
@@ -127,6 +129,19 @@ func open(ctx context.Context, cfg Config) (_ *VFS, rerr error) {
 		v.startPrefetch(ctx)
 	}
 	return v, nil
+}
+
+// SetNodeLog sets the node log that a raw bridge made by MountIntree creates, before the mount. It is for a process that
+// decides after New whether it mounts afresh or takes a mount over.
+func (v *VFS) SetNodeLog(path string) { v.cfg.NodeLog = path }
+
+// NodeLogFile is the open, locked file of the node log, or nil when the bridge keeps its ids in memory. A takeover server
+// passes it, so the lock moves with the mount. The caller must not close it.
+func (v *VFS) NodeLogFile() *os.File {
+	if l, ok := v.nodeLog.(*nodeid.FileLog); ok {
+		return l.File()
+	}
+	return nil
 }
 
 // Close writes the last vfs.stats record. The upper directory stays on disk.

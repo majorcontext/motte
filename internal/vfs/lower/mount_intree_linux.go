@@ -40,6 +40,7 @@ type Intree struct {
 	cond      *sync.Cond
 	exporting bool
 	handedOff bool
+	held      bool
 	gen       uint64
 	attached  atomic.Int32
 }
@@ -65,13 +66,25 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 	if o.TTL == 0 {
 		o.TTL = time.Hour
 	}
-	var fsys fuse.RawFileSystem = newRawFS(v, o.TTL, nil)
+	raw, closeRaw, err := v.newRaw(o.TTL)
+	if err != nil {
+		return nil, err
+	}
+	closeLog := func() {
+		if v.nodeLog != nil {
+			v.nodeLog = nil
+			_ = os.Remove(v.cfg.NodeLog)
+		}
+		closeRaw()
+	}
+	var fsys fuse.RawFileSystem = raw
 	if wrap != nil {
 		fsys = wrap(fsys)
 	}
 	mopt := fuse.MountOptions{MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, MaxBackground: 64, Debug: o.Debug}
 	fd, err := unix.Open("/dev/fuse", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
+		closeLog()
 		return nil, err
 	}
 	data := fmt.Sprintf("fd=%d,rootmode=40000,user_id=%d,group_id=%d,allow_other", fd, os.Getuid(), os.Getgid())
@@ -80,16 +93,19 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 	}
 	if err := syscall.Mount("motte-vfs", mnt, "fuse", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_RDONLY, data); err != nil {
 		unix.Close(fd)
+		closeLog()
 		return nil, err
 	}
 	ref, err := requireMountID(mountIDAt, mnt)
 	if err != nil {
 		unix.Close(fd)
+		closeLog()
 		return nil, errors.Join(err, syscall.Unmount(mnt, syscall.MNT_DETACH))
 	}
 	srv, err := fuse.NewServerOnFD(ctx, fsys, fd, &mopt)
 	if err != nil {
 		unix.Close(fd)
+		closeLog()
 		return nil, errors.Join(err, syscall.Unmount(mnt, syscall.MNT_DETACH))
 	}
 	m := &Intree{mnt: mnt, mopt: mopt, fsys: fsys, srv: srv, ref: ref}

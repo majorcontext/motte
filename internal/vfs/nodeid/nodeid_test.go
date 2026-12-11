@@ -388,3 +388,50 @@ func headerLen(t *testing.T, data []byte) int {
 	}
 	return len(data) - r.Len()
 }
+
+func TestOpenFileLogFromReplaysOnlyTheTailAndRefusesAnotherLog(t *testing.T) {
+	t.Parallel()
+	hd := Header{Key: [16]byte{5}, Base: [20]byte{6}}
+	path := filepath.Join(t.TempDir(), "nodes.log")
+	fl, err := CreateFileLog(path, hd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := NewTable(fl)
+	fill(live)
+	cut := fl.Position()
+	early, _ := os.ReadFile(path)
+	pre := NewTable(nil)
+	if _, err := Extend(pre, early, headerLen(t, early)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := live.Slot(RootSlot, 900); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *os.File {
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	other := open()
+	defer other.Close()
+	if _, _, err := OpenFileLogFrom(other, Header{Key: [16]byte{9}, Base: hd.Base}, pre, cut); err == nil {
+		t.Fatal("a log with another key was taken over")
+	}
+	next, tbl, err := OpenFileLogFrom(open(), hd, pre, cut)
+	if err != nil || tbl.Len() != live.Len() || next.Position() <= cut {
+		t.Fatalf("OpenFileLogFrom = %v, %d dirs, position %d, want %d dirs", err, tbl.Len(), next.Position(), live.Len())
+	}
+	if _, err := tbl.Slot(RootSlot, 901); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	if _, rep, err := Replay(data); err != nil || rep.Len() != live.Len()+1 {
+		t.Fatalf("the continued log has %d dirs (%v), want %d", rep.Len(), err, live.Len()+1)
+	}
+}

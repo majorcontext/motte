@@ -9,10 +9,16 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/lower"
 )
 
-func mountIntree(context.Context, *lower.VFS, string) (func() error, func() error, error) {
-	return nil, nil, errors.New("-fuse-intree needs linux on amd64 or arm64")
+type intreeOpts struct {
+	mnt         string
+	nodeLog     string
+	handoffSock string
 }
 
-func intreeSupported() error {
-	return errors.New("-fuse-intree needs linux on amd64 or arm64")
+var errIntree = errors.New("-fuse-intree needs linux on amd64 or arm64")
+
+func intreeSupported() error { return errIntree }
+
+func startIntree(context.Context, *lower.VFS, intreeOpts, bool, func(bool) (func() error, error)) (func() error, func() error, error) {
+	return nil, nil, errIntree
 }

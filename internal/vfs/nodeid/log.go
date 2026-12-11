@@ -131,23 +131,63 @@ type FileLog struct {
 
 const growBytes = 1 << 20
 
-// CreateFileLog creates the log at path, which must not exist, and writes its header.
+// ErrLogHeld says that another process holds the lock of the log file.
+var ErrLogHeld = errors.New("nodeid: another process holds the node log")
+
+// CreateFileLog creates the log at path and writes its header. The log holds an exclusive lock on the file for as long
+// as any duplicate of File is open, so a process that receives that descriptor keeps it. A file that exists and is not
+// locked belongs to a process that ended; CreateFileLog replaces its content. A locked file is refused with ErrLogHeld
+// and kept.
 func CreateFileLog(path string, h Header) (*FileLog, error) {
 	if len(h.Salt) > maxSalt {
 		return nil, errors.New("nodeid: inode salt too long")
 	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	created := true
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_CLOEXEC, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		created = false
+		f, err = os.OpenFile(path, os.O_RDWR|syscall.O_CLOEXEC, 0o600)
+	}
 	if err != nil {
 		return nil, err
 	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%w: %s", ErrLogHeld, path)
+		}
+		return nil, err
+	}
+	fi, ferr := f.Stat()
+	pi, perr := os.Stat(path)
+	if ferr != nil || perr != nil || !os.SameFile(fi, pi) {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: %s was replaced while it was locked", ErrLogHeld, path)
+	}
+	fail := func(err error) (*FileLog, error) {
+		if created {
+			_ = os.Remove(path)
+		}
+		_ = f.Close()
+		return nil, err
+	}
+	if err := f.Truncate(0); err != nil {
+		return fail(err)
+	}
 	l := &FileLog{f: f, head: h}
 	if err := l.growLocked(len(h.marshal())); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return nil, err
+		return fail(err)
 	}
 	l.size = copy(l.data, h.marshal())
 	return l, nil
+}
+
+// File returns the file of the log, or nil after Close or Release. A duplicate of it carries the lock of the log. The
+// caller must not close it.
+func (l *FileLog) File() *os.File {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.f
 }
 
 func (l *FileLog) growLocked(need int) error {
@@ -263,6 +303,9 @@ func replay(data []byte) (Header, *Table, int, error) {
 	return h, t, end, err
 }
 
+// ReplayTo is Replay that also returns the offset where the whole records end.
+func ReplayTo(data []byte) (Header, *Table, int, error) { return replay(data) }
+
 // Extend replays the records of data from offset from into t, which holds the records before from, and returns the
 // offset where the whole records end. It stops at the first damaged record with a *ReplayError, as Replay does.
 func Extend(t *Table, data []byte, from int) (int, error) {
@@ -328,6 +371,32 @@ func OpenFileLog(f *os.File) (*FileLog, Header, *Table, error) {
 	}
 	t.log = l
 	return l, h, t, nil
+}
+
+// OpenFileLogFrom is OpenFileLog for a process that replayed the log before, up to offset from, into t. It replays only
+// the records after from. It refuses a log whose header is not h, which the earlier replay saw.
+func OpenFileLogFrom(f *os.File, h Header, t *Table, from int) (*FileLog, *Table, error) {
+	data, err := io.ReadAll(io.NewSectionReader(f, 0, 1<<62))
+	if err != nil {
+		return nil, nil, err
+	}
+	got, err := readHeader(data, bytes.NewReader(data))
+	if err != nil {
+		return nil, nil, err
+	}
+	if got != h {
+		return nil, nil, errors.New("nodeid: the log is not the one that was replayed before")
+	}
+	end, err := extend(t, data, from)
+	if err != nil {
+		return nil, nil, err
+	}
+	l := &FileLog{f: f, size: end, head: h}
+	if err := l.growLocked(end); err != nil {
+		return nil, nil, err
+	}
+	t.log = l
+	return l, t, nil
 }
 
 func (l *FileLog) Header() Header { return l.head }

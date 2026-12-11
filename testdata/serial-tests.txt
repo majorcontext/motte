@@ -20,3 +20,6 @@ internal/store TestACommitHeaderOfManyLinesParsesWithoutAnAllocationForEachLine 
 internal/land TestParseCommitCopiesTheContinuationLinesOfAHeaderOnce reads the allocation count of the whole process, which a parallel test would add to
 internal/vfs/lower TestAMountRefusesATempDirOnTheMount sets TMPDIR, which every test that makes a temporary directory reads
 internal/vfs/nodeid TestReserveRetriesAnInterruptedFallocate replaces the package variable fallocate
+internal/vfs/lower TestTakeoverHelper is a role of a helper process and returns at once in a test run
+internal/vfs/lower TestAKernelTakeoverMovesTheMountWithoutAnErrorForTheReader starts processes, and the process that serves a mount in a parallel test must not be forked from
+internal/vfs/lower TestAKernelTakeoverThatTheNewProcessEndsBeforeSERVINGLeavesTheOldOneServing starts processes, and the process that serves a mount in a parallel test must not be forked from
