@@ -141,6 +141,7 @@ fn jj_status(f: &Fixture, cwd: &Path, args: &[&str]) -> (bool, String) {
         .env("JJ_USER", "t")
         .env("JJ_EMAIL", "t@example.com")
         .env("MOTTE_VFS_SOCK", f.daemon.path())
+        .env("MOTTE_BARRIER_CHECK_EVERY", "0")
         .output()
         .unwrap();
     let text = format!(

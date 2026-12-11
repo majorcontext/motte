@@ -52,6 +52,7 @@ use crate::spool::Held;
 mod cache;
 mod overlay;
 mod settled;
+use overlay::note_barrier;
 pub mod skip;
 use cache::{FileCache, Stamp};
 pub use settled::ignored_roots;
@@ -406,6 +407,7 @@ pub(crate) struct Built {
     pub(crate) bytes: u64,
     pub(crate) stamps: BTreeMap<String, Stamp>,
     pub(crate) timing: String,
+    pub(crate) parts_us: [i64; 3],
     pub(crate) ignored: u64,
     pub(crate) ignored_roots: Vec<String>,
 }
@@ -1050,12 +1052,10 @@ impl LockedVfsWorkingCopy {
         let t_read = t.elapsed();
         let t = Instant::now();
         let tree = w.builder.write_tree().await?;
+        let d_tree = t.elapsed();
         let timing = format!(
-            "read+blobs={:?} (read+put_parallel={:?} assemble={:?}) write_tree={:?}",
-            t_read,
-            d_fsread,
-            d_put,
-            t.elapsed()
+            "read+blobs={t_read:?} (read+put_parallel={d_fsread:?} assemble={d_put:?}) \
+             write_tree={d_tree:?}"
         );
         Ok(Built {
             tree,
@@ -1064,6 +1064,7 @@ impl LockedVfsWorkingCopy {
             bytes: w.bytes,
             stamps: w.stamps,
             timing,
+            parts_us: [d_fsread, d_put, d_tree].map(|d| d.as_micros() as i64),
             ignored: w.ignored,
             ignored_roots: w.ignored_roots.into_iter().collect(),
         })
@@ -1146,14 +1147,21 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
     ) -> Result<(MergedTree, SnapshotStats), SnapshotError> {
         let mut op = crate::trace::span("jj.snapshot");
         let t_all = Instant::now();
-        syncfs(self.mount()).map_err(|e| snap_err("syncfs on the mount failed", e))?;
+        let step = Instant::now();
         let last = settled::Settled::load(&self.state_path, &self.st.mount);
+        op.set("state_us", step.elapsed().as_micros() as i64);
+        let before = self.barrier_before(last.as_ref(), &op);
+        let step = Instant::now();
+        syncfs(self.mount()).map_err(|e| snap_err("syncfs on the mount failed", e))?;
+        op.set("sync_us", step.elapsed().as_micros() as i64);
         let folds = last.as_ref().is_some_and(|l| l.fold && !l.token.is_empty());
         if !folds
-            && let Some(unchanged) = self.unchanged_since_last(options, last.as_ref(), &mut op)
+            && let Some(unchanged) =
+                self.unchanged_since_last(options, last.as_ref(), before.as_ref(), &mut op)
         {
             return Ok(unchanged);
         }
+        let step = Instant::now();
         let skip = skip::skip_roots(
             &self.store,
             &self.tree,
@@ -1163,8 +1171,12 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
             last.as_ref().map_or(&[][..], |l| &l.roots),
         )
         .await?;
+        op.set("skip_us", step.elapsed().as_micros() as i64);
         let since = self.fold_since(options, last.as_ref(), &skip);
         let mut reply = dirty_timed(&self.ctl, &skip, since, &mut op)?;
+        if let Some(before) = before.as_ref().filter(|b| b.skip == skip) {
+            note_barrier(&mut op, before, &reply.token);
+        }
         if let Some(unchanged) = self.folded_unchanged(options, last.as_ref(), &reply, &mut op) {
             return Ok(unchanged);
         }

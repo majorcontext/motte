@@ -17,7 +17,7 @@ use jj_lib::working_copy::{SnapshotError, SnapshotOptions, SnapshotStats};
 use super::cache::FileCache;
 use super::settled::Settled;
 use super::{Built, IgnoreCtx, Item, LockedVfsWorkingCopy, is_reserved, now_ns, snap_err};
-use crate::ctl::{DirtyEntry, DirtyReply};
+use crate::ctl::{DirtyEntry, DirtyReply, TokenReply, token_settled};
 
 const MAX_ROOTS: usize = 256;
 
@@ -71,18 +71,31 @@ impl LockedVfsWorkingCopy {
             .ok_or_else(|| snap_err("the daemon names no base tree", reply.base_tree.clone()))?;
         let base = MergedTree::resolved(self.store.clone(), base_id);
         let n_entries = reply.entries.len();
+        let step = Instant::now();
         let items = self
             .overlay_items(&base, std::mem::take(&mut reply.entries))
             .await?;
+        op.set("items_us", step.elapsed().as_micros() as i64);
+        op.set("candidates", items.len() as i64);
         op.set("dirty_files", n_entries as i64);
         let ctx = self.ctl.context().clone();
         ctx.last_snapshot[0].store(n_entries as u64, Ordering::Relaxed);
         ctx.last_snapshot[1].store(0, Ordering::Relaxed);
+        let step = Instant::now();
         let loaded = FileCache::load(&self.state_path, &reply.base_tree, &self.st.mount);
+        op.set("cache_us", step.elapsed().as_micros() as i64);
         let full = ctx.force_full.load(Ordering::Relaxed);
+        let step = Instant::now();
         let built = self
             .build_tree(options, &items, Some(&loaded), !full, start_ns)
             .await?;
+        op.set("build_us", step.elapsed().as_micros() as i64);
+        for (key, us) in ["read_us", "put_us", "tree_us"]
+            .into_iter()
+            .zip(built.parts_us)
+        {
+            op.set(key, us);
+        }
         op.set("total_entries", n_entries as i64);
         op.set("ignored_entries", built.ignored as i64);
         let recordable =
@@ -107,7 +120,9 @@ impl LockedVfsWorkingCopy {
             ..
         } = built;
         let next = loaded.with_files(stamps);
+        let step = Instant::now();
         self.save_after_flush((next != loaded).then_some(next), settled)?;
+        op.set("save_us", step.elapsed().as_micros() as i64);
         if tree.tree_ids_and_labels() != self.tree.tree_ids_and_labels()
             || !self.st.unwritten.is_empty()
         {
@@ -135,12 +150,14 @@ impl LockedVfsWorkingCopy {
         &self,
         options: &SnapshotOptions<'_>,
         last: Option<&Settled>,
+        before: Option<&BarrierBefore>,
         op: &mut crate::trace::Op,
     ) -> Option<(MergedTree, SnapshotStats)> {
         if !self.short_path_open(options) {
             return None;
         }
         let last = last?;
+        let step = Instant::now();
         let mut ignore = IgnoreCtx::new(&self.st.mount, options.base_ignores.clone());
         for root in &last.skip {
             let rp = RepoPathBuf::from_internal_string(root.clone()).ok()?;
@@ -148,10 +165,14 @@ impl LockedVfsWorkingCopy {
                 return None;
             }
         }
+        op.set("ignore_us", step.elapsed().as_micros() as i64);
         let asked = Instant::now();
         let shown = self.ctl.token(&last.skip);
         op.set("token_us", asked.elapsed().as_micros() as i64);
         let shown = shown.ok()?;
+        if let Some(before) = before.filter(|b| b.skip == last.skip) {
+            note_barrier(op, before, &shown.token);
+        }
         if !last.holds(
             &shown.token,
             &shown.base_tree,
@@ -161,6 +182,35 @@ impl LockedVfsWorkingCopy {
             return None;
         }
         Some(self.unchanged_result(op))
+    }
+
+    /// The probe runs only under tracing and on a client that gives up, because the answer
+    /// serves no one but the span and a lost one must not hold the command.
+    pub(super) fn barrier_before(
+        &self,
+        last: Option<&Settled>,
+        op: &crate::trace::Op,
+    ) -> Option<BarrierBefore> {
+        let last = last?;
+        if !op.recording() || !sampled(0) {
+            return None;
+        }
+        let probe = self.ctl.speculative_peer(PROBE_TIMEOUT);
+        let first = probe.token(&last.skip).ok().filter(TokenReply::settled)?;
+        let control = if sampled(1) {
+            probe
+                .token(&last.skip)
+                .ok()
+                .filter(TokenReply::settled)
+                .map(|again| again.token != first.token)
+        } else {
+            None
+        };
+        Some(BarrierBefore {
+            token: first.token,
+            skip: last.skip.clone(),
+            control,
+        })
     }
 
     fn short_path_open(&self, options: &SnapshotOptions<'_>) -> bool {
@@ -284,4 +334,34 @@ fn recorded_roots(skip: &[String], found: &[String]) -> Vec<String> {
         .take(MAX_ROOTS)
         .cloned()
         .collect()
+}
+
+pub(super) struct BarrierBefore {
+    token: String,
+    pub(super) skip: Vec<String>,
+    control: Option<bool>,
+}
+
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn check_every() -> u128 {
+    std::env::var("MOTTE_BARRIER_CHECK_EVERY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4)
+}
+
+fn sampled(lane: u128) -> bool {
+    let every = check_every();
+    every != 0 && (now_ns() as u128 >> (10 + 4 * lane)).is_multiple_of(every)
+}
+
+pub(super) fn note_barrier(op: &mut crate::trace::Op, before: &BarrierBefore, after: &str) {
+    if token_settled(after) {
+        op.set("barrier_checked", 1);
+        op.set("barrier_moved", i64::from(before.token != after));
+        if let Some(moved) = before.control {
+            op.set("control_moved", i64::from(moved));
+        }
+    }
 }

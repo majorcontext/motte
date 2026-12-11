@@ -178,6 +178,20 @@ pub fn shutdown(ctx: &Arc<CommandContext>) {
         if let Some(lines) = ctx.flushed_lines() {
             root.set_attribute(KeyValue::new("flushed_lines", lines as i64));
         }
+        let marks = ctx.marks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (key, from, to) in [
+            ("init_us", "begin", "dispatch_start"),
+            ("load_us", "workspace_load_start", "workspace_loaded"),
+            ("op_resolve_us", "resolve_start", "resolve_done"),
+            ("lock_us", "wc_lock_start", "wc_lock_done"),
+        ] {
+            if let (Some(a), Some(b)) = (marks.get(from), marks.get(to)) {
+                root.set_attribute(KeyValue::new(
+                    key,
+                    b.saturating_duration_since(*a).as_micros() as i64,
+                ));
+            }
+        }
         if let Some((step, ms)) = ctx.blocked() {
             root.set_attribute(KeyValue::new("blocked_step", step));
             root.set_attribute(KeyValue::new("blocked_ms", ms as i64));
@@ -267,6 +281,10 @@ pub fn span_in(ctx: &Arc<CommandContext>, name: &'static str) -> Op {
 }
 
 impl Op {
+    pub fn recording(&self) -> bool {
+        self.span.as_ref().is_some_and(|(s, _)| s.is_recording())
+    }
+
     pub fn set(&mut self, key: &'static str, value: i64) {
         if let Some((s, _)) = &mut self.span {
             s.set_attribute(KeyValue::new(key, value));

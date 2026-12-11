@@ -225,6 +225,7 @@ pub struct CommandContext {
     pub(crate) local_only: AtomicBool,
     pub(crate) warned_local_only: AtomicBool,
     pub(crate) trace: OnceLock<State>,
+    pub(crate) marks: Mutex<BTreeMap<&'static str, std::time::Instant>>,
     pub(crate) sockets: Mutex<BTreeMap<PathBuf, PathBuf>>,
     pub abandoned: AtomicBool,
     pub(crate) ended: AtomicBool,
@@ -265,8 +266,23 @@ impl Drop for Guard {
     }
 }
 
+pub fn stage(label: &'static str) {
+    if let Ok(ctx) = require() {
+        ctx.marks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(label)
+            .or_insert_with(std::time::Instant::now);
+    }
+}
+
 pub fn begin() -> (Arc<CommandContext>, Guard) {
     let fresh = Arc::<CommandContext>::default();
+    fresh
+        .marks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert("begin", std::time::Instant::now());
     (fresh.clone(), install(Some(fresh)))
 }
 

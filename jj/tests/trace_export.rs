@@ -322,3 +322,56 @@ fn the_exporter_holds_none_of_the_descriptors_of_the_caller() {
     );
     unsafe { libc::close(read) };
 }
+
+/// Catches a span that lacks the stages of a command and of its snapshot, or the check that tells
+/// whether the `syncfs` of the mount changes the token of the daemon: the spans are the only way
+/// to see where the time of a command goes.
+#[test]
+fn the_spans_carry_the_stages_of_the_command_and_the_snapshot_and_the_barrier_check() {
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    f.daemon.state.lock().unwrap().span_relay = Some(vec![]);
+    let ws = f.workspace(&[("a", "1")].into(), &[]);
+    let t = tls();
+    let (_hold, release) = channel::<()>();
+    let (port, _rx) = serve(&t, release);
+    let mut env = endpoint_env(&t, port);
+    env.push(("MOTTE_BARRIER_CHECK_EVERY".into(), "1".into()));
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    for _ in 0..2 {
+        let (ok, text) = f.jj_try(
+            &ws.mount,
+            &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
+            &env,
+        );
+        assert!(ok, "{text}");
+    }
+    let relayed = f.daemon.state.lock().unwrap().span_relay.clone().unwrap();
+    let body = &relayed.last().unwrap().0;
+    for name in [
+        "init_us",
+        "load_us",
+        "op_resolve_us",
+        "lock_us",
+        "state_us",
+        "sync_us",
+        "ignore_us",
+        "barrier_checked",
+        "barrier_moved",
+        "control_moved",
+    ] {
+        assert!(
+            body.windows(name.len()).any(|w| w == name.as_bytes()),
+            "no {name} in the spans"
+        );
+    }
+    let count = |name: &str| {
+        body.windows(name.len())
+            .filter(|w| *w == name.as_bytes())
+            .count()
+    };
+    assert_eq!(
+        count("barrier_checked"),
+        count("barrier_moved"),
+        "a check without a comparison"
+    );
+}

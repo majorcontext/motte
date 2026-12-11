@@ -589,6 +589,10 @@ impl CtlClient {
         &self.ctx
     }
 
+    pub fn speculative_peer(&self, timeout: std::time::Duration) -> Self {
+        Self::speculative_in(self.ctx.clone(), self.path.clone(), timeout)
+    }
+
     fn check_open(&self) -> StoreResult<()> {
         if self.ctx.ended.load(Ordering::SeqCst) {
             return Err(StoreError::Local(

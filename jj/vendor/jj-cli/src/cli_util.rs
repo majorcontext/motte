@@ -13,6 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub static STAGE_HOOK: std::sync::OnceLock<fn(&'static str)> = std::sync::OnceLock::new();
+
+pub fn stage(label: &'static str) {
+    if let Some(hook) = STAGE_HOOK.get() {
+        hook(label);
+    }
+}
+
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -497,7 +505,9 @@ impl CommandHelper {
         &self,
         ui: &Ui,
     ) -> Result<(WorkspaceCommandHelper, SnapshotStats, bool), CommandError> {
+        stage("workspace_load_start");
         let workspace = self.load_workspace()?;
+        stage("workspace_loaded");
         let env = self.workspace_environment(ui, &workspace)?;
         // Acquire the lock to ensure that the loaded repo points to the head
         // operation whose refs should be synchronized with the Git repo. This
@@ -558,8 +568,10 @@ impl CommandHelper {
         workspace: Workspace,
         mut env: WorkspaceCommandEnvironment,
     ) -> Result<WorkspaceCommandHelper, CommandError> {
+        stage("resolve_start");
         let op_head =
             self.resolve_operation(ui, workspace.repo_loader(), workspace.workspace_name())?;
+        stage("resolve_done");
         let repo = workspace.load_at(&op_head).await?;
         if let Err(err) = jj_frontend::revset_util::try_resolve_trunk_alias(
             repo.as_ref(),
@@ -2219,7 +2231,9 @@ to the current parents may contain changes from multiple commits.
         let options = config.snapshot_options();
 
         // Compare working-copy tree and operation with repo's, and reload as needed.
+        stage("wc_lock_start");
         let mut locked_ws = self.workspace.start_working_copy_mutation().await?;
+        stage("wc_lock_done");
 
         let Some((repo, wc_commit)) =
             handle_stale_working_copy(locked_ws.locked_wc(), repo, &workspace_name).await?
@@ -4462,6 +4476,7 @@ impl<'a> CliRunner<'a> {
                     };
                     Box::new(AsyncCliDispatchFn(f))
                 });
+        stage("dispatch_start");
         let result = dispatch.call(ui, &command_helper).await;
         park(command_helper);
         result
