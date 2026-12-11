@@ -14,6 +14,7 @@ use crate::native_check;
 use crate::push::{self, Fail, Outcome, REMOTE, Target, store_fail};
 use crate::push_objects::Plan;
 use crate::repo_config::Native;
+use motte_jj::context::{note, stage};
 
 pub async fn push(
     ui: &mut Ui,
@@ -21,6 +22,7 @@ pub async fn push(
     names: &[String],
     native: &Native,
 ) -> Result<(), Fail> {
+    stage("plan_start");
     let ctl = daemon(ws.repo_path()).map_err(|e| Fail::new(Outcome::Refused, e))?;
     let repo = ws.repo().clone();
     let targets = push::targets(&repo, names).await?;
@@ -36,7 +38,10 @@ pub async fn push(
         base: BTreeSet::new(),
     };
     push::check_new_commits(&repo, &plan).await?;
+    stage("plan_done");
+    note("commits", commits.len() as i64);
 
+    stage("check_start");
     push::claim(&ctl, "pushed")?;
     let mut stored = vec![];
     for t in &targets {
@@ -51,9 +56,12 @@ pub async fn push(
         .collect();
     native_check::targets(&ctl, &moving)?;
     native_check::objects(&ctl, &commits)?;
+    stage("check_done");
 
+    stage("swap_start");
     push::claim(&ctl, "pushed")?;
     let (done, failure) = swap_all(&ctl, &targets, &stored);
+    stage("swap_done");
     let swapped = done.iter().any(|(_, swapped)| *swapped);
     if !done.is_empty() {
         let moved: Vec<String> = done

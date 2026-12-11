@@ -440,6 +440,7 @@ pub struct CtlClient {
     idle: Mutex<Vec<Conn>>,
     known: Mutex<HashSet<gix::ObjectId>>,
     no_batch: AtomicBool,
+    has_sent: std::sync::atomic::AtomicUsize,
     read_timeout: Option<std::time::Duration>,
     endpoint: std::sync::OnceLock<Option<crate::keep::SockId>>,
 }
@@ -565,6 +566,7 @@ impl CtlClient {
             idle: Mutex::new(Vec::new()),
             known: Mutex::new(HashSet::new()),
             no_batch: AtomicBool::new(false),
+            has_sent: std::sync::atomic::AtomicUsize::new(0),
             read_timeout: None,
             endpoint: std::sync::OnceLock::new(),
         }
@@ -589,6 +591,10 @@ impl CtlClient {
 
     pub fn context(&self) -> &Arc<crate::context::CommandContext> {
         &self.ctx
+    }
+
+    pub fn has_requests(&self) -> usize {
+        self.has_sent.load(Ordering::Relaxed)
     }
 
     pub fn speculative_peer(&self, timeout: std::time::Duration) -> Self {
@@ -1176,6 +1182,7 @@ impl CtlClient {
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(HAS_BATCH) {
             let shas = chunk.iter().map(ToString::to_string).collect();
+            self.has_sent.fetch_add(1, Ordering::Relaxed);
             let present = self
                 .call_as::<wire::Present>(&Request::Has { shas })?
                 .present;

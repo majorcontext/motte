@@ -8,6 +8,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::{RefTarget, RemoteRef, RemoteRefState};
 use jj_lib::ref_name::{RefName, RemoteName};
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
+use motte_jj::context::{note, stage};
 use motte_jj::ctl::{Code, CtlClient, HASH_KIND, StoreError};
 use motte_jj::trace;
 
@@ -124,11 +125,39 @@ pub(crate) struct Target {
     pub lease: Option<String>,
 }
 
+const STAGES: [(&str, &str, &str); 11] = [
+    ("workspace_us", "push_start", "push_loaded"),
+    ("pre_push_us", "hook_start", "hook_done"),
+    ("plan_us", "plan_start", "plan_done"),
+    ("remote_us", "remote_start", "remote_done"),
+    ("fetch_us", "fetch_start", "fetch_done"),
+    ("copy_us", "copy_start", "copy_done"),
+    ("check_us", "check_start", "check_done"),
+    ("send_us", "send_start", "send_done"),
+    ("swap_us", "swap_start", "swap_done"),
+    ("record_us", "record_start", "record_done"),
+    ("total_us", "push_start", "push_end"),
+];
+
+fn stages(span: &mut trace::Op) {
+    for (key, from, to) in STAGES {
+        if let Some(us) = motte_jj::context::between(from, to) {
+            span.set(key, us);
+        }
+    }
+    for (key, value) in motte_jj::context::notes() {
+        span.set(key, value);
+    }
+}
+
 pub async fn run(ui: &mut Ui, helper: &CommandHelper, args: PushArgs) -> Result<(), CommandError> {
     let mut span = trace::span("jj.push");
     span.set_str("remote", &args.remote);
     span.set("refs", (args.bookmark.len() + args.delete.len()) as i64);
+    stage("push_start");
     let result = push(ui, helper, &args).await;
+    stage("push_end");
+    stages(&mut span);
     span.set_str(
         "outcome",
         result.as_ref().map_or_else(|f| f.outcome.name(), |()| "ok"),
@@ -156,7 +185,10 @@ async fn push(ui: &mut Ui, helper: &CommandHelper, args: &PushArgs) -> Result<()
         ));
     }
     let mut ws = helper.workspace_helper(ui).await?;
+    stage("push_loaded");
+    stage("hook_start");
     crate::pre_push::run(helper, ws.workspace_root())?;
+    stage("hook_done");
     if let Some(native) =
         repo_config::native(helper.settings()).map_err(|e| Fail::new(Outcome::Refused, e))?
     {
@@ -190,6 +222,7 @@ async fn git_push(
     })?;
     let ctl = daemon(ws.repo_path()).map_err(|e| Fail::new(Outcome::Refused, e))?;
     let repo = ws.repo().clone();
+    stage("plan_start");
     let targets = targets(&repo, names).await?;
     let git = Git::open(ws.repo_path(), &origin.url)?;
     let odb = open_odb(&git)?;
@@ -202,7 +235,10 @@ async fn git_push(
     })?;
     let plan = push_objects::plan(&ctl, &odb, repo.index(), &start, &ids).await?;
     check_new_commits(&repo, &plan).await?;
+    stage("plan_done");
+    note("commits", plan.commits.len() as i64);
 
+    stage("remote_start");
     claim(&ctl, "pushed")?;
     let origin_branch = repo_config::origin_branch(helper.settings());
     let mut asked = names.to_vec();
@@ -214,6 +250,7 @@ async fn git_push(
             refuse_rewrite(&repo, t, "default", tip).await?;
         }
     }
+    stage("remote_done");
     let pending: Vec<&Target> = targets
         .iter()
         .filter(|t| remote.tips.get(&t.name) != Some(&t.id.hex()))
@@ -229,7 +266,10 @@ async fn git_push(
     branches.extend(remote.default_branch.clone());
     branches.extend(origin_branch.filter(|b| remote.tips.contains_key(b)));
     fetch_bases(&git, &plan, branches)?;
+    stage("copy_start");
     let copied = push_objects::copy(&ctl, &git.objects_dir(), &plan)?;
+    stage("copy_done");
+    note("copied_objects", copied.objects as i64);
     writeln!(
         ui.status(),
         "Pushing {} commits ({} objects, {} bytes) to {REMOTE}",
@@ -248,7 +288,10 @@ async fn git_push(
             lease: t.lease.clone(),
         })
         .collect();
-    judge(&git.push(&updates)?)?;
+    stage("send_start");
+    let sent = git.push(&updates)?;
+    stage("send_done");
+    judge(&sent)?;
     record(ui, ws, &targets, false).await
 }
 
@@ -261,7 +304,9 @@ fn fetch_bases(git: &Git, plan: &Plan, mut branches: Vec<String>) -> Result<(), 
     let shas: Vec<String> = plan.base.iter().map(ToString::to_string).collect();
     branches.sort();
     branches.dedup();
+    stage("fetch_start");
     git.fetch(&shas, &branches)?;
+    stage("fetch_done");
     match plan.base.iter().find(|b| !git.has_all(&[b.to_string()])) {
         Some(missing) => Err(Fail::new(
             Outcome::Network,
@@ -465,6 +510,7 @@ pub(crate) async fn record(
     targets: &[Target],
     already: bool,
 ) -> Result<(), Fail> {
+    stage("record_start");
     let _permit =
         (!already).then(|| motte_jj::stores::allow_a_retry(&motte_jj::context::current()));
     let mut tx = ws.start_transaction();
@@ -490,6 +536,7 @@ pub(crate) async fn record(
     } else {
         format!("Pushed {} to {REMOTE}", names.join(", "))
     };
+    stage("record_done");
     writeln!(ui.status(), "{line}").map_err(CommandError::from)?;
     Ok(())
 }

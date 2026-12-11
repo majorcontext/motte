@@ -1188,3 +1188,38 @@ fn a_pre_push_hook_that_cannot_start_refuses_the_push() {
     assert_eq!(outcome, "refused", "{text}");
     assert!(text.contains("failed to start"), "{text}");
 }
+
+/// Catches a push span that lacks where the time of the push goes: the stages of a native push
+/// and the counts that explain them.
+#[test]
+fn the_span_of_a_native_push_carries_its_stages_and_counts() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = native(&f);
+    bookmark(&f, &ws, "feature", "one");
+    let (url, posts) = collector();
+    let env = [("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str())];
+    let (ok, text) = f.jj_try(&ws.mount, &["motte", "push", "-b", "feature"], &env);
+    assert!(ok, "{text}");
+    let body = posts.recv().expect("no OTLP request");
+    for name in [
+        "workspace_us",
+        "plan_us",
+        "check_us",
+        "swap_us",
+        "record_us",
+        "total_us",
+        "commits",
+        "has_calls",
+    ] {
+        assert!(
+            body.windows(name.len()).any(|w| w == name.as_bytes()),
+            "no {name} in the push span"
+        );
+    }
+    let git_only = "copied_objects";
+    assert!(
+        !body
+            .windows(git_only.len())
+            .any(|w| w == git_only.as_bytes())
+    );
+}

@@ -226,6 +226,7 @@ pub struct CommandContext {
     pub(crate) warned_local_only: AtomicBool,
     pub(crate) trace: OnceLock<State>,
     pub(crate) marks: Mutex<BTreeMap<&'static str, std::time::Instant>>,
+    pub(crate) notes: Mutex<BTreeMap<&'static str, i64>>,
     pub(crate) sockets: Mutex<BTreeMap<PathBuf, PathBuf>>,
     pub abandoned: AtomicBool,
     pub(crate) ended: AtomicBool,
@@ -274,6 +275,29 @@ pub fn stage(label: &'static str) {
             .entry(label)
             .or_insert_with(std::time::Instant::now);
     }
+}
+
+pub fn note(key: &'static str, value: i64) {
+    if let Ok(ctx) = require() {
+        ctx.notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, value);
+    }
+}
+
+pub fn between(from: &str, to: &str) -> Option<i64> {
+    let ctx = try_current()?;
+    let marks = ctx.marks.lock().unwrap_or_else(|e| e.into_inner());
+    let (a, b) = (marks.get(from)?, marks.get(to)?);
+    Some(b.saturating_duration_since(*a).as_micros() as i64)
+}
+
+pub fn notes() -> Vec<(&'static str, i64)> {
+    try_current().map_or_else(Vec::new, |ctx| {
+        let notes = ctx.notes.lock().unwrap_or_else(|e| e.into_inner());
+        notes.iter().map(|(k, v)| (*k, *v)).collect()
+    })
 }
 
 pub fn begin() -> (Arc<CommandContext>, Guard) {

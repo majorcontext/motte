@@ -1037,3 +1037,34 @@ fn a_git_fetch_without_names_warns_when_the_cap_drops_a_tracked_bookmark() {
         "the default branch is missing"
     );
 }
+
+/// Catches a push span that lacks the stages of a git push, which is where the long pushes go.
+#[test]
+fn the_span_of_a_git_push_carries_its_stages_and_counts() {
+    let s = Setup::new();
+    s.bookmark("feature", "one");
+    let (url, posts) = common::collector();
+    let mut env = s.origin.env();
+    env.push(("OTEL_EXPORTER_OTLP_ENDPOINT".to_owned(), url));
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (ok, text) =
+        s.f.jj_try(&s.ws.mount, &["motte", "push", "-b", "feature"], &env);
+    assert!(ok, "{text}");
+    let body = posts.recv().expect("no OTLP request");
+    for name in [
+        "workspace_us",
+        "plan_us",
+        "remote_us",
+        "copy_us",
+        "send_us",
+        "record_us",
+        "total_us",
+        "commits",
+        "copied_objects",
+    ] {
+        assert!(
+            body.windows(name.len()).any(|w| w == name.as_bytes()),
+            "no {name} in the push span"
+        );
+    }
+}

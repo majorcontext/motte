@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use gix::objs::{Kind, TreeRef};
 use jj_lib::backend::CommitId;
+use motte_jj::context::note;
 use motte_jj::ctl::{Code, CtlClient, HASH_KIND, ObjectStore as _, StoreError};
 
 use crate::push::{self, Fail, Outcome, store_fail};
@@ -29,6 +30,8 @@ pub(crate) fn objects(ctl: &CtlClient, commits: &[CommitId]) -> Result<(), Fail>
         walked: HashSet::new(),
         blobs: HashSet::new(),
     };
+    let before = ctl.has_requests();
+    note("has_calls", 0);
     for id in commits {
         let oid = push::to_oid(id);
         let short = oid.to_string()[..12].to_owned();
@@ -36,7 +39,9 @@ pub(crate) fn objects(ctl: &CtlClient, commits: &[CommitId]) -> Result<(), Fail>
         let old = parent.and_then(|p| check.commit(&p, &short).ok().map(|(t, _)| t));
         let mut blobs = vec![];
         check.tree_blobs(tree, old, &short, &mut blobs)?;
-        check_blobs(ctl, &blobs, &short)?;
+        let checked = check_blobs(ctl, &blobs, &short);
+        note("has_calls", (ctl.has_requests() - before) as i64);
+        checked?;
     }
     Ok(())
 }
