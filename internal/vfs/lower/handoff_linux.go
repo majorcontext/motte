@@ -257,9 +257,9 @@ func sendHandoff(c *net.UnixConn, fds []int, blob []byte) error {
 }
 
 // recvHandoff reads what sendHandoff wrote. It closes the descriptors it received when it returns an error.
-func recvHandoff(c *net.UnixConn, wantFDs int) (files []*os.File, blob []byte, err error) {
+func recvHandoff(c *net.UnixConn, leastFDs, mostFDs int) (files []*os.File, blob []byte, err error) {
 	head := make([]byte, 16)
-	oob := make([]byte, syscall.CmsgSpace(4*wantFDs))
+	oob := make([]byte, syscall.CmsgSpace(4*mostFDs))
 	n, oobn, flags, _, err := c.ReadMsgUnix(head, oob)
 	if err != nil {
 		return nil, nil, err
@@ -280,7 +280,7 @@ func recvHandoff(c *net.UnixConn, wantFDs int) (files []*os.File, blob []byte, e
 			files, blob = nil, nil
 		}
 	}()
-	if flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 || n != len(head) || string(head[:4]) != handoffWireMagic || len(fds) != wantFDs {
+	if flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 || n != len(head) || string(head[:4]) != handoffWireMagic || len(fds) < leastFDs || len(fds) > mostFDs {
 		return nil, nil, fmt.Errorf("%w: the first message carries %d descriptors and %d bytes", ErrHandoffState, len(fds), n)
 	}
 	total := binary.LittleEndian.Uint64(head[4:])

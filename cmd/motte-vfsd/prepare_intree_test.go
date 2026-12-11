@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/stage"
@@ -39,6 +41,9 @@ type rig struct {
 	preReplays         int
 	fresh              bool
 	sweep              func(o intreeOpts, background bool)
+	passedCtl          *os.File
+	passedPath         string
+	kept               bool
 }
 
 func newRig(t *testing.T) *rig {
@@ -60,7 +65,13 @@ func newRig(t *testing.T) *rig {
 	}
 	r.oldHandoff.SetUnlinkOnClose(false)
 	r.nodeLog = filepath.Join(dir, "nodes.log")
-	t.Cleanup(func() { _ = r.oldCtl.Close(); _ = r.oldHandoff.Close() })
+	t.Cleanup(func() {
+		_ = r.oldCtl.Close()
+		_ = r.oldHandoff.Close()
+		if r.ln != nil {
+			_ = r.ln.Close()
+		}
+	})
 	return r
 }
 
@@ -81,13 +92,22 @@ func (r *rig) bindCtl(replace bool) (func() error, error) {
 	return r.ctlStage.Commit, nil
 }
 
+func (r *rig) adoptCtl(f *os.File, offered string) error {
+	l, err := adoptControl(f, offered, r.ctlPath)
+	if err == nil {
+		r.ln = l
+	}
+	return err
+}
+
 func (r *rig) env() intreeEnv {
 	return intreeEnv{
-		request: func(ctx context.Context, _ string, adopt func(dev, log *os.File, state []byte) (lower.Adopted, error)) (bool, error) {
+		request: func(ctx context.Context, _ string, adopt func(dev, log *os.File, state []byte, ctl *os.File, ctlPath string) (lower.Adopted, bool, error)) (bool, error) {
 			if r.fresh {
 				return false, nil
 			}
-			if _, err := adopt(nil, nil, nil); err != nil {
+			var err error
+			if _, r.kept, err = adopt(nil, nil, nil, r.passedCtl, r.passedPath); err != nil {
 				return false, err
 			}
 			r.ready = true
@@ -112,7 +132,7 @@ func (r *rig) env() intreeEnv {
 }
 
 func (r *rig) prepare() error {
-	_, _, err := prepareIntree(context.Background(), r.env(), intreeOpts{mnt: filepath.Join(filepath.Dir(r.ctlPath), "mnt"), nodeLog: r.nodeLog, handoffSock: r.handoff, ctlSock: r.ctlPath, uid: os.Getuid()}, true, r.bindCtl)
+	_, _, err := prepareIntree(context.Background(), r.env(), intreeOpts{mnt: filepath.Join(filepath.Dir(r.ctlPath), "mnt"), nodeLog: r.nodeLog, handoffSock: r.handoff, ctlSock: r.ctlPath, uid: os.Getuid()}, true, r.bindCtl, r.adoptCtl)
 	if err != nil {
 		dropCtl(r.ln, r.ctlStage)
 	}
@@ -394,5 +414,123 @@ func TestAFailedSweepOfOneDirectoryDoesNotStopTheStartOrTheOtherSweep(t *testing
 	sweepStages(o, false)
 	if _, err := os.Lstat(dead); err == nil {
 		t.Fatal("the sweep of the handoff directory did not run after the control directory failed")
+	}
+}
+
+func TestAControlListenerThatTheOldProcessPassedIsServedWithNoStagedControlSocket(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	f, err := r.oldCtl.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r.passedCtl, r.passedPath = f, r.ctlPath
+	if err := r.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.Dial("unix", r.ctlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if names := glob(t, filepath.Dir(r.ctlPath), ".c.*"); len(names) != 0 || r.ctlStage != nil || !r.kept || !accepted(t, r.ln.(*net.UnixListener)) {
+		t.Fatalf("staged names %v, control stage %v, kept %v, or the passed listener lacked the connection", names, r.ctlStage, r.kept)
+	}
+	if _, err := f.Stat(); err != nil {
+		t.Fatalf("the adopter closed the descriptor that it borrowed: %v", err)
+	}
+}
+
+func TestAListenerThatAFallbackTakeoverStagedIsAdoptedByTheNextTakeover(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	if err := r.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	staged := r.ln.(*net.UnixListener)
+	if staged.Addr().String() == r.ctlPath {
+		t.Fatal("the staged listener reports the published path, so the test proves nothing")
+	}
+	f, err := staged.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r.passedCtl, r.passedPath, r.ln, r.ctlStage = f, r.ctlPath, nil, nil
+	if err := r.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.Dial("unix", r.ctlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if !r.kept || r.ctlStage != nil || !accepted(t, r.ln.(*net.UnixListener)) {
+		t.Fatalf("the second takeover kept %v with control stage %v, want the passed listener to serve its path", r.kept, r.ctlStage)
+	}
+}
+
+func TestARelativeControlPathNeverAdoptsAPassedListener(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	f, err := r.oldCtl.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if l, err := adoptControl(f, "ctl.sock", "ctl.sock"); err == nil {
+		_ = l.Close()
+		t.Fatal("a relative control path adopted the passed listener")
+	}
+}
+
+func TestAPassedDescriptorThatIsNotTheControlListenerGivesWayToTheStagedBind(t *testing.T) {
+	t.Parallel()
+	elsewhere, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(t.TempDir(), "other.sock"), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = elsewhere.Close() })
+	listening, err := elsewhere.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listening.Close() })
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idle := os.NewFile(uintptr(fd), "idle")
+	t.Cleanup(func() { _ = idle.Close() })
+	notSocket, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = notSocket.Close() })
+	cases := []struct {
+		name string
+		f    *os.File
+		path func(*rig) string
+	}{
+		{"a listener published at another path", listening, func(*rig) string { return "/elsewhere/ctl.sock" }},
+		{"a socket that does not listen", idle, func(r *rig) string { return r.ctlPath }},
+		{"a descriptor that is no socket", notSocket, func(r *rig) string { return r.ctlPath }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			r.passedCtl, r.passedPath = c.f, c.path(r)
+			if err := r.prepare(); err != nil {
+				t.Fatal(err)
+			}
+			if r.kept || r.ctlStage == nil || !reaches(t, r.ctlPath, "unix", r.ctlStage.UnixListener, r.oldCtl) {
+				t.Fatal("the control stage was not bound and committed after the passed descriptor was refused")
+			}
+			if _, err := c.f.Stat(); err != nil {
+				t.Fatalf("the adopter closed the descriptor that it borrowed: %v", err)
+			}
+		})
 	}
 }

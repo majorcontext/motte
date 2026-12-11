@@ -94,7 +94,7 @@ func TestAHandoffMovesTheBridgeOverASocketpair(t *testing.T) {
 	a, b := seqpacketPair(t)
 	sent := make(chan error, 1)
 	go func() { sent <- sendHandoff(a, []int{int(logFile.Fd())}, blob) }()
-	files, got, err := recvHandoff(b, 1)
+	files, got, err := recvHandoff(b, 1, 1)
 	if err != nil || <-sent != nil {
 		t.Fatalf("transfer: %v", err)
 	}

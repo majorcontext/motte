@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 
@@ -37,11 +38,12 @@ var (
 // Hello is what the new process says first. The old process serves on and refuses when any field differs from its
 // own, before it drains anything.
 type Hello struct {
-	Version      int `json:"version"`
-	StateVersion int `json:"state"`
-	LogScheme    int `json:"scheme"`
-	MaxWrite     int `json:"max_write"`
-	PageSize     int `json:"page_size"`
+	Version      int  `json:"version"`
+	StateVersion int  `json:"state"`
+	LogScheme    int  `json:"scheme"`
+	MaxWrite     int  `json:"max_write"`
+	PageSize     int  `json:"page_size"`
+	Listener     bool `json:"listener,omitempty"`
 }
 
 // NewHello describes this build.
@@ -70,7 +72,22 @@ type TakeoverServer struct {
 	Deadline time.Duration
 	Logf     func(format string, args ...any)
 	OnStep   func(step string)
+	Control  Control
 	peerUID  *int
+}
+
+// Control is the control socket of the old process, which a new process that asks for it receives with the mount. Dup
+// returns a duplicate descriptor of the listener, which the caller closes, or -1 when the old process has no control
+// server yet; it must leave the status flags of the open file description alone, because the old process goes on to
+// accept on it. Path is the cleaned path at which the old process publishes the socket, or "" when it has none. Quiesce makes the old process stop accepting and close its idle connections, and returns only when it no longer accepts, or an error when that takes longer than the deadline of the takeover; Resume undoes it after
+// a failure. Release runs after SERVING: it lets the answers that the old process owes finish, within a bound, and
+// closes its listener.
+type Control interface {
+	Dup() (int, error)
+	Path() string
+	Quiesce(ctx context.Context) error
+	Resume()
+	Release()
 }
 
 func (s *TakeoverServer) step(name string) {
@@ -121,7 +138,10 @@ func (s *TakeoverServer) once(ctx context.Context, c *net.UnixConn) bool {
 		return false
 	}
 	var h Hello
-	if err := json.Unmarshal(msg, &h); err != nil || h != s.Hello {
+	err = json.Unmarshal(msg, &h)
+	wantListener := h.Listener
+	h.Listener = false
+	if err != nil || h != s.Hello {
 		s.logf("takeover refused: hello %q, want %+v", msg, s.Hello)
 		_, _ = c.Write([]byte("REFUSE"))
 		return false
@@ -137,29 +157,69 @@ func (s *TakeoverServer) once(ctx context.Context, c *net.UnixConn) bool {
 		return false
 	}
 	_ = c.SetDeadline(time.Now().Add(dl))
-	if _, err := c.Write([]byte("OK")); err != nil {
+	ok := "OK"
+	if wantListener && s.Control != nil {
+		if p := s.Control.Path(); p != "" {
+			ok += " " + p
+		}
+	}
+	if _, err := c.Write([]byte(ok)); err != nil {
 		return s.rollback(c, e, "ok", err)
 	}
-	if err := sendHandoff(c, []int{e.FD(), int(s.Log.Fd())}, e.State()); err != nil {
+	fds := []int{e.FD(), int(s.Log.Fd())}
+	if wantListener && s.Control != nil {
+		fd, ferr := s.Control.Dup()
+		if ferr != nil {
+			return s.rollback(c, e, "listener", ferr)
+		}
+		if fd >= 0 {
+			defer unix.Close(fd)
+			fds = append(fds, fd)
+		}
+	}
+	if err := sendHandoff(c, fds, e.State()); err != nil {
 		return s.rollback(c, e, "send", err)
 	}
 	s.step("sent")
-	if err := expect(c, "READY"); err != nil {
+	msg, err = readMsg(c)
+	quiesced := string(msg) == "READY listener" && len(fds) > 2
+	if err == nil && string(msg) != "READY" && !quiesced {
+		err = fmt.Errorf("got %q, want READY", msg)
+	}
+	if err != nil {
 		return s.rollback(c, e, "ready", err)
 	}
 	s.step("ready")
 	_ = c.SetDeadline(time.Time{})
+	if quiesced {
+		qctx, qcancel := context.WithTimeout(ctx, dl)
+		qerr := s.Control.Quiesce(qctx)
+		qcancel()
+		if qerr != nil {
+			return s.rollbackControl(c, e, "quiesce", qerr, true)
+		}
+	}
 	if _, err := c.Write([]byte("GO")); err != nil {
-		return s.rollback(c, e, "go", err)
+		return s.rollbackControl(c, e, "go", err, quiesced)
 	}
 	s.step("go")
 	if err := expect(c, "SERVING"); err != nil {
-		return s.rollback(c, e, "serving", err)
+		return s.rollbackControl(c, e, "serving", err, quiesced)
+	}
+	if quiesced {
+		s.Control.Release()
 	}
 	if err := e.Done(); err != nil {
 		s.logf("takeover: done: %v", err)
 	}
 	return true
+}
+
+func (s *TakeoverServer) rollbackControl(c *net.UnixConn, e Handoff, step string, cause error, quiesced bool) bool {
+	if quiesced {
+		s.Control.Resume()
+	}
+	return s.rollback(c, e, step, cause)
 }
 
 func (s *TakeoverServer) rollback(c *net.UnixConn, e Handoff, step string, cause error) bool {
@@ -241,6 +301,23 @@ func bindTakeover(name string) (*net.UnixListener, error) {
 	return ln, nil
 }
 
+type takeoverOptions struct {
+	offer   func(*os.File, string)
+	adopted func() bool
+}
+
+// TakeoverOption changes what RequestTakeover asks for.
+type TakeoverOption func(*takeoverOptions)
+
+// WithControl asks the old process for its control listener. offer runs before adopt with the descriptor of the listener
+// and the path at which the old process publishes it, and the descriptor stays open only until RequestTakeover returns;
+// both are nil and empty when the old process does not pass one, as an old build does not. adopted runs after adopt
+// succeeds and tells the old process whether the new process keeps the listener: the old process stops serving on it
+// only then, and serves on it as before when adopted is false.
+func WithControl(offer func(f *os.File, path string), adopted func() bool) TakeoverOption {
+	return func(o *takeoverOptions) { o.offer, o.adopted = offer, adopted }
+}
+
 // Adopted is what RequestTakeover hands to the caller before the new process starts to serve.
 type Adopted interface {
 	Start()
@@ -251,7 +328,12 @@ type Adopted interface {
 // device, the node log and the state into a server that does not read yet. The result is false with no error when no
 // process listens at path, so the caller mounts afresh. After it returns true the new process serves, and the old one
 // has been told.
-func RequestTakeover(ctx context.Context, path string, hello Hello, adopt func(dev, log *os.File, state []byte) (Adopted, error)) (bool, error) {
+func RequestTakeover(ctx context.Context, path string, hello Hello, adopt func(dev, log *os.File, state []byte) (Adopted, error), opts ...TakeoverOption) (bool, error) {
+	var o takeoverOptions
+	for _, f := range opts {
+		f(&o)
+	}
+	hello.Listener = o.offer != nil
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unixpacket", path)
 	if err != nil {
@@ -273,23 +355,43 @@ func RequestTakeover(ctx context.Context, path string, hello Hello, adopt func(d
 	if err != nil {
 		return false, err
 	}
+	offered, hasOffer := strings.CutPrefix(string(reply), "OK ")
+	if !hasOffer {
+		offered = ""
+	}
 	switch {
 	case string(reply) == "REFUSE":
 		return false, ErrTakeoverRefused
-	case string(reply) != "OK":
+	case string(reply) != "OK" && !(hasOffer && o.offer != nil):
 		return false, fmt.Errorf("%w: %s", ErrTakeoverFailed, reply)
 	}
-	files, state, err := recvHandoff(c, 2)
+	most := 2
+	if o.offer != nil {
+		most = 3
+	}
+	files, state, err := recvHandoff(c, 2, most)
 	if err != nil {
 		return false, err
 	}
-	defer files[0].Close()
-	defer files[1].Close()
+	for _, f := range files {
+		defer f.Close()
+	}
+	var ctl *os.File
+	if o.offer != nil {
+		if len(files) == 3 {
+			ctl = files[2]
+		}
+		o.offer(ctl, offered)
+	}
 	a, err := adopt(files[0], files[1], state)
 	if err != nil {
 		return false, err
 	}
-	if _, err := c.Write([]byte("READY")); err != nil {
+	ready := "READY"
+	if ctl != nil && o.adopted != nil && o.adopted() {
+		ready += " listener"
+	}
+	if _, err := c.Write([]byte(ready)); err != nil {
 		return false, errors.Join(err, a.Abandon())
 	}
 	msg, err := readMsg(c)

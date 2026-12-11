@@ -8,10 +8,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/singleflight"
 
@@ -96,7 +98,15 @@ type Server struct {
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
-	wg    sync.WaitGroup
+
+	paused     bool
+	serving    bool
+	parkedNow  bool
+	changed    chan struct{}
+	resume     chan struct{}
+	acceptor   interface{ SetDeadline(time.Time) error }
+	hooks      hooks
+	drainWaits int
 }
 
 // Serve answers the protocol on l until ctx ends. It then closes every open connection and returns after the
@@ -111,26 +121,42 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	defer func() {
 		cancel()
 		s.mu.Lock()
+		s.serving = false
+		s.notifyLocked()
 		for c := range s.conns {
 			_ = c.Close()
 		}
 		s.mu.Unlock()
-		s.wg.Wait()
+		s.waitFor(context.Background(), false, func() bool { return len(s.conns) == 0 })
 	}()
+	s.mu.Lock()
+	s.hooks.init()
+	s.serving = true
+	s.mu.Unlock()
+	s.register(l)
 	for {
 		c, err := l.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return nil
 			}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				if s.parked(ctx) {
+					continue
+				}
+				return nil
+			}
 			return err
 		}
+		s.hooks.afterAccept()
 		s.mu.Lock()
 		if s.conns == nil {
 			s.conns = map[net.Conn]struct{}{}
 		}
 		s.conns[c] = struct{}{}
-		s.wg.Add(1)
+		if s.paused {
+			_ = c.SetReadDeadline(past)
+		}
 		s.mu.Unlock()
 		go s.serveConn(ctx, c)
 	}
@@ -141,8 +167,8 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 		_ = c.Close()
 		s.mu.Lock()
 		delete(s.conns, c)
+		s.notifyLocked()
 		s.mu.Unlock()
-		s.wg.Done()
 	}()
 	state := &conn{}
 	defer state.close()
@@ -155,6 +181,10 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 	for {
 		line, tooLong, err := readLine(rd, max)
 		if err != nil {
+			return
+		}
+		s.hooks.afterRead()
+		if s.isPaused() {
 			return
 		}
 		var ans any
@@ -175,7 +205,7 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 		if r, ok := ans.(treesAnswer); ok {
 			r.release()
 		}
-		if err != nil {
+		if err != nil || s.isPaused() {
 			return
 		}
 	}

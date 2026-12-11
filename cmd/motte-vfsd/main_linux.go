@@ -12,7 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"go.majorcontext.com/motte/internal/vfs/csi"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
@@ -109,6 +112,59 @@ func stageOptions() stage.Options {
 	}
 }
 
+type ctlPass struct {
+	srv  *ctl.Server
+	path string
+	mu   sync.Mutex
+	ln   *net.UnixListener
+}
+
+func (p *ctlPass) open(ln net.Listener) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ln, _ = ln.(*net.UnixListener)
+}
+
+func (p *ctlPass) listener() *net.UnixListener {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.ln
+}
+
+func (p *ctlPass) Dup() (fd int, err error) {
+	ln := p.listener()
+	if ln == nil {
+		return -1, nil
+	}
+	rc, err := ln.SyscallConn()
+	if err != nil {
+		return -1, err
+	}
+	if cerr := rc.Control(func(l uintptr) { fd, err = unix.FcntlInt(l, unix.F_DUPFD_CLOEXEC, 0) }); cerr != nil {
+		return -1, cerr
+	}
+	return fd, err
+}
+
+func (p *ctlPass) Path() string { return p.path }
+func (p *ctlPass) Quiesce(ctx context.Context) error {
+	p.srv.Pause()
+	return p.srv.Park(ctx)
+}
+
+func (p *ctlPass) Resume() { p.srv.Resume() }
+
+const releaseBound = 5 * time.Second
+
+func (p *ctlPass) Release() {
+	ctx, cancel := context.WithTimeout(context.Background(), releaseBound)
+	defer cancel()
+	p.srv.Drain(ctx)
+	if ln := p.listener(); ln != nil {
+		_ = ln.Close()
+	}
+}
+
 func dropCtl(ln net.Listener, ctlStage *ctl.Stage) {
 	if ctlStage != nil {
 		ctlStage.Abort()
@@ -196,13 +252,26 @@ func runMount(ctx context.Context, args []string) error {
 		}
 		return commit, nil
 	}
+	adoptCtl := func(f *os.File, offered string) error {
+		l, err := adoptControl(f, offered, *ctlSock)
+		if err == nil {
+			ln = l
+		}
+		return err
+	}
+	srv := &ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, ID: sf.workspace, Spans: spanSink}
+	st.OnRefusal(srv.ObserveRefusal)
+	pass := &ctlPass{srv: srv}
+	if filepath.IsAbs(*ctlSock) {
+		pass.path = filepath.Clean(*ctlSock)
+	}
 	var unmount func() error
 	var wait func() error
 	server, bridgeName := "go-fuse", *bridge
 	if *intree {
 		server, bridgeName = "intree", "raw"
 		var err error
-		if unmount, wait, err = startIntree(ctx, v, iopts, *takeover, bindCtl); err != nil {
+		if unmount, wait, err = startIntree(ctx, v, iopts, *takeover, bindCtl, adoptCtl, pass); err != nil {
 			dropCtl(ln, ctlStage)
 			return fmt.Errorf("mount: %w", err)
 		}
@@ -221,9 +290,8 @@ func runMount(ctx context.Context, args []string) error {
 		unmount, wait = srv.Unmount, func() error { srv.Wait(); return nil }
 	}
 	logger.Info("mounted", "commit", sha.String(), "mnt", *mnt, "bridge", bridgeName, "server", server)
+	pass.open(ln)
 	go func() {
-		srv := &ctl.Server{Store: st, Cache: v.Cache(), Workspace: v, ID: sf.workspace, Spans: spanSink}
-		st.OnRefusal(srv.ObserveRefusal)
 		if err := srv.Serve(ctx, ln); err != nil {
 			logger.Error("control socket failed", "error", err.Error())
 		}
