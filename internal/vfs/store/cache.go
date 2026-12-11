@@ -521,20 +521,30 @@ func (c *Cache) acquireSingle() bool {
 	return true
 }
 
+// errRaceLost is the cause of the cancel of a single read that the batch in flight outlasted: the batch ended, with the blob or with an error. The read stopped
+// by design, so the store logs it below error level.
+var errRaceLost = errors.New("store: the batch ended before the single read")
+
 // awaitBlob waits for a batch that has the blob s in flight. A foreground reader with a single token also reads the blob
 // alone and takes the first answer, because a batch may be a long way from its blob. It reports whether the single read stored the
 // blob, so that a blob of the wrong size fails the reader and does not start another single read.
 func (c *Cache) awaitBlob(ctx context.Context, ch <-chan struct{}, s gitpack.SHA, single bool) (bool, error) {
 	var res chan error
+	var cancel context.CancelCauseFunc
 	if single {
 		c.initBackground()
-		sctx, cancel := context.WithCancel(ctx)
-		defer cancel()
+		var sctx context.Context
+		sctx, cancel = context.WithCancelCause(ctx)
+		defer func() {
+			if ctx.Err() == nil {
+				cancel(nil)
+			}
+		}()
 		res = make(chan error, 1)
 		go func() {
 			select {
 			case <-c.stop:
-				cancel()
+				cancel(nil)
 			case <-sctx.Done():
 			}
 		}()
@@ -548,6 +558,9 @@ func (c *Cache) awaitBlob(ctx context.Context, ch <-chan struct{}, s gitpack.SHA
 	for {
 		select {
 		case <-ch:
+			if cancel != nil && ctx.Err() == nil && !c.stopped() {
+				cancel(errRaceLost)
+			}
 			return false, nil
 		case err := <-res:
 			if err == nil {
@@ -589,6 +602,15 @@ func (c *Cache) finish(chs map[gitpack.SHA]chan struct{}, batch []gitpack.SHA, n
 		close(ch)
 	}
 	c.mu.Unlock()
+}
+
+func (c *Cache) stopped() bool {
+	select {
+	case <-c.stop:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Cache) initBackground() {

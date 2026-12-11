@@ -211,7 +211,11 @@ func (c *call) end(ctx context.Context, objects int, err error) error {
 	if errors.Is(err, client.ErrRepoForbidden) {
 		err = fmt.Errorf("%w: %w", ErrGrantRefused, err)
 	}
-	if err != nil {
+	switch {
+	case err == nil:
+	case errors.Is(context.Cause(ctx), errRaceLost) && (errors.Is(err, errRaceLost) || errors.Is(err, context.Canceled)):
+		c.s.Tel.Log().DebugContext(ctx, "vcs.client.race_lost", append(c.s.Tel.Corr.LogAttrs(), slog.String("route", c.route))...)
+	default:
 		c.s.Tel.LogError(ctx, "vcs.client.error", err, slog.String("route", c.route), slog.Int("http_status", status))
 	}
 	tel.Finish(c.span, err)
