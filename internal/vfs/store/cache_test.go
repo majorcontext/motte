@@ -749,3 +749,131 @@ func TestABulkTreeOfStoredBytesThatAreNotCanonicalIsAcceptedWhenTheObjectMatches
 		t.Error("a tree of other entries was accepted because its object exists")
 	}
 }
+
+type boundedBlobs struct {
+	store.Store
+	data    map[gitpack.SHA][]byte
+	refused atomic.Int32
+	largest atomic.Int64
+}
+
+func (b *boundedBlobs) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	var total int64
+	out := make([][]byte, len(shas))
+	for i, s := range shas {
+		out[i] = b.data[s]
+		total += int64(len(out[i]))
+	}
+	if total > 16<<20 {
+		b.refused.Add(1)
+		return nil, errors.New("413 batch over the bound")
+	}
+	for {
+		old := b.largest.Load()
+		if total <= old || b.largest.CompareAndSwap(old, total) {
+			break
+		}
+	}
+	return out, nil
+}
+
+func TestAReadAheadBatchStaysUnderTheBlobBatchBoundOfTheServer(t *testing.T) {
+	t.Parallel()
+	b := &boundedBlobs{data: map[gitpack.SHA][]byte{}}
+	blob := func(n, tag int) store.Entry {
+		d := bytes.Repeat([]byte{byte(tag)}, n)
+		sha := gitpack.Hash(gitpack.Blob, d)
+		b.data[sha] = d
+		return store.Entry{SHA: sha, Size: int64(n)}
+	}
+	want := blob(10<<20, 1)
+	var ahead []store.Entry
+	for i := range 7 {
+		ahead = append(ahead, blob(1<<20, 10+i))
+	}
+	c := store.NewCache(b, t.TempDir())
+	t.Cleanup(func() { _ = c.Close() })
+	next := func(yield func(store.Entry) bool) {
+		for _, e := range ahead {
+			if !yield(e) {
+				return
+			}
+		}
+	}
+	f, err := c.Open(t.Context(), want, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if n := b.refused.Load(); n != 0 {
+		t.Errorf("the server refused %d batches, want none", n)
+	}
+	if n := b.largest.Load(); n != 16<<20 {
+		t.Errorf("the batch had %d bytes, want the wanted blob and read-ahead that fill the bound of 16 MiB", n)
+	}
+}
+
+func TestAWantedBlobAtTheBlobBatchBoundTakesNoReadAhead(t *testing.T) {
+	t.Parallel()
+	b := &boundedBlobs{data: map[gitpack.SHA][]byte{}}
+	blob := func(n, tag int) store.Entry {
+		d := bytes.Repeat([]byte{byte(tag)}, n)
+		sha := gitpack.Hash(gitpack.Blob, d)
+		b.data[sha] = d
+		return store.Entry{SHA: sha, Size: int64(n)}
+	}
+	want, ahead := blob(16<<20, 1), blob(1<<20, 2)
+	c := store.NewCache(b, t.TempDir())
+	t.Cleanup(func() { _ = c.Close() })
+	f, err := c.Open(t.Context(), want, func(yield func(store.Entry) bool) { yield(ahead) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if n := b.refused.Load(); n != 0 || b.largest.Load() != 16<<20 {
+		t.Errorf("refused %d batches, largest batch %d bytes, want none refused and no more than the wanted blob in bytes", n, b.largest.Load())
+	}
+}
+
+type noStreamBlobs struct {
+	*boundedBlobs
+}
+
+func (noStreamBlobs) StreamBlobs(context.Context, []gitpack.SHA, func(gitpack.SHA, []byte) error) error {
+	return store.ErrNoBlobStream
+}
+
+func TestAReadAheadBatchPlannedForAStreamStaysUnderTheBoundWhenTheServerHasNoStream(t *testing.T) {
+	t.Parallel()
+	b := noStreamBlobs{&boundedBlobs{data: map[gitpack.SHA][]byte{}}}
+	blob := func(n, tag int) store.Entry {
+		d := bytes.Repeat([]byte{byte(tag)}, n)
+		sha := gitpack.Hash(gitpack.Blob, d)
+		b.data[sha] = d
+		return store.Entry{SHA: sha, Size: int64(n)}
+	}
+	want := blob(10<<20, 1)
+	var ahead []store.Entry
+	for i := range 7 {
+		ahead = append(ahead, blob(1<<20, 10+i))
+	}
+	c := store.NewCache(b, t.TempDir())
+	if err := c.UseSegments(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	f, err := c.Open(t.Context(), want, func(yield func(store.Entry) bool) {
+		for _, e := range ahead {
+			if !yield(e) {
+				return
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if n := b.refused.Load(); n != 0 {
+		t.Errorf("the server refused %d buffered batches after the stream answered ErrNoBlobStream, want none", n)
+	}
+}

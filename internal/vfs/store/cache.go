@@ -277,6 +277,17 @@ func (c *Cache) OpenHeld(s gitpack.SHA) (BlobFile, bool) {
 	return BlobFile{f, 0, fi.Size(), func() { _ = f.Close() }}, true
 }
 
+// maxServerBlobBatch is the bound of the blobs that the server returns for one buffered batch read. A batch over it
+// fails whole, and a batch planned for the blob stream falls back to the buffered read when the server has no stream, so
+// every batch stays under it and the read-ahead takes only what the wanted blob leaves.
+const maxServerBlobBatch = 16 << 20
+
+// streams reports whether a batch read goes by the blob stream.
+func (c *Cache) streams() bool {
+	_, ok := c.Store.(BlobStreamBatcher)
+	return ok && c.segs != nil && !c.noStream.Load()
+}
+
 // Blob returns the path of the blob of e in the node cache, fetching it (plus read-ahead) if absent or if its file
 // does not have the size of its tree entry. next yields read-ahead candidates after e; it may be nil.
 func (c *Cache) Blob(ctx context.Context, e Entry, next func(yield func(Entry) bool)) (string, error) {
@@ -406,11 +417,13 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 		chs := map[gitpack.SHA]chan struct{}{s: make(chan struct{})}
 		c.inflight[s] = chs[s]
 		var bytes int64
+		perBatch := min(c.PrefetchB, maxServerBlobBatch)
+		wantedBatch := max(min(perBatch, maxServerBlobBatch-e.Size), 0)
 		ci := 0
-		take := func(batch *[]gitpack.SHA, chs map[gitpack.SHA]chan struct{}, bytes *int64) {
+		take := func(batch *[]gitpack.SHA, chs map[gitpack.SHA]chan struct{}, bytes *int64, readAhead int64) {
 			for ; ci < len(cands) && len(*batch) < c.PrefetchN; ci++ {
 				e := cands[ci]
-				if *bytes+e.Size > c.PrefetchB {
+				if *bytes+e.Size > readAhead {
 					return
 				}
 				_, have := c.have[e.SHA]
@@ -431,7 +444,7 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 			slot = c.acquireOwner()
 		}
 		if slot != nil || !detach {
-			take(&batch, chs, &bytes)
+			take(&batch, chs, &bytes, wantedBatch)
 		} else if len(cands) > 0 {
 			c.LoneReads.Add(1)
 		}
@@ -452,7 +465,7 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 					break
 				}
 				more, mchs, mbytes := []gitpack.SHA(nil), map[gitpack.SHA]chan struct{}{}, int64(0)
-				take(&more, mchs, &mbytes)
+				take(&more, mchs, &mbytes, perBatch)
 				if len(more) == 0 {
 					<-c.bg
 					break
@@ -670,7 +683,7 @@ func (c *Cache) fetchTraced(ctx context.Context, batch []gitpack.SHA, extraBytes
 // fetchBlobs reads batch and stores it in the node cache. When the store refuses the whole batch, it
 // retries the first blob alone; the read-ahead blobs are not worth failing the one that is wanted.
 func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA, stored func(gitpack.SHA)) (int, error) {
-	if bs, ok := c.Store.(BlobStreamBatcher); ok && c.segs != nil && !c.noStream.Load() {
+	if bs, ok := c.Store.(BlobStreamBatcher); ok && c.streams() {
 		n, err := c.streamBlobs(ctx, bs, batch, stored)
 		if err != nil && n == 0 && len(batch) > 1 && !errors.Is(err, ErrNoBlobStream) {
 			n, err = c.streamBlobs(ctx, bs, batch[:1], stored)
