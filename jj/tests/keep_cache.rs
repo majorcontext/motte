@@ -10,6 +10,7 @@ fn sock(dir: &std::path::Path, name: &str) -> SockId {
 
 #[test]
 fn the_cache_holds_its_byte_and_entry_caps_and_drops_the_least_recently_used_first() {
+    keep::enable();
     let dir = tempfile::tempdir().unwrap();
     let id = sock(dir.path(), "a");
     let token = keep::generation(&id);
@@ -48,6 +49,7 @@ fn the_cache_holds_its_byte_and_entry_caps_and_drops_the_least_recently_used_fir
 
 #[test]
 fn a_replaced_socket_file_retires_the_entries_of_the_old_one() {
+    keep::enable();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s");
     std::fs::write(&path, b"").unwrap();

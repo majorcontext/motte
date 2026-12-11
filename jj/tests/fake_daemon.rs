@@ -1578,6 +1578,7 @@ fn daemon_with(workspace: &str, objects: &[(&gix::ObjectId, &[u8])]) -> FakeDaem
 
 #[test]
 fn a_kept_identity_is_asked_of_the_daemon_once_and_asked_again_after_a_rebind() {
+    motte_jj::keep::enable();
     let d = daemon_with("w1", &[]);
     let c = CtlClient::new(d.path());
     assert_eq!(c.whoami().unwrap().as_deref(), Some("w1"));
@@ -1594,6 +1595,7 @@ fn a_kept_identity_is_asked_of_the_daemon_once_and_asked_again_after_a_rebind() 
 
 #[test]
 fn an_error_of_any_call_drops_the_kept_answers_and_a_missing_object_keeps_them() {
+    motte_jj::keep::enable();
     let id = hash_object(Kind::Blob, b"kept");
     let d = daemon_with("w1", &[(&id, b"kept")]);
     let c = CtlClient::new(d.path());
@@ -1616,6 +1618,7 @@ fn an_error_of_any_call_drops_the_kept_answers_and_a_missing_object_keeps_them()
 
 #[test]
 fn bytes_that_do_not_hash_to_the_id_drop_what_was_kept() {
+    motte_jj::keep::enable();
     let id = hash_object(Kind::Blob, b"kept");
     let bad = hash_object(Kind::Blob, b"wanted");
     let d = daemon_with("w1", &[(&id, b"kept")]);
@@ -1633,6 +1636,7 @@ fn bytes_that_do_not_hash_to_the_id_drop_what_was_kept() {
 
 #[test]
 fn a_socket_replaced_under_an_open_connection_never_gets_the_answers_of_the_old_one() {
+    motte_jj::keep::enable();
     let only_a = hash_object(Kind::Blob, b"only a");
     let a = daemon_with("wa", &[(&only_a, b"only a")]);
     let b = daemon_with("wb", &[]);
@@ -1651,6 +1655,7 @@ fn a_socket_replaced_under_an_open_connection_never_gets_the_answers_of_the_old_
 
 #[test]
 fn an_object_that_a_read_got_is_kept_for_the_next_command_and_not_for_another_daemon() {
+    motte_jj::keep::enable();
     let id = hash_object(Kind::Blob, b"shared");
     let one = daemon_with("w1", &[(&id, b"shared")]);
     let other = daemon_with("w2", &[(&id, b"shared")]);
@@ -1668,6 +1673,7 @@ fn an_object_that_a_read_got_is_kept_for_the_next_command_and_not_for_another_da
 
 #[test]
 fn a_read_that_fails_or_finds_nothing_keeps_no_entry() {
+    motte_jj::keep::enable();
     let id = hash_object(Kind::Blob, b"late");
     let d = daemon_with("w1", &[(&id, b"late")]);
     d.state.lock().unwrap().stall_op = Some(("get".into(), 400));
@@ -1692,6 +1698,7 @@ fn a_read_that_fails_or_finds_nothing_keeps_no_entry() {
 
 #[test]
 fn a_client_that_started_on_a_kept_answer_cannot_move_to_a_replaced_socket() {
+    motte_jj::keep::enable();
     let only_a = hash_object(Kind::Blob, b"only a");
     let only_b = hash_object(Kind::Blob, b"only b");
     let a = daemon_with("wa", &[(&only_a, b"only a")]);

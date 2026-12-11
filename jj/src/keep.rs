@@ -21,10 +21,7 @@ pub struct SockId {
 
 impl SockId {
     pub fn of(path: &Path) -> Option<Self> {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("MOTTE_JJ_KEEP").is_none_or(|v| v != "off"))
-            || !enabled()
-        {
+        if !enabled() {
             return None;
         }
         let m = std::fs::metadata(path).ok()?;
@@ -74,8 +71,22 @@ fn with<T: Default>(f: impl FnOnce(&mut State) -> T) -> T {
     f(g.get_or_insert_with(State::default))
 }
 
+static FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn enable() {
+    FORCED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn enabled() -> bool {
-    !BROKEN.load(std::sync::atomic::Ordering::SeqCst)
+    use std::sync::atomic::Ordering;
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if BROKEN.load(Ordering::SeqCst) {
+        return false;
+    }
+    FORCED.load(Ordering::SeqCst)
+        || *ENV.get_or_init(|| {
+            std::env::var("MOTTE_JJ_KEEP").is_ok_and(|v| v.eq_ignore_ascii_case("on"))
+        })
 }
 
 fn token(s: &State, id: &SockId) -> Token {
