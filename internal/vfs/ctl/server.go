@@ -11,6 +11,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/singleflight"
 
@@ -87,6 +88,9 @@ type Server struct {
 
 	opHeads      opHeadsCache
 	known        objectCache
+	ops          opBuffer
+	opWalks      atomic.Int32
+	opReads      sync.WaitGroup
 	knownPresent presence
 	flight       singleflight.Group
 
@@ -263,6 +267,7 @@ func (s *Server) ObserveRefusal(code api.Code) {
 	switch code {
 	case api.CodeClaimLost, api.CodeRepoDeleted, api.CodeWorkspaceDeleted, api.CodeRepoForbidden, api.CodeUnauthorized:
 		s.knownPresent.clear()
+		s.ops.clear()
 	}
 }
 
@@ -347,6 +352,7 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 		if s.Epoch != nil {
 			ans := s.rebind(rq)
 			s.opHeads.drop()
+			s.ops.clear()
 			return ans
 		}
 	case "opheads":
@@ -359,6 +365,9 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 		}
 	case "putop", "getop":
 		if st, ok := s.Store.(store.OpObjectStore); ok {
+			if rq.Op == "getop" {
+				return s.getOp(ctx, st, rq)
+			}
 			return serveOp(ctx, st, rq)
 		}
 	case "trees":

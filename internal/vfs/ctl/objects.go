@@ -79,15 +79,8 @@ func serveWorkspace(ctx context.Context, s store.WorkspaceStore, rq request) any
 	return empty{}
 }
 
-// serveOp stores or reads one object of the op log: Type is the kind ("operations" or "views") and SHA the ID.
+// serveOp stores one object of the op log: Type is the kind ("operations" or "views") and SHA the ID.
 func serveOp(ctx context.Context, s store.OpObjectStore, rq request) any {
-	if rq.Op == "getop" {
-		data, err := s.GetOp(ctx, rq.Type, rq.SHA)
-		if err != nil {
-			return storeFail(err)
-		}
-		return dataAnswer{base64.StdEncoding.EncodeToString(data)}
-	}
 	data, err := base64.StdEncoding.DecodeString(rq.Data)
 	if err != nil {
 		return invalid("ctl: data is not base64: %v", err)
