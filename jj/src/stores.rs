@@ -143,7 +143,7 @@ fn local_only(ctx: &CommandContext) -> bool {
 pub const OP_HEADS_NAME: &str = "motte-op-heads";
 
 /// An op log object that the daemon sent, in a scratch op store of its own until it is checked:
-/// bytes that do not decode, or do not hash to their ID, never reach the op store.
+/// bytes that fail the checks of the op store never reach it.
 struct Scratch {
     store: SimpleOpStore,
     file: PathBuf,
@@ -156,7 +156,7 @@ impl Scratch {
         std::fs::read(&self.file).is_ok_and(|file| view_is_stored_as(view, id, &file))
     }
 
-    /// Moves the file into the op store when `valid`: the object, decoded from it, hashes to its ID.
+    /// Moves the file into the op store when `valid`, the result of the checks of the object decoded from it.
     fn publish(&self, valid: bool) -> OpStoreResult<()> {
         if !valid {
             return Err(OpStoreError::Other(
@@ -302,7 +302,7 @@ impl MotteOpStore {
         self.1.join(kind).join(hex).exists()
     }
 
-    /// Moves each object of `got` that decodes and hashes to its ID into the store.
+    /// Moves each object of `got` that passes the checks of the op store into it.
     async fn publish_all(&self, got: std::collections::HashMap<(&'static str, String), Vec<u8>>) {
         let Ok(dir) = tempfile::Builder::new()
             .prefix(".motte-fetch")
@@ -392,7 +392,7 @@ impl MotteOpStore {
             .is_ok_and(|file| view_is_stored_as(view, id, &file))
     }
 
-    /// The daemon's copy of a local file that does not decode or does not hash to its ID. The local
+    /// The daemon's copy of a local file that fails the checks of the op store. The local
     /// file stays until `Scratch::publish` has checked the copy and renamed it over: it may be the
     /// only copy of an operation that was never sent.
     fn copy_of_damaged(&self, kind: &'static str, hex: &str) -> OpStoreResult<Scratch> {
@@ -610,8 +610,91 @@ impl MotteOpHeadsStore {
         }
     }
 
+    async fn merged_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
+        let local = self.local.get_op_heads().await?;
+        let Some(ctl) = self.ctl() else {
+            return Ok(local);
+        };
+        if let Some(repo) = self.repo_dir()
+            && let Err(e) = drain_legacy_within(&self.ctx, repo, Instant::now() + MIRROR_BUDGET)
+        {
+            eprintln!(
+                "warning: cannot carry the legacy unsynced operations to the remote op heads: {e}"
+            );
+        }
+        let Ok(read) = ctl.opheads_cached() else {
+            return Ok(local);
+        };
+        let remote = read.1.clone();
+        if let Some(repo) = self.repo_dir() {
+            self.finish_intents(repo, &remote).await?;
+        }
+        let local = self.local.get_op_heads().await?;
+        self.ctx
+            .loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.dir.clone(), read);
+        let mut heads = local;
+        for id in remote.iter().filter_map(OperationId::try_from_hex) {
+            if !heads.contains(&id) {
+                self.local.update_op_heads(&[], &id).await?;
+                heads.push(id);
+            }
+        }
+        Ok(heads)
+    }
     fn repo_dir(&self) -> Option<&Path> {
         self.dir.parent()
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct SegmentControl {
+    #[prost(bytes = "vec", tag = "1")]
+    commit_segment_id: Vec<u8>,
+    #[prost(uint32, optional, tag = "2")]
+    changed_path_start_commit_pos: Option<u32>,
+    #[prost(bytes = "vec", repeated, tag = "3")]
+    changed_path_segment_ids: Vec<Vec<u8>>,
+}
+
+fn index_link_is_usable(link: &Path) -> bool {
+    use prost::Message as _;
+    std::fs::read(link).is_ok_and(|data| {
+        SegmentControl::decode(&*data).is_ok_and(|c| !c.commit_segment_id.is_empty())
+    })
+}
+
+/// Removes the links from operations to their index that are empty or do not decode. An empty
+/// link decodes and then fails every load of the repo; with no link, jj builds the index again
+/// from the op log. A head whose link is usable loads at once. Otherwise jj builds from the links
+/// of its ancestors, so then every link is checked. Only a file named by an operation ID is a
+/// link: another command writes its link to a temporary file in the same directory first, and
+/// removing that file would fail the command.
+fn drop_unusable_index_links(repo: &Path, heads: &[OperationId]) {
+    let dir = repo.join("index").join("op_links");
+    let all_usable = heads
+        .iter()
+        .all(|head| index_link_is_usable(&dir.join(head.hex())));
+    if all_usable {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for link in entries
+        .flatten()
+        .filter(|e| {
+            e.file_name().to_str().is_some_and(|name| {
+                name.len() == 128 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+        })
+        .map(|e| e.path())
+    {
+        if !index_link_is_usable(&link) {
+            let _ = std::fs::remove_file(&link);
+        }
     }
 }
 
@@ -1317,36 +1400,9 @@ impl OpHeadsStore for MotteOpHeadsStore {
         Ok(())
     }
     async fn get_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
-        let local = self.local.get_op_heads().await?;
-        let Some(ctl) = self.ctl() else {
-            return Ok(local);
-        };
-        if let Some(repo) = self.repo_dir()
-            && let Err(e) = drain_legacy_within(&self.ctx, repo, Instant::now() + MIRROR_BUDGET)
-        {
-            eprintln!(
-                "warning: cannot carry the legacy unsynced operations to the remote op heads: {e}"
-            );
-        }
-        let Ok(read) = ctl.opheads_cached() else {
-            return Ok(local);
-        };
-        let remote = read.1.clone();
+        let heads = self.merged_op_heads().await?;
         if let Some(repo) = self.repo_dir() {
-            self.finish_intents(repo, &remote).await?;
-        }
-        let local = self.local.get_op_heads().await?;
-        self.ctx
-            .loaded
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(self.dir.clone(), read);
-        let mut heads = local;
-        for id in remote.iter().filter_map(OperationId::try_from_hex) {
-            if !heads.contains(&id) {
-                self.local.update_op_heads(&[], &id).await?;
-                heads.push(id);
-            }
+            drop_unusable_index_links(repo, &heads);
         }
         Ok(heads)
     }

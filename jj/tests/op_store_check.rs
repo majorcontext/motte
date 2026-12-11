@@ -138,3 +138,60 @@ fn a_damaged_operation_with_no_parent_on_disk_is_replaced_by_the_copy_of_the_dae
     assert!(ok, "{out}");
     assert_eq!(std::fs::read(&path).unwrap(), bare);
 }
+
+/// Catches an index file that a crash left empty or cut short and that fails every later command:
+/// jj builds the index again from the op log.
+#[test]
+fn a_damaged_index_file_is_built_again() {
+    let f = Fixture::with(FakeDaemon::full());
+    let (ws, _) = damaged(&f);
+    let index = ws.jj_root.join(".jj/repo/index");
+    let baseline: Vec<(PathBuf, Vec<u8>)> = ["op_links", "segments", "changed_paths"]
+        .iter()
+        .flat_map(|d| std::fs::read_dir(index.join(d)).into_iter().flatten())
+        .map(|e| e.unwrap().path())
+        .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+        .collect();
+    for dir in ["op_links", "segments"] {
+        assert!(
+            baseline
+                .iter()
+                .any(|(p, _)| p.parent().unwrap().ends_with(dir))
+        );
+    }
+    for (path, saved) in &baseline {
+        for damaged in [
+            Vec::new(),
+            saved[..saved.len() / 2].to_vec(),
+            vec![0; saved.len()],
+        ] {
+            for (p, data) in &baseline {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, data).unwrap();
+            }
+            std::fs::write(path, &damaged).unwrap();
+            let (ok, out) = f.jj_try(&ws.mount, &["log", "--no-graph", "-T", "commit_id"], &[]);
+            assert!(ok, "{} {}: {out}", path.display(), damaged.len());
+        }
+    }
+}
+
+/// Catches a repair that removes the temporary file in which another command writes its link: that
+/// command then fails when it renames the file.
+#[test]
+fn the_repair_of_index_links_leaves_a_temporary_file_alone() {
+    let f = Fixture::with(FakeDaemon::full());
+    let (ws, _) = damaged(&f);
+    let links = ws.jj_root.join(".jj/repo/index/op_links");
+    let temporary = links.join(".tmpwriter");
+    std::fs::write(&temporary, b"").unwrap();
+    for link in std::fs::read_dir(&links).unwrap() {
+        let path = link.unwrap().path();
+        if path != temporary {
+            std::fs::write(path, b"").unwrap();
+        }
+    }
+    let (ok, out) = f.jj_try(&ws.mount, &["log", "--no-graph", "-T", "commit_id"], &[]);
+    assert!(ok, "{out}");
+    assert!(temporary.exists());
+}
