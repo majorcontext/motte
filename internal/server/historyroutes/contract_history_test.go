@@ -36,7 +36,8 @@ func TestContractHistory(t *testing.T) {
 		"scope":          historyScopeOnWarmAndColdPaths,
 		"cursor pruning": diffCursorDoesNotPayAgainForWhatItSent,
 		"merge base":     mergeBaseMatchesTheFullGraph,
-		"bounds":         historyRequestsAreBounded,
+		"bounds":         func(t *testing.T, start historyStart) { historyRequestsAreBounded(t, start, false) },
+		"bounds warm-up": func(t *testing.T, start historyStart) { historyRequestsAreBounded(t, start, true) },
 		"additive":       historyRoutesAreAdditiveAndACallerFallsBack,
 	}, map[string]func(*testing.T, *historyShared){
 		"cursor bytes":      diffCursorMakesProgressAndPreservesBytePaths,
@@ -877,7 +878,7 @@ func mergeBaseMatchesTheFullGraph(t *testing.T, start historyStart) {
 	e.wantRefusal(s, b, 404, "vcs_not_found", "an unknown commit")
 }
 
-func historyRequestsAreBounded(t *testing.T, start historyStart) {
+func historyRequestsAreBounded(t *testing.T, start historyStart, warm bool) {
 	t.Parallel()
 	mock := quartz.NewMock(t)
 	var hold atomic.Bool
@@ -915,7 +916,11 @@ func historyRequestsAreBounded(t *testing.T, start historyStart) {
 		}
 		return nil
 	}}
-	e := historySetup(t, start, testserver.WithClock(mock), testserver.WithFaults(faults))
+	noWarm := lowHistory
+	if !warm {
+		noWarm.HistoryWarmCommits = -1
+	}
+	e := historySetup(t, start, testserver.WithClock(mock), testserver.WithFaults(faults), testserver.WithLimits(noWarm))
 	var g hgraph
 	const t0 = 1600000000
 	chainTip := g.node("n0", t0)
@@ -1022,6 +1027,11 @@ func historyRequestsAreBounded(t *testing.T, start historyStart) {
 		t.Errorf("a deadline before the first row answered %d %s, want 504 vcs_history_timeout", reply.status, reply.body)
 	}
 	read = e.readGrant(repoText)
+	if warm {
+		trap.Close()
+		triggers.Store(nil)
+		return
+	}
 	inRequest(func() { reply = e.logPageAt(t, read, after.tip, "first_parent=1&changes=names&limit=5") })
 	var l hlog
 	_ = json.Unmarshal(reply.body, &l)

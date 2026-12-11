@@ -51,6 +51,7 @@ func (restart) Error() string { return "history request restarts under a larger 
 type historyMetrics struct {
 	requests *prometheus.CounterVec
 	pageEnds *prometheus.CounterVec
+	warms    *prometheus.CounterVec
 	commits  *prometheus.CounterVec
 	inflight prometheus.Gauge
 	waits    prometheus.Counter
@@ -86,6 +87,7 @@ func (p *histPool) acquire(ctx context.Context) (func(), error) {
 func newHistoryMetrics(r *prometheus.Registry) *historyMetrics {
 	m := &historyMetrics{
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_history_requests_total", Help: "History requests by route and outcome."}, []string{"route", "outcome"}),
+		warms:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_history_warm_total", Help: "Warm-ups of log pages by the way they ended."}, []string{"outcome"}),
 		pageEnds: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_history_page_ends_total", Help: "History pages by route and the reason that ended them."}, []string{"route", "reason"}),
 		commits:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_history_log_commits_total", Help: "Commits of history log pages by state."}, []string{"state"}),
 		inflight: prometheus.NewGauge(prometheus.GaugeOpts{Name: "motte_history_ranges_in_flight", Help: "Bucket ranges that history requests read at this moment."}),
@@ -102,7 +104,10 @@ func newHistoryMetrics(r *prometheus.Registry) *historyMetrics {
 	for _, st := range []string{"ok", "paged", "incomplete", "omitted"} {
 		m.commits.WithLabelValues(st)
 	}
-	r.MustRegister(m.requests, m.pageEnds, m.commits, m.inflight, m.waits)
+	for _, o := range []string{"ran", "stopped", "skipped", "panic"} {
+		m.warms.WithLabelValues(o)
+	}
+	r.MustRegister(m.requests, m.pageEnds, m.warms, m.commits, m.inflight, m.waits)
 	return m
 }
 
@@ -114,6 +119,7 @@ type histMem struct {
 	retained int64
 	cap      int64
 	rows     *int
+	yield    func()
 }
 
 func (m *histMem) release() {
@@ -146,6 +152,12 @@ func (m *histMem) check(size int64) error {
 		return restart{need: min(m.cap, max(want, 2*m.held))}
 	}
 	rel, ok := m.s.objects.TryReserve(want - m.held)
+	if !ok && m.yield != nil {
+		y := m.yield
+		m.yield = nil
+		y()
+		rel, ok = m.s.objects.TryReserve(want - m.held)
+	}
 	if !ok {
 		return errPageMemory
 	}
@@ -171,6 +183,7 @@ type histReq struct {
 	steps, commits            int
 	restarts                  int
 	pageEnd                   string
+	warm                      string
 }
 
 func (s *Server) newHistReq(r *http.Request, route string) *histReq {
@@ -261,7 +274,10 @@ func (q *histReq) finish(err error) {
 	if q.pageEnd != "" {
 		m.pageEnds.WithLabelValues(q.route, q.pageEnd).Inc()
 	}
-	trace.SpanFromContext(q.r.Context()).SetAttributes(attribute.Int("rows", q.rows), attribute.Int("trees", q.trees), attribute.Int64("tree_bytes", int64(q.treeBytes)), attribute.Int("entries", q.entries), attribute.Int("steps", q.steps), attribute.Int("commits", q.commits), attribute.Int("restarts", q.restarts), attribute.String("page_end", q.pageEnd))
+	if q.warm != "" {
+		m.warms.WithLabelValues(q.warm).Inc()
+	}
+	trace.SpanFromContext(q.r.Context()).SetAttributes(attribute.Int("rows", q.rows), attribute.Int("trees", q.trees), attribute.Int64("tree_bytes", int64(q.treeBytes)), attribute.Int("entries", q.entries), attribute.Int("steps", q.steps), attribute.Int("commits", q.commits), attribute.Int("restarts", q.restarts), attribute.String("page_end", q.pageEnd), attribute.String("warm", q.warm))
 }
 
 func (q *histReq) writeBody(w http.ResponseWriter, body []byte) {
@@ -691,6 +707,14 @@ func (q *histReq) logPage(reader *store.Reader, start history.SHA, limit int, wi
 	var next *history.SHA
 	end := ""
 	states := map[string]int{}
+	if withChanges && limit > 1 && lim.HistoryWarmCommits > 0 {
+		w := q.startWarm(reader, start, min(lim.HistoryWarmCommits, limit))
+		q.mem.yield = func() { w.stop() }
+		defer func() {
+			q.mem.yield = nil
+			q.warm = w.stop()
+		}()
+	}
 	endPage := func(reason string) {
 		q.pageEnd = reason
 		next = &cur

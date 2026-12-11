@@ -53,7 +53,8 @@ calibrate 0.037
 # Fifteen land and positions tests run on one server of each backend that they share, each in a repository of its own: two servers and one schema in place of thirty servers and fifteen schemas.
 # The drain tests start 8 servers on PostgreSQL: ref and land drains, a failed drain, a bounded drain, 64 extra blobs, the hidden-body target check (2 servers), the closed admission, and a ref to a commit that is nowhere. The land replay, 503 and manifest read count tests start 3 more.
 # The test of a history handler that panics starts one server.
-count internal/server servers 196
+# The log page warm-up test starts one more server.
+count internal/server servers 197
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
@@ -69,9 +70,11 @@ count internal/server/gitinterop schemas 11
 count internal/server/gitinterop processes 215
 # The history routes tests have a package of their own, so that the history work and its budget do not weigh on internal/server.
 # The history routes contract runs five cases on a server of their own and seven cases on one shared server for each of four backends (SQLite, PostgreSQL, the fake D1 proxy, memory), each case with its own repository; the scope, additive and bounds cases start extra servers (a cold replica, a service with the routes off, a second server for a cancelled request); the person routes test and the spec test turn the routes on: 39 servers.
-count internal/server/historyroutes servers 39
+# The bounds contract runs a second time with the warm-up of a log page on, on the four backends: 4 servers, and the fake D1 proxy of its d1 run: 1 server.
+count internal/server/historyroutes servers 44
 # The history routes contract runs on PostgreSQL too: 5 cases with a schema of their own and the shared server of the other 7: 6 schemas.
-count internal/server/historyroutes schemas 6
+# The second run of the bounds contract uses one more PostgreSQL schema.
+count internal/server/historyroutes schemas 7
 count internal/server/historyroutes processes 1
 # The large blob tests of the blob routes have a package of their own: each streams blobs of many MiB through the routes, so that their time does not count against internal/server.
 # They start the blob route cases on SQLite, the large upload and early end cases, the blob length rules, and the slow upload test: 5 servers, 2 of them on PostgreSQL.

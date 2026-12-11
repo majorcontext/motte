@@ -138,3 +138,11 @@ func BudgetIsFree(s *Server) bool {
 	}
 	return ok
 }
+
+func TryBudget(s *Server, n int64) bool {
+	release, ok := s.objects.TryReserve(n)
+	if ok {
+		release()
+	}
+	return ok
+}

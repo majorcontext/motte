@@ -87,3 +87,39 @@ func TestADiffKeepsAnEmptyDirectoryWhoseNameFillsTheBound(t *testing.T) {
 		}
 	}
 }
+
+func TestDirPairsNamesTheDirectoriesThatTheTwoSidesDoNotShare(t *testing.T) {
+	t.Parallel()
+	sha := func(b byte) history.SHA { return history.SHA{b} }
+	dir := func(name string, b byte) history.Entry {
+		return history.Entry{Name: []byte(name), Mode: 0o40000, SHA: sha(b)}
+	}
+	file := func(name string, b byte) history.Entry {
+		return history.Entry{Name: []byte(name), Mode: 0o100644, SHA: sha(b)}
+	}
+	ea := []history.Entry{dir("a", 1), dir("b", 2), file("f", 3), dir("only-a", 4)}
+	eb := []history.Entry{dir("a", 1), dir("b", 9), file("f", 8), dir("only-b", 5)}
+	var got [][2]*history.SHA
+	history.DirPairs(ea, eb, func(a, b *history.SHA) bool { got = append(got, [2]*history.SHA{a, b}); return true })
+	want := []struct{ a, b byte }{{2, 9}, {4, 0}, {0, 5}}
+	if len(got) != len(want) {
+		t.Fatalf("pairs = %d, want %d", len(got), len(want))
+	}
+	for i, w := range want {
+		if (got[i][0] == nil) != (w.a == 0) || (got[i][1] == nil) != (w.b == 0) || (w.a != 0 && got[i][0][0] != w.a) || (w.b != 0 && got[i][1][0] != w.b) {
+			t.Errorf("pair %d = %v %v, want %d %d", i, got[i][0], got[i][1], w.a, w.b)
+		}
+	}
+}
+
+func TestDirPairsStopsWhenItsCallbackSaysSo(t *testing.T) {
+	t.Parallel()
+	dir := func(name string, b byte) history.Entry {
+		return history.Entry{Name: []byte(name), Mode: 0o40000, SHA: history.SHA{b}}
+	}
+	n := 0
+	history.DirPairs([]history.Entry{dir("a", 1), dir("b", 2)}, nil, func(a, b *history.SHA) bool { n++; return false })
+	if n != 1 {
+		t.Errorf("the callback ran %d times after it asked to stop, want 1", n)
+	}
+}
