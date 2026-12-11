@@ -3,8 +3,11 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 )
 
 func cachedDB(t *testing.T) *sql.DB {
@@ -93,4 +96,35 @@ func TestClosingTheDatabaseFinalizesTheCachedStatements(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Errorf("close = %v, want nil", err)
 	}
+}
+
+func TestCloseWaitsForAConnectionThatIsInUse(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "meta.db")
+		s, err := Open(context.Background(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := s.db.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			_ = s.Close()
+			close(done)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("Close returned while a connection was in use")
+		default:
+		}
+		_ = tx.Rollback()
+		<-done
+		if _, err := os.Stat(path + "-wal"); !os.IsNotExist(err) {
+			t.Fatalf("the write-ahead log is left after Close: %v", err)
+		}
+	})
 }

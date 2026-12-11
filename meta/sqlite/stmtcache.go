@@ -3,7 +3,9 @@ package sqlite
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 	"reflect"
+	"sync"
 	"sync/atomic"
 
 	"modernc.org/sqlite"
@@ -11,9 +13,17 @@ import (
 
 const stmtCacheMax = 512
 
+var errClosed = errors.New("sqlite: the store is closed")
+
 type stmtCache struct {
 	driver.Connector
 	on atomic.Bool
+	// mu guards open and sealed. open counts the connections that are not closed: database/sql closes a connection
+	// that was in use or in the middle of its open after DB.Close returns. A sealed connector opens no connection.
+	mu     sync.Mutex
+	idle   sync.Cond
+	open   int
+	sealed bool
 }
 
 func newStmtCache(dsn string) (*stmtCache, error) {
@@ -21,12 +31,38 @@ func newStmtCache(dsn string) (*stmtCache, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &stmtCache{Connector: base}, nil
+	c := &stmtCache{Connector: base}
+	c.idle.L = &c.mu
+	return c, nil
+}
+
+func (c *stmtCache) release() {
+	c.mu.Lock()
+	c.open--
+	c.idle.Broadcast()
+	c.mu.Unlock()
+}
+
+func (c *stmtCache) sealAndWait() {
+	c.mu.Lock()
+	c.sealed = true
+	for c.open > 0 {
+		c.idle.Wait()
+	}
+	c.mu.Unlock()
 }
 
 func (c *stmtCache) Connect(ctx context.Context) (driver.Conn, error) {
+	c.mu.Lock()
+	if c.sealed {
+		c.mu.Unlock()
+		return nil, errClosed
+	}
+	c.open++
+	c.mu.Unlock()
 	inner, err := c.Connector.Connect(ctx)
 	if err != nil {
+		c.release()
 		return nil, err
 	}
 	return &cachedConn{Conn: inner, cache: c, stmts: map[string]*cachedStmt{}}, nil
@@ -41,6 +77,7 @@ type cachedConn struct {
 	driver.Conn
 	cache *stmtCache
 	stmts map[string]*cachedStmt
+	once  sync.Once
 }
 
 func (c *cachedConn) Unwrap() driver.Conn { return c.Conn }
@@ -54,7 +91,9 @@ func (c *cachedConn) dropStatements() {
 
 func (c *cachedConn) Close() error {
 	c.dropStatements()
-	return c.Conn.Close()
+	err := c.Conn.Close()
+	c.once.Do(c.cache.release)
+	return err
 }
 
 func (c *cachedConn) lookup(ctx context.Context, query string) *cachedStmt {

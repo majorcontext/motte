@@ -24,7 +24,10 @@ import (
 )
 
 // Store keeps the metadata in one SQLite database.
-type Store struct{ db *sql.DB }
+type Store struct {
+	db    *sql.DB
+	cache *stmtCache
+}
 
 var _ meta.Store = (*Store)(nil)
 
@@ -51,7 +54,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	cache.on.Store(true)
-	return &Store{db: db}, nil
+	return &Store{db: db, cache: cache}, nil
 }
 
 func seedFile(path string) {
@@ -131,7 +134,12 @@ func rawConn(ctx context.Context, db *sql.DB, fn func(serializer) error) error {
 	})
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+// Close returns after every connection is closed, so the files of the database are not in use.
+func (s *Store) Close() error {
+	err := s.db.Close()
+	s.cache.sealAndWait()
+	return err
+}
 
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 
@@ -140,8 +148,8 @@ func inTx(ctx context.Context, db *sql.DB, fn func(tx *sql.Tx) error) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
 	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()
