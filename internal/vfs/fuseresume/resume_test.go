@@ -41,6 +41,9 @@ func newPair(t *testing.T) (*kernel, int) {
 	if err := unix.SetNonblock(p[1], true); err != nil {
 		t.Fatal(err)
 	}
+	if err := unix.SetsockoptTimeval(p[0], unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 30}); err != nil {
+		t.Fatal(err)
+	}
 	k := &kernel{fd: p[0]}
 	t.Cleanup(k.close)
 	return k, p[1]
@@ -65,6 +68,9 @@ func (k *kernel) recv(t *testing.T) (unique uint64, errno int32, body []byte) {
 	t.Helper()
 	buf := make([]byte, 1<<20)
 	n, err := unix.Read(k.fd, buf)
+	if err == unix.EAGAIN {
+		t.Fatal("recv: no reply within 30 s, a reply was lost")
+	}
 	if err != nil || n < 16 {
 		t.Fatalf("recv: %d bytes, %v", n, err)
 	}
@@ -287,11 +293,19 @@ func TestHandoffAnswersEveryRequestOnce(t *testing.T) {
 
 	const total = 400
 	sent := make(chan uint64, total)
+	// The queue of replies on a socket pair is bounded, and a full queue fails a write with EAGAIN, which the server
+	// counts as an unclean connection; this test does not read while it hands the server over.
+	window := make(chan struct{}, 32)
 	go func() {
+		defer close(sent)
 		for range total {
+			select {
+			case window <- struct{}{}:
+			case <-t.Context().Done():
+				return
+			}
 			sent <- k.send(t, opGetattr, 1, make([]byte, 16))
 		}
-		close(sent)
 	}()
 	seen := map[uint64]int{}
 	var b *fuse.Server
@@ -300,7 +314,13 @@ func TestHandoffAnswersEveryRequestOnce(t *testing.T) {
 		if errno != 0 {
 			t.Fatalf("error %d", errno)
 		}
-		seen[u]++
+		if seen[u]++; seen[u] > 1 {
+			t.Fatalf("unique %d answered %d times", u, seen[u])
+		}
+		select {
+		case <-window:
+		default:
+		}
 		if len(seen) == total/4 && b == nil {
 			fd, err := a.Quiesce(context.Background())
 			if err != nil {
