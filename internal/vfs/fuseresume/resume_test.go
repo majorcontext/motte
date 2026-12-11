@@ -584,7 +584,12 @@ func TestQuiesceOnAServerThatHasNotStartedWaitsForIt(t *testing.T) {
 		drained <- res{fd, err}
 	}()
 	for srv.WaitingToQuiesce() == 0 {
-		runtime.Gosched()
+		select {
+		case r := <-drained:
+			t.Fatalf("Quiesce ended before ServeFD started: fd %d, %v", r.fd, r.err)
+		default:
+			runtime.Gosched()
+		}
 	}
 	go srv.ServeFD()
 	r := <-drained
@@ -604,7 +609,12 @@ func TestCloseFDWakesAQuiesceThatWaitsForTheStart(t *testing.T) {
 		drained <- err
 	}()
 	for srv.WaitingToQuiesce() == 0 {
-		runtime.Gosched()
+		select {
+		case err := <-drained:
+			t.Fatalf("Quiesce ended before CloseFD: %v", err)
+		default:
+			runtime.Gosched()
+		}
 	}
 	if err := srv.CloseFD(); err != nil {
 		t.Fatal(err)

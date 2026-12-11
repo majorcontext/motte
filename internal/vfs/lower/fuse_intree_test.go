@@ -121,6 +121,8 @@ func (r *tracer) saw(op string, node, fh uint64, offset func(uint64) bool) bool 
 	return false
 }
 
+var mountinfoPath = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+
 func mountMinor(t *testing.T, mnt string) uint32 {
 	t.Helper()
 	parent, err := filepath.EvalSymlinks(filepath.Dir(mnt))
@@ -134,7 +136,7 @@ func mountMinor(t *testing.T, mnt string) uint32 {
 	}
 	for _, line := range strings.Split(string(info), "\n") {
 		f := strings.Fields(line)
-		if len(f) > 4 && f[4] == real {
+		if len(f) > 4 && mountinfoPath.Replace(f[4]) == real {
 			_, minor, _ := strings.Cut(f[2], ":")
 			n, err := strconv.ParseUint(minor, 10, 32)
 			if err != nil {
@@ -147,43 +149,32 @@ func mountMinor(t *testing.T, mnt string) uint32 {
 	return 0
 }
 
-func openRaw(path string) (*os.File, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
-	}
-	return os.NewFile(uintptr(fd), path), nil
-}
-
-func readRaw(path string) ([]byte, error) {
-	f, err := openRaw(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return io.ReadAll(f)
-}
-
-func abortConn(path string) error {
-	fd, err := unix.Open(path, unix.O_WRONLY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	_, err = unix.Write(fd, []byte("1"))
-	return errors.Join(err, unix.Close(fd))
-}
-
 // watchdog aborts the connection of the mount at mnt after a minute, from a timer of this process. It starts no
 // process: a fork that waits for its child to exec stops the world, the child waits for a server of this process
 // when it closes a descriptor of the mount, and the servers wait for the world. The control file is named by the
-// device number of the mount root. The returned function aborts the connection at once.
+// device number of the mount root; the descriptor of it is open from now on, so a later connection with the same
+// number is never aimed at. A watchdog that fires fails the test. The returned function aborts the connection at once.
 func watchdog(t *testing.T, mnt string) (abort func()) {
 	t.Helper()
 	path := fmt.Sprintf("/sys/fs/fuse/connections/%d/abort", mountMinor(t, mnt))
-	timer := time.AfterFunc(time.Minute, func() { _ = abortConn(path) }) //lint:allow wallclock a hung mount has no event to wait for
-	t.Cleanup(func() { timer.Stop() })
+	fd, err := unix.Open(path, unix.O_WRONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fired := make(chan struct{})
+	timer := time.AfterFunc(time.Minute, func() { //lint:allow wallclock a hung mount has no event to wait for
+		defer close(fired)
+		_, _ = unix.Write(fd, []byte("1"))
+	})
+	t.Cleanup(func() {
+		if !timer.Stop() {
+			<-fired
+			t.Error("the watchdog aborted the connection: a call on the mount did not end by itself")
+		}
+		_ = unix.Close(fd)
+	})
 	return func() {
-		if err := abortConn(path); err != nil {
+		if _, err := unix.Write(fd, []byte("1")); err != nil {
 			t.Errorf("abort: %v", err)
 		}
 	}
@@ -403,8 +394,8 @@ func TestAKernelFailedHandoffReleasesTheBridgeOnce(t *testing.T) {
 	if n := c.unmounts.Load(); n != 1 {
 		t.Fatalf("the failed handoff released the bridge %d times, want 1", n)
 	}
-	if _, err := readRaw(m.mnt + "/run.sh"); err == nil {
-		t.Fatal("a call on a mount without a server succeeded")
+	if _, err := readRaw(m.mnt + "/run.sh"); !errors.Is(err, syscall.ENOTCONN) {
+		t.Fatalf("a call on a mount without a server returned %v, want ENOTCONN", err)
 	}
 	closed := make(chan struct{})
 	go func() { f.Close(); close(closed) }()
@@ -463,5 +454,33 @@ func TestAKernelAbortWithAReplyInFlightIsADisconnect(t *testing.T) {
 	<-reading
 	if err := m.Unmount(); err != nil {
 		t.Fatalf("a connection aborted with a reply in flight ended with %v", err)
+	}
+}
+
+// TestAKernelTheMountDoesNotPoll opens and reads a file of the mount through the os package, which registers the
+// descriptor with the Go poller. Without DisablePoll the kernel sends FUSE_POLL while it holds the epoll instance that
+// the reader of the server waits in, and the process stops.
+func TestAKernelTheMountDoesNotPoll(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() != 0 {
+		skipOrFail(t, "the test needs root")
+	}
+	rt := newRawTree(t)
+	v, err := New(t.Context(), Config{Store: rt.cache.Store, Cache: rt.cache, Tree: rt.root, TreeTime: time.Unix(1, 0), UID: 7, GID: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(v.Close)
+	m, err := v.mountIntree(t.Context(), t.TempDir(), MountOpts{}, nil)
+	if err != nil {
+		skipOrFail(t, fmt.Sprintf("the kernel mount failed: %v", err))
+	}
+	watchdog(t, m.mnt)
+	b, err := os.ReadFile(m.mnt + "/README")
+	if err != nil || string(b) != "hello readme\n" {
+		t.Fatalf("a read through the os package gave %q, %v", b, err)
+	}
+	if err := m.Unmount(); err != nil {
+		t.Fatalf("unmount: %v", err)
 	}
 }
