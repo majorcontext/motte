@@ -1712,3 +1712,27 @@ fn a_client_that_started_on_a_kept_answer_cannot_move_to_a_replaced_socket() {
     assert!(subject.whoami().is_err() || subject.whoami().unwrap().as_deref() == Some("wa"));
     assert_eq!(b.ops("get"), 0);
 }
+
+#[test]
+fn a_client_of_the_resolved_socket_refuses_a_socket_that_replaced_the_probed_one() {
+    let a = daemon_with("wa", &[]);
+    let b = daemon_with("wb", &[]);
+    let store = tempfile::tempdir().unwrap();
+    std::fs::write(
+        store.path().join(motte_jj::ctl::SOCK_FILE),
+        a.path().as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    std::fs::write(store.path().join(motte_jj::ctl::WORKSPACE_FILE), "wa").unwrap();
+    let ctx = CtlClient::new(a.path()).context().clone();
+    let path = motte_jj::ctl::socket_path(&ctx, store.path()).unwrap();
+    std::fs::remove_file(a.path()).unwrap();
+    std::fs::rename(b.path(), a.path()).unwrap();
+    let operational = CtlClient::new_in(ctx, path);
+    assert!(operational.refs().is_err());
+    assert_eq!(
+        b.ops("refs"),
+        0,
+        "the request went to the daemon that was not probed"
+    );
+}

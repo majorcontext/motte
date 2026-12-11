@@ -45,7 +45,10 @@ pub fn socket_path(
     if let Some(known) = ctx.sockets.lock().unwrap().get(store_dir) {
         return Ok(known.clone());
     }
-    let found = resolve_socket(ctx, store_dir)?;
+    let (found, endpoint) = resolve_socket(ctx, store_dir)?;
+    if let Some(id) = endpoint {
+        ctx.endpoints.lock().unwrap().insert(found.clone(), id);
+    }
     ctx.sockets
         .lock()
         .unwrap()
@@ -56,7 +59,7 @@ pub fn socket_path(
 fn resolve_socket(
     ctx: &Arc<crate::context::CommandContext>,
     store_dir: &Path,
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<(PathBuf, Option<crate::keep::SockId>)> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(named) = std::fs::read(store_dir.join(SOCK_FILE)) {
         candidates.push(String::from_utf8_lossy(&named).into_owned().into());
@@ -75,22 +78,23 @@ fn resolve_socket(
     match want {
         Some(want) => candidates
             .into_iter()
-            .find(|c| {
-                CtlClient::speculative_in(ctx.clone(), c, IDENTITY_TIMEOUT)
-                    .whoami()
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(want.as_str())
+            .find_map(|c| {
+                let probe = CtlClient::speculative_in(ctx.clone(), &c, IDENTITY_TIMEOUT);
+                let served = probe.whoami().ok().flatten();
+                (served.as_deref() == Some(want.as_str())).then(|| (c, probe.endpoint().cloned()))
             })
             .ok_or_else(|| {
                 std::io::Error::other(format!("no control socket serves the workspace {want}"))
             }),
         None => candidates
             .iter()
-            .find(|c| UnixStream::connect(c).is_ok())
-            .or(candidates.first())
-            .cloned()
+            .find_map(|c| {
+                let before = crate::keep::SockId::of(c);
+                UnixStream::connect(c).ok()?;
+                let after = crate::keep::SockId::of(c);
+                Some((c.clone(), if before == after { before } else { None }))
+            })
+            .or_else(|| candidates.first().map(|c| (c.clone(), None)))
             .ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -559,14 +563,19 @@ impl CtlClient {
     }
 
     pub fn new_in(ctx: Arc<crate::context::CommandContext>, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let endpoint = std::sync::OnceLock::new();
+        if let Some(id) = ctx.endpoints.lock().unwrap().get(&path) {
+            let _ = endpoint.set(Some(id.clone()));
+        }
         Self {
-            path: path.into(),
+            path,
             ctx,
             idle: Mutex::new(Vec::new()),
             known: Mutex::new(HashSet::new()),
             no_batch: AtomicBool::new(false),
             read_timeout: None,
-            endpoint: std::sync::OnceLock::new(),
+            endpoint,
         }
     }
 
