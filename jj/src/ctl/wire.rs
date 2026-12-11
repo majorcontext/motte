@@ -87,6 +87,14 @@ pub struct WireObject {
     pub data: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireOp {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub sha: String,
+    pub data: String,
+}
+
 /// One request of the control protocol. `traceparent` is added when the line is encoded.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -124,6 +132,13 @@ pub enum Request {
         commit: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         delete: bool,
+    },
+    CommitSmall {
+        id: String,
+        expect: i64,
+        heads: Vec<String>,
+        objects: Vec<WireObject>,
+        ops: Vec<WireOp>,
     },
     PutOp {
         #[serde(rename = "type")]

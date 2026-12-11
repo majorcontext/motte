@@ -300,7 +300,7 @@ var knownOps = map[string]bool{
 	"token": true, "dirty": true, "changes": true, "stats": true, "getbatch": true, "get": true, "put": true,
 	"putbatch": true, "opheads": true, "refs": true, "swapref": true, "putop": true, "getop": true, "has": true,
 	"workspace": true, "readblob": true, "blobopen": true, "blobappend": true, "blobclose": true, "rebind": true,
-	"layerpack": true, "layerstate": true, "walk": true, "trees": true, "layermounts": true, "whoami": true, "spans": true,
+	"layerpack": true, "layerstate": true, "walk": true, "trees": true, "layermounts": true, "whoami": true, "spans": true, "commitsmall": true,
 }
 
 func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
@@ -352,6 +352,10 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 	case "opheads":
 		if st, ok := s.Store.(store.OpHeadsStore); ok {
 			return s.opHeads.serve(ctx, st, s.epoch(), rq)
+		}
+	case "commitsmall":
+		if st, ok := s.Store.(store.SmallCommitter); ok {
+			return s.commitSmall(ctx, st, rq)
 		}
 	case "refs", "swapref":
 		if st, ok := s.Store.(store.RefStore); ok {

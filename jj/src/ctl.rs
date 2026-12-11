@@ -346,6 +346,10 @@ pub fn flush_all_deferred(ctx: &Arc<crate::context::CommandContext>) -> StoreRes
 const DEFER_BYTES: usize = 4 << 20;
 const DEFER_OBJECTS: usize = 1024;
 
+/// The most items and stored bytes of one small commit, as the server takes them.
+const SMALL_ITEMS: usize = 128;
+const SMALL_BYTES: usize = 256 << 10;
+
 /// Checks that a walk answered the commit `start` first and then only commits that an earlier commit names as a
 /// parent, which is what a breadth-first walk of its ancestry answers.
 fn check_ancestry(start: &gix::ObjectId, commits: &[Vec<u8>]) -> StoreResult<()> {
@@ -832,6 +836,119 @@ impl CtlClient {
             .steps
             .push(Box::new(step));
         Ok(())
+    }
+
+    /// Stores the operation files `ops` (kind, id, bytes), the objects that the command deferred
+    /// and the swap of the op heads to `heads` in one request, when the swap expects generation
+    /// `expect`. Objects past the bounds of one small commit are stored the usual way first. A
+    /// failure puts every deferred object and step back, so the caller can store the usual way;
+    /// the answer of a lost reply is the answer of the stored decision of `id`.
+    pub fn commit_small(
+        &self,
+        id: &str,
+        expect: i64,
+        heads: &[String],
+        ops: &[(&'static str, String, Vec<u8>)],
+    ) -> StoreResult<(i64, Vec<String>)> {
+        let _one_at_a_time = self.ctx.flushing.lock().unwrap_or_else(|e| e.into_inner());
+        let (held, steps) = {
+            let mut all = self.ctx.deferred.lock().unwrap();
+            let batch = all.entry(self.path.clone()).or_default();
+            let held = Arc::new(std::mem::take(&mut batch.held));
+            batch.sending = Some(held.clone());
+            (held, std::mem::take(&mut batch.steps))
+        };
+        let sent = self.send_small(id, expect, heads, ops, &held);
+        let mut all = self.ctx.deferred.lock().unwrap();
+        let batch = all.entry(self.path.clone()).or_default();
+        batch.sending = None;
+        let reply = match sent {
+            Ok(reply) => reply,
+            Err(e) => {
+                if !self.ctx.closed.load(Ordering::SeqCst) {
+                    batch.held.extend(held.iter().cloned());
+                    batch.steps.extend(steps);
+                }
+                return Err(e);
+            }
+        };
+        if batch.held.is_empty() && batch.steps.is_empty() {
+            all.remove(&self.path);
+        }
+        drop(all);
+        self.known
+            .lock()
+            .unwrap()
+            .extend(held.iter().map(|(id, _, _)| *id));
+        self.ctx
+            .last_opheads
+            .lock()
+            .unwrap()
+            .insert(self.path.clone(), (reply.generation, reply.heads.clone()));
+        for step in steps {
+            if self.ctx.closed.load(Ordering::SeqCst) {
+                break;
+            }
+            step();
+        }
+        Ok((reply.generation, reply.heads))
+    }
+
+    fn send_small(
+        &self,
+        id: &str,
+        expect: i64,
+        heads: &[String],
+        ops: &[(&'static str, String, Vec<u8>)],
+        held: &Held,
+    ) -> StoreResult<OpHeadsReply> {
+        let mut items = ops.len();
+        let mut bytes: usize = ops.iter().map(|(_, _, d)| d.len()).sum();
+        if items > SMALL_ITEMS || bytes > SMALL_BYTES {
+            return Err(too_large(bytes));
+        }
+        let mut seen = HashSet::new();
+        let (mut body, mut rest) = (Vec::new(), Vec::new());
+        for o in held.iter().filter(|o| seen.insert(o.0)) {
+            let cost = o.2.len() + 1;
+            if items < SMALL_ITEMS && bytes + cost <= SMALL_BYTES {
+                items += 1;
+                bytes += cost;
+                body.push(o);
+            } else {
+                rest.push((o.1, o.2.as_slice()));
+            }
+        }
+        if !rest.is_empty() {
+            self.put_many(&rest)?;
+        }
+        let req = Request::CommitSmall {
+            id: id.to_owned(),
+            expect,
+            heads: heads.to_vec(),
+            objects: body
+                .iter()
+                .map(|(_, k, d)| WireObject {
+                    kind: kind_name(*k).to_owned(),
+                    data: B64.encode(d),
+                })
+                .collect(),
+            ops: ops
+                .iter()
+                .map(|(kind, op, d)| wire::WireOp {
+                    kind: (*kind).to_owned(),
+                    sha: op.clone(),
+                    data: B64.encode(d),
+                })
+                .collect(),
+        };
+        let reply = self.call_as::<OpHeadsReply>(&req)?;
+        crate::trace::count(
+            &self.ctx,
+            body.len() as u64,
+            body.iter().map(|o| o.2.len() as u64).sum(),
+        );
+        Ok(reply)
     }
 
     /// The generation and heads that this command last read or swapped, if any.

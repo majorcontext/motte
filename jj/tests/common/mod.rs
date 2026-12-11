@@ -355,6 +355,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "trees" => trees(st, rq),
         "readblob" | "blobopen" | "blobappend" | "blobclose" => blob_op(st, rq, up),
         "opheads" => opheads(st, rq),
+        "commitsmall" => commit_small(st, rq),
         "refs" | "swapref" => refs(st, rq),
         "putop" | "getop" => op_object(st, rq),
         "workspace" => workspace(st, rq),
@@ -644,6 +645,46 @@ fn opheads(st: &mut State, rq: &Value) -> Answer {
         }
         _ => Ok(json!({"gen": generation, "heads": heads})),
     }
+}
+
+fn commit_small(st: &mut State, rq: &Value) -> Answer {
+    let (generation, _) = st
+        .opheads
+        .clone()
+        .ok_or_else(|| ("unknown_op", "unknown op".to_owned()))?;
+    let objects = rq["objects"]
+        .as_array()
+        .ok_or_else(|| invalid("bad objects"))?;
+    let ops = rq["ops"].as_array().ok_or_else(|| invalid("bad ops"))?;
+    if rq["id"].as_str().is_none_or(str::is_empty)
+        || rq["heads"].as_array().is_none_or(Vec::is_empty)
+        || objects.len() + ops.len() > 128
+        || rq["expect"].as_i64().is_none_or(|e| e < 0)
+    {
+        return Err(invalid("bad commitsmall"));
+    }
+    if rq["expect"].as_i64() != Some(generation) {
+        return Err(("vcs_generation_conflict", "the generation moved".to_owned()));
+    }
+    for o in objects {
+        store(st, &o["type"], &o["data"])?;
+    }
+    for o in ops {
+        let kind = o["type"]
+            .as_str()
+            .filter(|k| ["operations", "views"].contains(k));
+        let sha = o["sha"].as_str().filter(|s| is_hex(s));
+        let (Some(kind), Some(sha)) = (kind, sha) else {
+            return Err(invalid("bad op object name"));
+        };
+        let data = decode(&o["data"], "data is not base64")?;
+        st.op_objects
+            .insert((kind.to_owned(), sha.to_owned()), data);
+    }
+    opheads(
+        st,
+        &json!({"op": "opheads", "expect": generation, "heads": rq["heads"]}),
+    )
 }
 
 fn op_object(st: &mut State, rq: &Value) -> Answer {

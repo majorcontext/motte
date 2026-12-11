@@ -381,7 +381,9 @@ impl MotteOpStore {
         let Ok(sock) = socket_path(&self.4, &repo.join("store")) else {
             return Ok(false);
         };
-        crate::ctl::flush_in_background(&self.4, sock);
+        if !small_commit_on(&self.4) {
+            crate::ctl::flush_in_background(&self.4, sock);
+        }
         Ok(true)
     }
 }
@@ -981,6 +983,28 @@ impl MotteOpHeadsStore {
             progress.step("drain_legacy");
             drain_legacy(&ctl, &repo, deadline)?;
             refuse_pending_ops(&ctx, &repo, std::slice::from_ref(&new_id))?;
+            if small_commit_on(&ctx) {
+                progress.step("small_commit");
+                let swapped = small_attempt(
+                    &ctx,
+                    &ctl,
+                    &repo,
+                    &new_id,
+                    &old,
+                    loaded.clone(),
+                    deadline,
+                    &sent,
+                )?;
+                if let Some(now) = swapped {
+                    settle_unswapped(&ctx);
+                    ctx.loaded
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(dir, now);
+                    return Ok(());
+                }
+                ctl.flush_deferred()?;
+            }
             progress.step("put_ops");
             let put = put_ops(
                 &ctl,
@@ -1482,6 +1506,14 @@ pub fn put_ops(
             })
         })?;
     }
+    record_flushed(ctl.context(), repo_path, pending)
+}
+
+fn record_flushed(
+    ctx: &CommandContext,
+    repo_path: &Path,
+    pending: &[(String, String)],
+) -> Result<(), StoreError> {
     let sent: String = pending.iter().map(|(op, _)| format!("{op}\n")).collect();
     std::fs::OpenOptions::new()
         .create(true)
@@ -1489,8 +1521,86 @@ pub fn put_ops(
         .open(repo_path.join(FLUSHED_FILE))
         .and_then(|mut f| std::io::Write::write_all(&mut f, sent.as_bytes()))
         .map_err(|e| StoreError::Local(format!("cannot list the uploaded operations: {e}")))?;
-    note_appended(ctl.context(), repo_path, &sent);
+    note_appended(ctx, repo_path, &sent);
     Ok(())
+}
+
+/// Whether this command stores an operation with one small commit: the variable is `1` and the
+/// daemon has not refused the op in this command.
+pub fn small_commit_on(ctx: &CommandContext) -> bool {
+    std::env::var("MOTTE_SMALL_COMMIT").is_ok_and(|v| v == "1")
+        && !ctx.small_refused.load(Ordering::SeqCst)
+}
+
+type OpPayloads = Vec<(&'static str, String, Vec<u8>)>;
+
+fn read_op_payloads(
+    repo_path: &Path,
+    pending: &[(String, String)],
+) -> Result<OpPayloads, StoreError> {
+    let op_store = repo_path.join("op_store");
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (op, view) in pending {
+        for (kind, obj) in [("views", view), ("operations", op)] {
+            if seen.insert((kind, obj.as_str())) {
+                let data = std::fs::read(op_store.join(kind).join(obj)).map_err(|e| {
+                    StoreError::Local(format!("cannot read {kind}/{obj} of the op log: {e}"))
+                })?;
+                out.push((kind, obj.clone(), data));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Stores the operations that `new_id` reaches and the objects that the command deferred, and
+/// swaps the remote op heads, in one daemon request. `None` means that nothing was swapped and the
+/// caller stores the usual way; the deferred objects are then still held. A lost answer counts as
+/// a swap that may have taken effect, as in `mirror_noting`.
+fn small_attempt(
+    ctx: &Arc<CommandContext>,
+    ctl: &CtlClient,
+    repo: &Path,
+    new_id: &OperationId,
+    old: &[String],
+    loaded: Option<(i64, Vec<String>)>,
+    deadline: Instant,
+    sent: &AtomicBool,
+) -> Result<Option<(i64, Vec<String>)>, StoreError> {
+    if let Err(e) =
+        crate::ctl::join_background(ctx, deadline.saturating_duration_since(Instant::now()))
+    {
+        discard_unswapped_ops(ctx);
+        return Err(e);
+    }
+    let pending = unstored_closure(ctx, repo, new_id)?;
+    let Ok(ops) = read_op_payloads(repo, &pending) else {
+        return Ok(None);
+    };
+    let remote = match loaded {
+        Some(remote) => remote,
+        None => ctl.opheads(None)?,
+    };
+    let new = new_id.hex();
+    let heads = merged(remote.1, old, std::slice::from_ref(&new));
+    in_budget(deadline)?;
+    sent.store(true, Ordering::SeqCst);
+    match ctl.commit_small(&new, remote.0, &heads, &ops) {
+        Ok(now) => {
+            let _ = record_flushed(ctx, repo, &pending);
+            Ok(Some(now))
+        }
+        Err(e) => {
+            if e.is(&Code::UnknownOp) {
+                ctx.small_refused.store(true, Ordering::SeqCst);
+            }
+            if refused(&e) || unsent(&e) {
+                sent.store(false, Ordering::SeqCst);
+            }
+            Ok(None)
+        }
+    }
 }
 
 /// Notes the lines that this command appended to the flushed file. A lookup tries them before the

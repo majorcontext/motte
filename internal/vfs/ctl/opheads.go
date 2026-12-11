@@ -132,3 +132,21 @@ func (c *opHeadsCache) swap(ctx context.Context, s store.OpHeadsStore, epoch uin
 	c.mu.Unlock()
 	return opHeadsAnswer{h.Generation, nonNil(h.Heads)}
 }
+
+// begin returns the event count to pass to settled.
+func (c *opHeadsCache) begin() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gen
+}
+
+// settled records the heads that a small commit stored, as a swap does: only when no other event came since begin.
+func (c *opHeadsCache) settled(gen uint64, h api.OpHeads, at time.Time, epoch uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entry = nil
+	if c.gen == gen {
+		c.entry = &opHeadsEntry{heads: h, at: at, epoch: epoch}
+	}
+	c.gen++
+}
