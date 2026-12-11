@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 	"sync"
@@ -163,13 +165,38 @@ func readRaw(path string) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
-// watchdog aborts the connection of the mount at mnt from a process of its own after a minute, because a process that
+var dumpOnce sync.Once
+
+const stallDump = `sleep 40
+{
+echo "== stall: connections"
+for c in /sys/fs/fuse/connections/*; do echo "$c waiting=$(cat $c/waiting)"; done
+echo "== stall: threads of $PPID"
+for t in /proc/$PPID/task/*; do
+echo "thread $(basename $t) $(cat $t/comm) state=$(awk '/^State/{print $2}' $t/status) wchan=$(cat $t/wchan)"
+head -12 $t/stack 2>/dev/null
+done
+} >&2
+kill -USR1 $PPID
+sleep 20
+echo 1 > "$1"`
+
+// watchdog aborts the connection of the mount at mnt from a process of its own after a minute, after it dumps the state of the process, because a process that
 // froze in a stop-the-world cannot abort itself. The control file is named by the device number of the mount root. The
 // returned function aborts the connection at once.
 func watchdog(t *testing.T, mnt string) (abort func()) {
 	t.Helper()
 	path := fmt.Sprintf("/sys/fs/fuse/connections/%d/abort", mountMinor(t, mnt))
-	sh := exec.Command("sh", "-c", `sleep 60 && echo 1 > "$1"`, "sh", path)
+	dumpOnce.Do(func() {
+		c := make(chan os.Signal, 1)
+		signal.Notify(c, syscall.SIGUSR1)
+		go func() {
+			for range c {
+				_ = pprof.Lookup("goroutine").WriteTo(os.Stderr, 2)
+			}
+		}()
+	})
+	sh := exec.Command("sh", "-c", stallDump, "sh", path)
 	sh.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := sh.Start(); err != nil {
 		t.Fatal(err)
