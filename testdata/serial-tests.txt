@@ -23,3 +23,6 @@ internal/vfs/nodeid TestReserveRetriesAnInterruptedFallocate replaces the packag
 internal/vfs/lower TestTakeoverHelper is a role of a helper process and returns at once in a test run
 internal/vfs/lower TestAKernelTakeoverMovesTheMountWithoutAnErrorForTheReader starts processes, and the process that serves a mount in a parallel test must not be forked from
 internal/vfs/lower TestAKernelTakeoverThatTheNewProcessEndsBeforeSERVINGLeavesTheOldOneServing starts processes, and the process that serves a mount in a parallel test must not be forked from
+internal/vfs/stage TestTwoStagersRacingToMakeTheGuardUnderARestrictiveUmaskShareOnePrivateGuard forks a child, which holds a copy of every open guard lock of a parallel test until it execs, so a sweep of that test finds its directory locked
+internal/vfs/stage TestAStagerKilledBeforeItPublishesTheGuardLeavesNoGuardAndNothingThatABlocksTheNext forks children, which hold a copy of every open guard lock of a parallel test until they exec, so a sweep of that test finds its directory locked
+internal/vfs/stage TestAProcessOfAnotherUserCannotHoldTheGuardOfAStage forks a child, which holds a copy of every open guard lock of a parallel test until it execs, so a sweep of that test finds its directory locked

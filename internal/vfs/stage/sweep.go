@@ -147,7 +147,7 @@ func sweepDir(dfd int, display string, mask fs.FileMode, kinds []Kind, live []st
 	}
 	dir := os.NewFile(uintptr(listing), display)
 	defer dir.Close()
-	lock, err := openLock(dfd)
+	lock, err := openLock(dfd, display)
 	if err != nil {
 		o.Warn("stage: no sweep of %s: %v", display, err)
 		res.Skipped++

@@ -573,7 +573,6 @@ func TestAStageNeedsOnlySearchPermissionAndASweepSkipsADirectoryItCannotRead(t *
 }
 
 func TestAProcessOfAnotherUserCannotHoldTheGuardOfAStage(t *testing.T) {
-	t.Parallel()
 	if os.Getuid() != 0 {
 		t.Skip("switching the user needs root")
 	}

@@ -28,35 +28,37 @@ func openDir(dir string) (int, error) {
 }
 
 // openLock opens the guard lock file of the directory, which is permanent: nothing removes it. It needs search
-// permission on the directory and no read permission. It sets the mode of a file that it created, through the
-// descriptor, and never changes the mode of a file that existed. The file must be a regular file of the user of the process, with
-// one link and no bit for the group or others, or a principal that cannot write the directory could hold the lock.
-func openLock(dfd int) (int, error) {
-	created := true
-	fd, err := unix.Openat(dfd, lockName, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
-	if err == unix.EEXIST {
-		created = false
-		fd, err = unix.Openat(dfd, lockName, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	}
-	if err != nil {
-		return -1, err
-	}
-	if created {
-		if err := unix.Fchmod(fd, 0o600); err != nil {
+// permission on the directory and no read permission. A guard that does not exist is made as an unpublished inode,
+// given its mode through the descriptor, and linked under its name only when it is complete, so no other process ever
+// sees a guard that is not private, and a process that dies before the link leaves nothing. A link that finds the name
+// taken means another process won, and this one opens the guard of the winner. The file must be a regular file of the
+// user of the process, with one link and no bit for the group or others, or a principal that cannot write the
+// directory could hold the lock.
+func openLock(dfd int, dir string) (int, error) {
+	for range 3 {
+		fd, err := unix.Openat(dfd, lockName, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err == unix.ENOENT {
+			if fd, err = publishLock(dfd); err == unix.EEXIST {
+				continue
+			}
+			if err != nil {
+				return -1, fmt.Errorf("stage: cannot make the guard of %s: %w", dir, err)
+			}
+		} else if err != nil {
+			return -1, err
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
 			_ = unix.Close(fd)
 			return -1, err
 		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != os.Getuid() || st.Nlink != 1 || st.Mode&0o077 != 0 || st.Mode&0o600 != 0o600 {
+			_ = unix.Close(fd)
+			return -1, fmt.Errorf("stage: %s is not a regular file of this user with one link, the owner bits rw and no group or other bits", lockName)
+		}
+		return fd, nil
 	}
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		_ = unix.Close(fd)
-		return -1, err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != os.Getuid() || st.Nlink != 1 || st.Mode&0o077 != 0 || st.Mode&0o600 != 0o600 {
-		_ = unix.Close(fd)
-		return -1, fmt.Errorf("stage: %s is not a regular file of this user with one link, the owner bits rw and no group or other bits", lockName)
-	}
-	return fd, nil
+	return -1, fmt.Errorf("stage: the guard of %s kept changing while it was opened", dir)
 }
 
 // lockShared takes the shared guard lock of the directory, which a stager holds from before its bind until its listen
@@ -64,7 +66,7 @@ func openLock(dfd int) (int, error) {
 // budget, and a stager that cannot take the lock in time fails with an error. A file system that cannot lock a file
 // cannot be swept either, so the stager goes on with a warning.
 func lockShared(dfd int, dir string, o Options) (func(), error) {
-	fd, err := openLock(dfd)
+	fd, err := openLock(dfd, dir)
 	if err != nil {
 		return nil, err
 	}
