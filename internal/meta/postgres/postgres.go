@@ -28,13 +28,23 @@ var _ meta.Store = (*Store)(nil)
 
 // Open connects to the database at dsn and applies the migrations.
 func Open(ctx context.Context, dsn string) (*Store, error) {
-	pool, err := pgxpool.New(ctx, dsn)
+	first, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: open: %w", err)
 	}
-	if err := Migrate(ctx, pool); err != nil {
-		pool.Close()
+	err = Migrate(ctx, first)
+	first.Close()
+	if err != nil {
 		return nil, err
+	}
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: open: %w", err)
+	}
+	cfg.AfterConnect = PrepareConn
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: open: %w", err)
 	}
 	return &Store{Pool: pool}, nil
 }

@@ -126,6 +126,17 @@ func racedWrites(now time.Time) []racedWrite {
 				return err
 			},
 			`SELECT count(*) FROM pack_manifests WHERE repo = $1 AND generation = 2`},
+		{"small commit", func(s *postgres.Store, ctx context.Context, rt string) error {
+			_, err := s.Claim(ctx, "ws-small", 1, "o1", rt)
+			return err
+		},
+			func(s *postgres.Store, ctx context.Context, rt string) error {
+				c := smallSteps(now)[0].c
+				c.Workspace, c.Repo = "ws-small", rt
+				_, err := s.CommitSmall(ctx, c)
+				return err
+			},
+			`SELECT count(*) FROM small_bodies WHERE repo = $1`},
 		{"ref update", func(*postgres.Store, context.Context, string) error { return nil },
 			func(s *postgres.Store, ctx context.Context, rt string) error {
 				_, err := s.UpdateRef(ctx, rt, "main", sha1, sha2, meta.WriterMerge)

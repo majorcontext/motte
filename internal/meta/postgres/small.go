@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.majorcontext.com/motte/internal/meta/smallstore"
 	"go.majorcontext.com/motte/meta"
@@ -18,80 +20,15 @@ func (s *Store) CommitSmall(ctx context.Context, c smallstore.Commit) (smallstor
 	if err := c.Validate(); err != nil {
 		return smallstore.Receipt{}, err
 	}
-	var rec smallstore.Receipt
-	err := s.fenced(ctx, func(tx pgx.Tx) error {
-		var epoch int64
-		var repo string
-		var deleted bool
-		err := tx.QueryRow(ctx, `SELECT epoch, repo, deleted_at IS NOT NULL FROM workspaces WHERE id = $1 FOR UPDATE`, c.Workspace).Scan(&epoch, &repo, &deleted)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return meta.ErrClaimLost
-		}
-		if err != nil {
-			return err
-		}
-		if deleted {
-			return meta.ErrGone
-		}
-		if repo != c.Repo {
-			return meta.ErrWrongRepo
-		}
-		prior, found, err := decisionIn(ctx, tx, c.Workspace, c.ID)
-		if err != nil {
-			return err
-		}
-		if found {
-			switch {
-			case prior.Digest != c.Digest || prior.Epoch != c.Epoch:
-				return smallstore.ErrRefused
-			case !c.Now.Before(prior.expires):
-				return smallstore.ErrExpired
-			}
-			prior.Repeat = true
-			rec = prior.Receipt
-			return nil
-		}
-		if uint64(epoch) != c.Epoch {
-			return meta.ErrClaimLost
-		}
-		if err := checkHeads(ctx, tx, c); err != nil {
-			return err
-		}
-		if err := charge(ctx, tx, "r:"+c.Repo, c.Limits.RepoBodies, c.Limits.RepoBytes, len(c.Body)); err != nil {
-			return err
-		}
-		if err := charge(ctx, tx, "w:"+c.Workspace, c.Limits.WorkspaceBodies, c.Limits.WorkspaceBytes, len(c.Body)); err != nil {
-			return err
-		}
-		gen := c.Expect + 1
-		if _, err := tx.Exec(ctx, `INSERT INTO small_bodies (workspace_id, generation, repo, digest, bytes, body, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-			c.Workspace, gen, c.Repo, c.Digest, len(c.Body), c.Body, c.Now); err != nil {
-			return err
-		}
-		scopes, kinds, ids, offs, lens := locatorColumns(c)
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO small_locators (scope, kind, object_id, workspace_id, generation, off, len)
-			SELECT s, k, i, $1, $2, o, l FROM unnest($3::text[], $4::text[], $5::text[], $6::int[], $7::int[]) AS t(s, k, i, o, l)
-			ORDER BY s COLLATE "C", k COLLATE "C", i COLLATE "C"
-			ON CONFLICT (scope, kind, object_id) DO NOTHING`,
-			c.Workspace, gen, scopes, kinds, ids, offs, lens); err != nil {
-			return err
-		}
-		if c.Expect == 0 {
-			_, err = tx.Exec(ctx, `INSERT INTO op_heads (workspace_id, epoch, generation, heads) VALUES ($1, $2, 1, $3)`, c.Workspace, int64(c.Epoch), c.Heads)
-		} else {
-			_, err = tx.Exec(ctx, `UPDATE op_heads SET epoch = $2, generation = generation + 1, heads = $3, updated_at = now() WHERE workspace_id = $1`, c.Workspace, int64(c.Epoch), c.Heads)
-		}
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO write_decisions (workspace_id, id, digest, epoch, generation, heads, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-			c.Workspace, c.ID, c.Digest, int64(c.Epoch), gen, c.Heads, c.Now, c.Expires); err != nil {
-			return err
-		}
-		rec = smallstore.Receipt{ID: c.ID, Digest: c.Digest, Epoch: c.Epoch, Generation: gen, Heads: c.Heads}
-		return nil
-	}, c.Repo)
+	if s.fenceHook != nil {
+		s.fenceHook()
+	}
+	pc, err := s.Pool.Acquire(ctx)
+	if err != nil {
+		return smallstore.Receipt{}, opErr("commit small", err)
+	}
+	defer pc.Release()
+	rec, err := commitSmallOn(ctx, pc, c)
 	if err != nil {
 		var conflict *meta.OpHeadsConflict
 		if errors.As(err, &conflict) {
@@ -100,6 +37,220 @@ func (s *Store) CommitSmall(ctx context.Context, c smallstore.Commit) (smallstor
 		return smallstore.Receipt{}, opErr("commit small", err)
 	}
 	return rec, nil
+}
+
+const (
+	smallBegin     = "BEGIN"
+	smallCommit    = "COMMIT"
+	smallTombstone = `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1)`
+	smallWorkspace = `SELECT epoch, repo, deleted_at IS NOT NULL FROM workspaces WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $2) FOR UPDATE`
+	smallDecision  = `SELECT digest, epoch, generation, heads, expires_at FROM write_decisions WHERE workspace_id = $1 AND id = $2 AND NOT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $3) AND EXISTS (SELECT 1 FROM workspaces WHERE id = $1 AND repo = $3 AND deleted_at IS NULL) FOR SHARE`
+	smallOpHeads   = `SELECT epoch, generation, heads FROM op_heads WHERE workspace_id = $1 AND ` + smallLive + ` FOR UPDATE`
+	smallBodyIns   = `INSERT INTO small_bodies (workspace_id, generation, repo, digest, bytes, body, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)`
+	smallLocators  = `
+		INSERT INTO small_locators (scope, kind, object_id, workspace_id, generation, off, len)
+		SELECT s, k, i, $1, $2, o, l FROM unnest($3::text[], $4::text[], $5::text[], $6::int[], $7::int[]) AS t(s, k, i, o, l)
+		ORDER BY s COLLATE "C", k COLLATE "C", i COLLATE "C"
+		ON CONFLICT (scope, kind, object_id) DO NOTHING`
+	smallHeadsIns = `INSERT INTO op_heads (workspace_id, epoch, generation, heads) VALUES ($1, $2, 1, $3)`
+	smallHeadsUpd = `UPDATE op_heads SET epoch = $2, generation = generation + 1, heads = $3, updated_at = now() WHERE workspace_id = $1`
+	smallDecIns   = `INSERT INTO write_decisions (workspace_id, id, digest, epoch, generation, heads, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`
+	smallCharge   = `
+		WITH r AS (
+			INSERT INTO small_usage (scope, bodies, bytes) SELECT $5::text, 1, $7::bigint WHERE $7::bigint <= $9::bigint AND 1 <= $8::bigint AND ` + smallLive + ` AND ` + smallHeadsFit + `
+			ON CONFLICT (scope) DO UPDATE SET bodies = small_usage.bodies + 1, bytes = small_usage.bytes + $7
+			WHERE small_usage.bodies + 1 <= $8::bigint AND small_usage.bytes + $7::bigint <= $9::bigint RETURNING 1),
+		w AS (
+			INSERT INTO small_usage (scope, bodies, bytes) SELECT $6::text, 1, $7::bigint WHERE $7::bigint <= $11::bigint AND 1 <= $10::bigint AND EXISTS (SELECT 1 FROM r)
+			ON CONFLICT (scope) DO UPDATE SET bodies = small_usage.bodies + 1, bytes = small_usage.bytes + $7
+			WHERE small_usage.bodies + 1 <= $10::bigint AND small_usage.bytes + $7::bigint <= $11::bigint RETURNING 1)
+		SELECT (SELECT count(*) FROM r), (SELECT count(*) FROM w)`
+)
+
+// smallLive holds while the repo has no tombstone, the request has no stored decision and the workspace owns the repo at
+// the epoch of the request ($1 workspace, $2 repo, $3 request id, $4 epoch). Each lock after the workspace row waits for
+// it, so a commit that cannot write holds no op-heads or usage row that PurgeRepo holds while it waits for the workspace
+// row. The decision read locks its row FOR SHARE, so a prune cannot remove the decision between the read and the gates.
+const smallLive = `NOT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $2)
+	AND NOT EXISTS (SELECT 1 FROM write_decisions WHERE workspace_id = $1 AND id = $3)
+	AND EXISTS (SELECT 1 FROM workspaces WHERE id = $1 AND repo = $2 AND epoch = $4 AND deleted_at IS NULL)`
+
+const smallHeadsFit = `CASE WHEN $12::bigint = 0 THEN NOT EXISTS (SELECT 1 FROM op_heads WHERE workspace_id = $1)
+	ELSE EXISTS (SELECT 1 FROM op_heads WHERE workspace_id = $1 AND generation = $12::bigint AND epoch <= $4) END`
+
+// PrepareConn prepares the statements of CommitSmall on a new connection, one exchange each, so that the first commit on
+// it also costs two round trips. A server error is ignored (a schema that is not migrated yet): the first batch then
+// prepares the statements.
+func PrepareConn(ctx context.Context, conn *pgx.Conn) error {
+	for _, q := range []string{smallBegin, smallCommit, smallTombstone, smallWorkspace, smallDecision, smallOpHeads, smallBodyIns, smallLocators, smallHeadsIns, smallHeadsUpd, smallDecIns, smallCharge, identityLockSQL(true)} {
+		if _, err := conn.Prepare(ctx, q, q); err != nil {
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func commitSmallOn(ctx context.Context, pc *pgxpool.Conn, c smallstore.Commit) (smallstore.Receipt, error) {
+	conn := pc.Conn()
+	open := false
+	defer func() {
+		if !open {
+			return
+		}
+		if _, err := conn.Exec(context.WithoutCancel(ctx), "ROLLBACK"); err != nil {
+			_ = pc.Hijack().Close(context.WithoutCancel(ctx))
+		}
+	}()
+	path, native := repoIdentityPath(c.Repo)
+	ep := int64(c.Epoch)
+	b := &pgx.Batch{}
+	b.Queue(smallBegin)
+	if native {
+		b.Queue(identityLockSQL(true), path)
+	}
+	b.Queue(smallTombstone, c.Repo)
+	b.Queue(smallWorkspace, c.Workspace, c.Repo)
+	b.Queue(smallDecision, c.Workspace, c.ID, c.Repo)
+	b.Queue(smallOpHeads, c.Workspace, c.Repo, c.ID, ep)
+	b.Queue(smallCharge, c.Workspace, c.Repo, c.ID, ep, "r:"+c.Repo, "w:"+c.Workspace, int64(len(c.Body)),
+		c.Limits.RepoBodies, c.Limits.RepoBytes, c.Limits.WorkspaceBodies, c.Limits.WorkspaceBytes, c.Expect)
+	br := pc.SendBatch(ctx, b)
+	open = true
+	read, err := readCommitSmallFence(br, native)
+	if cerr := br.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return smallstore.Receipt{}, err
+	}
+	rec, err := decideCommitSmall(c, read)
+	if err != nil || rec.Repeat {
+		if _, rerr := conn.Exec(context.WithoutCancel(ctx), "ROLLBACK"); rerr != nil {
+			return smallstore.Receipt{}, errors.Join(err, rerr)
+		}
+		open = false
+		return rec, err
+	}
+	gen := c.Expect + 1
+	scopes, kinds, ids, offs, lens := locatorColumns(c)
+	w := &pgx.Batch{}
+	w.Queue(smallBodyIns, c.Workspace, gen, c.Repo, c.Digest, len(c.Body), c.Body, c.Now)
+	w.Queue(smallLocators, c.Workspace, gen, scopes, kinds, ids, offs, lens)
+	if c.Expect == 0 {
+		w.Queue(smallHeadsIns, c.Workspace, ep, c.Heads)
+	} else {
+		w.Queue(smallHeadsUpd, c.Workspace, ep, c.Heads)
+	}
+	w.Queue(smallDecIns, c.Workspace, c.ID, c.Digest, ep, gen, c.Heads, c.Now, c.Expires)
+	w.Queue(smallCommit)
+	wr := conn.SendBatch(ctx, w)
+	for range w.QueuedQueries {
+		if _, err := wr.Exec(); err != nil {
+			_ = wr.Close()
+			return smallstore.Receipt{}, err
+		}
+	}
+	if err := wr.Close(); err != nil {
+		return smallstore.Receipt{}, err
+	}
+	open = false
+	return smallstore.Receipt{ID: c.ID, Digest: c.Digest, Epoch: c.Epoch, Generation: gen, Heads: c.Heads}, nil
+}
+
+type smallFence struct {
+	repoDeleted bool
+	wsFound     bool
+	wsEpoch     int64
+	wsRepo      string
+	wsDeleted   bool
+	prior       decision
+	priorFound  bool
+	headsFound  bool
+	heads       meta.OpHeads
+	rFull       bool
+	wFull       bool
+}
+
+func readCommitSmallFence(br pgx.BatchResults, native bool) (smallFence, error) {
+	var f smallFence
+	if _, err := br.Exec(); err != nil {
+		return f, err
+	}
+	if native {
+		if _, err := br.Exec(); err != nil {
+			return f, err
+		}
+	}
+	if err := br.QueryRow().Scan(&f.repoDeleted); err != nil {
+		return f, err
+	}
+	err := br.QueryRow().Scan(&f.wsEpoch, &f.wsRepo, &f.wsDeleted)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return f, err
+	}
+	f.wsFound = err == nil
+	var depoch int64
+	err = br.QueryRow().Scan(&f.prior.Digest, &depoch, &f.prior.Generation, &f.prior.Heads, &f.prior.expires)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return f, err
+	}
+	f.priorFound = err == nil
+	f.prior.Epoch = uint64(depoch)
+	var hepoch int64
+	err = br.QueryRow().Scan(&hepoch, &f.heads.Generation, &f.heads.Heads)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return f, err
+	}
+	f.headsFound = err == nil
+	f.heads.Epoch = uint64(hepoch)
+	var charged [2]int64
+	if err := br.QueryRow().Scan(&charged[0], &charged[1]); err != nil {
+		return f, err
+	}
+	f.rFull, f.wFull = charged[0] == 0, charged[1] == 0
+	return f, nil
+}
+
+func decideCommitSmall(c smallstore.Commit, f smallFence) (smallstore.Receipt, error) {
+	switch {
+	case f.repoDeleted:
+		return smallstore.Receipt{}, meta.ErrRepoDeleted
+	case !f.wsFound:
+		return smallstore.Receipt{}, meta.ErrClaimLost
+	case f.wsDeleted:
+		return smallstore.Receipt{}, meta.ErrGone
+	case f.wsRepo != c.Repo:
+		return smallstore.Receipt{}, meta.ErrWrongRepo
+	}
+	if f.priorFound {
+		prior := f.prior
+		prior.ID = c.ID
+		switch {
+		case prior.Digest != c.Digest || prior.Epoch != c.Epoch:
+			return smallstore.Receipt{}, smallstore.ErrRefused
+		case !c.Now.Before(prior.expires):
+			return smallstore.Receipt{}, smallstore.ErrExpired
+		}
+		prior.Repeat = true
+		return prior.Receipt, nil
+	}
+	switch {
+	case uint64(f.wsEpoch) != c.Epoch:
+		return smallstore.Receipt{}, meta.ErrClaimLost
+	case !f.headsFound && c.Expect != 0:
+		return smallstore.Receipt{}, &meta.OpHeadsConflict{}
+	case f.headsFound && (c.Expect == 0 || f.heads.Generation != c.Expect):
+		cur := f.heads
+		return smallstore.Receipt{}, &meta.OpHeadsConflict{Current: &cur}
+	case f.headsFound && f.heads.Epoch > c.Epoch:
+		return smallstore.Receipt{}, meta.ErrClaimLost
+	case f.rFull, f.wFull:
+		return smallstore.Receipt{}, smallstore.ErrFull
+	}
+	return smallstore.Receipt{}, nil
 }
 
 type decision struct {
@@ -119,43 +270,6 @@ func decisionIn(ctx context.Context, q interface {
 	}
 	d.ID, d.Epoch = id, uint64(epoch)
 	return d, err == nil, err
-}
-
-func checkHeads(ctx context.Context, tx pgx.Tx, c smallstore.Commit) error {
-	var cur meta.OpHeads
-	var epoch int64
-	err := tx.QueryRow(ctx, `SELECT epoch, generation, heads FROM op_heads WHERE workspace_id = $1 FOR UPDATE`, c.Workspace).Scan(&epoch, &cur.Generation, &cur.Heads)
-	if errors.Is(err, pgx.ErrNoRows) {
-		if c.Expect == 0 {
-			return nil
-		}
-		return &meta.OpHeadsConflict{}
-	}
-	if err != nil {
-		return err
-	}
-	cur.Epoch = uint64(epoch)
-	if c.Expect == 0 || cur.Generation != c.Expect {
-		return &meta.OpHeadsConflict{Current: &cur}
-	}
-	if cur.Epoch > c.Epoch {
-		return meta.ErrClaimLost
-	}
-	return nil
-}
-
-func charge(ctx context.Context, tx pgx.Tx, scope string, bodies, bytes int64, n int) error {
-	tag, err := tx.Exec(ctx, `
-		INSERT INTO small_usage (scope, bodies, bytes) SELECT $1::text, 1, $2::bigint WHERE $2::bigint <= $4::bigint AND 1 <= $3::bigint
-		ON CONFLICT (scope) DO UPDATE SET bodies = small_usage.bodies + 1, bytes = small_usage.bytes + $2
-		WHERE small_usage.bodies + 1 <= $3::bigint AND small_usage.bytes + $2::bigint <= $4::bigint`, scope, int64(n), bodies, bytes)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return smallstore.ErrFull
-	}
-	return nil
 }
 
 func locatorColumns(c smallstore.Commit) (scopes, kinds, ids []string, offs, lens []int32) {

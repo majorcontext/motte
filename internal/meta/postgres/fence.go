@@ -23,7 +23,7 @@ func (s *Store) fence(ctx context.Context, tx pgx.Tx, repoText string) error {
 	if s.fenceHook != nil {
 		s.fenceHook()
 	}
-	if path, native := strings.CutPrefix(repoText, "native:"); native {
+	if path, native := repoIdentityPath(repoText); native {
 		if err := lockRepoIdentity(ctx, tx, path, true); err != nil {
 			return err
 		}
@@ -44,13 +44,19 @@ func (s *Store) fence(ctx context.Context, tx pgx.Tx, repoText string) error {
 // lockRepoIdentity serializes the fenced writes, CreateRepo and DeleteRepo of one path, also while the repos row does
 // not exist. A hash collision only serializes two paths.
 func lockRepoIdentity(ctx context.Context, tx pgx.Tx, path string, shared bool) error {
+	_, err := tx.Exec(ctx, identityLockSQL(shared), path)
+	return err
+}
+
+func identityLockSQL(shared bool) string {
 	fn := "pg_advisory_xact_lock"
 	if shared {
 		fn += "_shared"
 	}
-	_, err := tx.Exec(ctx, `SELECT `+fn+`(hashtextextended('motte-repo:' || $1, 0))`, path)
-	return err
+	return `SELECT ` + fn + `(hashtextextended('motte-repo:' || $1, 0))`
 }
+
+func repoIdentityPath(repoText string) (string, bool) { return strings.CutPrefix(repoText, "native:") }
 
 // fenced runs fn in one transaction that starts with the fence of each non-empty repo.
 func (s *Store) fenced(ctx context.Context, fn func(tx pgx.Tx) error, repos ...string) error {
