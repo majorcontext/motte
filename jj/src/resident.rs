@@ -530,6 +530,7 @@ pub fn run_command(go: impl FnOnce() -> u8) -> Outcome {
     ctx.start_stall_watch();
     crate::trace::init(&ctx);
     let code = go();
+    ctx.note_exit(code);
     let stored = ctx.finish();
     let code = if stored.is_err() && code == 0 {
         1

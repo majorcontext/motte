@@ -227,6 +227,7 @@ pub struct CommandContext {
     pub(crate) trace: OnceLock<State>,
     pub(crate) marks: Mutex<BTreeMap<&'static str, std::time::Instant>>,
     pub(crate) notes: Mutex<BTreeMap<&'static str, i64>>,
+    pub(crate) outcome: Mutex<Option<&'static str>>,
     pub(crate) sockets: Mutex<BTreeMap<PathBuf, PathBuf>>,
     pub abandoned: AtomicBool,
     pub(crate) ended: AtomicBool,
@@ -370,12 +371,28 @@ impl CommandContext {
         drop(left);
     }
 
+    pub fn note_exit(&self, code: u8) {
+        let class = match code {
+            0 => "ok",
+            1 => "user_error",
+            2 => "usage_error",
+            255 => "internal_error",
+            _ => "other",
+        };
+        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(class);
+    }
+
     pub fn finish(self: &Arc<Self>) -> Result<(), crate::ctl::StoreError> {
         self.seal();
         let stored = crate::ctl::flush_all_deferred(self);
         match &stored {
             Ok(()) => crate::stores::settle_unswapped(self),
             Err(e) => {
+                let mut outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+                if *outcome == Some("ok") {
+                    *outcome = Some("store_error");
+                }
+                drop(outcome);
                 eprintln!("Error: cannot store the objects that this command wrote: {e}");
                 crate::stores::discard_unswapped_ops(self);
             }

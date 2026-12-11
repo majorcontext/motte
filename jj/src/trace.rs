@@ -102,6 +102,12 @@ fn resource() -> Resource {
     resource.build()
 }
 
+static VERSION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+pub fn set_version(version: &'static str) {
+    let _ = VERSION.set(version);
+}
+
 /// Starts tracing for this command. `TRACEPARENT` names the parent of the command span.
 pub fn init(ctx: &CommandContext) {
     ctx.trace.get_or_init(|| {
@@ -177,6 +183,12 @@ pub fn shutdown(ctx: &Arc<CommandContext>) {
         }
         if let Some(lines) = ctx.flushed_lines() {
             root.set_attribute(KeyValue::new("flushed_lines", lines as i64));
+        }
+        if let Some(outcome) = *ctx.outcome.lock().unwrap_or_else(|e| e.into_inner()) {
+            root.set_attribute(KeyValue::new("outcome", outcome));
+        }
+        if let Some(version) = VERSION.get() {
+            root.set_attribute(KeyValue::new("jj_version", *version));
         }
         let marks = ctx.marks.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for (key, from, to) in [

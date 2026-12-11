@@ -1281,3 +1281,18 @@ pub fn collector() -> (String, Posts) {
     });
     (url, got)
 }
+
+pub fn span_attrs(body: &[u8], name: &str) -> Option<BTreeMap<String, String>> {
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest as Request;
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    use prost::Message as _;
+    let spans = Request::decode(body).unwrap().resource_spans;
+    let span = spans.into_iter().flat_map(|r| r.scope_spans);
+    let span = span.flat_map(|s| s.spans).find(|s| s.name == name)?;
+    let text = |a: opentelemetry_proto::tonic::common::v1::KeyValue| match a.value?.value? {
+        Value::StringValue(s) => Some((a.key, s)),
+        Value::IntValue(i) => Some((a.key, i.to_string())),
+        _ => None,
+    };
+    Some(span.attributes.into_iter().filter_map(text).collect())
+}

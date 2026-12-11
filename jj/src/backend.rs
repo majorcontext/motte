@@ -683,19 +683,33 @@ impl NativeBackend {
             parent
         };
         let Ok(oid) = self.oid(&parent) else { return };
-        let _op = crate::trace::span("jj.trees");
-        if let Ok(Some(trees)) = self.store.trees(&oid, TREES_BYTES) {
-            let mut bulk = self.bulk_trees.lock().unwrap();
-            for (id, data) in trees {
-                if bulk.bytes + data.len() > BULK_BYTES {
-                    break;
+        let mut op = crate::trace::span("jj.trees");
+        let (outcome, trees, bytes, kept) = match self.store.trees(&oid, TREES_BYTES) {
+            Ok(Some(trees)) => {
+                let (count, bytes, mut kept) =
+                    (trees.len(), trees.iter().map(|t| t.1.len()).sum(), 0);
+                let mut bulk = self.bulk_trees.lock().unwrap();
+                for (id, data) in trees {
+                    if bulk.bytes + data.len() > BULK_BYTES {
+                        break;
+                    }
+                    bulk.bytes += data.len();
+                    kept += 1;
+                    if let Some(old) = bulk.objects.insert(id, data) {
+                        bulk.bytes -= old.len();
+                    }
                 }
-                bulk.bytes += data.len();
-                if let Some(old) = bulk.objects.insert(id, data) {
-                    bulk.bytes -= old.len();
-                }
+                ("ok", count, bytes, kept)
             }
-        }
+            Ok(None) => ("no_op", 0, 0, 0),
+            Err(StoreError::NotFound(_)) => ("not_found", 0, 0, 0),
+            Err(e) if e.is(&Code::Other("busy".into())) => ("busy", 0, 0, 0),
+            Err(_) => ("error", 0, 0, 0),
+        };
+        op.set_str("outcome", outcome);
+        op.set("trees", trees as i64);
+        op.set("bytes", bytes as i64);
+        op.set("kept", kept as i64);
     }
 
     fn list_children(&self, id: &TreeId, entries: &[(RepoPathComponentBuf, TreeValue)]) {
@@ -1070,18 +1084,16 @@ impl Backend for NativeBackend {
         if let Some(t) = self.tree_cache.lock().unwrap().get(id) {
             return Ok(t.clone());
         }
-        {
+        let held = self
+            .bulk_trees
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&self.oid(id)?);
+        if !held {
             // Spans nest by the order that they open in, so no guard may live across the await.
             let _op = crate::trace::span("jj.read_tree");
-            if !self
-                .bulk_trees
-                .lock()
-                .unwrap()
-                .objects
-                .contains_key(&self.oid(id)?)
-            {
-                self.note_cold_tree(id);
-            }
+            self.note_cold_tree(id);
         }
         let data = self.get_object_async(id, Kind::Tree).await?;
         let git_tree = gix::objs::TreeRef::from_bytes(&data, HASH_KIND)

@@ -179,6 +179,7 @@ fn main() -> std::process::ExitCode {
     // SAFETY: this is the first statement of main, so no other thread exists.
     unsafe { motte_jj::process_env::spare_helper_spawns() };
     let _ = jj_cli::cli_util::STAGE_HOOK.set(motte_jj::context::stage);
+    motte_jj::trace::set_version(VERSION);
     let mut args = std::env::args_os().skip(1);
     match args.next() {
         Some(a) if a == motte_jj::trace_export::ARG => {

@@ -375,3 +375,27 @@ fn the_spans_carry_the_stages_of_the_command_and_the_snapshot_and_the_barrier_ch
         "a check without a comparison"
     );
 }
+
+/// Catches a span that cannot tell a failed command from a good one, or a release from another,
+/// so the error rate of a release cannot be read.
+#[test]
+fn the_span_of_a_command_carries_its_outcome_class_and_the_version() {
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    let ws = f.workspace(&[("a", "1")].into(), &[]);
+    let shown = f.jj(&ws.mount, &["--version"]);
+    for (args, class) in [
+        (vec!["log"], "ok"),
+        (vec!["log", "-r", "nosuchrevision"], "user_error"),
+        (vec!["nosuchcommand"], "usage_error"),
+    ] {
+        let (url, posts) = common::collector();
+        let env = [("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str())];
+        f.jj_try(&ws.mount, &args, &env);
+        let attrs = common::span_attrs(&posts.recv().unwrap(), "jj.command").unwrap();
+        assert_eq!(attrs["outcome"], class, "{args:?}");
+        assert_eq!(
+            shown.split(' ').next_back().unwrap().trim(),
+            attrs["jj_version"]
+        );
+    }
+}

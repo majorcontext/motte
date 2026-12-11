@@ -1387,6 +1387,28 @@ fn a_walk_after_a_settle_in_the_same_command_still_asks_for_bulk_trees() {
     assert!(f.daemon.ops("trees") > before);
 }
 
+/// Catches a bulk tree request whose span says nothing of what came back, which leaves the tail of
+/// the request unexplained.
+#[test]
+fn the_span_of_a_bulk_tree_request_carries_its_outcome_and_size() {
+    let f = Fixture::new();
+    let ws = wide_workspace(&f, 30);
+    edit_dirty(&f, &ws, 0..2);
+    f.jj(&ws.mount, &["describe", "-m", "x"]);
+    edit_dirty(&f, &ws, 2..3);
+    let (url, posts) = fake_collector();
+    let env = [("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str())];
+    f.jj_env(&ws.mount, &["file", "list"], &env);
+    let (_, body) = posts.recv().expect("no OTLP request");
+    let attrs = common::span_attrs(&body, "jj.trees").expect("no jj.trees span");
+    assert_eq!(attrs["outcome"], "ok");
+    assert!(!["0", "1"].contains(&attrs["trees"].as_str()), "{attrs:?}");
+    assert!(
+        attrs["bytes"] != "0" && attrs["kept"] == attrs["trees"],
+        "{attrs:?}"
+    );
+}
+
 #[test]
 fn the_snapshot_span_times_the_daemon_walk_that_it_made() {
     let f = Fixture::new();
