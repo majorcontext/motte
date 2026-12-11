@@ -183,6 +183,19 @@ func (s *Server) newHistReq(r *http.Request, route string) *histReq {
 	return q
 }
 
+func (q *histReq) serve(fn func() error) (err error) {
+	done := false
+	defer func() {
+		if !done {
+			err = errors.New("history handler did not return")
+		}
+		q.finish(err)
+	}()
+	err = fn()
+	done = true
+	return err
+}
+
 func (q *histReq) timedOut() bool {
 	return q.r.Context().Err() == nil && errors.Is(q.ctx.Err(), context.DeadlineExceeded)
 }
@@ -226,6 +239,7 @@ func (q *histReq) mapCtx(err error) error {
 
 func (q *histReq) finish(err error) {
 	q.mem.release()
+	defer q.cancel()
 	m := q.s.hmetrics
 	outcome := "ok"
 	switch {
@@ -248,7 +262,6 @@ func (q *histReq) finish(err error) {
 		m.pageEnds.WithLabelValues(q.route, q.pageEnd).Inc()
 	}
 	trace.SpanFromContext(q.r.Context()).SetAttributes(attribute.Int("rows", q.rows), attribute.Int("trees", q.trees), attribute.Int64("tree_bytes", int64(q.treeBytes)), attribute.Int("entries", q.entries), attribute.Int("steps", q.steps), attribute.Int("commits", q.commits), attribute.Int("restarts", q.restarts), attribute.String("page_end", q.pageEnd))
-	q.cancel()
 }
 
 func (q *histReq) writeBody(w http.ResponseWriter, body []byte) {
@@ -420,9 +433,7 @@ func (s *Server) cursorTrailer() int {
 
 func (s *Server) getDiff(w http.ResponseWriter, r *http.Request, c call) error {
 	q := s.newHistReq(r, "diff")
-	err := q.diff(w, c)
-	q.finish(err)
-	return err
+	return q.serve(func() error { return q.diff(w, c) })
 }
 
 func (q *histReq) diff(w http.ResponseWriter, c call) error {
@@ -606,9 +617,7 @@ func histErr(err error) error {
 
 func (s *Server) getLog(w http.ResponseWriter, r *http.Request, c call) error {
 	q := s.newHistReq(r, "log")
-	err := q.log(w, c)
-	q.finish(err)
-	return err
+	return q.serve(func() error { return q.log(w, c) })
 }
 
 type logRow struct {
@@ -919,9 +928,7 @@ func (g histGraph) Node(ctx context.Context, id history.SHA) (history.Node, erro
 
 func (s *Server) postMergeBase(w http.ResponseWriter, r *http.Request, c call) error {
 	q := s.newHistReq(r, "merge_base")
-	err := q.mergeBase(w, c)
-	q.finish(err)
-	return err
+	return q.serve(func() error { return q.mergeBase(w, c) })
 }
 
 func (q *histReq) mergeBase(w http.ResponseWriter, c call) error {

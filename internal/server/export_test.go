@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"slices"
 	"sync"
@@ -115,4 +117,24 @@ func BudgetWaited(s *Server) bool {
 		release()
 	}
 	return !ok
+}
+
+func PanicInHistoryRequest(s *Server) {
+	r := httptest.NewRequest(http.MethodGet, "/v1/vcs/log/x", nil)
+	q := s.newHistReq(r, "log")
+	defer func() { _ = recover() }()
+	_ = q.serve(func() error {
+		if err := q.mem.take(r.Context(), r, historyFirst); err != nil {
+			return err
+		}
+		panic("handler")
+	})
+}
+
+func BudgetIsFree(s *Server) bool {
+	release, ok := s.objects.TryReserve(store.MemoryBudget)
+	if ok {
+		release()
+	}
+	return ok
 }
