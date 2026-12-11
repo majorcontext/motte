@@ -427,16 +427,27 @@ fn dirty_timed(
     ctl: &CtlClient,
     skip: &[String],
     since: Option<&str>,
+    rel: Option<(&str, &str)>,
     op: &mut crate::trace::Op,
 ) -> Result<DirtyReply, SnapshotError> {
     let asked = Instant::now();
-    let reply = ctl.dirty(skip, since);
+    let reply = ctl.dirty(skip, since, rel);
     op.set("dirty_us", asked.elapsed().as_micros() as i64);
     let reply = reply.map_err(|e| snap_err("daemon dirty query failed", e))?;
     if let Some(n) = reply.upper_entries {
         op.set("upper_entries", n as i64);
     }
     Ok(reply)
+}
+
+/// Whether the answer is the whole dirty set, or relative to the tree that the request named. A reply
+/// that claims to be relative to another tree is not trusted.
+fn relative_answer(reply: &DirtyReply, rel_tree: Option<&str>) -> bool {
+    reply.mount_tree.is_empty() || rel_tree == Some(reply.base_tree.as_str())
+}
+
+fn rel_check_on() -> bool {
+    std::env::var_os("MOTTE_REL_CHECK").is_some_and(|v| !v.is_empty())
 }
 
 fn sends_unasked(pending: &[Pending]) -> bool {
@@ -1163,15 +1174,7 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
             last.as_ref().map_or(&[][..], |l| &l.roots),
         )
         .await?;
-        let since = self.fold_since(options, last.as_ref(), &skip);
-        let mut reply = dirty_timed(&self.ctl, &skip, since, &mut op)?;
-        if let Some(unchanged) = self.folded_unchanged(options, last.as_ref(), &reply, &mut op) {
-            return Ok(unchanged);
-        }
-        if reply.unchanged {
-            reply = dirty_timed(&self.ctl, &skip, None, &mut op)?;
-        }
-        self.snapshot_overlay(options, reply, skip, &mut op, t_all)
+        self.snapshot_dirty(options, last.as_ref(), skip, &mut op, t_all)
             .await
     }
 

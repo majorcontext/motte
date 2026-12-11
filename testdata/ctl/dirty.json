@@ -3,6 +3,7 @@
   "steps": [
     {"name": "clean", "given": "clean", "request": {"op": "dirty"}, "answer": {"boot": "*", "token": "*", "base_tree": "724936f2e41ff5f07ef5998ecd6f7e6ee0be0eea", "entries": []}},
     {"name": "edited", "given": "edited", "request": {"op": "dirty"}, "answer": {"boot": "*", "token": "*", "base_tree": "724936f2e41ff5f07ef5998ecd6f7e6ee0be0eea", "entries": [{"path": "a", "kind": "file"}, {"path": "n", "kind": "file"}]}},
+    {"name": "relative fields without the relative answer", "given": "clean", "request": {"op": "dirty", "rel_token": "b0:1", "rel_tree": "724936f2e41ff5f07ef5998ecd6f7e6ee0be0eea"}, "answer": {"boot": "*", "token": "*", "base_tree": "724936f2e41ff5f07ef5998ecd6f7e6ee0be0eea", "entries": []}},
     {"name": "skip not clean", "given": "clean", "request": {"op": "dirty", "skip": ["a/../b"]}, "answer": {"err": "*", "code": "invalid_request"}},
     {"name": "skip outside", "given": "clean", "request": {"op": "token", "skip": ["../b"]}, "answer": {"err": "*", "code": "invalid_request"}},
     {"name": "skip unmatched", "given": "edited", "request": {"op": "dirty", "skip": ["nm"]}, "answer": {"boot": "*", "token": "*", "base_tree": "724936f2e41ff5f07ef5998ecd6f7e6ee0be0eea", "entries": [{"path": "a", "kind": "file"}, {"path": "n", "kind": "file"}]}}

@@ -1561,3 +1561,97 @@ fn a_changed_snapshot_after_the_fold_is_recorded_sends_since_and_scans() {
     assert!(st.contains("M a") && st.contains("M b"), "{st}");
     assert_eq!(sinces(&f), [false, true]);
 }
+
+fn rels(f: &Fixture) -> Vec<bool> {
+    let st = f.daemon.state.lock().unwrap();
+    st.rels
+        .iter()
+        .map(|r| r.0.is_some() && r.1.is_some())
+        .collect()
+}
+
+fn edit_a_after_a_recorded_snapshot() -> (Fixture, common::Workspace) {
+    let (f, ws) = folded_workspace(true);
+    f.daemon.state.lock().unwrap().rels.clear();
+    f.jj(&ws.mount, &["st"]);
+    std::fs::write(ws.mount.join("a"), "uno").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let entry = serde_json::json!({"path": "a", "kind": "file"});
+    f.daemon.state.lock().unwrap().entries.push(entry);
+    (f, ws)
+}
+
+/// Catches a shim that sends the relative fields without a recorded snapshot to name, or does not apply
+/// a relative answer to the tree of that snapshot: the list holds only what changed since.
+#[test]
+fn a_relative_answer_is_applied_to_the_tree_of_the_last_snapshot() {
+    let (f, ws) = edit_a_after_a_recorded_snapshot();
+    f.daemon.state.lock().unwrap().rel_entries =
+        Some(vec![serde_json::json!({"path": "a", "kind": "file"})]);
+    let st = f.jj(&ws.mount, &["st"]);
+    assert!(st.contains("M a") && st.contains("M b"), "{st}");
+    assert_eq!(rels(&f), [false, true]);
+    let again = f.jj(&ws.mount, &["st"]);
+    assert!(again.contains("M a") && again.contains("M b"), "{again}");
+}
+
+/// Catches a shim that reads a relative list as a whole dirty set: a path that the list omits has not
+/// changed since the last snapshot, so its change stays in the tree and a lost path stays lost.
+#[test]
+fn a_relative_answer_is_trusted_when_the_check_mode_is_off() {
+    let (f, ws) = edit_a_after_a_recorded_snapshot();
+    f.daemon.state.lock().unwrap().rel_entries = Some(vec![]);
+    let st = f.jj(&ws.mount, &["st"]);
+    assert!(!st.contains("M a") && st.contains("M b"), "{st}");
+}
+
+/// Catches a check mode that reports no difference: the whole answer repairs the tree, and the shim says so.
+#[test]
+fn the_check_mode_repairs_a_relative_answer_that_leaves_a_change_out() {
+    let (f, ws) = edit_a_after_a_recorded_snapshot();
+    f.daemon.state.lock().unwrap().rel_entries = Some(vec![]);
+    let out = f.jj_env(&ws.mount, &["st"], &[("MOTTE_REL_CHECK", "1")]);
+    assert!(out.contains("M a") && out.contains("M b"), "{out}");
+    assert!(
+        out.contains("the relative dirty answer differed from the whole one"),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_check_mode_is_silent_when_the_relative_answer_is_right() {
+    let (f, ws) = edit_a_after_a_recorded_snapshot();
+    f.daemon.state.lock().unwrap().rel_entries =
+        Some(vec![serde_json::json!({"path": "a", "kind": "file"})]);
+    let out = f.jj_env(&ws.mount, &["st"], &[("MOTTE_REL_CHECK", "1")]);
+    assert!(out.contains("M a") && !out.contains("differed"), "{out}");
+}
+
+/// Catches a shim that names the tree of the last snapshot after a checkout changed the tree: the mount no
+/// longer holds that tree plus the upper changes.
+#[test]
+fn a_snapshot_after_a_checkout_of_another_tree_sends_no_relative_fields() {
+    let (f, ws) = folded_workspace(true);
+    f.jj(&ws.mount, &["st"]);
+    f.jj(&ws.mount, &["new", "root()"]);
+    f.daemon.state.lock().unwrap().entries.clear();
+    f.daemon.state.lock().unwrap().rels.clear();
+    f.jj(&ws.mount, &["st"]);
+    assert_eq!(rels(&f), [false]);
+}
+
+/// Catches a stamp cache that the relative base tree discards: its key is the tree of the mount.
+#[test]
+fn a_relative_snapshot_keeps_the_stamp_cache_of_the_mount() {
+    let (f, ws) = edit_a_after_a_recorded_snapshot();
+    f.daemon.state.lock().unwrap().rel_entries =
+        Some(vec![serde_json::json!({"path": "a", "kind": "file"})]);
+    f.jj(&ws.mount, &["st"]);
+    let cache = f
+        .dir
+        .path()
+        .join("jjroot/.jj/working_copy/motte_wc_cache.json");
+    let base = f.daemon.state.lock().unwrap().base_tree.clone();
+    let text = std::fs::read_to_string(cache).unwrap();
+    assert!(text.contains(&base), "{text}");
+}

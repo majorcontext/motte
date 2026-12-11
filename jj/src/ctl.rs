@@ -474,6 +474,21 @@ pub struct DirtyReply {
     /// The entries that the walk of the daemon counted. A daemon that sends it understands `since`.
     #[serde(default)]
     pub upper_entries: Option<u64>,
+    /// The root tree of the mount, only in an answer that is relative to `rel_tree`; `base_tree` then
+    /// equals `rel_tree`.
+    #[serde(default)]
+    pub mount_tree: String,
+}
+
+impl DirtyReply {
+    /// The tree that the mount shows without its upper directory, whether the answer is relative or not.
+    pub fn mount_base(&self) -> &str {
+        if self.mount_tree.is_empty() {
+            &self.base_tree
+        } else {
+            &self.mount_tree
+        }
+    }
 }
 
 /// What a client sees from a daemon that does not run in overlay mode.
@@ -713,11 +728,19 @@ impl CtlClient {
 
     /// The dirty set: every path where the upper directory differs from the base tree, with the
     /// change token of the walk that listed it. The daemon leaves out each directory of `skip`
-    /// that the base tree lacks, and a daemon without the field leaves out none.
-    pub fn dirty(&self, skip: &[String], since: Option<&str>) -> StoreResult<DirtyReply> {
+    /// that the base tree lacks, and a daemon without the field leaves out none. `rel` is the
+    /// `rel_token` and `rel_tree` of a relative answer; a daemon that does not run it ignores both.
+    pub fn dirty(
+        &self,
+        skip: &[String],
+        since: Option<&str>,
+        rel: Option<(&str, &str)>,
+    ) -> StoreResult<DirtyReply> {
         let req = Request::Dirty {
             skip: skip.to_vec(),
             since: since.map(str::to_owned),
+            rel_token: rel.map(|r| r.0.to_owned()),
+            rel_tree: rel.map(|r| r.1.to_owned()),
         };
         let reply: DirtyReply = self.call_as(&req).map_err(not_overlay)?;
         if reply.token.is_empty() {

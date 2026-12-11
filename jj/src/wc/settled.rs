@@ -57,7 +57,7 @@ impl Settled {
             } else {
                 String::new()
             },
-            base_tree: reply.base_tree.clone(),
+            base_tree: reply.mount_base().to_owned(),
             tree_ids,
             labels,
             max_new_file_size,

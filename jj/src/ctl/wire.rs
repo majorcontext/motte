@@ -193,6 +193,10 @@ pub enum Request {
         skip: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rel_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rel_tree: Option<String>,
     },
     Token {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

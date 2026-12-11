@@ -55,6 +55,11 @@ pub struct State {
     pub fold: bool,
     /// The `since` of each `dirty` request, in order.
     pub sinces: Vec<Option<String>>,
+    /// The `rel_token` and `rel_tree` of each `dirty` request, in order.
+    pub rels: Vec<(Option<String>, Option<String>)>,
+    /// `dirty` plays a daemon that runs the relative answer: a request with both fields gets these
+    /// entries against the tree it named, with the tree of the mount as `mount_tree`.
+    pub rel_entries: Option<Vec<Value>>,
     /// The `opheads` reads that accepted a cached answer.
     pub cached_reads: u64,
     /// The sha of each `get`, in order.
@@ -373,26 +378,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "layermounts" => Ok(
             json!({"layers": [{"index": 0, "key": "e351e3da624489c7b14a883bfd25fe209c9624ddcf8d1ec665b36a51a047d594", "hit": false, "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "roots": ["node_modules"]}]}),
         ),
-        "dirty" => {
-            note_skip(st, rq)?;
-            let since = rq["since"].as_str().map(str::to_owned);
-            st.sinces.push(since.clone());
-            let token = shown_token(st);
-            if !st.fold {
-                return Ok(
-                    json!({"boot": "b0", "token": token, "base_tree": st.base_tree, "entries": visible(st)}),
-                );
-            }
-            let n = visible(st).len();
-            if since.as_deref() == Some(token.as_str()) && !token.contains(":unsettled.") {
-                return Ok(
-                    json!({"boot": "b0", "token": token, "base_tree": st.base_tree, "entries": [], "unchanged": true, "upper_entries": n}),
-                );
-            }
-            Ok(
-                json!({"boot": "b0", "token": token, "base_tree": st.base_tree, "entries": visible(st), "upper_entries": n}),
-            )
-        }
+        "dirty" => dirty_answer(st, rq),
         "token" if !st.token.is_empty() => {
             note_skip(st, rq)?;
             Ok(json!({"boot": "b0", "token": shown_token(st), "base_tree": st.base_tree}))
@@ -403,6 +389,39 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "stats" => Ok(json!({"blob_hits": 0, "blob_misses": 0, "tree_calls": 0})),
         _ => Err(("unknown_op", "unknown op".to_owned())),
     }
+}
+
+fn dirty_answer(st: &mut State, rq: &Value) -> Answer {
+    note_skip(st, rq)?;
+    let since = rq["since"].as_str().map(str::to_owned);
+    st.sinces.push(since.clone());
+    let rel = (
+        rq["rel_token"].as_str().map(str::to_owned),
+        rq["rel_tree"].as_str().map(str::to_owned),
+    );
+    st.rels.push(rel.clone());
+    let token = shown_token(st);
+    if !st.fold {
+        return Ok(
+            json!({"boot": "b0", "token": token, "base_tree": st.base_tree, "entries": visible(st)}),
+        );
+    }
+    let n = visible(st).len();
+    if let (Some(entries), (Some(_), Some(tree))) = (&st.rel_entries, &rel)
+        && since.as_deref() != Some(token.as_str())
+    {
+        return Ok(
+            json!({"boot": "b0", "token": token, "base_tree": tree, "mount_tree": st.base_tree, "entries": entries, "upper_entries": n}),
+        );
+    }
+    if since.as_deref() == Some(token.as_str()) && !token.contains(":unsettled.") {
+        return Ok(
+            json!({"boot": "b0", "token": token, "base_tree": st.base_tree, "entries": [], "unchanged": true, "upper_entries": n}),
+        );
+    }
+    Ok(
+        json!({"boot": "b0", "token": token, "base_tree": st.base_tree, "entries": visible(st), "upper_entries": n}),
+    )
 }
 
 fn visible(st: &State) -> Vec<Value> {

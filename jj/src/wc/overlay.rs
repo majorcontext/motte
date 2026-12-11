@@ -11,6 +11,7 @@ use futures::StreamExt as _;
 use jj_lib::backend::{MergedTreeValueExt as _, TreeId};
 use jj_lib::matchers::{EverythingMatcher, Visit};
 use jj_lib::merged_tree::{MergedTree, TreeDiffEntry};
+use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::working_copy::{SnapshotError, SnapshotOptions, SnapshotStats};
 
@@ -78,7 +79,7 @@ impl LockedVfsWorkingCopy {
         let ctx = self.ctl.context().clone();
         ctx.last_snapshot[0].store(n_entries as u64, Ordering::Relaxed);
         ctx.last_snapshot[1].store(0, Ordering::Relaxed);
-        let loaded = FileCache::load(&self.state_path, &reply.base_tree, &self.st.mount);
+        let loaded = FileCache::load(&self.state_path, reply.mount_base(), &self.st.mount);
         let full = ctx.force_full.load(Ordering::Relaxed);
         let built = self
             .build_tree(options, &items, Some(&loaded), !full, start_ns)
@@ -193,6 +194,64 @@ impl LockedVfsWorkingCopy {
             && same
             && last.same_inputs(&self.tree, options.max_new_file_size))
         .then_some(last.token.as_str())
+    }
+
+    pub(super) async fn snapshot_dirty(
+        &mut self,
+        options: &SnapshotOptions<'_>,
+        last: Option<&Settled>,
+        skip: Vec<String>,
+        op: &mut crate::trace::Op,
+        t_all: Instant,
+    ) -> Result<(MergedTree, SnapshotStats), SnapshotError> {
+        let since = self.fold_since(options, last, &skip);
+        let rel_tree = since.and_then(|_| self.rel_tree());
+        let rel = since.zip(rel_tree.as_deref());
+        let mut reply = super::dirty_timed(&self.ctl, &skip, since, rel, op)?;
+        if let Some(unchanged) = self.folded_unchanged(options, last, &reply, op) {
+            return Ok(unchanged);
+        }
+        if reply.unchanged || !super::relative_answer(&reply, rel_tree.as_deref()) {
+            reply = super::dirty_timed(&self.ctl, &skip, None, None, op)?;
+        }
+        let relative = !reply.mount_tree.is_empty();
+        op.set("relative", i64::from(relative));
+        let result = self
+            .snapshot_overlay(options, reply, skip.clone(), op, t_all)
+            .await?;
+        if relative && super::rel_check_on() {
+            return self.check_relative(options, skip, result, op, t_all).await;
+        }
+        Ok(result)
+    }
+
+    /// The tree of the last snapshot, as the `rel_tree` of a `dirty` call: the one tree that the working
+    /// copy shows, unless it is a conflict.
+    pub(super) fn rel_tree(&self) -> Option<String> {
+        self.tree.tree_ids().as_resolved().map(|id| id.hex())
+    }
+
+    /// The check mode of the relative answer: the snapshot that the relative answer gave is built again
+    /// from the whole dirty set over its tree. A different tree means that the relative answer left a
+    /// change out; the result of the whole answer stands, and the mismatch is counted and reported.
+    pub(super) async fn check_relative(
+        &mut self,
+        options: &SnapshotOptions<'_>,
+        skip: Vec<String>,
+        relative: (MergedTree, SnapshotStats),
+        op: &mut crate::trace::Op,
+        t_all: Instant,
+    ) -> Result<(MergedTree, SnapshotStats), SnapshotError> {
+        let whole = super::dirty_timed(&self.ctl, &skip, None, None, op)?;
+        let result = self
+            .snapshot_overlay(options, whole, skip, op, t_all)
+            .await?;
+        let same = result.0.tree_ids_and_labels() == relative.0.tree_ids_and_labels();
+        op.set("rel_mismatch", i64::from(!same));
+        if !same {
+            eprintln!("warning: the relative dirty answer differed from the whole one");
+        }
+        Ok(result)
     }
 
     /// The snapshot that a folded `dirty` answer stands for, when it found the upper directory
