@@ -14,13 +14,13 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
-      - name: Kernel mount of the lower layer
-        env:
-          GORACE: atexit_sleep_ms=0
+      - name: Kernel tests of the lower layer
         run: |
           set -o pipefail
           ls -l /dev/fuse
-          sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" MOTTE_TEST_REQUIRE_FUSE=1 go test -race -count=1 -p 1 -v -run 'Kernel' ./internal/vfs/lower
+          .github/fuse-guard.sh '^TestAKernelFailedHandoffReleasesTheBridgeOnce$'
+          .github/fuse-guard.sh '^TestAKernelHandoffKeepsWhatWasPendingAndWhatWasOpen$'
+          .github/fuse-guard.sh 'Kernel'
       - name: Privileged tests of the daemon
         env:
           GORACE: atexit_sleep_ms=0
