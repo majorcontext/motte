@@ -189,14 +189,26 @@ func fgetxattr(fd int, attr string) (string, bool, error) {
 // Attr reads an attribute of the directory itself through its descriptor, the one that Entries reads.
 func (d *osDir) Attr(attr string) (string, bool, error) { return fgetxattr(d.fd, attr) }
 
-// Xattr reads the attribute of a regular file through a descriptor of the file.
-func (d *osDir) Xattr(name, attr string) (string, bool, error) {
+type osFile struct{ fd int }
+
+func (f osFile) Attr(attr string) (string, bool, error) { return fgetxattr(f.fd, attr) }
+
+func (f osFile) Stat() (Dirent, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(f.fd, &st); err != nil {
+		return Dirent{}, err
+	}
+	return direntOf("", &st), nil
+}
+
+func (f osFile) Close() error { return unix.Close(f.fd) }
+
+func (d *osDir) OpenAttrs(name string) (FileAttrs, error) {
 	fd, err := d.o.openAt(d.fd, name, openAttrFlags, unix.S_IFREG)
 	if err != nil {
-		return "", false, err
+		return nil, err
 	}
-	defer func() { _ = unix.Close(fd) }()
-	return fgetxattr(fd, attr)
+	return osFile{fd}, nil
 }
 
 // Read reads a regular file through one descriptor, so the mode, the size and the bytes come from one inode,
@@ -323,7 +335,12 @@ func ProbeTrusted(dir string) error {
 		return err
 	}
 	defer func() { _ = d.Close() }()
-	v, ok, err := d.Xattr(filepath.Base(name), attr)
+	fa, err := d.OpenAttrs(filepath.Base(name))
+	if err != nil {
+		return fmt.Errorf("upperdir: reading the trusted.* attribute back: %w", err)
+	}
+	defer func() { _ = fa.Close() }()
+	v, ok, err := fa.Attr(attr)
 	if err != nil {
 		return fmt.Errorf("upperdir: reading the trusted.* attribute back: %w", err)
 	}

@@ -62,11 +62,25 @@ func Fingerprint(fsys FS, root string, now time.Time, skip Skip) (Token, error) 
 	if err := walkPrint(d, "", &t, skip); err != nil {
 		return Token{}, err
 	}
+	return t.settle(now), nil
+}
+
+func (t Token) settle(now time.Time) Token {
 	t.Settled = now.UnixNano()-t.Ctime >= int64(SettleWindow)
 	if !t.Settled {
 		t = unsettledToken(t.Entries)
 	}
-	return t, nil
+	return t
+}
+
+func (t *Token) add(e Dirent) {
+	t.Entries++
+	t.Ctime = max(t.Ctime, e.Ctime)
+	t.SumCtime += uint64(e.Ctime)
+	t.SumIno += e.Ino
+	if e.Mode.IsRegular() && !e.Mode.IsDir() {
+		t.Bytes += e.Size
+	}
 }
 
 func walkPrint(d Dir, m string, t *Token, skip Skip) error {
@@ -81,10 +95,7 @@ func walkPrint(d Dir, m string, t *Token, skip Skip) error {
 		if reserved(m, e.Name) {
 			continue
 		}
-		t.Entries++
-		t.Ctime = max(t.Ctime, e.Ctime)
-		t.SumCtime += uint64(e.Ctime)
-		t.SumIno += e.Ino
+		t.add(e)
 		switch {
 		case e.Mode.IsDir() && skip.has(join(m, e.Name)):
 		case e.Mode.IsDir():
@@ -100,8 +111,6 @@ func walkPrint(d Dir, m string, t *Token, skip Skip) error {
 			if err != nil {
 				return err
 			}
-		case e.Mode.IsRegular():
-			t.Bytes += e.Size
 		}
 	}
 	return nil

@@ -218,6 +218,22 @@ func (d snapDir) Xattr(name, attr string) (string, bool, error) {
 	return "", false, nil
 }
 
+type snapFile struct {
+	d    snapDir
+	name string
+}
+
+func (f snapFile) Attr(attr string) (string, bool, error) { return f.d.Xattr(f.name, attr) }
+func (f snapFile) Stat() (upperdir.Dirent, error)         { return f.d.Lstat(f.name) }
+func (f snapFile) Close() error                           { return nil }
+
+func (d snapDir) OpenAttrs(name string) (upperdir.FileAttrs, error) {
+	if e, ok := d.v.s.Entry(d.unode, name); !ok || e.Whiteout || e.Kind != upperstore.KindFile {
+		return nil, fs.ErrNotExist
+	}
+	return snapFile{d, name}, nil
+}
+
 // Read returns the logical bytes of a file, as a read of the whole file does, when they fit in limit.
 func (d snapDir) Read(name string, limit int64) (upperdir.Blob, error) {
 	e, ok := d.v.s.Entry(d.unode, name)

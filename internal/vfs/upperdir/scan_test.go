@@ -3,6 +3,7 @@ package upperdir
 import (
 	"reflect"
 	"testing"
+	"time"
 )
 
 func f(p string) Entry          { return Entry{Path: p, Kind: KindFile} }
@@ -80,5 +81,42 @@ func TestScanShapes(t *testing.T) {
 				t.Fatalf("got  %+v\nwant %+v", got, sorted(tc.want))
 			}
 		})
+	}
+}
+
+// TestScanPrintMatchesFingerprint catches a drift between the token that Scan computes and the token of
+// Fingerprint: the two must count the same entries, or a changed snapshot would never settle.
+func TestScanPrintMatchesFingerprint(t *testing.T) {
+	t.Parallel()
+	base := newBase("a/1", "a/2*", "c/d/e", "top")
+	for _, tc := range []struct {
+		name  string
+		upper []string
+		skip  Skip
+	}{
+		{"empty", nil, nil},
+		{"shapes", []string{"d a", "f a/1", "x a/2", "l ln", "p fifo", "w top", "d c", "o c/d", "f c/d/x"}, nil},
+		{"reserved names", []string{"l .jj", "f .jj-unsynced", "d .git", "f .git/HEAD", "d sub", "d sub/.git", "f sub/.git/x"}, nil},
+		{"skip root", []string{"d a", "f a/1", "d node_modules", "f node_modules/x", "d node_modules/y", "f node_modules/y/z"}, NewSkip([]string{"node_modules"})},
+		{"redirect and metacopy", []string{"w c", "r x /c", "d a", "m a/1"}, nil},
+	} {
+		u := upper(tc.upper...)
+		for i, p := range u.Paths() {
+			n, _ := u.Get(p)
+			n.Ctime, n.Ino, n.Size = int64(i+1), uint64(i+7), int64(i*3)
+			u.Put(p, n)
+		}
+		now := time.Unix(1000, 0)
+		want, err := Fingerprint(u, "", now, tc.skip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, got, err := ScanPrint(t.Context(), u, "", base, now, tc.skip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("%s: scan token %+v, fingerprint %+v", tc.name, got, want)
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"sort"
 	"strings"
+	"time"
 )
 
 // dirCtx describes how a merged directory relates to the base tree.
@@ -19,22 +20,48 @@ type scanner struct {
 	base BaseTree
 	skip Skip
 	out  []Entry
+	tok  Token
+	torn bool
 }
 
 // Scan lists the paths of the merged view that differ from the base tree, sorted by path. root is the
 // upper directory in fsys.
 func Scan(ctx context.Context, fsys FS, root string, base BaseTree, skip Skip) ([]Entry, error) {
+	es, _, err := walkScan(ctx, fsys, root, base, skip)
+	return es, err
+}
+
+// ScanPrint is Scan that also returns the fingerprint of the entries that it read. The token is unsettled
+// when the scan found an entry gone that it had listed. now is the start of the walk, as for Fingerprint.
+func ScanPrint(ctx context.Context, fsys FS, root string, base BaseTree, now time.Time, skip Skip) ([]Entry, Token, error) {
+	es, s, err := walkScan(ctx, fsys, root, base, skip)
+	if err != nil {
+		return nil, Token{}, err
+	}
+	if s.torn {
+		return es, unsettledToken(s.tok.Entries), nil
+	}
+	return es, s.tok.settle(now), nil
+}
+
+// walkScan marks the scan torn when an entry that it had listed or opened is gone when it reads it again, so
+// the list may show a state that no token shows.
+func walkScan(ctx context.Context, fsys FS, root string, base BaseTree, skip Skip) ([]Entry, *scanner, error) {
 	d, err := fsys.Open(root)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = d.Close() }()
-	s := &scanner{ctx: ctx, base: base, skip: skip}
+	st, err := d.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	s := &scanner{ctx: ctx, base: base, skip: skip, tok: Token{Ctime: st.Ctime, SkipID: skip.id()}}
 	if _, err := s.dir(d, "", dirCtx{hasOrigin: true, plain: true}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sort.Slice(s.out, func(i, j int) bool { return s.out[i].Path < s.out[j].Path })
-	return s.out, nil
+	return s.out, s, nil
 }
 
 // dir walks the open upper directory d of the merged path m and returns how many entries the merged
@@ -43,6 +70,7 @@ func (s *scanner) dir(d Dir, m string, c dirCtx) (int, error) {
 	ents, err := d.Entries()
 	if err != nil {
 		if notExist(err) {
+			s.torn = true
 			return 0, nil
 		}
 		return 0, err
@@ -58,8 +86,10 @@ func (s *scanner) dir(d Dir, m string, c dirCtx) (int, error) {
 		p := join(m, e.Name)
 		switch {
 		case e.Whiteout:
+			s.tok.add(e)
 			err = s.whiteout(p, c)
 		case e.Mode.IsDir() && s.skip.has(p):
+			s.tok.add(e)
 			n++
 		case e.Mode.IsDir():
 			n++
@@ -68,6 +98,7 @@ func (s *scanner) dir(d Dir, m string, c dirCtx) (int, error) {
 			n++
 			err = s.leaf(d, p, e, c)
 		default:
+			s.tok.add(e)
 			err = s.whiteout(p, c)
 		}
 		if err != nil {
@@ -123,18 +154,12 @@ func resolve(c dirCtx, r string) (string, bool) {
 	return join(c.origin, r), true
 }
 
-func xattr(d Dir, name, attr string) (string, bool, error) {
-	v, ok, err := d.Xattr(name, attr)
-	if notExist(err) {
-		return "", false, nil
-	}
-	return v, ok, err
-}
-
 // child handles an upper directory p inside a merged directory with context c.
 func (s *scanner) child(d Dir, p string, e Dirent, c dirCtx) error {
 	cd, err := d.Open(e.Name)
 	if notExist(err) {
+		s.tok.add(e)
+		s.torn = true
 		return nil
 	}
 	if err != nil {
@@ -165,6 +190,11 @@ func (s *scanner) child(d Dir, p string, e Dirent, c dirCtx) error {
 			cc.hasOrigin = found && b.Dir
 		}
 	}
+	st, err := cd.Stat()
+	if err != nil {
+		return err
+	}
+	s.tok.add(st)
 	var present, merges bool
 	if c.plain {
 		b, found, err := s.base.Lookup(s.ctx, p)
@@ -185,6 +215,7 @@ func (s *scanner) child(d Dir, p string, e Dirent, c dirCtx) error {
 	if n == 0 && !present {
 		st, err := d.Lstat(e.Name)
 		if notExist(err) || err == nil && !st.Mode.IsDir() {
+			s.torn = true
 			return nil
 		}
 		if err != nil {
@@ -200,30 +231,68 @@ func (s *scanner) leaf(d Dir, p string, e Dirent, c dirCtx) error {
 	ent := Entry{Path: p, Kind: KindFile}
 	switch {
 	case e.Mode&fs.ModeSymlink != 0:
+		s.tok.add(e)
 		ent.Kind = KindSymlink
 	case e.Mode.IsRegular():
-		ent.Exec = e.Mode&0o100 != 0
-		marked, same, origin, err := s.metacopy(d, p, e, c)
+		marked, same, origin, err := s.metacopy(d, p, &e, c)
 		if err != nil || same {
 			return err
 		}
+		ent.Exec = e.Mode&0o100 != 0
 		ent.Origin, ent.NoContent = origin, marked && origin == ""
+	default:
+		s.tok.add(e)
 	}
 	s.out = append(s.out, ent)
 	return nil
+}
+
+// readMarks takes the mode of e from the stamp, so the executable bit and the token come from one stat.
+func (s *scanner) readMarks(d Dir, e *Dirent) (marked bool, r string, hasRedirect bool, err error) {
+	fa, err := d.OpenAttrs(e.Name)
+	if notExist(err) {
+		s.tok.add(*e)
+		s.torn = true
+		return false, "", false, nil
+	}
+	if err != nil {
+		return false, "", false, err
+	}
+	defer func() { _ = fa.Close() }()
+	if _, marked, err = fa.Attr(XattrMetacopy); err != nil {
+		return s.attrErr(*e, false, err)
+	}
+	if marked {
+		if r, hasRedirect, err = fa.Attr(XattrRedirect); err != nil {
+			return s.attrErr(*e, true, err)
+		}
+	}
+	st, err := fa.Stat()
+	if err != nil {
+		return marked, r, hasRedirect, err
+	}
+	s.tok.add(st)
+	e.Mode = st.Mode
+	return marked, r, hasRedirect, nil
+}
+
+func (s *scanner) attrErr(e Dirent, marked bool, err error) (bool, string, bool, error) {
+	if !notExist(err) {
+		return marked, "", false, err
+	}
+	s.tok.add(e)
+	s.torn = true
+	return false, "", false, nil
 }
 
 // metacopy reads the metacopy marker of the regular file p. origin is the base file whose content the file
 // stands for: the redirect, else the name in the base directory that the parent merges. It is empty when the
 // file holds its data, or when the marker names no base file. marked reports the marker. same reports a file
 // at its own base path that holds only the metadata of the base file.
-func (s *scanner) metacopy(d Dir, p string, e Dirent, c dirCtx) (marked, same bool, origin string, err error) {
-	if _, ok, err := xattr(d, e.Name, XattrMetacopy); err != nil || !ok {
+func (s *scanner) metacopy(d Dir, p string, e *Dirent, c dirCtx) (marked, same bool, origin string, err error) {
+	marked, r, hasRedirect, err := s.readMarks(d, e)
+	if err != nil || !marked {
 		return false, false, "", err
-	}
-	r, hasRedirect, err := xattr(d, e.Name, XattrRedirect)
-	if err != nil {
-		return true, false, "", err
 	}
 	var o string
 	switch v, valid := resolve(c, r); {

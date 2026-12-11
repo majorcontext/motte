@@ -71,11 +71,19 @@ type Dir interface {
 	Lstat(name string) (Dirent, error)
 	// Attr reads an attribute of the directory itself.
 	Attr(attr string) (value string, ok bool, err error)
-	// Xattr reads an attribute of a regular file of the directory.
-	Xattr(name, attr string) (value string, ok bool, err error)
+	// OpenAttrs opens a regular file of the directory for its attributes.
+	OpenAttrs(name string) (FileAttrs, error)
 	Read(name string, limit int64) (Blob, error)
 	// Open opens a child directory.
 	Open(name string) (Dir, error)
+	Close() error
+}
+
+// FileAttrs is an open regular file. Stat is the stamp that the scan puts in its token and must run after the
+// last Attr read.
+type FileAttrs interface {
+	Attr(attr string) (value string, ok bool, err error)
+	Stat() (Dirent, error)
 	Close() error
 }
 

@@ -105,6 +105,23 @@ func (d memDir) Xattr(name, attr string) (string, bool, error) {
 	return v, ok, nil
 }
 
+type memFile struct {
+	d    memDir
+	name string
+}
+
+func (f memFile) Attr(attr string) (string, bool, error) { return f.d.Xattr(f.name, attr) }
+func (f memFile) Stat() (Dirent, error)                  { return f.d.Lstat(f.name) }
+func (f memFile) Close() error                           { return nil }
+
+func (d memDir) OpenAttrs(name string) (FileAttrs, error) {
+	n, ok := d.m.nodes[join(d.path, name)]
+	if !ok || !n.Mode.IsRegular() {
+		return nil, fs.ErrNotExist
+	}
+	return memFile{d, name}, nil
+}
+
 func (d memDir) Read(name string, limit int64) (Blob, error) {
 	n, ok := d.m.nodes[join(d.path, name)]
 	b := Blob{Mode: n.Mode, Size: n.Size}

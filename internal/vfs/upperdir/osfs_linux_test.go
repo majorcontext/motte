@@ -3,12 +3,15 @@
 package upperdir
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // TestOSFSDoesNotDescendIntoASwappedSymlink replaces a listed directory with a symlink to a directory outside
@@ -103,5 +106,36 @@ func TestProbeTrustedBesideLeavesTheUpperDirectoryAlone(t *testing.T) {
 	}
 	if in, _ := os.ReadDir(upper); len(in) != 0 {
 		t.Errorf("upper holds %v, want nothing", in)
+	}
+}
+
+// TestOSFSScanPrintMatchesFingerprint requires that the token of the scan, taken from the descriptors that
+// it opens, equals the token of the lstat walk on a real directory. A drift makes every snapshot retry.
+func TestOSFSScanPrintMatchesFingerprint(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for _, p := range []string{"a/1", "a/b/2", ".git/HEAD", "node_modules/x", "top"} {
+		_ = os.MkdirAll(filepath.Dir(filepath.Join(root, p)), 0o755)
+		if err := os.WriteFile(filepath.Join(root, p), []byte(p), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("top", filepath.Join(root, "ln")); err != nil {
+		t.Fatal(err)
+	}
+	o := &OSFS{Dir: root}
+	now := time.Now().Add(time.Hour)
+	for _, skip := range []Skip{nil, NewSkip([]string{"node_modules"})} {
+		want, err := Fingerprint(o, "", now, skip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, got, err := ScanPrint(t.Context(), o, "", newBase(), now, skip)
+		if errors.Is(err, unix.ENOTSUP) {
+			t.Skipf("file system reads no trusted.* attributes: %v", err)
+		}
+		if err != nil || got != want {
+			t.Fatalf("scan token %+v, fingerprint %+v, %v", got, want, err)
+		}
 	}
 }
