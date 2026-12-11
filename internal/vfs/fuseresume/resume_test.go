@@ -58,16 +58,34 @@ func (k *kernel) send(t *testing.T, op uint32, node uint64, body []byte) uint64 
 	binary.LittleEndian.PutUint64(msg[8:], u)
 	binary.LittleEndian.PutUint64(msg[16:], node)
 	copy(msg[40:], body)
-	if _, err := unix.SendmsgN(k.fd, msg, nil, nil, 0); err != nil {
+	if err := sendFrame(k.fd, msg); err != nil {
 		t.Fatal(err)
 	}
 	return u
 }
 
+func readFD(fd int, buf []byte) (int, error) {
+	for {
+		n, err := unix.Read(fd, buf)
+		if err != unix.EINTR {
+			return n, err
+		}
+	}
+}
+
+func sendFrame(fd int, msg []byte) error {
+	for {
+		_, err := unix.SendmsgN(fd, msg, nil, nil, 0)
+		if err != unix.EINTR {
+			return err
+		}
+	}
+}
+
 func (k *kernel) recv(t *testing.T) (unique uint64, errno int32, body []byte) {
 	t.Helper()
 	buf := make([]byte, 1<<20)
-	n, err := unix.Read(k.fd, buf)
+	n, err := readFD(k.fd, buf)
 	if err == unix.EAGAIN {
 		t.Fatal("recv: no reply within 30 s, a reply was lost")
 	}
@@ -181,7 +199,7 @@ func TestResumeReadsAndSendsNoInit(t *testing.T) {
 	if err := unix.SetNonblock(k2.fd, true); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := unix.Read(k2.fd, make([]byte, 64)); err != unix.EAGAIN {
+	if n, err := readFD(k2.fd, make([]byte, 64)); err != unix.EAGAIN {
 		t.Fatalf("a resumed server wrote %d bytes (%v) before any request", n, err)
 	}
 	if err := unix.SetNonblock(k2.fd, false); err != nil {
@@ -507,7 +525,7 @@ func TestInitPanicStillCleansUp(t *testing.T) {
 func TestAShortFirstFrameConsumesTheConnection(t *testing.T) {
 	t.Parallel()
 	k, sfd := newPair(t)
-	if _, err := unix.SendmsgN(k.fd, make([]byte, 20), nil, nil, 0); err != nil {
+	if err := sendFrame(k.fd, make([]byte, 20)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fuse.NewServerOnFD(context.Background(), newFS(false), sfd, opts()); !errors.Is(err, fuse.ErrInitConsumed) {
