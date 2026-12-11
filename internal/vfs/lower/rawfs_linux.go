@@ -84,7 +84,7 @@ func (b *rawFS) dirTree(ctx context.Context, d *dirInfo) (*store.Tree, syscall.E
 	}
 	t, err := b.v.c.Tree(ctx, d.sha)
 	if err != nil {
-		return nil, ioErrno(err)
+		return nil, ioErrno(ctx, err)
 	}
 	d.remember(t)
 	return t, 0
@@ -192,7 +192,7 @@ func (b *rawFS) child(ctx context.Context, d *dirInfo, t *store.Tree, idx int) (
 	if e.IsDir() {
 		ct, err := b.v.c.Tree(ctx, e.SHA)
 		if err != nil {
-			return 0, "", view{}, ioErrno(err)
+			return 0, "", view{}, ioErrno(ctx, err)
 		}
 		vw.baseTree = ct
 	}
@@ -298,7 +298,7 @@ func (b *rawFS) readlink(ctx context.Context, id uint64) ([]byte, syscall.Errno)
 	}
 	data, err := b.v.c.ReadBlob(ctx, nd.vw.be)
 	if err != nil {
-		return nil, ioErrno(err)
+		return nil, ioErrno(ctx, err)
 	}
 	return data, 0
 }
@@ -400,7 +400,7 @@ func (b *rawFS) open(ctx context.Context, t *opTimer, in *fuse.OpenIn, out *fuse
 	}
 	bf, err := v.openBlob(ctx, nd.path, nd.vw.be)
 	if err != nil {
-		return nil, ioErrno(err)
+		return nil, ioErrno(ctx, err)
 	}
 	out.OpenFlags = fuse.FOPEN_KEEP_CACHE
 	return &fhandle{v: v, f: bf}, 0
@@ -441,7 +441,7 @@ func (b *rawFS) readNoHandle(ctx context.Context, id uint64, dest []byte, off in
 	}
 	bf, err := b.v.openBlob(ctx, nd.path, nd.vw.be)
 	if err != nil {
-		return nil, ioErrno(err)
+		return nil, ioErrno(ctx, err)
 	}
 	defer bf.Close()
 	if off < 0 || off >= bf.N {

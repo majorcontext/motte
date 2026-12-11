@@ -68,7 +68,7 @@ func (f *FS) warm(ctx context.Context, n *node) error {
 			return nil
 		}
 		if bn, err = f.v.BaseResolve(ctx, a.Origin); err != nil {
-			return errno(err)
+			return errnoIn(ctx, err)
 		}
 	}
 	if bn.Size() > MaxFileSize {
@@ -76,7 +76,7 @@ func (f *FS) warm(ctx context.Context, n *node) error {
 	}
 	bf, err := f.v.BaseOpen(ctx, bn)
 	if err != nil {
-		return errno(err)
+		return errnoIn(ctx, err)
 	}
 	return bf.Close()
 }
@@ -124,7 +124,7 @@ func (f *FS) Read(ctx context.Context, h Handle, off int64, n int) (res []byte, 
 	}
 	bf, err := f.v.BaseOpen(ctx, nd.base)
 	if err != nil {
-		return nil, errno(err)
+		return nil, errnoIn(ctx, err)
 	}
 	defer bf.Close()
 	buf := make([]byte, min(int64(n), nd.base.Size()-off))

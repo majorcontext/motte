@@ -194,7 +194,7 @@ func (f *FS) ReadDirSeq(ctx context.Context, h Handle) (_ []DirEntry, _ uint64, 
 	if n.merges() {
 		kids, err := f.v.BaseChildren(ctx, n.base)
 		if err != nil {
-			return nil, 0, errno(err)
+			return nil, 0, errnoIn(ctx, err)
 		}
 		for _, k := range kids {
 			if name := k.Path()[lastSlash(k.Path())+1:]; !named[name] {
@@ -276,7 +276,7 @@ func (f *FS) ReadLink(ctx context.Context, h Handle) (_ string, err error) {
 	}
 	b, err := f.v.BaseReadLink(ctx, n.base)
 	if err != nil {
-		return "", errno(err)
+		return "", errnoIn(ctx, err)
 	}
 	s := string(b)
 	n.target.Store(&s)

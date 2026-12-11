@@ -123,14 +123,14 @@ func (f *FS) probe(ctx context.Context, s *slot, mut bool) (found, seen, error) 
 		case err == nil:
 			fd.baseHas = true
 		case !errors.Is(err, fs.ErrNotExist):
-			return fd, sn, errno(err)
+			return fd, sn, errnoIn(ctx, err)
 		}
 	}
 	switch {
 	case fd.upper:
 		if !s.exists && fd.kind == KindDir && fd.attr.Origin != "" && !fd.attr.Opaque {
 			if fd.base, err = f.v.BaseResolve(ctx, fd.attr.Origin); err != nil {
-				return fd, sn, errno(err)
+				return fd, sn, errnoIn(ctx, err)
 			}
 			fd.hasBase = true
 		}
@@ -139,7 +139,7 @@ func (f *FS) probe(ctx context.Context, s *slot, mut bool) (found, seen, error) 
 		if fd.kind == KindSymlink && !s.exists {
 			t, err := f.v.BaseReadLink(ctx, kid)
 			if err != nil {
-				return fd, sn, errno(err)
+				return fd, sn, errnoIn(ctx, err)
 			}
 			fd.target = string(t)
 		}
@@ -147,7 +147,7 @@ func (f *FS) probe(ctx context.Context, s *slot, mut bool) (found, seen, error) 
 	if kids && !s.exists && fd.kind == KindDir && fd.hasBase {
 		cs, err := f.v.BaseChildren(ctx, fd.base)
 		if err != nil {
-			return fd, sn, errno(err)
+			return fd, sn, errnoIn(ctx, err)
 		}
 		fd.kids = make(map[string]bool, len(cs))
 		for _, c := range cs {

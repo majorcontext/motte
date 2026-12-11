@@ -191,7 +191,7 @@ func (v *VFS) resolveTo(ctx context.Context, p string, loadLast bool) (view, sys
 		if e.IsDir() && (loadLast || i < len(names)-1) {
 			t, err := v.c.Tree(ctx, e.SHA)
 			if err != nil {
-				return view{}, ioErrno(err)
+				return view{}, ioErrno(ctx, err)
 			}
 			nv.baseTree = t
 		}
@@ -355,9 +355,12 @@ func inoOf(p string) uint64 {
 	return n
 }
 
-func ioErrno(err error) syscall.Errno {
-	if errors.Is(err, store.ErrGrantRefused) {
+func ioErrno(ctx context.Context, err error) syscall.Errno {
+	switch {
+	case errors.Is(err, store.ErrGrantRefused):
 		return syscall.EACCES
+	case ctx.Err() != nil && errors.Is(err, context.Canceled):
+		return syscall.EINTR
 	}
 	return syscall.EIO
 }

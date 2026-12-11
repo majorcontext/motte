@@ -43,7 +43,7 @@ func (n *Node) Open(ctx context.Context, flags uint32) (_ fs.FileHandle, _ uint3
 	}
 	bf, err := v.openBlob(ctx, p, vw.be)
 	if err != nil {
-		return nil, 0, ioErrno(err)
+		return nil, 0, ioErrno(ctx, err)
 	}
 	return &fhandle{v: v, f: bf}, fuse.FOPEN_KEEP_CACHE, 0
 }
@@ -131,7 +131,7 @@ func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64
 	}
 	bf, err := v.openBlob(ctx, p, vw.be)
 	if err != nil {
-		return nil, ioErrno(err)
+		return nil, ioErrno(ctx, err)
 	}
 	defer bf.Close()
 	if off < 0 || off >= bf.N {

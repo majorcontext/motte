@@ -6,6 +6,7 @@
 package merged
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -90,6 +91,13 @@ const (
 	// StreamThreshold is the size from which a copy-up streams the blob with the hash check.
 	StreamThreshold = 16 << 20
 )
+
+func errnoIn(ctx context.Context, err error) error {
+	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		return syscall.EINTR
+	}
+	return errno(err)
+}
 
 func errno(err error) error {
 	var e syscall.Errno

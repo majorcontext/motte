@@ -158,7 +158,7 @@ func (n *Node) Readlink(ctx context.Context) (_ []byte, rerr syscall.Errno) {
 	}
 	b, err := n.v.c.ReadBlob(ctx, vw.be)
 	if err != nil {
-		return nil, ioErrno(err)
+		return nil, ioErrno(ctx, err)
 	}
 	return b, 0
 }
