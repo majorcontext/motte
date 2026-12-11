@@ -459,3 +459,57 @@ func TestALowerRebindEpochClearsNothing(t *testing.T) {
 		t.Errorf("a refused local rebind cleared the set: has made %d store calls, want none", n)
 	}
 }
+
+type cancelingHistory struct {
+	wrongHistory
+	cancel context.CancelFunc
+	calls  atomic.Int32
+}
+
+func (h *cancelingHistory) Object(sha gitpack.SHA) (gitpack.Type, []byte, bool) {
+	h.calls.Add(1)
+	h.cancel()
+	return gitpack.Blob, []byte("x"), gitpack.Hash(gitpack.Blob, []byte("x")) == sha
+}
+
+func TestACanceledBatchReadsNoMoreHistory(t *testing.T) {
+	t.Parallel()
+	s, st := wtServer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	h := &cancelingHistory{cancel: cancel}
+	s.History = h
+	x := gitpack.Hash(gitpack.Blob, []byte("x"))
+	names := []string{x.String(), gitpack.Hash(gitpack.Blob, []byte("y")).String(), gitpack.Hash(gitpack.Blob, []byte("z")).String()}
+	f, ok := s.getBlobs(ctx, names, 0).(failure)
+	if !ok || f.Code != CodeStoreUnavailable || !strings.Contains(f.Err, context.Canceled.Error()) {
+		t.Fatalf("getbatch of a canceled request = %+v, want the cancel error", f)
+	}
+	if n := h.calls.Load(); n != 1 {
+		t.Errorf("history reads = %d, want 1: none after the cancel", n)
+	}
+	if n := st.blobs.Load(); n != 0 {
+		t.Errorf("store reads = %d, want none", n)
+	}
+}
+
+func TestABatchCanceledAtItsLastNameAnswersTheCancelError(t *testing.T) {
+	t.Parallel()
+	x, y := []byte("x"), []byte("y")
+	for _, hit := range []bool{true, false} {
+		s, st := wtServer(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		h := &cancelingHistory{cancel: cancel}
+		s.History = h
+		name := gitpack.Hash(gitpack.Blob, x)
+		if !hit {
+			name = gitpack.Hash(gitpack.Blob, y)
+		}
+		f, ok := s.getBlobs(ctx, []string{name.String()}, 0).(failure)
+		if !ok || f.Code != CodeStoreUnavailable || !strings.Contains(f.Err, context.Canceled.Error()) {
+			t.Errorf("hit=%v: getbatch canceled at its last name = %+v, want the cancel error", hit, f)
+		}
+		if n := st.blobs.Load(); n != 0 {
+			t.Errorf("hit=%v: store reads = %d, want none", hit, n)
+		}
+	}
+}

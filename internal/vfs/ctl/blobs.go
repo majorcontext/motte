@@ -27,6 +27,9 @@ func (s *Server) getBlobs(ctx context.Context, names []string, maxSize int64) an
 	var at []int
 	r := blobReply{large: []int{}}
 	for i, sha := range shas {
+		if err := ctx.Err(); err != nil {
+			return storeFail(err)
+		}
 		f, ok := s.Cache.OpenHeld(sha)
 		if !ok {
 			if s.History != nil {
@@ -57,6 +60,9 @@ func (s *Server) getBlobs(ctx context.Context, names []string, maxSize int64) an
 		if err != nil {
 			return internal(err)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return storeFail(err)
 	}
 	if len(missing) > 0 {
 		got, err := s.Store.Blobs(ctx, missing)
