@@ -13,6 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub static STAGE_HOOK: std::sync::OnceLock<fn(&'static str)> = std::sync::OnceLock::new();
+
+pub fn stage(label: &'static str) {
+    if let Some(f) = STAGE_HOOK.get() {
+        f(label);
+    }
+}
+
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -497,8 +505,11 @@ impl CommandHelper {
         &self,
         ui: &Ui,
     ) -> Result<(WorkspaceCommandHelper, SnapshotStats, bool), CommandError> {
+        stage("k_wsh0");
         let workspace = self.load_workspace()?;
+        stage("k_ws_loaded");
         let env = self.workspace_environment(ui, &workspace)?;
+        stage("k_env");
         // Acquire the lock to ensure that the loaded repo points to the head
         // operation whose refs should be synchronized with the Git repo. This
         // prevents races with other processes during Git HEAD and refs
@@ -507,7 +518,9 @@ impl CommandHelper {
             .is_working_copy_writable()
             .then(|| env.base.lock_git_import_export(&workspace))
             .transpose()?;
+        stage("k_lock");
         let mut workspace_command = self.load_from_workspace(ui, workspace, env).await?;
+        stage("k_loaded");
         let Some(git_import_export_lock) = git_import_export_lock else {
             return Ok((workspace_command, SnapshotStats::default(), false));
         };
@@ -536,6 +549,7 @@ impl CommandHelper {
             Err(err) => return Err(err.into()),
         };
 
+        stage("k_snap_done");
         let changed = old_repo.op_id() != workspace_command.repo().op_id();
         Ok((workspace_command, stats, changed))
     }
@@ -558,9 +572,12 @@ impl CommandHelper {
         workspace: Workspace,
         mut env: WorkspaceCommandEnvironment,
     ) -> Result<WorkspaceCommandHelper, CommandError> {
+        stage("k_res0");
         let op_head =
             self.resolve_operation(ui, workspace.repo_loader(), workspace.workspace_name())?;
+        stage("k_res1");
         let repo = workspace.load_at(&op_head).await?;
+        stage("k_loadat");
         if let Err(err) = jj_frontend::revset_util::try_resolve_trunk_alias(
             repo.as_ref(),
             &env.revset_parse_context(),
@@ -589,6 +606,7 @@ impl CommandHelper {
             // loaded, and the fallback can't add new ones.
             base_env.reload_revset_expressions(&mut WorkspaceEnvironmentDiagnostics::new())?;
         }
+        stage("k_trunk");
         let may_snapshot_working_copy = self.is_working_copy_writable();
         WorkspaceCommandHelper::new(
             ui,
@@ -4327,6 +4345,7 @@ impl<'a> CliRunner<'a> {
                      accessed?",
                 )
             })?;
+        stage("k_cwd");
         let mut config_env = ConfigEnv::from_environment();
         let mut last_config_migration_descriptions = Vec::new();
         let mut migrate_config = |config: &mut StackedConfig| -> Result<(), CommandError> {
@@ -4428,10 +4447,12 @@ impl<'a> CliRunner<'a> {
             warn_if_args_mismatch(ui, &self.app, &config, &args_os, &string_args)?;
         }
 
+        stage("k_config");
         let settings = UserSettings::from_config_and_home_dir(
             config,
             config_env.home_dir().map(ToOwned::to_owned),
         )?;
+        stage("k_settings");
         let command_helper_data = CommandHelperData {
             app: self.app,
             cwd,
@@ -4462,7 +4483,9 @@ impl<'a> CliRunner<'a> {
                     };
                     Box::new(AsyncCliDispatchFn(f))
                 });
+        stage("k_dispatch0");
         let result = dispatch.call(ui, &command_helper).await;
+        stage("k_dispatch1");
         park(command_helper);
         result
     }
@@ -4476,6 +4499,7 @@ impl<'a> CliRunner<'a> {
     #[instrument(skip_all)]
     pub fn run_with(mut self, args_os: Vec<OsString>, cwd: io::Result<PathBuf>) -> u8 {
         // Tell crossterm to ignore NO_COLOR (we check it ourselves)
+        stage("k_run_with");
         crossterm::style::force_color_output(true);
         let config = config_from_environment(self.config_layers.drain(..));
         // Set up ui assuming the default config has no conditional variables.
@@ -4485,8 +4509,10 @@ impl<'a> CliRunner<'a> {
         let result = self
             .run_internal(&mut ui, config, args_os, cwd)
             .block_on();
+        stage("k_run_done");
         let exit_code = handle_command_result(&mut ui, result);
         ui.finalize_pager();
+        stage("k_end");
         exit_code
     }
 }

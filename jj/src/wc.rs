@@ -1115,12 +1115,16 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
     ) -> Result<(MergedTree, SnapshotStats), SnapshotError> {
         let mut op = crate::trace::span("jj.snapshot");
         let t_all = Instant::now();
+        crate::resident::stamp("w_start");
         syncfs(self.mount()).map_err(|e| snap_err("syncfs on the mount failed", e))?;
+        crate::resident::stamp("w_sync");
         let last = settled::Settled::load(&self.state_path, &self.st.mount);
+        crate::resident::stamp("w_state");
         let folds = last.as_ref().is_some_and(|l| l.fold && !l.token.is_empty());
         if !folds
             && let Some(unchanged) = self.unchanged_since_last(options, last.as_ref(), &mut op)
         {
+            crate::resident::stamp("w_unchanged");
             return Ok(unchanged);
         }
         let skip = skip::skip_roots(
@@ -1132,11 +1136,13 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
             last.as_ref().map_or(&[][..], |l| &l.roots),
         )
         .await?;
+        crate::resident::stamp("w_skip");
         let since = self.fold_since(options, last.as_ref(), &skip);
         let mut reply = dirty_timed(&self.ctl, &skip, since, &mut op)?;
         if let Some(unchanged) = self.folded_unchanged(options, last.as_ref(), &reply, &mut op) {
             return Ok(unchanged);
         }
+        crate::resident::stamp("w_dirty");
         if reply.unchanged {
             reply = dirty_timed(&self.ctl, &skip, None, &mut op)?;
         }
