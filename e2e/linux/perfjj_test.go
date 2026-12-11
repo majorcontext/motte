@@ -198,20 +198,57 @@ func TestPerfJJSnapshotCommandsOverARealDaemon(t *testing.T) {
 
 	const dirCount, perDir = 20, 100
 	var objs []gitpack.Object
-	var dirs []store.Entry
-	for d := range dirCount {
-		var files []store.Entry
-		for f := range perDir {
-			blob := put(t, &objs, gitpack.Blob, []byte(fmt.Sprintf("file %d %d\n", d, f)))
-			files = append(files, store.Entry{Name: fmt.Sprintf("f%03d", f), Mode: 0o100644, SHA: blob})
+	seen := map[gitpack.SHA]bool{}
+	putOnce := func(typ gitpack.Type, data []byte) gitpack.SHA {
+		h := gitpack.Hash(typ, data)
+		if !seen[h] {
+			seen[h] = true
+			objs = append(objs, gitpack.Object{Type: typ, Data: data})
 		}
-		sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
-		sub := put(t, &objs, gitpack.Tree, store.EncodeTree(files))
-		dirs = append(dirs, store.Entry{Name: fmt.Sprintf("d%02d", d), Mode: 0o40000, SHA: sub})
+		return h
 	}
-	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Name < dirs[j].Name })
-	root := put(t, &objs, gitpack.Tree, store.EncodeTree(dirs))
-	base := put(t, &objs, gitpack.Commit, []byte(fmt.Sprintf("tree %s\nauthor a <a@x> 1700000000 +0000\ncommitter a <a@x> 1700000000 +0000\n\nm\n", root)))
+	all := make([][]store.Entry, dirCount)
+	for d := range dirCount {
+		for f := range perDir {
+			blob := putOnce(gitpack.Blob, []byte(fmt.Sprintf("file %d %d\n", d, f)))
+			all[d] = append(all[d], store.Entry{Name: fmt.Sprintf("f%03d", f), Mode: 0o100644, SHA: blob})
+		}
+	}
+	tree := func() gitpack.SHA {
+		var dirs []store.Entry
+		for d := range dirCount {
+			sub := putOnce(gitpack.Tree, store.EncodeTree(all[d]))
+			dirs = append(dirs, store.Entry{Name: fmt.Sprintf("d%02d", d), Mode: 0o40000, SHA: sub})
+		}
+		sort.Slice(dirs, func(i, j int) bool { return dirs[i].Name < dirs[j].Name })
+		return putOnce(gitpack.Tree, store.EncodeTree(dirs))
+	}
+	var commits []gitpack.SHA
+	commit := func(parent string, msg string) {
+		body := fmt.Sprintf("tree %s\n", tree())
+		if parent != "" {
+			body += "parent " + parent + "\n"
+		}
+		ts := 1700000000 + len(commits)
+		body += fmt.Sprintf("author a <a@x> %d +0000\ncommitter a <a@x> %d +0000\n\n%s\n", ts, ts, msg)
+		commits = append(commits, putOnce(gitpack.Commit, []byte(body)))
+	}
+	commit("", "m")
+	for i := 1; i <= 60; i++ {
+		for f := range 5 {
+			all[10][f].SHA = putOnce(gitpack.Blob, []byte(fmt.Sprintf("rev %d %d\n", i, f)))
+		}
+		if i == 30 {
+			for d, n := range map[int]int{11: 100, 12: 100, 13: 50} {
+				for f := range n {
+					all[d][f].SHA = putOnce(gitpack.Blob, []byte(fmt.Sprintf("big %d %d\n", d, f)))
+				}
+			}
+		}
+		commit(commits[i-1].String(), fmt.Sprintf("change %d", i))
+	}
+	base := commits[len(commits)-1]
+	oldCommit, bigCommit := commits[1].String(), commits[30].String()
 	mustf(t, st.PutObjects(t.Context(), objs), "put the base")
 
 	tmp, err := os.MkdirTemp("", "perfjj")
@@ -343,54 +380,90 @@ func TestPerfJJSnapshotCommandsOverARealDaemon(t *testing.T) {
 	}
 	say("PutObjects of 14 small blobs to the store over HTTP, the part of a putbatch of the daemon that leaves the node: p50 %v p90 %v", percentile(puts, 0.5).Round(10*time.Microsecond), percentile(puts, 0.9).Round(10*time.Microsecond))
 	dirtyRound := 0
-	dirty := func() {
+	_ = func() {
 		dirtyRound++
 		for f := range 10 {
 			p := filepath.Join(ws, "d00", fmt.Sprintf("f%03d", f))
 			mustf(t, os.WriteFile(p, []byte(fmt.Sprintf("dirty %d %d\n", dirtyRound, f)), 0o644), "dirty a file")
 		}
 	}
-	say("%-8s %-6s %-7s %9s %9s  daemon requests per command (count, mean ms)", "command", "mode", "tree", "p50", "p90")
-	for _, args := range [][]string{{"log", "--no-graph", "-T", "commit_id"}, {"log", "--ignore-working-copy", "--no-graph", "-T", "commit_id"}, {"status"}, {"diff", "--stat"}} {
-		for _, treeState := range []string{"clean", "dirty10"} {
-			for _, served := range []bool{false, true} {
-				for f := range 10 {
-					p := filepath.Join(ws, "d00", fmt.Sprintf("f%03d", f))
-					mustf(t, os.WriteFile(p, []byte(fmt.Sprintf("file 0 %d\n", f)), 0o644), "restore a file")
+	serverDirs := map[string]string{}
+	for _, k := range []string{"off", "on"} {
+		d := filepath.Join(tmp, "servers-"+k)
+		mustf(t, os.Mkdir(d, 0o700), "server dir")
+		serverDirs[k] = d
+		t.Cleanup(func() {
+			pids, _ := filepath.Glob(filepath.Join(d, "*.pid"))
+			for _, p := range pids {
+				var pid int
+				if b, err := os.ReadFile(p); err == nil {
+					fmt.Sscan(string(b), &pid)
 				}
-				runJJ(false, "status")
-				runJJ(served, args...)
-				before := px.snapshot()
-				servedBefore := servedCount(servers)
-				var walls []time.Duration
-				for range runs {
-					if treeState == "dirty10" {
-						dirty()
-					}
-					start := time.Now()
-					runJJ(served, args...)
-					walls = append(walls, time.Since(start))
+				if pid > 0 {
+					_ = syscall.Kill(pid, syscall.SIGTERM)
 				}
-				after := px.snapshot()
-				if served && servedCount(servers)-servedBefore < runs {
-					t.Fatalf("the server ran %d of %d commands of %v", servedCount(servers)-servedBefore, runs, args)
-				}
-				mode := "local"
-				if served {
-					mode = "served"
-				}
-				var ops []string
-				for k, v := range after {
-					n := v.n - before[k].n
-					if n == 0 {
-						continue
-					}
-					mean := float64((v.total - before[k].total).Microseconds()) / float64(n) / 1000
-					ops = append(ops, fmt.Sprintf("%s %.1f %.2f", k, float64(n)/runs, mean))
-				}
-				sort.Strings(ops)
-				say("%-8s %-6s %-7s %9v %9v  %s", strings.Join(args[:min(len(args), 2)], " "), mode, treeState, percentile(walls, 0.5).Round(10*time.Microsecond), percentile(walls, 0.9).Round(10*time.Microsecond), strings.Join(ops, "; "))
 			}
+		})
+	}
+	runKeep := func(keep string, served bool, args ...string) {
+		t.Helper()
+		full := append(append([]string(nil), args...), "--color=never")
+		c := testcount.Command(t, jj, full...)
+		c.Dir = ws
+		c.Env = append(os.Environ(), "JJ_CONFIG="+cfg, "MOTTE_JJ_SERVER=off", "MOTTE_JJ_KEEP="+keep)
+		if served {
+			c.Env = append(c.Env, "MOTTE_JJ_SERVER=eager", "MOTTE_JJ_SERVER_DIR="+serverDirs[keep], "MOTTE_JJ_SERVER_IDLE_SECS=600")
+		}
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("jj %v: %v\n%s", args, err, out)
+		}
+	}
+	var oldPaths []string
+	for f := range 100 {
+		oldPaths = append(oldPaths, fmt.Sprintf("d00/f%03d", f))
+	}
+	say("%-10s %-4s %4s %9s %9s %9s  daemon requests per command (count)", "command", "keep", "n", "p25", "p50", "p90")
+	cmds := []struct {
+		name string
+		args []string
+	}{
+		{"log-p-50", []string{"log", "-p", "--no-graph", "-r", "ancestors(@-, 50)"}},
+		{"diff-big", []string{"diff", "-r", bigCommit, "--git"}},
+		{"file-show", append([]string{"file", "show", "-r", oldCommit}, oldPaths...)},
+		{"show-big", []string{"show", bigCommit, "--git"}},
+	}
+	const pairs = 60
+	for _, cmd := range cmds {
+		runKeep("off", true, "status")
+		runKeep("off", true, cmd.args...)
+		runKeep("on", true, cmd.args...)
+		walls := map[string][]time.Duration{}
+		counts := map[string]map[string]int{"off": {}, "on": {}}
+		for i := range pairs {
+			order := []string{"off", "on"}
+			if i%2 == 1 {
+				order = []string{"on", "off"}
+			}
+			for _, keep := range order {
+				before := px.snapshot()
+				start := time.Now()
+				runKeep(keep, true, cmd.args...)
+				walls[keep] = append(walls[keep], time.Since(start))
+				for k, v := range px.snapshot() {
+					counts[keep][k] += v.n - before[k].n
+				}
+			}
+		}
+		for _, keep := range []string{"off", "on"} {
+			var ops []string
+			for k, n := range counts[keep] {
+				if n > 0 {
+					ops = append(ops, fmt.Sprintf("%s %.1f", k, float64(n)/pairs))
+				}
+			}
+			sort.Strings(ops)
+			w := walls[keep]
+			say("%-10s %-4s %4d %9v %9v %9v  %s", cmd.name, keep, len(w), percentile(w, 0.25).Round(10*time.Microsecond), percentile(w, 0.5).Round(10*time.Microsecond), percentile(w, 0.9).Round(10*time.Microsecond), strings.Join(ops, "; "))
 		}
 	}
 	if path := os.Getenv("GITHUB_STEP_SUMMARY"); path != "" {
