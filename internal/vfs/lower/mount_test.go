@@ -95,10 +95,31 @@ func TestAMountPointIsNeverLookedUpItself(t *testing.T) {
 
 func TestAMountWithoutAListedIDIsAnError(t *testing.T) {
 	t.Parallel()
-	if _, err := requireMountID(func(string) (string, bool) { return "", false }, "/x"); err == nil {
+	if _, err := requireMountID(func(string) (mountRef, bool) { return mountRef{}, false }, "/x"); err == nil {
 		t.Fatal("a mount that mountinfo does not list has no error")
 	}
-	if id, err := requireMountID(func(string) (string, bool) { return "7", true }, "/x"); err != nil || id != "7" {
-		t.Fatalf("requireMountID = %q, %v, want 7", id, err)
+	if r, err := requireMountID(func(string) (mountRef, bool) { return mountRef{id: "7"}, true }, "/x"); err != nil || r.id != "7" {
+		t.Fatalf("requireMountID = %+v, %v, want 7", r, err)
+	}
+}
+
+const reusedIDInfo = `36 25 0:30 / /srv/other rw - tmpfs tmpfs rw
+422 25 0:51 / /srv/mnt ro,nosuid - fuse motte-vfs ro
+`
+
+func TestAMountThatReusedTheIDOfAnEndedMountIsNotThatMount(t *testing.T) {
+	t.Parallel()
+	ours, ok := mountRefIn(reusedIDInfo, "/srv/mnt")
+	if !ok || ours.id != "422" || !ours.listedIn(reusedIDInfo) {
+		t.Fatalf("mountRefIn = %+v, %v", ours, ok)
+	}
+	for name, info := range map[string]string{
+		"same ID at another path": "422 25 0:51 / /srv/elsewhere ro - fuse motte-vfs ro\n",
+		"same ID, another device": "422 25 0:77 / /srv/mnt ro - fuse motte-vfs ro\n",
+		"our line gone":           "36 25 0:30 / /srv/mnt rw - tmpfs tmpfs rw\n",
+	} {
+		if ours.listedIn(info) {
+			t.Errorf("%s: the mount is reported as still listed", name)
+		}
 	}
 }

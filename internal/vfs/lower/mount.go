@@ -206,39 +206,50 @@ var ErrMountPathForm = errors.New("vfs: the mount point has a dot-dot component 
 
 var ErrMountSymlink = errors.New("vfs: the mount point is a symbolic link")
 
-func requireMountID(lookup func(string) (string, bool), mnt string) (string, error) {
-	id, ok := lookup(mnt)
-	if !ok {
-		return "", fmt.Errorf("vfs: no mount is listed at %s after the mount", mnt)
-	}
-	return id, nil
+// mountRef names a mount by what mountinfo says of it. The mount ID alone is not an identity: the kernel gives the ID
+// of an unmounted mount to the next mount, which another server of this process can make at once.
+type mountRef struct {
+	id, dev, point string
 }
 
-func mountIDAt(mnt string) (string, bool) {
-	info, err := os.ReadFile("/proc/self/mountinfo")
-	if err != nil {
-		return "", false
+func requireMountID(lookup func(string) (mountRef, bool), mnt string) (mountRef, error) {
+	r, ok := lookup(mnt)
+	if !ok {
+		return mountRef{}, fmt.Errorf("vfs: no mount is listed at %s after the mount", mnt)
 	}
-	want, id := mountPoint(mnt), ""
-	for _, line := range strings.Split(string(info), "\n") {
-		if f := strings.Fields(line); len(f) > 4 && mountinfoPath.Replace(f[4]) == want {
-			id = f[0]
+	return r, nil
+}
+
+func mountRefIn(info, point string) (mountRef, bool) {
+	var r mountRef
+	for _, line := range strings.Split(info, "\n") {
+		if f := strings.Fields(line); len(f) > 4 && mountinfoPath.Replace(f[4]) == point {
+			r = mountRef{id: f[0], dev: f[2], point: point}
 		}
 	}
-	return id, id != ""
+	return r, r.id != ""
 }
 
-func mountListed(id string) bool {
-	info, err := os.ReadFile("/proc/self/mountinfo")
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(string(info), "\n") {
-		if f := strings.Fields(line); len(f) > 0 && f[0] == id {
+func (r mountRef) listedIn(info string) bool {
+	for _, line := range strings.Split(info, "\n") {
+		if f := strings.Fields(line); len(f) > 4 && f[0] == r.id && f[2] == r.dev && mountinfoPath.Replace(f[4]) == r.point {
 			return true
 		}
 	}
 	return false
+}
+
+func mountIDAt(mnt string) (mountRef, bool) {
+	info, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return mountRef{}, false
+	}
+	return mountRefIn(string(info), mountPoint(mnt))
+}
+
+func mountListed(r mountRef) bool {
+	info, err := os.ReadFile("/proc/self/mountinfo")
+	return err == nil && r.listedIn(string(info))
 }
 
 var mountinfoPath = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)

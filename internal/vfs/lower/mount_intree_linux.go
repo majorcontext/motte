@@ -35,7 +35,7 @@ type Intree struct {
 	run   *serving
 	ended error
 
-	id        string
+	ref       mountRef
 	unmounted bool
 	attached  atomic.Int32
 }
@@ -78,7 +78,7 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 		unix.Close(fd)
 		return nil, err
 	}
-	id, err := requireMountID(mountIDAt, mnt)
+	ref, err := requireMountID(mountIDAt, mnt)
 	if err != nil {
 		unix.Close(fd)
 		return nil, errors.Join(err, syscall.Unmount(mnt, syscall.MNT_DETACH))
@@ -88,7 +88,7 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 		unix.Close(fd)
 		return nil, errors.Join(err, syscall.Unmount(mnt, syscall.MNT_DETACH))
 	}
-	m := &Intree{mnt: mnt, mopt: mopt, fsys: fsys, srv: srv, id: id}
+	m := &Intree{mnt: mnt, mopt: mopt, fsys: fsys, srv: srv, ref: ref}
 	m.serve()
 	if err := fuse.DisablePoll(mnt); err != nil {
 		return nil, errors.Join(err, m.Unmount())
@@ -153,8 +153,8 @@ func (m *Intree) Wait() error {
 			if errors.Is(run.err, fuse.ErrQuiesced) {
 				return nil
 			}
-			if run.err == nil && !m.unmountedByUs() && m.id != "" && mountListed(m.id) {
-				return fmt.Errorf("vfs: the connection ended and the mount %s stays at %s: %w", m.id, m.mnt, fuse.ErrDisconnected)
+			if run.err == nil && !m.unmountedByUs() && m.ref.id != "" && mountListed(m.ref) {
+				return fmt.Errorf("vfs: the connection ended and the mount %s stays at %s: %w", m.ref.id, m.mnt, fuse.ErrDisconnected)
 			}
 			return run.err
 		}
