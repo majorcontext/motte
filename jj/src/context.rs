@@ -104,7 +104,8 @@ impl CommandContext {
         let _ = self.counts.flushed.set(lines);
     }
 
-    /// The lines of the flushed file that the command read, or `None` when it did not read it.
+    /// The length of the flushed file in lines of 129 bytes, rounded up, when the command first asked
+    /// about it, or `None` when it did not.
     pub fn flushed_lines(&self) -> Option<u64> {
         self.counts.flushed.get().copied()
     }

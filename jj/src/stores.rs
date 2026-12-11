@@ -1489,11 +1489,17 @@ pub fn put_ops(
         .open(repo_path.join(FLUSHED_FILE))
         .and_then(|mut f| std::io::Write::write_all(&mut f, sent.as_bytes()))
         .map_err(|e| StoreError::Local(format!("cannot list the uploaded operations: {e}")))?;
-    with_flushed(ctl.context(), repo_path, |state| {
-        state.appended.push('\n');
-        state.appended.push_str(&sent);
-    });
+    note_appended(ctl.context(), repo_path, &sent);
     Ok(())
+}
+
+/// Notes the lines that this command appended to the flushed file. A lookup tries them before the
+/// operations that the command wrote, because an operation that it wrote and then uploaded is listed.
+fn note_appended(ctx: &CommandContext, repo_path: &Path, lines: &str) {
+    with_flushed(ctx, repo_path, |state| {
+        state.appended.push('\n');
+        state.appended.push_str(lines);
+    });
 }
 
 /// Stores the shallow roots in use at op log head `head` as a "views" object named after the head
@@ -1724,6 +1730,16 @@ mod restore_list_tests {
         std::fs::write(dir.path().join(FLUSHED_FILE), "a\n").unwrap();
         note_written(&ctx, dir.path(), "a");
         assert!(!is_flushed(&ctx, dir.path(), "a"));
+    }
+
+    #[test]
+    fn an_operation_that_the_command_wrote_and_then_uploaded_is_flushed() {
+        let (ctx, _guard) = crate::context::begin();
+        let dir = tempfile::tempdir().unwrap();
+        note_written(&ctx, dir.path(), "a");
+        assert!(!is_flushed(&ctx, dir.path(), "a"));
+        note_appended(&ctx, dir.path(), "a\n");
+        assert!(is_flushed(&ctx, dir.path(), "a"));
     }
 
     #[test]
