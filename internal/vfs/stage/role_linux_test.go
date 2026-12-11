@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -51,19 +52,31 @@ func runRole(role, dir string) int {
 			}
 		}
 		stage.PauseBeforeLink(func() {})
-		for i, restore := range []func(){stage.ForceTmpfile(unix.EACCES), stage.ForceLink(unix.EPERM)} {
+		for i, row := range []struct {
+			open       func(int) (int, error)
+			wantLinked int32
+		}{
+			{func(int) (int, error) { return -1, unix.EACCES }, 0},
+			{func(int) (int, error) { return unix.MemfdCreate("guard", unix.MFD_CLOEXEC) }, 1},
+		} {
+			var linked atomic.Int32
+			restore := stage.ForceInode(row.open, unix.EPERM, &linked)
 			forced := filepath.Join(dir, fmt.Sprint("f", i))
 			if err := os.Mkdir(forced, 0o700); err != nil || os.Chmod(forced, 0o700) != nil {
 				fmt.Fprintln(os.Stderr, err)
 				return 1
 			}
 			st, err := newStage(forced)
+			restore()
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "forced failure", i, err)
 				return 1
 			}
 			st.Abort()
-			restore()
+			if linked.Load() != row.wantLinked {
+				fmt.Fprintln(os.Stderr, "forced failure", i, "reached the link", linked.Load(), "times, want", row.wantLinked)
+				return 1
+			}
 		}
 		stage.ForceTmpfile(unix.ENOTSUP)
 		stage.ForceNoReplaceUnsupported()
@@ -149,12 +162,12 @@ func TestTwoStagersRacingToMakeTheGuardUnderARestrictiveUmaskShareOnePrivateGuar
 
 func tmpfileAvailable(t *testing.T, dir string) bool {
 	t.Helper()
-	d, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	d, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unix.Close(d)
-	fd, err := unix.Openat(d, ".", unix.O_TMPFILE|unix.O_RDWR, 0o600)
+	fd, err := unix.Openat(d, ".", unix.O_TMPFILE|unix.O_RDWR|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return false
 	}

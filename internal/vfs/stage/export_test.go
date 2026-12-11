@@ -2,7 +2,11 @@
 
 package stage
 
-import "golang.org/x/sys/unix"
+import (
+	"sync/atomic"
+
+	"golang.org/x/sys/unix"
+)
 
 func ForceTmpfile(err error) (restore func()) {
 	old := tmpfile
@@ -10,10 +14,14 @@ func ForceTmpfile(err error) (restore func()) {
 	return func() { tmpfile = old }
 }
 
-func ForceLink(err error) (restore func()) {
-	old := linkat
-	linkat = func(int, string, int, string, int) error { return err }
-	return func() { linkat = old }
+func ForceInode(open func(int) (int, error), linkErr error, linked *atomic.Int32) (restore func()) {
+	oldTmp, oldLink := tmpfile, linkat
+	tmpfile = open
+	linkat = func(int, string, int, string, int) error {
+		linked.Add(1)
+		return linkErr
+	}
+	return func() { tmpfile, linkat = oldTmp, oldLink }
 }
 
 func PauseBeforeLink(f func()) { beforeLink = f }
