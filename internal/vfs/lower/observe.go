@@ -137,6 +137,7 @@ type statsState struct {
 	ms        mountStats
 	calls     *tel.CallStats
 	firstRead atomic.Bool
+	sketch    readSketch
 	published time.Time
 	shareMu   sync.Mutex
 	lastShare [7]uint64

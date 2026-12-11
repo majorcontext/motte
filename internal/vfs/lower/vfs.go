@@ -138,6 +138,7 @@ func (v *VFS) Close() {
 		v.prefetchWG.Wait()
 	}
 	v.emitStats(true)
+	v.emitSketch()
 	if r, ok := v.nodeLog.(interface{ Release() error }); ok && v.logHandedOff.Load() {
 		_ = r.Release()
 	} else if v.nodeLog != nil {
@@ -267,7 +268,11 @@ func (v *VFS) walkFiles(t *store.Tree, yield func(store.Entry) bool) bool {
 // openBlob opens the blob of the entry e at the base path p. The first open of a file fetches the small blobs of its
 // neighbours with it, so that a transport that opens the files of a directory pays one round trip, not one for each.
 func (v *VFS) openBlob(ctx context.Context, p string, e store.Entry) (store.BlobFile, error) {
-	return v.c.Open(ctx, e, v.readAhead(p))
+	bf, err := v.c.Open(ctx, e, v.readAhead(p))
+	if err == nil {
+		v.noteRead(e.SHA)
+	}
+	return bf, err
 }
 
 // readAhead yields blobs worth fetching with the one at p: all files under the highest ancestor
