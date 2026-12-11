@@ -302,3 +302,30 @@ fn two_served_commands_see_a_write_between_them() {
     assert_eq!(show(&f, &ws), (0, "written\n".to_owned()));
     assert_eq!(served(&f), 2);
 }
+
+#[test]
+fn a_served_command_line_that_a_parser_rejects_or_answers_leaves_nothing_for_the_next() {
+    use std::os::unix::process::CommandExt as _;
+    let (f, ws) = workspace();
+    let good: &[&str] = &["log", "-r", "@", "--no-graph", "-T", "description"];
+    let forms: [(&str, &[&str]); 9] = [
+        ("jj", good),
+        ("jj", &["status", "--help"]),
+        ("jj", good),
+        ("jj", &["log", "--no-graph", "--bad-flag"]),
+        ("other", &["log", "--no-graph", "--bad-flag"]),
+        ("jj", good),
+        ("jj", &["show", "-h"]),
+        ("other", &["diff", "--stat", "--bad-flag"]),
+        ("jj", good),
+    ];
+    for (n, (name, args)) in forms.into_iter().enumerate() {
+        let mut served_cmd = through_server(&f, &ws, args, &[]);
+        served_cmd.arg0(name);
+        let mut plain = f.command(&ws.mount, args, &[("MOTTE_JJ_SERVER", "off")]);
+        plain.arg0(name);
+        let answer = run(served_cmd);
+        assert_eq!(served(&f), n as u64 + 1, "{args:?} did not use the server");
+        assert_eq!(answer, run(plain), "{name} {args:?}");
+    }
+}

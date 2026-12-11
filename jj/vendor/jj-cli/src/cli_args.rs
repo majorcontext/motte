@@ -1,4 +1,4 @@
-// Modified: this file lets one process run more than one command.
+// Modified: this file lets one process run more than one command, and builds each of its three command line parsers once.
 // Copyright 2026 The Jujutsu Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -237,11 +237,14 @@ fn resolve_default_command(
         return Ok(string_args);
     }
 
-    let app_clone = app
-        .clone()
-        .allow_external_subcommands(true)
-        .ignore_errors(true);
-    let matches = app_clone.try_get_matches_from(&string_args).ok();
+    static SLOT: BuiltApp = BuiltApp::new();
+    let matches = SLOT
+        .parse(
+            app,
+            |a| a.allow_external_subcommands(true).ignore_errors(true),
+            &string_args,
+        )
+        .ok();
 
     if let Some(matches) = matches
         && matches.subcommand_name().is_none()
@@ -411,27 +414,86 @@ fn resolve_aliases(
     }
 }
 
+/// Building the parser for each parse of a command costs about 0.5 ms; a resident server runs every command
+/// with the same application, so the parser of the first one is kept. An application that differs in name,
+/// version, description, subcommands or arguments gets a fresh parser. The name that clap prints is the
+/// program name of the current command.
+pub struct BuiltApp(std::sync::OnceLock<(Fingerprint, std::sync::Mutex<Command>)>);
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct Fingerprint(u64);
+
+impl Fingerprint {
+    fn of(app: &Command) -> Self {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::hash::DefaultHasher::new();
+        app.get_name().hash(&mut h);
+        app.get_version().hash(&mut h);
+        app.get_about().map(ToString::to_string).hash(&mut h);
+        for sub in app.get_subcommands() {
+            sub.get_name().hash(&mut h);
+        }
+        for arg in app.get_arguments() {
+            arg.get_id().hash(&mut h);
+        }
+        Self(h.finish())
+    }
+}
+
+impl BuiltApp {
+    pub const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    pub fn parse(
+        &self,
+        app: &Command,
+        derive: impl Fn(Command) -> Command,
+        args: &[String],
+    ) -> Result<ArgMatches, clap::Error> {
+        let print = Fingerprint::of(app);
+        let (kept_print, kept) = self
+            .0
+            .get_or_init(|| (print, std::sync::Mutex::new(derive(app.clone()))));
+        if *kept_print != print {
+            return derive(app.clone()).try_get_matches_from(args);
+        }
+        let mut built = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(name) = args
+            .first()
+            .and_then(|a| std::path::Path::new(a).file_name()?.to_str())
+        {
+            built.set_bin_name(name);
+        }
+        built.try_get_matches_from_mut(args)
+    }
+}
+
 /// Parse args that must be interpreted early, e.g. before printing help.
 pub(crate) fn parse_early_args(
     app: &Command,
     args: &[String],
 ) -> Result<(EarlyArgs, Vec<ConfigLayer>), CommandError> {
     // ignore_errors() bypasses errors like missing subcommand
-    let early_matches = app
-        .clone()
-        .disable_version_flag(true)
-        // Do not emit DisplayHelp error
-        .disable_help_flag(true)
-        // Do not stop parsing at -h/--help
-        .arg(
-            clap::Arg::new("help")
-                .short('h')
-                .long("help")
-                .global(true)
-                .action(ArgAction::Count),
-        )
-        .ignore_errors(true)
-        .try_get_matches_from(args)?;
+    static SLOT: BuiltApp = BuiltApp::new();
+    let early_matches = SLOT.parse(
+        app,
+        |a| {
+            a.disable_version_flag(true)
+                // Do not emit DisplayHelp error
+                .disable_help_flag(true)
+                // Do not stop parsing at -h/--help
+                .arg(
+                    clap::Arg::new("help")
+                        .short('h')
+                        .long("help")
+                        .global(true)
+                        .action(ArgAction::Count),
+                )
+                .ignore_errors(true)
+        },
+        args,
+    )?;
     let args = EarlyArgs::from_arg_matches(&early_matches).unwrap();
 
     let mut config_layers = parse_config_args(&args.merged_config_args(&early_matches))?;
@@ -511,11 +573,12 @@ pub(crate) fn parse_args(
     app: &Command,
     string_args: &[String],
 ) -> Result<(ArgMatches, Args), clap::Error> {
-    let matches = app
-        .clone()
-        .arg_required_else_help(true)
-        .subcommand_required(true)
-        .try_get_matches_from(string_args)?;
+    static SLOT: BuiltApp = BuiltApp::new();
+    let matches = SLOT.parse(
+        app,
+        |a| a.arg_required_else_help(true).subcommand_required(true),
+        string_args,
+    )?;
     let args = Args::from_arg_matches(&matches).unwrap();
     Ok((matches, args))
 }
