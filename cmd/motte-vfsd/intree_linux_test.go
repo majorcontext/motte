@@ -66,8 +66,8 @@ func TestAStartThatFailsAbortsOnlyItsOwnStage(t *testing.T) {
 	}
 	defer second.Close()
 	dropCtl(nil, nil)
-	dropCtl(first.Listener, first)
-	if names, _ := filepath.Glob(filepath.Join(dir, ".s.*")); len(names) != 1 {
+	dropCtl(first.UnixListener, first)
+	if names, _ := filepath.Glob(filepath.Join(dir, ".c.*")); len(names) != 1 {
 		t.Fatalf("staged names after the drop: %v, want only the second", names)
 	}
 	if err := second.Commit(); err != nil {
@@ -75,16 +75,39 @@ func TestAStartThatFailsAbortsOnlyItsOwnStage(t *testing.T) {
 	}
 }
 
-func TestTheStagingLimitAppliesOnlyToATakeover(t *testing.T) {
+func TestTheCtlStagingLimitAppliesOnlyToATakeover(t *testing.T) {
 	t.Parallel()
-	long := "/" + strings.Repeat("d", 90) + "/ctl.sock"
-	if err := checkCtlPath(long, false); err != nil {
+	ctlPath := "/" + strings.Repeat("d", 90) + "/ctl.sock"
+	short := "/run/m/handoff.sock"
+	if err := checkTakeoverPaths(ctlPath, short, false); err != nil {
 		t.Fatalf("a start without takeover refused for a stage it never makes: %v", err)
 	}
-	if err := checkCtlPath(long, true); err == nil {
-		t.Fatal("a takeover start with no room for its stage was accepted")
+	if err := checkTakeoverPaths(ctlPath, short, true); err == nil {
+		t.Fatal("a takeover start with no room for its ctl stage was accepted")
 	}
-	if err := checkCtlPath("/"+strings.Repeat("d", 108)+"/c", false); err == nil {
-		t.Fatal("a live path over the socket name limit was accepted")
+}
+
+func TestThePathsAreCheckedBeforeAnyStartOfEveryKind(t *testing.T) {
+	t.Parallel()
+	leaf := func(parent string, total int) string { return parent + strings.Repeat("b", total-len(parent)) }
+	for _, takeover := range []bool{false, true} {
+		for name, c := range map[string]struct {
+			ctl, handoff string
+			ok           bool
+		}{
+			"handoff 107 bytes":            {"/run/m/c", leaf("/run/m/", 107), true},
+			"handoff 108 bytes":            {"/run/m/c", leaf("/run/m/", 108), false},
+			"ctl 107 bytes":                {leaf("/run/m/", 107), "/run/m/h", true},
+			"ctl 108 bytes":                {leaf("/run/m/", 108), "/run/m/h", false},
+			"handoff parent 88 with slash": {"/run/m/c", "/" + strings.Repeat("d", 86) + "/h", true},
+			"handoff parent 89 with slash": {"/run/m/c", "/" + strings.Repeat("d", 87) + "/h", false},
+			"handoff abstract":             {"/run/m/c", "@handoff", false},
+			"ctl abstract":                 {"@ctl", "/run/m/h", false},
+			"handoff dot slash at":         {"/run/m/c", "./@handoff", true},
+		} {
+			if err := checkTakeoverPaths(c.ctl, c.handoff, takeover); (err == nil) != c.ok {
+				t.Errorf("%s, takeover %v: %v, want ok %v", name, takeover, err, c.ok)
+			}
+		}
 	}
 }

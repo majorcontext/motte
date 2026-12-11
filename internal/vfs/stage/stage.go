@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	NameLen   = len(".s.") + 16
-	MaxPath   = 107
+	nameLen   = len(".c.") + 16
+	maxPath   = 107
 	nameTries = 4
 )
 
@@ -23,18 +23,31 @@ const (
 // dot dot, so a cleaned parent can name another directory than path does.
 func ParentOf(path string) string { return path[:strings.LastIndex(path, "/")+1] }
 
-// CheckPath refuses a socket path that does not fit a unix socket name.
+func checkAbstract(what, path string) error {
+	if strings.HasPrefix(path, "@") {
+		return fmt.Errorf("stage: the %s path %s starts with @, which Go dials as an abstract address; write ./%s for a file", what, path, path)
+	}
+	return nil
+}
+
+// CheckPath refuses a socket path that does not fit a unix socket name or that names an abstract address.
 func CheckPath(what, path string) error {
-	if len(path) > MaxPath {
-		return fmt.Errorf("stage: the %s path %s has %d bytes, a unix socket name holds %d", what, path, len(path), MaxPath)
+	if err := checkAbstract(what, path); err != nil {
+		return err
+	}
+	if len(path) > maxPath {
+		return fmt.Errorf("stage: the %s path %s has %d bytes, a unix socket name holds %d", what, path, len(path), maxPath)
 	}
 	return nil
 }
 
 // CheckStagePath refuses a socket whose parent leaves no room for the staging name beside it.
 func CheckStagePath(what, path string) error {
-	if n := len(ParentOf(path)) + NameLen; n > MaxPath {
-		return fmt.Errorf("stage: the staging socket for the %s beside %s needs %d bytes, a unix socket name holds %d", what, path, n, MaxPath)
+	if err := checkAbstract(what, path); err != nil {
+		return err
+	}
+	if n := len(ParentOf(path)) + nameLen; n > maxPath {
+		return fmt.Errorf("stage: the staging socket for the %s beside %s needs %d bytes, a unix socket name holds %d", what, path, n, maxPath)
 	}
 	return nil
 }
@@ -44,7 +57,7 @@ func CheckStagePath(what, path string) error {
 // connect never finds the path missing. Only a successful Commit ends the stage; closing the listener does not remove
 // the staged name, and Abort does.
 type Stage struct {
-	net.Listener
+	*net.UnixListener
 	name, path string
 	mu         sync.Mutex
 	ended      bool
@@ -52,20 +65,25 @@ type Stage struct {
 
 // Bind binds the socket at name. It fails with EADDRINUSE when the name is taken and never removes a name that it did
 // not bind.
-type Bind func(name string) (net.Listener, error)
+type Bind func(name string) (*net.UnixListener, error)
 
-// New binds a staging socket for the socket at path. The bind is the reservation of the name, and New tries another
-// name when one is taken.
-func New(what, path string, bind Bind) (*Stage, error) {
+// New binds a staging socket for the socket at path, at a name of the form prefix and 16 hexadecimal digits. The prefix
+// is three bytes, one for each kind of socket, so that a sweep can tell the kinds apart and the limits stay the same.
+// The bind is the reservation of the name, and New tries another name when one is taken.
+func New(what, path, prefix string, bind Bind) (*Stage, error) {
+	if len(prefix) != len(".c.") {
+		return nil, fmt.Errorf("stage: the prefix %q of a staging name has %d bytes, want %d", prefix, len(prefix), len(".c."))
+	}
 	return With(what, path, bind, func() (string, error) {
 		var salt [8]byte
 		if _, err := rand.Read(salt[:]); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf(".s.%x", salt), nil
+		return fmt.Sprintf("%s%x", prefix, salt), nil
 	})
 }
 
+// With is New with the source of the names left to the caller, so a test can make a name collide.
 func With(what, path string, bind Bind, next func() (string, error)) (*Stage, error) {
 	if err := CheckStagePath(what, path); err != nil {
 		return nil, err
@@ -83,8 +101,8 @@ func With(what, path string, bind Bind, next func() (string, error)) (*Stage, er
 		if err != nil {
 			return nil, err
 		}
-		l.(*net.UnixListener).SetUnlinkOnClose(false)
-		return &Stage{Listener: l, name: name, path: path}, nil
+		l.SetUnlinkOnClose(false)
+		return &Stage{UnixListener: l, name: name, path: path}, nil
 	}
 	return nil, fmt.Errorf("stage: no free staging name for the %s beside %s", what, path)
 }
@@ -111,6 +129,6 @@ func (s *Stage) Abort() {
 		return
 	}
 	s.ended = true
-	_ = s.Listener.Close()
+	_ = s.UnixListener.Close()
 	_ = os.Remove(s.name)
 }

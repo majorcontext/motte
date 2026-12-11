@@ -6,11 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/stage"
 )
 
 type intreeOpts struct {
@@ -20,6 +22,8 @@ type intreeOpts struct {
 }
 
 func intreeSupported() error { return nil }
+
+var errNoNodeLog = errors.New("the mount has no node log to hand over")
 
 var errNodeLogOnMount = errors.New("the node log lies on the mount or is a symbolic link")
 
@@ -52,24 +56,78 @@ func checkNodeLog(mnt, nodeLog string) error {
 	return nil
 }
 
+type mounted interface {
+	lower.Adopted
+	Unmount() error
+	Wait() error
+}
+
+type intreeEnv struct {
+	request   func(ctx context.Context, path string, adopt func(dev, log *os.File, state []byte) (lower.Adopted, error)) (bool, error)
+	preReplay func(nodeLog string) (*lower.PreReplay, error)
+	adopt     func(ctx context.Context, dev, log *os.File, state []byte, pre *lower.PreReplay) (mounted, error)
+	mount     func(ctx context.Context) (mounted, error)
+	hasLog    func() bool
+	serve     func(ctx context.Context, ln *net.UnixListener, m mounted)
+}
+
 func startIntree(ctx context.Context, v *lower.VFS, o intreeOpts, takeover bool, bindCtl func(replace bool) (func() error, error)) (func() error, func() error, error) {
+	env := intreeEnv{
+		request: func(ctx context.Context, path string, adopt func(dev, log *os.File, state []byte) (lower.Adopted, error)) (bool, error) {
+			return lower.RequestTakeover(ctx, path, lower.NewHello(), adopt)
+		},
+		preReplay: lower.PreReplayLog,
+		adopt: func(ctx context.Context, dev, log *os.File, state []byte, pre *lower.PreReplay) (mounted, error) {
+			return v.AdoptIntreeHeld(ctx, o.mnt, lower.MountOpts{DefaultPermission: true}, dev, log, state, pre)
+		},
+		mount: func(ctx context.Context) (mounted, error) {
+			v.SetNodeLog(o.nodeLog)
+			return v.MountIntree(ctx, o.mnt, lower.MountOpts{DefaultPermission: true})
+		},
+		hasLog: func() bool { return v.NodeLogFile() != nil },
+		serve: func(ctx context.Context, ln *net.UnixListener, m mounted) {
+			serveTakeovers(ctx, v, m.(*lower.Intree), ln)
+		},
+	}
+	return prepareIntree(ctx, env, o, takeover, bindCtl)
+}
+
+func prepareIntree(ctx context.Context, env intreeEnv, o intreeOpts, takeover bool, bindCtl func(replace bool) (func() error, error)) (func() error, func() error, error) {
 	if err := checkNodeLog(o.mnt, o.nodeLog); err != nil {
 		return nil, nil, err
 	}
-	var m *lower.Intree
+	var pre *lower.PreReplay
 	if takeover {
-		pre, err := lower.PreReplayLog(o.nodeLog)
-		if err != nil {
+		var err error
+		if pre, err = env.preReplay(o.nodeLog); err != nil {
 			logger.Info("no node log to replay before the takeover", "error", err.Error())
 			pre = nil
 		}
+	}
+	var m mounted
+	var handoff *stage.Stage
+	defer func() {
+		if handoff != nil {
+			handoff.Abort()
+		}
+	}()
+	if takeover {
 		var commit func() error
-		taken, err := lower.RequestTakeover(ctx, o.handoffSock, lower.NewHello(), func(dev, log *os.File, state []byte) (lower.Adopted, error) {
+		taken, err := env.request(ctx, o.handoffSock, func(dev, log *os.File, state []byte) (lower.Adopted, error) {
 			var aerr error
-			if m, aerr = v.AdoptIntreeHeld(ctx, o.mnt, lower.MountOpts{DefaultPermission: true}, dev, log, state, pre); aerr != nil {
+			if m, aerr = env.adopt(ctx, dev, log, state, pre); aerr != nil {
 				return nil, aerr
 			}
-			if commit, aerr = bindCtl(true); aerr != nil {
+			if !env.hasLog() {
+				aerr = errNoNodeLog
+			}
+			if aerr == nil {
+				commit, aerr = bindCtl(true)
+			}
+			if aerr == nil {
+				handoff, aerr = lower.StageTakeover(o.handoffSock)
+			}
+			if aerr != nil {
 				return nil, errors.Join(aerr, m.Abandon())
 			}
 			return m, nil
@@ -82,38 +140,37 @@ func startIntree(ctx context.Context, v *lower.VFS, o intreeOpts, takeover bool,
 			if err := commit(); err != nil {
 				return nil, nil, errors.Join(err, m.Unmount())
 			}
-			if err := serveTakeovers(ctx, v, m, o); err != nil {
+			if err := handoff.Commit(); err != nil {
 				return nil, nil, errors.Join(err, m.Unmount())
 			}
+			env.serve(ctx, handoff.UnixListener, m)
+			handoff = nil
 			return m.Unmount, m.Wait, nil
 		}
 	}
-	v.SetNodeLog(o.nodeLog)
-	m, err := v.MountIntree(ctx, o.mnt, lower.MountOpts{DefaultPermission: true})
-	if err != nil {
+	var err error
+	if handoff, err = lower.StageTakeover(o.handoffSock); err != nil {
 		return nil, nil, err
+	}
+	if m, err = env.mount(ctx); err != nil {
+		return nil, nil, err
+	}
+	if !env.hasLog() {
+		return nil, nil, errors.Join(errNoNodeLog, m.Unmount())
 	}
 	if _, err := bindCtl(false); err != nil {
 		return nil, nil, errors.Join(err, m.Unmount())
 	}
-	if err := serveTakeovers(ctx, v, m, o); err != nil {
-		_ = m.Unmount()
-		return nil, nil, err
+	if err := handoff.Commit(); err != nil {
+		return nil, nil, errors.Join(err, m.Unmount())
 	}
+	env.serve(ctx, handoff.UnixListener, m)
+	handoff = nil
 	return m.Unmount, m.Wait, nil
 }
 
-func serveTakeovers(ctx context.Context, v *lower.VFS, m *lower.Intree, o intreeOpts) error {
-	log := v.NodeLogFile()
-	if log == nil {
-		return errors.New("the mount has no node log to hand over")
-	}
-	ln, err := lower.ListenTakeover(o.handoffSock)
-	if err != nil {
-		return err
-	}
-	ln.SetUnlinkOnClose(false)
-	srv := &lower.TakeoverServer{Hello: lower.NewHello(), Log: log, Export: func(ctx context.Context) (lower.Handoff, error) {
+func serveTakeovers(ctx context.Context, v *lower.VFS, m *lower.Intree, ln *net.UnixListener) {
+	srv := &lower.TakeoverServer{Hello: lower.NewHello(), Log: v.NodeLogFile(), Export: func(ctx context.Context) (lower.Handoff, error) {
 		e, err := m.Export(ctx)
 		if err != nil {
 			return nil, err
@@ -126,5 +183,4 @@ func serveTakeovers(ctx context.Context, v *lower.VFS, m *lower.Intree, o intree
 			logger.Info("the mount was taken over by another process")
 		}
 	}()
-	return nil
 }

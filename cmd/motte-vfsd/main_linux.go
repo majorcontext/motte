@@ -19,6 +19,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/hist"
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/nodegrant"
+	"go.majorcontext.com/motte/internal/vfs/stage"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
 	"go.majorcontext.com/motte/internal/vfs/transport/fuseoverlay"
@@ -82,19 +83,25 @@ func runCSI(ctx context.Context, args []string) error {
 	return p.Serve(ctx, *endpoint)
 }
 
-func checkCtlPath(path string, takeover bool) error {
-	if err := ctl.CheckPath(path); err != nil {
+func checkTakeoverPaths(ctlSock, handoffSock string, takeover bool) error {
+	if err := ctl.CheckPath(ctlSock); err != nil {
+		return err
+	}
+	if err := stage.CheckPath("handoff socket", handoffSock); err != nil {
+		return err
+	}
+	if err := stage.CheckStagePath("handoff socket", handoffSock); err != nil {
 		return err
 	}
 	if takeover {
-		return ctl.CheckStagePath(path)
+		return ctl.CheckStagePath(ctlSock)
 	}
 	return nil
 }
 
-func dropCtl(ln net.Listener, stage *ctl.Stage) {
-	if stage != nil {
-		stage.Abort()
+func dropCtl(ln net.Listener, ctlStage *ctl.Stage) {
+	if ctlStage != nil {
+		ctlStage.Abort()
 	}
 	if ln != nil {
 		_ = ln.Close()
@@ -131,14 +138,14 @@ func runMount(ctx context.Context, args []string) error {
 		if err := intreeSupported(); err != nil {
 			return err
 		}
-		if err := checkCtlPath(*ctlSock, *takeover); err != nil {
-			return err
-		}
 		if iopts.nodeLog == "" {
 			iopts.nodeLog = filepath.Join(filepath.Dir(*ctlSock), "nodes.log")
 		}
 		if iopts.handoffSock == "" {
 			iopts.handoffSock = filepath.Join(filepath.Dir(*ctlSock), "handoff.sock")
+		}
+		if err := checkTakeoverPaths(*ctlSock, iopts.handoffSock, *takeover); err != nil {
+			return err
 		}
 	}
 	if err := upperdir.ProbeTrustedBeside(*upper); err != nil {
@@ -160,13 +167,13 @@ func runMount(ctx context.Context, args []string) error {
 		return err
 	}
 	var ln net.Listener
-	var stage *ctl.Stage
+	var ctlStage *ctl.Stage
 	bindCtl := func(replace bool) (func() error, error) {
 		var err error
 		commit := func() error { return nil }
 		if replace {
-			if stage, err = ctl.StageReplace(*ctlSock, int(*uid), int(*gid)); err == nil {
-				ln, commit = stage.Listener, stage.Commit
+			if ctlStage, err = ctl.StageReplace(*ctlSock, int(*uid), int(*gid)); err == nil {
+				ln, commit = ctlStage.UnixListener, ctlStage.Commit
 			}
 		} else {
 			ln, err = ctl.Listen(*ctlSock, int(*uid), int(*gid))
@@ -186,7 +193,7 @@ func runMount(ctx context.Context, args []string) error {
 		server, bridgeName = "intree", "raw"
 		var err error
 		if unmount, wait, err = startIntree(ctx, v, iopts, *takeover, bindCtl); err != nil {
-			dropCtl(ln, stage)
+			dropCtl(ln, ctlStage)
 			return fmt.Errorf("mount: %w", err)
 		}
 	} else {

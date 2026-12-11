@@ -26,21 +26,28 @@ func socketDir(t *testing.T) string {
 func accepts(t *testing.T, l net.Listener) bool {
 	t.Helper()
 	if st, ok := l.(*ctl.Stage); ok {
-		l = st.Listener
+		l = st.UnixListener
 	}
 	rc, err := l.(*net.UnixListener).SyscallConn()
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := false
+	var aerr error
 	if err := rc.Control(func(fd uintptr) {
 		nfd, _, err := syscall.Accept4(int(fd), syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC)
-		if err == nil {
+		switch {
+		case err == nil:
 			got = true
 			_ = syscall.Close(nfd)
+		case err != syscall.EAGAIN && err != syscall.EWOULDBLOCK:
+			aerr = err
 		}
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if aerr != nil {
+		t.Fatalf("accept: %v", aerr)
 	}
 	return got
 }
@@ -89,6 +96,9 @@ func dirOfLen(t *testing.T, n int) string {
 		t.Skipf("no short fixture base: %v", err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	if n-len(base)-2 < 1 {
+		t.Skipf("the temporary directory %s leaves no room to pad to %d bytes", base, n)
+	}
 	dir := filepath.Join(base, strings.Repeat("d", n-len(base)-2))
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -98,7 +108,7 @@ func dirOfLen(t *testing.T, n int) string {
 
 func stagedNames(t *testing.T, dir string) int {
 	t.Helper()
-	names, err := filepath.Glob(filepath.Join(dir, ".s.*"))
+	names, err := filepath.Glob(filepath.Join(dir, ".c.*"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,11 +160,11 @@ func TestAnAbortedStageKeepsALaterStageAndACommittedStageIsNotAborted(t *testing
 func TestAStageTriesAnotherNameWhenOneIsTaken(t *testing.T) {
 	t.Parallel()
 	dir := socketDir(t)
-	taken := filepath.Join(dir, ".s.taken")
+	taken := filepath.Join(dir, ".c.taken")
 	if err := os.WriteFile(taken, []byte("other"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	names := []string{".s.taken", ".s.free"}
+	names := []string{".c.taken", ".c.free"}
 	st, err := ctl.StageWith(filepath.Join(dir, "ctl.sock"), os.Getuid(), os.Getgid(), func() (string, error) {
 		n := names[0]
 		names = names[1:]

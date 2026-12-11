@@ -48,7 +48,7 @@ func TestTakeoverHelper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ln, err := ListenTakeover(filepath.Join(dir, "handoff.sock"))
+		ln, err := listenTakeover(filepath.Join(dir, "handoff.sock"))
 		if err != nil {
 			t.Fatal(err)
 		}

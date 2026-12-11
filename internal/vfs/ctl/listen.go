@@ -13,10 +13,12 @@ import (
 // of this mount can reach: the directory may not be open to others, and the socket is created 0660 and owned by uid
 // and gid, so no other workspace or node process can connect.
 func Listen(path string, uid, gid int) (net.Listener, error) {
-	return listen(path, uid, gid, path, true)
+	l, err := listen(path, uid, gid, path, true)
+	if err != nil {
+		return nil, err
+	}
+	return l, nil
 }
-
-func parentOf(path string) string { return stage.ParentOf(path) }
 
 // CheckPath refuses a control socket path that does not fit a unix socket name.
 func CheckPath(path string) error { return stage.CheckPath("control socket", path) }
@@ -29,18 +31,18 @@ type Stage = stage.Stage
 
 // StageReplace binds a staging socket for the control socket at path.
 func StageReplace(path string, uid, gid int) (*Stage, error) {
-	return stage.New("control socket", path, func(name string) (net.Listener, error) { return listen(path, uid, gid, name, false) })
+	return stage.New("control socket", path, ".c.", func(name string) (*net.UnixListener, error) { return listen(path, uid, gid, name, false) })
 }
 
 func stageWith(path string, uid, gid int, next func() (string, error)) (*Stage, error) {
-	return stage.With("control socket", path, func(name string) (net.Listener, error) { return listen(path, uid, gid, name, false) }, next)
+	return stage.With("control socket", path, func(name string) (*net.UnixListener, error) { return listen(path, uid, gid, name, false) }, next)
 }
 
-func listen(path string, uid, gid int, bind string, clear bool) (net.Listener, error) {
+func listen(path string, uid, gid int, bind string, clear bool) (*net.UnixListener, error) {
 	if path == "" {
 		return nil, errors.New("ctl: the mount needs a control socket")
 	}
-	parent := parentOf(path)
+	parent := stage.ParentOf(path)
 	if parent == "" {
 		parent = "."
 	}
@@ -54,7 +56,7 @@ func listen(path string, uid, gid int, bind string, clear bool) (net.Listener, e
 	if clear {
 		_ = os.Remove(bind)
 	}
-	l, err := net.Listen("unix", bind)
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: bind, Net: "unix"})
 	if err != nil {
 		return nil, err
 	}

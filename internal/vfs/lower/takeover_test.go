@@ -36,10 +36,11 @@ func (a *fakeAdopted) Abandon() error { a.abandoned = true; return nil }
 
 func privateDir(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o700); err != nil {
+	dir, err := os.MkdirTemp("", "p")
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
 }
 
@@ -51,7 +52,7 @@ func fakeOldServer(t *testing.T, script func(c *net.UnixConn)) (string, chan str
 	t.Helper()
 	dir := privateDir(t)
 	sock := filepath.Join(dir, "handoff.sock")
-	ln, err := ListenTakeover(sock)
+	ln, err := listenTakeover(sock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +154,7 @@ func TestATakeoverIsRefusedBeforeAnyDrain(t *testing.T) {
 			t.Parallel()
 			dir := privateDir(t)
 			sock := filepath.Join(dir, "handoff.sock")
-			ln, err := ListenTakeover(sock)
+			ln, err := listenTakeover(sock)
 			if err != nil {
 				t.Fatal(err)
 			}
