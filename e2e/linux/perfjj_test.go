@@ -277,6 +277,8 @@ func TestPerfJJSnapshotCommandsOverARealDaemon(t *testing.T) {
 	mustf(t, os.Mkdir(servers, 0o700), "server dir")
 	t.Cleanup(func() {
 		pids, _ := filepath.Glob(filepath.Join(servers, "*.pid"))
+		more, _ := filepath.Glob(filepath.Join(servers+"-phases", "*.pid"))
+		pids = append(pids, more...)
 		for _, p := range pids {
 			var pid int
 			if b, err := os.ReadFile(p); err == nil {
@@ -391,6 +393,72 @@ func TestPerfJJSnapshotCommandsOverARealDaemon(t *testing.T) {
 				sort.Strings(ops)
 				say("%-8s %-6s %-7s %9v %9v  %s", strings.Join(args[:min(len(args), 2)], " "), mode, treeState, percentile(walls, 0.5).Round(10*time.Microsecond), percentile(walls, 0.9).Round(10*time.Microsecond), strings.Join(ops, "; "))
 			}
+		}
+	}
+	phases := filepath.Join(tmp, "phases.log")
+	mono := func() int64 {
+		var ts unix.Timespec
+		_ = unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts)
+		return ts.Nano()
+	}
+	runJJ(false, "status")
+	for _, pick := range []string{"served", "dirty"} {
+		_ = os.Remove(phases)
+		sums := map[string][]time.Duration{}
+		for i := range runs + 5 {
+			if pick == "dirty" {
+				dirty()
+			}
+			c := testcount.Command(t, jj, "log", "--no-graph", "-T", "commit_id", "--color=never")
+			c.Dir = ws
+			c.Env = append(os.Environ(), "JJ_CONFIG="+cfg, "MOTTE_JJ_SERVER=eager", "MOTTE_JJ_SERVER_DIR="+servers+"-phases", "MOTTE_JJ_SERVER_IDLE_SECS=600", "MOTTE_JJ_TIMING="+phases)
+			_ = os.Remove(phases)
+			g0 := mono()
+			out, err := c.CombinedOutput()
+			g1 := mono()
+			mustf(t, err, "timed jj: "+string(out))
+			if i < 5 {
+				continue
+			}
+			raw, _ := os.ReadFile(phases)
+			at := map[string]int64{"g0": g0, "g1": g1}
+			for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+				for _, f := range strings.Fields(line)[1:] {
+					k, v, _ := strings.Cut(f, "=")
+					var n int64
+					fmt.Sscan(v, &n)
+					at[k] = n
+				}
+			}
+			span := func(name, a, b string) {
+				if at[a] != 0 && at[b] != 0 {
+					sums[name] = append(sums[name], time.Duration(at[b]-at[a]))
+				}
+			}
+			span("1 fork+exec to main of jj-full", "g0", "c_main")
+			span("2 main to try_client", "c_main", "c_try")
+			span("3 prepare (checks, env digest)", "c_try", "c_prep")
+			span("4 connect to reply, whole exchange", "c_prep", "c_reply")
+			span("4a  server: request read to accepted", "s_req", "s_acc")
+			span("4b  server: accepted to fds received", "s_acc", "s_fds")
+			span("4c  server: fds received to command start (stdio, thread, chdir)", "s_fds", "s_run")
+			span("4d  server: the command", "s_run", "s_ran")
+			span("4e  server: restore and join to published", "s_ran", "s_published")
+			span("4f  server: reply written", "s_published", "s_replied")
+			span("4g  server: drop of parked state", "s_replied", "s_dropped")
+			span("4x  client wait for the server before its request is read", "c_prep", "s_req")
+			span("4y  server reply written to client reply read", "s_replied", "c_reply")
+			span("5 reply to wait return of the test", "c_reply", "g1")
+			span("0 total wall", "g0", "g1")
+		}
+		var names []string
+		for k := range sums {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		say("phases of one served clean log, %s tree, p50 p90 over %d runs (CLOCK_MONOTONIC across processes):", pick, runs)
+		for _, k := range names {
+			say("  %-70s %9v %9v", k, percentile(sums[k], 0.5).Round(10*time.Microsecond), percentile(sums[k], 0.9).Round(10*time.Microsecond))
 		}
 	}
 	if path := os.Getenv("GITHUB_STEP_SUMMARY"); path != "" {
