@@ -1033,6 +1033,13 @@ func (r *Reader) WithRangeSlots(ranges int, slot func(context.Context) (func(), 
 	return &c
 }
 
+// WithReadWindow makes the reads of the request read aligned ranges of w bytes, so the objects that lie near one
+// another cost one read. It sets the window of the view of the reader, which belongs to one request.
+func (r *Reader) WithReadWindow(w int64) *Reader {
+	r.v.window = w
+	return r
+}
+
 func (r *Reader) inRange(ctx context.Context) context.Context {
 	if r.slot == nil {
 		return ctx

@@ -97,3 +97,49 @@ func (b *headerSpy) GetRange(ctx context.Context, key string, off, n int64) ([]b
 	}
 	return b.Store.GetRange(ctx, key, off, n)
 }
+
+func TestAReadWindowServesObjectsThatLieNearEachOtherWithOneRead(t *testing.T) {
+	t.Parallel()
+	reads := func(window int64) (int64, []gitpack.SHA) {
+		w := newWorld(t)
+		rng := rand.New(rand.NewPCG(5, 6))
+		const objects = 40
+		body := []byte{'P', 'A', 'C', 'K', 0, 0, 0, 2, 0, 0, 0, objects}
+		var es []gitpack.IdxEntry
+		var names []gitpack.SHA
+		for range objects {
+			data := make([]byte, 6<<10)
+			fillRandom(rng, data)
+			name := gitpack.Hash(gitpack.Blob, data)
+			es = append(es, gitpack.IdxEntry{Name: name, Off: uint32(len(body))})
+			names = append(names, name)
+			body = append(body, entryBytes(3, nil, data)...)
+		}
+		sum := sha1.Sum(body)
+		pack := append(body, sum[:]...)
+		slices.SortFunc(es, func(a, b gitpack.IdxEntry) int { return bytes.Compare(a.Name[:], b.Name[:]) })
+		id := sha256.Sum256(pack)
+		if err := w.svc.ImportPack(t.Context(), repo, hex.EncodeToString(id[:]), gitpack.BuildIdx(es, sum), pack); err != nil {
+			t.Fatal(err)
+		}
+		svc := store.New(w.mem, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+		rd, err := svc.Reader(t.Context(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if window > 0 {
+			rd = rd.WithReadWindow(window)
+		}
+		for _, name := range names {
+			if _, _, err := rd.Get(t.Context(), name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return svc.CacheStats().RangeReads, names
+	}
+	alone, _ := reads(0)
+	together, _ := reads(512 << 10)
+	if together*10 > alone {
+		t.Errorf("40 objects of 6 KiB took %d range reads alone and %d with a window of 512 KiB, want at most a tenth", alone, together)
+	}
+}

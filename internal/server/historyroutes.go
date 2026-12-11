@@ -37,6 +37,7 @@ const (
 	nodeBytes       = 160
 	historyBase     = 12 << 20
 	historyRestarts = 4
+	historyWindow   = 512 << 10
 	defaultLog      = 100
 	maxLog          = 1000
 	maxLogChanges   = 256
@@ -1009,5 +1010,5 @@ func (q *histReq) reader(repo store.Repo) (*store.Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return r.WithRangeSlots(q.s.limits.HistoryRequestRanges, q.s.hpool.acquire), nil
+	return r.WithRangeSlots(q.s.limits.HistoryRequestRanges, q.s.hpool.acquire).WithReadWindow(historyWindow), nil
 }
