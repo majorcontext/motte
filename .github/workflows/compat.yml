@@ -57,7 +57,7 @@ jobs:
           (cd "$RUNNER_TEMP/prev" && go build -o "$RUNNER_TEMP/motte-vfsd" ./cmd/motte-vfsd)
       - name: Build jj
         working-directory: jj
-        run: cargo build --release --locked --bin jj
+        run: cargo build --release --locked --bin jj --bin jj-full
       # Root and the runner user share one module cache. A runner-user go that
       # downloads while root does fails on the root-owned directories, so the
       # runner user fills the cache and builds testtime before root runs.

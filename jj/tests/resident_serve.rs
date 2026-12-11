@@ -13,7 +13,7 @@ use gix::object::Kind;
 use motte_jj::context;
 use motte_jj::ctl::{CtlClient, ObjectStore as _, flush_in_background, join_background};
 use motte_jj::resident::{
-    Fallback, Handled, Outcome, Request, exchange_with, run_command, serve_in,
+    Fallback, Handled, Outcome, Request, build_id, exchange_with, run_command, serve_in,
 };
 
 fn quiet(request: &Request, sock: &std::path::Path) -> Result<Handled, Fallback> {
@@ -92,7 +92,10 @@ impl Server {
             .chain(words.iter().copied())
             .map(str::to_owned)
             .collect();
-        quiet(&Request::new(&self.root, args).unwrap(), &self.sock)
+        quiet(
+            &Request::new(&self.root, args, build_id()).unwrap(),
+            &self.sock,
+        )
     }
 }
 
@@ -140,7 +143,7 @@ fn a_server_refuses_a_directory_of_another_workspace() {
     let s = Server::start(|_, _| ok(0));
     let other = s.dir.path().join("other");
     std::fs::create_dir_all(other.join(".jj")).unwrap();
-    let request = Request::new(&other, vec!["jj".into(), "log".into()]).unwrap();
+    let request = Request::new(&other, vec!["jj".into(), "log".into()], build_id()).unwrap();
     assert!(matches!(quiet(&request, &s.sock), Err(Fallback::Declined)));
     assert_eq!(s.ran.load(Ordering::SeqCst), 0);
 }
@@ -183,7 +186,7 @@ fn a_second_server_of_one_workspace_ends_and_leaves_the_first_socket() {
 #[test]
 fn a_server_refuses_another_build() {
     let s = Server::start(|_, _| ok(0));
-    let mut request = Request::new(&s.root, vec!["jj".into(), "log".into()]).unwrap();
+    let mut request = Request::new(&s.root, vec!["jj".into(), "log".into()], build_id()).unwrap();
     request.build.push('x');
     assert!(matches!(quiet(&request, &s.sock), Err(Fallback::Declined)));
     assert_eq!(s.ran.load(Ordering::SeqCst), 0);
@@ -202,7 +205,7 @@ fn a_connection_lost_after_accepted_is_lost_and_never_declined() {
         BufReader::new(&conn).read_line(&mut line).unwrap();
         (&conn).write_all(b"accepted\n").unwrap();
     });
-    let request = Request::new(dir.path(), vec!["jj".into(), "log".into()]).unwrap();
+    let request = Request::new(dir.path(), vec!["jj".into(), "log".into()], build_id()).unwrap();
     let answer = quiet(&request, &sock);
     server.join().unwrap();
     assert!(matches!(answer, Ok(Handled::Lost)));
@@ -257,7 +260,7 @@ fn a_server_that_cannot_enter_the_directory_runs_no_command_and_ends() {
     let sub = s.root.join("sub");
     std::fs::create_dir(&sub).unwrap();
     std::fs::set_permissions(&sub, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
-    let request = Request::new(&sub, vec!["jj".into(), "log".into()]).unwrap();
+    let request = Request::new(&sub, vec!["jj".into(), "log".into()], build_id()).unwrap();
     let answer = quiet(&request, &s.sock);
     std::fs::set_permissions(&sub, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     assert!(matches!(answer, Ok(Handled::Done(255))));

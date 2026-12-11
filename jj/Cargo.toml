@@ -12,6 +12,10 @@ path = "src/lib.rs"
 
 [[bin]]
 name = "jj"
+path = "src/thin/main.rs"
+
+[[bin]]
+name = "jj-full"
 path = "src/main.rs"
 
 [dependencies]

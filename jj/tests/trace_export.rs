@@ -69,7 +69,7 @@ fn serve(tls: &Tls, release: Receiver<()>) -> (u16, Receiver<(String, Vec<u8>)>)
 /// Runs `jj version` with the endpoint. It returns after the command exited and closed its pipes.
 fn jj(tls: &Tls, endpoint: &str, env: &[(&str, &str)]) -> std::process::Output {
     let ca = tls.dir.path().join("ca.pem");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jj"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jj-full"));
     cmd.arg("version")
         .env("HOME", tls.dir.path())
         .env("SSL_CERT_FILE", ca)
@@ -277,7 +277,7 @@ fn the_exporter_holds_none_of_the_descriptors_of_the_caller() {
         0
     );
     let (read, write) = (ends[0], ends[1]);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jj"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jj-full"));
     cmd.arg("version")
         .env("HOME", t.dir.path())
         .envs(endpoint_env(&t, port));

@@ -132,7 +132,7 @@ fn jj_snapshots_the_dirty_set_and_new_writes_only_the_changed_files() {
 
 /// Runs `jj` in `cwd` against the fake daemon and returns its status and output.
 fn jj_status(f: &Fixture, cwd: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_jj"))
+    let out = Command::new(env!("CARGO_BIN_EXE_jj-full"))
         .args(args)
         .current_dir(cwd)
         .env("HOME", f.dir.path())

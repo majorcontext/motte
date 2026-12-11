@@ -287,10 +287,11 @@ func TestPerfJJSnapshotCommandsOverARealDaemon(t *testing.T) {
 			}
 		}
 	})
-	runJJ := func(served bool, args ...string) {
+	fullJJ := filepath.Join(filepath.Dir(jj), "jj-full")
+	runProg := func(prog string, served bool, args ...string) {
 		t.Helper()
 		full := append(append([]string(nil), args...), "--color=never")
-		c := testcount.Command(t, jj, full...)
+		c := testcount.Command(t, prog, full...)
 		c.Dir = ws
 		c.Env = append(os.Environ(), "JJ_CONFIG="+cfg, "MOTTE_JJ_SERVER=off")
 		if served {
@@ -299,6 +300,14 @@ func TestPerfJJSnapshotCommandsOverARealDaemon(t *testing.T) {
 		if out, err := c.CombinedOutput(); err != nil {
 			t.Fatalf("jj %v: %v\n%s", args, err, out)
 		}
+	}
+	runJJ := func(served bool, args ...string) {
+		t.Helper()
+		prog := fullJJ
+		if served {
+			prog = jj
+		}
+		runProg(prog, served, args...)
 	}
 	runJJ(false, "motte", "init", "--sock", proxySock, "--mount", ws, "--commit", base.String(), "--jj-root", filepath.Join(tmp, "jjroot"))
 	runJJ(false, "status")
@@ -330,7 +339,14 @@ func TestPerfJJSnapshotCommandsOverARealDaemon(t *testing.T) {
 		runJJ(false, "--version")
 		starts = append(starts, time.Since(start))
 	}
-	say("jj --version, no repo, the cost of the process start and exit: p50 %v p90 %v", percentile(starts, 0.5).Round(10*time.Microsecond), percentile(starts, 0.9).Round(10*time.Microsecond))
+	say("jj-full --version, no repo, the cost of the process start and exit: p50 %v p90 %v", percentile(starts, 0.5).Round(10*time.Microsecond), percentile(starts, 0.9).Round(10*time.Microsecond))
+	var thinStarts []time.Duration
+	for range runs {
+		start := time.Now()
+		runProg(jj, false, "--version")
+		thinStarts = append(thinStarts, time.Since(start))
+	}
+	say("jj --version through the thin client, which runs jj-full: p50 %v p90 %v", percentile(thinStarts, 0.5).Round(10*time.Microsecond), percentile(thinStarts, 0.9).Round(10*time.Microsecond))
 	var puts []time.Duration
 	for i := range 30 {
 		var batch []gitpack.Object
@@ -353,13 +369,22 @@ func TestPerfJJSnapshotCommandsOverARealDaemon(t *testing.T) {
 	say("%-8s %-6s %-7s %9s %9s  daemon requests per command (count, mean ms)", "command", "mode", "tree", "p50", "p90")
 	for _, args := range [][]string{{"log", "--no-graph", "-T", "commit_id"}, {"log", "--ignore-working-copy", "--no-graph", "-T", "commit_id"}, {"status"}, {"diff", "--stat"}} {
 		for _, treeState := range []string{"clean", "dirty10"} {
-			for _, served := range []bool{false, true} {
+			for _, mode := range []string{"local", "served", "fullcl"} {
+				served := mode != "local"
 				for f := range 10 {
 					p := filepath.Join(ws, "d00", fmt.Sprintf("f%03d", f))
 					mustf(t, os.WriteFile(p, []byte(fmt.Sprintf("file 0 %d\n", f)), 0o644), "restore a file")
 				}
 				runJJ(false, "status")
-				runJJ(served, args...)
+				run := func() {
+					prog := jj
+					switch mode {
+					case "local", "fullcl":
+						prog = fullJJ
+					}
+					runProg(prog, served, args...)
+				}
+				run()
 				before := px.snapshot()
 				servedBefore := servedCount(servers)
 				var walls []time.Duration
@@ -368,16 +393,12 @@ func TestPerfJJSnapshotCommandsOverARealDaemon(t *testing.T) {
 						dirty()
 					}
 					start := time.Now()
-					runJJ(served, args...)
+					run()
 					walls = append(walls, time.Since(start))
 				}
 				after := px.snapshot()
 				if served && servedCount(servers)-servedBefore < runs {
 					t.Fatalf("the server ran %d of %d commands of %v", servedCount(servers)-servedBefore, runs, args)
-				}
-				mode := "local"
-				if served {
-					mode = "served"
 				}
 				var ops []string
 				for k, v := range after {

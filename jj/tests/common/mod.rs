@@ -1112,7 +1112,7 @@ impl Fixture {
     }
 
     pub fn command(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jj"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jj-full"));
         cmd.args(args)
             .current_dir(cwd)
             .env("HOME", self.dir.path())
