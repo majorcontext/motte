@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -33,6 +34,8 @@ type VFS struct {
 	inoFn func(string) uint64
 	// nodeLog is the file log of the raw bridge, closed with v.
 	nodeLog io.Closer
+	// logHandedOff says that another process appends to the node log, so Close must not cut it.
+	logHandedOff atomic.Bool
 
 	// upperFS reads the upper directory of the kernel overlay that mounts over this lower layer.
 	upperFS upperdir.FS
@@ -135,7 +138,9 @@ func (v *VFS) Close() {
 		v.prefetchWG.Wait()
 	}
 	v.emitStats(true)
-	if v.nodeLog != nil {
+	if r, ok := v.nodeLog.(interface{ Release() error }); ok && v.logHandedOff.Load() {
+		_ = r.Release()
+	} else if v.nodeLog != nil {
 		_ = v.nodeLog.Close()
 	}
 	if v.ownCache {

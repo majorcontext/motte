@@ -126,6 +126,7 @@ type FileLog struct {
 	data []byte
 	size int
 	err  error
+	head Header
 }
 
 const growBytes = 1 << 20
@@ -139,7 +140,7 @@ func CreateFileLog(path string, h Header) (*FileLog, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &FileLog{f: f}
+	l := &FileLog{f: f, head: h}
 	if err := l.growLocked(len(h.marshal())); err != nil {
 		_ = f.Close()
 		_ = os.Remove(path)
@@ -192,6 +193,26 @@ func (l *FileLog) Append(recs []Record) error {
 	return nil
 }
 
+// Release unmaps and closes the file and leaves it as it is, for a log that a process opened and then refused to take
+// over, which another process still appends to.
+func (l *FileLog) Release() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.f == nil {
+		return nil
+	}
+	var err error
+	if l.data != nil {
+		err = syscall.Munmap(l.data)
+		l.data = nil
+	}
+	if cerr := l.f.Close(); err == nil {
+		err = cerr
+	}
+	l.f = nil
+	return err
+}
+
 // Close cuts the file to its records and closes it.
 func (l *FileLog) Close() error {
 	l.mu.Lock()
@@ -227,46 +248,95 @@ func (e *ReplayError) Error() string {
 // Replay rebuilds the table of a log. It returns the table of the records before the first damaged one with a
 // *ReplayError that names it, or a nil error when the log is whole.
 func Replay(data []byte) (Header, *Table, error) {
+	h, t, _, err := replay(data)
+	return h, t, err
+}
+
+func replay(data []byte) (Header, *Table, int, error) {
 	r := bytes.NewReader(data)
 	h, err := readHeader(data, r)
 	if err != nil {
-		return h, nil, err
+		return h, nil, 0, err
 	}
 	t := NewTable(nil)
-	off := func() int64 { return int64(len(data) - r.Len()) }
+	end, err := extend(t, data, len(data)-r.Len())
+	return h, t, end, err
+}
+
+// Extend replays the records of data from offset from into t, which holds the records before from, and returns the
+// offset where the whole records end. It stops at the first damaged record with a *ReplayError, as Replay does.
+func Extend(t *Table, data []byte, from int) (int, error) {
+	if from < 0 || from > len(data) {
+		return from, &ReplayError{int64(from), "offset outside the log"}
+	}
+	return extend(t, data, from)
+}
+
+func extend(t *Table, data []byte, from int) (int, error) {
+	r := bytes.NewReader(data[from:])
+	off := func() int { return len(data) - r.Len() }
 	for r.Len() > 0 {
 		at := off()
 		if rest := data[at:]; rest[0] == 0 && allZero(rest) {
-			return h, t, nil
+			return at, nil
 		}
 		n, err := binary.ReadUvarint(r)
 		if err != nil || n == 0 || n > maxRecord || n+4 > uint64(r.Len()) {
-			return h, t, &ReplayError{at, "torn or oversized record"}
+			return at, &ReplayError{int64(at), "torn or oversized record"}
 		}
 		p := make([]byte, n+4)
 		_, _ = io.ReadFull(r, p)
 		if crc32.Checksum(p[:n], crcTable) != binary.LittleEndian.Uint32(p[n:]) {
-			return h, t, &ReplayError{at, "checksum mismatch"}
+			return at, &ReplayError{int64(at), "checksum mismatch"}
 		}
 		pr := bytes.NewReader(p[:n])
 		var v [3]uint64
 		for i := range v {
 			if v[i], err = binary.ReadUvarint(pr); err != nil {
-				return h, t, &ReplayError{at, "bad payload"}
+				return at, &ReplayError{int64(at), "bad payload"}
 			}
 		}
 		if v[0] != uint64(t.Len())+2 || v[2] > MaxIndex {
-			return h, t, &ReplayError{at, "slot out of sequence"}
+			return at, &ReplayError{int64(at), "slot out of sequence"}
 		}
 		var got [1]uint64
 		if err := t.Slots([]Key{{v[1], uint32(v[2])}}, got[:]); err != nil {
-			return h, t, &ReplayError{at, "unknown parent"}
+			return at, &ReplayError{int64(at), "unknown parent"}
 		}
 		if got[0] != v[0] {
-			return h, t, &ReplayError{at, "duplicate directory"}
+			return at, &ReplayError{int64(at), "duplicate directory"}
 		}
 	}
-	return h, t, nil
+	return len(data), nil
+}
+
+// OpenFileLog takes over the log that f holds: it replays the whole records, refuses a damaged log, and continues the
+// log after the last whole record. The returned table appends its new directories to the log. f must be open for
+// reading and writing.
+func OpenFileLog(f *os.File) (*FileLog, Header, *Table, error) {
+	data, err := io.ReadAll(io.NewSectionReader(f, 0, 1<<62))
+	if err != nil {
+		return nil, Header{}, nil, err
+	}
+	h, t, end, err := replay(data)
+	if err != nil {
+		return nil, h, nil, err
+	}
+	l := &FileLog{f: f, size: end, head: h}
+	if err := l.growLocked(end); err != nil {
+		return nil, h, nil, err
+	}
+	t.log = l
+	return l, h, t, nil
+}
+
+func (l *FileLog) Header() Header { return l.head }
+
+// Position returns the number of bytes that the whole records of the log take, header included.
+func (l *FileLog) Position() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.size
 }
 
 func allZero(b []byte) bool {

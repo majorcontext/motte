@@ -185,7 +185,9 @@ func (v *VFS) newRaw(ttl time.Duration) (*rawFS, func(), error) {
 		return nil, nil, err
 	}
 	v.nodeLog = l
-	return newRawFS(v, ttl, l), func() { _ = l.Close() }, nil
+	b := newRawFS(v, ttl, l)
+	b.logf = l
+	return b, func() { _ = l.Close() }, nil
 }
 
 // mountPoint names the mount point as mountinfo lists it. It resolves the parent only: a lookup of the mount point

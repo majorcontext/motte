@@ -36,11 +36,46 @@ type rawFS struct {
 	files      map[uint64]*openFile
 	dirHandles map[uint64]*dirHandle
 	nextFh     uint64
+
+	logf *nodeid.FileLog
+	rctx context.Context
 }
 
 type openFile struct {
-	h  *fhandle
 	id uint64
+
+	mu       sync.Mutex
+	h        *fhandle
+	restored bool
+}
+
+// open gives the handle of a restored file, which a handoff moved without its blob: the first use opens the blob again.
+func (f *openFile) open(ctx context.Context, b *rawFS) *fhandle {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.h != nil || !f.restored {
+		return f.h
+	}
+	nd, errno := b.resolve(ctx, f.id)
+	if errno != 0 || nd.vw.isDir {
+		return nil
+	}
+	bf, err := b.v.openBlob(ctx, nd.path, nd.vw.be)
+	if err != nil {
+		return nil
+	}
+	f.h = &fhandle{v: b.v, f: bf}
+	return f.h
+}
+
+func (f *openFile) release(ctx context.Context) {
+	f.mu.Lock()
+	h := f.h
+	f.h = nil
+	f.mu.Unlock()
+	if h != nil {
+		h.Release(ctx)
+	}
 }
 
 type dirInfo struct {
@@ -70,9 +105,39 @@ func fctx(cancel <-chan struct{}, h *fuse.InHeader) *fuse.Context {
 func (b *rawFS) dir(slot uint64) (*dirInfo, bool) {
 	d, ok := b.dirs.Load(slot)
 	if !ok {
-		return nil, false
+		return b.rebuildDir(slot)
 	}
 	return d.(*dirInfo), true
+}
+
+// rebuildDir finds the directory with slot again from the node table that a handoff moved: the table gives the entry
+// of the parent that the slot stands for, and the tree of the parent gives the object and the name. A bridge that no
+// handoff built has no such table, so it knows only the directories that it showed itself.
+func (b *rawFS) rebuildDir(slot uint64) (*dirInfo, bool) {
+	if b.rctx == nil || slot < 2 {
+		return nil, false
+	}
+	k, ok := b.tbl.Lookup(slot)
+	if !ok {
+		return nil, false
+	}
+	pd, ok := b.dir(k.Parent)
+	if !ok || pd.gitlink {
+		return nil, false
+	}
+	if errno := b.v.awaitTrees(b.rctx); errno != 0 {
+		return nil, false
+	}
+	t, errno := b.dirTree(b.rctx, pd)
+	if errno != 0 || t == nil || int(k.Index) >= len(t.Entries) {
+		return nil, false
+	}
+	e := t.Entries[k.Index]
+	if !e.IsDir() && !e.IsGitlink() {
+		return nil, false
+	}
+	di, _ := b.dirs.LoadOrStore(slot, &dirInfo{slot: slot, sha: e.SHA, path: join(pd.path, e.Name), gitlink: !e.IsDir()})
+	return di.(*dirInfo), true
 }
 
 func (b *rawFS) dirTree(ctx context.Context, d *dirInfo) (*store.Tree, syscall.Errno) {
@@ -103,6 +168,19 @@ func (d *dirInfo) remember(t *store.Tree) {
 	d.kinds.CompareAndSwap(nil, &k)
 }
 
+// issuedDir reports whether the directory with slot is one that this bridge shows or the node table of a handoff
+// issued. It returns no dirInfo for a directory that only the table names, and never reads the store.
+func (b *rawFS) issuedDir(slot uint64) (*dirInfo, bool) {
+	if d, ok := b.dirs.Load(slot); ok {
+		return d.(*dirInfo), true
+	}
+	if b.rctx == nil || slot < 2 {
+		return nil, false
+	}
+	_, ok := b.tbl.Lookup(slot)
+	return nil, ok
+}
+
 // known reports whether id is one that this table issued, as far as this bridge knows the directory that holds it. It
 // never reads the store: it uses the kinds that the bridge recorded when it loaded the tree of the parent, and accepts
 // a file id under a parent whose tree it never loaded, which a bridge that did not issue the id can see.
@@ -112,14 +190,17 @@ func (b *rawFS) known(id uint64) syscall.Errno {
 		return syscall.ESTALE
 	}
 	if ref.Dir {
-		if _, ok := b.dir(ref.Slot); !ok {
+		if _, ok := b.issuedDir(ref.Slot); !ok {
 			return syscall.ESTALE
 		}
 		return 0
 	}
-	pd, ok := b.dir(ref.Parent)
-	if !ok || pd.gitlink {
+	pd, ok := b.issuedDir(ref.Parent)
+	if !ok || (pd != nil && pd.gitlink) {
 		return syscall.ESTALE
+	}
+	if pd == nil {
+		return 0
 	}
 	if pd.slot == nodeid.RootSlot {
 		pd.remember(b.v.rootTree)
@@ -406,21 +487,22 @@ func (b *rawFS) open(ctx context.Context, t *opTimer, in *fuse.OpenIn, out *fuse
 	return &fhandle{v: v, f: bf}, 0
 }
 
-func (b *rawFS) handle(fh, id uint64) *fhandle {
+func (b *rawFS) handle(ctx context.Context, fh, id uint64) *fhandle {
 	if fh == 0 {
 		return nil
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if f := b.files[fh]; f != nil && f.id == id {
-		return f.h
+	f := b.files[fh]
+	b.mu.Unlock()
+	if f == nil || f.id != id {
+		return nil
 	}
-	return nil
+	return f.open(ctx, b)
 }
 
 func (b *rawFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buf []byte) (fuse.ReadResult, fuse.Status) {
 	ctx := fctx(cancel, &in.InHeader)
-	if h := b.handle(in.Fh, in.NodeId); h != nil {
+	if h := b.handle(fctx(cancel, &in.InHeader), in.Fh, in.NodeId); h != nil {
 		res, errno := h.Read(ctx, buf, int64(in.Offset))
 		return res, fuse.Status(errno)
 	}
@@ -463,7 +545,7 @@ func (b *rawFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
 	}
 	b.mu.Unlock()
 	if f != nil {
-		f.h.Release(fctx(cancel, &in.InHeader))
+		f.release(fctx(cancel, &in.InHeader))
 	}
 }
 
@@ -476,13 +558,18 @@ func (b *rawFS) OnUnmount() {
 	b.dirHandles = map[uint64]*dirHandle{}
 	b.mu.Unlock()
 	for _, f := range files {
-		f.h.Release(context.Background())
+		f.release(context.Background())
 	}
 }
 
 func (b *rawFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
-	if h := b.handle(in.Fh, in.NodeId); h != nil {
-		return fuse.Status(h.Flush(fctx(cancel, &in.InHeader)))
+	b.mu.Lock()
+	f := b.files[in.Fh]
+	b.mu.Unlock()
+	if in.Fh != 0 && f != nil && f.id == in.NodeId {
+		_, t := b.v.begin(fctx(cancel, &in.InHeader), opFlush)
+		t.done(0, 0)
+		return fuse.Status(syscall.ENOSYS)
 	}
 	return fuse.Status(b.known(in.NodeId))
 }
@@ -496,7 +583,7 @@ func (b *rawFS) FsyncDir(cancel <-chan struct{}, in *fuse.FsyncIn) fuse.Status {
 }
 
 func (b *rawFS) Lseek(cancel <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekOut) fuse.Status {
-	if h := b.handle(in.Fh, in.NodeId); h != nil {
+	if h := b.handle(fctx(cancel, &in.InHeader), in.Fh, in.NodeId); h != nil {
 		off, errno := h.Lseek(fctx(cancel, &in.InHeader), in.Offset, in.Whence)
 		out.Offset = off
 		return fuse.Status(errno)

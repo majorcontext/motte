@@ -308,3 +308,83 @@ func TestReserveByWriteExtendsWithoutTouchingTheFileHead(t *testing.T) {
 		t.Errorf("file of %d bytes starts %q", len(data), data[:8])
 	}
 }
+
+func TestOpenFileLogContinuesTheLogAndExtendReplaysOnlyTheTail(t *testing.T) {
+	t.Parallel()
+	hd := Header{Key: [16]byte{3}, Base: [20]byte{4}}
+	path := filepath.Join(t.TempDir(), "nodes.log")
+	fl, err := CreateFileLog(path, hd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := NewTable(fl)
+	fill(live)
+	early := live.Len()
+	cut := fl.Position()
+	mid, _ := os.ReadFile(path)
+	pre := NewTable(nil)
+	if _, err := Extend(pre, mid, headerLen(t, mid)); err != nil || pre.Len() != early {
+		t.Fatalf("Extend of the whole records: %d dirs, %v, want %d", pre.Len(), err, early)
+	}
+	if _, err := live.Slot(RootSlot, 900); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, h, tbl, err := OpenFileLog(f)
+	if err != nil || h != hd || tbl.Len() != early+1 || next.Position() <= cut {
+		t.Fatalf("OpenFileLog = %v, %+v, %d dirs, position %d (was %d)", err, h, tbl.Len(), next.Position(), cut)
+	}
+	if _, err := tbl.Slot(RootSlot, 901); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	end, err := Extend(pre, data, cut)
+	if err != nil || pre.Len() != early+2 || end != len(data) {
+		t.Fatalf("Extend of the tail: %d dirs, end %d of %d, %v, want %d dirs", pre.Len(), end, len(data), err, early+2)
+	}
+	if _, rep, err := Replay(data); err != nil || !reflect.DeepEqual(rep.keys, pre.keys) {
+		t.Fatalf("Replay of the continued log differs from the extended table: %v", err)
+	}
+}
+
+func TestOpenFileLogRefusesADamagedLog(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "nodes.log")
+	fl, err := CreateFileLog(path, Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fill(NewTable(fl))
+	if err := fl.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	data[len(data)-2] ^= 0xff
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var re *ReplayError
+	if _, _, _, err := OpenFileLog(f); !errors.As(err, &re) {
+		t.Fatalf("OpenFileLog of a damaged log returned %v, want a ReplayError", err)
+	}
+}
+
+func headerLen(t *testing.T, data []byte) int {
+	t.Helper()
+	r := bytes.NewReader(data)
+	if _, err := readHeader(data, r); err != nil {
+		t.Fatal(err)
+	}
+	return len(data) - r.Len()
+}

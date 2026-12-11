@@ -524,7 +524,7 @@ func TestAHandleOfAnotherNodeIsNotUsed(t *testing.T) {
 		t.Errorf("read of a.txt through the handle of README = %q, %v", data, st)
 	}
 	s.fs.Release(nil, &fuse.ReleaseIn{InHeader: hdr(s.ids["sub/a.txt"]), Fh: o.Fh})
-	if s.fs.(*rawFS).handle(o.Fh, s.ids["README"]) == nil {
+	if s.fs.(*rawFS).handle(t.Context(), o.Fh, s.ids["README"]) == nil {
 		t.Error("the handle of README was released by another node")
 	}
 }

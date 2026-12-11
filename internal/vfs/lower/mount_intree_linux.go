@@ -37,6 +37,10 @@ type Intree struct {
 
 	ref       mountRef
 	unmounted bool
+	cond      *sync.Cond
+	exporting bool
+	handedOff bool
+	gen       uint64
 	attached  atomic.Int32
 }
 
@@ -89,6 +93,7 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 		return nil, errors.Join(err, syscall.Unmount(mnt, syscall.MNT_DETACH))
 	}
 	m := &Intree{mnt: mnt, mopt: mopt, fsys: fsys, srv: srv, ref: ref}
+	m.cond = sync.NewCond(&m.mu)
 	m.serve()
 	if err := fuse.DisablePoll(mnt); err != nil {
 		return nil, errors.Join(err, m.Unmount())
@@ -141,8 +146,14 @@ func (m *Intree) Wait() error {
 		m.attached.Add(1)
 		<-run.done
 		m.mu.Lock()
-		same := run == m.run
+		for m.exporting {
+			m.cond.Wait()
+		}
+		same, handedOff := run == m.run, m.handedOff
 		m.mu.Unlock()
+		if handedOff {
+			return nil
+		}
 		if same {
 			m.mu.Lock()
 			ended := m.ended
@@ -168,10 +179,17 @@ func (m *Intree) unmountedByUs() bool {
 }
 
 // Unmount unmounts the mount and returns the result of the server that ended with it. It never waits for a server that
-// a failed handoff stopped, because that result is already stored.
+// a failed handoff stopped, because that result is already stored. After a handoff it does nothing, because the mount
+// belongs to the new process, and during an export it refuses with ErrExportInProcess.
 func (m *Intree) Unmount() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.handedOff {
+		return nil
+	}
+	if m.exporting {
+		return ErrExportInProcess
+	}
 	if err := syscall.Unmount(m.mnt, 0); err != nil {
 		return err
 	}
