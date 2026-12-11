@@ -33,6 +33,7 @@ type Entry struct {
 	Opaque    bool
 	Origin    string // base path whose blob is the content, when the upper entry holds none
 	NoContent bool
+	Ctime     int64
 }
 
 // Dirent is the lstat of one upper entry. Ctime is in nanoseconds.

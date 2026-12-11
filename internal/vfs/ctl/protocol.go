@@ -164,6 +164,9 @@ type DirtyEntry struct {
 	Kind   string `json:"kind"` // file, symlink, dir, deleted
 	Exec   bool   `json:"exec,omitempty"`
 	Opaque bool   `json:"opaque,omitempty"`
+	// Ctime is the host change time in nanoseconds of a regular file that holds its data. A write through
+	// a shared mapping moves it while the sandbox metadata cache keeps the old lstat.
+	Ctime int64 `json:"ctime_ns,omitempty"`
 }
 
 // ChangeEntry is one file whose content in the view differs from the base tree.

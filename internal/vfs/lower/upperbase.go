@@ -69,7 +69,7 @@ func (b upperBase) List(ctx context.Context, dir string) ([]upperdir.BaseEntry, 
 func DirtyFromUpper(es []upperdir.Entry) []ctl.DirtyEntry {
 	out := make([]ctl.DirtyEntry, len(es))
 	for i, e := range es {
-		out[i] = ctl.DirtyEntry{Path: e.Path, Kind: e.Kind, Exec: e.Exec, Opaque: e.Opaque}
+		out[i] = ctl.DirtyEntry{Path: e.Path, Kind: e.Kind, Exec: e.Exec, Opaque: e.Opaque, Ctime: e.Ctime}
 	}
 	return out
 }

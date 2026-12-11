@@ -254,3 +254,25 @@ func TestScanStableTakesTheModeFromTheStamp(t *testing.T) {
 		t.Fatalf("%+v %+v %v", es, tok, err)
 	}
 }
+
+// TestScanStableTakesTheChangeTimeFromTheDescriptorStat catches a change time that comes from the listing or
+// from the first walk: a store that moves it between the lstat and the attribute read, inside the settle
+// window, must show in the entry of an unsettled scan.
+func TestScanStableTakesTheChangeTimeFromTheDescriptorStat(t *testing.T) {
+	t.Parallel()
+	now := func() time.Time { return time.Unix(1000, 0) }
+	near := now().UnixNano() - 1e6
+	h := &hooks{MemFS: upper("f x")}
+	n, _ := h.Get("x")
+	n.Ctime = near
+	h.Put("x", n)
+	h.attrs = nth(1, "x", func() {
+		n, _ := h.Get("x")
+		n.Ctime = near - 1
+		h.Put("x", n)
+	})
+	es, tok, err := ScanStable(t.Context(), h, "", newBase(), now, nil)
+	if err != nil || len(es) != 1 || es[0].Ctime != near-1 || tok.Settled {
+		t.Fatalf("%+v %+v %v, want the change time %d of the descriptor stat and an unsettled token", es, tok, err, near-1)
+	}
+}

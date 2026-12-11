@@ -382,6 +382,7 @@ struct Pending {
     known: Option<gix::ObjectId>,
     ask_has: bool,
     under_cleared: bool,
+    host_ctime_ns: i64,
 }
 
 fn blob_id(hex: &str) -> Option<gix::ObjectId> {
@@ -585,6 +586,7 @@ pub(crate) struct Item {
     pub(crate) kind: String,
     pub(crate) opaque: bool,
     pub(crate) known: Option<MergedTreeValue>,
+    pub(crate) host_ctime_ns: i64,
 }
 
 impl Item {
@@ -593,6 +595,7 @@ impl Item {
             kind: kind.to_owned(),
             opaque: false,
             known: None,
+            host_ctime_ns: 0,
         }
     }
 }
@@ -751,7 +754,7 @@ impl LockedVfsWorkingCopy {
     }
 
     /// Builds the tree of `items` over the last snapshot tree with jj's snapshot rules. A regular
-    /// file whose `lstat` matches `cache` is not read again.
+    /// file whose `lstat` and host change time match `cache` is not read again.
     async fn build_tree(
         &mut self,
         options: &SnapshotOptions<'_>,
@@ -803,7 +806,7 @@ impl LockedVfsWorkingCopy {
             "dir" if item.opaque => self.clear_subtree(w, path, &rp).await,
             "dir" => self.drop_file_at(w, &rp).await,
             "base" => self.settle_base(w, path, item, rp).await,
-            _ => self.settle_file(w, path, rp).await,
+            _ => self.settle_file(w, path, rp, item.host_ctime_ns).await,
         }
     }
 
@@ -853,12 +856,49 @@ impl LockedVfsWorkingCopy {
         Ok(())
     }
 
+    fn settle_from_stamp(
+        w: &mut Walk<'_>,
+        path: &str,
+        rp: &RepoPathBuf,
+        cur: &MergedTreeValue,
+        md: &fs::Metadata,
+        host_ctime_ns: i64,
+        under_cleared: bool,
+    ) -> Result<bool, SnapshotError> {
+        if !w.trust_stamps {
+            return Ok(false);
+        }
+        let Some(cur_value) = cur.as_resolved() else {
+            return Ok(false);
+        };
+        let Some(sha) = w.cache.and_then(|c| c.hit(path, md, host_ctime_ns)) else {
+            return Ok(false);
+        };
+        let Some(id) = FileId::try_from_hex(sha) else {
+            return Ok(false);
+        };
+        let new_value = Merge::normal(TreeValue::File {
+            id,
+            executable: md.mode() & 0o100 != 0,
+            copy_id: copy_id_of(cur_value),
+        });
+        if under_cleared || new_value != *cur {
+            w.set(rp.clone(), new_value)?;
+        }
+        w.stamps.insert(
+            path.to_owned(),
+            Stamp::of(md, host_ctime_ns, sha.to_owned()),
+        );
+        Ok(true)
+    }
+
     /// A file, symlink or directory that the mount shows. A regular file is queued to be read.
     async fn settle_file(
         &self,
         w: &mut Walk<'_>,
         path: &str,
         rp: RepoPathBuf,
+        host_ctime_ns: i64,
     ) -> Result<(), SnapshotError> {
         let disk = rp.to_fs_path(self.mount())?;
         let md = match fs::symlink_metadata(&disk) {
@@ -894,21 +934,7 @@ impl LockedVfsWorkingCopy {
             return Ok(());
         }
         let exec = md.mode() & 0o100 != 0;
-        if w.trust_stamps
-            && let Some(cur_value) = cur.as_resolved()
-            && let Some(sha) = w.cache.and_then(|c| c.hit(path, &md))
-            && let Some(id) = FileId::try_from_hex(sha)
-        {
-            let new_value = Merge::normal(TreeValue::File {
-                id,
-                executable: exec,
-                copy_id: copy_id_of(cur_value),
-            });
-            if under_cleared || new_value != cur {
-                w.set(rp, new_value)?;
-            }
-            w.stamps
-                .insert(path.to_owned(), Stamp::of(&md, sha.to_owned()));
+        if Self::settle_from_stamp(w, path, &rp, &cur, &md, host_ctime_ns, under_cleared)? {
             return Ok(());
         }
         if md.len() > MAX_LARGE_OBJECT_BYTES {
@@ -935,6 +961,7 @@ impl LockedVfsWorkingCopy {
             known,
             ask_has,
             under_cleared,
+            host_ctime_ns,
         });
         Ok(())
     }
@@ -999,7 +1026,11 @@ impl LockedVfsWorkingCopy {
             if Stamp::cacheable(&pf.md, start_ns) {
                 w.stamps.insert(
                     pf.rp.as_internal_file_string().to_owned(),
-                    Stamp::of(&pf.md, oid.to_string()),
+                    Stamp::of(
+                        &pf.md,
+                        Stamp::host_settled(pf.host_ctime_ns, start_ns),
+                        oid.to_string(),
+                    ),
                 );
             }
             let new_value = match (pf.cur.as_resolved(), data) {

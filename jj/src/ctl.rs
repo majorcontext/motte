@@ -451,6 +451,8 @@ pub struct DirtyEntry {
     pub exec: bool,
     #[serde(default)]
     pub opaque: bool,
+    #[serde(default, rename = "ctime_ns")]
+    pub host_ctime_ns: i64,
 }
 
 #[derive(Debug, Deserialize)]

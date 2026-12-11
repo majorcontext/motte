@@ -374,3 +374,26 @@ func TestOverlaySkipLeavesOutOnlyWhatTheBaseLacks(t *testing.T) {
 }
 
 var _ func(*VFS, context.Context, []string, func(ctl.Token) bool) ([]ctl.DirtyEntry, ctl.Token, bool, error) = (*VFS).DirtySince
+
+// TestOverlayDirtyCarriesTheChangeTimeOfAFileThatHoldsData catches a daemon that hides the host change time
+// of a file, or sends it for a file that holds only metadata: a write through a shared mapping moves it
+// while the lstat of the sandbox stays stale.
+func TestOverlayDirtyCarriesTheChangeTimeOfAFileThatHoldsData(t *testing.T) {
+	t.Parallel()
+	v, up := overlayFixture(t)
+	old := time.Now().Add(-time.Hour).UnixNano()
+	up.Put("a", upperdir.MemNode{Mode: 0o644, Size: 3, Data: []byte("one"), Ctime: old})
+	up.Put("k", upperdir.MemNode{Mode: 0o755, Ctime: old, Xattr: map[string]string{upperdir.XattrMetacopy: ""}})
+	up.Put("ln", upperdir.MemNode{Mode: fs.ModeSymlink | 0o777, Data: []byte("tgt"), Ctime: old})
+	up.Put("d", memWhiteout)
+	es, _, err := v.Dirty(t.Context(), nil)
+	want := []ctl.DirtyEntry{{Path: "a", Kind: "file", Ctime: old}, {Path: "d", Kind: "deleted"}, {Path: "k", Kind: "file", Exec: true}, {Path: "ln", Kind: "symlink"}}
+	if err != nil || !reflect.DeepEqual(es, want) {
+		t.Fatalf("dirty = %+v %v, want %+v", es, err, want)
+	}
+	up.Put("a", upperdir.MemNode{Mode: 0o644, Size: 3, Data: []byte("one"), Ctime: old + 1e9})
+	es, _, err = v.Dirty(t.Context(), nil)
+	if err != nil || len(es) == 0 || es[0].Ctime != old+1e9 {
+		t.Fatalf("dirty after a change of the change time = %+v %v, want ctime %d", es, err, old+1e9)
+	}
+}

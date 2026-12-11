@@ -21,6 +21,8 @@ pub(crate) struct Stamp {
     ctime_ns: i64,
     ino: u64,
     mode: u32,
+    #[serde(default)]
+    host_ctime_ns: i64,
     sha: String,
 }
 
@@ -29,24 +31,38 @@ fn ns(sec: i64, nsec: i64) -> i64 {
 }
 
 impl Stamp {
-    pub(crate) fn of(md: &fs::Metadata, sha: String) -> Self {
+    pub(crate) fn of(md: &fs::Metadata, host_ctime_ns: i64, sha: String) -> Self {
         Self {
             size: md.len(),
             mtime_ns: ns(md.mtime(), md.mtime_nsec()),
             ctime_ns: ns(md.ctime(), md.ctime_nsec()),
             ino: md.ino(),
             mode: md.mode(),
+            host_ctime_ns,
             sha,
         }
     }
 
-    fn matches(&self, md: &fs::Metadata) -> bool {
-        Self::of(md, String::new()).eq_ignoring_sha(self)
+    /// A host change time that the daemon sent must equal the one that the stamp kept: the sandbox
+    /// metadata cache can show an old `lstat` after a write through a shared mapping.
+    fn matches(&self, md: &fs::Metadata, host_ctime_ns: i64) -> bool {
+        Self::of(md, 0, String::new()).eq_ignoring_sha(self)
+            && (host_ctime_ns == 0 || self.host_ctime_ns == host_ctime_ns)
     }
 
     fn eq_ignoring_sha(&self, o: &Self) -> bool {
         (self.size, self.mtime_ns, self.ctime_ns, self.ino, self.mode)
             == (o.size, o.mtime_ns, o.ctime_ns, o.ino, o.mode)
+    }
+
+    /// The host change time to keep for a file read at `start_ns`: zero when it is too recent, because a
+    /// second store in the same clock tick leaves it unchanged, so the next walk must read the file again.
+    pub(crate) fn host_settled(host_ctime_ns: i64, start_ns: i128) -> i64 {
+        if i128::from(host_ctime_ns) + RACY_NS > start_ns {
+            0
+        } else {
+            host_ctime_ns
+        }
     }
 
     /// Whether a file read at `start_ns` may be remembered.
@@ -94,11 +110,11 @@ impl FileCache {
         self.files.get(path).map(|s| s.sha.as_str())
     }
 
-    /// The blob of `path` when `md` is what the stamp recorded.
-    pub(crate) fn hit(&self, path: &str, md: &fs::Metadata) -> Option<&str> {
+    /// The blob of `path` when `md` and the host change time are what the stamp recorded.
+    pub(crate) fn hit(&self, path: &str, md: &fs::Metadata, host_ctime_ns: i64) -> Option<&str> {
         self.files
             .get(path)
-            .filter(|s| s.matches(md))
+            .filter(|s| s.matches(md, host_ctime_ns))
             .map(|s| s.sha.as_str())
     }
 
@@ -125,8 +141,8 @@ mod tests {
         fs::write(&f, "one").unwrap();
         let md = fs::symlink_metadata(&f).unwrap();
         let cache =
-            FileCache::default().with_files([("f".into(), Stamp::of(&md, "aa".into()))].into());
-        assert_eq!(cache.hit("f", &md), Some("aa"));
+            FileCache::default().with_files([("f".into(), Stamp::of(&md, 0, "aa".into()))].into());
+        assert_eq!(cache.hit("f", &md, 0), Some("aa"));
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&f, "two").unwrap();
         let file = fs::OpenOptions::new().write(true).open(&f).unwrap();
@@ -136,7 +152,24 @@ mod tests {
             (md.len(), md.mtime_nsec()),
             (again.len(), again.mtime_nsec())
         );
-        assert_eq!(cache.hit("f", &again), None);
+        assert_eq!(cache.hit("f", &again, 0), None);
+    }
+
+    #[test]
+    fn a_host_change_time_that_moved_is_a_miss_and_an_absent_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("f");
+        fs::write(&f, "one").unwrap();
+        let md = fs::symlink_metadata(&f).unwrap();
+        let stamped = |host| {
+            FileCache::default()
+                .with_files([("f".into(), Stamp::of(&md, host, "aa".into()))].into())
+        };
+        assert_eq!(stamped(7).hit("f", &md, 7), Some("aa"));
+        assert_eq!(stamped(7).hit("f", &md, 8), None);
+        assert_eq!(stamped(7).hit("f", &md, 0), Some("aa"));
+        assert_eq!(stamped(0).hit("f", &md, 8), None);
+        assert_eq!(stamped(0).hit("f", &md, 0), Some("aa"));
     }
 
     #[test]
@@ -144,7 +177,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let md = fs::symlink_metadata(dir.path()).unwrap();
         let c = FileCache::load(dir.path(), "b1", Path::new("/m"))
-            .with_files([("f".into(), Stamp::of(&md, "aa".into()))].into());
+            .with_files([("f".into(), Stamp::of(&md, 0, "aa".into()))].into());
         c.save(dir.path()).unwrap();
         assert_eq!(FileCache::load(dir.path(), "b1", Path::new("/m")), c);
         assert!(

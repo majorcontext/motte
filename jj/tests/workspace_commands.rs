@@ -960,6 +960,63 @@ fn a_snapshot_whose_blobs_are_not_stored_saves_no_stamp_for_them() {
     assert!(!ok && !cache.exists(), "{text}");
 }
 
+/// Catches a shim that trusts its stamp when the daemon shows a newer host change time: the sandbox can
+/// keep the old `lstat` of a file that a shared mapping wrote.
+#[test]
+fn a_moved_host_change_time_makes_the_snapshot_read_the_file_again() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    flush(&f, &ws);
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    std::fs::write(ws.mount.join("a"), "one\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let trace = f.dir.path().join("trace.log");
+    let env = [
+        ("MOTTE_JJ_TRACE", "1"),
+        ("MOTTE_JJ_TRACE_FILE", trace.to_str().unwrap()),
+    ];
+    let mut round = 0;
+    let mut reads = |ctime: Option<i64>| {
+        round += 1;
+        {
+            let mut st = f.daemon.state.lock().unwrap();
+            st.token = format!("b0:1:unsettled.{round}");
+            let mut entry = serde_json::json!({"path": "a", "kind": "file"});
+            if let Some(c) = ctime {
+                entry["ctime_ns"] = c.into();
+            }
+            st.entries = vec![entry];
+        }
+        let _ = std::fs::remove_file(&trace);
+        f.jj_env(&ws.mount, &["st"], &env);
+        let log = std::fs::read_to_string(&trace).unwrap();
+        let line = log.lines().rfind(|l| l.contains("files_read=")).unwrap();
+        let at = line.find("files_read=").unwrap() + "files_read=".len();
+        line[at..]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let future = d.unwrap().as_nanos() as i64 + 3_600_000_000_000;
+    assert_eq!(reads(Some(100)), 1, "the first snapshot reads the file");
+    assert_eq!(reads(Some(100)), 0, "the same host change time is a hit");
+    assert_eq!(reads(Some(200)), 1, "a moved host change time reads again");
+    assert_eq!(reads(None), 0, "a daemon without the field keeps the stamp");
+    assert_eq!(
+        reads(Some(future)),
+        1,
+        "a host change time within the racy margin reads"
+    );
+    assert_eq!(
+        reads(Some(future)),
+        1,
+        "a host change time within the racy margin is no stamp"
+    );
+}
+
 #[test]
 fn a_snapshot_stores_its_blobs_trees_and_commit_in_one_call() {
     let f = Fixture::with(FakeDaemon::full());

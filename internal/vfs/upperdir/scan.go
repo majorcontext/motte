@@ -22,6 +22,9 @@ type scanner struct {
 	out  []Entry
 	tok  Token
 	torn bool
+	// statCtime is the change time of the descriptor stat of the last readMarks, and zero when that stat
+	// did not happen: an entry carries a time only from that stat.
+	statCtime int64
 }
 
 // Scan lists the paths of the merged view that differ from the base tree, sorted by path. root is the
@@ -240,6 +243,9 @@ func (s *scanner) leaf(d Dir, p string, e Dirent, c dirCtx) error {
 		}
 		ent.Exec = e.Mode&0o100 != 0
 		ent.Origin, ent.NoContent = origin, marked && origin == ""
+		if !marked {
+			ent.Ctime = s.statCtime
+		}
 	default:
 		s.tok.add(e)
 	}
@@ -249,6 +255,7 @@ func (s *scanner) leaf(d Dir, p string, e Dirent, c dirCtx) error {
 
 // readMarks takes the mode of e from the stamp, so the executable bit and the token come from one stat.
 func (s *scanner) readMarks(d Dir, e *Dirent) (marked bool, r string, hasRedirect bool, err error) {
+	s.statCtime = 0
 	fa, err := d.OpenAttrs(e.Name)
 	if notExist(err) {
 		s.tok.add(*e)
@@ -272,7 +279,7 @@ func (s *scanner) readMarks(d Dir, e *Dirent) (marked bool, r string, hasRedirec
 		return marked, r, hasRedirect, err
 	}
 	s.tok.add(st)
-	e.Mode = st.Mode
+	e.Mode, s.statCtime = st.Mode, st.Ctime
 	return marked, r, hasRedirect, nil
 }
 

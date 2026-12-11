@@ -1,6 +1,7 @@
 //! The snapshot of overlay mode. The daemon lists what differs between the mount and its base. The
 //! shim settles those paths, and the paths where the last snapshot tree differs from the base, with
-//! jj's own rules, and reads a file again only when its `lstat` changed.
+//! jj's own rules, and reads a file again only when its `lstat` or the host change time that the daemon
+//! sent changed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
@@ -229,6 +230,7 @@ impl LockedVfsWorkingCopy {
                     kind: e.kind,
                     opaque: e.opaque,
                     known: None,
+                    host_ctime_ns: e.host_ctime_ns,
                 },
             );
         }
