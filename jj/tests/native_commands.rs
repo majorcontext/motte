@@ -917,7 +917,7 @@ fn init_over_a_chain(f: &Fixture, length: u32) -> Vec<String> {
         jj_root.to_str().unwrap(),
     ];
     args.extend_from_slice(&NATIVE);
-    f.jj(&mount, &args);
+    f.jj_env(&mount, &args, &[("MOTTE_JJ_KEEP", "off")]);
     chain
 }
 

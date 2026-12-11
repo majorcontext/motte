@@ -441,6 +441,7 @@ pub struct CtlClient {
     known: Mutex<HashSet<gix::ObjectId>>,
     no_batch: AtomicBool,
     read_timeout: Option<std::time::Duration>,
+    endpoint: std::sync::OnceLock<Option<crate::keep::SockId>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -565,6 +566,7 @@ impl CtlClient {
             known: Mutex::new(HashSet::new()),
             no_batch: AtomicBool::new(false),
             read_timeout: None,
+            endpoint: std::sync::OnceLock::new(),
         }
     }
 
@@ -622,8 +624,44 @@ impl CtlClient {
         }
     }
 
+    /// The socket file that every connection of this client reached, when the file was the same
+    /// before and after the connect. A client never talks to two endpoints.
+    fn endpoint(&self) -> Option<&crate::keep::SockId> {
+        self.endpoint.get().and_then(Option::as_ref)
+    }
+
+    fn bind(&self, id: &crate::keep::SockId) -> bool {
+        self.endpoint.get_or_init(|| Some(id.clone())).as_ref() == Some(id)
+    }
+
+    fn keep_id(&self) -> Option<crate::keep::SockId> {
+        let now = crate::keep::SockId::of(&self.path)?;
+        match self.endpoint.get() {
+            None => Some(now),
+            Some(Some(e)) if *e == now => Some(now),
+            Some(_) => None,
+        }
+    }
+
+    fn failed(&self, e: &StoreError) {
+        if !e.is(&Code::NotFound)
+            && let Some(id) = self.endpoint()
+        {
+            crate::keep::drop_sock(id);
+        }
+    }
+
     fn connect(&self) -> StoreResult<Conn> {
+        let before = crate::keep::SockId::of(&self.path);
         let w = UnixStream::connect(&self.path).map_err(|e| self.io_err(e))?;
+        let after = crate::keep::SockId::of(&self.path);
+        let reached = if before == after { before } else { None };
+        let kept = self.endpoint.get_or_init(|| reached.clone());
+        if *kept != reached {
+            return Err(self.io_err(std::io::Error::other(
+                "the control socket was replaced while this command ran",
+            )));
+        }
         w.set_read_timeout(self.read_timeout)
             .map_err(|e| self.io_err(e))?;
         w.set_write_timeout(self.read_timeout)
@@ -639,7 +677,7 @@ impl CtlClient {
         conn.w.write_all(line).map_err(|e| self.io_err(e))?;
         let mut buf = String::new();
         let n = conn.r.read_line(&mut buf).map_err(|e| self.io_err(e))?;
-        if n == 0 {
+        if n == 0 || !buf.ends_with('\n') {
             return Err(self.io_err(std::io::ErrorKind::UnexpectedEof.into()));
         }
         serde_json::from_str(&buf).map_err(|e| StoreError::Protocol(e.to_string()))
@@ -704,15 +742,22 @@ impl CtlClient {
 
     /// Sends a request and returns the answer, or the error that an error answer stands for.
     pub fn call(&self, req: &Request) -> StoreResult<Value> {
-        let v = self.exchange(req)?;
-        match Self::answered(&v) {
+        let answer = self.exchange(req).and_then(|v| match Self::answered(&v) {
             Some(e) => Err(e),
             None => Ok(v),
+        });
+        if let Err(e) = &answer {
+            self.failed(e);
         }
+        answer
     }
 
     fn call_as<T: DeserializeOwned>(&self, req: &Request) -> StoreResult<T> {
-        serde_json::from_value(self.call(req)?).map_err(|e| StoreError::Protocol(e.to_string()))
+        serde_json::from_value(self.call(req)?).map_err(|e| {
+            let e = StoreError::Protocol(e.to_string());
+            self.failed(&e);
+            e
+        })
     }
 
     /// The dirty set: every path where the upper directory differs from the base tree, with the
@@ -749,11 +794,28 @@ impl CtlClient {
         struct Who {
             workspace: String,
         }
-        match self.call_as::<Who>(&Request::Whoami) {
-            Ok(w) => Ok(Some(w.workspace)),
-            Err(e) if e.code() == Some(&Code::UnknownOp) => Ok(None),
-            Err(e) => Err(e),
+        let id = self.keep_id();
+        if let Some(kept) = id.as_ref().and_then(crate::keep::who) {
+            UnixStream::connect(&self.path).map_err(|e| self.io_err(e))?;
+            if self.keep_id() == id && id.as_ref().is_some_and(|i| self.bind(i)) {
+                return Ok(kept);
+            }
         }
+        let seen = id
+            .as_ref()
+            .map_or_else(Default::default, crate::keep::generation);
+        let answer = match self.call_as::<Who>(&Request::Whoami) {
+            Ok(w) => Some(w.workspace),
+            Err(e) if e.code() == Some(&Code::UnknownOp) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(id) = id
+            && self.endpoint() == Some(&id)
+            && self.check_live().is_ok()
+        {
+            crate::keep::keep_who(id, seen, answer.clone());
+        }
+        Ok(answer)
     }
 
     /// The change token of the upper directory, without the directories of `skip` that the base
@@ -986,9 +1048,14 @@ impl CtlClient {
     /// Raises the claim epoch of the mount, which signs the node grants of the daemon, and returns
     /// the epoch in force. The daemon refuses a lower epoch with `vcs_claim_lost`.
     pub fn rebind(&self, epoch: u64) -> StoreResult<u64> {
-        Ok(self
-            .call_as::<wire::EpochReply>(&Request::Rebind { epoch })?
-            .epoch)
+        if let Some(id) = self.keep_id() {
+            crate::keep::drop_sock(&id);
+        }
+        let answer = self.call_as::<wire::EpochReply>(&Request::Rebind { epoch });
+        if let Some(id) = self.endpoint() {
+            crate::keep::drop_sock(id);
+        }
+        Ok(answer?.epoch)
     }
 
     /// Lists the refs of the repo of the workspace.
@@ -1043,7 +1110,7 @@ impl CtlClient {
     }
 
     fn swap_once(&self, req: &Request) -> StoreResult<RefSwap> {
-        let v = self.exchange(req)?;
+        let v = self.exchange(req).inspect_err(|e| self.failed(e))?;
         let Some(e) = Self::answered(&v) else {
             let delete = matches!(req, Request::SwapRef { delete: true, .. });
             return Ok(RefSwap::Swapped(if delete {
@@ -1053,6 +1120,7 @@ impl CtlClient {
             }));
         };
         if !e.is(&Code::GenerationConflict) {
+            self.failed(&e);
             return Err(e);
         }
         let stored = v
@@ -1363,6 +1431,16 @@ impl ObjectStore for CtlClient {
         if let Some(found) = held {
             return Ok(found);
         }
+        let sock = self.keep_id().filter(|_| self.check_live().is_ok());
+        if let Some(s) = &sock
+            && let Some(found) = crate::keep::object(s, id)
+            && self.bind(s)
+        {
+            return Ok(found);
+        }
+        let seen = sock
+            .as_ref()
+            .map_or_else(Default::default, crate::keep::generation);
         let req = Request::Get {
             sha: id.to_string(),
         };
@@ -1370,14 +1448,29 @@ impl ObjectStore for CtlClient {
             Err(e) if e.is(&Code::NotFound) => return Err(StoreError::NotFound(id.to_string())),
             other => other?,
         };
-        let kind = parse_kind(&reply.kind)?;
-        let data = decode(&reply.data)?;
-        if hash_object(kind, &data) != *id {
-            return Err(StoreError::Protocol(format!(
-                "daemon sent wrong bytes for {id}"
-            )));
-        }
+        let checked = parse_kind(&reply.kind).and_then(|kind| {
+            let data = decode(&reply.data)?;
+            if hash_object(kind, &data) != *id {
+                return Err(StoreError::Protocol(format!(
+                    "daemon sent wrong bytes for {id}"
+                )));
+            }
+            Ok((kind, data))
+        });
+        let (kind, data) = match checked {
+            Ok(found) => found,
+            Err(e) => {
+                self.failed(&e);
+                return Err(e);
+            }
+        };
         crate::trace::count(&self.ctx, 1, data.len() as u64);
+        if let Some(sock) = sock
+            && self.endpoint() == Some(&sock)
+            && self.check_live().is_ok()
+        {
+            crate::keep::keep_object(sock, seen, *id, kind, &data);
+        }
         Ok((kind, data))
     }
 
