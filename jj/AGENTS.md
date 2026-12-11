@@ -13,7 +13,7 @@ Some runners load only this file. Read the [repository instructions](../AGENTS.m
 - Run from `jj/`: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.
 - The crash sweeps of `tests/workspace_commands.rs` kill a flush after every third daemon request. `MOTTE_CRASH_SWEEP_FULL=1` kills it after every request; the `jj` workflow sets it on a push to main.
 - `MOTTE_DIFF_COMMITS=5000` runs the larger differential corpus. Run it before a jj pin change.
-- Build the binary with `cargo build --release --locked --bin jj`. The binary is named `jj` because it is jj with the `jj motte` subcommand.
+- Build the binaries with `cargo build --release --locked --bin jj --bin jj-full`. `jj-full` is jj with the `jj motte` subcommand; `jj` is the thin client of the resident server, which runs `jj-full` when it does not serve a command, and which needs `jj-full` beside it. `src/client.rs` and `src/process_env.rs` are compiled into both; keep them free of the rest of the crate.
 
 ## Pin policy
 

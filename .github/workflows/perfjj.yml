@@ -33,7 +33,7 @@ jobs:
         run: go build -o "$RUNNER_TEMP/motte-vfsd" ./cmd/motte-vfsd
       - name: Build jj
         working-directory: jj
-        run: cargo build --release --locked --bin jj
+        run: cargo build --release --locked --bin jj --bin jj-full
       - name: Download modules
         run: go mod download
       - name: Measure
