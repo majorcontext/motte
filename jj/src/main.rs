@@ -175,6 +175,7 @@ fn command_runner() -> CliRunner<'static> {
 }
 
 fn main() -> std::process::ExitCode {
+    motte_jj::resident::stamp("c_main");
     // SAFETY: this is the first statement of main, so no other thread exists.
     unsafe { motte_jj::process_env::spare_helper_spawns() };
     let mut args = std::env::args_os().skip(1);

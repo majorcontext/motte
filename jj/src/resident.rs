@@ -347,6 +347,7 @@ fn outcome_code(handled: Handled) -> u8 {
 }
 
 pub fn try_client() -> Option<u8> {
+    stamp("c_try");
     let mode = mode();
     if mode == Mode::Off || std::env::var_os("COMPLETE").is_some_and(|v| !v.is_empty()) {
         return None;
@@ -364,7 +365,11 @@ pub fn try_client() -> Option<u8> {
     let name = short_hash(std::os::unix::ffi::OsStrExt::as_bytes(root.as_os_str()));
     let sock = dir.join(format!("{name}.sock"));
     let request = Request::new(&cwd, args)?;
-    match exchange(&sock, &request) {
+    stamp("c_prep");
+    let r = exchange(&sock, &request);
+    stamp("c_reply");
+    flush_stamps("C");
+    match r {
         Ok(handled) => Some(outcome_code(handled)),
         Err(Fallback::NoServer) => start_server(mode, &dir, &name, &root, &sock, &request),
         Err(Fallback::Declined) => None,
@@ -700,6 +705,7 @@ fn serve_one(
         deadline: Some(deadline),
     });
     let request: Request = serde_json::from_str(&read_line(&mut reader).ok()?).ok()?;
+    stamp("s_req");
     let cwd = PathBuf::from(&request.cwd);
     let fits = request.build == limits.exe
         && request.env == limits.env
@@ -711,8 +717,10 @@ fn serve_one(
         return None;
     }
     (&conn).write_all(b"accepted\n").ok()?;
+    stamp("s_acc");
     conn.set_read_timeout(Some(left(deadline))).ok()?;
     let fds = recv_fds(conn.as_raw_fd(), 3).ok()?;
+    stamp("s_fds");
     conn.set_read_timeout(None).ok()?;
     if fds
         .iter()
@@ -724,9 +732,13 @@ fn serve_one(
     let outcome = run_on(&conn, &fds, &cwd, request, run);
     drop(fds);
     publish();
+    stamp("s_published");
     let _ = (&conn).write_all(format!("{{\"exit\":{}}}\n", outcome.code).as_bytes());
+    stamp("s_replied");
     let mut outcome = outcome;
     outcome.abandoned |= !drop_parked();
+    stamp("s_dropped");
+    flush_stamps("S");
     Some(outcome)
 }
 
@@ -864,9 +876,11 @@ fn run_on(
     let mask = unsafe { libc::umask(request.umask as libc::mode_t) };
     let args: Vec<OsString> = request.args.into_iter().map(OsString::from).collect();
     let cwd = cwd.to_owned();
+    stamp("s_run");
     jj_cli::cli_util::defer_drops(true);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(args, cwd)));
     jj_cli::cli_util::defer_drops(false);
+    stamp("s_ran");
     let _ = std::io::stdout().flush();
     unsafe { libc::umask(mask) };
     let restored = unsafe { libc::fchdir(home.as_raw_fd()) } == 0;
@@ -876,6 +890,44 @@ fn run_on(
     let mut outcome = result.unwrap_or(failed);
     outcome.abandoned |= cancelled.load(Ordering::SeqCst) || !restored;
     outcome
+}
+
+static STAMPS: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn mono_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+pub fn stamp(label: &'static str) {
+    if std::env::var_os("MOTTE_JJ_TIMING").is_some()
+        && let Ok(mut s) = STAMPS.lock()
+    {
+        s.push((label, mono_ns()));
+    }
+}
+
+pub fn flush_stamps(kind: &str) {
+    let Some(path) = std::env::var_os("MOTTE_JJ_TIMING") else {
+        return;
+    };
+    let Ok(mut s) = STAMPS.lock() else { return };
+    let mut line = String::from(kind);
+    for (k, v) in s.drain(..) {
+        line.push_str(&format!(" {k}={v}"));
+    }
+    line.push('\n');
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
 }
 
 #[cfg(test)]
