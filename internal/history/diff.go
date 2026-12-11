@@ -80,8 +80,23 @@ func (w *walker) dir(ctx context.Context, a, b *SHA) error {
 	if err != nil {
 		return err
 	}
+	var err2 error
+	Merge(ea, eb, func(x, y *Entry) bool {
+		if w.stop {
+			return false
+		}
+		err2 = w.pair(ctx, x, y)
+		return err2 == nil
+	})
+	if err2 != nil {
+		return err2
+	}
+	return nil
+}
+
+func Merge(ea, eb []Entry, f func(x, y *Entry) bool) {
 	i, j := 0, 0
-	for (i < len(ea) || j < len(eb)) && !w.stop {
+	for i < len(ea) || j < len(eb) {
 		var x, y *Entry
 		switch {
 		case i == len(ea):
@@ -104,11 +119,33 @@ func (w *walker) dir(ctx context.Context, a, b *SHA) error {
 		if y != nil {
 			j++
 		}
-		if err := w.pair(ctx, x, y); err != nil {
-			return err
+		if !f(x, y) {
+			return
 		}
 	}
-	return nil
+}
+
+func DirPairs(ea, eb []Entry, f func(a, b *SHA)) {
+	Merge(ea, eb, func(x, y *Entry) bool {
+		e := x
+		if e == nil {
+			e = y
+		}
+		if !e.IsDir() {
+			return true
+		}
+		var a, b *SHA
+		if x != nil {
+			a = &x.SHA
+		}
+		if y != nil {
+			b = &y.SHA
+		}
+		if a == nil || b == nil || *a != *b {
+			f(a, b)
+		}
+		return true
+	})
 }
 
 func (w *walker) pair(ctx context.Context, x, y *Entry) error {

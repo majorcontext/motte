@@ -116,3 +116,12 @@ func BudgetWaited(s *Server) bool {
 	}
 	return !ok
 }
+
+// TryBudget reports whether n bytes of the memory budget of s are free at this moment.
+func TryBudget(s *Server, n int64) bool {
+	release, ok := s.objects.TryReserve(n)
+	if ok {
+		release()
+	}
+	return ok
+}

@@ -114,6 +114,7 @@ type histMem struct {
 	retained int64
 	cap      int64
 	rows     *int
+	extra    int64
 }
 
 func (m *histMem) release() {
@@ -125,7 +126,7 @@ func (m *histMem) release() {
 
 func (m *histMem) take(ctx context.Context, r *http.Request, n int64) error {
 	start := time.Now()
-	rel, err := m.s.objects.Reserve(ctx, n)
+	rel, err := m.s.objects.Reserve(ctx, n+m.extra)
 	store.StatsFrom(r.Context()).AddSlotWait(time.Since(start))
 	if err != nil {
 		return err
@@ -171,6 +172,7 @@ type histReq struct {
 	steps, commits            int
 	restarts                  int
 	pageEnd                   string
+	warm                      string
 }
 
 func (s *Server) newHistReq(r *http.Request, route string) *histReq {
@@ -247,7 +249,7 @@ func (q *histReq) finish(err error) {
 	if q.pageEnd != "" {
 		m.pageEnds.WithLabelValues(q.route, q.pageEnd).Inc()
 	}
-	trace.SpanFromContext(q.r.Context()).SetAttributes(attribute.Int("rows", q.rows), attribute.Int("trees", q.trees), attribute.Int64("tree_bytes", int64(q.treeBytes)), attribute.Int("entries", q.entries), attribute.Int("steps", q.steps), attribute.Int("commits", q.commits), attribute.Int("restarts", q.restarts), attribute.String("page_end", q.pageEnd))
+	trace.SpanFromContext(q.r.Context()).SetAttributes(attribute.Int("rows", q.rows), attribute.Int("trees", q.trees), attribute.Int64("tree_bytes", int64(q.treeBytes)), attribute.Int("entries", q.entries), attribute.Int("steps", q.steps), attribute.Int("commits", q.commits), attribute.Int("restarts", q.restarts), attribute.String("page_end", q.pageEnd), attribute.String("warm", q.warm))
 	q.cancel()
 }
 
@@ -636,11 +638,11 @@ func (q *histReq) log(w http.ResponseWriter, c call) error {
 		}
 		withChanges = true
 	}
-	max := maxLog
+	maxRows := maxLog
 	if withChanges {
-		max = maxLogChanges
+		maxRows = maxLogChanges
 	}
-	limit, err := parseCount(p, "limit", min(defaultLog, max), max)
+	limit, err := parseCount(p, "limit", min(defaultLog, maxRows), maxRows)
 	if err != nil {
 		return err
 	}
@@ -648,10 +650,14 @@ func (q *histReq) log(w http.ResponseWriter, c call) error {
 	if err != nil {
 		return q.mapCtx(err)
 	}
+	warm := withChanges && limit > 1 && q.s.limits.HistoryWarmCommits > 0
+	if warm {
+		q.mem.extra = warmBytes
+	}
 	var body []byte
 	err = q.run(func() error {
 		var err error
-		body, err = q.logPage(reader, sha, limit, withChanges)
+		body, err = q.logPage(reader, warm, sha, limit, withChanges)
 		return err
 	})
 	if err != nil {
@@ -674,7 +680,7 @@ func (q *histReq) parentHeld(reader *store.Reader, sha history.SHA) (bool, error
 	return len(held) == 1 && held[0], nil
 }
 
-func (q *histReq) logPage(reader *store.Reader, start history.SHA, limit int, withChanges bool) ([]byte, error) {
+func (q *histReq) logPage(reader *store.Reader, warm bool, start history.SHA, limit int, withChanges bool) ([]byte, error) {
 	lim := q.s.limits
 	trailer := 128
 	buf := append(make([]byte, 0, 4096), `{"commits":[`...)
@@ -682,6 +688,10 @@ func (q *histReq) logPage(reader *store.Reader, start history.SHA, limit int, wi
 	var next *history.SHA
 	end := ""
 	states := map[string]int{}
+	if warm {
+		stopWarm := q.warmLog(reader, start, min(lim.HistoryWarmCommits, limit))
+		defer func() { q.warm = stopWarm() }()
+	}
 	endPage := func(reason string) {
 		q.pageEnd = reason
 		next = &cur

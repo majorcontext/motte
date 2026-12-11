@@ -49,6 +49,7 @@ type Limits struct {
 	HistoryPath          int
 	HistoryRanges        int
 	HistoryRequestRanges int
+	HistoryWarmCommits   int
 	// SmallDrain bounds the drain of one ref or land request. A zero field takes its default.
 	SmallDrain store.DrainLimits
 	// SmallAdmission holds the marks, in body bytes of one repo, at which a replica stops and again takes small commits.
@@ -117,6 +118,9 @@ func (l Limits) withDefaults() Limits {
 		l.HistoryRequestRanges = 32
 	}
 	l.HistoryRequestRanges = min(l.HistoryRequestRanges, l.HistoryRanges)
+	if l.HistoryWarmCommits == 0 {
+		l.HistoryWarmCommits = 32
+	}
 	if l.Object <= 0 {
 		l.Object = gitpack.MaxObjectBytes
 	}

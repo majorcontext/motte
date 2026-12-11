@@ -915,7 +915,9 @@ func historyRequestsAreBounded(t *testing.T, start historyStart) {
 		}
 		return nil
 	}}
-	e := historySetup(t, start, testserver.WithClock(mock), testserver.WithFaults(faults))
+	noWarm := lowHistory
+	noWarm.HistoryWarmCommits = -1
+	e := historySetup(t, start, testserver.WithClock(mock), testserver.WithFaults(faults), testserver.WithLimits(noWarm))
 	var g hgraph
 	const t0 = 1600000000
 	chainTip := g.node("n0", t0)
