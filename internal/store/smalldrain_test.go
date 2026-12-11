@@ -285,3 +285,21 @@ func TestAnOpThatADrainMovesToTheBucketDuringItsReadIsStillFound(t *testing.T) {
 		t.Fatalf("op read during a drain = %v, want the op", r.err)
 	}
 }
+
+func TestAPutOfAnObjectThatOnlyABodyHoldsWritesAPack(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	ctx := t.Context()
+	if _, err := w.meta.Claim(ctx, "ws1", 1, "o1", repo.String()); err != nil {
+		t.Fatal(err)
+	}
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta))
+	sha := inlineCommit(t, w, "c1", 0, 8)
+	blob := bytes.Repeat([]byte("c1"), 8)
+	if _, err := svc.PutObjects(ctx, repo, []gitpack.Object{{Type: gitpack.Blob, Data: blob}}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := svc.PackStateOf(ctx, repo, []gitpack.SHA{sha}); err != nil || st != store.Packed {
+		t.Fatalf("pack state = %v, %v after a put of an object that only a body held, want Packed", st, err)
+	}
+}

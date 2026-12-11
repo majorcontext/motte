@@ -491,7 +491,8 @@ func (s *Service) GetOp(ctx context.Context, ws string, kind OpKind, id string) 
 // bucket round trip; a large put is of new objects, and the lookups would cost more than they save.
 const heldCheckMax = 64
 
-// allHeld returns the names of objs when the repo holds every one of them, so that the put writes no pack. A failed
+// allHeld returns the names of objs when a pack of the repo holds every one of them, so that the put writes no pack. A
+// body that a small commit holds does not count: the caller may publish a ref at the put, and a ref needs packs. A failed
 // lookup answers false, and the put writes the pack.
 func (s *Service) allHeld(ctx context.Context, repo Repo, objs []gitpack.Object) ([]gitpack.SHA, bool) {
 	if len(objs) > s.heldCheck {
@@ -502,7 +503,7 @@ func (s *Service) allHeld(ctx context.Context, repo Repo, objs []gitpack.Object)
 		names[i] = gitpack.Hash(o.Type, o.Data)
 	}
 	start := time.Now()
-	held, err := s.Has(ctx, repo, names)
+	held, err := s.hasPacked(ctx, repo, names)
 	all := err == nil && !slices.Contains(held, false)
 	statsFrom(ctx).heldCheck(len(names), time.Since(start), all)
 	if !all {

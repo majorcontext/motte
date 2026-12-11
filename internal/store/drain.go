@@ -200,6 +200,15 @@ const (
 	Absent
 )
 
+func (s *Service) hasPacked(ctx context.Context, repo Repo, shas []gitpack.SHA) ([]bool, error) {
+	v, err := s.view(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	v.pending = 0
+	return newReader(v).Has(ctx, shas)
+}
+
 func (s *Service) PackStateOf(ctx context.Context, repo Repo, shas []gitpack.SHA) (PackState, error) {
 	if len(shas) == 0 {
 		return Packed, nil
