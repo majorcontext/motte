@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -119,16 +121,54 @@ func (r *tracer) saw(op string, node, fh uint64, offset func(uint64) bool) bool 
 	return false
 }
 
+func mountMinor(t *testing.T, mnt string) uint32 {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(mnt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(info), "\n") {
+		f := strings.Fields(line)
+		if len(f) > 4 && f[4] == real {
+			_, minor, _ := strings.Cut(f[2], ":")
+			n, err := strconv.ParseUint(minor, 10, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return uint32(n)
+		}
+	}
+	t.Fatalf("no mount at %s", real)
+	return 0
+}
+
+func openRaw(path string) (*os.File, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+func readRaw(path string) ([]byte, error) {
+	f, err := openRaw(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
 // watchdog aborts the connection of the mount at mnt from a process of its own after a minute, because a process that
 // froze in a stop-the-world cannot abort itself. The control file is named by the device number of the mount root. The
 // returned function aborts the connection at once.
 func watchdog(t *testing.T, mnt string) (abort func()) {
 	t.Helper()
-	var st unix.Stat_t
-	if err := unix.Stat(mnt, &st); err != nil {
-		t.Fatal(err)
-	}
-	path := fmt.Sprintf("/sys/fs/fuse/connections/%d/abort", unix.Minor(uint64(st.Dev)))
+	path := fmt.Sprintf("/sys/fs/fuse/connections/%d/abort", mountMinor(t, mnt))
 	sh := exec.Command("sh", "-c", `sleep 60 && echo 1 > "$1"`, "sh", path)
 	sh.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := sh.Start(); err != nil {
@@ -181,7 +221,7 @@ func handoffUnderOverlay(t *testing.T, overlayOpts string) {
 		skipOrFail(t, fmt.Sprintf("the kernel mount failed: %v", err))
 	}
 	abort := watchdog(t, lower)
-	if b, err := os.ReadFile(lower + "/README"); err != nil || string(b) != "hello readme\n" {
+	if b, err := readRaw(lower + "/README"); err != nil || string(b) != "hello readme\n" {
 		t.Fatalf("a file that the process opens on its own mount read %q, %v", b, err)
 	}
 	var overlay atomic.Bool
@@ -213,7 +253,7 @@ func handoffUnderOverlay(t *testing.T, overlayOpts string) {
 		}
 	}
 
-	f, err := os.Open(merged + "/README")
+	f, err := openRaw(merged + "/README")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +262,7 @@ func handoffUnderOverlay(t *testing.T, overlayOpts string) {
 	if _, err := io.ReadFull(f, head); err != nil {
 		t.Fatal(err)
 	}
-	d, err := os.Open(merged + "/many")
+	d, err := openRaw(merged + "/many")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +275,7 @@ func handoffUnderOverlay(t *testing.T, overlayOpts string) {
 	tr.armed.Store(true)
 	pending := make(chan error, 1)
 	go func() {
-		b, err := os.ReadFile(merged + "/sub/a.txt")
+		b, err := readRaw(merged + "/sub/a.txt")
 		if err == nil && string(b) != "alpha" {
 			err = fmt.Errorf("pending read returned %q", b)
 		}
@@ -345,7 +385,7 @@ func TestAKernelFailedHandoffReleasesTheBridgeOnce(t *testing.T) {
 	if err != nil {
 		skipOrFail(t, fmt.Sprintf("the kernel mount failed: %v", err))
 	}
-	f, err := os.Open(m.mnt + "/README")
+	f, err := openRaw(m.mnt + "/README")
 	if err != nil {
 		_ = m.Unmount()
 		t.Fatal(err)
@@ -359,7 +399,7 @@ func TestAKernelFailedHandoffReleasesTheBridgeOnce(t *testing.T) {
 	if n := c.unmounts.Load(); n != 1 {
 		t.Fatalf("the failed handoff released the bridge %d times, want 1", n)
 	}
-	if _, err := os.ReadFile(m.mnt + "/run.sh"); err == nil {
+	if _, err := readRaw(m.mnt + "/run.sh"); err == nil {
 		t.Fatal("a call on a mount without a server succeeded")
 	}
 	closed := make(chan struct{})
@@ -412,7 +452,7 @@ func TestAKernelAbortWithAReplyInFlightIsADisconnect(t *testing.T) {
 	}
 	abort := watchdog(t, m.mnt)
 	reading := make(chan struct{})
-	go func() { _, _ = os.ReadFile(m.mnt + "/README"); close(reading) }()
+	go func() { _, _ = readRaw(m.mnt + "/README"); close(reading) }()
 	<-h.entered
 	abort()
 	close(h.release)

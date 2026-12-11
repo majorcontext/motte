@@ -119,7 +119,7 @@ func TestAKernelMountServesEveryBlobFromItsSegment(t *testing.T) {
 }
 
 func checkFuseFile(path string, want []byte) error {
-	got, err := os.ReadFile(path)
+	got, err := readRaw(path)
 	if err != nil {
 		return err
 	}
@@ -130,7 +130,7 @@ func checkFuseFile(path string, want []byte) error {
 	if err != nil || fi.Size() != int64(len(want)) {
 		return fmt.Errorf("stat = %v %v, want size %d", fi, err, len(want))
 	}
-	f, err := os.Open(path)
+	f, err := openRaw(path)
 	if err != nil {
 		return err
 	}
