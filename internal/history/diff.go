@@ -35,13 +35,27 @@ type walker struct {
 	emit    func(Change) Verdict
 	stop    bool
 	path    []byte
+	pre     Prefetcher
 }
+
+// Prefetcher is a Source that can read the trees of ids together before the walk asks for each. It is a hint: a tree
+// that it does not read, the walk reads by Tree.
+type Prefetcher interface {
+	Prefetch(ctx context.Context, ids []SHA)
+	Peek(ctx context.Context, ids []SHA) map[SHA][]Entry
+}
+
+const lookTrees = 2048
 
 // Diff walks the trees and calls emit for each change in the order of the paths. A tree that lies deeper than maxPath
 // bytes of path ends the walk with one Change that carries the path of the tree and no side, and a Refuse from emit
 // ends it; the walk holds one path buffer and at most maxPath+3 frames, because a tree entry may have an empty name. A maxPath of zero sets no bound.
 func Diff(ctx context.Context, src Source, oldTree, newTree *SHA, after []byte, maxPath int, emit func(Change) Verdict) (complete bool, err error) {
 	w := &walker{src: src, after: after, maxPath: maxPath, emit: emit}
+	w.pre, _ = src.(Prefetcher)
+	if w.pre != nil && (oldTree == nil || newTree == nil || *oldTree != *newTree) {
+		w.look(ctx, oldTree, newTree)
+	}
 	if err := w.dir(ctx, oldTree, newTree); err != nil {
 		return false, err
 	}
@@ -80,8 +94,20 @@ func (w *walker) dir(ctx context.Context, a, b *SHA) error {
 	if err != nil {
 		return err
 	}
+	var perr error
+	merge(ea, eb, func(x, y *Entry) bool {
+		if w.stop {
+			return false
+		}
+		perr = w.pair(ctx, x, y)
+		return perr == nil
+	})
+	return perr
+}
+
+func merge(ea, eb []Entry, f func(x, y *Entry) bool) {
 	i, j := 0, 0
-	for (i < len(ea) || j < len(eb)) && !w.stop {
+	for i < len(ea) || j < len(eb) {
 		var x, y *Entry
 		switch {
 		case i == len(ea):
@@ -104,11 +130,78 @@ func (w *walker) dir(ctx context.Context, a, b *SHA) error {
 		if y != nil {
 			j++
 		}
-		if err := w.pair(ctx, x, y); err != nil {
-			return err
+		if !f(x, y) {
+			return
 		}
 	}
-	return nil
+}
+
+type aheadPair struct {
+	a, b *SHA
+	path []byte
+}
+
+func (w *walker) look(ctx context.Context, oldTree, newTree *SHA) {
+	frontier := []aheadPair{{oldTree, newTree, nil}}
+	left := lookTrees
+	for len(frontier) > 0 && left > 0 && ctx.Err() == nil {
+		var ids []SHA
+		for _, p := range frontier {
+			for _, id := range []*SHA{p.a, p.b} {
+				if id != nil && left > 0 {
+					ids = append(ids, *id)
+					left--
+				}
+			}
+		}
+		w.pre.Prefetch(ctx, ids)
+		trees := w.pre.Peek(ctx, ids)
+		var next []aheadPair
+		for _, p := range frontier {
+			if ctx.Err() != nil {
+				return
+			}
+			ea, ok := peeked(trees, p.a)
+			if !ok {
+				continue
+			}
+			eb, ok := peeked(trees, p.b)
+			if !ok {
+				continue
+			}
+			merge(ea, eb, func(x, y *Entry) bool {
+				e := x
+				if e == nil {
+					e = y
+				}
+				if !e.IsDir() || x != nil && y != nil && x.SHA == y.SHA {
+					return true
+				}
+				path := append(append(bytes.Clone(p.path), e.Name...), '/')
+				if w.maxPath > 0 && len(path)-1 > w.maxPath || w.skipDir(path) {
+					return true
+				}
+				q := aheadPair{path: path}
+				if x != nil {
+					q.a = &x.SHA
+				}
+				if y != nil {
+					q.b = &y.SHA
+				}
+				next = append(next, q)
+				return true
+			})
+		}
+		frontier = next
+	}
+}
+
+func peeked(trees map[SHA][]Entry, id *SHA) ([]Entry, bool) {
+	if id == nil {
+		return nil, true
+	}
+	e, ok := trees[*id]
+	return e, ok
 }
 
 func (w *walker) pair(ctx context.Context, x, y *Entry) error {

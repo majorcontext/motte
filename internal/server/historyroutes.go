@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -277,13 +278,152 @@ type histSource struct {
 	maxEntries int
 	bytes      int64
 	entries    int
+
+	peeked      map[history.SHA][]byte
+	peekedBytes int64
+}
+
+var errPeekSkip = errors.New("history peek skipped")
+
+const (
+	prefetchTrees     = 32
+	prefetchTreeBytes = 64 << 10
+)
+
+func (m *histMem) room(n int64) bool {
+	want := historyBase + 4*(m.objects+n) + m.retained
+	if want > m.cap {
+		return false
+	}
+	if want <= m.held {
+		return true
+	}
+	rel, ok := m.s.objects.TryReserve(want - m.held)
+	if !ok {
+		return false
+	}
+	m.releases, m.held = append(m.releases, rel), want
+	return true
+}
+
+func (t *histSource) Prefetch(ctx context.Context, ids []history.SHA) {
+	for len(ids) > 0 {
+		k := min(len(ids), prefetchTrees)
+		for k > 0 && !t.q.mem.room(int64(k)*prefetchTreeBytes) {
+			k /= 2
+		}
+		if k == 0 || ctx.Err() != nil {
+			return
+		}
+		t.reader.Prefetch(ctx, ids[:k])
+		ids = ids[k:]
+	}
+}
+
+const peekWorkers = 8
+
+func (t *histSource) Peek(ctx context.Context, ids []history.SHA) map[history.SHA][]history.Entry {
+	ids = slices.Compact(slices.SortedFunc(slices.Values(ids), func(a, b history.SHA) int { return bytes.Compare(a[:], b[:]) }))
+	out := make(map[history.SHA][]history.Entry, len(ids))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var crash any
+	next := make(chan history.SHA)
+	for range min(peekWorkers, len(ids)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					mu.Lock()
+					crash = r
+					mu.Unlock()
+				}
+			}()
+			for id := range next {
+				entries, ok := t.peekOne(ctx, id, &mu)
+				if ok {
+					mu.Lock()
+					out[id] = entries
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case next <- id:
+		case <-ctx.Done():
+		}
+	}
+	close(next)
+	wg.Wait()
+	if crash != nil {
+		panic(crash)
+	}
+	return out
+}
+
+func (t *histSource) peekOne(ctx context.Context, id history.SHA, mu *sync.Mutex) ([]history.Entry, bool) {
+	mu.Lock()
+	data, ok := t.peeked[id]
+	mu.Unlock()
+	if !ok {
+		rel, err := t.q.s.hpool.acquire(ctx)
+		if err != nil {
+			return nil, false
+		}
+		var typ gitpack.Type
+		var reserved int64
+		typ, data, err = t.reader.GetCharged(ctx, id, func(size int64) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if size > prefetchTreeBytes || !t.q.mem.room(t.peekedBytes+size) {
+				return errPeekSkip
+			}
+			t.peekedBytes += size
+			reserved = size
+			return nil
+		})
+		rel()
+		if err != nil || typ != gitpack.Tree {
+			mu.Lock()
+			t.peekedBytes -= reserved
+			mu.Unlock()
+			return nil, false
+		}
+		mu.Lock()
+		if t.peeked == nil {
+			t.peeked = map[history.SHA][]byte{}
+		}
+		t.peeked[id] = data
+		mu.Unlock()
+	}
+	entries, err := history.ParseTree(data)
+	return entries, err == nil
+}
+
+func (t *histSource) take(ctx context.Context, id history.SHA) (gitpack.Type, []byte, error) {
+	data, ok := t.peeked[id]
+	if !ok {
+		return t.reader.GetCharged(ctx, id, t.q.mem.check)
+	}
+	delete(t.peeked, id)
+	t.peekedBytes -= int64(len(data))
+	if err := t.q.mem.check(int64(len(data))); err != nil {
+		return 0, nil, err
+	}
+	return gitpack.Tree, data, nil
 }
 
 func (t *histSource) Tree(ctx context.Context, id history.SHA) ([]history.Entry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	typ, data, err := t.reader.GetCharged(ctx, id, t.q.mem.check)
+	typ, data, err := t.take(ctx, id)
 	if err != nil {
 		return nil, mapMissing(err)
 	}
