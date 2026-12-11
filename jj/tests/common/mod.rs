@@ -72,6 +72,10 @@ pub struct State {
     pub reports: Vec<(String, String, i64)>,
     /// The claim epoch in force, which `rebind` raises.
     pub epoch: u64,
+    /// The instance that `whoami` names; each daemon gets its own.
+    pub instance: String,
+    /// A daemon that answers `whoami` with the workspace only, like a release before the instance.
+    pub no_instance: bool,
     /// Ops that answer `unknown_op`, like a daemon that lacks them.
     pub unsupported: BTreeSet<String>,
     /// `walk` answers an unrelated commit instead of the history.
@@ -201,6 +205,11 @@ impl FakeDaemon {
         state.token = "b0:1".into();
         state.workspace = "w1".into();
         state.epoch = 1;
+        static INSTANCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        state.instance = format!(
+            "{:032x}",
+            INSTANCES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+        );
         state.max_line = MAX_LINE_BYTES;
         let state = Arc::new(Mutex::new(state));
         let st = state.clone();
@@ -369,7 +378,12 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "layerpack" => layer_pack(rq),
         "layerstate" => layer_state(rq),
         "spans" if st.span_relay.is_some() => Ok(take_spans(st, rq)),
-        "whoami" if !st.workspace.is_empty() => Ok(json!({"workspace": st.workspace})),
+        "whoami" if !st.workspace.is_empty() && st.no_instance => {
+            Ok(json!({"workspace": st.workspace}))
+        }
+        "whoami" if !st.workspace.is_empty() => {
+            Ok(json!({"workspace": st.workspace, "instance": st.instance, "epoch": st.epoch}))
+        }
         "layermounts" => Ok(
             json!({"layers": [{"index": 0, "key": "e351e3da624489c7b14a883bfd25fe209c9624ddcf8d1ec665b36a51a047d594", "hit": false, "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "roots": ["node_modules"]}]}),
         ),

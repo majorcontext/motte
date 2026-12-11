@@ -3,7 +3,9 @@ package ctl
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -87,6 +89,9 @@ type Server struct {
 	History History
 
 	layersMu sync.RWMutex
+
+	instanceOnce sync.Once
+	instance     string
 
 	opHeads      opHeadsCache
 	known        objectCache
@@ -238,6 +243,17 @@ func readLine(r *bufio.Reader, max int) (line []byte, tooLong bool, err error) {
 	}
 }
 
+func (s *Server) instanceID() string {
+	s.instanceOnce.Do(func() {
+		var b [16]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			panic(err)
+		}
+		s.instance = hex.EncodeToString(b[:])
+	})
+	return s.instance
+}
+
 func (s *Server) epoch() uint64 {
 	if s.Epoch == nil {
 		return 0
@@ -360,7 +376,7 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 		return changesAnswer{s.tokenAnswer(tok), nonNil(cs)}
 	case "whoami":
 		if s.ID != "" {
-			return whoamiAnswer{Workspace: s.ID}
+			return whoamiAnswer{Workspace: s.ID, Instance: s.instanceID(), Epoch: s.epoch()}
 		}
 	case "stats":
 		return s.Workspace.Stats()

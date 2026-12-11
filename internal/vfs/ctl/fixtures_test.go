@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -231,5 +232,9 @@ func TestRebindFollowsAClaimOfTheStore(t *testing.T) {
 	}
 	if got := d.send(`{"op":"rebind","epoch":1}`); got["code"] != "vcs_claim_lost" {
 		t.Fatalf("a lower rebind answers %v", got)
+	}
+	first, second := d.send(`{"op":"whoami"}`), d.send(`{"op":"whoami"}`)
+	if id, _ := first["instance"].(string); !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(id) || second["instance"] != id || first["epoch"] != float64(2) {
+		t.Fatalf("whoami answers %v then %v", first, second)
 	}
 }
