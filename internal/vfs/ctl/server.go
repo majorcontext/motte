@@ -228,6 +228,27 @@ type sinceDirtier interface {
 	DirtySince(ctx context.Context, skip []string, same func(Token) bool) ([]DirtyEntry, Token, bool, error)
 }
 
+// RelBase names the answer that a caller's last snapshot ran on: Match tells whether a token is the one that
+// the answer carried, and Tree is the tree that the snapshot made. A zero RelBase names none.
+type RelBase struct {
+	Match func(Token) bool
+	Tree  string
+}
+
+// RelDirty is the answer of DirtyRel. BaseTree is empty when the entries are against the base tree of the
+// mount.
+type RelDirty struct {
+	Entries   []DirtyEntry
+	Token     Token
+	Unchanged bool
+	BaseTree  string
+	MountTree string
+}
+
+type relDirtier interface {
+	DirtyRel(ctx context.Context, skip []string, same func(Token) bool, rel RelBase) (RelDirty, error)
+}
+
 const maxSince = 256
 
 func (s *Server) dirty(ctx context.Context, rq request) any {
@@ -245,12 +266,27 @@ func (s *Server) dirty(ctx context.Context, rq request) any {
 	var tok Token
 	var unchanged bool
 	var err error
+	if d, ok := s.Workspace.(relDirtier); ok {
+		var rel RelBase
+		if rq.RelToken != "" && len(rq.RelToken) <= maxSince && validTree(rq.RelTree) {
+			rel = RelBase{Match: func(t Token) bool { return t.String(bootID) == rq.RelToken }, Tree: rq.RelTree}
+		}
+		r, err := d.DirtyRel(ctx, rq.Skip, same, rel)
+		if err != nil {
+			return internal(err)
+		}
+		a := dirtyAnswer{s.tokenAnswer(r.Token), nonNil(r.Entries), r.Unchanged, r.MountTree}
+		if r.BaseTree != "" {
+			a.BaseTree = r.BaseTree
+		}
+		return a
+	}
 	if d, ok := s.Workspace.(sinceDirtier); ok {
 		es, tok, unchanged, err = d.DirtySince(ctx, rq.Skip, same)
 	} else {
 		if same != nil {
 			if tok, err = s.Workspace.Token(rq.Skip); err == nil && same(tok) {
-				return dirtyAnswer{s.tokenAnswer(tok), []DirtyEntry{}, true}
+				return dirtyAnswer{s.tokenAnswer(tok), []DirtyEntry{}, true, ""}
 			}
 		}
 		if err == nil {
@@ -260,7 +296,7 @@ func (s *Server) dirty(ctx context.Context, rq request) any {
 	if err != nil {
 		return internal(err)
 	}
-	return dirtyAnswer{s.tokenAnswer(tok), nonNil(es), unchanged}
+	return dirtyAnswer{s.tokenAnswer(tok), nonNil(es), unchanged, ""}
 }
 
 func (s *Server) ObserveRefusal(code api.Code) {

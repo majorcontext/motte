@@ -25,8 +25,10 @@ import (
 type Transport struct {
 	// Bridge selects the FUSE server of the lower layers: lower.BridgeFS, or lower.BridgeRaw. Empty is the node bridge.
 	Bridge string
-	mnt    mounter
-	shared sharedMounts
+	// RelDirty lets the dirty op of each workspace answer against the tree that the caller names.
+	RelDirty bool
+	mnt      mounter
+	shared   sharedMounts
 }
 
 var (
@@ -102,7 +104,7 @@ func closeHost(w transport.Workspace) {
 // mountVolume undoes its steps in reverse order on failure and keeps the volume directory.
 func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o overlayPaths) (*attachment, error) {
 	m := t.mountOps()
-	cfg := lower.Config{Store: w.Cache.Store, CacheDir: w.Cache.Dir, Cache: w.Cache, UID: w.UID, GID: w.GID, Clock: w.Clock, Telemetry: w.Telemetry, Bridge: t.Bridge}
+	cfg := lower.Config{Store: w.Cache.Store, CacheDir: w.Cache.Dir, Cache: w.Cache, UID: w.UID, GID: w.GID, Clock: w.Clock, Telemetry: w.Telemetry, Bridge: t.Bridge, RelDirty: t.RelDirty}
 	base := cfg
 	base.UpperDir, base.Base = o.upper, w.Base
 	ll, err := m.openLower(ctx, base)

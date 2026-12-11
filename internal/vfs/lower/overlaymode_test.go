@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -32,6 +33,11 @@ func (s commitStore) Commit(context.Context, gitpack.SHA) (gitpack.SHA, time.Tim
 // overlayFixture is an overlay-mode VFS over a cached base tree and an in-memory upper directory. The base is
 // a:"1", d/{x:"2", y:"3"}, f:"4", s:"same", k:"6", g/{h:"7", sub: a submodule}.
 func overlayFixture(t *testing.T) (*VFS, *upperdir.MemFS) {
+	v, up, _, _ := overlayFixtureWith(t, false)
+	return v, up
+}
+
+func overlayFixtureWith(t *testing.T, relDirty bool) (*VFS, *upperdir.MemFS, *store.Cache, gitpack.SHA) {
 	t.Helper()
 	c := store.NewCache(nil, t.TempDir())
 	tree := func(es ...store.Entry) gitpack.SHA {
@@ -48,12 +54,12 @@ func overlayFixture(t *testing.T) (*VFS, *upperdir.MemFS) {
 	g := tree(blobEntry("h", "7"), store.Entry{Name: "sub", Mode: 0o160000, SHA: gitpack.Hash(gitpack.Blob, []byte("commit"))})
 	base := tree(blobEntry("a", "1"), store.Entry{Name: "d", Mode: 0o40000, SHA: d}, blobEntry("f", "4"), blobEntry("s", "same"), blobEntry("k", "6"), store.Entry{Name: "g", Mode: 0o40000, SHA: g}, store.Entry{Name: "w", Mode: 0o40000, SHA: w})
 	up := upperdir.NewMemFS()
-	v, err := New(t.Context(), Config{Store: commitStore{tree: base}, Cache: c, Base: base, UpperFS: up})
+	v, err := New(t.Context(), Config{Store: commitStore{tree: base}, Cache: c, Base: base, UpperFS: up, RelDirty: relDirty})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(v.Close)
-	return v, up
+	return v, up, c, base
 }
 
 func memFile(body string, mode fs.FileMode) upperdir.MemNode {
@@ -395,5 +401,152 @@ func TestOverlayDirtyCarriesTheChangeTimeOfAFileThatHoldsData(t *testing.T) {
 	es, _, err = v.Dirty(t.Context(), nil)
 	if err != nil || len(es) == 0 || es[0].Ctime != old+1e9 {
 		t.Fatalf("dirty after a change of the change time = %+v %v, want ctime %d", es, err, old+1e9)
+	}
+}
+
+func withoutTimes(es []ctl.DirtyEntry) []ctl.DirtyEntry {
+	out := slices.Clone(es)
+	for i := range out {
+		out[i].Ctime = 0
+	}
+	return out
+}
+
+func stamped(n upperdir.MemNode, stamp int64) upperdir.MemNode {
+	n.Ctime, n.Ino = stamp, uint64(stamp)
+	return n
+}
+
+// TestOverlayDirtyRelListsOnlyWhatChangedSinceTheNamedWalk requires the answer against the tree of the caller
+// to list each path that changed since the walk that the caller names, and each path that the tree lacks (obj),
+// and no other: a missing entry loses an
+// edit, an extra one is the cost that the answer exists to remove. Every other case gives the whole answer
+// against the base tree of the mount.
+func TestOverlayDirtyRelListsOnlyWhatChangedSinceTheNamedWalk(t *testing.T) {
+	t.Parallel()
+	text := func(tk ctl.Token) string { return tk.String("b") }
+	obj := ctl.DirtyEntry{Path: "obj", Kind: "file"}
+	for _, tc := range []struct {
+		name     string
+		flag     bool
+		edit     func(up *upperdir.MemFS)
+		wrongTok bool
+		want     []ctl.DirtyEntry
+		wantTree bool
+	}{
+		{"an added file", true, func(up *upperdir.MemFS) { up.Put("n", stamped(memFile("new", 0o644), 9)) },
+			false, []ctl.DirtyEntry{{Path: "n", Kind: "file"}, obj}, true},
+		{"an edit of a file that the walk listed", true, func(up *upperdir.MemFS) { up.Put("a", stamped(memFile("two", 0o644), 10)) },
+			false, []ctl.DirtyEntry{{Path: "a", Kind: "file"}, obj}, true},
+		{"a file whose upper entry is gone shows the base file again", true, func(up *upperdir.MemFS) { up.Delete("a") },
+			false, []ctl.DirtyEntry{{Path: "a", Kind: "file"}, obj}, true},
+		{"a deleted base file", true, func(up *upperdir.MemFS) { up.Put("f", stamped(memWhiteout, 11)) },
+			false, []ctl.DirtyEntry{{Path: "f", Kind: "deleted"}, obj}, true},
+		{"nothing changed", true, func(*upperdir.MemFS) {}, false, []ctl.DirtyEntry{obj}, true},
+		{"a walk that the daemon does not hold", true, func(up *upperdir.MemFS) { up.Put("n", stamped(memFile("new", 0o644), 9)) },
+			true, []ctl.DirtyEntry{{Path: "a", Kind: "file"}, {Path: "n", Kind: "file"}, obj}, false},
+		{"the flag is off", false, func(up *upperdir.MemFS) { up.Put("n", stamped(memFile("new", 0o644), 9)) },
+			false, []ctl.DirtyEntry{{Path: "a", Kind: "file"}, {Path: "n", Kind: "file"}, obj}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, up, c, base := overlayFixtureWith(t, tc.flag)
+			up.Put("a", stamped(memFile("one", 0o644), 1))
+			up.Put("obj", stamped(memFile("ignored", 0o644), 2))
+			never := ctl.RelBase{Match: func(ctl.Token) bool { return false }}
+			whole, err := v.DirtyRel(t.Context(), nil, nil, never)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tracked := store.Entry{Name: "a", Mode: 0o100644, SHA: gitpack.Hash(gitpack.Blob, []byte("one"))}
+			rel := gitpack.Hash(gitpack.Tree, store.EncodeTree([]store.Entry{tracked}))
+			putTree(c, store.NewTree(rel, []store.Entry{tracked}))
+			tc.edit(up)
+			want := text(whole.Token)
+			if tc.wrongTok {
+				want = "no such walk"
+			}
+			got, err := v.DirtyRel(t.Context(), nil, nil, ctl.RelBase{Match: func(tk ctl.Token) bool { return text(tk) == want }, Tree: rel.String()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(withoutTimes(got.Entries), tc.want) && len(got.Entries)+len(tc.want) != 0 {
+				t.Errorf("entries %+v, want %+v", got.Entries, tc.want)
+			}
+			if tc.wantTree != (got.BaseTree == rel.String()) || tc.wantTree != (got.MountTree == base.String()) {
+				t.Errorf("base tree %q, mount tree %q", got.BaseTree, got.MountTree)
+			}
+		})
+	}
+}
+
+// TestOverlayDirtyRelGivesTheWholeAnswerForAnotherSkipListAndAnUnsettledWalk catches a relative list that
+// calls a file deleted because the second walk skipped its directory, and one that names a walk that no token
+// can identify.
+func TestOverlayDirtyRelGivesTheWholeAnswerForAnotherSkipListAndAnUnsettledWalk(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		skip []string
+		edit func(up *upperdir.MemFS)
+	}{
+		{"another skip list", []string{"obj"}, func(*upperdir.MemFS) {}},
+		{"an unsettled walk", nil, func(up *upperdir.MemFS) { up.Put("late", upperdir.MemNode{Mode: 0o644, Ctime: time.Now().UnixNano()}) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, up, c, _ := overlayFixtureWith(t, true)
+			up.Put("obj", stamped(memDir, 1))
+			up.Put("obj/keep", stamped(memFile("k", 0o644), 2))
+			whole, err := v.DirtyRel(t.Context(), nil, nil, ctl.RelBase{Match: func(ctl.Token) bool { return false }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			inner := []store.Entry{blobEntry("keep", "k")}
+			innerSHA := gitpack.Hash(gitpack.Tree, store.EncodeTree(inner))
+			putTree(c, store.NewTree(innerSHA, inner))
+			tracked := store.Entry{Name: "obj", Mode: 0o40000, SHA: innerSHA}
+			rel := gitpack.Hash(gitpack.Tree, store.EncodeTree([]store.Entry{tracked}))
+			putTree(c, store.NewTree(rel, []store.Entry{tracked}))
+			tc.edit(up)
+			got, err := v.DirtyRel(t.Context(), tc.skip, nil, ctl.RelBase{Match: func(tk ctl.Token) bool { return tk.String("b") == whole.Token.String("b") }, Tree: rel.String()})
+			if err != nil || got.MountTree != "" || got.BaseTree != "" {
+				t.Errorf("%+v %v, want the whole answer", got, err)
+			}
+		})
+	}
+}
+
+// TestOverlayDirtyRelKeepsAnAmbiguousTokenUnusable catches a daemon that forgets a token that two walks
+// showed over different content and trusts it again at a third walk: the sums of the token hide a swap of two
+// files, so the walk that the caller names could be either.
+func TestOverlayDirtyRelKeepsAnAmbiguousTokenUnusable(t *testing.T) {
+	t.Parallel()
+	v, up, c, _ := overlayFixtureWith(t, true)
+	tracked := store.Entry{Name: "a", Mode: 0o100644, SHA: gitpack.Hash(gitpack.Blob, []byte("one"))}
+	rel := gitpack.Hash(gitpack.Tree, store.EncodeTree([]store.Entry{tracked}))
+	putTree(c, store.NewTree(rel, []store.Entry{tracked}))
+	put := func(a, b int64) {
+		up.Put("a", stamped(memFile("one", 0o644), a))
+		up.Put("b", stamped(memFile("two", 0o644), b))
+	}
+	walk := func(name string) ctl.RelDirty {
+		never := ctl.RelBase{Match: func(ctl.Token) bool { return false }}
+		got, err := v.DirtyRel(t.Context(), nil, nil, never)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return got
+	}
+	put(1, 2)
+	first := walk("first")
+	put(2, 1)
+	if second := walk("second"); second.Token.String("b") != first.Token.String("b") {
+		t.Fatalf("the swap moved the token, so the test shows nothing: %q %q", first.Token.String("b"), second.Token.String("b"))
+	}
+	put(1, 2)
+	walk("third")
+	named := ctl.RelBase{Match: func(tk ctl.Token) bool { return tk.String("b") == first.Token.String("b") }, Tree: rel.String()}
+	got, err := v.DirtyRel(t.Context(), nil, nil, named)
+	if err != nil || got.MountTree != "" || got.BaseTree != "" {
+		t.Errorf("%+v %v, want the whole answer for an ambiguous token", got, err)
 	}
 }

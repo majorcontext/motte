@@ -46,6 +46,10 @@ type VFS struct {
 	statsState
 	cancelStats context.CancelFunc
 
+	relMu     sync.Mutex
+	relStates []*upperdir.State
+	relBad    map[upperdir.Token]struct{}
+
 	statMu   sync.Mutex
 	statMemo map[gitpack.SHA]subStats
 

@@ -63,6 +63,9 @@ type request struct {
 	Skip  []string `json:"skip"`
 	Since string   `json:"since"`
 
+	RelToken string `json:"rel_token"`
+	RelTree  string `json:"rel_tree"`
+
 	Cached bool `json:"cached"`
 
 	Count int `json:"count"`
@@ -151,6 +154,7 @@ type dirtyAnswer struct {
 	tokenAnswer
 	Entries   []DirtyEntry `json:"entries"`
 	Unchanged bool         `json:"unchanged,omitempty"`
+	MountTree string       `json:"mount_tree,omitempty"`
 }
 
 type changesAnswer struct {
@@ -231,3 +235,11 @@ type (
 		Ref api.Ref `json:"ref"`
 	}
 )
+
+func validTree(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}

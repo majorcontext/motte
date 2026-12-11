@@ -42,6 +42,7 @@ func runCSI(ctx context.Context, args []string) error {
 	uid := fl.Uint("uid", 1000, "owner of base files")
 	gid := fl.Uint("gid", 1000, "group of base files")
 	bridge := fl.String("fuse-bridge", "fs", "FUSE server of the lower layers: fs for the go-fuse node bridge, or raw")
+	relDirty := fl.Bool("rel-dirty", false, "answer the dirty op against the tree that the caller names, when the daemon holds the walk that the caller names")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
@@ -63,7 +64,7 @@ func runCSI(ctx context.Context, args []string) error {
 	}
 	p := &csi.NodePlugin{
 		DriverName: *driver, NodeID: *node, StateDir: *state, APIURL: *api,
-		Grant: minter.Mint, AllowedNamespaces: allowed, Transport: &fuseoverlay.Transport{Bridge: *bridge},
+		Grant: minter.Mint, AllowedNamespaces: allowed, Transport: &fuseoverlay.Transport{Bridge: *bridge, RelDirty: *relDirty},
 		UID: uint32(*uid), GID: uint32(*gid), HTTP: &http.Client{Timeout: 2 * time.Minute}, Logger: logger, CacheBytes: *cacheBytes,
 	}
 	if *attachKey != "" {

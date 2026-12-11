@@ -84,6 +84,110 @@ func (v *VFS) DirtySince(ctx context.Context, skip []string, same func(ctl.Token
 	return DirtyFromUpper(es), tok, unchanged, nil
 }
 
+const relStates = 2
+
+// DirtyRel answers like DirtySince, and, when RelDirty is on and the walk of rel.Match is still held, lists
+// only the paths that changed since that walk, against rel.Tree. Any other case gives the whole dirty set
+// against the base tree of the mount.
+func (v *VFS) DirtyRel(ctx context.Context, skip []string, same func(ctl.Token) bool, rel ctl.RelBase) (ctl.RelDirty, error) {
+	if !v.cfg.RelDirty {
+		es, tok, unchanged, err := v.DirtySince(ctx, skip, same)
+		return ctl.RelDirty{Entries: es, Token: tok, Unchanged: unchanged}, err
+	}
+	if v.upperFS == nil {
+		return ctl.RelDirty{}, ErrNoUpper
+	}
+	sk, err := v.skipSet(ctx, skip)
+	if err != nil {
+		return ctl.RelDirty{}, err
+	}
+	var accept func(upperdir.Token) bool
+	if same != nil {
+		accept = func(t upperdir.Token) bool { return same(t) }
+	}
+	mount := UpperBase(v.c, v.base)
+	w, unchanged, err := upperdir.ScanStableWalk(ctx, v.upperFS, "", mount, v.now, sk, accept)
+	if err != nil || unchanged {
+		return ctl.RelDirty{Token: w.Token, Unchanged: unchanged}, err
+	}
+	out := ctl.RelDirty{Entries: DirtyFromUpper(w.Entries), Token: w.Token}
+	var prev *upperdir.State
+	if rel.Match != nil {
+		prev = v.relState(rel.Match)
+	}
+	v.keepState(upperdir.NewState(w))
+	if prev == nil {
+		return out, nil
+	}
+	tree, err := gitpack.ParseSHA(rel.Tree)
+	if err != nil {
+		return out, nil
+	}
+	if _, err := v.c.Tree(ctx, tree); err != nil {
+		return out, nil
+	}
+	es, ok, err := upperdir.Relative(ctx, prev, w, mount, UpperBase(v.c, tree))
+	if err != nil || !ok {
+		return out, nil
+	}
+	out.Entries, out.BaseTree, out.MountTree = DirtyFromUpper(es), rel.Tree, v.base.String()
+	return out, nil
+}
+
+func (v *VFS) relState(match func(ctl.Token) bool) *upperdir.State {
+	v.relMu.Lock()
+	defer v.relMu.Unlock()
+	for _, s := range v.relStates {
+		if match(s.Token) {
+			return s
+		}
+	}
+	return nil
+}
+
+const relAmbiguous = 64
+
+// keepState holds the state of a walk for a later relative answer. A token that two walks showed over
+// different content names no walk, so it stays unusable: a later walk with the same token must not seed it
+// again. Past relAmbiguous such tokens the daemon forgets them and every state with them.
+func (v *VFS) keepState(s *upperdir.State) {
+	if s == nil {
+		return
+	}
+	v.relMu.Lock()
+	defer v.relMu.Unlock()
+	if _, bad := v.relBad[s.Token]; bad {
+		return
+	}
+	var rest []*upperdir.State
+	for _, o := range v.relStates {
+		if o.Token == s.Token && !o.Same(s) {
+			if len(v.relBad) >= relAmbiguous {
+				v.relBad, v.relStates = nil, nil
+				return
+			}
+			if v.relBad == nil {
+				v.relBad = map[upperdir.Token]struct{}{}
+			}
+			v.relBad[s.Token] = struct{}{}
+			for _, k := range v.relStates {
+				if k.Token != s.Token {
+					rest = append(rest, k)
+				}
+			}
+			v.relStates = rest
+			return
+		}
+	}
+	kept := []*upperdir.State{s}
+	for _, o := range v.relStates {
+		if o.Token != s.Token && len(kept) < relStates {
+			kept = append(kept, o)
+		}
+	}
+	v.relStates = kept
+}
+
 // Stats returns the counters of the node cache.
 func (v *VFS) Stats() ctl.Stats {
 	st := ctl.Stats{BlobHits: v.c.BlobHits.Load(), BlobMisses: v.c.BlobMisses.Load(), TreeCalls: v.c.TreeMisses.Load()}

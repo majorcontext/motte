@@ -43,6 +43,8 @@ type Config struct {
 	NodeLog string
 	// UpperFS reads the upper directory. Nil reads UpperDir from the file system.
 	UpperFS upperdir.FS
+	// RelDirty lets the dirty op answer against the tree of the caller's last snapshot when the caller names it.
+	RelDirty bool
 }
 
 // Publication and ParsePublication are the volume attributes of a workspace, shared with the sandbox driver.

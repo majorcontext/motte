@@ -25,31 +25,70 @@ type scanner struct {
 	// statCtime is the change time of the descriptor stat of the last readMarks, and zero when that stat
 	// did not happen: an entry carries a time only from that stat.
 	statCtime int64
+	// stamps holds the stamp of every upper entry that the scan counts, when the caller asks for them. It is nil
+	// after MaxStateEntries entries, so a large upper directory costs no more than the walk.
+	stamps map[string]Stamp
+}
+
+func (s *scanner) count(p string, e Dirent) {
+	s.tok.add(e)
+	if len(s.stamps) >= MaxStateEntries {
+		s.stamps = nil
+	}
+	if s.stamps != nil {
+		s.stamps[p] = Stamp{Ino: e.Ino, Ctime: e.Ctime, Size: e.Size, Mode: e.Mode, Whiteout: e.Whiteout}
+	}
 }
 
 // Scan lists the paths of the merged view that differ from the base tree, sorted by path. root is the
 // upper directory in fsys.
 func Scan(ctx context.Context, fsys FS, root string, base BaseTree, skip Skip) ([]Entry, error) {
-	es, _, err := walkScan(ctx, fsys, root, base, skip)
+	es, _, err := walkScan(ctx, fsys, root, base, skip, false)
 	return es, err
+}
+
+// Stamp is what the scan read of one upper entry: the fields of its token, its mode and whether it is a
+// whiteout.
+type Stamp struct {
+	Ino      uint64
+	Ctime    int64
+	Size     int64
+	Mode     fs.FileMode
+	Whiteout bool
+}
+
+// Walk is the result of one scan: the dirty entries, the token of the entries that the scan read, and, when
+// asked, the stamp of each upper entry by merged path.
+type Walk struct {
+	Entries []Entry
+	Token   Token
+	Stamps  map[string]Stamp
 }
 
 // ScanPrint is Scan that also returns the fingerprint of the entries that it read. The token is unsettled
 // when the scan found an entry gone that it had listed. now is the start of the walk, as for Fingerprint.
 func ScanPrint(ctx context.Context, fsys FS, root string, base BaseTree, now time.Time, skip Skip) ([]Entry, Token, error) {
-	es, s, err := walkScan(ctx, fsys, root, base, skip)
+	w, err := scanWalk(ctx, fsys, root, base, now, skip, false)
+	return w.Entries, w.Token, err
+}
+
+func scanWalk(ctx context.Context, fsys FS, root string, base BaseTree, now time.Time, skip Skip, stamps bool) (Walk, error) {
+	es, s, err := walkScan(ctx, fsys, root, base, skip, stamps)
 	if err != nil {
-		return nil, Token{}, err
+		return Walk{}, err
 	}
+	w := Walk{Entries: es, Stamps: s.stamps}
 	if s.torn {
-		return es, unsettledToken(s.tok.Entries), nil
+		w.Token = unsettledToken(s.tok.Entries)
+	} else {
+		w.Token = s.tok.settle(now)
 	}
-	return es, s.tok.settle(now), nil
+	return w, nil
 }
 
 // walkScan marks the scan torn when an entry that it had listed or opened is gone when it reads it again, so
 // the list may show a state that no token shows.
-func walkScan(ctx context.Context, fsys FS, root string, base BaseTree, skip Skip) ([]Entry, *scanner, error) {
+func walkScan(ctx context.Context, fsys FS, root string, base BaseTree, skip Skip, stamps bool) ([]Entry, *scanner, error) {
 	d, err := fsys.Open(root)
 	if err != nil {
 		return nil, nil, err
@@ -60,6 +99,9 @@ func walkScan(ctx context.Context, fsys FS, root string, base BaseTree, skip Ski
 		return nil, nil, err
 	}
 	s := &scanner{ctx: ctx, base: base, skip: skip, tok: Token{Ctime: st.Ctime, SkipID: skip.id()}}
+	if stamps {
+		s.stamps = map[string]Stamp{}
+	}
 	if _, err := s.dir(d, "", dirCtx{hasOrigin: true, plain: true}); err != nil {
 		return nil, nil, err
 	}
@@ -89,10 +131,10 @@ func (s *scanner) dir(d Dir, m string, c dirCtx) (int, error) {
 		p := join(m, e.Name)
 		switch {
 		case e.Whiteout:
-			s.tok.add(e)
+			s.count(p, e)
 			err = s.whiteout(p, c)
 		case e.Mode.IsDir() && s.skip.has(p):
-			s.tok.add(e)
+			s.count(p, e)
 			n++
 		case e.Mode.IsDir():
 			n++
@@ -101,7 +143,7 @@ func (s *scanner) dir(d Dir, m string, c dirCtx) (int, error) {
 			n++
 			err = s.leaf(d, p, e, c)
 		default:
-			s.tok.add(e)
+			s.count(p, e)
 			err = s.whiteout(p, c)
 		}
 		if err != nil {
@@ -161,7 +203,7 @@ func resolve(c dirCtx, r string) (string, bool) {
 func (s *scanner) child(d Dir, p string, e Dirent, c dirCtx) error {
 	cd, err := d.Open(e.Name)
 	if notExist(err) {
-		s.tok.add(e)
+		s.count(p, e)
 		s.torn = true
 		return nil
 	}
@@ -197,7 +239,7 @@ func (s *scanner) child(d Dir, p string, e Dirent, c dirCtx) error {
 	if err != nil {
 		return err
 	}
-	s.tok.add(st)
+	s.count(p, st)
 	var present, merges bool
 	if c.plain {
 		b, found, err := s.base.Lookup(s.ctx, p)
@@ -234,7 +276,7 @@ func (s *scanner) leaf(d Dir, p string, e Dirent, c dirCtx) error {
 	ent := Entry{Path: p, Kind: KindFile}
 	switch {
 	case e.Mode&fs.ModeSymlink != 0:
-		s.tok.add(e)
+		s.count(p, e)
 		ent.Kind = KindSymlink
 	case e.Mode.IsRegular():
 		marked, same, origin, err := s.metacopy(d, p, &e, c)
@@ -247,18 +289,18 @@ func (s *scanner) leaf(d Dir, p string, e Dirent, c dirCtx) error {
 			ent.Ctime = s.statCtime
 		}
 	default:
-		s.tok.add(e)
+		s.count(p, e)
 	}
 	s.out = append(s.out, ent)
 	return nil
 }
 
 // readMarks takes the mode of e from the stamp, so the executable bit and the token come from one stat.
-func (s *scanner) readMarks(d Dir, e *Dirent) (marked bool, r string, hasRedirect bool, err error) {
+func (s *scanner) readMarks(d Dir, p string, e *Dirent) (marked bool, r string, hasRedirect bool, err error) {
 	s.statCtime = 0
 	fa, err := d.OpenAttrs(e.Name)
 	if notExist(err) {
-		s.tok.add(*e)
+		s.count(p, *e)
 		s.torn = true
 		return false, "", false, nil
 	}
@@ -267,27 +309,27 @@ func (s *scanner) readMarks(d Dir, e *Dirent) (marked bool, r string, hasRedirec
 	}
 	defer func() { _ = fa.Close() }()
 	if _, marked, err = fa.Attr(XattrMetacopy); err != nil {
-		return s.attrErr(*e, false, err)
+		return s.attrErr(p, *e, false, err)
 	}
 	if marked {
 		if r, hasRedirect, err = fa.Attr(XattrRedirect); err != nil {
-			return s.attrErr(*e, true, err)
+			return s.attrErr(p, *e, true, err)
 		}
 	}
 	st, err := fa.Stat()
 	if err != nil {
 		return marked, r, hasRedirect, err
 	}
-	s.tok.add(st)
+	s.count(p, st)
 	e.Mode, s.statCtime = st.Mode, st.Ctime
 	return marked, r, hasRedirect, nil
 }
 
-func (s *scanner) attrErr(e Dirent, marked bool, err error) (bool, string, bool, error) {
+func (s *scanner) attrErr(p string, e Dirent, marked bool, err error) (bool, string, bool, error) {
 	if !notExist(err) {
 		return marked, "", false, err
 	}
-	s.tok.add(e)
+	s.count(p, e)
 	s.torn = true
 	return false, "", false, nil
 }
@@ -297,7 +339,7 @@ func (s *scanner) attrErr(e Dirent, marked bool, err error) (bool, string, bool,
 // file holds its data, or when the marker names no base file. marked reports the marker. same reports a file
 // at its own base path that holds only the metadata of the base file.
 func (s *scanner) metacopy(d Dir, p string, e *Dirent, c dirCtx) (marked, same bool, origin string, err error) {
-	marked, r, hasRedirect, err := s.readMarks(d, e)
+	marked, r, hasRedirect, err := s.readMarks(d, p, e)
 	if err != nil || !marked {
 		return false, false, "", err
 	}

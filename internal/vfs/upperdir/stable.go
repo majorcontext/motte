@@ -18,27 +18,34 @@ func ScanStable(ctx context.Context, fsys FS, root string, base BaseTree, now fu
 }
 
 func ScanStableIf(ctx context.Context, fsys FS, root string, base BaseTree, now func() time.Time, skip Skip, same func(Token) bool) ([]Entry, Token, bool, error) {
-	var es []Entry
+	w, unchanged, err := scanStable(ctx, fsys, root, base, now, skip, same, false)
+	return w.Entries, w.Token, unchanged, err
+}
+
+func ScanStableWalk(ctx context.Context, fsys FS, root string, base BaseTree, now func() time.Time, skip Skip, same func(Token) bool) (Walk, bool, error) {
+	return scanStable(ctx, fsys, root, base, now, skip, same, true)
+}
+
+func scanStable(ctx context.Context, fsys FS, root string, base BaseTree, now func() time.Time, skip Skip, same func(Token) bool, stamps bool) (Walk, bool, error) {
+	var last Walk
 	var entries int64
 	for range stableTries {
 		before, err := Fingerprint(fsys, root, now(), skip)
 		if err != nil {
-			return nil, Token{}, false, err
+			return Walk{}, false, err
 		}
 		entries = before.Entries
 		if same != nil && before.Settled && same(before) {
-			return nil, before, true, nil
+			return Walk{Token: before}, true, nil
 		}
-		var mid Token
-		if es, mid, err = ScanPrint(ctx, fsys, root, base, now(), skip); err != nil {
-			return nil, Token{}, false, err
+		if last, err = scanWalk(ctx, fsys, root, base, now(), skip, stamps); err != nil {
+			return Walk{}, false, err
 		}
-		if !before.Settled {
-			return es, before, false, nil
-		}
-		if before.Same(mid) {
-			return es, before, false, nil
+		if !before.Settled || before.Same(last.Token) {
+			last.Token = before
+			return last, false, nil
 		}
 	}
-	return es, unsettledToken(entries), false, nil
+	last.Token = unsettledToken(entries)
+	return last, false, nil
 }

@@ -329,17 +329,35 @@ func (s *Sim) unmarked(p string) bool {
 
 func val(n snode) string { return fmt.Sprintf("%s|%v|%v", n.content, n.exec, n.link) }
 
-// check requires that the entries of upperdir.Scan, applied to the base leaves, give the leaves of the merged view.
-// Check requires that the dirty set of the upper, applied to the base leaves, gives the merged view.
-func (s *Sim) Check() error {
-	got, err := upperdir.Scan(context.Background(), s.Up, "", s.Lower, nil)
-	if err != nil {
-		return err
+func (s *Sim) Merged() map[string]string {
+	out := map[string]string{}
+	for p, n := range s.mv {
+		if !n.dir {
+			out[p] = val(n)
+		}
 	}
-	applied := map[string]string{}
-	for p, e := range s.Lower.leaves() {
-		applied[p] = val(snode{content: "base:" + p, exec: e.Exec, link: e.Symlink})
+	return out
+}
+
+// Tree is the merged view as a base tree: what a caller that tracks every file of it holds.
+func (s *Sim) Tree() upperdir.BaseTree {
+	var leaves []string
+	for p, n := range s.mv {
+		switch {
+		case n.dir:
+		case n.link:
+			leaves = append(leaves, p+"@")
+		case n.exec:
+			leaves = append(leaves, p+"*")
+		default:
+			leaves = append(leaves, p)
+		}
 	}
+	return newBase(leaves...)
+}
+
+// Apply applies dirty entries to files and checks each entry against the merged view.
+func (s *Sim) Apply(applied map[string]string, got []upperdir.Entry) error {
 	for _, e := range got {
 		for k := range applied {
 			if under(k, e.Path) {
@@ -358,12 +376,23 @@ func (s *Sim) Check() error {
 			applied[e.Path] = val(n)
 		}
 	}
-	want := map[string]string{}
-	for p, n := range s.mv {
-		if !n.dir {
-			want[p] = val(n)
-		}
+	return nil
+}
+
+// Check requires that the dirty set of the upper, applied to the base leaves, gives the merged view.
+func (s *Sim) Check() error {
+	got, err := upperdir.Scan(context.Background(), s.Up, "", s.Lower, nil)
+	if err != nil {
+		return err
 	}
+	applied := map[string]string{}
+	for p, e := range s.Lower.leaves() {
+		applied[p] = val(snode{content: "base:" + p, exec: e.Exec, link: e.Symlink})
+	}
+	if err := s.Apply(applied, got); err != nil {
+		return err
+	}
+	want := s.Merged()
 	if fmt.Sprint(applied) != fmt.Sprint(want) {
 		return fmt.Errorf("applied %v\nwant    %v\nentries %+v", applied, want, got)
 	}
