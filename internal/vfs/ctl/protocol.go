@@ -134,6 +134,8 @@ type walkAnswer struct {
 
 type whoamiAnswer struct {
 	Workspace string `json:"workspace"`
+	Instance  string `json:"instance"`
+	Epoch     uint64 `json:"epoch"`
 }
 
 type tokenAnswer struct {
