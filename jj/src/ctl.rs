@@ -349,6 +349,10 @@ const DEFER_OBJECTS: usize = 1024;
 const SMALL_ITEMS: usize = 128;
 const SMALL_BYTES: usize = 256 << 10;
 
+pub fn small_over_bounds(ops: &[(&'static str, String, Vec<u8>)]) -> bool {
+    ops.len() > SMALL_ITEMS || ops.iter().map(|(_, _, d)| d.len()).sum::<usize>() > SMALL_BYTES
+}
+
 /// Checks that a walk answered the commit `start` first and then only commits that an earlier commit names as a
 /// parent, which is what a breadth-first walk of its ancestry answers.
 fn check_ancestry(start: &gix::ObjectId, commits: &[Vec<u8>]) -> StoreResult<()> {
@@ -899,7 +903,7 @@ impl CtlClient {
     ) -> StoreResult<OpHeadsReply> {
         let mut items = ops.len();
         let mut bytes: usize = ops.iter().map(|(_, _, d)| d.len()).sum();
-        if items > SMALL_ITEMS || bytes > SMALL_BYTES {
+        if small_over_bounds(ops) {
             return Err(too_large(bytes));
         }
         let mut seen = HashSet::new();

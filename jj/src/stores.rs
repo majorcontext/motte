@@ -1091,6 +1091,8 @@ impl MotteOpHeadsStore {
                     return Ok(());
                 }
                 ctl.flush_deferred()?;
+            } else {
+                crate::trace::small_skipped(&ctx, off_reason());
             }
             progress.step("put_ops");
             let put = put_ops(
@@ -1612,9 +1614,20 @@ fn record_flushed(
     Ok(())
 }
 
-pub fn small_commit_on(ctx: &CommandContext) -> bool {
+fn switch_on() -> bool {
     std::env::var("MOTTE_SMALL_COMMIT").is_ok_and(|v| v == "1")
-        && !ctx.small_refused.load(Ordering::SeqCst)
+}
+
+pub fn small_commit_on(ctx: &CommandContext) -> bool {
+    switch_on() && !ctx.small_refused.load(Ordering::SeqCst)
+}
+
+fn off_reason() -> &'static str {
+    if switch_on() {
+        "unknown_op"
+    } else {
+        "switch_off"
+    }
 }
 
 type OpPayloads = Vec<(&'static str, String, Vec<u8>)>;
@@ -1644,6 +1657,20 @@ fn decided_earlier(e: &StoreError) -> bool {
         if wire == "vcs_small_refused" || wire == "vcs_small_expired")
 }
 
+fn skip_reason(e: &StoreError, in_doubt: bool, over_bounds: bool) -> &'static str {
+    if e.is(&Code::UnknownOp) {
+        "unknown_op"
+    } else if over_bounds || e.is(&Code::ObjectTooLarge) {
+        "bounds"
+    } else if in_doubt {
+        "doubt"
+    } else if refused(e) || decided_earlier(e) {
+        "rejected"
+    } else {
+        "other"
+    }
+}
+
 /// A lost answer counts as a swap that may have taken effect, as in `mirror_noting`; so does a
 /// refusal that names an earlier decision of the same request id.
 #[allow(clippy::too_many_arguments)]
@@ -1665,6 +1692,7 @@ fn small_attempt(
     }
     let pending = unstored_closure(ctx, repo, new_id)?;
     let Ok(ops) = read_op_payloads(repo, &pending) else {
+        crate::trace::small_skipped(ctx, "other");
         return Ok(None);
     };
     let remote = match loaded {
@@ -1691,6 +1719,8 @@ fn small_attempt(
             if !doubt && !decided_earlier(&e) && (refused(&e) || unsent(&e)) {
                 sent.store(false, Ordering::SeqCst);
             }
+            let over = crate::ctl::small_over_bounds(&ops);
+            crate::trace::small_skipped(ctx, skip_reason(&e, sent.load(Ordering::SeqCst), over));
             Ok(None)
         }
     }
@@ -2198,5 +2228,17 @@ mod swap_flag_tests {
         assert!(a_swap_may_have_taken_effect(&first, Some(&retry)));
         retry.store(false, Ordering::SeqCst);
         assert!(!a_swap_may_have_taken_effect(&first, Some(&retry)));
+    }
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+
+    #[test]
+    fn a_request_over_the_local_bounds_is_counted_as_bounds_and_not_as_doubt() {
+        let local = StoreError::Local("an object passes the limit".into());
+        assert_eq!(skip_reason(&local, true, true), "bounds");
+        assert_eq!(skip_reason(&local, true, false), "doubt");
     }
 }

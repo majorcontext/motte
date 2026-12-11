@@ -221,12 +221,20 @@ pub struct Op {
 }
 
 pub fn span(name: &'static str) -> Op {
-    let Some(ctx) = crate::context::try_current() else {
-        return Op {
+    match crate::context::try_current() {
+        Some(ctx) => span_in(&ctx, name),
+        None => Op {
             span: None,
             ctx: None,
-        };
-    };
+        },
+    }
+}
+
+pub fn small_skipped(ctx: &Arc<CommandContext>, reason: &'static str) {
+    span_in(ctx, "jj.commit_small.skipped").set_str("reason", reason);
+}
+
+pub fn span_in(ctx: &Arc<CommandContext>, name: &'static str) -> Op {
     let Some(st) = ctx.trace.get() else {
         return Op {
             span: None,
