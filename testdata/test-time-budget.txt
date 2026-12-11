@@ -108,6 +108,8 @@ count internal/vfs/ctl schemas 31
 count internal/vfs/ctl processes 1
 # The kernel takeover tests run only as root, in the fuse workflow: each starts the old and the new process by re-executing the test binary.
 count internal/vfs/lower processes 4
+# The guard lock test of internal/vfs/stage runs only as root, in the fuse workflow: it starts one shell as another user to show that the user cannot open the lock.
+count internal/vfs/stage processes 1
 count internal/vfs/merged servers 21
 count internal/vfs/merged schemas 21
 # TestMergedViewEqualsAPlainDirectory runs git for each of its 25 seeds: init, config, and add and write-tree for every comparison.

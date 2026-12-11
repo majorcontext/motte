@@ -13,6 +13,8 @@ type intreeOpts struct {
 	mnt         string
 	nodeLog     string
 	handoffSock string
+	ctlSock     string
+	uid         int
 }
 
 var errIntree = errors.New("-fuse-intree needs linux on amd64 or arm64")

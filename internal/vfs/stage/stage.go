@@ -6,11 +6,13 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
-	"os"
 	"strings"
 	"sync"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -30,9 +32,22 @@ func checkAbstract(what, path string) error {
 	return nil
 }
 
-// CheckPath refuses a socket path that does not fit a unix socket name or that names an abstract address.
+// CheckLiveName refuses a path whose base name has the form of a staging name or is the name of the guard lock, so that no process publishes a live
+// endpoint that a sweep could take for a leftover.
+func CheckLiveName(what, path string) error {
+	if base := path[len(ParentOf(path)):]; stageName.MatchString(base) || base == lockName {
+		return fmt.Errorf("stage: the %s name %s has the form of a staging name", what, base)
+	}
+	return nil
+}
+
+// CheckPath refuses a socket path that does not fit a unix socket name, that names an abstract address, or whose base
+// name has the form of a staging name.
 func CheckPath(what, path string) error {
 	if err := checkAbstract(what, path); err != nil {
+		return err
+	}
+	if err := CheckLiveName(what, path); err != nil {
 		return err
 	}
 	if len(path) > maxPath {
@@ -52,58 +67,97 @@ func CheckStagePath(what, path string) error {
 	return nil
 }
 
-// Stage is a socket that a process bound at a name of its own beside the socket that another process serves. The other
-// process must not unlink the path when it closes its listener, because Commit renames the staged socket over it and a
-// connect never finds the path missing. Only a successful Commit ends the stage; closing the listener does not remove
-// the staged name, and Abort does.
+// Stage is a socket that a process bound at a name of its own beside the socket that another process serves, in the
+// directory that the guard lock covers, which is checked against the policy through its descriptor. Every step of a stage goes through the descriptor of that directory, so a
+// symbolic link that is retargeted later cannot move it. The other process must not unlink the path when it closes its
+// listener, because Commit renames the staged socket over it and a connect never finds the path missing. Only a
+// successful Commit ends the stage; closing the listener does not remove the staged name, and Abort does.
 type Stage struct {
 	*net.UnixListener
+	dfd        int
 	name, path string
 	mu         sync.Mutex
 	ended      bool
 }
 
-// Bind binds the socket at name. It fails with EADDRINUSE when the name is taken and never removes a name that it did
-// not bind.
+// Bind binds the socket at name, a path through the descriptor of the directory. It fails with EADDRINUSE when the name
+// is taken and never removes a name that it did not bind.
 type Bind func(name string) (*net.UnixListener, error)
 
-// New binds a staging socket for the socket at path, at a name of the form prefix and 16 hexadecimal digits. The prefix
-// is three bytes, one for each kind of socket, so that a sweep can tell the kinds apart and the limits stay the same.
-// The bind is the reservation of the name, and New tries another name when one is taken.
-func New(what, path, prefix string, bind Bind) (*Stage, error) {
-	if len(prefix) != len(".c.") {
-		return nil, fmt.Errorf("stage: the prefix %q of a staging name has %d bytes, want %d", prefix, len(prefix), len(".c."))
+// Kind is a kind of staged socket. The prefix has three bytes, so that a sweep can tell the kinds apart and the limits
+// stay the same, and the network is the socket type of the kind, which a sweep dials.
+type Kind struct{ Prefix, Network string }
+
+var (
+	Control = Kind{".c.", "unix"}
+	Handoff = Kind{".h.", "unixpacket"}
+)
+
+// New binds a staging socket for the socket at path, at a name of the form prefix of the kind and 16 hexadecimal
+// digits. The bind is the reservation of the name, and New tries another name when one is taken.
+func New(what, path string, kind Kind, bind Bind, o Options) (*Stage, error) {
+	if len(kind.Prefix) != len(Control.Prefix) {
+		return nil, fmt.Errorf("stage: the prefix %q of a staging name has %d bytes, want %d", kind.Prefix, len(kind.Prefix), len(Control.Prefix))
 	}
 	return With(what, path, bind, func() (string, error) {
 		var salt [8]byte
 		if _, err := rand.Read(salt[:]); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("%s%x", prefix, salt), nil
-	})
+		return fmt.Sprintf("%s%x", kind.Prefix, salt), nil
+	}, o)
 }
 
-// With is New with the source of the names left to the caller, so a test can make a name collide.
-func With(what, path string, bind Bind, next func() (string, error)) (*Stage, error) {
+func procPath(dfd int, name string) string { return fmt.Sprintf("/proc/self/fd/%d/%s", dfd, name) }
+
+// With is New with the source of the names left to the caller, so a test can make a name collide. It opens the
+// directory once, holds the shared guard lock of the directory from before the first bind to after the last, so a sweep
+// of the directory never sees a name that is bound and does not listen yet, and keeps the descriptor of the directory
+// for the commit and the abort.
+func With(what, path string, bind Bind, next func() (string, error), o Options) (*Stage, error) {
 	if err := CheckStagePath(what, path); err != nil {
 		return nil, err
 	}
+	if err := CheckLiveName(what, path); err != nil {
+		return nil, err
+	}
+	dfd, err := openDir(ParentOf(path))
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(dfd, &st); err != nil {
+		_ = unix.Close(dfd)
+		return nil, err
+	}
+	if bits := fs.FileMode(st.Mode) & o.Mask; bits != 0 {
+		_ = unix.Close(dfd)
+		return nil, fmt.Errorf("stage: the directory of the %s has the mode bits %o that its policy refuses", what, bits)
+	}
+	release, err := lockShared(dfd, ParentOf(path), o)
+	if err != nil {
+		_ = unix.Close(dfd)
+		return nil, err
+	}
+	defer release()
 	for range nameTries {
 		base, err := next()
 		if err != nil {
+			_ = unix.Close(dfd)
 			return nil, err
 		}
-		name := ParentOf(path) + base
-		l, err := bind(name)
+		l, err := bind(procPath(dfd, base))
 		if errors.Is(err, syscall.EADDRINUSE) {
 			continue
 		}
 		if err != nil {
+			_ = unix.Close(dfd)
 			return nil, err
 		}
 		l.SetUnlinkOnClose(false)
-		return &Stage{UnixListener: l, name: name, path: path}, nil
+		return &Stage{UnixListener: l, dfd: dfd, name: base, path: path[len(ParentOf(path)):]}, nil
 	}
+	_ = unix.Close(dfd)
 	return nil, fmt.Errorf("stage: no free staging name for the %s beside %s", what, path)
 }
 
@@ -114,10 +168,11 @@ func (s *Stage) Commit() error {
 	if s.ended {
 		return errors.New("stage: the stage has ended")
 	}
-	if err := os.Rename(s.name, s.path); err != nil {
+	if err := unix.Renameat(s.dfd, s.name, s.dfd, s.path); err != nil {
 		return err
 	}
 	s.ended = true
+	_ = unix.Close(s.dfd)
 	return nil
 }
 
@@ -130,5 +185,6 @@ func (s *Stage) Abort() {
 	}
 	s.ended = true
 	_ = s.UnixListener.Close()
-	_ = os.Remove(s.name)
+	_ = unix.Unlinkat(s.dfd, s.name, 0)
+	_ = unix.Close(s.dfd)
 }

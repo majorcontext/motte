@@ -19,6 +19,8 @@ type intreeOpts struct {
 	mnt         string
 	nodeLog     string
 	handoffSock string
+	ctlSock     string
+	uid         int
 }
 
 func intreeSupported() error { return nil }
@@ -69,6 +71,7 @@ type intreeEnv struct {
 	mount     func(ctx context.Context) (mounted, error)
 	hasLog    func() bool
 	serve     func(ctx context.Context, ln *net.UnixListener, m mounted)
+	sweep     func(o intreeOpts, background bool)
 }
 
 func startIntree(ctx context.Context, v *lower.VFS, o intreeOpts, takeover bool, bindCtl func(replace bool) (func() error, error)) (func() error, func() error, error) {
@@ -85,12 +88,38 @@ func startIntree(ctx context.Context, v *lower.VFS, o intreeOpts, takeover bool,
 			return v.MountIntree(ctx, o.mnt, lower.MountOpts{DefaultPermission: true})
 		},
 		hasLog: func() bool { return v.NodeLogFile() != nil },
+		sweep:  sweepStages,
 		serve: func(ctx context.Context, ln *net.UnixListener, m mounted) {
 			serveTakeovers(ctx, v, m.(*lower.Intree), ln)
 		},
 	}
 	return prepareIntree(ctx, env, o, takeover, bindCtl)
 }
+
+func sweepOptions(o intreeOpts) stage.Options {
+	so := stageOptions()
+	so.Uids = []int{os.Getuid(), o.uid}
+	return so
+}
+
+func sweepStages(o intreeOpts, background bool) {
+	run := func() {
+		res := stage.Sweep([]stage.Target{
+			{Dir: stage.ParentOf(o.ctlSock), Kind: stage.Control, Mask: 0o007, Live: baseOf(o.ctlSock)},
+			{Dir: stage.ParentOf(o.handoffSock), Kind: stage.Handoff, Mask: 0o027, Live: baseOf(o.handoffSock)},
+		}, sweepOptions(o))
+		if res.Removed+res.Vanished > 0 {
+			logger.Info("swept the staging sockets of attempts that ended", "removed", res.Removed, "vanished", res.Vanished)
+		}
+	}
+	if background {
+		go run()
+		return
+	}
+	run()
+}
+
+func baseOf(path string) string { return path[len(stage.ParentOf(path)):] }
 
 func prepareIntree(ctx context.Context, env intreeEnv, o intreeOpts, takeover bool, bindCtl func(replace bool) (func() error, error)) (func() error, func() error, error) {
 	if err := checkNodeLog(o.mnt, o.nodeLog); err != nil {
@@ -125,7 +154,7 @@ func prepareIntree(ctx context.Context, env intreeEnv, o intreeOpts, takeover bo
 				commit, aerr = bindCtl(true)
 			}
 			if aerr == nil {
-				handoff, aerr = lower.StageTakeover(o.handoffSock)
+				handoff, aerr = lower.StageTakeover(o.handoffSock, stageOptions())
 			}
 			if aerr != nil {
 				return nil, errors.Join(aerr, m.Abandon())
@@ -145,11 +174,13 @@ func prepareIntree(ctx context.Context, env intreeEnv, o intreeOpts, takeover bo
 			}
 			env.serve(ctx, handoff.UnixListener, m)
 			handoff = nil
+			env.sweep(o, true)
 			return m.Unmount, m.Wait, nil
 		}
 	}
+	env.sweep(o, false)
 	var err error
-	if handoff, err = lower.StageTakeover(o.handoffSock); err != nil {
+	if handoff, err = lower.StageTakeover(o.handoffSock, stageOptions()); err != nil {
 		return nil, nil, err
 	}
 	if m, err = env.mount(ctx); err != nil {

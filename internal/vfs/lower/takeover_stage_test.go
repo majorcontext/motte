@@ -14,7 +14,7 @@ import (
 )
 
 func listenTakeover(path string) (*net.UnixListener, error) {
-	st, err := StageTakeover(path)
+	st, err := StageTakeover(path, stage.Options{})
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +87,7 @@ func TestAStageThatFailsLeavesTheSocketOfTheOldProcessAnswering(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = old.Close() })
-	if _, err := StageTakeover(path); err == nil {
+	if _, err := StageTakeover(path, stage.Options{}); err == nil {
 		t.Fatal("a stage with no room for its name was bound")
 	}
 	if !reaches(t, path, old) {
@@ -98,7 +98,7 @@ func TestAStageThatFailsLeavesTheSocketOfTheOldProcessAnswering(t *testing.T) {
 func TestTheStagedNameOfAHandoffSocketHasItsOwnPrefixAndFitsAtTheLimit(t *testing.T) {
 	t.Parallel()
 	dir := dirWithParentOf(t, 88)
-	st, err := StageTakeover(filepath.Join(dir, "handoff.sock"))
+	st, err := StageTakeover(filepath.Join(dir, "handoff.sock"), stage.Options{})
 	if err != nil {
 		t.Fatalf("a stage at a parent of 88 bytes with its slash: %v", err)
 	}
@@ -121,7 +121,7 @@ func TestAStageRefusesAParentThatOthersOrTheGroupCanWrite(t *testing.T) {
 		if err := os.Chmod(dir, c.mode); err != nil {
 			t.Fatal(err)
 		}
-		st, err := StageTakeover(filepath.Join(dir, "h"))
+		st, err := StageTakeover(filepath.Join(dir, "h"), stage.Options{})
 		if (err == nil) != c.ok {
 			t.Errorf("mode %o: %v, want ok %v", c.mode, err, c.ok)
 		}
@@ -133,7 +133,7 @@ func TestAStageRefusesAParentThatOthersOrTheGroupCanWrite(t *testing.T) {
 
 func TestAStageRefusesAPathThatGoDialsAsAnAbstractAddress(t *testing.T) {
 	t.Parallel()
-	if _, err := StageTakeover("@handoff"); err == nil {
+	if _, err := StageTakeover("@handoff", stage.Options{}); err == nil {
 		t.Fatal("a path that starts with @ was staged")
 	}
 	if err := stage.CheckPath("handoff socket", "./@handoff"); err != nil {
@@ -149,7 +149,7 @@ func TestAStagedTakeoverSocketReplacesTheOldOneOnlyAtTheCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = old.Close() })
-	st, err := StageTakeover(path)
+	st, err := StageTakeover(path, stage.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

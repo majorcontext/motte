@@ -15,6 +15,7 @@ import (
 
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/stage"
 )
 
 type fakeMount struct{ abandoned, unmounted atomic.Bool }
@@ -36,6 +37,8 @@ type rig struct {
 	afterAdopt         func()
 	nodeLog            string
 	preReplays         int
+	fresh              bool
+	sweep              func(o intreeOpts, background bool)
 }
 
 func newRig(t *testing.T) *rig {
@@ -63,7 +66,15 @@ func newRig(t *testing.T) *rig {
 
 func (r *rig) bindCtl(replace bool) (func() error, error) {
 	var err error
-	if r.ctlStage, err = ctl.StageReplace(r.ctlPath, os.Getuid(), os.Getgid()); err != nil {
+	if !replace {
+		l, err := ctl.Listen(r.ctlPath, os.Getuid(), os.Getgid())
+		if err != nil {
+			return nil, err
+		}
+		r.ln = l
+		return func() error { return nil }, nil
+	}
+	if r.ctlStage, err = ctl.StageReplace(r.ctlPath, os.Getuid(), os.Getgid(), stage.Options{}); err != nil {
 		return nil, err
 	}
 	r.ln = r.ctlStage.UnixListener
@@ -73,6 +84,9 @@ func (r *rig) bindCtl(replace bool) (func() error, error) {
 func (r *rig) env() intreeEnv {
 	return intreeEnv{
 		request: func(ctx context.Context, _ string, adopt func(dev, log *os.File, state []byte) (lower.Adopted, error)) (bool, error) {
+			if r.fresh {
+				return false, nil
+			}
 			if _, err := adopt(nil, nil, nil); err != nil {
 				return false, err
 			}
@@ -89,11 +103,16 @@ func (r *rig) env() intreeEnv {
 		mount:  func(context.Context) (mounted, error) { return r.mount, nil },
 		hasLog: func() bool { return true },
 		serve:  func(_ context.Context, ln *net.UnixListener, _ mounted) { r.served = ln },
+		sweep: func(o intreeOpts, background bool) {
+			if r.sweep != nil {
+				r.sweep(o, background)
+			}
+		},
 	}
 }
 
 func (r *rig) prepare() error {
-	_, _, err := prepareIntree(context.Background(), r.env(), intreeOpts{mnt: filepath.Join(filepath.Dir(r.ctlPath), "mnt"), nodeLog: r.nodeLog, handoffSock: r.handoff}, true, r.bindCtl)
+	_, _, err := prepareIntree(context.Background(), r.env(), intreeOpts{mnt: filepath.Join(filepath.Dir(r.ctlPath), "mnt"), nodeLog: r.nodeLog, handoffSock: r.handoff, ctlSock: r.ctlPath, uid: os.Getuid()}, true, r.bindCtl)
 	if err != nil {
 		dropCtl(r.ln, r.ctlStage)
 	}
@@ -154,7 +173,7 @@ func TestAHandoffStageThatFailsAfterTheControlStageLeavesTheOldProcessServing(t 
 	t.Parallel()
 	r := newRig(t)
 	dir := filepath.Dir(r.ctlPath)
-	other, err := ctl.StageReplace(r.ctlPath, os.Getuid(), os.Getgid())
+	other, err := ctl.StageReplace(r.ctlPath, os.Getuid(), os.Getgid(), stage.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +188,7 @@ func TestAHandoffStageThatFailsAfterTheControlStageLeavesTheOldProcessServing(t 
 	if r.ctlStage == nil {
 		t.Fatalf("the control stage was not bound before the failure: %v", err)
 	}
-	if !strings.Contains(err.Error(), "takeover socket") {
+	if !strings.Contains(err.Error(), "handoff socket") {
 		t.Fatalf("the failure is not the one of the handoff stage: %v", err)
 	}
 	if r.ready {
@@ -178,7 +197,7 @@ func TestAHandoffStageThatFailsAfterTheControlStageLeavesTheOldProcessServing(t 
 	if !r.mount.abandoned.Load() {
 		t.Fatal("the adoption was not abandoned")
 	}
-	if names := glob(t, dir, ".c.*"); len(names) != 1 || names[0] != other.Addr().String() {
+	if names := glob(t, dir, ".c.*"); len(names) != 1 || filepath.Base(names[0]) != filepath.Base(other.Addr().String()) {
 		t.Fatalf("control stages %v, want only the one of the other attempt", names)
 	}
 	if !reaches(t, r.ctlPath, "unix", r.oldCtl) || !reaches(t, r.handoff, "unixpacket", r.oldHandoff) {
@@ -268,5 +287,112 @@ func TestARefusedNodeLogIsNeverReadBeforeItIsChecked(t *testing.T) {
 	}
 	if r.ctlStage != nil {
 		t.Fatal("a refused node log still staged a socket")
+	}
+}
+
+type sweepCall struct {
+	background         bool
+	ctlNames, hoNames  []string
+	handoffIsNewSocket bool
+	served             bool
+}
+
+func (r *rig) recordSweeps(t *testing.T, calls *[]sweepCall) {
+	t.Helper()
+	dir := filepath.Dir(r.ctlPath)
+	r.sweep = func(o intreeOpts, background bool) {
+		c := sweepCall{background: background, ctlNames: glob(t, dir, ".c.*"), hoNames: glob(t, dir, ".h.*"), served: r.served != nil}
+		c.handoffIsNewSocket = r.served != nil && reaches(t, r.handoff, "unixpacket", r.served)
+		*calls = append(*calls, c)
+	}
+}
+
+func TestAFreshStartSweepsBeforeItsFirstStageAndATakeoverAfterBothCommits(t *testing.T) {
+	t.Parallel()
+	var calls []sweepCall
+	r := newRig(t)
+	r.recordSweeps(t, &calls)
+	r.fresh = true
+	_ = r.oldCtl.Close()
+	_ = r.oldHandoff.Close()
+	_ = os.Remove(r.ctlPath)
+	_ = os.Remove(r.handoff)
+	if err := r.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.ln.Close(); _ = r.served.Close() })
+	if len(calls) != 1 || calls[0].background || len(calls[0].ctlNames)+len(calls[0].hoNames) != 0 || calls[0].served {
+		t.Fatalf("a fresh start swept %+v, want one synchronous sweep before any stage", calls)
+	}
+	calls = nil
+	r = newRig(t)
+	r.recordSweeps(t, &calls)
+	if err := r.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.ctlStage.UnixListener.Close(); _ = r.served.Close() })
+	if len(calls) != 1 || !calls[0].background || len(calls[0].ctlNames)+len(calls[0].hoNames) != 0 || !calls[0].served || !calls[0].handoffIsNewSocket {
+		t.Fatalf("a takeover swept %+v, want one background sweep after both commits", calls)
+	}
+}
+
+func deadSocket(t *testing.T, network, path string) {
+	t.Helper()
+	l, err := net.ListenUnix(network, &net.UnixAddr{Name: path, Net: network})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.SetUnlinkOnClose(false)
+	_ = l.Close()
+}
+
+func TestSweepStagesSweepsBothDirectoriesAndRefusesOneThatBreaksItsPolicy(t *testing.T) {
+	t.Parallel()
+	mk := func() string {
+		dir, err := os.MkdirTemp("", "sw")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return dir
+	}
+	ctlDir, hoDir := mk(), mk()
+	o := intreeOpts{ctlSock: filepath.Join(ctlDir, "ctl.sock"), handoffSock: filepath.Join(hoDir, "handoff.sock"), uid: os.Getuid()}
+	deadCtl, deadHo := filepath.Join(ctlDir, ".c.0000000000000001"), filepath.Join(hoDir, ".h.0000000000000002")
+	deadSocket(t, "unix", deadCtl)
+	deadSocket(t, "unixpacket", deadHo)
+	sweepStages(o, false)
+	for _, p := range []string{deadCtl, deadHo} {
+		if _, err := os.Lstat(p); err == nil {
+			t.Errorf("the dead stage %s was kept", p)
+		}
+	}
+	deadSocket(t, "unix", deadCtl)
+	deadSocket(t, "unixpacket", deadHo)
+	if err := os.Chmod(hoDir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	sweepStages(o, false)
+	if _, err := os.Lstat(deadHo); err != nil {
+		t.Errorf("a handoff directory that its group can write was swept: %v", err)
+	}
+	if _, err := os.Lstat(deadCtl); err == nil {
+		t.Error("the control directory was not swept")
+	}
+}
+
+func TestAFailedSweepOfOneDirectoryDoesNotStopTheStartOrTheOtherSweep(t *testing.T) {
+	t.Parallel()
+	hoDir, err := os.MkdirTemp("", "sw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(hoDir) })
+	dead := filepath.Join(hoDir, ".h.0000000000000002")
+	deadSocket(t, "unixpacket", dead)
+	o := intreeOpts{ctlSock: filepath.Join(hoDir, "missing", "ctl.sock"), handoffSock: filepath.Join(hoDir, "handoff.sock"), uid: os.Getuid()}
+	sweepStages(o, false)
+	if _, err := os.Lstat(dead); err == nil {
+		t.Fatal("the sweep of the handoff directory did not run after the control directory failed")
 	}
 }

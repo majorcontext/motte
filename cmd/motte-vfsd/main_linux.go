@@ -83,7 +83,10 @@ func runCSI(ctx context.Context, args []string) error {
 	return p.Serve(ctx, *endpoint)
 }
 
-func checkTakeoverPaths(ctlSock, handoffSock string, takeover bool) error {
+func checkTakeoverPaths(ctlSock, handoffSock, nodeLog string, takeover bool) error {
+	if err := stage.CheckLiveName("node log", nodeLog); err != nil {
+		return err
+	}
 	if err := ctl.CheckPath(ctlSock); err != nil {
 		return err
 	}
@@ -97,6 +100,13 @@ func checkTakeoverPaths(ctlSock, handoffSock string, takeover bool) error {
 		return ctl.CheckStagePath(ctlSock)
 	}
 	return nil
+}
+
+func stageOptions() stage.Options {
+	return stage.Options{
+		Info: func(format string, args ...any) { logger.Info(fmt.Sprintf(format, args...)) },
+		Warn: func(format string, args ...any) { logger.Warn(fmt.Sprintf(format, args...)) },
+	}
 }
 
 func dropCtl(ln net.Listener, ctlStage *ctl.Stage) {
@@ -133,7 +143,7 @@ func runMount(ctx context.Context, args []string) error {
 	if (*takeover || *nodeLog != "" || *handoffSock != "") && !*intree {
 		return errors.New("-takeover, -node-log and -handoff-sock need -fuse-intree")
 	}
-	iopts := intreeOpts{mnt: *mnt, nodeLog: *nodeLog, handoffSock: *handoffSock}
+	iopts := intreeOpts{mnt: *mnt, nodeLog: *nodeLog, handoffSock: *handoffSock, ctlSock: *ctlSock, uid: int(*uid)}
 	if *intree {
 		if err := intreeSupported(); err != nil {
 			return err
@@ -144,7 +154,7 @@ func runMount(ctx context.Context, args []string) error {
 		if iopts.handoffSock == "" {
 			iopts.handoffSock = filepath.Join(filepath.Dir(*ctlSock), "handoff.sock")
 		}
-		if err := checkTakeoverPaths(*ctlSock, iopts.handoffSock, *takeover); err != nil {
+		if err := checkTakeoverPaths(*ctlSock, iopts.handoffSock, iopts.nodeLog, *takeover); err != nil {
 			return err
 		}
 	}
@@ -172,7 +182,7 @@ func runMount(ctx context.Context, args []string) error {
 		var err error
 		commit := func() error { return nil }
 		if replace {
-			if ctlStage, err = ctl.StageReplace(*ctlSock, int(*uid), int(*gid)); err == nil {
+			if ctlStage, err = ctl.StageReplace(*ctlSock, int(*uid), int(*gid), stageOptions()); err == nil {
 				ln, commit = ctlStage.UnixListener, ctlStage.Commit
 			}
 		} else {

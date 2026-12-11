@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/stage"
 )
 
 func TestTheNodeLogMayNotLieOnTheMountOrBeASymbolicLink(t *testing.T) {
@@ -56,11 +57,11 @@ func TestAStartThatFailsAbortsOnlyItsOwnStage(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	path := filepath.Join(dir, "ctl.sock")
-	first, err := ctl.StageReplace(path, os.Getuid(), os.Getgid())
+	first, err := ctl.StageReplace(path, os.Getuid(), os.Getgid(), stage.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := ctl.StageReplace(path, os.Getuid(), os.Getgid())
+	second, err := ctl.StageReplace(path, os.Getuid(), os.Getgid(), stage.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,10 +80,10 @@ func TestTheCtlStagingLimitAppliesOnlyToATakeover(t *testing.T) {
 	t.Parallel()
 	ctlPath := "/" + strings.Repeat("d", 90) + "/ctl.sock"
 	short := "/run/m/handoff.sock"
-	if err := checkTakeoverPaths(ctlPath, short, false); err != nil {
+	if err := checkTakeoverPaths(ctlPath, short, "", false); err != nil {
 		t.Fatalf("a start without takeover refused for a stage it never makes: %v", err)
 	}
-	if err := checkTakeoverPaths(ctlPath, short, true); err == nil {
+	if err := checkTakeoverPaths(ctlPath, short, "", true); err == nil {
 		t.Fatal("a takeover start with no room for its ctl stage was accepted")
 	}
 }
@@ -105,9 +106,21 @@ func TestThePathsAreCheckedBeforeAnyStartOfEveryKind(t *testing.T) {
 			"ctl abstract":                 {"@ctl", "/run/m/h", false},
 			"handoff dot slash at":         {"/run/m/c", "./@handoff", true},
 		} {
-			if err := checkTakeoverPaths(c.ctl, c.handoff, takeover); (err == nil) != c.ok {
+			if err := checkTakeoverPaths(c.ctl, c.handoff, "/run/m/nodes.log", takeover); (err == nil) != c.ok {
 				t.Errorf("%s, takeover %v: %v, want ok %v", name, takeover, err, c.ok)
 			}
+		}
+	}
+}
+
+func TestTheNodeLogMayNotHaveTheFormOfAStagingName(t *testing.T) {
+	t.Parallel()
+	for _, takeover := range []bool{false, true} {
+		if err := checkTakeoverPaths("/run/m/c", "/run/m/h", "/run/m/.h.0123456789abcdef", takeover); err == nil {
+			t.Fatalf("a node log with a staging name was accepted, takeover %v", takeover)
+		}
+		if err := checkTakeoverPaths("/run/m/c", "/run/m/h", "/run/m/.h.0123456789abcdeF", takeover); err != nil {
+			t.Fatalf("a name that is not a staging name was refused: %v", err)
 		}
 	}
 }

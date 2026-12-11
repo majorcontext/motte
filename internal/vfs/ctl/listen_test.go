@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/stage"
 )
 
 func socketDir(t *testing.T) string {
@@ -79,9 +80,9 @@ func bind(t *testing.T, path string) net.Listener {
 	return l
 }
 
-func stage(t *testing.T, path string) *ctl.Stage {
+func newStage(t *testing.T, path string) *ctl.Stage {
 	t.Helper()
-	s, err := ctl.StageReplace(path, os.Getuid(), os.Getgid())
+	s, err := ctl.StageReplace(path, os.Getuid(), os.Getgid(), stage.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +121,7 @@ func TestStageReplaceKeepsTheOldServerAndTakesTheNewConnections(t *testing.T) {
 	path := filepath.Join(socketDir(t), "ctl.sock")
 	old := bind(t, path)
 	old.(*net.UnixListener).SetUnlinkOnClose(false)
-	st := stage(t, path)
+	st := newStage(t, path)
 	dials(t, path, old, st)
 	if err := st.Commit(); err != nil {
 		t.Fatal(err)
@@ -136,8 +137,8 @@ func TestAnAbortedStageKeepsALaterStageAndACommittedStageIsNotAborted(t *testing
 	path := filepath.Join(dir, "ctl.sock")
 	old := bind(t, path)
 	old.(*net.UnixListener).SetUnlinkOnClose(false)
-	first := stage(t, path)
-	second := stage(t, path)
+	first := newStage(t, path)
+	second := newStage(t, path)
 	if n := stagedNames(t, dir); n != 2 {
 		t.Fatalf("%d staging names, want 2", n)
 	}
@@ -191,7 +192,7 @@ func TestAStageNamesItsSiblingInTheParentThatTheKernelResolves(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := dir + "/link/../ctl.sock"
-	st := stage(t, path)
+	st := newStage(t, path)
 	if n := stagedNames(t, filepath.Join(dir, "real")); n != 1 {
 		t.Fatalf("%d staging names where the rename lands, want 1", n)
 	}
@@ -209,12 +210,12 @@ func TestAStageNamesItsSiblingInTheParentThatTheKernelResolves(t *testing.T) {
 func TestTheStagingLimitIsTheParentAndTheLiveLimitIsThePath(t *testing.T) {
 	t.Parallel()
 	fits := dirOfLen(t, 107-19)
-	st := stage(t, filepath.Join(fits, "ctl.sock"))
+	st := newStage(t, filepath.Join(fits, "ctl.sock"))
 	if err := st.Commit(); err != nil {
 		t.Fatalf("the commit of a stage at the limit: %v", err)
 	}
 	over := dirOfLen(t, 107-19+1)
-	if _, err := ctl.StageReplace(filepath.Join(over, "ctl.sock"), os.Getuid(), os.Getgid()); err == nil {
+	if _, err := ctl.StageReplace(filepath.Join(over, "ctl.sock"), os.Getuid(), os.Getgid(), stage.Options{}); err == nil {
 		t.Fatal("a stage one byte over the limit was bound")
 	}
 	if n := stagedNames(t, over); n != 0 {
@@ -241,4 +242,26 @@ func TestTheStagingLimitIsTheParentAndTheLiveLimitIsThePath(t *testing.T) {
 	live := short + "/" + strings.Repeat("b", 107-len(short)-1)
 	l := bind(t, live)
 	dials(t, live, l)
+}
+
+func TestListenRefusesANameThatAStageOrTheGuardCouldTake(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{".c.0123456789abcdef", ".h.0123456789abcdef", ".stage.lock"} {
+		dir := socketDir(t)
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("kept"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if l, err := ctl.Listen(path, os.Getuid(), os.Getgid()); err == nil {
+			_ = l.Close()
+			t.Errorf("%s: a live socket was bound at a name that is reserved", name)
+		}
+		if b, err := os.ReadFile(path); err != nil || string(b) != "kept" {
+			t.Errorf("%s: the existing entry was touched: %q, %v", name, b, err)
+		}
+		if st, err := ctl.StageReplace(path, os.Getuid(), os.Getgid(), stage.Options{}); err == nil {
+			st.Abort()
+			t.Errorf("%s: a stage was bound for a reserved live name", name)
+		}
+	}
 }

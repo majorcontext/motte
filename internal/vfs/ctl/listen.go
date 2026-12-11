@@ -13,6 +13,9 @@ import (
 // of this mount can reach: the directory may not be open to others, and the socket is created 0660 and owned by uid
 // and gid, so no other workspace or node process can connect.
 func Listen(path string, uid, gid int) (net.Listener, error) {
+	if err := stage.CheckLiveName("control socket", path); err != nil {
+		return nil, err
+	}
 	l, err := listen(path, uid, gid, path, true)
 	if err != nil {
 		return nil, err
@@ -30,13 +33,16 @@ func CheckStagePath(path string) error { return stage.CheckStagePath("control so
 type Stage = stage.Stage
 
 // StageReplace binds a staging socket for the control socket at path.
-func StageReplace(path string, uid, gid int) (*Stage, error) {
-	return stage.New("control socket", path, ".c.", func(name string) (*net.UnixListener, error) { return listen(path, uid, gid, name, false) })
+func StageReplace(path string, uid, gid int, o stage.Options) (*Stage, error) {
+	o.Mask |= openToOthers
+	return stage.New("control socket", path, stage.Control, func(name string) (*net.UnixListener, error) { return listenAt(uid, gid, name) }, o)
 }
 
 func stageWith(path string, uid, gid int, next func() (string, error)) (*Stage, error) {
-	return stage.With("control socket", path, func(name string) (*net.UnixListener, error) { return listen(path, uid, gid, name, false) }, next)
+	return stage.With("control socket", path, func(name string) (*net.UnixListener, error) { return listenAt(uid, gid, name) }, next, stage.Options{Mask: openToOthers})
 }
+
+const openToOthers = 0o007
 
 func listen(path string, uid, gid int, bind string, clear bool) (*net.UnixListener, error) {
 	if path == "" {
@@ -50,12 +56,16 @@ func listen(path string, uid, gid int, bind string, clear bool) (*net.UnixListen
 	if err != nil {
 		return nil, err
 	}
-	if st.Mode().Perm()&0o007 != 0 {
+	if st.Mode().Perm()&openToOthers != 0 {
 		return nil, fmt.Errorf("ctl: control socket directory %s is open to others", parent)
 	}
 	if clear {
 		_ = os.Remove(bind)
 	}
+	return listenAt(uid, gid, bind)
+}
+
+func listenAt(uid, gid int, bind string) (*net.UnixListener, error) {
 	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: bind, Net: "unix"})
 	if err != nil {
 		return nil, err

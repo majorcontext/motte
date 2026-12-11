@@ -218,25 +218,15 @@ func peerIs(c *net.UnixConn, uid int) error {
 // Nothing removes the socket that another process serves at path before the commit.
 // The directory may not have a group-write bit or any bit for others. The caller must see to it that every directory on
 // the path is controlled by trusted principals.
-func StageTakeover(path string) (*stage.Stage, error) {
+func StageTakeover(path string, o stage.Options) (*stage.Stage, error) {
 	if path == "" {
 		return nil, errors.New("vfs: the takeover socket needs a path")
 	}
 	if err := stage.CheckPath("handoff socket", path); err != nil {
 		return nil, err
 	}
-	parent := stage.ParentOf(path)
-	if parent == "" {
-		parent = "."
-	}
-	st, err := os.Stat(parent)
-	if err != nil {
-		return nil, err
-	}
-	if st.Mode().Perm()&0o027 != 0 {
-		return nil, fmt.Errorf("vfs: the directory of the takeover socket is open to its group for writing or to others")
-	}
-	return stage.New("handoff socket", path, ".h.", bindTakeover)
+	o.Mask |= 0o027
+	return stage.New("handoff socket", path, stage.Handoff, bindTakeover, o)
 }
 
 func bindTakeover(name string) (*net.UnixListener, error) {
