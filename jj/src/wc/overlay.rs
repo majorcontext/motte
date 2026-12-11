@@ -71,18 +71,22 @@ impl LockedVfsWorkingCopy {
             .ok_or_else(|| snap_err("the daemon names no base tree", reply.base_tree.clone()))?;
         let base = MergedTree::resolved(self.store.clone(), base_id);
         let n_entries = reply.entries.len();
+        crate::resident::stamp("w_ov0");
         let items = self
             .overlay_items(&base, std::mem::take(&mut reply.entries))
             .await?;
+        crate::resident::stamp("w_items");
         op.set("dirty_files", n_entries as i64);
         let ctx = self.ctl.context().clone();
         ctx.last_snapshot[0].store(n_entries as u64, Ordering::Relaxed);
         ctx.last_snapshot[1].store(0, Ordering::Relaxed);
         let loaded = FileCache::load(&self.state_path, &reply.base_tree, &self.st.mount);
+        crate::resident::stamp("w_cache");
         let full = ctx.force_full.load(Ordering::Relaxed);
         let built = self
             .build_tree(options, &items, Some(&loaded), !full, start_ns)
             .await?;
+        crate::resident::stamp("w_built");
         op.set("total_entries", n_entries as i64);
         op.set("ignored_entries", built.ignored as i64);
         let recordable =
@@ -108,6 +112,7 @@ impl LockedVfsWorkingCopy {
         } = built;
         let next = loaded.with_files(stamps);
         self.save_after_flush((next != loaded).then_some(next), settled)?;
+        crate::resident::stamp("w_saved");
         if tree.tree_ids_and_labels() != self.tree.tree_ids_and_labels()
             || !self.st.unwritten.is_empty()
         {
