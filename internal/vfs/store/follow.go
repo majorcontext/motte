@@ -12,26 +12,12 @@ import (
 
 const followerScratchPrefix = "cache-follower-"
 
-// NodeCacheLockHolders returns the processes that hold an exclusive flock on the node cache directory dir, as /proc/locks
-// names them in the pid namespace of the caller. The lock is matched by the device and the inode of dir/seg. A new
-// process compares them to the peer that answers at its handoff socket before it follows the cache of that peer. A
-// system without /proc/locks gives an error, and no follower is made.
-func NodeCacheLockHolders(dir string) ([]int, error) {
-	pids, _, err := nodeCacheLockHolders(dir)
-	return pids, err
-}
-
-func nodeCacheLockHolders(dir string) ([]int, lockID, error) {
+func segIdentity(dir string) (lockID, error) {
 	var st syscall.Stat_t
 	if err := syscall.Stat(filepath.Join(dir, "seg"), &st); err != nil {
-		return nil, lockID{}, err
+		return lockID{}, err
 	}
-	id := lockID{unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev)), uint64(st.Ino)}
-	b, err := os.ReadFile("/proc/locks")
-	if err != nil {
-		return nil, id, err
-	}
-	return parseLockHolders(string(b), id), id, nil
+	return lockID{unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev)), uint64(st.Ino)}, nil
 }
 
 type lockID struct {

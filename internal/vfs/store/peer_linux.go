@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 
@@ -85,8 +84,10 @@ func NodeCacheHeld(dir string) (bool, error) {
 
 // ProveOwner returns the proof when the process that probe names, the one that answers at the handoff socket as a
 // takeover server with the user of the caller, holds the exclusive lock of the node cache dir. It opens a handle on that
-// process before it reads the lock table, so the process id cannot name another process by the time that the wait uses
-// it. A system without pidfd gives no proof, and no follower is made.
+// process before it reads the lock, so the process id cannot name another process by the time that the wait uses it. The
+// lock is read from the descriptors of that process (/proc/PID/fdinfo), not from the table of all locks, whose reader can
+// skip a row while other locks change. A system without pidfd, with a kernel that prints no lock lines in fdinfo, or whose
+// /proc is the procfs of another pid namespace gives no proof, and no follower is made.
 func ProveOwner(dir string, probe func() (int, bool)) *OwnerProof {
 	p, _ := ProveOwnerWhy(dir, probe)
 	return p
@@ -99,19 +100,26 @@ func ProveOwnerWhy(dir string, probe func() (int, bool)) (*OwnerProof, string) {
 	if !ok {
 		return nil, ""
 	}
-	return proveOwnerOf(dir, pid, -1, nodeCacheLockHolders)
+	return proveOwnerOf("/proc", dir, pid, -1)
 }
 
 // ProveOwnerOf proves that the process pid holds the exclusive lock of the node cache dir. pidfd is a handle on it that
 // the caller took from the connection of that process, or -1 to open one from the number, which names a process that
 // may be another one when the original ended and the number was reused. The proof owns the handle, which it closes
-// when it refuses. A handle on a process that ended is refused before and after the lock table is read.
+// when it refuses. A handle on a process that ended is refused before and after the descriptors or the lock table are
+// read.
 func ProveOwnerOf(dir string, pid, pidfd int) *OwnerProof {
-	p, _ := proveOwnerOf(dir, pid, pidfd, nodeCacheLockHolders)
+	p, _ := proveOwnerOf("/proc", dir, pid, pidfd)
 	return p
 }
 
-func proveOwnerOf(dir string, pid, pidfd int, lockHolders func(string) ([]int, lockID, error)) (*OwnerProof, string) {
+func proveOwnerOf(proc, dir string, pid, pidfd int) (*OwnerProof, string) {
+	if pid <= 0 {
+		if pidfd >= 0 {
+			_ = unix.Close(pidfd)
+		}
+		return nil, fmt.Sprintf("the probed process id %d is not positive", pid)
+	}
 	if pidfd < 0 {
 		fd, err := unix.PidfdOpen(pid, 0)
 		if err != nil {
@@ -121,14 +129,13 @@ func proveOwnerOf(dir string, pid, pidfd int, lockHolders func(string) ([]int, l
 	}
 	refuse := func(why string) (*OwnerProof, string) { _ = unix.Close(pidfd); return nil, why }
 	if ended, err := pidfdReady(pidfd); err != nil || ended {
-		return refuse(fmt.Sprintf("process %d ended before the lock table was read (ended %v, error %v)", pid, ended, err))
+		return refuse(fmt.Sprintf("process %d ended before the lock was read (ended %v, error %v)", pid, ended, err))
 	}
-	holders, id, err := lockHolders(dir)
-	if err != nil || !slices.Contains(holders, pid) {
-		return refuse(fmt.Sprintf("process %d is not among the holders %v of the lock on device %d:%d inode %d (error %v)", pid, holders, id.major, id.minor, id.ino, err))
+	if held, why := holdsLock(proc, dir, pid, pidfd); !held {
+		return refuse(why)
 	}
 	if ended, err := pidfdReady(pidfd); err != nil || ended {
-		return refuse(fmt.Sprintf("process %d ended after the lock table was read (ended %v, error %v)", pid, ended, err))
+		return refuse(fmt.Sprintf("process %d ended after the lock was read (ended %v, error %v)", pid, ended, err))
 	}
 	p := &OwnerProof{PID: pid, fd: pidfd, opened: true}
 	p.Exited = func(ctx context.Context) error { return WaitPidfd(ctx, pidfd) }

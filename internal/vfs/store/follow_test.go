@@ -266,26 +266,6 @@ func TestAFollowerThatHoldsASealedBlobKeepsReadingItWhenTheOwnerEvictsTheSegment
 	}
 }
 
-func TestTheLockHoldersOfTheNodeCacheNameTheOwner(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	owner, err := store.OpenSegStore(filepath.Join(root, "seg"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := owner.Put([]store.SegBlob{store.NewSegBlob([]byte("x"))}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(owner.Abandon)
-	pids, err := store.NodeCacheLockHolders(root)
-	if err != nil {
-		t.Skipf("no /proc/locks: %v", err)
-	}
-	if !slices.Contains(pids, os.Getpid()) {
-		t.Fatalf("lock holders %v lack this process %d", pids, os.Getpid())
-	}
-}
-
 func TestTheLockTableNamesTheExclusiveHoldersOfOneDeviceAndInode(t *testing.T) {
 	t.Parallel()
 	table := "1: FLOCK  ADVISORY  WRITE 4242 08:01:77 0 EOF\n" +
@@ -293,7 +273,8 @@ func TestTheLockTableNamesTheExclusiveHoldersOfOneDeviceAndInode(t *testing.T) {
 		"3: FLOCK  ADVISORY  WRITE 4646 08:02:77 0 EOF\n" +
 		"4: FLOCK  ADVISORY  READ 4747 08:01:77 0 EOF\n" +
 		"5: -> FLOCK  ADVISORY  WRITE 4444 08:01:77 0 EOF\n" +
-		"6: POSIX  ADVISORY  WRITE 4545 08:01:77 0 EOF\n"
+		"6: POSIX  ADVISORY  WRITE 4545 08:01:77 0 EOF\n" +
+		"7: OFDLCK  ADVISORY  WRITE 4848 08:01:77 0 EOF\n"
 	if got := store.ParseLockHolders(table, 8, 1, 77); !slices.Equal(got, []int{4242}) {
 		t.Fatalf("holders %v, want [4242]", got)
 	}
