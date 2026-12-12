@@ -34,7 +34,7 @@ type hotSet struct {
 
 func newHotSet(s *shape, skew float64) hotSet {
 	n := len(s.paths)
-	mul := 2654435761 % max(n, 1)
+	mul := int(int64(2654435761) % int64(max(n, 1)))
 	for mul < 2 || gcd(mul, n) != 1 {
 		mul++
 		if mul >= n {

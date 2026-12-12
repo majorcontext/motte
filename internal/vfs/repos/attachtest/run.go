@@ -3,6 +3,7 @@ package attachtest
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -83,7 +84,7 @@ func Run(t *testing.T, newAttacher Factory) {
 		}
 	})
 	run("a huge retry hint is bounded", func(t *testing.T, a repos.Attacher, c Control) {
-		c.Respond("acme/big", attach.Response{Status: attach.Pending, RetryAfterMS: 1 << 62})
+		c.Respond("acme/big", attach.Response{Status: attach.Pending, RetryAfterMS: min(1<<62, math.MaxInt)})
 		if got, err := a.Attach(t.Context(), "acme/big"); err != nil || got.Status != attach.Pending || got.RetryAfter <= 0 || got.RetryAfter > time.Hour {
 			t.Fatalf("Attach = %+v, %v, want a retry hint from 0 to one hour", got, err)
 		}
