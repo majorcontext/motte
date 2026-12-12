@@ -73,10 +73,20 @@ spec:
           readinessProbe:
             exec:
               command:
-                - test
-                - -S
-                - "/var/lib/motte-vfsd/csi-handoff.sock"
+                - /usr/local/bin/motte-vfsd
+                - csi-ready
+                - "--handoff-socket=/var/lib/motte-vfsd/csi-handoff.sock"
+                - "--state=/var/lib/motte-vfsd"
             periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - /usr/local/bin/motte-vfsd
+                - csi-live
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           securityContext:
             privileged: true
           resources:

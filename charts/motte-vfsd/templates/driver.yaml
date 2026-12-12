@@ -131,10 +131,20 @@ spec:
           readinessProbe:
             exec:
               command:
-                - test
-                - -S
-                - {{ $handoff | quote }}
+                - /usr/local/bin/motte-vfsd
+                - csi-ready
+                - {{ printf "--handoff-socket=%s" $handoff | quote }}
+                - {{ printf "--state=%s" .Values.stateDir | quote }}
             periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - /usr/local/bin/motte-vfsd
+                - csi-live
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           {{- end }}
           securityContext:
             privileged: true

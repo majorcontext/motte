@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
@@ -132,28 +133,29 @@ func TestAPeerThatDoesNotOwnTheNodeCacheIsRefusedBeforeHELLO(t *testing.T) {
 	t.Parallel()
 	dir := shortDir(t)
 	path := filepath.Join(dir, "h.sock")
-	seen := make(chan string, 1)
-	note := func(what string) {
-		select {
-		case seen <- what:
-		default:
-		}
-	}
-	serveGroup(t, &lower.GroupServer{Hello: lower.NewGroupHello(), Export: func(context.Context, bool) (lower.GroupExport, error) {
-		note("export")
+	exports := make(chan bool, 2)
+	serveGroup(t, &lower.GroupServer{Hello: lower.NewGroupHello(), Export: func(_ context.Context, listeners bool) (lower.GroupExport, error) {
+		exports <- listeners
 		return nil, errors.New("not exported")
-	}, Logf: func(f string, _ ...any) {
-		if strings.Contains(f, "no hello") {
-			note("no hello")
-		}
 	}}, path)
 	b := &boundOwner{}
 	taken, err := lower.RequestGroupTakeover(t.Context(), path, lower.NewGroupHello(), nil, lower.WithGroupPeer(ownerCheck(filepath.Join(dir, "cache"), store.ProveOwnerOf, b)))
 	if taken || !errors.Is(err, lower.ErrTakeoverFailed) || !strings.Contains(err.Error(), "does not own the node cache") {
 		t.Fatalf("taken %v, error %v", taken, err)
 	}
-	if got := <-seen; got != "no hello" {
-		t.Fatalf("the old side saw %q for a peer that does not own the node cache, want the end of the connection with no HELLO", got)
+	hello := lower.NewGroupHello()
+	hello.Listener = true
+	raw, _ := json.Marshal(hello)
+	c, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: path, Net: "unixpacket"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if listeners := <-exports; !listeners {
+		t.Fatal("the old side exported for a peer that does not own the node cache, before the next peer")
 	}
 }
 

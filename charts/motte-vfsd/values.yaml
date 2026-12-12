@@ -41,8 +41,9 @@ takeover:
   registrarAllNodes: false
   # rollingUpdate makes the DaemonSet update with maxSurge 1 and maxUnavailable 0. Turn it on only after every plugin pod
   # serves a handoff server and no pod has a registrar sidecar left; it fails the render without serve,
-  # standaloneRegistrar, registrarAllNodes and registrarSidecar=false. It also needs the readiness probe of the next phase (see the design note), which the chart does
-  # not have yet: the probe renders and only tests the name of the handoff socket.
+  # standaloneRegistrar, registrarAllNodes and registrarSidecar=false. The pod is ready when the plugin of
+  # its own container holds the handoff name and the node cache (the promotion), so the controller keeps the old pod
+  # until then. The old pod turns not ready once its successor owns the name; that is expected.
   rollingUpdate: false
 
 # driverName is the CSI driver name. The caller puts it in the inline volume of a workspace pod.

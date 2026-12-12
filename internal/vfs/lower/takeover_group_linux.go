@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"sync"
@@ -189,7 +190,9 @@ func (s *GroupServer) once(ctx context.Context, c *net.UnixConn) bool {
 	_ = c.SetDeadline(end)
 	msg, err := readMsg(c)
 	if err != nil {
-		s.logf("group takeover: no hello: %v", err)
+		if !errors.Is(err, io.EOF) {
+			s.logf("group takeover: no hello: %v", err)
+		}
 		return false
 	}
 	var h Hello
