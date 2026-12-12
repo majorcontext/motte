@@ -105,6 +105,7 @@ func TestAProofRefusesAHandleOnAProcessThatEnded(t *testing.T) {
 	}
 	fd, err := unix.PidfdOpen(cmd.Process.Pid, 0)
 	if err != nil {
+		_ = cmd.Wait()
 		t.Skipf("no pidfd: %v", err)
 	}
 	if err := cmd.Wait(); err != nil {

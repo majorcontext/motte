@@ -3,6 +3,7 @@
 package lower
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -62,23 +63,27 @@ func peerIs(c *net.UnixConn, uid int) error {
 	return nil
 }
 
-// soPeerPidfd is SO_PEERPIDFD, which x/sys does not name yet.
-const soPeerPidfd = 77
-
 // peerPidfd returns the handle that the kernel keeps for the peer of the connection, so that it names the process that
-// connected even after that process ended and its number was reused, or -1 when the kernel has no such option.
-func peerPidfd(c *net.UnixConn) int {
+// connected even after that process ended and its number was reused, or -1 when the kernel has no such option. Any other
+// failure is an error, so a host that supports the option never falls back without a word.
+func peerPidfd(c *net.UnixConn) (int, error) {
 	raw, err := c.SyscallConn()
 	if err != nil {
-		return -1
+		return -1, err
 	}
-	fd := -1
-	if err := raw.Control(func(s uintptr) {
-		if v, err := unix.GetsockoptInt(int(s), unix.SOL_SOCKET, soPeerPidfd); err == nil {
-			fd = v
-		}
-	}); err != nil {
-		return -1
+	fd, gerr := -1, error(nil)
+	if err := raw.Control(func(s uintptr) { fd, gerr = unix.GetsockoptInt(int(s), unix.SOL_SOCKET, unix.SO_PEERPIDFD) }); err != nil {
+		return -1, err
 	}
-	return fd
+	return pidfdOrFallback(fd, gerr)
+}
+
+func pidfdOrFallback(fd int, err error) (int, error) {
+	switch {
+	case err == nil:
+		return fd, nil
+	case errors.Is(err, unix.ENOPROTOOPT):
+		return -1, nil
+	}
+	return -1, err
 }

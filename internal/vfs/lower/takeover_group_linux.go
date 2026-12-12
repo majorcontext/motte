@@ -258,8 +258,12 @@ func RequestGroupTakeover(ctx context.Context, path string, hello Hello, adopt f
 	}
 	if cfg.peer != nil {
 		cred, err := peerCred(c)
+		pidfd := -1
 		if err == nil {
-			err = cfg.peer(GroupPeer{PID: int(cred.Pid), PidFD: peerPidfd(c)})
+			pidfd, err = peerPidfd(c)
+		}
+		if err == nil {
+			err = cfg.peer(GroupPeer{PID: int(cred.Pid), PidFD: pidfd})
 		}
 		if err != nil {
 			return false, fmt.Errorf("%w: %v", ErrTakeoverFailed, err)

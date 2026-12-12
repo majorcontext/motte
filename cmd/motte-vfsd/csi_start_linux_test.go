@@ -9,8 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"go.majorcontext.com/motte/internal/vfs/csi"
 	"go.majorcontext.com/motte/internal/vfs/lower"
@@ -131,14 +132,19 @@ func TestAPeerThatDoesNotOwnTheNodeCacheIsRefusedBeforeHELLO(t *testing.T) {
 	t.Parallel()
 	dir := shortDir(t)
 	path := filepath.Join(dir, "h.sock")
-	var exports atomic.Int32
-	sawEnd := make(chan struct{}, 1)
+	seen := make(chan string, 1)
+	note := func(what string) {
+		select {
+		case seen <- what:
+		default:
+		}
+	}
 	serveGroup(t, &lower.GroupServer{Hello: lower.NewGroupHello(), Export: func(context.Context, bool) (lower.GroupExport, error) {
-		exports.Add(1)
+		note("export")
 		return nil, errors.New("not exported")
 	}, Logf: func(f string, _ ...any) {
 		if strings.Contains(f, "no hello") {
-			sawEnd <- struct{}{}
+			note("no hello")
 		}
 	}}, path)
 	b := &boundOwner{}
@@ -146,9 +152,8 @@ func TestAPeerThatDoesNotOwnTheNodeCacheIsRefusedBeforeHELLO(t *testing.T) {
 	if taken || !errors.Is(err, lower.ErrTakeoverFailed) || !strings.Contains(err.Error(), "does not own the node cache") {
 		t.Fatalf("taken %v, error %v", taken, err)
 	}
-	<-sawEnd
-	if n := exports.Load(); n != 0 {
-		t.Fatalf("the old side began %d exports for a peer that does not own the node cache", n)
+	if got := <-seen; got != "no hello" {
+		t.Fatalf("the old side saw %q for a peer that does not own the node cache, want the end of the connection with no HELLO", got)
 	}
 }
 
@@ -206,7 +211,12 @@ func TestARefusedRealRequestLeavesNoFollowNoScratchAndNoHold(t *testing.T) {
 	cacheDir, handoff := filepath.Join(dir, "cache"), filepath.Join(dir, "h.sock")
 	serveGroup(t, &lower.GroupServer{Hello: lower.NewHello()}, handoff)
 	p := &csi.NodePlugin{Transport: noLowers{}, StateDir: dir}
-	fakeProof := func(string, int, int) *store.OwnerProof { return &store.OwnerProof{} }
+	fakeProof := func(_ string, _, pidfd int) *store.OwnerProof {
+		if pidfd >= 0 {
+			_ = unix.Close(pidfd)
+		}
+		return &store.OwnerProof{}
+	}
 	e := csiStartEnv{
 		canFollow: func() error { return nil }, prove: func() *store.OwnerProof { return &store.OwnerProof{} },
 		endpointLive: func() (bool, error) { return false, nil }, cacheHeld: func() (bool, error) { return false, nil },
