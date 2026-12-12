@@ -17,6 +17,8 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
+
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 )
 
 type serving struct {
@@ -84,7 +86,7 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 		fsys = wrap(fsys)
 	}
 	mopt := fuse.MountOptions{MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, MaxBackground: 64, Debug: o.Debug}
-	fd, err := unix.Open("/dev/fuse", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := eintr.Value(func() (int, error) { return unix.Open("/dev/fuse", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0) })
 	if err != nil {
 		closeLog()
 		return nil, err
@@ -93,7 +95,9 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 	if o.DefaultPermission {
 		data += ",default_permissions"
 	}
-	if err := syscall.Mount("motte-vfs", mnt, "fuse.motte-vfs", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_RDONLY, data); err != nil {
+	if err := eintr.Do(func() error {
+		return syscall.Mount("motte-vfs", mnt, "fuse.motte-vfs", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_RDONLY, data)
+	}); err != nil {
 		unix.Close(fd)
 		closeLog()
 		return nil, err
@@ -102,13 +106,13 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 	if err != nil {
 		unix.Close(fd)
 		closeLog()
-		return nil, errors.Join(err, syscall.Unmount(mnt, syscall.MNT_DETACH))
+		return nil, errors.Join(err, eintr.Do(func() error { return syscall.Unmount(mnt, syscall.MNT_DETACH) }))
 	}
 	srv, err := fuse.NewServerOnFD(ctx, fsys, fd, &mopt)
 	if err != nil {
 		unix.Close(fd)
 		closeLog()
-		return nil, errors.Join(err, syscall.Unmount(mnt, syscall.MNT_DETACH))
+		return nil, errors.Join(err, eintr.Do(func() error { return syscall.Unmount(mnt, syscall.MNT_DETACH) }))
 	}
 	m := &Intree{mnt: mnt, mopt: mopt, fsys: fsys, srv: srv, ref: ref}
 	m.cond = sync.NewCond(&m.mu)

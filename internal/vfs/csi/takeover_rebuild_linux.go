@@ -19,6 +19,7 @@ import (
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/ctlhost"
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 	telemetry "go.majorcontext.com/motte/internal/vfs/tel"
 	"go.majorcontext.com/motte/internal/vfs/transport"
 	volattr "go.majorcontext.com/motte/volume"
@@ -271,7 +272,7 @@ func bindOfRows(text, target, dir, dev string) error {
 
 func bindOfDir(target, dir string) error {
 	var st unix.Stat_t
-	if err := unix.Stat(dir, &st); err != nil {
+	if err := eintr.Do(func() error { return unix.Stat(dir, &st) }); err != nil {
 		return err
 	}
 	real, err := filepath.EvalSymlinks(dir)

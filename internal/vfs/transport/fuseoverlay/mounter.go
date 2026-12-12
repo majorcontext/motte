@@ -14,6 +14,7 @@ import (
 
 	"go.majorcontext.com/motte/internal/layerrow"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/upperdir"
 )
@@ -84,21 +85,25 @@ func (osMounter) layersByBase(ctx context.Context, cfg lower.Config, base string
 }
 
 func (osMounter) mountOverlay(target, options string) error {
-	return syscall.Mount("overlay", target, "overlay", 0, options)
+	return eintr.Do(func() error { return syscall.Mount("overlay", target, "overlay", 0, options) })
 }
 
 func (osMounter) bindReadOnly(src, dst string) error {
-	if err := syscall.Mount(src, dst, "", syscall.MS_BIND, ""); err != nil {
+	if err := eintr.Do(func() error { return syscall.Mount(src, dst, "", syscall.MS_BIND, "") }); err != nil {
 		return fmt.Errorf("bind %s: %w", dst, err)
 	}
-	if err := syscall.Mount("", dst, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV, ""); err != nil {
-		_ = syscall.Unmount(dst, syscall.MNT_DETACH)
+	if err := eintr.Do(func() error {
+		return syscall.Mount("", dst, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV, "")
+	}); err != nil {
+		_ = eintr.Do(func() error { return syscall.Unmount(dst, syscall.MNT_DETACH) })
 		return fmt.Errorf("remount %s read only: %w", dst, err)
 	}
 	return nil
 }
 
-func (osMounter) unmount(target string, flags int) error { return syscall.Unmount(target, flags) }
+func (osMounter) unmount(target string, flags int) error {
+	return eintr.Do(func() error { return syscall.Unmount(target, flags) })
+}
 
 func (osMounter) mounts() ([]mountEntry, error) { return hostMounts("/proc") }
 

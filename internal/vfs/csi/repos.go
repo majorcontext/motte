@@ -17,6 +17,7 @@ import (
 
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/repos"
 	"go.majorcontext.com/motte/internal/vfs/repos/httpattach"
@@ -109,7 +110,7 @@ func (p *NodePlugin) claimRepos(pod, id string) error {
 }
 
 func (p *NodePlugin) mountRepos(ctx context.Context, req *csi.NodePublishVolumeRequest, rv volattr.Repos, pod string, tel telemetry.Telemetry) (*reposMount, error) {
-	if err := syscall.Unmount(req.TargetPath, syscall.MNT_DETACH); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOENT) {
+	if err := eintr.Do(func() error { return syscall.Unmount(req.TargetPath, syscall.MNT_DETACH) }); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOENT) {
 		return nil, status.Errorf(codes.Internal, "unmount of a stale mount: %v", err)
 	}
 	if err := os.MkdirAll(req.TargetPath, 0o755); err != nil {

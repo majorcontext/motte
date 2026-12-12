@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 )
 
 const (
@@ -434,7 +435,7 @@ func openSegStore(dir string) (*segStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := eintr.Do(func() error { return syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) }); err != nil {
 		_ = lock.Close()
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, fmt.Errorf("store: lock the node cache %s: %w", dir, err)
@@ -531,7 +532,9 @@ func (s *segStore) mapIndex(name string, size int64) (*segment, error) {
 	if xi.Size() < int64(idxHead+sha256.Size) {
 		return nil, errors.New("store: the segment index is short")
 	}
-	mm, err := syscall.Mmap(int(xf.Fd()), 0, int(xi.Size()), syscall.PROT_READ, syscall.MAP_SHARED)
+	mm, err := eintr.Value(func() ([]byte, error) {
+		return syscall.Mmap(int(xf.Fd()), 0, int(xi.Size()), syscall.PROT_READ, syscall.MAP_SHARED)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -976,7 +979,7 @@ func (s *segStore) promote(ctx context.Context, exited func(context.Context) err
 		return err
 	}
 	for {
-		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err = eintr.Do(func() error { return syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) })
 		if err == nil {
 			break
 		}

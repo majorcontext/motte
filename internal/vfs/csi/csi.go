@@ -30,6 +30,7 @@ import (
 	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/ctlhost"
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 	"go.majorcontext.com/motte/internal/vfs/sockguard"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	telemetry "go.majorcontext.com/motte/internal/vfs/tel"
@@ -536,7 +537,7 @@ func (p *NodePlugin) publishCtl(req *csi.NodePublishVolumeRequest) (*csi.NodePub
 	if err := os.MkdirAll(req.TargetPath, 0o700); err != nil {
 		return fail(status.Error(codes.Internal, err.Error()))
 	}
-	if err := syscall.Mount(dir, req.TargetPath, "", syscall.MS_BIND, ""); err != nil {
+	if err := eintr.Do(func() error { return syscall.Mount(dir, req.TargetPath, "", syscall.MS_BIND, "") }); err != nil {
 		return fail(status.Errorf(codes.Internal, "bind %s: %v", dir, err))
 	}
 	p.mu.Lock()
@@ -617,7 +618,7 @@ func (p *NodePlugin) unpublish(ctx context.Context, req *csi.NodeUnpublishVolume
 		}
 	}
 	// A control socket volume, or the state of a volume that this process does not serve.
-	if err := syscall.Unmount(req.TargetPath, syscall.MNT_DETACH); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOENT) {
+	if err := eintr.Do(func() error { return syscall.Unmount(req.TargetPath, syscall.MNT_DETACH) }); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOENT) {
 		return nil, status.Errorf(codes.Internal, "unmount: %v", err)
 	}
 	if err := p.removeCtlDir(ws.StateDir, ownership{}); err != nil {

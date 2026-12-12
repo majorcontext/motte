@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 )
 
 const (
@@ -40,7 +42,7 @@ func (p *OwnerProof) Close() {
 // CanFollow reports whether this system can prove the owner of a node cache: /proc/locks names the holders of a lock and
 // pidfd_open gives a handle on a process. It returns the reason when it cannot.
 func CanFollow() error {
-	fd, err := unix.PidfdOpen(unix.Getpid(), 0)
+	fd, err := eintr.Value(func() (int, error) { return unix.PidfdOpen(unix.Getpid(), 0) })
 	if err != nil {
 		return err
 	}
@@ -65,7 +67,9 @@ func NodeCacheHeld(dir string) (bool, error) {
 	if !fi.IsDir() {
 		return false, fmt.Errorf("store: %s is not a directory", seg)
 	}
-	fd, err := unix.Open(seg, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := eintr.Value(func() (int, error) {
+		return unix.Open(seg, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	})
 	if errors.Is(err, unix.ENOENT) {
 		return false, nil
 	}
@@ -73,7 +77,7 @@ func NodeCacheHeld(dir string) (bool, error) {
 		return false, err
 	}
 	defer unix.Close(fd)
-	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	if err := eintr.Do(func() error { return unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB) }); err != nil {
 		if errors.Is(err, unix.EWOULDBLOCK) {
 			return true, nil
 		}
@@ -121,7 +125,7 @@ func proveOwnerOf(proc, dir string, pid, pidfd int) (*OwnerProof, string) {
 		return nil, fmt.Sprintf("the probed process id %d is not positive", pid)
 	}
 	if pidfd < 0 {
-		fd, err := unix.PidfdOpen(pid, 0)
+		fd, err := eintr.Value(func() (int, error) { return unix.PidfdOpen(pid, 0) })
 		if err != nil {
 			return nil, fmt.Sprintf("pidfd open of %d failed: %v", pid, err)
 		}
@@ -147,7 +151,7 @@ func proveOwnerOf(proc, dir string, pid, pidfd int) (*OwnerProof, string) {
 // that is closed or in error says nothing about the process, so it is an error and no exit.
 func pidfdReady(fd int) (bool, error) {
 	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	n, err := unix.Poll(fds, 0)
+	n, err := eintr.Value(func() (int, error) { return unix.Poll(fds, 0) })
 	if err != nil {
 		return false, err
 	}

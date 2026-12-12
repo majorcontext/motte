@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 	"go.majorcontext.com/motte/internal/vfs/sockguard"
 )
 
@@ -39,7 +40,7 @@ type fileID struct{ dev, ino uint64 }
 
 func idOf(path string) (fileID, error) {
 	var st unix.Stat_t
-	if err := unix.Lstat(path, &st); err != nil {
+	if err := eintr.Do(func() error { return unix.Lstat(path, &st) }); err != nil {
 		return fileID{}, err
 	}
 	return fileID{uint64(st.Dev), st.Ino}, nil
@@ -220,7 +221,7 @@ func adoptListener(f *os.File, offered, socket string, want fileID) (*passedList
 		return nil, err
 	}
 	var st unix.Stat_t
-	if err := unix.Lstat(offered, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFSOCK || want == (fileID{}) || (fileID{uint64(st.Dev), st.Ino}) != want {
+	if err := eintr.Do(func() error { return unix.Lstat(offered, &st) }); err != nil || st.Mode&unix.S_IFMT != unix.S_IFSOCK || want == (fileID{}) || (fileID{uint64(st.Dev), st.Ino}) != want {
 		_ = pl.Close()
 		return nil, fmt.Errorf("%s holds no socket that the sender bound (%v)", offered, err)
 	}

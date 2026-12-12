@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 )
 
 const (
@@ -64,7 +66,9 @@ func markSuperseded(state, ident string) error {
 // another kind is no marker: the state directory has to be trusted, and what is not a marker is logged and ignored.
 func readMarker(state string) (string, bool) {
 	path := filepath.Join(state, supersededName)
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := eintr.Value(func() (int, error) {
+		return unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	})
 	if err != nil {
 		if !errors.Is(err, unix.ENOENT) {
 			logger.Warn("the marker of a takeover is ignored", "marker", path, "error", err.Error())

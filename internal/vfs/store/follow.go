@@ -8,13 +8,15 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 )
 
 const followerScratchPrefix = "cache-follower-"
 
 func segIdentity(dir string) (lockID, error) {
 	var st syscall.Stat_t
-	if err := syscall.Stat(filepath.Join(dir, "seg"), &st); err != nil {
+	if err := eintr.Do(func() error { return syscall.Stat(filepath.Join(dir, "seg"), &st) }); err != nil {
 		return lockID{}, err
 	}
 	return lockID{unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev)), uint64(st.Ino)}, nil
