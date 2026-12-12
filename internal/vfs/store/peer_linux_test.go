@@ -4,8 +4,10 @@ package store_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -114,5 +116,25 @@ func TestAProofRefusesAHandleOnAProcessThatEnded(t *testing.T) {
 	if p := store.ProveOwnerOf(dir, os.Getpid(), fd); p != nil {
 		p.Close()
 		t.Fatal("a handle on a process that ended proved the owner")
+	}
+}
+
+func TestAProcessThatAnswersButHoldsNoLockIsRefusedWithTheReasonAndTheHolders(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "seg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	proof, why := store.ProveOwnerWhy(dir, func() (int, bool) { return os.Getpid(), true })
+	if proof != nil {
+		proof.Close()
+		t.Fatal("a process that holds no lock gave a proof")
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(filepath.Join(dir, "seg"), &st); err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("not among the holders [] of the lock on device %d:%d inode %d", unix.Major(st.Dev), unix.Minor(st.Dev), st.Ino); !strings.Contains(why, want) {
+		t.Fatalf("the refusal says %q, want %q: the holders and the identity that the scan used", why, want)
 	}
 }

@@ -17,15 +17,21 @@ const followerScratchPrefix = "cache-follower-"
 // process compares them to the peer that answers at its handoff socket before it follows the cache of that peer. A
 // system without /proc/locks gives an error, and no follower is made.
 func NodeCacheLockHolders(dir string) ([]int, error) {
+	pids, _, err := nodeCacheLockHolders(dir)
+	return pids, err
+}
+
+func nodeCacheLockHolders(dir string) ([]int, lockID, error) {
 	var st syscall.Stat_t
 	if err := syscall.Stat(filepath.Join(dir, "seg"), &st); err != nil {
-		return nil, err
+		return nil, lockID{}, err
 	}
+	id := lockID{unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev)), uint64(st.Ino)}
 	b, err := os.ReadFile("/proc/locks")
 	if err != nil {
-		return nil, err
+		return nil, id, err
 	}
-	return parseLockHolders(string(b), lockID{unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev)), uint64(st.Ino)}), nil
+	return parseLockHolders(string(b), id), id, nil
 }
 
 type lockID struct {
