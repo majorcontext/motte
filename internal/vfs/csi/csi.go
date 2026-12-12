@@ -74,6 +74,13 @@ type NodePlugin struct {
 	vols      map[string]*volume
 	ctlOwners map[string]string
 	reposPods map[string]string
+	// owner is the token of the freeze that makes NodePublishVolume and NodeUnpublishVolume answer Aborted while a
+	// takeover moves the volumes, or 0; only the owner of the token releases it. flight counts the calls that began
+	// before the freeze, and idle is closed when the last of them ends. All of them are guarded by mu.
+	owner  uint64
+	seq    uint64
+	flight int
+	idle   chan struct{}
 }
 
 type volume struct {
@@ -84,6 +91,14 @@ type volume struct {
 	lay *attached
 	// repos is the mount of a repos volume.
 	repos *reposMount
+	// rec is what a takeover needs to rebuild the volume; the publish request carries it and no file does.
+	rec *volumeRecord
+}
+
+type volumeRecord struct {
+	target string
+	attrs  map[string]string
+	ctlDir string
 }
 
 // telemetry names the mount of a volume in its spans and records.
@@ -235,6 +250,10 @@ func (p *NodePlugin) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi
 // NodePublishVolume mounts the workspace of the workspace named by the volume attributes at the target path, or binds
 // the control socket directory of the workspace for a control socket volume.
 func (p *NodePlugin) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
+	if err := p.enterCall(); err != nil {
+		return nil, err
+	}
+	defer p.leaveCall()
 	if err := p.checkNamespace(req.VolumeContext); err != nil {
 		return nil, err
 	}
@@ -346,7 +365,8 @@ func (p *NodePlugin) publishCtl(req *csi.NodePublishVolumeRequest) (*csi.NodePub
 		return fail(status.Errorf(codes.Internal, "bind %s: %v", dir, err))
 	}
 	p.mu.Lock()
-	p.vols[req.VolumeId] = &volume{ready: true, tel: telemetry.Telemetry{Logger: p.Logger, Corr: telemetry.Correlation{MountID: req.VolumeId, Mode: "ctl", Node: p.NodeID}}}
+	p.vols[req.VolumeId] = &volume{ready: true, tel: telemetry.Telemetry{Logger: p.Logger, Corr: telemetry.Correlation{MountID: req.VolumeId, Mode: "ctl", Node: p.NodeID}},
+		rec: &volumeRecord{target: req.TargetPath, attrs: volattr.CtlAttributes(req.VolumeContext["workspace"]), ctlDir: dir}}
 	p.mu.Unlock()
 	return &csi.NodePublishVolumeResponse{}, nil
 }
@@ -355,6 +375,10 @@ func (p *NodePlugin) publishCtl(req *csi.NodePublishVolumeRequest) (*csi.NodePub
 // for example after a restart, still loses its mount and its volume directory. It holds no lock of the plugin while it
 // unmounts, scans mountinfo or deletes, so a slow volume blocks only itself.
 func (p *NodePlugin) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublishVolumeRequest) (*csi.NodeUnpublishVolumeResponse, error) {
+	if err := p.enterCall(); err != nil {
+		return nil, err
+	}
+	defer p.leaveCall()
 	tel := telemetry.Telemetry{Logger: p.Logger, Corr: telemetry.Correlation{MountID: req.VolumeId, Mode: "mount", Node: p.NodeID}}
 	p.mu.Lock()
 	cur, known := p.vols[req.VolumeId]

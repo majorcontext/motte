@@ -186,15 +186,20 @@ func PreReplayLog(path string) (*PreReplay, error) {
 // that the old process had written: a log of another connection or one that ends early is refused. It takes f: on every
 // error it has closed f, and on success the returned log owns it.
 func adoptNodeLog(f *os.File, s *handoffState, pre *PreReplay) (*nodeid.FileLog, *nodeid.Table, error) {
+	return adoptNodeLogCtx(context.Background(), f, s, pre)
+}
+
+// adoptNodeLogCtx is adoptNodeLog whose replay stops with ctx.
+func adoptNodeLogCtx(ctx context.Context, f *os.File, s *handoffState, pre *PreReplay) (*nodeid.FileLog, *nodeid.Table, error) {
 	var l *nodeid.FileLog
 	var h nodeid.Header
 	var t *nodeid.Table
 	var err error
 	if pre != nil && pre.h.Key == s.Key && pre.h.Base == s.Base {
 		h = pre.h
-		l, t, err = nodeid.OpenFileLogFrom(f, pre.h, pre.t, pre.end)
+		l, t, err = nodeid.OpenFileLogFromCtx(ctx, f, pre.h, pre.t, pre.end)
 	} else {
-		l, h, t, err = nodeid.OpenFileLog(f)
+		l, h, t, err = nodeid.OpenFileLogCtx(ctx, f)
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrHandoffLog, errors.Join(err, f.Close()))

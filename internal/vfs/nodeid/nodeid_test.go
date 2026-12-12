@@ -2,6 +2,7 @@ package nodeid
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"math"
@@ -433,5 +434,48 @@ func TestOpenFileLogFromReplaysOnlyTheTailAndRefusesAnotherLog(t *testing.T) {
 	data, _ := os.ReadFile(path)
 	if _, rep, err := Replay(data); err != nil || rep.Len() != live.Len()+1 {
 		t.Fatalf("the continued log has %d dirs (%v), want %d", rep.Len(), err, live.Len()+1)
+	}
+}
+
+func TestAReplayStopsWithTheCauseOfItsContext(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "nodes.log")
+	fl, err := CreateFileLog(path, Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fill(NewTable(fl))
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, _, err := OpenFileLogCtx(ctx, f); !errors.Is(err, context.Canceled) {
+		t.Fatalf("OpenFileLogCtx = %v, want the cancellation", err)
+	}
+}
+
+func TestAnOffsetBeyondTheLogIsAnErrorNotAPanic(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "nodes.log")
+	hd := Header{Key: [16]byte{1}}
+	fl, err := CreateFileLog(path, hd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fill(NewTable(fl))
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var re *ReplayError
+	if _, _, err := OpenFileLogFrom(f, hd, NewTable(nil), 1<<30); !errors.As(err, &re) {
+		t.Fatalf("OpenFileLogFrom beyond the log = %v, want a ReplayError", err)
+	}
+	if _, err := Extend(NewTable(nil), nil, -1); !errors.As(err, &re) {
+		t.Fatalf("Extend at -1 = %v", err)
 	}
 }

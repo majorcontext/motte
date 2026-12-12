@@ -27,3 +27,4 @@ internal/vfs/lower TestAKernelTakeoverThatTheNewProcessEndsBeforeSERVINGLeavesTh
 internal/vfs/stage TestTwoStagersRacingToMakeTheGuardUnderARestrictiveUmaskShareOnePrivateGuard forks a child, which holds a copy of every open guard lock of a parallel test until it execs, so a sweep of that test finds its directory locked
 internal/vfs/stage TestAStagerKilledBeforeItPublishesTheGuardLeavesNoGuardAndNothingThatABlocksTheNext forks children, which hold a copy of every open guard lock of a parallel test until they exec, so a sweep of that test finds its directory locked
 internal/vfs/stage TestAProcessOfAnotherUserCannotHoldTheGuardOfAStage forks a child, which holds a copy of every open guard lock of a parallel test until it execs, so a sweep of that test finds its directory locked
+internal/vfs/lower TestAGroupTakeoverThatFailsOnEitherSideLeavesNoDescriptor counts the descriptors of the whole process, which a parallel test would change

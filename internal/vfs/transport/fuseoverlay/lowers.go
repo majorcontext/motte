@@ -510,6 +510,9 @@ func (t *Transport) AdoptLowers(ctx context.Context, set Lowers, resolve func(vo
 }
 
 func (ad *Adopted) open(ctx context.Context, m mounter, cfg lower.Config, l Lower) (lowerLayer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, context.Cause(ctx)
+	}
 	ll, err := m.openLower(ctx, cfg)
 	if err != nil {
 		return nil, err

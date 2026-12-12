@@ -110,7 +110,8 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 		h.Close()
 		return nil, grpcError(err)
 	}
-	return &volume{ready: true, lay: &attached{att: att, host: h, epoch: epoch}, tel: tel}, nil
+	return &volume{ready: true, lay: &attached{att: att, host: h, epoch: epoch}, tel: tel,
+		rec: &volumeRecord{target: req.TargetPath, attrs: recordAttrs(pub), ctlDir: ctlDir}}, nil
 }
 
 // histDir is the history directory of a repository. Its name is a hash, so that no repository name can name another path.
@@ -129,4 +130,13 @@ func (p *NodePlugin) removeWorkspace(ctx context.Context, ws transport.Workspace
 		}
 	}
 	return &csi.NodeUnpublishVolumeResponse{}, nil
+}
+
+// recordAttrs is what a takeover keeps of the volume context of a publish request: the attributes that the driver reads
+// to build the workspace, which Publication.Attributes lists, without the publish-time epoch. The live epoch of the
+// volume travels in its record.
+func recordAttrs(pub volattr.Publication) map[string]string {
+	attrs := pub.Attributes()
+	delete(attrs, "epoch")
+	return attrs
 }

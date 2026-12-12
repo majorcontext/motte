@@ -40,15 +40,16 @@ type step struct {
 
 // daemon is a real control socket over the real service and a lower layer on an in-memory upper directory.
 type daemon struct {
-	t    *testing.T
-	st   *store.HTTPStore
-	up   *upperdir.MemFS
-	vfs  *lower.VFS
-	conn net.Conn
-	rd   *bufio.Reader
-	stop context.CancelFunc
-	srv  *testserver.Server
-	lay  *layers.Service
+	epoch *ctl.Epoch
+	t     *testing.T
+	st    *store.HTTPStore
+	up    *upperdir.MemFS
+	vfs   *lower.VFS
+	conn  net.Conn
+	rd    *bufio.Reader
+	stop  context.CancelFunc
+	srv   *testserver.Server
+	lay   *layers.Service
 }
 
 func startDaemon(t *testing.T, maxLine int) *daemon { return startDaemonLogged(t, maxLine, nil) }
@@ -107,7 +108,7 @@ func startDaemonLogged(t *testing.T, maxLine int, log *slog.Logger, opts ...test
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	return &daemon{t: t, st: st, up: up, vfs: v, conn: c, rd: bufio.NewReader(c), stop: stop, srv: srv, lay: lay}
+	return &daemon{t: t, st: st, up: up, vfs: v, conn: c, rd: bufio.NewReader(c), stop: stop, srv: srv, lay: lay, epoch: epoch}
 }
 
 func (d *daemon) send(line string) map[string]any {
@@ -224,6 +225,11 @@ func TestRebindFollowsAClaimOfTheStore(t *testing.T) {
 	if got := d.send(`{"op":"opheads"}`); got["code"] != "vcs_claim_lost" {
 		t.Fatalf("a mount at epoch 1 after a claim at 2 answers %v", got)
 	}
+	d.epoch.Freeze()
+	if got := d.send(`{"op":"rebind","epoch":2}`); got["code"] != "busy" || d.epoch.Load() != 1 {
+		t.Fatalf("a rebind while the epoch is frozen answers %v, epoch %d", got, d.epoch.Load())
+	}
+	d.epoch.Unfreeze()
 	if got := d.send(`{"op":"rebind","epoch":2}`); got["epoch"] != float64(2) {
 		t.Fatalf("rebind 2 answers %v", got)
 	}

@@ -2,6 +2,7 @@ package nodeid
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -288,38 +289,42 @@ func (e *ReplayError) Error() string {
 // Replay rebuilds the table of a log. It returns the table of the records before the first damaged one with a
 // *ReplayError that names it, or a nil error when the log is whole.
 func Replay(data []byte) (Header, *Table, error) {
-	h, t, _, err := replay(data)
+	h, t, _, err := replay(context.Background(), data)
 	return h, t, err
 }
 
-func replay(data []byte) (Header, *Table, int, error) {
+func replay(ctx context.Context, data []byte) (Header, *Table, int, error) {
 	r := bytes.NewReader(data)
 	h, err := readHeader(data, r)
 	if err != nil {
 		return h, nil, 0, err
 	}
 	t := NewTable(nil)
-	end, err := extend(t, data, len(data)-r.Len())
+	end, err := extend(ctx, t, data, len(data)-r.Len())
 	return h, t, end, err
 }
 
 // ReplayTo is Replay that also returns the offset where the whole records end.
-func ReplayTo(data []byte) (Header, *Table, int, error) { return replay(data) }
+func ReplayTo(data []byte) (Header, *Table, int, error) { return replay(context.Background(), data) }
 
 // Extend replays the records of data from offset from into t, which holds the records before from, and returns the
 // offset where the whole records end. It stops at the first damaged record with a *ReplayError, as Replay does.
 func Extend(t *Table, data []byte, from int) (int, error) {
+	return extend(context.Background(), t, data, from)
+}
+
+// extend checks ctx every 1024 records, so a replay of a long log ends soon after the context does.
+func extend(ctx context.Context, t *Table, data []byte, from int) (int, error) {
 	if from < 0 || from > len(data) {
 		return from, &ReplayError{int64(from), "offset outside the log"}
 	}
-	return extend(t, data, from)
-}
-
-func extend(t *Table, data []byte, from int) (int, error) {
 	r := bytes.NewReader(data[from:])
 	off := func() int { return len(data) - r.Len() }
-	for r.Len() > 0 {
+	for n := 0; r.Len() > 0; n++ {
 		at := off()
+		if n%1024 == 0 && ctx.Err() != nil {
+			return at, context.Cause(ctx)
+		}
 		if rest := data[at:]; rest[0] == 0 && allZero(rest) {
 			return at, nil
 		}
@@ -357,11 +362,16 @@ func extend(t *Table, data []byte, from int) (int, error) {
 // log after the last whole record. The returned table appends its new directories to the log. f must be open for
 // reading and writing.
 func OpenFileLog(f *os.File) (*FileLog, Header, *Table, error) {
-	data, err := io.ReadAll(io.NewSectionReader(f, 0, 1<<62))
+	return OpenFileLogCtx(context.Background(), f)
+}
+
+// OpenFileLogCtx is OpenFileLog that stops the replay with the cause of ctx when ctx ends.
+func OpenFileLogCtx(ctx context.Context, f *os.File) (*FileLog, Header, *Table, error) {
+	data, err := readAll(ctx, f)
 	if err != nil {
 		return nil, Header{}, nil, err
 	}
-	h, t, end, err := replay(data)
+	h, t, end, err := replay(ctx, data)
 	if err != nil {
 		return nil, h, nil, err
 	}
@@ -376,7 +386,12 @@ func OpenFileLog(f *os.File) (*FileLog, Header, *Table, error) {
 // OpenFileLogFrom is OpenFileLog for a process that replayed the log before, up to offset from, into t. It replays only
 // the records after from. It refuses a log whose header is not h, which the earlier replay saw.
 func OpenFileLogFrom(f *os.File, h Header, t *Table, from int) (*FileLog, *Table, error) {
-	data, err := io.ReadAll(io.NewSectionReader(f, 0, 1<<62))
+	return OpenFileLogFromCtx(context.Background(), f, h, t, from)
+}
+
+// OpenFileLogFromCtx is OpenFileLogFrom that stops the replay with the cause of ctx when ctx ends.
+func OpenFileLogFromCtx(ctx context.Context, f *os.File, h Header, t *Table, from int) (*FileLog, *Table, error) {
+	data, err := readAll(ctx, f)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -387,7 +402,7 @@ func OpenFileLogFrom(f *os.File, h Header, t *Table, from int) (*FileLog, *Table
 	if got != h {
 		return nil, nil, errors.New("nodeid: the log is not the one that was replayed before")
 	}
-	end, err := extend(t, data, from)
+	end, err := extend(ctx, t, data, from)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -415,4 +430,26 @@ func allZero(b []byte) bool {
 		}
 	}
 	return true
+}
+
+const readChunk = 1 << 20
+
+// readAll reads f from its start in chunks of readChunk and checks ctx between them.
+func readAll(ctx context.Context, f *os.File) ([]byte, error) {
+	var data []byte
+	buf := make([]byte, readChunk)
+	for off := int64(0); ; {
+		if err := ctx.Err(); err != nil {
+			return nil, context.Cause(ctx)
+		}
+		n, err := f.ReadAt(buf, off)
+		data = append(data, buf[:n]...)
+		off += int64(n)
+		if errors.Is(err, io.EOF) {
+			return data, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 }

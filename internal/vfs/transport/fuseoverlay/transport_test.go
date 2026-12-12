@@ -36,6 +36,7 @@ const (
 type fakeMnt struct {
 	mu         sync.Mutex
 	gate       func(path string)
+	after      func(call string)
 	t          *testing.T
 	state, tgt string
 	calls      []string
@@ -58,6 +59,9 @@ func (f *fakeMnt) rec(format string, a ...any) error {
 	defer f.mu.Unlock()
 	s := strings.NewReplacer(f.tgt, "T", f.state, "S").Replace(fmt.Sprintf(format, a...))
 	f.calls = append(f.calls, s)
+	if f.after != nil {
+		f.after(s)
+	}
 	if err, ok := f.fail[s]; ok {
 		return err
 	}

@@ -23,9 +23,6 @@ import (
 const (
 	takeoverVersion  = 1
 	takeoverDeadline = 5 * time.Second
-	takeoverMaxMsg   = 4096
-
-	abortWriteDeadline = time.Second
 )
 
 type goHook struct{}
@@ -232,53 +229,6 @@ func (s *TakeoverServer) rollback(c *net.UnixConn, e Handoff, step string, cause
 	return false
 }
 
-func expect(c *net.UnixConn, want string) error {
-	msg, err := readMsg(c)
-	if err != nil {
-		return err
-	}
-	if string(msg) != want {
-		return fmt.Errorf("got %q, want %s", msg, want)
-	}
-	return nil
-}
-
-func readMsg(c *net.UnixConn) ([]byte, error) {
-	buf := make([]byte, takeoverMaxMsg+1)
-	n, err := c.Read(buf)
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 || n > takeoverMaxMsg {
-		return nil, fmt.Errorf("a message of %d bytes", n)
-	}
-	return buf[:n], nil
-}
-
-func peerCred(c *net.UnixConn) (*unix.Ucred, error) {
-	raw, err := c.SyscallConn()
-	if err != nil {
-		return nil, err
-	}
-	var cred *unix.Ucred
-	var cerr error
-	if err := raw.Control(func(fd uintptr) { cred, cerr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) }); err != nil {
-		return nil, err
-	}
-	return cred, cerr
-}
-
-func peerIs(c *net.UnixConn, uid int) error {
-	cred, err := peerCred(c)
-	if err != nil {
-		return err
-	}
-	if int(cred.Uid) != uid {
-		return fmt.Errorf("a peer of user %d", cred.Uid)
-	}
-	return nil
-}
-
 // StageTakeover binds the socket of the old process at a name of its own beside path, and Commit renames it over path.
 // Nothing removes the socket that another process serves at path before the commit.
 // The directory may not have a group-write bit or any bit for others. The caller must see to it that every directory on
@@ -455,9 +405,19 @@ func RequestTakeover(ctx context.Context, path string, hello Hello, adopt func(d
 	if _, err := c.Write([]byte(ready)); err != nil {
 		return false, errors.Join(err, a.Abandon())
 	}
+	return awaitGo(ctx, c, a, nil)
+}
+
+// awaitGo is the end of a takeover on the side of the new process: it waits for GO, answers SERVING and starts the
+// adopted server. The old process that died shows as a connection that ends where GO should come, and the new
+// process then serves.
+func awaitGo(ctx context.Context, c *net.UnixConn, a Adopted, onGo func()) (bool, error) {
 	msg, err := readMsg(c)
 	switch {
 	case err == nil && string(msg) == "GO":
+		if onGo != nil {
+			onGo()
+		}
 		_ = c.SetDeadline(time.Time{})
 		if f, ok := ctx.Value(goHook{}).(func()); ok {
 			f()

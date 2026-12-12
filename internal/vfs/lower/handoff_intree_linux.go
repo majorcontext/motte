@@ -140,6 +140,15 @@ func (v *VFS) AdoptIntree(ctx context.Context, mnt string, o MountOpts, dev, log
 // AdoptIntreeHeld is AdoptIntree without the start: the server reads no request until Start, and Abandon gives up the
 // adoption. pre, when not nil and made from the same log, spares the replay of the records that it holds.
 func (v *VFS) AdoptIntreeHeld(ctx context.Context, mnt string, o MountOpts, dev, log *os.File, state []byte, pre *PreReplay) (*Intree, error) {
+	return v.AdoptIntreeHeldUnder(ctx, ctx, mnt, o, dev, log, state, pre)
+}
+
+// AdoptIntreeHeldUnder is AdoptIntreeHeld with two contexts: the preparation (the replay of the log, the checks) stops
+// with prep, and the server keeps serve, which must outlive the service.
+func (v *VFS) AdoptIntreeHeldUnder(prep, serve context.Context, mnt string, o MountOpts, dev, log *os.File, state []byte, pre *PreReplay) (*Intree, error) {
+	if err := prep.Err(); err != nil {
+		return nil, context.Cause(prep)
+	}
 	if strings.HasSuffix(mnt, "/") || slices.Contains(strings.Split(mnt, "/"), "..") {
 		return nil, fmt.Errorf("%w: %s", ErrMountPathForm, mnt)
 	}
@@ -147,7 +156,7 @@ func (v *VFS) AdoptIntreeHeld(ctx context.Context, mnt string, o MountOpts, dev,
 	if err != nil {
 		return nil, err
 	}
-	l, tbl, err := v.adoptLog(log, s, pre)
+	l, tbl, err := v.adoptLogCtx(prep, log, s, pre)
 	if err != nil {
 		return nil, err
 	}
@@ -158,8 +167,11 @@ func (v *VFS) AdoptIntreeHeld(ctx context.Context, mnt string, o MountOpts, dev,
 	if err != nil {
 		return nil, errors.Join(err, l.Release())
 	}
+	if err := prep.Err(); err != nil {
+		return nil, errors.Join(context.Cause(prep), l.Release())
+	}
 	b := newRawFS(v, o.TTL, nil)
-	if err := b.restore(ctx, s, tbl, l); err != nil {
+	if err := b.restore(serve, s, tbl, l); err != nil {
 		return nil, errors.Join(err, l.Release())
 	}
 	fd, err := unix.FcntlInt(dev.Fd(), unix.F_DUPFD_CLOEXEC, 3)
@@ -204,12 +216,16 @@ func (m *Intree) Abandon() error {
 }
 
 func (v *VFS) adoptLog(log *os.File, s *handoffState, pre *PreReplay) (*nodeid.FileLog, *nodeid.Table, error) {
+	return v.adoptLogCtx(context.Background(), log, s, pre)
+}
+
+func (v *VFS) adoptLogCtx(ctx context.Context, log *os.File, s *handoffState, pre *PreReplay) (*nodeid.FileLog, *nodeid.Table, error) {
 	fd, err := unix.FcntlInt(log.Fd(), unix.F_DUPFD_CLOEXEC, 3)
 	if err != nil {
 		return nil, nil, err
 	}
 	f := os.NewFile(uintptr(fd), log.Name())
-	l, tbl, err := adoptNodeLog(f, s, pre)
+	l, tbl, err := adoptNodeLogCtx(ctx, f, s, pre)
 	if err != nil {
 		return nil, nil, err
 	}

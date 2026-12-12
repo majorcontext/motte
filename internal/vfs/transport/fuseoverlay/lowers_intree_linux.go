@@ -65,7 +65,7 @@ func (x intreeExport) done() error {
 func (l *fuseLower) adopt(ctx context.Context, in Lower) (heldLower, error) {
 	log := in.Dir + ".nodes"
 	l.v.SetNodeLog(log)
-	m, err := l.v.AdoptIntreeHeld(context.WithoutCancel(ctx), in.Dir, lower.MountOpts{DefaultPermission: true}, in.Dev, in.Log, in.State, nil)
+	m, err := l.v.AdoptIntreeHeldUnder(ctx, context.WithoutCancel(ctx), in.Dir, lower.MountOpts{DefaultPermission: true}, in.Dev, in.Log, in.State, nil)
 	if err != nil {
 		return nil, err
 	}

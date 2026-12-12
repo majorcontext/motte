@@ -435,3 +435,26 @@ func TestAnAdoptRefusesSharedEdgesThatTheRecordedTreesDoNotSupport(t *testing.T)
 		t.Fatalf("error %v, adopts %d: crossed shared edges with unchanged trees must be refused before any open", err, countCalls(f, "lower.adopt"))
 	}
 }
+
+func TestAnAdoptWhoseContextEndsAfterTheFirstLowerAbandonsItAndAdoptsNoSecond(t *testing.T) {
+	t.Parallel()
+	a, f, resolve := attachTwo(t)
+	x, err := a.ExportLowers(t.Context())
+	must(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.after = func(call string) {
+		if strings.HasSuffix(strings.Fields(call)[0], ".adopt") {
+			cancel()
+		}
+	}
+	b := &Transport{mnt: f}
+	if _, err = b.AdoptLowers(ctx, x.Lowers, resolve); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error %v, want the cancellation", err)
+	}
+	adopts := countCalls(f, "lower.adopt") + countCalls(f, "layer.adopt")
+	if adopts != 1 || countCalls(f, "lower.abandon")+countCalls(f, "layer.abandon") != 1 || len(b.vols) != 0 {
+		t.Fatalf("%d adopts, volumes %d: the first lower must be abandoned and no second adopted", adopts, len(b.vols))
+	}
+	must(t, x.Rollback())
+}
