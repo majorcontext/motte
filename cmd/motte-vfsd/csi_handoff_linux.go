@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"time"
 
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/stage"
@@ -140,8 +141,10 @@ func (h *csiHandoff) bound(ctx context.Context) error {
 		h.wg.Add(1)
 		go func() {
 			defer h.wg.Done()
-			logger.Info("waiting for the old plugin to exit before publishing the handoff socket", "socket", h.sock, "old_pid", h.predecessor)
-			if err := h.exited(wctx); err != nil {
+			note := func() {
+				logger.Info("waiting for the old plugin to exit before publishing the handoff socket", "socket", h.sock, "old_pid", h.predecessor)
+			}
+			if err := awaitExit(wctx, waitingEvery, h.exited, note); err != nil {
 				if wctx.Err() == nil {
 					logger.Error("the old plugin could not be proved to have exited, so the handoff socket stays unpublished", "error", err.Error())
 				}
@@ -151,6 +154,26 @@ func (h *csiHandoff) bound(ctx context.Context) error {
 		}()
 	}
 	return nil
+}
+
+// waitingEvery is the period of the waiting line: a hung old plugin shows in the rollout as a line that repeats.
+const waitingEvery = 5 * time.Minute
+
+// awaitExit calls note at once and then every period until exited returns, and it returns what exited returns.
+func awaitExit(ctx context.Context, every time.Duration, exited func(context.Context) error, note func()) error {
+	res := make(chan error, 1)
+	go func() { res <- exited(ctx) }()
+	note()
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-tick.C:
+			note()
+		case err := <-res:
+			return err
+		}
+	}
 }
 
 // fence ends every publication and joins the goroutines that publish. The committer holds its lock across a rename and

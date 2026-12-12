@@ -10,6 +10,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -656,5 +658,20 @@ func TestATemporaryAcceptErrorIsRetriedAndAnyOtherClosesTheListenerSoAConnectIsR
 		_ = cc.Close()
 		_ = ln.Close()
 		<-ended
+	}
+}
+
+func TestTheChartGraceCoversTheTerminationGrace(t *testing.T) {
+	t.Parallel()
+	b, err := os.ReadFile("../../../charts/motte-vfsd/templates/driver.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`terminationGracePeriodSeconds: (\d+)`).FindSubmatch(b)
+	if m == nil {
+		t.Fatal("the chart sets no terminationGracePeriodSeconds")
+	}
+	if n, _ := strconv.Atoi(string(m[1])); time.Duration(n)*time.Second < TerminationGrace {
+		t.Fatalf("the chart gives %ds, less than TerminationGrace %v", n, TerminationGrace)
 	}
 }

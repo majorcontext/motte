@@ -9,6 +9,15 @@ image:
 registrar:
   image: registry.k8s.io/sig-storage/csi-node-driver-registrar@sha256:e01facb9fb9cffaf52d0053bdb979fbd8c505c8e411939a6e026dd061a6b4fbe
 
+# takeover.enabled starts a new plugin pod beside the old one on a node and moves the published volumes over to it, so an
+# upgrade does not end the mounts (RollingUpdate with maxSurge 1 and maxUnavailable 0). It runs the plugin with
+# --takeover and --fuse-intree, sets the state directory to mode 0750 owned by root in an init container that fails the pod
+# otherwise, and moves the registrar into its own DaemonSet, motte-vfsd-registrar, which keeps the update strategy OnDelete. Off, the chart
+# renders the DaemonSet of before: OnDelete, and the registrar as a container of the plugin pod. See docs/design/csi-takeover.md before
+# you turn it on, including the order for flipping a node.
+takeover:
+  enabled: false
+
 # driverName is the CSI driver name. The caller puts it in the inline volume of a workspace pod.
 driverName: vfs.motte.dev
 

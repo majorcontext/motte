@@ -9,6 +9,8 @@
 {{- $api := required "apiURL is required" .Values.apiURL -}}
 {{- if not .Values.allowedNamespaces }}{{ fail "allowedNamespaces is required: list the namespaces whose pods may publish a workspace volume" }}{{ end -}}
 {{- $plugins := printf "%s/plugins/%s" .Values.kubeletDir .Values.driverName -}}
+{{- $takeover := .Values.takeover.enabled -}}
+{{- $handoff := printf "%s/csi-handoff.sock" .Values.stateDir -}}
 apiVersion: storage.k8s.io/v1
 kind: CSIDriver
 metadata:
@@ -30,9 +32,18 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: motte-vfsd
+  {{- if $takeover }}
+  # The new pod starts beside the old one and takes its volumes over, so the old pod ends only after the new pod is ready.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  {{- else }}
   # A restart of the plugin ends the mounts that it serves, so a pod is replaced only when an operator deletes it.
   updateStrategy:
     type: OnDelete
+  {{- end }}
   template:
     metadata:
       labels:
@@ -40,22 +51,27 @@ spec:
     spec:
       automountServiceAccountToken: false
       hostPID: true
+      {{- if $takeover }}
+      # lower.TerminationGrace: the old plugin finishes or refuses one takeover inside this period.
+      terminationGracePeriodSeconds: 60
+      {{- end }}
       {{- with .Values.runtimeClassName }}
       runtimeClassName: {{ . }}
       {{- end }}
-      nodeSelector:
-        {{- toYaml .Values.nodeSelector | nindent 8 }}
-      {{- with .Values.nodeSelectorExpressions }}
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-              - matchExpressions:
-                  {{- toYaml . | nindent 18 }}
-      {{- end }}
-      {{- with .Values.tolerations }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
+      {{- include "motte-vfsd.scheduling" . | nindent 6 }}
+      {{- if $takeover }}
+      initContainers:
+        - name: state-permission
+          image: {{ $ref }}
+          command:
+            - sh
+            - -ec
+            - chown 0:0 "$1" && chmod 0750 "$1" && test "$(stat -c %a "$1")" = 750
+            - state-permission
+            - {{ .Values.stateDir }}
+          volumeMounts:
+            - name: state
+              mountPath: {{ .Values.stateDir }}
       {{- end }}
       containers:
         - name: plugin
@@ -70,6 +86,11 @@ spec:
             - --api={{ $api }}
             - --allowed-namespaces={{ join "," .Values.allowedNamespaces }}
             - --grant-key-file=/etc/motte-vfsd/grant-key
+            {{- if $takeover }}
+            - --takeover
+            - --fuse-intree
+            - --handoff-socket={{ $handoff }}
+            {{- end }}
             {{- if .Values.attachKeySecret.name }}
             - --attach-key-file=/etc/motte-vfsd-attach/attach-key
             {{- end }}
@@ -87,6 +108,12 @@ spec:
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- if $takeover }}
+          readinessProbe:
+            exec:
+              command: [test, -S, {{ $handoff }}]
+            periodSeconds: 5
+          {{- end }}
           securityContext:
             privileged: true
           resources:
@@ -107,6 +134,7 @@ spec:
               mountPath: /etc/motte-vfsd-attach
               readOnly: true
             {{- end }}
+        {{- if not $takeover }}
         - name: registrar
           image: {{ .Values.registrar.image }}
           args:
@@ -117,15 +145,18 @@ spec:
               mountPath: /csi
             - name: registration
               mountPath: /registration
+        {{- end }}
       volumes:
         - name: plugin-dir
           hostPath:
             path: {{ $plugins }}
             type: DirectoryOrCreate
+        {{- if not $takeover }}
         - name: registration
           hostPath:
             path: {{ .Values.kubeletDir }}/plugins_registry
             type: Directory
+        {{- end }}
         - name: pods
           hostPath:
             path: {{ .Values.kubeletDir }}/pods

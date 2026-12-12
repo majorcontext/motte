@@ -1,0 +1,47 @@
+{{- if .Values.takeover.enabled -}}
+{{- $plugins := printf "%s/plugins/%s" .Values.kubeletDir .Values.driverName -}}
+# The registrar has its own DaemonSet so that a surge pod of the plugin never starts a second registrar: that registrar
+# would remove the registration socket of the first at its SIGTERM and unregister the driver while the plugin serves.
+# It exits and restarts with backoff until the plugin serves csi.sock, as the container beside the plugin does.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: motte-vfsd-registrar
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: motte-vfsd-registrar
+  updateStrategy:
+    type: OnDelete
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: motte-vfsd-registrar
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.runtimeClassName }}
+      runtimeClassName: {{ . }}
+      {{- end }}
+      {{- include "motte-vfsd.scheduling" . | nindent 6 }}
+      containers:
+        - name: registrar
+          image: {{ .Values.registrar.image }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path={{ $plugins }}/csi.sock
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: registration
+              mountPath: /registration
+      volumes:
+        - name: plugin-dir
+          hostPath:
+            path: {{ $plugins }}
+            type: DirectoryOrCreate
+        - name: registration
+          hostPath:
+            path: {{ .Values.kubeletDir }}/plugins_registry
+            type: Directory
+{{- end }}
