@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -137,7 +138,11 @@ func (r *takeoverRig) start(t *testing.T, name, bin string, takeover bool) *daem
 		case <-d.exited:
 		case <-time.After(20 * time.Second): //lint:allow wallclock a daemon that ignores SIGTERM has no event to wait for
 			_ = cmd.Process.Kill()
-			<-d.exited
+			select {
+			case <-d.exited:
+			case <-time.After(20 * time.Second): //lint:allow wallclock a process in uninterruptible sleep has no event
+				t.Log("the killed daemon was not reaped: " + d.name)
+			}
 		}
 		if t.Failed() {
 			t.Log(d.dump())
@@ -438,6 +443,86 @@ func TestADaemonWithARelativeControlPathKeepsItsListenerAndTheTakeoverStillRepla
 	}
 	if got := r.wantInode(t, ino, passed); got == ino {
 		t.Fatalf("the inode of the control socket stayed %d", got)
+	}
+}
+
+var mountinfoPath = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+
+func (r *takeoverRig) mounted(t *testing.T) bool {
+	t.Helper()
+	parent, err := filepath.EvalSymlinks(filepath.Dir(r.mnt))
+	mustf(t, err, "resolve %s", r.mnt)
+	real := filepath.Join(parent, filepath.Base(r.mnt))
+	info, err := os.ReadFile("/proc/self/mountinfo")
+	mustf(t, err, "read mountinfo")
+	for _, line := range strings.Split(string(info), "\n") {
+		if f := strings.Fields(line); len(f) > 4 && mountinfoPath.Replace(f[4]) == real {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *takeoverRig) readableWithin(t *testing.T, within time.Duration) {
+	t.Helper()
+	type result struct {
+		b   []byte
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		b, err := os.ReadFile(filepath.Join(r.mnt, "README"))
+		done <- result{b, err}
+	}()
+	select {
+	case res := <-done:
+		if res.err != nil || string(res.b) != "hello" {
+			t.Errorf("the mount reads %q, %v, want hello", res.b, res.err)
+		}
+	case <-time.After(within): //lint:allow wallclock a hung mount answers no read and has no event
+		t.Fatalf("a read of the mount did not end within %s", within)
+	}
+}
+
+func TestAFreshIntreeStartMountsServesAndLeavesNothingBehindAfterSIGTERM(t *testing.T) {
+	t.Parallel()
+	r := newTakeoverRig(t)
+	d := r.start(t, "the daemon", newVFSD(t), false)
+	if line := d.mustLog(t, "mounted"); !strings.Contains(line, `"server":"intree"`) {
+		t.Fatalf("the daemon did not serve with the in-tree server: %s", line)
+	}
+	r.readableWithin(t, 30*time.Second)
+	mustf(t, r.whoami(), "the control socket of a fresh start")
+	if !r.mounted(t) {
+		t.Fatalf("mountinfo lists no mount at %s while the daemon serves it", r.mnt)
+	}
+	mustf(t, d.cmd.Process.Signal(syscall.SIGTERM), "SIGTERM")
+	d.mustEnd(t)
+	if code := d.cmd.ProcessState.ExitCode(); code != 0 {
+		t.Fatalf("the daemon exited with %d after SIGTERM: %s", code, d.dump())
+	}
+	if r.mounted(t) {
+		t.Fatalf("the mount at %s is still there after the daemon ended", r.mnt)
+	}
+	ctlDir := filepath.Dir(r.ctl)
+	entries, err := os.ReadDir(ctlDir)
+	mustf(t, err, "read the control directory")
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	want := []string{".stage.lock", "handoff.sock", "nodes.log", filepath.Base(r.ctl)}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("the control directory holds %v, want exactly %v: the permanent guard of the directory, the control socket, the handoff socket and the node log, and no stage name", got, want)
+	}
+	beside, err := os.ReadDir(r.dir)
+	mustf(t, err, "read the directory of the cache")
+	for _, e := range beside {
+		if strings.HasPrefix(e.Name(), "cache-follower-") {
+			t.Fatalf("a fresh start left the private directory %s beside the cache", e.Name())
+		}
 	}
 }
 
