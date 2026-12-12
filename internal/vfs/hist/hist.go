@@ -99,8 +99,16 @@ const (
 
 // Open reads the directory at path. It drops a range whose files are missing or do not match, and removes every file that
 // the catalog does not name.
-func Open(path string, capBytes int64) (*Dir, error) {
+func Open(path string, capBytes int64) (_ *Dir, err error) {
 	d := &Dir{path: path, cap: capBytes, hyd: make(chan struct{}, 1)}
+	// A failure after the first range loaded would strand the pack descriptors, and a follower retries the open.
+	defer func() {
+		if err != nil {
+			for _, r := range d.ranges {
+				r.close()
+			}
+		}
+	}()
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		return nil, err
 	}
@@ -148,6 +156,7 @@ func Open(path string, capBytes int64) (*Dir, error) {
 	return d, nil
 }
 
+// load checks every pack name before it opens a pack, so that a bad name leaves no descriptor open.
 func (d *Dir) load(cr catalogRange) (*rng, error) {
 	if len(cr.Commits) == 0 || len(cr.Packs) == 0 {
 		return nil, ErrBad
@@ -164,6 +173,8 @@ func (d *Dir) load(cr catalogRange) (*rng, error) {
 		if strings.ContainsAny(name, "/\\") || !strings.HasPrefix(name, rangePrefix) {
 			return nil, ErrBad
 		}
+	}
+	for _, name := range cr.Packs {
 		pf, err := d.openPack(name)
 		if err != nil {
 			r.close()
