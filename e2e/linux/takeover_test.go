@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -48,8 +49,25 @@ var bigBody = sync.OnceValue(func() []byte {
 	return b
 })
 
+func tracef(t *testing.T, format string, args ...any) {
+	path := os.Getenv(promotionLogEnv)
+	if path == "" {
+		return
+	}
+	load, _ := os.ReadFile("/proc/loadavg")
+	row := fmt.Sprintf("%s: trace %s cpus=%d load=%s: %s\n", t.Name(), time.Now().UTC().Format("15:04:05.000"), runtime.NumCPU(), strings.TrimSpace(string(load)), fmt.Sprintf(format, args...))
+	promotionMu.Lock()
+	defer promotionMu.Unlock()
+	if f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644); err == nil {
+		_, _ = f.WriteString(row)
+		_ = f.Close()
+	}
+}
+
 func newTakeoverRig(t *testing.T) *takeoverRig {
 	t.Helper()
+	tracef(t, "rig start")
+	defer tracef(t, "rig ready")
 	if os.Geteuid() != 0 {
 		transporttest.SkipOrFail(t, requireEnv, "the test mounts FUSE and needs root")
 	}
@@ -121,6 +139,7 @@ func (r *takeoverRig) start(t *testing.T, name, bin string, takeover bool) *daem
 	if r.handoffArg != "" {
 		args = append(args, "-handoff-sock", r.handoffArg, "-node-log", r.nodeLogArg)
 	}
+	tracef(t, "start %s takeover=%v", name, takeover)
 	cmd := testcount.Command(t, bin, args...)
 	cmd.Dir = r.dir
 	cmd.Env = append(os.Environ(), volume.GrantEnv+"="+r.grant)
@@ -145,6 +164,15 @@ func (r *takeoverRig) start(t *testing.T, name, bin string, takeover bool) *daem
 		close(d.exited)
 	}()
 	t.Cleanup(func() {
+		tracef(t, "cleanup SIGTERM %s", name)
+		defer func() {
+			tracef(t, "cleanup done %s", name)
+			d.mu.Lock()
+			for _, l := range d.log {
+				tracef(t, "dlog %s: %s", name, l)
+			}
+			d.mu.Unlock()
+		}()
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		select {
 		case <-d.exited:
@@ -202,6 +230,7 @@ func (d *daemon) waitMatch(t *testing.T, sub string, within time.Duration) (stri
 func (d *daemon) mustLog(t *testing.T, msg string) string {
 	t.Helper()
 	line, ok := d.waitLine(t, msg, 90*time.Second)
+	tracef(t, "%s logged %q", d.name, msg)
 	if !ok {
 		t.Fatalf("motte-vfsd ended before it logged %q: %s", msg, d.dump())
 	}
@@ -210,6 +239,7 @@ func (d *daemon) mustLog(t *testing.T, msg string) string {
 
 func (d *daemon) mustEnd(t *testing.T) {
 	t.Helper()
+	defer tracef(t, "%s ended", d.name)
 	select {
 	case <-d.exited:
 	case <-time.After(90 * time.Second): //lint:allow wallclock the old process ends after SERVING and has no event
@@ -352,6 +382,7 @@ func (h *held) mustRead(t *testing.T) {
 // long its promotion of the node cache waited.
 func (r *takeoverRig) takeOver(t *testing.T, from *daemon, bin string, p *prober) (*daemon, bool) {
 	t.Helper()
+	tracef(t, "hop from %s: hold", from.name)
 	handle := r.hold(t)
 	defer handle.f.Close()
 	var before int64
@@ -371,10 +402,12 @@ func (r *takeoverRig) takeOver(t *testing.T, from *daemon, bin string, p *prober
 	} else {
 		reportPromotion(t, to.name, r.hops.Add(1), line)
 	}
+	tracef(t, "hop: promoted")
 	handle.mustRead(t)
 	mustf(t, r.whoami(), "a new connection after the hop")
 	r.readable(t)
 	handle.mustRead(t)
+	tracef(t, "hop: done")
 	if p != nil && (p.ops.Load() == before || p.fails.Load() != 0) {
 		t.Fatalf("the prober made %d requests during the hop (before: %d) and %d failed twice", p.ops.Load()-before, before, p.fails.Load())
 	}
