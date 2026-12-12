@@ -569,6 +569,28 @@ impl std::fmt::Debug for Conn {
 }
 
 /// The name of the operation that an encoded request carries, for the blocking step of its call.
+fn error_class(e: &StoreError) -> &'static str {
+    match e {
+        StoreError::Daemon { code, .. } => match code {
+            Code::InvalidRequest => "invalid_request",
+            Code::UnknownOp => "unknown_op",
+            Code::LineTooLong => "line_too_long",
+            Code::StoreUnavailable => "store_unavailable",
+            Code::InternalError => "internal_error",
+            Code::ObjectTooLarge => "vcs_object_too_large",
+            Code::NotFound => "vcs_not_found",
+            Code::GenerationConflict => "vcs_generation_conflict",
+            Code::ClaimLost => "vcs_claim_lost",
+            Code::Other(_) => "other",
+        },
+        StoreError::NotFound(_) => "vcs_not_found",
+        StoreError::Io { .. } => "io",
+        StoreError::AnswerLost { .. } => "answer_lost",
+        StoreError::Local(_) => "local",
+        StoreError::Protocol(_) => "protocol",
+    }
+}
+
 fn op_of(line: &[u8]) -> String {
     let text = String::from_utf8_lossy(&line[..line.len().min(48)]);
     text.split("\"op\":\"")
@@ -953,6 +975,7 @@ impl CtlClient {
         conn.w
             .write_all(&self.encode(&Request::Whoami))
             .map_err(|e| self.io_err(e))?;
+        self.ctx.count_request("whoami");
         let mut line = Vec::new();
         loop {
             conn.w
@@ -1095,7 +1118,8 @@ impl CtlClient {
     /// one socket.
     fn exchange(&self, req: &Request) -> StoreResult<Value> {
         let line = self.encode(req);
-        let _step = self.ctx.step("daemon", op_of(&line));
+        let op = op_of(&line);
+        let _step = self.ctx.step("daemon", op.clone());
         let tries = if req.is_idempotent() { 2 } else { 1 };
         let mut last = None;
         let mut sent = false;
@@ -1115,6 +1139,7 @@ impl CtlClient {
             };
             self.check_live()?;
             sent = true;
+            self.ctx.count_request(&op);
             match self.call_once(&mut conn, &line) {
                 Ok(v) => {
                     self.idle.lock().unwrap().push(conn);
@@ -1154,6 +1179,7 @@ impl CtlClient {
         });
         if let Err(e) = &answer {
             self.failed(e);
+            self.ctx.note_error(error_class(e));
         }
         answer
     }
@@ -1867,10 +1893,12 @@ impl ObjectStore for CtlClient {
                 .ok()
                 .and_then(|()| self.bound_instance())
                 .filter(|_| self.check_live().is_ok());
-            if let Some(i) = &instance
-                && let Some(found) = crate::keep::object(i, id)
-            {
-                return Ok(found);
+            if let Some(i) = &instance {
+                let found = crate::keep::object(i, id);
+                self.ctx.count_keep(found.is_some());
+                if let Some(found) = found {
+                    return Ok(found);
+                }
             }
             let seen = instance.as_ref().map(crate::keep::token_of);
             let req = Request::Get {

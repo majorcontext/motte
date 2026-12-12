@@ -110,7 +110,12 @@ pub async fn hook(
              several changes in it and switch between them with `jj new` or `jj edit`",
         ));
     }
-    motte_jj::context::try_current().inspect(|ctx| ctx.startup_done());
+    motte_jj::context::try_current().inspect(|ctx| {
+        ctx.startup_done();
+        if let Some((top, m)) = helper.matches().subcommand() {
+            ctx.set_command(motte_jj::context::command_name(top, m.subcommand_name()));
+        }
+    });
     let subcommand = motte_subcommand(helper);
     if subcommand == Some("sync") {
         return next.call(ui, helper).await;

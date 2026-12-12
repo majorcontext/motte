@@ -228,6 +228,9 @@ pub struct CommandContext {
     pub(crate) marks: Mutex<BTreeMap<&'static str, std::time::Instant>>,
     pub(crate) notes: Mutex<BTreeMap<&'static str, i64>>,
     pub(crate) outcome: Mutex<Option<&'static str>>,
+    pub(crate) command: OnceLock<&'static str>,
+    pub(crate) error_class: Mutex<Option<&'static str>>,
+    pub(crate) requests: [AtomicU64; 6],
     pub(crate) sockets: Mutex<BTreeMap<PathBuf, PathBuf>>,
     pub(crate) bindings: Mutex<BTreeMap<PathBuf, crate::ctl::Binding>>,
     pub(crate) probes: Mutex<BTreeMap<PathBuf, crate::ctl::Conn>>,
@@ -278,6 +281,73 @@ pub fn stage(label: &'static str) {
             .entry(label)
             .or_insert_with(std::time::Instant::now);
     }
+}
+
+const COMMANDS: &[&str] = &[
+    "abandon",
+    "absorb",
+    "bookmark",
+    "commit",
+    "config",
+    "describe",
+    "diff",
+    "duplicate",
+    "edit",
+    "evolog",
+    "file",
+    "git",
+    "interdiff",
+    "log",
+    "metaedit",
+    "new",
+    "next",
+    "operation",
+    "parallelize",
+    "prev",
+    "rebase",
+    "resolve",
+    "restore",
+    "revert",
+    "show",
+    "simplify-parents",
+    "split",
+    "squash",
+    "status",
+    "tag",
+    "undo",
+    "redo",
+    "util",
+    "workspace",
+    "motte",
+];
+const NESTED: &[(&str, &str, &str)] = &[
+    ("file", "show", "file show"),
+    ("file", "list", "file list"),
+    ("file", "annotate", "file annotate"),
+    ("file", "search", "file search"),
+    ("file", "track", "file track"),
+    ("file", "untrack", "file untrack"),
+    ("operation", "log", "operation log"),
+    ("operation", "show", "operation show"),
+    ("operation", "diff", "operation diff"),
+    ("motte", "follow", "motte follow"),
+    ("motte", "snapshot", "motte snapshot"),
+    ("motte", "flush", "motte flush"),
+    ("motte", "sync", "motte sync"),
+    ("motte", "fetch", "motte fetch"),
+    ("motte", "push", "motte push"),
+    ("motte", "init", "motte init"),
+    ("motte", "restore", "motte restore"),
+    ("motte", "changes", "motte changes"),
+];
+
+/// The name of a command for its span: a fixed word, never an argument.
+pub fn command_name(top: &str, sub: Option<&str>) -> &'static str {
+    let Some(top) = COMMANDS.iter().find(|c| **c == top) else {
+        return "other";
+    };
+    sub.and_then(|sub| NESTED.iter().find(|(t, s, _)| t == top && *s == sub))
+        .map_or(top, |(_, _, name)| name)
 }
 
 pub fn note(key: &'static str, value: i64) {
@@ -371,6 +441,27 @@ impl CommandContext {
             std::mem::take(&mut *deferred)
         };
         drop(left);
+    }
+
+    pub fn set_command(&self, name: &'static str) {
+        let _ = self.command.set(name);
+    }
+
+    pub fn count_request(&self, op: &str) {
+        if let Some(i) = ["get", "getbatch", "walk", "whoami"]
+            .iter()
+            .position(|known| *known == op)
+        {
+            self.requests[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn count_keep(&self, hit: bool) {
+        self.requests[4 + usize::from(!hit)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn note_error(&self, class: &'static str) {
+        *self.error_class.lock().unwrap_or_else(|e| e.into_inner()) = Some(class);
     }
 
     pub fn note_exit(&self, code: u8) {
