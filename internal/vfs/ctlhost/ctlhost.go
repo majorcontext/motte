@@ -297,12 +297,12 @@ func (h *Host) Close() {
 	}
 }
 
-// Retire marks the host as gone and returns the function that ends the retirement step: a Live step that waited for the
-// gate does not run afterwards, so it cannot recreate the state that the unpublish removes.
-func (h *Host) Retire() (done func()) {
+// Hold takes the gate of the host. retire marks the host as gone, and only a caller that holds the gate may call it: a
+// Live step that waited for the gate does not run afterwards, so it cannot recreate the state that the unpublish removes.
+// A caller whose detach failed releases the gate without retire, so the host stays live for the steps that waited.
+func (h *Host) Hold() (retire, release func()) {
 	h.life.Lock()
-	h.retired = true
-	return h.life.Unlock
+	return func() { h.retired = true }, h.life.Unlock
 }
 
 // Live runs fn under the gate of the host and reports whether it ran: it does not run for a retired host.

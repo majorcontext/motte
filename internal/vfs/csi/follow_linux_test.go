@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +18,8 @@ import (
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"go.majorcontext.com/motte/internal/vfs/ctlhost"
 	"go.majorcontext.com/motte/internal/vfs/lower"
@@ -535,22 +536,61 @@ func TestHistoryOpensOnlyAfterThePromotionForRebuiltAndFreshHostsAndNeverForAGon
 func (p *NodePlugin) stepsAt(stage string, f func()) {
 	var once sync.Once
 	p.fol.mu.Lock()
-	p.fol.onStep = func(s string) {
-		if s == stage {
-			once.Do(f)
+	defer p.fol.mu.Unlock()
+	if p.fol.onStep == nil {
+		p.fol.onStep = map[string]func(){}
+	}
+	p.fol.onStep[stage] = func() { once.Do(f) }
+}
+
+// pauseAt holds the promotion at the first step of the stage until resume; the test goroutine runs what must happen
+// meanwhile, because a test helper must not end the test from the goroutine of the promotion.
+func (p *NodePlugin) pauseAt(t *testing.T, stage string) (reached <-chan struct{}, resume func()) {
+	r, c := make(chan struct{}), make(chan struct{})
+	p.stepsAt(stage, func() {
+		close(r)
+		select {
+		case <-c:
+		case <-t.Context().Done():
+		}
+	})
+	return r, func() { close(c) }
+}
+
+// await waits for ch, and fails at once when the promotion ended without reaching it.
+func (p *NodePlugin) await(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	p.fol.mu.Lock()
+	done := p.fol.done
+	p.fol.mu.Unlock()
+	select {
+	case <-ch:
+	case <-done:
+		select {
+		case <-ch:
+		default:
+			t.Fatal("the promotion ended before the awaited point")
 		}
 	}
-	p.fol.mu.Unlock()
+}
+
+func begin(p *NodePlugin, o *cacheOwner, g *groupTransport) {
+	(&adoptedGroup{ad: startNote{g}, rb: noRebuilder{}, p: p}).Start()
+	o.end()
+}
+
+func finish(t *testing.T, p *NodePlugin, reports chan string) {
+	t.Helper()
+	p.await(t, p.readyChan())
+	if got := <-reports; got != "promoted" {
+		t.Fatalf("the promotion ended with %q", got)
+	}
 }
 
 func promote(t *testing.T, p *NodePlugin, o *cacheOwner, g *groupTransport, reports chan string) {
 	t.Helper()
-	(&adoptedGroup{ad: startNote{g}, rb: noRebuilder{}, p: p}).Start()
-	o.end()
-	if got := <-reports; got != "promoted" {
-		t.Fatalf("the promotion ended with %q", got)
-	}
-	<-p.readyChan()
+	begin(p, o, g)
+	finish(t, p, reports)
 }
 
 func TestAnUnpublishBetweenTheSnapshotAndPrepareLeavesTheStateOfTheVolumeAlone(t *testing.T) {
@@ -571,12 +611,14 @@ func TestAnUnpublishBetweenTheSnapshotAndPrepareLeavesTheStateOfTheVolumeAlone(t
 	rb.Adopted([]VolumeRecord{rec}, map[string]transport.Attachment{"v1": &fakeAtt{host: ws.Host}}, nil)
 	old := ws.Host.(*ctlhost.Host)
 	t.Cleanup(old.Close)
-	p.stepsAt("prepare", func() {
-		must(t, unpublishVol(p, "v1", filepath.Join(p.StateDir, "tv1")))
-		must(t, publishRepo(p, "v1", "w9", "gh:o/r"))
-	})
+	reached, resume := p.pauseAt(t, "prepare")
 	t.Cleanup(func() { _ = unpublishVol(p, "v1", filepath.Join(p.StateDir, "tv1")) })
-	promote(t, p, o, g, reports)
+	begin(p, o, g)
+	p.await(t, reached)
+	must(t, unpublishVol(p, "v1", filepath.Join(p.StateDir, "tv1")))
+	must(t, publishRepo(p, "v1", "w9", "gh:o/r"))
+	resume()
+	finish(t, p, reports)
 	got, err := os.ReadFile(filepath.Join(p.volDir("v1"), ctlDirFile))
 	if err != nil || string(got) != filepath.Base(p.vols["v1"].rec.ctlDir) {
 		t.Fatalf("the ctl-dir record of the republished volume is %q (%v), want %q: a step of the retired host wrote it", got, err, filepath.Base(p.vols["v1"].rec.ctlDir))
@@ -592,8 +634,12 @@ func TestAnUnpublishBetweenTheSnapshotAndTheHistoryOpenOpensNoHistoryForTheGoneV
 	must(t, p.holdFollow())
 	t.Cleanup(p.dropFollow)
 	must(t, publishRepo(p, "v2", "w2", "gh:x/y"))
-	p.stepsAt("history", func() { must(t, unpublishVol(p, "v2", filepath.Join(p.StateDir, "tv2"))) })
-	promote(t, p, o, g, reports)
+	reached, resume := p.pauseAt(t, "history")
+	begin(p, o, g)
+	p.await(t, reached)
+	must(t, unpublishVol(p, "v2", filepath.Join(p.StateDir, "tv2")))
+	resume()
+	finish(t, p, reports)
 	if !exists(staging) {
 		t.Fatal("the history directory of a volume that was unpublished before the open was opened and cleaned")
 	}
@@ -682,26 +728,81 @@ func TestNoHistoryOpensOnceServeBeganToEnd(t *testing.T) {
 	}
 	must(t, publishRepo(p, "v1", "w1", "gh:o/r"))
 	host := p.vols["v1"].lay.host
-	reached, gate := make(chan struct{}), make(chan struct{})
-	p.stepsAt("history", func() { close(reached); <-gate })
-	(&adoptedGroup{ad: startNote{g}, rb: noRebuilder{}, p: p}).Start()
-	o.end()
-	<-reached
+	reached, resume := p.pauseAt(t, "history")
+	stopped := make(chan struct{})
+	p.stepsAt("stopped", func() { close(stopped) })
+	begin(p, o, g)
+	p.await(t, reached)
 	cancel()
-	for {
-		p.fol.mu.Lock()
-		stopped := p.fol.stopped
-		p.fol.mu.Unlock()
-		if stopped {
-			break
-		}
-		runtime.Gosched()
-	}
-	close(gate)
+	p.await(t, stopped)
+	resume()
 	if err := <-done; err != nil {
 		t.Fatalf("Serve ended with %v", err)
 	}
 	if got := <-reports; got != "promoted" || host.Hist != nil || !exists(staging) {
 		t.Fatalf("a step opened history after Serve began to end: report %q, history %v", got, host.Hist != nil)
+	}
+}
+
+func TestAFailedDetachLeavesTheHostLiveAndTrackedOnceAndItStillGetsItsSteps(t *testing.T) {
+	t.Parallel()
+	p, g := groupPlugin(t)
+	o := ownCache(t, p)
+	reports := followerPlugin(t, o, p)
+	plantHistory(t, p, "gh:o/r")
+	must(t, p.holdFollow())
+	t.Cleanup(p.dropFollow)
+	must(t, publishRepo(p, "v1", "w1", "gh:o/r"))
+	host := p.vols["v1"].lay.host
+	att := p.vols["v1"].lay.att.(*fakeAtt)
+	t.Cleanup(func() { att.detach = nil; _ = unpublishVol(p, "v1", filepath.Join(p.StateDir, "tv1")) })
+	att.detach = status.Error(codes.Unavailable, "the unmount is busy")
+	tracked := func() int { p.fol.mu.Lock(); defer p.fol.mu.Unlock(); return len(p.fol.built) }
+	if err := unpublishVol(p, "v1", filepath.Join(p.StateDir, "tv1")); err == nil {
+		t.Fatal("a refused detach unpublished")
+	}
+	must(t, publishRepo(p, "v1", "w1", "gh:o/r"))
+	if p.vols["v1"].lay.host != host || tracked() != 1 {
+		t.Fatalf("after a failed detach and a republish %d hosts are tracked, or the host changed", tracked())
+	}
+	reached, resume := p.pauseAt(t, "history")
+	begin(p, o, g)
+	p.await(t, reached)
+	if err := unpublishVol(p, "v1", filepath.Join(p.StateDir, "tv1")); err == nil {
+		t.Fatal("a refused detach unpublished")
+	}
+	resume()
+	finish(t, p, reports)
+	if host.Hist == nil {
+		t.Fatal("a host whose detach failed was retired and got no history")
+	}
+}
+
+func TestARefusedTakeoverLeavesTheNextAttemptFreeToTrackItsHosts(t *testing.T) {
+	t.Parallel()
+	p, g := groupPlugin(t)
+	o := ownCache(t, p)
+	reports := followerPlugin(t, o, p)
+	plantHistory(t, p, "gh:o/r")
+	taken, _ := p.RequestTakeover(t.Context(), filepath.Join(p.StateDir, "none.sock"), "", p.NewRebuilder())
+	if taken {
+		t.Fatal("a takeover without an old process took")
+	}
+	must(t, p.holdFollow())
+	t.Cleanup(p.dropFollow)
+	ctlDir := filepath.Join(p.StateDir, "ctl", strings.Repeat("b", 32))
+	must(t, os.MkdirAll(ctlDir, 0o700))
+	rb := p.NewRebuilder()
+	rb.(*planRebuilder).bindOf = func(string, string) error { return nil }
+	rec := VolumeRecord{ID: "v1", Workspace: true, Target: filepath.Join(p.StateDir, "t1"), CtlDir: ctlDir, Epoch: 1,
+		Attrs: volattr.Publication{Workspace: "w1", Epoch: 1, Repo: "gh:o/r", Commit: testCommit}.Attributes()}
+	ws, err := rb.Workspace(t.Context(), rec)
+	must(t, err)
+	rb.Adopted([]VolumeRecord{rec}, map[string]transport.Attachment{"v1": &fakeAtt{host: ws.Host}}, nil)
+	host := ws.Host.(*ctlhost.Host)
+	t.Cleanup(host.Close)
+	promote(t, p, o, g, reports)
+	if host.Hist == nil {
+		t.Fatal("a host of the second attempt got no history after a refused first attempt")
 	}
 }

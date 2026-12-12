@@ -360,8 +360,11 @@ func TestAFetchThatChosePrivateStorageDoesNotMarkItsBlobWhenTheStoreFlipsBeforeT
 	}
 	f.Close()
 	private := c2.BlobPath(b.SHA())
-	if private == c2.BlobPath(b.SHA()) && strings.HasPrefix(private, c2.FollowScratch()) {
-		_ = os.Remove(private)
+	if !strings.HasPrefix(private, c2.FollowScratch()) {
+		t.Fatalf("the blob is at %q, not in the private directory %q: the fetch did not choose it", private, c2.FollowScratch())
+	}
+	if err := os.Remove(private); err != nil {
+		t.Fatal(err)
 	}
 	if c2.HasBlob(b.SHA()) {
 		t.Fatalf("the cache believes that the node cache holds a blob that only the private directory held")

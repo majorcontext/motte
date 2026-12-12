@@ -63,7 +63,7 @@ type followState struct {
 	built        map[*ctlhost.Host]*followedHost
 	dead         bool
 	steps        sync.RWMutex
-	onStep       func(stage string)
+	onStep       map[string]func()
 	exports      sync.WaitGroup
 	ending       bool
 	attempt      int
@@ -173,10 +173,10 @@ func (p *NodePlugin) admit() func() {
 
 func (p *NodePlugin) stepHook(stage string) {
 	p.fol.mu.Lock()
-	f := p.fol.onStep
+	f := p.fol.onStep[stage]
 	p.fol.mu.Unlock()
 	if f != nil {
-		f(stage)
+		f()
 	}
 }
 
@@ -286,12 +286,13 @@ func (p *NodePlugin) useFollow() error {
 }
 
 // dropFollow gives the hold up. The last release of the store removes the scratch directory, and a hold that was never
-// taken leaves the directory to this call.
+// taken leaves the directory to this call. It forgets the hosts but sets no terminal flag: a refused takeover leaves the plugin free
+// for a later attempt, which tracks its own hosts.
 func (p *NodePlugin) dropFollow() {
 	p.fol.mu.Lock()
 	ref := p.fol.ref
 	p.fol.ref = nil
-	p.fol.built, p.fol.dead = nil, true
+	p.fol.built = nil
 	p.fol.mu.Unlock()
 	switch {
 	case ref != nil:
@@ -345,6 +346,7 @@ func (p *NodePlugin) stopPromotion() {
 	p.fol.stopped = true
 	cancel, done := p.fol.cancel, p.fol.done
 	p.fol.mu.Unlock()
+	p.stepHook("stopped")
 	p.fol.steps.Lock()
 	p.fol.steps.Unlock()
 	if cancel != nil {

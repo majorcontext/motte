@@ -338,7 +338,9 @@ func TestANewProcessThatCannotWriteSERVINGAfterGOStillServesAndTheOldSideEnds(t 
 
 func TestAGroupTakeoverThatFailsOnEitherSideLeavesNoDescriptor(t *testing.T) {
 	t.Parallel()
-	marker := filepath.Join(t.TempDir(), "marker")
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	must(t, err)
+	marker := filepath.Join(dir, "marker")
 	must(t, os.WriteFile(marker, nil, 0o600))
 	g := &fakeGroup{n: 20, path: marker}
 	sock, ended := groupServer(t, g)

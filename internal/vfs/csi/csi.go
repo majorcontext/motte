@@ -316,7 +316,7 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		if err := p.useFollow(); err != nil {
 			return err
 		}
-		release = p.dropFollow
+		release = func() { p.dropFollow(); p.dropBuilt() }
 	}
 	var workers sync.WaitGroup
 	ctx, stop := context.WithCancel(ctx)
@@ -570,11 +570,13 @@ func (p *NodePlugin) unpublish(ctx context.Context, req *csi.NodeUnpublishVolume
 		return &csi.NodeUnpublishVolumeResponse{}, nil
 	case vol != nil && vol.lay != nil:
 		own := ownership{served: true, id: vol.lay.host.ID()}
-		defer vol.lay.host.Retire()()
-		p.unfollow(vol.lay.host)
+		retire, release := vol.lay.host.Hold()
+		defer release()
 		if err := vol.lay.att.Detach(ctx); err != nil {
 			return nil, grpcError(err)
 		}
+		retire()
+		p.unfollow(vol.lay.host)
 		return p.removeWorkspace(ctx, ws, rec, own)
 	case vol == nil && rec != nil:
 		held, err := rec.Release(ctx, ws)
