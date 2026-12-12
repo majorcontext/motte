@@ -128,6 +128,11 @@ func (r *takeoverRig) start(t *testing.T, name, bin string, takeover bool) *daem
 	cmd := testcount.Command(t, bin, args...)
 	cmd.Dir = r.dir
 	cmd.Env = append(os.Environ(), volume.GrantEnv+"="+r.grant)
+	return spawn(t, name, cmd)
+}
+
+func spawn(t *testing.T, name string, cmd *exec.Cmd) *daemon {
+	t.Helper()
 	out, err := cmd.StdoutPipe()
 	mustf(t, err, "stdout")
 	cmd.Stderr = cmd.Stdout

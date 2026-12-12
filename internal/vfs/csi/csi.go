@@ -76,6 +76,9 @@ type NodePlugin struct {
 	Follow *Follow
 	// Attach lets the plugin serve a repos volume. Nil refuses every repos volume.
 	Attach *AttachConfig
+	// Bound runs once in Serve, when the plugin holds the endpoint and the cache and before it accepts a call: a
+	// takeover server that opens here never answers a plugin that could not serve. An error ends Serve with it.
+	Bound func() error
 	// mu guards vols, ctlOwners and reposPods. It is never held across a mount, a scan of mountinfo or a delete.
 	mu        sync.Mutex
 	vols      map[string]*volume
@@ -370,6 +373,12 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		case <-ctx.Done():
 		}
 	}()
+	if p.Bound != nil {
+		if err := p.Bound(); err != nil {
+			_ = pl.Close()
+			return err
+		}
+	}
 	return s.Serve(pl)
 }
 
