@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.majorcontext.com/motte/internal/bucket"
@@ -301,5 +302,273 @@ func TestAPutOfAnObjectThatOnlyABodyHoldsWritesAPack(t *testing.T) {
 	}
 	if st, err := svc.PackStateOf(ctx, repo, []gitpack.SHA{sha}); err != nil || st != store.Packed {
 		t.Fatalf("pack state = %v, %v after a put of an object that only a body held, want Packed", st, err)
+	}
+}
+
+func commitOpBodies(t *testing.T, w *world, bodies int, opID func(i int) int) {
+	t.Helper()
+	for i := range bodies {
+		blob := bytes.Repeat([]byte{byte('a' + i)}, 8)
+		body := store.EncodeInline(gitpack.Blob, blob)
+		items := []smallstore.Item{
+			{Key: smallstore.Key{Kind: store.SmallGit, ID: gitpack.Hash(gitpack.Blob, blob).String()}, Offset: 0, Length: len(body)},
+			{Key: smallstore.Key{Workspace: true, Kind: "operations", ID: fmt.Sprintf("%032x", opID(i))}, Offset: 1, Length: 1},
+		}
+		_, err := w.meta.CommitSmall(t.Context(), smallstore.Commit{
+			Workspace: "ws1", Epoch: 1, Repo: repo.String(), ID: fmt.Sprint("c", i), Digest: fmt.Sprint("d", i), Expect: int64(i),
+			Heads: []string{fmt.Sprintf("%032x", i+1)}, Body: body, Items: items,
+			Limits: smallstore.Limits{WorkspaceBodies: 99, WorkspaceBytes: 1 << 20, RepoBodies: 99, RepoBytes: 1 << 20}, Now: time.Now(), Expires: time.Now().Add(time.Hour),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func opBytes(t *testing.T, w *world, id int) string {
+	t.Helper()
+	suffix := fmt.Sprintf("%032x", id)
+	for _, k := range w.mem.keys() {
+		if strings.Contains(k, "operations") && strings.HasSuffix(k, suffix) {
+			data, err := w.mem.Get(t.Context(), k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(data)
+		}
+	}
+	return ""
+}
+
+type failOnce struct {
+	bucket.Store
+	suffix string
+	armed  atomic.Bool
+}
+
+func (f *failOnce) Create(ctx context.Context, key string, data []byte) (bool, error) {
+	if strings.HasSuffix(key, f.suffix) && f.armed.CompareAndSwap(true, false) {
+		return false, errors.New("the bucket refused the write")
+	}
+	return f.Store.Create(ctx, key, data)
+}
+
+const drainedBodies = 12
+
+func duplicateOfTheFirst(i int) int {
+	if i == drainedBodies-1 {
+		return 1
+	}
+	return i + 1
+}
+
+func TestADrainOverlapsThePackAndTheOpWritesAndKeepsTheOldestBytesOfADuplicateKey(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	if _, err := w.meta.Claim(t.Context(), "ws1", 1, "o1", repo.String()); err != nil {
+		t.Fatal(err)
+	}
+	commitOpBodies(t, w, drainedBodies, duplicateOfTheFirst)
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta))
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		var packs, ops atomic.Int64
+		release := make(chan struct{})
+		w.spy.hold = func(key string) chan struct{} {
+			switch {
+			case strings.HasSuffix(key, ".pack"):
+				packs.Add(1)
+			case strings.Contains(key, "operations"):
+				ops.Add(1)
+			default:
+				return nil
+			}
+			return release
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.Drain(ctx, repo, store.DrainLimits{Bodies: drainedBodies, Bytes: 1 << 20})
+			done <- err
+		}()
+		synctest.Wait()
+		inPack, inOps := packs.Load(), ops.Load()
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if inPack != 1 || inOps != 7 {
+			t.Errorf("%d pack writes and %d op writes in flight before any finished, want 1 and 7: the pack and the ops overlap, 8 writes at most", inPack, inOps)
+		}
+		if n, err := svc.Pending(ctx, repo); err != nil || n != 0 {
+			t.Errorf("pending = %d, %v after the drain", n, err)
+		}
+		if got := opBytes(t, w, 1); got != "a" {
+			t.Errorf("duplicate key holds %q, want the bytes of the oldest body", got)
+		}
+		if n := ops.Load(); n != drainedBodies-1 {
+			t.Errorf("%d op writes for %d bodies with one duplicate key, want %d", n, drainedBodies, drainedBodies-1)
+		}
+	})
+}
+
+func TestADrainThatFailsRetiresNothingStartsNoWriteAfterTheFailureAndItsRetryFinishes(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	if _, err := w.meta.Claim(t.Context(), "ws1", 1, "o1", repo.String()); err != nil {
+		t.Fatal(err)
+	}
+	commitOpBodies(t, w, drainedBodies, duplicateOfTheFirst)
+	bad := &failOnce{Store: w.mem, suffix: fmt.Sprintf("%032x", 1)}
+	bad.armed.Store(true)
+	w.spy.Store = bad
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta))
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		var ops atomic.Int64
+		first, rest := make(chan struct{}), make(chan struct{})
+		w.spy.hold = func(key string) chan struct{} {
+			switch {
+			case strings.Contains(key, "operations") && strings.HasSuffix(key, bad.suffix):
+				ops.Add(1)
+				return first
+			case strings.Contains(key, "operations"):
+				ops.Add(1)
+				return rest
+			case strings.HasSuffix(key, ".pack"):
+				return rest
+			}
+			return nil
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.Drain(ctx, repo, store.DrainLimits{Bodies: drainedBodies, Bytes: 1 << 20})
+			done <- err
+		}()
+		synctest.Wait()
+		close(first)
+		synctest.Wait()
+		close(rest)
+		err := <-done
+		if err == nil || !strings.Contains(err.Error(), "refused the write") {
+			t.Errorf("drain = %v, want the error of the failed write", err)
+		}
+		if n := ops.Load(); n != 7 {
+			t.Errorf("%d op writes started, want the 7 that were in flight and none after the failure", n)
+		}
+		if n, _ := svc.Pending(ctx, repo); n != drainedBodies {
+			t.Errorf("pending = %d after a failed drain, want all %d bodies", n, drainedBodies)
+		}
+		if got := opBytes(t, w, 2); got != "b" {
+			t.Errorf("an op whose write succeeded holds %q after the failed drain, want its bytes kept", got)
+		}
+		w.spy.hold = nil
+		if _, err := svc.Drain(ctx, repo, store.DrainLimits{Bodies: drainedBodies, Bytes: 1 << 20}); err != nil {
+			t.Fatal(err)
+		}
+		if n, _ := svc.Pending(ctx, repo); n != 0 {
+			t.Errorf("pending = %d after the retry", n)
+		}
+		if got := opBytes(t, w, 1); got != "a" {
+			t.Errorf("duplicate key holds %q after the retry, want the bytes of the oldest body", got)
+		}
+	})
+}
+
+type gatedReads struct {
+	bucket.Store
+	gate chan struct{}
+}
+
+func (g *gatedReads) Get(ctx context.Context, key string) ([]byte, error) {
+	<-g.gate
+	return g.Store.Get(ctx, key)
+}
+
+func (g *gatedReads) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	<-g.gate
+	return g.Store.GetRange(ctx, key, off, n)
+}
+
+func TestAnOpThatFailsWhileThePackLookupWaitsLeavesNoPackWriteAndItsErrorIsTheOne(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	if _, err := w.meta.Claim(t.Context(), "ws1", 1, "o1", repo.String()); err != nil {
+		t.Fatal(err)
+	}
+	w.push(1)
+	commitOpBodies(t, w, 3, func(i int) int { return i + 1 })
+	bad := &failOnce{Store: w.mem, suffix: fmt.Sprintf("%032x", 1)}
+	bad.armed.Store(true)
+	reads := &gatedReads{Store: bad}
+	w.spy.Store = reads
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta))
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		gate := make(chan struct{})
+		reads.gate = gate
+		var packs atomic.Int64
+		w.spy.hold = func(key string) chan struct{} {
+			if strings.HasSuffix(key, ".pack") {
+				packs.Add(1)
+			}
+			return nil
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.Drain(ctx, repo, store.DrainLimits{Bodies: 3, Bytes: 1 << 20})
+			done <- err
+		}()
+		synctest.Wait()
+		close(gate)
+		err := <-done
+		if err == nil || !strings.Contains(err.Error(), "refused the write") {
+			t.Errorf("drain = %v, want the error of the op that failed", err)
+		}
+		if n := packs.Load(); n != 0 {
+			t.Errorf("%d pack writes started after the failure, want none", n)
+		}
+	})
+}
+
+func TestADrainKeepsTheKeysOfOpsApartByKindAndByWorkspace(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	ctx := t.Context()
+	for i, ws := range []string{"ws1", "ws2"} {
+		if _, err := w.meta.Claim(ctx, ws, 1, fmt.Sprint("o", i), repo.String()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := fmt.Sprintf("%032x", 5)
+	type put struct{ ws, kind, data string }
+	gen := map[string]int64{}
+	for i, p := range []put{{"ws1", "operations", "a"}, {"ws1", "views", "b"}, {"ws2", "operations", "c"}, {"ws1", "operations", "d"}} {
+		blob := bytes.Repeat([]byte(p.data), 8)
+		body := store.EncodeInline(gitpack.Blob, blob)
+		_, err := w.meta.CommitSmall(ctx, smallstore.Commit{
+			Workspace: p.ws, Epoch: 1, Repo: repo.String(), ID: fmt.Sprint("c", i), Digest: fmt.Sprint("d", i), Expect: gen[p.ws],
+			Heads: []string{fmt.Sprintf("%032x", i+1)}, Body: body,
+			Items: []smallstore.Item{
+				{Key: smallstore.Key{Kind: store.SmallGit, ID: gitpack.Hash(gitpack.Blob, blob).String()}, Offset: 0, Length: len(body)},
+				{Key: smallstore.Key{Workspace: true, Kind: p.kind, ID: id}, Offset: 1, Length: 1},
+			},
+			Limits: smallstore.Limits{WorkspaceBodies: 99, WorkspaceBytes: 1 << 20, RepoBodies: 99, RepoBytes: 1 << 20}, Now: time.Now(), Expires: time.Now().Add(time.Hour),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen[p.ws]++
+	}
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta))
+	if _, err := svc.Drain(ctx, repo, store.DrainLimits{Bodies: 10, Bytes: 1 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{"ops/ws1/operations/" + id: "a", "ops/ws1/views/" + id: "b", "ops/ws2/operations/" + id: "c"} {
+		if got, err := w.mem.Get(ctx, key); err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v, want %q", key, got, err, want)
+		}
+	}
+	if n := w.spy.writes.Load(); n < 4 {
+		t.Errorf("%d bucket writes, want the pack and the three distinct op keys", n)
 	}
 }

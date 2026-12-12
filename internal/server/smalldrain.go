@@ -7,8 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
-
 	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/store"
@@ -69,15 +67,13 @@ func (a *smallAdmission) drained(repo string, n int64, empty bool) {
 	}
 }
 
-func (s *Server) drainRepo(ctx context.Context, repoText string, lim store.DrainLimits) (store.DrainResult, error) {
+func (s *Server) drainRepo(ctx context.Context, repoText, trigger string, lim store.DrainLimits) (store.DrainResult, error) {
 	repo, err := store.ParseRepo(repoText)
 	if err != nil {
 		return store.DrainResult{}, nil
 	}
-	start := time.Now()
-	ctx, end := store.StartSpan(ctx, "vcs.small.drain")
+	lim.Trigger = trigger
 	res, err := s.objects.Drain(ctx, repo, lim)
-	end(err, attribute.Int("bodies", res.Bodies), attribute.Int("bytes", res.Bytes), attribute.Int64("duration_us", time.Since(start).Microseconds()))
 	s.admission.drained(repoText, int64(res.Bytes), res.Empty)
 	return res, err
 }
@@ -101,7 +97,7 @@ func (s *Server) drainBefore(ctx context.Context, repoText string, targets ...st
 	lim := s.limits.SmallDrain
 	for range smallDrainTries {
 		var res store.DrainResult
-		if res, err = s.drainRepo(dctx, repoText, lim); err != nil {
+		if res, err = s.drainRepo(dctx, repoText, "ref", lim); err != nil {
 			break
 		}
 		lim.Bodies, lim.Bytes = lim.Bodies-res.Bodies, lim.Bytes-res.Bytes
@@ -157,7 +153,7 @@ func (s *Server) packSmall(ctx context.Context) {
 			return
 		}
 		dctx, cancel := context.WithTimeout(ctx, smallDrainTimeout)
-		_, err := s.drainRepo(dctx, repo, store.DrainLimits{Bodies: smallDrainBodies, Bytes: smallDrainBytes})
+		_, err := s.drainRepo(dctx, repo, "background", store.DrainLimits{Bodies: smallDrainBodies, Bytes: smallDrainBytes})
 		cancel()
 		if err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrBusy) {
 			s.logger.ErrorContext(ctx, "small drain failed", "error", logSafe(err))

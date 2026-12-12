@@ -6,7 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
+	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
 	"go.majorcontext.com/motte/internal/gitpack"
@@ -14,9 +18,17 @@ import (
 	"go.majorcontext.com/motte/meta"
 )
 
-const drainBatch = 32
+var errDrainStopped = errors.New("store: a drain write did not start after an earlier failure")
 
-type DrainLimits struct{ Bodies, Bytes int }
+const (
+	drainBatch  = 32
+	drainWrites = 8
+)
+
+type DrainLimits struct {
+	Bodies, Bytes int
+	Trigger       string
+}
 
 type DrainResult struct {
 	Bodies, Bytes int
@@ -40,12 +52,19 @@ func (s *Service) drainSlot(repo Repo) *semaphore.Weighted {
 }
 
 func (s *Service) Drain(ctx context.Context, repo Repo, lim DrainLimits) (DrainResult, error) {
-	var res DrainResult
 	p, err := s.Pending(ctx, repo)
 	if err != nil || p == 0 {
-		res.Empty = err == nil
-		return res, err
+		return DrainResult{Empty: err == nil}, err
 	}
+	start := time.Now()
+	ctx, end := StartSpan(ctx, "vcs.small.drain")
+	res, err := s.drainRounds(ctx, repo, lim)
+	end(err, attribute.String("trigger", lim.Trigger), attribute.Int("bodies", res.Bodies), attribute.Int("bytes", res.Bytes), attribute.Int64("duration_us", time.Since(start).Microseconds()))
+	return res, err
+}
+
+func (s *Service) drainRounds(ctx context.Context, repo Repo, lim DrainLimits) (DrainResult, error) {
+	var res DrainResult
 	slot := s.drainSlot(repo)
 	if err := slot.Acquire(ctx, 1); err != nil {
 		return res, err
@@ -87,6 +106,12 @@ func (s *Service) Drain(ctx context.Context, repo Repo, lim DrainLimits) (DrainR
 	}
 }
 
+type opWriteKey struct {
+	ws   string
+	kind OpKind
+	id   string
+}
+
 type inlineOp struct {
 	ws   string
 	kind OpKind
@@ -106,6 +131,7 @@ func (s *Service) packOnlyHas(ctx context.Context, repo Repo, shas []gitpack.SHA
 func (s *Service) drainBodies(ctx context.Context, repo Repo, bodies []smallstore.Body) (int, error) {
 	objs := map[gitpack.SHA]gitpack.Object{}
 	var ops []inlineOp
+	seen := map[opWriteKey]struct{}{}
 	refs := make([]smallstore.Ref, len(bodies))
 	total := 0
 	for i, b := range bodies {
@@ -117,7 +143,11 @@ func (s *Service) drainBodies(ctx context.Context, repo Repo, bodies []smallstor
 			}
 			raw := b.Body[it.Offset : it.Offset+it.Length]
 			if it.Workspace {
-				ops = append(ops, inlineOp{b.Workspace, OpKind(it.Kind), it.ID, raw})
+				k := opWriteKey{b.Workspace, OpKind(it.Kind), it.ID}
+				if _, dup := seen[k]; !dup {
+					seen[k] = struct{}{}
+					ops = append(ops, inlineOp{b.Workspace, OpKind(it.Kind), it.ID, raw})
+				}
 				continue
 			}
 			sha, err := gitpack.ParseSHA(it.ID)
@@ -132,31 +162,8 @@ func (s *Service) drainBodies(ctx context.Context, repo Repo, bodies []smallstor
 		shas = append(shas, sha)
 	}
 	slices.SortFunc(shas, func(a, b gitpack.SHA) int { return slices.Compare(a[:], b[:]) })
-	if len(shas) > 0 {
-		have, err := s.packOnlyHas(ctx, repo, shas)
-		if err != nil {
-			return 0, err
-		}
-		var missing []gitpack.Object
-		for i, sha := range shas {
-			if !have[i] {
-				missing = append(missing, objs[sha])
-			}
-		}
-		if len(missing) > 0 {
-			if _, err := s.storeObjects(ctx, repo, missing); err != nil {
-				return 0, err
-			}
-		}
-	}
-	live := func(ctx context.Context) error {
-		_, err := s.small.SmallRead(ctx, repo.String(), "", nil)
-		return err
-	}
-	for _, op := range ops {
-		if err := s.PutOpLive(ctx, op.ws, op.kind, op.id, op.data, live); err != nil {
-			return 0, err
-		}
+	if err := s.writeDrained(ctx, repo, shas, objs, ops); err != nil {
+		return 0, err
 	}
 	if err := s.verifyPacked(ctx, repo, shas, objs); err != nil {
 		return 0, err
@@ -244,4 +251,85 @@ func (s *Service) PackStateOf(ctx context.Context, repo Repo, shas []gitpack.SHA
 		return Absent, nil
 	}
 	return BodyOnly, nil
+}
+
+type writeResult struct {
+	skipped bool
+	err     error
+}
+
+func (s *Service) writeDrained(ctx context.Context, repo Repo, shas []gitpack.SHA, objs map[gitpack.SHA]gitpack.Object, ops []inlineOp) error {
+	live := func(ctx context.Context) error {
+		_, err := s.small.SmallRead(ctx, repo.String(), "", nil)
+		return err
+	}
+	var failed atomic.Bool
+	admit := func() bool { return ctx.Err() == nil && !failed.Load() }
+	var pack writeResult
+	results := make([]writeResult, len(ops))
+	var writes errgroup.Group
+	writes.SetLimit(drainWrites)
+	if len(shas) > 0 {
+		writes.Go(func() error {
+			pack.skipped, pack.err = s.drainPack(ctx, repo, shas, objs, admit)
+			if pack.err != nil {
+				failed.Store(true)
+			}
+			return nil
+		})
+	}
+	for i, op := range ops {
+		writes.Go(func() error {
+			if !admit() {
+				results[i].skipped = true
+				return nil
+			}
+			if results[i].err = s.PutOpLive(ctx, op.ws, op.kind, op.id, op.data, live); results[i].err != nil {
+				failed.Store(true)
+			}
+			return nil
+		})
+	}
+	_ = writes.Wait()
+	if pack.err != nil {
+		return pack.err
+	}
+	skipped := pack.skipped
+	for _, r := range results {
+		if r.err != nil {
+			return r.err
+		}
+		skipped = skipped || r.skipped
+	}
+	if !skipped {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errDrainStopped
+}
+
+func (s *Service) drainPack(ctx context.Context, repo Repo, shas []gitpack.SHA, objs map[gitpack.SHA]gitpack.Object, admit func() bool) (skipped bool, err error) {
+	if !admit() {
+		return true, nil
+	}
+	have, err := s.packOnlyHas(ctx, repo, shas)
+	if err != nil {
+		return false, err
+	}
+	var missing []gitpack.Object
+	for i, sha := range shas {
+		if !have[i] {
+			missing = append(missing, objs[sha])
+		}
+	}
+	if len(missing) == 0 {
+		return false, nil
+	}
+	if !admit() {
+		return true, nil
+	}
+	_, err = s.storeObjects(ctx, repo, missing)
+	return false, err
 }

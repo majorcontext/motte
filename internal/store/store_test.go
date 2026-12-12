@@ -59,6 +59,9 @@ func (b *spy) write(do func() error) error {
 }
 
 func (b *spy) Create(ctx context.Context, key string, data []byte) (created bool, err error) {
+	if err := b.wait(ctx, key); err != nil {
+		return false, err
+	}
 	err = b.write(func() (err error) { created, err = b.Store.Create(ctx, key, data); return })
 	return created, err
 }
