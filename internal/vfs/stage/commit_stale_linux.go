@@ -15,7 +15,7 @@ import (
 // through the pinned descriptor of the directory, which has to give the same device and inode; the stale name is then
 // unlinked (a name that vanished is no error, any other error publishes nothing) and the rename follows. A name that
 // someone published between the unlink and the rename makes the rename fail with EEXIST and the entry of that
-// writer stays. A live socket, a directory, a symbolic link and a file are never moved or removed.
+// writer stays; a name that is absent between the unlink and the rename is the case that succeeds. With one writer in the directory, a live socket, a directory, a symbolic link and a file are never moved or removed.
 //
 // The unlink of a verified name is check-then-act: another writer of the directory can replace the name between the
 // second look and the unlink, and the unlink then removes that entry. Two looks narrow the window and do not close it.
@@ -45,6 +45,9 @@ func (s *Stage) removeStale(uid int) error {
 	first, err := s.stale(uid)
 	if err != nil {
 		return err
+	}
+	if s.afterProbe != nil {
+		s.afterProbe()
 	}
 	var again unix.Stat_t
 	switch err := unix.Fstatat(s.dfd, s.path, &again, unix.AT_SYMLINK_NOFOLLOW); {

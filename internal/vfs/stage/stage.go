@@ -84,6 +84,7 @@ type Stage struct {
 	mu              sync.Mutex
 	ended           bool
 	unlink          func(dfd int, name string, flags int) error
+	afterProbe      func()
 }
 
 // Bind binds the socket at name, a path through the descriptor of the directory. It fails with EADDRINUSE when the name
@@ -214,15 +215,15 @@ func (s *Stage) Abort() {
 }
 
 // Preflight checks, with the pinned descriptor of the directory of the stage and without publishing anything, what
-// Commit needs: the directory takes a new name and a rename inside it, and the target, when it exists, is a socket on
-// the same mount as the directory, since a rename over a mount point or over a directory fails. A process that has
+// Commit and CommitStale need: the directory takes a new name and a rename inside it, and the target, when it exists, is a
+// socket on the same mount as the directory, since the unlink of a name on another mount fails. A process that has
 // adopted a mount calls it before it answers READY, because a failure after the old process ended has nothing to roll
 // back to. The probe names are owned by the call (`.p.` and 16 hexadecimal digits) and the rename uses
 // RENAME_NOREPLACE with no fallback to a plain rename, so it never replaces a name, and a file system that does not
 // support it fails the check; the mount of a target is compared by the mount ID of statx, or by the device number when
 // the kernel gives no mount ID; a failed removal of a probe name is an error, and a name that stays
 // is inert litter that an operator may delete. It does not test a directory with the sticky bit and a target of
-// another owner, nor a target that is immutable: a rename over them fails and Commit retries.
+// another owner, nor a target that is immutable: the unlink or the rename fails and the commit retries.
 func (s *Stage) Preflight() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

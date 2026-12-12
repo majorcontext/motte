@@ -31,3 +31,4 @@ func ForceNoReplaceUnsupported() {
 }
 
 func (s *Stage) ForceUnlink(f func(dfd int, name string, flags int) error) { s.unlink = f }
+func (s *Stage) ForceAfterProbe(f func())                                  { s.afterProbe = f }

@@ -153,6 +153,11 @@ func TestACommitOfAStaleLeavesWhatAnotherWriterPublishedBetweenTheUnlinkAndTheRe
 	if now, err := os.Lstat(r.staged); err != nil || !os.SameFile(now, r.stagedFI) {
 		t.Fatalf("the refused commit lost the staged name: %v", err)
 	}
+	r.st.ForceUnlink(nil)
+	if err := errors.Join(os.Remove(r.path), r.st.CommitStale(os.Getuid())); err != nil {
+		t.Fatalf("the stage is no longer usable once the other entry is gone: %v", err)
+	}
+	r.published()
 }
 
 func TestACommitOfAStalePublishesNothingWhenTheUnlinkFailsAndGoesOnWhenTheNameWasGone(t *testing.T) {
@@ -180,6 +185,51 @@ func TestACommitOfAStalePublishesNothingWhenTheUnlinkFailsAndGoesOnWhenTheNameWa
 			t.Fatalf("got %v, want EPERM", err)
 		} else {
 			r.untouched()
+			r.st.ForceUnlink(nil)
+			if err := r.st.CommitStale(os.Getuid()); err != nil {
+				t.Fatalf("the stage is no longer usable after the failed unlink: %v", err)
+			}
+			r.published()
 		}
+	}
+}
+
+func TestACommitOfAStaleRefusesAnEntryThatChangedAfterTheProbeAndGoesOnWhenItIsGone(t *testing.T) {
+	t.Parallel()
+	for _, gone := range []bool{false, true} {
+		r := newCommitRig(t)
+		bound(t, "unixpacket", r.path, false)
+		r.stage()
+		var injected fs.FileInfo
+		unlinked := false
+		r.st.ForceUnlink(func(dfd int, name string, flags int) error { unlinked = true; return unix.Unlinkat(dfd, name, flags) })
+		r.st.ForceAfterProbe(func() {
+			if err := os.Remove(r.path); err != nil {
+				t.Error(err)
+			}
+			if !gone {
+				bound(t, "unixpacket", r.path, false)
+				injected, _ = os.Lstat(r.path)
+			}
+		})
+		err := r.st.CommitStale(os.Getuid())
+		if gone {
+			if err != nil || unlinked {
+				t.Fatalf("a name that vanished after the probe: err=%v unlinked=%v", err, unlinked)
+			}
+			r.published()
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), "changed") || unlinked {
+			t.Fatalf("got %v (unlinked=%v), want a refusal with \"changed\" and no unlink", err, unlinked)
+		}
+		if now, serr := os.Lstat(r.path); serr != nil || !os.SameFile(now, injected) {
+			t.Fatalf("the entry that replaced the probed one did not survive: %v", serr)
+		}
+		r.st.ForceAfterProbe(nil)
+		if err := r.st.CommitStale(os.Getuid()); err != nil {
+			t.Fatalf("the stage is no longer usable after a changed entry: %v", err)
+		}
+		r.published()
 	}
 }
