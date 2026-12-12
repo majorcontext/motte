@@ -72,7 +72,7 @@ jobs:
           "${asroot[@]}" go env GOROOT GOVERSION GOTOOLCHAIN
           "${asroot[@]}" sh -c 'ls "$(go env GOROOT)/src/testing"'
           "${asroot[@]}" MOTTE_TEST_REQUIRE_COMPAT=1 MOTTE_TEST_JJ="$PWD/jj/target/release/jj" MOTTE_TEST_VFSD="$RUNNER_TEMP/motte-vfsd" MOTTE_TEST_PROMOTION_LOG="$RUNNER_TEMP/promotion.log" \
-            go test -race -count=1 -p 1 -timeout 5m -json ./e2e/linux | "$RUNNER_TEMP/testtime"
+            sh -c 'go test -race -count=50 -p 1 -timeout 25m -run TestADaemonWithARelativeControlPath ./e2e/linux; a=$?; go test -race -count=4 -p 1 -timeout 25m ./e2e/linux; b=$?; test $a -eq 0 -a $b -eq 0'
       - name: Show the node cache promotions
         if: always()
         run: |
