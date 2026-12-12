@@ -176,6 +176,20 @@ func (s *Stage) Commit() error {
 	return nil
 }
 
+// Discard removes the name that this stage bound and ends the stage, and it leaves the listener to its owner, who closes
+// it. The removal is best effort: a read-only directory keeps the name, and a sweep removes it later. It does nothing
+// after the stage has ended.
+func (s *Stage) Discard() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return
+	}
+	s.ended = true
+	_ = unix.Unlinkat(s.dfd, s.name, 0)
+	_ = unix.Close(s.dfd)
+}
+
 // Abort closes the listener and removes the name that this stage bound, and nothing after the stage has ended.
 func (s *Stage) Abort() {
 	s.mu.Lock()
@@ -187,4 +201,23 @@ func (s *Stage) Abort() {
 	_ = s.UnixListener.Close()
 	_ = unix.Unlinkat(s.dfd, s.name, 0)
 	_ = unix.Close(s.dfd)
+}
+
+// Preflight checks, with the pinned descriptor of the directory of the stage and without publishing anything, what
+// Commit needs: the directory takes a new name and a rename inside it, and the target, when it exists, is a socket on
+// the same mount as the directory, since a rename over a mount point or over a directory fails. A process that has
+// adopted a mount calls it before it answers READY, because a failure after the old process ended has nothing to roll
+// back to. The probe names are owned by the call (`.p.` and 16 hexadecimal digits) and the rename uses
+// RENAME_NOREPLACE with no fallback to a plain rename, so it never replaces a name, and a file system that does not
+// support it fails the check; the mount of a target is compared by the mount ID of statx, or by the device number when
+// the kernel gives no mount ID; a failed removal of a probe name is an error, and a name that stays
+// is inert litter that an operator may delete. It does not test a directory with the sticky bit and a target of
+// another owner, nor a target that is immutable: a rename over them fails and Commit retries.
+func (s *Stage) Preflight() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return errors.New("stage: the stage has ended")
+	}
+	return preflightAt(s.dfd, s.path)
 }

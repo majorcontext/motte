@@ -322,7 +322,7 @@ func runMount(ctx context.Context, args []string) error {
 	}
 	var ln net.Listener
 	var ctlStage *ctl.Stage
-	bindCtl := func(replace bool) (func() error, error) {
+	bindCtl := func(replace bool) (func() error, *ctl.Stage, error) {
 		var err error
 		commit := func() error { return nil }
 		if replace {
@@ -333,12 +333,12 @@ func runMount(ctx context.Context, args []string) error {
 			ln, err = ctl.Listen(*ctlSock, int(*uid), int(*gid))
 		}
 		if err != nil {
-			return nil, fmt.Errorf("control socket: %w", err)
+			return nil, nil, fmt.Errorf("control socket: %w", err)
 		}
 		if *intree {
 			ln.(*net.UnixListener).SetUnlinkOnClose(false)
 		}
-		return commit, nil
+		return commit, ctlStage, nil
 	}
 	adoptCtl := func(f *os.File, offered string) error {
 		l, err := adoptControl(f, offered, *ctlSock)
@@ -355,16 +355,17 @@ func runMount(ctx context.Context, args []string) error {
 	}
 	var unmount func() error
 	var wait func() error
+	teardown := func() {}
 	server, bridgeName := "go-fuse", *bridge
 	if *intree {
 		server, bridgeName = "intree", "raw"
 		var err error
-		if unmount, wait, err = startIntree(ctx, v, iopts, *takeover, bindCtl, adoptCtl, pass); err != nil {
+		if unmount, wait, teardown, err = startIntree(ctx, v, iopts, *takeover, bindCtl, adoptCtl, pass); err != nil {
 			dropCtl(ln, ctlStage)
 			return fmt.Errorf("mount: %w", err)
 		}
 	} else {
-		if _, err := bindCtl(false); err != nil {
+		if _, _, err := bindCtl(false); err != nil {
 			return err
 		}
 		srv, err := v.MountFUSE(ctx, *mnt, lower.MountOpts{DefaultPermission: true})
@@ -386,8 +387,14 @@ func runMount(ctx context.Context, args []string) error {
 		}()
 	}
 	pass.open(ln)
+	srv.BeforeClose = func() { teardown() }
+	ctlCtx, closeCtl := context.WithCancel(context.WithoutCancel(ctx))
+	var once sync.Once
+	stopServing := func() { once.Do(func() { teardown(); closeCtl() }) }
+	defer stopServing()
+	go func() { <-ctx.Done(); stopServing() }()
 	go func() {
-		if err := srv.Serve(ctx, ln); err != nil {
+		if err := srv.Serve(ctlCtx, ln); err != nil {
 			logger.Error("control socket failed", "error", err.Error())
 		}
 	}()

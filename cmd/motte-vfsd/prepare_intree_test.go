@@ -8,10 +8,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -21,12 +24,20 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
-type fakeMount struct{ abandoned, unmounted atomic.Bool }
+type fakeMount struct {
+	abandoned, unmounted atomic.Bool
+	end                  chan struct{}
+}
 
 func (f *fakeMount) Start()         {}
 func (f *fakeMount) Abandon() error { f.abandoned.Store(true); return nil }
 func (f *fakeMount) Unmount() error { f.unmounted.Store(true); return nil }
-func (f *fakeMount) Wait() error    { return nil }
+func (f *fakeMount) Wait() error {
+	if f.end != nil {
+		<-f.end
+	}
+	return nil
+}
 
 type rig struct {
 	t                  *testing.T
@@ -46,6 +57,13 @@ type rig struct {
 	passedCtl          *os.File
 	passedPath         string
 	kept               bool
+	commitErr          func() error
+	preflight          func(*stage.Stage) error
+	preflights         int
+	ended              func(error)
+	wait               func() error
+	pauseFn            func(context.Context, int) bool
+	teardown           func()
 }
 
 func newRig(t *testing.T) *rig {
@@ -77,21 +95,28 @@ func newRig(t *testing.T) *rig {
 	return r
 }
 
-func (r *rig) bindCtl(replace bool) (func() error, error) {
+func (r *rig) bindCtl(replace bool) (func() error, *ctl.Stage, error) {
 	var err error
 	if !replace {
 		l, err := ctl.Listen(r.ctlPath, os.Getuid(), os.Getgid())
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		r.ln = l
-		return func() error { return nil }, nil
+		return func() error { return nil }, nil, nil
 	}
 	if r.ctlStage, err = ctl.StageReplace(r.ctlPath, os.Getuid(), os.Getgid(), stage.Options{}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	r.ln = r.ctlStage.UnixListener
-	return r.ctlStage.Commit, nil
+	return func() error {
+		if r.commitErr != nil {
+			if err := r.commitErr(); err != nil {
+				return err
+			}
+		}
+		return r.ctlStage.Commit()
+	}, r.ctlStage, nil
 }
 
 func (r *rig) adoptCtl(f *os.File, offered string) error {
@@ -125,7 +150,22 @@ func (r *rig) env() intreeEnv {
 		mount:  func(context.Context) (mounted, error) { return r.mount, nil },
 		hasLog: func() bool { return true },
 		owned:  func() error { return r.ownedErr() },
-		serve:  func(_ context.Context, ln *net.UnixListener, _ mounted) { r.served = ln },
+		pause: func(ctx context.Context, attempt int) bool {
+			if r.pauseFn != nil {
+				return r.pauseFn(ctx, attempt)
+			}
+			return attempt < 5
+		},
+		preflight: func(s *stage.Stage) error {
+			r.preflights++
+			if r.preflight != nil {
+				return r.preflight(s)
+			}
+			return nil
+		},
+		serve: func(_ context.Context, ln *net.UnixListener, _ mounted, ended func(error)) {
+			r.served, r.ended = ln, ended
+		},
 		sweep: func(o intreeOpts, background bool) {
 			if r.sweep != nil {
 				r.sweep(o, background)
@@ -152,7 +192,8 @@ func TestAFreshMountNeedsTheNodeCacheThatAFollowerWaitedFor(t *testing.T) {
 }
 
 func (r *rig) prepare() error {
-	_, _, err := prepareIntree(context.Background(), r.env(), intreeOpts{mnt: filepath.Join(filepath.Dir(r.ctlPath), "mnt"), nodeLog: r.nodeLog, handoffSock: r.handoff, ctlSock: r.ctlPath, uid: os.Getuid()}, true, r.bindCtl, r.adoptCtl)
+	var err error
+	_, r.wait, r.teardown, err = prepareIntree(context.Background(), r.env(), intreeOpts{mnt: filepath.Join(filepath.Dir(r.ctlPath), "mnt"), nodeLog: r.nodeLog, handoffSock: r.handoff, ctlSock: r.ctlPath, uid: os.Getuid()}, true, r.bindCtl, r.adoptCtl)
 	if err != nil {
 		dropCtl(r.ln, r.ctlStage)
 	}
@@ -245,29 +286,82 @@ func TestAHandoffStageThatFailsAfterTheControlStageLeavesTheOldProcessServing(t 
 	}
 }
 
-func TestAFailedControlRenameNeverReplacesTheHandoffSocket(t *testing.T) {
+func TestAControlRenameThatNeverWorksNeverPublishesTheHandoffSocketAndTheEndOfTheMountRemovesTheStages(t *testing.T) {
 	t.Parallel()
-	r := newRig(t)
-	dir := filepath.Dir(r.ctlPath)
-	_ = r.oldCtl.Close()
-	if err := os.Remove(r.ctlPath); err != nil {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t)
+		r.mount.end = make(chan struct{})
+		ino := inodeOf(t, r.handoff)
+		r.commitErr = func() error { return errors.New("a rename that fails") }
+		if err := r.prepare(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if got := inodeOf(t, r.handoff); got != ino || r.mount.unmounted.Load() {
+			t.Fatalf("handoff inode %d, want %d, unmounted %v: the handoff name moved before the control name", got, ino, r.mount.unmounted.Load())
+		}
+		_ = r.oldHandoff.Close()
+		if c, err := net.Dial("unixpacket", r.handoff); err == nil {
+			_ = c.Close()
+			t.Fatal("a chained takeover dialled the handoff socket while the control rename was pending")
+		}
+		close(r.mount.end)
+		if err := r.wait(); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Dir(r.ctlPath)
+		if names := append(glob(t, dir, ".c.*"), glob(t, dir, ".h.*")...); len(names) != 0 {
+			t.Fatalf("the staged names %v stay after the mount ended", names)
+		}
+		if f, err := r.ctlStage.UnixListener.File(); err != nil {
+			t.Fatalf("the committer closed the control listener that its owner closes: %v", err)
+		} else {
+			_ = f.Close()
+		}
+	})
+}
+
+func TestAHandoffAcceptFailureDropsOnlyTheHandoffRenameAndTheControlRenameGoesOn(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t)
+		r.pauseFn = commitPause
+		ino := inodeOf(t, r.handoff)
+		var failing, swept atomic.Bool
+		failing.Store(true)
+		r.commitErr = func() error {
+			if failing.Load() {
+				return errors.New("a rename that fails")
+			}
+			return nil
+		}
+		r.sweep = func(_ intreeOpts, background bool) { swept.Store(swept.Load() || background) }
+		if err := r.prepare(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		r.ended(errors.New("accept failed"))
+		r.ended(nil)
+		if names := glob(t, filepath.Dir(r.ctlPath), ".h.*"); len(names) != 0 {
+			t.Fatalf("the staged handoff names %v stay after the handoff serve ended", names)
+		}
+		failing.Store(false)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if !swept.Load() || !reaches(t, r.ctlPath, "unix", r.ctlStage.UnixListener, r.oldCtl) || inodeOf(t, r.handoff) != ino {
+			t.Fatalf("swept %v: want the control rename to succeed after the handoff serve ended and the handoff name to stay the old one", swept.Load())
+		}
+		r.teardown()
+	})
+}
+
+func inodeOf(t *testing.T, path string) uint64 {
+	t.Helper()
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(r.ctlPath, "x"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.prepare(); err == nil {
-		t.Fatal("a control rename over a directory succeeded")
-	}
-	if !r.mount.unmounted.Load() {
-		t.Fatal("the mount was not unmounted after the rename failed")
-	}
-	if names := glob(t, dir, ".[ch].*"); len(names) != 0 {
-		t.Fatalf("staged names left: %v", names)
-	}
-	if !reaches(t, r.handoff, "unixpacket", r.oldHandoff) {
-		t.Fatal("the handoff socket was replaced after the control rename failed")
-	}
+	return st.Ino
 }
 
 func TestATakeoverPreparesBothSocketsBeforeReadyAndServesBothAfter(t *testing.T) {
@@ -553,4 +647,98 @@ func TestAPassedDescriptorThatIsNotTheControlListenerGivesWayToTheStagedBind(t *
 			}
 		})
 	}
+}
+
+func TestACommitErrorAfterTheOldProcessEndedKeepsTheMountAndCommitsOnALaterTry(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t)
+		committed := false
+		tries := 0
+		r.commitErr = func() error {
+			if tries++; tries <= 2 {
+				return errors.New("a rename that fails")
+			}
+			return nil
+		}
+		r.sweep = func(_ intreeOpts, background bool) { committed = committed || background }
+		if err := r.prepare(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = r.ctlStage.UnixListener.Close(); _ = r.served.Close() })
+		synctest.Wait()
+		if !committed || tries != 3 || r.mount.unmounted.Load() || !reaches(t, r.handoff, "unixpacket", r.served, r.oldHandoff) {
+			t.Fatalf("committed %v after %d tries, unmounted %v, want 3 tries, a mount that stays and a handoff socket that reaches the new process", committed, tries, r.mount.unmounted.Load())
+		}
+	})
+}
+
+func TestAPreflightFailureOfEitherStageBeforeReadyRollsTheTakeoverBack(t *testing.T) {
+	t.Parallel()
+	for _, which := range []string{"control", "handoff"} {
+		t.Run(which, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			r.preflight = func(s *stage.Stage) error {
+				if isControl := s.UnixListener == r.ctlStage.UnixListener; isControl == (which == "control") {
+					return errors.New("a directory that takes no rename")
+				}
+				return nil
+			}
+			if err := r.prepare(); err == nil {
+				t.Fatal("a takeover whose preflight failed went on")
+			}
+			if r.ready || r.mount.unmounted.Load() || !r.mount.abandoned.Load() {
+				t.Fatalf("ready %v, unmounted %v, abandoned %v: want no READY, no unmount and an abandoned mount", r.ready, r.mount.unmounted.Load(), r.mount.abandoned.Load())
+			}
+		})
+	}
+}
+
+func TestAPassedControlListenerNeedsNoControlPreflight(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	f, err := r.oldCtl.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r.passedCtl, r.passedPath = f, r.ctlPath
+	if err := r.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	if r.preflights != 1 {
+		t.Fatalf("%d preflights, want 1 (the handoff stage only) because the control listener has no stage", r.preflights)
+	}
+}
+
+func TestTheRetriesLogOnceAMinuteAfterTheFirstFailureAndStopWhenTheServeEnds(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var tries, logged []int
+		aborted := 0
+		c := newCommitter(intreeEnv{pause: commitPause}, []commitStep{{do: func() error { tries = append(tries, 0); return errors.New("no") }, abort: func() { aborted++ }}}, func() { t.Error("finish ran") })
+		c.onFail = func(_ error, attempts int) { logged = append(logged, attempts) }
+		c.start()
+		time.Sleep(125 * time.Second)
+		synctest.Wait()
+		if want := []int{1, 7, 9}; !slices.Equal(logged, want) {
+			t.Fatalf("failures logged at attempts %v, want %v: the first at once, then one at most each minute", logged, want)
+		}
+		c.stop()
+		n := len(tries)
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		if len(tries) != n || len(logged) != 3 || aborted != 1 {
+			t.Fatalf("after the stop: %d tries (was %d), %d logs, %d aborts, want no more tries or logs and one abort", len(tries), n, len(logged), aborted)
+		}
+	})
+}
+
+func TestAStepListEmptiedByADropIsNoSuccess(t *testing.T) {
+	t.Parallel()
+	c := newCommitter(intreeEnv{}, []commitStep{{name: "handoff", do: func() error { t.Error("a dropped step ran"); return nil }, abort: func() {}}}, func() { t.Error("finish ran with nothing renamed") })
+	c.onFail = func(error, int) { t.Error("a failure was logged") }
+	c.ended(nil)
+	c.start()
 }

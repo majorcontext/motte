@@ -667,3 +667,49 @@ func TestAStageChecksThePolicyOnTheDirectoryItLocksAndNotOnALinkThatMoves(t *tes
 		t.Fatalf("the stage did not stay in the directory that was checked: %v and %v", names(t, checked), names(t, open))
 	}
 }
+
+func TestAPreflightChecksTheTargetThroughTheStageAndLeavesNoProbeName(t *testing.T) {
+	t.Parallel()
+	dir := privateDir(t)
+	st, err := newStage(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Abort)
+	only := func() {
+		t.Helper()
+		if got := names(t, dir); len(got) != 1 {
+			t.Fatalf("the directory holds %v, want only the staged name", got)
+		}
+	}
+	if err := st.Preflight(); err != nil {
+		t.Fatal(err)
+	}
+	only()
+	listening(t, "unix", filepath.Join(dir, "s.sock"), 1)
+	if err := st.Preflight(); err != nil {
+		t.Fatalf("a socket as the target: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "s.sock")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "s.sock"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Preflight(); err == nil {
+		t.Fatal("a directory as the target passed")
+	}
+	if err := os.Remove(filepath.Join(dir, "s.sock")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "s.sock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Preflight(); err == nil {
+		t.Fatal("a regular file as the target passed")
+	}
+	st.Abort()
+	if err := st.Preflight(); err == nil {
+		t.Fatal("a preflight of an ended stage passed")
+	}
+}

@@ -81,6 +81,9 @@ type Server struct {
 	// server takes its service from SetLayers.
 	Layers LayerPacker
 	ID     string
+	// BeforeClose runs once Serve is about to close its listener, for any end of Serve, including a failed accept, and
+	// before the close. A caller that publishes the listener by a rename stops the rename here.
+	BeforeClose func()
 
 	// Spans, when set, relays the trace requests of the client. Without it the daemon answers spans with unknown_op.
 	Spans SpanSink
@@ -121,6 +124,9 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	defer cancel()
 	go func() {
 		<-ctx.Done()
+		if s.BeforeClose != nil {
+			s.BeforeClose()
+		}
 		_ = l.Close()
 	}()
 	defer func() {

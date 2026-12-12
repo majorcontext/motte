@@ -9,10 +9,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 
+	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/stage"
 )
@@ -75,12 +79,14 @@ type intreeEnv struct {
 	adopt     func(ctx context.Context, dev, log *os.File, state []byte, pre *lower.PreReplay) (mounted, error)
 	mount     func(ctx context.Context) (mounted, error)
 	hasLog    func() bool
-	serve     func(ctx context.Context, ln *net.UnixListener, m mounted)
+	serve     func(ctx context.Context, ln *net.UnixListener, m mounted, ended func(error))
 	sweep     func(o intreeOpts, background bool)
 	owned     func() error
+	preflight func(s *stage.Stage) error
+	pause     func(ctx context.Context, attempt int) bool
 }
 
-func startIntree(ctx context.Context, v *lower.VFS, o intreeOpts, takeover bool, bindCtl func(replace bool) (func() error, error), adoptCtl func(*os.File, string) error, control lower.Control) (func() error, func() error, error) {
+func startIntree(ctx context.Context, v *lower.VFS, o intreeOpts, takeover bool, bindCtl func(replace bool) (func() error, *ctl.Stage, error), adoptCtl func(*os.File, string) error, control lower.Control) (func() error, func() error, func(), error) {
 	env := intreeEnv{
 		request: func(ctx context.Context, path string, adopt func(dev, log *os.File, state []byte, ctl *os.File, ctlPath string) (lower.Adopted, bool, error)) (bool, error) {
 			var passed *os.File
@@ -100,11 +106,13 @@ func startIntree(ctx context.Context, v *lower.VFS, o intreeOpts, takeover bool,
 			v.SetNodeLog(o.nodeLog)
 			return v.MountIntree(ctx, o.mnt, lower.MountOpts{DefaultPermission: true})
 		},
-		hasLog: func() bool { return v.NodeLogFile() != nil },
-		sweep:  sweepStages,
-		owned:  func() error { return v.PromoteCache(cancelledCtx(), o.exited) },
-		serve: func(ctx context.Context, ln *net.UnixListener, m mounted) {
-			serveTakeovers(ctx, v, m.(*lower.Intree), ln, control)
+		hasLog:    func() bool { return v.NodeLogFile() != nil },
+		sweep:     sweepStages,
+		owned:     func() error { return v.PromoteCache(cancelledCtx(), o.exited) },
+		preflight: (*stage.Stage).Preflight,
+		pause:     commitPause,
+		serve: func(ctx context.Context, ln *net.UnixListener, m mounted, ended func(error)) {
+			serveTakeovers(ctx, v, m.(*lower.Intree), ln, control, ended)
 		},
 	}
 	return prepareIntree(ctx, env, o, takeover, bindCtl, adoptCtl)
@@ -146,9 +154,9 @@ func sweepStages(o intreeOpts, background bool) {
 
 func baseOf(path string) string { return path[len(stage.ParentOf(path)):] }
 
-func prepareIntree(ctx context.Context, env intreeEnv, o intreeOpts, takeover bool, bindCtl func(replace bool) (func() error, error), adoptCtl func(*os.File, string) error) (func() error, func() error, error) {
+func prepareIntree(ctx context.Context, env intreeEnv, o intreeOpts, takeover bool, bindCtl func(replace bool) (func() error, *ctl.Stage, error), adoptCtl func(*os.File, string) error) (func() error, func() error, func(), error) {
 	if err := checkNodeLog(o.mnt, o.nodeLog); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var pre *lower.PreReplay
 	if takeover {
@@ -168,6 +176,7 @@ func prepareIntree(ctx context.Context, env intreeEnv, o intreeOpts, takeover bo
 	}()
 	if takeover {
 		var commit func() error
+		var ctlStage *ctl.Stage
 		taken, err := env.request(ctx, o.handoffSock, func(dev, log *os.File, state []byte, ctl *os.File, ctlPath string) (lower.Adopted, bool, error) {
 			var aerr error
 			if m, aerr = env.adopt(ctx, dev, log, state, pre); aerr != nil {
@@ -185,10 +194,16 @@ func prepareIntree(ctx context.Context, env intreeEnv, o intreeOpts, takeover bo
 				}
 			}
 			if aerr == nil && commit == nil {
-				commit, aerr = bindCtl(true)
+				commit, ctlStage, aerr = bindCtl(true)
 			}
 			if aerr == nil {
 				handoff, aerr = lower.StageTakeover(o.handoffSock, stageOptions())
+			}
+			if aerr == nil && env.preflight != nil {
+				aerr = env.preflight(handoff)
+				if ctlStage != nil {
+					aerr = errors.Join(aerr, env.preflight(ctlStage))
+				}
 			}
 			if aerr != nil {
 				return nil, false, errors.Join(aerr, m.Abandon())
@@ -196,47 +211,47 @@ func prepareIntree(ctx context.Context, env intreeEnv, o intreeOpts, takeover bo
 			return m, kept, nil
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if taken {
 			logger.Info("took over the mount", "mnt", o.mnt, "control_listener", passed)
-			if err := commit(); err != nil {
-				return nil, nil, errors.Join(err, m.Unmount())
-			}
-			if err := handoff.Commit(); err != nil {
-				return nil, nil, errors.Join(err, m.Unmount())
-			}
-			env.serve(ctx, handoff.UnixListener, m)
+			stg := handoff
 			handoff = nil
-			env.sweep(o, true)
-			return m.Unmount, m.Wait, nil
+			steps := []commitStep{{name: "handoff", do: stg.Commit, abort: stg.Discard}}
+			if ctlStage != nil {
+				steps = append([]commitStep{{name: "control", do: commit, abort: ctlStage.Discard}}, steps...)
+			}
+			c := newCommitter(env, steps, func() { env.sweep(o, true) })
+			env.serve(ctx, stg.UnixListener, m, c.ended)
+			c.start()
+			return m.Unmount, func() error { defer c.stop(); return m.Wait() }, c.stop, nil
 		}
 	}
 	if env.owned != nil {
 		if err := env.owned(); err != nil {
-			return nil, nil, fmt.Errorf("no process took the mount over, and another process still owns the node cache: %w", err)
+			return nil, nil, nil, fmt.Errorf("no process took the mount over, and another process still owns the node cache (the serving process may still be retrying its socket renames): %w", err)
 		}
 	}
 	env.sweep(o, false)
 	var err error
 	if handoff, err = lower.StageTakeover(o.handoffSock, stageOptions()); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if m, err = env.mount(ctx); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if !env.hasLog() {
-		return nil, nil, errors.Join(errNoNodeLog, m.Unmount())
+		return nil, nil, nil, errors.Join(errNoNodeLog, m.Unmount())
 	}
-	if _, err := bindCtl(false); err != nil {
-		return nil, nil, errors.Join(err, m.Unmount())
+	if _, _, err := bindCtl(false); err != nil {
+		return nil, nil, nil, errors.Join(err, m.Unmount())
 	}
 	if err := handoff.Commit(); err != nil {
-		return nil, nil, errors.Join(err, m.Unmount())
+		return nil, nil, nil, errors.Join(err, m.Unmount())
 	}
-	env.serve(ctx, handoff.UnixListener, m)
+	env.serve(ctx, handoff.UnixListener, m, func(error) {})
 	handoff = nil
-	return m.Unmount, m.Wait, nil
+	return m.Unmount, m.Wait, func() {}, nil
 }
 
 func adoptControl(f *os.File, offered, ctlSock string) (net.Listener, error) {
@@ -271,7 +286,7 @@ func adoptControl(f *os.File, offered, ctlSock string) (net.Listener, error) {
 	return ul, nil
 }
 
-func serveTakeovers(ctx context.Context, v *lower.VFS, m *lower.Intree, ln *net.UnixListener, control lower.Control) {
+func serveTakeovers(ctx context.Context, v *lower.VFS, m *lower.Intree, ln *net.UnixListener, control lower.Control, ended func(error)) {
 	srv := &lower.TakeoverServer{Hello: lower.NewHello(), Log: v.NodeLogFile(), Control: control, Export: func(ctx context.Context) (lower.Handoff, error) {
 		e, err := m.Export(ctx)
 		if err != nil {
@@ -280,9 +295,149 @@ func serveTakeovers(ctx context.Context, v *lower.VFS, m *lower.Intree, ln *net.
 		return e, nil
 	}, Logf: func(format string, args ...any) { logger.Warn(fmt.Sprintf(format, args...)) }}
 	go func() {
-		go func() { <-ctx.Done(); _ = ln.Close() }()
-		if err := srv.Serve(ctx, ln); err == nil {
+		go func() { <-ctx.Done(); ended(nil); _ = ln.Close() }()
+		err := srv.Serve(ctx, ln)
+		ended(err)
+		_ = ln.Close()
+		if err == nil {
 			logger.Info("the mount was taken over by another process")
+		}
+	}()
+}
+
+const (
+	commitFirst = time.Second
+	commitCap   = 30 * time.Second
+	commitLog   = time.Minute
+)
+
+func commitPause(ctx context.Context, attempt int) bool {
+	d := min(commitFirst<<min(attempt, 5), commitCap)
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+var errStopped = errors.New("the renames of the sockets were stopped")
+
+type commitStep struct {
+	name  string
+	do    func() error
+	abort func()
+}
+
+// committer renames the staged sockets over their names, in order, after the old process ended: the control socket
+// first and the handoff socket last, so that no takeover reaches this process before both names are published. A
+// failure there has nothing to roll back to, and the mount may carry an overlay that an unmount refuses, so the process
+// keeps serving and tries again with a growing pause until the renames work or the serve ends. stop ends the retries,
+// removes the staged names that no rename published, and waits for the worker; every rename holds the same mutex, so a
+// rename never publishes a listener that stop closed.
+type committer struct {
+	env    intreeEnv
+	steps  []commitStep
+	finish func()
+	onFail func(err error, attempts int)
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	once   sync.Once
+	mu     sync.Mutex
+	next   int
+	done   bool
+}
+
+func newCommitter(env intreeEnv, steps []commitStep, finish func()) *committer {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &committer{env: env, steps: steps, finish: finish, ctx: ctx, cancel: cancel, onFail: func(err error, attempts int) {
+		logger.Error("the new process could not rename its sockets into place; it serves the mount and tries again", "error", err.Error(), "attempts", attempts)
+	}}
+}
+
+func (c *committer) attempt() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done || len(c.steps) == 0 {
+		return errStopped
+	}
+	for c.next < len(c.steps) {
+		if err := c.steps[c.next].do(); err != nil {
+			return err
+		}
+		c.next++
+	}
+	return nil
+}
+
+func (c *committer) stop() {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.done = true
+		for _, s := range c.steps[c.next:] {
+			s.abort()
+		}
+		c.mu.Unlock()
+		c.cancel()
+		c.wg.Wait()
+	})
+}
+
+// ended is the end of the serve of the handoff socket, for any reason. The handoff step goes, because no server
+// answers on it: a rename that has not published it never will, and the name that a rename published stays and
+// refuses a dial once the caller closes the listener. The control step is not affected and goes on until it works or
+// the mount ends or the signal comes.
+func (c *committer) ended(error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done {
+		return
+	}
+	for i := c.next; i < len(c.steps); i++ {
+		if c.steps[i].name == "handoff" {
+			c.steps[i].abort()
+			c.steps = slices.Delete(c.steps, i, i+1)
+			return
+		}
+	}
+}
+
+func (c *committer) start() {
+	err := c.attempt()
+	if err == nil {
+		c.finish()
+		return
+	}
+	if errors.Is(err, errStopped) {
+		return
+	}
+	c.mu.Lock()
+	if c.done {
+		c.mu.Unlock()
+		return
+	}
+	c.wg.Add(1)
+	c.mu.Unlock()
+	c.onFail(err, 1)
+	go func() {
+		defer c.wg.Done()
+		logged := time.Now()
+		for n := 1; ; n++ {
+			if !c.env.pause(c.ctx, n-1) {
+				return
+			}
+			switch err := c.attempt(); {
+			case err == nil:
+				logger.Info("the sockets are renamed into place", "attempts", n+1)
+				c.finish()
+				return
+			case errors.Is(err, errStopped):
+				return
+			case time.Since(logged) >= commitLog:
+				c.onFail(err, n+1)
+				logged = time.Now()
+			}
 		}
 	}()
 }
