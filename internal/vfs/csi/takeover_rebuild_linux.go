@@ -123,6 +123,7 @@ func (r *planRebuilder) Workspace(ctx context.Context, rec VolumeRecord) (transp
 	ws, h, epoch := r.p.assemble(ws, rec.CtlDir, pub, base, tel)
 	if h.FollowScratch != "" {
 		if err := h.Open(); err != nil {
+			r.p.unfollow(h)
 			r.closeHost(h)
 			return transport.Workspace{}, err
 		}
@@ -192,6 +193,7 @@ func (r *planRebuilder) Release() {
 	r.hosts, r.ended = map[string]rebuiltHost{}, true
 	r.mu.Unlock()
 	for _, b := range hosts {
+		r.p.unfollow(b.host)
 		r.closeHost(b.host)
 	}
 }

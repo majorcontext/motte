@@ -61,6 +61,9 @@ type followState struct {
 	ready        chan struct{}
 	readyOnce    sync.Once
 	built        map[*ctlhost.Host]*followedHost
+	dead         bool
+	steps        sync.RWMutex
+	onStep       func(stage string)
 	exports      sync.WaitGroup
 	ending       bool
 	attempt      int
@@ -88,8 +91,8 @@ func (p *NodePlugin) readyChan() chan struct{} {
 	return p.fol.ready
 }
 
-// closeReady ends the wait of the sweep and the eviction, which start when this process owns the cache and the owner
-// steps ran, or were left out because Serve ends.
+// closeReady ends the wait of the sweep and the eviction, which start only when this process owns the cache and the
+// owner steps ran to the end. A failed or cancelled promotion never closes it.
 func (p *NodePlugin) closeReady() {
 	ch := p.readyChan()
 	p.fol.readyOnce.Do(func() { close(ch) })
@@ -122,6 +125,9 @@ func (p *NodePlugin) followBuild(h *ctlhost.Host, repo string, base gitpack.SHA,
 		return false
 	default:
 	}
+	if p.fol.dead {
+		return true
+	}
 	if p.fol.built == nil {
 		p.fol.built = map[*ctlhost.Host]*followedHost{}
 	}
@@ -137,46 +143,91 @@ func (p *NodePlugin) markRebuilt(h *ctlhost.Host) {
 	}
 }
 
-func (p *NodePlugin) ending() bool {
+// unfollow drops a host that a failed attach, a rollback or an unpublish ended, so that the list holds live hosts only.
+func (p *NodePlugin) unfollow(h *ctlhost.Host) {
 	p.fol.mu.Lock()
 	defer p.fol.mu.Unlock()
-	return p.fol.stopped
+	delete(p.fol.built, h)
+}
+
+// dropBuilt ends the tracking when the promotion cannot run any more: nothing will open history for these hosts.
+func (p *NodePlugin) dropBuilt() {
+	p.fol.mu.Lock()
+	defer p.fol.mu.Unlock()
+	p.fol.built, p.fol.dead = nil, true
+}
+
+// admit lets one owner step start unless the plugin ended: a stop takes the gate for writing after it set the flag, so
+// no step starts after the stop saw the gate free. The caller ends the step with the returned function.
+func (p *NodePlugin) admit() func() {
+	p.fol.steps.RLock()
+	p.fol.mu.Lock()
+	stopped := p.fol.stopped
+	p.fol.mu.Unlock()
+	if stopped {
+		p.fol.steps.RUnlock()
+		return nil
+	}
+	return p.fol.steps.RUnlock
+}
+
+func (p *NodePlugin) stepHook(stage string) {
+	p.fol.mu.Lock()
+	f := p.fol.onStep
+	p.fol.mu.Unlock()
+	if f != nil {
+		f(stage)
+	}
 }
 
 // ownerSteps runs the steps that only the owner of the node cache may take, once after the promotion, in this order:
-// the presence sets of the caches that did not flip the store, Prepare of each adopted host, and the history directory
-// and the hydrate of every host that served while following. A host that closed since is left out. Nothing starts
-// after Serve began to end, and a step that fails is logged and leaves that host without history.
-func (p *NodePlugin) ownerSteps(built map[*ctlhost.Host]*followedHost) {
+// the presence sets of the caches that did not flip the store, Prepare of each rebuilt host, and the history directory
+// and the hydrate of every host that served while following. Each step of a host runs under the gate of that host, so
+// an unpublish that retired the host before the step began leaves it out and one that comes later waits for the step. A
+// step that fails is logged and leaves that host without history. It reports whether every step ran: nothing starts
+// after Serve began to end.
+func (p *NodePlugin) ownerSteps(built map[*ctlhost.Host]*followedHost) bool {
 	var live []*followedHost
-	for h, f := range built {
-		if !h.Closed() {
-			live = append(live, f)
-		}
+	for _, f := range built {
+		live = append(live, f)
+	}
+	p.stepHook("reset")
+	end := p.admit()
+	if end == nil {
+		return false
 	}
 	for _, f := range live {
 		f.h.Cache.Promoted()
 	}
+	end()
 	skip := map[*followedHost]bool{}
 	for _, f := range live {
-		if p.ending() {
-			return
+		if !f.rebuilt {
+			continue
 		}
-		if f.rebuilt {
+		p.stepHook("prepare")
+		if end = p.admit(); end == nil {
+			return false
+		}
+		f.h.Live(func() {
 			if err := f.h.Prepare(); err != nil {
 				f.tel.LogError(context.Background(), "prepare after the promotion", err)
 				skip[f] = true
 			}
-		}
+		})
+		end()
 	}
 	for _, f := range live {
-		if p.ending() {
-			return
+		p.stepHook("history")
+		if end = p.admit(); end == nil {
+			return false
 		}
-		if !skip[f] && !f.h.Closed() {
-			p.openHistory(context.Background(), f.h, f.repo, f.base, f.tel)
+		if !skip[f] {
+			f.h.Live(func() { p.openHistory(context.Background(), f.h, f.repo, f.base, f.tel) })
 		}
+		end()
 	}
+	return true
 }
 
 // following reports that the plugin follows the node cache of another process.
@@ -240,6 +291,7 @@ func (p *NodePlugin) dropFollow() {
 	p.fol.mu.Lock()
 	ref := p.fol.ref
 	p.fol.ref = nil
+	p.fol.built, p.fol.dead = nil, true
 	p.fol.mu.Unlock()
 	switch {
 	case ref != nil:
@@ -279,10 +331,11 @@ func (p *NodePlugin) startPromotion() {
 			ok = err == nil
 			return err
 		}, report)
-		defer p.closeReady()
-		if ok {
-			p.ownerSteps(p.takePromoted())
+		if ok && p.ownerSteps(p.takePromoted()) {
+			p.closeReady()
+			return
 		}
+		p.dropBuilt()
 	}()
 }
 
@@ -292,6 +345,8 @@ func (p *NodePlugin) stopPromotion() {
 	p.fol.stopped = true
 	cancel, done := p.fol.cancel, p.fol.done
 	p.fol.mu.Unlock()
+	p.fol.steps.Lock()
+	p.fol.steps.Unlock()
 	if cancel != nil {
 		cancel()
 		<-done

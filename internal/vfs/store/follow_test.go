@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -334,34 +335,21 @@ func TestALooseBlobThatThePromotionLeftWithAShortSharedFileIsFetchedAgain(t *tes
 	}
 }
 
-type promotingBlobs struct {
-	*countBlobs
-	during func()
-}
-
-func (s *promotingBlobs) Blobs(ctx context.Context, shas []gitpack.SHA) ([][]byte, error) {
-	s.during()
-	return s.countBlobs.Blobs(ctx, shas)
-}
-
-func TestAFetchThatSpansThePromotionDoesNotMarkAPrivateBlobInAnotherCacheOfTheProcess(t *testing.T) {
+func TestAFetchThatChosePrivateStorageDoesNotMarkItsBlobWhenTheStoreFlipsBeforeTheCacheIsReset(t *testing.T) {
 	t.Parallel()
 	body := bytes.Repeat([]byte("p"), store.SegmentBlobMax+1)
 	b := store.NewSegBlob(body)
 	c1, owner, root := followerRig(t, &countBlobs{})
-	var c2 *store.Cache
 	var once sync.Once
-	st := &promotingBlobs{countBlobs: &countBlobs{blobs: map[gitpack.SHA][]byte{b.SHA(): body}}}
-	st.during = func() {
+	c2 := store.NewCache(&countBlobs{blobs: map[gitpack.SHA][]byte{b.SHA(): body}}, root)
+	c2.BeforeMark(func() {
 		once.Do(func() {
 			owner.Abandon()
 			if err := c1.Promote(t.Context(), nil); err != nil {
 				t.Error(err)
 			}
-			c2.Promoted()
 		})
-	}
-	c2 = store.NewCache(st, root)
+	})
 	if err := c2.UseSegmentsFollowing(filepath.Join(t.TempDir(), "scratch")); err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +359,11 @@ func TestAFetchThatSpansThePromotionDoesNotMarkAPrivateBlobInAnotherCacheOfThePr
 		t.Fatal(err)
 	}
 	f.Close()
-	if c2.Marked(b.SHA()) {
-		t.Fatal("a fetch that began while following marked its private blob as held in the node cache")
+	private := c2.BlobPath(b.SHA())
+	if private == c2.BlobPath(b.SHA()) && strings.HasPrefix(private, c2.FollowScratch()) {
+		_ = os.Remove(private)
+	}
+	if c2.HasBlob(b.SHA()) {
+		t.Fatalf("the cache believes that the node cache holds a blob that only the private directory held")
 	}
 }

@@ -88,8 +88,8 @@ type Server struct {
 	// Spans, when set, relays the trace requests of the client. Without it the daemon answers spans with unknown_op.
 	Spans SpanSink
 
-	// History, when set, answers get, getbatch and walk from the packs of the node before the store. SetHistory replaces
-	// it while the server runs.
+	// History, when set, answers get, getbatch and walk from the packs of the node before the store. Set it before
+	// Serve; a running server takes a new one only through SetHistory.
 	History History
 	histMu  sync.RWMutex
 

@@ -40,6 +40,11 @@ type Host struct {
 	Hist   *hist.Dir
 	Commit gitpack.SHA
 
+	// life serializes the steps that run after the host serves (Prepare, the history open) against its retirement at
+	// unpublish; it is the gate of this host only and is held across I/O.
+	life    sync.Mutex
+	retired bool
+
 	mu      sync.Mutex
 	l       net.Listener
 	stop    func()
@@ -290,6 +295,25 @@ func (h *Host) Close() {
 			hist.Release(hd)
 		}
 	}
+}
+
+// Retire marks the host as gone and returns the function that ends the retirement step: a Live step that waited for the
+// gate does not run afterwards, so it cannot recreate the state that the unpublish removes.
+func (h *Host) Retire() (done func()) {
+	h.life.Lock()
+	h.retired = true
+	return h.life.Unlock
+}
+
+// Live runs fn under the gate of the host and reports whether it ran: it does not run for a retired host.
+func (h *Host) Live(fn func()) bool {
+	h.life.Lock()
+	defer h.life.Unlock()
+	if h.retired {
+		return false
+	}
+	fn()
+	return true
 }
 
 // Closed reports that Close ran.

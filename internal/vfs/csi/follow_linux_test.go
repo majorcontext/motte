@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -531,19 +532,176 @@ func TestHistoryOpensOnlyAfterThePromotionForRebuiltAndFreshHostsAndNeverForAGon
 	}
 }
 
-func TestNoHistoryOpensAfterServeBeganToEnd(t *testing.T) {
+func (p *NodePlugin) stepsAt(stage string, f func()) {
+	var once sync.Once
+	p.fol.mu.Lock()
+	p.fol.onStep = func(s string) {
+		if s == stage {
+			once.Do(f)
+		}
+	}
+	p.fol.mu.Unlock()
+}
+
+func promote(t *testing.T, p *NodePlugin, o *cacheOwner, g *groupTransport, reports chan string) {
+	t.Helper()
+	(&adoptedGroup{ad: startNote{g}, rb: noRebuilder{}, p: p}).Start()
+	o.end()
+	if got := <-reports; got != "promoted" {
+		t.Fatalf("the promotion ended with %q", got)
+	}
+	<-p.readyChan()
+}
+
+func TestAnUnpublishBetweenTheSnapshotAndPrepareLeavesTheStateOfTheVolumeAlone(t *testing.T) {
 	t.Parallel()
-	p, _ := groupPlugin(t)
+	p, g := groupPlugin(t)
 	o := ownCache(t, p)
-	followerPlugin(t, o, p)
-	staging, _ := plantHistory(t, p, "gh:o/r")
+	reports := followerPlugin(t, o, p)
 	must(t, p.holdFollow())
 	t.Cleanup(p.dropFollow)
-	must(t, publishRepo(p, "v1", "w1", "gh:o/r"))
+	ctlDir := filepath.Join(p.StateDir, "ctl", strings.Repeat("b", 32))
+	must(t, os.MkdirAll(ctlDir, 0o700))
+	rb := p.NewRebuilder()
+	rb.(*planRebuilder).bindOf = func(string, string) error { return nil }
+	rec := VolumeRecord{ID: "v1", Workspace: true, Target: filepath.Join(p.StateDir, "tv1"), CtlDir: ctlDir, Epoch: 1,
+		Attrs: volattr.Publication{Workspace: "w1", Epoch: 1, Repo: "gh:o/r", Commit: testCommit}.Attributes()}
+	ws, err := rb.Workspace(t.Context(), rec)
+	must(t, err)
+	rb.Adopted([]VolumeRecord{rec}, map[string]transport.Attachment{"v1": &fakeAtt{host: ws.Host}}, nil)
+	old := ws.Host.(*ctlhost.Host)
+	t.Cleanup(old.Close)
+	p.stepsAt("prepare", func() {
+		must(t, unpublishVol(p, "v1", filepath.Join(p.StateDir, "tv1")))
+		must(t, publishRepo(p, "v1", "w9", "gh:o/r"))
+	})
 	t.Cleanup(func() { _ = unpublishVol(p, "v1", filepath.Join(p.StateDir, "tv1")) })
-	p.stopPromotion()
-	p.ownerSteps(p.takePromoted())
-	if p.vols["v1"].lay.host.Hist != nil || !exists(staging) {
-		t.Fatal("the owner steps opened history after Serve began to end")
+	promote(t, p, o, g, reports)
+	got, err := os.ReadFile(filepath.Join(p.volDir("v1"), ctlDirFile))
+	if err != nil || string(got) != filepath.Base(p.vols["v1"].rec.ctlDir) {
+		t.Fatalf("the ctl-dir record of the republished volume is %q (%v), want %q: a step of the retired host wrote it", got, err, filepath.Base(p.vols["v1"].rec.ctlDir))
+	}
+}
+
+func TestAnUnpublishBetweenTheSnapshotAndTheHistoryOpenOpensNoHistoryForTheGoneVolume(t *testing.T) {
+	t.Parallel()
+	p, g := groupPlugin(t)
+	o := ownCache(t, p)
+	reports := followerPlugin(t, o, p)
+	staging, _ := plantHistory(t, p, "gh:x/y")
+	must(t, p.holdFollow())
+	t.Cleanup(p.dropFollow)
+	must(t, publishRepo(p, "v2", "w2", "gh:x/y"))
+	p.stepsAt("history", func() { must(t, unpublishVol(p, "v2", filepath.Join(p.StateDir, "tv2"))) })
+	promote(t, p, o, g, reports)
+	if !exists(staging) {
+		t.Fatal("the history directory of a volume that was unpublished before the open was opened and cleaned")
+	}
+}
+
+func TestTheListOfFollowedHostsHoldsLiveHostsOnly(t *testing.T) {
+	t.Parallel()
+	p, g := groupPlugin(t)
+	o := ownCache(t, p)
+	followerPlugin(t, o, p)
+	must(t, p.holdFollow())
+	t.Cleanup(p.dropFollow)
+	count := func() int { p.fol.mu.Lock(); defer p.fol.mu.Unlock(); return len(p.fol.built) }
+	must(t, publishRepo(p, "v1", "w1", "gh:o/r"))
+	must(t, publishRepo(p, "v2", "w2", "gh:o/r"))
+	t.Cleanup(func() { _ = unpublishVol(p, "v1", filepath.Join(p.StateDir, "tv1")) })
+	must(t, unpublishVol(p, "v2", filepath.Join(p.StateDir, "tv2")))
+	g.mu.Lock()
+	g.fail = errors.New("attach refused")
+	g.mu.Unlock()
+	if err := publishRepo(p, "v3", "w3", "gh:o/r"); err == nil {
+		t.Fatal("a refused attach published")
+	}
+	ctlDir := filepath.Join(p.StateDir, "ctl", strings.Repeat("b", 32))
+	must(t, os.MkdirAll(ctlDir, 0o700))
+	rb := p.NewRebuilder()
+	rb.(*planRebuilder).bindOf = func(string, string) error { return nil }
+	_, err := rb.Workspace(t.Context(), VolumeRecord{ID: "v4", Workspace: true, Target: filepath.Join(p.StateDir, "tv4"), CtlDir: ctlDir, Epoch: 1,
+		Attrs: volattr.Publication{Workspace: "w4", Epoch: 1, Repo: "gh:o/r", Commit: testCommit}.Attributes()})
+	must(t, err)
+	if n := count(); n != 2 {
+		t.Fatalf("%d hosts are tracked, want the live volume and the rebuilt host that is not released yet", n)
+	}
+	rb.Release()
+	if n := count(); n != 1 {
+		t.Fatalf("%d hosts are tracked after an unpublish, a refused attach and a rollback, want 1", n)
+	}
+}
+
+func TestATerminalPromotionFailureNeverStartsTheSweepAndServeStillEnds(t *testing.T) {
+	t.Parallel()
+	p, g := groupPlugin(t)
+	o := ownCache(t, p)
+	reports := followerPlugin(t, o, p)
+	p.Follow.Exited = func(context.Context) error { return errors.New("the proof of the owner is broken") }
+	var swept atomic.Int32
+	p.SweepCache = func(string) { swept.Add(1) }
+	must(t, p.holdFollow())
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- p.Serve(ctx, filepath.Join(p.StateDir, "f.sock")) }()
+	if _, err := nameOn(ctx, clientTo(t, filepath.Join(p.StateDir, "f.sock"), nil)); err != nil {
+		t.Fatal(err)
+	}
+	(&adoptedGroup{ad: startNote{g}, rb: noRebuilder{}, p: p}).Start()
+	if got := <-reports; got != "failed" {
+		t.Fatalf("the promotion ended with %q", got)
+	}
+	p.fol.mu.Lock()
+	finished := p.fol.done
+	p.fol.mu.Unlock()
+	<-finished
+	select {
+	case <-p.readyChan():
+		t.Fatal("the plugin that never owned the cache is ready for the sweep")
+	default:
+	}
+	cancel()
+	if err := <-done; err != nil || swept.Load() != 0 {
+		t.Fatalf("Serve ended with %v after %d sweeps", err, swept.Load())
+	}
+}
+
+func TestNoHistoryOpensOnceServeBeganToEnd(t *testing.T) {
+	t.Parallel()
+	p, g := groupPlugin(t)
+	o := ownCache(t, p)
+	reports := followerPlugin(t, o, p)
+	staging, _ := plantHistory(t, p, "gh:o/r")
+	must(t, p.holdFollow())
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- p.Serve(ctx, filepath.Join(p.StateDir, "f.sock")) }()
+	if _, err := nameOn(ctx, clientTo(t, filepath.Join(p.StateDir, "f.sock"), nil)); err != nil {
+		t.Fatal(err)
+	}
+	must(t, publishRepo(p, "v1", "w1", "gh:o/r"))
+	host := p.vols["v1"].lay.host
+	reached, gate := make(chan struct{}), make(chan struct{})
+	p.stepsAt("history", func() { close(reached); <-gate })
+	(&adoptedGroup{ad: startNote{g}, rb: noRebuilder{}, p: p}).Start()
+	o.end()
+	<-reached
+	cancel()
+	for {
+		p.fol.mu.Lock()
+		stopped := p.fol.stopped
+		p.fol.mu.Unlock()
+		if stopped {
+			break
+		}
+		runtime.Gosched()
+	}
+	close(gate)
+	if err := <-done; err != nil {
+		t.Fatalf("Serve ended with %v", err)
+	}
+	if got := <-reports; got != "promoted" || host.Hist != nil || !exists(staging) {
+		t.Fatalf("a step opened history after Serve began to end: report %q, history %v", got, host.Hist != nil)
 	}
 }

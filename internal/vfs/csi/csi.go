@@ -356,7 +356,9 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		defer close(swept)
 		select {
 		case <-ready:
-			sweep(cacheDir)
+			if ctx.Err() == nil {
+				sweep(cacheDir)
+			}
 		case <-ctx.Done():
 		}
 	}()
@@ -568,6 +570,8 @@ func (p *NodePlugin) unpublish(ctx context.Context, req *csi.NodeUnpublishVolume
 		return &csi.NodeUnpublishVolumeResponse{}, nil
 	case vol != nil && vol.lay != nil:
 		own := ownership{served: true, id: vol.lay.host.ID()}
+		defer vol.lay.host.Retire()()
+		p.unfollow(vol.lay.host)
 		if err := vol.lay.att.Detach(ctx); err != nil {
 			return nil, grpcError(err)
 		}

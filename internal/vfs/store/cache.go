@@ -28,6 +28,7 @@ type Cache struct {
 	Store       Store
 	Dir         string
 	afterFetch  func()
+	beforeMark  func()
 	BulkEntries int
 	PrefetchN   int
 	PrefetchB   int64
@@ -353,15 +354,19 @@ type flight struct {
 	c   *Cache
 	chs map[gitpack.SHA]chan struct{}
 	ep  int64
+	// private is set when the cache followed at the start: the write root was chosen then, so the blobs went to the private
+	// directory even when the store flips before Promoted resets this cache.
+	private bool
 }
 
 func (c *Cache) newFlight(chs map[gitpack.SHA]chan struct{}) *flight {
-	return &flight{c: c, chs: chs, ep: c.epoch.Load()}
+	following, _ := c.mode()
+	return &flight{c: c, chs: chs, ep: c.epoch.Load(), private: following}
 }
 
 func (f *flight) marks() bool {
 	following, _ := f.c.mode()
-	return !following && f.c.epoch.Load() == f.ep
+	return !f.private && !following && f.c.epoch.Load() == f.ep
 }
 
 // Close gives up the segments of the cache. The last cache of the process on a directory seals its segment and closes
@@ -707,6 +712,9 @@ func (c *Cache) awaitBlob(ctx context.Context, ch <-chan struct{}, s gitpack.SHA
 // that finish wakes only the blobs that are left.
 func (f *flight) release(sha gitpack.SHA) {
 	c := f.c
+	if c.beforeMark != nil {
+		c.beforeMark()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if ch, ok := f.chs[sha]; ok {
@@ -721,6 +729,9 @@ func (f *flight) release(sha gitpack.SHA) {
 
 func (f *flight) finish(batch []gitpack.SHA, n int) {
 	c := f.c
+	if c.beforeMark != nil {
+		c.beforeMark()
+	}
 	got := map[gitpack.SHA]bool{}
 	for _, h := range batch[:n] {
 		got[h] = true

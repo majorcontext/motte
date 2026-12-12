@@ -3,6 +3,7 @@
 package lower
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,8 @@ type fakeGroup struct {
 	meta             []byte
 	rolledBack, done int
 	opened           []*os.File
+	// path is the file that Items opens; the default is the null device.
+	path string
 }
 
 func (g *fakeGroup) Meta() []byte {
@@ -35,7 +38,7 @@ func (g *fakeGroup) Items() []GroupItem {
 	for i := range g.n {
 		var fs []*os.File
 		for range 2 {
-			f, _ := os.Open(os.DevNull)
+			f, _ := os.Open(cmp.Or(g.path, os.DevNull))
 			fs = append(fs, f)
 			g.opened = append(g.opened, f)
 		}
@@ -334,7 +337,10 @@ func TestANewProcessThatCannotWriteSERVINGAfterGOStillServesAndTheOldSideEnds(t 
 }
 
 func TestAGroupTakeoverThatFailsOnEitherSideLeavesNoDescriptor(t *testing.T) {
-	g := &fakeGroup{n: 20}
+	t.Parallel()
+	marker := filepath.Join(t.TempDir(), "marker")
+	must(t, os.WriteFile(marker, nil, 0o600))
+	g := &fakeGroup{n: 20, path: marker}
 	sock, ended := groupServer(t, g)
 	sock2 := filepath.Join(privateDir(t), "p.sock")
 	ln, err := listenTakeover(sock2)
@@ -345,13 +351,11 @@ func TestAGroupTakeoverThatFailsOnEitherSideLeavesNoDescriptor(t *testing.T) {
 		_, _ = readMsg(c)
 		_, _ = c.Write([]byte("OK"))
 		_ = sendHandoff(c, nil, []byte(`{"items":3,"meta":null}`))
-		f, _ := os.Open(os.DevNull)
+		f, _ := os.Open(marker)
 		_ = sendHandoff(c, []int{int(f.Fd()), int(f.Fd())}, []byte("s"))
 		_ = f.Close()
 		_ = c.Close()
 	}()
-	before, err := os.ReadDir("/proc/self/fd")
-	must(t, err)
 	if taken, err := RequestGroupTakeover(t.Context(), sock2, NewGroupHello(), adoptNothing); taken || err == nil {
 		t.Fatalf("a group that broke after one item: taken %v, err %v", taken, err)
 	}
@@ -364,11 +368,23 @@ func TestAGroupTakeoverThatFailsOnEitherSideLeavesNoDescriptor(t *testing.T) {
 		t.Fatalf("the next takeover: %v, %v", taken, err)
 	}
 	<-ended
-	after, err := os.ReadDir("/proc/self/fd")
-	must(t, err)
-	if len(after) != len(before) {
-		t.Fatalf("%d descriptors before, %d after", len(before), len(after))
+	if n := markerFDs(t, marker); n != 0 {
+		t.Fatalf("%d descriptors of the moved file are still open", n)
 	}
+}
+
+// markerFDs counts only descriptors of the one file this test made, because other tests of the process open and close their own.
+func markerFDs(t *testing.T, path string) int {
+	t.Helper()
+	ents, err := os.ReadDir("/proc/self/fd")
+	must(t, err)
+	n := 0
+	for _, e := range ents {
+		if l, err := os.Readlink("/proc/self/fd/" + e.Name()); err == nil && l == path {
+			n++
+		}
+	}
+	return n
 }
 
 func must(t *testing.T, err error) {
