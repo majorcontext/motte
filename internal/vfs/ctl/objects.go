@@ -160,8 +160,8 @@ func (s *Server) objects(ctx context.Context, rq request) any {
 		if t, data, ok := s.heldObject(shas[0]); ok {
 			return objectAnswer{t.String(), base64.StdEncoding.EncodeToString(data)}
 		}
-		if s.History != nil {
-			if t, data, ok := s.History.Object(shas[0]); ok && gitpack.Hash(t, data) == shas[0] {
+		if h := s.history(); h != nil {
+			if t, data, ok := h.Object(shas[0]); ok && gitpack.Hash(t, data) == shas[0] {
 				s.known.add(shas[0], t, data)
 				return objectAnswer{t.String(), base64.StdEncoding.EncodeToString(data)}
 			}
@@ -266,8 +266,8 @@ func (s *Server) walk(ctx context.Context, w store.CommitWalker, rq request) any
 	if limit < 1 || limit > maxWalk {
 		return invalid("ctl: limit %d is not from 1 to %d", rq.Limit, maxWalk)
 	}
-	if s.History != nil {
-		if held, ok := s.History.Walk(shas[0], limit); ok {
+	if h := s.history(); h != nil {
+		if held, ok := h.Walk(shas[0], limit); ok {
 			return s.walkReply(held)
 		}
 	}

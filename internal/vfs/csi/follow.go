@@ -10,7 +10,10 @@ import (
 	"sync"
 	"time"
 
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/ctlhost"
 	"go.majorcontext.com/motte/internal/vfs/store"
+	telemetry "go.majorcontext.com/motte/internal/vfs/tel"
 )
 
 // Follow configures a plugin that follows the node cache.
@@ -24,6 +27,16 @@ type Follow struct {
 	Exited func(context.Context) error
 	// Report receives the outcome of the promotion: "timeout" once, then "promoted" or "failed". Nil logs it.
 	Report func(outcome string, waited time.Duration, err error)
+}
+
+// followedHost is a host that served while the plugin followed the cache: the owner steps that wait for the promotion
+// run for it once.
+type followedHost struct {
+	h       *ctlhost.Host
+	repo    string
+	base    gitpack.SHA
+	tel     telemetry.Telemetry
+	rebuilt bool
 }
 
 type followRef struct {
@@ -45,23 +58,125 @@ type followState struct {
 	done         chan struct{}
 	started      bool
 	stopped      bool
+	ready        chan struct{}
+	readyOnce    sync.Once
+	built        map[*ctlhost.Host]*followedHost
 	exports      sync.WaitGroup
 	ending       bool
 	attempt      int
 }
 
-func (p *NodePlugin) promotedChan() chan struct{} {
-	p.fol.mu.Lock()
-	defer p.fol.mu.Unlock()
+func (p *NodePlugin) promotedLocked() chan struct{} {
 	if p.fol.promoted == nil {
 		p.fol.promoted = make(chan struct{})
 	}
 	return p.fol.promoted
 }
 
-func (p *NodePlugin) closePromoted() {
-	ch := p.promotedChan()
+func (p *NodePlugin) promotedChan() chan struct{} {
+	p.fol.mu.Lock()
+	defer p.fol.mu.Unlock()
+	return p.promotedLocked()
+}
+
+func (p *NodePlugin) readyChan() chan struct{} {
+	p.fol.mu.Lock()
+	defer p.fol.mu.Unlock()
+	if p.fol.ready == nil {
+		p.fol.ready = make(chan struct{})
+	}
+	return p.fol.ready
+}
+
+// closeReady ends the wait of the sweep and the eviction, which start when this process owns the cache and the owner
+// steps ran, or were left out because Serve ends.
+func (p *NodePlugin) closeReady() {
+	ch := p.readyChan()
+	p.fol.readyOnce.Do(func() { close(ch) })
+}
+
+// takePromoted marks the cache as owned and returns the hosts that served while the plugin followed. A host that is
+// built after it is not among them and takes the normal path. The mark and the list change under one lock, so a host
+// belongs to exactly one of the two.
+func (p *NodePlugin) takePromoted() map[*ctlhost.Host]*followedHost {
+	p.fol.mu.Lock()
+	defer p.fol.mu.Unlock()
+	ch := p.promotedLocked()
 	p.fol.promotedOnce.Do(func() { close(ch) })
+	built := p.fol.built
+	p.fol.built = nil
+	return built
+}
+
+func (p *NodePlugin) closePromoted() { p.takePromoted() }
+
+// followBuild reports that the host is built while the plugin follows the cache, and records it for the owner steps.
+func (p *NodePlugin) followBuild(h *ctlhost.Host, repo string, base gitpack.SHA, tel telemetry.Telemetry) bool {
+	if p.Follow == nil {
+		return false
+	}
+	p.fol.mu.Lock()
+	defer p.fol.mu.Unlock()
+	select {
+	case <-p.promotedLocked():
+		return false
+	default:
+	}
+	if p.fol.built == nil {
+		p.fol.built = map[*ctlhost.Host]*followedHost{}
+	}
+	p.fol.built[h] = &followedHost{h: h, repo: repo, base: base, tel: tel}
+	return true
+}
+
+func (p *NodePlugin) markRebuilt(h *ctlhost.Host) {
+	p.fol.mu.Lock()
+	defer p.fol.mu.Unlock()
+	if f := p.fol.built[h]; f != nil {
+		f.rebuilt = true
+	}
+}
+
+func (p *NodePlugin) ending() bool {
+	p.fol.mu.Lock()
+	defer p.fol.mu.Unlock()
+	return p.fol.stopped
+}
+
+// ownerSteps runs the steps that only the owner of the node cache may take, once after the promotion, in this order:
+// the presence sets of the caches that did not flip the store, Prepare of each adopted host, and the history directory
+// and the hydrate of every host that served while following. A host that closed since is left out. Nothing starts
+// after Serve began to end, and a step that fails is logged and leaves that host without history.
+func (p *NodePlugin) ownerSteps(built map[*ctlhost.Host]*followedHost) {
+	var live []*followedHost
+	for h, f := range built {
+		if !h.Closed() {
+			live = append(live, f)
+		}
+	}
+	for _, f := range live {
+		f.h.Cache.Promoted()
+	}
+	skip := map[*followedHost]bool{}
+	for _, f := range live {
+		if p.ending() {
+			return
+		}
+		if f.rebuilt {
+			if err := f.h.Prepare(); err != nil {
+				f.tel.LogError(context.Background(), "prepare after the promotion", err)
+				skip[f] = true
+			}
+		}
+	}
+	for _, f := range live {
+		if p.ending() {
+			return
+		}
+		if !skip[f] && !f.h.Closed() {
+			p.openHistory(context.Background(), f.h, f.repo, f.base, f.tel)
+		}
+	}
 }
 
 // following reports that the plugin follows the node cache of another process.
@@ -164,8 +279,9 @@ func (p *NodePlugin) startPromotion() {
 			ok = err == nil
 			return err
 		}, report)
+		defer p.closeReady()
 		if ok {
-			p.closePromoted()
+			p.ownerSteps(p.takePromoted())
 		}
 	}()
 }

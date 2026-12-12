@@ -332,11 +332,19 @@ func (c *Cache) Promote(ctx context.Context, exited func(context.Context) error)
 	if err := c.segs.promote(ctx, exited); err != nil {
 		return err
 	}
+	c.Promoted()
+	return nil
+}
+
+// Promoted resets what the cache knows about the node cache after the process became its owner. Promote does it for the
+// cache that flips the shared store; every other cache on the directory keeps its presence set and its epoch, and calls
+// Promoted, so that a fetch that spans the promotion does not mark a blob that sits in the private directory as held in
+// the node cache. A cache that was not following does not need it, and it does no harm.
+func (c *Cache) Promoted() {
 	c.mu.Lock()
 	c.have = map[gitpack.SHA]struct{}{}
 	c.epoch.Add(1)
 	c.mu.Unlock()
-	return nil
 }
 
 // flight is the batch of blobs that one fetch stores. It marks them as held only when the cache did not change from a

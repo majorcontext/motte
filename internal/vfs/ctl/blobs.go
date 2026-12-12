@@ -32,8 +32,8 @@ func (s *Server) getBlobs(ctx context.Context, names []string, maxSize int64) an
 		}
 		f, ok := s.Cache.OpenHeld(sha)
 		if !ok {
-			if s.History != nil {
-				if t, data, ok := s.History.Object(sha); ok && t == gitpack.Blob && gitpack.Hash(t, data) == sha {
+			if h := s.history(); h != nil {
+				if t, data, ok := h.Object(sha); ok && t == gitpack.Blob && gitpack.Hash(t, data) == sha {
 					if !r.skip(i, int64(len(data)), maxSize) {
 						if r.total > maxBlobBatch {
 							return tooLarge

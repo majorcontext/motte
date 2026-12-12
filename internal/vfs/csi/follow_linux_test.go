@@ -17,6 +17,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
+
 	"go.majorcontext.com/motte/internal/vfs/ctlhost"
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/store"
@@ -463,5 +465,85 @@ func TestADoneWithoutPassedListenersStopsTheHostsAndLeavesTheirSockets(t *testin
 	must(t, <-served)
 	if lockHeld(t, p1) || !exists(sock) {
 		t.Fatalf("after Done the old host holds the node cache (%v) or lost its socket (%v)", lockHeld(t, p1), !exists(sock))
+	}
+}
+
+func plantHistory(t *testing.T, p *NodePlugin, repo string) (staging, pack string) {
+	t.Helper()
+	hd := p.histDir(repo)
+	staging, pack = filepath.Join(hd, "staging", "x"), filepath.Join(hd, "r-9.pack")
+	must(t, os.MkdirAll(filepath.Dir(staging), 0o700))
+	must(t, os.WriteFile(staging, []byte("s"), 0o600))
+	must(t, os.WriteFile(pack, []byte("p"), 0o600))
+	return staging, pack
+}
+
+func publishRepo(p *NodePlugin, id, workspace, repo string) error {
+	attrs := volattr.Publication{Workspace: workspace, Epoch: 1, Repo: repo, Commit: testCommit}.Attributes()
+	attrs[volattr.PodUIDAttr] = "abc-" + id[1:]
+	attrs[volattr.PodNamespaceAttr] = "ws"
+	_, err := p.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: id, TargetPath: filepath.Join(p.StateDir, "t"+id), VolumeContext: attrs})
+	return err
+}
+
+func TestHistoryOpensOnlyAfterThePromotionForRebuiltAndFreshHostsAndNeverForAGoneVolume(t *testing.T) {
+	t.Parallel()
+	p, g := groupPlugin(t)
+	o := ownCache(t, p)
+	reports := followerPlugin(t, o, p)
+	stagingR, packR := plantHistory(t, p, "gh:o/r")
+	stagingG, _ := plantHistory(t, p, "gh:x/y")
+	must(t, p.holdFollow())
+	t.Cleanup(p.dropFollow)
+	ctlDir := filepath.Join(p.StateDir, "ctl", strings.Repeat("b", 32))
+	must(t, os.MkdirAll(ctlDir, 0o700))
+	rb := p.NewRebuilder()
+	rb.(*planRebuilder).bindOf = func(string, string) error { return nil }
+	rec := VolumeRecord{ID: "v1", Workspace: true, Target: filepath.Join(p.StateDir, "t1"), CtlDir: ctlDir, Epoch: 1,
+		Attrs: volattr.Publication{Workspace: "w1", Epoch: 1, Repo: "gh:o/r", Commit: testCommit}.Attributes()}
+	ws, err := rb.Workspace(t.Context(), rec)
+	must(t, err)
+	rb.Adopted([]VolumeRecord{rec}, map[string]transport.Attachment{"v1": &fakeAtt{host: ws.Host}}, nil)
+	rebuilt := ws.Host.(*ctlhost.Host)
+	t.Cleanup(rebuilt.Close)
+	must(t, publishRepo(p, "v2", "w2", "gh:o/r"))
+	t.Cleanup(func() { _ = unpublishVol(p, "v2", filepath.Join(p.StateDir, "tv2")) })
+	fresh := p.vols["v2"].lay.host
+	if instanceOn(fresh.Sock) == "" {
+		t.Fatal("the control socket of a volume that was published while following does not answer")
+	}
+	must(t, publishRepo(p, "v3", "w3", "gh:x/y"))
+	must(t, unpublishVol(p, "v3", filepath.Join(p.StateDir, "tv3")))
+	if rebuilt.Hist != nil || fresh.Hist != nil || !exists(stagingR) || !exists(packR) || !exists(stagingG) {
+		t.Fatalf("history opened before the old process ended: rebuilt %v, fresh %v", rebuilt.Hist != nil, fresh.Hist != nil)
+	}
+	(&adoptedGroup{ad: startNote{g}, rb: noRebuilder{}, p: p}).Start()
+	o.end()
+	if got := <-reports; got != "promoted" {
+		t.Fatalf("the promotion ended with %q", got)
+	}
+	<-p.readyChan()
+	if rebuilt.Hist == nil || fresh.Hist == nil || exists(stagingR) || exists(packR) {
+		t.Fatalf("after the promotion rebuilt has history %v, fresh has %v, and the staging sentinel or the unlisted pack stays", rebuilt.Hist != nil, fresh.Hist != nil)
+	}
+	if !exists(stagingG) {
+		t.Fatal("the history directory of a volume that was unpublished while following was opened")
+	}
+}
+
+func TestNoHistoryOpensAfterServeBeganToEnd(t *testing.T) {
+	t.Parallel()
+	p, _ := groupPlugin(t)
+	o := ownCache(t, p)
+	followerPlugin(t, o, p)
+	staging, _ := plantHistory(t, p, "gh:o/r")
+	must(t, p.holdFollow())
+	t.Cleanup(p.dropFollow)
+	must(t, publishRepo(p, "v1", "w1", "gh:o/r"))
+	t.Cleanup(func() { _ = unpublishVol(p, "v1", filepath.Join(p.StateDir, "tv1")) })
+	p.stopPromotion()
+	p.ownerSteps(p.takePromoted())
+	if p.vols["v1"].lay.host.Hist != nil || !exists(staging) {
+		t.Fatal("the owner steps opened history after Serve began to end")
 	}
 }

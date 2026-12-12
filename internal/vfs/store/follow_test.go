@@ -333,3 +333,45 @@ func TestALooseBlobThatThePromotionLeftWithAShortSharedFileIsFetchedAgain(t *tes
 		t.Fatalf("read %v, right bytes %v, %d store calls, want the bytes of the blob after a second fetch", err, bytes.Equal(got, body), st.calls.Load())
 	}
 }
+
+type promotingBlobs struct {
+	*countBlobs
+	during func()
+}
+
+func (s *promotingBlobs) Blobs(ctx context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	s.during()
+	return s.countBlobs.Blobs(ctx, shas)
+}
+
+func TestAFetchThatSpansThePromotionDoesNotMarkAPrivateBlobInAnotherCacheOfTheProcess(t *testing.T) {
+	t.Parallel()
+	body := bytes.Repeat([]byte("p"), store.SegmentBlobMax+1)
+	b := store.NewSegBlob(body)
+	c1, owner, root := followerRig(t, &countBlobs{})
+	var c2 *store.Cache
+	var once sync.Once
+	st := &promotingBlobs{countBlobs: &countBlobs{blobs: map[gitpack.SHA][]byte{b.SHA(): body}}}
+	st.during = func() {
+		once.Do(func() {
+			owner.Abandon()
+			if err := c1.Promote(t.Context(), nil); err != nil {
+				t.Error(err)
+			}
+			c2.Promoted()
+		})
+	}
+	c2 = store.NewCache(st, root)
+	if err := c2.UseSegmentsFollowing(filepath.Join(t.TempDir(), "scratch")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c2.Close() })
+	f, err := c2.Open(t.Context(), entryOf(b, string(body)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if c2.Marked(b.SHA()) {
+		t.Fatal("a fetch that began while following marked its private blob as held in the node cache")
+	}
+}

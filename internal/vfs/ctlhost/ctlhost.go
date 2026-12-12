@@ -278,7 +278,7 @@ func (h *Host) Stop() {
 
 func (h *Host) Close() {
 	h.mu.Lock()
-	done, hydrate := h.closed, h.hydrate
+	done, hydrate, hd := h.closed, h.hydrate, h.Hist
 	h.closed, h.hydrate = true, nil
 	h.mu.Unlock()
 	if hydrate != nil {
@@ -286,9 +286,33 @@ func (h *Host) Close() {
 	}
 	if !done {
 		_ = h.Cache.Close()
-		if h.Hist != nil {
-			hist.Release(h.Hist)
+		if hd != nil {
+			hist.Release(hd)
 		}
+	}
+}
+
+// Closed reports that Close ran.
+func (h *Host) Closed() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closed
+}
+
+// SetHistory gives a host that served without a history directory one, and starts the hydrate of commit when the host
+// serves. The host owns d from then on and releases it at Close; a host that closed already releases it here. A host
+// that has a history keeps it, and d is released.
+func (h *Host) SetHistory(d *hist.Dir, commit gitpack.SHA) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.Hist != nil {
+		hist.Release(d)
+		return
+	}
+	h.Hist, h.Commit = d, commit
+	h.Srv.SetHistory(d)
+	if h.stop != nil && h.hydrate == nil {
+		h.hydrate = h.startHydrate()
 	}
 }
 

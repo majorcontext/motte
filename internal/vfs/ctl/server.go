@@ -88,8 +88,10 @@ type Server struct {
 	// Spans, when set, relays the trace requests of the client. Without it the daemon answers spans with unknown_op.
 	Spans SpanSink
 
-	// History, when set, answers get, getbatch and walk from the packs of the node before the store.
+	// History, when set, answers get, getbatch and walk from the packs of the node before the store. SetHistory replaces
+	// it while the server runs.
 	History History
+	histMu  sync.RWMutex
 
 	layersMu sync.RWMutex
 
@@ -510,4 +512,17 @@ func (s *Server) spans(rq request) any {
 	}
 	s.Spans.Enqueue(body, rq.Count)
 	return spansAnswer{true}
+}
+
+// SetHistory gives a running server its history, which a host opens after it served without one.
+func (s *Server) SetHistory(h History) {
+	s.histMu.Lock()
+	s.History = h
+	s.histMu.Unlock()
+}
+
+func (s *Server) history() History {
+	s.histMu.RLock()
+	defer s.histMu.RUnlock()
+	return s.History
 }

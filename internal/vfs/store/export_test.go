@@ -46,3 +46,10 @@ func ParseLockHolders(table string, major, minor uint32, ino uint64) []int {
 }
 
 func (c *Cache) AfterFetch(f func()) { c.afterFetch = f }
+
+func (c *Cache) Marked(s gitpack.SHA) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.have[s]
+	return ok
+}

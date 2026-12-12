@@ -88,7 +88,7 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 		return nil, err
 	}
 	ws, h, epoch := p.assemble(ws, ctlDir, pub, base, tel)
-	if !p.following() {
+	if h.FollowScratch == "" {
 		p.openHistory(ctx, h, pub.Repo, base, tel)
 	}
 	att, err := p.Transport.Attach(ctx, ws)
@@ -117,7 +117,7 @@ func (p *NodePlugin) assemble(ws transport.Workspace, ctlDir string, pub volattr
 	st.OnRefusal(srv.ObserveRefusal)
 	h := &ctlhost.Host{Srv: srv, Cache: cache, Sock: filepath.Join(ctlDir, volattr.CtlSocket), Guard: p.ctlGuard(ctlDir), UID: int(p.UID), GID: int(p.GID), Tel: tel, Segments: true,
 		OnPrepare: func() error { return p.recordCtlDir(ws.StateDir, ctlDir) }}
-	if p.following() {
+	if p.followBuild(h, pub.Repo, base, tel) {
 		h.FollowScratch = p.Follow.Scratch
 	}
 	ws.Cache, ws.Base, ws.LayerEnv, ws.Host = cache, base, pub.LayerEnv, h
@@ -149,7 +149,7 @@ func (p *NodePlugin) openHistory(ctx context.Context, h *ctlhost.Host, repo stri
 	if hd, err := hist.Acquire(p.histDir(repo), hist.Budget(p.CacheBytes)); err != nil {
 		tel.LogError(ctx, "history directory", err)
 	} else {
-		h.Srv.History, h.Hist, h.Commit = hd, hd, base
+		h.SetHistory(hd, base)
 	}
 }
 

@@ -311,6 +311,7 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		}
 		release = rel
 		p.closePromoted()
+		p.closeReady()
 	} else {
 		if err := p.useFollow(); err != nil {
 			return err
@@ -347,14 +348,14 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 	if sweep == nil {
 		sweep = p.sweepCache
 	}
-	promoted := p.promotedChan()
+	ready := p.readyChan()
 	swept := make(chan struct{})
 	workers.Add(2)
 	go func() {
 		defer workers.Done()
 		defer close(swept)
 		select {
-		case <-promoted:
+		case <-ready:
 			sweep(cacheDir)
 		case <-ctx.Done():
 		}
@@ -362,7 +363,7 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 	go func() {
 		defer workers.Done()
 		select {
-		case <-promoted:
+		case <-ready:
 			store.Maintain(ctx, store.MaintainOptions{Every: time.Second, MaxBytes: p.CacheBytes, Dir: cacheDir, EvictAfter: swept})
 		case <-ctx.Done():
 		}
