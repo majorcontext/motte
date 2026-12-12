@@ -256,6 +256,15 @@ func RequestGroupTakeover(ctx context.Context, path string, hello Hello, adopt f
 	if err := peerIs(c, os.Getuid()); err != nil {
 		return false, fmt.Errorf("%w: %v", ErrTakeoverFailed, err)
 	}
+	if cfg.peer != nil {
+		cred, err := peerCred(c)
+		if err == nil {
+			err = cfg.peer(int(cred.Pid))
+		}
+		if err != nil {
+			return false, fmt.Errorf("%w: %v", ErrTakeoverFailed, err)
+		}
+	}
 	end := time.Now().Add(GroupDeadline)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(end) {
 		end = dl
@@ -308,6 +317,14 @@ type GroupOption func(*groupClient)
 
 type groupClient struct {
 	logf func(format string, args ...any)
+	peer func(pid int) error
+}
+
+// WithGroupPeer sets a check of the process at the other end of the connection that carries HELLO. It runs on that
+// connection before HELLO is written, so a caller that opens a handle on the process while the connection is held binds
+// the proof of its identity to the process that the takeover drains. A failure refuses before the old side sees HELLO.
+func WithGroupPeer(check func(pid int) error) GroupOption {
+	return func(g *groupClient) { g.peer = check }
 }
 
 // WithGroupLog sets the function that receives the write errors that the new process ignores after GO.

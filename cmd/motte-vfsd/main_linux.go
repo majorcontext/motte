@@ -58,6 +58,21 @@ func runCSI(ctx context.Context, args []string) error {
 	if *handoffSock != "" && !*takeover {
 		return errors.New("-handoff-socket needs -takeover")
 	}
+	cacheDir := filepath.Join(*state, "cache")
+	handoff := cmp.Or(*handoffSock, filepath.Join(*state, "csi-handoff.sock"))
+	if err := checkCSITakeoverFlags(*takeover, *intree, *endpoint, handoff); err != nil {
+		return err
+	}
+	if *takeover {
+		if err := stage.CheckPath("handoff socket", handoff); err != nil {
+			return err
+		}
+		if err := stage.CheckStagePath("handoff socket", handoff); err != nil {
+			return err
+		}
+	}
+	ctx, stopHealth := context.WithCancel(ctx)
+	defer stopHealth()
 	var allowed []string
 	for _, ns := range strings.Split(*namespaces, ",") {
 		if ns = strings.TrimSpace(ns); ns != "" {
@@ -89,16 +104,6 @@ func runCSI(ctx context.Context, args []string) error {
 	}
 	p.Spans = spanSink
 	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, Spans: spanCounts, Hist: histFigures}).Run(ctx)
-	cacheDir := filepath.Join(*state, "cache")
-	handoff := cmp.Or(*handoffSock, filepath.Join(*state, "csi-handoff.sock"))
-	if *takeover {
-		if err := stage.CheckPath("handoff socket", handoff); err != nil {
-			return err
-		}
-		if err := stage.CheckStagePath("handoff socket", handoff); err != nil {
-			return err
-		}
-	}
 	env := csiStartEnv{
 		canFollow: store.CanFollow,
 		prove: func() *store.OwnerProof {
@@ -107,8 +112,8 @@ func runCSI(ctx context.Context, args []string) error {
 		endpointLive: func() (bool, error) { return csi.EndpointLive(*endpoint) },
 		cacheHeld:    func() (bool, error) { return store.NodeCacheHeld(cacheDir) },
 	}
-	request := func(ctx context.Context) (bool, error) {
-		return p.RequestTakeover(ctx, handoff, *endpoint, p.NewRebuilder())
+	request := func(ctx context.Context, b *boundOwner) (bool, error) {
+		return p.RequestTakeover(ctx, handoff, *endpoint, p.NewRebuilder(), lower.WithGroupPeer(ownerCheck(cacheDir, store.ProveOwner, b)))
 	}
 	serve := func(ctx context.Context) error {
 		logger.Info("serving", "driver", *driver, "endpoint", *endpoint)

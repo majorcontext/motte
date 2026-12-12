@@ -5,6 +5,7 @@ package store_test
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -67,5 +68,21 @@ func TestTheNodeCacheIsHeldOnlyWhileAnotherProcessOwnsItAndTheProbeTakesNothing(
 		t.Fatalf("the probe left the lock held: %v", err)
 	} else {
 		again()
+	}
+}
+
+func TestTheProbeOfTheNodeCacheFailsClosedOnALinkOrAFile(t *testing.T) {
+	t.Parallel()
+	for name, make := range map[string]func(path string) error{
+		"link": func(p string) error { return os.Symlink(t.TempDir(), p) },
+		"file": func(p string) error { return os.WriteFile(p, nil, 0o600) },
+	} {
+		dir := t.TempDir()
+		if err := make(filepath.Join(dir, "seg")); err != nil {
+			t.Fatal(err)
+		}
+		if held, err := store.NodeCacheHeld(dir); held || err == nil {
+			t.Errorf("%s: held %v, error %v", name, held, err)
+		}
 	}
 }

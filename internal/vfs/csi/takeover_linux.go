@@ -513,12 +513,13 @@ func (p *NodePlugin) takeEndpoints(socket string, pl takeoverPlan, items []lower
 
 // RequestTakeover takes the volumes of the process that serves the handoff socket at path, and the listener of the
 // socket csi.sock when socket is an absolute path and the old process passes it. It reports false with no error when
-// nobody serves the handoff socket; the caller then binds the socket itself, with Serve. When the old process passes no
-// listener, or refuses the takeover, the call reports the refusal as an error before READY, the old process serves on,
-// and the caller takes the cold path. The plugin answers Aborted to publishes and unpublishes until the takeover ended.
-func (p *NodePlugin) RequestTakeover(ctx context.Context, path, socket string, rb Rebuilder) (bool, error) {
+// nobody serves the handoff socket; a caller without Follow then binds the socket itself, with Serve. When the old
+// process passes no listener, or refuses the takeover, the call reports the refusal as an error before READY and the
+// old process serves on; a caller without Follow takes the cold path, and a caller with Follow exits, because a
+// follower never serves half-followed. The plugin answers Aborted to publishes and unpublishes until the takeover ended.
+func (p *NodePlugin) RequestTakeover(ctx context.Context, path, socket string, rb Rebuilder, opts ...lower.GroupOption) (bool, error) {
 	if p.Follow == nil {
-		return p.requestTakeover(ctx, path, socket, rb)
+		return p.requestTakeover(ctx, path, socket, rb, opts)
 	}
 	if err := p.claimAttempt(); err != nil {
 		return false, err
@@ -527,7 +528,7 @@ func (p *NodePlugin) RequestTakeover(ctx context.Context, path, socket string, r
 		p.finishAttempt(false)
 		return false, err
 	}
-	taken, err := p.requestTakeover(ctx, path, socket, rb)
+	taken, err := p.requestTakeover(ctx, path, socket, rb, opts)
 	if !taken {
 		p.dropFollow()
 	}
@@ -535,7 +536,7 @@ func (p *NodePlugin) RequestTakeover(ctx context.Context, path, socket string, r
 	return taken, err
 }
 
-func (p *NodePlugin) requestTakeover(ctx context.Context, path, socket string, rb Rebuilder) (bool, error) {
+func (p *NodePlugin) requestTakeover(ctx context.Context, path, socket string, rb Rebuilder, opts []lower.GroupOption) (bool, error) {
 	lt, ok := p.Transport.(LowerTransport)
 	if !ok {
 		return false, errors.New("the transport cannot adopt lowers")
@@ -613,7 +614,7 @@ func (p *NodePlugin) requestTakeover(ctx context.Context, path, socket string, r
 			return nil, errors.Join(errors.New("the adopted lowers hold more volumes than the plan"), ad.Abandon())
 		}
 		return &adoptedGroup{ad: ad, rb: rb, p: p, recs: pl.Volumes, atts: atts, ln: ln, ctl: ctls}, nil
-	}, lower.WithGroupLog(p.logf))
+	}, append([]lower.GroupOption{lower.WithGroupLog(p.logf)}, opts...)...)
 	if !taken {
 		rb.Release()
 	}

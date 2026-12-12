@@ -5,6 +5,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -49,25 +50,37 @@ func CanFollow() error {
 	return err
 }
 
-// NodeCacheHeld reports that a process owns the node cache dir, and takes nothing: it asks for the lock without waiting
-// and gives it back at once. A start that finds no takeover server may begin cold only when this and the answer of the
-// endpoint say that no live process uses the node.
+// NodeCacheHeld reports that a process owns the node cache dir. It asks for the lock without waiting and gives it back
+// at once, so for that moment a starter that asks without waiting can fail and restart; a second starter on a node ends
+// and restarts anyway. It opens seg as a directory without following a link, so a pipe or a link fails closed and
+// never blocks the start.
 func NodeCacheHeld(dir string) (bool, error) {
-	f, err := os.Open(filepath.Join(dir, "seg"))
+	seg := filepath.Join(dir, "seg")
+	fi, err := os.Lstat(seg)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	defer f.Close()
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	if !fi.IsDir() {
+		return false, fmt.Errorf("store: %s is not a directory", seg)
+	}
+	fd, err := unix.Open(seg, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(fd)
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		if errors.Is(err, unix.EWOULDBLOCK) {
 			return true, nil
 		}
 		return false, err
 	}
-	return false, unix.Flock(int(f.Fd()), unix.LOCK_UN)
+	return false, unix.Flock(fd, unix.LOCK_UN)
 }
 
 // ProveOwner returns the proof when the process that probe names, the one that answers at the handoff socket as a

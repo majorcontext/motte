@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"sync"
 
 	"go.majorcontext.com/motte/internal/vfs/csi"
 	"go.majorcontext.com/motte/internal/vfs/store"
@@ -39,54 +41,118 @@ func (e csiStartEnv) nodeFree() error {
 	return nil
 }
 
-// decideCSIStart returns the proof of the owner when the process follows it, and nil when the process starts cold.
-// Without -takeover it asks nothing, so the start is the one without the flag.
-func decideCSIStart(takeover bool, e csiStartEnv) (*store.OwnerProof, error) {
+// checkCSITakeoverFlags refuses a start that cannot follow before it asks anything of the system: the takeover moves
+// csi.sock only when the endpoint is a file path that the old process can pass, and a plugin without the in-tree
+// server never follows, so it would restart in a loop.
+func checkCSITakeoverFlags(takeover, intree bool, endpoint, handoff string) error {
 	if !takeover {
-		return nil, nil
+		return nil
+	}
+	if !intree {
+		return errors.New("-takeover needs -fuse-intree")
+	}
+	if !filepath.IsAbs(endpoint) {
+		return fmt.Errorf("-takeover needs an absolute -endpoint, got %q", endpoint)
+	}
+	if !filepath.IsAbs(handoff) {
+		return fmt.Errorf("-takeover needs an absolute -handoff-socket, got %q", handoff)
+	}
+	return nil
+}
+
+// decideCSIStart reports whether the process follows the owner. Without -takeover it asks nothing, so the start is the
+// one without the flag. The proof of the decision is closed at once: the proof that the takeover waits on is taken on
+// the connection that sends HELLO.
+func decideCSIStart(takeover bool, e csiStartEnv) (bool, error) {
+	if !takeover {
+		return false, nil
 	}
 	if err := e.canFollow(); err != nil {
 		if free := e.nodeFree(); free != nil {
-			return nil, fmt.Errorf("this system cannot follow the node cache (%v): %w", err, free)
+			return false, fmt.Errorf("this system cannot follow the node cache (%v): %w", err, free)
 		}
 		logger.Info("-takeover is set but this system cannot follow the node cache; starting cold", "reason", err.Error())
-		return nil, nil
+		return false, nil
 	}
 	if proof := e.prove(); proof != nil {
-		return proof, nil
+		proof.Close()
+		return true, nil
 	}
 	if err := e.nodeFree(); err != nil {
-		return nil, err
+		return false, err
 	}
 	logger.Info("-takeover is set and no plugin serves this node; starting cold")
-	return nil, nil
+	return false, nil
+}
+
+// boundOwner holds the proof that the check on the request connection made, and is what the promotion waits on.
+type boundOwner struct {
+	mu sync.Mutex
+	p  *store.OwnerProof
+}
+
+func (b *boundOwner) set(p *store.OwnerProof) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.p.Close()
+	b.p = p
+}
+
+func (b *boundOwner) exited(ctx context.Context) error {
+	b.mu.Lock()
+	p := b.p
+	b.mu.Unlock()
+	if p == nil {
+		return errors.New("no proof of the owner of the node cache was made")
+	}
+	return p.Exited(ctx)
+}
+
+func (b *boundOwner) close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.p.Close()
+	b.p = nil
+}
+
+// ownerCheck is the check that runs on the connection that sends HELLO, before it: the process on that connection must
+// hold the node cache. The handle on it is opened while the connection is held, so the pid cannot name another process.
+func ownerCheck(cacheDir string, prove func(string, func() (int, bool)) *store.OwnerProof, b *boundOwner) func(pid int) error {
+	return func(pid int) error {
+		proof := prove(cacheDir, func() (int, bool) { return pid, true })
+		if proof == nil {
+			return fmt.Errorf("process %d answers the handoff socket and does not own the node cache", pid)
+		}
+		b.set(proof)
+		return nil
+	}
 }
 
 // startCSI runs the start of the plugin: the decision, then the takeover when it follows, then serve. A takeover that
 // the old plugin refused or that did not take ends the start with an error and never reaches serve, because a process
-// that followed must not serve half-followed: the container restarts and the next start decides again.
-func startCSI(ctx context.Context, takeover bool, e csiStartEnv, p *csi.NodePlugin, cacheDir string, request func(context.Context) (bool, error), serve func(context.Context) error) error {
-	proof, err := decideCSIStart(takeover, e)
+// that followed must not serve half-followed: the container restarts and the next start decides again. The error
+// carries the reason and the caller logs it once.
+func startCSI(ctx context.Context, takeover bool, e csiStartEnv, p *csi.NodePlugin, cacheDir string, request func(context.Context, *boundOwner) (bool, error), serve func(context.Context) error) error {
+	follow, err := decideCSIStart(takeover, e)
 	if err != nil {
-		logger.Error("the plugin does not start", "error", err.Error())
 		return err
 	}
-	if proof == nil {
+	if !follow {
 		return serve(ctx)
 	}
-	defer proof.Close()
 	scratch, err := store.NewFollowerScratch(cacheDir)
 	if err != nil {
 		return err
 	}
-	p.Follow = &csi.Follow{Scratch: scratch, Exited: proof.Exited, Report: logPromote}
-	taken, err := request(ctx)
+	b := &boundOwner{}
+	defer b.close()
+	p.Follow = &csi.Follow{Scratch: scratch, Exited: b.exited, Report: logPromote}
+	taken, err := request(ctx, b)
 	if !taken {
 		p.Follow = nil
 		if err == nil {
 			err = errors.New("the old plugin ended before it handed over")
 		}
-		logger.Error("the takeover did not take; the plugin exits and the container restarts", "error", err.Error())
 		return fmt.Errorf("takeover: %w", err)
 	}
 	return serve(ctx)
