@@ -47,9 +47,15 @@ func newCSIRig(t *testing.T) *csiRig {
 
 func (r *csiRig) start(t *testing.T, name, bin string, extra ...string) *daemon {
 	t.Helper()
+	return r.startEnv(t, name, bin, nil, extra...)
+}
+
+func (r *csiRig) startEnv(t *testing.T, name, bin string, env []string, extra ...string) *daemon {
+	t.Helper()
 	cmd := testcount.Command(t, "unshare", append([]string{"--mount", bin, "csi", "-endpoint", r.sock, "-state", r.state, "-api", "http://127.0.0.1:1",
 		"-grant-key-file", r.key, "-allowed-namespaces", "ns", "-uid", "0", "-gid", "0"}, extra...)...)
 	cmd.Dir = r.dir
+	cmd.Env = append(append(os.Environ(), "MOTTE_POD_UID="+name), env...)
 	return spawn(t, name, cmd)
 }
 

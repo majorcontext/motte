@@ -99,6 +99,7 @@ jobs:
           out=$(helm template motte-vfsd charts/motte-vfsd "${base[@]}" --set attachKeySecret.name=attach-key-secret)
           grep -q -- '--attach-key-file=/etc/motte-vfsd-attach/attach-key' <<<"$out"
           grep -q 'secretName: attach-key-secret' <<<"$out"
+      - run: charts/motte-vfsd/ci/check.sh
       - run: |
           helm template motte charts/motte -f charts/motte/ci/values.yaml --set image.repository= 2>&1 | grep -q 'image.repository is required'
       - run: helm lint charts/motte -f charts/motte/ci/values.yaml

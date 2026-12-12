@@ -71,6 +71,24 @@ func runCSI(ctx context.Context, args []string) error {
 			return err
 		}
 	}
+	var ident string
+	if *takeover {
+		var err error
+		if ident, err = podIdentity(os.Getenv(podUIDEnv)); err != nil {
+			return err
+		}
+	}
+	nodeFree := func() (bool, error) {
+		live, err := csi.EndpointLive(*endpoint)
+		if err != nil || live {
+			return false, err
+		}
+		held, err := store.NodeCacheHeld(cacheDir)
+		return !held, err
+	}
+	if idle, err := idleWhileSuperseded(ctx, *takeover, *state, ident, nodeFree, freeCheckEvery); idle || err != nil {
+		return err
+	}
 	ctx, stopHealth := context.WithCancel(ctx)
 	defer stopHealth()
 	pluginCtx, stopPlugin := context.WithCancel(ctx)
@@ -120,8 +138,21 @@ func runCSI(ctx context.Context, args []string) error {
 	var handoffSrv *csiHandoff
 	if *takeover {
 		var herr error
-		taken := func() { stopPlugin() }
-		if handoffSrv, herr = newCSIHandoff(handoff, p.TakeoverServer(func(format string, args ...any) { logger.Warn(fmt.Sprintf(format, args...)) }), taken); herr != nil {
+		taken := func() {
+			if holdStep != nil {
+				holdStep("taken")
+			}
+			stopPlugin()
+		}
+		gs := p.TakeoverServer(func(format string, args ...any) { logger.Warn(fmt.Sprintf(format, args...)) })
+		gs.BeforeGO = func() error {
+			if err := markSuperseded(*state, ident); err != nil {
+				return fmt.Errorf("record the takeover before GO: %w", err)
+			}
+			return nil
+		}
+		gs.OnRollback = func() { unmarkSuperseded(*state, ident) }
+		if handoffSrv, herr = newCSIHandoff(handoff, gs, taken); herr != nil {
 			return herr
 		}
 		defer handoffSrv.stop()
@@ -137,6 +168,10 @@ func runCSI(ctx context.Context, args []string) error {
 	}
 	return startCSI(pluginCtx, *takeover, env, p, cacheDir, request, serve)
 }
+
+// holdStep is nil in every build except the one of the end-to-end tests (tag e2ehook). It is called at each step of the
+// takeover conversation of the old plugin and, as "taken", after the conversation ended and before the plugin ends.
+var holdStep func(step string)
 
 func checkTakeoverPaths(ctlSock, handoffSock, nodeLog string, takeover bool) error {
 	if err := stage.CheckLiveName("node log", nodeLog); err != nil {
