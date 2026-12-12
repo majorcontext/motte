@@ -1238,6 +1238,60 @@ fn found_root_workspace(f: &Fixture) -> common::Workspace {
     ws
 }
 
+fn finds_root_then_snapshots_twice(
+    f: &Fixture,
+    files: &BTreeMap<&str, &str>,
+    root: &str,
+) -> common::Workspace {
+    let ws = f.workspace(files, &[]);
+    std::fs::create_dir(ws.mount.join(root)).unwrap();
+    std::fs::write(ws.mount.join(root).join("x"), "x").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let entry = serde_json::json!({"path": format!("{root}/x"), "kind": "file"});
+    f.daemon.state.lock().unwrap().entries = vec![entry];
+    for _ in 0..3 {
+        f.jj(&ws.mount, &["st"]);
+    }
+    ws
+}
+
+#[test]
+fn a_found_ignored_directory_joins_the_skip_at_the_next_snapshot_and_the_third_takes_the_short_path()
+ {
+    let f = Fixture::new();
+    let files: BTreeMap<&str, &str> = [(".gitignore", "node_modules/\n"), ("a", "1")].into();
+    finds_root_then_snapshots_twice(&f, &files, "node_modules");
+    let skips = f.daemon.state.lock().unwrap().skips.clone();
+    assert_eq!(skips.last().unwrap(), &["node_modules"], "{skips:?}");
+    assert_eq!(f.daemon.ops("dirty"), 3, "{skips:?}");
+}
+
+#[test]
+fn a_found_root_that_the_cap_refuses_does_not_keep_the_short_path_closed() {
+    let f = Fixture::new();
+    let layer = |n: usize| {
+        let roots: Vec<String> = (n * 64..n * 64 + 64)
+            .map(|i| format!("\"a{i:03}\""))
+            .collect();
+        format!(
+            r#"{{"roots":[{}],"files":["a"],"tools":[]}}"#,
+            roots.join(",")
+        )
+    };
+    let layers = format!(
+        r#"{{"version":1,"layers":[{}]}}"#,
+        (0..4).map(layer).collect::<Vec<_>>().join(",")
+    );
+    let files: BTreeMap<&str, &str> = [
+        (".motte/layers.json", layers.as_str()),
+        (".gitignore", "z_ignored/\n"),
+        ("a", "1"),
+    ]
+    .into();
+    finds_root_then_snapshots_twice(&f, &files, "z_ignored");
+    assert_eq!(f.daemon.ops("dirty"), 2);
+}
+
 #[test]
 fn a_found_ignored_directory_is_scanned_again_once_it_is_not_ignored() {
     let f = Fixture::new();

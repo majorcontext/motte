@@ -101,7 +101,9 @@ impl LockedVfsWorkingCopy {
         let recordable =
             built.stats.untracked_paths.is_empty() && built.stats.invalid_utf8_paths.is_empty();
         let roots = recorded_roots(&skip, &built.ignored_roots);
-        let settled = Settled::of(
+        let next = self.next_skip_differs(options, &skip, &roots, &built.tree);
+        let pending = next.await?;
+        let mut settled = Settled::of(
             &self.st.mount,
             &reply,
             recordable,
@@ -110,6 +112,7 @@ impl LockedVfsWorkingCopy {
             skip,
             roots,
         );
+        settled.pending = pending;
         let Built {
             tree,
             stats,
@@ -141,6 +144,28 @@ impl LockedVfsWorkingCopy {
         Ok((tree, stats))
     }
 
+    /// Whether the next snapshot would send another skip list than this one did. It asks `skip_roots`
+    /// itself, so a root that the next snapshot refuses, for the cap, a rule or the tree, cannot keep
+    /// the short path closed.
+    async fn next_skip_differs(
+        &self,
+        options: &SnapshotOptions<'_>,
+        skip: &[String],
+        roots: &[String],
+        tree: &MergedTree,
+    ) -> Result<bool, SnapshotError> {
+        let next = super::skip::skip_roots(
+            &self.store,
+            tree,
+            &self.st.mount,
+            options.base_ignores.clone(),
+            options.force_tracking_matcher,
+            roots,
+        )
+        .await?;
+        Ok(next.iter().collect::<BTreeSet<_>>() != skip.iter().collect::<BTreeSet<_>>())
+    }
+
     /// A skipped directory is not in the token, so a rule that stops ignoring one must be seen
     /// here. A request to force-track a path never reuses a snapshot: the last one left the path out
     /// under other options. The trust is that of the check that skips a publish and of the stamps:
@@ -156,7 +181,7 @@ impl LockedVfsWorkingCopy {
         if !self.short_path_open(options) {
             return None;
         }
-        let last = last?;
+        let last = last.filter(|l| !l.pending)?;
         let step = Instant::now();
         let mut ignore = IgnoreCtx::new(&self.st.mount, options.base_ignores.clone());
         for root in &last.skip {

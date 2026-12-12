@@ -29,6 +29,8 @@ pub(crate) struct Settled {
     pub(crate) roots: Vec<String>,
     #[serde(default)]
     pub(crate) fold: bool,
+    #[serde(default)]
+    pub(crate) pending: bool,
 }
 
 fn ids(tree: &MergedTree) -> (Vec<String>, Vec<String>) {
@@ -64,6 +66,7 @@ impl Settled {
             skip,
             roots,
             fold: reply.upper_entries.is_some(),
+            pending: false,
         }
     }
 
