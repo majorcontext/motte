@@ -5,6 +5,7 @@ package linux_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,112 +26,81 @@ import (
 
 const answers = "the takeover server answers at the handoff socket"
 
-type csiRig struct {
-	dir, endpoint, state, key string
-}
+type csiRig struct{ dir, sock, state, key string }
 
 func newCSIRig(t *testing.T) *csiRig {
 	t.Helper()
-	if os.Geteuid() != 0 {
-		transporttest.SkipOrFail(t, requireEnv, "the test needs root: the plugin refuses to start without the mount namespace of its own")
-	}
-	if _, err := exec.LookPath("unshare"); err != nil {
-		transporttest.SkipOrFail(t, requireEnv, "unshare is missing: "+err.Error())
+	if _, err := exec.LookPath("unshare"); err != nil || os.Geteuid() != 0 {
+		transporttest.SkipOrFail(t, requireEnv, "the test needs root and unshare, because the plugin runs in a mount namespace of its own")
 	}
 	dir, err := os.MkdirTemp("", "csitake")
 	mustf(t, err, "state dir")
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	r := &csiRig{dir: dir, endpoint: filepath.Join(dir, "csi", "csi.sock"), state: filepath.Join(dir, "state"), key: filepath.Join(dir, "key.json")}
-	for _, d := range []string{filepath.Dir(r.endpoint), r.state} {
-		mustf(t, os.Mkdir(d, 0o700), "mkdir %s", d)
-	}
+	r := &csiRig{dir, filepath.Join(dir, "c", "csi.sock"), filepath.Join(dir, "state"), filepath.Join(dir, "key.json")}
 	k, err := signing.Generate()
-	mustf(t, err, "generate the grant key")
-	pem, err := k.PEM()
-	mustf(t, err, "encode the grant key")
-	body, err := json.Marshal(map[string]string{"kid": "k1", "key": string(pem)})
-	mustf(t, err, "encode the key file")
-	mustf(t, os.WriteFile(r.key, body, 0o600), "write the key file")
+	mustf(t, err, "key")
+	pem, _ := k.PEM()
+	body, _ := json.Marshal(map[string]string{"kid": "k1", "key": string(pem)})
+	mustf(t, errors.Join(os.MkdirAll(filepath.Dir(r.sock), 0o700), os.Mkdir(r.state, 0o700), os.WriteFile(r.key, body, 0o600)), "set up")
 	return r
 }
 
 func (r *csiRig) start(t *testing.T, name, bin string, extra ...string) *daemon {
 	t.Helper()
-	args := append([]string{"--mount", bin, "csi", "-endpoint", r.endpoint, "-state", r.state, "-api", "http://127.0.0.1:1", "-grant-key-file", r.key,
-		"-allowed-namespaces", "ns", "-node-id", "n", "-uid", "0", "-gid", "0"}, extra...)
-	cmd := testcount.Command(t, "unshare", args...)
+	cmd := testcount.Command(t, "unshare", append([]string{"--mount", bin, "csi", "-endpoint", r.sock, "-state", r.state, "-api", "http://127.0.0.1:1",
+		"-grant-key-file", r.key, "-allowed-namespaces", "ns", "-uid", "0", "-gid", "0"}, extra...)...)
 	cmd.Dir = r.dir
 	return spawn(t, name, cmd)
 }
 
-func (r *csiRig) info(t *testing.T) {
+func (r *csiRig) answers(t *testing.T) {
 	t.Helper()
-	conn, err := grpc.NewClient("unix:"+r.endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient("unix:"+r.sock, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	mustf(t, err, "dial the plugin")
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second) //lint:allow wallclock a plugin that does not answer has no event
 	defer cancel()
-	_, err = csi.NewIdentityClient(conn).GetPluginInfo(ctx, &csi.GetPluginInfoRequest{})
+	_, err = csi.NewIdentityClient(conn).GetPluginInfo(ctx, &csi.GetPluginInfoRequest{}, grpc.WaitForReady(true))
 	mustf(t, err, "GetPluginInfo")
-}
-
-func (d *daemon) exitCode(t *testing.T) int {
-	t.Helper()
-	d.mustEnd(t)
-	return d.cmd.ProcessState.ExitCode()
-}
-
-func (d *daemon) running() bool {
-	select {
-	case <-d.exited:
-		return false
-	default:
-		return true
-	}
 }
 
 func TestACSIPluginTakesOverTwiceAndEachNewProcessServesTheHandoffNameOnlyAfterTheOldOneExited(t *testing.T) {
 	t.Parallel()
-	r := newCSIRig(t)
-	bin := newVFSD(t)
-	old := r.start(t, "the first plugin", bin, "-fuse-intree", "-takeover")
-	old.mustLog(t, answers)
-	r.info(t)
-	second := r.start(t, "the second plugin", bin, "-fuse-intree", "-takeover")
-	if code := old.exitCode(t); code != 0 {
-		t.Fatalf("the old plugin ended with %d after the takeover: %s", code, old.dump())
+	r, bin := newCSIRig(t), newVFSD(t)
+	prev := r.start(t, "the first plugin", bin, "-fuse-intree", "-takeover")
+	for _, name := range []string{"second", "third"} {
+		prev.mustLog(t, answers)
+		r.answers(t)
+		next := r.start(t, name, bin, "-fuse-intree", "-takeover")
+		prev.mustEnd(t)
+		if prev.cmd.ProcessState.ExitCode() != 0 {
+			t.Fatalf("the plugin before the %s ended with %v", name, prev.cmd.ProcessState)
+		}
+		next.mustLog(t, "the node cache is promoted")
+		if held, err := store.NodeCacheHeld(filepath.Join(r.state, "cache")); err != nil || !held {
+			t.Fatalf("the node cache is held: %v, %v", held, err)
+		}
+		prev = next
 	}
-	second.mustLog(t, answers)
-	r.info(t)
-	second.mustLog(t, "the node cache is promoted")
-	if held, err := store.NodeCacheHeld(filepath.Join(r.state, "cache")); err != nil || !held {
-		t.Fatalf("the node cache is held: %v, %v", held, err)
-	}
-	third := r.start(t, "the third plugin", bin, "-fuse-intree", "-takeover")
-	if code := second.exitCode(t); code != 0 {
-		t.Fatalf("the second plugin ended with %d after the takeover: %s", code, second.dump())
-	}
-	third.mustLog(t, answers)
-	r.info(t)
+	prev.mustLog(t, answers)
+	r.answers(t)
 }
 
 func TestAPluginOfTheNewBuildBesideThePreviousReleaseExitsAndLeavesItServing(t *testing.T) {
 	t.Parallel()
 	r := newCSIRig(t)
-	prev := binary(t, "MOTTE_TEST_VFSD", "")
-	bin := newVFSD(t)
-	old := r.start(t, "the previous release", prev)
+	old := r.start(t, "the previous release", binary(t, "MOTTE_TEST_VFSD", ""))
 	old.mustLog(t, "serving")
-	r.info(t)
-	fresh := r.start(t, "the new plugin", bin, "-fuse-intree", "-takeover")
-	if code := fresh.exitCode(t); code == 0 {
-		t.Fatalf("the new plugin ended with 0 beside a plugin without a takeover server: %s", fresh.dump())
+	r.answers(t)
+	fresh := r.start(t, "the new plugin", newVFSD(t), "-fuse-intree", "-takeover")
+	fresh.mustEnd(t)
+	if fresh.cmd.ProcessState.ExitCode() == 0 || !strings.Contains(fresh.dump(), "no takeover server") {
+		t.Fatalf("the new plugin beside a plugin without a takeover server: %s", fresh.dump())
 	}
-	if !strings.Contains(fresh.dump(), "no takeover server") {
-		t.Fatalf("the new plugin did not say that the node has no takeover server: %s", fresh.dump())
-	}
-	if !old.running() {
+	select {
+	case <-old.exited:
 		t.Fatalf("the previous release ended: %s", old.dump())
+	default:
 	}
-	r.info(t)
+	r.answers(t)
 }

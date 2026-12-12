@@ -593,3 +593,58 @@ func TestOnlyAKernelWithoutThePeerHandleFallsBackToTheNumber(t *testing.T) {
 		t.Fatalf("a failure that is no missing option: %d, %v", fd, err)
 	}
 }
+
+func TestATemporaryAcceptErrorIsRetriedAndAnyOtherClosesTheListenerSoAConnectIsRefused(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name    string
+		err     error
+		serving bool
+	}{{"too many files", unix.EMFILE, true}, {"an aborted connection", unix.ECONNABORTED, true}, {"a bad descriptor", unix.EBADF, false}} {
+		sock := filepath.Join(privateDir(t), "g.sock")
+		ln, err := listenTakeover(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fail := true
+		logged := make(chan struct{}, 1)
+		s := &GroupServer{Hello: NewGroupHello(), acceptPause: func(context.Context, int) bool { return true },
+			accept: func(l *net.UnixListener) (*net.UnixConn, error) {
+				if fail {
+					fail = false
+					return nil, c.err
+				}
+				return l.AcceptUnix()
+			},
+			Logf: func(string, ...any) {
+				select {
+				case logged <- struct{}{}:
+				default:
+				}
+			}}
+		ended := make(chan error, 1)
+		go func() { ended <- s.Serve(t.Context(), ln) }()
+		if !c.serving {
+			if err := <-ended; !errors.Is(err, c.err) {
+				t.Fatalf("%s: Serve returned %v", c.name, err)
+			}
+			<-logged
+			if _, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: sock, Net: "unixpacket"}); !errors.Is(err, unix.ECONNREFUSED) {
+				t.Fatalf("%s: a connect after the failure gave %v, want a refusal", c.name, err)
+			}
+			continue
+		}
+		cc, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: sock, Net: "unixpacket"})
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		_, _ = cc.Write([]byte("{}"))
+		buf := make([]byte, 16)
+		if n, _ := cc.Read(buf); string(buf[:n]) != "REFUSE" {
+			t.Fatalf("%s: the server did not answer after the temporary error: %q", c.name, buf[:n])
+		}
+		_ = cc.Close()
+		_ = ln.Close()
+		<-ended
+	}
+}

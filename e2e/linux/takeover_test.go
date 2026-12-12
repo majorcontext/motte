@@ -162,7 +162,7 @@ func spawn(t *testing.T, name string, cmd *exec.Cmd) *daemon {
 			select {
 			case <-d.exited:
 			case <-time.After(20 * time.Second): //lint:allow wallclock a process in uninterruptible sleep has no event
-				t.Log("the killed daemon was not reaped: " + d.name)
+				t.Errorf("the killed daemon was not reaped: %s", d.name)
 			}
 		}
 		if t.Failed() {
@@ -222,7 +222,7 @@ func (d *daemon) mustEnd(t *testing.T) {
 	select {
 	case <-d.exited:
 	case <-time.After(90 * time.Second): //lint:allow wallclock the old process ends after SERVING and has no event
-		t.Fatalf("the old process did not end after the takeover: %s", d.dump())
+		t.Fatalf("the process did not end: %s", d.dump())
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 
@@ -58,7 +59,40 @@ func checkCSITakeoverFlags(takeover, intree bool, endpoint, handoff string) erro
 			return fmt.Errorf("-takeover needs %s to be an absolute path with no \"..\", \".\" or doubled slash, got %q", p.flag, p.path)
 		}
 	}
+	same, err := sameName(endpoint, handoff)
+	if err != nil {
+		return err
+	}
+	if same {
+		return fmt.Errorf("-endpoint and -handoff-socket name the same file, %s and %s", endpoint, handoff)
+	}
 	return nil
+}
+
+// sameName reports whether two absolute paths name one directory entry, also when a link in the parent path makes the
+// text differ. A parent that does not exist cannot alias another one.
+func sameName(a, b string) (bool, error) {
+	if a == b {
+		return true, nil
+	}
+	if filepath.Base(a) != filepath.Base(b) {
+		return false, nil
+	}
+	da, err := os.Stat(filepath.Dir(a))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	db, err := os.Stat(filepath.Dir(b))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(da, db), nil
 }
 
 // decideCSIStart reports whether the process follows the owner. Without -takeover it asks nothing, so the start is the

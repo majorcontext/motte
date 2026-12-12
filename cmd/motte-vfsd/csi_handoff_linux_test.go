@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -20,134 +21,235 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/transport"
 )
 
-type emptyTransport struct{ transport.Transport }
-
-type emptyExport struct{}
-
-func (emptyExport) Meta() []byte             { return nil }
-func (emptyExport) Items() []lower.GroupItem { return nil }
-func (emptyExport) Rollback() error          { return nil }
-func (emptyExport) Done() error              { return nil }
-
-type nopAdopted struct{}
-
-func (nopAdopted) Start()         {}
-func (nopAdopted) Abandon() error { return nil }
-
-func (emptyTransport) ExportGroup(context.Context) (lower.GroupExport, error) {
-	return emptyExport{}, nil
+type nop struct {
+	transport.Transport
+	inDone, proceed chan struct{}
 }
 
-func (emptyTransport) AdoptGroup(context.Context, []byte, []lower.GroupItem, func(string) (transport.Workspace, error)) (lower.Adopted, map[string]transport.Attachment, error) {
-	return nopAdopted{}, nil, nil
+func (n *nop) Meta() []byte             { return nil }
+func (n *nop) Items() []lower.GroupItem { return nil }
+func (n *nop) Rollback() error          { return nil }
+func (n *nop) Start()                   {}
+func (n *nop) Abandon() error           { return nil }
+func (n *nop) Done() error {
+	if n.inDone != nil {
+		close(n.inDone)
+		<-n.proceed
+	}
+	return nil
+}
+func (n *nop) ExportGroup(context.Context) (lower.GroupExport, error) { return n, nil }
+func (n *nop) AdoptGroup(context.Context, []byte, []lower.GroupItem, func(string) (transport.Workspace, error)) (lower.Adopted, map[string]transport.Attachment, error) {
+	return n, nil, nil
 }
 
-func quietPlugin(dir string) *csi.NodePlugin {
-	return &csi.NodePlugin{DriverName: "d", NodeID: "n", StateDir: dir, Transport: emptyTransport{}, Logger: slog.New(slog.DiscardHandler),
+type handoffRig struct {
+	t                      *testing.T
+	dir, endpoint, handoff string
+	cacheDir               string
+}
+
+func newHandoffRig(t *testing.T) *handoffRig {
+	dir := shortDir(t)
+	return &handoffRig{t: t, dir: dir, endpoint: filepath.Join(dir, "csi.sock"), handoff: filepath.Join(dir, "h.sock"), cacheDir: filepath.Join(dir, "cache")}
+}
+
+func (r *handoffRig) plugin(tr transport.Transport) *csi.NodePlugin {
+	return &csi.NodePlugin{DriverName: "d", NodeID: "n", StateDir: r.dir, Transport: tr, Logger: slog.New(slog.DiscardHandler),
 		UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), AllowedNamespaces: []string{"ns"}}
 }
 
-func TestTheHandoffNameIsPublishedByAColdStartAtOnceAndByAFollowerOnlyAfterTheOldProcessExited(t *testing.T) {
-	t.Parallel()
-	dir := shortDir(t)
-	endpoint, handoff := filepath.Join(dir, "csi.sock"), filepath.Join(dir, "h.sock")
-	probe := func() bool { _, ok := probeTakeover(t.Context(), handoff); return ok }
-	refused := func() bool {
-		c, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: handoff, Net: "unixpacket"})
-		if err == nil {
-			_ = c.Close()
-		}
-		return errors.Is(err, syscall.ECONNREFUSED)
-	}
+func (r *handoffRig) probe() bool { _, ok := probeTakeover(r.t.Context(), r.handoff); return ok }
 
-	ctx1, stop1 := context.WithCancel(t.Context())
-	defer stop1()
-	p1 := quietPlugin(dir)
-	h1, err := newCSIHandoff(handoff, p1.TakeoverServer(nil), stop1)
-	if err != nil {
-		t.Fatal(err)
+func (r *handoffRig) refused() bool {
+	c, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: r.handoff, Net: "unixpacket"})
+	if err == nil {
+		_ = c.Close()
 	}
-	listening := make(chan struct{})
-	p1.Bound = func() error { defer close(listening); return h1.bound(ctx1) }
-	ended1 := make(chan error, 1)
-	go func() { ended1 <- p1.Serve(ctx1, endpoint) }()
-	<-listening
-	if !probe() {
-		t.Fatal("a cold start does not answer at the handoff name once it holds the endpoint")
-	}
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
 
-	ctx2, stop2 := context.WithCancel(t.Context())
-	defer stop2()
-	p2 := quietPlugin(dir)
-	scratch, err := store.NewFollowerScratch(filepath.Join(dir, "cache"))
+func (r *handoffRig) follow(exited <-chan struct{}) *csi.Follow {
+	scratch, err := store.NewFollowerScratch(r.cacheDir)
 	if err != nil {
-		t.Fatal(err)
+		r.t.Fatal(err)
 	}
-	oldExited := make(chan struct{})
-	p2.Follow = &csi.Follow{Scratch: scratch, Report: func(string, time.Duration, error) {}, Exited: func(c context.Context) error {
+	return &csi.Follow{Scratch: scratch, Report: func(string, time.Duration, error) {}, Exited: func(c context.Context) error {
 		select {
-		case <-oldExited:
+		case <-exited:
 			return nil
 		case <-c.Done():
 			return c.Err()
 		}
 	}}
-	h2, err := newCSIHandoff(handoff, p2.TakeoverServer(nil), stop2)
-	if err != nil {
-		t.Fatal(err)
+}
+
+type served struct {
+	h      *csiHandoff
+	ctx    context.Context
+	cancel context.CancelFunc
+	ended  chan error
+	wait   func() error
+	ran    bool
+}
+
+func (r *handoffRig) stage(p *csi.NodePlugin) *served {
+	s := &served{ended: make(chan error, 1)}
+	s.ctx, s.cancel = context.WithCancel(r.t.Context())
+	var err error
+	if s.h, err = newCSIHandoff(r.handoff, p.TakeoverServer(nil), s.cancel); err != nil {
+		r.t.Fatal(err)
 	}
-	published := make(chan struct{})
-	h2.sweep = func() { close(published) }
-	h2.exited = p2.Follow.Exited
-	taken, err := p2.RequestTakeover(ctx2, handoff, endpoint, p2.NewRebuilder())
-	if err != nil || !taken {
+	s.wait = sync.OnceValue(func() error { return <-s.ended })
+	r.t.Cleanup(func() {
+		s.cancel()
+		if s.ran {
+			_ = s.wait()
+		}
+		s.h.stop()
+	})
+	return s
+}
+
+func (r *handoffRig) run(s *served, p *csi.NodePlugin, exited func(context.Context) error) {
+	s.h.exited, s.ran = exited, true
+	listening := make(chan struct{})
+	p.Bound = func() error { defer close(listening); return s.h.bound(s.ctx) }
+	p.Ending = s.h.fence
+	go func() { s.ended <- p.Serve(s.ctx, r.endpoint) }()
+	<-listening
+}
+
+func TestTheHandoffNameIsPublishedByAColdStartAtOnceAndByAFollowerOnlyAfterTheOldProcessExited(t *testing.T) {
+	t.Parallel()
+	r := newHandoffRig(t)
+	gate := &nop{inDone: make(chan struct{}), proceed: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(gate.proceed) })
+	p1 := r.plugin(gate)
+	s1 := r.stage(p1)
+	r.run(s1, p1, nil)
+	if !r.probe() {
+		t.Fatal("a cold start does not answer at the handoff name once it holds the endpoint")
+	}
+	oldExited := make(chan struct{})
+	p2 := r.plugin(&nop{})
+	p2.Follow = r.follow(oldExited)
+	s2 := r.stage(p2)
+	if taken, err := p2.RequestTakeover(s2.ctx, r.handoff, r.endpoint, p2.NewRebuilder()); err != nil || !taken {
 		t.Fatalf("taken %v, error %v", taken, err)
 	}
-	if err := <-ended1; err != nil {
-		t.Fatalf("the old plugin ended with %v after the takeover", err)
+	<-gate.inDone
+	if !r.refused() {
+		release()
+		t.Fatal("the old plugin still accepts at its handoff name when Done runs, so GO did not close the listener first")
 	}
-	if !refused() {
-		t.Fatal("the old plugin still accepts at its handoff name after GO")
+	release()
+	if err := s1.wait(); err != nil {
+		t.Fatalf("the old plugin ended with %v", err)
 	}
-	if _, err := os.Lstat(handoff); err != nil {
-		t.Fatalf("the old plugin removed its handoff name: %v", err)
-	}
-	defer h1.stop()
-	cacheDir := filepath.Join(dir, "cache")
-	third := csiStartEnv{
-		canFollow: func() error { return nil },
-		prove: func() *store.OwnerProof {
-			return store.ProveOwner(cacheDir, func() (int, bool) { return probeTakeover(t.Context(), handoff) })
-		},
-		endpointLive: func() (bool, error) { return csi.EndpointLive(endpoint) },
-		cacheHeld:    func() (bool, error) { return store.NodeCacheHeld(cacheDir) },
-	}
-	err = startCSI(t.Context(), true, third, quietPlugin(dir), cacheDir, nil, func(context.Context) error {
-		t.Error("a third start served between GO and the exit of the old process")
-		return nil
-	})
+	third := csiStartEnv{canFollow: func() error { return nil }, prove: func() *store.OwnerProof {
+		return store.ProveOwner(r.cacheDir, func() (int, bool) { return probeTakeover(t.Context(), r.handoff) })
+	},
+		endpointLive: func() (bool, error) { return csi.EndpointLive(r.endpoint) }, cacheHeld: func() (bool, error) { return store.NodeCacheHeld(r.cacheDir) }}
+	err := startCSI(t.Context(), true, third, r.plugin(&nop{}), r.cacheDir, nil, func(context.Context) error { t.Error("a third start served in the window"); return nil })
 	if err == nil || !strings.Contains(err.Error(), "no takeover server") {
-		t.Fatalf("a third start between GO and the exit of the old process gave %v, want the refusal of a node without a takeover server", err)
+		t.Fatalf("a third start between GO and the exit of the old process gave %v", err)
 	}
-	listening2 := make(chan struct{})
-	p2.Bound = func() error { defer close(listening2); return h2.bound(ctx2) }
-	ended2 := make(chan error, 1)
-	go func() { ended2 <- p2.Serve(ctx2, endpoint) }()
-	<-listening2
-	if !refused() {
+	published := make(chan struct{})
+	s2.h.published = func() { close(published) }
+	r.run(s2, p2, p2.Follow.Exited)
+	if !r.refused() {
 		t.Fatal("the follower accepts at the handoff name before the old process exited")
 	}
 	close(oldExited)
 	<-published
-	if !probe() {
+	if !r.probe() {
 		t.Fatal("the follower does not answer at the handoff name after the old process exited")
 	}
-	stop2()
-	if err := <-ended2; err != nil {
-		t.Fatalf("the follower ended with %v", err)
+}
+
+func TestAFollowerThatEndsBeforeTheOldProcessExitedNeverRenamesOverTheNameOfALaterProcess(t *testing.T) {
+	t.Parallel()
+	r := newHandoffRig(t)
+	p1 := r.plugin(&nop{})
+	s1 := r.stage(p1)
+	r.run(s1, p1, nil)
+	oldExited := make(chan struct{})
+	p2 := r.plugin(&nop{})
+	p2.Follow = r.follow(oldExited)
+	s2 := r.stage(p2)
+	if taken, err := p2.RequestTakeover(s2.ctx, r.handoff, r.endpoint, p2.NewRebuilder()); err != nil || !taken {
+		t.Fatalf("taken %v, error %v", taken, err)
 	}
-	h2.stop()
-	if !refused() {
-		t.Fatal("a plugin that ended still accepts at the handoff name")
+	_ = s1.wait()
+	r.run(s2, p2, p2.Follow.Exited)
+	s2.cancel()
+	_ = s2.wait()
+	select {
+	case <-s2.h.fenced:
+	default:
+		t.Fatal("Serve returned and gave the node up while the follower could still publish")
+	}
+	p3 := r.plugin(&nop{})
+	s3 := r.stage(p3)
+	r.run(s3, p3, nil)
+	was, err := os.Stat(r.handoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(oldExited)
+	s2.h.stop()
+	if now, err := os.Stat(r.handoff); err != nil || !os.SameFile(was, now) || !r.probe() {
+		t.Fatalf("the ended follower replaced the name of the process that serves: %v", err)
+	}
+}
+
+func TestAHandoffNameThatAProcessServesOrAnotherUserOwnsIsNotReplaced(t *testing.T) {
+	t.Parallel()
+	dir := shortDir(t)
+	path := filepath.Join(dir, "h.sock")
+	if err := guardName(path); err != nil {
+		t.Fatalf("a name that is not there is refused: %v", err)
+	}
+	ln, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: path, Net: "unixpacket"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.SetUnlinkOnClose(false)
+	if err := guardName(path); err == nil || !strings.Contains(err.Error(), "serves") {
+		t.Fatalf("a live socket is replaceable: %v", err)
+	}
+	_ = ln.Close()
+	if err := guardName(path); err != nil {
+		t.Fatalf("a stale socket of this user is refused: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := guardName(path); err == nil {
+		t.Fatal("a plain file is replaceable")
+	}
+}
+
+func TestAHandoffSocketThatNamesTheEndpointIsRefusedAtTheFlagsAlsoThroughAParentLink(t *testing.T) {
+	t.Parallel()
+	dir := shortDir(t)
+	real := filepath.Join(dir, "real")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	for name, handoff := range map[string]string{"the same text": filepath.Join(real, "s"), "a parent link": filepath.Join(dir, "alias", "s")} {
+		if err := checkCSITakeoverFlags(true, true, filepath.Join(real, "s"), handoff); err == nil || !strings.Contains(err.Error(), "same file") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := checkCSITakeoverFlags(true, true, filepath.Join(real, "s"), filepath.Join(real, "h")); err != nil {
+		t.Errorf("two files of one directory: %v", err)
 	}
 }

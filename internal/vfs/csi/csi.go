@@ -79,6 +79,9 @@ type NodePlugin struct {
 	// Bound runs once in Serve, when the plugin holds the endpoint and the cache and before it accepts a call: a
 	// takeover server that opens here never answers a plugin that could not serve. An error ends Serve with it.
 	Bound func() error
+	// Ending runs once when Serve starts to end for any reason, before it gives the endpoint or the cache up, so a
+	// caller that publishes a name for the node stops publishing while this process still owns the node.
+	Ending func()
 	// mu guards vols, ctlOwners and reposPods. It is never held across a mount, a scan of mountinfo or a delete.
 	mu        sync.Mutex
 	vols      map[string]*volume
@@ -101,6 +104,8 @@ type NodePlugin struct {
 	connTimeout time.Duration
 	// fol is the state of the follower cache; follow.go describes it.
 	fol followState
+	// ending makes Ending run once.
+	ending sync.Once
 }
 
 type volume struct {
@@ -346,7 +351,7 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		p.socket = filepath.Clean(socket)
 	}
 	p.mu.Unlock()
-	go func() { <-ctx.Done(); p.awaitExports(); s.Stop() }()
+	go func() { <-ctx.Done(); p.fence(); p.awaitExports(); s.Stop() }()
 	sweep := p.SweepCache
 	if sweep == nil {
 		sweep = p.sweepCache
@@ -379,7 +384,18 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 			return err
 		}
 	}
-	return s.Serve(pl)
+	err = s.Serve(pl)
+	// A completed takeover ends the context while Bound may not have returned, so Stop can run before grpc serves.
+	if errors.Is(err, grpc.ErrServerStopped) && ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+func (p *NodePlugin) fence() {
+	if p.Ending != nil {
+		p.ending.Do(p.Ending)
+	}
 }
 
 func (p *NodePlugin) GetPluginInfo(context.Context, *csi.GetPluginInfoRequest) (*csi.GetPluginInfoResponse, error) {
