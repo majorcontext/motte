@@ -27,6 +27,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/ctlhost"
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/sockguard"
+	"go.majorcontext.com/motte/internal/vfs/store"
 	volattr "go.majorcontext.com/motte/volume"
 )
 
@@ -833,5 +834,28 @@ func TestTheEndpointIsLiveOnlyWhereAProcessAnswers(t *testing.T) {
 	must(t, os.WriteFile(file, nil, 0o600))
 	if _, err := EndpointLive(file); err == nil {
 		t.Fatal("a file that is no socket answered no error")
+	}
+}
+
+func TestEndingRunsOnceWhileThePluginStillHoldsTheCacheAndTheEndpoint(t *testing.T) {
+	t.Parallel()
+	p, _, _ := newPlugin(t)
+	sock := filepath.Join(p.StateDir, "s.sock")
+	runs, held, live := 0, false, false
+	p.Ending = func() {
+		runs++
+		held, _ = store.NodeCacheHeld(filepath.Join(p.StateDir, "cache"))
+		live, _ = EndpointLive(sock)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := servePluginCtx(ctx, t, p, "d", sock, func() {})
+	conn := clientTo(t, sock, nil)
+	if _, err := nameOn(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	<-done
+	if runs != 1 || !held || !live {
+		t.Fatalf("Ending ran %d times, with the cache held %v and the endpoint live %v", runs, held, live)
 	}
 }

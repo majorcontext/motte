@@ -132,41 +132,20 @@ func runCSI(ctx context.Context, args []string) error {
 		endpointLive: func() (bool, error) { return csi.EndpointLive(*endpoint) },
 		cacheHeld:    func() (bool, error) { return store.NodeCacheHeld(cacheDir) },
 	}
-	request := func(ctx context.Context, b *boundOwner) (bool, error) {
-		return p.RequestTakeover(ctx, handoff, *endpoint, p.NewRebuilder(), lower.WithGroupPeer(ownerCheck(cacheDir, store.ProveOwnerOf, b)))
+	wire, err := wireCSITakeover(ctx, csiTakeoverEnv{
+		p: p, logger: logger, takeover: *takeover, state: *state, ident: ident, handoff: handoff,
+		endpoint: *endpoint, cacheDir: cacheDir, stopPlugin: stopPlugin,
+	})
+	if err != nil {
+		return err
 	}
-	var handoffSrv *csiHandoff
-	if *takeover {
-		var herr error
-		taken := func() {
-			if holdStep != nil {
-				holdStep(ctx, "taken")
-			}
-			stopPlugin()
-		}
-		gs := p.TakeoverServer(func(format string, args ...any) { logger.Warn(fmt.Sprintf(format, args...)) })
-		gs.BeforeGO = func() error {
-			if err := markSuperseded(*state, ident); err != nil {
-				return fmt.Errorf("record the takeover before GO: %w", err)
-			}
-			return nil
-		}
-		gs.OnRollback = func() { unmarkSuperseded(*state, ident) }
-		if handoffSrv, herr = newCSIHandoff(handoff, gs, taken); herr != nil {
-			return herr
-		}
-		defer handoffSrv.stop()
-		p.Bound = func() error { return handoffSrv.bound(ctx) }
-		p.Ending = handoffSrv.fence
-	}
+	defer wire.stop()
 	serve := func(sctx context.Context, predecessor int) error {
 		logger.Info("serving", "driver", *driver, "endpoint", *endpoint)
-		if handoffSrv != nil && p.Follow != nil {
-			handoffSrv.exited, handoffSrv.predecessor = p.Follow.Exited, predecessor
-		}
+		wire.serving(predecessor)
 		return p.Serve(sctx, *endpoint)
 	}
-	return startCSI(pluginCtx, *takeover, env, p, cacheDir, request, serve)
+	return startCSI(pluginCtx, *takeover, env, p, cacheDir, wire.request, serve)
 }
 
 // holdStep is nil in every build except the one of the end-to-end tests (tag e2ehook). It is called at each step of the

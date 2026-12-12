@@ -5,6 +5,7 @@ package csi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -413,4 +414,29 @@ func (p *NodePlugin) endServe(stop context.CancelFunc, workers *sync.WaitGroup, 
 		p.closeHosts()
 	}
 	release()
+}
+
+// closeHosts closes the host of every workspace volume without unlinking a path, after Done: the new process serves the
+// control sockets, and the old process must give the node cache up so that the new process can promote. The plugin
+// keeps its volumes; it is frozen and ends.
+func (p *NodePlugin) closeHosts() {
+	p.mu.Lock()
+	var hs []*ctlhost.Host
+	for _, v := range p.vols {
+		if v.lay != nil && v.lay.host != nil {
+			hs = append(hs, v.lay.host)
+		}
+	}
+	p.mu.Unlock()
+	for _, h := range hs {
+		h.Handover(true)
+		h.Stop()
+		h.Close()
+	}
+}
+
+func (p *NodePlugin) logf(format string, args ...any) {
+	if p.Logger != nil {
+		p.Logger.Warn(fmt.Sprintf(format, args...))
+	}
 }
