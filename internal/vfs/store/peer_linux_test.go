@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -114,5 +115,21 @@ func TestAProofRefusesAHandleOnAProcessThatEnded(t *testing.T) {
 	if p := store.ProveOwnerOf(dir, os.Getpid(), fd); p != nil {
 		p.Close()
 		t.Fatal("a handle on a process that ended proved the owner")
+	}
+}
+
+func TestAProcessThatAnswersButHoldsNoLockIsRefusedWithTheReasonAndTheHolders(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "seg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	proof, why := store.ProveOwnerWhy(dir, func() (int, bool) { return os.Getpid(), true })
+	if proof != nil {
+		proof.Close()
+		t.Fatal("a process that holds no lock gave a proof")
+	}
+	if !strings.Contains(why, "not among the holders []") {
+		t.Fatalf("the refusal says %q, want the holders it saw", why)
 	}
 }

@@ -109,7 +109,7 @@ func runCSI(ctx context.Context, args []string) error {
 	env := csiStartEnv{
 		canFollow: store.CanFollow,
 		prove: func() *store.OwnerProof {
-			return store.ProveOwner(cacheDir, func() (int, bool) { return probeTakeover(ctx, handoff) })
+			return proveLogged(cacheDir, func() (int, bool) { return probeTakeover(ctx, handoff) })
 		},
 		endpointLive: func() (bool, error) { return csi.EndpointLive(*endpoint) },
 		cacheHeld:    func() (bool, error) { return store.NodeCacheHeld(cacheDir) },
@@ -251,6 +251,14 @@ func newLowerFollowing(ctx context.Context, cfg lower.Config, takeover bool, e f
 	return v, proof, nil
 }
 
+func proveLogged(dir string, probe func() (int, bool)) *store.OwnerProof {
+	p, why := store.ProveOwnerWhy(dir, probe)
+	if p == nil && why != "" {
+		logger.Warn("a process answers at the handoff socket as a takeover server, but it is not proved to own the node cache, so no follower is made", "reason", why)
+	}
+	return p
+}
+
 func logPromote(outcome string, waited time.Duration, err error) {
 	attrs := []any{"outcome", outcome, "wait_ms", waited.Milliseconds()}
 	if err != nil {
@@ -322,7 +330,7 @@ func runMount(ctx context.Context, args []string) error {
 	cfg := lower.Config{Telemetry: tl, Store: st, CacheDir: *cacheDir, UpperDir: *upper, Base: sha, UID: uint32(*uid), GID: uint32(*gid), NoOpen: *noOpen, Bridge: *bridge}
 	env := followEnv{scratch: store.NewFollowerScratch, open: lower.New,
 		prove: func(dir string) *store.OwnerProof {
-			return store.ProveOwner(dir, func() (int, bool) { return probeTakeover(ctx, iopts.handoffSock) })
+			return proveLogged(dir, func() (int, bool) { return probeTakeover(ctx, iopts.handoffSock) })
 		}}
 	v, proof, err := newLowerFollowing(ctx, cfg, *takeover && *intree, env)
 	if err != nil {
