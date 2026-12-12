@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -27,6 +28,8 @@ const (
 
 type goHook struct{}
 
+var instanceName = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
 var (
 	ErrTakeoverRefused = errors.New("vfs: the serving process refused the takeover")
 	ErrTakeoverFailed  = errors.New("vfs: the takeover failed")
@@ -41,6 +44,9 @@ type Hello struct {
 	MaxWrite     int  `json:"max_write"`
 	PageSize     int  `json:"page_size"`
 	Listener     bool `json:"listener,omitempty"`
+	// Instance asks the old process to send its whoami instance with GO. The server clears it before it compares the rest,
+	// and a decoder that does not know it ignores it, so an old server sends none.
+	Instance bool `json:"instance,omitempty"`
 }
 
 // NewHello describes this build.
@@ -85,6 +91,14 @@ type Control interface {
 	Quiesce(ctx context.Context) error
 	Resume()
 	Release()
+}
+
+// Instancer is a Control that also names the whoami instance of its control server. A new process that asks gets it with
+// GO, so that a client that bound the instance reconnects to the same logical daemon; SetInstance runs before the new
+// process serves.
+type Instancer interface {
+	Instance() string
+	SetInstance(id string) bool
 }
 
 func (s *TakeoverServer) step(name string) {
@@ -136,8 +150,8 @@ func (s *TakeoverServer) once(ctx context.Context, c *net.UnixConn) bool {
 	}
 	var h Hello
 	err = json.Unmarshal(msg, &h)
-	wantListener := h.Listener
-	h.Listener = false
+	wantListener, wantInstance := h.Listener, h.Instance
+	h.Listener, h.Instance = false, false
 	if err != nil || h != s.Hello {
 		s.logf("takeover refused: hello %q, want %+v", msg, s.Hello)
 		_, _ = c.Write([]byte("REFUSE"))
@@ -196,7 +210,11 @@ func (s *TakeoverServer) once(ctx context.Context, c *net.UnixConn) bool {
 			return s.rollbackControl(c, e, "quiesce", qerr, true)
 		}
 	}
-	if _, err := c.Write([]byte("GO")); err != nil {
+	goMsg := "GO"
+	if in, ok := s.Control.(Instancer); ok && wantInstance {
+		goMsg += " " + in.Instance()
+	}
+	if _, err := c.Write([]byte(goMsg)); err != nil {
 		return s.rollbackControl(c, e, "go", err, quiesced)
 	}
 	s.step("go")
@@ -257,10 +275,11 @@ func bindTakeover(name string) (*net.UnixListener, error) {
 }
 
 type takeoverOptions struct {
-	offer   func(*os.File, string)
-	adopted func() bool
-	peer    int
-	gone    func() bool
+	offer    func(*os.File, string)
+	adopted  func() bool
+	instance func(id string) error
+	peer     int
+	gone     func() bool
 }
 
 // TakeoverOption changes what RequestTakeover asks for.
@@ -273,6 +292,14 @@ type TakeoverOption func(*takeoverOptions)
 // only then, and serves on it as before when adopted is false.
 func WithControl(offer func(f *os.File, path string), adopted func() bool) TakeoverOption {
 	return func(o *takeoverOptions) { o.offer, o.adopted = offer, adopted }
+}
+
+// WithInstance asks the old process for the whoami instance of its control server. set runs with it after GO and before
+// the new process serves, only when the old process sent 32 lowercase hexadecimal digits, and an error of set fails the
+// takeover. Any other text after GO fails the takeover, and an old process that sends none leaves the new process with an
+// instance of its own.
+func WithInstance(set func(id string) error) TakeoverOption {
+	return func(o *takeoverOptions) { o.instance = set }
 }
 
 // WithPeer makes RequestTakeover check the process id and the user of the peer on the connection that it opens, before
@@ -332,7 +359,7 @@ func RequestTakeover(ctx context.Context, path string, hello Hello, adopt func(d
 	for _, f := range opts {
 		f(&o)
 	}
-	hello.Listener = o.offer != nil
+	hello.Listener, hello.Instance = o.offer != nil, o.instance != nil
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unixpacket", path)
 	if err != nil {
@@ -405,16 +432,25 @@ func RequestTakeover(ctx context.Context, path string, hello Hello, adopt func(d
 	if _, err := c.Write([]byte(ready)); err != nil {
 		return false, errors.Join(err, a.Abandon())
 	}
-	return awaitGo(ctx, c, a, nil)
+	return awaitGo(ctx, c, a, nil, o.instance)
 }
 
 // awaitGo is the end of a takeover on the side of the new process: it waits for GO, answers SERVING and starts the
 // adopted server. The old process that died shows as a connection that ends where GO should come, and the new
 // process then serves.
-func awaitGo(ctx context.Context, c *net.UnixConn, a Adopted, onGo func()) (bool, error) {
+func awaitGo(ctx context.Context, c *net.UnixConn, a Adopted, onGo func(), setInstance func(string) error) (bool, error) {
 	msg, err := readMsg(c)
+	id, withID := strings.CutPrefix(string(msg), "GO ")
+	if withID && (setInstance == nil || !instanceName.MatchString(id)) {
+		return false, errors.Join(fmt.Errorf("%w: %q after GO", ErrTakeoverFailed, id), a.Abandon())
+	}
 	switch {
-	case err == nil && string(msg) == "GO":
+	case err == nil && (string(msg) == "GO" || withID):
+		if withID {
+			if err := setInstance(id); err != nil {
+				return false, errors.Join(fmt.Errorf("%w: %v", ErrTakeoverFailed, err), a.Abandon())
+			}
+		}
 		if onGo != nil {
 			onGo()
 		}

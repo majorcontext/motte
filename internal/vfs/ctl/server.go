@@ -253,8 +253,12 @@ func readLine(r *bufio.Reader, max int) (line []byte, tooLong bool, err error) {
 func (s *Server) Instance() string { return s.instanceID() }
 
 // SetInstance gives the server the instance of the server that it replaces, so that a client that bound it keeps
-// talking to the same logical daemon after a handoff. It has no effect after the first call of Instance.
-func (s *Server) SetInstance(id string) { s.instanceOnce.Do(func() { s.instance = id }) }
+// talking to the same logical daemon after a handoff. It reports whether the server now has that instance: it does not
+// after the first call of Instance drew another one.
+func (s *Server) SetInstance(id string) bool {
+	s.instanceOnce.Do(func() { s.instance = id })
+	return s.instance == id
+}
 
 func (s *Server) instanceID() string {
 	s.instanceOnce.Do(func() {

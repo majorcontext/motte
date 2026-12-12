@@ -92,11 +92,20 @@ func startIntree(ctx context.Context, v *lower.VFS, o intreeOpts, takeover bool,
 			var passed *os.File
 			var passedPath string
 			var kept bool
+			opts := []lower.TakeoverOption{lower.WithControl(func(f *os.File, p string) { passed, passedPath = f, p }, func() bool { return kept }), lower.WithPeer(o.peer, o.gone)}
+			if in, ok := control.(lower.Instancer); ok {
+				opts = append(opts, lower.WithInstance(func(id string) error {
+					if !in.SetInstance(id) {
+						return errors.New("the control server already has an instance of its own")
+					}
+					return nil
+				}))
+			}
 			return lower.RequestTakeover(ctx, path, lower.NewHello(), func(dev, log *os.File, state []byte) (lower.Adopted, error) {
 				a, k, err := adopt(dev, log, state, passed, passedPath)
 				kept = k
 				return a, err
-			}, lower.WithControl(func(f *os.File, p string) { passed, passedPath = f, p }, func() bool { return kept }), lower.WithPeer(o.peer, o.gone))
+			}, opts...)
 		},
 		preReplay: lower.PreReplayLog,
 		adopt: func(ctx context.Context, dev, log *os.File, state []byte, pre *lower.PreReplay) (mounted, error) {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -436,15 +437,26 @@ func TestTwoDaemonsOfTheSameBuildHandTheControlListenerOnWithoutAGap(t *testing.
 	first.mustLog(t, "mounted")
 	r.readable(t)
 	ino := r.inode(t)
+	bound, err := r.instance()
+	mustf(t, err, "the first daemon")
+	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(bound) {
+		t.Fatalf("the first daemon named the instance %q, want 32 lowercase hex digits", bound)
+	}
 	p := r.probe(t)
 	second, passed := r.takeOver(t, first, bin, p)
 	if !passed {
 		t.Fatal("a daemon of the same build did not pass the control listener")
 	}
 	ino = r.wantInode(t, ino, passed)
+	if got, err := r.instance(); err != nil || got != bound {
+		t.Fatalf("whoami after the takeover named %q, want %q (%v)", got, bound, err)
+	}
 	_, passed = r.takeOver(t, second, bin, p)
 	if !passed {
 		t.Fatal("the second hop of the same build did not pass the control listener")
+	}
+	if got, err := r.instance(); err != nil || got != bound {
+		t.Fatalf("whoami after the second takeover named %q, want %q (%v)", got, bound, err)
 	}
 	p.stop()
 	if got := r.wantInode(t, ino, passed); p.fails.Load() != 0 {

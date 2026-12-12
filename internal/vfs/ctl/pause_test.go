@@ -310,7 +310,12 @@ func TestAServerThatTookTheInstanceOfItsPredecessorReportsIt(t *testing.T) {
 	t.Parallel()
 	l, path := listenAt(t)
 	srv := &ctl.Server{ID: "w"}
-	srv.SetInstance("0123456789abcdef0123456789abcdef")
+	if drawn := (&ctl.Server{}); drawn.Instance() == "" || drawn.SetInstance("0123456789abcdef0123456789abcdef") {
+		t.Fatal("a server that drew its instance took another one")
+	}
+	if !srv.SetInstance("0123456789abcdef0123456789abcdef") {
+		t.Fatal("a server with no instance refused one")
+	}
 	serveWith(t, srv, l)
 	c := dial(t, path)
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))

@@ -148,6 +148,10 @@ func (p *ctlPass) Dup() (fd int, err error) {
 }
 
 func (p *ctlPass) Path() string { return p.path }
+
+func (p *ctlPass) Instance() string { return p.srv.Instance() }
+
+func (p *ctlPass) SetInstance(id string) bool { return p.srv.SetInstance(id) }
 func (p *ctlPass) Quiesce(ctx context.Context) error {
 	p.srv.Pause()
 	return p.srv.Park(ctx)

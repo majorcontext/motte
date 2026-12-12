@@ -19,6 +19,7 @@ type fakeControl struct {
 	ln         *net.UnixListener
 	calls      chan string
 	quiesceErr error
+	inst       string
 }
 
 func (f *fakeControl) note(s string) { f.calls <- s }
@@ -38,8 +39,10 @@ func (f *fakeControl) Quiesce(context.Context) error {
 	f.note("quiesce")
 	return f.quiesceErr
 }
-func (f *fakeControl) Resume()  { f.note("resume") }
-func (f *fakeControl) Release() { f.note("release") }
+func (f *fakeControl) Instance() string        { return f.inst }
+func (f *fakeControl) SetInstance(string) bool { return true }
+func (f *fakeControl) Resume()                 { f.note("resume") }
+func (f *fakeControl) Release()                { f.note("release") }
 func (f *fakeControl) seen(n int) []string {
 	var got []string
 	for len(got) < n {
@@ -223,6 +226,52 @@ func TestATakeoverRequestFromAPeerThatIsNotTheProvedProcessFailsBeforeAnyDrain(t
 			taken, err := RequestTakeover(t.Context(), sock, NewHello(), adoptWith(&fakeAdopted{}), WithPeer(c.pid, func() bool { return c.gone }))
 			if taken || !errors.Is(err, ErrTakeoverFailed) {
 				t.Fatalf("taken %v, error %v, want a failure before the HELLO", taken, err)
+			}
+		})
+	}
+}
+
+func TestTheInstanceOfTheOldProcessReachesTheNewOneAfterGOBeforeItServesAndOnlyWhenItIsWellFormed(t *testing.T) {
+	t.Parallel()
+	const id = "0123456789abcdef0123456789abcdef"
+	for _, c := range []struct {
+		name, inst  string
+		server, ask bool
+		want        string
+		taken       bool
+		keep        bool
+		old         []string
+	}{
+		{"both sides", id, true, true, id, true, false, nil},
+		{"a client that does not ask", id, true, false, "", true, false, nil},
+		{"a server of an older build", id, false, true, "", true, false, nil},
+		{"upper case digits", "0123456789ABCDEF0123456789ABCDEF", true, true, "", false, false, nil},
+		{"too short", "0123", true, true, "", false, false, nil},
+		{"malformed while the new process keeps the listener", "0123", true, true, "", false, true, []string{"dup", "quiesce", "resume"}},
+		{"no instance", "", true, true, "", false, false, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			sock, _, ctl := controlRig(t, c.server)
+			ctl.inst = c.inst
+			a := &fakeAdopted{}
+			var got string
+			var started bool
+			opts := []TakeoverOption{}
+			if c.ask {
+				opts = append(opts, WithInstance(func(v string) error { got, started = v, a.started; return nil }))
+			}
+			if c.keep {
+				opts = append(opts, WithControl(func(*os.File, string) {}, func() bool { return true }))
+			}
+			taken, err := RequestTakeover(t.Context(), sock, NewHello(), adoptWith(a), opts...)
+			if taken != c.taken || (err == nil) != c.taken || got != c.want || started || a.abandoned == c.taken {
+				t.Fatalf("taken %v, err %v, instance %q, started at set %v, abandoned %v", taken, err, got, started, a.abandoned)
+			}
+			if c.old != nil {
+				if seen := ctl.seen(len(c.old)); !slices.Equal(seen, c.old) || a.started {
+					t.Fatalf("the old process called %v and the new one started %v, want %v and no start", seen, a.started, c.old)
+				}
 			}
 		})
 	}
