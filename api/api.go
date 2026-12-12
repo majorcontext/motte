@@ -18,6 +18,7 @@ const (
 	CodeSmallFull          Code = "vcs_small_full"
 	CodeSmallRefused       Code = "vcs_small_refused"
 	CodeSmallExpired       Code = "vcs_small_expired"
+	CodeSmallEpoch         Code = "vcs_small_epoch"
 	CodeObjectInvalid      Code = "vcs_object_invalid"
 	CodeObjectTooLarge     Code = "vcs_object_too_large"
 	CodeRepoForbidden      Code = "vcs_repo_forbidden"
@@ -65,6 +66,7 @@ var statuses = map[Code]int{
 	CodeSmallFull:          http.StatusServiceUnavailable,
 	CodeSmallRefused:       http.StatusConflict,
 	CodeSmallExpired:       http.StatusGone,
+	CodeSmallEpoch:         http.StatusBadRequest,
 	CodeObjectInvalid:      http.StatusBadRequest,
 	CodeObjectTooLarge:     http.StatusRequestEntityTooLarge,
 	CodeRepoForbidden:      http.StatusForbidden,

@@ -151,7 +151,7 @@ func TestSmallCommitRefusesBadInputWithoutADecision(t *testing.T) {
 	digest := c2.request("bad3", 1, 0, opOne)
 	digest.Digest = hex.EncodeToString(bytes.Repeat([]byte{1}, 32))
 	e.want(post(digest), 400, "vcs_object_invalid")
-	e.want(post(c2.request("bad4", 2, 0, opOne)), 400, "vcs_object_invalid")
+	e.want(post(c2.request("bad4", 2, 0, opOne)), 400, "vcs_small_epoch")
 	e.want(post(c2.request("bad5", 1, 0, opTwo)), 400, "vcs_object_invalid")
 
 	big := &smallChain{}
