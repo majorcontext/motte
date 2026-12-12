@@ -17,6 +17,7 @@ import (
 
 	"go.majorcontext.com/motte/internal/vfs/csi"
 	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/stage"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/transport"
 )
@@ -151,7 +152,7 @@ func TestTheHandoffNameIsPublishedByAColdStartAtOnceAndByAFollowerOnlyAfterTheOl
 		return store.ProveOwner(r.cacheDir, func() (int, bool) { return probeTakeover(t.Context(), r.handoff) })
 	},
 		endpointLive: func() (bool, error) { return csi.EndpointLive(r.endpoint) }, cacheHeld: func() (bool, error) { return store.NodeCacheHeld(r.cacheDir) }}
-	err := startCSI(t.Context(), true, third, r.plugin(&nop{}), r.cacheDir, nil, func(context.Context) error { t.Error("a third start served in the window"); return nil })
+	err := startCSI(t.Context(), true, third, r.plugin(&nop{}), r.cacheDir, nil, func(context.Context, int) error { t.Error("a third start served in the window"); return nil })
 	if err == nil || !strings.Contains(err.Error(), "no takeover server") {
 		t.Fatalf("a third start between GO and the exit of the old process gave %v", err)
 	}
@@ -204,33 +205,125 @@ func TestAFollowerThatEndsBeforeTheOldProcessExitedNeverRenamesOverTheNameOfALat
 	}
 }
 
-func TestAHandoffNameThatAProcessServesOrAnotherUserOwnsIsNotReplaced(t *testing.T) {
+func TestAHandoffNameIsReplacedOnlyWhenItIsMissingOrAStaleSocketOfThisUser(t *testing.T) {
 	t.Parallel()
-	dir := shortDir(t)
-	path := filepath.Join(dir, "h.sock")
-	if err := guardName(path); err != nil {
+	r := newHandoffRig(t)
+	s := r.stage(r.plugin(&nop{}))
+	check := func() error { return s.h.st.CheckTarget(stage.ParentOf(r.handoff), "unixpacket", os.Getuid()) }
+	if err := check(); err != nil {
 		t.Fatalf("a name that is not there is refused: %v", err)
 	}
-	ln, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: path, Net: "unixpacket"})
+	ln, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: r.handoff, Net: "unixpacket"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ln.SetUnlinkOnClose(false)
-	if err := guardName(path); err == nil || !strings.Contains(err.Error(), "serves") {
+	if err := check(); err == nil || !strings.Contains(err.Error(), "serves") {
 		t.Fatalf("a live socket is replaceable: %v", err)
 	}
 	_ = ln.Close()
-	if err := guardName(path); err != nil {
+	if err := check(); err != nil {
 		t.Fatalf("a stale socket of this user is refused: %v", err)
 	}
-	if err := os.Remove(path); err != nil {
+	if err := errors.Join(os.Remove(r.handoff), os.WriteFile(r.handoff, nil, 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := guardName(path); err == nil {
+	if err := check(); err == nil {
 		t.Fatal("a plain file is replaceable")
+	}
+}
+
+func TestACommitIsRefusedWhenTheConfiguredParentNoLongerIsTheDirectoryOfTheStage(t *testing.T) {
+	t.Parallel()
+	dir := shortDir(t)
+	real1, real2, link := filepath.Join(dir, "r1"), filepath.Join(dir, "r2"), filepath.Join(dir, "l")
+	if err := errors.Join(os.Mkdir(real1, 0o700), os.Mkdir(real2, 0o700), os.Symlink(real1, link)); err != nil {
+		t.Fatal(err)
+	}
+	h, err := newCSIHandoff(filepath.Join(link, "h.sock"), &lower.GroupServer{}, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.stop)
+	if err := errors.Join(os.Remove(link), os.Symlink(real2, link)); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.commit(); err == nil || !strings.Contains(err.Error(), "no longer") {
+		t.Fatalf("the commit after the parent link moved gave %v", err)
+	}
+	for _, d := range []string{real1, real2} {
+		if _, err := os.Lstat(filepath.Join(d, "h.sock")); err == nil {
+			t.Fatalf("the refused commit published a name in %s", d)
+		}
+	}
+}
+
+func TestTheEndOfThePluginBeforeAndDuringTheOpenOfTheServerLeavesNothingRunning(t *testing.T) {
+	t.Parallel()
+	r := newHandoffRig(t)
+	before := r.stage(r.plugin(&nop{}))
+	before.h.exited = func(context.Context) error { t.Error("the waiter ran after the end"); return nil }
+	before.h.fence()
+	if err := before.h.bound(before.ctx); err == nil {
+		t.Fatal("the server opened after the end of the plugin")
+	}
+	before.h.stop()
+	if _, err := os.Lstat(r.handoff); err == nil {
+		t.Fatal("a name was published after the end of the plugin")
+	}
+	during := r.stage(r.plugin(&nop{}))
+	inside, release, fenceDone, bound := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	during.h.published = func() { close(inside); <-release }
+	go func() { bound <- during.h.bound(during.ctx) }()
+	<-inside
+	go func() { during.h.fence(); close(fenceDone) }()
+	select {
+	case <-fenceDone:
+		t.Fatal("the end of the plugin overtook the open of the server")
+	default:
+	}
+	close(release)
+	if err := <-bound; err != nil {
+		t.Fatal(err)
+	}
+	<-fenceDone
+	during.h.stop()
+	select {
+	case <-during.h.done:
+	default:
+		t.Fatal("the server goroutine outlived stop")
+	}
+}
+
+func TestAFatalAcceptErrorFencesThePublicationBeforeTheListenerCloses(t *testing.T) {
+	t.Parallel()
+	r := newHandoffRig(t)
+	p1 := r.plugin(&nop{})
+	s1 := r.stage(p1)
+	r.run(s1, p1, nil)
+	oldExited := make(chan struct{})
+	p2 := r.plugin(&nop{})
+	p2.Follow = r.follow(oldExited)
+	s2 := r.stage(p2)
+	if taken, err := p2.RequestTakeover(s2.ctx, r.handoff, r.endpoint, p2.NewRebuilder()); err != nil || !taken {
+		t.Fatalf("taken %v, error %v", taken, err)
+	}
+	_ = s1.wait()
+	r.run(s2, p2, p2.Follow.Exited)
+	was, err := os.Stat(r.handoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.h.srv.OnFatal()
+	select {
+	case <-s2.h.fenced:
+	default:
+		t.Fatal("OnFatal does not fence the publication")
+	}
+	close(oldExited)
+	s2.h.stop()
+	if now, err := os.Stat(r.handoff); err != nil || !os.SameFile(was, now) {
+		t.Fatalf("a follower whose server died published its name: %v", err)
 	}
 }
 

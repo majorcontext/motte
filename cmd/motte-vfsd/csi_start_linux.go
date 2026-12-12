@@ -143,6 +143,15 @@ func (b *boundOwner) exited(ctx context.Context) error {
 	return p.Exited(ctx)
 }
 
+func (b *boundOwner) pid() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.p == nil {
+		return 0
+	}
+	return b.p.PID
+}
+
 func (b *boundOwner) close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -169,13 +178,13 @@ func ownerCheck(cacheDir string, prove func(dir string, pid, pidfd int) *store.O
 // the old plugin refused or that did not take ends the start with an error and never reaches serve, because a process
 // that followed must not serve half-followed: the container restarts and the next start decides again. The error
 // carries the reason and the caller logs it once.
-func startCSI(ctx context.Context, takeover bool, e csiStartEnv, p *csi.NodePlugin, cacheDir string, request func(context.Context, *boundOwner) (bool, error), serve func(context.Context) error) error {
+func startCSI(ctx context.Context, takeover bool, e csiStartEnv, p *csi.NodePlugin, cacheDir string, request func(context.Context, *boundOwner) (bool, error), serve func(context.Context, int) error) error {
 	follow, err := decideCSIStart(takeover, e)
 	if err != nil {
 		return err
 	}
 	if !follow {
-		return serve(ctx)
+		return serve(ctx, 0)
 	}
 	scratch, err := store.NewFollowerScratch(cacheDir)
 	if err != nil {
@@ -192,5 +201,5 @@ func startCSI(ctx context.Context, takeover bool, e csiStartEnv, p *csi.NodePlug
 		}
 		return fmt.Errorf("takeover: %w", err)
 	}
-	return serve(ctx)
+	return serve(ctx, b.pid())
 }

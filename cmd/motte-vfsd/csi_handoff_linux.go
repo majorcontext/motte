@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"sync"
-	"syscall"
 
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/stage"
@@ -31,15 +30,24 @@ type csiHandoff struct {
 	published func()
 	taken     func()
 	exited    func(context.Context) error
+	// predecessor is the pid of the proven old plugin, or 0 for a cold start; the waiting log line names it.
+	predecessor int
 
+	mu         sync.Mutex
+	state      int
 	cancelWait context.CancelFunc
 	cancelSrv  context.CancelFunc
 	done       chan struct{}
 	wg         sync.WaitGroup
 	cm         *committer
 	fenced     chan struct{}
-	fence1     sync.Once
 }
+
+const (
+	handoffNone = iota
+	handoffBound
+	handoffFenced
+)
 
 func sweepCSIHandoff(sock string) {
 	so := stageOptions()
@@ -79,35 +87,9 @@ func newCSIHandoff(sock string, srv *lower.GroupServer, taken func()) (*csiHando
 	return h, nil
 }
 
-// guardName refuses to replace what is at the public name unless it is nothing, or a socket of this user that no
-// process serves. A live socket or a file of another owner is not the stale name of a predecessor that ended, and the
-// predecessor that this process proved has ended before any rename, so its socket refuses a connect. The check and the
-// rename are two steps; the policy of the directory trusts every principal that can write there.
-func guardName(path string) error {
-	fi, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); fi.Mode().Type() != os.ModeSocket || !ok || int(st.Uid) != os.Getuid() {
-		return fmt.Errorf("%s is not a socket of this user", path)
-	}
-	c, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: path, Net: "unixpacket"})
-	if err == nil {
-		_ = c.Close()
-		return fmt.Errorf("a process serves at %s", path)
-	}
-	if !errors.Is(err, syscall.ECONNREFUSED) {
-		return err
-	}
-	return nil
-}
-
 func (h *csiHandoff) commit() error {
-	if err := guardName(h.sock); err != nil {
-		err = fmt.Errorf("refuse to replace the handoff socket: %w", err)
+	if err := h.st.CheckTarget(stage.ParentOf(h.sock), "unixpacket", os.Getuid()); err != nil {
+		err = fmt.Errorf("refuse to replace the handoff socket %s: %w", h.sock, err)
 		logger.Error(err.Error())
 		return err
 	}
@@ -117,8 +99,15 @@ func (h *csiHandoff) commit() error {
 	return nil
 }
 
-// bound starts the server. exited is nil for a cold start, which publishes the name now.
+// bound starts the server, once and never after fence: the lifecycle lock makes the end of the plugin either come
+// first, and bound starts nothing, or wait until everything that bound started can be joined. exited is nil for a cold
+// start, which publishes the name now.
 func (h *csiHandoff) bound(ctx context.Context) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.state != handoffNone {
+		return errors.New("the plugin ended before the takeover server opened")
+	}
 	if h.exited == nil {
 		if err := h.commit(); err != nil {
 			return err
@@ -127,10 +116,12 @@ func (h *csiHandoff) bound(ctx context.Context) error {
 	} else {
 		h.cm = newCommitter(intreeEnv{pause: h.pause}, []commitStep{{name: "handoff", do: h.commit, abort: h.st.Discard}}, h.published)
 	}
+	h.state = handoffBound
 	var sctx, wctx context.Context
 	sctx, h.cancelSrv = context.WithCancel(ctx)
 	wctx, h.cancelWait = context.WithCancel(ctx)
 	h.done = make(chan struct{})
+	h.srv.OnFatal = h.fence
 	go func() {
 		defer close(h.done)
 		err := h.srv.Serve(sctx, h.st.UnixListener)
@@ -149,7 +140,7 @@ func (h *csiHandoff) bound(ctx context.Context) error {
 		h.wg.Add(1)
 		go func() {
 			defer h.wg.Done()
-			logger.Info("waiting for the old plugin to exit before publishing the handoff socket", "socket", h.sock)
+			logger.Info("waiting for the old plugin to exit before publishing the handoff socket", "socket", h.sock, "old_pid", h.predecessor)
 			if err := h.exited(wctx); err != nil {
 				if wctx.Err() == nil {
 					logger.Error("the old plugin could not be proved to have exited, so the handoff socket stays unpublished", "error", err.Error())
@@ -163,18 +154,26 @@ func (h *csiHandoff) bound(ctx context.Context) error {
 }
 
 // fence ends every publication and joins the goroutines that publish. The committer holds its lock across a rename and
-// marks itself done under that lock, so once fence returns no rename is running or will run.
+// marks itself done under that lock, so once fence returns no rename is running or will run. It is safe before bound,
+// during it and after it, and from any goroutine; a second call waits for the first.
 func (h *csiHandoff) fence() {
-	h.fence1.Do(func() {
-		if h.cancelWait != nil {
-			h.cancelWait()
-		}
-		if h.cm != nil {
-			h.cm.stop()
+	h.mu.Lock()
+	if h.state == handoffFenced {
+		h.mu.Unlock()
+		<-h.fenced
+		return
+	}
+	was, cancel, cm := h.state, h.cancelWait, h.cm
+	h.state = handoffFenced
+	h.mu.Unlock()
+	if was == handoffBound {
+		cancel()
+		if cm != nil {
+			cm.stop()
 		}
 		h.wg.Wait()
-		close(h.fenced)
-	})
+	}
+	close(h.fenced)
 }
 
 // stop is the end of the server, after Serve returned and every export is over: the listener closes last, without

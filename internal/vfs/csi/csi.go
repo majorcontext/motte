@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -104,8 +105,10 @@ type NodePlugin struct {
 	connTimeout time.Duration
 	// fol is the state of the follower cache; follow.go describes it.
 	fol followState
-	// ending makes Ending run once.
-	ending sync.Once
+	// ending makes Ending run once. completed is set before a committed takeover stops the server of csi.sock, so that Serve
+	// tells that stop from a failure.
+	ending    sync.Once
+	completed atomic.Bool
 }
 
 type volume struct {
@@ -351,7 +354,6 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		p.socket = filepath.Clean(socket)
 	}
 	p.mu.Unlock()
-	go func() { <-ctx.Done(); p.fence(); p.awaitExports(); s.Stop() }()
 	sweep := p.SweepCache
 	if sweep == nil {
 		sweep = p.sweepCache
@@ -384,9 +386,11 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 			return err
 		}
 	}
+	workers.Add(1)
+	go func() { defer workers.Done(); <-ctx.Done(); p.fence(); p.awaitExports(); s.Stop() }()
 	err = s.Serve(pl)
-	// A completed takeover ends the context while Bound may not have returned, so Stop can run before grpc serves.
-	if errors.Is(err, grpc.ErrServerStopped) && ctx.Err() != nil {
+	// A takeover that completed while Bound ran has stopped the server before grpc served, with the context still live.
+	if errors.Is(err, grpc.ErrServerStopped) && (p.completed.Load() || ctx.Err() != nil) {
 		return nil
 	}
 	return err

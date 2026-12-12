@@ -80,6 +80,9 @@ type GroupServer struct {
 	Deadline time.Duration
 	Logf     func(format string, args ...any)
 	OnStep   func(step string)
+	// OnFatal runs when the accept loop fails for a reason that is no temporary error, before the listener closes, so a
+	// caller that publishes the listener can stop first.
+	OnFatal func()
 	// ParkWait replaces GroupParkWait when it is not zero.
 	ParkWait    time.Duration
 	peerUID     *int
@@ -150,6 +153,9 @@ func (s *GroupServer) Serve(ctx context.Context, ln *net.UnixListener) error {
 				}
 			}
 			s.logf("group takeover: the listener stops serving and closes: %v", err)
+			if s.OnFatal != nil {
+				s.OnFatal()
+			}
 			_ = ln.Close()
 			return err
 		}

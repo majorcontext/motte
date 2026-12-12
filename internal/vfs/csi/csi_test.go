@@ -414,20 +414,19 @@ func TestARequestTheTransportRefusesByNameTouchesNothing(t *testing.T) {
 	}
 }
 
-func TestAServeThatWasStoppedBeforeGRPCServedEndsWithoutAnError(t *testing.T) {
+func TestAServeWhoseServerAFinishedTakeoverStoppedBeforeGRPCServedEndsWithoutAnErrorAndWithALiveContext(t *testing.T) {
 	t.Parallel()
 	p, _, _ := newPlugin(t)
-	ctx, cancel := context.WithCancel(t.Context())
 	p.Bound = func() error {
-		cancel()
+		p.completed.Store(true)
 		p.mu.Lock()
 		s := p.srv
 		p.mu.Unlock()
 		s.Stop()
 		return nil
 	}
-	if err := p.Serve(ctx, filepath.Join(p.StateDir, "s.sock")); err != nil {
-		t.Fatalf("a takeover that ended the plugin before gRPC served made Serve fail: %v", err)
+	if err := p.Serve(t.Context(), filepath.Join(p.StateDir, "s.sock")); err != nil {
+		t.Fatalf("a takeover that stopped the server before gRPC served made Serve fail: %v", err)
 	}
 }
 

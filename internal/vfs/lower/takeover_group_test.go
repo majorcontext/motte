@@ -622,6 +622,13 @@ func TestATemporaryAcceptErrorIsRetriedAndAnyOtherClosesTheListenerSoAConnectIsR
 				default:
 				}
 			}}
+		var openAtFatal bool
+		s.OnFatal = func() {
+			if cc, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: sock, Net: "unixpacket"}); err == nil {
+				openAtFatal = true
+				_ = cc.Close()
+			}
+		}
 		ended := make(chan error, 1)
 		go func() { ended <- s.Serve(t.Context(), ln) }()
 		if !c.serving {
@@ -629,6 +636,9 @@ func TestATemporaryAcceptErrorIsRetriedAndAnyOtherClosesTheListenerSoAConnectIsR
 				t.Fatalf("%s: Serve returned %v", c.name, err)
 			}
 			<-logged
+			if !openAtFatal {
+				t.Fatalf("%s: the listener was closed before OnFatal ran", c.name)
+			}
 			if _, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: sock, Net: "unixpacket"}); !errors.Is(err, unix.ECONNREFUSED) {
 				t.Fatalf("%s: a connect after the failure gave %v, want a refusal", c.name, err)
 			}

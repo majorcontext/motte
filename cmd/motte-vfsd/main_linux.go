@@ -128,10 +128,10 @@ func runCSI(ctx context.Context, args []string) error {
 		p.Bound = func() error { return handoffSrv.bound(ctx) }
 		p.Ending = handoffSrv.fence
 	}
-	serve := func(sctx context.Context) error {
+	serve := func(sctx context.Context, predecessor int) error {
 		logger.Info("serving", "driver", *driver, "endpoint", *endpoint)
 		if handoffSrv != nil && p.Follow != nil {
-			handoffSrv.exited = p.Follow.Exited
+			handoffSrv.exited, handoffSrv.predecessor = p.Follow.Exited, predecessor
 		}
 		return p.Serve(sctx, *endpoint)
 	}
