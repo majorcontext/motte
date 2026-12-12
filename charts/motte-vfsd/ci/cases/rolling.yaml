@@ -1,0 +1,4 @@
+takeover:
+  serve: true
+  standaloneRegistrar: true
+  rollingUpdate: true

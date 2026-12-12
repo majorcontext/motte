@@ -71,6 +71,13 @@ func runCSI(ctx context.Context, args []string) error {
 			return err
 		}
 	}
+	pod := os.Getenv("POD_NAME")
+	if err := checkPodName(*takeover, pod); err != nil {
+		return err
+	}
+	if idleWhileSuperseded(ctx, *state, pod) {
+		return nil
+	}
 	ctx, stopHealth := context.WithCancel(ctx)
 	defer stopHealth()
 	pluginCtx, stopPlugin := context.WithCancel(ctx)
@@ -120,7 +127,14 @@ func runCSI(ctx context.Context, args []string) error {
 	var handoffSrv *csiHandoff
 	if *takeover {
 		var herr error
-		taken := func() { stopPlugin() }
+		taken := func() {
+			if pod != "" {
+				if err := markSuperseded(*state, pod); err != nil {
+					logger.Error("the plugin could not record that it was taken over, so a restart of its container may take the node back", "error", err.Error())
+				}
+			}
+			stopPlugin()
+		}
 		if handoffSrv, herr = newCSIHandoff(handoff, p.TakeoverServer(func(format string, args ...any) { logger.Warn(fmt.Sprintf(format, args...)) }), taken); herr != nil {
 			return herr
 		}

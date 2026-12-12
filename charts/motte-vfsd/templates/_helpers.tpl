@@ -1,7 +1,7 @@
 {{- define "motte-vfsd.scheduling" -}}
 nodeSelector:
-  {{- toYaml .Values.nodeSelector | nindent 2 }}
-{{- with .Values.nodeSelectorExpressions }}
+  {{- toYaml .selector | nindent 2 }}
+{{- with .values.nodeSelectorExpressions }}
 affinity:
   nodeAffinity:
     requiredDuringSchedulingIgnoredDuringExecution:
@@ -9,7 +9,7 @@ affinity:
         - matchExpressions:
             {{- toYaml . | nindent 12 }}
 {{- end }}
-{{- with .Values.tolerations }}
+{{- with .values.tolerations }}
 tolerations:
   {{- toYaml . | nindent 2 }}
 {{- end }}

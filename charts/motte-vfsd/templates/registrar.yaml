@@ -1,8 +1,10 @@
-{{- if .Values.takeover.enabled -}}
+{{- if .Values.takeover.standaloneRegistrar -}}
 {{- $plugins := printf "%s/plugins/%s" .Values.kubeletDir .Values.driverName -}}
 # The registrar has its own DaemonSet so that a surge pod of the plugin never starts a second registrar: that registrar
 # would remove the registration socket of the first at its SIGTERM and unregister the driver while the plugin serves.
-# It exits and restarts with backoff until the plugin serves csi.sock, as the container beside the plugin does.
+# It runs only on a node that carries the label takeover.registrarLabel, so an operator moves a node from the registrar
+# beside the plugin to this one without a moment with two registrars. It exits and restarts with backoff until the
+# plugin serves csi.sock, as the container beside the plugin does.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -23,7 +25,7 @@ spec:
       {{- with .Values.runtimeClassName }}
       runtimeClassName: {{ . }}
       {{- end }}
-      {{- include "motte-vfsd.scheduling" . | nindent 6 }}
+      {{- include "motte-vfsd.scheduling" (dict "values" .Values "selector" (merge (dict .Values.takeover.registrarLabel "true") (deepCopy .Values.nodeSelector))) | nindent 6 }}
       containers:
         - name: registrar
           image: {{ .Values.registrar.image }}
