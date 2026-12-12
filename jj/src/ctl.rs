@@ -606,11 +606,17 @@ pub fn class_of_chain(err: &(dyn std::error::Error + 'static)) -> Option<&'stati
 
 /// The name of the operation that an encoded request carries, for the blocking step of its call.
 fn op_name(line: &[u8]) -> &str {
-    let text = std::str::from_utf8(&line[..line.len().min(48)]).unwrap_or_default();
-    text.split("\"op\":\"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .unwrap_or("")
+    const KEY: &[u8] = b"\"op\":\"";
+    let head = &line[..line.len().min(48)];
+    let Some(at) = head.windows(KEY.len()).position(|w| w == KEY) else {
+        return "";
+    };
+    let rest = &head[at + KEY.len()..];
+    let end = rest
+        .iter()
+        .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        .unwrap_or(rest.len());
+    std::str::from_utf8(&rest[..end]).unwrap_or("")
 }
 
 /// Client for the daemon control socket.
@@ -2029,6 +2035,14 @@ impl ObjectStore for CtlClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_op_of_a_request_survives_a_cut_inside_a_multibyte_name() {
+        let line = format!(r#"{{"op":"swapref","name":"a{}"}}"#, "\u{e9}".repeat(30));
+        assert!(std::str::from_utf8(&line.as_bytes()[..48]).is_err());
+        assert_eq!(op_name(line.as_bytes()), "swapref");
+        assert_eq!(op_name(b"{}"), "");
+    }
 
     #[test]
     fn two_claims_of_different_workspaces_at_one_path_have_one_winner() {

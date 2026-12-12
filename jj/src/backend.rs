@@ -77,10 +77,10 @@ fn is_too_large(err: &BackendError) -> bool {
 
 fn map_store_err(err: StoreError, object_type: &str, hash: String) -> BackendError {
     match err {
-        StoreError::NotFound(_) => BackendError::ObjectNotFound {
+        err @ StoreError::NotFound(_) => BackendError::ObjectNotFound {
             object_type: object_type.to_owned(),
             hash,
-            source: None,
+            source: Some(Box::new(err)),
         },
         other => to_read_err(other, object_type, hash),
     }

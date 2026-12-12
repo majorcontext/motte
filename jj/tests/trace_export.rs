@@ -550,3 +550,106 @@ fn the_span_names_the_class_of_the_daemon_failure_and_copies_no_free_text() {
         assert!(!value.contains("sentinel"), "{key}={value}");
     }
 }
+
+/// Catches a terminal missing object that loses its class: the backend turned the daemon's
+/// not-found into an error that kept no source, so the span named no class.
+#[test]
+fn a_missing_object_that_the_daemon_names_keeps_its_class_on_the_span() {
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    let ws = f.workspace(&[("a", "1")].into(), &[]);
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .failing
+        .insert("get".into(), "vcs_not_found".into());
+    let Seen { ok, attrs, .. } = span_of(&f, &ws, &["file", "show", "-r", "@", "a"], &[]);
+    assert!(!ok);
+    assert_eq!(attrs["error_class"], "vcs_not_found", "{attrs:?}");
+}
+
+fn assert_counts_match_the_log(attrs: &std::collections::BTreeMap<String, String>, ops: &[String]) {
+    for (key, op) in [
+        ("requests_get", "get"),
+        ("requests_getbatch", "getbatch"),
+        ("requests_walk", "walk"),
+        ("requests_whoami", "whoami"),
+    ] {
+        let want = ops.iter().filter(|o| *o == op).count().to_string();
+        assert_eq!(attrs[key], want, "{key}");
+    }
+}
+
+/// Catches a count of `getbatch` that stays 0 for a command that batches.
+#[test]
+fn a_command_that_batches_counts_its_getbatch_requests() {
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    let files = [("a", "1"), ("b/c", "2"), ("b/d", "3"), ("e", "4")].into();
+    let ws = f.workspace(&files, &[]);
+    let Seen { ok, attrs, ops } = span_of(
+        &f,
+        &ws,
+        &["diff", "--from", "root()", "--to", "@"],
+        &[("MOTTE_JJ_KEEP", "off")],
+    );
+    assert!(ok, "{attrs:?}");
+    assert!(
+        attrs["requests_getbatch"].parse::<u64>().unwrap() > 0,
+        "{attrs:?}"
+    );
+    assert_counts_match_the_log(&attrs, &ops);
+}
+
+/// Catches a count of `walk` that stays 0 for a command that walks the history.
+#[test]
+fn a_command_that_walks_the_history_counts_its_walk_requests() {
+    use jj_lib::backend::CommitId;
+    use jj_lib::object_id::ObjectId as _;
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    let files: std::collections::BTreeMap<&str, &str> = [("a", "1"), ("b", "2")].into();
+    let tree = f.tree(&files);
+    let mut tip = f.commit(tree.clone(), 1);
+    for seed in 2..=20 {
+        tip = f.commit_on(&[CommitId::try_from_hex(&tip).unwrap()], tree.clone(), seed);
+    }
+    f.daemon.state.lock().unwrap().base_tree = tree.hex();
+    let mount = f.dir.path().join("mount");
+    let jj_root = f.dir.path().join("jjroot");
+    std::fs::create_dir(&mount).unwrap();
+    for (name, body) in &files {
+        std::fs::write(mount.join(name), body).unwrap();
+    }
+    let (url, posts) = common::collector();
+    let before = f.daemon.state.lock().unwrap().log.len();
+    let sock = f.daemon.path().to_str().unwrap();
+    f.jj_env(
+        &mount,
+        &[
+            "motte",
+            "init",
+            "--sock",
+            sock,
+            "--commit",
+            &tip,
+            "--jj-root",
+            jj_root.to_str().unwrap(),
+            "--origin-native",
+            "--origin-default-branch",
+            "main",
+            "--origin-branch",
+            "main",
+        ],
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str()),
+            ("MOTTE_JJ_KEEP", "off"),
+        ],
+    );
+    let ops = f.daemon.state.lock().unwrap().log[before..].to_vec();
+    let attrs = common::span_attrs(&posts.recv().unwrap(), "jj.command").unwrap();
+    assert_eq!(attrs["command"], "motte init");
+    assert!(
+        attrs["requests_walk"].parse::<u64>().unwrap() > 0,
+        "{attrs:?}"
+    );
+    assert_counts_match_the_log(&attrs, &ops);
+}

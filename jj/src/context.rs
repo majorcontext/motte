@@ -607,6 +607,18 @@ mod stall_tests {
     }
 
     #[test]
+    fn every_top_level_command_of_the_vendored_cli_has_a_name() {
+        let app = jj_cli::commands::default_app();
+        for sub in app.get_subcommands() {
+            assert!(
+                COMMANDS.contains(&sub.get_name()),
+                "{} is not in COMMANDS",
+                sub.get_name()
+            );
+        }
+    }
+
+    #[test]
     fn the_first_counts_of_a_command_win() {
         let (ctx, _guard) = begin();
         assert_eq!(ctx.store_counts(), (None, None));
