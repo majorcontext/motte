@@ -87,6 +87,22 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 	if err = p.claimCtlDir(ctlDir, req.VolumeId); err != nil {
 		return nil, err
 	}
+	ws, h, epoch := p.assemble(ws, ctlDir, pub, base, tel)
+	p.openHistory(ctx, h, pub.Repo, base, tel)
+	att, err := p.Transport.Attach(ctx, ws)
+	if err != nil {
+		h.Close()
+		return nil, grpcError(err)
+	}
+	return &volume{ready: true, lay: &attached{att: att, host: h, epoch: epoch}, tel: tel,
+		rec: &volumeRecord{target: req.TargetPath, attrs: keepAttrs(req.VolumeContext), ctlDir: ctlDir}}, nil
+}
+
+// assemble builds the host of a workspace and fills the parts of ws that depend on it: the store with the grant that
+// reads the live epoch, the node cache and the control server. A publish and a takeover share it, so the two build the
+// same workspace. It binds nothing and opens no history directory: the transport drives the host, and openHistory runs
+// once the process owns the volume, because opening the directory deletes what its catalog does not name.
+func (p *NodePlugin) assemble(ws transport.Workspace, ctlDir string, pub volattr.Publication, base gitpack.SHA, tel telemetry.Telemetry) (transport.Workspace, *ctlhost.Host, *ctl.Epoch) {
 	epoch := ctl.NewEpoch(pub.Epoch)
 	st := &store.HTTPStore{BaseURL: p.APIURL, Client: p.HTTP, Tel: tel, Grant: func(context.Context) (string, error) {
 		now := pub
@@ -99,19 +115,8 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 	st.OnRefusal(srv.ObserveRefusal)
 	h := &ctlhost.Host{Srv: srv, Cache: cache, Sock: filepath.Join(ctlDir, volattr.CtlSocket), UID: int(p.UID), GID: int(p.GID), Tel: tel, Segments: true,
 		OnPrepare: func() error { return p.recordCtlDir(ws.StateDir, ctlDir) }}
-	if hd, herr := hist.Acquire(p.histDir(pub.Repo), hist.Budget(p.CacheBytes)); herr != nil {
-		tel.LogError(ctx, "history directory", herr)
-	} else {
-		srv.History, h.Hist, h.Commit = hd, hd, base
-	}
 	ws.Cache, ws.Base, ws.LayerEnv, ws.Host = cache, base, pub.LayerEnv, h
-	att, err := p.Transport.Attach(ctx, ws)
-	if err != nil {
-		h.Close()
-		return nil, grpcError(err)
-	}
-	return &volume{ready: true, lay: &attached{att: att, host: h, epoch: epoch}, tel: tel,
-		rec: &volumeRecord{target: req.TargetPath, attrs: recordAttrs(pub), ctlDir: ctlDir}}, nil
+	return ws, h, epoch
 }
 
 // histDir is the history directory of a repository. Its name is a hash, so that no repository name can name another path.
@@ -132,11 +137,28 @@ func (p *NodePlugin) removeWorkspace(ctx context.Context, ws transport.Workspace
 	return &csi.NodeUnpublishVolumeResponse{}, nil
 }
 
-// recordAttrs is what a takeover keeps of the volume context of a publish request: the attributes that the driver reads
-// to build the workspace, which Publication.Attributes lists, without the publish-time epoch. The live epoch of the
-// volume travels in its record.
-func recordAttrs(pub volattr.Publication) map[string]string {
-	attrs := pub.Attributes()
-	delete(attrs, "epoch")
-	return attrs
+// openHistory gives the host the history directory of its repository. hist.Open removes the staging directory and every
+// file that the catalog does not name, so the process that serves the volume runs it, not a takeover that the old
+// process still writes beside.
+func (p *NodePlugin) openHistory(ctx context.Context, h *ctlhost.Host, repo string, base gitpack.SHA, tel telemetry.Telemetry) {
+	if hd, err := hist.Acquire(p.histDir(repo), hist.Budget(p.CacheBytes)); err != nil {
+		tel.LogError(ctx, "history directory", err)
+	} else {
+		h.Srv.History, h.Hist, h.Commit = hd, hd, base
+	}
+}
+
+const layerEnvKey = "layer-env"
+
+// keepAttrs is what a takeover keeps of the volume context of a publish request: the attributes that the driver reads,
+// as the request sent them, so a layer-env that is valid as sent stays valid. The epoch is not among them; the live epoch
+// of the volume travels in its record.
+func keepAttrs(attrs map[string]string) map[string]string {
+	kept := map[string]string{}
+	for _, k := range []string{"workspace", "repo", "commit", "runtime", layerEnvKey} {
+		if v, ok := attrs[k]; ok {
+			kept[k] = v
+		}
+	}
+	return kept
 }

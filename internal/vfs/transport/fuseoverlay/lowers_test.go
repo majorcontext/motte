@@ -458,3 +458,28 @@ func TestAnAdoptWhoseContextEndsAfterTheFirstLowerAbandonsItAndAdoptsNoSecond(t 
 	}
 	must(t, x.Rollback())
 }
+
+func TestAnAdoptRefusesABaseCommitOrATargetThatTheLocalStateDoesNotHoldBeforeItOpensAnything(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(*transport.Workspace){
+		"another commit": func(w *transport.Workspace) { w.Base[0] ^= 1 },
+		"another target": func(w *transport.Workspace) { w.Target += "x" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, f, resolve := attachTwo(t)
+			x, err := a.ExportLowers(t.Context())
+			must(t, err)
+			b := &Transport{mnt: f}
+			_, err = b.AdoptLowers(t.Context(), x.Lowers, func(id string) (transport.Workspace, error) {
+				w, err := resolve(id)
+				change(&w)
+				return w, err
+			})
+			var ae *AdoptError
+			if !errors.As(err, &ae) || countCalls(f, "lower.adopt")+countCalls(f, "layer.adopt") != 0 || len(b.vols) != 0 {
+				t.Fatalf("error %v, adopts %d: a workspace that the local state does not hold must be refused before any open", err, countCalls(f, "lower.adopt")+countCalls(f, "layer.adopt"))
+			}
+			must(t, x.Rollback())
+		})
+	}
+}

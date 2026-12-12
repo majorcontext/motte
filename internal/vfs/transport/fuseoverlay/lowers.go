@@ -423,6 +423,10 @@ func (t *Transport) AdoptLowers(ctx context.Context, set Lowers, resolve func(vo
 		return fail("", "", nil, err)
 	}
 	m := t.mountOps()
+	ents, err := m.ownMounts()
+	if err != nil {
+		return fail("", "", byID, fmt.Errorf("read mountinfo: %w", err))
+	}
 	shs := map[string]*shared{}
 	vols := make([]adoptVolume, 0, len(set.Volumes))
 	for _, v := range set.Volumes {
@@ -436,6 +440,14 @@ func (t *Transport) AdoptLowers(ctx context.Context, set Lowers, resolve func(vo
 		}
 		if byID[v.ID].Dir != o.lower || o.vol != v.ID {
 			return fail(v.ID, v.ID, byID, errors.New("the base lower names another directory than the workspace"))
+		}
+		if have, err := os.ReadFile(o.base); err != nil || string(have) != w.Base.String() {
+			return fail(v.ID, v.ID, byID, errors.New("the base commit of the workspace is not the one that the state directory holds"))
+		}
+		if !slices.ContainsFunc(ents, func(e mountEntry) bool {
+			return e.Mountpoint == w.Target && e.FSType == "overlay" && e.upperdir() == o.upper && e.Opts["workdir"] == o.work
+		}) {
+			return fail(v.ID, v.ID, byID, fmt.Errorf("the overlay of the volume is not mounted at %s with its upper and work directories", w.Target))
 		}
 		rec, err := readKeys(o.layers)
 		if err != nil || len(rec) != len(v.Layers) {

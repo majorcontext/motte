@@ -183,13 +183,15 @@ func (p *NodePlugin) TakeoverServer(logf func(format string, args ...any)) *lowe
 // Rebuilder gives the new process the workspace of each volume that it adopts, and takes the result after the new
 // process started to serve.
 type Rebuilder interface {
+	// Check refuses a record before anything is adopted.
+	Check(rec VolumeRecord) error
 	Workspace(ctx context.Context, rec VolumeRecord) (transport.Workspace, error)
 	Adopted(recs []VolumeRecord, atts map[string]transport.Attachment)
+	// Release frees what Workspace built when the takeover did not end in Adopted.
+	Release()
 }
 
 type adoptedGroup struct {
-	p    *NodePlugin
-	tok  uint64
 	ad   lower.Adopted
 	rb   Rebuilder
 	recs []VolumeRecord
@@ -199,13 +201,10 @@ type adoptedGroup struct {
 func (a *adoptedGroup) Start() {
 	a.ad.Start()
 	a.rb.Adopted(a.recs, a.atts)
-	a.p.unfreeze(a.tok)
 }
 
 func (a *adoptedGroup) Abandon() error {
-	err := a.ad.Abandon()
-	a.p.unfreeze(a.tok)
-	return err
+	return a.ad.Abandon()
 }
 
 // RequestTakeover takes the volumes of the process that serves the handoff socket at path. It reports false with no
@@ -220,17 +219,31 @@ func (p *NodePlugin) RequestTakeover(ctx context.Context, path string, rb Rebuil
 		return false, err
 	}
 	defer p.unfreeze(tok)
-	return lower.RequestGroupTakeover(ctx, path, lower.NewGroupHello(), func(actx context.Context, meta []byte, items []lower.GroupItem) (lower.Adopted, error) {
+	p.mu.Lock()
+	n := len(p.vols)
+	p.mu.Unlock()
+	if n != 0 {
+		return false, fmt.Errorf("the plugin already serves %d volumes", n)
+	}
+	taken, err := lower.RequestGroupTakeover(ctx, path, lower.NewGroupHello(), func(actx context.Context, meta []byte, items []lower.GroupItem) (lower.Adopted, error) {
 		var pl takeoverPlan
 		if err := json.Unmarshal(meta, &pl); err != nil {
 			return nil, fmt.Errorf("the takeover plan: %w", err)
 		}
-		byDir := map[string]VolumeRecord{}
+		byDir, seen, owners := map[string]VolumeRecord{}, map[string]bool{}, map[string]bool{}
 		for _, r := range pl.Volumes {
 			if r.ID == "" || r.ID == "." || r.ID == ".." || strings.Contains(r.ID, "/") {
 				return nil, fmt.Errorf("the takeover plan names the volume %q", r.ID)
 			}
+			if seen[r.ID] || r.Workspace && owners[r.CtlDir] {
+				return nil, fmt.Errorf("the takeover plan repeats the volume %q or its control directory", r.ID)
+			}
+			if err := rb.Check(r); err != nil {
+				return nil, err
+			}
+			seen[r.ID] = true
 			if r.Workspace {
+				owners[r.CtlDir] = true
 				byDir[p.volDir(r.ID)] = r
 			}
 		}
@@ -256,6 +269,10 @@ func (p *NodePlugin) RequestTakeover(ctx context.Context, path string, rb Rebuil
 		if len(byState) != len(atts) {
 			return nil, errors.Join(errors.New("the adopted lowers hold more volumes than the plan"), ad.Abandon())
 		}
-		return &adoptedGroup{p: p, tok: tok, ad: ad, rb: rb, recs: pl.Volumes, atts: atts}, nil
+		return &adoptedGroup{ad: ad, rb: rb, recs: pl.Volumes, atts: atts}, nil
 	})
+	if !taken {
+		rb.Release()
+	}
+	return taken, err
 }
