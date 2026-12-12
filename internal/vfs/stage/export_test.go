@@ -29,3 +29,6 @@ func PauseBeforeLink(f func()) { beforeLink = f }
 func ForceNoReplaceUnsupported() {
 	renameNoReplace = func(int, string, int, string, uint) error { return unix.ENOSYS }
 }
+
+func (s *Stage) ForceUnlink(f func(dfd int, name string, flags int) error) { s.unlink = f }
+func (s *Stage) ForceAfterProbe(f func())                                  { s.afterProbe = f }

@@ -93,7 +93,7 @@ func (h *csiHandoff) commit() error {
 		logger.Error(err.Error())
 		return err
 	}
-	if err := h.st.Commit(); err != nil {
+	if err := h.st.CommitStale(os.Getuid()); err != nil {
 		return fmt.Errorf("publish the handoff socket %s: %w", h.sock, err)
 	}
 	return nil
