@@ -94,6 +94,8 @@ pub struct State {
     pub codeless: bool,
     /// The op whose next request takes effect and gets no answer: the connection closes.
     pub lose_answer_of: Option<String>,
+    /// The op whose next request takes effect and gets no answer: the connection stays open.
+    pub swallow_answer_of: Option<String>,
     /// The op whose next request is dropped before it takes effect: the connection closes.
     pub drop_request_of: Option<String>,
     pub hold_drop: bool,
@@ -833,6 +835,14 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
         if lost.is_some() {
             st.lose_answer_of = None;
             return;
+        }
+        if st
+            .swallow_answer_of
+            .as_deref()
+            .is_some_and(|op| request["op"] == op)
+        {
+            st.swallow_answer_of = None;
+            continue;
         }
         if st.hold_gets > 0 && delayed && request["op"] == "get" {
             st = hold_get(&state, st);

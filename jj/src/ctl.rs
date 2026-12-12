@@ -392,7 +392,7 @@ pub fn flush_in_background(ctx: &Arc<crate::context::CommandContext>, path: Path
     ctx.background.lock().unwrap().pending += 1;
     std::thread::spawn(crate::context::bound_with(Some(ctx.clone()), move || {
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            CtlClient::new_in(ctx.clone(), path).flush_deferred()
+            CtlClient::flushing_in(ctx.clone(), path).flush_deferred()
         }))
         .unwrap_or_else(|_| Err(StoreError::Local("an object flush panicked".into())));
         let mut state = ctx.background.lock().unwrap();
@@ -433,6 +433,10 @@ pub fn discard_deferred(ctx: &crate::context::CommandContext) {
     let left = std::mem::take(&mut *ctx.deferred.lock().unwrap());
     drop(left);
 }
+
+/// How long a background flush waits for one answer. Half of the end wait, so that the resend
+/// after a lost answer fits in it.
+const FLUSH_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// The wait of the end of a command for the flushes that it started.
 const END_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -712,6 +716,20 @@ impl CtlClient {
             let _ = conn.w.set_read_timeout(None);
             let _ = conn.w.set_write_timeout(None);
             client.idle.lock().unwrap().push(conn);
+        }
+        client
+    }
+
+    /// The client of a flush that runs on its own thread. A lost answer must end in an error that
+    /// the retry of an idempotent request handles, because nothing else bounds the read and the
+    /// flush lock holds every later flush behind it.
+    fn flushing_in(ctx: Arc<crate::context::CommandContext>, path: PathBuf) -> Self {
+        let mut client = Self::new_in(ctx, path);
+        client.read_timeout = Some(FLUSH_ANSWER_TIMEOUT);
+        let idle = client.idle.get_mut().unwrap();
+        for conn in idle.iter() {
+            let _ = conn.w.set_read_timeout(Some(FLUSH_ANSWER_TIMEOUT));
+            let _ = conn.w.set_write_timeout(Some(FLUSH_ANSWER_TIMEOUT));
         }
         client
     }

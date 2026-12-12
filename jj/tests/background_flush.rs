@@ -213,3 +213,35 @@ fn an_operation_whose_writer_still_sends_its_objects_is_not_published() {
     f.daemon.state.lock().unwrap().hold_putbatch = false;
     assert!(child.wait().unwrap().success());
 }
+
+/// Catches a background flush that waits for ever for a `putbatch` answer that never comes while
+/// the socket stays open: the flush lock then holds every later flush and the command fails with
+/// an op heads budget error. The resend of the idempotent request must store the objects.
+#[test]
+fn a_lost_answer_of_the_background_flush_is_resent_and_the_command_succeeds() {
+    let (f, ws) = started();
+    f.daemon.state.lock().unwrap().swallow_answer_of = Some("putbatch".into());
+    let mut child = describe(&f, &ws, &[]);
+    let give_up = Instant::now() + Duration::from_secs(9);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if Instant::now() >= give_up {
+            let _ = child.kill();
+            panic!("the command hung; it said: {}", child_said());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "the command said: {}", child_said());
+    let batches = f
+        .daemon
+        .state
+        .lock()
+        .unwrap()
+        .log
+        .iter()
+        .filter(|l| l.contains("putbatch"))
+        .count();
+    assert!(batches >= 2, "the flush was not resent: {batches}");
+}
