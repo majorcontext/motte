@@ -806,3 +806,21 @@ func TestARefusedTakeoverLeavesTheNextAttemptFreeToTrackItsHosts(t *testing.T) {
 		t.Fatal("a host of the second attempt got no history after a refused first attempt")
 	}
 }
+
+func TestACancelAfterREADYStillLetsTheTakeoverEndBeforeServeReturns(t *testing.T) {
+	t.Parallel()
+	e := newEndpointsSampling(t, true)
+	e.step(func(s string) {
+		if s == "ready" {
+			e.cancel1()
+		}
+	})
+	taken, err := e.request(e.handoff)
+	if !taken || err != nil {
+		t.Fatalf("taken %v, err %v", taken, err)
+	}
+	e.served1Ended(t)
+	if e.held.Load() {
+		t.Fatal("Serve returned after a cancel between READY and GO with live hosts that hold the node cache")
+	}
+}

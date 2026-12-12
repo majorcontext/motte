@@ -5,10 +5,12 @@ package store_test
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"go.majorcontext.com/tools/testcount"
 	"golang.org/x/sys/unix"
 
 	"go.majorcontext.com/motte/internal/vfs/store"
@@ -44,4 +46,73 @@ func TestThePromotionLoopReportsTheTimeoutOnceAndRetriesUntilTheProcessOwnsTheCa
 			t.Fatalf("calls %d, reports %v: want 4 calls and one timeout, then promoted", calls, got)
 		}
 	})
+}
+
+func TestTheNodeCacheIsHeldOnlyWhileAnotherProcessOwnsItAndTheProbeTakesNothing(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if held, err := store.NodeCacheHeld(dir); held || err != nil {
+		t.Fatalf("a directory with no cache: held %v, error %v", held, err)
+	}
+	release, err := store.HoldNodeCache(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held, err := store.NodeCacheHeld(dir); !held || err != nil {
+		t.Fatalf("an owned cache: held %v, error %v", held, err)
+	}
+	release()
+	if held, err := store.NodeCacheHeld(dir); held || err != nil {
+		t.Fatalf("after the release: held %v, error %v", held, err)
+	}
+	if again, err := store.HoldNodeCache(dir); err != nil {
+		t.Fatalf("the probe left the lock held: %v", err)
+	} else {
+		again()
+	}
+}
+
+func TestTheProbeOfTheNodeCacheFailsClosedOnALinkOrAFile(t *testing.T) {
+	t.Parallel()
+	for name, make := range map[string]func(path string) error{
+		"link": func(p string) error { return os.Symlink(t.TempDir(), p) },
+		"file": func(p string) error { return os.WriteFile(p, nil, 0o600) },
+	} {
+		dir := t.TempDir()
+		if err := make(filepath.Join(dir, "seg")); err != nil {
+			t.Fatal(err)
+		}
+		if held, err := store.NodeCacheHeld(dir); held || err == nil {
+			t.Errorf("%s: held %v, error %v", name, held, err)
+		}
+	}
+}
+
+func TestAProofRefusesAHandleOnAProcessThatEnded(t *testing.T) {
+	t.Parallel()
+	if _, err := os.ReadFile("/proc/locks"); err != nil {
+		t.Skipf("no lock table, so no owner can be proved: %v", err)
+	}
+	dir := t.TempDir()
+	release, err := store.HoldNodeCache(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	cmd := testcount.Command(t, "true")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.PidfdOpen(cmd.Process.Pid, 0)
+	if err != nil {
+		_ = cmd.Wait()
+		t.Skipf("no pidfd: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if p := store.ProveOwnerOf(dir, os.Getpid(), fd); p != nil {
+		p.Close()
+		t.Fatal("a handle on a process that ended proved the owner")
+	}
 }

@@ -14,6 +14,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type fakeGroup struct {
@@ -576,5 +578,18 @@ func TestACancelThatLandsInsideTheCommitStepLosesAndTheGOIsHonored(t *testing.T)
 	taken, err := RequestGroupTakeover(ctx, sock, NewGroupHello(), func(context.Context, []byte, []GroupItem) (Adopted, error) { return a, nil })
 	if !taken || err != nil || !a.started {
 		t.Fatalf("taken %v, err %v, started %v", taken, err, a.started)
+	}
+}
+
+func TestOnlyAKernelWithoutThePeerHandleFallsBackToTheNumber(t *testing.T) {
+	t.Parallel()
+	if fd, err := pidfdOrFallback(9, nil); fd != 9 || err != nil {
+		t.Fatalf("a handle: %d, %v", fd, err)
+	}
+	if fd, err := pidfdOrFallback(0, unix.ENOPROTOOPT); fd != -1 || err != nil {
+		t.Fatalf("a kernel without the option: %d, %v", fd, err)
+	}
+	if fd, err := pidfdOrFallback(0, unix.EPERM); fd != -1 || err == nil {
+		t.Fatalf("a failure that is no missing option: %d, %v", fd, err)
 	}
 }
