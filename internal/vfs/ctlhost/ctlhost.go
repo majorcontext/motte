@@ -33,6 +33,8 @@ type Host struct {
 	Tel       tel.Telemetry
 	OnPrepare func() error
 	Segments  bool
+	// FollowScratch, when set, makes Open follow the node cache that another process owns, with this private directory.
+	FollowScratch string
 	// Hist is the history directory of the repository, which the workspaces of the node share, and Commit is the commit
 	// of the mount. Serve starts the hydrate of Commit in the background, and Close releases Hist.
 	Hist   *hist.Dir
@@ -75,7 +77,13 @@ func (h *Host) Open() error {
 	if !h.Segments {
 		return nil
 	}
-	if err := h.Cache.UseSegments(); err != nil {
+	var err error
+	if h.FollowScratch != "" {
+		err = h.Cache.UseSegmentsFollowing(h.FollowScratch)
+	} else {
+		err = h.Cache.UseSegments()
+	}
+	if err != nil {
 		return fmt.Errorf("node cache: %w", err)
 	}
 	return nil

@@ -121,6 +121,12 @@ func (r *planRebuilder) Workspace(ctx context.Context, rec VolumeRecord) (transp
 		}
 	}
 	ws, h, epoch := r.p.assemble(ws, rec.CtlDir, pub, base, tel)
+	if h.FollowScratch != "" {
+		if err := h.Open(); err != nil {
+			r.closeHost(h)
+			return transport.Workspace{}, err
+		}
+	}
 	r.mu.Lock()
 	r.hosts[rec.ID] = rebuiltHost{h, epoch, tel}
 	r.mu.Unlock()

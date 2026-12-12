@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -43,13 +44,20 @@ type endpoints struct {
 	onStep    func(string)
 	ctx2      context.Context
 	cancel2   context.CancelFunc
+	cancel1   context.CancelFunc
+	// held is whether the node cache was still locked when the old process ended its Serve.
+	held atomic.Bool
 }
 
 func servePlugin(t *testing.T, p *NodePlugin, name, sock string) chan error {
+	return servePluginCtx(t.Context(), t, p, name, sock, func() {})
+}
+
+func servePluginCtx(ctx context.Context, t *testing.T, p *NodePlugin, name, sock string, after func()) chan error {
 	t.Helper()
 	p.DriverName, p.SweepCache = name, func(string) {}
 	done := make(chan error, 1)
-	go func() { done <- p.Serve(t.Context(), sock) }()
+	go func() { err := p.Serve(ctx, sock); after(); done <- err }()
 	return done
 }
 
@@ -77,7 +85,11 @@ func clientTo(t *testing.T, sock string, pre net.Conn) *grpc.ClientConn {
 	return conn
 }
 
-func newEndpoints(t *testing.T) *endpoints {
+func newEndpoints(t *testing.T) *endpoints { return newEndpointsSampling(t, false) }
+
+// newEndpointsSampling, when sample is set, records in e.held whether the node cache was still locked when the old
+// process ended its Serve. The sampler never touches t, and the test that asks for it waits for that Serve to return.
+func newEndpointsSampling(t *testing.T, sample bool) *endpoints {
 	t.Helper()
 	e := &endpoints{}
 	e.p1, _ = groupPlugin(t)
@@ -100,7 +112,13 @@ func newEndpoints(t *testing.T) *endpoints {
 	must(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	e.sock, e.handoff = filepath.Join(dir, "csi.sock"), filepath.Join(dir, "g.sock")
-	e.served1 = servePlugin(t, e.p1, "old", e.sock)
+	var p1ctx context.Context
+	p1ctx, e.cancel1 = context.WithCancel(t.Context())
+	e.served1 = servePluginCtx(p1ctx, t, e.p1, "old", e.sock, func() {
+		if sample {
+			e.held.Store(lockHeldIn(e.p1.StateDir))
+		}
+	})
 	if n, err := nameOn(t.Context(), clientTo(t, e.sock, nil)); n != "old" || err != nil {
 		t.Fatalf("the old process answers %q, %v", n, err)
 	}

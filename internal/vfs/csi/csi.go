@@ -70,6 +70,10 @@ type NodePlugin struct {
 	CacheBytes int64
 	// SweepCache replaces the walk of the node cache that Serve starts in the background.
 	SweepCache func(dir string)
+	// Follow, when set, makes the plugin follow the node cache of a process that owns it, until the promotion that a
+	// takeover starts at SERVING. The caller sets it only after store.CanFollow, and only for a process that asked for a
+	// takeover. Nil makes Serve own the cache at once.
+	Follow *Follow
 	// Attach lets the plugin serve a repos volume. Nil refuses every repos volume.
 	Attach *AttachConfig
 	// mu guards vols, ctlOwners and reposPods. It is never held across a mount, a scan of mountinfo or a delete.
@@ -92,6 +96,8 @@ type NodePlugin struct {
 	passed *passedListener
 	// connTimeout replaces connectionTimeout when it is not zero.
 	connTimeout time.Duration
+	// fol is the state of the follower cache; follow.go describes it.
+	fol followState
 }
 
 type volume struct {
@@ -296,11 +302,24 @@ const connectionTimeout = 5 * time.Second
 
 // Serve answers CSI calls on the unix socket until ctx ends.
 func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
-	release, err := store.HoldNodeCache(filepath.Join(p.StateDir, "cache"))
-	if err != nil {
-		return err
+	cacheDir := filepath.Join(p.StateDir, "cache")
+	var release func()
+	if p.Follow == nil {
+		rel, err := store.HoldNodeCache(cacheDir)
+		if err != nil {
+			return err
+		}
+		release = rel
+		p.closePromoted()
+	} else {
+		if err := p.useFollow(); err != nil {
+			return err
+		}
+		release = p.dropFollow
 	}
-	defer release()
+	var workers sync.WaitGroup
+	ctx, stop := context.WithCancel(ctx)
+	defer p.endServe(stop, &workers, release)
 	pl, err := p.listenEndpoint(socket)
 	if err != nil {
 		return err
@@ -323,17 +342,31 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		p.socket = filepath.Clean(socket)
 	}
 	p.mu.Unlock()
-	go func() { <-ctx.Done(); s.Stop() }()
+	go func() { <-ctx.Done(); p.awaitExports(); s.Stop() }()
 	sweep := p.SweepCache
 	if sweep == nil {
 		sweep = p.sweepCache
 	}
+	promoted := p.promotedChan()
 	swept := make(chan struct{})
+	workers.Add(2)
 	go func() {
+		defer workers.Done()
 		defer close(swept)
-		sweep(filepath.Join(p.StateDir, "cache"))
+		select {
+		case <-promoted:
+			sweep(cacheDir)
+		case <-ctx.Done():
+		}
 	}()
-	go store.Maintain(ctx, store.MaintainOptions{Every: time.Second, MaxBytes: p.CacheBytes, Dir: filepath.Join(p.StateDir, "cache"), EvictAfter: swept})
+	go func() {
+		defer workers.Done()
+		select {
+		case <-promoted:
+			store.Maintain(ctx, store.MaintainOptions{Every: time.Second, MaxBytes: p.CacheBytes, Dir: cacheDir, EvictAfter: swept})
+		case <-ctx.Done():
+		}
+	}()
 	return s.Serve(pl)
 }
 

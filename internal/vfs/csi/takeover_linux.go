@@ -96,6 +96,8 @@ type groupExport struct {
 	items []lower.GroupItem
 	mu    sync.Mutex
 	over  bool
+	// unfence ends the count that makes Serve wait for this export; it runs once.
+	unfence func()
 }
 
 // endpoint is a listener that moves with the group: the duplicate that travels as an item, and what the old process does
@@ -106,6 +108,8 @@ type endpoint struct {
 	unpark func()
 	keep   func(bool)
 	stop   func()
+	// csi marks the endpoint of csi.sock, which stops last.
+	csi bool
 }
 
 // releaseEndpoints closes the duplicates. A rollback serves the paths again; after SERVING the new process owns them,
@@ -177,20 +181,31 @@ func (g *groupExport) Rollback() error {
 	err := g.GroupExport.Rollback()
 	releaseEndpoints(g.eps, true)
 	g.p.unfreeze(g.tok)
+	g.unfence()
 	return err
 }
 
 // Done ends the export for good: the old plugin stays frozen until it ends. When listeners moved, the old plugin stops
 // serving on them without unlinking the paths, which closes the connections that it accepted, and the kubelet and the
-// pods reconnect to the new process.
+// pods reconnect to the new process. The server of csi.sock stops last, after the hosts closed, so that the end of Serve
+// shows that the old process gave the node cache up.
 func (g *groupExport) Done() error {
 	if err := g.end(); err != nil {
 		return err
 	}
+	defer g.unfence()
 	err := g.GroupExport.Done()
 	releaseEndpoints(g.eps, false)
 	for _, e := range g.eps {
-		e.stop()
+		if !e.csi {
+			e.stop()
+		}
+	}
+	g.p.closeHosts()
+	for _, e := range g.eps {
+		if e.csi {
+			e.stop()
+		}
 	}
 	return err
 }
@@ -198,6 +213,18 @@ func (g *groupExport) Done() error {
 // exportGroup freezes the plugin, refuses what a takeover cannot move before it drains anything, and exports the
 // lowers. The plugin stays frozen until Rollback, and for good after Done.
 func (p *NodePlugin) exportGroup(ctx context.Context, listeners bool) (lower.GroupExport, error) {
+	if err := p.beginExport(); err != nil {
+		return nil, err
+	}
+	x, err := p.exportGroupFrozen(ctx, listeners)
+	if err != nil {
+		p.endExport()
+		return nil, err
+	}
+	return x, nil
+}
+
+func (p *NodePlugin) exportGroupFrozen(ctx context.Context, listeners bool) (lower.GroupExport, error) {
 	lt, ok := p.Transport.(LowerTransport)
 	if !ok {
 		return nil, errors.New("the transport cannot export its lowers")
@@ -240,7 +267,7 @@ func (p *NodePlugin) exportGroup(ctx context.Context, listeners bool) (lower.Gro
 		p.unfreeze(tok)
 		return nil, err
 	}
-	return &groupExport{p: p, GroupExport: x, meta: meta, tok: tok, eps: eps}, nil
+	return &groupExport{p: p, GroupExport: x, meta: meta, tok: tok, eps: eps, unfence: sync.OnceFunc(p.endExport)}, nil
 }
 
 // endpoints duplicates the listeners that move with the group: csi.sock, when this process serves an absolute socket
@@ -279,7 +306,7 @@ func (p *NodePlugin) endpoints(transportItems int) (eps []endpoint, entries []li
 		if err != nil {
 			return eps, entries, err
 		}
-		if err := add(endpoint{f, ln.park, ln.unpark, ln.keepPath, srv.Stop}, listenerEntry{Kind: listenerCSI, Path: socket, Dev: ln.id.dev, Ino: ln.id.ino}); err != nil {
+		if err := add(endpoint{f, ln.park, ln.unpark, ln.keepPath, srv.Stop, true}, listenerEntry{Kind: listenerCSI, Path: socket, Dev: ln.id.dev, Ino: ln.id.ino}); err != nil {
 			return eps, entries, err
 		}
 	}
@@ -291,7 +318,7 @@ func (p *NodePlugin) endpoints(transportItems int) (eps []endpoint, entries []li
 			return eps, entries, fmt.Errorf("the control socket of the volume %s: %w", id, err)
 		}
 		hid := h.ID()
-		if err := add(endpoint{f, h.Park, h.Unpark, h.Handover, h.Stop}, listenerEntry{Kind: listenerCtl, Path: filepath.Clean(h.Sock), Volume: id, Dev: hid.Dev, Ino: hid.Ino, Instance: h.Srv.Instance()}); err != nil {
+		if err := add(endpoint{f, h.Park, h.Unpark, h.Handover, h.Stop, false}, listenerEntry{Kind: listenerCtl, Path: filepath.Clean(h.Sock), Volume: id, Dev: hid.Dev, Ino: hid.Ino, Instance: h.Srv.Instance()}); err != nil {
 			return eps, entries, err
 		}
 	}
@@ -374,6 +401,26 @@ func (a *adoptedGroup) Start() {
 		a.p.mu.Lock()
 		a.p.passed = a.ln
 		a.p.mu.Unlock()
+	}
+	a.p.startPromotion()
+}
+
+// closeHosts closes the host of every workspace volume without unlinking a path, after Done: the new process serves the
+// control sockets, and the old process must give the node cache up so that the new process can promote. The plugin
+// keeps its volumes; it is frozen and ends.
+func (p *NodePlugin) closeHosts() {
+	p.mu.Lock()
+	var hs []*ctlhost.Host
+	for _, v := range p.vols {
+		if v.lay != nil && v.lay.host != nil {
+			hs = append(hs, v.lay.host)
+		}
+	}
+	p.mu.Unlock()
+	for _, h := range hs {
+		h.Handover(true)
+		h.Stop()
+		h.Close()
 	}
 }
 
@@ -470,6 +517,25 @@ func (p *NodePlugin) takeEndpoints(socket string, pl takeoverPlan, items []lower
 // listener, or refuses the takeover, the call reports the refusal as an error before READY, the old process serves on,
 // and the caller takes the cold path. The plugin answers Aborted to publishes and unpublishes until the takeover ended.
 func (p *NodePlugin) RequestTakeover(ctx context.Context, path, socket string, rb Rebuilder) (bool, error) {
+	if p.Follow == nil {
+		return p.requestTakeover(ctx, path, socket, rb)
+	}
+	if err := p.claimAttempt(); err != nil {
+		return false, err
+	}
+	if err := p.holdFollow(); err != nil {
+		p.finishAttempt(false)
+		return false, err
+	}
+	taken, err := p.requestTakeover(ctx, path, socket, rb)
+	if !taken {
+		p.dropFollow()
+	}
+	p.finishAttempt(taken)
+	return taken, err
+}
+
+func (p *NodePlugin) requestTakeover(ctx context.Context, path, socket string, rb Rebuilder) (bool, error) {
 	lt, ok := p.Transport.(LowerTransport)
 	if !ok {
 		return false, errors.New("the transport cannot adopt lowers")

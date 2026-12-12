@@ -129,7 +129,8 @@ count internal/vfs/layers schemas 14
 count internal/vfs/layers processes 1
 count internal/vfs/store servers 2
 count internal/vfs/store schemas 2
-count internal/vfs/store processes 3
+# The killed-owner test runs the test binary once as the owner of a node cache, whose real lock and process the follower proves.
+count internal/vfs/store processes 4
 # The upstream record test runs one script that makes its remotes.
 # The history mark test makes its history with git init and two git fast-import runs: 3 processes.
 count internal/vfs/importer processes 20

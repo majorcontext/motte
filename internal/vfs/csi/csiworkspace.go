@@ -88,7 +88,9 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 		return nil, err
 	}
 	ws, h, epoch := p.assemble(ws, ctlDir, pub, base, tel)
-	p.openHistory(ctx, h, pub.Repo, base, tel)
+	if !p.following() {
+		p.openHistory(ctx, h, pub.Repo, base, tel)
+	}
 	att, err := p.Transport.Attach(ctx, ws)
 	if err != nil {
 		h.Close()
@@ -115,6 +117,9 @@ func (p *NodePlugin) assemble(ws transport.Workspace, ctlDir string, pub volattr
 	st.OnRefusal(srv.ObserveRefusal)
 	h := &ctlhost.Host{Srv: srv, Cache: cache, Sock: filepath.Join(ctlDir, volattr.CtlSocket), Guard: p.ctlGuard(ctlDir), UID: int(p.UID), GID: int(p.GID), Tel: tel, Segments: true,
 		OnPrepare: func() error { return p.recordCtlDir(ws.StateDir, ctlDir) }}
+	if p.following() {
+		h.FollowScratch = p.Follow.Scratch
+	}
 	ws.Cache, ws.Base, ws.LayerEnv, ws.Host = cache, base, pub.LayerEnv, h
 	return ws, h, epoch
 }

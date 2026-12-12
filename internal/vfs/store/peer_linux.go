@@ -1,0 +1,141 @@
+//go:build linux
+
+package store
+
+import (
+	"context"
+	"errors"
+	"os"
+	"slices"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	exitPoll     = 50 * time.Millisecond
+	promoteBound = 30 * time.Second
+	promoteRetry = time.Second
+)
+
+// OwnerProof is what a follower knows about the process that owns the node cache: its id and a handle on it. The proof
+// owns the handle, and Close ends it exactly once, after the last wait.
+type OwnerProof struct {
+	PID    int
+	fd     int
+	opened bool
+	once   sync.Once
+	Exited func(context.Context) error
+	Gone   func() bool
+}
+
+func (p *OwnerProof) Close() {
+	if p != nil && p.opened {
+		p.once.Do(func() { _ = unix.Close(p.fd) })
+	}
+}
+
+// CanFollow reports whether this system can prove the owner of a node cache: /proc/locks names the holders of a lock and
+// pidfd_open gives a handle on a process. It returns the reason when it cannot.
+func CanFollow() error {
+	fd, err := unix.PidfdOpen(unix.Getpid(), 0)
+	if err != nil {
+		return err
+	}
+	_ = unix.Close(fd)
+	_, err = os.ReadFile("/proc/locks")
+	return err
+}
+
+// ProveOwner returns the proof when the process that probe names, the one that answers at the handoff socket as a
+// takeover server with the user of the caller, holds the exclusive lock of the node cache dir. It opens a handle on that
+// process before it reads the lock table, so the process id cannot name another process by the time that the wait uses
+// it. A system without pidfd gives no proof, and no follower is made.
+func ProveOwner(dir string, probe func() (int, bool)) *OwnerProof {
+	pid, ok := probe()
+	if !ok {
+		return nil
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return nil
+	}
+	holders, err := NodeCacheLockHolders(dir)
+	if err != nil || !slices.Contains(holders, pid) {
+		_ = unix.Close(fd)
+		return nil
+	}
+	p := &OwnerProof{PID: pid, fd: fd, opened: true}
+	p.Exited = func(ctx context.Context) error { return WaitPidfd(ctx, fd) }
+	p.Gone = func() bool { ended, err := pidfdReady(fd); return err == nil && ended }
+	return p
+}
+
+// pidfdReady reports that the process behind fd ended: a pidfd turns readable (and hangs up) at the exit. A descriptor
+// that is closed or in error says nothing about the process, so it is an error and no exit.
+func pidfdReady(fd int) (bool, error) {
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(fds, 0)
+	if err != nil {
+		return false, err
+	}
+	if n == 0 {
+		return false, nil
+	}
+	if fds[0].Revents&(unix.POLLNVAL|unix.POLLERR) != 0 {
+		return false, errors.New("store: the handle on the owner of the node cache is unusable")
+	}
+	return fds[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0, nil
+}
+
+// WaitPidfd returns when the process behind fd has ended, or an error when ctx ends first.
+func WaitPidfd(ctx context.Context, fd int) error {
+	for {
+		ended, err := pidfdReady(fd)
+		if err != nil {
+			return err
+		}
+		if ended {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(exitPoll):
+		}
+	}
+}
+
+// PromoteLoop runs promote until the process owns the node cache: first once with the bound promoteBound, then, after
+// one report of the timeout, every promoteRetry with no wait of its own, until it returns nil or ctx ends. report gets
+// the outcome ("timeout" once, then "promoted" or "failed") with the time since the start and the last error. A
+// follower that never promotes serves reads from the store and writes nothing in the node cache.
+func PromoteLoop(ctx context.Context, promote func(ctx context.Context) error, report func(outcome string, waited time.Duration, err error)) {
+	t0 := time.Now()
+	pctx, cancel := context.WithTimeout(ctx, promoteBound)
+	err := promote(pctx)
+	cancel()
+	for timedOut := false; errors.Is(err, ErrNodeCacheOwned) && ctx.Err() == nil; {
+		if !timedOut {
+			report("timeout", time.Since(t0), err)
+			timedOut = true
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(promoteRetry):
+		}
+		cancelled, stop := context.WithCancel(ctx)
+		stop()
+		err = promote(cancelled)
+	}
+	if err != nil && ctx.Err() != nil {
+		return
+	}
+	outcome := "promoted"
+	if err != nil {
+		outcome = "failed"
+	}
+	report(outcome, time.Since(t0), err)
+}
