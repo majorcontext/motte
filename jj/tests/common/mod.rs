@@ -335,6 +335,26 @@ fn has(st: &State, rq: &Value) -> Answer {
     Ok(json!({"present": present}))
 }
 
+fn get_object(st: &mut State, rq: &Value) -> Answer {
+    let sha = rq["sha"].as_str().filter(|s| is_sha(s));
+    st.gets.extend(sha.map(str::to_owned));
+    let (k, d) = st
+        .objects
+        .get(sha.ok_or_else(|| invalid("bad sha"))?)
+        .ok_or_else(not_found)?;
+    if d.len() as u64 > MAX_OBJECT_BYTES {
+        return Err(("vcs_object_too_large", "object too large".to_owned()));
+    }
+    Ok(json!({"type": k, "data": B64.encode(d)}))
+}
+
+fn whoami(st: &State) -> Value {
+    if st.no_instance {
+        return json!({"workspace": st.workspace});
+    }
+    json!({"workspace": st.workspace, "instance": st.instance, "epoch": st.epoch})
+}
+
 fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
     let op = rq["op"].as_str().unwrap_or("");
     if st
@@ -350,18 +370,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         return Err((code, "the daemon is set to fail".to_owned()));
     }
     match op {
-        "get" => {
-            let sha = rq["sha"].as_str().filter(|s| is_sha(s));
-            st.gets.extend(sha.map(str::to_owned));
-            let (k, d) = st
-                .objects
-                .get(sha.ok_or_else(|| invalid("bad sha"))?)
-                .ok_or_else(not_found)?;
-            if d.len() as u64 > MAX_OBJECT_BYTES {
-                return Err(("vcs_object_too_large", "object too large".to_owned()));
-            }
-            Ok(json!({"type": k, "data": B64.encode(d)}))
-        }
+        "get" => get_object(st, rq),
         "put" => Ok(json!({"sha": store(st, &rq["type"], &rq["data"])?})),
         "putbatch" => putbatch(st, rq),
         "has" => has(st, rq),
@@ -378,12 +387,7 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "layerpack" => layer_pack(rq),
         "layerstate" => layer_state(rq),
         "spans" if st.span_relay.is_some() => Ok(take_spans(st, rq)),
-        "whoami" if !st.workspace.is_empty() && st.no_instance => {
-            Ok(json!({"workspace": st.workspace}))
-        }
-        "whoami" if !st.workspace.is_empty() => {
-            Ok(json!({"workspace": st.workspace, "instance": st.instance, "epoch": st.epoch}))
-        }
+        "whoami" if !st.workspace.is_empty() => Ok(whoami(st)),
         "layermounts" => Ok(
             json!({"layers": [{"index": 0, "key": "e351e3da624489c7b14a883bfd25fe209c9624ddcf8d1ec665b36a51a047d594", "hit": false, "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "roots": ["node_modules"]}]}),
         ),
