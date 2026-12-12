@@ -43,6 +43,7 @@ var (
 	ErrSmallFull          = errors.New("motte: small commit store full")
 	ErrSmallRefused       = errors.New("motte: small commit refused")
 	ErrSmallExpired       = errors.New("motte: small commit decision expired")
+	ErrSmallEpoch         = errors.New("motte: small commit epoch is not the epoch of the grant")
 	// ErrRedirect is the error of a 3xx answer. The client follows no redirect, so a grant never leaves the base URL.
 	ErrRedirect = errors.New("motte: unexpected redirect")
 	// ErrUnexpected is the error of a failure answer that carries no wire error body.
@@ -84,6 +85,7 @@ var sentinels = map[api.Code]error{
 	api.CodeSmallFull:          ErrSmallFull,
 	api.CodeSmallRefused:       ErrSmallRefused,
 	api.CodeSmallExpired:       ErrSmallExpired,
+	api.CodeSmallEpoch:         ErrSmallEpoch,
 }
 
 // Error is a failure answer of the store. errors.Is matches the sentinel of its code.

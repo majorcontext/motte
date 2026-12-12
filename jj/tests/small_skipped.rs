@@ -69,7 +69,11 @@ fn each_reason_that_skips_the_small_commit_is_a_span_with_that_reason() {
     );
     assert_eq!(
         skipped_reason(|st| st.fail_small = Some("vcs_small_full".into()), ON),
-        ["rejected"; 2]
+        ["quota_full"; 2]
+    );
+    assert_eq!(
+        skipped_reason(|st| st.fail_small = Some("vcs_small_epoch".into()), ON),
+        ["epoch_mismatch"; 2]
     );
 }
 

@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 	"go.majorcontext.com/motte/internal/meta/smallstore"
 	"go.majorcontext.com/motte/internal/store"
 )
+
+var errSmallEpoch = errors.New("server: the epoch of the small commit is not the epoch of the grant")
 
 const (
 	smallBodyBytes      = smallstore.MaxBody
@@ -42,8 +45,11 @@ func (s *Server) commitSmall(w http.ResponseWriter, r *http.Request, c call) err
 	if len(data) > smallBodyBytes || len(req.Items) > smallstore.MaxItems {
 		return smallstore.ErrTooLarge
 	}
+	if req.Epoch != c.claims.Epoch {
+		return errSmallEpoch
+	}
 	sum := sha256.Sum256(data)
-	if req.ID == "" || req.Digest != hex.EncodeToString(sum[:]) || req.Epoch != c.claims.Epoch || req.ExpectGeneration < 0 || len(req.Heads) == 0 {
+	if req.ID == "" || req.Digest != hex.EncodeToString(sum[:]) || req.ExpectGeneration < 0 || len(req.Heads) == 0 {
 		return store.ErrInvalid
 	}
 	stored, items, err := s.checkSmall(r, c, req, data)

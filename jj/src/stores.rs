@@ -1713,6 +1713,10 @@ fn decided_earlier(e: &StoreError) -> bool {
         if wire == "vcs_small_refused" || wire == "vcs_small_expired")
 }
 
+fn wire_is(e: &StoreError, name: &str) -> bool {
+    matches!(e, StoreError::Daemon { code: Code::Other(wire), .. } if wire == name)
+}
+
 fn skip_reason(e: &StoreError, in_doubt: bool, over_bounds: bool) -> &'static str {
     if e.is(&Code::UnknownOp) {
         "unknown_op"
@@ -1720,6 +1724,10 @@ fn skip_reason(e: &StoreError, in_doubt: bool, over_bounds: bool) -> &'static st
         "bounds"
     } else if in_doubt {
         "doubt"
+    } else if wire_is(e, "vcs_small_full") {
+        "quota_full"
+    } else if wire_is(e, "vcs_small_epoch") {
+        "epoch_mismatch"
     } else if refused(e) || decided_earlier(e) {
         "rejected"
     } else {
@@ -2296,5 +2304,35 @@ mod skip_tests {
         let local = StoreError::Local("an object passes the limit".into());
         assert_eq!(skip_reason(&local, true, true), "bounds");
         assert_eq!(skip_reason(&local, true, false), "doubt");
+    }
+
+    #[test]
+    fn a_full_small_commit_quota_is_not_counted_as_a_rejection() {
+        let full = StoreError::Daemon {
+            code: Code::Other("vcs_small_full".into()),
+            message: "the small commit quota is full".into(),
+            coded: true,
+        };
+        assert_eq!(skip_reason(&full, false, false), "quota_full");
+    }
+
+    #[test]
+    fn an_unknown_coded_refusal_stays_rejected() {
+        let other = StoreError::Daemon {
+            code: Code::Other("vcs_small_unheard".into()),
+            message: "a code that this shim does not know".into(),
+            coded: true,
+        };
+        assert_eq!(skip_reason(&other, false, false), "rejected");
+    }
+
+    #[test]
+    fn an_epoch_of_another_grant_is_counted_as_its_own_reason() {
+        let epoch = StoreError::Daemon {
+            code: Code::Other("vcs_small_epoch".into()),
+            message: "the epoch of the small commit is not the epoch of the grant".into(),
+            coded: true,
+        };
+        assert_eq!(skip_reason(&epoch, false, false), "epoch_mismatch");
     }
 }

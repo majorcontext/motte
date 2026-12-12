@@ -74,6 +74,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeSmallRefused, "the request id belongs to another command", nil)
 	case errors.Is(err, smallstore.ErrExpired):
 		s.writeError(w, api.CodeSmallExpired, "the decision of the request id expired", nil)
+	case errors.Is(err, errSmallEpoch):
+		s.writeError(w, api.CodeSmallEpoch, "the epoch of the small commit is not the epoch of the grant", nil)
 	case errors.Is(err, smallstore.ErrTooLarge):
 		s.writeError(w, api.CodeObjectTooLarge, "the small commit is too large", nil)
 	case errors.Is(err, smallstore.ErrInvalid):
