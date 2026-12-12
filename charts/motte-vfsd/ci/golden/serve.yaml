@@ -63,6 +63,10 @@ spec:
                   fieldPath: metadata.name
             - name: OTEL_SERVICE_NAME
               value: motte-vfsd
+            - name: MOTTE_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
           securityContext:
             privileged: true
           resources:

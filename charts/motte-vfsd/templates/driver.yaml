@@ -10,9 +10,18 @@
 {{- if not .Values.allowedNamespaces }}{{ fail "allowedNamespaces is required: list the namespaces whose pods may publish a workspace volume" }}{{ end -}}
 {{- $plugins := printf "%s/plugins/%s" .Values.kubeletDir .Values.driverName -}}
 {{- $serve := .Values.takeover.serve -}}
+{{- $sidecar := .Values.takeover.registrarSidecar -}}
 {{- $standalone := .Values.takeover.standaloneRegistrar -}}
+{{- $allNodes := .Values.takeover.registrarAllNodes -}}
 {{- $rolling := .Values.takeover.rollingUpdate -}}
-{{- if and $rolling (not (and $serve $standalone)) }}{{ fail "takeover.rollingUpdate needs takeover.serve and takeover.standaloneRegistrar: the surge pod needs a handoff server to take over from, and a registrar that is no sidecar" }}{{ end -}}
+{{- if not (or $sidecar $standalone) }}{{ fail "takeover.registrarSidecar=false needs takeover.standaloneRegistrar: no node would have a registrar" }}{{ end -}}
+{{- if and $rolling (not (and $serve $standalone $allNodes (not $sidecar))) }}{{ fail "takeover.rollingUpdate needs takeover.serve, takeover.standaloneRegistrar, takeover.registrarAllNodes and takeover.registrarSidecar=false: the surge pod needs a handoff server to take over from, and a registrar on every node that is no sidecar" }}{{ end -}}
+{{- if and $standalone (not $allNodes) }}
+{{- if not .Values.takeover.registrarLabel }}{{ fail "takeover.registrarLabel is empty: set it, or set takeover.registrarAllNodes" }}{{ end -}}
+{{- if hasKey .Values.nodeSelector .Values.takeover.registrarLabel }}{{ fail "takeover.registrarLabel is a key of nodeSelector: the label would select nothing new" }}{{ end -}}
+{{- range .Values.nodeSelectorExpressions }}{{ if eq .key $.Values.takeover.registrarLabel }}{{ fail "takeover.registrarLabel is a key of nodeSelectorExpressions: the label would select nothing new" }}{{ end }}{{ end -}}
+{{- end }}
+{{- range .Values.extraEnv }}{{ if eq .name "MOTTE_POD_UID" }}{{ fail "extraEnv may not set MOTTE_POD_UID: the chart sets it from the pod" }}{{ end }}{{ end -}}
 {{- $handoff := printf "%s/csi-handoff.sock" .Values.stateDir -}}
 apiVersion: storage.k8s.io/v1
 kind: CSIDriver
@@ -109,6 +118,12 @@ spec:
                   fieldPath: metadata.name
             - name: OTEL_SERVICE_NAME
               value: motte-vfsd
+            {{- if $serve }}
+            - name: MOTTE_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -141,7 +156,7 @@ spec:
               mountPath: /etc/motte-vfsd-attach
               readOnly: true
             {{- end }}
-        {{- if not $standalone }}
+        {{- if $sidecar }}
         - name: registrar
           image: {{ .Values.registrar.image }}
           args:
@@ -158,7 +173,7 @@ spec:
           hostPath:
             path: {{ $plugins }}
             type: DirectoryOrCreate
-        {{- if not $standalone }}
+        {{- if $sidecar }}
         - name: registration
           hostPath:
             path: {{ .Values.kubeletDir }}/plugins_registry

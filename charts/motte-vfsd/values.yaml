@@ -21,15 +21,22 @@ takeover:
   # gives the pod the grace period of one takeover. The update strategy stays OnDelete. Only the plugin container and
   # the state directory change: nothing else of the node reaches stateDir by path.
   serve: false
-  # standaloneRegistrar takes the registrar out of the plugin pod and runs it in the DaemonSet motte-vfsd-registrar,
-  # only on the nodes that carry the label registrarLabel=true. A node moves to it in this order: the plugin pod of the
-  # node is deleted (its sidecar unregisters the driver, and the new template has none), the new plugin serves, and then
-  # the operator labels the node. The chart never starts a registrar on a node by itself.
+  # registrarSidecar keeps the registrar as a container of the plugin pod. It turns off last on the way forward and on first
+  # on the way back; the render fails with it off and standaloneRegistrar off.
+  registrarSidecar: true
+  # standaloneRegistrar adds the DaemonSet motte-vfsd-registrar, only on the nodes that carry the label registrarLabel=true
+  # (or every node of the plugin when registrarAllNodes is set). Both registrars exist during the move, and the chart
+  # starts none on a node by itself, so no node has two: a node moves in this order, with the plugin pod of the node
+  # deleted and gone (its sidecar unregistered the driver), then the node labelled, and the registrar retries until the
+  # new plugin serves. Do not label a node whose old pod still exists.
   standaloneRegistrar: false
   registrarLabel: motte.dev/registrar
+  # registrarAllNodes selects every node of the plugin without the label, so a node that joins gets a registrar. It
+  # needs the sidecar off, and rollingUpdate needs it. Do not set it while a pod still has the sidecar.
+  registrarAllNodes: false
   # rollingUpdate makes the DaemonSet update with maxSurge 1 and maxUnavailable 0. Turn it on only after every plugin pod
-  # serves a handoff server and no pod has a registrar sidecar left; it fails the render without serve and
-  # standaloneRegistrar. It also needs the readiness probe of the next phase (see the design note), which the chart does
+  # serves a handoff server and no pod has a registrar sidecar left; it fails the render without serve,
+  # standaloneRegistrar, registrarAllNodes and registrarSidecar=false. It also needs the readiness probe of the next phase (see the design note), which the chart does
   # not have yet: the probe renders and only tests the name of the handoff socket.
   rollingUpdate: false
 

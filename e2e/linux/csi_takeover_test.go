@@ -50,7 +50,7 @@ func (r *csiRig) start(t *testing.T, name, bin string, extra ...string) *daemon 
 	cmd := testcount.Command(t, "unshare", append([]string{"--mount", bin, "csi", "-endpoint", r.sock, "-state", r.state, "-api", "http://127.0.0.1:1",
 		"-grant-key-file", r.key, "-allowed-namespaces", "ns", "-uid", "0", "-gid", "0"}, extra...)...)
 	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(), "POD_NAME="+name)
+	cmd.Env = append(os.Environ(), "MOTTE_POD_UID="+name)
 	return spawn(t, name, cmd)
 }
 

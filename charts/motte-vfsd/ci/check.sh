@@ -1,6 +1,6 @@
 #!/bin/sh
-# Renders the chart for each case of ci/cases and compares it with ci/golden; --update rewrites the golden files.
-# A render that must fail is listed with the text of its error.
+# Renders the chart for each case of ci/cases and compares it with ci/golden; --update rewrites the golden files. Then
+# it checks that each forbidden combination of values fails to render with its message.
 set -eu
 cd "$(dirname "$0")/.."
 status=0
@@ -14,8 +14,20 @@ for f in ci/cases/*.yaml; do
     status=1
   fi
 done
-if helm template motte-vfsd . -f ci/common.yaml --set takeover.rollingUpdate=true 2>&1 | grep -q 'takeover.rollingUpdate needs takeover.serve and takeover.standaloneRegistrar'; then :; else
-  echo "takeover.rollingUpdate without the two stages before it must not render" >&2
-  status=1
-fi
+fails() {
+  msg=$1
+  shift
+  if ! helm template motte-vfsd . -f ci/common.yaml "$@" 2>&1 | grep -q -- "$msg"; then
+    echo "helm template $* must fail with: $msg" >&2
+    status=1
+  fi
+}
+fails 'registrarSidecar=false needs takeover.standaloneRegistrar' --set takeover.registrarSidecar=false
+fails 'takeover.rollingUpdate needs' --set takeover.rollingUpdate=true
+fails 'takeover.rollingUpdate needs' --set takeover.serve=true --set takeover.standaloneRegistrar=true --set takeover.registrarSidecar=false --set takeover.rollingUpdate=true
+fails 'takeover.rollingUpdate needs' --set takeover.serve=true --set takeover.standaloneRegistrar=true --set takeover.registrarAllNodes=true --set takeover.rollingUpdate=true
+fails 'takeover.registrarLabel is empty' --set takeover.standaloneRegistrar=true --set takeover.registrarLabel=
+fails 'is a key of nodeSelector:' --set takeover.standaloneRegistrar=true --set takeover.registrarLabel=kubernetes.io/os
+fails 'is a key of nodeSelectorExpressions' --set takeover.standaloneRegistrar=true --set takeover.registrarLabel=zone --set 'nodeSelectorExpressions[0].key=zone' --set 'nodeSelectorExpressions[0].operator=Exists'
+fails 'extraEnv may not set MOTTE_POD_UID' --set 'extraEnv[0].name=MOTTE_POD_UID' --set 'extraEnv[0].value=x'
 exit $status

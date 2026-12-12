@@ -675,3 +675,38 @@ func TestTheChartGraceCoversTheTerminationGrace(t *testing.T) {
 		t.Fatalf("the chart gives %ds, less than TerminationGrace %v", n, TerminationGrace)
 	}
 }
+
+func TestABeforeGOFailureRefusesTheTakeoverAndOnlyARollbackRunsOnRollback(t *testing.T) {
+	t.Parallel()
+	for _, fail := range []bool{true, false} {
+		g := &fakeGroup{n: 1}
+		sock := filepath.Join(privateDir(t), "g.sock")
+		ln, err := listenTakeover(sock)
+		must(t, err)
+		defer ln.Close()
+		before, rolled := 0, 0
+		s := &GroupServer{Hello: NewGroupHello(), Export: func(context.Context, bool) (GroupExport, error) { return g, nil },
+			BeforeGO: func() error {
+				before++
+				if fail {
+					return errors.New("disk full")
+				}
+				return nil
+			}, OnRollback: func() { rolled++ }}
+		ended := make(chan bool, 1)
+		go func() {
+			c, err := ln.AcceptUnix()
+			if err != nil {
+				ended <- false
+				return
+			}
+			defer c.Close()
+			ended <- s.once(t.Context(), c)
+		}()
+		taken, _ := RequestGroupTakeover(t.Context(), sock, NewGroupHello(), adoptNothing)
+		oldEnded := <-ended
+		if _, rb, done := g.counts(); before != 1 || taken == fail || oldEnded == fail || (rolled == 1) != fail || (rb == 1) != fail || (done == 1) == fail {
+			t.Fatalf("fail=%v before=%d rolled=%d rollbacks=%d dones=%d taken=%v oldEnded=%v", fail, before, rolled, rb, done, taken, oldEnded)
+		}
+	}
+}

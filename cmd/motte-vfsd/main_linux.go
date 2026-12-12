@@ -71,12 +71,23 @@ func runCSI(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	pod := os.Getenv("POD_NAME")
-	if err := checkPodName(*takeover, pod); err != nil {
-		return err
+	var ident string
+	if *takeover {
+		var err error
+		if ident, err = podIdentity(os.Getenv(podUIDEnv)); err != nil {
+			return err
+		}
 	}
-	if idleWhileSuperseded(ctx, *state, pod) {
-		return nil
+	nodeFree := func() (bool, error) {
+		live, err := csi.EndpointLive(*endpoint)
+		if err != nil || live {
+			return false, err
+		}
+		held, err := store.NodeCacheHeld(cacheDir)
+		return !held, err
+	}
+	if idle, err := idleWhileSuperseded(ctx, *takeover, *state, ident, nodeFree, freeCheckEvery); idle || err != nil {
+		return err
 	}
 	ctx, stopHealth := context.WithCancel(ctx)
 	defer stopHealth()
@@ -127,15 +138,16 @@ func runCSI(ctx context.Context, args []string) error {
 	var handoffSrv *csiHandoff
 	if *takeover {
 		var herr error
-		taken := func() {
-			if pod != "" {
-				if err := markSuperseded(*state, pod); err != nil {
-					logger.Error("the plugin could not record that it was taken over, so a restart of its container may take the node back", "error", err.Error())
-				}
+		taken := func() { stopPlugin() }
+		gs := p.TakeoverServer(func(format string, args ...any) { logger.Warn(fmt.Sprintf(format, args...)) })
+		gs.BeforeGO = func() error {
+			if err := markSuperseded(*state, ident); err != nil {
+				return fmt.Errorf("record the takeover before GO: %w", err)
 			}
-			stopPlugin()
+			return nil
 		}
-		if handoffSrv, herr = newCSIHandoff(handoff, p.TakeoverServer(func(format string, args ...any) { logger.Warn(fmt.Sprintf(format, args...)) }), taken); herr != nil {
+		gs.OnRollback = func() { unmarkSuperseded(*state, ident) }
+		if handoffSrv, herr = newCSIHandoff(handoff, gs, taken); herr != nil {
 			return herr
 		}
 		defer handoffSrv.stop()

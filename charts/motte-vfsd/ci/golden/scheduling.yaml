@@ -81,6 +81,10 @@ spec:
                   fieldPath: metadata.name
             - name: OTEL_SERVICE_NAME
               value: motte-vfsd
+            - name: MOTTE_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
           readinessProbe:
             exec:
               command:
@@ -137,8 +141,9 @@ spec:
 # Source: motte-vfsd/templates/registrar.yaml
 # The registrar has its own DaemonSet so that a surge pod of the plugin never starts a second registrar: that registrar
 # would remove the registration socket of the first at its SIGTERM and unregister the driver while the plugin serves.
-# It runs only on a node that carries the label takeover.registrarLabel, so an operator moves a node from the registrar
-# beside the plugin to this one without a moment with two registrars. It exits and restarts with backoff until the
+# It runs only on a node that carries the label takeover.registrarLabel (on every node of the plugin when
+# takeover.registrarAllNodes is set), so an operator moves a node from the registrar beside the plugin to this one without
+# a moment with two registrars. It exits and restarts with backoff until the
 # plugin serves csi.sock, as the container beside the plugin does.
 apiVersion: apps/v1
 kind: DaemonSet
@@ -159,7 +164,6 @@ spec:
       automountServiceAccountToken: false
       runtimeClassName: runc
       nodeSelector:
-        example.com/registrar: "true"
         kubernetes.io/os: linux
         pool: workspaces
       affinity:

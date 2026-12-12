@@ -1,8 +1,9 @@
 takeover:
   serve: true
   standaloneRegistrar: true
+  registrarSidecar: false
+  registrarAllNodes: true
   rollingUpdate: true
-  registrarLabel: example.com/registrar
 stateDir: /var/lib/motte,vfsd
 runtimeClassName: runc
 attachKeySecret:
