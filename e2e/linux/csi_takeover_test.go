@@ -26,7 +26,10 @@ import (
 
 const answers = "the takeover server answers at the handoff socket"
 
-type csiRig struct{ dir, sock, state, key string }
+type csiRig struct {
+	dir, sock, state, key string
+	api, ns               string
+}
 
 func newCSIRig(t *testing.T) *csiRig {
 	t.Helper()
@@ -36,7 +39,7 @@ func newCSIRig(t *testing.T) *csiRig {
 	dir, err := os.MkdirTemp("", "csitake")
 	mustf(t, err, "state dir")
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	r := &csiRig{dir, filepath.Join(dir, "c", "csi.sock"), filepath.Join(dir, "state"), filepath.Join(dir, "key.json")}
+	r := &csiRig{dir: dir, sock: filepath.Join(dir, "c", "csi.sock"), state: filepath.Join(dir, "state"), key: filepath.Join(dir, "key.json"), api: "http://127.0.0.1:1"}
 	k, err := signing.Generate()
 	mustf(t, err, "key")
 	pem, _ := k.PEM()
@@ -52,8 +55,13 @@ func (r *csiRig) start(t *testing.T, name, bin string, extra ...string) *daemon 
 
 func (r *csiRig) startEnv(t *testing.T, name, bin string, env []string, extra ...string) *daemon {
 	t.Helper()
-	cmd := testcount.Command(t, "unshare", append([]string{"--mount", bin, "csi", "-endpoint", r.sock, "-state", r.state, "-api", "http://127.0.0.1:1",
-		"-grant-key-file", r.key, "-allowed-namespaces", "ns", "-uid", "0", "-gid", "0"}, extra...)...)
+	enter := []string{"--mount"}
+	tool := "unshare"
+	if r.ns != "" {
+		tool, enter = "nsenter", []string{"--mount=/proc/" + r.ns + "/ns/mnt"}
+	}
+	cmd := testcount.Command(t, tool, append(append(enter, bin, "csi", "-endpoint", r.sock, "-state", r.state, "-api", r.api,
+		"-grant-key-file", r.key, "-allowed-namespaces", "ns", "-uid", "0", "-gid", "0"), extra...)...)
 	cmd.Dir = r.dir
 	cmd.Env = append(append(os.Environ(), "MOTTE_POD_UID="+name), env...)
 	return spawn(t, name, cmd)

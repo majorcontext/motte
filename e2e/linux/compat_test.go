@@ -28,6 +28,10 @@ import (
 const requireEnv = "MOTTE_TEST_REQUIRE_COMPAT"
 
 func TestMain(m *testing.M) {
+	if os.Getenv(workloadEnv) != "" {
+		workloadMain()
+		return
+	}
 	code := testcount.Run(m)
 	for _, d := range []string{builtDir, registrarDir, hookDir} {
 		if d != "" {
