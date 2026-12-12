@@ -1336,6 +1336,7 @@ pub fn span_attrs(body: &[u8], name: &str) -> Option<BTreeMap<String, String>> {
     let text = |a: opentelemetry_proto::tonic::common::v1::KeyValue| match a.value?.value? {
         Value::StringValue(s) => Some((a.key, s)),
         Value::IntValue(i) => Some((a.key, i.to_string())),
+        Value::BoolValue(b) => Some((a.key, b.to_string())),
         _ => None,
     };
     Some(span.attributes.into_iter().filter_map(text).collect())

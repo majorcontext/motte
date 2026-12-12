@@ -400,34 +400,116 @@ fn the_span_of_a_command_carries_its_outcome_class_and_the_version() {
     }
 }
 
-/// Catches a span that cannot tell which command ran or how many daemon requests it sent, so the
-/// effect of kept answers cannot be read per command.
+struct Seen {
+    ok: bool,
+    attrs: std::collections::BTreeMap<String, String>,
+    ops: Vec<String>,
+}
+
+fn span_of(
+    f: &common::Fixture,
+    ws: &common::Workspace,
+    args: &[&str],
+    extra: &[(&str, &str)],
+) -> Seen {
+    let (url, posts) = common::collector();
+    let mut env = vec![("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str())];
+    env.extend_from_slice(extra);
+    let before = f.daemon.state.lock().unwrap().log.len();
+    let (ok, _) = f.jj_try(&ws.mount, args, &env);
+    let ops = f.daemon.state.lock().unwrap().log[before..].to_vec();
+    let attrs = common::span_attrs(&posts.recv().unwrap(), "jj.command").unwrap();
+    Seen { ok, attrs, ops }
+}
+
+/// Catches counts that are not the requests that the daemon received, and a keep state that is
+/// reported on when nothing was kept.
 #[test]
-fn the_span_of_a_command_names_the_command_and_counts_its_daemon_requests() {
+fn the_span_counts_the_requests_that_the_daemon_received_and_names_the_command() {
     let f = common::Fixture::with(common::FakeDaemon::full());
     let ws = f.workspace(&[("a", "1")].into(), &[]);
-    let (url, posts) = common::collector();
-    let env = [("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str())];
-    let (ok, text) = f.jj_try(&ws.mount, &["file", "show", "-r", "@", "a"], &env);
-    assert!(ok, "{text}");
-    let attrs = common::span_attrs(&posts.recv().unwrap(), "jj.command").unwrap();
+    let Seen { ok, attrs, ops } = span_of(
+        &f,
+        &ws,
+        &["file", "show", "-r", "@", "a"],
+        &[("MOTTE_JJ_KEEP", "off")],
+    );
+    assert!(ok, "{attrs:?}");
     assert_eq!(attrs["command"], "file show");
-    for key in [
-        "requests_get",
-        "requests_getbatch",
-        "requests_walk",
-        "requests_whoami",
-        "keep_hits",
-        "keep_misses",
+    for (key, op) in [
+        ("requests_get", "get"),
+        ("requests_getbatch", "getbatch"),
+        ("requests_walk", "walk"),
+        ("requests_whoami", "whoami"),
     ] {
-        assert!(attrs[key].parse::<u64>().is_ok(), "{key} in {attrs:?}");
+        let want = ops.iter().filter(|o| *o == op).count().to_string();
+        assert_eq!(attrs[key], want, "{key}");
     }
+    assert!(
+        attrs["requests_get"].parse::<u64>().unwrap() > 0,
+        "{attrs:?}"
+    );
+    assert_eq!(attrs["keep_hits"], "0");
+    assert_eq!(attrs["keep_misses"], "0");
+    assert_eq!(attrs["keep"], "false");
+    assert_eq!(attrs["keep_used"], "false");
+    let via_server = std::env::var_os("MOTTE_TEST_VIA_SERVER").is_some();
+    assert_eq!(attrs["resident"], via_server.to_string());
     assert!(!attrs.contains_key("error_class"), "{attrs:?}");
 }
 
-/// Catches a failed command whose span cannot say which daemon error ended it.
+/// Catches a retry after a lost answer that is not counted: the request was written twice.
 #[test]
-fn a_failed_command_names_the_class_of_the_daemon_error() {
+fn a_request_that_is_sent_again_after_a_lost_answer_counts_each_time() {
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    let ws = f.workspace(&[("a", "1")].into(), &[]);
+    f.daemon.state.lock().unwrap().lose_answer_of = Some("get".into());
+    let Seen { ok, attrs, ops } = span_of(
+        &f,
+        &ws,
+        &["file", "show", "-r", "@", "a"],
+        &[("MOTTE_JJ_KEEP", "off")],
+    );
+    assert!(ok, "{attrs:?}");
+    assert_eq!(
+        attrs["requests_get"],
+        ops.iter().filter(|o| *o == "get").count().to_string()
+    );
+    assert!(
+        attrs["requests_get"].parse::<u64>().unwrap() >= 2,
+        "{attrs:?}"
+    );
+}
+
+/// Catches a handled answer that is reported as the failure of the command: a daemon without
+/// `token` makes the client go on without it, and the command then fails on its own.
+#[test]
+fn a_handled_unknown_op_and_a_user_error_leave_no_error_class() {
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    let ws = f.workspace(&[("a", "1")].into(), &[]);
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .unsupported
+        .insert("token".into());
+    span_of(&f, &ws, &["status"], &[("MOTTE_JJ_KEEP", "off")]);
+    let Seen { ok, attrs, ops } = span_of(
+        &f,
+        &ws,
+        &["file", "list", "-r", "nosuchrevision"],
+        &[("MOTTE_JJ_KEEP", "off")],
+    );
+    assert!(ops.iter().any(|o| o == "token"), "{ops:?}");
+    assert!(!ok, "{attrs:?}");
+    assert_eq!(attrs["outcome"], "user_error");
+    assert!(!attrs.contains_key("error_class"), "{attrs:?}");
+}
+
+/// Catches a span that names the class of a daemon failure that the command returned, and one
+/// that copies a daemon code or an argument that it does not know.
+#[test]
+fn the_span_names_the_class_of_the_daemon_failure_and_copies_no_free_text() {
     let f = common::Fixture::with(common::FakeDaemon::full());
     let ws = f.workspace(&[("a", "1")].into(), &[]);
     f.daemon
@@ -436,11 +518,35 @@ fn a_failed_command_names_the_class_of_the_daemon_error() {
         .unwrap()
         .failing
         .insert("get".into(), "vcs_claim_lost".into());
-    let (url, posts) = common::collector();
-    let env = [("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str())];
-    let (ok, _) = f.jj_try(&ws.mount, &["file", "show", "-r", "@", "a"], &env);
+    let Seen { ok, attrs, .. } = span_of(&f, &ws, &["file", "show", "-r", "@", "a"], &[]);
     assert!(!ok);
-    let attrs = common::span_attrs(&posts.recv().unwrap(), "jj.command").unwrap();
     assert_eq!(attrs["error_class"], "vcs_claim_lost");
-    assert_ne!(attrs["outcome"], "ok");
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .failing
+        .insert("get".into(), "zz_sentinel_code".into());
+    let config = f.dir.path().join("alias.toml");
+    std::fs::write(
+        &config,
+        "[aliases]\nzzsentinelalias = [\"file\", \"show\"]\n",
+    )
+    .unwrap();
+    let Seen { ok, attrs, .. } = span_of(
+        &f,
+        &ws,
+        &["zzsentinelalias", "-r", "@", "zzsentinelpath"],
+        &[("JJ_CONFIG", config.to_str().unwrap())],
+    );
+    assert!(!ok);
+    assert_eq!(
+        attrs.get("command").map(String::as_str),
+        Some("file show"),
+        "{attrs:?}"
+    );
+    assert_eq!(attrs["error_class"], "other");
+    for (key, value) in &attrs {
+        assert!(!value.contains("sentinel"), "{key}={value}");
+    }
 }

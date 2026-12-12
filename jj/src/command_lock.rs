@@ -104,6 +104,21 @@ pub async fn hook(
     helper: &CommandHelper,
     next: BoxedAsyncCliDispatch<'_>,
 ) -> Result<(), CommandError> {
+    let result = locked(ui, helper, next).await;
+    if let Err(e) = &result
+        && let Some(class) = motte_jj::ctl::class_of_chain(&*e.error)
+        && let Some(ctx) = motte_jj::context::try_current()
+    {
+        ctx.note_error(class);
+    }
+    result
+}
+
+async fn locked(
+    ui: &mut Ui,
+    helper: &CommandHelper,
+    next: BoxedAsyncCliDispatch<'_>,
+) -> Result<(), CommandError> {
     if adds_a_workspace(helper) {
         return Err(user_error(
             "`jj workspace add` is not supported: a motte workspace has one working copy. Keep \

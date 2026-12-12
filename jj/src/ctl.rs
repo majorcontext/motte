@@ -568,8 +568,9 @@ impl std::fmt::Debug for Conn {
     }
 }
 
-/// The name of the operation that an encoded request carries, for the blocking step of its call.
-fn error_class(e: &StoreError) -> &'static str {
+/// The class of a failure of the store, normalized: the wire code of the daemon, or the code that
+/// the client read from the text of an answer that carried none.
+pub fn error_class(e: &StoreError) -> &'static str {
     match e {
         StoreError::Daemon { code, .. } => match code {
             Code::InvalidRequest => "invalid_request",
@@ -591,13 +592,25 @@ fn error_class(e: &StoreError) -> &'static str {
     }
 }
 
-fn op_of(line: &[u8]) -> String {
-    let text = String::from_utf8_lossy(&line[..line.len().min(48)]);
+/// The class of the first failure of the store in the chain of causes of an error.
+pub fn class_of_chain(err: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if let Some(store) = e.downcast_ref::<StoreError>() {
+            return Some(error_class(store));
+        }
+        cur = e.source();
+    }
+    None
+}
+
+/// The name of the operation that an encoded request carries, for the blocking step of its call.
+fn op_name(line: &[u8]) -> &str {
+    let text = std::str::from_utf8(&line[..line.len().min(48)]).unwrap_or_default();
     text.split("\"op\":\"")
         .nth(1)
         .and_then(|rest| rest.split('"').next())
         .unwrap_or("")
-        .to_owned()
 }
 
 /// Client for the daemon control socket.
@@ -1094,6 +1107,7 @@ impl CtlClient {
 
     fn call_once(&self, conn: &mut Conn, line: &[u8]) -> StoreResult<Value> {
         conn.w.write_all(line).map_err(|e| self.io_err(e))?;
+        self.ctx.count_request(op_name(line));
         let mut buf = String::new();
         let n = conn.r.read_line(&mut buf).map_err(|e| self.io_err(e))?;
         if n == 0 || !buf.ends_with('\n') {
@@ -1118,8 +1132,7 @@ impl CtlClient {
     /// one socket.
     fn exchange(&self, req: &Request) -> StoreResult<Value> {
         let line = self.encode(req);
-        let op = op_of(&line);
-        let _step = self.ctx.step("daemon", op.clone());
+        let _step = self.ctx.step("daemon", op_name(&line));
         let tries = if req.is_idempotent() { 2 } else { 1 };
         let mut last = None;
         let mut sent = false;
@@ -1139,7 +1152,6 @@ impl CtlClient {
             };
             self.check_live()?;
             sent = true;
-            self.ctx.count_request(&op);
             match self.call_once(&mut conn, &line) {
                 Ok(v) => {
                     self.idle.lock().unwrap().push(conn);
@@ -1179,7 +1191,6 @@ impl CtlClient {
         });
         if let Err(e) = &answer {
             self.failed(e);
-            self.ctx.note_error(error_class(e));
         }
         answer
     }

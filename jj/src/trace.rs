@@ -158,32 +158,35 @@ fn parent_context(parent: Option<&SpanContext>) -> Context {
 }
 
 fn set_request_attributes(root: &mut Span, ctx: &CommandContext) {
+    let seen = ctx.observed();
     if let Some(command) = ctx.command.get() {
         root.set_attribute(KeyValue::new("command", *command));
     }
     for (key, count) in [
-        "requests_get",
-        "requests_getbatch",
-        "requests_walk",
-        "requests_whoami",
-        "keep_hits",
-        "keep_misses",
-    ]
-    .into_iter()
-    .zip(&ctx.requests)
-    {
-        root.set_attribute(KeyValue::new(key, count.load(Ordering::Relaxed) as i64));
+        ("requests_get", seen.get),
+        ("requests_getbatch", seen.getbatch),
+        ("requests_walk", seen.walk),
+        ("requests_whoami", seen.whoami),
+        ("keep_hits", seen.keep_hits),
+        ("keep_misses", seen.keep_misses),
+    ] {
+        root.set_attribute(KeyValue::new(key, count as i64));
     }
+    root.set_attribute(KeyValue::new("keep", crate::keep::enabled()));
     root.set_attribute(KeyValue::new(
-        "keep",
-        if crate::keep::enabled() { "on" } else { "off" },
+        "keep_used",
+        seen.keep_hits + seen.keep_misses > 0,
+    ));
+    root.set_attribute(KeyValue::new(
+        "resident",
+        ctx.resident.load(Ordering::Relaxed),
     ));
     let failed = ctx
         .outcome
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_some_and(|o| o != "ok");
-    if failed && let Some(class) = *ctx.error_class.lock().unwrap_or_else(|e| e.into_inner()) {
+    if failed && let Some(class) = seen.error_class {
         root.set_attribute(KeyValue::new("error_class", class));
     }
 }

@@ -99,10 +99,13 @@ struct Check<'a> {
 
 fn absent(e: StoreError, what: &str, id: &gix::ObjectId, commit: &str) -> Fail {
     match e {
-        StoreError::NotFound(_) | StoreError::Daemon { .. } => Fail::new(
-            Outcome::Network,
-            format!("the store does not hold the {what} {id} of commit {commit}: {e}"),
-        ),
+        StoreError::NotFound(_) | StoreError::Daemon { .. } => {
+            motte_jj::context::note_failure(&e);
+            Fail::new(
+                Outcome::Network,
+                format!("the store does not hold the {what} {id} of commit {commit}: {e}"),
+            )
+        }
         e => store_fail(e, "pushed"),
     }
 }

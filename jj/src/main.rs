@@ -191,7 +191,10 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             };
             let code = motte_jj::resident::serve(std::path::Path::new(&root), |args, cwd| {
-                motte_jj::resident::run_command(|| command_runner().run_with(args, Ok(cwd)))
+                motte_jj::resident::run_command(|| {
+                    motte_jj::context::current().set_resident();
+                    command_runner().run_with(args, Ok(cwd))
+                })
             });
             return code.into();
         }

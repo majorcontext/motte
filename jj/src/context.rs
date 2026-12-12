@@ -213,6 +213,27 @@ pub(crate) struct Flushed {
 }
 
 #[derive(Default)]
+pub(crate) struct Tally {
+    get: AtomicU64,
+    getbatch: AtomicU64,
+    walk: AtomicU64,
+    whoami: AtomicU64,
+    keep_hits: AtomicU64,
+    keep_misses: AtomicU64,
+}
+
+/// The counts of a command, read once.
+pub struct Observed {
+    pub get: u64,
+    pub getbatch: u64,
+    pub walk: u64,
+    pub whoami: u64,
+    pub keep_hits: u64,
+    pub keep_misses: u64,
+    pub error_class: Option<&'static str>,
+}
+
+#[derive(Default)]
 pub struct CommandContext {
     pub(crate) deferred: Mutex<BTreeMap<PathBuf, Batch>>,
     pub(crate) flushing: Mutex<()>,
@@ -230,7 +251,8 @@ pub struct CommandContext {
     pub(crate) outcome: Mutex<Option<&'static str>>,
     pub(crate) command: OnceLock<&'static str>,
     pub(crate) error_class: Mutex<Option<&'static str>>,
-    pub(crate) requests: [AtomicU64; 6],
+    pub(crate) tally: Tally,
+    pub(crate) resident: AtomicBool,
     pub(crate) sockets: Mutex<BTreeMap<PathBuf, PathBuf>>,
     pub(crate) bindings: Mutex<BTreeMap<PathBuf, crate::ctl::Binding>>,
     pub(crate) probes: Mutex<BTreeMap<PathBuf, crate::ctl::Conn>>,
@@ -286,41 +308,57 @@ pub fn stage(label: &'static str) {
 const COMMANDS: &[&str] = &[
     "abandon",
     "absorb",
+    "arrange",
+    "bench",
+    "bisect",
     "bookmark",
     "commit",
     "config",
+    "converge",
+    "debug",
     "describe",
     "diff",
+    "diffedit",
     "duplicate",
     "edit",
     "evolog",
     "file",
+    "fix",
+    "gerrit",
     "git",
+    "help",
     "interdiff",
     "log",
     "metaedit",
+    "motte",
     "new",
     "next",
     "operation",
     "parallelize",
     "prev",
     "rebase",
+    "redo",
     "resolve",
     "restore",
     "revert",
+    "root",
+    "run",
     "show",
+    "sign",
     "simplify-parents",
+    "sparse",
     "split",
     "squash",
     "status",
     "tag",
     "undo",
-    "redo",
+    "unsign",
     "util",
+    "version",
     "workspace",
-    "motte",
 ];
 const NESTED: &[(&str, &str, &str)] = &[
+    ("bookmark", "list", "bookmark list"),
     ("file", "show", "file show"),
     ("file", "list", "file list"),
     ("file", "annotate", "file annotate"),
@@ -330,15 +368,20 @@ const NESTED: &[(&str, &str, &str)] = &[
     ("operation", "log", "operation log"),
     ("operation", "show", "operation show"),
     ("operation", "diff", "operation diff"),
-    ("motte", "follow", "motte follow"),
-    ("motte", "snapshot", "motte snapshot"),
+    ("motte", "init", "motte init"),
+    ("motte", "dirty", "motte dirty"),
+    ("motte", "rebind", "motte rebind"),
+    ("motte", "verify", "motte verify"),
     ("motte", "flush", "motte flush"),
     ("motte", "sync", "motte sync"),
-    ("motte", "fetch", "motte fetch"),
-    ("motte", "push", "motte push"),
-    ("motte", "init", "motte init"),
+    ("motte", "snapshot", "motte snapshot"),
     ("motte", "restore", "motte restore"),
+    ("motte", "rematerialize", "motte rematerialize"),
+    ("motte", "attach", "motte attach"),
     ("motte", "changes", "motte changes"),
+    ("motte", "push", "motte push"),
+    ("motte", "fetch", "motte fetch"),
+    ("motte", "follow", "motte follow"),
 ];
 
 /// The name of a command for its span: a fixed word, never an argument.
@@ -364,6 +407,13 @@ pub fn between(from: &str, to: &str) -> Option<i64> {
     let marks = ctx.marks.lock().unwrap_or_else(|e| e.into_inner());
     let (a, b) = (marks.get(from)?, marks.get(to)?);
     Some(b.saturating_duration_since(*a).as_micros() as i64)
+}
+
+/// Notes the class of a failure of the store that the command returns.
+pub fn note_failure(e: &crate::ctl::StoreError) {
+    if let Some(ctx) = try_current() {
+        ctx.note_error(crate::ctl::error_class(e));
+    }
 }
 
 pub fn notes() -> Vec<(&'static str, i64)> {
@@ -447,21 +497,49 @@ impl CommandContext {
         let _ = self.command.set(name);
     }
 
+    pub fn set_resident(&self) {
+        self.resident
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn count_request(&self, op: &str) {
-        if let Some(i) = ["get", "getbatch", "walk", "whoami"]
-            .iter()
-            .position(|known| *known == op)
-        {
-            self.requests[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        let counter = match op {
+            "get" => &self.tally.get,
+            "getbatch" => &self.tally.getbatch,
+            "walk" => &self.tally.walk,
+            "whoami" => &self.tally.whoami,
+            _ => return,
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn count_keep(&self, hit: bool) {
-        self.requests[4 + usize::from(!hit)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let counter = if hit {
+            &self.tally.keep_hits
+        } else {
+            &self.tally.keep_misses
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn note_error(&self, class: &'static str) {
-        *self.error_class.lock().unwrap_or_else(|e| e.into_inner()) = Some(class);
+        self.error_class
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(class);
+    }
+
+    pub fn observed(&self) -> Observed {
+        let load = |c: &AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        Observed {
+            get: load(&self.tally.get),
+            getbatch: load(&self.tally.getbatch),
+            walk: load(&self.tally.walk),
+            whoami: load(&self.tally.whoami),
+            keep_hits: load(&self.tally.keep_hits),
+            keep_misses: load(&self.tally.keep_misses),
+            error_class: *self.error_class.lock().unwrap_or_else(|e| e.into_inner()),
+        }
     }
 
     pub fn note_exit(&self, code: u8) {
@@ -486,6 +564,7 @@ impl CommandContext {
                     *outcome = Some("store_error");
                 }
                 drop(outcome);
+                self.note_error(crate::ctl::error_class(e));
                 eprintln!("Error: cannot store the objects that this command wrote: {e}");
                 crate::stores::discard_unswapped_ops(self);
             }
@@ -518,6 +597,14 @@ impl std::fmt::Debug for CommandContext {
 #[cfg(test)]
 mod stall_tests {
     use super::*;
+
+    #[test]
+    fn a_read_and_a_write_of_one_group_get_names_that_differ() {
+        assert_eq!(command_name("bookmark", Some("list")), "bookmark list");
+        assert_eq!(command_name("bookmark", Some("create")), "bookmark");
+        assert_eq!(command_name("file", Some("zzsentinel")), "file");
+        assert_eq!(command_name("zzsentinel", Some("show")), "other");
+    }
 
     #[test]
     fn the_first_counts_of_a_command_win() {

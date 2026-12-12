@@ -441,6 +441,7 @@ pub(crate) fn store_fail(e: StoreError, sent: &str) -> Fail {
 }
 
 fn store_fail_ref(e: &StoreError, sent: &str) -> Fail {
+    motte_jj::context::note_failure(e);
     match e.code() {
         Some(Code::ClaimLost) => Fail::new(
             Outcome::ClaimLost,
