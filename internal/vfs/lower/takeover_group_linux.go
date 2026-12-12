@@ -80,9 +80,33 @@ type GroupServer struct {
 	Deadline time.Duration
 	Logf     func(format string, args ...any)
 	OnStep   func(step string)
+	// OnFatal runs when the accept loop fails for a reason that is no temporary error, before the listener closes, so a
+	// caller that publishes the listener can stop first.
+	OnFatal func()
 	// ParkWait replaces GroupParkWait when it is not zero.
-	ParkWait time.Duration
-	peerUID  *int
+	ParkWait    time.Duration
+	peerUID     *int
+	accept      func(*net.UnixListener) (*net.UnixConn, error)
+	acceptPause func(ctx context.Context, failed int) bool
+}
+
+const acceptPauseCap = time.Second
+
+func temporaryAccept(err error) bool {
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EINTR)
+}
+
+// acceptPause waits before the next accept after a temporary error, longer after each failure up to a cap, and reports
+// false when ctx ends first.
+func acceptPause(ctx context.Context, failed int) bool {
+	t := time.NewTimer(min(5*time.Millisecond<<min(failed, 8), acceptPauseCap))
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 type groupHeader struct {
@@ -103,13 +127,39 @@ func (s *GroupServer) logf(format string, args ...any) {
 }
 
 // Serve accepts one new process at a time. It returns nil after a takeover finished and the old process must end, and
-// the error of the listener when that closes first.
+// the error of the listener when that closes first. A temporary accept error (too many files, an aborted connection, a
+// signal) is retried with a growing pause; any other error closes the listener, so that a connect is refused and no
+// socket listens without a server, and Serve returns it.
 func (s *GroupServer) Serve(ctx context.Context, ln *net.UnixListener) error {
+	failed := 0
 	for {
-		c, err := ln.AcceptUnix()
+		accept := s.accept
+		if accept == nil {
+			accept = (*net.UnixListener).AcceptUnix
+		}
+		c, err := accept(ln)
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			if temporaryAccept(err) {
+				pause := s.acceptPause
+				if pause == nil {
+					pause = acceptPause
+				}
+				if pause(ctx, failed) {
+					failed++
+					continue
+				}
+			}
+			s.logf("group takeover: the listener stops serving and closes: %v", err)
+			if s.OnFatal != nil {
+				s.OnFatal()
+			}
+			_ = ln.Close()
 			return err
 		}
+		failed = 0
 		done := s.once(ctx, c)
 		_ = c.Close()
 		if done {

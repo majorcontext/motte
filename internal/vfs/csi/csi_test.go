@@ -413,3 +413,42 @@ func TestARequestTheTransportRefusesByNameTouchesNothing(t *testing.T) {
 		t.Fatal("a refused request created or claimed the control directory, or reached Attach")
 	}
 }
+
+func TestAServeWhoseServerAFinishedTakeoverStoppedBeforeGRPCServedEndsWithoutAnErrorAndWithALiveContext(t *testing.T) {
+	t.Parallel()
+	p, _, _ := newPlugin(t)
+	p.Bound = func() error {
+		p.completed.Store(true)
+		p.mu.Lock()
+		s := p.srv
+		p.mu.Unlock()
+		s.Stop()
+		return nil
+	}
+	if err := p.Serve(t.Context(), filepath.Join(p.StateDir, "s.sock")); err != nil {
+		t.Fatalf("a takeover that stopped the server before gRPC served made Serve fail: %v", err)
+	}
+}
+
+func TestEndingRunsOnceWhileThePluginStillHoldsTheCacheAndTheEndpoint(t *testing.T) {
+	t.Parallel()
+	p, _, _ := newPlugin(t)
+	sock := filepath.Join(p.StateDir, "s.sock")
+	runs, held, live := 0, false, false
+	p.Ending = func() {
+		runs++
+		held, _ = store.NodeCacheHeld(filepath.Join(p.StateDir, "cache"))
+		live, _ = EndpointLive(sock)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := servePluginCtx(ctx, t, p, "d", sock, func() {})
+	conn := clientTo(t, sock, nil)
+	if _, err := nameOn(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	<-done
+	if runs != 1 || !held || !live {
+		t.Fatalf("Ending ran %d times, with the cache held %v and the endpoint live %v", runs, held, live)
+	}
+}

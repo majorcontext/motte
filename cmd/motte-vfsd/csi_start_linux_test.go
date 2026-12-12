@@ -68,7 +68,7 @@ func TestTheStartOfThePluginNeverServesBesideALiveProcessAndNeverServesHalfFollo
 			}
 			p := &csi.NodePlugin{}
 			served := false
-			err := startCSI(t.Context(), c.takeover, e, p, filepath.Join(t.TempDir(), "cache"), c.request, func(context.Context) error {
+			err := startCSI(t.Context(), c.takeover, e, p, filepath.Join(t.TempDir(), "cache"), c.request, func(context.Context, int) error {
 				served = true
 				if (p.Follow != nil) != c.follows {
 					t.Errorf("Serve ran with Follow %v, want %v", p.Follow != nil, c.follows)
@@ -187,7 +187,7 @@ func TestAStartBesideALivePluginWithoutATakeoverServerFailsAndLeavesItServing(t 
 		endpointLive: func() (bool, error) { return csi.EndpointLive(endpoint) },
 		cacheHeld:    func() (bool, error) { return store.NodeCacheHeld(cacheDir) },
 	}
-	serve := func(context.Context) error { t.Error("the start served beside a live plugin"); return nil }
+	serve := func(context.Context, int) error { t.Error("the start served beside a live plugin"); return nil }
 	if err := startCSI(t.Context(), true, e, &csi.NodePlugin{}, cacheDir, nil, serve); err == nil || !strings.Contains(err.Error(), "no takeover server") {
 		t.Fatalf("the start beside a live plugin gave %v", err)
 	}
@@ -200,7 +200,7 @@ func TestAStartBesideALivePluginWithoutATakeoverServerFailsAndLeavesItServing(t 
 	release()
 	_ = ln.Close()
 	served := false
-	if err := startCSI(t.Context(), true, e, &csi.NodePlugin{}, cacheDir, nil, func(context.Context) error { served = true; return nil }); err != nil || !served {
+	if err := startCSI(t.Context(), true, e, &csi.NodePlugin{}, cacheDir, nil, func(context.Context, int) error { served = true; return nil }); err != nil || !served {
 		t.Fatalf("after the live plugin ended: served %v, error %v", served, err)
 	}
 }
@@ -224,7 +224,7 @@ func TestARefusedRealRequestLeavesNoFollowNoScratchAndNoHold(t *testing.T) {
 	request := func(ctx context.Context, b *boundOwner) (bool, error) {
 		return p.RequestTakeover(ctx, handoff, filepath.Join(dir, "csi.sock"), p.NewRebuilder(), lower.WithGroupPeer(ownerCheck(cacheDir, fakeProof, b)))
 	}
-	err := startCSI(t.Context(), true, e, p, cacheDir, request, func(context.Context) error { t.Error("served after a refusal"); return nil })
+	err := startCSI(t.Context(), true, e, p, cacheDir, request, func(context.Context, int) error { t.Error("served after a refusal"); return nil })
 	if err == nil || p.Follow != nil {
 		t.Fatalf("error %v, Follow %v", err, p.Follow)
 	}

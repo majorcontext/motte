@@ -404,6 +404,7 @@ func (p *NodePlugin) awaitExports() {
 // over (a committed Done closes the hosts of the old process), then a following plugin closes the hosts of its adopted
 // volumes without unlinking a path, and only then the hold on the node cache goes.
 func (p *NodePlugin) endServe(stop context.CancelFunc, workers *sync.WaitGroup, release func()) {
+	p.fence()
 	stop()
 	p.stopPromotion()
 	workers.Wait()

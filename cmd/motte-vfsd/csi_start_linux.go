@@ -6,11 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 
 	"go.majorcontext.com/motte/internal/vfs/csi"
 	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/stage"
 	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
@@ -58,7 +60,43 @@ func checkCSITakeoverFlags(takeover, intree bool, endpoint, handoff string) erro
 			return fmt.Errorf("-takeover needs %s to be an absolute path with no \"..\", \".\" or doubled slash, got %q", p.flag, p.path)
 		}
 	}
+	if base := filepath.Base(handoff); len(base) > stage.MaxProbeBase {
+		return fmt.Errorf("-takeover needs the base name of -handoff-socket to have at most %d bytes, so that the check of the name can dial it through the directory descriptor; %q has %d", stage.MaxProbeBase, base, len(base))
+	}
+	same, err := sameName(endpoint, handoff)
+	if err != nil {
+		return err
+	}
+	if same {
+		return fmt.Errorf("-endpoint and -handoff-socket name the same file, %s and %s", endpoint, handoff)
+	}
 	return nil
+}
+
+// sameName reports whether two absolute paths name one directory entry, also when a link in the parent path makes the
+// text differ. A parent that does not exist cannot alias another one.
+func sameName(a, b string) (bool, error) {
+	if a == b {
+		return true, nil
+	}
+	if filepath.Base(a) != filepath.Base(b) {
+		return false, nil
+	}
+	da, err := os.Stat(filepath.Dir(a))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	db, err := os.Stat(filepath.Dir(b))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(da, db), nil
 }
 
 // decideCSIStart reports whether the process follows the owner. Without -takeover it asks nothing, so the start is the
@@ -109,6 +147,15 @@ func (b *boundOwner) exited(ctx context.Context) error {
 	return p.Exited(ctx)
 }
 
+func (b *boundOwner) pid() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.p == nil {
+		return 0
+	}
+	return b.p.PID
+}
+
 func (b *boundOwner) close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -135,13 +182,13 @@ func ownerCheck(cacheDir string, prove func(dir string, pid, pidfd int) *store.O
 // the old plugin refused or that did not take ends the start with an error and never reaches serve, because a process
 // that followed must not serve half-followed: the container restarts and the next start decides again. The error
 // carries the reason and the caller logs it once.
-func startCSI(ctx context.Context, takeover bool, e csiStartEnv, p *csi.NodePlugin, cacheDir string, request func(context.Context, *boundOwner) (bool, error), serve func(context.Context) error) error {
+func startCSI(ctx context.Context, takeover bool, e csiStartEnv, p *csi.NodePlugin, cacheDir string, request func(context.Context, *boundOwner) (bool, error), serve func(context.Context, int) error) error {
 	follow, err := decideCSIStart(takeover, e)
 	if err != nil {
 		return err
 	}
 	if !follow {
-		return serve(ctx)
+		return serve(ctx, 0)
 	}
 	scratch, err := store.NewFollowerScratch(cacheDir)
 	if err != nil {
@@ -158,5 +205,5 @@ func startCSI(ctx context.Context, takeover bool, e csiStartEnv, p *csi.NodePlug
 		}
 		return fmt.Errorf("takeover: %w", err)
 	}
-	return serve(ctx)
+	return serve(ctx, b.pid())
 }

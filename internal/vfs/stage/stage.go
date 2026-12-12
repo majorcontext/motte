@@ -19,6 +19,9 @@ const (
 	nameLen   = len(".c.") + 16
 	maxPath   = 107
 	nameTries = 4
+	// MaxProbeBase is the longest base name that CheckTarget can dial: it connects through /proc/self/fd/<descriptor>/<base>,
+	// and a descriptor has at most ten digits.
+	MaxProbeBase = maxPath - len("/proc/self/fd/") - 10 - len("/")
 )
 
 // ParentOf is the part of path up to its last slash, with no cleaning: the kernel resolves a symbolic link before a
@@ -76,8 +79,10 @@ type Stage struct {
 	*net.UnixListener
 	dfd        int
 	name, path string
-	mu         sync.Mutex
-	ended      bool
+	// parent is the directory text of the configured path and network the socket type of the kind, kept for CheckTarget.
+	parent, network string
+	mu              sync.Mutex
+	ended           bool
 }
 
 // Bind binds the socket at name, a path through the descriptor of the directory. It fails with EADDRINUSE when the name
@@ -99,13 +104,17 @@ func New(what, path string, kind Kind, bind Bind, o Options) (*Stage, error) {
 	if len(kind.Prefix) != len(Control.Prefix) {
 		return nil, fmt.Errorf("stage: the prefix %q of a staging name has %d bytes, want %d", kind.Prefix, len(kind.Prefix), len(Control.Prefix))
 	}
-	return With(what, path, bind, func() (string, error) {
+	s, err := With(what, path, bind, func() (string, error) {
 		var salt [8]byte
 		if _, err := rand.Read(salt[:]); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("%s%x", kind.Prefix, salt), nil
 	}, o)
+	if err == nil {
+		s.network = kind.Network
+	}
+	return s, err
 }
 
 func procPath(dfd int, name string) string { return fmt.Sprintf("/proc/self/fd/%d/%s", dfd, name) }
@@ -155,7 +164,7 @@ func With(what, path string, bind Bind, next func() (string, error), o Options) 
 			return nil, err
 		}
 		l.SetUnlinkOnClose(false)
-		return &Stage{UnixListener: l, dfd: dfd, name: base, path: path[len(ParentOf(path)):]}, nil
+		return &Stage{UnixListener: l, dfd: dfd, name: base, path: path[len(ParentOf(path)):], parent: ParentOf(path)}, nil
 	}
 	_ = unix.Close(dfd)
 	return nil, fmt.Errorf("stage: no free staging name for the %s beside %s", what, path)
