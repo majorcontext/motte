@@ -83,6 +83,7 @@ type Stage struct {
 	parent, network string
 	mu              sync.Mutex
 	ended           bool
+	unlink          func(dfd int, name string, flags int) error
 }
 
 // Bind binds the socket at name, a path through the descriptor of the directory. It fails with EADDRINUSE when the name

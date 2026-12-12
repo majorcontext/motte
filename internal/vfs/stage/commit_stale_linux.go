@@ -5,26 +5,33 @@ package stage
 import (
 	"errors"
 	"fmt"
-	"net"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
-// CommitStale publishes the staged socket at the path in one rename, and it replaces only a socket of uid that refuses
-// a connect. A missing path takes RENAME_NOREPLACE. A name that exists is exchanged with the staged name, so the check of
-// the entry that the exchange displaced happens on that very entry and no step between a check and a rename can swap
-// another entry in: a displaced entry that is no stale socket of uid goes back by a second exchange and the commit
-// fails. Only a verified stale entry is unlinked.
+// CommitStale publishes the staged socket at the path. Nothing moves into or out of the staging name except the socket
+// of the stage, and no rename replaces anything: the rename is RENAME_NOREPLACE, which is atomic. A missing path takes
+// the rename at once. A name that exists must be a socket of uid that refuses a connect, and it is looked up twice
+// through the pinned descriptor of the directory, which has to give the same device and inode; the stale name is then
+// unlinked (a name that vanished is no error, any other error publishes nothing) and the rename follows. A name that
+// someone published between the unlink and the rename makes the rename fail with EEXIST and the entry of that
+// writer stays. A live socket, a directory, a symbolic link and a file are never moved or removed.
+//
+// The unlink of a verified name is check-then-act: another writer of the directory can replace the name between the
+// second look and the unlink, and the unlink then removes that entry. Two looks narrow the window and do not close it.
+// What excludes the writer is the rule of the directory, which is trusted and has no group or other write bit, and
+// the rule that the handoff path belongs to one plugin.
 func (s *Stage) CommitStale(uid int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ended {
 		return errors.New("stage: the stage has ended")
 	}
-	err := unix.Renameat2(s.dfd, s.name, s.dfd, s.path, unix.RENAME_NOREPLACE)
+	err := renameNoReplace(s.dfd, s.name, s.dfd, s.path, unix.RENAME_NOREPLACE)
 	if errors.Is(err, unix.EEXIST) {
-		err = s.exchangeStale(uid)
+		if err = s.removeStale(uid); err == nil {
+			err = renameNoReplace(s.dfd, s.name, s.dfd, s.path, unix.RENAME_NOREPLACE)
+		}
 	}
 	if err != nil {
 		return err
@@ -34,36 +41,27 @@ func (s *Stage) CommitStale(uid int) error {
 	return nil
 }
 
-func (s *Stage) exchangeStale(uid int) error {
-	if err := unix.Renameat2(s.dfd, s.name, s.dfd, s.path, unix.RENAME_EXCHANGE); err != nil {
+func (s *Stage) removeStale(uid int) error {
+	first, err := s.stale(uid)
+	if err != nil {
 		return err
 	}
-	verdict := s.displaced(uid)
-	if verdict != nil {
-		if err := unix.Renameat2(s.dfd, s.name, s.dfd, s.path, unix.RENAME_EXCHANGE); err != nil {
-			return fmt.Errorf("%w; the exchange back failed: %v", verdict, err)
-		}
-		return verdict
-	}
-	_ = unix.Unlinkat(s.dfd, s.name, 0)
-	return nil
-}
-
-func (s *Stage) displaced(uid int) error {
-	var st unix.Stat_t
-	if err := unix.Fstatat(s.dfd, s.name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	var again unix.Stat_t
+	switch err := unix.Fstatat(s.dfd, s.path, &again, unix.AT_SYMLINK_NOFOLLOW); {
+	case errors.Is(err, unix.ENOENT):
+		return nil
+	case err != nil:
 		return err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFSOCK || int(st.Uid) != uid {
-		return fmt.Errorf("stage: %s is not a socket of the user %d", s.path, uid)
+	if first.Dev != again.Dev || first.Ino != again.Ino {
+		return fmt.Errorf("stage: %s changed while it was checked", s.path)
 	}
-	c, err := net.DialUnix(s.network, nil, &net.UnixAddr{Name: procPath(s.dfd, s.name), Net: s.network})
-	if err == nil {
-		_ = c.Close()
-		return fmt.Errorf("stage: a process serves at %s", s.path)
+	unlink := s.unlink
+	if unlink == nil {
+		unlink = unix.Unlinkat
 	}
-	if !errors.Is(err, syscall.ECONNREFUSED) {
-		return err
+	if err := unlink(s.dfd, s.path, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("stage: remove the stale %s: %w", s.path, err)
 	}
 	return nil
 }
