@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -76,6 +77,12 @@ type NodePlugin struct {
 	Follow *Follow
 	// Attach lets the plugin serve a repos volume. Nil refuses every repos volume.
 	Attach *AttachConfig
+	// Bound runs once in Serve, when the plugin holds the endpoint and the cache and before it accepts a call: a
+	// takeover server that opens here never answers a plugin that could not serve. An error ends Serve with it.
+	Bound func() error
+	// Ending runs once when Serve starts to end for any reason, before it gives the endpoint or the cache up, so a
+	// caller that publishes a name for the node stops publishing while this process still owns the node.
+	Ending func()
 	// mu guards vols, ctlOwners and reposPods. It is never held across a mount, a scan of mountinfo or a delete.
 	mu        sync.Mutex
 	vols      map[string]*volume
@@ -98,6 +105,10 @@ type NodePlugin struct {
 	connTimeout time.Duration
 	// fol is the state of the follower cache; follow.go describes it.
 	fol followState
+	// ending makes Ending run once. completed is set before a committed takeover stops the server of csi.sock, so that Serve
+	// tells that stop from a failure.
+	ending    sync.Once
+	completed atomic.Bool
 }
 
 type volume struct {
@@ -343,7 +354,6 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		p.socket = filepath.Clean(socket)
 	}
 	p.mu.Unlock()
-	go func() { <-ctx.Done(); p.awaitExports(); s.Stop() }()
 	sweep := p.SweepCache
 	if sweep == nil {
 		sweep = p.sweepCache
@@ -370,7 +380,26 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		case <-ctx.Done():
 		}
 	}()
-	return s.Serve(pl)
+	if p.Bound != nil {
+		if err := p.Bound(); err != nil {
+			_ = pl.Close()
+			return err
+		}
+	}
+	workers.Add(1)
+	go func() { defer workers.Done(); <-ctx.Done(); p.fence(); p.awaitExports(); s.Stop() }()
+	err = s.Serve(pl)
+	// A takeover that completed while Bound ran has stopped the server before grpc served, with the context still live.
+	if errors.Is(err, grpc.ErrServerStopped) && (p.completed.Load() || ctx.Err() != nil) {
+		return nil
+	}
+	return err
+}
+
+func (p *NodePlugin) fence() {
+	if p.Ending != nil {
+		p.ending.Do(p.Ending)
+	}
 }
 
 func (p *NodePlugin) GetPluginInfo(context.Context, *csi.GetPluginInfoRequest) (*csi.GetPluginInfoResponse, error) {

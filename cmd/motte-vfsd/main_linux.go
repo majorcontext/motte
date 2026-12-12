@@ -73,6 +73,8 @@ func runCSI(ctx context.Context, args []string) error {
 	}
 	ctx, stopHealth := context.WithCancel(ctx)
 	defer stopHealth()
+	pluginCtx, stopPlugin := context.WithCancel(ctx)
+	defer stopPlugin()
 	var allowed []string
 	for _, ns := range strings.Split(*namespaces, ",") {
 		if ns = strings.TrimSpace(ns); ns != "" {
@@ -115,11 +117,25 @@ func runCSI(ctx context.Context, args []string) error {
 	request := func(ctx context.Context, b *boundOwner) (bool, error) {
 		return p.RequestTakeover(ctx, handoff, *endpoint, p.NewRebuilder(), lower.WithGroupPeer(ownerCheck(cacheDir, store.ProveOwnerOf, b)))
 	}
-	serve := func(ctx context.Context) error {
-		logger.Info("serving", "driver", *driver, "endpoint", *endpoint)
-		return p.Serve(ctx, *endpoint)
+	var handoffSrv *csiHandoff
+	if *takeover {
+		var herr error
+		taken := func() { stopPlugin() }
+		if handoffSrv, herr = newCSIHandoff(handoff, p.TakeoverServer(func(format string, args ...any) { logger.Warn(fmt.Sprintf(format, args...)) }), taken); herr != nil {
+			return herr
+		}
+		defer handoffSrv.stop()
+		p.Bound = func() error { return handoffSrv.bound(ctx) }
+		p.Ending = handoffSrv.fence
 	}
-	return startCSI(ctx, *takeover, env, p, cacheDir, request, serve)
+	serve := func(sctx context.Context, predecessor int) error {
+		logger.Info("serving", "driver", *driver, "endpoint", *endpoint)
+		if handoffSrv != nil && p.Follow != nil {
+			handoffSrv.exited, handoffSrv.predecessor = p.Follow.Exited, predecessor
+		}
+		return p.Serve(sctx, *endpoint)
+	}
+	return startCSI(pluginCtx, *takeover, env, p, cacheDir, request, serve)
 }
 
 func checkTakeoverPaths(ctlSock, handoffSock, nodeLog string, takeover bool) error {

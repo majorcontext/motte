@@ -32,6 +32,9 @@ test e2e/linux TestAFreshIntree 20
 test e2e/linux TestATakeoverThatFails 20
 test e2e/linux TestTheNamesOfAnAttempt 20
 test e2e/linux TestAFreshStartBeside 20
+# The two plugin tests start three plugins in a row (two takeovers, each ending the old process) and a plugin beside the previous release, so they run five more processes.
+test e2e/linux TestACSIPlugin 20
+test e2e/linux TestAPluginOfTheNewBuild 20
 # meta/d1 runs every conformance case through loopback HTTP to a fake D1 proxy.
 package meta/d1 12
 # The baseline tests run each scenario on a tiny corpus in parallel and are CPU bound: about 10 CPU-s under -race.
@@ -144,4 +147,5 @@ count e2e/macos processes 17
 # The test of e2e/linux mounts one motte-vfsd and runs jj four times; it builds motte-vfsd when no binary is given.
 # The smoke test of a fresh start adds one server and one daemon. Its limit of 20 s is above the 10 s default because the first test of the package that needs motte-vfsd builds it, and the others wait for that one build. The rollback, sweep and shared-directory tests add three servers and seven processes: three daemons, two and two, and the shared-directory test reuses the store of its sibling. The takeover tests add three servers and nine processes: one server for each test, and one build of motte-vfsd shared by the tests, three daemons in each of two tests and two in the third.
 count e2e/linux servers 8
-count e2e/linux processes 23
+# The plugin tests add five processes: three plugins in one test and two in the other.
+count e2e/linux processes 28

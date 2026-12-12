@@ -194,6 +194,7 @@ func (g *groupExport) Done() error {
 		return err
 	}
 	defer g.unfence()
+	g.p.completed.Store(true)
 	err := g.GroupExport.Done()
 	releaseEndpoints(g.eps, false)
 	for _, e := range g.eps {
