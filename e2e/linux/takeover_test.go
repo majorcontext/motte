@@ -728,7 +728,29 @@ var (
 	builtMu  sync.Mutex
 	builtBin string
 	builtDir string
+	hookBin  string
+	hookDir  string
 )
+
+// newHookVFSD builds motte-vfsd with the tag e2ehook once, which lets a test hold the old plugin at a step of the takeover. The
+// release and the CI builds do not set the tag.
+func newHookVFSD(t *testing.T) string {
+	t.Helper()
+	builtMu.Lock()
+	defer builtMu.Unlock()
+	if hookBin != "" {
+		return hookBin
+	}
+	dir, err := os.MkdirTemp("", "vfsd-hook-build")
+	mustf(t, err, "build dir")
+	hookDir = dir
+	out := filepath.Join(dir, "motte-vfsd")
+	if b, err := testcount.Command(t, "go", "build", "-tags", "e2ehook", "-o", out, "go.majorcontext.com/motte/cmd/motte-vfsd").CombinedOutput(); err != nil {
+		t.Fatalf("build motte-vfsd with the hook: %v\n%s", err, b)
+	}
+	hookBin = out
+	return out
+}
 
 // newVFSD builds the motte-vfsd of the commit once for the tests of the package, in a directory that TestMain removes.
 func newVFSD(t *testing.T) string {

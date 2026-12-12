@@ -24,7 +24,8 @@ package internal/vfs/ctl 15
 # The tests of e2e/macos build motte-vfsd and run four real mounts one after the other.
 package e2e/macos 15
 # The takeover tests of e2e/linux mount a daemon, take the mount over twice with a prober that asks the control socket, and build motte-vfsd once. A third test takes it over once with a relative control path. The reference run took 14.93 s for the package and about 14.85 s for each of the two first tests at factor 1.00; three more tests (the rollback on a read-only directory, the sweep of the names of an attempt, and two daemons that share a directory) bring the reference run to 19.2 s; the limit of 30 s leaves room for a slower runner.
-package e2e/linux 30
+# The CSI cases add five plugin tests with a held old plugin or a foreign handoff name, two registrar tests that build the registrar from its tag once, and a second build of motte-vfsd with the tag e2ehook.
+package e2e/linux 60
 test e2e/linux TestTwoDaemons 20
 test e2e/linux TestADaemonOfTheNew 20
 test e2e/linux TestADaemonWithARelative 20
@@ -148,4 +149,4 @@ count e2e/macos processes 17
 # The smoke test of a fresh start adds one server and one daemon. Its limit of 20 s is above the 10 s default because the first test of the package that needs motte-vfsd builds it, and the others wait for that one build. The rollback, sweep and shared-directory tests add three servers and seven processes: three daemons, two and two, and the shared-directory test reuses the store of its sibling. The takeover tests add three servers and nine processes: one server for each test, and one build of motte-vfsd shared by the tests, three daemons in each of two tests and two in the third.
 count e2e/linux servers 8
 # The plugin tests add five processes: three plugins in one test and two in the other.
-count e2e/linux processes 28
+count e2e/linux processes 56

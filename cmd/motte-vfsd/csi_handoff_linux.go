@@ -81,6 +81,9 @@ func newCSIHandoff(sock string, srv *lower.GroupServer, taken func()) (*csiHando
 		}()
 	}
 	srv.OnStep = func(step string) {
+		if holdStep != nil {
+			holdStep(step)
+		}
 		if step == "go" {
 			_ = st.UnixListener.Close()
 		}

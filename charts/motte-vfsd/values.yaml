@@ -8,8 +8,12 @@ image:
 # registrar registers the driver with the kubelet. A change of this image on an OnDelete DaemonSet reaches a node only
 # when its pod is deleted, and the driver is unregistered from the delete until the new registrar registers it, so roll
 # it node by node and check `kubectl get csinode <node>`.
+# version and commit name the release of that image; the chart does not render them. The compat tests build the registrar from
+# the tag at that commit and fail when the tag points elsewhere.
 registrar:
   image: registry.k8s.io/sig-storage/csi-node-driver-registrar@sha256:e01facb9fb9cffaf52d0053bdb979fbd8c505c8e411939a6e026dd061a6b4fbe
+  version: v2.11.1
+  commit: d03f82098e404f636f87a2e0e4183cdcefbbd853
 
 # takeover moves a node from the cold restart of the plugin to a takeover: a new plugin pod starts beside the old one and
 # takes its published volumes over, so an upgrade does not end the mounts. The three values are stages and apply in this

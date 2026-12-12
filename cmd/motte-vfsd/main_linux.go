@@ -138,7 +138,12 @@ func runCSI(ctx context.Context, args []string) error {
 	var handoffSrv *csiHandoff
 	if *takeover {
 		var herr error
-		taken := func() { stopPlugin() }
+		taken := func() {
+			if holdStep != nil {
+				holdStep("taken")
+			}
+			stopPlugin()
+		}
 		gs := p.TakeoverServer(func(format string, args ...any) { logger.Warn(fmt.Sprintf(format, args...)) })
 		gs.BeforeGO = func() error {
 			if err := markSuperseded(*state, ident); err != nil {
@@ -163,6 +168,10 @@ func runCSI(ctx context.Context, args []string) error {
 	}
 	return startCSI(pluginCtx, *takeover, env, p, cacheDir, request, serve)
 }
+
+// holdStep is nil in every build except the one of the end-to-end tests (tag e2ehook). It is called at each step of the
+// takeover conversation of the old plugin and, as "taken", after the conversation ended and before the plugin ends.
+var holdStep func(step string)
 
 func checkTakeoverPaths(ctlSock, handoffSock, nodeLog string, takeover bool) error {
 	if err := stage.CheckLiveName("node log", nodeLog); err != nil {
