@@ -1,0 +1,3 @@
+takeover:
+  serve: true
+  standaloneRegistrar: true
