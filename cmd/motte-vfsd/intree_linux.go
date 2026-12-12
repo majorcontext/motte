@@ -160,6 +160,7 @@ func prepareIntree(ctx context.Context, env intreeEnv, o intreeOpts, takeover bo
 	}
 	var m mounted
 	var handoff *stage.Stage
+	var passed bool
 	defer func() {
 		if handoff != nil {
 			handoff.Abort()
@@ -178,7 +179,7 @@ func prepareIntree(ctx context.Context, env intreeEnv, o intreeOpts, takeover bo
 			kept := false
 			if aerr == nil && ctl != nil {
 				if cerr := adoptCtl(ctl, ctlPath); cerr == nil {
-					commit, kept = func() error { return nil }, true
+					commit, kept, passed = func() error { return nil }, true, true
 				} else {
 					logger.Warn("the passed control listener is not usable, so the control socket is bound again", "error", cerr.Error())
 				}
@@ -198,7 +199,7 @@ func prepareIntree(ctx context.Context, env intreeEnv, o intreeOpts, takeover bo
 			return nil, nil, err
 		}
 		if taken {
-			logger.Info("took over the mount", "mnt", o.mnt)
+			logger.Info("took over the mount", "mnt", o.mnt, "control_listener", passed)
 			if err := commit(); err != nil {
 				return nil, nil, errors.Join(err, m.Unmount())
 			}

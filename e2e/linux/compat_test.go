@@ -27,7 +27,13 @@ import (
 
 const requireEnv = "MOTTE_TEST_REQUIRE_COMPAT"
 
-func TestMain(m *testing.M) { os.Exit(testcount.Run(m)) }
+func TestMain(m *testing.M) {
+	code := testcount.Run(m)
+	if builtDir != "" {
+		_ = os.RemoveAll(builtDir)
+	}
+	os.Exit(code)
+}
 
 func binary(t *testing.T, env, build string) string {
 	t.Helper()

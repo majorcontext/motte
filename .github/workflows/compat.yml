@@ -71,5 +71,13 @@ jobs:
           asroot=(sudo env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" GOTOOLCHAIN=local GOPROXY=off GORACE=atexit_sleep_ms=0)
           "${asroot[@]}" go env GOROOT GOVERSION GOTOOLCHAIN
           "${asroot[@]}" sh -c 'ls "$(go env GOROOT)/src/testing"'
-          "${asroot[@]}" MOTTE_TEST_REQUIRE_COMPAT=1 MOTTE_TEST_JJ="$PWD/jj/target/release/jj" MOTTE_TEST_VFSD="$RUNNER_TEMP/motte-vfsd" \
+          "${asroot[@]}" MOTTE_TEST_REQUIRE_COMPAT=1 MOTTE_TEST_JJ="$PWD/jj/target/release/jj" MOTTE_TEST_VFSD="$RUNNER_TEMP/motte-vfsd" MOTTE_TEST_PROMOTION_LOG="$RUNNER_TEMP/promotion.log" \
             go test -race -count=1 -p 1 -timeout 5m -json ./e2e/linux | "$RUNNER_TEMP/testtime"
+      - name: Show the node cache promotions
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/promotion.log" ]; then
+            { echo "promotion rows: $(wc -l < "$RUNNER_TEMP/promotion.log")"; sort "$RUNNER_TEMP/promotion.log"; } | sed 's/$/  /' | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "no promotion rows"
+          fi
