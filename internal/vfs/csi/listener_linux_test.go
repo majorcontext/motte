@@ -809,3 +809,29 @@ func TestAPassedListenerIsRefusedWhenAnotherFileHoldsTheSocketPath(t *testing.T)
 		t.Fatal("Serve took a passed listener for a path that another file holds")
 	}
 }
+
+func TestTheEndpointIsLiveOnlyWhereAProcessAnswers(t *testing.T) {
+	t.Parallel()
+	dir, err := os.MkdirTemp("", "ep")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "e.sock")
+	if live, err := EndpointLive(path); live || err != nil {
+		t.Fatalf("no socket: live %v, error %v", live, err)
+	}
+	ln, err := net.Listen("unix", path)
+	must(t, err)
+	if live, err := EndpointLive(path); !live || err != nil {
+		t.Fatalf("a served socket: live %v, error %v", live, err)
+	}
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	must(t, ln.Close())
+	if live, err := EndpointLive(path); live || err != nil {
+		t.Fatalf("a stale socket: live %v, error %v", live, err)
+	}
+	file := filepath.Join(dir, "f")
+	must(t, os.WriteFile(file, nil, 0o600))
+	if _, err := EndpointLive(file); err == nil {
+		t.Fatal("a file that is no socket answered no error")
+	}
+}

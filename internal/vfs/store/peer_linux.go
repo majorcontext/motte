@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -46,6 +47,27 @@ func CanFollow() error {
 	_ = unix.Close(fd)
 	_, err = os.ReadFile("/proc/locks")
 	return err
+}
+
+// NodeCacheHeld reports that a process owns the node cache dir, and takes nothing: it asks for the lock without waiting
+// and gives it back at once. A start that finds no takeover server may begin cold only when this and the answer of the
+// endpoint say that no live process uses the node.
+func NodeCacheHeld(dir string) (bool, error) {
+	f, err := os.Open(filepath.Join(dir, "seg"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, unix.Flock(int(f.Fd()), unix.LOCK_UN)
 }
 
 // ProveOwner returns the proof when the process that probe names, the one that answers at the handoff socket as a

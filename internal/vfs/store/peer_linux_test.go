@@ -45,3 +45,27 @@ func TestThePromotionLoopReportsTheTimeoutOnceAndRetriesUntilTheProcessOwnsTheCa
 		}
 	})
 }
+
+func TestTheNodeCacheIsHeldOnlyWhileAnotherProcessOwnsItAndTheProbeTakesNothing(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if held, err := store.NodeCacheHeld(dir); held || err != nil {
+		t.Fatalf("a directory with no cache: held %v, error %v", held, err)
+	}
+	release, err := store.HoldNodeCache(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held, err := store.NodeCacheHeld(dir); !held || err != nil {
+		t.Fatalf("an owned cache: held %v, error %v", held, err)
+	}
+	release()
+	if held, err := store.NodeCacheHeld(dir); held || err != nil {
+		t.Fatalf("after the release: held %v, error %v", held, err)
+	}
+	if again, err := store.HoldNodeCache(dir); err != nil {
+		t.Fatalf("the probe left the lock held: %v", err)
+	} else {
+		again()
+	}
+}
