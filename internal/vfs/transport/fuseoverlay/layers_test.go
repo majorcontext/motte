@@ -322,9 +322,19 @@ func TestReleaseOfADeadVolumeReclaimsTheSharedMountsOfADeadProcess(t *testing.T)
 		{Mountpoint: filepath.Join(f.volDir(), "layer0"), FSType: "fuse.motte-vfs"},
 		{Mountpoint: shared, FSType: "fuse.motte-vfs"},
 	}
+	must(t, os.MkdirAll(filepath.Dir(shared), 0o755))
+	logs := []string{shared + ".nodes", filepath.Join(f.volDir(), "lower.nodes"), filepath.Join(f.volDir(), "layer0.nodes")}
+	for _, l := range logs {
+		must(t, os.WriteFile(l, []byte("log"), 0o600))
+	}
 	must(t, unpublish(p, f))
 	if strings.Count(strings.Join(f.calls, ","), "unmount S/shared/") != 1 {
 		t.Errorf("calls %q, want one unmount of the dead shared mount", f.calls)
+	}
+	for _, l := range logs {
+		if _, err := os.Lstat(l); err == nil {
+			t.Errorf("the node log %s of a dead mount stays", l)
+		}
 	}
 }
 

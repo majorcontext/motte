@@ -313,6 +313,44 @@ func TestOverlayPublishFailureUndoesInReverse(t *testing.T) {
 	}
 }
 
+func TestAFailedPublishNeverRemovesANodeLogThatAnotherProcessHolds(t *testing.T) {
+	t.Parallel()
+	p, f := newTransport(t)
+	held := filepath.Join(f.volDir(), "lower.nodes")
+	free := filepath.Join(f.volDir(), "layer0.nodes")
+	must(t, os.MkdirAll(f.volDir(), 0o755))
+	must(t, os.WriteFile(free, nil, 0o600))
+	h, err := os.OpenFile(held, os.O_RDWR|os.O_CREATE, 0o600)
+	must(t, err)
+	t.Cleanup(func() { _ = h.Close() })
+	must(t, syscall.Flock(int(h.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
+	f.fail["mountOverlay"] = errors.New("boom")
+	if err := publish(p, f, testCommit); err == nil {
+		t.Fatal("the publish worked")
+	}
+	if !exists(held) || exists(free) {
+		t.Fatalf("held log kept %v, free log kept %v, want the held log kept and the free one removed", exists(held), exists(free))
+	}
+}
+
+func TestARemovalOfALogNeverUnlinksTheLogThatReplacedItBetweenTheOpenAndTheLock(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "lower.nodes")
+	must(t, os.WriteFile(path, nil, 0o600))
+	var held *os.File
+	removeUnheldLogAfterOpen(path, func() {
+		must(t, os.Rename(path, path+".old"))
+		var err error
+		held, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+		must(t, err)
+		must(t, syscall.Flock(int(held.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
+	})
+	defer held.Close()
+	if !exists(path) {
+		t.Fatal("the log that replaced the probed one, and that another process holds, was unlinked")
+	}
+}
+
 func TestOverlayPublishAfterRestartTakesTheStalePath(t *testing.T) {
 	t.Parallel()
 	p, f := newTransport(t)

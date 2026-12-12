@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 	"strings"
@@ -35,14 +36,15 @@ type Intree struct {
 	run   *serving
 	ended error
 
-	ref       mountRef
-	unmounted bool
-	cond      *sync.Cond
-	exporting bool
-	handedOff bool
-	held      bool
-	gen       uint64
-	attached  atomic.Int32
+	ref        mountRef
+	sysUnmount func(path string, flags int) error
+	unmounted  bool
+	cond       *sync.Cond
+	exporting  bool
+	handedOff  bool
+	held       bool
+	gen        uint64
+	attached   atomic.Int32
 }
 
 // MountIntree serves the mount from this process. While it serves, this process must not fork or exec with a
@@ -91,7 +93,7 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 	if o.DefaultPermission {
 		data += ",default_permissions"
 	}
-	if err := syscall.Mount("motte-vfs", mnt, "fuse", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_RDONLY, data); err != nil {
+	if err := syscall.Mount("motte-vfs", mnt, "fuse.motte-vfs", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_RDONLY, data); err != nil {
 		unix.Close(fd)
 		closeLog()
 		return nil, err
@@ -194,7 +196,8 @@ func (m *Intree) unmountedByUs() bool {
 	return m.unmounted
 }
 
-// Unmount unmounts the mount and returns the result of the server that ended with it. It never waits for a server that
+// Unmount unmounts the mount. A server that ends with an error after the kernel unmounted is logged and not returned,
+// because the unmount worked and a caller that retried with a lazy unmount would find nothing to unmount. It never waits for a server that
 // a failed handoff stopped, because that result is already stored. After a handoff it does nothing, because the mount
 // belongs to the new process, and during an export it refuses with ErrExportInProcess.
 func (m *Intree) Unmount() error {
@@ -206,13 +209,32 @@ func (m *Intree) Unmount() error {
 	if m.exporting {
 		return ErrExportInProcess
 	}
-	if err := syscall.Unmount(m.mnt, 0); err != nil {
+	if err := m.kernelUnmount(); err != nil {
 		return err
 	}
 	m.unmounted = true
 	<-m.run.done
-	if errors.Is(m.run.err, fuse.ErrQuiesced) {
-		return nil
+	if m.run.err != nil && !errors.Is(m.run.err, fuse.ErrQuiesced) {
+		slog.Warn("the FUSE server ended with an error after the mount was unmounted", "mnt", m.mnt, "error", m.run.err.Error())
 	}
-	return m.run.err
+	return nil
+}
+
+// kernelUnmount unmounts with the retries of fuse.Server.Unmount for a mount that the kernel still counts as busy: five
+// tries with a pause d that starts at 5 ms and grows as d = 2d + 5 ms, as in go-fuse.
+func (m *Intree) kernelUnmount() error {
+	unmount := m.sysUnmount
+	if unmount == nil {
+		unmount = syscall.Unmount
+	}
+	var err error
+	delay := time.Duration(0)
+	for try := range 5 {
+		if err = unmount(m.mnt, 0); !errors.Is(err, syscall.EBUSY) || try == 4 {
+			return err
+		}
+		delay = 2*delay + 5*time.Millisecond
+		time.Sleep(delay)
+	}
+	return err
 }

@@ -3,8 +3,10 @@
 package fuseoverlay_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,6 +20,37 @@ import (
 
 func TestTransportConformance(t *testing.T) {
 	t.Parallel()
+	requireFuse(t)
+	transporttest.Run(t, func(*testing.T) transport.Transport { return faulty{fuseoverlay.New()} })
+}
+
+func TestTransportConformanceInTreeLower(t *testing.T) {
+	t.Parallel()
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		t.Skip("the in-tree FUSE server needs amd64 or arm64")
+	}
+	requireFuse(t)
+	transporttest.Run(t, func(*testing.T) transport.Transport { return leftoverLog{faulty{&fuseoverlay.Transport{Intree: true}}} })
+}
+
+// leftoverLog plants the node log that a crashed process leaves beside the lower mount point, so each publish of the suite
+// must reuse it.
+type leftoverLog struct{ faulty }
+
+func (l leftoverLog) Attach(ctx context.Context, w transport.Workspace) (transport.Attachment, error) {
+	if l.Validate(w) == nil {
+		if err := os.MkdirAll(w.StateDir, 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(w.StateDir, "lower.nodes"), []byte("a log that a crash left"), 0o600); err != nil {
+			return nil, err
+		}
+	}
+	return l.faulty.Attach(ctx, w)
+}
+
+func requireFuse(t *testing.T) {
+	t.Helper()
 	if os.Geteuid() != 0 {
 		transporttest.SkipOrFail(t, "MOTTE_TEST_REQUIRE_FUSE", "the test needs root")
 	}
@@ -29,7 +62,6 @@ func TestTransportConformance(t *testing.T) {
 	if !hasCapSysAdmin() {
 		transporttest.SkipOrFail(t, "MOTTE_TEST_REQUIRE_FUSE", "the test needs CAP_SYS_ADMIN")
 	}
-	transporttest.Run(t, func(*testing.T) transport.Transport { return faulty{fuseoverlay.New()} })
 }
 
 type faulty struct{ *fuseoverlay.Transport }

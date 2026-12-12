@@ -1,6 +1,6 @@
 // Command benchrows reads the output of go test -bench for BenchmarkMountedLower and prints, for each row, the median
-// time of the node bridge and of the raw bridge and the change of the raw bridge. It fails unless every row has the
-// wanted number of samples for both bridges.
+// time of the node bridge, of the raw bridge and of the in-tree server and the change of each against the node bridge. It
+// fails unless every row has the wanted number of samples for every server.
 package main
 
 import (
@@ -16,7 +16,7 @@ import (
 	"strings"
 )
 
-var rowRE = regexp.MustCompile(`^BenchmarkMountedLower/(\S+?)/(fs|raw)-\d+\s+\d+\s+(\d+) ns/op`)
+var rowRE = regexp.MustCompile(`^BenchmarkMountedLower/(\S+?)/(fs|raw|intree)-\d+\s+\d+\s+(\d+) ns/op`)
 
 func main() {
 	samples := flag.Int("samples", 3, "samples wanted for each row and bridge")
@@ -43,17 +43,17 @@ func run(in io.Reader, out io.Writer, samples int, rows []string) error {
 	if err := sc.Err(); err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "row, fs median ms, raw median ms, raw vs fs")
+	fmt.Fprintln(out, "row, fs median ms, raw median ms, raw vs fs, intree median ms, intree vs fs")
 	for _, r := range rows {
-		var med [2]float64
-		for i, b := range []string{"fs", "raw"} {
+		var med [3]float64
+		for i, b := range []string{"fs", "raw", "intree"} {
 			v := got[[2]string{r, b}]
 			if len(v) != samples {
 				return fmt.Errorf("row %s bridge %s has %d samples, want %d", r, b, len(v), samples)
 			}
 			med[i] = median(v)
 		}
-		fmt.Fprintf(out, "%s, %.1f, %.1f, %+.1f%%\n", r, med[0]/1e6, med[1]/1e6, 100*(med[1]/med[0]-1))
+		fmt.Fprintf(out, "%s, %.1f, %.1f, %+.1f%%, %.1f, %+.1f%%\n", r, med[0]/1e6, med[1]/1e6, 100*(med[1]/med[0]-1), med[2]/1e6, 100*(med[2]/med[0]-1))
 	}
 	return nil
 }

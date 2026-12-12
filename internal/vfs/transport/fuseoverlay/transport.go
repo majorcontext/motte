@@ -25,6 +25,9 @@ import (
 type Transport struct {
 	// Bridge selects the FUSE server of the lower layers: lower.BridgeFS, or lower.BridgeRaw. Empty is the node bridge.
 	Bridge string
+	// Intree serves the lower layers with the in-tree resumable FUSE server on the raw bridge, which a takeover can
+	// export. It needs CAP_SYS_ADMIN and linux amd64 or arm64, and it replaces Bridge.
+	Intree bool
 	mnt    mounter
 	shared sharedMounts
 }

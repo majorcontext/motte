@@ -10,7 +10,7 @@ import (
 )
 
 // BenchmarkMountedLower times the stat, readdir and read rows of fsbench on the lower layer mounted through the
-// kernel, once for each FUSE bridge, on a fresh mount for each iteration. It needs root and /dev/fuse.
+// kernel, once for each FUSE server, on a fresh mount for each iteration. It needs root and /dev/fuse.
 func BenchmarkMountedLower(b *testing.B) {
 	if os.Geteuid() != 0 {
 		b.Skip("the benchmark needs root")
@@ -40,7 +40,7 @@ func BenchmarkMountedLower(b *testing.B) {
 		},
 	}
 	for _, row := range []string{"stat-first", "readdir", "read"} {
-		for _, bridge := range []string{BridgeFS, BridgeRaw} {
+		for _, bridge := range mountedBridges {
 			b.Run(row+"/"+bridge, func(b *testing.B) {
 				for range b.N {
 					b.StopTimer()
@@ -49,7 +49,7 @@ func BenchmarkMountedLower(b *testing.B) {
 						b.Fatal(err)
 					}
 					mnt := b.TempDir()
-					srv, err := v.MountFUSE(b.Context(), mnt, MountOpts{DirectMount: true, Bridge: bridge})
+					unmount, err := mountBench(b, v, mnt, bridge)
 					if err != nil {
 						v.Close()
 						if os.Getenv("MOTTE_TEST_REQUIRE_FUSE") != "" {
@@ -61,7 +61,7 @@ func BenchmarkMountedLower(b *testing.B) {
 					func() {
 						defer func() {
 							b.StopTimer()
-							if err := srv.Unmount(); err != nil {
+							if err := unmount(); err != nil {
 								b.Errorf("unmount: %v", err)
 							}
 							v.Close()
@@ -72,4 +72,12 @@ func BenchmarkMountedLower(b *testing.B) {
 			})
 		}
 	}
+}
+
+func mountFUSEBench(b *testing.B, v *VFS, mnt, bridge string) (func() error, error) {
+	srv, err := v.MountFUSE(b.Context(), mnt, MountOpts{DirectMount: true, Bridge: bridge})
+	if err != nil {
+		return nil, err
+	}
+	return srv.Unmount, nil
 }

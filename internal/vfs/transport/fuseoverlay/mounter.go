@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"syscall"
 	"time"
 
@@ -43,16 +44,16 @@ type lowerLayer interface {
 	time() time.Time
 }
 
-type osMounter struct{}
+type osMounter struct{ intree bool }
 
 func (osMounter) probe(upper string) error { return upperdir.ProbeTrustedBeside(upper) }
 
-func (osMounter) openLower(ctx context.Context, cfg lower.Config) (lowerLayer, error) {
+func (m osMounter) openLower(ctx context.Context, cfg lower.Config) (lowerLayer, error) {
 	v, err := lower.New(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &fuseLower{v: v}, nil
+	return &fuseLower{v: v, intree: m.intree}, nil
 }
 
 func (osMounter) layerRow(ctx context.Context, cfg lower.Config, key string) (layerrow.Row, error) {
@@ -108,11 +109,17 @@ func CheckHostPID(readlink func(string) (string, error)) error {
 }
 
 type fuseLower struct {
-	v   *lower.VFS
-	srv *fuse.Server
+	v      *lower.VFS
+	srv    *fuse.Server
+	intree bool
+	in     intreeMount
+	log    string
 }
 
 func (l *fuseLower) mount(ctx context.Context, dir string) error {
+	if l.intree {
+		return l.mountIntree(ctx, dir)
+	}
 	srv, err := l.v.MountFUSE(ctx, dir, lower.MountOpts{DefaultPermission: true, DirectMount: true})
 	if err != nil {
 		if srv != nil {
@@ -124,9 +131,19 @@ func (l *fuseLower) mount(ctx context.Context, dir string) error {
 	return nil
 }
 
-func (l *fuseLower) unmount() error { return l.srv.Unmount() }
+func (l *fuseLower) unmount() error {
+	if l.in != nil {
+		return l.in.Unmount()
+	}
+	return l.srv.Unmount()
+}
 
-func (l *fuseLower) close() { l.v.Close() }
+func (l *fuseLower) close() {
+	if l.log != "" {
+		_ = os.Remove(l.log)
+	}
+	l.v.Close()
+}
 
 func (l *fuseLower) workspace() ctl.Workspace { return l.v }
 

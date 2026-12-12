@@ -58,7 +58,7 @@ func (t *Transport) mountOps() mounter {
 	if t.mnt != nil {
 		return t.mnt
 	}
-	return osMounter{}
+	return osMounter{intree: t.Intree}
 }
 
 type layer struct {
@@ -150,6 +150,10 @@ func removeVolume(ctx context.Context, o overlayPaths, tl tel.Telemetry) error {
 	}
 	for _, n := range names {
 		if path := filepath.Join(o.vol, n.Name()); path != o.lower && !isLayerName(n.Name()) {
+			if strings.HasSuffix(n.Name(), ".nodes") {
+				removeUnheldLog(path)
+				continue
+			}
 			if err := os.RemoveAll(path); err != nil {
 				return err
 			}
@@ -235,16 +239,43 @@ func noOverlayRefs(ents []mountEntry, o overlayPaths) error {
 	return nil
 }
 
+// removeUnheldLog removes a node log that no process holds. A held log belongs to a mount that serves, and an unlink
+// would orphan its lock for the next owner of the name; a probe with a non-blocking exclusive lock tells the two apart,
+// and the unlink runs while the probe holds the lock and only when the path still names the file that it holds, as
+// CreateFileLog checks, because a mount can replace the log between the open and the lock.
+func removeUnheldLog(path string) { removeUnheldLogAfterOpen(path, nil) }
+
+func removeUnheldLogAfterOpen(path string, afterOpen func()) {
+	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if afterOpen != nil {
+		afterOpen()
+	}
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		return
+	}
+	fi, ferr := f.Stat()
+	pi, perr := os.Lstat(path)
+	if ferr == nil && perr == nil && os.SameFile(fi, pi) {
+		_ = os.Remove(path)
+	}
+}
+
 // unmountLower unmounts a FUSE lower that this process does not serve. A dead FUSE unmounts plainly; the lazy
 // unmount is the last resort, and the caller has shown that no overlay references the lower.
 func unmountLower(m mounter, dir string) error {
 	err := umount(m, dir)
 	if err == nil {
+		removeUnheldLog(dir + ".nodes")
 		return nil
 	}
 	if derr := m.unmount(dir, syscall.MNT_DETACH); derr != nil && !errors.Is(derr, syscall.EINVAL) && !errors.Is(derr, syscall.ENOENT) {
 		return err
 	}
+	removeUnheldLog(dir + ".nodes")
 	return nil
 }
 
