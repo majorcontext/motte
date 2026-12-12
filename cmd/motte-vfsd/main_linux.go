@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -49,9 +50,29 @@ func runCSI(ctx context.Context, args []string) error {
 	gid := fl.Uint("gid", 1000, "group of base files")
 	bridge := fl.String("fuse-bridge", "fs", "FUSE server of the lower layers: fs for the go-fuse node bridge, or raw")
 	intree := fl.Bool("fuse-intree", false, "serve the lower layers with the in-tree resumable FUSE server: linux amd64 or arm64, and -fuse-bridge does not apply")
+	takeover := fl.Bool("takeover", false, "start as the follower of the plugin that serves this node and take its volumes over; the plugin exits when the takeover is refused or does not take, and starts cold only when no live process uses the node")
+	handoffSock := fl.String("handoff-socket", "", "with -takeover: unix socket where the plugin that serves this node answers a takeover; default csi-handoff.sock in -state")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
+	if *handoffSock != "" && !*takeover {
+		return errors.New("-handoff-socket needs -takeover")
+	}
+	cacheDir := filepath.Join(*state, "cache")
+	handoff := cmp.Or(*handoffSock, filepath.Join(*state, "csi-handoff.sock"))
+	if err := checkCSITakeoverFlags(*takeover, *intree, *endpoint, handoff); err != nil {
+		return err
+	}
+	if *takeover {
+		if err := stage.CheckPath("handoff socket", handoff); err != nil {
+			return err
+		}
+		if err := stage.CheckStagePath("handoff socket", handoff); err != nil {
+			return err
+		}
+	}
+	ctx, stopHealth := context.WithCancel(ctx)
+	defer stopHealth()
 	var allowed []string
 	for _, ns := range strings.Split(*namespaces, ",") {
 		if ns = strings.TrimSpace(ns); ns != "" {
@@ -83,8 +104,22 @@ func runCSI(ctx context.Context, args []string) error {
 	}
 	p.Spans = spanSink
 	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, Spans: spanCounts, Hist: histFigures}).Run(ctx)
-	logger.Info("serving", "driver", *driver, "endpoint", *endpoint)
-	return p.Serve(ctx, *endpoint)
+	env := csiStartEnv{
+		canFollow: store.CanFollow,
+		prove: func() *store.OwnerProof {
+			return store.ProveOwner(cacheDir, func() (int, bool) { return probeTakeover(ctx, handoff) })
+		},
+		endpointLive: func() (bool, error) { return csi.EndpointLive(*endpoint) },
+		cacheHeld:    func() (bool, error) { return store.NodeCacheHeld(cacheDir) },
+	}
+	request := func(ctx context.Context, b *boundOwner) (bool, error) {
+		return p.RequestTakeover(ctx, handoff, *endpoint, p.NewRebuilder(), lower.WithGroupPeer(ownerCheck(cacheDir, store.ProveOwnerOf, b)))
+	}
+	serve := func(ctx context.Context) error {
+		logger.Info("serving", "driver", *driver, "endpoint", *endpoint)
+		return p.Serve(ctx, *endpoint)
+	}
+	return startCSI(ctx, *takeover, env, p, cacheDir, request, serve)
 }
 
 func checkTakeoverPaths(ctlSock, handoffSock, nodeLog string, takeover bool) error {

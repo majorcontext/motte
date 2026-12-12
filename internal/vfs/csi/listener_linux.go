@@ -134,6 +134,18 @@ func staleSocket(path string) (stale bool, err error) {
 	return false, fmt.Errorf("the socket %s is neither served nor stale: %w", path, err)
 }
 
+// EndpointLive reports that a live process answers at socket. A path that is no socket, or one that is neither served nor
+// stale, is an error and not an answer, so a caller that must not start beside a live plugin fails on it.
+func EndpointLive(socket string) (bool, error) {
+	if _, err := staleSocket(socket); err != nil {
+		if errors.Is(err, errSocketInUse) {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, nil
+}
+
 func (l *parkListener) keepPath(keep bool) {
 	l.mu.Lock()
 	l.keep = keep
