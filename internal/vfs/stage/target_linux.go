@@ -15,8 +15,8 @@ import (
 // through the text of the path: it refuses when the configured directory of the path no longer is that
 // directory, so a link that moved never makes a commit report a name where no caller looks. A missing name passes. A
 // name passes only when it is a socket of uid that refuses a connect on the socket type of the kind; a live socket, a file of another owner
-// and anything that is no socket are refused. The check and the rename are two steps, and the policy of the directory
-// trusts every principal that can write there.
+// and anything that is no socket are refused. CommitStale checks the displaced entry again in the step of the rename, so this check only keeps a live socket from
+// being touched at all.
 func (s *Stage) CheckTarget(uid int) error {
 	parent, network := s.parent, s.network
 	s.mu.Lock()
