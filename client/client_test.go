@@ -109,7 +109,7 @@ func TestCallCarriesGrantAndTraceContext(t *testing.T) {
 
 func TestConflictKeepsALargeGeneration(t *testing.T) {
 	t.Parallel()
-	const gen = 9007199254740993
+	const gen int64 = 9007199254740993
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusConflict)
 		_, _ = w.Write([]byte(`{"error":{"code":"vcs_generation_conflict","message":"m","details":{"ref":{"name":"x","commit":"c","generation":9007199254740993}}}}`))
