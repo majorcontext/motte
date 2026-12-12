@@ -3,6 +3,7 @@
 package lower
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,9 @@ const (
 	// GroupFreezeWait is the most that the old process waits for calls in flight before it refuses the takeover. It
 	// counts inside GroupDeadline.
 	GroupFreezeWait = 10 * time.Second
+	// GroupParkWait bounds the old process from READY to the end of the GO write: Park and the write both count in it.
+	// It is the one wait that the new process cannot bound, because a timeout there could discard a GO in flight.
+	GroupParkWait = 5 * time.Second
 	// TerminationGrace is the grace period that a deployment gives the old process: one full attempt, a retry by the
 	// new process after an ABORT, and one more freeze wait for the end of the old process.
 	TerminationGrace = 2*GroupDeadline + GroupFreezeWait
@@ -48,6 +52,16 @@ type GroupExport interface {
 	Done() error
 }
 
+// GroupParker is implemented by an export that holds listeners that move with the group. Park stops every accept on
+// them without closing them, after READY and before GO, so a connect waits in the backlog. It returns an error when ctx
+// ends first, and the server then rolls back. Unpark makes the old process
+// accept again, and the server calls it only on a failure before it sent GO. After GO the new process serves whatever
+// the connection does, so the old process stays parked and Done ends it.
+type GroupParker interface {
+	Park(ctx context.Context) error
+	Unpark()
+}
+
 // NewGroupHello describes this build for a group takeover. Its Version differs from that of a one-mount takeover, so
 // a server of either kind refuses a HELLO of the other kind before it drains anything.
 func NewGroupHello() Hello {
@@ -59,13 +73,15 @@ func NewGroupHello() Hello {
 // GroupServer lets a new process take over a group of lowers that this process serves. The conversation is that of
 // TakeoverServer, with the descriptors and states of every item after OK: HELLO, REFUSE or (the export, then OK), the
 // items, READY, GO, SERVING. The old process sends ABORT and serves again when READY does not come within Deadline of
-// the HELLO or the connection ends before SERVING.
+// the HELLO or any step before GO fails. After GO the takeover is committed: Done ends the old process.
 type GroupServer struct {
 	Hello    Hello
-	Export   func(context.Context) (GroupExport, error)
+	Export   func(ctx context.Context, listeners bool) (GroupExport, error)
 	Deadline time.Duration
 	Logf     func(format string, args ...any)
 	OnStep   func(step string)
+	// ParkWait replaces GroupParkWait when it is not zero.
+	ParkWait time.Duration
 	peerUID  *int
 }
 
@@ -123,14 +139,17 @@ func (s *GroupServer) once(ctx context.Context, c *net.UnixConn) bool {
 		return false
 	}
 	var h Hello
-	if err := json.Unmarshal(msg, &h); err != nil || h != s.Hello {
+	err = json.Unmarshal(msg, &h)
+	listeners := h.Listener
+	h.Listener = false
+	if err != nil || h != s.Hello {
 		s.logf("group takeover refused: hello %q, want %+v", msg, s.Hello)
 		_, _ = c.Write([]byte("REFUSE"))
 		return false
 	}
 	ectx, cancel := context.WithDeadline(ctx, end)
 	s.step("before-export")
-	e, err := s.Export(ectx)
+	e, err := s.Export(ectx, listeners)
 	cancel()
 	if err != nil {
 		s.logf("group takeover: export: %v", err)
@@ -163,13 +182,23 @@ func (s *GroupServer) once(ctx context.Context, c *net.UnixConn) bool {
 		return s.rollback(c, e, "ready", err)
 	}
 	s.step("ready")
-	_ = c.SetDeadline(time.Time{})
+	pw := cmp.Or(s.ParkWait, GroupParkWait)
+	pctx, pcancel := context.WithTimeout(ctx, pw)
+	defer pcancel()
+	_ = c.SetDeadline(time.Now().Add(pw))
+	if p, ok := e.(GroupParker); ok {
+		if err := p.Park(pctx); err != nil {
+			return s.rollback(c, e, "park", err)
+		}
+		s.step("parked")
+	}
 	if _, err := c.Write([]byte("GO")); err != nil {
 		return s.rollback(c, e, "go", err)
 	}
+	_ = c.SetDeadline(time.Time{})
 	s.step("go")
 	if err := expect(c, "SERVING"); err != nil {
-		return s.rollback(c, e, "serving", err)
+		s.logf("group takeover: no SERVING after GO: %v; the new process serves, and this process stays parked and frozen", err)
 	}
 	if err := e.Done(); err != nil {
 		s.logf("group takeover: done: %v", err)
@@ -184,6 +213,9 @@ func (s *GroupServer) rollback(c *net.UnixConn, e GroupExport, step string, caus
 	if err := e.Rollback(); err != nil {
 		s.logf("group takeover: rollback: %v", err)
 	}
+	if p, ok := e.(GroupParker); ok {
+		p.Unpark()
+	}
 	return false
 }
 
@@ -191,8 +223,12 @@ func (s *GroupServer) rollback(c *net.UnixConn, e GroupExport, step string, caus
 // the metadata, the descriptors and the states into servers that do not read yet. Its context ends at the deadline of
 // the takeover (GroupDeadline from the call, or the deadline of ctx when that is earlier), so only work that serves
 // later may outlive it. adopt may use the descriptors only until it returns: the call closes them then. The result is
-// false with no error when no process listens at path, and with ErrTakeoverFailed when the peer is not a process of this user. A cancelled ctx closes the connection until GO is read (a committed flag under a mutex marks the cutoff), and a cancelled or expired ctx before GO abandons the adoption and sends no READY; after GO the takeover commits.
-func RequestGroupTakeover(ctx context.Context, path string, hello Hello, adopt func(ctx context.Context, meta []byte, items []GroupItem) (Adopted, error)) (bool, error) {
+// false with no error when no process listens at path, and with ErrTakeoverFailed when the peer is not a process of this user. A cancelled ctx closes the connection until READY is written (a committed flag under a mutex marks the cutoff) and a cancelled or expired ctx before READY abandons the adoption and sends no READY; after READY the call waits for GO, ABORT or the end of the connection, and the end without GO abandons.
+func RequestGroupTakeover(ctx context.Context, path string, hello Hello, adopt func(ctx context.Context, meta []byte, items []GroupItem) (Adopted, error), opts ...GroupOption) (bool, error) {
+	var cfg groupClient
+	for _, o := range opts {
+		o(&cfg)
+	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unixpacket", path)
 	if err != nil {
@@ -247,13 +283,55 @@ func RequestGroupTakeover(ctx context.Context, path string, hello Hello, adopt f
 	if err != nil {
 		return false, err
 	}
+	mu.Lock()
 	if err := actx.Err(); err != nil {
+		mu.Unlock()
 		return false, errors.Join(context.Cause(actx), a.Abandon())
 	}
+	if f, ok := ctx.Value(groupCommitHook{}).(func()); ok {
+		f()
+	}
+	committed = true
+	mu.Unlock()
 	if _, err := c.Write([]byte("READY")); err != nil {
 		return false, errors.Join(err, a.Abandon())
 	}
-	return awaitGo(ctx, c, a, func() { mu.Lock(); committed = true; mu.Unlock() })
+	return cfg.awaitGo(ctx, c, a)
+}
+
+// GroupOption changes what RequestGroupTakeover does.
+type GroupOption func(*groupClient)
+
+type groupClient struct {
+	logf func(format string, args ...any)
+}
+
+// WithGroupLog sets the function that receives the write errors that the new process ignores after GO.
+func WithGroupLog(logf func(format string, args ...any)) GroupOption {
+	return func(g *groupClient) { g.logf = logf }
+}
+
+type groupWriteHook struct{}
+
+type groupCommitHook struct{}
+
+// awaitGo waits for GO, ABORT or the end of the connection, whatever ctx does: once READY is written the old process
+// may have parked its listeners and will not serve again after GO. Only a GO commits. After it the new process always
+// serves, and a SERVING that cannot be written is logged.
+func (g *groupClient) awaitGo(ctx context.Context, c *net.UnixConn, a Adopted) (bool, error) {
+	_ = c.SetDeadline(time.Time{})
+	msg, err := readMsg(c)
+	if err != nil || string(msg) != "GO" {
+		return false, errors.Join(fmt.Errorf("%w: no GO (%q): %v", ErrTakeoverFailed, msg, err), a.Abandon())
+	}
+	if f, ok := ctx.Value(groupWriteHook{}).(func(*net.UnixConn)); ok {
+		f(c)
+	}
+	if _, err := c.Write([]byte("SERVING")); err != nil && g.logf != nil {
+		g.logf("group takeover: SERVING not written after GO: %v; serving", err)
+	}
+	a.Start()
+	return true, nil
 }
 
 func recvGroup(c *net.UnixConn) (meta []byte, items []GroupItem, err error) {

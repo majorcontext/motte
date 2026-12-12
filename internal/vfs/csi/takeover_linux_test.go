@@ -210,7 +210,7 @@ func TestAFrozenPluginAnswersAbortedAndAServedTakeoverMovesEveryVolumeWithItsEpo
 			}
 		}
 	})
-	taken, err := p2.RequestTakeover(t.Context(), sock, rb)
+	taken, err := p2.RequestTakeover(t.Context(), sock, "", rb)
 	if !taken || err != nil {
 		t.Fatalf("RequestTakeover = %v, %v", taken, err)
 	}
@@ -268,7 +268,7 @@ func TestARolledBackExportUnfreezesAndAnEpochNeverMovesBackAcrossIt(t *testing.T
 	must(t, publishVol(p, "v1", "w1", filepath.Join(p.StateDir, "t1"), "ws"))
 	t.Cleanup(func() { _ = unpublishVol(p, "v1", filepath.Join(p.StateDir, "t1")) })
 	p.vols["v1"].lay.epoch.Raise(5)
-	x, err := p.exportGroup(t.Context())
+	x, err := p.exportGroup(t.Context(), false)
 	must(t, err)
 	var plan takeoverPlan
 	must(t, json.Unmarshal(x.Meta(), &plan))
@@ -294,22 +294,22 @@ func TestAReposVolumeAForeignTransportAFailedExportAndAnOversizedPlanEndInAnErro
 	must(t, p.enterCall())
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if _, err := p.exportGroup(ctx); err == nil || !strings.Contains(err.Error(), "repos volume") || g.exports != 0 {
+	if _, err := p.exportGroup(ctx, false); err == nil || !strings.Contains(err.Error(), "repos volume") || g.exports != 0 {
 		t.Fatalf("a repos volume with a call in flight: err %v, exports %d", err, g.exports)
 	}
 	p.leaveCall()
 	delete(p.vols, "r")
 	p.vols["big"] = &volume{ready: true, rec: &volumeRecord{target: "/b", attrs: map[string]string{"k": strings.Repeat("x", lower.GroupMetaMax)}}}
-	if _, err := p.exportGroup(t.Context()); err == nil || g.exports != 0 {
+	if _, err := p.exportGroup(t.Context(), false); err == nil || g.exports != 0 {
 		t.Fatalf("an oversized plan: err %v, exports %d", err, g.exports)
 	}
 	delete(p.vols, "big")
 	g.exportErr = errors.New("drain failed")
-	if _, err := p.exportGroup(t.Context()); err == nil || g.exports != 1 {
+	if _, err := p.exportGroup(t.Context(), false); err == nil || g.exports != 1 {
 		t.Fatalf("a failed export: err %v, exports %d", err, g.exports)
 	}
 	p.Transport = g.fakeTransport
-	if _, err := p.exportGroup(t.Context()); err == nil {
+	if _, err := p.exportGroup(t.Context(), false); err == nil {
 		t.Fatal("a transport that cannot export was exported")
 	}
 	must(t, p.enterCall())
@@ -325,7 +325,7 @@ func TestTheFreezeWaitsForCallsInFlightAndNoLongerThanTheFreezeWait(t *testing.T
 		var wg sync.WaitGroup
 		var err error
 		var x lower.GroupExport
-		wg.Go(func() { x, err = p.exportGroup(t.Context()) })
+		wg.Go(func() { x, err = p.exportGroup(t.Context(), false) })
 		synctest.Wait()
 		wantCode(t, p.enterCall(), codes.Aborted)
 		time.Sleep(3 * time.Second)
@@ -338,14 +338,14 @@ func TestTheFreezeWaitsForCallsInFlightAndNoLongerThanTheFreezeWait(t *testing.T
 
 		must(t, p.enterCall())
 		start := time.Now()
-		wg.Go(func() { _, err = p.exportGroup(t.Context()) })
+		wg.Go(func() { _, err = p.exportGroup(t.Context(), false) })
 		wg.Wait()
 		if err == nil || time.Since(start) != lower.GroupFreezeWait || g.exports != 1 {
 			t.Fatalf("a call that never ended: err %v after %v, exports %d", err, time.Since(start), g.exports)
 		}
 		p.leaveCall()
 		p.vols["b"] = &volume{}
-		wg.Go(func() { _, err = p.exportGroup(t.Context()) })
+		wg.Go(func() { _, err = p.exportGroup(t.Context(), false) })
 		wg.Wait()
 		if err == nil || g.exports != 1 {
 			t.Fatalf("a volume that was never ready: err %v, exports %d", err, g.exports)
@@ -369,10 +369,10 @@ func TestOnlyTheOwnerOfAFreezeReleasesItAndAStaleRollbackLeavesTheFreezeOfALater
 	must(t, p.enterCall())
 	p.leaveCall()
 
-	x1, err := p.exportGroup(t.Context())
+	x1, err := p.exportGroup(t.Context(), false)
 	must(t, err)
 	must(t, x1.Rollback())
-	x2, err := p.exportGroup(t.Context())
+	x2, err := p.exportGroup(t.Context(), false)
 	must(t, err)
 	if err := x1.Rollback(); err == nil {
 		t.Fatal("a second Rollback succeeded")
@@ -391,7 +391,7 @@ func TestARollbackThatResumedButReportedAnErrorStillReleasesThePluginAndTheEpoch
 	must(t, publishVol(p, "v1", "w1", filepath.Join(p.StateDir, "t1"), "ws"))
 	t.Cleanup(func() { _ = unpublishVol(p, "v1", filepath.Join(p.StateDir, "t1")) })
 	g.rollbackErr = errors.New("one lower did not resume")
-	x, err := p.exportGroup(t.Context())
+	x, err := p.exportGroup(t.Context(), false)
 	must(t, err)
 	if err := x.Rollback(); err == nil || !strings.Contains(err.Error(), "did not resume") {
 		t.Fatalf("Rollback = %v, want the error of the transport", err)
@@ -411,7 +411,7 @@ func TestAfterDoneARollbackIsRefusedAndThePluginAndItsEpochsStayFrozen(t *testin
 		thaw(p)
 		_ = unpublishVol(p, "v1", filepath.Join(p.StateDir, "t1"))
 	})
-	x, err := p.exportGroup(t.Context())
+	x, err := p.exportGroup(t.Context(), false)
 	must(t, err)
 	must(t, x.Done())
 	if err := x.Rollback(); !errors.Is(err, errExportEnded) {
@@ -455,7 +455,7 @@ func TestAnAdoptionThatSucceedsButIsAbandonedBeforeCommitReleasesTheHostsWhilePu
 	closed := 0
 	inner.closeHost = func(h *ctlhost.Host) { closed++; h.Close() }
 	rb := &frozenAtRelease{Rebuilder: inner, p: p2}
-	if taken, err := p2.RequestTakeover(ctx, sock, rb); taken || !errors.Is(err, context.Canceled) {
+	if taken, err := p2.RequestTakeover(ctx, sock, "", rb); taken || !errors.Is(err, context.Canceled) {
 		t.Fatalf("RequestTakeover = %v, %v, want the cancellation", taken, err)
 	}
 	if g2.abandoned != 1 || rb.aborts != 1 || closed != 1 || len(p2.vols) != 0 || len(p2.ctlOwners) != 0 {
@@ -488,7 +488,7 @@ func TestARebuiltWorkspaceEqualsThePublishedOneAndAReceiverThatServesVolumesRefu
 		t.Fatalf("rebuilt %+v, published %+v", got, want)
 	}
 	rb.Release()
-	if taken, err := p1.RequestTakeover(t.Context(), filepath.Join(t.TempDir(), "none.sock"), rb); taken || err == nil {
+	if taken, err := p1.RequestTakeover(t.Context(), filepath.Join(t.TempDir(), "none.sock"), "", rb); taken || err == nil {
 		t.Fatalf("a plugin that serves a volume took over: %v, %v", taken, err)
 	}
 	if _, err := rb.Workspace(t.Context(), recs[0]); err == nil {

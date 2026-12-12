@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -81,6 +82,14 @@ type NodePlugin struct {
 	seq    uint64
 	flight int
 	idle   chan struct{}
+	// srv, ln and socket describe the running endpoint, and passed is the listener that a takeover brought, which Serve
+	// uses in place of a bind. They are guarded by mu.
+	srv    *grpc.Server
+	ln     *parkListener
+	socket string
+	passed *passedListener
+	// connTimeout replaces connectionTimeout when it is not zero.
+	connTimeout time.Duration
 }
 
 type volume struct {
@@ -195,6 +204,55 @@ func (p *NodePlugin) removeCtlDir(volDir string) error {
 	return nil
 }
 
+var errSocketInUse = errors.New("csi: a process serves the socket")
+
+// listenEndpoint returns the listener that a takeover passed, and otherwise binds the socket. A bind removes the socket
+// only when it is stale, and it fails when a live plugin serves it: a new process takes over first, and binds only on
+// the cold path. The lock file serializes the starters and the shutdown removal of a socket path.
+func (p *NodePlugin) listenEndpoint(socket string) (*parkListener, error) {
+	p.mu.Lock()
+	l := p.passed
+	if l != nil && filepath.Clean(socket) == l.path {
+		p.passed = nil
+	}
+	p.mu.Unlock()
+	if l != nil {
+		if filepath.Clean(socket) != l.path {
+			return nil, fmt.Errorf("the takeover brought the listener of %s, not of %s", l.path, socket)
+		}
+		if id, err := idOf(socket); err != nil || id != l.id {
+			_ = l.ln.Close()
+			return nil, fmt.Errorf("the socket %s is no longer the file that the takeover brought", socket)
+		}
+		return newParkListener(l.ln, socket, l.id), nil
+	}
+	lk, err := lockEndpoint(socket)
+	if err != nil {
+		return nil, err
+	}
+	defer lk.Close()
+	stale, err := staleSocket(socket)
+	if err != nil {
+		return nil, err
+	}
+	if stale {
+		if err := os.Remove(socket); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	nl, err := net.Listen("unix", socket)
+	if err != nil {
+		return nil, err
+	}
+	return newParkListener(nl.(*net.UnixListener), socket, fileID{}), nil
+}
+
+// connectionTimeout bounds the handshake of an accepted connection. A server that stops waits for the handshakes in
+// progress, so a peer that never sends its preface would hold the end of the old process after SERVING; the bound is a
+// small part of the grace period of a takeover (lower.TerminationGrace), and a handshake on a local socket takes
+// milliseconds.
+const connectionTimeout = 5 * time.Second
+
 // Serve answers CSI calls on the unix socket until ctx ends.
 func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 	release, err := store.HoldNodeCache(filepath.Join(p.StateDir, "cache"))
@@ -202,17 +260,28 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		return err
 	}
 	defer release()
-	if err := os.Remove(socket); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	l, err := net.Listen("unix", socket)
+	pl, err := p.listenEndpoint(socket)
 	if err != nil {
 		return err
 	}
-	p.vols, p.ctlOwners = map[string]*volume{}, map[string]string{}
-	s := grpc.NewServer()
+	p.mu.Lock()
+	if p.vols == nil {
+		p.vols, p.ctlOwners = map[string]*volume{}, map[string]string{}
+	}
+	p.mu.Unlock()
+	ct := p.connTimeout
+	if ct == 0 {
+		ct = connectionTimeout
+	}
+	s := grpc.NewServer(grpc.ConnectionTimeout(ct))
 	csi.RegisterIdentityServer(s, p)
 	csi.RegisterNodeServer(s, p)
+	p.mu.Lock()
+	p.srv, p.ln = s, pl
+	if filepath.IsAbs(socket) {
+		p.socket = filepath.Clean(socket)
+	}
+	p.mu.Unlock()
 	go func() { <-ctx.Done(); s.Stop() }()
 	sweep := p.SweepCache
 	if sweep == nil {
@@ -224,7 +293,7 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 		sweep(filepath.Join(p.StateDir, "cache"))
 	}()
 	go store.Maintain(ctx, store.MaintainOptions{Every: time.Second, MaxBytes: p.CacheBytes, Dir: filepath.Join(p.StateDir, "cache"), EvictAfter: swept})
-	return s.Serve(l)
+	return s.Serve(pl)
 }
 
 func (p *NodePlugin) GetPluginInfo(context.Context, *csi.GetPluginInfoRequest) (*csi.GetPluginInfoResponse, error) {

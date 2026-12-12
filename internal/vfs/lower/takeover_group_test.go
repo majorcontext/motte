@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 type fakeGroup struct {
@@ -55,6 +56,37 @@ func (g *fakeGroup) end(n *int) error {
 func (g *fakeGroup) Rollback() error { return g.end(&g.rolledBack) }
 func (g *fakeGroup) Done() error     { return g.end(&g.done) }
 
+type parkGroup struct {
+	*fakeGroup
+	parks, unparks int
+	// block makes Park wait until its context ends.
+	block bool
+}
+
+func (g *parkGroup) Park(ctx context.Context) error {
+	g.mu.Lock()
+	g.parks++
+	block := g.block
+	g.mu.Unlock()
+	if block {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (g *parkGroup) Unpark() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.unparks++
+}
+
+func (g *parkGroup) parkCounts() (int, int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.parks, g.unparks
+}
+
 func (g *fakeGroup) counts() (exports, rolledBack, done int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -63,16 +95,23 @@ func (g *fakeGroup) counts() (exports, rolledBack, done int) {
 
 func groupServer(t *testing.T, g *fakeGroup) (string, chan bool) {
 	t.Helper()
+	return groupServerOf(t, g)
+}
+
+func groupServerOf(t *testing.T, g GroupExport) (string, chan bool) {
+	t.Helper()
 	sock := filepath.Join(privateDir(t), "g.sock")
 	ln, err := listenTakeover(sock)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	s := &GroupServer{Hello: NewGroupHello(), Export: func(context.Context) (GroupExport, error) {
-		g.mu.Lock()
-		g.exports++
-		g.mu.Unlock()
+	s := &GroupServer{Hello: NewGroupHello(), Export: func(context.Context, bool) (GroupExport, error) {
+		if f, ok := g.(*fakeGroup); ok {
+			f.mu.Lock()
+			f.exports++
+			f.mu.Unlock()
+		}
 		return g, nil
 	}}
 	ended := make(chan bool, 1)
@@ -166,25 +205,17 @@ func TestAGroupTakeoverThatBreaksAtAnyStepRollsTheOldSideBackExactlyOnceAndItDoe
 		"after the hello": func(*testing.T, *net.UnixConn) {},
 		"in the items":    func(t *testing.T, c *net.UnixConn) { recvItems(t, c, 1) },
 		"before READY":    func(t *testing.T, c *net.UnixConn) { recvItems(t, c, 2) },
-		"after READY": func(t *testing.T, c *net.UnixConn) {
-			recvItems(t, c, 2)
-			_, _ = c.Write([]byte("READY"))
-		},
-		"after GO": func(t *testing.T, c *net.UnixConn) {
-			recvItems(t, c, 2)
-			_, _ = c.Write([]byte("READY"))
-			_, _ = readMsg(c)
-		},
 	}
 	for name, script := range steps {
 		t.Run(name, func(t *testing.T) {
-			g := &fakeGroup{n: 2}
+			pg := &parkGroup{fakeGroup: &fakeGroup{n: 2}}
+			g := pg.fakeGroup
 			sock := filepath.Join(privateDir(t), "g.sock")
 			ln, err := listenTakeover(sock)
 			must(t, err)
 			defer ln.Close()
 			rolled := make(chan struct{})
-			s := &GroupServer{Hello: NewGroupHello(), Export: func(context.Context) (GroupExport, error) { return g, nil }}
+			s := &GroupServer{Hello: NewGroupHello(), Export: func(context.Context, bool) (GroupExport, error) { return pg, nil }}
 			go func() {
 				c, err := ln.AcceptUnix()
 				if err != nil {
@@ -205,6 +236,9 @@ func TestAGroupTakeoverThatBreaksAtAnyStepRollsTheOldSideBackExactlyOnceAndItDoe
 			<-rolled
 			if _, rb, done := g.counts(); rb != 1 || done != 0 {
 				t.Fatalf("rollbacks %d, dones %d, want 1 and 0", rb, done)
+			}
+			if parks, unparks := pg.parkCounts(); unparks != 1 || parks > 1 {
+				t.Fatalf("parks %d, unparks %d: a failure before GO unparks once", parks, unparks)
 			}
 		})
 	}
@@ -228,24 +262,74 @@ func TestANewProcessThatFailsToAdoptAbortsTheOldSideWhichThenServesTheNextOne(t 
 	}
 }
 
-func TestANewProcessThatSeesTheOldOneDieWhereGOShouldComeServes(t *testing.T) {
-	t.Parallel()
-	sock := filepath.Join(privateDir(t), "d.sock")
+func afterREADY(t *testing.T, script func(c *net.UnixConn)) (sock string, readied chan struct{}) {
+	t.Helper()
+	sock = filepath.Join(privateDir(t), "d.sock")
 	ln, err := listenTakeover(sock)
 	must(t, err)
-	defer ln.Close()
+	readied = make(chan struct{})
+	finished := make(chan struct{})
+	t.Cleanup(func() { _ = ln.Close(); <-finished })
 	go func() {
-		c, _ := ln.AcceptUnix()
+		defer close(finished)
+		c, err := ln.AcceptUnix()
+		if err != nil {
+			return
+		}
+		defer c.Close()
 		_, _ = readMsg(c)
 		_, _ = c.Write([]byte("OK"))
 		_ = sendHandoff(c, nil, []byte(`{"items":0,"meta":null}`))
 		_, _ = readMsg(c)
-		_ = c.Close()
+		close(readied)
+		script(c)
 	}()
+	return sock, readied
+}
+
+func cancelAfterREADY(ctx context.Context, cancel context.CancelFunc, readied, proceed chan struct{}) {
+	fired := make(chan struct{})
+	context.AfterFunc(ctx, func() { close(fired) })
+	<-readied
+	cancel()
+	<-fired
+	close(proceed)
+}
+
+func TestACancelAfterREADYDoesNotDiscardAQueuedGOAndTheEndOfTheConnectionWithoutGOAbandons(t *testing.T) {
+	t.Parallel()
+	for _, goes := range []bool{true, false} {
+		proceed := make(chan struct{})
+		sock, readied := afterREADY(t, func(c *net.UnixConn) {
+			<-proceed
+			if goes {
+				_, _ = c.Write([]byte("GO"))
+				_, _ = readMsg(c)
+			}
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		go cancelAfterREADY(ctx, cancel, readied, proceed)
+		a := &fakeAdopted{}
+		taken, err := RequestGroupTakeover(ctx, sock, NewGroupHello(), func(context.Context, []byte, []GroupItem) (Adopted, error) { return a, nil })
+		if taken != goes || (err == nil) != goes || a.started != goes || a.abandoned == goes {
+			t.Fatalf("GO %v: taken %v, err %v, started %v, abandoned %v", goes, taken, err, a.started, a.abandoned)
+		}
+	}
+}
+
+func TestANewProcessThatCannotWriteSERVINGAfterGOStillServesAndTheOldSideEnds(t *testing.T) {
+	t.Parallel()
+	g := &fakeGroup{n: 1}
+	sock, ended := groupServer(t, g)
+	var logged bool
 	a := &fakeAdopted{}
-	taken, err := RequestGroupTakeover(t.Context(), sock, NewGroupHello(), func(context.Context, []byte, []GroupItem) (Adopted, error) { return a, nil })
-	if !taken || err != nil || !a.started {
-		t.Fatalf("taken %v, err %v, started %v", taken, err, a.started)
+	ctx := context.WithValue(t.Context(), groupWriteHook{}, func(c *net.UnixConn) { _ = c.Close() })
+	taken, err := RequestGroupTakeover(ctx, sock, NewGroupHello(), func(context.Context, []byte, []GroupItem) (Adopted, error) { return a, nil }, WithGroupLog(func(string, ...any) { logged = true }))
+	if !taken || err != nil || !a.started || !logged || !<-ended {
+		t.Fatalf("taken %v, err %v, started %v, logged %v", taken, err, a.started, logged)
+	}
+	if _, rb, done := g.counts(); rb != 0 || done != 1 {
+		t.Fatalf("rollbacks %d, dones %d", rb, done)
 	}
 }
 
@@ -381,4 +465,98 @@ func TestAContextThatEndsWhileTheNewProcessWaitsForTheHeaderEndsTheCallAndHangsU
 			t.Fatal("the old side saw no hangup")
 		}
 	})
+}
+
+type bareGroup struct{ *fakeGroup }
+
+func (b bareGroup) Items() []GroupItem {
+	f, _ := os.Open(os.DevNull)
+	b.opened = append(b.opened, f)
+	return []GroupItem{{Files: []*os.File{f}}}
+}
+
+func TestAnItemWithOneDescriptorAndNoStateTravelsAndTheListenersAskReachesTheExport(t *testing.T) {
+	t.Parallel()
+	for _, want := range []bool{false, true} {
+		asked := make(chan bool, 1)
+		sock := filepath.Join(privateDir(t), "g.sock")
+		ln, err := listenTakeover(sock)
+		must(t, err)
+		defer ln.Close()
+		s := &GroupServer{Hello: NewGroupHello(), Export: func(_ context.Context, listeners bool) (GroupExport, error) {
+			asked <- listeners
+			return bareGroup{&fakeGroup{}}, nil
+		}}
+		go func() { _ = s.Serve(t.Context(), ln) }()
+		h := NewGroupHello()
+		h.Listener = want
+		taken, err := RequestGroupTakeover(t.Context(), sock, h, func(_ context.Context, _ []byte, items []GroupItem) (Adopted, error) {
+			if len(items) != 1 || len(items[0].Files) != 1 || len(items[0].State) != 0 {
+				t.Errorf("items %+v", items)
+			}
+			return &fakeAdopted{}, nil
+		})
+		if !taken || err != nil || <-asked != want {
+			t.Fatalf("listener ask %v: taken %v, err %v", want, taken, err)
+		}
+	}
+}
+
+func TestAParkThatOutlastsTheBoundAndAGOThatCannotBeWrittenRollBackAndUnpark(t *testing.T) {
+	t.Parallel()
+	for _, hang := range []bool{true, false} {
+		pg := &parkGroup{fakeGroup: &fakeGroup{n: 1}, block: hang}
+		sock := filepath.Join(privateDir(t), "g.sock")
+		ln, err := listenTakeover(sock)
+		must(t, err)
+		defer ln.Close()
+		client := make(chan *net.UnixConn, 1)
+		s := &GroupServer{Hello: NewGroupHello(), ParkWait: 50 * time.Millisecond, Export: func(context.Context, bool) (GroupExport, error) { return pg, nil }}
+		s.OnStep = func(step string) {
+			if step == "parked" {
+				_ = (<-client).Close()
+			}
+		}
+		ended := make(chan bool, 1)
+		go func() {
+			c, err := ln.AcceptUnix()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			ended <- s.once(t.Context(), c)
+		}()
+		c, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: sock, Net: "unixpacket"})
+		must(t, err)
+		defer c.Close()
+		hb, _ := json.Marshal(NewGroupHello())
+		_, _ = c.Write(hb)
+		recvItems(t, c, 1)
+		client <- c
+		_, _ = c.Write([]byte("READY"))
+		if <-ended {
+			t.Fatalf("hang %v: the old side committed", hang)
+		}
+		if _, rb, done := pg.counts(); rb != 1 || done != 0 {
+			t.Fatalf("hang %v: rollbacks %d, dones %d", hang, rb, done)
+		}
+		if _, unparks := pg.parkCounts(); unparks != 1 {
+			t.Fatalf("hang %v: unparks %d", hang, unparks)
+		}
+	}
+}
+
+func TestACancelThatLandsInsideTheCommitStepLosesAndTheGOIsHonored(t *testing.T) {
+	t.Parallel()
+	sock, _ := afterREADY(t, func(c *net.UnixConn) {
+		_, _ = c.Write([]byte("GO"))
+		_, _ = readMsg(c)
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	ctx = context.WithValue(ctx, groupCommitHook{}, func() { cancel() })
+	a := &fakeAdopted{}
+	taken, err := RequestGroupTakeover(ctx, sock, NewGroupHello(), func(context.Context, []byte, []GroupItem) (Adopted, error) { return a, nil })
+	if !taken || err != nil || !a.started {
+		t.Fatalf("taken %v, err %v, started %v", taken, err, a.started)
+	}
 }
