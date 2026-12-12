@@ -203,13 +203,20 @@ func TestACommitOfAStaleRefusesAnEntryThatChangedAfterTheProbeAndGoesOnWhenItIsG
 		var injected fs.FileInfo
 		unlinked := false
 		r.st.ForceUnlink(func(dfd int, name string, flags int) error { unlinked = true; return unix.Unlinkat(dfd, name, flags) })
+		other := filepath.Join(r.dir, "other.sock")
+		if !gone {
+			bound(t, "unixpacket", other, false)
+		}
 		r.st.ForceAfterProbe(func() {
-			if err := os.Remove(r.path); err != nil {
-				t.Error(err)
+			if gone {
+				if err := os.Remove(r.path); err != nil {
+					t.Error(err)
+				}
+				return
 			}
-			if !gone {
-				bound(t, "unixpacket", r.path, false)
-				injected, _ = os.Lstat(r.path)
+			injected, _ = os.Lstat(other)
+			if err := os.Rename(other, r.path); err != nil {
+				t.Error(err)
 			}
 		})
 		err := r.st.CommitStale(os.Getuid())
