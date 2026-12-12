@@ -31,6 +31,8 @@ type mounter interface {
 	bindReadOnly(src, dst string) error
 	unmount(target string, flags int) error
 	mounts() ([]mountEntry, error)
+	// ownMounts reads the mount table of this process's mount namespace.
+	ownMounts() ([]mountEntry, error)
 }
 
 // lowerLayer is the VFS of an overlay volume and its FUSE mount.
@@ -42,6 +44,11 @@ type lowerLayer interface {
 	// readFile reads a regular file of the commit, and time is the commit time. Layers declare their input files in it.
 	readFile(ctx context.Context, name string) ([]byte, error)
 	time() time.Time
+	// canExport answers ErrNoExport, before any drain, when the lower cannot go to another process.
+	canExport() error
+	export(ctx context.Context) (lowerExport, error)
+	// adopt serves the mount at l.Dir from the descriptors and the state of l, and reads no request until start.
+	adopt(ctx context.Context, l Lower) (heldLower, error)
 }
 
 type osMounter struct{ intree bool }
@@ -94,6 +101,14 @@ func (osMounter) bindReadOnly(src, dst string) error {
 func (osMounter) unmount(target string, flags int) error { return syscall.Unmount(target, flags) }
 
 func (osMounter) mounts() ([]mountEntry, error) { return hostMounts("/proc") }
+
+func (osMounter) ownMounts() ([]mountEntry, error) {
+	b, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+	return parseMountinfo(string(b))
+}
 
 // CheckHostPID refuses to run the overlay mode unless the process shares the PID namespace of the node and has a
 // mount namespace of its own. Without the PID namespace the scan of other pods finds nothing and a stale overlay of a

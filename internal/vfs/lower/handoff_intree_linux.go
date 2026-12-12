@@ -90,8 +90,9 @@ func (e *Exported) Rollback() error {
 	return m.resumeLocked(e.fd)
 }
 
-// Done ends this process's service after the new process serves: it closes the device descriptor, and Wait returns
-// nil. It never unmounts, and it never closes the node log, which the new process appends to.
+// Done ends this process's service after the new process serves: it releases the file handles of the bridge (their pins
+// and blob descriptors), closes the device descriptor, and Wait returns nil. It never unmounts, and it never closes the
+// node log, which the new process appends to.
 func (e *Exported) Done() error {
 	m := e.m
 	m.mu.Lock()
@@ -104,6 +105,7 @@ func (e *Exported) Done() error {
 		b.v.logHandedOff.Store(true)
 	}
 	m.cond.Broadcast()
+	m.fsys.OnUnmount()
 	return unix.Close(e.fd)
 }
 

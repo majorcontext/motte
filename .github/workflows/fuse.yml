@@ -30,8 +30,9 @@ jobs:
         env:
           GORACE: atexit_sleep_ms=0
         run: |
-          pkgs=$(go list ./internal/vfs/... | grep -v '/internal/vfs/lower$')
+          pkgs=$(go list ./internal/vfs/... | grep -v -e '/internal/vfs/lower$' -e '/internal/vfs/transport/fuseoverlay$')
           sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" MOTTE_TEST_REQUIRE_FUSE=1 go test -race -count=1 -p 1 -timeout 8m $pkgs
+          sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" MOTTE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 -timeout 8m ./internal/vfs/transport/fuseoverlay
       - name: Every test of the lower layer as root, under a watchdog
         timeout-minutes: 10
         env:

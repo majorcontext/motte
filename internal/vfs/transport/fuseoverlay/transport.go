@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 
@@ -30,6 +31,13 @@ type Transport struct {
 	Intree bool
 	mnt    mounter
 	shared sharedMounts
+
+	mu     sync.Mutex
+	vols   map[string]*attachment
+	busy   int
+	frozen bool
+	// adopting is set from the start of AdoptLowers until Start or Abandon.
+	adopting bool
 }
 
 var (
@@ -53,6 +61,10 @@ func (t *Transport) Attach(ctx context.Context, w transport.Workspace) (_ transp
 		closeHost(w)
 		return nil, err
 	}
+	if err := t.enter(); err != nil {
+		return early(err)
+	}
+	defer t.leave()
 	o, err := pathsOf(w.StateDir)
 	if err != nil {
 		return early(err)
@@ -105,7 +117,7 @@ func closeHost(w transport.Workspace) {
 // mountVolume undoes its steps in reverse order on failure and keeps the volume directory.
 func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o overlayPaths) (*attachment, error) {
 	m := t.mountOps()
-	cfg := lower.Config{Store: w.Cache.Store, CacheDir: w.Cache.Dir, Cache: w.Cache, UID: w.UID, GID: w.GID, Clock: w.Clock, Telemetry: w.Telemetry, Bridge: t.Bridge}
+	cfg := t.lowerConfig(w)
 	base := cfg
 	base.UpperDir, base.Base = o.upper, w.Base
 	ll, err := m.openLower(ctx, base)
@@ -159,12 +171,22 @@ func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o ov
 		return undo(fmt.Errorf("mount overlay: %w", err))
 	}
 	startPacks(env, w.Target, y)
-	return &attachment{Workspace: ll.workspace(), t: t, o: o, target: w.Target, lay: y}, nil
+	a := &attachment{Workspace: ll.workspace(), t: t, o: o, target: w.Target, lay: y}
+	t.register(a)
+	return a, nil
+}
+
+func (t *Transport) lowerConfig(w transport.Workspace) lower.Config {
+	return lower.Config{Store: w.Cache.Store, CacheDir: w.Cache.Dir, Cache: w.Cache, UID: w.UID, GID: w.GID, Clock: w.Clock, Telemetry: w.Telemetry, Bridge: t.Bridge}
 }
 
 // Release unmounts what a process that died left for w: the overlay at the target, then the layers from the last,
 // then the base lower. It deletes nothing. A volume with no base file was never mounted by this transport.
 func (t *Transport) Release(ctx context.Context, w transport.Workspace) (bool, error) {
+	if err := t.enter(); err != nil {
+		return false, err
+	}
+	defer t.leave()
 	o, err := pathsOf(w.StateDir)
 	if err != nil {
 		return false, nil
@@ -198,6 +220,10 @@ func (t *Transport) Release(ctx context.Context, w transport.Workspace) (bool, e
 
 // Remove deletes upper, work and the other files of the volume. It never walks into a lower mount point.
 func (t *Transport) Remove(ctx context.Context, w transport.Workspace) error {
+	if err := t.enter(); err != nil {
+		return err
+	}
+	defer t.leave()
 	o, err := pathsOf(w.StateDir)
 	if err != nil {
 		return err
@@ -211,9 +237,10 @@ type attachment struct {
 	o      overlayPaths
 	target string
 
-	mu   sync.Mutex
-	lay  *layer
-	done bool
+	mu    sync.Mutex
+	lay   *layer
+	done  bool
+	state atomic.Int32
 }
 
 func (a *attachment) Path() string { return a.target }
@@ -240,6 +267,13 @@ func (a *attachment) Barrier(context.Context) error {
 func (a *attachment) Detach(context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := a.t.enter(); err != nil {
+		return err
+	}
+	defer a.t.leave()
+	if a.state.Load() != attLive {
+		return transport.Wrap(transport.ErrUnavailable, "the volume is not served by this process yet or any more")
+	}
 	if a.done {
 		return nil
 	}
@@ -259,5 +293,6 @@ func (a *attachment) Detach(context.Context) error {
 		return fmt.Errorf("unmount %s: %w", a.o.lower, err)
 	}
 	a.done = true
+	a.t.unregister(a)
 	return nil
 }

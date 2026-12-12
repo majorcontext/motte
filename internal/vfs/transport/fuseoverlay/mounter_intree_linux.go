@@ -8,7 +8,10 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/lower"
 )
 
-type intreeMount interface{ Unmount() error }
+type intreeMount interface {
+	Unmount() error
+	Export(context.Context) (*lower.Exported, error)
+}
 
 func (l *fuseLower) mountIntree(ctx context.Context, dir string) error {
 	log := dir + ".nodes"

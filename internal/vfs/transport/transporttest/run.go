@@ -474,13 +474,17 @@ type memStore struct {
 	store.Store
 	root  gitpack.SHA
 	blobs map[gitpack.SHA][]byte
+	trees map[gitpack.SHA]*store.Tree
 }
 
-func (m *memStore) Commit(context.Context, gitpack.SHA) (gitpack.SHA, time.Time, error) {
-	return m.root, time.Unix(1700000000, 0), nil
+func (m *memStore) Commit(ctx context.Context, _ gitpack.SHA) (gitpack.SHA, time.Time, error) {
+	return m.root, time.Unix(1700000000, 0), ctx.Err()
 }
 
-func (m *memStore) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error) {
+func (m *memStore) Blobs(ctx context.Context, shas []gitpack.SHA) ([][]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	out := make([][]byte, len(shas))
 	for i, s := range shas {
 		b, ok := m.blobs[s]
@@ -492,7 +496,10 @@ func (m *memStore) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error
 	return out, nil
 }
 
-func (m *memStore) OpenBlob(_ context.Context, s gitpack.SHA) (int64, io.ReadCloser, error) {
+func (m *memStore) OpenBlob(ctx context.Context, s gitpack.SHA) (int64, io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
 	b, ok := m.blobs[s]
 	if !ok {
 		return 0, nil, fmt.Errorf("no blob %s", s)
@@ -500,8 +507,13 @@ func (m *memStore) OpenBlob(_ context.Context, s gitpack.SHA) (int64, io.ReadClo
 	return int64(len(b)), io.NopCloser(bytes.NewReader(b)), nil
 }
 
-func (m *memStore) TreeBulk(context.Context, gitpack.SHA, int) ([]*store.Tree, error) {
-	return nil, errors.New("tree unavailable")
+// TreeBulk answers the requested tree alone, so a cache that asks for a subtree later asks the store again.
+func (m *memStore) TreeBulk(ctx context.Context, sha gitpack.SHA, _ int) ([]*store.Tree, error) {
+	t, ok := m.trees[sha]
+	if err := ctx.Err(); err != nil || !ok {
+		return nil, errors.Join(err, errors.New("tree unavailable"))
+	}
+	return []*store.Tree{t}, nil
 }
 
 type dirNode struct {
@@ -511,7 +523,7 @@ type dirNode struct {
 
 func NewWorkspace(t *testing.T, leaves map[string]string) transport.Workspace {
 	t.Helper()
-	ms := &memStore{blobs: map[gitpack.SHA][]byte{}}
+	ms := &memStore{blobs: map[gitpack.SHA][]byte{}, trees: map[gitpack.SHA]*store.Tree{}}
 	c := store.NewCache(ms, t.TempDir())
 	root := &dirNode{kids: map[string]*dirNode{}}
 	for p, body := range leaves {
@@ -539,7 +551,9 @@ func NewWorkspace(t *testing.T, leaves map[string]string) transport.Workspace {
 			es = append(es, store.Entry{Name: name, Mode: 0o40000, SHA: encode(k)})
 		}
 		sha := gitpack.Hash(gitpack.Tree, store.EncodeTree(es))
-		c.AddTree(store.NewTree(sha, es))
+		t := store.NewTree(sha, es)
+		ms.trees[sha] = t
+		c.AddTree(t)
 		return sha
 	}
 	ms.root = encode(root)

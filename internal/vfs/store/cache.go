@@ -98,6 +98,16 @@ func (c *Cache) mode() (following bool, scratch string) {
 	return c.segs.mode()
 }
 
+// FollowScratch is the private directory of a cache that was made to follow a node cache that another process owns,
+// or empty for a cache that owns its directory.
+func (c *Cache) FollowScratch() string {
+	following, scratch := c.mode()
+	if !following {
+		return ""
+	}
+	return scratch
+}
+
 func (c *Cache) blobPathIn(dir string, s gitpack.SHA) string {
 	h := s.String()
 	return filepath.Join(dir, h[:2], h[2:])

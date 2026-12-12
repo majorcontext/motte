@@ -276,3 +276,24 @@ func TestAFlushOfAMovedHandleReadsNoStore(t *testing.T) {
 		t.Errorf("Flush with no handle of a known file = %v, want OK", st)
 	}
 }
+
+func TestDoneReleasesTheFileHandlesOfTheOldBridge(t *testing.T) {
+	t.Parallel()
+	rt := newRawTree(t)
+	old := &side{fs: logVFS(t, rt, filepath.Join(t.TempDir(), "a.log")), ids: map[string]uint64{"": 1}}
+	old.walk(t, []string{"sub", "sub/a.txt"})
+	var of fuse.OpenOut
+	old.fs.Open(nil, &fuse.OpenIn{InHeader: hdr(old.ids["sub/a.txt"])}, &of)
+	b := old.fs.(*rawFS)
+	f := b.files[of.Fh]
+	if f == nil || f.h == nil {
+		t.Fatal("the open file holds no blob")
+	}
+	_, e := exportedOf(t, b, 1, 1)
+	if err := e.Done(); err != nil {
+		t.Fatal(err)
+	}
+	if f.h != nil || len(b.files) != 0 {
+		t.Errorf("after Done the handle is released = %v and %d files stay", f.h == nil, len(b.files))
+	}
+}

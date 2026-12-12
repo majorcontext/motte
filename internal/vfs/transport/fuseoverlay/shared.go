@@ -124,8 +124,7 @@ func (sh *shared) open(ctx context.Context, m mounter, e layerEnv, tree gitpack.
 			break
 		}
 	}
-	cfg := e.cfg
-	cfg.Store, cfg.Cache = sh.refs, nil
+	cfg := sharedConfig(e.cfg, sh.refs)
 	cfg.Tree, cfg.TreeTime, cfg.Prefetch = tree, e.base.time(), true
 	ctx = context.WithoutCancel(ctx)
 	ll, err := m.openLower(ctx, cfg)

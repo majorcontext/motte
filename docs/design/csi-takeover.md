@@ -30,7 +30,7 @@ A repos volume (`reposMount`) has no exportable lower. The takeover refuses as a
 
 - P1: the parts of the takeover that need no deployment change.
   - P1a: `fuseoverlay` serves its lowers with the in-tree server, behind `-fuse-intree`, default off. It passes the transport conformance suite.
-  - P1b: export and adopt of the lowers of a volume, with shared layers, batches, all-or-nothing and rollback.
+  - P1b: `(*Transport).ExportLowers` and `AdoptLowers` of `fuseoverlay`: every lower of every volume, a shared layer once, all-or-nothing, with rollback. The wire (batches of descriptors) belongs to P1c.
   - P1c: the takeover server and client of the plugin, and the freeze of publish and unpublish.
 - P2: listener passing for `csi.sock` and the control socket of each volume.
 - P3: the follower cache and the promotion-gated maintenance and sweep. At start the plugin checks that `/proc/locks` and `pidfd_open` work. If either is missing it uses the cold path and logs a clear line.

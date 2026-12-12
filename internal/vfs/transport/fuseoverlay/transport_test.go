@@ -50,6 +50,7 @@ type fakeMnt struct {
 	packs      ctl.LayerPacker
 	layerEnv   *volattr.LayerEnv
 	att        transport.Attachment
+	onOpen     func(lower.Config)
 }
 
 func (f *fakeMnt) rec(format string, a ...any) error {
@@ -71,6 +72,9 @@ func (f *fakeMnt) mounts() ([]mountEntry, error) {
 	return slices.Clone(f.ents), err
 }
 func (f *fakeMnt) openLower(_ context.Context, cfg lower.Config) (lowerLayer, error) {
+	if f.onOpen != nil {
+		f.onOpen(cfg)
+	}
 	if cfg.Tree != (gitpack.SHA{}) {
 		f.opened = append(f.opened, cfg.Tree.String())
 		return fakeLower{f, "layer."}, f.rec("layer.open")
@@ -96,6 +100,11 @@ func (f *fakeMnt) layersByBase(_ context.Context, _ lower.Config, base string) (
 	slices.SortFunc(out, func(a, b layerrow.Row) int { return strings.Compare(a.Key, b.Key) })
 	return out, f.baseErr
 }
+func (f *fakeMnt) ownMounts() ([]mountEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.ents), nil
+}
 func (f *fakeMnt) mountOverlay(target, opts string) error {
 	b, _ := os.ReadFile(filepath.Join(filepath.Dir(f.cfg.UpperDir), "base"))
 	f.baseAtMnt = string(b)
@@ -103,7 +112,7 @@ func (f *fakeMnt) mountOverlay(target, opts string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err == nil {
-		f.ents = append(f.ents, mountEntry{Mountpoint: target, FSType: "overlay", Opts: map[string]string{"upperdir": f.cfg.UpperDir}})
+		f.ents = append(f.ents, mountEntry{Mountpoint: target, FSType: "overlay", Opts: map[string]string{"upperdir": f.cfg.UpperDir, "workdir": filepath.Join(filepath.Dir(f.cfg.UpperDir), "work")}})
 	}
 	return err
 }
