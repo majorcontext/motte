@@ -33,6 +33,7 @@ type takeoverRig struct {
 	api, repo, grant, commit string
 	dir, mnt, upper, ctl     string
 	ctlArg                   string
+	handoffArg, nodeLogArg   string
 	reads                    atomic.Int64
 	hops                     atomic.Int64
 }
@@ -65,18 +66,26 @@ func newTakeoverRig(t *testing.T) *takeoverRig {
 	root := put(t, &objs, gitpack.Tree, store.EncodeTree([]store.Entry{{Name: "BIG", Mode: 0o100644, SHA: big}, {Name: "README", Mode: 0o100644, SHA: blob}}))
 	base := put(t, &objs, gitpack.Commit, []byte(fmt.Sprintf("tree %s\nauthor a <a@x> 1700000000 +0000\ncommitter a <a@x> 1700000000 +0000\n\nm\n", root)))
 	mustf(t, st.PutObjects(t.Context(), objs), "put the base")
+	first := &takeoverRig{api: srv.URL, repo: repo, grant: grant, commit: base.String()}
+	return first.sibling(t)
+}
+
+// sibling makes a rig over the same store and the same commit with a state directory of its own: its mount, cache,
+// upper directory and sockets are separate, and it adds no server.
+func (r *takeoverRig) sibling(t *testing.T) *takeoverRig {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "takeover")
 	mustf(t, err, "state dir")
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	r := &takeoverRig{api: srv.URL, repo: repo, grant: grant, commit: base.String(), dir: dir,
+	o := &takeoverRig{api: r.api, repo: r.repo, grant: r.grant, commit: r.commit, dir: dir,
 		mnt: filepath.Join(dir, "mnt"), upper: filepath.Join(dir, "upper"), ctl: filepath.Join(dir, "ctl", "s")}
-	for _, d := range []string{r.mnt, r.upper} {
+	for _, d := range []string{o.mnt, o.upper} {
 		mustf(t, os.Mkdir(d, 0o755), "mkdir %s", d)
 	}
-	r.ctlArg = r.ctl
-	mustf(t, os.Mkdir(filepath.Dir(r.ctl), 0o700), "ctl dir")
-	t.Cleanup(func() { _ = syscall.Unmount(r.mnt, syscall.MNT_DETACH) })
-	return r
+	o.ctlArg = o.ctl
+	mustf(t, os.Mkdir(filepath.Dir(o.ctl), 0o700), "ctl dir")
+	t.Cleanup(func() { _ = syscall.Unmount(o.mnt, syscall.MNT_DETACH) })
+	return o
 }
 
 type daemon struct {
@@ -108,6 +117,9 @@ func (r *takeoverRig) start(t *testing.T, name, bin string, takeover bool) *daem
 		"-cache", filepath.Join(r.dir, "cache"), "-mnt", r.mnt, "-upper", r.upper, "-ctl-sock", r.ctlArg, "-uid", "0", "-gid", "0", "-fuse-intree"}
 	if takeover {
 		args = append(args, "-takeover")
+	}
+	if r.handoffArg != "" {
+		args = append(args, "-handoff-sock", r.handoffArg, "-node-log", r.nodeLogArg)
 	}
 	cmd := testcount.Command(t, bin, args...)
 	cmd.Dir = r.dir
@@ -155,12 +167,17 @@ func (r *takeoverRig) start(t *testing.T, name, bin string, takeover bool) *daem
 // before it ended. The daemon ends only after the reader has queued its last line, so a line is never missed.
 func (d *daemon) waitLine(t *testing.T, msg string, within time.Duration) (string, bool) {
 	t.Helper()
+	return d.waitMatch(t, `"msg":"`+msg+`"`, within)
+}
+
+func (d *daemon) waitMatch(t *testing.T, sub string, within time.Duration) (string, bool) {
+	t.Helper()
 	deadline := time.After(within) //lint:allow wallclock a hung mount has no event to wait for
 	next := 0
 	for {
 		d.mu.Lock()
 		for ; next < len(d.log); next++ {
-			if strings.Contains(d.log[next], `"msg":"`+msg+`"`) {
+			if strings.Contains(d.log[next], sub) {
 				line := d.log[next]
 				d.mu.Unlock()
 				return line, true
@@ -177,7 +194,7 @@ func (d *daemon) waitLine(t *testing.T, msg string, within time.Duration) (strin
 				return "", false
 			}
 		case <-deadline:
-			t.Fatalf("timed out waiting for %q: %s", msg, d.dump())
+			t.Fatalf("timed out waiting for %q: %s", sub, d.dump())
 		}
 	}
 }
@@ -208,24 +225,32 @@ func (r *takeoverRig) inode(t *testing.T) uint64 {
 }
 
 func (r *takeoverRig) whoami() error {
+	_, err := r.instance()
+	return err
+}
+
+func (r *takeoverRig) instance() (string, error) {
 	c, err := (&net.Dialer{Timeout: 20 * time.Second}).Dial("unix", r.ctl)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
 	if _, err := c.Write([]byte(`{"op":"whoami"}` + "\n")); err != nil {
-		return err
+		return "", err
 	}
 	line, err := bufio.NewReader(c).ReadBytes('\n')
 	if err != nil {
-		return err
+		return "", err
 	}
-	var a struct{ Workspace string }
+	var a struct {
+		Workspace string
+		Instance  string
+	}
 	if err := json.Unmarshal(line, &a); err != nil || a.Workspace != "w1" {
-		return fmt.Errorf("the answer is %q, %v", line, err)
+		return "", fmt.Errorf("the answer is %q, %v", line, err)
 	}
-	return nil
+	return a.Instance, nil
 }
 
 type prober struct {
@@ -293,14 +318,32 @@ const readStep = 1 << 20
 func (h *held) mustRead(t *testing.T) {
 	t.Helper()
 	off := h.r.reads.Add(1) * readStep
-	buf := make([]byte, 4096)
-	want := bigBody()[off : off+int64(len(buf))]
-	var st syscall.Stat_t
-	if n, err := h.f.ReadAt(buf, off); err != nil || n != len(buf) || string(buf) != string(want) {
-		t.Fatalf("a read of a new range through the handle that was open across the takeover gave %d bytes, %v, and the wrong bytes: %v", n, err, string(buf) != string(want))
+	want := bigBody()[off : off+4096]
+	type result struct {
+		n     int
+		err   error
+		match bool
+		ino   uint64
+		serr  error
 	}
-	if err := syscall.Fstat(int(h.f.Fd()), &st); err != nil || st.Ino != h.ino {
-		t.Fatalf("fstat through the handle gave inode %d, %v, want %d", st.Ino, err, h.ino)
+	done := make(chan result, 1)
+	go func() {
+		buf := make([]byte, len(want))
+		n, err := h.f.ReadAt(buf, off)
+		var st syscall.Stat_t
+		serr := syscall.Fstat(int(h.f.Fd()), &st)
+		done <- result{n, err, string(buf) == string(want), st.Ino, serr}
+	}()
+	select {
+	case res := <-done:
+		if res.err != nil || res.n != len(want) || !res.match {
+			t.Fatalf("a read of a new range through the handle that was open across the takeover gave %d bytes, %v, and the right bytes: %v", res.n, res.err, res.match)
+		}
+		if res.serr != nil || res.ino != h.ino {
+			t.Fatalf("fstat through the handle gave inode %d, %v, want %d", res.ino, res.serr, h.ino)
+		}
+	case <-time.After(30 * time.Second): //lint:allow wallclock a hung mount answers no read and has no event
+		t.Fatalf("a read of a new range through the handle did not end within 30s")
 	}
 }
 
@@ -524,6 +567,141 @@ func TestAFreshIntreeStartMountsServesAndLeavesNothingBehindAfterSIGTERM(t *test
 			t.Fatalf("a fresh start left the private directory %s beside the cache", e.Name())
 		}
 	}
+}
+
+func remountReadOnly(t *testing.T, dir string) {
+	t.Helper()
+	mustf(t, syscall.Mount(dir, dir, "", syscall.MS_BIND, ""), "bind %s", dir)
+	t.Cleanup(func() { _ = syscall.Unmount(dir, syscall.MNT_DETACH) })
+	mustf(t, syscall.Mount("", dir, "", syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY, ""), "remount %s read-only", dir)
+}
+
+func TestATakeoverThatFailsBeforeReadyLeavesTheOldDaemonServingAndTheNextTakeoverWorks(t *testing.T) {
+	t.Parallel()
+	r := newTakeoverRig(t)
+	bin := newVFSD(t)
+	first := r.start(t, "the first daemon", bin, false)
+	first.mustLog(t, "mounted")
+	r.readable(t)
+	handle := r.hold(t)
+	defer handle.f.Close()
+	ino := r.inode(t)
+	dir := filepath.Dir(r.ctl)
+	remountReadOnly(t, dir)
+	failed := r.start(t, "the failing daemon", bin, true)
+	failed.mustEnd(t)
+	if code := failed.cmd.ProcessState.ExitCode(); code == 0 {
+		t.Fatalf("a takeover that cannot stage its handoff socket exited with 0: %s", failed.dump())
+	}
+	if _, took := failed.waitLine(t, "took over the mount", time.Second); took {
+		t.Fatalf("the failing daemon took the mount over: %s", failed.dump())
+	}
+	if _, ok := first.waitMatch(t, "takeover failed at ready:", 60*time.Second); !ok {
+		t.Fatalf("the old daemon did not log a takeover that failed at ready: %s", first.dump())
+	}
+	if !strings.Contains(failed.dump(), "read-only file system") {
+		t.Fatalf("the new daemon did not fail on the read-only directory: %s", failed.dump())
+	}
+	select {
+	case <-first.exited:
+		t.Fatalf("the old daemon ended after a takeover that failed before READY: %s", first.dump())
+	default:
+	}
+	mustf(t, r.whoami(), "the old daemon after the rollback")
+	r.readableWithin(t, 30*time.Second)
+	handle.mustRead(t)
+	mustf(t, syscall.Unmount(dir, syscall.MNT_DETACH), "unmount the read-only directory")
+	if got := r.inode(t); got != ino {
+		t.Fatalf("the control socket changed from inode %d to %d after the rollback", ino, got)
+	}
+	r.takeOver(t, first, bin, nil)
+}
+
+func leftBehind(t *testing.T, dir, name, network string) {
+	t.Helper()
+	ln, err := net.ListenUnix(network, &net.UnixAddr{Name: filepath.Join(dir, name), Net: network})
+	mustf(t, err, "bind %s", name)
+	ln.SetUnlinkOnClose(false)
+	mustf(t, ln.Close(), "close %s", name)
+}
+
+func stageNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	mustf(t, err, "read %s", dir)
+	var names []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".c.") || strings.HasPrefix(e.Name(), ".h.") {
+			names = append(names, e.Name())
+		}
+	}
+	return names
+}
+
+const (
+	deadControl = ".c.00000000000000aa"
+	deadHandoff = ".h.00000000000000bb"
+	deadLater   = ".h.00000000000000cc"
+	liveHandoff = ".h.00000000000000dd"
+)
+
+func TestTheNamesOfAnAttemptThatEndedAreSweptByTheNextFreshStartAndTheNextTakeoverAndALiveStageIsKept(t *testing.T) {
+	t.Parallel()
+	r := newTakeoverRig(t)
+	bin := newVFSD(t)
+	dir := filepath.Dir(r.ctl)
+	leftBehind(t, dir, deadControl, "unix")
+	leftBehind(t, dir, deadHandoff, "unixpacket")
+	live, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: filepath.Join(dir, liveHandoff), Net: "unixpacket"})
+	mustf(t, err, "bind the live stage")
+	live.SetUnlinkOnClose(false)
+	t.Cleanup(func() { _ = live.Close() })
+	first := r.start(t, "the first daemon", bin, false)
+	first.mustLog(t, "mounted")
+	if got := stageNames(t, dir); len(got) != 1 || got[0] != liveHandoff {
+		t.Fatalf("after a fresh start the stage names are %v, want only the live %s", got, liveHandoff)
+	}
+	leftBehind(t, dir, deadLater, "unixpacket")
+	second := r.start(t, "the second daemon", bin, true)
+	second.mustLog(t, "swept the staging sockets of attempts that ended")
+	first.mustEnd(t)
+	if got := stageNames(t, dir); len(got) != 1 || got[0] != liveHandoff {
+		t.Fatalf("after a takeover the stage names are %v, want only the live %s", got, liveHandoff)
+	}
+}
+
+func TestAFreshStartBesideAnAdoptingDaemonInASharedDirectoryKeepsItsStageAndItsSockets(t *testing.T) {
+	t.Parallel()
+	r := newTakeoverRig(t)
+	bin := newVFSD(t)
+	dir := filepath.Dir(r.ctl)
+	first := r.start(t, "the first daemon", bin, false)
+	first.mustLog(t, "mounted")
+	r.readable(t)
+	other := r.sibling(t)
+	other.ctl = filepath.Join(dir, "other")
+	other.ctlArg = other.ctl
+	other.handoffArg = filepath.Join(dir, "other-handoff.sock")
+	other.nodeLogArg = filepath.Join(dir, "other-nodes.log")
+	live, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: filepath.Join(dir, liveHandoff), Net: "unixpacket"})
+	mustf(t, err, "bind the stage of an adopting attempt")
+	live.SetUnlinkOnClose(false)
+	t.Cleanup(func() { _ = live.Close() })
+	leftBehind(t, dir, deadHandoff, "unixpacket")
+	fresh := other.start(t, "the fresh daemon beside it", bin, false)
+	fresh.mustLog(t, "mounted")
+	freshInstance, err := other.instance()
+	mustf(t, err, "the fresh daemon")
+	firstInstance, err := r.instance()
+	mustf(t, err, "the first daemon beside the fresh start")
+	if freshInstance == "" || firstInstance == "" || freshInstance == firstInstance {
+		t.Fatalf("the two sockets answer with the instances %q and %q, want one daemon each", firstInstance, freshInstance)
+	}
+	r.readable(t)
+	if got := stageNames(t, dir); len(got) != 1 || got[0] != liveHandoff {
+		t.Fatalf("after a fresh start beside an adopting daemon the stage names are %v, want only the live %s", got, liveHandoff)
+	}
+	r.takeOver(t, first, bin, nil)
 }
 
 var (
