@@ -12,12 +12,13 @@ import (
 )
 
 // CheckTarget checks what Commit would replace, through the descriptor of the directory that the stage pinned and not
-// through the text of the path: it refuses when parent, the configured directory of the path, no longer is that
+// through the text of the path: it refuses when the configured directory of the path no longer is that
 // directory, so a link that moved never makes a commit report a name where no caller looks. A missing name passes. A
-// name passes only when it is a socket of uid that refuses a connect on network; a live socket, a file of another owner
+// name passes only when it is a socket of uid that refuses a connect on the socket type of the kind; a live socket, a file of another owner
 // and anything that is no socket are refused. The check and the rename are two steps, and the policy of the directory
 // trusts every principal that can write there.
-func (s *Stage) CheckTarget(parent, network string, uid int) error {
+func (s *Stage) CheckTarget(uid int) error {
+	parent, network := s.parent, s.network
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ended {

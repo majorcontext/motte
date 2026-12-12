@@ -88,7 +88,7 @@ func newCSIHandoff(sock string, srv *lower.GroupServer, taken func()) (*csiHando
 }
 
 func (h *csiHandoff) commit() error {
-	if err := h.st.CheckTarget(stage.ParentOf(h.sock), "unixpacket", os.Getuid()); err != nil {
+	if err := h.st.CheckTarget(os.Getuid()); err != nil {
 		err = fmt.Errorf("refuse to replace the handoff socket %s: %w", h.sock, err)
 		logger.Error(err.Error())
 		return err

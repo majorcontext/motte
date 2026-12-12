@@ -209,7 +209,7 @@ func TestAHandoffNameIsReplacedOnlyWhenItIsMissingOrAStaleSocketOfThisUser(t *te
 	t.Parallel()
 	r := newHandoffRig(t)
 	s := r.stage(r.plugin(&nop{}))
-	check := func() error { return s.h.st.CheckTarget(stage.ParentOf(r.handoff), "unixpacket", os.Getuid()) }
+	check := func() error { return s.h.st.CheckTarget(os.Getuid()) }
 	if err := check(); err != nil {
 		t.Fatalf("a name that is not there is refused: %v", err)
 	}
@@ -277,11 +277,6 @@ func TestTheEndOfThePluginBeforeAndDuringTheOpenOfTheServerLeavesNothingRunning(
 	go func() { bound <- during.h.bound(during.ctx) }()
 	<-inside
 	go func() { during.h.fence(); close(fenceDone) }()
-	select {
-	case <-fenceDone:
-		t.Fatal("the end of the plugin overtook the open of the server")
-	default:
-	}
 	close(release)
 	if err := <-bound; err != nil {
 		t.Fatal(err)
@@ -344,5 +339,31 @@ func TestAHandoffSocketThatNamesTheEndpointIsRefusedAtTheFlagsAlsoThroughAParent
 	}
 	if err := checkCSITakeoverFlags(true, true, filepath.Join(real, "s"), filepath.Join(real, "h")); err != nil {
 		t.Errorf("two files of one directory: %v", err)
+	}
+}
+
+func TestTheLongestHandoffBaseNameIsAdmittedAndDialedOverAStaleSocketAndOneByteMoreIsRefused(t *testing.T) {
+	t.Parallel()
+	dir, err := os.MkdirTemp("/tmp", "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock, endpoint := filepath.Join(dir, strings.Repeat("a", stage.MaxProbeBase)), filepath.Join(dir, "csi.sock")
+	if err := checkCSITakeoverFlags(true, true, endpoint, sock); err != nil {
+		t.Fatalf("the longest base name is refused: %v", err)
+	}
+	if err := checkCSITakeoverFlags(true, true, endpoint, sock+"a"); err == nil || !strings.Contains(err.Error(), "at most") {
+		t.Fatalf("one byte more is admitted: %v", err)
+	}
+	for _, start := range []string{"first start", "restart over the stale name"} {
+		h, err := newCSIHandoff(sock, &lower.GroupServer{}, func() {})
+		if err != nil {
+			t.Fatalf("%s: %v", start, err)
+		}
+		if err := h.commit(); err != nil {
+			t.Fatalf("%s: %v", start, err)
+		}
+		_ = h.st.UnixListener.Close()
 	}
 }

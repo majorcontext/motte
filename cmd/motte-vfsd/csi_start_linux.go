@@ -12,6 +12,7 @@ import (
 
 	"go.majorcontext.com/motte/internal/vfs/csi"
 	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/stage"
 	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
@@ -58,6 +59,9 @@ func checkCSITakeoverFlags(takeover, intree bool, endpoint, handoff string) erro
 		if !filepath.IsAbs(p.path) || filepath.Clean(p.path) != p.path {
 			return fmt.Errorf("-takeover needs %s to be an absolute path with no \"..\", \".\" or doubled slash, got %q", p.flag, p.path)
 		}
+	}
+	if base := filepath.Base(handoff); len(base) > stage.MaxProbeBase {
+		return fmt.Errorf("-takeover needs the base name of -handoff-socket to have at most %d bytes, so that the check of the name can dial it through the directory descriptor; %q has %d", stage.MaxProbeBase, base, len(base))
 	}
 	same, err := sameName(endpoint, handoff)
 	if err != nil {
