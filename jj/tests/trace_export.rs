@@ -580,19 +580,37 @@ fn assert_counts_match_the_log(attrs: &std::collections::BTreeMap<String, String
     }
 }
 
-/// Catches a count of `getbatch` that stays 0 for a command that batches.
+/// Catches a count of `getbatch` that stays 0 for a command that batches. `motte changes` reads
+/// the blobs of all changed files in one batch, so the count does not depend on the timing of
+/// the reads of a command that shares them between its threads.
 #[test]
 fn a_command_that_batches_counts_its_getbatch_requests() {
+    use gix::objs::Kind;
     let f = common::Fixture::with(common::FakeDaemon::full());
-    let files = [("a", "1"), ("b/c", "2"), ("b/d", "3"), ("e", "4")].into();
-    let ws = f.workspace(&files, &[]);
+    let ws = f.workspace(&[("a", "1\n"), ("b", "2\n"), ("c", "3\n")].into(), &[]);
+    f.tree(&[("a", "1\n"), ("b", "two\n"), ("c", "3\n"), ("e", "5\n")].into());
+    std::fs::write(ws.mount.join("b"), "two\n").unwrap();
+    std::fs::write(ws.mount.join("e"), "5\n").unwrap();
+    std::fs::remove_file(ws.mount.join("c")).unwrap();
+    let sha = |s: &str| motte_jj::ctl::hash_object(Kind::Blob, s.as_bytes()).to_string();
+    f.daemon.state.lock().unwrap().changes = vec![
+        serde_json::json!({"path": "b", "status": "modified", "old_sha": sha("2\n"), "old_mode": 0o100644, "new_sha": sha("two\n"), "new_mode": 0o100644, "size": 4}),
+        serde_json::json!({"path": "c", "status": "deleted", "old_sha": sha("3\n"), "old_mode": 0o100644}),
+        serde_json::json!({"path": "e", "status": "added", "new_sha": sha("5\n"), "new_mode": 0o100644, "size": 2}),
+    ];
     let Seen { ok, attrs, ops } = span_of(
         &f,
         &ws,
-        &["diff", "--from", "root()", "--to", "@"],
-        &[("MOTTE_JJ_KEEP", "off")],
+        &["motte", "changes", "--json"],
+        &[
+            ("MOTTE_JJ_KEEP", "off"),
+            ("HARNESS_CHANGES_SCOPE", "uncommitted"),
+            ("HARNESS_CHANGES_BASE", ws.commit.as_str()),
+            ("HARNESS_CHANGES_PATCH_BYTES", ""),
+        ],
     );
     assert!(ok, "{attrs:?}");
+    assert_eq!(attrs["command"], "motte changes");
     assert!(
         attrs["requests_getbatch"].parse::<u64>().unwrap() > 0,
         "{attrs:?}"
