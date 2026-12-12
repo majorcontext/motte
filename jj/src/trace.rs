@@ -157,6 +157,37 @@ fn parent_context(parent: Option<&SpanContext>) -> Context {
     }
 }
 
+fn set_request_attributes(root: &mut Span, ctx: &CommandContext) {
+    if let Some(command) = ctx.command.get() {
+        root.set_attribute(KeyValue::new("command", *command));
+    }
+    for (key, count) in [
+        "requests_get",
+        "requests_getbatch",
+        "requests_walk",
+        "requests_whoami",
+        "keep_hits",
+        "keep_misses",
+    ]
+    .into_iter()
+    .zip(&ctx.requests)
+    {
+        root.set_attribute(KeyValue::new(key, count.load(Ordering::Relaxed) as i64));
+    }
+    root.set_attribute(KeyValue::new(
+        "keep",
+        if crate::keep::enabled() { "on" } else { "off" },
+    ));
+    let failed = ctx
+        .outcome
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|o| o != "ok");
+    if failed && let Some(class) = *ctx.error_class.lock().unwrap_or_else(|e| e.into_inner()) {
+        root.set_attribute(KeyValue::new("error_class", class));
+    }
+}
+
 /// Ends the command span and starts a detached export of the finished spans. It never waits for
 /// the network.
 pub fn shutdown(ctx: &Arc<CommandContext>) {
@@ -187,6 +218,7 @@ pub fn shutdown(ctx: &Arc<CommandContext>) {
         if let Some(outcome) = *ctx.outcome.lock().unwrap_or_else(|e| e.into_inner()) {
             root.set_attribute(KeyValue::new("outcome", outcome));
         }
+        set_request_attributes(&mut root, ctx);
         if let Some(version) = VERSION.get() {
             root.set_attribute(KeyValue::new("jj_version", *version));
         }

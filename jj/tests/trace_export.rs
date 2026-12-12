@@ -399,3 +399,48 @@ fn the_span_of_a_command_carries_its_outcome_class_and_the_version() {
         );
     }
 }
+
+/// Catches a span that cannot tell which command ran or how many daemon requests it sent, so the
+/// effect of kept answers cannot be read per command.
+#[test]
+fn the_span_of_a_command_names_the_command_and_counts_its_daemon_requests() {
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    let ws = f.workspace(&[("a", "1")].into(), &[]);
+    let (url, posts) = common::collector();
+    let env = [("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str())];
+    let (ok, text) = f.jj_try(&ws.mount, &["file", "show", "-r", "@", "a"], &env);
+    assert!(ok, "{text}");
+    let attrs = common::span_attrs(&posts.recv().unwrap(), "jj.command").unwrap();
+    assert_eq!(attrs["command"], "file show");
+    for key in [
+        "requests_get",
+        "requests_getbatch",
+        "requests_walk",
+        "requests_whoami",
+        "keep_hits",
+        "keep_misses",
+    ] {
+        assert!(attrs[key].parse::<u64>().is_ok(), "{key} in {attrs:?}");
+    }
+    assert!(!attrs.contains_key("error_class"), "{attrs:?}");
+}
+
+/// Catches a failed command whose span cannot say which daemon error ended it.
+#[test]
+fn a_failed_command_names_the_class_of_the_daemon_error() {
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    let ws = f.workspace(&[("a", "1")].into(), &[]);
+    f.daemon
+        .state
+        .lock()
+        .unwrap()
+        .failing
+        .insert("get".into(), "vcs_claim_lost".into());
+    let (url, posts) = common::collector();
+    let env = [("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str())];
+    let (ok, _) = f.jj_try(&ws.mount, &["file", "show", "-r", "@", "a"], &env);
+    assert!(!ok);
+    let attrs = common::span_attrs(&posts.recv().unwrap(), "jj.command").unwrap();
+    assert_eq!(attrs["error_class"], "vcs_claim_lost");
+    assert_ne!(attrs["outcome"], "ok");
+}
