@@ -1,0 +1,8 @@
+takeover:
+  serve: true
+  standaloneRegistrar: true
+  registrarSidecar: false
+  registrarLabel: example.com/registrar
+nodeSelector:
+  kubernetes.io/os: linux
+  pool: workspaces

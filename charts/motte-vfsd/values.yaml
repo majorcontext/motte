@@ -5,9 +5,40 @@ image:
   tag: ""
   digest: ""
 
-# registrar registers the driver with the kubelet.
+# registrar registers the driver with the kubelet. A change of this image on an OnDelete DaemonSet reaches a node only
+# when its pod is deleted, and the driver is unregistered from the delete until the new registrar registers it, so roll
+# it node by node and check `kubectl get csinode <node>`.
 registrar:
   image: registry.k8s.io/sig-storage/csi-node-driver-registrar@sha256:e01facb9fb9cffaf52d0053bdb979fbd8c505c8e411939a6e026dd061a6b4fbe
+
+# takeover moves a node from the cold restart of the plugin to a takeover: a new plugin pod starts beside the old one and
+# takes its published volumes over, so an upgrade does not end the mounts. The three values are stages and apply in this
+# order; docs/design/csi-takeover.md has the procedure for each node and for the way back. All three off render the chart
+# of before: OnDelete, and the registrar as a container of the plugin pod.
+takeover:
+  # serve starts the plugin with --takeover and --fuse-intree, so it serves a handoff server and follows a plugin that
+  # serves, sets the state directory to mode 0750 owned by root in an init container that fails the pod otherwise, and
+  # gives the pod the grace period of one takeover. The update strategy stays OnDelete. Only the plugin container and
+  # the state directory change: nothing else of the node reaches stateDir by path.
+  serve: false
+  # registrarSidecar keeps the registrar as a container of the plugin pod. It turns off last on the way forward and on first
+  # on the way back; the render fails with it off and standaloneRegistrar off.
+  registrarSidecar: true
+  # standaloneRegistrar adds the DaemonSet motte-vfsd-registrar, only on the nodes that carry the label registrarLabel=true
+  # (or every node of the plugin when registrarAllNodes is set). Both registrars exist during the move, and the chart
+  # starts none on a node by itself, so no node has two: a node moves in this order, with the plugin pod of the node
+  # deleted and gone (its sidecar unregistered the driver), then the node labelled, and the registrar retries until the
+  # new plugin serves. Do not label a node whose old pod still exists.
+  standaloneRegistrar: false
+  registrarLabel: motte.dev/registrar
+  # registrarAllNodes selects every node of the plugin without the label, so a node that joins gets a registrar. It
+  # needs the sidecar off, and rollingUpdate needs it. Do not set it while a pod still has the sidecar.
+  registrarAllNodes: false
+  # rollingUpdate makes the DaemonSet update with maxSurge 1 and maxUnavailable 0. Turn it on only after every plugin pod
+  # serves a handoff server and no pod has a registrar sidecar left; it fails the render without serve,
+  # standaloneRegistrar, registrarAllNodes and registrarSidecar=false. It also needs the readiness probe of the next phase (see the design note), which the chart does
+  # not have yet: the probe renders and only tests the name of the handoff socket.
+  rollingUpdate: false
 
 # driverName is the CSI driver name. The caller puts it in the inline volume of a workspace pod.
 driverName: vfs.motte.dev

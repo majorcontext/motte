@@ -80,6 +80,10 @@ type GroupServer struct {
 	Deadline time.Duration
 	Logf     func(format string, args ...any)
 	OnStep   func(step string)
+	// BeforeGO runs after the park and before GO is written. An error refuses the takeover as any failure before GO: the old
+	// process rolls back and serves again. OnRollback runs after every rollback, so what BeforeGO wrote can be removed.
+	BeforeGO   func() error
+	OnRollback func()
 	// OnFatal runs when the accept loop fails for a reason that is no temporary error, before the listener closes, so a
 	// caller that publishes the listener can stop first.
 	OnFatal func()
@@ -246,6 +250,11 @@ func (s *GroupServer) once(ctx context.Context, c *net.UnixConn) bool {
 	if err := pctx.Err(); err != nil {
 		return s.rollback(c, e, "park", err)
 	}
+	if s.BeforeGO != nil {
+		if err := s.BeforeGO(); err != nil {
+			return s.rollback(c, e, "before-go", err)
+		}
+	}
 	if _, err := c.Write([]byte("GO")); err != nil {
 		return s.rollback(c, e, "go", err)
 	}
@@ -269,6 +278,9 @@ func (s *GroupServer) rollback(c *net.UnixConn, e GroupExport, step string, caus
 	}
 	if p, ok := e.(GroupParker); ok {
 		p.Unpark()
+	}
+	if s.OnRollback != nil {
+		s.OnRollback()
 	}
 	return false
 }

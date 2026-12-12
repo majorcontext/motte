@@ -9,6 +9,20 @@
 {{- $api := required "apiURL is required" .Values.apiURL -}}
 {{- if not .Values.allowedNamespaces }}{{ fail "allowedNamespaces is required: list the namespaces whose pods may publish a workspace volume" }}{{ end -}}
 {{- $plugins := printf "%s/plugins/%s" .Values.kubeletDir .Values.driverName -}}
+{{- $serve := .Values.takeover.serve -}}
+{{- $sidecar := .Values.takeover.registrarSidecar -}}
+{{- $standalone := .Values.takeover.standaloneRegistrar -}}
+{{- $allNodes := .Values.takeover.registrarAllNodes -}}
+{{- $rolling := .Values.takeover.rollingUpdate -}}
+{{- if not (or $sidecar $standalone) }}{{ fail "takeover.registrarSidecar=false needs takeover.standaloneRegistrar: no node would have a registrar" }}{{ end -}}
+{{- if and $rolling (not (and $serve $standalone $allNodes (not $sidecar))) }}{{ fail "takeover.rollingUpdate needs takeover.serve, takeover.standaloneRegistrar, takeover.registrarAllNodes and takeover.registrarSidecar=false: the surge pod needs a handoff server to take over from, and a registrar on every node that is no sidecar" }}{{ end -}}
+{{- if and $standalone (not $allNodes) }}
+{{- if not .Values.takeover.registrarLabel }}{{ fail "takeover.registrarLabel is empty: set it, or set takeover.registrarAllNodes" }}{{ end -}}
+{{- if hasKey .Values.nodeSelector .Values.takeover.registrarLabel }}{{ fail "takeover.registrarLabel is a key of nodeSelector: the label would select nothing new" }}{{ end -}}
+{{- range .Values.nodeSelectorExpressions }}{{ if eq .key $.Values.takeover.registrarLabel }}{{ fail "takeover.registrarLabel is a key of nodeSelectorExpressions: the label would select nothing new" }}{{ end }}{{ end -}}
+{{- end }}
+{{- range .Values.extraEnv }}{{ if eq .name "MOTTE_POD_UID" }}{{ fail "extraEnv may not set MOTTE_POD_UID: the chart sets it from the pod" }}{{ end }}{{ end -}}
+{{- $handoff := printf "%s/csi-handoff.sock" .Values.stateDir -}}
 apiVersion: storage.k8s.io/v1
 kind: CSIDriver
 metadata:
@@ -30,9 +44,18 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: motte-vfsd
+  {{- if $rolling }}
+  # The new pod starts beside the old one and takes its volumes over, so the old pod ends only after the new pod is ready.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  {{- else }}
   # A restart of the plugin ends the mounts that it serves, so a pod is replaced only when an operator deletes it.
   updateStrategy:
     type: OnDelete
+  {{- end }}
   template:
     metadata:
       labels:
@@ -40,22 +63,28 @@ spec:
     spec:
       automountServiceAccountToken: false
       hostPID: true
+      {{- if $serve }}
+      # lower.TerminationGrace: the old plugin finishes or refuses one takeover inside this period. The test
+      # TestTheChartGraceCoversTheTerminationGrace of internal/vfs/lower reads this value.
+      terminationGracePeriodSeconds: 60
+      {{- end }}
       {{- with .Values.runtimeClassName }}
       runtimeClassName: {{ . }}
       {{- end }}
-      nodeSelector:
-        {{- toYaml .Values.nodeSelector | nindent 8 }}
-      {{- with .Values.nodeSelectorExpressions }}
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-              - matchExpressions:
-                  {{- toYaml . | nindent 18 }}
-      {{- end }}
-      {{- with .Values.tolerations }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
+      {{- include "motte-vfsd.scheduling" (dict "values" .Values "selector" .Values.nodeSelector) | nindent 6 }}
+      {{- if $serve }}
+      initContainers:
+        - name: state-permission
+          image: {{ $ref }}
+          command:
+            - sh
+            - -ec
+            - chown 0:0 "$1" && chmod 0750 "$1" && test "$(stat -c %a "$1")" = 750
+            - state-permission
+            - {{ .Values.stateDir | quote }}
+          volumeMounts:
+            - name: state
+              mountPath: {{ .Values.stateDir }}
       {{- end }}
       containers:
         - name: plugin
@@ -70,6 +99,11 @@ spec:
             - --api={{ $api }}
             - --allowed-namespaces={{ join "," .Values.allowedNamespaces }}
             - --grant-key-file=/etc/motte-vfsd/grant-key
+            {{- if $serve }}
+            - --takeover
+            - --fuse-intree
+            - {{ printf "--handoff-socket=%s" $handoff | quote }}
+            {{- end }}
             {{- if .Values.attachKeySecret.name }}
             - --attach-key-file=/etc/motte-vfsd-attach/attach-key
             {{- end }}
@@ -84,9 +118,24 @@ spec:
                   fieldPath: metadata.name
             - name: OTEL_SERVICE_NAME
               value: motte-vfsd
+            {{- if $serve }}
+            - name: MOTTE_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- if $rolling }}
+          readinessProbe:
+            exec:
+              command:
+                - test
+                - -S
+                - {{ $handoff | quote }}
+            periodSeconds: 5
+          {{- end }}
           securityContext:
             privileged: true
           resources:
@@ -107,6 +156,7 @@ spec:
               mountPath: /etc/motte-vfsd-attach
               readOnly: true
             {{- end }}
+        {{- if $sidecar }}
         - name: registrar
           image: {{ .Values.registrar.image }}
           args:
@@ -117,15 +167,18 @@ spec:
               mountPath: /csi
             - name: registration
               mountPath: /registration
+        {{- end }}
       volumes:
         - name: plugin-dir
           hostPath:
             path: {{ $plugins }}
             type: DirectoryOrCreate
+        {{- if $sidecar }}
         - name: registration
           hostPath:
             path: {{ .Values.kubeletDir }}/plugins_registry
             type: Directory
+        {{- end }}
         - name: pods
           hostPath:
             path: {{ .Values.kubeletDir }}/pods

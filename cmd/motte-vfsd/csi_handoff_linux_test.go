@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.majorcontext.com/motte/internal/vfs/csi"
@@ -366,4 +367,25 @@ func TestTheLongestHandoffBaseNameIsAdmittedAndDialedOverAStaleSocketAndOneByteM
 		}
 		_ = h.st.UnixListener.Close()
 	}
+}
+
+func TestTheWaitingLineRepeatsEveryPeriodUntilTheOldPluginExits(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		gone := make(chan struct{})
+		lines := 0
+		done := make(chan error, 1)
+		go func() {
+			done <- awaitExit(t.Context(), waitingEvery, func(context.Context) error { <-gone; return nil }, func() { lines++ })
+		}()
+		time.Sleep(3*waitingEvery + waitingEvery/2)
+		synctest.Wait()
+		if lines != 4 {
+			t.Fatalf("%d waiting lines after three and a half periods, want 4", lines)
+		}
+		close(gone)
+		if err := <-done; err != nil || lines != 4 {
+			t.Fatalf("err=%v lines=%d: the wait ended with a line more", err, lines)
+		}
+	})
 }

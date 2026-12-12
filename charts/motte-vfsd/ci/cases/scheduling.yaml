@@ -1,0 +1,19 @@
+takeover:
+  serve: true
+  standaloneRegistrar: true
+  registrarSidecar: false
+  registrarAllNodes: true
+  rollingUpdate: true
+stateDir: /var/lib/motte,vfsd
+runtimeClassName: runc
+attachKeySecret:
+  name: attach-key-secret
+nodeSelector:
+  kubernetes.io/os: linux
+  pool: workspaces
+nodeSelectorExpressions:
+  - key: zone
+    operator: In
+    values: [a, b]
+tolerations:
+  - operator: Exists
