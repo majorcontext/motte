@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && (amd64 || arm64)
 
 package main
 
@@ -13,6 +13,7 @@ import (
 
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/stage"
+	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
 // csiHandoff is the takeover server of the plugin, bound in the serving process: the listener is a staged socket that
@@ -215,4 +216,19 @@ func (h *csiHandoff) stop() {
 	h.cancelSrv()
 	_ = h.st.UnixListener.Close()
 	<-h.done
+}
+
+// ownerCheck is the check that runs on the connection that sends HELLO, before it: the process on that connection must
+// hold the node cache. It proves the owner with the handle that the connection gives, so the number of an ended process
+// cannot name another one. Where the kernel gives no handle, the proof opens one from the number; the takeover is still
+// safe, because GO needs the same live peer on the connection, and the connection ends when the owner does.
+func ownerCheck(cacheDir string, prove func(dir string, pid, pidfd int) *store.OwnerProof, b *boundOwner) func(lower.GroupPeer) error {
+	return func(peer lower.GroupPeer) error {
+		proof := prove(cacheDir, peer.PID, peer.PidFD)
+		if proof == nil {
+			return fmt.Errorf("process %d answers the handoff socket and does not own the node cache", peer.PID)
+		}
+		b.set(proof)
+		return nil
+	}
 }
