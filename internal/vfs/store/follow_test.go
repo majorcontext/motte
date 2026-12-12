@@ -342,8 +342,10 @@ func TestAFetchThatChosePrivateStorageDoesNotMarkItsBlobWhenTheStoreFlipsBeforeT
 	c1, owner, root := followerRig(t, &countBlobs{})
 	var once sync.Once
 	c2 := store.NewCache(&countBlobs{blobs: map[gitpack.SHA][]byte{b.SHA(): body}}, root)
+	var private, scratch string
 	c2.BeforeMark(func() {
 		once.Do(func() {
+			private, scratch = c2.BlobPath(b.SHA()), c2.FollowScratch()
 			owner.Abandon()
 			if err := c1.Promote(t.Context(), nil); err != nil {
 				t.Error(err)
@@ -359,9 +361,8 @@ func TestAFetchThatChosePrivateStorageDoesNotMarkItsBlobWhenTheStoreFlipsBeforeT
 		t.Fatal(err)
 	}
 	f.Close()
-	private := c2.BlobPath(b.SHA())
-	if !strings.HasPrefix(private, c2.FollowScratch()) {
-		t.Fatalf("the blob is at %q, not in the private directory %q: the fetch did not choose it", private, c2.FollowScratch())
+	if scratch == "" || !strings.HasPrefix(private, scratch) {
+		t.Fatalf("the blob is at %q, not in the private directory %q: the fetch did not choose it", private, scratch)
 	}
 	if err := os.Remove(private); err != nil {
 		t.Fatal(err)
