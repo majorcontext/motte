@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -113,6 +114,7 @@ func TestANewProcessActsOnWhatTheOldProcessSays(t *testing.T) {
 func TestANewProcessReadsNoRequestBeforeItSentSERVINGAndKeepsNoDeadlineAfterGo(t *testing.T) {
 	t.Parallel()
 	release := make(chan struct{})
+	t.Cleanup(sync.OnceFunc(func() { close(release) }))
 	var oc atomic.Pointer[net.UnixConn]
 	sock, _ := fakeOldServer(t, func(c *net.UnixConn) {
 		_ = expect(c, "READY")
@@ -130,13 +132,12 @@ func TestANewProcessReadsNoRequestBeforeItSentSERVINGAndKeepsNoDeadlineAfterGo(t
 			t.Errorf("the new process started with %d bytes of SERVING sent", n)
 		}
 	}}
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	ctx = context.WithValue(ctx, goHook{}, func() { <-ctx.Done() })
+	ctx = context.WithValue(ctx, goHook{}, func() { <-ctx.Done() }) //lint:allow wallclock the deadline is a real socket deadline that the netpoller enforces, and a synctest bubble cannot expire it
 	if taken, err := RequestTakeover(ctx, sock, NewHello(), adoptWith(a)); !taken || err != nil || !a.started {
 		t.Fatalf("RequestTakeover = %v, %v, started %v", taken, err, a.started)
 	}
-	close(release)
 }
 
 func TestATakeoverIsRefusedBeforeAnyDrain(t *testing.T) {
