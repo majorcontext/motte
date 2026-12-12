@@ -20,6 +20,10 @@ import (
 type Config struct {
 	Store    store.Store
 	CacheDir string
+	// CacheScratch, when set, makes the daemon follow a node cache that another process owns: it reads the sealed
+	// segments of CacheDir, keeps what it fetches in this private directory and writes nothing in CacheDir until
+	// PromoteCache returns nil. It lies beside CacheDir, and the cache removes it when the last cache that follows closes.
+	CacheScratch string
 	// UpperDir is the upper directory of the kernel overlay over the mount. The daemon reads the dirty set there.
 	UpperDir string
 	Base     gitpack.SHA // commit

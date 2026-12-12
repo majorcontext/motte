@@ -84,7 +84,13 @@ func open(ctx context.Context, cfg Config) (_ *VFS, rerr error) {
 		v.c = store.NewCache(cfg.Store, cfg.CacheDir)
 		if cfg.CacheDir != "" {
 			v.c.Trees = store.SharedTrees
-			if err := v.c.UseSegments(); err != nil {
+			var err error
+			if cfg.CacheScratch != "" {
+				err = v.c.UseSegmentsFollowing(cfg.CacheScratch)
+			} else {
+				err = v.c.UseSegments()
+			}
+			if err != nil {
 				return nil, err
 			}
 			v.ownCache = true
@@ -388,4 +394,13 @@ func ioErrno(ctx context.Context, err error) syscall.Errno {
 		return syscall.EINTR
 	}
 	return syscall.EIO
+}
+
+// PromoteCache makes a daemon that follows the node cache the owner of it. It waits for the owner to end, for as long as
+// ctx allows. A daemon that owns its cache returns nil at once.
+func (v *VFS) PromoteCache(ctx context.Context, exited func(context.Context) error) error {
+	if !v.ownCache {
+		return nil
+	}
+	return v.c.Promote(ctx, exited)
 }

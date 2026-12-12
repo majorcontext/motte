@@ -305,8 +305,9 @@ func (c *Cache) PrefetchBlobs(ctx context.Context, root gitpack.SHA, maxEntries 
 					return
 				}
 				c.BlobMisses.Add(int64(len(batch)))
-				got, err := c.fetchTraced(ctx, batch, n, c.releaser(chs))
-				c.finish(chs, batch, got)
+				fl := c.newFlight(chs)
+				got, err := c.fetchTraced(ctx, batch, n, fl.release)
+				fl.finish(batch, got)
 				mu.Lock()
 				out.Blobs += got
 				if got < len(batch) {

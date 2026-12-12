@@ -18,6 +18,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/stage"
+	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
 type fakeMount struct{ abandoned, unmounted atomic.Bool }
@@ -40,6 +41,7 @@ type rig struct {
 	nodeLog            string
 	preReplays         int
 	fresh              bool
+	owned              func() error
 	sweep              func(o intreeOpts, background bool)
 	passedCtl          *os.File
 	passedPath         string
@@ -122,12 +124,30 @@ func (r *rig) env() intreeEnv {
 		},
 		mount:  func(context.Context) (mounted, error) { return r.mount, nil },
 		hasLog: func() bool { return true },
+		owned:  func() error { return r.ownedErr() },
 		serve:  func(_ context.Context, ln *net.UnixListener, _ mounted) { r.served = ln },
 		sweep: func(o intreeOpts, background bool) {
 			if r.sweep != nil {
 				r.sweep(o, background)
 			}
 		},
+	}
+}
+
+func (r *rig) ownedErr() error {
+	if r.owned == nil {
+		return nil
+	}
+	return r.owned()
+}
+
+func TestAFreshMountNeedsTheNodeCacheThatAFollowerWaitedFor(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	r.fresh = true
+	r.owned = func() error { return store.ErrNodeCacheOwned }
+	if err := r.prepare(); !errors.Is(err, store.ErrNodeCacheOwned) || r.ln != nil {
+		t.Fatalf("a mount afresh after a takeover that did not happen, with the cache still owned: error %v, listener %v, want the busy error and no mount", err, r.ln)
 	}
 }
 

@@ -27,6 +27,7 @@ import (
 type Cache struct {
 	Store       Store
 	Dir         string
+	afterFetch  func()
 	BulkEntries int
 	PrefetchN   int
 	PrefetchB   int64
@@ -37,6 +38,7 @@ type Cache struct {
 
 	dirs     sync.Map
 	segs     *segStore
+	epoch    atomic.Int64
 	closed   atomic.Bool
 	noStream atomic.Bool
 	bgOnce   sync.Once
@@ -69,10 +71,57 @@ func NewCache(st Store, dir string) *Cache {
 	}
 }
 
-// BlobPath is the path of the blob in the node cache, whether or not it exists.
+// BlobPath is the path of the blob in the node cache, whether or not it exists. A cache that was made to follow keeps
+// answering with the private file of the blob while that file exists, until Close, so that a reader opens the file that a
+// fetch verified.
 func (c *Cache) BlobPath(s gitpack.SHA) string {
+	following, scratch := c.mode()
+	shared := c.blobPathIn(c.Dir, s)
+	if scratch == "" {
+		return shared
+	}
+	private := c.blobPathIn(scratch, s)
+	switch {
+	case following, fileExists(private):
+		return private
+	}
+	return shared
+}
+
+// mode reports whether the cache follows a node cache that another process owns, and the private directory of a cache
+// that was made to follow. A following cache never reads or writes a blob file of the node cache; after the promotion
+// it writes there and reads the private files as a fallback until Close.
+func (c *Cache) mode() (following bool, scratch string) {
+	if c.segs == nil {
+		return false, ""
+	}
+	return c.segs.mode()
+}
+
+func (c *Cache) blobPathIn(dir string, s gitpack.SHA) string {
 	h := s.String()
-	return filepath.Join(c.Dir, h[:2], h[2:])
+	return filepath.Join(dir, h[:2], h[2:])
+}
+
+// writeRoot is the directory that the cache writes in: the node cache, or the private directory of a following cache.
+func (c *Cache) writeRoot() string {
+	if following, scratch := c.mode(); following {
+		return scratch
+	}
+	return c.Dir
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// countTier2 adds the bytes that the cache wrote in root to Tier2Bytes, unless root is a private directory. The caller
+// takes root before it writes, so a promotion in between does not change what the write counts as.
+func (c *Cache) countTier2(root string, n int64) {
+	if root == c.Dir {
+		tier2Written.Add(n)
+	}
 }
 
 func (c *Cache) Tree(ctx context.Context, sha gitpack.SHA) (*Tree, error) {
@@ -203,10 +252,13 @@ func (c *Cache) HasBlob(s gitpack.SHA) bool {
 	if ok {
 		return true
 	}
-	if _, err := os.Stat(c.BlobPath(s)); err == nil {
-		c.mu.Lock()
-		c.have[s] = struct{}{}
-		c.mu.Unlock()
+	p := c.BlobPath(s)
+	if _, err := os.Stat(p); err == nil {
+		if p == c.blobPathIn(c.Dir, s) {
+			c.mu.Lock()
+			c.have[s] = struct{}{}
+			c.mu.Unlock()
+		}
 		return true
 	}
 	return false
@@ -239,6 +291,59 @@ func (c *Cache) UseSegments() error {
 	}
 	c.segs = g
 	return nil
+}
+
+// UseSegmentsFollowing is UseSegments for a cache whose node cache directory another process owns. The cache reads the
+// segments that the owner sealed and no blob file of the node cache, writes only in scratch, a private directory that
+// the last Close of the store removes, and writes nothing in the node cache directory until Promote returns nil. A
+// second cache of the process on the directory shares the store and its scratch.
+func (c *Cache) UseSegmentsFollowing(scratch string) error {
+	if err := os.MkdirAll(scratch, 0o700); err != nil {
+		return err
+	}
+	g, err := acquireFollower(filepath.Join(c.Dir, "seg"), scratch)
+	if err != nil {
+		return err
+	}
+	c.segs = g
+	return nil
+}
+
+// Promote makes a following cache the owner of the node cache directory. It first waits with exited, when it is not
+// nil, for the process that owns the directory to end, then it polls for the lock until the owner has
+// given the directory up or ctx ends; the error of a wait that ended wraps ErrNodeCacheOwned, and the cache goes on as a
+// follower. From the return on the cache writes in the node cache directory, and what it fetched into its private
+// directory stays readable there until Close. A private blob stays held until an eviction or Close, so a prefetch does
+// not store it again in the node cache.
+func (c *Cache) Promote(ctx context.Context, exited func(context.Context) error) error {
+	if following, _ := c.mode(); !following {
+		return nil
+	}
+	if err := c.segs.promote(ctx, exited); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.have = map[gitpack.SHA]struct{}{}
+	c.epoch.Add(1)
+	c.mu.Unlock()
+	return nil
+}
+
+// flight is the batch of blobs that one fetch stores. It marks them as held only when the cache did not change from a
+// follower to the owner since the fetch began, because a blob that a follower stored is in the private directory.
+type flight struct {
+	c   *Cache
+	chs map[gitpack.SHA]chan struct{}
+	ep  int64
+}
+
+func (c *Cache) newFlight(chs map[gitpack.SHA]chan struct{}) *flight {
+	return &flight{c: c, chs: chs, ep: c.epoch.Load()}
+}
+
+func (f *flight) marks() bool {
+	following, _ := f.c.mode()
+	return !following && f.c.epoch.Load() == f.ep
 }
 
 // Close gives up the segments of the cache. The last cache of the process on a directory seals its segment and closes
@@ -319,11 +424,17 @@ func (c *Cache) Open(ctx context.Context, e Entry, next func(yield func(Entry) b
 		if err := c.fetch(ctx, e, next); err != nil {
 			return BlobFile{}, err
 		}
+		if c.afterFetch != nil {
+			c.afterFetch()
+		}
 		if h, ok := c.inSegment(e); ok {
 			return BlobFile{h.F, h.Off, h.N, h.Close}, nil
 		}
 		if f, err := os.Open(c.BlobPath(e.SHA)); err == nil {
-			return BlobFile{f, 0, e.Size, func() { _ = f.Close() }}, nil
+			if fi, err := f.Stat(); err == nil && fi.Size() == e.Size {
+				return BlobFile{f, 0, e.Size, func() { _ = f.Close() }}, nil
+			}
+			_ = f.Close()
 		}
 	}
 	return BlobFile{}, fmt.Errorf("store: the blob %s is not in the cache after a fetch", e.SHA)
@@ -497,12 +608,13 @@ func (c *Cache) fetch(ctx context.Context, e Entry, next func(yield func(Entry) 
 		c.BlobMisses.Add(int64(len(batch)))
 		var n int
 		var err error
+		fl := c.newFlight(chs)
 		if e.Size > gitpack.MaxObjectBytes {
 			n, err = c.fetchLarge(ctx, s, e.Size)
 		} else {
-			n, err = c.fetchTraced(ctx, batch, bytes, c.releaser(chs))
+			n, err = c.fetchTraced(ctx, batch, bytes, fl.release)
 		}
-		c.finish(chs, batch, n)
+		fl.finish(batch, n)
 		if err != nil {
 			return err
 		}
@@ -573,29 +685,31 @@ func (c *Cache) awaitBlob(ctx context.Context, ch <-chan struct{}, s gitpack.SHA
 	}
 }
 
-// releaser returns the function that wakes the readers of one blob of a batch as soon as the blob is stored, and takes
-// the blob out of chs, so that finish wakes only the blobs that are left.
-func (c *Cache) releaser(chs map[gitpack.SHA]chan struct{}) func(gitpack.SHA) {
-	return func(sha gitpack.SHA) {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if ch, ok := chs[sha]; ok {
+// release wakes the readers of one blob of the batch as soon as the blob is stored, and takes the blob out of chs, so
+// that finish wakes only the blobs that are left.
+func (f *flight) release(sha gitpack.SHA) {
+	c := f.c
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ch, ok := f.chs[sha]; ok {
+		if f.marks() {
 			c.have[sha] = struct{}{}
-			delete(c.inflight, sha)
-			delete(chs, sha)
-			close(ch)
 		}
+		delete(c.inflight, sha)
+		delete(f.chs, sha)
+		close(ch)
 	}
 }
 
-func (c *Cache) finish(chs map[gitpack.SHA]chan struct{}, batch []gitpack.SHA, n int) {
+func (f *flight) finish(batch []gitpack.SHA, n int) {
+	c := f.c
 	got := map[gitpack.SHA]bool{}
 	for _, h := range batch[:n] {
 		got[h] = true
 	}
 	c.mu.Lock()
-	for k, ch := range chs {
-		if got[k] {
+	for k, ch := range f.chs {
+		if got[k] && f.marks() {
 			c.have[k] = struct{}{}
 		}
 		delete(c.inflight, k)
@@ -661,11 +775,12 @@ func (c *Cache) fetchBackground(req context.Context, batch []gitpack.SHA, chs ma
 		}
 	}()
 	c.BlobMisses.Add(int64(len(batch)))
-	n, err := c.fetchTraced(ctx, batch, bytes, c.releaser(chs))
+	fl := c.newFlight(chs)
+	n, err := c.fetchTraced(ctx, batch, bytes, fl.release)
 	if own != nil {
 		own <- err
 	}
-	c.finish(chs, batch, n)
+	fl.finish(batch, n)
 }
 
 func (c *Cache) size(s gitpack.SHA) int64 {
@@ -862,23 +977,28 @@ func (c *Cache) File(ctx context.Context, s gitpack.SHA) (*os.File, error) {
 
 // Spool creates the locked temporary file of an upload that the caller then streams into and hands to Adopt.
 func (c *Cache) Spool() (*os.File, error) {
-	dir := filepath.Join(c.Dir, "spool")
+	dir := filepath.Join(c.writeRoot(), "spool")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
 	return createTemp(dir)
 }
 
-// Adopt moves the spool file tmp, which holds the blob s, to its place in the node cache.
+// Adopt moves the spool file tmp, which holds the blob s, to its place in the directory where Spool made it, so a
+// promotion between the two calls never makes a rename across directories.
 func (c *Cache) Adopt(tmp *os.File, s gitpack.SHA, size int64) error {
-	p := c.BlobPath(s)
+	if c.closed.Load() {
+		return errCacheClosed
+	}
+	root := filepath.Dir(filepath.Dir(tmp.Name()))
+	p := c.blobPathIn(root, s)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp.Name(), p); err != nil {
 		return err
 	}
-	tier2Written.Add(size)
+	c.countTier2(root, size)
 	return nil
 }
 
@@ -886,7 +1006,11 @@ func (c *Cache) Adopt(tmp *os.File, s gitpack.SHA, size int64) error {
 // the whole stream has the size of its tree entry, or the size that the store gives when size is negative, and the
 // hash of its name.
 func (c *Cache) fetchLarge(ctx context.Context, s gitpack.SHA, size int64) (int, error) {
-	p := c.BlobPath(s)
+	if c.closed.Load() {
+		return 0, errCacheClosed
+	}
+	root := c.writeRoot()
+	p := c.blobPathIn(root, s)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return 0, err
 	}
@@ -904,7 +1028,7 @@ func (c *Cache) fetchLarge(ctx context.Context, s gitpack.SHA, size int64) (int,
 		_ = os.Remove(tmp.Name())
 		return 0, err
 	}
-	tier2Written.Add(size)
+	c.countTier2(root, size)
 	return 1, nil
 }
 
@@ -947,6 +1071,8 @@ func (c *Cache) keep(names []gitpack.SHA, blobs [][]byte, verified bool) error {
 	return errors.Join(errs...)
 }
 
+var errCacheClosed = errors.New("store: the cache is closed")
+
 var tier2WriteFailures atomic.Int64
 
 func Tier2WriteFailures() int64 { return tier2WriteFailures.Load() }
@@ -976,7 +1102,11 @@ func (c *Cache) ensureDir(dir string) error {
 // fill ends. The rename is not synced, so a power loss can leave a short or wrong file under the name, and a reader that
 // needs the bytes checks them.
 func (c *Cache) publish(s gitpack.SHA, size int64, fill func(io.Writer) error) error {
-	p := c.BlobPath(s)
+	if c.closed.Load() {
+		return errCacheClosed
+	}
+	root := c.writeRoot()
+	p := c.blobPathIn(root, s)
 	dir := filepath.Dir(p)
 	for try := 0; ; try++ {
 		if err := c.ensureDir(dir); err != nil {
@@ -988,7 +1118,7 @@ func (c *Cache) publish(s gitpack.SHA, size int64, fill func(io.Writer) error) e
 			continue
 		}
 		if err == nil {
-			tier2Written.Add(size)
+			c.countTier2(root, size)
 		}
 		return err
 	}
@@ -1034,6 +1164,9 @@ func (c *Cache) ReadBlob(ctx context.Context, e Entry) ([]byte, error) {
 
 // RemoveStrayTemps removes the temporary files in dir that are older than this process: a dead writer left them.
 func RemoveStrayTemps(dir string) {
+	if followingDir(dir) {
+		return
+	}
 	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasPrefix(d.Name(), tmpPrefix) {
 			return nil
@@ -1050,6 +1183,9 @@ var processStart = time.Now()
 // SeedCacheSize adds the size of the files that an earlier process left in dir to Tier2Bytes. A file that this process
 // wrote is already in the figure.
 func SeedCacheSize(dir string) {
+	if followingDir(dir) {
+		return
+	}
 	var n int64
 	_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
 		if err == nil && !d.IsDir() && !strings.HasPrefix(d.Name(), tmpPrefix) {

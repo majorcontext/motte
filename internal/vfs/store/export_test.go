@@ -14,7 +14,9 @@ func OpenSegStore(dir string) (*SegStore, error) { return openSegStore(dir) }
 
 func (s *SegStore) Abandon() {
 	s.mu.Lock()
-	_ = s.active.f.Close()
+	if s.active != nil {
+		_ = s.active.f.Close()
+	}
 	s.active = nil
 	_ = syscall.Flock(int(s.lock.Fd()), syscall.LOCK_UN)
 	_ = s.lock.Close()
@@ -38,3 +40,9 @@ func (s *SegStore) OpenFiles() int64 { return s.open.Load() }
 func PrefetchWaiting() int64 { return prefetchWaiting.Load() }
 
 var DecodeTree = decodeTree
+
+func ParseLockHolders(table string, major, minor uint32, ino uint64) []int {
+	return parseLockHolders(table, lockID{major, minor, ino})
+}
+
+func (c *Cache) AfterFetch(f func()) { c.afterFetch = f }

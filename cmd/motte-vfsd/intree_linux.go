@@ -23,6 +23,9 @@ type intreeOpts struct {
 	handoffSock string
 	ctlSock     string
 	uid         int
+	peer        int
+	exited      func(context.Context) error
+	gone        func() bool
 }
 
 func intreeSupported() error { return nil }
@@ -74,6 +77,7 @@ type intreeEnv struct {
 	hasLog    func() bool
 	serve     func(ctx context.Context, ln *net.UnixListener, m mounted)
 	sweep     func(o intreeOpts, background bool)
+	owned     func() error
 }
 
 func startIntree(ctx context.Context, v *lower.VFS, o intreeOpts, takeover bool, bindCtl func(replace bool) (func() error, error), adoptCtl func(*os.File, string) error, control lower.Control) (func() error, func() error, error) {
@@ -86,7 +90,7 @@ func startIntree(ctx context.Context, v *lower.VFS, o intreeOpts, takeover bool,
 				a, k, err := adopt(dev, log, state, passed, passedPath)
 				kept = k
 				return a, err
-			}, lower.WithControl(func(f *os.File, p string) { passed, passedPath = f, p }, func() bool { return kept }))
+			}, lower.WithControl(func(f *os.File, p string) { passed, passedPath = f, p }, func() bool { return kept }), lower.WithPeer(o.peer, o.gone))
 		},
 		preReplay: lower.PreReplayLog,
 		adopt: func(ctx context.Context, dev, log *os.File, state []byte, pre *lower.PreReplay) (mounted, error) {
@@ -98,11 +102,23 @@ func startIntree(ctx context.Context, v *lower.VFS, o intreeOpts, takeover bool,
 		},
 		hasLog: func() bool { return v.NodeLogFile() != nil },
 		sweep:  sweepStages,
+		owned:  func() error { return v.PromoteCache(cancelledCtx(), o.exited) },
 		serve: func(ctx context.Context, ln *net.UnixListener, m mounted) {
 			serveTakeovers(ctx, v, m.(*lower.Intree), ln, control)
 		},
 	}
 	return prepareIntree(ctx, env, o, takeover, bindCtl, adoptCtl)
+}
+
+func probeTakeover(ctx context.Context, path string) (int, bool) {
+	pid, ok, _ := lower.ProbeTakeover(ctx, path)
+	return pid, ok
+}
+
+func cancelledCtx() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
 }
 
 func sweepOptions(o intreeOpts) stage.Options {
@@ -193,6 +209,11 @@ func prepareIntree(ctx context.Context, env intreeEnv, o intreeOpts, takeover bo
 			handoff = nil
 			env.sweep(o, true)
 			return m.Unmount, m.Wait, nil
+		}
+	}
+	if env.owned != nil {
+		if err := env.owned(); err != nil {
+			return nil, nil, fmt.Errorf("no process took the mount over, and another process still owns the node cache: %w", err)
 		}
 	}
 	env.sweep(o, false)

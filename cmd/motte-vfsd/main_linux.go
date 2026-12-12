@@ -165,6 +165,79 @@ func (p *ctlPass) Release() {
 	}
 }
 
+type followEnv struct {
+	prove   func(dir string) *peerProof
+	scratch func(dir string) (string, error)
+	open    func(context.Context, lower.Config) (*lower.VFS, error)
+}
+
+// newLowerFollowing opens the lower layer. A node cache that another process owns is an error, except for a takeover
+// whose handoff socket answers as a takeover server and whose process holds the lock of the cache: the new process
+// then follows the sealed segments of the old one until it is promoted, and the proof of that process comes back with
+// it. The proof is made before the open, so a daemon that cannot follow does not log an open failure that it expected.
+func newLowerFollowing(ctx context.Context, cfg lower.Config, takeover bool, e followEnv) (v *lower.VFS, proof *peerProof, err error) {
+	if takeover {
+		proof = e.prove(cfg.CacheDir)
+	}
+	if proof == nil {
+		v, err = e.open(ctx, cfg)
+		return v, nil, err
+	}
+	if cfg.CacheScratch, err = e.scratch(cfg.CacheDir); err != nil {
+		proof.close()
+		return nil, nil, err
+	}
+	if v, err = e.open(ctx, cfg); err != nil {
+		_ = os.RemoveAll(cfg.CacheScratch)
+		proof.close()
+		return nil, nil, err
+	}
+	return v, proof, nil
+}
+
+const (
+	promoteBound = 30 * time.Second
+	promoteRetry = time.Second
+)
+
+func promoteCache(ctx context.Context, v *lower.VFS, exited func(context.Context) error) {
+	t0 := time.Now()
+	pctx, cancel := context.WithTimeout(ctx, promoteBound)
+	err := v.PromoteCache(pctx, exited)
+	cancel()
+	for timedOut := false; errors.Is(err, store.ErrNodeCacheOwned) && ctx.Err() == nil; {
+		if !timedOut {
+			logPromote(t0, err, "timeout")
+			timedOut = true
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(promoteRetry):
+		}
+		cancelled, stop := context.WithCancel(ctx)
+		stop()
+		err = v.PromoteCache(cancelled, exited)
+	}
+	if err != nil && ctx.Err() != nil {
+		return
+	}
+	outcome := "promoted"
+	if err != nil {
+		outcome = "failed"
+	}
+	logPromote(t0, err, outcome)
+}
+
+func logPromote(t0 time.Time, err error, outcome string) {
+	attrs := []any{"outcome", outcome, "wait_ms", time.Since(t0).Milliseconds()}
+	if err != nil {
+		logger.Warn("the node cache stays read-only until the process that owns it ends", append(attrs, "error", err.Error())...)
+		return
+	}
+	logger.Info("the node cache is promoted", attrs...)
+}
+
 func dropCtl(ln net.Listener, ctlStage *ctl.Stage) {
 	if ctlStage != nil {
 		ctlStage.Abort()
@@ -224,11 +297,26 @@ func runMount(ctx context.Context, args []string) error {
 	tl := sf.telemetry("mount")
 	h := &tel.Health{Logger: logger, Node: sf.node, Mounts: func() int { return 1 }, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, Spans: spanCounts}
 	go h.Run(ctx)
-	v, err := lower.New(ctx, lower.Config{Telemetry: tl, Store: st, CacheDir: *cacheDir, UpperDir: *upper, Base: sha, UID: uint32(*uid), GID: uint32(*gid), NoOpen: *noOpen, Bridge: *bridge})
+	cfg := lower.Config{Telemetry: tl, Store: st, CacheDir: *cacheDir, UpperDir: *upper, Base: sha, UID: uint32(*uid), GID: uint32(*gid), NoOpen: *noOpen, Bridge: *bridge}
+	env := followEnv{scratch: store.NewFollowerScratch, open: lower.New,
+		prove: func(dir string) *peerProof {
+			return proveOwner(dir, func() (int, bool) { return probeTakeover(ctx, iopts.handoffSock) })
+		}}
+	v, proof, err := newLowerFollowing(ctx, cfg, *takeover && *intree, env)
 	if err != nil {
 		return err
 	}
+	if proof != nil {
+		iopts.peer, iopts.exited, iopts.gone = proof.pid, proof.exited, proof.gone
+	}
 	defer v.Close()
+	defer proof.close()
+	pctx, stopPromote := context.WithCancel(ctx)
+	var promoting sync.WaitGroup
+	defer func() {
+		stopPromote()
+		promoting.Wait()
+	}()
 	if err := os.MkdirAll(*mnt, 0o755); err != nil {
 		return err
 	}
@@ -290,6 +378,13 @@ func runMount(ctx context.Context, args []string) error {
 		unmount, wait = srv.Unmount, func() error { srv.Wait(); return nil }
 	}
 	logger.Info("mounted", "commit", sha.String(), "mnt", *mnt, "bridge", bridgeName, "server", server)
+	if proof != nil {
+		promoting.Add(1)
+		go func() {
+			defer promoting.Done()
+			promoteCache(pctx, v, proof.exited)
+		}()
+	}
 	pass.open(ln)
 	go func() {
 		if err := srv.Serve(ctx, ln); err != nil {

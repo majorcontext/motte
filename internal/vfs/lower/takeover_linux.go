@@ -255,18 +255,23 @@ func readMsg(c *net.UnixConn) ([]byte, error) {
 	return buf[:n], nil
 }
 
-func peerIs(c *net.UnixConn, uid int) error {
+func peerCred(c *net.UnixConn) (*unix.Ucred, error) {
 	raw, err := c.SyscallConn()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var cred *unix.Ucred
 	var cerr error
 	if err := raw.Control(func(fd uintptr) { cred, cerr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) }); err != nil {
-		return err
+		return nil, err
 	}
-	if cerr != nil {
-		return cerr
+	return cred, cerr
+}
+
+func peerIs(c *net.UnixConn, uid int) error {
+	cred, err := peerCred(c)
+	if err != nil {
+		return err
 	}
 	if int(cred.Uid) != uid {
 		return fmt.Errorf("a peer of user %d", cred.Uid)
@@ -304,6 +309,8 @@ func bindTakeover(name string) (*net.UnixListener, error) {
 type takeoverOptions struct {
 	offer   func(*os.File, string)
 	adopted func() bool
+	peer    int
+	gone    func() bool
 }
 
 // TakeoverOption changes what RequestTakeover asks for.
@@ -316,6 +323,48 @@ type TakeoverOption func(*takeoverOptions)
 // only then, and serves on it as before when adopted is false.
 func WithControl(offer func(f *os.File, path string), adopted func() bool) TakeoverOption {
 	return func(o *takeoverOptions) { o.offer, o.adopted = offer, adopted }
+}
+
+// WithPeer makes RequestTakeover check the process id and the user of the peer on the connection that it opens, before
+// it sends a HELLO that can start a drain, and fail without a drain when they differ from pid and the user of the caller.
+// gone, when it is not nil, reports whether the process that was proved to be pid has ended, as a handle on it knows; a
+// process id alone can name another process that took the number. RequestTakeover fails without a drain when it is true.
+func WithPeer(pid int, gone func() bool) TakeoverOption {
+	return func(o *takeoverOptions) { o.peer, o.gone = pid, gone }
+}
+
+// probeBound is the most that ProbeTakeover waits for the answer.
+const probeBound = 5 * time.Second
+
+// ProbeTakeover reports whether a process of the same user answers at the handoff socket path as a takeover server, and
+// the process id of the peer. It sends a HELLO that no server of any version accepts, so the answer REFUSE comes before
+// any drain and is the proof. It reports false with no error when nobody listens, and gives up after probeBound.
+func ProbeTakeover(ctx context.Context, path string) (pid int, ok bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, probeBound)
+	defer cancel()
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unixpacket", path)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	c := conn.(*net.UnixConn)
+	defer c.Close()
+	defer context.AfterFunc(ctx, func() { _ = c.Close() })()
+	cred, err := peerCred(c)
+	if err != nil {
+		return 0, false, err
+	}
+	if int(cred.Uid) != os.Getuid() {
+		return 0, false, nil
+	}
+	if _, err := c.Write([]byte(`{"version":-1}`)); err != nil {
+		return 0, false, nil
+	}
+	reply, err := readMsg(c)
+	return int(cred.Pid), err == nil && string(reply) == "REFUSE", nil
 }
 
 // Adopted is what RequestTakeover hands to the caller before the new process starts to serve.
@@ -344,6 +393,18 @@ func RequestTakeover(ctx context.Context, path string, hello Hello, adopt func(d
 	}
 	c := conn.(*net.UnixConn)
 	defer c.Close()
+	if o.peer != 0 {
+		cred, err := peerCred(c)
+		if err != nil {
+			return false, err
+		}
+		if o.gone != nil && o.gone() {
+			return false, fmt.Errorf("%w: the process %d that holds the node cache has ended", ErrTakeoverFailed, o.peer)
+		}
+		if int(cred.Pid) != o.peer || int(cred.Uid) != os.Getuid() {
+			return false, fmt.Errorf("%w: the process %d of user %d answers at the socket, not the process %d that holds the node cache", ErrTakeoverFailed, cred.Pid, cred.Uid, o.peer)
+		}
+	}
 	if dl, ok := ctx.Deadline(); ok {
 		_ = c.SetDeadline(dl)
 	}

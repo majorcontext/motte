@@ -5,6 +5,7 @@ package lower
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -174,5 +175,55 @@ func TestAnOldProcessThatCannotStopAcceptingAbortsTheTakeoverAndResumes(t *testi
 	taken, err := RequestTakeover(t.Context(), sock, NewHello(), adoptWith(&fakeAdopted{}), WithControl(func(*os.File, string) {}, keep))
 	if got := ctl.seen(3); taken || err == nil || !slices.Equal(got, []string{"dup", "quiesce", "resume"}) {
 		t.Fatalf("taken %v, error %v, the old process called %v, want a failed takeover and a resume", taken, err, got)
+	}
+}
+
+func TestProbeTakeoverRecognisesATakeoverServerWithoutAnyDrain(t *testing.T) {
+	t.Parallel()
+	dir := privateDir(t)
+	sock := filepath.Join(dir, "handoff.sock")
+	if _, ok, err := ProbeTakeover(t.Context(), sock); ok || err != nil {
+		t.Fatalf("ProbeTakeover with nobody at the path = %v, %v, want false and no error", ok, err)
+	}
+	ln, err := listenTakeover(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	srv := &TakeoverServer{Hello: NewHello(), Export: func(context.Context) (Handoff, error) {
+		t.Error("the probe made the server drain")
+		return nil, context.Canceled
+	}}
+	go func() { _ = srv.Serve(t.Context(), ln) }()
+	if pid, ok, err := ProbeTakeover(t.Context(), sock); !ok || err != nil || pid != os.Getpid() {
+		t.Fatalf("ProbeTakeover at a takeover server = %v, %v, want true", ok, err)
+	}
+}
+
+func TestATakeoverRequestFromAPeerThatIsNotTheProvedProcessFailsBeforeAnyDrain(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		pid  int
+		gone bool
+	}{{"another process", os.Getpid() + 1, false}, {"the proved process has ended", os.Getpid(), true}} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			sock := filepath.Join(privateDir(t), "handoff.sock")
+			ln, err := listenTakeover(sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			srv := &TakeoverServer{Hello: NewHello(), Export: func(context.Context) (Handoff, error) {
+				t.Error("a request from a mismatched peer made the server drain")
+				return nil, context.Canceled
+			}}
+			go func() { _ = srv.Serve(t.Context(), ln) }()
+			taken, err := RequestTakeover(t.Context(), sock, NewHello(), adoptWith(&fakeAdopted{}), WithPeer(c.pid, func() bool { return c.gone }))
+			if taken || !errors.Is(err, ErrTakeoverFailed) {
+				t.Fatalf("taken %v, error %v, want a failure before the HELLO", taken, err)
+			}
+		})
 	}
 }

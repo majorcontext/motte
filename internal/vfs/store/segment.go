@@ -141,6 +141,15 @@ type segStore struct {
 	dropped map[segKey]bool
 	seq     int
 	id      string
+	// follow is set while the store reads the sealed segments of a process that owns the directory. A following store
+	// writes nothing in dir: priv, a store of the private directory scratch, takes what it would write. promote ends
+	// the state and makes writes go to dir, and priv stays a read-only fallback until Close, which removes scratch.
+	follow  bool
+	priv    *segStore
+	scratch string
+	closed  bool
+	// noCount keeps the bytes of the store out of Tier2Bytes: they are in a private directory, not in the node cache.
+	noCount bool
 
 	verified sync.Map
 }
@@ -185,6 +194,9 @@ func acquireSegStore(dir string) (*segStore, error) {
 	segRegistry.mu.Lock()
 	defer segRegistry.mu.Unlock()
 	if e, ok := segRegistry.m[dir]; ok {
+		if e.s.following() {
+			return nil, fmt.Errorf("store: this process follows the node cache %s and does not own it", dir)
+		}
 		e.n++
 		return e.s, nil
 	}
@@ -196,6 +208,48 @@ func acquireSegStore(dir string) (*segStore, error) {
 	return s, nil
 }
 
+// acquireFollower returns the one store of the process for dir, which reads the sealed segments of the process that owns
+// dir and keeps what it would write in the private directory scratch, until promote. A second caller shares the store and
+// its scratch, and the last release removes scratch.
+func acquireFollower(dir, scratch string) (*segStore, error) {
+	segRegistry.mu.Lock()
+	defer segRegistry.mu.Unlock()
+	if e, ok := segRegistry.m[dir]; ok {
+		e.n++
+		return e.s, nil
+	}
+	priv, err := openSegStore(filepath.Join(scratch, "seg"))
+	if err != nil {
+		return nil, err
+	}
+	priv.noCount = true
+	s := &segStore{dir: dir, follow: true, priv: priv, scratch: scratch, dropped: map[segKey]bool{}, id: strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(nonce(), 36)}
+	_ = s.scan(false)
+	segRegistry.m[dir] = &sharedSegs{s, 1}
+	return s, nil
+}
+
+func (s *segStore) following() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.follow
+}
+
+// mode reports whether the store follows, and the private directory of a store that was made to follow.
+func (s *segStore) mode() (following bool, scratch string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.follow, s.scratch
+}
+
+// followingDir reports whether the store of the node cache directory dir is a follower.
+func followingDir(dir string) bool {
+	segRegistry.mu.Lock()
+	defer segRegistry.mu.Unlock()
+	e := segRegistry.m[filepath.Join(dir, "seg")]
+	return e != nil && e.s.following()
+}
+
 // HoldNodeCache makes the process the owner of the node cache directory dir for as long as it runs, and fails when
 // another process owns it. The caches of the process on dir share the hold.
 func HoldNodeCache(dir string) (release func(), err error) {
@@ -204,6 +258,18 @@ func HoldNodeCache(dir string) (release func(), err error) {
 		return nil, err
 	}
 	return func() { _ = releaseSegStore(s) }, nil
+}
+
+// FollowNodeCache lets the process read the sealed segments in the node cache directory dir while another process owns
+// it, and keep what it fetches in the private directory scratch. The followed directory is never written, evicted from
+// or swept until promote returns nil, which waits for the owner to give the directory up, for at most the time that its
+// context allows, and then makes the process the owner.
+func FollowNodeCache(dir, scratch string) (promote func(ctx context.Context, exited func(context.Context) error) error, release func(), err error) {
+	s, err := acquireFollower(filepath.Join(dir, "seg"), scratch)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.promote, func() { _ = releaseSegStore(s) }, nil
 }
 
 func releaseSegStore(s *segStore) error {
@@ -267,6 +333,9 @@ func Tier2Evictions() int64 { return tier2Evictions.Load() }
 // oldest files of blobs. A segment or a file that an open blob uses stays readable until the blob is closed, because
 // the open file keeps it.
 func EvictTo(max int64, dir string) {
+	if followingDir(dir) {
+		return
+	}
 	now := time.Now().UnixNano()
 	if last, ok := lastEviction.Load(dir); ok && now-last.(int64) < int64(30*time.Second) {
 		return
@@ -354,6 +423,9 @@ func (s *segStore) evictOldest() (int64, bool) {
 	return freed, true
 }
 
+// ErrNodeCacheOwned is the error of a store that another process owns.
+var ErrNodeCacheOwned = errors.New("another process owns the node cache")
+
 func openSegStore(dir string) (*segStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -364,7 +436,10 @@ func openSegStore(dir string) (*segStore, error) {
 	}
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = lock.Close()
-		return nil, fmt.Errorf("store: another process owns the node cache %s: %w", dir, err)
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("store: lock the node cache %s: %w", dir, err)
+		}
+		return nil, fmt.Errorf("store: %w %s: %w", ErrNodeCacheOwned, dir, err)
 	}
 	s := &segStore{dir: dir, lock: lock, dropped: map[segKey]bool{}, id: strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(nonce(), 36)}
 	s.load()
@@ -383,21 +458,41 @@ func nonce() int64 {
 }
 
 // load adopts the sealed segments that an earlier process left, and recovers the segments that it did not seal.
-func (s *segStore) load() {
-	ents, err := os.ReadDir(s.dir)
-	if err != nil {
-		return
-	}
+func (s *segStore) load() { _ = s.scan(true) }
+
+func (s *segStore) scan(recoverOpen bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.scanLocked(recoverOpen)
+}
+
+// scanLocked adopts the sealed segments of the directory that the store does not hold yet. A sealed segment is
+// immutable: its index is written after its last record, and nothing changes the file afterwards except its removal.
+// With recoverOpen false it leaves the other segments alone, because their writer may be running. An error is a
+// directory that cannot be read, or a segment that cannot be recovered although it exists.
+func (s *segStore) scanLocked(recoverOpen bool) error {
+	ents, err := os.ReadDir(s.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	held := map[string]bool{}
+	for _, g := range s.sealed {
+		held[g.name] = true
+	}
+	var errs []error
 	for _, e := range ents {
 		name, ok := strings.CutSuffix(e.Name(), segExt)
-		if !ok {
+		if !ok || held[name] {
 			continue
 		}
 		g, err := s.adopt(name)
-		if err != nil {
-			g, err = s.recover(name)
+		if err != nil && recoverOpen {
+			if g, err = s.recover(name); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errNotSegment) {
+				errs = append(errs, fmt.Errorf("recover %s: %w", name, err))
+			}
 		}
 		if err == nil {
 			s.sealed = append(s.sealed, g)
@@ -406,7 +501,12 @@ func (s *segStore) load() {
 			}
 		}
 	}
+	return errors.Join(errs...)
 }
+
+var errSegClosed = errors.New("store: the segment store is closed")
+
+var errNotSegment = errors.New("store: not a segment")
 
 func (s *segStore) path(name, ext string) string { return filepath.Join(s.dir, name+ext) }
 
@@ -473,7 +573,7 @@ func (s *segStore) recover(name string) (*segment, error) {
 	if _, err := f.ReadAt(head, 0); err != nil || string(head) != segMagic {
 		_ = f.Close()
 		_ = os.Remove(f.Name())
-		return nil, errors.New("store: not a segment")
+		return nil, errNotSegment
 	}
 	for end+int64(recHead) <= fi.Size() {
 		var h [recHead]byte
@@ -548,7 +648,9 @@ func (s *segStore) writeIndex(name string, recs map[gitpack.SHA]segRec) error {
 		_ = os.Remove(tmp.Name())
 		return err
 	}
-	tier2Written.Add(int64(len(out)))
+	if !s.noCount {
+		tier2Written.Add(int64(len(out)))
+	}
 	return nil
 }
 
@@ -556,6 +658,16 @@ func (s *segStore) writeIndex(name string, recs map[gitpack.SHA]segRec) error {
 // returns the bytes that it wrote. A blob is visible when the write that holds it has returned.
 func (s *segStore) Put(items []segBlob) (int64, error) {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0, errSegClosed
+	}
+	if s.follow {
+		priv := s.priv
+		s.mu.Unlock()
+		_, err := priv.Put(items)
+		return 0, err
+	}
 	defer s.mu.Unlock()
 	var fresh []segBlob
 	seen := map[gitpack.SHA]bool{}
@@ -626,7 +738,9 @@ func (s *segStore) startLocked() error {
 		_ = f.Close()
 		return err
 	}
-	tier2Written.Add(int64(len(segMagic)))
+	if !s.noCount {
+		tier2Written.Add(int64(len(segMagic)))
+	}
 	s.active = &segment{name: name, owner: s, f: f, size: int64(len(segMagic)), recs: map[gitpack.SHA]segRec{}}
 	return nil
 }
@@ -682,8 +796,9 @@ func (s *segStore) findLocked(sha gitpack.SHA) (SegHandle, bool) {
 func (s *segStore) Has(sha gitpack.SHA) bool {
 	s.mu.RLock()
 	_, ok := s.findLocked(sha)
+	priv := s.priv
 	s.mu.RUnlock()
-	return ok
+	return ok || priv != nil && priv.Has(sha)
 }
 
 // Open returns the blob of a segment. The first open of a record in this process reads it and checks its checksum, and
@@ -695,7 +810,11 @@ func (s *segStore) Open(sha gitpack.SHA) (SegHandle, bool) {
 		h.seg.refs.Add(1)
 		h.seg.used.Store(time.Now().UnixNano())
 	}
+	priv := s.priv
 	s.mu.RUnlock()
+	if !ok && priv != nil {
+		return priv.Open(sha)
+	}
 	if !ok {
 		return SegHandle{}, false
 	}
@@ -796,6 +915,10 @@ func (s *segStore) forgetLocked(g *segment) {
 func (s *segStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
 	err := s.sealLocked()
 	if a := s.active; a != nil {
 		s.sealed = append(s.sealed, a)
@@ -808,10 +931,81 @@ func (s *segStore) Close() error {
 		}
 	}
 	s.sealed = nil
+	if s.priv != nil {
+		_ = s.priv.Close()
+		s.priv = nil
+	}
+	if s.scratch != "" {
+		_ = os.RemoveAll(s.scratch)
+	}
 	if s.lock != nil {
 		_ = syscall.Flock(int(s.lock.Fd()), syscall.LOCK_UN)
 		_ = s.lock.Close()
 		s.lock = nil
 	}
 	return err
+}
+
+// promotePoll is how often promote asks for the lock of the directory.
+const promotePoll = 20 * time.Millisecond
+
+// promote makes the following store the owner of its directory. It first waits, with exited, for the process that
+// owns the directory to end, so that no owner that unlocks at its own pace is racing the scan; then it asks for the lock at once and then every promotePoll,
+// until the owner, which gives the lock up only when it ends, has done so or ctx ends; a ctx that has ended gives one
+// attempt. With the lock it adopts what the owner sealed since the start and recovers what the owner left open as the
+// segments of a dead writer, and holds the store locked until it is done. A close that came first wins: the lock goes
+// back. An error leaves the store a follower that holds nothing. After it returns nil the store writes in its
+// directory, and the private directory stays a read-only fallback until Close.
+func (s *segStore) promote(ctx context.Context, exited func(context.Context) error) error {
+	if !s.following() {
+		return nil
+	}
+	if exited != nil {
+		if err := exited(ctx); err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("store: %w %s: %w", ErrNodeCacheOwned, s.dir, err)
+			}
+			return fmt.Errorf("store: wait for the owner of the node cache %s to end: %w", s.dir, err)
+		}
+	}
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		return err
+	}
+	lock, err := os.Open(s.dir)
+	if err != nil {
+		return err
+	}
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			_ = lock.Close()
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			_ = lock.Close()
+			return fmt.Errorf("store: %w %s: %w", ErrNodeCacheOwned, s.dir, ctx.Err())
+		case <-time.After(promotePoll):
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.follow {
+		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+		_ = lock.Close()
+		if s.closed {
+			return errSegClosed
+		}
+		return nil
+	}
+	if err := s.scanLocked(true); err != nil {
+		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+		_ = lock.Close()
+		return fmt.Errorf("store: take over the node cache %s: %w", s.dir, err)
+	}
+	s.lock, s.follow = lock, false
+	return nil
 }
