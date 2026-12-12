@@ -38,7 +38,10 @@ type takeoverRig struct {
 	hops                     atomic.Int64
 }
 
-const bigSize = 16 << 20
+// bigSize is four readStep ranges, the most that one rig reads, and 2 MiB of tail room, so that no read passes the end.
+// Each rig uploads the file to its own server, and under -race the upload costs seconds of CPU for every 16 MiB, which
+// eight parallel rigs turn into the whole time of a test.
+const bigSize = 6 << 20
 
 var bigBody = sync.OnceValue(func() []byte {
 	b := make([]byte, bigSize)
