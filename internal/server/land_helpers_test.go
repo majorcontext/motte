@@ -94,7 +94,7 @@ func newLandEnv(t *testing.T, e *env) *landEnv { return newLandEnvOf(t, e, e.rep
 func newLandEnvOf(t *testing.T, e *env, repo string) *landEnv {
 	t.Helper()
 	l := &landEnv{env: e, repo: repo}
-	l.merge, l.write, l.reader = e.Client(e.MergeGrant(t, repo)), e.Client(e.WriteGrant(t, repo)), e.Client(e.ReadGrant(t, repo))
+	l.merge, l.write, l.reader = e.Client(e.MergeGrant(t, repo), client.WithBudget(0)), e.Client(e.WriteGrant(t, repo), client.WithBudget(0)), e.Client(e.ReadGrant(t, repo), client.WithBudget(0))
 	var o objSet
 	l.root = o.commit(nil, "", "root")
 	o.upload(t, e, repo)
