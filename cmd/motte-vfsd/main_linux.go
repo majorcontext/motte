@@ -113,7 +113,7 @@ func runCSI(ctx context.Context, args []string) error {
 		cacheHeld:    func() (bool, error) { return store.NodeCacheHeld(cacheDir) },
 	}
 	request := func(ctx context.Context, b *boundOwner) (bool, error) {
-		return p.RequestTakeover(ctx, handoff, *endpoint, p.NewRebuilder(), lower.WithGroupPeer(ownerCheck(cacheDir, store.ProveOwner, b)))
+		return p.RequestTakeover(ctx, handoff, *endpoint, p.NewRebuilder(), lower.WithGroupPeer(ownerCheck(cacheDir, store.ProveOwnerOf, b)))
 	}
 	serve := func(ctx context.Context) error {
 		logger.Info("serving", "driver", *driver, "endpoint", *endpoint)

@@ -552,6 +552,9 @@ func (p *NodePlugin) requestTakeover(ctx context.Context, path, socket string, r
 	if n != 0 {
 		return false, fmt.Errorf("the plugin already serves %d volumes", n)
 	}
+	if filepath.IsAbs(socket) && filepath.Clean(socket) != socket {
+		return false, fmt.Errorf("the endpoint %q is not a clean path: the check before READY and Serve must name the same file", socket)
+	}
 	hello := lower.NewGroupHello()
 	hello.Listener = filepath.IsAbs(socket)
 	taken, err := lower.RequestGroupTakeover(ctx, path, hello, func(actx context.Context, meta []byte, items []lower.GroupItem) (lower.Adopted, error) {

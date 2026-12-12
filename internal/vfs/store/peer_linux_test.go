@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"go.majorcontext.com/tools/testcount"
 	"golang.org/x/sys/unix"
 
 	"go.majorcontext.com/motte/internal/vfs/store"
@@ -84,5 +85,33 @@ func TestTheProbeOfTheNodeCacheFailsClosedOnALinkOrAFile(t *testing.T) {
 		if held, err := store.NodeCacheHeld(dir); held || err == nil {
 			t.Errorf("%s: held %v, error %v", name, held, err)
 		}
+	}
+}
+
+func TestAProofRefusesAHandleOnAProcessThatEnded(t *testing.T) {
+	t.Parallel()
+	if _, err := os.ReadFile("/proc/locks"); err != nil {
+		t.Skipf("no lock table, so no owner can be proved: %v", err)
+	}
+	dir := t.TempDir()
+	release, err := store.HoldNodeCache(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	cmd := testcount.Command(t, "true")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.PidfdOpen(cmd.Process.Pid, 0)
+	if err != nil {
+		t.Skipf("no pidfd: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if p := store.ProveOwnerOf(dir, os.Getpid(), fd); p != nil {
+		p.Close()
+		t.Fatal("a handle on a process that ended proved the owner")
 	}
 }

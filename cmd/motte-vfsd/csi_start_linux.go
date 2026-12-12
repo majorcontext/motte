@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"go.majorcontext.com/motte/internal/vfs/csi"
+	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
@@ -42,7 +43,8 @@ func (e csiStartEnv) nodeFree() error {
 }
 
 // checkCSITakeoverFlags refuses a start that cannot follow before it asks anything of the system: the takeover moves
-// csi.sock only when the endpoint is a file path that the old process can pass, and a plugin without the in-tree
+// csi.sock only when the endpoint is a file path that the old process can pass, and a path that cleans to another
+// string could be checked before READY as one file and served from another after GO. A plugin without the in-tree
 // server never follows, so it would restart in a loop.
 func checkCSITakeoverFlags(takeover, intree bool, endpoint, handoff string) error {
 	if !takeover {
@@ -51,11 +53,10 @@ func checkCSITakeoverFlags(takeover, intree bool, endpoint, handoff string) erro
 	if !intree {
 		return errors.New("-takeover needs -fuse-intree")
 	}
-	if !filepath.IsAbs(endpoint) {
-		return fmt.Errorf("-takeover needs an absolute -endpoint, got %q", endpoint)
-	}
-	if !filepath.IsAbs(handoff) {
-		return fmt.Errorf("-takeover needs an absolute -handoff-socket, got %q", handoff)
+	for _, p := range []struct{ flag, path string }{{"-endpoint", endpoint}, {"-handoff-socket", handoff}} {
+		if !filepath.IsAbs(p.path) || filepath.Clean(p.path) != p.path {
+			return fmt.Errorf("-takeover needs %s to be an absolute path with no \"..\", \".\" or doubled slash, got %q", p.flag, p.path)
+		}
 	}
 	return nil
 }
@@ -116,12 +117,14 @@ func (b *boundOwner) close() {
 }
 
 // ownerCheck is the check that runs on the connection that sends HELLO, before it: the process on that connection must
-// hold the node cache. The handle on it is opened while the connection is held, so the pid cannot name another process.
-func ownerCheck(cacheDir string, prove func(string, func() (int, bool)) *store.OwnerProof, b *boundOwner) func(pid int) error {
-	return func(pid int) error {
-		proof := prove(cacheDir, func() (int, bool) { return pid, true })
+// hold the node cache. It proves the owner with the handle that the connection gives, so the number of an ended process
+// cannot name another one. Where the kernel gives no handle, the proof opens one from the number; the takeover is still
+// safe, because GO needs the same live peer on the connection, and the connection ends when the owner does.
+func ownerCheck(cacheDir string, prove func(dir string, pid, pidfd int) *store.OwnerProof, b *boundOwner) func(lower.GroupPeer) error {
+	return func(peer lower.GroupPeer) error {
+		proof := prove(cacheDir, peer.PID, peer.PidFD)
 		if proof == nil {
-			return fmt.Errorf("process %d answers the handoff socket and does not own the node cache", pid)
+			return fmt.Errorf("process %d answers the handoff socket and does not own the node cache", peer.PID)
 		}
 		b.set(proof)
 		return nil

@@ -61,3 +61,24 @@ func peerIs(c *net.UnixConn, uid int) error {
 	}
 	return nil
 }
+
+// soPeerPidfd is SO_PEERPIDFD, which x/sys does not name yet.
+const soPeerPidfd = 77
+
+// peerPidfd returns the handle that the kernel keeps for the peer of the connection, so that it names the process that
+// connected even after that process ended and its number was reused, or -1 when the kernel has no such option.
+func peerPidfd(c *net.UnixConn) int {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return -1
+	}
+	fd := -1
+	if err := raw.Control(func(s uintptr) {
+		if v, err := unix.GetsockoptInt(int(s), unix.SOL_SOCKET, soPeerPidfd); err == nil {
+			fd = v
+		}
+	}); err != nil {
+		return -1
+	}
+	return fd
+}

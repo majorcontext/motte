@@ -92,18 +92,35 @@ func ProveOwner(dir string, probe func() (int, bool)) *OwnerProof {
 	if !ok {
 		return nil
 	}
-	fd, err := unix.PidfdOpen(pid, 0)
-	if err != nil {
-		return nil
+	return ProveOwnerOf(dir, pid, -1)
+}
+
+// ProveOwnerOf proves that the process pid holds the exclusive lock of the node cache dir. pidfd is a handle on it that
+// the caller took from the connection of that process, or -1 to open one from the number, which names a process that
+// may be another one when the original ended and the number was reused. The proof owns the handle, which it closes
+// when it refuses. A handle on a process that ended is refused before and after the lock table is read.
+func ProveOwnerOf(dir string, pid, pidfd int) *OwnerProof {
+	if pidfd < 0 {
+		fd, err := unix.PidfdOpen(pid, 0)
+		if err != nil {
+			return nil
+		}
+		pidfd = fd
+	}
+	refuse := func() *OwnerProof { _ = unix.Close(pidfd); return nil }
+	if ended, err := pidfdReady(pidfd); err != nil || ended {
+		return refuse()
 	}
 	holders, err := NodeCacheLockHolders(dir)
 	if err != nil || !slices.Contains(holders, pid) {
-		_ = unix.Close(fd)
-		return nil
+		return refuse()
 	}
-	p := &OwnerProof{PID: pid, fd: fd, opened: true}
-	p.Exited = func(ctx context.Context) error { return WaitPidfd(ctx, fd) }
-	p.Gone = func() bool { ended, err := pidfdReady(fd); return err == nil && ended }
+	if ended, err := pidfdReady(pidfd); err != nil || ended {
+		return refuse()
+	}
+	p := &OwnerProof{PID: pid, fd: pidfd, opened: true}
+	p.Exited = func(ctx context.Context) error { return WaitPidfd(ctx, pidfd) }
+	p.Gone = func() bool { ended, err := pidfdReady(pidfd); return err == nil && ended }
 	return p
 }
 
