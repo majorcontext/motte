@@ -185,12 +185,16 @@ func (s *GroupServer) once(ctx context.Context, c *net.UnixConn) bool {
 	pw := cmp.Or(s.ParkWait, GroupParkWait)
 	pctx, pcancel := context.WithTimeout(ctx, pw)
 	defer pcancel()
-	_ = c.SetDeadline(time.Now().Add(pw))
+	pdl, _ := pctx.Deadline()
+	_ = c.SetDeadline(pdl)
 	if p, ok := e.(GroupParker); ok {
 		if err := p.Park(pctx); err != nil {
 			return s.rollback(c, e, "park", err)
 		}
 		s.step("parked")
+	}
+	if err := pctx.Err(); err != nil {
+		return s.rollback(c, e, "park", err)
 	}
 	if _, err := c.Write([]byte("GO")); err != nil {
 		return s.rollback(c, e, "go", err)

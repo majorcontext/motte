@@ -29,6 +29,12 @@ type Attachment interface {
 	Detach(ctx context.Context) error
 }
 
+// Served is implemented by an attachment that serves the control protocol with a value other than itself. A host that
+// is served after an adoption gets the value that a publish serves, so both paths show the same optional interfaces.
+type Served interface {
+	Served() ctl.Workspace
+}
+
 type Workspace struct {
 	// Cache is the node cache. It holds the store that answers for the base commit. Host.Close releases it.
 	Cache *store.Cache

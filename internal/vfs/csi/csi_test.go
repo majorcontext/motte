@@ -38,12 +38,26 @@ type fakeAtt struct {
 	path   string
 	detach error
 	host   transport.Host
+	tree   string
+	served ctl.Workspace
 }
 
-func (a *fakeAtt) BaseTree() string                    { return "treehex" }
+func (a *fakeAtt) BaseTree() string {
+	if a.tree != "" {
+		return a.tree
+	}
+	return "treehex"
+}
 func (a *fakeAtt) Token(_ []string) (ctl.Token, error) { return fakeToken{}, nil }
-func (a *fakeAtt) Path() string                        { return a.path }
-func (a *fakeAtt) Barrier(context.Context) error       { return nil }
+func (a *fakeAtt) Served() ctl.Workspace {
+	if a.served != nil {
+		return a.served
+	}
+	return a
+}
+
+func (a *fakeAtt) Path() string                  { return a.path }
+func (a *fakeAtt) Barrier(context.Context) error { return nil }
 func (a *fakeAtt) Detach(context.Context) error {
 	if a.detach != nil {
 		return a.detach
@@ -160,6 +174,7 @@ func TestPublishAttachesOnceAndUnpublishDetachesAndRemoves(t *testing.T) {
 		t.Fatalf("the control socket answers %q, %v: it does not serve the attachment", line, err)
 	}
 	_ = c.Close()
+	must(t, os.WriteFile(filepath.Join(p.ctlPath("abc-123", "b"), "pod-file"), []byte("x"), 0o600))
 	must(t, unpublishVol(p, "v1", tgt))
 	if exists(p.ctlPath("abc-123", "b")) || exists(p.volDir("v1")) || len(f.removed) != 1 {
 		t.Fatal("unpublish left the control directory or the volume")

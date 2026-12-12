@@ -113,7 +113,7 @@ func (p *NodePlugin) assemble(ws transport.Workspace, ctlDir string, pub volattr
 	cache.Trees = store.SharedTrees
 	srv := &ctl.Server{Store: st, Cache: cache, Epoch: epoch, ID: pub.Workspace, Spans: p.Spans}
 	st.OnRefusal(srv.ObserveRefusal)
-	h := &ctlhost.Host{Srv: srv, Cache: cache, Sock: filepath.Join(ctlDir, volattr.CtlSocket), UID: int(p.UID), GID: int(p.GID), Tel: tel, Segments: true,
+	h := &ctlhost.Host{Srv: srv, Cache: cache, Sock: filepath.Join(ctlDir, volattr.CtlSocket), Guard: p.ctlGuard(ctlDir), UID: int(p.UID), GID: int(p.GID), Tel: tel, Segments: true,
 		OnPrepare: func() error { return p.recordCtlDir(ws.StateDir, ctlDir) }}
 	ws.Cache, ws.Base, ws.LayerEnv, ws.Host = cache, base, pub.LayerEnv, h
 	return ws, h, epoch
@@ -125,8 +125,8 @@ func (p *NodePlugin) histDir(repo string) string {
 	return filepath.Join(p.StateDir, "cache", store.HistDir, hex.EncodeToString(sum[:]))
 }
 
-func (p *NodePlugin) removeWorkspace(ctx context.Context, ws transport.Workspace, rec transport.Reclaimer) (*csi.NodeUnpublishVolumeResponse, error) {
-	if err := p.removeCtlDir(ws.StateDir); err != nil {
+func (p *NodePlugin) removeWorkspace(ctx context.Context, ws transport.Workspace, rec transport.Reclaimer, own ownership) (*csi.NodeUnpublishVolumeResponse, error) {
+	if err := p.removeCtlDir(ws.StateDir, own); err != nil {
 		return nil, err
 	}
 	if rec != nil {

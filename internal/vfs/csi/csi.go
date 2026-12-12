@@ -28,6 +28,8 @@ import (
 
 	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/ctlhost"
+	"go.majorcontext.com/motte/internal/vfs/sockguard"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	telemetry "go.majorcontext.com/motte/internal/vfs/tel"
 	"go.majorcontext.com/motte/internal/vfs/transport"
@@ -191,14 +193,53 @@ func (p *NodePlugin) checkNamespace(attrs map[string]string) error {
 	return nil
 }
 
-// removeCtlDir deletes the control directory that the volume directory names.
-func (p *NodePlugin) removeCtlDir(volDir string) error {
+// ctlGuard is the guard file of a control directory. It lies in a directory that only the plugin writes and the pod
+// never sees, because the control directory belongs to the workspace user, and it outlives the cleanup of that directory.
+func (p *NodePlugin) ctlGuard(ctlDir string) string {
+	return filepath.Join(p.StateDir, "guard", filepath.Base(ctlDir)+".lock")
+}
+
+// ownership says which control socket the plugin may remove at an unpublish. A volume that this process served owns the
+// file that its host bound or adopted, and none when the host lost the path to another file; a volume that this process
+// did not serve owns a socket only while nobody serves it.
+type ownership struct {
+	served bool
+	id     ctlhost.FileID
+}
+
+// removeCtlDir cleans the control directory that the volume directory names, under its guard. The directory belongs to
+// the workspace user and a pod may leave files in it, so where the plugin owns the socket (or none is left) it removes
+// the whole directory. Where the socket is not the plugin's, a replacement that a successor or a stranger put there, it
+// leaves the socket and removes the directory only when that leaves it empty. RemoveAll follows no symbolic link.
+func (p *NodePlugin) removeCtlDir(volDir string, own ownership) error {
 	rel, err := os.ReadFile(filepath.Join(volDir, ctlDirFile))
 	if err != nil || !filepath.IsLocal(string(rel)) {
 		return nil
 	}
 	dir := filepath.Join(p.StateDir, "ctl", string(rel))
-	if err := os.RemoveAll(dir); err != nil {
+	lk, err := sockguard.LockFile(p.ctlGuard(dir))
+	if err != nil {
+		return status.Error(codes.Unavailable, err.Error())
+	}
+	defer lk.Close()
+	sock := filepath.Join(dir, volattr.CtlSocket)
+	ours := false
+	switch cur := ctlhost.FileOf(sock); {
+	case cur == (ctlhost.FileID{}):
+		ours = !own.served || own.id != (ctlhost.FileID{})
+	case own.served:
+		ours = own.id != (ctlhost.FileID{}) && cur == own.id
+	default:
+		stale, err := staleSocket(sock)
+		ours = err == nil && stale
+	}
+	if ours {
+		if err := os.RemoveAll(dir); err != nil {
+			return status.Error(codes.Internal, err.Error())
+		}
+		return nil
+	}
+	if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) {
 		return status.Error(codes.Internal, err.Error())
 	}
 	return nil
@@ -226,7 +267,7 @@ func (p *NodePlugin) listenEndpoint(socket string) (*parkListener, error) {
 		}
 		return newParkListener(l.ln, socket, l.id), nil
 	}
-	lk, err := lockEndpoint(socket)
+	lk, err := sockguard.Lock(socket)
 	if err != nil {
 		return nil, err
 	}
@@ -492,24 +533,25 @@ func (p *NodePlugin) unpublish(ctx context.Context, req *csi.NodeUnpublishVolume
 		}
 		return &csi.NodeUnpublishVolumeResponse{}, nil
 	case vol != nil && vol.lay != nil:
+		own := ownership{served: true, id: vol.lay.host.ID()}
 		if err := vol.lay.att.Detach(ctx); err != nil {
 			return nil, grpcError(err)
 		}
-		return p.removeWorkspace(ctx, ws, rec)
+		return p.removeWorkspace(ctx, ws, rec, own)
 	case vol == nil && rec != nil:
 		held, err := rec.Release(ctx, ws)
 		if err != nil {
 			return nil, grpcError(err)
 		}
 		if held {
-			return p.removeWorkspace(ctx, ws, rec)
+			return p.removeWorkspace(ctx, ws, rec, ownership{})
 		}
 	}
 	// A control socket volume, or the state of a volume that this process does not serve.
 	if err := syscall.Unmount(req.TargetPath, syscall.MNT_DETACH); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOENT) {
 		return nil, status.Errorf(codes.Internal, "unmount: %v", err)
 	}
-	if err := p.removeCtlDir(ws.StateDir); err != nil {
+	if err := p.removeCtlDir(ws.StateDir, ownership{}); err != nil {
 		return nil, err
 	}
 	if err := os.RemoveAll(ws.StateDir); err != nil {

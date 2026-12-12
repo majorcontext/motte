@@ -249,6 +249,13 @@ func readLine(r *bufio.Reader, max int) (line []byte, tooLong bool, err error) {
 	}
 }
 
+// Instance is the logical instance that whoami reports. It is drawn at the first call unless SetInstance came first.
+func (s *Server) Instance() string { return s.instanceID() }
+
+// SetInstance gives the server the instance of the server that it replaces, so that a client that bound it keeps
+// talking to the same logical daemon after a handoff. It has no effect after the first call of Instance.
+func (s *Server) SetInstance(id string) { s.instanceOnce.Do(func() { s.instance = id }) }
+
 func (s *Server) instanceID() string {
 	s.instanceOnce.Do(func() {
 		var b [16]byte

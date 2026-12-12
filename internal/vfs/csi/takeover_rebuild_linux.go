@@ -131,14 +131,14 @@ func (r *planRebuilder) Workspace(ctx context.Context, rec VolumeRecord) (transp
 // deletes what the catalog does not name. Opening it is the step that the follower cache takes after the sender ended or
 // the cache was promoted, so until then the workspace reads from the store. The plugin holds no
 // volume then, which RequestTakeover checked under the freeze.
-func (r *planRebuilder) Adopted(recs []VolumeRecord, atts map[string]transport.Attachment) {
+func (r *planRebuilder) Adopted(recs []VolumeRecord, atts map[string]transport.Attachment, ctls map[string]ControlListener) {
 	p := r.p
 	r.mu.Lock()
 	hosts := r.hosts
 	r.hosts, r.ended = map[string]rebuiltHost{}, true
 	r.mu.Unlock()
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	var serve []string
 	if p.vols == nil {
 		p.vols = map[string]*volume{}
 	}
@@ -156,6 +156,25 @@ func (r *planRebuilder) Adopted(recs []VolumeRecord, atts map[string]transport.A
 		vr.attrs = keepAttrs(rec.Attrs)
 		p.vols[rec.ID] = &volume{ready: true, rec: vr, tel: b.tel, lay: &attached{att: atts[rec.ID], host: b.host, epoch: b.epoch}}
 		p.ctlOwners[rec.CtlDir] = rec.ID
+		serve = append(serve, rec.ID)
+	}
+	p.mu.Unlock()
+	for _, id := range serve {
+		l, ok := ctls[id]
+		if !ok {
+			continue
+		}
+		h := hosts[id].host
+		if err := h.Adopt(l.Listener, l.ID); err != nil {
+			p.logf("the control socket of the volume %s is lost: %v", id, err)
+			continue
+		}
+		h.Srv.SetInstance(l.Instance)
+		var w ctl.Workspace = atts[id]
+		if sv, ok := atts[id].(transport.Served); ok {
+			w = sv.Served()
+		}
+		h.Serve(w)
 	}
 }
 

@@ -95,19 +95,30 @@ func (s *Server) parked(ctx context.Context) bool {
 // cannot tell whether the request ran gets AnswerLost, as it does when any process ends. A connection that the
 // listener holds and that nobody accepted stays queued, so a process that serves a duplicate of the listener answers
 // it. Park tells when the accept loop has stopped. Resume undoes Pause for what is still open.
-func (s *Server) Pause() {
+func (s *Server) Pause() { _ = s.PauseContext(context.Background()) }
+
+// PauseContext is Pause that stops its sweep of the connections when ctx ends. The server then stays paused, and Resume
+// restores every connection, swept or not.
+func (s *Server) PauseContext(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.paused {
-		return
+		return nil
 	}
 	s.paused, s.resume = true, make(chan struct{})
 	if s.acceptor != nil {
 		_ = s.acceptor.SetDeadline(past)
 	}
 	for c := range s.conns {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		_ = c.SetReadDeadline(past)
 	}
+	return nil
 }
 
 // Resume makes a paused server accept again.

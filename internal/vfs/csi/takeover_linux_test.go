@@ -39,6 +39,7 @@ type groupTransport struct {
 	adoptErr                  error
 	afterAdopt                func()
 	abandoned                 int
+	rolled                    chan struct{}
 }
 
 type fakeExport struct {
@@ -77,6 +78,10 @@ func (x *fakeExport) Rollback() error {
 	if err := x.end(&x.t.rollbacks); err != nil {
 		return err
 	}
+	select {
+	case x.t.rolled <- struct{}{}:
+	default:
+	}
 	return x.rollbackErr
 }
 func (x *fakeExport) Done() error { return x.end(&x.t.dones) }
@@ -99,6 +104,8 @@ func (g *groupTransport) ExportGroup(context.Context) (lower.GroupExport, error)
 	return &fakeExport{t: g, meta: meta, rollbackErr: g.rollbackErr}, nil
 }
 
+type servedWS struct{ *fakeAtt }
+
 type startNote struct{ g *groupTransport }
 
 func (s startNote) Start()         { s.g.mu.Lock(); s.g.started = true; s.g.mu.Unlock() }
@@ -115,7 +122,9 @@ func (g *groupTransport) AdoptGroup(_ context.Context, meta []byte, items []lowe
 		if err != nil {
 			return nil, nil, err
 		}
-		atts[d] = &fakeAtt{path: w.Target}
+		a := &fakeAtt{path: w.Target, tree: "new"}
+		a.served = &servedWS{a}
+		atts[d] = a
 	}
 	if g.adoptErr != nil {
 		return nil, nil, g.adoptErr
@@ -131,7 +140,9 @@ type rebuilt struct {
 	deadlines int
 	recs      []VolumeRecord
 	atts      map[string]transport.Attachment
+	ctl       map[string]ControlListener
 	built     []transport.Workspace
+	before    func()
 }
 
 func (r *rebuilt) Workspace(ctx context.Context, rec VolumeRecord) (transport.Workspace, error) {
@@ -143,9 +154,12 @@ func (r *rebuilt) Workspace(ctx context.Context, rec VolumeRecord) (transport.Wo
 	return ws, err
 }
 
-func (r *rebuilt) Adopted(recs []VolumeRecord, atts map[string]transport.Attachment) {
-	r.recs, r.atts = recs, atts
-	r.Rebuilder.Adopted(recs, atts)
+func (r *rebuilt) Adopted(recs []VolumeRecord, atts map[string]transport.Attachment, ctl map[string]ControlListener) {
+	r.recs, r.atts, r.ctl = recs, atts, ctl
+	if r.before != nil {
+		r.before()
+	}
+	r.Rebuilder.Adopted(recs, atts, ctl)
 }
 
 // thaw releases whatever freeze the plugin holds, for the cleanup of a test whose server may still run.
@@ -159,7 +173,7 @@ func thaw(p *NodePlugin) {
 func groupPlugin(t *testing.T) (*NodePlugin, *groupTransport) {
 	t.Helper()
 	p, f, _ := newPlugin(t)
-	g := &groupTransport{fakeTransport: f}
+	g := &groupTransport{fakeTransport: f, rolled: make(chan struct{}, 8)}
 	p.Transport = g
 	return p, g
 }

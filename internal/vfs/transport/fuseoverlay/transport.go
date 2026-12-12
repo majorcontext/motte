@@ -245,6 +245,10 @@ type attachment struct {
 
 func (a *attachment) Path() string { return a.target }
 
+var _ transport.Served = (*attachment)(nil)
+
+func (a *attachment) Served() ctl.Workspace { return a.Workspace }
+
 // CallStats exists because ctl.Server type-asserts it on its Workspace.
 func (a *attachment) CallStats() *tel.CallStats {
 	if cs, ok := a.Workspace.(interface{ CallStats() *tel.CallStats }); ok {

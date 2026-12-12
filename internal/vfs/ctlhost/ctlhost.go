@@ -6,13 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
+	"golang.org/x/sys/unix"
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/hist"
+	"go.majorcontext.com/motte/internal/vfs/sockguard"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
 	"go.majorcontext.com/motte/internal/vfs/transport"
@@ -21,9 +24,11 @@ import (
 // Host binds Sock for Srv and gives the node cache to the transport. OnPrepare, when set, runs at the Prepare step.
 // Segments makes the cache keep small blobs in segment files.
 type Host struct {
-	Srv       *ctl.Server
-	Cache     *store.Cache
-	Sock      string
+	Srv   *ctl.Server
+	Cache *store.Cache
+	Sock  string
+	// Guard is the lock file that serializes the bind and the removal of Sock. It lies outside the control directory.
+	Guard     string
 	UID, GID  int
 	Tel       tel.Telemetry
 	OnPrepare func() error
@@ -38,6 +43,23 @@ type Host struct {
 	stop    func()
 	closed  bool
 	hydrate func()
+	// id is the file that this host bound or adopted at Sock, and keep leaves it in place at Stop, because a new process
+	// serves it.
+	id   FileID
+	keep bool
+	lost bool
+}
+
+// FileID names a file by device and inode.
+type FileID struct{ Dev, Ino uint64 }
+
+// FileOf names the file at path, or the zero FileID when there is none.
+func FileOf(path string) FileID {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return FileID{}
+	}
+	return FileID{uint64(st.Dev), uint64(st.Ino)}
 }
 
 var _ transport.Host = (*Host)(nil)
@@ -59,15 +81,118 @@ func (h *Host) Open() error {
 	return nil
 }
 
+// guard takes the guard that Guard names, and returns nil when the host has none. The guard file must not lie in the
+// control directory, because a workspace user can replace what that directory holds.
+func (h *Host) guard() (*os.File, error) {
+	if h.Guard == "" {
+		return nil, nil
+	}
+	return sockguard.LockFile(h.Guard)
+}
+
+// Lost reports that Adopt found another file at Sock, so that this host owns nothing there.
+func (h *Host) Lost() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lost
+}
+
+// Listen binds the control socket, unless Adopt gave the host a listener. The listener never unlinks the socket when it
+// closes: Stop removes it only while it is still the file that this host bound or adopted.
 func (h *Host) Listen() error {
+	h.mu.Lock()
+	adopted := h.l != nil
+	h.mu.Unlock()
+	if adopted {
+		return nil
+	}
+	lk, err := h.guard()
+	if err != nil {
+		return fmt.Errorf("control socket: %w", err)
+	}
+	if lk != nil {
+		defer lk.Close()
+	}
 	l, err := ctl.Listen(h.Sock, h.UID, h.GID)
 	if err != nil {
 		return err
 	}
+	if ul, ok := l.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
 	h.mu.Lock()
-	h.l = l
+	h.l, h.id = l, FileOf(h.Sock)
 	h.mu.Unlock()
 	return nil
+}
+
+// Adopt gives the host the control listener that a takeover brought, and the file that the old process bound at Sock. It
+// closes l and fails when Sock holds another file now: the path then belongs to whoever replaced it, and the host
+// serves nothing and removes nothing.
+func (h *Host) Adopt(l *net.UnixListener, id FileID) error {
+	if now := FileOf(h.Sock); id == (FileID{}) || now != id {
+		h.mu.Lock()
+		h.lost = true
+		h.mu.Unlock()
+		_ = l.Close()
+		return fmt.Errorf("the control socket %s is no longer the file that the takeover brought", h.Sock)
+	}
+	l.SetUnlinkOnClose(false)
+	h.mu.Lock()
+	h.l, h.id = l, id
+	h.mu.Unlock()
+	return nil
+}
+
+// ID is the file that this host bound or adopted at Sock, which a takeover passes to the new process.
+func (h *Host) ID() FileID {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.id
+}
+
+// Dup returns a duplicate of the listening descriptor. The File method of the listener would put the shared
+// description into blocking mode, and the accept of this process would then block in the kernel.
+func (h *Host) Dup() (*os.File, error) {
+	h.mu.Lock()
+	l := h.l
+	h.mu.Unlock()
+	ul, ok := l.(*net.UnixListener)
+	if !ok {
+		return nil, errors.New("ctlhost: the host has no unix listener")
+	}
+	rc, err := ul.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	var fd int
+	var ferr error
+	if err := rc.Control(func(s uintptr) { fd, ferr = unix.FcntlInt(s, unix.F_DUPFD_CLOEXEC, 3) }); err != nil {
+		return nil, err
+	}
+	if ferr != nil {
+		return nil, ferr
+	}
+	return os.NewFile(uintptr(fd), "ctl.sock"), nil
+}
+
+// Park stops the host from accepting, without closing the listener, and returns when no accept is left or ctx ends. A
+// connection that nobody accepted waits in the backlog.
+func (h *Host) Park(ctx context.Context) error {
+	if err := h.Srv.PauseContext(ctx); err != nil {
+		return err
+	}
+	return h.Srv.Park(ctx)
+}
+
+// Unpark makes a parked host accept again.
+func (h *Host) Unpark() { h.Srv.Resume() }
+
+// Handover tells the host whether a new process serves its socket path, so that Stop leaves the path in place.
+func (h *Host) Handover(keep bool) {
+	h.mu.Lock()
+	h.keep = keep
+	h.mu.Unlock()
 }
 
 func (h *Host) Serve(w ctl.Workspace) {
@@ -115,9 +240,23 @@ func (h *Host) SetLayers(lp ctl.LayerPacker) { h.Srv.SetLayers(lp) }
 
 func (h *Host) Stop() {
 	h.mu.Lock()
-	l, stop, hydrate := h.l, h.stop, h.hydrate
+	l, stop, hydrate, id, keep := h.l, h.stop, h.hydrate, h.id, h.keep
 	h.l, h.stop, h.hydrate = nil, nil, nil
 	h.mu.Unlock()
+	if l != nil && !keep && id != (FileID{}) {
+		defer func() {
+			lk, err := h.guard()
+			if err != nil {
+				return
+			}
+			if lk != nil {
+				defer lk.Close()
+			}
+			if FileOf(h.Sock) == id {
+				_ = os.Remove(h.Sock)
+			}
+		}()
+	}
 	if hydrate != nil {
 		hydrate()
 	}

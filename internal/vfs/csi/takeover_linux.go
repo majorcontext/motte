@@ -7,14 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 
+	"go.majorcontext.com/motte/internal/vfs/ctlhost"
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/transport"
+	volattr "go.majorcontext.com/motte/volume"
 )
 
 // LowerTransport is the part of a transport that moves the lowers of every volume to another process.
@@ -36,14 +40,24 @@ type VolumeRecord struct {
 }
 
 // listenerEntry names a passed listener. Item is its index among the items of the group, after the items of the
-// transport; Path is where the old process publishes the socket.
+// transport; Path is where the old process publishes the socket, and Volume is the workspace volume of a control socket.
 type listenerEntry struct {
-	Kind string `json:"kind"`
-	Item int    `json:"item"`
-	Path string `json:"path"`
+	Kind   string `json:"kind"`
+	Item   int    `json:"item"`
+	Path   string `json:"path"`
+	Volume string `json:"volume,omitempty"`
+	// Dev and Ino name the file that the old process bound or adopted at Path. The new process serves the descriptor only
+	// while the path still holds that file, and never compares the bound name.
+	Dev uint64 `json:"dev"`
+	Ino uint64 `json:"ino"`
+	// Instance is the whoami instance of a control host, so that a client that bound it reconnects to the same daemon.
+	Instance string `json:"instance,omitempty"`
 }
 
-const listenerCSI = "csi"
+const (
+	listenerCSI = "csi"
+	listenerCtl = "ctl"
+)
 
 type takeoverPlan struct {
 	Volumes   []VolumeRecord  `json:"volumes"`
@@ -76,16 +90,34 @@ func (p *NodePlugin) records() ([]VolumeRecord, error) {
 type groupExport struct {
 	p *NodePlugin
 	lower.GroupExport
-	meta []byte
-	tok  uint64
-	// lis is the duplicate of the csi.sock listener that travels as the last item, or nil when the new process did not
-	// ask or this process serves no socket.
-	lis   *os.File
-	ln    *parkListener
+	meta  []byte
+	tok   uint64
+	eps   []endpoint
 	items []lower.GroupItem
 	mu    sync.Mutex
 	over  bool
 }
+
+// endpoint is a listener that moves with the group: the duplicate that travels as an item, and what the old process does
+// with its own listener. keep tells it whether a new process serves the socket path, so that it leaves the path in place.
+type endpoint struct {
+	file   *os.File
+	park   func(context.Context) error
+	unpark func()
+	keep   func(bool)
+	stop   func()
+}
+
+// releaseEndpoints closes the duplicates. A rollback serves the paths again; after SERVING the new process owns them,
+// and this process must leave them in place.
+func releaseEndpoints(eps []endpoint, serve bool) {
+	for _, e := range eps {
+		_ = e.file.Close()
+		e.keep(!serve)
+	}
+}
+
+var instanceName = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 var errExportEnded = errors.New("csi: the export has ended")
 
@@ -96,37 +128,32 @@ func (g *groupExport) Items() []lower.GroupItem {
 	defer g.mu.Unlock()
 	if g.items == nil {
 		g.items = slices.Clone(g.GroupExport.Items())
-		if g.lis != nil {
-			g.items = append(g.items, lower.GroupItem{Files: []*os.File{g.lis}})
+		for _, e := range g.eps {
+			g.items = append(g.items, lower.GroupItem{Files: []*os.File{e.file}})
 		}
 	}
 	return g.items
 }
 
-// Park stops this process from accepting on csi.sock after READY and before GO. A connect then waits in the backlog and
-// the new process accepts it after SERVING.
+// Park stops this process from accepting on csi.sock and on every control socket after READY and before GO. A connect
+// then waits in the backlog and the new process accepts it after SERVING.
 func (g *groupExport) Park(ctx context.Context) error {
-	if g.lis == nil {
-		return nil
+	for _, e := range g.eps {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := e.park(ctx); err != nil {
+			return err
+		}
 	}
-	return g.ln.park(ctx)
+	return nil
 }
 
-// Unpark serves csi.sock again. The group server calls it only on a failure before GO.
+// Unpark serves the sockets again. The group server calls it only on a failure before GO.
 func (g *groupExport) Unpark() {
-	if g.lis != nil {
-		g.ln.unpark()
+	for _, e := range g.eps {
+		e.unpark()
 	}
-}
-
-// release closes the duplicate of the listener, which the old process no longer needs after SERVING or on a rollback.
-// A rollback serves the path again; after SERVING the new process owns it, and this process must leave it in place.
-func (g *groupExport) release(serve bool) {
-	if g.lis == nil {
-		return
-	}
-	_ = g.lis.Close()
-	g.ln.keepPath(!serve)
 }
 
 // end makes the first Rollback or Done the terminal decision of the export.
@@ -148,24 +175,22 @@ func (g *groupExport) Rollback() error {
 		return err
 	}
 	err := g.GroupExport.Rollback()
-	g.release(true)
+	releaseEndpoints(g.eps, true)
 	g.p.unfreeze(g.tok)
 	return err
 }
 
-// Done ends the export for good: the old plugin stays frozen until it ends. When the listener moved, the old plugin
-// stops serving, which closes the connections that it accepted, and the kubelet reconnects to the new process.
+// Done ends the export for good: the old plugin stays frozen until it ends. When listeners moved, the old plugin stops
+// serving on them without unlinking the paths, which closes the connections that it accepted, and the kubelet and the
+// pods reconnect to the new process.
 func (g *groupExport) Done() error {
 	if err := g.end(); err != nil {
 		return err
 	}
 	err := g.GroupExport.Done()
-	if g.lis != nil {
-		g.release(false)
-		g.p.mu.Lock()
-		srv := g.p.srv
-		g.p.mu.Unlock()
-		srv.Stop()
+	releaseEndpoints(g.eps, false)
+	for _, e := range g.eps {
+		e.stop()
 	}
 	return err
 }
@@ -197,11 +222,10 @@ func (p *NodePlugin) exportGroup(ctx context.Context, listeners bool) (lower.Gro
 		return nil, err
 	}
 	recs, err := p.records()
-	var lis *os.File
-	var ln *parkListener
+	var eps []endpoint
 	var entries []listenerEntry
 	if err == nil && listeners {
-		lis, ln, entries, err = p.csiListener(len(x.Items()))
+		eps, entries, err = p.endpoints(len(x.Items()))
 	}
 	var meta []byte
 	if err == nil {
@@ -212,32 +236,66 @@ func (p *NodePlugin) exportGroup(ctx context.Context, listeners bool) (lower.Gro
 	}
 	if err != nil {
 		err = errors.Join(err, x.Rollback())
-		if lis != nil {
-			_ = lis.Close()
-			ln.keepPath(false)
-		}
+		releaseEndpoints(eps, true)
 		p.unfreeze(tok)
 		return nil, err
 	}
-	return &groupExport{p: p, GroupExport: x, meta: meta, tok: tok, lis: lis, ln: ln}, nil
+	return &groupExport{p: p, GroupExport: x, meta: meta, tok: tok, eps: eps}, nil
 }
 
-// csiListener duplicates the listener of csi.sock for the new process. It returns nothing when this process serves no
-// absolute socket path, and the new process then binds its own. The old process must not unlink the path when it ends,
-// because the new process serves it.
-func (p *NodePlugin) csiListener(transportItems int) (*os.File, *parkListener, []listenerEntry, error) {
+// endpoints duplicates the listeners that move with the group: csi.sock, when this process serves an absolute socket
+// path, and the control socket of each workspace volume. A new process asks for them and refuses the takeover when one
+// is missing, so nothing here has a fallback. The entries list them in the order of the items, after the transport's.
+func (p *NodePlugin) endpoints(transportItems int) (eps []endpoint, entries []listenerEntry, err error) {
+	defer func() {
+		if err != nil {
+			releaseEndpoints(eps, true)
+			eps, entries = nil, nil
+		}
+	}()
+	add := func(e endpoint, en listenerEntry) error {
+		if en.Dev == 0 && en.Ino == 0 {
+			_ = e.file.Close()
+			return fmt.Errorf("the endpoint %s has no recorded file", en.Path)
+		}
+		e.keep(true)
+		eps = append(eps, e)
+		en.Item = transportItems + len(eps) - 1
+		entries = append(entries, en)
+		return nil
+	}
 	p.mu.Lock()
-	ln, socket := p.ln, p.socket
+	ln, srv, socket := p.ln, p.srv, p.socket
+	var ids []string
+	hosts := map[string]*ctlhost.Host{}
+	for id, v := range p.vols {
+		if v.lay != nil {
+			ids, hosts[id] = append(ids, id), v.lay.host
+		}
+	}
 	p.mu.Unlock()
-	if ln == nil || socket == "" {
-		return nil, nil, nil, nil
+	if ln != nil && socket != "" {
+		f, err := ln.dup()
+		if err != nil {
+			return eps, entries, err
+		}
+		if err := add(endpoint{f, ln.park, ln.unpark, ln.keepPath, srv.Stop}, listenerEntry{Kind: listenerCSI, Path: socket, Dev: ln.id.dev, Ino: ln.id.ino}); err != nil {
+			return eps, entries, err
+		}
 	}
-	f, err := ln.dup()
-	if err != nil {
-		return nil, nil, nil, err
+	slices.Sort(ids)
+	for _, id := range ids {
+		h := hosts[id]
+		f, err := h.Dup()
+		if err != nil {
+			return eps, entries, fmt.Errorf("the control socket of the volume %s: %w", id, err)
+		}
+		hid := h.ID()
+		if err := add(endpoint{f, h.Park, h.Unpark, h.Handover, h.Stop}, listenerEntry{Kind: listenerCtl, Path: filepath.Clean(h.Sock), Volume: id, Dev: hid.Dev, Ino: hid.Ino, Instance: h.Srv.Instance()}); err != nil {
+			return eps, entries, err
+		}
 	}
-	ln.keepPath(true)
-	return f, ln, []listenerEntry{{Kind: listenerCSI, Item: transportItems, Path: socket}}, nil
+	return eps, entries, nil
 }
 
 // refuseRepos refuses a repos volume before the freeze waits for anything.
@@ -273,13 +331,21 @@ func (p *NodePlugin) TakeoverServer(logf func(format string, args ...any)) *lowe
 	return &lower.GroupServer{Hello: lower.NewGroupHello(), Export: p.exportGroup, Logf: logf}
 }
 
+// ControlListener is the control listener that the old process passed for a workspace volume, with the file that it was
+// published as.
+type ControlListener struct {
+	Listener *net.UnixListener
+	ID       ctlhost.FileID
+	Instance string
+}
+
 // Rebuilder gives the new process the workspace of each volume that it adopts, and takes the result after the new
 // process started to serve.
 type Rebuilder interface {
 	// Check refuses a record before anything is adopted.
 	Check(rec VolumeRecord) error
 	Workspace(ctx context.Context, rec VolumeRecord) (transport.Workspace, error)
-	Adopted(recs []VolumeRecord, atts map[string]transport.Attachment)
+	Adopted(recs []VolumeRecord, atts map[string]transport.Attachment, ctl map[string]ControlListener)
 	// Release frees what Workspace built when the takeover did not end in Adopted.
 	Release()
 }
@@ -293,11 +359,17 @@ type adoptedGroup struct {
 	// ln is the listener of csi.sock that the old process passed, or nil when the new process asked for none. Start hands
 	// it to Serve.
 	ln *passedListener
+	// ctl holds the control listener of each workspace volume, by volume ID.
+	ctl map[string]*passedListener
 }
 
 func (a *adoptedGroup) Start() {
 	a.ad.Start()
-	a.rb.Adopted(a.recs, a.atts)
+	ctl := map[string]ControlListener{}
+	for id, l := range a.ctl {
+		ctl[id] = ControlListener{Listener: l.ln, ID: ctlhost.FileID{Dev: l.id.dev, Ino: l.id.ino}, Instance: l.instance}
+	}
+	a.rb.Adopted(a.recs, a.atts, ctl)
 	if a.ln != nil {
 		a.p.mu.Lock()
 		a.p.passed = a.ln
@@ -309,33 +381,87 @@ func (a *adoptedGroup) Abandon() error {
 	if a.ln != nil {
 		_ = a.ln.ln.Close()
 	}
+	for _, l := range a.ctl {
+		_ = l.ln.Close()
+	}
 	return a.ad.Abandon()
 }
 
-// takeEndpoint turns the listener item of the plan into the listener of csi.sock, and returns the items that belong to
-// the transport. The plan comes from another process: when this process asks for the listener it needs exactly one, at
-// the last item, published at its own socket, and a descriptor that is not a listening stream socket refuses the whole
-// takeover before READY. A sender that passes none is refused too, because this process would have no endpoint to serve
-// and must not bind one beside a live process. A process that asks for none gets none.
-func (p *NodePlugin) takeEndpoint(socket string, pl takeoverPlan, items []lower.GroupItem) (*passedListener, []lower.GroupItem, error) {
+// takeEndpoints turns the listener items of the plan into the listener of csi.sock and the control listener of each
+// workspace record, and returns the items that belong to the transport. The plan comes from another process. When this
+// process asks for listeners it needs exactly the entries that it serves, at the last items in order, each published at
+// its own path: csi.sock at its socket, and the control socket of a workspace record at its control directory. A
+// descriptor that is no listening stream socket, an entry without a record, two entries for one directory, and a
+// workspace record without an entry refuse the whole takeover before READY. A sender that passes none is refused too,
+// because this process would have no endpoint to serve and must not bind one beside a live process. A process that asks
+// for none gets none.
+func (p *NodePlugin) takeEndpoints(socket string, pl takeoverPlan, items []lower.GroupItem) (*passedListener, map[string]*passedListener, []lower.GroupItem, error) {
 	asked := filepath.IsAbs(socket)
 	if !asked || len(pl.Listeners) == 0 {
 		if asked || len(pl.Listeners) != 0 {
-			return nil, nil, fmt.Errorf("the takeover plan passes %d listeners and this process asked for %v", len(pl.Listeners), asked)
+			return nil, nil, nil, fmt.Errorf("the takeover plan passes %d listeners and this process asked for %v", len(pl.Listeners), asked)
 		}
-		return nil, items, nil
+		return nil, nil, items, nil
 	}
 	n := len(items) - len(pl.Listeners)
-	e := pl.Listeners[0]
-	if len(pl.Listeners) != 1 || n < 0 || e.Kind != listenerCSI || e.Item != n {
-		return nil, nil, fmt.Errorf("the takeover plan passes %d listeners for %d items", len(pl.Listeners), len(items))
+	if n < 0 {
+		return nil, nil, nil, fmt.Errorf("the takeover plan passes %d listeners for %d items", len(pl.Listeners), len(items))
 	}
-	it := items[n]
-	if len(it.Files) != 1 || len(it.State) != 0 {
-		return nil, nil, fmt.Errorf("the listener item carries %d descriptors and %d bytes of state", len(it.Files), len(it.State))
+	var csi *passedListener
+	ctl := map[string]*passedListener{}
+	var err error
+	defer func() {
+		if err == nil {
+			return
+		}
+		if csi != nil {
+			_ = csi.ln.Close()
+		}
+		for _, l := range ctl {
+			_ = l.ln.Close()
+		}
+	}()
+	want := map[string]VolumeRecord{}
+	for _, r := range pl.Volumes {
+		if r.Workspace {
+			want[r.ID] = r
+		}
 	}
-	ln, err := adoptListener(it.Files[0], e.Path, filepath.Clean(socket))
-	return ln, items[:n], err
+	for i, e := range pl.Listeners {
+		it := items[n+i]
+		if e.Item != n+i || len(it.Files) != 1 || len(it.State) != 0 {
+			err = fmt.Errorf("the listener entry %d names item %d, which carries %d descriptors and %d bytes of state", i, e.Item, len(it.Files), len(it.State))
+			return nil, nil, nil, err
+		}
+		id := fileID{e.Dev, e.Ino}
+		switch {
+		case e.Kind == listenerCSI && i == 0 && e.Volume == "" && e.Instance == "":
+			if csi, err = adoptListener(it.Files[0], e.Path, filepath.Clean(socket), id); err != nil {
+				return nil, nil, nil, err
+			}
+		case e.Kind == listenerCtl && i > 0:
+			r, ok := want[e.Volume]
+			if !ok || ctl[e.Volume] != nil || !instanceName.MatchString(e.Instance) {
+				err = fmt.Errorf("the takeover plan passes a control listener for %q, which has no workspace record, has two, or has no instance", e.Volume)
+				return nil, nil, nil, err
+			}
+			var l *passedListener
+			if l, err = adoptListener(it.Files[0], e.Path, filepath.Join(r.CtlDir, volattr.CtlSocket), id); err != nil {
+				err = fmt.Errorf("the control listener of the volume %s: %w", e.Volume, err)
+				return nil, nil, nil, err
+			}
+			l.instance = e.Instance
+			ctl[e.Volume] = l
+		default:
+			err = fmt.Errorf("the listener entry %d has the kind %q", i, e.Kind)
+			return nil, nil, nil, err
+		}
+	}
+	if csi == nil || len(ctl) != len(want) {
+		err = fmt.Errorf("the takeover plan passes %d control listeners for %d workspace volumes", len(ctl), len(want))
+		return nil, nil, nil, err
+	}
+	return csi, ctl, items[:n], nil
 }
 
 // RequestTakeover takes the volumes of the process that serves the handoff socket at path, and the listener of the
@@ -383,13 +509,16 @@ func (p *NodePlugin) RequestTakeover(ctx context.Context, path, socket string, r
 				byDir[p.volDir(r.ID)] = r
 			}
 		}
-		ln, items, err := p.takeEndpoint(socket, pl, items)
+		ln, ctls, items, err := p.takeEndpoints(socket, pl, items)
 		if err != nil {
 			return nil, err
 		}
 		abandon := func() {
 			if ln != nil {
 				_ = ln.ln.Close()
+			}
+			for _, l := range ctls {
+				_ = l.ln.Close()
 			}
 		}
 		resolve := func(dir string) (transport.Workspace, error) {
@@ -417,7 +546,7 @@ func (p *NodePlugin) RequestTakeover(ctx context.Context, path, socket string, r
 			abandon()
 			return nil, errors.Join(errors.New("the adopted lowers hold more volumes than the plan"), ad.Abandon())
 		}
-		return &adoptedGroup{ad: ad, rb: rb, p: p, recs: pl.Volumes, atts: atts, ln: ln}, nil
+		return &adoptedGroup{ad: ad, rb: rb, p: p, recs: pl.Volumes, atts: atts, ln: ln, ctl: ctls}, nil
 	}, lower.WithGroupLog(p.logf))
 	if !taken {
 		rb.Release()

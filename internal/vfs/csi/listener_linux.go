@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"go.majorcontext.com/motte/internal/vfs/sockguard"
 )
 
 // parkListener is the listener of csi.sock. Park stops accept without closing the descriptor, so a connect waits in the
@@ -96,7 +98,7 @@ func (l *parkListener) Close() error {
 // remove unlinks the socket path under the lock of the endpoint, and only when the file there is still the one that this
 // process bound or adopted: a successor may have bound its own.
 func (l *parkListener) remove() {
-	lk, err := lockEndpoint(l.path)
+	lk, err := sockguard.Lock(l.path)
 	if err != nil {
 		return
 	}
@@ -104,26 +106,6 @@ func (l *parkListener) remove() {
 	if id, err := idOf(l.path); err == nil && id == l.id && l.id != (fileID{}) {
 		_ = os.Remove(l.path)
 	}
-}
-
-var errEndpointBusy = errors.New("csi: another process starts or stops on the endpoint; retry")
-
-// lockEndpoint serializes the processes that start or stop on one socket path. The holders keep it for one check, one
-// unlink or one bind, never while they serve. It never waits: a held lock fails, a start then leaves the path alone and
-// the supervisor retries, and a shutdown leaves the path to the stale check of the next start.
-func lockEndpoint(path string) (*os.File, error) {
-	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_CLOEXEC, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		_ = f.Close()
-		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, errEndpointBusy
-		}
-		return nil, err
-	}
-	return f, nil
 }
 
 // staleSocket reports that the path holds no socket (ErrNotExist) or that it holds one that nobody serves. It fails
@@ -213,19 +195,24 @@ type passedListener struct {
 	ln   *net.UnixListener
 	path string
 	id   fileID
+	// instance is the whoami instance of a control listener.
+	instance string
 }
 
-func adoptListener(f *os.File, offered, socket string) (*passedListener, error) {
+// adoptListener takes a passed descriptor for the path that the receiver serves. The file at that path must be a
+// socket with exactly the device and inode that the sender recorded, so a regular file or a socket that replaced the
+// sender's never becomes the endpoint.
+func adoptListener(f *os.File, offered, socket string, want fileID) (*passedListener, error) {
 	pl, err := adoptDescriptor(f, offered, socket)
 	if err != nil {
 		return nil, err
 	}
-	id, err := idOf(offered)
-	if err != nil {
+	var st unix.Stat_t
+	if err := unix.Lstat(offered, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFSOCK || want == (fileID{}) || (fileID{uint64(st.Dev), st.Ino}) != want {
 		_ = pl.Close()
-		return nil, err
+		return nil, fmt.Errorf("%s holds no socket that the sender bound (%v)", offered, err)
 	}
-	return &passedListener{ln: pl, path: offered, id: id}, nil
+	return &passedListener{ln: pl, path: offered, id: want}, nil
 }
 
 // adoptDescriptor turns a passed descriptor into the listener of csi.sock. The old process offers the path at which it

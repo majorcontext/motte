@@ -286,3 +286,38 @@ func TestDrainWaitsForTheAnswerThatAPausedServerOwes(t *testing.T) {
 		t.Fatalf("after the owed answer the connection gave %v, want it closed", err)
 	}
 }
+
+func TestAPauseThatRunsOutOfItsContextLeavesConnectionsThatResumeRestores(t *testing.T) {
+	t.Parallel()
+	l, path := listenAt(t)
+	srv := serveOn(t, "old", l)
+	c := dial(t, path)
+	if w, err := c.who(); err != nil || w != "old" {
+		t.Fatalf("the first answer is %q, %v", w, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := srv.PauseContext(ctx); err == nil {
+		t.Fatal("a pause with an ended context swept every connection")
+	}
+	srv.Resume()
+	if w, err := c.who(); err != nil || w != "old" {
+		t.Fatalf("after Resume the connection answered %q, %v", w, err)
+	}
+}
+
+func TestAServerThatTookTheInstanceOfItsPredecessorReportsIt(t *testing.T) {
+	t.Parallel()
+	l, path := listenAt(t)
+	srv := &ctl.Server{ID: "w"}
+	srv.SetInstance("0123456789abcdef0123456789abcdef")
+	serveWith(t, srv, l)
+	c := dial(t, path)
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = c.Write([]byte(`{"op":"whoami"}` + "\n"))
+	line, err := c.rd.ReadBytes('\n')
+	var a struct{ Instance string }
+	if err != nil || json.Unmarshal(line, &a) != nil || a.Instance != "0123456789abcdef0123456789abcdef" {
+		t.Fatalf("whoami answered %q, %v", line, err)
+	}
+}
