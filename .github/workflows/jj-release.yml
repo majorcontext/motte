@@ -3,9 +3,10 @@ name: jj-release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -27,7 +28,36 @@ jobs:
           go-version-file: go.mod
       - name: Build, check and write the binary and its sha256 sum
         working-directory: .
-        run: go run ./internal/release/cmd/release jj -arch ${{ matrix.arch }} -version "$GITHUB_REF_NAME" -out dist
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('dev-{0}', github.sha) }}
+        run: go run ./internal/release/cmd/release jj -arch ${{ matrix.arch }} -version "$VERSION" -out dist
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: jj-${{ matrix.arch }}
+          path: dist
+          retention-days: 7
+
+  publish:
+    name: Publish
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          pattern: jj-*
+          merge-multiple: true
+          path: dist
+      - name: Restore the executable mode that an artifact loses
+        run: chmod 0755 dist/jj-linux-amd64 dist/jj-linux-arm64
       - name: Publish
         working-directory: .
         env:
