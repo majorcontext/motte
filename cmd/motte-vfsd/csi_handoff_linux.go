@@ -38,6 +38,7 @@ type csiHandoff struct {
 	state      int
 	cancelWait context.CancelFunc
 	cancelSrv  context.CancelFunc
+	sctx       context.Context
 	done       chan struct{}
 	wg         sync.WaitGroup
 	cm         *committer
@@ -81,6 +82,9 @@ func newCSIHandoff(sock string, srv *lower.GroupServer, taken func()) (*csiHando
 		}()
 	}
 	srv.OnStep = func(step string) {
+		if holdStep != nil {
+			holdStep(h.sctx, step)
+		}
 		if step == "go" {
 			_ = st.UnixListener.Close()
 		}
@@ -120,6 +124,7 @@ func (h *csiHandoff) bound(ctx context.Context) error {
 	h.state = handoffBound
 	var sctx, wctx context.Context
 	sctx, h.cancelSrv = context.WithCancel(ctx)
+	h.sctx = sctx
 	wctx, h.cancelWait = context.WithCancel(ctx)
 	h.done = make(chan struct{})
 	h.srv.OnFatal = h.fence

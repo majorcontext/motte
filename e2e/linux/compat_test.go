@@ -29,8 +29,10 @@ const requireEnv = "MOTTE_TEST_REQUIRE_COMPAT"
 
 func TestMain(m *testing.M) {
 	code := testcount.Run(m)
-	if builtDir != "" {
-		_ = os.RemoveAll(builtDir)
+	for _, d := range []string{builtDir, registrarDir, hookDir} {
+		if d != "" {
+			_ = os.RemoveAll(d)
+		}
 	}
 	os.Exit(code)
 }
