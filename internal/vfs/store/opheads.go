@@ -7,6 +7,7 @@ import (
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // OpHeadsStore reads and swaps the op heads of the workspace that the grant names.
@@ -34,8 +35,21 @@ func (s *HTTPStore) PutOp(ctx context.Context, kind, id string, data []byte) err
 	return cl.end(ctx, 1, s.c().PutOp(ctx, kind, id, data))
 }
 
+type opAheadKey struct{}
+
+// WithOpAheadOrigin marks the reads of the op read-ahead, which run apart from any request, so that a trace of the op
+// gets tells them from the gets that jj asks for.
+func WithOpAheadOrigin(ctx context.Context) context.Context {
+	return context.WithValue(ctx, opAheadKey{}, true)
+}
+
 func (s *HTTPStore) GetOp(ctx context.Context, kind, id string) ([]byte, error) {
+	origin := "client"
+	if ctx.Value(opAheadKey{}) != nil {
+		origin = "opahead"
+	}
 	ctx, cl := s.begin(ctx, "vcs.client.op.get", "/v1/vcs/ops/{kind}/{object_id}")
+	cl.span.SetAttributes(attribute.String("origin", origin))
 	data, err := s.c().Op(ctx, kind, id)
 	return data, cl.end(ctx, 1, err)
 }

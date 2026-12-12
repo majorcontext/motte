@@ -175,7 +175,7 @@ func (s *Server) opAhead(st store.OpObjectStore, data []byte, gen uint64) {
 // opWalk reads the keys of a level at once and the keys that their operations name as the next level. A failed read
 // or an operation that does not parse ends only its branch.
 func (s *Server) opWalk(st store.OpObjectStore, level []opKey, gen uint64) {
-	ctx, cancel := context.WithTimeout(context.Background(), opAheadBudget)
+	ctx, cancel := context.WithTimeout(store.WithOpAheadOrigin(context.Background()), opAheadBudget)
 	defer cancel()
 	reads := 0
 	for range opAheadDepth {

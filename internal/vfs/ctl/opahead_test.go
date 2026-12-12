@@ -6,6 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +16,11 @@ import (
 	"time"
 
 	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/tel"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func opID(n int) []byte { return bytes.Repeat([]byte{byte(n)}, opIDBytes) }
@@ -299,3 +307,20 @@ func TestAnOperationThatIsNotAnOperationEndsTheWalk(t *testing.T) {
 }
 
 func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+
+func TestTheOpGetsOfARealStoreCarryTheirOriginOnTheirSpans(t *testing.T) {
+	t.Parallel()
+	rec := tracetest.NewSpanRecorder()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":"` + b64(opBytes(1)) + `"}`))
+	}))
+	defer srv.Close()
+	st := &store.HTTPStore{BaseURL: srv.URL, Grant: func(context.Context) (string, error) { return "g", nil }, Tel: tel.Telemetry{Tracer: sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)).Tracer("t")}}
+	s := &Server{}
+	s.getOp(t.Context(), st, request{Op: "getop", Type: "operations", SHA: opHex(1)})
+	s.opReads.Wait()
+	if e := rec.Ended(); len(e) != 2 || !slices.Contains(e[0].Attributes(), attribute.String("origin", "client")) || !slices.Contains(e[1].Attributes(), attribute.String("origin", "opahead")) {
+		t.Errorf("spans of the op gets = %d, want the request read as client and then the walk read as opahead", len(e))
+	}
+
+}
