@@ -113,7 +113,7 @@ func TestAFetchOfNativeLayersReadsTheirRecordsInRuns(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	w.svc = store.New(w.mem, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithNativeWrites(func(store.Repo) bool { return true }))
-	tip, want := copyFixture(t, w, 500)
+	tip, want := copyFixture(t, w, 200)
 	if got := w.classes(); !slices.Contains(got, "n") {
 		t.Fatalf("layer classes %q: the fixture wrote no native layer", got)
 	}

@@ -24,15 +24,17 @@ func (b *midFail) GetRange(ctx context.Context, key string, off, n int64) ([]byt
 	return b.spy.GetRange(ctx, key, off, n)
 }
 
-func warmRecordsWorld(t *testing.T, opts ...store.Option) (*world, *midFail, *store.Service) {
+func warmRecordsWorld(t *testing.T, w *world, opts ...store.Option) (*world, *midFail, *store.Service) {
 	t.Helper()
-	w := newWorld(t)
-	for range 12 {
-		w.push(300)
-	}
-	for range 6 {
-		if err := w.svc.Maintain(t.Context(), repo); err != nil {
-			t.Fatal(err)
+	if w == nil {
+		w = newWorld(t)
+		for range 12 {
+			w.push(300)
+		}
+		for range 6 {
+			if err := w.svc.Maintain(t.Context(), repo); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	b := &midFail{spy: w.spy}
@@ -58,8 +60,10 @@ func lookupReads(t *testing.T, w *world, svc *store.Service) int64 {
 
 func TestWarmRecordsReadsTheLayersWithinItsCapsSmallestFirst(t *testing.T) {
 	t.Parallel()
+	var w *world
 	for _, c := range []struct{ layer, total, bytes int64 }{{1, store.WarmRecordTotalBytes, 0}, {store.WarmRecordLayerBytes, store.WarmRecordTotalBytes, small + big}, {big, small, small}, {store.WarmRecordLayerBytes, big - 1, small}} {
-		_, _, svc := warmRecordsWorld(t)
+		var svc *store.Service
+		w, _, svc = warmRecordsWorld(t, w)
 		if got, err := warmRecords(t, svc, c.layer, c.total); err != nil || got.Bytes != c.bytes {
 			t.Fatalf("WarmRecords(%d, %d) = %+v, %v, want %d bytes", c.layer, c.total, got, err, c.bytes)
 		}
@@ -68,7 +72,7 @@ func TestWarmRecordsReadsTheLayersWithinItsCapsSmallestFirst(t *testing.T) {
 
 func TestWarmRecordsRereadsAChunkThatFailedBetweenCachedEnds(t *testing.T) {
 	t.Parallel()
-	w, b, svc := warmRecordsWorld(t, store.WithWarmChunkBlocks(2))
+	w, b, svc := warmRecordsWorld(t, nil, store.WithWarmChunkBlocks(2))
 	b.fail.Store(true)
 	if _, err := warmRecords(t, svc, store.WarmRecordLayerBytes, store.WarmRecordTotalBytes); err == nil {
 		t.Fatal("WarmRecords succeeded with a lost chunk")
@@ -84,7 +88,7 @@ func TestWarmRecordsRereadsAChunkThatFailedBetweenCachedEnds(t *testing.T) {
 
 func TestWarmRecordsDoesNotCountALayerThatEvicts(t *testing.T) {
 	t.Parallel()
-	_, _, svc := warmRecordsWorld(t, store.WithIndexCacheBytesForTest(small+2048))
+	_, _, svc := warmRecordsWorld(t, nil, store.WithIndexCacheBytesForTest(small+2048))
 	if got, err := warmRecords(t, svc, store.WarmRecordLayerBytes, store.WarmRecordTotalBytes); err != nil || got.Layers != 1 || got.Bytes != small {
 		t.Fatalf("WarmRecords = %+v, %v, want only the small layer", got, err)
 	}
