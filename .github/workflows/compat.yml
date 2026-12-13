@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - jj/**
+      - charts/motte-vfsd/values.yaml
       - cmd/motte-vfsd/**
       - internal/vfs/**
       - volume/**
@@ -65,13 +66,35 @@ jobs:
         run: |
           go mod download
           go build -o "$RUNNER_TEMP/testtime" go.majorcontext.com/tools/cmd/testtime
+      - name: Read the registrar pin
+        id: registrar
+        run: |
+          echo "version=$(sed -n 's/^  version: //p' charts/motte-vfsd/values.yaml)" >> "$GITHUB_OUTPUT"
+          echo "commit=$(sed -n 's/^  commit: //p' charts/motte-vfsd/values.yaml)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: registrarbin
+        with:
+          path: ~/registrar-bin
+          key: registrar-${{ runner.os }}-${{ runner.arch }}-${{ steps.registrar.outputs.version }}-${{ steps.registrar.outputs.commit }}
+      - name: Build the registrar of the chart pin
+        env:
+          VERSION: ${{ steps.registrar.outputs.version }}
+          COMMIT: ${{ steps.registrar.outputs.commit }}
+          HIT: ${{ steps.registrarbin.outputs.cache-hit }}
+        run: |
+          test -n "$VERSION" -a -n "$COMMIT"
+          if [ "$HIT" != true ] || [ ! -x "$HOME/registrar-bin/registrar" ]; then
+            git clone --quiet --depth 1 --branch "$VERSION" https://github.com/kubernetes-csi/node-driver-registrar "$RUNNER_TEMP/registrar-src"
+            test "$(git -C "$RUNNER_TEMP/registrar-src" rev-parse HEAD)" = "$COMMIT"
+            (cd "$RUNNER_TEMP/registrar-src" && go build -o "$HOME/registrar-bin/registrar" ./cmd/csi-node-driver-registrar)
+          fi
       - name: Run jj over the previous plugin
         run: |
           set -o pipefail
           asroot=(sudo env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" GOTOOLCHAIN=local GOPROXY=off GORACE=atexit_sleep_ms=0)
           "${asroot[@]}" go env GOROOT GOVERSION GOTOOLCHAIN
           "${asroot[@]}" sh -c 'ls "$(go env GOROOT)/src/testing"'
-          "${asroot[@]}" MOTTE_TEST_REQUIRE_COMPAT=1 MOTTE_TEST_JJ="$PWD/jj/target/release/jj" MOTTE_TEST_VFSD="$RUNNER_TEMP/motte-vfsd" MOTTE_TEST_PROMOTION_LOG="$RUNNER_TEMP/promotion.log" \
+          "${asroot[@]}" MOTTE_TEST_REQUIRE_COMPAT=1 MOTTE_TEST_JJ="$PWD/jj/target/release/jj" MOTTE_TEST_VFSD="$RUNNER_TEMP/motte-vfsd" MOTTE_TEST_REGISTRAR="$HOME/registrar-bin/registrar" MOTTE_TEST_PROMOTION_LOG="$RUNNER_TEMP/promotion.log" \
             go test -race -count=1 -p 1 -timeout 5m -json ./e2e/linux | "$RUNNER_TEMP/testtime"
       - name: Show the node cache promotions
         if: always()
