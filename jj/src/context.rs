@@ -547,6 +547,7 @@ impl CommandContext {
             0 => "ok",
             1 => "user_error",
             2 => "usage_error",
+            3 => "broken_pipe",
             255 => "internal_error",
             _ => "other",
         };
