@@ -90,6 +90,8 @@ pub struct State {
     pub walk_unrelated: bool,
     /// `walk` answers the start commit twice.
     pub walk_repeats: bool,
+    /// The `limit` of each `walk` request, in order.
+    pub walk_limits: Vec<u64>,
     /// Answers every error without a `code`, like a daemon that sends none.
     pub codeless: bool,
     /// The op whose next request takes effect and gets no answer: the connection closes.
@@ -141,6 +143,8 @@ pub struct State {
     pub hold_putbatch: bool,
     /// A `putop` waits, up to ten seconds, until a test clears this.
     pub hold_putop: bool,
+    /// A `walk` request waits, at most 10 s, until this is false again.
+    pub hold_walk: bool,
     /// Plays a daemon whose server refuses the small commit route: `commitsmall` answers `unknown_op`.
     pub small_refused: bool,
     /// Answers `commitsmall` with this code before it applies anything.
@@ -580,6 +584,7 @@ fn walk(st: &mut State, rq: &Value) -> Answer {
             return Ok(json!({"objects": [{"type": "commit", "data": B64.encode(data)}]}));
         }
     }
+    st.walk_limits.push(rq["limit"].as_u64().unwrap_or(1000));
     let limit = usize::try_from(rq["limit"].as_u64().unwrap_or(1000)).unwrap_or(1000);
     let mut queue = std::collections::VecDeque::from([start.to_owned()]);
     let (mut held, mut out) = (HashSet::new(), vec![]);
@@ -836,6 +841,11 @@ fn serve(conn: UnixStream, state: Arc<Mutex<State>>) {
         }
         if st.hold_gets > 0 && delayed && request["op"] == "get" {
             st = hold_get(&state, st);
+        }
+        if st.hold_walk && request["op"] == "walk" {
+            drop(st);
+            hold_while(&state, |st| st.hold_walk);
+            st = state.lock().unwrap();
         }
         if st.hold_putops > 0 && request["op"] == "putop" {
             st = meet_putops(&state, st);

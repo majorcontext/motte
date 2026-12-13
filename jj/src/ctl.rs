@@ -327,6 +327,11 @@ pub trait ObjectStore: Send + Sync + Debug {
     fn walk(&self, _id: &gix::ObjectId, _limit: usize) -> StoreResult<Option<Vec<Vec<u8>>>> {
         Ok(None)
     }
+    /// A store of its own connections whose reads fail after `timeout`, for a read that only
+    /// speeds a command up. A store that cannot bound a read answers `None`.
+    fn bounded(&self, _timeout: std::time::Duration) -> Option<Arc<dyn ObjectStore>> {
+        None
+    }
     /// Reads the tree `id` and the trees below it in one round trip, breadth first, at most
     /// `max_size` bytes of tree objects (the root is always answered). A daemon without the op
     /// answers `None`; it may answer fewer trees than the tree holds.
@@ -619,6 +624,35 @@ fn op_name(line: &[u8]) -> &str {
     std::str::from_utf8(&rest[..end]).unwrap_or("")
 }
 
+struct Ended {
+    _done: std::sync::mpsc::Sender<()>,
+}
+
+/// Shuts the socket down at `until` unless the returned guard drops first, so that a daemon that
+/// answers a byte at a time cannot hold the exchange past its deadline.
+fn end_at(sock: &UnixStream, until: std::time::Instant) -> Ended {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    if let Ok(sock) = sock.try_clone() {
+        std::thread::spawn(move || {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if rx.recv_timeout(left) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+            }
+        });
+    }
+    Ended { _done: tx }
+}
+
+thread_local! {
+    static LOCAL_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last `get` on this thread answered from the command's own held or kept objects,
+/// with no request to the daemon.
+pub fn take_local_read() -> bool {
+    LOCAL_READ.replace(false)
+}
+
 /// Client for the daemon control socket.
 #[derive(Debug)]
 pub struct CtlClient {
@@ -629,6 +663,7 @@ pub struct CtlClient {
     no_batch: AtomicBool,
     has_sent: std::sync::atomic::AtomicUsize,
     read_timeout: Option<std::time::Duration>,
+    quiet: Option<std::time::Instant>,
     identity: std::sync::OnceLock<Identity>,
 }
 
@@ -766,6 +801,7 @@ impl CtlClient {
             no_batch: AtomicBool::new(false),
             has_sent: std::sync::atomic::AtomicUsize::new(0),
             read_timeout: None,
+            quiet: None,
             identity: std::sync::OnceLock::new(),
         }
     }
@@ -793,6 +829,16 @@ impl CtlClient {
 
     pub fn has_requests(&self) -> usize {
         self.has_sent.load(Ordering::Relaxed)
+    }
+
+    /// A client for one read that only speeds a command up. It dials with a deadline, skips the
+    /// identity check, sends once, ends the exchange at the deadline whatever the daemon does,
+    /// and has no part in the keep state of the command: a failure of it drops nothing.
+    pub fn quiet_peer(&self, timeout: std::time::Duration) -> Self {
+        Self {
+            quiet: Some(std::time::Instant::now() + timeout),
+            ..Self::speculative_in(self.ctx.clone(), self.path.clone(), timeout)
+        }
     }
 
     pub fn speculative_peer(&self, timeout: std::time::Duration) -> Self {
@@ -833,7 +879,7 @@ impl CtlClient {
     }
 
     fn instance(&self) -> Option<crate::keep::Instance> {
-        if !crate::keep::enabled() {
+        if self.quiet.is_some() || !crate::keep::enabled() {
             return None;
         }
         match self.binding()?.daemon {
@@ -905,6 +951,10 @@ impl CtlClient {
     }
 
     fn connect(&self) -> StoreResult<Conn> {
+        if let Some(until) = self.quiet {
+            self.check_live()?;
+            return self.wrap(self.dial_by(until)?);
+        }
         if !crate::keep::enabled() {
             return self.dial();
         }
@@ -1112,6 +1162,7 @@ impl CtlClient {
     }
 
     fn call_once(&self, conn: &mut Conn, line: &[u8]) -> StoreResult<Value> {
+        let _end = self.quiet.map(|until| end_at(&conn.w, until));
         conn.w.write_all(line).map_err(|e| self.io_err(e))?;
         self.ctx.count_request(op_name(line));
         let mut buf = String::new();
@@ -1139,7 +1190,11 @@ impl CtlClient {
     fn exchange(&self, req: &Request) -> StoreResult<Value> {
         let line = self.encode(req);
         let _step = self.ctx.step("daemon", op_name(&line));
-        let tries = if req.is_idempotent() { 2 } else { 1 };
+        let tries = if req.is_idempotent() && self.quiet.is_none() {
+            2
+        } else {
+            1
+        };
         let mut last = None;
         let mut sent = false;
         for _ in 0..tries {
@@ -1722,6 +1777,9 @@ fn not_overlay(e: StoreError) -> StoreError {
 }
 
 impl ObjectStore for CtlClient {
+    fn bounded(&self, timeout: std::time::Duration) -> Option<Arc<dyn ObjectStore>> {
+        Some(Arc::new(self.quiet_peer(timeout)))
+    }
     fn command_context(&self) -> Option<Arc<crate::context::CommandContext>> {
         Some(self.ctx.clone())
     }
@@ -1887,6 +1945,7 @@ impl ObjectStore for CtlClient {
     }
 
     fn get(&self, id: &gix::ObjectId) -> StoreResult<(Kind, Vec<u8>)> {
+        LOCAL_READ.set(false);
         self.validated((|| {
             let held = self
                 .ctx
@@ -1903,6 +1962,7 @@ impl ObjectStore for CtlClient {
                         .map(|(_, k, d)| (*k, d.clone()))
                 });
             if let Some(found) = held {
+                LOCAL_READ.set(true);
                 return Ok(found);
             }
             let instance = self
@@ -1914,6 +1974,7 @@ impl ObjectStore for CtlClient {
                 let found = crate::keep::object(i, id);
                 self.ctx.count_keep(found.is_some());
                 if let Some(found) = found {
+                    LOCAL_READ.set(true);
                     return Ok(found);
                 }
             }

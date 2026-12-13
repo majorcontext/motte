@@ -421,6 +421,84 @@ fn the_span_of_a_command_carries_its_outcome_class_and_the_version() {
     }
 }
 
+fn chain_workspace(f: &common::Fixture, len: u32) -> common::Workspace {
+    use jj_lib::backend::{Backend as _, CommitId};
+    use jj_lib::object_id::ObjectId as _;
+    let files = [("a", "1")].into();
+    let tree = f.tree(&files);
+    let mut tip = f.backend.root_commit_id().clone();
+    for seed in 1..=len {
+        tip = CommitId::try_from_hex(f.commit_on(&[tip], tree.clone(), seed)).unwrap();
+    }
+    f.daemon.state.lock().unwrap().base_tree = tree.hex();
+    let mount = f.dir.path().join("mount");
+    let jj_root = f.dir.path().join("jjroot");
+    std::fs::create_dir(&mount).unwrap();
+    common::write_tree(&mount, &files);
+    let sock = f.daemon.path();
+    let args = [
+        "motte",
+        "init",
+        "--sock",
+        sock.to_str().unwrap(),
+        "--commit",
+        &tip.hex(),
+        "--jj-root",
+        jj_root.to_str().unwrap(),
+    ];
+    f.jj(&mount, &args);
+    common::Workspace {
+        mount,
+        jj_root,
+        commit: tip.hex(),
+    }
+}
+
+fn cold_log(f: &common::Fixture, len: u32) -> (String, usize, usize) {
+    let ws = chain_workspace(f, len);
+    let before = f.daemon.state.lock().unwrap().log.len();
+    let args = ["log", "--no-graph", "-r", "description(glob:\"commit 1*\")"];
+    let text = f.jj_env(&ws.mount, &args, &[("MOTTE_JJ_KEEP", "off")]);
+    let ops = f.daemon.state.lock().unwrap().log[before..].to_vec();
+    let count = |op: &str| ops.iter().filter(|o| *o == op).count();
+    (text, count("get"), count("walk"))
+}
+
+#[test]
+fn a_revset_over_a_long_cold_history_reads_its_commits_with_a_few_walks() {
+    let walking = common::Fixture::with(common::FakeDaemon::full());
+    walking.daemon.state.lock().unwrap().read_delay_ms = 5;
+    let (text, gets, walks) = cold_log(&walking, 300);
+    let serial = common::Fixture::with(common::FakeDaemon::full());
+    {
+        let mut st = serial.daemon.state.lock().unwrap();
+        st.read_delay_ms = 5;
+        st.unsupported.insert("walk".into());
+    }
+    let (want, serial_gets, _) = cold_log(&serial, 300);
+    assert!(text.contains("commit 199"), "{text}");
+    assert_eq!(text, want);
+    assert!(
+        gets < 60 && (3..=6).contains(&walks) && serial_gets > 250,
+        "{gets} gets and {walks} walks, against {serial_gets} gets without the walk"
+    );
+}
+
+#[test]
+fn each_walk_of_a_chain_that_is_read_through_asks_for_twice_the_commits_of_the_one_before() {
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    let ws = chain_workspace(&f, 300);
+    {
+        let mut st = f.daemon.state.lock().unwrap();
+        st.read_delay_ms = 5;
+        st.walk_limits.clear();
+    }
+    let args = ["log", "--no-graph", "-r", "description(glob:\"commit 1*\")"];
+    f.jj_env(&ws.mount, &args, &[("MOTTE_JJ_KEEP", "off")]);
+    let limits = f.daemon.state.lock().unwrap().walk_limits.clone();
+    assert_eq!(limits[..3], [32, 64, 128], "{limits:?}");
+}
+
 struct Seen {
     ok: bool,
     attrs: std::collections::BTreeMap<String, String>,
@@ -691,4 +769,28 @@ fn a_command_that_walks_the_history_counts_its_walk_requests() {
         "{attrs:?}"
     );
     assert_counts_match_the_log(&attrs, &ops);
+}
+
+#[test]
+fn a_walk_that_the_daemon_withholds_does_not_hold_a_read_of_a_cold_history() {
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    let ws = chain_workspace(&f, 60);
+    {
+        let mut st = f.daemon.state.lock().unwrap();
+        st.hold_walk = true;
+        st.read_delay_ms = 5;
+    }
+    let started = std::time::Instant::now();
+    let Seen { ok, attrs, ops } = span_of(
+        &f,
+        &ws,
+        &["log", "--no-graph", "-r", "description(glob:\"nomatch*\")"],
+        &[("MOTTE_JJ_KEEP", "off")],
+    );
+    assert!(ok, "{attrs:?}");
+    assert!(ops.iter().filter(|o| *o == "get").count() >= 50);
+    let took = started.elapsed();
+    f.daemon.state.lock().unwrap().hold_walk = false;
+    assert!(ops.iter().any(|o| o == "walk"), "{ops:?}");
+    assert!(took < std::time::Duration::from_secs(6), "{took:?}");
 }

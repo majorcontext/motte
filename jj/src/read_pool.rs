@@ -19,6 +19,7 @@ struct Job {
     id: gix::ObjectId,
     kind: Kind,
     tx: oneshot::Sender<Answer>,
+    local: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -61,15 +62,24 @@ impl ReadPool {
     }
 
     pub fn submit(&self, id: gix::ObjectId, kind: Kind) -> oneshot::Receiver<Answer> {
+        self.submit_sourced(id, kind).0
+    }
+
+    pub fn submit_sourced(
+        &self,
+        id: gix::ObjectId,
+        kind: Kind,
+    ) -> (oneshot::Receiver<Answer>, Arc<AtomicBool>) {
         let (tx, rx) = oneshot::channel();
-        self.shared
-            .queue
-            .lock()
-            .unwrap()
-            .jobs
-            .push(Job { id, kind, tx });
+        let local = Arc::new(AtomicBool::new(false));
+        self.shared.queue.lock().unwrap().jobs.push(Job {
+            id,
+            kind,
+            tx,
+            local: local.clone(),
+        });
         self.shared.wake.notify_one();
-        rx
+        (rx, local)
     }
 }
 
@@ -136,7 +146,7 @@ fn read_blobs(shared: &Shared, store: &dyn ObjectStore, jobs: Vec<Job>) {
 fn read_each(shared: &Shared, store: &dyn ObjectStore, jobs: Vec<Job>) {
     if jobs.len() <= 1 {
         for job in jobs.into_iter().filter(|_| !shared.stopped()) {
-            let _ = job.tx.send(store.get(&job.id));
+            answer(job, store);
         }
         return;
     }
@@ -154,10 +164,17 @@ fn read_each(shared: &Shared, store: &dyn ObjectStore, jobs: Vec<Job>) {
                         if shared.stopped() {
                             return;
                         }
-                        let _ = job.tx.send(store.get(&job.id));
+                        answer(job, store);
                     }
                 },
             ));
         }
     });
+}
+
+fn answer(job: Job, store: &dyn ObjectStore) {
+    let got = store.get(&job.id);
+    job.local
+        .store(crate::ctl::take_local_read(), Ordering::Release);
+    let _ = job.tx.send(got);
 }

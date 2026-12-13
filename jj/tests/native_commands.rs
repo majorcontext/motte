@@ -969,7 +969,10 @@ fn a_fresh_init_reads_the_history_for_its_shallow_roots_in_one_walk() {
         .unsupported
         .insert("walk".into());
     init_over_a_chain(&serial, LENGTH);
-    assert_eq!(walking.daemon.ops("walk"), 1);
+    assert_eq!(
+        walking.daemon.state.lock().unwrap().walk_limits.first(),
+        Some(&1000)
+    );
     let (with, without) = (walking.daemon.ops("get"), serial.daemon.ops("get"));
     assert!(
         with + u64::from(LENGTH) / 2 <= without,

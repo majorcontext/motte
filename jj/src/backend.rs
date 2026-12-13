@@ -194,6 +194,7 @@ pub struct NativeBackend {
     bulk_trees: Mutex<BulkTrees>,
     cold_trees: Mutex<ColdTrees>,
     commit_cache: Mutex<clru::CLruCache<CommitId, Commit>>,
+    cold_commits: Arc<Mutex<ColdCommits>>,
     reads: std::sync::OnceLock<ReadPool>,
     path_reads: AtomicUsize,
     path_singles: AtomicUsize,
@@ -294,6 +295,44 @@ struct ColdTrees {
     asked: HashSet<TreeId>,
 }
 
+/// A walk reads commits that the command may not need, so the first one is small and only a walk that the chain used up
+/// and that came back full is followed by a larger one.
+const COLD_CHAIN: usize = 4;
+const WALK_FIRST: usize = 32;
+const WALK_MOST: usize = 1000;
+const WALKS_AT_ONCE: usize = 4;
+static WALKS_OUT: AtomicUsize = AtomicUsize::new(0);
+const WALK_BYTES: usize = 8 << 20;
+const WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+struct ColdCommits {
+    expect: HashSet<CommitId>,
+    streak: usize,
+    limit: usize,
+    walking: bool,
+    off: bool,
+    chain: u64,
+    got: usize,
+    used: usize,
+    walked: HashMap<CommitId, Vec<u8>>,
+}
+
+impl Default for ColdCommits {
+    fn default() -> Self {
+        Self {
+            expect: HashSet::new(),
+            streak: 0,
+            limit: WALK_FIRST,
+            walking: false,
+            off: false,
+            chain: 0,
+            got: 0,
+            used: 0,
+            walked: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct BulkTrees {
     objects: HashMap<gix::ObjectId, Vec<u8>>,
@@ -302,6 +341,59 @@ struct BulkTrees {
 
 fn cache_cap(n: usize) -> std::num::NonZeroUsize {
     std::num::NonZeroUsize::new(n).unwrap()
+}
+
+fn cold_step(expected: bool, streak: usize, local: bool) -> (usize, bool) {
+    if local {
+        return (0, false);
+    }
+    let streak = if expected { streak + 1 } else { 1 };
+    (streak, streak >= COLD_CHAIN)
+}
+
+struct WalkSlot;
+
+impl Drop for WalkSlot {
+    fn drop(&mut self) {
+        WALKS_OUT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn walk_ahead(
+    store: &dyn ObjectStore,
+    state: &Mutex<ColdCommits>,
+    oid: &gix::ObjectId,
+    limit: usize,
+    chain: u64,
+) {
+    let raws = match store.walk(oid, limit) {
+        Ok(Some(raws)) => raws,
+        _ => {
+            let mut cold = state.lock().unwrap();
+            cold.off = true;
+            cold.walking = false;
+            return;
+        }
+    };
+    let mut commits = Vec::with_capacity(raws.len().min(COMMIT_CACHE / 2));
+    let mut bytes = 0;
+    for raw in raws.into_iter().take(COMMIT_CACHE / 2) {
+        bytes += raw.len();
+        if bytes > WALK_BYTES {
+            break;
+        }
+        let id = CommitId::from_bytes(crate::ctl::hash_object(Kind::Commit, &raw).as_bytes());
+        commits.push((id, raw));
+    }
+    let full = commits.len() >= limit;
+    let mut cold = state.lock().unwrap();
+    cold.walking = false;
+    if cold.chain != chain {
+        return;
+    }
+    cold.got = if full { commits.len() - 1 } else { 0 };
+    cold.used = 0;
+    cold.walked = commits.into_iter().collect();
 }
 
 impl NativeBackend {
@@ -337,6 +429,7 @@ impl NativeBackend {
             bulk_trees: Mutex::new(BulkTrees::default()),
             cold_trees: Mutex::new(ColdTrees::default()),
             commit_cache: Mutex::new(clru::CLruCache::new(cache_cap(COMMIT_CACHE))),
+            cold_commits: Arc::new(Mutex::new(ColdCommits::default())),
             reads: std::sync::OnceLock::new(),
             path_reads: AtomicUsize::new(0),
             path_singles: AtomicUsize::new(0),
@@ -545,21 +638,29 @@ impl NativeBackend {
         id: &(impl jj_lib::object_id::ObjectId + Sync),
         want: Kind,
     ) -> BackendResult<Vec<u8>> {
+        Ok(self.get_object_sourced(id, want).await?.0)
+    }
+
+    async fn get_object_sourced(
+        &self,
+        id: &(impl jj_lib::object_id::ObjectId + Sync),
+        want: Kind,
+    ) -> BackendResult<(Vec<u8>, bool)> {
         let oid = self.oid(id)?;
         if want == Kind::Blob
             && let Some(data) = self.prefetched.lock().unwrap().remove(&oid)
         {
-            return Ok(data);
+            return Ok((data, false));
         }
         if want == Kind::Tree
             && let Some(data) = self.take_bulk_tree(&oid)
         {
-            return Ok(data);
+            return Ok((data, false));
         }
-        let rx = self
+        let (rx, local) = self
             .reads
             .get_or_init(|| ReadPool::start(self.store.clone()))
-            .submit(oid, want);
+            .submit_sourced(oid, want);
         let (kind, data) = rx
             .await
             .map_err(|e| to_read_err(e, &id.object_type(), id.hex()))?
@@ -571,7 +672,7 @@ impl NativeBackend {
                 id.hex(),
             ));
         }
-        Ok(data)
+        Ok((data, local.load(Ordering::Acquire)))
     }
 
     fn put(
@@ -725,6 +826,67 @@ impl NativeBackend {
                     .or_insert_with(|| id.clone());
             }
         }
+    }
+
+    fn take_walked(&self, id: &CommitId) -> Option<Vec<u8>> {
+        let mut cold = self.cold_commits.lock().unwrap();
+        let data = cold.walked.remove(id)?;
+        cold.used += 1;
+        Some(data)
+    }
+
+    fn note_read(&self, id: &CommitId, commit: &Commit, local: bool, walked: bool) {
+        let (limit, chain, slot) = {
+            let mut cold = self.cold_commits.lock().unwrap();
+            let expected = cold.expect.contains(id);
+            let (streak, walk) = cold_step(expected, cold.streak, local);
+            if !expected || streak == 0 {
+                cold.chain += 1;
+                cold.limit = WALK_FIRST;
+                cold.got = 0;
+                cold.used = 0;
+                cold.walked.clear();
+            }
+            cold.streak = streak;
+            cold.expect = if streak == 0 {
+                HashSet::new()
+            } else {
+                commit.parents.iter().cloned().collect()
+            };
+            let ahead = cold.expect.iter().any(|p| cold.walked.contains_key(p));
+            if !ahead {
+                cold.walked.clear();
+            }
+            if !walk || walked || ahead || cold.walking || cold.off {
+                return;
+            }
+            if cold.got > 0 && cold.used * 2 >= cold.got {
+                cold.limit = (cold.limit * 2).min(WALK_MOST);
+            }
+            cold.got = 0;
+            if WALKS_OUT.fetch_add(1, Ordering::AcqRel) >= WALKS_AT_ONCE {
+                WALKS_OUT.fetch_sub(1, Ordering::AcqRel);
+                return;
+            }
+            cold.walking = true;
+            (cold.limit, cold.chain, WalkSlot)
+        };
+        let Ok(oid) = self.oid(id) else {
+            self.cold_commits.lock().unwrap().walking = false;
+            return;
+        };
+        let Some(store) = self.store.bounded(WALK_TIMEOUT) else {
+            self.cold_commits.lock().unwrap().walking = false;
+            return;
+        };
+        let state = self.cold_commits.clone();
+        std::thread::spawn(crate::context::bound_with(
+            self.store.command_context(),
+            move || {
+                let _slot = slot;
+                walk_ahead(store.as_ref(), &state, &oid, limit, chain)
+            },
+        ));
     }
 
     pub fn seed_commits<'a>(&self, commits: impl IntoIterator<Item = (&'a CommitId, &'a [u8])>) {
@@ -1191,8 +1353,19 @@ impl Backend for NativeBackend {
         if let Some(c) = self.commit_cache.lock().unwrap().get(id) {
             return Ok(c.clone());
         }
-        let data = self.get_object_async(id, Kind::Commit).await?;
+        if let Some(data) = self.take_walked(id)
+            && let Ok(commit) = self.commit_from_data(id, &data)
+        {
+            self.note_read(id, &commit, false, true);
+            self.commit_cache
+                .lock()
+                .unwrap()
+                .put(id.clone(), commit.clone());
+            return Ok(commit);
+        }
+        let (data, local) = self.get_object_sourced(id, Kind::Commit).await?;
         let commit = self.commit_from_data(id, &data)?;
+        self.note_read(id, &commit, local, false);
         self.commit_cache
             .lock()
             .unwrap()
@@ -1303,5 +1476,17 @@ impl Backend for NativeBackend {
         _keep_newer: std::time::SystemTime,
     ) -> BackendResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cold_step;
+
+    #[test]
+    fn a_kept_answer_ends_the_streak_and_a_daemon_read_counts() {
+        assert_eq!(cold_step(true, 3, true), (0, false));
+        assert_eq!(cold_step(true, 3, false), (4, true));
+        assert_eq!(cold_step(false, 3, false), (1, false));
     }
 }
