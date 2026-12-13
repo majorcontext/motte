@@ -376,6 +376,27 @@ fn the_spans_carry_the_stages_of_the_command_and_the_snapshot_and_the_barrier_ch
     );
 }
 
+#[test]
+fn a_command_whose_reader_closed_its_pipe_has_the_outcome_broken_pipe() {
+    let f = common::Fixture::with(common::FakeDaemon::full());
+    let ws = f.workspace(&[("a", "1")].into(), &[]);
+    let (url, posts) = common::collector();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut cmd = f.command(
+        &ws.mount,
+        &["log"],
+        &[("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str())],
+    );
+    let mut child = cmd.stdout(writer).spawn().unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(3));
+    let post = posts
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    let attrs = common::span_attrs(&post, "jj.command").unwrap();
+    assert_eq!(attrs["outcome"], "broken_pipe");
+}
+
 /// Catches a span that cannot tell a failed command from a good one, or a release from another,
 /// so the error rate of a release cannot be read.
 #[test]
