@@ -93,7 +93,7 @@ fn position(log: &[String], ops: &[&str], last: bool) -> usize {
 }
 
 #[test]
-fn a_native_push_probes_the_claim_around_its_checks_and_swaps_last() {
+fn a_native_push_probes_the_claim_once_after_its_checks_and_swaps_last() {
     let f = Fixture::with(FakeDaemon::full());
     let ws = native(&f);
     let commit = bookmark(&f, &ws, "feature", "one");
@@ -103,15 +103,17 @@ fn a_native_push_probes_the_claim_around_its_checks_and_swaps_last() {
     let log = ops(&f);
     let swap = position(&log, &["swapref"], false);
     let before = &log[..swap];
-    let (first_probe, read) = (
-        position(before, &["opheads"], false),
-        position(before, &["refs"], false),
-    );
+    let read = position(before, &["refs"], false);
     let checked = position(before, &["has", "get", "getbatch"], true);
-    let second_probe = position(before, &["opheads"], true);
+    let probe = position(before, &["opheads"], true);
     assert!(
-        first_probe < read && read < checked && checked < second_probe && second_probe < swap,
-        "a swap that does not come last, after both claim probes and the object checks: {log:?}"
+        read < checked && checked < probe && probe < swap,
+        "a swap that does not come last, after the claim probe and the object checks: {log:?}"
+    );
+    assert_eq!(
+        before.iter().filter(|o| *o == "opheads").count(),
+        2,
+        "the load read and one claim probe before the swap: {log:?}"
     );
     let st = f.daemon.state.lock().unwrap();
     assert_eq!(st.refs["feature"].0, commit, "the ref is at the bookmark");

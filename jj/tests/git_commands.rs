@@ -1068,3 +1068,37 @@ fn the_span_of_a_git_push_carries_its_stages_and_counts() {
         );
     }
 }
+
+#[test]
+fn a_git_push_reads_the_op_heads_at_load_and_before_the_send_and_swaps_them_once() {
+    let s = Setup::new();
+    s.bookmark("feature", "one");
+    let before = s.f.daemon.ops("opheads");
+    let (ok, text) = s.jj(&["motte", "push", "-b", "feature"]);
+    assert!(ok, "{text}");
+    assert_eq!(
+        s.f.daemon.ops("opheads") - before,
+        3,
+        "the load read, the claim probe before the send and the swap"
+    );
+}
+
+#[test]
+fn a_git_push_of_a_bookmark_origin_holds_but_does_not_track_stops_when_its_claim_is_lost() {
+    let s = Setup::new();
+    s.bookmark("feature", "one");
+    assert!(s.jj(&["motte", "push", "-b", "feature"]).0);
+    assert!(s.jj(&["bookmark", "untrack", "feature@origin"]).0);
+    {
+        let mut st = s.f.daemon.state.lock().unwrap();
+        st.log.clear();
+        st.fail_after = Some(("get".into(), "opheads".into(), "vcs_claim_lost".into()));
+    }
+    let (ok, text) = s.jj(&["motte", "push", "-b", "feature"]);
+    assert!(!ok && text.contains("lost its claim"), "{text}");
+    let log = s.f.daemon.state.lock().unwrap().log.clone();
+    assert!(
+        !log.iter().any(|o| o == "putop" || o == "commitsmall"),
+        "a push without its claim recorded: {log:?}"
+    );
+}

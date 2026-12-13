@@ -206,8 +206,8 @@ async fn push(ui: &mut Ui, helper: &CommandHelper, args: &PushArgs) -> Result<()
     git_push(ui, helper, &mut ws, &names).await
 }
 
-/// Pushes to a git origin. The claim is probed before and after the objects reach the transport
-/// repo, so a writer that lost its claim sends nothing.
+/// Pushes to a git origin. The claim is probed after the objects reach the transport repo and
+/// before the send or the record, so a writer whose lost claim shows before the send sends nothing.
 async fn git_push(
     ui: &mut Ui,
     helper: &CommandHelper,
@@ -239,7 +239,6 @@ async fn git_push(
     note("commits", plan.commits.len() as i64);
 
     stage("remote_start");
-    claim(&ctl, "pushed")?;
     let origin_branch = repo_config::origin_branch(helper.settings());
     let mut asked = names.to_vec();
     asked.extend(origin_branch.clone());
@@ -256,6 +255,7 @@ async fn git_push(
         .filter(|t| remote.tips.get(&t.name) != Some(&t.id.hex()))
         .collect();
     if pending.is_empty() {
+        claim(&ctl, "pushed")?;
         return record(ui, ws, &targets, true).await;
     }
     let mut branches: Vec<String> = names

@@ -42,7 +42,6 @@ pub async fn push(
     note("commits", commits.len() as i64);
 
     stage("check_start");
-    push::claim(&ctl, "pushed")?;
     let mut stored = vec![];
     for t in &targets {
         stored.push(read_ref(&ctl, &t.name, "pushed")?);
