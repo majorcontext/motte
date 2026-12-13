@@ -33,11 +33,21 @@ var errNotReady = errors.New("not ready")
 // writeReadyFile records the process id of the plugin at its ready point. It lies in the file system of the container,
 // which a new container starts with empty, so no state of an earlier plugin can pass for this one.
 func writeReadyFile(path string) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), ".motte-vfsd-ready-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	_, err = f.WriteString(strconv.Itoa(os.Getpid()))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return err
 }
 
 // runCSIReady is the readiness probe of the plugin pod. It passes only when the process that answers at the handoff

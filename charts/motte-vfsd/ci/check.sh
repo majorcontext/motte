@@ -30,6 +30,8 @@ fails 'takeover.registrarLabel is empty' --set takeover.standaloneRegistrar=true
 fails 'is a key of nodeSelector:' --set takeover.standaloneRegistrar=true --set takeover.registrarLabel=kubernetes.io/os
 fails 'is a key of nodeSelectorExpressions' --set takeover.standaloneRegistrar=true --set takeover.registrarLabel=zone --set 'nodeSelectorExpressions[0].key=zone' --set 'nodeSelectorExpressions[0].operator=Exists'
 fails 'extraEnv may not set MOTTE_POD_UID' --set 'extraEnv[0].name=MOTTE_POD_UID' --set 'extraEnv[0].value=x'
-fails 'stateDir may not be / or /run' --set takeover.serve=true --set stateDir=/run
-fails 'stateDir may not be / or /run' --set takeover.serve=true --set stateDir=/
+fails 'stateDir may not be /, /run' --set takeover.serve=true --set stateDir=/run
+fails 'stateDir may not be /, /run' --set takeover.serve=true --set stateDir=/
+fails 'stateDir may not be /, /run' --set takeover.serve=true --set stateDir=/var/run
+fails 'stateDir may not be /, /run' --set takeover.serve=true --set stateDir=/var/run/motte
 exit $status

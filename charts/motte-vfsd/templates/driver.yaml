@@ -17,7 +17,7 @@
 {{- if not (or $sidecar $standalone) }}{{ fail "takeover.registrarSidecar=false needs takeover.standaloneRegistrar: no node would have a registrar" }}{{ end -}}
 {{- if and $rolling (not (and $serve $standalone $allNodes (not $sidecar))) }}{{ fail "takeover.rollingUpdate needs takeover.serve, takeover.standaloneRegistrar, takeover.registrarAllNodes and takeover.registrarSidecar=false: the surge pod needs a handoff server to take over from, and a registrar on every node that is no sidecar" }}{{ end -}}
 {{- $stateClean := trimSuffix "/" (.Values.stateDir | toString) -}}
-{{- if and .Values.takeover.serve (or (eq $stateClean "") (eq $stateClean "/run") (eq $stateClean "/run/motte-vfsd.ready")) }}{{ fail "stateDir may not be / or /run or the ready file: the ready file lies in the file system of the container, and a state volume over it would share it between the old and the new pod" }}{{ end -}}
+{{- if and .Values.takeover.serve (or (eq $stateClean "") (eq $stateClean "/run") (eq $stateClean "/var/run") (hasPrefix "/var/run/" $stateClean) (eq $stateClean "/run/motte-vfsd.ready")) }}{{ fail "stateDir may not be /, /run, /var/run or a path below /var/run, or the ready file: the ready file lies in the file system of the container, and a state volume over it would share it between the old and the new pod" }}{{ end -}}
 {{- if and $standalone (not $allNodes) }}
 {{- if not .Values.takeover.registrarLabel }}{{ fail "takeover.registrarLabel is empty: set it, or set takeover.registrarAllNodes" }}{{ end -}}
 {{- if hasKey .Values.nodeSelector .Values.takeover.registrarLabel }}{{ fail "takeover.registrarLabel is a key of nodeSelector: the label would select nothing new" }}{{ end -}}

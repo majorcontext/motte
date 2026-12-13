@@ -57,6 +57,9 @@ func runCSI(ctx context.Context, args []string) error {
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
+	if err := checkTakeoverArch(*takeover); err != nil {
+		return err
+	}
 	if *handoffSock != "" && !*takeover {
 		return errors.New("-handoff-socket needs -takeover")
 	}

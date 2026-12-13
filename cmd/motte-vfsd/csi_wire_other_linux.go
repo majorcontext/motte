@@ -28,9 +28,16 @@ type csiTakeoverWire struct {
 
 var errTakeoverArch = errors.New("the plugin takeover needs linux on amd64 or arm64")
 
+func checkTakeoverArch(takeover bool) error {
+	if takeover {
+		return errTakeoverArch
+	}
+	return nil
+}
+
 func wireCSITakeover(_ context.Context, e csiTakeoverEnv) (*csiTakeoverWire, error) {
-	if e.takeover {
-		return nil, errTakeoverArch
+	if err := checkTakeoverArch(e.takeover); err != nil {
+		return nil, err
 	}
 	return &csiTakeoverWire{request: func(context.Context, *boundOwner) (bool, error) { return false, errTakeoverArch }}, nil
 }

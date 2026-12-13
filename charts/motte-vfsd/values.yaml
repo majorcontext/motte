@@ -27,7 +27,7 @@ takeover:
   # the state directory change: nothing else of the node reaches stateDir by path.
   serve: false
   # With serve the plugin also starts with --ready-file=/run/motte-vfsd.ready for the readiness probe; the chart and the image
-  # ship from the same tag, so the binary knows the flag. stateDir may not be / or /run.
+  # ship from the same tag, so the binary knows the flag. stateDir may not be /, /run, /var/run or below /var/run.
   # registrarSidecar keeps the registrar as a container of the plugin pod. It turns off last on the way forward and on first
   # on the way back; the render fails with it off and standaloneRegistrar off.
   registrarSidecar: true

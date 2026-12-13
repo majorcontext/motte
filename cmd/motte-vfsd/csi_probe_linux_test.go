@@ -247,3 +247,23 @@ func TestLivenessFailsOnlyForTheOneStoppedPluginOfThisContainerWithEveryThreadSt
 		}
 	}
 }
+
+func TestTheReadyFileHoldsThePidAndLeavesNoTemporaryFileEvenBesideADirectoryOfTheOldTempName(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ready")
+	if err := os.Mkdir(path+".tmp", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReadyFile(path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != strconv.Itoa(os.Getpid()) {
+		t.Fatalf("ready file %q, %v", got, err)
+	}
+	left, _ := os.ReadDir(dir)
+	if len(left) != 2 {
+		t.Fatalf("the write left %d entries, want the file and the directory", len(left))
+	}
+}

@@ -74,3 +74,5 @@ func (w *csiTakeoverWire) stop() {
 		w.srv.stop()
 	}
 }
+
+func checkTakeoverArch(bool) error { return nil }
