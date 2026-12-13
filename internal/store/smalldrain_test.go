@@ -12,6 +12,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
 	"go.majorcontext.com/motte/internal/bucket"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/meta/smallstore"
@@ -411,6 +415,20 @@ func TestADrainOverlapsThePackAndTheOpWritesAndKeepsTheOldestBytesOfADuplicateKe
 	})
 }
 
+type holdFailedEnd struct {
+	sdktrace.SpanProcessor
+	gate chan struct{}
+}
+
+func (h *holdFailedEnd) OnStart(context.Context, sdktrace.ReadWriteSpan) {}
+func (h *holdFailedEnd) OnEnd(sp sdktrace.ReadOnlySpan) {
+	if sp.Status().Code == codes.Error {
+		<-h.gate
+	}
+}
+func (h *holdFailedEnd) Shutdown(context.Context) error   { return nil }
+func (h *holdFailedEnd) ForceFlush(context.Context) error { return nil }
+
 func TestADrainThatFailsRetiresNothingStartsNoWriteAfterTheFailureAndItsRetryFinishes(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
@@ -421,9 +439,11 @@ func TestADrainThatFailsRetiresNothingStartsNoWriteAfterTheFailureAndItsRetryFin
 	bad := &failOnce{Store: w.mem, suffix: fmt.Sprintf("%032x", 1)}
 	bad.armed.Store(true)
 	w.spy.Store = bad
-	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta))
+	slow := &holdFailedEnd{}
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta), store.WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(slow))))
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
+		slow.gate = make(chan struct{})
 		var ops atomic.Int64
 		first, rest := make(chan struct{}), make(chan struct{})
 		w.spy.hold = func(key string) chan struct{} {
@@ -448,6 +468,8 @@ func TestADrainThatFailsRetiresNothingStartsNoWriteAfterTheFailureAndItsRetryFin
 		close(first)
 		synctest.Wait()
 		close(rest)
+		synctest.Wait()
+		close(slow.gate)
 		err := <-done
 		if err == nil || !strings.Contains(err.Error(), "refused the write") {
 			t.Errorf("drain = %v, want the error of the failed write", err)
@@ -470,6 +492,62 @@ func TestADrainThatFailsRetiresNothingStartsNoWriteAfterTheFailureAndItsRetryFin
 		}
 		if got := opBytes(t, w, 1); got != "a" {
 			t.Errorf("duplicate key holds %q after the retry, want the bytes of the oldest body", got)
+		}
+	})
+}
+
+type firstOpFails struct {
+	bucket.Store
+	attempts atomic.Int64
+}
+
+func (f *firstOpFails) Create(ctx context.Context, key string, data []byte) (bool, error) {
+	if strings.Contains(key, "/operations/") && f.attempts.Add(1) == 1 {
+		return false, errors.New("the bucket refused the write")
+	}
+	return f.Store.Create(ctx, key, data)
+}
+
+type holdLaterStarts struct {
+	sdktrace.SpanProcessor
+	gate    chan struct{}
+	started atomic.Int64
+}
+
+func (h *holdLaterStarts) OnStart(_ context.Context, sp sdktrace.ReadWriteSpan) {
+	if strings.HasSuffix(sp.Name(), ".op") && h.started.Add(1) > 1 {
+		<-h.gate
+	}
+}
+func (h *holdLaterStarts) OnEnd(sdktrace.ReadOnlySpan)      {}
+func (h *holdLaterStarts) Shutdown(context.Context) error   { return nil }
+func (h *holdLaterStarts) ForceFlush(context.Context) error { return nil }
+
+func TestAnOpWhoseSpanStartsAfterAnotherOpFailedStartsNoWrite(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	if _, err := w.meta.Claim(t.Context(), "ws1", 1, "o1", repo.String()); err != nil {
+		t.Fatal(err)
+	}
+	commitOpBodies(t, w, 3, func(i int) int { return i + 1 })
+	bad := &firstOpFails{Store: w.mem}
+	w.spy.Store = bad
+	slow := &holdLaterStarts{}
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta), store.WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(slow))))
+	synctest.Test(t, func(t *testing.T) {
+		slow.gate = make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.Drain(t.Context(), repo, store.DrainLimits{Bodies: 3, Bytes: 1 << 20})
+			done <- err
+		}()
+		synctest.Wait()
+		close(slow.gate)
+		if err := <-done; err == nil || !strings.Contains(err.Error(), "refused the write") {
+			t.Errorf("drain = %v, want the error of the op that failed", err)
+		}
+		if n := bad.attempts.Load(); n != 1 {
+			t.Errorf("%d op writes started, want the one that failed and none after it", n)
 		}
 	})
 }
@@ -501,9 +579,11 @@ func TestAnOpThatFailsWhileThePackLookupWaitsLeavesNoPackWriteAndItsErrorIsTheOn
 	bad.armed.Store(true)
 	reads := &gatedReads{Store: bad}
 	w.spy.Store = reads
-	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta))
+	slow := &holdFailedEnd{}
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta), store.WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(slow))))
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
+		slow.gate = make(chan struct{})
 		gate := make(chan struct{})
 		reads.gate = gate
 		var packs atomic.Int64
@@ -520,6 +600,8 @@ func TestAnOpThatFailsWhileThePackLookupWaitsLeavesNoPackWriteAndItsErrorIsTheOn
 		}()
 		synctest.Wait()
 		close(gate)
+		synctest.Wait()
+		close(slow.gate)
 		err := <-done
 		if err == nil || !strings.Contains(err.Error(), "refused the write") {
 			t.Errorf("drain = %v, want the error of the op that failed", err)
@@ -570,5 +652,57 @@ func TestADrainKeepsTheKeysOfOpsApartByKindAndByWorkspace(t *testing.T) {
 	}
 	if n := w.spy.writes.Load(); n < 4 {
 		t.Errorf("%d bucket writes, want the pack and the three distinct op keys", n)
+	}
+}
+
+func TestADrainRecordsItsStageSpansUnderItsSpanWithStageAttributesAndBoundsTheOpSpans(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	if _, err := w.meta.Claim(t.Context(), "ws1", 1, "o1", repo.String()); err != nil {
+		t.Fatal(err)
+	}
+	commitOpBodies(t, w, drainedBodies, func(i int) int { return i + 1 })
+	spans := tracetest.NewInMemoryExporter()
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta), store.WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans))))
+	ctx, _ := store.WithStats(t.Context())
+	if _, err := svc.Drain(ctx, repo, store.DrainLimits{Bodies: drainedBodies, Bytes: 1 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	count := map[string]int{}
+	var parent tracetest.SpanStub
+	attrs := map[string]map[string]int64{}
+	for _, sp := range spans.GetSpans() {
+		count[sp.Name]++
+		if sp.Name == "vcs.small.drain" {
+			parent = sp
+		}
+		attrs[sp.Name] = map[string]int64{}
+		for _, kv := range sp.Attributes {
+			attrs[sp.Name][string(kv.Key)] = kv.Value.AsInt64()
+		}
+	}
+	for name, n := range map[string]int{"vcs.small.drain": 1, "vcs.small.drain.pack": 1, "vcs.small.drain.op": 8, "vcs.small.drain.verify": 1, "vcs.small.drain.retire": 1} {
+		if count[name] != n {
+			t.Errorf("%d %q spans, want %d", count[name], name, n)
+		}
+	}
+	for _, sp := range spans.GetSpans() {
+		if sp.Name == "vcs.small.drain" {
+			continue
+		}
+		if sp.Parent.SpanID() != parent.SpanContext.SpanID() {
+			t.Errorf("%q has the wrong parent", sp.Name)
+		}
+		for _, kv := range sp.Attributes {
+			if k := string(kv.Key); k == "objects" || k == "bytes" || k == "range_reads" || !strings.HasPrefix(k, "stage.") {
+				t.Errorf("%q has the attribute %q, want stage attributes only", sp.Name, k)
+			}
+		}
+	}
+	if got := attrs["vcs.small.drain.pack"]; got["stage.objects"] != drainedBodies || got["stage.written"] != drainedBodies || got["stage.bytes"] != 8*drainedBodies {
+		t.Errorf("pack attributes = %v, want %d objects, all written, %d bytes", got, drainedBodies, 8*drainedBodies)
+	}
+	if got := attrs["vcs.small.drain"]; got["stage.op_writes"] != drainedBodies || got["stage.op_bytes"] != drainedBodies {
+		t.Errorf("drain attributes = %v, want %d op writes of 1 byte", got, drainedBodies)
 	}
 }

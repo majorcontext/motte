@@ -82,6 +82,14 @@ func (s *Server) moveRef(ctx context.Context, c call, w refWrite) (meta.Ref, err
 			return meta.Ref{}, err
 		}
 	}
+	ctx, endSwap := store.StartSpan(ctx, "vcs.ref.swap")
+	ref, err := s.writeRef(ctx, c, w, num)
+	endSwap(err)
+	return ref, err
+}
+
+func (s *Server) writeRef(ctx context.Context, c call, w refWrite, num meta.Numbering) (meta.Ref, error) {
+	repo, scope := c.claims.Repo, c.claims.Scope
 	switch {
 	case w.ByCommit:
 		return s.index.UpdateRefNumbered(ctx, repo, w.Name, w.Old, w.New, scopeKind(scope), num)

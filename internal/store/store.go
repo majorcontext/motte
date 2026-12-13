@@ -387,7 +387,8 @@ func WithReadBudget(bytes int64) Option {
 	}
 }
 
-// WithTracerProvider makes the service record its slow read spans with tp, not with the global tracer provider.
+// WithTracerProvider makes the service record its slow read spans and the spans of a drain with tp, not with the global
+// tracer provider.
 func WithTracerProvider(tp trace.TracerProvider) Option {
 	return func(s *Service) { s.tracer = tp.Tracer("go.majorcontext.com/motte/internal/store") }
 }

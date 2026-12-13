@@ -224,6 +224,31 @@ func startSpan(ctx context.Context, name string, opts ...trace.SpanStartOption) 
 	}
 }
 
+// stageSpan starts a span of the drain with the tracer of the service. It records timing, status and the attributes that
+// the caller gives, and the read counters of the request only when withStats is set: a stage that runs beside other
+// work of the request would show reads that it did not make. The bool is false when no span records.
+func (s *Service) stageSpan(ctx context.Context, name string, withStats bool, attrs ...attribute.KeyValue) (context.Context, func(err error, attrs ...attribute.KeyValue), bool) {
+	if parent := trace.SpanFromContext(ctx); parent.SpanContext().IsValid() && !parent.IsRecording() {
+		return ctx, noSpan, false
+	}
+	ctx, sp := s.slowTracer().Start(ctx, name, trace.WithAttributes(attrs...))
+	if !sp.IsRecording() {
+		return ctx, noSpan, false
+	}
+	var st *Stats
+	if withStats {
+		st = statsFrom(ctx)
+	}
+	before := st.snap()
+	return ctx, func(err error, attrs ...attribute.KeyValue) {
+		if st != nil {
+			sp.SetAttributes(st.snap().since(before).attrs()...)
+		}
+		sp.SetAttributes(attrs...)
+		finishSpan(sp, err)
+	}, true
+}
+
 // Phases returns a function that ends a phase of the request of ctx: it records a child span named prefix and name
 // that runs from the end of the last phase, with what the request read from the store meanwhile. It returns nil when
 // the request is not traced.

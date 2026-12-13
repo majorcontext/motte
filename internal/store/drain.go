@@ -57,10 +57,39 @@ func (s *Service) Drain(ctx context.Context, repo Repo, lim DrainLimits) (DrainR
 		return DrainResult{Empty: err == nil}, err
 	}
 	start := time.Now()
-	ctx, end := StartSpan(ctx, "vcs.small.drain")
-	res, err := s.drainRounds(ctx, repo, lim)
-	end(err, attribute.String("trigger", lim.Trigger), attribute.Int("bodies", res.Bodies), attribute.Int("bytes", res.Bytes), attribute.Int64("duration_us", time.Since(start).Microseconds()))
+	ctx, end, on := s.stageSpan(ctx, "vcs.small.drain", true)
+	if !on {
+		return s.drainRounds(ctx, repo, lim)
+	}
+	stage := &drainStage{}
+	res, err := s.drainRounds(context.WithValue(ctx, drainStageKey{}, stage), repo, lim)
+	end(err, attribute.String("trigger", lim.Trigger), attribute.Int("bodies", res.Bodies), attribute.Int("bytes", res.Bytes), attribute.Int64("duration_us", time.Since(start).Microseconds()),
+		attribute.Int64("stage.op_writes", stage.ops.Load()), attribute.Int64("stage.op_bytes", stage.opBytes.Load()), attribute.Int64("stage.op_max_ms", stage.opMaxUs.Load()/1000))
 	return res, err
+}
+
+const drainOpSpans = 8
+
+type drainStageKey struct{}
+
+type drainStage struct {
+	spans, ops, opBytes, opMaxUs atomic.Int64
+}
+
+func drainStageFrom(ctx context.Context) *drainStage {
+	st, _ := ctx.Value(drainStageKey{}).(*drainStage)
+	return st
+}
+
+func (d *drainStage) opDone(n int, took time.Duration) {
+	d.ops.Add(1)
+	d.opBytes.Add(int64(n))
+	for us := took.Microseconds(); ; {
+		cur := d.opMaxUs.Load()
+		if us <= cur || d.opMaxUs.CompareAndSwap(cur, us) {
+			return
+		}
+	}
 }
 
 func (s *Service) drainRounds(ctx context.Context, repo Repo, lim DrainLimits) (DrainResult, error) {
@@ -165,10 +194,16 @@ func (s *Service) drainBodies(ctx context.Context, repo Repo, bodies []smallstor
 	if err := s.writeDrained(ctx, repo, shas, objs, ops); err != nil {
 		return 0, err
 	}
-	if err := s.verifyPacked(ctx, repo, shas, objs); err != nil {
+	vctx, endVerify, _ := s.stageSpan(ctx, "vcs.small.drain.verify", false, attribute.Int("stage.objects", len(shas)))
+	err := s.verifyPacked(vctx, repo, shas, objs)
+	endVerify(err)
+	if err != nil {
 		return 0, err
 	}
-	if err := s.small.SmallRetire(ctx, repo.String(), refs); err != nil {
+	rctx, endRetire, _ := s.stageSpan(ctx, "vcs.small.drain.retire", false, attribute.Int("stage.bodies", len(bodies)), attribute.Int("stage.bytes", total))
+	err = s.small.SmallRetire(rctx, repo.String(), refs)
+	endRetire(err)
+	if err != nil {
 		return 0, err
 	}
 	return total, nil
@@ -271,22 +306,54 @@ func (s *Service) writeDrained(ctx context.Context, repo Repo, shas []gitpack.SH
 	writes.SetLimit(drainWrites)
 	if len(shas) > 0 {
 		writes.Go(func() error {
-			pack.skipped, pack.err = s.drainPack(ctx, repo, shas, objs, admit)
-			if pack.err != nil {
+			pctx, endPack, on := s.stageSpan(ctx, "vcs.small.drain.pack", false)
+			wrote, err := s.drainPack(pctx, repo, shas, objs, admit)
+			pack.skipped, pack.err = wrote.skipped, err
+			if err != nil {
 				failed.Store(true)
+			}
+			if on {
+				size, wroteBytes := 0, 0
+				for _, o := range objs {
+					size += len(o.Data)
+				}
+				for _, o := range wrote.written {
+					wroteBytes += len(o.Data)
+				}
+				endPack(err, attribute.Int("stage.objects", len(shas)), attribute.Int("stage.bytes", size), attribute.Int("stage.written", len(wrote.written)), attribute.Int("stage.written_bytes", wroteBytes), attribute.Bool("stage.skipped", wrote.skipped))
 			}
 			return nil
 		})
 	}
+	stage := drainStageFrom(ctx)
 	for i, op := range ops {
 		writes.Go(func() error {
 			if !admit() {
 				results[i].skipped = true
 				return nil
 			}
-			if results[i].err = s.PutOpLive(ctx, op.ws, op.kind, op.id, op.data, live); results[i].err != nil {
+			octx, endOp := ctx, noSpan
+			if stage != nil && stage.spans.Add(1) <= drainOpSpans {
+				octx, endOp, _ = s.stageSpan(ctx, "vcs.small.drain.op", false, attribute.String("stage.kind", string(op.kind)), attribute.Int("stage.bytes", len(op.data)))
+			}
+			if !admit() {
+				results[i].skipped = true
+				endOp(nil, attribute.Bool("stage.skipped", true))
+				return nil
+			}
+			var start time.Time
+			if stage != nil {
+				start = time.Now()
+			}
+			err := s.PutOpLive(octx, op.ws, op.kind, op.id, op.data, live)
+			results[i].err = err
+			if err != nil {
 				failed.Store(true)
 			}
+			if stage != nil {
+				stage.opDone(len(op.data), time.Since(start))
+			}
+			endOp(err)
 			return nil
 		})
 	}
@@ -310,13 +377,18 @@ func (s *Service) writeDrained(ctx context.Context, repo Repo, shas []gitpack.SH
 	return errDrainStopped
 }
 
-func (s *Service) drainPack(ctx context.Context, repo Repo, shas []gitpack.SHA, objs map[gitpack.SHA]gitpack.Object, admit func() bool) (skipped bool, err error) {
+type packWrite struct {
+	skipped bool
+	written []gitpack.Object
+}
+
+func (s *Service) drainPack(ctx context.Context, repo Repo, shas []gitpack.SHA, objs map[gitpack.SHA]gitpack.Object, admit func() bool) (packWrite, error) {
 	if !admit() {
-		return true, nil
+		return packWrite{skipped: true}, nil
 	}
 	have, err := s.packOnlyHas(ctx, repo, shas)
 	if err != nil {
-		return false, err
+		return packWrite{}, err
 	}
 	var missing []gitpack.Object
 	for i, sha := range shas {
@@ -325,11 +397,14 @@ func (s *Service) drainPack(ctx context.Context, repo Repo, shas []gitpack.SHA, 
 		}
 	}
 	if len(missing) == 0 {
-		return false, nil
+		return packWrite{}, nil
 	}
 	if !admit() {
-		return true, nil
+		return packWrite{skipped: true}, nil
 	}
 	_, err = s.storeObjects(ctx, repo, missing)
-	return false, err
+	if err != nil {
+		return packWrite{}, err
+	}
+	return packWrite{written: missing}, nil
 }
