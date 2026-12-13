@@ -45,6 +45,15 @@ takeover:
   # its own container holds the handoff name and the node cache (the promotion), so the controller keeps the old pod
   # until then. The old pod turns not ready once its successor owns the name; that is expected.
   rollingUpdate: false
+  # livenessProbe adds the probe csi-live under rollingUpdate. It is off: a liveness kill ends every mount of the node, and
+  # the probe exists only for a plugin that a SIGSTOP stopped in every thread. Kubelet counts an exec that times out or
+  # cannot start as a failure too, so a node that is starved of CPU or has a busy runtime can restart a healthy plugin
+  # after failureThreshold periods in a row. Turn it on only after the probe has run in production.
+  livenessProbe:
+    enabled: false
+    periodSeconds: 10
+    timeoutSeconds: 10
+    failureThreshold: 12
 
 # driverName is the CSI driver name. The caller puts it in the inline volume of a workspace pod.
 driverName: vfs.motte.dev

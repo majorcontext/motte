@@ -103,6 +103,7 @@ spec:
             - --takeover
             - --fuse-intree
             - {{ printf "--handoff-socket=%s" $handoff | quote }}
+            - --ready-file=/run/motte-vfsd.ready
             {{- end }}
             {{- if .Values.attachKeySecret.name }}
             - --attach-key-file=/etc/motte-vfsd-attach/attach-key
@@ -135,16 +136,19 @@ spec:
                 - csi-ready
                 - {{ printf "--handoff-socket=%s" $handoff | quote }}
                 - {{ printf "--state=%s" .Values.stateDir | quote }}
+                - --ready-file=/run/motte-vfsd.ready
             periodSeconds: 5
             timeoutSeconds: 5
+          {{- if .Values.takeover.livenessProbe.enabled }}
           livenessProbe:
             exec:
               command:
                 - /usr/local/bin/motte-vfsd
                 - csi-live
-            periodSeconds: 10
-            timeoutSeconds: 5
-            failureThreshold: 6
+            periodSeconds: {{ .Values.takeover.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.takeover.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.takeover.livenessProbe.failureThreshold }}
+          {{- end }}
           {{- end }}
           securityContext:
             privileged: true

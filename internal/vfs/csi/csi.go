@@ -84,6 +84,9 @@ type NodePlugin struct {
 	// Ending runs once when Serve starts to end for any reason, before it gives the endpoint or the cache up, so a
 	// caller that publishes a name for the node stops publishing while this process still owns the node.
 	Ending func()
+	// OnReady runs once, at the ready point: this process owns the node cache and its owner steps ran to the end, or it
+	// started cold and holds the cache. It never runs for a promotion that failed or was cancelled.
+	OnReady func()
 	// mu guards vols, ctlOwners and reposPods. It is never held across a mount, a scan of mountinfo or a delete.
 	mu        sync.Mutex
 	vols      map[string]*volume

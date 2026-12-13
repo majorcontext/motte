@@ -493,6 +493,8 @@ func TestHistoryOpensOnlyAfterThePromotionForRebuiltAndFreshHostsAndNeverForAGon
 	p, g := groupPlugin(t)
 	o := ownCache(t, p)
 	reports := followerPlugin(t, o, p)
+	ready := make(chan struct{})
+	p.OnReady = func() { close(ready) }
 	stagingR, packR := plantHistory(t, p, "gh:o/r")
 	stagingG, _ := plantHistory(t, p, "gh:x/y")
 	must(t, p.holdFollow())
@@ -525,6 +527,7 @@ func TestHistoryOpensOnlyAfterThePromotionForRebuiltAndFreshHostsAndNeverForAGon
 		t.Fatalf("the promotion ended with %q", got)
 	}
 	<-p.readyChan()
+	<-ready
 	if rebuilt.Hist == nil || fresh.Hist == nil || exists(stagingR) || exists(packR) {
 		t.Fatalf("after the promotion rebuilt has history %v, fresh has %v, and the staging sentinel or the unlisted pack stays", rebuilt.Hist != nil, fresh.Hist != nil)
 	}
@@ -685,7 +688,8 @@ func TestATerminalPromotionFailureNeverStartsTheSweepAndServeStillEnds(t *testin
 	o := ownCache(t, p)
 	reports := followerPlugin(t, o, p)
 	p.Follow.Exited = func(context.Context) error { return errors.New("the proof of the owner is broken") }
-	var swept atomic.Int32
+	var swept, readied atomic.Int32
+	p.OnReady = func() { readied.Add(1) }
 	p.SweepCache = func(string) { swept.Add(1) }
 	must(t, p.holdFollow())
 	ctx, cancel := context.WithCancel(t.Context())
@@ -708,8 +712,8 @@ func TestATerminalPromotionFailureNeverStartsTheSweepAndServeStillEnds(t *testin
 	default:
 	}
 	cancel()
-	if err := <-done; err != nil || swept.Load() != 0 {
-		t.Fatalf("Serve ended with %v after %d sweeps", err, swept.Load())
+	if err := <-done; err != nil || swept.Load() != 0 || readied.Load() != 0 {
+		t.Fatalf("Serve ended with %v after %d sweeps and %d ready points", err, swept.Load(), readied.Load())
 	}
 }
 

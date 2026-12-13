@@ -1,0 +1,8 @@
+takeover:
+  serve: true
+  standaloneRegistrar: true
+  registrarSidecar: false
+  registrarAllNodes: true
+  rollingUpdate: true
+  livenessProbe:
+    enabled: true

@@ -39,6 +39,9 @@ import (
 
 var logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
 
+// probeCommands run before any telemetry starts: a probe that kubelet runs must stay short and bounded.
+var probeCommands = map[string]func(context.Context, []string) error{}
+
 // platformCommands holds the commands of both systems; main_linux.go and main_darwin.go add the ones that need a kernel interface.
 var platformCommands = map[string]func(context.Context, []string) error{
 	"materialize": runMaterialize,
@@ -58,6 +61,13 @@ func run() int {
 	if len(os.Args) < 2 {
 		logger.Error("usage: motte-vfsd COMMAND [flags]; COMMAND is one of mount, csi, mount-fskit, materialize, import, upstream")
 		return 2
+	}
+	if probe, ok := probeCommands[os.Args[1]]; ok {
+		if err := probe(context.Background(), os.Args[2:]); err != nil {
+			logger.Error("probe failed", "command", os.Args[1], "error", err.Error())
+			return 1
+		}
+		return 0
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

@@ -69,6 +69,7 @@ spec:
             - --takeover
             - --fuse-intree
             - "--handoff-socket=/var/lib/motte,vfsd/csi-handoff.sock"
+            - --ready-file=/run/motte-vfsd.ready
             - --attach-key-file=/etc/motte-vfsd-attach/attach-key
           env:
             - name: NODE_NAME
@@ -92,16 +93,9 @@ spec:
                 - csi-ready
                 - "--handoff-socket=/var/lib/motte,vfsd/csi-handoff.sock"
                 - "--state=/var/lib/motte,vfsd"
+                - --ready-file=/run/motte-vfsd.ready
             periodSeconds: 5
             timeoutSeconds: 5
-          livenessProbe:
-            exec:
-              command:
-                - /usr/local/bin/motte-vfsd
-                - csi-live
-            periodSeconds: 10
-            timeoutSeconds: 5
-            failureThreshold: 6
           securityContext:
             privileged: true
           resources:

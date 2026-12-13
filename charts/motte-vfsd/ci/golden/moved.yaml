@@ -52,6 +52,7 @@ spec:
             - --takeover
             - --fuse-intree
             - "--handoff-socket=/var/lib/motte-vfsd/csi-handoff.sock"
+            - --ready-file=/run/motte-vfsd.ready
           env:
             - name: NODE_NAME
               valueFrom:

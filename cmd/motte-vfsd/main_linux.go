@@ -52,6 +52,7 @@ func runCSI(ctx context.Context, args []string) error {
 	intree := fl.Bool("fuse-intree", false, "serve the lower layers with the in-tree resumable FUSE server: linux amd64 or arm64, and -fuse-bridge does not apply")
 	takeover := fl.Bool("takeover", false, "start as the follower of the plugin that serves this node and take its volumes over; the plugin exits when the takeover is refused or does not take, and starts cold only when no live process uses the node")
 	handoffSock := fl.String("handoff-socket", "", "with -takeover: unix socket where the plugin that serves this node answers a takeover; default csi-handoff.sock in -state")
+	readyFile := fl.String("ready-file", "", "file that the plugin writes with its process id at its ready point, for the readiness probe csi-ready; the file lies in the file system of the container")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
@@ -123,6 +124,14 @@ func runCSI(ctx context.Context, args []string) error {
 		p.Attach = &csi.AttachConfig{Kid: kid, Key: key, Verifier: verifier}
 	}
 	p.Spans = spanSink
+	if *readyFile != "" {
+		_ = os.Remove(*readyFile)
+		p.OnReady = func() {
+			if err := writeReadyFile(*readyFile); err != nil {
+				logger.Error("the ready file could not be written; the readiness probe stays failing", "error", err.Error())
+			}
+		}
+	}
 	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, Spans: spanCounts, Hist: histFigures}).Run(ctx)
 	env := csiStartEnv{
 		canFollow: store.CanFollow,
