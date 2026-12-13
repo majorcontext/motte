@@ -250,6 +250,7 @@ func (r *delRig) repo(target bool) string {
 	if err := r.op.SetProtectedRefs(ctx, text, []string{"release/*"}); err != nil {
 		r.t.Fatal(err)
 	}
+	r.srv.Settle()
 	return text
 }
 
