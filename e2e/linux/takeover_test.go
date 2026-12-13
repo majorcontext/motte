@@ -238,6 +238,20 @@ func (r *takeoverRig) whoami() error {
 	return err
 }
 
+func peerPID(c net.Conn) int {
+	raw, err := c.(*net.UnixConn).SyscallConn()
+	if err != nil {
+		return -1
+	}
+	pid := -1
+	_ = raw.Control(func(fd uintptr) {
+		if u, err := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED); err == nil {
+			pid = int(u.Pid)
+		}
+	})
+	return pid
+}
+
 func (r *takeoverRig) instance() (string, error) {
 	c, err := (&net.Dialer{Timeout: 20 * time.Second}).Dial("unix", r.ctl)
 	if err != nil {
@@ -246,18 +260,18 @@ func (r *takeoverRig) instance() (string, error) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
 	if _, err := c.Write([]byte(`{"op":"whoami"}` + "\n")); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w (SO_PEERCRED listen-time pid %d)", err, peerPID(c))
 	}
 	line, err := bufio.NewReader(c).ReadBytes('\n')
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w (SO_PEERCRED listen-time pid %d)", err, peerPID(c))
 	}
 	var a struct {
 		Workspace string
 		Instance  string
 	}
 	if err := json.Unmarshal(line, &a); err != nil || a.Workspace != "w1" {
-		return "", fmt.Errorf("the answer is %q, %v", line, err)
+		return "", fmt.Errorf("the answer is %q, %v (SO_PEERCRED listen-time pid %d)", line, err, peerPID(c))
 	}
 	return a.Instance, nil
 }
@@ -265,6 +279,14 @@ func (r *takeoverRig) instance() (string, error) {
 type prober struct {
 	ops, fails atomic.Int64
 	stop       func()
+	first      atomic.Value
+}
+
+func (p *prober) firstError() string {
+	if v, ok := p.first.Load().(string); ok {
+		return v
+	}
+	return "none"
 }
 
 // probe asks the control socket on new connections without a pause, and repeats a failed request once on a new
@@ -283,8 +305,12 @@ func (r *takeoverRig) probe(t *testing.T) *prober {
 				return
 			default:
 			}
-			if r.whoami() != nil && r.whoami() != nil {
-				p.fails.Add(1)
+			if err := r.whoami(); err != nil {
+				at := time.Now()
+				if err2 := r.whoami(); err2 != nil {
+					p.first.CompareAndSwap(nil, fmt.Sprintf("%v, then %v, %s after the first", err, err2, time.Since(at)))
+					p.fails.Add(1)
+				}
 			}
 			p.ops.Add(1)
 			once.Do(func() { close(started) })
@@ -385,7 +411,7 @@ func (r *takeoverRig) takeOver(t *testing.T, from *daemon, bin string, p *prober
 	r.readable(t)
 	handle.mustRead(t)
 	if p != nil && (p.ops.Load() == before || p.fails.Load() != 0) {
-		t.Fatalf("the prober made %d requests during the hop (before: %d) and %d failed twice", p.ops.Load()-before, before, p.fails.Load())
+		t.Fatalf("the prober made %d requests during the hop (before: %d) and %d failed twice, the first: %s", p.ops.Load()-before, before, p.fails.Load(), p.firstError())
 	}
 	return to, tl.Listener
 }
@@ -465,7 +491,7 @@ func TestTwoDaemonsOfTheSameBuildHandTheControlListenerOnWithoutAGap(t *testing.
 	}
 	p.stop()
 	if got := r.wantInode(t, ino, passed); p.fails.Load() != 0 {
-		t.Fatalf("after two takeovers the control socket has inode %d (was %d) and %d requests failed twice", got, ino, p.fails.Load())
+		t.Fatalf("after two takeovers the control socket has inode %d (was %d) and %d requests failed twice, the first: %s", got, ino, p.fails.Load(), p.firstError())
 	}
 }
 
@@ -487,7 +513,7 @@ func TestADaemonOfTheNewBuildTakesOverFromThePreviousReleaseAndTheNextTakeoverPa
 	}
 	p.stop()
 	if got := r.wantInode(t, ino, passed); p.fails.Load() != 0 {
-		t.Fatalf("after the takeover from the new build the control socket has inode %d (was %d) and %d requests failed twice", got, ino, p.fails.Load())
+		t.Fatalf("after the takeover from the new build the control socket has inode %d (was %d) and %d requests failed twice, the first: %s", got, ino, p.fails.Load(), p.firstError())
 	}
 }
 
