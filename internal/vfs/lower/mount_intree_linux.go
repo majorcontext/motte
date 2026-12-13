@@ -234,7 +234,7 @@ func (m *Intree) kernelUnmount() error {
 	var err error
 	delay := time.Duration(0)
 	for try := range 5 {
-		if err = unmount(m.mnt, 0); !errors.Is(err, syscall.EBUSY) || try == 4 {
+		if err = eintr.Do(func() error { return unmount(m.mnt, 0) }); !errors.Is(err, syscall.EBUSY) || try == 4 {
 			return err
 		}
 		delay = 2*delay + 5*time.Millisecond

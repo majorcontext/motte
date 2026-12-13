@@ -46,3 +46,17 @@ func TestUnmountGivesUpAfterFiveBusyTries(t *testing.T) {
 		}
 	})
 }
+
+func TestUnmountRepeatsACallThatASignalInterrupted(t *testing.T) {
+	t.Parallel()
+	tries := 0
+	m := endedMount(nil, func(string, int) error {
+		if tries++; tries == 1 {
+			return syscall.EINTR
+		}
+		return nil
+	})
+	if err := m.Unmount(); err != nil || tries != 2 {
+		t.Fatalf("Unmount = %v after %d calls, want nil after 2: an interrupted call is no busy mount and no failure", err, tries)
+	}
+}

@@ -12,6 +12,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 )
 
 const (
@@ -154,11 +156,7 @@ func sweepDir(dfd int, display string, mask fs.FileMode, kinds []Kind, live []st
 		return
 	}
 	defer unix.Close(lock)
-	for {
-		if err = unix.Flock(lock, unix.LOCK_EX|unix.LOCK_NB); err != unix.EINTR {
-			break
-		}
-	}
+	err = eintr.Do(func() error { return unix.Flock(lock, unix.LOCK_EX|unix.LOCK_NB) })
 	switch err {
 	case nil:
 	case unix.EWOULDBLOCK:

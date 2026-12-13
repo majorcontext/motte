@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 )
 
 const lockName = ".stage.lock"
@@ -19,12 +21,7 @@ func openDir(dir string) (int, error) {
 	if dir == "" {
 		dir = "./"
 	}
-	for {
-		fd, err := unix.Open(dir, oPath|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		if err != unix.EINTR {
-			return fd, err
-		}
-	}
+	return eintr.Value(func() (int, error) { return unix.Open(dir, oPath|unix.O_DIRECTORY|unix.O_CLOEXEC, 0) })
 }
 
 // openLock opens the guard lock file of the directory, which is permanent: nothing removes it. It needs search
@@ -74,10 +71,9 @@ func lockShared(dfd int, dir string, o Options) (func(), error) {
 	budget := time.NewTimer(lockBudget)
 	defer budget.Stop()
 	for {
-		switch err := unix.Flock(fd, unix.LOCK_SH|unix.LOCK_NB); err {
+		switch err := eintr.Do(func() error { return unix.Flock(fd, unix.LOCK_SH|unix.LOCK_NB) }); err {
 		case nil:
 			return release, nil
-		case unix.EINTR:
 		case unix.EWOULDBLOCK:
 			retry := time.NewTimer(lockRetry)
 			select {
