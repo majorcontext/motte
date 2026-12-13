@@ -15,18 +15,23 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
+const probeTestBound = 30 * time.Second
+
 func recv[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), probeTestBound)
+	defer cancel()
 	select {
 	case v := <-ch:
 		return v
-	case <-t.Context().Done():
-		t.Fatal("the test ended while it waited")
+	case <-ctx.Done():
+		t.Fatal("the wait ended before the event")
 		panic("unreachable")
 	}
 }
@@ -47,7 +52,9 @@ func fakeProc(t *testing.T, files map[string]string) string {
 			t.Fatal(err)
 		}
 		var err error
-		if strings.HasSuffix(name, "/exe") {
+		if strings.HasSuffix(name, "/exe") && body == "\x00unreadable" {
+			err = os.WriteFile(p, nil, 0o644)
+		} else if strings.HasSuffix(name, "/exe") {
 			err = os.Symlink(body, p)
 		} else {
 			err = os.WriteFile(p, []byte(body), 0o644)
@@ -140,14 +147,17 @@ func TestAProbeThatConnectsAndClosesNeverDisturbsATakeoverInProgress(t *testing.
 	entered := make(chan int, 2)
 	gate := make(chan struct{})
 	var releaseGate sync.Once
-	t.Cleanup(func() { releaseGate.Do(func() { close(gate) }) })
+	defer releaseGate.Do(func() { close(gate) })
 	var calls atomic.Int32
 	logged := make(chan string, 8)
-	serveGroup(t, &lower.GroupServer{Hello: lower.NewGroupHello(), Export: func(context.Context, bool) (lower.GroupExport, error) {
+	serveGroup(t, &lower.GroupServer{Hello: lower.NewGroupHello(), Export: func(ctx context.Context, _ bool) (lower.GroupExport, error) {
 		n := int(calls.Add(1))
 		entered <- n
 		if n == 1 {
-			<-gate
+			select {
+			case <-gate:
+			case <-ctx.Done():
+			}
 		}
 		return nil, errors.New("not exported")
 	}, Logf: func(f string, _ ...any) { logged <- f }}, handoff)
@@ -172,6 +182,7 @@ func TestAProbeThatConnectsAndClosesNeverDisturbsATakeoverInProgress(t *testing.
 	}
 	releaseGate.Do(func() { close(gate) })
 	buf := make([]byte, 64)
+	_ = first.SetReadDeadline(time.Now().Add(probeTestBound))
 	if n, err := first.Read(buf); err != nil || !strings.HasPrefix(string(buf[:n]), "ERR") {
 		t.Fatalf("the conversation in progress ended with %q, %v", buf[:n], err)
 	}
@@ -227,6 +238,7 @@ func TestLivenessFailsOnlyForTheOneStoppedPluginOfThisContainerWithEveryThreadSt
 		{"another container", merge(plugin("100", bin, "0::/b\n", "T", "T")), false},
 		{"two candidates", merge(plugin("100", bin, mine, "T"), plugin("101", bin, mine, "T")), false},
 		{"a stopped helper beside a running plugin", merge(plugin("100", bin, mine, "S"), plugin("101", bin, mine, "T")), false},
+		{"a stopped helper beside a plugin whose binary cannot be read", merge(plugin("100", "\x00unreadable", mine, "S"), plugin("101", bin, mine, "T")), false},
 		{"no task list", merge(map[string]string{"100/cgroup": mine, "100/exe": bin, "100/cmdline": bin + "\x00csi\x00"}), false},
 		{"no plugin", merge(), false},
 	} {

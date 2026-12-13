@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -125,7 +126,9 @@ func runCSI(ctx context.Context, args []string) error {
 	}
 	p.Spans = spanSink
 	if *readyFile != "" {
-		_ = os.Remove(*readyFile)
+		if err := os.Remove(*readyFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("remove a stale ready file: %w", err)
+		}
 		p.OnReady = func() {
 			if err := writeReadyFile(*readyFile); err != nil {
 				logger.Error("the ready file could not be written; the readiness probe stays failing", "error", err.Error())

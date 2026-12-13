@@ -527,7 +527,15 @@ func TestHistoryOpensOnlyAfterThePromotionForRebuiltAndFreshHostsAndNeverForAGon
 		t.Fatalf("the promotion ended with %q", got)
 	}
 	<-p.readyChan()
-	<-ready
+	p.fol.mu.Lock()
+	finished := p.fol.done
+	p.fol.mu.Unlock()
+	<-finished
+	select {
+	case <-ready:
+	default:
+		t.Fatal("the promotion ended without the ready point callback")
+	}
 	if rebuilt.Hist == nil || fresh.Hist == nil || exists(stagingR) || exists(packR) {
 		t.Fatalf("after the promotion rebuilt has history %v, fresh has %v, and the staging sentinel or the unlisted pack stays", rebuilt.Hist != nil, fresh.Hist != nil)
 	}

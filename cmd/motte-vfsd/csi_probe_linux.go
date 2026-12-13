@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -158,15 +159,32 @@ func csiLive(proc string) error {
 			continue
 		}
 		dir := filepath.Join(proc, pid)
-		if cg, err := os.ReadFile(filepath.Join(dir, "cgroup")); err != nil || !bytes.Equal(cg, mine) {
+		cg, err := os.ReadFile(filepath.Join(dir, "cgroup"))
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		if got, err := os.Readlink(filepath.Join(dir, "exe")); err != nil || got != exe {
+		if err != nil {
+			return nil
+		}
+		if !bytes.Equal(cg, mine) {
+			continue
+		}
+		got, err := os.Readlink(filepath.Join(dir, "exe"))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil
+		}
+		if got != exe {
 			continue
 		}
 		cmd, err := os.ReadFile(filepath.Join(dir, "cmdline"))
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
+		}
+		if err != nil {
+			return nil
 		}
 		args := bytes.Split(bytes.TrimRight(cmd, "\x00"), []byte{0})
 		if len(args) < 2 || string(args[1]) != "csi" {
