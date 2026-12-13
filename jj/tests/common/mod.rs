@@ -11,7 +11,7 @@ use std::net::TcpListener;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use blobs::{Uploads, blob_op};
 
@@ -145,8 +145,10 @@ pub struct State {
     pub hold_putop: bool,
     /// A `walk` request waits, at most 10 s, until this is false again.
     pub hold_walk: bool,
-    /// Plays a daemon whose server refuses the small commit route: `commitsmall` answers `unknown_op`.
+    /// Plays a daemon whose server refuses the small commit route: `commitsmall` and `drain` answer `unknown_op`.
     pub small_refused: bool,
+    /// Wakes `wait_for_op` when a request arrives.
+    pub arrived: Arc<Condvar>,
     /// Answers `commitsmall` with this code before it applies anything.
     pub fail_small: Option<String>,
     /// Applies the next request of this op and then closes the connection without an answer.
@@ -245,6 +247,16 @@ impl FakeDaemon {
 
     pub fn path(&self) -> &Path {
         &self.sock
+    }
+
+    /// Waits until `n` requests of `op` have arrived, and reports whether they did within `limit`.
+    pub fn wait_for_op(&self, op: &str, n: u64, limit: std::time::Duration) -> bool {
+        let st = self.state.lock().unwrap();
+        let arrived = st.arrived.clone();
+        let (st, _) = arrived
+            .wait_timeout_while(st, limit, |st| st.ops.get(op).copied().unwrap_or(0) < n)
+            .unwrap();
+        st.ops.get(op).copied().unwrap_or(0) >= n
     }
 }
 
@@ -392,6 +404,8 @@ fn answer(st: &mut State, rq: &Value, up: &mut Uploads) -> Answer {
         "readblob" | "blobopen" | "blobappend" | "blobclose" => blob_op(st, rq, up),
         "opheads" => opheads(st, rq),
         "commitsmall" => commit_small(st, rq),
+        "drain" if st.small_refused => Err(("unknown_op", "unknown op".to_owned())),
+        "drain" => Ok(json!({})),
         "refs" | "swapref" => refs(st, rq),
         "putop" | "getop" => op_object(st, rq),
         "workspace" => workspace(st, rq),
@@ -1022,6 +1036,7 @@ fn reply(st: &mut State, line: &str, up: &mut Uploads) -> Value {
     };
     let op = rq["op"].as_str().unwrap_or("").to_owned();
     *st.ops.entry(op.clone()).or_default() += 1;
+    st.arrived.notify_all();
     st.log.push(op.clone());
     if let Some((_, fails, code)) = st.fail_after.clone().filter(|(after, _, _)| *after == op) {
         st.failing.insert(fails, code);

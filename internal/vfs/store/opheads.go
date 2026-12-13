@@ -20,6 +20,10 @@ type SmallCommitter interface {
 	CommitSmall(ctx context.Context, req api.CommitSmallRequest) (api.CommitSmallReceipt, error)
 }
 
+type SmallDrainer interface {
+	DrainSmall(ctx context.Context) error
+}
+
 // OpHeadsBudget bounds one store call, because the shim waits on it while jj
 // holds its op-heads lock.
 const OpHeadsBudget = 2 * time.Second
@@ -79,4 +83,9 @@ func (s *HTTPStore) CommitSmall(ctx context.Context, req api.CommitSmallRequest)
 	ctx, cl := s.begin(ctx, "vcs.client.commit_small", "/v1/vcs/commit-small")
 	out, err := s.c().CommitSmall(ctx, req)
 	return out, cl.end(ctx, len(req.Items), err)
+}
+
+func (s *HTTPStore) DrainSmall(ctx context.Context) error {
+	ctx, cl := s.begin(ctx, "vcs.client.drain_small", "/v1/vcs/drain")
+	return cl.end(ctx, 0, s.c().DrainSmall(ctx))
 }

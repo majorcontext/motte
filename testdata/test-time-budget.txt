@@ -70,14 +70,15 @@ calibrate 0.037
 # Fifteen land and positions tests run on one server of each backend that they share, each in a repository of its own: two servers and one schema in place of thirty servers and fifteen schemas.
 # The drain tests start 8 servers on PostgreSQL: ref and land drains, a failed drain, a bounded drain, 64 extra blobs, the hidden-body target check (2 servers), the closed admission, and a ref to a commit that is nowhere. The land replay, 503 and manifest read count tests start 3 more.
 # The test of a history handler that panics starts one server.
-count internal/server servers 196
+# The test of a ref write that cancels a hint inside its drain starts one more server and one more PostgreSQL schema.
+count internal/server servers 197
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
 # The search index job test of a move that publishes runs on PostgreSQL too: 1 schema.
 # The history mark contract runs on PostgreSQL too: 1 schema.
 # The small commit contract tests run 10 cases on PostgreSQL: 10 schemas.
-count internal/server schemas 88
+count internal/server schemas 89
 count internal/server processes 16
 # The git interop tests have a package of their own, with the counts that they had in internal/server and one more process for its PostgreSQL cluster.
 # TestGitOnNativeLayers runs 5 git cases on a SQLite server that writes native layers: 5 servers and 47 git processes.
@@ -120,8 +121,9 @@ count internal/meta/postgres processes 1
 count internal/meta/postgres/durable processes 3
 # TestWalkAnswersACommitChainInOneReplyAndKeepsItForGet and TestTreesAnswersTheTreesBelowARootKeepsThemForGetAndStopsAtTheBound each start one more daemon.
 # The commitsmall fixture runs in ctl and in merged against a server with the small-commit route on, and TestCommitSmallAnswersUnknownOpWhenTheRealServerHasTheSwitchOff starts one more daemon with the route off.
-count internal/vfs/ctl servers 31
-count internal/vfs/ctl schemas 31
+# The test of a drain whose peer hangs up starts one more daemon, on a server with the small-commit route on.
+count internal/vfs/ctl servers 32
+count internal/vfs/ctl schemas 32
 count internal/vfs/ctl processes 1
 # The kernel takeover tests run only as root, in the fuse workflow: each starts the old and the new process by re-executing the test binary.
 count internal/vfs/lower processes 4

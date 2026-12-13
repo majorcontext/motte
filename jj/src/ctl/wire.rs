@@ -212,6 +212,7 @@ pub enum Request {
         sha: String,
         max_size: u64,
     },
+    Drain,
 }
 
 impl Request {

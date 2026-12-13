@@ -51,18 +51,86 @@ func (s *Service) drainSlot(repo Repo) *semaphore.Weighted {
 	return v.(*semaphore.Weighted)
 }
 
+const (
+	TriggerRef  = "ref"
+	TriggerHint = "hint"
+)
+
+func (s *Service) takeDrain(ctx context.Context, repo Repo, trigger string) (context.Context, func(), error) {
+	slot, key := s.drainSlot(repo), repo.String()
+	s.hintMu.Lock()
+	if trigger == TriggerHint {
+		if s.waiting[key] > 0 || !slot.TryAcquire(1) {
+			s.hintMu.Unlock()
+			return ctx, nil, nil
+		}
+		hctx, cancel := context.WithCancel(ctx)
+		if s.hints == nil {
+			s.hints = map[string]context.CancelFunc{}
+		}
+		s.hints[key] = cancel
+		s.hintMu.Unlock()
+		return hctx, func() {
+			s.hintMu.Lock()
+			delete(s.hints, key)
+			s.hintMu.Unlock()
+			cancel()
+			slot.Release(1)
+		}, nil
+	}
+	if slot.TryAcquire(1) {
+		s.hintMu.Unlock()
+		return ctx, func() { slot.Release(1) }, nil
+	}
+	if cancel := s.hints[key]; cancel != nil && trigger == TriggerRef {
+		cancel()
+	}
+	if s.waiting == nil {
+		s.waiting = map[string]int{}
+	}
+	s.waiting[key]++
+	s.hintMu.Unlock()
+	err := s.queueDrain(ctx, slot, key)
+	if err != nil {
+		return ctx, nil, err
+	}
+	return ctx, func() { slot.Release(1) }, nil
+}
+
+func (s *Service) queueDrain(ctx context.Context, slot *semaphore.Weighted, key string) error {
+	defer func() {
+		s.hintMu.Lock()
+		if s.waiting[key]--; s.waiting[key] == 0 {
+			delete(s.waiting, key)
+		}
+		s.hintMu.Unlock()
+	}()
+	if s.gap != nil {
+		s.gap()
+	}
+	return slot.Acquire(ctx, 1)
+}
+
 func (s *Service) Drain(ctx context.Context, repo Repo, lim DrainLimits) (DrainResult, error) {
 	p, err := s.Pending(ctx, repo)
 	if err != nil || p == 0 {
 		return DrainResult{Empty: err == nil}, err
 	}
+	var held func()
+	if lim.Trigger == TriggerHint {
+		var herr error
+		if ctx, held, herr = s.takeDrain(ctx, repo, lim.Trigger); held == nil {
+			return DrainResult{}, herr
+		}
+		defer held()
+	}
 	start := time.Now()
 	ctx, end, on := s.stageSpan(ctx, "vcs.small.drain", true)
 	if !on {
-		return s.drainRounds(ctx, repo, lim)
+		return s.drainRounds(ctx, repo, lim, held != nil)
 	}
 	stage := &drainStage{}
-	res, err := s.drainRounds(context.WithValue(ctx, drainStageKey{}, stage), repo, lim)
+	res, err := s.drainRounds(context.WithValue(ctx, drainStageKey{}, stage), repo, lim, held != nil)
 	end(err, attribute.String("trigger", lim.Trigger), attribute.Int("bodies", res.Bodies), attribute.Int("bytes", res.Bytes), attribute.Int64("duration_us", time.Since(start).Microseconds()),
 		attribute.Int64("stage.op_writes", stage.ops.Load()), attribute.Int64("stage.op_bytes", stage.opBytes.Load()), attribute.Int64("stage.op_max_ms", stage.opMaxUs.Load()/1000))
 	return res, err
@@ -92,13 +160,16 @@ func (d *drainStage) opDone(n int, took time.Duration) {
 	}
 }
 
-func (s *Service) drainRounds(ctx context.Context, repo Repo, lim DrainLimits) (DrainResult, error) {
+func (s *Service) drainRounds(ctx context.Context, repo Repo, lim DrainLimits, held bool) (DrainResult, error) {
 	var res DrainResult
-	slot := s.drainSlot(repo)
-	if err := slot.Acquire(ctx, 1); err != nil {
-		return res, err
+	if !held {
+		var release func()
+		var err error
+		if ctx, release, err = s.takeDrain(ctx, repo, lim.Trigger); err != nil {
+			return res, err
+		}
+		defer release()
 	}
-	defer slot.Release(1)
 	for {
 		if err := ctx.Err(); err != nil {
 			return res, err

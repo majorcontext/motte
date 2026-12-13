@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ type drainEnv struct {
 	*env
 	down atomic.Bool
 	gone atomic.Bool
+	hold atomic.Pointer[func(context.Context) error]
 	tok  string
 }
 
@@ -38,9 +40,12 @@ func newDrainEnv(t *testing.T, opts ...testserver.Option) *drainEnv {
 			return fmt.Errorf("pack unreadable: %w", mstore.ErrNotFound)
 		}
 		return nil
-	}, BucketCreate: func(context.Context, string) error {
+	}, BucketCreate: func(ctx context.Context, _ string) error {
 		if d.down.Load() {
 			return errors.New("bucket down")
+		}
+		if h := d.hold.Load(); h != nil {
+			return (*h)(ctx)
 		}
 		return nil
 	}}
@@ -92,6 +97,41 @@ func TestARefSwapPacksTheInlineBodiesFirst(t *testing.T) {
 	}
 	if has, err := cl.Has(context.Background(), []string{commit.String()}); err != nil || !has[0] {
 		t.Fatalf("has = %v, %v", has, err)
+	}
+}
+
+func TestARefWriteCancelsAHintInsideItsDrainTakesTheSlotAndRetiresTheBodiesOnce(t *testing.T) {
+	t.Parallel()
+	d := newDrainEnv(t)
+	commit := d.inline(t, "c1", 0, gitpack.SHA{}, opOne)
+	entered, canceled := make(chan struct{}), make(chan struct{})
+	var first sync.Once
+	hold := func(ctx context.Context) error {
+		held := false
+		first.Do(func() { held = true })
+		if !held {
+			return nil
+		}
+		close(entered)
+		<-ctx.Done()
+		close(canceled)
+		return ctx.Err()
+	}
+	d.hold.Store(&hold)
+	hinted := make(chan reply, 1)
+	go func() { hinted <- d.call(http.MethodPost, "/v1/vcs/drain", d.tok, nil) }()
+	<-entered
+	d.want(d.call(http.MethodPost, "/v1/vcs/drain", d.tok, nil), http.StatusNoContent, "")
+	if _, err := d.Client(d.tok).SwapRef(context.Background(), "main", 0, commit.String()); err != nil {
+		t.Fatal(err)
+	}
+	<-canceled
+	d.want(<-hinted, http.StatusNoContent, "")
+	if n := d.pending(t); n != 0 {
+		t.Fatalf("pending = %d after the ref write, want 0", n)
+	}
+	if got, err := d.Client(d.tok).Op(context.Background(), "operations", opOne); err != nil || string(got) != "operation-c1" {
+		t.Fatalf("op = %q, %v", got, err)
 	}
 }
 
@@ -295,6 +335,16 @@ func TestADrainWhoseVerificationCannotReadAPackAnswers503WithRetryAfterAndKeepsT
 	}
 	if _, err := d.Client(d.tok).Ref(context.Background(), "topic"); err == nil {
 		t.Fatal("the ref exists after a failed verification")
+	}
+	d.gone.Store(true)
+	d.want(d.call(http.MethodPost, "/v1/vcs/drain", d.tok, nil), http.StatusNoContent, "")
+	d.gone.Store(false)
+	if n := d.pending(t); n != 1 {
+		t.Fatalf("pending = %d after a hint whose verification failed, want 1", n)
+	}
+	d.want(d.call(http.MethodPost, "/v1/vcs/drain", d.tok, nil), http.StatusNoContent, "")
+	if n := d.pending(t); n != 0 {
+		t.Fatalf("pending = %d after the hint, want 0", n)
 	}
 }
 

@@ -24,6 +24,7 @@ pub async fn push(
 ) -> Result<(), Fail> {
     stage("plan_start");
     let ctl = daemon(ws.repo_path()).map_err(|e| Fail::new(Outcome::Refused, e))?;
+    push::hint_drain(&ctl);
     let repo = ws.repo().clone();
     let targets = push::targets(&repo, names).await?;
     let base = CommitId::try_from_hex(&native.base).ok_or_else(|| {

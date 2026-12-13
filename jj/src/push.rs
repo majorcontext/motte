@@ -221,6 +221,7 @@ async fn git_push(
         )
     })?;
     let ctl = daemon(ws.repo_path()).map_err(|e| Fail::new(Outcome::Refused, e))?;
+    hint_drain(&ctl);
     let repo = ws.repo().clone();
     stage("plan_start");
     let targets = targets(&repo, names).await?;
@@ -419,6 +420,18 @@ pub(crate) async fn refuse_rewrite(
         ));
     }
     Ok(())
+}
+
+/// Asks the server to drain the small bodies while the push plans, so the ref write that follows finds
+/// them packed. The answer is dropped: a failed hint costs nothing, because the ref write drains again.
+pub fn hint_drain(ctl: &CtlClient) {
+    if !motte_jj::stores::small_commit_on(ctl.context()) {
+        return;
+    }
+    let hint = ctl.quiet_peer(std::time::Duration::from_secs(8));
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = hint.drain_small();
+    });
 }
 
 /// Reads the daemon's op heads, which fails with `vcs_claim_lost` once a newer claim owns the workspace.

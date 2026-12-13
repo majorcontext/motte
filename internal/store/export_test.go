@@ -24,6 +24,9 @@ func (s *Service) OpCacheUsed() int64 { return s.opcache.used.Load() }
 // WriteEveryPut makes every put of s write its pack, held objects too.
 func WriteEveryPut(s *Service) { s.heldCheck = 0 }
 
+// SetDrainGap sets a function that a drain that queues for the slot calls after it registered and before it waits.
+func SetDrainGap(s *Service, f func()) { s.gap = f }
+
 // SetFillBlobs sets the blobs that a bulk tree read gathers before a fill.
 func SetFillBlobs(s *Service, n int) { s.fillBlobs = n }
 

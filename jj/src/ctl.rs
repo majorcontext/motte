@@ -630,17 +630,16 @@ struct Ended {
 
 /// Shuts the socket down at `until` unless the returned guard drops first, so that a daemon that
 /// answers a byte at a time cannot hold the exchange past its deadline.
-fn end_at(sock: &UnixStream, until: std::time::Instant) -> Ended {
+fn end_at(sock: &UnixStream, until: std::time::Instant) -> std::io::Result<Ended> {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
-    if let Ok(sock) = sock.try_clone() {
-        std::thread::spawn(move || {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            if rx.recv_timeout(left) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                let _ = sock.shutdown(std::net::Shutdown::Both);
-            }
-        });
-    }
-    Ended { _done: tx }
+    let sock = sock.try_clone()?;
+    std::thread::Builder::new().spawn(move || {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if rx.recv_timeout(left) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
+    })?;
+    Ok(Ended { _done: tx })
 }
 
 thread_local! {
@@ -1162,7 +1161,10 @@ impl CtlClient {
     }
 
     fn call_once(&self, conn: &mut Conn, line: &[u8]) -> StoreResult<Value> {
-        let _end = self.quiet.map(|until| end_at(&conn.w, until));
+        let _end = match self.quiet {
+            Some(until) => Some(end_at(&conn.w, until).map_err(|e| self.io_err(e))?),
+            None => None,
+        };
         conn.w.write_all(line).map_err(|e| self.io_err(e))?;
         self.ctx.count_request(op_name(line));
         let mut buf = String::new();
@@ -1313,6 +1315,10 @@ impl CtlClient {
         self.admit(&who, None)?;
         self.idle.lock().unwrap().push(conn);
         Ok(self.identity.get().and_then(|k| k.workspace.clone()))
+    }
+
+    pub fn drain_small(&self) -> StoreResult<()> {
+        self.call(&Request::Drain).map(|_| ())
     }
 
     pub fn whoami(&self) -> StoreResult<Option<String>> {

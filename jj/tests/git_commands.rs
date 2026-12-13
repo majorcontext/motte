@@ -245,6 +245,37 @@ fn a_git_push_sends_the_new_commit_to_origin_and_records_the_bookmark() {
     assert!(listed.contains("@origin: "), "{listed}");
 }
 
+/// Catches a push that does not ask the server to drain while it plans, and a hint that is sent
+/// with the small commit switch off.
+#[test]
+fn a_git_push_hints_the_drain_only_with_the_small_commit_switch_on() {
+    let s = Setup::new();
+    s.bookmark("feature", "one");
+    let mut env = s.origin.env();
+    env.push(("MOTTE_SMALL_COMMIT".to_owned(), "0".to_owned()));
+    let off: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (ok, text) =
+        s.f.jj_try(&s.ws.mount, &["motte", "push", "-b", "feature"], &off);
+    assert!(ok, "{text}");
+    assert_eq!(s.f.daemon.ops("drain"), 0);
+    s.bookmark("second", "two");
+    let mut env = s.origin.env();
+    env.push(("MOTTE_SMALL_COMMIT".to_owned(), "1".to_owned()));
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (ok, text, arrived) = std::thread::scope(|scope| {
+        let push = scope.spawn(|| {
+            s.f.jj_try(&s.ws.mount, &["motte", "push", "-b", "second"], &env)
+        });
+        let limit = std::time::Duration::from_secs(20);
+        let arrived = s.f.daemon.wait_for_op("drain", 1, limit);
+        let (ok, text) = push.join().unwrap();
+        (ok, text, arrived)
+    });
+    assert!(ok, "{text}");
+    assert!(arrived, "the daemon never received the drain");
+    assert_eq!(s.f.daemon.ops("drain"), 1);
+}
+
 #[test]
 fn a_git_push_whose_op_heads_swap_stalls_once_retries_and_records_the_bookmark() {
     let s = Setup::new();

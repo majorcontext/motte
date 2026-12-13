@@ -17,6 +17,8 @@ import (
 const (
 	smallMaxItems = 128
 	smallMaxBody  = 256 << 10
+
+	drainHintBudget = 8 * time.Second
 )
 
 func (s *Server) commitSmall(ctx context.Context, st store.SmallCommitter, rq request) any {
@@ -57,8 +59,7 @@ func (s *Server) commitSmall(ctx context.Context, st store.SmallCommitter, rq re
 	})
 	if err != nil {
 		s.opHeads.drop()
-		var ce *client.Error
-		if errors.As(err, &ce) && (ce.Status == http.StatusNotFound || ce.Status == http.StatusMethodNotAllowed) && (ce.Code == "" || ce.Code == api.CodeNotFound || ce.Code == api.CodeMethodNotAllowed) {
+		if routeOff(err) {
 			return newFailure(CodeUnknownOp, "unknown op")
 		}
 		return storeFail(err)
@@ -66,4 +67,21 @@ func (s *Server) commitSmall(ctx context.Context, st store.SmallCommitter, rq re
 	s.keepObjects(gen, objs, names)
 	s.opHeads.settled(evGen, api.OpHeads{Generation: rec.Generation, Heads: rec.Heads}, start, s.epoch())
 	return opHeadsAnswer{rec.Generation, nonNil(rec.Heads)}
+}
+
+func routeOff(err error) bool {
+	var ce *client.Error
+	return errors.As(err, &ce) && (ce.Status == http.StatusNotFound || ce.Status == http.StatusMethodNotAllowed) && (ce.Code == "" || ce.Code == api.CodeNotFound || ce.Code == api.CodeMethodNotAllowed)
+}
+
+func (s *Server) drainSmall(ctx context.Context, st store.SmallDrainer) any {
+	ctx, cancel := context.WithTimeout(ctx, drainHintBudget)
+	defer cancel()
+	if err := st.DrainSmall(ctx); err != nil {
+		if routeOff(err) {
+			return newFailure(CodeUnknownOp, "unknown op")
+		}
+		return storeFail(err)
+	}
+	return empty{}
 }

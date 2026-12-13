@@ -74,6 +74,7 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 		s.noLive["POST /v1/vcs/commit-small"] = true
 		s.handle(mux, "POST /v1/vcs/commit-small", s.commitSmall, node...)
 		s.handle(mux, "GET /v1/vcs/commit-small/{id}", s.smallOutcome, node...)
+		s.handle(mux, "POST /v1/vcs/drain", s.drainHint, node...)
 	}
 	if s.history {
 		s.handle(mux, "GET /v1/vcs/diff", s.getDiff, reader...)

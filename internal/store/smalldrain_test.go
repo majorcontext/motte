@@ -415,6 +415,52 @@ func TestADrainOverlapsThePackAndTheOpWritesAndKeepsTheOldestBytesOfADuplicateKe
 	})
 }
 
+func TestAHintCannotTakeTheSlotBetweenARefWriteThatCancelledItAndItsWait(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	if _, err := w.meta.Claim(t.Context(), "ws1", 1, "o1", repo.String()); err != nil {
+		t.Fatal(err)
+	}
+	commitOpBodies(t, w, 3, duplicateOfTheFirst)
+	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta))
+	synctest.Test(t, func(t *testing.T) {
+		lim := store.DrainLimits{Bodies: 10, Bytes: 1 << 20}
+		w.spy.hold = func(key string) chan struct{} {
+			if strings.Contains(key, "operations") {
+				return make(chan struct{})
+			}
+			return nil
+		}
+		first := make(chan struct{})
+		go func() {
+			lim := lim
+			lim.Trigger = store.TriggerHint
+			_, _ = svc.Drain(t.Context(), repo, lim)
+			close(first)
+		}()
+		synctest.Wait()
+		var second store.DrainResult
+		store.SetDrainGap(svc, func() {
+			<-first
+			w.spy.hold = nil
+			lim := lim
+			lim.Trigger = store.TriggerHint
+			second, _ = svc.Drain(t.Context(), repo, lim)
+		})
+		lim.Trigger = store.TriggerRef
+		res, err := svc.Drain(t.Context(), repo, lim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if second.Bodies != 0 {
+			t.Errorf("a second hint drained %d bodies while the ref write was queued, want it refused", second.Bodies)
+		}
+		if res.Bodies != 3 {
+			t.Errorf("the ref write drained %d bodies, want 3", res.Bodies)
+		}
+	})
+}
+
 type holdFailedEnd struct {
 	sdktrace.SpanProcessor
 	gate chan struct{}

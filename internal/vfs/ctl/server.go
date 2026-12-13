@@ -207,7 +207,7 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 			ans = newFailure(CodeLineTooLong, "ctl: the request line is longer than the limit")
 		case json.Unmarshal(line, &rq) != nil:
 			ans = invalid("ctl: the request is not a JSON object")
-		case rq.Op == "readblob" || rq.Op == "blobclose" || rq.Op == "trees":
+		case rq.Op == "readblob" || rq.Op == "blobclose" || rq.Op == "trees" || rq.Op == "drain":
 			hctx, stop := untilHangup(ctx, c)
 			ans = s.handle(hctx, state, rq)
 			stop()
@@ -370,7 +370,7 @@ var knownOps = map[string]bool{
 	"token": true, "dirty": true, "changes": true, "stats": true, "getbatch": true, "get": true, "put": true,
 	"putbatch": true, "opheads": true, "refs": true, "swapref": true, "putop": true, "getop": true, "has": true,
 	"workspace": true, "readblob": true, "blobopen": true, "blobappend": true, "blobclose": true, "rebind": true,
-	"layerpack": true, "layerstate": true, "walk": true, "trees": true, "layermounts": true, "whoami": true, "spans": true, "commitsmall": true,
+	"layerpack": true, "layerstate": true, "walk": true, "trees": true, "layermounts": true, "whoami": true, "spans": true, "commitsmall": true, "drain": true,
 }
 
 func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
@@ -427,6 +427,10 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 	case "commitsmall":
 		if st, ok := s.Store.(store.SmallCommitter); ok {
 			return s.commitSmall(ctx, st, rq)
+		}
+	case "drain":
+		if st, ok := s.Store.(store.SmallDrainer); ok {
+			return s.drainSmall(ctx, st)
 		}
 	case "refs", "swapref":
 		if st, ok := s.Store.(store.RefStore); ok {

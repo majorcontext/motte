@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -97,7 +98,7 @@ func (s *Server) drainBefore(ctx context.Context, repoText string, targets ...st
 	lim := s.limits.SmallDrain
 	for range smallDrainTries {
 		var res store.DrainResult
-		if res, err = s.drainRepo(dctx, repoText, "ref", lim); err != nil {
+		if res, err = s.drainRepo(dctx, repoText, store.TriggerRef, lim); err != nil {
 			break
 		}
 		lim.Bodies, lim.Bytes = lim.Bodies-res.Bodies, lim.Bytes-res.Bytes
@@ -124,6 +125,16 @@ func (s *Server) drainBefore(ctx context.Context, repoText string, targets ...st
 	}
 	s.logger.ErrorContext(ctx, "drain before a ref write failed", "error", logSafe(err))
 	return fmt.Errorf("%w: %w", store.ErrBusy, err)
+}
+
+func (s *Server) drainHint(w http.ResponseWriter, r *http.Request, c call) error {
+	ctx, cancel := context.WithTimeout(r.Context(), smallDrainTimeout)
+	defer cancel()
+	if _, err := s.drainRepo(ctx, c.claims.Repo, store.TriggerHint, s.limits.SmallDrain); err != nil && !errors.Is(err, store.ErrBusy) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		s.logger.WarnContext(ctx, "drain hint failed", "error", logSafe(err))
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) runSmall(ctx context.Context) {

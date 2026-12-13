@@ -223,6 +223,7 @@ func TestSmallCommitRouteIsOffByDefault(t *testing.T) {
 	if r.status != http.StatusNotFound && r.status != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want the route to be absent", r.status)
 	}
+	e.want(e.call(http.MethodPost, "/v1/vcs/drain", e.nodeGrant("ws1", 1), nil), http.StatusNotFound, "vcs_not_found")
 }
 
 type countingMeta struct {

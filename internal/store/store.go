@@ -181,6 +181,10 @@ type Service struct {
 	// opcache keeps op log objects by bucket key. An object never changes under its key: PutOp creates it once.
 	opcache *clockCache
 	drains  sync.Map
+	hintMu  sync.Mutex
+	hints   map[string]context.CancelFunc
+	waiting map[string]int
+	gap     func()
 	opSlots *semaphore.Weighted
 	// heldCheck is the most objects of a put that allHeld looks up first.
 	heldCheck int
