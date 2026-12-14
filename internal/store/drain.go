@@ -265,14 +265,8 @@ func (s *Service) drainBodies(ctx context.Context, repo Repo, bodies []smallstor
 	if err := s.writeDrained(ctx, repo, shas, objs, ops); err != nil {
 		return 0, err
 	}
-	vctx, endVerify, _ := s.stageSpan(ctx, "vcs.small.drain.verify", false, attribute.Int("stage.objects", len(shas)))
-	err := s.verifyPacked(vctx, repo, shas, objs)
-	endVerify(err)
-	if err != nil {
-		return 0, err
-	}
 	rctx, endRetire, _ := s.stageSpan(ctx, "vcs.small.drain.retire", false, attribute.Int("stage.bodies", len(bodies)), attribute.Int("stage.bytes", total))
-	err = s.small.SmallRetire(rctx, repo.String(), refs)
+	err := s.small.SmallRetire(rctx, repo.String(), refs)
 	endRetire(err)
 	if err != nil {
 		return 0, err
@@ -372,6 +366,7 @@ func (s *Service) writeDrained(ctx context.Context, repo Repo, shas []gitpack.SH
 	var failed atomic.Bool
 	admit := func() bool { return ctx.Err() == nil && !failed.Load() }
 	var pack writeResult
+	var verified bool
 	results := make([]writeResult, len(ops))
 	var writes errgroup.Group
 	writes.SetLimit(drainWrites)
@@ -392,6 +387,19 @@ func (s *Service) writeDrained(ctx context.Context, repo Repo, shas []gitpack.SH
 					wroteBytes += len(o.Data)
 				}
 				endPack(err, attribute.Int("stage.objects", len(shas)), attribute.Int("stage.bytes", size), attribute.Int("stage.written", len(wrote.written)), attribute.Int("stage.written_bytes", wroteBytes), attribute.Bool("stage.skipped", wrote.skipped))
+			}
+			if err == nil && !wrote.skipped && admit() {
+				vctx, endVerify, _ := s.stageSpan(ctx, "vcs.small.drain.verify", false, attribute.Int("stage.objects", len(shas)))
+				if !admit() {
+					endVerify(nil, attribute.Bool("stage.skipped", true))
+					return nil
+				}
+				pack.err = s.verifyPacked(vctx, repo, shas, objs)
+				if pack.err != nil {
+					failed.Store(true)
+				}
+				endVerify(pack.err)
+				verified = pack.err == nil
 			}
 			return nil
 		})
@@ -439,7 +447,7 @@ func (s *Service) writeDrained(ctx context.Context, repo Repo, shas []gitpack.SH
 		}
 		skipped = skipped || r.skipped
 	}
-	if !skipped {
+	if !skipped && (len(shas) == 0 || verified) {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {

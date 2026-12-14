@@ -357,6 +357,18 @@ func (f *failOnce) Create(ctx context.Context, key string, data []byte) (bool, e
 	return f.Store.Create(ctx, key, data)
 }
 
+type packReads struct {
+	bucket.Store
+	n atomic.Int64
+}
+
+func (p *packReads) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	if strings.HasSuffix(key, ".pack") {
+		p.n.Add(1)
+	}
+	return p.Store.GetRange(ctx, key, off, n)
+}
+
 const drainedBodies = 12
 
 func duplicateOfTheFirst(i int) int {
@@ -373,15 +385,17 @@ func TestADrainOverlapsThePackAndTheOpWritesAndKeepsTheOldestBytesOfADuplicateKe
 		t.Fatal(err)
 	}
 	commitOpBodies(t, w, drainedBodies, duplicateOfTheFirst)
-	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta))
+	reads := &packReads{Store: w.spy}
+	svc := store.New(reads, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta))
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
 		var packs, ops atomic.Int64
-		release := make(chan struct{})
+		release, packGo := make(chan struct{}), make(chan struct{})
 		w.spy.hold = func(key string) chan struct{} {
 			switch {
 			case strings.HasSuffix(key, ".pack"):
 				packs.Add(1)
+				return packGo
 			case strings.Contains(key, "operations"):
 				ops.Add(1)
 			default:
@@ -396,6 +410,11 @@ func TestADrainOverlapsThePackAndTheOpWritesAndKeepsTheOldestBytesOfADuplicateKe
 		}()
 		synctest.Wait()
 		inPack, inOps := packs.Load(), ops.Load()
+		close(packGo)
+		synctest.Wait()
+		if reads.n.Load() == 0 {
+			t.Error("the read-back of the pack waits for the op writes, want it to run beside them")
+		}
 		close(release)
 		if err := <-done; err != nil {
 			t.Fatal(err)
@@ -461,6 +480,122 @@ func TestAHintCannotTakeTheSlotBetweenARefWriteThatCancelledItAndItsWait(t *test
 	})
 }
 
+func TestAVerifyThatFailsWhileOpWritesAreInFlightRetiresNothingStartsNoOpAfterItAndItsRetryFinishes(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	if _, err := w.meta.Claim(t.Context(), "ws1", 1, "o1", repo.String()); err != nil {
+		t.Fatal(err)
+	}
+	commitOpBodies(t, w, drainedBodies, duplicateOfTheFirst)
+	var down atomic.Bool
+	down.Store(true)
+	slow := &holdFailedEnd{}
+	svc := store.New(unreadablePack{w.spy, &down}, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta), store.WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(slow))))
+	synctest.Test(t, func(t *testing.T) {
+		slow.gate = make(chan struct{})
+		var ops atomic.Int64
+		release, packGo := make(chan struct{}), make(chan struct{})
+		w.spy.hold = func(key string) chan struct{} {
+			switch {
+			case strings.HasSuffix(key, ".pack"):
+				return packGo
+			case strings.Contains(key, "operations"):
+				ops.Add(1)
+				return release
+			}
+			return nil
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.Drain(t.Context(), repo, store.DrainLimits{Bodies: drainedBodies, Bytes: 1 << 20})
+			done <- err
+		}()
+		synctest.Wait()
+		close(packGo)
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		close(slow.gate)
+		if err := <-done; !errors.Is(err, store.ErrBusy) {
+			t.Errorf("drain = %v, want the busy error of the read-back", err)
+		}
+		if n := ops.Load(); n != 7 {
+			t.Errorf("%d op writes started, want the 7 that were in flight when the read-back failed", n)
+		}
+		if n, _ := svc.Pending(t.Context(), repo); n != drainedBodies {
+			t.Errorf("pending = %d, want all %d bodies kept", n, drainedBodies)
+		}
+		if got := opBytes(t, w, 2); got != "b" {
+			t.Errorf("an op whose write finished holds %q after the failed read-back, want its bytes kept", got)
+		}
+		down.Store(false)
+		w.spy.hold = nil
+		if _, err := svc.Drain(t.Context(), repo, store.DrainLimits{Bodies: drainedBodies, Bytes: 1 << 20}); err != nil {
+			t.Fatal(err)
+		}
+		if n, _ := svc.Pending(t.Context(), repo); n != 0 {
+			t.Errorf("pending = %d after the retry, want 0", n)
+		}
+	})
+}
+
+type holdVerifyStart struct {
+	sdktrace.SpanProcessor
+	gate chan struct{}
+}
+
+func (h *holdVerifyStart) OnStart(_ context.Context, sp sdktrace.ReadWriteSpan) {
+	if strings.HasSuffix(sp.Name(), ".verify") {
+		<-h.gate
+	}
+}
+func (h *holdVerifyStart) OnEnd(sdktrace.ReadOnlySpan)      {}
+func (h *holdVerifyStart) Shutdown(context.Context) error   { return nil }
+func (h *holdVerifyStart) ForceFlush(context.Context) error { return nil }
+
+func TestAnOpThatFailsWhileTheReadBackSpanStartsKeepsItsErrorAndSkipsTheReadBack(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	if _, err := w.meta.Claim(t.Context(), "ws1", 1, "o1", repo.String()); err != nil {
+		t.Fatal(err)
+	}
+	commitOpBodies(t, w, drainedBodies, duplicateOfTheFirst)
+	bad := &failOnce{Store: w.mem, suffix: fmt.Sprintf("%032x", 1)}
+	bad.armed.Store(true)
+	w.spy.Store = bad
+	var down atomic.Bool
+	down.Store(true)
+	reads := &packReads{Store: unreadablePack{w.spy, &down}}
+	slow := &holdVerifyStart{}
+	svc := store.New(reads, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta), store.WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(slow))))
+	synctest.Test(t, func(t *testing.T) {
+		slow.gate = make(chan struct{})
+		release := make(chan struct{})
+		w.spy.hold = func(key string) chan struct{} {
+			if strings.Contains(key, "operations") {
+				return release
+			}
+			return nil
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.Drain(t.Context(), repo, store.DrainLimits{Bodies: drainedBodies, Bytes: 1 << 20})
+			done <- err
+		}()
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		close(slow.gate)
+		err := <-done
+		if err == nil || !strings.Contains(err.Error(), "refused the write") || errors.Is(err, store.ErrBusy) {
+			t.Errorf("drain = %v, want the error of the failed op write and not the busy error of the read-back", err)
+		}
+		if n := reads.n.Load(); n != 0 {
+			t.Errorf("%d pack reads, want the read-back skipped once an op write had failed", n)
+		}
+	})
+}
+
 type holdFailedEnd struct {
 	sdktrace.SpanProcessor
 	gate chan struct{}
@@ -486,7 +621,8 @@ func TestADrainThatFailsRetiresNothingStartsNoWriteAfterTheFailureAndItsRetryFin
 	bad.armed.Store(true)
 	w.spy.Store = bad
 	slow := &holdFailedEnd{}
-	svc := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta), store.WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(slow))))
+	reads := &packReads{Store: w.spy}
+	svc := store.New(reads, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithSmall(w.meta), store.WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(slow))))
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
 		slow.gate = make(chan struct{})
@@ -522,6 +658,9 @@ func TestADrainThatFailsRetiresNothingStartsNoWriteAfterTheFailureAndItsRetryFin
 		}
 		if n := ops.Load(); n != 7 {
 			t.Errorf("%d op writes started, want the 7 that were in flight and none after the failure", n)
+		}
+		if n := reads.n.Load(); n != 0 {
+			t.Errorf("%d pack reads after an op write failed, want the read-back skipped", n)
 		}
 		if n, _ := svc.Pending(ctx, repo); n != drainedBodies {
 			t.Errorf("pending = %d after a failed drain, want all %d bodies", n, drainedBodies)
