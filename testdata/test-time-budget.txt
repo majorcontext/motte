@@ -21,7 +21,7 @@ package internal/server 25
 package internal/store 20
 # The large blob tests send blobs of many MiB through the upload and read ops.
 package internal/vfs/ctl 15
-# The tests of e2e/macos build motte-vfsd and run four real mounts one after the other.
+# The tests of e2e/macos build motte-vfsd and run five real mounts, some of them at the same time.
 package e2e/macos 15
 # The takeover tests of e2e/linux mount a daemon, take the mount over twice with a prober that asks the control socket, and build motte-vfsd once. A third test takes it over once with a relative control path. The reference run took 14.93 s for the package and about 14.85 s for each of the two first tests at factor 1.00; three more tests (the rollback on a read-only directory, the sweep of the names of an attempt, and two daemons that share a directory) bring the reference run to 19.2 s; the limit of 30 s leaves room for a slower runner.
 # The CSI cases add five plugin tests with a held old plugin or a foreign handoff name, two registrar tests that build the registrar from its tag once, and a second build of motte-vfsd with the tag e2ehook. The compat run on the runner measured 30.08 s for the package at factor 1.63, and 20.48 s for the slowest case (a registrar test, which clones and builds the registrar once); 45 s leaves room for a slower runner.
@@ -145,12 +145,13 @@ count internal/vfs/store processes 4
 # The history mark test makes its history with git init and two git fast-import runs: 3 processes.
 count internal/vfs/importer processes 20
 count internal/repocheck processes 2
-# One service, by TestBarrierSnapshotRecordsEveryWrite. The 17 processes are the pluginkit probe of each of the 4
-# tests (4), the mapping helper and the two shell helpers of the writers that TestBarrier and the snapshot test start
-# (6), the mapping helper of TestBarrierMappedPageWrittenAgain (1), the rewriting helper of the snapshot test (1), and
-# go build of motte-vfsd, mount-fskit and the three jj commands of the snapshot test (5).
-count e2e/macos servers 1
-count e2e/macos processes 17
+# One service for each of TestBarrierSnapshotRecordsEveryWrite and TestDaemonOnAMount. The 16 processes are the
+# mapping helper and the two shell helpers of the writers that TestBarrier and the snapshot test start (6), the mapping
+# helper of TestBarrierMappedPageWrittenAgain (1), the rewriting helper of the snapshot test (1), the one go build of
+# motte-vfsd that the tests share (1), the daemon of the snapshot test and the three jj commands (4), and the three
+# daemons of TestDaemonOnAMount: the first, the refused second and the restarted one (3).
+count e2e/macos servers 2
+count e2e/macos processes 16
 # The test of e2e/linux mounts one motte-vfsd and runs jj four times; it builds motte-vfsd when no binary is given.
 # The smoke test of a fresh start adds one server and one daemon. Its limit of 20 s is above the 10 s default because the first test of the package that needs motte-vfsd builds it, and the others wait for that one build. The rollback, sweep and shared-directory tests add three servers and seven processes: three daemons, two and two, and the shared-directory test reuses the store of its sibling. The takeover tests add three servers and nine processes: one server for each test, and one build of motte-vfsd shared by the tests, three daemons in each of two tests and two in the third.
 count e2e/linux servers 9

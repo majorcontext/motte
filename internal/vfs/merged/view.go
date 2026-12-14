@@ -20,6 +20,12 @@ func (t token) String(boot string) string { return fmt.Sprintf("%s:%d", boot, ui
 
 func (f *FS) BaseTree() string { return f.v.BaseTree() }
 
+// InBase reports whether the base tree holds a node at path, as the merged path of the view, whatever the view shows.
+func (f *FS) InBase(ctx context.Context, path string) (bool, error) {
+	_, ok, err := f.v.UpperBase().Lookup(ctx, path)
+	return ok, err
+}
+
 func (f *FS) Stats() ctl.Stats { return f.v.Stats() }
 
 func (f *FS) CallStats() *tel.CallStats { return f.v.CallStats() }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -74,6 +75,15 @@ var scenarios = []scenario{
 		{func(t *testing.T, e env) { must(t, e.v.remove("e", true)) }, "e:deleted", false},
 	}},
 	{"replace by rename", []step{{func(t *testing.T, e env) { must(t, e.v.rename("f", "g")); e.read(t, "g", "F") }, "f:deleted g:file", false}}},
+	{"rename over a non-empty directory", []step{
+		{func(t *testing.T, e env) {
+			if err := e.v.rename("d", "e"); !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
+				t.Fatalf("rename of a directory over a non-empty directory answers %v, want ENOTEMPTY or EEXIST", err)
+			}
+			e.read(t, "d/x", "X")
+			e.read(t, "e/y", "Y")
+		}, "", true},
+	}},
 	{"exclusive create", []step{
 		{func(t *testing.T, e env) {
 			if err := e.v.create("a", "x"); !errors.Is(err, fs.ErrExist) {
@@ -475,6 +485,14 @@ type memStore struct {
 	root  gitpack.SHA
 	blobs map[gitpack.SHA][]byte
 	trees map[gitpack.SHA]*store.Tree
+	// fetch runs before the store answers for a blob.
+	fetch func(gitpack.SHA)
+}
+
+func (m *memStore) hookFetch(s gitpack.SHA) {
+	if m.fetch != nil {
+		m.fetch(s)
+	}
 }
 
 func (m *memStore) Commit(ctx context.Context, _ gitpack.SHA) (gitpack.SHA, time.Time, error) {
@@ -487,6 +505,7 @@ func (m *memStore) Blobs(ctx context.Context, shas []gitpack.SHA) ([][]byte, err
 	}
 	out := make([][]byte, len(shas))
 	for i, s := range shas {
+		m.hookFetch(s)
 		b, ok := m.blobs[s]
 		if !ok {
 			return nil, fmt.Errorf("no blob %s", s)
@@ -500,6 +519,7 @@ func (m *memStore) OpenBlob(ctx context.Context, s gitpack.SHA) (int64, io.ReadC
 	if err := ctx.Err(); err != nil {
 		return 0, nil, err
 	}
+	m.hookFetch(s)
 	b, ok := m.blobs[s]
 	if !ok {
 		return 0, nil, fmt.Errorf("no blob %s", s)
@@ -523,7 +543,14 @@ type dirNode struct {
 
 func NewWorkspace(t *testing.T, leaves map[string]string) transport.Workspace {
 	t.Helper()
-	ms := &memStore{blobs: map[gitpack.SHA][]byte{}, trees: map[gitpack.SHA]*store.Tree{}}
+	return NewWorkspaceFetching(t, leaves, nil)
+}
+
+// NewWorkspaceFetching is NewWorkspace with a store that calls fetch before it answers for a blob, so a test can hold
+// a fetch.
+func NewWorkspaceFetching(t *testing.T, leaves map[string]string, fetch func(gitpack.SHA)) transport.Workspace {
+	t.Helper()
+	ms := &memStore{blobs: map[gitpack.SHA][]byte{}, trees: map[gitpack.SHA]*store.Tree{}, fetch: fetch}
 	c := store.NewCache(ms, t.TempDir())
 	root := &dirNode{kids: map[string]*dirNode{}}
 	for p, body := range leaves {

@@ -37,6 +37,9 @@ func TestMain(m *testing.M) {
 }
 
 func mounted(dir string) bool {
+	if parent, err := filepath.EvalSymlinks(filepath.Dir(dir)); err == nil {
+		dir = filepath.Join(parent, filepath.Base(dir))
+	}
 	n, _ := unix.Getfsstat(nil, unix.MNT_NOWAIT)
 	buf := make([]unix.Statfs_t, n+8)
 	n, _ = unix.Getfsstat(buf, unix.MNT_NOWAIT)

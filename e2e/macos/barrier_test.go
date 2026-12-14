@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -24,7 +23,7 @@ import (
 
 	"go.majorcontext.com/motte/internal/vfs/merged"
 	"go.majorcontext.com/motte/internal/vfs/transport"
-	"go.majorcontext.com/motte/internal/vfs/transport/fskit"
+	"go.majorcontext.com/motte/internal/vfs/transport/nfs"
 	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
 )
 
@@ -47,21 +46,12 @@ type mount struct {
 	root string
 }
 
-func attach(t *testing.T, sync func() error) mount {
+func attach(t *testing.T) mount {
 	t.Helper()
-	const env = "MOTTE_TEST_REQUIRE_FSKIT"
-	if out, _ := testcount.Command(t, "pluginkit", "-mAv", "-p", "com.apple.fskit.fsmodule").Output(); !strings.Contains(string(out), "MotteFS") {
-		transporttest.SkipOrFail(t, env, "pluginkit does not list the MotteFS extension")
-	}
-	group := os.Getenv("MOTTE_TEST_FSKIT_GROUP")
-	if group == "" {
-		transporttest.SkipOrFail(t, env, "MOTTE_TEST_FSKIT_GROUP names no group container directory")
-	}
 	w := transporttest.NewWorkspace(t, map[string]string{"keep": "K"})
-	w.StateDir = filepath.Join(filepath.Dir(w.StateDir), fmt.Sprintf("barrier%d-%d", os.Getpid(), mounts.Add(1)))
-	att, err := fskit.New(fskit.Options{GroupDir: group, SyncFS: sync}).Attach(t.Context(), w)
+	att, err := nfs.New(nfs.Options{}).Attach(t.Context(), w)
 	if err != nil {
-		t.Fatal(err)
+		transporttest.SkipOrFail(t, "MOTTE_TEST_REQUIRE_NFS", "the host cannot mount: "+err.Error())
 	}
 	t.Cleanup(func() {
 		if err := att.Detach(context.Background()); err != nil {
@@ -144,7 +134,11 @@ func TestMain(m *testing.M) {
 	if path := os.Getenv("MOTTE_BARRIER_MAP"); path != "" {
 		os.Exit(mapHelper(path))
 	}
-	os.Exit(testcount.Run(m))
+	code := testcount.Run(m)
+	if vfsdPath != "" {
+		_ = os.RemoveAll(filepath.Dir(vfsdPath))
+	}
+	os.Exit(code)
 }
 
 // words is a payload of 8-byte big-endian words that all hold n. A page that the kernel never delivered reads as
@@ -359,6 +353,13 @@ func startWriters(t *testing.T, h *holders, root string) (want map[string][]byte
 	_, err = f.Write(want["held-open"])
 	mustf(t, err, "write %s", heldPath)
 
+	keep := put("keep", payload(10))
+	kf, err := os.OpenFile(keep, os.O_WRONLY, 0)
+	mustf(t, err, "open %s", keep)
+	h.add(func() { kf.Close() })
+	_, err = kf.Write(want["keep"])
+	mustf(t, err, "write %s", keep)
+
 	overwritten := put("overwritten", payload(9))
 	of, err := os.OpenFile(overwritten, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	mustf(t, err, "open %s", overwritten)
@@ -371,11 +372,12 @@ func startWriters(t *testing.T, h *holders, root string) (want map[string][]byte
 	return want
 }
 
-// TestBarrier is the release gate of the sync(2) barrier: after Barrier returns, every write that returned before
+// TestBarrier is the release gate of the barrier: after Barrier returns, every write that returned before
 // the call is in the daemon, byte for byte, and no write arrives later. Nothing here closes, syncs or unmaps a
 // file before the barrier.
 func TestBarrier(t *testing.T) {
-	m := attach(t, nil)
+	t.Parallel()
+	m := attach(t)
 	var h holders
 	defer h.release()
 	want := startWriters(t, &h, m.root)
@@ -410,7 +412,8 @@ func TestBarrier(t *testing.T) {
 // the daemon holds after the barrier is from a copy that had completed before it began, or a later one, and from no
 // copy that the helper never started. After the rewrites stop, a second barrier gives the last copy exactly.
 func TestBarrierMappedPageWrittenAgain(t *testing.T) {
-	m := attach(t, nil)
+	t.Parallel()
+	m := attach(t)
 	var h holders
 	defer h.release()
 	rewriter := mapProcess(t, &h, filepath.Join(m.root, "again"), false)
@@ -429,7 +432,8 @@ func TestBarrierMappedPageWrittenAgain(t *testing.T) {
 // sequence number. A write that returned before the barrier began has its number in the daemon after the barrier
 // returned, or a later one.
 func TestBarrierWithRacingWriters(t *testing.T) {
-	m := attach(t, nil)
+	t.Parallel()
+	m := attach(t)
 	const writers = 8
 	var stop atomic.Bool
 	var wg sync.WaitGroup

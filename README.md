@@ -76,7 +76,7 @@ What works:
 
 The limits:
 
-- A release ships the Linux daemon only. On macOS 27 the daemon serves a workspace through FSKit, but you build and sign the `Motte` app in `macos/` yourself. On other systems `motte-vfsd` prints a message and exits.
+- A release ships the Linux daemon only. On macOS the daemon serves a workspace with `motte-vfsd mount-nfs`, which mounts a loopback NFS export as the user and needs no app. The FSKit path needs macOS 27, and you build and sign the `Motte` app in `macos/` yourself. On other systems `motte-vfsd` prints a message and exits.
 - On Linux the daemon mounts with FUSE and needs root, or a host that lets it read `trusted.*` file attributes.
 - The service does not offer shallow fetches. Clone without `--depth`.
 - An object is at most 16 MiB, except a large blob: it can be up to 256 MiB, and only through the blob routes. A blob over 256 MiB cannot be stored.

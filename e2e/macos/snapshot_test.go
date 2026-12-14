@@ -3,25 +3,18 @@
 package macos_test
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 
 	"go.majorcontext.com/tools/testcount"
 
-	"go.majorcontext.com/motte/api"
-	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
-	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
-	"go.majorcontext.com/motte/testserver"
-	"go.majorcontext.com/motte/volume"
 )
 
 // jjBinary is the jj of the crate: MOTTE_TEST_JJ, or jj/target/release/jj. MOTTE_TEST_REQUIRE_JJ=1 makes a missing
@@ -57,64 +50,14 @@ func treeBlobs(t *testing.T, data []byte) map[string]string {
 	return out
 }
 
-// TestBarrierSnapshotRecordsEveryWrite runs the real jj motte snapshot over a real mount-fskit process, with the
+// TestBarrierSnapshotRecordsEveryWrite runs the real jj motte snapshot over a real mount-nfs process, with the
 // writes of TestBarrier still unsynced, and requires the blob of each path in the new tree to equal its payload.
 func TestBarrierSnapshotRecordsEveryWrite(t *testing.T) {
-	const env = "MOTTE_TEST_REQUIRE_FSKIT"
-	if out, _ := testcount.Command(t, "pluginkit", "-mAv", "-p", "com.apple.fskit.fsmodule").Output(); !strings.Contains(string(out), "MotteFS") {
-		transporttest.SkipOrFail(t, env, "pluginkit does not list the MotteFS extension")
-	}
-	group := os.Getenv("MOTTE_TEST_FSKIT_GROUP")
-	if group == "" {
-		transporttest.SkipOrFail(t, env, "MOTTE_TEST_FSKIT_GROUP names no group container directory")
-	}
+	t.Parallel()
 	jj := jjBinary(t)
-
-	const repo = "gh:acme/widgets"
-	srv := testserver.Start(t)
-	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
-	_, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo})
-	mustf(t, err, "claim")
-	nodeGrant := srv.NodeGrant(t, "w1", 1, repo)
-	st := &store.HTTPStore{BaseURL: srv.URL, Grant: client.StaticGrant(nodeGrant)}
-	blob := gitpack.Object{Type: gitpack.Blob, Data: []byte("K")}
-	root := gitpack.Object{Type: gitpack.Tree, Data: store.EncodeTree([]store.Entry{{Name: "keep", Mode: 0o100644, SHA: gitpack.Hash(blob.Type, blob.Data)}})}
-	commit := gitpack.Object{Type: gitpack.Commit, Data: []byte(fmt.Sprintf("tree %s\nauthor a <a@x> 1700000000 +0000\ncommitter a <a@x> 1700000000 +0000\n\nm\n", gitpack.Hash(root.Type, root.Data)))}
-	mustf(t, st.PutObjects(t.Context(), []gitpack.Object{blob, root, commit}), "put the base")
-	base := gitpack.Hash(commit.Type, commit.Data).String()
-
-	vfsd := filepath.Join(t.TempDir(), "motte-vfsd")
-	build := testcount.Command(t, "go", "build", "-o", vfsd, "go.majorcontext.com/motte/cmd/motte-vfsd")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build motte-vfsd: %v\n%s", err, out)
-	}
-	tmp := t.TempDir()
-	mnt := filepath.Join(tmp, "mnt")
-	ctlDir, err := os.MkdirTemp("", "c")
-	mustf(t, err, "ctl dir")
-	t.Cleanup(func() { _ = os.RemoveAll(ctlDir) })
-	sock := filepath.Join(ctlDir, "s")
-	cmd := testcount.Command(t, vfsd, "mount-fskit", "-api", srv.URL, "-commit", base, "-workspace", "w1", "-repo", repo,
-		"-epoch", "1", "-group", group, "-state", filepath.Join(tmp, fmt.Sprintf("snap%d-%d", os.Getpid(), mounts.Add(1))),
-		"-cache", filepath.Join(tmp, "cache"), "-mnt", mnt, "-ctl-sock", sock)
-	cmd.Env = append(os.Environ(), volume.GrantEnv+"="+nodeGrant)
-	stderr, err := cmd.StderrPipe()
-	mustf(t, err, "stderr")
-	mustf(t, cmd.Start(), "start mount-fskit")
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
-	log := bufio.NewScanner(stderr)
-	for ready := false; !ready; {
-		if !log.Scan() {
-			t.Fatalf("mount-fskit ended before it mounted: %v", <-exited)
-		}
-		ready = strings.Contains(log.Text(), `"msg":"mounted"`)
-	}
-	go func() {
-		for log.Scan() {
-		}
-	}()
+	d := newDaemon(t)
+	st, base, tmp, mnt, sock := d.st, d.base, d.tmp, d.mnt, d.sock
+	cmd, exited := d.start(t)
 
 	cfg := filepath.Join(tmp, "jj.toml")
 	mustf(t, os.WriteFile(cfg, []byte("[user]\nname = \"t\"\nemail = \"t@example.test\"\n"), 0o600), "jj config")
@@ -165,8 +108,8 @@ func TestBarrierSnapshotRecordsEveryWrite(t *testing.T) {
 		t.Errorf("rewritten: the snapshot after the last copy %d holds another blob, want %s", last, sha)
 	}
 	h.release()
-	mustf(t, cmd.Process.Signal(syscall.SIGTERM), "stop mount-fskit")
-	mustf(t, <-exited, "mount-fskit after SIGTERM")
+	mustf(t, cmd.Process.Signal(syscall.SIGTERM), "stop mount-nfs")
+	mustf(t, <-exited, "mount-nfs after SIGTERM")
 }
 
 func mustSHA(t *testing.T, s string) gitpack.SHA {
