@@ -101,7 +101,7 @@ count testserver servers 9
 count cmd/motte-loadtest servers 1
 # The baseline tests run every scenario on a tiny corpus, and each scenario starts a service for each repetition.
 count cmd/motte-loadtest/baseline servers 27
-# TestMountFSKitServesTheCommitAndUnmountsOnSIGTERM starts one service and one daemon process.
+# TestMountNFSServesTheCommitAndUnmountsOnSIGTERM starts one service and one daemon process.
 count cmd/motte-vfsd servers 1
 count cmd/motte-vfsd processes 1
 # meta/d1 starts one fake proxy server for each conformance case and each of its own tests, with the 8 position conformance cases, the paged listing of pending lands, the search manifest swap and its race against a collector, and the tests of a losing search swap and of a swap that passes its deadline while its batch runs.

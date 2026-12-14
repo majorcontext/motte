@@ -27,12 +27,8 @@ func mountNFS(ctx context.Context, port int, target string) error {
 	return nil
 }
 
-func unmountNFS(ctx context.Context, target string, force bool) error {
-	args := []string{target}
-	if force {
-		args = []string{"-f", target}
-	}
-	if out, err := exec.CommandContext(ctx, "/sbin/umount", args...).CombinedOutput(); err != nil {
+func unmountNFS(ctx context.Context, target string) error {
+	if out, err := exec.CommandContext(ctx, "/sbin/umount", target).CombinedOutput(); err != nil {
 		return fmt.Errorf("umount: %w: %s", err, out)
 	}
 	return nil

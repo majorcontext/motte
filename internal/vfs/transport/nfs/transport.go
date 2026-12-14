@@ -48,10 +48,7 @@ type Transport struct{ o Options }
 
 func New(o Options) *Transport { return &Transport{o} }
 
-var (
-	_ transport.Transport = (*Transport)(nil)
-	_ transport.Reclaimer = (*Transport)(nil)
-)
+var _ transport.Transport = (*Transport)(nil)
 
 type Attachment struct {
 	*direct.Attachment
@@ -394,12 +391,12 @@ func (a *Attachment) Detach(ctx context.Context) error {
 }
 
 func (a *Attachment) unmount(ctx context.Context) error {
-	err := unmountNFS(ctx, a.target, false)
+	err := unmountNFS(ctx, a.target)
 	for i := 1; err != nil && i < unmountTries; i++ {
 		if werr := clock.Wait(ctx, a.clk, unmountPause); werr != nil {
 			return errors.Join(err, werr)
 		}
-		err = unmountNFS(ctx, a.target, false)
+		err = unmountNFS(ctx, a.target)
 	}
 	return err
 }
@@ -411,26 +408,4 @@ func (a *Attachment) stop() error {
 		<-a.served
 	})
 	return a.tab.close()
-}
-
-// Release unmounts what a process that died left for w, without deleting state. It reports whether StateDir exists.
-func (t *Transport) Release(ctx context.Context, w transport.Workspace) (bool, error) {
-	target, err := resolveTarget(w.Target)
-	if err == nil {
-		var up bool
-		if up, _, err = mountedAt(ctx, target, storedPort(filepath.Join(w.StateDir, "nfs"))); err == nil && up {
-			if err = unmountNFS(ctx, target, false); err != nil {
-				err = unmountNFS(ctx, target, true)
-			}
-		}
-	}
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false, err
-	}
-	_, serr := os.Stat(w.StateDir)
-	return serr == nil, nil
-}
-
-func (t *Transport) Remove(_ context.Context, w transport.Workspace) error {
-	return os.RemoveAll(w.StateDir)
 }

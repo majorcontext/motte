@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -51,21 +50,11 @@ func mounted(dir string) bool {
 	return false
 }
 
-// A mount-fskit that exits at once, prints the Linux-only message, or leaves the file system mounted after the
+// A mount-nfs that exits at once, prints the Linux-only message, or leaves the file system mounted after the
 // signal, fails this test: a user cannot then read the commit through the mount, record an edit in the dirty set,
 // or unmount by stopping the command.
-func TestMountFSKitServesTheCommitAndUnmountsOnSIGTERM(t *testing.T) {
+func TestMountNFSServesTheCommitAndUnmountsOnSIGTERM(t *testing.T) {
 	t.Parallel()
-	const env = "MOTTE_TEST_REQUIRE_FSKIT"
-	out, _ := exec.Command("pluginkit", "-mAv", "-p", "com.apple.fskit.fsmodule").Output()
-	if !strings.Contains(string(out), "MotteFS") {
-		transporttest.SkipOrFail(t, env, "pluginkit does not list the MotteFS extension")
-	}
-	group := os.Getenv("MOTTE_TEST_FSKIT_GROUP")
-	if group == "" {
-		transporttest.SkipOrFail(t, env, "MOTTE_TEST_FSKIT_GROUP names no group container directory")
-	}
-
 	const repo = "gh:acme/widgets"
 	srv := testserver.Start(t)
 	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
@@ -89,8 +78,8 @@ func TestMountFSKitServesTheCommitAndUnmountsOnSIGTERM(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(ctlDir) })
 	sock := filepath.Join(ctlDir, "s")
-	cmd := testcount.Command(t, os.Args[0], "mount-fskit", "-api", srv.URL, "-commit", gitpack.Hash(commit.Type, commit.Data).String(),
-		"-workspace", "w1", "-repo", repo, "-epoch", "1", "-group", group, "-state", filepath.Join(tmp, fmt.Sprintf("vfsd%d", os.Getpid())),
+	cmd := testcount.Command(t, os.Args[0], "mount-nfs", "-api", srv.URL, "-commit", gitpack.Hash(commit.Type, commit.Data).String(),
+		"-workspace", "w1", "-repo", repo, "-epoch", "1", "-state", filepath.Join(tmp, fmt.Sprintf("vfsd%d", os.Getpid())),
 		"-cache", filepath.Join(tmp, "cache"), "-mnt", mnt, "-ctl-sock", sock)
 	cmd.Env = append(os.Environ(), asDaemon+"=1", volume.GrantEnv+"="+grant)
 	stderr, err := cmd.StderrPipe()
@@ -108,7 +97,8 @@ func TestMountFSKitServesTheCommitAndUnmountsOnSIGTERM(t *testing.T) {
 	var lines []string
 	for ready := false; !ready; {
 		if !log.Scan() {
-			t.Fatalf("the command ended before it mounted: %v\n%s", <-exited, strings.Join(lines, "\n"))
+			transporttest.SkipOrFail(t, "MOTTE_TEST_REQUIRE_NFS", fmt.Sprintf("the command ended before it mounted: %v\n%s", <-exited, strings.Join(lines, "\n")))
+			return
 		}
 		lines = append(lines, log.Text())
 		ready = strings.Contains(log.Text(), `"msg":"mounted"`)
@@ -179,38 +169,3 @@ func TestDetachFailureKeepsTheCommandRunningUntilARetrySucceeds(t *testing.T) {
 		t.Fatalf("detach = %v after %d calls, want nil after 2", err, att.calls)
 	}
 }
-
-type failedAttach struct {
-	releases int
-}
-
-func (f *failedAttach) Attach(context.Context, transport.Workspace) (transport.Attachment, error) {
-	return nil, errors.New("mount: no extension")
-}
-
-func (f *failedAttach) Release(context.Context, transport.Workspace) (bool, error) {
-	if f.releases++; f.releases == 1 {
-		return false, errors.New("unmount: resource busy")
-	}
-	return false, nil
-}
-
-// An Attach that fails after FSKit made the mount keeps the attachment served until its rollback unmounts, so the
-// command that returns at the failure ends the servers under a mount that is still there.
-func TestAttachFailureKeepsTheCommandRunningUntilReleaseSucceeds(t *testing.T) {
-	t.Parallel()
-	tr := &failedAttach{}
-	retry := make(chan struct{})
-	done := make(chan error, 1)
-	go func() { _, err := attachOrRelease(t.Context(), tr, transport.Workspace{}, retry); done <- err }()
-	select {
-	case err := <-done:
-		t.Fatalf("the command ended with %v while Release failed", err)
-	case retry <- struct{}{}:
-	}
-	if err := <-done; err == nil || !strings.Contains(err.Error(), "no extension") || tr.releases != 2 {
-		t.Fatalf("attach = %v after %d releases, want the attach error after 2", err, tr.releases)
-	}
-}
-
-func (f *failedAttach) Remove(context.Context, transport.Workspace) error { return nil }

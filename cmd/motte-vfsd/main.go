@@ -2,8 +2,8 @@
 
 // Command motte-vfsd is the node daemon of the virtual workspace. On Linux, "mount" serves one commit of the
 // version control store as the read-only FUSE lower layer of a kernel overlay and "csi" serves the CSI node plugin
-// that mounts a workspace for each workspace pod of a node. On macOS, "mount-fskit" serves a workspace through the
-// MotteFS module. On both, "materialize" writes the checkout of a commit to a directory and "import" uploads a
+// that mounts a workspace for each workspace pod of a node. On macOS, "mount-nfs" serves a workspace through a
+// loopback NFS mount. On both, "materialize" writes the checkout of a commit to a directory and "import" uploads a
 // repository from a remote to the store with an import grant, and "upstream" records an imported commit as the
 // upstream tip of a branch.
 package main
@@ -59,7 +59,7 @@ func main() { os.Exit(run()) }
 // run enables trace export when OTEL_EXPORTER_OTLP_ENDPOINT is set, then runs the command.
 func run() int {
 	if len(os.Args) < 2 {
-		logger.Error("usage: motte-vfsd COMMAND [flags]; COMMAND is one of mount, csi, mount-fskit, materialize, import, upstream")
+		logger.Error("usage: motte-vfsd COMMAND [flags]; COMMAND is one of mount, csi, mount-nfs, materialize, import, upstream")
 		return 2
 	}
 	if probe, ok := probeCommands[os.Args[1]]; ok {

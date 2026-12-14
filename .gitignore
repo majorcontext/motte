@@ -2,5 +2,3 @@
 /deploy/cloudflare/*/node_modules/
 /deploy/cloudflare/*/.wrangler/
 /deploy/cloudflare/tofu/.terraform/
-/macos/Local.xcconfig
-/macos/MotteFSKit/.build/
