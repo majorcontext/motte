@@ -14,7 +14,7 @@ require (
 	github.com/google/codesearch v1.2.0
 	github.com/hanwen/go-fuse/v2 v2.11.0
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/klauspost/compress v1.20.1
+	github.com/klauspost/compress v1.20.5
 	github.com/prometheus/client_golang v1.25.0
 	github.com/willscott/go-nfs v0.0.0-00010101000000-000000000000
 	github.com/willscott/go-nfs-client v0.0.0-20261119163802-435f28074572
