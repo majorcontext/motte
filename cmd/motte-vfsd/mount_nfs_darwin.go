@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"go.majorcontext.com/motte/internal/clock"
+	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/ctlhost"
 	"go.majorcontext.com/motte/internal/vfs/store"
@@ -41,7 +42,14 @@ func runMountNFS(ctx context.Context, args []string) error {
 	if *mnt == "" || *state == "" || *cacheDir == "" || *ctlSock == "" {
 		return errors.New("-mnt, -state, -cache and -ctl-sock are required")
 	}
-	st, sha, err := sf.open("mount-nfs")
+	var st *store.HTTPStore
+	var sha gitpack.SHA
+	var err error
+	if sf.keyFile != "" && sf.workspace != "" {
+		st, sha, err = sf.openClaimed(ctx, "mount-nfs")
+	} else {
+		st, sha, err = sf.open("mount-nfs")
+	}
 	if err != nil {
 		return err
 	}

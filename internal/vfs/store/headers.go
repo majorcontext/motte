@@ -49,6 +49,14 @@ func HeadersFromEnv() (http.Header, error) {
 	return h, nil
 }
 
+// HeaderTransport returns rt with h added to every request that lacks those headers.
+func HeaderTransport(rt http.RoundTripper, h http.Header) http.RoundTripper {
+	if len(h) == 0 {
+		return rt
+	}
+	return headerTransport{rt, h}
+}
+
 // headerTransport adds headers to a request that lacks them. A header that the request has, the grant above all,
 // stays.
 type headerTransport struct {

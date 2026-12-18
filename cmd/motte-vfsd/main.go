@@ -26,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
+	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
@@ -150,6 +151,13 @@ func (s *storeFlags) open(mode string) (*store.HTTPStore, gitpack.SHA, error) {
 	grants, err := nodegrant.Resolve(s.keyFile, grant.ScopeRead, s.repo, os.Getenv)
 	if err != nil {
 		return nil, gitpack.SHA{}, err
+	}
+	return s.openWith(mode, grants)
+}
+
+func (s *storeFlags) openWith(mode string, grants client.GrantFunc) (*store.HTTPStore, gitpack.SHA, error) {
+	if s.api == "" {
+		return nil, gitpack.SHA{}, errors.New("-api is required")
 	}
 	sha, err := gitpack.ParseSHA(s.commit)
 	if err != nil {

@@ -69,6 +69,19 @@ func (m *Minter) Mint(pub volume.Publication) (string, error) {
 	return m.signer.Mint(grant.Claims{Scope: grant.ScopeNode, WS: pub.Workspace, Epoch: pub.Epoch, Repo: pub.Repo, Exp: m.now().Add(TTL).Unix()})
 }
 
+// Node returns a fresh node grant of the workspace for each call, so a mount outlives one grant.
+func (m *Minter) Node(repo, workspace string, epoch uint64) client.GrantFunc {
+	pub := volume.Publication{Workspace: workspace, Epoch: epoch, Repo: repo}
+	return func(context.Context) (string, error) { return m.Mint(pub) }
+}
+
+// Operator returns a fresh operator grant for each call.
+func (m *Minter) Operator() client.GrantFunc {
+	return func(context.Context) (string, error) {
+		return m.signer.Mint(grant.Claims{Scope: grant.ScopeOperator, Exp: m.now().Add(grant.ShortLife).Unix()})
+	}
+}
+
 func (m *Minter) Source(scope grant.Scope, repo string) KeySource {
 	return KeySource{m: m, scope: scope, repo: repo}
 }

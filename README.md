@@ -51,6 +51,27 @@ curl -s $MOTTE_URL/metrics | grep 'seconds_count.*blobs'
 
 The first command prints nothing: `ls` reads trees and no blob. After `cat`, the second command shows one request to `blobs/stream`, which fetched the blob of that file and the neighbouring blobs of its directory. Stop with `sudo umount ws/mnt`.
 
+## Develop on macOS
+
+On macOS the daemon mounts a workspace as a loopback NFS export. It needs no root and no app. Build the daemon and the `jj` binary with the `jj motte` subcommand from a clone of this repository:
+
+```
+go install ./cmd/motte ./cmd/motte-vfsd
+(cd jj && cargo build --release --locked --bin jj)
+```
+
+With a key that the service trusts for the `node` and `operator` scopes, the daemon claims a workspace and writes to the store with node grants of that key. `KEY` is the key file in the JSON form of `vfsd.key` above, `REPO` the repository and `COMMIT` the commit:
+
+```
+mkdir -p ~/ws/demo ~/.motte-ws/demo/ctl && chmod 700 ~/.motte-ws/demo/ctl
+S=~/.motte-ws/demo
+motte-vfsd mount-nfs -api $MOTTE_URL -grant-key-file KEY -repo native:REPO -commit COMMIT -workspace demo \
+  -state $S/state -cache $S/cache -ctl-sock $S/ctl/sock -mnt ~/ws/demo > $S/daemon.log 2>&1 &
+cd ~/ws/demo && jj motte init --sock $S/ctl/sock --commit COMMIT --jj-root $S/jj --origin-native --origin-default-branch main
+```
+
+Stop the daemon with `SIGTERM`; it unmounts the workspace. A new daemon with the same `-state` resumes the mount, and the changes stay. A service behind Cloudflare Access needs the headers of an Access service token in the file that `MOTTE_VFS_HEADERS_FILE` names (`CF-Access-Client-Id: ...` and `CF-Access-Client-Secret: ...`). The token of a browser sign-in expires.
+
 ## Run on Cloudflare
 
 motte also runs on Cloudflare. A Container Worker runs `cmd/motte`, R2 holds the objects, and D1 holds the metadata through the `d1proxy` Worker. A Cloudflare Access application is in front of the service. OpenTofu creates the R2 bucket, the D1 database and the Access application, and wrangler deploys the Workers. See [`deploy/cloudflare/README.md`](deploy/cloudflare/README.md).
