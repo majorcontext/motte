@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"syscall"
 	"time"
 
 	"github.com/go-git/go-billy/v5"
@@ -238,6 +239,9 @@ func (s *SetFileAttributes) Apply(changer billy.Change, fs billy.Filesystem, fil
 				return &NFSStatusError{NFSStatusNotSupp, os.ErrPermission}
 			}
 			if err := changer.Lchown(file, int(euid), int(egid)); err != nil {
+				if errors.Is(err, syscall.EPERM) {
+					return &NFSStatusError{NFSStatusPerm, err}
+				}
 				if errors.Is(err, os.ErrPermission) {
 					return &NFSStatusError{NFSStatusAccess, os.ErrPermission}
 				}

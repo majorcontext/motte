@@ -1702,6 +1702,8 @@ fn write_one(job: &WriteJob) -> io::Result<bool> {
                 if *exec {
                     f.set_permissions(fs::Permissions::from_mode(0o755))?;
                 }
+                drop(f);
+                unlisted_side_file(&job.disk)?;
                 Ok(true)
             }
             JobKind::Symlink(target) => match std::os::unix::fs::symlink(target, &job.disk) {
@@ -1721,6 +1723,25 @@ fn write_one(job: &WriteJob) -> io::Result<bool> {
         }
         other => other,
     }
+}
+
+/// The macOS NFS mount keeps a `._` name that its base tree lacks out of every listing, so a tracked file written
+/// there would vanish from the next snapshot.
+fn unlisted_side_file(disk: &Path) -> io::Result<()> {
+    let (Some(parent), Some(name)) = (disk.parent(), disk.file_name()) else {
+        return Ok(());
+    };
+    if !name.as_encoded_bytes().starts_with(b"._") {
+        return Ok(());
+    }
+    if fs::read_dir(parent)?.any(|e| e.is_ok_and(|e| e.file_name() == name)) {
+        return Ok(());
+    }
+    let _ = fs::remove_file(disk);
+    Err(io::Error::other(format!(
+        "{}: the mount keeps a ._ file that its base commit lacks out of the working copy; mount a commit that tracks it",
+        disk.display()
+    )))
 }
 
 fn run_write_jobs(jobs: &[WriteJob], workers: usize) -> Vec<io::Result<bool>> {

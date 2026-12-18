@@ -37,7 +37,7 @@ const (
 	unmountPause = 100 * time.Millisecond
 )
 
-// A refused call reaches the client as a status, so the log would repeat each refused create of an AppleDouble name.
+// A refused call reaches the client as a status, so the log would only repeat it.
 func init() { gonfs.Log.SetLevel(gonfs.FatalLevel) }
 
 type Options struct {
@@ -224,7 +224,7 @@ func resetExport(w transport.Workspace) error {
 			return err
 		}
 	}
-	return nil
+	return os.RemoveAll(filepath.Join(dir, "side"))
 }
 
 func (t *Transport) serve(ctx context.Context, d *direct.Attachment, w transport.Workspace, target string, up bool) (*Attachment, error) {
@@ -248,13 +248,14 @@ func (t *Transport) serve(ctx context.Context, d *direct.Attachment, w transport
 		return nil, errors.Join(err, l.Close(), tab.close())
 	}
 	a := &Attachment{Attachment: d, target: target, clk: clock.Or(w.Clock), l: l, tab: tab, served: make(chan struct{})}
-	a.srv = newServer(d.FS(), tab, fsid, uint32(os.Getuid()))
+	a.srv = newServer(d.FS(), tab, filepath.Join(dir, "side"), fsid, uint32(os.Getuid()))
 	go func() { _ = a.srv.Serve(l); close(a.served) }()
 	return a, nil
 }
 
-func newServer(m *merged.FS, tab *table, fsid [8]byte, uid uint32) *gonfs.Server {
-	return &gonfs.Server{Handler: &handler{fs: &FS{m: m, tab: tab}, fsid: fsid, uid: uid}, ConcurrentHandlers: handlers}
+func newServer(m *merged.FS, tab *table, side string, fsid [8]byte, uid uint32) *gonfs.Server {
+	f := &FS{m: m, tab: tab, side: side, uid: uid, gid: uint32(os.Getgid())}
+	return &gonfs.Server{Handler: &handler{fs: f, fsid: fsid, uid: uid}, ConcurrentHandlers: handlers}
 }
 
 // listen binds the port of the last run. A live mount holds the client on that port, so a port that is taken is an

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -83,7 +84,7 @@ func startExport(t *testing.T, d *direct.Attachment, dir string, opts ...exportO
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := newServer(d.FS(), tab, fsid, uint32(os.Getuid()))
+	srv := newServer(d.FS(), tab, dir+"/side", fsid, uint32(os.Getuid()))
 	h := srv.Handler.(*handler)
 	if wrap := config(opts).wrap; wrap != nil {
 		srv.Handler = wrap(h)
@@ -137,36 +138,83 @@ func TestAnotherUserIsRefused(t *testing.T) {
 	}
 }
 
-func TestAppleDoubleNamesOfTheViewStayOrdinary(t *testing.T) {
+// A ._ file that the view and the base tree lack holds the extended attributes that the macOS client writes, so a copy
+// of a file with attributes works; it must never reach the listing or the dirty set. A tracked ._ file stays ordinary.
+func TestAppleDoubleFilesOutsideTheViewStayHidden(t *testing.T) {
 	t.Parallel()
-	x := serveExport(t, map[string]string{"a": "A", "._a": "meta"}, t.TempDir())
+	x := serveExport(t, map[string]string{"a": "A", "._a": "meta", "d/f": "F"}, t.TempDir())
 	tgt := x.mount()
-	if _, err := tgt.Create("/._b", 0o644); err == nil {
-		t.Fatal("create of an AppleDouble name that the view lacks succeeded")
-	}
-	f, err := tgt.Open("/._a")
+	w, err := tgt.OpenFile("/._b", 0o644)
 	if err != nil {
-		t.Fatalf("open of a tracked AppleDouble name: %v", err)
+		t.Fatalf("create of a side file: %v", err)
 	}
-	if b, err := io.ReadAll(f); err != nil || string(b) != "meta" {
-		t.Fatalf("read of the tracked name gives %q, %v, want meta", b, err)
-	}
-	if es, err := tgt.ReadDirPlus("/"); err != nil || len(es) != 2 {
-		t.Fatalf("listing is %v, %v, want a and ._a", es, err)
-	}
-	if err := tgt.Rename("/a", "/._c"); err == nil {
-		t.Fatal("rename to an AppleDouble name that the base lacks succeeded")
-	}
-	if err := tgt.Remove("/._a"); err != nil {
+	if _, err := w.Write([]byte("attrs")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tgt.Create("/._a", 0o644); err != nil {
-		t.Fatalf("the tracked name does not come back after its removal: %v", err)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
 	}
-	if err := errors.Join(tgt.Rename("/._a", "/y"), tgt.Rename("/y", "/._a")); err != nil {
-		t.Fatalf("the tracked name does not survive a round trip through another name: %v", err)
+	if b := readAll(t, tgt, "/._b"); b != "attrs" {
+		t.Fatalf("side file reads %q, want attrs", b)
+	}
+	if b := readAll(t, tgt, "/._a"); b != "meta" {
+		t.Fatalf("tracked ._a reads %q, want meta", b)
+	}
+	if err := tgt.Rename("/a", "/._c"); err != nil {
+		t.Fatalf("rename of a view file to a side name: %v", err)
+	}
+	if b := readAll(t, tgt, "/._c"); b != "A" {
+		t.Fatalf("side file made by rename reads %q, want A", b)
+	}
+	if _, err := tgt.Create("/d/._f", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	es, err := tgt.ReadDirPlus("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range es {
+		names = append(names, e.Name())
+	}
+	if want := []string{"._a", "d"}; !slices.Equal(sorted(names), want) {
+		t.Fatalf("listing is %v, want %v", names, want)
+	}
+	dirty, _, err := x.d.Dirty(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range dirty {
+		if e.Path != "a" {
+			t.Fatalf("dirty set holds %q; want only the removal of a", e.Path)
+		}
+	}
+	if err := errors.Join(tgt.Remove("/d/._f"), tgt.Remove("/d/f"), tgt.RmDir("/d")); err != nil {
+		t.Fatalf("a directory whose only other entry is a side file is not removable: %v", err)
+	}
+	if err := tgt.Remove("/._b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tgt.Lookup("/._b"); err == nil {
+		t.Fatal("removed side file is still found")
 	}
 }
+
+func readAll(t *testing.T, tgt *nfsclient.Target, name string) string {
+	t.Helper()
+	f, err := tgt.Open(name)
+	if err != nil {
+		t.Fatalf("open %s: %v", name, err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	return string(b)
+}
+
+func sorted(s []string) []string { s = slices.Clone(s); slices.Sort(s); return s }
 
 // paused holds one call after its handle resolved, until proceed closes.
 type paused struct {

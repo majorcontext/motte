@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"go.majorcontext.com/motte/internal/gitpack"
 )
 
@@ -42,7 +44,8 @@ func TestDaemonOnAMount(t *testing.T) {
 	}
 }
 
-// A tracked name that starts with ._ is an ordinary file on the mount, and an absent one cannot be created.
+// A tracked name that starts with ._ is an ordinary file on the mount. An extended attribute of another file lands in
+// a ._ file that the listing and the dirty set never show.
 func trackedNameIsOrdinary(t *testing.T, d *daemon) {
 	tracked := filepath.Join(d.mnt, "._tracked")
 	if got, err := os.ReadFile(tracked); err != nil || string(got) != "meta" {
@@ -52,11 +55,25 @@ func trackedNameIsOrdinary(t *testing.T, d *daemon) {
 	if got, err := os.ReadFile(tracked); err != nil || string(got) != "edited" {
 		t.Fatalf("after the write the tracked name reads %q, %v, want edited", got, err)
 	}
+	keep := filepath.Join(d.mnt, "keep")
+	mustf(t, unix.Setxattr(keep, "com.example.tag", []byte("v"), 0), "set an extended attribute")
+	buf := make([]byte, 8)
+	if n, err := unix.Getxattr(keep, "com.example.tag", buf); err != nil || string(buf[:n]) != "v" {
+		t.Fatalf("the extended attribute reads %q, %v, want v", buf[:max(n, 0)], err)
+	}
 	if es, err := os.ReadDir(d.mnt); err != nil || len(es) != 3 {
 		t.Fatalf("the listing is %v, %v, want ._tracked, keep and skipped", es, err)
 	}
-	if err := os.WriteFile(filepath.Join(d.mnt, "._absent"), nil, 0o644); err == nil {
-		t.Fatal("create of an absent ._ name succeeded")
+	var dirty struct {
+		Entries []struct {
+			Path string `json:"path"`
+		} `json:"entries"`
+	}
+	d.ask(t, `{"op":"dirty"}`, &dirty)
+	for _, e := range dirty.Entries {
+		if e.Path == "._keep" {
+			t.Fatal("the dirty set holds the ._ file of an extended attribute")
+		}
 	}
 }
 

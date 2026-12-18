@@ -22,9 +22,10 @@ import (
 // FS shows merged.FS as a billy file system. Every call walks its path from the root, so it keeps no state that a
 // restart could lose, and it records the file ID of each path that it shows in the handle table.
 //
-// A name that starts with ._ is an AppleDouble file, which the macOS client writes for extended attributes. The view
-// has none, so a create of a ._ name that neither the view nor the base tree holds fails with EACCES; any other ._ file
-// is ordinary.
+// A name that starts with ._ is an AppleDouble file, which the macOS client writes for extended attributes. One that
+// neither the view nor the base tree holds is a side file: a host file under side, keyed by the file ID of its
+// directory, that a lookup by name reaches and that no listing, dirty set or snapshot shows. Any other ._ file is
+// ordinary.
 //
 // ns orders the walk of a path against a rename or a removal: a call walks and acts under the shared lock, and a
 // rename or a removal holds it exclusively. No call holds ns across a fetch from the store. Each call first walks its
@@ -32,9 +33,11 @@ import (
 // Data I/O acts on the node and holds no lock. A handle names its node by a pin, the file ID that the last name of its
 // path carries after a NUL byte; a walk that finds another node at a pinned name answers ESTALE.
 type FS struct {
-	m   *merged.FS
-	tab *table
-	ns  sync.RWMutex
+	m        *merged.FS
+	tab      *table
+	side     string
+	uid, gid uint32
+	ns       sync.RWMutex
 }
 
 var (
@@ -84,8 +87,8 @@ func join(comps []string) string { return strings.Join(comps, "/") }
 
 func appleDouble(name string) bool { return strings.HasPrefix(name, "._") }
 
-// refuseNew denies the creation of an AppleDouble name that neither the view nor the base tree holds. A tracked name
-// can come back after a removal or a rename.
+// refuseNew denies a directory or a link at an AppleDouble name that neither the view nor the base tree holds: a side
+// file is only ever a regular file.
 func (f *FS) refuseNew(d merged.Entry, comps []string) error {
 	if !appleDouble(comps[len(comps)-1]) {
 		return nil
@@ -151,8 +154,8 @@ func (f *FS) forget(h merged.Handle) {
 	}
 }
 
-// parent walks to the directory of the last name of comps. create says that the caller makes that name, so an
-// AppleDouble name that the view lacks is denied.
+// parent walks to the directory of the last name of comps. create says that the caller makes that name, so refuseNew
+// applies.
 func (f *FS) parent(comps []string, pn pins, create bool) (merged.Entry, string, error) {
 	if len(comps) == 0 {
 		return merged.Entry{}, "", syscall.EINVAL
@@ -207,6 +210,15 @@ func (f *FS) Stat(name string) (os.FileInfo, error) {
 	f.ns.RLock()
 	defer f.ns.RUnlock()
 	e, err := f.walk(comps, pn)
+	if errors.Is(err, syscall.ENOENT) {
+		if dir, ok, _ := f.sideFound(comps, pn); ok {
+			fi, serr := f.sideStat(dir, comps[len(comps)-1])
+			if serr == nil {
+				f.tab.set(sideID(dir, comps[len(comps)-1]), join(comps))
+			}
+			return fi, serr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -246,6 +258,9 @@ func (f *FS) ReadDir(name string) ([]os.FileInfo, error) {
 func (f *FS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, error) {
 	comps, pn := splitPinned(name)
 	f.warm(comps)
+	if h, ok, err := f.openSide(comps, pn, name, flag, perm); ok || err != nil {
+		return h, err
+	}
 	e, err := f.open(comps, pn, flag, perm)
 	if err != nil {
 		return nil, err
@@ -258,6 +273,20 @@ func (f *FS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, erro
 		}
 	}
 	return &file{fs: f, h: e.Handle, name: name}, nil
+}
+
+func (f *FS) openSide(comps []string, pn pins, name string, flag int, perm os.FileMode) (billy.File, bool, error) {
+	f.ns.RLock()
+	defer f.ns.RUnlock()
+	dir, ok, err := f.sideEntry(comps, pn)
+	if !ok || err != nil {
+		return nil, false, err
+	}
+	h, err := f.sideOpen(dir, comps[len(comps)-1], name, flag, perm)
+	if err == nil {
+		f.tab.set(sideID(dir, comps[len(comps)-1]), join(comps))
+	}
+	return h, true, err
 }
 
 // open finds or creates the node and records its name, under the shared lock. It returns the node with its handle held.
@@ -305,15 +334,70 @@ func (f *FS) Rename(from, to string) error {
 		return err
 	}
 	defer f.forget(od.Handle)
-	nd, nn, err := f.parent(nc, npn, true)
+	nd, nn, err := f.parent(nc, npn, false)
 	if err != nil {
 		return err
 	}
 	defer f.forget(nd.Handle)
+	fromSide, err := f.onSide(od, oc)
+	if err != nil {
+		return err
+	}
+	toSide, err := f.onSide(nd, nc)
+	if err != nil {
+		return err
+	}
+	switch {
+	case fromSide && toSide:
+		if err := f.sideMove(od.FileID, on, nd.FileID, nn); err != nil {
+			return err
+		}
+		f.tab.move(join(oc), join(nc))
+		return nil
+	case fromSide:
+		return os.ErrPermission
+	case toSide:
+		return f.toSide(od, on, nd.FileID, nn, oc)
+	}
 	if err := f.m.Rename(bg(), od.Handle, on, nd.Handle, nn); err != nil {
 		return err
 	}
 	f.tab.move(join(oc), join(nc))
+	return nil
+}
+
+// toSide renames a view file to a side name: the bytes move to the side file and the view loses the file, so the
+// view never holds an AppleDouble file that the base tree lacks.
+func (f *FS) toSide(od merged.Entry, on string, dir uint64, nn string, oc []string) error {
+	e, err := f.m.Lookup(bg(), od.Handle, on)
+	if err != nil {
+		return err
+	}
+	defer f.forget(e.Handle)
+	if e.Kind != merged.KindFile {
+		return os.ErrPermission
+	}
+	h, err := f.sideOpen(dir, nn, nn, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fs.FileMode(e.Mode&0o777))
+	if err != nil {
+		return err
+	}
+	const chunk = 1 << 20
+	for off := int64(0); off < e.Size; off += chunk {
+		b, err := f.m.Read(bg(), e.Handle, off, chunk)
+		if err == nil {
+			_, err = h.Write(b)
+		}
+		if err != nil {
+			return errors.Join(err, h.Close())
+		}
+	}
+	if err := h.Close(); err != nil {
+		return err
+	}
+	if err := f.m.Unlink(bg(), od.Handle, on); err != nil {
+		return err
+	}
+	f.tab.del(join(oc))
 	return nil
 }
 
@@ -327,6 +411,19 @@ func (f *FS) Remove(name string) error {
 		return err
 	}
 	defer f.forget(d.Handle)
+	if side, err := f.onSide(d, comps); side || err != nil {
+		if err != nil {
+			return err
+		}
+		if id, pinned := pn[len(comps)-1]; pinned && id != sideID(d.FileID, base) {
+			return syscall.ESTALE
+		}
+		if err := os.Remove(f.sidePath(d.FileID, base)); err != nil {
+			return err
+		}
+		f.tab.del(join(comps))
+		return nil
+	}
 	e, err := f.m.Lookup(bg(), d.Handle, base)
 	if err != nil {
 		return err
@@ -337,10 +434,17 @@ func (f *FS) Remove(name string) error {
 	} else {
 		err = f.m.Unlink(bg(), d.Handle, base)
 	}
-	if err == nil {
-		f.tab.del(join(comps))
+	if err != nil {
+		return err
 	}
-	return err
+	f.tab.del(join(comps))
+	if e.Kind == merged.KindDir {
+		return f.sideDrop(e.FileID)
+	}
+	if err := os.Remove(f.sidePath(d.FileID, "._"+base)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (f *FS) Join(elem ...string) string { return path.Join(elem...) }
@@ -424,8 +528,31 @@ func (f *FS) Capabilities() billy.Capability {
 	return billy.ReadCapability | billy.WriteCapability | billy.ReadAndWriteCapability | billy.SeekCapability | billy.TruncateCapability
 }
 
+// sideAt returns the host path of the side file at name, when name is one.
+func (f *FS) sideAt(name string) (string, bool, error) {
+	comps, pn := splitPinned(name)
+	f.ns.RLock()
+	defer f.ns.RUnlock()
+	dir, ok, err := f.sideFound(comps, pn)
+	if !ok || err != nil {
+		return "", false, err
+	}
+	return f.sidePath(dir, comps[len(comps)-1]), true, nil
+}
+
 func (f *FS) set(name string, a merged.SetAttr) error {
 	e, err := f.node(name)
+	if errors.Is(err, syscall.ENOENT) {
+		if p, ok, serr := f.sideAt(name); ok || serr != nil {
+			if serr != nil {
+				return serr
+			}
+			if a.Mode != nil {
+				return os.Chmod(p, fs.FileMode(*a.Mode))
+			}
+			return nil
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -438,8 +565,8 @@ func (f *FS) Chmod(name string, mode os.FileMode) error {
 	m := uint32(mode.Perm())
 	return f.set(name, merged.SetAttr{Mode: &m})
 }
-func (f *FS) Lchown(string, int, int) error { return os.ErrPermission }
-func (f *FS) Chown(string, int, int) error  { return os.ErrPermission }
+func (f *FS) Lchown(string, int, int) error { return syscall.EPERM }
+func (f *FS) Chown(string, int, int) error  { return syscall.EPERM }
 
 // Chtimes keeps no access time. The client flushes an access time with a call that also names the modification time
 // that the file already has, so a call that sets nothing new changes nothing and does not dirty a file that was read.
@@ -448,6 +575,14 @@ func (f *FS) Chtimes(name string, _, mtime time.Time) error {
 		return nil
 	}
 	e, err := f.node(name)
+	if errors.Is(err, syscall.ENOENT) {
+		if p, ok, serr := f.sideAt(name); ok || serr != nil {
+			if serr != nil {
+				return serr
+			}
+			return os.Chtimes(p, mtime, mtime)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -525,6 +660,13 @@ func (f *FS) handleID(comps []string) (uint64, bool) {
 		return id, true
 	}
 	e, err := f.walk(comps, nil)
+	if errors.Is(err, syscall.ENOENT) {
+		if dir, ok, _ := f.sideFound(comps, nil); ok {
+			id := sideID(dir, comps[len(comps)-1])
+			f.tab.set(id, key)
+			return id, true
+		}
+	}
 	if err != nil {
 		return 0, false
 	}
@@ -547,6 +689,10 @@ func (f *FS) resolve(id uint64) ([]string, bool) {
 		return nil, false
 	}
 	comps, _ := splitPinned(p)
+	if isSideID(id) {
+		dir, ok, _ := f.sideFound(comps, nil)
+		return pin(comps, id), ok && sideID(dir, comps[len(comps)-1]) == id
+	}
 	e, err := f.walk(comps, nil)
 	if err != nil {
 		return nil, false
