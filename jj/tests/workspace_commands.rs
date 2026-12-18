@@ -787,6 +787,35 @@ fn restore_args(
 }
 
 #[test]
+fn a_restore_that_cannot_read_a_view_leaves_no_operation_without_it() {
+    use prost::Message as _;
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = f.workspace(&files(), &[]);
+    let out = flush(&f, &ws);
+    let head = out["op"].as_str().unwrap();
+    let op = std::fs::read(ws.jj_root.join(".jj/repo/op_store/operations").join(head)).unwrap();
+    let view = jj_lib::protos::simple_op_store::Operation::decode(&*op)
+        .unwrap()
+        .view_id;
+    let key = ("views".to_owned(), hex::encode(view));
+    f.daemon.state.lock().unwrap().op_objects.remove(&key);
+    let (mount, root) = (mount_of(&f, "no-view"), f.dir.path().join("no-view-root"));
+    let args = restore_args(&f, &ws, &out, &mount, &root);
+    let (ok, text) = f.jj_try(
+        &mount,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        &[],
+    );
+    assert!(!ok, "{text}");
+    assert!(
+        !root
+            .join(".jj/repo/op_store/operations")
+            .join(head)
+            .exists()
+    );
+}
+
+#[test]
 fn a_restore_refuses_op_bytes_that_do_not_hash_to_their_id() {
     let f = Fixture::with(FakeDaemon::full());
     let ws = f.workspace(&files(), &[]);
