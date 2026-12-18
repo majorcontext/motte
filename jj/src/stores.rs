@@ -311,6 +311,7 @@ impl MotteOpStore {
             return;
         };
         let scratch = SimpleOpStore::load(dir.path(), self.2.clone());
+        let mut checked = Vec::new();
         for ((kind, hex), data) in got {
             let file = dir.path().join(kind).join(&hex);
             let written = std::fs::create_dir_all(dir.path().join(kind))
@@ -335,9 +336,39 @@ impl MotteOpStore {
                 }
             };
             if valid {
-                let _ = std::fs::rename(&file, self.1.join(kind).join(&hex));
+                checked.push((kind, hex, file));
             }
         }
+        let ops = checked.iter().filter(|(kind, ..)| *kind == "operations");
+        if self
+            .list_stored(ops.map(|(_, hex, _)| hex.as_str()))
+            .is_err()
+        {
+            checked.retain(|(kind, ..)| *kind != "operations");
+        }
+        for (kind, hex, file) in checked {
+            let _ = std::fs::rename(&file, self.1.join(kind).join(&hex));
+        }
+    }
+
+    fn list_stored<'a>(&self, ops: impl IntoIterator<Item = &'a str>) -> OpStoreResult<()> {
+        let Some(repo) = self.1.parent() else {
+            return Ok(());
+        };
+        record_flushed(&self.4, repo, ops).map_err(|e| OpStoreError::Other(e.to_string().into()))
+    }
+
+    fn publish_operation(
+        &self,
+        scratch: &Scratch,
+        id: &OperationId,
+        op: &Operation,
+    ) -> OpStoreResult<()> {
+        let valid = operation_has_id(op, id, scratch.store.root_operation_id());
+        if valid {
+            self.list_stored([id.hex().as_str()])?;
+        }
+        scratch.publish(valid)
     }
 
     /// Reads an object of the op log that this repo lacks from the daemon into a scratch op store
@@ -518,13 +549,13 @@ impl OpStore for MotteOpStore {
                     return self.0.read_operation(id).await;
                 };
                 let op = scratch.store.read_operation(id).await?;
-                scratch.publish(operation_has_id(&op, id, scratch.store.root_operation_id()))?;
+                self.publish_operation(&scratch, id, &op)?;
                 Ok(op)
             }
             Ok(_) | Err(OpStoreError::ReadObject { .. }) => {
                 let scratch = self.copy_of_damaged("operations", &id.hex())?;
                 let op = scratch.store.read_operation(id).await?;
-                scratch.publish(operation_has_id(&op, id, scratch.store.root_operation_id()))?;
+                self.publish_operation(&scratch, id, &op)?;
                 Ok(op)
             }
             Err(e) => Err(e),
@@ -1651,15 +1682,19 @@ pub fn put_ops(
             })
         })?;
     }
-    record_flushed(ctl.context(), repo_path, pending)
+    record_flushed(
+        ctl.context(),
+        repo_path,
+        pending.iter().map(|(op, _)| op.as_str()),
+    )
 }
 
-fn record_flushed(
+fn record_flushed<'a>(
     ctx: &CommandContext,
     repo_path: &Path,
-    pending: &[(String, String)],
+    ops: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), StoreError> {
-    let sent: String = pending.iter().map(|(op, _)| format!("{op}\n")).collect();
+    let sent: String = ops.into_iter().map(|op| format!("{op}\n")).collect();
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1773,7 +1808,7 @@ fn small_attempt(
     }
     match ctl.commit_small(&new, remote.0, &heads, &ops) {
         Ok(now) => {
-            let _ = record_flushed(ctx, repo, &pending);
+            let _ = record_flushed(ctx, repo, pending.iter().map(|(op, _)| op.as_str()));
             Ok(Some(now))
         }
         Err(e) => {
@@ -2086,6 +2121,49 @@ mod closure_tests {
             found.iter().map(|(op, _)| op.as_str()).collect::<Vec<_>>(),
             [b.hex()]
         );
+    }
+
+    #[test]
+    fn an_operation_from_the_daemon_without_its_view_is_not_uploaded_again() {
+        let (ctx, _guard) = crate::context::begin();
+        let (dir, daemon) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ops, root) = (
+            dir.path().join("op_store"),
+            RootOperationData {
+                root_commit_id: CommitId::from_bytes(&[0; 20]),
+            },
+        );
+        std::fs::create_dir_all(&ops).unwrap();
+        let (local, remote) = (
+            SimpleOpStore::init(&ops, root.clone()).unwrap(),
+            SimpleOpStore::init(daemon.path(), root.clone()).unwrap(),
+        );
+        let write = |store: &SimpleOpStore, parents: Vec<OperationId>, seed: u8| {
+            pollster::block_on(async {
+                let mut op = Operation::make_root(
+                    store
+                        .write_view(&View::make_root(CommitId::from_bytes(&[seed; 20])))
+                        .await
+                        .unwrap(),
+                );
+                op.parents = parents
+                    .into_iter()
+                    .chain([store.root_operation_id().clone()])
+                    .take(2)
+                    .collect();
+                store.write_operation(&op).await.unwrap()
+            })
+        };
+        let (older, head) = (write(&remote, vec![], 1), write(&local, vec![], 2));
+        std::fs::write(dir.path().join(FLUSHED_FILE), format!("{}\n", head.hex())).unwrap();
+        let bytes = std::fs::read(daemon.path().join("operations").join(older.hex())).unwrap();
+        pollster::block_on(
+            MotteOpStore::load_in(&ops, root, ctx.clone())
+                .publish_all([(("operations", older.hex()), bytes)].into()),
+        );
+        let pending =
+            unstored_closure(&ctx, dir.path(), &write(&local, vec![head, older], 3)).unwrap();
+        read_op_payloads(dir.path(), &pending).unwrap();
     }
 }
 

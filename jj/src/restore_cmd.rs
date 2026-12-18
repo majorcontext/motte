@@ -176,7 +176,12 @@ fn settle_head(
         std::fs::remove_file(entry.map_err(cmd_err)?.path()).map_err(cmd_err)?;
     }
     std::fs::write(heads.join(head.hex()), b"").map_err(cmd_err)?;
-    std::fs::write(repo_path.join(FLUSHED_FILE), fetched).map_err(cmd_err)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(repo_path.join(FLUSHED_FILE))
+        .and_then(|mut f| f.write_all(fetched.as_bytes()))
+        .map_err(cmd_err)?;
     Ok(())
 }
 
@@ -531,7 +536,13 @@ async fn fetch_op_log(
                 )));
             }
         };
-        let view = fetch_view(ctl, repo, &op_store, op.view_id(), early).await?;
+        let view = match fetch_view(ctl, repo, &op_store, op.view_id(), early).await {
+            Ok(view) => view,
+            Err(e) => {
+                std::fs::remove_file(&path).map_err(cmd_err)?;
+                return Err(e);
+            }
+        };
         for id in view.head_ids.iter().chain(view.wc_commit_ids.values()) {
             if view_heads.len() < RESTORE_LIST_MAX {
                 view_heads.insert(id.clone());
