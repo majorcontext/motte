@@ -83,7 +83,9 @@ type Claims struct {
 	// moves only the refs that a pattern matches, and a merge grant without Refs is not valid. No other scope carries
 	// Refs.
 	Refs []string `json:"refs,omitempty"`
-	Exp  int64    `json:"exp"`
+	// OnBehalf names the person that a merge grant of an agent key acts for. No other scope carries it.
+	OnBehalf *OnBehalf `json:"on_behalf,omitempty"`
+	Exp      int64     `json:"exp"`
 }
 
 // MaxRefs is the most patterns that a grant holds.
@@ -95,6 +97,9 @@ func (c Claims) MovesRef(name string) bool {
 }
 
 func (c Claims) valid() bool {
+	if !c.onBehalfValid() {
+		return false
+	}
 	if len(c.Refs) > 0 && (c.Scope != ScopeMerge || len(c.Refs) > MaxRefs || slices.ContainsFunc(c.Refs, func(p string) bool { return !refname.ValidPattern(p) })) {
 		return false
 	}

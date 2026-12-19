@@ -20,7 +20,7 @@ func mlKey(t *testing.T) *signing.Private {
 	return k
 }
 
-func must(b []byte, err error) []byte {
+func must[T any](b T, err error) T {
 	if err != nil {
 		panic(err)
 	}
