@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 
 	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/identity/devicekey"
 	"go.majorcontext.com/motte/identity/oidc"
 	"go.majorcontext.com/motte/internal/server"
 	"go.majorcontext.com/motte/internal/workers"
@@ -73,10 +74,15 @@ func run(log *slog.Logger) error {
 		}
 		scfg.Rules = cfg.oidcRules
 	}
+	keys := &devicekey.Verifier{Keys: db}
+	scfg.DeviceKeys = keys
 	srv := server.New(scfg)
 	defer srv.Close()
 	group := workers.New(context.WithoutCancel(ctx))
 	defer drain(group, log)
+	if err := group.Go("devicekeys", keys.Run); err != nil {
+		return err
+	}
 	if cfg.pprof != "" {
 		if err := group.Go("pprof", func(ctx context.Context) { servePprof(ctx, log, cfg.pprof) }); err != nil {
 			return err

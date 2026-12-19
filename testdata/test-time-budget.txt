@@ -71,7 +71,8 @@ calibrate 0.037
 # The drain tests start 8 servers on PostgreSQL: ref and land drains, a failed drain, a bounded drain, 64 extra blobs, the hidden-body target check (2 servers), the closed admission, and a ref to a commit that is nowhere. The land replay, 503 and manifest read count tests start 3 more.
 # The test of a history handler that panics starts one server.
 # The test of a ref write that cancels a hint inside its drain starts one more server and one more PostgreSQL schema.
-count internal/server servers 197
+# The registered key tests start six SQLite servers: the routes and rights table, the store plane refusal, the push of an OIDC person beside a refused device grant, and the revocation, outage and unknown kid cases, which serve in a synctest bubble over the stores of their server.
+count internal/server servers 203
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.

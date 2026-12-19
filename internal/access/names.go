@@ -80,3 +80,12 @@ func (u UserToken) Names(r *http.Request) (grant.Claims, Visible, error) {
 	}
 	return c, Visible{Repos: rec.Repos}, nil
 }
+
+func (k Key) Names(r *http.Request) (grant.Claims, Visible, error) {
+	c, p, err := k.claims(r)
+	if err != nil {
+		return grant.Claims{}, Visible{}, err
+	}
+	k.accepted(r, p)
+	return c, Visible{Repos: []string{c.Repo}}, nil
+}
