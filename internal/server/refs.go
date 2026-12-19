@@ -92,7 +92,7 @@ func (s *Server) writeRef(ctx context.Context, c call, w refWrite, num meta.Numb
 	repo, scope := c.claims.Repo, c.claims.Scope
 	switch {
 	case w.ByCommit:
-		return s.index.UpdateRefNumbered(ctx, repo, w.Name, w.Old, w.New, scopeKind(scope), num)
+		return s.index.UpdateRefNumbered(ctx, repo, w.Name, w.Old, w.New, scopeKind(scope), num, nil)
 	case scope == grant.ScopeMerge && w.Remove:
 		return meta.Ref{}, s.index.MergeDeleteRef(ctx, repo, w.Name, w.Expect)
 	case scope == grant.ScopeMerge:

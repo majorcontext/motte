@@ -139,7 +139,7 @@ func racedWrites(now time.Time) []racedWrite {
 			`SELECT count(*) FROM small_bodies WHERE repo = $1`},
 		{"ref update", func(*postgres.Store, context.Context, string) error { return nil },
 			func(s *postgres.Store, ctx context.Context, rt string) error {
-				_, err := s.UpdateRef(ctx, rt, "main", sha1, sha2, meta.WriterMerge)
+				_, err := s.UpdateRef(ctx, rt, "main", sha1, sha2, meta.WriterMerge, nil)
 				return err
 			},
 			`SELECT count(*) FROM refs WHERE repo = $1 AND name = 'main' AND commit_sha = '` + sha2 + `'`},

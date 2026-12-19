@@ -108,7 +108,7 @@ func positionsMergeWrites(t *testing.T, s meta.Store) {
 	seed, err := s.MergeRef(ctx, repoText, "main", 0, commitA)
 	ok(t, err)
 	s1, s2 := sha(1), sha(2)
-	ref, err := s.UpdateRefNumbered(ctx, repoText, "main", commitA, s1, meta.WriterMerge, meta.Numbering{Shas: []string{commitA, s1}})
+	ref, err := s.UpdateRefNumbered(ctx, repoText, "main", commitA, s1, meta.WriterMerge, meta.Numbering{Shas: []string{commitA, s1}}, nil)
 	ok(t, err)
 	if ref.Position != 2 || lastEventPosition(t, s, "main") != 2 {
 		t.Fatalf("UpdateRefNumbered = %+v, want position 2", ref)
@@ -250,7 +250,7 @@ func positionsBranch(t *testing.T, s meta.Store) {
 	if err != nil || got != *br {
 		t.Fatalf("branch = %+v, %v, want %+v", got, err, *br)
 	}
-	_, err = s.UpdateRefNumbered(ctx, repoText, "r2", "", commitA, meta.WriterMerge, meta.Numbering{Branch: br})
+	_, err = s.UpdateRefNumbered(ctx, repoText, "r2", "", commitA, meta.WriterMerge, meta.Numbering{Branch: br}, nil)
 	ok(t, err)
 	if got, err := s.PositionBranch(ctx, repoText, "r2"); err != nil || got != *br {
 		t.Errorf("branch of an update-created ref = %+v, %v", got, err)

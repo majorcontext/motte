@@ -149,11 +149,11 @@ func dropLandMeta(where string, args ...any) []Stmt {
 
 // UpdateRef compares on the commit of the ref instead of its generation. Its event insert has the condition of the
 // write and runs first, as in swapRef.
-func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string) (meta.Ref, error) {
-	return s.UpdateRefNumbered(ctx, repo, name, old, new, kind, meta.Numbering{})
+func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string, actor *meta.Actor) (meta.Ref, error) {
+	return s.UpdateRefNumbered(ctx, repo, name, old, new, kind, meta.Numbering{}, actor)
 }
 
-func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num meta.Numbering) (meta.Ref, error) {
+func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
 	part := meta.Partition(repo, name)
 	args := []any{repo, name, old, new, micros(), kind, part}
 	seq := sqlcore.NextSeq("?7")
@@ -172,7 +172,13 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 		write = `UPDATE refs SET commit_sha = ?4, generation = ` + sqlcore.NextGeneration + `, updated_at = ?5
 			WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 AND ` + alive + ` RETURNING generation`
 	}
-	stmts := []Stmt{Q(sqlcore.BumpGeneration), Q(event, args...), Q(sqlcore.BumpSeq, part)}
+	stmts := []Stmt{Q(sqlcore.BumpGeneration), Q(event, args...)}
+	if actor != nil {
+		a := meta.RefAudit(repo, name, old, new, *actor)
+		stmts = append(stmts, Q(sqlcore.RefAuditInsert, part, a.ID, args[4], a.Route, repo, name, a.Result,
+			actor.Principal, actor.Device, actor.Agent, actor.Label, string(actor.Class), a.RequestID))
+	}
+	stmts = append(stmts, Q(sqlcore.BumpSeq, part))
 	if new == "" {
 		stmts = append(stmts, dropLandMeta(`repo = ?1 AND ref = ?2 AND EXISTS (SELECT 1 FROM refs WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3) AND `+alive, args...)...)
 	}

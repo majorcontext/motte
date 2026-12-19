@@ -44,8 +44,9 @@ func (n Numbering) Size() int64 {
 
 // PositionStore is the commit positions of the numbered refs. See Backends for the contract.
 type PositionStore interface {
-	// UpdateRefNumbered is UpdateRef that also writes the positions of num in its unit.
-	UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num Numbering) (Ref, error)
+	// UpdateRefNumbered is UpdateRef that also writes the positions of num in its unit, with the audit entry of a
+	// non-nil actor in the same unit.
+	UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num Numbering, actor *Actor) (Ref, error)
 	// MergeRefNumbered is MergeRef that also writes the positions of num in its unit.
 	MergeRefNumbered(ctx context.Context, repo, name string, expect int64, sha string, num Numbering) (Ref, error)
 	// PositionTop returns the highest position of the ref, zero when it has none.

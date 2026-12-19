@@ -652,7 +652,7 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 
 // UpdateRefNumbered compares on the commit of the ref instead of its generation. Its event insert has the condition of
 // the write and runs first, as in swapRef.
-func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num meta.Numbering) (meta.Ref, error) {
+func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
 	var generation int64
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		part := meta.Partition(repo, name)
@@ -679,6 +679,13 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 		}
 		if _, err := tx.ExecContext(ctx, event, args...); err != nil {
 			return err
+		}
+		if actor != nil {
+			a := meta.RefAudit(repo, name, old, new, *actor)
+			if _, err := tx.ExecContext(ctx, sqlcore.RefAuditInsert, part, a.ID, args[4], a.Route, repo, name, a.Result,
+				actor.Principal, actor.Device, actor.Agent, actor.Label, string(actor.Class), a.RequestID); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, sqlcore.BumpSeq, part); err != nil {
 			return err

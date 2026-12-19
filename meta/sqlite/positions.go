@@ -160,6 +160,6 @@ func dropLandMeta(ctx context.Context, tx *sql.Tx, repo, name string) error {
 	return nil
 }
 
-func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string) (meta.Ref, error) {
-	return s.UpdateRefNumbered(ctx, repo, name, old, new, kind, meta.Numbering{})
+func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string, actor *meta.Actor) (meta.Ref, error) {
+	return s.UpdateRefNumbered(ctx, repo, name, old, new, kind, meta.Numbering{}, actor)
 }

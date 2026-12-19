@@ -26,7 +26,7 @@ func interleaving(t *testing.T, s meta.Store, p Pausable) {
 		"Claim":        func(s meta.Store, rt string) error { _, err := s.Claim(ctx, "ws-late", 1, "o1", rt); return err },
 		"SwapManifest": func(s meta.Store, rt string) error { _, err := s.SwapManifest(ctx, rt, 1, []byte("late")); return err },
 		"UpdateRef": func(s meta.Store, rt string) error {
-			_, err := s.UpdateRef(ctx, rt, "main", commitA, commitB, meta.WriterMerge)
+			_, err := s.UpdateRef(ctx, rt, "main", commitA, commitB, meta.WriterMerge, nil)
 			return err
 		},
 		"AcquireLandLease": func(s meta.Store, rt string) error {

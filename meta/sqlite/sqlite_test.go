@@ -65,9 +65,9 @@ func (p *pausing) SwapManifest(ctx context.Context, repo string, expect int64, b
 	return p.Store.SwapManifest(ctx, repo, expect, body)
 }
 
-func (p *pausing) UpdateRef(ctx context.Context, repo, name, old, new, kind string) (meta.Ref, error) {
+func (p *pausing) UpdateRef(ctx context.Context, repo, name, old, new, kind string, actor *meta.Actor) (meta.Ref, error) {
 	p.wait("UpdateRef")
-	return p.Store.UpdateRef(ctx, repo, name, old, new, kind)
+	return p.Store.UpdateRef(ctx, repo, name, old, new, kind, actor)
 }
 
 func (p *pausing) AcquireLandLease(ctx context.Context, repo, ref, owner string, now, until time.Time) (time.Time, error) {
