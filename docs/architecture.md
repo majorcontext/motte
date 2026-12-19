@@ -1169,6 +1169,7 @@ Every external provider sits behind an interface that its consumer owns. A provi
 | repo-attacher | `internal/vfs/repos.Attacher` | `internal/vfs/repos/attachtest.Run` | `internal/vfs/repos/httpattach`, `internal/vfs/repos/memattach` | |
 | meta-small-store | `internal/meta/smallstore.Store` | `internal/meta/metatest.RunSmall` | `internal/meta/postgres`, `meta/sqlite` | |
 | code-search | `search.Index` | `search/searchtest.Run` | `search/scan`, `search/trigram` | |
+| signer | `signing.Signer` | `signing/signingtest.Run` | `signing`, `signing/external` | |
 
 - A cell that names Go code is `dir.Identifier`: the directory is relative to the module root.
 - A seam that meets the rule has an interface, a suite and at least two implementations. A seam that does not has a reason in the Gap column, and its name is a line of `testdata/seam-gaps.txt`. The list only shrinks: CI fails a gap that the merge base does not list.
@@ -1377,6 +1378,8 @@ Authorization happens at claim time. For a repository that the store keeps (it h
 ### Signature algorithm
 
 A grant is signed with ML-DSA-65 (`crypto/mldsa`). No other algorithm is accepted: a trusted key of any other kind, such as a raw 32-byte Ed25519 key, stops the service at start, and a grant with an Ed25519 signature fails as a bad signature does. The trusted key that `kid` names sets the algorithm, so a grant cannot choose it. The signature covers the payload text under the context `motte-grant-v1`. `motte keygen --public FILE` writes a new ML-DSA-65 private key as PKCS#8 PEM to standard output, which it refuses to do to a terminal, and the public key for `MOTTE_TRUSTED_KEYS` to FILE. `motte operator-grant` and the key file of `csi` read a PKCS#8 PEM block of an ML-DSA-65 private key and refuse any other key at start. A key is rotated by trusting a new `kid`, switching the issuer to it and removing the old `kid` after the longest lifetime of a grant. The design note `docs/design/mldsa-signatures.md` gives the rollout.
+
+A signature comes from a `signing.Signer`: `Sign(context, msg)` and `Public()`. `signing.Private` holds the key in memory. `external.Signer` of `signing/external` runs a separate executable that holds the key, for example in hardware: `COMMAND sign --context C` reads the message from standard input and writes the raw signature to standard output, and `COMMAND pub` writes the standard base64 of the raw public key. A nonzero exit, an empty output or a signature that does not verify under the key of `pub` is an error that names the command and never the message. `PublicKey` returns the error of `pub`; a failed `pub` is tried again on the next call. `KeyID` of the zero key is empty. `grant.Signer.Key` is a `signing.Signer`. `signing.KeyID(prefix, key)` is the prefix and 32 hex characters, the first 16 bytes of the SHA-256 of the raw public key; a device key uses `dk_` and an agent key `ak_`.
 
 ## Versioning
 

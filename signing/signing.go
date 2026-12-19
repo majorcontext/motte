@@ -4,8 +4,10 @@ package signing
 import (
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"strings"
@@ -15,6 +17,14 @@ var (
 	errPrivate = errors.New("signing: not an ML-DSA-65 private key; make one with `motte keygen`")
 	errPublic  = errors.New("signing: not an ML-DSA-65 public key; make one with `motte keygen`")
 )
+
+// Signer signs under a context and reports the key that verifies its signatures.
+type Signer interface {
+	Sign(context string, msg []byte) ([]byte, error)
+	Public() Public
+}
+
+var _ Signer = (*Private)(nil)
 
 // Private signs.
 type Private struct {
@@ -82,14 +92,10 @@ type Public struct {
 // ParsePublic reads the standard base64 of a raw ML-DSA-65 public key of 1952 bytes. Any other key is refused.
 func ParsePublic(text string) (Public, error) {
 	b, err := base64.StdEncoding.DecodeString(text)
-	if err != nil || len(b) != mldsa.MLDSA65PublicKeySize {
-		return Public{}, errPublic
-	}
-	k, err := mldsa.NewPublicKey(mldsa.MLDSA65(), b)
 	if err != nil {
 		return Public{}, errPublic
 	}
-	return Public{ml: k}, nil
+	return ParsePublicRaw(b)
 }
 
 // String is the standard base64 of the raw key, or the empty text for the zero value.
@@ -103,4 +109,33 @@ func (p Public) String() string {
 // Verify reports whether sig is a signature of msg under context.
 func (p Public) Verify(context string, msg, sig []byte) bool {
 	return p.ml != nil && mldsa.Verify(p.ml, msg, sig, &mldsa.Options{Context: context}) == nil
+}
+
+// Raw returns the raw key bytes, or nil for the zero value.
+func (p Public) Raw() []byte {
+	if p.ml == nil {
+		return nil
+	}
+	return p.ml.Bytes()
+}
+
+// ParsePublicRaw reads a raw ML-DSA-65 public key of 1952 bytes. Any other key is refused.
+func ParsePublicRaw(b []byte) (Public, error) {
+	if len(b) != mldsa.MLDSA65PublicKeySize {
+		return Public{}, errPublic
+	}
+	k, err := mldsa.NewPublicKey(mldsa.MLDSA65(), b)
+	if err != nil {
+		return Public{}, errPublic
+	}
+	return Public{ml: k}, nil
+}
+
+// KeyID is prefix and the hex of the first 16 bytes of the SHA-256 of the raw public key. The zero value has none: the result is empty.
+func KeyID(prefix string, p Public) string {
+	if p.ml == nil {
+		return ""
+	}
+	sum := sha256.Sum256(p.Raw())
+	return prefix + hex.EncodeToString(sum[:16])
 }

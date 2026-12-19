@@ -24,7 +24,7 @@ import (
 type Client struct {
 	URL       string
 	Kid       string
-	Key       *signing.Private
+	Key       signing.Signer
 	Verifier  *grant.Verifier
 	PodUID    string
 	VolumeID  string

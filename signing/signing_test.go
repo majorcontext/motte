@@ -3,6 +3,7 @@ package signing
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
@@ -112,5 +113,42 @@ func TestWriteNewKeySendsThePublicKeyToAPipe(t *testing.T) {
 	defer regular.Close()
 	if err := WriteNewKey(&out, fmt.Sprintf("/dev/fd/%d", regular.Fd())); err == nil {
 		t.Error("a descriptor of a regular file was written")
+	}
+}
+
+func TestKeyIDIsThePrefixAndHalfTheHashOfTheRawKey(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		first  byte
+		prefix string
+		want   string
+	}{
+		{0, "dk_", "dk_d666806e11cee19a7c989f7445f90dd4"},
+		{1, "ak_", "ak_e933697f7a3d671b8c294452465230d4"},
+	} {
+		seed := make([]byte, 32)
+		for i := range seed {
+			seed[i] = c.first + byte(i)
+		}
+		k, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, err := ParsePublicRaw(k.PublicKey().Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := KeyID(c.prefix, pub); got != c.want {
+			t.Errorf("KeyID(%q) = %q, want %q", c.prefix, got, c.want)
+		}
+		if !bytes.Equal(pub.Raw(), k.PublicKey().Bytes()) {
+			t.Error("Raw changed the key")
+		}
+	}
+	if got := KeyID("dk_", Public{}); got != "" {
+		t.Errorf("KeyID of the zero key = %q, want none", got)
+	}
+	if _, err := ParsePublicRaw(make([]byte, 32)); err == nil {
+		t.Error("a short raw key was accepted")
 	}
 }

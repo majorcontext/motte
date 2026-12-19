@@ -66,7 +66,7 @@ func (r Request) valid() bool {
 }
 
 // Sign returns the body of the request and its signature under RequestContext.
-func Sign(key *signing.Private, r Request) (body, sig []byte, err error) {
+func Sign(key signing.Signer, r Request) (body, sig []byte, err error) {
 	if !r.valid() {
 		return nil, nil, errors.New("attach: the request is incomplete")
 	}

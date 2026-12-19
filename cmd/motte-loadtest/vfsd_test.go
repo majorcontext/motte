@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/signing"
 	"go.majorcontext.com/motte/testserver"
 )
 
@@ -30,7 +31,7 @@ func TestRawTreeRebuildsTheBytesThatNameAnEditedTree(t *testing.T) {
 func loadFlags(t *testing.T) []string {
 	t.Helper()
 	srv := testserver.Start(t)
-	pemKey, err := srv.Operator.Key.PEM()
+	pemKey, err := srv.Operator.Key.(*signing.Private).PEM()
 	if err != nil {
 		t.Fatal(err)
 	}
