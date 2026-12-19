@@ -275,6 +275,12 @@ func (v *Verifier) device(ctx context.Context, kid string) (meta.Key, bool) {
 	return k, ok
 }
 
+// Class returns the class of the registered device key kid, empty when the registry holds no live key of that kid.
+func (v *Verifier) Class(ctx context.Context, kid string) meta.KeyClass {
+	k, _ := v.device(ctx, kid)
+	return k.Class
+}
+
 // Reload replaces the copy of the registry with the registry. A failure keeps the last good copy.
 func (v *Verifier) Reload(ctx context.Context) error {
 	v.reloading.Lock()

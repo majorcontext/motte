@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -19,14 +20,18 @@ var keyCases = []struct {
 	{"audit entries filter by principal, key, repo and time", auditFilters},
 	{"audit pages are stable and newest first", auditPages},
 	{"a ref update with an actor writes one audit entry and a lost one writes none", auditRefUpdate},
+	{"a merge write with an actor writes one audit entry and a lost one writes none", auditMergeWrite},
+	{"a merge delete with an actor writes one audit entry and a lost one writes none", auditMergeDelete},
+	{"a key add and a key revoke write one audit entry each and a refused one writes none", auditKeyChanges},
+	{"a land that an actor asked for keeps the actor in the queue and writes one audit entry when it lands", auditLand},
 }
 
 func keyStored(t *testing.T, s meta.Store) {
 	want := meta.Key{Kid: "dk_1", Principal: "dev@example.test", Public: []byte{1, 2, 3}, Class: meta.KeyEnclave, Scopes: []string{"read", "write"}, Repos: []string{"native:repo_A"}}
-	ok(t, s.CreateKey(ctx, want))
-	is(t, s.CreateKey(ctx, meta.Key{Kid: "dk_1", Principal: "x", Class: meta.KeyFile}), meta.ErrExists)
-	ok(t, s.CreateKey(ctx, meta.Key{Kid: "dk_2", Principal: "dev@example.test", Public: []byte{4}, Class: meta.KeyFile, Scopes: []string{"read"}, Repos: []string{"native:repo_B"}}))
-	ok(t, s.RevokeKey(ctx, "dk_2"))
+	ok(t, s.CreateKey(ctx, want, meta.Actor{}))
+	is(t, s.CreateKey(ctx, meta.Key{Kid: "dk_1", Principal: "x", Class: meta.KeyFile}, meta.Actor{}), meta.ErrExists)
+	ok(t, s.CreateKey(ctx, meta.Key{Kid: "dk_2", Principal: "dev@example.test", Public: []byte{4}, Class: meta.KeyFile, Scopes: []string{"read"}, Repos: []string{"native:repo_B"}}, meta.Actor{}))
+	ok(t, s.RevokeKey(ctx, "dk_2", meta.Actor{}))
 	got, err := s.Keys(ctx)
 	ok(t, err)
 	if len(got) != 2 || got[0].CreatedAt.IsZero() || !got[0].RevokedAt.IsZero() || got[1].RevokedAt.IsZero() || got[1].Kid != "dk_2" {
@@ -39,13 +44,13 @@ func keyStored(t *testing.T, s meta.Store) {
 }
 
 func keyRevoke(t *testing.T, s meta.Store) {
-	ok(t, s.CreateKey(ctx, meta.Key{Kid: "dk_1", Principal: "a@b", Public: []byte{1}, Class: meta.KeyFile}))
-	ok(t, s.RevokeKey(ctx, "dk_1"))
+	ok(t, s.CreateKey(ctx, meta.Key{Kid: "dk_1", Principal: "a@b", Public: []byte{1}, Class: meta.KeyFile}, meta.Actor{}))
+	ok(t, s.RevokeKey(ctx, "dk_1", meta.Actor{}))
 	first, err := s.Keys(ctx)
 	ok(t, err)
-	ok(t, s.RevokeKey(ctx, "dk_1"))
-	ok(t, s.RevokeKey(ctx, "ak_9"))
-	ok(t, s.RevokeKey(ctx, "ak_9"))
+	ok(t, s.RevokeKey(ctx, "dk_1", meta.Actor{}))
+	ok(t, s.RevokeKey(ctx, "ak_9", meta.Actor{}))
+	ok(t, s.RevokeKey(ctx, "ak_9", meta.Actor{}))
 	again, err := s.Keys(ctx)
 	ok(t, err)
 	if len(again) != 2 || first[0].RevokedAt.IsZero() || !again[0].RevokedAt.Equal(first[0].RevokedAt) {
@@ -54,8 +59,8 @@ func keyRevoke(t *testing.T, s meta.Store) {
 	if a := again[1]; a.Kid != "ak_9" || a.Class != meta.KeyAgent || a.RevokedAt.IsZero() || len(a.Public) != 0 || a.Principal != "" {
 		t.Errorf("unknown agent key = %+v, want a revoked agent row with no key", a)
 	}
-	is(t, s.RevokeKey(ctx, "dk_none"), meta.ErrNotFound)
-	is(t, s.CreateKey(ctx, meta.Key{Kid: "ak_9", Principal: "a@b", Class: meta.KeyAgent}), meta.ErrExists)
+	is(t, s.RevokeKey(ctx, "dk_none", meta.Actor{}), meta.ErrNotFound)
+	is(t, s.CreateKey(ctx, meta.Key{Kid: "ak_9", Principal: "a@b", Class: meta.KeyAgent}, meta.Actor{}), meta.ErrExists)
 }
 
 func auditSeed(t *testing.T, s meta.Store) time.Time {
@@ -160,5 +165,101 @@ func auditRefUpdate(t *testing.T, s meta.Store) {
 	stored.RequestID = ""
 	if len(got) != 2 || got[0].Result != "deleted" || got[1].Result != "created" || got[1].Route != "ref" || got[1].Repo != repoText || got[1].Ref != "x" || got[1].Actor != stored || got[1].At.IsZero() || got[1].ID == "" || got[1].RequestID != "req-1" {
 		t.Errorf("audit = %+v, want a created and a deleted entry of the actor and none for the lost or nil write", got)
+	}
+}
+
+func auditMergeWrite(t *testing.T, s meta.Store) {
+	actor := &meta.Actor{Principal: "a@b", Device: "dk_1", Agent: "ak_1", Label: "bot", Class: meta.KeyFile, RequestID: "req-2"}
+	r, err := s.MergeRefNumbered(ctx, repoText, "m", 0, commitA, meta.Numbering{}, actor)
+	ok(t, err)
+	_, err = s.MergeRefNumbered(ctx, repoText, "m", r.Generation+100, commitB, meta.Numbering{}, actor)
+	var lost *meta.RefConflict
+	if !errors.As(err, &lost) {
+		t.Fatalf("lost merge write = %v, want a ref conflict", err)
+	}
+	_, err = s.MergeRefNumbered(ctx, repoText, "m", r.Generation, commitB, meta.Numbering{}, actor)
+	ok(t, err)
+	got, _, err := s.Audit(ctx, meta.AuditFilter{Repo: repoText, Kid: "ak_1"}, "", 10)
+	ok(t, err)
+	stored := *actor
+	stored.RequestID = ""
+	if len(got) != 2 || got[0].Result != "updated" || got[1].Result != "created" || got[1].Route != "ref" || got[1].Ref != "m" || got[1].Actor != stored || got[1].RequestID != "req-2" {
+		t.Errorf("audit = %+v, want an updated and a created entry of the actor and none for the lost write", got)
+	}
+}
+
+func auditLand(t *testing.T, s meta.Store) {
+	seedLandRef(t, s)
+	actor := &meta.Actor{Principal: "a@b", Device: "dk_1", Agent: "ak_1", Label: "bot", Class: meta.KeyEnclave, RequestID: "req-3"}
+	for _, id := range []string{"a", "b", "c"} {
+		_, err := s.EnqueueLand(ctx, meta.LandRequest{ID: id, Repo: repoText, Ref: landRef, Base: commitA, Head: commitB, Kind: meta.WriterMerge, Actor: actor}, t0)
+		ok(t, err)
+	}
+	lead(t, s, "o1")
+	items, err := s.ClaimLands(ctx, repoText, landRef, "o1", t0, 10)
+	ok(t, err)
+	if len(items) != 3 || items[0].Actor == nil || *items[0].Actor != *actor {
+		t.Fatalf("claimed %+v, want the actor on each item", items)
+	}
+	lost := landMove(commitB, commitC, "a")
+	lost.Results[0].Actor = actor
+	_, err = s.LandRef(ctx, lost, "o1", t0)
+	var conflict *meta.RefConflict
+	if !errors.As(err, &conflict) {
+		t.Fatalf("lost land = %v, want a ref conflict", err)
+	}
+	move := landMove(commitA, commitB, "a", "b", "c")
+	move.Results[0].Actor = actor
+	move.Results[1].Actor = actor
+	_, err = s.LandRef(ctx, move, "o1", t0)
+	ok(t, err)
+	got, _, err := s.Audit(ctx, meta.AuditFilter{Repo: repoText, Principal: "a@b"}, "", 10)
+	ok(t, err)
+	stored := *actor
+	stored.RequestID = ""
+	if len(got) != 1 || got[0].Route != "land" || got[0].Result != "landed" || got[0].Ref != landRef || got[0].Actor != stored || got[0].RequestID != "req-3" {
+		t.Errorf("audit = %+v, want one land entry, for the item that landed with an actor, and none for the lost move", got)
+	}
+}
+
+func auditMergeDelete(t *testing.T, s meta.Store) {
+	actor := &meta.Actor{Principal: "a@b", Device: "dk_1", Agent: "ak_1", Class: meta.KeyFile, RequestID: "req-4"}
+	r, err := s.MergeRefNumbered(ctx, repoText, "gone", 0, commitA, meta.Numbering{}, nil)
+	ok(t, err)
+	var lost *meta.RefConflict
+	if err := s.MergeDeleteRef(ctx, repoText, "gone", r.Generation+100, actor); !errors.As(err, &lost) {
+		t.Fatalf("lost delete = %v, want a ref conflict", err)
+	}
+	if got, _, err := s.Audit(ctx, meta.AuditFilter{Principal: "a@b"}, "", 10); err != nil || len(got) != 0 {
+		t.Fatalf("audit after a lost delete = %+v, %v, want none", got, err)
+	}
+	ok(t, s.MergeDeleteRef(ctx, repoText, "gone", r.Generation, actor))
+	got, _, err := s.Audit(ctx, meta.AuditFilter{Principal: "a@b"}, "", 10)
+	ok(t, err)
+	stored := *actor
+	stored.RequestID = ""
+	if len(got) != 1 || got[0].Route != "ref" || got[0].Result != "deleted" || got[0].Ref != "gone" || got[0].Actor != stored || got[0].RequestID != "req-4" {
+		t.Errorf("audit = %+v, want one deleted entry of the actor", got)
+	}
+}
+
+func auditKeyChanges(t *testing.T, s meta.Store) {
+	op := meta.Actor{Principal: "op@x", RequestID: "req-5"}
+	key := meta.Key{Kid: "dk_1", Principal: "a@b", Public: []byte{1}, Class: meta.KeyFile}
+	ok(t, s.CreateKey(ctx, key, op))
+	is(t, s.CreateKey(ctx, key, op), meta.ErrExists)
+	is(t, s.RevokeKey(ctx, "dk_none", op), meta.ErrNotFound)
+	ok(t, s.RevokeKey(ctx, "dk_1", op))
+	ok(t, s.RevokeKey(ctx, "ak_9", op))
+	got, _, err := s.Audit(ctx, meta.AuditFilter{Principal: "op@x"}, "", 10)
+	ok(t, err)
+	var seen []string
+	for _, e := range got {
+		seen = append(seen, e.Route+" "+e.Ref+" "+e.Result+" "+e.RequestID)
+	}
+	slices.Sort(seen)
+	want := []string{"key-add dk_1 added req-5", "key-revoke ak_9 revoked req-5", "key-revoke dk_1 revoked req-5"}
+	if !reflect.DeepEqual(seen, want) {
+		t.Errorf("audit = %v, want %v", seen, want)
 	}
 }

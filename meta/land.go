@@ -16,6 +16,8 @@ const LandLogRetention = 10000
 type LandRequest struct {
 	ID, Repo, Ref, Base, Head, Kind string
 	ExpectTree                      string
+	// Actor is who asked for the land, or nil. The queue keeps it until a leader ends the item.
+	Actor *Actor
 }
 
 // LandState is the stage of a queued land. A land is Queued until a leader claims it, Claimed until the leader ends it,
@@ -48,10 +50,12 @@ type LandItem struct {
 type LandKey struct{ Repo, Ref string }
 
 // LandDone is the result of one item, written in the unit that ends the item. Landed marks an item that the ref move
-// of the unit holds: the store records the generation of that move on it.
+// of the unit holds: the store records the generation of that move on it. A landed item with a non-nil Actor also
+// gets one audit entry, with the Route LandAuditRoute, in the unit of the move.
 type LandDone struct {
 	ID, Result string
 	Landed     bool
+	Actor      *Actor
 }
 
 // LandLogRow is one landed change of a ref: the tip before it, the tip after it, and the paths that it changed. Paths

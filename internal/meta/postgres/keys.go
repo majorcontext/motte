@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -10,13 +11,31 @@ import (
 	"go.majorcontext.com/motte/meta"
 )
 
-func (s *Store) CreateKey(ctx context.Context, k meta.Key) error {
-	_, err := s.Pool.Exec(ctx, `INSERT INTO keys (kid, principal, public, class, scopes, repos) VALUES ($1, $2, $3, $4, $5, $6)`,
-		k.Kid, k.Principal, append([]byte{}, k.Public...), string(k.Class), append([]string{}, k.Scopes...), append([]string{}, k.Repos...))
+func (s *Store) CreateKey(ctx context.Context, k meta.Key, actor meta.Actor) error {
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO keys (kid, principal, public, class, scopes, repos) VALUES ($1, $2, $3, $4, $5, $6)`,
+			k.Kid, k.Principal, append([]byte{}, k.Public...), string(k.Class), append([]string{}, k.Scopes...), append([]string{}, k.Repos...)); err != nil {
+			return err
+		}
+		return insertAudit(ctx, tx, meta.KeyAudit(meta.KeyAddRoute, meta.KeyAdded, k.Kid, actor))
+	})
 	if uniqueViolation(err) {
 		return meta.ErrExists
 	}
 	return opErr("create key", err)
+}
+
+// inTx runs fn in a transaction that commits when fn returns nil.
+func (s *Store) inTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) Keys(ctx context.Context) ([]meta.Key, error) {
@@ -45,20 +64,28 @@ func (s *Store) Keys(ctx context.Context) ([]meta.Key, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) RevokeKey(ctx context.Context, kid string) error {
-	if meta.IsAgentKid(kid) {
-		_, err := s.Pool.Exec(ctx, `INSERT INTO keys (kid, principal, public, class, scopes, repos, revoked_at) VALUES ($1, '', ''::bytea, 'agent', '{}', '{}', now())
-			ON CONFLICT (kid) DO UPDATE SET revoked_at = COALESCE(keys.revoked_at, excluded.revoked_at)`, kid)
-		return opErr("revoke key", err)
+func (s *Store) RevokeKey(ctx context.Context, kid string, actor meta.Actor) error {
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		if meta.IsAgentKid(kid) {
+			if _, err := tx.Exec(ctx, `INSERT INTO keys (kid, principal, public, class, scopes, repos, revoked_at) VALUES ($1, '', ''::bytea, 'agent', '{}', '{}', now())
+				ON CONFLICT (kid) DO UPDATE SET revoked_at = COALESCE(keys.revoked_at, excluded.revoked_at)`, kid); err != nil {
+				return err
+			}
+		} else {
+			tag, err := tx.Exec(ctx, `UPDATE keys SET revoked_at = COALESCE(revoked_at, now()) WHERE kid = $1`, kid)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				return meta.ErrNotFound
+			}
+		}
+		return insertAudit(ctx, tx, meta.KeyAudit(meta.KeyRevokeRoute, meta.KeyRevoked, kid, actor))
+	})
+	if errors.Is(err, meta.ErrNotFound) {
+		return err
 	}
-	tag, err := s.Pool.Exec(ctx, `UPDATE keys SET revoked_at = COALESCE(revoked_at, now()) WHERE kid = $1`, kid)
-	if err != nil {
-		return opErr("revoke key", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return meta.ErrNotFound
-	}
-	return nil
+	return opErr("revoke key", err)
 }
 
 func (s *Store) AppendAudit(ctx context.Context, e meta.AuditEntry) error {
@@ -80,9 +107,9 @@ func (s *Store) AppendAudit(ctx context.Context, e meta.AuditEntry) error {
 const auditInsert = `INSERT INTO audit (id, at, route, repo, ref, result, principal, device, agent, label, class, request_id)
 	VALUES ($1, COALESCE($2, now()), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`
 
-// insertRefAudit stores the audit entry of a ref write in the transaction of the write.
-func insertRefAudit(ctx context.Context, tx pgx.Tx, repo, name, old, new string, a meta.Actor) error {
-	e := meta.RefAudit(repo, name, old, new, a)
+// insertAudit stores the audit entry of a write in the transaction of the write.
+func insertAudit(ctx context.Context, tx pgx.Tx, e meta.AuditEntry) error {
+	a := e.Actor
 	_, err := tx.Exec(ctx, auditInsert, e.ID, nil, e.Route, e.Repo, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID)
 	return err
 }

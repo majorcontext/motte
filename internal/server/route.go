@@ -194,6 +194,11 @@ func (s *Server) serve(mux *http.ServeMux, pattern string, fn handlerFunc, scope
 		c, err := s.auth(r, authn, scopes, challenge == "", named)
 		if err == nil && actor.Device != "" {
 			c.actor = actor
+		} else if err == nil && c.claims.OnBehalf != nil {
+			c.actor = s.onBehalf(ctx, c.claims.OnBehalf)
+		}
+		if c.actor != nil {
+			c.actor.RequestID = requestID(r)
 		}
 		if err == nil {
 			err = fn(sw, r, c)

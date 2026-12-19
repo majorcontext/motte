@@ -21,6 +21,14 @@ const (
 	// AuditInsert stores an entry. ?1 to ?12 are the columns of AuditColumns.
 	AuditInsert = `INSERT INTO audit (` + AuditColumns + `) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`
 
+	// KeyAuditInsert stores the entry of a key change in the batch of the change, only when the key ?13 exists. ?1 to ?12
+	// are the columns of AuditColumns.
+	KeyAuditInsert = `INSERT INTO audit (` + AuditColumns + `) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM keys WHERE kid = ?13)`
+
+	// LandAuditInsert stores the entry of a land, ?1 being the event partition and ?2 to ?13 the columns of
+	// AuditColumns, when the condition that follows it holds.
+	LandAuditInsert = `INSERT INTO audit (` + AuditColumns + `) SELECT ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 WHERE `
+
 	// RefAuditInsert stores the entry of a ref write in a batch that inserted the event of the write just before, and
 	// only when that insert changed a row, as BumpSeq does. ?1 is the event partition and ?2 to ?13 are the
 	// columns of AuditColumns.

@@ -417,23 +417,23 @@ var (
 )
 
 func (s *Store) SwapRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
-	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha, meta.Numbering{})
+	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha, meta.Numbering{}, nil)
 }
 
 func (s *Store) MergeRef(ctx context.Context, repo, name string, expect int64, sha string) (meta.Ref, error) {
-	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, meta.Numbering{})
+	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, meta.Numbering{}, nil)
 }
 
-func (s *Store) MergeRefNumbered(ctx context.Context, repo, name string, expect int64, sha string, num meta.Numbering) (meta.Ref, error) {
-	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, num)
+func (s *Store) MergeRefNumbered(ctx context.Context, repo, name string, expect int64, sha string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
+	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, num, actor)
 }
 
 func (s *Store) DeleteRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64) error {
-	return s.deleteRef(ctx, nodeWriter, ws, epoch, repo, name, expect)
+	return s.deleteRef(ctx, nodeWriter, ws, epoch, repo, name, expect, nil)
 }
 
-func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect int64) error {
-	return s.deleteRef(ctx, mergeWriter, "", 0, repo, name, expect)
+func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect int64, actor *meta.Actor) error {
+	return s.deleteRef(ctx, mergeWriter, "", 0, repo, name, expect, actor)
 }
 
 // withEvent runs fn in a transaction that first takes the next event number of the partition from its row in
@@ -474,7 +474,7 @@ func (s *Store) withEventLocked(ctx context.Context, repo, path string, partitio
 
 // swapRef takes every generation from one sequence, so a deleted and recreated ref never repeats one. The ref write
 // and its event commit together.
-func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string, num meta.Numbering) (meta.Ref, error) {
+func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
 	var generation int64
 	wrote, err := s.withEvent(ctx, repo, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
 		var err error
@@ -507,7 +507,13 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 		if err != nil {
 			return false, err
 		}
-		return true, applyNumbering(ctx, tx, repo, name, sha, meta.Partition(repo, name), seq, num)
+		if err := applyNumbering(ctx, tx, repo, name, sha, meta.Partition(repo, name), seq, num); err != nil {
+			return false, err
+		}
+		if actor != nil {
+			err = insertAudit(ctx, tx, meta.SwapAudit(repo, name, expect, *actor))
+		}
+		return err == nil, err
 	})
 	if err != nil {
 		return meta.Ref{}, opErr("swap ref", err)
@@ -518,7 +524,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 	return meta.Ref{}, sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
 }
 
-func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64) error {
+func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, actor *meta.Actor) error {
 	wrote, err := s.withEvent(ctx, repo, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
 		tag, err := tx.Exec(ctx, `
 			WITH guard AS (`+w.guard+`),
@@ -533,7 +539,13 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 		if err != nil || tag.RowsAffected() != 1 {
 			return false, err
 		}
-		return true, dropLandMeta(ctx, tx, repo, name)
+		if err := dropLandMeta(ctx, tx, repo, name); err != nil {
+			return false, err
+		}
+		if actor != nil {
+			err = insertAudit(ctx, tx, meta.DeleteAudit(repo, name, *actor))
+		}
+		return err == nil, err
 	})
 	if err != nil {
 		return opErr("delete ref", err)
@@ -600,7 +612,7 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 			err = applyNumbering(ctx, tx, repo, name, new, part, seq, num)
 		}
 		if err == nil && actor != nil {
-			err = insertRefAudit(ctx, tx, repo, name, old, new, *actor)
+			err = insertAudit(ctx, tx, meta.RefAudit(repo, name, old, new, *actor))
 		}
 		return err == nil, err
 	})

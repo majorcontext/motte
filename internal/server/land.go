@@ -122,7 +122,7 @@ func (s *Server) land(w http.ResponseWriter, r *http.Request, c call) error {
 			return err
 		}
 	}
-	out, err := s.enqueueAndWait(r.Context(), meta.LandRequest{ID: req.ID, Repo: repo, Ref: req.Ref, Base: req.Base, Head: req.Head, ExpectTree: req.ExpectTree, Kind: scopeKind(c.claims.Scope)}, known)
+	out, err := s.enqueueAndWait(r.Context(), meta.LandRequest{ID: req.ID, Repo: repo, Ref: req.Ref, Base: req.Base, Head: req.Head, ExpectTree: req.ExpectTree, Kind: scopeKind(c.claims.Scope), Actor: c.actor}, known)
 	if err != nil {
 		return err
 	}

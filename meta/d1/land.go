@@ -76,9 +76,9 @@ func checkUnit(op string, stmts []Stmt, results []meta.LandDone) error {
 
 func (s *Store) EnqueueLand(ctx context.Context, r meta.LandRequest, now time.Time) (meta.LandItem, error) {
 	res, err := s.write(ctx, "enqueue land", Q(`
-		INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE `+sqlcore.NotDeleted("?1")+`
+		INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at, actor) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE `+sqlcore.NotDeleted("?1")+`
 		ON CONFLICT (repo, id) DO UPDATE SET id = land_queue.id
-		RETURNING `+landColumns, r.Repo, r.ID, r.Ref, r.Base, r.Head, r.Kind, r.ExpectTree, now.UnixMicro()))
+		RETURNING `+landColumns, r.Repo, r.ID, r.Ref, r.Base, r.Head, r.Kind, r.ExpectTree, now.UnixMicro(), meta.EncodeActor(r.Actor)))
 	if err != nil {
 		return meta.LandItem{}, err
 	}
@@ -172,16 +172,18 @@ func (s *Store) ClaimLands(ctx context.Context, repo, ref, owner string, now tim
 		UPDATE land_queue SET state = 'claimed', owner = ?3
 		WHERE repo = ?1 AND `+sqlcore.LeaseHeld+` AND `+sqlcore.NotDeleted("?1")+` AND id IN (
 			SELECT id FROM land_queue WHERE repo = ?1 AND ref = ?2 AND state <> 'done' ORDER BY seq LIMIT ?5)
-		RETURNING id, seq, base, head, kind, expect_tree`, repo, ref, owner, now.UnixMicro(), limit))
+		RETURNING id, seq, base, head, kind, expect_tree, actor`, repo, ref, owner, now.UnixMicro(), limit))
 	if err != nil {
 		return nil, err
 	}
 	var out []meta.LandItem
 	for _, row := range res[0].Rows {
 		it := meta.LandItem{LandRequest: meta.LandRequest{Repo: repo, Ref: ref}, State: meta.LandStateClaimed}
-		if err := row.Scan(&it.ID, &it.Seq, &it.Base, &it.Head, &it.Kind, &it.ExpectTree); err != nil {
+		var actor string
+		if err := row.Scan(&it.ID, &it.Seq, &it.Base, &it.Head, &it.Kind, &it.ExpectTree, &actor); err != nil {
 			return nil, fmt.Errorf("d1: claim lands: %w", err)
 		}
+		it.Actor = meta.DecodeActor(actor)
 		out = append(out, it)
 	}
 	if len(out) == 0 {
@@ -277,6 +279,12 @@ func landRows(m meta.LandMove, part int, now int64, applied string) []Stmt {
 	for _, r := range m.Results {
 		out = append(out, Q(`UPDATE land_queue SET state = 'done', result = ?4, done_at = ?5, generation = CASE WHEN ?6 THEN `+sqlcore.NextGeneration+` END
 			WHERE repo = ?2 AND id = ?3 AND state <> 'done' AND `+applied, part, m.Repo, r.ID, r.Result, now, r.Landed))
+		if r.Landed && r.Actor != nil {
+			e := meta.LandAudit(m.Repo, m.Ref, *r.Actor)
+			a := e.Actor
+			out = append(out, Q(sqlcore.LandAuditInsert+applied, part, e.ID, now, e.Route, e.Repo, e.Ref, e.Result,
+				a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID))
+		}
 	}
 	return out
 }

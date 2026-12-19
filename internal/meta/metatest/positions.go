@@ -119,7 +119,7 @@ func positionsMergeWrites(t *testing.T, s meta.Store) {
 	for i := range racers {
 		wg.Go(func() {
 			next := sha(10 + i)
-			r, err := s.MergeRefNumbered(ctx, repoText, "main", ref.Generation, next, meta.Numbering{After: s1, Shas: []string{next}})
+			r, err := s.MergeRefNumbered(ctx, repoText, "main", ref.Generation, next, meta.Numbering{After: s1, Shas: []string{next}}, nil)
 			if err == nil {
 				mu.Lock()
 				won = append(won, r)
@@ -244,7 +244,7 @@ func positionsBranch(t *testing.T, s meta.Store) {
 	if _, err := s.PositionBranch(ctx, repoText, "release"); err == nil {
 		t.Fatal("a branch record exists before the creation")
 	}
-	_, err := s.MergeRefNumbered(ctx, repoText, "release", 0, commitA, meta.Numbering{Branch: br})
+	_, err := s.MergeRefNumbered(ctx, repoText, "release", 0, commitA, meta.Numbering{Branch: br}, nil)
 	ok(t, err)
 	got, err := s.PositionBranch(ctx, repoText, "release")
 	if err != nil || got != *br {
@@ -255,7 +255,7 @@ func positionsBranch(t *testing.T, s meta.Store) {
 	if got, err := s.PositionBranch(ctx, repoText, "r2"); err != nil || got != *br {
 		t.Errorf("branch of an update-created ref = %+v, %v", got, err)
 	}
-	_, err = s.MergeRefNumbered(ctx, repoText, "r3", 0, commitA, meta.Numbering{})
+	_, err = s.MergeRefNumbered(ctx, repoText, "r3", 0, commitA, meta.Numbering{}, nil)
 	ok(t, err)
 	if _, err := s.PositionBranch(ctx, repoText, "r3"); err == nil {
 		t.Error("a ref created with no branch has a record")
@@ -268,7 +268,7 @@ func positionsDeleteAndPurge(t *testing.T, s meta.Store) {
 	ok(t, s.CreateRepo(ctx, meta.Repo{Path: path, Name: path, Owner: "o"}, rt, commitA))
 	for _, ref := range []string{"main", "other"} {
 		if ref == "other" {
-			_, err := s.MergeRefNumbered(ctx, rt, ref, 0, commitA, meta.Numbering{Branch: &meta.Branch{Ref: "main", N: 1}})
+			_, err := s.MergeRefNumbered(ctx, rt, ref, 0, commitA, meta.Numbering{Branch: &meta.Branch{Ref: "main", N: 1}}, nil)
 			ok(t, err)
 		}
 		ok(t, acquire(s, rt, ref, "o1", t0, t0.Add(lease)))
@@ -279,7 +279,7 @@ func positionsDeleteAndPurge(t *testing.T, s meta.Store) {
 	}
 	r, err := s.Ref(ctx, rt, "other")
 	ok(t, err)
-	ok(t, s.MergeDeleteRef(ctx, rt, "other", r.Generation))
+	ok(t, s.MergeDeleteRef(ctx, rt, "other", r.Generation, nil))
 	if got, _ := s.PositionTop(ctx, rt, "other"); got.N != 0 {
 		t.Errorf("the deleted ref keeps rows: %+v", got)
 	}

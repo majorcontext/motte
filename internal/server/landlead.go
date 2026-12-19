@@ -294,7 +294,7 @@ type batchRun struct {
 }
 
 func (b *batchRun) end(it meta.LandItem, out landOutcome, landed bool) {
-	b.results = append(b.results, meta.LandDone{ID: it.ID, Result: mustJSON(out), Landed: landed})
+	b.results = append(b.results, meta.LandDone{ID: it.ID, Result: mustJSON(out), Landed: landed, Actor: it.Actor})
 	out.seq = it.Seq
 	b.told[it.ID] = out
 }

@@ -829,6 +829,42 @@ func (c *Client) RevokeUserToken(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/v1/tokens"+segs(id), nil, nil)
 }
 
+// CreateKey registers a device key. The service derives the kid from the public key.
+func (c *Client) CreateKey(ctx context.Context, req api.CreateKeyRequest) (api.CreateKeyResponse, error) {
+	var out api.CreateKeyResponse
+	err := c.do(ctx, http.MethodPost, "/v1/keys", req, &out)
+	return out, err
+}
+
+// Keys lists the registered keys, revoked ones included.
+func (c *Client) Keys(ctx context.Context) ([]api.Key, error) {
+	var out api.Keys
+	err := c.do(ctx, http.MethodGet, "/v1/keys", nil, &out)
+	return out.Keys, err
+}
+
+// RevokeKey revokes the key with kid. A kid that starts with ak_ is recorded even when no device registered it.
+func (c *Client) RevokeKey(ctx context.Context, kid string) error {
+	return c.do(ctx, http.MethodDelete, "/v1/keys"+segs(kid), nil, nil)
+}
+
+// Audit reads one page of the audit trail, newest first. An empty cursor starts at the newest entry; the returned
+// cursor is empty after the last page. A limit of 0 takes the default of the service.
+func (c *Client) Audit(ctx context.Context, f api.AuditFilter, cursor string, limit int) ([]api.AuditEntry, string, error) {
+	q := url.Values{}
+	for k, v := range map[string]string{"principal": f.Principal, "kid": f.Kid, "repo": f.Repo, "since": f.Since, "cursor": cursor} {
+		if v != "" {
+			q.Set(k, v)
+		}
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var out api.AuditPage
+	err := c.do(ctx, http.MethodGet, "/v1/audit?"+q.Encode(), nil, &out)
+	return out.Entries, out.Cursor, err
+}
+
 // Claim binds or raises the epoch of a workspace and returns its stored state.
 func (c *Client) Claim(ctx context.Context, workspace string, req api.ClaimRequest) (api.ClaimResponse, error) {
 	var out api.ClaimResponse
