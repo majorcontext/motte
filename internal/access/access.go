@@ -10,6 +10,7 @@ import (
 
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/identity"
+	"go.majorcontext.com/motte/identity/devicekey"
 	"go.majorcontext.com/motte/identity/usertoken"
 )
 
@@ -90,4 +91,39 @@ func humanClaims(scope, repo, subject string, exp time.Time) grant.Claims {
 		scope = string(grant.ScopeOperator)
 	}
 	return grant.Claims{Scope: grant.Scope(scope), Repo: repo, Subject: subject, Exp: exp.Unix()}
+}
+
+// Key gives the claims of a grant that a registered device key, or an agent key under a delegation, signed. Seen, when
+// set, receives the principal of each request that Key accepts.
+type Key struct {
+	Verifier *devicekey.Verifier
+	Seen     func(r *http.Request, p identity.Principal)
+}
+
+func (k Key) claims(r *http.Request) (grant.Claims, identity.Principal, error) {
+	c, p, err := k.Verifier.Claims(r)
+	if err != nil {
+		return grant.Claims{}, identity.Principal{}, grant.ErrGrant
+	}
+	c.Subject = p.Subject
+	return c, p, nil
+}
+
+// accepted reports the principal to Seen, once Key is the authenticator that answers.
+func (k Key) accepted(r *http.Request, p identity.Principal) {
+	if k.Seen != nil {
+		k.Seen(r, p)
+	}
+}
+
+func (k Key) Authenticate(r *http.Request, repo string) (grant.Claims, error) {
+	c, p, err := k.claims(r)
+	if err != nil {
+		return grant.Claims{}, err
+	}
+	if repo == "" || c.Repo != repo {
+		return grant.Claims{}, ErrDenied
+	}
+	k.accepted(r, p)
+	return c, nil
 }

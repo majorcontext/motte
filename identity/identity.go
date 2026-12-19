@@ -17,6 +17,10 @@ type Principal struct {
 	EmailVerified bool
 	// Exp is the end of the credential.
 	Exp time.Time
+	// Device, Agent, Label and Class name the registered key that signed the request: the device key, the agent key
+	// of a delegation, the label that the device gave the agent, and the class of the device key. A principal that
+	// no key signed leaves them empty.
+	Device, Agent, Label, Class string
 }
 
 // Verifier reads the credential of r. A credential that is missing, forged, expired or revoked answers an error and

@@ -16,6 +16,7 @@ import (
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/identity"
+	"go.majorcontext.com/motte/identity/devicekey"
 	"go.majorcontext.com/motte/internal/bucket"
 	"go.majorcontext.com/motte/internal/bucket/fs"
 	"go.majorcontext.com/motte/internal/bucket/mem"
@@ -184,6 +185,20 @@ type Faults struct {
 func WithIdentity(v identity.Verifier, rules identity.Rules) Option {
 	return func(o *options) {
 		o.change = func(c *server.Config) { c.Identity, c.Rules = v, rules }
+	}
+}
+
+// WithDeviceKeys makes every server of the test accept grants that a registered device key or a delegated agent key
+// signed, verified by v.
+func WithDeviceKeys(v *devicekey.Verifier) Option {
+	return func(o *options) {
+		prev := o.change
+		o.change = func(c *server.Config) {
+			if prev != nil {
+				prev(c)
+			}
+			c.DeviceKeys = v
+		}
 	}
 }
 

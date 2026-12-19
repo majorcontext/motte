@@ -19,6 +19,7 @@ import (
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/identity"
+	"go.majorcontext.com/motte/identity/devicekey"
 	"go.majorcontext.com/motte/identity/usertoken"
 	"go.majorcontext.com/motte/internal/access"
 	"go.majorcontext.com/motte/internal/bucket"
@@ -41,7 +42,11 @@ type Config struct {
 	// person a scope. A grant is tried first, then Identity with Rules, then the per-user tokens of Meta.
 	Identity identity.Verifier
 	Rules    identity.Rules
-	Logger   *slog.Logger
+	// DeviceKeys, when set, verifies a grant signed by a registered device key or by an agent key that a device key
+	// delegated to. It is tried before Identity, and it reaches only the git routes, the list of repositories and the
+	// person routes outside the store plane.
+	DeviceKeys *devicekey.Verifier
+	Logger     *slog.Logger
 	// Now is the clock of grant expiry and the root commit. It defaults to time.Now.
 	Now func() time.Time
 	// Events tunes the delivery and the retention of ref events. Zero values take the defaults.
@@ -100,6 +105,7 @@ type Server struct {
 	bearerGit      authenticate
 	gitHuman       access.Authenticator
 	personAuth     access.Authenticator
+	personRepoAuth access.Authenticator
 	namer          access.Namer
 	logger         *slog.Logger
 	now            func() time.Time
@@ -190,14 +196,21 @@ func New(cfg Config) *Server {
 	if cfg.Identity != nil {
 		human = access.Human{Verifier: cfg.Identity, Rules: cfg.Rules}
 	}
+	var key access.Authenticator
+	var keyNames access.Namer
+	if cfg.DeviceKeys != nil {
+		k := access.Key{Verifier: cfg.DeviceKeys, Seen: noteActor}
+		key, keyNames = k, k
+	}
 	userTokens := tokenStore{cfg.Meta}
-	s.gitHuman = access.Chain(human, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: gitToken}})
+	s.gitHuman = access.Chain(key, human, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: gitToken}})
+	s.personRepoAuth = access.Chain(key, human, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: bearerToken}})
 	s.personAuth = access.Chain(human, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: bearerToken}})
 	var humanNames access.Namer
 	if cfg.Identity != nil {
 		humanNames = access.Human{Verifier: cfg.Identity, Rules: cfg.Rules}
 	}
-	s.namer = access.ChainNamers(bearerAuth, humanNames, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: bearerToken}})
+	s.namer = access.ChainNamers(bearerAuth, keyNames, humanNames, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: bearerToken}})
 	s.events = cfg.Events.withDefaults()
 	s.lands = cfg.Lands.withDefaults()
 	s.hub = newLandHub()

@@ -169,7 +169,11 @@ func (v *Verifier) BoundImportLife() *Verifier {
 }
 
 func (v *Verifier) tooLong(c Claims, now time.Time) bool {
-	if c.Scope == ScopeImport && !v.importBound {
+	return tooLong(c, now, v.importBound)
+}
+
+func tooLong(c Claims, now time.Time, importBound bool) bool {
+	if c.Scope == ScopeImport && !importBound {
 		return false
 	}
 	skew := Skew
@@ -190,6 +194,19 @@ func NewVerifier(keys ...Key) *Verifier {
 // Verify returns the claims of token when a known key signed it, the scope is
 // allowed for that key, the claims are complete, now is before Exp and Exp is within MaxLife and Skew of now.
 func (v *Verifier) Verify(token string, now time.Time) (Claims, error) {
+	return verify(token, now, v.importBound, func(kid string) (signing.Public, []Scope, bool) {
+		k, ok := v.keys[kid]
+		return k.Public, k.Scopes, ok
+	})
+}
+
+// VerifyWith is Verify for a key that the caller finds by the kid of the grant: lookup returns the public key and the
+// scopes that it may sign, and false for a kid that it does not accept.
+func VerifyWith(token string, now time.Time, lookup func(kid string) (signing.Public, []Scope, bool)) (Claims, error) {
+	return verify(token, now, true, lookup)
+}
+
+func verify(token string, now time.Time, importBound bool, lookup func(kid string) (signing.Public, []Scope, bool)) (Claims, error) {
 	if len(token) > MaxTokenBytes {
 		return Claims{}, ErrGrant
 	}
@@ -206,12 +223,12 @@ func (v *Verifier) Verify(token string, now time.Time) (Claims, error) {
 	if json.Unmarshal(body, &c) != nil {
 		return Claims{}, ErrGrant
 	}
-	key, ok := v.keys[c.Kid]
+	pub, scopes, ok := lookup(c.Kid)
 	sig, err := base64.RawURLEncoding.DecodeString(sigText)
-	if !ok || err != nil || !key.Public.Verify(Context, []byte(payload), sig) {
+	if !ok || err != nil || !pub.Verify(Context, []byte(payload), sig) {
 		return Claims{}, ErrGrant
 	}
-	if !slices.Contains(key.Scopes, c.Scope) || now.Unix() >= c.Exp || v.tooLong(c, now) || !c.valid() {
+	if !slices.Contains(scopes, c.Scope) || now.Unix() >= c.Exp || tooLong(c, now, importBound) || !c.valid() {
 		return Claims{}, ErrGrant
 	}
 	return c, nil

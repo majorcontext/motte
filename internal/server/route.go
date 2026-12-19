@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/identity"
 	"go.majorcontext.com/motte/internal/access"
 	"go.majorcontext.com/motte/internal/repos"
 	"go.majorcontext.com/motte/internal/store"
@@ -29,6 +31,17 @@ var tracer = otel.Tracer("go.majorcontext.com/motte/internal/server")
 type call struct {
 	claims grant.Claims
 	repo   store.Repo
+	// actor is who a registered key made the request for. It is nil for every other credential.
+	actor *meta.Actor
+}
+
+type actorKey struct{}
+
+// noteActor records the key that signed r, for the audit row of a write that r makes.
+func noteActor(r *http.Request, p identity.Principal) {
+	if slot, ok := r.Context().Value(actorKey{}).(*meta.Actor); ok {
+		*slot = meta.Actor{Principal: p.Subject, Device: p.Device, Agent: p.Agent, Label: p.Label, Class: meta.KeyClass(p.Class)}
+	}
 }
 
 type routeScopes struct {
@@ -124,7 +137,11 @@ func (s *Server) readAuthenticate(r *http.Request) (grant.Claims, error) {
 	if named == "" {
 		return grant.Claims{}, errUnauthorized
 	}
-	c, err := s.personAuth.Authenticate(r, named)
+	person := s.personAuth
+	if strings.HasPrefix(r.Pattern, "GET /v1/repos/") {
+		person = s.personRepoAuth
+	}
+	c, err := person.Authenticate(r, named)
 	switch {
 	case errors.Is(err, access.ErrDenied):
 		return grant.Claims{}, errForbidden
@@ -152,6 +169,8 @@ func (s *Server) serve(mux *http.ServeMux, pattern string, fn handlerFunc, scope
 		}
 		ctx, span := tracer.Start(ctx, "vcs.serve."+op, trace.WithAttributes(attribute.String("route", pattern)))
 		ctx, stats := store.WithStats(ctx)
+		actor := new(meta.Actor)
+		ctx = context.WithValue(ctx, actorKey{}, actor)
 		r = r.WithContext(ctx)
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		defer func() {
@@ -173,6 +192,9 @@ func (s *Server) serve(mux *http.ServeMux, pattern string, fn handlerFunc, scope
 			}
 		}()
 		c, err := s.auth(r, authn, scopes, challenge == "", named)
+		if err == nil && actor.Device != "" {
+			c.actor = actor
+		}
 		if err == nil {
 			err = fn(sw, r, c)
 		}
