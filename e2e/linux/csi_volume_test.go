@@ -28,6 +28,7 @@ import (
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
+	"go.majorcontext.com/motte/signing"
 	"go.majorcontext.com/motte/testserver"
 	"go.majorcontext.com/motte/volume"
 )
@@ -91,7 +92,7 @@ func (r *csiRig) controlPlane(t *testing.T) string {
 	commit := put(t, &objs, gitpack.Commit, []byte(fmt.Sprintf("tree %s\nauthor a <a@x> 1700000000 +0000\ncommitter a <a@x> 1700000000 +0000\n\nm\n", root)))
 	st := &store.HTTPStore{BaseURL: srv.URL, Grant: client.StaticGrant(srv.NodeGrant(t, "w1", 1, volRepo))}
 	mustf(t, st.PutObjects(t.Context(), objs), "put the commit")
-	pem, err := srv.Node.Key.PEM()
+	pem, err := srv.Node.Key.(*signing.Private).PEM()
 	mustf(t, err, "node key")
 	body, _ := json.Marshal(map[string]string{"kid": srv.Node.Kid, "key": string(pem)})
 	mustf(t, os.WriteFile(r.key, body, 0o600), "write the grant key")

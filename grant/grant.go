@@ -120,7 +120,7 @@ func (c Claims) valid() bool {
 // Signer mints grants with a private key.
 type Signer struct {
 	Kid string
-	Key *signing.Private
+	Key signing.Signer
 }
 
 // Mint signs c under the kid of the signer.

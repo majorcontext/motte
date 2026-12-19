@@ -31,7 +31,7 @@ import (
 // verifier of the attach grant in the answer. Without it the plugin refuses a repos volume.
 type AttachConfig struct {
 	Kid      string
-	Key      *signing.Private
+	Key      signing.Signer
 	Verifier *grant.Verifier
 }
 

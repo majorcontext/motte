@@ -44,7 +44,7 @@ func Load(path string) (*Minter, error) {
 }
 
 // Key returns the key id and the private key of the node. The plugin signs the attach requests with them.
-func (m *Minter) Key() (string, *signing.Private) { return m.signer.Kid, m.signer.Key }
+func (m *Minter) Key() (string, signing.Signer) { return m.signer.Kid, m.signer.Key }
 
 // LoadAttachVerifier reads the public key that verifies attach grants: JSON {"kid","key"}, where key is the standard
 // base64 of a raw ML-DSA-65 public key. The verifier accepts the scope attach from it and no other.
