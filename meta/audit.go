@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -18,6 +19,24 @@ var ErrBadCursor = errors.New("meta: bad audit cursor")
 type Actor struct {
 	Principal, Device, Agent, Label, RequestID string
 	Class                                      KeyClass
+}
+
+// EncodeActor is the text that a store keeps of a, empty for nil.
+func EncodeActor(a *Actor) string {
+	if a == nil {
+		return ""
+	}
+	raw, _ := json.Marshal(a)
+	return string(raw)
+}
+
+// DecodeActor reverses EncodeActor. Text that is not an encoded actor gives nil.
+func DecodeActor(text string) *Actor {
+	var a Actor
+	if text == "" || json.Unmarshal([]byte(text), &a) != nil {
+		return nil
+	}
+	return &a
 }
 
 // AuditEntry is one row of the audit trail. AppendAudit sets ID and At when they are empty.
@@ -99,6 +118,42 @@ const RefAuditRoute = "ref"
 // RefAudit returns the audit entry of the write of ref name of repo from commit old to commit new. The backend sets At.
 func RefAudit(repo, name, old, new string, a Actor) AuditEntry {
 	return AuditEntry{ID: NewAuditID(), Route: RefAuditRoute, Repo: repo, Ref: name, Result: RefAuditResult(old, new), Actor: a, RequestID: a.RequestID}
+}
+
+// SwapAudit is RefAudit for a write that compares on a generation: expect is 0 when the write creates the ref.
+func SwapAudit(repo, name string, expect int64, a Actor) AuditEntry {
+	old := "-"
+	if expect == 0 {
+		old = ""
+	}
+	return RefAudit(repo, name, old, "-", a)
+}
+
+// DeleteAudit is RefAudit for a write that deletes the ref.
+func DeleteAudit(repo, name string, a Actor) AuditEntry { return RefAudit(repo, name, "-", "", a) }
+
+// KeyAddRoute and KeyRevokeRoute are the Routes of the audit entries of a key add and a key revoke, KeyAdded and KeyRevoked their Results.
+const (
+	KeyAddRoute    = "key-add"
+	KeyRevokeRoute = "key-revoke"
+	KeyAdded       = "added"
+	KeyRevoked     = "revoked"
+)
+
+// KeyAudit returns the audit entry of a change of the key kid by the actor a. The backend sets At.
+func KeyAudit(route, result, kid string, a Actor) AuditEntry {
+	return AuditEntry{ID: NewAuditID(), Route: route, Ref: kid, Result: result, Actor: a, RequestID: a.RequestID}
+}
+
+// LandAuditRoute and LandAuditResult are the Route and the Result of the audit entry of a land that a batch moved.
+const (
+	LandAuditRoute  = "land"
+	LandAuditResult = "landed"
+)
+
+// LandAudit returns the audit entry of one land that moved ref of repo. The backend sets At.
+func LandAudit(repo, ref string, a Actor) AuditEntry {
+	return AuditEntry{ID: NewAuditID(), Route: LandAuditRoute, Repo: repo, Ref: ref, Result: LandAuditResult, Actor: a, RequestID: a.RequestID}
 }
 
 // AuditPage cuts rows, which a backend read with a limit of one more than limit, to a page and the cursor of the

@@ -1,0 +1,1 @@
+ALTER TABLE land_queue ADD COLUMN actor TEXT NOT NULL DEFAULT '';

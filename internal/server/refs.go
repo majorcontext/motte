@@ -94,9 +94,9 @@ func (s *Server) writeRef(ctx context.Context, c call, w refWrite, num meta.Numb
 	case w.ByCommit:
 		return s.index.UpdateRefNumbered(ctx, repo, w.Name, w.Old, w.New, scopeKind(scope), num, c.actor)
 	case scope == grant.ScopeMerge && w.Remove:
-		return meta.Ref{}, s.index.MergeDeleteRef(ctx, repo, w.Name, w.Expect)
+		return meta.Ref{}, s.index.MergeDeleteRef(ctx, repo, w.Name, w.Expect, c.actor)
 	case scope == grant.ScopeMerge:
-		return s.index.MergeRefNumbered(ctx, repo, w.Name, w.Expect, w.SHA, num)
+		return s.index.MergeRefNumbered(ctx, repo, w.Name, w.Expect, w.SHA, num, c.actor)
 	case w.Remove:
 		return meta.Ref{}, s.index.DeleteRef(ctx, c.claims.WS, c.claims.Epoch, repo, w.Name, w.Expect)
 	}

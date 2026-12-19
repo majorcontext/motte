@@ -103,6 +103,7 @@ type Server struct {
 	objects        objects
 	bearer         authenticate
 	bearerGit      authenticate
+	deviceKeys     *devicekey.Verifier
 	gitHuman       access.Authenticator
 	personAuth     access.Authenticator
 	personRepoAuth access.Authenticator
@@ -198,6 +199,7 @@ func New(cfg Config) *Server {
 	}
 	var key access.Authenticator
 	var keyNames access.Namer
+	s.deviceKeys = cfg.DeviceKeys
 	if cfg.DeviceKeys != nil {
 		k := access.Key{Verifier: cfg.DeviceKeys, Seen: noteActor}
 		key, keyNames = k, k

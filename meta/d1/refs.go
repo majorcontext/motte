@@ -51,23 +51,23 @@ var (
 )
 
 func (s *Store) SwapRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
-	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha, meta.Numbering{})
+	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha, meta.Numbering{}, nil)
 }
 
 func (s *Store) MergeRef(ctx context.Context, repo, name string, expect int64, sha string) (meta.Ref, error) {
-	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, meta.Numbering{})
+	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, meta.Numbering{}, nil)
 }
 
-func (s *Store) MergeRefNumbered(ctx context.Context, repo, name string, expect int64, sha string, num meta.Numbering) (meta.Ref, error) {
-	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, num)
+func (s *Store) MergeRefNumbered(ctx context.Context, repo, name string, expect int64, sha string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
+	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, num, actor)
 }
 
 func (s *Store) DeleteRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64) error {
-	return s.deleteRef(ctx, nodeWriter, ws, epoch, repo, name, expect)
+	return s.deleteRef(ctx, nodeWriter, ws, epoch, repo, name, expect, nil)
 }
 
-func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect int64) error {
-	return s.deleteRef(ctx, mergeWriter, "", 0, repo, name, expect)
+func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect int64, actor *meta.Actor) error {
+	return s.deleteRef(ctx, mergeWriter, "", 0, repo, name, expect, actor)
 }
 
 const insertEvent = `INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at) `
@@ -75,15 +75,18 @@ const insertEvent = `INSERT INTO events (partition, seq, repo, ref, old_commit, 
 // swapRef is one batch. A batch rolls back on an error and never on a statement that changed no row, so the event
 // insert and the ref write carry the same condition and the generation and event number of a lost write are the only
 // effect of it. The last statement returns the generation when it changed the ref.
-func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string, num meta.Numbering) (meta.Ref, error) {
+func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
 	part := meta.Partition(repo, name)
 	args := []any{ws, epoch, repo, name, sha, expect, micros(), w.kind, part}
 	stmts := []Stmt{Q(sqlcore.BumpGeneration)}
 	if expect == 0 {
 		stmts = append(stmts, Q(insertEvent+`
 			SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, '', ?5, `+sqlcore.NextGeneration+`, ?8, ?7
-			WHERE `+w.fence+` AND NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4)`, args...),
-			Q(sqlcore.BumpSeq, part),
+			WHERE `+w.fence+` AND NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4)`, args...))
+		if actor != nil {
+			stmts = append(stmts, refAuditStmt(part, args[6], meta.SwapAudit(repo, name, expect, *actor)))
+		}
+		stmts = append(stmts, Q(sqlcore.BumpSeq, part),
 			Q(`INSERT INTO refs (repo, name, commit_sha, generation, updated_at)
 				SELECT ?3, ?4, ?5, `+sqlcore.NextGeneration+`, ?7 WHERE `+w.fence+`
 				ON CONFLICT (repo, name) DO NOTHING
@@ -91,8 +94,11 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 	} else {
 		stmts = append(stmts, Q(insertEvent+`
 			SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, commit_sha, ?5, `+sqlcore.NextGeneration+`, ?8, ?7
-			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.fence, args...),
-			Q(sqlcore.BumpSeq, part),
+			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.fence, args...))
+		if actor != nil {
+			stmts = append(stmts, refAuditStmt(part, args[6], meta.SwapAudit(repo, name, expect, *actor)))
+		}
+		stmts = append(stmts, Q(sqlcore.BumpSeq, part),
 			Q(`UPDATE refs SET commit_sha = ?5, generation = `+sqlcore.NextGeneration+`, updated_at = ?7
 				WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.fence+`
 				RETURNING generation`, args...))
@@ -113,7 +119,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 	})
 }
 
-func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64) error {
+func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, actor *meta.Actor) error {
 	part := meta.Partition(repo, name)
 	args := []any{ws, epoch, repo, name, expect, micros(), w.kind, part}
 	exists := `EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND ` + w.fence + `)`
@@ -121,8 +127,13 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 		Q(insertEvent+`
 			SELECT ?8, `+sqlcore.NextSeq("?8")+`, ?3, ?4, commit_sha, '', ?5, ?7, ?6
 			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.fence, args...),
-		Q(sqlcore.BumpSeq, part),
 	}, dropLandMeta(`repo = ?3 AND ref = ?4 AND `+exists, args...)...)
+	bump := Q(sqlcore.BumpSeq, part)
+	if actor != nil {
+		stmts = append(stmts[:1], append([]Stmt{refAuditStmt(part, args[5], meta.DeleteAudit(repo, name, *actor)), bump}, stmts[1:]...)...)
+	} else {
+		stmts = append(stmts[:1], append([]Stmt{bump}, stmts[1:]...)...)
+	}
 	stmts = append(stmts, Q(`DELETE FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.fence, args...))
 	res, err := s.write(ctx, "delete ref", stmts...)
 	if err != nil {
@@ -174,9 +185,7 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 	}
 	stmts := []Stmt{Q(sqlcore.BumpGeneration), Q(event, args...)}
 	if actor != nil {
-		a := meta.RefAudit(repo, name, old, new, *actor)
-		stmts = append(stmts, Q(sqlcore.RefAuditInsert, part, a.ID, args[4], a.Route, repo, name, a.Result,
-			actor.Principal, actor.Device, actor.Agent, actor.Label, string(actor.Class), a.RequestID))
+		stmts = append(stmts, refAuditStmt(part, args[4], meta.RefAudit(repo, name, old, new, *actor)))
 	}
 	stmts = append(stmts, Q(sqlcore.BumpSeq, part))
 	if new == "" {
@@ -197,4 +206,10 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 		return meta.Ref{}, err
 	}
 	return meta.Ref{}, s.lostOr(ctx, repo, func() error { return sqlcore.RefConflict(ctx, s.probe(), repo, name) })
+}
+
+// refAuditStmt stores the audit entry of a ref write, only when the event insert just before it changed a row.
+func refAuditStmt(part int, now any, e meta.AuditEntry) Stmt {
+	a := e.Actor
+	return Q(sqlcore.RefAuditInsert, part, e.ID, now, e.Route, e.Repo, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID)
 }

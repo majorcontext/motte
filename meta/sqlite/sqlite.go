@@ -542,25 +542,25 @@ var (
 )
 
 func (s *Store) SwapRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
-	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha, meta.Numbering{})
+	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha, meta.Numbering{}, nil)
 }
 
 func (s *Store) MergeRef(ctx context.Context, repo, name string, expect int64, sha string) (meta.Ref, error) {
-	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, meta.Numbering{})
+	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, meta.Numbering{}, nil)
 }
 
 func (s *Store) DeleteRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64) error {
-	return s.deleteRef(ctx, nodeWriter, ws, epoch, repo, name, expect)
+	return s.deleteRef(ctx, nodeWriter, ws, epoch, repo, name, expect, nil)
 }
 
-func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect int64) error {
-	return s.deleteRef(ctx, mergeWriter, "", 0, repo, name, expect)
+func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect int64, actor *meta.Actor) error {
+	return s.deleteRef(ctx, mergeWriter, "", 0, repo, name, expect, actor)
 }
 
 // swapRef takes every generation from the row 'ref_generation' of counters, which the same transaction increments, so
 // a deleted and recreated ref never repeats one. The event insert has the condition of the ref write and runs first;
 // a ref write that changes no row rolls the transaction back, and the event with it.
-func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string, num meta.Numbering) (meta.Ref, error) {
+func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
 	var generation int64
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		now := micros()
@@ -574,6 +574,11 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 				SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, '', ?5, `+sqlcore.NextGeneration+`, ?8, ?7
 				WHERE `+w.fence+` AND NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4)`, args...); err != nil {
 				return err
+			}
+			if actor != nil {
+				if err := refAudit(ctx, tx, meta.Partition(repo, name), now, meta.SwapAudit(repo, name, expect, *actor)); err != nil {
+					return err
+				}
 			}
 			if _, err := tx.ExecContext(ctx, sqlcore.BumpSeq, args[8]); err != nil {
 				return err
@@ -592,6 +597,11 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 			SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, commit_sha, ?5, `+sqlcore.NextGeneration+`, ?8, ?7
 			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.fence, args...); err != nil {
 			return err
+		}
+		if actor != nil {
+			if err := refAudit(ctx, tx, meta.Partition(repo, name), now, meta.SwapAudit(repo, name, expect, *actor)); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, sqlcore.BumpSeq, args[8]); err != nil {
 			return err
@@ -615,7 +625,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 	})
 }
 
-func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64) error {
+func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, actor *meta.Actor) error {
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		args := []any{ws, int64(epoch), repo, name, expect, micros(), w.kind, meta.Partition(repo, name)}
 		if _, err := tx.ExecContext(ctx, `
@@ -623,6 +633,11 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 			SELECT ?8, `+sqlcore.NextSeq("?8")+`, ?3, ?4, commit_sha, '', ?5, ?7, ?6
 			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.fence, args...); err != nil {
 			return err
+		}
+		if actor != nil {
+			if err := refAudit(ctx, tx, meta.Partition(repo, name), args[5].(int64), meta.DeleteAudit(repo, name, *actor)); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, sqlcore.BumpSeq, args[7]); err != nil {
 			return err
@@ -681,9 +696,7 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 			return err
 		}
 		if actor != nil {
-			a := meta.RefAudit(repo, name, old, new, *actor)
-			if _, err := tx.ExecContext(ctx, sqlcore.RefAuditInsert, part, a.ID, args[4], a.Route, repo, name, a.Result,
-				actor.Principal, actor.Device, actor.Agent, actor.Label, string(actor.Class), a.RequestID); err != nil {
+			if err := refAudit(ctx, tx, part, args[4].(int64), meta.RefAudit(repo, name, old, new, *actor)); err != nil {
 				return err
 			}
 		}
@@ -814,4 +827,12 @@ func (s *Store) DeleteLayer(ctx context.Context, repo, key string) error {
 		return fmt.Errorf("sqlite: delete layer: %w", err)
 	}
 	return nil
+}
+
+// refAudit stores the audit entry of a ref write, only when the event insert just before it changed a row.
+func refAudit(ctx context.Context, tx *sql.Tx, part int, now int64, e meta.AuditEntry) error {
+	a := e.Actor
+	_, err := tx.ExecContext(ctx, sqlcore.RefAuditInsert, part, e.ID, now, e.Route, e.Repo, e.Ref, e.Result,
+		a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID)
+	return err
 }

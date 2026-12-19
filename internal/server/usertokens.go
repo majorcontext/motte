@@ -41,7 +41,7 @@ func (s *Server) createUserToken(w http.ResponseWriter, r *http.Request, _ call)
 		return err
 	}
 	bad := req.Principal == "" || len(req.Principal) > 256 || strings.ContainsAny(req.Principal, " \t\r\n") ||
-		len(req.Repos) > userTokenReposMax || req.TTLSeconds < 0 || !identity.ValidScope(req.Scope, req.Repos)
+		len(req.Repos) > userTokenReposMax || req.TTLSeconds < 0 || req.TTLSeconds > api.MaxUserTokenTTLSeconds || !identity.ValidScope(req.Scope, req.Repos)
 	for _, repo := range req.Repos {
 		if _, err := store.ParseRepo(repo); err != nil {
 			bad = true
@@ -55,9 +55,10 @@ func (s *Server) createUserToken(w http.ResponseWriter, r *http.Request, _ call)
 		return err
 	}
 	rec := meta.UserToken{ID: id, Principal: req.Principal, Scope: req.Scope, Repos: req.Repos}
-	if req.TTLSeconds > 0 {
-		rec.ExpiresAt = s.now().Add(time.Duration(req.TTLSeconds) * time.Second)
+	if req.TTLSeconds == 0 {
+		req.TTLSeconds = api.MaxUserTokenTTLSeconds
 	}
+	rec.ExpiresAt = s.now().Add(time.Duration(req.TTLSeconds) * time.Second)
 	if err := s.index.CreateUserToken(r.Context(), hash, rec); err != nil {
 		return err
 	}

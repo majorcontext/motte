@@ -210,7 +210,7 @@ func fencedWritesRefuse(t *testing.T, s meta.Store, sfx string) {
 		{"delete ref", func() error { return s.DeleteRef(ctx, ws, 1, rt, "b0", 1) }},
 		{"merge ref", func() error { _, err := s.MergeRef(ctx, rt, "main", 1, commitB); return err }},
 		{"merge create ref", func() error { _, err := s.MergeRef(ctx, rt, "new", 0, commitB); return err }},
-		{"merge delete ref", func() error { return s.MergeDeleteRef(ctx, rt, "b0", 1) }},
+		{"merge delete ref", func() error { return s.MergeDeleteRef(ctx, rt, "b0", 1, nil) }},
 		{"update ref", func() error {
 			_, err := s.UpdateRef(ctx, rt, "main", commitA, commitB, meta.WriterMerge, nil)
 			return err

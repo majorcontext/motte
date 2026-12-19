@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -12,7 +13,7 @@ import (
 	"go.majorcontext.com/motte/meta"
 )
 
-func (s *Store) CreateKey(ctx context.Context, k meta.Key) error {
+func (s *Store) CreateKey(ctx context.Context, k meta.Key, actor meta.Actor) error {
 	scopes, err := json.Marshal(append([]string{}, k.Scopes...))
 	if err != nil {
 		return fmt.Errorf("sqlite: create key: %w", err)
@@ -21,8 +22,13 @@ func (s *Store) CreateKey(ctx context.Context, k meta.Key) error {
 	if err != nil {
 		return fmt.Errorf("sqlite: create key: %w", err)
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO keys (kid, principal, public, class, scopes, repos, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		k.Kid, k.Principal, append([]byte{}, k.Public...), string(k.Class), string(scopes), string(repos), micros())
+	err = inTx(ctx, s.db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO keys (kid, principal, public, class, scopes, repos, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			k.Kid, k.Principal, append([]byte{}, k.Public...), string(k.Class), string(scopes), string(repos), micros()); err != nil {
+			return err
+		}
+		return keyAudit(ctx, tx, meta.KeyAudit(meta.KeyAddRoute, meta.KeyAdded, k.Kid, actor))
+	})
 	if uniqueViolation(err) {
 		return meta.ErrExists
 	}
@@ -65,21 +71,38 @@ func (s *Store) Keys(ctx context.Context) ([]meta.Key, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) RevokeKey(ctx context.Context, kid string) error {
-	if meta.IsAgentKid(kid) {
-		if _, err := s.db.ExecContext(ctx, sqlcore.RevokeAgentKey, kid, micros()); err != nil {
-			return fmt.Errorf("sqlite: revoke key: %w", err)
+func (s *Store) RevokeKey(ctx context.Context, kid string, actor meta.Actor) error {
+	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
+		if meta.IsAgentKid(kid) {
+			if _, err := tx.ExecContext(ctx, sqlcore.RevokeAgentKey, kid, micros()); err != nil {
+				return err
+			}
+		} else {
+			res, err := tx.ExecContext(ctx, sqlcore.RevokeKey, micros(), kid)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return meta.ErrNotFound
+			}
 		}
-		return nil
+		return keyAudit(ctx, tx, meta.KeyAudit(meta.KeyRevokeRoute, meta.KeyRevoked, kid, actor))
+	})
+	if errors.Is(err, meta.ErrNotFound) {
+		return err
 	}
-	res, err := s.db.ExecContext(ctx, sqlcore.RevokeKey, micros(), kid)
 	if err != nil {
 		return fmt.Errorf("sqlite: revoke key: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return meta.ErrNotFound
-	}
 	return nil
+}
+
+// keyAudit stores the audit entry of a key change in the transaction of the change.
+func keyAudit(ctx context.Context, tx *sql.Tx, e meta.AuditEntry) error {
+	a := e.Actor
+	_, err := tx.ExecContext(ctx, sqlcore.AuditInsert, e.ID, micros(), e.Route, e.Repo, e.Ref, e.Result,
+		a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID)
+	return err
 }
 
 func (s *Store) AppendAudit(ctx context.Context, e meta.AuditEntry) error {

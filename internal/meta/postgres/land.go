@@ -33,9 +33,9 @@ func (s *Store) EnqueueLand(ctx context.Context, r meta.LandRequest, now time.Ti
 	var state string
 	err := s.fenced(ctx, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
-			INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at, actor) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (repo, id) DO UPDATE SET id = land_queue.id
-			RETURNING seq, ref, base, head, kind, expect_tree, state, result, COALESCE(generation, 0), acked`, r.Repo, r.ID, r.Ref, r.Base, r.Head, r.Kind, r.ExpectTree, now).
+			RETURNING seq, ref, base, head, kind, expect_tree, state, result, COALESCE(generation, 0), acked`, r.Repo, r.ID, r.Ref, r.Base, r.Head, r.Kind, r.ExpectTree, now, meta.EncodeActor(r.Actor)).
 			Scan(&item.Seq, &item.Ref, &item.Base, &item.Head, &item.Kind, &item.ExpectTree, &state, &item.Result, &item.Generation, &item.Acked)
 	}, r.Repo)
 	if err != nil {
@@ -121,13 +121,15 @@ func (s *Store) ClaimLands(ctx context.Context, repo, ref, owner string, now tim
 				SELECT id FROM land_queue WHERE repo = $1 AND ref = $2 AND state <> 'done' AND EXISTS (SELECT 1 FROM lease)
 				ORDER BY seq LIMIT $5)
 			UPDATE land_queue q SET state = 'claimed', owner = $3 FROM picked WHERE q.repo = $1 AND q.id = picked.id AND q.state <> 'done'
-			RETURNING q.id, q.seq, q.base, q.head, q.kind, q.expect_tree`, repo, ref, owner, now, limit)
+			RETURNING q.id, q.seq, q.base, q.head, q.kind, q.expect_tree, q.actor`, repo, ref, owner, now, limit)
 		if err != nil {
 			return err
 		}
 		out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (meta.LandItem, error) {
 			it := meta.LandItem{LandRequest: meta.LandRequest{Repo: repo, Ref: ref}, State: meta.LandStateClaimed}
-			err := r.Scan(&it.ID, &it.Seq, &it.Base, &it.Head, &it.Kind, &it.ExpectTree)
+			var actor string
+			err := r.Scan(&it.ID, &it.Seq, &it.Base, &it.Head, &it.Kind, &it.ExpectTree, &actor)
+			it.Actor = meta.DecodeActor(actor)
 			return it, err
 		})
 		return err
@@ -192,7 +194,17 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 		if err != nil {
 			return false, err
 		}
-		return true, applyNumbering(ctx, tx, m.Repo, m.Ref, m.New, part, seq, m.Num)
+		if err := applyNumbering(ctx, tx, m.Repo, m.Ref, m.New, part, seq, m.Num); err != nil {
+			return false, err
+		}
+		for _, r := range m.Results {
+			if r.Landed && r.Actor != nil {
+				if err := insertAudit(ctx, tx, meta.LandAudit(m.Repo, m.Ref, *r.Actor)); err != nil {
+					return false, err
+				}
+			}
+		}
+		return true, nil
 	})
 	if err != nil {
 		return meta.Ref{}, opErr("land ref", err)

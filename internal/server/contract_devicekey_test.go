@@ -99,7 +99,7 @@ func (r *keyRig) device(class meta.KeyClass, principal string, repos ...string) 
 		r.T.Fatal(err)
 	}
 	k := meta.Key{Kid: signing.KeyID("dk_", priv.Public()), Principal: principal, Public: priv.Public().Raw(), Class: class, Scopes: []string{"read", "write"}, Repos: repos}
-	if err := r.store.CreateKey(r.T.Context(), k); err != nil {
+	if err := r.store.CreateKey(r.T.Context(), k, meta.Actor{}); err != nil {
 		r.T.Fatal(err)
 	}
 	if err := r.v.Reload(r.T.Context()); err != nil {
@@ -263,7 +263,7 @@ func TestDeviceKeyRoutesAndRights(t *testing.T) {
 		{name: "an agent whose kid an operator revoked", want: 401, device: meta.KeyFile, repos: both,
 			token: func(t *testing.T, d *signing.Private, p string) string {
 				a := newPrivate(t)
-				if err := r.store.RevokeKey(t.Context(), signing.KeyID("ak_", a.Public())); err != nil {
+				if err := r.store.RevokeKey(t.Context(), signing.KeyID("ak_", a.Public()), meta.Actor{}); err != nil {
 					t.Fatal(err)
 				}
 				if err := r.v.Reload(t.Context()); err != nil {
@@ -276,7 +276,7 @@ func TestDeviceKeyRoutesAndRights(t *testing.T) {
 				named, signer := newPrivate(t), newPrivate(t)
 				kid := signing.KeyID("dk_", named.Public())
 				bad := meta.Key{Kid: kid, Principal: p, Public: signer.Public().Raw(), Class: meta.KeyFile, Scopes: []string{"read", "write"}, Repos: both}
-				if err := r.store.CreateKey(t.Context(), bad); err != nil {
+				if err := r.store.CreateKey(t.Context(), bad, meta.Actor{}); err != nil {
 					t.Fatal(err)
 				}
 				if err := r.v.Reload(t.Context()); err != nil {
@@ -370,7 +370,7 @@ func TestDeviceKeyRevocationReachesAnAgentWithinOneReload(t *testing.T) {
 		if got := r.advertise(token); got != 200 {
 			t.Fatalf("the agent before the revocation answered %d, want 200", got)
 		}
-		if err := r.store.RevokeKey(t.Context(), kid); err != nil {
+		if err := r.store.RevokeKey(t.Context(), kid, meta.Actor{}); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(6 * time.Second)

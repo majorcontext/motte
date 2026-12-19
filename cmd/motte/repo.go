@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -23,6 +24,10 @@ func runCLI(ctx context.Context, name string, args []string, getenv func(string)
 		return runRepo(ctx, args, getenv, stdout, stderr), true
 	case "token":
 		return runToken(ctx, args, getenv, stdout, stderr), true
+	case "key":
+		return runKey(ctx, args, getenv, os.Stdin, stdout, stderr), true
+	case "audit":
+		return runAudit(ctx, args, getenv, stdout, stderr), true
 	case "operator-grant":
 		return runMint(args, stdout, stderr), true
 	case "keygen":
@@ -49,13 +54,18 @@ func credential(getenv func(string) string) string {
 	return ""
 }
 
-func newClient(getenv func(string) string, stderr io.Writer, usage string) *client.Client {
+func newClient(getenv func(string) string, stderr io.Writer, usage string) (*client.Client, int) {
 	tok := credential(getenv)
 	if getenv("MOTTE_URL") == "" || tok == "" {
 		fmt.Fprintln(stderr, "usage: MOTTE_URL=... MOTTE_TOKEN=... "+usage)
-		return nil
+		return nil, 2
 	}
-	return client.New(getenv("MOTTE_URL"), client.StaticGrant(tok))
+	opts, err := httpOptions(getenv)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return nil, 1
+	}
+	return client.New(getenv("MOTTE_URL"), client.StaticGrant(tok), opts...), 0
 }
 
 // repoPollEvery is the wait between the calls of `motte repo delete --wait`.
@@ -74,9 +84,9 @@ func runRepo(ctx context.Context, args []string, getenv func(string) string, std
 		fmt.Fprintln(stderr, "usage: "+usage)
 		return 2
 	}
-	c := newClient(getenv, stderr, usage)
+	c, code := newClient(getenv, stderr, usage)
 	if c == nil {
-		return 2
+		return code
 	}
 	path, err := c.CreateRepo(ctx, fs.Arg(0), *owner)
 	if err != nil {
@@ -98,9 +108,9 @@ func runRepoDelete(ctx context.Context, args []string, getenv func(string) strin
 		fmt.Fprintln(stderr, "usage: "+usage)
 		return 2
 	}
-	c := newClient(getenv, stderr, usage)
+	c, code := newClient(getenv, stderr, usage)
 	if c == nil {
-		return 2
+		return code
 	}
 	path := fs.Arg(0)
 	for {
@@ -142,14 +152,14 @@ func runToken(ctx context.Context, args []string, getenv func(string) string, st
 	fs.SetOutput(stderr)
 	principal := fs.String("principal", "", "who the token is for, such as an email")
 	scope := fs.String("scope", "", "read, write, or admin with no repository")
-	ttl := fs.Duration("ttl", 0, "lifetime, 0 for none")
+	ttl := fs.Duration("ttl", 0, "lifetime, at most 24h; 0 for 24h")
 	var repos list
 	fs.Var(&repos, "repo", "repository text such as native:repo_X (repeatable)")
 	if fs.Parse(args[1:]) != nil {
 		return 2
 	}
-	if *ttl < 0 || *ttl > 0 && *ttl < time.Second {
-		fmt.Fprintln(stderr, "motte token: --ttl must be 0 or at least 1s")
+	if *ttl < 0 || *ttl > 0 && *ttl < time.Second || *ttl > 24*time.Hour {
+		fmt.Fprintln(stderr, "motte token: --ttl must be 0 or from 1s to 24h")
 		return 2
 	}
 	want := map[string]int{"create": 0, "list": 0, "revoke": 1}
@@ -157,9 +167,9 @@ func runToken(ctx context.Context, args []string, getenv func(string) string, st
 		fmt.Fprintln(stderr, "usage: "+usage)
 		return 2
 	}
-	c := newClient(getenv, stderr, usage)
+	c, code := newClient(getenv, stderr, usage)
 	if c == nil {
-		return 2
+		return code
 	}
 	var err error
 	switch args[0] {

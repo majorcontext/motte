@@ -72,14 +72,16 @@ calibrate 0.037
 # The test of a history handler that panics starts one server.
 # The test of a ref write that cancels a hint inside its drain starts one more server and one more PostgreSQL schema.
 # The registered key tests start six SQLite servers: the routes and rights table, the store plane refusal, the push of an OIDC person beside a refused device grant, and the revocation, outage and unknown kid cases, which serve in a synctest bubble over the stores of their server.
-count internal/server servers 203
+# The key and audit route tests start five more servers: three on SQLite for the key routes, the audit route and the token lifetime, and the merge attribution test on SQLite and on PostgreSQL.
+count internal/server servers 208
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
 # The search index job test of a move that publishes runs on PostgreSQL too: 1 schema.
 # The history mark contract runs on PostgreSQL too: 1 schema.
 # The small commit contract tests run 10 cases on PostgreSQL: 10 schemas.
-count internal/server schemas 89
+# The merge attribution test runs on PostgreSQL too: 1 schema.
+count internal/server schemas 90
 count internal/server processes 16
 # The git interop tests have a package of their own, with the counts that they had in internal/server and one more process for its PostgreSQL cluster.
 # TestGitOnNativeLayers runs 5 git cases on a SQLite server that writes native layers: 5 servers and 47 git processes.
@@ -97,7 +99,8 @@ count internal/server/historyroutes processes 1
 count internal/server/bigblobs servers 5
 count internal/server/bigblobs schemas 2
 count internal/server/bigblobs processes 2
-count cmd/motte servers 1
+# The key and audit command test starts one more service.
+count cmd/motte servers 2
 count testserver servers 9
 count cmd/motte-loadtest servers 1
 # The baseline tests run every scenario on a tiny corpus, and each scenario starts a service for each repetition.
@@ -107,18 +110,18 @@ count cmd/motte-vfsd servers 1
 count cmd/motte-vfsd processes 1
 # meta/d1 starts one fake proxy server for each conformance case and each of its own tests, with the 8 position conformance cases, the paged listing of pending lands, the search manifest swap and its race against a collector, and the tests of a losing search swap and of a swap that passes its deadline while its batch runs.
 # The two history mark conformance cases start one fake proxy each.
-# The five key and audit conformance cases start one fake proxy each.
+# The nine key and audit conformance cases start one fake proxy each.
 # TestLargeValuesThroughTheFake runs its three parts on three fakes in parallel, so that the longest part, not their sum, sets the package time.
-count meta/d1 servers 75
+count meta/d1 servers 79
 # TestRealProxy starts one wrangler process for each of its two cases when MOTTE_D1_WRANGLER=1; CI does not set it.
 count meta/d1 processes 2
 # One schema for each conformance case, with the 8 position conformance cases, the paged listing of pending lands, and the search manifest swap and its race against a collector.
 # The two history mark conformance cases: 2 schemas.
-# The five key and audit conformance cases: 5 schemas.
+# The nine key and audit conformance cases: 9 schemas.
 # The 15 small commit conformance cases (one more: two writers of one object name) and the paged purge test: 16 schemas.
 # The retire lock test and the two-store drain test use one schema each.
 # The outcome and round trip test of a small commit, the purge lock test and the usage lock test use one schema each: 3 schemas.
-count internal/meta/postgres schemas 98
+count internal/meta/postgres schemas 102
 count internal/meta/postgres processes 1
 # The durability test of a small commit starts a PostgreSQL cluster with fsync on of its own, because the cluster of pgtest turns fsync off: initdb, the first postgres and the postgres that it starts again after a kill -9: 3 processes.
 count internal/meta/postgres/durable processes 3

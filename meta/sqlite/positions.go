@@ -146,8 +146,8 @@ func (s *Store) ProtectedRepos(ctx context.Context) ([]string, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) MergeRefNumbered(ctx context.Context, repo, name string, expect int64, sha string, num meta.Numbering) (meta.Ref, error) {
-	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, num)
+func (s *Store) MergeRefNumbered(ctx context.Context, repo, name string, expect int64, sha string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
+	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, num, actor)
 }
 
 // dropLandMeta removes the land log, head and lease of a deleted ref in the transaction of the delete.

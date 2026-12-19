@@ -259,8 +259,9 @@ type Store interface {
 	// MergeRef is SwapRef without a workspace fence: it needs only the
 	// stored generation to be expect. The event kind is WriterMerge.
 	MergeRef(ctx context.Context, repo, name string, expect int64, sha string) (Ref, error)
-	// MergeDeleteRef is DeleteRef without a workspace fence.
-	MergeDeleteRef(ctx context.Context, repo, name string, expect int64) error
+	// MergeDeleteRef is DeleteRef without a workspace fence. A non-nil actor also appends one audit entry in the same
+	// unit, with the Result "deleted"; a lost delete appends none.
+	MergeDeleteRef(ctx context.Context, repo, name string, expect int64, actor *Actor) error
 
 	// ProtectedRefs returns the protected ref patterns of repo, empty when none.
 	ProtectedRefs(ctx context.Context, repo string) ([]string, error)

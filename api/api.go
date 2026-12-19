@@ -386,7 +386,7 @@ type Repos struct {
 }
 
 // CreateUserTokenRequest is the body of POST /v1/tokens. Scope is read or write with at least one repository text in
-// Repos, or admin with none. TTLSeconds is 0 for a token with no expiry.
+// Repos, or admin with none. TTLSeconds is at most MaxUserTokenTTLSeconds; 0 or no value is that most.
 type CreateUserTokenRequest struct {
 	Principal  string   `json:"principal"`
 	Scope      string   `json:"scope"`
@@ -413,6 +413,69 @@ type UserToken struct {
 
 type UserTokens struct {
 	Tokens []UserToken `json:"tokens"`
+}
+
+// MaxUserTokenTTLSeconds is the longest life of a per-user token, and the life of one that asks for none.
+const MaxUserTokenTTLSeconds = 86400
+
+// CreateKeyRequest is the body of POST /v1/keys. PublicKey is the raw ML-DSA-65 public key in standard base64. Class
+// is enclave or file. Scopes hold read and write only, and Repos are repository texts. The service derives the kid.
+type CreateKeyRequest struct {
+	Principal string   `json:"principal"`
+	PublicKey string   `json:"public_key"`
+	Class     string   `json:"class"`
+	Scopes    []string `json:"scopes"`
+	Repos     []string `json:"repos"`
+}
+
+// CreateKeyResponse answers a registered key with its derived kid.
+type CreateKeyResponse struct {
+	Kid string `json:"kid"`
+	Key Key    `json:"key"`
+}
+
+// Key is the record of a registered key. The times are RFC 3339, empty when unset. PublicKey is empty for an agent key
+// that was revoked before any device registered it.
+type Key struct {
+	Kid       string   `json:"kid"`
+	Principal string   `json:"principal"`
+	PublicKey string   `json:"public_key"`
+	Class     string   `json:"class"`
+	Scopes    []string `json:"scopes"`
+	Repos     []string `json:"repos"`
+	CreatedAt string   `json:"created_at"`
+	RevokedAt string   `json:"revoked_at,omitempty"`
+}
+
+// Keys is the answer of GET /v1/keys.
+type Keys struct {
+	Keys []Key `json:"keys"`
+}
+
+// AuditEntry is one write in the audit trail. At is RFC 3339 with fractional seconds, in UTC. Device, Agent, Label and
+// Class are empty when no registered key made the write.
+type AuditEntry struct {
+	ID        string `json:"id"`
+	At        string `json:"at"`
+	Route     string `json:"route"`
+	Repo      string `json:"repo"`
+	Ref       string `json:"ref"`
+	Result    string `json:"result"`
+	Principal string `json:"principal"`
+	Device    string `json:"device"`
+	Agent     string `json:"agent"`
+	Label     string `json:"label"`
+	Class     string `json:"class"`
+	RequestID string `json:"request_id"`
+}
+
+// AuditFilter selects audit entries. An empty field matches every entry; Since is RFC 3339.
+type AuditFilter struct{ Principal, Kid, Repo, Since string }
+
+// AuditPage is the answer of GET /v1/audit: entries newest first, and the cursor of the next page, empty after the last.
+type AuditPage struct {
+	Entries []AuditEntry `json:"entries"`
+	Cursor  string       `json:"cursor"`
 }
 
 // ClaimRequest is the body of PUT /v1/workspaces/{id}/claim.
