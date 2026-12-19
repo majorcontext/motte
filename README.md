@@ -72,6 +72,31 @@ cd ~/ws/demo && jj motte init --sock $S/ctl/sock --commit COMMIT --jj-root $S/jj
 
 Stop the daemon with `SIGTERM`; it unmounts the workspace. A new daemon with the same `-state` resumes the mount, and the changes stay. A service behind Cloudflare Access needs the headers of an Access service token in the file that `MOTTE_VFS_HEADERS_FILE` names (`CF-Access-Client-Id: ...` and `CF-Access-Client-Secret: ...`). The token of a browser sign-in expires.
 
+### Sign in with the Secure Enclave
+
+`motte-key` signs grants with an ML-DSA-65 key that never leaves the Secure Enclave. It needs macOS 26 and the Swift toolchain. Build it, make the key, and enroll the public key that `init` prints:
+
+```
+(cd macos/motte-key && swift build -c release)
+macos/motte-key/.build/release/motte-key init | motte key add --principal you@example.com --public-key - --class enclave --scope read --scope write --repo native:OWNER/NAME
+```
+
+The key blob and `config.json` live in `~/Library/Application Support/motte-key`; `MOTTE_KEY_DIR` names another directory. A host entry names the service for git, with the URL path that precedes `<prefix>/<path>.git` and the scope that git needs there (`read` or `write`, default `write`):
+
+```
+{"hosts":[{"host":"git.example.com","repo_prefix":"git/","principal":"you@example.com","scope":"write"}]}
+```
+
+git sends the path to a credential helper only when `useHttpPath` is on. The system gitconfig of Apple git sets `credential.helper=osxkeychain`, which would answer first and store a grant that expires after a minute. An empty `helper` line resets the list for the host, so only `motte-key` answers:
+
+```
+git config --global credential.https://git.example.com.useHttpPath true
+git config --global --replace-all credential.https://git.example.com.helper ''
+git config --global --add credential.https://git.example.com.helper '!motte-key git-credential'
+```
+
+`motte-key delegate --agent-key FILE|- --repo R --scope read --scope write --ttl 8h --label LABEL --principal you@example.com` prints a delegation for an agent key, up to 12 hours. `swift test` in `macos/motte-key` runs the core tests; `MOTTE_TEST_REQUIRE_ENCLAVE=1 go test ./e2e/macos -run TestMotteKey` runs the interop test with a real Enclave key in a temporary directory.
+
 ## Run on Cloudflare
 
 motte also runs on Cloudflare. A Container Worker runs `cmd/motte`, R2 holds the objects, and D1 holds the metadata through the `d1proxy` Worker. A Cloudflare Access application is in front of the service. OpenTofu creates the R2 bucket, the D1 database and the Access application, and wrangler deploys the Workers. See [`deploy/cloudflare/README.md`](deploy/cloudflare/README.md).

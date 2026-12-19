@@ -2,3 +2,5 @@
 /deploy/cloudflare/*/node_modules/
 /deploy/cloudflare/*/.wrangler/
 /deploy/cloudflare/tofu/.terraform/
+/macos/motte-key/.build/
+/macos/motte-key/.swiftpm/
