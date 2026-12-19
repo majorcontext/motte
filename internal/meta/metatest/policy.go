@@ -346,15 +346,15 @@ func leaseExclusive(t *testing.T, s meta.Store) {
 }
 
 func updateRefEvents(t *testing.T, s meta.Store) {
-	made, err := s.UpdateRef(ctx, repoText, "x", "", commitA, meta.WriterWrite)
+	made, err := s.UpdateRef(ctx, repoText, "x", "", commitA, meta.WriterWrite, nil)
 	ok(t, err)
-	_, err = s.UpdateRef(ctx, repoText, "x", commitB, commitA, meta.WriterWrite)
+	_, err = s.UpdateRef(ctx, repoText, "x", commitB, commitA, meta.WriterWrite, nil)
 	refConflict(t, err)
-	moved, err := s.UpdateRef(ctx, repoText, "x", commitA, commitB, meta.WriterMerge)
+	moved, err := s.UpdateRef(ctx, repoText, "x", commitA, commitB, meta.WriterMerge, nil)
 	ok(t, err)
-	_, err = s.UpdateRef(ctx, repoText, "x", commitB, "", meta.WriterWrite)
+	_, err = s.UpdateRef(ctx, repoText, "x", commitB, "", meta.WriterWrite, nil)
 	ok(t, err)
-	_, err = s.UpdateRef(ctx, repoText, "x", commitB, "", meta.WriterWrite)
+	_, err = s.UpdateRef(ctx, repoText, "x", commitB, "", meta.WriterWrite, nil)
 	refConflict(t, err)
 	want := []meta.Event{
 		{Repo: repoText, Ref: "x", New: commitA, Generation: made.Generation, Kind: meta.WriterWrite},

@@ -555,11 +555,11 @@ func dropLandMeta(ctx context.Context, tx pgx.Tx, repo, name string) error {
 }
 
 // UpdateRef compares on the commit of the ref instead of its generation. The write and its event commit together.
-func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string) (meta.Ref, error) {
-	return s.UpdateRefNumbered(ctx, repo, name, old, new, kind, meta.Numbering{})
+func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string, actor *meta.Actor) (meta.Ref, error) {
+	return s.UpdateRefNumbered(ctx, repo, name, old, new, kind, meta.Numbering{}, actor)
 }
 
-func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num meta.Numbering) (meta.Ref, error) {
+func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
 	var generation int64
 	wrote, err := s.withEvent(ctx, repo, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
 		part := meta.Partition(repo, name)
@@ -598,6 +598,9 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 			err = dropLandMeta(ctx, tx, repo, name)
 		} else {
 			err = applyNumbering(ctx, tx, repo, name, new, part, seq, num)
+		}
+		if err == nil && actor != nil {
+			err = insertRefAudit(ctx, tx, repo, name, old, new, *actor)
 		}
 		return err == nil, err
 	})

@@ -358,7 +358,7 @@ func landRefDeleteDropsMeta(t *testing.T, s meta.Store) {
 	for name, del := range map[string]func(meta.Ref) error{
 		"delete by generation": func(r meta.Ref) error { return s.MergeDeleteRef(ctx, repoText, landRef, r.Generation) },
 		"delete by commit": func(r meta.Ref) error {
-			_, err := s.UpdateRef(ctx, repoText, landRef, r.Commit, "", meta.WriterMerge)
+			_, err := s.UpdateRef(ctx, repoText, landRef, r.Commit, "", meta.WriterMerge, nil)
 			return err
 		},
 	} {
@@ -383,7 +383,7 @@ func landLostDeleteKeepsMeta(t *testing.T, s meta.Store) {
 		"merge delete": func() error { return s.MergeDeleteRef(ctx, repoText, landRef, 1) },
 		"node delete":  func() error { return s.DeleteRef(ctx, "ws1", 1, repoText, landRef, 1) },
 		"delete by commit": func() error {
-			_, err := s.UpdateRef(ctx, repoText, landRef, commitA, "", meta.WriterMerge)
+			_, err := s.UpdateRef(ctx, repoText, landRef, commitA, "", meta.WriterMerge, nil)
 			return err
 		},
 	}

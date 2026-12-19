@@ -211,9 +211,12 @@ func fencedWritesRefuse(t *testing.T, s meta.Store, sfx string) {
 		{"merge ref", func() error { _, err := s.MergeRef(ctx, rt, "main", 1, commitB); return err }},
 		{"merge create ref", func() error { _, err := s.MergeRef(ctx, rt, "new", 0, commitB); return err }},
 		{"merge delete ref", func() error { return s.MergeDeleteRef(ctx, rt, "b0", 1) }},
-		{"update ref", func() error { _, err := s.UpdateRef(ctx, rt, "main", commitA, commitB, meta.WriterMerge); return err }},
-		{"update create ref", func() error { _, err := s.UpdateRef(ctx, rt, "new", "", commitB, meta.WriterMerge); return err }},
-		{"update delete ref", func() error { _, err := s.UpdateRef(ctx, rt, "main", commitA, "", meta.WriterMerge); return err }},
+		{"update ref", func() error {
+			_, err := s.UpdateRef(ctx, rt, "main", commitA, commitB, meta.WriterMerge, nil)
+			return err
+		}},
+		{"update create ref", func() error { _, err := s.UpdateRef(ctx, rt, "new", "", commitB, meta.WriterMerge, nil); return err }},
+		{"update delete ref", func() error { _, err := s.UpdateRef(ctx, rt, "main", commitA, "", meta.WriterMerge, nil); return err }},
 		{"put layer", func() error {
 			_, err := s.PutLayer(ctx, ws, 1, rt, meta.Layer{Key: layerKey(9), Tree: treeA})
 			return err

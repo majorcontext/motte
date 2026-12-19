@@ -85,7 +85,7 @@ func (s *Server) setUpstream(w http.ResponseWriter, r *http.Request, c call) err
 	}
 	name := upstreamPrefix + branch
 	if req.Replace != "" {
-		ref, err := s.index.UpdateRef(ctx, c.claims.Repo, name, req.Replace, req.Commit, meta.WriterImport)
+		ref, err := s.index.UpdateRef(ctx, c.claims.Repo, name, req.Replace, req.Commit, meta.WriterImport, nil)
 		if err != nil {
 			return err
 		}
@@ -113,7 +113,7 @@ func (s *Server) setUpstream(w http.ResponseWriter, r *http.Request, c call) err
 				return err
 			}
 		}
-		ref, err := s.index.UpdateRef(ctx, c.claims.Repo, name, cur.Commit, req.Commit, meta.WriterImport)
+		ref, err := s.index.UpdateRef(ctx, c.claims.Repo, name, cur.Commit, req.Commit, meta.WriterImport, nil)
 		var conflict *meta.RefConflict
 		if errors.As(err, &conflict) && attempt+1 < upstreamAttempts {
 			continue

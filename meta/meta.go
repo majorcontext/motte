@@ -247,12 +247,14 @@ type Store interface {
 	// fence holds, with the errors of SwapRef.
 	DeleteRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64) error
 
-	// UpdateRef is the ref write of a direct push, with no workspace and no
+	// UpdateRef is a ref write with no workspace and no
 	// fence. It moves ref name from commit old to commit new. An empty old
 	// creates the ref and an empty new deletes it. A ref whose commit is not
 	// old is *RefConflict. Every write takes a new generation and appends one
-	// event of the writer kind, WriterWrite or WriterMerge.
-	UpdateRef(ctx context.Context, repo, name, old, new, kind string) (Ref, error)
+	// event of the writer kind, WriterWrite or WriterMerge. A non-nil actor also appends one audit entry in the same
+	// transaction, with the Route RefAuditRoute, the Result of RefAuditResult and the time of the store; a lost
+	// write appends none.
+	UpdateRef(ctx context.Context, repo, name, old, new, kind string, actor *Actor) (Ref, error)
 
 	// MergeRef is SwapRef without a workspace fence: it needs only the
 	// stored generation to be expect. The event kind is WriterMerge.
@@ -311,6 +313,8 @@ type Store interface {
 
 	LandStore
 	UserTokenStore
+	KeyStore
+	AuditStore
 	PositionStore
 	HistoryMarkStore
 
