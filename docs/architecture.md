@@ -1381,6 +1381,25 @@ A grant is signed with ML-DSA-65 (`crypto/mldsa`). No other algorithm is accepte
 
 A signature comes from a `signing.Signer`: `Sign(context, msg)` and `Public()`. `signing.Private` holds the key in memory. `external.Signer` of `signing/external` runs a separate executable that holds the key, for example in hardware: `COMMAND sign --context C` reads the message from standard input and writes the raw signature to standard output, and `COMMAND pub` writes the standard base64 of the raw public key. A nonzero exit, an empty output or a signature that does not verify under the key of `pub` is an error that names the command and never the message. `PublicKey` returns the error of `pub`; a failed `pub` is tried again on the next call. `KeyID` of the zero key is empty. `grant.Signer.Key` is a `signing.Signer`. `signing.KeyID(prefix, key)` is the prefix and 32 hex characters, the first 16 bytes of the SHA-256 of the raw public key; a device key uses `dk_` and an agent key `ak_`.
 
+### Delegation
+
+A delegation lets the key of an agent act for a person. A device key of the person signs it: `md1.<base64url payload>.<base64url signature>`, with the encoding of a grant, the context `motte-delegation-v1` and the algorithm ML-DSA-65. A delegation is at most 10240 bytes. Both segments use canonical base64url text. The decoder refuses non-zero trailing bits and any CR or LF.
+
+| Field | Meaning |
+|---|---|
+| `kid` | The device key that signs: `dk_` and 32 hex characters (see Signature algorithm). The verifier checks that the key it holds for `kid` has that identifier. |
+| `agent_key` | Standard base64 of the raw ML-DSA-65 public key of the agent. |
+| `agent_kid` | `ak_` and 32 hex characters of `agent_key`. A delegation whose `agent_kid` is not the identifier of `agent_key` is refused. |
+| `principal` | The person. It is not empty. |
+| `scopes` | At least one of `read`, `write` and `land`, each at most once. `land` is the scope of ward, so it is a string and not a `Scope`. Any other value is refused. |
+| `repos` | Repositories. No count or name length is limited beyond the size of the delegation. |
+| `label` | At most 128 bytes. |
+| `iat`, `exp` | Unix seconds. `exp - iat` is at most 12 hours. `iat` is positive and below 2^40. A delegation is valid while `now < exp` and `iat - now` is at most the skew of 30 seconds. |
+
+`MintDelegation` refuses a delegation that `Delegation.Verify` would refuse for its fields. `ParseDelegation` checks no signature; the caller passes the payload text and the signature to `Delegation.Verify` with the device key. Every rejection is the same error. A grant that an agent key signs, with its delegation, travels as `grant + " " + delegation`. With a delegation of at most 10240 bytes, the header stays at most 16 KiB for a grant of at most 6143 bytes.
+
+A `merge` grant may carry `on_behalf`: `principal`, `device`, `agent` and `label`. The first three are not empty. A grant of another scope that carries `on_behalf` is not valid.
+
 ## Versioning
 
 The path prefix `/v1` is additive. New fields and new routes are allowed, and clients ignore unknown fields. A breaking change gets `/v2`, served beside `/v1`. The module is tagged with semantic versions.
