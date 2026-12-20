@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -49,6 +50,7 @@ func realProxyWithToken(t *testing.T) {
 	if heads, err := s.EventHeads(ctx); err != nil || len(heads) != 64 {
 		t.Fatalf("heads = %d, %v", len(heads), err)
 	}
+	checkRefusalHidesDetail(t, addr)
 	checkLargeValues(t, s, "http://"+addr, "local")
 	body := bytes.Repeat([]byte{0xAB, 0x00, 0xFF, 0x01}, d1.MaxManifest/4)
 	if _, err := s.SwapManifest(ctx, "gh:acme/largest", 0, body); err != nil {
@@ -56,6 +58,27 @@ func realProxyWithToken(t *testing.T) {
 	}
 	if m, err := s.Manifest(ctx, "gh:acme/largest"); err != nil || !bytes.Equal(m.Body, body) {
 		t.Fatalf("manifest of %d bytes read back as %d bytes, %v", len(body), len(m.Body), err)
+	}
+}
+
+func checkRefusalHidesDetail(t *testing.T, addr string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/query", strings.NewReader(`{"sql":"SELECT * FROM secret_table_name","params":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer local")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusBadRequest || string(body) != `{"error":"D1 refused the request"}` {
+		t.Fatalf("refused statement answered %d %s, want 400 with the fixed message", resp.StatusCode, body)
 	}
 }
 

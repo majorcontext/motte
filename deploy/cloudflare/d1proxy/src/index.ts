@@ -40,6 +40,12 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
+const uniqueViolation = "UNIQUE constraint failed";
+
+function refusal(detail: string): string {
+  return detail.includes(uniqueViolation) ? uniqueViolation : "D1 refused the request";
+}
+
 function authorized(req: Request, token: string): boolean {
   const got = new TextEncoder().encode(req.headers.get("authorization") ?? "");
   const want = new TextEncoder().encode(`Bearer ${token}`);
@@ -64,7 +70,9 @@ export default {
       }
       return json({ error: "not found" }, 404);
     } catch (e) {
-      return json({ error: e instanceof Error ? e.message : String(e) }, 400);
+      const detail = e instanceof Error ? e.message : String(e);
+      console.error("d1proxy: request refused", detail);
+      return json({ error: refusal(detail) }, 400);
     }
   },
 };
