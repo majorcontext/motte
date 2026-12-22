@@ -27,11 +27,11 @@ private func verifies(_ token: String, prefix: String, context: Data, key: Data)
     let agent = try SoftwareSigner()
     let token = try Delegation.mint(
         signer: device, agentKey: agent.publicKey, principal: "a@example.com", scopes: ["read", "land"],
-        repos: ["native:acme/\"w\\"], label: "box <1> é\n", ttl: 3600, now: 1_800_000_000)
+        repos: ["native:acme/\"w\\"], label: "box <1> é", ttl: 3600, now: 1_800_000_000)
     let body = try verifies(token, prefix: "md1.", context: Delegation.context, key: device.publicKey)
     let d = try JSONDecoder().decode(Delegation.self, from: body)
     #expect(d.kid == KeyID.device(device.publicKey) && d.agentKid == KeyID.agent(agent.publicKey))
-    #expect(d.repos == ["native:acme/\"w\\"] && d.label == "box <1> é\n" && d.exp == 1_800_003_600)
+    #expect(d.repos == ["native:acme/\"w\\"] && d.label == "box <1> é" && d.exp == 1_800_003_600)
 }
 
 @Test(arguments: [

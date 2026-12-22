@@ -83,7 +83,7 @@ type Claims struct {
 	// moves only the refs that a pattern matches, and a merge grant without Refs is not valid. No other scope carries
 	// Refs.
 	Refs []string `json:"refs,omitempty"`
-	// OnBehalf names the person that a merge grant of an agent key acts for. No other scope carries it.
+	// OnBehalf names the person that a merge grant acts for. No other scope carries it.
 	OnBehalf *OnBehalf `json:"on_behalf,omitempty"`
 	Exp      int64     `json:"exp"`
 }

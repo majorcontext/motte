@@ -43,6 +43,7 @@ public struct Delegation: Codable, Equatable, Sendable {
     public func validate(now: Int64) throws {
         guard let key = Data(base64Encoded: agentKey), key.count == publicKeyBytes, KeyID.agent(key) == agentKid,
             kid.hasPrefix("dk_"), !principal.isEmpty, (label ?? "").utf8.count <= Self.maxLabelBytes,
+            (label ?? "").unicodeScalars.allSatisfy({ $0.properties.generalCategory != .control }),
             let scopes, !scopes.isEmpty, Set(scopes).count == scopes.count, scopes.allSatisfy(Self.allowedScopes.contains),
             iat > 0, iat < 1 << 40, exp > iat, exp - iat <= Self.maxLife,
             now < exp, iat - now <= Self.skew

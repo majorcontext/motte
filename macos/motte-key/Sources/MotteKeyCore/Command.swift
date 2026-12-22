@@ -43,7 +43,7 @@ public enum Command: Equatable, Sendable {
             return .sign(context: context)
         case "delegate":
             let command = DelegateArguments(
-                agentKey: try flags.value("--agent-key"), repos: flags.values("--repo"), scopes: flags.values("--scope"),
+                agentKey: try flags.value("--agent-key"), repos: try flags.values("--repo"), scopes: try flags.values("--scope"),
                 ttl: try Duration.seconds(try flags.value("--ttl")), label: try flags.value("--label"),
                 principal: try flags.value("--principal"))
             try flags.finish()
@@ -81,8 +81,8 @@ struct Flags {
         return all[0]
     }
 
-    mutating func values(_ name: String) -> [String] {
-        (try? collect(name)) ?? []
+    mutating func values(_ name: String) throws -> [String] {
+        try collect(name)
     }
 
     mutating func positional() -> String? {

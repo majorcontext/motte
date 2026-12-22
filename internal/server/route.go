@@ -196,9 +196,8 @@ func (s *Server) serve(mux *http.ServeMux, pattern string, fn handlerFunc, scope
 			c.actor = actor
 		} else if err == nil && c.claims.OnBehalf != nil {
 			c.actor = s.onBehalf(ctx, c.claims.OnBehalf)
-		}
-		if c.actor != nil {
-			c.actor.RequestID = requestID(r)
+		} else if err == nil && c.claims.Kid == "" && c.claims.Subject != "" {
+			c.actor = &meta.Actor{Principal: c.claims.Subject}
 		}
 		if err == nil {
 			err = fn(sw, r, c)

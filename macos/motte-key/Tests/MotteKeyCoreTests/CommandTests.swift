@@ -20,6 +20,12 @@ func delegateRefusesATtlThatIsNotADuration(text: String) {
     #expect(throws: MotteKeyError.self) { try Command.parse(delegate + ["--ttl", text]) }
 }
 
+@Test func delegateNamesTheFlagThatLacksItsValue() {
+    #expect(throws: MotteKeyError.usage("--repo needs a value")) {
+        try Command.parse(["delegate", "--agent-key", "-", "--scope", "read", "--ttl", "1h", "--label", "l", "--principal", "p", "--repo"])
+    }
+}
+
 @Test func commandsParse() throws {
     #expect(try Command.parse(["init"]) == .initKey(force: false))
     #expect(try Command.parse(["init", "--force"]) == .initKey(force: true))

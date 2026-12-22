@@ -40,6 +40,7 @@ func delegationCases(other *signing.Private) map[string]delegationCase {
 		"life-over-12h":      {func(d *Delegation) { d.Exp = iat + 12*3600 + 1 }, iat + 10, "", false},
 		"overflow":           {func(d *Delegation) { d.Iat, d.Exp = -1, 1<<63-1 }, iat + 10, "", false},
 		"label-129":          {func(d *Delegation) { d.Label = strings.Repeat("a", 129) }, iat + 10, "", false},
+		"label-two-lines":    {func(d *Delegation) { d.Label = "a\nb" }, iat + 10, "", false},
 		"no-principal":       {func(d *Delegation) { d.Principal = "" }, iat + 10, "", false},
 		"no-scope":           {func(d *Delegation) { d.Scopes = nil }, iat + 10, "", false},
 		"scope-outside-set":  {func(d *Delegation) { d.Scopes = []string{"merge"} }, iat + 10, "", false},
@@ -101,7 +102,13 @@ func TestParseDelegationRefusals(t *testing.T) {
 	loose := base64.RawURLEncoding.EncodeToString(body)
 	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 	loose = loose[:len(loose)-1] + string(alphabet[strings.IndexByte(alphabet, loose[len(loose)-1])^1])
+	fields := func(extra string) string {
+		body := must(base64.RawURLEncoding.DecodeString(payload))
+		return DelegationPrefix + base64.RawURLEncoding.EncodeToString(append(body[:len(body)-1], extra...)) + "." + sig
+	}
 	for name, bad := range map[string]string{
+		"unknown field": fields(`,"refs":["refs/heads/agent/*"]}`),
+		"second value":  fields("}{}"),
 		"no prefix":     payload + "." + sig,
 		"newline":       tok + "\n",
 		"inner CR":      DelegationPrefix + payload + "\r." + sig,
@@ -125,35 +132,33 @@ func TestOnBehalfOnlyOnMerge(t *testing.T) {
 	if !mint(merge) || mint(write) || mint(bad) {
 		t.Error("on_behalf must be valid on merge with a principal and refused elsewhere")
 	}
-}
-
-func padded(max int, mint func(pad string) (string, error)) string {
-	base, _ := mint("")
-	for n := (max - len(base)) * 3 / 4; ; n-- {
-		if tok, err := mint(strings.Repeat("r", n)); err == nil {
-			return tok
+	for want, o := range map[bool]*OnBehalf{true: {Principal: "p", Device: "dk_x"}, false: {Principal: "p", Agent: "ak_x"}} {
+		if merge.OnBehalf = o; mint(merge) != want {
+			t.Errorf("on_behalf %+v: minted = %t, want %t", *o, !want, want)
 		}
+	}
+	if merge.OnBehalf = (&OnBehalf{Principal: "p"}); !mint(merge) {
+		t.Error("on_behalf of a person with no device key was refused")
 	}
 }
 
 func TestDelegationHeaderSize(t *testing.T) {
 	t.Parallel()
 	device, agent := mlKey(t), mlKey(t)
-	dtok := padded(MaxDelegationBytes, func(pad string) (string, error) {
-		d := delegationFor(device, agent, 1000, 3600)
-		d.Repos, d.Label = []string{pad}, strings.Repeat("l", 128)
-		return MintDelegation(device, d)
-	})
-	const grantMax = 16<<10 - MaxDelegationBytes - 1
-	gtok := padded(grantMax, func(pad string) (string, error) {
-		tok, _ := Signer{Kid: "ak", Key: agent}.Mint(Claims{Scope: ScopeWrite, Repo: pad + "x", Exp: 1060})
-		if len(tok) > grantMax {
-			return "", ErrGrant
-		}
-		return tok, nil
-	})
-	if n := len(gtok + " " + dtok); n > 16<<10 {
-		t.Fatalf("header is %d bytes", n)
+	d := delegationFor(device, agent, 1000, 3600)
+	d.Label = strings.Repeat("l", MaxLabelBytes)
+	largest := ""
+	for n := MaxDelegationBytes; largest == ""; n -= 16 {
+		d.Repos = []string{strings.Repeat("r", n)}
+		largest, _ = MintDelegation(device, d)
+	}
+	g, err := Signer{Kid: d.AgentKid, Key: agent}.Mint(Claims{Scope: ScopeWrite, Repo: "native:" + strings.Repeat("r", 256), Exp: 1060})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := g + " " + largest
+	if basic := base64.StdEncoding.EncodedLen(len("motte:" + text)); len(text) > 16<<10 || basic > 24<<10 {
+		t.Fatalf("the largest delegation with a write grant is %d bytes, and %d as HTTP Basic", len(text), basic)
 	}
 }
 

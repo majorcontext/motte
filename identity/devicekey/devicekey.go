@@ -6,6 +6,7 @@ package devicekey
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -37,7 +38,8 @@ const (
 // ErrRefused is the one error of a request that no registered key accepts. It never says why.
 var ErrRefused = errors.New("devicekey: credential not accepted")
 
-// Keys is the registry.
+var errStopped = errors.New("devicekey: the verifier stopped")
+
 type Keys interface {
 	Keys(ctx context.Context) ([]meta.Key, error)
 }
@@ -53,12 +55,21 @@ type Verifier struct {
 
 	snap atomic.Pointer[snapshot]
 
-	reloading sync.Mutex
-	mu        sync.Mutex
+	mu sync.Mutex
+	// base bounds every read of the registry; Run sets it, so that a read ends with the worker. No read starts after it
+	// ended, because the owner may then close the registry.
+	base context.Context
+	// running is the read in progress, and next the one that starts after it.
+	running, next *read
 	// lastUnknown is when a kid that the copy lacks last caused a reload. unknown holds the kids that such a reload did
 	// not find, with the end of their refusal.
 	lastUnknown time.Time
 	unknown     map[string]time.Time
+}
+
+type read struct {
+	done chan struct{}
+	err  error
 }
 
 type snapshot struct {
@@ -126,7 +137,9 @@ func (v *Verifier) Claims(r *http.Request) (grant.Claims, identity.Principal, er
 		held, ok = v.Resolve(r.Context(), kid, delegationFn(r))
 		return held.Public, motteScopes(held.Scopes), ok
 	})
-	if err != nil || !slices.Contains(held.Scopes, string(claims.Scope)) || !slices.Contains(held.Repos, claims.Repo) {
+	// The lookup can wait for a read of the registry, so the clock of VerifyWith can lie before the end of the grant.
+	expired := v.now().Unix() >= claims.Exp
+	if err != nil || expired || !slices.Contains(held.Scopes, string(claims.Scope)) || !slices.Contains(held.Repos, claims.Repo) {
 		return grant.Claims{}, identity.Principal{}, ErrRefused
 	}
 	p := held.Principal
@@ -143,7 +156,8 @@ type Resolved struct {
 }
 
 // Resolve returns the key of kid: a registered device key, or an agent key that delegation names. It is for a service
-// that verifies a credential of its own format. That service checks the signature under its own context, the lifetime,
+// that verifies a credential of its own format. That service checks the signature under its own context, the lifetime
+// against a clock that it reads after Resolve returns, because Resolve can wait for a read of the registry,
 // and that the scope and the repository of the credential are in Scopes and Repos. False means refused.
 func (v *Verifier) Resolve(ctx context.Context, kid, delegation string) (Resolved, bool) {
 	switch {
@@ -156,9 +170,9 @@ func (v *Verifier) Resolve(ctx context.Context, kid, delegation string) (Resolve
 		if err != nil || signing.KeyID("dk_", pub) != kid {
 			return Resolved{}, false
 		}
-		return Resolved{Public: pub, Principal: principalOf(k), Scopes: k.Scopes, Repos: k.Repos}, true
+		return Resolved{Public: pub, Principal: principalOf(k), Scopes: slices.Clone(k.Scopes), Repos: slices.Clone(k.Repos)}, true
 	case meta.IsAgentKid(kid):
-		d, k, pub, ok := v.delegated(ctx, kid, delegation, v.now())
+		d, k, pub, ok := v.delegated(ctx, kid, delegation)
 		if !ok {
 			return Resolved{}, false
 		}
@@ -185,7 +199,7 @@ func motteScopes(in []string) []grant.Scope {
 }
 
 // delegated checks the delegation text for the agent kid and returns it with the device key entry and the agent key.
-func (v *Verifier) delegated(ctx context.Context, agentKid, text string, now time.Time) (grant.Delegation, meta.Key, signing.Public, bool) {
+func (v *Verifier) delegated(ctx context.Context, agentKid, text string) (grant.Delegation, meta.Key, signing.Public, bool) {
 	none := func() (grant.Delegation, meta.Key, signing.Public, bool) {
 		return grant.Delegation{}, meta.Key{}, signing.Public{}, false
 	}
@@ -201,7 +215,7 @@ func (v *Verifier) delegated(ctx context.Context, agentKid, text string, now tim
 		return none()
 	}
 	devicePub, err := signing.ParsePublicRaw(k.Public)
-	if err != nil || d.Verify(devicePub, payload, sig, now) != nil || d.Principal != k.Principal {
+	if err != nil || d.Verify(devicePub, payload, sig, v.now()) != nil || d.Principal != k.Principal {
 		return none()
 	}
 	if !subset(d.Scopes, k.Scopes) || !subset(d.Repos, k.Repos) || v.revoked(agentKid) {
@@ -291,17 +305,74 @@ func (v *Verifier) device(ctx context.Context, kid string) (meta.Key, bool) {
 	return k, ok
 }
 
-// Class returns the class of the registered device key kid, empty when the registry holds no live key of that kid.
+// Class returns the class of the device key kid, revoked or not, empty when the registry holds no key of that kid.
 func (v *Verifier) Class(ctx context.Context, kid string) meta.KeyClass {
 	k, _ := v.device(ctx, kid)
 	return k.Class
 }
 
-// Reload replaces the copy of the registry with the registry. A failure keeps the last good copy.
+// Reload replaces the copy of the registry with one read after the call, so the copy holds every change that the caller
+// made before. Callers that come during a read share the one read after it. Reload returns early when ctx ends. A
+// failure keeps the last good copy.
 func (v *Verifier) Reload(ctx context.Context) error {
-	v.reloading.Lock()
-	defer v.reloading.Unlock()
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ReloadTimeout)
+	v.mu.Lock()
+	if v.stopped() {
+		v.mu.Unlock()
+		return errStopped
+	}
+	var r *read
+	if v.running == nil {
+		r = &read{done: make(chan struct{})}
+		v.running = r
+		go v.read(r)
+	} else {
+		if v.next == nil {
+			v.next = &read{done: make(chan struct{})}
+		}
+		r = v.next
+	}
+	v.mu.Unlock()
+	select {
+	case <-r.done:
+		return r.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// stopped reports whether the context of Run ended. The caller holds mu.
+func (v *Verifier) stopped() bool { return v.base != nil && v.base.Err() != nil }
+
+func (v *Verifier) read(r *read) {
+	for r != nil {
+		r.err = v.load()
+		close(r.done)
+		v.mu.Lock()
+		r, v.next = v.next, nil
+		if r != nil && v.stopped() {
+			r.err = errStopped
+			close(r.done)
+			r = nil
+		}
+		v.running = r
+		v.mu.Unlock()
+	}
+}
+
+func (v *Verifier) load() (err error) {
+	// A read runs in no request, so nothing else recovers a panic of the registry, and the waiters need an answer.
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("devicekey: the registry panicked: %v", p)
+		}
+	}()
+	v.mu.Lock()
+	base := v.base
+	v.mu.Unlock()
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(base, ReloadTimeout)
 	defer cancel()
 	keys, err := v.Keys.Keys(ctx)
 	if err != nil {
@@ -316,8 +387,19 @@ func (v *Verifier) Reload(ctx context.Context) error {
 }
 
 // Run loads the registry, then reloads it every ReloadEvery until ctx ends. A failed reload keeps the last good copy,
-// which serves for MaxStale.
+// which serves for MaxStale. When Run returns, no read of the registry runs and none starts again.
 func (v *Verifier) Run(ctx context.Context) {
+	v.mu.Lock()
+	v.base = ctx
+	v.mu.Unlock()
+	defer func() {
+		v.mu.Lock()
+		r := v.running
+		v.mu.Unlock()
+		if r != nil {
+			<-r.done
+		}
+	}()
 	_ = v.Reload(ctx)
 	t := time.NewTicker(ReloadEvery)
 	defer t.Stop()

@@ -90,7 +90,9 @@ func TestKeyRoutesRegisterAndRevokeAtOnce(t *testing.T) {
 	if status := r.advertise(keyGrant(t, priv, "dk_", "write", r.Text)); status != 200 {
 		t.Errorf("a push with the new key = %d, want 200 at once, with no wait for a reload", status)
 	}
-	failsWith(t, op.RevokeKey(ctx, "dk_00000000000000000000000000000000"), 404, api.CodeNotFound)
+	for _, unknown := range []string{"dk_00000000000000000000000000000000", "ak_typo", "ak_0000000000000000000000000000000G"} {
+		failsWith(t, op.RevokeKey(ctx, unknown), 404, api.CodeNotFound)
+	}
 	if err := op.RevokeKey(ctx, got.Kid); err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +177,7 @@ func TestAuditRouteFiltersAndPages(t *testing.T) {
 	failsWith(t, err, 403, api.CodeRepoForbidden)
 }
 
-func TestUserTokenLifetimeIsAtMostADay(t *testing.T) {
+func TestUserTokenLivesADayAtMostAndItsPushIsAudited(t *testing.T) {
 	t.Parallel()
 	r := newKeyRig(t)
 	op, ctx := r.Client(r.OperatorToken()), t.Context()
@@ -192,6 +194,16 @@ func TestUserTokenLifetimeIsAtMostADay(t *testing.T) {
 		if err != nil || perr != nil || time.Until(exp) < 23*time.Hour || time.Until(exp) > 24*time.Hour+time.Minute {
 			t.Errorf("ttl %d gave %+v, %v, want an expiry about a day away", ttl, out.UserToken, err)
 		}
+	}
+	req.Scope = "write"
+	out, err := op.CreateUserToken(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.header = http.Header{"X-Request-Id": {"chosen-by-the-caller"}}
+	status, body := r.push(out.Token, "by-token")
+	if rows := r.audit(req.Principal); status != 200 || len(rows) != 1 || rows[0].Ref != "by-token" || rows[0].Actor != (meta.Actor{Principal: req.Principal}) || rows[0].RequestID != "" {
+		t.Errorf("a push with a per-user token = %d %q with the audit %+v, want one row of its principal alone", status, body, rows)
 	}
 }
 

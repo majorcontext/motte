@@ -26,6 +26,8 @@ var keyCases = []struct {
 	{"a land that an actor asked for keeps the actor in the queue and writes one audit entry when it lands", auditLand},
 }
 
+const unseenAgent = "ak_00000000000000000000000000000009"
+
 func keyStored(t *testing.T, s meta.Store) {
 	want := meta.Key{Kid: "dk_1", Principal: "dev@example.test", Public: []byte{1, 2, 3}, Class: meta.KeyEnclave, Scopes: []string{"read", "write"}, Repos: []string{"native:repo_A"}}
 	ok(t, s.CreateKey(ctx, want, meta.Actor{}))
@@ -49,18 +51,19 @@ func keyRevoke(t *testing.T, s meta.Store) {
 	first, err := s.Keys(ctx)
 	ok(t, err)
 	ok(t, s.RevokeKey(ctx, "dk_1", meta.Actor{}))
-	ok(t, s.RevokeKey(ctx, "ak_9", meta.Actor{}))
-	ok(t, s.RevokeKey(ctx, "ak_9", meta.Actor{}))
+	ok(t, s.RevokeKey(ctx, unseenAgent, meta.Actor{}))
+	ok(t, s.RevokeKey(ctx, unseenAgent, meta.Actor{}))
+	is(t, s.RevokeKey(ctx, "ak_9", meta.Actor{}), meta.ErrNotFound)
 	again, err := s.Keys(ctx)
 	ok(t, err)
 	if len(again) != 2 || first[0].RevokedAt.IsZero() || !again[0].RevokedAt.Equal(first[0].RevokedAt) {
 		t.Fatalf("revoked at %v then %+v, want one fixed time and an agent row", first, again)
 	}
-	if a := again[1]; a.Kid != "ak_9" || a.Class != meta.KeyAgent || a.RevokedAt.IsZero() || len(a.Public) != 0 || a.Principal != "" {
+	if a := again[1]; a.Kid != unseenAgent || a.Class != meta.KeyAgent || a.RevokedAt.IsZero() || len(a.Public) != 0 || a.Principal != "" {
 		t.Errorf("unknown agent key = %+v, want a revoked agent row with no key", a)
 	}
 	is(t, s.RevokeKey(ctx, "dk_none", meta.Actor{}), meta.ErrNotFound)
-	is(t, s.CreateKey(ctx, meta.Key{Kid: "ak_9", Principal: "a@b", Class: meta.KeyAgent}, meta.Actor{}), meta.ErrExists)
+	is(t, s.CreateKey(ctx, meta.Key{Kid: unseenAgent, Principal: "a@b", Class: meta.KeyAgent}, meta.Actor{}), meta.ErrExists)
 }
 
 func auditSeed(t *testing.T, s meta.Store) time.Time {
@@ -250,7 +253,7 @@ func auditKeyChanges(t *testing.T, s meta.Store) {
 	is(t, s.CreateKey(ctx, key, op), meta.ErrExists)
 	is(t, s.RevokeKey(ctx, "dk_none", op), meta.ErrNotFound)
 	ok(t, s.RevokeKey(ctx, "dk_1", op))
-	ok(t, s.RevokeKey(ctx, "ak_9", op))
+	ok(t, s.RevokeKey(ctx, unseenAgent, op))
 	got, _, err := s.Audit(ctx, meta.AuditFilter{Principal: "op@x"}, "", 10)
 	ok(t, err)
 	var seen []string
@@ -258,7 +261,7 @@ func auditKeyChanges(t *testing.T, s meta.Store) {
 		seen = append(seen, e.Route+" "+e.Ref+" "+e.Result+" "+e.RequestID)
 	}
 	slices.Sort(seen)
-	want := []string{"key-add dk_1 added req-5", "key-revoke ak_9 revoked req-5", "key-revoke dk_1 revoked req-5"}
+	want := []string{"key-add dk_1 added req-5", "key-revoke " + unseenAgent + " revoked req-5", "key-revoke dk_1 revoked req-5"}
 	if !reflect.DeepEqual(seen, want) {
 		t.Errorf("audit = %v, want %v", seen, want)
 	}

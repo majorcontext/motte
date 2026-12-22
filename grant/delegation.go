@@ -1,12 +1,14 @@
 package grant
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.majorcontext.com/motte/signing"
 )
@@ -39,11 +41,12 @@ type Delegation struct {
 	Exp       int64    `json:"exp"`
 }
 
-// OnBehalf names who a merge grant acts for. Only a merge grant carries it.
+// OnBehalf names who a merge grant acts for. Only a merge grant carries it. Device is empty for a person that no device
+// key vouched for, and Agent is empty when the person acts with no agent.
 type OnBehalf struct {
 	Principal string `json:"principal"`
-	Device    string `json:"device"`
-	Agent     string `json:"agent"`
+	Device    string `json:"device,omitempty"`
+	Agent     string `json:"agent,omitempty"`
 	Label     string `json:"label,omitempty"`
 }
 
@@ -60,11 +63,15 @@ func (d Delegation) Agent() (signing.Public, error) {
 	return p, nil
 }
 
+func validLabel(s string) bool {
+	return len(s) <= MaxLabelBytes && !strings.ContainsFunc(s, unicode.IsControl)
+}
+
 func (d Delegation) wellFormed() bool {
 	if _, err := d.Agent(); err != nil {
 		return false
 	}
-	if !strings.HasPrefix(d.Kid, deviceKidPrefix) || d.Principal == "" || len(d.Label) > MaxLabelBytes {
+	if !strings.HasPrefix(d.Kid, deviceKidPrefix) || d.Principal == "" || !validLabel(d.Label) {
 		return false
 	}
 	if len(d.Scopes) == 0 {
@@ -119,7 +126,13 @@ func ParseDelegation(text string) (d Delegation, payload, sig []byte, err error)
 		return Delegation{}, nil, nil, ErrDelegation
 	}
 	sig, err = base64.RawURLEncoding.Strict().DecodeString(sigText)
-	if err != nil || json.Unmarshal(body, &d) != nil {
+	if err != nil {
+		return Delegation{}, nil, nil, ErrDelegation
+	}
+	// A field that this release does not know may restrict the delegation, so it is refused and not ignored.
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&d) != nil || len(bytes.TrimSpace(body[dec.InputOffset():])) > 0 {
 		return Delegation{}, nil, nil, ErrDelegation
 	}
 	return d, []byte(p), sig, nil
@@ -142,5 +155,5 @@ func (c Claims) onBehalfValid() bool {
 		return true
 	}
 	o := c.OnBehalf
-	return c.Scope == ScopeMerge && o.Principal != "" && o.Device != "" && o.Agent != "" && len(o.Label) <= MaxLabelBytes
+	return c.Scope == ScopeMerge && o.Principal != "" && (o.Device != "" || o.Agent == "") && validLabel(o.Label)
 }

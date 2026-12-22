@@ -10,8 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"go.opentelemetry.io/otel/trace"
-
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/store"
@@ -67,7 +65,7 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request, c call) error
 		return errBody
 	}
 	k := meta.Key{Kid: signing.KeyID(deviceKidTag, pub), Principal: req.Principal, Public: pub.Raw(), Class: class, Scopes: req.Scopes, Repos: req.Repos}
-	if err := s.index.CreateKey(r.Context(), k, operatorActor(r, c)); err != nil {
+	if err := s.index.CreateKey(r.Context(), k, operatorActor(c)); err != nil {
 		if errors.Is(err, meta.ErrExists) {
 			s.writeError(w, api.CodeGenerationConflict, "the key is already registered", nil)
 			return nil
@@ -106,7 +104,7 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request, c call) error
 	if len(kid) > 128 {
 		return errBody
 	}
-	if err := s.index.RevokeKey(r.Context(), kid, operatorActor(r, c)); err != nil {
+	if err := s.index.RevokeKey(r.Context(), kid, operatorActor(c)); err != nil {
 		return err
 	}
 	s.reloadKeys(r)
@@ -126,23 +124,12 @@ func (s *Server) reloadKeys(r *http.Request) {
 }
 
 // operatorActor is the actor of a key change: the subject of the operator grant, else its kid.
-func operatorActor(r *http.Request, c call) meta.Actor {
+func operatorActor(c call) meta.Actor {
 	who := c.claims.Subject
 	if who == "" {
 		who = c.claims.Kid
 	}
-	return meta.Actor{Principal: who, RequestID: requestID(r)}
-}
-
-// requestID is the X-Request-Id of the request, else the trace ID of its span, else empty.
-func requestID(r *http.Request) string {
-	if id := r.Header.Get("X-Request-Id"); id != "" && len(id) <= 128 {
-		return id
-	}
-	if sc := trace.SpanContextFromContext(r.Context()); sc.IsValid() {
-		return sc.TraceID().String()
-	}
-	return ""
+	return meta.Actor{Principal: who}
 }
 
 func auditView(e meta.AuditEntry) api.AuditEntry {

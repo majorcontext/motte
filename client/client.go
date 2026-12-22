@@ -843,7 +843,8 @@ func (c *Client) Keys(ctx context.Context) ([]api.Key, error) {
 	return out.Keys, err
 }
 
-// RevokeKey revokes the key with kid. A kid that starts with ak_ is recorded even when no device registered it.
+// RevokeKey revokes the key with kid. The kid of an agent, ak_ and 32 lowercase hex characters, is recorded even when no
+// device registered it.
 func (c *Client) RevokeKey(ctx context.Context, kid string) error {
 	return c.do(ctx, http.MethodDelete, "/v1/keys"+segs(kid), nil, nil)
 }

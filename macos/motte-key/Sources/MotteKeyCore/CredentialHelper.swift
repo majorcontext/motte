@@ -49,7 +49,7 @@ public struct CredentialRequest: Equatable, Sendable {
 public enum CredentialHelper {
     public static let username = "motte"
 
-    /// The two lines of the answer, or nil when the helper has nothing to say: an unlisted host, a scheme other
+    /// The answer, or nil when the helper has nothing to say: an unlisted host, a scheme other
     /// than https, or a path that the host entry does not own.
     public static func answer(_ request: CredentialRequest, config: HelperConfig, signer: some KeySigner, now: Int64) throws -> String? {
         guard request.scheme == "https", let entry = config.hosts.first(where: { $0.host == request.host }) else { return nil }

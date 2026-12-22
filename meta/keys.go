@@ -2,6 +2,7 @@ package meta
 
 import (
 	"context"
+	"encoding/hex"
 	"strings"
 	"time"
 )
@@ -37,13 +38,18 @@ type KeyStore interface {
 	CreateKey(ctx context.Context, k Key, actor Actor) error
 	// Keys lists every key, revoked ones included, oldest first, ties by kid.
 	Keys(ctx context.Context) ([]Key, error)
-	// RevokeKey sets RevokedAt of kid once. A repeat keeps the first time and is not an error. An unknown kid with
-	// the prefix AgentKidPrefix inserts a revoked key of class KeyAgent with no principal and no public key, so a
+	// RevokeKey sets RevokedAt of kid once. A repeat keeps the first time and is not an error. An unknown kid that
+	// IsAgentKid accepts inserts a revoked key of class KeyAgent with no principal and no public key, so a
 	// delegation of an agent that the registry never saw can still be refused. Any other unknown kid is ErrNotFound. A
 	// revoke that succeeds, a repeat included, stores the audit entry KeyAudit of the actor in the same unit, and
 	// ErrNotFound stores none.
 	RevokeKey(ctx context.Context, kid string, actor Actor) error
 }
 
-// IsAgentKid reports whether kid has the prefix of an agent key.
-func IsAgentKid(kid string) bool { return strings.HasPrefix(kid, AgentKidPrefix) }
+// IsAgentKid reports whether kid is the kid of an agent key: AgentKidPrefix and 32 lowercase hex characters. RevokeKey
+// records an agent that it never saw, so a looser rule would answer a mistyped kid as a revoke.
+func IsAgentKid(kid string) bool {
+	id, ok := strings.CutPrefix(kid, AgentKidPrefix)
+	raw, err := hex.DecodeString(id)
+	return ok && err == nil && len(raw) == 16 && id == strings.ToLower(id)
+}
