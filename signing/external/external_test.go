@@ -1,6 +1,7 @@
 package external_test
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
@@ -77,8 +78,12 @@ func TestExternalSigner(t *testing.T) {
 
 func TestSignerNamesTheCommandAndNeverTheMessage(t *testing.T) {
 	t.Parallel()
-	for name, command := range map[string][]string{"nonzero exit": {"false"}, "no output": {"true"}} {
-		_, err := (&external.Signer{Command: command}).Sign("c", []byte("secret message"))
+	for name, command := range map[string][]string{"nonzero exit": {"sh", "-c", "echo secret >&2; exit 1"}, "no output": {"true", "secret"}, "output held open": {"sh", "-c", "sleep 20 & : secret"}} {
+		var said bytes.Buffer
+		_, err := (&external.Signer{Command: command, Stderr: &said}).Sign("c", []byte("secret message"))
+		if name == "nonzero exit" && said.String() != "secret\n" {
+			t.Errorf("Stderr got %q, want what the command said", &said)
+		}
 		if err == nil || !strings.Contains(err.Error(), command[0]) || strings.Contains(err.Error(), "secret") {
 			t.Errorf("%s: error = %v", name, err)
 		}

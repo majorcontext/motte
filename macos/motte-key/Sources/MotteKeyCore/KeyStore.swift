@@ -10,8 +10,13 @@ public struct KeyStore: Sendable {
     public var configFile: URL { directory.appendingPathComponent("config.json") }
 
     public func loadKey() throws -> Data {
+        // lstat, not fileExists, which also reports a file in an unreadable directory as absent.
+        var info = stat()
+        if lstat(keyFile.path, &info) != 0, errno == ENOENT {
+            throw MotteKeyError.noKey("no key at \(keyFile.path): run `motte-key init`")
+        }
         guard let data = FileManager.default.contents(atPath: keyFile.path), !data.isEmpty else {
-            throw MotteKeyError.invalid("no key at \(keyFile.path): run `motte-key init`")
+            throw MotteKeyError.invalid("the key at \(keyFile.path) is unreadable or empty")
         }
         return data
     }

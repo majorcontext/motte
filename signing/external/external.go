@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 	"sync"
@@ -20,6 +21,8 @@ const timeout = 2 * time.Minute
 // signature to its standard output. Command, then `pub`, writes the standard base64 of the raw public key.
 type Signer struct {
 	Command []string
+	// Stderr receives the standard error of Command. Nil discards it. An error of this package never holds it.
+	Stderr io.Writer
 
 	mu  sync.Mutex
 	pub signing.Public
@@ -68,7 +71,8 @@ func (s *Signer) Public() signing.Public {
 	return p
 }
 
-func (s *Signer) name() string { return strings.Join(s.Command, " ") }
+// name leaves out the arguments, because they can hold a secret.
+func (s *Signer) name() string { return s.Command[0] }
 
 func (s *Signer) run(stdin *bytes.Reader, args ...string) ([]byte, error) {
 	if len(s.Command) == 0 {
@@ -77,11 +81,13 @@ func (s *Signer) run(stdin *bytes.Reader, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, s.Command[0], append(append([]string(nil), s.Command[1:]...), args...)...)
+	// A child of the command can hold its output open after the timeout killed the command.
+	cmd.WaitDelay = time.Second
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
 	var out bytes.Buffer
-	cmd.Stdout = &out
+	cmd.Stdout, cmd.Stderr = &out, s.Stderr
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("signing: external signer %q failed: %w", s.name(), err)
 	}

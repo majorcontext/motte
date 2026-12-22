@@ -22,8 +22,11 @@ private func mode(_ url: URL) throws -> Int {
 
 @Test func missingKeyAndConfigAreDistinct() throws {
     let store = KeyStore(directory: FileManager.default.temporaryDirectory.appendingPathComponent("motte-key-\(UUID().uuidString)"))
-    #expect(throws: MotteKeyError.self) { try store.loadKey() }
+    defer { try? FileManager.default.removeItem(at: store.directory) }
+    #expect { try store.loadKey() } throws: { ($0 as? MotteKeyError)?.exitCode == 3 }
     #expect(try store.loadConfig() == .empty)
+    try store.saveKey(Data(), replace: false)
+    #expect { try store.loadKey() } throws: { ($0 as? MotteKeyError)?.exitCode == 2 }
 }
 
 @Test func anExistingDirectoryKeepsItsMode() throws {

@@ -56,5 +56,5 @@ do {
     try run(Array(CommandLine.arguments.dropFirst()))
 } catch {
     FileHandle.standardError.write(Data("motte-key: \(error)\n".utf8))
-    exit(error is MotteKeyError ? 2 : 1)
+    exit((error as? MotteKeyError)?.exitCode ?? 1)
 }
