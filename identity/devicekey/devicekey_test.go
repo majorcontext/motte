@@ -165,3 +165,14 @@ func TestResolveGivesTheRightsOfTheDelegationWithinTheDeviceEntry(t *testing.T) 
 		}
 	}
 }
+
+func TestAPersonWithNoDeviceKeyReadsNoRegistry(t *testing.T) {
+	t.Parallel()
+	v := &devicekey.Verifier{Keys: registry(func(context.Context) ([]meta.Key, error) {
+		t.Error("the registry was read")
+		return nil, nil
+	})}
+	if class := v.Class(t.Context(), ""); class != "" {
+		t.Errorf("class = %q, want none", class)
+	}
+}

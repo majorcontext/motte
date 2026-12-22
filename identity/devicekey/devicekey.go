@@ -307,6 +307,9 @@ func (v *Verifier) device(ctx context.Context, kid string) (meta.Key, bool) {
 
 // Class returns the class of the device key kid, revoked or not, empty when the registry holds no key of that kid.
 func (v *Verifier) Class(ctx context.Context, kid string) meta.KeyClass {
+	if kid == "" {
+		return ""
+	}
 	k, _ := v.device(ctx, kid)
 	return k.Class
 }
