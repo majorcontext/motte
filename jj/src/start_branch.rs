@@ -1,8 +1,10 @@
 use jj_cli::command_error::CommandError;
+use jj_cli::ui::Ui;
 use jj_lib::backend::CommitId;
+use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::{RefTarget, RemoteRef, RemoteRefState};
 use jj_lib::ref_name::{RefName, RemoteName};
-use jj_lib::repo::MutableRepo;
+use jj_lib::repo::{MutableRepo, Repo as _};
 use jj_lib::view::View;
 use jj_lib::workspace::Workspace;
 
@@ -78,9 +80,12 @@ impl StartBranch {
     }
 
     /// Sets the absent bookmarks of a restored workspace in one operation, and moves the
-    /// working-copy state to it.
+    /// working-copy state to it. They stay absent when the index lacks `base`: jj refuses a view
+    /// that names a commit outside its index, and `base` cannot join the index here, because the
+    /// store may lack its history.
     pub async fn restore(
         &self,
+        ui: &Ui,
         workspace: &mut Workspace,
         base: &CommitId,
     ) -> Result<(), CommandError> {
@@ -90,6 +95,16 @@ impl StartBranch {
             .await
             .map_err(cmd_err)?;
         if !self.is_missing(repo.view()) {
+            return Ok(());
+        }
+        if !repo.index().has_id(base).await.map_err(cmd_err)? {
+            writeln!(
+                ui.warning_default(),
+                "the restored history does not hold the base commit {}, so {} is not set at it; `jj motte fetch -b {}` sets it",
+                base.hex(),
+                self.0,
+                self.0
+            )?;
             return Ok(());
         }
         let mut tx = repo.start_transaction();

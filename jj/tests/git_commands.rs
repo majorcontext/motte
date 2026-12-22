@@ -1133,3 +1133,89 @@ fn a_git_push_of_a_bookmark_origin_holds_but_does_not_track_stops_when_its_claim
         "a push without its claim recorded: {log:?}"
     );
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Left {
+    /// The history moved off it, but the op log still knows it.
+    History,
+    /// `jj op abandon` then dropped the operations that knew it.
+    OpLog,
+    /// The `.jj` was lost before the store had an op head, so the flush starts a new op log.
+    Repo,
+}
+
+fn leave_base(s: &Setup, how: Left) {
+    let jj = |args: &[&str]| s.f.jj(&s.ws.mount, args);
+    if let Left::Repo = how {
+        std::fs::remove_dir_all(&s.ws.jj_root).unwrap();
+        s.f.daemon.state.lock().unwrap().opheads = Some((0, vec![]));
+        return;
+    }
+    jj(&["bookmark", "forget", "--include-remotes", "main"]);
+    jj(&["new", "root()"]);
+    jj(&["abandon", "--ignore-immutable", &s.ws.commit]);
+    if let Left::OpLog = how {
+        jj(&["op", "abandon", "..@-"]);
+    }
+}
+
+fn restore_elsewhere(s: &Setup) -> (PathBuf, String) {
+    let text = s.f.jj(&s.ws.mount, &["motte", "flush"]);
+    let line = text.lines().rfind(|l| l.starts_with('{')).unwrap();
+    let out: serde_json::Value = serde_json::from_str(line).unwrap();
+    let (commit, op) = (out["commit"].as_str().unwrap(), out["op"].as_str().unwrap());
+    let mut st = s.f.daemon.state.lock().unwrap();
+    st.base_tree = String::from_utf8(st.objects[commit].1[5..45].to_vec()).unwrap();
+    drop(st);
+    let (mount, root) = (s.f.dir.path().join("mount2"), s.f.dir.path().join("root2"));
+    std::fs::create_dir(&mount).unwrap();
+    let mut args = vec!["motte", "restore", "--commit", commit, "--op", op];
+    args.extend(["--sock", s.f.daemon.path().to_str().unwrap()]);
+    args.extend(["--mount", mount.to_str().unwrap()]);
+    args.extend(["--jj-root", root.to_str().unwrap()]);
+    args.extend(["--base", &s.ws.commit, "--origin-url", URL]);
+    args.extend(["--origin-branch", "main"]);
+    let text = s.f.jj(&mount, &args);
+    (mount, text)
+}
+
+/// Catches a restore that fails for good, because it points the absent bookmarks of the start
+/// branch at a base that the index of the flushed head lacks, and one that leaves them absent
+/// although the index holds the base.
+#[test]
+fn a_restore_sets_the_start_branch_at_the_base_only_when_the_index_holds_it() {
+    for how in [Left::History, Left::OpLog, Left::Repo] {
+        let s = Setup::new();
+        leave_base(&s, how);
+        let (mount, text) = restore_elsewhere(&s);
+        let env = s.origin.env();
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let jj = |args: &[&str]| s.f.jj_env(&mount, args, &env);
+        let main = || {
+            jj(&[
+                "bookmark",
+                "list",
+                "-a",
+                "-T",
+                "normal_target.commit_id()",
+                "main",
+            ])
+        };
+        let both = s.ws.commit.repeat(2);
+        if let Left::History = how {
+            assert_eq!(main(), both, "{how:?}: {text}");
+            continue;
+        }
+        assert!(text.contains("`jj motte fetch -b main` sets it"), "{text}");
+        assert!(!main().contains(&s.ws.commit), "{how:?}");
+        for args in [
+            &["st"][..],
+            &["log"],
+            &["new"],
+            &["motte", "fetch", "-b", "main"],
+        ] {
+            jj(args);
+        }
+        assert_eq!(main(), both, "{how:?}: the fetch did not set main");
+    }
+}
