@@ -94,7 +94,10 @@ async fn new_commits(
         held.extend(remote.target.as_normal().cloned());
     }
     let limit = WALK_LIMIT * targets.len();
-    let (mut seen, mut commits) = (HashSet::new(), vec![]);
+    // Only a held commit that the index knows ends the walk above the root, which is no commit of
+    // the store.
+    let mut seen = HashSet::from([repo.store().root_commit_id().clone()]);
+    let mut commits = vec![];
     let mut stack: Vec<CommitId> = targets.iter().map(|t| t.id.clone()).collect();
     'next: while let Some(id) = stack.pop() {
         if !seen.insert(id.clone()) {

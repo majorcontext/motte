@@ -1228,3 +1228,27 @@ fn the_span_of_a_native_push_carries_its_stages_and_counts() {
             .any(|w| w == git_only.as_bytes())
     );
 }
+
+/// Catches a push that counts the virtual root commit as new, when no commit that origin holds is
+/// in the index to end the walk, and refuses the bookmark because the root has no description.
+#[test]
+fn a_native_push_of_a_bookmark_above_the_root_works_when_the_index_lacks_the_base() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = native(&f);
+    for args in [
+        &["bookmark", "forget", "--include-remotes", "main"][..],
+        &["new", "root()"],
+        &["abandon", "--ignore-immutable", &ws.commit],
+        &["op", "abandon", "..@-"],
+    ] {
+        f.jj(&ws.mount, args);
+    }
+    let commit = bookmark(&f, &ws, "feature", "one");
+    let (_, text, outcome) = run(&f, &ws, &["motte", "push", "-b", "feature"]);
+    assert_eq!(outcome, "ok", "{text}");
+    // jj warns about the absent main@origin after the commit ID.
+    assert_eq!(
+        f.daemon.state.lock().unwrap().refs["feature"].0,
+        commit[..40]
+    );
+}

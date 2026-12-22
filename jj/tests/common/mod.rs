@@ -1257,6 +1257,7 @@ impl Fixture {
             .env("JJ_USER", "t")
             .env("JJ_EMAIL", "t@example.com")
             .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+            .env_remove("MOTTE_SMALL_COMMIT")
             .env("MOTTE_VFS_SOCK", self.daemon.path());
         if std::env::var_os("MOTTE_TEST_VIA_SERVER").is_some() {
             cmd.env("MOTTE_JJ_SERVER", "eager")
