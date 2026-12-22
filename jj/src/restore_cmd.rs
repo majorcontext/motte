@@ -148,7 +148,7 @@ pub(crate) async fn restore(
     if let Some(branch) = args.origin.branch()? {
         let _phase = span("jj.restore.branch");
         let base = CommitId::try_from_hex(&args.base).ok_or_else(|| cmd_err("bad commit id"))?;
-        branch.restore(&mut workspace, &base).await?;
+        branch.restore(ui, &mut workspace, &base).await?;
     }
     writeln!(
         ui.status(),
