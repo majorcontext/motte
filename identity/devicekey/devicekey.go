@@ -120,41 +120,57 @@ func (v *Verifier) Claims(r *http.Request) (grant.Claims, identity.Principal, er
 	if text == "" {
 		return grant.Claims{}, identity.Principal{}, ErrRefused
 	}
-	now := v.now()
-	var (
-		device meta.Key
-		agent  string
-		label  string
-		scopes []string
-		repos  []string
-	)
-	claims, err := grant.VerifyWith(text, now, func(kid string) (signing.Public, []grant.Scope, bool) {
-		switch {
-		case strings.HasPrefix(kid, "dk_"):
-			k, ok := v.device(r.Context(), kid)
-			if !ok {
-				return signing.Public{}, nil, false
-			}
-			pub, err := signing.ParsePublicRaw(k.Public)
-			if err != nil || signing.KeyID("dk_", pub) != kid {
-				return signing.Public{}, nil, false
-			}
-			device, scopes, repos = k, k.Scopes, k.Repos
-			return pub, motteScopes(k.Scopes), true
-		case meta.IsAgentKid(kid):
-			d, k, pub, ok := v.delegated(r.Context(), kid, delegationFn(r), now)
-			if !ok {
-				return signing.Public{}, nil, false
-			}
-			device, agent, label, scopes, repos = k, kid, d.Label, d.Scopes, d.Repos
-			return pub, motteScopes(d.Scopes), true
-		}
-		return signing.Public{}, nil, false
+	var held Resolved
+	claims, err := grant.VerifyWith(text, v.now(), func(kid string) (signing.Public, []grant.Scope, bool) {
+		var ok bool
+		held, ok = v.Resolve(r.Context(), kid, delegationFn(r))
+		return held.Public, motteScopes(held.Scopes), ok
 	})
-	if err != nil || !slices.Contains(scopes, string(claims.Scope)) || !slices.Contains(repos, claims.Repo) {
+	if err != nil || !slices.Contains(held.Scopes, string(claims.Scope)) || !slices.Contains(held.Repos, claims.Repo) {
 		return grant.Claims{}, identity.Principal{}, ErrRefused
 	}
-	return claims, identity.Principal{Subject: device.Principal, Exp: time.Unix(claims.Exp, 0), Device: device.Kid, Agent: agent, Label: label, Class: string(device.Class)}, nil
+	p := held.Principal
+	p.Exp = time.Unix(claims.Exp, 0)
+	return claims, p, nil
+}
+
+// Resolved is a key that the registry accepts, with the most that a credential signed by it may ask for. Scopes and
+// Repos are those of the delegation for an agent key. Principal has no expiry, because the credential sets it.
+type Resolved struct {
+	Public        signing.Public
+	Principal     identity.Principal
+	Scopes, Repos []string
+}
+
+// Resolve returns the key of kid: a registered device key, or an agent key that delegation names. It is for a service
+// that verifies a credential of its own format. That service checks the signature under its own context, the lifetime,
+// and that the scope and the repository of the credential are in Scopes and Repos. False means refused.
+func (v *Verifier) Resolve(ctx context.Context, kid, delegation string) (Resolved, bool) {
+	switch {
+	case strings.HasPrefix(kid, "dk_"):
+		k, ok := v.device(ctx, kid)
+		if !ok {
+			return Resolved{}, false
+		}
+		pub, err := signing.ParsePublicRaw(k.Public)
+		if err != nil || signing.KeyID("dk_", pub) != kid {
+			return Resolved{}, false
+		}
+		return Resolved{Public: pub, Principal: principalOf(k), Scopes: k.Scopes, Repos: k.Repos}, true
+	case meta.IsAgentKid(kid):
+		d, k, pub, ok := v.delegated(ctx, kid, delegation, v.now())
+		if !ok {
+			return Resolved{}, false
+		}
+		p := principalOf(k)
+		p.Agent, p.Label = kid, d.Label
+		return Resolved{Public: pub, Principal: p, Scopes: d.Scopes, Repos: d.Repos}, true
+	}
+	return Resolved{}, false
+}
+
+func principalOf(k meta.Key) identity.Principal {
+	return identity.Principal{Subject: k.Principal, Device: k.Kid, Class: string(k.Class)}
 }
 
 // motteScopes keeps the scopes that a key may hold on this service: read and write.
