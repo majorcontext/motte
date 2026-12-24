@@ -198,11 +198,15 @@ func (s *Server) gitCall(r *http.Request, c call) (string, error) {
 		return "", errForbidden
 	}
 	if repo.Prefix == repos.Prefix {
-		if _, err := s.index.Repo(r.Context(), repo.Path); err != nil {
+		row, err := s.index.Repo(r.Context(), repo.Path)
+		if err != nil {
 			if errors.Is(err, meta.ErrRepoDeleted) {
 				s.evictDeleted(repo)
 			}
 			return "", err
+		}
+		if row.Home != "" {
+			return "", &meta.HomeElsewhere{Home: row.Home}
 		}
 	} else if refs, err := s.index.Refs(r.Context(), repo.String()); err != nil || len(refs) == 0 {
 		if err == nil {

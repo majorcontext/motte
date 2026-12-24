@@ -59,6 +59,8 @@ type Config struct {
 	RangeCacheBytes int64
 	// Limits are the size limits of the requests. Zero fields take the defaults.
 	Limits Limits
+	// Homes are the other servers that may own the refs of a repository, by name.
+	Homes map[string]Home
 	// WalkRefs are the refs whose default commit walk the service computes after each move. Nil means the default
 	// branch; an empty list turns the precompute off.
 	WalkRefs    []string
@@ -83,7 +85,14 @@ type Config struct {
 	AfterPositionPass func()
 }
 
+// Home is another server, at URL. Signer mints the grants of the calls to it.
+type Home struct {
+	URL    string
+	Signer grant.Signer
+}
+
 type Server struct {
+	homes          map[string]Home
 	limits         Limits
 	walkRefs       map[string]bool
 	maintaining    atomic.Bool
@@ -174,7 +183,7 @@ func New(cfg Config) *Server {
 			s.indexSearch(ctx, repo, ref, gen, tip)
 		}
 	}
-	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites), store.WithNativeConvert(cfg.NativeConvert), store.WithHistoryLimits(limits.History), store.WithOptions(smallOpts)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, history: cfg.History, historyPack: cfg.HistoryPack, small: small, admission: newSmallAdmission(limits.SmallAdmission), noLive: map[string]bool{}, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
+	s = &Server{homes: cfg.Homes, limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites), store.WithNativeConvert(cfg.NativeConvert), store.WithHistoryLimits(limits.History), store.WithOptions(smallOpts)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: make(chan struct{}, uploadReaders), largePuts: make(chan struct{}, largePutSlots), largeFetches: make(chan struct{}, limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, history: cfg.History, historyPack: cfg.HistoryPack, small: small, admission: newSmallAdmission(limits.SmallAdmission), noLive: map[string]bool{}, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
 	s.maintain = s.objects.MaintainWithin
 	s.cold.Store(cfg.Warm)
 	s.afterPass = cfg.AfterPositionPass

@@ -60,6 +60,12 @@ trustedKeysSecret:
   name: ""
   key: trusted-keys.json
 
+# homes are the other servers that may own the refs of a repository. They set MOTTE_HOMES. Each entry has name, url (https),
+# kid, and keySecret with the name and the key of the existing Secret that holds the private key which signs the calls to
+# that server. Set an entry only when every replica runs a release that has repository homes; docs/operations.md, section
+# Repository homes, has the order and the rollback rule.
+homes: []
+
 # otlpEndpoint enables OTLP trace export when set.
 otlpEndpoint: ""
 

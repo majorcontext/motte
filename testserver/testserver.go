@@ -165,6 +165,22 @@ func WithHistory() Option { return func(o *options) { o.historyRoutes = true } }
 // WithNativePack makes the server write native pack layers for every repository, as MOTTE_NATIVE_PACK=on does.
 func WithNativePack() Option { return func(o *options) { o.native = true } }
 
+// WithHomes makes the server know other servers by name, as MOTTE_HOMES does. No server answers at their URLs.
+func WithHomes(names ...string) Option {
+	return func(o *options) {
+		prev := o.change
+		o.change = func(c *server.Config) {
+			if prev != nil {
+				prev(c)
+			}
+			c.Homes = map[string]server.Home{}
+			for _, name := range names {
+				c.Homes[name] = server.Home{URL: "https://" + name + ".invalid"}
+			}
+		}
+	}
+}
+
 // WithLimits lowers the size limits of the server for the test.
 func WithLimits(l Limits) Option { return func(o *options) { o.limits = &l } }
 

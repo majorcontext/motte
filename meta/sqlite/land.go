@@ -17,12 +17,12 @@ func (s *Store) EnqueueLand(ctx context.Context, r meta.LandRequest, now time.Ti
 	item := meta.LandItem{LandRequest: meta.LandRequest{ID: r.ID, Repo: r.Repo}}
 	var state string
 	err := s.db.QueryRowContext(ctx, `
-		INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at, actor) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE `+sqlcore.NotDeleted("?1")+`
+		INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at, actor) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE `+sqlcore.OwnsRefs("?1")+`
 		ON CONFLICT (repo, id) DO UPDATE SET id = land_queue.id
 		RETURNING seq, ref, base, head, kind, expect_tree, state, result, COALESCE(generation, 0), acked`, r.Repo, r.ID, r.Ref, r.Base, r.Head, r.Kind, r.ExpectTree, now.UnixMicro(), meta.EncodeActor(r.Actor)).
 		Scan(&item.Seq, &item.Ref, &item.Base, &item.Head, &item.Kind, &item.ExpectTree, &state, &item.Result, &item.Generation, &item.Acked)
 	if errors.Is(err, sql.ErrNoRows) {
-		return meta.LandItem{}, meta.ErrRepoDeleted
+		return meta.LandItem{}, s.refsLostOr(ctx, r.Repo, func() error { return errors.New("sqlite: enqueue land: no row returned") })
 	}
 	if err != nil {
 		return meta.LandItem{}, fmt.Errorf("sqlite: enqueue land: %w", err)
@@ -178,7 +178,7 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 			sqlcore.BumpGeneration,
 			`INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at)
 				SELECT ?1, ` + sqlcore.NextSeq("?1") + `, ?2, ?3, ?6, ?7, ` + sqlcore.NextGeneration + `, ?8, ?5 FROM refs
-				WHERE repo = ?2 AND name = ?3 AND commit_sha = ?6 AND ` + sqlcore.LeaseOK + ` AND ` + sqlcore.NotDeleted("?2"),
+				WHERE repo = ?2 AND name = ?3 AND commit_sha = ?6 AND ` + sqlcore.LeaseOK + ` AND ` + sqlcore.OwnsRefs("?2"),
 			sqlcore.BumpSeq,
 			`INSERT INTO land_heads (repo, ref, n) SELECT ?2, ?3, ?9 WHERE ` + applied + `
 				ON CONFLICT (repo, ref) DO UPDATE SET n = n + excluded.n`,
@@ -211,7 +211,7 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 	if ok {
 		return s.numbered(ctx, meta.Ref{Name: m.Ref, Commit: m.New, Generation: generation}, m.Repo, m.Num), nil
 	}
-	if err := s.repoDeleted(ctx, m.Repo); err != nil {
+	if err := s.refsRefused(ctx, m.Repo); err != nil {
 		return meta.Ref{}, err
 	}
 	if err := sqlcore.LandLeaseLost(ctx, s.probe(), m.Repo, m.Ref, owner, now); err != nil {

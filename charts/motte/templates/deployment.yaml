@@ -90,6 +90,14 @@ spec:
               {{- else }}
               value: {{ toJson .Values.trustedKeys | quote }}
               {{- end }}
+            {{- if .Values.homes }}
+            {{- $homes := dict }}
+            {{- range .Values.homes }}
+            {{- $_ := set $homes (required "homes: name is required" .name) (dict "url" (required "homes: url is required" .url) "kid" (required "homes: kid is required" .kid) "key_file" (printf "/etc/motte/homes/%s/key" .name)) }}
+            {{- end }}
+            - name: MOTTE_HOMES
+              value: {{ toJson $homes | quote }}
+            {{- end }}
             - name: MOTTE_LAYER_ROWS
               value: {{ .Values.layers.rows | quote }}
             - name: MOTTE_LAYER_GIB
@@ -126,6 +134,11 @@ spec:
           volumeMounts:
             - name: search-scratch
               mountPath: /var/lib/motte-search
+            {{- range .Values.homes }}
+            - name: home-{{ .name }}
+              mountPath: /etc/motte/homes/{{ .name }}
+              readOnly: true
+            {{- end }}
             {{- if eq .Values.bucket.kind "fs" }}
             - name: bucket
               mountPath: {{ $bucket | quote }}
@@ -134,6 +147,14 @@ spec:
         - name: search-scratch
           emptyDir:
             sizeLimit: {{ add (mul 2 $scratchMiB) 512 }}Mi
+        {{- range .Values.homes }}
+        - name: home-{{ .name }}
+          secret:
+            secretName: {{ required "homes: keySecret.name is required" .keySecret.name }}
+            items:
+              - key: {{ required "homes: keySecret.key is required" .keySecret.key }}
+                path: key
+        {{- end }}
         {{- if eq .Values.bucket.kind "fs" }}
         - name: bucket
           emptyDir: {}

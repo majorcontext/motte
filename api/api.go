@@ -42,6 +42,7 @@ const (
 	CodeUnauthorized       Code = "unauthorized"
 	CodeInvalidBody        Code = "invalid_body"
 	CodeBusy               Code = "vcs_busy"
+	CodeHomeElsewhere      Code = "vcs_home_elsewhere"
 	CodeInternal           Code = "internal_error"
 	CodeMethodNotAllowed   Code = "method_not_allowed"
 	CodeSearchInvalid      Code = "vcs_search_invalid"
@@ -87,6 +88,7 @@ var statuses = map[Code]int{
 	CodeUnauthorized:       http.StatusUnauthorized,
 	CodeInvalidBody:        http.StatusBadRequest,
 	CodeBusy:               http.StatusServiceUnavailable,
+	CodeHomeElsewhere:      http.StatusConflict,
 	CodeInternal:           http.StatusInternalServerError,
 	CodeMethodNotAllowed:   http.StatusMethodNotAllowed,
 	CodeNotFastForward:     http.StatusConflict,
@@ -365,6 +367,14 @@ type CreateRepoResponse struct {
 	Path string `json:"path"`
 }
 
+// PutRepoRequest is the body of PUT /v1/repos/{path}. Home is the name of the server that owns the refs, and empty when
+// it is the server that answers.
+type PutRepoRequest struct {
+	Name  string `json:"name"`
+	Owner string `json:"owner"`
+	Home  string `json:"home,omitempty"`
+}
+
 // DeleteRepoResponse is the 202 answer of DELETE /v1/repos/{path}: the delete is under way.
 type DeleteRepoResponse struct {
 	Path  string `json:"path"`
@@ -378,6 +388,8 @@ type Repo struct {
 	Name      string `json:"name"`
 	Owner     string `json:"owner"`
 	CreatedAt string `json:"created_at"`
+	// Home is the name of the server that owns the refs, and empty when it is the server that answers.
+	Home string `json:"home,omitempty"`
 }
 
 type Repos struct {

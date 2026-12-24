@@ -58,10 +58,20 @@ type OpHeadsConflict struct{ Current *OpHeads }
 
 func (*OpHeadsConflict) Error() string { return "meta: op heads generation conflict" }
 
-// Repo is a repository that the store created. CreatedAt is set by the backend.
+// HomeElsewhere is a read or a write of the refs, the lands or the protected refs of a repository whose home is the
+// server that Home names.
+type HomeElsewhere struct{ Home string }
+
+func (e *HomeElsewhere) Error() string {
+	return fmt.Sprintf("meta: the home of the repository is the server %q", e.Home)
+}
+
+// Repo is a repository that the store created. CreatedAt is set by the backend. Home is the name of the server that
+// owns the refs, and empty when it is this one.
 type Repo struct {
 	Path, Name, Owner string
 	CreatedAt         time.Time
+	Home              string
 }
 
 // RepoDeletion is the tombstone of a deleted repository. FinishedAt is zero until FinishRepoDelete. Cursor is the

@@ -36,6 +36,7 @@ var (
 	ErrUnauthorized       = errors.New("motte: unauthorized")
 	ErrInvalidBody        = errors.New("motte: invalid body")
 	ErrBusy               = errors.New("motte: busy")
+	ErrHomeElsewhere      = errors.New("motte: the home of the repository is another server")
 	ErrHistoryIncomplete  = errors.New("motte: history incomplete")
 	ErrHistoryTooLarge    = errors.New("motte: history query too large")
 	ErrHistoryTimeout     = errors.New("motte: history query timeout")
@@ -78,6 +79,7 @@ var sentinels = map[api.Code]error{
 	api.CodeUnauthorized:       ErrUnauthorized,
 	api.CodeInvalidBody:        ErrInvalidBody,
 	api.CodeBusy:               ErrBusy,
+	api.CodeHomeElsewhere:      ErrHomeElsewhere,
 	api.CodeHistoryIncomplete:  ErrHistoryIncomplete,
 	api.CodeHistoryTooLarge:    ErrHistoryTooLarge,
 	api.CodeHistoryTimeout:     ErrHistoryTimeout,

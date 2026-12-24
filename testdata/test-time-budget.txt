@@ -73,7 +73,8 @@ calibrate 0.037
 # The test of a ref write that cancels a hint inside its drain starts one more server and one more PostgreSQL schema.
 # The registered key tests start six SQLite servers: the routes and rights table, the store plane refusal, the push of an OIDC person beside a refused device grant, and the revocation, outage and unknown kid cases, which serve in a synctest bubble over the stores of their server.
 # The key and audit route tests start five more servers: three on SQLite for the key routes, the audit route and the token lifetime, and the merge attribution test on SQLite and on PostgreSQL.
-count internal/server servers 208
+# The two tests of repository homes start one SQLite server each: the refused routes, and the create at a given path.
+count internal/server servers 210
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
@@ -100,7 +101,8 @@ count internal/server/bigblobs servers 5
 count internal/server/bigblobs schemas 2
 count internal/server/bigblobs processes 2
 # The key and audit command test starts one more service.
-count cmd/motte servers 2
+# The test of a repository create with a home starts one more service.
+count cmd/motte servers 3
 count testserver servers 9
 count cmd/motte-loadtest servers 1
 # The baseline tests run every scenario on a tiny corpus, and each scenario starts a service for each repetition.
@@ -112,7 +114,8 @@ count cmd/motte-vfsd processes 1
 # The two history mark conformance cases start one fake proxy each.
 # The nine key and audit conformance cases start one fake proxy each.
 # TestLargeValuesThroughTheFake runs its three parts on three fakes in parallel, so that the longest part, not their sum, sets the package time.
-count meta/d1 servers 79
+# The two home conformance cases start one fake proxy each.
+count meta/d1 servers 81
 # TestRealProxy starts one wrangler process for each of its two cases when MOTTE_D1_WRANGLER=1; CI does not set it.
 count meta/d1 processes 2
 # One schema for each conformance case, with the 8 position conformance cases, the paged listing of pending lands, and the search manifest swap and its race against a collector.
@@ -121,7 +124,8 @@ count meta/d1 processes 2
 # The 15 small commit conformance cases (one more: two writers of one object name) and the paged purge test: 16 schemas.
 # The retire lock test and the two-store drain test use one schema each.
 # The outcome and round trip test of a small commit, the purge lock test and the usage lock test use one schema each: 3 schemas.
-count internal/meta/postgres schemas 102
+# The two home conformance cases and the statement count test use one schema each: 3 schemas.
+count internal/meta/postgres schemas 105
 count internal/meta/postgres processes 1
 # The durability test of a small commit starts a PostgreSQL cluster with fsync on of its own, because the cluster of pgtest turns fsync off: initdb, the first postgres and the postgres that it starts again after a kill -9: 3 processes.
 count internal/meta/postgres/durable processes 3
@@ -143,7 +147,8 @@ count internal/vfs/merged processes 300
 count internal/vfs/layers servers 14
 count internal/vfs/layers schemas 14
 count internal/vfs/layers processes 1
-count internal/vfs/store servers 2
+# The test of a refused ref write of a repository with a home elsewhere starts one more server.
+count internal/vfs/store servers 3
 count internal/vfs/store schemas 2
 # The killed-owner test runs the test binary once as the owner of a node cache, whose real lock and process the follower proves.
 count internal/vfs/store processes 4

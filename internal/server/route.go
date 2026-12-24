@@ -33,6 +33,15 @@ type call struct {
 	repo   store.Repo
 	// actor is who a registered key made the request for. It is nil for every other credential.
 	actor *meta.Actor
+	// home is the server that owns the refs of repo, and empty when it is this one.
+	home string
+}
+
+func (c call) ownsRefs() error {
+	if c.home != "" {
+		return &meta.HomeElsewhere{Home: c.home}
+	}
+	return nil
 }
 
 type actorKey struct{}
@@ -209,6 +218,11 @@ func (s *Server) serve(mux *http.ServeMux, pattern string, fn handlerFunc, scope
 			if challenge != "" && errors.Is(err, errUnauthorized) {
 				sw.Header().Set("WWW-Authenticate", challenge)
 			}
+			var elsewhere *meta.HomeElsewhere
+			if challenge != "" && errors.As(err, &elsewhere) {
+				http.Error(sw, elsewhereMessage(elsewhere), api.CodeHomeElsewhere.Status())
+				return
+			}
 			s.writeErr(sw, r, err)
 		}
 	})
@@ -240,12 +254,14 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope,
 	}
 	if claims.Scope != grant.ScopeNode {
 		if checkRepo && c.repo.Prefix == repos.Prefix {
-			if _, err := s.index.Repo(r.Context(), c.repo.Path); err != nil {
+			row, err := s.index.Repo(r.Context(), c.repo.Path)
+			if err != nil {
 				if errors.Is(err, meta.ErrRepoDeleted) {
 					s.evictDeleted(c.repo)
 				}
 				return call{}, err
 			}
+			c.home = row.Home
 		}
 		return c, nil
 	}

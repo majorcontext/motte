@@ -53,6 +53,9 @@ func (s *Server) setUpstream(w http.ResponseWriter, r *http.Request, c call) err
 	if !validUpstream(branch) {
 		return errBody
 	}
+	if err := c.ownsRefs(); err != nil {
+		return err
+	}
 	var req api.UpstreamRequest
 	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err

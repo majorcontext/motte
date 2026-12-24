@@ -1,0 +1,7 @@
+homes:
+  - name: east
+    url: https://east.example
+    kid: server-west
+    keySecret:
+      name: motte-home-east
+      key: private.pem

@@ -34,13 +34,13 @@ func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []st
 		return fmt.Errorf("sqlite: set protected refs: %w", err)
 	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO protected_refs (repo, patterns) SELECT ?1, ?2 WHERE `+sqlcore.NotDeleted("?1")+`
+		INSERT INTO protected_refs (repo, patterns) SELECT ?1, ?2 WHERE `+sqlcore.OwnsRefs("?1")+`
 		ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns`, repo, string(raw))
 	if err != nil {
 		return fmt.Errorf("sqlite: set protected refs: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return meta.ErrRepoDeleted
+		return s.refsLostOr(ctx, repo, func() error { return errors.New("sqlite: set protected refs: no row changed") })
 	}
 	return nil
 }

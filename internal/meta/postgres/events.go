@@ -30,7 +30,7 @@ func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []st
 	if patterns == nil {
 		patterns = []string{}
 	}
-	return opErr("set protected refs", s.fenced(ctx, func(tx pgx.Tx) error {
+	return opErr("set protected refs", s.fencedBy(ctx, s.fenceRefs, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO protected_refs (repo, patterns) VALUES ($1, $2)
 			ON CONFLICT (repo) DO UPDATE SET patterns = EXCLUDED.patterns`, repo, patterns)

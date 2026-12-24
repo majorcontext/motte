@@ -57,6 +57,23 @@ func NotDeleted(expr string) string {
 	return `NOT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = ` + expr + `)`
 }
 
+// HomeOf is the home of the repository whose text expr names, and NULL when its home is this server.
+func HomeOf(expr string) string {
+	return `(SELECT home FROM repos WHERE path = substr(` + expr + `, 8) AND 'native:' || path = ` + expr + `)`
+}
+
+// OwnsRefs holds when no tombstone has the repo text that expr names and its home is this server. It is the condition
+// of every write of a ref, a land or the protected refs.
+func OwnsRefs(expr string) string { return NotDeleted(expr) + ` AND ` + HomeOf(expr) + ` IS NULL` }
+
+// RefQuery reads the ref ?2 of the repo ?1 and the home of the repo. It has one row, with generation 0 for no ref.
+var RefQuery = `SELECT COALESCE(commit_sha, ''), COALESCE(generation, 0), COALESCE(h.home, '')
+	FROM (SELECT ` + HomeOf("?1") + ` AS home) h LEFT JOIN refs ON repo = ?1 AND name = ?2`
+
+// RefsQuery reads the refs of the repo ?1 with a name after ?2, or else one row with the home when it is another server.
+var RefsQuery = `SELECT name, commit_sha, generation, '' FROM refs WHERE repo = ?1 AND name > ?2 AND ` + HomeOf("?1") + ` IS NULL
+	UNION ALL SELECT '', '', 0, h.home FROM (SELECT ` + HomeOf("?1") + ` AS home) h WHERE h.home IS NOT NULL`
+
 // LeaseHeld holds when ?3 owns the land lease of repo ?1 and ref ?2 at time ?4.
 const LeaseHeld = `EXISTS (SELECT 1 FROM land_leases WHERE repo = ?1 AND ref = ?2 AND owner = ?3 AND lease_until > ?4)`
 

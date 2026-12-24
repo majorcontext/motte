@@ -34,13 +34,13 @@ func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []st
 		return fmt.Errorf("d1: set protected refs: %w", err)
 	}
 	res, err := s.write(ctx, "set protected refs", Q(`
-		INSERT INTO protected_refs (repo, patterns) SELECT ?1, ?2 WHERE `+sqlcore.NotDeleted("?1")+`
+		INSERT INTO protected_refs (repo, patterns) SELECT ?1, ?2 WHERE `+sqlcore.OwnsRefs("?1")+`
 		ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns`, repo, string(raw)))
 	if err != nil {
 		return err
 	}
 	if res[0].Changes == 0 {
-		return meta.ErrRepoDeleted
+		return s.refsLostOr(ctx, repo, func() error { return errors.New("d1: set protected refs: no row changed") })
 	}
 	return nil
 }

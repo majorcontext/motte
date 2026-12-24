@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"go.majorcontext.com/motte/internal/meta/sqlcore"
 	"go.majorcontext.com/motte/meta"
 )
 
@@ -20,6 +21,15 @@ type execer interface {
 // CreateRepo, which take it exclusively, wait for the write and a write that waits finds the row or the tombstone in a
 // later statement. A row that does not exist cannot be locked, so the lock is on the path hash and not on the row.
 func (s *Store) fence(ctx context.Context, tx pgx.Tx, repoText string) error {
+	return s.fenceBy(ctx, tx, repoText, `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1), ''`)
+}
+
+// fenceRefs is fence for a write of a ref, a land or the protected refs, which also needs its home to be this server.
+func (s *Store) fenceRefs(ctx context.Context, tx pgx.Tx, repoText string) error {
+	return s.fenceBy(ctx, tx, repoText, `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1), COALESCE(`+sqlcore.HomeOf("$1::text")+`, '')`)
+}
+
+func (s *Store) fenceBy(ctx context.Context, tx pgx.Tx, repoText, query string) error {
 	if s.fenceHook != nil {
 		s.fenceHook()
 	}
@@ -29,11 +39,15 @@ func (s *Store) fence(ctx context.Context, tx pgx.Tx, repoText string) error {
 		}
 	}
 	var deleted bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1)`, repoText).Scan(&deleted); err != nil {
+	var home string
+	if err := tx.QueryRow(ctx, query, repoText).Scan(&deleted, &home); err != nil {
 		return err
 	}
 	if deleted {
 		return meta.ErrRepoDeleted
+	}
+	if home != "" {
+		return &meta.HomeElsewhere{Home: home}
 	}
 	if s.afterFenceHook != nil {
 		s.afterFenceHook()
@@ -60,6 +74,10 @@ func repoIdentityPath(repoText string) (string, bool) { return strings.CutPrefix
 
 // fenced runs fn in one transaction that starts with the fence of each non-empty repo.
 func (s *Store) fenced(ctx context.Context, fn func(tx pgx.Tx) error, repos ...string) error {
+	return s.fencedBy(ctx, s.fence, fn, repos...)
+}
+
+func (s *Store) fencedBy(ctx context.Context, fence func(context.Context, pgx.Tx, string) error, fn func(tx pgx.Tx) error, repos ...string) error {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -69,7 +87,7 @@ func (s *Store) fenced(ctx context.Context, fn func(tx pgx.Tx) error, repos ...s
 		if r == "" {
 			continue
 		}
-		if err := s.fence(ctx, tx, r); err != nil {
+		if err := fence(ctx, tx, r); err != nil {
 			return err
 		}
 	}
@@ -79,12 +97,13 @@ func (s *Store) fenced(ctx context.Context, fn func(tx pgx.Tx) error, repos ...s
 	return tx.Commit(ctx)
 }
 
-// opErr wraps err with the operation, except nil and ErrRepoDeleted.
+// opErr wraps err with the operation, except nil, ErrRepoDeleted and HomeElsewhere.
 func opErr(op string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, meta.ErrRepoDeleted) {
+	var elsewhere *meta.HomeElsewhere
+	if errors.Is(err, meta.ErrRepoDeleted) || errors.As(err, &elsewhere) {
 		return err
 	}
 	return fmt.Errorf("postgres: %s: %w", op, err)

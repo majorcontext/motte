@@ -60,6 +60,9 @@ func uniqueViolation(err error) bool {
 }
 
 func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit string) error {
+	if r.Home != "" {
+		return s.createHomed(ctx, r, repoText)
+	}
 	wrote, err := s.withEventLocked(ctx, repoText, r.Path, meta.Partition(repoText, "main"), func(tx pgx.Tx, seq int64) (bool, error) {
 		tag, err := tx.Exec(ctx, `
 			WITH created AS (
@@ -81,10 +84,29 @@ func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit st
 	return nil
 }
 
+// createHomed writes only the row: the refs and their events are at the home.
+func (s *Store) createHomed(ctx context.Context, r meta.Repo, repoText string) error {
+	var tag pgconn.CommandTag
+	lock := func(ctx context.Context, tx pgx.Tx, repoText string) error {
+		if err := lockRepoIdentity(ctx, tx, r.Path, false); err != nil {
+			return err
+		}
+		return s.fence(ctx, tx, repoText)
+	}
+	err := s.fencedBy(ctx, lock, func(tx pgx.Tx) (err error) {
+		tag, err = tx.Exec(ctx, `INSERT INTO repos (path, name, owner, home) VALUES ($1, $2, $3, $4) ON CONFLICT (path) DO NOTHING`, r.Path, r.Name, r.Owner, r.Home)
+		return err
+	}, repoText)
+	if err == nil && tag.RowsAffected() == 0 {
+		return meta.ErrExists
+	}
+	return opErr("create repo", err)
+}
+
 func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 	var r meta.Repo
-	err := s.Pool.QueryRow(ctx, `SELECT path, name, owner, created_at FROM repos WHERE path = $1`, path).
-		Scan(&r.Path, &r.Name, &r.Owner, &r.CreatedAt)
+	err := s.Pool.QueryRow(ctx, `SELECT path, name, owner, created_at, COALESCE(home, '') FROM repos WHERE path = $1`, path).
+		Scan(&r.Path, &r.Name, &r.Owner, &r.CreatedAt, &r.Home)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return meta.Repo{}, s.notFoundOrDeleted(ctx, "native:"+path)
 	}
@@ -95,7 +117,7 @@ func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 }
 
 func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT path, name, owner, created_at FROM repos ORDER BY created_at DESC, path COLLATE "C" DESC`)
+	rows, err := s.Pool.Query(ctx, `SELECT path, name, owner, created_at, COALESCE(home, '') FROM repos ORDER BY created_at DESC, path COLLATE "C" DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list repos: %w", err)
 	}
@@ -378,28 +400,44 @@ func (s *Store) ManifestRepos(ctx context.Context) ([]string, error) {
 
 func (s *Store) Ref(ctx context.Context, repo, name string) (meta.Ref, error) {
 	r := meta.Ref{Name: name}
-	err := s.Pool.QueryRow(ctx, `SELECT commit_sha, generation FROM refs WHERE repo = $1 AND name = $2`, repo, name).Scan(&r.Commit, &r.Generation)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return meta.Ref{}, meta.ErrNotFound
-	}
+	var home string
+	err := s.Pool.QueryRow(ctx, `
+		SELECT COALESCE(commit_sha, ''), COALESCE(generation, 0), COALESCE(h.home, '')
+		FROM (SELECT `+sqlcore.HomeOf("$1::text")+` AS home) h LEFT JOIN refs ON repo = $1 AND name = $2`, repo, name).Scan(&r.Commit, &r.Generation, &home)
 	if err != nil {
 		return meta.Ref{}, fmt.Errorf("postgres: read ref: %w", err)
+	}
+	if home != "" {
+		return meta.Ref{}, &meta.HomeElsewhere{Home: home}
+	}
+	if r.Generation == 0 {
+		return meta.Ref{}, meta.ErrNotFound
 	}
 	return r, nil
 }
 
 func (s *Store) Refs(ctx context.Context, repo string) ([]meta.Ref, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT name, commit_sha, generation FROM refs WHERE repo = $1 ORDER BY name COLLATE "C"`, repo)
+	rows, err := s.Pool.Query(ctx, `
+		SELECT COALESCE(name, ''), COALESCE(commit_sha, ''), COALESCE(generation, 0), COALESCE(h.home, '')
+		FROM (SELECT `+sqlcore.HomeOf("$1::text")+` AS home) h LEFT JOIN refs ON repo = $1 AND h.home IS NULL
+		ORDER BY name COLLATE "C"`, repo)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list refs: %w", err)
 	}
+	home := ""
 	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (meta.Ref, error) {
 		var ref meta.Ref
-		err := r.Scan(&ref.Name, &ref.Commit, &ref.Generation)
+		err := r.Scan(&ref.Name, &ref.Commit, &ref.Generation, &home)
 		return ref, err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list refs: %w", err)
+	}
+	if home != "" {
+		return nil, &meta.HomeElsewhere{Home: home}
+	}
+	if len(out) == 1 && out[0].Generation == 0 {
+		return []meta.Ref{}, nil
 	}
 	return out, nil
 }
@@ -446,19 +484,22 @@ func (s *Store) withEvent(ctx context.Context, repo string, partition int, fn fu
 	return s.withEventLocked(ctx, repo, "", partition, fn)
 }
 
-// withEventLocked is withEvent that first takes the identity lock of path, when it is not empty.
+// withEventLocked is withEvent, except that a create gives its path: it first takes the identity lock of the path, and
+// it does not check the home, because a path that a repository with a home has is ErrExists.
 func (s *Store) withEventLocked(ctx context.Context, repo, path string, partition int, fn func(tx pgx.Tx, seq int64) (bool, error)) (bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	fence := s.fenceRefs
 	if path != "" {
+		fence = s.fence
 		if err := lockRepoIdentity(ctx, tx, path, false); err != nil {
 			return false, err
 		}
 	}
-	if err := s.fence(ctx, tx, repo); err != nil {
+	if err := fence(ctx, tx, repo); err != nil {
 		return false, err
 	}
 	var seq int64

@@ -135,6 +135,12 @@ jobs:
             grep -q -- "$want" <<< "$out"
           done
           ! helm template motte charts/motte -f charts/motte/ci/values.yaml | grep -q MOTTE_S3
+      - run: |
+          out=$(helm template motte charts/motte -f charts/motte/ci/values.yaml -f charts/motte/ci/homes.yaml)
+          for want in 'name: MOTTE_HOMES' '/etc/motte/homes/east/key' 'mountPath: /etc/motte/homes/east' 'secretName: motte-home-east'; do
+            grep -q -- "$want" <<< "$out"
+          done
+          ! helm template motte charts/motte -f charts/motte/ci/values.yaml | grep -q -i homes
 
   tofu:
     runs-on: ubuntu-latest

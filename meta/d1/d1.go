@@ -102,6 +102,30 @@ func (s *Store) repoDeleted(ctx context.Context, repo string) error {
 	return nil
 }
 
+// refsRefused is the error of a repository that OwnsRefs refuses: ErrRepoDeleted or HomeElsewhere, and nil for another.
+func (s *Store) refsRefused(ctx context.Context, repo string) error {
+	var deleted bool
+	var home string
+	if err := s.readOne(ctx, "read home", []any{&deleted, &home}, `SELECT NOT `+sqlcore.NotDeleted("?1")+`, COALESCE(`+sqlcore.HomeOf("?1")+`, '')`, repo); err != nil {
+		return err
+	}
+	switch {
+	case deleted:
+		return meta.ErrRepoDeleted
+	case home != "":
+		return &meta.HomeElsewhere{Home: home}
+	}
+	return nil
+}
+
+// refsLostOr is lostOr for a write with the condition OwnsRefs.
+func (s *Store) refsLostOr(ctx context.Context, repo string, lost func() error) error {
+	if err := s.refsRefused(ctx, repo); err != nil {
+		return err
+	}
+	return lost()
+}
+
 // lostOr picks ErrRepoDeleted before the error that lost computes.
 func (s *Store) lostOr(ctx context.Context, repo string, lost func() error) error {
 	if err := s.repoDeleted(ctx, repo); err != nil {
@@ -118,12 +142,17 @@ func uniqueViolation(err error) bool {
 func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit string) error {
 	now, part := micros(), meta.Partition(repoText, "main")
 	alive := sqlcore.NotDeleted("?2")
-	res, err := s.write(ctx, "create repo",
-		Q(`INSERT INTO repos (path, name, owner, created_at) SELECT ?1, ?3, ?4, ?5 WHERE `+alive, r.Path, repoText, r.Name, r.Owner, now),
+	stmts := []Stmt{
+		Q(`INSERT INTO repos (path, name, owner, created_at, home) SELECT ?1, ?3, ?4, ?5, NULLIF(?6, '') WHERE `+alive, r.Path, repoText, r.Name, r.Owner, now, r.Home),
 		Q(sqlcore.BumpGeneration),
 		Q(`INSERT INTO refs (repo, name, commit_sha, generation, updated_at) SELECT ?2, 'main', ?3, `+sqlcore.NextGeneration+`, ?5 WHERE `+alive, r.Path, repoText, commit, meta.WriterOperator, now),
 		Q(`INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at) SELECT ?1, `+sqlcore.NextSeq("?1")+`, ?2, 'main', '', ?3, `+sqlcore.NextGeneration+`, ?4, ?5 WHERE `+alive, part, repoText, commit, meta.WriterOperator, now),
-		Q(sqlcore.BumpSeq, part))
+		Q(sqlcore.BumpSeq, part),
+	}
+	if r.Home != "" {
+		stmts = stmts[:1]
+	}
+	res, err := s.write(ctx, "create repo", stmts...)
 	if uniqueViolation(err) {
 		return meta.ErrExists
 	}
@@ -136,7 +165,7 @@ func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit st
 func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 	var r meta.Repo
 	var created int64
-	err := s.readOne(ctx, "read repo", []any{&r.Path, &r.Name, &r.Owner, &created}, `SELECT path, name, owner, created_at FROM repos WHERE path = ?`, path)
+	err := s.readOne(ctx, "read repo", []any{&r.Path, &r.Name, &r.Owner, &created, &r.Home}, `SELECT path, name, owner, created_at, COALESCE(home, '') FROM repos WHERE path = ?`, path)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.Repo{}, s.lostOr(ctx, "native:"+path, func() error { return meta.ErrNotFound })
 	}
@@ -161,14 +190,14 @@ func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
 	var out []meta.Repo
 	created, path, n := int64(MaxInt), "", s.page(2000)
 	for {
-		rows, err := s.read(ctx, "list repos", `SELECT path, name, owner, created_at FROM repos
+		rows, err := s.read(ctx, "list repos", `SELECT path, name, owner, created_at, COALESCE(home, '') FROM repos
 			WHERE created_at < ?1 OR (created_at = ?1 AND path < ?2) ORDER BY created_at DESC, path DESC LIMIT ?3`, created, path, n)
 		if err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
 			var r meta.Repo
-			if err := row.Scan(&r.Path, &r.Name, &r.Owner, &created); err != nil {
+			if err := row.Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home); err != nil {
 				return nil, fmt.Errorf("d1: list repos: %w", err)
 			}
 			path = r.Path

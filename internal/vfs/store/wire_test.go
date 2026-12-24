@@ -120,6 +120,44 @@ func TestHTTPStoreSpeaksTheStoreWire(t *testing.T) {
 	}
 }
 
+type countedCalls struct{ n atomic.Int64 }
+
+func (c *countedCalls) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.n.Add(1)
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// TestARefWriteOfARepoWithAHomeElsewhereIsRefusedOnce: the refusal is no lost compare, so nothing may send it again.
+func TestARefWriteOfARepoWithAHomeElsewhereIsRefusedOnce(t *testing.T) {
+	t.Parallel()
+	srv := testserver.Start(t, testserver.InMemory(), testserver.WithHomes("east"))
+	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
+	path := "repo_" + strings.Repeat("a", 26)
+	if err := op.PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: "native:" + path}); err != nil {
+		t.Fatal(err)
+	}
+	calls := &countedCalls{}
+	st := &store.HTTPStore{BaseURL: srv.URL, Grant: client.StaticGrant(srv.NodeGrant(t, "w1", 1, "native:"+path)), Client: &http.Client{Transport: calls}}
+	for name, fn := range map[string]func() error{
+		"create": func() error { _, err := st.SwapRef(t.Context(), "main", 0, strings.Repeat("1", 40)); return err },
+		"swap":   func() error { _, err := st.SwapRef(t.Context(), "main", 1, strings.Repeat("1", 40)); return err },
+		"delete": func() error { return st.DeleteRef(t.Context(), "main", 1) },
+		"read":   func() error { _, err := st.Ref(t.Context(), "main"); return err },
+	} {
+		before := calls.n.Load()
+		err := fn()
+		if !errors.Is(err, client.ErrHomeElsewhere) || errors.Is(err, client.ErrGenerationConflict) {
+			t.Errorf("%s = %v, want ErrHomeElsewhere", name, err)
+		}
+		if n := calls.n.Load() - before; n != 1 {
+			t.Errorf("%s made %d calls, want 1", name, n)
+		}
+	}
+}
+
 // TestHTTPStoreBlobTransfersIgnoreTheTimeoutOfTheClient: a transfer of a large blob takes as long as its size, so a
 // timeout of the HTTP client that fails every other call must not cut it.
 func TestHTTPStoreBlobTransfersIgnoreTheTimeoutOfTheClient(t *testing.T) {

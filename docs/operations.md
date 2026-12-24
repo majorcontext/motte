@@ -2,7 +2,7 @@
 
 ## Create a repository
 
-`motte repo create [--owner OWNER] NAME` creates a native repository and prints its path. The default owner is `operator`.
+`motte repo create [--owner OWNER] NAME` creates a native repository and prints its path. The default owner is `operator`. With `--path PATH` the repository gets that path, and a repeat with the same values changes nothing.
 
 A control plane that claims workspaces on a repository sends an owner in each claim. The claim fails with `vcs_repo_forbidden` when the owner of the repository row is another one. So create a repository that a control plane uses with `--owner` set to the owner that the control plane sends, for example `motte repo create --owner owner_operator NAME`.
 
@@ -13,6 +13,20 @@ The release that adds the key registry and the audit trail runs beside the relea
 To upgrade: replace every replica first. Then register device keys, and only then let a control plane send `merge` grants with `on_behalf`. Issue no per-user token during the upgrade.
 
 To roll back: stop the callers that send `on_behalf` or use registered keys, and wait until no land is queued, because an older leader ends a queued land without its audit row. Issue no per-user token while the older release runs. The registry and the audit rows stay, and the next upgrade reads them.
+
+## Repository homes: upgrade and rollback
+
+A repository can have its home, the server that owns its refs, on another motte server (`docs/architecture.md`, section Home of a repository). In this release a server only records the home and refuses the refs, the lands and the git routes of such a repository. It does not call the home yet.
+
+To upgrade: replace every replica first. Then set `MOTTE_HOMES`, and only then create the first repository with a home:
+
+```
+motte repo create --owner OWNER --path PATH --home SERVER --no-rollback NAME
+```
+
+This create is the point of no return, so the command needs `--no-rollback`. The release before this one ignores the home: a replica of it would act as the home, and would move refs of the repository that the real home never sees.
+
+To roll back before the first repository with a home: remove `MOTTE_HOMES`, then replace the replicas. The empty column stays and the older release ignores it. After the first repository with a home, do not roll back below this release. `GET /v1/repos` shows `home` on each repository that has one.
 
 ## Benchmarking on a host
 

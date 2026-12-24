@@ -848,6 +848,17 @@ fn refs_create_read_list_swap_and_delete_through_the_daemon() {
         .insert("swapref".into(), "vcs_claim_lost".into());
     let lost = c.swap_ref("heads/new", 0, &b, false);
     assert!(matches!(lost, Err(e) if e.is(&Code::ClaimLost)));
+
+    d.state
+        .lock()
+        .unwrap()
+        .failing
+        .insert("swapref".into(), "vcs_home_elsewhere".into());
+    let elsewhere = c.swap_ref("heads/new", 0, &b, false);
+    assert!(
+        matches!(&elsewhere, Err(e) if e.is(&Code::Other("vcs_home_elsewhere".into()))),
+        "{elsewhere:?}"
+    );
 }
 
 #[test]

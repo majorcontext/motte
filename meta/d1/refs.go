@@ -12,11 +12,16 @@ import (
 
 func (s *Store) Ref(ctx context.Context, repo, name string) (meta.Ref, error) {
 	r := meta.Ref{Name: name}
-	err := s.readOne(ctx, "read ref", []any{&r.Commit, &r.Generation}, `SELECT commit_sha, generation FROM refs WHERE repo = ? AND name = ?`, repo, name)
-	if errors.Is(err, sql.ErrNoRows) {
+	var home string
+	switch err := s.readOne(ctx, "read ref", []any{&r.Commit, &r.Generation, &home}, sqlcore.RefQuery, repo, name); {
+	case err != nil:
+		return meta.Ref{}, err
+	case home != "":
+		return meta.Ref{}, &meta.HomeElsewhere{Home: home}
+	case r.Generation == 0:
 		return meta.Ref{}, meta.ErrNotFound
 	}
-	return r, err
+	return r, nil
 }
 
 // Refs lists in pages by name.
@@ -24,14 +29,18 @@ func (s *Store) Refs(ctx context.Context, repo string) ([]meta.Ref, error) {
 	var out []meta.Ref
 	after, n := "", s.page(2000)
 	for {
-		rows, err := s.read(ctx, "list refs", `SELECT name, commit_sha, generation FROM refs WHERE repo = ? AND name > ? ORDER BY name LIMIT ?`, repo, after, n)
+		rows, err := s.read(ctx, "list refs", sqlcore.RefsQuery+` ORDER BY name LIMIT ?3`, repo, after, n)
 		if err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
 			var r meta.Ref
-			if err := row.Scan(&r.Name, &r.Commit, &r.Generation); err != nil {
+			var home string
+			if err := row.Scan(&r.Name, &r.Commit, &r.Generation, &home); err != nil {
 				return nil, fmt.Errorf("d1: list refs: %w", err)
+			}
+			if home != "" {
+				return nil, &meta.HomeElsewhere{Home: home}
 			}
 			after = r.Name
 			out = append(out, r)
@@ -46,8 +55,8 @@ func (s *Store) Refs(ctx context.Context, repo string) ([]meta.Ref, error) {
 type writer struct{ fence, kind string }
 
 var (
-	nodeWriter  = writer{fence: sqlcore.FenceHolds, kind: meta.WriterNode}
-	mergeWriter = writer{fence: sqlcore.NotDeletedRepo3, kind: meta.WriterMerge}
+	nodeWriter  = writer{fence: sqlcore.FenceHolds + ` AND ` + sqlcore.HomeOf("?3") + ` IS NULL`, kind: meta.WriterNode}
+	mergeWriter = writer{fence: sqlcore.OwnsRefs("?3"), kind: meta.WriterMerge}
 )
 
 func (s *Store) SwapRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
@@ -114,7 +123,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, err
 	}
-	return meta.Ref{}, s.lostOr(ctx, repo, func() error {
+	return meta.Ref{}, s.refsLostOr(ctx, repo, func() error {
 		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
 	})
 }
@@ -140,7 +149,7 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 		return err
 	}
 	if res[len(res)-1].Changes == 0 {
-		return s.lostOr(ctx, repo, func() error {
+		return s.refsLostOr(ctx, repo, func() error {
 			return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
 		})
 	}
@@ -168,7 +177,7 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 	part := meta.Partition(repo, name)
 	args := []any{repo, name, old, new, micros(), kind, part}
 	seq := sqlcore.NextSeq("?7")
-	alive := sqlcore.NotDeleted("?1")
+	alive := sqlcore.OwnsRefs("?1")
 	var event, write string
 	switch {
 	case new == "":
@@ -205,7 +214,7 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, err
 	}
-	return meta.Ref{}, s.lostOr(ctx, repo, func() error { return sqlcore.RefConflict(ctx, s.probe(), repo, name) })
+	return meta.Ref{}, s.refsLostOr(ctx, repo, func() error { return sqlcore.RefConflict(ctx, s.probe(), repo, name) })
 }
 
 // refAuditStmt stores the audit entry of a ref write, only when the event insert just before it changed a row.

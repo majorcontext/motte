@@ -755,6 +755,12 @@ func (c *Client) CreateRepoWithID(ctx context.Context, id, name, owner string) (
 	return out.Path, err
 }
 
+// PutRepo creates the repository with the path, or finds it with the same values. With a home it creates no ref, because
+// the server that home names owns them. A path with other values is ErrGenerationConflict.
+func (c *Client) PutRepo(ctx context.Context, path string, r api.PutRepoRequest) error {
+	return c.do(ctx, http.MethodPut, "/v1/repos"+segs(path), r, nil)
+}
+
 // DeleteRepo starts the delete of a repository, or reports on it. It returns true when the delete has finished
 // (204) and false while it goes on (202). A path that never named a repository is ErrNotFound.
 func (c *Client) DeleteRepo(ctx context.Context, path string) (bool, error) {

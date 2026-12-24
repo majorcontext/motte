@@ -2,13 +2,16 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
+	"strings"
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/refname"
+	"go.majorcontext.com/motte/internal/repos"
 	"go.majorcontext.com/motte/internal/store"
 	"go.majorcontext.com/motte/meta"
 )
@@ -67,12 +70,15 @@ func (s *Server) moveRef(ctx context.Context, c call, w refWrite) (meta.Ref, err
 	if scope == grant.ScopeMerge && !c.claims.MovesRef(w.Name) {
 		return meta.Ref{}, errRefNotGranted
 	}
-	if err := s.refProtected(ctx, scope, repo, w.Name); err != nil {
+	if err := c.ownsRefs(); err != nil {
 		return meta.Ref{}, err
+	}
+	if err := s.refProtected(ctx, scope, repo, w.Name); err != nil {
+		return meta.Ref{}, s.homeBefore(ctx, repo, err)
 	}
 	if target := drainTarget(w); target != "" {
 		if err := s.drainBefore(ctx, repo, target); err != nil {
-			return meta.Ref{}, err
+			return meta.Ref{}, s.homeBefore(ctx, repo, err)
 		}
 	}
 	var num meta.Numbering
@@ -86,6 +92,19 @@ func (s *Server) moveRef(ctx context.Context, c call, w refWrite) (meta.Ref, err
 	ref, err := s.writeRef(ctx, c, w, num)
 	endSwap(err)
 	return ref, err
+}
+
+// homeBefore puts the refusal of a repository with a home elsewhere before err, the failure of a step that runs before
+// the unit of a ref write. A node call has read no repository row, and one on each write would cost a round trip.
+func (s *Server) homeBefore(ctx context.Context, repo string, err error) error {
+	path, native := strings.CutPrefix(repo, repos.Prefix+":")
+	if !native {
+		return err
+	}
+	if row, rowErr := s.index.Repo(ctx, path); rowErr == nil && row.Home != "" {
+		return &meta.HomeElsewhere{Home: row.Home}
+	}
+	return err
 }
 
 func (s *Server) writeRef(ctx context.Context, c call, w refWrite, num meta.Numbering) (meta.Ref, error) {
@@ -152,6 +171,15 @@ func (s *Server) setProtectedRefs(w http.ResponseWriter, r *http.Request, _ call
 func (s *Server) getProtectedRefs(w http.ResponseWriter, r *http.Request, _ call) error {
 	if _, err := store.ParseRepo(r.PathValue("repo")); err != nil {
 		return errBody
+	}
+	if path, native := strings.CutPrefix(r.PathValue("repo"), repos.Prefix+":"); native {
+		row, err := s.index.Repo(r.Context(), path)
+		if err != nil && !errors.Is(err, meta.ErrNotFound) {
+			return err
+		}
+		if row.Home != "" {
+			return &meta.HomeElsewhere{Home: row.Home}
+		}
 	}
 	return s.writePatterns(w, r)
 }

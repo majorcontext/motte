@@ -31,6 +31,9 @@ func (s *Server) registerPositions(mux *http.ServeMux) {
 // positionState reads the numbered ref of a lookup. A ref that is absent or that no pattern matches is not found.
 // behind is set while the top of the ref is not its tip, so a commit with no row may still get one.
 func (s *Server) positionState(ctx context.Context, c call, ref string) (behind bool, err error) {
+	if err := c.ownsRefs(); err != nil {
+		return false, err
+	}
 	repo := c.claims.Repo
 	if numbered, err := s.numberedRef(ctx, repo, ref); err != nil || !numbered {
 		if err == nil {

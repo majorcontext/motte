@@ -31,6 +31,7 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	var opConflict *meta.OpHeadsConflict
 	var markConflict *meta.HistoryMarkConflict
 	var badRequest gitproto.RequestError
+	var elsewhere *meta.HomeElsewhere
 	switch {
 	case clientCanceled(r, err):
 		s.logger.InfoContext(r.Context(), "request canceled by the client", "route", r.Pattern)
@@ -43,6 +44,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeLayerIncomplete, "the tree names an object that the store lacks", nil)
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, meta.ErrNotFound):
 		s.writeError(w, api.CodeNotFound, "not found", nil)
+	case errors.As(err, &elsewhere):
+		s.writeError(w, api.CodeHomeElsewhere, elsewhereMessage(elsewhere), map[string]any{"home": elsewhere.Home})
 	case errors.Is(err, meta.ErrLandPending):
 		s.writeError(w, api.CodeLandPending, "the land has no result yet", nil)
 	case errors.Is(err, store.ErrNoPath):
@@ -67,6 +70,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeBusy, "the repository has too many writes at once; try again", nil)
 	case errors.Is(err, errIDDeleted):
 		s.writeError(w, api.CodeRepoDeleted, "the repository id was used by a repository that is deleted", nil)
+	case errors.Is(err, errRepoDiffers):
+		s.writeError(w, api.CodeGenerationConflict, "the repository at the path has another name, owner or home", nil)
 	case errors.Is(err, smallstore.ErrFull):
 		w.Header().Set("Retry-After", retryAfterBusy)
 		s.writeError(w, api.CodeSmallFull, "the small commit quota is full", nil)
@@ -130,6 +135,10 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.logger.ErrorContext(r.Context(), "request failed", "route", r.Pattern, "error", logSafe(err))
 		s.writeError(w, api.CodeInternal, "internal error", nil)
 	}
+}
+
+func elsewhereMessage(e *meta.HomeElsewhere) string {
+	return fmt.Sprintf("the home of the repository is the server %q: use its refs, lands and git routes on that server", e.Home)
 }
 
 func (s *Server) streamError(r *http.Request, err error) api.Error {
@@ -223,6 +232,9 @@ func ownerError(row meta.Repo, err error, owner string) error {
 	}
 	return err
 }
+
+// errRepoDiffers is the answer to a create at a path whose repository has other values.
+var errRepoDiffers = errors.New("server: repository differs")
 
 // errIDDeleted is the answer to a create whose id names a deleted repository.
 var errIDDeleted = errors.New("server: repository deleted")

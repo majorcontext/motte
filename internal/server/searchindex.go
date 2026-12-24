@@ -210,7 +210,8 @@ func (d damageStream) Next(ctx context.Context) ([]search.Candidate, error) {
 func (s *Server) askSearchJob(ctx context.Context, repo store.Repo, commit gitpack.SHA) (bool, error) {
 	for _, name := range s.searchRefs() {
 		ref, err := s.index.Ref(ctx, repo.String(), name)
-		if errors.Is(err, meta.ErrNotFound) {
+		var elsewhere *meta.HomeElsewhere
+		if errors.Is(err, meta.ErrNotFound) || errors.As(err, &elsewhere) {
 			continue
 		}
 		if err != nil {

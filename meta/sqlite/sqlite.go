@@ -169,12 +169,15 @@ func uniqueViolation(err error) bool {
 func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit string) error {
 	now := micros()
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `INSERT INTO repos (path, name, owner, created_at) SELECT ?1, ?2, ?3, ?4 WHERE `+sqlcore.NotDeleted("?5"), r.Path, r.Name, r.Owner, now, repoText)
+		res, err := tx.ExecContext(ctx, `INSERT INTO repos (path, name, owner, created_at, home) SELECT ?1, ?2, ?3, ?4, NULLIF(?6, '') WHERE `+sqlcore.NotDeleted("?5"), r.Path, r.Name, r.Owner, now, repoText, r.Home)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return meta.ErrRepoDeleted
+		}
+		if r.Home != "" {
+			return nil
 		}
 		if _, err := tx.ExecContext(ctx, sqlcore.BumpGeneration); err != nil {
 			return err
@@ -201,7 +204,7 @@ func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit st
 func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 	var r meta.Repo
 	var created int64
-	err := s.db.QueryRowContext(ctx, `SELECT path, name, owner, created_at FROM repos WHERE path = ?`, path).Scan(&r.Path, &r.Name, &r.Owner, &created)
+	err := s.db.QueryRowContext(ctx, `SELECT path, name, owner, created_at, COALESCE(home, '') FROM repos WHERE path = ?`, path).Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.Repo{}, s.lostOr(ctx, "native:"+path, func() error { return meta.ErrNotFound })
 	}
@@ -213,7 +216,7 @@ func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 }
 
 func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT path, name, owner, created_at FROM repos ORDER BY created_at DESC, path DESC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT path, name, owner, created_at, COALESCE(home, '') FROM repos ORDER BY created_at DESC, path DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list repos: %w", err)
 	}
@@ -222,7 +225,7 @@ func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
 	for rows.Next() {
 		var r meta.Repo
 		var created int64
-		if err := rows.Scan(&r.Path, &r.Name, &r.Owner, &created); err != nil {
+		if err := rows.Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home); err != nil {
 			return nil, fmt.Errorf("sqlite: list repos: %w", err)
 		}
 		r.CreatedAt = time.UnixMicro(created).UTC()
@@ -503,18 +506,22 @@ func (s *Store) ManifestRepos(ctx context.Context) ([]string, error) {
 
 func (s *Store) Ref(ctx context.Context, repo, name string) (meta.Ref, error) {
 	r := meta.Ref{Name: name}
-	err := s.db.QueryRowContext(ctx, `SELECT commit_sha, generation FROM refs WHERE repo = ? AND name = ?`, repo, name).Scan(&r.Commit, &r.Generation)
-	if errors.Is(err, sql.ErrNoRows) {
-		return meta.Ref{}, meta.ErrNotFound
-	}
+	var home string
+	err := s.db.QueryRowContext(ctx, sqlcore.RefQuery, repo, name).Scan(&r.Commit, &r.Generation, &home)
 	if err != nil {
 		return meta.Ref{}, fmt.Errorf("sqlite: read ref: %w", err)
+	}
+	if home != "" {
+		return meta.Ref{}, &meta.HomeElsewhere{Home: home}
+	}
+	if r.Generation == 0 {
+		return meta.Ref{}, meta.ErrNotFound
 	}
 	return r, nil
 }
 
 func (s *Store) Refs(ctx context.Context, repo string) ([]meta.Ref, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, commit_sha, generation FROM refs WHERE repo = ? ORDER BY name`, repo)
+	rows, err := s.db.QueryContext(ctx, sqlcore.RefsQuery+` ORDER BY name`, repo, "")
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list refs: %w", err)
 	}
@@ -522,8 +529,12 @@ func (s *Store) Refs(ctx context.Context, repo string) ([]meta.Ref, error) {
 	var out []meta.Ref
 	for rows.Next() {
 		var r meta.Ref
-		if err := rows.Scan(&r.Name, &r.Commit, &r.Generation); err != nil {
+		var home string
+		if err := rows.Scan(&r.Name, &r.Commit, &r.Generation, &home); err != nil {
 			return nil, fmt.Errorf("sqlite: list refs: %w", err)
+		}
+		if home != "" {
+			return nil, &meta.HomeElsewhere{Home: home}
 		}
 		out = append(out, r)
 	}
@@ -537,8 +548,8 @@ func (s *Store) Refs(ctx context.Context, repo string) ([]meta.Ref, error) {
 type writer struct{ fence, kind string }
 
 var (
-	nodeWriter  = writer{fence: sqlcore.FenceHolds, kind: meta.WriterNode}
-	mergeWriter = writer{fence: sqlcore.NotDeletedRepo3, kind: meta.WriterMerge}
+	nodeWriter  = writer{fence: sqlcore.FenceHolds + ` AND ` + sqlcore.HomeOf("?3") + ` IS NULL`, kind: meta.WriterNode}
+	mergeWriter = writer{fence: sqlcore.OwnsRefs("?3"), kind: meta.WriterMerge}
 )
 
 func (s *Store) SwapRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
@@ -620,7 +631,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, fmt.Errorf("sqlite: swap ref: %w", err)
 	}
-	return meta.Ref{}, s.lostOr(ctx, repo, func() error {
+	return meta.Ref{}, s.refsLostOr(ctx, repo, func() error {
 		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
 	})
 }
@@ -660,7 +671,7 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 	if !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("sqlite: delete ref: %w", err)
 	}
-	return s.lostOr(ctx, repo, func() error {
+	return s.refsLostOr(ctx, repo, func() error {
 		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
 	})
 }
@@ -677,7 +688,7 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 		}
 		const insert = `INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at) `
 		seq := sqlcore.NextSeq("?7")
-		alive := sqlcore.NotDeleted("?1")
+		alive := sqlcore.OwnsRefs("?1")
 		var event, write string
 		switch {
 		case new == "":
@@ -717,7 +728,7 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 	if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, fmt.Errorf("sqlite: update ref: %w", err)
 	}
-	return meta.Ref{}, s.lostOr(ctx, repo, func() error { return sqlcore.RefConflict(ctx, s.probe(), repo, name) })
+	return meta.Ref{}, s.refsLostOr(ctx, repo, func() error { return sqlcore.RefConflict(ctx, s.probe(), repo, name) })
 }
 
 func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo string, l meta.Layer) (meta.Layer, error) {

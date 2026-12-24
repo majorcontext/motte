@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +16,7 @@ import (
 	"go.majorcontext.com/motte/identity"
 	"go.majorcontext.com/motte/identity/oidc"
 	"go.majorcontext.com/motte/internal/bucket/s3"
+	"go.majorcontext.com/motte/internal/server"
 	"go.majorcontext.com/motte/internal/store"
 	"go.majorcontext.com/motte/search/trigram"
 	"go.majorcontext.com/motte/signing"
@@ -45,6 +49,7 @@ type config struct {
 	bucket       string
 	s3           s3.Options
 	keys         []grant.Key
+	homes        map[string]server.Home
 	otlp         bool
 	importBound  bool
 	retention    time.Duration
@@ -95,6 +100,7 @@ type config struct {
 //	MOTTE_S3_REGION     s3 only: bucket region, default from the AWS SDK chain
 //	MOTTE_S3_PATH_STYLE optional, s3 only: true or false, default false
 //	MOTTE_TRUSTED_KEYS  JSON list of {"kid","key","scopes"}; key is the base64 raw ML-DSA-65 public key (1952 bytes)
+//	MOTTE_HOMES         optional; JSON object from a server name to {"url","kid","key_file"}; the servers that may own the refs of a repository
 //	MOTTE_OIDC_ISSUER   optional; enables OIDC identities on the git routes: the exact iss claim
 //	MOTTE_OIDC_AUDIENCE the aud claim; required with the issuer
 //	MOTTE_OIDC_RULES    JSON list of {"principals","repos","scope"}; scope is read or write, or admin with no repos; required with the issuer
@@ -302,6 +308,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 		return config{}, err
 	}
 	c.keys = keys
+	if c.homes, err = parseHomes(getenv("MOTTE_HOMES")); err != nil {
+		return config{}, err
+	}
 	if c.oidc, c.oidcRules, err = loadOIDC(getenv); err != nil {
 		return config{}, err
 	}
@@ -405,6 +414,46 @@ func loadOIDC(getenv func(string) string) (*oidc.Config, identity.Rules, error) 
 		return nil, nil, err
 	}
 	return cfg, rules, nil
+}
+
+var homeName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
+
+func parseHomes(text string) (map[string]server.Home, error) {
+	if text == "" {
+		return nil, nil
+	}
+	var raw map[string]struct {
+		URL     string `json:"url"`
+		Kid     string `json:"kid"`
+		KeyFile string `json:"key_file"`
+	}
+	if err := json.Unmarshal([]byte(text), &raw); err != nil {
+		return nil, errors.New("MOTTE_HOMES must be a JSON object from a server name to url, kid and key_file")
+	}
+	homes := make(map[string]server.Home, len(raw))
+	for name, h := range raw {
+		if !homeName.MatchString(name) || h.Kid == "" {
+			return nil, fmt.Errorf("MOTTE_HOMES entry %q needs a name of at most 32 lowercase letters, digits and inner hyphens, and a kid", name)
+		}
+		if !homeURL(h.URL) {
+			return nil, fmt.Errorf("MOTTE_HOMES entry %q needs an https url, or an http url of a loopback address, with no user, query or fragment", name)
+		}
+		signer, err := loadSigner(h.KeyFile, h.Kid)
+		if err != nil {
+			return nil, fmt.Errorf("MOTTE_HOMES entry %q: %w", name, err)
+		}
+		homes[name] = server.Home{URL: h.URL, Signer: signer}
+	}
+	return homes, nil
+}
+
+func homeURL(text string) bool {
+	u, err := url.Parse(text)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return u.Scheme == "https" || u.Scheme == "http" && ip != nil && ip.IsLoopback()
 }
 
 func parseKeys(text string) ([]grant.Key, error) {

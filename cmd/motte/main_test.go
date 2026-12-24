@@ -52,6 +52,30 @@ func TestRepoCreatePrintsThePathOfANewRepository(t *testing.T) {
 	}
 }
 
+func TestRepoCreateWithAHomeNeedsTheRollbackRuleAccepted(t *testing.T) {
+	t.Parallel()
+	ts := testserver.Start(t, testserver.InMemory(), testserver.WithHomes("east"))
+	env := map[string]string{"MOTTE_URL": ts.URL, "MOTTE_TOKEN": ts.OperatorGrant(t)}
+	path := "repo_" + strings.Repeat("a", 26)
+	for _, c := range []struct {
+		args []string
+		code int
+		out  string
+	}{
+		{[]string{"--home", "east", "--no-rollback", "w"}, 2, "usage"},
+		{[]string{"--path", path, "--no-rollback", "w"}, 2, "usage"},
+		{[]string{"--path", path, "--home", "east", "w"}, 2, "no replica may run an older release"},
+		{[]string{"--path", path, "--home", "west", "--no-rollback", "w"}, 1, "invalid_body"},
+		{[]string{"--path", path, "--home", "east", "--no-rollback", "w"}, 0, path + "\n"},
+		{[]string{"--path", path, "w"}, 1, "vcs_generation_conflict"},
+	} {
+		var out bytes.Buffer
+		if code := runRepo(t.Context(), append([]string{"create"}, c.args...), func(k string) string { return env[k] }, &out, &out); code != c.code || !strings.Contains(out.String(), c.out) {
+			t.Errorf("create %v: exit %d, %q, want %d and %q", c.args, code, out.String(), c.code, c.out)
+		}
+	}
+}
+
 func TestRepoDeleteWaitRepeatsUntilTheDeleteHasFinished(t *testing.T) {
 	t.Parallel()
 	var calls atomic.Int32

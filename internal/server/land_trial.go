@@ -21,6 +21,9 @@ func (s *Server) landTrial(w http.ResponseWriter, r *http.Request, c call) error
 	if r.PathValue("repo") != c.claims.Repo {
 		return errForbidden
 	}
+	if err := c.ownsRefs(); err != nil {
+		return err
+	}
 	if !lowerHex(req.Tip, 40, 40) || len(req.Changes) == 0 || len(req.Changes) > s.lands.MaxBatch {
 		return errBody
 	}

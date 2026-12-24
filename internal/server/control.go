@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ func (s *Server) registerControlPlane(mux *http.ServeMux) {
 		return c, err
 	})
 	s.handle(mux, "GET /v1/repos/{path}", s.getRepo, grant.ScopeOperator)
+	s.handle(mux, "PUT /v1/repos/{path}", s.putRepo, grant.ScopeOperator)
 	s.handle(mux, "DELETE /v1/repos/{path}", s.deleteRepo, grant.ScopeOperator)
 	s.handle(mux, "PUT /v1/workspaces/{id}/claim", s.claim, grant.ScopeOperator)
 	s.handle(mux, "POST /v1/workspaces/{id}/flush", s.flush, grant.ScopeOperator)
@@ -41,7 +43,7 @@ func (s *Server) registerControlPlane(mux *http.ServeMux) {
 }
 
 func repoView(r meta.Repo) api.Repo {
-	return api.Repo{Repo: repos.Prefix + ":" + r.Path, Path: r.Path, Name: r.Name, Owner: r.Owner, CreatedAt: r.CreatedAt.UTC().Format(time.RFC3339)}
+	return api.Repo{Repo: repos.Prefix + ":" + r.Path, Path: r.Path, Name: r.Name, Owner: r.Owner, CreatedAt: r.CreatedAt.UTC().Format(time.RFC3339), Home: r.Home}
 }
 
 func (s *Server) createRepo(w http.ResponseWriter, r *http.Request, _ call) error {
@@ -61,7 +63,7 @@ func (s *Server) createRepo(w http.ResponseWriter, r *http.Request, _ call) erro
 		path = repos.PathOf(req.ID)
 		switch row, err := s.index.Repo(r.Context(), path); {
 		case err == nil:
-			if row.Name != name || row.Owner != req.Owner {
+			if row.Name != name || row.Owner != req.Owner || row.Home != "" {
 				return errBody
 			}
 			s.writeJSON(w, http.StatusCreated, api.CreateRepoResponse{Path: path})
@@ -72,14 +74,7 @@ func (s *Server) createRepo(w http.ResponseWriter, r *http.Request, _ call) erro
 			return err
 		}
 	}
-	names, err := s.objects.PutObjects(r.Context(), store.Repo{Prefix: repos.Prefix, Path: path}, repos.RootObjects(s.now()))
-	if err != nil {
-		if req.ID != "" && errors.Is(err, meta.ErrRepoDeleted) {
-			return errIDDeleted
-		}
-		return err
-	}
-	if err := s.index.CreateRepo(r.Context(), meta.Repo{Path: path, Name: name, Owner: req.Owner}, repos.Text(path), names[1].String()); err != nil {
+	if err := s.newRepo(r.Context(), meta.Repo{Path: path, Name: name, Owner: req.Owner}); err != nil {
 		if errors.Is(err, meta.ErrRepoDeleted) {
 			return errIDDeleted
 		}
@@ -88,7 +83,6 @@ func (s *Server) createRepo(w http.ResponseWriter, r *http.Request, _ call) erro
 		}
 		return s.createRepoAgain(w, r, path, name, req.Owner)
 	}
-	s.notify()
 	s.writeJSON(w, http.StatusCreated, api.CreateRepoResponse{Path: path})
 	return nil
 }
@@ -102,10 +96,66 @@ func (s *Server) createRepoAgain(w http.ResponseWriter, r *http.Request, path, n
 	if err != nil {
 		return err
 	}
-	if row.Name != name || row.Owner != owner {
+	if row.Name != name || row.Owner != owner || row.Home != "" {
 		return errBody
 	}
 	s.writeJSON(w, http.StatusCreated, api.CreateRepoResponse{Path: path})
+	return nil
+}
+
+var repoPath = regexp.MustCompile(`^repo_[0-9A-Za-z]{26}$`)
+
+func (s *Server) putRepo(w http.ResponseWriter, r *http.Request, _ call) error {
+	var req api.PutRepoRequest
+	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+		return err
+	}
+	path := r.PathValue("path")
+	name, err := repos.ValidName(req.Name)
+	if err != nil || len(req.Owner) == 0 || len(req.Owner) > 256 || !repoPath.MatchString(path) {
+		return errBody
+	}
+	if _, known := s.homes[req.Home]; req.Home != "" && !known {
+		return errBody
+	}
+	want := meta.Repo{Path: path, Name: name, Owner: req.Owner, Home: req.Home}
+	err = s.requireRepo(r.Context(), want)
+	if errors.Is(err, meta.ErrNotFound) && !errors.Is(err, meta.ErrRepoDeleted) {
+		if err = s.newRepo(r.Context(), want); errors.Is(err, meta.ErrExists) {
+			err = s.requireRepo(r.Context(), want)
+		}
+	}
+	if errors.Is(err, meta.ErrRepoDeleted) {
+		return errIDDeleted
+	}
+	if err != nil {
+		return err
+	}
+	s.writeJSON(w, http.StatusCreated, api.CreateRepoResponse{Path: path})
+	return nil
+}
+
+// requireRepo is errRepoDiffers when the repository at the path of want has other values.
+func (s *Server) requireRepo(ctx context.Context, want meta.Repo) error {
+	row, err := s.index.Repo(ctx, want.Path)
+	if err == nil && (row.Name != want.Name || row.Owner != want.Owner || row.Home != want.Home) {
+		return errRepoDiffers
+	}
+	return err
+}
+
+func (s *Server) newRepo(ctx context.Context, repo meta.Repo) error {
+	if repo.Home != "" {
+		return s.index.CreateRepo(ctx, repo, repos.Text(repo.Path), "")
+	}
+	names, err := s.objects.PutObjects(ctx, store.Repo{Prefix: repos.Prefix, Path: repo.Path}, repos.RootObjects(s.now()))
+	if err != nil {
+		return err
+	}
+	if err := s.index.CreateRepo(ctx, repo, repos.Text(repo.Path), names[1].String()); err != nil {
+		return err
+	}
+	s.notify()
 	return nil
 }
 

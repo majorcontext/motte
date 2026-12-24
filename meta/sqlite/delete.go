@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"go.majorcontext.com/motte/internal/meta/sqlcore"
 	"go.majorcontext.com/motte/meta"
 )
 
@@ -222,6 +223,30 @@ func (s *Store) repoDeleted(ctx context.Context, repo string) error {
 		return meta.ErrRepoDeleted
 	}
 	return nil
+}
+
+// refsRefused is the error of a repository that OwnsRefs refuses: ErrRepoDeleted or HomeElsewhere, and nil for another.
+func (s *Store) refsRefused(ctx context.Context, repo string) error {
+	var deleted bool
+	var home string
+	if err := s.db.QueryRowContext(ctx, `SELECT NOT `+sqlcore.NotDeleted("?1")+`, COALESCE(`+sqlcore.HomeOf("?1")+`, '')`, repo).Scan(&deleted, &home); err != nil {
+		return fmt.Errorf("sqlite: read home: %w", err)
+	}
+	switch {
+	case deleted:
+		return meta.ErrRepoDeleted
+	case home != "":
+		return &meta.HomeElsewhere{Home: home}
+	}
+	return nil
+}
+
+// refsLostOr is lostOr for a write with the condition OwnsRefs.
+func (s *Store) refsLostOr(ctx context.Context, repo string, lost func() error) error {
+	if err := s.refsRefused(ctx, repo); err != nil {
+		return err
+	}
+	return lost()
 }
 
 // lostOr picks ErrRepoDeleted before the error that lost computes.

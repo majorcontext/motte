@@ -31,7 +31,7 @@ type doneJSON struct {
 func (s *Store) EnqueueLand(ctx context.Context, r meta.LandRequest, now time.Time) (meta.LandItem, error) {
 	item := meta.LandItem{LandRequest: meta.LandRequest{ID: r.ID, Repo: r.Repo}}
 	var state string
-	err := s.fenced(ctx, func(tx pgx.Tx) error {
+	err := s.fencedBy(ctx, s.fenceRefs, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
 			INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at, actor) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (repo, id) DO UPDATE SET id = land_queue.id

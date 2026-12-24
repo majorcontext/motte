@@ -1,7 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -221,5 +224,50 @@ func TestNativeWritesSelectTheListedRepositories(t *testing.T) {
 	b, _ := store.ParseRepo("native:repo_b")
 	if off, _ := parseNative("off"); err != nil || !on(a) || on(b) || off != nil {
 		t.Errorf("selection of repo_a %v, of repo_b %v, off %v, %v", on(a), on(b), off != nil, err)
+	}
+}
+
+func TestParseHomesRefusesAMalformedEntry(t *testing.T) {
+	t.Parallel()
+	priv, err := signing.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pem, err := priv.PEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(key, pem, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entry := func(name, url, kid, file string) string {
+		return fmt.Sprintf(`{%q:{"url":%q,"kid":%q,"key_file":%q}}`, name, url, kid, file)
+	}
+	for text, ok := range map[string]bool{
+		"": true,
+		entry("east-1", "https://m.example", "k", key):                true,
+		entry("east", "http://127.0.0.1:8080", "k", key):              true,
+		entry("east", "http://m.example", "k", key):                   false,
+		entry("east", "http://localhost:8080", "k", key):              false,
+		entry("east", "https://u:p@m.example", "k", key):              false,
+		entry("east", "https://m.example?a=b", "k", key):              false,
+		entry("east", "", "k", key):                                   false,
+		entry("east-", "https://m.example", "k", key):                 false,
+		entry("East", "https://m.example", "k", key):                  false,
+		entry(strings.Repeat("a", 33), "https://m.example", "k", key): false,
+		entry("east", "https://m.example", "", key):                   false,
+		entry("east", "https://m.example", "k", key+"-none"):          false,
+		`[]`: false,
+	} {
+		homes, err := parseHomes(text)
+		if (err == nil) != ok {
+			t.Errorf("parseHomes(%s) = %v, want ok = %v", text, err, ok)
+		}
+		for _, h := range homes {
+			if h.Signer.Kid != "k" || h.Signer.Key == nil {
+				t.Errorf("parseHomes(%s) has the signer %+v", text, h.Signer.Kid)
+			}
+		}
 	}
 }

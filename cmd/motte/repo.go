@@ -71,7 +71,12 @@ func newClient(getenv func(string) string, stderr io.Writer, usage string) (*cli
 // repoPollEvery is the wait between the calls of `motte repo delete --wait`.
 const repoPollEvery = 2 * time.Second
 
-// runRepo is `motte repo create [--owner OWNER] NAME` and `motte repo delete [--wait] REPO`. It returns the exit code.
+// noRollback is the rule of docs/operations.md, section Repository homes.
+const noRollback = `motte repo create: a repository with a home needs every replica on a release that has repository homes.
+An older release would act as the home itself and move the refs of the repository here.
+After this command no replica may run an older release. Check the replicas, then repeat the command with --no-rollback.`
+
+// runRepo is `motte repo create [--owner OWNER] [--path PATH [--home SERVER --no-rollback]] NAME` and `motte repo delete [--wait] REPO`. It returns the exit code.
 func runRepo(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "delete" {
 		return runRepoDelete(ctx, args[1:], getenv, stdout, stderr, clock.Real())
@@ -79,16 +84,28 @@ func runRepo(ctx context.Context, args []string, getenv func(string) string, std
 	fs := flag.NewFlagSet("repo create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	owner := fs.String("owner", "operator", "owner of the repository")
-	const usage = "motte repo create [--owner OWNER] NAME"
-	if len(args) < 1 || args[0] != "create" || fs.Parse(args[1:]) != nil || fs.NArg() != 1 {
+	at := fs.String("path", "", "create the repository at this path")
+	home := fs.String("home", "", "name of the server that owns the refs, from MOTTE_HOMES of the service")
+	accepted := fs.Bool("no-rollback", false, "accept that no replica may run a release without repository homes from now on")
+	const usage = "motte repo create [--owner OWNER] [--path PATH [--home SERVER --no-rollback]] NAME"
+	if len(args) < 1 || args[0] != "create" || fs.Parse(args[1:]) != nil || fs.NArg() != 1 || *home != "" && *at == "" || *home == "" && *accepted {
 		fmt.Fprintln(stderr, "usage: "+usage)
+		return 2
+	}
+	if *home != "" && !*accepted {
+		fmt.Fprintln(stderr, noRollback)
 		return 2
 	}
 	c, code := newClient(getenv, stderr, usage)
 	if c == nil {
 		return code
 	}
-	path, err := c.CreateRepo(ctx, fs.Arg(0), *owner)
+	path, err := *at, error(nil)
+	if path == "" {
+		path, err = c.CreateRepo(ctx, fs.Arg(0), *owner)
+	} else {
+		err = c.PutRepo(ctx, path, api.PutRepoRequest{Name: fs.Arg(0), Owner: *owner, Home: *home})
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "motte repo create:", err)
 		return 1
