@@ -48,7 +48,7 @@ func (s *Service) PutBlob(ctx context.Context, repo Repo, sha gitpack.SHA, size 
 	}
 	pk, idx, zkey, err := s.putSolo(ctx, prefix, sha, size, r)
 	if err != nil {
-		return err
+		return s.refused(ctx, repo, err)
 	}
 	added, err := s.addPack(ctx, repo, pk, idx, nil, zkey, nil, midx.ClassLarge)
 	if err != nil || added {
@@ -68,7 +68,7 @@ func (s *Service) putSolo(ctx context.Context, prefix string, sha gitpack.SHA, s
 	pr, pw := io.Pipe()
 	done := make(chan soloPack, 1)
 	go func() {
-		sp, err := writeSolo(pw, sha, size, r)
+		sp, err := writeSolo(pw, s.names, sha, size, r)
 		_ = pw.CloseWithError(err)
 		done <- sp
 	}()
@@ -109,7 +109,7 @@ type soloPack struct {
 
 // writeSolo writes a pack of the one whole blob that r holds. It checks the size and the name of the blob before the
 // last bytes of the pack, so a reader of the pipe never gets a whole pack of a wrong blob.
-func writeSolo(w io.Writer, sha gitpack.SHA, size int64, r io.Reader) (soloPack, error) {
+func writeSolo(w io.Writer, names gitpack.Names, sha gitpack.SHA, size int64, r io.Reader) (soloPack, error) {
 	var sp soloPack
 	fail := func(err error) (soloPack, error) { return soloPack{}, err }
 	packSum := sha1.New()
@@ -127,13 +127,18 @@ func writeSolo(w io.Writer, sha gitpack.SHA, size int64, r io.Reader) (soloPack,
 		return fail(err)
 	}
 	zw, _ := zlib.NewWriterLevel(entry, zlib.BestSpeed)
-	name := sha1.New()
-	_, _ = fmt.Fprintf(name, "blob %d\x00", size)
+	name := names.Start(gitpack.Blob, size)
 	n, err := io.Copy(io.MultiWriter(zw, name), io.LimitReader(r, size+1))
 	switch {
 	case err != nil:
 		return fail(err)
-	case n != size || !bytes.Equal(name.Sum(nil), sha[:]):
+	case n != size:
+		return fail(ErrInvalid)
+	}
+	switch sum, attacked := name.CollisionResistantSum(nil); {
+	case attacked:
+		return fail(&gitpack.CollisionError{Name: sha})
+	case !bytes.Equal(sum, sha[:]):
 		return fail(ErrInvalid)
 	}
 	if err := zw.Close(); err != nil {

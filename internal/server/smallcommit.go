@@ -96,7 +96,14 @@ func (s *Server) checkSmall(r *http.Request, c call, req api.CommitSmallRequest,
 		case it.Scope == "repo" && it.Kind == store.SmallGit:
 			t := gitpack.ParseType(it.Type)
 			sha, err := gitpack.ParseSHA(it.ID)
-			if t == 0 || err != nil || sha.String() != it.ID || gitpack.Hash(t, raw) != sha {
+			if t == 0 || err != nil || sha.String() != it.ID {
+				return nil, nil, store.ErrInvalid
+			}
+			name, err := s.objects.Name(r.Context(), c.repo, gitpack.Object{Type: t, Data: raw})
+			if err != nil {
+				return nil, nil, err
+			}
+			if name != sha {
 				return nil, nil, store.ErrInvalid
 			}
 			if err := store.CheckObject(gitpack.Object{Type: t, Data: raw}); err != nil {

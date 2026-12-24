@@ -37,6 +37,7 @@ type objects interface {
 	Has(ctx context.Context, repo store.Repo, shas []gitpack.SHA) ([]bool, error)
 	Get(ctx context.Context, repo store.Repo, sha gitpack.SHA) (gitpack.Type, []byte, error)
 	PutObjects(ctx context.Context, repo store.Repo, objs []gitpack.Object) ([]gitpack.SHA, error)
+	Name(ctx context.Context, repo store.Repo, o gitpack.Object) (gitpack.SHA, error)
 	Reader(ctx context.Context, repo store.Repo) (*store.Reader, error)
 	ReceivePack(ctx context.Context, repo store.Repo, pack []byte, held func(int64) error) error
 	ImportPack(ctx context.Context, repo store.Repo, id string, idx, pack []byte) error

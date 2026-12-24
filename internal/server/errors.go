@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/gitproto"
 	"go.majorcontext.com/motte/internal/meta/smallstore"
 	"go.majorcontext.com/motte/internal/store"
@@ -32,6 +33,7 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	var markConflict *meta.HistoryMarkConflict
 	var badRequest gitproto.RequestError
 	var elsewhere *meta.HomeElsewhere
+	var attack *gitpack.CollisionError
 	switch {
 	case clientCanceled(r, err):
 		s.logger.InfoContext(r.Context(), "request canceled by the client", "route", r.Pattern)
@@ -52,6 +54,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodePathNotFound, "the commit has no file at the path", nil)
 	case errors.Is(err, store.ErrDuplicateName):
 		s.writeError(w, api.CodeObjectInvalid, "a tree names an entry twice", nil)
+	case errors.As(err, &attack):
+		s.writeError(w, api.CodeObjectInvalid, attack.Error(), map[string]any{"reason": "sha1_collision", "object": attack.Name.String()})
 	case errors.Is(err, store.ErrInvalid):
 		s.writeError(w, api.CodeObjectInvalid, "invalid object name or content", nil)
 	case errors.Is(err, store.ErrTooLarge), errors.Is(err, gitproto.ErrTooLarge):

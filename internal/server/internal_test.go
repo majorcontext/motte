@@ -19,6 +19,7 @@ import (
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/bucket/fs"
+	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/meta/postgres"
 	"go.majorcontext.com/motte/internal/pgtest"
 	"go.majorcontext.com/motte/internal/store"
@@ -257,5 +258,16 @@ func TestABusyManifestAnswers503WithRetryAfter(t *testing.T) {
 	(&Server{logger: slog.Default()}).writeErr(rec, httptest.NewRequest(http.MethodPost, "/", nil), fmt.Errorf("push: %w", store.ErrBusy))
 	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" || !strings.Contains(rec.Body.String(), string(api.CodeBusy)) {
 		t.Errorf("answer = %d %v %s; want 503 with Retry-After and %s", rec.Code, rec.Header(), rec.Body, api.CodeBusy)
+	}
+}
+
+func TestACollisionAttackAnswers400WithTheObject(t *testing.T) {
+	t.Parallel()
+	rec := httptest.NewRecorder()
+	name := gitpack.Hash(gitpack.Blob, nil)
+	(&Server{logger: slog.Default()}).writeErr(rec, httptest.NewRequest(http.MethodPost, "/", nil), fmt.Errorf("%w: %w", store.ErrInvalid, &gitpack.CollisionError{Name: name}))
+	var got api.ErrorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != 400 || got.Error.Code != api.CodeObjectInvalid || got.Error.Details["reason"] != "sha1_collision" || got.Error.Details["object"] != name.String() {
+		t.Errorf("answer = %d %s, %v, want 400 %s that names the object", rec.Code, rec.Body, err, api.CodeObjectInvalid)
 	}
 }

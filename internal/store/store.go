@@ -167,6 +167,7 @@ type Service struct {
 	sched      schedState
 	mergePacks int
 	logger     *slog.Logger
+	names      gitpack.Names
 
 	budget *semaphore.Weighted
 	hist   *historyBuilds
@@ -414,7 +415,7 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
 	preCtx, preStop := context.WithCancel(context.Background())
 	loadCtx, loadStop := context.WithCancel(context.Background())
-	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, mcache: newManifestCache(maxManifestCacheBytes), clk: clock.Real(), logger: slog.Default(), grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), hist: newHistoryBuilds(DefaultHistoryLimits), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), scache: newClockCache(maxStreamBlockBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, convertHigh: convertHigh, convertLow: convertLow, convertPart: convertPartBytes, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, warmMax: warmLayerBytes, warmSpan: warmSpanBlocks, runGap: runGapBlocks, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits, opSlots: semaphore.NewWeighted(opAnswers)}
+	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, mcache: newManifestCache(maxManifestCacheBytes), clk: clock.Real(), logger: slog.Default(), names: gitpack.NewDetector, grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, budget: semaphore.NewWeighted(MemoryBudget), hist: newHistoryBuilds(DefaultHistoryLimits), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), scache: newClockCache(maxStreamBlockBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, convertHigh: convertHigh, convertLow: convertLow, convertPart: convertPartBytes, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, warmMax: warmLayerBytes, warmSpan: warmSpanBlocks, runGap: runGapBlocks, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits, opSlots: semaphore.NewWeighted(opAnswers)}
 	for _, o := range opts {
 		o(s)
 	}
@@ -497,25 +498,18 @@ func (s *Service) GetOp(ctx context.Context, ws string, kind OpKind, id string) 
 // bucket round trip; a large put is of new objects, and the lookups would cost more than they save.
 const heldCheckMax = 64
 
-// allHeld returns the names of objs when a pack of the repo holds every one of them, so that the put writes no pack. A
+// allHeld reports whether the packs of the repo hold every one of names, so that the put writes no pack. A
 // body that a small commit holds does not count: the caller may publish a ref at the put, and a ref needs packs. A failed
 // lookup answers false, and the put writes the pack.
-func (s *Service) allHeld(ctx context.Context, repo Repo, objs []gitpack.Object) ([]gitpack.SHA, bool) {
-	if len(objs) > s.heldCheck {
-		return nil, false
-	}
-	names := make([]gitpack.SHA, len(objs))
-	for i, o := range objs {
-		names[i] = gitpack.Hash(o.Type, o.Data)
+func (s *Service) allHeld(ctx context.Context, repo Repo, names []gitpack.SHA) bool {
+	if len(names) > s.heldCheck {
+		return false
 	}
 	start := time.Now()
 	held, err := s.hasPacked(ctx, repo, names)
 	all := err == nil && !slices.Contains(held, false)
 	statsFrom(ctx).heldCheck(len(names), time.Since(start), all)
-	if !all {
-		return nil, false
-	}
-	return names, true
+	return all
 }
 
 // CheckObject is the content check that every route that stores an object makes: a known type, the size limit and, for a
@@ -530,22 +524,45 @@ func CheckObject(o gitpack.Object) error {
 	return refuseDuplicateNames(o.Type, o.Data)
 }
 
+// Name returns the name of o, whose bytes come from outside. Bytes with the mark of a SHA-1 collision attack are a
+// *gitpack.CollisionError, which is also an ErrInvalid.
+func (s *Service) Name(ctx context.Context, repo Repo, o gitpack.Object) (gitpack.SHA, error) {
+	name, err := s.names.Of(o.Type, o.Data)
+	return name, s.refused(ctx, repo, err)
+}
+
+// refused makes a *gitpack.CollisionError an ErrInvalid too and logs it with the repo. Any other error stays as it is.
+func (s *Service) refused(ctx context.Context, repo Repo, err error) error {
+	var attack *gitpack.CollisionError
+	if !errors.As(err, &attack) {
+		return err
+	}
+	s.logger.WarnContext(ctx, "object refused: SHA-1 collision attack", "repo", repo.String(), "object", attack.Name.String())
+	return fmt.Errorf("%w: %w", ErrInvalid, attack)
+}
+
 // PutObjects stores objects as one pack and returns their names in order.
 func (s *Service) PutObjects(ctx context.Context, repo Repo, objs []gitpack.Object) ([]gitpack.SHA, error) {
 	if len(objs) == 0 || len(objs) > MaxBatch {
 		return nil, ErrInvalid
 	}
 	size := 0
-	for _, o := range objs {
+	names := make([]gitpack.SHA, len(objs))
+	for i, o := range objs {
 		if err := CheckObject(o); err != nil {
 			return nil, err
 		}
+		name, err := s.Name(ctx, repo, o)
+		if err != nil {
+			return nil, err
+		}
+		names[i] = name
 		size += len(o.Data)
 	}
 	if size > MaxPackBytes {
 		return nil, ErrTooLarge
 	}
-	if names, ok := s.allHeld(ctx, repo, objs); ok {
+	if s.allHeld(ctx, repo, names) {
 		return names, nil
 	}
 	return s.storeObjects(ctx, repo, objs)
@@ -585,7 +602,7 @@ func (s *Service) ImportPack(ctx context.Context, repo Repo, id string, idx, pac
 		return ErrInvalid
 	}
 	g := importGraph{max: s.graphCap}
-	if err := p.VerifyEach(ctx, idx, pack, func(name gitpack.SHA, t gitpack.Type, data []byte) error {
+	if err := p.VerifyEach(ctx, idx, pack, s.names, func(name gitpack.SHA, t gitpack.Type, data []byte) error {
 		g.add(name, t, data)
 		return refuseDuplicateNames(t, data)
 	}); err != nil {
@@ -595,7 +612,7 @@ func (s *Service) ImportPack(ctx context.Context, repo Repo, id string, idx, pac
 		if errors.Is(err, gitpack.ErrTooLarge) {
 			return ErrTooLarge
 		}
-		return err
+		return s.refused(ctx, repo, err)
 	}
 	return s.putPack(ctx, repo, id, idx, pack, s.importGraphOf(ctx, repo, &g), packSizes(p))
 }
@@ -621,14 +638,14 @@ func (s *Service) ReceivePack(ctx context.Context, repo Repo, pack []byte, held 
 			return held(last + size)
 		})
 	}
-	objs, err := gitpack.UnpackHeld(ctx, pack, external, track)
+	objs, err := gitpack.UnpackHeld(ctx, pack, s.names, external, track)
 	switch {
 	case errors.Is(err, gitpack.ErrCorrupt), errors.Is(err, ErrNotFound):
 		return ErrInvalid
 	case errors.Is(err, gitpack.ErrTooLarge):
 		return ErrTooLarge
 	case err != nil:
-		return err
+		return s.refused(ctx, repo, err)
 	case len(objs) == 0:
 		return nil
 	}

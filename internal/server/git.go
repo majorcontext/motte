@@ -461,7 +461,10 @@ func (s *Server) storePush(ctx context.Context, c call, push gitproto.Push, held
 		return "missing pack", nil
 	}
 	err := s.objects.ReceivePack(ctx, c.repo, push.Pack, held)
+	var attack *gitpack.CollisionError
 	switch {
+	case errors.As(err, &attack):
+		return attack.Error(), nil
 	case errors.Is(err, store.ErrDuplicateName):
 		return "pack has a tree that names an entry twice", nil
 	case errors.Is(err, store.ErrInvalid):

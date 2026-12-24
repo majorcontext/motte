@@ -99,7 +99,7 @@ func TestUnpackCountsWholeObjectsInTheResolvedTotal(t *testing.T) {
 	for i := range 2 {
 		entries = append(entries, packEntry(7, len(copyAll), names[i][:], copyAll))
 	}
-	if _, err := unpackLimited(context.Background(), packOf(entries...), nil, nil, 4<<20); !errors.Is(err, ErrTooLarge) {
+	if _, err := unpackLimited(context.Background(), packOf(entries...), NewDetector, nil, nil, 4<<20); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("err = %v, want ErrTooLarge", err)
 	}
 }

@@ -18,6 +18,8 @@ var MergeNeed = mergeNeed
 
 func SizedLayer(objects int) midx.Entry { return midx.Entry{Objects: objects, Sizes: "midx/x.sz"} }
 
+func SetNames(s *Service, n gitpack.Names) { s.names = n }
+
 // OpCacheUsed is the charge that the op log cache holds.
 func (s *Service) OpCacheUsed() int64 { return s.opcache.used.Load() }
 

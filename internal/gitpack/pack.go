@@ -228,12 +228,13 @@ func (p *Pack) OnCacheChange(f func()) { p.c.changed = f }
 // that each delta chain is read once, and it stops at a budget of inflated
 // bytes or when ctx ends.
 func (p *Pack) Verify(ctx context.Context, idx, pack []byte) error {
-	return p.VerifyEach(ctx, idx, pack, nil)
+	return p.VerifyEach(ctx, idx, pack, NewDetector, nil)
 }
 
 // VerifyEach is Verify that also calls each, when it is not nil, with the name, the type and the data of every object
-// once the object hashes to its name. An error of each ends the check and is the error of VerifyEach.
-func (p *Pack) VerifyEach(ctx context.Context, idx, pack []byte, each func(SHA, Type, []byte) error) error {
+// once the object hashes to its name. An error of each ends the check and is the error of VerifyEach. An object that names
+// refuses ends it with a *CollisionError.
+func (p *Pack) VerifyEach(ctx context.Context, idx, pack []byte, names Names, each func(SHA, Type, []byte) error) error {
 	if len(pack) < 32 || string(pack[:4]) != "PACK" || (binary.BigEndian.Uint32(pack[4:8]) != 2 && binary.BigEndian.Uint32(pack[4:8]) != 3) || int(binary.BigEndian.Uint32(pack[8:12])) != p.n {
 		return ErrCorrupt
 	}
@@ -271,7 +272,14 @@ func (p *Pack) VerifyEach(ctx context.Context, idx, pack []byte, each func(SHA, 
 		if errors.Is(err, ErrTooLarge) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
-		if err != nil || Hash(r.t, r.data) != it.name {
+		if err != nil {
+			return ErrCorrupt
+		}
+		name, err := names.Of(r.t, r.data)
+		if err != nil {
+			return err
+		}
+		if name != it.name {
 			return ErrCorrupt
 		}
 		if each != nil {
