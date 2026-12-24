@@ -74,6 +74,10 @@ func (r *csiRig) controlPlane(t *testing.T) string {
 	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
 	_, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: volRepo})
 	mustf(t, err, "claim the workspace")
+	for i := 2; i <= 20; i++ {
+		_, err := op.Claim(t.Context(), fmt.Sprintf("mw%d", i), api.ClaimRequest{Epoch: 1, Owner: "o", Repo: volRepo})
+		mustf(t, err, "claim")
+	}
 	var objs []gitpack.Object
 	var entries []store.Entry
 	file := func(name string, body []byte) {
