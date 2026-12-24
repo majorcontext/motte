@@ -45,6 +45,8 @@ const (
 	CodeHomeElsewhere      Code = "vcs_home_elsewhere"
 	CodeHomeCopying        Code = "vcs_home_copying"
 	CodeHomeUnavailable    Code = "vcs_home_unavailable"
+	CodeHomeRefRewritten   Code = "vcs_home_ref_rewritten"
+	CodeHomeRefChanged     Code = "vcs_home_ref_changed"
 	CodeInternal           Code = "internal_error"
 	CodeMethodNotAllowed   Code = "method_not_allowed"
 	CodeSearchInvalid      Code = "vcs_search_invalid"
@@ -93,6 +95,8 @@ var statuses = map[Code]int{
 	CodeHomeElsewhere:      http.StatusConflict,
 	CodeHomeCopying:        http.StatusServiceUnavailable,
 	CodeHomeUnavailable:    http.StatusServiceUnavailable,
+	CodeHomeRefRewritten:   http.StatusConflict,
+	CodeHomeRefChanged:     http.StatusConflict,
 	CodeInternal:           http.StatusInternalServerError,
 	CodeMethodNotAllowed:   http.StatusMethodNotAllowed,
 	CodeNotFastForward:     http.StatusConflict,
@@ -372,11 +376,28 @@ type CreateRepoResponse struct {
 }
 
 // PutRepoRequest is the body of PUT /v1/repos/{path}. Home is the name of the server that owns the refs, and empty when
-// it is the server that answers.
+// it is the server that answers. Guards are required with a home and refused without one.
 type PutRepoRequest struct {
-	Name  string `json:"name"`
-	Owner string `json:"owner"`
-	Home  string `json:"home,omitempty"`
+	Name   string      `json:"name"`
+	Owner  string      `json:"owner"`
+	Home   string      `json:"home,omitempty"`
+	Guards *HomeGuards `json:"guards,omitempty"`
+}
+
+// HomeGuards is the body of PUT /v1/repos/{path}/home-guards: the refs of a home elsewhere that may not move freely, as
+// ref names or prefixes that end in "*". A Forward ref moves only to a commit that descends from the last accepted one,
+// and a Fixed ref never moves. Fixed wins for a ref that both name.
+type HomeGuards struct {
+	Forward []string `json:"forward"`
+	Fixed   []string `json:"fixed"`
+}
+
+// AcceptHomeRef is the body of POST /v1/repos/{path}/home-refs/accept: To becomes the accepted commit of Ref when it is
+// From now.
+type AcceptHomeRef struct {
+	Ref  string `json:"ref"`
+	From string `json:"from"`
+	To   string `json:"to"`
 }
 
 // DeleteRepoResponse is the 202 answer of DELETE /v1/repos/{path}: the delete is under way.
@@ -394,6 +415,9 @@ type Repo struct {
 	CreatedAt string `json:"created_at"`
 	// Home is the name of the server that owns the refs, and empty when it is the server that answers.
 	Home string `json:"home,omitempty"`
+	// Guards are nil for a repository of the server that answers, and for one that has none yet and so refuses reads
+	// of its refs.
+	Guards *HomeGuards `json:"guards,omitempty"`
 }
 
 type Repos struct {

@@ -96,8 +96,8 @@ count internal/server/historyroutes servers 39
 # The history routes contract runs on PostgreSQL too: 5 cases with a schema of their own and the shared server of the other 7: 6 schemas.
 count internal/server/historyroutes schemas 6
 count internal/server/historyroutes processes 1
-# The tests of the reads from the home of a repository start three servers each: the home, the server that reads from it, and a front that cuts, changes or holds the calls between them.
-count internal/server/homereads servers 49
+# The tests of the reads from the home of a repository start three servers each: the home, the server that reads from it, and a front that cuts, changes or holds the calls between them. The six tests of the guarded refs add 18.
+count internal/server/homereads servers 67
 # The large blob tests of the blob routes have a package of their own: each streams blobs of many MiB through the routes, so that their time does not count against internal/server.
 # They start the blob route cases on SQLite, the large upload and early end cases, the blob length rules, and the slow upload test: 5 servers, 2 of them on PostgreSQL.
 count internal/server/bigblobs servers 5
@@ -119,7 +119,8 @@ count cmd/motte-vfsd processes 1
 # TestLargeValuesThroughTheFake runs its three parts on three fakes in parallel, so that the longest part, not their sum, sets the package time.
 # The two home conformance cases start one fake proxy each.
 # The test of the migration of the server keys starts one more.
-count meta/d1 servers 82
+# Four cases of the conformance suite cover the guards and the accepted commits of a repository with a home elsewhere: 4 more.
+count meta/d1 servers 86
 # TestRealProxy starts one wrangler process for each of its two cases when MOTTE_D1_WRANGLER=1; CI does not set it.
 count meta/d1 processes 2
 # One schema for each conformance case, with the 8 position conformance cases, the paged listing of pending lands, and the search manifest swap and its race against a collector.
@@ -129,7 +130,8 @@ count meta/d1 processes 2
 # The retire lock test and the two-store drain test use one schema each.
 # The outcome and round trip test of a small commit, the purge lock test and the usage lock test use one schema each: 3 schemas.
 # The two home conformance cases and the statement count test use one schema each: 3 schemas.
-count internal/meta/postgres schemas 105
+# Four cases of the conformance suite cover the guards and the accepted commits of a repository with a home elsewhere: 4 more.
+count internal/meta/postgres schemas 109
 count internal/meta/postgres processes 1
 # The durability test of a small commit starts a PostgreSQL cluster with fsync on of its own, because the cluster of pgtest turns fsync off: initdb, the first postgres and the postgres that it starts again after a kill -9: 3 processes.
 count internal/meta/postgres/durable processes 3

@@ -133,7 +133,7 @@ func TestARefWriteOfARepoWithAHomeElsewhereIsRefusedOnce(t *testing.T) {
 	srv := testserver.Start(t, testserver.InMemory(), testserver.WithHomes("east"))
 	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
 	path := "repo_" + strings.Repeat("a", 26)
-	if err := op.PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east"}); err != nil {
+	if err := op.PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east", Guards: &api.HomeGuards{}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: "native:" + path}); err != nil {
@@ -145,7 +145,6 @@ func TestARefWriteOfARepoWithAHomeElsewhereIsRefusedOnce(t *testing.T) {
 		"create": func() error { _, err := st.SwapRef(t.Context(), "main", 0, strings.Repeat("1", 40)); return err },
 		"swap":   func() error { _, err := st.SwapRef(t.Context(), "main", 1, strings.Repeat("1", 40)); return err },
 		"delete": func() error { return st.DeleteRef(t.Context(), "main", 1) },
-		"read":   func() error { _, err := st.Ref(t.Context(), "main"); return err },
 	} {
 		before := calls.n.Load()
 		err := fn()

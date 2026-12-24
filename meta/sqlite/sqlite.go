@@ -169,7 +169,7 @@ func uniqueViolation(err error) bool {
 func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit string) error {
 	now := micros()
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `INSERT INTO repos (path, name, owner, created_at, home) SELECT ?1, ?2, ?3, ?4, NULLIF(?6, '') WHERE `+sqlcore.NotDeleted("?5"), r.Path, r.Name, r.Owner, now, repoText, r.Home)
+		res, err := tx.ExecContext(ctx, `INSERT INTO repos (path, name, owner, created_at, home, home_guards) SELECT ?1, ?2, ?3, ?4, NULLIF(?6, ''), ?7 WHERE `+sqlcore.NotDeleted("?5"), r.Path, r.Name, r.Owner, now, repoText, r.Home, sqlcore.EncodeGuards(r.Guards))
 		if err != nil {
 			return err
 		}
@@ -202,33 +202,39 @@ func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit st
 }
 
 func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
-	var r meta.Repo
-	var created int64
-	err := s.db.QueryRowContext(ctx, `SELECT path, name, owner, created_at, COALESCE(home, '') FROM repos WHERE path = ?`, path).Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home)
+	r, err := scanRepo(s.db.QueryRowContext(ctx, `SELECT `+sqlcore.RepoColumns+` FROM repos WHERE path = ?`, path))
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.Repo{}, s.lostOr(ctx, "native:"+path, func() error { return meta.ErrNotFound })
 	}
 	if err != nil {
 		return meta.Repo{}, fmt.Errorf("sqlite: read repo: %w", err)
 	}
-	r.CreatedAt = time.UnixMicro(created).UTC()
 	return r, nil
 }
 
+func scanRepo(row interface{ Scan(...any) error }) (r meta.Repo, err error) {
+	var created int64
+	var guards string
+	if err := row.Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home, &guards); err != nil {
+		return meta.Repo{}, err
+	}
+	r.CreatedAt = time.UnixMicro(created).UTC()
+	r.Guards, err = sqlcore.DecodeGuards(guards)
+	return r, err
+}
+
 func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT path, name, owner, created_at, COALESCE(home, '') FROM repos ORDER BY created_at DESC, path DESC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+sqlcore.RepoColumns+` FROM repos ORDER BY created_at DESC, path DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list repos: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	var out []meta.Repo
 	for rows.Next() {
-		var r meta.Repo
-		var created int64
-		if err := rows.Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home); err != nil {
+		r, err := scanRepo(rows)
+		if err != nil {
 			return nil, fmt.Errorf("sqlite: list repos: %w", err)
 		}
-		r.CreatedAt = time.UnixMicro(created).UTC()
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {

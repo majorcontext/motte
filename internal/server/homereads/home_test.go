@@ -51,6 +51,12 @@ type rig struct {
 
 func newRig(t *testing.T, opts ...testserver.Option) *rig {
 	t.Helper()
+	return newRigOn(t, testserver.InMemory(), opts...)
+}
+
+// newRigOn is newRig with the metadata of the server that reads from home in near.
+func newRigOn(t *testing.T, near testserver.Option, opts ...testserver.Option) *rig {
+	t.Helper()
 	r := &rig{t: t}
 	testcount.Add(t, testcount.Servers)
 	front := httptest.NewServer(http.HandlerFunc(r.serve))
@@ -64,7 +70,7 @@ func newRig(t *testing.T, opts ...testserver.Option) *rig {
 	v := &devicekey.Verifier{Now: time.Now}
 	r.home = testserver.Start(t, testserver.InMemory(), testserver.WithAudience(front.URL), testserver.WithDeviceKeys(v))
 	v.Keys = testhook.Of(r.home).Meta
-	r.near = testserver.Start(t, append([]testserver.Option{testserver.InMemory(), testserver.WithHistory(), testserver.WithHomeAt("east", front.URL, r.key)}, opts...)...)
+	r.near = testserver.Start(t, append([]testserver.Option{near, testserver.WithHistory(), testserver.WithHomeAt("east", front.URL, r.key)}, opts...)...)
 	op := client.New(r.home.URL, client.StaticGrant(r.home.OperatorGrant(t)))
 	if err := op.PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o"}); err != nil {
 		t.Fatal(err)
@@ -72,10 +78,14 @@ func newRig(t *testing.T, opts ...testserver.Option) *rig {
 	if _, err := op.CreateKey(t.Context(), api.CreateKeyRequest{Principal: "west", PublicKey: base64.StdEncoding.EncodeToString(priv.Public().Raw()), Class: "server", Scopes: []string{"read"}, Repos: []string{repo}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.New(r.near.URL, client.StaticGrant(r.near.OperatorGrant(t))).PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east"}); err != nil {
+	if err := client.New(r.near.URL, client.StaticGrant(r.near.OperatorGrant(t))).PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east", Guards: &api.HomeGuards{}}); err != nil {
 		t.Fatal(err)
 	}
 	return r
+}
+
+func (r *rig) operator() *client.Client {
+	return client.New(r.near.URL, client.StaticGrant(r.near.OperatorGrant(r.t)))
 }
 
 func (r *rig) set(gate func(w http.ResponseWriter, q *http.Request) bool) {
@@ -397,7 +407,7 @@ func TestAPartOfACopyThatIsWrongIsBadContent(t *testing.T) {
 		"no such tag":  {api.HistoryFrame{Tag: 99}, nil},
 	} {
 		near := testserver.Start(t, testserver.InMemory(), testserver.WithHistory(), testserver.WithHomeAt("east", r.front, r.key))
-		if err := client.New(near.URL, client.StaticGrant(near.OperatorGrant(t))).PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east"}); err != nil {
+		if err := client.New(near.URL, client.StaticGrant(near.OperatorGrant(t))).PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east", Guards: &api.HomeGuards{}}); err != nil {
 			t.Fatal(err)
 		}
 		r.set(func(w http.ResponseWriter, q *http.Request) bool {

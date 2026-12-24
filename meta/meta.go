@@ -67,11 +67,13 @@ func (e *HomeElsewhere) Error() string {
 }
 
 // Repo is a repository that the store created. CreatedAt is set by the backend. Home is the name of the server that
-// owns the refs, and empty when it is this one.
+// owns the refs, and empty when it is this one. Guards are nil for a repository of this server and for one that has no
+// guards yet.
 type Repo struct {
 	Path, Name, Owner string
 	CreatedAt         time.Time
 	Home              string
+	Guards            *HomeGuards
 }
 
 // RepoDeletion is the tombstone of a deleted repository. FinishedAt is zero until FinishRepoDelete. Cursor is the
@@ -328,6 +330,7 @@ type Store interface {
 	AuditStore
 	PositionStore
 	HistoryMarkStore
+	HomeRefStore
 
 	// Manifest returns the manifest of a repo, or ErrNotFound.
 	Manifest(ctx context.Context, repo string) (Manifest, error)

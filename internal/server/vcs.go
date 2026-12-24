@@ -658,8 +658,9 @@ func (s *Server) setWorkspace(w http.ResponseWriter, r *http.Request, c call) er
 
 func (s *Server) listRefs(w http.ResponseWriter, r *http.Request, c call) error {
 	refs, err := s.index.Refs(r.Context(), c.claims.Repo)
-	if h := s.homeOf(err); h != nil {
-		return s.listHomeRefs(w, r, c, h)
+	h, guards, err := s.homeOf(r.Context(), c.repo, err)
+	if h != nil {
+		return s.listHomeRefs(w, r, c, h, guards)
 	}
 	if err != nil {
 		return err
@@ -678,8 +679,9 @@ func (s *Server) getRef(w http.ResponseWriter, r *http.Request, c call) error {
 		return err
 	}
 	ref, err := s.index.Ref(r.Context(), c.claims.Repo, name)
-	if h := s.homeOf(err); h != nil {
-		return s.getHomeRef(w, r, c, h, name)
+	h, guards, err := s.homeOf(r.Context(), c.repo, err)
+	if h != nil {
+		return s.getHomeRef(w, r, c, h, guards, name)
 	}
 	if err != nil {
 		return err

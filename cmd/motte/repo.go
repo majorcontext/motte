@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -76,10 +77,40 @@ const noRollback = `motte repo create: a repository with a home needs every repl
 An older release would act as the home itself and move the refs of the repository here.
 After this command no replica may run an older release. Check the replicas, then repeat the command with --no-rollback.`
 
-// runRepo is `motte repo create [--owner OWNER] [--path PATH [--home SERVER --no-rollback]] NAME` and `motte repo delete [--wait] REPO`. It returns the exit code.
+const (
+	guardsUsage = "[--forward PATTERN]... [--fixed PATTERN]..."
+	repoUsage   = "motte repo create [--owner OWNER] [--path PATH [--home SERVER --no-rollback " + guardsUsage + "]] NAME"
+)
+
+// guardFlags adds the flags of the guards of a home to fs. The function that it returns gives the guards of the flags,
+// and the proposal when there is none: a server never picks guards, so the person who runs the command sees them.
+func guardFlags(fs *flag.FlagSet) func() api.HomeGuards {
+	var forward, fixed list
+	fs.Var(&forward, "forward", "guard: a ref, or a prefix with *, that never moves back; repeatable, \"\" for none (default main)")
+	fs.Var(&fixed, "fixed", "guard: a ref, or a prefix with *, that never moves; repeatable, \"\" for none (default refs/tags/*)")
+	return func() api.HomeGuards {
+		if forward == nil && fixed == nil {
+			return api.HomeGuards{Forward: []string{"main"}, Fixed: []string{"refs/tags/*"}}
+		}
+		given := func(l list) []string { return slices.DeleteFunc([]string(l), func(p string) bool { return p == "" }) }
+		return api.HomeGuards{Forward: given(forward), Fixed: given(fixed)}
+	}
+}
+
+func printGuards(w io.Writer, g api.HomeGuards) {
+	fmt.Fprintf(w, "guards: forward %q, fixed %q\n", g.Forward, g.Fixed)
+}
+
+// runRepo is `motte repo create|guards|accept|delete`. It returns the exit code.
 func runRepo(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "delete" {
 		return runRepoDelete(ctx, args[1:], getenv, stdout, stderr, clock.Real())
+	}
+	if len(args) > 0 && args[0] == "guards" {
+		return runRepoGuards(ctx, args[1:], getenv, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "accept" {
+		return runRepoAccept(ctx, args[1:], getenv, stdout, stderr)
 	}
 	fs := flag.NewFlagSet("repo create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -87,8 +118,9 @@ func runRepo(ctx context.Context, args []string, getenv func(string) string, std
 	at := fs.String("path", "", "create the repository at this path")
 	home := fs.String("home", "", "name of the server that owns the refs, from MOTTE_HOMES of the service")
 	accepted := fs.Bool("no-rollback", false, "accept that no replica may run a release without repository homes from now on")
-	const usage = "motte repo create [--owner OWNER] [--path PATH [--home SERVER --no-rollback]] NAME"
-	if len(args) < 1 || args[0] != "create" || fs.Parse(args[1:]) != nil || fs.NArg() != 1 || *home != "" && *at == "" || *home == "" && *accepted {
+	guards := guardFlags(fs)
+	const usage = repoUsage
+	if len(args) < 1 || args[0] != "create" || fs.Parse(args[1:]) != nil || fs.NArg() != 1 || *home != "" && *at == "" || *home == "" && (*accepted || flagGiven(fs, "forward") || flagGiven(fs, "fixed")) {
 		fmt.Fprintln(stderr, "usage: "+usage)
 		return 2
 	}
@@ -104,13 +136,75 @@ func runRepo(ctx context.Context, args []string, getenv func(string) string, std
 	if path == "" {
 		path, err = c.CreateRepo(ctx, fs.Arg(0), *owner)
 	} else {
-		err = c.PutRepo(ctx, path, api.PutRepoRequest{Name: fs.Arg(0), Owner: *owner, Home: *home})
+		req := api.PutRepoRequest{Name: fs.Arg(0), Owner: *owner, Home: *home}
+		if *home != "" {
+			g := guards()
+			req.Guards = &g
+		}
+		err = c.PutRepo(ctx, path, req)
+		if err == nil && *home != "" {
+			var made api.Repo
+			if made, err = c.Repo(ctx, path); err == nil && made.Guards != nil {
+				printGuards(stderr, *made.Guards)
+			}
+		}
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "motte repo create:", err)
 		return 1
 	}
 	fmt.Fprintln(stdout, path)
+	return 0
+}
+
+func flagGiven(fs *flag.FlagSet, name string) (given bool) {
+	fs.Visit(func(f *flag.Flag) { given = given || f.Name == name })
+	return given
+}
+
+// runRepoGuards replaces the guards of a repository with a home elsewhere.
+func runRepoGuards(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("repo guards", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	guards := guardFlags(fs)
+	const usage = "motte repo guards " + guardsUsage + " PATH"
+	if fs.Parse(args) != nil || fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "usage: "+usage)
+		return 2
+	}
+	c, code := newClient(getenv, stderr, usage)
+	if c == nil {
+		return code
+	}
+	g := guards()
+	if err := c.SetHomeGuards(ctx, fs.Arg(0), g); err != nil {
+		fmt.Fprintln(stderr, "motte repo guards:", err)
+		return 1
+	}
+	printGuards(stdout, g)
+	return 0
+}
+
+// runRepoAccept accepts a move of a guarded ref that the service refused. The refusal prints the command.
+func runRepoAccept(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("repo accept", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	from := fs.String("from", "", "the commit that the service accepted last")
+	to := fs.String("to", "", "the commit to accept")
+	const usage = "motte repo accept --from COMMIT --to COMMIT -- PATH REF"
+	if fs.Parse(args) != nil || fs.NArg() != 2 || *from == "" || *to == "" {
+		fmt.Fprintln(stderr, "usage: "+usage)
+		return 2
+	}
+	c, code := newClient(getenv, stderr, usage)
+	if c == nil {
+		return code
+	}
+	if err := c.AcceptHomeRef(ctx, fs.Arg(0), api.AcceptHomeRef{Ref: fs.Arg(1), From: *from, To: *to}); err != nil {
+		fmt.Fprintln(stderr, "motte repo accept:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "accepted %s at %s\n", fs.Arg(1), *to)
 	return 0
 }
 

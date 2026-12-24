@@ -39,6 +39,8 @@ var (
 	ErrHomeElsewhere      = errors.New("motte: the home of the repository is another server")
 	ErrHomeCopying        = errors.New("motte: the commit is on its way from the home of the repository")
 	ErrHomeUnavailable    = errors.New("motte: the home of the repository gave no answer")
+	ErrHomeRefRewritten   = errors.New("motte: the home moved a guarded ref to a commit that does not descend from the accepted one")
+	ErrHomeRefChanged     = errors.New("motte: the home moved a fixed ref")
 	ErrHistoryIncomplete  = errors.New("motte: history incomplete")
 	ErrHistoryTooLarge    = errors.New("motte: history query too large")
 	ErrHistoryTimeout     = errors.New("motte: history query timeout")
@@ -84,6 +86,8 @@ var sentinels = map[api.Code]error{
 	api.CodeHomeElsewhere:      ErrHomeElsewhere,
 	api.CodeHomeCopying:        ErrHomeCopying,
 	api.CodeHomeUnavailable:    ErrHomeUnavailable,
+	api.CodeHomeRefRewritten:   ErrHomeRefRewritten,
+	api.CodeHomeRefChanged:     ErrHomeRefChanged,
 	api.CodeHistoryIncomplete:  ErrHistoryIncomplete,
 	api.CodeHistoryTooLarge:    ErrHistoryTooLarge,
 	api.CodeHistoryTimeout:     ErrHistoryTimeout,

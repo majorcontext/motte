@@ -58,7 +58,7 @@ func (s *Server) setHistoryMark(w http.ResponseWriter, r *http.Request, c call) 
 		if err != nil {
 			return err
 		}
-		if err := descends(ctx, rd, tip, old, before); errors.Is(err, errUpstreamBehind) {
+		if err := s.descends(ctx, rd, tip, old, before); errors.Is(err, errUpstreamBehind) {
 			return errMarkBehind
 		} else if err != nil {
 			return err

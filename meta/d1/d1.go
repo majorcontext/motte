@@ -143,7 +143,7 @@ func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit st
 	now, part := micros(), meta.Partition(repoText, "main")
 	alive := sqlcore.NotDeleted("?2")
 	stmts := []Stmt{
-		Q(`INSERT INTO repos (path, name, owner, created_at, home) SELECT ?1, ?3, ?4, ?5, NULLIF(?6, '') WHERE `+alive, r.Path, repoText, r.Name, r.Owner, now, r.Home),
+		Q(`INSERT INTO repos (path, name, owner, created_at, home, home_guards) SELECT ?1, ?3, ?4, ?5, NULLIF(?6, ''), ?7 WHERE `+alive, r.Path, repoText, r.Name, r.Owner, now, r.Home, sqlcore.EncodeGuards(r.Guards)),
 		Q(sqlcore.BumpGeneration),
 		Q(`INSERT INTO refs (repo, name, commit_sha, generation, updated_at) SELECT ?2, 'main', ?3, `+sqlcore.NextGeneration+`, ?5 WHERE `+alive, r.Path, repoText, commit, meta.WriterOperator, now),
 		Q(`INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at) SELECT ?1, `+sqlcore.NextSeq("?1")+`, ?2, 'main', '', ?3, `+sqlcore.NextGeneration+`, ?4, ?5 WHERE `+alive, part, repoText, commit, meta.WriterOperator, now),
@@ -165,7 +165,8 @@ func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit st
 func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 	var r meta.Repo
 	var created int64
-	err := s.readOne(ctx, "read repo", []any{&r.Path, &r.Name, &r.Owner, &created, &r.Home}, `SELECT path, name, owner, created_at, COALESCE(home, '') FROM repos WHERE path = ?`, path)
+	var guards string
+	err := s.readOne(ctx, "read repo", []any{&r.Path, &r.Name, &r.Owner, &created, &r.Home, &guards}, `SELECT `+sqlcore.RepoColumns+` FROM repos WHERE path = ?`, path)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.Repo{}, s.lostOr(ctx, "native:"+path, func() error { return meta.ErrNotFound })
 	}
@@ -173,7 +174,8 @@ func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 		return meta.Repo{}, err
 	}
 	r.CreatedAt = time.UnixMicro(created).UTC()
-	return r, nil
+	r.Guards, err = sqlcore.DecodeGuards(guards)
+	return r, err
 }
 
 // page returns the rows of the default size of a listing, or the size that PageRows set.
@@ -190,14 +192,18 @@ func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
 	var out []meta.Repo
 	created, path, n := int64(MaxInt), "", s.page(2000)
 	for {
-		rows, err := s.read(ctx, "list repos", `SELECT path, name, owner, created_at, COALESCE(home, '') FROM repos
+		rows, err := s.read(ctx, "list repos", `SELECT `+sqlcore.RepoColumns+` FROM repos
 			WHERE created_at < ?1 OR (created_at = ?1 AND path < ?2) ORDER BY created_at DESC, path DESC LIMIT ?3`, created, path, n)
 		if err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
 			var r meta.Repo
-			if err := row.Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home); err != nil {
+			var guards string
+			if err := row.Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home, &guards); err != nil {
+				return nil, fmt.Errorf("d1: list repos: %w", err)
+			}
+			if r.Guards, err = sqlcore.DecodeGuards(guards); err != nil {
 				return nil, fmt.Errorf("d1: list repos: %w", err)
 			}
 			path = r.Path

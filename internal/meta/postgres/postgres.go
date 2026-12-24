@@ -94,7 +94,7 @@ func (s *Store) createHomed(ctx context.Context, r meta.Repo, repoText string) e
 		return s.fence(ctx, tx, repoText)
 	}
 	err := s.fencedBy(ctx, lock, func(tx pgx.Tx) (err error) {
-		tag, err = tx.Exec(ctx, `INSERT INTO repos (path, name, owner, home) VALUES ($1, $2, $3, $4) ON CONFLICT (path) DO NOTHING`, r.Path, r.Name, r.Owner, r.Home)
+		tag, err = tx.Exec(ctx, `INSERT INTO repos (path, name, owner, home, home_guards) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (path) DO NOTHING`, r.Path, r.Name, r.Owner, r.Home, sqlcore.EncodeGuards(r.Guards))
 		return err
 	}, repoText)
 	if err == nil && tag.RowsAffected() == 0 {
@@ -104,9 +104,7 @@ func (s *Store) createHomed(ctx context.Context, r meta.Repo, repoText string) e
 }
 
 func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
-	var r meta.Repo
-	err := s.Pool.QueryRow(ctx, `SELECT path, name, owner, created_at, COALESCE(home, '') FROM repos WHERE path = $1`, path).
-		Scan(&r.Path, &r.Name, &r.Owner, &r.CreatedAt, &r.Home)
+	r, err := scanRepo(s.Pool.QueryRow(ctx, `SELECT `+sqlcore.RepoColumns+` FROM repos WHERE path = $1`, path))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return meta.Repo{}, s.notFoundOrDeleted(ctx, "native:"+path)
 	}
@@ -116,12 +114,21 @@ func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 	return r, nil
 }
 
+func scanRepo(row pgx.Row) (r meta.Repo, err error) {
+	var guards string
+	if err := row.Scan(&r.Path, &r.Name, &r.Owner, &r.CreatedAt, &r.Home, &guards); err != nil {
+		return meta.Repo{}, err
+	}
+	r.Guards, err = sqlcore.DecodeGuards(guards)
+	return r, err
+}
+
 func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT path, name, owner, created_at, COALESCE(home, '') FROM repos ORDER BY created_at DESC, path COLLATE "C" DESC`)
+	rows, err := s.Pool.Query(ctx, `SELECT `+sqlcore.RepoColumns+` FROM repos ORDER BY created_at DESC, path COLLATE "C" DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list repos: %w", err)
 	}
-	out, err := pgx.CollectRows(rows, pgx.RowToStructByPos[meta.Repo])
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (meta.Repo, error) { return scanRepo(r) })
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list repos: %w", err)
 	}

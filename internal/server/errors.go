@@ -37,6 +37,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	var elsewhere *meta.HomeElsewhere
 	var attack *gitpack.CollisionError
 	var home *homeError
+	var refused *homeRefRefused
+	var lost *meta.HomeRefConflict
 	switch {
 	case clientCanceled(r, err):
 		s.logger.InfoContext(r.Context(), "request canceled by the client", "route", r.Pattern)
@@ -44,6 +46,10 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.As(err, &home):
 		w.Header().Set("Retry-After", strconv.Itoa(int(homeRetry/time.Second)))
 		s.writeError(w, home.code, home.Error(), home.details())
+	case errors.As(err, &refused):
+		s.writeError(w, refused.code(), refused.Error(), refused.details())
+	case errors.As(err, &lost):
+		s.writeError(w, api.CodeGenerationConflict, "the accepted commit of the ref is another one", map[string]any{"commit": lost.Current})
 	case errors.Is(err, errLayerTimeout):
 		s.writeError(w, api.CodeLayerTimeout, "the check of the layer passed the time limit", nil)
 	case errors.Is(err, errLayerQuota):

@@ -94,6 +94,8 @@ type Limits struct {
 	HistoryRequestRanges int
 	// HomeWait, HomeCall and HomeIdle are the time limits of the reads from the home of a repository.
 	HomeWait, HomeCall, HomeIdle time.Duration
+	// AncestorWalk is the most commits of a walk that proves that a tip descends from another.
+	AncestorWalk int
 	// SmallDrain bounds the drain of one ref or land request.
 	SmallDrain mstore.DrainLimits
 	// SmallAdmission holds the marks at which a replica stops and again takes small commits.
@@ -186,7 +188,7 @@ func WithAudience(url string) Option {
 // with grants that signer mints.
 func WithHomeAt(name, url string, signer grant.Signer) Option {
 	return changing(func(c *server.Config) {
-		c.Homes, c.HomeReads = map[string]server.Home{name: {URL: url, Signer: signer}}, true
+		c.Homes = map[string]server.Home{name: {URL: url, Signer: signer}}
 	})
 }
 
@@ -306,7 +308,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 			if prev != nil {
 				prev(c)
 			}
-			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall, SearchFiles: l.SearchFiles, SearchDeadline: l.SearchDeadline, SmallDrain: l.SmallDrain, SmallAdmission: l.SmallAdmission, History: l.History, HistoryDeadline: l.HistoryDeadline, HistoryPage: l.HistoryPage, HistoryTrees: l.HistoryTrees, HistoryEntries: l.HistoryEntries, HistoryCommitData: l.HistoryCommitData, HistoryCommitChanges: l.HistoryCommitChanges, HistoryCommitTrees: l.HistoryCommitTrees, HistoryCommitEntries: l.HistoryCommitEntries, HistorySteps: l.HistorySteps, HistoryCommits: l.HistoryCommits, HistoryPath: l.HistoryPath, HistoryRanges: l.HistoryRanges, HistoryRequestRanges: l.HistoryRequestRanges, HomeWait: l.HomeWait, HomeCall: l.HomeCall, HomeIdle: l.HomeIdle}
+			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall, SearchFiles: l.SearchFiles, SearchDeadline: l.SearchDeadline, SmallDrain: l.SmallDrain, SmallAdmission: l.SmallAdmission, History: l.History, HistoryDeadline: l.HistoryDeadline, HistoryPage: l.HistoryPage, HistoryTrees: l.HistoryTrees, HistoryEntries: l.HistoryEntries, HistoryCommitData: l.HistoryCommitData, HistoryCommitChanges: l.HistoryCommitChanges, HistoryCommitTrees: l.HistoryCommitTrees, HistoryCommitEntries: l.HistoryCommitEntries, HistorySteps: l.HistorySteps, HistoryCommits: l.HistoryCommits, HistoryPath: l.HistoryPath, HistoryRanges: l.HistoryRanges, HistoryRequestRanges: l.HistoryRequestRanges, HomeWait: l.HomeWait, HomeCall: l.HomeCall, HomeIdle: l.HomeIdle, AncestorWalk: l.AncestorWalk}
 		}
 	}
 	if o.meta != nil && (o.postgres || o.memory) {

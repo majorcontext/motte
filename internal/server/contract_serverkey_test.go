@@ -160,7 +160,7 @@ func TestAGrantOfAnotherServerIsRefusedOutsideItsRights(t *testing.T) {
 		}
 	}
 	op, path := r.Client(r.OperatorToken()), "repo_"+strings.Repeat("e", 26)
-	if err := op.PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o1", Home: "east"}); err != nil {
+	if err := op.PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o1", Home: "east", Guards: &api.HomeGuards{}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := op.SetKeyRepos(t.Context(), key.Kid, []string{"native:" + path}); err != nil {

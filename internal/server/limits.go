@@ -37,21 +37,24 @@ type Limits struct {
 	// HomeWait is the longest that a request waits for the copy of a commit from the home of its repository, HomeCall
 	// the time limit of a read of refs there, and HomeIdle the longest wait of a copy for its next part.
 	HomeWait, HomeCall, HomeIdle time.Duration
-	SearchFiles                  int
-	SearchDeadline               time.Duration
-	HistoryDeadline              time.Duration
-	HistoryPage                  int64
-	HistoryTrees                 int64
-	HistoryEntries               int
-	HistoryCommitData            int64
-	HistoryCommitChanges         int64
-	HistoryCommitTrees           int64
-	HistoryCommitEntries         int
-	HistorySteps                 int
-	HistoryCommits               int
-	HistoryPath                  int
-	HistoryRanges                int
-	HistoryRequestRanges         int
+	// AncestorWalk is the most commits that a walk visits to prove that a new tip descends from the recorded one. The
+	// default, 65,536, is the most that the memory of the walk allows.
+	AncestorWalk         int
+	SearchFiles          int
+	SearchDeadline       time.Duration
+	HistoryDeadline      time.Duration
+	HistoryPage          int64
+	HistoryTrees         int64
+	HistoryEntries       int
+	HistoryCommitData    int64
+	HistoryCommitChanges int64
+	HistoryCommitTrees   int64
+	HistoryCommitEntries int
+	HistorySteps         int
+	HistoryCommits       int
+	HistoryPath          int
+	HistoryRanges        int
+	HistoryRequestRanges int
 	// SmallDrain bounds the drain of one ref or land request. A zero field takes its default.
 	SmallDrain store.DrainLimits
 	// SmallAdmission holds the marks, in body bytes of one repo, at which a replica stops and again takes small commits.
@@ -61,6 +64,9 @@ type Limits struct {
 }
 
 func (l Limits) withDefaults() Limits {
+	if l.AncestorWalk <= 0 || l.AncestorWalk > upstreamWalkMax {
+		l.AncestorWalk = upstreamWalkMax
+	}
 	if l.HomeWait <= 0 {
 		l.HomeWait = 20 * time.Second
 	}

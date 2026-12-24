@@ -1,0 +1,53 @@
+package meta
+
+import (
+	"context"
+	"fmt"
+)
+
+// HomeGuards are the refs of a home elsewhere that may not move freely, as ref names or prefixes that end in "*". A
+// Forward ref moves only to a commit that descends from the last accepted one, and a Fixed ref never moves.
+type HomeGuards struct {
+	Forward []string `json:"forward"`
+	Fixed   []string `json:"fixed"`
+}
+
+// HomeRefConflict is a MoveHomeRef that lost: Current is the accepted commit, empty for none.
+type HomeRefConflict struct{ Current string }
+
+func (e *HomeRefConflict) Error() string {
+	return fmt.Sprintf("meta: the accepted commit of the ref is %q", e.Current)
+}
+
+// HomeRefStore keeps what this server accepted of the refs of the repositories whose home is another server. Its
+// methods take the repository text, and answer ErrNotFound for a repository with no home elsewhere and ErrRepoDeleted
+// for a deleted one.
+type HomeRefStore interface {
+	// SetHomeGuards replaces the guards of repo and stores e in the same unit.
+	SetHomeGuards(ctx context.Context, repo string, g HomeGuards, e AuditEntry) error
+	// HomeRefs returns the accepted commit of each ref of repo that has one, by name. It is empty for an unknown repo.
+	HomeRefs(ctx context.Context, repo string) (map[string]string, error)
+	// HomeRef returns the accepted commit of ref name of repo, empty for none and for an unknown repo.
+	HomeRef(ctx context.Context, repo, name string) (string, error)
+	// AddHomeRefs stores the accepted commit of each ref name of commits that has none, and returns how many it stored.
+	AddHomeRefs(ctx context.Context, repo string, commits map[string]string) (int, error)
+	// MoveHomeRef makes commit the accepted one of ref name when the accepted one is old and, for a non-nil under, the
+	// guards of repo are under. A lost move is *HomeRefConflict, whose Current is old when only the guards differ. A
+	// non-nil e is stored in the same unit.
+	MoveHomeRef(ctx context.Context, repo, name, old, commit string, under *HomeGuards, e *AuditEntry) error
+}
+
+// HomeGuardsRoute and HomeAcceptRoute are the Routes of the audit entries of a new guard list and of an accepted commit
+// of a guarded ref. HomeGuardsReplaced is the Result of the first. HomeRefAccepted starts the Result of the second,
+// before the old and the new commit.
+const (
+	HomeGuardsRoute    = "home-guards"
+	HomeGuardsReplaced = "replaced"
+	HomeAcceptRoute    = "home-ref-accept"
+	HomeRefAccepted    = "accepted"
+)
+
+// HomeAudit returns the audit entry of a change of the guards or of the accepted commit of ref name of repo.
+func HomeAudit(route, result, repo, name string, a Actor) AuditEntry {
+	return AuditEntry{ID: NewAuditID(), Route: route, Repo: repo, Ref: name, Result: result, Actor: a, RequestID: a.RequestID}
+}

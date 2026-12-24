@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -116,7 +117,11 @@ func TestPutRepoCreatesTheGivenPathOnce(t *testing.T) {
 	op := e.Client(e.operator())
 	here, there := "repo_"+strings.Repeat("a", 26), "repo_"+strings.Repeat("B", 26)
 	put := func(path, name, owner, home string) error {
-		return op.PutRepo(t.Context(), path, api.PutRepoRequest{Name: name, Owner: owner, Home: home})
+		var guards *api.HomeGuards
+		if home != "" {
+			guards = &api.HomeGuards{Forward: []string{"main"}}
+		}
+		return op.PutRepo(t.Context(), path, api.PutRepoRequest{Name: name, Owner: owner, Home: home, Guards: guards})
 	}
 	for range 2 {
 		if err := put(here, "n", "o1", ""); err != nil {
@@ -146,6 +151,21 @@ func TestPutRepoCreatesTheGivenPathOnce(t *testing.T) {
 	for _, c := range [][4]string{{other, "n", "o1", "north"}, {other, "", "o1", ""}, {other, "n", "", ""}, {"repo_short", "n", "o1", ""}, {"x" + other, "n", "o1", ""}} {
 		failsWith(t, put(c[0], c[1], c[2], c[3]), 400, api.CodeInvalidBody)
 	}
+	for _, req := range []api.PutRepoRequest{{Home: "east"}, {Guards: &api.HomeGuards{}}, {Home: "east", Guards: &api.HomeGuards{Fixed: []string{"a*b"}}}} {
+		req.Name, req.Owner = "n", "o1"
+		failsWith(t, op.PutRepo(t.Context(), other, req), 400, api.CodeInvalidBody)
+	}
+	if err := op.SetHomeGuards(t.Context(), there, api.HomeGuards{Fixed: []string{"v*"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := put(there, "n", "o1", "east"); err != nil {
+		t.Errorf("a repeat of the create after a change of the guards: %v", err)
+	}
+	if r, err := op.Repo(t.Context(), there); err != nil || r.Guards == nil || len(r.Guards.Forward) != 0 || !slices.Equal(r.Guards.Fixed, []string{"v*"}) {
+		t.Errorf("the repo after the repeat = %+v, %v, want the guards of the operator", r, err)
+	}
+	failsWith(t, op.SetHomeGuards(t.Context(), there, api.HomeGuards{Forward: []string{"a*b"}}), 400, api.CodeInvalidBody)
+	failsWith(t, op.SetHomeGuards(t.Context(), here, api.HomeGuards{}), 404, api.CodeNotFound)
 	for _, path := range []string{here, there} {
 		if _, err := op.DeleteRepo(t.Context(), path); err != nil {
 			t.Fatal(err)

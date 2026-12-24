@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -23,7 +24,18 @@ const (
 	upstreamWalkBytes = upstreamWalkMax * 128
 )
 
-var errUpstreamBehind = errors.New("server: the commit does not descend from the upstream tip")
+var (
+	errUpstreamBehind = errors.New("server: the commit does not descend from the upstream tip")
+	errWalkTooLong    = fmt.Errorf("%w: the walk passed its limit", errUpstreamBehind)
+)
+
+// walkGapError is a walk that needs a commit which the store lacks.
+type walkGapError struct{ commit gitpack.SHA }
+
+func (e *walkGapError) Error() string {
+	return "server: the store lacks the commit " + e.commit.String()
+}
+func (e *walkGapError) Unwrap() error { return errUpstreamBehind }
 
 func validUpstream(branch string) bool {
 	return refname.Valid(branch) && refname.Valid(upstreamPrefix+branch) && !strings.HasPrefix(branch, "refs/")
@@ -112,7 +124,7 @@ func (s *Server) setUpstream(w http.ResponseWriter, r *http.Request, c call) err
 			if err != nil {
 				return err
 			}
-			if err := descends(ctx, rd, tip, old, before); err != nil {
+			if err := s.descends(ctx, rd, tip, old, before); err != nil {
 				return err
 			}
 		}
@@ -136,11 +148,13 @@ func (s *Server) movedUpstream(w http.ResponseWriter, repo string, ref meta.Ref)
 }
 
 // descends walks the parents of tip, from the commit graphs or else from the commit objects, and is nil when it
-// reaches old. A commit that the store lacks and a walk past upstreamWalkMax commits prove nothing, so both refuse.
+// reaches old. Each refusal is an errUpstreamBehind. A commit that the store lacks (*walkGapError) and a walk past
+// Limits.AncestorWalk commits (errWalkTooLong) prove nothing, so both refuse.
 // before reserves the memory of each commit object that the walk reads.
-func descends(ctx context.Context, rd *store.Reader, tip, old gitpack.SHA, before func(size int64) error) error {
+func (s *Server) descends(ctx context.Context, rd *store.Reader, tip, old gitpack.SHA, before func(size int64) error) error {
 	seen := map[gitpack.SHA]bool{tip: true}
 	queue := []gitpack.SHA{tip}
+	var end error = errUpstreamBehind
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
@@ -151,7 +165,7 @@ func descends(ctx context.Context, rd *store.Reader, tip, old gitpack.SHA, befor
 		if !ok {
 			kind, body, err := rd.GetSized(ctx, cur, before)
 			if errors.Is(err, store.ErrNotFound) {
-				return errUpstreamBehind
+				return &walkGapError{commit: cur}
 			}
 			if err != nil {
 				return err
@@ -170,13 +184,14 @@ func descends(ctx context.Context, rd *store.Reader, tip, old gitpack.SHA, befor
 				return nil
 			}
 			if !seen[p] {
-				if len(seen) >= upstreamWalkMax {
-					return errUpstreamBehind
+				if len(seen) >= s.limits.AncestorWalk {
+					end = errWalkTooLong
+					continue
 				}
 				seen[p] = true
 				queue = append(queue, p)
 			}
 		}
 	}
-	return errUpstreamBehind
+	return end
 }

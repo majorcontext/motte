@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/coder/quartz"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"go.majorcontext.com/motte/api"
@@ -79,7 +80,6 @@ func (e *homeError) details() map[string]any {
 // homePeers are the calls of this server to the homes of its repositories.
 type homePeers struct {
 	byName map[string]*homePeer
-	reads  bool
 	cancel context.CancelFunc
 	copies sync.WaitGroup
 }
@@ -126,7 +126,7 @@ func newHomePeers(cfg Config, limits Limits, registry *prometheus.Registry, now 
 	wrong := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_home_bad_content_total", Help: "Copies from a home that failed the check of their objects."}, []string{"home"})
 	registry.MustRegister(calls, copied, wrong)
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &homePeers{byName: map[string]*homePeer{}, reads: cfg.HomeReads, cancel: cancel}
+	p := &homePeers{byName: map[string]*homePeer{}, cancel: cancel}
 	for name, h := range cfg.Homes {
 		p.byName[name] = &homePeer{
 			Home: h, name: name, limits: limits, now: now, clock: clk, ctx: ctx, copies: &p.copies,
@@ -150,13 +150,35 @@ func (p *homePeers) close() {
 	}
 }
 
-// homeOf returns the home that err, the answer of a read of refs, names, when this server reads from it.
-func (s *Server) homeOf(err error) *homePeer {
+// homeOf returns the home that this server reads repo from when err, the answer of a read of refs or commits, is
+// HomeElsewhere or a miss, and else err. HomeElsewhere stays for a home that this server does not know, and for a
+// repository with no guards yet: nobody said which of its refs may move freely.
+func (s *Server) homeOf(ctx context.Context, repo store.Repo, err error) (*homePeer, meta.HomeGuards, error) {
 	var elsewhere *meta.HomeElsewhere
-	if !s.homes.reads || !errors.As(err, &elsewhere) {
-		return nil
+	if !errors.As(err, &elsewhere) && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, errHistoryIncomplete) {
+		return nil, meta.HomeGuards{}, err
 	}
-	return s.homes.byName[elsewhere.Home]
+	row, rowErr := s.index.Repo(ctx, repo.Path)
+	if rowErr != nil && !errors.Is(rowErr, meta.ErrNotFound) {
+		return nil, meta.HomeGuards{}, rowErr
+	}
+	if rowErr != nil || row.Home == "" {
+		return nil, meta.HomeGuards{}, err
+	}
+	h := s.homes.byName[row.Home]
+	if h == nil || row.Guards == nil {
+		return nil, meta.HomeGuards{}, &meta.HomeElsewhere{Home: row.Home}
+	}
+	return h, *row.Guards, nil
+}
+
+// resumeFrom lets the next copy of repo start from commit when this process has copied nothing of repo yet.
+func (h *homePeer) resumeFrom(repo store.Repo, commit gitpack.SHA) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.last[repo.String()]; !ok {
+		h.last[repo.String()] = commit
+	}
 }
 
 func (h *homePeer) client(repo string, budget time.Duration) *client.Client {
@@ -219,42 +241,53 @@ func (h *homePeer) call(ctx context.Context, repo, op string, read func(context.
 	return err
 }
 
-func (s *Server) listHomeRefs(w http.ResponseWriter, r *http.Request, c call, h *homePeer) error {
-	var out api.Refs
-	if err := h.call(r.Context(), c.claims.Repo, "refs", func(ctx context.Context, cl *client.Client) (err error) {
-		out.Refs, err = cl.Refs(ctx)
-		return err
-	}); err != nil {
+func (s *Server) listHomeRefs(w http.ResponseWriter, r *http.Request, c call, h *homePeer, guards meta.HomeGuards) error {
+	hr := &homeRead{h: h, guards: guards, repo: c.repo, wait: h.patience()}
+	defer hr.wait.Stop()
+	refs, err := s.readHome(r, hr, func(ctx context.Context) (map[string]string, error) {
+		return s.index.HomeRefs(ctx, c.claims.Repo)
+	}, func(ctx context.Context) (refs []api.Ref, err error) {
+		return refs, h.call(ctx, c.claims.Repo, "refs", func(ctx context.Context, cl *client.Client) (err error) {
+			refs, err = cl.Refs(ctx)
+			return err
+		})
+	})
+	if err != nil {
 		return err
 	}
-	if out.Refs == nil {
-		out.Refs = []api.Ref{}
-	}
-	s.writeJSON(w, http.StatusOK, out)
+	s.writeJSON(w, http.StatusOK, api.Refs{Refs: append([]api.Ref{}, refs...)})
 	return nil
 }
 
 // getHomeRef answers with the tip that the home has now, and only when this server holds the commit.
-func (s *Server) getHomeRef(w http.ResponseWriter, r *http.Request, c call, h *homePeer, name string) error {
-	var ref api.Ref
-	if err := h.call(r.Context(), c.claims.Repo, "ref", func(ctx context.Context, cl *client.Client) (err error) {
-		ref, err = cl.Ref(ctx, name)
-		return err
-	}); err != nil {
-		return err
-	}
-	tip, err := gitpack.ParseSHA(ref.Commit)
+func (s *Server) getHomeRef(w http.ResponseWriter, r *http.Request, c call, h *homePeer, guards meta.HomeGuards, name string) error {
+	hr := &homeRead{h: h, guards: guards, repo: c.repo, wait: h.patience()}
+	defer hr.wait.Stop()
+	refs, err := s.readHome(r, hr, func(ctx context.Context) (map[string]string, error) {
+		commit, err := s.index.HomeRef(ctx, c.claims.Repo, name)
+		return map[string]string{name: commit}, err
+	}, func(ctx context.Context) ([]api.Ref, error) {
+		var ref api.Ref
+		err := h.call(ctx, c.claims.Repo, "ref", func(ctx context.Context, cl *client.Client) (err error) {
+			ref, err = cl.Ref(ctx, name)
+			return err
+		})
+		if err == nil && ref.Name != name {
+			err = &homeError{code: api.CodeHomeUnavailable, home: h.name, reason: homeFailed}
+		}
+		return []api.Ref{ref}, err
+	})
 	if err != nil {
-		return &homeError{code: api.CodeHomeUnavailable, home: h.name, reason: homeFailed}
+		return err
 	}
-	_, err = s.copyMissing(r.Context(), c.repo, h, tip)
-	if errors.Is(err, store.ErrNotFound) {
-		return &homeError{code: api.CodeHomeUnavailable, home: h.name, reason: homeFailed, commit: ref.Commit}
-	}
+	tip, err := gitpack.ParseSHA(refs[0].Commit)
 	if err != nil {
 		return err
 	}
-	s.writeJSON(w, http.StatusOK, ref)
+	if _, err := s.copyMissing(r.Context(), c.repo, h, hr.wait, tip); err != nil {
+		return homeLacks(err, h, tip)
+	}
+	s.writeJSON(w, http.StatusOK, refs[0])
 	return nil
 }
 
@@ -262,7 +295,7 @@ func (s *Server) getHomeRef(w http.ResponseWriter, r *http.Request, c call, h *h
 // copies the commit from there and reads again. The first read has given back its memory before the wait.
 func (s *Server) fromHome(read handlerFunc, named func(r *http.Request, body []byte) []string) handlerFunc {
 	return func(w http.ResponseWriter, r *http.Request, c call) error {
-		if !s.homes.reads || c.repo.Prefix != repos.Prefix {
+		if len(s.homes.byName) == 0 || c.repo.Prefix != repos.Prefix {
 			return read(w, r, c)
 		}
 		var body []byte
@@ -274,16 +307,9 @@ func (s *Server) fromHome(read handlerFunc, named func(r *http.Request, body []b
 			r.Body = io.NopCloser(bytes.NewReader(body))
 		}
 		err := read(w, r, c)
-		if !errors.Is(err, store.ErrNotFound) && !errors.Is(err, errHistoryIncomplete) {
-			return err
-		}
-		row, rowErr := s.index.Repo(r.Context(), c.repo.Path)
-		if rowErr != nil || row.Home == "" {
-			return err
-		}
-		h := s.homes.byName[row.Home]
+		h, _, err := s.homeOf(r.Context(), c.repo, err)
 		if h == nil {
-			return &meta.HomeElsewhere{Home: row.Home}
+			return err
 		}
 		var commits []gitpack.SHA
 		for _, name := range named(r, body) {
@@ -291,7 +317,9 @@ func (s *Server) fromHome(read handlerFunc, named func(r *http.Request, body []b
 				commits = append(commits, sha)
 			}
 		}
-		copied, cerr := s.copyMissing(r.Context(), c.repo, h, commits...)
+		wait := h.patience()
+		defer wait.Stop()
+		copied, cerr := s.copyMissing(r.Context(), c.repo, h, wait, commits...)
 		if cerr != nil {
 			return cerr
 		}
@@ -326,8 +354,11 @@ func bodyCommits(_ *http.Request, body []byte) []string {
 	return req.Commits
 }
 
-// copyMissing copies the commits that this server lacks and reports whether there was one.
-func (s *Server) copyMissing(ctx context.Context, repo store.Repo, h *homePeer, commits ...gitpack.SHA) (bool, error) {
+// patience is the timer of the longest wait of one request for copies.
+func (h *homePeer) patience() *quartz.Timer { return h.clock.NewTimer(h.limits.HomeWait, "home") }
+
+// copyMissing copies the commits that this server lacks and reports whether there was one. It waits until wait fires.
+func (s *Server) copyMissing(ctx context.Context, repo store.Repo, h *homePeer, wait *quartz.Timer, commits ...gitpack.SHA) (bool, error) {
 	has, err := s.objects.Has(ctx, repo, commits)
 	if err != nil {
 		return false, err
@@ -337,7 +368,7 @@ func (s *Server) copyMissing(ctx context.Context, repo store.Repo, h *homePeer, 
 		if ok {
 			continue
 		}
-		if err := s.waitCopy(ctx, repo, h, commits[i]); err != nil {
+		if err := s.waitCopy(ctx, repo, h, wait, commits[i]); err != nil {
 			return false, err
 		}
 		copied = true
@@ -345,9 +376,9 @@ func (s *Server) copyMissing(ctx context.Context, repo store.Repo, h *homePeer, 
 	return copied, nil
 }
 
-// waitCopy joins the copy of the commit, or starts it, and waits for it at most Limits.HomeWait. The copy goes on when
-// the request ends.
-func (s *Server) waitCopy(ctx context.Context, repo store.Repo, h *homePeer, want gitpack.SHA) error {
+// waitCopy joins the copy of the commit, or starts it, and waits for it until wait fires. The copy goes on when the
+// request ends.
+func (s *Server) waitCopy(ctx context.Context, repo store.Repo, h *homePeer, wait *quartz.Timer, want gitpack.SHA) error {
 	key := repo.String() + " " + want.String()
 	h.mu.Lock()
 	f := h.flights[key]
@@ -373,12 +404,10 @@ func (s *Server) waitCopy(ctx context.Context, repo store.Repo, h *homePeer, wan
 		})
 	}
 	h.mu.Unlock()
-	timer := h.clock.NewTimer(h.limits.HomeWait, "home")
-	defer timer.Stop()
 	select {
 	case <-f.done:
 		return f.err
-	case <-timer.C:
+	case <-wait.C:
 		return &homeError{code: api.CodeHomeCopying, home: h.name, commit: want.String()}
 	case <-ctx.Done():
 		return ctx.Err()

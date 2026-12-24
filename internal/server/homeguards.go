@@ -1,0 +1,275 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/coder/quartz"
+
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/refname"
+	"go.majorcontext.com/motte/internal/repos"
+	"go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/meta"
+)
+
+const (
+	homeAttempts = 3
+	// homeAddPage bounds the names of one write of first commits, so it stays under the statement limits of a database.
+	homeAddPage = 1000
+)
+
+const (
+	homeNotDescended = "not_descended"
+	homeUnproven     = "unproven"
+	homeFixed        = "fixed"
+)
+
+type homeRefRefused struct {
+	home, repo, ref, from, to, reason string
+	walked                            int
+}
+
+func (e *homeRefRefused) code() api.Code {
+	if e.reason == homeFixed {
+		return api.CodeHomeRefChanged
+	}
+	return api.CodeHomeRefRewritten
+}
+
+// accept is the command that accepts the move. The home chose the name of the ref, so a shell must not read it.
+func (e *homeRefRefused) accept() string {
+	name := e.ref
+	if strings.ContainsFunc(name, func(c rune) bool {
+		return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("/._-", c))
+	}) {
+		name = "'" + strings.ReplaceAll(name, "'", `'\''`) + "'"
+	}
+	return fmt.Sprintf("motte repo accept --from %s --to %s -- %s %s", e.from, e.to, strings.TrimPrefix(e.repo, repos.Prefix+":"), name)
+}
+
+func (e *homeRefRefused) Error() string {
+	why := map[string]string{
+		homeNotDescended: "which does not descend from it",
+		homeUnproven:     fmt.Sprintf("and the newest %d commits do not prove that it descends from it", e.walked),
+		homeFixed:        "and the ref is fixed",
+	}[e.reason]
+	return fmt.Sprintf("the server %q moved the guarded ref %q from %s to %s, %s. An operator who knows why accepts it with: %s", e.home, e.ref, e.from, e.to, why, e.accept())
+}
+
+func (e *homeRefRefused) details() map[string]any {
+	return map[string]any{"home": e.home, "ref": e.ref, "from": e.from, "to": e.to, "reason": e.reason, "accept": e.accept()}
+}
+
+func validGuards(g *api.HomeGuards) bool {
+	return len(g.Forward)+len(g.Fixed) <= maxProtectedPatterns &&
+		!slices.ContainsFunc(slices.Concat(g.Forward, g.Fixed), func(p string) bool { return !refname.ValidPattern(p) })
+}
+
+func (s *Server) registerHomeGuards(mux *http.ServeMux) {
+	s.handle(mux, "PUT /v1/repos/{path}/home-guards", s.setHomeGuards, grant.ScopeOperator)
+	s.handle(mux, "POST /v1/repos/{path}/home-refs/accept", s.acceptHomeRef, grant.ScopeOperator)
+}
+
+func (s *Server) setHomeGuards(w http.ResponseWriter, r *http.Request, c call) error {
+	var req api.HomeGuards
+	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+		return err
+	}
+	if !repoPath.MatchString(r.PathValue("path")) || !validGuards(&req) {
+		return errBody
+	}
+	repo := repos.Text(r.PathValue("path"))
+	if err := s.index.SetHomeGuards(r.Context(), repo, meta.HomeGuards(req), meta.HomeAudit(meta.HomeGuardsRoute, meta.HomeGuardsReplaced, repo, "", operatorActor(c))); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) acceptHomeRef(w http.ResponseWriter, r *http.Request, c call) error {
+	var req api.AcceptHomeRef
+	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+		return err
+	}
+	if !repoPath.MatchString(r.PathValue("path")) || !refname.Valid(req.Ref) || !lowerHex(req.From, 40, 40) || !lowerHex(req.To, 40, 40) {
+		return errBody
+	}
+	repo := repos.Text(r.PathValue("path"))
+	e := meta.HomeAudit(meta.HomeAcceptRoute, meta.HomeRefAccepted+" "+req.From+" "+req.To, repo, req.Ref, operatorActor(c))
+	if err := s.index.MoveHomeRef(r.Context(), repo, req.Ref, req.From, req.To, nil, &e); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+type homeRead struct {
+	h      *homePeer
+	guards meta.HomeGuards
+	repo   store.Repo
+	// wait bounds the time that the request waits for copies, all together.
+	wait *quartz.Timer
+}
+
+// readHome always reads the accepted commits before fetch reads the home. So a home that never moved a ref back can not
+// look as if it had: what another replica accepted before was at the home before this read of it.
+func (s *Server) readHome(r *http.Request, hr *homeRead, accepted func(context.Context) (map[string]string, error), fetch func(context.Context) ([]api.Ref, error)) ([]api.Ref, error) {
+	for i := range homeAttempts {
+		if i > 0 {
+			h, guards, err := s.homeOf(r.Context(), hr.repo, &meta.HomeElsewhere{Home: hr.h.name})
+			if h == nil {
+				return nil, err
+			}
+			hr.h, hr.guards = h, guards
+		}
+		was, err := accepted(r.Context())
+		if err != nil {
+			return nil, err
+		}
+		refs, err := fetch(r.Context())
+		if err != nil {
+			return nil, err
+		}
+		settled, err := s.judgeHomeRefs(r, hr, was, refs)
+		if err != nil {
+			return nil, err
+		}
+		if settled {
+			return refs, nil
+		}
+	}
+	return nil, store.ErrBusy
+}
+
+// judgeHomeRefs checks refs against the accepted commits and moves these forward. It is false when another writer moved
+// one of them, or changed the guards, in between.
+func (s *Server) judgeHomeRefs(r *http.Request, hr *homeRead, was map[string]string, refs []api.Ref) (bool, error) {
+	matches := func(patterns []string, name string) bool {
+		return slices.ContainsFunc(patterns, func(p string) bool { return refname.Match(p, name) })
+	}
+	first, moved := map[string]string{}, []api.Ref(nil)
+	var refused error
+	seen := make(map[string]bool, len(refs))
+	for _, ref := range refs {
+		if seen[ref.Name] || !refname.Valid(ref.Name) || !lowerHex(ref.Commit, 40, 40) {
+			return false, &homeError{code: api.CodeHomeUnavailable, home: hr.h.name, reason: homeFailed}
+		}
+		seen[ref.Name] = true
+		old, fixed := was[ref.Name], matches(hr.guards.Fixed, ref.Name)
+		switch {
+		case old == ref.Commit, !fixed && !matches(hr.guards.Forward, ref.Name):
+		case old == "":
+			first[ref.Name] = ref.Commit
+		case fixed:
+			if refused == nil {
+				refused = s.refuse(hr, ref, old, homeFixed)
+			}
+		default:
+			moved = append(moved, ref)
+		}
+	}
+	settled := true
+	names := slices.Sorted(maps.Keys(first))
+	for page := range slices.Chunk(names, homeAddPage) {
+		add := make(map[string]string, len(page))
+		for _, name := range page {
+			add[name] = first[name]
+		}
+		n, err := s.index.AddHomeRefs(r.Context(), hr.repo.String(), add)
+		if err != nil {
+			return false, err
+		}
+		settled = settled && n == len(add)
+	}
+	if refused != nil {
+		return false, refused
+	}
+	for _, ref := range moved {
+		old := was[ref.Name]
+		if err := s.homeDescends(r, hr, ref, old); err != nil {
+			return false, err
+		}
+		err := s.index.MoveHomeRef(r.Context(), hr.repo.String(), ref.Name, old, ref.Commit, &hr.guards, nil)
+		var lost *meta.HomeRefConflict
+		if errors.As(err, &lost) {
+			settled = settled && lost.Current == ref.Commit
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	return settled, nil
+}
+
+func (s *Server) refuse(hr *homeRead, ref api.Ref, old, reason string) error {
+	hr.h.calls.WithLabelValues(hr.h.name, "guard", reason).Inc()
+	return &homeRefRefused{home: hr.h.name, repo: hr.repo.String(), ref: ref.Name, from: old, to: ref.Commit, reason: reason, walked: s.limits.AncestorWalk}
+}
+
+// homeDescends copies the new commit of a guarded ref and proves that it descends from old. A commit that the walk
+// finds missing says nothing about the ref, so it is copied too and the walk starts again.
+func (s *Server) homeDescends(r *http.Request, hr *homeRead, ref api.Ref, old string) error {
+	tip, err := gitpack.ParseSHA(ref.Commit)
+	if err != nil {
+		return err
+	}
+	base, err := gitpack.ParseSHA(old)
+	if err != nil {
+		return err
+	}
+	hr.h.resumeFrom(hr.repo, base)
+	need := tip
+	for range homeAttempts {
+		if _, err := s.copyMissing(r.Context(), hr.repo, hr.h, hr.wait, need); err != nil {
+			return homeLacks(err, hr.h, need)
+		}
+		err := s.walkHome(r, hr.repo, tip, base)
+		var gap *walkGapError
+		switch {
+		case errors.As(err, &gap):
+			need = gap.commit
+			continue
+		case errors.Is(err, errWalkTooLong):
+			return s.refuse(hr, ref, old, homeUnproven)
+		case errors.Is(err, errUpstreamBehind):
+			return s.refuse(hr, ref, old, homeNotDescended)
+		}
+		return err
+	}
+	return &homeError{code: api.CodeHomeCopying, home: hr.h.name, commit: ref.Commit}
+}
+
+func (s *Server) walkHome(r *http.Request, repo store.Repo, tip, old gitpack.SHA) error {
+	if err := s.drainBefore(r.Context(), repo.String(), tip.String()); err != nil {
+		return err
+	}
+	const base = reserveRead + upstreamWalkBytes
+	release, err := s.reserve(r, base)
+	if err != nil {
+		return err
+	}
+	hold := s.holding(r, base, release)
+	defer hold.drop()
+	rd, err := s.objects.Reader(r.Context(), repo)
+	if err != nil {
+		return err
+	}
+	return s.descends(r.Context(), rd, tip, old, func(size int64) error { return hold.grow(upstreamWalkBytes + readCost(size, 3)) })
+}
+
+// homeLacks is err, or the answer for a commit that the home names and does not have.
+func homeLacks(err error, h *homePeer, commit gitpack.SHA) error {
+	if errors.Is(err, store.ErrNotFound) {
+		return &homeError{code: api.CodeHomeUnavailable, home: h.name, reason: homeFailed, commit: commit.String()}
+	}
+	return err
+}

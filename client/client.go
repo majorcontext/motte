@@ -836,6 +836,17 @@ func (c *Client) PutRepo(ctx context.Context, path string, r api.PutRepoRequest)
 	return c.do(ctx, http.MethodPut, "/v1/repos"+segs(path), r, nil)
 }
 
+// SetHomeGuards replaces the guards of the repository at path, whose home is another server. An accepted commit stays.
+func (c *Client) SetHomeGuards(ctx context.Context, path string, g api.HomeGuards) error {
+	return c.do(ctx, http.MethodPut, "/v1/repos"+segs(path, "home-guards"), g, nil)
+}
+
+// AcceptHomeRef makes a.To the accepted commit of a guarded ref. ErrGenerationConflict means that the accepted commit
+// is not a.From.
+func (c *Client) AcceptHomeRef(ctx context.Context, path string, a api.AcceptHomeRef) error {
+	return c.do(ctx, http.MethodPost, "/v1/repos"+segs(path, "home-refs", "accept"), a, nil)
+}
+
 // DeleteRepo starts the delete of a repository, or reports on it. It returns true when the delete has finished
 // (204) and false while it goes on (202). A path that never named a repository is ErrNotFound.
 func (c *Client) DeleteRepo(ctx context.Context, path string) (bool, error) {

@@ -37,13 +37,14 @@ func (s *Server) registerControlPlane(mux *http.ServeMux) {
 	s.registerUserTokens(mux)
 	s.registerKeys(mux)
 	s.registerRefPolicy(mux)
+	s.registerHomeGuards(mux)
 	s.registerLands(mux)
 	s.registerPositions(mux)
 	s.registerEvents(mux)
 }
 
 func repoView(r meta.Repo) api.Repo {
-	return api.Repo{Repo: repos.Prefix + ":" + r.Path, Path: r.Path, Name: r.Name, Owner: r.Owner, CreatedAt: r.CreatedAt.UTC().Format(time.RFC3339), Home: r.Home}
+	return api.Repo{Repo: repos.Prefix + ":" + r.Path, Path: r.Path, Name: r.Name, Owner: r.Owner, CreatedAt: r.CreatedAt.UTC().Format(time.RFC3339), Home: r.Home, Guards: (*api.HomeGuards)(r.Guards)}
 }
 
 func (s *Server) createRepo(w http.ResponseWriter, r *http.Request, _ call) error {
@@ -115,10 +116,10 @@ func (s *Server) putRepo(w http.ResponseWriter, r *http.Request, _ call) error {
 	if err != nil || len(req.Owner) == 0 || len(req.Owner) > 256 || !repoPath.MatchString(path) {
 		return errBody
 	}
-	if _, known := s.homes.byName[req.Home]; req.Home != "" && !known {
+	if _, known := s.homes.byName[req.Home]; req.Home != "" && !known || (req.Home != "") != (req.Guards != nil) || req.Guards != nil && !validGuards(req.Guards) {
 		return errBody
 	}
-	want := meta.Repo{Path: path, Name: name, Owner: req.Owner, Home: req.Home}
+	want := meta.Repo{Path: path, Name: name, Owner: req.Owner, Home: req.Home, Guards: (*meta.HomeGuards)(req.Guards)}
 	err = s.requireRepo(r.Context(), want)
 	if errors.Is(err, meta.ErrNotFound) && !errors.Is(err, meta.ErrRepoDeleted) {
 		if err = s.newRepo(r.Context(), want); errors.Is(err, meta.ErrExists) {

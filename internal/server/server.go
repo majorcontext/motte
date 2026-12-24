@@ -59,11 +59,9 @@ type Config struct {
 	RangeCacheBytes int64
 	// Limits are the size limits of the requests. Zero fields take the defaults.
 	Limits Limits
-	// Homes are the other servers that may own the refs of a repository, by name.
+	// Homes are the other servers that may own the refs of a repository, by name. The server reads the refs of such a
+	// repository there and copies the commits that it lacks.
 	Homes map[string]Home
-	// HomeReads makes this server read the refs of a repository from its home and copy the commits that it lacks. Without
-	// it the server refuses the refs of every repository with a home elsewhere.
-	HomeReads bool
 	// Audience is the public URL of this server. A grant of another server names it exactly. Empty refuses every one.
 	Audience string
 	// WalkRefs are the refs whose default commit walk the service computes after each move. Nil means the default

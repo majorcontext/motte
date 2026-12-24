@@ -66,12 +66,29 @@ func TestRepoCreateWithAHomeNeedsTheRollbackRuleAccepted(t *testing.T) {
 		{[]string{"--path", path, "--no-rollback", "w"}, 2, "usage"},
 		{[]string{"--path", path, "--home", "east", "w"}, 2, "no replica may run an older release"},
 		{[]string{"--path", path, "--home", "west", "--no-rollback", "w"}, 1, "invalid_body"},
-		{[]string{"--path", path, "--home", "east", "--no-rollback", "w"}, 0, path + "\n"},
+		{[]string{"--path", path, "--home", "east", "--no-rollback", "w"}, 0, "guards: forward [\"main\"], fixed [\"refs/tags/*\"]\n" + path + "\n"},
+		{[]string{"--path", path, "--fixed", "v*", "w"}, 2, "usage"},
 		{[]string{"--path", path, "w"}, 1, "vcs_generation_conflict"},
 	} {
 		var out bytes.Buffer
 		if code := runRepo(t.Context(), append([]string{"create"}, c.args...), func(k string) string { return env[k] }, &out, &out); code != c.code || !strings.Contains(out.String(), c.out) {
 			t.Errorf("create %v: exit %d, %q, want %d and %q", c.args, code, out.String(), c.code, c.out)
+		}
+	}
+	for _, c := range []struct {
+		args string
+		code int
+		out  string
+	}{
+		{"guards --fixed v* " + path, 0, "guards: forward [], fixed [\"v*\"]\n"},
+		{"guards --forward  " + path, 0, "guards: forward [], fixed []\n"},
+		{"guards", 2, "usage"},
+		{"accept --from " + strings.Repeat("1", 40) + " --to " + strings.Repeat("2", 40) + " -- " + path + " main", 1, "vcs_generation_conflict"},
+		{"accept -- " + path + " main", 2, "usage"},
+	} {
+		var out bytes.Buffer
+		if code := runRepo(t.Context(), strings.Split(c.args, " "), func(k string) string { return env[k] }, &out, &out); code != c.code || !strings.Contains(out.String(), c.out) {
+			t.Errorf("%s: exit %d, %q, want %d and %q", c.args, code, out.String(), c.code, c.out)
 		}
 	}
 }
