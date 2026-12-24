@@ -19,9 +19,11 @@ const sizeBytes = 4
 
 // mergeNeed is the memory that a merge of layers over records reserves. The builder holds the size file that it writes,
 // and the merge holds the size files of its inputs while it reads, unless that would pass the whole budget: then it
-// reads none, and writes the sizes of no layer.
+// reads none, and writes the sizes of no layer. The builder copies its records once, after the last read, so the
+// buffers of the reads and that copy are never held together.
 func mergeNeed(layers []midx.Entry, records int) (need int64, inputSizes bool) {
-	need = (2*int64(midx.RecordSize)+sizeBytes)*int64(records) + 4<<20 + 3*graphBytes(layers)
+	recs := int64(midx.RecordSize) * int64(records)
+	need = recs + max(recs+4<<20, iterBytes(len(layers), records)) + sizeBytes*int64(records) + 3*graphBytes(layers)
 	var sized int64
 	for _, e := range layers {
 		if e.Sizes != "" {
@@ -32,6 +34,12 @@ func mergeNeed(layers []midx.Entry, records int) (need int64, inputSizes bool) {
 		return withInputs, true
 	}
 	return need, false
+}
+
+// iterBytes bounds what the record streams of layers over records hold while a merge reads them: one chunk for each
+// layer, and never more than the records.
+func iterBytes(layers, records int) int64 {
+	return readBudgetFactor * int64(midx.RecordSize) * int64(min(records, layers*midx.IterChunk))
 }
 
 // sizeKey is the key of the size file, or "" when there is none.

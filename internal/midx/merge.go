@@ -16,7 +16,9 @@ type Iter interface {
 // ReadFunc reads n bytes at off of one layer file.
 type ReadFunc func(ctx context.Context, off, n int64) ([]byte, error)
 
-const iterChunk = 4096
+// IterChunk is the most records that an iterator reads at once, 1.75 MiB of a layer file. A read of a bucket costs a
+// round trip, so a merge of a million records in small chunks spends its time budget on round trips.
+const IterChunk = 1 << 16
 
 type fileIter struct {
 	ctx  context.Context
@@ -41,7 +43,7 @@ func (it *fileIter) Next() (Record, bool, error) {
 		return Record{}, false, nil
 	}
 	if it.i-it.base >= len(it.buf)/RecordSize {
-		c := min(iterChunk, it.d.N-it.i)
+		c := min(IterChunk, it.d.N-it.i)
 		b, err := it.read(it.ctx, int64(it.i)*RecordSize, int64(c)*RecordSize)
 		if err != nil {
 			return Record{}, false, err
@@ -59,6 +61,7 @@ func (it *fileIter) Next() (Record, bool, error) {
 		if !bytes.Equal(it.hash.Sum(nil), it.d.tail[len(it.d.tail)-trailer:]) {
 			return Record{}, false, ErrCorrupt
 		}
+		it.buf = nil
 	}
 	return r, true, nil
 }

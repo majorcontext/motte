@@ -299,7 +299,7 @@ func (s *Service) runTail(ctx context.Context, repo Repo, t *tailState, budget *
 			return false
 		}
 		*budget--
-		merged, err := s.mergeOnce(ctx, repo, inlineMaxObjects, true)
+		_, merged, err := s.mergeOnce(ctx, repo, inlineMaxObjects, true)
 		if err != nil {
 			return false
 		}
@@ -417,8 +417,6 @@ func (x idxRecords) Next() (midx.Record, bool, error) {
 	return midx.Record{SHA: sha, Off: uint32(off)}, true, nil
 }
 
-// mergeOnce merges the newest run that the rule picks. A write calls it with try set, and it then reserves from
-// inlineBudget and does nothing when that lacks the bytes.
 // afterLastGraph returns the layers newer than the newest layer that has a graph. A tail merge stops there, so a write
 // reads and writes no graph.
 func afterLastGraph(layers []midx.Entry) []midx.Entry {
@@ -450,10 +448,12 @@ func (s *Service) tailRun(layers []midx.Entry) int {
 	return len(run)
 }
 
-func (s *Service) mergeOnce(ctx context.Context, repo Repo, maxObjects int, try bool) (bool, error) {
+// mergeOnce merges the newest run that the rule picks, and returns the records of that run, also when the merge fails. A
+// write calls it with try set, and it then reserves from inlineBudget and does nothing when that lacks the bytes.
+func (s *Service) mergeOnce(ctx context.Context, repo Repo, maxObjects int, try bool) (records int, merged bool, err error) {
 	m, _, err := s.loadManifest(ctx, repo)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	layers := m.Layers
 	if try {
@@ -461,16 +461,19 @@ func (s *Service) mergeOnce(ctx context.Context, repo Repo, maxObjects int, try 
 	}
 	run, ok := s.planMerge(layers, maxObjects)
 	if !ok {
-		return false, nil
+		return 0, false, nil
+	}
+	for _, e := range run {
+		records += e.Objects
 	}
 	ctx, end := StartRootSpan(ctx, "vcs.maintain.merge", attribute.Int("layers", len(run)), attribute.String("class", run[0].Class), attribute.Bool("tail", try))
 	var did opCount
 	err = s.mergeRun(ctx, repo, run, try, &did)
 	end(err, attribute.Int64("objects", did.objects))
 	if errors.Is(err, errStale) {
-		return false, nil
+		return records, false, nil
 	}
-	return err == nil, err
+	return records, err == nil, err
 }
 
 func (s *Service) compactOnce(ctx context.Context, repo Repo) (bool, error) {
@@ -726,7 +729,8 @@ func (s *Service) compactRun(ctx context.Context, repo Repo, layers []midx.Entry
 	for _, p := range r.packs {
 		biggest = max(biggest, p.Bytes)
 	}
-	need := total + 2*biggest*int64(max(conc, 1)) + (3*int64(midx.RecordSize)+2*sizeBytes)*int64(r.objects()) + 4<<20 + 3*graphBytes(layers)
+	recs := int64(midx.RecordSize) * int64(r.objects())
+	need := total + 2*biggest*int64(max(conc, 1)) + recs + max(2*recs, iterBytes(len(layers), r.objects())) + 2*sizeBytes*int64(r.objects()) + 4<<20 + 3*graphBytes(layers)
 	class := layers[0].Class
 	splitNeed := need + 2*total + splitEntryBytes*int64(r.objects()) + 2*gitpack.MaxObjectBytes
 	split := class != midx.ClassBlob && splitNeed <= MemoryBudget/2

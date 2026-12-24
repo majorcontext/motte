@@ -98,6 +98,8 @@ type shrinkState struct {
 	level, cuts int
 	floorCut    bool
 	retryAt     time.Time
+	// run is the records of the merge that the last cut stopped, and 0 for the other steps.
+	run int
 }
 
 type schedState struct {
@@ -128,21 +130,29 @@ func (s *Service) updateShrink(repo Repo, step string, f func(*shrinkState)) {
 	s.sched.shrink[key] = st
 }
 
-func (s *Service) shrinkCut(repo Repo, step string) {
+func (s *Service) shrinkCut(repo Repo, step string, run int) {
 	now := s.clk.Now()
 	s.updateShrink(repo, step, func(st *shrinkState) {
 		if st.level >= maxShrink {
 			st.floorCut = true
 		}
+		st.run = run
 		st.level = min(st.level+1, maxShrink)
 		st.cuts = min(st.cuts+1, 8)
 		st.retryAt = now.Add(min(retryBase<<(st.cuts-1), retryMax))
 	})
 }
 
-func (s *Service) shrinkDone(repo Repo, step string) {
+// shrinkDone grows the bound of a step that finished work. A merge of fewer records than the run that was cut does not
+// show that this run fits its time: it does not let the run back in before its wait ends, and does not reset the wait.
+func (s *Service) shrinkDone(repo Repo, step string, full Budget, run int) {
+	now := s.clk.Now()
 	s.updateShrink(repo, step, func(st *shrinkState) {
-		if st.level--; st.level <= 0 {
+		smaller := run < st.run
+		if smaller && (st.level == 0 || now.Before(st.retryAt) && shrinkBudget(full, st.level-1).Objects >= st.run) {
+			return
+		}
+		if st.level--; st.level <= 0 && !smaller {
 			*st = shrinkState{}
 			return
 		}
@@ -221,6 +231,7 @@ func (s *Service) MaintainWithin(ctx context.Context, repo Repo, b Budgets) (Res
 		reason.n.Add(1)
 		res.Yielded = true
 	}
+	var run int
 	step := func(idx int, bud Budget, inPass bool, f func(context.Context, Budget) (bool, error)) (did, stop bool, err error) {
 		name := StepNames[idx]
 		left := bud.Time
@@ -234,7 +245,8 @@ func (s *Service) MaintainWithin(ctx context.Context, repo Repo, b Budgets) (Res
 			s.stats.blocked.Add(1)
 			return false, false, nil
 		}
-		bud = shrinkBudget(bud, s.shrinkLevel(repo, name))
+		full := bud
+		bud, run = shrinkBudget(full, s.shrinkLevel(repo, name)), 0
 		began := s.clk.Now()
 		defer func() {
 			s.stats.stepNanos[idx].Add(int64(s.clk.Since(began)))
@@ -251,7 +263,7 @@ func (s *Service) MaintainWithin(ctx context.Context, repo Repo, b Budgets) (Res
 		switch {
 		case err == nil:
 			if did {
-				s.shrinkDone(repo, name)
+				s.shrinkDone(repo, name, full, run)
 			} else if s.shrinkIdle(repo, name) {
 				s.stats.blocked.Add(1)
 			}
@@ -261,7 +273,7 @@ func (s *Service) MaintainWithin(ctx context.Context, repo Repo, b Budgets) (Res
 			return did, false, nil
 		case ctx.Err() == nil && s.cutBeforeWrites(cctx):
 			if started {
-				s.shrinkCut(repo, name)
+				s.shrinkCut(repo, name, run)
 			}
 			yield(&s.stats.yieldTime)
 			return false, true, nil
@@ -271,7 +283,10 @@ func (s *Service) MaintainWithin(ctx context.Context, repo Repo, b Budgets) (Res
 	compact := func(c context.Context, bud Budget) (bool, error) {
 		return s.compactWithin(c, repo, formatGit, bud.Bytes, bud.Objects, bud.Conc, bud.Packs, true)
 	}
-	merge := func(c context.Context, bud Budget) (bool, error) { return s.mergeOnce(c, repo, bud.Objects, false) }
+	merge := func(c context.Context, bud Budget) (did bool, err error) {
+		run, did, err = s.mergeOnce(c, repo, bud.Objects, false)
+		return did, err
+	}
 	native := func(c context.Context, bud Budget) (bool, error) { return s.compactNative(c, repo, bud) }
 	convert := func(c context.Context, bud Budget) (bool, error) { return s.convertNative(c, repo, bud) }
 	var slice int

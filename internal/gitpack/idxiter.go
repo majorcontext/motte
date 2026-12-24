@@ -29,7 +29,7 @@ type IdxIter struct {
 	big   []byte
 }
 
-const idxChunk = 8192
+const idxChunk = 1 << 16
 
 // NewIdxIter returns an iterator over the n entries of an index. get reads a range of the index, and the rest of it
 // when n is negative.
@@ -72,7 +72,9 @@ func (it *IdxIter) Next() (SHA, int64, bool, error) {
 		}
 		off = int64(binary.BigEndian.Uint64(it.big[8*k:]))
 	}
-	it.i++
+	if it.i++; it.i == it.n {
+		it.names, it.offs = nil, nil
+	}
 	return s, off, true, nil
 }
 

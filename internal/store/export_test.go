@@ -145,7 +145,7 @@ func LayerCount(s *Service, repo Repo) (int, error) {
 
 var ShrinkBudget = shrinkBudget
 
-func ShrinkCut(s *Service, repo Repo)       { s.shrinkCut(repo, "compact") }
+func ShrinkCut(s *Service, repo Repo)       { s.shrinkCut(repo, "compact", 0) }
 func ShrinkIdle(s *Service, repo Repo) bool { return s.shrinkIdle(repo, "compact") }
 func ForgetRepo(s *Service, repo Repo)      { s.Forget(repo, nil) }
 
