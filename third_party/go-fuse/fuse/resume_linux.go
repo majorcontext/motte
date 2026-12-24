@@ -16,6 +16,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -57,7 +59,7 @@ func newServerOn(fs RawFileSystem, fd int, opts *MountOptions) (*Server, error) 
 			opts:        &o,
 		},
 		opts:       &o,
-		maxReaders: 1,
+		maxReaders: min(max(runtime.GOMAXPROCS(0), minMaxReaders), maxMaxReaders),
 		ready:      make(chan error, 1),
 	}
 	ms.reqPool.New = func() any {
@@ -86,8 +88,11 @@ func newServerOn(fs RawFileSystem, fd int, opts *MountOptions) (*Server, error) 
 	return ms, nil
 }
 
+// finishNew keeps fd for the readers: ServeFD cannot make a descriptor then,
+// because a failure there would end a connection that the caller committed to.
 func (ms *Server) finishNew(fd int) {
-	unix.Close(fd)
+	unix.CloseOnExec(fd)
+	ms.resume.readFD = fd
 	ms.fuseFD.loops.Add(1)
 	ms.ready <- nil
 }
@@ -95,10 +100,12 @@ func (ms *Server) finishNew(fd int) {
 // NewServerOnFD starts a server on fd, which must be an open, non-blocking
 // /dev/fuse descriptor whose FUSE_INIT has not been read. It reads and answers
 // FUSE_INIT and records the exchange in Profile. ctx bounds the wait for
-// FUSE_INIT. On success the server holds its own reference and closes fd. On
+// FUSE_INIT. On success the server holds its own reference and owns fd. On
 // error the caller keeps fd; an error that wraps ErrInitConsumed means that the
 // kernel request was read and cannot be read again, so the caller must abort
 // or unmount the connection. Call ServeFD to serve, or CloseFD to discard.
+//
+// The server changes the O_NONBLOCK flag of the open file only from ServeFD on.
 func NewServerOnFD(ctx context.Context, fs RawFileSystem, fd int, opts *MountOptions) (*Server, error) {
 	ms, err := newServerOn(fs, fd, opts)
 	if err != nil {
@@ -117,7 +124,7 @@ func NewServerOnFD(ctx context.Context, fs RawFileSystem, fd int, opts *MountOpt
 		file.SetReadDeadline(pastDeadline)
 		close(cbDone)
 	})
-	req, err := ms.readPolled()
+	req, err := ms.readFrame(true)
 	if !stop() {
 		<-cbDone
 	}
@@ -150,7 +157,7 @@ func NewServerOnFD(ctx context.Context, fs RawFileSystem, fd int, opts *MountOpt
 // request into the dispatcher in memory and requires the recorded reply, the
 // recorded maximum write size and the recorded page size, so a build or a host
 // that would negotiate differently is refused. On success the server holds its
-// own reference and closes fd; on error the caller keeps fd. No filesystem
+// own reference and owns fd; on error the caller keeps fd. No filesystem
 // callback runs before ServeFD.
 func ResumeServerOnFD(fs RawFileSystem, fd int, profile Profile, opts *MountOptions) (*Server, error) {
 	if len(profile.KernelRequest) < int(unsafe.Sizeof(InHeader{}))+16 || len(profile.Reply) == 0 {
@@ -237,10 +244,14 @@ func (ms *Server) CloseFD() error {
 	rc.state = rsDead
 	rc.cond.Broadcast()
 	ms.fuseFD.loops.Done()
+	unix.Close(rc.readFD)
 	return ms.fuseFD.close()
 }
 
-func (ms *Server) readPolled() (*requestAlloc, error) {
+// readFrame reads one request. With polled it waits in the Go poller, under
+// the read deadline of the file; without, it waits in read(2), and only
+// stopReadersLocked can end that wait.
+func (ms *Server) readFrame(polled bool) (*requestAlloc, error) {
 	r := ms.fuseFD
 	r.reqMu.Lock()
 	r.inflightRequestBytes += r.requestBytes()
@@ -249,15 +260,20 @@ func (ms *Server) readPolled() (*requestAlloc, error) {
 	dest := r.readPool.Get().([]byte)
 	var n int
 	var rerr error
-	err := r.conn.Read(func(fd uintptr) bool {
-		for {
-			n, rerr = syscall.Read(int(fd), dest)
-			if rerr != syscall.EINTR {
-				break
+	var err error
+	if polled {
+		err = r.conn.Read(func(fd uintptr) bool {
+			for {
+				n, rerr = syscall.Read(int(fd), dest)
+				if rerr != syscall.EINTR {
+					break
+				}
 			}
-		}
-		return rerr != syscall.EAGAIN
-	})
+			return rerr != syscall.EAGAIN
+		})
+	} else {
+		err = r.withFD(func(fd int) { n, rerr = syscall.Read(fd, dest) })
+	}
 	if err == nil {
 		err = rerr
 	}
@@ -293,7 +309,62 @@ func (ms *Server) terminalLocked(cause error) {
 	rc.state = rsDead
 	rc.cause = cause
 	rc.cond.Broadcast()
-	ms.fuseFD.file.SetReadDeadline(pastDeadline)
+	ms.stopReadersLocked()
+}
+
+func (ms *Server) setNonblock(on bool) error {
+	var err error
+	if cerr := ms.fuseFD.withFD(func(fd int) { err = unix.SetNonblock(fd, on) }); cerr != nil {
+		return cerr
+	}
+	return err
+}
+
+// stopReadersLocked ends the wait of every reader. The order makes one signal
+// enough: a thread that enters read(2) after the flag is set gets EAGAIN, and
+// a thread that waits in it is interrupted, restarts the call and then sees
+// the flag. A read that already took a request completes. The handler that
+// the Go runtime installs for SIGURG restarts calls and tolerates a signal
+// that asks for no preemption.
+func (ms *Server) stopReadersLocked() error {
+	err := ms.setNonblock(true)
+	for _, tid := range ms.resume.readers {
+		err = errors.Join(err, unix.Tgkill(unix.Getpid(), tid, unix.SIGURG))
+	}
+	return err
+}
+
+// settleLocked parks a draining server once no thread is in read(2), and wakes
+// whoever waits for the readers or the requests to end.
+func (ms *Server) settleLocked() {
+	rc := ms.resume
+	if rc.state == rsRunning {
+		return
+	}
+	if rc.state == rsDraining && !rc.starting && len(rc.readers) == 0 {
+		rc.state = rsParked
+	}
+	rc.cond.Broadcast()
+}
+
+// leavePollerLocked moves the server to a file that the Go poller does not
+// watch, because the kernel would wake the poller for every request, and makes
+// the open file blocking.
+func (ms *Server) leavePollerLocked() error {
+	r, fd := ms.fuseFD, ms.resume.readFD
+	if err := unix.SetNonblock(fd, false); err != nil {
+		unix.Close(fd)
+		return err
+	}
+	file := os.NewFile(uintptr(fd), "/dev/fuse")
+	conn, err := file.SyscallConn()
+	if err != nil {
+		file.Close()
+		return err
+	}
+	r.file.Close()
+	r.file, r.conn = file, conn
+	return nil
 }
 
 func (ms *Server) terminal(cause error) {
@@ -385,12 +456,12 @@ func (ms *Server) abortedAfter(err error) bool {
 
 // DisablePoll makes the kernel stop sending FUSE_POLL on the connection that serves mountPoint. A file of the mount
 // that this process opens through the os package joins the runtime poller, and the kernel then sends FUSE_POLL to the
-// server and waits for the answer while it holds the poller's epoll instance; the reader of a resumable server waits
-// in that same poller, so it could never read the request. Call it once after ServeFD runs; the setting belongs to the
+// server and waits for the answer while it holds the poller's epoll instance, which can take the last processor of the
+// Go scheduler from the reader that must answer. Call it once after ServeFD runs; the setting belongs to the
 // connection, so a server that resumes it keeps it, and the server answers every FUSE_POLL with ENOSYS besides.
 func DisablePoll(mountPoint string) error { return pollHack(mountPoint) }
 
-// ServeFD runs the request loop with one reader. It returns nil when the
+// ServeFD runs the readers. It returns nil when the
 // kernel ended the connection or a DESTROY request arrived, the cause when a
 // read or a reply failed (wrapping ErrUnclean for a reply), and ErrQuiesced
 // after a successful Quiesce. However it ends, except by Quiesce, it cancels
@@ -404,7 +475,10 @@ func (ms *Server) ServeFD() (result error) {
 		rc.mu.Unlock()
 		return errors.New("fuse: ServeFD called twice or after CloseFD")
 	}
-	rc.state = rsRunning
+	rc.state, rc.starting = rsRunning, true
+	if err := ms.leavePollerLocked(); err != nil {
+		ms.terminalLocked(fmt.Errorf("fuse: preparing the readers: %w", err))
+	}
 	rc.cond.Broadcast()
 	rc.mu.Unlock()
 	defer close(rc.done)
@@ -422,47 +496,113 @@ func (ms *Server) ServeFD() (result error) {
 	}()
 	ms.fileSystem.Init(ms)
 
-	for {
-		rc.mu.Lock()
-		if rc.state == rsDraining {
-			rc.state = rsParked
-			rc.cond.Broadcast()
-		}
-		for rc.state == rsParked {
-			rc.cond.Wait()
-		}
-		st := rc.state
-		rc.mu.Unlock()
-		switch st {
-		case rsQuiesced:
-			ms.fuseFD.loops.Done()
-			return ErrQuiesced
-		case rsDead:
-			return nil
-		}
-
-		req, rerr := ms.readPolled()
-		if rerr != nil {
-			switch {
-			case errors.Is(rerr, os.ErrDeadlineExceeded):
-			case rerr == syscall.ENOENT || rerr == syscall.EINTR || rerr == syscall.EAGAIN:
-			case rerr == syscall.ENODEV || rerr == syscall.ECONNABORTED:
-				ms.terminal(nil)
-				ms.cancelAll()
-			case ms.abortedAfter(rerr):
-				ms.terminal(nil)
-				ms.cancelAll()
-			default:
-				ms.opts.Logger.Printf("Failed to read from fuse conn: %v", rerr)
-				ms.terminal(fmt.Errorf("fuse: reading a request: %w", rerr))
-			}
-			continue
-		}
-		rc.mu.Lock()
-		rc.inflight++
-		rc.mu.Unlock()
-		go ms.serveOne(req)
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.starting = false
+	if rc.state == rsRunning {
+		go ms.readLoop()
 	}
+	ms.settleLocked()
+	for rc.state != rsQuiesced && rc.state != rsDead {
+		rc.cond.Wait()
+	}
+	if rc.state == rsQuiesced {
+		ms.fuseFD.loops.Done()
+		return ErrQuiesced
+	}
+	return nil
+}
+
+// readLoop reads a request and serves it on the same goroutine, so a request
+// costs no goroutine switch. Another reader must wait in read(2) meanwhile,
+// because a handler can wait for the network.
+func (ms *Server) readLoop() {
+	for {
+		req, ok := ms.readNext()
+		if !ok {
+			return
+		}
+		if req != nil {
+			ms.serveOne(req)
+		}
+	}
+}
+
+// readNext returns the next request, counted as inflight, or nil when the read
+// gave none, and false when the server needs this reader no more. The
+// goroutine keeps its thread during the read, so that stopReadersLocked can
+// signal it. The reader stays registered until the outcome of its read is
+// recorded, because a drain that found no reader earlier would hand on a
+// descriptor whose read failed.
+func (ms *Server) readNext() (*requestAlloc, bool) {
+	rc := ms.resume
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	tid := unix.Gettid()
+	rc.mu.Lock()
+	if rc.state != rsRunning || len(rc.readers) >= ms.maxReaders {
+		rc.mu.Unlock()
+		return nil, false
+	}
+	rc.readers = append(rc.readers, tid)
+	rc.mu.Unlock()
+	leaveLocked := func() {
+		i := slices.Index(rc.readers, tid)
+		rc.readers = slices.Delete(rc.readers, i, i+1)
+	}
+	recorded := false
+	defer func() {
+		if recorded {
+			return
+		}
+		rc.mu.Lock()
+		ms.terminalLocked(fmt.Errorf("%w: a reader ended without an outcome", ErrUnclean))
+		leaveLocked()
+		ms.settleLocked()
+		rc.mu.Unlock()
+		ms.cancelAll()
+	}()
+
+	req, err := ms.readFrame(false)
+	ended := false
+	var cause error
+	switch {
+	case err == nil || err == syscall.ENOENT || err == syscall.EINTR || err == syscall.EAGAIN:
+	case err == syscall.ENODEV || err == syscall.ECONNABORTED || ms.abortedAfter(err):
+		ended = true
+	default:
+		ms.opts.Logger.Printf("Failed to read from fuse conn: %v", err)
+		ended, cause = true, fmt.Errorf("fuse: reading a request: %w", err)
+	}
+
+	rc.mu.Lock()
+	if err == syscall.EAGAIN && rc.state == rsRunning {
+		// A rollback, or another holder of the open file, left the flag set;
+		// a reader that did not clear it would spin.
+		if ferr := ms.setNonblock(false); ferr != nil {
+			ended, cause = true, fmt.Errorf("fuse: preparing the readers: %w", ferr)
+		}
+	}
+	if ended {
+		ms.terminalLocked(cause)
+	}
+	recorded = true
+	leaveLocked()
+	if err == nil {
+		rc.inflight++
+		op := req.inHeader().Opcode
+		// The kernel sends a forget without waiting for an answer, so a new
+		// reader for each would let them pile up, as in Server.loop.
+		if rc.state == rsRunning && len(rc.readers) == 0 && op != _OP_FORGET && op != _OP_BATCH_FORGET {
+			go ms.readLoop()
+		}
+	}
+	ms.settleLocked()
+	rc.mu.Unlock()
+	if ended {
+		ms.cancelAll()
+	}
+	return req, true
 }
 
 func (ms *Server) serveOne(req *requestAlloc) {
@@ -474,7 +614,7 @@ func (ms *Server) serveOne(req *requestAlloc) {
 			ms.terminalLocked(fmt.Errorf("%w: a request ended without an outcome", ErrUnclean))
 		}
 		rc.inflight--
-		rc.cond.Broadcast()
+		ms.settleLocked()
 		rc.mu.Unlock()
 	}()
 	op := req.inHeader().Opcode
@@ -615,7 +755,7 @@ func (ms *Server) finish() error {
 		close(reading.ready)
 	}
 	rc.mu.Lock()
-	for rc.inflight > 0 {
+	for rc.inflight > 0 || len(rc.readers) > 0 {
 		rc.cond.Wait()
 	}
 	cause := rc.cause
@@ -626,7 +766,7 @@ func (ms *Server) finish() error {
 	return cause
 }
 
-// WaitParked returns once a Quiesce has stopped the reader, with requests that were read perhaps still running, or
+// WaitParked returns once a Quiesce has stopped the readers, with requests that were read perhaps still running, or
 // when ctx ends or the server ended.
 func (ms *Server) WaitParked(ctx context.Context) error {
 	rc := ms.resume
@@ -658,7 +798,7 @@ func (ms *Server) WaitingToQuiesce() int {
 	return rc.quiesceWaiters
 }
 
-// Quiesce stops the reader, waits until every request that was read has been
+// Quiesce stops the readers, waits until every request that was read has been
 // answered, and returns a new descriptor on the same open file; the server
 // then no longer uses its own. It duplicates before it commits, so a failure
 // leaves the server serving. Another holder of the connection must not read
@@ -708,14 +848,13 @@ func (ms *Server) Quiesce(ctx context.Context) (int, error) {
 	}
 	defer unwatch()
 	rc.state = rsDraining
-	rc.mu.Unlock()
-	ms.fuseFD.file.SetReadDeadline(pastDeadline)
-
-	rc.mu.Lock()
 	rollback := func(err error) (int, error) {
 		if rc.state == rsDraining || rc.state == rsParked {
 			rc.state = rsRunning
-			ms.fuseFD.file.SetReadDeadline(time.Time{})
+			ms.setNonblock(false)
+			if !rc.starting {
+				go ms.readLoop()
+			}
 			rc.cond.Broadcast()
 		}
 		rc.mu.Unlock()
@@ -729,6 +868,10 @@ func (ms *Server) Quiesce(ctx context.Context) (int, error) {
 		}
 		return -1, cause
 	}
+	if err := ms.stopReadersLocked(); err != nil {
+		return rollback(err)
+	}
+	ms.settleLocked()
 	for rc.state == rsDraining && ctx.Err() == nil {
 		rc.cond.Wait()
 	}
