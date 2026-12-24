@@ -53,8 +53,9 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request, c call) error
 	}
 	pub, err := signing.ParsePublicRaw(raw)
 	class := meta.KeyClass(req.Class)
+	tag, known := map[meta.KeyClass]string{meta.KeyEnclave: deviceKidTag, meta.KeyFile: deviceKidTag, meta.KeyServer: meta.ServerKidPrefix}[class]
 	bad := err != nil || req.Principal == "" || len(req.Principal) > 256 || strings.ContainsAny(req.Principal, " \t\r\n") ||
-		class != meta.KeyEnclave && class != meta.KeyFile || len(req.Scopes) == 0 || len(req.Repos) > keyReposMax ||
+		!known || class == meta.KeyServer && len(req.Repos) == 0 || len(req.Scopes) == 0 || len(req.Repos) > keyReposMax ||
 		slices.ContainsFunc(req.Scopes, func(sc string) bool { return sc != string(grant.ScopeRead) && sc != string(grant.ScopeWrite) })
 	for _, repo := range req.Repos {
 		if _, err := store.ParseRepo(repo); err != nil {
@@ -64,7 +65,7 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request, c call) error
 	if bad {
 		return errBody
 	}
-	k := meta.Key{Kid: signing.KeyID(deviceKidTag, pub), Principal: req.Principal, Public: pub.Raw(), Class: class, Scopes: req.Scopes, Repos: req.Repos}
+	k := meta.Key{Kid: signing.KeyID(tag, pub), Principal: req.Principal, Public: pub.Raw(), Class: class, Scopes: req.Scopes, Repos: req.Repos}
 	if err := s.index.CreateKey(r.Context(), k, operatorActor(c)); err != nil {
 		if errors.Is(err, meta.ErrExists) {
 			s.writeError(w, api.CodeGenerationConflict, "the key is already registered", nil)

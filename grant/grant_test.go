@@ -102,6 +102,29 @@ func TestMintRejectsIncompleteClaims(t *testing.T) {
 	}
 }
 
+func TestAGrantWithAnAudienceNamesThePersonOfItsWrites(t *testing.T) {
+	t.Parallel()
+	s := Signer{Kid: "k", Key: mlKey(t)}
+	who := &OnBehalf{Principal: "p", Label: "l"}
+	for _, c := range []struct {
+		claims Claims
+		ok     bool
+	}{
+		{Claims{Scope: ScopeRead, Aud: "u"}, true},
+		{Claims{Scope: ScopeWrite, Aud: "u", OnBehalf: who}, true},
+		{Claims{Scope: ScopeWrite, Aud: "u"}, false},
+		{Claims{Scope: ScopeWrite, OnBehalf: who}, false},
+		{Claims{Scope: ScopeRead, Aud: "u", OnBehalf: who}, false},
+		{Claims{Scope: ScopeWrite, Aud: "u", OnBehalf: &OnBehalf{Principal: "p", Device: "dk_1"}}, false},
+		{Claims{Scope: ScopeMerge, Aud: "u", Refs: []string{"main"}, OnBehalf: who}, false},
+	} {
+		c.claims.Repo = "n:a"
+		if _, err := s.Mint(c.claims); (err == nil) != c.ok {
+			t.Errorf("Mint(%+v) = %v, want ok = %v", c.claims, err, c.ok)
+		}
+	}
+}
+
 func TestRefsBelongToMergeGrantsAndMustBePatterns(t *testing.T) {
 	t.Parallel()
 	priv := mlKey(t)

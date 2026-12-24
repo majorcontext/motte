@@ -28,6 +28,19 @@ This create is the point of no return, so the command needs `--no-rollback`. The
 
 To roll back before the first repository with a home: remove `MOTTE_HOMES`, then replace the replicas. The empty column stays and the older release ignores it. After the first repository with a home, do not roll back below this release. `GET /v1/repos` shows `home` on each repository that has one.
 
+## Keys of other servers
+
+The server that is the home of a repository trusts the other server by a registered key (`docs/architecture.md`, section Keys of other servers). On the home:
+
+1. Replace every replica. An older replica refuses these keys.
+2. Set `MOTTE_AUDIENCE` to the public URL of the home.
+3. Register the public key of the other server, with each repository that it may use: `motte key add --principal SERVER --public-key FILE --class server --scope read --scope write --repo native:PATH`.
+4. On the other server, give the entry of `MOTTE_HOMES` the same URL text and the kid that the command printed.
+
+To change the public URL of the home, change both sides: the grants name one URL, and the home accepts one. First make the home answer at the new URL as well as at the old one. Then set `MOTTE_AUDIENCE` on the home to the new URL, and right after it the `url` of `MOTTE_HOMES` on the other server. Between these two changes the home answers 401 to the other server, so its reads of refs and its pushes fail, and they work again after the second change. Remove the old URL last.
+
+To roll back the home below the release that has these keys: the older release refuses them, and the other server cannot reach the home until the upgrade. The keys stay in the registry.
+
 ## Benchmarking on a host
 
 `motte-loadtest bench` needs a Linux host with Docker, `gcloud` and a bucket. It makes none of them. One way to make them:

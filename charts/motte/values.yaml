@@ -66,6 +66,10 @@ trustedKeysSecret:
 # Repository homes, has the order and the rollback rule.
 homes: []
 
+# audience is the public URL of this service, exactly as the MOTTE_HOMES of other servers has it. It sets MOTTE_AUDIENCE.
+# Without it the service refuses every grant of another server.
+audience: ""
+
 # otlpEndpoint enables OTLP trace export when set.
 otlpEndpoint: ""
 

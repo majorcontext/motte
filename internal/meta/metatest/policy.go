@@ -44,8 +44,8 @@ func mergeRules(t *testing.T, s meta.Store) {
 	if err != nil || second.Commit != commitB || second.Generation == first.Generation {
 		t.Fatalf("swap = %+v, %v", second, err)
 	}
-	refConflict(t, s.MergeDeleteRef(ctx, repoText, "main", first.Generation, nil))
-	ok(t, s.MergeDeleteRef(ctx, repoText, "main", second.Generation, nil))
+	refConflict(t, s.MergeDeleteRef(ctx, repoText, "main", first.Generation, meta.WriterMerge, nil))
+	ok(t, s.MergeDeleteRef(ctx, repoText, "main", second.Generation, meta.WriterMerge, nil))
 	_, err = s.Ref(ctx, repoText, "main")
 	is(t, err, meta.ErrNotFound)
 }
@@ -57,7 +57,7 @@ func oneMergeWins(t *testing.T, s meta.Store) {
 	}), isConflict)
 	cur, err := s.Ref(ctx, repoText, "x")
 	ok(t, err)
-	onlyOneWins(t, race(func(int) error { return s.MergeDeleteRef(ctx, repoText, "x", cur.Generation, nil) }), isConflict)
+	onlyOneWins(t, race(func(int) error { return s.MergeDeleteRef(ctx, repoText, "x", cur.Generation, meta.WriterMerge, nil) }), isConflict)
 	if evs := refEvents(t, s, repoText, "x"); len(evs) != 2 {
 		t.Errorf("events = %+v, want the one create and the one delete", evs)
 	}

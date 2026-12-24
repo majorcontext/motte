@@ -85,7 +85,7 @@ func homedRefusals(t *testing.T, s meta.Store) {
 		"delete ref":       func() error { return s.DeleteRef(ctx, "ws1", 1, homedText, "main", 1) },
 		"merge create ref": func() error { _, err := s.MergeRef(ctx, homedText, "main", 0, commitA); return err },
 		"merge ref":        func() error { _, err := s.MergeRef(ctx, homedText, "main", 1, commitA); return err },
-		"merge delete ref": func() error { return s.MergeDeleteRef(ctx, homedText, "main", 1, nil) },
+		"merge delete ref": func() error { return s.MergeDeleteRef(ctx, homedText, "main", 1, meta.WriterMerge, nil) },
 		"update create":    update("", commitA),
 		"update":           update(commitA, commitB),
 		"update delete":    update(commitA, ""),

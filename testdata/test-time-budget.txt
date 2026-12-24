@@ -74,7 +74,8 @@ calibrate 0.037
 # The registered key tests start six SQLite servers: the routes and rights table, the store plane refusal, the push of an OIDC person beside a refused device grant, and the revocation, outage and unknown kid cases, which serve in a synctest bubble over the stores of their server.
 # The key and audit route tests start five more servers: three on SQLite for the key routes, the audit route and the token lifetime, and the merge attribution test on SQLite and on PostgreSQL.
 # The two tests of repository homes start one SQLite server each: the refused routes, and the create at a given path.
-count internal/server servers 210
+# The two tests of the keys of other servers start one SQLite server each.
+count internal/server servers 212
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
@@ -115,7 +116,8 @@ count cmd/motte-vfsd processes 1
 # The nine key and audit conformance cases start one fake proxy each.
 # TestLargeValuesThroughTheFake runs its three parts on three fakes in parallel, so that the longest part, not their sum, sets the package time.
 # The two home conformance cases start one fake proxy each.
-count meta/d1 servers 81
+# The test of the migration of the server keys starts one more.
+count meta/d1 servers 82
 # TestRealProxy starts one wrangler process for each of its two cases when MOTTE_D1_WRANGLER=1; CI does not set it.
 count meta/d1 processes 2
 # One schema for each conformance case, with the 8 position conformance cases, the paged listing of pending lands, and the search manifest swap and its race against a collector.

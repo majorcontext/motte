@@ -8,17 +8,21 @@ import (
 )
 
 // KeyClass is the kind of key that signs: "enclave" and "file" are device keys, "agent" is a key that a device
-// delegates to.
+// delegates to, "server" is the key of another server.
 type KeyClass string
 
 const (
 	KeyEnclave KeyClass = "enclave"
 	KeyFile    KeyClass = "file"
 	KeyAgent   KeyClass = "agent"
+	KeyServer  KeyClass = "server"
 )
 
 // AgentKidPrefix starts the kid of an agent key.
 const AgentKidPrefix = "ak_"
+
+// ServerKidPrefix starts the kid of the key of another server.
+const ServerKidPrefix = "sk_"
 
 // Key is the record of a registered public key. CreatedAt is set by the backend. RevokedAt is zero for a key that is
 // not revoked. Public is empty for an agent key that RevokeKey recorded before any device registered it.
@@ -31,7 +35,7 @@ type Key struct {
 	RevokedAt      time.Time
 }
 
-// KeyStore keeps the registry of device and agent keys.
+// KeyStore keeps the registry of device, agent and server keys.
 type KeyStore interface {
 	// CreateKey stores k and, in the same unit, the audit entry KeyAudit of the actor. ErrExists when k.Kid exists, and
 	// then no entry is stored.

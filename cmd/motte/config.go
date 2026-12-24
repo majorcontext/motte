@@ -50,6 +50,7 @@ type config struct {
 	s3           s3.Options
 	keys         []grant.Key
 	homes        map[string]server.Home
+	audience     string
 	otlp         bool
 	importBound  bool
 	retention    time.Duration
@@ -101,6 +102,7 @@ type config struct {
 //	MOTTE_S3_PATH_STYLE optional, s3 only: true or false, default false
 //	MOTTE_TRUSTED_KEYS  JSON list of {"kid","key","scopes"}; key is the base64 raw ML-DSA-65 public key (1952 bytes)
 //	MOTTE_HOMES         optional; JSON object from a server name to {"url","kid","key_file"}; the servers that may own the refs of a repository
+//	MOTTE_AUDIENCE      optional; the public URL of this service, which the grants of other servers name; without it they are refused
 //	MOTTE_OIDC_ISSUER   optional; enables OIDC identities on the git routes: the exact iss claim
 //	MOTTE_OIDC_AUDIENCE the aud claim; required with the issuer
 //	MOTTE_OIDC_RULES    JSON list of {"principals","repos","scope"}; scope is read or write, or admin with no repos; required with the issuer
@@ -308,6 +310,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 		return config{}, err
 	}
 	c.keys = keys
+	if c.audience = getenv("MOTTE_AUDIENCE"); c.audience != "" && !homeURL(c.audience) {
+		return config{}, errors.New("MOTTE_AUDIENCE must be an https url, or an http url of a loopback address, with no user, query or fragment")
+	}
 	if c.homes, err = parseHomes(getenv("MOTTE_HOMES")); err != nil {
 		return config{}, err
 	}

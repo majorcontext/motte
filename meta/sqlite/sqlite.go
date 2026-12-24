@@ -552,6 +552,11 @@ var (
 	mergeWriter = writer{fence: sqlcore.OwnsRefs("?3"), kind: meta.WriterMerge}
 )
 
+func (w writer) as(kind string) writer {
+	w.kind = kind
+	return w
+}
+
 func (s *Store) SwapRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
 	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha, meta.Numbering{}, nil)
 }
@@ -564,8 +569,8 @@ func (s *Store) DeleteRef(ctx context.Context, ws string, epoch uint64, repo, na
 	return s.deleteRef(ctx, nodeWriter, ws, epoch, repo, name, expect, nil)
 }
 
-func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect int64, actor *meta.Actor) error {
-	return s.deleteRef(ctx, mergeWriter, "", 0, repo, name, expect, actor)
+func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect int64, kind string, actor *meta.Actor) error {
+	return s.deleteRef(ctx, mergeWriter.as(kind), "", 0, repo, name, expect, actor)
 }
 
 // swapRef takes every generation from the row 'ref_generation' of counters, which the same transaction increments, so

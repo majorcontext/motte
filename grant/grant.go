@@ -83,9 +83,12 @@ type Claims struct {
 	// moves only the refs that a pattern matches, and a merge grant without Refs is not valid. No other scope carries
 	// Refs.
 	Refs []string `json:"refs,omitempty"`
-	// OnBehalf names the person that a merge grant acts for. No other scope carries it.
+	// OnBehalf names the person that a merge grant, or a write grant with Aud, acts for. No other grant carries it.
 	OnBehalf *OnBehalf `json:"on_behalf,omitempty"`
-	Exp      int64     `json:"exp"`
+	// Aud is the public URL of the server that a grant of another server is for. Only VerifyServer accepts a grant
+	// with it. Such a grant has the scope read or write, and with write it names the person in OnBehalf.
+	Aud string `json:"aud,omitempty"`
+	Exp int64  `json:"exp"`
 }
 
 // MaxRefs is the most patterns that a grant holds.
@@ -97,7 +100,7 @@ func (c Claims) MovesRef(name string) bool {
 }
 
 func (c Claims) valid() bool {
-	if !c.onBehalfValid() {
+	if !c.onBehalfValid() || c.Aud != "" && c.Scope != ScopeRead && c.Scope != ScopeWrite {
 		return false
 	}
 	if len(c.Refs) > 0 && (c.Scope != ScopeMerge || len(c.Refs) > MaxRefs || slices.ContainsFunc(c.Refs, func(p string) bool { return !refname.ValidPattern(p) })) {
@@ -194,7 +197,7 @@ func NewVerifier(keys ...Key) *Verifier {
 // Verify returns the claims of token when a known key signed it, the scope is
 // allowed for that key, the claims are complete, now is before Exp and Exp is within MaxLife and Skew of now.
 func (v *Verifier) Verify(token string, now time.Time) (Claims, error) {
-	return verify(token, now, v.importBound, func(kid string) (signing.Public, []Scope, bool) {
+	return verify(token, now, v.importBound, "", func(kid string) (signing.Public, []Scope, bool) {
 		k, ok := v.keys[kid]
 		return k.Public, k.Scopes, ok
 	})
@@ -203,10 +206,19 @@ func (v *Verifier) Verify(token string, now time.Time) (Claims, error) {
 // VerifyWith is Verify for a key that the caller finds by the kid of the grant: lookup returns the public key and the
 // scopes that it may sign, and false for a kid that it does not accept.
 func VerifyWith(token string, now time.Time, lookup func(kid string) (signing.Public, []Scope, bool)) (Claims, error) {
-	return verify(token, now, true, lookup)
+	return verify(token, now, true, "", lookup)
 }
 
-func verify(token string, now time.Time, importBound bool, lookup func(kid string) (signing.Public, []Scope, bool)) (Claims, error) {
+// VerifyServer is VerifyWith for the grant that another server signed for the server at audience. The Aud of the grant
+// must be exactly audience, and an empty audience accepts no grant.
+func VerifyServer(token, audience string, now time.Time, lookup func(kid string) (signing.Public, []Scope, bool)) (Claims, error) {
+	if audience == "" {
+		return Claims{}, ErrGrant
+	}
+	return verify(token, now, true, audience, lookup)
+}
+
+func verify(token string, now time.Time, importBound bool, audience string, lookup func(kid string) (signing.Public, []Scope, bool)) (Claims, error) {
 	if len(token) > MaxTokenBytes {
 		return Claims{}, ErrGrant
 	}
@@ -221,6 +233,9 @@ func verify(token string, now time.Time, importBound bool, lookup func(kid strin
 	}
 	var c Claims
 	if json.Unmarshal(body, &c) != nil {
+		return Claims{}, ErrGrant
+	}
+	if c.Aud != audience {
 		return Claims{}, ErrGrant
 	}
 	pub, scopes, ok := lookup(c.Kid)

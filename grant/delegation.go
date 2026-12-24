@@ -41,8 +41,9 @@ type Delegation struct {
 	Exp       int64    `json:"exp"`
 }
 
-// OnBehalf names who a merge grant acts for. Only a merge grant carries it. Device is empty for a person that no device
-// key vouched for, and Agent is empty when the person acts with no agent.
+// OnBehalf names who a merge grant, or a write grant of another server, acts for. No other grant carries it. Device is
+// empty for a person that no device key vouched for, and Agent is empty when the person acts with no agent. A write grant
+// of another server has neither.
 type OnBehalf struct {
 	Principal string `json:"principal"`
 	Device    string `json:"device,omitempty"`
@@ -151,9 +152,12 @@ func (d Delegation) Verify(device signing.Public, payload, sig []byte, now time.
 }
 
 func (c Claims) onBehalfValid() bool {
-	if c.OnBehalf == nil {
-		return true
+	o, server := c.OnBehalf, c.Aud != "" && c.Scope == ScopeWrite
+	if o == nil {
+		return !server
 	}
-	o := c.OnBehalf
-	return c.Scope == ScopeMerge && o.Principal != "" && (o.Device != "" || o.Agent == "") && validLabel(o.Label)
+	if server && (o.Device != "" || o.Agent != "") {
+		return false
+	}
+	return (server || c.Scope == ScopeMerge) && o.Principal != "" && (o.Device != "" || o.Agent == "") && validLabel(o.Label)
 }

@@ -217,6 +217,17 @@ func TestTheGraceOfRetiredFilesIsAtLeastTwiceTheLongestRead(t *testing.T) {
 	}
 }
 
+func TestTheAudienceIsAURLOfAServer(t *testing.T) {
+	t.Parallel()
+	keys := `[{"kid":"k","key":"` + publicKeyText(t) + `","scopes":["node"]}]`
+	for audience, ok := range map[string]bool{"": true, "https://m.example/x": true, "http://m.example": false, "m.example": false} {
+		env := map[string]string{"MOTTE_DATABASE_URL": "x", "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": "d", "MOTTE_TRUSTED_KEYS": keys, "MOTTE_AUDIENCE": audience}
+		if c, err := loadConfig(func(k string) string { return env[k] }); (err == nil) != ok || ok && c.audience != audience {
+			t.Errorf("audience %q = %q, %v, want ok = %v", audience, c.audience, err, ok)
+		}
+	}
+}
+
 func TestNativeWritesSelectTheListedRepositories(t *testing.T) {
 	t.Parallel()
 	on, err := parseNative("repos:native:repo_a,gh:o/n")

@@ -356,7 +356,9 @@ func landLogRules(t *testing.T, s meta.Store) {
 
 func landRefDeleteDropsMeta(t *testing.T, s meta.Store) {
 	for name, del := range map[string]func(meta.Ref) error{
-		"delete by generation": func(r meta.Ref) error { return s.MergeDeleteRef(ctx, repoText, landRef, r.Generation, nil) },
+		"delete by generation": func(r meta.Ref) error {
+			return s.MergeDeleteRef(ctx, repoText, landRef, r.Generation, meta.WriterMerge, nil)
+		},
 		"delete by commit": func(r meta.Ref) error {
 			_, err := s.UpdateRef(ctx, repoText, landRef, r.Commit, "", meta.WriterMerge, nil)
 			return err
@@ -380,7 +382,7 @@ func landLostDeleteKeepsMeta(t *testing.T, s meta.Store) {
 	_, err := s.Claim(ctx, "ws1", 1, "o1", repoText)
 	ok(t, err)
 	lost := map[string]func() error{
-		"merge delete": func() error { return s.MergeDeleteRef(ctx, repoText, landRef, 1, nil) },
+		"merge delete": func() error { return s.MergeDeleteRef(ctx, repoText, landRef, 1, meta.WriterMerge, nil) },
 		"node delete":  func() error { return s.DeleteRef(ctx, "ws1", 1, repoText, landRef, 1) },
 		"delete by commit": func() error {
 			_, err := s.UpdateRef(ctx, repoText, landRef, commitA, "", meta.WriterMerge, nil)
@@ -399,7 +401,7 @@ func landLostDeleteKeepsMeta(t *testing.T, s meta.Store) {
 	lead(t, s, "o1")
 	_, err = s.LandRef(ctx, landMove(commitA, commitB), "o1", t0)
 	ok(t, err)
-	refConflict(t, s.MergeDeleteRef(ctx, repoText, landRef, seed.Generation, nil))
+	refConflict(t, s.MergeDeleteRef(ctx, repoText, landRef, seed.Generation, meta.WriterMerge, nil))
 	if rows, err := s.LandLogSince(ctx, repoText, landRef, commitA, 10); err != nil || len(rows) != 2 {
 		t.Errorf("log after a delete by a stale generation = %+v, %v, want 2 rows", rows, err)
 	}

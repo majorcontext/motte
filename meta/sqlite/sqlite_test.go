@@ -3,6 +3,7 @@ package sqlite_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -131,4 +132,33 @@ func TestTheSequenceMigrationRefusesABodyThatHasNoCommitOrder(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM small_bodies`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("bodies after the refused migration = %d, %v; want 1", n, err)
 	}
+}
+
+func TestTheServerKeyMigrationKeepsTheKeys(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "meta.db")
+	open := func() (meta.Store, error) {
+		s, err := sqlite.Open(t.Context(), path)
+		if err == nil {
+			t.Cleanup(func() { _ = s.Close() })
+		}
+		return s, err
+	}
+	_, err := open()
+	db, dbErr := sql.Open("sqlite", path)
+	if err != nil || dbErr != nil {
+		t.Fatal(err, dbErr)
+	}
+	defer db.Close()
+	metatest.MigrateKeys(t, func(q string) (out []string, err error) {
+		rows, err := db.QueryContext(t.Context(), q)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for text := ""; rows.Next() && err == nil; out = append(out, text) {
+			err = rows.Scan(&text)
+		}
+		return out, errors.Join(err, rows.Err())
+	}, open)
 }

@@ -61,6 +61,8 @@ type Config struct {
 	Limits Limits
 	// Homes are the other servers that may own the refs of a repository, by name.
 	Homes map[string]Home
+	// Audience is the public URL of this server. A grant of another server names it exactly. Empty refuses every one.
+	Audience string
 	// WalkRefs are the refs whose default commit walk the service computes after each move. Nil means the default
 	// branch; an empty list turns the precompute off.
 	WalkRefs    []string
@@ -113,6 +115,7 @@ type Server struct {
 	bearer         authenticate
 	bearerGit      authenticate
 	deviceKeys     *devicekey.Verifier
+	audience       string
 	gitHuman       access.Authenticator
 	personAuth     access.Authenticator
 	personRepoAuth access.Authenticator
@@ -208,7 +211,7 @@ func New(cfg Config) *Server {
 	}
 	var key access.Authenticator
 	var keyNames access.Namer
-	s.deviceKeys = cfg.DeviceKeys
+	s.deviceKeys, s.audience = cfg.DeviceKeys, cfg.Audience
 	if cfg.DeviceKeys != nil {
 		k := access.Key{Verifier: cfg.DeviceKeys, Seen: noteActor}
 		key, keyNames = k, k

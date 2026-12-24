@@ -60,16 +60,16 @@ func readPublicKey(path string, stdin io.Reader) (string, error) {
 
 // runKey is `motte key add|list|revoke`. The service accepts it only with an operator grant.
 func runKey(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
-	const usage = "motte key add --principal P --public-key FILE|- --class enclave|file --scope S... --repo R... | list | revoke KID"
+	const usage = "motte key add --principal P --public-key FILE|- --class enclave|file|server --scope S... --repo R... | list | revoke KID"
 	if len(args) < 1 {
 		fmt.Fprintln(stderr, "usage: "+usage)
 		return 2
 	}
 	fs := flag.NewFlagSet("key "+args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	principal := fs.String("principal", "", "the person, such as an email")
+	principal := fs.String("principal", "", "the person, such as an email, or the name of the other server")
 	pubFile := fs.String("public-key", "", "file of the base64 public key, or - for standard input")
-	class := fs.String("class", "", "enclave or file")
+	class := fs.String("class", "", "enclave, file or server")
 	var scopes, repos list
 	fs.Var(&scopes, "scope", "read or write (repeatable)")
 	fs.Var(&repos, "repo", "repository text such as native:repo_X (repeatable)")

@@ -31,8 +31,8 @@ type refWrite struct {
 }
 
 // writeRefAs is the one path that moves a ref, for every route. A merge grant writes with no workspace fence and may
-// write a protected ref. A write grant writes the same way, by commit, and may not write a protected ref. A node
-// grant writes by generation under its epoch fence and may not write a protected ref. Any other grant, and a mode that
+// write a protected ref. A write grant writes the same way, by commit, or by generation when another server signed it,
+// and may not write a protected ref. A node grant writes by generation under its epoch fence and may not write a protected ref. Any other grant, and a mode that
 // a scope does not use, moves no ref. A write that succeeds wakes the delivery worker.
 func (s *Server) writeRefAs(ctx context.Context, c call, w refWrite) (meta.Ref, error) {
 	ref, err := s.moveRef(ctx, c, w)
@@ -63,7 +63,7 @@ func (s *Server) keepWalk(repoText, ref string, gen int64, commit string) {
 func (s *Server) moveRef(ctx context.Context, c call, w refWrite) (meta.Ref, error) {
 	repo, scope := c.claims.Repo, c.claims.Scope
 	switch {
-	case scope == grant.ScopeMerge, scope == grant.ScopeWrite && w.ByCommit, scope == grant.ScopeNode && !w.ByCommit:
+	case scope == grant.ScopeMerge, scope == grant.ScopeWrite && (w.ByCommit || c.fromServer()), scope == grant.ScopeNode && !w.ByCommit:
 	default:
 		return meta.Ref{}, errWrongScope
 	}
@@ -75,6 +75,18 @@ func (s *Server) moveRef(ctx context.Context, c call, w refWrite) (meta.Ref, err
 	}
 	if err := s.refProtected(ctx, scope, repo, w.Name); err != nil {
 		return meta.Ref{}, s.homeBefore(ctx, repo, err)
+	}
+	if c.fromServer() && !w.Remove {
+		if err := c.ownsRefs(); err != nil {
+			return meta.Ref{}, err
+		}
+		err := s.requireCommit(ctx, c, w.SHA)
+		if errors.Is(err, errNotFastForward) {
+			err = store.ErrNotFound
+		}
+		if err != nil {
+			return meta.Ref{}, err
+		}
 	}
 	if target := drainTarget(w); target != "" {
 		if err := s.drainBefore(ctx, repo, target); err != nil {
@@ -112,10 +124,10 @@ func (s *Server) writeRef(ctx context.Context, c call, w refWrite, num meta.Numb
 	switch {
 	case w.ByCommit:
 		return s.index.UpdateRefNumbered(ctx, repo, w.Name, w.Old, w.New, scopeKind(scope), num, c.actor)
-	case scope == grant.ScopeMerge && w.Remove:
-		return meta.Ref{}, s.index.MergeDeleteRef(ctx, repo, w.Name, w.Expect, c.actor)
-	case scope == grant.ScopeMerge:
-		return s.index.MergeRefNumbered(ctx, repo, w.Name, w.Expect, w.SHA, num, c.actor)
+	case scope != grant.ScopeNode && w.Remove:
+		return meta.Ref{}, s.index.MergeDeleteRef(ctx, repo, w.Name, w.Expect, scopeKind(scope), c.actor)
+	case scope != grant.ScopeNode:
+		return s.index.MergeRefNumbered(ctx, repo, w.Name, w.Expect, w.SHA, scopeKind(scope), num, c.actor)
 	case w.Remove:
 		return meta.Ref{}, s.index.DeleteRef(ctx, c.claims.WS, c.claims.Epoch, repo, w.Name, w.Expect)
 	}
@@ -141,7 +153,7 @@ func (s *Server) refProtected(ctx context.Context, scope grant.Scope, repo, name
 	return nil
 }
 
-// scopeKind is the writer kind that the event of a commit-compared write records.
+// scopeKind is the writer kind that the event of a write with no workspace records.
 func scopeKind(scope grant.Scope) string {
 	if scope == grant.ScopeMerge {
 		return meta.WriterMerge

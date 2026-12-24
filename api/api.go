@@ -431,7 +431,7 @@ type UserTokens struct {
 const MaxUserTokenTTLSeconds = 86400
 
 // CreateKeyRequest is the body of POST /v1/keys. PublicKey is the raw ML-DSA-65 public key in standard base64. Class
-// is enclave or file. Scopes hold read and write only, and Repos are repository texts. The service derives the kid.
+// is enclave, file or server. Scopes hold read and write only, and Repos are repository texts. The service derives the kid.
 type CreateKeyRequest struct {
 	Principal string   `json:"principal"`
 	PublicKey string   `json:"public_key"`

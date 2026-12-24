@@ -167,16 +167,28 @@ func WithNativePack() Option { return func(o *options) { o.native = true } }
 
 // WithHomes makes the server know other servers by name, as MOTTE_HOMES does. No server answers at their URLs.
 func WithHomes(names ...string) Option {
+	return changing(func(c *server.Config) {
+		c.Homes = map[string]server.Home{}
+		for _, name := range names {
+			c.Homes[name] = server.Home{URL: "https://" + name + ".invalid"}
+		}
+	})
+}
+
+// WithAudience is the public URL that the grants of other servers must name.
+func WithAudience(url string) Option {
+	return changing(func(c *server.Config) { c.Audience = url })
+}
+
+// changing adds change to the changes of the options before it.
+func changing(change func(*server.Config)) Option {
 	return func(o *options) {
 		prev := o.change
 		o.change = func(c *server.Config) {
 			if prev != nil {
 				prev(c)
 			}
-			c.Homes = map[string]server.Home{}
-			for _, name := range names {
-				c.Homes[name] = server.Home{URL: "https://" + name + ".invalid"}
-			}
+			change(c)
 		}
 	}
 }
@@ -207,15 +219,7 @@ func WithIdentity(v identity.Verifier, rules identity.Rules) Option {
 // WithDeviceKeys makes every server of the test accept grants that a registered device key or a delegated agent key
 // signed, verified by v.
 func WithDeviceKeys(v *devicekey.Verifier) Option {
-	return func(o *options) {
-		prev := o.change
-		o.change = func(c *server.Config) {
-			if prev != nil {
-				prev(c)
-			}
-			c.DeviceKeys = v
-		}
-	}
+	return changing(func(c *server.Config) { c.DeviceKeys = v })
 }
 
 // WithFaults applies faults to the server and its replicas.

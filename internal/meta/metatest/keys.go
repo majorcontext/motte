@@ -32,7 +32,7 @@ func keyStored(t *testing.T, s meta.Store) {
 	want := meta.Key{Kid: "dk_1", Principal: "dev@example.test", Public: []byte{1, 2, 3}, Class: meta.KeyEnclave, Scopes: []string{"read", "write"}, Repos: []string{"native:repo_A"}}
 	ok(t, s.CreateKey(ctx, want, meta.Actor{}))
 	is(t, s.CreateKey(ctx, meta.Key{Kid: "dk_1", Principal: "x", Class: meta.KeyFile}, meta.Actor{}), meta.ErrExists)
-	ok(t, s.CreateKey(ctx, meta.Key{Kid: "dk_2", Principal: "dev@example.test", Public: []byte{4}, Class: meta.KeyFile, Scopes: []string{"read"}, Repos: []string{"native:repo_B"}}, meta.Actor{}))
+	ok(t, s.CreateKey(ctx, meta.Key{Kid: "dk_2", Principal: "dev@example.test", Public: []byte{4}, Class: meta.KeyServer, Scopes: []string{"read"}, Repos: []string{"native:repo_B"}}, meta.Actor{}))
 	ok(t, s.RevokeKey(ctx, "dk_2", meta.Actor{}))
 	got, err := s.Keys(ctx)
 	ok(t, err)
@@ -173,15 +173,19 @@ func auditRefUpdate(t *testing.T, s meta.Store) {
 
 func auditMergeWrite(t *testing.T, s meta.Store) {
 	actor := &meta.Actor{Principal: "a@b", Device: "dk_1", Agent: "ak_1", Label: "bot", Class: meta.KeyFile, RequestID: "req-2"}
-	r, err := s.MergeRefNumbered(ctx, repoText, "m", 0, commitA, meta.Numbering{}, actor)
+	r, err := s.MergeRefNumbered(ctx, repoText, "m", 0, commitA, meta.WriterMerge, meta.Numbering{}, actor)
 	ok(t, err)
-	_, err = s.MergeRefNumbered(ctx, repoText, "m", r.Generation+100, commitB, meta.Numbering{}, actor)
+	_, err = s.MergeRefNumbered(ctx, repoText, "m", r.Generation+100, commitB, meta.WriterMerge, meta.Numbering{}, actor)
 	var lost *meta.RefConflict
 	if !errors.As(err, &lost) {
 		t.Fatalf("lost merge write = %v, want a ref conflict", err)
 	}
-	_, err = s.MergeRefNumbered(ctx, repoText, "m", r.Generation, commitB, meta.Numbering{}, actor)
+	_, err = s.MergeRefNumbered(ctx, repoText, "m", r.Generation, commitB, meta.WriterWrite, meta.Numbering{}, actor)
 	ok(t, err)
+	events, err := s.Events(ctx, meta.Partition(repoText, "m"), 0, 10)
+	if ok(t, err); len(events) != 2 || events[0].Kind != meta.WriterMerge || events[1].Kind != meta.WriterWrite {
+		t.Errorf("events = %+v, want the kind of each write", events)
+	}
 	got, _, err := s.Audit(ctx, meta.AuditFilter{Repo: repoText, Kid: "ak_1"}, "", 10)
 	ok(t, err)
 	stored := *actor
@@ -227,16 +231,16 @@ func auditLand(t *testing.T, s meta.Store) {
 
 func auditMergeDelete(t *testing.T, s meta.Store) {
 	actor := &meta.Actor{Principal: "a@b", Device: "dk_1", Agent: "ak_1", Class: meta.KeyFile, RequestID: "req-4"}
-	r, err := s.MergeRefNumbered(ctx, repoText, "gone", 0, commitA, meta.Numbering{}, nil)
+	r, err := s.MergeRefNumbered(ctx, repoText, "gone", 0, commitA, meta.WriterMerge, meta.Numbering{}, nil)
 	ok(t, err)
 	var lost *meta.RefConflict
-	if err := s.MergeDeleteRef(ctx, repoText, "gone", r.Generation+100, actor); !errors.As(err, &lost) {
+	if err := s.MergeDeleteRef(ctx, repoText, "gone", r.Generation+100, meta.WriterMerge, actor); !errors.As(err, &lost) {
 		t.Fatalf("lost delete = %v, want a ref conflict", err)
 	}
 	if got, _, err := s.Audit(ctx, meta.AuditFilter{Principal: "a@b"}, "", 10); err != nil || len(got) != 0 {
 		t.Fatalf("audit after a lost delete = %+v, %v, want none", got, err)
 	}
-	ok(t, s.MergeDeleteRef(ctx, repoText, "gone", r.Generation, actor))
+	ok(t, s.MergeDeleteRef(ctx, repoText, "gone", r.Generation, meta.WriterMerge, actor))
 	got, _, err := s.Audit(ctx, meta.AuditFilter{Principal: "a@b"}, "", 10)
 	ok(t, err)
 	stored := *actor

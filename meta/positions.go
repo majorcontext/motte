@@ -49,7 +49,7 @@ type PositionStore interface {
 	UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num Numbering, actor *Actor) (Ref, error)
 	// MergeRefNumbered is MergeRef that also writes the positions of num in its unit, with the audit entry of a
 	// non-nil actor in the same unit.
-	MergeRefNumbered(ctx context.Context, repo, name string, expect int64, sha string, num Numbering, actor *Actor) (Ref, error)
+	MergeRefNumbered(ctx context.Context, repo, name string, expect int64, sha, kind string, num Numbering, actor *Actor) (Ref, error)
 	// PositionTop returns the highest position of the ref, zero when it has none.
 	PositionTop(ctx context.Context, repo, ref string) (Top, error)
 	// CommitAt returns the commit at position n, or ErrNotFound.

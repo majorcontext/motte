@@ -137,6 +137,34 @@ func (v *Verifier) Claims(r *http.Request) (grant.Claims, identity.Principal, er
 		held, ok = v.Resolve(r.Context(), kid, delegationFn(r))
 		return held.Public, motteScopes(held.Scopes), ok
 	})
+	return v.within(held, claims, err)
+}
+
+// ServerClaims verifies the grant of r that the registered key of another server signed for the server at audience. The
+// principal is the one that the other server asserts in on_behalf, else that of the key, with the kid as its device.
+func (v *Verifier) ServerClaims(r *http.Request, audience string) (grant.Claims, identity.Principal, error) {
+	grantFn := v.Grant
+	if grantFn == nil {
+		grantFn = RequestGrant
+	}
+	var held Resolved
+	claims, err := grant.VerifyServer(grantFn(r), audience, v.now(), func(kid string) (signing.Public, []grant.Scope, bool) {
+		if !strings.HasPrefix(kid, meta.ServerKidPrefix) {
+			return signing.Public{}, nil, false
+		}
+		var ok bool
+		held, ok = v.registered(r.Context(), kid, meta.ServerKidPrefix)
+		return held.Public, motteScopes(held.Scopes), ok
+	})
+	claims, p, err := v.within(held, claims, err)
+	if err == nil && claims.OnBehalf != nil {
+		p.Subject, p.Label = claims.OnBehalf.Principal, claims.OnBehalf.Label
+	}
+	return claims, p, err
+}
+
+// within gives the claims and the principal of held when claims lie within its rights.
+func (v *Verifier) within(held Resolved, claims grant.Claims, err error) (grant.Claims, identity.Principal, error) {
 	// The lookup can wait for a read of the registry, so the clock of VerifyWith can lie before the end of the grant.
 	expired := v.now().Unix() >= claims.Exp
 	if err != nil || expired || !slices.Contains(held.Scopes, string(claims.Scope)) || !slices.Contains(held.Repos, claims.Repo) {
@@ -162,15 +190,7 @@ type Resolved struct {
 func (v *Verifier) Resolve(ctx context.Context, kid, delegation string) (Resolved, bool) {
 	switch {
 	case strings.HasPrefix(kid, "dk_"):
-		k, ok := v.device(ctx, kid)
-		if !ok {
-			return Resolved{}, false
-		}
-		pub, err := signing.ParsePublicRaw(k.Public)
-		if err != nil || signing.KeyID("dk_", pub) != kid {
-			return Resolved{}, false
-		}
-		return Resolved{Public: pub, Principal: principalOf(k), Scopes: slices.Clone(k.Scopes), Repos: slices.Clone(k.Repos)}, true
+		return v.registered(ctx, kid, "dk_")
 	case meta.IsAgentKid(kid):
 		d, k, pub, ok := v.delegated(ctx, kid, delegation)
 		if !ok {
@@ -181,6 +201,19 @@ func (v *Verifier) Resolve(ctx context.Context, kid, delegation string) (Resolve
 		return Resolved{Public: pub, Principal: p, Scopes: d.Scopes, Repos: d.Repos}, true
 	}
 	return Resolved{}, false
+}
+
+// registered returns the live key of the registry whose kid is prefix and the hash of its public key.
+func (v *Verifier) registered(ctx context.Context, kid, prefix string) (Resolved, bool) {
+	k, ok := v.device(ctx, kid)
+	if !ok {
+		return Resolved{}, false
+	}
+	pub, err := signing.ParsePublicRaw(k.Public)
+	if err != nil || signing.KeyID(prefix, pub) != kid {
+		return Resolved{}, false
+	}
+	return Resolved{Public: pub, Principal: principalOf(k), Scopes: slices.Clone(k.Scopes), Repos: slices.Clone(k.Repos)}, true
 }
 
 func principalOf(k meta.Key) identity.Principal {
@@ -255,7 +288,7 @@ func (v *Verifier) fresh() *snapshot {
 	return s
 }
 
-// device returns the live entry of a device key. A kid that the copy does not hold causes one reload, at most one in
+// device returns the live entry of a device or server key. A kid that the copy does not hold causes one reload, at most one in
 // UnknownEvery, and a kid that a reload did not find is refused for NegativeFor without another.
 func (v *Verifier) device(ctx context.Context, kid string) (meta.Key, bool) {
 	look := func() (meta.Key, bool) {

@@ -49,6 +49,20 @@ func TestOpenIsIdempotentAndRefusesAWrongToken(t *testing.T) {
 	}
 }
 
+func TestTheServerKeyMigrationKeepsTheKeys(t *testing.T) {
+	t.Parallel()
+	url := d1test.Start(t)
+	c := d1.NewClient(url, d1test.Token)
+	metatest.MigrateKeys(t, func(q string) (out []string, err error) {
+		res, err := c.Query(t.Context(), d1.Q(q))
+		for text, i := "", 0; i < len(res.Rows) && err == nil; i++ {
+			err = res.Rows[i].Scan(&text)
+			out = append(out, text)
+		}
+		return out, err
+	}, func() (meta.Store, error) { return d1.Open(t.Context(), url, d1test.Token) })
+}
+
 // checkLargeValues covers a manifest of 2.5 MiB, which exceeds the 2,000,000 bytes of a D1 value and which a Worker must
 // encode without spreading it into one call, a land log over what one D1 value holds, and the epochs next to 2^53, which
 // a double cannot tell apart.

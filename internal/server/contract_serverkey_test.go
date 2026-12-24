@@ -1,0 +1,144 @@
+package server_test
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/meta"
+	"go.majorcontext.com/motte/signing"
+	"go.majorcontext.com/motte/testserver"
+)
+
+const audience = "https://home.example/motte"
+
+func serverKey(t *testing.T, r *keyRig) grant.Signer {
+	t.Helper()
+	priv, err := signing.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := api.CreateKeyRequest{Principal: "server-west", PublicKey: base64.StdEncoding.EncodeToString(priv.Public().Raw()), Class: "server", Scopes: []string{"read", "write"}}
+	_, err = r.Client(r.OperatorToken()).CreateKey(t.Context(), req)
+	failsWith(t, err, 400, api.CodeInvalidBody)
+	req.Repos = []string{r.Text}
+	got, err := r.Client(r.OperatorToken()).CreateKey(t.Context(), req)
+	if err != nil || got.Kid != signing.KeyID("sk_", priv.Public()) || got.Key.Class != "server" {
+		t.Fatalf("registered %+v, %v", got, err)
+	}
+	return grant.Signer{Kid: got.Kid, Key: priv}
+}
+
+func serverClaims(scope grant.Scope, repo string) grant.Claims {
+	c := grant.Claims{Scope: scope, Repo: repo, Aud: audience, Exp: time.Now().Add(time.Minute).Unix()}
+	if scope == grant.ScopeWrite {
+		c.OnBehalf = &grant.OnBehalf{Principal: "dev@example.test", Label: "box 7"}
+	}
+	return c
+}
+
+func TestAnotherServerReadsRefsAndMovesUnprotectedOnes(t *testing.T) {
+	t.Parallel()
+	r := newKeyRig(t, testserver.WithAudience(audience))
+	ctx, key := t.Context(), serverKey(t, r)
+	read, write := r.Client(r.Mint(t, key, serverClaims(grant.ScopeRead, r.Text))), r.Client(r.Mint(t, key, serverClaims(grant.ScopeWrite, r.Text)))
+	if err := r.Client(r.OperatorToken()).SetProtectedRefs(ctx, r.Text, []string{"main", "release/*"}); err != nil {
+		t.Fatal(err)
+	}
+	refs, err := read.Refs(ctx)
+	main, refErr := read.Ref(ctx, "main")
+	if err != nil || refErr != nil || len(refs) != 1 || main.Commit != r.root {
+		t.Fatalf("refs = %+v, %v, main = %+v, %v", refs, err, main, refErr)
+	}
+	var o objSet
+	c1 := o.commit(map[string]string{"f": "1"}, "", "one", r.root)
+	swap := func(c *client.Client, name string, expect int64, sha string, status int, code api.Code) {
+		t.Helper()
+		_, err := c.SwapRef(ctx, name, expect, sha)
+		failsWith(t, err, status, code)
+	}
+	swap(write, "topic", 0, c1, 404, api.CodeNotFound)
+	pack, idx, _ := gitpack.Build(o.objs)
+	sum := sha256.Sum256(pack)
+	failsWith(t, read.ImportPack(ctx, hex.EncodeToString(sum[:]), idx, pack), 403, api.CodeRepoForbidden)
+	if err := write.ImportPack(ctx, hex.EncodeToString(sum[:]), idx, pack); err != nil {
+		t.Fatal(err)
+	}
+	swap(write, "topic", 0, gitpack.Hash(gitpack.Blob, []byte("1")).String(), 404, api.CodeNotFound)
+	topic, err := write.SwapRef(ctx, "topic", 0, r.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if topic, err = write.SwapRef(ctx, "topic", topic.Generation, c1); err != nil {
+		t.Fatal(err)
+	}
+	swap(write, "topic", topic.Generation-1, r.root, 409, api.CodeGenerationConflict)
+	if err := write.DeleteRef(ctx, "topic", topic.Generation); err != nil {
+		t.Fatal(err)
+	}
+	swap(write, "main", main.Generation, c1, 403, api.CodeRefProtected)
+	swap(write, "release/1", 0, c1, 403, api.CodeRefProtected)
+	failsWith(t, write.DeleteRef(ctx, "main", main.Generation), 403, api.CodeRefProtected)
+	_, err = write.Ref(ctx, "main")
+	failsWith(t, err, 403, api.CodeRepoForbidden)
+	swap(read, "topic", 0, c1, 403, api.CodeRepoForbidden)
+
+	rows, _, err := r.store.Audit(ctx, meta.AuditFilter{Repo: r.Text}, "", 10)
+	events, eventErr := r.store.Events(ctx, meta.Partition(r.Text, "topic"), 0, 10)
+	want := meta.Actor{Principal: "dev@example.test", Device: key.Kid, Label: "box 7", Class: meta.KeyServer}
+	if err != nil || len(rows) != 3 || rows[0].Result != "deleted" || rows[1].Result != "updated" || rows[2].Result != "created" || rows[2].Actor != want {
+		t.Errorf("audit = %+v, %v, want the three writes of %+v", rows, err, want)
+	}
+	if n := len(events); eventErr != nil || n < 3 || events[n-1].Kind != meta.WriterWrite || events[n-3].Kind != meta.WriterWrite {
+		t.Errorf("events = %+v, %v, want the kind write", events, eventErr)
+	}
+	if err := r.Client(r.OperatorToken()).RevokeKey(ctx, key.Kid); err != nil {
+		t.Fatal(err)
+	}
+	_, err = read.Refs(ctx)
+	failsWith(t, err, 401, api.CodeUnauthorized)
+}
+
+func TestAGrantOfAnotherServerIsRefusedOutsideItsRights(t *testing.T) {
+	t.Parallel()
+	r := newKeyRig(t, testserver.WithAudience(audience), testserver.WithSearch(), testserver.WithHistory(), testserver.WithHistoryPack(), testserver.WithSmallCommit())
+	key := serverKey(t, r)
+	device, kid := r.device(meta.KeyFile, "dev@example.test", r.Text)
+	with := func(change func(*grant.Claims)) grant.Claims {
+		c := serverClaims(grant.ScopeRead, r.Text)
+		change(&c)
+		return c
+	}
+	for name, tok := range map[string]string{
+		"another audience":  r.Mint(t, key, with(func(c *grant.Claims) { c.Aud += "/" })),
+		"no audience":       r.Mint(t, key, with(func(c *grant.Claims) { c.Aud = "" })),
+		"another repo":      r.Mint(t, key, with(func(c *grant.Claims) { c.Repo = "native:repo_other" })),
+		"a long life":       r.Mint(t, key, with(func(c *grant.Claims) { c.Exp += 3600 })),
+		"a device key":      r.Mint(t, grant.Signer{Kid: kid, Key: device}, serverClaims(grant.ScopeRead, r.Text)),
+		"a trusted key":     r.Mint(t, r.Operator, serverClaims(grant.ScopeRead, r.Text)),
+		"another signature": r.Mint(t, grant.Signer{Kid: key.Kid, Key: device}, serverClaims(grant.ScopeRead, r.Text)),
+	} {
+		if got := (&env{t: t, url: r.URL}).call("GET", "/v1/vcs/refs", tok, nil).status; got != 401 {
+			t.Errorf("%s: %d, want 401", name, got)
+		}
+	}
+	for _, route := range specRoutes(t) {
+		method, path, _ := strings.Cut(route.pattern, " ")
+		path = regexp.MustCompile(`\{[^}]*\}`).ReplaceAllString(path, "x")
+		for _, scope := range []grant.Scope{grant.ScopeRead, grant.ScopeWrite}[:2*min(len(route.scopes), 1)] {
+			got := (&env{t: t, url: r.URL}).call(method, path, r.Mint(t, key, serverClaims(scope, r.Text)), nil).status
+			open := strings.HasPrefix(path, "/v1/vcs/refs") || strings.HasPrefix(path, "/v1/vcs/packs/")
+			if (got != 401) != open {
+				t.Errorf("%s with a %s grant of another server = %d, want 401: %v", route.pattern, scope, got, !open)
+			}
+		}
+	}
+}

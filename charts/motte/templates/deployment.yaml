@@ -98,6 +98,10 @@ spec:
             - name: MOTTE_HOMES
               value: {{ toJson $homes | quote }}
             {{- end }}
+            {{- with .Values.audience }}
+            - name: MOTTE_AUDIENCE
+              value: {{ . | quote }}
+            {{- end }}
             - name: MOTTE_LAYER_ROWS
               value: {{ .Values.layers.rows | quote }}
             - name: MOTTE_LAYER_GIB

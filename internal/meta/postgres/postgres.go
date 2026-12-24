@@ -454,6 +454,11 @@ var (
 	mergeWriter = writer{guard: `SELECT $1::text AS id WHERE $2::bigint >= 0 AND $3::text <> ''`, kind: meta.WriterMerge}
 )
 
+func (w writer) as(kind string) writer {
+	w.kind = kind
+	return w
+}
+
 func (s *Store) SwapRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64, sha string) (meta.Ref, error) {
 	return s.swapRef(ctx, nodeWriter, ws, epoch, repo, name, expect, sha, meta.Numbering{}, nil)
 }
@@ -462,16 +467,16 @@ func (s *Store) MergeRef(ctx context.Context, repo, name string, expect int64, s
 	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, meta.Numbering{}, nil)
 }
 
-func (s *Store) MergeRefNumbered(ctx context.Context, repo, name string, expect int64, sha string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
-	return s.swapRef(ctx, mergeWriter, "", 0, repo, name, expect, sha, num, actor)
+func (s *Store) MergeRefNumbered(ctx context.Context, repo, name string, expect int64, sha, kind string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
+	return s.swapRef(ctx, mergeWriter.as(kind), "", 0, repo, name, expect, sha, num, actor)
 }
 
 func (s *Store) DeleteRef(ctx context.Context, ws string, epoch uint64, repo, name string, expect int64) error {
 	return s.deleteRef(ctx, nodeWriter, ws, epoch, repo, name, expect, nil)
 }
 
-func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect int64, actor *meta.Actor) error {
-	return s.deleteRef(ctx, mergeWriter, "", 0, repo, name, expect, actor)
+func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect int64, kind string, actor *meta.Actor) error {
+	return s.deleteRef(ctx, mergeWriter.as(kind), "", 0, repo, name, expect, actor)
 }
 
 // withEvent runs fn in a transaction that first takes the next event number of the partition from its row in

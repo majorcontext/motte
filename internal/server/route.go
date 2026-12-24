@@ -44,6 +44,9 @@ func (c call) ownsRefs() error {
 	return nil
 }
 
+// fromServer reports whether the key of another server signed the grant. Only such a grant has an audience.
+func (c call) fromServer() bool { return c.claims.Aud != "" }
+
 type actorKey struct{}
 
 // noteActor records the key that signed r, for the audit row of a write that r makes.
@@ -102,6 +105,9 @@ func (s *Server) handle(mux *http.ServeMux, pattern string, fn handlerFunc, scop
 	if personReads[pattern] {
 		authn = s.readAuthenticate
 	}
+	if serverRoutes[pattern] != "" {
+		authn = s.orServer(authn)
+	}
 	s.register(mux, pattern, fn, scopes, authn, "")
 }
 
@@ -130,6 +136,31 @@ var personReads = map[string]bool{
 	"GET /v1/repos/{repo}/positions/{ref}/{n}":      true,
 	"GET /v1/repos/{repo}/commits/{sha}/position":   true,
 	"GET /v1/events":                                true,
+}
+
+// serverRoutes are the routes that a grant of another server reaches, with the scope that it needs there.
+var serverRoutes = map[string]grant.Scope{
+	"GET /v1/vcs/refs":              grant.ScopeRead,
+	"GET /v1/vcs/refs/{name...}":    grant.ScopeRead,
+	"PUT /v1/vcs/refs/{name...}":    grant.ScopeWrite,
+	"DELETE /v1/vcs/refs/{name...}": grant.ScopeWrite,
+	"PUT /v1/vcs/packs/{pack_id}":   grant.ScopeWrite,
+}
+
+// orServer accepts a grant of another server that next does not accept.
+func (s *Server) orServer(next authenticate) authenticate {
+	return func(r *http.Request) (grant.Claims, error) {
+		c, err := next(r)
+		if err == nil || s.deviceKeys == nil || s.audience == "" {
+			return c, err
+		}
+		claims, p, serverErr := s.deviceKeys.ServerClaims(r, s.audience)
+		if serverErr != nil {
+			return c, err
+		}
+		noteActor(r, p)
+		return claims, nil
+	}
 }
 
 func (s *Server) readAuthenticate(r *http.Request) (grant.Claims, error) {
@@ -239,10 +270,10 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope,
 	if err != nil {
 		return call{}, errUnauthorized
 	}
-	if !slices.Contains(scopes, claims.Scope) {
+	c := call{claims: claims}
+	if c.fromServer() && serverRoutes[r.Pattern] != claims.Scope || !c.fromServer() && !slices.Contains(scopes, claims.Scope) {
 		return call{}, errWrongScope
 	}
-	c := call{claims: claims}
 	if claims.Scope == grant.ScopeOperator || named && claims.Scope != grant.ScopeNode {
 		return c, nil
 	}
