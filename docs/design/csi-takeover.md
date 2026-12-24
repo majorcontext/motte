@@ -147,6 +147,13 @@ Registrar under `RollingUpdate` (P4c-2). A surge pod that ran its own `node-driv
   - `stages.sh NAMESPACE back TIME` prints `the plugin pod has no registrar` for each node in the gap.
   - A lost registration shows in the events of the pods on the node: `driver name DRIVER not found in the list of registered CSI drivers`. `kubectl get csinode` does not show it, because a kubelet that restarts keeps the entry of the driver.
 
+  Way back from A+B after a fault in the plugin. Keep the standalone registrar and change only the plugin; Way back above is for a chart without the standalone registrar. `rollingUpdate` is off here.
+  1. First turn `takeover.serve` off with the same image. The plugin then starts without `--takeover` and `--fuse-intree`, which are the parts that A turned on. A handoff socket that the earlier plugin left has no effect.
+  2. If the fault is elsewhere, set the image of an older release, with `serve` off. A release before v0.76.0 has no `csi-registrar`, so set `takeover.registrarImage` in the same change to the full reference of the image that the registrars run now. Without it the running registrar pods stay as they are (`OnDelete`), so the old nodes look healthy, but each node that joins has a registrar pod that ends at its start, and no driver.
+  3. A node that joins gets the change at once. A running node gets it only when its plugin pod is replaced: cordon it, drain its workload, delete its plugin pod, uncordon it. Do not delete the registrar pod.
+
+  To go forward again, set the new image, `serve` on and an empty `registrarImage` in one change, and replace the plugin pods in the same way.
+
   Stages. `charts/motte-vfsd/stages.sh` says for each node whether it is ready for the next stage, and its exit status is 0 only when all are. It only reads. A `kubectl` that fails counts as not ready, and so does a pod that the scheduler has not placed yet:
 
   ```

@@ -1,0 +1,6 @@
+image:
+  tag: v0.0.0-older
+takeover:
+  standaloneRegistrar: true
+  registrarSidecar: false
+  registrarImage: registry.example/motte-vfsd:v0.0.0
