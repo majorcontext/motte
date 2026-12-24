@@ -37,6 +37,10 @@ takeover:
   # so both DaemonSets may have a registrar on a node, and no node needs an action. Turn it off in the same change that
   # turns registrarSidecar on, and only when stages.sh says that every node is ready for the stage retire.
   standaloneRegistrar: false
+  # registrarImage is the full image reference of that DaemonSet; empty is the image of the plugin. A release before v0.76.0
+  # has no csi-registrar, so set it to the image that the registrars run now in the change that sets such an image for the
+  # plugin. Without it each node that joins and each registrar pod that is replaced has no registrar.
+  registrarImage: ""
   # rollingUpdate makes the DaemonSet update with maxSurge 1 and maxUnavailable 0. It fails the render without serve,
   # standaloneRegistrar and registrarSidecar=false. Turn it on only when stages.sh says for EVERY node that it is ready
   # for the stage rolling: the DaemonSet controller deletes an old pod that is not ready as soon as a new pod exists,

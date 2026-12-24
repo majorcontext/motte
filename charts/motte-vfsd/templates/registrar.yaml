@@ -27,7 +27,7 @@ spec:
       {{- include "motte-vfsd.scheduling" . | nindent 6 }}
       containers:
         - name: registrar
-          image: {{ include "motte-vfsd.image" . }}
+          image: {{ .Values.takeover.registrarImage | default (include "motte-vfsd.image" .) }}
           args:
             - csi-registrar
             - --driver={{ .Values.driverName }}
