@@ -8,9 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
-	"github.com/hanwen/go-fuse/v2/fuse"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -35,9 +35,13 @@ type AttachConfig struct {
 	Verifier *grant.Verifier
 }
 
+// reposDrainWait bounds the drain of every repos volume of a takeover together, because the volumes that drained first
+// answer nothing meanwhile.
+const reposDrainWait = 5 * time.Second
+
 type reposMount struct {
 	fs  *repos.FS
-	srv *fuse.Server
+	srv reposServer
 	pod string
 }
 
@@ -53,8 +57,7 @@ func (p *NodePlugin) publishRepos(ctx context.Context, req *csi.NodePublishVolum
 	if pod == "" {
 		return nil, status.Error(codes.InvalidArgument, "a repos volume needs the pod UID from podInfoOnMount")
 	}
-	tel := telemetry.Telemetry{Logger: p.Logger, SlowOp: p.SlowOp, StatsEvery: p.StatsEvery,
-		Corr: telemetry.Correlation{WorkspaceID: rv.Workspace, MountID: req.VolumeId, Mode: "repos", Node: p.NodeID}}
+	tel := p.reposTelemetry(req.VolumeId, rv)
 	ctx, span := tel.Start(ctx, "NodePublishVolume", attribute.String("component", "csi"), attribute.String("kind", "repos"))
 	var perr error
 	defer func() {
@@ -91,7 +94,7 @@ func (p *NodePlugin) publishRepos(ctx context.Context, req *csi.NodePublishVolum
 		return nil, err
 	}
 	p.mu.Lock()
-	p.vols[req.VolumeId] = &volume{ready: true, tel: tel, repos: m}
+	p.vols[req.VolumeId] = &volume{ready: true, tel: tel, repos: m, rec: &volumeRecord{target: req.TargetPath, attrs: reposAttrs(rv, pod)}}
 	p.mu.Unlock()
 	return &csi.NodePublishVolumeResponse{}, nil
 }
@@ -116,18 +119,41 @@ func (p *NodePlugin) mountRepos(ctx context.Context, req *csi.NodePublishVolumeR
 	if err := os.MkdirAll(req.TargetPath, 0o755); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	f := repos.New(repos.Config{
-		Attacher: &httpattach.Client{URL: rv.AttachURL, Kid: p.Attach.Kid, Key: p.Attach.Key, Verifier: p.Attach.Verifier,
-			PodUID: pod, VolumeID: req.VolumeId, Workspace: rv.Workspace, HTTP: p.HTTP, Clock: p.Clock},
-		Open:   p.reposOpener(tel),
-		Budget: rv.Budget, Clock: p.Clock, UID: p.UID, GID: p.GID, Telemetry: tel,
-	})
-	srv, err := f.Mount(req.TargetPath, true)
+	f := repos.New(p.reposFS(req.VolumeId, rv, pod, tel))
+	var srv reposServer
+	var err error
+	if p.Intree {
+		srv, err = mountReposIntree(ctx, f, req.TargetPath)
+	} else {
+		srv, err = f.Mount(req.TargetPath, true)
+	}
 	if err != nil {
 		f.Close()
 		return nil, status.Errorf(codes.Internal, "mount: %v", err)
 	}
 	return &reposMount{fs: f, srv: srv, pod: pod}, nil
+}
+
+type reposServer interface{ Unmount() error }
+
+func (p *NodePlugin) reposTelemetry(id string, rv volattr.Repos) telemetry.Telemetry {
+	return telemetry.Telemetry{Logger: p.Logger, SlowOp: p.SlowOp, StatsEvery: p.StatsEvery,
+		Corr: telemetry.Correlation{WorkspaceID: rv.Workspace, MountID: id, Mode: "repos", Node: p.NodeID}}
+}
+
+func (p *NodePlugin) reposFS(id string, rv volattr.Repos, pod string, tel telemetry.Telemetry) repos.Config {
+	return repos.Config{
+		Attacher: &httpattach.Client{URL: rv.AttachURL, Kid: p.Attach.Kid, Key: p.Attach.Key, Verifier: p.Attach.Verifier,
+			PodUID: pod, VolumeID: id, Workspace: rv.Workspace, HTTP: p.HTTP, Clock: p.Clock},
+		Open:   p.reposOpener(tel),
+		Budget: rv.Budget, Clock: p.Clock, UID: p.UID, GID: p.GID, Telemetry: tel,
+	}
+}
+
+func reposAttrs(rv volattr.Repos, pod string) map[string]string {
+	attrs := rv.Attributes()
+	attrs[volattr.PodUIDAttr] = pod
+	return attrs
 }
 
 func (p *NodePlugin) reposOpener(tel telemetry.Telemetry) repos.Opener {
@@ -139,7 +165,8 @@ func (p *NodePlugin) reposOpener(tel telemetry.Telemetry) repos.Opener {
 }
 
 // reposConfig names the tree of the commit of c, with no cache of its own: the lower layer then opens the shared
-// node cache with its segments, and closes it with the tree.
+// node cache with its segments, and closes it with the tree. A plugin that took over names its follower scratch for as
+// long as it runs: the store of the process is shared, and after the promotion the scratch changes nothing.
 func (p *NodePlugin) reposConfig(ctx context.Context, st store.Store, c grant.Claims, tel telemetry.Telemetry) (lower.Config, error) {
 	base, err := gitpack.ParseSHA(c.Commit)
 	if err != nil {
@@ -149,7 +176,11 @@ func (p *NodePlugin) reposConfig(ctx context.Context, st store.Store, c grant.Cl
 	if err != nil {
 		return lower.Config{}, err
 	}
-	return lower.Config{Store: st, CacheDir: filepath.Join(p.StateDir, "cache"), Tree: tree, TreeTime: when, UID: p.UID, GID: p.GID, Clock: p.Clock, Telemetry: tel}, nil
+	cfg := lower.Config{Store: st, CacheDir: filepath.Join(p.StateDir, "cache"), Tree: tree, TreeTime: when, UID: p.UID, GID: p.GID, Clock: p.Clock, Telemetry: tel}
+	if p.Follow != nil {
+		cfg.CacheScratch = p.Follow.Scratch
+	}
+	return cfg, nil
 }
 
 func (p *NodePlugin) unpublishRepos(vol *volume, req *csi.NodeUnpublishVolumeRequest) error {

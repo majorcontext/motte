@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -38,19 +36,44 @@ func (e *Exported) FD() int { return e.fd }
 
 func (e *Exported) State() []byte { return e.state }
 
-// Export is the first half of a handoff to another process. It drains the server, as Handoff does, and snapshots the
-// bridge. It refuses before the drain when the bridge has no node log or holds more handles than the state can carry,
-// and it resumes serving itself when anything fails after the drain. Wait does not return while an Exported is open.
-func (m *Intree) Export(ctx context.Context) (*Exported, error) {
-	b, ok := m.fsys.(*rawFS)
-	if !ok || b.logf == nil {
-		return nil, ErrHandoffNoLog
+// CheckMove refuses a bridge that has no node log or holds more handles than the state can carry.
+func (b *rawFS) CheckMove() error {
+	if b.logf == nil {
+		return ErrHandoffNoLog
 	}
+	return b.checkFiles()
+}
+
+func (b *rawFS) checkFiles() error {
 	b.mu.Lock()
 	files := len(b.files)
 	b.mu.Unlock()
 	if files*20+256 > maxHandoffBlob {
-		return nil, fmt.Errorf("%w: %d handles", ErrHandoffTooLarge, files)
+		return fmt.Errorf("%w: %d handles", ErrHandoffTooLarge, files)
+	}
+	return nil
+}
+
+func (b *rawFS) MoveState(_ context.Context, prof fuse.Profile) ([]byte, error) {
+	s, err := b.snapshot(prof)
+	if err != nil {
+		return nil, err
+	}
+	return s.marshal()
+}
+
+func (b *rawFS) Moved() { b.v.logHandedOff.Store(true) }
+
+// Export is the first half of a handoff to another process. It drains the server, as Handoff does, and takes the state
+// of the file system. It refuses before the drain what CheckMove refuses, and it resumes serving itself when anything
+// fails after the drain. Wait does not return while an Exported is open.
+func (m *Intree) Export(ctx context.Context) (*Exported, error) {
+	b, ok := m.fsys.(Movable)
+	if !ok {
+		return nil, ErrHandoffNoLog
+	}
+	if err := b.CheckMove(); err != nil {
+		return nil, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -65,11 +88,7 @@ func (m *Intree) Export(ctx context.Context) (*Exported, error) {
 	<-m.run.done
 	m.gen++
 	e := &Exported{m: m, gen: m.gen, fd: fd}
-	var s *handoffState
-	if s, err = b.snapshot(prof); err == nil {
-		e.state, err = s.marshal()
-	}
-	if err != nil {
+	if e.state, err = b.MoveState(ctx, prof); err != nil {
 		return nil, errors.Join(err, m.resumeLocked(fd))
 	}
 	m.exporting = true
@@ -101,8 +120,8 @@ func (e *Exported) Done() error {
 		return ErrExportEnded
 	}
 	m.exporting, m.handedOff = false, true
-	if b, ok := m.fsys.(*rawFS); ok {
-		b.v.logHandedOff.Store(true)
+	if b, ok := m.fsys.(Movable); ok {
+		b.Moved()
 	}
 	m.cond.Broadcast()
 	m.fsys.OnUnmount()
@@ -138,54 +157,62 @@ func (v *VFS) AdoptIntree(ctx context.Context, mnt string, o MountOpts, dev, log
 }
 
 // AdoptIntreeHeld is AdoptIntree without the start: the server reads no request until Start, and Abandon gives up the
-// adoption. pre, when not nil and made from the same log, spares the replay of the records that it holds.
+// adoption. pre, when not nil and made from the same log, spares the replay of the records that it holds. ctx
+// bounds the preparation (the replay of the log, the checks) and not the service.
 func (v *VFS) AdoptIntreeHeld(ctx context.Context, mnt string, o MountOpts, dev, log *os.File, state []byte, pre *PreReplay) (*Intree, error) {
-	return v.AdoptIntreeHeldUnder(ctx, ctx, mnt, o, dev, log, state, pre)
-}
-
-// AdoptIntreeHeldUnder is AdoptIntreeHeld with two contexts: the preparation (the replay of the log, the checks) stops
-// with prep, and the server keeps serve, which must outlive the service.
-func (v *VFS) AdoptIntreeHeldUnder(prep, serve context.Context, mnt string, o MountOpts, dev, log *os.File, state []byte, pre *PreReplay) (*Intree, error) {
-	if err := prep.Err(); err != nil {
-		return nil, context.Cause(prep)
+	if err := ctx.Err(); err != nil {
+		return nil, context.Cause(ctx)
 	}
-	if strings.HasSuffix(mnt, "/") || slices.Contains(strings.Split(mnt, "/"), "..") {
-		return nil, fmt.Errorf("%w: %s", ErrMountPathForm, mnt)
+	if err := checkMountForm(mnt); err != nil {
+		return nil, err
 	}
 	s, err := parseHandoffState(state)
 	if err != nil {
 		return nil, err
 	}
-	l, tbl, err := v.adoptLogCtx(prep, log, s, pre)
+	l, tbl, err := v.adoptLogCtx(ctx, log, s, pre)
 	if err != nil {
 		return nil, err
 	}
 	if o.TTL == 0 {
 		o.TTL = time.Hour
 	}
-	ref, err := requireMountID(mountIDAt, mnt)
-	if err != nil {
-		return nil, errors.Join(err, l.Release())
-	}
-	if err := prep.Err(); err != nil {
-		return nil, errors.Join(context.Cause(prep), l.Release())
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(context.Cause(ctx), l.Release())
 	}
 	b := newRawFS(v, o.TTL, nil)
-	if err := b.restore(serve, s, tbl, l); err != nil {
+	if err := b.restore(s, tbl, l); err != nil {
 		return nil, errors.Join(err, l.Release())
 	}
-	fd, err := unix.FcntlInt(dev.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+	m, err := AdoptFSHeld(mnt, b, o, dev, s.Profile)
 	if err != nil {
-		return nil, errors.Join(err, l.Release())
-	}
-	mopt := fuse.MountOptions{MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, MaxBackground: 64, Debug: o.Debug}
-	srv, err := fuse.ResumeServerOnFD(b, fd, s.Profile, &mopt)
-	if err != nil {
-		unix.Close(fd)
 		return nil, errors.Join(err, l.Release())
 	}
 	v.nodeLog = l
-	m := &Intree{mnt: mnt, mopt: mopt, fsys: b, srv: srv, ref: ref, held: true}
+	return m, nil
+}
+
+// AdoptFSHeld serves the mount at mnt, which another process served, with fsys from the device descriptor and the
+// recorded FUSE_INIT. The server reads no request until Start, and Abandon gives the adoption up. The caller keeps dev.
+func AdoptFSHeld(mnt string, fsys Movable, o MountOpts, dev *os.File, prof fuse.Profile) (*Intree, error) {
+	if err := checkMountForm(mnt); err != nil {
+		return nil, err
+	}
+	ref, err := requireMountID(mountIDAt, mnt)
+	if err != nil {
+		return nil, err
+	}
+	fd, err := unix.FcntlInt(dev.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		return nil, err
+	}
+	mopt := intreeOptions(o)
+	srv, err := fuse.ResumeServerOnFD(fsys, fd, prof, &mopt)
+	if err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	m := &Intree{mnt: mnt, mopt: mopt, fsys: fsys, srv: srv, ref: ref, held: true}
 	m.cond = sync.NewCond(&m.mu)
 	return m, nil
 }
@@ -209,8 +236,8 @@ func (m *Intree) Abandon() error {
 		return nil
 	}
 	m.held = false
-	if b, ok := m.fsys.(*rawFS); ok {
-		b.v.logHandedOff.Store(true)
+	if b, ok := m.fsys.(Movable); ok {
+		b.Moved()
 	}
 	return m.srv.CloseFD()
 }

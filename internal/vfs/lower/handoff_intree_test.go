@@ -183,7 +183,7 @@ func TestTheOldVFSCloseKeepsTheRecordsOfTheNewOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	nb := newRawFS(nv, time.Hour, nil)
-	if err := nb.restore(t.Context(), s, tbl, l); err != nil {
+	if err := nb.restore(s, tbl, l); err != nil {
 		t.Fatal(err)
 	}
 	before := tbl.Len()
@@ -223,7 +223,7 @@ func TestAKnownDirectoryNeedsNoStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	nb := newRawFS(nv, time.Hour, nil)
-	if err := nb.restore(t.Context(), s, tbl, l); err != nil {
+	if err := nb.restore(s, tbl, l); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"sub/deep", "sub/deep/b.txt"} {
@@ -261,7 +261,7 @@ func TestAFlushOfAMovedHandleReadsNoStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	nb := newRawFS(nv, time.Hour, nil)
-	if err := nb.restore(t.Context(), s, tbl, l); err != nil {
+	if err := nb.restore(s, tbl, l); err != nil {
 		t.Fatal(err)
 	}
 	in := &fuse.FlushIn{InHeader: hdr(old.ids["sub/a.txt"]), Fh: of.Fh}
