@@ -78,7 +78,10 @@ type heldIntree struct {
 	m *lower.Intree
 }
 
-func (h heldIntree) start() { h.m.Start() }
+func (h heldIntree) start() {
+	h.m.Start()
+	h.m.Watch(h.l.tel)
+}
 
 func (h heldIntree) abandon() error {
 	h.l.log = ""

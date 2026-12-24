@@ -15,6 +15,11 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+var lostServers atomic.Int64
+
+// LostServers returns the number of in-tree FUSE servers of this process that ended while their mount was in use.
+func LostServers() int64 { return lostServers.Load() }
+
 // OpTimer times one operation of a transport. The operation reports its result with End.
 type OpTimer = opTimer
 

@@ -16,6 +16,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/eintr"
 	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/tel"
 	"go.majorcontext.com/motte/internal/vfs/upperdir"
 )
 
@@ -61,7 +62,7 @@ func (m osMounter) openLower(ctx context.Context, cfg lower.Config) (lowerLayer,
 	if err != nil {
 		return nil, err
 	}
-	return &fuseLower{v: v, intree: m.intree}, nil
+	return &fuseLower{v: v, intree: m.intree, tel: cfg.Telemetry}, nil
 }
 
 func (osMounter) layerRow(ctx context.Context, cfg lower.Config, key string) (layerrow.Row, error) {
@@ -133,6 +134,7 @@ type fuseLower struct {
 	srv    *fuse.Server
 	intree bool
 	in     intreeMount
+	tel    tel.Telemetry
 	log    string
 }
 

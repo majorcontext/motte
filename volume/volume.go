@@ -110,14 +110,14 @@ func (p Publication) Attributes() map[string]string {
 func ParsePublication(attrs map[string]string) (Publication, error) {
 	epoch, err := strconv.ParseUint(attrs["epoch"], 10, 64)
 	if err != nil {
-		return Publication{}, fmt.Errorf("vfs: epoch attribute: %w", err)
+		return Publication{}, fmt.Errorf("vfs: the epoch attribute is no unsigned number")
 	}
 	p := Publication{Workspace: attrs["workspace"], Epoch: epoch, Repo: attrs["repo"], Commit: attrs["commit"], Runtime: attrs["runtime"]}
 	if !ValidWorkspace(p.Workspace) || p.Repo == "" {
 		return Publication{}, fmt.Errorf("vfs: the volume attributes name no valid workspace or no repo")
 	}
 	if _, err := gitpack.ParseSHA(p.Commit); err != nil {
-		return Publication{}, fmt.Errorf("vfs: commit attribute: %w", err)
+		return Publication{}, fmt.Errorf("vfs: the commit attribute is no commit name of 40 hexadecimal digits")
 	}
 	if raw := attrs[layerEnvAttr]; raw != "" {
 		if len(raw) > maxLayerEnvAttr {
@@ -125,7 +125,7 @@ func ParsePublication(attrs map[string]string) (Publication, error) {
 		}
 		var env LayerEnv
 		if err := strictjson.Decode([]byte(raw), &env); err != nil {
-			return Publication{}, fmt.Errorf("vfs: layer-env attribute: %w", err)
+			return Publication{}, fmt.Errorf("vfs: the layer-env attribute is no JSON object with only the members platform, mount and tools, each once")
 		}
 		p.LayerEnv = &env
 	}

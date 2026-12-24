@@ -24,6 +24,8 @@ type Health struct {
 	Tier2              func() int64
 	Tier2Evictions     func() int64
 	Tier2WriteFailures func() int64
+	// LostServers, when set, returns the FUSE servers of the process that ended while their mount was in use.
+	LostServers func() int64
 	// Spans, when set, returns the spans that the relay exported, dropped from a full queue and lost to a failed send.
 	Spans func() (exported, dropped, failed int64)
 	// Hist, when set, returns the figures of the history directories of the process.
@@ -60,6 +62,9 @@ func (h *Health) emit(ctx context.Context) {
 		slog.Int64("tier2_bytes", h.Tier2()), slog.Int64("tier2_evictions", h.evictions())}
 	if h.Tier2WriteFailures != nil {
 		args = append(args, slog.Int64("tier2_write_failures", h.Tier2WriteFailures()))
+	}
+	if h.LostServers != nil {
+		args = append(args, slog.Int64("fuse_servers_lost", h.LostServers()))
 	}
 	if h.Spans != nil {
 		x, d, f := h.Spans()

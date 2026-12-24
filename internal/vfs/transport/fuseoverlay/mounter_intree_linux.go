@@ -20,6 +20,7 @@ func (l *fuseLower) mountIntree(ctx context.Context, dir string) error {
 	if err != nil {
 		return err
 	}
+	in.Watch(l.tel)
 	l.in, l.log = in, log
 	return nil
 }

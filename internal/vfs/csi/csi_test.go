@@ -4,12 +4,17 @@ package csi
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -265,6 +270,73 @@ func TestAPublishRefusesAnAttributeThatTheBuildDoesNotKnowAndNamesIt(t *testing.
 	}
 	if len(f.attach) != 0 || len(p.vols) != 0 || len(p.reposPods) != 0 {
 		t.Fatal("a refused volume left state")
+	}
+}
+
+func TestEveryFailedPublishLogsOneErrorWithTheAttributeNamesAndNoValue(t *testing.T) {
+	t.Parallel()
+	const secret = "secret-value"
+	workspace := volattr.Publication{Workspace: "w1", Epoch: 1, Repo: "gh:o/r", Commit: testCommit}.Attributes
+	ctlVol := func() map[string]string { return volattr.CtlAttributes("w1") }
+	reposVol := volattr.Repos{Workspace: "w1", AttachURL: "https://cp.example/attach"}.Attributes
+	set := func(k, v string) func(map[string]string) { return func(a map[string]string) { a[k] = v } }
+	for name, c := range map[string]struct {
+		attrs      func() map[string]string
+		mod        func(map[string]string)
+		mode, id   string
+		noPod, noW bool
+	}{
+		"unknown, workspace": {attrs: workspace, mod: set("new-option", secret), mode: "mount", id: "v1"},
+		"unknown, ctl":       {attrs: ctlVol, mod: set("new-option", secret), mode: "ctl", id: "v1"},
+		"unknown, repos":     {attrs: reposVol, mod: set("new-option", secret), mode: "repos", id: "v1"},
+		"namespace":          {attrs: workspace, mod: set(volattr.PodNamespaceAttr, ""), mode: "mount", id: "v1"},
+		"other namespace":    {attrs: workspace, mod: set(volattr.PodNamespaceAttr, secret), mode: "mount", id: "v1"},
+		"no volume id":       {attrs: workspace, mod: set("runtime", secret), mode: "mount"},
+		"epoch":              {attrs: workspace, mod: set("epoch", secret), mode: "mount", id: "v1"},
+		"commit":             {attrs: workspace, mod: set("commit", secret+strings.Repeat("x", 40-len(secret))), mode: "mount", id: "v1"},
+		"layer-env, repeat":  {attrs: workspace, mod: set("layer-env", `{"tools":{"secret-value":"a","secret-value":"b"}}`), mode: "mount", id: "v1"},
+		"layer-env, type":    {attrs: workspace, mod: set("layer-env", `{"tools":{"secret-value":1}}`), mode: "mount", id: "v1"},
+		"layer-env, unknown": {attrs: workspace, mod: set("layer-env", `{"secret-value":"a"}`), mode: "mount", id: "v1"},
+		"workspace name":     {attrs: workspace, mod: set("workspace", secret+"/"), mode: "mount", id: "v1", noW: true},
+		"ctl without a pod":  {attrs: ctlVol, mod: set(volattr.PodUIDAttr, ""), mode: "ctl", id: "v1", noPod: true},
+		"attach url":         {attrs: reposVol, mod: set("attach-url", secret), mode: "repos", id: "v1"},
+		"attach":             {attrs: workspace, mod: set("runtime", "r"), mode: "mount", id: "v1"},
+	} {
+		p, f, tgt := newPlugin(t)
+		var log bytes.Buffer
+		p.Logger, p.NodeID, p.Attach = slog.New(slog.NewJSONHandler(&log, nil)), "n1", &AttachConfig{}
+		f.fail = errors.New("no attach")
+		attrs := c.attrs()
+		attrs[volattr.PodUIDAttr], attrs[volattr.PodNamespaceAttr] = "abc-123", "ws"
+		c.mod(attrs)
+		if _, err := p.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{VolumeId: c.id, TargetPath: tgt, VolumeContext: attrs}); err == nil {
+			t.Fatalf("%s: the publish did not fail", name)
+		}
+		var rec struct {
+			Level, Msg, Mode, Node, Error string
+			Mount                         string `json:"mount_id"`
+			Workspace                     string `json:"workspace_id"`
+			Pod                           string `json:"pod_uid"`
+			Attributes                    []string
+		}
+		if err := json.Unmarshal(log.Bytes(), &rec); err != nil {
+			t.Errorf("%s: want one record: %v in %q", name, err, log.String())
+			continue
+		}
+		pod, ws := "abc-123", "w1"
+		if c.noPod {
+			pod = ""
+		}
+		if c.noW {
+			ws = ""
+		}
+		if rec.Level != "ERROR" || rec.Msg != "NodePublishVolume failed" || rec.Mode != c.mode || rec.Node != "n1" || rec.Error == "" ||
+			rec.Mount != c.id || rec.Workspace != ws || rec.Pod != pod || !slices.Equal(rec.Attributes, slices.Sorted(maps.Keys(attrs))) {
+			t.Errorf("%s: record %s", name, log.String())
+		}
+		if strings.Contains(log.String(), secret) {
+			t.Errorf("%s: the record holds an attribute value: %s", name, log.String())
+		}
 	}
 }
 

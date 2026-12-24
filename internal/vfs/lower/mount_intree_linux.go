@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"go.majorcontext.com/motte/internal/vfs/eintr"
+	"go.majorcontext.com/motte/internal/vfs/tel"
 )
 
 type serving struct {
@@ -231,6 +232,18 @@ func (m *Intree) Wait() error {
 			return run.err
 		}
 	}
+}
+
+// Watch logs and counts the end of a server whose mount is still there: from then on each use of the mount answers
+// ENOTCONN, and nothing else in the process waits for the server. An unmount, by this process or another one, and a
+// takeover by another process are silent. The mount must serve already.
+func (m *Intree) Watch(t tel.Telemetry) {
+	go func() {
+		if err := m.Wait(); err != nil && !m.unmountedByUs() {
+			lostServers.Add(1)
+			t.LogError(context.Background(), "the FUSE server ended while its mount is in use", err)
+		}
+	}()
 }
 
 func (m *Intree) unmountedByUs() bool {
