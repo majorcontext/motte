@@ -54,6 +54,9 @@ type resumeCtl struct {
 	mu             sync.Mutex
 	cond           *sync.Cond
 	state          resumeState
+	starting       bool
+	readFD         int
+	readers        []int
 	inflight       int
 	quiesceWaiters int
 	makePipe       func([]int) error

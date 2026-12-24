@@ -676,3 +676,61 @@ func TestPollIsAnsweredWithENOSYSAndTheEpollHackLookupIsServed(t *testing.T) {
 		t.Fatalf("the hack LOOKUP answered unique %d error %d body %x", got, errno, body)
 	}
 }
+
+func TestHandlersThatWaitDoNotStopAdmissionAndIdleReadersLeaveAtQuiesce(t *testing.T) {
+	t.Parallel()
+	const held = 40
+	k, sfd := newPair(t)
+	f := newFS(true)
+	srv := start(t, f, k, sfd)
+	go srv.ServeFD()
+	for range held {
+		k.send(t, opRead, 2, readBody())
+		<-f.entered
+	}
+	u := k.send(t, opGetattr, 1, make([]byte, 16))
+	if got, errno, _ := k.recv(t); got != u || errno != 0 {
+		t.Fatalf("with %d handlers waiting, GETATTR answered unique %d error %d", held, got, errno)
+	}
+	close(f.hold)
+	for range held {
+		k.recv(t)
+	}
+	fd, err := srv.Quiesce(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0); err != nil || fl&unix.O_NONBLOCK == 0 {
+		t.Fatalf("the descriptor has flags %#x (%v), want O_NONBLOCK", fl, err)
+	}
+	u = k.send(t, opGetattr, 1, make([]byte, 16))
+	buf := make([]byte, 1<<10)
+	if n, err := readFD(fd, buf); err != nil || n < 16 || binary.LittleEndian.Uint64(buf[8:]) != u {
+		t.Fatalf("a request after Quiesce is not on the descriptor: %d bytes, %v", n, err)
+	}
+}
+
+func TestAServerClearsANonblockFlagThatAnotherHolderSet(t *testing.T) {
+	t.Parallel()
+	k, sfd := newPair(t)
+	other, err := unix.Dup(sfd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(other)
+	srv := start(t, newFS(false), k, sfd)
+	go srv.ServeFD()
+	k.send(t, opGetattr, 1, make([]byte, 16))
+	k.recv(t)
+	if err := unix.SetNonblock(other, true); err != nil {
+		t.Fatal(err)
+	}
+	for fl := unix.O_NONBLOCK; fl&unix.O_NONBLOCK != 0; {
+		k.send(t, opGetattr, 1, make([]byte, 16))
+		k.recv(t)
+		if fl, err = unix.FcntlInt(uintptr(other), unix.F_GETFL, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
