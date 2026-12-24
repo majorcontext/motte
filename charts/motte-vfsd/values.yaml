@@ -28,24 +28,22 @@ takeover:
   serve: false
   # With serve the plugin also starts with --ready-file=/run/motte-vfsd.ready for the readiness probe; the chart and the image
   # ship from the same tag, so the binary knows the flag. stateDir may not be /, /run, /var/run or below /var/run.
-  # registrarSidecar keeps the registrar as a container of the plugin pod. It turns off last on the way forward and on first
-  # on the way back; the render fails with it off and standaloneRegistrar off.
+  # The pod is ready when the plugin of its own container holds the handoff name and the node cache (the promotion).
+  # registrarSidecar keeps the registrar as a container of the plugin pod. The render fails with it off and
+  # standaloneRegistrar off.
   registrarSidecar: true
-  # standaloneRegistrar adds the DaemonSet motte-vfsd-registrar, only on the nodes that carry the label registrarLabel=true
-  # (or every node of the plugin when registrarAllNodes is set). Both registrars exist during the move, and the chart
-  # starts none on a node by itself, so no node has two: a node moves in this order, with the plugin pod of the node
-  # deleted and gone (its sidecar unregistered the driver), then the node labelled, and the registrar retries until the
-  # new plugin serves. Do not label a node whose old pod still exists.
+  # standaloneRegistrar adds the DaemonSet motte-vfsd-registrar on every node of the plugin. It runs motte-vfsd
+  # csi-registrar, which waits while the registrar of a plugin pod serves the node and registers the driver when none does,
+  # so both DaemonSets may have a registrar on a node, and no node needs an action. Turn it off in the same change that
+  # turns registrarSidecar on, and only when stages.sh says that every node is ready for the stage retire.
   standaloneRegistrar: false
-  registrarLabel: motte.dev/registrar
-  # registrarAllNodes selects every node of the plugin without the label, so a node that joins gets a registrar. It
-  # needs the sidecar off, and rollingUpdate needs it. Do not set it while a pod still has the sidecar.
-  registrarAllNodes: false
-  # rollingUpdate makes the DaemonSet update with maxSurge 1 and maxUnavailable 0. Turn it on only after every plugin pod
-  # serves a handoff server and no pod has a registrar sidecar left; it fails the render without serve,
-  # standaloneRegistrar, registrarAllNodes and registrarSidecar=false. The pod is ready when the plugin of
-  # its own container holds the handoff name and the node cache (the promotion), so the controller keeps the old pod
-  # until then. The old pod turns not ready once its successor owns the name; that is expected.
+  # rollingUpdate makes the DaemonSet update with maxSurge 1 and maxUnavailable 0. It fails the render without serve,
+  # standaloneRegistrar and registrarSidecar=false. Turn it on only when stages.sh says for EVERY node that it is ready
+  # for the stage rolling: the DaemonSet controller deletes an old pod that is not ready as soon as a new pod exists,
+  # also when the new pod could not take over, and that ends every mount of the node. The old pod turns not ready once
+  # its successor owns the name; that is expected.
+  # Turn it off only when stages.sh says that every node is ready for the stage settled: with OnDelete the controller
+  # keeps the older of two pods, which holds nothing after a takeover.
   rollingUpdate: false
   # livenessProbe adds the probe csi-live under rollingUpdate. It is off: a liveness kill ends every mount of the node, and
   # the probe exists only for a plugin that a SIGSTOP stopped in every thread. Kubelet counts an exec that times out or

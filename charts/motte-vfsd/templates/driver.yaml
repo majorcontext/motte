@@ -1,28 +1,15 @@
-{{- $image := required "image.repository is required" .Values.image.repository -}}
-{{- $ref := "" -}}
-{{- if .Values.image.digest -}}
-{{- if not (hasPrefix "sha256:" .Values.image.digest) }}{{ fail "image.digest must be a sha256 digest" }}{{ end -}}
-{{- $ref = printf "%s@%s" $image .Values.image.digest -}}
-{{- else -}}
-{{- $ref = printf "%s:%s" $image (required "image.digest or image.tag is required" .Values.image.tag) -}}
-{{- end -}}
+{{- $ref := include "motte-vfsd.image" . -}}
 {{- $api := required "apiURL is required" .Values.apiURL -}}
 {{- if not .Values.allowedNamespaces }}{{ fail "allowedNamespaces is required: list the namespaces whose pods may publish a workspace volume" }}{{ end -}}
 {{- $plugins := printf "%s/plugins/%s" .Values.kubeletDir .Values.driverName -}}
 {{- $serve := .Values.takeover.serve -}}
 {{- $sidecar := .Values.takeover.registrarSidecar -}}
 {{- $standalone := .Values.takeover.standaloneRegistrar -}}
-{{- $allNodes := .Values.takeover.registrarAllNodes -}}
 {{- $rolling := .Values.takeover.rollingUpdate -}}
 {{- if not (or $sidecar $standalone) }}{{ fail "takeover.registrarSidecar=false needs takeover.standaloneRegistrar: no node would have a registrar" }}{{ end -}}
-{{- if and $rolling (not (and $serve $standalone $allNodes (not $sidecar))) }}{{ fail "takeover.rollingUpdate needs takeover.serve, takeover.standaloneRegistrar, takeover.registrarAllNodes and takeover.registrarSidecar=false: the surge pod needs a handoff server to take over from, and a registrar on every node that is no sidecar" }}{{ end -}}
+{{- if and $rolling (not (and $serve $standalone (not $sidecar))) }}{{ fail "takeover.rollingUpdate needs takeover.serve, takeover.standaloneRegistrar and takeover.registrarSidecar=false: the surge pod needs a handoff server to take over from, and a registrar on every node that is no sidecar" }}{{ end -}}
 {{- $stateClean := trimSuffix "/" (.Values.stateDir | toString) -}}
 {{- if and .Values.takeover.serve (or (eq $stateClean "") (eq $stateClean "/run") (eq $stateClean "/var/run") (hasPrefix "/var/run/" $stateClean) (eq $stateClean "/run/motte-vfsd.ready")) }}{{ fail "stateDir may not be /, /run, /var/run or a path below /var/run, or the ready file: the ready file lies in the file system of the container, and a state volume over it would share it between the old and the new pod" }}{{ end -}}
-{{- if and $standalone (not $allNodes) }}
-{{- if not .Values.takeover.registrarLabel }}{{ fail "takeover.registrarLabel is empty: set it, or set takeover.registrarAllNodes" }}{{ end -}}
-{{- if hasKey .Values.nodeSelector .Values.takeover.registrarLabel }}{{ fail "takeover.registrarLabel is a key of nodeSelector: the label would select nothing new" }}{{ end -}}
-{{- range .Values.nodeSelectorExpressions }}{{ if eq .key $.Values.takeover.registrarLabel }}{{ fail "takeover.registrarLabel is a key of nodeSelectorExpressions: the label would select nothing new" }}{{ end }}{{ end -}}
-{{- end }}
 {{- range .Values.extraEnv }}{{ if eq .name "MOTTE_POD_UID" }}{{ fail "extraEnv may not set MOTTE_POD_UID: the chart sets it from the pod" }}{{ end }}{{ end -}}
 {{- $handoff := printf "%s/csi-handoff.sock" .Values.stateDir -}}
 apiVersion: storage.k8s.io/v1
@@ -62,6 +49,10 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: motte-vfsd
+        {{- if $serve }}
+        # The version of the takeover wire of this release: a plugin takes over only from one of the same version.
+        motte.dev/takeover-wire: "101"
+        {{- end }}
     spec:
       automountServiceAccountToken: false
       hostPID: true
@@ -73,7 +64,7 @@ spec:
       {{- with .Values.runtimeClassName }}
       runtimeClassName: {{ . }}
       {{- end }}
-      {{- include "motte-vfsd.scheduling" (dict "values" .Values "selector" .Values.nodeSelector) | nindent 6 }}
+      {{- include "motte-vfsd.scheduling" . | nindent 6 }}
       {{- if $serve }}
       initContainers:
         - name: state-permission
@@ -130,7 +121,7 @@ spec:
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- if $rolling }}
+          {{- if $serve }}
           readinessProbe:
             exec:
               command:
@@ -141,7 +132,8 @@ spec:
                 - --ready-file=/run/motte-vfsd.ready
             periodSeconds: 5
             timeoutSeconds: 5
-          {{- if .Values.takeover.livenessProbe.enabled }}
+          {{- end }}
+          {{- if and $rolling .Values.takeover.livenessProbe.enabled }}
           livenessProbe:
             exec:
               command:
@@ -150,7 +142,6 @@ spec:
             periodSeconds: {{ .Values.takeover.livenessProbe.periodSeconds }}
             timeoutSeconds: {{ .Values.takeover.livenessProbe.timeoutSeconds }}
             failureThreshold: {{ .Values.takeover.livenessProbe.failureThreshold }}
-          {{- end }}
           {{- end }}
           securityContext:
             privileged: true

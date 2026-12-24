@@ -7,11 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -673,6 +675,15 @@ func TestTheChartGraceCoversTheTerminationGrace(t *testing.T) {
 	}
 	if n, _ := strconv.Atoi(string(m[1])); time.Duration(n)*time.Second < TerminationGrace {
 		t.Fatalf("the chart gives %ds, less than TerminationGrace %v", n, TerminationGrace)
+	}
+}
+
+func TestTheChartNamesTheWireVersionOfThisBuild(t *testing.T) {
+	t.Parallel()
+	b, err := os.ReadFile("../../../charts/motte-vfsd/templates/driver.yaml")
+	must(t, err)
+	if want := fmt.Sprintf("motte.dev/takeover-wire: \"%d\"\n", groupVersion); !strings.Contains(string(b), want) {
+		t.Fatalf("the chart does not label the plugin pod with %s", want)
 	}
 }
 

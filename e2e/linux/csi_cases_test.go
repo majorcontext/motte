@@ -258,7 +258,7 @@ func TestACSIPluginTakenOverBesideOneRegistrarNeverRemovesTheRegistration(t *tes
 	dir, w := registrationRig(t, r)
 	first := r.start(t, "the first plugin", bin, "-fuse-intree", "-takeover")
 	first.mustLog(t, answers)
-	reg := r.registrar(t, "the registrar", dir)
+	reg := r.standalone(t, bin, "the registrar", dir)
 	n := w.await(t, "+"+regSock, 0)
 	r.mustRegister(t, dir)
 	next := r.start(t, "the second plugin", bin, "-fuse-intree", "-takeover")
