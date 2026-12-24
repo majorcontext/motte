@@ -65,6 +65,26 @@ Rollback resumes the servers and the waiting attaches. `Done` closes the descrip
 
 The wire. The group HELLO has version 101. A build without this section has version 100, so either side answers `REFUSE` before any drain, whether or not the node has a repos volume, and the old plugin serves on.
 
+## Before a rollout
+
+Unknown attributes. The new plugin refuses a volume with an attribute that its build does not know, at a publish and before READY of a takeover (architecture.md, Volume attributes). Such a refusal keeps a pod from starting and a node from its takeover, so list what the volumes of the cluster carry before the new plugin goes out. This command only reads. It prints, for each kind of volume and each attribute, the number of volumes that carry it, and no value:
+
+```bash
+kubectl get pods --all-namespaces -o json | jq -r --arg driver DRIVER '
+  [.items[].spec.volumes[]?.csi // empty | select(.driver == $driver) | (.volumeAttributes // {})
+    | {kind: (.volume // "workspace"), name: keys[]}]
+  | group_by([.kind, .name])[] | "\(length)\t\(.[0].kind)\t\(.[0].name)"'
+```
+
+DRIVER is the chart value `driverName`. Every line must name an attribute that architecture.md lists for its kind, and an empty list means a wrong driver name or no volume. The attributes of the kubelet are not in the pod, so they do not show. The list holds the pods that exist, not a template that starts one later.
+
+A store that is away. Do not start a rollout while the store is unhealthy. What a takeover does then depends on the volumes of the node:
+
+- With a workspace volume, the new process reads the base commit of each workspace from the store before READY. When a read fails it refuses, and the old plugin serves on.
+- With repos volumes only, or with no volume, it reads nothing from the store, so the takeover completes. A repository that was attached answers `EIO` at the first request that needs its tree, until the store is back (see Repos volumes).
+
+The read of the commit is not a health check. A process remembers the commits that it read, so a second attempt of the same process can pass this step after the store went away.
+
 ## Phases
 
 - P1: the parts of the takeover that need no deployment change.

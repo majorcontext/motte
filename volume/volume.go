@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/strictjson"
@@ -55,6 +57,29 @@ const (
 	layerEnvAttr    = "layer-env"
 	maxLayerEnvAttr = 4 << 10
 )
+
+// KubeletAttrPrefix starts the name of every attribute that the kubelet adds to a publish request.
+const KubeletAttrPrefix = "csi.storage.k8s.io/"
+
+// UnknownAttributes returns, sorted, the names in attrs that this build does not read for the kind of the volume.
+// The attributes that the kubelet adds are not among them. The plugin refuses a volume that has one.
+func UnknownAttributes(attrs map[string]string) []string {
+	known := []string{"workspace", "epoch", "repo", "commit", "runtime", layerEnvAttr}
+	switch attrs[kindAttr] {
+	case kindCtl:
+		known = []string{kindAttr, "workspace"}
+	case kindRepos:
+		known = []string{kindAttr, "workspace", "attach-url", "attach-budget"}
+	}
+	var out []string
+	for k := range attrs {
+		if !strings.HasPrefix(k, KubeletAttrPrefix) && !slices.Contains(known, k) {
+			out = append(out, k)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
 
 // Publication is what the caller tells the node plugin about one workspace volume. It travels as the
 // volume attributes of the inline CSI volume of the pod.

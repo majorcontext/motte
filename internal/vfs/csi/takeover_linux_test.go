@@ -536,6 +536,12 @@ func TestARecordTheReceiverCannotTrustIsRefusedBeforeAnythingIsAdopted(t *testin
 			r.Attrs = map[string]string{"workspace": "w1", "repo": "r", "commit": "x"}
 			return r
 		}(),
+		"an unknown attribute": func() VolumeRecord {
+			r := good
+			r.Attrs = maps.Clone(r.Attrs)
+			r.Attrs["new-option"] = "x"
+			return r
+		}(),
 		"control, no bind": ctlRec,
 		"control, odd attrs": func() VolumeRecord {
 			r := ctlRec

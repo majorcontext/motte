@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -154,17 +155,11 @@ func (p *NodePlugin) openHistory(ctx context.Context, h *ctlhost.Host, repo stri
 	}
 }
 
-const layerEnvKey = "layer-env"
-
-// keepAttrs is what a takeover keeps of the volume context of a publish request: the attributes that the driver reads,
-// as the request sent them, so a layer-env that is valid as sent stays valid. The epoch is not among them; the live epoch
-// of the volume travels in its record.
+// keepAttrs is what a takeover keeps of the volume context of a publish request: every attribute of the caller, as the
+// request sent it, so a layer-env that is valid as sent stays valid. The epoch is not among them; the live epoch of the
+// volume travels in its record.
 func keepAttrs(attrs map[string]string) map[string]string {
-	kept := map[string]string{}
-	for _, k := range []string{"workspace", "repo", "commit", "runtime", layerEnvKey} {
-		if v, ok := attrs[k]; ok {
-			kept[k] = v
-		}
-	}
+	kept := maps.Clone(attrs)
+	maps.DeleteFunc(kept, func(k, _ string) bool { return k == "epoch" || strings.HasPrefix(k, volattr.KubeletAttrPrefix) })
 	return kept
 }

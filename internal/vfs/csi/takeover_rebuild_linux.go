@@ -55,7 +55,7 @@ func (p *NodePlugin) NewRebuilder() Rebuilder {
 }
 
 // Check refuses a record that no plugin publishes. The plan comes from another process, and its paths and attributes
-// name what this process will build and serve. Every record needs an absolute target and the canonical control
+// name what this process will build and serve. Every record needs only attributes that this build knows, an absolute target and the canonical control
 // directory: a direct child of the control root with a 32-digit hexadecimal name, a directory and no symbolic link. A
 // workspace record also needs attributes that parse as a publication and an epoch of 1 or more. A control record needs
 // exactly the control attributes of a valid workspace, and the visible mount at its target must be a bind of its control directory (the same device and the root that the directory has in its file system). Control volumes may share the
@@ -63,6 +63,9 @@ func (p *NodePlugin) NewRebuilder() Rebuilder {
 func (r *planRebuilder) Check(rec VolumeRecord) error {
 	if rec.Target == "" || !filepath.IsAbs(rec.Target) {
 		return fmt.Errorf("the volume %s has the target %q", rec.ID, rec.Target)
+	}
+	if u := volattr.UnknownAttributes(rec.Attrs); len(u) != 0 {
+		return fmt.Errorf("this build does not know the attributes %q of the volume %s", u, rec.ID)
 	}
 	if rec.Repos {
 		return r.p.checkRepos(rec)

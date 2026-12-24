@@ -225,12 +225,13 @@ func TestAReposRecordTheReceiverCannotTrustIsRefused(t *testing.T) {
 	recs, err := p.records()
 	must(t, err)
 	for name, mod := range map[string]func(*VolumeRecord){
-		"relative target":     func(r *VolumeRecord) { r.Target = "t" },
-		"no attributes":       func(r *VolumeRecord) { r.Attrs = nil },
-		"no pod":              func(r *VolumeRecord) { delete(r.Attrs, volattr.PodUIDAttr) },
-		"a file attach url":   func(r *VolumeRecord) { r.Attrs["attach-url"] = "file:///x" },
-		"a workspace":         func(r *VolumeRecord) { r.Workspace = true },
-		"a control directory": func(r *VolumeRecord) { r.CtlDir = "/x" },
+		"relative target":      func(r *VolumeRecord) { r.Target = "t" },
+		"no attributes":        func(r *VolumeRecord) { r.Attrs = nil },
+		"no pod":               func(r *VolumeRecord) { delete(r.Attrs, volattr.PodUIDAttr) },
+		"a file attach url":    func(r *VolumeRecord) { r.Attrs["attach-url"] = "file:///x" },
+		"an unknown attribute": func(r *VolumeRecord) { r.Attrs["new-option"] = "x" },
+		"a workspace":          func(r *VolumeRecord) { r.Workspace = true },
+		"a control directory":  func(r *VolumeRecord) { r.CtlDir = "/x" },
 	} {
 		r := recs[0]
 		r.Attrs = maps.Clone(r.Attrs)

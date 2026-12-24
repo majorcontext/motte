@@ -443,6 +443,9 @@ func (p *NodePlugin) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	if req.VolumeId == "" || req.TargetPath == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id and target path are required")
 	}
+	if u := volattr.UnknownAttributes(req.VolumeContext); len(u) != 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "this build does not know the volume attributes %q", u)
+	}
 	if volattr.IsCtl(req.VolumeContext) {
 		return p.publishCtl(req)
 	}

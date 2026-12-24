@@ -246,6 +246,28 @@ func TestPublishRefusesAPodOutsideTheAllowedNamespaces(t *testing.T) {
 	must(t, publishVol(p, "v1", "b", tgt, "ws"))
 }
 
+func TestAPublishRefusesAnAttributeThatTheBuildDoesNotKnowAndNamesIt(t *testing.T) {
+	t.Parallel()
+	p, f, tgt := newPlugin(t)
+	p.Attach = &AttachConfig{}
+	pub := volattr.Publication{Workspace: "w1", Epoch: 1, Repo: "gh:o/r", Commit: testCommit}
+	for kind, attrs := range map[string]map[string]string{
+		"workspace": pub.Attributes(),
+		"ctl":       volattr.CtlAttributes("w1"),
+		"repos":     volattr.Repos{Workspace: "w1", AttachURL: "https://cp.example/attach"}.Attributes(),
+	} {
+		attrs[volattr.PodUIDAttr], attrs[volattr.PodNamespaceAttr], attrs["new-option"] = "abc-123", "ws", "secret-value"
+		_, err := p.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{VolumeId: "v1", TargetPath: tgt, VolumeContext: attrs})
+		wantCode(t, err, codes.FailedPrecondition)
+		if !strings.Contains(err.Error(), `"new-option"`) || strings.Contains(err.Error(), "secret-value") {
+			t.Errorf("%s: the refusal must name the attribute and not its value: %v", kind, err)
+		}
+	}
+	if len(f.attach) != 0 || len(p.vols) != 0 || len(p.reposPods) != 0 {
+		t.Fatal("a refused volume left state")
+	}
+}
+
 func TestWorkspaceVolumesOfOnePodKeepSeparateControlDirectories(t *testing.T) {
 	t.Parallel()
 	p, _, tgt := newPlugin(t)
