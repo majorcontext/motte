@@ -60,7 +60,7 @@ func main() { os.Exit(run()) }
 // run enables trace export when OTEL_EXPORTER_OTLP_ENDPOINT is set, then runs the command.
 func run() int {
 	if len(os.Args) < 2 {
-		logger.Error("usage: motte-vfsd COMMAND [flags]; COMMAND is one of mount, csi, mount-nfs, materialize, import, upstream")
+		logger.Error("usage: motte-vfsd COMMAND [flags]; COMMAND is one of mount, csi, csi-registrar, mount-nfs, materialize, import, upstream")
 		return 2
 	}
 	if probe, ok := probeCommands[os.Args[1]]; ok {

@@ -2,7 +2,6 @@ takeover:
   serve: true
   standaloneRegistrar: true
   registrarSidecar: false
-  registrarAllNodes: true
   rollingUpdate: true
 stateDir: /var/lib/motte,vfsd
 runtimeClassName: runc

@@ -69,7 +69,7 @@ func registrarBinary(t *testing.T) string {
 }
 
 // regWatch records what a kubelet reacts to in its registration directory: a created name registers a driver and a
-// removed name unregisters it.
+// removed name unregisters it. A kubelet ignores a name with a leading dot.
 type regWatch struct {
 	mu   sync.Mutex
 	ev   []string
@@ -121,9 +121,11 @@ func watchRegistration(t *testing.T, dir string) *regWatch {
 				if e.Mask&(unix.IN_DELETE|unix.IN_MOVED_FROM) != 0 {
 					sign = "-"
 				}
-				w.mu.Lock()
-				w.ev = append(w.ev, sign+name)
-				w.mu.Unlock()
+				if !strings.HasPrefix(name, ".") {
+					w.mu.Lock()
+					w.ev = append(w.ev, sign+name)
+					w.mu.Unlock()
+				}
 				select {
 				case w.wake <- struct{}{}:
 				default:

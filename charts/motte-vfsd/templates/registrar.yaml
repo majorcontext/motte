@@ -2,10 +2,8 @@
 {{- $plugins := printf "%s/plugins/%s" .Values.kubeletDir .Values.driverName -}}
 # The registrar has its own DaemonSet so that a surge pod of the plugin never starts a second registrar: that registrar
 # would remove the registration socket of the first at its SIGTERM and unregister the driver while the plugin serves.
-# It runs only on a node that carries the label takeover.registrarLabel (on every node of the plugin when
-# takeover.registrarAllNodes is set), so an operator moves a node from the registrar beside the plugin to this one without
-# a moment with two registrars. It exits and restarts with backoff until the
-# plugin serves csi.sock, as the container beside the plugin does.
+# It runs on every node of the plugin, also beside a plugin pod that still has a registrar container: it waits while
+# that registrar serves, and it neither replaces nor removes the socket of another process.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -26,13 +24,21 @@ spec:
       {{- with .Values.runtimeClassName }}
       runtimeClassName: {{ . }}
       {{- end }}
-      {{- include "motte-vfsd.scheduling" (dict "values" .Values "selector" (ternary .Values.nodeSelector (merge (dict .Values.takeover.registrarLabel "true") (deepCopy .Values.nodeSelector)) .Values.takeover.registrarAllNodes)) | nindent 6 }}
+      {{- include "motte-vfsd.scheduling" . | nindent 6 }}
       containers:
         - name: registrar
-          image: {{ .Values.registrar.image }}
+          image: {{ include "motte-vfsd.image" . }}
           args:
+            - csi-registrar
+            - --driver={{ .Values.driverName }}
             - --csi-address=/csi/csi.sock
             - --kubelet-registration-path={{ $plugins }}/csi.sock
+            - --ready-file=/run/motte-registrar.ready
+          # Ready says that this node has a working registrar, this one or the one beside the plugin.
+          readinessProbe:
+            exec:
+              command: [test, -f, /run/motte-registrar.ready]
+            periodSeconds: 5
           volumeMounts:
             - name: plugin-dir
               mountPath: /csi
