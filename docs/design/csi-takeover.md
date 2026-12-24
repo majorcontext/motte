@@ -38,7 +38,32 @@ After SERVING the old process stops its gRPC server: the connections that it acc
 
 ## Repos volumes
 
-A repos volume (`reposMount`) has no exportable lower. The takeover refuses as a whole when any repos volume is mounted, and logs why. The cost is that a node with a repos volume stays on the cold path.
+A repos volume (`reposMount`) is one FUSE mount with synthetic levels (the root and the owners) above the read-only trees of the attached repositories. It moves with the group as one item: one descriptor, the device, and a state. There is no node log.
+
+Two designs were compared.
+
+- (a) An export as a workspace lower: one node log file for the mount, with a record for each owner, name and directory. The log pays for itself on a workspace lower, where it makes an adoption possible after a pre-replay. Here it needs a place for the file, its lock, its removal after a crash and a second format for names, and the names and claims still need a record.
+- (b) A rebuild from a record: the state lists the owners, the names with their result, and for each attached repository its node table and its open files. This is the design. The tree of a commit never changes, so a position in the tree names the same object in every process, and the drain makes the table stable while it is copied.
+
+Node ids. An id of the mount is the number of a tree above bit 51 and the id of the raw bridge (`nodeid`) below it. Tree 0 is synthetic: 1 is the root and the owner n (from 0) is n+2. The attached repositories have the numbers from 1, in the order of their attach. So a file system has at most 8,191 trees, a tree at most 2^26 directories, and an id needs no table above the tree. The new process keeps the numbers and the tables, so every id that the kernel holds resolves to the same object. A directory handle does not travel: a request at a cookie on an unknown handle reads the pinned listing from that cookie, as in a workspace lower. The mount uses this bridge and the in-tree server only with `-fuse-intree`; without it the node bridge serves the mount as before, and no takeover exists there.
+
+The attach. The state carries, for each name with a final result, the result, and for `ready` the claims `ws`, `epoch`, `repo` and `commit` and the root tree. It carries no attach grant, no node grant and no key: the new plugin signs `node` grants for those claims with its own `-grant-key-file`, as it does for a workspace volume. The contract of the attach does not say that a repeated attach returns the same workspace, so the new process never asks again for a name that has a final result. A name with no final result is not in the state, and its next lookup asks, which the contract already allows for `pending` and for a call that failed.
+
+The drain. An attach has calls (the request and, after `ready`, the open of the tree) and waits between calls, while the answer is `pending`.
+
+1. Before anything drains, the old process waits, inside the freeze wait, until each repos volume has a moment without a call. A call that outlasts the wait refuses the takeover.
+2. It drains the repos volumes first, so a drain that fails has stopped no workspace. From here an attach that waits makes no further call. A lookup that waits for a call gets the result of the call. A lookup that waits for a `pending` name answers `EAGAIN`, as it does at the end of its budget. The drain, the last calls and the states have `reposDrainWait`, 5 s, for all repos volumes together; when it ends, the takeover is refused, every volume serves again and the waiting attaches go on.
+3. It takes the states, then exports the lowers of the transport. The items of the repos volumes follow the items of the transport, in the order of the volume ids, and the listeners come last.
+
+The rebuild. The new process checks each record and each state before READY (the attributes, the pod, one repos volume for each pod, an attach key of its own, the numbers, the tables and the handles) and resumes the server on the descriptor without a read. It opens no repository and asks nobody, so a store or a control plane that is away cannot fail or slow the takeover.
+
+A repository opens again at the first request that needs its tree. All requests that wait share one open. When the open fails the requests answer `EIO`, or `EACCES` when the store refuses the node grant, and the next request tries again; the other repositories of the mount and every other volume are not affected. A commit that shows another root tree than the recorded one answers `EIO`, because the ids would name other objects. What the kernel cached (names, attributes, pages) keeps answering without the plugin. Until a tree opened, its recorded table and handles stay as they are and travel through a further takeover.
+
+A plugin that follows the node cache opens the trees with its follower scratch, before and after the promotion, so an attach in the window before the promotion works too.
+
+Rollback resumes the servers and the waiting attaches. `Done` closes the descriptors, releases the handles, ends the waiting attaches and closes the trees, which gives the node cache up; it unmounts nothing.
+
+The wire. The group HELLO has version 101. A build without this section has version 100, so either side answers `REFUSE` before any drain, whether or not the node has a repos volume, and the old plugin serves on.
 
 ## Phases
 

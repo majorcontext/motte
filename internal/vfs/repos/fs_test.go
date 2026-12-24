@@ -32,6 +32,7 @@ const commit = "0123456789abcdef0123456789abcdef01234567"
 
 type harness struct {
 	t          *testing.T
+	cfg        repos.Config
 	fs         *repos.FS
 	raw        fuse.RawFileSystem
 	att        *memattach.Attacher
@@ -41,11 +42,23 @@ type harness struct {
 	opened     map[string]int
 	revoked    atomic.Bool
 	refuseOpen atomic.Bool
+	// storeAway fails the open of acme/widgets.
+	storeAway atomic.Bool
+	treeErr   atomic.Pointer[error]
 }
 
 type revocable struct {
 	store.Store
 	h *harness
+}
+
+// TreeBulk answers one tree for each call, so that the open of a repository leaves the other trees to be read later.
+func (r revocable) TreeBulk(ctx context.Context, sha gitpack.SHA, limit int) ([]*store.Tree, error) {
+	if e := r.h.treeErr.Load(); e != nil {
+		return nil, *e
+	}
+	ts, err := r.Store.TreeBulk(ctx, sha, limit)
+	return ts[:min(1, len(ts))], err
 }
 
 func (r revocable) Blobs(ctx context.Context, shas []gitpack.SHA) ([][]byte, error) {
@@ -82,26 +95,34 @@ func newHarnessMax(t *testing.T, budget time.Duration, maxOwners, maxNames int, 
 	h := &harness{t: t, clk: clk, cp: cp, opened: map[string]int{}}
 	h.att = &memattach.Attacher{Clock: clk, Binding: attach.Binding{PodUID: "pod", VolumeID: "vol"},
 		Verifier: grant.NewVerifier(grant.Key{Kid: "cp", Public: cp.Public(), Scopes: []grant.Scope{grant.ScopeAttach}})}
-	h.fs = repos.New(repos.Config{
+	h.cfg = repos.Config{
 		Attacher: h.att, Clock: clk, Budget: budget, MaxOwners: maxOwners, MaxNames: maxNames, UID: 1000, GID: 1000,
 		Open: func(ctx context.Context, c grant.Claims) (lower.Config, error) {
 			h.mu.Lock()
 			h.opened[c.Name]++
 			h.mu.Unlock()
+			if h.storeAway.Load() && c.Name == "acme/widgets" {
+				return lower.Config{}, errors.New("the store is away")
+			}
 			if h.refuseOpen.Load() {
 				return lower.Config{}, fmt.Errorf("%w: revoked", store.ErrGrantRefused)
 			}
 			w := transporttest.NewWorkspace(t, leaves[c.Name])
-			w.Cache.Store = revocable{w.Cache.Store, h}
+			w.Cache = store.NewCache(revocable{w.Cache.Store, h}, t.TempDir())
 			tree, when, err := w.Cache.Store.Commit(ctx, w.Base)
 			if err != nil {
 				return lower.Config{}, err
 			}
 			return lower.Config{Store: w.Cache.Store, Cache: w.Cache, Tree: tree, TreeTime: when, UID: 1000, GID: 1000}, nil
 		},
-	})
-	t.Cleanup(h.fs.Close)
-	h.raw = fs.NewNodeFS(h.fs.Root(), &fs.Options{})
+	}
+	h.fs = repos.New(h.cfg)
+	t.Cleanup(func() { h.fs.Close() })
+	if strings.HasPrefix(t.Name(), movableContract+"/") {
+		h.raw = h.fs.Raw()
+	} else {
+		h.raw = fs.NewNodeFS(h.fs.Root(), &fs.Options{})
+	}
 	h.raw.Init(&fuse.Server{})
 	return h
 }
@@ -109,7 +130,32 @@ func newHarnessMax(t *testing.T, budget time.Duration, maxOwners, maxNames int, 
 func (h *harness) lookup(parent uint64, name string) (uint64, syscall.Errno, fuse.Attr) {
 	var out fuse.EntryOut
 	st := h.raw.Lookup(nil, &fuse.InHeader{NodeId: parent}, name, &out)
+	if st == 0 && out.NodeId == 0 {
+		return 0, syscall.ENOENT, fuse.Attr{}
+	}
 	return out.NodeId, syscall.Errno(st), out.Attr
+}
+
+const movableContract = "TestTheMovableBridgeKeepsTheContract"
+
+func TestTheMovableBridgeKeepsTheContract(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]func(*testing.T){
+		"ready":     TestLookupOfAReadyNameShowsTheTreeOfTheCommit,
+		"results":   TestEachAttachResultHasItsFinalAnswer,
+		"invalid":   TestInvalidNamesAreNotFoundWithoutAsking,
+		"one":       TestOneAttachRunsForManyLookups,
+		"budget":    TestAnAttachThatOutlastsTheBudgetAnswersAgainLaterAndIsNotRestarted,
+		"failure":   TestAFailureOfTheControlPlaneIsNotRemembered,
+		"read-only": TestTheNameLevelIsReadOnly,
+		"inodes":    TestTwoRepositoriesWithTheSamePathsHaveDistinctInodes,
+		"list":      TestTheRootAndTheOwnerLevelCannotBeListedAndALookupAfterwardsStillAttaches,
+		"revoked":   TestAReadAfterTheGrantWasRevokedAnswersEACCES,
+		"refused":   TestAnOpenOfAnAttachedRepositoryThatTheStoreRefusesAnswersEACCESAndAsksAgain,
+		"bounds":    TestAnOwnerAndANameBeyondTheBoundAreRefusedWithoutAsking,
+	} {
+		t.Run(name, test)
+	}
 }
 
 func TestLookupOfAReadyNameShowsTheTreeOfTheCommit(t *testing.T) {

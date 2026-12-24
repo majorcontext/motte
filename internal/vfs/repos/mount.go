@@ -9,13 +9,15 @@ import (
 	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
+const mountName = "motte-repos"
+
 // Mount mounts the file system read-only at target through the host kernel FUSE. directMount mounts with mount(2),
 // which needs CAP_SYS_ADMIN; otherwise it runs fusermount.
 func (f *FS) Mount(target string, directMount bool) (*fuse.Server, error) {
 	entry := ttl
 	opts := &fs.Options{
 		MountOptions: fuse.MountOptions{
-			AllowOther: true, FsName: "motte-repos", Name: "motte-repos",
+			AllowOther: true, FsName: mountName, Name: mountName,
 			MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, MaxBackground: 64, DirectMount: directMount,
 			Options: []string{"default_permissions"},
 		},

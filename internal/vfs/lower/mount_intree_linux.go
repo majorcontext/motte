@@ -26,6 +26,18 @@ type serving struct {
 	err  error
 }
 
+// Movable is a file system whose mount Export can move to another process.
+type Movable interface {
+	fuse.RawFileSystem
+	// CheckMove refuses, before the drain, what a takeover cannot carry.
+	CheckMove() error
+	// MoveState returns what the new process needs besides the device. It runs after the drain, so no request changes
+	// the file system meanwhile, and it stops with ctx.
+	MoveState(ctx context.Context, prof fuse.Profile) ([]byte, error)
+	// Moved says that another process serves the mount, so nothing that it uses may be removed.
+	Moved()
+}
+
 // Intree is a raw-bridge mount that the in-tree resumable server serves; the node bridge has no such mount. It needs root, because it mounts the device that it
 // opened. Handoff replaces the server and keeps the bridge, so node ids and handles do not change.
 type Intree struct {
@@ -57,15 +69,29 @@ func (v *VFS) MountIntree(ctx context.Context, mnt string, o MountOpts) (*Intree
 	return v.mountIntree(ctx, mnt, o, nil)
 }
 
-func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap func(fuse.RawFileSystem) fuse.RawFileSystem) (*Intree, error) {
+func checkMountPath(mnt string) error {
 	if err := refuseTempOnMount(mnt); err != nil {
-		return nil, err
+		return err
 	}
-	if strings.HasSuffix(mnt, "/") || slices.Contains(strings.Split(mnt, "/"), "..") {
-		return nil, fmt.Errorf("%w: %s", ErrMountPathForm, mnt)
+	if err := checkMountForm(mnt); err != nil {
+		return err
 	}
 	if fi, err := os.Lstat(mnt); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: %s", ErrMountSymlink, mnt)
+		return fmt.Errorf("%w: %s", ErrMountSymlink, mnt)
+	}
+	return nil
+}
+
+func checkMountForm(mnt string) error {
+	if strings.HasSuffix(mnt, "/") || slices.Contains(strings.Split(mnt, "/"), "..") {
+		return fmt.Errorf("%w: %s", ErrMountPathForm, mnt)
+	}
+	return nil
+}
+
+func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap func(fuse.RawFileSystem) fuse.RawFileSystem) (*Intree, error) {
+	if err := checkMountPath(mnt); err != nil {
+		return nil, err
 	}
 	if o.TTL == 0 {
 		o.TTL = time.Hour
@@ -74,21 +100,35 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 	if err != nil {
 		return nil, err
 	}
-	closeLog := func() {
+	var fsys fuse.RawFileSystem = raw
+	if wrap != nil {
+		fsys = wrap(fsys)
+	}
+	m, err := MountFS(ctx, mnt, "motte-vfs", fsys, o)
+	if err != nil {
 		if v.nodeLog != nil {
 			v.nodeLog = nil
 			_ = os.Remove(v.cfg.NodeLog)
 		}
 		closeRaw()
+		return nil, err
 	}
-	var fsys fuse.RawFileSystem = raw
-	if wrap != nil {
-		fsys = wrap(fsys)
+	return m, nil
+}
+
+func intreeOptions(o MountOpts) fuse.MountOptions {
+	return fuse.MountOptions{MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, MaxBackground: 64, Debug: o.Debug}
+}
+
+// MountFS mounts fsys read-only at mnt with the source name and the type fuse.name, and serves it from this process with
+// the in-tree server. The rules of MountIntree apply.
+func MountFS(ctx context.Context, mnt, name string, fsys fuse.RawFileSystem, o MountOpts) (*Intree, error) {
+	if err := checkMountPath(mnt); err != nil {
+		return nil, err
 	}
-	mopt := fuse.MountOptions{MaxWrite: 1 << 20, MaxReadAhead: 1 << 20, MaxBackground: 64, Debug: o.Debug}
+	mopt := intreeOptions(o)
 	fd, err := eintr.Value(func() (int, error) { return unix.Open("/dev/fuse", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0) })
 	if err != nil {
-		closeLog()
 		return nil, err
 	}
 	data := fmt.Sprintf("fd=%d,rootmode=40000,user_id=%d,group_id=%d,allow_other", fd, os.Getuid(), os.Getgid())
@@ -96,23 +136,22 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 		data += ",default_permissions"
 	}
 	if err := eintr.Do(func() error {
-		return syscall.Mount("motte-vfs", mnt, "fuse.motte-vfs", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_RDONLY, data)
+		return syscall.Mount(name, mnt, "fuse."+name, syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_RDONLY, data)
 	}); err != nil {
 		unix.Close(fd)
-		closeLog()
 		return nil, err
+	}
+	undo := func(err error) error {
+		unix.Close(fd)
+		return errors.Join(err, eintr.Do(func() error { return syscall.Unmount(mnt, syscall.MNT_DETACH) }))
 	}
 	ref, err := requireMountID(mountIDAt, mnt)
 	if err != nil {
-		unix.Close(fd)
-		closeLog()
-		return nil, errors.Join(err, eintr.Do(func() error { return syscall.Unmount(mnt, syscall.MNT_DETACH) }))
+		return nil, undo(err)
 	}
 	srv, err := fuse.NewServerOnFD(ctx, fsys, fd, &mopt)
 	if err != nil {
-		unix.Close(fd)
-		closeLog()
-		return nil, errors.Join(err, eintr.Do(func() error { return syscall.Unmount(mnt, syscall.MNT_DETACH) }))
+		return nil, undo(err)
 	}
 	m := &Intree{mnt: mnt, mopt: mopt, fsys: fsys, srv: srv, ref: ref}
 	m.cond = sync.NewCond(&m.mu)

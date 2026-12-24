@@ -33,7 +33,7 @@ const (
 	// GroupMetaMax is the most that the metadata of a group may hold; the header frame of the wire holds it.
 	GroupMetaMax = 8 << 20
 
-	groupVersion    = 100
+	groupVersion    = 101
 	groupMaxItemFDs = 8
 	groupMaxItems   = 4096
 )
