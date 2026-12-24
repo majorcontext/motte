@@ -42,6 +42,9 @@ type KeyStore interface {
 	CreateKey(ctx context.Context, k Key, actor Actor) error
 	// Keys lists every key, revoked ones included, oldest first, ties by kid.
 	Keys(ctx context.Context) ([]Key, error)
+	// SetKeyRepos replaces Repos of the key kid of class KeyServer and, in the same unit, stores the audit entry KeyAudit
+	// of the actor. ErrNotFound when no such key exists or it is revoked, and then no entry is stored.
+	SetKeyRepos(ctx context.Context, kid string, repos []string, actor Actor) error
 	// RevokeKey sets RevokedAt of kid once. A repeat keeps the first time and is not an error. An unknown kid that
 	// IsAgentKid accepts inserts a revoked key of class KeyAgent with no principal and no public key, so a
 	// delegation of an agent that the registry never saw can still be refused. Any other unknown kid is ErrNotFound. A

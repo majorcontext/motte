@@ -1,6 +1,14 @@
 package sqlcore
 
 const (
+	liveServerKey = `class = 'server' AND revoked_at IS NULL`
+
+	// SetKeyRepos replaces the repositories (?1) of the server key kid (?2) that is not revoked.
+	SetKeyRepos = `UPDATE keys SET repos = ?1 WHERE kid = ?2 AND ` + liveServerKey
+
+	// KeyReposAuditInsert is KeyAuditInsert for the key that SetKeyRepos changes.
+	KeyReposAuditInsert = `INSERT INTO audit (` + AuditColumns + `) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM keys WHERE kid = ?13 AND ` + liveServerKey + `)`
+
 	// RevokeKey sets the revocation time (?1) of the key kid (?2) once.
 	RevokeKey = `UPDATE keys SET revoked_at = COALESCE(revoked_at, ?1) WHERE kid = ?2`
 

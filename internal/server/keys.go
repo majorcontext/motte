@@ -27,6 +27,7 @@ const (
 func (s *Server) registerKeys(mux *http.ServeMux) {
 	s.handle(mux, "POST /v1/keys", s.createKey, grant.ScopeOperator)
 	s.handle(mux, "GET /v1/keys", s.listKeys, grant.ScopeOperator)
+	s.handle(mux, "PUT /v1/keys/{kid}/repos", s.setKeyRepos, grant.ScopeOperator)
 	s.handle(mux, "DELETE /v1/keys/{kid}", s.revokeKey, grant.ScopeOperator)
 	s.handle(mux, "GET /v1/audit", s.listAudit, grant.ScopeOperator)
 }
@@ -55,13 +56,8 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request, c call) error
 	class := meta.KeyClass(req.Class)
 	tag, known := map[meta.KeyClass]string{meta.KeyEnclave: deviceKidTag, meta.KeyFile: deviceKidTag, meta.KeyServer: meta.ServerKidPrefix}[class]
 	bad := err != nil || req.Principal == "" || len(req.Principal) > 256 || strings.ContainsAny(req.Principal, " \t\r\n") ||
-		!known || class == meta.KeyServer && len(req.Repos) == 0 || len(req.Scopes) == 0 || len(req.Repos) > keyReposMax ||
+		!known || class == meta.KeyServer && len(req.Repos) == 0 || len(req.Scopes) == 0 || !validKeyRepos(req.Repos) ||
 		slices.ContainsFunc(req.Scopes, func(sc string) bool { return sc != string(grant.ScopeRead) && sc != string(grant.ScopeWrite) })
-	for _, repo := range req.Repos {
-		if _, err := store.ParseRepo(repo); err != nil {
-			bad = true
-		}
-	}
 	if bad {
 		return errBody
 	}
@@ -85,6 +81,30 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request, c call) error
 		}
 	}
 	return errors.New("server: the key that was stored is not in the registry")
+}
+
+func validKeyRepos(repos []string) bool {
+	return len(repos) <= keyReposMax && !slices.ContainsFunc(repos, func(repo string) bool {
+		_, err := store.ParseRepo(repo)
+		return err != nil
+	})
+}
+
+func (s *Server) setKeyRepos(w http.ResponseWriter, r *http.Request, c call) error {
+	var req api.KeyRepos
+	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+		return err
+	}
+	kid := r.PathValue("kid")
+	if len(kid) > 128 || len(req.Repos) == 0 || !validKeyRepos(req.Repos) {
+		return errBody
+	}
+	if err := s.index.SetKeyRepos(r.Context(), kid, req.Repos, operatorActor(c)); err != nil {
+		return err
+	}
+	s.reloadKeys(r)
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) listKeys(w http.ResponseWriter, r *http.Request, _ call) error {

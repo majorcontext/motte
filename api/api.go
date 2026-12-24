@@ -446,6 +446,11 @@ type CreateKeyResponse struct {
 	Key Key    `json:"key"`
 }
 
+// KeyRepos is the body of PUT /v1/keys/{kid}/repos: the repository texts that replace the list of the key of another server.
+type KeyRepos struct {
+	Repos []string `json:"repos"`
+}
+
 // Key is the record of a registered key. The times are RFC 3339, empty when unset. PublicKey is empty for an agent key
 // that was revoked before any device registered it.
 type Key struct {

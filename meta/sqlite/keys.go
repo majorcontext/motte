@@ -71,6 +71,27 @@ func (s *Store) Keys(ctx context.Context) ([]meta.Key, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) SetKeyRepos(ctx context.Context, kid string, repos []string, actor meta.Actor) error {
+	list, err := json.Marshal(append([]string{}, repos...))
+	if err != nil {
+		return fmt.Errorf("sqlite: set key repos: %w", err)
+	}
+	err = inTx(ctx, s.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, sqlcore.SetKeyRepos, string(list), kid)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return meta.ErrNotFound
+		}
+		return keyAudit(ctx, tx, meta.KeyAudit(meta.KeyReposRoute, meta.KeyReplaced, kid, actor))
+	})
+	if err != nil && !errors.Is(err, meta.ErrNotFound) {
+		return fmt.Errorf("sqlite: set key repos: %w", err)
+	}
+	return err
+}
+
 func (s *Store) RevokeKey(ctx context.Context, kid string, actor meta.Actor) error {
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		if meta.IsAgentKid(kid) {

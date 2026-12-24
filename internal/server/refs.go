@@ -77,9 +77,6 @@ func (s *Server) moveRef(ctx context.Context, c call, w refWrite) (meta.Ref, err
 		return meta.Ref{}, s.homeBefore(ctx, repo, err)
 	}
 	if c.fromServer() && !w.Remove {
-		if err := c.ownsRefs(); err != nil {
-			return meta.Ref{}, err
-		}
 		err := s.requireCommit(ctx, c, w.SHA)
 		if errors.Is(err, errNotFastForward) {
 			err = store.ErrNotFound

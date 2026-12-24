@@ -22,7 +22,7 @@ func (s *Store) CreateKey(ctx context.Context, k meta.Key, actor meta.Actor) err
 	}
 	_, err = s.write(ctx, "create key", Q(`INSERT INTO keys (kid, principal, public, class, scopes, repos, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		k.Kid, k.Principal, append([]byte{}, k.Public...), string(k.Class), string(scopes), string(repos), micros()),
-		keyAuditStmt(meta.KeyAudit(meta.KeyAddRoute, meta.KeyAdded, k.Kid, actor)))
+		keyAuditStmt(sqlcore.KeyAuditInsert, meta.KeyAudit(meta.KeyAddRoute, meta.KeyAdded, k.Kid, actor)))
 	if uniqueViolation(err) {
 		return meta.ErrExists
 	}
@@ -69,12 +69,28 @@ func (s *Store) Keys(ctx context.Context) ([]meta.Key, error) {
 	}
 }
 
+func (s *Store) SetKeyRepos(ctx context.Context, kid string, repos []string, actor meta.Actor) error {
+	list, err := json.Marshal(append([]string{}, repos...))
+	if err != nil {
+		return fmt.Errorf("d1: set key repos: %w", err)
+	}
+	res, err := s.write(ctx, "set key repos", Q(sqlcore.SetKeyRepos, string(list), kid),
+		keyAuditStmt(sqlcore.KeyReposAuditInsert, meta.KeyAudit(meta.KeyReposRoute, meta.KeyReplaced, kid, actor)))
+	if err != nil {
+		return err
+	}
+	if res[0].Changes == 0 {
+		return meta.ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) RevokeKey(ctx context.Context, kid string, actor meta.Actor) error {
 	change := Q(sqlcore.RevokeKey, micros(), kid)
 	if meta.IsAgentKid(kid) {
 		change = Q(sqlcore.RevokeAgentKey, kid, micros())
 	}
-	res, err := s.write(ctx, "revoke key", change, keyAuditStmt(meta.KeyAudit(meta.KeyRevokeRoute, meta.KeyRevoked, kid, actor)))
+	res, err := s.write(ctx, "revoke key", change, keyAuditStmt(sqlcore.KeyAuditInsert, meta.KeyAudit(meta.KeyRevokeRoute, meta.KeyRevoked, kid, actor)))
 	if err != nil {
 		return err
 	}
@@ -84,10 +100,10 @@ func (s *Store) RevokeKey(ctx context.Context, kid string, actor meta.Actor) err
 	return nil
 }
 
-// keyAuditStmt stores the audit entry of a key change, only when the key exists in the batch of the change.
-func keyAuditStmt(e meta.AuditEntry) Stmt {
+// keyAuditStmt stores the audit entry of a key change with insert, whose condition the key meets in the batch of the change.
+func keyAuditStmt(insert string, e meta.AuditEntry) Stmt {
 	a := e.Actor
-	return Q(sqlcore.KeyAuditInsert, e.ID, micros(), e.Route, e.Repo, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID, e.Ref)
+	return Q(insert, e.ID, micros(), e.Route, e.Repo, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID, e.Ref)
 }
 
 func (s *Store) AppendAudit(ctx context.Context, e meta.AuditEntry) error {

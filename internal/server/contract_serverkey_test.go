@@ -100,11 +100,29 @@ func TestAnotherServerReadsRefsAndMovesUnprotectedOnes(t *testing.T) {
 	if n := len(events); eventErr != nil || n < 3 || events[n-1].Kind != meta.WriterWrite || events[n-3].Kind != meta.WriterWrite {
 		t.Errorf("events = %+v, %v, want the kind write", events, eventErr)
 	}
-	if err := r.Client(r.OperatorToken()).RevokeKey(ctx, key.Kid); err != nil {
+	op := r.Client(r.OperatorToken())
+	_, device := r.device(meta.KeyFile, "dev@example.test", r.Text)
+	failsWith(t, op.SetKeyRepos(ctx, key.Kid, nil), 400, api.CodeInvalidBody)
+	failsWith(t, op.SetKeyRepos(ctx, key.Kid, []string{"no repo"}), 400, api.CodeInvalidBody)
+	failsWith(t, op.SetKeyRepos(ctx, device, []string{r.Text}), 404, api.CodeNotFound)
+	failsWith(t, write.SetKeyRepos(ctx, key.Kid, []string{"native:repo_other"}), 401, api.CodeUnauthorized)
+	for _, step := range []struct {
+		repo   string
+		status int
+	}{{"native:repo_other", 401}, {r.Text, 200}} {
+		if err := op.SetKeyRepos(ctx, key.Kid, []string{step.repo}); err != nil {
+			t.Fatal(err)
+		}
+		if got := (&env{t: t, url: r.URL}).call("GET", "/v1/vcs/refs", r.Mint(t, key, serverClaims(grant.ScopeRead, r.Text)), nil).status; got != step.status {
+			t.Errorf("a read with the list %s = %d, want %d", step.repo, got, step.status)
+		}
+	}
+	if err := op.RevokeKey(ctx, key.Kid); err != nil {
 		t.Fatal(err)
 	}
 	_, err = read.Refs(ctx)
 	failsWith(t, err, 401, api.CodeUnauthorized)
+	failsWith(t, op.SetKeyRepos(ctx, key.Kid, []string{r.Text}), 404, api.CodeNotFound)
 }
 
 func TestAGrantOfAnotherServerIsRefusedOutsideItsRights(t *testing.T) {

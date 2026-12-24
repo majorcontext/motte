@@ -64,6 +64,23 @@ func (s *Store) Keys(ctx context.Context) ([]meta.Key, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) SetKeyRepos(ctx context.Context, kid string, repos []string, actor meta.Actor) error {
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE keys SET repos = $2 WHERE kid = $1 AND class = 'server' AND revoked_at IS NULL`, kid, append([]string{}, repos...))
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return meta.ErrNotFound
+		}
+		return insertAudit(ctx, tx, meta.KeyAudit(meta.KeyReposRoute, meta.KeyReplaced, kid, actor))
+	})
+	if errors.Is(err, meta.ErrNotFound) {
+		return err
+	}
+	return opErr("set key repos", err)
+}
+
 func (s *Store) RevokeKey(ctx context.Context, kid string, actor meta.Actor) error {
 	err := s.inTx(ctx, func(tx pgx.Tx) error {
 		if meta.IsAgentKid(kid) {

@@ -132,9 +132,12 @@ func SwapAudit(repo, name string, expect int64, a Actor) AuditEntry {
 // DeleteAudit is RefAudit for a write that deletes the ref.
 func DeleteAudit(repo, name string, a Actor) AuditEntry { return RefAudit(repo, name, "-", "", a) }
 
-// KeyAddRoute and KeyRevokeRoute are the Routes of the audit entries of a key add and a key revoke, KeyAdded and KeyRevoked their Results.
+// KeyAddRoute, KeyReposRoute and KeyRevokeRoute are the Routes of the audit entries of a key add, of a new repository
+// list and of a key revoke. KeyAdded, KeyReplaced and KeyRevoked are their Results.
 const (
 	KeyAddRoute    = "key-add"
+	KeyReposRoute  = "key-repos"
+	KeyReplaced    = "replaced"
 	KeyRevokeRoute = "key-revoke"
 	KeyAdded       = "added"
 	KeyRevoked     = "revoked"

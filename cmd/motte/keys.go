@@ -58,9 +58,9 @@ func readPublicKey(path string, stdin io.Reader) (string, error) {
 	return text, nil
 }
 
-// runKey is `motte key add|list|revoke`. The service accepts it only with an operator grant.
+// runKey is `motte key add|list|repos|revoke`. The service accepts it only with an operator grant.
 func runKey(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
-	const usage = "motte key add --principal P --public-key FILE|- --class enclave|file|server --scope S... --repo R... | list | revoke KID"
+	const usage = "motte key add --principal P --public-key FILE|- --class enclave|file|server --scope S... --repo R... | list | repos --repo R... KID | revoke KID"
 	if len(args) < 1 {
 		fmt.Fprintln(stderr, "usage: "+usage)
 		return 2
@@ -76,8 +76,8 @@ func runKey(ctx context.Context, args []string, getenv func(string) string, stdi
 	if fs.Parse(args[1:]) != nil {
 		return 2
 	}
-	want := map[string]int{"add": 0, "list": 0, "revoke": 1}
-	if n, ok := want[args[0]]; !ok || fs.NArg() != n || args[0] == "add" && (*principal == "" || *pubFile == "" || *class == "" || len(scopes) == 0) {
+	want := map[string]int{"add": 0, "list": 0, "repos": 1, "revoke": 1}
+	if n, ok := want[args[0]]; !ok || fs.NArg() != n || args[0] == "add" && (*principal == "" || *pubFile == "" || *class == "" || len(scopes) == 0) || args[0] == "repos" && len(repos) == 0 {
 		fmt.Fprintln(stderr, "usage: "+usage)
 		return 2
 	}
@@ -109,6 +109,8 @@ func runKey(ctx context.Context, args []string, getenv func(string) string, stdi
 			}
 			err = w.Flush()
 		}
+	case "repos":
+		err = c.SetKeyRepos(ctx, fs.Arg(0), repos)
 	case "revoke":
 		err = c.RevokeKey(ctx, fs.Arg(0))
 	}

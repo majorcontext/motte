@@ -22,7 +22,7 @@ var keyCases = []struct {
 	{"a ref update with an actor writes one audit entry and a lost one writes none", auditRefUpdate},
 	{"a merge write with an actor writes one audit entry and a lost one writes none", auditMergeWrite},
 	{"a merge delete with an actor writes one audit entry and a lost one writes none", auditMergeDelete},
-	{"a key add and a key revoke write one audit entry each and a refused one writes none", auditKeyChanges},
+	{"a key add, a new repository list and a key revoke write one audit entry each and a refused one writes none", auditKeyChanges},
 	{"a land that an actor asked for keeps the actor in the queue and writes one audit entry when it lands", auditLand},
 }
 
@@ -256,6 +256,21 @@ func auditKeyChanges(t *testing.T, s meta.Store) {
 	ok(t, s.CreateKey(ctx, key, op))
 	is(t, s.CreateKey(ctx, key, op), meta.ErrExists)
 	is(t, s.RevokeKey(ctx, "dk_none", op), meta.ErrNotFound)
+	server := meta.Key{Kid: "sk_1", Principal: "west", Public: []byte{2}, Class: meta.KeyServer, Scopes: []string{"read"}, Repos: []string{"native:a", "native:b"}}
+	ok(t, s.CreateKey(ctx, server, op))
+	ok(t, s.SetKeyRepos(ctx, "sk_1", []string{"native:c"}, op))
+	keys, err := s.Keys(ctx)
+	ok(t, err)
+	if server.Repos = []string{"native:c"}; len(keys) != 2 || !slices.ContainsFunc(keys, func(k meta.Key) bool {
+		k.CreatedAt = time.Time{}
+		return reflect.DeepEqual(k, server)
+	}) {
+		t.Errorf("keys = %+v, want %+v with only its list changed", keys, server)
+	}
+	ok(t, s.RevokeKey(ctx, "sk_1", op))
+	for _, kid := range []string{"dk_1", "sk_1", "sk_none"} {
+		is(t, s.SetKeyRepos(ctx, kid, []string{"native:d"}, op), meta.ErrNotFound)
+	}
 	ok(t, s.RevokeKey(ctx, "dk_1", op))
 	ok(t, s.RevokeKey(ctx, unseenAgent, op))
 	got, _, err := s.Audit(ctx, meta.AuditFilter{Principal: "op@x"}, "", 10)
@@ -265,7 +280,9 @@ func auditKeyChanges(t *testing.T, s meta.Store) {
 		seen = append(seen, e.Route+" "+e.Ref+" "+e.Result+" "+e.RequestID)
 	}
 	slices.Sort(seen)
-	want := []string{"key-add dk_1 added req-5", "key-revoke " + unseenAgent + " revoked req-5", "key-revoke dk_1 revoked req-5"}
+	want := []string{"key-add dk_1 added req-5", "key-revoke " + unseenAgent + " revoked req-5", "key-revoke dk_1 revoked req-5",
+		"key-add sk_1 added req-5", "key-repos sk_1 replaced req-5", "key-revoke sk_1 revoked req-5"}
+	slices.Sort(want)
 	if !reflect.DeepEqual(seen, want) {
 		t.Errorf("audit = %v, want %v", seen, want)
 	}

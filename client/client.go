@@ -835,7 +835,7 @@ func (c *Client) RevokeUserToken(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/v1/tokens"+segs(id), nil, nil)
 }
 
-// CreateKey registers a device key. The service derives the kid from the public key.
+// CreateKey registers a device key or the key of another server. The service derives the kid from the public key.
 func (c *Client) CreateKey(ctx context.Context, req api.CreateKeyRequest) (api.CreateKeyResponse, error) {
 	var out api.CreateKeyResponse
 	err := c.do(ctx, http.MethodPost, "/v1/keys", req, &out)
@@ -847,6 +847,11 @@ func (c *Client) Keys(ctx context.Context) ([]api.Key, error) {
 	var out api.Keys
 	err := c.do(ctx, http.MethodGet, "/v1/keys", nil, &out)
 	return out.Keys, err
+}
+
+// SetKeyRepos replaces the repository texts of the key kid of another server.
+func (c *Client) SetKeyRepos(ctx context.Context, kid string, repos []string) error {
+	return c.do(ctx, http.MethodPut, "/v1/keys"+segs(kid, "repos"), api.KeyRepos{Repos: repos}, nil)
 }
 
 // RevokeKey revokes the key with kid. The kid of an agent, ak_ and 32 lowercase hex characters, is recorded even when no
