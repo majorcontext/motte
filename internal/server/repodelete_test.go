@@ -384,7 +384,7 @@ func (r *delRig) assertGone() {
 	if refs, _ := r.Meta.Refs(ctx, r.text); len(refs) != 0 {
 		t.Errorf("refs left: %v", refs)
 	}
-	if pr, _ := r.Meta.ProtectedRefs(ctx, r.text); len(pr) != 0 {
+	if pr, _ := r.Meta.RefRules(ctx, r.text); len(pr.Protected)+len(pr.Fixed) != 0 {
 		t.Errorf("protected refs left: %v", pr)
 	}
 	if _, err := r.Meta.Manifest(ctx, r.text); !errors.Is(err, meta.ErrNotFound) {

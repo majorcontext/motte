@@ -84,7 +84,7 @@ func (s *Store) EnqueueLand(ctx context.Context, r meta.LandRequest, now time.Ti
 	}
 	item := meta.LandItem{LandRequest: meta.LandRequest{ID: r.ID, Repo: r.Repo}}
 	if len(res[0].Rows) == 0 {
-		return meta.LandItem{}, s.refsLostOr(ctx, r.Repo, func() error { return errors.New("d1: enqueue land: no row returned") })
+		return meta.LandItem{}, s.refsLostOr(ctx, r.Repo, "", func() error { return errors.New("d1: enqueue land: no row returned") })
 	}
 	if err := scanLand(res[0].Rows[0], &item); err != nil {
 		return meta.LandItem{}, fmt.Errorf("d1: enqueue land: %w", err)
@@ -231,7 +231,7 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 		Q(sqlcore.BumpGeneration),
 		Q(insertEvent+`
 			SELECT ?1, `+sqlcore.NextSeq("?1")+`, ?2, ?3, ?6, ?7, `+sqlcore.NextGeneration+`, ?8, ?5 FROM refs
-			WHERE repo = ?2 AND name = ?3 AND commit_sha = ?6 AND `+sqlcore.LeaseOK+` AND `+sqlcore.OwnsRefs("?2"), args...),
+			WHERE repo = ?2 AND name = ?3 AND commit_sha = ?6 AND `+sqlcore.LeaseOK+` AND `+sqlcore.MovesRef("?2", "?3"), args...),
 		Q(sqlcore.BumpSeq, part),
 		Q(`INSERT INTO land_heads (repo, ref, n) SELECT ?2, ?3, ?9 WHERE `+applied+`
 			ON CONFLICT (repo, ref) DO UPDATE SET n = n + excluded.n`, args...),
@@ -257,7 +257,7 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 	if ok {
 		return s.numbered(ctx, meta.Ref{Name: m.Ref, Commit: m.New, Generation: generation}, m.Repo, m.Num), nil
 	}
-	if err := s.refsRefused(ctx, m.Repo); err != nil {
+	if err := s.refsRefused(ctx, m.Repo, m.Ref); err != nil {
 		return meta.Ref{}, err
 	}
 	if err := sqlcore.LandLeaseLost(ctx, s.probe(), m.Repo, m.Ref, owner, now); err != nil {

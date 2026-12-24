@@ -12,20 +12,20 @@ import (
 	"go.majorcontext.com/motte/meta"
 )
 
-func (s *Store) ProtectedRefs(ctx context.Context, repo string) ([]string, error) {
-	var raw string
-	err := s.readOne(ctx, "read protected refs", []any{&raw}, `SELECT patterns FROM protected_refs WHERE repo = ?`, repo)
+func (s *Store) RefRules(ctx context.Context, repo string) (meta.RefRules, error) {
+	var protected, fixed string
+	err := s.readOne(ctx, "read ref rules", []any{&protected, &fixed}, `SELECT patterns, fixed FROM protected_refs WHERE repo = ?`, repo)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return meta.RefRules{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return meta.RefRules{}, err
 	}
-	var patterns []string
-	if err := json.Unmarshal([]byte(raw), &patterns); err != nil {
-		return nil, fmt.Errorf("d1: read protected refs: %w", err)
+	r, err := sqlcore.DecodeRefRules(protected, fixed)
+	if err != nil {
+		return meta.RefRules{}, fmt.Errorf("d1: read ref rules: %w", err)
 	}
-	return patterns, nil
+	return r, nil
 }
 
 func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []string) error {
@@ -40,7 +40,22 @@ func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []st
 		return err
 	}
 	if res[0].Changes == 0 {
-		return s.refsLostOr(ctx, repo, func() error { return errors.New("d1: set protected refs: no row changed") })
+		return s.refsLostOr(ctx, repo, "", func() error { return errors.New("d1: set protected refs: no row changed") })
+	}
+	return nil
+}
+
+func (s *Store) SetFixedRefs(ctx context.Context, repo string, patterns []string, e meta.AuditEntry) error {
+	raw, err := json.Marshal(append([]string{}, patterns...))
+	if err != nil {
+		return fmt.Errorf("d1: set fixed refs: %w", err)
+	}
+	res, err := s.write(ctx, "set fixed refs", Q(sqlcore.SetFixedRefs, repo, string(raw)), auditStmt(sqlcore.FixedRefsAudit, e))
+	if err != nil {
+		return err
+	}
+	if res[0].Changes == 0 {
+		return s.refsLostOr(ctx, repo, "", func() error { return errors.New("d1: set fixed refs: no row changed") })
 	}
 	return nil
 }

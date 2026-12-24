@@ -87,7 +87,7 @@ func (s *Server) setHomeGuards(w http.ResponseWriter, r *http.Request, c call) e
 		return errBody
 	}
 	repo := repos.Text(r.PathValue("path"))
-	if err := s.index.SetHomeGuards(r.Context(), repo, meta.HomeGuards(req), meta.HomeAudit(meta.HomeGuardsRoute, meta.HomeGuardsReplaced, repo, "", operatorActor(c))); err != nil {
+	if err := s.index.SetHomeGuards(r.Context(), repo, meta.HomeGuards(req), meta.RepoAudit(meta.HomeGuardsRoute, meta.HomeGuardsReplaced, repo, "", operatorActor(c))); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -103,7 +103,7 @@ func (s *Server) acceptHomeRef(w http.ResponseWriter, r *http.Request, c call) e
 		return errBody
 	}
 	repo := repos.Text(r.PathValue("path"))
-	e := meta.HomeAudit(meta.HomeAcceptRoute, meta.HomeRefAccepted+" "+req.From+" "+req.To, repo, req.Ref, operatorActor(c))
+	e := meta.RepoAudit(meta.HomeAcceptRoute, meta.HomeRefAccepted+" "+req.From+" "+req.To, repo, req.Ref, operatorActor(c))
 	if err := s.index.MoveHomeRef(r.Context(), repo, req.Ref, req.From, req.To, nil, &e); err != nil {
 		return err
 	}
@@ -152,9 +152,6 @@ func (s *Server) readHome(r *http.Request, hr *homeRead, accepted func(context.C
 // judgeHomeRefs checks refs against the accepted commits and moves these forward. It is false when another writer moved
 // one of them, or changed the guards, in between.
 func (s *Server) judgeHomeRefs(r *http.Request, hr *homeRead, was map[string]string, refs []api.Ref) (bool, error) {
-	matches := func(patterns []string, name string) bool {
-		return slices.ContainsFunc(patterns, func(p string) bool { return refname.Match(p, name) })
-	}
 	first, moved := map[string]string{}, []api.Ref(nil)
 	var refused error
 	seen := make(map[string]bool, len(refs))
@@ -163,9 +160,9 @@ func (s *Server) judgeHomeRefs(r *http.Request, hr *homeRead, was map[string]str
 			return false, &homeError{code: api.CodeHomeUnavailable, home: hr.h.name, reason: homeFailed}
 		}
 		seen[ref.Name] = true
-		old, fixed := was[ref.Name], matches(hr.guards.Fixed, ref.Name)
+		old, fixed := was[ref.Name], refname.MatchAny(hr.guards.Fixed, ref.Name)
 		switch {
-		case old == ref.Commit, !fixed && !matches(hr.guards.Forward, ref.Name):
+		case old == ref.Commit, !fixed && !refname.MatchAny(hr.guards.Forward, ref.Name):
 		case old == "":
 			first[ref.Name] = ref.Commit
 		case fixed:

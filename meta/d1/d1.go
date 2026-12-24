@@ -103,10 +103,11 @@ func (s *Store) repoDeleted(ctx context.Context, repo string) error {
 }
 
 // refsRefused is the error of a repository that OwnsRefs refuses: ErrRepoDeleted or HomeElsewhere, and nil for another.
-func (s *Store) refsRefused(ctx context.Context, repo string) error {
-	var deleted bool
+// It is ErrRefFixed when a fixed pattern matches moves, the ref that the write moves or deletes, empty for none.
+func (s *Store) refsRefused(ctx context.Context, repo, moves string) error {
+	var deleted, fixed bool
 	var home string
-	if err := s.readOne(ctx, "read home", []any{&deleted, &home}, `SELECT NOT `+sqlcore.NotDeleted("?1")+`, COALESCE(`+sqlcore.HomeOf("?1")+`, '')`, repo); err != nil {
+	if err := s.readOne(ctx, "read home", []any{&deleted, &home, &fixed}, `SELECT NOT `+sqlcore.NotDeleted("?1")+`, COALESCE(`+sqlcore.HomeOf("?1")+`, ''), ?2 <> '' AND NOT `+sqlcore.NotFixed("?1", "?2"), repo, moves); err != nil {
 		return err
 	}
 	switch {
@@ -114,13 +115,15 @@ func (s *Store) refsRefused(ctx context.Context, repo string) error {
 		return meta.ErrRepoDeleted
 	case home != "":
 		return &meta.HomeElsewhere{Home: home}
+	case fixed:
+		return meta.ErrRefFixed
 	}
 	return nil
 }
 
 // refsLostOr is lostOr for a write with the condition OwnsRefs.
-func (s *Store) refsLostOr(ctx context.Context, repo string, lost func() error) error {
-	if err := s.refsRefused(ctx, repo); err != nil {
+func (s *Store) refsLostOr(ctx context.Context, repo, moves string, lost func() error) error {
+	if err := s.refsRefused(ctx, repo, moves); err != nil {
 		return err
 	}
 	return lost()

@@ -385,6 +385,12 @@ func (b *batchRun) attempt(ctx context.Context) (retry bool, err error) {
 		return true, nil
 	case errors.Is(err, meta.ErrLeaseHeld):
 		return false, errLeaseLost
+	case errors.Is(err, meta.ErrRefFixed):
+		b.results, b.told = nil, map[string]landOutcome{}
+		for _, it := range b.items {
+			b.end(it, landOutcome{Code: api.CodeRefFixed, Message: fixedMessage}, false)
+		}
+		return false, b.finish(ctx)
 	case errors.Is(err, meta.ErrRepoDeleted):
 		s.purgeDeleted(ctx, b.repo)
 		return false, err

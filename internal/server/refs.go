@@ -140,11 +140,11 @@ func (s *Server) refProtected(ctx context.Context, scope grant.Scope, repo, name
 	if scope == grant.ScopeMerge {
 		return nil
 	}
-	patterns, err := s.index.ProtectedRefs(ctx, repo)
+	rules, err := s.index.RefRules(ctx, repo)
 	if err != nil {
 		return err
 	}
-	if slices.ContainsFunc(patterns, func(p string) bool { return refname.Match(p, name) }) {
+	if refname.MatchAny(rules.Protected, name) {
 		return errProtected
 	}
 	return nil
@@ -160,24 +160,53 @@ func scopeKind(scope grant.Scope) string {
 
 func (s *Server) registerRefPolicy(mux *http.ServeMux) {
 	s.handle(mux, "PUT /v1/repos/{repo}/protected-refs", s.setProtectedRefs, grant.ScopeOperator)
-	s.handle(mux, "GET /v1/repos/{repo}/protected-refs", s.getProtectedRefs, grant.ScopeOperator)
+	s.handle(mux, "GET /v1/repos/{repo}/protected-refs", s.getRefRules(protectedOf), grant.ScopeOperator)
+	s.handle(mux, "PUT /v1/repos/{repo}/fixed-refs", s.setFixedRefs, grant.ScopeOperator)
+	s.handle(mux, "GET /v1/repos/{repo}/fixed-refs", s.getRefRules(fixedOf), grant.ScopeOperator)
+}
+
+func protectedOf(r meta.RefRules) []string { return r.Protected }
+func fixedOf(r meta.RefRules) []string     { return r.Fixed }
+
+func readPatterns(w http.ResponseWriter, r *http.Request) ([]string, error) {
+	var req api.ProtectedRefs
+	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+		return nil, err
+	}
+	if _, err := store.ParseRepo(r.PathValue("repo")); err != nil || len(req.Patterns) > maxProtectedPatterns || slices.ContainsFunc(req.Patterns, func(p string) bool { return !refname.ValidPattern(p) }) {
+		return nil, errBody
+	}
+	return req.Patterns, nil
 }
 
 func (s *Server) setProtectedRefs(w http.ResponseWriter, r *http.Request, _ call) error {
-	var req api.ProtectedRefs
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	patterns, err := readPatterns(w, r)
+	if err != nil {
 		return err
 	}
-	if _, err := store.ParseRepo(r.PathValue("repo")); err != nil || len(req.Patterns) > maxProtectedPatterns || slices.ContainsFunc(req.Patterns, func(p string) bool { return !refname.ValidPattern(p) }) {
-		return errBody
-	}
-	if err := s.index.SetProtectedRefs(r.Context(), r.PathValue("repo"), req.Patterns); err != nil {
+	if err := s.index.SetProtectedRefs(r.Context(), r.PathValue("repo"), patterns); err != nil {
 		return err
 	}
-	return s.writePatterns(w, r)
+	return s.writePatterns(w, r, protectedOf)
 }
 
-func (s *Server) getProtectedRefs(w http.ResponseWriter, r *http.Request, _ call) error {
+func (s *Server) setFixedRefs(w http.ResponseWriter, r *http.Request, c call) error {
+	patterns, err := readPatterns(w, r)
+	if err != nil {
+		return err
+	}
+	repo := r.PathValue("repo")
+	if err := s.index.SetFixedRefs(r.Context(), repo, patterns, meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, repo, "", operatorActor(c))); err != nil {
+		return err
+	}
+	return s.writePatterns(w, r, fixedOf)
+}
+
+func (s *Server) getRefRules(list func(meta.RefRules) []string) handlerFunc {
+	return func(w http.ResponseWriter, r *http.Request, _ call) error { return s.getPatterns(w, r, list) }
+}
+
+func (s *Server) getPatterns(w http.ResponseWriter, r *http.Request, list func(meta.RefRules) []string) error {
 	if _, err := store.ParseRepo(r.PathValue("repo")); err != nil {
 		return errBody
 	}
@@ -190,15 +219,15 @@ func (s *Server) getProtectedRefs(w http.ResponseWriter, r *http.Request, _ call
 			return &meta.HomeElsewhere{Home: row.Home}
 		}
 	}
-	return s.writePatterns(w, r)
+	return s.writePatterns(w, r, list)
 }
 
-func (s *Server) writePatterns(w http.ResponseWriter, r *http.Request) error {
-	patterns, err := s.index.ProtectedRefs(r.Context(), r.PathValue("repo"))
+func (s *Server) writePatterns(w http.ResponseWriter, r *http.Request, list func(meta.RefRules) []string) error {
+	rules, err := s.index.RefRules(r.Context(), r.PathValue("repo"))
 	if err != nil {
 		return err
 	}
-	s.writeJSON(w, http.StatusOK, api.ProtectedRefs{Patterns: append([]string{}, patterns...)})
+	s.writeJSON(w, http.StatusOK, api.ProtectedRefs{Patterns: append([]string{}, list(rules)...)})
 	return nil
 }
 

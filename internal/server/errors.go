@@ -127,6 +127,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeNotFastForward, "a numbered ref moves only along one-parent commits from its tip, and is not deleted", nil)
 	case errors.Is(err, errPositionsPending):
 		s.writeError(w, api.CodePositionsPending, "the positions of the ref are not written yet", nil)
+	case errors.Is(err, meta.ErrRefFixed):
+		s.writeError(w, api.CodeRefFixed, fixedMessage, nil)
 	case errors.Is(err, errProtected):
 		s.writeError(w, api.CodeRefProtected, "the ref is protected", nil)
 	case errors.Is(err, meta.ErrEventsPruned):
@@ -152,6 +154,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeInternal, "internal error", nil)
 	}
 }
+
+const fixedMessage = "the ref is fixed: it can be created, and never moved or deleted"
 
 func elsewhereMessage(e *meta.HomeElsewhere) string {
 	return fmt.Sprintf("the home of the repository is the server %q: use its refs, lands and git routes on that server", e.Home)

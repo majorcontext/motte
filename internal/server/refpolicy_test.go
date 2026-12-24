@@ -71,6 +71,48 @@ func TestProtectedRefsAdmitOnlyAMergeGrant(t *testing.T) {
 	}
 }
 
+// TestAFixedRefIsCreatedOnce covers every grant that could move or drop a release tag on the store plane.
+func TestAFixedRefIsCreatedOnce(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	ctx := context.Background()
+	e.want(e.claim("ws1", 1, repoText), 200, "")
+	var o objSet
+	one := o.commit(nil, "", "a")
+	two := o.commit(map[string]string{"f": "1"}, "", "b", one)
+	o.upload(t, e, repoText)
+	op, node, merge := e.Client(e.operator()), e.Client(e.nodeGrant("ws1", 1)), e.Client(e.MergeGrant(t, repoText))
+	if err := op.SetFixedRefs(ctx, repoText, []string{"v*", "main"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := op.SetProtectedRefs(ctx, repoText, []string{"main"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := op.FixedRefs(ctx, repoText); err != nil || fmt.Sprint(got) != "[v* main]" {
+		t.Errorf("fixed refs = %v, %v, want them after a change of the protected refs", got, err)
+	}
+	_, err := node.SwapRef(ctx, "main", 0, one)
+	refuses(t, err, client.ErrRefProtected, 403)
+	for name, c := range map[string]*client.Client{"v1": node, "v2": merge} {
+		ref, err := c.SwapRef(ctx, name, 0, one)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.SwapRef(ctx, name, 0, two)
+		refuses(t, err, client.ErrGenerationConflict, 409)
+		for _, by := range []*client.Client{node, merge} {
+			_, err := by.SwapRef(ctx, name, ref.Generation, two)
+			refuses(t, err, client.ErrRefFixed, 403)
+			refuses(t, by.DeleteRef(ctx, name, ref.Generation), client.ErrRefFixed, 403)
+		}
+		if got, err := merge.Ref(ctx, name); err != nil || got != ref {
+			t.Errorf("%s = %+v, %v, want %+v", name, got, err, ref)
+		}
+	}
+	refuses(t, merge.SetFixedRefs(ctx, repoText, nil), client.ErrRepoForbidden, 403)
+	refuses(t, op.SetFixedRefs(ctx, repoText, []string{"a*b"}), client.ErrInvalidBody, 400)
+}
+
 func TestProtectedRefsRouteRules(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)

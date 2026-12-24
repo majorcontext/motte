@@ -446,17 +446,46 @@ func TestLandKeepsOneTerminalResultWhenTheFailureIsNotRecorded(t *testing.T) {
 	})
 }
 
-// failProtected refuses the second call of ProtectedRefs, which is the one of the leader.
+// failProtected refuses the second read of the ref rules, which is the one of the leader.
 type failProtected struct {
 	meta.Store
 	calls atomic.Int32
 }
 
-func (f *failProtected) ProtectedRefs(ctx context.Context, repo string) ([]string, error) {
+func (f *failProtected) RefRules(ctx context.Context, repo string) (meta.RefRules, error) {
 	if f.calls.Add(1) == 2 {
-		return nil, errors.New("store is down")
+		return meta.RefRules{}, errors.New("store is down")
 	}
-	return f.Store.ProtectedRefs(ctx, repo)
+	return f.Store.RefRules(ctx, repo)
+}
+
+// fixFirst stores the fixed pattern of the landed ref just before the unit of the land.
+type fixFirst struct{ meta.Store }
+
+func (f fixFirst) LandRef(ctx context.Context, m meta.LandMove, owner string, now time.Time) (meta.Ref, error) {
+	if err := f.SetFixedRefs(ctx, m.Repo, []string{m.Ref}, meta.AuditEntry{ID: "fix", Repo: m.Repo}); err != nil {
+		return meta.Ref{}, err
+	}
+	return f.Store.LandRef(ctx, m, owner, now)
+}
+
+func TestALandOnAFixedRefIsRefused(t *testing.T) {
+	eachBackend(t, func(t *testing.T, l *landEnv) {
+		var o objSet
+		head := o.commit(map[string]string{"a": "1"}, "", "a", l.root)
+		o.upload(t, l.env, l.repo)
+		srv := httptest.NewServer(closing(t, server.New(server.Config{Meta: fixFirst{l.Meta}, Bucket: l.Bucket, Verifier: l.Verifier,
+			Lands: server.LandsConfig{Poll: 2 * time.Millisecond}})).Handler())
+		t.Cleanup(srv.Close)
+		_, err := client.New(srv.URL, client.StaticGrant(l.MergeGrant(t, l.repo))).Land(context.Background(), l.repo, api.LandRequest{Ref: "main", Base: l.root, Head: head})
+		refuses(t, err, client.ErrRefFixed, 403)
+		if ref, err := l.merge.Ref(context.Background(), "main"); err != nil || ref.Commit != l.root {
+			t.Errorf("main = %+v, %v, want it at %s", ref, err, l.root)
+		}
+		if pending, err := l.Meta.LandPending(context.Background()); err != nil || len(pending) != 0 {
+			t.Errorf("pending lands = %v, %v, want none", pending, err)
+		}
+	})
 }
 
 func TestLandRetriesWhenTheProtectedListCannotBeRead(t *testing.T) {

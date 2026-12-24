@@ -25,6 +25,7 @@ const (
 	CodeWorkspaceConflict  Code = "vcs_workspace_conflict"
 	CodeWorkspaceDeleted   Code = "vcs_workspace_deleted"
 	CodeRefProtected       Code = "vcs_ref_protected"
+	CodeRefFixed           Code = "vcs_ref_fixed"
 	CodeLayerIncomplete    Code = "vcs_layer_incomplete"
 	CodeLayerQuota         Code = "vcs_layer_quota"
 	CodeLayerTimeout       Code = "vcs_layer_timeout"
@@ -78,6 +79,7 @@ var statuses = map[Code]int{
 	CodeWorkspaceConflict:  http.StatusConflict,
 	CodeWorkspaceDeleted:   http.StatusGone,
 	CodeRefProtected:       http.StatusForbidden,
+	CodeRefFixed:           http.StatusForbidden,
 	CodeLayerIncomplete:    http.StatusConflict,
 	CodeLayerQuota:         http.StatusInsufficientStorage,
 	CodeLayerTimeout:       http.StatusGatewayTimeout,
@@ -546,8 +548,8 @@ type FlushRequest struct {
 	Snapshot   string `json:"snapshot"`
 }
 
-// ProtectedRefs is the body of PUT and GET /v1/repos/{repo}/protected-refs. A
-// pattern is a ref name, or a prefix that ends in "*".
+// ProtectedRefs is the body of PUT and GET of /v1/repos/{repo}/protected-refs
+// and of /v1/repos/{repo}/fixed-refs. A pattern is a ref name, or a prefix that ends in "*".
 type ProtectedRefs struct {
 	Patterns []string `json:"patterns"`
 }

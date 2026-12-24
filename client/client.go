@@ -993,6 +993,19 @@ func (c *Client) ProtectedRefs(ctx context.Context, repo string) ([]string, erro
 	return out.Patterns, err
 }
 
+// SetFixedRefs replaces the fixed ref patterns of repo, the repository text. A ref that a pattern matches can be created
+// and never moves or goes away after that. An empty list fixes nothing.
+func (c *Client) SetFixedRefs(ctx context.Context, repo string, patterns []string) error {
+	return c.do(ctx, http.MethodPut, "/v1/repos"+segs(repo, "fixed-refs"), api.ProtectedRefs{Patterns: patterns}, nil)
+}
+
+// FixedRefs returns the fixed ref patterns of repo, the repository text.
+func (c *Client) FixedRefs(ctx context.Context, repo string) ([]string, error) {
+	var out api.ProtectedRefs
+	err := c.do(ctx, http.MethodGet, "/v1/repos"+segs(repo, "fixed-refs"), nil, &out)
+	return out.Patterns, err
+}
+
 // PositionCommit returns the commit at position n of the numbered ref of repo, the repository text, and the branch point
 // of the ref. A ref that is not numbered, or a position that no commit holds, is ErrNotFound. While the positions of the
 // ref are not all written it is ErrPositionsPending.

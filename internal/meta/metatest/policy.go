@@ -1,6 +1,7 @@
 package metatest
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -21,7 +22,9 @@ var policyCases = []struct {
 	{"each partition has its own counter", eventPartitions},
 	{"update ref appends one event of its writer kind", updateRefEvents},
 	{"pruned events refuse an older cursor in their partition", eventPrune},
-	{"protected refs are kept for each repo", protectedRefs},
+	{"protected and fixed refs are kept for each repo, and apart", refRules},
+	{"a fixed ref is created once, and no write moves or deletes it", fixedRefs},
+	{"no write moves a ref after its fixed pattern is stored", fixedRefsRace},
 	{"subscriptions start at the newest event", subscriptions},
 	{"a created subscription returns the cursors that it stored", subscriptionCursorsAreStored},
 	{"one owner holds a lease", leaseExclusive},
@@ -251,25 +254,131 @@ func eventPrune(t *testing.T, s meta.Store) {
 	}
 }
 
-func protectedRefs(t *testing.T, s meta.Store) {
-	if got, err := s.ProtectedRefs(ctx, repoText); err != nil || len(got) != 0 {
-		t.Fatalf("new repo = %v, %v, want none", got, err)
+func refRules(t *testing.T, s meta.Store) {
+	want := func(repo, want string) {
+		t.Helper()
+		if got, err := s.RefRules(ctx, repo); err != nil || fmt.Sprint(got) != want {
+			t.Errorf("rules of %s = %v, %v, want %s", repo, got, err, want)
+		}
 	}
+	want(repoText, "{[] []}")
 	ok(t, s.SetProtectedRefs(ctx, repoText, []string{"main", "release/*"}))
-	ok(t, s.SetProtectedRefs(ctx, "gh:acme/other", []string{"x"}))
-	if got, err := s.ProtectedRefs(ctx, repoText); err != nil || fmt.Sprint(got) != "[main release/*]" {
-		t.Errorf("set = %v, %v", got, err)
-	}
+	ok(t, fixRefs(s, "gh:acme/other", "x"))
+	want(repoText, "{[main release/*] []}")
+	want("gh:acme/other", "{[] [x]}")
+	ok(t, fixRefs(s, repoText, "refs/tags/*", "v1"))
 	ok(t, s.SetProtectedRefs(ctx, repoText, []string{"dev"}))
-	if got, _ := s.ProtectedRefs(ctx, repoText); fmt.Sprint(got) != "[dev]" {
-		t.Errorf("replace = %v, want [dev]", got)
-	}
+	want(repoText, "{[dev] [refs/tags/* v1]}")
+	ok(t, fixRefs(s, repoText))
+	want(repoText, "{[dev] []}")
 	ok(t, s.SetProtectedRefs(ctx, repoText, nil))
-	if got, err := s.ProtectedRefs(ctx, repoText); err != nil || len(got) != 0 {
-		t.Errorf("clear = %v, %v", got, err)
+	want(repoText, "{[] []}")
+	want("gh:acme/other", "{[] [x]}")
+	wantRepoAudit(t, s, repoText+" fixed-refs  replaced", repoText+" fixed-refs  replaced", "gh:acme/other fixed-refs  replaced")
+}
+
+func fixRefs(s meta.Store, repo string, patterns ...string) error {
+	return s.SetFixedRefs(ctx, repo, patterns, meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, repo, "", homeActor))
+}
+
+// refWrites are the store methods that move or delete a ref, each from cur to commit.
+func refWrites(s meta.Store, repo, name string) map[string]func(cur meta.Ref, commit string) error {
+	return map[string]func(cur meta.Ref, commit string) error{
+		"swap": func(cur meta.Ref, commit string) error {
+			return swapErr(s.SwapRef(ctx, "ws1", 1, repo, name, cur.Generation, commit))
+		},
+		"delete": func(cur meta.Ref, _ string) error { return s.DeleteRef(ctx, "ws1", 1, repo, name, cur.Generation) },
+		"merge": func(cur meta.Ref, commit string) error {
+			return swapErr(s.MergeRefNumbered(ctx, repo, name, cur.Generation, commit, meta.WriterMerge, meta.Numbering{}, &homeActor))
+		},
+		"merge delete": func(cur meta.Ref, _ string) error {
+			return s.MergeDeleteRef(ctx, repo, name, cur.Generation, meta.WriterMerge, &homeActor)
+		},
+		"update": func(cur meta.Ref, commit string) error {
+			return swapErr(s.UpdateRef(ctx, repo, name, cur.Commit, commit, meta.WriterWrite, &homeActor))
+		},
+		"update delete": func(cur meta.Ref, _ string) error {
+			return swapErr(s.UpdateRef(ctx, repo, name, cur.Commit, "", meta.WriterWrite, &homeActor))
+		},
+		"land": func(cur meta.Ref, commit string) error {
+			return swapErr(s.LandRef(ctx, meta.LandMove{Repo: repo, Ref: name, Old: cur.Commit, New: commit, Kind: meta.WriterMerge}, "leader", t0))
+		},
 	}
-	if got, _ := s.ProtectedRefs(ctx, "gh:acme/other"); fmt.Sprint(got) != "[x]" {
-		t.Errorf("other repo = %v, want [x]", got)
+}
+
+func fixedRefs(t *testing.T, s meta.Store) {
+	_, err := s.Claim(ctx, "ws1", 1, "o1", repoText)
+	ok(t, err)
+	ok(t, fixRefs(s, repoText, "refs/tags/*", "stable", "v_"))
+	creates := []func(name string) error{
+		func(name string) error { return swapErr(s.SwapRef(ctx, "ws1", 1, repoText, name, 0, commitA)) },
+		func(name string) error { return swapErr(s.MergeRef(ctx, repoText, name, 0, commitA)) },
+		func(name string) error { return swapErr(s.UpdateRef(ctx, repoText, name, "", commitA, "write", nil)) },
+	}
+	for i, name := range []string{"refs/tags/v1", "stable", "refs/tags/*x"} {
+		ok(t, creates[i](name))
+		refConflict(t, creates[i](name))
+		cur, err := s.Ref(ctx, repoText, name)
+		ok(t, err)
+		ok(t, acquire(s, repoText, name, "leader", t0, t0.Add(time.Minute)))
+		for kind, write := range refWrites(s, repoText, name) {
+			if err := write(cur, commitB); !errors.Is(err, meta.ErrRefFixed) {
+				t.Errorf("%s of %s = %v, want ErrRefFixed", kind, name, err)
+			}
+			stale := meta.Ref{Name: name, Commit: commitB, Generation: cur.Generation + 100}
+			if err := write(stale, commitB); !errors.Is(err, meta.ErrRefFixed) {
+				t.Errorf("%s of %s from an older state = %v, want ErrRefFixed", kind, name, err)
+			}
+		}
+		if got, err := s.Ref(ctx, repoText, name); err != nil || got != cur {
+			t.Errorf("%s = %+v, %v, want it at %+v", name, got, err, cur)
+		}
+		if evs := refEvents(t, s, repoText, name); len(evs) != 1 {
+			t.Errorf("events of %s = %+v, want the create", name, evs)
+		}
+	}
+	wantRepoAudit(t, s, repoText+" fixed-refs  replaced")
+	for _, name := range []string{"stable2", "v1", "refs/tag/v1", "Stable"} {
+		ok(t, creates[1](name))
+		cur, err := s.Ref(ctx, repoText, name)
+		ok(t, err)
+		ok(t, refWrites(s, repoText, name)["merge"](cur, commitB))
+	}
+	ok(t, fixRefs(s, repoText))
+	cur, err := s.Ref(ctx, repoText, "stable")
+	ok(t, err)
+	ok(t, refWrites(s, repoText, "stable")["merge delete"](cur, ""))
+}
+
+func fixedRefsRace(t *testing.T, s meta.Store) {
+	for _, repo := range []string{repoText, "native:repo_fixed"} {
+		ok(t, swapErr(s.MergeRef(ctx, repo, "v1", 0, commitA)))
+		moved, fixed := make(chan struct{}, 1), make(chan meta.Ref, 1)
+		go func() {
+			<-moved
+			if err := fixRefs(s, repo, "v*"); err != nil {
+				t.Errorf("fix = %v", err)
+			}
+			cur, _ := s.Ref(ctx, repo, "v1")
+			fixed <- cur
+		}()
+		write := refWrites(s, repo, "v1")["merge"]
+		for {
+			cur, err := s.Ref(ctx, repo, "v1")
+			ok(t, err)
+			if err = write(cur, commitB); errors.Is(err, meta.ErrRefFixed) {
+				break
+			}
+			ok(t, err)
+			select {
+			case moved <- struct{}{}:
+			default:
+			}
+		}
+		at := <-fixed
+		if cur, err := s.Ref(ctx, repo, "v1"); err != nil || cur != at {
+			t.Errorf("%s: v1 = %+v, %v, want it where it was when the pattern was stored: %+v", repo, cur, err, at)
+		}
 	}
 }
 

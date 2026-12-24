@@ -2,6 +2,7 @@
 package refname
 
 import (
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -36,6 +37,11 @@ func ValidPattern(p string) bool {
 		return Valid(p)
 	}
 	return prefix == "" || Valid(prefix+"x")
+}
+
+// MatchAny reports whether a pattern of patterns matches name.
+func MatchAny(patterns []string, name string) bool {
+	return slices.ContainsFunc(patterns, func(p string) bool { return Match(p, name) })
 }
 
 // Match reports whether name is p, or starts with the prefix of a pattern that ends in "*".

@@ -11,7 +11,7 @@ import (
 
 func (s *Store) SetHomeGuards(ctx context.Context, repo string, g meta.HomeGuards, e meta.AuditEntry) error {
 	res, err := s.write(ctx, "set home guards", Q(sqlcore.SetHomeGuards, repo, sqlcore.EncodeGuards(&g)),
-		homeAudit(sqlcore.HomeGuardsAudit, e))
+		auditStmt(sqlcore.HomeGuardsAudit, e))
 	if err != nil {
 		return err
 	}
@@ -72,7 +72,7 @@ func (s *Store) AddHomeRefs(ctx context.Context, repo string, commits map[string
 func (s *Store) MoveHomeRef(ctx context.Context, repo, name, old, commit string, under *meta.HomeGuards, e *meta.AuditEntry) error {
 	stmts := []Stmt{Q(sqlcore.MoveHomeRef, repo, name, old, commit, sqlcore.EncodeGuards(under)), Q(sqlcore.ReadHomeRef, repo, name)}
 	if e != nil {
-		stmts = append([]Stmt{homeAudit(sqlcore.HomeRefAudit, *e, old, sqlcore.EncodeGuards(under))}, stmts...)
+		stmts = append([]Stmt{auditStmt(sqlcore.HomeRefAudit, *e, old, sqlcore.EncodeGuards(under))}, stmts...)
 	}
 	res, err := s.write(ctx, "move home ref", stmts...)
 	if err != nil {
@@ -93,7 +93,7 @@ func (s *Store) MoveHomeRef(ctx context.Context, repo, name, old, commit string,
 	return &meta.HomeRefConflict{Current: current}
 }
 
-func homeAudit(insert string, e meta.AuditEntry, more ...any) Stmt {
+func auditStmt(insert string, e meta.AuditEntry, more ...any) Stmt {
 	a := e.Actor
 	return Q(insert, append([]any{e.ID, micros(), e.Route, e.Repo, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID}, more...)...)
 }

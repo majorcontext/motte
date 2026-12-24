@@ -257,17 +257,7 @@ func resumesAfterCleanup(t *testing.T, s *postgres.Store, path string, first fun
 		}
 		cleaned <- err
 	}()
-	for waiting := false; !waiting; {
-		select {
-		case err := <-cleaned:
-			cleaned <- err
-			waiting = true
-		default:
-			if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND wait_event = 'advisory')`).Scan(&waiting); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
+	doneOrBlocked(ctx, t, s, cleaned)
 	close(gate)
 	if err := <-firstDone; err != nil {
 		t.Logf("first write = %v", err)
@@ -281,6 +271,64 @@ func resumesAfterCleanup(t *testing.T, s *postgres.Store, path string, first fun
 	}
 	if violated {
 		t.Error("a row of the repository outlived its delete")
+	}
+}
+
+// doneOrBlocked returns when done has a result, which it leaves there, or when a statement waits for an advisory lock.
+func doneOrBlocked(ctx context.Context, t *testing.T, s *postgres.Store, done chan error) {
+	t.Helper()
+	for waiting := false; !waiting; {
+		select {
+		case err := <-done:
+			done <- err
+			waiting = true
+		default:
+			if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND wait_event = 'advisory')`).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// TestFixingARefWaitsForAMoveThatReadTheOldList has no other guard on an upstream repository, which no row describes.
+func TestFixingARefWaitsForAMoveThatReadTheOldList(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	s := &postgres.Store{Pool: pgtest.Pool(t, "")}
+	for _, repo := range []string{"gh:acme/app", "native:fix_repo"} {
+		first, err := s.MergeRef(ctx, repo, "v1", 0, sha1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reached, gate := make(chan struct{}), make(chan struct{})
+		s.SetAfterFenceHook(func() {
+			s.SetAfterFenceHook(nil)
+			close(reached)
+			<-gate
+		})
+		moved, fixed := make(chan error, 1), make(chan error, 1)
+		go func() {
+			_, err := s.MergeRef(ctx, repo, "v1", first.Generation, sha2)
+			moved <- err
+		}()
+		<-reached
+		go func() { fixed <- s.SetFixedRefs(ctx, repo, []string{"v*"}, meta.AuditEntry{ID: repo, Repo: repo}) }()
+		doneOrBlocked(ctx, t, s, fixed)
+		if len(fixed) != 0 {
+			t.Errorf("%s: the list is stored while a move that did not read it is open", repo)
+		}
+		close(gate)
+		if err := errors.Join(<-moved, <-fixed); err != nil {
+			t.Fatal(err)
+		}
+		cur, err := s.Ref(ctx, repo, "v1")
+		if err != nil || cur.Commit != sha2 {
+			t.Fatalf("%s: v1 = %+v, %v, want the open move done", repo, cur, err)
+		}
+		if _, err := s.MergeRef(ctx, repo, "v1", cur.Generation, sha1); !errors.Is(err, meta.ErrRefFixed) {
+			t.Errorf("%s: a move after the list = %v, want ErrRefFixed", repo, err)
+		}
 	}
 }
 

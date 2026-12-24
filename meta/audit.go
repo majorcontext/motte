@@ -148,6 +148,12 @@ func KeyAudit(route, result, kid string, a Actor) AuditEntry {
 	return AuditEntry{ID: NewAuditID(), Route: route, Ref: kid, Result: result, Actor: a, RequestID: a.RequestID}
 }
 
+// FixedRefsRoute and FixedRefsReplaced are the Route and the Result of the audit entry of a new list of fixed refs.
+const (
+	FixedRefsRoute    = "fixed-refs"
+	FixedRefsReplaced = "replaced"
+)
+
 // LandAuditRoute and LandAuditResult are the Route and the Result of the audit entry of a land that a batch moved.
 const (
 	LandAuditRoute  = "land"

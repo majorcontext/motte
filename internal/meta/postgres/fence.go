@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"go.majorcontext.com/motte/internal/meta/sqlcore"
+	"go.majorcontext.com/motte/internal/refname"
 	"go.majorcontext.com/motte/meta"
 )
 
@@ -21,26 +22,33 @@ type execer interface {
 // CreateRepo, which take it exclusively, wait for the write and a write that waits finds the row or the tombstone in a
 // later statement. A row that does not exist cannot be locked, so the lock is on the path hash and not on the row.
 func (s *Store) fence(ctx context.Context, tx pgx.Tx, repoText string) error {
-	return s.fenceBy(ctx, tx, repoText, `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1), ''`)
+	return s.fenceBy(ctx, tx, repoText, "", `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1), '', '{}'::text[]`)
 }
 
 // fenceRefs is fence for a write of a ref, a land or the protected refs, which also needs its home to be this server.
 func (s *Store) fenceRefs(ctx context.Context, tx pgx.Tx, repoText string) error {
-	return s.fenceBy(ctx, tx, repoText, `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1), COALESCE(`+sqlcore.HomeOf("$1::text")+`, '')`)
+	return s.fenceMove(ctx, tx, repoText, "")
 }
 
-func (s *Store) fenceBy(ctx context.Context, tx pgx.Tx, repoText, query string) error {
+// fenceMove is fenceRefs for a write that moves or deletes the ref moves, which no fixed pattern may match. SetFixedRefs
+// takes the lock of the fence exclusively, so a list that is stored first is seen here, and a write that is first is
+// done before the list is stored.
+func (s *Store) fenceMove(ctx context.Context, tx pgx.Tx, repoText, moves string) error {
+	return s.fenceBy(ctx, tx, repoText, moves, `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1), COALESCE(`+sqlcore.HomeOf("$1::text")+`, ''),
+		COALESCE((SELECT fixed FROM protected_refs WHERE repo = $1), '{}')`)
+}
+
+func (s *Store) fenceBy(ctx context.Context, tx pgx.Tx, repoText, moves, query string) error {
 	if s.fenceHook != nil {
 		s.fenceHook()
 	}
-	if path, native := repoIdentityPath(repoText); native {
-		if err := lockRepoIdentity(ctx, tx, path, true); err != nil {
-			return err
-		}
-	}
 	var deleted bool
 	var home string
-	if err := tx.QueryRow(ctx, query, repoText).Scan(&deleted, &home); err != nil {
+	var fixed []string
+	b := &pgx.Batch{}
+	b.Queue(identityLockSQL(true), lockKey(repoText))
+	b.Queue(query, repoText).QueryRow(func(row pgx.Row) error { return row.Scan(&deleted, &home, &fixed) })
+	if err := tx.SendBatch(ctx, b).Close(); err != nil {
 		return err
 	}
 	if deleted {
@@ -48,6 +56,9 @@ func (s *Store) fenceBy(ctx context.Context, tx pgx.Tx, repoText, query string) 
 	}
 	if home != "" {
 		return &meta.HomeElsewhere{Home: home}
+	}
+	if moves != "" && refname.MatchAny(fixed, moves) {
+		return meta.ErrRefFixed
 	}
 	if s.afterFenceHook != nil {
 		s.afterFenceHook()
@@ -69,6 +80,9 @@ func identityLockSQL(shared bool) string {
 	}
 	return `SELECT ` + fn + `(hashtextextended('motte-repo:' || $1, 0))`
 }
+
+// lockKey is the key of the identity lock of a repo text: the path of a native repository, and the text of another.
+func lockKey(repoText string) string { return strings.TrimPrefix(repoText, "native:") }
 
 func repoIdentityPath(repoText string) (string, bool) { return strings.CutPrefix(repoText, "native:") }
 
@@ -97,13 +111,13 @@ func (s *Store) fencedBy(ctx context.Context, fence func(context.Context, pgx.Tx
 	return tx.Commit(ctx)
 }
 
-// opErr wraps err with the operation, except nil, ErrRepoDeleted and HomeElsewhere.
+// opErr wraps err with the operation, except nil, ErrRepoDeleted, ErrRefFixed and HomeElsewhere.
 func opErr(op string, err error) error {
 	if err == nil {
 		return nil
 	}
 	var elsewhere *meta.HomeElsewhere
-	if errors.Is(err, meta.ErrRepoDeleted) || errors.As(err, &elsewhere) {
+	if errors.Is(err, meta.ErrRepoDeleted) || errors.Is(err, meta.ErrRefFixed) || errors.As(err, &elsewhere) {
 		return err
 	}
 	return fmt.Errorf("postgres: %s: %w", op, err)

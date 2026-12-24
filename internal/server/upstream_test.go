@@ -63,4 +63,16 @@ func TestAnImportRecordsAnUpstreamTipThatOnlyMovesForwardAndThatTheSearchIndexFo
 	if r := e.call(http.MethodPut, "/v1/vcs/upstream/main", imp, map[string]any{"commit": side, "replace": two}); r.status != 200 || r.body["commit"] != side {
 		t.Fatalf("a replace of the rewritten upstream tip: %d %v", r.status, r.body)
 	}
+
+	if err := e.Client(e.operator()).SetFixedRefs(context.Background(), repoText, []string{"refs/upstream/main"}); err != nil {
+		t.Fatal(err)
+	}
+	three := o.commit(map[string]string{"c.go": "gamma\n"}, "", "three", side)
+	o.upload(t, e, repoText)
+	e.want(tip(three), 403, string(api.CodeRefFixed))
+	e.want(e.call(http.MethodPut, "/v1/vcs/upstream/main", imp, map[string]any{"commit": two, "replace": side}), 403, string(api.CodeRefFixed))
+	e.want(tip(side), 200, "")
+	for _, commit := range []string{side, three} {
+		e.want(e.call(http.MethodPut, "/v1/vcs/upstream/next", imp, map[string]any{"commit": commit}), 200, "")
+	}
 }

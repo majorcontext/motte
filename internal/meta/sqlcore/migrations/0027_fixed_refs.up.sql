@@ -1,0 +1,1 @@
+ALTER TABLE protected_refs ADD COLUMN fixed TEXT NOT NULL DEFAULT '[]';

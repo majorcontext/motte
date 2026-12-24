@@ -19,6 +19,7 @@ var (
 	ErrWorkspaceConflict  = errors.New("motte: workspace conflict")
 	ErrWorkspaceDeleted   = errors.New("motte: workspace deleted")
 	ErrRefProtected       = errors.New("motte: ref protected")
+	ErrRefFixed           = errors.New("motte: ref fixed")
 	ErrLayerIncomplete    = errors.New("motte: layer names a missing object")
 	ErrLayerTimeout       = errors.New("motte: the layer request passed the time limit of the server; the row may exist")
 	ErrLayerQuota         = errors.New("motte: layer is over the quota of the repository")
@@ -66,6 +67,7 @@ var sentinels = map[api.Code]error{
 	api.CodeWorkspaceConflict:  ErrWorkspaceConflict,
 	api.CodeWorkspaceDeleted:   ErrWorkspaceDeleted,
 	api.CodeRefProtected:       ErrRefProtected,
+	api.CodeRefFixed:           ErrRefFixed,
 	api.CodeLayerIncomplete:    ErrLayerIncomplete,
 	api.CodeLayerQuota:         ErrLayerQuota,
 	api.CodeLayerTimeout:       ErrLayerTimeout,

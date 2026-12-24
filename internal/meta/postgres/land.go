@@ -161,7 +161,7 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 	rawRows, _ := json.Marshal(logRows)
 	part := meta.Partition(m.Repo, m.Ref)
 	var generation int64
-	wrote, err := s.withEvent(ctx, m.Repo, part, func(tx pgx.Tx, seq int64) (bool, error) {
+	wrote, err := s.withEvent(ctx, m.Repo, m.Ref, part, func(tx pgx.Tx, seq int64) (bool, error) {
 		err := tx.QueryRow(ctx, `
 			WITH lease AS (SELECT 1 FROM land_leases WHERE repo = $1 AND ref = $2 AND owner = $3 AND lease_until > $4 FOR SHARE),
 			cur AS (

@@ -22,13 +22,13 @@ func (m faultMeta) FinishLands(ctx context.Context, repo, ref, owner string, now
 	return m.Store.FinishLands(ctx, repo, ref, owner, now, done)
 }
 
-func (m faultMeta) ProtectedRefs(ctx context.Context, repo string) ([]string, error) {
+func (m faultMeta) RefRules(ctx context.Context, repo string) (meta.RefRules, error) {
 	if m.f.ProtectedRefs != nil {
 		if err := m.f.ProtectedRefs(ctx); err != nil {
-			return nil, err
+			return meta.RefRules{}, err
 		}
 	}
-	return m.Store.ProtectedRefs(ctx, repo)
+	return m.Store.RefRules(ctx, repo)
 }
 
 type faultBucket struct {

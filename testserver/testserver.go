@@ -213,7 +213,7 @@ func WithLimits(l Limits) Option { return func(o *options) { o.limits = &l } }
 type Faults struct {
 	// FinishLands runs before the leader records the results of a batch of lands.
 	FinishLands func(ctx context.Context) error
-	// ProtectedRefs runs before the server reads the protected ref patterns of a repository.
+	// ProtectedRefs runs before the server reads the ref patterns of a repository.
 	ProtectedRefs func(ctx context.Context) error
 	// BucketGet runs before the server reads the object at key, whole or in a range.
 	BucketGet func(ctx context.Context, key string) error

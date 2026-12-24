@@ -97,6 +97,9 @@ func homedRefusals(t *testing.T, s meta.Store) {
 		"update":           update(commitA, commitB),
 		"update delete":    update(commitA, ""),
 		"protected refs":   func() error { return s.SetProtectedRefs(ctx, homedText, []string{"main"}) },
+		"fixed refs": func() error {
+			return s.SetFixedRefs(ctx, homedText, []string{"main"}, meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, homedText, "", homeActor))
+		},
 		"enqueue land": func() error {
 			_, err := s.EnqueueLand(ctx, meta.LandRequest{ID: "l1", Repo: homedText, Ref: "main", Base: commitA, Head: commitB, Kind: meta.WriterMerge}, t0)
 			return err
@@ -114,8 +117,8 @@ func homedRefusals(t *testing.T, s meta.Store) {
 	if n := eventCount(t, s); n != 1 {
 		t.Errorf("%d events after the refused writes, want 1", n)
 	}
-	if patterns, err := s.ProtectedRefs(ctx, homedText); err != nil || len(patterns) != 0 {
-		t.Errorf("protected refs = %v, %v", patterns, err)
+	if rules, err := s.RefRules(ctx, homedText); err != nil || len(rules.Protected)+len(rules.Fixed) != 0 {
+		t.Errorf("ref rules = %+v, %v", rules, err)
 	}
 	if pending, err := s.LandPending(ctx); err != nil || len(pending) != 0 {
 		t.Errorf("pending lands = %v, %v", pending, err)
@@ -148,7 +151,7 @@ func homedGuards(t *testing.T, s meta.Store) {
 		t.Errorf("guards of a create without them = %+v, want nil", g)
 	}
 	e := func(repo string) meta.AuditEntry {
-		return meta.HomeAudit(meta.HomeGuardsRoute, meta.HomeGuardsReplaced, repo, "", homeActor)
+		return meta.RepoAudit(meta.HomeGuardsRoute, meta.HomeGuardsReplaced, repo, "", homeActor)
 	}
 	ok(t, s.SetHomeGuards(ctx, homedText, meta.HomeGuards{}, e(homedText)))
 	if g := read(homedPath); !reflect.DeepEqual(g, &meta.HomeGuards{Forward: []string{}, Fixed: []string{}}) {
@@ -156,10 +159,10 @@ func homedGuards(t *testing.T, s meta.Store) {
 	}
 	is(t, s.SetHomeGuards(ctx, "native:repo_here", *want, e("native:repo_here")), meta.ErrNotFound)
 	is(t, s.SetHomeGuards(ctx, "native:repo_none", *want, e("native:repo_none")), meta.ErrNotFound)
-	wantHomeAudit(t, s, homedText+" "+meta.HomeGuardsRoute+"  replaced")
+	wantRepoAudit(t, s, homedText+" "+meta.HomeGuardsRoute+"  replaced")
 }
 
-func wantHomeAudit(t *testing.T, s meta.Store, want ...string) {
+func wantRepoAudit(t *testing.T, s meta.Store, want ...string) {
 	t.Helper()
 	entries, _, err := s.Audit(ctx, meta.AuditFilter{}, "", 100)
 	ok(t, err)
@@ -184,7 +187,7 @@ func wantHomeRefs(t *testing.T, s meta.Store, repo string, want map[string]strin
 
 func homedAccepted(t *testing.T, s meta.Store) {
 	createHomed(t, s)
-	accept := meta.HomeAudit(meta.HomeAcceptRoute, meta.HomeRefAccepted, homedText, "main", homeActor)
+	accept := meta.RepoAudit(meta.HomeAcceptRoute, meta.HomeRefAccepted, homedText, "main", homeActor)
 	conflict := func(old, current string) {
 		t.Helper()
 		var lost *meta.HomeRefConflict
@@ -211,7 +214,7 @@ func homedAccepted(t *testing.T, s meta.Store) {
 	}
 	conflict("", commitA)
 	conflict(commitB, commitA)
-	set := meta.HomeAudit(meta.HomeGuardsRoute, meta.HomeGuardsReplaced, homedText, "", homeActor)
+	set := meta.RepoAudit(meta.HomeGuardsRoute, meta.HomeGuardsReplaced, homedText, "", homeActor)
 	was, now := meta.HomeGuards{Forward: []string{"main"}}, meta.HomeGuards{Fixed: []string{"main"}}
 	ok(t, s.SetHomeGuards(ctx, homedText, now, set))
 	var stale *meta.HomeRefConflict
@@ -221,9 +224,9 @@ func homedAccepted(t *testing.T, s meta.Store) {
 	ok(t, s.MoveHomeRef(ctx, homedText, "main", commitA, commitB, &now, nil))
 	wantHomeRefs(t, s, homedText, map[string]string{"main": commitB, "refs/tags/v1": commitB, "refs/tags/v2": commitA})
 	guards := homedText + " " + meta.HomeGuardsRoute + "  replaced"
-	wantHomeAudit(t, s, guards)
+	wantRepoAudit(t, s, guards)
 	ok(t, s.MoveHomeRef(ctx, homedText, "main", commitB, commitA, nil, &accept))
-	wantHomeAudit(t, s, homedText+" "+meta.HomeAcceptRoute+" main accepted", guards)
+	wantRepoAudit(t, s, homedText+" "+meta.HomeAcceptRoute+" main accepted", guards)
 	is(t, s.MoveHomeRef(ctx, "native:repo_here", "main", commitB, commitA, nil, nil), meta.ErrNotFound)
 	_, err := s.AddHomeRefs(ctx, "native:repo_here", map[string]string{"main": commitA})
 	is(t, err, meta.ErrNotFound)
@@ -252,7 +255,7 @@ func homedPurge(t *testing.T, s meta.Store) {
 	is(t, s.MoveHomeRef(ctx, homedText, "b0", commitA, commitB, nil, nil), meta.ErrRepoDeleted)
 	_, err = s.AddHomeRefs(ctx, homedText, map[string]string{"b3": commitA})
 	is(t, err, meta.ErrRepoDeleted)
-	is(t, s.SetHomeGuards(ctx, homedText, meta.HomeGuards{}, meta.HomeAudit(meta.HomeGuardsRoute, meta.HomeGuardsReplaced, homedText, "", homeActor)), meta.ErrRepoDeleted)
+	is(t, s.SetHomeGuards(ctx, homedText, meta.HomeGuards{}, meta.RepoAudit(meta.HomeGuardsRoute, meta.HomeGuardsReplaced, homedText, "", homeActor)), meta.ErrRepoDeleted)
 	for range 2 {
 		_, err := s.PurgeRepo(ctx, homedText, 2, "")
 		ok(t, err)

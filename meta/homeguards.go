@@ -47,7 +47,7 @@ const (
 	HomeRefAccepted    = "accepted"
 )
 
-// HomeAudit returns the audit entry of a change of the guards or of the accepted commit of ref name of repo.
-func HomeAudit(route, result, repo, name string, a Actor) AuditEntry {
+// RepoAudit returns the audit entry of a change that an operator makes to the rules of repo or to its ref name.
+func RepoAudit(route, result, repo, name string, a Actor) AuditEntry {
 	return AuditEntry{ID: NewAuditID(), Route: route, Repo: repo, Ref: name, Result: result, Actor: a, RequestID: a.RequestID}
 }

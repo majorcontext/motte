@@ -79,8 +79,8 @@ func shaTexts(in []gitpack.SHA) []string {
 
 // numberedRef reports whether a protected pattern of the repo matches the ref.
 func (s *Server) numberedRef(ctx context.Context, repo, ref string) (bool, error) {
-	patterns, err := s.index.ProtectedRefs(ctx, repo)
-	return slices.ContainsFunc(patterns, func(p string) bool { return refname.Match(p, ref) }), err
+	rules, err := s.index.RefRules(ctx, repo)
+	return refname.MatchAny(rules.Protected, ref), err
 }
 
 // numberingStart reads where the positions of a write to the ref at tip begin. next is the position of the first new

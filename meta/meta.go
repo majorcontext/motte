@@ -36,6 +36,8 @@ var (
 	ErrLeaseHeld = errors.New("meta: lease held by another owner")
 	// ErrRepoDeleted is a read or write of a repository that DeleteRepo deleted. It wraps ErrNotFound.
 	ErrRepoDeleted = fmt.Errorf("%w: repository deleted", ErrNotFound)
+	// ErrRefFixed is a write that moves or deletes a ref that a fixed pattern of its repository matches.
+	ErrRefFixed = errors.New("meta: ref fixed")
 )
 
 // The kinds of writer that an Event records. Each is the scope of the grant
@@ -75,6 +77,10 @@ type Repo struct {
 	Home              string
 	Guards            *HomeGuards
 }
+
+// RefRules are the ref patterns of a repository: ref names, or prefixes that end in "*". A Fixed ref can be created and
+// never moves or goes away after that.
+type RefRules struct{ Protected, Fixed []string }
 
 // RepoDeletion is the tombstone of a deleted repository. FinishedAt is zero until FinishRepoDelete. Cursor is the
 // opaque place where the cleanup stopped.
@@ -275,10 +281,14 @@ type Store interface {
 	// unit, with the Result "deleted"; a lost delete appends none.
 	MergeDeleteRef(ctx context.Context, repo, name string, expect int64, kind string, actor *Actor) error
 
-	// ProtectedRefs returns the protected ref patterns of repo, empty when none.
-	ProtectedRefs(ctx context.Context, repo string) ([]string, error)
+	// RefRules returns the ref patterns of repo, empty when none.
+	RefRules(ctx context.Context, repo string) (RefRules, error)
 	// SetProtectedRefs replaces the protected ref patterns of repo.
 	SetProtectedRefs(ctx context.Context, repo string, patterns []string) error
+	// SetFixedRefs replaces the fixed ref patterns of repo and stores e in the same unit. Every method that moves or
+	// deletes a ref reads the patterns in the unit of its write and answers ErrRefFixed on a match, after
+	// ErrRepoDeleted and *HomeElsewhere and before each other refusal. A create passes.
+	SetFixedRefs(ctx context.Context, repo string, patterns []string, e AuditEntry) error
 
 	// Events lists at most limit events of one partition with Seq above
 	// after, oldest first. ErrEventsPruned when after is below the last

@@ -63,7 +63,7 @@ func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit st
 	if r.Home != "" {
 		return s.createHomed(ctx, r, repoText)
 	}
-	wrote, err := s.withEventLocked(ctx, repoText, r.Path, meta.Partition(repoText, "main"), func(tx pgx.Tx, seq int64) (bool, error) {
+	wrote, err := s.withEventLocked(ctx, repoText, r.Path, "", meta.Partition(repoText, "main"), func(tx pgx.Tx, seq int64) (bool, error) {
 		tag, err := tx.Exec(ctx, `
 			WITH created AS (
 				INSERT INTO repos (path, name, owner) VALUES ($1, $2, $3) ON CONFLICT (path) DO NOTHING RETURNING path),
@@ -492,19 +492,19 @@ func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect in
 // number is taken after the fence of the repo and before any other lock, so a write in flight never holds a workspace
 // lock while it waits for it. The
 // transaction commits only when fn reports a write, so a failed condition leaves no gap.
-func (s *Store) withEvent(ctx context.Context, repo string, partition int, fn func(tx pgx.Tx, seq int64) (bool, error)) (bool, error) {
-	return s.withEventLocked(ctx, repo, "", partition, fn)
+func (s *Store) withEvent(ctx context.Context, repo, moves string, partition int, fn func(tx pgx.Tx, seq int64) (bool, error)) (bool, error) {
+	return s.withEventLocked(ctx, repo, "", moves, partition, fn)
 }
 
 // withEventLocked is withEvent, except that a create gives its path: it first takes the identity lock of the path, and
 // it does not check the home, because a path that a repository with a home has is ErrExists.
-func (s *Store) withEventLocked(ctx context.Context, repo, path string, partition int, fn func(tx pgx.Tx, seq int64) (bool, error)) (bool, error) {
+func (s *Store) withEventLocked(ctx context.Context, repo, path, moves string, partition int, fn func(tx pgx.Tx, seq int64) (bool, error)) (bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
-	fence := s.fenceRefs
+	fence := func(ctx context.Context, tx pgx.Tx, repo string) error { return s.fenceMove(ctx, tx, repo, moves) }
 	if path != "" {
 		fence = s.fence
 		if err := lockRepoIdentity(ctx, tx, path, false); err != nil {
@@ -529,7 +529,7 @@ func (s *Store) withEventLocked(ctx context.Context, repo, path string, partitio
 // and its event commit together.
 func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
 	var generation int64
-	wrote, err := s.withEvent(ctx, repo, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
+	wrote, err := s.withEvent(ctx, repo, sqlcore.MovedRef(expect == 0, name), meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
 		var err error
 		if expect == 0 {
 			err = tx.QueryRow(ctx, `
@@ -578,7 +578,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 }
 
 func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, actor *meta.Actor) error {
-	wrote, err := s.withEvent(ctx, repo, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
+	wrote, err := s.withEvent(ctx, repo, name, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
 		tag, err := tx.Exec(ctx, `
 			WITH guard AS (`+w.guard+`),
 			cur AS (
@@ -626,7 +626,7 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 
 func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
 	var generation int64
-	wrote, err := s.withEvent(ctx, repo, meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
+	wrote, err := s.withEvent(ctx, repo, sqlcore.MovedRef(old == "", name), meta.Partition(repo, name), func(tx pgx.Tx, seq int64) (bool, error) {
 		part := meta.Partition(repo, name)
 		var err error
 		switch {

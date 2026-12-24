@@ -99,7 +99,7 @@ func readState(s meta.Store, path string, wsIDs []string) string {
 	var out []any
 	add := func(v any, err error) { out = append(out, v, fmt.Sprint(err)) }
 	add(s.Refs(ctx, rt))
-	add(s.ProtectedRefs(ctx, rt))
+	add(s.RefRules(ctx, rt))
 	add(s.HistoryMark(ctx, rt))
 	add(s.Manifest(ctx, rt))
 	add(s.SearchManifest(ctx, rt, "main"))
@@ -223,6 +223,9 @@ func fencedWritesRefuse(t *testing.T, s meta.Store, sfx string) {
 		}},
 		{"touch layer", func() error { return s.TouchLayer(ctx, rt, layerKey(0), time.Now().Add(time.Hour)) }},
 		{"set protected refs", func() error { return s.SetProtectedRefs(ctx, rt, []string{"x"}) }},
+		{"set fixed refs", func() error {
+			return s.SetFixedRefs(ctx, rt, []string{"x"}, meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, rt, "", homeActor))
+		}},
 		{"set history mark", func() error { return s.SetHistoryMark(ctx, rt, commitB, meta.HistoryMark{Commit: commitA}) }},
 		{"invalidate history mark", func() error { return s.InvalidateHistoryMarks(ctx, rt) }},
 		{"swap manifest", func() error { _, err := s.SwapManifest(ctx, rt, 1, []byte("new")); return err }},
@@ -366,7 +369,7 @@ func assertPurged(t *testing.T, s meta.Store, rt string, wsIDs []string) {
 	if refs, _ := s.Refs(ctx, rt); len(refs) != 0 {
 		t.Errorf("refs = %v after the purge", refs)
 	}
-	if p, _ := s.ProtectedRefs(ctx, rt); len(p) != 0 {
+	if p, _ := s.RefRules(ctx, rt); len(p.Protected)+len(p.Fixed) != 0 {
 		t.Errorf("protected refs = %v after the purge", p)
 	}
 	if m, err := s.HistoryMark(ctx, rt); err != nil || m != (meta.HistoryMark{}) {

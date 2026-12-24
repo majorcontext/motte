@@ -14,16 +14,16 @@ import (
 	"go.majorcontext.com/motte/meta"
 )
 
-func (s *Store) ProtectedRefs(ctx context.Context, repo string) ([]string, error) {
-	var patterns []string
-	err := s.Pool.QueryRow(ctx, `SELECT patterns FROM protected_refs WHERE repo = $1`, repo).Scan(&patterns)
+func (s *Store) RefRules(ctx context.Context, repo string) (meta.RefRules, error) {
+	var r meta.RefRules
+	err := s.Pool.QueryRow(ctx, `SELECT patterns, fixed FROM protected_refs WHERE repo = $1`, repo).Scan(&r.Protected, &r.Fixed)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+		return meta.RefRules{}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("postgres: read protected refs: %w", err)
+		return meta.RefRules{}, fmt.Errorf("postgres: read ref rules: %w", err)
 	}
-	return patterns, nil
+	return r, nil
 }
 
 func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []string) error {
@@ -35,6 +35,23 @@ func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []st
 			INSERT INTO protected_refs (repo, patterns) VALUES ($1, $2)
 			ON CONFLICT (repo) DO UPDATE SET patterns = EXCLUDED.patterns`, repo, patterns)
 		return err
+	}, repo))
+}
+
+func (s *Store) SetFixedRefs(ctx context.Context, repo string, patterns []string, e meta.AuditEntry) error {
+	fence := func(ctx context.Context, tx pgx.Tx, repo string) error {
+		if err := lockRepoIdentity(ctx, tx, lockKey(repo), false); err != nil {
+			return err
+		}
+		return s.fenceRefs(ctx, tx, repo)
+	}
+	return opErr("set fixed refs", s.fencedBy(ctx, fence, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO protected_refs (repo, patterns, fixed) VALUES ($1, '{}', $2)
+			ON CONFLICT (repo) DO UPDATE SET fixed = EXCLUDED.fixed`, repo, append([]string{}, patterns...)); err != nil {
+			return err
+		}
+		return insertAudit(ctx, tx, e)
 	}, repo))
 }
 

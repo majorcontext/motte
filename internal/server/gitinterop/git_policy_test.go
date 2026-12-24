@@ -62,6 +62,16 @@ func TestGitPushHonorsProtectedRefsAndRecordsEvents(t *testing.T) {
 		t.Errorf("main after the merge push = %q, want %s", got, head)
 	}
 
+	if err := op.SetFixedRefs(ctx, g.Text, []string{"refs/tags/*"}); err != nil {
+		t.Fatal(err)
+	}
+	g.Git(w, true, "push", "-q", merge, "HEAD:refs/tags/v1")
+	for _, spec := range []string{"+HEAD~1:refs/tags/v1", ":refs/tags/v1"} {
+		if out := g.Git(w, false, "push", merge, spec); !strings.Contains(out, "(fixed)") {
+			t.Errorf("push of %s to a fixed ref: %q, want a per-ref refusal that says fixed", spec, out)
+		}
+	}
+
 	evs, _, err := op.Events(ctx, "", 0)
 	if err != nil {
 		t.Fatal(err)
@@ -70,14 +80,14 @@ func TestGitPushHonorsProtectedRefsAndRecordsEvents(t *testing.T) {
 	for _, e := range evs {
 		kinds[e.Ref] = append(kinds[e.Ref], e.Kind)
 	}
-	want := map[string]string{"main": "[operator merge]", "feature": "[write]", "release/1": "[merge]"}
+	want := map[string]string{"main": "[operator merge]", "feature": "[write]", "release/1": "[merge]", "refs/tags/v1": "[merge]"}
 	for ref, w := range want {
 		if got := strings.Join(kinds[ref], " "); "["+got+"]" != w {
 			t.Errorf("events of %s = %s, want %s: every accepted push has one, a refused push none", ref, kinds[ref], w)
 		}
 	}
-	if len(evs) != 4 {
-		t.Errorf("events = %+v, want 4", evs)
+	if len(evs) != 5 {
+		t.Errorf("events = %+v, want 5", evs)
 	}
 }
 
