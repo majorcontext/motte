@@ -421,13 +421,17 @@ func (p *NodePlugin) endServe(stop context.CancelFunc, workers *sync.WaitGroup, 
 	release()
 }
 
-// closeHosts closes the host of every workspace volume without unlinking a path, after Done: the new process serves the
+// closeHosts closes the host of every workspace volume, without unlinking a path, and the trees of every repos volume, after Done: the new process serves the
 // control sockets, and the old process must give the node cache up so that the new process can promote. The plugin
 // keeps its volumes; it is frozen and ends.
 func (p *NodePlugin) closeHosts() {
 	p.mu.Lock()
 	var hs []*ctlhost.Host
+	var rs []*reposMount
 	for _, v := range p.vols {
+		if v.repos != nil {
+			rs = append(rs, v.repos)
+		}
 		if v.lay != nil && v.lay.host != nil {
 			hs = append(hs, v.lay.host)
 		}
@@ -437,6 +441,9 @@ func (p *NodePlugin) closeHosts() {
 		h.Handover(true)
 		h.Stop()
 		h.Close()
+	}
+	for _, m := range rs {
+		m.fs.Close()
 	}
 }
 

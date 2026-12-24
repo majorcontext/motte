@@ -33,6 +33,7 @@ type LowerTransport interface {
 type VolumeRecord struct {
 	ID        string            `json:"id"`
 	Workspace bool              `json:"workspace,omitempty"`
+	Repos     bool              `json:"repos,omitempty"`
 	Target    string            `json:"target"`
 	Attrs     map[string]string `json:"attrs"`
 	CtlDir    string            `json:"ctl_dir"`
@@ -72,12 +73,10 @@ func (p *NodePlugin) records() ([]VolumeRecord, error) {
 	var recs []VolumeRecord
 	for id, v := range p.vols {
 		switch {
-		case v.repos != nil:
-			return nil, fmt.Errorf("the volume %s is a repos volume", id)
 		case !v.ready || v.rec == nil:
 			return nil, fmt.Errorf("the volume %s is not ready", id)
 		}
-		r := VolumeRecord{ID: id, Target: v.rec.target, Attrs: v.rec.attrs, CtlDir: v.rec.ctlDir}
+		r := VolumeRecord{ID: id, Repos: v.repos != nil, Target: v.rec.target, Attrs: v.rec.attrs, CtlDir: v.rec.ctlDir}
 		if v.lay != nil {
 			r.Workspace, r.Epoch = true, v.lay.epoch.Load()
 		}
@@ -90,8 +89,10 @@ func (p *NodePlugin) records() ([]VolumeRecord, error) {
 type groupExport struct {
 	p *NodePlugin
 	lower.GroupExport
-	meta  []byte
-	tok   uint64
+	meta []byte
+	tok  uint64
+	// repos holds the drained repos volumes, in the order of their IDs.
+	repos []reposExport
 	eps   []endpoint
 	items []lower.GroupItem
 	mu    sync.Mutex
@@ -132,6 +133,9 @@ func (g *groupExport) Items() []lower.GroupItem {
 	defer g.mu.Unlock()
 	if g.items == nil {
 		g.items = slices.Clone(g.GroupExport.Items())
+		for _, x := range g.repos {
+			g.items = append(g.items, x.Item())
+		}
 		for _, e := range g.eps {
 			g.items = append(g.items, lower.GroupItem{Files: []*os.File{e.file}})
 		}
@@ -178,7 +182,7 @@ func (g *groupExport) Rollback() error {
 	if err := g.end(); err != nil {
 		return err
 	}
-	err := g.GroupExport.Rollback()
+	err := errors.Join(g.GroupExport.Rollback(), rollbackRepos(g.repos))
 	releaseEndpoints(g.eps, true)
 	g.p.unfreeze(g.tok)
 	g.unfence()
@@ -196,6 +200,9 @@ func (g *groupExport) Done() error {
 	defer g.unfence()
 	g.p.completed.Store(true)
 	err := g.GroupExport.Done()
+	for _, x := range g.repos {
+		err = errors.Join(err, x.Done())
+	}
 	releaseEndpoints(g.eps, false)
 	for _, e := range g.eps {
 		if !e.csi {
@@ -230,22 +237,38 @@ func (p *NodePlugin) exportGroupFrozen(ctx context.Context, listeners bool) (low
 	if !ok {
 		return nil, errors.New("the transport cannot export its lowers")
 	}
-	if err := p.refuseRepos(); err != nil {
+	if _, err := p.reposMounts(); err != nil {
 		return nil, err
 	}
 	fctx, cancel := context.WithTimeout(ctx, lower.GroupFreezeWait)
+	defer cancel()
 	tok, err := p.freeze(fctx)
-	cancel()
 	if err != nil {
 		return nil, err
 	}
-	if err := p.checkPlan(); err != nil {
+	// A publish that ended while the freeze waited can have added a volume.
+	rms, err := p.reposMounts()
+	if err == nil {
+		err = p.checkPlan()
+	}
+	for _, m := range rms {
+		if err == nil {
+			err = m.Settle(fctx)
+		}
+	}
+	if err != nil {
 		p.unfreeze(tok)
 		return nil, err
 	}
 	p.freezeEpochs()
+	rxs, err := exportRepos(ctx, rms)
+	if err != nil {
+		p.unfreeze(tok)
+		return nil, err
+	}
 	x, err := lt.ExportGroup(ctx)
 	if err != nil {
+		err = errors.Join(err, rollbackRepos(rxs))
 		p.unfreeze(tok)
 		return nil, err
 	}
@@ -253,7 +276,7 @@ func (p *NodePlugin) exportGroupFrozen(ctx context.Context, listeners bool) (low
 	var eps []endpoint
 	var entries []listenerEntry
 	if err == nil && listeners {
-		eps, entries, err = p.endpoints(len(x.Items()))
+		eps, entries, err = p.endpoints(len(x.Items()) + len(rxs))
 	}
 	var meta []byte
 	if err == nil {
@@ -263,12 +286,12 @@ func (p *NodePlugin) exportGroupFrozen(ctx context.Context, listeners bool) (low
 		err = fmt.Errorf("the plan is %d bytes, over %d", len(meta), lower.GroupMetaMax)
 	}
 	if err != nil {
-		err = errors.Join(err, x.Rollback())
+		err = errors.Join(err, x.Rollback(), rollbackRepos(rxs))
 		releaseEndpoints(eps, true)
 		p.unfreeze(tok)
 		return nil, err
 	}
-	return &groupExport{p: p, GroupExport: x, meta: meta, tok: tok, eps: eps, unfence: sync.OnceFunc(p.endExport)}, nil
+	return &groupExport{p: p, GroupExport: x, meta: meta, tok: tok, repos: rxs, eps: eps, unfence: sync.OnceFunc(p.endExport)}, nil
 }
 
 // endpoints duplicates the listeners that move with the group: csi.sock, when this process serves an absolute socket
@@ -326,18 +349,6 @@ func (p *NodePlugin) endpoints(transportItems int) (eps []endpoint, entries []li
 	return eps, entries, nil
 }
 
-// refuseRepos refuses a repos volume before the freeze waits for anything.
-func (p *NodePlugin) refuseRepos() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for id, v := range p.vols {
-		if v.repos != nil {
-			return fmt.Errorf("the volume %s is a repos volume", id)
-		}
-	}
-	return nil
-}
-
 // checkPlan refuses what a takeover cannot move, and a plan that its frame cannot hold, before any drain.
 func (p *NodePlugin) checkPlan() error {
 	recs, err := p.records()
@@ -389,15 +400,19 @@ type adoptedGroup struct {
 	ln *passedListener
 	// ctl holds the control listener of each workspace volume, by volume ID.
 	ctl map[string]*passedListener
+	// repos holds the adopted repos volumes.
+	repos adoptedRepos
 }
 
 func (a *adoptedGroup) Start() {
 	a.ad.Start()
+	a.repos.start()
 	ctl := map[string]ControlListener{}
 	for id, l := range a.ctl {
 		ctl[id] = ControlListener{Listener: l.ln, ID: ctlhost.FileID{Dev: l.id.dev, Ino: l.id.ino}, Instance: l.instance}
 	}
 	a.rb.Adopted(a.recs, a.atts, ctl)
+	a.p.enterRepos(a.repos)
 	if a.ln != nil {
 		a.p.mu.Lock()
 		a.p.passed = a.ln
@@ -413,7 +428,7 @@ func (a *adoptedGroup) Abandon() error {
 	for _, l := range a.ctl {
 		_ = l.ln.Close()
 	}
-	return a.ad.Abandon()
+	return errors.Join(a.ad.Abandon(), a.repos.abandon())
 }
 
 // takeEndpoints turns the listener items of the plan into the listener of csi.sock and the control listener of each
@@ -565,7 +580,11 @@ func (p *NodePlugin) requestTakeover(ctx context.Context, path, socket string, r
 		if err != nil {
 			return nil, err
 		}
+		var rms adoptedRepos
 		abandon := func() {
+			if err := rms.abandon(); err != nil {
+				p.logf("abandon the repos volumes: %v", err)
+			}
 			if ln != nil {
 				_ = ln.ln.Close()
 			}
@@ -579,6 +598,10 @@ func (p *NodePlugin) requestTakeover(ctx context.Context, path, socket string, r
 				return transport.Workspace{}, fmt.Errorf("the takeover plan has no workspace volume for %s", dir)
 			}
 			return rb.Workspace(actx, r)
+		}
+		if rms, items, err = p.adoptRepos(actx, pl.Volumes, items); err != nil {
+			abandon()
+			return nil, err
 		}
 		ad, byState, err := lt.AdoptGroup(actx, pl.Transport, items, resolve)
 		if err != nil {
@@ -598,7 +621,7 @@ func (p *NodePlugin) requestTakeover(ctx context.Context, path, socket string, r
 			abandon()
 			return nil, errors.Join(errors.New("the adopted lowers hold more volumes than the plan"), ad.Abandon())
 		}
-		return &adoptedGroup{ad: ad, rb: rb, p: p, recs: pl.Volumes, atts: atts, ln: ln, ctl: ctls}, nil
+		return &adoptedGroup{ad: ad, rb: rb, p: p, recs: pl.Volumes, atts: atts, ln: ln, ctl: ctls, repos: rms}, nil
 	}, append([]lower.GroupOption{lower.WithGroupLog(p.logf)}, opts...)...)
 	if !taken {
 		rb.Release()

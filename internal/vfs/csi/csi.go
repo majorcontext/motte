@@ -76,6 +76,8 @@ type NodePlugin struct {
 	// takeover starts at SERVING. The caller sets it only after store.CanFollow, and only for a process that asked for a
 	// takeover. Nil makes Serve own the cache at once.
 	Follow *Follow
+	// Intree serves the mount of a repos volume with the in-tree server, which a takeover needs.
+	Intree bool
 	// Attach lets the plugin serve a repos volume. Nil refuses every repos volume.
 	Attach *AttachConfig
 	// Bound runs once in Serve, when the plugin holds the endpoint and the cache and before it accepts a call: a
@@ -92,6 +94,8 @@ type NodePlugin struct {
 	vols      map[string]*volume
 	ctlOwners map[string]string
 	reposPods map[string]string
+	// adoptMount replaces the adoption of a repos mount in a test. Nil adopts with the in-tree server.
+	adoptMount adoptReposFunc
 	// owner is the token of the freeze that makes NodePublishVolume and NodeUnpublishVolume answer Aborted while a
 	// takeover moves the volumes, or 0; only the owner of the token releases it. flight counts the calls that began
 	// before the freeze, and idle is closed when the last of them ends. All of them are guarded by mu.

@@ -29,6 +29,9 @@ type rawFS struct {
 	v   *VFS
 	ttl time.Duration
 	tbl *nodeid.Table
+	// tag is the number of the tree in the high bits of every id that the bridge gives out, or 0 for a mount of one
+	// tree. A request carries the id without it.
+	tag uint64
 
 	dirs sync.Map
 
@@ -38,7 +41,8 @@ type rawFS struct {
 	nextFh     uint64
 
 	logf *nodeid.FileLog
-	rctx context.Context
+	// moved is set when a handoff built the bridge, so that the table can name directories that it never showed.
+	moved bool
 }
 
 type openFile struct {
@@ -102,42 +106,49 @@ func fctx(cancel <-chan struct{}, h *fuse.InHeader) *fuse.Context {
 	return &fuse.Context{Caller: h.Caller, Cancel: cancel}
 }
 
-func (b *rawFS) dir(slot uint64) (*dirInfo, bool) {
+func (b *rawFS) dir(ctx context.Context, slot uint64) (*dirInfo, syscall.Errno) {
 	d, ok := b.dirs.Load(slot)
 	if !ok {
-		return b.rebuildDir(slot)
+		return b.rebuildDir(ctx, slot)
 	}
-	return d.(*dirInfo), true
+	return d.(*dirInfo), 0
 }
 
 // rebuildDir finds the directory with slot again from the node table that a handoff moved: the table gives the entry
 // of the parent that the slot stands for, and the tree of the parent gives the object and the name. A bridge that no
-// handoff built has no such table, so it knows only the directories that it showed itself.
-func (b *rawFS) rebuildDir(slot uint64) (*dirInfo, bool) {
-	if b.rctx == nil || slot < 2 {
-		return nil, false
+// handoff built has no such table, so it knows only the directories that it showed itself. ESTALE means that the table
+// names no such directory; a tree that cannot be read gives the error of the read, and a later request tries again.
+func (b *rawFS) rebuildDir(ctx context.Context, slot uint64) (*dirInfo, syscall.Errno) {
+	if !b.moved || slot < 2 {
+		return nil, syscall.ESTALE
 	}
 	k, ok := b.tbl.Lookup(slot)
 	if !ok {
-		return nil, false
+		return nil, syscall.ESTALE
 	}
-	pd, ok := b.dir(k.Parent)
-	if !ok || pd.gitlink {
-		return nil, false
+	pd, errno := b.dir(ctx, k.Parent)
+	if errno != 0 {
+		return nil, errno
 	}
-	if errno := b.v.awaitTrees(b.rctx); errno != 0 {
-		return nil, false
+	if pd.gitlink {
+		return nil, syscall.ESTALE
 	}
-	t, errno := b.dirTree(b.rctx, pd)
-	if errno != 0 || t == nil || int(k.Index) >= len(t.Entries) {
-		return nil, false
+	if errno := b.v.awaitTrees(ctx); errno != 0 {
+		return nil, errno
+	}
+	t, errno := b.dirTree(ctx, pd)
+	if errno != 0 {
+		return nil, errno
+	}
+	if t == nil || int(k.Index) >= len(t.Entries) {
+		return nil, syscall.ESTALE
 	}
 	e := t.Entries[k.Index]
 	if !e.IsDir() && !e.IsGitlink() {
-		return nil, false
+		return nil, syscall.ESTALE
 	}
 	di, _ := b.dirs.LoadOrStore(slot, &dirInfo{slot: slot, sha: e.SHA, path: join(pd.path, e.Name), gitlink: !e.IsDir()})
-	return di.(*dirInfo), true
+	return di.(*dirInfo), 0
 }
 
 func (b *rawFS) dirTree(ctx context.Context, d *dirInfo) (*store.Tree, syscall.Errno) {
@@ -174,7 +185,7 @@ func (b *rawFS) issuedDir(slot uint64) (*dirInfo, bool) {
 	if d, ok := b.dirs.Load(slot); ok {
 		return d.(*dirInfo), true
 	}
-	if b.rctx == nil || slot < 2 {
+	if !b.moved || slot < 2 {
 		return nil, false
 	}
 	_, ok := b.tbl.Lookup(slot)
@@ -229,9 +240,9 @@ func (b *rawFS) resolve(ctx context.Context, id uint64) (rawNode, syscall.Errno)
 		return rawNode{}, syscall.ESTALE
 	}
 	if ref.Dir {
-		d, ok := b.dir(ref.Slot)
-		if !ok {
-			return rawNode{}, syscall.ESTALE
+		d, errno := b.dir(ctx, ref.Slot)
+		if errno != 0 {
+			return rawNode{}, errno
 		}
 		if d.slot != nodeid.RootSlot {
 			if errno := b.v.awaitTrees(ctx); errno != 0 {
@@ -244,9 +255,9 @@ func (b *rawFS) resolve(ctx context.Context, id uint64) (rawNode, syscall.Errno)
 		}
 		return rawNode{path: d.path, vw: view{isDir: true, baseTree: t}, dir: d}, 0
 	}
-	pd, ok := b.dir(ref.Parent)
-	if !ok {
-		return rawNode{}, syscall.ESTALE
+	pd, errno := b.dir(ctx, ref.Parent)
+	if errno != 0 {
+		return rawNode{}, errno
 	}
 	if errno := b.v.awaitTrees(ctx); errno != 0 {
 		return rawNode{}, errno
@@ -282,7 +293,7 @@ func (b *rawFS) child(ctx context.Context, d *dirInfo, t *store.Tree, idx int) (
 	}
 	if !vw.isDir {
 		id, err := nodeid.EntryID(d.slot, uint32(idx))
-		if err != nil {
+		if err != nil || !b.fits(id) {
 			return 0, "", view{}, syscall.EIO
 		}
 		return id, p, vw, 0
@@ -294,7 +305,7 @@ func (b *rawFS) child(ctx context.Context, d *dirInfo, t *store.Tree, idx int) (
 	di, _ := b.dirs.LoadOrStore(slot, &dirInfo{slot: slot, sha: e.SHA, path: p, gitlink: !e.IsDir()})
 	di.(*dirInfo).remember(vw.baseTree)
 	id, err := nodeid.DirID(slot)
-	if err != nil {
+	if err != nil || !b.fits(id) {
 		return 0, "", view{}, syscall.EIO
 	}
 	return id, p, vw, 0
@@ -302,7 +313,7 @@ func (b *rawFS) child(ctx context.Context, d *dirInfo, t *store.Tree, idx int) (
 
 func (b *rawFS) fillEntry(id nodeid.ID, p string, vw *view, out *fuse.EntryOut) {
 	b.v.fillAttr(p, vw, &out.Attr)
-	out.NodeId = uint64(id)
+	out.NodeId = b.tag | uint64(id)
 	out.Ino = out.Attr.Ino
 	out.Mode = out.Attr.Mode
 	out.SetAttrTimeout(b.ttl)
@@ -353,7 +364,7 @@ func (b *rawFS) GetAttr(cancel <-chan struct{}, in *fuse.GetAttrIn, out *fuse.At
 	if errno == 0 {
 		t.at(nd.path)
 		b.v.fillAttr(nd.path, &nd.vw, &out.Attr)
-		if in.NodeId == uint64(nodeid.Root) {
+		if in.NodeId == uint64(nodeid.Root) && b.tag == 0 {
 			out.Ino = 0
 		}
 		out.SetTimeout(b.ttl)

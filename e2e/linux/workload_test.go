@@ -123,13 +123,14 @@ func checkBig(f *os.File, chunk int) error {
 
 // workloadMain is the pod of a test: a process of the node mount namespace that holds descriptors on lower files, appends
 // a counter to a file of the volume without a pause, and rereads a lower file with its page cache dropped and looks up
-// lower names that it has not seen, so that FUSE requests are in flight while the plugin of the node is replaced. The
+// lower names that it has not seen, in the workspace volume and in a repos volume, so that FUSE requests are in flight while the plugin of the node is replaced. The
 // test drives it with one command for each line of stdin.
 func workloadMain() {
 	dir, ctl := os.Getenv(workloadEnv), os.Getenv(workloadEnv+"_CTL")
 	var (
 		mu               sync.Mutex
 		lower, big, ctrf *os.File
+		rep              reposHold
 		wr, rd           opStats
 		stop             = make(chan struct{})
 		done             = make(chan struct{}, 2)
@@ -160,7 +161,7 @@ func workloadMain() {
 		return err
 	}
 	readStep := func(i int) error {
-		if err := checkBig(big, i%2); err != nil {
+		if err := errors.Join(checkBig(big, i%2), checkBig(rep.big, i%2)); err != nil {
 			return err
 		}
 		if i < lookupNames {
@@ -184,6 +185,14 @@ func workloadMain() {
 		cmd, arg, _ := strings.Cut(sc.Text(), " ")
 		var err error
 		switch cmd {
+		case "repos":
+			if err = rep.open(arg); err == nil {
+				reply(workloadReply{})
+			}
+		case "held":
+			if err = rep.check(arg); err == nil {
+				reply(workloadReply{})
+			}
 		case "open":
 			if lower, err = os.Open(dir + "/hello.txt"); err != nil {
 				break
@@ -213,6 +222,11 @@ func workloadMain() {
 		case "second":
 			var b []byte
 			if b, err = os.ReadFile(dir + "/" + arg); err == nil {
+				reply(workloadReply{Data: string(b)})
+			}
+		case "cat":
+			var b []byte
+			if b, err = os.ReadFile(arg); err == nil {
 				reply(workloadReply{Data: string(b)})
 			}
 		case "progress":
@@ -250,7 +264,7 @@ func workloadMain() {
 			}
 			reply(stats(false))
 		case "close":
-			err = errors.Join(lower.Close(), big.Close(), ctrf.Close())
+			err = errors.Join(lower.Close(), big.Close(), ctrf.Close(), rep.close())
 			if err == nil {
 				reply(workloadReply{})
 			}

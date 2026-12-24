@@ -153,12 +153,16 @@ func (b *rawFS) snapshot(prof fuse.Profile) (*handoffState, error) {
 	s := &handoffState{Key: h.Key, Base: h.Base, Records: uint64(b.tbl.Len()), End: uint64(b.logf.Position()), Profile: prof}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.handles(s)
+	return s, nil
+}
+
+func (b *rawFS) handles(s *handoffState) {
 	s.NextFh = b.nextFh
 	for fh, f := range b.files {
 		s.Files = append(s.Files, handoffFile{Fh: fh, ID: f.id})
 	}
 	sort.Slice(s.Files, func(i, j int) bool { return s.Files[i].Fh < s.Files[j].Fh })
-	return s, nil
 }
 
 // PreReplay is a node log that a process replayed before the handoff, so that adoption replays only the records after
@@ -211,10 +215,23 @@ func adoptNodeLogCtx(ctx context.Context, f *os.File, s *handoffState, pre *PreR
 	return l, t, nil
 }
 
-// restore makes the bridge continue the one that s was made from. tbl and log come from adoptNodeLog. ctx must outlive
-// the service, because the directories that the table names are found again from their trees when a request first uses
-// them.
-func (b *rawFS) restore(ctx context.Context, s *handoffState, tbl *nodeid.Table, log *nodeid.FileLog) error {
+// restore makes the bridge continue the one that s was made from. tbl and log come from adoptNodeLog. The
+// directories that the table names are found again from their trees when a request first uses them.
+func (b *rawFS) restore(s *handoffState, tbl *nodeid.Table, log *nodeid.FileLog) error {
+	if err := s.checkFiles(tbl); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tbl, b.logf, b.moved, b.nextFh = tbl, log, true, s.NextFh
+	b.files = make(map[uint64]*openFile, len(s.Files))
+	for _, f := range s.Files {
+		b.files[f.Fh] = &openFile{id: f.ID, restored: true}
+	}
+	return nil
+}
+
+func (s *handoffState) checkFiles(tbl *nodeid.Table) error {
 	limit := uint64(tbl.Len()) + 1
 	seen := make(map[uint64]bool, len(s.Files))
 	for _, f := range s.Files {
@@ -230,13 +247,6 @@ func (b *rawFS) restore(ctx context.Context, s *handoffState, tbl *nodeid.Table,
 		if err != nil || slot > limit || f.Fh == 0 || f.Fh > s.NextFh {
 			return fmt.Errorf("%w: handle %d names node %d", ErrHandoffState, f.Fh, f.ID)
 		}
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.tbl, b.logf, b.rctx, b.nextFh = tbl, log, ctx, s.NextFh
-	b.files = make(map[uint64]*openFile, len(s.Files))
-	for _, f := range s.Files {
-		b.files[f.Fh] = &openFile{id: f.ID, restored: true}
 	}
 	return nil
 }

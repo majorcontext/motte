@@ -9,14 +9,17 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 	"go.majorcontext.com/motte/internal/vfs/merged"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/transport"
@@ -570,7 +573,8 @@ func NewWorkspaceFetching(t *testing.T, leaves map[string]string, fetch func(git
 	var encode func(d *dirNode) gitpack.SHA
 	encode = func(d *dirNode) gitpack.SHA {
 		var es []store.Entry
-		for name, k := range d.kids {
+		for _, name := range slices.Sorted(maps.Keys(d.kids)) {
+			k := d.kids[name]
 			if k.leaf != nil {
 				es = append(es, *k.leaf)
 				continue
@@ -586,4 +590,16 @@ func NewWorkspaceFetching(t *testing.T, leaves map[string]string, fetch func(git
 	ms.root = encode(root)
 	state := t.TempDir()
 	return transport.Workspace{Cache: c, Base: gitpack.Hash(gitpack.Commit, []byte("commit")), StateDir: filepath.Join(state, "vol"), Target: filepath.Join(state, "target"), UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), Telemetry: capturedTelemetry(t)}
+}
+
+// ReadSomeNames reads the next few names of an open directory with one small getdents call, so nothing but the kernel
+// remembers how far the listing got. It returns no name at the end.
+func ReadSomeNames(dir *os.File) ([]string, error) {
+	buf := make([]byte, 512)
+	var n int
+	if err := eintr.Do(func() (err error) { n, err = syscall.ReadDirent(int(dir.Fd()), buf); return err }); err != nil {
+		return nil, err
+	}
+	_, _, names := syscall.ParseDirent(buf[:n], -1, nil)
+	return names, nil
 }

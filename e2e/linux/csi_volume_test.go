@@ -67,7 +67,7 @@ func (r *csiRig) nodeNamespace(t *testing.T) {
 
 // controlPlane starts a server with the workspace w1 at epoch 1 and one commit, and points the plugin at it. It returns the commit.
 // The commit holds a small lower file, a lower file of four chunks that no step reads whole, one more small file for each takeover
-// that is first read after it, and names that only the reader of the workload looks up.
+// that is first read after it, a directory for the holder of a repos volume, and names that only the reader of the workload looks up.
 func (r *csiRig) controlPlane(t *testing.T) string {
 	t.Helper()
 	srv := testserver.Start(t)
@@ -87,6 +87,12 @@ func (r *csiRig) controlPlane(t *testing.T) string {
 	for i := range lookupNames {
 		file(fmt.Sprintf("r%03d", i), []byte("x"))
 	}
+	var sub []store.Entry
+	for i := range reposDirFiles {
+		n := fmt.Sprintf("s%03d", i)
+		sub = append(sub, store.Entry{Name: n, Mode: 0o100644, SHA: put(t, &objs, gitpack.Blob, []byte(n))})
+	}
+	entries = append(entries, store.Entry{Name: "sub", Mode: 0o40000, SHA: put(t, &objs, gitpack.Tree, store.EncodeTree(sub))})
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	root := put(t, &objs, gitpack.Tree, store.EncodeTree(entries))
 	commit := put(t, &objs, gitpack.Commit, []byte(fmt.Sprintf("tree %s\nauthor a <a@x> 1700000000 +0000\ncommitter a <a@x> 1700000000 +0000\n\nm\n", root)))
@@ -113,12 +119,13 @@ func podAttrs(attrs map[string]string) map[string]string {
 	return attrs
 }
 
-// Gate item 3, the published volume: a workspace volume and its control volume are taken over twice while a workload holds
-// descriptors on lower files, drops its page cache before every read of a lower file, reads a range and a file that it
+// Gate item 3, the published volume: a workspace volume, its control volume and the repos volume of the same pod are taken
+// over twice while a workload holds descriptors on lower files and, in the repos volume, a partly read directory and its
+// current directory, drops its page cache before every read of a lower file, reads a range and a file that it
 // never read before, looks up lower names it has not seen, and appends to an upper file, all without a pause. The loops
 // stress both takeovers and make FUSE requests likely to be in flight during GO and the exit of the old plugin; the test
 // does not prove that a request is pending at the exact moment of GO, and the gaps it prints are observations. The test
-// fails when a descriptor is lost, an operation errs, the lower content is wrong, a write is lost, the control instance
+// fails when a descriptor is lost, a repository is attached twice, an operation errs, the lower content is wrong, a write is lost, the control instance
 // changes, a loop makes no progress in the window of a takeover, or the unpublish of the last plugin leaves a mount or a
 // state directory of the first one.
 func TestAPublishedVolumeSurvivesTwoTakeoversWithItsOpenDescriptorItsWritesAndItsControlInstance(t *testing.T) {
@@ -126,12 +133,15 @@ func TestAPublishedVolumeSurvivesTwoTakeoversWithItsOpenDescriptorItsWritesAndIt
 	r, bin := newCSIRig(t), newVFSD(t)
 	r.nodeNamespace(t)
 	commit := r.controlPlane(t)
-	ws, ctl := filepath.Join(r.dir, "pod", "ws"), filepath.Join(r.dir, "pod", "ctl")
+	plane := r.attachPlane(t, commit)
+	flags := []string{"-fuse-intree", "-takeover", "-attach-key-file", plane.keyFile}
+	ws, ctl, reps := filepath.Join(r.dir, "pod", "ws"), filepath.Join(r.dir, "pod", "ctl"), filepath.Join(r.dir, "pod", "repos")
 	mustf(t, os.MkdirAll(filepath.Dir(ws), 0o700), "pod dir")
 
-	first := r.start(t, "the first plugin", bin, "-fuse-intree", "-takeover")
+	first := r.start(t, "the first plugin", bin, flags...)
 	first.mustLog(t, answers)
 	node := r.node(t)
+	mustf(t, publishRepos(t, node, plane, "vr", reps, podUID), "publish the repos volume\n%s", first.dump())
 	_, err := node.NodePublishVolume(rpcCtx(t), &csi.NodePublishVolumeRequest{VolumeId: "vc", TargetPath: ctl, VolumeContext: podAttrs(volume.CtlAttributes("w1"))})
 	mustf(t, err, "publish the control volume\n%s", first.dump())
 	pub := volume.Publication{Workspace: "w1", Epoch: 1, Repo: volRepo, Commit: commit, Runtime: "e2e"}
@@ -144,6 +154,7 @@ func TestAPublishedVolumeSurvivesTwoTakeoversWithItsOpenDescriptorItsWritesAndIt
 	}
 
 	pod := startWorkload(t, r.ns, ws, ctl)
+	pod.call("repos " + reps + "/acme/held")
 	pod.call("open")
 	if got := pod.call("lower").Data; got != "base\n" {
 		t.Fatalf("the lower file reads %q before any takeover", got)
@@ -153,8 +164,8 @@ func TestAPublishedVolumeSurvivesTwoTakeoversWithItsOpenDescriptorItsWritesAndIt
 	if instance == "" {
 		t.Fatal("the control socket answered no instance")
 	}
-	if m := pod.call("mounts " + r.dir + "/").Mounts; !slices.Contains(m, ws) || !slices.Contains(m, ctl) {
-		t.Fatalf("the node namespace shows the mounts %v, want %s and %s", m, ws, ctl)
+	if m := pod.call("mounts " + r.dir + "/").Mounts; !slices.Contains(m, ws) || !slices.Contains(m, ctl) || !slices.Contains(m, reps) {
+		t.Fatalf("the node namespace shows the mounts %v, want %s, %s and %s", m, ws, ctl, reps)
 	}
 
 	pod.call("mark")
@@ -164,9 +175,10 @@ func TestAPublishedVolumeSurvivesTwoTakeoversWithItsOpenDescriptorItsWritesAndIt
 	for hop := 1; hop <= 2; hop++ {
 		name := []string{"", "the second plugin", "the third plugin"}[hop]
 		pod.call("mark")
-		next := r.start(t, name, bin, "-fuse-intree", "-takeover")
+		next := r.start(t, name, bin, flags...)
 		prev.mustEnd(t)
 		prev.mustExitWith(t, 0)
+		pod.call(fmt.Sprintf("held s%03d", hop))
 		next.mustLog(t, answers)
 		next.mustLog(t, "the node cache is promoted")
 		pod.call("progress")
@@ -184,6 +196,10 @@ func TestAPublishedVolumeSurvivesTwoTakeoversWithItsOpenDescriptorItsWritesAndIt
 		if got := pod.call("second " + second).Data; got != second+"\n" {
 			t.Fatalf("takeover %d: the lower file %s, read first after the takeover, reads %q", hop, second, got)
 		}
+		fresh := fmt.Sprintf("acme/new%d", hop)
+		if b := pod.call("cat " + reps + "/" + fresh + "/hello.txt").Data; b != "base\n" || plane.count(fresh) != 1 {
+			t.Fatalf("takeover %d: the repository %s, attached after it, reads %q after %d requests", hop, fresh, b, plane.count(fresh))
+		}
 		if got := pod.call("instance").Instance; got != instance {
 			t.Fatalf("takeover %d: the control instance is %q, was %q", hop, got, instance)
 		}
@@ -199,15 +215,26 @@ func TestAPublishedVolumeSurvivesTwoTakeoversWithItsOpenDescriptorItsWritesAndIt
 		t.Fatalf("the file of the writer holds %d lines for %d writes, first bad: %q", v.Lines, end.Writes, v.Bad)
 	}
 	pod.call("close")
+	for _, name := range []string{"acme/held", "acme/new1"} {
+		if n := plane.count(name); n != 1 {
+			t.Fatalf("the control plane was asked %d times for %s, want once over every plugin", n, name)
+		}
+	}
 
 	node = r.node(t)
-	for _, u := range []struct{ id, target string }{{"vw", ws}, {"vc", ctl}} {
+	if err := publishRepos(t, node, plane, "vr2", reps+"2", podUID); err == nil {
+		t.Fatal("the last plugin gave the pod a second repos volume, so the claim of the first was lost")
+	}
+	for _, u := range []struct{ id, target string }{{"vw", ws}, {"vc", ctl}, {"vr", reps}} {
 		_, err = node.NodeUnpublishVolume(rpcCtx(t), &csi.NodeUnpublishVolumeRequest{VolumeId: u.id, TargetPath: u.target})
 		mustf(t, err, "unpublish %s in the plugin that took over\n%s", u.id, prev.dump())
 	}
 	if m := pod.call("mounts " + r.dir + "/").Mounts; len(m) != 0 {
-		t.Fatalf("the node namespace still shows the mounts %v after both unpublishes", m)
+		t.Fatalf("the node namespace still shows the mounts %v after the unpublishes", m)
 	}
+	mustf(t, publishRepos(t, node, plane, "vr2", reps+"2", podUID), "publish a repos volume for the pod after the claim ended\n%s", prev.dump())
+	_, err = node.NodeUnpublishVolume(rpcCtx(t), &csi.NodeUnpublishVolumeRequest{VolumeId: "vr2", TargetPath: reps + "2"})
+	mustf(t, err, "unpublish the second repos volume")
 	for _, id := range []string{"vw", "vc"} {
 		if _, err := os.Lstat(filepath.Join(r.state, "vol", id)); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("the state directory of %s after the unpublish: %v, want it gone", id, err)

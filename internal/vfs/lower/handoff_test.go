@@ -111,7 +111,7 @@ func TestAHandoffMovesTheBridgeOverASocketpair(t *testing.T) {
 		t.Fatal(err)
 	}
 	nb := newRawFS(rt.open(t, ""), time.Hour, nil)
-	if err := nb.restore(t.Context(), ns, tbl, l); err != nil {
+	if err := nb.restore(ns, tbl, l); err != nil {
 		t.Fatal(err)
 	}
 	nw := &side{name: "new", fs: nb, ids: map[string]uint64{"": 1}}
@@ -255,11 +255,11 @@ func TestAHandoffStateWithTwoFilesOnOneHandleIsRefused(t *testing.T) {
 	id := old.ids["README"]
 	s.Files = []handoffFile{{Fh: 2, ID: id}, {Fh: 3, ID: id}}
 	nb := newRawFS(rt.open(t, ""), time.Hour, nil)
-	if err := nb.restore(t.Context(), s, nodeid.NewTable(nil), nil); err != nil {
+	if err := nb.restore(s, nodeid.NewTable(nil), nil); err != nil {
 		t.Fatalf("restore with distinct handles returned %v", err)
 	}
 	s.Files[1].Fh = 2
-	if err := nb.restore(t.Context(), s, nodeid.NewTable(nil), nil); !errors.Is(err, ErrHandoffState) {
+	if err := nb.restore(s, nodeid.NewTable(nil), nil); !errors.Is(err, ErrHandoffState) {
 		t.Fatalf("restore with a handle twice returned %v, want ErrHandoffState", err)
 	}
 }

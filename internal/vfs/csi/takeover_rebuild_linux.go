@@ -59,10 +59,13 @@ func (p *NodePlugin) NewRebuilder() Rebuilder {
 // directory: a direct child of the control root with a 32-digit hexadecimal name, a directory and no symbolic link. A
 // workspace record also needs attributes that parse as a publication and an epoch of 1 or more. A control record needs
 // exactly the control attributes of a valid workspace, and the visible mount at its target must be a bind of its control directory (the same device and the root that the directory has in its file system). Control volumes may share the
-// directory of a workspace volume.
+// directory of a workspace volume. A repos record needs what checkRepos asks.
 func (r *planRebuilder) Check(rec VolumeRecord) error {
 	if rec.Target == "" || !filepath.IsAbs(rec.Target) {
 		return fmt.Errorf("the volume %s has the target %q", rec.ID, rec.Target)
+	}
+	if rec.Repos {
+		return r.p.checkRepos(rec)
 	}
 	if rec.CtlDir != filepath.Join(r.p.StateDir, "ctl", filepath.Base(rec.CtlDir)) || !ctlDirName.MatchString(filepath.Base(rec.CtlDir)) {
 		return fmt.Errorf("the volume %s has the control directory %q", rec.ID, rec.CtlDir)
@@ -155,6 +158,9 @@ func (r *planRebuilder) Adopted(recs []VolumeRecord, atts map[string]transport.A
 		p.ctlOwners = map[string]string{}
 	}
 	for _, rec := range recs {
+		if rec.Repos {
+			continue
+		}
 		vr := &volumeRecord{target: rec.Target, ctlDir: rec.CtlDir}
 		if !rec.Workspace {
 			vr.attrs = volattr.CtlAttributes(rec.Attrs["workspace"])
