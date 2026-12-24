@@ -17,14 +17,16 @@ import (
 
 type lateLayers struct {
 	bucket.Store
-	wait  time.Duration
+	wait time.Duration
+	// stuck names the files whose first records never arrive. The directory at the end of a file does arrive: its load
+	// is shared and has a time limit of its own, which would race with the budget of a later step.
 	stuck atomic.Pointer[string]
 	reads atomic.Int64
 }
 
 func (b *lateLayers) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
 	b.reads.Add(1)
-	if s := b.stuck.Load(); s != nil && strings.Contains(key, *s) {
+	if s := b.stuck.Load(); s != nil && off == 0 && strings.Contains(key, *s) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
