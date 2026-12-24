@@ -152,6 +152,8 @@ func (s *Service) Forget(repo Repo, workspaces []string) {
 		}
 		delete(s.pruned, p+"/walks")
 		delete(s.pruned, p+"/trees")
+		delete(s.pruneNext, p+"/walks")
+		delete(s.pruneNext, p+"/trees")
 		s.mu.Unlock()
 	}
 	s.stats.mu.Unlock()

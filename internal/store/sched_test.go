@@ -902,6 +902,41 @@ func TestAPruneWhoseHeaderReadPassesTheBudgetStillMovesPastTheNameAndDeletesNoth
 	}
 }
 
+type keptLists struct {
+	bucket.Store
+	clock *quartz.Mock
+	n     atomic.Int64
+}
+
+func (b *keptLists) List(ctx context.Context, prefix, after string, limit int) ([]string, error) {
+	if strings.HasSuffix(prefix, "/walks/") || strings.HasSuffix(prefix, "/trees/") {
+		b.n.Add(1)
+		b.clock.Advance(time.Second).MustWait(ctx)
+	}
+	return b.Store.List(ctx, prefix, after, limit)
+}
+
+func TestMaintenanceReadsTheKeptObjectsAgainOnlyAnHourAfterACompletePrune(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	lists := &keptLists{Store: w.spy, clock: w.clock}
+	svc := store.New(lists, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
+	pass := func(want int64) {
+		t.Helper()
+		if _, err := svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err != nil {
+			t.Fatal(err)
+		}
+		if got := lists.n.Load(); got != want {
+			t.Fatalf("%d lists of kept objects, want %d", got, want)
+		}
+	}
+	pass(2)
+	w.clock.Advance(time.Hour - 2*time.Second).MustWait(t.Context())
+	pass(2)
+	w.clock.Advance(2 * time.Second).MustWait(t.Context())
+	pass(4)
+}
+
 type slowOps struct {
 	bucket.Store
 	clock         quartz.Clock

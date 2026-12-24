@@ -163,7 +163,7 @@ func (s *Service) pruneAfterKeep(ctx context.Context, repo Repo, kind string) {
 	due := !seen || s.preKept[name] == 0
 	s.preMu.Unlock()
 	if due {
-		s.pruneKept(ctx, repo, kind, kindHeader[kind].len, kindHeader[kind].at)
+		s.pruneKept(ctx, repo, kind, kindHeader[kind].len, kindHeader[kind].at, false)
 	}
 }
 

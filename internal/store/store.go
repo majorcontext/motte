@@ -208,6 +208,7 @@ type Service struct {
 	pruned     map[string]pruneResume
 	pruneGen   map[string]uint64
 	pruning    map[string]bool
+	pruneNext  map[string]time.Time
 	wmu        sync.Mutex
 	wgen       uint64
 	preMu      sync.Mutex

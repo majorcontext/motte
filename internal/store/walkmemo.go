@@ -33,6 +33,7 @@ const (
 	walkPrunePages    = 10
 	walkPruneRepos    = 1024
 	walkMemoAge       = 7 * 24 * time.Hour
+	keptPruneWait     = time.Hour
 )
 
 // The reasons that a walk stopped.
@@ -340,11 +341,13 @@ func (s *Service) dropWalk(ctx context.Context, name string) (removed, retry boo
 	return removed, false
 }
 
-// pruneWalks deletes the kept walks of the repository that are older than walkMemoAge, and the oldest ones beyond
-// walkMemoMax. A failure is logged and the next pass tries again: the kept walks are an optimisation.
+// pruneWalks deletes the kept walks and tree indexes of the repository that are older than walkMemoAge, and the oldest
+// ones beyond walkMemoMax. A failure is logged and the next pass tries again: the kept objects are an optimisation. A
+// complete cycle reads the header of every kept object, so the next one waits for keptPruneWait.
 func (s *Service) pruneWalks(ctx context.Context, repo Repo) {
-	s.pruneKept(ctx, repo, "walks", walkHeader, func(b []byte) (time.Time, bool) { at, _, ok := walkHead(b); return at, ok })
-	s.pruneKept(ctx, repo, "trees", treeindex.HeaderLen, treeHead)
+	for _, dir := range []string{"walks", "trees"} {
+		s.pruneKept(ctx, repo, dir, kindHeader[dir].len, kindHeader[dir].at, true)
+	}
 }
 
 func treeHead(b []byte) (time.Time, bool) {
@@ -365,7 +368,7 @@ type pruneResume struct {
 	cutAt   string
 }
 
-func (s *Service) pruneKept(ctx context.Context, repo Repo, dir string, headLen int, headAt func([]byte) (time.Time, bool)) {
+func (s *Service) pruneKept(ctx context.Context, repo Repo, dir string, headLen int, headAt func([]byte) (time.Time, bool), wait bool) {
 	prefix, err := repoPrefix(repo)
 	if err != nil {
 		return
@@ -373,16 +376,17 @@ func (s *Service) pruneKept(ctx context.Context, repo Repo, dir string, headLen 
 	cursor := prefix + "/" + dir
 	now := s.clk.Now()
 	s.mu.Lock()
-	if s.pruning[cursor] {
+	resume, resuming := s.pruned[cursor]
+	if s.pruning[cursor] || wait && !resuming && now.Before(s.pruneNext[cursor]) {
 		s.mu.Unlock()
 		return
 	}
 	if s.pruning == nil {
-		s.pruning, s.pruneGen = map[string]bool{}, map[string]uint64{}
+		s.pruning, s.pruneGen, s.pruneNext = map[string]bool{}, map[string]uint64{}, map[string]time.Time{}
 	}
 	s.pruning[cursor] = true
-	resume := s.pruned[cursor]
 	delete(s.pruned, cursor)
+	delete(s.pruneNext, cursor)
 	gen := s.pruneGen[cursor]
 	s.mu.Unlock()
 	defer func() {
@@ -484,6 +488,9 @@ func (s *Service) pruneKept(ctx context.Context, repo Repo, dir string, headLen 
 					s.stats.keptCycle = map[string]int{}
 				}
 				s.stats.keptCycle[cursor] = st.seen
+				if len(s.pruneNext) < walkPruneRepos {
+					s.pruneNext[cursor] = s.clk.Now().Add(keptPruneWait)
+				}
 			}
 			s.mu.Unlock()
 			s.stats.mu.Unlock()
