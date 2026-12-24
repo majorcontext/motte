@@ -167,8 +167,9 @@ count e2e/macos servers 2
 count e2e/macos processes 16
 # The test of e2e/linux mounts one motte-vfsd and runs jj four times; it builds motte-vfsd when no binary is given.
 # The smoke test of a fresh start adds one server and one daemon. Its limit of 20 s is above the 10 s default because the first test of the package that needs motte-vfsd builds it, and the others wait for that one build. The rollback, sweep and shared-directory tests add three servers and seven processes: three daemons, two and two, and the shared-directory test reuses the store of its sibling. The takeover tests add three servers and nine processes: one server for each test, and one build of motte-vfsd shared by the tests, three daemons in each of two tests and two in the third.
-count e2e/linux servers 9
+count e2e/linux servers 10
 # The test of the published volume adds one server, the control plane of its plugins, and five processes: the holder of the node namespace, three plugins and the workload. The compat run counted 58 processes; the limit leaves the margin of three that the limit had.
 # The plugin tests add five processes: three plugins in one test and two in the other. The CSI cases add the plugins of the held cases, the third starters, the registrars and the clone and the builds of the registrar, motte-vfsd with the tag e2ehook and go: the compat run counted 53.
 # The test of the registrar move adds six: two plugins, the registrar of the old pod twice, the one of the way back, and the standalone one.
-count e2e/linux processes 67
+# The test of a FUSE server that ends under its mount adds one server, the control plane, and three processes: the holder of the node namespace and two plugins.
+count e2e/linux processes 70

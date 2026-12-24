@@ -138,7 +138,7 @@ func runCSI(ctx context.Context, args []string) error {
 			}
 		}
 	}
-	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, Spans: spanCounts, Hist: histFigures}).Run(ctx)
+	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, LostServers: lower.LostServers, Spans: spanCounts, Hist: histFigures}).Run(ctx)
 	env := csiStartEnv{
 		canFollow: store.CanFollow,
 		prove: func() *store.OwnerProof {

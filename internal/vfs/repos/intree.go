@@ -28,6 +28,7 @@ func (f *FS) MountIntree(ctx context.Context, target string) (*Mount, error) {
 	if err != nil {
 		return nil, err
 	}
+	in.Watch(f.cfg.Telemetry)
 	return &Mount{f, in}, nil
 }
 
@@ -48,7 +49,10 @@ func Adopt(ctx context.Context, cfg Config, target string, dev *os.File, state [
 	return nil, nil, err
 }
 
-func (m *Mount) Start() { m.in.Start() }
+func (m *Mount) Start() {
+	m.in.Start()
+	m.in.Watch(m.f.cfg.Telemetry)
+}
 
 func (m *Mount) Abandon() error { return m.in.Abandon() }
 

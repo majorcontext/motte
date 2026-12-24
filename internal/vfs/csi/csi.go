@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -213,7 +214,7 @@ func (p *NodePlugin) checkNamespace(attrs map[string]string) error {
 		return status.Errorf(codes.InvalidArgument, "the publish request names no pod namespace (%s); the CSIDriver needs podInfoOnMount", volattr.PodNamespaceAttr)
 	}
 	if !slices.Contains(p.AllowedNamespaces, ns) {
-		return status.Errorf(codes.PermissionDenied, "pods of the namespace %q may not publish a workspace volume", ns)
+		return status.Error(codes.PermissionDenied, "the plugin does not allow the namespace of the pod to publish a volume")
 	}
 	return nil
 }
@@ -438,30 +439,34 @@ func (p *NodePlugin) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	}
 	defer p.leaveCall()
 	if err := p.checkNamespace(req.VolumeContext); err != nil {
-		return nil, err
+		return p.refusePublish(ctx, req, err)
 	}
 	if req.VolumeId == "" || req.TargetPath == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume id and target path are required")
+		return p.refusePublish(ctx, req, status.Error(codes.InvalidArgument, "volume id and target path are required"))
 	}
 	if u := volattr.UnknownAttributes(req.VolumeContext); len(u) != 0 {
-		return nil, status.Errorf(codes.FailedPrecondition, "this build does not know the volume attributes %q", u)
+		return p.refusePublish(ctx, req, status.Errorf(codes.FailedPrecondition, "this build does not know the volume attributes %q", u))
 	}
 	if volattr.IsCtl(req.VolumeContext) {
-		return p.publishCtl(req)
+		resp, err := p.publishCtl(req)
+		if err != nil {
+			return p.refusePublish(ctx, req, err)
+		}
+		return resp, nil
 	}
 	if volattr.IsRepos(req.VolumeContext) {
 		return p.publishRepos(ctx, req)
 	}
 	pub, err := volattr.ParsePublication(req.VolumeContext)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return p.refusePublish(ctx, req, status.Error(codes.InvalidArgument, err.Error()))
 	}
 	tel := p.telemetry(req.VolumeId, pub)
 	ctx, span := tel.Start(ctx, "NodePublishVolume", attribute.String("component", "csi"))
 	var perr error
 	defer func() {
 		if perr != nil {
-			tel.LogError(ctx, "NodePublishVolume failed", perr)
+			logPublishFailure(ctx, tel, req, perr)
 		}
 		telemetry.Finish(span, perr)
 	}()
@@ -484,6 +489,31 @@ func (p *NodePlugin) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	}
 	p.vols[req.VolumeId] = vol
 	return &csi.NodePublishVolumeResponse{}, nil
+}
+
+// refusePublish logs and returns a failure of a publish that has no telemetry of its own.
+func (p *NodePlugin) refusePublish(ctx context.Context, req *csi.NodePublishVolumeRequest, err error) (*csi.NodePublishVolumeResponse, error) {
+	corr := telemetry.Correlation{MountID: req.VolumeId, Mode: "mount", Node: p.NodeID}
+	switch {
+	case volattr.IsCtl(req.VolumeContext):
+		corr.Mode = "ctl"
+	case volattr.IsRepos(req.VolumeContext):
+		corr.Mode = "repos"
+	}
+	if ws := req.VolumeContext["workspace"]; volattr.ValidWorkspace(ws) {
+		corr.WorkspaceID = ws
+	}
+	logPublishFailure(ctx, telemetry.Telemetry{Logger: p.Logger, Corr: corr}, req, err)
+	return nil, err
+}
+
+// logPublishFailure names the attributes of the volume and never their values, because a pod can put anything there.
+func logPublishFailure(ctx context.Context, tel telemetry.Telemetry, req *csi.NodePublishVolumeRequest, err error) {
+	attrs := []any{slog.Any("attributes", slices.Sorted(maps.Keys(req.VolumeContext)))}
+	if uid := req.VolumeContext[volattr.PodUIDAttr]; uid != "" {
+		attrs = append(attrs, slog.String("pod_uid", uid))
+	}
+	tel.LogError(ctx, "NodePublishVolume failed", err, attrs...)
 }
 
 // reservePublish marks the volume as being published. It reports done when the volume is already served, and fails

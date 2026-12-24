@@ -47,22 +47,22 @@ type reposMount struct {
 
 func (p *NodePlugin) publishRepos(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
 	if p.Attach == nil {
-		return nil, status.Error(codes.FailedPrecondition, "the plugin has no attach key, so it serves no repos volume")
+		return p.refusePublish(ctx, req, status.Error(codes.FailedPrecondition, "the plugin has no attach key, so it serves no repos volume"))
 	}
 	rv, err := volattr.ParseRepos(req.VolumeContext)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return p.refusePublish(ctx, req, status.Error(codes.InvalidArgument, err.Error()))
 	}
 	pod := req.VolumeContext[volattr.PodUIDAttr]
 	if pod == "" {
-		return nil, status.Error(codes.InvalidArgument, "a repos volume needs the pod UID from podInfoOnMount")
+		return p.refusePublish(ctx, req, status.Error(codes.InvalidArgument, "a repos volume needs the pod UID from podInfoOnMount"))
 	}
 	tel := p.reposTelemetry(req.VolumeId, rv)
 	ctx, span := tel.Start(ctx, "NodePublishVolume", attribute.String("component", "csi"), attribute.String("kind", "repos"))
 	var perr error
 	defer func() {
 		if perr != nil {
-			tel.LogError(ctx, "NodePublishVolume failed", perr)
+			logPublishFailure(ctx, tel, req, perr)
 		}
 		telemetry.Finish(span, perr)
 	}()
