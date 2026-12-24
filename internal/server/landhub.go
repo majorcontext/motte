@@ -50,6 +50,7 @@ func (h *landHub) Close() {
 // Call it after the server stops taking requests and before the metadata store closes.
 func (s *Server) Close() {
 	s.hub.Close()
+	s.homes.close()
 	s.objects.StopKept()
 	s.objects.WaitKept()
 	s.objects.StopLoads()

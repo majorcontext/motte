@@ -37,6 +37,8 @@ var (
 	ErrInvalidBody        = errors.New("motte: invalid body")
 	ErrBusy               = errors.New("motte: busy")
 	ErrHomeElsewhere      = errors.New("motte: the home of the repository is another server")
+	ErrHomeCopying        = errors.New("motte: the commit is on its way from the home of the repository")
+	ErrHomeUnavailable    = errors.New("motte: the home of the repository gave no answer")
 	ErrHistoryIncomplete  = errors.New("motte: history incomplete")
 	ErrHistoryTooLarge    = errors.New("motte: history query too large")
 	ErrHistoryTimeout     = errors.New("motte: history query timeout")
@@ -80,6 +82,8 @@ var sentinels = map[api.Code]error{
 	api.CodeInvalidBody:        ErrInvalidBody,
 	api.CodeBusy:               ErrBusy,
 	api.CodeHomeElsewhere:      ErrHomeElsewhere,
+	api.CodeHomeCopying:        ErrHomeCopying,
+	api.CodeHomeUnavailable:    ErrHomeUnavailable,
 	api.CodeHistoryIncomplete:  ErrHistoryIncomplete,
 	api.CodeHistoryTooLarge:    ErrHistoryTooLarge,
 	api.CodeHistoryTimeout:     ErrHistoryTimeout,

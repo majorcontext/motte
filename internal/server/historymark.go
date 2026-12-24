@@ -23,6 +23,9 @@ func (s *Server) getHistoryMark(w http.ResponseWriter, r *http.Request, c call) 
 // setHistoryMark moves the history mark to a commit that the store holds and proves to descend from the stored mark,
 // so the mark never moves back. That the store holds the history of the commit is the attestation of the importer.
 func (s *Server) setHistoryMark(w http.ResponseWriter, r *http.Request, c call) error {
+	if err := c.ownsRefs(); err != nil {
+		return err
+	}
 	var req api.HistoryMarkRequest
 	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err

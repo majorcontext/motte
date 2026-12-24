@@ -16,7 +16,7 @@ To roll back: stop the callers that send `on_behalf` or use registered keys, and
 
 ## Repository homes: upgrade and rollback
 
-A repository can have its home, the server that owns its refs, on another motte server (`docs/architecture.md`, section Home of a repository). In this release a server only records the home and refuses the refs, the lands and the git routes of such a repository. It does not call the home yet.
+A repository can have its home, the server that owns its refs, on another motte server (`docs/architecture.md`, section Home of a repository). In this release a server only records the home and refuses the refs, the lands and the git routes of such a repository. It does not read from the home yet: the reads exist (section Reads from the home), and no option turns them on.
 
 To upgrade: replace every replica first. Then set `MOTTE_HOMES`, and only then create the first repository with a home:
 

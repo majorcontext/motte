@@ -43,6 +43,8 @@ const (
 	CodeInvalidBody        Code = "invalid_body"
 	CodeBusy               Code = "vcs_busy"
 	CodeHomeElsewhere      Code = "vcs_home_elsewhere"
+	CodeHomeCopying        Code = "vcs_home_copying"
+	CodeHomeUnavailable    Code = "vcs_home_unavailable"
 	CodeInternal           Code = "internal_error"
 	CodeMethodNotAllowed   Code = "method_not_allowed"
 	CodeSearchInvalid      Code = "vcs_search_invalid"
@@ -89,6 +91,8 @@ var statuses = map[Code]int{
 	CodeInvalidBody:        http.StatusBadRequest,
 	CodeBusy:               http.StatusServiceUnavailable,
 	CodeHomeElsewhere:      http.StatusConflict,
+	CodeHomeCopying:        http.StatusServiceUnavailable,
+	CodeHomeUnavailable:    http.StatusServiceUnavailable,
 	CodeInternal:           http.StatusInternalServerError,
 	CodeMethodNotAllowed:   http.StatusMethodNotAllowed,
 	CodeNotFastForward:     http.StatusConflict,

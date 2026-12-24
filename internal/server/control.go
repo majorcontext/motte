@@ -115,7 +115,7 @@ func (s *Server) putRepo(w http.ResponseWriter, r *http.Request, _ call) error {
 	if err != nil || len(req.Owner) == 0 || len(req.Owner) > 256 || !repoPath.MatchString(path) {
 		return errBody
 	}
-	if _, known := s.homes[req.Home]; req.Home != "" && !known {
+	if _, known := s.homes.byName[req.Home]; req.Home != "" && !known {
 		return errBody
 	}
 	want := meta.Repo{Path: path, Name: name, Owner: req.Owner, Home: req.Home}

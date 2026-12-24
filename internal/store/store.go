@@ -565,10 +565,11 @@ func (s *Service) PutObjects(ctx context.Context, repo Repo, objs []gitpack.Obje
 	if s.allHeld(ctx, repo, names) {
 		return names, nil
 	}
-	return s.storeObjects(ctx, repo, objs)
+	return s.storeObjects(ctx, repo, objs, false)
 }
 
-func (s *Service) storeObjects(ctx context.Context, repo Repo, objs []gitpack.Object) ([]gitpack.SHA, error) {
+// storeObjects stores objs as one pack. With graph it also stores the graph records of their commits.
+func (s *Service) storeObjects(ctx context.Context, repo Repo, objs []gitpack.Object, graph bool) ([]gitpack.SHA, error) {
 	names, ok, err := s.putNativeObjects(ctx, repo, objs)
 	if err != nil {
 		return nil, err
@@ -576,7 +577,11 @@ func (s *Service) storeObjects(ctx context.Context, repo Repo, objs []gitpack.Ob
 	if !ok {
 		pack, idx, built := gitpack.Build(objs)
 		sum := sha256.Sum256(pack)
-		if err := s.putPack(ctx, repo, hex.EncodeToString(sum[:]), idx, pack, nil, objectSizes(objs, built)); err != nil {
+		var commits []midx.Commit
+		if graph {
+			commits = s.graphOf(ctx, repo, objs, built)
+		}
+		if err := s.putPack(ctx, repo, hex.EncodeToString(sum[:]), idx, pack, commits, objectSizes(objs, built)); err != nil {
 			return nil, err
 		}
 		names = built
@@ -621,6 +626,10 @@ func (s *Service) ImportPack(ctx context.Context, repo Repo, id string, idx, pac
 // resolves the base of a ref delta from the repo, so the stored pack holds whole objects. A non-nil held is called
 // with the inflated bytes that the unpack holds each time that count grows.
 func (s *Service) ReceivePack(ctx context.Context, repo Repo, pack []byte, held func(int64) error) error {
+	return s.receivePack(ctx, repo, pack, held, nil)
+}
+
+func (s *Service) receivePack(ctx context.Context, repo Repo, pack []byte, held func(int64) error, check func(*view, []gitpack.Object) error) error {
 	v, err := s.view(ctx, repo)
 	if err != nil {
 		return err
@@ -654,7 +663,12 @@ func (s *Service) ReceivePack(ctx context.Context, repo Repo, pack []byte, held 
 			return err
 		}
 	}
-	_, err = s.storeObjects(ctx, repo, objs)
+	if check != nil {
+		if err := check(v, objs); err != nil {
+			return err
+		}
+	}
+	_, err = s.storeObjects(ctx, repo, objs, check != nil)
 	return err
 }
 

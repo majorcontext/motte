@@ -127,7 +127,7 @@ func TestAnotherServerReadsRefsAndMovesUnprotectedOnes(t *testing.T) {
 
 func TestAGrantOfAnotherServerIsRefusedOutsideItsRights(t *testing.T) {
 	t.Parallel()
-	r := newKeyRig(t, testserver.WithAudience(audience), testserver.WithSearch(), testserver.WithHistory(), testserver.WithHistoryPack(), testserver.WithSmallCommit())
+	r := newKeyRig(t, testserver.WithAudience(audience), testserver.WithSearch(), testserver.WithHistory(), testserver.WithHistoryPack(), testserver.WithSmallCommit(), testserver.WithHomes("east"))
 	key := serverKey(t, r)
 	device, kid := r.device(meta.KeyFile, "dev@example.test", r.Text)
 	with := func(change func(*grant.Claims)) grant.Claims {
@@ -153,10 +153,21 @@ func TestAGrantOfAnotherServerIsRefusedOutsideItsRights(t *testing.T) {
 		path = regexp.MustCompile(`\{[^}]*\}`).ReplaceAllString(path, "x")
 		for _, scope := range []grant.Scope{grant.ScopeRead, grant.ScopeWrite}[:2*min(len(route.scopes), 1)] {
 			got := (&env{t: t, url: r.URL}).call(method, path, r.Mint(t, key, serverClaims(scope, r.Text)), nil).status
-			open := strings.HasPrefix(path, "/v1/vcs/refs") || strings.HasPrefix(path, "/v1/vcs/packs/")
+			open := strings.HasPrefix(path, "/v1/vcs/refs") || strings.HasPrefix(path, "/v1/vcs/packs/") || route.pattern == "GET /v1/vcs/blobs/{sha}"
 			if (got != 401) != open {
 				t.Errorf("%s with a %s grant of another server = %d, want 401: %v", route.pattern, scope, got, !open)
 			}
 		}
 	}
+	op, path := r.Client(r.OperatorToken()), "repo_"+strings.Repeat("e", 26)
+	if err := op.PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o1", Home: "east"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := op.SetKeyRepos(t.Context(), key.Kid, []string{"native:" + path}); err != nil {
+		t.Fatal(err)
+	}
+	pack, idx, _ := gitpack.Build([]gitpack.Object{{Type: gitpack.Blob, Data: []byte("x")}})
+	sum := sha256.Sum256(pack)
+	err := r.Client(r.Mint(t, key, serverClaims(grant.ScopeWrite, "native:"+path))).ImportPack(t.Context(), hex.EncodeToString(sum[:]), idx, pack)
+	failsWith(t, err, 409, api.CodeHomeElsewhere)
 }

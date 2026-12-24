@@ -40,6 +40,7 @@ type objects interface {
 	Name(ctx context.Context, repo store.Repo, o gitpack.Object) (gitpack.SHA, error)
 	Reader(ctx context.Context, repo store.Repo) (*store.Reader, error)
 	ReceivePack(ctx context.Context, repo store.Repo, pack []byte, held func(int64) error) error
+	ReceiveClosed(ctx context.Context, repo store.Repo, pack []byte, want gitpack.SHA, held func(int64) error) error
 	ImportPack(ctx context.Context, repo store.Repo, id string, idx, pack []byte) error
 	PutBlob(ctx context.Context, repo store.Repo, sha gitpack.SHA, size int64, r io.Reader) error
 	OpenBlob(ctx context.Context, repo store.Repo, sha gitpack.SHA, grow func(size int64) error) (int64, io.ReadCloser, error)

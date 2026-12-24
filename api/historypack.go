@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -67,6 +68,10 @@ type HistoryFrame struct {
 	Err  Error
 }
 
+// ErrFrame means that a frame of a stream has no known tag, passes the bound of its tag, holds no valid JSON or is out
+// of order. The other side sent it so: no repeat of the read helps, as it can after a cut.
+var ErrFrame = errors.New("api: a frame of the stream is malformed")
+
 // ReadHistoryFrame reads the next frame of a history pack. A stream that ends between frames is io.ErrUnexpectedEOF.
 func ReadHistoryFrame(r *bufio.Reader) (HistoryFrame, error) {
 	var f HistoryFrame
@@ -79,7 +84,7 @@ func ReadHistoryFrame(r *bufio.Reader) (HistoryFrame, error) {
 	switch tag {
 	case FrameEnd:
 		return f, nil
-	case FrameHistoryWindow:
+	case FrameHistoryWindow, FrameCopyChain:
 		limit = MaxHistoryWindowFrame
 	case FrameHistoryPack:
 		limit = MaxHistoryPackFrame
@@ -88,7 +93,7 @@ func ReadHistoryFrame(r *bufio.Reader) (HistoryFrame, error) {
 	case FrameError:
 		limit = MaxHistoryErrorFrame
 	default:
-		return f, fmt.Errorf("api: a history pack frame with tag %d", tag)
+		return f, fmt.Errorf("%w: tag %d", ErrFrame, tag)
 	}
 	var head [4]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
@@ -96,7 +101,7 @@ func ReadHistoryFrame(r *bufio.Reader) (HistoryFrame, error) {
 	}
 	n := binary.BigEndian.Uint32(head[:])
 	if n > limit {
-		return f, fmt.Errorf("api: a history pack frame with tag %d of %d bytes", tag, n)
+		return f, fmt.Errorf("%w: tag %d of %d bytes", ErrFrame, tag, n)
 	}
 	var buf bytes.Buffer
 	buf.Grow(int(min(n, 64<<10)))
@@ -107,7 +112,7 @@ func ReadHistoryFrame(r *bufio.Reader) (HistoryFrame, error) {
 	if tag == FrameError {
 		var body ErrorBody
 		if err := json.Unmarshal(f.Data, &body); err != nil {
-			return f, err
+			return f, fmt.Errorf("%w: %w", ErrFrame, err)
 		}
 		f.Data, f.Err = nil, body.Error
 	}

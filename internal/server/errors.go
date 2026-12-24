@@ -7,7 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"syscall"
+	"time"
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/internal/gitpack"
@@ -34,10 +36,14 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	var badRequest gitproto.RequestError
 	var elsewhere *meta.HomeElsewhere
 	var attack *gitpack.CollisionError
+	var home *homeError
 	switch {
 	case clientCanceled(r, err):
 		s.logger.InfoContext(r.Context(), "request canceled by the client", "route", r.Pattern)
 		w.WriteHeader(statusClientClosed)
+	case errors.As(err, &home):
+		w.Header().Set("Retry-After", strconv.Itoa(int(homeRetry/time.Second)))
+		s.writeError(w, home.code, home.Error(), home.details())
 	case errors.Is(err, errLayerTimeout):
 		s.writeError(w, api.CodeLayerTimeout, "the check of the layer passed the time limit", nil)
 	case errors.Is(err, errLayerQuota):
@@ -149,6 +155,8 @@ func (s *Server) streamError(r *http.Request, err error) api.Error {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		return api.Error{Code: api.CodeNotFound, Message: "not found"}
+	case errors.Is(err, errHistoryIncomplete):
+		return api.Error{Code: api.CodeHistoryIncomplete, Message: "the repository lacks an object that the commit reaches"}
 	case errors.Is(err, store.ErrDuplicateName):
 		return api.Error{Code: api.CodeObjectInvalid, Message: "a tree names an entry twice"}
 	case errors.Is(err, store.ErrInvalid):

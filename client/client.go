@@ -413,14 +413,49 @@ func (c *Client) HistoryPack(ctx context.Context, commit string, n int, since st
 	if len(q) > 0 {
 		path += "?" + q.Encode()
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	idle := time.AfterFunc(time.Hour, cancel)
-	defer idle.Stop()
 	budget := c.budget
 	if !c.set {
 		budget = HistoryBudget
 	}
+	var out HistoryPack
+	var packs int64
+	err := c.frames(ctx, budget, http.MethodGet, path, nil, api.HistoryPackType, func(i int, f api.HistoryFrame) error {
+		switch {
+		case f.Tag == api.FrameEnd && i > 0:
+			return nil
+		case f.Tag == api.FrameHistoryWindow && i == 0:
+			return json.Unmarshal(f.Data, &out.Window)
+		case f.Tag == api.FrameHistoryPack && i > 0 && out.Large == nil:
+			if packs += int64(len(f.Data)); packs > api.MaxHistoryPacks {
+				return fmt.Errorf("motte: a history pack answer of more than %d bytes of packs", api.MaxHistoryPacks)
+			}
+			return pack(out.Window, f.Data)
+		case f.Tag == api.FrameHistoryLarge && i > 0 && out.Large == nil:
+			var l api.HistoryLarge
+			if err := json.Unmarshal(f.Data, &l); err != nil {
+				return err
+			}
+			out.Large = l.Large
+			if out.Large == nil {
+				out.Large = []api.HistoryLargeBlob{}
+			}
+			return nil
+		}
+		return fmt.Errorf("motte: a history pack frame with tag %d out of order", f.Tag)
+	})
+	if err != nil {
+		return HistoryPack{}, err
+	}
+	return out, nil
+}
+
+// frames makes one request whose answer is a stream of frames and calls fn with each, up to and with the end frame.
+// budget bounds the wait for each frame, and not the work of fn.
+func (c *Client) frames(ctx context.Context, budget time.Duration, method, path string, body []byte, contentType string, fn func(i int, f api.HistoryFrame) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	idle := time.AfterFunc(time.Hour, cancel)
+	defer idle.Stop()
 	wait := func() {
 		if budget > 0 {
 			idle.Reset(budget)
@@ -429,57 +464,97 @@ func (c *Client) HistoryPack(ctx context.Context, commit string, n int, since st
 		}
 	}
 	wait()
-	resp, err := c.send(ctx, http.MethodGet, path, nil, 0, "")
+	var in io.Reader
+	kind := ""
+	if body != nil {
+		in, kind = bytes.NewReader(body), "application/json"
+	}
+	resp, err := c.send(ctx, method, path, in, int64(len(body)), kind)
 	if err != nil {
-		return HistoryPack{}, err
+		return err
 	}
 	defer resp.Body.Close()
-	if resp.Header.Get("Content-Type") != api.HistoryPackType {
-		return HistoryPack{}, &Error{Status: resp.StatusCode, cause: ErrUnexpected}
+	if resp.Header.Get("Content-Type") != contentType {
+		return &Error{Status: resp.StatusCode, cause: ErrUnexpected}
 	}
-	in := bufio.NewReaderSize(resp.Body, 64<<10)
-	var out HistoryPack
-	var packs int64
+	br := bufio.NewReaderSize(resp.Body, 64<<10)
 	for i := 0; ; i++ {
 		wait()
-		f, err := api.ReadHistoryFrame(in)
+		f, err := api.ReadHistoryFrame(br)
 		if err != nil {
-			return HistoryPack{}, err
+			return err
 		}
 		idle.Stop()
-		switch {
-		case f.Tag == api.FrameEnd && i > 0:
-			return out, nil
-		case f.Tag == api.FrameError:
+		if f.Tag == api.FrameError {
 			cause, ok := sentinels[f.Err.Code]
 			if !ok {
 				cause = ErrUnexpected
 			}
-			return HistoryPack{}, c.seen(&Error{Status: f.Err.Code.Status(), Code: f.Err.Code, Message: f.Err.Message, Details: f.Err.Details, cause: cause})
-		case f.Tag == api.FrameHistoryWindow && i == 0:
-			if err := json.Unmarshal(f.Data, &out.Window); err != nil {
-				return HistoryPack{}, err
-			}
-		case f.Tag == api.FrameHistoryPack && i > 0 && out.Large == nil:
-			if packs += int64(len(f.Data)); packs > api.MaxHistoryPacks {
-				return HistoryPack{}, fmt.Errorf("motte: a history pack answer of more than %d bytes of packs", api.MaxHistoryPacks)
-			}
-			if err := pack(out.Window, f.Data); err != nil {
-				return HistoryPack{}, err
-			}
-		case f.Tag == api.FrameHistoryLarge && i > 0 && out.Large == nil:
-			var l api.HistoryLarge
-			if err := json.Unmarshal(f.Data, &l); err != nil {
-				return HistoryPack{}, err
-			}
-			out.Large = l.Large
-			if out.Large == nil {
-				out.Large = []api.HistoryLargeBlob{}
-			}
-		default:
-			return HistoryPack{}, fmt.Errorf("motte: a history pack frame with tag %d out of order", f.Tag)
+			return c.seen(&Error{Status: f.Err.Code.Status(), Code: f.Err.Code, Message: f.Err.Message, Details: f.Err.Details, cause: cause})
+		}
+		if err := fn(i, f); err != nil || f.Tag == api.FrameEnd {
+			return err
 		}
 	}
+}
+
+// CopySink takes the parts of a copy in the order of the answer. An error ends the copy, and CopyCommit returns it.
+type CopySink interface {
+	Chain(commits []string) error
+	Pack(pack []byte) error
+	Large(blobs []string) error
+	Window(w api.CopyWindow) error
+}
+
+// CopyCommit reads the commit want and all that it reaches, less what have reaches, from the server that is the home of
+// the repository. Each object comes after all that it names. A part that is malformed or out of order is an
+// api.ErrFrame. The budget that WithBudget sets, or HistoryBudget, bounds the wait for each part.
+func (c *Client) CopyCommit(ctx context.Context, want string, have []string, sink CopySink) error {
+	body, err := json.Marshal(api.CopyRequest{Want: want, Have: have})
+	if err != nil {
+		return err
+	}
+	budget := c.budget
+	if !c.set {
+		budget = HistoryBudget
+	}
+	ended := false
+	return c.frames(ctx, budget, http.MethodPost, "/v1/vcs/copy", body, api.CopyType, func(i int, f api.HistoryFrame) error {
+		switch {
+		case f.Tag == api.FrameEnd && ended:
+			return nil
+		case i == 0 && f.Tag == api.FrameCopyChain:
+			var chain api.CopyChain
+			if err := copyPart(f, &chain); err != nil {
+				return err
+			}
+			return sink.Chain(chain.Commits)
+		case i > 0 && f.Tag == api.FrameHistoryPack:
+			ended = false
+			return sink.Pack(f.Data)
+		case i > 0 && f.Tag == api.FrameHistoryLarge:
+			var l api.CopyLarge
+			if err := copyPart(f, &l); err != nil {
+				return err
+			}
+			return sink.Large(l.Blobs)
+		case i > 0 && f.Tag == api.FrameHistoryWindow:
+			var w api.CopyWindow
+			if err := copyPart(f, &w); err != nil {
+				return err
+			}
+			ended = true
+			return sink.Window(w)
+		}
+		return fmt.Errorf("%w: tag %d is out of order", api.ErrFrame, f.Tag)
+	})
+}
+
+func copyPart(f api.HistoryFrame, into any) error {
+	if err := json.Unmarshal(f.Data, into); err != nil {
+		return fmt.Errorf("%w: tag %d: %w", api.ErrFrame, f.Tag, err)
+	}
+	return nil
 }
 
 // Object returns the type and content of one object.

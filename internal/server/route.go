@@ -145,6 +145,8 @@ var serverRoutes = map[string]grant.Scope{
 	"PUT /v1/vcs/refs/{name...}":    grant.ScopeWrite,
 	"DELETE /v1/vcs/refs/{name...}": grant.ScopeWrite,
 	"PUT /v1/vcs/packs/{pack_id}":   grant.ScopeWrite,
+	"POST /v1/vcs/copy":             grant.ScopeRead,
+	"GET /v1/vcs/blobs/{sha}":       grant.ScopeRead,
 }
 
 // orServer accepts a grant of another server that next does not accept.

@@ -55,7 +55,12 @@ func randomHistory(rng *rand.Rand, n int) (*fakeRepo, []gitpack.SHA) {
 	for i := range n {
 		blob := gitpack.Object{Type: gitpack.Blob, Data: fmt.Appendf(nil, "blob %d", rng.IntN(n/2+1))}
 		bsha := gitpack.Hash(gitpack.Blob, blob.Data)
-		tree := gitpack.Object{Type: gitpack.Tree, Data: append([]byte("100644 f\x00"), bsha[:]...)}
+		tree := gitpack.Object{Type: gitpack.Tree}
+		for d := range min(i, rng.IntN(4)) {
+			sub := f.graph[commits[rng.IntN(len(commits))]].tree
+			tree.Data = append(fmt.Appendf(tree.Data, "40000 d%d\x00", d), sub[:]...)
+		}
+		tree.Data = append(append(tree.Data, "100644 f\x00"...), bsha[:]...)
 		tsha := gitpack.Hash(gitpack.Tree, tree.Data)
 		var ps []gitpack.SHA
 		for range min(i, rng.IntN(4)) {

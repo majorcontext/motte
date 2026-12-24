@@ -148,7 +148,7 @@ func (u *Upload) peel(ctx context.Context, sha gitpack.SHA) (gitpack.SHA, error)
 		if err != nil || t != gitpack.Tag {
 			return sha, err
 		}
-		next, ok := tagTarget(data)
+		next, ok := TagTarget(data)
 		if !ok {
 			return sha, nil
 		}
@@ -157,7 +157,8 @@ func (u *Upload) peel(ctx context.Context, sha gitpack.SHA) (gitpack.SHA, error)
 	return sha, nil
 }
 
-func tagTarget(data []byte) (gitpack.SHA, bool) {
+// TagTarget is the object that a tag names. A walk ignores what follows the name.
+func TagTarget(data []byte) (gitpack.SHA, bool) {
 	text, ok := strings.CutPrefix(string(data[:min(len(data), 48)]), "object ")
 	if !ok || len(text) < 40 {
 		return gitpack.SHA{}, false

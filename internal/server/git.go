@@ -47,20 +47,22 @@ type fetchHold struct {
 	objects int
 	largest int64
 	body    int64
-	srv     *Server
-	ctx     context.Context
-	large   bool
+	// fixed is what the request holds beside the walk and the pack write.
+	fixed int64
+	srv   *Server
+	ctx   context.Context
+	large bool
 	// write is the fixed part of the reservation of the pack write: its runs and its bookkeeping. cost adds the part that
 	// follows the largest object and the body, and takes the pack write when that is larger than the walk.
 	write int64
 }
 
 func (f *fetchHold) cost() int64 {
-	walk := fetchAhead + 3*f.largest + fetchPerObject*int64(f.objects) + 3*f.body
+	walk := fetchAhead + 3*f.largest + fetchPerObject*int64(f.objects) + 3*f.body + f.fixed
 	if f.write == 0 {
 		return walk
 	}
-	return max(walk, f.write+3*f.largest+3*f.body)
+	return max(walk, f.write+3*f.largest+3*f.body+f.fixed)
 }
 
 // track grows the reservation to the objects of the sets.

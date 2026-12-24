@@ -74,7 +74,7 @@ func (s *Server) registerLands(mux *http.ServeMux) {
 	s.handle(mux, "POST /v1/repos/{repo}/lands", s.land, grant.ScopeMerge, grant.ScopeWrite)
 	s.handle(mux, "POST /v1/repos/{repo}/lands:trial", s.landTrial, grant.ScopeMerge, grant.ScopeWrite)
 	s.handle(mux, "DELETE /v1/repos/{repo}/lands/{id}", s.ackLand, grant.ScopeMerge, grant.ScopeWrite)
-	s.handle(mux, "GET /v1/repos/{repo}/files/{commit}/{path...}", s.getFile, grant.ScopeRead)
+	s.handle(mux, "GET /v1/repos/{repo}/files/{commit}/{path...}", s.fromHome(s.getFile, pathCommit), grant.ScopeRead)
 }
 
 const acknowledgedMessage = "the result of this land id was acknowledged and is gone: use a new id"

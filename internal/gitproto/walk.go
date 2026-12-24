@@ -136,7 +136,7 @@ func (c *collector) commit(sha gitpack.SHA) (*commitNode, error) {
 
 var (
 	errNotCommit = errors.New("gitproto: object is not a commit")
-	errMalformed = errors.New("gitproto: malformed object")
+	ErrMalformed = errors.New("gitproto: malformed object")
 )
 
 // fromGraph returns the commit sha from a commit graph, when the objects have one that holds it.
@@ -213,15 +213,12 @@ func (c *collector) release() {
 	c.commits, c.queue, c.skip, c.sent = nil, nil, nil, nil
 }
 
-// collect returns the objects that the wants reach and the haves do not hold.
-func (c *collector) collect(wants, haves []gitpack.SHA) ([]gitpack.SHA, error) {
+// walkCommits returns the commits that the wants reach and the haves do not. A commit of the answer that a later have
+// reached is unint.
+func (c *collector) walkCommits(wants, haves []gitpack.SHA) ([]*commitNode, error) {
 	c.commits = map[gitpack.SHA]*commitNode{}
 	c.skip = map[gitpack.SHA]struct{}{}
 	c.sent = map[gitpack.SHA]struct{}{}
-	phase := c.phase
-	if phase == nil {
-		phase = func(string) {}
-	}
 	for _, h := range haves {
 		n, err := c.commit(h)
 		if errors.Is(err, errNotCommit) {
@@ -256,6 +253,19 @@ func (c *collector) collect(wants, haves []gitpack.SHA) ([]gitpack.SHA, error) {
 				return nil, err
 			}
 		}
+	}
+	return picked, nil
+}
+
+// collect returns the objects that the wants reach and the haves do not hold.
+func (c *collector) collect(wants, haves []gitpack.SHA) ([]gitpack.SHA, error) {
+	phase := c.phase
+	if phase == nil {
+		phase = func(string) {}
+	}
+	picked, err := c.walkCommits(wants, haves)
+	if err != nil {
+		return nil, err
 	}
 	phase("commit_walk")
 	var trees []gitpack.SHA
@@ -312,7 +322,7 @@ func (c *collector) want(sha gitpack.SHA, depth int) error {
 		return c.mark(n, false)
 	case gitpack.Tag:
 		c.add(sha)
-		target, ok := tagTarget(data)
+		target, ok := TagTarget(data)
 		if !ok {
 			return RequestError("malformed tag")
 		}
@@ -366,9 +376,9 @@ func (c *collector) walkTrees(roots []gitpack.SHA, seen map[gitpack.SHA]struct{}
 				return err
 			}
 			if t != gitpack.Tree {
-				return errMalformed
+				return ErrMalformed
 			}
-			err = forEachEntry(data, func(mode uint32, child gitpack.SHA) {
+			err = EachEntry(data, func(mode uint32, child gitpack.SHA) {
 				if c.tracked() {
 					return
 				}
@@ -436,16 +446,18 @@ func (c *collector) eachAhead(shas []gitpack.SHA, fn func(gitpack.SHA) error) er
 	return nil
 }
 
-func forEachEntry(data []byte, fn func(mode uint32, sha gitpack.SHA)) error {
+// EachEntry calls fn with the mode and the name of each entry of a tree. It answers ErrMalformed for a tree that no walk
+// can read, and takes every mode that is an octal number.
+func EachEntry(data []byte, fn func(mode uint32, sha gitpack.SHA)) error {
 	for len(data) > 0 {
 		sp := bytes.IndexByte(data, ' ')
 		nul := bytes.IndexByte(data, 0)
 		if sp < 0 || nul < sp || len(data) < nul+21 {
-			return errMalformed
+			return ErrMalformed
 		}
 		mode, err := strconv.ParseUint(string(data[:sp]), 8, 32)
 		if err != nil {
-			return errMalformed
+			return ErrMalformed
 		}
 		var sha gitpack.SHA
 		copy(sha[:], data[nul+1:nul+21])

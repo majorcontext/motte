@@ -23,6 +23,7 @@ type specRoute struct {
 	pattern string
 	scopes  []grant.Scope
 	family  string
+	open    bool
 }
 
 func specSection(t *testing.T, heading string) []string {
@@ -66,8 +67,8 @@ func specRoutes(t *testing.T) []specRoute {
 		if len(c) != 3 {
 			t.Fatalf("route row %q has %d cells, want 3", row, len(c))
 		}
-		r := specRoute{pattern: c[0], family: c[2]}
-		if c[1] != "none" {
+		r := specRoute{pattern: c[0], family: c[2], open: c[1] == "none"}
+		if !r.open && c[1] != "key of another server" {
 			for _, s := range strings.Split(c[1], ",") {
 				r.scopes = append(r.scopes, grant.Scope(strings.Trim(strings.TrimSpace(s), "`")))
 			}
@@ -198,7 +199,7 @@ func TestEveryRouteAcceptsExactlyTheScopesOfTheSpecTable(t *testing.T) {
 		if method != http.MethodGet {
 			body = map[string]any{}
 		}
-		if len(r.scopes) == 0 {
+		if r.open {
 			t.Run(r.pattern+" with no grant", func(t *testing.T) {
 				if got := e.call(method, path, "", body); routerMiss(got) || got.status >= 400 {
 					t.Errorf("open route answered %d %s", got.status, got.code)

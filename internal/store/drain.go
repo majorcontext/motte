@@ -481,7 +481,7 @@ func (s *Service) drainPack(ctx context.Context, repo Repo, shas []gitpack.SHA, 
 	if !admit() {
 		return packWrite{skipped: true}, nil
 	}
-	_, err = s.storeObjects(ctx, repo, missing)
+	_, err = s.storeObjects(ctx, repo, missing, false)
 	if err != nil {
 		return packWrite{}, err
 	}

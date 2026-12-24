@@ -33,22 +33,25 @@ type Limits struct {
 	// PositionPage is the most positions that one unit or one backfill page writes. A larger write is staged in pages.
 	PositionPage int
 	// WriteStall is the longest that a write of one chunk of a response waits for its client to read. Zero takes 5 seconds.
-	WriteStall           time.Duration
-	SearchFiles          int
-	SearchDeadline       time.Duration
-	HistoryDeadline      time.Duration
-	HistoryPage          int64
-	HistoryTrees         int64
-	HistoryEntries       int
-	HistoryCommitData    int64
-	HistoryCommitChanges int64
-	HistoryCommitTrees   int64
-	HistoryCommitEntries int
-	HistorySteps         int
-	HistoryCommits       int
-	HistoryPath          int
-	HistoryRanges        int
-	HistoryRequestRanges int
+	WriteStall time.Duration
+	// HomeWait is the longest that a request waits for the copy of a commit from the home of its repository, HomeCall
+	// the time limit of a read of refs there, and HomeIdle the longest wait of a copy for its next part.
+	HomeWait, HomeCall, HomeIdle time.Duration
+	SearchFiles                  int
+	SearchDeadline               time.Duration
+	HistoryDeadline              time.Duration
+	HistoryPage                  int64
+	HistoryTrees                 int64
+	HistoryEntries               int
+	HistoryCommitData            int64
+	HistoryCommitChanges         int64
+	HistoryCommitTrees           int64
+	HistoryCommitEntries         int
+	HistorySteps                 int
+	HistoryCommits               int
+	HistoryPath                  int
+	HistoryRanges                int
+	HistoryRequestRanges         int
 	// SmallDrain bounds the drain of one ref or land request. A zero field takes its default.
 	SmallDrain store.DrainLimits
 	// SmallAdmission holds the marks, in body bytes of one repo, at which a replica stops and again takes small commits.
@@ -58,6 +61,15 @@ type Limits struct {
 }
 
 func (l Limits) withDefaults() Limits {
+	if l.HomeWait <= 0 {
+		l.HomeWait = 20 * time.Second
+	}
+	if l.HomeCall <= 0 {
+		l.HomeCall = 5 * time.Second
+	}
+	if l.HomeIdle <= 0 {
+		l.HomeIdle = time.Minute
+	}
 	if l.SearchFiles <= 0 {
 		l.SearchFiles = searchScanFiles
 	}

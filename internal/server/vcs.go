@@ -36,9 +36,9 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 	refs := []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeMerge}
 	refWriter := []grant.Scope{grant.ScopeNode, grant.ScopeMerge}
 	node := []grant.Scope{grant.ScopeNode}
-	s.handle(mux, "GET /v1/vcs/commits/{sha}", s.getCommit, reader...)
+	s.handle(mux, "GET /v1/vcs/commits/{sha}", s.fromHome(s.getCommit, pathCommit), reader...)
 	s.handle(mux, "GET /v1/vcs/trees/{sha}", s.getTrees, reader...)
-	s.handle(mux, "GET /v1/vcs/commit-walk/{sha}", s.getCommitWalk, reader...)
+	s.handle(mux, "GET /v1/vcs/commit-walk/{sha}", s.fromHome(s.getCommitWalk, pathCommit), reader...)
 	s.handle(mux, "GET /v1/vcs/tree-index/{sha}", s.getTreeIndex, reader...)
 	s.handle(mux, "GET /v1/vcs/objects/{sha}", s.getObject, reader...)
 	s.handle(mux, "POST /v1/vcs/blobs/batch", s.getBlobs, reader...)
@@ -64,11 +64,12 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 	s.handle(mux, "PUT /v1/vcs/blobs/{sha}", s.putBlob, grant.ScopeNode, grant.ScopeImport)
 	s.handle(mux, "GET /v1/vcs/blobs/{sha}", s.getBlob, reader...)
 	s.handle(mux, "POST /v1/vcs/blobs/stream", s.streamBlobs, reader...)
+	s.handle(mux, "POST /v1/vcs/copy", s.sendCopy)
 	if s.search {
-		s.handle(mux, "POST /v1/vcs/search", s.searchTree, reader...)
+		s.handle(mux, "POST /v1/vcs/search", s.fromHome(s.searchTree, bodyCommit), reader...)
 	}
 	if s.historyPack {
-		s.handle(mux, "GET /v1/vcs/history-pack/{sha}", s.getHistoryPack, reader...)
+		s.handle(mux, "GET /v1/vcs/history-pack/{sha}", s.fromHome(s.getHistoryPack, pathCommit), reader...)
 	}
 	if s.small != nil {
 		s.noLive["POST /v1/vcs/commit-small"] = true
@@ -77,9 +78,9 @@ func (s *Server) registerStorePlane(mux *http.ServeMux) {
 		s.handle(mux, "POST /v1/vcs/drain", s.drainHint, node...)
 	}
 	if s.history {
-		s.handle(mux, "GET /v1/vcs/diff", s.getDiff, reader...)
-		s.handle(mux, "GET /v1/vcs/log/{sha}", s.getLog, reader...)
-		s.handle(mux, "POST /v1/vcs/merge-base", s.postMergeBase, reader...)
+		s.handle(mux, "GET /v1/vcs/diff", s.fromHome(s.getDiff, queryCommits), reader...)
+		s.handle(mux, "GET /v1/vcs/log/{sha}", s.fromHome(s.getLog, pathCommit), reader...)
+		s.handle(mux, "POST /v1/vcs/merge-base", s.fromHome(s.postMergeBase, bodyCommits), reader...)
 	}
 }
 
@@ -512,6 +513,9 @@ func (s *Server) getObject(w http.ResponseWriter, r *http.Request, c call) error
 }
 
 func (s *Server) importPack(w http.ResponseWriter, r *http.Request, c call) error {
+	if err := c.ownsRefs(); err != nil {
+		return err
+	}
 	body, release, err := s.receive(w, r, packBodyMax, packCost)
 	if err != nil {
 		return err
@@ -654,6 +658,9 @@ func (s *Server) setWorkspace(w http.ResponseWriter, r *http.Request, c call) er
 
 func (s *Server) listRefs(w http.ResponseWriter, r *http.Request, c call) error {
 	refs, err := s.index.Refs(r.Context(), c.claims.Repo)
+	if h := s.homeOf(err); h != nil {
+		return s.listHomeRefs(w, r, c, h)
+	}
 	if err != nil {
 		return err
 	}
@@ -671,6 +678,9 @@ func (s *Server) getRef(w http.ResponseWriter, r *http.Request, c call) error {
 		return err
 	}
 	ref, err := s.index.Ref(r.Context(), c.claims.Repo, name)
+	if h := s.homeOf(err); h != nil {
+		return s.getHomeRef(w, r, c, h, name)
+	}
 	if err != nil {
 		return err
 	}
