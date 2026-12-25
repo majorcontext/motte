@@ -17,6 +17,7 @@ var returnCases = []struct {
 }{
 	{"a close needs the move of the key, the hold, no open land and the same refs", closeRefuses},
 	{"a closed repo takes no write and shows its last refs to one key", closeCloses},
+	{"proven commits stay until the repo goes", provenStay},
 	{"an open needs the home that it takes the place of", openRefuses},
 	{"an open takes the refs and the rules of the home once", openOpens},
 }
@@ -316,4 +317,37 @@ func openOpens(t *testing.T, s meta.Store) {
 	if next.Generation <= main.Generation {
 		t.Errorf("the next generation is %d after %d", next.Generation, main.Generation)
 	}
+}
+
+func provenStay(t *testing.T, s meta.Store) {
+	add := func(commits ...string) error { return s.AddProven(ctx, movedText, commits) }
+	is(t, add(commitA), meta.ErrNotFound)
+	seedMoved(t, s)
+	is(t, add(commitA), meta.ErrNotFound)
+	want := func(commits ...string) {
+		t.Helper()
+		if got, err := s.ProvenCommits(ctx, movedText); err != nil || !slices.Equal(got, commits) {
+			t.Errorf("proven commits = %v, %v, want %v", got, err, commits)
+		}
+	}
+	want()
+	startMove(t, s)
+	takeStep(t, s)
+	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
+	w, e := switchOf(t, s)
+	ok(t, s.SwitchHome(ctx, w, e))
+	ok(t, add(commitB))
+	ok(t, add(commitB, commitA))
+	ok(t, add())
+	want(commitA, commitB)
+	many := make([]string, 5001)
+	for i := range many {
+		many[i] = fmt.Sprintf("f%039x", i)
+	}
+	ok(t, add(many...))
+	want(append([]string{commitA, commitB}, many...)...)
+	tombstone(t, s, movedPath, t0)
+	is(t, add(commitA), meta.ErrRepoDeleted)
+	purgeAll(t, s, movedText)
+	want()
 }

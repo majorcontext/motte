@@ -43,6 +43,12 @@ var (
 	// ?12 are AuditColumns, ?13 is the old commit and ?14 the guards.
 	HomeRefAudit = HomeGuardsAudit + ` AND EXISTS (SELECT 1 FROM home_refs WHERE repo = ?4 AND name = ?5 AND commit_sha = ?13) AND ` + guardsAre("?4", "?14")
 
+	// ProvenCommits reads the proven commits of the repo ?1 after ?2.
+	ProvenCommits = `SELECT commit_sha FROM proven_commits WHERE repo = ?1 AND commit_sha > ?2 ORDER BY commit_sha LIMIT ?3`
+
+	// AddProven stores the commits of the JSON array ?2 as proven for the repo ?1.
+	AddProven = `INSERT INTO proven_commits (repo, commit_sha) SELECT ?1, value FROM json_each(?2) WHERE ` + homed("?1") + ` ON CONFLICT (repo, commit_sha) DO NOTHING`
+
 	// ReadHomeRef reads the accepted commit of ref ?2 of the repo ?1, empty for none, and whether the repo has a home
 	// elsewhere.
 	ReadHomeRef = `SELECT COALESCE((SELECT commit_sha FROM home_refs WHERE repo = ?1 AND name = ?2), ''), ` + homed("?1")

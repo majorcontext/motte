@@ -185,13 +185,18 @@ func (r *rig) reader() *client.Client {
 	return client.New(r.near.URL, client.StaticGrant(r.near.ReadGrant(r.t, repo)), patient)
 }
 
-func (r *rig) push(objs []gitpack.Object, ref, sha string) {
+func (r *rig) importTo(c *client.Client, objs []gitpack.Object) {
 	r.t.Helper()
 	pack, idx, _ := gitpack.Build(objs)
 	sum := sha256.Sum256(pack)
-	if err := client.New(r.home.URL, client.StaticGrant(r.home.ImportGrant(r.t, repo)), patient).ImportPack(r.t.Context(), hex.EncodeToString(sum[:]), idx, pack); err != nil {
+	if err := c.ImportPack(r.t.Context(), hex.EncodeToString(sum[:]), idx, pack); err != nil {
 		r.t.Fatal(err)
 	}
+}
+
+func (r *rig) push(objs []gitpack.Object, ref, sha string) {
+	r.t.Helper()
+	r.importTo(client.New(r.home.URL, client.StaticGrant(r.home.ImportGrant(r.t, repo)), patient), objs)
 	c := client.New(r.home.URL, client.StaticGrant(r.home.MergeGrant(r.t, repo)), patient)
 	cur, err := c.Ref(r.t.Context(), ref)
 	if err != nil && !errors.Is(err, client.ErrNotFound) {

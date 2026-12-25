@@ -137,6 +137,8 @@ type homeRead struct {
 	repo   store.Repo
 	// wait bounds the time that the request waits for copies, all together.
 	wait *quartz.Timer
+	// bring makes the new commit of a guarded ref be here. Nil copies it when this server lacks it.
+	bring func(context.Context, gitpack.SHA) error
 }
 
 // readHome always reads the accepted commits before fetch reads the home. So a home that never moved a ref back can not
@@ -253,9 +255,14 @@ func (s *Server) descendsFrom(r *http.Request, hr *homeRead, ref api.Ref, old st
 		return "", err
 	}
 	hr.h.resumeFrom(hr.repo, base)
-	need := tip
+	need, bring := tip, hr.bring
+	if bring == nil {
+		bring = func(ctx context.Context, sha gitpack.SHA) error {
+			return s.copyMissing(ctx, hr.repo, hr.h, hr.wait, sha)
+		}
+	}
 	for range homeAttempts {
-		if err := s.copyMissing(r.Context(), hr.repo, hr.h, hr.wait, need); err != nil {
+		if err := bring(r.Context(), need); err != nil {
 			return "", homeLacks(err, hr.h, need)
 		}
 		err := s.walkHome(r, hr.repo, tip, base)

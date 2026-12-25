@@ -474,10 +474,21 @@ type AbandonedHomeMove struct {
 	Left []string `json:"left"`
 }
 
+// HomeReturnPass is the answer of POST /v1/repos/{path}/home-return/pass. Refs counts the refs at the home, and Proven the
+// ones whose commit this server holds with all that it reaches. Complete means that all are proven. Else the work goes
+// on, and the caller sends the pass again.
+type HomeReturnPass struct {
+	Refs     int  `json:"refs"`
+	Proven   int  `json:"proven"`
+	Complete bool `json:"complete"`
+}
+
 // MoveReason is Details["reason"] of CodeHomeMoveRefused.
 type MoveReason string
 
 const (
+	MoveHomeHere     MoveReason = "home_here"
+	MoveHistoryLarge MoveReason = "history_too_large"
 	MoveOtherHome    MoveReason = "other_home"
 	MoveUnknownHome  MoveReason = "unknown_home"
 	MoveHomeNotNew   MoveReason = "home_not_new"

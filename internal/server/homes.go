@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -100,6 +101,7 @@ type homePeer struct {
 	refs   chan struct{}
 	copies homeQueue
 	pushes homeQueue
+	proofs homeQueue
 	// bigPush is the place of the one push at a time whose sets hold more than homePushObjects.
 	bigPush chan struct{}
 
@@ -145,6 +147,7 @@ func newHomePeers(cfg Config, limits Limits, registry *prometheus.Registry, now 
 	registry.MustRegister(calls, copied, pushed, wrong)
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &homePeers{byName: map[string]*homePeer{}, cancel: cancel}
+	proofs := make(chan struct{}, 1)
 	for name, h := range cfg.Homes {
 		p.byName[name] = &homePeer{
 			Home: h, name: name, limits: limits, now: now, clock: clk, ctx: ctx, work: &p.work,
@@ -155,6 +158,7 @@ func newHomePeers(cfg Config, limits Limits, registry *prometheus.Registry, now 
 			refs: make(chan struct{}, homeRefCalls), bigPush: make(chan struct{}, 1), bad: map[string]badHome{}, last: map[string]gitpack.SHA{}, arrived: map[string][]gitpack.SHA{},
 			copies: homeQueue{code: api.CodeHomeCopying, slots: make(chan struct{}, homeCopies), flights: map[string]*homeFlight{}},
 			pushes: homeQueue{code: api.CodeHomePushing, slots: make(chan struct{}, homePushes), flights: map[string]*homeFlight{}},
+			proofs: homeQueue{code: api.CodeHomeCopying, slots: proofs, flights: map[string]*homeFlight{}},
 			calls:  calls, bytes: copied.WithLabelValues(name), sent: pushed.WithLabelValues(name), wrong: wrong.WithLabelValues(name),
 		}
 	}
@@ -283,14 +287,7 @@ func (h *homePeer) call(ctx context.Context, repo, op string, actor *grant.OnBeh
 func (s *Server) listHomeRefs(w http.ResponseWriter, r *http.Request, c call, h *homePeer, guards meta.HomeGuards) error {
 	hr := &homeRead{h: h, guards: guards, repo: c.repo, wait: h.patience()}
 	defer hr.wait.Stop()
-	refs, err := s.readHome(r, hr, func(ctx context.Context) (map[string]string, error) {
-		return s.index.HomeRefs(ctx, c.claims.Repo)
-	}, func(ctx context.Context) (refs []api.Ref, err error) {
-		return refs, h.call(ctx, c.claims.Repo, "refs", nil, func(ctx context.Context, cl *client.Client) (err error) {
-			refs, err = cl.Refs(ctx)
-			return err
-		})
-	})
+	refs, err := s.homeRefs(r, hr)
 	if err != nil {
 		return err
 	}
@@ -500,12 +497,16 @@ func (h *homePeer) enter(q *homeQueue) bool {
 }
 
 func (s *Server) runCopy(h *homePeer, repo store.Repo, want gitpack.SHA) error {
+	return s.runCopyOf(h, &commitCopy{s: s, h: h, repo: repo, want: want})
+}
+
+func (s *Server) runCopyOf(h *homePeer, c *commitCopy) error {
+	repo, want := c.repo, c.want
 	busy := &homeError{code: api.CodeHomeCopying, home: h.name, commit: want.String()}
 	if !h.enter(&h.copies) {
 		return busy
 	}
 	defer func() { <-h.copies.slots }()
-	c := &commitCopy{s: s, h: h, repo: repo, want: want}
 	err := c.run(h.ctx)
 	if h.ctx.Err() != nil {
 		return busy
@@ -551,17 +552,22 @@ var (
 // here, so a commit that the store holds is complete, and a copy that was cut goes on from the newest commit of the
 // chain that the store holds.
 type commitCopy struct {
-	s      *Server
-	h      *homePeer
-	repo   store.Repo
-	want   gitpack.SHA
-	have   []string
+	s    *Server
+	h    *homePeer
+	repo store.Repo
+	want gitpack.SHA
+	have []string
+	// proven is a copy that starts only from have, which is proven, because a commit that a client stored can lack what it
+	// reaches. It ends with an unprovenError at a held commit that is not in have.
+	proven bool
 	ctx    context.Context
 	client *client.Client
 	// resumed counts the new starts since the copy last stored a pack.
 	resumed int
 	stored  bool
-	done    bool
+	// again is true after an answer that stored a part of the copy.
+	again bool
+	done  bool
 }
 
 func (c *commitCopy) run(ctx context.Context) error {
@@ -569,7 +575,7 @@ func (c *commitCopy) run(ctx context.Context) error {
 	c.h.mu.Lock()
 	last, ok := c.h.last[c.repo.String()]
 	c.h.mu.Unlock()
-	if ok {
+	if ok && !c.proven {
 		has, err := c.s.objects.Has(ctx, c.repo, []gitpack.SHA{last})
 		if err != nil {
 			return err
@@ -578,8 +584,8 @@ func (c *commitCopy) run(ctx context.Context) error {
 			c.have = []string{last.String()}
 		}
 	}
-	for !c.done {
-		c.stored = false
+	for again := false; !c.done; {
+		c.stored, c.again = false, again
 		err := c.client.CopyCommit(ctx, c.want.String(), c.have, c)
 		switch {
 		case errors.Is(err, errCopyResume):
@@ -589,6 +595,7 @@ func (c *commitCopy) run(ctx context.Context) error {
 		case !c.stored && !c.done:
 			return errCopyShort
 		}
+		again = true
 	}
 	has, err := c.s.objects.Has(ctx, c.repo, []gitpack.SHA{c.want})
 	if err == nil && !has[0] {
@@ -612,6 +619,13 @@ func (c *commitCopy) failed(err error) error {
 	return c.h.failed(c.ctx, err)
 }
 
+// unprovenError names a commit that the store holds and that a copy could start from when it is proven.
+type unprovenError struct{ commit string }
+
+func (e *unprovenError) Error() string {
+	return "server: the held commit " + e.commit + " is not proven"
+}
+
 // storeFailure marks an error that a sink made, so it is not taken for an answer of the home.
 type storeFailure struct{ err error }
 
@@ -627,6 +641,9 @@ func own(err error) error {
 // Chain looks for the newest commit that the store holds. The commits below a held one are held too, so it halves the
 // chain.
 func (c *commitCopy) Chain(commits []string) error {
+	if c.proven {
+		commits = slices.DeleteFunc(commits, func(name string) bool { return name == c.want.String() })
+	}
 	lo, hi := 0, len(commits)
 	for lo < hi {
 		mid := (lo + hi) / 2
@@ -644,8 +661,13 @@ func (c *commitCopy) Chain(commits []string) error {
 			lo = mid + 1
 		}
 	}
-	if lo == len(commits) {
+	switch {
+	case lo == len(commits) && c.proven && c.again:
+		return own(errCopyShort)
+	case lo == len(commits):
 		return nil
+	case c.proven:
+		return own(&unprovenError{commits[lo]})
 	}
 	if c.resumed++; c.resumed > homeResumes {
 		return own(errCopyShort)

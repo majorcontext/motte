@@ -125,14 +125,26 @@ func (c *collector) commit(sha gitpack.SHA) (*commitNode, error) {
 		return n, err
 	}
 	t, data, err := getMeta(c.ctx, c.objs, sha)
+	if errors.Is(err, ErrNotFound) {
+		return nil, &lostCommit{sha, err}
+	}
 	if err != nil {
 		return nil, err
 	}
 	if t != gitpack.Commit {
-		return nil, errNotCommit
+		return nil, &lostCommit{sha, errNotCommit}
 	}
 	return c.adopt(sha, data)
 }
+
+// lostCommit names the commit that a walk needs and cannot read.
+type lostCommit struct {
+	sha gitpack.SHA
+	err error
+}
+
+func (e *lostCommit) Error() string { return e.err.Error() }
+func (e *lostCommit) Unwrap() error { return e.err }
 
 var (
 	errNotCommit = errors.New("gitproto: object is not a commit")
@@ -156,7 +168,7 @@ func (c *collector) fromGraph(sha gitpack.SHA) (*commitNode, bool, error) {
 func (c *collector) adopt(sha gitpack.SHA, data []byte) (*commitNode, error) {
 	n, ok := parseCommit(sha, data)
 	if !ok {
-		return nil, errNotCommit
+		return nil, &lostCommit{sha, errNotCommit}
 	}
 	return c.adoptNode(n)
 }

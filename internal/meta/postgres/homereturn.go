@@ -216,3 +216,25 @@ func openRefs(ctx context.Context, tx pgx.Tx, repo string, p sqlcore.OpenRefs) e
 	}
 	return nil
 }
+
+func (s *Store) ProvenCommits(ctx context.Context, repo string) ([]string, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT commit_sha FROM proven_commits WHERE repo = $1 ORDER BY commit_sha COLLATE "C"`, repo)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list proven commits: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list proven commits: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) AddProven(ctx context.Context, repo string, commits []string) error {
+	return homeErr("add proven commits", s.fenced(ctx, func(tx pgx.Tx) error {
+		if _, err := homed(ctx, tx, repo); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO proven_commits (repo, commit_sha) SELECT $1, * FROM unnest($2::text[]) ON CONFLICT (repo, commit_sha) DO NOTHING`, repo, commits)
+		return err
+	}, repo))
+}

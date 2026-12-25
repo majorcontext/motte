@@ -2,6 +2,7 @@ package d1
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"go.majorcontext.com/motte/internal/meta/sqlcore"
@@ -88,4 +89,40 @@ func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry
 	}
 	h, _, _, err := s.homeState(ctx, o.Repo)
 	return sqlcore.Refused(err, h.Away(o.Home), meta.ErrHomeHere)
+}
+
+func (s *Store) ProvenCommits(ctx context.Context, repo string) (out []string, err error) {
+	after, n := "", s.page(5000)
+	for {
+		rows, err := s.read(ctx, "list proven commits", sqlcore.ProvenCommits, repo, after, n)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if err := row.Scan(&after); err != nil {
+				return nil, fmt.Errorf("d1: list proven commits: %w", err)
+			}
+			out = append(out, after)
+		}
+		if len(rows) < n {
+			return out, nil
+		}
+	}
+}
+
+func (s *Store) AddProven(ctx context.Context, repo string, commits []string) error {
+	list, err := json.Marshal(append([]string{}, commits...))
+	if err != nil {
+		return fmt.Errorf("d1: add proven commits: %w", err)
+	}
+	res, err := s.write(ctx, "add proven commits", Q(sqlcore.AddProven, repo, string(list)), Q(sqlcore.ReadHomeRef, repo, ""))
+	if err != nil {
+		return err
+	}
+	var none string
+	var homed bool
+	if err := scanFirst(res[1].Rows, "add proven commits", []any{&none, &homed}); err != nil || homed {
+		return err
+	}
+	return s.lostOr(ctx, repo, func() error { return meta.ErrNotFound })
 }

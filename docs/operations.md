@@ -55,6 +55,12 @@ To roll back the home below the release that has these keys: the older release r
 
 `motte repo move` gives a repository of this server a home on another motte server (`docs/architecture.md`, section Move to a home). The refs live there afterwards, and this server keeps the objects and serves the repository as before. **There is no way back yet: no command makes this server the home again.**
 
+The way back will need a check of the whole history, which counts each commit and each link to a parent. It takes at most 1,000,000 of them together, and refuses a larger history. Count them before the move, in a clone that has every branch and tag:
+
+```bash
+git rev-list --parents --all | wc -w
+```
+
 Before the first move:
 
 1. Replace every replica of both servers with one release that is newer than v0.77.0. An older replica ignores the hold, so it can move a ref in the last step, and it acts as the home after the switch. The command stops when a replica answers that it does not know the move, but it cannot see each replica: check them.

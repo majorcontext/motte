@@ -867,14 +867,24 @@ func (c *Client) HomeMove(ctx context.Context, path string) (api.HomeMove, error
 
 // PassHomeMove sends the refs of the repository at path to the home of its move. DefaultPassBudget, or the budget that
 // WithBudget sets, bounds it.
-func (c *Client) PassHomeMove(ctx context.Context, path string, p api.PassHomeMove) (api.HomeMovePass, error) {
+func (c *Client) PassHomeMove(ctx context.Context, path string, p api.PassHomeMove) (out api.HomeMovePass, err error) {
+	err = c.pass(ctx, path, "home-move", p, &out)
+	return out, err
+}
+
+// PassHomeReturn copies what the refs at the home of the repository at path reach, and checks that all of it is at the
+// server. It has the time limit of PassHomeMove.
+func (c *Client) PassHomeReturn(ctx context.Context, path string) (out api.HomeReturnPass, err error) {
+	err = c.pass(ctx, path, "home-return", nil, &out)
+	return out, err
+}
+
+func (c *Client) pass(ctx context.Context, path, kind string, in, out any) error {
 	budget := c.budget
 	if !c.set {
 		budget = DefaultPassBudget
 	}
-	var out api.HomeMovePass
-	err := c.doWithin(ctx, budget, http.MethodPost, "/v1/repos"+segs(path, "home-move", "pass"), p, &out)
-	return out, err
+	return c.doWithin(ctx, budget, http.MethodPost, "/v1/repos"+segs(path, kind, "pass"), in, out)
 }
 
 // HoldHomeMove holds the writes of the repository at path for a move, or ends the hold.

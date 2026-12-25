@@ -74,7 +74,7 @@ func (u *Copy) Serve(ctx context.Context, sink CopySink) error {
 			have = append(have, u.Have[i])
 		}
 	}
-	want, tags, err := u.peel(ctx)
+	want, tags, err := peel(ctx, u.Objects, u.Want)
 	if err != nil {
 		return err
 	}
@@ -105,7 +105,7 @@ func (u *Copy) send(ctx context.Context, sink CopySink, want gitpack.SHA, tags, 
 	if err := c.walkTrees(edges, c.skip, nil); err != nil {
 		return err
 	}
-	order, chain := c.oldestFirst(want)
+	order, chain := c.oldestFirst(want), c.chain(want)
 	if err := sink.Chain(sample(chain, CopyChain)); err != nil {
 		return err
 	}
@@ -136,10 +136,11 @@ func (u *Copy) send(ctx context.Context, sink CopySink, want gitpack.SHA, tags, 
 	return w.window(append(commits, tags...), u.Want, true)
 }
 
-// peel follows the tags of the want to its commit. It returns the tags, each after the object that it names.
-func (u *Copy) peel(ctx context.Context) (want gitpack.SHA, tags []gitpack.SHA, err error) {
-	for want = u.Want; ; {
-		t, data, err := getMeta(ctx, u.Objects, want)
+// peel follows the tags of name to its commit. It returns the tags, each after the object that it names, and with an
+// error the object that it stopped at.
+func peel(ctx context.Context, objs Objects, name gitpack.SHA) (want gitpack.SHA, tags []gitpack.SHA, err error) {
+	for want = name; ; {
+		t, data, err := getMeta(ctx, objs, want)
 		if errors.Is(err, ErrNotFound) && len(tags) > 0 {
 			err = ErrIncomplete
 		}
@@ -158,9 +159,8 @@ func (u *Copy) peel(ctx context.Context) (want gitpack.SHA, tags []gitpack.SHA, 
 	}
 }
 
-// oldestFirst returns the commits of the walk that no have reaches, each after its parents, and the first-parent chain
-// of want, newest first. When a commit of the chain has its turn, the commits before it are the ones that it reaches.
-func (c *collector) oldestFirst(want gitpack.SHA) (order []*commitNode, chain []gitpack.SHA) {
+// chain returns the first-parent chain of want that no have reaches, newest first.
+func (c *collector) chain(want gitpack.SHA) (chain []gitpack.SHA) {
 	for n := c.commits[want]; n != nil && !n.unint; {
 		chain = append(chain, n.sha)
 		if len(n.parents) == 0 {
@@ -168,6 +168,12 @@ func (c *collector) oldestFirst(want gitpack.SHA) (order []*commitNode, chain []
 		}
 		n = c.commits[n.parents[0]]
 	}
+	return chain
+}
+
+// oldestFirst returns the commits of the walk that no have reaches, each after its parents. With one want, the commits
+// before a commit of its chain are the ones that the commit reaches.
+func (c *collector) oldestFirst(wants ...gitpack.SHA) (order []*commitNode) {
 	type step struct {
 		n    *commitNode
 		next int
@@ -180,18 +186,20 @@ func (c *collector) oldestFirst(want gitpack.SHA) (order []*commitNode, chain []
 			stack = append(stack, step{n: n})
 		}
 	}
-	push(want)
-	for len(stack) > 0 {
-		top := &stack[len(stack)-1]
-		if top.next < len(top.n.parents) {
-			top.next++
-			push(top.n.parents[top.next-1])
-			continue
+	for _, want := range wants {
+		push(want)
+		for len(stack) > 0 {
+			top := &stack[len(stack)-1]
+			if top.next < len(top.n.parents) {
+				top.next++
+				push(top.n.parents[top.next-1])
+				continue
+			}
+			order = append(order, top.n)
+			stack = stack[:len(stack)-1]
 		}
-		order = append(order, top.n)
-		stack = stack[:len(stack)-1]
 	}
-	return order, chain
+	return order
 }
 
 // childFirst appends to trees the trees that root reaches and no walk before it recorded, each after the trees in it,

@@ -41,6 +41,11 @@ type HomeOpen struct {
 // HomeReturnStore takes a repository back from its home. The home closes for ever before the other server opens, so no
 // two servers take writes at one time. Its methods take the repository text, and answer ErrRepoDeleted and ErrNotFound.
 type HomeReturnStore interface {
+	// ProvenCommits lists the commits that AddProven stored, in the order of their names.
+	ProvenCommits(ctx context.Context, repo string) ([]string, error)
+	// AddProven stores commits that this server holds with all that they reach. A stored one stays, because no object of a
+	// repository goes before the repository. ErrNotFound for a repository with no home elsewhere.
+	AddProven(ctx context.Context, repo string, commits []string) error
 	// CloseHome makes the server of the move the home of the repository, ends the move and stores e, in one unit. It needs
 	// a move with c.Kid, the hold, no land that is not done, and that the refs are c.Refs by name, commit and generation:
 	// ErrNotFound with no move, ErrMoveDiffers, ErrHoldLost, ErrLandsOpen, ErrRefsMoved, in that order. A repository that is

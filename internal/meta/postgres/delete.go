@@ -115,6 +115,7 @@ var purgePages = []string{
 	`DELETE FROM history_marks WHERE repo = $1 AND $2::bigint > 0`,
 	`DELETE FROM repo_moves WHERE repo = $1 AND $2::bigint > 0`,
 	`DELETE FROM repo_move_refs WHERE (repo, name) IN (SELECT repo, name FROM repo_move_refs WHERE repo = $1 ORDER BY name LIMIT $2)`,
+	`DELETE FROM proven_commits WHERE (repo, commit_sha) IN (SELECT repo, commit_sha FROM proven_commits WHERE repo = $1 ORDER BY commit_sha LIMIT $2)`,
 	`DELETE FROM home_refs WHERE (repo, name) IN (SELECT repo, name FROM home_refs WHERE repo = $1 ORDER BY name LIMIT $2)`,
 	`DELETE FROM land_queue WHERE (repo, id) IN (SELECT repo, id FROM land_queue WHERE repo = $1 ORDER BY id LIMIT $2)`,
 	`DELETE FROM land_leases WHERE (repo, ref) IN (SELECT repo, ref FROM land_leases WHERE repo = $1 ORDER BY ref LIMIT $2)`,

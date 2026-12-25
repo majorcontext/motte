@@ -47,6 +47,8 @@ type moveRefused struct {
 }
 
 var moveTexts = map[api.MoveReason]string{
+	api.MoveHomeHere:     "the home of the repository is this server",
+	api.MoveHistoryLarge: "the history has too many commits, or one commit adds too many files, for the check that it is here",
 	api.MoveOtherHome:    "the repository moves to another home already: abandon that move first",
 	api.MoveUnknownHome:  "this server has no address for the home of the move",
 	api.MoveHomeNotNew:   "the repository at the home is not as its create left it",

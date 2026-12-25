@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -108,4 +109,41 @@ func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry
 	}
 	h, _, _, err := s.homeState(ctx, o.Repo)
 	return sqlcore.Refused(err, h.Away(o.Home), meta.ErrHomeHere)
+}
+
+func (s *Store) ProvenCommits(ctx context.Context, repo string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, sqlcore.ProvenCommits, repo, "", -1)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list proven commits: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var commit string
+		if err := rows.Scan(&commit); err != nil {
+			return nil, fmt.Errorf("sqlite: list proven commits: %w", err)
+		}
+		out = append(out, commit)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: list proven commits: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) AddProven(ctx context.Context, repo string, commits []string) error {
+	list, err := json.Marshal(append([]string{}, commits...))
+	if err != nil {
+		return fmt.Errorf("sqlite: add proven commits: %w", err)
+	}
+	return s.homeErr(ctx, "add proven commits", repo, inTx(ctx, s.db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, sqlcore.AddProven, repo, string(list)); err != nil {
+			return err
+		}
+		_, homed, err := homeRef(ctx, tx, repo, "")
+		if err == nil && !homed {
+			return meta.ErrNotFound
+		}
+		return err
+	}))
 }
