@@ -307,7 +307,7 @@ func (s *Server) getHomeRef(w http.ResponseWriter, r *http.Request, c call, h *h
 	if err != nil {
 		return err
 	}
-	if _, err := s.copyMissing(r.Context(), c.repo, h, hr.wait, tip); err != nil {
+	if err := s.copyMissing(r.Context(), c.repo, h, hr.wait, tip); err != nil {
 		return homeLacks(err, h, tip)
 	}
 	s.writeJSON(w, http.StatusOK, api.Ref{Name: ref.Name, Commit: ref.Commit, Generation: ref.Generation, Home: h.name})
@@ -338,8 +338,9 @@ func (s *Server) homeRef(r *http.Request, hr *homeRead, name string) (api.Ref, e
 	return ref, err
 }
 
-// fromHome is a read that names commits. When it finds one missing in a repository with a home elsewhere, the server
-// copies the commit from there and reads again. The first read has given back its memory before the wait.
+// fromHome is a read that names commits. When it misses in a repository with a home elsewhere, the server copies the
+// commits that it lacks from there and reads again. It reads again also when it lacks none, because a copy can end
+// after the first read. The first read has given back its memory before the wait.
 func (s *Server) fromHome(read handlerFunc, named func(r *http.Request, body []byte) []string) handlerFunc {
 	return func(w http.ResponseWriter, r *http.Request, c call) error {
 		if len(s.homes.byName) == 0 || c.repo.Prefix != repos.Prefix {
@@ -366,11 +367,7 @@ func (s *Server) fromHome(read handlerFunc, named func(r *http.Request, body []b
 		}
 		wait := h.patience()
 		defer wait.Stop()
-		copied, cerr := s.copyMissing(r.Context(), c.repo, h, wait, commits...)
-		if cerr != nil {
-			return cerr
-		}
-		if !copied {
+		if err := s.copyMissing(r.Context(), c.repo, h, wait, commits...); err != nil {
 			return err
 		}
 		if body != nil {
@@ -404,23 +401,21 @@ func bodyCommits(_ *http.Request, body []byte) []string {
 // patience is the timer of the longest wait of one request for copies.
 func (h *homePeer) patience() *quartz.Timer { return h.clock.NewTimer(h.limits.HomeWait, "home") }
 
-// copyMissing copies the commits that this server lacks and reports whether there was one. It waits until wait fires.
-func (s *Server) copyMissing(ctx context.Context, repo store.Repo, h *homePeer, wait *quartz.Timer, commits ...gitpack.SHA) (bool, error) {
+// copyMissing copies the commits that this server lacks. It waits until wait fires.
+func (s *Server) copyMissing(ctx context.Context, repo store.Repo, h *homePeer, wait *quartz.Timer, commits ...gitpack.SHA) error {
 	has, err := s.objects.Has(ctx, repo, commits)
 	if err != nil {
-		return false, err
+		return err
 	}
-	copied := false
 	for i, ok := range has {
 		if ok {
 			continue
 		}
 		if err := s.waitCopy(ctx, repo, h, wait, commits[i]); err != nil {
-			return false, err
+			return err
 		}
-		copied = true
 	}
-	return copied, nil
+	return nil
 }
 
 // waitCopy joins the copy of the commit, or starts it, and waits for it until wait fires. The copy goes on when the

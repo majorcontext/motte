@@ -255,7 +255,7 @@ func (s *Server) descendsFrom(r *http.Request, hr *homeRead, ref api.Ref, old st
 	hr.h.resumeFrom(hr.repo, base)
 	need := tip
 	for range homeAttempts {
-		if _, err := s.copyMissing(r.Context(), hr.repo, hr.h, hr.wait, need); err != nil {
+		if err := s.copyMissing(r.Context(), hr.repo, hr.h, hr.wait, need); err != nil {
 			return "", homeLacks(err, hr.h, need)
 		}
 		err := s.walkHome(r, hr.repo, tip, base)

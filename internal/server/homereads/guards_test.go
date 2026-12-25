@@ -281,3 +281,44 @@ func TestAFailedReadOfTheRepoRowIsNoMissingCommit(t *testing.T) {
 	_, err = node.Commit(t.Context(), strings.Repeat("a", 40))
 	failsWith(t, err, 500, api.CodeInternal, nil)
 }
+
+// hookedRepos runs hook in the read of a row that brings left to zero.
+type hookedRepos struct {
+	meta.Store
+	left atomic.Int32
+	hook func()
+}
+
+func (h *hookedRepos) Repo(ctx context.Context, path string) (meta.Repo, error) {
+	if h.left.Add(-1) == 0 {
+		h.hook()
+	}
+	return h.Store.Repo(ctx, path)
+}
+
+// TestAReadHasTheCommitOfACopyThatEndsAfterItsMiss covers a copy that ends between the first read here and the look for
+// what this server lacks. A 200 with no body would hide the miss.
+func TestAReadHasTheCommitOfACopyThatEndsAfterItsMiss(t *testing.T) {
+	t.Parallel()
+	db, err := sqlite.Open(t.Context(), sqlite.Memory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	store := &hookedRepos{Store: db}
+	r := newRigOn(t, testserver.WithMeta(store))
+	one := r.line(1, "")
+	store.hook = func() {
+		if _, err := r.reader().Commit(t.Context(), one); err != nil {
+			t.Error(err)
+		}
+	}
+	// The check of the grant reads the row first, and the look for the home reads it second.
+	store.left.Store(2)
+	if got, err := r.reader().Commit(t.Context(), one); err != nil || got.Tree == "" {
+		t.Errorf("commit = %+v, %v", got, err)
+	}
+	if store.left.Load() > 0 {
+		t.Error("the read did not look for the home")
+	}
+}
