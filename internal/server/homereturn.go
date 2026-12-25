@@ -213,7 +213,7 @@ func (s *Server) waitProven(ctx context.Context, hr *homeRead, commits []string,
 			return nil
 		}
 		slices.Sort(names)
-		tips, err := parseSHAs(slices.Compact(names))
+		tips, err := storedSHAs(slices.Compact(names))
 		if err != nil {
 			return err
 		}
@@ -237,7 +237,7 @@ func (s *Server) runProof(h *homePeer, repo store.Repo, tips []gitpack.SHA) erro
 		return err
 	}
 	p := &proof{s: s, h: h, repo: repo, kept: h.now(), copied: map[gitpack.SHA]bool{}}
-	if p.proven, err = parseSHAs(known); err != nil {
+	if p.proven, err = storedSHAs(known); err != nil {
 		return err
 	}
 	if err = p.prove(tips...); err == nil {

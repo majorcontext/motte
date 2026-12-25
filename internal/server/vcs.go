@@ -106,6 +106,11 @@ func parseSHAs(in []string) ([]gitpack.SHA, error) {
 	if len(in) > blobsMax {
 		return nil, store.ErrTooLarge
 	}
+	return storedSHAs(in)
+}
+
+// storedSHAs is parseSHAs for names that do not come from one request, so nothing bounds their number here.
+func storedSHAs(in []string) ([]gitpack.SHA, error) {
 	out := make([]gitpack.SHA, len(in))
 	for i, h := range in {
 		var err error
