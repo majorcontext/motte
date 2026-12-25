@@ -28,6 +28,10 @@ type SmallDrainer interface {
 // holds its op-heads lock.
 const OpHeadsBudget = 2 * time.Second
 
+// HomePushBudget bounds a ref write that waits for the home of the repository. It is longer than the 20 seconds that the
+// server waits for the commit to arrive there and its calls before and after, so the server answers first.
+const HomePushBudget = 45 * time.Second
+
 // OpObjectStore keeps the operations and views of the op log of the workspace that the grant names.
 type OpObjectStore interface {
 	PutOp(ctx context.Context, kind, id string, data []byte) error

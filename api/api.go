@@ -214,6 +214,8 @@ type Ref struct {
 	// Protected and Fixed tell the key of another server that a write of the ref will be refused. Only such a key gets them.
 	Protected bool `json:"protected,omitempty"`
 	Fixed     bool `json:"fixed,omitempty"`
+	// Home names the server that answered, when the repository has its home elsewhere. Only a read of one ref has it.
+	Home string `json:"home,omitempty"`
 }
 
 type Refs struct {

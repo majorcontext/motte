@@ -66,6 +66,10 @@ pub struct State {
     /// The refs by name as (commit, generation); `ref_counter` is the last generation handed out.
     pub refs: BTreeMap<String, (String, i64)>,
     pub ref_counter: i64,
+    /// The home of the repo. A `wait` of a swap is refused without one.
+    pub home: Option<String>,
+    /// Every swap answers `vcs_home_pushing` until a test clears this.
+    pub home_pushing: bool,
     /// The objects of the op log by (type, id).
     pub op_objects: HashMap<(String, String), Vec<u8>>,
     /// The reports of the `workspace` op, as (head operation, commit, generation).
@@ -779,8 +783,22 @@ fn refs(st: &mut State, rq: &Value) -> Answer {
             let all: Vec<Value> = st.refs.iter().map(|(n, r)| view(n, r)).collect();
             return Ok(json!({ "refs": all }));
         }
-        let found = st.refs.get(name).ok_or_else(not_found)?;
-        return Ok(json!({"ref": view(name, found)}));
+        let home = st.home.clone();
+        let Some(found) = st.refs.get(name) else {
+            let mut rs = fail(st, "vcs_not_found", "not found");
+            if let Some(home) = home {
+                rs["home"] = home.into();
+            }
+            return Ok(rs);
+        };
+        let mut found = view(name, found);
+        if let Some(home) = home {
+            found["home"] = home.into();
+        }
+        return Ok(json!({ "ref": found }));
+    }
+    if st.home.is_none() && rq["wait"].as_bool().unwrap_or(false) {
+        return Err(invalid("a wait of a repo that has no home"));
     }
     let delete = rq["delete"].as_bool().unwrap_or(false);
     let expect = rq["expect"].as_i64().unwrap_or(0);
@@ -788,6 +806,9 @@ fn refs(st: &mut State, rq: &Value) -> Answer {
     let bad = !valid_ref_name(name) || expect < 0 || (delete && expect < 1);
     if bad || (!delete && !is_sha(commit)) {
         return Err(invalid("bad swapref"));
+    }
+    if st.home_pushing {
+        return Err(("vcs_home_pushing", "the commit is on its way".to_owned()));
     }
     let stored = st.refs.get(name).cloned();
     if stored.as_ref().map_or(0, |r| r.1) != expect {

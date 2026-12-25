@@ -276,6 +276,14 @@ pub struct RefInfo {
     pub generation: i64,
 }
 
+/// What a read of one ref found. `home` names the server that owns the refs of the repo, when that
+/// is not the server of the workspace.
+#[derive(Debug)]
+pub struct RefFound {
+    pub stored: Option<RefInfo>,
+    pub home: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum RefSwap {
     /// The new ref, or `None` after a delete.
@@ -1592,6 +1600,39 @@ impl CtlClient {
         Ok(self.call_as::<wire::RefReply>(&req)?.stored)
     }
 
+    /// Reads one ref, absent or not, with the home of the repo.
+    pub fn find_ref(&self, name: &str) -> StoreResult<RefFound> {
+        let req = Request::Refs {
+            name: Some(name.to_owned()),
+        };
+        let v = self.exchange(&req).inspect_err(|e| self.failed(e))?;
+        let home = |v: &Value| v.get("home").and_then(Value::as_str).map(str::to_owned);
+        match Self::answered(&v) {
+            None => Ok(RefFound {
+                home: v.get("ref").and_then(home),
+                stored: Some(parse::<wire::RefReply>(v)?.stored),
+            }),
+            Some(e) if e.is(&Code::NotFound) => Ok(RefFound {
+                stored: None,
+                home: home(&v),
+            }),
+            Some(e) => {
+                self.failed(&e);
+                Err(e)
+            }
+        }
+    }
+
+    /// The claim epoch that signs the grants of the daemon; `None` from a daemon that names none.
+    pub fn epoch(&self) -> StoreResult<Option<u64>> {
+        #[derive(Deserialize)]
+        struct Reply {
+            #[serde(default)]
+            epoch: Option<u64>,
+        }
+        Ok(self.call_as::<Reply>(&Request::Whoami)?.epoch)
+    }
+
     /// Swaps a ref when its stored generation is `expect` (0 creates it), or deletes it with
     /// `delete`. A lost race is `RefSwap::Conflict` with the stored ref, so the caller retries
     /// from the winner. A swap whose answer is lost is judged by reading the ref.
@@ -1607,6 +1648,7 @@ impl CtlClient {
             expect,
             commit: (!delete).then(|| commit.to_owned()),
             delete,
+            wait: false,
         };
         match self.swap_once(&req) {
             Err(StoreError::AnswerLost { .. }) => {}
@@ -1626,6 +1668,18 @@ impl CtlClient {
             Some(r) if r.generation != expect => Ok(RefSwap::Conflict(stored)),
             _ => self.swap_once(&req),
         }
+    }
+
+    /// The swap of a commit in a repo whose home is another server: the daemon waits up to 45 seconds
+    /// for the commit to arrive there. The caller judges a lost answer.
+    pub fn swap_ref_at_home(&self, name: &str, expect: i64, commit: &str) -> StoreResult<RefSwap> {
+        self.swap_once(&Request::SwapRef {
+            name: name.to_owned(),
+            expect,
+            commit: Some(commit.to_owned()),
+            delete: false,
+            wait: true,
+        })
     }
 
     fn swap_once(&self, req: &Request) -> StoreResult<RefSwap> {

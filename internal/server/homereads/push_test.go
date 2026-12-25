@@ -159,12 +159,15 @@ func TestAPushSendsOnlyWhatItsCommitReaches(t *testing.T) {
 			t.Errorf("the home names %+v, which is %+v, %v", row.Actor, who, err)
 		}
 	}
+	if ref, err := node.Ref(t.Context(), "topic"); err != nil || ref.Home != "east" || ref.Commit != topic.Commit {
+		t.Errorf("a read of the ref = %+v, %v, want one that names the home", ref, err)
+	}
 	round(lose(func(q *http.Request) bool { return q.Method == http.MethodDelete }))
 	if err := node.DeleteRef(t.Context(), "topic", topic.Generation); err != nil {
 		t.Fatalf("a delete whose answer was lost: %v", err)
 	}
 	_, err = r.reader().Ref(t.Context(), "topic")
-	failsWith(t, err, 404, api.CodeNotFound, nil)
+	failsWith(t, err, 404, api.CodeNotFound, map[string]string{"home": "east"})
 }
 
 // TestAPushThatWasCutGoesOnAfterTheLastWindow covers a long push that starts from nothing each time, and one whose

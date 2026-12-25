@@ -296,6 +296,10 @@ func (s *Server) getHomeRef(w http.ResponseWriter, r *http.Request, c call, h *h
 	hr := &homeRead{h: h, guards: guards, repo: c.repo, wait: h.patience()}
 	defer hr.wait.Stop()
 	ref, err := s.homeRef(r, hr, name)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, api.CodeNotFound, "not found", map[string]any{"home": h.name})
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -306,7 +310,7 @@ func (s *Server) getHomeRef(w http.ResponseWriter, r *http.Request, c call, h *h
 	if _, err := s.copyMissing(r.Context(), c.repo, h, hr.wait, tip); err != nil {
 		return homeLacks(err, h, tip)
 	}
-	s.writeJSON(w, http.StatusOK, api.Ref{Name: ref.Name, Commit: ref.Commit, Generation: ref.Generation})
+	s.writeJSON(w, http.StatusOK, api.Ref{Name: ref.Name, Commit: ref.Commit, Generation: ref.Generation, Home: h.name})
 	return nil
 }
 

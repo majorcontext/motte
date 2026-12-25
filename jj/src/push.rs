@@ -94,6 +94,27 @@ impl Fail {
         }
     }
 
+    /// Says that nothing was recorded here, which bookmarks moved at the home, and the failure that
+    /// ended the push before this one.
+    pub fn unrecorded_at(self, home: &str, moved: &[&str], before: Option<Self>) -> Self {
+        let message = self.error.error.to_string();
+        let message = message
+            .strip_suffix("; nothing was recorded")
+            .unwrap_or(&message);
+        let before = before.map_or_else(String::new, |f| format!("{}; ", f.error.error));
+        let moved = if moved.is_empty() {
+            String::new()
+        } else {
+            format!("{} moved at {home}, and ", moved.join(", "))
+        };
+        Self {
+            outcome: self.outcome,
+            error: user_error(format!(
+                "{before}{message}; {moved}nothing was recorded here: run jj motte fetch to see what is at {home}"
+            )),
+        }
+    }
+
     pub fn into_error(self) -> CommandError {
         self.error
     }
@@ -193,7 +214,7 @@ async fn push(ui: &mut Ui, helper: &CommandHelper, args: &PushArgs) -> Result<()
         repo_config::native(helper.settings()).map_err(|e| Fail::new(Outcome::Refused, e))?
     {
         if deletes.is_empty() {
-            return native_push::push(ui, &mut ws, &names, &native).await;
+            return native_push::push(ui, helper, &mut ws, &names, &native).await;
         }
         return native_delete::delete(ui, &mut ws, &deletes, &native).await;
     }

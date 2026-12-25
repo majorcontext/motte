@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 
-use jj_cli::cli_util::WorkspaceCommandHelper;
+use jj_cli::cli_util::{CommandHelper, WorkspaceCommandHelper};
 use jj_cli::ui::Ui;
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
@@ -9,6 +9,7 @@ use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use motte_jj::ctl::{Code, CtlClient, RefInfo, RefSwap};
 
 use crate::daemon;
+use crate::home_push::{self, Home};
 use crate::init_cmd::WALK_LIMIT;
 use crate::native_check;
 use crate::push::{self, Fail, Outcome, REMOTE, Target, store_fail};
@@ -18,6 +19,7 @@ use motte_jj::context::{note, stage};
 
 pub async fn push(
     ui: &mut Ui,
+    helper: &CommandHelper,
     ws: &mut WorkspaceCommandHelper,
     names: &[String],
     native: &Native,
@@ -44,8 +46,11 @@ pub async fn push(
 
     stage("check_start");
     let mut stored = vec![];
+    let mut home = None;
     for t in &targets {
-        stored.push(read_ref(&ctl, &t.name, "pushed")?);
+        let found = ctl.find_ref(&t.name).map_err(|e| store_fail(e, "pushed"))?;
+        stored.push(found.stored);
+        home = home.or(found.home);
     }
     refuse_default_rewrite(&repo, &targets, &stored, native).await?;
     let moving: Vec<CommitId> = targets
@@ -60,24 +65,41 @@ pub async fn push(
 
     stage("swap_start");
     push::claim(&ctl, "pushed")?;
-    let (done, failure) = swap_all(&ctl, &targets, &stored);
+    if let Some(home) = home {
+        return home_push::push(ui, helper, ws, &ctl, &targets, &stored, &home).await;
+    }
+    let (done, failure) = swap_all(&ctl, &targets, &stored, None);
     stage("swap_done");
-    let swapped = done.iter().any(|(_, swapped)| *swapped);
-    if !done.is_empty() {
-        let moved: Vec<String> = done
-            .iter()
-            .filter(|(_, swapped)| *swapped)
-            .map(|(t, _)| t.name.clone())
-            .collect();
-        let recorded: Vec<Target> = done.into_iter().map(|(t, _)| t).collect();
-        if let Err(e) = push::record(ui, ws, &recorded, !swapped).await {
-            let moved: Vec<&str> = moved.iter().map(String::as_str).collect();
-            return Err(failure.unwrap_or(if moved.is_empty() {
-                e
-            } else {
-                e.after("pushed", &moved)
-            }));
-        }
+    let recorded: Vec<Target> = done.iter().map(|(t, _)| t.clone()).collect();
+    record(ui, ws, &recorded, &moved(&done), failure).await
+}
+
+/// The targets that the store holds at the pushed commit, each with whether this call moved it, and
+/// the failure that stopped the push.
+pub(crate) type Swaps = (Vec<(Target, bool)>, Option<Fail>);
+
+pub(crate) fn moved(done: &[(Target, bool)]) -> Vec<&str> {
+    let moved = done.iter().filter(|(_, swapped)| *swapped);
+    moved.map(|(t, _)| t.name.as_str()).collect()
+}
+
+/// Records `targets`, of which `moved` moved, and returns the failure of the push, or else the one
+/// of the record.
+pub(crate) async fn record(
+    ui: &mut Ui,
+    ws: &mut WorkspaceCommandHelper,
+    targets: &[Target],
+    moved: &[&str],
+    failure: Option<Fail>,
+) -> Result<(), Fail> {
+    if !targets.is_empty()
+        && let Err(e) = push::record(ui, ws, targets, moved.is_empty()).await
+    {
+        return Err(failure.unwrap_or(if moved.is_empty() {
+            e
+        } else {
+            e.after("pushed", moved)
+        }));
     }
     failure.map_or(Ok(()), Err)
 }
@@ -155,16 +177,16 @@ async fn refuse_default_rewrite(
     Ok(())
 }
 
-/// Moves the refs one after another. Returns the targets that the store now holds at the pushed
-/// commit, each with whether this call moved it, and the failure that stopped the loop.
-fn swap_all(
+/// Moves the refs one after another until one fails.
+pub(crate) fn swap_all(
     ctl: &CtlClient,
     targets: &[Target],
     stored: &[Option<RefInfo>],
-) -> (Vec<(Target, bool)>, Option<Fail>) {
+    home: Option<&Home>,
+) -> Swaps {
     let mut done: Vec<(Target, bool)> = vec![];
     for (t, s) in targets.iter().zip(stored) {
-        match swap(ctl, t, s.as_ref()) {
+        match swap(ctl, t, s.as_ref(), home) {
             Ok(swapped) => done.push((t.clone(), swapped)),
             Err(fail) => {
                 let pushed: Vec<&str> = done
@@ -186,7 +208,12 @@ fn swap_all(
 
 /// Moves one ref when the store holds the commit that `NAME@origin` records. Returns false for a
 /// ref that is at the commit already.
-fn swap(ctl: &CtlClient, t: &Target, stored: Option<&RefInfo>) -> Result<bool, Fail> {
+fn swap(
+    ctl: &CtlClient,
+    t: &Target,
+    stored: Option<&RefInfo>,
+    home: Option<&Home>,
+) -> Result<bool, Fail> {
     let held = stored.map(|r| r.commit.as_str());
     if held == Some(t.id.hex().as_str()) {
         return Ok(false);
@@ -200,14 +227,15 @@ fn swap(ctl: &CtlClient, t: &Target, stored: Option<&RefInfo>) -> Result<bool, F
     if held != t.lease.as_deref() {
         return Err(stale());
     }
-    match ctl.swap_ref(
-        &t.name,
-        stored.map_or(0, |r| r.generation),
-        &t.id.hex(),
-        false,
-    ) {
-        Ok(RefSwap::Swapped(_)) => Ok(true),
-        Ok(RefSwap::Conflict(_)) => Err(stale()),
-        Err(e) => Err(store_fail(e, "pushed")),
+    let expect = stored.map_or(0, |r| r.generation);
+    let swapped = match home {
+        Some(home) => home.swap(ctl, t, expect)?,
+        None => ctl
+            .swap_ref(&t.name, expect, &t.id.hex(), false)
+            .map_err(|e| store_fail(e, "pushed"))?,
+    };
+    match swapped {
+        RefSwap::Swapped(_) => Ok(true),
+        RefSwap::Conflict(_) => Err(stale()),
     }
 }

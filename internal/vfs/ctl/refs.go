@@ -14,7 +14,11 @@ var commitHex = regexp.MustCompile(`^[0-9a-f]{40}$`)
 // serveRefs answers refs and swapref. A lost swap carries the stored ref, so the shim that loses the race can retry
 // from the winner.
 func serveRefs(ctx context.Context, s store.RefStore, rq request) any {
-	ctx, cancel := context.WithTimeout(ctx, store.OpHeadsBudget)
+	budget := store.OpHeadsBudget
+	if rq.Op == "swapref" && rq.Wait {
+		budget = store.HomePushBudget
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	if rq.Op == "refs" && rq.Name == "" {
 		refs, err := s.Refs(ctx)

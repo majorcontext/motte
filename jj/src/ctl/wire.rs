@@ -132,6 +132,8 @@ pub enum Request {
         commit: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         delete: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wait: bool,
     },
     CommitSmall {
         id: String,

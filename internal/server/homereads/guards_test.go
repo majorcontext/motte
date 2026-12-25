@@ -37,6 +37,7 @@ func (r *rig) at(ref, commit string) {
 		r.t.Fatalf("%s = %+v, %v, want %s", ref, got, err, commit)
 	}
 	refs, err := r.reader().Refs(r.t.Context())
+	got.Home = ""
 	for _, l := range refs {
 		if l == got {
 			return

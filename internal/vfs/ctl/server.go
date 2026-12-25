@@ -207,7 +207,7 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 			ans = newFailure(CodeLineTooLong, "ctl: the request line is longer than the limit")
 		case json.Unmarshal(line, &rq) != nil:
 			ans = invalid("ctl: the request is not a JSON object")
-		case rq.Op == "readblob" || rq.Op == "blobclose" || rq.Op == "trees" || rq.Op == "drain":
+		case rq.Op == "readblob" || rq.Op == "blobclose" || rq.Op == "trees" || rq.Op == "drain" || rq.Op == "swapref" && rq.Wait:
 			hctx, stop := untilHangup(ctx, c)
 			ans = s.handle(hctx, state, rq)
 			stop()

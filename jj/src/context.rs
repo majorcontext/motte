@@ -257,6 +257,8 @@ pub struct CommandContext {
     pub(crate) bindings: Mutex<BTreeMap<PathBuf, crate::ctl::Binding>>,
     pub(crate) probes: Mutex<BTreeMap<PathBuf, crate::ctl::Conn>>,
     pub abandoned: AtomicBool,
+    /// The shared command lock of the command, which a long wait gives back.
+    pub command_lock: Mutex<Option<std::fs::File>>,
     pub(crate) ended: AtomicBool,
     pub(crate) closed: AtomicBool,
     pub(crate) retry_stalled_update: AtomicBool,

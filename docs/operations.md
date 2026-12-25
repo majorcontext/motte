@@ -20,7 +20,7 @@ To roll back: stop the callers that send `on_behalf` or use registered keys, and
 
 ## Repository homes: upgrade and rollback
 
-A repository can have its home, the server that owns its refs, on another motte server (`docs/architecture.md`, section Home of a repository). A server with the home in `MOTTE_HOMES` reads the refs and the missing commits of such a repository from there (section Reads from the home), and refuses its ref writes, lands and git routes. The guards of the repository turn the reads on, and the create below sets them. A repository that an earlier release created with a home has no guards: every read of its refs answers `vcs_home_elsewhere` until an operator runs `motte repo guards`. Set up the key of this server at the home first (see Keys of other servers).
+A repository can have its home, the server that owns its refs, on another motte server (`docs/architecture.md`, section Home of a repository). A server with the home in `MOTTE_HOMES` reads the refs and the missing commits of such a repository from there (section Reads from the home), and passes the pushes of nodes on to it (section Pushes to the home). It refuses every other ref write, the lands and the git routes. The guards of the repository turn the reads on, and the create below sets them. A repository that an earlier release created with a home has no guards: every read of its refs answers `vcs_home_elsewhere` until an operator runs `motte repo guards`. Set up the key of this server at the home first (see Keys of other servers).
 
 To upgrade: replace every replica first. Then set `MOTTE_HOMES`, and only then create the first repository with a home:
 

@@ -224,6 +224,221 @@ fn a_swap_whose_answer_is_lost_is_read_back_and_never_sent_twice() {
     assert_eq!(f.daemon.state.lock().unwrap().refs["feature"].0, commit);
 }
 
+/// A native workspace whose repo has its home at `east`, with the bookmark `topic` and a push of it
+/// that the home keeps waiting.
+fn push_that_waits(f: &Fixture) -> (Workspace, String, std::process::Child) {
+    let ws = native(f);
+    let commit = bookmark(f, &ws, "topic", "new");
+    let mut st = f.daemon.state.lock().unwrap();
+    st.home = Some("east".into());
+    st.home_pushing = true;
+    drop(st);
+    let push = f
+        .command(&ws.mount, &["motte", "push", "-b", "topic"], &[])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let limit = std::time::Duration::from_secs(30);
+    assert!(f.daemon.wait_for_op("swapref", 1, limit), "no swap came");
+    (ws, commit, push)
+}
+
+fn ended(push: std::process::Child) -> (bool, String) {
+    let out = push.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.success(), text)
+}
+
+fn at(f: &Fixture, ws: &Workspace, revset: &str) -> String {
+    let args = ["log", "-r", revset, "--no-graph", "-T", "commit_id"];
+    f.jj(&ws.mount, &args)
+}
+
+#[test]
+fn a_push_that_waits_for_the_home_lets_a_snapshot_run_and_records_the_commit_that_it_sent() {
+    let f = Fixture::with(FakeDaemon::full());
+    let (ws, commit, push) = push_that_waits(&f);
+    edit(&f, &ws, "edited during the push");
+    f.daemon.state.lock().unwrap().token = "b0:2".into();
+    let tick = f.jj(&ws.mount, &["motte", "snapshot"]);
+    assert!(tick.contains(r#""snapshot":true"#), "no snapshot: {tick}");
+    f.jj(&ws.mount, &["new", "-m", "later"]);
+    f.jj(&ws.mount, &["bookmark", "set", "topic", "-r", "@"]);
+    let later = at(&f, &ws, "topic");
+    f.daemon.state.lock().unwrap().home_pushing = false;
+    let (ok, text) = ended(push);
+    assert!(ok, "{text}");
+    assert!(text.contains("Sending to east"), "{text}");
+    assert!(text.contains("Still sending topic to east"), "{text}");
+    assert_eq!(f.daemon.state.lock().unwrap().refs["topic"].0, commit);
+    assert_eq!(at(&f, &ws, "topic@origin"), commit);
+    assert_eq!(at(&f, &ws, "topic"), later, "the bookmark went back");
+    let a = f.jj(&ws.mount, &["file", "show", "-r", "@", "a"]);
+    assert_eq!(a, "edited during the push");
+}
+
+#[test]
+fn a_push_whose_claim_changes_while_it_waits_for_the_home_records_nothing() {
+    let f = Fixture::with(FakeDaemon::full());
+    let (ws, commit, push) = push_that_waits(&f);
+    let mut st = f.daemon.state.lock().unwrap();
+    let heads = st.opheads.clone();
+    st.epoch += 1;
+    st.home_pushing = false;
+    drop(st);
+    let (ok, text) = ended(push);
+    assert!(!ok && text.contains("nothing was recorded here"), "{text}");
+    let st = f.daemon.state.lock().unwrap();
+    assert_eq!(st.refs["topic"].0, commit);
+    assert_eq!(st.opheads, heads, "the push wrote an operation");
+    drop(st);
+    let listed = f.jj(&ws.mount, &["bookmark", "list", "-a", "topic"]);
+    assert!(!listed.contains("@origin"), "{listed}");
+}
+
+#[test]
+fn a_push_that_is_killed_while_it_waits_for_the_home_is_finished_by_the_next_one() {
+    for arrived in [false, true] {
+        let f = Fixture::with(FakeDaemon::full());
+        let (ws, commit, mut push) = push_that_waits(&f);
+        push.kill().unwrap();
+        push.wait().unwrap();
+        let mut st = f.daemon.state.lock().unwrap();
+        st.home_pushing = false;
+        if arrived {
+            st.refs.insert("topic".into(), (commit.clone(), 9));
+        }
+        drop(st);
+        f.jj(&ws.mount, &["motte", "push", "-b", "topic"]);
+        assert_eq!(f.daemon.state.lock().unwrap().refs["topic"].0, commit);
+        assert_eq!(at(&f, &ws, "topic@origin"), commit, "arrived: {arrived}");
+    }
+}
+
+#[test]
+fn a_push_that_the_home_refuses_is_rejected_and_names_the_home() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = native(&f);
+    bookmark(&f, &ws, "topic", "new");
+    let mut st = f.daemon.state.lock().unwrap();
+    st.home = Some("east".into());
+    let refusal = ("swapref".into(), "vcs_ref_protected".into());
+    st.failing.extend([refusal]);
+    drop(st);
+    let (_, text, outcome) = run(&f, &ws, &["motte", "push", "-b", "topic"]);
+    assert_eq!(outcome, "rejected", "{text}");
+    assert!(text.contains("topic did not move at east"), "{text}");
+    assert_eq!(f.daemon.ops("swapref"), 1);
+}
+
+#[test]
+fn a_push_that_finds_its_commit_at_the_home_while_it_waits_succeeds() {
+    for fetched in [false, true] {
+        let f = Fixture::with(FakeDaemon::full());
+        let (ws, commit, push) = push_that_waits(&f);
+        let arrived = (commit.clone(), 9);
+        f.daemon
+            .state
+            .lock()
+            .unwrap()
+            .refs
+            .insert("topic".into(), arrived);
+        if fetched {
+            f.jj(&ws.mount, &["motte", "fetch", "-b", "topic"]);
+        }
+        f.daemon.state.lock().unwrap().home_pushing = false;
+        let (ok, text) = ended(push);
+        assert!(ok, "{text}");
+        assert_eq!(text.contains("changed during the push"), fetched, "{text}");
+        assert_eq!(at(&f, &ws, "topic@origin"), commit);
+    }
+}
+
+#[test]
+fn a_push_that_cannot_record_after_the_wait_names_the_cause_and_what_moved() {
+    for (op, code, want, cause) in [
+        (
+            "whoami",
+            "store_unavailable",
+            "network",
+            "cannot read the epoch",
+        ),
+        (
+            "opheads",
+            "store_unavailable",
+            "network",
+            "cannot confirm the claim",
+        ),
+        ("opheads", "vcs_claim_lost", "claim_lost", "lost its claim"),
+    ] {
+        for refused in [false, true] {
+            let f = Fixture::with(FakeDaemon::full());
+            let ws = native(&f);
+            let commit = bookmark(&f, &ws, "topic", "new");
+            f.jj(&ws.mount, &["bookmark", "create", "held", "-r", "topic"]);
+            let mut st = f.daemon.state.lock().unwrap();
+            st.home = Some("east".into());
+            st.fail_after = Some(("swapref".into(), op.into(), code.into()));
+            if refused {
+                st.refs.insert("held".into(), (commit, 9));
+                st.failing.insert("swapref".into(), "vcs_ref_fixed".into());
+            }
+            drop(st);
+            let push = ["motte", "push", "-b", "held", "-b", "topic"];
+            let (_, text, outcome) = run(&f, &ws, &push);
+            assert_eq!(outcome, want, "{text}");
+            assert!(text.contains(cause), "{text}");
+            assert!(text.contains("nothing was recorded here"), "{text}");
+            let swaps = if refused {
+                "topic did not move at east"
+            } else {
+                "held, topic moved at east"
+            };
+            assert!(text.contains(swaps), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_push_with_no_answer_of_the_home_does_not_say_that_nothing_was_pushed() {
+    for (code, sent) in [("vcs_home_unavailable", 1), ("store_unavailable", 4)] {
+        let f = Fixture::with(FakeDaemon::full());
+        let ws = native(&f);
+        bookmark(&f, &ws, "topic", "new");
+        let mut st = f.daemon.state.lock().unwrap();
+        st.home = Some("east".into());
+        st.failing.insert("swapref".into(), code.into());
+        drop(st);
+        let (_, text, outcome) = run(&f, &ws, &["motte", "push", "-b", "topic"]);
+        assert_eq!(outcome, "network", "{text}");
+        assert!(text.contains("not confirmed that topic moved"), "{text}");
+        assert!(!text.contains("nothing was pushed"), "{text}");
+        assert_eq!(f.daemon.ops("swapref"), sent, "{code}");
+    }
+}
+
+#[test]
+fn a_push_whose_answer_from_the_home_is_lost_reads_the_ref_before_it_reports() {
+    for read in ["ok", "claim_lost"] {
+        let f = Fixture::with(FakeDaemon::full());
+        let ws = native(&f);
+        let commit = bookmark(&f, &ws, "topic", "new");
+        let mut st = f.daemon.state.lock().unwrap();
+        st.home = Some("east".into());
+        st.lose_reply_after_apply = Some("swapref".into());
+        if read != "ok" {
+            st.fail_after = Some(("swapref".into(), "refs".into(), "vcs_claim_lost".into()));
+        }
+        drop(st);
+        let (_, text, outcome) = run(&f, &ws, &["motte", "push", "-b", "topic"]);
+        assert_eq!(outcome, read, "{text}");
+        assert!(!text.contains("nothing was pushed"), "{text}");
+        assert_eq!(f.daemon.ops("swapref"), 1, "the swap was sent again");
+        assert_eq!(f.daemon.state.lock().unwrap().refs["topic"].0, commit);
+    }
+}
+
 #[test]
 fn a_native_delete_removes_the_ref_and_forgets_origin_but_keeps_the_bookmark() {
     let f = Fixture::with(FakeDaemon::full());

@@ -36,6 +36,7 @@ type request struct {
 	Name        string   `json:"name"`
 	Commit      string   `json:"commit"`
 	Delete      bool     `json:"delete"`
+	Wait        bool     `json:"wait"`
 	Generation  int64    `json:"generation"`
 
 	SHA     string       `json:"sha"`
@@ -82,6 +83,7 @@ type failure struct {
 	Err  string   `json:"err"`
 	Code Code     `json:"code"`
 	Ref  *api.Ref `json:"ref,omitempty"`
+	Home string   `json:"home,omitempty"`
 }
 
 // newFailure builds an error answer. The text always contains the code, because a released shim matches the text
@@ -112,6 +114,10 @@ func StoreCode(err error) Code {
 // storeFail answers an error of a store call with its StoreCode.
 func storeFail(err error) failure {
 	f := newFailure(StoreCode(err), err.Error())
+	var answer *client.Error
+	if errors.As(err, &answer) {
+		f.Home, _ = answer.Details["home"].(string)
+	}
 	if errors.Is(err, client.ErrGenerationConflict) {
 		if ref, ok := client.CurrentRef(err); ok {
 			f.Ref = &ref

@@ -3,7 +3,8 @@
 //! exits, and the snapshot command holds it exclusive while it snapshots. jj's own
 //! `working_copy.lock` covers only the snapshot at the start of a command and the checkout at its
 //! end, so it cannot keep a timer snapshot out of the gap in which a command builds its
-//! transaction.
+//! transaction. A push that waits for the home of its repository gives the lock back for the wait, and
+//! loads the repository again before it builds a transaction.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
@@ -149,7 +150,7 @@ async fn locked(
             "a rebuild of the .jj did not finish; run `jj motte flush` to finish it",
         ));
     }
-    let _held = match acquire(repo_path.as_deref(), wait_for(subcommand)) {
+    let mut held = match acquire(repo_path.as_deref(), wait_for(subcommand)) {
         Acquired::Held(file) => file,
         Acquired::Busy => return Err(user_error("a snapshot tick holds the command lock")),
         Acquired::Warn(text) => {
@@ -157,7 +158,42 @@ async fn locked(
             None
         }
     };
-    next.call(ui, helper).await
+    let ctx = motte_jj::context::try_current();
+    if let Some(ctx) = &ctx {
+        *slot(ctx) = held.take();
+    }
+    let result = next.call(ui, helper).await;
+    if let Some(ctx) = &ctx {
+        slot(ctx).take();
+    }
+    result
+}
+
+fn slot(ctx: &motte_jj::context::CommandContext) -> std::sync::MutexGuard<'_, Option<File>> {
+    ctx.command_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs `wait` without the shared lock of the command, so that a snapshot tick can run meanwhile,
+/// and then takes the lock again. The repo can change during `wait`: the caller loads it again
+/// before it writes an operation. A lock that cannot be taken again is the second result.
+pub fn without<T>(repo_path: &Path, wait: impl FnOnce() -> T) -> (T, std::io::Result<()>) {
+    let Some(ctx) = motte_jj::context::try_current() else {
+        return (wait(), Ok(()));
+    };
+    let held = slot(&ctx).take();
+    let locked = held.is_some();
+    drop(held);
+    let out = wait();
+    if locked {
+        match lock_shared(repo_path, Wait::Block) {
+            Ok(file) => *slot(&ctx) = Some(file),
+            Err(LockError::Io(e)) => return (out, Err(e)),
+            Err(LockError::Busy) => unreachable!("a blocking wait is never busy"),
+        }
+    }
+    (out, Ok(()))
 }
 
 fn adds_a_workspace(helper: &CommandHelper) -> bool {
