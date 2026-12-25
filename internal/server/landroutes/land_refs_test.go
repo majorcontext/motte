@@ -1,4 +1,4 @@
-package server_test
+package landroutes_test
 
 import (
 	"context"
@@ -15,7 +15,7 @@ func TestMergeGrantWithRefsMovesOnlyMatchingRefs(t *testing.T) {
 		var o objSet
 		c1 := o.commit(map[string]string{"a": "1"}, "", "c1", l.root)
 		o.upload(t, l.env, l.repo)
-		scoped := l.Client(l.mint(l.cp, grant.Claims{Scope: grant.ScopeMerge, Repo: l.repo, Refs: []string{"feature/*"}}))
+		scoped := l.Client(l.Mint(t, l.Operator, grant.Claims{Scope: grant.ScopeMerge, Repo: l.repo, Refs: []string{"feature/*"}}))
 		if _, err := scoped.SwapRef(ctx, "feature/a", 0, l.root); err != nil {
 			t.Fatal(err)
 		}

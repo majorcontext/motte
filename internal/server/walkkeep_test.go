@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"go.majorcontext.com/motte/internal/server"
 	"go.majorcontext.com/motte/testserver"
 )
 
@@ -103,10 +102,4 @@ func TestAGitPushOfTheDefaultBranchKeepsTheWalkOfTheNewTip(t *testing.T) {
 	if got := keptWalks(t, g.Stack); !strings.Contains(strings.Join(got, " "), head) {
 		t.Fatalf("after a push of main to %s the kept walks are %v", head, got)
 	}
-}
-
-func closing(t *testing.T, s *server.Server) *server.Server {
-	t.Helper()
-	t.Cleanup(s.Close)
-	return s
 }

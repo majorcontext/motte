@@ -1,4 +1,4 @@
-package server_test
+package landroutes_test
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
-	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/internal/server/servertest"
 	"go.majorcontext.com/motte/meta"
 	"go.majorcontext.com/motte/testserver"
 )
@@ -25,7 +25,7 @@ func eachRunBackend(t *testing.T, fn func(t *testing.T, l *landEnv)) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			ts := testserver.Start(t, append(opts, testserver.WithRun())...)
-			fn(t, newLandEnv(t, &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node}))
+			fn(t, newLandEnv(t, envOf(t, ts)))
 		})
 	}
 }
@@ -40,16 +40,7 @@ func (l *landEnv) positionOf(ref, sha string) (api.CommitPosition, error) {
 
 func (l *landEnv) eventually(ref, sha string) api.CommitPosition {
 	l.t.Helper()
-	for {
-		got, err := l.positionOf(ref, sha)
-		if !errors.Is(err, client.ErrPositionsPending) {
-			if err != nil {
-				l.t.Fatal(err)
-			}
-			return got
-		}
-		<-l.PositionPasses
-	}
+	return servertest.WaitForPosition(l.t, l.Server, l.repo, ref, sha)
 }
 
 func (l *landEnv) numbered(t *testing.T, patterns ...string) {
@@ -244,7 +235,7 @@ func TestRemovingThePatternUnnumbersTheRefAndALargeRefMoveIsStaged(t *testing.T)
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			ts := testserver.Start(t, append(opts, limits)...)
-			l := newLandEnv(t, &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node})
+			l := newLandEnv(t, envOf(t, ts))
 			var o objSet
 			head := l.root
 			for i := range page + 5 {
@@ -406,7 +397,7 @@ func TestBackfillKeepsThePositionsOfAWriteThatMovesTheRefBetweenItsReads(t *test
 			t.Parallel()
 			h := &hookMeta{}
 			ts := testserver.Start(t, append(opts, testserver.WithRun(), testserver.WithMetaWrap(func(s meta.Store) meta.Store { h.Store = s; return h }))...)
-			l := newLandEnv(t, &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node})
+			l := newLandEnv(t, envOf(t, ts))
 			var o objSet
 			c1 := o.commit(map[string]string{"a": "1"}, "", "c1", l.root)
 			c2 := o.commit(map[string]string{"a": "2"}, "", "c2", c1)
@@ -446,7 +437,7 @@ func TestBackfillNumbersCommitsThatAMergeWriteUploadsDuringThePass(t *testing.T)
 			t.Parallel()
 			h := &hookMeta{}
 			ts := testserver.Start(t, append(opts, testserver.WithRun(), testserver.WithMetaWrap(func(s meta.Store) meta.Store { h.Store = s; return h }))...)
-			l := newLandEnv(t, &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node})
+			l := newLandEnv(t, envOf(t, ts))
 			var first, later objSet
 			c1 := first.commit(map[string]string{"a": "1"}, "", "c1", l.root)
 			c2 := later.commit(map[string]string{"a": "2"}, "", "c2", c1)
@@ -491,7 +482,7 @@ func TestLookupAnswersAServerErrorWhenTheTipCannotBeRead(t *testing.T) {
 				return nil
 			}}
 			ts := testserver.Start(t, append(opts, testserver.WithFaults(faults))...)
-			l := newLandEnv(t, &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node})
+			l := newLandEnv(t, envOf(t, ts))
 			var o objSet
 			c1 := o.commit(map[string]string{"a": "1"}, "", "c1", l.root)
 			o.upload(t, l.env, l.repo)

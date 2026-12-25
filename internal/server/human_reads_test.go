@@ -15,6 +15,7 @@ import (
 	"go.majorcontext.com/motte/identity/identitytest"
 	"go.majorcontext.com/motte/identity/oidc"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/server/servertest"
 	"go.majorcontext.com/motte/internal/testhook"
 	"go.majorcontext.com/motte/testserver"
 )
@@ -33,9 +34,11 @@ func TestAPersonWithAReadGrantReadsTheRepositoryOverThePersonRoutes(t *testing.T
 	c1 := o.commit(map[string]string{"a": "1"}, "", "c1", l.root)
 	o.upload(t, e, repoText)
 	p.upload(t, e, otherRepoText)
-	l.numbered(t, "main")
+	if err := e.Client(e.operator()).SetProtectedRefs(t.Context(), repoText, []string{"main"}); err != nil {
+		t.Fatal(err)
+	}
 	_, _ = l.land(l.merge, "main", l.root, c1)
-	l.eventually("main", c1)
+	servertest.WaitForPosition(t, ts, repoText, "main", c1)
 	_, _ = e.Client(e.MergeGrant(t, otherRepoText)).SwapRef(t.Context(), "main", 0, p.commit(nil, "", "root"))
 	commit, _ := l.reader.Commit(t.Context(), c1)
 	blob := gitpack.Hash(gitpack.Blob, []byte("1")).String()

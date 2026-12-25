@@ -1,4 +1,4 @@
-package server_test
+package landroutes_test
 
 import (
 	"context"
@@ -93,7 +93,7 @@ func (b *memBucket) GetRange(ctx context.Context, key string, off, n int64) ([]b
 
 // BenchmarkLand reports lands per second for C agents that each land small changes on one ref from a stale base. The
 // objects live on a filesystem bucket (fs, which syncs each pack) or in memory (mem). Run it once for each case:
-// go test -run '^$' -bench Land -benchtime 1x ./internal/server
+// go test -run '^$' -bench Land -benchtime 1x ./internal/server/landroutes
 func BenchmarkLand(b *testing.B) {
 	for _, backend := range []string{"sqlite", "postgres"} {
 		for _, store := range []string{"fs", "mem"} {
@@ -118,7 +118,7 @@ func benchLand(b *testing.B, backend, store string, agents int) {
 		moved.URL = srv.URL
 		ts = &moved
 	}
-	e := &env{Server: ts, Stack: testhook.Of(ts), url: ts.URL, cp: ts.Operator, node: ts.Node}
+	e := &env{Server: ts, Stack: testhook.Of(ts)}
 	l := &landEnv{env: e, repo: repoText}
 	e.t = &testing.T{}
 	total := max(2000, 3*agents)
