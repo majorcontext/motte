@@ -20,6 +20,7 @@ import (
 	"go.majorcontext.com/motte/identity/oidc"
 	"go.majorcontext.com/motte/internal/server"
 	"go.majorcontext.com/motte/internal/workers"
+	"go.majorcontext.com/motte/internal/worldstop"
 )
 
 func main() {
@@ -29,13 +30,14 @@ func main() {
 		}
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(log); err != nil {
+	if err := run(log, getenv, worldstop.Limit); err != nil {
 		log.Error("motte stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger) error {
+func run(log *slog.Logger, getenv func(string) string, limit func()) error {
+	limit()
 	cfg, err := loadConfig(getenv)
 	if err != nil {
 		return err

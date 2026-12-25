@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,6 +22,15 @@ import (
 func TestMain(m *testing.M) {
 	clientOptions = []client.Option{client.WithBudget(0)}
 	os.Exit(testcount.Run(m))
+}
+
+// Catches a server that serves without the limit of a stop of the world.
+func TestTheServerLimitsAStopOfTheWorld(t *testing.T) {
+	t.Parallel()
+	n := 0
+	if err := run(slog.New(slog.DiscardHandler), func(string) string { return "" }, func() { n++ }); err == nil || n != 1 {
+		t.Errorf("without a configuration: error %v, the limit was started %d times", err, n)
+	}
 }
 
 func TestRepoCreatePrintsThePathOfANewRepository(t *testing.T) {
