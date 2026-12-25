@@ -72,6 +72,14 @@ type layer struct {
 	stopPacks func()
 }
 
+func (y *layer) lowers() []lowerLayer {
+	out := []lowerLayer{y.lower}
+	for _, lm := range y.extra {
+		out = append(out, lm.ref.sh.lower)
+	}
+	return out
+}
+
 func (y *layer) endPacks() {
 	if y.stopPacks != nil {
 		y.stopPacks()

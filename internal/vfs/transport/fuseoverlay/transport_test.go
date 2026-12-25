@@ -197,6 +197,8 @@ func (l fakeLower) unmount(time.Time) error {
 	return nil
 }
 
+func (l fakeLower) lost() bool { return false }
+
 func (l fakeLower) close() { _ = l.rec("%sclose", l.kind) }
 
 func newTransport(t *testing.T) (*Transport, *fakeMnt) {
@@ -531,7 +533,7 @@ func TestParseMountinfo(t *testing.T) {
 	}
 }
 
-// Catches a pod that calls a foreign mount a lost volume, and so never turns ready, or that misses a lost volume.
+// Catches a foreign mount, or a bind of a volume that is served, that counts as a lost volume, and a lost volume that does not count.
 func TestPodMountsNamesTheVolumesOfTheStateDirectoryOnly(t *testing.T) {
 	t.Parallel()
 	proc := t.TempDir()
@@ -541,10 +543,15 @@ func TestPodMountsNamesTheVolumesOfTheStateDirectoryOnly(t *testing.T) {
 3 0 0:3 / / rw - overlay overlay rw,upperdir=/var/lib/x/upper
 4 0 0:4 / /pods/r rw - fuse.repos repos rw
 5 0 0:5 / /s/vol/a/lower ro - fuse.motte-vfs motte-vfs ro
+6 0 0:1 /sub /pods/u/volume-subpaths/a/c/0 rw - overlay overlay rw,upperdir=/s/vol/a/upper
+7 0 0:4 / /pods/u/volume-subpaths/r/c/0 rw - fuse.repos repos rw
+8 0 0:1 / /elsewhere rw - overlay overlay rw,upperdir=/s/vol/a/upper
+9 0 0:9 / /pods/u/volume-subpaths/gone/c/0 rw - overlay overlay rw,upperdir=/s/vol/gone/upper
+10 0 0:10 / /pods/u/volumes/kubernetes.io~csi/volume-subpaths/mount rw - overlay overlay rw,upperdir=/s/vol/n/upper
 `), 0o600))
 	got, err := PodMounts(proc, "/s", "fuse.repos")
 	must(t, err)
-	if want := []string{"/pods/a", "/pods/r"}; !slices.Equal(got, want) {
+	if want := [][]string{{"/pods/a", "/elsewhere"}, {"/pods/r"}, {"/pods/u/volumes/kubernetes.io~csi/volume-subpaths/mount"}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("the volumes are %q, want %q", got, want)
 	}
 }
@@ -594,7 +601,6 @@ func TestOverlayPublishFailureKeepsAVolumeThatAMountReferences(t *testing.T) {
 	t.Parallel()
 	p, f := newTransport(t)
 	f.fail["mountOverlay"] = errors.New("boom")
-	f.fail["unmount S/vol/v1/lower 2"] = syscall.EBUSY
 	f.fail["lower.unmount"] = syscall.EBUSY
 	wantKind(t, publish(p, f, testCommit), transport.ErrUnavailable)
 	if !exists(f.volDir()) {

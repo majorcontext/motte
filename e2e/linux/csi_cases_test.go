@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const heldAt = "the old plugin is held at a step of the takeover"
+const heldAt = "the plugin is held at a step of the takeover"
 
 func (r *csiRig) hold(t *testing.T, step string) (env []string, release func()) {
 	t.Helper()
@@ -124,7 +124,7 @@ func TestACSIPluginThatGetsSIGTERMInTheMiddleOfTheConversationEndsAndTheNodeKeep
 		t.Fatalf("the old plugin never reached the step: %s", old.dump())
 	}
 	mustf(t, old.cmd.Process.Signal(syscall.SIGTERM), "SIGTERM")
-	if _, ok := old.waitMatch(t, "the old plugin saw the cancellation while held", 30*time.Second); !ok {
+	if _, ok := old.waitMatch(t, "the plugin saw the cancellation while held", 30*time.Second); !ok {
 		t.Fatalf("the old plugin did not see SIGTERM: %s", old.dump())
 	}
 	release()
@@ -322,7 +322,7 @@ func TestACSIPluginRestartedInThePodThatWasTakenOverIdlesAndAnotherPodStillTakes
 	next.mustLog(t, "the node cache is promoted")
 	r.answers(t)
 	again := r.startEnv(t, "the restarted container", bin, uid, "-fuse-intree", "-takeover")
-	again.mustLog(t, "the plugin of this pod was taken over, so this restart holds nothing and waits for SIGTERM")
+	again.mustLog(t, standsBy)
 	r.answers(t)
 	select {
 	case <-again.exited:

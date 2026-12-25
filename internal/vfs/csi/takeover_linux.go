@@ -237,6 +237,9 @@ func (p *NodePlugin) exportGroupFrozen(ctx context.Context, listeners bool) (low
 	if !ok {
 		return nil, errors.New("the transport cannot export its lowers")
 	}
+	if err := p.brokenVolumes(); err != nil {
+		return nil, err
+	}
 	if _, err := p.reposMounts(); err != nil {
 		return nil, err
 	}
@@ -264,11 +267,11 @@ func (p *NodePlugin) exportGroupFrozen(ctx context.Context, listeners bool) (low
 	rxs, err := exportRepos(ctx, rms)
 	if err != nil {
 		p.unfreeze(tok)
-		return nil, err
+		return nil, errors.Join(err, p.brokenVolumes())
 	}
 	x, err := lt.ExportGroup(ctx)
 	if err != nil {
-		err = errors.Join(err, rollbackRepos(rxs))
+		err = errors.Join(err, p.brokenVolumes(), rollbackRepos(rxs))
 		p.unfreeze(tok)
 		return nil, err
 	}
@@ -292,6 +295,24 @@ func (p *NodePlugin) exportGroupFrozen(ctx context.Context, listeners bool) (low
 		return nil, err
 	}
 	return &groupExport{p: p, GroupExport: x, meta: meta, tok: tok, repos: rxs, eps: eps, unfence: sync.OnceFunc(p.endExport)}, nil
+}
+
+// brokenVolumes names every volume whose FUSE server ended, with its workspace and the mount of its pod: such a server
+// cannot be drained, the volumes move together or not at all, and only a person can end the pod.
+func (p *NodePlugin) brokenVolumes() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var names []string
+	for id, v := range p.vols {
+		if v.rec != nil && v.lost() {
+			names = append(names, fmt.Sprintf("%s (workspace %s, mounted at %s)", id, v.rec.attrs["workspace"], v.rec.target))
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	slices.Sort(names)
+	return fmt.Errorf("no takeover until these volumes are unpublished, because their FUSE servers ended: %s", strings.Join(names, ", "))
 }
 
 // endpoints duplicates the listeners that move with the group: csi.sock, when this process serves an absolute socket
@@ -620,6 +641,9 @@ func (p *NodePlugin) requestTakeover(ctx context.Context, path, socket string, r
 		if len(byState) != len(atts) {
 			abandon()
 			return nil, errors.Join(errors.New("the adopted lowers hold more volumes than the plan"), ad.Abandon())
+		}
+		if p.BeforeReady != nil {
+			p.BeforeReady()
 		}
 		return &adoptedGroup{ad: ad, rb: rb, p: p, recs: pl.Volumes, atts: atts, ln: ln, ctl: ctls, repos: rms}, nil
 	}, append([]lower.GroupOption{lower.WithGroupLog(p.logf)}, opts...)...)

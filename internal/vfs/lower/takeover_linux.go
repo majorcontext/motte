@@ -310,6 +310,9 @@ func WithPeer(pid int, gone func() bool) TakeoverOption {
 	return func(o *takeoverOptions) { o.peer, o.gone = pid, gone }
 }
 
+// probeHello is the HELLO of ProbeTakeover. It matches no server of any version.
+const probeHello = `{"version":-1}`
+
 // probeBound is the most that ProbeTakeover waits for the answer.
 const probeBound = 5 * time.Second
 
@@ -337,7 +340,7 @@ func ProbeTakeover(ctx context.Context, path string) (pid int, ok bool, err erro
 	if int(cred.Uid) != os.Getuid() {
 		return 0, false, nil
 	}
-	if _, err := c.Write([]byte(`{"version":-1}`)); err != nil {
+	if _, err := c.Write([]byte(probeHello)); err != nil {
 		return 0, false, nil
 	}
 	reply, err := readMsg(c)

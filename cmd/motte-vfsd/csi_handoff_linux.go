@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.majorcontext.com/motte/internal/vfs/lower"
@@ -35,15 +36,16 @@ type csiHandoff struct {
 	// predecessor is the pid of the proven old plugin, or 0 for a cold start; the waiting log line names it.
 	predecessor int
 
-	mu         sync.Mutex
-	state      int
-	cancelWait context.CancelFunc
-	cancelSrv  context.CancelFunc
-	sctx       context.Context
-	done       chan struct{}
-	wg         sync.WaitGroup
-	cm         *committer
-	fenced     chan struct{}
+	mu           sync.Mutex
+	state        int
+	cancelWait   context.CancelFunc
+	cancelSrv    context.CancelFunc
+	sctx         context.Context
+	done         chan struct{}
+	wg           sync.WaitGroup
+	cm           *committer
+	fenced       chan struct{}
+	named, ended atomic.Bool
 }
 
 const (
@@ -75,6 +77,7 @@ func newCSIHandoff(sock string, srv *lower.GroupServer, taken func()) (*csiHando
 	}
 	h := &csiHandoff{sock: sock, st: st, srv: srv, pause: commitPause, taken: taken, fenced: make(chan struct{})}
 	h.published = func() {
+		h.named.Store(true)
 		logger.Info("the takeover server answers at the handoff socket", "socket", sock)
 		h.wg.Add(1)
 		go func() {
@@ -91,6 +94,28 @@ func newCSIHandoff(sock string, srv *lower.GroupServer, taken func()) (*csiHando
 		}
 	}
 	return h, nil
+}
+
+// answers asks the takeover server at the name. The kernel completes a connect to a socket whose server is stuck, so only
+// an answer counts.
+func (h *csiHandoff) answers() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), selfBound)
+	defer cancel()
+	pid, ok := probeTakeover(ctx, h.sock)
+	return ok && pid == os.Getpid()
+}
+
+func (h *csiHandoff) word() string {
+	switch {
+	case h.ended.Load():
+		return takeoverEnded
+	case h.named.Load():
+		if !h.answers() {
+			return takeoverSilent
+		}
+		return takeoverReady
+	}
+	return takeoverWaiting
 }
 
 func (h *csiHandoff) commit() error {
@@ -132,6 +157,7 @@ func (h *csiHandoff) bound(ctx context.Context) error {
 	go func() {
 		defer close(h.done)
 		err := h.srv.Serve(sctx, h.st.UnixListener)
+		h.ended.Store(true)
 		if h.cm != nil {
 			h.cm.ended(err)
 		}

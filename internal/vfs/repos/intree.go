@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 
@@ -18,8 +19,9 @@ var intreeOpts = lower.MountOpts{DefaultPermission: true}
 
 // Mount is a file system that the in-tree server serves, which another process can take over.
 type Mount struct {
-	f  *FS
-	in *lower.Intree
+	f    *FS
+	in   *lower.Intree
+	lost atomic.Bool
 }
 
 // MountIntree mounts the file system read-only at target with the in-tree server. It needs CAP_SYS_ADMIN.
@@ -28,8 +30,9 @@ func (f *FS) MountIntree(ctx context.Context, target string) (*Mount, error) {
 	if err != nil {
 		return nil, err
 	}
-	in.Watch(f.cfg.Telemetry)
-	return &Mount{f, in}, nil
+	m := &Mount{f: f, in: in}
+	in.Watch(f.cfg.Telemetry, &m.lost)
+	return m, nil
 }
 
 // Adopt continues the mount at target that another process served, from its device and state. The file system asks for
@@ -42,7 +45,7 @@ func Adopt(ctx context.Context, cfg Config, target string, dev *os.File, state [
 	if err == nil {
 		var in *lower.Intree
 		if in, err = lower.AdoptFSHeld(target, r, intreeOpts, dev, prof); err == nil {
-			return f, &Mount{f, in}, nil
+			return f, &Mount{f: f, in: in}, nil
 		}
 	}
 	f.Close()
@@ -51,8 +54,11 @@ func Adopt(ctx context.Context, cfg Config, target string, dev *os.File, state [
 
 func (m *Mount) Start() {
 	m.in.Start()
-	m.in.Watch(m.f.cfg.Telemetry)
+	m.in.Watch(m.f.cfg.Telemetry, &m.lost)
 }
+
+// Lost reports whether the server ended while the mount was in use.
+func (m *Mount) Lost() bool { return m.lost.Load() }
 
 func (m *Mount) Abandon() error { return m.in.Abandon() }
 

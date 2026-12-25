@@ -20,7 +20,7 @@ spec:
       labels:
         app.kubernetes.io/name: motte-vfsd
         # The version of the takeover wire of this release: a plugin takes over only from one of the same version.
-        motte.dev/takeover-wire: "101"
+        motte.dev/takeover-wire: "102"
     spec:
       automountServiceAccountToken: false
       hostPID: true

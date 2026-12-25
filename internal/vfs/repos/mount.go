@@ -11,6 +11,9 @@ import (
 
 const mountName = "motte-repos"
 
+// MountType is the file system type of a repos mount in mountinfo.
+const MountType = "fuse." + mountName
+
 // Mount mounts the file system read-only at target through the host kernel FUSE. directMount mounts with mount(2),
 // which needs CAP_SYS_ADMIN; otherwise it runs fusermount.
 func (f *FS) Mount(target string, directMount bool) (*fuse.Server, error) {

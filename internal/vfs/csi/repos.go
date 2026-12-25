@@ -66,7 +66,7 @@ func (p *NodePlugin) publishRepos(ctx context.Context, req *csi.NodePublishVolum
 		}
 		telemetry.Finish(span, perr)
 	}()
-	done, err := p.reservePublish(req.VolumeId)
+	done, err := p.reservePublish(req.VolumeId, req.TargetPath)
 	if err != nil || done {
 		perr = err
 		if err != nil {

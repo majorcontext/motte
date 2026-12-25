@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,7 +31,14 @@ const answers = "the takeover server answers at the handoff socket"
 type csiRig struct {
 	dir, sock, state, key string
 	api, ns               string
+	layers                [layerTrees]string
+	containerN            atomic.Int32
 }
+
+// layerTrees is the number of trees in the commit of the control plane that a volume can have as a layer.
+const layerTrees = 30
+
+func layerFile(i int) string { return fmt.Sprintf("only-in-layer%02d", i) }
 
 func newCSIRig(t *testing.T) *csiRig {
 	t.Helper()
@@ -45,6 +54,7 @@ func newCSIRig(t *testing.T) *csiRig {
 	pem, _ := k.PEM()
 	body, _ := json.Marshal(map[string]string{"kid": "k1", "key": string(pem)})
 	mustf(t, errors.Join(os.MkdirAll(filepath.Dir(r.sock), 0o700), os.Mkdir(r.state, 0o700), os.WriteFile(r.key, body, 0o600)), "set up")
+	r.nodeNamespace(t)
 	return r
 }
 
@@ -53,18 +63,30 @@ func (r *csiRig) start(t *testing.T, name, bin string, extra ...string) *daemon 
 	return r.startEnv(t, name, bin, nil, extra...)
 }
 
+// container enters a new container of the node: a mount namespace that is a copy of the one of the node, a /run of its
+// own, and a cgroup with a path of the shape that the kubelet and the runtime make. The pid stays. $1 is the cgroup.
+const container = `mount --make-private /run; mount -t tmpfs tmpfs /run; echo $$ > "$1/cgroup.procs"; shift; exec "$@"`
+
 func (r *csiRig) startEnv(t *testing.T, name, bin string, env []string, extra ...string) *daemon {
 	t.Helper()
-	enter := []string{"--mount"}
-	tool := "unshare"
-	if r.ns != "" {
-		tool, enter = "nsenter", []string{"--mount=/proc/" + r.ns + "/ns/mnt"}
-	}
-	cmd := testcount.Command(t, tool, append(append(enter, bin, "csi", "-endpoint", r.sock, "-state", r.state, "-api", r.api,
-		"-grant-key-file", r.key, "-allowed-namespaces", "ns", "-uid", "0", "-gid", "0"), extra...)...)
+	uid := strings.ReplaceAll(name, " ", "-")
+	root := filepath.Join("/sys/fs/cgroup", filepath.Base(r.dir)+".slice")
+	pod := filepath.Join(root, "kubepods-pod"+uid+".slice")
+	cg := filepath.Join(pod, fmt.Sprintf("cri-containerd-%d.scope", r.containerN.Add(1)))
+	mustf(t, os.MkdirAll(cg, 0o755), "the cgroup of the container")
+	t.Cleanup(func() {
+		for _, dir := range []string{cg, pod, root} {
+			_ = os.Remove(dir)
+		}
+	})
+	cmd := testcount.Command(t, "nsenter", append([]string{"--mount=/proc/" + r.ns + "/ns/mnt", "unshare", "--mount", "--propagation", "unchanged",
+		"sh", "-ec", container, "container", cg, bin, "csi", "-endpoint", r.sock, "-state", r.state, "-api", r.api,
+		"-grant-key-file", r.key, "-allowed-namespaces", "ns", "-uid", "0", "-gid", "0"}, extra...)...)
 	cmd.Dir = r.dir
-	cmd.Env = append(append(os.Environ(), "MOTTE_POD_UID="+name), env...)
-	return spawn(t, name, cmd)
+	cmd.Env = append(append(os.Environ(), "MOTTE_POD_UID="+uid), env...)
+	d := spawn(t, name, cmd)
+	d.cgroup = cg
+	return d
 }
 
 func (r *csiRig) answers(t *testing.T) {

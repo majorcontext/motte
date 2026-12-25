@@ -301,6 +301,23 @@ func TestARolledBackExportUnfreezesAndAnEpochNeverMovesBackAcrossIt(t *testing.T
 	}
 }
 
+// Catches a refusal that leaves a person without the pod to restart, and one that stops the healthy volumes first.
+func TestABrokenVolumeIsNamedAndRefusedBeforeAnythingStops(t *testing.T) {
+	t.Parallel()
+	p, g := groupPlugin(t)
+	must(t, publishVol(p, "v1", "w1", filepath.Join(p.StateDir, "t1"), "ws"))
+	t.Cleanup(func() { _ = unpublishVol(p, "v1", filepath.Join(p.StateDir, "t1")) })
+	p.vols["bad"] = &volume{ready: true, lay: &attached{att: &lostAtt{lost: true}},
+		rec: &volumeRecord{target: "/bad", attrs: map[string]string{"workspace": "w2"}}}
+	must(t, p.enterCall())
+	_, err := p.exportGroup(t.Context(), false)
+	p.leaveCall()
+	delete(p.vols, "bad")
+	if err == nil || !strings.HasSuffix(err.Error(), ": bad (workspace w2, mounted at /bad)") || g.exports != 0 {
+		t.Fatalf("the refusal is %v after %d exports", err, g.exports)
+	}
+}
+
 func TestAReposVolumeOfTheOtherServerAForeignTransportAFailedExportAndAnOversizedPlanEndInAnErrorAndAnUnfrozenPlugin(t *testing.T) {
 	t.Parallel()
 	p, g := groupPlugin(t)

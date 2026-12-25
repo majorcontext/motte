@@ -56,11 +56,20 @@ func parseMountinfo(text string) ([]mountEntry, error) {
 	return out, sc.Err()
 }
 
-// PodMounts lists the mount points in the namespace of this process that a plugin with the state directory state made at the
-// target of a volume: the overlay of a workspace volume and the FUSE mount of a repos volume. The control socket of a
-// pod is not among them, because only a pod with a workspace volume has one. The mounts below state are parts of a
-// workspace volume. proc is the procfs, and reposType is the type of a repos mount.
-func PodMounts(proc, state, reposType string) ([]string, error) {
+// forContainer reports whether the kubelet mounted dir as a part of a volume for one container. Only the place below the
+// directory of the pod tells it, because a volume can have any name, also volume-subpaths.
+func forContainer(dir string) bool {
+	f := strings.Split(dir, "/")
+	n := len(f)
+	return n > 6 && f[n-6] == "pods" && f[n-4] == "volume-subpaths"
+}
+
+// PodMounts lists the volumes that a plugin with the state directory state mounted, each as its mount points in the
+// namespace of this process: the overlay of a workspace volume and the FUSE mount of a repos volume. A volume has one file
+// system, so a bind of it is another mount point of the same volume, and a bind for a container is no publication and does
+// not show. The control socket of a pod is not among them, because only a pod with a workspace volume has one. The mounts
+// below state are parts of a workspace volume. proc is the procfs, and reposType is the type of a repos mount.
+func PodMounts(proc, state, reposType string) ([][]string, error) {
 	text, err := os.ReadFile(filepath.Join(proc, "self", "mountinfo"))
 	if err != nil {
 		return nil, err
@@ -70,11 +79,18 @@ func PodMounts(proc, state, reposType string) ([]string, error) {
 		return nil, err
 	}
 	vols := filepath.Join(state, "vol") + "/"
-	var out []string
+	var out [][]string
+	at := map[string]int{}
 	for _, e := range es {
-		if e.FSType == "overlay" && strings.HasPrefix(e.upperdir(), vols) || e.FSType == reposType {
-			out = append(out, e.Mountpoint)
+		if e.FSType != reposType && (e.FSType != "overlay" || !strings.HasPrefix(e.upperdir(), vols)) || forContainer(e.Mountpoint) {
+			continue
 		}
+		i, ok := at[e.Dev]
+		if !ok {
+			i = len(out)
+			at[e.Dev], out = i, append(out, nil)
+		}
+		out[i] = append(out[i], e.Mountpoint)
 	}
 	return out, nil
 }

@@ -33,7 +33,7 @@ const (
 	// GroupMetaMax is the most that the metadata of a group may hold; the header frame of the wire holds it.
 	GroupMetaMax = 8 << 20
 
-	groupVersion    = 101
+	groupVersion    = 102
 	groupMaxItemFDs = 8
 	groupMaxItems   = 4096
 )
@@ -80,16 +80,18 @@ type GroupServer struct {
 	Export   func(ctx context.Context, listeners bool) (GroupExport, error)
 	Deadline time.Duration
 	Logf     func(format string, args ...any)
-	OnStep   func(step string)
+	// Debugf gets the first HELLO of ProbeTakeover. The later ones are not logged, because the program that watches a rollout repeats it.
+	Debugf func(format string, args ...any)
+	OnStep func(step string)
 	// BeforeGO runs after the park and before GO is written. An error refuses the takeover as any failure before GO: the old
-	// process rolls back and serves again. OnRollback runs after every rollback, so what BeforeGO wrote can be removed.
-	BeforeGO   func() error
-	OnRollback func()
+	// process rolls back and serves again.
+	BeforeGO func() error
 	// OnFatal runs when the accept loop fails for a reason that is no temporary error, before the listener closes, so a
 	// caller that publishes the listener can stop first.
 	OnFatal func()
 	// ParkWait replaces GroupParkWait when it is not zero.
 	ParkWait    time.Duration
+	probed      bool
 	peerUID     *int
 	accept      func(*net.UnixListener) (*net.UnixConn, error)
 	acceptPause func(ctx context.Context, failed int) bool
@@ -200,7 +202,13 @@ func (s *GroupServer) once(ctx context.Context, c *net.UnixConn) bool {
 	listeners := h.Listener
 	h.Listener = false
 	if err != nil || h != s.Hello {
-		s.logf("group takeover refused: hello %q, want %+v", msg, s.Hello)
+		switch {
+		case string(msg) != probeHello:
+			s.logf("group takeover refused: hello %q, want %+v", msg, s.Hello)
+		case !s.probed && s.Debugf != nil:
+			s.Debugf("group takeover: the first probe is refused; later ones are not logged")
+		}
+		s.probed = s.probed || string(msg) == probeHello
 		_, _ = c.Write([]byte("REFUSE"))
 		return false
 	}
@@ -281,9 +289,6 @@ func (s *GroupServer) rollback(c *net.UnixConn, e GroupExport, step string, caus
 	}
 	if p, ok := e.(GroupParker); ok {
 		p.Unpark()
-	}
-	if s.OnRollback != nil {
-		s.OnRollback()
 	}
 	return false
 }

@@ -175,7 +175,7 @@ func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o ov
 		return undo(fmt.Errorf("mount overlay: %w", err))
 	}
 	startPacks(env, w.Target, y)
-	a := &attachment{Workspace: ll.workspace(), t: t, o: o, target: w.Target, lay: y}
+	a := &attachment{Workspace: ll.workspace(), t: t, o: o, target: w.Target, lay: y, lowers: y.lowers()}
 	t.register(a)
 	return a, nil
 }
@@ -240,6 +240,8 @@ type attachment struct {
 	t      *Transport
 	o      overlayPaths
 	target string
+	// lowers are the lowers that the overlay needs. They do not change after the attach or the adoption.
+	lowers []lowerLayer
 
 	mu    sync.Mutex
 	lay   *layer
@@ -248,6 +250,9 @@ type attachment struct {
 }
 
 func (a *attachment) Path() string { return a.target }
+
+// Lost reports whether the server of a lower of the workspace ended while its mount was in use.
+func (a *attachment) Lost() bool { return slices.ContainsFunc(a.lowers, lowerLayer.lost) }
 
 var _ transport.Served = (*attachment)(nil)
 

@@ -96,12 +96,7 @@ func (p *NodePlugin) readyChan() chan struct{} {
 // owner steps ran to the end. A failed or cancelled promotion never closes it.
 func (p *NodePlugin) closeReady() {
 	ch := p.readyChan()
-	p.fol.readyOnce.Do(func() {
-		close(ch)
-		if p.OnReady != nil {
-			p.OnReady()
-		}
-	})
+	p.fol.readyOnce.Do(func() { close(ch) })
 }
 
 // takePromoted marks the cache as owned and returns the hosts that served while the plugin followed. A host that is
@@ -340,6 +335,9 @@ func (p *NodePlugin) startPromotion() {
 		}, report)
 		if ok && p.ownerSteps(p.takePromoted()) {
 			p.closeReady()
+			if p.OnReady != nil {
+				p.OnReady()
+			}
 			return
 		}
 		p.dropBuilt()

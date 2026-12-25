@@ -14,8 +14,7 @@ type csiTakeoverEnv struct {
 	p          *csi.NodePlugin
 	logger     *slog.Logger
 	takeover   bool
-	state      string
-	ident      string
+	pod        pod
 	handoff    string
 	endpoint   string
 	cacheDir   string
@@ -43,5 +42,7 @@ func wireCSITakeover(_ context.Context, e csiTakeoverEnv) (*csiTakeoverWire, err
 }
 
 func (*csiTakeoverWire) serving(int) {}
+
+func (*csiTakeoverWire) takeoverState() string { return takeoverOff }
 
 func (*csiTakeoverWire) stop() {}

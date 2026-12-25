@@ -77,6 +77,11 @@ jobs:
           echo "jj at $(git rev-parse HEAD), motte-vfsd of $prev at $(git rev-parse "$prev^{commit}")" | tee -a "$GITHUB_STEP_SUMMARY"
           git worktree add --detach "$RUNNER_TEMP/prev" "$prev"
           (cd "$RUNNER_TEMP/prev" && go build -o "$RUNNER_TEMP/motte-vfsd" ./cmd/motte-vfsd)
+      # This release has the takeover wire 101. The pair test checks that it and this build refuse each other.
+      - name: Build the plugin of v0.76.1
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/v0761" v0.76.1
+          (cd "$RUNNER_TEMP/v0761" && go build -o "$RUNNER_TEMP/motte-vfsd-v0761" ./cmd/motte-vfsd)
       - name: Build jj
         if: steps.jjuse.outputs.ok != 'true'
         working-directory: jj
@@ -113,10 +118,11 @@ jobs:
       - name: Run jj over the previous plugin
         run: |
           set -o pipefail
+          echo "kernel $(uname -r)" | tee -a "$GITHUB_STEP_SUMMARY"
           asroot=(sudo env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" GOTOOLCHAIN=local GOPROXY=off GORACE=atexit_sleep_ms=0)
           "${asroot[@]}" go env GOROOT GOVERSION GOTOOLCHAIN
           "${asroot[@]}" sh -c 'ls "$(go env GOROOT)/src/testing"'
-          "${asroot[@]}" MOTTE_TEST_REQUIRE_COMPAT=1 MOTTE_TEST_JJ="$PWD/jj/target/release/jj" MOTTE_TEST_VFSD="$RUNNER_TEMP/motte-vfsd" MOTTE_TEST_REGISTRAR="$HOME/registrar-bin/registrar" MOTTE_TEST_PROMOTION_LOG="$RUNNER_TEMP/promotion.log" \
+          "${asroot[@]}" MOTTE_TEST_REQUIRE_COMPAT=1 MOTTE_TEST_JJ="$PWD/jj/target/release/jj" MOTTE_TEST_VFSD="$RUNNER_TEMP/motte-vfsd" MOTTE_TEST_VFSD_V0761="$RUNNER_TEMP/motte-vfsd-v0761" MOTTE_TEST_REGISTRAR="$HOME/registrar-bin/registrar" MOTTE_TEST_PROMOTION_LOG="$RUNNER_TEMP/promotion.log" \
             go test -race -count=1 -p 1 -timeout 5m -json ./e2e/linux | "$RUNNER_TEMP/testtime"
       - name: Show the node cache promotions
         if: always()

@@ -26,6 +26,9 @@ type Health struct {
 	Tier2WriteFailures func() int64
 	// LostServers, when set, returns the FUSE servers of the process that ended while their mount was in use.
 	LostServers func() int64
+	// LostVolumes, when set, returns the published volumes of the node that no process serves; the record has -1 when that is
+	// not known.
+	LostVolumes func() (int, error)
 	// Spans, when set, returns the spans that the relay exported, dropped from a full queue and lost to a failed send.
 	Spans func() (exported, dropped, failed int64)
 	// Hist, when set, returns the figures of the history directories of the process.
@@ -65,6 +68,13 @@ func (h *Health) emit(ctx context.Context) {
 	}
 	if h.LostServers != nil {
 		args = append(args, slog.Int64("fuse_servers_lost", h.LostServers()))
+	}
+	if h.LostVolumes != nil {
+		n, err := h.LostVolumes()
+		if err != nil {
+			n = -1
+		}
+		args = append(args, slog.Int("volumes_lost", n))
 	}
 	if h.Spans != nil {
 		x, d, f := h.Spans()

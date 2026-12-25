@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -59,56 +58,34 @@ func readyFile(t *testing.T, content string) string {
 	return p
 }
 
-func TestNotReadyBeforeTheReadyPointWhateverTheLockSays(t *testing.T) {
+func TestNotReadyBeforeTheReadyPointOrInAnotherContainerOrWithoutTheNodeCache(t *testing.T) {
 	t.Parallel()
-	dir := shortDir(t)
-	handoff, cacheDir := filepath.Join(dir, "h.sock"), filepath.Join(dir, "cache")
-	idleGroup(t, handoff)
-	release, err := store.HoldNodeCache(cacheDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	for name, file := range map[string]string{
-		"no file":        filepath.Join(dir, "absent"),
-		"another pid":    readyFile(t, "1"),
-		"an empty file":  readyFile(t, ""),
-		"a garbled file": readyFile(t, "ready"),
+	cacheDir, pid := filepath.Join(t.TempDir(), "cache"), strconv.Itoa(os.Getpid())
+	other := fakeProc(t, map[string]string{"self/cgroup": "0::/a\n", pid + "/cgroup": "0::/b\n"})
+	unreadable := fakeProc(t, map[string]string{"self/cgroup": "0::/a\n"})
+	for name, c := range map[string]struct {
+		file, proc, want string
+	}{
+		"no file":              {filepath.Join(t.TempDir(), "absent"), "/proc", "ready point"},
+		"an empty file":        {readyFile(t, ""), "/proc", "no process id"},
+		"a garbled file":       {readyFile(t, "ready now"), "/proc", "no process id"},
+		"a process that ended": {readyFile(t, "4194304 standby"), "/proc", "is gone"},
+		"another container":    {readyFile(t, pid+" standby"), other, "not in this container"},
+		"an unreadable cgroup": {readyFile(t, pid+" standby"), unreadable, "compare the cgroups"},
+		"no node cache":        {readyFile(t, pid+" serving"), "/proc", "not promoted"},
 	} {
-		if err := csiReady(t.Context(), handoff, cacheDir, file, "/proc"); !errors.Is(err, errNotReady) || !strings.Contains(err.Error(), "ready point") {
-			t.Errorf("%s: a locked and published peer that has not reached its ready point gave %v", name, err)
+		if err := csiReady(cacheDir, c.file, c.proc); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want %q", name, err, c.want)
 		}
 	}
 }
 
-func TestNotReadyWhileTheNameIsNotAnsweredOrTheCacheIsNotHeldOrThePeerIsInAnotherContainer(t *testing.T) {
+func TestReadyWhenThePluginOfThisContainerStandsByOrHoldsTheNodeCache(t *testing.T) {
 	t.Parallel()
-	dir := shortDir(t)
-	handoff, cacheDir := filepath.Join(dir, "h.sock"), filepath.Join(dir, "cache")
-	idleGroup(t, handoff)
-	pid := strconv.Itoa(os.Getpid())
-	ready := readyFile(t, pid)
-	if err := csiReady(t.Context(), handoff, cacheDir, ready, "/proc"); !errors.Is(err, errNotReady) || !strings.Contains(err.Error(), "not promoted") {
-		t.Fatalf("a peer at the name that holds no cache gave %v", err)
+	cacheDir, pid := filepath.Join(t.TempDir(), "cache"), strconv.Itoa(os.Getpid())
+	if err := csiReady(cacheDir, readyFile(t, pid+" standby"), "/proc"); err != nil {
+		t.Fatalf("a standby is not ready: %v", err)
 	}
-	if err := csiReady(t.Context(), filepath.Join(dir, "none.sock"), cacheDir, ready, "/proc"); !errors.Is(err, errNotReady) {
-		t.Fatalf("a missing name gave %v", err)
-	}
-	other := fakeProc(t, map[string]string{"self/cgroup": "0::/a\n", pid + "/cgroup": "0::/b\n"})
-	if err := csiReady(t.Context(), handoff, cacheDir, ready, other); !errors.Is(err, errNotReady) || !strings.Contains(err.Error(), "not in this container") {
-		t.Fatalf("the old pod stays ready after its successor owns the name: %v", err)
-	}
-	unreadable := fakeProc(t, map[string]string{"self/cgroup": "0::/a\n"})
-	if err := csiReady(t.Context(), handoff, cacheDir, ready, unreadable); err == nil || errors.Is(err, errNotReady) || !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("an unreadable cgroup is reported as %v, want a read error that is no mismatch", err)
-	}
-}
-
-func TestReadyWhenThePeerOfTheNameInThisContainerHoldsTheNodeCacheAndReachedItsReadyPoint(t *testing.T) {
-	t.Parallel()
-	dir := shortDir(t)
-	handoff, cacheDir := filepath.Join(dir, "h.sock"), filepath.Join(dir, "cache")
-	idleGroup(t, handoff)
 	release, err := store.HoldNodeCache(cacheDir)
 	if err != nil {
 		t.Fatal(err)
@@ -119,15 +96,15 @@ func TestReadyWhenThePeerOfTheNameInThisContainerHoldsTheNodeCacheAndReachedItsR
 	} else {
 		p.Close()
 	}
-	if err := csiReady(t.Context(), handoff, cacheDir, readyFile(t, strconv.Itoa(os.Getpid())), "/proc"); err != nil {
-		t.Fatalf("the promoted plugin of this container is not ready: %v", err)
+	if err := csiReady(cacheDir, readyFile(t, pid+" serving"), "/proc"); err != nil {
+		t.Fatalf("the plugin that serves is not ready: %v", err)
 	}
 }
 
-func TestAProbeThatConnectsAndClosesNeverDisturbsATakeoverInProgress(t *testing.T) {
+func TestAProbeThatGetsNoAnswerNeverDisturbsATakeoverInProgress(t *testing.T) {
 	t.Parallel()
 	dir := shortDir(t)
-	handoff, cacheDir := filepath.Join(dir, "h.sock"), filepath.Join(dir, "cache")
+	handoff := filepath.Join(dir, "h.sock")
 	entered := make(chan int, 2)
 	gate := make(chan struct{})
 	var releaseGate sync.Once
@@ -161,8 +138,8 @@ func TestAProbeThatConnectsAndClosesNeverDisturbsATakeoverInProgress(t *testing.
 	if n := <-entered; n != 1 {
 		t.Fatalf("call %d", n)
 	}
-	if err := csiReady(t.Context(), handoff, cacheDir, filepath.Join(dir, "absent"), "/proc"); !errors.Is(err, errNotReady) || !strings.Contains(err.Error(), "ready point") {
-		t.Fatalf("the probe did not connect and read the peer: %v", err)
+	if h := (&csiHandoff{sock: handoff}); h.answers() {
+		t.Fatal("a probe was answered in the middle of a takeover")
 	}
 	releaseGate.Do(func() { close(gate) })
 	buf := make([]byte, 64)
@@ -238,11 +215,11 @@ func TestTheReadyFileHoldsThePidAndLeavesNoTemporaryFileEvenBesideADirectoryOfTh
 	if err := os.Mkdir(path+".tmp", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeReadyFile(path); err != nil {
+	if err := writeReadyFile(path, roleServing); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(path)
-	if err != nil || string(got) != strconv.Itoa(os.Getpid()) {
+	if err != nil || string(got) != strconv.Itoa(os.Getpid())+" serving\n" {
 		t.Fatalf("ready file %q, %v", got, err)
 	}
 	left, _ := os.ReadDir(dir)

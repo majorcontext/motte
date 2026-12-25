@@ -161,8 +161,13 @@ func workloadMain() {
 		return err
 	}
 	readStep := func(i int) error {
-		if err := errors.Join(checkBig(big, i%2), checkBig(rep.big, i%2)); err != nil {
+		if err := checkBig(big, i%2); err != nil {
 			return err
+		}
+		if rep.big != nil {
+			if err := checkBig(rep.big, i%2); err != nil {
+				return err
+			}
 		}
 		if i < lookupNames {
 			if _, err := os.Stat(fmt.Sprintf("%s/r%03d", dir, i)); err != nil {

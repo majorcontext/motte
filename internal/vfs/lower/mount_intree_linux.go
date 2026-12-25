@@ -237,10 +237,11 @@ func (m *Intree) Wait() error {
 
 // Watch logs and counts the end of a server whose mount is still there: from then on each use of the mount answers
 // ENOTCONN, and nothing else in the process waits for the server. An unmount, by this process or another one, and a
-// takeover by another process are silent. The mount must serve already.
-func (m *Intree) Watch(t tel.Telemetry) {
+// takeover by another process are silent. The mount must serve already. lost turns true at such an end.
+func (m *Intree) Watch(t tel.Telemetry, lost *atomic.Bool) {
 	go func() {
 		if err := m.Wait(); err != nil && !m.unmountedByUs() {
+			lost.Store(true)
 			lostServers.Add(1)
 			t.LogError(context.Background(), "the FUSE server ended while its mount is in use", err)
 		}

@@ -108,9 +108,9 @@ func decideCSIStart(takeover bool, e csiStartEnv) (bool, error) {
 	}
 	if err := e.canFollow(); err != nil {
 		if free := e.nodeFree(); free != nil {
-			return false, fmt.Errorf("this system cannot follow the node cache (%v): %w", err, free)
+			return false, fmt.Errorf("this start cannot follow the node cache (%v): %w", err, free)
 		}
-		logger.Info("-takeover is set but this system cannot follow the node cache; starting cold", "reason", err.Error())
+		logger.Info("-takeover is set but this start cannot follow the node cache; starting cold", "reason", err.Error())
 		return false, nil
 	}
 	if proof := e.prove(); proof != nil {

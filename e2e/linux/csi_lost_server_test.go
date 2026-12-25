@@ -5,6 +5,7 @@ package linux_test
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -18,10 +19,10 @@ import (
 const lostServer = "the FUSE server ended while its mount is in use"
 
 // abortFUSE ends the connection of each FUSE mount of the rig, as a kernel or a server that fails does, and keeps the mounts.
-func (r *csiRig) abortFUSE(t *testing.T, want int) {
+func (r *csiRig) abortFUSE(t *testing.T, d *daemon, want int) {
 	t.Helper()
-	raw, err := os.ReadFile("/proc/" + r.ns + "/mountinfo")
-	mustf(t, err, "read the mounts of the node")
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(d.cmd.Process.Pid) + "/mountinfo")
+	mustf(t, err, "read the mounts of the plugin")
 	n := 0
 	for _, l := range strings.Split(string(raw), "\n") {
 		f := strings.Fields(l)
@@ -39,10 +40,10 @@ func (r *csiRig) abortFUSE(t *testing.T, want int) {
 
 // Nothing in the plugin calls a mount whose server ended, so without a watch the first sign is an ENOTCONN in a pod. The
 // volumes of the second plugin come to it by a takeover and by a publish, and an unpublish and a takeover are no loss.
+// A volume whose server ended keeps the plugin from a takeover until it is unpublished.
 func TestACSIPluginLogsAFUSEServerThatEndsUnderAMountInUse(t *testing.T) {
 	t.Parallel()
 	r, bin := newCSIRig(t), newVFSD(t)
-	r.nodeNamespace(t)
 	commit := r.controlPlane(t)
 	plane := r.attachPlane(t, commit)
 	flags := []string{"-fuse-intree", "-takeover", "-attach-key-file", plane.keyFile}
@@ -67,28 +68,59 @@ func TestACSIPluginLogsAFUSEServerThatEndsUnderAMountInUse(t *testing.T) {
 		line := `"level":"ERROR","msg":"` + lostServer + `","workspace_id":"w1",`
 		return []string{line + `"repo":"` + volRepo + `","mount_id":"` + ws + `"`, line + `"mount_id":"` + reps + `"`}
 	}
-	mustLose := func(d *daemon, ws, reps string) {
-		r.abortFUSE(t, 2)
+	identity := r.identity(t)
+	mustCount := func(d *daemon, served, lost string) {
+		t.Helper()
+		info, err := identity.GetPluginInfo(rpcCtx(t), &csi.GetPluginInfoRequest{})
+		mustf(t, err, "the status of the plugin: %s", d.dump())
+		if m := info.GetManifest(); m["served"] != served || m["lost"] != lost {
+			t.Fatalf("the plugin counts %s volumes that it serves and %s lost ones, want %s and %s: %s", m["served"], m["lost"], served, lost, d.dump())
+		}
+	}
+	mustLose := func(d *daemon, ws, reps string, broken func()) {
+		mustCount(d, "2", "0")
+		r.abortFUSE(t, d, 2)
 		for _, line := range lost(ws, reps) {
 			if _, ok := d.waitMatch(t, line, 30*time.Second); !ok {
 				t.Fatalf("the plugin ended before it logged %s: %s", line, d.dump())
 			}
 		}
+		mustCount(d, "0", "2")
+		if broken != nil {
+			broken()
+		}
 		unpublish(d, ws, reps)
+		mustCount(d, "0", "0")
 	}
 	publish(first, "w-moved", "r-moved")
 	second := r.start(t, "the second plugin", bin, flags...)
 	first.mustEnd(t)
 	first.mustNotHaveLogged(t, lostServer)
 	second.mustLog(t, answers)
-	mustLose(second, "w-moved", "r-moved")
+	mustLose(second, "w-moved", "r-moved", nil)
 	publish(second, "w-new", "r-new")
-	mustLose(second, "w-new", "r-new")
+	mustLose(second, "w-new", "r-new", func() {
+		refused := r.start(t, "the refused plugin", bin, flags...)
+		refused.mustEnd(t)
+		const why = "no takeover until these volumes are unpublished, because their FUSE servers ended: r-new (workspace w1, mounted at "
+		if _, ok := second.waitMatch(t, why+target("r-new"), 30*time.Second); !ok {
+			t.Fatalf("the old plugin does not name the broken volume: %s", second.dump())
+		}
+		if refused.cmd.ProcessState.ExitCode() == 0 || !strings.Contains(refused.dump(), why) {
+			t.Fatalf("the new plugin did not end with the reason of the old one: %s", refused.dump())
+		}
+		mustCount(second, "0", "2")
+	})
 	publish(second, "w-quiet", "r-quiet")
-	unpublish(second, "w-quiet", "r-quiet")
-	mustf(t, second.cmd.Process.Signal(syscall.SIGTERM), "SIGTERM")
+	third := r.start(t, "the third plugin", bin, flags...)
 	second.mustEnd(t)
+	third.mustLog(t, answers)
+	mustCount(third, "2", "0")
+	unpublish(third, "w-quiet", "r-quiet")
+	mustf(t, third.cmd.Process.Signal(syscall.SIGTERM), "SIGTERM")
+	third.mustEnd(t)
 	for _, line := range lost("w-quiet", "r-quiet") {
 		second.mustNotHaveLogged(t, line)
+		third.mustNotHaveLogged(t, line)
 	}
 }

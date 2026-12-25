@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,31 +39,34 @@ const (
 	podUID  = "0a1b2c3d-0000-4000-8000-000000000001"
 )
 
-// nodeNamespace starts a process that owns a mount namespace for the whole test. In a cluster every plugin of a node and
-// every pod share the namespace of the host, so a mount of one plugin is the mount of the next.
+// nodeNamespace starts a process that owns the mount namespace of the node for the whole test. As with the volumes of the
+// chart, the mounts at the pod paths propagate between the node and every container, and those in the state directory stay
+// in the container that made them.
 func (r *csiRig) nodeNamespace(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("nsenter"); err != nil {
 		transporttest.SkipOrFail(t, requireEnv, "the test needs nsenter to join the mount namespace of the node")
 	}
-	holder := testcount.Command(t, "unshare", "--mount", "sleep", "3600")
+	ready := filepath.Join(r.dir, "node-ready")
+	holder := testcount.Command(t, "unshare", "--mount", "sh", "-ec",
+		`mount --make-rshared /; mount --bind "$1" "$1"; mount --make-private "$1"; touch "$2"; exec sleep 3600`, "node", r.state, ready)
+	var out strings.Builder
+	holder.Stderr = &out
 	mustf(t, holder.Start(), "start the namespace holder")
-	t.Cleanup(func() { _ = holder.Process.Kill(); _ = holder.Wait() })
-	pid := strconv.Itoa(holder.Process.Pid)
-	mine, err := os.Readlink("/proc/self/ns/mnt")
-	mustf(t, err, "read our mount namespace")
-	for deadline := time.Now().Add(30 * time.Second); ; { //lint:allow wallclock unshare has no event for the switch of the namespace
-		theirs, err := os.Readlink("/proc/" + pid + "/ns/mnt")
-		mustf(t, err, "read the mount namespace of the holder")
-		if theirs != mine {
+	ended := make(chan struct{})
+	go func() { _ = holder.Wait(); close(ended) }()
+	t.Cleanup(func() { _ = holder.Process.Kill(); <-ended })
+	for {
+		if _, err := os.Stat(ready); err == nil {
 			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("the namespace holder did not leave our mount namespace in 30 s")
+		select {
+		case <-ended:
+			t.Fatalf("the namespace holder ended: %s", out.String())
+		case <-time.After(5 * time.Millisecond): //lint:allow wallclock the shell of the holder has no event for its last mount
 		}
-		time.Sleep(10 * time.Millisecond) //lint:allow wallclock unshare has no event for the switch of the namespace
 	}
-	r.ns = pid
+	r.ns = strconv.Itoa(holder.Process.Pid)
 }
 
 // controlPlane starts a server with the workspace w1 at epoch 1 and one commit, and points the plugin at it. It returns the commit.
@@ -92,6 +96,12 @@ func (r *csiRig) controlPlane(t *testing.T) string {
 		n := fmt.Sprintf("s%03d", i)
 		sub = append(sub, store.Entry{Name: n, Mode: 0o100644, SHA: put(t, &objs, gitpack.Blob, []byte(n))})
 	}
+	for i := range layerTrees {
+		blob := put(t, &objs, gitpack.Blob, []byte(layerFile(i)))
+		tree := put(t, &objs, gitpack.Tree, store.EncodeTree([]store.Entry{{Name: layerFile(i), Mode: 0o100644, SHA: blob}}))
+		r.layers[i] = tree.String()
+		entries = append(entries, store.Entry{Name: fmt.Sprintf("layer%02d", i), Mode: 0o40000, SHA: tree})
+	}
 	entries = append(entries, store.Entry{Name: "sub", Mode: 0o40000, SHA: put(t, &objs, gitpack.Tree, store.EncodeTree(sub))})
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	root := put(t, &objs, gitpack.Tree, store.EncodeTree(entries))
@@ -106,12 +116,19 @@ func (r *csiRig) controlPlane(t *testing.T) string {
 	return commit.String()
 }
 
-func (r *csiRig) node(t *testing.T) csi.NodeClient {
+func (r *csiRig) node(t *testing.T) csi.NodeClient { t.Helper(); return csi.NewNodeClient(r.dial(t)) }
+
+func (r *csiRig) identity(t *testing.T) csi.IdentityClient {
+	t.Helper()
+	return csi.NewIdentityClient(r.dial(t))
+}
+
+func (r *csiRig) dial(t *testing.T) *grpc.ClientConn {
 	t.Helper()
 	conn, err := grpc.NewClient("unix:"+r.sock, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	mustf(t, err, "dial the plugin")
 	t.Cleanup(func() { _ = conn.Close() })
-	return csi.NewNodeClient(conn)
+	return conn
 }
 
 func podAttrs(attrs map[string]string) map[string]string {
@@ -131,7 +148,6 @@ func podAttrs(attrs map[string]string) map[string]string {
 func TestAPublishedVolumeSurvivesTwoTakeoversWithItsOpenDescriptorItsWritesAndItsControlInstance(t *testing.T) {
 	t.Parallel()
 	r, bin := newCSIRig(t), newVFSD(t)
-	r.nodeNamespace(t)
 	commit := r.controlPlane(t)
 	plane := r.attachPlane(t, commit)
 	flags := []string{"-fuse-intree", "-takeover", "-attach-key-file", plane.keyFile}
@@ -164,7 +180,7 @@ func TestAPublishedVolumeSurvivesTwoTakeoversWithItsOpenDescriptorItsWritesAndIt
 	if instance == "" {
 		t.Fatal("the control socket answered no instance")
 	}
-	if m := pod.call("mounts " + r.dir + "/").Mounts; !slices.Contains(m, ws) || !slices.Contains(m, ctl) || !slices.Contains(m, reps) {
+	if m := pod.call("mounts " + r.dir + "/pod/").Mounts; !slices.Contains(m, ws) || !slices.Contains(m, ctl) || !slices.Contains(m, reps) {
 		t.Fatalf("the node namespace shows the mounts %v, want %s, %s and %s", m, ws, ctl, reps)
 	}
 
@@ -229,7 +245,7 @@ func TestAPublishedVolumeSurvivesTwoTakeoversWithItsOpenDescriptorItsWritesAndIt
 		_, err = node.NodeUnpublishVolume(rpcCtx(t), &csi.NodeUnpublishVolumeRequest{VolumeId: u.id, TargetPath: u.target})
 		mustf(t, err, "unpublish %s in the plugin that took over\n%s", u.id, prev.dump())
 	}
-	if m := pod.call("mounts " + r.dir + "/").Mounts; len(m) != 0 {
+	if m := pod.call("mounts " + r.dir + "/pod/").Mounts; len(m) != 0 {
 		t.Fatalf("the node namespace still shows the mounts %v after the unpublishes", m)
 	}
 	mustf(t, publishRepos(t, node, plane, "vr2", reps+"2", podUID), "publish a repos volume for the pod after the claim ended\n%s", prev.dump())
@@ -259,7 +275,11 @@ const baselineWindow = 3 * time.Second
 
 func reportGap(t *testing.T, what string, m workloadReply) {
 	t.Helper()
-	row := fmt.Sprintf("%s: %s: the longest gap between two completed writes was %d ms and between two completed read loops %d ms (a loop that is still in flight counts), over %d writes and %d reads so far", t.Name(), what, m.GapMs, m.ReadGapMs, m.Writes, m.Reads)
+	report(t, fmt.Sprintf("%s: %s: the longest gap between two completed writes was %d ms and between two completed read loops %d ms (a loop that is still in flight counts), over %d writes and %d reads so far", t.Name(), what, m.GapMs, m.ReadGapMs, m.Writes, m.Reads))
+}
+
+func report(t *testing.T, row string) {
+	t.Helper()
 	t.Log(row)
 	path := os.Getenv(promotionLogEnv)
 	if path == "" {

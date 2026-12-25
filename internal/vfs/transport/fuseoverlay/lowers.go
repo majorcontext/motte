@@ -513,7 +513,7 @@ func (t *Transport) AdoptLowers(ctx context.Context, set Lowers, resolve func(vo
 				return fail(av.v.ID, sl.ID, byID, err)
 			}
 		}
-		a := &attachment{Workspace: bl.workspace(), t: t, o: av.o, target: av.w.Target, lay: y}
+		a := &attachment{Workspace: bl.workspace(), t: t, o: av.o, target: av.w.Target, lay: y, lowers: y.lowers()}
 		a.state.Store(attPending)
 		ad.atts = append(ad.atts, a)
 		ad.Attachments[av.v.ID] = a

@@ -81,6 +81,10 @@ type NodePlugin struct {
 	Intree bool
 	// Attach lets the plugin serve a repos volume. Nil refuses every repos volume.
 	Attach *AttachConfig
+	// Status, when set, gives the manifest of GetPluginInfo. Every process that reaches the endpoint can read it.
+	Status func() map[string]string
+	// BeforeReady, when set, runs in a takeover after the adoption and before READY.
+	BeforeReady func()
 	// Bound runs once in Serve, when the plugin holds the endpoint and the cache and before it accepts a call: a
 	// takeover server that opens here never answers a plugin that could not serve. An error ends Serve with it.
 	Bound func() error
@@ -88,7 +92,7 @@ type NodePlugin struct {
 	// caller that publishes a name for the node stops publishing while this process still owns the node.
 	Ending func()
 	// OnReady runs once, at the ready point: this process owns the node cache and its owner steps ran to the end, or it
-	// started cold and holds the cache. It never runs for a promotion that failed or was cancelled.
+	// started cold, holds the cache and Bound returned. It never runs for a promotion that failed or was cancelled.
 	OnReady func()
 	// mu guards vols, ctlOwners and reposPods. It is never held across a mount, a scan of mountinfo or a delete.
 	mu        sync.Mutex
@@ -130,12 +134,57 @@ type volume struct {
 	repos *reposMount
 	// rec is what a takeover needs to rebuild the volume; the publish request carries it and no file does.
 	rec *volumeRecord
+	// target is set while the first publish runs, when the volume has no record yet.
+	target string
 }
 
 type volumeRecord struct {
 	target string
 	attrs  map[string]string
 	ctlDir string
+}
+
+// Service says what this process does for a mount at the target of a volume.
+type Service int
+
+const (
+	// Unserved is the mount of no volume of this process.
+	Unserved Service = iota
+	Served
+	// Broken is a volume with a FUSE server that ended, so its pod gets errors.
+	Broken
+	// Unsettled is a volume that is being published: the mount can be the new one or one that another process left.
+	Unsettled
+)
+
+// Targets returns the target path of each volume of this process.
+func (p *NodePlugin) Targets() map[string]Service {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := map[string]Service{}
+	for _, v := range p.vols {
+		switch {
+		case v.rec != nil && v.lost():
+			out[v.rec.target] = Broken
+		case v.rec != nil:
+			out[v.rec.target] = Served
+		case v.target != "":
+			out[v.target] = Unsettled
+		}
+	}
+	return out
+}
+
+func (v *volume) lost() bool {
+	var served any
+	switch {
+	case v.lay != nil:
+		served = v.lay.att
+	case v.repos != nil:
+		served = v.repos.srv
+	}
+	l, ok := served.(interface{ Lost() bool })
+	return ok && l.Lost()
 }
 
 // telemetry names the mount of a volume in its spans and records.
@@ -395,6 +444,9 @@ func (p *NodePlugin) Serve(ctx context.Context, socket string) error {
 			return err
 		}
 	}
+	if p.Follow == nil && p.OnReady != nil {
+		p.OnReady()
+	}
 	workers.Add(1)
 	go func() { defer workers.Done(); <-ctx.Done(); p.fence(); p.awaitExports(); s.Stop() }()
 	err = s.Serve(pl)
@@ -412,7 +464,11 @@ func (p *NodePlugin) fence() {
 }
 
 func (p *NodePlugin) GetPluginInfo(context.Context, *csi.GetPluginInfoRequest) (*csi.GetPluginInfoResponse, error) {
-	return &csi.GetPluginInfoResponse{Name: p.DriverName, VendorVersion: "1"}, nil
+	info := &csi.GetPluginInfoResponse{Name: p.DriverName, VendorVersion: "1"}
+	if p.Status != nil {
+		info.Manifest = p.Status()
+	}
+	return info, nil
 }
 
 func (p *NodePlugin) GetPluginCapabilities(context.Context, *csi.GetPluginCapabilitiesRequest) (*csi.GetPluginCapabilitiesResponse, error) {
@@ -470,7 +526,7 @@ func (p *NodePlugin) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 		}
 		telemetry.Finish(span, perr)
 	}()
-	done, err := p.reservePublish(req.VolumeId)
+	done, err := p.reservePublish(req.VolumeId, req.TargetPath)
 	if err != nil || done {
 		perr = err
 		if err != nil {
@@ -518,7 +574,7 @@ func logPublishFailure(ctx context.Context, tel telemetry.Telemetry, req *csi.No
 
 // reservePublish marks the volume as being published. It reports done when the volume is already served, and fails
 // with Aborted when another call works on it.
-func (p *NodePlugin) reservePublish(id string) (done bool, err error) {
+func (p *NodePlugin) reservePublish(id, target string) (done bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if cur, ok := p.vols[id]; ok {
@@ -527,7 +583,7 @@ func (p *NodePlugin) reservePublish(id string) (done bool, err error) {
 		}
 		return true, nil
 	}
-	p.vols[id] = &volume{}
+	p.vols[id] = &volume{target: target}
 	return false, nil
 }
 
@@ -561,7 +617,7 @@ func (p *NodePlugin) publishCtl(req *csi.NodePublishVolumeRequest) (*csi.NodePub
 	if err != nil {
 		return nil, err
 	}
-	done, err := p.reservePublish(req.VolumeId)
+	done, err := p.reservePublish(req.VolumeId, req.TargetPath)
 	if err != nil {
 		return nil, err
 	}

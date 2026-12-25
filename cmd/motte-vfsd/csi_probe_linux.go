@@ -9,12 +9,9 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
-	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -26,18 +23,22 @@ func init() {
 	probeCommands["csi-live"] = runCSILive
 }
 
-const readyDialBound = 3 * time.Second
-
 var errNotReady = errors.New("not ready")
 
-// writeReadyFile records the process id of the plugin at its ready point. It lies in the file system of the container,
-// which a new container starts with empty, so no state of an earlier plugin can pass for this one.
-func writeReadyFile(path string) error {
+// The roles of a plugin that is ready.
+const (
+	roleServing = "serving"
+	roleStandby = "standby"
+)
+
+// writeReadyFile records the process id of the plugin and its role at its ready point. It lies in the file system of the
+// container, which a new container starts with empty, so no state of an earlier plugin can pass for this one.
+func writeReadyFile(path, role string) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".motte-vfsd-ready-*")
 	if err != nil {
 		return err
 	}
-	_, err = f.WriteString(strconv.Itoa(os.Getpid()))
+	_, err = fmt.Fprintln(f, os.Getpid(), role)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -50,53 +51,28 @@ func writeReadyFile(path string) error {
 	return err
 }
 
-// runCSIReady is the readiness probe of the plugin pod. It passes only when the process that answers at the handoff
-// socket runs in this container, has written the ready file (its ready point: the node cache is owned and the owner
-// steps ran to the end) and holds the exclusive lock of the node cache. The old pod fails it once its successor owns
-// the name, because that peer is in another container; that is expected.
-func runCSIReady(ctx context.Context, args []string) error {
+// runCSIReady is the readiness probe of the plugin pod: the plugin of this container serves the node, or it stands by for
+// it. Whether another plugin can take the node over is no part of that answer: csi-status says it.
+func runCSIReady(_ context.Context, args []string) error {
 	fl := flag.NewFlagSet("csi-ready", flag.ExitOnError)
-	handoff := fl.String("handoff-socket", "", "handoff socket of the plugin")
+	_ = fl.String("handoff-socket", "", "ignored: the probe asks no socket, because a plugin that is slow still serves its mounts")
 	state := fl.String("state", "", "state directory of the plugin")
 	ready := fl.String("ready-file", "", "file that the plugin writes at its ready point")
 	_ = fl.Parse(args)
-	if *handoff == "" || *state == "" || *ready == "" {
-		return errors.New("-handoff-socket, -state and -ready-file are required")
+	if *state == "" || *ready == "" {
+		return errors.New("-state and -ready-file are required")
 	}
-	return csiReady(ctx, *handoff, filepath.Join(*state, "cache"), *ready, "/proc")
+	return csiReady(filepath.Join(*state, "cache"), *ready, "/proc")
 }
 
-func csiReady(ctx context.Context, handoff, cacheDir, readyFile, proc string) error {
-	pid, pidfd, err := dialPeer(ctx, handoff)
+// csiReady passes for a standby, and for a plugin that serves only when it holds the exclusive lock of the node cache.
+func csiReady(cacheDir, readyFile, proc string) error {
+	pid, pidfd, role, err := ownPlugin(readyFile, proc)
 	if err != nil {
 		return err
 	}
-	if pidfd < 0 {
-		fd, err := unix.PidfdOpen(pid, 0)
-		if err != nil {
-			return fmt.Errorf("%w: the peer %d is gone: %w", errNotReady, pid, err)
-		}
-		pidfd = fd
-	}
-	closeFD := func() { _ = unix.Close(pidfd) }
-	mine, err := os.ReadFile(filepath.Join(proc, "self", "cgroup"))
-	if err != nil {
-		closeFD()
-		return fmt.Errorf("read the cgroup of the probe: %w", err)
-	}
-	theirs, err := os.ReadFile(filepath.Join(proc, strconv.Itoa(pid), "cgroup"))
-	if err != nil {
-		closeFD()
-		return fmt.Errorf("read the cgroup of the peer %d: %w", pid, err)
-	}
-	if !bytes.Equal(mine, theirs) {
-		closeFD()
-		return fmt.Errorf("%w: the process %d that answers at the handoff socket is not in this container", errNotReady, pid)
-	}
-	got, err := os.ReadFile(readyFile)
-	if err != nil || strings.TrimSpace(string(got)) != strconv.Itoa(pid) {
-		closeFD()
-		return fmt.Errorf("%w: the process %d has not reached its ready point", errNotReady, pid)
+	if role == roleStandby {
+		return unix.Close(pidfd)
 	}
 	proof := store.ProveOwnerOf(cacheDir, pid, pidfd)
 	if proof == nil {
@@ -106,37 +82,30 @@ func csiReady(ctx context.Context, handoff, cacheDir, readyFile, proc string) er
 	return nil
 }
 
-func dialPeer(ctx context.Context, path string) (int, int, error) {
-	ctx, cancel := context.WithTimeout(ctx, readyDialBound)
-	defer cancel()
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "unixpacket", path)
+// ownPlugin returns the plugin of this container and its role, from the ready file. The caller owns pidfd.
+func ownPlugin(readyFile, proc string) (pid, pidfd int, role string, err error) {
+	got, err := os.ReadFile(readyFile)
 	if err != nil {
-		return 0, -1, fmt.Errorf("%w: no takeover server answers at the handoff socket: %w", errNotReady, err)
+		return 0, -1, "", fmt.Errorf("%w: the plugin has not reached its ready point: %w", errNotReady, err)
 	}
-	defer conn.Close()
-	raw, err := conn.(*net.UnixConn).SyscallConn()
+	if n, err := fmt.Sscan(string(got), &pid, &role); n != 2 || pid <= 0 {
+		return 0, -1, "", fmt.Errorf("%w: the ready file holds %q, no process id and role: %w", errNotReady, got, err)
+	}
+	if pidfd, err = unix.PidfdOpen(pid, 0); err != nil {
+		return 0, -1, "", fmt.Errorf("%w: the process %d of the ready file is gone: %w", errNotReady, pid, err)
+	}
+	mine, err := os.ReadFile(filepath.Join(proc, "self", "cgroup"))
+	if err == nil {
+		var theirs []byte
+		if theirs, err = os.ReadFile(filepath.Join(proc, strconv.Itoa(pid), "cgroup")); err == nil && !bytes.Equal(mine, theirs) {
+			err = fmt.Errorf("%w: the process %d of the ready file is not in this container", errNotReady, pid)
+		}
+	}
 	if err != nil {
-		return 0, -1, err
+		_ = unix.Close(pidfd)
+		return 0, -1, "", fmt.Errorf("compare the cgroups of the probe and of the process %d: %w", pid, err)
 	}
-	var cred *unix.Ucred
-	pidfd := -1
-	var cerr error
-	if err := raw.Control(func(fd uintptr) {
-		cred, cerr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-		if cerr != nil {
-			return
-		}
-		if v, gerr := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PEERPIDFD); gerr == nil {
-			pidfd = v
-		}
-	}); err != nil {
-		return 0, -1, err
-	}
-	if cerr != nil {
-		return 0, -1, cerr
-	}
-	return int(cred.Pid), pidfd, nil
+	return pid, pidfd, role, nil
 }
 
 // runCSILive is the liveness probe, and it is off unless the chart turns it on. A liveness kill ends every mount of the

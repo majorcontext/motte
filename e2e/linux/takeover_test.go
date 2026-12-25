@@ -93,6 +93,8 @@ func (r *takeoverRig) sibling(t *testing.T) *takeoverRig {
 }
 
 type daemon struct {
+	// cgroup is the one of the container, for a plugin.
+	cgroup string
 	name   string
 	cmd    *exec.Cmd
 	exited chan struct{}

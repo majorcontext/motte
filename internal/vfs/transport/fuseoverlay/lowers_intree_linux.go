@@ -80,7 +80,7 @@ type heldIntree struct {
 
 func (h heldIntree) start() {
 	h.m.Start()
-	h.m.Watch(h.l.tel)
+	h.m.Watch(h.l.tel, &h.l.dead)
 }
 
 func (h heldIntree) abandon() error {

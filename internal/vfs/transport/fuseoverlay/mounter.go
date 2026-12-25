@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -46,6 +47,8 @@ type lowerLayer interface {
 	// unmount shares by among the lowers of one volume (lower.Intree.UnmountUnused), and detaches a mount that stays busy,
 	// so the caller has shown that nothing uses it. An error leaves the lower to a retry.
 	unmount(by time.Time) error
+	// lost reports whether the server ended while the mount was in use.
+	lost() bool
 	close()
 	workspace() ctl.Workspace
 	// readFile reads a regular file of the commit, and time is the commit time. Layers declare their input files in it.
@@ -142,7 +145,10 @@ type fuseLower struct {
 	tel    tel.Telemetry
 	log    string
 	dir    string
+	dead   atomic.Bool
 }
+
+func (l *fuseLower) lost() bool { return l.dead.Load() }
 
 func (l *fuseLower) mount(ctx context.Context, dir string) error {
 	if l.intree {

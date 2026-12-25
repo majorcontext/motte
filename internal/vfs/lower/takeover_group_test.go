@@ -687,7 +687,7 @@ func TestTheChartNamesTheWireVersionOfThisBuild(t *testing.T) {
 	}
 }
 
-func TestABeforeGOFailureRefusesTheTakeoverAndOnlyARollbackRunsOnRollback(t *testing.T) {
+func TestABeforeGOFailureRollsBackAndTheOldProcessServesOn(t *testing.T) {
 	t.Parallel()
 	for _, fail := range []bool{true, false} {
 		g := &fakeGroup{n: 1}
@@ -695,7 +695,7 @@ func TestABeforeGOFailureRefusesTheTakeoverAndOnlyARollbackRunsOnRollback(t *tes
 		ln, err := listenTakeover(sock)
 		must(t, err)
 		defer ln.Close()
-		before, rolled := 0, 0
+		before := 0
 		s := &GroupServer{Hello: NewGroupHello(), Export: func(context.Context, bool) (GroupExport, error) { return g, nil },
 			BeforeGO: func() error {
 				before++
@@ -703,7 +703,7 @@ func TestABeforeGOFailureRefusesTheTakeoverAndOnlyARollbackRunsOnRollback(t *tes
 					return errors.New("disk full")
 				}
 				return nil
-			}, OnRollback: func() { rolled++ }}
+			}}
 		ended := make(chan bool, 1)
 		go func() {
 			c, err := ln.AcceptUnix()
@@ -716,8 +716,41 @@ func TestABeforeGOFailureRefusesTheTakeoverAndOnlyARollbackRunsOnRollback(t *tes
 		}()
 		taken, _ := RequestGroupTakeover(t.Context(), sock, NewGroupHello(), adoptNothing)
 		oldEnded := <-ended
-		if _, rb, done := g.counts(); before != 1 || taken == fail || oldEnded == fail || (rolled == 1) != fail || (rb == 1) != fail || (done == 1) == fail {
-			t.Fatalf("fail=%v before=%d rolled=%d rollbacks=%d dones=%d taken=%v oldEnded=%v", fail, before, rolled, rb, done, taken, oldEnded)
+		if _, rb, done := g.counts(); before != 1 || taken == fail || oldEnded == fail || (rb == 1) != fail || (done == 1) == fail {
+			t.Fatalf("fail=%v before=%d rollbacks=%d dones=%d taken=%v oldEnded=%v", fail, before, rb, done, taken, oldEnded)
 		}
+	}
+}
+
+// Catches a warning for each probe, and a real refusal that is lost with them.
+func TestAGroupServerWarnsForARefusalButNotForAProbe(t *testing.T) {
+	t.Parallel()
+	sock := filepath.Join(privateDir(t), "g.sock")
+	ln, err := listenTakeover(sock)
+	must(t, err)
+	warned, debugged := make(chan string, 8), make(chan string, 8)
+	to := func(c chan string) func(string, ...any) {
+		return func(f string, args ...any) { c <- fmt.Sprintf(f, args...) }
+	}
+	s := &GroupServer{Hello: NewGroupHello(), Logf: to(warned), Debugf: to(debugged)}
+	ended := make(chan error, 1)
+	go func() { ended <- s.Serve(t.Context(), ln) }()
+	for range 3 {
+		if _, ok, err := ProbeTakeover(t.Context(), sock); !ok || err != nil {
+			t.Fatalf("the probe got no refusal: %v", err)
+		}
+	}
+	// The version 101 is that of the releases that do not know that a pod serves a node once.
+	old := NewGroupHello()
+	old.Version = 101
+	for _, h := range []Hello{NewHello(), {Version: -1, Listener: true}, old} {
+		if _, err := RequestGroupTakeover(t.Context(), sock, h, adoptNothing); !errors.Is(err, ErrTakeoverRefused) {
+			t.Fatalf("the hello %+v got %v", h, err)
+		}
+	}
+	must(t, ln.Close())
+	<-ended
+	if len(debugged) != 1 || len(warned) != 3 || !strings.Contains(<-warned, "refused: hello") {
+		t.Fatalf("%d debug lines and %d more warnings, want one line for the first probe and one warning for each refusal", len(debugged), len(warned))
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -24,6 +25,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/hist"
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/nodegrant"
+	"go.majorcontext.com/motte/internal/vfs/repos"
 	"go.majorcontext.com/motte/internal/vfs/stage"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
@@ -38,7 +40,7 @@ func init() {
 
 func runCSI(ctx context.Context, args []string) error {
 	fl := flag.NewFlagSet("csi", flag.ExitOnError)
-	endpoint := fl.String("endpoint", "/csi/csi.sock", "unix socket of the plugin")
+	endpoint := fl.String("endpoint", defaultEndpoint, "unix socket of the plugin")
 	driver := fl.String("driver", "vfs.motte.dev", "CSI driver name")
 	node := fl.String("node-id", "node", "node name")
 	state := fl.String("state", "/var/lib/motte-vfsd", "directory of the blob cache and the overlays")
@@ -51,7 +53,7 @@ func runCSI(ctx context.Context, args []string) error {
 	gid := fl.Uint("gid", 1000, "group of base files")
 	bridge := fl.String("fuse-bridge", "fs", "FUSE server of the lower layers: fs for the go-fuse node bridge, or raw")
 	intree := fl.Bool("fuse-intree", false, "serve the lower layers with the in-tree resumable FUSE server: linux amd64 or arm64, and -fuse-bridge does not apply")
-	takeover := fl.Bool("takeover", false, "start as the follower of the plugin that serves this node and take its volumes over; the plugin exits when the takeover is refused or does not take, and starts cold only when no live process uses the node")
+	takeover := fl.Bool("takeover", false, "start as the follower of the plugin that serves this node and take its volumes over; the plugin exits when the takeover is refused or does not take, and starts cold only when no live process uses the node. A pod that served the node before takes nothing over: it stands by until no plugin serves the node")
 	handoffSock := fl.String("handoff-socket", "", "with -takeover: unix socket where the plugin that serves this node answers a takeover; default csi-handoff.sock in -state")
 	readyFile := fl.String("ready-file", "", "file that the plugin writes with its process id at its ready point, for the readiness probe csi-ready; the file lies in the file system of the container")
 	if err := fl.Parse(args); err != nil {
@@ -76,23 +78,53 @@ func runCSI(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	var ident string
+	env := csiStartEnv{
+		canFollow: store.CanFollow,
+		prove: func() *store.OwnerProof {
+			return proveLogged(cacheDir, func() (int, bool) { return probeTakeover(ctx, handoff) })
+		},
+		endpointLive: func() (bool, error) { return csi.EndpointLive(*endpoint) },
+		cacheHeld:    func() (bool, error) { return store.NodeCacheHeld(cacheDir) },
+	}
+	dropReady := func() error {
+		if *readyFile == "" {
+			return nil
+		}
+		if err := os.Remove(*readyFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("remove a stale ready file: %w", err)
+		}
+		return nil
+	}
+	ready := func(role string) {
+		if *readyFile == "" {
+			return
+		}
+		if err := writeReadyFile(*readyFile, role); err != nil {
+			logger.Error("the ready file could not be written; the readiness probe stays failing", "error", err.Error())
+		}
+	}
+	if err := dropReady(); err != nil {
+		return err
+	}
+	var self pod
 	if *takeover {
 		var err error
-		if ident, err = podIdentity(os.Getenv(podUIDEnv)); err != nil {
+		if self, err = thisPod(*state, os.Getenv(podUIDEnv)); err != nil {
 			return err
 		}
-	}
-	nodeFree := func() (bool, error) {
-		live, err := csi.EndpointLive(*endpoint)
-		if err != nil || live {
-			return false, err
+		served, err := self.hasServed()
+		if err != nil {
+			return err
 		}
-		held, err := store.NodeCacheHeld(cacheDir)
-		return !held, err
-	}
-	if idle, err := idleWhileSuperseded(ctx, *takeover, *state, ident, nodeFree, freeCheckEvery); idle || err != nil {
-		return err
+		if served {
+			if standBy(ctx, env.nodeFree, checkEvery, func() { ready(roleStandby) }) {
+				return nil
+			}
+			if err := dropReady(); err != nil {
+				return err
+			}
+			env.canFollow = func() error { return errors.New("this pod served the node before") }
+		}
 	}
 	ctx, stopHealth := context.WithCancel(ctx)
 	defer stopHealth()
@@ -128,33 +160,24 @@ func runCSI(ctx context.Context, args []string) error {
 		p.Attach = &csi.AttachConfig{Kid: kid, Key: key, Verifier: verifier}
 	}
 	p.Spans = spanSink
-	if *readyFile != "" {
-		if err := os.Remove(*readyFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("remove a stale ready file: %w", err)
-		}
-		p.OnReady = func() {
-			if err := writeReadyFile(*readyFile); err != nil {
-				logger.Error("the ready file could not be written; the readiness probe stays failing", "error", err.Error())
-			}
-		}
+	var owner atomic.Bool
+	p.OnReady = func() {
+		owner.Store(true)
+		ready(roleServing)
 	}
-	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, LostServers: lower.LostServers, Spans: spanCounts, Hist: histFigures}).Run(ctx)
-	env := csiStartEnv{
-		canFollow: store.CanFollow,
-		prove: func() *store.OwnerProof {
-			return proveLogged(cacheDir, func() (int, bool) { return probeTakeover(ctx, handoff) })
-		},
-		endpointLive: func() (bool, error) { return csi.EndpointLive(*endpoint) },
-		cacheHeld:    func() (bool, error) { return store.NodeCacheHeld(cacheDir) },
+	volumes := func() (served, lost int, err error) {
+		return countVolumes(p.Targets, func() ([][]string, error) { return fuseoverlay.PodMounts("/proc", *state, repos.MountType) })
 	}
+	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, LostServers: lower.LostServers, LostVolumes: lostVolumes(owner.Load, volumes), Spans: spanCounts, Hist: histFigures}).Run(ctx)
 	wire, err := wireCSITakeover(ctx, csiTakeoverEnv{
-		p: p, logger: logger, takeover: *takeover, state: *state, ident: ident, handoff: handoff,
+		p: p, logger: logger, takeover: *takeover, pod: self, handoff: handoff,
 		endpoint: *endpoint, cacheDir: cacheDir, stopPlugin: stopPlugin,
 	})
 	if err != nil {
 		return err
 	}
 	defer wire.stop()
+	p.Status = func() map[string]string { return pluginStatus(wire.takeoverState(), volumes) }
 	serve := func(sctx context.Context, predecessor int) error {
 		logger.Info("serving", "driver", *driver, "endpoint", *endpoint)
 		wire.serving(predecessor)
@@ -164,8 +187,12 @@ func runCSI(ctx context.Context, args []string) error {
 }
 
 // holdStep is nil in every build except the one of the end-to-end tests (tag e2ehook). It is called at each step of the
-// takeover conversation of the old plugin and, as "taken", after the conversation ended and before the plugin ends.
+// takeover conversation of the old plugin, before ("copy") and after ("copied") the copy of the mounts by the new one,
+// and, as "taken", after the conversation ended and before the old plugin ends.
 var holdStep func(ctx context.Context, step string)
+
+// groupDeadline is 0, the default of the takeover server, in every build except that one.
+var groupDeadline time.Duration
 
 func checkTakeoverPaths(ctlSock, handoffSock, nodeLog string, takeover bool) error {
 	if err := stage.CheckLiveName("node log", nodeLog); err != nil {

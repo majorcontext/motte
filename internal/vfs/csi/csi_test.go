@@ -523,3 +523,50 @@ func TestAServeWhoseServerAFinishedTakeoverStoppedBeforeGRPCServedEndsWithoutAnE
 		t.Fatalf("a takeover that stopped the server before gRPC served made Serve fail: %v", err)
 	}
 }
+
+// Catches a readiness probe that passes for a cold start that then fails and never serves.
+func TestAColdStartIsReadyOnlyWhenItsBoundStepsRan(t *testing.T) {
+	t.Parallel()
+	for _, want := range []error{nil, errors.New("no record")} {
+		p, _, _ := newPlugin(t)
+		var steps []string
+		p.OnReady = func() { steps = append(steps, "ready") }
+		p.Bound = func() error {
+			steps = append(steps, "bound")
+			p.completed.Store(true)
+			p.srv.Stop()
+			return want
+		}
+		if err := p.Serve(t.Context(), filepath.Join(p.StateDir, "s.sock")); !errors.Is(err, want) {
+			t.Fatalf("Serve gave %v, want %v", err, want)
+		}
+		if got := strings.Join(steps, " "); got != map[bool]string{true: "bound ready", false: "bound"}[want == nil] {
+			t.Fatalf("the steps with the error %v were %q", want, got)
+		}
+	}
+}
+
+type lostAtt struct {
+	fakeAtt
+	lost bool
+}
+
+func (a *lostAtt) Lost() bool { return a.lost }
+
+// Catches a publish that has only begun, or a volume whose server ended, that counts as a volume that is served.
+func TestTargetsTellsAServedVolumeFromOneThatIsNot(t *testing.T) {
+	t.Parallel()
+	p, _, _ := newPlugin(t)
+	if _, err := p.reservePublish("begun", "/begun"); err != nil {
+		t.Fatal(err)
+	}
+	for id, lost := range map[string]bool{"good": false, "broken": true} {
+		p.vols[id] = &volume{lay: &attached{att: &lostAtt{lost: lost}}, rec: &volumeRecord{target: "/" + id}}
+	}
+	p.vols["ctl"] = &volume{ready: true, rec: &volumeRecord{target: "/ctl"}}
+	p.vols["ending"] = &volume{}
+	want := map[string]Service{"/begun": Unsettled, "/good": Served, "/broken": Broken, "/ctl": Served}
+	if got := p.Targets(); !maps.Equal(got, want) {
+		t.Fatalf("the targets are %v, want %v", got, want)
+	}
+}
