@@ -36,6 +36,10 @@ const LayerBudget = 6 * time.Minute
 // the server waits for a land.
 const DefaultLandBudget = 35 * time.Second
 
+// DefaultPassBudget is the time limit of a PassHomeMove call unless WithBudget sets another. A pass waits up to 20 seconds
+// for its pushes, and starts no other write of a ref after that time.
+const DefaultPassBudget = time.Minute
+
 // DefaultHistoryBudget is the time limit of a history call unless WithBudget sets another. It is above the 10 seconds
 // of the service.
 const DefaultHistoryBudget = 12 * time.Second
@@ -845,6 +849,49 @@ func (c *Client) SetHomeGuards(ctx context.Context, path string, g api.HomeGuard
 // is not a.From.
 func (c *Client) AcceptHomeRef(ctx context.Context, path string, a api.AcceptHomeRef) error {
 	return c.do(ctx, http.MethodPost, "/v1/repos"+segs(path, "home-refs", "accept"), a, nil)
+}
+
+// StartHomeMove starts the move of the repository at path to another server, or finds it.
+func (c *Client) StartHomeMove(ctx context.Context, path, home string) (api.HomeMove, error) {
+	var out api.HomeMove
+	err := c.do(ctx, http.MethodPut, "/v1/repos"+segs(path, "home-move"), api.StartHomeMove{Home: home}, &out)
+	return out, err
+}
+
+// HomeMove reads the move of the repository at path. ErrNotFound means that there is none.
+func (c *Client) HomeMove(ctx context.Context, path string) (api.HomeMove, error) {
+	var out api.HomeMove
+	err := c.do(ctx, http.MethodGet, "/v1/repos"+segs(path, "home-move"), nil, &out)
+	return out, err
+}
+
+// PassHomeMove sends the refs of the repository at path to the home of its move. DefaultPassBudget, or the budget that
+// WithBudget sets, bounds it.
+func (c *Client) PassHomeMove(ctx context.Context, path string, p api.PassHomeMove) (api.HomeMovePass, error) {
+	budget := c.budget
+	if !c.set {
+		budget = DefaultPassBudget
+	}
+	var out api.HomeMovePass
+	err := c.doWithin(ctx, budget, http.MethodPost, "/v1/repos"+segs(path, "home-move", "pass"), p, &out)
+	return out, err
+}
+
+// HoldHomeMove holds the writes of the repository at path for a move, or ends the hold.
+func (c *Client) HoldHomeMove(ctx context.Context, path string, h api.HoldHomeMove) error {
+	return c.do(ctx, http.MethodPut, "/v1/repos"+segs(path, "home-move", "hold"), h, nil)
+}
+
+// SwitchHomeMove makes the home of the move the home of the repository at path. A repeat after the switch is no error.
+func (c *Client) SwitchHomeMove(ctx context.Context, path string, s api.SwitchHomeMove) error {
+	return c.do(ctx, http.MethodPost, "/v1/repos"+segs(path, "home-move", "switch"), s, nil)
+}
+
+// AbandonHomeMove ends the move of the repository at path and changes nothing at the home.
+func (c *Client) AbandonHomeMove(ctx context.Context, path string) (api.AbandonedHomeMove, error) {
+	var out api.AbandonedHomeMove
+	err := c.do(ctx, http.MethodDelete, "/v1/repos"+segs(path, "home-move"), nil, &out)
+	return out, err
 }
 
 // DeleteRepo starts the delete of a repository, or reports on it. It returns true when the delete has finished

@@ -131,18 +131,7 @@ func (s *Server) guardPush(r *http.Request, hr *homeRead, w refWrite, absent boo
 // swap moves or removes the ref at the home for actor. An answer can be lost after the home made the write, so the
 // answer is then what the home has.
 func (h *homePeer) swap(ctx context.Context, repo string, w refWrite, actor *grant.OnBehalf) (meta.Ref, error) {
-	var ref api.Ref
-	op := "swap"
-	if w.Remove {
-		op = "delete"
-	}
-	err := h.call(ctx, repo, op, actor, func(ctx context.Context, cl *client.Client) (err error) {
-		if w.Remove {
-			return cl.DeleteRef(ctx, w.Name, w.Expect)
-		}
-		ref, err = cl.SwapRef(ctx, w.Name, w.Expect, w.SHA)
-		return err
-	})
+	ref, err := h.write(ctx, repo, w, actor)
 	var lost *homeError
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -161,6 +150,22 @@ func (h *homePeer) swap(ctx context.Context, repo string, w refWrite, actor *gra
 		return meta.Ref{}, err
 	}
 	return meta.Ref{Name: w.Name, Commit: ref.Commit, Generation: ref.Generation}, nil
+}
+
+// write sends the write of w once. An error can come after the home made the write.
+func (h *homePeer) write(ctx context.Context, repo string, w refWrite, actor *grant.OnBehalf) (ref api.Ref, err error) {
+	op := "swap"
+	if w.Remove {
+		op = "delete"
+	}
+	err = h.call(ctx, repo, op, actor, func(ctx context.Context, cl *client.Client) (err error) {
+		if w.Remove {
+			return cl.DeleteRef(ctx, w.Name, w.Expect)
+		}
+		ref, err = cl.SwapRef(ctx, w.Name, w.Expect, w.SHA)
+		return err
+	})
+	return ref, err
 }
 
 func homeConflict(err error) error {

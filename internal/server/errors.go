@@ -39,6 +39,7 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	var home *homeError
 	var refused *homeRefRefused
 	var lost *meta.HomeRefConflict
+	var move *moveRefused
 	switch {
 	case clientCanceled(r, err):
 		s.logger.InfoContext(r.Context(), "request canceled by the client", "route", r.Pattern)
@@ -48,6 +49,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, home.code, home.Error(), home.details())
 	case errors.As(err, &refused):
 		s.writeError(w, refused.code(), refused.Error(), refused.details())
+	case errors.As(err, &move):
+		s.writeError(w, api.CodeHomeMoveRefused, move.Error(), move.details())
 	case errors.As(err, &lost):
 		s.writeError(w, api.CodeGenerationConflict, "the accepted commit of the ref is another one", map[string]any{"commit": lost.Current})
 	case errors.Is(err, errLayerTimeout):

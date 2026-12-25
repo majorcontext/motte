@@ -52,6 +52,8 @@ type Server struct {
 	Node grant.Signer
 	// Expire is the latest expiry of the grants that the helpers mint; a grant also expires within the life that its scope allows.
 	Expire time.Time
+	// now is time.Now when it is nil, as in a Server that a test builds.
+	now func() time.Time
 }
 
 // Limits lowers the size limits of one test, so that it crosses the same boundaries with small bodies. A zero field
@@ -122,6 +124,7 @@ type options struct {
 	small         bool
 	run           bool
 	wrap          func(meta.Store) meta.Store
+	now           func() time.Time
 }
 
 // Option changes how New starts a server.
@@ -154,6 +157,14 @@ func WithClock(c quartz.Clock) Option {
 			}
 			cfg.Clock = c
 		}
+	}
+}
+
+// WithNow is the clock of the expiry of the grants that the server verifies and mints and that the helpers mint.
+func WithNow(now func() time.Time) Option {
+	return func(o *options) {
+		changing(func(c *server.Config) { c.Now = now })(o)
+		o.now = now
 	}
 }
 
@@ -429,7 +440,7 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 	}
 	s := &Server{
 		store: store, PositionPasses: passes, Operator: grant.Signer{Kid: "cp", Key: cpKey}, Node: grant.Signer{Kid: "node", Key: nodeKey},
-		Expire: time.Now().Add(time.Hour),
+		Expire: time.Now().Add(time.Hour), now: o.now,
 	}
 	testhook.Register(s, testhook.Stack{Meta: store, Bucket: bkt, Verifier: verifier, Settle: func() {
 		for _, f := range settles {
@@ -457,7 +468,11 @@ func (s *Server) PruneEvents(t testing.TB, before time.Time) {
 func (s *Server) Mint(t testing.TB, signer grant.Signer, c grant.Claims) string {
 	t.Helper()
 	if c.Exp == 0 {
-		c.Exp = min(s.Expire.Unix(), time.Now().Add(grant.MaxLife(c.Scope)).Unix())
+		now := time.Now
+		if s.now != nil {
+			now = s.now
+		}
+		c.Exp = min(s.Expire.Unix(), now().Add(grant.MaxLife(c.Scope)).Unix())
 	}
 	tok, err := signer.Mint(c)
 	if err != nil {
