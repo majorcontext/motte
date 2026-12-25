@@ -10,6 +10,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/csi"
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/transport/fuseoverlay"
 )
 
 type csiTakeoverEnv struct {
@@ -34,6 +35,9 @@ func wireCSITakeover(ctx context.Context, e csiTakeoverEnv) (*csiTakeoverWire, e
 	p := e.p
 	w := &csiTakeoverWire{p: p}
 	w.request = func(ctx context.Context, b *boundOwner) (bool, error) {
+		if t, ok := p.Transport.(*fuseoverlay.Transport); ok {
+			t.Predecessor = b.predecessor
+		}
 		return p.RequestTakeover(ctx, e.handoff, e.endpoint, p.NewRebuilder(), lower.WithGroupPeer(ownerCheck(e.cacheDir, store.ProveOwnerOf, b)))
 	}
 	if !e.takeover {

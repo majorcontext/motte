@@ -13,6 +13,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/csi"
 	"go.majorcontext.com/motte/internal/vfs/stage"
 	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/transport/fuseoverlay"
 )
 
 // csiStartEnv holds what the start of the plugin asks the system. A start with -takeover never serves beside a live
@@ -123,6 +124,8 @@ func decideCSIStart(takeover bool, e csiStartEnv) (bool, error) {
 	return false, nil
 }
 
+var errNoOwnerProof = errors.New("no proof of the owner of the node cache was made")
+
 // boundOwner holds the proof that the check on the request connection made, and is what the promotion waits on.
 type boundOwner struct {
 	mu sync.Mutex
@@ -141,7 +144,7 @@ func (b *boundOwner) exited(ctx context.Context) error {
 	p := b.p
 	b.mu.Unlock()
 	if p == nil {
-		return errors.New("no proof of the owner of the node cache was made")
+		return errNoOwnerProof
 	}
 	return p.Exited(ctx)
 }
@@ -153,6 +156,22 @@ func (b *boundOwner) pid() int {
 		return 0
 	}
 	return b.p.PID
+}
+
+// predecessor names the old plugin while the connection of the takeover and its proof hold.
+func (b *boundOwner) predecessor() (fuseoverlay.Predecessor, error) {
+	b.mu.Lock()
+	p := b.p
+	b.mu.Unlock()
+	if p == nil {
+		return fuseoverlay.Predecessor{}, errNoOwnerProof
+	}
+	return fuseoverlay.Predecessor{PID: p.PID, Alive: func() error {
+		if p.Gone() {
+			return errors.New("the old plugin ended")
+		}
+		return nil
+	}}, nil
 }
 
 func (b *boundOwner) close() {

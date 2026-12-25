@@ -349,6 +349,8 @@ type Adopted struct {
 	shared []*shared
 	atts   []*attachment
 	packs  []func()
+	// unbring unmounts the mounts that the adoption brought from the namespace of the old process.
+	unbring func() error
 }
 
 type adoptVolume struct {
@@ -400,7 +402,9 @@ func validate(set Lowers) (map[string]Lower, error) {
 }
 
 // AdoptLowers rebuilds the volumes of set from the descriptors, the node logs and the states that ExportLowers of
-// another process returned, without a mount: the kernel mounts stay. resolve names the workspace of each volume. It
+// another process returned. The file systems and their FUSE connections stay, and no new one is made; with a Predecessor
+// it attaches a copy of each private mount of the old process here, and an adoption that ends without its volumes
+// removes the copies again. resolve names the workspace of each volume. It
 // refuses a set that is not whole before it opens anything, and it adopts every lower or none: on a failure it returns
 // an *AdoptError with nothing started and nothing registered. The caller keeps Dev and Log of set and closes them after
 // the call. It calls no method of a Host; the caller binds the host, and Start restarts the layer pack service of a
@@ -473,6 +477,9 @@ func (t *Transport) AdoptLowers(ctx context.Context, set Lowers, resolve func(vo
 			}
 		}
 		vols = append(vols, av)
+	}
+	if ad.unbring, err = t.bringMounts(m, lowerDirs(set, byID)); err != nil {
+		return fail("", "", byID, err)
 	}
 	for i := range vols {
 		for _, ly := range vols[i].v.Layers {
@@ -625,7 +632,12 @@ func (ad *Adopted) abandon() error {
 		a.state.Store(attDead)
 		ad.t.unregister(a)
 	}
-	ad.held, ad.lowers = nil, nil
+	if ad.unbring != nil {
+		if err := ad.unbring(); err != nil && first == nil {
+			first = err
+		}
+	}
+	ad.held, ad.lowers, ad.unbring = nil, nil, nil
 	ad.t.endAdopt()
 	return first
 }

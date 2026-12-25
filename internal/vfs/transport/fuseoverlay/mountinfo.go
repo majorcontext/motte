@@ -15,6 +15,10 @@ import (
 
 // mountEntry is one line of a mountinfo file.
 type mountEntry struct {
+	// ID and Dev are the numbers of the mount and of its file system, which the kernel gives again after an unmount.
+	ID, Dev string
+	// Root is the directory of the file system that the mount shows; a bind of a subdirectory has another one than "/".
+	Root       string
 	Mountpoint string
 	FSType     string
 	// Opts are the super options. A key without a value has the value "".
@@ -40,7 +44,7 @@ func parseMountinfo(text string) ([]mountEntry, error) {
 		if sep+2 >= len(f) {
 			return nil, fmt.Errorf("mountinfo: malformed line %q", sc.Text())
 		}
-		e := mountEntry{Mountpoint: unescapeMount(f[4]), FSType: f[sep+1], Opts: map[string]string{}}
+		e := mountEntry{ID: f[0], Dev: f[2], Root: unescapeMount(f[3]), Mountpoint: unescapeMount(f[4]), FSType: f[sep+1], Opts: map[string]string{}}
 		if sep+3 < len(f) {
 			for _, o := range strings.Split(f[sep+3], ",") {
 				k, v, _ := strings.Cut(o, "=")
@@ -50,6 +54,29 @@ func parseMountinfo(text string) ([]mountEntry, error) {
 		out = append(out, e)
 	}
 	return out, sc.Err()
+}
+
+// PodMounts lists the mount points in the namespace of this process that a plugin with the state directory state made at the
+// target of a volume: the overlay of a workspace volume and the FUSE mount of a repos volume. The control socket of a
+// pod is not among them, because only a pod with a workspace volume has one. The mounts below state are parts of a
+// workspace volume. proc is the procfs, and reposType is the type of a repos mount.
+func PodMounts(proc, state, reposType string) ([]string, error) {
+	text, err := os.ReadFile(filepath.Join(proc, "self", "mountinfo"))
+	if err != nil {
+		return nil, err
+	}
+	es, err := parseMountinfo(string(text))
+	if err != nil {
+		return nil, err
+	}
+	vols := filepath.Join(state, "vol") + "/"
+	var out []string
+	for _, e := range es {
+		if e.FSType == "overlay" && strings.HasPrefix(e.upperdir(), vols) || e.FSType == reposType {
+			out = append(out, e.Mountpoint)
+		}
+	}
+	return out, nil
 }
 
 // unescapeMount decodes the octal escapes (\040 for a space) of a mountinfo field.

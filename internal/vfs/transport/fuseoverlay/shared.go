@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"syscall"
+	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/store"
@@ -143,9 +144,9 @@ func (sh *shared) open(ctx context.Context, m mounter, e layerEnv, tree gitpack.
 	return nil
 }
 
-func (sh *shared) teardown(m mounter) error {
+func (sh *shared) teardown(m mounter, by time.Time) error {
 	if sh.mounted {
-		if err := sh.lower.unmount(); err != nil {
+		if err := sh.lower.unmount(by); err != nil {
 			if derr := m.unmount(sh.dir, syscall.MNT_DETACH); derr != nil {
 				return err
 			}
@@ -160,7 +161,7 @@ func (sh *shared) teardown(m mounter) error {
 	return nil
 }
 
-func (s *sharedMounts) release(m mounter, tl tel.Telemetry, r *sharedRef) error {
+func (s *sharedMounts) release(m mounter, tl tel.Telemetry, r *sharedRef, by time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sh := r.sh
@@ -172,7 +173,7 @@ func (s *sharedMounts) release(m mounter, tl tel.Telemetry, r *sharedRef) error 
 	if sh.n > 0 {
 		return nil
 	}
-	if err := sh.teardown(m); err != nil {
+	if err := sh.teardown(m, by); err != nil {
 		return err
 	}
 	if s.m[sh.key] == sh {

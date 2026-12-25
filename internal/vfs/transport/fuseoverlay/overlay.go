@@ -13,7 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
+	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/tel"
 	"go.majorcontext.com/motte/internal/vfs/transport"
 )
@@ -82,9 +84,10 @@ func (y *layer) endPacks() {
 // caller has unmounted the overlay. A layer or the lower that stays keeps its state, so a retry finishes the job.
 func (y *layer) release(m mounter, set *sharedMounts, dir string) error {
 	y.endPacks()
+	by := time.Now().Add(lower.UnmountWait)
 	var first error
 	for _, lm := range slices.Backward(y.extra) {
-		if err := lm.release(m, set, y.tel); err != nil && first == nil {
+		if err := lm.release(m, set, y.tel, by); err != nil && first == nil {
 			first = err
 		}
 	}
@@ -92,7 +95,7 @@ func (y *layer) release(m mounter, set *sharedMounts, dir string) error {
 		return first
 	}
 	if y.mounted {
-		if err := y.lower.unmount(); err != nil {
+		if err := y.lower.unmount(by); err != nil {
 			if derr := m.unmount(dir, syscall.MNT_DETACH); derr != nil {
 				return err
 			}

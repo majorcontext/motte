@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/layerpack"
@@ -35,7 +36,7 @@ type layerMount struct {
 	base     string
 }
 
-func (lm *layerMount) release(m mounter, s *sharedMounts, tl tel.Telemetry) error {
+func (lm *layerMount) release(m mounter, s *sharedMounts, tl tel.Telemetry, by time.Time) error {
 	if lm.closed {
 		return nil
 	}
@@ -47,7 +48,7 @@ func (lm *layerMount) release(m mounter, s *sharedMounts, tl tel.Telemetry) erro
 		}
 		lm.mounted = false
 	}
-	if err := s.release(m, tl, lm.ref); err != nil {
+	if err := s.release(m, tl, lm.ref, by); err != nil {
 		return err
 	}
 	lm.closed = true
@@ -87,8 +88,9 @@ func mountLayers(ctx context.Context, m mounter, e layerEnv) ([]*layerMount, err
 	var out []*layerMount
 	var mounted []want
 	fail := func(err error) ([]*layerMount, error) {
+		by := time.Now().Add(lower.UnmountWait)
 		for _, lm := range slices.Backward(out) {
-			if rerr := lm.release(m, e.set, e.tel); rerr != nil {
+			if rerr := lm.release(m, e.set, e.tel, by); rerr != nil {
 				e.tel.LogError(ctx, "undo of a layer mount", rerr)
 			}
 		}
@@ -250,7 +252,7 @@ func mountTree(ctx context.Context, m mounter, e layerEnv, i int, id string) (*l
 	}
 	lm := &layerMount{ref: ref, dir: e.o.layerDir(i), tree: tree.String()}
 	undo := func(err error) (*layerMount, error) {
-		if rerr := lm.release(m, e.set, e.tel); rerr != nil {
+		if rerr := lm.release(m, e.set, e.tel, time.Now().Add(lower.UnmountWait)); rerr != nil {
 			e.tel.LogError(ctx, "undo of a layer bind", rerr)
 		}
 		return nil, err

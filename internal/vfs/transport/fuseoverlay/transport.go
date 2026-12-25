@@ -29,6 +29,10 @@ type Transport struct {
 	// Intree serves the lower layers with the in-tree resumable FUSE server on the raw bridge, which a takeover can
 	// export. It needs CAP_SYS_ADMIN and linux amd64 or arm64, and it replaces Bridge.
 	Intree bool
+	// Predecessor names the process that AdoptLowers adopts from, whose mounts the namespace of this process may not
+	// show. Nil adopts only mounts that this process shows.
+	Predecessor func() (Predecessor, error)
+
 	mnt    mounter
 	shared sharedMounts
 

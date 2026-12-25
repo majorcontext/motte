@@ -483,3 +483,68 @@ func TestAnAdoptRefusesABaseCommitOrATargetThatTheLocalStateDoesNotHoldBeforeItO
 		})
 	}
 }
+
+// Catches an adoption that goes on when a lower, a shared layer or a layer bind has no mount in this namespace: the
+// directory is empty there, and a volume that binds it later has an empty layer without an error.
+func TestAnAdoptionBringsEveryMountOfTheOldProcessOrNone(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		arm func(f *fakeMnt, shared, layer string)
+		ok  bool
+	}{
+		"every mount":                         {func(*fakeMnt, string, string) {}, true},
+		"a shared layer is missing":           {func(f *fakeMnt, shared, _ string) { f.theirs = without(f.theirs, shared) }, false},
+		"a layer bind is missing":             {func(f *fakeMnt, _, layer string) { f.theirs = without(f.theirs, layer) }, false},
+		"a bind of another layer":             {func(f *fakeMnt, _, layer string) { entryAt(f.theirs, layer).Dev = "0:9" }, false},
+		"a shared mount shows a subdirectory": {func(f *fakeMnt, shared, _ string) { entryAt(f.theirs, shared).Root = "/empty" }, false},
+		"a layer bind shows a subdirectory":   {func(f *fakeMnt, _, layer string) { entryAt(f.theirs, layer).Root = "/empty" }, false},
+		"two mounts at a layer":               {func(f *fakeMnt, _, layer string) { f.theirs = append(f.theirs, *entryAt(f.theirs, layer)) }, false},
+		"another mount is here": {func(f *fakeMnt, shared, _ string) {
+			f.ents = append(f.ents, mountEntry{Mountpoint: shared, FSType: lowerType, Root: "/", Dev: "0:9"})
+		}, false},
+		"a copy fails in the middle": {func(f *fakeMnt, _, layer string) {
+			f.fail["copy "+strings.Replace(layer, f.state, "S", 1)] = errors.New("boom")
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			a, f, resolve := attachTwo(t)
+			x, err := a.ExportLowers(t.Context())
+			must(t, err)
+			defer func() { _ = x.Rollback() }()
+			layer := x.Lowers.Volumes[0].Layers
+			if len(layer) == 0 {
+				layer = x.Lowers.Volumes[1].Layers
+			}
+			f.theirs = slices.Clone(f.ents)
+			f.ents = slices.DeleteFunc(f.ents, func(e mountEntry) bool { return e.FSType == lowerType })
+			c.arm(f, filepath.Join(f.state, "shared", layer[0].Lower), layer[0].Dir)
+			before := len(f.ents)
+			b := &Transport{mnt: f, Predecessor: func() (Predecessor, error) { return Predecessor{PID: 1}, nil }}
+			ad, err := b.AdoptLowers(t.Context(), x.Lowers, resolve)
+			if c.ok {
+				must(t, err)
+				if len(f.ents) != len(f.theirs) {
+					t.Fatalf("this process shows %d mounts, the old one %d", len(f.ents), len(f.theirs))
+				}
+				must(t, ad.Abandon())
+			} else if err == nil || countCalls(f, "lower.adopt") != 0 {
+				t.Fatalf("error %v, %d adoptions, want a refusal before any lower is adopted", err, countCalls(f, "lower.adopt"))
+			}
+			if undone := countCalls(f, "unmount"); name == "a copy fails in the middle" && (undone == 0 || countCalls(f, "copy") != undone+1) {
+				t.Fatalf("%d copies and %d unmounts: the copies before the one that failed must go", countCalls(f, "copy"), undone)
+			}
+			if len(f.ents) != before {
+				t.Fatalf("%d mounts stay after the adoption ended, want %d", len(f.ents), before)
+			}
+		})
+	}
+}
+
+func without(ents []mountEntry, dir string) []mountEntry {
+	return slices.DeleteFunc(ents, func(e mountEntry) bool { return e.Mountpoint == dir })
+}
+
+func entryAt(ents []mountEntry, dir string) *mountEntry {
+	return &ents[slices.IndexFunc(ents, func(e mountEntry) bool { return e.Mountpoint == dir })]
+}

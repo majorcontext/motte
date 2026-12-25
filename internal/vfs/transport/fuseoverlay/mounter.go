@@ -35,14 +35,17 @@ type mounter interface {
 	mounts() ([]mountEntry, error)
 	// ownMounts reads the mount table of this process's mount namespace.
 	ownMounts() ([]mountEntry, error)
+	// mountsOf reads the mount table of the namespace of a process.
+	mountsOf(pid int) ([]mountEntry, error)
+	copyMounts(p Predecessor, dirs []string) (attached []string, err error)
 }
 
 // lowerLayer is the VFS of an overlay volume and its FUSE mount.
 type lowerLayer interface {
 	mount(ctx context.Context, dir string) error
-	// unmount detaches a mount that stays busy, so the caller has shown that nothing uses it. An error leaves the lower to a
-	// retry.
-	unmount() error
+	// unmount shares by among the lowers of one volume (lower.Intree.UnmountUnused), and detaches a mount that stays busy,
+	// so the caller has shown that nothing uses it. An error leaves the lower to a retry.
+	unmount(by time.Time) error
 	close()
 	workspace() ctl.Workspace
 	// readFile reads a regular file of the commit, and time is the commit time. Layers declare their input files in it.
@@ -156,9 +159,9 @@ func (l *fuseLower) mount(ctx context.Context, dir string) error {
 	return nil
 }
 
-func (l *fuseLower) unmount() error {
+func (l *fuseLower) unmount(by time.Time) error {
 	if l.in != nil {
-		return l.in.UnmountUnused(time.Now().Add(lower.UnmountWait))
+		return l.in.UnmountUnused(by)
 	}
 	err := l.srv.Unmount()
 	if err != nil && (osMounter{}).unmount(l.dir, syscall.MNT_DETACH) == nil {

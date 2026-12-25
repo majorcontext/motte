@@ -52,6 +52,7 @@ type fakeMnt struct {
 	layerEnv   *volattr.LayerEnv
 	att        transport.Attachment
 	onOpen     func(lower.Config)
+	theirs     []mountEntry
 }
 
 func (f *fakeMnt) rec(format string, a ...any) error {
@@ -109,6 +110,17 @@ func (f *fakeMnt) ownMounts() ([]mountEntry, error) {
 	defer f.mu.Unlock()
 	return slices.Clone(f.ents), nil
 }
+func (f *fakeMnt) mountsOf(int) ([]mountEntry, error) { return slices.Clone(f.theirs), nil }
+func (f *fakeMnt) copyMounts(_ Predecessor, dirs []string) (attached []string, err error) {
+	for _, dir := range dirs {
+		if err := f.rec("copy %s", dir); err != nil {
+			return attached, err
+		}
+		f.ents = append(f.ents, f.theirs[slices.IndexFunc(f.theirs, func(e mountEntry) bool { return e.Mountpoint == dir })])
+		attached = append(attached, dir)
+	}
+	return attached, nil
+}
 func (f *fakeMnt) mountOverlay(target, opts string) error {
 	b, _ := os.ReadFile(filepath.Join(filepath.Dir(f.cfg.UpperDir), "base"))
 	f.baseAtMnt = string(b)
@@ -125,7 +137,7 @@ func (f *fakeMnt) bindReadOnly(src, dst string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err == nil {
-		f.ents = append(f.ents, mountEntry{Mountpoint: dst, FSType: "fuse.motte-vfs", Opts: map[string]string{"bind": "1"}})
+		f.ents = append(f.ents, mountEntry{Mountpoint: dst, FSType: "fuse.motte-vfs", Root: "/", Opts: map[string]string{"bind": "1"}})
 	}
 	return err
 }
@@ -167,12 +179,12 @@ func (l fakeLower) mount(_ context.Context, dir string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err == nil {
-		l.ents = append(l.ents, mountEntry{Mountpoint: dir, FSType: "fuse.motte-vfs"})
+		l.ents = append(l.ents, mountEntry{Mountpoint: dir, FSType: "fuse.motte-vfs", Root: "/"})
 	}
 	return err
 }
 
-func (l fakeLower) unmount() error {
+func (l fakeLower) unmount(time.Time) error {
 	if err := l.rec("%sunmount", l.kind); err != nil {
 		return err
 	}
@@ -516,6 +528,24 @@ func TestParseMountinfo(t *testing.T) {
 	}
 	if _, err := parseMountinfo("1 2 3:4 / /x rw"); err == nil {
 		t.Fatal("a line without a separator parsed")
+	}
+}
+
+// Catches a pod that calls a foreign mount a lost volume, and so never turns ready, or that misses a lost volume.
+func TestPodMountsNamesTheVolumesOfTheStateDirectoryOnly(t *testing.T) {
+	t.Parallel()
+	proc := t.TempDir()
+	must(t, os.Mkdir(filepath.Join(proc, "self"), 0o755))
+	must(t, os.WriteFile(filepath.Join(proc, "self", "mountinfo"), []byte(`1 0 0:1 / /pods/a rw - overlay overlay rw,upperdir=/s/vol/a/upper
+2 0 0:2 / /pods/b rw - overlay overlay rw,upperdir=/s2/vol/b/upper
+3 0 0:3 / / rw - overlay overlay rw,upperdir=/var/lib/x/upper
+4 0 0:4 / /pods/r rw - fuse.repos repos rw
+5 0 0:5 / /s/vol/a/lower ro - fuse.motte-vfs motte-vfs ro
+`), 0o600))
+	got, err := PodMounts(proc, "/s", "fuse.repos")
+	must(t, err)
+	if want := []string{"/pods/a", "/pods/r"}; !slices.Equal(got, want) {
+		t.Fatalf("the volumes are %q, want %q", got, want)
 	}
 }
 
