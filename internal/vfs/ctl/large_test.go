@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/ctl"
 )
 
 // A blob over 16 MiB must go in by blobappend chunks and come out by readblob chunks, byte for byte, and reach the
@@ -28,6 +29,10 @@ func TestALargeBlobGoesThroughTheUploadAndReadOps(t *testing.T) {
 	}
 	if a := d.send(`{"op":"blobclose","handle":"b1"}`); a["sha"] != sha {
 		t.Fatalf("close: %v, want %s", a, sha)
+	}
+	calls := d.st.Calls()
+	if a := d.send(fmt.Sprintf(`{"op":"get","sha":%q}`, sha)); a["code"] != string(ctl.CodeObjectTooLarge) || d.st.Calls() != calls {
+		t.Errorf("get of the uploaded blob answered code %v after %d store requests, want %s after none", a["code"], d.st.Calls()-calls, ctl.CodeObjectTooLarge)
 	}
 	var got []byte
 	for len(got) < len(big) {

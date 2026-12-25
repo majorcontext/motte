@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
 // maxBlobBatch matches the byte limit of one blob batch of the store.
@@ -65,7 +66,7 @@ func (s *Server) getBlobs(ctx context.Context, names []string, maxSize int64) an
 		return storeFail(err)
 	}
 	if len(missing) > 0 {
-		got, err := s.Store.Blobs(ctx, missing)
+		got, err := s.Store.Blobs(store.WithSizeRefusal(ctx), missing)
 		if err != nil {
 			return storeFail(err)
 		}
