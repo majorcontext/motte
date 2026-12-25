@@ -38,6 +38,7 @@ func (s *Server) registerControlPlane(mux *http.ServeMux) {
 	s.registerKeys(mux)
 	s.registerRefPolicy(mux)
 	s.registerHomeGuards(mux)
+	s.registerHomeMove(mux)
 	s.registerLands(mux)
 	s.registerPositions(mux)
 	s.registerEvents(mux)

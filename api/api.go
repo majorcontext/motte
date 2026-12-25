@@ -49,6 +49,7 @@ const (
 	CodeHomeUnavailable    Code = "vcs_home_unavailable"
 	CodeHomeRefRewritten   Code = "vcs_home_ref_rewritten"
 	CodeHomeRefChanged     Code = "vcs_home_ref_changed"
+	CodeHomeMoveRefused    Code = "vcs_home_move_refused"
 	CodeInternal           Code = "internal_error"
 	CodeMethodNotAllowed   Code = "method_not_allowed"
 	CodeSearchInvalid      Code = "vcs_search_invalid"
@@ -101,6 +102,7 @@ var statuses = map[Code]int{
 	CodeHomeUnavailable:    http.StatusServiceUnavailable,
 	CodeHomeRefRewritten:   http.StatusConflict,
 	CodeHomeRefChanged:     http.StatusConflict,
+	CodeHomeMoveRefused:    http.StatusConflict,
 	CodeInternal:           http.StatusInternalServerError,
 	CodeMethodNotAllowed:   http.StatusMethodNotAllowed,
 	CodeNotFastForward:     http.StatusConflict,
@@ -116,8 +118,9 @@ func (c Code) Status() int {
 	return http.StatusInternalServerError
 }
 
-// ErrorBody is the body of every error response. A conflict on a ref sets
-// Details["ref"] to the stored Ref. Details["commit"] of CodeHomeCopying only
+// ErrorBody is the body of every error response. A CodeGenerationConflict of a
+// ref sets Details["ref"] to the stored Ref; the refusal of a guard or of a
+// move sets it to the name of the ref. Details["commit"] of CodeHomeCopying only
 // shows progress, and the caller repeats the same request. For a read of a ref
 // it is not the answer: it does not show that a guard accepts the move, and it
 // can differ from the commit of the ref.
@@ -411,6 +414,83 @@ type AcceptHomeRef struct {
 	From string `json:"from"`
 	To   string `json:"to"`
 }
+
+// StartHomeMove is the body of PUT /v1/repos/{path}/home-move, which starts the move of a repository of this server to
+// the server Home, or finds the one that is there.
+type StartHomeMove struct {
+	Home string `json:"home"`
+}
+
+// HomeMove is a move that has not switched yet. HoldUntil is the end of its last hold, also when that is over.
+type HomeMove struct {
+	Home      string     `json:"home"`
+	StartedAt time.Time  `json:"started_at"`
+	HoldUntil *time.Time `json:"hold_until,omitempty"`
+}
+
+// PassHomeMove is the body of POST /v1/repos/{path}/home-move/pass. WithoutUpstream leaves the upstream tips out, which
+// refuse the pass otherwise.
+type PassHomeMove struct {
+	WithoutUpstream bool `json:"without_upstream,omitempty"`
+}
+
+// HomeMovePass is what one pass did. Refs counts the refs that the home must have, Set and Removed the ones that the
+// pass changed there. Complete means that the home had the refs of the start of the pass. Else the caller sends the
+// pass again; Pushing is then the commit that is on its way, if any.
+type HomeMovePass struct {
+	Refs     int    `json:"refs"`
+	Set      int    `json:"set"`
+	Removed  int    `json:"removed"`
+	Complete bool   `json:"complete"`
+	Pushing  string `json:"pushing,omitempty"`
+}
+
+// HoldHomeMove is the body of PUT /v1/repos/{path}/home-move/hold: the run Token holds the writes of the repository for
+// Seconds, at most 60, and 0 ends its hold.
+type HoldHomeMove struct {
+	Token   string `json:"token"`
+	Seconds int    `json:"seconds"`
+}
+
+// RefRules are the protected and the fixed refs of a repository.
+type RefRules struct {
+	Protected []string `json:"protected"`
+	Fixed     []string `json:"fixed"`
+}
+
+// SwitchHomeMove is the body of POST /v1/repos/{path}/home-move/switch. Rules are the ones that the caller set at Home.
+type SwitchHomeMove struct {
+	Home            string     `json:"home"`
+	Token           string     `json:"token"`
+	Rules           RefRules   `json:"rules"`
+	Guards          HomeGuards `json:"guards"`
+	WithoutUpstream bool       `json:"without_upstream,omitempty"`
+}
+
+// AbandonedHomeMove is the answer of DELETE /v1/repos/{path}/home-move. Left are the refs of the move that can be at
+// Home still.
+type AbandonedHomeMove struct {
+	Home string   `json:"home"`
+	Left []string `json:"left"`
+}
+
+// MoveReason is Details["reason"] of CodeHomeMoveRefused.
+type MoveReason string
+
+const (
+	MoveOtherHome    MoveReason = "other_home"
+	MoveUnknownHome  MoveReason = "unknown_home"
+	MoveHomeNotNew   MoveReason = "home_not_new"
+	MoveForeignRef   MoveReason = "foreign_ref"
+	MoveHomeRules    MoveReason = "home_rules"
+	MoveUpstreamRefs MoveReason = "upstream_refs"
+	MoveHoldLost     MoveReason = "hold_lost"
+	MoveLandsOpen    MoveReason = "lands_open"
+	MoveRefsMoved    MoveReason = "refs_moved"
+	MoveTooManyRefs  MoveReason = "too_many_refs"
+	MoveStepRuns     MoveReason = "step_runs"
+	MoveStepLost     MoveReason = "step_lost"
+)
 
 // DeleteRepoResponse is the 202 answer of DELETE /v1/repos/{path}: the delete is under way.
 type DeleteRepoResponse struct {

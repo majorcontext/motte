@@ -85,7 +85,11 @@ func TestAMoveHoldsTheRefWritesAndKeepsTheLandResults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SwitchHome(ctx, meta.HomeSwitch{Repo: repo, Home: "east", Token: "run", Refs: refs}, meta.AuditEntry{ID: "e1", Repo: repo}); err != nil {
+	step := meta.MoveStep{Name: "step", Now: time.Now(), Until: time.Now().Add(time.Hour)}
+	if _, err := db.TakeMove(ctx, repo, step); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SwitchHome(ctx, meta.HomeSwitch{Repo: repo, Home: "east", Token: "run", Step: step, Refs: refs}, meta.AuditEntry{ID: "e1", Repo: repo}); err != nil {
 		t.Fatal(err)
 	}
 	if again, err := l.merge.Land(ctx, repo, req); err != nil || !reflect.DeepEqual(again, first) {

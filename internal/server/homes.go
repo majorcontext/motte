@@ -201,10 +201,17 @@ func (h *homePeer) resumeFrom(repo store.Repo, commit gitpack.SHA) {
 	}
 }
 
+// grantFrom is the key of the time at which the life of the grants of a call to a home begins, else at the call.
+type grantFrom struct{}
+
 // client calls the home for repo: it reads, or writes for actor when that is not nil.
 func (h *homePeer) client(repo string, budget time.Duration, actor *grant.OnBehalf) *client.Client {
-	return client.New(h.URL, func(context.Context) (string, error) {
-		claims := grant.Claims{Scope: grant.ScopeRead, Repo: repo, Aud: h.URL, Exp: h.now().Add(homeGrant).Unix()}
+	return client.New(h.URL, func(ctx context.Context) (string, error) {
+		from, fixed := ctx.Value(grantFrom{}).(time.Time)
+		if !fixed {
+			from = h.now()
+		}
+		claims := grant.Claims{Scope: grant.ScopeRead, Repo: repo, Aud: h.URL, Exp: from.Add(homeGrant).Unix()}
 		if actor != nil {
 			claims.Scope, claims.OnBehalf = grant.ScopeWrite, actor
 		}
@@ -314,6 +321,19 @@ func (s *Server) getHomeRef(w http.ResponseWriter, r *http.Request, c call, h *h
 	return nil
 }
 
+// ref reads one ref at the home. The ref says whether the home would refuse a write of it, also with store.ErrNotFound.
+func (h *homePeer) ref(ctx context.Context, repo, name string) (ref api.Ref, err error) {
+	err = h.call(ctx, repo, "ref", nil, func(ctx context.Context, cl *client.Client) (err error) {
+		ref, err = cl.Ref(ctx, name)
+		var answer *client.Error
+		if errors.As(err, &answer) {
+			ref.Protected, _ = answer.Details["protected"].(bool)
+		}
+		return err
+	})
+	return ref, err
+}
+
 // homeRef reads one ref at the home and checks it. When the home has no such ref, the answer is store.ErrNotFound with a
 // ref that still says whether the home would refuse a write of it.
 func (s *Server) homeRef(r *http.Request, hr *homeRead, name string) (api.Ref, error) {
@@ -322,14 +342,8 @@ func (s *Server) homeRef(r *http.Request, hr *homeRead, name string) (api.Ref, e
 		commit, err := s.index.HomeRef(ctx, hr.repo.String(), name)
 		return map[string]string{name: commit}, err
 	}, func(ctx context.Context) ([]api.Ref, error) {
-		err := hr.h.call(ctx, hr.repo.String(), "ref", nil, func(ctx context.Context, cl *client.Client) (err error) {
-			ref, err = cl.Ref(ctx, name)
-			var answer *client.Error
-			if errors.As(err, &answer) {
-				ref.Protected, _ = answer.Details["protected"].(bool)
-			}
-			return err
-		})
+		var err error
+		ref, err = hr.h.ref(ctx, hr.repo.String(), name)
 		if err == nil && ref.Name != name {
 			err = &homeError{code: api.CodeHomeUnavailable, home: hr.h.name, reason: homeFailed}
 		}

@@ -43,6 +43,7 @@ var (
 	ErrHomeUnavailable    = errors.New("motte: the home of the repository gave no answer")
 	ErrHomeRefRewritten   = errors.New("motte: the home moved a guarded ref to a commit that does not descend from the accepted one")
 	ErrHomeRefChanged     = errors.New("motte: the home moved a fixed ref")
+	ErrHomeMoveRefused    = errors.New("motte: the move to the home is refused")
 	ErrHistoryIncomplete  = errors.New("motte: history incomplete")
 	ErrHistoryTooLarge    = errors.New("motte: history query too large")
 	ErrHistoryTimeout     = errors.New("motte: history query timeout")
@@ -92,6 +93,7 @@ var sentinels = map[api.Code]error{
 	api.CodeHomeUnavailable:    ErrHomeUnavailable,
 	api.CodeHomeRefRewritten:   ErrHomeRefRewritten,
 	api.CodeHomeRefChanged:     ErrHomeRefChanged,
+	api.CodeHomeMoveRefused:    ErrHomeMoveRefused,
 	api.CodeHistoryIncomplete:  ErrHistoryIncomplete,
 	api.CodeHistoryTooLarge:    ErrHistoryTooLarge,
 	api.CodeHistoryTimeout:     ErrHistoryTimeout,

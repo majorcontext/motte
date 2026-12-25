@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"slices"
 	"time"
 
 	"go.majorcontext.com/motte/internal/meta/sqlcore"
@@ -27,14 +29,24 @@ func (s *Store) StartMove(ctx context.Context, repo, home string) (meta.RepoMove
 	return m, err
 }
 
+func (s *Store) Move(ctx context.Context, repo string) (meta.RepoMove, error) {
+	m, err := s.move(ctx, repo)
+	if errors.Is(err, meta.ErrNotFound) {
+		if refused := s.refsRefused(ctx, repo, ""); refused != nil {
+			return meta.RepoMove{}, refused
+		}
+	}
+	return m, err
+}
+
 func (s *Store) move(ctx context.Context, repo string) (meta.RepoMove, error) {
-	var home, token string
-	var started, until int64
-	err := s.readOne(ctx, "read move", []any{&home, &started, &until, &token}, sqlcore.ReadMove, repo)
+	var home string
+	var started, held, step int64
+	err := s.readOne(ctx, "read move", []any{&home, &started, &held, &step}, sqlcore.ReadMove, repo)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.RepoMove{}, meta.ErrNotFound
 	}
-	return sqlcore.MoveOf(home, started, until), err
+	return sqlcore.MoveOf(home, started, held, step), err
 }
 
 func (s *Store) HoldMove(ctx context.Context, repo, token string, d time.Duration) error {
@@ -59,6 +71,64 @@ func (s *Store) HoldMove(ctx context.Context, repo, token string, d time.Duratio
 	return meta.ErrHoldLost
 }
 
+func (s *Store) TakeMove(ctx context.Context, repo string, step meta.MoveStep) (meta.RepoMove, error) {
+	res, err := s.write(ctx, "take move", Q(sqlcore.TakeMove, repo, step.Name, step.Now.UnixMicro(), sqlcore.StepEnd(step)))
+	if err != nil {
+		return meta.RepoMove{}, err
+	}
+	m, err := s.Move(ctx, repo)
+	if err == nil && res[0].Changes == 0 {
+		err = meta.ErrStepRuns
+	}
+	return m, err
+}
+
+func (s *Store) MovedRefs(ctx context.Context, repo string) (map[string]meta.MovedRef, error) {
+	out := map[string]meta.MovedRef{}
+	after, n := "", s.page(2000)
+	for {
+		rows, err := s.read(ctx, "list moved refs", sqlcore.MovedRefs, repo, after, n)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			var r meta.MovedRef
+			if err := row.Scan(&r.Name, &r.Commit, &r.Pending, &r.Next); err != nil {
+				return nil, fmt.Errorf("d1: list moved refs: %w", err)
+			}
+			out[r.Name], after = r, r.Name
+		}
+		if len(rows) < n {
+			return out, nil
+		}
+	}
+}
+
+// movedRefsPage keeps the list of one PutMovedRefs under the bytes that D1 binds in one value: a ref name has at most
+// 255 bytes, which JSON can make six times as long.
+const movedRefsPage = 1000
+
+func (s *Store) PutMovedRefs(ctx context.Context, repo string, step meta.MoveStep, refs []meta.MovedRef) error {
+	now := step.Now.UnixMicro()
+	var stmts []Stmt
+	for page := range slices.Chunk(refs, movedRefsPage) {
+		stmts = append(stmts, Q(sqlcore.PutMovedRefs, repo, step.Name, now, sqlcore.EncodeMovedRefs(page)))
+	}
+	return s.lastOfStep(ctx, "put moved refs", repo, append(stmts, Q(sqlcore.KeepStep, repo, step.Name, now, sqlcore.StepEnd(step))))
+}
+
+// lastOfStep runs stmts for a step in one unit. The last one changes a row only when the step has the move.
+func (s *Store) lastOfStep(ctx context.Context, op, repo string, stmts []Stmt) error {
+	res, err := s.write(ctx, op, stmts...)
+	if err != nil || res[len(res)-1].Changes > 0 {
+		return err
+	}
+	if err := s.refsRefused(ctx, repo, ""); err != nil {
+		return err
+	}
+	return meta.ErrStepLost
+}
+
 func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditEntry) error {
 	now := micros()
 	var stmts []Stmt
@@ -69,17 +139,15 @@ func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditE
 	if err != nil || res[0].Changes > 0 {
 		return err
 	}
-	var deleted, held, idle bool
+	var deleted, step, held, idle bool
 	var home string
-	if err := s.readOne(ctx, "read switch", []any{&deleted, &home, &held, &idle}, sqlcore.SwitchLost, w.Repo, w.Home, w.Token, now); err != nil {
+	if err := s.readOne(ctx, "read switch", []any{&deleted, &home, &step, &held, &idle}, sqlcore.SwitchLost, w.Repo, w.Home, w.Token, now, w.Step.Name, w.Step.Now.UnixMicro()); err != nil {
 		return err
 	}
-	return sqlcore.SwitchRefused(deleted, home, w.Home, held, idle)
+	return sqlcore.SwitchRefused(deleted, home, w.Home, step, held, idle)
 }
 
-func (s *Store) AbandonMove(ctx context.Context, repo string) error {
-	if _, err := s.write(ctx, "abandon move", Q(sqlcore.AbandonMove, repo)); err != nil {
-		return err
-	}
-	return s.refsRefused(ctx, repo, "")
+func (s *Store) AbandonMove(ctx context.Context, repo string, step meta.MoveStep) error {
+	now := step.Now.UnixMicro()
+	return s.lastOfStep(ctx, "abandon move", repo, []Stmt{Q(sqlcore.ForgetMovedRefs, repo, step.Name, now), Q(sqlcore.AbandonMove, repo, step.Name, now)})
 }
