@@ -80,9 +80,9 @@ func (y *layer) endPacks() {
 }
 
 // release unmounts the layers and the FUSE lower, stops the control socket and closes the VFS and then the node
-// cache. It never touches the overlay. A lower that does not unmount is detached, which is safe only because the
-// caller has unmounted the overlay. A layer or the lower that stays keeps its state, so a retry finishes the job.
-func (y *layer) release(m mounter, set *sharedMounts, dir string) error {
+// cache. It never touches the overlay. A lower that stays busy is detached, which is safe only because the caller has
+// unmounted the overlay. A layer or the lower that stays keeps its state, so a retry finishes the job.
+func (y *layer) release(m mounter, set *sharedMounts) error {
 	y.endPacks()
 	by := time.Now().Add(lower.UnmountWait)
 	var first error
@@ -96,9 +96,7 @@ func (y *layer) release(m mounter, set *sharedMounts, dir string) error {
 	}
 	if y.mounted {
 		if err := y.lower.unmount(by); err != nil {
-			if derr := m.unmount(dir, syscall.MNT_DETACH); derr != nil {
-				return err
-			}
+			return err
 		}
 		y.mounted = false
 	}

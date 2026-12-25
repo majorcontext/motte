@@ -9,12 +9,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/transport"
 )
 
 var (
@@ -44,6 +45,12 @@ type shared struct {
 	err     error
 	lower   lowerLayer
 	mounted bool
+	// ending is set when the last reference goes. A teardown that failed can leave the mount gone and the entry in the
+	// map, so an entry that ends takes no new reference: a bind of its directory would be an empty layer.
+	ending, ended bool
+	// down is open while one call tears the entry down, without sharedMounts.mu: a server that hangs holds only its own
+	// layer. Only that call uses lower and mounted then.
+	down chan struct{}
 }
 
 type sharedRef struct {
@@ -64,6 +71,14 @@ func (s *sharedMounts) acquire(ctx context.Context, m mounter, e layerEnv, tree 
 			s.m = map[sharedKey]*shared{}
 		}
 		sh, ok := s.m[k]
+		if ok && sh.ending {
+			err := s.end(ctx, sh, time.Now().Add(lower.UnmountWait))
+			s.mu.Unlock()
+			if err != nil {
+				return nil, transport.Wrap(transport.ErrUnavailable, "the last mount of the shared layer %s has not ended: %v", k.tree, err)
+			}
+			continue
+		}
 		if !ok {
 			name := k.tree + "-" + strconv.FormatInt(k.time, 10) + "-" + strconv.Itoa(int(k.uid)) + "-" + strconv.Itoa(int(k.gid))
 			sh = &shared{key: k, dir: filepath.Join(sharedRoot(e.o), name), refs: &refStore{}, ready: make(chan struct{})}
@@ -87,8 +102,9 @@ func (s *sharedMounts) acquire(ctx context.Context, m mounter, e layerEnv, tree 
 			select {
 			case <-sh.ready:
 			case <-ctx.Done():
-				s.drop(ref)
-				return nil, ctx.Err()
+				if s.dropOpening(ref) {
+					return nil, ctx.Err()
+				}
 			}
 		}
 		if sh.err == nil {
@@ -102,9 +118,27 @@ func (s *sharedMounts) acquire(ctx context.Context, m mounter, e layerEnv, tree 
 	}
 }
 
+// dropOpening gives a reference to a layer up while the volume that opens it holds its own. A layer that is open already
+// can have lost its other references, and then only release ends its mount: the reference stays with the caller.
+func (s *sharedMounts) dropOpening(r *sharedRef) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-r.sh.ready:
+		return false
+	default:
+	}
+	s.dropLocked(r)
+	return true
+}
+
 func (s *sharedMounts) drop(r *sharedRef) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dropLocked(r)
+}
+
+func (s *sharedMounts) dropLocked(r *sharedRef) {
 	if !r.done {
 		r.done = true
 		r.sh.refs.remove(r.r)
@@ -144,12 +178,10 @@ func (sh *shared) open(ctx context.Context, m mounter, e layerEnv, tree gitpack.
 	return nil
 }
 
-func (sh *shared) teardown(m mounter, by time.Time) error {
+func (sh *shared) teardown(by time.Time) error {
 	if sh.mounted {
 		if err := sh.lower.unmount(by); err != nil {
-			if derr := m.unmount(sh.dir, syscall.MNT_DETACH); derr != nil {
-				return err
-			}
+			return err
 		}
 		sh.mounted = false
 	}
@@ -161,23 +193,51 @@ func (sh *shared) teardown(m mounter, by time.Time) error {
 	return nil
 }
 
-func (s *sharedMounts) release(m mounter, tl tel.Telemetry, r *sharedRef, by time.Time) error {
+// end tears down a mount without a reference, and a failure leaves it to the next call. The caller holds s.mu, which end
+// gives up while it waits for another teardown of sh, for as long as ctx allows, and while it tears sh down.
+func (s *sharedMounts) end(ctx context.Context, sh *shared, by time.Time) error {
+	sh.ending = true
+	for sh.down != nil {
+		down := sh.down
+		s.mu.Unlock()
+		select {
+		case <-down:
+		case <-ctx.Done():
+		}
+		s.mu.Lock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	if sh.ended {
+		return nil
+	}
+	sh.down = make(chan struct{})
+	s.mu.Unlock()
+	err := sh.teardown(by)
+	s.mu.Lock()
+	close(sh.down)
+	sh.down = nil
+	if err != nil {
+		return err
+	}
+	sh.ended = true
+	if s.m[sh.key] == sh {
+		delete(s.m, sh.key)
+	}
+	return nil
+}
+
+func (s *sharedMounts) release(tl tel.Telemetry, r *sharedRef, by time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sh := r.sh
-	if !r.done {
-		r.done = true
-		sh.refs.remove(r.r)
-		sh.n--
-	}
-	if sh.n > 0 {
+	s.dropLocked(r)
+	if sh.n > 0 || sh.ended {
 		return nil
 	}
-	if err := sh.teardown(m, by); err != nil {
+	if err := s.end(context.Background(), sh, by); err != nil {
 		return err
-	}
-	if s.m[sh.key] == sh {
-		delete(s.m, sh.key)
 	}
 	tl.Log().InfoContext(context.Background(), "a shared layer mount closes", "tree", sh.key.tree, "tree_time", sh.key.time)
 	return nil

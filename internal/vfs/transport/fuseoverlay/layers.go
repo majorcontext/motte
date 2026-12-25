@@ -48,7 +48,7 @@ func (lm *layerMount) release(m mounter, s *sharedMounts, tl tel.Telemetry, by t
 		}
 		lm.mounted = false
 	}
-	if err := s.release(m, tl, lm.ref, by); err != nil {
+	if err := s.release(tl, lm.ref, by); err != nil {
 		return err
 	}
 	lm.closed = true

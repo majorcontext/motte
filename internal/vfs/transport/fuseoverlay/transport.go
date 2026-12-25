@@ -136,7 +136,7 @@ func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o ov
 	}
 	y := &layer{lower: ll, host: w.Host, tel: w.Telemetry}
 	undo := func(err error) (*attachment, error) {
-		if rerr := y.release(m, &t.shared, o.lower); rerr != nil {
+		if rerr := y.release(m, &t.shared); rerr != nil {
 			w.Telemetry.LogError(ctx, "undo of a failed publish", rerr)
 		}
 		return nil, err
@@ -297,7 +297,7 @@ func (a *attachment) Detach(context.Context) error {
 	if err := noOverlayRefs(ents, a.o); err != nil {
 		return err
 	}
-	if err := a.lay.release(m, &a.t.shared, a.o.lower); err != nil {
+	if err := a.lay.release(m, &a.t.shared); err != nil {
 		return fmt.Errorf("unmount %s: %w", a.o.lower, err)
 	}
 	a.done = true
