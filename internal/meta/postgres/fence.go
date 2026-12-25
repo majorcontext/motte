@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -100,7 +101,8 @@ func lockKey(repoText string) string { return strings.TrimPrefix(repoText, "nati
 
 func repoIdentityPath(repoText string) (string, bool) { return strings.CutPrefix(repoText, "native:") }
 
-// fenced runs fn in one transaction that starts with the fence of each non-empty repo.
+// fenced runs fn in one transaction that starts with the fence of each non-empty repo, in the order of their texts: two
+// writes that share repos in another order deadlock when an exclusive lock waits between them.
 func (s *Store) fenced(ctx context.Context, fn func(tx pgx.Tx) error, repos ...string) error {
 	return s.fencedBy(ctx, s.fence, fn, repos...)
 }
@@ -111,7 +113,7 @@ func (s *Store) fencedBy(ctx context.Context, fence func(context.Context, pgx.Tx
 		return err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
-	for _, r := range repos {
+	for _, r := range slices.Sorted(slices.Values(repos)) {
 		if r == "" {
 			continue
 		}

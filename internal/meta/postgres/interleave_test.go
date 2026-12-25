@@ -57,6 +57,7 @@ func TestFencedWritesRacingDeleteRepo(t *testing.T) {
 	t.Run("a mark of a home waits for the accepted commits that are in flight", func(t *testing.T) { markWaits(t, s) })
 	t.Run("a change of the guards and a read end a stored mark without a deadlock", func(t *testing.T) { guardsWaitForRead(t, s) })
 	t.Run("a change of the rules that waits for the lock past the end of its grant is refused", func(t *testing.T) { ruleWaitsPastItsGrant(t, s) })
+	t.Run("a token for two repos takes their locks in one order for any order of the request", func(t *testing.T) { tokenLocksInOrder(t, s) })
 	for _, c := range racedWrites(now) {
 		t.Run(c.name, func(t *testing.T) { writeRacesDelete(t, s, c, now) })
 	}
@@ -443,5 +444,32 @@ func updateSeesMove(t *testing.T, s *postgres.Store) {
 	close(gate)
 	if err := <-done; err != nil {
 		t.Errorf("update of a subscription that moved to a live repo = %v, want nil", err)
+	}
+}
+
+func tokenLocksInOrder(t *testing.T, s *postgres.Store) {
+	const lock = `SELECT pg_advisory_xact_lock(hashtextextended('motte-repo:' || $1, 0))`
+	ctx := t.Context()
+	other, err := s.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := other.Exec(ctx, lock, "token_a"); err != nil {
+		t.Fatal(err)
+	}
+	created := make(chan error, 1)
+	go func() {
+		created <- s.CreateUserToken(ctx, "hash_order", meta.UserToken{ID: "tok_order", Principal: "p", Scope: "read", Repos: []string{"native:token_b", "native:token_a"}})
+	}()
+	waits(t, s, `SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY (pg_blocking_pids(pid))`, other.Conn().PgConn().PID(), created)
+	if _, err := other.Exec(ctx, lock, "token_b"); err != nil {
+		t.Errorf("the create holds the second repo while it waits for the first: %v", err)
+	}
+	if err := other.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-created; err != nil {
+		t.Errorf("create a token = %v", err)
 	}
 }
