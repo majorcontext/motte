@@ -56,6 +56,8 @@ type Copy struct {
 	// BlobsOnly answers ErrMalformed for a file entry that names no blob. The copy does not walk what such an object
 	// names, so a client that does not check the parts itself would take an incomplete commit for a whole one.
 	BlobsOnly bool
+	// Most bounds the objects that the sets hold. Zero takes MaxTracked.
+	Most int
 	// WindowObjects and WindowCommits end a window at the next commit of the first-parent chain. Zero takes the default.
 	WindowObjects, WindowCommits int
 }
@@ -89,7 +91,7 @@ func (u *Copy) Serve(ctx context.Context, sink CopySink) error {
 }
 
 func (u *Copy) send(ctx context.Context, sink CopySink, want gitpack.SHA, tags, have []gitpack.SHA) error {
-	c := &collector{objs: u.Objects, ctx: ctx, track: u.Track}
+	c := &collector{objs: u.Objects, ctx: ctx, track: u.Track, most: u.Most}
 	picked, err := c.walkCommits([]gitpack.SHA{want}, have)
 	if err != nil {
 		return err
@@ -127,7 +129,7 @@ func (u *Copy) send(ctx context.Context, sink CopySink, want gitpack.SHA, tags, 
 		if !main[n.sha] || len(w.blobs)+len(w.trees) < cmp.Or(u.WindowObjects, copyWindowObjects) && len(commits) < cmp.Or(u.WindowCommits, copyWindowCommits) {
 			continue
 		}
-		full := len(c.skip)+len(c.sent)+len(c.commits)+c.parentRefs > MaxTracked/2
+		full := len(c.skip)+len(c.sent)+len(c.commits)+c.parentRefs > c.bound()/2
 		if err := w.window(commits, n.sha, false); err != nil || full {
 			return err
 		}

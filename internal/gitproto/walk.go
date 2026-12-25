@@ -2,6 +2,7 @@ package gitproto
 
 import (
 	"bytes"
+	"cmp"
 	"container/heap"
 	"context"
 	"errors"
@@ -51,7 +52,9 @@ type collector struct {
 	sent       map[gitpack.SHA]struct{}
 	out        []gitpack.SHA
 
-	track    func(objects int) error
+	track func(objects int) error
+	// most bounds the objects of the sets. Zero takes MaxTracked.
+	most     int
 	phase    func(name string)
 	reported int
 	err      error
@@ -61,14 +64,16 @@ type collector struct {
 // when the count passes the last report, and reports twice the count.
 const trackFirst = 1 << 10
 
+func (c *collector) bound() int { return cmp.Or(c.most, MaxTracked) }
+
 func (c *collector) tracked() bool {
 	n := len(c.skip) + len(c.sent) + len(c.commits) + c.parentRefs
-	if n > MaxTracked {
+	if n > c.bound() {
 		return true
 	}
 	if c.track != nil && n > c.reported && c.err == nil {
 		c.reported = max(2*n, trackFirst)
-		c.err = c.track(min(c.reported, MaxTracked))
+		c.err = c.track(min(c.reported, c.bound()))
 	}
 	return c.err != nil
 }

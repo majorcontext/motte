@@ -14,56 +14,15 @@ import (
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/server/hometest"
 	"go.majorcontext.com/motte/internal/testhook"
 	"go.majorcontext.com/motte/meta"
 	"go.majorcontext.com/motte/meta/sqlite"
 	"go.majorcontext.com/motte/testserver"
 )
 
-const creator = "ada@example.com"
-
-func (r *rig) node(epoch uint64) *client.Client {
-	r.t.Helper()
-	if _, err := r.operator().Claim(r.t.Context(), "ws1", api.ClaimRequest{Epoch: epoch, Owner: "o", Repo: repo, Creator: creator}); err != nil {
-		r.t.Fatal(err)
-	}
-	return client.New(r.near.URL, client.StaticGrant(r.near.NodeGrant(r.t, "ws1", epoch, repo)), patient)
-}
-
-func (r *rig) put(node *client.Client, objs []gitpack.Object) (names []string) {
-	r.t.Helper()
-	for part := range slices.Chunk(objs, 1000) {
-		put := make([]client.Object, len(part))
-		for i, o := range part {
-			put[i] = client.Object{Type: o.Type.String(), Data: o.Data}
-		}
-		got, err := node.PutObjects(r.t.Context(), put)
-		if err != nil {
-			r.t.Fatal(err)
-		}
-		names = append(names, got...)
-	}
-	return names
-}
-
-// store puts a commit with one file into near and returns the names of its objects, the commit last.
-func (r *rig) store(node *client.Client, content string, parents ...string) []string {
-	r.t.Helper()
-	objs, _ := commitOn(content, parents...)
-	return r.put(node, objs)
-}
-
-func (r *rig) atHome(ref string) api.Ref {
-	r.t.Helper()
-	got, err := client.New(r.home.URL, client.StaticGrant(r.home.ReadGrant(r.t, repo)), patient).Ref(r.t.Context(), ref)
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	return got
-}
-
-func (r *rig) uploads() (n int) {
-	calls, _ := r.seen()
+func uploads(r *hometest.Rig) (n int) {
+	calls, _ := r.Seen()
 	for _, c := range calls {
 		if strings.HasPrefix(c, "PUT /v1/vcs/packs/") || strings.HasPrefix(c, "PUT /v1/vcs/blobs/") {
 			n++
@@ -72,32 +31,26 @@ func (r *rig) uploads() (n int) {
 	return n
 }
 
-func isSwap(q *http.Request) bool {
-	return q.Method == http.MethodPut && strings.HasPrefix(q.URL.Path, "/v1/vcs/refs/")
-}
-
 // TestAPushSendsOnlyWhatItsCommitReaches covers a snapshot, an op or another commit of the store that leaves with a
 // push, also with a push that starts again after a pack, and with one whose swap has no answer. The last push shows
 // that a commit which arrived does not go twice, and that this server then holds the home to it.
 func TestAPushSendsOnlyWhatItsCommitReaches(t *testing.T) {
 	t.Parallel()
-	r := newGuardedRig(t)
-	base := r.grow("base", "main")
-	r.at("main", base)
-	node := r.node(1)
-	pushed := r.store(node, "pushed", base)
-	next := r.store(node, "next", pushed[2])
-	private := slices.Concat(r.store(node, "snapshot", pushed[2]), r.store(node, "unrelated"))
+	r := hometest.NewGuarded(t)
+	base := r.Grow("base", "main")
+	r.At("main", base)
+	node := r.Node(1)
+	pushed := r.Store(node, "pushed", base)
+	next := r.Store(node, "next", pushed[2])
+	private := slices.Concat(r.Store(node, "snapshot", pushed[2]), r.Store(node, "unrelated"))
 	op := strings.Repeat("ab", 32)
 	if err := node.PutOp(t.Context(), "operations", op, []byte("op of the workspace")); err != nil {
 		t.Fatal(err)
 	}
 	var seen []string
 	round := func(gate func(w http.ResponseWriter, q *http.Request) bool) {
-		r.mu.Lock()
-		seen = append(seen, r.sent...)
-		r.mu.Unlock()
-		r.set(gate)
+		seen = append(seen, r.Sent()...)
+		r.Set(gate)
 	}
 	lose := func(match func(*http.Request) bool) func(http.ResponseWriter, *http.Request) bool {
 		var once sync.Once
@@ -105,7 +58,7 @@ func TestAPushSendsOnlyWhatItsCommitReaches(t *testing.T) {
 			if match(q) {
 				once.Do(func() {
 					lost = true
-					r.forward(&bytesOnly{header: http.Header{}}, q, nil)
+					r.Drop(q)
 					w.WriteHeader(http.StatusBadGateway)
 				})
 			}
@@ -114,39 +67,41 @@ func TestAPushSendsOnlyWhatItsCommitReaches(t *testing.T) {
 	}
 	round(lose(func(q *http.Request) bool { return strings.HasPrefix(q.URL.Path, "/v1/vcs/packs/") }))
 	_, err := node.SwapRef(t.Context(), "topic", 0, pushed[2])
-	failsWith(t, err, 503, api.CodeHomeUnavailable, map[string]string{"home": "east", "reason": "failed"})
-	round(lose(isSwap))
+	hometest.FailsWith(t, err, 503, api.CodeHomeUnavailable, map[string]string{"home": "east", "reason": "failed"})
+	round(lose(hometest.IsSwap))
 	topic, err := node.SwapRef(t.Context(), "topic", 0, pushed[2])
-	if err != nil || topic != r.atHome("topic") || topic.Commit != pushed[2] {
-		t.Fatalf("a push whose answer was lost = %+v, %v, and the home has %+v", topic, err, r.atHome("topic"))
+	if err != nil || topic != r.AtHome("topic") || topic.Commit != pushed[2] {
+		t.Fatalf("a push whose answer was lost = %+v, %v, and the home has %+v", topic, err, r.AtHome("topic"))
 	}
 	round(nil)
 	_, err = node.SwapRef(t.Context(), "topic", 0, pushed[2])
-	failsWith(t, err, 409, api.CodeGenerationConflict, nil)
+	hometest.FailsWith(t, err, 409, api.CodeGenerationConflict, nil)
 	if cur, ok := client.CurrentRef(err); !ok || cur != topic {
 		t.Errorf("the conflict carries %+v, want %+v", cur, topic)
 	}
-	round(func(w http.ResponseWriter, q *http.Request) bool { return isSwap(q) && answerNothing(w, q) })
-	_, err = node.SwapRef(t.Context(), "main", r.atHome("main").Generation, next[2])
-	failsWith(t, err, 503, api.CodeHomeUnavailable, map[string]string{"reason": "failed"})
+	round(func(w http.ResponseWriter, q *http.Request) bool {
+		return hometest.IsSwap(q) && hometest.AnswerNothing(w, q)
+	})
+	_, err = node.SwapRef(t.Context(), "main", r.AtHome("main").Generation, next[2])
+	hometest.FailsWith(t, err, 503, api.CodeHomeUnavailable, map[string]string{"reason": "failed"})
 	round(nil)
-	if _, err := node.SwapRef(t.Context(), "main", r.atHome("main").Generation, next[2]); err != nil {
+	if _, err := node.SwapRef(t.Context(), "main", r.AtHome("main").Generation, next[2]); err != nil {
 		t.Fatal(err)
 	}
 	round(nil)
-	fork := r.grow("fork", "main", base)
-	r.refused("main", api.CodeHomeRefRewritten, "not_descended", next[2], fork, "main")
+	fork := r.Grow("fork", "main", base)
+	r.Refused("main", api.CodeHomeRefRewritten, "not_descended", next[2], fork, "main")
 	want := slices.Concat(pushed, pushed, next)
 	slices.Sort(want)
 	slices.Sort(seen)
 	if !slices.Equal(seen, want) {
 		t.Errorf("sent %v, want %v", seen, want)
 	}
-	has, err := client.New(r.home.URL, client.StaticGrant(r.home.ReadGrant(t, repo)), patient).Has(t.Context(), private)
+	has, err := client.New(r.Home.URL, client.StaticGrant(r.Home.ReadGrant(t, hometest.Repo)), hometest.Patient).Has(t.Context(), private)
 	if err != nil || slices.Contains(has, true) {
 		t.Errorf("the home holds of the private objects: %v, %v", has, err)
 	}
-	rows, _, err := testhook.Of(r.home).Meta.Audit(t.Context(), meta.AuditFilter{Repo: repo}, "", 10)
+	rows, _, err := testhook.Of(r.Home).Meta.Audit(t.Context(), meta.AuditFilter{Repo: hometest.Repo}, "", 10)
 	if err != nil || len(rows) == 0 {
 		t.Fatalf("audit = %+v, %v", rows, err)
 	}
@@ -154,8 +109,8 @@ func TestAPushSendsOnlyWhatItsCommitReaches(t *testing.T) {
 		if row.Actor.Class != meta.KeyServer {
 			continue
 		}
-		who, err := r.operator().HomeActor(t.Context(), row.Actor.Principal)
-		if err != nil || who.Creator != creator || who.Home != "east" || row.Actor.Label != "" {
+		who, err := r.Operator().HomeActor(t.Context(), row.Actor.Principal)
+		if err != nil || who.Creator != hometest.Creator || who.Home != "east" || row.Actor.Label != "" {
 			t.Errorf("the home names %+v, which is %+v, %v", row.Actor, who, err)
 		}
 	}
@@ -166,16 +121,16 @@ func TestAPushSendsOnlyWhatItsCommitReaches(t *testing.T) {
 	if err := node.DeleteRef(t.Context(), "topic", topic.Generation); err != nil {
 		t.Fatalf("a delete whose answer was lost: %v", err)
 	}
-	_, err = r.reader().Ref(t.Context(), "topic")
-	failsWith(t, err, 404, api.CodeNotFound, map[string]string{"home": "east"})
+	_, err = r.Reader().Ref(t.Context(), "topic")
+	hometest.FailsWith(t, err, 404, api.CodeNotFound, map[string]string{"home": "east"})
 }
 
 // TestAPushThatWasCutGoesOnAfterTheLastWindow covers a long push that starts from nothing each time, and one whose
 // commit is not complete at the home: a file entry that names a commit.
 func TestAPushThatWasCutGoesOnAfterTheLastWindow(t *testing.T) {
 	t.Parallel()
-	r := newRig(t)
-	node := r.node(1)
+	r := hometest.New(t)
+	node := r.Node(1)
 	var objs []gitpack.Object
 	var tip string
 	for i := range 1030 {
@@ -183,75 +138,65 @@ func TestAPushThatWasCutGoesOnAfterTheLastWindow(t *testing.T) {
 		if tip != "" {
 			parents = []string{tip}
 		}
-		add, sha := commitOn(fmt.Sprint("n", i), parents...)
+		add, sha := hometest.CommitOn(fmt.Sprint("n", i), parents...)
 		objs, tip = append(objs, add...), sha
 	}
-	names := r.put(node, objs)
+	names := r.Put(node, objs)
 	packs := 0
-	r.set(func(w http.ResponseWriter, q *http.Request) bool {
+	r.Set(func(w http.ResponseWriter, q *http.Request) bool {
 		if strings.HasPrefix(q.URL.Path, "/v1/vcs/packs/") {
 			packs++
-			return packs == 2 && answerNothing(w, q)
+			return packs == 2 && hometest.AnswerNothing(w, q)
 		}
 		return false
 	})
 	_, err := node.SwapRef(t.Context(), "long", 0, tip)
-	failsWith(t, err, 503, api.CodeHomeUnavailable, map[string]string{"reason": "failed"})
+	hometest.FailsWith(t, err, 503, api.CodeHomeUnavailable, map[string]string{"reason": "failed"})
 	if _, err := node.SwapRef(t.Context(), "long", 0, tip); err != nil {
 		t.Fatal(err)
 	}
-	r.mu.Lock()
-	sent := len(r.sent)
-	r.mu.Unlock()
+	sent := len(r.Sent())
 	if want := len(names) + 3*(1030-1024); sent != want {
 		t.Errorf("sent %d objects, want %d: only the last window twice", sent, want)
 	}
-	home := client.New(r.home.URL, client.StaticGrant(r.home.ReadGrant(t, repo)), patient)
+	home := client.New(r.Home.URL, client.StaticGrant(r.Home.ReadGrant(t, hometest.Repo)), hometest.Patient)
 	has, err := home.Has(t.Context(), names)
 	if err != nil || slices.Contains(has, false) {
 		t.Errorf("the home lacks a part of the push: %v", err)
 	}
 
-	inner := r.store(node, "inner")
+	inner := r.Store(node, "inner")
 	raw, _ := gitpack.ParseSHA(inner[2])
-	objs, _ = commitOn("outer")
+	objs, _ = hometest.CommitOn("outer")
 	objs[1].Data = append([]byte("100644 f\x00"), raw[:]...)
 	objs[2].Data = append([]byte("tree "+gitpack.Hash(gitpack.Tree, objs[1].Data).String()), objs[2].Data[45:]...)
-	outer := r.put(node, objs[1:])
+	outer := r.Put(node, objs[1:])
 	_, err = node.SwapRef(t.Context(), "outer", 0, outer[1])
-	failsWith(t, err, 400, api.CodeObjectInvalid, nil)
+	hometest.FailsWith(t, err, 400, api.CodeObjectInvalid, nil)
 	if has, err := home.Has(t.Context(), outer); err != nil || slices.Contains(has, true) {
 		t.Errorf("the home holds of the refused commit: %v, %v", has, err)
 	}
 }
 
-type bytesOnly struct {
-	bytes.Buffer
-	header http.Header
-}
-
-func (b *bytesOnly) Header() http.Header { return b.header }
-func (b *bytesOnly) WriteHeader(int)     {}
-
 // TestAPushThatMustFailSendsNothing covers a commit that a home gets although it will refuse the ref.
 func TestAPushThatMustFailSendsNothing(t *testing.T) {
 	t.Parallel()
-	r := newGuardedRig(t)
-	base := r.grow("base", "main")
-	r.grow("tagged", "refs/tags/v1")
-	r.grow("held", "release/1")
-	r.grow("pinned", "pin")
-	homeOp := client.New(r.home.URL, client.StaticGrant(r.home.OperatorGrant(t)), patient)
-	if err := homeOp.SetProtectedRefs(t.Context(), repo, []string{"release/*"}); err != nil {
+	r := hometest.NewGuarded(t)
+	base := r.Grow("base", "main")
+	r.Grow("tagged", "refs/tags/v1")
+	r.Grow("held", "release/1")
+	r.Grow("pinned", "pin")
+	homeOp := client.New(r.Home.URL, client.StaticGrant(r.Home.OperatorGrant(t)), hometest.Patient)
+	if err := homeOp.SetProtectedRefs(t.Context(), hometest.Repo, []string{"release/*"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := homeOp.SetFixedRefs(t.Context(), repo, []string{"pin"}); err != nil {
+	if err := homeOp.SetFixedRefs(t.Context(), hometest.Repo, []string{"pin"}); err != nil {
 		t.Fatal(err)
 	}
-	node := r.node(1)
-	r.at("main", base)
-	side := r.store(node, "side")[2]
-	r.set(nil)
+	node := r.Node(1)
+	r.At("main", base)
+	side := r.Store(node, "side")[2]
+	r.Set(nil)
 	for _, tc := range []struct {
 		ref    string
 		expect int64
@@ -259,29 +204,29 @@ func TestAPushThatMustFailSendsNothing(t *testing.T) {
 		status int
 		code   api.Code
 	}{
-		{"main", r.atHome("main").Generation, side, 409, api.CodeNotFastForward},
+		{"main", r.AtHome("main").Generation, side, 409, api.CodeNotFastForward},
 		{"main", 0, side, 409, api.CodeGenerationConflict},
 		{"new", 7, side, 409, api.CodeGenerationConflict},
 		{"new", 0, strings.Repeat("a", 40), 404, api.CodeNotFound},
-		{"refs/tags/v1", r.atHome("refs/tags/v1").Generation, side, 403, api.CodeRefFixed},
-		{"pin", r.atHome("pin").Generation, side, 403, api.CodeRefFixed},
-		{"release/1", r.atHome("release/1").Generation, side, 403, api.CodeRefProtected},
+		{"refs/tags/v1", r.AtHome("refs/tags/v1").Generation, side, 403, api.CodeRefFixed},
+		{"pin", r.AtHome("pin").Generation, side, 403, api.CodeRefFixed},
+		{"release/1", r.AtHome("release/1").Generation, side, 403, api.CodeRefProtected},
 		{"release/2", 0, side, 403, api.CodeRefProtected},
 	} {
 		_, err := node.SwapRef(t.Context(), tc.ref, tc.expect, tc.commit)
-		failsWith(t, err, tc.status, tc.code, nil)
+		hometest.FailsWith(t, err, tc.status, tc.code, nil)
 	}
-	failsWith(t, node.DeleteRef(t.Context(), "main", r.atHome("main").Generation), 403, api.CodeRefProtected, nil)
-	if _, err := node.SwapRef(t.Context(), "new", 0, base); err != nil || r.atHome("new").Commit != base {
+	hometest.FailsWith(t, node.DeleteRef(t.Context(), "main", r.AtHome("main").Generation), 403, api.CodeRefProtected, nil)
+	if _, err := node.SwapRef(t.Context(), "new", 0, base); err != nil || r.AtHome("new").Commit != base {
 		t.Errorf("a new ref on a commit of the home: %v", err)
 	}
-	if n := r.uploads(); n != 0 {
+	if n := uploads(r); n != 0 {
 		t.Errorf("%d uploads for pushes that fail or bring nothing, want none", n)
 	}
-	r.set(answerNothing)
+	r.Set(hometest.AnswerNothing)
 	_, err := node.SwapRef(t.Context(), "other", 0, side)
-	failsWith(t, err, 503, api.CodeHomeUnavailable, map[string]string{"home": "east", "reason": "failed"})
-	if n := r.uploads(); n != 0 {
+	hometest.FailsWith(t, err, 503, api.CodeHomeUnavailable, map[string]string{"home": "east", "reason": "failed"})
+	if n := uploads(r); n != 0 {
 		t.Errorf("%d uploads to a home that is down, want none", n)
 	}
 }
@@ -290,14 +235,14 @@ func TestAPushThatMustFailSendsNothing(t *testing.T) {
 // that moves for a workspace that lost its claim while the commit was on its way. A large blob goes beside the packs.
 func TestAPushGoesOnAfterItsRequestAndMovesNoRefForALostClaim(t *testing.T) {
 	t.Parallel()
-	r := newRig(t, testserver.WithLimits(testserver.Limits{HomeWait: time.Millisecond, HomeCall: time.Minute}))
-	node := r.node(1)
+	r := hometest.New(t, testserver.WithLimits(testserver.Limits{HomeWait: time.Millisecond, HomeCall: time.Minute}))
+	node := r.Node(1)
 	large := bytes.Repeat([]byte("large "), gitpack.MaxObjectBytes/6+1)
 	blob := gitpack.Hash(gitpack.Blob, large)
 	if err := node.PutBlob(t.Context(), blob.String(), int64(len(large)), bytes.NewReader(large)); err != nil {
 		t.Fatal(err)
 	}
-	objs, _ := commitOn("x")
+	objs, _ := hometest.CommitOn("x")
 	objs[1].Data = append([]byte("100644 f\x00"), blob[:]...)
 	objs[2].Data = append([]byte("tree "+gitpack.Hash(gitpack.Tree, objs[1].Data).String()), objs[2].Data[45:]...)
 	names, err := node.PutObjects(t.Context(), []client.Object{{Type: "tree", Data: objs[1].Data}, {Type: "commit", Data: objs[2].Data}})
@@ -306,7 +251,7 @@ func TestAPushGoesOnAfterItsRequestAndMovesNoRefForALostClaim(t *testing.T) {
 	}
 	sha := names[1]
 	free := make(chan struct{})
-	r.set(func(_ http.ResponseWriter, q *http.Request) bool {
+	r.Set(func(_ http.ResponseWriter, q *http.Request) bool {
 		if strings.HasPrefix(q.URL.Path, "/v1/vcs/blobs/") {
 			<-free
 		}
@@ -315,7 +260,7 @@ func TestAPushGoesOnAfterItsRequestAndMovesNoRefForALostClaim(t *testing.T) {
 	want := map[string]string{"home": "east", "commit": sha, "retry_after_ms": "3000"}
 	for range 3 {
 		_, err := node.SwapRef(t.Context(), "topic", 0, sha)
-		failsWith(t, err, 503, api.CodeHomePushing, want)
+		hometest.FailsWith(t, err, 503, api.CodeHomePushing, want)
 	}
 	close(free)
 	for {
@@ -323,24 +268,24 @@ func TestAPushGoesOnAfterItsRequestAndMovesNoRefForALostClaim(t *testing.T) {
 		if err == nil {
 			break
 		}
-		failsWith(t, err, 503, api.CodeHomePushing, want)
+		hometest.FailsWith(t, err, 503, api.CodeHomePushing, want)
 	}
-	if n := r.uploads(); n != 2 || r.atHome("topic").Commit != sha {
-		t.Errorf("%d uploads of one commit, want one blob and one pack; the home has %+v", n, r.atHome("topic"))
+	if n := uploads(r); n != 2 || r.AtHome("topic").Commit != sha {
+		t.Errorf("%d uploads of one commit, want one blob and one pack; the home has %+v", n, r.AtHome("topic"))
 	}
 
-	r = newRig(t)
-	node = r.node(1)
-	sha = r.store(node, "late")[2]
-	r.set(func(_ http.ResponseWriter, q *http.Request) bool {
+	r = hometest.New(t)
+	node = r.Node(1)
+	sha = r.Store(node, "late")[2]
+	r.Set(func(_ http.ResponseWriter, q *http.Request) bool {
 		if strings.HasPrefix(q.URL.Path, "/v1/vcs/packs/") {
-			r.node(2)
+			r.Node(2)
 		}
 		return false
 	})
 	_, err = node.SwapRef(t.Context(), "topic", 0, sha)
-	failsWith(t, err, 409, api.CodeClaimLost, nil)
-	if calls, _ := r.seen(); slices.ContainsFunc(calls, func(c string) bool { return strings.HasPrefix(c, "PUT /v1/vcs/refs/") }) {
+	hometest.FailsWith(t, err, 409, api.CodeClaimLost, nil)
+	if calls, _ := r.Seen(); slices.ContainsFunc(calls, func(c string) bool { return strings.HasPrefix(c, "PUT /v1/vcs/refs/") }) {
 		t.Errorf("calls = %v, want no write of a ref for the lost claim", calls)
 	}
 }
@@ -391,13 +336,13 @@ func TestAPushToThisServerTakesNoStepMore(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	store := &countedMeta{Store: db}
-	r := newRigOn(t, testserver.WithMeta(store))
+	r := hometest.NewOn(t, testserver.WithMeta(store))
 	here := "gh:acme/widgets"
-	if _, err := r.operator().Claim(t.Context(), "ws2", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: here}); err != nil {
+	if _, err := r.Operator().Claim(t.Context(), "ws2", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: here}); err != nil {
 		t.Fatal(err)
 	}
-	node := client.New(r.near.URL, client.StaticGrant(r.near.NodeGrant(t, "ws2", 1, here)), patient)
-	sha := r.store(node, "here")[2]
+	node := client.New(r.Near.URL, client.StaticGrant(r.Near.NodeGrant(t, "ws2", 1, here)), hometest.Patient)
+	sha := r.Store(node, "here")[2]
 	store.calls = nil
 	ref, err := node.SwapRef(t.Context(), "topic", 0, sha)
 	if err != nil {

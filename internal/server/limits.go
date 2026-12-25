@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitproto"
 	"go.majorcontext.com/motte/meta"
 )
 
@@ -40,7 +41,10 @@ type Limits struct {
 	HomeWait, HomeCall, HomeIdle time.Duration
 	// AncestorWalk is the most commits that a walk visits to prove that a new tip descends from the recorded one. The
 	// default, 65,536, is the most that the memory of the walk allows.
-	AncestorWalk         int
+	AncestorWalk int
+	// HomeHistory is the most names that a push to a home, and the proof of a move back, hold in their sets. The
+	// default, gitproto.MaxTracked, is also the largest value.
+	HomeHistory          int
 	SearchFiles          int
 	SearchDeadline       time.Duration
 	HistoryDeadline      time.Duration
@@ -65,6 +69,9 @@ type Limits struct {
 }
 
 func (l Limits) withDefaults() Limits {
+	if l.HomeHistory <= 0 || l.HomeHistory > gitproto.MaxTracked {
+		l.HomeHistory = gitproto.MaxTracked
+	}
 	if l.AncestorWalk <= 0 || l.AncestorWalk > upstreamWalkMax {
 		l.AncestorWalk = upstreamWalkMax
 	}

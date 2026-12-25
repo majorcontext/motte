@@ -1,4 +1,4 @@
-package homereads_test
+package homemoves_test
 
 import (
 	"bytes"
@@ -20,6 +20,7 @@ import (
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/server/hometest"
 	"go.majorcontext.com/motte/internal/testhook"
 	"go.majorcontext.com/motte/meta"
 	"go.majorcontext.com/motte/testserver"
@@ -29,15 +30,15 @@ const run = "run_0000000000000001"
 
 // mover is a repository of near, which east holds as its create left it.
 type mover struct {
-	*rig
+	*hometest.Rig
 	op, node *client.Client
 }
 
 func newMover(t *testing.T, opts ...testserver.Option) *mover {
 	t.Helper()
-	r := newRigWith(t, testserver.InMemory(), api.PutRepoRequest{Name: "n", Owner: "o"}, opts...)
-	m := &mover{rig: r, op: r.operator(), node: r.node(1)}
-	if _, err := m.op.StartHomeMove(t.Context(), path, "east"); err != nil {
+	r := hometest.NewWith(t, testserver.InMemory(), api.PutRepoRequest{Name: "n", Owner: "o"}, opts...)
+	m := &mover{Rig: r, op: r.Operator(), node: r.Node(1)}
+	if _, err := m.op.StartHomeMove(t.Context(), hometest.Path, "east"); err != nil {
 		t.Fatal(err)
 	}
 	return m
@@ -45,59 +46,59 @@ func newMover(t *testing.T, opts ...testserver.Option) *mover {
 
 // to moves a ref of near to a new commit and returns the commit. An empty content removes the ref.
 func (m *mover) to(ref, content string, parents ...string) string {
-	m.t.Helper()
-	cur, err := m.reader().Ref(m.t.Context(), ref)
+	m.T.Helper()
+	cur, err := m.Reader().Ref(m.T.Context(), ref)
 	if err != nil && !errors.Is(err, client.ErrNotFound) {
-		m.t.Fatal(err)
+		m.T.Fatal(err)
 	}
 	if content == "" {
-		if err := m.node.DeleteRef(m.t.Context(), ref, cur.Generation); err != nil {
-			m.t.Fatal(err)
+		if err := m.node.DeleteRef(m.T.Context(), ref, cur.Generation); err != nil {
+			m.T.Fatal(err)
 		}
 		return ""
 	}
-	sha := m.store(m.node, content, parents...)[2]
-	if _, err := m.node.SwapRef(m.t.Context(), ref, cur.Generation, sha); err != nil {
-		m.t.Fatal(err)
+	sha := m.Store(m.node, content, parents...)[2]
+	if _, err := m.node.SwapRef(m.T.Context(), ref, cur.Generation, sha); err != nil {
+		m.T.Fatal(err)
 	}
 	return sha
 }
 
 func (m *mover) pass(want api.HomeMovePass) {
-	m.t.Helper()
-	if got, err := m.op.PassHomeMove(m.t.Context(), path, api.PassHomeMove{}); err != nil || got != want {
-		m.t.Fatalf("pass = %+v, %v, want %+v", got, err, want)
+	m.T.Helper()
+	if got, err := m.op.PassHomeMove(m.T.Context(), hometest.Path, api.PassHomeMove{}); err != nil || got != want {
+		m.T.Fatalf("pass = %+v, %v, want %+v", got, err, want)
 	}
 }
 
 // refusedPass requires a pass that names the reason and the ref, and that writes nothing at home.
 func (m *mover) refusedPass(reason api.MoveReason, ref string, how api.PassHomeMove) {
-	m.t.Helper()
-	m.set(nil)
-	_, err := m.op.PassHomeMove(m.t.Context(), path, how)
-	failsWith(m.t, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(reason), "ref": ref})
-	calls, _ := m.seen()
+	m.T.Helper()
+	m.Set(nil)
+	_, err := m.op.PassHomeMove(m.T.Context(), hometest.Path, how)
+	hometest.FailsWith(m.T, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(reason), "ref": ref})
+	calls, _ := m.Seen()
 	for _, c := range calls {
 		if strings.HasPrefix(c, "PUT ") || strings.HasPrefix(c, "DELETE ") {
-			m.t.Errorf("a refused pass sent %s", c)
+			m.T.Errorf("a refused pass sent %s", c)
 		}
 	}
 }
 
 // homeRefs requires the refs of home.
 func (m *mover) homeRefs(want map[string]string) {
-	m.t.Helper()
-	refs, err := client.New(m.home.URL, client.StaticGrant(m.home.ReadGrant(m.t, repo)), patient).Refs(m.t.Context())
+	m.T.Helper()
+	refs, err := client.New(m.Home.URL, client.StaticGrant(m.Home.ReadGrant(m.T, hometest.Repo)), hometest.Patient).Refs(m.T.Context())
 	got := map[string]string{}
 	for _, ref := range refs {
 		got[ref.Name] = ref.Commit
 	}
 	if err != nil || len(got) != len(want) {
-		m.t.Fatalf("refs at home = %v, %v, want %v", got, err, want)
+		m.T.Fatalf("refs at home = %v, %v, want %v", got, err, want)
 	}
 	for name, commit := range want {
 		if got[name] != commit {
-			m.t.Errorf("%s at home = %s, want %s", name, got[name], commit)
+			m.T.Errorf("%s at home = %s, want %s", name, got[name], commit)
 		}
 	}
 }
@@ -112,13 +113,12 @@ func TestAMoveCopiesTheRefsAndThenTheRepoLivesAtTheHome(t *testing.T) {
 	base := m.to("main", "base")
 	topic := m.to("topic", "topic", base)
 	tag := m.to("refs/tags/v1", "tag", base)
-	private := m.store(m.node, "snapshot", topic)
-	m.set(nil)
+	private := m.Store(m.node, "snapshot", topic)
+	m.Set(nil)
 	m.pass(api.HomeMovePass{Refs: 3, Set: 3, Complete: true})
 	m.homeRefs(map[string]string{"main": base, "topic": topic, "refs/tags/v1": tag})
-	m.mu.Lock()
-	leaked := slices.ContainsFunc(private, func(name string) bool { return slices.Contains(m.sent, name) })
-	m.mu.Unlock()
+	sent := m.Sent()
+	leaked := slices.ContainsFunc(private, func(name string) bool { return slices.Contains(sent, name) })
 	if leaked {
 		t.Error("the move sent an object that no ref reaches")
 	}
@@ -131,21 +131,21 @@ func TestAMoveCopiesTheRefsAndThenTheRepoLivesAtTheHome(t *testing.T) {
 	change := api.SwitchHomeMove{Home: "east", Token: run, Rules: api.RefRules{Protected: []string{"main"}, Fixed: []string{}}, Guards: api.HomeGuards{Forward: []string{"main"}, Fixed: []string{"refs/tags/*"}}}
 	refused := func(reason api.MoveReason, ref string) {
 		t.Helper()
-		failsWith(t, m.op.SwitchHomeMove(ctx, path, change), 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(reason), "ref": ref})
+		hometest.FailsWith(t, m.op.SwitchHomeMove(ctx, hometest.Path, change), 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(reason), "ref": ref})
 	}
 	hold := func(token string, seconds int) error {
-		return m.op.HoldHomeMove(ctx, path, api.HoldHomeMove{Token: token, Seconds: seconds})
+		return m.op.HoldHomeMove(ctx, hometest.Path, api.HoldHomeMove{Token: token, Seconds: seconds})
 	}
 	refused(api.MoveHoldLost, "<nil>")
-	failsWith(t, hold(run, 61), 400, api.CodeInvalidBody, nil)
+	hometest.FailsWith(t, hold(run, 61), 400, api.CodeInvalidBody, nil)
 	if err := hold(run, 60); err != nil {
 		t.Fatal(err)
 	}
-	failsWith(t, hold("run_0000000000000002", 60), 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveHoldLost)})
+	hometest.FailsWith(t, hold("run_0000000000000002", 60), 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveHoldLost)})
 	if _, err := m.node.SwapRef(ctx, "late", 0, main); !errors.Is(err, client.ErrBusy) {
 		t.Errorf("a push in the hold = %v, want ErrBusy", err)
 	}
-	rules, err := testhook.Of(m.near).Meta.RefRules(ctx, repo)
+	rules, err := testhook.Of(m.Near).Meta.RefRules(ctx, hometest.Repo)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,33 +162,33 @@ func TestAMoveCopiesTheRefsAndThenTheRepoLivesAtTheHome(t *testing.T) {
 	refused(api.MoveRefsMoved, "late")
 	m.pass(api.HomeMovePass{Refs: 3, Set: 1, Complete: true})
 	for range 2 {
-		if err := m.op.SwitchHomeMove(ctx, path, change); err != nil {
+		if err := m.op.SwitchHomeMove(ctx, hometest.Path, change); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := m.op.HomeMove(ctx, path); !errors.Is(err, client.ErrHomeElsewhere) {
+	if _, err := m.op.HomeMove(ctx, hometest.Path); !errors.Is(err, client.ErrHomeElsewhere) {
 		t.Errorf("the move after the switch = %v, want ErrHomeElsewhere", err)
 	}
-	got, err := m.reader().Ref(ctx, "late")
-	if err != nil || got.Home != "east" || got.Commit != late || got.Generation != m.atHome("late").Generation {
+	got, err := m.Reader().Ref(ctx, "late")
+	if err != nil || got.Home != "east" || got.Commit != late || got.Generation != m.AtHome("late").Generation {
 		t.Fatalf("a read after the switch = %+v, %v", got, err)
 	}
-	after := m.store(m.node, "after", late)[2]
-	if _, err := m.node.SwapRef(ctx, "late", got.Generation, after); err != nil || m.atHome("late").Commit != after {
-		t.Errorf("a push after the switch: %v, and the home has %+v", err, m.atHome("late"))
+	after := m.Store(m.node, "after", late)[2]
+	if _, err := m.node.SwapRef(ctx, "late", got.Generation, after); err != nil || m.AtHome("late").Commit != after {
+		t.Errorf("a push after the switch: %v, and the home has %+v", err, m.AtHome("late"))
 	}
-	fork := m.grow("fork", "main", base)
-	m.refused("main", api.CodeHomeRefRewritten, "not_descended", main, fork, "main")
+	fork := m.Grow("fork", "main", base)
+	m.Refused("main", api.CodeHomeRefRewritten, "not_descended", main, fork, "main")
 }
 
 // TestAMoveTouchesNoRefAtTheHomeThatItDidNotPut covers the loss of the work of another writer at the home.
 func TestAMoveTouchesNoRefAtTheHomeThatItDidNotPut(t *testing.T) {
 	t.Parallel()
 	for name, before := range map[string]func(m *mover) string{
-		"a branch before the first pass":  func(m *mover) string { m.grow("x", "other"); return "other" },
-		"a commit before the first pass":  func(m *mover) string { m.grow("x", "main"); return "main" },
-		"another commit of a moved ref":   func(m *mover) string { m.pass(first); m.grow("x", "topic"); return "topic" },
-		"a new ref after the first pass":  func(m *mover) string { m.pass(first); m.grow("x", "other"); return "other" },
+		"a branch before the first pass":  func(m *mover) string { m.Grow("x", "other"); return "other" },
+		"a commit before the first pass":  func(m *mover) string { m.Grow("x", "main"); return "main" },
+		"another commit of a moved ref":   func(m *mover) string { m.pass(first); m.Grow("x", "topic"); return "topic" },
+		"a new ref after the first pass":  func(m *mover) string { m.pass(first); m.Grow("x", "other"); return "other" },
 		"a delete of a ref that it moved": func(m *mover) string { m.pass(first); m.deleteAtHome("topic"); return "topic" },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -211,10 +211,10 @@ func TestAMoveTouchesNoRefAtTheHomeThatItDidNotPut(t *testing.T) {
 var first = api.HomeMovePass{Refs: 2, Set: 2, Complete: true}
 
 func (m *mover) deleteAtHome(ref string) {
-	m.t.Helper()
-	c := client.New(m.home.URL, client.StaticGrant(m.home.MergeGrant(m.t, repo)), patient)
-	if err := c.DeleteRef(m.t.Context(), ref, m.atHome(ref).Generation); err != nil {
-		m.t.Fatal(err)
+	m.T.Helper()
+	c := client.New(m.Home.URL, client.StaticGrant(m.Home.MergeGrant(m.T, hometest.Repo)), hometest.Patient)
+	if err := c.DeleteRef(m.T.Context(), ref, m.AtHome(ref).Generation); err != nil {
+		m.T.Fatal(err)
 	}
 }
 
@@ -229,17 +229,17 @@ func TestAPassThatWasCutKnowsItsOwnWrites(t *testing.T) {
 	cut := func(arrives bool) {
 		t.Helper()
 		sent := false
-		m.set(func(w http.ResponseWriter, q *http.Request) bool {
+		m.Set(func(w http.ResponseWriter, q *http.Request) bool {
 			write := strings.HasPrefix(q.URL.Path, "/v1/vcs/refs/topic") && q.Method != http.MethodGet
 			if write && arrives {
-				m.forward(&bytesOnly{header: http.Header{}}, q, nil)
+				m.Drop(q)
 			}
 			sent = sent || write
-			return sent && answerNothing(w, q)
+			return sent && hometest.AnswerNothing(w, q)
 		})
-		_, err := m.op.PassHomeMove(ctx, path, api.PassHomeMove{})
-		failsWith(t, err, 503, api.CodeHomeUnavailable, map[string]string{"home": "east"})
-		m.set(nil)
+		_, err := m.op.PassHomeMove(ctx, hometest.Path, api.PassHomeMove{})
+		hometest.FailsWith(t, err, 503, api.CodeHomeUnavailable, map[string]string{"home": "east"})
+		m.Set(nil)
 		m.skip(stepTime)
 	}
 	cut(true)
@@ -251,11 +251,11 @@ func TestAPassThatWasCutKnowsItsOwnWrites(t *testing.T) {
 	m.pass(api.HomeMovePass{Refs: 2, Set: 1, Complete: true})
 	m.homeRefs(map[string]string{"main": main, "topic": four})
 	m.to("topic", "twin", four)
-	m.set(func(w http.ResponseWriter, q *http.Request) bool {
-		if isSwap(q) {
+	m.Set(func(w http.ResponseWriter, q *http.Request) bool {
+		if hometest.IsSwap(q) {
 			body, _ := io.ReadAll(q.Body)
 			q.Body = io.NopCloser(bytes.NewReader(body))
-			m.forward(&bytesOnly{header: http.Header{}}, q, nil)
+			m.Drop(q)
 			q.Body = io.NopCloser(bytes.NewReader(body))
 		}
 		return false
@@ -267,11 +267,11 @@ func TestAPassThatWasCutKnowsItsOwnWrites(t *testing.T) {
 	m.homeRefs(map[string]string{"main": main})
 	five := m.to("topic", "five")
 	cut(true)
-	left, err := m.op.AbandonHomeMove(ctx, path)
+	left, err := m.op.AbandonHomeMove(ctx, hometest.Path)
 	if err != nil || left.Home != "east" || !slices.Equal(left.Left, []string{"main", "topic"}) {
 		t.Errorf("abandon = %+v, %v", left, err)
 	}
-	if _, err := m.op.HomeMove(ctx, path); !errors.Is(err, client.ErrNotFound) {
+	if _, err := m.op.HomeMove(ctx, hometest.Path); !errors.Is(err, client.ErrNotFound) {
 		t.Errorf("an abandoned move = %v, want ErrNotFound", err)
 	}
 	m.homeRefs(map[string]string{"main": main, "topic": five})
@@ -282,12 +282,12 @@ const stepTime = 2 * time.Minute
 
 // skip moves the clock of both servers. A client from before it has a grant that is over.
 func (m *mover) skip(d time.Duration) {
-	m.t.Helper()
-	m.skipped.Add(int64(d))
-	if err := m.keys.Reload(m.t.Context()); err != nil {
-		m.t.Fatal(err)
+	m.T.Helper()
+	m.Advance(d)
+	if err := m.Keys.Reload(m.T.Context()); err != nil {
+		m.T.Fatal(err)
 	}
-	m.op = m.operator()
+	m.op = m.Operator()
 }
 
 var noRules = api.SwitchHomeMove{Home: "east", Token: run, Rules: api.RefRules{Protected: []string{}, Fixed: []string{}}}
@@ -306,20 +306,20 @@ func untilOf(t *testing.T, refused error) time.Time {
 // taken requires that another step has the move, so each kind of step is refused with one time and sends nothing to the
 // home. It returns the time.
 func (m *mover) taken() (until time.Time) {
-	m.t.Helper()
-	before, _ := m.seen()
-	_, pass := m.op.PassHomeMove(m.t.Context(), path, api.PassHomeMove{})
-	_, abandon := m.op.AbandonHomeMove(m.t.Context(), path)
-	for _, err := range []error{pass, abandon, m.op.SwitchHomeMove(m.t.Context(), path, noRules)} {
-		failsWith(m.t, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveStepRuns), "home": "east"})
-		at := untilOf(m.t, err)
+	m.T.Helper()
+	before, _ := m.Seen()
+	_, pass := m.op.PassHomeMove(m.T.Context(), hometest.Path, api.PassHomeMove{})
+	_, abandon := m.op.AbandonHomeMove(m.T.Context(), hometest.Path)
+	for _, err := range []error{pass, abandon, m.op.SwitchHomeMove(m.T.Context(), hometest.Path, noRules)} {
+		hometest.FailsWith(m.T, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveStepRuns), "home": "east"})
+		at := untilOf(m.T, err)
 		if !until.IsZero() && !at.Equal(until) {
-			m.t.Fatalf("until = %v, want %v", at, until)
+			m.T.Fatalf("until = %v, want %v", at, until)
 		}
 		until = at
 	}
-	if after, _ := m.seen(); len(after) != len(before) {
-		m.t.Errorf("the refused steps sent %v", after[len(before):])
+	if after, _ := m.Seen(); len(after) != len(before) {
+		m.T.Errorf("the refused steps sent %v", after[len(before):])
 	}
 	return until
 }
@@ -331,18 +331,18 @@ func TestOneStepOfAMoveRunsAtATime(t *testing.T) {
 	m.to("main", "main")
 	one := m.to("topic", "one")
 	arrived, answer := make(chan struct{}), make(chan struct{})
-	m.set(func(w http.ResponseWriter, q *http.Request) bool {
-		if !isSwap(q) || !strings.HasSuffix(q.URL.Path, "/topic") {
+	m.Set(func(w http.ResponseWriter, q *http.Request) bool {
+		if !hometest.IsSwap(q) || !strings.HasSuffix(q.URL.Path, "/topic") {
 			return false
 		}
-		m.forward(w, q, nil)
+		m.Forward(w, q, nil)
 		close(arrived)
 		<-answer
 		return true
 	})
 	slow := make(chan error)
 	go func() {
-		got, err := client.New(m.near.URL, client.StaticGrant(m.near.OperatorGrant(t)), patient).PassHomeMove(t.Context(), path, api.PassHomeMove{})
+		got, err := client.New(m.Near.URL, client.StaticGrant(m.Near.OperatorGrant(t)), hometest.Patient).PassHomeMove(t.Context(), hometest.Path, api.PassHomeMove{})
 		if err == nil && got != first {
 			err = fmt.Errorf("pass = %+v, want %+v", got, first)
 		}
@@ -355,34 +355,34 @@ func TestOneStepOfAMoveRunsAtATime(t *testing.T) {
 	if err := <-slow; err != nil {
 		t.Fatal(err)
 	}
-	m.set(nil)
+	m.Set(nil)
 	m.pass(api.HomeMovePass{Refs: 2, Set: 1, Complete: true})
 }
 
 // lose has a pass whose write of topic gets no answer, and returns what sends that write to the home after all.
 func (m *mover) lose(end func(cancel func(), w http.ResponseWriter, q *http.Request)) func() int {
-	m.t.Helper()
+	m.T.Helper()
 	var late *http.Request
 	var body []byte
-	ctx, cancel := context.WithCancel(m.t.Context())
+	ctx, cancel := context.WithCancel(m.T.Context())
 	defer cancel()
-	m.set(func(w http.ResponseWriter, q *http.Request) bool {
+	m.Set(func(w http.ResponseWriter, q *http.Request) bool {
 		if late != nil || q.Method == http.MethodGet || !strings.HasPrefix(q.URL.Path, "/v1/vcs/refs/topic") {
 			return false
 		}
-		late = q.Clone(m.t.Context())
+		late = q.Clone(m.T.Context())
 		body, _ = io.ReadAll(q.Body)
 		end(cancel, w, q)
 		return true
 	})
-	if _, err := m.op.PassHomeMove(ctx, path, api.PassHomeMove{}); err == nil {
-		m.t.Fatal("a pass whose write got no answer succeeded")
+	if _, err := m.op.PassHomeMove(ctx, hometest.Path, api.PassHomeMove{}); err == nil {
+		m.T.Fatal("a pass whose write got no answer succeeded")
 	}
-	m.set(nil)
+	m.Set(nil)
 	return func() int {
 		w := httptest.NewRecorder()
 		late.Body = io.NopCloser(bytes.NewReader(body))
-		m.forward(w, late, nil)
+		m.Forward(w, late, nil)
 		return w.Code
 	}
 }
@@ -412,7 +412,7 @@ func TestAWriteWithoutAnAnswerKeepsTheMove(t *testing.T) {
 			if again := m.taken(); !again.Equal(until) {
 				t.Errorf("the time after refused steps = %v, want %v", again, until)
 			}
-			m.skip(until.Sub(m.now()))
+			m.skip(until.Sub(m.Now()))
 			m.pass(api.HomeMovePass{Refs: 2, Set: 1, Complete: true})
 			two := m.to("topic", "two")
 			late["move"] = m.lose(end)
@@ -425,10 +425,10 @@ func TestAWriteWithoutAnAnswerKeepsTheMove(t *testing.T) {
 			m.taken()
 			m.skip(stepTime)
 			m.pass(api.HomeMovePass{Refs: 1, Removed: 1, Complete: true})
-			if err := m.op.HoldHomeMove(ctx, path, api.HoldHomeMove{Token: run, Seconds: 60}); err != nil {
+			if err := m.op.HoldHomeMove(ctx, hometest.Path, api.HoldHomeMove{Token: run, Seconds: 60}); err != nil {
 				t.Fatal(err)
 			}
-			if err := m.op.SwitchHomeMove(ctx, path, noRules); err != nil {
+			if err := m.op.SwitchHomeMove(ctx, hometest.Path, noRules); err != nil {
 				t.Fatal(err)
 			}
 			for what, send := range late {
@@ -451,10 +451,10 @@ func TestAnAbandonWaitsForAWriteWithoutAnAnswer(t *testing.T) {
 	create := m.lose(badGateway)
 	m.taken()
 	m.skip(stepTime)
-	if left, err := m.op.AbandonHomeMove(ctx, path); err != nil || !slices.Equal(left.Left, []string{"main", "topic"}) {
+	if left, err := m.op.AbandonHomeMove(ctx, hometest.Path); err != nil || !slices.Equal(left.Left, []string{"main", "topic"}) {
 		t.Fatalf("abandon = %+v, %v", left, err)
 	}
-	if _, err := m.op.StartHomeMove(ctx, path, "east"); err != nil {
+	if _, err := m.op.StartHomeMove(ctx, hometest.Path, "east"); err != nil {
 		t.Fatal(err)
 	}
 	m.pass(api.HomeMovePass{Refs: 2, Set: 1, Complete: true})
@@ -474,40 +474,40 @@ func TestASwitchThatLostTheMoveChangesNothing(t *testing.T) {
 	base := m.to("main", "base")
 	m.to("topic", "one")
 	m.pass(first)
-	if err := m.op.HoldHomeMove(ctx, path, api.HoldHomeMove{Token: run, Seconds: 60}); err != nil {
+	if err := m.op.HoldHomeMove(ctx, hometest.Path, api.HoldHomeMove{Token: run, Seconds: 60}); err != nil {
 		t.Fatal(err)
 	}
 	reads, resume := make(chan struct{}), make(chan struct{})
 	var seen atomic.Bool
-	m.set(func(w http.ResponseWriter, q *http.Request) bool {
+	m.Set(func(w http.ResponseWriter, q *http.Request) bool {
 		if seen.Swap(true) {
 			return false
 		}
-		m.forward(w, q, nil)
+		m.Forward(w, q, nil)
 		close(reads)
 		<-resume
 		return true
 	})
 	old := make(chan error)
 	op := m.op
-	go func() { old <- op.SwitchHomeMove(ctx, path, noRules) }()
+	go func() { old <- op.SwitchHomeMove(ctx, hometest.Path, noRules) }()
 	<-reads
 	m.skip(stepTime)
-	if err := m.op.HoldHomeMove(ctx, path, api.HoldHomeMove{Token: run}); err != nil {
+	if err := m.op.HoldHomeMove(ctx, hometest.Path, api.HoldHomeMove{Token: run}); err != nil {
 		t.Fatal(err)
 	}
 	m.to("topic", "two")
 	m.lose(badGateway)
 	m.to("topic", "one")
-	if err := m.op.HoldHomeMove(ctx, path, api.HoldHomeMove{Token: run, Seconds: 60}); err != nil {
+	if err := m.op.HoldHomeMove(ctx, hometest.Path, api.HoldHomeMove{Token: run, Seconds: 60}); err != nil {
 		t.Fatal(err)
 	}
 	close(resume)
-	failsWith(t, <-old, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveStepLost)})
+	hometest.FailsWith(t, <-old, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveStepLost)})
 	m.taken()
 	m.skip(stepTime)
 	m.pass(api.HomeMovePass{Refs: 2, Complete: true})
-	if got := m.atHome("main").Commit; got != base {
+	if got := m.AtHome("main").Commit; got != base {
 		t.Errorf("main at home = %s, want %s", got, base)
 	}
 }
@@ -543,15 +543,15 @@ func TestAPassSendsNoWriteWithoutTheStore(t *testing.T) {
 			var stored time.Time
 			m = newMover(t, testserver.WithMetaWrap(func(s meta.Store) meta.Store {
 				return stepStore{s, func([]meta.MovedRef) error {
-					stored = m.now()
-					m.skipped.Add(int64(c.wait))
+					stored = m.Now()
+					m.Advance(c.wait)
 					return c.err
 				}}
 			}))
 			m.to("topic", "one")
 			var exp int64
-			m.set(func(_ http.ResponseWriter, q *http.Request) bool {
-				if isSwap(q) {
+			m.Set(func(_ http.ResponseWriter, q *http.Request) bool {
+				if hometest.IsSwap(q) {
 					payload, _, _ := strings.Cut(strings.TrimPrefix(q.Header.Get("Authorization"), "Bearer mg1."), ".")
 					raw, _ := base64.RawURLEncoding.DecodeString(payload)
 					var claims grant.Claims
@@ -560,7 +560,7 @@ func TestAPassSendsNoWriteWithoutTheStore(t *testing.T) {
 				}
 				return false
 			})
-			_, err := m.op.PassHomeMove(t.Context(), path, api.PassHomeMove{})
+			_, err := m.op.PassHomeMove(t.Context(), hometest.Path, api.PassHomeMove{})
 			if (err == nil) != c.sends || (exp != 0) != c.sends {
 				t.Errorf("pass = %v, and the grant of its write ends at %d", err, exp)
 			}
@@ -572,7 +572,7 @@ func TestAPassSendsNoWriteWithoutTheStore(t *testing.T) {
 			}
 			until := m.taken()
 			if c.err == nil {
-				failsWith(t, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveStepLost)})
+				hometest.FailsWith(t, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveStepLost)})
 				if at := untilOf(t, err); !at.Truncate(time.Microsecond).Equal(until) {
 					t.Errorf("the lost step says %v, want %v", at, until)
 				}
@@ -586,34 +586,34 @@ func TestAMoveNamesWhatStandsInItsWay(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	m := newMover(t)
-	_, err := m.op.StartHomeMove(ctx, path, "west")
-	failsWith(t, err, 400, api.CodeInvalidBody, nil)
+	_, err := m.op.StartHomeMove(ctx, hometest.Path, "west")
+	hometest.FailsWith(t, err, 400, api.CodeInvalidBody, nil)
 	m.to("main", "main")
-	if _, err := testhook.Of(m.near).Meta.MergeRef(ctx, repo, "refs/upstream/main", 0, m.store(m.node, "up")[2]); err != nil {
+	if _, err := testhook.Of(m.Near).Meta.MergeRef(ctx, hometest.Repo, "refs/upstream/main", 0, m.Store(m.node, "up")[2]); err != nil {
 		t.Fatal(err)
 	}
 	m.refusedPass(api.MoveUpstreamRefs, "refs/upstream/main", api.PassHomeMove{})
-	got, err := m.op.PassHomeMove(ctx, path, api.PassHomeMove{WithoutUpstream: true})
+	got, err := m.op.PassHomeMove(ctx, hometest.Path, api.PassHomeMove{WithoutUpstream: true})
 	if want := (api.HomeMovePass{Refs: 1, Set: 1, Complete: true}); err != nil || got != want {
 		t.Errorf("a pass without the upstream tips = %+v, %v, want %+v", got, err, want)
 	}
 	protect := func(refs ...string) {
-		if err := client.New(m.home.URL, client.StaticGrant(m.home.OperatorGrant(t)), patient).SetProtectedRefs(ctx, repo, append([]string{}, refs...)); err != nil {
+		if err := client.New(m.Home.URL, client.StaticGrant(m.Home.OperatorGrant(t)), hometest.Patient).SetProtectedRefs(ctx, hometest.Repo, append([]string{}, refs...)); err != nil {
 			t.Error(err)
 		}
 	}
 	m.to("main", "next")
-	m.set(func(_ http.ResponseWriter, q *http.Request) bool {
-		if isSwap(q) {
+	m.Set(func(_ http.ResponseWriter, q *http.Request) bool {
+		if hometest.IsSwap(q) {
 			protect("main")
 		}
 		return false
 	})
-	_, err = m.op.PassHomeMove(ctx, path, api.PassHomeMove{WithoutUpstream: true})
-	failsWith(t, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveHomeRules), "ref": "main"})
+	_, err = m.op.PassHomeMove(ctx, hometest.Path, api.PassHomeMove{WithoutUpstream: true})
+	hometest.FailsWith(t, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveHomeRules), "ref": "main"})
 	m.refusedPass(api.MoveHomeRules, "main", api.PassHomeMove{WithoutUpstream: true})
 	protect()
-	if got, err := m.op.PassHomeMove(ctx, path, api.PassHomeMove{WithoutUpstream: true}); err != nil || got.Set != 1 {
+	if got, err := m.op.PassHomeMove(ctx, hometest.Path, api.PassHomeMove{WithoutUpstream: true}); err != nil || got.Set != 1 {
 		t.Errorf("a pass after the rules are gone = %+v, %v", got, err)
 	}
 }
@@ -622,25 +622,25 @@ func TestAMoveNamesWhatStandsInItsWay(t *testing.T) {
 // strand the repository at the home. Its commits name one parent many times, so three objects pass the limit.
 func TestAMoveRefusesAHistoryThatCouldNotComeBack(t *testing.T) {
 	t.Parallel()
-	m := newMover(t)
+	m := newMover(t, testserver.WithLimits(testserver.Limits{HomeHistory: 1000}))
 	base := m.to("main", "base")
 	var objs []gitpack.Object
 	tip := base
 	for n := range 3 {
-		add, _ := commitOn(fmt.Sprint(n))
+		add, _ := hometest.CommitOn(fmt.Sprint(n))
 		head, rest, _ := bytes.Cut(add[2].Data, []byte("\n"))
 		var data bytes.Buffer
 		fmt.Fprintf(&data, "%s\nparent %s\n", head, tip)
-		data.Write(bytes.Repeat([]byte("parent "+base+"\n"), 340_000))
+		data.Write(bytes.Repeat([]byte("parent "+base+"\n"), 340))
 		data.Write(rest)
 		add[2].Data = data.Bytes()
 		tip = gitpack.Hash(gitpack.Commit, add[2].Data).String()
 		objs = append(objs, add...)
 	}
-	m.importTo(client.New(m.near.URL, client.StaticGrant(m.near.ImportGrant(t, repo)), patient), objs)
-	if _, err := testhook.Of(m.near).Meta.MergeRef(t.Context(), repo, "wide", 0, tip); err != nil {
+	m.ImportTo(client.New(m.Near.URL, client.StaticGrant(m.Near.ImportGrant(t, hometest.Repo)), hometest.Patient), objs)
+	if _, err := testhook.Of(m.Near).Meta.MergeRef(t.Context(), hometest.Repo, "wide", 0, tip); err != nil {
 		t.Fatal(err)
 	}
-	_, err := m.op.PassHomeMove(t.Context(), path, api.PassHomeMove{})
-	failsWith(t, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveHistoryLarge), "ref": "wide"})
+	_, err := m.op.PassHomeMove(t.Context(), hometest.Path, api.PassHomeMove{})
+	hometest.FailsWith(t, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveHistoryLarge), "ref": "wide"})
 }

@@ -98,6 +98,8 @@ type Limits struct {
 	HomeWait, HomeCall, HomeIdle time.Duration
 	// AncestorWalk is the most commits of a walk that proves that a tip descends from another.
 	AncestorWalk int
+	// HomeHistory is the most names in the sets of a push to a home and of the proof of a move back.
+	HomeHistory int
 	// SmallDrain bounds the drain of one ref or land request.
 	SmallDrain mstore.DrainLimits
 	// SmallAdmission holds the marks at which a replica stops and again takes small commits.
@@ -319,7 +321,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 			if prev != nil {
 				prev(c)
 			}
-			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall, SearchFiles: l.SearchFiles, SearchDeadline: l.SearchDeadline, SmallDrain: l.SmallDrain, SmallAdmission: l.SmallAdmission, History: l.History, HistoryDeadline: l.HistoryDeadline, HistoryPage: l.HistoryPage, HistoryTrees: l.HistoryTrees, HistoryEntries: l.HistoryEntries, HistoryCommitData: l.HistoryCommitData, HistoryCommitChanges: l.HistoryCommitChanges, HistoryCommitTrees: l.HistoryCommitTrees, HistoryCommitEntries: l.HistoryCommitEntries, HistorySteps: l.HistorySteps, HistoryCommits: l.HistoryCommits, HistoryPath: l.HistoryPath, HistoryRanges: l.HistoryRanges, HistoryRequestRanges: l.HistoryRequestRanges, HomeWait: l.HomeWait, HomeCall: l.HomeCall, HomeIdle: l.HomeIdle, AncestorWalk: l.AncestorWalk}
+			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall, SearchFiles: l.SearchFiles, SearchDeadline: l.SearchDeadline, SmallDrain: l.SmallDrain, SmallAdmission: l.SmallAdmission, History: l.History, HistoryDeadline: l.HistoryDeadline, HistoryPage: l.HistoryPage, HistoryTrees: l.HistoryTrees, HistoryEntries: l.HistoryEntries, HistoryCommitData: l.HistoryCommitData, HistoryCommitChanges: l.HistoryCommitChanges, HistoryCommitTrees: l.HistoryCommitTrees, HistoryCommitEntries: l.HistoryCommitEntries, HistorySteps: l.HistorySteps, HistoryCommits: l.HistoryCommits, HistoryPath: l.HistoryPath, HistoryRanges: l.HistoryRanges, HistoryRequestRanges: l.HistoryRequestRanges, HomeWait: l.HomeWait, HomeCall: l.HomeCall, HomeIdle: l.HomeIdle, AncestorWalk: l.AncestorWalk, HomeHistory: l.HomeHistory}
 		}
 	}
 	if o.meta != nil && (o.postgres || o.memory) {

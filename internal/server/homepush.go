@@ -253,7 +253,7 @@ func (p *commitPush) run(s *Server, repo store.Repo, want gitpack.SHA, name stri
 	}
 	for !p.done {
 		p.tip = gitpack.SHA{}
-		src := &gitproto.Copy{Objects: pushReader{reader{p.rd, func(int64) error { return nil }, func(int, int) (int64, error) { return fetchAhead, nil }}}, Track: p.track, Want: want, Have: have, BlobsOnly: true}
+		src := &gitproto.Copy{Objects: pushReader{reader{p.rd, func(int64) error { return nil }, func(int, int) (int64, error) { return fetchAhead, nil }}}, Track: p.track, Want: want, Have: have, Most: p.h.limits.HomeHistory, BlobsOnly: true}
 		if err := src.Serve(p.ctx, p); err != nil {
 			return err
 		}

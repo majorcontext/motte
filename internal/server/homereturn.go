@@ -280,7 +280,7 @@ func (p *proof) prove(wants ...gitpack.SHA) error {
 			return err
 		}
 		rd = rd.WithRangeSlots(proofRanges, func(context.Context) (func(), error) { return func() {}, nil })
-		check := &gitproto.Check{Objects: reader{r: rd, before: func(int64) error { return nil }}, Wants: wants, Proven: p.proven}
+		check := &gitproto.Check{Objects: reader{r: rd, before: func(int64) error { return nil }}, Wants: wants, Proven: p.proven, Most: p.h.limits.HomeHistory}
 		err = check.Run(ctx, p.add)
 		var lost *gitproto.BrokenError
 		switch {

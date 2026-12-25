@@ -39,15 +39,17 @@ type Check struct {
 	Objects Objects
 	Wants   []gitpack.SHA
 	Proven  []gitpack.SHA
+	// Most bounds the names that the sets hold. Zero takes MaxTracked.
+	Most int
 	// Window is how many commits one step checks. Zero takes the default.
 	Window int
 }
 
 // Run answers no error when Objects holds all of it. It calls proven after each step with one more commit that Objects
 // holds with all that it reaches, so a later Check with these in Proven goes on from there. It answers ErrTooLarge when
-// the commits, their parents and the names that one commit adds pass MaxTracked.
+// the commits, their parents and the names that one commit adds pass Most.
 func (u *Check) Run(ctx context.Context, proven func(gitpack.SHA) error) error {
-	c := checker{&collector{objs: u.Objects, ctx: ctx}}
+	c := checker{&collector{objs: u.Objects, ctx: ctx, most: u.Most}}
 	wants, err := c.peel(u.Wants)
 	if err != nil {
 		return err
@@ -76,7 +78,7 @@ func (u *Check) Run(ctx context.Context, proven func(gitpack.SHA) error) error {
 		return &BrokenError{Commit: lost.sha, Object: lost.sha, Err: ErrNotFound}
 	}
 	left, window := c.oldestFirst(wants...), cmp.Or(u.Window, checkWindow)
-	room := (MaxTracked - len(c.commits) - c.parentRefs) / 2
+	room := (c.bound() - len(c.commits) - c.parentRefs) / 2
 	fresh := true
 	for len(left) > 0 {
 		step := left[:min(window, len(left))]
