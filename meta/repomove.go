@@ -27,9 +27,10 @@ var (
 )
 
 // RepoMove is a move of a repository to the server Home that has not switched yet. HoldUntil is zero for a move that
-// holds nothing. StepUntil is the end of the last step that took the move, and zero when that step freed it.
+// holds nothing. StepUntil is the end of the last step that took the move, and zero when that step freed it. Kid is empty,
+// or this server is the home of the repository, Home takes it back, and Kid is the key of Home that may close it here.
 type RepoMove struct {
-	Home      string
+	Home, Kid string
 	StartedAt time.Time
 	HoldUntil time.Time
 	StepUntil time.Time
@@ -65,8 +66,9 @@ type HomeSwitch struct {
 // RepoMoveStore moves a repository from this server to a home elsewhere. Its methods take the repository text. Those
 // that change a move answer ErrRepoDeleted for a deleted repository and *HomeElsewhere for one that has another home.
 type RepoMoveStore interface {
-	// StartMove records a move of repo to home, or returns the one that is there. ErrNotFound, ErrMoveDiffers.
-	StartMove(ctx context.Context, repo, home string) (RepoMove, error)
+	// StartMove records a move of repo to home, or returns the one that is there. kid is RepoMove.Kid. ErrNotFound,
+	// ErrMoveDiffers.
+	StartMove(ctx context.Context, repo, home, kid string) (RepoMove, error)
 	// Move returns the move of repo. ErrNotFound when there is none, *HomeElsewhere after the switch.
 	Move(ctx context.Context, repo string) (RepoMove, error)
 	// HoldMove gives the run token the hold of the move for d, and ends its hold when d is 0. While a hold lasts, every
@@ -83,7 +85,7 @@ type RepoMoveStore interface {
 	PutMovedRefs(ctx context.Context, repo string, step MoveStep, refs []MovedRef) error
 	// SwitchHome stores the home, the guards and the accepted commits, ends the move and stores e, in one unit. It needs
 	// the step, the hold, no land that is not done, that the refs of the repository are w.Refs by name, commit and generation, and that its rules
-	// are w.Rules: ErrStepLost, ErrHoldLost, ErrLandsOpen, ErrRefsMoved, in that order. A repository whose home is w.Home already is no error.
+	// are w.Rules: ErrStepLost, ErrHoldLost, ErrLandsOpen, ErrRefsMoved, in that order. A move with a Kid has no hold for it. A repository whose home is w.Home already is no error.
 	SwitchHome(ctx context.Context, w HomeSwitch, e AuditEntry) error
 	// AbandonMove ends the move and its hold, and forgets its refs. ErrStepLost.
 	AbandonMove(ctx context.Context, repo string, step MoveStep) error

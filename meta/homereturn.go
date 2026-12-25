@@ -1,0 +1,65 @@
+package meta
+
+import (
+	"context"
+	"errors"
+)
+
+var (
+	// ErrHomeHere is a repository whose home is this server where the call needs one that another server took back or has.
+	ErrHomeHere = errors.New("meta: the home of the repository is this server")
+	// ErrHomeClosed is new guards for a closed repository.
+	ErrHomeClosed = errors.New("meta: the repository is closed, because another server took it back")
+	// ErrClosedToOther is a repository with a home elsewhere that is not closed towards the key of the call.
+	ErrClosedToOther = errors.New("meta: the repository is not closed towards this key")
+)
+
+// HomeClose ends the time of this server as the home of Repo. Kid is the verified key of the server that takes it back,
+// Token is the one of the hold, and Refs are all refs of Repo, whose commits that server holds with all that they reach.
+type HomeClose struct {
+	Repo, Kid, Token string
+	Refs             []Ref
+}
+
+// ClosedHome is what a closed repository holds for ever. Generation is at least each generation that this server gave.
+type ClosedHome struct {
+	Home       string
+	Refs       []Ref
+	Rules      RefRules
+	Generation int64
+}
+
+// HomeOpen makes this server the home of Repo again, in place of Home, which is closed with Refs, Rules and Generation.
+// The refs whose names start with Keep are no part of it.
+type HomeOpen struct {
+	Repo, Home, Keep string
+	Refs             []Ref
+	Rules            RefRules
+	Generation       int64
+}
+
+// HomeReturnStore takes a repository back from its home. The home closes for ever before the other server opens, so no
+// two servers take writes at one time. Its methods take the repository text, and answer ErrRepoDeleted and ErrNotFound.
+type HomeReturnStore interface {
+	// CloseHome makes the server of the move the home of the repository, ends the move and stores e, in one unit. It needs
+	// a move with c.Kid, the hold, no land that is not done, and that the refs are c.Refs by name, commit and generation:
+	// ErrNotFound with no move, ErrMoveDiffers, ErrHoldLost, ErrLandsOpen, ErrRefsMoved, in that order. A repository that is
+	// closed towards c.Kid already is no error, and another home is *HomeElsewhere.
+	CloseHome(ctx context.Context, c HomeClose, e AuditEntry) error
+	// ClosedHome reads a repository that is closed towards kid. ErrHomeHere, ErrClosedToOther.
+	ClosedHome(ctx context.Context, repo, kid string) (ClosedHome, error)
+	// RekeyClosed closes a repository towards next in place of kid and stores e, in one unit. ErrHomeHere, ErrClosedToOther.
+	RekeyClosed(ctx context.Context, repo, kid, next string, e AuditEntry) error
+	// OpenHome gives each ref of o.Refs a generation above o.Generation, removes the other refs, replaces the rules, forgets the home
+	// with its guards and accepted commits, and stores e and one event of the kind WriterOperator for each ref that
+	// changed, in one unit. ErrHomeHere, and *HomeElsewhere when the home is not o.Home.
+	OpenHome(ctx context.Context, o HomeOpen, e AuditEntry) error
+}
+
+// HomeClosed, HomeRekeyed and HomeOpened are the starts of the Result of the audit entries with the Route HomeMoveRoute
+// for CloseHome, RekeyClosed and OpenHome.
+const (
+	HomeClosed  = "closed"
+	HomeRekeyed = "rekeyed"
+	HomeOpened  = "back from"
+)

@@ -30,14 +30,14 @@ func (s *Store) moving(ctx context.Context, op, repo string, fn func(tx pgx.Tx) 
 	return opErr(op, err)
 }
 
-func (s *Store) StartMove(ctx context.Context, repo, home string) (meta.RepoMove, error) {
+func (s *Store) StartMove(ctx context.Context, repo, home, kid string) (meta.RepoMove, error) {
 	var m meta.RepoMove
 	err := s.moving(ctx, "start move", repo, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO repo_moves (repo, home) SELECT $1, $2 FROM repos WHERE 'native:' || path = $1 AND path = substr($1, 8) ON CONFLICT (repo) DO NOTHING`, repo, home); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO repo_moves (repo, home, kid) SELECT $1, $2, NULLIF($3, '') FROM repos WHERE 'native:' || path = $1 AND path = substr($1, 8) ON CONFLICT (repo) DO NOTHING`, repo, home, kid); err != nil {
 			return err
 		}
 		var err error
-		if m, err = readMove(ctx, tx, repo); err == nil && m.Home != home {
+		if m, err = readMove(ctx, tx, repo); err == nil && (m.Home != home || m.Kid != kid) {
 			err = meta.ErrMoveDiffers
 		}
 		return err
@@ -50,7 +50,7 @@ func (s *Store) StartMove(ctx context.Context, repo, home string) (meta.RepoMove
 
 func readMove(ctx context.Context, tx pgx.Tx, repo string) (m meta.RepoMove, err error) {
 	var held, step *time.Time
-	err = tx.QueryRow(ctx, `SELECT home, started_at, hold_until, step_until FROM repo_moves WHERE repo = $1`, repo).Scan(&m.Home, &m.StartedAt, &held, &step)
+	err = tx.QueryRow(ctx, `SELECT home, COALESCE(kid, ''), started_at, hold_until, step_until FROM repo_moves WHERE repo = $1`, repo).Scan(&m.Home, &m.Kid, &m.StartedAt, &held, &step)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = meta.ErrNotFound
 	}
@@ -144,11 +144,7 @@ func (s *Store) PutMovedRefs(ctx context.Context, repo string, step meta.MoveSte
 }
 
 func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditEntry) error {
-	names, commits := make([]string, len(w.Refs)), make([]string, len(w.Refs))
-	generations := make([]int64, len(w.Refs))
-	for i, r := range w.Refs {
-		names[i], commits[i], generations[i] = r.Name, r.Commit, r.Generation
-	}
+	names, commits, generations := refColumns(w.Refs)
 	var guarded, accepted []string
 	for name, commit := range w.Accepted {
 		guarded, accepted = append(guarded, name), append(accepted, commit)
@@ -157,7 +153,7 @@ func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditE
 		var held, step, idle, same bool
 		if err := tx.QueryRow(ctx, `WITH given AS (SELECT * FROM unnest($4::text[], $5::text[], $6::bigint[])),
 			stored AS (SELECT name, commit_sha, generation FROM refs WHERE repo = $1)
-			SELECT EXISTS (SELECT 1 FROM repo_moves WHERE repo = $1 AND home = $2 AND hold_token = $3 AND hold_until > clock_timestamp()),
+			SELECT EXISTS (SELECT 1 FROM repo_moves WHERE repo = $1 AND home = $2 AND kid IS NULL AND hold_token = $3 AND hold_until > clock_timestamp()),
 				EXISTS (SELECT 1 FROM repo_moves WHERE repo = $1 AND step = $9 AND step_until > $10),
 				NOT EXISTS (SELECT 1 FROM land_queue WHERE repo = $1 AND state <> 'done'),
 				NOT EXISTS (TABLE stored EXCEPT TABLE given) AND NOT EXISTS (TABLE given EXCEPT TABLE stored)

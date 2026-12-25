@@ -350,6 +350,7 @@ type Store interface {
 	HomeRefStore
 	HomeActorStore
 	RepoMoveStore
+	HomeReturnStore
 
 	// Manifest returns the manifest of a repo, or ErrNotFound.
 	Manifest(ctx context.Context, repo string) (Manifest, error)

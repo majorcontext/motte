@@ -47,7 +47,7 @@ func TestAMoveHoldsTheRefWritesAndKeepsTheLandResults(t *testing.T) {
 	}
 	next := api.LandRequest{ID: "land_00000002", Ref: "main", Base: l.root, Head: head}
 
-	_, err = db.StartMove(ctx, repo, "east")
+	_, err = db.StartMove(ctx, repo, "east", "")
 	if err := errors.Join(err, db.HoldMove(ctx, repo, "run", time.Hour)); err != nil {
 		t.Fatal(err)
 	}

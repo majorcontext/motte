@@ -11,8 +11,15 @@ func guardsAre(expr, param string) string {
 	return `(` + param + ` IS NULL OR (SELECT home_guards FROM repos WHERE path = substr(` + expr + `, 8)) = ` + param + `)`
 }
 
-// homed holds when the repository whose text expr names has a home elsewhere. A deleted repository has no row.
-func homed(expr string) string { return HomeOf(expr) + ` IS NOT NULL` }
+// ClosedWithoutGuards is the constraint of repos that refuses guards of a closed repository, also from a release that does
+// not know one.
+const ClosedWithoutGuards = "closed_without_guards"
+
+// homed holds when the repository whose text expr names has a home elsewhere that this server reads. A deleted repository
+// has no row, and a closed one does not follow its home.
+func homed(expr string) string {
+	return `EXISTS (SELECT 1 FROM repos WHERE path = substr(` + expr + `, 8) AND 'native:' || path = ` + expr + ` AND home IS NOT NULL AND home_kid IS NULL)`
+}
 
 // RepoColumns are the columns of a repository in the order that the backends scan them.
 const RepoColumns = `path, name, owner, created_at, COALESCE(home, ''), COALESCE(home_guards, '')`

@@ -38,7 +38,7 @@ func seedMoved(t *testing.T, s meta.Store) meta.Ref {
 
 func startMove(t *testing.T, s meta.Store) {
 	t.Helper()
-	m, err := s.StartMove(ctx, movedText, "east")
+	m, err := s.StartMove(ctx, movedText, "east", "")
 	if err != nil || m.Home != "east" || m.StartedAt.IsZero() || !m.HoldUntil.IsZero() {
 		t.Fatalf("start = %+v, %v", m, err)
 	}
@@ -77,17 +77,17 @@ func moveHolds(t *testing.T, s meta.Store) {
 
 func moveHoldRules(t *testing.T, s meta.Store) {
 	is(t, s.HoldMove(ctx, movedText, "run", time.Hour), meta.ErrNotFound)
-	_, err := s.StartMove(ctx, movedText, "east")
+	_, err := s.StartMove(ctx, movedText, "east", "")
 	is(t, err, meta.ErrNotFound)
 	seedMoved(t, s)
 	is(t, s.HoldMove(ctx, movedText, "run", time.Hour), meta.ErrNotFound)
 	startMove(t, s)
 	startMove(t, s)
-	_, err = s.StartMove(ctx, movedText, "west")
+	_, err = s.StartMove(ctx, movedText, "west", "")
 	is(t, err, meta.ErrMoveDiffers)
 	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
 	is(t, s.HoldMove(ctx, movedText, "other", time.Hour), meta.ErrHoldLost)
-	if m, err := s.StartMove(ctx, movedText, "east"); err != nil || m.HoldUntil.IsZero() {
+	if m, err := s.StartMove(ctx, movedText, "east", ""); err != nil || m.HoldUntil.IsZero() {
 		t.Errorf("a held move = %+v, %v", m, err)
 	}
 	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
@@ -296,7 +296,7 @@ func moveSwitches(t *testing.T, s meta.Store) {
 	w.Home = "west"
 	for name, err := range map[string]error{
 		"switch":  s.SwitchHome(ctx, w, e),
-		"start":   func() error { _, err := s.StartMove(ctx, movedText, "east"); return err }(),
+		"start":   func() error { _, err := s.StartMove(ctx, movedText, "east", ""); return err }(),
 		"hold":    s.HoldMove(ctx, movedText, "run", time.Hour),
 		"abandon": s.AbandonMove(ctx, movedText, stepOf("a")),
 		"write":   func() error { _, err := s.MergeRef(ctx, movedText, "new", 0, commitA); return err }(),
@@ -322,7 +322,7 @@ func moveEnds(t *testing.T, s meta.Store) {
 	w, e := switchOf(t, s)
 	_, err = s.DeleteRepo(ctx, movedPath, movedText, t0)
 	ok(t, err)
-	_, err = s.StartMove(ctx, movedText, "east")
+	_, err = s.StartMove(ctx, movedText, "east", "")
 	is(t, err, meta.ErrRepoDeleted)
 	is(t, s.HoldMove(ctx, movedText, "run", time.Hour), meta.ErrRepoDeleted)
 	is(t, s.SwitchHome(ctx, w, e), meta.ErrRepoDeleted)

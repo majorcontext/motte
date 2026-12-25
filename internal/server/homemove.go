@@ -144,7 +144,7 @@ func (s *Server) startHomeMove(w http.ResponseWriter, r *http.Request, _ call) e
 	if s.homes.byName[req.Home] == nil {
 		return errBody
 	}
-	m, err := s.index.StartMove(r.Context(), repos.Text(r.PathValue("path")), req.Home)
+	m, err := s.index.StartMove(r.Context(), repos.Text(r.PathValue("path")), req.Home, "")
 	if err != nil {
 		return err
 	}

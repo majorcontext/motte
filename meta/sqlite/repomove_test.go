@@ -25,7 +25,7 @@ func TestASwitchSeesAWriteOfAServerWhoseClockIsAhead(t *testing.T) {
 	const repo = "native:ahead"
 	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	err = s.CreateRepo(ctx, meta.Repo{Path: "ahead", Name: "n", Owner: "o1"}, repo, a)
-	_, startErr := s.StartMove(ctx, repo, "east")
+	_, startErr := s.StartMove(ctx, repo, "east", "")
 	main, refErr := s.Ref(ctx, repo, "main")
 	if err := errors.Join(err, startErr, refErr, s.HoldMove(ctx, repo, "run", time.Hour)); err != nil {
 		t.Fatal(err)

@@ -23,7 +23,7 @@ func (e *HomeRefConflict) Error() string {
 // methods take the repository text, and answer ErrNotFound for a repository with no home elsewhere and ErrRepoDeleted
 // for a deleted one.
 type HomeRefStore interface {
-	// SetHomeGuards replaces the guards of repo and stores e in the same unit.
+	// SetHomeGuards replaces the guards of repo and stores e in the same unit. ErrHomeClosed for a closed repository.
 	SetHomeGuards(ctx context.Context, repo string, g HomeGuards, e AuditEntry) error
 	// HomeRefs returns the accepted commit of each ref of repo that has one, by name. It is empty for an unknown repo.
 	HomeRefs(ctx context.Context, repo string) (map[string]string, error)

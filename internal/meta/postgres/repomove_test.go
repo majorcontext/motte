@@ -1,9 +1,14 @@
 package postgres_test
 
 import (
+	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.majorcontext.com/motte/internal/meta/postgres"
 	"go.majorcontext.com/motte/internal/pgtest"
@@ -17,7 +22,7 @@ func TestASwitchSeesAWriteThatCommitsAfterAHigherGeneration(t *testing.T) {
 	s := &postgres.Store{Pool: pgtest.Pool(t, "")}
 	const repo = "native:late_repo"
 	ctx := newRaceRepo(t, s, "late_repo")
-	if _, err := s.StartMove(ctx, repo, "east"); err != nil {
+	if _, err := s.StartMove(ctx, repo, "east", ""); err != nil {
 		t.Fatal(err)
 	}
 	late, err := s.Pool.Begin(ctx)
@@ -62,5 +67,88 @@ func TestASwitchSeesAWriteThatCommitsAfterAHigherGeneration(t *testing.T) {
 	w.Refs = now
 	if err := s.SwitchHome(ctx, w, meta.AuditEntry{ID: "e1", Repo: repo}); err != nil {
 		t.Error(err)
+	}
+}
+
+// TestACloseLooksAtTheClockAfterItsLastWait covers a close that begins in the hold and gets the lock after its end, when
+// people can write again.
+func TestACloseLooksAtTheClockAfterItsLastWait(t *testing.T) {
+	t.Parallel()
+	s := &postgres.Store{Pool: pgtest.Pool(t, "")}
+	const repo = "native:late_repo"
+	ctx := newRaceRepo(t, s, "late_repo")
+	_, err := s.StartMove(ctx, repo, "west", "sk_west")
+	refs, refErr := s.Refs(ctx, repo)
+	if err := errors.Join(err, refErr, s.HoldMove(ctx, repo, "run", time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	late, err := s.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = late.Rollback(ctx) }()
+	if _, err := late.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtextextended('motte-repo:late_repo', 0))`); err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() {
+		closed <- s.CloseHome(ctx, meta.HomeClose{Repo: repo, Kid: "sk_west", Token: "run", Refs: refs}, meta.AuditEntry{ID: "e1", Repo: repo})
+	}()
+	doneOrBlocked(ctx, t, s, closed)
+	if _, err := s.Pool.Exec(ctx, `UPDATE repo_moves SET hold_until = clock_timestamp()`); err != nil {
+		t.Fatal(err)
+	}
+	if err := late.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closed; !errors.Is(err, meta.ErrHoldLost) {
+		t.Errorf("a close after the end of the hold = %v, want ErrHoldLost", err)
+	}
+}
+
+type beforeQuery func(sql string)
+
+func (f beforeQuery) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	f(q.SQL)
+	return ctx
+}
+
+func (beforeQuery) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// TestADeleteBesideTheLastListLosesNoRule covers a delete and a purge just before the last read of the rules. An empty
+// answer would open the repository with no protected branch.
+func TestADeleteBesideTheLastListLosesNoRule(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.Pool(t, "")
+	s := &postgres.Store{Pool: pool}
+	const path, repo = "gone_repo", "native:gone_repo"
+	ctx := newRaceRepo(t, s, path)
+	later := time.Now().Add(time.Hour)
+	_, err := s.StartMove(ctx, repo, "west", "sk_west")
+	refs, refErr := s.Refs(ctx, repo)
+	if err := errors.Join(err, refErr, s.SetProtectedRefs(ctx, repo, []string{"main"}, later), s.HoldMove(ctx, repo, "run", time.Hour),
+		s.CloseHome(ctx, meta.HomeClose{Repo: repo, Kid: "sk_west", Token: "run", Refs: refs}, meta.AuditEntry{ID: "e1", Repo: repo})); err != nil {
+		t.Fatal(err)
+	}
+	cfg, reads := pool.Config(), 0
+	cfg.ConnConfig.Tracer = beforeQuery(func(sql string) {
+		if !strings.Contains(sql, "protected_refs") {
+			return
+		}
+		if reads++; reads == 2 {
+			_, err := s.DeleteRepo(ctx, path, repo, later)
+			_, purgeErr := s.PurgeRepo(ctx, repo, 100, "")
+			if err := errors.Join(err, purgeErr); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	watched, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watched.Close()
+	if got, err := (&postgres.Store{Pool: watched}).ClosedHome(ctx, repo, "sk_west"); !errors.Is(err, meta.ErrRepoDeleted) || reads != 2 {
+		t.Errorf("last list beside a delete = %+v, %v after %d reads of the rules, want ErrRepoDeleted after 2", got, err, reads)
 	}
 }

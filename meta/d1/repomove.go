@@ -15,15 +15,15 @@ import (
 // maxSwitchBytes keeps the ref list of a switch under the 2,000,000 bytes that D1 allows for one bound value.
 const maxSwitchBytes = 1_900_000
 
-func (s *Store) StartMove(ctx context.Context, repo, home string) (meta.RepoMove, error) {
-	if _, err := s.write(ctx, "start move", Q(sqlcore.StartMove, repo, home, micros())); err != nil {
+func (s *Store) StartMove(ctx context.Context, repo, home, kid string) (meta.RepoMove, error) {
+	if _, err := s.write(ctx, "start move", Q(sqlcore.StartMove, repo, home, micros(), kid)); err != nil {
 		return meta.RepoMove{}, err
 	}
 	if err := s.refsRefused(ctx, repo, ""); err != nil {
 		return meta.RepoMove{}, err
 	}
 	m, err := s.move(ctx, repo)
-	if err == nil && m.Home != home {
+	if err == nil && (m.Home != home || m.Kid != kid) {
 		return meta.RepoMove{}, meta.ErrMoveDiffers
 	}
 	return m, err
@@ -40,13 +40,13 @@ func (s *Store) Move(ctx context.Context, repo string) (meta.RepoMove, error) {
 }
 
 func (s *Store) move(ctx context.Context, repo string) (meta.RepoMove, error) {
-	var home string
+	var home, kid string
 	var started, held, step int64
-	err := s.readOne(ctx, "read move", []any{&home, &started, &held, &step}, sqlcore.ReadMove, repo)
+	err := s.readOne(ctx, "read move", []any{&home, &kid, &started, &held, &step}, sqlcore.ReadMove, repo)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.RepoMove{}, meta.ErrNotFound
 	}
-	return sqlcore.MoveOf(home, started, held, step), err
+	return sqlcore.MoveOf(home, kid, started, held, step), err
 }
 
 func (s *Store) HoldMove(ctx context.Context, repo, token string, d time.Duration) error {
@@ -131,12 +131,7 @@ func (s *Store) lastOfStep(ctx context.Context, op, repo string, stmts []Stmt) e
 
 func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditEntry) error {
 	now := micros()
-	var stmts []Stmt
-	for _, st := range sqlcore.SwitchStmts(w, e, now) {
-		stmts = append(stmts, Q(st.SQL, st.Args...))
-	}
-	res, err := s.write(ctx, "switch home", stmts...)
-	if err != nil || res[0].Changes > 0 {
+	if done, err := s.unit(ctx, "switch home", 0, sqlcore.SwitchStmts(w, e, now)); err != nil || done {
 		return err
 	}
 	var deleted, step, held, idle bool

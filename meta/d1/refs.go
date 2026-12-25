@@ -175,7 +175,7 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 // of a leader, alone.
 func dropLandMeta(where string, args ...any) []Stmt {
 	var out []Stmt
-	for _, table := range append([]string{"land_log", "land_heads", "land_leases"}, sqlcore.PositionTables...) {
+	for _, table := range sqlcore.RefTables {
 		out = append(out, Q(`DELETE FROM `+table+` WHERE `+where, args...))
 	}
 	return out

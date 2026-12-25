@@ -1,0 +1,319 @@
+package metatest
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+
+	"go.majorcontext.com/motte/meta"
+)
+
+var returnCases = []struct {
+	name string
+	fn   func(*testing.T, meta.Store)
+}{
+	{"a close needs the move of the key, the hold, no open land and the same refs", closeRefuses},
+	{"a closed repo takes no write and shows its last refs to one key", closeCloses},
+	{"an open needs the home that it takes the place of", openRefuses},
+	{"an open takes the refs and the rules of the home once", openOpens},
+}
+
+const kidWest, kidOther = "sk_west", "sk_other"
+
+func returnAudit(result string) meta.AuditEntry {
+	return meta.RepoAudit(meta.HomeMoveRoute, result, movedText, "", homeActor)
+}
+
+func closeOf(t *testing.T, s meta.Store) meta.HomeClose {
+	t.Helper()
+	refs, err := s.Refs(ctx, movedText)
+	ok(t, err)
+	return meta.HomeClose{Repo: movedText, Kid: kidWest, Token: "run", Refs: refs}
+}
+
+func closeRefuses(t *testing.T, s meta.Store) {
+	is(t, s.CloseHome(ctx, meta.HomeClose{Repo: movedText, Kid: kidWest, Token: "run"}, returnAudit(meta.HomeClosed)), meta.ErrNotFound)
+	seedMoved(t, s)
+	refused := func(change func(*meta.HomeClose), want error) {
+		t.Helper()
+		c := closeOf(t, s)
+		change(&c)
+		is(t, s.CloseHome(ctx, c, returnAudit(meta.HomeClosed)), want)
+	}
+	same := func(*meta.HomeClose) {}
+	refused(same, meta.ErrNotFound)
+	startMove(t, s)
+	takeStep(t, s)
+	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
+	refused(same, meta.ErrMoveDiffers)
+	refused(func(c *meta.HomeClose) { c.Kid = "" }, meta.ErrMoveDiffers)
+	_, err := s.StartMove(ctx, movedText, "east", kidWest)
+	is(t, err, meta.ErrMoveDiffers)
+	ok(t, s.AbandonMove(ctx, movedText, stepOf("a")))
+	m, err := s.StartMove(ctx, movedText, "west", kidWest)
+	if err != nil || m.Kid != kidWest || m.Home != "west" {
+		t.Fatalf("move back = %+v, %v", m, err)
+	}
+	_, err = s.StartMove(ctx, movedText, "west", kidOther)
+	is(t, err, meta.ErrMoveDiffers)
+	refused(same, meta.ErrHoldLost)
+	_, err = s.EnqueueLand(ctx, meta.LandRequest{ID: "l1", Repo: movedText, Ref: "main", Base: commitA, Head: commitB, Kind: meta.WriterMerge}, t0)
+	ok(t, err)
+	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
+	refused(func(c *meta.HomeClose) { c.Kid = kidOther }, meta.ErrMoveDiffers)
+	refused(func(c *meta.HomeClose) { c.Token = "other" }, meta.ErrHoldLost)
+	refused(same, meta.ErrLandsOpen)
+	ok(t, acquire(s, movedText, "main", "leader", t0, t0.Add(lease)))
+	early := closeOf(t, s)
+	_, err = s.LandRef(ctx, meta.LandMove{Repo: movedText, Ref: "main", Old: commitA, New: commitB, Kind: meta.WriterMerge, Results: []meta.LandDone{{ID: "l1", Result: "{}", Landed: true}}}, "leader", t0)
+	ok(t, err)
+	is(t, s.CloseHome(ctx, early, returnAudit(meta.HomeClosed)), meta.ErrRefsMoved)
+	refused(func(c *meta.HomeClose) { c.Refs = nil }, meta.ErrRefsMoved)
+	refused(func(c *meta.HomeClose) { c.Refs = append(c.Refs, meta.Ref{Name: "x", Commit: commitA, Generation: 1}) }, meta.ErrRefsMoved)
+	ok(t, s.HoldMove(ctx, movedText, "run", 0))
+	refused(same, meta.ErrHoldLost)
+	w, e := switchOf(t, s)
+	w.Home = "west"
+	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
+	takeStep(t, s)
+	is(t, s.SwitchHome(ctx, w, e), meta.ErrHoldLost)
+	if r, err := s.Repo(ctx, movedPath); err != nil || r.Home != "" {
+		t.Errorf("repo after the refused closes = %+v, %v", r, err)
+	}
+	wantRepoAudit(t, s)
+}
+
+func closeCloses(t *testing.T, s meta.Store) {
+	main := seedMoved(t, s)
+	gone, err := s.MergeRef(ctx, movedText, "gone", 0, commitB)
+	ok(t, err)
+	ok(t, s.MergeDeleteRef(ctx, movedText, "gone", gone.Generation, meta.WriterMerge, nil))
+	ok(t, setRules(s, "main", "v<*"))
+	_, err = s.ClosedHome(ctx, movedText, kidWest)
+	is(t, err, meta.ErrHomeHere)
+	is(t, s.RekeyClosed(ctx, movedText, kidWest, kidOther, returnAudit(meta.HomeRekeyed)), meta.ErrHomeHere)
+	_, err = s.StartMove(ctx, movedText, "west", kidWest)
+	ok(t, err)
+	takeStep(t, s)
+	ok(t, s.PutMovedRefs(ctx, movedText, stepOf("a"), []meta.MovedRef{{Name: "main", Commit: commitA}}))
+	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
+	c := closeOf(t, s)
+	ok(t, s.CloseHome(ctx, c, returnAudit(meta.HomeClosed)))
+	ok(t, s.CloseHome(ctx, c, returnAudit(meta.HomeClosed)))
+	if left, err := s.MovedRefs(ctx, movedText); err != nil || len(left) != 0 {
+		t.Errorf("refs of the move after the close = %+v, %v", left, err)
+	}
+	var elsewhere *meta.HomeElsewhere
+	west := func(name string, err error) {
+		t.Helper()
+		if !errors.As(err, &elsewhere) || elsewhere.Home != "west" {
+			t.Errorf("%s = %v, want HomeElsewhere of west", name, err)
+		}
+	}
+	for name, fn := range everyRefWrite(s, movedText, main.Generation) {
+		west(name, fn())
+	}
+	_, err = s.StartMove(ctx, movedText, "west", kidWest)
+	west("start", err)
+	west("hold", s.HoldMove(ctx, movedText, "run", time.Hour))
+	other := c
+	other.Kid = kidOther
+	west("a close for another key", s.CloseHome(ctx, other, returnAudit(meta.HomeClosed)))
+	west("an open of a closed repo", s.OpenHome(ctx, meta.HomeOpen{Repo: movedText, Home: "west"}, returnAudit(meta.HomeOpened)))
+	is(t, s.SetHomeGuards(ctx, movedText, meta.HomeGuards{}, returnAudit("guards")), meta.ErrHomeClosed)
+	if r, err := s.Repo(ctx, movedPath); err != nil || r.Guards != nil {
+		t.Errorf("a closed repo with new guards = %+v, %v", r, err)
+	}
+	if n, err := s.AddHomeRefs(ctx, movedText, map[string]string{"main": commitA}); n != 0 {
+		t.Errorf("accepted commits of a closed repo = %d, %v", n, err)
+	}
+	last := func(kid string) {
+		t.Helper()
+		got, err := s.ClosedHome(ctx, movedText, kid)
+		if err != nil || got.Home != "west" || !slices.Equal(got.Refs, []meta.Ref{main}) || got.Generation < gone.Generation ||
+			!reflect.DeepEqual(got.Rules, meta.RefRules{Protected: []string{"main"}, Fixed: []string{"v<*"}}) {
+			t.Errorf("closed home = %+v, %v", got, err)
+		}
+	}
+	last(kidWest)
+	for _, kid := range []string{"", kidOther} {
+		_, err = s.ClosedHome(ctx, movedText, kid)
+		is(t, err, meta.ErrClosedToOther)
+	}
+	is(t, s.RekeyClosed(ctx, movedText, kidOther, kidOther, returnAudit(meta.HomeRekeyed)), meta.ErrClosedToOther)
+	ok(t, s.RekeyClosed(ctx, movedText, kidWest, kidOther, returnAudit(meta.HomeRekeyed)))
+	last(kidOther)
+	_, err = s.ClosedHome(ctx, movedText, kidWest)
+	is(t, err, meta.ErrClosedToOther)
+	row := movedText + " " + meta.HomeMoveRoute + "  "
+	wantRepoAudit(t, s, row+meta.HomeRekeyed, row+meta.HomeClosed, rulesSet)
+	_, err = s.DeleteRepo(ctx, movedPath, movedText, t0)
+	ok(t, err)
+	_, err = s.ClosedHome(ctx, movedText, kidOther)
+	is(t, err, meta.ErrRepoDeleted)
+	is(t, s.CloseHome(ctx, c, returnAudit(meta.HomeClosed)), meta.ErrRepoDeleted)
+}
+
+func openRefuses(t *testing.T, s meta.Store) {
+	o := meta.HomeOpen{Repo: movedText, Home: "east", Refs: []meta.Ref{{Name: "main", Commit: commitB}}}
+	refused := func(want error) {
+		t.Helper()
+		is(t, s.OpenHome(ctx, o, returnAudit(meta.HomeOpened)), want)
+	}
+	refused(meta.ErrNotFound)
+	opensAboveFirst(t, s)
+	main := seedMoved(t, s)
+	before := eventCount(t, s)
+	refused(meta.ErrHomeHere)
+	if r, err := s.Ref(ctx, movedText, "main"); err != nil || r != main {
+		t.Errorf("main after a refused open = %+v, %v, want %+v", r, err, main)
+	}
+	awayMoved(t, s)
+	_, err := s.ClosedHome(ctx, movedText, "")
+	is(t, err, meta.ErrClosedToOther)
+	o.Home = "west"
+	var elsewhere *meta.HomeElsewhere
+	if err := s.OpenHome(ctx, o, returnAudit(meta.HomeOpened)); !errors.As(err, &elsewhere) || elsewhere.Home != "east" {
+		t.Errorf("an open in place of another home = %v", err)
+	}
+	if n := eventCount(t, s); n != before {
+		t.Errorf("%d events after the refused opens, want %d", n, before)
+	}
+	o.Home = "east"
+	_, err = s.DeleteRepo(ctx, movedPath, movedText, t0)
+	ok(t, err)
+	refused(meta.ErrRepoDeleted)
+}
+
+// opensAboveFirst opens a repo of a server that gave no generation yet, whose home gave one.
+func opensAboveFirst(t *testing.T, s meta.Store) {
+	t.Helper()
+	ok(t, s.CreateRepo(ctx, meta.Repo{Path: homedPath, Name: "n", Owner: "o1", Home: "east"}, homedText, ""))
+	ok(t, s.OpenHome(ctx, meta.HomeOpen{Repo: homedText, Home: "east", Refs: []meta.Ref{{Name: "main", Commit: commitA, Generation: 1}}, Generation: 1}, returnAudit(meta.HomeOpened)))
+	if r, err := s.Ref(ctx, homedText, "main"); err != nil || r.Generation <= 1 {
+		t.Errorf("the first ref of a new server = %+v, %v, want a generation above 1", r, err)
+	}
+}
+
+// awayMoved switches the moved repo to the home east.
+func awayMoved(t *testing.T, s meta.Store) {
+	t.Helper()
+	startMove(t, s)
+	takeStep(t, s)
+	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
+	w, e := switchOf(t, s)
+	ok(t, s.SwitchHome(ctx, w, e))
+}
+
+func allEvents(t *testing.T, s meta.Store) (out []meta.Event) {
+	t.Helper()
+	for part := range meta.Partitions {
+		events, err := s.Events(ctx, part, 0, 1000)
+		ok(t, err)
+		for i, e := range events {
+			if e.Seq != int64(i+1) {
+				t.Errorf("event %d of partition %d has the number %d", i+1, part, e.Seq)
+			}
+		}
+		out = append(out, events...)
+	}
+	return out
+}
+
+func openOpens(t *testing.T, s meta.Store) {
+	seedMoved(t, s)
+	put := func(name, commit string) meta.Ref {
+		t.Helper()
+		r, err := s.MergeRef(ctx, movedText, name, 0, commit)
+		ok(t, err)
+		return r
+	}
+	put("same", commitA)
+	gone, kept := put("gone", commitB), put("up/main", commitA)
+	ok(t, setRules(s, "main", "old"))
+	for _, ref := range []string{"main", "gone"} {
+		ok(t, acquire(s, movedText, ref, "leader", t0, t0.Add(lease)))
+		_, err := s.AppendPositions(ctx, movedText, ref, "leader", t0, "", []string{commitA})
+		ok(t, err)
+	}
+	awayMoved(t, s)
+	before := len(allEvents(t, s))
+	given := []meta.Ref{{Name: "main", Commit: commitC, Generation: 7}, {Name: "same", Commit: commitA, Generation: 9}, {Name: "up/other", Commit: commitA, Generation: 3}}
+	const many = 1001
+	for i := range many {
+		given = append(given, meta.Ref{Name: fmt.Sprintf("n%04d", i), Commit: commitB, Generation: int64(i + 1)})
+	}
+	const floor = 5000
+	o := meta.HomeOpen{Repo: movedText, Home: "east", Keep: "up/", Refs: given, Rules: meta.RefRules{Protected: []string{"main"}, Fixed: []string{"v<*"}}, Generation: floor}
+	ok(t, s.OpenHome(ctx, o, returnAudit(meta.HomeOpened+" east")))
+	check := func() {
+		t.Helper()
+		refs, err := s.Refs(ctx, movedText)
+		ok(t, err)
+		want, stored, seen := map[string]string{kept.Name: kept.Commit}, map[string]meta.Ref{}, map[int64]bool{}
+		for _, r := range given {
+			if r.Name != "up/other" {
+				want[r.Name] = r.Commit
+			}
+		}
+		if len(refs) != len(want) {
+			t.Errorf("%d refs, want %d", len(refs), len(want))
+		}
+		for _, r := range refs {
+			if r.Commit != want[r.Name] || seen[r.Generation] || (r.Generation > floor) == (r.Name == kept.Name) {
+				t.Fatalf("ref = %+v, want the commit %s and its own generation above %d", r, want[r.Name], floor)
+			}
+			stored[r.Name], seen[r.Generation] = r, true
+		}
+		if stored[kept.Name] != kept {
+			t.Errorf("kept ref = %+v, want %+v", stored[kept.Name], kept)
+		}
+		byRef := map[string]meta.Event{}
+		events := allEvents(t, s)
+		for _, e := range events {
+			if e.Kind == meta.WriterOperator {
+				byRef[e.Ref] = e
+			}
+		}
+		if len(events) != before+many+2 || len(byRef) != many+2 {
+			t.Errorf("%d new events for %d refs, want %d", len(events)-before, len(byRef), many+2)
+		}
+		for name, w := range map[string]meta.Event{
+			"main":  {Old: commitA, New: commitC, Generation: stored["main"].Generation},
+			"n0000": {New: commitB, Generation: stored["n0000"].Generation},
+			"n1000": {New: commitB, Generation: stored["n1000"].Generation},
+			"gone":  {Old: commitB, Generation: gone.Generation},
+		} {
+			if e := byRef[name]; e.Old != w.Old || e.New != w.New || e.Generation != w.Generation || e.At.IsZero() {
+				t.Errorf("event of %s = %+v, want %+v", name, e, w)
+			}
+		}
+	}
+	check()
+	is(t, s.OpenHome(ctx, o, returnAudit(meta.HomeOpened+" east")), meta.ErrHomeHere)
+	check()
+	if r, err := s.Repo(ctx, movedPath); err != nil || r.Home != "" || r.Guards != nil {
+		t.Errorf("repo after the open = %+v, %v", r, err)
+	}
+	if rules, err := s.RefRules(ctx, movedText); err != nil || !reflect.DeepEqual(rules, o.Rules) {
+		t.Errorf("rules after the open = %+v, %v", rules, err)
+	}
+	wantHomeRefs(t, s, movedText, map[string]string{})
+	for ref, want := range map[string]int64{"main": 1, "gone": 0} {
+		if top, err := s.PositionTop(ctx, movedText, ref); err != nil || top.N != want {
+			t.Errorf("top position of %s = %+v, %v, want %d", ref, top, err, want)
+		}
+	}
+	row := movedText + " " + meta.HomeMoveRoute + "  "
+	wantRepoAudit(t, s, row+"back from east", row+"moved east", rulesSet)
+	main, err := s.Ref(ctx, movedText, "main")
+	ok(t, err)
+	next, err := s.MergeRef(ctx, movedText, "new", 0, commitA)
+	ok(t, err)
+	if next.Generation <= main.Generation {
+		t.Errorf("the next generation is %d after %d", next.Generation, main.Generation)
+	}
+}

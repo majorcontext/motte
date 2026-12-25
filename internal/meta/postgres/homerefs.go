@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"go.majorcontext.com/motte/internal/meta/sqlcore"
 	"go.majorcontext.com/motte/meta"
@@ -16,6 +17,9 @@ import (
 func (s *Store) SetHomeGuards(ctx context.Context, repo string, g meta.HomeGuards, e meta.AuditEntry) error {
 	return homeErr("set home guards", s.fenced(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE repos SET home_guards = $2 WHERE 'native:' || path = $1 AND path = substr($1, 8) AND home IS NOT NULL`, repo, sqlcore.EncodeGuards(&g))
+		if pgErr := (*pgconn.PgError)(nil); errors.As(err, &pgErr) && pgErr.ConstraintName == sqlcore.ClosedWithoutGuards {
+			return meta.ErrHomeClosed
+		}
 		if err != nil {
 			return err
 		}
@@ -70,7 +74,7 @@ func (s *Store) AddHomeRefs(ctx context.Context, repo string, commits map[string
 // homed returns the stored guards of a repository with a home elsewhere. Its lock keeps a change of the guards out until
 // the end of tx, so no move under the old guards commits after the change.
 func homed(ctx context.Context, tx pgx.Tx, repo string) (guards string, err error) {
-	err = tx.QueryRow(ctx, `SELECT COALESCE(home_guards, '') FROM repos WHERE path = substr($1, 8) AND 'native:' || path = $1 AND home IS NOT NULL FOR SHARE`, repo).Scan(&guards)
+	err = tx.QueryRow(ctx, `SELECT COALESCE(home_guards, '') FROM repos WHERE path = substr($1, 8) AND 'native:' || path = $1 AND home IS NOT NULL AND home_kid IS NULL FOR SHARE`, repo).Scan(&guards)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = meta.ErrNotFound
 	}
@@ -103,7 +107,7 @@ func (s *Store) MoveHomeRef(ctx context.Context, repo, name, old, commit string,
 
 func homeErr(op string, err error) error {
 	var conflict *meta.HomeRefConflict
-	if errors.Is(err, meta.ErrNotFound) || errors.As(err, &conflict) {
+	if errors.Is(err, meta.ErrNotFound) || errors.Is(err, meta.ErrHomeClosed) || errors.As(err, &conflict) {
 		return err
 	}
 	return opErr(op, err)

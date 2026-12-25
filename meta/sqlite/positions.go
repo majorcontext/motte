@@ -152,7 +152,7 @@ func (s *Store) MergeRefNumbered(ctx context.Context, repo, name string, expect 
 
 // dropLandMeta removes the land log, head and lease of a deleted ref in the transaction of the delete.
 func dropLandMeta(ctx context.Context, tx *sql.Tx, repo, name string) error {
-	for _, table := range append([]string{"land_log", "land_heads", "land_leases"}, sqlcore.PositionTables...) {
+	for _, table := range sqlcore.RefTables {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE repo = ? AND ref = ?`, repo, name); err != nil {
 			return err
 		}

@@ -12,15 +12,15 @@ import (
 	"go.majorcontext.com/motte/meta"
 )
 
-func (s *Store) StartMove(ctx context.Context, repo, home string) (meta.RepoMove, error) {
-	if _, err := s.db.ExecContext(ctx, sqlcore.StartMove, repo, home, micros()); err != nil {
+func (s *Store) StartMove(ctx context.Context, repo, home, kid string) (meta.RepoMove, error) {
+	if _, err := s.db.ExecContext(ctx, sqlcore.StartMove, repo, home, micros(), kid); err != nil {
 		return meta.RepoMove{}, fmt.Errorf("sqlite: start move: %w", err)
 	}
 	if err := s.refsRefused(ctx, repo, ""); err != nil {
 		return meta.RepoMove{}, err
 	}
 	m, err := s.move(ctx, repo)
-	if err == nil && m.Home != home {
+	if err == nil && (m.Home != home || m.Kid != kid) {
 		return meta.RepoMove{}, meta.ErrMoveDiffers
 	}
 	return m, err
@@ -37,16 +37,16 @@ func (s *Store) Move(ctx context.Context, repo string) (meta.RepoMove, error) {
 }
 
 func (s *Store) move(ctx context.Context, repo string) (meta.RepoMove, error) {
-	var home string
+	var home, kid string
 	var started, held, step int64
-	err := s.db.QueryRowContext(ctx, sqlcore.ReadMove, repo).Scan(&home, &started, &held, &step)
+	err := s.db.QueryRowContext(ctx, sqlcore.ReadMove, repo).Scan(&home, &kid, &started, &held, &step)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.RepoMove{}, meta.ErrNotFound
 	}
 	if err != nil {
 		return meta.RepoMove{}, fmt.Errorf("sqlite: read move: %w", err)
 	}
-	return sqlcore.MoveOf(home, started, held, step), nil
+	return sqlcore.MoveOf(home, kid, started, held, step), nil
 }
 
 func (s *Store) HoldMove(ctx context.Context, repo, token string, d time.Duration) error {
@@ -133,23 +133,8 @@ func (s *Store) lastOfStep(ctx context.Context, op, repo string, step meta.MoveS
 
 func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditEntry) error {
 	now := micros()
-	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		for i, st := range sqlcore.SwitchStmts(w, e, now) {
-			res, err := tx.ExecContext(ctx, st.SQL, st.Args...)
-			if err != nil {
-				return err
-			}
-			if n, err := res.RowsAffected(); err != nil || i == 0 && n == 0 {
-				return errors.Join(err, sql.ErrNoRows)
-			}
-		}
-		return nil
-	})
-	if err == nil {
-		return nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("sqlite: switch home: %w", err)
+	if done, err := s.unit(ctx, "switch home", 0, sqlcore.SwitchStmts(w, e, now)); err != nil || done {
+		return err
 	}
 	var deleted, step, held, idle bool
 	var home string

@@ -613,7 +613,7 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 
 // dropLandMeta removes the land log, head and lease of a deleted ref in the transaction of the delete.
 func dropLandMeta(ctx context.Context, tx pgx.Tx, repo, name string) error {
-	for _, table := range []string{"land_log", "land_heads", "land_leases", "commit_positions", "commit_positions_stage", "position_branches"} {
+	for _, table := range sqlcore.RefTables {
 		if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE repo = $1 AND ref = $2`, repo, name); err != nil {
 			return err
 		}
