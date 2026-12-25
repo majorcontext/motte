@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - jj/**
-      - charts/motte-vfsd/values.yaml
+      - charts/motte-vfsd/**
       - '**/*.go'
       - '**/*.sql'
       - go.mod
@@ -23,6 +23,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plugin-roll:
+    name: motte-vfsd-roll on the DaemonSet controller
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      KUBE_VERSION: v1.34.1
+      ENVTEST_SHA256: c8500090806ed5ce4064eeeb2a5666476a5168c1f4ff0eadd54fe59b22c4baa7
+      KCM_SHA256: 91b7aa8c599f93515f347d3ee7fb12229a40db0ca02da3e7c5dc96fbca3ad2f3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: kubebin
+        with:
+          path: ~/kube-bin
+          key: kube-${{ runner.os }}-${{ runner.arch }}-${{ env.KUBE_VERSION }}-${{ env.ENVTEST_SHA256 }}-${{ env.KCM_SHA256 }}
+      - name: Download the DaemonSet controller and its API server
+        if: steps.kubebin.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/kube-bin"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/envtest.tar.gz" "https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-$KUBE_VERSION/envtest-$KUBE_VERSION-linux-amd64.tar.gz"
+          curl -fsSL --retry 5 -o "$HOME/kube-bin/kube-controller-manager" "https://dl.k8s.io/release/$KUBE_VERSION/bin/linux/amd64/kube-controller-manager"
+          echo "$ENVTEST_SHA256  $RUNNER_TEMP/envtest.tar.gz" | sha256sum -c -
+          echo "$KCM_SHA256  $HOME/kube-bin/kube-controller-manager" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/envtest.tar.gz" -C "$HOME/kube-bin" --strip-components=2
+          chmod +x "$HOME/kube-bin/kube-controller-manager"
+      - run: go build -o "$RUNNER_TEMP/testtime" go.majorcontext.com/tools/cmd/testtime
+      - name: Move nodes between the two DaemonSets of the chart
+        env:
+          MOTTE_TEST_REQUIRE_COMPAT: 1
+          GORACE: atexit_sleep_ms=0
+        run: |
+          set -o pipefail
+          MOTTE_TEST_KUBE_BIN="$HOME/kube-bin" go test -race -count=1 -timeout 5m -json ./cmd/motte-vfsd-roll | "$RUNNER_TEMP/testtime" -title 'Two colours' -job compat
+
   jj-previous-plugin:
     name: jj over the plugin of the previous release
     runs-on: ubuntu-latest

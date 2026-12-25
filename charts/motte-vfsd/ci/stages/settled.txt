@@ -1,16 +1,15 @@
-all	NOT READY for settled: 15 nodes seen, 16 wanted; 5 of 16 pods have the current template; 1 pods wait for the scheduler, so their nodes are not known; 5 nodes not ready
+all	NOT READY for settled: 14 nodes seen, 15 wanted; 5 of 15 pods have the current template; 1 pods wait for the scheduler, so their nodes are not known; 5 nodes not ready
 back-too-early	ready
 no-plugin	NOT READY: 0 plugin pods
 no-registrar	ready
 node-not-ready	NOT READY: the node is not ready
 old-release	ready
 old-standalone	ready
-other-wire	ready
 plugin-ending	NOT READY: the plugin pod is ending
 plugin-not-ready	NOT READY: the plugin pod is not ready
 ready-for-back	ready
 ready-for-retire	ready
-ready-for-rolling	ready
+ready-for-settled	ready
 registrar-not-ready	ready
 sidecar-and-registrar-not-ready	ready
 two-plugins	NOT READY: 2 plugin pods

@@ -1,16 +1,15 @@
-all	NOT READY for back: 15 nodes seen, 16 wanted; the DaemonSet motte-vfsd-registrar is still there; 1 pods wait for the scheduler, so their nodes are not known; 14 nodes not ready
+all	NOT READY for back: 14 nodes seen, 15 wanted; the DaemonSet motte-vfsd-registrar is still there; 1 pods wait for the scheduler, so their nodes are not known; 13 nodes not ready
 back-too-early	NOT READY: the plugin pod is not newer than the end of the last standalone registrar: replace it
 no-plugin	NOT READY: 0 plugin pods; a standalone registrar
 no-registrar	NOT READY: the plugin pod has no registrar: replace it
 node-not-ready	NOT READY: the node is not ready; the plugin pod has no registrar: replace it; a standalone registrar
 old-release	NOT READY: the plugin pod is not newer than the end of the last standalone registrar: replace it; a standalone registrar
 old-standalone	NOT READY: the plugin pod is not newer than the end of the last standalone registrar: replace it; a standalone registrar
-other-wire	NOT READY: the plugin pod has no registrar: replace it; a standalone registrar
 plugin-ending	NOT READY: the plugin pod is ending; the plugin pod has no registrar: replace it; a standalone registrar
 plugin-not-ready	NOT READY: the plugin pod is not ready; the plugin pod has no registrar: replace it; a standalone registrar
 ready-for-back	ready
 ready-for-retire	NOT READY: the plugin pod is not newer than the end of the last standalone registrar: replace it; a standalone registrar
-ready-for-rolling	NOT READY: the plugin pod has no registrar: replace it; a standalone registrar
+ready-for-settled	NOT READY: the plugin pod has no registrar: replace it; a standalone registrar
 registrar-not-ready	NOT READY: the plugin pod has no registrar: replace it; a standalone registrar
 sidecar-and-registrar-not-ready	NOT READY: the plugin pod is not newer than the end of the last standalone registrar: replace it; a standalone registrar
 two-plugins	NOT READY: 2 plugin pods; the plugin pod has no registrar: replace it; the plugin pod has no registrar: replace it; a standalone registrar

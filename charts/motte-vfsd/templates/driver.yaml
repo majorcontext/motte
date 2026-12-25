@@ -5,9 +5,10 @@
 {{- $serve := .Values.takeover.serve -}}
 {{- $sidecar := .Values.takeover.registrarSidecar -}}
 {{- $standalone := .Values.takeover.standaloneRegistrar -}}
-{{- $rolling := .Values.takeover.rollingUpdate -}}
 {{- if not (or $sidecar $standalone) }}{{ fail "takeover.registrarSidecar=false needs takeover.standaloneRegistrar: no node would have a registrar" }}{{ end -}}
-{{- if and $rolling (not (and $serve $standalone (not $sidecar))) }}{{ fail "takeover.rollingUpdate needs takeover.serve, takeover.standaloneRegistrar and takeover.registrarSidecar=false: the surge pod needs a handoff server to take over from, and a registrar on every node that is no sidecar" }}{{ end -}}
+{{- $colours := .Values.takeover.colours | default false -}}
+{{- if hasKey .Values.takeover "rollingUpdate" }}{{ fail "takeover.rollingUpdate was removed, so do not set it, not even to false: under RollingUpdate the DaemonSet controller could delete the plugin pod that serves the volumes of a node. Use takeover.colours and cmd/motte-vfsd-roll, and read docs/design/csi-takeover.md, Two colours, before you change an installation that has it on" }}{{ end -}}
+{{- if and $colours (not (and $serve $standalone (not $sidecar))) }}{{ fail "takeover.colours needs takeover.serve, takeover.standaloneRegistrar and takeover.registrarSidecar=false: the pod of the other colour needs a handoff server to take over from, and a registrar on every node that is no sidecar" }}{{ end -}}
 {{- $stateClean := trimSuffix "/" (.Values.stateDir | toString) -}}
 {{- if and .Values.takeover.serve (or (eq $stateClean "") (eq $stateClean "/run") (eq $stateClean "/var/run") (hasPrefix "/var/run/" $stateClean) (eq $stateClean "/run/motte-vfsd.ready")) }}{{ fail "stateDir may not be /, /run, /var/run or a path below /var/run, or the ready file: the ready file lies in the file system of the container, and a state volume over it would share it between the old and the new pod" }}{{ end -}}
 {{- range .Values.extraEnv }}{{ if eq .name "MOTTE_POD_UID" }}{{ fail "extraEnv may not set MOTTE_POD_UID: the chart sets it from the pod" }}{{ end }}{{ end -}}
@@ -23,23 +24,26 @@ spec:
   podInfoOnMount: true
   volumeLifecycleModes: [Ephemeral]
   fsGroupPolicy: None
+{{- range $colour := ternary (list "blue" "green") (list "") $colours }}
+{{- with $ }}
 ---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: motte-vfsd
+  name: motte-vfsd{{ if eq $colour "green" }}-green{{ end }}
   namespace: {{ .Release.Namespace }}
 spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: motte-vfsd
-  {{- if $rolling }}
-  # The new pod starts beside the old one and takes its volumes over, so the old pod ends only after the new pod is ready.
+      {{- if eq $colour "green" }}
+      motte.dev/colour: green
+      {{- end }}
+  {{- if $colours }}
+  # Only the node label motte.dev/plugin says which colour runs on a node, so neither the readiness of a pod nor a change
+  # of the template ends a plugin that serves.
   updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
+    type: OnDelete
   {{- else }}
   # A restart of the plugin ends the mounts that it serves, so a pod is replaced only when an operator deletes it.
   updateStrategy:
@@ -49,6 +53,9 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: motte-vfsd
+        {{- with $colour }}
+        motte.dev/colour: {{ . }}
+        {{- end }}
         {{- if $serve }}
         # The version of the takeover wire of this release: a plugin takes over only from one of the same version.
         motte.dev/takeover-wire: "102"
@@ -64,7 +71,7 @@ spec:
       {{- with .Values.runtimeClassName }}
       runtimeClassName: {{ . }}
       {{- end }}
-      {{- include "motte-vfsd.scheduling" . | nindent 6 }}
+      {{- include "motte-vfsd.scheduling" (dict "Values" .Values "colour" $colour) | nindent 6 }}
       {{- if $serve }}
       initContainers:
         - name: state-permission
@@ -133,7 +140,7 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 5
           {{- end }}
-          {{- if and $rolling .Values.takeover.livenessProbe.enabled }}
+          {{- if and $colours .Values.takeover.livenessProbe.enabled }}
           livenessProbe:
             exec:
               command:
@@ -208,3 +215,5 @@ spec:
               - key: {{ .Values.attachKeySecret.key }}
                 path: attach-key
         {{- end }}
+{{- end }}
+{{- end }}

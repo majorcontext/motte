@@ -1,16 +1,14 @@
 # Says for each node of the plugin whether it is ready for a stage of `takeover`, one line for a node and one for the
 # whole set; the exit status is 0 only when the set is ready (docs/design/csi-takeover.md, Stages).
 #
-# stages.sh runs it, because a pipe would hide a kubectl that failed. STAGE is rolling (before rollingUpdate goes on, and
-# before each release while it is on; $wire is the label motte.dev/takeover-wire of the release to roll out), settled
-# (before rollingUpdate goes off), retire (before the change that turns registrarSidecar on and standaloneRegistrar off)
-# or back (that change is complete; $since is a time at which no standalone pod was left).
+# stages.sh runs it, because a pipe would hide a kubectl that failed. STAGE is settled (before an installation leaves a
+# chart with rollingUpdate), retire (before the change that turns registrarSidecar on and standaloneRegistrar off) or back
+# (that change is complete; $since is a time at which no standalone pod was left).
 def ready: any(.status.conditions[]?; .type == "Ready" and .status == "True");
 def app($name): select(.kind == "Pod" and .metadata.labels["app.kubernetes.io/name"] == $name);
 def is($s): if $stage == $s then . else empty end;
-$ARGS.named.wire as $wire
-| if ($stage | IN("rolling", "settled", "retire", "back") | not) then error("stage is rolling, settled, retire or back")
-  elif $stage == "rolling" and ($wire // "") == "" then error("rolling needs the wire version")
+if $stage == "rolling" then error("the stage rolling was removed with takeover.rollingUpdate: cmd/motte-vfsd-roll checks each node before it moves it")
+  elif ($stage | IN("settled", "retire", "back") | not) then error("stage is settled, retire or back")
   elif $stage == "back" and ($ARGS.named.since // "") == "" then error("back needs the time at which no standalone pod was left") else . end
 | (if $stage == "back" then $ARGS.named.since | fromdateiso8601 else null end) as $since
 | [inputs] | if length == 1 and (.[0].items | type) == "array" then .[0].items else error("no list of objects") end
@@ -29,12 +27,9 @@ $ARGS.named.wire as $wire
           | (if .metadata.deletionTimestamp then "the plugin pod is ending" else empty end),
             (if ready then empty else "the plugin pod is not ready" end),
             (any(.spec.containers[]; .name == "registrar") as $sidecar
-              | (is("rolling") | if $sidecar then "the plugin pod has a registrar" else empty end),
-                (is("back") | if $sidecar | not then "the plugin pod has no registrar: replace it"
+              | (is("back") | if $sidecar | not then "the plugin pod has no registrar: replace it"
                   elif (.metadata.creationTimestamp | fromdateiso8601) > $since then empty
-                  else "the plugin pod is not newer than the end of the last standalone registrar: replace it" end)),
-            (is("rolling") | (.metadata.labels["motte.dev/takeover-wire"] // "none") as $w
-              | if $w == $wire then empty else "takeover wire \($w), not \($wire)" end)),
+                  else "the plugin pod is not newer than the end of the last standalone registrar: replace it" end))),
         (is("retire") | if all($r[]; .spec.containers[0].args[0] == "csi-registrar") then empty
           else "the standalone registrar is a node-driver-registrar, whose end unregisters the driver" end),
         (is("back") | if $r == [] then empty else "a standalone registrar" end),

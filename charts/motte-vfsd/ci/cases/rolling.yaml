@@ -1,5 +1,0 @@
-takeover:
-  serve: true
-  standaloneRegistrar: true
-  registrarSidecar: false
-  rollingUpdate: true

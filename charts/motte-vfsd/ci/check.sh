@@ -23,8 +23,11 @@ fails() {
   fi
 }
 fails 'registrarSidecar=false needs takeover.standaloneRegistrar' --set takeover.registrarSidecar=false
-fails 'takeover.rollingUpdate needs' --set takeover.rollingUpdate=true
-fails 'takeover.rollingUpdate needs' --set takeover.serve=true --set takeover.standaloneRegistrar=true --set takeover.rollingUpdate=true
+fails 'takeover.colours needs' --set takeover.colours=true
+fails 'takeover.colours needs' --set takeover.serve=true --set takeover.standaloneRegistrar=true --set takeover.colours=true
+fails 'takeover.colours needs' --set takeover.standaloneRegistrar=true --set takeover.registrarSidecar=false --set takeover.colours=true
+fails 'takeover.rollingUpdate was removed' --set takeover.rollingUpdate=true
+fails 'takeover.rollingUpdate was removed' -f ci/cases/colours.yaml --set takeover.rollingUpdate=false
 fails 'extraEnv may not set MOTTE_POD_UID' --set 'extraEnv[0].name=MOTTE_POD_UID' --set 'extraEnv[0].value=x'
 fails 'stateDir may not be /, /run' --set takeover.serve=true --set stateDir=/run
 fails 'stateDir may not be /, /run' --set takeover.serve=true --set stateDir=/
@@ -38,7 +41,7 @@ printf '#!/bin/sh\ncat "$LIST"\nexit "$CODE"\n' > "$tmp/kubectl"
 chmod +x "$tmp/kubectl"
 stages() { PATH=$tmp:$PATH ./stages.sh motte "$@" 2>&1; }
 export LIST CODE
-for stage in 'rolling 101' settled retire 'back 2020-01-02T00:00:00Z'; do
+for stage in settled retire 'back 2020-01-02T00:00:00Z'; do
   name=${stage%% *}
   golden=ci/stages/$name.txt
   LIST=ci/stages/nodes.json CODE=0
@@ -49,7 +52,7 @@ for stage in 'rolling 101' settled retire 'back 2020-01-02T00:00:00Z'; do
   elif ! printf '%s\n' "$out" | diff -u "$golden" -; then
     status=1
   fi
-  jq --arg n "ready-for-$(echo "$name" | sed s/settled/rolling/)" --arg stage "$name" '.items |= map(if .kind == "DaemonSet" then select(.metadata.name == "motte-vfsd" or $stage != "back") | .status |= (.desiredNumberScheduled = 1 | .updatedNumberScheduled = 1) else select(.metadata.name == $n or .spec.nodeName == $n) end)' "$LIST" > "$tmp/ready.json"
+  jq --arg n "ready-for-$name" --arg stage "$name" '.items |= map(if .kind == "DaemonSet" then select(.metadata.name == "motte-vfsd" or $stage != "back") | .status |= (.desiredNumberScheduled = 1 | .updatedNumberScheduled = 1) else select(.metadata.name == $n or .spec.nodeName == $n) end)' "$LIST" > "$tmp/ready.json"
   LIST=$tmp/ready.json
   # shellcheck disable=SC2086
   stages $stage >/dev/null || { echo "stages.sh refuses a set that is ready for $name" >&2; status=1; }
@@ -70,4 +73,8 @@ LIST=$tmp/ready.json
 for since in '' yesterday; do
   if stages back "$since" >/dev/null; then echo "stages.sh passed for back with the time '$since'" >&2; status=1; fi
 done
+if ! stages rolling 101 | grep -q 'the stage rolling was removed' || stages rolling 101 >/dev/null; then
+  echo "stages.sh must refuse the stage rolling by name" >&2
+  status=1
+fi
 exit $status

@@ -41,15 +41,14 @@ takeover:
   # has no csi-registrar, so set it to the image that the registrars run now in the change that sets such an image for the
   # plugin. Without it each node that joins and each registrar pod that is replaced has no registrar.
   registrarImage: ""
-  # rollingUpdate makes the DaemonSet update with maxSurge 1 and maxUnavailable 0. It fails the render without serve,
-  # standaloneRegistrar and registrarSidecar=false. Turn it on only when stages.sh says for EVERY node that it is ready
-  # for the stage rolling: the DaemonSet controller deletes an old pod that is not ready as soon as a new pod exists,
-  # also when the new pod could not take over, and that ends every mount of the node. The old pod turns not ready once
-  # its successor owns the name; that is expected.
-  # Turn it off only when stages.sh says that every node is ready for the stage settled: with OnDelete the controller
-  # keeps the older of two pods, which holds nothing after a takeover.
-  rollingUpdate: false
-  # livenessProbe adds the probe csi-live under rollingUpdate. It is off: a liveness kill ends every mount of the node, and
+  # colours runs the plugin as two DaemonSets of one template, motte-vfsd (blue) and motte-vfsd-green, both OnDelete. The
+  # node label motte.dev/plugin says which of them runs on a node: blue without the label or with blue, green with green, and
+  # two pods with both. cmd/motte-vfsd-roll moves one node at a time to a release. It needs serve, standaloneRegistrar and
+  # registrarSidecar=false. Turning it on touches no pod. NEVER remove the label from a node that
+  # has green: the controller then deletes the pod that serves, and every volume of the node is lost. Turn it off only when
+  # no node has the label green or both (docs/design/csi-takeover.md, Two colours).
+  colours: false
+  # livenessProbe adds the probe csi-live under colours. It is off: a liveness kill ends every mount of the node, and
   # the probe exists only for a plugin that a SIGSTOP stopped in every thread. Kubelet counts an exec that times out or
   # cannot start as a failure too, so a node that is starved of CPU or has a busy runtime can restart a healthy plugin
   # after failureThreshold periods in a row. Turn it on only after the probe has run in production.

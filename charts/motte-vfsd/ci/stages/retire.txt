@@ -1,16 +1,15 @@
-all	NOT READY for retire: 15 nodes seen, 16 wanted; 1 pods wait for the scheduler, so their nodes are not known; 11 nodes not ready
+all	NOT READY for retire: 14 nodes seen, 15 wanted; 1 pods wait for the scheduler, so their nodes are not known; 11 nodes not ready
 back-too-early	NOT READY: no ready registrar
 no-plugin	NOT READY: 0 plugin pods
 no-registrar	NOT READY: no ready registrar
 node-not-ready	NOT READY: the node is not ready
 old-release	ready
 old-standalone	NOT READY: the standalone registrar is a node-driver-registrar, whose end unregisters the driver
-other-wire	ready
 plugin-ending	NOT READY: the plugin pod is ending
 plugin-not-ready	NOT READY: the plugin pod is not ready
 ready-for-back	NOT READY: no ready registrar
 ready-for-retire	ready
-ready-for-rolling	ready
+ready-for-settled	ready
 registrar-not-ready	NOT READY: no ready registrar
 sidecar-and-registrar-not-ready	NOT READY: no ready registrar
 two-plugins	NOT READY: 2 plugin pods

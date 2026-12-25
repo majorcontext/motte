@@ -53,6 +53,9 @@ test e2e/linux TestACSIPlugin 20
 # The published-volume test takes a volume over twice under a reader and a writer that never pause; the compat run of its first form took 6.93 s at factor 1.59 and the reader loops add waits for progress, so the limit of 20 s is above the default of 10 s.
 test e2e/linux TestAPublishedVolume 20
 test e2e/linux TestAPluginOfTheNewBuild 20
+# The tests of cmd/motte-vfsd-roll share one real API server and DaemonSet controller, which takes about 5 s to start, and run kubectl for each read and each label.
+package cmd/motte-vfsd-roll 50
+test cmd/motte-vfsd-roll Test 25
 # meta/d1 runs every conformance case through loopback HTTP to a fake D1 proxy.
 package meta/d1 12
 # The baseline tests run each scenario on a tiny corpus in parallel and are CPU bound: about 10 CPU-s under -race.
@@ -244,3 +247,5 @@ count e2e/linux servers 27
 # The test of a FUSE server that ends under its mount adds one server, the control plane, and three processes: the holder of the node namespace and two plugins.
 # The tests of the plugin pods count each container, each run of a probe and each command in the node. A compat run counted 256. Of two pods that start together the loser starts again until it stands by, so the count differs between runs; the limit leaves room for 44 more.
 count e2e/linux processes 340
+# The tests on the DaemonSet controller start etcd, the API server, the controller and openssl once, and one kubectl for each read and each label, and run the block that a stop prints, in each state that it must refuse too: 560 processes. Two programs at once read a few times more or less.
+count cmd/motte-vfsd-roll processes 590

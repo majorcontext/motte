@@ -9,16 +9,15 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: motte-vfsd
-  # The new pod starts beside the old one and takes its volumes over, so the old pod ends only after the new pod is ready.
+  # Only the node label motte.dev/plugin says which colour runs on a node, so neither the readiness of a pod nor a change
+  # of the template ends a plugin that serves.
   updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
+    type: OnDelete
   template:
     metadata:
       labels:
         app.kubernetes.io/name: motte-vfsd
+        motte.dev/colour: blue
         # The version of the takeover wire of this release: a plugin takes over only from one of the same version.
         motte.dev/takeover-wire: "102"
     spec:
@@ -29,6 +28,15 @@ spec:
       terminationGracePeriodSeconds: 60
       nodeSelector:
         kubernetes.io/os: linux
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: motte.dev/plugin
+                    operator: NotIn
+                    values:
+                    - green
       initContainers:
         - name: state-permission
           image: registry.example/motte-vfsd:v0.0.0
@@ -83,14 +91,137 @@ spec:
                 - --ready-file=/run/motte-vfsd.ready
             periodSeconds: 5
             timeoutSeconds: 5
-          livenessProbe:
+          securityContext:
+            privileged: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: pods
+              mountPath: /var/lib/kubelet/pods
+              mountPropagation: Bidirectional
+            - name: state
+              mountPath: /var/lib/motte-vfsd
+            - name: grant-key
+              mountPath: /etc/motte-vfsd
+              readOnly: true
+      volumes:
+        - name: plugin-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins/vfs.motte.dev
+            type: DirectoryOrCreate
+        - name: pods
+          hostPath:
+            path: /var/lib/kubelet/pods
+            type: Directory
+        - name: state
+          hostPath:
+            path: /var/lib/motte-vfsd
+            type: DirectoryOrCreate
+        - name: grant-key
+          secret:
+            secretName: motte-vfsd-grant-key
+            items:
+              - key: key
+                path: grant-key
+---
+# Source: motte-vfsd/templates/driver.yaml
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: motte-vfsd-green
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: motte-vfsd
+      motte.dev/colour: green
+  # Only the node label motte.dev/plugin says which colour runs on a node, so neither the readiness of a pod nor a change
+  # of the template ends a plugin that serves.
+  updateStrategy:
+    type: OnDelete
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: motte-vfsd
+        motte.dev/colour: green
+        # The version of the takeover wire of this release: a plugin takes over only from one of the same version.
+        motte.dev/takeover-wire: "102"
+    spec:
+      automountServiceAccountToken: false
+      hostPID: true
+      # lower.TerminationGrace: the old plugin finishes or refuses one takeover inside this period. The test
+      # TestTheChartGraceCoversTheTerminationGrace of internal/vfs/lower reads this value.
+      terminationGracePeriodSeconds: 60
+      nodeSelector:
+        kubernetes.io/os: linux
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: motte.dev/plugin
+                    operator: In
+                    values:
+                    - both
+                    - green
+      initContainers:
+        - name: state-permission
+          image: registry.example/motte-vfsd:v0.0.0
+          command:
+            - sh
+            - -ec
+            - chown 0:0 "$1" && chmod 0750 "$1" && test "$(stat -c %a "$1")" = 750
+            - state-permission
+            - "/var/lib/motte-vfsd"
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/motte-vfsd
+      containers:
+        - name: plugin
+          image: registry.example/motte-vfsd:v0.0.0
+          args:
+            - csi
+            - --endpoint=/csi/csi.sock
+            - --driver=vfs.motte.dev
+            - --node-id=$(NODE_NAME)
+            - --state=/var/lib/motte-vfsd
+            - --cache-bytes=0
+            - --api=http://store.example
+            - --allowed-namespaces=workspaces
+            - --grant-key-file=/etc/motte-vfsd/grant-key
+            - --takeover
+            - --fuse-intree
+            - "--handoff-socket=/var/lib/motte-vfsd/csi-handoff.sock"
+            - --ready-file=/run/motte-vfsd.ready
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_SERVICE_NAME
+              value: motte-vfsd
+            - name: MOTTE_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+          readinessProbe:
             exec:
               command:
                 - /usr/local/bin/motte-vfsd
-                - csi-live
-            periodSeconds: 10
-            timeoutSeconds: 10
-            failureThreshold: 12
+                - csi-ready
+                - "--handoff-socket=/var/lib/motte-vfsd/csi-handoff.sock"
+                - "--state=/var/lib/motte-vfsd"
+                - --ready-file=/run/motte-vfsd.ready
+            periodSeconds: 5
+            timeoutSeconds: 5
           securityContext:
             privileged: true
           resources:
