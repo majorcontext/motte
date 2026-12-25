@@ -193,7 +193,7 @@ func (s *Server) waitPush(ctx context.Context, hr *homeRead, w refWrite, actor *
 	if err != nil {
 		return err
 	}
-	if slices.Contains(hr.h.arrivals(hr.key()), want) {
+	if hr.h.sentBefore(hr.key(), want) {
 		return nil
 	}
 	return hr.h.join(ctx, &hr.h.pushes, "push", hr.key(), hr.wait, want, func() error { return nil }, func() error {
@@ -201,16 +201,36 @@ func (s *Server) waitPush(ctx context.Context, hr *homeRead, w refWrite, actor *
 	})
 }
 
-func (h *homePeer) arrivals(key string) []gitpack.SHA {
+// homeArrival is a commit that a push sent to a home with all that it reaches. A home that came back from a backup can
+// lack it. The swap of a ref finds that out for the commit itself. A later push may start from it only when it is
+// checked: the home then refuses a pack whose parents it lacks.
+type homeArrival struct {
+	sha     gitpack.SHA
+	checked bool
+}
+
+func (h *homePeer) sentBefore(key string, want gitpack.SHA) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return slices.Clone(h.arrived[key])
+	return slices.ContainsFunc(h.arrived[key], func(a homeArrival) bool { return a.sha == want })
+}
+
+// starts are the commits that a push can start from, oldest first.
+func (h *homePeer) starts(key string) (starts []gitpack.SHA) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, a := range h.arrived[key] {
+		if a.checked {
+			starts = append(starts, a.sha)
+		}
+	}
+	return starts
 }
 
 func (h *homePeer) forget(repo string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	maps.DeleteFunc(h.arrived, func(key string, _ []gitpack.SHA) bool { return strings.HasPrefix(key, repo+" ") })
+	maps.DeleteFunc(h.arrived, func(key string, _ []homeArrival) bool { return strings.HasPrefix(key, repo+" ") })
 }
 
 func (s *Server) runPush(p *commitPush, repo store.Repo, want gitpack.SHA, actor *grant.OnBehalf) error {
@@ -223,6 +243,16 @@ func (s *Server) runPush(p *commitPush, repo store.Repo, want gitpack.SHA, actor
 	p.ctx, p.client = h.ctx, h.client(repo.String(), h.limits.HomeIdle, actor)
 	defer p.release()
 	err := p.run(s, repo, want)
+	if errors.Is(err, errHomeLacksStart) {
+		h.forget(p.repo)
+		p.fromRefs = true
+		if !p.proven {
+			err = p.run(s, repo, want)
+		}
+	}
+	if errors.Is(err, errHomeLacksStart) {
+		err = &homeError{code: api.CodeHomeUnavailable, home: h.name, reason: homeFailed, commit: want.String()}
+	}
 	if h.ctx.Err() != nil {
 		return busy
 	}
@@ -233,6 +263,9 @@ func (s *Server) runPush(p *commitPush, repo store.Repo, want gitpack.SHA, actor
 	return s.copyFailed(h.ctx, repo, want, err)
 }
 
+// errHomeLacksStart is a push that started from a commit which the home lacks, or can lack.
+var errHomeLacksStart = errors.New("server: the home does not show that it has the commits that the push started from")
+
 // commitPush sends one commit and what it reaches to the home, less what a ref of the home reaches. Only gitproto.Copy
 // names an object that leaves this server.
 type commitPush struct {
@@ -242,13 +275,17 @@ type commitPush struct {
 	key, name string
 	// proven says that the home answered for each commit of have, so the push starts from these alone.
 	proven bool
-	have   []gitpack.SHA
-	ctx    context.Context
-	client *client.Client
-	rd     *store.Reader
-	tip    gitpack.SHA
-	big    bool
-	done   bool
+	// fromRefs says that the push starts from no commit that this process remembers, and remembered that it does.
+	fromRefs, remembered bool
+	// unchecked says that the home took a pack and did not check its parents.
+	unchecked bool
+	have      []gitpack.SHA
+	ctx       context.Context
+	client    *client.Client
+	rd        *store.Reader
+	tip       gitpack.SHA
+	big       bool
+	done      bool
 }
 
 func (p *commitPush) run(s *Server, repo store.Repo, want gitpack.SHA) error {
@@ -278,7 +315,11 @@ func (p *commitPush) run(s *Server, repo store.Repo, want gitpack.SHA) error {
 
 // haveRefs takes the commits that the home surely has: the ref that moves first.
 func (p *commitPush) haveRefs() error {
-	p.have = p.h.arrivals(p.key)
+	p.have = nil
+	if !p.fromRefs {
+		p.have = p.h.starts(p.key)
+	}
+	p.remembered = len(p.have) > 0
 	return p.h.call(p.ctx, p.repo, "refs", nil, func(ctx context.Context, cl *client.Client) error {
 		refs, err := cl.Refs(ctx)
 		for _, ref := range refs {
@@ -350,10 +391,19 @@ func (p *commitPush) Pack(pack []byte) error {
 		return err
 	}
 	sum := sha256.Sum256(pack)
-	if err := p.client.ImportPack(p.ctx, hex.EncodeToString(sum[:]), idx, pack); err != nil {
+	whole, err := p.client.ImportWhole(p.ctx, hex.EncodeToString(sum[:]), idx, pack)
+	if errors.Is(err, client.ErrHistoryIncomplete) {
+		return errHomeLacksStart
+	}
+	if err != nil {
 		return p.failed(err)
 	}
 	p.h.sent.Add(float64(len(pack)))
+	p.unchecked = p.unchecked || !whole
+	if !whole && p.remembered {
+		// A replica of an older release answered. It took the pack also when the home lost a commit that the pack starts from.
+		return errHomeLacksStart
+	}
 	return nil
 }
 
@@ -391,7 +441,7 @@ func (p *commitPush) Window(tip gitpack.SHA, _ int, complete bool) error {
 	p.tip, p.done = tip, complete
 	p.h.mu.Lock()
 	defer p.h.mu.Unlock()
-	now := append(p.h.arrived[p.key], tip)
+	now := append(p.h.arrived[p.key], homeArrival{sha: tip, checked: !p.unchecked})
 	p.h.arrived[p.key] = now[max(0, len(now)-homeArrived):]
 	return nil
 }

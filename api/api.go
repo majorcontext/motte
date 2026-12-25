@@ -379,6 +379,12 @@ type ImportPackRequest struct {
 	Pack  string `json:"pack"`
 }
 
+// ImportedPack is the answer of PUT /v1/vcs/packs/{pack_id} to the key of another server. Whole says that the
+// repository holds each parent of the commits of the pack. An older release answers without a body.
+type ImportedPack struct {
+	Whole bool `json:"whole"`
+}
+
 // CreateRepoRequest is the body of POST /v1/repos.
 type CreateRepoRequest struct {
 	// ID is an optional idempotency key of 8 to 64 characters of letters, digits, "_" and "-". A repeat of an ID

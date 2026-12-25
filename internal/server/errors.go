@@ -83,6 +83,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, store.ErrHistoryBusy):
 		w.Header().Set("Retry-After", retryAfterBusy)
 		s.writeError(w, api.CodeBusy, "too many history pack builds at once; read the objects one at a time or try again", nil)
+	case errors.Is(err, store.ErrLacksParent):
+		s.writeError(w, api.CodeHistoryIncomplete, "the repository lacks a parent of a commit of the pack, or the target of a tag", nil)
 	case errors.Is(err, errHistoryIncomplete):
 		s.writeError(w, api.CodeHistoryIncomplete, "the repository lacks a commit or a tree that the answer needs", nil)
 	case errors.Is(err, errHistoryTooLarge):

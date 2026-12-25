@@ -89,7 +89,7 @@ func (p *refsPass) lastOfCopy(ctx context.Context, hr *homeRead) (api.LastHome, 
 // brought, the refs of here with main first, and the last refs of the copy, which most of the refs of here descend from.
 func (p *refsPass) askedOf(ctx context.Context, key string, last api.LastHome) ([]string, error) {
 	var asked []string
-	if brought := p.h.arrivals(key); len(brought) > 0 {
+	if brought := p.h.starts(key); len(brought) > 0 {
 		asked = append(asked, brought[len(brought)-1].String())
 	}
 	if main := p.here["main"]; main != "" {
