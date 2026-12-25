@@ -119,7 +119,8 @@ count internal/server/bigblobs schemas 2
 count internal/server/bigblobs processes 2
 # The key and audit command test starts one more service.
 # The test of a repository create with a home starts one more service.
-count cmd/motte servers 3
+# The two rigs of the move command are of four servers each: the server, its home, and a front for the calls of each.
+count cmd/motte servers 11
 count testserver servers 9
 count cmd/motte-loadtest servers 1
 # The baseline tests run every scenario on a tiny corpus, and each scenario starts a service for each repetition.

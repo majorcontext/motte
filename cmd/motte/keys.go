@@ -21,20 +21,25 @@ import (
 // format of MOTTE_VFS_HEADERS_FILE.
 const headersFileEnv = "MOTTE_HEADERS_FILE"
 
-// httpOptions returns the client option that adds the headers of MOTTE_HEADERS_FILE, or none when it is unset.
-func httpOptions(getenv func(string) string) ([]client.Option, error) {
-	path := getenv(headersFileEnv)
+// homeHeadersFileEnv is headersFileEnv for the new home of `motte repo move`. The headers can hold a credential of one
+// server, so the other one never gets them.
+const homeHeadersFileEnv = "MOTTE_HOME_HEADERS_FILE"
+
+// httpOptions returns the client option that adds the headers of the file that the variable env names, or none when it
+// is unset.
+func httpOptions(getenv func(string) string, env string) ([]client.Option, error) {
+	path := getenv(env)
 	if path == "" {
 		return nil, nil
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", headersFileEnv, err)
+		return nil, fmt.Errorf("%s: %w", env, err)
 	}
 	defer f.Close()
 	h, err := store.ParseHeaders(f)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", headersFileEnv, err)
+		return nil, fmt.Errorf("%s: %w", env, err)
 	}
 	return []client.Option{client.WithHTTPClient(&http.Client{Transport: store.HeaderTransport(http.DefaultTransport, h)})}, nil
 }

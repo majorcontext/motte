@@ -51,6 +51,45 @@ To change the public URL of the home, change both sides: the grants name one URL
 
 To roll back the home below the release that has these keys: the older release refuses them, and the other server cannot reach the home until the upgrade. The keys stay in the registry.
 
+## Move a repository to a home
+
+`motte repo move` gives a repository of this server a home on another motte server (`docs/architecture.md`, section Move to a home). The refs live there afterwards, and this server keeps the objects and serves the repository as before. **There is no way back yet: no command makes this server the home again.**
+
+Before the first move:
+
+1. Replace every replica of both servers with one release that is newer than v0.77.0. An older replica ignores the hold, so it can move a ref in the last step, and it acts as the home after the switch. The command stops when a replica answers that it does not know the move, but it cannot see each replica: check them.
+2. Set up the home as in Keys of other servers: `MOTTE_AUDIENCE` and the key of the class `server` there, and `MOTTE_HOMES` here. Add the repository to the list of the key with `motte key repos`.
+3. Have one key for each server that it trusts for the scopes `operator` and `read`. They must be two different keys: a server could use a grant that it gets at any other server that trusts the same key. The command refuses one key for both.
+4. If the repository has refs under `refs/upstream/`, decide that they stay behind (`--without-upstream`).
+
+Then run:
+
+```bash
+MOTTE_URL=https://here.example motte repo move --to SERVER \
+  --key here.pem --kid HERE_KID \
+  --home-url https://home.example --home-key home.pem --home-kid HOME_KID \
+  --no-rollback --forward main --fixed 'refs/tags/*' PATH
+```
+
+The command signs a new grant for each call and sends it only to the server that it is for. `MOTTE_HEADERS_FILE` applies to this server and `MOTTE_HOME_HEADERS_FILE` to the home. The steps:
+
+1. It creates the repository at the home, with the same path, name and owner, when it is not there.
+2. It copies the refs in passes. People can go on to push here.
+3. When a pass was complete within 15 seconds, it holds the writes here for at most 60 seconds. A push gets 503 `vcs_busy` and can be sent again; `jj motte push` waits by itself. In the hold it sends the last pass, compares the refs of both servers, sets the protected and the fixed refs of the home to the ones of here, and switches.
+4. It reads the refs through this server once more, which now asks the home, and compares them with the ones of the switch. It names each ref that differs, is missing or is new. A push after the switch does that. In a rare case it is a branch that was deleted during the move and came back at the home: delete it again. It also reads the protected and the fixed refs of the home and names a list that is not the one of the switch. Each difference makes the command exit with 1, and the switch is done all the same.
+
+A run that ended in a hold can leave the rules of here at the home, where they stop the next copy. The next run removes them, in a hold of its own, and sets them again in the last one. The command changes the rules of the home only in a hold, and only when they are empty or the ones of here. With other rules at the home it stops, names them and changes nothing: find out who set them and remove them at the home. This also happens when somebody changed the rules here after a run that was cut.
+
+**Do not change the protected or the fixed refs at the home before the command has ended.** The command reads the rules of the home and then replaces them. A change by another operator between the two is lost, and the command does not report it: the home has the rules of this server afterwards. If someone may have changed them during the move, read both lists at the home after it (`GET /v1/repos/{repo}/protected-refs` and `/fixed-refs`) and set the missing rule again.
+
+When a push or a land comes in between, it ends the hold and tries again. One run has at most 3 holds. Then it stops, and the repository works here as before.
+
+A run can stop at any point. Run the same command again: it goes on from there, and says so when the switch was done already. After a run that was killed in a hold, or that got no answer to a change of the rules, the writes work again within 60 seconds. The command never changes a ref at the home that the move did not put there: it stops with `vcs_home_move_refused` and the name of the ref. Find out who wrote it before you do anything else.
+
+One step of a move runs at a time. When the home gave no answer to a write, or a run was killed in a pass, the write can still arrive for a short time. Until then `motte repo move` and `motte repo abandon-move` stop with the reason `step_runs` and a time, at most 2 minutes ahead. Nothing is lost: run the command again after that time.
+
+`motte repo abandon-move PATH` gives a move up before its switch. It changes nothing at the home and prints the refs that stay there. Do not use it to pause: without a hold a move stops nobody, and another move to the same home needs a repository there that is as its create left it.
+
 ## Benchmarking on a host
 
 `motte-loadtest bench` needs a Linux host with Docker, `gcloud` and a bucket. It makes none of them. One way to make them:

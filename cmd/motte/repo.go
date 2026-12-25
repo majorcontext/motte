@@ -64,7 +64,7 @@ func newClient(getenv func(string) string, stderr io.Writer, usage string) (*cli
 		fmt.Fprintln(stderr, "usage: MOTTE_URL=... MOTTE_TOKEN=... "+usage)
 		return nil, 2
 	}
-	opts, err := httpOptions(getenv)
+	opts, err := httpOptions(getenv, headersFileEnv)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return nil, 1
@@ -104,7 +104,7 @@ func printGuards(w io.Writer, g api.HomeGuards) {
 	fmt.Fprintf(w, "guards: forward %q, fixed %q\n", g.Forward, g.Fixed)
 }
 
-// runRepo is `motte repo create|guards|accept|delete`. It returns the exit code.
+// runRepo is `motte repo create|guards|accept|move|abandon-move|delete`. It returns the exit code.
 func runRepo(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "delete" {
 		return runRepoDelete(ctx, args[1:], getenv, stdout, stderr, clock.Real())
@@ -114,6 +114,12 @@ func runRepo(ctx context.Context, args []string, getenv func(string) string, std
 	}
 	if len(args) > 0 && args[0] == "accept" {
 		return runRepoAccept(ctx, args[1:], getenv, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "move" {
+		return runRepoMove(ctx, args[1:], getenv, stdout, stderr, clock.Real(), newMoveToken())
+	}
+	if len(args) > 0 && args[0] == "abandon-move" {
+		return runRepoAbandonMove(ctx, args[1:], getenv, stdout, stderr)
 	}
 	fs := flag.NewFlagSet("repo create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
