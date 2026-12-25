@@ -70,12 +70,22 @@ var (
 	// AddHomeRefs stores the commits of the JSON object ?2 as the accepted ones of the refs of the repo ?1 with none, while its home ID is ?3.
 	AddHomeRefs = `INSERT INTO home_refs (repo, name, commit_sha) SELECT ?1, key, value FROM json_each(?2) WHERE ` + homed("?1") + ` AND ` + homeIDIs("?1", "?3") + ` ON CONFLICT (repo, name) DO NOTHING`
 
+	// EndMark ends the mark of the repo ?1. It belongs to the unit of each write of its guards or of an accepted commit. The
+	// database runs one unit at a time, so a mark is stored before such a unit, which ends it, or after it, and then what the
+	// caller reads next has the write.
+	EndMark = `DELETE FROM home_marks WHERE repo = ?1`
+
+	// MarkHome stores the mark ?3 of the repo ?1 with a home elsewhere and the home ID ?2.
+	MarkHome = `INSERT INTO home_marks (repo, mark) SELECT ?1, ?3 FROM repos WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND home IS NOT NULL AND ` + homeIDIs("?1", "?2") + ` ON CONFLICT (repo) DO UPDATE SET mark = excluded.mark`
+
 	// MoveHomeRef makes ?4 the accepted commit of ref ?2 of the repo ?1 when it is ?3, the guards are ?5 and the home ID is ?6.
 	MoveHomeRef = `UPDATE home_refs SET commit_sha = ?4 WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 AND ` + homed("?1") + ` AND ` + guardsAre("?1", "?5") + ` AND ` + homeIDIs("?1", "?6")
 
-	// HomeRefAudit stores the entry of a move before MoveHomeRef in its unit, when the move will change the row: ?1 to
-	// ?12 are AuditColumns, ?13 is the home ID, ?14 the old commit and ?15 the guards.
-	HomeRefAudit = HomeGuardsAudit + ` AND EXISTS (SELECT 1 FROM home_refs WHERE repo = ?4 AND name = ?5 AND commit_sha = ?14) AND ` + guardsAre("?4", "?15")
+	// ReadAccepted reads the commit that AcceptHomeRef takes for the accepted one of ref ?2 of the repo ?1.
+	ReadAccepted = `SELECT ` + accepted("?1", "?2")
+
+	// ReplacedRefs reads the replaced refs of the repo ?1 after the kind ?2 and the name ?3.
+	ReplacedRefs = `SELECT kind, name, commit_sha, at FROM replaced_refs WHERE repo = ?1 AND (kind, name) > (?2, ?3) ORDER BY kind, name LIMIT ?4`
 
 	// HomeTips reads the recorded tips of the repo ?1 with a name after ?2.
 	HomeTips = homeTips + ` AND name > ?2 ORDER BY name LIMIT ?3`
@@ -105,6 +115,47 @@ var (
 	// elsewhere, and its home ID.
 	ReadHomeRef = `SELECT COALESCE((SELECT commit_sha FROM home_refs WHERE repo = ?1 AND name = ?2), ''), ` + homed("?1") + `, COALESCE((SELECT home_id FROM repos WHERE path = substr(?1, 8)), '')`
 )
+
+// accepted is the last accepted commit of the ref in name of the repository whose text expr names. A closed one has the
+// commits of its last list.
+func accepted(expr, name string) string {
+	return `COALESCE(NULLIF((SELECT commit_sha FROM home_refs WHERE repo = ` + expr + ` AND name = ` + name + `), ''),
+		(SELECT commit_sha FROM refs WHERE repo = ` + expr + ` AND name = ` + name + ` AND NOT ` + homed(expr) + `), '')`
+}
+
+// AcceptStmts are the statements of the unit of an accept at the time now. The second one changes no row when it is
+// refused. The row of a ref that is gone stays in a closed repository only.
+func AcceptStmts(m meta.HomeRefMove, e meta.AuditEntry, now int64) []Stmt {
+	may := ` FROM repos WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND home IS NOT NULL AND COALESCE(home_id, '') = ?2 AND ` + accepted("?1", "?3") + ` = ?4`
+	a := e.Actor
+	return []Stmt{
+		{`INSERT INTO audit (` + AuditColumns + `) SELECT ?5, ?6, ?7, ?1, ?15, ?8, ?9, ?10, ?11, ?12, ?13, ?14` + may,
+			[]any{m.Repo, m.HomeID, m.Name, m.Old, e.ID, now, e.Route, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID, e.Ref}},
+		{`INSERT INTO home_refs (repo, name, commit_sha) SELECT ?1, ?3, ?5` + may + ` ON CONFLICT (repo, name) DO UPDATE SET commit_sha = excluded.commit_sha`,
+			[]any{m.Repo, m.HomeID, m.Name, m.Old, m.Commit}},
+		{`DELETE FROM home_refs WHERE repo = ?1 AND name = ?2 AND commit_sha = '' AND ` + homed("?1"), []any{m.Repo, m.Name}},
+		{EndMark, []any{m.Repo}},
+	}
+}
+
+// AcceptRefused is the error of an accept that changed no row. current is the answer of ReadAccepted.
+func AcceptRefused(err error, h HomeState, m meta.HomeRefMove, current string) error {
+	if err == nil {
+		err = h.Guarded(m.HomeID)
+	}
+	if err != nil {
+		return err
+	}
+	return &meta.HomeRefConflict{Current: current}
+}
+
+// ScanReplaced reads one row of ReplacedRefs.
+func ScanReplaced(scan func(...any) error) (r meta.ReplacedRef, err error) {
+	var at int64
+	err = scan(&r.Kind, &r.Name, &r.Commit, &at)
+	r.At = time.UnixMicro(at)
+	return r, err
+}
 
 // EncodeGuards is the stored form of guards, and nil for a repository that has none.
 func EncodeGuards(g *meta.HomeGuards) any {

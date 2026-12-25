@@ -128,6 +128,11 @@ func runRepoMove(ctx context.Context, args []string, getenv func(string) string,
 	}
 	if err := do(ctx); err != nil {
 		fmt.Fprintln(stderr, "motte repo move:", err)
+		where := "the server " + m.to
+		if *back {
+			where = "this server"
+		}
+		printBack(stderr, err, where, m.again)
 		return 1
 	}
 	return 0

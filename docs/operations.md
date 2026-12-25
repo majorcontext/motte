@@ -127,6 +127,12 @@ Before and after the close the command prints itself in full, with the names of 
 
 While the home is closed and this server is not open, reads work: the closed home still answers the ref reads of this server. A push fails with 503 `vcs_home_unavailable` and the reason `closed`.
 
+### A guarded ref would go back
+
+The command stops with the reason `ref_goes_back` when a guarded ref would lose commits: one of the servers can have come back from a backup. It prints each ref with the commits, and the command that accepts it. Before the close or the switch nothing has changed and people can work. When only the open finds it, the command says first that nobody can push.
+
+For each ref, find out why it goes back. When commits were lost, do not accept: a developer must look first. When people moved or deleted the ref on purpose, run its `motte repo accept` command at the server that the output names, and then the same command again. Refs without a guard do not stop the command. It prints the ones that go back or away before it stops any write; a branch that somebody rewrote or deleted is normal there.
+
 **Do not delete the closed copy at the old home before the command printed `opened`.** It has the only list of the last refs and rules. Better keep it also after that: it refuses every write, and a deleted path can never be used again at that server. A second move to that server needs this copy (see Move a repository to the same home again).
 
 Refs under `refs/upstream/` take no part: the ones of this server stay as they are. The `id` of a land that the home did is unknown here, so do not repeat such a request: it is a new land.

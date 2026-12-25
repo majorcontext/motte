@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/meta"
 )
 
 // TestRepoMovesAgainAfterAStopAtEachCall moves a repository to the home that it came back from, and cuts each write of the
@@ -58,6 +60,10 @@ func TestRepoMovesAgainAfterAStopAtEachCall(t *testing.T) {
 		t.Errorf("the run after an open without an answer: exit %d, %s", code, out)
 	}
 	r.moved(noAnswer, refs, homeRules)
+	t.Run("a guarded ref that is gone", func(t *testing.T) {
+		t.Parallel()
+		moveRig{t, r.moveServers}.asksFirst(t, returned(moveRig{t, r.moveServers}, 900))
+	})
 	for n, call := range calls {
 		if strings.HasPrefix(call, "GET ") {
 			continue
@@ -86,4 +92,54 @@ func TestRepoMovesAgainAfterAStopAtEachCall(t *testing.T) {
 			r.moved(path, refs, homeRules)
 		})
 	}
+}
+
+// asksFirst loses main and topic at near. The command must name both before it stops a push, and when only the open finds
+// a loss, the first words must be that nobody can push. The commands that it prints must be the ones that help.
+func (r moveRig) asksFirst(t *testing.T, path string) {
+	near, repo := testhook.Of(r.near).Meta, "native:"+path
+	at := map[string]string{}
+	for _, name := range []string{"main", "topic"} {
+		ref, err := near.Ref(t.Context(), repo, name)
+		if err == nil {
+			err = near.MergeDeleteRef(t.Context(), repo, name, ref.Generation, meta.WriterMerge, nil)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		at[name] = ref.Commit
+	}
+	other := strings.Repeat("1", 40)
+	env := map[string]string{"MOTTE_URL": r.home.URL, "MOTTE_TOKEN": r.home.OperatorGrant(t)}
+	accept := func(out, from string) {
+		t.Helper()
+		command := "motte repo accept --from " + from + " --gone -- " + path + " main"
+		if !strings.Contains(out, command+"\n") || !strings.Contains(out, "at the server east") {
+			t.Fatalf("no command %q in %s", command, out)
+		}
+		var said bytes.Buffer
+		if code := runRepo(t.Context(), strings.Fields(command)[2:], func(k string) string { return env[k] }, &said, &said); code != 0 {
+			t.Fatalf("%s: exit %d, %s", command, code, &said)
+		}
+	}
+	code, out, _ := r.record(&moveRun{token: moveToken}, path)
+	if code != 1 || strings.Contains(out, "NOBODY CAN PUSH") || !strings.Contains(out, "The repository works as before") {
+		t.Fatalf("a guarded ref that is gone: exit %d, %s", code, out)
+	}
+	accept(out, at["main"])
+	code, out, _ = r.record(&moveRun{token: moveToken, before: func(_ int, call string) {
+		if call == "POST near open" {
+			if err := r.admin(r.home).AcceptHomeRef(t.Context(), path, api.AcceptHomeRef{Ref: "main", From: at["main"], To: other}); err != nil {
+				t.Error(err)
+			}
+		}
+	}}, path)
+	if code != 1 || !strings.Contains(out, "no guard keeps topic: it was at "+at["topic"]+" and is gone\n") || !strings.Contains(out, "motte repo move: NOBODY CAN PUSH until the copy at east is open") {
+		t.Fatalf("a loss that only the open finds: exit %d, %s", code, out)
+	}
+	accept(out, other)
+	if code, out := r.run(nil, path); code != 0 {
+		t.Errorf("the run after the accepts: exit %d, %s", code, out)
+	}
+	r.moved(path, []string{"branch"}, homeRules)
 }

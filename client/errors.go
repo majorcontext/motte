@@ -122,6 +122,19 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error { return e.cause }
 
+// RefsBack returns the guarded refs that an open would move back or remove, and how many more there are.
+func (e *Error) RefsBack() (refs []api.RefBack, more int) {
+	raw, _ := json.Marshal(e.Details)
+	var d struct {
+		Refs []api.RefBack `json:"refs"`
+		More int           `json:"more"`
+	}
+	if e.Details["reason"] != string(api.MoveRefGoesBack) || json.Unmarshal(raw, &d) != nil {
+		return nil, 0
+	}
+	return d.Refs, d.More
+}
+
 // CurrentRef returns the stored ref that a ref generation conflict carries.
 func CurrentRef(err error) (api.Ref, bool) {
 	var e *Error

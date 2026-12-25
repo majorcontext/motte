@@ -138,6 +138,19 @@ func (h HomeState) Closed(kid string) error {
 	return nil
 }
 
+// Marks is nil when the repository has a home elsewhere, with the home ID id.
+func (h HomeState) Marks(id string) error {
+	switch {
+	case h.Deleted:
+		return meta.ErrRepoDeleted
+	case !h.Found:
+		return meta.ErrNotFound
+	case h.Home == "":
+		return meta.ErrHomeHere
+	}
+	return h.current(id)
+}
+
 // Rekeys is nil when the repository is closed towards the key and the server of k.
 func (h HomeState) Rekeys(k meta.HomeRekey) error {
 	if err := h.Closed(k.Kid); err != nil {
@@ -338,16 +351,26 @@ var RefTables = append([]string{"land_log", "land_heads", "land_leases"}, Positi
 // openPage bounds the refs in one bound value: a ref name has at most 255 bytes, which JSON can make six times as long.
 const openPage = 1000
 
-// OpenStmts are the statements of the unit of an open at the time now. Each holds while the home is o.Home, and the home ID
-// and the key of a closed repository, which has a permit, are the ones of o. The last one
-// forgets the home, and it changes no row when the open is refused.
+// OpenStmts are the statements of the unit of an open at the time now. Each holds while the home is o.Home, and the home ID,
+// the key of a closed repository, which has a permit, and a mark of o are the ones of o. The last one forgets the home, and it
+// changes no row when the open is refused.
 func OpenStmts(o meta.HomeOpen, stored []meta.Ref, e meta.AuditEntry, now int64) []Stmt {
+	mark := `''`
+	if o.Mark != "" {
+		mark = `COALESCE((SELECT mark FROM home_marks WHERE repo = ?1), '')`
+	}
 	away := NotDeleted("?1") + ` AND EXISTS (SELECT 1 FROM repos WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND home = ?2 AND home_opening IS NULL AND
-		COALESCE(home_id, '') || ' ' || COALESCE(home_kid, '') = ?3 AND (home_kid IS NULL OR reopen_until > ` + strconv.FormatInt(now, 10) + `))`
-	as, next := o.HomeID+" "+o.Kid, cmp.Or(o.NextID, meta.NewHomeID())
+		COALESCE(home_id, '') || ' ' || COALESCE(home_kid, '') || ' ' || ` + mark + ` = ?3 AND (home_kid IS NULL OR reopen_until > ` + strconv.FormatInt(now, 10) + `))`
+	as, next := o.HomeID+" "+o.Kid+" "+o.Mark, cmp.Or(o.NextID, meta.NewHomeID())
 	p := PlanOpen(o, stored)
 	n := len(p.Refs)
 	out := []Stmt{{`UPDATE counters SET value = MAX(value, ?4) + ?5 WHERE name = 'ref_generation' AND ` + away, []any{o.Repo, o.Home, as, o.Generation, n}}}
+	out = append(out,
+		Stmt{`DELETE FROM replaced_refs WHERE repo = ?1 AND ` + away, []any{o.Repo, o.Home, as}},
+		Stmt{`INSERT INTO replaced_refs (repo, kind, name, commit_sha, at) SELECT ?1, kind, name, commit_sha, at FROM (
+			SELECT 'stored' AS kind, name, commit_sha, ?4 AS at FROM refs WHERE repo = ?1 AND (?5 = '' OR substr(name, 1, length(?5)) <> ?5)
+			UNION ALL SELECT 'accepted', name, commit_sha, ?4 FROM home_refs WHERE repo = ?1
+			UNION ALL SELECT 'tip', name, commit_sha, seen_at FROM home_tips WHERE repo = ?1) WHERE ` + away, []any{o.Repo, o.Home, as, now, o.Keep}})
 	for page := range slices.Chunk(p.Moves, openPage) {
 		rows := make([][6]any, len(page))
 		for i, m := range page {

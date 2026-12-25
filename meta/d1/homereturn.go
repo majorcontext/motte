@@ -115,6 +115,15 @@ func (s *Store) RekeyClosed(ctx context.Context, k meta.HomeRekey, e meta.AuditE
 	return sqlcore.Refused(err, h.Rekeys(k), meta.ErrClosedToOther)
 }
 
+func (s *Store) MarkHome(ctx context.Context, repo, homeID string) (string, error) {
+	mark := meta.NewHomeMark()
+	if done, err := s.unit(ctx, "mark home", 0, []sqlcore.Stmt{{SQL: sqlcore.MarkHome, Args: []any{repo, homeID, mark}}}); err != nil || done {
+		return mark, err
+	}
+	h, _, _, err := s.homeState(ctx, repo)
+	return "", sqlcore.Refused(err, h.Marks(homeID), meta.ErrHomeChanged)
+}
+
 func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry) error {
 	stored, err := s.storedRefs(ctx, o.Repo)
 	if err != nil {
@@ -128,7 +137,7 @@ func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry
 	if err == nil && h.Opened(o) {
 		return nil
 	}
-	return sqlcore.Refused(err, h.Away(o), meta.ErrHomeHere)
+	return sqlcore.Refused(err, h.Away(o), meta.ErrMarkOver)
 }
 
 func (s *Store) ProvenCommits(ctx context.Context, repo string) (out []string, err error) {

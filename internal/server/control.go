@@ -42,6 +42,7 @@ func (s *Server) registerControlPlane(mux *http.ServeMux) {
 	s.registerHomeReturn(mux)
 	s.registerHomeClose(mux)
 	s.registerHomeCopy(mux)
+	s.registerHomeBack(mux)
 	s.registerLands(mux)
 	s.registerPositions(mux)
 	s.registerEvents(mux)

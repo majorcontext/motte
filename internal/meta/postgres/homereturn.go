@@ -38,7 +38,11 @@ func (s *Store) alone(ctx context.Context, op, repo string, fn func(tx pgx.Tx, h
 		}
 		return fn(tx, h)
 	}, repo)
-	for _, known := range []error{meta.ErrNotFound, meta.ErrMoveDiffers, meta.ErrHoldLost, meta.ErrLandsOpen, meta.ErrRefsMoved, meta.ErrHomeHere, meta.ErrClosedToOther, meta.ErrHomeChanged, meta.ErrHomeOpening, meta.ErrNoPermit} {
+	var conflict *meta.HomeRefConflict
+	if errors.As(err, &conflict) {
+		return err
+	}
+	for _, known := range []error{meta.ErrNotFound, meta.ErrMoveDiffers, meta.ErrHoldLost, meta.ErrLandsOpen, meta.ErrRefsMoved, meta.ErrHomeHere, meta.ErrClosedToOther, meta.ErrHomeChanged, meta.ErrHomeOpening, meta.ErrNoPermit, meta.ErrMarkOver} {
 		if errors.Is(err, known) {
 			return err
 		}
@@ -175,6 +179,28 @@ func (s *Store) passGeneration(ctx context.Context, floor int64) error {
 	return nil
 }
 
+// MarkHome waits in alone for each write of an accepted commit or of the guards that began before it: MoveHomeRef,
+// AddHomeRefs and SetHomeGuards hold the identity lock shared from their first statement, and AcceptHomeRef holds it alone.
+// Without that a write whose DELETE found no mark yet could commit after the caller read.
+func (s *Store) MarkHome(ctx context.Context, repo, homeID string) (string, error) {
+	mark := meta.NewHomeMark()
+	return mark, s.alone(ctx, "mark home", repo, func(tx pgx.Tx, h sqlcore.HomeState) error {
+		if err := h.Marks(homeID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO home_marks (repo, mark) VALUES ($1, $2) ON CONFLICT (repo) DO UPDATE SET mark = EXCLUDED.mark`, repo, mark)
+		return err
+	})
+}
+
+// endMark runs after the row lock of repos and before a write of home_refs. The units that share the identity lock meet at
+// these rows, so another order in one of them is a deadlock with the others. The units that hold the identity lock alone
+// meet none of them, and a purge begins only after the tombstone, which refuses them all.
+func endMark(ctx context.Context, tx pgx.Tx, repo string) error {
+	_, err := tx.Exec(ctx, `DELETE FROM home_marks WHERE repo = $1`, repo)
+	return err
+}
+
 func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry) error {
 	h, err := homeState(ctx, s.Pool, o.Repo)
 	if err == nil && h.Opened(o) {
@@ -196,9 +222,24 @@ func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry
 		if err := h.Away(o); err != nil {
 			return err
 		}
+		var marked bool
+		if err := tx.QueryRow(ctx, `SELECT $2 = '' OR EXISTS (SELECT 1 FROM home_marks WHERE repo = $1 AND mark = $2)`, o.Repo, o.Mark).Scan(&marked); err != nil || !marked {
+			return cmp.Or(err, meta.ErrMarkOver)
+		}
 		stored, err := storedRefs(ctx, tx, o.Repo)
 		if err != nil {
 			return err
+		}
+		for _, st := range []sqlcore.Stmt{
+			{SQL: `DELETE FROM replaced_refs WHERE repo = $1`, Args: []any{o.Repo}},
+			{SQL: `INSERT INTO replaced_refs (repo, kind, name, commit_sha, at)
+				SELECT repo, 'stored', name, commit_sha, now() FROM refs WHERE repo = $1 AND ($2 = '' OR NOT starts_with(name, $2))
+				UNION ALL SELECT repo, 'accepted', name, commit_sha, now() FROM home_refs WHERE repo = $1
+				UNION ALL SELECT repo, 'tip', name, commit_sha, seen_at FROM home_tips WHERE repo = $1`, Args: []any{o.Repo, o.Keep}},
+		} {
+			if _, err := tx.Exec(ctx, st.SQL, st.Args...); err != nil {
+				return err
+			}
 		}
 		if err := openRefs(ctx, tx, o.Repo, sqlcore.PlanOpen(o, stored)); err != nil {
 			return err

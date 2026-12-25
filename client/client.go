@@ -924,6 +924,19 @@ func (c *Client) HomeReturn(ctx context.Context, path string) (out api.HomeRetur
 	return out, err
 }
 
+// CheckHomeReturn says which refs the way back of the repository at path would move back or remove. A guarded one is an
+// ErrHomeMoveRefused with RefsBack. It changes no state of the repository.
+func (c *Client) CheckHomeReturn(ctx context.Context, path string) (out api.HomeOpenCheck, err error) {
+	err = c.long(ctx, nil, &out, path, "home-return", "check")
+	return out, err
+}
+
+// CheckHomeMove is CheckHomeReturn for the open of the closed copy at the home of the move of the repository at path.
+func (c *Client) CheckHomeMove(ctx context.Context, path string, m api.CheckHomeMove) (out api.HomeOpenCheck, err error) {
+	err = c.long(ctx, m, &out, path, "home-move", "check")
+	return out, err
+}
+
 // CloseHomeReturn closes the home of the repository at path for ever, in the hold of the run token at the home. After it
 // nobody writes the repository until OpenHomeReturn. A repeat is no error.
 func (c *Client) CloseHomeReturn(ctx context.Context, path, token string) error {
@@ -966,8 +979,9 @@ func (c *Client) ProveHomeCopy(ctx context.Context, p api.ProveHomeCopy) (out ap
 }
 
 // OpenHomeCopy makes a closed repository, which has a permit for the key of the grant, the home again.
-func (c *Client) OpenHomeCopy(ctx context.Context, o api.OpenHomeCopy) error {
-	return c.do(ctx, http.MethodPost, "/v1/vcs/home/open", o, nil)
+func (c *Client) OpenHomeCopy(ctx context.Context, o api.OpenHomeCopy) (out api.HomeOpenCheck, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/vcs/home/open", o, &out)
+	return out, err
 }
 
 // HoldHomeMove holds the writes of the repository at path for a move, or ends the hold.

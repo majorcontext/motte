@@ -239,7 +239,7 @@ func (s *Server) openHomeCopy(w http.ResponseWriter, r *http.Request, c call) er
 	if err := decodeBody(w, r, closeBodyMax, &req); err != nil {
 		return err
 	}
-	if c.actor == nil || req.HomeID == "" || req.Generation < 0 || !req.Check && !moveToken.MatchString(req.NextID) || !validRules(req.Rules) {
+	if c.actor == nil || req.HomeID == "" || req.Generation < 0 || !req.Check && !moveToken.MatchString(req.NextID) || !validRules(req.Rules) || !validGuards(&req.Guards) {
 		return errBody
 	}
 	refs := make([]meta.Ref, len(req.Refs))
@@ -264,14 +264,19 @@ func (s *Server) openHomeCopy(w http.ResponseWriter, r *http.Request, c call) er
 	if err == nil {
 		err = s.allProven(ctx, repo, "", req.Refs)
 	}
+	var check api.HomeOpenCheck
+	var mark string
+	if err == nil {
+		check, mark, err = s.copyArrival(r, c, req)
+	}
 	if err != nil {
 		return err
 	}
 	if req.Check {
-		w.WriteHeader(http.StatusNoContent)
+		s.writeJSON(w, http.StatusOK, check)
 		return nil
 	}
-	if err := s.index.OpenHome(ctx, meta.HomeOpen{Repo: repo, Home: home, HomeID: req.HomeID, Kid: c.claims.Kid, NextID: req.NextID, Keep: upstreamPrefix, Refs: refs, Rules: meta.RefRules(req.Rules), Generation: req.Generation},
+	if err := s.index.OpenHome(ctx, meta.HomeOpen{Repo: repo, Home: home, HomeID: req.HomeID, Kid: c.claims.Kid, NextID: req.NextID, Keep: upstreamPrefix, Refs: refs, Rules: meta.RefRules(req.Rules), Generation: req.Generation, Mark: mark},
 		meta.RepoAudit(meta.HomeMoveRoute, meta.HomeReopened, repo, "", *c.actor)); err != nil {
 		return copyRefused(err)
 	}

@@ -54,6 +54,8 @@ func TestFencedWritesRacingDeleteRepo(t *testing.T) {
 	t.Run("a create that read no repo and no tombstone cannot insert after a create, delete and cleanup", func(t *testing.T) { createResumesAfterCleanup(t, s) })
 	t.Run("a manifest swap that read no repo cannot write after a create, delete and cleanup", func(t *testing.T) { manifestResumesAfterCleanup(t, s) })
 	t.Run("a subscription update that read repo A finds it moved to B before A is deleted", func(t *testing.T) { updateSeesMove(t, s) })
+	t.Run("a mark of a home waits for the accepted commits that are in flight", func(t *testing.T) { markWaits(t, s) })
+	t.Run("a change of the guards and a read end a stored mark without a deadlock", func(t *testing.T) { guardsWaitForRead(t, s) })
 	t.Run("a change of the rules that waits for the lock past the end of its grant is refused", func(t *testing.T) { ruleWaitsPastItsGrant(t, s) })
 	for _, c := range racedWrites(now) {
 		t.Run(c.name, func(t *testing.T) { writeRacesDelete(t, s, c, now) })

@@ -60,6 +60,12 @@ func (r rig) switchAgain(rules api.RefRules) error {
 	return near.SwitchHomeMove(r.T.Context(), hometest.Path, api.SwitchHomeMove{Home: "east", Token: run, Rules: rules, Guards: api.HomeGuards{Forward: []string{"main"}, Fixed: []string{}}})
 }
 
+func (r rig) openAt(open api.OpenHomeCopy) error {
+	r.T.Helper()
+	_, err := r.asWest(r.Key, grant.ScopeWrite).OpenHomeCopy(r.T.Context(), open)
+	return err
+}
+
 func (r rig) homeHas(sha string) bool {
 	r.T.Helper()
 	held, err := client.New(r.Home.URL, client.StaticGrant(r.Home.ReadGrant(r.T, hometest.Repo)), hometest.Patient).Has(r.T.Context(), []string{sha})
@@ -122,9 +128,9 @@ func TestASecondMoveRepairsAHoleOfTheClosedCopy(t *testing.T) {
 	refs, err := r.Reader().Refs(ctx)
 	r.must(err)
 	open := api.OpenHomeCopy{HomeID: p.HomeID, Refs: refs, Check: true}
-	refusedFor(t, r.asWest(r.Key, grant.ScopeWrite).OpenHomeCopy(ctx, open), api.MoveNotProven)
+	refusedFor(t, r.openAt(open), api.MoveNotProven)
 	open.NextID, open.Check = "hm_00000000000000000000", false
-	refusedFor(t, r.asWest(r.Key, grant.ScopeWrite).OpenHomeCopy(ctx, open), api.MoveNotProven)
+	refusedFor(t, r.openAt(open), api.MoveNotProven)
 	refusedFor(t, r.switchAgain(api.RefRules{}), api.MoveNotProven)
 
 	r.Set(nil)
@@ -242,7 +248,7 @@ func TestASecondMoveOpensTheClosedCopy(t *testing.T) {
 
 	r.back(3)
 	r.permit(r.startAgain())
-	refusedFor(t, r.asWest(r.Key, grant.ScopeWrite).OpenHomeCopy(ctx, late), api.MoveCopyChanged)
+	refusedFor(t, r.openAt(late), api.MoveCopyChanged)
 	if row, err := east.Repo(ctx, hometest.Path); err != nil || row.Home != "west" {
 		t.Errorf("the closed copy after a late open = %+v, %v", row, err)
 	}

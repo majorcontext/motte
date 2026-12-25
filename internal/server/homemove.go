@@ -44,6 +44,9 @@ type moveRefused struct {
 	ref      string
 	until    time.Time
 	want, at string
+	// back are the guarded refs that an open would move back or remove, and more counts the ones that it does not name.
+	back []api.RefBack
+	more int
 }
 
 var moveTexts = map[api.MoveReason]string{
@@ -70,12 +73,23 @@ var moveTexts = map[api.MoveReason]string{
 	api.MoveNoPermit:     "the closed copy has no permit to open that runs: an operator there must give one",
 	api.MoveCopyChanged:  "the closed copy is not the one of the start of the move: abandon the move, and start it again",
 	api.MoveCopyBroken:   "the closed copy has an object that a send cannot repair",
+	api.MoveRefGoesBack:  "guarded refs would go back or away. An operator who knows why accepts each one with its command",
+	api.MoveHomeOlder:    "a replica of the server with the closed copy can run an older release: replace every replica there first",
 }
 
 func (e *moveRefused) Error() string {
 	text := moveTexts[e.reason]
 	if e.ref != "" {
 		text += ": " + e.ref
+	}
+	if len(e.back) > 0 {
+		names := make([]string, len(e.back))
+		for i, ref := range e.back {
+			names[i] = ref.Name
+		}
+		if text += ": " + strings.Join(names, ", "); e.more > 0 {
+			text += fmt.Sprintf(" and %d more", e.more)
+		}
 	}
 	if !e.until.IsZero() {
 		text += ". Try again after " + e.until.UTC().Format(time.RFC3339)
@@ -89,6 +103,9 @@ func (e *moveRefused) details() map[string]any {
 		if v != "" {
 			d[k] = v
 		}
+	}
+	if len(e.back) > 0 {
+		d["refs"], d["more"] = e.back, e.more
 	}
 	if !e.until.IsZero() {
 		d["until"] = e.until
@@ -653,7 +670,7 @@ func (st *homeStep) switchTo(ctx context.Context, req api.SwitchHomeMove, actor 
 		}
 	}
 	if st.closed != "" {
-		if err := p.wouldOpen(ctx, req.Rules); err != nil {
+		if _, err := p.wouldOpen(ctx, req.Rules, req.Guards); err != nil {
 			return err
 		}
 	}
@@ -666,10 +683,11 @@ func (st *homeStep) switchTo(ctx context.Context, req api.SwitchHomeMove, actor 
 
 // wouldOpen asks the closed copy right before the switch, because nobody can write the repository between the switch and
 // the open.
-func (p *refsPass) wouldOpen(ctx context.Context, rules api.RefRules) error {
-	open := api.OpenHomeCopy{HomeID: p.closed, Rules: rules, Check: true}
+func (p *refsPass) wouldOpen(ctx context.Context, rules api.RefRules, guards api.HomeGuards) (api.HomeOpenCheck, error) {
+	open := api.OpenHomeCopy{HomeID: p.closed, Rules: rules, Guards: guards, Check: true}
 	for name, commit := range p.here {
 		open.Refs = append(open.Refs, api.Ref{Name: name, Commit: commit})
 	}
-	return p.noRepo(p.h.openCopy(ctx, p.repo, open))
+	out, err := p.h.openCopy(ctx, p.repo, open)
+	return out, p.noRepo(err)
 }

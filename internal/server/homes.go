@@ -261,7 +261,8 @@ func (h *homePeer) failed(ctx context.Context, err error) error {
 		return homeConflict(err)
 	case errors.Is(err, client.ErrHomeMoveRefused) && errors.As(err, &answer):
 		why, _ := answer.Details["reason"].(string)
-		return &moveRefused{reason: api.MoveReason(why), home: h.name}
+		refs, more := answer.RefsBack()
+		return &moveRefused{reason: api.MoveReason(why), home: h.name, back: backOfPeer(refs), more: more}
 	case errors.Is(err, client.ErrHomeElsewhere):
 		reason = homeClosed
 	case errors.As(err, &answer) && (answer.Status == http.StatusUnauthorized || answer.Status == http.StatusForbidden):

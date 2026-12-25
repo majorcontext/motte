@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -46,15 +47,20 @@ func (e *homeRefRefused) code() api.Code {
 	return api.CodeHomeRefRewritten
 }
 
-// accept is the command that accepts the move. The home chose the name of the ref, so a shell must not read it.
-func (e *homeRefRefused) accept() string {
-	name := e.ref
+func (e *homeRefRefused) accept() string { return acceptCommand(e.repo, e.ref, e.from, e.to) }
+
+// acceptCommand is the command that accepts a move of the ref name, or with an empty to that it is gone. The home chose the
+// name, so a shell must not read it.
+func acceptCommand(repo, name, from, to string) string {
 	if strings.ContainsFunc(name, func(c rune) bool {
 		return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("/._-", c))
 	}) {
 		name = "'" + strings.ReplaceAll(name, "'", `'\''`) + "'"
 	}
-	return fmt.Sprintf("motte repo accept --from %s --to %s -- %s %s", e.from, e.to, strings.TrimPrefix(e.repo, repos.Prefix+":"), name)
+	if to = "--to " + to; to == "--to " {
+		to = "--gone"
+	}
+	return fmt.Sprintf("motte repo accept --from %s %s -- %s %s", from, to, strings.TrimPrefix(repo, repos.Prefix+":"), name)
 }
 
 func (e *homeRefRefused) Error() string {
@@ -123,7 +129,7 @@ func (s *Server) acceptHomeRef(w http.ResponseWriter, r *http.Request, c call) e
 	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
-	if !repoPath.MatchString(r.PathValue("path")) || !refname.Valid(req.Ref) || !lowerHex(req.From, 40, 40) || !lowerHex(req.To, 40, 40) {
+	if !repoPath.MatchString(r.PathValue("path")) || !refname.Valid(req.Ref) || !lowerHex(req.From, 40, 40) || req.Gone != (req.To == "") || !req.Gone && !lowerHex(req.To, 40, 40) {
 		return errBody
 	}
 	row, err := s.index.Repo(r.Context(), r.PathValue("path"))
@@ -131,8 +137,8 @@ func (s *Server) acceptHomeRef(w http.ResponseWriter, r *http.Request, c call) e
 		return err
 	}
 	repo := repos.Text(row.Path)
-	e := meta.RepoAudit(meta.HomeAcceptRoute, meta.HomeRefAccepted+" "+req.From+" "+req.To, repo, req.Ref, operatorActor(c))
-	if err := s.index.MoveHomeRef(r.Context(), meta.HomeRefMove{Repo: repo, HomeID: row.HomeID, Name: req.Ref, Old: req.From, Commit: req.To}, &e); err != nil {
+	e := meta.RepoAudit(meta.HomeAcceptRoute, meta.HomeRefAccepted+" "+req.From+" "+cmp.Or(req.To, homeGone), repo, req.Ref, operatorActor(c))
+	if err := s.index.AcceptHomeRef(r.Context(), meta.HomeRefMove{Repo: repo, HomeID: row.HomeID, Name: req.Ref, Old: req.From, Commit: req.To}, e); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -233,7 +239,7 @@ func (s *Server) judgeHomeRefs(r *http.Request, hr *homeRead, was map[string]str
 		if err := s.homeDescends(r, hr, ref, old); err != nil {
 			return false, err
 		}
-		err := s.index.MoveHomeRef(r.Context(), meta.HomeRefMove{Repo: hr.repo.String(), HomeID: hr.id, Name: ref.Name, Old: old, Commit: ref.Commit, Under: &hr.guards}, nil)
+		err := s.index.MoveHomeRef(r.Context(), meta.HomeRefMove{Repo: hr.repo.String(), HomeID: hr.id, Name: ref.Name, Old: old, Commit: ref.Commit, Under: &hr.guards})
 		if errors.Is(err, meta.ErrHomeChanged) {
 			return false, nil
 		}

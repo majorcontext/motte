@@ -36,8 +36,14 @@ type HomeRefStore interface {
 	AddHomeRefs(ctx context.Context, repo, homeID string, commits map[string]string) (int, error)
 	// MoveHomeRef makes m.Commit the accepted one of the ref m.Name when the accepted one is m.Old and, for a non-nil
 	// m.Under, the guards of the repository are m.Under. A lost move is *HomeRefConflict, whose Current is m.Old when only
-	// the guards differ. A non-nil e is stored in the same unit.
-	MoveHomeRef(ctx context.Context, m HomeRefMove, e *AuditEntry) error
+	// the guards differ.
+	MoveHomeRef(ctx context.Context, m HomeRefMove) error
+	// AcceptHomeRef is MoveHomeRef for an operator, and stores e in the same unit. An empty m.Commit accepts that the ref is
+	// gone. In a closed repository, a ref with no accepted commit has the one of its last list. An accept there changes no
+	// ref: a home elsewhere that opens the repository again asks for it, and the open removes it.
+	AcceptHomeRef(ctx context.Context, m HomeRefMove, e AuditEntry) error
+	// ReplacedRefs returns what the last OpenHome of repo replaced, by kind and name. It is empty for an unknown repo.
+	ReplacedRefs(ctx context.Context, repo string) ([]ReplacedRef, error)
 	// HomeTips returns the recorded tips of the refs names of repo, or of all its refs when there are no names. It is
 	// empty for an unknown repo.
 	HomeTips(ctx context.Context, repo string, names ...string) ([]HomeTip, error)
@@ -55,6 +61,21 @@ type HomeTip struct {
 	Generation     int64
 	SeenAt, GoneAt time.Time
 }
+
+// ReplacedRef is a ref as it was before the last OpenHome of its repository. At is the time of the open, or for a tip the
+// time when this server saw it.
+type ReplacedRef struct {
+	Kind, Name, Commit string
+	At                 time.Time
+}
+
+// The kinds of a ReplacedRef: a ref that this server had, a commit that it accepted from the home, which is empty for a ref
+// that an operator accepted as gone, and the last tip that it saw there.
+const (
+	ReplacedStored   = "stored"
+	ReplacedAccepted = "accepted"
+	ReplacedTip      = "tip"
+)
 
 // HomeRefMove moves the accepted commit of one ref.
 type HomeRefMove struct {

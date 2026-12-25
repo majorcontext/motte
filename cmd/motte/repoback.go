@@ -44,6 +44,8 @@ func (m *repoBack) run(ctx context.Context) error {
 		return fmt.Errorf("read the state of the home: %w", err)
 	case at.Closed:
 		m.sayClosed(at.Home)
+		// The open gives the same refusal, and must not wait for a list that fails.
+		_ = m.lose(ctx, m.near.admin.CheckHomeReturn)
 		return m.open(ctx, nil, api.RefRules{})
 	}
 	if _, err := m.home.admin.StartHomeReturn(ctx, m.path, at.Kid); err != nil {
@@ -56,9 +58,14 @@ func (m *repoBack) run(ctx context.Context) error {
 	if !sameRules(at.Rules, rules) {
 		m.say("the ref rules of %s win: protected %q, fixed %q. This server had protected %q, fixed %q", at.Home, rules.Protected, rules.Fixed, at.Rules.Protected, at.Rules.Fixed)
 	}
-	for range moveHolds {
+	for i := range moveHolds {
 		if err := m.copy(ctx, m.pass); err != nil {
 			return err
+		}
+		if i == 0 {
+			if err := m.lose(ctx, m.near.admin.CheckHomeReturn); err != nil {
+				return err
+			}
 		}
 		refs, rules, err := m.closeHome(ctx, at.Home)
 		if err != nil {
@@ -131,6 +138,9 @@ func (m *repoBack) open(ctx context.Context, refs map[string]string, rules api.R
 		if err = m.copy(ctx, m.pass); err == nil {
 			err = m.tryOpen(open)
 		}
+	}
+	if reasonOf(err) == api.MoveRefGoesBack {
+		return fmt.Errorf("NOBODY CAN WRITE THE REPOSITORY until this server is open, and it did not open: %w", err)
 	}
 	if err != nil {
 		return fmt.Errorf("open this server: %w\nNOBODY CAN WRITE THE REPOSITORY until this server is open. Run the command again:\n  %s", err, m.again)

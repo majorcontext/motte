@@ -416,11 +416,39 @@ type HomeGuards struct {
 }
 
 // AcceptHomeRef is the body of POST /v1/repos/{path}/home-refs/accept: To becomes the accepted commit of Ref when it is
-// From now.
+// From now. Gone, in place of To, accepts that the ref is no more.
 type AcceptHomeRef struct {
 	Ref  string `json:"ref"`
 	From string `json:"from"`
-	To   string `json:"to"`
+	To   string `json:"to,omitempty"`
+	Gone bool   `json:"gone,omitempty"`
+}
+
+// RefBack is a ref that an open would move from From to a commit that does not descend from it, or with an empty To would
+// remove. Accept is the command that accepts this for a guarded ref. For one that goes, Last is the commit that the server
+// saw last at the home, at SeenAt.
+type RefBack struct {
+	Name   string     `json:"name"`
+	From   string     `json:"from"`
+	To     string     `json:"to,omitempty"`
+	Reason string     `json:"reason"`
+	Accept string     `json:"accept,omitempty"`
+	Last   string     `json:"last,omitempty"`
+	SeenAt *time.Time `json:"seen_at,omitempty"`
+}
+
+// HomeOpenCheck is the answer of a check before an open that no guarded ref stops. Refs are refs without a guard that go
+// back or away, at most 100, More counts the others, and Left counts the ones that the check had no time to compare.
+type HomeOpenCheck struct {
+	Refs []RefBack `json:"refs"`
+	More int       `json:"more"`
+	Left int       `json:"left"`
+}
+
+// CheckHomeMove is the body of POST /v1/repos/{path}/home-move/check, for the guards of the switch.
+type CheckHomeMove struct {
+	Guards          HomeGuards `json:"guards"`
+	WithoutUpstream bool       `json:"without_upstream,omitempty"`
 }
 
 // StartHomeMove is the body of PUT /v1/repos/{path}/home-move, which starts the move of a repository of this server, or
@@ -473,15 +501,16 @@ type HomeCopyBroken struct {
 }
 
 // OpenHomeCopy is the body of POST /v1/vcs/home/open, which only the key of another server can send. It makes the closed
-// copy with the ID HomeID the home of the repository again, with Refs and Rules, and NextID becomes its ID. Check only
-// says whether an open would pass now.
+// copy with the ID HomeID the home of the repository again, with Refs and Rules, and NextID becomes its ID. Guards are the
+// ones that the caller gets. Check only says whether an open would pass now, with a HomeOpenCheck.
 type OpenHomeCopy struct {
-	HomeID     string   `json:"home_id"`
-	NextID     string   `json:"next_id"`
-	Refs       []Ref    `json:"refs"`
-	Rules      RefRules `json:"rules"`
-	Generation int64    `json:"generation"`
-	Check      bool     `json:"check,omitempty"`
+	HomeID     string     `json:"home_id"`
+	NextID     string     `json:"next_id"`
+	Refs       []Ref      `json:"refs"`
+	Rules      RefRules   `json:"rules"`
+	Guards     HomeGuards `json:"guards"`
+	Generation int64      `json:"generation"`
+	Check      bool       `json:"check,omitempty"`
 }
 
 // HomeMove is a move that has not switched yet. HoldUntil is the end of its last hold, also when that is over.
@@ -616,6 +645,8 @@ const (
 	MoveNoPermit     MoveReason = "no_permit"
 	MoveCopyChanged  MoveReason = "copy_changed"
 	MoveCopyBroken   MoveReason = "copy_broken"
+	MoveRefGoesBack  MoveReason = "ref_goes_back"
+	MoveHomeOlder    MoveReason = "home_older"
 )
 
 // DeleteRepoResponse is the 202 answer of DELETE /v1/repos/{path}: the delete is under way.

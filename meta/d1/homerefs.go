@@ -12,7 +12,7 @@ import (
 
 func (s *Store) SetHomeGuards(ctx context.Context, repo, homeID string, g meta.HomeGuards, e meta.AuditEntry) error {
 	res, err := s.write(ctx, "set home guards", Q(sqlcore.SetHomeGuards, repo, sqlcore.EncodeGuards(&g), homeID),
-		auditStmt(sqlcore.HomeGuardsAudit, e, homeID))
+		auditStmt(sqlcore.HomeGuardsAudit, e, homeID), Q(sqlcore.EndMark, repo))
 	if refused := (*StatementError)(nil); errors.As(err, &refused) {
 		if why := sqlcore.GuardsRefused(refused.Message); why != nil {
 			return why
@@ -62,7 +62,7 @@ func (s *Store) AddHomeRefs(ctx context.Context, repo, homeID string, commits ma
 	if err != nil {
 		return 0, fmt.Errorf("d1: add home refs: %w", err)
 	}
-	res, err := s.write(ctx, "add home refs", Q(sqlcore.AddHomeRefs, repo, string(list), homeID), Q(sqlcore.ReadHomeRef, repo, ""))
+	res, err := s.write(ctx, "add home refs", Q(sqlcore.AddHomeRefs, repo, string(list), homeID), Q(sqlcore.ReadHomeRef, repo, ""), Q(sqlcore.EndMark, repo))
 	if err != nil {
 		return 0, err
 	}
@@ -86,24 +86,47 @@ func (s *Store) homedAs(ctx context.Context, op, repo, homeID string, rows []Row
 	return commit, err
 }
 
-func (s *Store) MoveHomeRef(ctx context.Context, m meta.HomeRefMove, e *meta.AuditEntry) error {
-	stmts := []Stmt{Q(sqlcore.MoveHomeRef, m.Repo, m.Name, m.Old, m.Commit, sqlcore.EncodeGuards(m.Under), m.HomeID), Q(sqlcore.ReadHomeRef, m.Repo, m.Name)}
-	if e != nil {
-		stmts = append([]Stmt{auditStmt(sqlcore.HomeRefAudit, *e, m.HomeID, m.Old, sqlcore.EncodeGuards(m.Under))}, stmts...)
-	}
-	res, err := s.write(ctx, "move home ref", stmts...)
-	if err != nil {
+func (s *Store) MoveHomeRef(ctx context.Context, m meta.HomeRefMove) error {
+	res, err := s.write(ctx, "move home ref", Q(sqlcore.MoveHomeRef, m.Repo, m.Name, m.Old, m.Commit, sqlcore.EncodeGuards(m.Under), m.HomeID), Q(sqlcore.ReadHomeRef, m.Repo, m.Name), Q(sqlcore.EndMark, m.Repo))
+	if err != nil || res[0].Changes > 0 {
 		return err
 	}
-	move, read := res[len(res)-2], res[len(res)-1]
-	if move.Changes > 0 {
-		return nil
-	}
-	current, err := s.homedAs(ctx, "move home ref", m.Repo, m.HomeID, read.Rows)
+	current, err := s.homedAs(ctx, "move home ref", m.Repo, m.HomeID, res[1].Rows)
 	if err != nil {
 		return err
 	}
 	return &meta.HomeRefConflict{Current: current}
+}
+
+func (s *Store) AcceptHomeRef(ctx context.Context, m meta.HomeRefMove, e meta.AuditEntry) error {
+	if done, err := s.unit(ctx, "accept home ref", 1, sqlcore.AcceptStmts(m, e, micros())); err != nil || done {
+		return err
+	}
+	var current string
+	if err := s.readOne(ctx, "read accepted commit", []any{&current}, sqlcore.ReadAccepted, m.Repo, m.Name); err != nil {
+		return err
+	}
+	h, _, _, err := s.homeState(ctx, m.Repo)
+	return sqlcore.AcceptRefused(err, h, m, current)
+}
+
+func (s *Store) ReplacedRefs(ctx context.Context, repo string) (out []meta.ReplacedRef, err error) {
+	var last meta.ReplacedRef
+	for n := s.page(2000); ; {
+		rows, err := s.read(ctx, "list replaced refs", sqlcore.ReplacedRefs, repo, last.Kind, last.Name, n)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if last, err = sqlcore.ScanReplaced(row.Scan); err != nil {
+				return nil, fmt.Errorf("d1: list replaced refs: %w", err)
+			}
+			out = append(out, last)
+		}
+		if len(rows) < n {
+			return out, nil
+		}
+	}
 }
 
 func auditStmt(insert string, e meta.AuditEntry, more ...any) Stmt {

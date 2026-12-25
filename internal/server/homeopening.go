@@ -147,12 +147,31 @@ func (p *refsPass) sendWhole(ctx context.Context, hr *homeRead, commit string, p
 }
 
 // openCopy opens the closed copy at h as the home, or with check says whether it would open now.
-func (h *homePeer) openCopy(ctx context.Context, repo string, open api.OpenHomeCopy) error {
+func (h *homePeer) openCopy(ctx context.Context, repo string, open api.OpenHomeCopy) (out api.HomeOpenCheck, err error) {
 	op := "open"
 	if open.Check {
 		op = "check_open"
 	}
-	return h.call(ctx, repo, op, moveOnBehalf(), func(ctx context.Context, cl *client.Client) error { return cl.OpenHomeCopy(ctx, open) })
+	older := false
+	err = h.call(ctx, repo, op, moveOnBehalf(), func(ctx context.Context, cl *client.Client) (err error) {
+		out, err = cl.OpenHomeCopy(ctx, open)
+		var answer *client.Error
+		older = errors.As(err, &answer) && answer.Status == http.StatusBadRequest
+		return err
+	})
+	var refused *moveRefused
+	switch {
+	case older:
+		// A release without the guards does not know the field. It would open without the check.
+		return out, &moveRefused{reason: api.MoveHomeOlder, home: h.name}
+	case errors.As(err, &refused):
+		for i := range refused.back {
+			ref := &refused.back[i]
+			ref.Accept = acceptCommand(repo, ref.Name, ref.From, ref.To)
+		}
+	}
+	out.Refs = append([]api.RefBack{}, backOfPeer(out.Refs)...)
+	return out, err
 }
 
 // openHomeMove ends a move to a closed copy after the switch: the copy opens with the refs and the rules of here, and then
@@ -169,19 +188,12 @@ func (s *Server) openHomeMove(w http.ResponseWriter, r *http.Request, _ call) er
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	}
-	h, repo := s.homes.byName[row.Home], repos.Text(path)
-	if h == nil {
-		return &moveRefused{reason: api.MoveUnknownHome, home: row.Home}
-	}
-	mine, err := s.openingHome(ctx, repo, row.HomeID)
+	h, open, err := s.openingCopy(ctx, row)
 	if err != nil {
 		return err
 	}
-	open := api.OpenHomeCopy{HomeID: row.Opening.ClosedID, NextID: row.Opening.NextID, Generation: mine.Generation, Rules: rulesView(mine.Rules), Refs: make([]api.Ref, len(mine.Refs))}
-	for i, ref := range mine.Refs {
-		open.Refs[i] = refView(ref)
-	}
-	if err := h.openCopy(ctx, repo, open); err != nil {
+	repo := repos.Text(path)
+	if _, err := h.openCopy(ctx, repo, open); err != nil {
 		return err
 	}
 	if err := s.index.FinishOpen(ctx, repo, row.HomeID); err != nil {

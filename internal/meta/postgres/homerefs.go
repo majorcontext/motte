@@ -30,6 +30,9 @@ func (s *Store) SetHomeGuards(ctx context.Context, repo, homeID string, g meta.H
 			h, err := homeState(ctx, tx, repo)
 			return sqlcore.Refused(err, h.Guarded(homeID), meta.ErrHomeChanged)
 		}
+		if err := endMark(ctx, tx, repo); err != nil {
+			return err
+		}
 		return insertAudit(ctx, tx, e)
 	}, repo))
 }
@@ -68,6 +71,9 @@ func (s *Store) AddHomeRefs(ctx context.Context, repo, homeID string, commits ma
 		if _, err := homedAs(ctx, tx, repo, homeID); err != nil {
 			return err
 		}
+		if err := endMark(ctx, tx, repo); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `INSERT INTO home_refs (repo, name, commit_sha) SELECT $1, * FROM unnest($2::text[], $3::text[]) ON CONFLICT (repo, name) DO NOTHING`, repo, names, list)
 		n = int(tag.RowsAffected())
 		return err
@@ -93,21 +99,18 @@ func homedAs(ctx context.Context, tx pgx.Tx, repo, homeID string) (guards string
 	return guards, err
 }
 
-func (s *Store) MoveHomeRef(ctx context.Context, m meta.HomeRefMove, e *meta.AuditEntry) error {
+func (s *Store) MoveHomeRef(ctx context.Context, m meta.HomeRefMove) error {
 	return homeErr("move home ref", s.fenced(ctx, func(tx pgx.Tx) error {
 		guards, err := homedAs(ctx, tx, m.Repo, m.HomeID)
 		if err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE home_refs SET commit_sha = $4 WHERE repo = $1 AND name = $2 AND commit_sha = $3 AND $5`, m.Repo, m.Name, m.Old, m.Commit, m.Under == nil || guards == sqlcore.EncodeGuards(m.Under))
-		if err != nil {
+		if err := endMark(ctx, tx, m.Repo); err != nil {
 			return err
 		}
-		if tag.RowsAffected() > 0 {
-			if e == nil {
-				return nil
-			}
-			return insertAudit(ctx, tx, *e)
+		tag, err := tx.Exec(ctx, `UPDATE home_refs SET commit_sha = $4 WHERE repo = $1 AND name = $2 AND commit_sha = $3 AND $5`, m.Repo, m.Name, m.Old, m.Commit, m.Under == nil || guards == sqlcore.EncodeGuards(m.Under))
+		if err != nil || tag.RowsAffected() > 0 {
+			return err
 		}
 		var current string
 		if err := tx.QueryRow(ctx, readHomeRef, m.Repo, m.Name).Scan(&current); err != nil {
@@ -115,6 +118,46 @@ func (s *Store) MoveHomeRef(ctx context.Context, m meta.HomeRefMove, e *meta.Aud
 		}
 		return &meta.HomeRefConflict{Current: current}
 	}, m.Repo))
+}
+
+func (s *Store) AcceptHomeRef(ctx context.Context, m meta.HomeRefMove, e meta.AuditEntry) error {
+	return s.alone(ctx, "accept home ref", m.Repo, func(tx pgx.Tx, h sqlcore.HomeState) error {
+		if err := h.Guarded(m.HomeID); err != nil {
+			return err
+		}
+		var current string
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(NULLIF((SELECT commit_sha FROM home_refs WHERE repo = $1 AND name = $2), ''), (SELECT commit_sha FROM refs WHERE repo = $1 AND name = $2 AND $3), '')`, m.Repo, m.Name, h.Kid != "").Scan(&current); err != nil {
+			return err
+		}
+		if current != m.Old {
+			return &meta.HomeRefConflict{Current: current}
+		}
+		if err := endMark(ctx, tx, m.Repo); err != nil {
+			return err
+		}
+		st := sqlcore.Stmt{SQL: `INSERT INTO home_refs (repo, name, commit_sha) VALUES ($1, $2, $3) ON CONFLICT (repo, name) DO UPDATE SET commit_sha = EXCLUDED.commit_sha`, Args: []any{m.Repo, m.Name, m.Commit}}
+		if m.Commit == "" && h.Kid == "" {
+			st = sqlcore.Stmt{SQL: `DELETE FROM home_refs WHERE repo = $1 AND name = $2`, Args: []any{m.Repo, m.Name}}
+		}
+		if _, err := tx.Exec(ctx, st.SQL, st.Args...); err != nil {
+			return err
+		}
+		return insertAudit(ctx, tx, e)
+	})
+}
+
+func (s *Store) ReplacedRefs(ctx context.Context, repo string) ([]meta.ReplacedRef, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT kind, name, commit_sha, at FROM replaced_refs WHERE repo = $1 ORDER BY kind, name COLLATE "C"`, repo)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list replaced refs: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (r meta.ReplacedRef, err error) {
+		return r, row.Scan(&r.Kind, &r.Name, &r.Commit, &r.At)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list replaced refs: %w", err)
+	}
+	return out, nil
 }
 
 func (s *Store) HomeTips(ctx context.Context, repo string, names ...string) ([]meta.HomeTip, error) {

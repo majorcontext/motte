@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -203,8 +204,9 @@ func runRepoAccept(ctx context.Context, args []string, getenv func(string) strin
 	fs.SetOutput(stderr)
 	from := fs.String("from", "", "the commit that the service accepted last")
 	to := fs.String("to", "", "the commit to accept")
-	const usage = "motte repo accept --from COMMIT --to COMMIT -- PATH REF"
-	if fs.Parse(args) != nil || fs.NArg() != 2 || *from == "" || *to == "" {
+	gone := fs.Bool("gone", false, "accept that the ref is no more, in place of --to")
+	const usage = "motte repo accept --from COMMIT (--to COMMIT | --gone) -- PATH REF"
+	if fs.Parse(args) != nil || fs.NArg() != 2 || *from == "" || *gone != (*to == "") {
 		fmt.Fprintln(stderr, "usage: "+usage)
 		return 2
 	}
@@ -212,11 +214,11 @@ func runRepoAccept(ctx context.Context, args []string, getenv func(string) strin
 	if c == nil {
 		return code
 	}
-	if err := c.AcceptHomeRef(ctx, fs.Arg(0), api.AcceptHomeRef{Ref: fs.Arg(1), From: *from, To: *to}); err != nil {
+	if err := c.AcceptHomeRef(ctx, fs.Arg(0), api.AcceptHomeRef{Ref: fs.Arg(1), From: *from, To: *to, Gone: *gone}); err != nil {
 		fmt.Fprintln(stderr, "motte repo accept:", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "accepted %s at %s\n", fs.Arg(1), *to)
+	fmt.Fprintf(stdout, "accepted %s at %s\n", fs.Arg(1), cmp.Or(*to, "no commit: it is gone"))
 	return 0
 }
 

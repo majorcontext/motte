@@ -18,6 +18,8 @@ var (
 	ErrHomeChanged = errors.New("meta: the home of the repository changed since the caller read it")
 	// ErrHomeOpening is new guards for a repository whose home may not be open yet, or an open in its place.
 	ErrHomeOpening = errors.New("meta: the move of the repository to its home is not finished")
+	// ErrMarkOver is an open whose HomeOpen.Mark is over: the guards or an accepted commit can have changed after MarkHome.
+	ErrMarkOver = errors.New("meta: the guards or the accepted commits of the repository changed since the caller marked it")
 	// ErrNoPermit is an open of a closed repository without a permit of its operator, or after the end of it.
 	ErrNoPermit = errors.New("meta: no permit to open the closed repository runs")
 )
@@ -57,13 +59,15 @@ type ClosedHome struct {
 
 // HomeOpen makes this server the home of Repo again, in place of Home, which is closed with Refs, Rules and Generation.
 // The refs whose names start with Keep are no part of it. With a Kid, it is this server that is closed, towards that key,
-// and Home has moved Repo here again. NextID becomes the Repo.HomeID; empty takes a new one.
+// and Home has moved Repo here again. NextID becomes the Repo.HomeID; empty takes a new one. A Mark is the one that
+// the caller took before it read the guards and the accepted commits to compare Refs with.
 type HomeOpen struct {
 	Repo, Home, HomeID, Keep string
 	Kid, NextID              string
 	Refs                     []Ref
 	Rules                    RefRules
 	Generation               int64
+	Mark                     string
 }
 
 // HomeReturnStore takes a repository back from its home. The home closes before the other server opens, so no
@@ -85,10 +89,15 @@ type HomeReturnStore interface {
 	// RekeyClosed closes a repository towards k.Next in place of k.Kid and stores e, in one unit. ErrHomeHere,
 	// ErrClosedToOther, *HomeElsewhere when the home is not k.Home, and ErrHomeChanged.
 	RekeyClosed(ctx context.Context, k HomeRekey, e AuditEntry) error
-	// OpenHome gives each ref of o.Refs a generation above o.Generation, removes the other refs, replaces the rules, forgets the home
+	// MarkHome stores a new mark of repo and returns it. Each write of its guards or of an accepted commit ends the mark, also
+	// one that began before MarkHome and commits after it, so what a caller reads between MarkHome and an OpenHome with the
+	// mark is what holds at the open. ErrHomeHere and ErrHomeChanged.
+	MarkHome(ctx context.Context, repo, homeID string) (string, error)
+	// OpenHome keeps the refs, the accepted commits and the tips of here as the ReplacedRefs, in place of the earlier ones,
+	// gives each ref of o.Refs a generation above o.Generation, removes the other refs, replaces the rules, forgets the home
 	// with its guards and accepted commits, and stores e and one event of the kind WriterOperator for each ref that
 	// changed, in one unit. ErrHomeHere, *HomeElsewhere when the home is not o.Home, ErrHomeChanged and ErrHomeOpening. With
-	// a Kid also ErrClosedToOther and ErrNoPermit, and an open that o.NextID shows as done is no error.
+	// a non-empty o.Mark that is over, ErrMarkOver. With a Kid also ErrClosedToOther and ErrNoPermit, and an open that o.NextID shows as done is no error.
 	OpenHome(ctx context.Context, o HomeOpen, e AuditEntry) error
 	// PermitOpen lets the key of p open the repository that is closed towards it, and stores e, in one unit. A new
 	// permit replaces the last one. ErrHomeHere, ErrClosedToOther, ErrHomeChanged.
@@ -103,6 +112,9 @@ type HomeReturnStore interface {
 	// ErrHomeChanged.
 	FinishOpen(ctx context.Context, repo, homeID string) error
 }
+
+// NewHomeMark returns a random HomeOpen.Mark.
+func NewHomeMark() string { return "mk_" + rand.Text() }
 
 // HomeRekey replaces the key Kid of the server Home, towards which Repo is closed, with its key Next.
 type HomeRekey struct {

@@ -30,9 +30,18 @@ func (m *repoReopen) run(ctx context.Context) error {
 	}
 	m.copy = *move.Closed
 	m.say("%s has a closed copy of %s, which this move opens again", m.to, m.path)
+	listed := false
 	for range moveHolds {
 		if err := m.repoMove.copy(ctx, m.pass); err != nil {
 			return err
+		}
+		if !listed {
+			if err := m.lose(ctx, m.compare); reasonOf(err) == api.MoveNotProven {
+				continue
+			} else if err != nil {
+				return err
+			}
+			listed = true
 		}
 		refs, rules, err := m.switchHome(ctx)
 		if err != nil {
@@ -43,6 +52,10 @@ func (m *repoReopen) run(ctx context.Context) error {
 		}
 	}
 	return fmt.Errorf("no switch in %d holds, because the repository changed. It works here as before. Run the command again at a quiet time", moveHolds)
+}
+
+func (m *repoReopen) compare(ctx context.Context, path string) (api.HomeOpenCheck, error) {
+	return m.near.admin.CheckHomeMove(ctx, path, api.CheckHomeMove{Guards: m.guards, WithoutUpstream: m.withoutUpstream})
 }
 
 func (m *repoReopen) permit(ctx context.Context) error {
@@ -112,11 +125,18 @@ func (m *repoReopen) open(ctx context.Context, refs map[string]string, rules api
 	err := m.permit(ctx)
 	// The copy can be open already, when only its answer was lost. The open names the ID, so it finds that out.
 	if err == nil || reasonOf(err) == api.MoveNotClosed {
+		if refs == nil {
+			// The open gives the same refusal, and must not wait for a list that fails.
+			_ = m.lose(ctx, m.compare)
+		}
 		err = m.tryOpen(func() error { return m.near.admin.OpenHomeMove(ctx, m.path) })
 	}
 	if err == nil {
 		m.say("opened: the home of %s is %s", m.path, m.to)
 		return m.check(ctx, m.home, "open", refs, rules)
+	}
+	if reasonOf(err) == api.MoveRefGoesBack {
+		return fmt.Errorf("NOBODY CAN PUSH until the copy at %s is open, and it did not open: %w", m.to, err)
 	}
 	return fmt.Errorf("open the copy at %s: %w\nEverything of the repository is at this server and reads work, but NOBODY CAN PUSH until the copy is open. Run the command again when that server answers:\n  %s\nWhen that server is lost for ever, read \"Move a repository to the same home again\" in docs/operations.md", m.to, err, m.again)
 }

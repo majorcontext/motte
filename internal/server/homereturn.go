@@ -29,6 +29,7 @@ func (s *Server) registerHomeReturn(mux *http.ServeMux) {
 	for pattern, h := range map[string]func(http.ResponseWriter, *http.Request, call, *homeRead) error{
 		"GET /v1/repos/{path}/home-return":        s.getHomeReturn,
 		"POST /v1/repos/{path}/home-return/pass":  s.passHomeReturn,
+		"POST /v1/repos/{path}/home-return/check": s.checkHomeReturn,
 		"POST /v1/repos/{path}/home-return/close": s.closeHomeReturn,
 		"POST /v1/repos/{path}/home-return/open":  s.openHomeReturn,
 	} {
@@ -132,7 +133,7 @@ func (s *Server) closeHomeReturn(w http.ResponseWriter, r *http.Request, _ call,
 	if !moveToken.MatchString(req.Token) {
 		return errBody
 	}
-	refs, err := s.homeRefs(r, hr)
+	refs, err := s.returnRefs(r, hr)
 	if err == nil {
 		err = s.allProven(r.Context(), hr.repo.String(), hr.h.name, refs)
 	}
@@ -150,10 +151,7 @@ func (s *Server) closeHomeReturn(w http.ResponseWriter, r *http.Request, _ call,
 
 func (s *Server) openHomeReturn(w http.ResponseWriter, r *http.Request, c call, hr *homeRead) error {
 	ctx, repo := r.Context(), hr.repo.String()
-	last, err := hr.last(ctx)
-	if err == nil {
-		err = s.allProven(ctx, repo, hr.h.name, last.Refs)
-	}
+	last, mark, err := s.markedReturn(r, hr)
 	if err != nil {
 		return err
 	}
@@ -161,7 +159,7 @@ func (s *Server) openHomeReturn(w http.ResponseWriter, r *http.Request, c call, 
 	for i, ref := range last.Refs {
 		refs[i] = meta.Ref{Name: ref.Name, Commit: ref.Commit}
 	}
-	if err := s.index.OpenHome(ctx, meta.HomeOpen{Repo: repo, Home: hr.h.name, HomeID: hr.id, Keep: upstreamPrefix, Refs: refs, Rules: meta.RefRules(last.Rules), Generation: last.Generation},
+	if err := s.index.OpenHome(ctx, meta.HomeOpen{Repo: repo, Home: hr.h.name, HomeID: hr.id, Keep: upstreamPrefix, Refs: refs, Rules: meta.RefRules(last.Rules), Generation: last.Generation, Mark: mark},
 		meta.RepoAudit(meta.HomeMoveRoute, meta.HomeOpened+" "+hr.h.name, repo, "", operatorActor(c))); err != nil {
 		return err
 	}
@@ -187,7 +185,7 @@ func (s *Server) proveHome(r *http.Request, hr *homeRead) (out api.HomeReturnPas
 	hr.bring = func(ctx context.Context, sha gitpack.SHA) error {
 		return s.waitProven(ctx, hr, []string{sha.String()}, func([]string) {})
 	}
-	refs, err := s.homeRefs(r, hr)
+	refs, err := s.returnRefs(r, hr)
 	if err != nil {
 		return out, err
 	}
@@ -344,10 +342,17 @@ func (p *proof) copy(lost *gitproto.BrokenError) error {
 
 // homeRefs are the refs that the home has now, after the check of the guarded ones.
 func (s *Server) homeRefs(r *http.Request, hr *homeRead) ([]api.Ref, error) {
-	refs, err := s.readHome(r, hr, func(ctx context.Context) (map[string]string, error) {
-		return s.index.HomeRefs(ctx, hr.repo.String())
-	}, func(ctx context.Context) ([]api.Ref, error) {
-		refs, err := hr.h.list(ctx, hr.repo.String())
+	_, refs, err := s.readHomeRefs(r, hr)
+	return refs, err
+}
+
+// readHomeRefs returns also the accepted commits that it read before the refs. A refusal of a guarded ref comes with both.
+func (s *Server) readHomeRefs(r *http.Request, hr *homeRead) (was map[string]string, refs []api.Ref, err error) {
+	_, err = s.readHome(r, hr, func(ctx context.Context) (_ map[string]string, err error) {
+		was, err = s.index.HomeRefs(ctx, hr.repo.String())
+		return was, err
+	}, func(ctx context.Context) (_ []api.Ref, err error) {
+		refs, err = hr.h.list(ctx, hr.repo.String())
 		for i := range refs {
 			refs[i].Closed = false
 		}
@@ -356,5 +361,5 @@ func (s *Server) homeRefs(r *http.Request, hr *homeRead) ([]api.Ref, error) {
 	if err == nil {
 		s.sawRefs(hr, true, refs)
 	}
-	return refs, err
+	return was, refs, err
 }

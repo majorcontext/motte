@@ -14,6 +14,9 @@ import (
 
 func (s *Store) SetHomeGuards(ctx context.Context, repo, homeID string, g meta.HomeGuards, e meta.AuditEntry) error {
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, sqlcore.EndMark, repo); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, sqlcore.SetHomeGuards, repo, sqlcore.EncodeGuards(&g), homeID)
 		if err != nil {
 			return cmp.Or(sqlcore.GuardsRefused(err.Error()), err)
@@ -69,6 +72,9 @@ func (s *Store) AddHomeRefs(ctx context.Context, repo, homeID string, commits ma
 	}
 	var n int64
 	err = inTx(ctx, s.db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, sqlcore.EndMark, repo); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, sqlcore.AddHomeRefs, repo, string(list), homeID)
 		if err != nil {
 			return err
@@ -85,20 +91,18 @@ func (s *Store) AddHomeRefs(ctx context.Context, repo, homeID string, commits ma
 	return int(n), s.homeErr(ctx, "add home refs", repo, err)
 }
 
-func (s *Store) MoveHomeRef(ctx context.Context, m meta.HomeRefMove, e *meta.AuditEntry) error {
+func (s *Store) MoveHomeRef(ctx context.Context, m meta.HomeRefMove) error {
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, sqlcore.EndMark, m.Repo); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, sqlcore.MoveHomeRef, m.Repo, m.Name, m.Old, m.Commit, sqlcore.EncodeGuards(m.Under), m.HomeID)
 		if err != nil {
 			return err
 		}
 		n, err := res.RowsAffected()
-		switch {
-		case err != nil:
+		if err != nil || n > 0 {
 			return err
-		case n > 0 && e != nil:
-			return keyAudit(ctx, tx, *e)
-		case n > 0:
-			return nil
 		}
 		current, homed, id, err := homeRef(ctx, tx, m.Repo, m.Name)
 		if err == nil {
@@ -110,6 +114,37 @@ func (s *Store) MoveHomeRef(ctx context.Context, m meta.HomeRefMove, e *meta.Aud
 		return &meta.HomeRefConflict{Current: current}
 	})
 	return s.homeErr(ctx, "move home ref", m.Repo, err)
+}
+
+func (s *Store) AcceptHomeRef(ctx context.Context, m meta.HomeRefMove, e meta.AuditEntry) error {
+	if done, err := s.unit(ctx, "accept home ref", 1, sqlcore.AcceptStmts(m, e, micros())); err != nil || done {
+		return err
+	}
+	var current string
+	if err := s.db.QueryRowContext(ctx, sqlcore.ReadAccepted, m.Repo, m.Name).Scan(&current); err != nil {
+		return fmt.Errorf("sqlite: read accepted commit: %w", err)
+	}
+	h, _, _, err := s.homeState(ctx, m.Repo)
+	return sqlcore.AcceptRefused(err, h, m, current)
+}
+
+func (s *Store) ReplacedRefs(ctx context.Context, repo string) (out []meta.ReplacedRef, err error) {
+	rows, err := s.db.QueryContext(ctx, sqlcore.ReplacedRefs, repo, "", "", -1)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list replaced refs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		r, err := sqlcore.ScanReplaced(rows.Scan)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: list replaced refs: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: list replaced refs: %w", err)
+	}
+	return out, nil
 }
 
 func (s *Store) HomeTips(ctx context.Context, repo string, names ...string) ([]meta.HomeTip, error) {

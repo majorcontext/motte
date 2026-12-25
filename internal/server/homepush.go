@@ -110,7 +110,7 @@ func (s *Server) pushHome(r *http.Request, c call, hr *homeRead, w refWrite) (me
 	if accepted == "" {
 		_, _ = s.index.AddHomeRefs(ctx, repo, hr.id, map[string]string{w.Name: w.SHA})
 	} else {
-		_ = s.index.MoveHomeRef(ctx, meta.HomeRefMove{Repo: repo, HomeID: hr.id, Name: w.Name, Old: accepted, Commit: w.SHA, Under: &hr.guards}, nil)
+		_ = s.index.MoveHomeRef(ctx, meta.HomeRefMove{Repo: repo, HomeID: hr.id, Name: w.Name, Old: accepted, Commit: w.SHA, Under: &hr.guards})
 	}
 	return ref, nil
 }
