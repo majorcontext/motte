@@ -185,9 +185,13 @@ func (s *Server) blobClose(ctx context.Context, c *conn, rq request) any {
 	}
 	var sha gitpack.SHA
 	copy(sha[:], sp.name.Sum(nil))
+	gen := s.large.generation()
 	if err := s.storeSpool(ctx, sp, sha); err != nil {
 		sp.discard()
 		return storeFail(err)
+	}
+	if sp.size > gitpack.MaxObjectBytes {
+		s.large.add(gen, sha)
 	}
 	if err := s.Cache.Adopt(sp.f, sha, sp.size); err != nil {
 		sp.discard()

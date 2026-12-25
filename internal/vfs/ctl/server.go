@@ -104,7 +104,10 @@ type Server struct {
 	opWalks      atomic.Int32
 	opReads      sync.WaitGroup
 	knownPresent presence
-	flight       singleflight.Group
+	// large names the blobs over gitpack.MaxObjectBytes that the store has shown to hold: it refused one as too large or
+	// took its upload. A file of the node cache is no such proof, because the repositories of the node share the cache.
+	large  presence
+	flight singleflight.Group
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
@@ -332,6 +335,7 @@ func (s *Server) ObserveRefusal(code api.Code) {
 	switch code {
 	case api.CodeClaimLost, api.CodeRepoDeleted, api.CodeWorkspaceDeleted, api.CodeRepoForbidden, api.CodeUnauthorized:
 		s.knownPresent.clear()
+		s.large.clear()
 		s.ops.clear()
 	}
 }

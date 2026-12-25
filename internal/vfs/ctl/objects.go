@@ -120,11 +120,14 @@ func (s *Server) heldObject(sha gitpack.SHA) (gitpack.Type, []byte, bool) {
 // not end with the request that began it.
 func (s *Server) fetchObject(ctx context.Context, sha gitpack.SHA) (cachedObject, error) {
 	ch := s.flight.DoChan(sha.String(), func() (any, error) {
-		gen := s.knownPresent.generation()
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), objectReadBudget)
+		gen, largeGen := s.knownPresent.generation(), s.large.generation()
+		rctx, cancel := context.WithTimeout(store.WithSizeRefusal(context.WithoutCancel(ctx)), objectReadBudget)
 		defer cancel()
 		t, data, err := s.Store.Object(rctx, sha)
 		if err != nil {
+			if StoreCode(err) == CodeObjectTooLarge {
+				s.large.add(largeGen, sha)
+			}
 			return nil, err
 		}
 		if h := gitpack.Hash(t, data); h != sha {
@@ -156,6 +159,9 @@ func (s *Server) objects(ctx context.Context, rq request) any {
 		}
 		if o, ok := s.known.get(shas[0]); ok {
 			return objectAnswer{o.t.String(), base64.StdEncoding.EncodeToString(o.data)}
+		}
+		if s.large.has(shas[0]) {
+			return newFailure(CodeObjectTooLarge, fmt.Sprintf("ctl: the blob is over %d bytes", gitpack.MaxObjectBytes))
 		}
 		if t, data, ok := s.heldObject(shas[0]); ok {
 			return objectAnswer{t.String(), base64.StdEncoding.EncodeToString(data)}

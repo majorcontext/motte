@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/tel"
@@ -50,6 +52,47 @@ func TestACanceledReadThatALostRaceStartedIsNotLoggedAsAnError(t *testing.T) {
 		}
 		if isErr == lost {
 			t.Errorf("race lost %v: error logged %v\n%s", lost, isErr, logs.String())
+		}
+	}
+}
+
+func TestOnlyAMarkedReadLogsASizeRefusalBelowErrorLevel(t *testing.T) {
+	t.Parallel()
+	object := func(ctx context.Context, st *HTTPStore) error {
+		_, _, err := st.Object(ctx, gitpack.SHA{1})
+		return err
+	}
+	batch := func(ctx context.Context, st *HTTPStore) error {
+		_, err := st.Blobs(ctx, []gitpack.SHA{{1}})
+		return err
+	}
+	marked := WithSizeRefusal(t.Context())
+	for _, tc := range []struct {
+		name  string
+		ctx   context.Context
+		code  api.Code
+		call  func(context.Context, *HTTPStore) error
+		level string
+	}{
+		{"marked object too large", marked, api.CodeObjectTooLarge, object, "INFO"},
+		{"marked batch too large", marked, api.CodeObjectTooLarge, batch, "INFO"},
+		{"object too large", t.Context(), api.CodeObjectTooLarge, object, "ERROR"},
+		{"batch too large", t.Context(), api.CodeObjectTooLarge, batch, "ERROR"},
+		{"marked object absent", marked, api.CodeNotFound, object, "ERROR"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_, _ = fmt.Fprintf(w, `{"error":{"code":%q,"message":"m"}}`, tc.code)
+		}))
+		t.Cleanup(srv.Close)
+		var logs bytes.Buffer
+		st := &HTTPStore{BaseURL: srv.URL, Grant: client.StaticGrant("g"), Tel: tel.Telemetry{Logger: slog.New(slog.NewJSONHandler(&logs, nil))}}
+		var ce *client.Error
+		if err := tc.call(tc.ctx, st); !errors.As(err, &ce) || ce.Code != tc.code {
+			t.Errorf("%s: error %v, want the code %s", tc.name, err, tc.code)
+		}
+		if got := logs.String(); strings.Count(got, `"level":`) != 1 || !strings.Contains(got, `"level":"`+tc.level+`"`) {
+			t.Errorf("%s: want one record at %s, got\n%s", tc.name, tc.level, got)
 		}
 	}
 }
