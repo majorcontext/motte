@@ -445,6 +445,46 @@ type HomeOpenCheck struct {
 	Left int       `json:"left"`
 }
 
+// HomeState is the answer of GET /v1/repos/{path}/home-state: what the server that answers knows of the home of the
+// repository. Known is false when the server does not have the repository.
+type HomeState struct {
+	// Server is the public URL of the server that answers, and empty when it has none.
+	Server string `json:"server"`
+	Known  bool   `json:"known"`
+	// Home is the name of the server that owns the refs, and empty when it is the server that answers. HomeID changes with
+	// each change of the home.
+	Home   string `json:"home,omitempty"`
+	HomeID string `json:"home_id,omitempty"`
+	// Opening means that the closed copy at Home did not open yet, so nobody writes the repository.
+	Opening bool `json:"opening,omitempty"`
+	// Move is a move that started here and did not switch or close.
+	Move *HomeMove `json:"move,omitempty"`
+	// PeerURL is the URL at which this server reaches Home, or without one the home of Move. It is empty when the server
+	// has no entry for that name.
+	PeerURL string `json:"peer_url,omitempty"`
+	// Held means that a hold of Move refuses writes now.
+	Held bool `json:"held,omitempty"`
+	// Replaced means that the last open here replaced refs, which GET /v1/repos/{path}/replaced-refs lists.
+	Replaced bool `json:"replaced,omitempty"`
+}
+
+// ReplacedRefs is one page of GET /v1/repos/{path}/replaced-refs: what the last open of the repository replaced. It is
+// empty when no open did. Cursor is empty on the last page.
+type ReplacedRefs struct {
+	Refs   []ReplacedRef `json:"refs"`
+	Cursor string        `json:"cursor"`
+}
+
+// ReplacedRef is one ref of ReplacedRefs. Kind is stored for a ref that the server had, accepted for a commit that it
+// accepted from the home, and tip for the last one that it saw there. Commit is empty for a ref that an operator accepted
+// as gone. At is the time of the open, and for a tip the time when the server saw it.
+type ReplacedRef struct {
+	Kind   string    `json:"kind"`
+	Name   string    `json:"name"`
+	Commit string    `json:"commit"`
+	At     time.Time `json:"at"`
+}
+
 // CheckHomeMove is the body of POST /v1/repos/{path}/home-move/check, for the guards of the switch.
 type CheckHomeMove struct {
 	Guards          HomeGuards `json:"guards"`

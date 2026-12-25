@@ -128,8 +128,8 @@ func (s *Store) AcceptHomeRef(ctx context.Context, m meta.HomeRefMove, e meta.Au
 	return sqlcore.AcceptRefused(err, h, m, current)
 }
 
-func (s *Store) ReplacedRefs(ctx context.Context, repo string) (out []meta.ReplacedRef, err error) {
-	rows, err := s.db.QueryContext(ctx, sqlcore.ReplacedRefs, repo, "", "", -1)
+func (s *Store) ReplacedRefs(ctx context.Context, repo string, after meta.ReplacedRef, limit int) (out []meta.ReplacedRef, err error) {
+	rows, err := s.db.QueryContext(ctx, sqlcore.ReplacedRefs, repo, after.Kind, after.Name, limit)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list replaced refs: %w", err)
 	}

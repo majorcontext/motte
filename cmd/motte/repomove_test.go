@@ -71,6 +71,10 @@ type moveRun struct {
 	held   time.Time
 	// back is a run with --back and without --to.
 	back bool
+	// state is a run of `motte repo state`.
+	state bool
+	// answer answers a cut call in place of the server.
+	answer http.HandlerFunc
 	// clk is the clock of the run, and nil for the real one. inside runs in the home while it reads the body of a call.
 	clk    clock.Clock
 	inside func(call string)
@@ -162,6 +166,10 @@ func newMoveRig(t *testing.T) moveRig {
 		}
 		if arrives {
 			next.ServeHTTP(httptest.NewRecorder(), q)
+		}
+		if run.answer != nil {
+			run.answer(w, q)
+			return
 		}
 		w.WriteHeader(http.StatusBadGateway)
 	})
@@ -274,7 +282,16 @@ func (r moveRig) record(run *moveRun, args ...string) (int, string, []string) {
 	if run.back {
 		flags = append([]string{"--back"}, r.flags[2:]...)
 	}
-	code := runRepoMove(r.t.Context(), slices.Concat(flags, []string{"--home-url", at + "home"}, args), func(k string) string { return env[k] }, &out, &out, clock.Or(run.clk), run.token)
+	if run.state {
+		flags = r.flags[3:]
+	}
+	args, get := slices.Concat(flags, []string{"--home-url", at + "home"}, args), func(k string) string { return env[k] }
+	var code int
+	if run.state {
+		code = runRepoState(r.t.Context(), args, get, &out, &out, clock.Or(run.clk))
+	} else {
+		code = runRepoMove(r.t.Context(), args, get, &out, &out, clock.Or(run.clk), run.token)
+	}
 	run.open.Wait()
 	return code, out.String(), run.calls
 }

@@ -924,6 +924,19 @@ func (c *Client) HomeReturn(ctx context.Context, path string) (out api.HomeRetur
 	return out, err
 }
 
+// HomeState returns what the server knows of the home of the repository at path, also when it does not have it.
+func (c *Client) HomeState(ctx context.Context, path string) (out api.HomeState, err error) {
+	err = c.do(ctx, http.MethodGet, "/v1/repos"+segs(path, "home-state"), nil, &out)
+	return out, err
+}
+
+// ReplacedRefs returns one page of what the last open of the repository at path replaced. cursor is the one of the page
+// before, and empty for the first one.
+func (c *Client) ReplacedRefs(ctx context.Context, path, cursor string) (out api.ReplacedRefs, err error) {
+	err = c.do(ctx, http.MethodGet, "/v1/repos"+segs(path, "replaced-refs")+"?after="+url.QueryEscape(cursor), nil, &out)
+	return out, err
+}
+
 // CheckHomeReturn says which refs the way back of the repository at path would move back or remove. A guarded one is an
 // ErrHomeMoveRefused with RefsBack. It changes no state of the repository.
 func (c *Client) CheckHomeReturn(ctx context.Context, path string) (out api.HomeOpenCheck, err error) {

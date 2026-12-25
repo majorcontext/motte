@@ -110,23 +110,18 @@ func (s *Store) AcceptHomeRef(ctx context.Context, m meta.HomeRefMove, e meta.Au
 	return sqlcore.AcceptRefused(err, h, m, current)
 }
 
-func (s *Store) ReplacedRefs(ctx context.Context, repo string) (out []meta.ReplacedRef, err error) {
-	var last meta.ReplacedRef
-	for n := s.page(2000); ; {
-		rows, err := s.read(ctx, "list replaced refs", sqlcore.ReplacedRefs, repo, last.Kind, last.Name, n)
-		if err != nil {
-			return nil, err
-		}
-		for _, row := range rows {
-			if last, err = sqlcore.ScanReplaced(row.Scan); err != nil {
-				return nil, fmt.Errorf("d1: list replaced refs: %w", err)
-			}
-			out = append(out, last)
-		}
-		if len(rows) < n {
-			return out, nil
+func (s *Store) ReplacedRefs(ctx context.Context, repo string, after meta.ReplacedRef, limit int) ([]meta.ReplacedRef, error) {
+	rows, err := s.read(ctx, "list replaced refs", sqlcore.ReplacedRefs, repo, after.Kind, after.Name, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]meta.ReplacedRef, len(rows))
+	for i, row := range rows {
+		if out[i], err = sqlcore.ScanReplaced(row.Scan); err != nil {
+			return nil, fmt.Errorf("d1: list replaced refs: %w", err)
 		}
 	}
+	return out, nil
 }
 
 func auditStmt(insert string, e meta.AuditEntry, more ...any) Stmt {

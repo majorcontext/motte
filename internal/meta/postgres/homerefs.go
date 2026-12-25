@@ -146,8 +146,8 @@ func (s *Store) AcceptHomeRef(ctx context.Context, m meta.HomeRefMove, e meta.Au
 	})
 }
 
-func (s *Store) ReplacedRefs(ctx context.Context, repo string) ([]meta.ReplacedRef, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT kind, name, commit_sha, at FROM replaced_refs WHERE repo = $1 ORDER BY kind, name COLLATE "C"`, repo)
+func (s *Store) ReplacedRefs(ctx context.Context, repo string, after meta.ReplacedRef, limit int) ([]meta.ReplacedRef, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT kind, name, commit_sha, at FROM replaced_refs WHERE repo = $1 AND (kind COLLATE "C", name COLLATE "C") > ($2, $3) ORDER BY kind COLLATE "C", name COLLATE "C" LIMIT $4`, repo, after.Kind, after.Name, limit)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list replaced refs: %w", err)
 	}

@@ -42,8 +42,9 @@ type HomeRefStore interface {
 	// gone. In a closed repository, a ref with no accepted commit has the one of its last list. An accept there changes no
 	// ref: a home elsewhere that opens the repository again asks for it, and the open removes it.
 	AcceptHomeRef(ctx context.Context, m HomeRefMove, e AuditEntry) error
-	// ReplacedRefs returns what the last OpenHome of repo replaced, by kind and name. It is empty for an unknown repo.
-	ReplacedRefs(ctx context.Context, repo string) ([]ReplacedRef, error)
+	// ReplacedRefs returns at most limit refs that the last OpenHome of repo replaced, by kind and name, after the kind and
+	// the name of after. It is empty for an unknown repo.
+	ReplacedRefs(ctx context.Context, repo string, after ReplacedRef, limit int) ([]ReplacedRef, error)
 	// HomeTips returns the recorded tips of the refs names of repo, or of all its refs when there are no names. It is
 	// empty for an unknown repo.
 	HomeTips(ctx context.Context, repo string, names ...string) ([]HomeTip, error)

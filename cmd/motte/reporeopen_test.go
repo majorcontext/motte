@@ -64,6 +64,10 @@ func TestRepoMovesAgainAfterAStopAtEachCall(t *testing.T) {
 		t.Parallel()
 		moveRig{t, r.moveServers}.asksFirst(t, returned(moveRig{t, r.moveServers}, 900))
 	})
+	t.Run("the state at each stop", func(t *testing.T) {
+		t.Parallel()
+		moveRig{t, r.moveServers}.saysState(t)
+	})
 	for n, call := range calls {
 		if strings.HasPrefix(call, "GET ") {
 			continue

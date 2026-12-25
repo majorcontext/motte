@@ -481,8 +481,13 @@ func opened(refs ...meta.Ref) meta.HomeOpen {
 
 func wantReplaced(t *testing.T, s meta.Store, want ...string) {
 	t.Helper()
-	refs, err := s.ReplacedRefs(ctx, movedText)
+	refs, err := s.ReplacedRefs(ctx, movedText, meta.ReplacedRef{}, 1)
 	ok(t, err)
+	if len(refs) == 1 {
+		rest, err := s.ReplacedRefs(ctx, movedText, refs[0], 1000)
+		ok(t, err)
+		refs = append(refs, rest...)
+	}
 	var got []string
 	for _, r := range refs {
 		if got = append(got, r.Kind+" "+r.Name+" "+r.Commit); r.At.Before(t0) {

@@ -121,7 +121,7 @@ func TestAWayBackNeverLosesAGuardedRefUnseen(t *testing.T) {
 	goesBack(t, near.OpenHomeReturn(ctx, hometest.Path), "main "+two+" "+one+" not_descended")
 	r.must(r.accept(near, "main", two, one), near.OpenHomeReturn(ctx, hometest.Path))
 	r.At("main", one)
-	replaced, err := db.ReplacedRefs(ctx, hometest.Repo)
+	replaced, err := db.ReplacedRefs(ctx, hometest.Repo, meta.ReplacedRef{}, 1000)
 	if !slices.ContainsFunc(replaced, func(ref meta.ReplacedRef) bool { return ref.Name == tag && ref.Commit == two }) {
 		t.Errorf("replaced refs = %+v, %v, want the tip %s", replaced, err, two)
 	}

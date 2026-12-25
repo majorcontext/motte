@@ -154,6 +154,38 @@ Then:
 
 3. Put the new key into `MOTTE_HOMES` of this server, and run the `motte repo move --back` command again.
 
+## See the state of a repository
+
+`motte repo state` asks both servers what they have, and says who can write the repository and what to do. It only reads.
+
+```bash
+MOTTE_URL=https://here.example motte repo state \
+  --key here.pem --kid HERE_KID --home-url https://home.example --home-key home.pem --home-kid HOME_KID PATH
+```
+
+It exits with 0 when people can work and nothing is left to do, and with 1 for each other state. It prints the public URL of each server: check that they are the two servers that you mean. It says `I cannot tell` and names no command when a server does not answer, runs an older release, is not at the URL that `MOTTE_HOMES` of this server has for the home, or changes during the read: solve that first, then run it again.
+
+The first row that fits counts. HOME stands for the name of the home.
+
+| This server | The other server | Who takes pushes | What to do |
+| --- | --- | --- | --- |
+| no repository | each state | The command says it. | A move from here is not possible. When this server had the repository once: Keep both servers closed to people, and ask a developer. |
+| each state, with a hold at one of the two | each state | The command says it. | A move holds writes for at most 60 seconds. Run this command again after that. |
+| home, with a first move that did not switch | home, without a move | Both servers take pushes. | This can be a first move that was cut: run `motte repo move --to HOME` again. This holds only when neither server came back from a backup. When one did, or you do not know: Keep both servers closed to people, and ask a developer. |
+| home, in each other case | home | Both servers take pushes. | No command joins them. Keep both servers closed to people, and ask a developer. |
+| home | home elsewhere, and the copy there is not open yet | This server takes pushes, and the other one does not. | The other server did not finish a move to its home. Run this command from there, with MOTTE_URL of that server. This holds only when neither server came back from a backup. When one did, or you do not know: Keep both servers closed to people, and ask a developer. |
+| home, with a move that did not end | no repository, or a closed copy | This server takes pushes, and the other one does not. | The move to HOME changed nothing here. People can work, unless a server came back from a backup. |
+| home | no repository, or a closed copy | This server takes pushes, and the other one does not. | People can work, unless a server came back from a backup. |
+| home elsewhere | no repository | No server takes pushes now. | Restore the server HOME from another backup. Without one: Keep both servers closed to people, and ask a developer. |
+| home elsewhere, and the copy there is not open yet | home | The other server takes pushes, and this one has none of its own. | The copy at HOME did not open, as far as this server knows, so it passes no push on: run `motte repo move --to HOME` again. This holds only when neither server came back from a backup. When one did, or you do not know: Keep both servers closed to people, and ask a developer. |
+| home elsewhere, and the copy there is not open yet | a closed copy | No server takes pushes now. | The copy at HOME did not open, as far as this server knows, so it passes no push on: run `motte repo move --to HOME` again. This holds only when neither server came back from a backup. When one did, or you do not know: Keep both servers closed to people, and ask a developer. |
+| home elsewhere | home | The other server takes pushes, and this one has none of its own. | This server passes pushes on to HOME. People can work, unless a server came back from a backup. |
+| home elsewhere | a closed copy | No server takes pushes now. | The home HOME is closed: run `motte repo move --back`, which opens this server. It stops when a guarded ref would go back. This holds only when neither server came back from a backup. When one did, or you do not know: Keep both servers closed to people, and ask a developer. |
+
+**Ask a developer** also means: keep both servers closed to people until the developer has looked. No server can see that it came back from a backup, so the command cannot see it either. When `motte repo move --back` stops because a guarded ref would go back, see A guarded ref would go back.
+
+After a way back or a second move, the server that opened keeps the refs that this replaced, until its next open. The command says when there are some, and `GET /v1/repos/PATH/replaced-refs` lists them with their commits.
+
 ## Move a repository to the same home again
 
 After a way back the other server keeps a closed copy of the repository. `motte repo move` with the flags of the first move finds this copy and opens it again (`docs/architecture.md`, section Move to a closed copy). Replace every replica of both servers with one release that has this command first. **When somebody deleted the closed copy, the repository can never go to that server again**, because the path of a deleted repository is never used a second time. So keep the copy.

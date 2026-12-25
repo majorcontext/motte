@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"go.majorcontext.com/motte/api"
@@ -23,10 +24,81 @@ const (
 	maxBack = 100
 	// backTime bounds the walks for the refs that no guard keeps. Nothing depends on them.
 	backTime = 2 * time.Second
+	// replacedPage bounds the rows of one answer.
+	replacedPage = 1000
 )
 
 func (s *Server) registerHomeBack(mux *http.ServeMux) {
 	s.handle(mux, "POST /v1/repos/{path}/home-move/check", s.checkHomeMove, grant.ScopeOperator)
+	s.handle(mux, "GET /v1/repos/{path}/home-state", s.getHomeState, grant.ScopeOperator)
+	s.handle(mux, "GET /v1/repos/{path}/replaced-refs", s.getReplacedRefs, grant.ScopeOperator)
+}
+
+// getHomeState answers from more than one read. A caller that needs one state asks twice and compares: each change of the
+// home gives a new HomeID, and each move has its own start.
+func (s *Server) getHomeState(w http.ResponseWriter, r *http.Request, _ call) error {
+	out, path := api.HomeState{Server: s.audience}, r.PathValue("path")
+	row, err := s.index.Repo(r.Context(), path)
+	if errors.Is(err, meta.ErrNotFound) || errors.Is(err, meta.ErrRepoDeleted) {
+		s.writeJSON(w, http.StatusOK, out)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	out.Known, out.Home, out.HomeID, out.Opening = true, row.Home, row.HomeID, row.Opening != nil
+	peer := row.Home
+	if peer == "" {
+		m, err := s.index.Move(r.Context(), repos.Text(path))
+		if err == nil {
+			move := s.moveView(m)
+			out.Move, out.Held, peer = &move, m.HoldUntil.After(s.now()), m.Home
+		} else if !errors.Is(err, meta.ErrNotFound) {
+			return err
+		}
+	}
+	if h := s.homes.byName[peer]; h != nil {
+		out.PeerURL = h.URL
+	}
+	replaced, err := s.index.ReplacedRefs(r.Context(), repos.Text(path), meta.ReplacedRef{}, 1)
+	if err != nil {
+		return err
+	}
+	out.Replaced = len(replaced) > 0
+	s.writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+func (s *Server) getReplacedRefs(w http.ResponseWriter, r *http.Request, _ call) error {
+	row, err := s.index.Repo(r.Context(), r.PathValue("path"))
+	if err != nil {
+		return err
+	}
+	var after meta.ReplacedRef
+	if cursor := r.URL.Query().Get("after"); cursor != "" {
+		var ok bool
+		if after.Kind, after.Name, ok = strings.Cut(cursor, "/"); !ok {
+			return errBody
+		}
+	}
+	replaced, err := s.index.ReplacedRefs(r.Context(), repos.Text(row.Path), after, replacedPage+1)
+	if err != nil {
+		return err
+	}
+	s.writeJSON(w, http.StatusOK, replacedView(replaced, replacedPage))
+	return nil
+}
+
+// replacedView is a page of at most limit refs. One more in replaced means that another page follows.
+func replacedView(replaced []meta.ReplacedRef, limit int) api.ReplacedRefs {
+	out := api.ReplacedRefs{Refs: make([]api.ReplacedRef, min(len(replaced), limit))}
+	for i := range out.Refs {
+		out.Refs[i] = api.ReplacedRef(replaced[i])
+	}
+	if len(replaced) > limit {
+		out.Cursor = replaced[limit-1].Kind + "/" + replaced[limit-1].Name
+	}
+	return out
 }
 
 // arrival is the list of an open. walk returns why a commit of it does not descend from an old one, or "".
