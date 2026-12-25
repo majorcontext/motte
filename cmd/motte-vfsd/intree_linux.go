@@ -113,7 +113,13 @@ func startIntree(ctx context.Context, v *lower.VFS, o intreeOpts, takeover bool,
 		},
 		mount: func(ctx context.Context) (mounted, error) {
 			v.SetNodeLog(o.nodeLog)
-			return v.MountIntree(ctx, o.mnt, lower.MountOpts{DefaultPermission: true})
+			m, err := v.MountIntree(ctx, o.mnt, lower.MountOpts{DefaultPermission: true})
+			if err != nil && m != nil {
+				if uerr := m.UnmountUnused(time.Now().Add(lower.UnmountWait)); uerr != nil {
+					err = errors.Join(err, errServerLeft, uerr)
+				}
+			}
+			return m, err
 		},
 		hasLog:    func() bool { return v.NodeLogFile() != nil },
 		sweep:     sweepStages,

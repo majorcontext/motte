@@ -17,10 +17,10 @@ func (l *fuseLower) mountIntree(ctx context.Context, dir string) error {
 	log := dir + ".nodes"
 	l.v.SetNodeLog(log)
 	in, err := l.v.MountIntree(ctx, dir, lower.MountOpts{DefaultPermission: true, DirectMount: true})
-	if err != nil {
+	if in == nil {
 		return err
 	}
 	in.Watch(l.tel, &l.dead)
 	l.srv, l.log = in, log
-	return nil
+	return err
 }

@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func TestAServeRetriesAnUnmountThatTheMountRefuses(t *testing.T) {
@@ -31,6 +32,21 @@ func TestAServeRetriesAnUnmountThatTheMountRefuses(t *testing.T) {
 		cancel()
 		if err := <-done; err != nil || calls.Load() != 3 {
 			t.Fatalf("serve returned %v after %d unmounts, want nil after 3", err, calls.Load())
+		}
+	})
+}
+
+// Catches a failed start that waits without a limit for the server of its mount.
+func TestTheUnmountOfAFailedStartHasALimit(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		held := make(chan struct{})
+		if err := unmountWithin(time.Minute, func() error { <-held; return nil }); err == nil {
+			t.Fatal("a server that runs on is no error")
+		}
+		close(held)
+		if err := unmountWithin(time.Minute, func() error { return syscall.EPERM }); !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("a mount that stays: %v", err)
 		}
 	})
 }

@@ -25,15 +25,16 @@ type Mount struct {
 	lost atomic.Bool
 }
 
-// MountIntree mounts the file system read-only at target with the in-tree server. It needs CAP_SYS_ADMIN.
+// MountIntree mounts the file system read-only at target with the in-tree server. It needs CAP_SYS_ADMIN. A server that
+// comes with an error needs its unmount.
 func (f *FS) MountIntree(ctx context.Context, target string) (*Mount, error) {
 	in, err := lower.MountFS(ctx, target, mountName, newRaw(f), intreeOpts)
-	if err != nil {
+	if in == nil {
 		return nil, err
 	}
 	m := &Mount{f: f, in: in}
 	in.Watch(f.cfg.Telemetry, &m.lost)
-	return m, nil
+	return m, err
 }
 
 // Adopt continues the mount at target that another process served, from its device and state. The file system asks for

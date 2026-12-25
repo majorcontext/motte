@@ -450,6 +450,9 @@ func runMount(ctx context.Context, args []string) error {
 		var err error
 		if unmount, wait, teardown, err = startIntree(ctx, v, iopts, *takeover, bindCtl, adoptCtl, pass); err != nil {
 			dropCtl(ln, ctlStage)
+			if errors.Is(err, errServerLeft) {
+				closeVFS = func() {}
+			}
 			return fmt.Errorf("mount: %w", err)
 		}
 	} else {
@@ -459,9 +462,8 @@ func runMount(ctx context.Context, args []string) error {
 		srv, err := v.MountFUSE(ctx, *mnt, lower.MountOpts{DefaultPermission: true})
 		if err != nil {
 			if srv != nil {
-				if uerr := srv.Unmount(); uerr != nil {
-					// The server can still use the file system. It ends with the process.
-					closeVFS, err = func() {}, errors.Join(err, uerr)
+				if uerr := unmountWithin(lower.UnmountWait+lower.UnmountDrain, srv.Unmount); uerr != nil {
+					closeVFS, err = func() {}, errors.Join(err, errServerLeft, uerr)
 				}
 			}
 			_ = ln.Close()
@@ -490,6 +492,21 @@ func runMount(ctx context.Context, args []string) error {
 		}
 	}()
 	return serve(ctx, unmount, wait, *intree)
+}
+
+// errServerLeft means that the server of a failed mount can still use the file system. It ends with the process.
+var errServerLeft = errors.New("the FUSE server of the failed mount runs on")
+
+// unmountWithin limits an unmount that waits for its server, which another mount namespace can keep.
+func unmountWithin(limit time.Duration, unmount func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- unmount() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(limit):
+		return fmt.Errorf("the unmount did not end in %s", limit)
+	}
 }
 
 var unmountRetry = time.Second

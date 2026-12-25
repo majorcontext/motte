@@ -190,6 +190,31 @@ func TestAReposVolumeWhoseServerRunsOnEndsAndIsRetained(t *testing.T) {
 	})
 }
 
+// Catches scans of the node that queue behind a slow one, one for each volume.
+func TestAReposVolumeDoesNotQueueItsScanBehindTheScanOfAnother(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p, _ := groupPlugin(t)
+		var log bytes.Buffer
+		p.Logger = slog.New(slog.NewTextHandler(&log, nil))
+		slow, scans := make(chan struct{}), 0
+		p.Holders = func(string) func() ([]string, error) {
+			return func() ([]string, error) { scans++; <-slow; return nil, nil }
+		}
+		ev := &reposEvents{}
+		for _, id := range []string{"r1", "r2"} {
+			ev.mount(p, id, "pod of "+id).hang = func(by time.Time) error { time.Sleep(time.Until(by)); return nil }
+			p.vols[id].tel.Logger = p.Logger
+			must(t, unpublishVol(p, id, "/"+id))
+			synctest.Wait()
+		}
+		if out := log.String(); scans != 1 || strings.Contains(out, "target=/r1") || !strings.Contains(out, "target=/r2") || !strings.Contains(out, errScanRuns.Error()) {
+			t.Fatalf("%d scans while one runs, and the log:\n%s", scans, out)
+		}
+		close(slow)
+	})
+}
+
 func TestATakeoverCarriesTheReposVolumesWithTheirClaimsAndTheLastPluginUnpublishesThem(t *testing.T) {
 	t.Parallel()
 	p1, p2, g1, g2, ev := reposPair(t)
