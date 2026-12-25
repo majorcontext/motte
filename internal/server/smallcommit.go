@@ -3,8 +3,10 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"go.majorcontext.com/motte/api"
@@ -61,9 +63,15 @@ func (s *Server) commitSmall(w http.ResponseWriter, r *http.Request, c call) err
 			return smallstore.ErrFull
 		}
 	}
+	digest := req.Digest
+	if !slices.ContainsFunc(req.Items, func(it api.CommitSmallItem) bool { return it.Length > 0 }) {
+		if digest, err = commandDigest(req); err != nil {
+			return err
+		}
+	}
 	now := s.now()
 	rec, err := s.small.CommitSmall(r.Context(), smallstore.Commit{
-		Workspace: c.claims.WS, Epoch: c.claims.Epoch, Repo: c.claims.Repo, ID: req.ID, Digest: req.Digest,
+		Workspace: c.claims.WS, Epoch: c.claims.Epoch, Repo: c.claims.Repo, ID: req.ID, Digest: digest,
 		Expect: req.ExpectGeneration, Heads: req.Heads, Body: stored, Items: items,
 		Limits: smallstore.Limits{WorkspaceBodies: smallWorkspaceCount, WorkspaceBytes: smallWorkspaceBytes, RepoBodies: smallRepoCount, RepoBytes: smallRepoBytes},
 		Now:    now, Expires: now.Add(smallRetention),
@@ -74,8 +82,24 @@ func (s *Server) commitSmall(w http.ResponseWriter, r *http.Request, c call) err
 	if !rec.Repeat {
 		s.admission.added(c.claims.Repo, int64(len(stored)))
 	}
-	s.writeJSON(w, http.StatusOK, api.CommitSmallReceipt{ID: rec.ID, Digest: rec.Digest, Epoch: rec.Epoch, Generation: rec.Generation, Heads: rec.Heads, Repeat: rec.Repeat})
+	s.writeJSON(w, http.StatusOK, api.CommitSmallReceipt{ID: rec.ID, Digest: req.Digest, Epoch: rec.Epoch, Generation: rec.Generation, Heads: rec.Heads, Repeat: rec.Repeat})
 	return nil
+}
+
+// commandDigest names a request in its decision when no item has bytes. The body digest does not tell such requests apart,
+// and the receipt of another one would hide that the heads did not move. The prefix keeps it apart from the digest of any body.
+func commandDigest(req api.CommitSmallRequest) (string, error) {
+	items := req.Items
+	if len(items) == 0 {
+		items = nil
+	}
+	raw, err := json.Marshal(struct {
+		Expect int64
+		Heads  []string
+		Items  []api.CommitSmallItem
+	}{req.ExpectGeneration, req.Heads, items})
+	sum := sha256.Sum256(raw)
+	return "cmd:" + hex.EncodeToString(sum[:]), err
 }
 
 func (s *Server) checkSmall(r *http.Request, c call, req api.CommitSmallRequest, data []byte) ([]byte, []smallstore.Item, error) {
