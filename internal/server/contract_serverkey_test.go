@@ -1,9 +1,11 @@
 package server_test
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"io"
 	"regexp"
 	"strings"
 	"testing"
@@ -73,6 +75,22 @@ func TestAnotherServerReadsRefsAndMovesUnprotectedOnes(t *testing.T) {
 		t.Fatal(err)
 	}
 	swap(write, "topic", 0, gitpack.Hash(gitpack.Blob, []byte("1")).String(), 404, api.CodeNotFound)
+	large := bytes.Repeat([]byte("large "), gitpack.MaxObjectBytes/6+1)
+	name, n := gitpack.Hash(gitpack.Blob, large).String(), int64(len(large))
+	failsWith(t, read.PutBlob(ctx, name, n, bytes.NewReader(large)), 403, api.CodeRepoForbidden)
+	failsWith(t, write.PutBlob(ctx, strings.Repeat("a", 40), n, bytes.NewReader(large)), 400, api.CodeObjectInvalid)
+	failsWith(t, write.PutBlob(ctx, name, 5, bytes.NewReader(large[:5])), 400, api.CodeObjectInvalid)
+	if err := write.PutBlob(ctx, name, n, bytes.NewReader(large)); err != nil {
+		t.Fatal(err)
+	}
+	size, body, err := read.OpenBlob(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	if got, err := io.ReadAll(body); err != nil || size != n || !bytes.Equal(got, large) {
+		t.Errorf("the large blob has %d bytes, %v, want the %d that went in", len(got), err, n)
+	}
 	topic, err := write.SwapRef(ctx, "topic", 0, r.root)
 	if err != nil {
 		t.Fatal(err)
@@ -106,6 +124,8 @@ func TestAnotherServerReadsRefsAndMovesUnprotectedOnes(t *testing.T) {
 	failsWith(t, op.SetKeyRepos(ctx, key.Kid, []string{"no repo"}), 400, api.CodeInvalidBody)
 	failsWith(t, op.SetKeyRepos(ctx, device, []string{r.Text}), 404, api.CodeNotFound)
 	failsWith(t, write.SetKeyRepos(ctx, key.Kid, []string{"native:repo_other"}), 401, api.CodeUnauthorized)
+	other := r.Client(r.Mint(t, key, serverClaims(grant.ScopeWrite, "native:repo_other")))
+	failsWith(t, other.PutBlob(ctx, name, 5, bytes.NewReader(large[:5])), 401, api.CodeUnauthorized)
 	for _, step := range []struct {
 		repo   string
 		status int
@@ -153,7 +173,7 @@ func TestAGrantOfAnotherServerIsRefusedOutsideItsRights(t *testing.T) {
 		path = regexp.MustCompile(`\{[^}]*\}`).ReplaceAllString(path, "x")
 		for _, scope := range []grant.Scope{grant.ScopeRead, grant.ScopeWrite}[:2*min(len(route.scopes), 1)] {
 			got := (&env{t: t, url: r.URL}).call(method, path, r.Mint(t, key, serverClaims(scope, r.Text)), nil).status
-			open := strings.HasPrefix(path, "/v1/vcs/refs") || strings.HasPrefix(path, "/v1/vcs/packs/") || route.pattern == "GET /v1/vcs/blobs/{sha}"
+			open := strings.HasPrefix(path, "/v1/vcs/refs") || strings.HasPrefix(path, "/v1/vcs/packs/") || strings.HasSuffix(route.pattern, " /v1/vcs/blobs/{sha}")
 			if (got != 401) != open {
 				t.Errorf("%s with a %s grant of another server = %d, want 401: %v", route.pattern, scope, got, !open)
 			}
