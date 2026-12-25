@@ -100,7 +100,7 @@ func (s *Store) CommitSmall(ctx context.Context, c smallstore.Commit) (smallstor
 		}
 		gen, now := c.Expect+1, c.Now.UnixMicro()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO small_bodies (workspace_id, generation, repo, digest, bytes, body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			c.Workspace, gen, c.Repo, c.Digest, len(c.Body), c.Body, now); err != nil {
+			c.Workspace, gen, c.Repo, c.Digest, len(c.Body), c.StoredBody(), now); err != nil {
 			return err
 		}
 		for _, it := range c.Items {

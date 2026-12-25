@@ -137,7 +137,7 @@ func commitSmallOn(ctx context.Context, pc *pgxpool.Conn, c smallstore.Commit) (
 	gen := c.Expect + 1
 	scopes, kinds, ids, offs, lens := locatorColumns(c)
 	w := &pgx.Batch{}
-	w.Queue(smallBodyIns, c.Workspace, gen, c.Repo, c.Digest, len(c.Body), c.Body, c.Now)
+	w.Queue(smallBodyIns, c.Workspace, gen, c.Repo, c.Digest, len(c.Body), c.StoredBody(), c.Now)
 	w.Queue(smallLocators, c.Workspace, gen, scopes, kinds, ids, offs, lens)
 	if c.Expect == 0 {
 		w.Queue(smallHeadsIns, c.Workspace, ep, c.Heads)

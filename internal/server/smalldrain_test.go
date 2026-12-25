@@ -135,6 +135,63 @@ func TestARefWriteCancelsAHintInsideItsDrainTakesTheSlotAndRetiresTheBodiesOnce(
 	}
 }
 
+func TestASmallCommitOfHeadsAloneMovesTheHeadsAndDrains(t *testing.T) {
+	t.Parallel()
+	for name, opts := range map[string][]testserver.Option{
+		"postgres": {testserver.WithPostgres(""), testserver.WithSmallCommit()},
+		"sqlite":   {testserver.WithSmallCommit()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ts := testserver.Start(t, opts...)
+			d := &drainEnv{env: newEnvOn(t, func(testing.TB) *testserver.Server { return ts })}
+			d.want(d.claim("ws1", 1, repoText), 200, "")
+			d.tok = d.nodeGrant("ws1", 1)
+			_, _, base := seedBase(t, d.env, d.tok)
+			cl := d.Client(d.tok)
+			if err := cl.PutOp(t.Context(), "operations", opOne, []byte("stored before")); err != nil {
+				t.Fatal(err)
+			}
+			req := (&smallChain{}).request("c1", 1, 0, opOne)
+			for _, repeat := range []bool{false, true} {
+				if repeat {
+					req.Items = []api.CommitSmallItem{}
+				}
+				if r := d.call(http.MethodPost, "/v1/vcs/commit-small", d.tok, req); r.status != 200 || r.body["generation"] != float64(1) || r.body["repeat"] != repeat {
+					t.Fatalf("commit = %d %v, want generation 1 and repeat %v", r.status, r.body, repeat)
+				}
+			}
+			if out := d.call(http.MethodGet, "/v1/vcs/commit-small/c1", d.tok, nil); out.status != 200 || !strings.HasPrefix(fmt.Sprint(out.body["digest"]), "cmd:") {
+				t.Errorf("outcome = %d %v, want a digest that no body has", out.status, out.body)
+			}
+			if h, err := cl.OpHeads(t.Context()); err != nil || h.Generation != 1 || !slices.Equal(h.Heads, []string{opOne}) {
+				t.Fatalf("heads = %+v, %v", h, err)
+			}
+			commit := d.inline(t, "c2", 1, base, opTwo)
+			blob := &smallChain{}
+			blob.git(gitpack.Blob, nil)
+			unused := &smallChain{body: []byte("in no item")}
+			d.want(d.call(http.MethodPost, "/v1/vcs/commit-small", d.tok, unused.request("c3", 1, 2, opOne)), 200, "")
+			for name, again := range map[string]api.CommitSmallRequest{
+				"a later generation": (&smallChain{}).request("c1", 1, 3, opOne),
+				"other heads":        (&smallChain{}).request("c1", 1, 0, opTwo),
+				"unused bytes":       unused.request("c3", 1, 3, opOne),
+				"an empty blob":      blob.request("c1", 1, 0, opOne),
+			} {
+				if r := d.call(http.MethodPost, "/v1/vcs/commit-small", d.tok, again); r.status != 409 || r.code != "vcs_small_refused" {
+					t.Errorf("%s under the id of a stored decision = %d %v, want a refusal: the heads did not move", name, r.status, r.body)
+				}
+			}
+			if _, err := cl.SwapRef(t.Context(), "main", 0, commit.String()); err != nil {
+				t.Fatal(err)
+			}
+			if n := d.pending(t); n != 0 {
+				t.Errorf("pending = %d after the ref write, want 0", n)
+			}
+		})
+	}
+}
+
 func TestAFailedDrainMovesNoRefAndQueuesNoLand(t *testing.T) {
 	t.Parallel()
 	d := newDrainEnv(t)

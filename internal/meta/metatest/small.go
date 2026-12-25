@@ -41,6 +41,7 @@ func RunSmall(t *testing.T, newStore func(t *testing.T) SmallBackend) {
 		fn   func(*testing.T, SmallBackend)
 	}{
 		{"a commit publishes heads, body and locators together", smallCommitPublishes},
+		{"a commit with heads and no items lists, repeats and retires like any other", smallHeadsOnly},
 		{"a repeat of a decision returns its receipt and changes nothing", smallRepeat},
 		{"a repeat wins over a higher claim and a tombstone wins over a repeat", smallRepeatPrecedence},
 		{"a losing commit leaves no row, charge or decision", smallLoserLeaksNothing},
@@ -107,6 +108,29 @@ func smallCommitPublishes(t *testing.T, s SmallBackend) {
 	ok(t, err)
 	if m, err := s.Manifest(ctx, repoText); err != nil || m.Pending != 2 {
 		t.Errorf("manifest pending = %+v, %v, want 2", m, err)
+	}
+}
+
+func smallHeadsOnly(t *testing.T, s SmallBackend) {
+	claim(t, s, "ws1", 1)
+	c := smallCommit("ws1", 1, 0, "c1")
+	c.Body, c.Items = nil, nil
+	for _, repeat := range []bool{false, true} {
+		if r, err := s.CommitSmall(ctx, c); err != nil || r.Generation != 1 || r.Repeat != repeat {
+			t.Fatalf("commit = %+v, %v, want generation 1 and repeat %v", r, err, repeat)
+		}
+	}
+	if out, err := s.SmallOutcome(ctx, "ws1", "c1"); err != nil || out.Generation != 1 || !slices.Equal(out.Heads, c.Heads) {
+		t.Errorf("outcome = %+v, %v", out, err)
+	}
+	bodies, err := s.SmallPending(ctx, repoText, 10)
+	ok(t, err)
+	if len(bodies) != 1 || len(bodies[0].Body) != 0 || len(bodies[0].Items) != 0 {
+		t.Fatalf("pending = %+v, want one empty body", bodies)
+	}
+	ok(t, s.SmallRetire(ctx, repoText, []smallstore.Ref{bodies[0].Ref}))
+	if n := smallPending(t, s); n != 0 {
+		t.Errorf("pending = %d after the retire, want 0", n)
 	}
 }
 
