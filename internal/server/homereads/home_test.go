@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,7 +53,12 @@ type rig struct {
 	haves [][]string
 	// sent are the names of the objects of the packs that near sent to home.
 	sent []string
+	// skipped is how far the clock of both servers is ahead.
+	skipped atomic.Int64
+	keys    *devicekey.Verifier
 }
+
+func (r *rig) now() time.Time { return time.Now().Add(time.Duration(r.skipped.Load())) }
 
 func newRig(t *testing.T, opts ...testserver.Option) *rig {
 	t.Helper()
@@ -61,6 +67,11 @@ func newRig(t *testing.T, opts ...testserver.Option) *rig {
 
 // newRigOn is newRig with the metadata of the server that reads from home in near.
 func newRigOn(t *testing.T, near testserver.Option, opts ...testserver.Option) *rig {
+	t.Helper()
+	return newRigWith(t, near, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east", Guards: &api.HomeGuards{}}, opts...)
+}
+
+func newRigWith(t *testing.T, near testserver.Option, repoOfNear api.PutRepoRequest, opts ...testserver.Option) *rig {
 	t.Helper()
 	r := &rig{t: t}
 	testcount.Add(t, testcount.Servers)
@@ -72,10 +83,11 @@ func newRigOn(t *testing.T, near testserver.Option, opts ...testserver.Option) *
 		t.Fatal(err)
 	}
 	r.key = grant.Signer{Kid: signing.KeyID("sk_", priv.Public()), Key: priv}
-	v := &devicekey.Verifier{Now: time.Now}
-	r.home = testserver.Start(t, testserver.InMemory(), testserver.WithAudience(front.URL), testserver.WithDeviceKeys(v))
+	v := &devicekey.Verifier{Now: r.now}
+	r.home = testserver.Start(t, testserver.InMemory(), testserver.WithNow(r.now), testserver.WithAudience(front.URL), testserver.WithDeviceKeys(v))
 	v.Keys = testhook.Of(r.home).Meta
-	r.near = testserver.Start(t, append([]testserver.Option{near, testserver.WithHistory(), testserver.WithHomeAt("east", front.URL, r.key)}, opts...)...)
+	r.keys = v
+	r.near = testserver.Start(t, append([]testserver.Option{near, testserver.WithNow(r.now), testserver.WithHistory(), testserver.WithHomeAt("east", front.URL, r.key)}, opts...)...)
 	op := client.New(r.home.URL, client.StaticGrant(r.home.OperatorGrant(t)), patient)
 	if err := op.PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o"}); err != nil {
 		t.Fatal(err)
@@ -83,7 +95,7 @@ func newRigOn(t *testing.T, near testserver.Option, opts ...testserver.Option) *
 	if _, err := op.CreateKey(t.Context(), api.CreateKeyRequest{Principal: "west", PublicKey: base64.StdEncoding.EncodeToString(priv.Public().Raw()), Class: "server", Scopes: []string{"read", "write"}, Repos: []string{repo}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.New(r.near.URL, client.StaticGrant(r.near.OperatorGrant(t)), patient).PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east", Guards: &api.HomeGuards{}}); err != nil {
+	if err := r.operator().PutRepo(t.Context(), path, repoOfNear); err != nil {
 		t.Fatal(err)
 	}
 	return r

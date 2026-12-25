@@ -51,7 +51,11 @@ func TestASwitchSeesAWriteThatCommitsAfterAHigherGeneration(t *testing.T) {
 	if err != nil || len(now) != len(refs) || now[1] != refs[1] || now[0].Generation > now[1].Generation {
 		t.Fatalf("refs = %+v, %v, want only an older generation than the newest to differ from %+v", now, err, refs)
 	}
-	w := meta.HomeSwitch{Repo: repo, Home: "east", Token: "run", Refs: refs}
+	step := meta.MoveStep{Name: "step", Now: time.Now(), Until: time.Now().Add(time.Hour)}
+	if _, err := s.TakeMove(ctx, repo, step); err != nil {
+		t.Fatal(err)
+	}
+	w := meta.HomeSwitch{Repo: repo, Home: "east", Token: "run", Step: step, Refs: refs}
 	if err := s.SwitchHome(ctx, w, meta.AuditEntry{ID: "e1", Repo: repo}); !errors.Is(err, meta.ErrRefsMoved) {
 		t.Errorf("a switch with the older list = %v, want ErrRefsMoved", err)
 	}

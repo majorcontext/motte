@@ -110,7 +110,8 @@ count internal/server/historyroutes processes 1
 # The tests of the reads from the home of a repository start three servers each: the home, the server that reads from it, and a front that cuts, changes or holds the calls between them. The six tests of the guarded refs add 18.
 # The six rigs of the pushes to the home are of three servers each: what a push sends, what it refuses, how it goes on, how it starts again, a lost claim, and a repository of this server. They add 18.
 # The rig of a copy that ends between the two looks of one read adds 3.
-count internal/server/homereads servers 88
+# The ten rigs of a move to a home are of three servers each: a whole move, five kinds of a ref at the home that another writer made, a pass that was cut, two passes at once, a switch with an open write, and what stands in the way of a move. They add 30.
+count internal/server/homereads servers 139
 # The large blob tests of the blob routes have a package of their own: each streams blobs of many MiB through the routes, so that their time does not count against internal/server.
 # They start the blob route cases on SQLite, the large upload and early end cases, the blob length rules, and the slow upload test: 5 servers, 2 of them on PostgreSQL.
 count internal/server/bigblobs servers 5
@@ -135,8 +136,8 @@ count cmd/motte-vfsd processes 1
 # Four cases of the conformance suite cover the guards and the accepted commits of a repository with a home elsewhere: 4 more.
 # Two cases of the conformance suite cover the fixed refs: each write, and the race of a move with the list.
 # One case of the conformance suite covers the names of people at a home.
-# Five cases of the conformance suite cover the move of a repository to a home, and one test covers a ref list that is too long for it.
-count meta/d1 servers 95
+# Six cases of the conformance suite cover the move of a repository to a home, and one test covers a ref list that is too long for it.
+count meta/d1 servers 97
 # TestRealProxy starts one wrangler process for each of its two cases when MOTTE_D1_WRANGLER=1; CI does not set it.
 count meta/d1 processes 2
 # One schema for each conformance case, with the 8 position conformance cases, the paged listing of pending lands, and the search manifest swap and its race against a collector.
@@ -150,8 +151,9 @@ count meta/d1 processes 2
 # Two cases of the conformance suite cover the fixed refs, and the test of a list that waits for an open move uses one schema: 3 more.
 # One case of the conformance suite covers the names of people at a home: 1 more.
 # The small conformance case of a commit with no items uses one schema.
-# Five cases of the conformance suite cover the move of a repository to a home, and one test covers a write that commits after a higher generation.
-count internal/meta/postgres schemas 120
+# Six cases of the conformance suite cover the move of a repository to a home, and one test covers a write that commits after a higher generation.
+# One case more covers the refs that a move remembers.
+count internal/meta/postgres schemas 122
 count internal/meta/postgres processes 1
 # The durability test of a small commit starts a PostgreSQL cluster with fsync on of its own, because the cluster of pgtest turns fsync off: initdb, the first postgres and the postgres that it starts again after a kill -9: 3 processes.
 count internal/meta/postgres/durable processes 3

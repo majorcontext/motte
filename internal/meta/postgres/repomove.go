@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -21,7 +22,7 @@ func (s *Store) moving(ctx context.Context, op, repo string, fn func(tx pgx.Tx) 
 		return s.fenceLeader(ctx, tx, repo, "")
 	}
 	err := s.fencedBy(ctx, fence, fn, repo)
-	for _, known := range []error{meta.ErrNotFound, meta.ErrMoveDiffers, meta.ErrHoldLost, meta.ErrLandsOpen, meta.ErrRefsMoved} {
+	for _, known := range []error{meta.ErrNotFound, meta.ErrMoveDiffers, meta.ErrHoldLost, meta.ErrLandsOpen, meta.ErrRefsMoved, meta.ErrStepLost, meta.ErrStepRuns} {
 		if errors.Is(err, known) {
 			return err
 		}
@@ -35,16 +36,9 @@ func (s *Store) StartMove(ctx context.Context, repo, home string) (meta.RepoMove
 		if _, err := tx.Exec(ctx, `INSERT INTO repo_moves (repo, home) SELECT $1, $2 FROM repos WHERE 'native:' || path = $1 AND path = substr($1, 8) ON CONFLICT (repo) DO NOTHING`, repo, home); err != nil {
 			return err
 		}
-		var until *time.Time
-		err := tx.QueryRow(ctx, `SELECT home, started_at, hold_until FROM repo_moves WHERE repo = $1`, repo).Scan(&m.Home, &m.StartedAt, &until)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return meta.ErrNotFound
-		}
-		if err == nil && m.Home != home {
-			return meta.ErrMoveDiffers
-		}
-		if until != nil {
-			m.HoldUntil = *until
+		var err error
+		if m, err = readMove(ctx, tx, repo); err == nil && m.Home != home {
+			err = meta.ErrMoveDiffers
 		}
 		return err
 	})
@@ -52,6 +46,54 @@ func (s *Store) StartMove(ctx context.Context, repo, home string) (meta.RepoMove
 		return meta.RepoMove{}, err
 	}
 	return m, nil
+}
+
+func readMove(ctx context.Context, tx pgx.Tx, repo string) (m meta.RepoMove, err error) {
+	var held, step *time.Time
+	err = tx.QueryRow(ctx, `SELECT home, started_at, hold_until, step_until FROM repo_moves WHERE repo = $1`, repo).Scan(&m.Home, &m.StartedAt, &held, &step)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = meta.ErrNotFound
+	}
+	if held != nil {
+		m.HoldUntil = *held
+	}
+	if step != nil {
+		m.StepUntil = *step
+	}
+	return m, err
+}
+
+func (s *Store) Move(ctx context.Context, repo string) (m meta.RepoMove, err error) {
+	err = s.moving(ctx, "read move", repo, func(tx pgx.Tx) (err error) {
+		m, err = readMove(ctx, tx, repo)
+		return err
+	})
+	return m, err
+}
+
+// stepEnd is null for the end of a step that frees the move.
+func stepEnd(s meta.MoveStep) *time.Time {
+	if s.Until.IsZero() {
+		return nil
+	}
+	return &s.Until
+}
+
+func (s *Store) TakeMove(ctx context.Context, repo string, step meta.MoveStep) (m meta.RepoMove, err error) {
+	runs := false
+	err = s.moving(ctx, "take move", repo, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE repo_moves SET step = $2, step_until = $4 WHERE repo = $1 AND COALESCE(step_until <= $3, true)`, repo, step.Name, step.Now, stepEnd(step))
+		if err != nil {
+			return err
+		}
+		runs = tag.RowsAffected() == 0
+		m, err = readMove(ctx, tx, repo)
+		return err
+	})
+	if err == nil && runs {
+		err = meta.ErrStepRuns
+	}
+	return m, err
 }
 
 func (s *Store) HoldMove(ctx context.Context, repo, token string, d time.Duration) error {
@@ -72,6 +114,35 @@ func (s *Store) HoldMove(ctx context.Context, repo, token string, d time.Duratio
 	})
 }
 
+func (s *Store) MovedRefs(ctx context.Context, repo string) (map[string]meta.MovedRef, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT name, commit_sha, next_sha IS NOT NULL, COALESCE(next_sha, '') FROM repo_move_refs WHERE repo = $1`, repo)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list moved refs: %w", err)
+	}
+	out := map[string]meta.MovedRef{}
+	var r meta.MovedRef
+	if _, err := pgx.ForEachRow(rows, []any{&r.Name, &r.Commit, &r.Pending, &r.Next}, func() error { out[r.Name] = r; return nil }); err != nil {
+		return nil, fmt.Errorf("postgres: list moved refs: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) PutMovedRefs(ctx context.Context, repo string, step meta.MoveStep, refs []meta.MovedRef) error {
+	return s.moving(ctx, "put moved refs", repo, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE repo_moves SET step_until = $4 WHERE repo = $1 AND step = $2 AND step_until > $3`, repo, step.Name, step.Now, stepEnd(step))
+		if err == nil && tag.RowsAffected() == 0 {
+			err = meta.ErrStepLost
+		}
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO repo_move_refs (repo, name, commit_sha, next_sha)
+			SELECT $1, value->>0, value->>1, value->>2 FROM jsonb_array_elements($2::jsonb)
+			ON CONFLICT (repo, name) DO UPDATE SET commit_sha = EXCLUDED.commit_sha, next_sha = EXCLUDED.next_sha`, repo, sqlcore.EncodeMovedRefs(refs))
+		return err
+	})
+}
+
 func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditEntry) error {
 	names, commits := make([]string, len(w.Refs)), make([]string, len(w.Refs))
 	generations := make([]int64, len(w.Refs))
@@ -83,25 +154,26 @@ func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditE
 		guarded, accepted = append(guarded, name), append(accepted, commit)
 	}
 	err := s.moving(ctx, "switch home", w.Repo, func(tx pgx.Tx) error {
-		var held, idle, same bool
+		var held, step, idle, same bool
 		if err := tx.QueryRow(ctx, `WITH given AS (SELECT * FROM unnest($4::text[], $5::text[], $6::bigint[])),
 			stored AS (SELECT name, commit_sha, generation FROM refs WHERE repo = $1)
 			SELECT EXISTS (SELECT 1 FROM repo_moves WHERE repo = $1 AND home = $2 AND hold_token = $3 AND hold_until > clock_timestamp()),
+				EXISTS (SELECT 1 FROM repo_moves WHERE repo = $1 AND step = $9 AND step_until > $10),
 				NOT EXISTS (SELECT 1 FROM land_queue WHERE repo = $1 AND state <> 'done'),
 				NOT EXISTS (TABLE stored EXCEPT TABLE given) AND NOT EXISTS (TABLE given EXCEPT TABLE stored)
 					AND COALESCE((SELECT patterns FROM protected_refs WHERE repo = $1), '{}') = $7::text[]
 					AND COALESCE((SELECT fixed FROM protected_refs WHERE repo = $1), '{}') = $8::text[]`,
-			w.Repo, w.Home, w.Token, names, commits, generations, append([]string{}, w.Rules.Protected...), append([]string{}, w.Rules.Fixed...)).Scan(&held, &idle, &same); err != nil {
+			w.Repo, w.Home, w.Token, names, commits, generations, append([]string{}, w.Rules.Protected...), append([]string{}, w.Rules.Fixed...), w.Step.Name, w.Step.Now).Scan(&held, &step, &idle, &same); err != nil {
 			return err
 		}
-		if !held || !idle || !same {
-			return sqlcore.SwitchRefused(false, "", w.Home, held, idle)
+		if !step || !held || !idle || !same {
+			return sqlcore.SwitchRefused(false, "", w.Home, step, held, idle)
 		}
 		for _, st := range []sqlcore.Stmt{
 			{SQL: `UPDATE repos SET home = $2, home_guards = $3 WHERE path = substr($1, 8)`, Args: []any{w.Repo, w.Home, sqlcore.EncodeGuards(&w.Guards)}},
 			{SQL: `INSERT INTO home_refs (repo, name, commit_sha) SELECT $1, * FROM unnest($2::text[], $3::text[])
 				ON CONFLICT (repo, name) DO UPDATE SET commit_sha = EXCLUDED.commit_sha`, Args: []any{w.Repo, guarded, accepted}},
-			{SQL: `DELETE FROM repo_moves WHERE repo = $1`, Args: []any{w.Repo}},
+			{SQL: `WITH refs AS (DELETE FROM repo_move_refs WHERE repo = $1) DELETE FROM repo_moves WHERE repo = $1`, Args: []any{w.Repo}},
 		} {
 			if _, err := tx.Exec(ctx, st.SQL, st.Args...); err != nil {
 				return err
@@ -116,9 +188,15 @@ func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditE
 	return err
 }
 
-func (s *Store) AbandonMove(ctx context.Context, repo string) error {
+func (s *Store) AbandonMove(ctx context.Context, repo string, step meta.MoveStep) error {
 	return s.moving(ctx, "abandon move", repo, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `DELETE FROM repo_moves WHERE repo = $1`, repo)
+		tag, err := tx.Exec(ctx, `DELETE FROM repo_moves WHERE repo = $1 AND step = $2 AND step_until > $3`, repo, step.Name, step.Now)
+		if err == nil && tag.RowsAffected() == 0 {
+			return meta.ErrStepLost
+		}
+		if err == nil {
+			_, err = tx.Exec(ctx, `DELETE FROM repo_move_refs WHERE repo = $1`, repo)
+		}
 		return err
 	})
 }

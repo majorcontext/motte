@@ -2,7 +2,9 @@ package metatest
 
 import (
 	"errors"
+	"maps"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -17,6 +19,8 @@ var moveCases = []struct {
 	{"one run holds a move, and to one home", moveHoldRules},
 	{"a switch needs the hold, no open land and the same refs", moveSwitchRefuses},
 	{"a switch sets the home, the guards and the accepted commits once", moveSwitches},
+	{"one step at a time has a move, until it frees it or its end", moveHasOneStep},
+	{"a move remembers its refs until it ends", moveKeepsItsRefs},
 	{"an abandoned move and a deleted repo leave no move", moveEnds},
 }
 
@@ -99,14 +103,116 @@ func switchOf(t *testing.T, s meta.Store) (meta.HomeSwitch, meta.AuditEntry) {
 	ok(t, err)
 	rules, err := s.RefRules(ctx, movedText)
 	ok(t, err)
-	return meta.HomeSwitch{Repo: movedText, Home: "east", Token: "run", Refs: refs, Rules: rules, Guards: meta.HomeGuards{Forward: []string{"main"}, Fixed: []string{}}, Accepted: map[string]string{"main": commitA}},
+	return meta.HomeSwitch{Repo: movedText, Home: "east", Token: "run", Step: stepOf("a"), Refs: refs, Rules: rules, Guards: meta.HomeGuards{Forward: []string{"main"}, Fixed: []string{}}, Accepted: map[string]string{"main": commitA}},
 		meta.RepoAudit(meta.HomeMoveRoute, meta.HomeMoved+" east", movedText, "", homeActor)
+}
+
+// step is a step of a move at t0 plus at, whose end is t0 plus until, and none for 0.
+func step(name string, at, until time.Duration) meta.MoveStep {
+	s := meta.MoveStep{Name: name, Now: t0.Add(at)}
+	if until > 0 {
+		s.Until = t0.Add(until)
+	}
+	return s
+}
+
+func stepOf(name string) meta.MoveStep { return step(name, 0, time.Hour) }
+
+func takeStep(t *testing.T, s meta.Store) {
+	t.Helper()
+	_, err := s.TakeMove(ctx, movedText, stepOf("a"))
+	ok(t, err)
+}
+
+func moveHasOneStep(t *testing.T, s meta.Store) {
+	seedMoved(t, s)
+	take := func(st meta.MoveStep, want error, end time.Duration) {
+		t.Helper()
+		m, err := s.TakeMove(ctx, movedText, st)
+		is(t, err, want)
+		if want != meta.ErrNotFound && (m.Home != "east" || !m.StepUntil.Equal(t0.Add(end))) {
+			t.Errorf("take = %+v, want the end %v", m, t0.Add(end))
+		}
+	}
+	take(step("a", 0, 10), meta.ErrNotFound, 0)
+	startMove(t, s)
+	micro := time.Microsecond
+	take(step("a", 0, 10*micro), nil, 10*micro)
+	take(step("b", 9*micro, 20*micro), meta.ErrStepRuns, 10*micro)
+	ok(t, s.PutMovedRefs(ctx, movedText, step("a", 9*micro, 12*micro), nil))
+	take(step("b", 11*micro, 20*micro), meta.ErrStepRuns, 12*micro)
+	refs := []meta.MovedRef{{Name: "main", Commit: commitA}}
+	w, e := switchOf(t, s)
+	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
+	lost := func(st meta.MoveStep) {
+		t.Helper()
+		w.Step = st
+		is(t, s.PutMovedRefs(ctx, movedText, st, refs), meta.ErrStepLost)
+		is(t, s.AbandonMove(ctx, movedText, st), meta.ErrStepLost)
+		is(t, s.SwitchHome(ctx, w, e), meta.ErrStepLost)
+	}
+	lost(step("b", 0, 20*micro))
+	lost(step("a", 12*micro, 20*micro))
+	take(step("b", 12*micro, 20*micro), nil, 20*micro)
+	lost(step("a", 0, 20*micro))
+	ok(t, s.PutMovedRefs(ctx, movedText, step("b", 13*micro, 0), nil))
+	lost(step("b", 13*micro, 20*micro))
+	if got, err := s.MovedRefs(ctx, movedText); err != nil || len(got) != 0 {
+		t.Errorf("refs of the lost steps = %+v, %v", got, err)
+	}
+	take(step("c", 0, 5*micro), nil, 5*micro)
+}
+
+func moveKeepsItsRefs(t *testing.T, s meta.Store) {
+	seedMoved(t, s)
+	refs := map[string]meta.MovedRef{
+		"main":   {Name: "main", Commit: commitA, Pending: true, Next: commitB},
+		"b&<\"é": {Name: "b&<\"é", Pending: true, Next: commitB},
+		"gone":   {Name: "gone", Commit: commitA, Pending: true},
+	}
+	a := stepOf("a")
+	want := func(want map[string]meta.MovedRef) {
+		t.Helper()
+		if got, err := s.MovedRefs(ctx, movedText); err != nil || !maps.Equal(got, want) {
+			t.Errorf("moved refs = %+v, %v, want %+v", got, err, want)
+		}
+	}
+	begin := func() {
+		t.Helper()
+		startMove(t, s)
+		takeStep(t, s)
+		want(nil)
+		ok(t, s.PutMovedRefs(ctx, movedText, a, slices.Collect(maps.Values(refs))))
+		want(refs)
+	}
+	begin()
+	refs["main"] = meta.MovedRef{Name: "main", Commit: commitB}
+	ok(t, s.PutMovedRefs(ctx, movedText, a, []meta.MovedRef{refs["main"]}))
+	want(refs)
+	ok(t, s.AbandonMove(ctx, movedText, a))
+	want(nil)
+	begin()
+	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
+	w, e := switchOf(t, s)
+	ok(t, s.SwitchHome(ctx, w, e))
+	want(nil)
+	var elsewhere *meta.HomeElsewhere
+	_, err := s.TakeMove(ctx, movedText, a)
+	for name, err := range map[string]error{"put": s.PutMovedRefs(ctx, movedText, a, nil), "take": err} {
+		if !errors.As(err, &elsewhere) {
+			t.Errorf("a late %s after the switch = %v, want HomeElsewhere", name, err)
+		}
+	}
 }
 
 const rulesSet = movedText + " fixed  set"
 
 func setRules(s meta.Store, protected, fixed string) error {
-	return errors.Join(s.SetProtectedRefs(ctx, movedText, []string{protected}), s.SetFixedRefs(ctx, movedText, []string{fixed}, meta.RepoAudit("fixed", "set", movedText, "", homeActor)))
+	return errors.Join(s.SetProtectedRefs(ctx, movedText, []string{protected}), setFixed(s, fixed))
+}
+
+func setFixed(s meta.Store, fixed string) error {
+	return s.SetFixedRefs(ctx, movedText, []string{fixed}, meta.RepoAudit("fixed", "set", movedText, "", homeActor))
 }
 
 func moveSwitchRefuses(t *testing.T, s meta.Store) {
@@ -116,8 +222,10 @@ func moveSwitchRefuses(t *testing.T, s meta.Store) {
 		ok(t, err)
 	}
 	w, e := switchOf(t, s)
-	is(t, s.SwitchHome(ctx, w, e), meta.ErrHoldLost)
+	is(t, s.SwitchHome(ctx, w, e), meta.ErrStepLost)
 	startMove(t, s)
+	is(t, s.SwitchHome(ctx, w, e), meta.ErrStepLost)
+	takeStep(t, s)
 	is(t, s.SwitchHome(ctx, w, e), meta.ErrHoldLost)
 	ok(t, setRules(s, "none", "v*"))
 	hold := func(d time.Duration) { t.Helper(); ok(t, s.HoldMove(ctx, movedText, "run", d)) }
@@ -137,8 +245,8 @@ func moveSwitchRefuses(t *testing.T, s meta.Store) {
 			_, err := s.MergeRef(ctx, movedText, "a", 0, cur.Commit)
 			return err
 		},
-		"a change of the protected refs": func(meta.Ref) error { return setRules(s, "main", "v*") },
-		"a change of the fixed refs":     func(meta.Ref) error { return setRules(s, "none", "w*") },
+		"a change of the protected refs": func(meta.Ref) error { return s.SetProtectedRefs(ctx, movedText, []string{"main"}) },
+		"a change of the fixed refs":     func(meta.Ref) error { return setFixed(s, "w*") },
 		"a new ref":                      func(meta.Ref) error { _, err := s.MergeRef(ctx, movedText, "c", 0, commitA); return err },
 	} {
 		w, e := switchOf(t, s)
@@ -166,7 +274,7 @@ func moveSwitchRefuses(t *testing.T, s meta.Store) {
 	if r, err := s.Repo(ctx, movedPath); err != nil || r.Home != "" || r.Guards != nil {
 		t.Errorf("repo after the refused switches = %+v, %v", r, err)
 	}
-	wantRepoAudit(t, s, rulesSet, rulesSet, rulesSet)
+	wantRepoAudit(t, s, rulesSet, rulesSet)
 }
 
 func moveSwitches(t *testing.T, s meta.Store) {
@@ -175,6 +283,7 @@ func moveSwitches(t *testing.T, s meta.Store) {
 	ok(t, err)
 	ok(t, setRules(s, "main", "v<*"))
 	startMove(t, s)
+	takeStep(t, s)
 	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
 	w, e := switchOf(t, s)
 	ok(t, s.SwitchHome(ctx, w, e))
@@ -189,7 +298,7 @@ func moveSwitches(t *testing.T, s meta.Store) {
 		"switch":  s.SwitchHome(ctx, w, e),
 		"start":   func() error { _, err := s.StartMove(ctx, movedText, "east"); return err }(),
 		"hold":    s.HoldMove(ctx, movedText, "run", time.Hour),
-		"abandon": s.AbandonMove(ctx, movedText),
+		"abandon": s.AbandonMove(ctx, movedText, stepOf("a")),
 		"write":   func() error { _, err := s.MergeRef(ctx, movedText, "new", 0, commitA); return err }(),
 	} {
 		var elsewhere *meta.HomeElsewhere
@@ -201,10 +310,11 @@ func moveSwitches(t *testing.T, s meta.Store) {
 
 func moveEnds(t *testing.T, s meta.Store) {
 	main := seedMoved(t, s)
-	ok(t, s.AbandonMove(ctx, movedText))
+	is(t, s.AbandonMove(ctx, movedText, stepOf("a")), meta.ErrStepLost)
 	startMove(t, s)
 	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
-	ok(t, s.AbandonMove(ctx, movedText))
+	takeStep(t, s)
+	ok(t, s.AbandonMove(ctx, movedText, stepOf("a")))
 	_, err := s.MergeRef(ctx, movedText, "main", main.Generation, commitB)
 	ok(t, err)
 	is(t, s.HoldMove(ctx, movedText, "run", time.Hour), meta.ErrNotFound)
@@ -216,5 +326,6 @@ func moveEnds(t *testing.T, s meta.Store) {
 	is(t, err, meta.ErrRepoDeleted)
 	is(t, s.HoldMove(ctx, movedText, "run", time.Hour), meta.ErrRepoDeleted)
 	is(t, s.SwitchHome(ctx, w, e), meta.ErrRepoDeleted)
-	is(t, s.AbandonMove(ctx, movedText), meta.ErrRepoDeleted)
+	is(t, s.AbandonMove(ctx, movedText, stepOf("a")), meta.ErrRepoDeleted)
+	is(t, s.PutMovedRefs(ctx, movedText, stepOf("a"), []meta.MovedRef{{Name: "main"}}), meta.ErrRepoDeleted)
 }

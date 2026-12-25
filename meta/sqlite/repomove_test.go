@@ -40,7 +40,11 @@ func TestASwitchSeesAWriteOfAServerWhoseClockIsAhead(t *testing.T) {
 			t.Errorf("a write of a server for which the hold is over = %v", err)
 		}
 	})
-	w := meta.HomeSwitch{Repo: repo, Home: "east", Token: "run", Refs: []meta.Ref{main}}
+	step := meta.MoveStep{Name: "step", Now: time.Now(), Until: ahead}
+	if _, err := s.TakeMove(ctx, repo, step); err != nil {
+		t.Fatal(err)
+	}
+	w := meta.HomeSwitch{Repo: repo, Home: "east", Token: "run", Step: step, Refs: []meta.Ref{main}}
 	if err := s.SwitchHome(ctx, w, meta.AuditEntry{ID: "e1", Repo: repo}); !errors.Is(err, meta.ErrRefsMoved) {
 		t.Errorf("the switch with the list of before the write = %v, want ErrRefsMoved", err)
 	}
