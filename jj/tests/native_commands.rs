@@ -576,6 +576,46 @@ fn a_native_fetch_imports_the_commits_of_a_new_ref_and_records_it() {
     assert_eq!(got, topic);
 }
 
+/// Catches a restore of the store that no clone can repair: the steps of docs/operations.md, "After a restore".
+#[test]
+fn a_commit_that_a_restored_store_lost_is_pushed_again_after_a_fetch() {
+    let f = Fixture::with(FakeDaemon::full());
+    let ws = native(&f);
+    let old = bookmark(&f, &ws, "topic", "old");
+    run(&f, &ws, &["motte", "push", "-b", "topic"]);
+    f.jj(&ws.mount, &["new"]);
+    edit(&f, &ws, "new");
+    f.jj(&ws.mount, &["describe", "-m", "new"]);
+    f.jj(&ws.mount, &["bookmark", "set", "topic", "-r", "@"]);
+    let lost = f.jj(
+        &ws.mount,
+        &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
+    );
+    run(&f, &ws, &["motte", "push", "-b", "topic"]);
+    f.jj(&ws.mount, &["new", "main"]);
+    for restored in [Some((old, 2)), None] {
+        let refs = |set: Option<(String, i64)>| {
+            let mut st = f.daemon.state.lock().unwrap();
+            st.refs.remove("topic");
+            if let Some(at) = set {
+                st.refs.insert("topic".into(), at);
+            }
+        };
+        refs(restored);
+        let (_, text, outcome) = run(&f, &ws, &["motte", "push", "-b", "topic"]);
+        assert_eq!(outcome, "stale", "{text}");
+        let (_, text, outcome) = run(&f, &ws, &["motte", "fetch", "-b", "topic"]);
+        assert_eq!(outcome, "ok", "{text}");
+        f.jj(
+            &ws.mount,
+            &["bookmark", "set", "topic", "-r", &lost, "--allow-backwards"],
+        );
+        let (_, text, outcome) = run(&f, &ws, &["motte", "push", "-b", "topic"]);
+        assert_eq!(outcome, "ok", "{text}");
+        assert_eq!(f.daemon.state.lock().unwrap().refs["topic"].0, lost);
+    }
+}
+
 #[test]
 fn a_native_fetch_reads_a_chain_of_new_commits_with_a_few_requests() {
     let f = Fixture::with(FakeDaemon::full());

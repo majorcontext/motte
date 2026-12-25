@@ -2,7 +2,6 @@ package homemoves_test
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -91,33 +90,6 @@ func TestAReturnBringsWhatAHeldCommitLacks(t *testing.T) {
 	if ref, err := r.Reader().Ref(ctx, "file"); err != nil || ref.Home != "east" {
 		t.Errorf("ref after the passes = %+v, %v, want it at its home", ref, err)
 	}
-}
-
-// TestAReturnTakesManyRefs covers more names than a request may have, once in the refs of the home and once in the
-// proven commits of an earlier pass.
-func TestAReturnTakesManyRefs(t *testing.T) {
-	t.Parallel()
-	r := newRig(t)
-	const many = 4097
-	objs, tip := hometest.CommitOn("many")
-	root := string(objs[2].Data)
-	var refs api.Refs
-	for i := range many {
-		c := gitpack.Object{Type: gitpack.Commit, Data: []byte(fmt.Sprint(root, i))}
-		objs, refs.Refs = append(objs, c), append(refs.Refs, api.Ref{Name: fmt.Sprint("b", i), Commit: gitpack.Hash(c.Type, c.Data).String(), Generation: 1})
-	}
-	r.left(objs)
-	r.Push(objs[:3], "topic", tip)
-	r.Set(func(w http.ResponseWriter, q *http.Request) bool {
-		if q.URL.Path != "/v1/vcs/refs" {
-			return false
-		}
-		_ = json.NewEncoder(w).Encode(refs)
-		return true
-	})
-	r.returned(many)
-	refs.Refs = append(refs.Refs, api.Ref{Name: "topic", Commit: tip, Generation: 1})
-	r.returned(many + 1)
 }
 
 // TestAReturnNamesWhatNoServerHolds covers a commit that lacks an object at the home too: no pass may call it proven.

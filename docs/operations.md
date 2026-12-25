@@ -68,6 +68,8 @@ Before the first move:
 3. Have one key for each server that it trusts for the scopes `operator` and `read`. They must be two different keys: a server could use a grant that it gets at any other server that trusts the same key. The command refuses one key for both.
 4. If the repository has refs under `refs/upstream/`, decide that they stay behind (`--without-upstream`).
 
+A first move writes one ref at a time, and its time grows with the square of the number of refs: about 1 to 2 minutes for 4,097 refs with both servers in one process, and more between two real servers.
+
 Then run:
 
 ```bash
@@ -83,6 +85,8 @@ The command signs a new grant for each call and sends it only to the server that
 2. It copies the refs in passes. People can go on to push here.
 3. When a pass was complete within 15 seconds, it holds the writes here for at most 60 seconds. A push gets 503 `vcs_busy` and can be sent again; `jj motte push` waits by itself. In the hold it sends the last pass, compares the refs of both servers, sets the protected and the fixed refs of the home to the ones of here, and switches.
 4. It reads the refs through this server once more, which now asks the home, and compares them with the ones of the switch. It names each ref that differs, is missing or is new. A push after the switch does that. In a rare case it is a branch that was deleted during the move and came back at the home: delete it again. It also reads the protected and the fixed refs of the home, prints them, and names a list that is not the one of the switch. Each difference makes the command exit with 1, and the switch is done all the same.
+
+When the command has ended, take a new backup of both servers (see Back up a home, and restore it).
 
 A run that ended in a hold can leave the rules of here at the home, where they stop the next copy. The next run removes them, in a hold of its own, and sets them again in the last one. The command changes the rules of the home only in a hold, and only when they are empty or the ones of here. With other rules at the home it stops, names them and changes nothing: find out who set them and remove them at the home. This also happens when somebody changed the rules here after a run that was cut.
 
@@ -122,6 +126,8 @@ The steps:
 2. It sends passes. Each one copies what this server lacks and proves that this server holds all that the refs at the home reach. People can go on to push. The first proof reads the whole history.
 3. When a pass was complete within 15 seconds, it holds the writes at the home for at most 60 seconds, sends the last pass, prints that the home now closes, and closes it. When a push or a land comes in between, it ends the hold and tries again, at most 3 times.
 4. It opens this server with the last refs and the rules of the closed home, prints `opened`, and compares the refs and the rules with the ones of the close. A push after the open makes a ref differ, and the command then exits with 1; the open is done all the same.
+
+When the command has ended, take a new backup of both servers (see Back up a home, and restore it).
 
 Before and after the close the command prints itself in full, with the names of the key files and never what is in them. **When it stops without `opened`, run exactly that again.** A run that finds the home closed goes on with step 4, and a run that finds the work done says so. Before the close a stop changes nothing: the repository works at its home as before, and the writes work again within 60 seconds. To give the way back up before the close, run `motte repo abandon-move PATH` at the home.
 
@@ -197,9 +203,67 @@ The steps:
 3. When a pass was complete within 15 seconds, it holds the writes here for at most 60 seconds, sends the last pass, prints that nobody can push, asks the copy whether it would open, and switches.
 4. It opens the copy with the refs and the rules of here, prints `opened`, and compares both as the first move does. A switch before the open means that two servers never take writes for one repository.
 
+When the command has ended, take a new backup of both servers (see Back up a home, and restore it).
+
 **Between the switch and the open nobody can push.** Reads work, and this server has everything. A push fails with 503 `vcs_home_unavailable` and the reason `opening`. That time is a few calls long, unless the command stops there. The command prints itself in full before the switch. When it stops without `opened`, run exactly that again: it gives a new permit first and goes on with step 4. Before the switch a stop changes nothing.
 
 When the home does not answer between the switch and the open, bring it back and run the command again. **When it never comes back, no command of this release makes the repository writable again.** A developer must do that. Do not change the database by hand: a home that comes back later could take writes too.
+
+## Back up a home, and restore it
+
+The home has the only list of the refs. Restore it once as a test before you give it a real repository.
+
+**Copy the database first, and the objects after it.** The home deletes a file that it does not use any more after `MOTTE_COMPACTION_GRACE` (default `1h`). The time from the start of the first copy to the end of the second one must be shorter than that, else a commit in the database can lack its objects.
+
+**Take a new backup of both servers after each move and each way back.** An older one brings the state from before back, and then both servers can take pushes.
+
+### After a restore
+
+Do these steps for each repository that has or had a home on another server. Here "ask a developer" also means: keep both servers closed to people until the developer has looked.
+
+1. **Close both servers to people and machines** until step 9. Start the restored server where only you can reach it. Do not read refs through this server and do not accept a ref yet.
+2. Run `motte repo state PATH`. It answers for two servers of which none was restored, so do not run a command that it names. Find the row that it means:
+
+   | This server | The other server | After a restore |
+   | --- | --- | --- |
+   | home | no repository, or a closed copy | the other server was restored: go on with step 7. This server was restored: its refs are old, ask a developer |
+   | home elsewhere | home | the home was restored: go on with step 3. This server was restored: go on with step 7 |
+   | each other state | | restore a backup from after the last move or way back, and begin again. Without one, ask a developer |
+
+3. Make a list of the refs as they must be: each name with its commit, and the refs that were deleted after the backup. Begin with the records in the database of this server, `home_tips` and `home_refs`, for the repository `native:PATH`. **Neither is complete, and both can be old.** So compare them with the clones of the people and machines that pushed after the backup. Where two sources differ, ask who pushed.
+4. Restart every replica of this server: a replica remembers what it sent to the home. Write down the protected and the fixed refs of the home and the guards of this server **as they must be, with the changes since the backup**: the home has the lists of the backup again. When you do not know whether somebody changed them, ask a developer. Then lift them, only while nobody else can reach the servers: `PUT /v1/repos/{repo}/protected-refs` and `/fixed-refs` with an empty list at the home, and `motte repo guards --forward '' --fixed '' PATH` here.
+5. Put each ref right that is missing at the home or is at another commit there, through this server. For a branch, in a clone that has the commit:
+
+   ```bash
+   jj motte fetch -b NAME
+   jj bookmark set NAME -r COMMIT --allow-backwards
+   jj motte push -b NAME
+   ```
+
+   Without the fetch the push is refused, because the clone remembers the commit that the home lost. For each other ref, such as a tag without a message, for a commit that only this server has, and for a ref that the push still refuses, such as a default branch that people rewrote, send `PUT /v1/vcs/refs/{name}` with `{"expect": GENERATION, "commit": COMMIT}` and a `node` grant of a workspace that has a claim here. GENERATION is the one that the home shows now, and 0 for a missing ref. Delete each ref that was deleted after the backup with `DELETE /v1/vcs/refs/{name}?expect=GENERATION` and the same grant: `jj motte push --delete` refuses the default branch and the start branch.
+
+   An annotated tag cannot go through this server. Push it straight to the home from a clone that has it: `git push https://HOME/git/native/PATH.git refs/tags/NAME`. The password is a `write` grant of the home, with any user name. Add `--force` when the home has another tag of that name.
+
+   For a ref under `refs/upstream/`, and for each other write that is refused and that these steps do not explain, **keep both servers closed to people and ask a developer**.
+
+   Then compare all refs of the home with the list, by name and by commit; an annotated tag has the ID of the tag, not the one of its commit. A commit that no clone and no server has is lost: ask a developer.
+6. Set the protected and the fixed refs of the home as in the lists of step 4, and then the guards of this server.
+7. Put right what else went back at the restored server, whichever one it is. **A key or a user token that was revoked after the backup is valid again: revoke it again** (`GET /v1/keys`, `GET /v1/tokens`). A key can have the repositories of before. The protected refs, the fixed refs and, at this server, the guards (`motte repo guards`) are the ones of the backup: set the ones that must hold now. When you do not know what changed after the backup, ask a developer.
+8. **The last check, on every path: read all refs through this server** (`GET /v1/vcs/refs`) while both servers are still closed. An error names one guarded ref that is gone, or is not at the commit that this server accepted last, and the commits. Compare them:
+
+   - You know that people meant this change: run the `motte repo accept` command of the message.
+   - The commit at the home is wrong: go back to step 3.
+   - **You cannot tell: do not accept. Keep both servers closed and ask a developer.** An accepted wrong tag looks like a right one to everybody.
+
+   Read again until no error comes. Each other error goes to a developer. Then take a new backup of both servers.
+9. **Restart the clients that keep a generation of a ref, before you let people in.** The restored server gives the numbers after the backup a second time, so an old number can match a new commit and replace it. Then let people in, and tell them to run `jj motte fetch` before they push.
+
+### A home that does not come back
+
+This server still answers reads of the commits that it holds. It answers no read of a ref and takes no push. **No command of this release makes it the home without the old one: ask a developer.** Until then:
+
+- Make sure that the lost home cannot come back by itself: block its address, and stop it at its provider.
+- Do not delete the repository here, and do not change the database by hand. The objects and the last tips that this server saw (`home_tips`) are what the developer needs.
 
 ## Benchmarking on a host
 

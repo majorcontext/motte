@@ -47,6 +47,9 @@ package meta/d1 12
 # On a runner with one core or less, each test takes about the package time, and the default 10 s fails.
 package cmd/motte-loadtest/baseline 15
 test cmd/motte-loadtest/baseline TestBaseline 15
+# More refs than one request may name go to a closed copy and back in one test: about 4,100 commits and refs that each step writes to a database, with the race detector. In CI at the reference speed the test took 11.2 s and the package 14.0 s; the limits leave a fifth of room.
+test internal/server/homemoves TestManyRefsMoveThereAndBack 16
+package internal/server/homemoves 18
 
 # Measured on the ubuntu-latest go job; read the line "Calibration: ..." of that job to update it.
 calibrate 0.037
@@ -116,11 +119,14 @@ count internal/server/homereads servers 91
 # The tests of the move of a repository to a home and back have a package of their own, so that their time does not count against the one of the reads.
 # The ten rigs of a move to a home are of three servers each: a whole move, five kinds of a ref at the home that another writer made, a pass that was cut, two passes at once, a switch with an open write, and what stands in the way of a move. They add 30.
 # The seven rigs of the pass of a return are of three servers each: a commit with a hole that the home fills, one that no server fills, holes below a tip that is not here, a hole below a guarded ref, a commit that nobody can read, a parent that no server has, and a repository of this server. They add 21. A repository that comes back, a close towards a wrong key and a copy that is cut take 3 rigs more: 9.
-# The rig of a return with more refs than one request may name adds 3.
+# The rig of more refs than one request may name, which go to a closed copy and back, adds 3.
 # The two rigs of a move to a closed copy, one with a hole and one with a stop between the switch and the open, add 6.
 # The three rigs of a home that comes back from a backup, two of them with an older release, start the home two times more: 15.
 # The two rigs of an open that would lose a guarded ref, one for a way back and one for a second move, are of three servers each: 6.
-count internal/server/homemoves servers 121
+# The rig of this server that comes back from a backup starts it one time more: 4.
+count internal/server/homemoves servers 125
+# A person pushes an annotated tag straight to the home before its restore and again after it, in each of the three rigs of the restore: 6 runs of git each.
+count internal/server/homemoves processes 18
 # The large blob tests of the blob routes have a package of their own: each streams blobs of many MiB through the routes, so that their time does not count against internal/server.
 # They start the blob route cases on SQLite, the large upload and early end cases, the blob length rules, and the slow upload test: 5 servers, 2 of them on PostgreSQL.
 count internal/server/bigblobs servers 5
