@@ -52,10 +52,10 @@ func adoptReposIntree(ctx context.Context, cfg repos.Config, target string, dev 
 
 func mountReposIntree(ctx context.Context, f *repos.FS, target string) (reposServer, error) {
 	m, err := f.MountIntree(ctx, target)
-	if err != nil {
+	if m == nil {
 		return nil, err
 	}
-	return intreeRepos{m}, nil
+	return intreeRepos{m}, err
 }
 
 // reposMounts lists the mounts of the repos volumes in the order of the volume IDs. It refuses one that the in-tree

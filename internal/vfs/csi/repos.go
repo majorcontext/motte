@@ -141,6 +141,8 @@ func (p *NodePlugin) mountRepos(ctx context.Context, req *csi.NodePublishVolumeR
 	return nil, status.Errorf(codes.Internal, "mount: %v", err)
 }
 
+var errScanRuns = errors.New("skipped, because the scan for another volume still runs")
+
 type reposServer interface {
 	UnmountUnused(by time.Time) error
 	WaitEnd()
@@ -217,11 +219,14 @@ func (p *NodePlugin) endRepos(target string, tl telemetry.Telemetry, m *reposMou
 		return err
 	}
 	if !time.Now().Before(by) {
-		// The scan reads every process of the node, so the volume does not wait for it, and only one runs at a time.
+		// The scan reads every process of the node, so the volume does not wait for it, and only one runs at a time. A
+		// volume that finds one running goes without its own, because a queue of them would grow with the volumes.
 		go func() {
-			p.scans.Lock()
-			defer p.scans.Unlock()
-			found, serr := holders()
+			found, serr := []string(nil), errScanRuns
+			if p.scans.TryLock() {
+				found, serr = holders()
+				p.scans.Unlock()
+			}
 			tl.Log().Warn("something else kept the file system of a repos volume after its unmount", "target", target, "holders", found, "scan_error", serr)
 		}()
 	}

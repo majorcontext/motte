@@ -8,6 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
 func init() {
@@ -51,5 +54,39 @@ func TestAMountIDIsOnlyOfAListedMount(t *testing.T) {
 	}
 	if _, ok := mountIDAt("/"); !ok {
 		t.Fatal("the root mount has no mount ID")
+	}
+}
+
+type noAttr struct {
+	fuse.RawFileSystem
+	unmounted chan struct{}
+}
+
+func (f *noAttr) OnUnmount() { close(f.unmounted) }
+
+// Catches a mount that fails after its server started and keeps the server for itself: the caller then frees the file
+// system below a server that still serves. A file system without GETATTR makes the lookup of DisablePoll fail.
+func TestAnIntreeMountThatFailsLateGivesItsServerToTheCaller(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() != 0 {
+		skipOrFail(t, "the test needs root")
+	}
+	mnt, fsys := t.TempDir(), &noAttr{fuse.NewDefaultRawFileSystem(), make(chan struct{})}
+	m, err := MountFS(t.Context(), mnt, "motte-test", fsys, MountOpts{DefaultPermission: true})
+	if m != nil {
+		t.Cleanup(func() { _ = m.UnmountUnused(time.Now()) })
+	}
+	if err == nil || m == nil {
+		t.Fatalf("MountFS = %v, %v, want the server with an error", m, err)
+	}
+	if !mountListed(m.ref) || m.unmountedByUs() {
+		t.Fatalf("the mount is gone and its server is left to the caller: %v", err)
+	}
+	if err := m.UnmountUnused(time.Now().Add(UnmountWait)); err != nil {
+		t.Fatal(err)
+	}
+	<-fsys.unmounted
+	if mountListed(m.ref) {
+		t.Fatal("the mount stays after its unmount")
 	}
 }

@@ -66,7 +66,7 @@ type Intree struct {
 // MountIntree serves the mount from this process. While it serves, this process must not fork or exec with a
 // descriptor of the mount open, because the child's close at exec sends a request that only this process can answer
 // and a garbage collection that the fork waits for can stall the servers. DisablePoll prevents the poll deadlock of
-// files that the os package opens on the mount, and nothing else.
+// files that the os package opens on the mount, and nothing else. A server that comes with an error needs its unmount.
 func (v *VFS) MountIntree(ctx context.Context, mnt string, o MountOpts) (*Intree, error) {
 	return v.mountIntree(ctx, mnt, o, nil)
 }
@@ -107,15 +107,14 @@ func (v *VFS) mountIntree(ctx context.Context, mnt string, o MountOpts, wrap fun
 		fsys = wrap(fsys)
 	}
 	m, err := MountFS(ctx, mnt, "motte-vfs", fsys, o)
-	if err != nil {
+	if m == nil {
 		if v.nodeLog != nil {
 			v.nodeLog = nil
 			_ = os.Remove(v.cfg.NodeLog)
 		}
 		closeRaw()
-		return nil, err
 	}
-	return m, nil
+	return m, err
 }
 
 func intreeOptions(o MountOpts) fuse.MountOptions {
@@ -159,7 +158,7 @@ func MountFS(ctx context.Context, mnt, name string, fsys fuse.RawFileSystem, o M
 	m.cond = sync.NewCond(&m.mu)
 	m.serve()
 	if err := fuse.DisablePoll(mnt); err != nil {
-		return nil, errors.Join(err, m.Unmount())
+		return m, fmt.Errorf("switch FUSE_POLL off at %s: %w", mnt, err)
 	}
 	return m, nil
 }
