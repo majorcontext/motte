@@ -70,6 +70,10 @@ pub struct State {
     pub home: Option<String>,
     /// Every swap answers `vcs_home_pushing` until a test clears this.
     pub home_pushing: bool,
+    /// Every swap of this ref answers `vcs_busy` until a test clears this.
+    pub busy_ref: Option<String>,
+    /// The ref of each swap request, in order.
+    pub ref_swaps: Vec<String>,
     /// The objects of the op log by (type, id).
     pub op_objects: HashMap<(String, String), Vec<u8>>,
     /// The reports of the `workspace` op, as (head operation, commit, generation).
@@ -806,6 +810,10 @@ fn refs(st: &mut State, rq: &Value) -> Answer {
     let bad = !valid_ref_name(name) || expect < 0 || (delete && expect < 1);
     if bad || (!delete && !is_sha(commit)) {
         return Err(invalid("bad swapref"));
+    }
+    st.ref_swaps.push(name.to_owned());
+    if st.busy_ref.as_deref() == Some(name) {
+        return Err(("vcs_busy", "the repository is moving".to_owned()));
     }
     if st.home_pushing {
         return Err(("vcs_home_pushing", "the commit is on its way".to_owned()));

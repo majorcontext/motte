@@ -1670,15 +1670,21 @@ impl CtlClient {
         }
     }
 
-    /// The swap of a commit in a repo whose home is another server: the daemon waits up to 45 seconds
-    /// for the commit to arrive there. The caller judges a lost answer.
-    pub fn swap_ref_at_home(&self, name: &str, expect: i64, commit: &str) -> StoreResult<RefSwap> {
+    /// One swap to a commit; the caller judges a lost answer. With `wait`, which needs a repo whose
+    /// home is another server, the daemon waits up to 45 seconds for the commit to arrive there.
+    pub fn swap_ref_once(
+        &self,
+        name: &str,
+        expect: i64,
+        commit: &str,
+        wait: bool,
+    ) -> StoreResult<RefSwap> {
         self.swap_once(&Request::SwapRef {
             name: name.to_owned(),
             expect,
             commit: Some(commit.to_owned()),
             delete: false,
-            wait: true,
+            wait,
         })
     }
 

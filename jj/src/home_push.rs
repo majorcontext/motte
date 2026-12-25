@@ -1,5 +1,6 @@
-//! The push of a native repo whose home is another server. The commit can take minutes to arrive
-//! there, so the wait holds no command lock, and the record starts from the repo as it is after it.
+//! The push of a native repo that has to wait: for the commit to arrive at the home of the repo on
+//! another server, or for a server that takes no ref write while it moves the repo. The wait holds no
+//! command lock, and the record starts from the repo as it is after it.
 
 use std::io::Write as _;
 use std::time::{Duration, Instant};
@@ -12,12 +13,15 @@ use motte_jj::context::stage;
 use motte_jj::ctl::{Code, CtlClient, RefInfo, RefSwap, StoreError, StoreResult};
 
 use crate::command_lock;
-use crate::native_push;
+use crate::native_push::{self, Swaps};
 use crate::push::{self, Fail, Outcome, REMOTE, Target, store_fail};
 
-/// The time in which one push, of all its bookmarks together, may start requests.
-const LIMIT: Duration = Duration::from_secs(600);
-/// The shortest time from one request to the next, for an answer that comes at once.
+/// The time in which one push, of all its bookmarks together, may start requests to a home.
+const HOME_LIMIT: Duration = Duration::from_secs(600);
+/// The same for a busy server, which holds a repo that moves for at most a minute.
+const BUSY_LIMIT: Duration = Duration::from_secs(90);
+/// The shortest time from one request to the next. The daemon passes no `Retry-After` on; the server
+/// asks for the same second.
 const PACE: Duration = Duration::from_secs(1);
 /// The requests in a row that may end with no answer of the store, as when the daemon restarts.
 const UNANSWERED: u32 = 3;
@@ -31,37 +35,76 @@ const REFUSALS: [&str; 6] = [
     "vcs_range_too_large",
 ];
 
-pub(crate) struct Home<'a> {
-    name: &'a str,
+/// What a push waits for.
+#[derive(Clone, Copy)]
+pub(crate) enum Place<'a> {
+    /// The home of the repo.
+    Home(&'a str),
+    /// The server of this repo, which answered `vcs_busy`.
+    Busy,
+}
+
+impl<'a> Place<'a> {
+    fn name(self) -> &'a str {
+        match self {
+            Self::Home(name) => name,
+            Self::Busy => REMOTE,
+        }
+    }
+
+    fn limit(self) -> Duration {
+        match self {
+            Self::Home(_) => HOME_LIMIT,
+            Self::Busy => BUSY_LIMIT,
+        }
+    }
+}
+
+pub(crate) struct Wait<'a> {
+    place: Place<'a>,
     ui: &'a Ui,
     deadline: Instant,
 }
 
-/// Moves the refs at the home and records them. A claim that changed during the wait records
-/// nothing: the operation log belongs to another writer then.
+/// Moves the refs that `swaps` has not moved yet and records them all. A claim that changed during
+/// the wait records nothing: the operation log belongs to another writer then.
 pub(crate) async fn push(
     ui: &mut Ui,
     helper: &CommandHelper,
     ws: &WorkspaceCommandHelper,
-    ctl: &CtlClient,
-    targets: &[Target],
-    stored: &[Option<RefInfo>],
-    home: &str,
+    mut swaps: Swaps<'_>,
+    place: Place<'_>,
 ) -> Result<(), Fail> {
-    let epoch = ctl.epoch().map_err(|e| store_fail(e, "pushed"))?;
-    writeln!(
-        ui.status(),
-        "Sending to {home}, the home of this repository; this can take some minutes"
-    )
-    .map_err(jj_cli::command_error::CommandError::from)?;
-    let to = Home {
-        name: home,
-        ui,
-        deadline: Instant::now() + LIMIT,
+    let (ctl, home) = (swaps.ctl, place.name());
+    let epoch = ctl.epoch().map_err(|e| {
+        let fail = store_fail(e, "pushed");
+        match native_push::moved(&swaps.done) {
+            moved if moved.is_empty() => fail,
+            moved => fail.after("pushed", &moved).unrecorded(),
+        }
+    })?;
+    let say = match place {
+        Place::Home(_) => {
+            format!("Sending to {home}, the home of this repository; this can take some minutes")
+        }
+        Place::Busy => format!(
+            "{home} takes no push now; trying again for up to {} seconds",
+            BUSY_LIMIT.as_secs()
+        ),
     };
-    let ((done, failure), locked) = command_lock::without(ws.repo_path(), || {
-        native_push::swap_all(ctl, targets, stored, Some(&to))
+    writeln!(ui.status(), "{say}").map_err(jj_cli::command_error::CommandError::from)?;
+    let wait = Wait {
+        place,
+        ui,
+        deadline: Instant::now() + place.limit(),
+    };
+    let (failure, locked) = command_lock::without(ws.repo_path(), || {
+        if matches!(place, Place::Busy) {
+            std::thread::sleep(PACE);
+        }
+        swaps.run(Some(&wait))
     });
+    let done = swaps.done;
     stage("swap_done");
     if done.is_empty() {
         return failure.map_or(Ok(()), Err);
@@ -126,8 +169,8 @@ fn unchanged(ws: &WorkspaceCommandHelper, t: &Target) -> bool {
     now.as_normal().map(|id| id.hex()) == t.lease && (t.lease.is_some() || now.is_absent())
 }
 
-impl Home<'_> {
-    /// Sends the swap until the home has moved the ref or refuses it, or until the deadline. An
+impl Wait<'_> {
+    /// Sends the swap until the server has moved the ref or refuses it, or until the deadline. An
     /// attempt that ended with no answer may have moved the ref, so the next step reads it: a second
     /// swap of a fixed ref would be refused.
     pub(crate) fn swap(&self, ctl: &CtlClient, t: &Target, expect: i64) -> Result<RefSwap, Fail> {
@@ -136,20 +179,41 @@ impl Home<'_> {
             Some(r) if r.commit == commit && r.generation > expect => RefSwap::Swapped(Some(r)),
             now => RefSwap::Conflict(now),
         };
-        self.repeat(&t.name, |ask| match ask {
+        let at_home = matches!(self.place, Place::Home(_));
+        let mut left_for = None;
+        let done = self.repeat(&t.name, |ask| match ask {
             Ask::Swap => Ok(Some(
-                match ctl.swap_ref_at_home(&t.name, expect, &commit)? {
+                match ctl.swap_ref_once(&t.name, expect, &commit, at_home)? {
                     RefSwap::Conflict(now) => found(now),
                     done @ RefSwap::Swapped(_) => done,
                 },
             )),
-            Ask::Read => match ctl.get_ref(&t.name) {
-                Ok(r) if r.generation == expect => Ok(None),
-                Ok(r) => Ok(Some(found(Some(r)))),
-                Err(e) if e.is(&Code::NotFound) => Ok((expect > 0).then(|| found(None))),
-                Err(e) => Err(e),
-            },
-        })
+            Ask::Read => {
+                let now = ctl.find_ref(&t.name)?;
+                if !at_home && now.home.is_some() {
+                    left_for = now.home;
+                    return Ok(Some(match now.stored {
+                        Some(r) if r.commit == commit => RefSwap::Swapped(Some(r)),
+                        now => RefSwap::Conflict(now),
+                    }));
+                }
+                match now.stored {
+                    Some(r) if r.generation == expect => Ok(None),
+                    None if expect == 0 => Ok(None),
+                    now => Ok(Some(found(now))),
+                }
+            }
+        })?;
+        match (left_for, &done) {
+            (Some(home), RefSwap::Conflict(_)) => Err(Fail::new(
+                Outcome::Stale,
+                format!(
+                    "this repository moved to {home}, and {} is at another commit there; run jj motte push again to send it there",
+                    t.name
+                ),
+            )),
+            _ => Ok(done),
+        }
     }
 
     /// Asks until an answer settles the push of `name`; a read that finds the ref as it was gives
@@ -163,13 +227,16 @@ impl Home<'_> {
         let mut unanswered = 0;
         let mut again = false;
         let mut lost = false;
-        let mut ask = Ask::Swap;
+        let mut ask = match self.place {
+            Place::Home(_) => Ask::Swap,
+            Place::Busy => Ask::Read,
+        };
         while Instant::now() < self.deadline {
             if again && ask == Ask::Swap {
                 let _ = writeln!(
                     self.ui.status(),
                     "Still sending {name} to {} ({} s)",
-                    self.name,
+                    self.place.name(),
                     start.elapsed().as_secs()
                 );
             }
@@ -182,8 +249,9 @@ impl Home<'_> {
                 }
                 Err(e) => e,
             };
-            match judge(&failed) {
+            match judge(&failed, self.place) {
                 Next::Repeat => unanswered = 0,
+                Next::Reread => (unanswered, ask) = (0, Ask::Read),
                 Next::Unanswered if unanswered < UNANSWERED => {
                     (unanswered, ask, lost) = (unanswered + 1, Ask::Read, true);
                 }
@@ -192,13 +260,19 @@ impl Home<'_> {
             again = true;
             std::thread::sleep(PACE.saturating_sub(sent.elapsed()));
         }
+        let place = self.place.name();
+        let limit = self.place.limit().as_secs();
         Err(Fail::new(
             Outcome::Network,
-            format!(
-                "the push of {name} to {} did not end in {} minutes; what arrived there stays, so run jj motte push again to go on",
-                self.name,
-                LIMIT.as_secs() / 60
-            ),
+            match self.place {
+                Place::Home(_) => format!(
+                    "the push of {name} to {place} did not end in {} minutes; what arrived there stays, so run jj motte push again to go on",
+                    limit / 60
+                ),
+                Place::Busy => format!(
+                    "the push of {name} to {place} did not end in {limit} seconds; run jj motte push again later"
+                ),
+            },
         ))
     }
 
@@ -214,7 +288,7 @@ impl Home<'_> {
             _ => Outcome::Network,
         };
         motte_jj::context::note_failure(&e);
-        let home = self.name;
+        let home = self.place.name();
         Fail::new(
             outcome,
             if !lost && (outcome == Outcome::Rejected || REFUSALS.contains(&code)) {
@@ -236,14 +310,21 @@ enum Ask {
 
 enum Next {
     Repeat,
+    /// Reads the ref before the next swap: a repo that moved meanwhile has generations of its new home.
+    Reread,
     Unanswered,
     Stop,
 }
 
-fn judge(e: &StoreError) -> Next {
+fn judge(e: &StoreError, place: Place) -> Next {
     match e {
         StoreError::Io { .. } | StoreError::AnswerLost { .. } => Next::Unanswered,
         StoreError::Daemon { code, .. } => match code.as_str() {
+            "vcs_busy" | "vcs_home_pushing" | "vcs_home_copying"
+                if matches!(place, Place::Busy) =>
+            {
+                Next::Reread
+            }
             "vcs_home_pushing" | "vcs_home_copying" => Next::Repeat,
             "store_unavailable" | "vcs_busy" => Next::Unanswered,
             _ => Next::Stop,
@@ -267,10 +348,10 @@ mod tests {
     #[test]
     fn a_push_says_that_the_ref_stayed_only_when_no_request_can_have_moved_it() {
         let ui = Ui::null();
-        let home = Home {
-            name: "east",
+        let home = Wait {
+            place: Place::Home("east"),
             ui: &ui,
-            deadline: Instant::now() + LIMIT,
+            deadline: Instant::now() + HOME_LIMIT,
         };
         let claim_lost = StoreError::Daemon {
             code: Code::ClaimLost,
@@ -321,8 +402,8 @@ mod tests {
     #[test]
     fn the_bookmarks_of_a_push_share_one_deadline() {
         let ui = Ui::null();
-        let home = Home {
-            name: "east",
+        let home = Wait {
+            place: Place::Home("east"),
             ui: &ui,
             deadline: Instant::now() + Duration::from_millis(500),
         };

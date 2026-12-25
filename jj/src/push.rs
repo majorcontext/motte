@@ -41,6 +41,8 @@ pub enum Outcome {
     Rejected,
     Network,
     ClaimLost,
+    /// The server takes no ref write for a time. The push waits for it, so no command ends with this.
+    Busy,
 }
 
 impl Outcome {
@@ -49,7 +51,7 @@ impl Outcome {
             Self::Refused => "refused",
             Self::Stale => "stale",
             Self::Rejected => "rejected",
-            Self::Network => "network",
+            Self::Network | Self::Busy => "network",
             Self::ClaimLost => "claim_lost",
         }
     }

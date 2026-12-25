@@ -244,6 +244,30 @@ fn push_that_waits(f: &Fixture) -> (Workspace, String, std::process::Child) {
     (ws, commit, push)
 }
 
+/// A push of `first` and `topic` whose server is busy for `topic`.
+fn push_that_meets_a_hold(f: &Fixture) -> (Workspace, String, std::process::Child) {
+    let ws = native(f);
+    let commit = bookmark(f, &ws, "topic", "new");
+    f.jj(&ws.mount, &["bookmark", "create", "first", "-r", "topic"]);
+    f.daemon.state.lock().unwrap().busy_ref = Some("topic".into());
+    let push = f
+        .command(
+            &ws.mount,
+            &["motte", "push", "-b", "first", "-b", "topic"],
+            &[],
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let limit = std::time::Duration::from_secs(30);
+    assert!(
+        f.daemon.wait_for_op("swapref", 7, limit),
+        "the push gave up"
+    );
+    (ws, commit, push)
+}
+
 fn ended(push: std::process::Child) -> (bool, String) {
     let out = push.wait_with_output().unwrap();
     let text = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -276,6 +300,62 @@ fn a_push_that_waits_for_the_home_lets_a_snapshot_run_and_records_the_commit_tha
     assert_eq!(at(&f, &ws, "topic"), later, "the bookmark went back");
     let a = f.jj(&ws.mount, &["file", "show", "-r", "@", "a"]);
     assert_eq!(a, "edited during the push");
+}
+
+#[test]
+fn a_push_to_a_busy_server_lets_a_snapshot_run_and_sends_the_swap_again() {
+    for lost in [false, true] {
+        let f = Fixture::with(FakeDaemon::full());
+        let (ws, commit, push) = push_that_meets_a_hold(&f);
+        edit(&f, &ws, "edited during the push");
+        f.daemon.state.lock().unwrap().token = "b0:2".into();
+        let tick = f.jj(&ws.mount, &["motte", "snapshot"]);
+        assert!(tick.contains(r#""snapshot":true"#), "no snapshot: {tick}");
+        let mut st = f.daemon.state.lock().unwrap();
+        st.busy_ref = None;
+        if lost {
+            st.lose_reply_after_apply = Some("swapref".into());
+        }
+        drop(st);
+        let (ok, text) = ended(push);
+        assert!(ok, "{text}");
+        assert!(text.contains("origin takes no push now"), "{text}");
+        let st = f.daemon.state.lock().unwrap();
+        assert_eq!(st.refs["topic"].0, commit);
+        let first = st.ref_swaps.iter().filter(|name| *name == "first").count();
+        assert_eq!(first, 1, "a ref that moved was sent again");
+        drop(st);
+        for name in ["first@origin", "topic@origin"] {
+            assert_eq!(at(&f, &ws, name), commit);
+        }
+    }
+}
+
+#[test]
+fn a_push_to_a_server_that_the_repo_leaves_sends_no_swap_and_says_where_the_repo_is() {
+    let f = Fixture::with(FakeDaemon::full());
+    let (ws, commit, push) = push_that_meets_a_hold(&f);
+    let mut st = f.daemon.state.lock().unwrap();
+    st.home = Some("east".into());
+    st.busy_ref = None;
+    st.refs.insert("topic".into(), (commit.clone(), 1));
+    drop(st);
+    let (ok, text) = ended(push);
+    assert!(ok, "the home has the commit already: {text}");
+    assert_eq!(at(&f, &ws, "topic@origin"), commit);
+
+    let f = Fixture::with(FakeDaemon::full());
+    let (ws, _, push) = push_that_meets_a_hold(&f);
+    let mut st = f.daemon.state.lock().unwrap();
+    st.home = Some("east".into());
+    st.busy_ref = None;
+    drop(st);
+    let (ok, text) = ended(push);
+    assert!(!ok, "{text}");
+    assert!(text.contains("this repository moved to east"), "{text}");
+    assert!(!f.daemon.state.lock().unwrap().refs.contains_key("topic"));
+    f.jj(&ws.mount, &["motte", "push", "-b", "topic"]);
+    assert!(f.daemon.state.lock().unwrap().refs.contains_key("topic"));
 }
 
 #[test]
