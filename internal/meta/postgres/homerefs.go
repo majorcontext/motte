@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -112,6 +114,51 @@ func (s *Store) MoveHomeRef(ctx context.Context, m meta.HomeRefMove, e *meta.Aud
 		}
 		return &meta.HomeRefConflict{Current: current}
 	}, m.Repo))
+}
+
+func (s *Store) HomeTips(ctx context.Context, repo string, names ...string) ([]meta.HomeTip, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT name, commit_sha, generation, seen_at, gone_at FROM home_tips WHERE repo = $1 AND ($2::text[] IS NULL OR name = ANY($2))`, repo, names)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list home tips: %w", err)
+	}
+	tips, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (t meta.HomeTip, err error) {
+		var gone *time.Time
+		if err = row.Scan(&t.Name, &t.Commit, &t.Generation, &t.SeenAt, &gone); gone != nil {
+			t.GoneAt = *gone
+		}
+		return t, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list home tips: %w", err)
+	}
+	return tips, nil
+}
+
+func (s *Store) AddHomeTips(ctx context.Context, repo, homeID string, tips []meta.HomeTip) error {
+	return s.writeTips(ctx, "add home tips", `INSERT INTO home_tips (repo, name, commit_sha, generation) SELECT $1, * FROM unnest($2::text[], $3::text[], $4::bigint[])
+		ON CONFLICT (repo, name) DO UPDATE SET commit_sha = EXCLUDED.commit_sha, generation = EXCLUDED.generation, seen_at = EXCLUDED.seen_at, gone_at = NULL
+		WHERE EXCLUDED.generation > home_tips.generation`, repo, homeID, tips)
+}
+
+func (s *Store) EndHomeTips(ctx context.Context, repo, homeID string, tips []meta.HomeTip) error {
+	return s.writeTips(ctx, "end home tips", `UPDATE home_tips h SET gone_at = now() FROM unnest($2::text[], $3::text[], $4::bigint[]) AS t(name, sha, generation)
+		WHERE h.repo = $1 AND h.name = t.name AND h.generation = t.generation AND h.gone_at IS NULL`, repo, homeID, tips)
+}
+
+// writeTips takes the rows in the order of their names, so two writers never wait for each other.
+func (s *Store) writeTips(ctx context.Context, op, sql, repo, homeID string, tips []meta.HomeTip) error {
+	tips = slices.SortedFunc(slices.Values(tips), func(a, b meta.HomeTip) int { return strings.Compare(a.Name, b.Name) })
+	names, commits, generations := make([]string, len(tips)), make([]string, len(tips)), make([]int64, len(tips))
+	for i, t := range tips {
+		names[i], commits[i], generations[i] = t.Name, t.Commit, t.Generation
+	}
+	return homeErr(op, s.fenced(ctx, func(tx pgx.Tx) error {
+		if _, err := homedAs(ctx, tx, repo, homeID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, sql, repo, names, commits, generations)
+		return err
+	}, repo))
 }
 
 func homeErr(op string, err error) error {

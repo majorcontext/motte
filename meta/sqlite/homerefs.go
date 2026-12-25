@@ -115,6 +115,55 @@ func (s *Store) MoveHomeRef(ctx context.Context, m meta.HomeRefMove, e *meta.Aud
 	return s.homeErr(ctx, "move home ref", m.Repo, err)
 }
 
+func (s *Store) HomeTips(ctx context.Context, repo string, names ...string) ([]meta.HomeTip, error) {
+	query, args := sqlcore.HomeTips, []any{repo, "", -1}
+	if len(names) > 0 {
+		list, err := json.Marshal(names)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: list home tips: %w", err)
+		}
+		query, args = sqlcore.HomeTipsNamed, []any{repo, string(list)}
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list home tips: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var tips []meta.HomeTip
+	for rows.Next() {
+		t, err := sqlcore.ScanTip(rows.Scan)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: list home tips: %w", err)
+		}
+		tips = append(tips, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: list home tips: %w", err)
+	}
+	return tips, nil
+}
+
+func (s *Store) AddHomeTips(ctx context.Context, repo, homeID string, tips []meta.HomeTip) error {
+	return s.writeTips(ctx, "add home tips", sqlcore.AddHomeTips, repo, homeID, tips)
+}
+
+func (s *Store) EndHomeTips(ctx context.Context, repo, homeID string, tips []meta.HomeTip) error {
+	return s.writeTips(ctx, "end home tips", sqlcore.EndHomeTips, repo, homeID, tips)
+}
+
+func (s *Store) writeTips(ctx context.Context, op, query, repo, homeID string, tips []meta.HomeTip) error {
+	return s.homeErr(ctx, op, repo, inTx(ctx, s.db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, query, repo, sqlcore.EncodeTips(tips), homeID, micros()); err != nil {
+			return err
+		}
+		_, homed, id, err := homeRef(ctx, tx, repo, "")
+		if err != nil {
+			return err
+		}
+		return sqlcore.Homed(homed, id, homeID)
+	}))
+}
+
 // homeErr names the reason of a repository that has no home elsewhere, and wraps an error of the database.
 func (s *Store) homeErr(ctx context.Context, op, repo string, err error) error {
 	var conflict *meta.HomeRefConflict

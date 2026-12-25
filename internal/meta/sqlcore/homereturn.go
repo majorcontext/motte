@@ -283,6 +283,7 @@ func OpenStmts(o meta.HomeOpen, stored []meta.Ref, e meta.AuditEntry, now int64)
 		Stmt{`INSERT INTO protected_refs (repo, patterns, fixed) SELECT ?1, ?4, ?5 WHERE ` + away + `
 			ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns, fixed = excluded.fixed`, []any{o.Repo, o.Home, o.HomeID, encodeRules(o.Rules.Protected), encodeRules(o.Rules.Fixed)}},
 		Stmt{`DELETE FROM home_refs WHERE repo = ?1 AND ` + away, []any{o.Repo, o.Home, o.HomeID}},
+		Stmt{`DELETE FROM home_tips WHERE repo = ?1 AND ` + away, []any{o.Repo, o.Home, o.HomeID}},
 		Stmt{`INSERT INTO audit (` + AuditColumns + `) SELECT ?4, ?5, ?6, ?1, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14 WHERE ` + away,
 			[]any{o.Repo, o.Home, o.HomeID, e.ID, now, e.Route, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID}},
 		Stmt{`UPDATE repos SET home = NULL, home_guards = NULL, home_id = ?4 WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND ` + away, []any{o.Repo, o.Home, o.HomeID, meta.NewHomeID()}})

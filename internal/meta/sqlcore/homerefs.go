@@ -2,6 +2,7 @@ package sqlcore
 
 import (
 	"encoding/json"
+	"time"
 
 	"go.majorcontext.com/motte/meta"
 )
@@ -60,6 +61,24 @@ var (
 	// ?12 are AuditColumns, ?13 is the home ID, ?14 the old commit and ?15 the guards.
 	HomeRefAudit = HomeGuardsAudit + ` AND EXISTS (SELECT 1 FROM home_refs WHERE repo = ?4 AND name = ?5 AND commit_sha = ?14) AND ` + guardsAre("?4", "?15")
 
+	// HomeTips reads the recorded tips of the repo ?1 with a name after ?2.
+	HomeTips = homeTips + ` AND name > ?2 ORDER BY name LIMIT ?3`
+
+	// HomeTipsNamed reads the recorded tips of the refs in the JSON array ?2 of the repo ?1.
+	HomeTipsNamed = homeTips + ` AND name IN (SELECT value FROM json_each(?2))`
+
+	homeTips = `SELECT name, commit_sha, generation, seen_at, COALESCE(gone_at, 0) FROM home_tips WHERE repo = ?1`
+
+	// AddHomeTips records the tips of EncodeTips ?2 at the time ?4 for the repo ?1, while its home ID is ?3.
+	AddHomeTips = `INSERT INTO home_tips (repo, name, commit_sha, generation, seen_at)
+		SELECT ?1, json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]'), ?4 FROM json_each(?2) WHERE ` + homed("?1") + ` AND ` + homeIDIs("?1", "?3") + `
+		ON CONFLICT (repo, name) DO UPDATE SET commit_sha = excluded.commit_sha, generation = excluded.generation, seen_at = excluded.seen_at, gone_at = NULL
+		WHERE excluded.generation > home_tips.generation`
+
+	// EndHomeTips records at the time ?4 that the refs of EncodeTips ?2 of the repo ?1 are gone, while its home ID is ?3.
+	EndHomeTips = `UPDATE home_tips SET gone_at = ?4 FROM json_each(?2) AS j
+		WHERE repo = ?1 AND name = json_extract(j.value, '$[0]') AND generation = json_extract(j.value, '$[2]') AND gone_at IS NULL AND ` + homed("?1") + ` AND ` + homeIDIs("?1", "?3")
+
 	// ProvenCommits reads the proven commits of the repo ?1 after ?2.
 	ProvenCommits = `SELECT commit_sha FROM proven_commits WHERE repo = ?1 AND commit_sha > ?2 ORDER BY commit_sha LIMIT ?3`
 
@@ -87,4 +106,24 @@ func DecodeGuards(raw string) (*meta.HomeGuards, error) {
 	}
 	g := &meta.HomeGuards{}
 	return g, json.Unmarshal([]byte(raw), g)
+}
+
+// EncodeTips is the form of tips that AddHomeTips and EndHomeTips take.
+func EncodeTips(tips []meta.HomeTip) string {
+	rows := make([][3]any, len(tips))
+	for i, t := range tips {
+		rows[i] = [3]any{t.Name, t.Commit, t.Generation}
+	}
+	return compact(rows)
+}
+
+// ScanTip reads one row of HomeTips.
+func ScanTip(scan func(...any) error) (t meta.HomeTip, err error) {
+	var seen, gone int64
+	err = scan(&t.Name, &t.Commit, &t.Generation, &seen, &gone)
+	t.SeenAt = time.UnixMicro(seen)
+	if gone != 0 {
+		t.GoneAt = time.UnixMicro(gone)
+	}
+	return t, err
 }

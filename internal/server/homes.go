@@ -116,6 +116,10 @@ type homePeer struct {
 	last map[string]gitpack.SHA
 	// arrived are commits of a repository that pushes of this process sent there with all that they reach.
 	arrived map[string][]gitpack.SHA
+	// tips are the answers that wait for their record, tipsHeld is their size, and recording is true while a recorder runs.
+	tips      map[store.Repo]*homeSeen
+	tipsHeld  int
+	recording bool
 
 	calls *prometheus.CounterVec
 	bytes prometheus.Counter
@@ -160,7 +164,7 @@ func newHomePeers(cfg Config, limits Limits, registry *prometheus.Registry, now 
 				Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: limits.HomeCall}).DialContext, TLSHandshakeTimeout: limits.HomeCall,
 				MaxConnsPerHost: homeRefCalls + homeCopies + homePushes, MaxIdleConnsPerHost: homeRefCalls + homeCopies + homePushes, IdleConnTimeout: 90 * time.Second, ForceAttemptHTTP2: true,
 			}},
-			refs: make(chan struct{}, homeRefCalls), bigPush: make(chan struct{}, 1), bad: map[string]badHome{}, last: map[string]gitpack.SHA{}, arrived: map[string][]gitpack.SHA{},
+			refs: make(chan struct{}, homeRefCalls), bigPush: make(chan struct{}, 1), bad: map[string]badHome{}, last: map[string]gitpack.SHA{}, arrived: map[string][]gitpack.SHA{}, tips: map[store.Repo]*homeSeen{},
 			copies: homeQueue{code: api.CodeHomeCopying, slots: make(chan struct{}, homeCopies), flights: map[string]*homeFlight{}},
 			pushes: homeQueue{code: api.CodeHomePushing, slots: make(chan struct{}, homePushes), flights: map[string]*homeFlight{}},
 			proofs: homeQueue{code: api.CodeHomeCopying, slots: proofs, flights: map[string]*homeFlight{}},
@@ -357,6 +361,12 @@ func (s *Server) homeRef(r *http.Request, hr *homeRead, name string) (api.Ref, e
 		}
 		return []api.Ref{ref}, err
 	})
+	switch {
+	case err == nil:
+		s.sawRefs(hr, false, []api.Ref{ref})
+	case errors.Is(err, store.ErrNotFound):
+		s.sawRefs(hr, false, nil, name)
+	}
 	return ref, err
 }
 

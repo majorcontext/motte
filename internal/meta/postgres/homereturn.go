@@ -159,6 +159,7 @@ func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry
 			{SQL: `INSERT INTO protected_refs (repo, patterns, fixed) VALUES ($1, $2, $3) ON CONFLICT (repo) DO UPDATE SET patterns = EXCLUDED.patterns, fixed = EXCLUDED.fixed`,
 				Args: []any{o.Repo, append([]string{}, o.Rules.Protected...), append([]string{}, o.Rules.Fixed...)}},
 			{SQL: `DELETE FROM home_refs WHERE repo = $1`, Args: []any{o.Repo}},
+			{SQL: `DELETE FROM home_tips WHERE repo = $1`, Args: []any{o.Repo}},
 			{SQL: `UPDATE repos SET home = NULL, home_guards = NULL, home_id = $2 WHERE path = substr($1, 8)`, Args: []any{o.Repo, meta.NewHomeID()}},
 		} {
 			if _, err := tx.Exec(ctx, st.SQL, st.Args...); err != nil {

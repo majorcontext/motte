@@ -335,16 +335,17 @@ func (p *proof) copy(lost *gitproto.BrokenError) error {
 
 // homeRefs are the refs that the home has now, after the check of the guarded ones.
 func (s *Server) homeRefs(r *http.Request, hr *homeRead) ([]api.Ref, error) {
-	return s.readHome(r, hr, func(ctx context.Context) (map[string]string, error) {
+	refs, err := s.readHome(r, hr, func(ctx context.Context) (map[string]string, error) {
 		return s.index.HomeRefs(ctx, hr.repo.String())
-	}, func(ctx context.Context) (refs []api.Ref, err error) {
-		err = hr.h.call(ctx, hr.repo.String(), "refs", nil, func(ctx context.Context, cl *client.Client) (err error) {
-			refs, err = cl.Refs(ctx)
-			for i := range refs {
-				refs[i].Closed = false
-			}
-			return err
-		})
+	}, func(ctx context.Context) ([]api.Ref, error) {
+		refs, err := hr.h.list(ctx, hr.repo.String())
+		for i := range refs {
+			refs[i].Closed = false
+		}
 		return refs, err
 	})
+	if err == nil {
+		s.sawRefs(hr, true, refs)
+	}
+	return refs, err
 }

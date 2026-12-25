@@ -341,6 +341,8 @@ func lateCalls(t *testing.T, s meta.Store) {
 	awayMoved(t, s)
 	away := next()
 	open := meta.HomeOpen{Repo: movedText, Home: "east", HomeID: away, Refs: []meta.Ref{{Name: "main", Commit: commitB}}}
+	tips := []meta.HomeTip{{Name: "main", Commit: commitB, Generation: 9}}
+	ok(t, s.AddHomeTips(ctx, movedText, away, tips))
 	ok(t, s.OpenHome(ctx, open, returnAudit(meta.HomeOpened)))
 	next()
 	awayMoved(t, s)
@@ -354,6 +356,7 @@ func lateCalls(t *testing.T, s meta.Store) {
 	is(t, s.OpenHome(ctx, late, returnAudit(meta.HomeOpened)), meta.ErrHomeChanged)
 	_, err = s.AddHomeRefs(ctx, movedText, away, map[string]string{"late": commitC})
 	is(t, err, meta.ErrHomeChanged)
+	is(t, s.AddHomeTips(ctx, movedText, away, tips), meta.ErrHomeChanged)
 	accept := returnAudit("late")
 	is(t, s.MoveHomeRef(ctx, meta.HomeRefMove{Repo: movedText, HomeID: away, Name: "main", Old: commitA, Commit: commitC}, &accept), meta.ErrHomeChanged)
 	is(t, s.SetHomeGuards(ctx, movedText, away, meta.HomeGuards{}, returnAudit("late")), meta.ErrHomeChanged)
@@ -361,6 +364,7 @@ func lateCalls(t *testing.T, s meta.Store) {
 		t.Errorf("repo after the late calls = %+v, %v, want %+v", now, err, row)
 	}
 	wantHomeRefs(t, s, movedText, map[string]string{"main": commitA})
+	wantTips(t, s, movedText, nil)
 	if now, _, err := s.Audit(ctx, meta.AuditFilter{}, "", 100); err != nil || len(now) != len(entries) {
 		t.Errorf("%d audit entries after the late calls, %v, want %d", len(now), err, len(entries))
 	}

@@ -1,10 +1,12 @@
 package metatest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -21,7 +23,8 @@ var homeCases = []struct {
 	{"guards of a home are stored with the create and with each audited change", homedGuards},
 	{"an accepted commit moves only from the commit that the caller read", homedAccepted},
 	{"one of many moves of an accepted commit wins", homedAcceptedRace},
-	{"a deleted repo keeps no accepted commit", homedPurge},
+	{"a recorded tip of a home gives way only to a greater generation", homedTips},
+	{"a deleted repo keeps no accepted commit and no tip", homedPurge},
 	{"each home knows the creator of a workspace by a random ID of its own", homeActors},
 }
 
@@ -308,8 +311,57 @@ func homeActors(t *testing.T, s meta.Store) {
 	is(t, err, meta.ErrNotFound)
 }
 
+// wantTips compares the recorded tips of repo as "name commit generation", with " gone" for a ref that is gone.
+func wantTips(t *testing.T, s meta.Store, repo string, names []string, want ...string) {
+	t.Helper()
+	tips, err := s.HomeTips(ctx, repo, names...)
+	ok(t, err)
+	var got []string
+	for _, tip := range tips {
+		line := fmt.Sprint(tip.Name, " ", tip.Commit, " ", tip.Generation)
+		if !tip.GoneAt.IsZero() {
+			line += " gone"
+		}
+		if tip.SeenAt.Before(t0) || !tip.GoneAt.IsZero() && tip.GoneAt.Before(tip.SeenAt) {
+			t.Errorf("%s was seen at %v and gone at %v", tip.Name, tip.SeenAt, tip.GoneAt)
+		}
+		got = append(got, line)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("tips = %q, want %q", got, want)
+	}
+}
+
+func homedTips(t *testing.T, s meta.Store) {
+	createHomed(t, s)
+	add := func(tips ...meta.HomeTip) { t.Helper(); ok(t, s.AddHomeTips(ctx, homedText, "", tips)) }
+	end := func(tips ...meta.HomeTip) { t.Helper(); ok(t, s.EndHomeTips(ctx, homedText, "", tips)) }
+	tip := func(name, commit string, generation int64) meta.HomeTip {
+		return meta.HomeTip{Name: name, Commit: commit, Generation: generation}
+	}
+	add(tip("main", commitA, 5), tip("topic", commitA, 6))
+	add(tip("main", commitB, 5), tip("topic", commitB, 4))
+	wantTips(t, s, homedText, nil, "main "+commitA+" 5", "topic "+commitA+" 6")
+	add(tip("main", commitB, 7), tip("topic", commitB, 5))
+	end(tip("main", commitA, 5), tip("topic", commitA, 6), tip("other", commitA, 6))
+	wantTips(t, s, homedText, nil, "main "+commitB+" 7", "topic "+commitA+" 6 gone")
+	add(tip("topic", commitA, 6))
+	wantTips(t, s, homedText, []string{"topic", "other"}, "topic "+commitA+" 6 gone")
+	add(tip("topic", commitC, 8))
+	wantTips(t, s, homedText, []string{"topic"}, "topic "+commitC+" 8")
+	for _, write := range []func(context.Context, string, string, []meta.HomeTip) error{s.AddHomeTips, s.EndHomeTips} {
+		is(t, write(ctx, "native:repo_here", "", []meta.HomeTip{tip("main", commitA, 5)}), meta.ErrNotFound)
+		is(t, write(ctx, homedText, "other", []meta.HomeTip{tip("main", commitA, 7)}), meta.ErrHomeChanged)
+	}
+	wantTips(t, s, "native:repo_here", nil)
+	wantTips(t, s, homedText, []string{"main"}, "main "+commitB+" 7")
+}
+
 func homedPurge(t *testing.T, s meta.Store) {
 	createHomed(t, s)
+	tips := []meta.HomeTip{{Name: "b0", Commit: commitA, Generation: 1}, {Name: "b1", Commit: commitA, Generation: 2}, {Name: "b2", Commit: commitA, Generation: 3}}
+	ok(t, s.AddHomeTips(ctx, homedText, "", tips))
 	_, err := s.AddHomeRefs(ctx, homedText, "", map[string]string{"b0": commitA, "b1": commitA, "b2": commitA})
 	ok(t, err)
 	_, err = s.DeleteRepo(ctx, homedPath, homedText, t0)
@@ -317,10 +369,12 @@ func homedPurge(t *testing.T, s meta.Store) {
 	is(t, s.MoveHomeRef(ctx, meta.HomeRefMove{Repo: homedText, Name: "b0", Old: commitA, Commit: commitB}, nil), meta.ErrRepoDeleted)
 	_, err = s.AddHomeRefs(ctx, homedText, "", map[string]string{"b3": commitA})
 	is(t, err, meta.ErrRepoDeleted)
+	is(t, s.AddHomeTips(ctx, homedText, "", tips), meta.ErrRepoDeleted)
 	is(t, s.SetHomeGuards(ctx, homedText, "", meta.HomeGuards{}, meta.RepoAudit(meta.HomeGuardsRoute, meta.HomeGuardsReplaced, homedText, "", homeActor)), meta.ErrRepoDeleted)
 	for range 2 {
 		_, err := s.PurgeRepo(ctx, homedText, 2, "")
 		ok(t, err)
 	}
 	wantHomeRefs(t, s, homedText, nil)
+	wantTips(t, s, homedText, nil)
 }

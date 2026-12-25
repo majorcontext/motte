@@ -95,6 +95,12 @@ func (s *Server) pushHome(r *http.Request, c call, hr *homeRead, w refWrite) (me
 		return meta.Ref{}, err
 	}
 	ref, err := hr.h.swap(ctx, repo, w, actor)
+	switch {
+	case err == nil && w.Remove:
+		s.sawRefs(hr, false, nil, w.Name)
+	case err == nil:
+		s.sawRefs(hr, false, []api.Ref{{Name: ref.Name, Commit: ref.Commit, Generation: ref.Generation}})
+	}
 	if err != nil || !guarded {
 		return ref, err
 	}

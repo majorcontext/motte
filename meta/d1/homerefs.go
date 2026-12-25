@@ -109,3 +109,48 @@ func auditStmt(insert string, e meta.AuditEntry, more ...any) Stmt {
 	a := e.Actor
 	return Q(insert, append([]any{e.ID, micros(), e.Route, e.Repo, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID}, more...)...)
 }
+
+func (s *Store) HomeTips(ctx context.Context, repo string, names ...string) (tips []meta.HomeTip, err error) {
+	after, n := "", s.page(2000)
+	for {
+		sql, args := sqlcore.HomeTips, []any{repo, after, n}
+		if len(names) > 0 {
+			list, err := json.Marshal(names)
+			if err != nil {
+				return nil, fmt.Errorf("d1: list home tips: %w", err)
+			}
+			sql, args = sqlcore.HomeTipsNamed, []any{repo, string(list)}
+		}
+		rows, err := s.read(ctx, "list home tips", sql, args...)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			t, err := sqlcore.ScanTip(row.Scan)
+			if err != nil {
+				return nil, fmt.Errorf("d1: list home tips: %w", err)
+			}
+			tips, after = append(tips, t), t.Name
+		}
+		if len(names) > 0 || len(rows) < n {
+			return tips, nil
+		}
+	}
+}
+
+func (s *Store) AddHomeTips(ctx context.Context, repo, homeID string, tips []meta.HomeTip) error {
+	return s.writeTips(ctx, "add home tips", sqlcore.AddHomeTips, repo, homeID, tips)
+}
+
+func (s *Store) EndHomeTips(ctx context.Context, repo, homeID string, tips []meta.HomeTip) error {
+	return s.writeTips(ctx, "end home tips", sqlcore.EndHomeTips, repo, homeID, tips)
+}
+
+func (s *Store) writeTips(ctx context.Context, op, sql, repo, homeID string, tips []meta.HomeTip) error {
+	res, err := s.write(ctx, op, Q(sql, repo, sqlcore.EncodeTips(tips), homeID, micros()), Q(sqlcore.ReadHomeRef, repo, ""))
+	if err != nil {
+		return err
+	}
+	_, err = s.homedAs(ctx, op, repo, homeID, res[1].Rows)
+	return err
+}
