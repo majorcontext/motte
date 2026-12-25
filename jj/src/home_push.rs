@@ -189,7 +189,7 @@ impl Wait<'_> {
                 },
             )),
             Ask::Read => {
-                let now = ctl.find_ref(&t.name)?;
+                let now = ctl.find_ref_again(&t.name)?;
                 if !at_home && now.home.is_some() {
                     left_for = now.home;
                     return Ok(Some(match now.stored {

@@ -25,12 +25,7 @@ impl CtlClient {
         let mut lost = None;
         for attempt in 0..2 {
             self.check_live()?;
-            let pooled = if attempt == 0 {
-                self.idle.lock().unwrap().pop()
-            } else {
-                None
-            };
-            let mut conn = match pooled {
+            let mut conn = match self.pooled(attempt) {
                 Some(c) => c,
                 None => match self.connect() {
                     Ok(c) => c,

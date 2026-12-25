@@ -1193,11 +1193,30 @@ impl CtlClient {
         line
     }
 
+    /// A daemon that ends or pauses closes every connection it holds, and another caller can return
+    /// one of those to the pool at any time, so a second try from the pool could be lost to the
+    /// same end. It empties the pool, because each new connection goes there after its answer and a
+    /// loop that takes none would keep them all.
+    fn pooled(&self, attempt: usize) -> Option<Conn> {
+        #[cfg(test)]
+        if let Some(f) = tests::BEFORE_TRY.get() {
+            f(self);
+        }
+        let mut idle = self.idle.lock().unwrap();
+        if attempt > 0 {
+            idle.clear();
+        }
+        idle.pop()
+    }
+
     /// Sends one request and returns the answer object, an error answer too. After a lost answer
     /// it sends an idempotent request once more, and fails a request that may have taken effect
     /// with `AnswerLost`. Connections are pooled so that concurrent callers do not serialize on
     /// one socket.
-    fn exchange(&self, req: &Request) -> StoreResult<Value> {
+    ///
+    /// `first` is 1 for a swap that can follow a lost answer and for a read that a loop repeats:
+    /// neither is a first try, and an ended connection would lose it again.
+    fn exchange_from(&self, first: usize, req: &Request) -> StoreResult<Value> {
         let line = self.encode(req);
         let _step = self.ctx.step("daemon", op_name(&line));
         let tries = if req.is_idempotent() && self.quiet.is_none() {
@@ -1207,10 +1226,9 @@ impl CtlClient {
         };
         let mut last = None;
         let mut sent = false;
-        for _ in 0..tries {
+        for attempt in first..first + tries {
             self.check_live()?;
-            let pooled = self.idle.lock().unwrap().pop();
-            let mut conn = match pooled {
+            let mut conn = match self.pooled(attempt) {
                 Some(c) => c,
                 None => match self.connect() {
                     Ok(c) => c,
@@ -1256,10 +1274,16 @@ impl CtlClient {
 
     /// Sends a request and returns the answer, or the error that an error answer stands for.
     pub fn call(&self, req: &Request) -> StoreResult<Value> {
-        let answer = self.exchange(req).and_then(|v| match Self::answered(&v) {
-            Some(e) => Err(e),
-            None => Ok(v),
-        });
+        self.call_from(0, req)
+    }
+
+    fn call_from(&self, first: usize, req: &Request) -> StoreResult<Value> {
+        let answer = self
+            .exchange_from(first, req)
+            .and_then(|v| match Self::answered(&v) {
+                Some(e) => Err(e),
+                None => Ok(v),
+            });
         if let Err(e) = &answer {
             self.failed(e);
         }
@@ -1267,7 +1291,11 @@ impl CtlClient {
     }
 
     fn call_as<T: DeserializeOwned>(&self, req: &Request) -> StoreResult<T> {
-        serde_json::from_value(self.call(req)?).map_err(|e| {
+        self.call_as_from(0, req)
+    }
+
+    fn call_as_from<T: DeserializeOwned>(&self, first: usize, req: &Request) -> StoreResult<T> {
+        serde_json::from_value(self.call_from(first, req)?).map_err(|e| {
             let e = StoreError::Protocol(e.to_string());
             self.failed(&e);
             e
@@ -1389,7 +1417,7 @@ impl CtlClient {
                     return Err(lost);
                 };
                 if now.generation == expect {
-                    match self.call_as(&req) {
+                    match self.call_as_from(1, &req) {
                         Ok(reply) => reply,
                         Err(e) if e.is(&Code::GenerationConflict) => {
                             return Err(StoreError::Daemon {
@@ -1602,10 +1630,21 @@ impl CtlClient {
 
     /// Reads one ref, absent or not, with the home of the repo.
     pub fn find_ref(&self, name: &str) -> StoreResult<RefFound> {
+        self.find_ref_from(0, name)
+    }
+
+    /// The read of a loop that asks again: every one goes on a new connection.
+    pub fn find_ref_again(&self, name: &str) -> StoreResult<RefFound> {
+        self.find_ref_from(1, name)
+    }
+
+    fn find_ref_from(&self, first: usize, name: &str) -> StoreResult<RefFound> {
         let req = Request::Refs {
             name: Some(name.to_owned()),
         };
-        let v = self.exchange(&req).inspect_err(|e| self.failed(e))?;
+        let v = self
+            .exchange_from(first, &req)
+            .inspect_err(|e| self.failed(e))?;
         let home = |v: &Value| v.get("home").and_then(Value::as_str).map(str::to_owned);
         match Self::answered(&v) {
             None => Ok(RefFound {
@@ -1650,7 +1689,7 @@ impl CtlClient {
             delete,
             wait: false,
         };
-        match self.swap_once(&req) {
+        match self.swap_once(0, &req) {
             Err(StoreError::AnswerLost { .. }) => {}
             other => return other,
         }
@@ -1666,7 +1705,7 @@ impl CtlClient {
                 Ok(RefSwap::Swapped(stored))
             }
             Some(r) if r.generation != expect => Ok(RefSwap::Conflict(stored)),
-            _ => self.swap_once(&req),
+            _ => self.swap_once(1, &req),
         }
     }
 
@@ -1679,18 +1718,21 @@ impl CtlClient {
         commit: &str,
         wait: bool,
     ) -> StoreResult<RefSwap> {
-        self.swap_once(&Request::SwapRef {
+        let req = Request::SwapRef {
             name: name.to_owned(),
             expect,
             commit: Some(commit.to_owned()),
             delete: false,
             wait,
-        })
+        };
+        self.swap_once(1, &req)
     }
 
-    fn swap_once(&self, req: &Request) -> StoreResult<RefSwap> {
+    fn swap_once(&self, first: usize, req: &Request) -> StoreResult<RefSwap> {
         self.validated((|| {
-            let v = self.exchange(req).inspect_err(|e| self.failed(e))?;
+            let v = self
+                .exchange_from(first, req)
+                .inspect_err(|e| self.failed(e))?;
             let Some(e) = Self::answered(&v) else {
                 let delete = matches!(req, Request::SwapRef { delete: true, .. });
                 return Ok(RefSwap::Swapped(if delete {
@@ -2162,6 +2204,78 @@ impl ObjectStore for CtlClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static BEFORE_TRY: std::cell::Cell<Option<fn(&CtlClient)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Catches a request that is sent again on a connection from the pool: before each try another
+    /// caller returns a connection that the ended daemon closed.
+    #[test]
+    fn a_request_that_is_sent_again_goes_on_a_new_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ctl.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let daemon = std::thread::spawn(move || {
+            let mut ops = Vec::new();
+            loop {
+                let mut conn = BufReader::new(listener.accept().unwrap().0);
+                let mut line = String::new();
+                if conn.read_line(&mut line).unwrap() == 0 {
+                    return ops;
+                }
+                let v: Value = serde_json::from_str(&line).unwrap();
+                let swap = v.get("expect").is_some();
+                let answer = match v["op"].as_str().unwrap() {
+                    "refs" => r#"{"err":"no such ref","code":"vcs_not_found"}"#,
+                    "swapref" => r#"{"ref":{"name":"heads/a","commit":"c1","generation":1}}"#,
+                    "opheads" if swap => r#"{"gen":1,"heads":["a1"]}"#,
+                    _ => r#"{"gen":0,"heads":[]}"#,
+                };
+                ops.push((v["op"].as_str().unwrap().to_owned(), swap));
+                writeln!(conn.get_mut(), "{answer}").unwrap();
+            }
+        });
+        let client = CtlClient::build(Arc::default(), path.clone());
+        client.bind(Daemon::Unverified, None);
+        thread_local!(static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+        BEFORE_TRY.set(Some(|c| {
+            TRIES.set(TRIES.get() + 1);
+            let (ended, _) = UnixStream::pair().unwrap();
+            c.idle.lock().unwrap().push(c.wrap(ended).unwrap());
+        }));
+        let read = client.opheads(None);
+        let heads = client.opheads(Some((0, &["a1".to_owned()])));
+        let moved = client.swap_ref("heads/a", 0, "c1", false);
+        let pushed = client.swap_ref_once("heads/a", 0, "c1", true);
+        TRIES.set(0);
+        let again = client.find_ref_again("heads/a");
+        BEFORE_TRY.set(None);
+        let kept = client.idle.lock().unwrap().len();
+        drop(UnixStream::connect(&path).unwrap());
+        let ops = daemon.join().unwrap();
+        assert_eq!((kept, TRIES.get()), (1, 1));
+        assert!(again.unwrap().stored.is_none());
+        assert_eq!(read.unwrap(), (0, vec![]));
+        assert_eq!(heads.unwrap(), (1, vec!["a1".to_owned()]));
+        for swap in [moved, pushed] {
+            assert!(matches!(swap, Ok(RefSwap::Swapped(Some(_)))), "{swap:?}");
+        }
+        let ops: Vec<_> = ops.iter().map(|(op, swap)| (op.as_str(), *swap)).collect();
+        assert_eq!(
+            ops,
+            [
+                ("opheads", false),
+                ("opheads", false),
+                ("opheads", true),
+                ("refs", false),
+                ("swapref", true),
+                ("swapref", true),
+                ("refs", false)
+            ]
+        );
+    }
 
     #[test]
     fn the_op_of_a_request_survives_a_cut_inside_a_multibyte_name() {
