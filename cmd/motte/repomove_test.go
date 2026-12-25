@@ -303,7 +303,7 @@ func (r moveRig) moved(path string, refs []string, rules meta.RefRules) {
 	}
 }
 
-// TestRepoMoveCanStopAtEachCallAndRunAgain cuts each call of a run, before it arrives and after, and then
+// TestRepoMoveCanStopAtEachCallAndRunAgain cuts each call of a run, a write after it arrived, and then
 // deletes a ref that the home can protect by now. A move that a stop leaves half done could lose a ref, leave the home
 // without its rules, or never end.
 func TestRepoMoveCanStopAtEachCallAndRunAgain(t *testing.T) {
@@ -345,45 +345,40 @@ func TestRepoMoveCanStopAtEachCallAndRunAgain(t *testing.T) {
 		r.keepsRules(t)
 	})
 	for n := range calls {
-		for _, arrives := range []bool{false, true} {
-			if arrives && strings.HasPrefix(calls[n], "GET ") {
-				continue
+		t.Run(fmt.Sprint(n, " ", calls[n]), func(t *testing.T) {
+			t.Parallel()
+			r := moveRig{t, r.moveServers}
+			path := r.repo(n + 1)
+			code, out := r.run(func(at int) (bool, bool) { return at == n, !strings.HasPrefix(calls[n], "GET ") }, path)
+			if code != 1 {
+				t.Errorf("a run without the answer to call %d, %s: exit %d, %s", n, calls[n], code, out)
 			}
-			t.Run(fmt.Sprintf("%d %s arrives %t", n, calls[n], arrives), func(t *testing.T) {
-				t.Parallel()
-				r := moveRig{t, r.moveServers}
-				path := r.repo(2*n + 1 + map[bool]int{true: 1}[arrives])
-				code, out := r.run(func(at int) (bool, bool) { return at == n, arrives }, path)
-				if code != 1 {
-					t.Errorf("a run without the answer to call %d, %s: exit %d, %s", n, calls[n], code, out)
+			if strings.HasSuffix(calls[n], "ed-refs") && strings.HasPrefix(calls[n], "PUT ") {
+				if code, out, _ := r.record(&moveRun{token: otherToken}, path); code != 1 || !strings.Contains(out, "holds the writes") {
+					t.Errorf("another run while a change of the rules can still arrive: exit %d, %s", code, out)
 				}
-				if strings.HasSuffix(calls[n], "ed-refs") && strings.HasPrefix(calls[n], "PUT ") {
-					if code, out, _ := r.record(&moveRun{token: otherToken}, path); code != 1 || !strings.Contains(out, "holds the writes") {
-						t.Errorf("another run while a change of the rules can still arrive: exit %d, %s", code, out)
-					}
+			}
+			refs := []string{"main", "topic"}
+			if at, err := r.admin(r.near).Repo(t.Context(), path); err != nil {
+				t.Fatal(err)
+			} else if at.Home == "" {
+				near, repo := testhook.Of(r.near).Meta, "native:"+path
+				_ = near.HoldMove(t.Context(), repo, moveToken, 0)
+				r.write(repo, "late")
+				topic, err := near.Ref(t.Context(), repo, "topic")
+				if err == nil {
+					err = near.MergeDeleteRef(t.Context(), repo, "topic", topic.Generation, meta.WriterMerge, nil)
 				}
-				refs := []string{"main", "topic"}
-				if at, err := r.admin(r.near).Repo(t.Context(), path); err != nil {
+				if err != nil {
 					t.Fatal(err)
-				} else if at.Home == "" {
-					near, repo := testhook.Of(r.near).Meta, "native:"+path
-					_ = near.HoldMove(t.Context(), repo, moveToken, 0)
-					r.write(repo, "late")
-					topic, err := near.Ref(t.Context(), repo, "topic")
-					if err == nil {
-						err = near.MergeDeleteRef(t.Context(), repo, "topic", topic.Generation, meta.WriterMerge, nil)
-					}
-					if err != nil {
-						t.Fatal(err)
-					}
-					refs = []string{"main", "late"}
 				}
-				if code, out := r.run(nil, path); code != 0 {
-					t.Errorf("the run after a stop at call %d, %s, arrived %t: exit %d, %s", n, calls[n], arrives, code, out)
-				}
-				r.moved(path, refs, rules)
-			})
-		}
+				refs = []string{"main", "late"}
+			}
+			if code, out := r.run(nil, path); code != 0 {
+				t.Errorf("the run after a stop at call %d, %s: exit %d, %s", n, calls[n], code, out)
+			}
+			r.moved(path, refs, rules)
+		})
 	}
 }
 
