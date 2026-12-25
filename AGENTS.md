@@ -69,6 +69,8 @@ ward lands a branch onto `main` only after it runs the checks of `.ward/checks.j
 
 The CI workflow `compat` runs the release check of operations.md: it builds the motte-vfsd of the previous release tag and the jj of the commit, and runs `e2e/linux` as root under `testtime`, because the test mounts FUSE and overlayfs. It is not a ward check, because a ward check has no root. Without root the test skips, so the check `budget` runs it as a skip.
 
+The CI workflow `kernel` runs the tests of `e2e/linux` that need no `jj` and no registrar in a virtual machine with one pinned kernel. It runs on a release tag and on a pull request that changes the takeover, the mounts or their tests. The kernel version and its checksums are in `.github/workflows/kernel.yml`; the version follows the kernel of the machines that run the plugin.
+
 ```bash
 go build ./...
 GOOS=darwin go build ./...

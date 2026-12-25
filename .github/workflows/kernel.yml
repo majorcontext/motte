@@ -1,0 +1,127 @@
+name: kernel
+
+on:
+  pull_request:
+    paths:
+      - cmd/motte-vfsd/**
+      - e2e/linux/**
+      - internal/vfs/**
+      - internal/worldstop/**
+      - third_party/go-fuse/**
+      - go.mod
+      - .github/workflows/kernel.yml
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  takeover:
+    name: takeover on the pinned kernel
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      # The version follows the kernel of the machines that run the plugin. The
+      # kernel of the runner is newer, and the two differ in FUSE and in mounts.
+      KERNEL: 6.12.114-0612114
+      BUILT: "202610211044"
+      IMAGE_SHA256: 50a7a9473dbe7b077ade3edea555de1e8fdf535c99590c82278ad4274ff53155
+      MODULES_SHA256: 3fc3b964c746d38aae3c6b1677f0dbb82038309af45a35981d3be85a67d74056
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Install the virtual machine
+        run: |
+          test -c /dev/kvm
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils busybox-static kmod virtiofsd
+          cat > "$RUNNER_TEMP/requirements.txt" <<'EOF'
+          virtme-ng==1.42 --hash=sha256:99589f1f5d74249038fe3c52aad9d3c33cb82a2d9617997511d4489fc709a707
+          argcomplete==3.9.3 --hash=sha256:ef2964bcf8ec0b46015be696bf5fa2ad78e2f3b176163da58a0439f01a11cc3b
+          requests==2.34.2 --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
+          urllib3==2.8.1 --hash=sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435
+          idna==3.22 --hash=sha256:31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4
+          certifi==2026.11.20 --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
+          charset-normalizer==3.5.3 --hash=sha256:96e268b0cbda016ac519513294fcd17032264085b600abaac58b93049477e132
+          EOF
+          python3 -m venv "$RUNNER_TEMP/vng"
+          "$RUNNER_TEMP/vng/bin/pip" install -q --require-hashes --only-binary :all: -r "$RUNNER_TEMP/requirements.txt"
+      - name: Install the kernel
+        working-directory: ${{ runner.temp }}
+        run: |
+          base="https://kernel.ubuntu.com/mainline/v${KERNEL%%-*}/amd64"
+          curl -fsSL --retry 5 -o image.deb "$base/linux-image-unsigned-${KERNEL}-generic_${KERNEL}.${BUILT}_amd64.deb"
+          curl -fsSL --retry 5 -o modules.deb "$base/linux-modules-${KERNEL}-generic_${KERNEL}.${BUILT}_amd64.deb"
+          printf '%s  image.deb\n%s  modules.deb\n' "$IMAGE_SHA256" "$MODULES_SHA256" | sha256sum -c -
+          mkdir kernel && dpkg -x image.deb kernel && dpkg -x modules.deb kernel
+          sudo cp kernel/boot/vmlinuz-* /boot/
+          sudo cp -r "$(find kernel -type d -path '*/modules/*-generic' -prune)" /lib/modules/
+          sudo depmod "${KERNEL}-generic"
+      # The workflow compat selects the same two releases. A change here also
+      # goes there.
+      - name: Build the plugins of the earlier releases
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            prev="$(git tag --list 'v*' --sort=-v:refname | awk -v cur="$GITHUB_REF_NAME" 'found { print; exit } $0 == cur { found = 1 }')"
+          else
+            prev="$(git tag --list 'v*' --sort=-v:refname --no-contains HEAD | head -n 1)"
+          fi
+          test -n "$prev"
+          echo "kernel $KERNEL, motte-vfsd of $prev" | tee -a "$GITHUB_STEP_SUMMARY"
+          git worktree add --detach "$RUNNER_TEMP/prev" "$prev"
+          (cd "$RUNNER_TEMP/prev" && go build -o "$RUNNER_TEMP/motte-vfsd" ./cmd/motte-vfsd)
+          git worktree add --detach "$RUNNER_TEMP/v0761" v0.76.1
+          (cd "$RUNNER_TEMP/v0761" && go build -o "$RUNNER_TEMP/motte-vfsd-v0761" ./cmd/motte-vfsd)
+      # The guest has no network. The tests build the plugin there, so its build
+      # cache must hold each form of it.
+      - name: Build the tests and the guest script
+        run: |
+          go build -tags e2ehook -o /dev/null ./cmd/motte-vfsd
+          go build -race -tags e2ehook -o /dev/null ./cmd/motte-vfsd
+          go test -race -c -o "$RUNNER_TEMP/e2e.test" ./e2e/linux
+          truncate -s 12G "$RUNNER_TEMP/disk.img"
+          mkfs.ext4 -q -L scratch "$RUNNER_TEMP/disk.img"
+          cat > "$RUNNER_TEMP/guest.sh" <<EOF
+          #!/bin/bash
+          exec > "$RUNNER_TEMP/guest.log" 2>&1
+          set -eo pipefail
+          uname -r
+          modprobe -a fuse overlay ext4
+          ip link set lo up
+          mount LABEL=scratch /tmp
+          chmod 1777 /tmp
+          mountpoint /sys/fs/cgroup || mount -t cgroup2 none /sys/fs/cgroup
+          mountpoint /sys/fs/fuse/connections || mount -t fusectl none /sys/fs/fuse/connections
+          export HOME=/root TMPDIR=/tmp PATH="$PATH"
+          export GOCACHE="$(go env GOCACHE)" GOMODCACHE="$(go env GOMODCACHE)" GOTOOLCHAIN=local GOPROXY=off GORACE=atexit_sleep_ms=0
+          export MOTTE_TEST_REQUIRE_COMPAT=1 MOTTE_TEST_VFSD="$RUNNER_TEMP/motte-vfsd" MOTTE_TEST_VFSD_V0761="$RUNNER_TEMP/motte-vfsd-v0761"
+          cd "$PWD/e2e/linux"
+          "$RUNNER_TEMP/e2e.test" -test.v -test.timeout 12m -test.skip 'JJ|Registrar' && rc=0 || rc=\$?
+          echo "tests exit \$rc"
+          dmesg | tail -n 40
+          sync
+          EOF
+          chmod +x "$RUNNER_TEMP/guest.sh"
+      # A skipped test fails the job, because a missing part of the guest would
+      # otherwise turn the tests that need it into skips.
+      - name: Run the tests in the virtual machine
+        run: |
+          vm=0
+          sudo env "PATH=$RUNNER_TEMP/vng/bin:$PATH" timeout 20m vng --verbose --run "/boot/vmlinuz-${KERNEL}-generic" --user root --rw --cpus 4 --memory 10G --disk "$RUNNER_TEMP/disk.img" --exec "$RUNNER_TEMP/guest.sh" < /dev/null || vm=$?
+          sudo cat "$RUNNER_TEMP/guest.log" | tee "$RUNNER_TEMP/tests.log"
+          echo "vng exit $vm"
+          test "$vm" = 0
+          grep -Fxq "${KERNEL}-generic" "$RUNNER_TEMP/tests.log"
+          grep -Fxq 'tests exit 0' "$RUNNER_TEMP/tests.log"
+          grep -q '^--- PASS: ' "$RUNNER_TEMP/tests.log"
+          ! grep -E '^ *--- SKIP: ' "$RUNNER_TEMP/tests.log" || exit 1

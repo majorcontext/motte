@@ -15,6 +15,8 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"go.majorcontext.com/tools/testcount"
 
@@ -152,6 +154,22 @@ func (r *podRig) unpublish(t *testing.T, id string) {
 	t.Helper()
 	_, err := r.node(t).NodeUnpublishVolume(rpcCtx(t), &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: r.target(id)}, grpc.WaitForReady(true))
 	mustf(t, err, "unpublish %s\n%s", id, r.new.dumpIfAny())
+}
+
+// unpublishAfterRollback repeats the call as the kubelet does: the old plugin logs its rollback before it ends the freeze,
+// and answers Aborted until then.
+func (r *podRig) unpublishAfterRollback(t *testing.T, id string) {
+	t.Helper()
+	ctx, node := rpcCtx(t), r.node(t)
+	for {
+		_, err := node.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: r.target(id)}, grpc.WaitForReady(true))
+		if status.Code(err) == codes.Aborted {
+			time.Sleep(5 * time.Millisecond) //lint:allow wallclock the end of the freeze in another process has no event
+			continue
+		}
+		mustf(t, err, "unpublish %s\n%s", id, r.old.dump())
+		return
+	}
 }
 
 func (p *pluginPod) dumpIfAny() string {
@@ -423,7 +441,7 @@ func TestAPausedNewPluginDoesNotHarmTheOldOneThatWentOn(t *testing.T) {
 			if _, ok := r.old.waitMatch(t, "serving again", 90*time.Second); !ok {
 				t.Fatalf("the old plugin did not roll back: %s", r.old.dump())
 			}
-			r.unpublish(t, "v2")
+			r.unpublishAfterRollback(t, "v2")
 			r.layered(t, "v4", 1)
 			r.publish(t, "v4")
 			mustf(t, os.Remove(hold), "end the hold")
