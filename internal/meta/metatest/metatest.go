@@ -655,8 +655,14 @@ func packMaintenance(t *testing.T, s meta.Store) {
 	retiredFiles(t, s, "gh:acme/retired")
 	manifestSwap(t, s, "gh:acme/swap")
 	oneManifestSwapWins(t, s, "gh:acme/race")
-	largeManifest(t, s, "gh:acme/large")
-	manyRetiredFiles(t, s, "gh:acme/many")
+	t.Run("large manifest", func(t *testing.T) {
+		t.Parallel()
+		largeManifest(t, s, "gh:acme/large")
+	})
+	t.Run("many retired files", func(t *testing.T) {
+		t.Parallel()
+		manyRetiredFiles(t, s, "gh:acme/many")
+	})
 }
 
 func manifestSwap(t *testing.T, s meta.Store, repo string) {

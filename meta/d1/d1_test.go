@@ -82,14 +82,11 @@ func checkLargeManifest(t *testing.T, s meta.Store, url, token string) {
 	if _, err := s.SwapManifest(ctx, "gh:acme/widgets", 0, body); err != nil {
 		t.Fatal(err)
 	}
-	if m, err := s.Manifest(ctx, "gh:acme/widgets"); err != nil || !bytes.Equal(m.Body, body) {
-		t.Fatalf("manifest of %d bytes read back as %d bytes, %v", len(body), len(m.Body), err)
-	}
 	if _, err := s.SwapManifest(ctx, "gh:acme/widgets", 0, []byte("lost")); !errors.Is(err, meta.ErrManifestStale) {
 		t.Fatalf("lost swap = %v, want ErrManifestStale", err)
 	}
 	if m, err := s.Manifest(ctx, "gh:acme/widgets"); err != nil || !bytes.Equal(m.Body, body) {
-		t.Fatalf("manifest after a lost swap has %d bytes, %v", len(m.Body), err)
+		t.Fatalf("manifest of %d bytes after a lost swap has %d bytes, %v", len(body), len(m.Body), err)
 	}
 	rows, err := d1.NewClient(url, token).Query(ctx, d1.Q(`SELECT (SELECT count(*) FROM pack_manifest_chunks WHERE repo = ?1), (SELECT count(*) FROM pack_manifest_heads WHERE repo = ?1)`, "gh:acme/widgets"))
 	if err != nil || fmt.Sprint(rows.Rows) != "[[3 1]]" {

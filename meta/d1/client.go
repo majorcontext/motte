@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 )
@@ -175,19 +174,22 @@ func safeInt(v any) (int64, bool) {
 	return n, n >= -MaxInt && n <= MaxInt
 }
 
-var numbered = regexp.MustCompile(`\?(\d+)`)
-
 // ParamCount is the number of parameters that D1 needs to bind for sql: the highest number of a `?N` placeholder, or
 // the count of bare `?` placeholders. D1 refuses a statement with another count.
 func ParamCount(sql string) int {
-	n := 0
-	for _, m := range numbered.FindAllStringSubmatch(sql, -1) {
-		if i, _ := strconv.Atoi(m[1]); i > n {
-			n = i
+	highest, bare := 0, 0
+	for {
+		_, rest, found := strings.Cut(sql, "?")
+		if !found {
+			return max(highest, bare)
+		}
+		sql = strings.TrimLeft(rest, "0123456789")
+		if digits := rest[:len(rest)-len(sql)]; digits == "" {
+			bare++
+		} else if n, _ := strconv.Atoi(digits); n > highest {
+			highest = n
 		}
 	}
-	bare := strings.Count(numbered.ReplaceAllString(sql, ""), "?")
-	return max(n, bare)
 }
 
 // Q builds a statement from sql and args. It drops the arguments that no placeholder of sql uses, because the
