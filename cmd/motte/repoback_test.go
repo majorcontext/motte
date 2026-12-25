@@ -96,6 +96,9 @@ func TestRepoComesBackAfterAStopAtEachCall(t *testing.T) {
 			if at, err := r.admin(r.home).Repo(t.Context(), path); err != nil || at.Home != "" && !strings.Contains(out, "motte repo move --back --no-rollback --key ") {
 				t.Errorf("a closed home without the command that goes on: %+v, %v, %s", at, err, out)
 			}
+			if sameAsBefore(calls, n) {
+				return
+			}
 			if code, out, _ := r.record(&moveRun{token: moveToken, back: true}, path); code != 0 {
 				t.Errorf("the run after a stop at call %d, %s: exit %d, %s", n, calls[n], code, out)
 			}

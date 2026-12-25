@@ -444,13 +444,14 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 		store: store, PositionPasses: passes, Operator: grant.Signer{Kid: "cp", Key: cpKey}, Node: grant.Signer{Kid: "node", Key: nodeKey},
 		Expire: time.Now().Add(time.Hour), now: o.now,
 	}
-	testhook.Register(s, testhook.Stack{Meta: store, Bucket: bkt, Verifier: verifier, Settle: func() {
+	t.Cleanup(func() { testhook.Unregister(s) })
+	first := build("")
+	s.URL = first.URL
+	testhook.Register(s, testhook.Stack{Meta: store, Bucket: bkt, Verifier: verifier, Handler: first.Config.Handler, Settle: func() {
 		for _, f := range settles {
 			f()
 		}
 	}})
-	t.Cleanup(func() { testhook.Unregister(s) })
-	s.URL = build("").URL
 	for i := range o.replicas {
 		s.Replicas = append(s.Replicas, build(fmt.Sprintf("replica-%d", i+1)).URL)
 	}

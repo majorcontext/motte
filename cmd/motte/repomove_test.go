@@ -9,8 +9,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httputil"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -96,15 +94,8 @@ func newMoveRig(t *testing.T) moveRig {
 		t.Cleanup(s.Close)
 		return s.URL
 	}
-	patient := &http.Transport{ExpectContinueTimeout: time.Hour}
-	t.Cleanup(patient.CloseIdleConnections)
 	pass := func(to **testserver.Server) http.HandlerFunc {
-		return func(w http.ResponseWriter, q *http.Request) {
-			at, _ := url.Parse((*to).URL)
-			proxy := httputil.NewSingleHostReverseProxy(at)
-			proxy.Transport = patient
-			proxy.ServeHTTP(w, q)
-		}
+		return func(w http.ResponseWriter, q *http.Request) { testhook.Of(*to).Handler.ServeHTTP(w, q) }
 	}
 	r.east = serve(func(w http.ResponseWriter, q *http.Request) {
 		if !r.dropOpen.Load() || !strings.HasSuffix(q.URL.Path, "/home/open") {
@@ -158,7 +149,6 @@ func newMoveRig(t *testing.T) moveRig {
 		next := http.StripPrefix("/"+part[1]+"/"+side, pass(to))
 		if run.inside != nil && q.Method == http.MethodPut {
 			q.Body = &lateBody{ReadCloser: q.Body, wait: sync.OnceFunc(func() { run.inside(call) })}
-			q.Header.Set("Expect", "100-continue")
 		}
 		if !cut {
 			next.ServeHTTP(w, q)
@@ -296,6 +286,10 @@ func (r moveRig) record(run *moveRun, args ...string) (int, string, []string) {
 	return code, out.String(), run.calls
 }
 
+// sameAsBefore is true for a stop at a read: a write that is cut arrives, so both servers are as after the stop at the
+// call before, and the run that goes on from there is the same.
+func sameAsBefore(calls []string, n int) bool { return n > 0 && strings.HasPrefix(calls[n], "GET ") }
+
 // moved requires that the home has the refs and the rules that near had.
 func (r moveRig) moved(path string, refs []string, rules meta.RefRules) {
 	r.t.Helper()
@@ -369,6 +363,9 @@ func TestRepoMoveCanStopAtEachCallAndRunAgain(t *testing.T) {
 			code, out := r.run(func(at int) (bool, bool) { return at == n, !strings.HasPrefix(calls[n], "GET ") }, path)
 			if code != 1 {
 				t.Errorf("a run without the answer to call %d, %s: exit %d, %s", n, calls[n], code, out)
+			}
+			if sameAsBefore(calls, n) {
+				return
 			}
 			if strings.HasSuffix(calls[n], "ed-refs") && strings.HasPrefix(calls[n], "PUT ") {
 				if code, out, _ := r.record(&moveRun{token: otherToken}, path); code != 1 || !strings.Contains(out, "holds the writes") {

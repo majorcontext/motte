@@ -3,6 +3,7 @@
 package testhook
 
 import (
+	"net/http"
 	"sync"
 
 	"go.majorcontext.com/motte/grant"
@@ -15,6 +16,8 @@ type Stack struct {
 	Meta     meta.Store
 	Bucket   bucket.Store
 	Verifier *grant.Verifier
+	// Handler answers as the server does, without a connection.
+	Handler http.Handler
 	// Settle waits for the background work that the requests so far started on every server of the stack.
 	Settle func()
 }

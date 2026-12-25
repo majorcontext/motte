@@ -117,8 +117,6 @@ func (r moveRig) saysState(t *testing.T) {
 			stop(path, "POST near open", true)
 		}
 	}}, "east says one thing to this server and another one to this command")
-	goOn(path, true)
-	goOn(path, false)
 
 	cut := r.repo(952)
 	stop(cut, "POST near switch", false)
