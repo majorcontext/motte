@@ -117,7 +117,10 @@ func (c Code) Status() int {
 }
 
 // ErrorBody is the body of every error response. A conflict on a ref sets
-// Details["ref"] to the stored Ref.
+// Details["ref"] to the stored Ref. Details["commit"] of CodeHomeCopying only
+// shows progress, and the caller repeats the same request. For a read of a ref
+// it is not the answer: it does not show that a guard accepts the move, and it
+// can differ from the commit of the ref.
 type ErrorBody struct {
 	Error Error `json:"error"`
 }
