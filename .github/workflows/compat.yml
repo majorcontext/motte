@@ -5,10 +5,11 @@ on:
     paths:
       - jj/**
       - charts/motte-vfsd/values.yaml
-      - cmd/motte-vfsd/**
-      - internal/vfs/**
-      - volume/**
-      - e2e/linux/**
+      - '**/*.go'
+      - '**/*.sql'
+      - go.mod
+      - go.sum
+      - testdata/test-time-budget.txt
       - .github/workflows/compat.yml
   push:
     branches: [main]

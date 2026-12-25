@@ -3,7 +3,6 @@
 package linux_test
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -11,7 +10,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"testing"
 
 	"go.majorcontext.com/tools/testcount"
@@ -22,7 +20,6 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
 	"go.majorcontext.com/motte/testserver"
-	"go.majorcontext.com/motte/volume"
 )
 
 const requireEnv = "MOTTE_TEST_REQUIRE_COMPAT"
@@ -106,67 +103,8 @@ func TestTheJJOfTheBoxRunsOverThePluginOfThePreviousRelease(t *testing.T) {
 	base := put(t, &objs, gitpack.Commit, []byte(fmt.Sprintf("tree %s\nauthor a <a@x> 1700000000 +0000\ncommitter a <a@x> 1700000000 +0000\n\nm\n", root)))
 	mustf(t, st.PutObjects(t.Context(), objs), "put the base")
 
-	tmp, err := os.MkdirTemp("", "compat")
-	mustf(t, err, "state dir")
-	t.Cleanup(func() {
-		if err := os.RemoveAll(tmp); err != nil {
-			t.Errorf("remove the state dir: %v", err)
-		}
-	})
-	lower, upper, work, ws := filepath.Join(tmp, "lower"), filepath.Join(tmp, "upper"), filepath.Join(tmp, "work"), filepath.Join(tmp, "ws")
-	for _, d := range []string{lower, upper, work, ws} {
-		mustf(t, os.MkdirAll(d, 0o755), "mkdir %s", d)
-	}
-	ctlDir := filepath.Join(tmp, "ctl")
-	mustf(t, os.Mkdir(ctlDir, 0o700), "ctl dir")
-	sock := filepath.Join(ctlDir, "s")
-
-	cmd := testcount.Command(t, vfsd, "mount", "-api", srv.URL, "-commit", base.String(), "-workspace", "w1", "-repo", repo,
-		"-epoch", "1", "-cache", filepath.Join(tmp, "cache"), "-mnt", lower, "-upper", upper, "-ctl-sock", sock,
-		"-uid", "0", "-gid", "0")
-	cmd.Env = append(os.Environ(), volume.GrantEnv+"="+nodeGrant)
-	stderr, err := cmd.StderrPipe()
-	mustf(t, err, "stderr")
-	mustf(t, cmd.Start(), "start motte-vfsd mount")
-	exited := make(chan struct{})
-	var waitErr error
-	go func() { waitErr = cmd.Wait(); close(exited) }()
-	stopped := false
-	t.Cleanup(func() {
-		if !stopped {
-			_ = syscall.Unmount(ws, syscall.MNT_DETACH)
-			_ = cmd.Process.Signal(syscall.SIGTERM)
-			<-exited
-		}
-		_ = syscall.Unmount(lower, syscall.MNT_DETACH)
-	})
-	log := bufio.NewScanner(stderr)
-	for ready := false; !ready; {
-		if !log.Scan() {
-			<-exited
-			t.Fatalf("motte-vfsd ended before it mounted: %v", waitErr)
-		}
-		ready = strings.Contains(log.Text(), `"msg":"mounted"`)
-	}
-	go func() {
-		for log.Scan() {
-		}
-	}()
-	opts := "lowerdir=" + lower + ",upperdir=" + upper + ",workdir=" + work + ",redirect_dir=on,metacopy=on,index=off,xino=off,nfs_export=off"
-	mustf(t, syscall.Mount("overlay", ws, "overlay", 0, opts), "mount the overlay")
-
-	cfg := filepath.Join(tmp, "jj.toml")
-	mustf(t, os.WriteFile(cfg, []byte("[user]\nname = \"t\"\nemail = \"t@example.test\"\n"), 0o600), "jj config")
-	runJJ := func(args ...string) string {
-		c := testcount.Command(t, jj, append([]string{"--color=never"}, args...)...)
-		c.Dir, c.Env = ws, append(os.Environ(), "JJ_CONFIG="+cfg)
-		out, err := c.CombinedOutput()
-		if err != nil {
-			t.Fatalf("jj %v: %v\n%s", args, err, out)
-		}
-		return string(out)
-	}
-	runJJ("motte", "init", "--sock", sock, "--mount", ws, "--commit", base.String(), "--jj-root", filepath.Join(tmp, "jjroot"))
+	wk := startWorkspace(t, vfsd, jj, srv.URL, repo, base.String(), nodeGrant)
+	ws, runJJ := wk.ws, wk.jj
 
 	got := map[string]bool{}
 	for _, l := range strings.Fields(runJJ("file", "list", "-r", "@", "--ignore-working-copy")) {
@@ -209,9 +147,5 @@ func TestTheJJOfTheBoxRunsOverThePluginOfThePreviousRelease(t *testing.T) {
 		t.Errorf("jj status does not name the new file:\n%s", out)
 	}
 
-	mustf(t, syscall.Unmount(ws, 0), "unmount the overlay")
-	mustf(t, cmd.Process.Signal(syscall.SIGTERM), "stop motte-vfsd")
-	<-exited
-	stopped = true
-	mustf(t, waitErr, "motte-vfsd after SIGTERM")
+	wk.stop(t)
 }

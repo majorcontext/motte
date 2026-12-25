@@ -27,6 +27,7 @@ package e2e/macos 15
 # The CSI cases add five plugin tests with a held old plugin or a foreign handoff name, two registrar tests that build the registrar from its tag once, and a second build of motte-vfsd with the tag e2ehook. The compat run on the runner measured 30.08 s for the package at factor 1.63, and 20.48 s for the slowest case (a registrar test, which clones and builds the registrar once); 45 s leaves room for a slower runner.
 package e2e/linux 45
 test e2e/linux TestTwoDaemons 20
+test e2e/linux TestJJPushesThrough 20
 test e2e/linux TestADaemonOfTheNew 20
 test e2e/linux TestADaemonWithARelative 20
 test e2e/linux TestAFreshIntree 20
@@ -184,9 +185,10 @@ count e2e/macos servers 2
 count e2e/macos processes 16
 # The test of e2e/linux mounts one motte-vfsd and runs jj four times; it builds motte-vfsd when no binary is given.
 # The smoke test of a fresh start adds one server and one daemon. Its limit of 20 s is above the 10 s default because the first test of the package that needs motte-vfsd builds it, and the others wait for that one build. The rollback, sweep and shared-directory tests add three servers and seven processes: three daemons, two and two, and the shared-directory test reuses the store of its sibling. The takeover tests add three servers and nine processes: one server for each test, and one build of motte-vfsd shared by the tests, three daemons in each of two tests and two in the third.
-count e2e/linux servers 10
+# The test of the push to a home adds four servers, two motte servers and the proxy before each, and 19 processes: one daemon and 18 runs of jj.
+count e2e/linux servers 14
 # The test of the published volume adds one server, the control plane of its plugins, and five processes: the holder of the node namespace, three plugins and the workload. The compat run counted 58 processes; the limit leaves the margin of three that the limit had.
 # The plugin tests add five processes: three plugins in one test and two in the other. The CSI cases add the plugins of the held cases, the third starters, the registrars and the clone and the builds of the registrar, motte-vfsd with the tag e2ehook and go: the compat run counted 53.
 # The test of the registrar move adds six: two plugins, the registrar of the old pod twice, the one of the way back, and the standalone one.
 # The test of a FUSE server that ends under its mount adds one server, the control plane, and three processes: the holder of the node namespace and two plugins.
-count e2e/linux processes 70
+count e2e/linux processes 89
