@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -80,12 +81,95 @@ func StartPausableAt(t testing.TB) (string, PauseAt) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /batch", f.batch)
 	mux.HandleFunc("POST /query", f.query)
-	srv := httptest.NewServer(f.auth(mux))
-	t.Cleanup(func() { srv.Close(); _ = db.Close() })
-	if err := f.migrate(srv.URL); err != nil {
+	url, stop := serve(f.auth(mux))
+	t.Cleanup(func() { stop(); _ = db.Close() })
+	if err := f.migrate(url); err != nil {
 		t.Fatal(err)
 	}
-	return srv.URL, pause
+	return url, pause
+}
+
+// scheme is the scheme of the address of a fake. Its requests reach the handler without a socket, because under the race
+// detector a round trip over loopback costs more than the statements that it carries.
+const scheme = "d1test"
+
+func init() { http.DefaultTransport.(*http.Transport).RegisterProtocol(scheme, &fakes) }
+
+var fakes transport
+
+type transport struct {
+	mu   sync.Mutex
+	n    int
+	byID map[string]*server
+}
+
+type server struct {
+	http.Handler
+	running sync.WaitGroup
+}
+
+// serve returns the address of h and a stop that refuses new requests and waits for the ones that run.
+func serve(h http.Handler) (string, func()) {
+	s := &server{Handler: h}
+	fakes.mu.Lock()
+	defer fakes.mu.Unlock()
+	if fakes.byID == nil {
+		fakes.byID = map[string]*server{}
+	}
+	fakes.n++
+	id := fmt.Sprint(fakes.n)
+	fakes.byID[id] = s
+	return scheme + "://" + id, func() {
+		fakes.mu.Lock()
+		delete(fakes.byID, id)
+		fakes.mu.Unlock()
+		s.running.Wait()
+	}
+}
+
+// RoundTrip returns at the end of the context of r, as a connection does, while the handler can still run. The handler owns
+// the body of r.
+func (t *transport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body == nil {
+		r = r.WithContext(r.Context())
+		r.Body = http.NoBody
+	}
+	answer := make(chan *http.Response, 1)
+	t.mu.Lock()
+	s := t.byID[r.URL.Host]
+	if s == nil {
+		t.mu.Unlock()
+		_ = r.Body.Close()
+		return nil, fmt.Errorf("d1test: no fake at %s", r.URL)
+	}
+	s.running.Go(func() {
+		defer func() { _ = r.Body.Close() }()
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		resp := w.Result()
+		resp.Body = &answerBody{resp.Body, r.Context()}
+		answer <- resp
+	})
+	t.mu.Unlock()
+	select {
+	case resp := <-answer:
+		return resp, nil
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	}
+}
+
+// answerBody ends with the context of its request.
+type answerBody struct {
+	io.ReadCloser
+	ctx context.Context
+}
+
+func (b *answerBody) Read(p []byte) (int, error) {
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return b.ReadCloser.Read(p)
 }
 
 // schema is the database that d1.Open leaves in a fake, made once for each process. Under the race detector SQLite
@@ -288,8 +372,20 @@ func (t text) QueryContext(ctx context.Context, args ...any) (*sql.Rows, error) 
 	return t.db.QueryContext(ctx, t.sql, args...)
 }
 
+var paramCounts sync.Map
+
+// paramCount keeps d1.ParamCount of each text.
+func paramCount(text string) int {
+	if n, ok := paramCounts.Load(text); ok {
+		return n.(int)
+	}
+	n := d1.ParamCount(text)
+	paramCounts.Store(text, n)
+	return n
+}
+
 func run(ctx context.Context, db execer, s statement) (result, error) {
-	if want := d1.ParamCount(s.SQL); len(s.Params) != want {
+	if want := paramCount(s.SQL); len(s.Params) != want {
 		return result{}, fmt.Errorf("D1_ERROR: wrong number of parameter bindings: got %d, want %d", len(s.Params), want)
 	}
 	if len(s.SQL) > maxSQL || len(s.Params) > maxParams {
