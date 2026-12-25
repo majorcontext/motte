@@ -30,9 +30,9 @@ func (o *objSet) upload(t testing.TB, e *env, repo string) {
 // landEnv is a repository whose ref main is at an empty root commit.
 type landEnv struct {
 	*env
-	repo                 string
-	root                 string
-	merge, write, reader *client.Client
+	repo          string
+	root          string
+	merge, reader *client.Client
 }
 
 func newLandEnv(t *testing.T, e *env) *landEnv { return newLandEnvOf(t, e, e.repoName()) }
@@ -40,7 +40,7 @@ func newLandEnv(t *testing.T, e *env) *landEnv { return newLandEnvOf(t, e, e.rep
 func newLandEnvOf(t *testing.T, e *env, repo string) *landEnv {
 	t.Helper()
 	l := &landEnv{env: e, repo: repo}
-	l.merge, l.write, l.reader = e.Client(e.MergeGrant(t, repo), client.WithBudget(0)), e.Client(e.WriteGrant(t, repo), client.WithBudget(0)), e.Client(e.ReadGrant(t, repo), client.WithBudget(0))
+	l.merge, l.reader = e.Client(e.MergeGrant(t, repo), client.WithBudget(0)), e.Client(e.ReadGrant(t, repo), client.WithBudget(0))
 	var o objSet
 	l.root = o.commit(nil, "", "root")
 	o.upload(t, e, repo)

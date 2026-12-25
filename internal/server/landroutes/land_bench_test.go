@@ -112,30 +112,29 @@ func benchLand(b *testing.B, backend, store string, agents int) {
 		ts = testserver.Start(b, testserver.WithPostgres(""))
 	}
 	if store == "mem" {
-		srv := httptest.NewServer(server.New(server.Config{Meta: testhook.Of(ts).Meta, Bucket: &memBucket{m: map[string][]byte{}}, Verifier: testhook.Of(ts).Verifier}).Handler())
+		inMemory := server.New(server.Config{Meta: testhook.Of(ts).Meta, Bucket: &memBucket{m: map[string][]byte{}}, Verifier: testhook.Of(ts).Verifier})
+		b.Cleanup(inMemory.Close)
+		srv := httptest.NewServer(inMemory.Handler())
 		b.Cleanup(srv.Close)
 		moved := *ts
 		moved.URL = srv.URL
 		ts = &moved
 	}
-	e := &env{Server: ts, Stack: testhook.Of(ts)}
-	l := &landEnv{env: e, repo: repoText}
-	e.t = &testing.T{}
 	total := max(2000, 3*agents)
 	perAgent := total / agents
 	var o objSet
-	l.root = o.commit(nil, "", "root")
+	root := o.commit(nil, "", "root")
 	heads := make([]string, agents*perAgent)
 	for i := range heads {
-		heads[i] = o.commit(map[string]string{fmt.Sprint("dir", i%16, "/file", i): "x"}, "", fmt.Sprint("land ", i), l.root)
+		heads[i] = o.commit(map[string]string{fmt.Sprint("dir", i%16, "/file", i): "x"}, "", fmt.Sprint("land ", i), root)
 		if len(o.objs) >= 6000 {
-			o.upload(b, e, repoText)
+			o.objs.Upload(b, ts, repoText)
 		}
 	}
-	o.upload(b, e, repoText)
+	o.objs.Upload(b, ts, repoText)
 	hc := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: agents, MaxConnsPerHost: 0}}
 	merge := client.New(ts.URL, client.StaticGrant(ts.MergeGrant(b, repoText)), client.WithHTTPClient(hc), client.WithBudget(0))
-	if _, err := merge.SwapRef(context.Background(), "main", 0, l.root); err != nil {
+	if _, err := merge.SwapRef(context.Background(), "main", 0, root); err != nil {
 		b.Fatal(err)
 	}
 	b.ResetTimer()
@@ -144,7 +143,7 @@ func benchLand(b *testing.B, backend, store string, agents int) {
 	for a := range agents {
 		wg.Go(func() {
 			for i := range perAgent {
-				if _, err := merge.Land(context.Background(), repoText, api.LandRequest{Ref: "main", Base: l.root, Head: heads[a*perAgent+i]}); err != nil {
+				if _, err := merge.Land(context.Background(), repoText, api.LandRequest{Ref: "main", Base: root, Head: heads[a*perAgent+i]}); err != nil {
 					b.Error(err)
 					return
 				}

@@ -6,8 +6,6 @@ import (
 
 func shareOf(start backend) backend { return backend(servertest.Share(servertest.Backend(start))) }
 
-func uniqueRepo() string { return servertest.UniqueRepo() }
-
 var (
 	sharedSQLiteBackend   = shareOf(sqliteBackend)
 	sharedPostgresBackend = shareOf(postgresBackend)

@@ -45,8 +45,9 @@ func (s *sharedTB) close() {
 }
 
 type sharedServer struct {
-	once sync.Once
-	ts   *testserver.Server
+	once    sync.Once
+	skipped bool
+	ts      *testserver.Server
 }
 
 var (
@@ -56,18 +57,26 @@ var (
 
 // Share makes a backend that starts its server once for the whole run of the package and hands it to every caller.
 // The first caller supplies the failure methods and the package must run through testcount.Run, which runs the
-// cleanups after the last test. Callers keep to names of their own (Suffix, UniqueRepo).
+// cleanups after the last test. A start that skips or fails its first caller does the same to every later one.
+// Callers keep to names of their own (Suffix, UniqueRepo).
 func Share(start Backend) Backend {
 	h := &sharedServer{}
 	return func(t testing.TB) *testserver.Server {
 		t.Helper()
 		h.once.Do(func() {
+			defer func() { h.skipped = t.Skipped() }()
 			own := &sharedTB{TB: t}
 			if !testcount.AtExit(own.close) {
 				t.Fatal("the package does not run its tests through testcount.Run")
 			}
 			h.ts = start(own)
 		})
+		if h.ts == nil {
+			if h.skipped {
+				t.Skip("the shared server did not start, because its first caller skipped")
+			}
+			t.Fatal("the shared server did not start for its first caller")
+		}
 		set.Store(h.ts, true)
 		return h.ts
 	}
