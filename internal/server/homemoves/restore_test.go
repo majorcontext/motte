@@ -190,7 +190,7 @@ func restoreHome(t *testing.T, before, after bool) {
 		r.At(ref, want[ref])
 	}
 	_, err = node.SwapRef(ctx, "refs/tags/v1", 0, tag)
-	hometest.FailsWith(t, err, 404, api.CodeNotFound, nil)
+	hometest.FailsWith(t, err, 409, api.CodeHomeElsewhere, map[string]string{"home": "east"})
 	git("push", remote(), "refs/tags/v1")
 	r.must(east.SetProtectedRefs(ctx, hometest.Repo, rules), east.SetFixedRefs(ctx, hometest.Repo, []string{"topic"}), r.Operator().SetHomeGuards(ctx, hometest.Path, guards))
 	for _, changed := range [][2]string{{"again", again}, {"moved", moved}} {

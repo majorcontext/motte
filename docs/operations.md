@@ -67,6 +67,7 @@ Before the first move:
 2. Set up the home as in Keys of other servers: `MOTTE_AUDIENCE` and the key of the class `server` there, and `MOTTE_HOMES` here. Add the repository to the list of the key with `motte key repos`.
 3. Have one key for each server that it trusts for the scopes `operator` and `read`. They must be two different keys: a server could use a grant that it gets at any other server that trusts the same key. The command refuses one key for both.
 4. If the repository has refs under `refs/upstream/`, decide that they stay behind (`--without-upstream`).
+5. Prepare the release job and the mirror, when there are any (see Release tags and mirrors).
 
 A first move writes one ref at a time, and its time grows with the square of the number of refs: about 1 to 2 minutes for 4,097 refs with both servers in one process, and more between two real servers.
 
@@ -99,6 +100,35 @@ A run can stop at any point. Run the same command again: it goes on from there, 
 One step of a move runs at a time. When the home gave no answer to a write, or a run was killed in a pass, the write can still arrive for a short time. Until then `motte repo move` and `motte repo abandon-move` stop with the reason `step_runs` and a time, at most 2 minutes ahead. Nothing is lost: run the command again after that time.
 
 `motte repo abandon-move PATH` gives a move up before its switch. It changes nothing at the home and prints the refs that stay there. Do not use it to pause: without a hold a move stops nobody, and another move to the same home needs a repository there that is as its create left it.
+
+### Release tags and mirrors
+
+**After the move this server refuses every git command for the repository**, also a fetch and a push of a branch. Git prints:
+
+```
+remote: the home of the repository is the server "SERVER": use its refs, lands and git routes on that server
+fatal: unable to access '...': The requested URL returned error: 409
+```
+
+`jj motte push` goes on to work here, but it pushes no tags. So a release tag goes straight to the home with git, and a read of the refs here then shows it:
+
+```bash
+git push https://home.example/git/native/PATH.git refs/tags/NAME
+```
+
+- The credential: a `merge` grant of the home with `repo` `native:PATH` and `refs` `["refs/tags/v*"]`, or the one tag. It is the password, with any user name. It can read the repository, and it can write no ref that `refs` does not match. A grant lives for at most one minute, so each push needs a new one. A `write` grant is wider: it can move every ref that is not protected.
+- Who signs it: the holder of a private key whose public key is in `MOTTE_TRUSTED_KEYS` of the home with the scope `merge`. No other server trusts that key. **It signs for every ref of every repository of the home, because the list limits a key only by scope. So do not give it to the release job.** A service of the operator holds it, checks which job asks and for which tag, and answers with the grant. The job holds only what the service needs to know it. No `motte` command signs a `merge` grant: the service uses `grant.Signer` of the Go package `grant`.
+- Keep `refs/tags/*` in the fixed refs of the home, and out of the protected ones. A fixed tag can be created and never moved or deleted. When a protected pattern matches the tag, the home refuses an annotated tag to every grant.
+- People: only a job can push a release tag for now. A person never holds a `merge` grant, and gets no key at the home beside the one here: the grants of people do not name the server that they are for, so one server could use them at the other.
+
+A mirror copies the refs of a motte server to another git host. **After the move the one on this server stops without an error**: `GET /v1/events` and the subscriptions here have no event for a push to the home, of a tag or of a branch. The home has them all. So the mirror must read the home, with its own key there:
+
+1. Before the move, prepare the mirror of the home, and do not start it. During the move the home has only a part of the refs, and a mirror that starts then can delete or move back refs at the other host.
+2. Right before you run `motte repo move`, take the repository out of the mirror of this server, and check that the mirror does not name it any more. A mirror that served only this repository must also be gone from `GET /v1/subscriptions` of this server; `DELETE /v1/subscriptions/{id}` removes one that is left.
+3. Check that the move has ended: `motte repo state PATH` exits with 0 and says that this server passes pushes on to the home. With each other answer do not start a mirror. The exit code of `motte repo move` alone does not say it: it is 1 also after a switch that is done, when a ref differs.
+4. Start the mirror of the home, and let it compare all refs once. Then push a test branch, and look for it at the other host, before the next release.
+
+The same is true for each other service that waits for the events of the repository or lands changes. When you take the repository back, do these steps in the other direction.
 
 ## Take a repository back
 
@@ -249,7 +279,7 @@ Do these steps for each repository that has or had a home on another server. Her
    Then compare all refs of the home with the list, by name and by commit; an annotated tag has the ID of the tag, not the one of its commit. A commit that no clone and no server has is lost: ask a developer.
 6. Set the protected and the fixed refs of the home as in the lists of step 4, and then the guards of this server.
 7. Put right what else went back at the restored server, whichever one it is. **A key or a user token that was revoked after the backup is valid again: revoke it again** (`GET /v1/keys`, `GET /v1/tokens`). A key can have the repositories of before. The protected refs, the fixed refs and, at this server, the guards (`motte repo guards`) are the ones of the backup: set the ones that must hold now. When you do not know what changed after the backup, ask a developer.
-8. **The last check, on every path: read all refs through this server** (`GET /v1/vcs/refs`) while both servers are still closed. An error names one guarded ref that is gone, or is not at the commit that this server accepted last, and the commits. Compare them:
+8. **The last check, on every path: read all refs through this server** (`GET /v1/vcs/refs`) while both servers are still closed. An error names one guarded ref that is not at the commit that this server accepted last, and both commits. A ref that is gone gives no error, so look for each guarded ref in the answer too. Compare the commits:
 
    - You know that people meant this change: run the `motte repo accept` command of the message.
    - The commit at the home is wrong: go back to step 3.

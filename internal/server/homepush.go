@@ -59,7 +59,10 @@ func (s *Server) pushHome(r *http.Request, c call, hr *homeRead, w refWrite) (me
 		if err := s.drainBefore(ctx, repo, w.SHA); err != nil {
 			return meta.Ref{}, err
 		}
-		if err := s.holdsCommit(ctx, c, w.SHA); err != nil {
+		switch err := s.requireCommit(ctx, c, w.SHA); {
+		case errors.Is(err, errNotFastForward):
+			return meta.Ref{}, &meta.HomeElsewhere{Home: hr.h.name}
+		case err != nil:
 			return meta.Ref{}, err
 		}
 	}

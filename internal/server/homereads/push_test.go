@@ -13,8 +13,10 @@ import (
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/server/hometest"
+	"go.majorcontext.com/motte/internal/server/servertest"
 	"go.majorcontext.com/motte/internal/testhook"
 	"go.majorcontext.com/motte/meta"
 	"go.majorcontext.com/motte/meta/sqlite"
@@ -354,4 +356,59 @@ func TestAPushToThisServerTakesNoStepMore(t *testing.T) {
 	if want := []string{"Live", "RefRules", "SwapRef", "Live", "RefRules", "DeleteRef"}; !slices.Equal(store.calls, want) {
 		t.Errorf("calls = %v, want %v", store.calls, want)
 	}
+}
+
+// TestAReleaseTagGoesStraightToTheHome covers a person or a job that gets no word on where an annotated tag goes, a grant
+// that moves more than the tag, and a mirror that waits for the event at the wrong server.
+func TestAReleaseTagGoesStraightToTheHome(t *testing.T) {
+	t.Parallel()
+	const tagRef = "refs/tags/v1"
+	ctx := t.Context()
+	r := hometest.NewGuarded(t)
+	r.At("main", r.Grow("base", "main"))
+	operator := client.New(r.Home.URL, client.StaticGrant(r.Home.OperatorGrant(t)), hometest.Patient)
+	tags := []string{"refs/tags/*"}
+	if err := operator.SetFixedRefs(ctx, hometest.Repo, tags); err != nil {
+		t.Fatal(err)
+	}
+	clone := t.TempDir()
+	git := func(s *testserver.Server, ok bool, args ...string) string {
+		job := s.Mint(t, s.Operator, grant.Claims{Scope: grant.ScopeMerge, Repo: hometest.Repo, Refs: []string{"refs/tags/v*"}})
+		g := servertest.GitEnv{Env: &servertest.Env{Server: s, T: t}}
+		for i, a := range args {
+			if a == "URL" {
+				args[i] = g.Remote(hometest.Path, job)
+			}
+		}
+		return g.Git(clone, ok, args...)
+	}
+	git(r.Home, true, "init", "-q")
+	git(r.Home, true, "fetch", "URL", "main")
+	git(r.Home, true, "tag", "-a", "-m", "v1", "v1", "FETCH_HEAD")
+	tag := git(r.Home, true, "rev-parse", tagRef)
+	const refused = `remote: the home of the repository is the server "east": use its refs, lands and git routes on that server`
+	if out := git(r.Near, false, "push", "URL", tagRef); !strings.Contains(out, refused) {
+		t.Errorf("a push to this server = %s", out)
+	}
+	protect := func(tags []string) {
+		if err := operator.SetProtectedRefs(ctx, hometest.Repo, tags); err != nil {
+			t.Fatal(err)
+		}
+	}
+	protect(tags)
+	git(r.Home, false, "push", "URL", tagRef)
+	protect(nil)
+	git(r.Home, true, "push", "URL", tagRef)
+	if out := git(r.Home, false, "push", "--force", "URL", "FETCH_HEAD:refs/heads/topic", ":"+tagRef); !strings.Contains(out, "not in the grant") || !strings.Contains(out, "fixed") {
+		t.Errorf("a push of a branch and a delete of the tag = %s", out)
+	}
+	r.At(tagRef, tag)
+	for s, want := range map[*testserver.Server]bool{r.Home: true, r.Near: false} {
+		events, _, err := client.New(s.URL, client.StaticGrant(s.OperatorGrant(t)), hometest.Patient).Events(ctx, "", 100)
+		if got := slices.ContainsFunc(events, func(e api.Event) bool { return e.Ref == tagRef }); err != nil || got != want {
+			t.Errorf("the server %s has an event of the tag: %v, %v, want %v", s.URL, got, err, want)
+		}
+	}
+	_, err := r.Node(1).SwapRef(ctx, "refs/tags/v2", 0, tag)
+	hometest.FailsWith(t, err, 409, api.CodeHomeElsewhere, map[string]string{"home": "east"})
 }
