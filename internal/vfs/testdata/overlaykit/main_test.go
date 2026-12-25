@@ -1,0 +1,17 @@
+package overlaykit
+
+import (
+	"os"
+	"testing"
+)
+
+// TestMain hides the git config of the machine from every git process of the tests, also from one that the code under
+// test starts: a config with many includes makes each start slow, and a setting in it can change a result.
+func TestMain(m *testing.M) {
+	for k, v := range map[string]string{"GIT_CONFIG_GLOBAL": os.DevNull, "GIT_CONFIG_NOSYSTEM": "1"} {
+		if err := os.Setenv(k, v); err != nil {
+			panic(err)
+		}
+	}
+	os.Exit(m.Run())
+}
