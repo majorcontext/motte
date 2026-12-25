@@ -508,8 +508,26 @@ func (h *homePeer) enter(q *homeQueue) bool {
 }
 
 func (s *Server) runCopy(h *homePeer, repo store.Repo, want gitpack.SHA) error {
-	return s.runCopyOf(h, &commitCopy{s: s, h: h, repo: repo, want: want})
+	err := s.runCopyOf(h, &commitCopy{s: s, h: h, repo: repo, want: want})
+	var hole *holeError
+	if !errors.As(err, &hole) {
+		return err
+	}
+	// The proof repairs what the held commits lack, and copies only that. It stores what it proved, so a history is read
+	// once and not for each read.
+	err = s.runProof(h, repo, []gitpack.SHA{want})
+	var bad *homeError
+	var refused *moveRefused
+	if errors.As(err, &refused) || errors.As(err, &bad) && bad.reason == homeBadContent {
+		return s.pauseCopies(h, repo, want, hole.object, err)
+	}
+	return err
 }
+
+// holeError is a plain copy that missed an object below the held commit that it started from.
+type holeError struct{ object string }
+
+func (e *holeError) Error() string { return "server: a held commit lacks the object " + e.object }
 
 func (s *Server) runCopyOf(h *homePeer, c *commitCopy) error {
 	repo, want := c.repo, c.want
@@ -523,17 +541,31 @@ func (s *Server) runCopyOf(h *homePeer, c *commitCopy) error {
 		return busy
 	}
 	object, bad := badObject(err)
+	var missing *store.MissingError
+	switch {
+	case errors.As(err, &missing) && !c.proven && !c.lacks && len(c.have) > 0:
+		return &holeError{object}
+	case bad:
+		return s.pauseCopies(h, repo, want, object, err)
+	case err == nil:
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		delete(h.bad, repo.String())
+		h.last[repo.String()] = want
+	}
+	return err
+}
+
+// pauseCopies refuses new copies of repo for a time, longer after each failure in a row. A copy of a proof can have
+// begun the pause of the same failure.
+func (s *Server) pauseCopies(h *homePeer, repo store.Repo, want gitpack.SHA, object string, err error) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !bad {
-		if err == nil {
-			delete(h.bad, repo.String())
-			h.last[repo.String()] = want
-		}
-		return err
-	}
 	b := h.bad[repo.String()]
 	pause := min(homeBadFirst<<min(b.times, 10), homeBadMost)
+	if h.now().Before(b.until) {
+		return &homeError{code: api.CodeHomeUnavailable, home: h.name, reason: homeBadContent, commit: want.String(), object: object}
+	}
 	h.bad[repo.String()] = badHome{times: b.times + 1, until: h.now().Add(pause), object: object}
 	h.wrong.Inc()
 	s.logger.WarnContext(h.ctx, "a copy from the home of a repository failed its check", "home", h.name, "repo", repo.String(), "commit", want.String(), "object", object, "pause", pause, "error", logSafe(err))
@@ -571,6 +603,8 @@ type commitCopy struct {
 	// proven is a copy that starts only from have, which is proven, because a commit that a client stored can lack what it
 	// reaches. It ends with an unprovenError at a held commit that is not in have.
 	proven bool
+	// lacks is true when the home itself does not have an object.
+	lacks  bool
 	ctx    context.Context
 	client *client.Client
 	// resumed counts the new starts since the copy last stored a pack.
@@ -725,6 +759,7 @@ func (c *commitCopy) large(sha gitpack.SHA) error {
 	defer idle.Stop()
 	size, body, err := c.client.OpenBlob(ctx, sha.String())
 	if errors.Is(err, client.ErrNotFound) {
+		c.lacks = true
 		return own(&store.MissingError{Object: sha})
 	}
 	if err != nil {

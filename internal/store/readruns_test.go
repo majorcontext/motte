@@ -62,8 +62,18 @@ func TestRequestsThatMissTheSameBlocksReadThemOnce(t *testing.T) {
 				if err := <-second; err != nil {
 					t.Fatal(err)
 				}
-				if _, held := s.cachedBlock(blockKey{"k", 3}); !held || st.reads.Load() != tc.reads {
-					t.Errorf("%d reads of the bucket, blocks in the cache: %v, want %d and all", st.reads.Load(), held, tc.reads)
+				if !tc.leave {
+					if err := <-first; err != nil {
+						t.Error(err)
+					}
+				}
+				for i := range 4 {
+					if _, held := s.cachedBlock(blockKey{"k", i}); !held {
+						t.Errorf("block %d is not in the cache", i)
+					}
+				}
+				if st.reads.Load() != tc.reads {
+					t.Errorf("%d reads of the bucket, want %d", st.reads.Load(), tc.reads)
 				}
 			})
 		})

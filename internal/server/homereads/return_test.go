@@ -358,3 +358,51 @@ func TestAPassGoesOnAfterACopyThatIsCut(t *testing.T) {
 		t.Errorf("haves of the second pass = %v, want a second copy from a commit of the first", haves)
 	}
 }
+
+// TestAReadRepairsAHoleBelowAHeldCommit covers a client that stored a commit without its tree. A copy of its child began
+// at that commit, so no read of the child worked, and each one stopped the copies of the whole repository.
+func TestAReadRepairsAHoleBelowAHeldCommit(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	base := r.line(3, "")
+	if _, err := r.reader().Ref(t.Context(), "topic"); err != nil {
+		t.Fatal(err)
+	}
+	first, held := commitOn("same", base)
+	second, tip := commitOn("same", held)
+	r.push(append(first, second[2]), "topic", tip)
+	r.left(first, first[1])
+	r.set(nil)
+	if ref, err := r.reader().Ref(t.Context(), "topic"); err != nil || ref.Commit != tip {
+		t.Fatalf("the child of a commit with a hole = %+v, %v, want %s", ref, err, tip)
+	}
+	if tree := gitpack.Hash(first[1].Type, first[1].Data).String(); !r.holds(tree) {
+		t.Error("the hole is still here")
+	}
+	if _, haves := r.seen(); len(haves) < 2 || !slices.Contains(haves[len(haves)-2], base) || slices.Contains(haves[len(haves)-2], held) || !slices.Contains(haves[len(haves)-1], held) {
+		t.Errorf("haves of the repair = %v, want a copy from %s and then one from %s", haves, base, held)
+	}
+	r.set(nil)
+	third, next := commitOn("next", tip)
+	r.push(third, "topic", next)
+	if ref, err := r.reader().Ref(t.Context(), "topic"); err != nil || ref.Commit != next {
+		t.Errorf("the next read = %+v, %v, want %s", ref, err, next)
+	}
+	if _, haves := r.seen(); len(haves) != 1 {
+		t.Errorf("haves of the next read = %v, want one copy", haves)
+	}
+
+	lost, hole := commitOn("lost", next)
+	child, last := commitOn("lost", hole)
+	r.push(append(lost[1:], child[2]), "topic", last)
+	r.left(lost, lost[1])
+	want := map[string]string{"reason": "bad_content", "commit": last}
+	_, err := r.reader().Ref(t.Context(), "topic")
+	failsWith(t, err, 503, api.CodeHomeUnavailable, want)
+	r.set(nil)
+	_, err = r.reader().Ref(t.Context(), "topic")
+	failsWith(t, err, 503, api.CodeHomeUnavailable, want)
+	if calls, _ := r.seen(); !slices.Equal(calls, []string{"GET /v1/vcs/refs/topic"}) {
+		t.Errorf("calls after a repair that the home cannot do = %v, want no copy", calls)
+	}
+}

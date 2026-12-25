@@ -226,7 +226,7 @@ func (s *Server) waitProven(ctx context.Context, hr *homeRead, commits []string,
 // runProof checks that this server holds the commits of tips with all that they reach, copies what it lacks, and stores
 // the tips as proven. One runs at a time in the process.
 func (s *Server) runProof(h *homePeer, repo store.Repo, tips []gitpack.SHA) error {
-	busy := &homeError{code: api.CodeHomeCopying, home: h.name}
+	busy := &homeError{code: api.CodeHomeCopying, home: h.name, commit: tips[0].String()}
 	if !h.enter(&h.proofs) {
 		return busy
 	}
