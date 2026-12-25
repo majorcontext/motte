@@ -4,6 +4,7 @@ package fuseoverlay
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,6 +35,8 @@ type sharedKey struct {
 type sharedMounts struct {
 	mu sync.Mutex
 	m  map[sharedKey]*shared
+
+	retained retainedServers
 }
 
 type shared struct {
@@ -44,10 +47,13 @@ type shared struct {
 	ready   chan struct{}
 	err     error
 	lower   lowerLayer
+	tel     tel.Telemetry
 	mounted bool
 	// ending is set when the last reference goes. A teardown that failed can leave the mount gone and the entry in the
 	// map, so an entry that ends takes no new reference: a bind of its directory would be an empty layer.
 	ending, ended bool
+	// stuck is set when an unmount failed, so the mount can still have a server. retry is set while a timer tries again.
+	stuck, retry bool
 	// down is open while one call tears the entry down, without sharedMounts.mu: a server that hangs holds only its own
 	// layer. Only that call uses lower and mounted then.
 	down chan struct{}
@@ -72,7 +78,7 @@ func (s *sharedMounts) acquire(ctx context.Context, m mounter, e layerEnv, tree 
 		}
 		sh, ok := s.m[k]
 		if ok && sh.ending {
-			err := s.end(ctx, sh, time.Now().Add(lower.UnmountWait))
+			err := s.end(ctx, sh, e.by())
 			s.mu.Unlock()
 			if err != nil {
 				return nil, transport.Wrap(transport.ErrUnavailable, "the last mount of the shared layer %s has not ended: %v", k.tree, err)
@@ -89,10 +95,13 @@ func (s *sharedMounts) acquire(ctx context.Context, m mounter, e layerEnv, tree 
 		n := sh.n
 		s.mu.Unlock()
 		if !ok {
-			sh.err = sh.open(ctx, m, e, tree)
+			sh.err = sh.open(ctx, m, e, tree, &s.retained)
 			if sh.err != nil {
 				s.mu.Lock()
-				if s.m[k] == sh {
+				if sh.lower != nil {
+					sh.ending = true
+					s.keep(sh)
+				} else if s.m[k] == sh {
 					delete(s.m, k)
 				}
 				s.mu.Unlock()
@@ -146,7 +155,7 @@ func (s *sharedMounts) dropLocked(r *sharedRef) {
 	}
 }
 
-func (sh *shared) open(ctx context.Context, m mounter, e layerEnv, tree gitpack.SHA) error {
+func (sh *shared) open(ctx context.Context, m mounter, e layerEnv, tree gitpack.SHA, r *retainedServers) error {
 	ents, err := m.mounts()
 	if err != nil {
 		return fmt.Errorf("read mountinfo: %w", err)
@@ -170,33 +179,42 @@ func (sh *shared) open(ctx context.Context, m mounter, e layerEnv, tree gitpack.
 		ll.close()
 		return err
 	}
+	sh.lower, sh.tel, sh.mounted = ll, e.tel, true
 	if err := ll.mount(ctx, sh.dir); err != nil {
-		ll.close()
-		return err
+		keep, terr := sh.teardown(e.by(), r)
+		keep()
+		return errors.Join(err, terr)
 	}
-	sh.lower, sh.mounted = ll, true
 	return nil
 }
 
-func (sh *shared) teardown(by time.Time) error {
+// teardown returns keep, which hands a server that runs on to r. The caller runs keep when sh no longer counts, so that
+// the server never counts twice.
+func (sh *shared) teardown(by time.Time, r *retainedServers) (keep func(), err error) {
+	keep = func() {}
+	var running error
 	if sh.mounted {
-		if err := sh.lower.unmount(by); err != nil {
-			return err
+		if running = sh.lower.unmount(by); running != nil && !errors.Is(running, lower.ErrServerRuns) {
+			return keep, running
 		}
 		sh.mounted = false
 	}
-	if sh.lower != nil {
-		sh.lower.close()
-		sh.lower = nil
+	if l := sh.lower; l != nil && running != nil {
+		keep = func() { r.closeLower(sh.dir, sh.tel, l, running, l.close) }
+	} else if l != nil {
+		l.close()
 	}
+	sh.lower = nil
 	_ = os.Remove(sh.dir)
-	return nil
+	return keep, nil
 }
 
 // end tears down a mount without a reference, and a failure leaves it to the next call. The caller holds s.mu, which end
-// gives up while it waits for another teardown of sh, for as long as ctx allows, and while it tears sh down.
+// gives up while it waits for another teardown of sh, for as long as ctx and by allow, and while it tears sh down.
 func (s *sharedMounts) end(ctx context.Context, sh *shared, by time.Time) error {
 	sh.ending = true
+	ctx, cancel := context.WithDeadline(ctx, endBy(by))
+	defer cancel()
 	for sh.down != nil {
 		down := sh.down
 		s.mu.Unlock()
@@ -214,18 +232,37 @@ func (s *sharedMounts) end(ctx context.Context, sh *shared, by time.Time) error 
 	}
 	sh.down = make(chan struct{})
 	s.mu.Unlock()
-	err := sh.teardown(by)
+	keep, err := sh.teardown(by, &s.retained)
 	s.mu.Lock()
 	close(sh.down)
 	sh.down = nil
 	if err != nil {
+		s.keep(sh)
 		return err
 	}
 	sh.ended = true
 	if s.m[sh.key] == sh {
 		delete(s.m, sh.key)
 	}
+	keep()
 	return nil
+}
+
+// keep tries to end sh again later, because no volume has to come for its key or its reference. The caller holds s.mu.
+func (s *sharedMounts) keep(sh *shared) {
+	sh.stuck = true
+	if sh.retry {
+		return
+	}
+	sh.retry = true
+	time.AfterFunc(retainedRetry, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		sh.retry = false
+		if err := s.end(context.Background(), sh, time.Now().Add(lower.UnmountWait)); err != nil {
+			sh.tel.LogError(context.Background(), "a shared layer mount does not end", err)
+		}
+	})
 }
 
 func (s *sharedMounts) release(tl tel.Telemetry, r *sharedRef, by time.Time) error {

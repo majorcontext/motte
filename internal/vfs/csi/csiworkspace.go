@@ -95,7 +95,6 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 	att, err := p.Transport.Attach(ctx, ws)
 	if err != nil {
 		p.unfollow(h)
-		h.Close()
 		return nil, grpcError(err)
 	}
 	return &volume{ready: true, lay: &attached{att: att, host: h, epoch: epoch}, tel: tel,

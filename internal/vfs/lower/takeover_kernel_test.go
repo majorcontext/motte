@@ -54,14 +54,17 @@ func TestTakeoverHelper(t *testing.T) {
 		}
 		ln.SetUnlinkOnClose(false)
 		srv := &TakeoverServer{Hello: NewHello(), Log: v.NodeLogFile(), Deadline: 2 * time.Second, Export: func(ctx context.Context) (Handoff, error) { return m.Export(ctx) }}
+		said := make(chan struct{})
 		go func() {
 			_ = srv.Serve(t.Context(), ln)
 			say("HANDEDOFF")
+			close(said)
 		}()
 		say("READY")
 		if err := m.Wait(); err != nil {
 			t.Fatal(err)
 		}
+		<-said
 	case "new":
 		v := helperVFS(t, "")
 		cmds := bufio.NewScanner(os.Stdin)

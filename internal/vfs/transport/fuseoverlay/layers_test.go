@@ -362,7 +362,7 @@ func TestVolumesOfAnotherOwnerShareNoLayerMount(t *testing.T) {
 	must(t, err)
 	tree, _ := gitpack.ParseSHA(layerTree)
 	for _, uid := range []uint32{1, 1, 2} {
-		e := layerEnv{cfg: lower.Config{UID: uid}, base: fakeLower{f, "lower."}, o: o}
+		e := layerEnv{cfg: lower.Config{UID: uid}, base: fakeLower{f, "lower.", nil}, o: o, by: cleanupLimit()}
 		if _, err := p.shared.acquire(t.Context(), f, e, tree); err != nil {
 			t.Fatal(err)
 		}
@@ -396,7 +396,7 @@ func TestAWaiterThatIsCancelledDropsItsReferenceOnly(t *testing.T) {
 	o, err := pathsOf(f.volDir())
 	must(t, err)
 	tree, _ := gitpack.ParseSHA(layerTree)
-	e := layerEnv{cfg: lower.Config{}, base: fakeLower{f, "lower."}, o: o}
+	e := layerEnv{cfg: lower.Config{}, base: fakeLower{f, "lower.", nil}, o: o, by: cleanupLimit()}
 	k := sharedKey{tree: layerTree, time: e.base.time().UnixNano()}
 	sh := &shared{key: k, dir: filepath.Join(f.state, "shared", "x"), refs: &refStore{}, n: 1, ready: make(chan struct{})}
 	p.shared.m = map[sharedKey]*shared{k: sh}

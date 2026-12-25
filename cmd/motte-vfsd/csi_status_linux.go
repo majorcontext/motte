@@ -64,8 +64,9 @@ var errUnsettled = errors.New("a volume is being published over a mount, which c
 
 // countVolumes counts the volumes that pods have mounted, by whether this process serves them. A volume that nobody
 // serves is lost: the plugin or the FUSE server that did ended. The targets are read before and after the mounts, so a
-// volume that changes meanwhile is not lost.
-func countVolumes(targets func() map[string]csi.Service, mounts func() ([][]string, error)) (served, lost int, err error) {
+// volume that changes meanwhile is not lost. A teardown that is not finished counts as lost too: a takeover would leave
+// it to nobody.
+func countVolumes(targets func() map[string]csi.Service, unfinished func() []string, mounts func() ([][]string, error)) (served, lost int, err error) {
 	mine := targets()
 	vols, err := mounts()
 	if err != nil {
@@ -86,7 +87,7 @@ func countVolumes(targets func() map[string]csi.Service, mounts func() ([][]stri
 			lost++
 		}
 	}
-	return served, lost, nil
+	return served, lost + len(unfinished()), nil
 }
 
 // lostVolumes is the count for the telemetry. Before this plugin is the owner of the node, the volumes that it does not

@@ -187,6 +187,38 @@ func (v *volume) lost() bool {
 	return ok && l.Lost()
 }
 
+// ending reports whether an unpublish that did not finish unmounted the volume. The volume serves nothing then, and only
+// another unpublish removes it.
+func (v *volume) ending() bool {
+	if v.lay == nil {
+		return false
+	}
+	e, ok := v.lay.att.(interface{ Ending() bool })
+	return ok && e.Ending()
+}
+
+// Unfinished returns the directories of the volumes whose unpublish failed after it unmounted them, and of the FUSE
+// servers that run on after their unmount.
+func (p *NodePlugin) Unfinished() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.unfinished()
+}
+
+func (p *NodePlugin) unfinished() []string {
+	var out []string
+	if t, ok := p.Transport.(interface{ Retained() []string }); ok {
+		out = t.Retained()
+	}
+	for id, v := range p.vols {
+		if v.ready && v.ending() {
+			out = append(out, p.volDir(id))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // telemetry names the mount of a volume in its spans and records.
 func (p *NodePlugin) telemetry(id string, pub volattr.Publication) telemetry.Telemetry {
 	return telemetry.Telemetry{
@@ -580,6 +612,9 @@ func (p *NodePlugin) reservePublish(id, target string) (done bool, err error) {
 	if cur, ok := p.vols[id]; ok {
 		if !cur.ready {
 			return false, status.Error(codes.Aborted, "the volume is still being published")
+		}
+		if cur.ending() {
+			return false, status.Error(codes.Aborted, "the volume is unmounted and its unpublish is not finished")
 		}
 		return true, nil
 	}

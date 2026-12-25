@@ -173,6 +173,10 @@ func (t *Transport) ExportLowers(ctx context.Context) (*Export, error) {
 		t.mu.Unlock()
 		return nil, refuse("a publish, an unpublish, an export or an adoption is in progress")
 	}
+	if left := t.Retained(); len(left) > 0 {
+		t.mu.Unlock()
+		return nil, refuse("the FUSE servers of %s still run after their unmount", strings.Join(left, ", "))
+	}
 	t.frozen = true
 	atts := make([]*attachment, 0, len(t.vols))
 	for _, a := range t.vols {
@@ -495,7 +499,7 @@ func (t *Transport) AdoptLowers(ctx context.Context, set Lowers, resolve func(vo
 		if err != nil {
 			return fail(av.v.ID, av.v.ID, byID, err)
 		}
-		y := &layer{lower: bl, host: av.w.Host, mounted: true, tel: av.w.Telemetry}
+		y := &layer{lower: bl, dir: av.o.lower, host: av.w.Host, mounted: true, tel: av.w.Telemetry}
 		for i, ly := range av.v.Layers {
 			sh, sl := shs[ly.Lower], byID[ly.Lower]
 			ref := &sharedRef{sh: sh, r: av.refs[i]}
@@ -518,7 +522,7 @@ func (t *Transport) AdoptLowers(ctx context.Context, set Lowers, resolve func(vo
 		ad.atts = append(ad.atts, a)
 		ad.Attachments[av.v.ID] = a
 		if av.w.Host != nil {
-			env := layerEnv{cfg: av.cfg, base: bl, env: av.w.LayerEnv, o: av.o, tel: av.w.Telemetry, packs: av.w.Host.SetLayers, set: &t.shared}
+			env := layerEnv{cfg: av.cfg, base: bl, env: av.w.LayerEnv, o: av.o, tel: av.w.Telemetry, packs: av.w.Host.SetLayers, set: &t.shared, by: cleanupLimit()}
 			ad.packs = append(ad.packs, func() { startPacks(env, av.w.Target, y) })
 		}
 	}

@@ -16,6 +16,8 @@ import (
 )
 
 type Transport interface {
+	// Attach owns Workspace.Host from the call on, also when it fails, so the caller never closes it. The transport keeps it
+	// open while a server or an unfinished step can use it, which can be after Attach or Detach returned.
 	Attach(ctx context.Context, w Workspace) (Attachment, error)
 }
 
@@ -25,7 +27,8 @@ type Attachment interface {
 	Path() string
 	// Barrier returns when every write that returned to its caller before the call shows in Dirty.
 	Barrier(ctx context.Context) error
-	// Detach unmounts, flushes and releases the state. A second call returns nil.
+	// Detach unmounts, flushes and releases the state. A call after one that returned nil returns nil, and a call after an
+	// error goes on with what is left.
 	Detach(ctx context.Context) error
 }
 

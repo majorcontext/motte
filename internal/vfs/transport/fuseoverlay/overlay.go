@@ -65,6 +65,7 @@ func (t *Transport) mountOps() mounter {
 
 type layer struct {
 	lower     lowerLayer
+	dir       string
 	host      transport.Host
 	mounted   bool
 	extra     []*layerMount
@@ -90,9 +91,8 @@ func (y *layer) endPacks() {
 // release unmounts the layers and the FUSE lower, stops the control socket and closes the VFS and then the node
 // cache. It never touches the overlay. A lower that stays busy is detached, which is safe only because the caller has
 // unmounted the overlay. A layer or the lower that stays keeps its state, so a retry finishes the job.
-func (y *layer) release(m mounter, set *sharedMounts) error {
+func (y *layer) release(m mounter, set *sharedMounts, by time.Time) error {
 	y.endPacks()
-	by := time.Now().Add(lower.UnmountWait)
 	var first error
 	for _, lm := range slices.Backward(y.extra) {
 		if err := lm.release(m, set, y.tel, by); err != nil && first == nil {
@@ -102,20 +102,37 @@ func (y *layer) release(m mounter, set *sharedMounts) error {
 	if first != nil {
 		return first
 	}
+	var running error
 	if y.mounted {
-		if err := y.lower.unmount(by); err != nil {
-			return err
+		if running = y.lower.unmount(by); running != nil && !errors.Is(running, lower.ErrServerRuns) {
+			return running
 		}
 		y.mounted = false
 	}
 	if y.host != nil {
 		y.host.Stop()
 	}
+	set.retained.closeLower(y.dir, y.tel, y.lower, running, y.close)
+	return nil
+}
+
+func (y *layer) close() {
 	y.lower.close()
 	if y.host != nil {
 		y.host.Close()
 	}
-	return nil
+}
+
+// abandon is release for a publish that failed, which has no caller that tries again. A mount that stays belongs to the
+// next unpublish of the volume, and its server is retained until then.
+func (y *layer) abandon(m mounter, set *sharedMounts, by time.Time) {
+	for _, lm := range slices.Backward(y.extra) {
+		lm.abandon(m, set, y.tel, by)
+	}
+	y.extra = nil
+	if err := y.release(m, set, by); err != nil {
+		set.retained.closeLower(y.dir, y.tel, y.lower, err, y.close)
+	}
 }
 
 // umount unmounts target without MNT_DETACH. A path that is no mount point is already gone; EBUSY is retryable.
@@ -276,15 +293,21 @@ func removeUnheldLogAfterOpen(path string, afterOpen func()) {
 // unmountLower unmounts a FUSE lower that this process does not serve. A dead FUSE unmounts plainly; the lazy
 // unmount is the last resort, and the caller has shown that no overlay references the lower.
 func unmountLower(m mounter, dir string) error {
+	if err := umountOrDetach(m, dir); err != nil {
+		return err
+	}
+	removeUnheldLog(dir + ".nodes")
+	return nil
+}
+
+func umountOrDetach(m mounter, dir string) error {
 	err := umount(m, dir)
 	if err == nil {
-		removeUnheldLog(dir + ".nodes")
 		return nil
 	}
 	if derr := m.unmount(dir, syscall.MNT_DETACH); derr != nil && !errors.Is(derr, syscall.EINVAL) && !errors.Is(derr, syscall.ENOENT) {
 		return err
 	}
-	removeUnheldLog(dir + ".nodes")
 	return nil
 }
 

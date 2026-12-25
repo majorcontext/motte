@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -34,6 +35,11 @@ const (
 
 // fakeMnt records every privileged step of the plugin and keeps a mountinfo that follows the mounts it made.
 type fakeMnt struct {
+	// serverEnd ends the servers whose unmount answered lower.ErrServerRuns.
+	serverEnd chan struct{}
+	// hang, when set, takes the place of the wait of each unmount of a lower for its server.
+	hang       func(by time.Time) error
+	lowers     []*atomic.Int32
 	mu         sync.Mutex
 	gate       func(path string)
 	after      func(call string)
@@ -82,10 +88,10 @@ func (f *fakeMnt) openLower(_ context.Context, cfg lower.Config) (lowerLayer, er
 	}
 	if cfg.Tree != (gitpack.SHA{}) {
 		f.opened = append(f.opened, cfg.Tree.String())
-		return fakeLower{f, "layer."}, f.rec("layer.open")
+		return f.newLower("layer."), f.rec("layer.open")
 	}
 	f.cfg = cfg
-	return fakeLower{f, "lower."}, f.rec("openLower")
+	return f.newLower("lower."), f.rec("openLower")
 }
 
 func (f *fakeMnt) layerRow(_ context.Context, _ lower.Config, key string) (layerrow.Row, error) {
@@ -160,7 +166,14 @@ func (f *fakeMnt) unmount(path string, flags int) error {
 
 type fakeLower struct {
 	*fakeMnt
-	kind string
+	kind   string
+	closed *atomic.Int32
+}
+
+func (f *fakeMnt) newLower(kind string) fakeLower {
+	l := fakeLower{f, kind, &atomic.Int32{}}
+	f.lowers = append(f.lowers, l.closed)
+	return l
 }
 
 func (l fakeLower) readFile(_ context.Context, name string) ([]byte, error) {
@@ -184,8 +197,12 @@ func (l fakeLower) mount(_ context.Context, dir string) error {
 	return err
 }
 
-func (l fakeLower) unmount(time.Time) error {
-	if err := l.rec("%sunmount", l.kind); err != nil {
+func (l fakeLower) unmount(by time.Time) error {
+	err := l.rec("%sunmount", l.kind)
+	if l.hang != nil {
+		err = l.hang(by)
+	}
+	if err != nil && !errors.Is(err, lower.ErrServerRuns) {
 		return err
 	}
 	l.mu.Lock()
@@ -194,12 +211,19 @@ func (l fakeLower) unmount(time.Time) error {
 		_, bind := e.Opts["bind"]
 		return e.FSType == "fuse.motte-vfs" && !bind && (l.kind == "layer.") == (filepath.Base(filepath.Dir(e.Mountpoint)) == "shared")
 	})
-	return nil
+	return err
 }
+
+func (l fakeLower) waitEnd() { <-l.serverEnd }
 
 func (l fakeLower) lost() bool { return false }
 
-func (l fakeLower) close() { _ = l.rec("%sclose", l.kind) }
+func (l fakeLower) close() {
+	_ = l.rec("%sclose", l.kind)
+	if l.closed != nil {
+		l.closed.Add(1)
+	}
+}
 
 func newTransport(t *testing.T) (*Transport, *fakeMnt) {
 	t.Helper()
@@ -312,7 +336,7 @@ func TestOverlayPublishFailureUndoesInReverse(t *testing.T) {
 	}{
 		{"probe", transport.ErrPrecondition, nil, false},
 		{"openLower", nil, nil, false},
-		{"lower.mount", nil, []string{"lower.close"}, false},
+		{"lower.mount", nil, []string{"lower.unmount", "lower.close"}, false},
 		{"mountOverlay", nil, []string{"lower.unmount", "lower.close"}, false},
 		{"mountOverlay", transport.ErrUnavailable, []string{"lower.unmount", "lower.close"}, true},
 	} {

@@ -249,10 +249,10 @@ func (p *NodePlugin) exportGroupFrozen(ctx context.Context, listeners bool) (low
 	if err != nil {
 		return nil, err
 	}
-	// A publish that ended while the freeze waited can have added a volume.
+	// A publish or an unpublish that ended while the freeze waited can have added a volume or left a server.
 	rms, err := p.reposMounts()
 	if err == nil {
-		err = p.checkPlan()
+		err = errors.Join(p.brokenVolumes(), p.checkPlan())
 	}
 	for _, m := range rms {
 		if err == nil {
@@ -298,7 +298,8 @@ func (p *NodePlugin) exportGroupFrozen(ctx context.Context, listeners bool) (low
 }
 
 // brokenVolumes names every volume whose FUSE server ended, with its workspace and the mount of its pod: such a server
-// cannot be drained, the volumes move together or not at all, and only a person can end the pod.
+// cannot be drained, the volumes move together or not at all, and only a person can end the pod. It also names every
+// directory with an unfinished unmount or a server that runs on, because only this process can finish it.
 func (p *NodePlugin) brokenVolumes() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -308,11 +309,15 @@ func (p *NodePlugin) brokenVolumes() error {
 			names = append(names, fmt.Sprintf("%s (workspace %s, mounted at %s)", id, v.rec.attrs["workspace"], v.rec.target))
 		}
 	}
-	if len(names) == 0 {
-		return nil
+	var broken, left error
+	if len(names) > 0 {
+		slices.Sort(names)
+		broken = fmt.Errorf("no takeover until these volumes are unpublished, because their FUSE servers ended: %s", strings.Join(names, ", "))
 	}
-	slices.Sort(names)
-	return fmt.Errorf("no takeover until these volumes are unpublished, because their FUSE servers ended: %s", strings.Join(names, ", "))
+	if dirs := p.unfinished(); len(dirs) > 0 {
+		left = fmt.Errorf("no takeover until the teardown of these directories is finished: %s", strings.Join(dirs, ", "))
+	}
+	return errors.Join(broken, left)
 }
 
 // endpoints duplicates the listeners that move with the group: csi.sock, when this process serves an absolute socket

@@ -11,6 +11,7 @@ import (
 
 type intreeMount interface {
 	UnmountUnused(by time.Time) error
+	Wait() error
 	Export(context.Context) (*lower.Exported, error)
 }
 

@@ -166,7 +166,7 @@ func runCSI(ctx context.Context, args []string) error {
 		ready(roleServing)
 	}
 	volumes := func() (served, lost int, err error) {
-		return countVolumes(p.Targets, func() ([][]string, error) { return fuseoverlay.PodMounts("/proc", *state, repos.MountType) })
+		return countVolumes(p.Targets, p.Unfinished, func() ([][]string, error) { return fuseoverlay.PodMounts("/proc", *state, repos.MountType) })
 	}
 	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, LostServers: lower.LostServers, LostVolumes: lostVolumes(owner.Load, volumes), Spans: spanCounts, Hist: histFigures}).Run(ctx)
 	wire, err := wireCSITakeover(ctx, csiTakeoverEnv{
@@ -395,7 +395,8 @@ func runMount(ctx context.Context, args []string) error {
 	if proof != nil {
 		iopts.peer, iopts.exited, iopts.gone = proof.PID, proof.Exited, proof.Gone
 	}
-	defer v.Close()
+	closeVFS := v.Close
+	defer func() { closeVFS() }()
 	defer proof.Close()
 	pctx, stopPromote := context.WithCancel(ctx)
 	var promoting sync.WaitGroup
@@ -457,7 +458,10 @@ func runMount(ctx context.Context, args []string) error {
 		srv, err := v.MountFUSE(ctx, *mnt, lower.MountOpts{DefaultPermission: true})
 		if err != nil {
 			if srv != nil {
-				_ = srv.Unmount()
+				if uerr := srv.Unmount(); uerr != nil {
+					// The server can still use the file system. It ends with the process.
+					closeVFS, err = func() {}, errors.Join(err, uerr)
+				}
 			}
 			_ = ln.Close()
 			return fmt.Errorf("mount: %w", err)

@@ -11,8 +11,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hanwen/go-fuse/v2/fuse"
-
 	"go.majorcontext.com/motte/internal/layerrow"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/eintr"
@@ -45,8 +43,12 @@ type mounter interface {
 type lowerLayer interface {
 	mount(ctx context.Context, dir string) error
 	// unmount shares by among the lowers of one volume (lower.Intree.UnmountUnused), and detaches a mount that stays busy,
-	// so the caller has shown that nothing uses it. An error leaves the lower to a retry.
+	// so the caller has shown that nothing uses it. lower.ErrServerRuns means that the mount is gone. After any other error
+	// the mount can still be there, and a retry goes on.
 	unmount(by time.Time) error
+	// waitEnd returns when the server ended, after an unmount that failed. It never unmounts, because the path can have a
+	// new mount.
+	waitEnd()
 	// lost reports whether the server ended while the mount was in use.
 	lost() bool
 	close()
@@ -139,14 +141,19 @@ func CheckHostPID(readlink func(string) (string, error)) error {
 
 type fuseLower struct {
 	v      *lower.VFS
-	srv    *fuse.Server
+	srv    fuseServer
 	intree bool
 	in     intreeMount
 	tel    tel.Telemetry
 	log    string
-	dir    string
+	remove func() error
 	dead   atomic.Bool
+	gone   bool
 }
+
+type fuseServer interface{ Served() <-chan struct{} }
+
+var _ fuseServer = (*lower.Server)(nil)
 
 func (l *fuseLower) lost() bool { return l.dead.Load() }
 
@@ -155,31 +162,72 @@ func (l *fuseLower) mount(ctx context.Context, dir string) error {
 		return l.mountIntree(ctx, dir)
 	}
 	srv, err := l.v.MountFUSE(ctx, dir, lower.MountOpts{DefaultPermission: true, DirectMount: true})
-	if err != nil {
-		if srv != nil {
-			_ = srv.Unmount()
-		}
-		return err
-	}
-	l.srv, l.dir = srv, dir
-	return nil
-}
-
-func (l *fuseLower) unmount(by time.Time) error {
-	if l.in != nil {
-		return l.in.UnmountUnused(by)
-	}
-	err := l.srv.Unmount()
-	if err != nil && (osMounter{}).unmount(l.dir, syscall.MNT_DETACH) == nil {
-		return nil
+	if srv != nil {
+		l.srv, l.remove = srv, func() error { return umountOrDetach(osMounter{}, dir) }
 	}
 	return err
 }
 
-func (l *fuseLower) close() {
-	if l.log != "" {
-		_ = os.Remove(l.log)
+func (l *fuseLower) unmount(by time.Time) error {
+	if l.in != nil {
+		err := l.in.UnmountUnused(by)
+		if errors.Is(err, lower.ErrServerRuns) {
+			l.gone = true
+			// The log goes while its owner still holds the lock, so a new mount can have the name.
+			l.removeLog()
+		}
+		return err
 	}
+	if l.srv == nil {
+		return nil
+	}
+	if err := l.remove(); err != nil {
+		return err
+	}
+	l.remove = func() error { return nil }
+	t := time.NewTimer(time.Until(endBy(by)))
+	defer t.Stop()
+	select {
+	case <-l.srv.Served():
+		return nil
+	case <-t.C:
+	}
+	select {
+	case <-l.srv.Served():
+		return nil
+	default:
+		return lower.ErrServerRuns
+	}
+}
+
+func (l *fuseLower) waitEnd() {
+	if l.in == nil {
+		<-l.srv.Served()
+		return
+	}
+	if !l.gone {
+		_ = l.in.Wait()
+		return
+	}
+	for l.in.UnmountUnused(time.Now()) != nil {
+		time.Sleep(retainedRetry)
+	}
+}
+
+func (l *fuseLower) removeLog() {
+	if l.log == "" {
+		return
+	}
+	if err := os.Remove(l.log); err == nil || errors.Is(err, os.ErrNotExist) {
+		l.log = ""
+	}
+}
+
+// endBy is the time at which an unmount gives up: the servers share the wait until by and the drain after it.
+func endBy(by time.Time) time.Time { return by.Add(lower.UnmountDrain) }
+
+func (l *fuseLower) close() {
+	l.removeLog()
 	l.v.Close()
 }
 

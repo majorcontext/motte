@@ -40,7 +40,7 @@ func TestASharedLayerThatDidNotEndTakesNoNewVolume(t *testing.T) {
 	must(t, err)
 	tree, err := gitpack.ParseSHA(layerTree)
 	must(t, err)
-	e := layerEnv{base: fakeLower{f, "lower."}, o: o}
+	e := layerEnv{base: fakeLower{f, "lower.", nil}, o: o, by: cleanupLimit()}
 	first, err := p.shared.acquire(t.Context(), f, e, tree)
 	must(t, err)
 	stuck, gone := true, false
@@ -84,13 +84,13 @@ func TestASharedLayerThatHangsHoldsNoOtherLayer(t *testing.T) {
 	must(t, err)
 	tree, err := gitpack.ParseSHA(layerTree)
 	must(t, err)
-	e := layerEnv{base: fakeLower{f, "lower."}, o: o}
+	e := layerEnv{base: fakeLower{f, "lower.", nil}, o: o, by: cleanupLimit()}
 	first, err := p.shared.acquire(t.Context(), f, e, tree)
 	must(t, err)
 	hung := hungLower{first.sh.lower.(fakeLower), make(chan struct{}), make(chan struct{})}
 	first.sh.lower = hung
 	ended := make(chan error, 2)
-	release := func() { ended <- p.shared.release(e.tel, first, time.Now()) }
+	release := func() { ended <- p.shared.release(e.tel, first, time.Now().Add(time.Hour)) }
 	go release()
 	<-hung.entered
 	other := e
@@ -130,7 +130,7 @@ func TestACancelledVolumeLeavesNoSharedMountWithoutAReference(t *testing.T) {
 		must(t, err)
 		tree, err := gitpack.ParseSHA(layerTree)
 		must(t, err)
-		e := layerEnv{base: fakeLower{f, "lower."}, o: o}
+		e := layerEnv{base: fakeLower{f, "lower.", nil}, o: o, by: cleanupLimit()}
 		first, err := p.shared.acquire(t.Context(), f, e, tree)
 		must(t, err)
 		ctx, cancel := context.WithCancel(t.Context())

@@ -27,6 +27,7 @@ func TestTheStatusIsOneLineAboutThePluginOfThisContainer(t *testing.T) {
 	at := func(vols ...[]string) func() ([][]string, error) {
 		return func() ([][]string, error) { return vols, nil }
 	}
+	left := func() []string { return []string{"/vol/left"} }
 	noTable := func() ([][]string, error) { return nil, errors.New("no mountinfo") }
 	ask := func(name, file string, status func() map[string]string) (string, error) {
 		sock := filepath.Join(dir, name+".sock")
@@ -44,7 +45,7 @@ func TestTheStatusIsOneLineAboutThePluginOfThisContainer(t *testing.T) {
 	}
 	plugin := func(mounts func() ([][]string, error)) func() map[string]string {
 		return func() map[string]string {
-			return pluginStatus(takeoverReady, func() (int, int, error) { return countVolumes(targets, mounts) })
+			return pluginStatus(takeoverReady, func() (int, int, error) { return countVolumes(targets, left, mounts) })
 		}
 	}
 	other := func() map[string]string { return map[string]string{statusPID: "1", statusTakeover: takeoverReady} }
@@ -55,7 +56,7 @@ func TestTheStatusIsOneLineAboutThePluginOfThisContainer(t *testing.T) {
 	}{
 		"starting": {filepath.Join(dir, "absent"), other, "v1 role=starting takeover=none served=0 lost=unknown"},
 		"standby":  {readyFile(t, pid+" standby"), other, "v1 role=standby takeover=none served=0 lost=unknown"},
-		"serving":  {readyFile(t, pid+" serving"), plugin(at([]string{"/a"}, []string{"/bind", "/served"}, []string{"/broken"})), "v1 role=serving takeover=ready served=1 lost=2"},
+		"serving":  {readyFile(t, pid+" serving"), plugin(at([]string{"/a"}, []string{"/bind", "/served"}, []string{"/broken"})), "v1 role=serving takeover=ready served=1 lost=3"},
 		"publish":  {readyFile(t, pid+" serving"), plugin(at([]string{"/served"}, []string{"/new"})), "v1 role=serving takeover=ready served=unknown lost=unknown"},
 		"unknown":  {readyFile(t, pid+" serving"), plugin(noTable), "v1 role=serving takeover=ready served=unknown lost=unknown"},
 		"other":    {readyFile(t, pid+" serving"), other, ""},

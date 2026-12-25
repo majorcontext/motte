@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -55,6 +56,18 @@ func (lm *layerMount) release(m mounter, s *sharedMounts, tl tel.Telemetry, by t
 	return nil
 }
 
+// abandon is release for a publish that failed. A bind that stays holds its file system, not the entry of the shared layer.
+func (lm *layerMount) abandon(m mounter, s *sharedMounts, tl tel.Telemetry, by time.Time) {
+	err := lm.release(m, s, tl, by)
+	if err != nil && lm.mounted {
+		lm.mounted = false
+		err = errors.Join(err, lm.release(m, s, tl, by))
+	}
+	if err != nil {
+		tl.LogError(context.Background(), "undo of a layer mount", err)
+	}
+}
+
 type layerEnv struct {
 	cfg   lower.Config
 	base  lowerLayer
@@ -64,6 +77,12 @@ type layerEnv struct {
 	tel   tel.Telemetry
 	packs func(ctl.LayerPacker)
 	set   *sharedMounts
+	// by is the limit that every cleanup of one publish shares. It begins with the first cleanup.
+	by func() time.Time
+}
+
+func cleanupLimit() func() time.Time {
+	return sync.OnceValue(func() time.Time { return time.Now().Add(lower.UnmountWait) })
 }
 
 // want is one layer to mount. A want with base set mounts the tree of base as a starting point for key.
@@ -88,11 +107,8 @@ func mountLayers(ctx context.Context, m mounter, e layerEnv) ([]*layerMount, err
 	var out []*layerMount
 	var mounted []want
 	fail := func(err error) ([]*layerMount, error) {
-		by := time.Now().Add(lower.UnmountWait)
 		for _, lm := range slices.Backward(out) {
-			if rerr := lm.release(m, e.set, e.tel, by); rerr != nil {
-				e.tel.LogError(ctx, "undo of a layer mount", rerr)
-			}
+			lm.abandon(m, e.set, e.tel, e.by())
 		}
 		return nil, err
 	}
@@ -252,9 +268,7 @@ func mountTree(ctx context.Context, m mounter, e layerEnv, i int, id string) (*l
 	}
 	lm := &layerMount{ref: ref, dir: e.o.layerDir(i), tree: tree.String()}
 	undo := func(err error) (*layerMount, error) {
-		if rerr := lm.release(m, e.set, e.tel, time.Now().Add(lower.UnmountWait)); rerr != nil {
-			e.tel.LogError(ctx, "undo of a layer bind", rerr)
-		}
+		lm.abandon(m, e.set, e.tel, e.by())
 		return nil, err
 	}
 	if err := os.Mkdir(lm.dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
