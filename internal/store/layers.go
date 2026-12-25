@@ -356,61 +356,135 @@ func (s *Service) warmLayer(ctx context.Context, h *layerH, l *dirLayer) error {
 // warmChunk blocks.
 const runGapBlocks = 8
 
-// readRuns reads the blocks of need that the layer cache lacks in runs of near blocks, before a lookup of many names
-// asks for them one window at a time. Each run takes three times its length of the read budget before its read.
-func (s *Service) readRuns(ctx context.Context, key, ckey string, need []int, span func(i int) (int64, int64), keep func(i int, b []byte) ([]byte, error)) error {
+// blockRun is a run of near blocks that one request reads. ok is set before done closes.
+type blockRun struct {
+	blocks []int
+	done   chan struct{}
+	ok     bool
+}
+
+// runKey keeps the reads of builds apart: a request that joined one would wait behind the read share of builds.
+type runKey struct {
+	blockKey
+	build bool
+}
+
+// claimRuns returns the blocks of need that no cache holds and nobody reads, as runs that the caller must read and end,
+// and the runs of others that hold the rest. A reader fills the cache before it ends its run, so the look at the cache
+// under the lock misses no block that was just read. One missing block is no run: block reads it.
+func (s *Service) claimRuns(ckey string, build bool, need []int) (mine, others []*blockRun) {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
 	var missing []int
 	for _, b := range need {
-		if _, ok := s.cachedBlock(blockKey{ckey, b}); !ok {
+		k := blockKey{ckey, b}
+		if _, ok := s.cachedBlock(k); ok {
+			continue
+		}
+		if r := s.runs[runKey{k, build}]; r == nil {
 			missing = append(missing, b)
+		} else if !slices.Contains(others, r) {
+			others = append(others, r)
 		}
 	}
 	if len(missing) < 2 {
-		return nil
+		return nil, others
 	}
-	st := statsFrom(ctx)
-	g, ctx := errgroup.WithContext(ctx)
-	g.SetLimit(readWorkers)
-	for start := 0; start < len(missing) && ctx.Err() == nil; {
+	for start := 0; start < len(missing); {
 		end := start + 1
 		for end < len(missing) && missing[end]-missing[end-1]-1 <= s.runGap && missing[end]-missing[start] < s.warmChunk {
 			end++
 		}
-		run := missing[start:end]
-		start = end
-		g.Go(func() error {
-			off, _ := span(run[0])
-			lastOff, lastN := span(run[len(run)-1])
-			n := lastOff + lastN - off
-			release, err := s.admitRead(ctx, readBudgetFactor*n)
-			if err != nil {
-				return err
-			}
-			defer release()
-			c, cancel := context.WithTimeout(ctx, blockTimeout)
-			defer cancel()
-			b, err := s.st.GetRange(c, key, off, n)
-			if err != nil {
-				return mapNotFound(err)
-			}
-			if int64(len(b)) != n {
-				return midx.ErrCorrupt
-			}
-			s.idxBytes.Add(n)
-			s.imisses.Add(int64(len(run)))
-			st.indexRead(n)
-			for _, i := range run {
-				bo, bn := span(i)
-				v, err := keep(i, bytes.Clone(b[bo-off:bo-off+bn]))
-				if err != nil {
-					return err
-				}
-				s.blockCache(ctx).put(blockKey{ckey, i}, v, cap(v))
-			}
-			return nil
-		})
+		r := &blockRun{blocks: missing[start:end], done: make(chan struct{})}
+		for _, b := range r.blocks {
+			s.runs[runKey{blockKey{ckey, b}, build}] = r
+		}
+		mine, start = append(mine, r), end
 	}
-	return g.Wait()
+	return mine, others
+}
+
+func (s *Service) endRun(ckey string, build bool, r *blockRun, ok bool) {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	for _, b := range r.blocks {
+		delete(s.runs, runKey{blockKey{ckey, b}, build})
+	}
+	r.ok = ok
+	close(r.done)
+}
+
+// readRuns reads the blocks of need that the layer cache lacks in runs of near blocks, before a lookup of many names
+// asks for them one window at a time. Each run takes three times its length of the read budget before its read. Requests
+// that miss a block together share its read. When the reader of a run fails or leaves, the ones that wait read it.
+func (s *Service) readRuns(ctx context.Context, key, ckey string, need []int, span func(i int) (int64, int64), keep func(i int, b []byte) ([]byte, error)) error {
+	build := ctx.Value(historyReadsKey{}) != nil
+	cached := func(b int) bool { _, ok := s.cachedBlock(blockKey{ckey, b}); return ok }
+	if need = slices.DeleteFunc(slices.Clone(need), cached); len(need) == 0 {
+		return nil
+	}
+	for again := true; again; {
+		again = false
+		mine, others := s.claimRuns(ckey, build, need)
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(readWorkers)
+		for _, r := range mine {
+			g.Go(func() (err error) {
+				ok := false
+				defer func() { s.endRun(ckey, build, r, ok) }()
+				err = s.readRun(gctx, key, ckey, r.blocks, span, keep)
+				ok = err == nil
+				return err
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return err
+		}
+		for _, r := range others {
+			select {
+			case <-r.done:
+				again = again || !r.ok
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) readRun(ctx context.Context, key, ckey string, run []int, span func(i int) (int64, int64), keep func(i int, b []byte) ([]byte, error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	off, _ := span(run[0])
+	lastOff, lastN := span(run[len(run)-1])
+	n := lastOff + lastN - off
+	release, err := s.admitRead(ctx, readBudgetFactor*n)
+	if err != nil {
+		return err
+	}
+	defer release()
+	c, cancel := context.WithTimeout(ctx, blockTimeout)
+	defer cancel()
+	b, err := s.st.GetRange(c, key, off, n)
+	if err != nil {
+		return mapNotFound(err)
+	}
+	if int64(len(b)) != n {
+		return midx.ErrCorrupt
+	}
+	s.idxBytes.Add(n)
+	s.imisses.Add(int64(len(run)))
+	statsFrom(ctx).indexRead(n)
+	for _, i := range run {
+		bo, bn := span(i)
+		v, err := keep(i, bytes.Clone(b[bo-off:bo-off+bn]))
+		if err != nil {
+			return err
+		}
+		s.blockCache(ctx).put(blockKey{ckey, i}, v, cap(v))
+	}
+	return nil
 }
 
 // readIndexRuns reads a warm layer below warmMax whole, as block does on a miss: the blocks that it would read here
