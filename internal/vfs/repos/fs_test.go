@@ -262,6 +262,60 @@ func TestOneAttachRunsForManyLookups(t *testing.T) {
 	}
 }
 
+// Catches a file system without a volume that still asks the control plane, or that takes the attached trees from a reader.
+func TestAStoppedFileSystemServesItsTreesAndAsksForNoOther(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, time.Minute, map[string]map[string]string{"acme/widgets": {"a": "A"}, "acme/gadgets": {"b": "B"}})
+	h.ready("acme/widgets")
+	h.ready("acme/gadgets")
+	owner := h.wantLookup(1, "acme", 0)
+	tree := h.wantLookup(owner, "widgets", 0)
+	h.fs.Stop()
+	h.wantLookup(tree, "a", 0)
+	if _, errno, _ := h.lookup(owner, "gadgets"); errno == 0 || h.att.Calls("acme/gadgets") != 0 {
+		t.Fatalf("a new name answered %v after %d attaches", errno, h.att.Calls("acme/gadgets"))
+	}
+}
+
+// tickerHook is a clock that calls hook when a VFS starts its statistics, which is the last step of its opening.
+type tickerHook struct {
+	quartz.Clock
+	hook func()
+}
+
+func (c tickerHook) TickerFunc(ctx context.Context, d time.Duration, f func() error, tags ...string) quartz.Waiter {
+	c.hook()
+	return c.Clock.TickerFunc(ctx, d, f, tags...)
+}
+
+// Catches a tree that shows after the volume ended, because its attach was in its last step.
+func TestAnAttachThatEndsAfterTheStopShowsNoTree(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, time.Minute, map[string]map[string]string{"acme/widgets": {"a": "A"}})
+	h.ready("acme/widgets")
+	open := h.cfg.Open
+	h.cfg.Open = func(ctx context.Context, c grant.Claims) (lower.Config, error) {
+		cfg, err := open(ctx, c)
+		cfg.Clock = tickerHook{h.clk, func() { h.fs.Stop() }}
+		return cfg, err
+	}
+	h.fs = repos.New(h.cfg)
+	h.raw = fs.NewNodeFS(h.fs.Root(), &fs.Options{})
+	h.raw.Init(&fuse.Server{})
+	owner := h.wantLookup(1, "acme", 0)
+	for range 2 {
+		if _, errno, _ := h.lookup(owner, "widgets"); errno == 0 {
+			t.Fatal("a stopped file system shows a new tree")
+		}
+		if err := h.fs.Settle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if h.opened["acme/widgets"] != 1 {
+		t.Fatalf("%d opens", h.opened["acme/widgets"])
+	}
+}
+
 func TestAnAttachThatOutlastsTheBudgetAnswersAgainLaterAndIsNotRestarted(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, 10*time.Second, map[string]map[string]string{"acme/big": {"a": "A"}})

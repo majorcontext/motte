@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -63,6 +64,10 @@ func (m *Mount) Lost() bool { return m.lost.Load() }
 func (m *Mount) Abandon() error { return m.in.Abandon() }
 
 func (m *Mount) Unmount() error { return m.in.Unmount() }
+
+func (m *Mount) UnmountUnused(by time.Time) error { return m.in.UnmountUnused(by) }
+
+func (m *Mount) WaitEnd() { m.in.WaitEnd() }
 
 // Settle returns when no attach asks the control plane or opens a repository, or with an error when ctx ends.
 func (m *Mount) Settle(ctx context.Context) error { return m.f.settle(ctx) }

@@ -13,7 +13,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/nodeid"
 )
 
-type runningIntree struct{ intreeMount }
+type runningIntree struct{ fuseServer }
 
 func (runningIntree) UnmountUnused(time.Time) error { return lower.ErrServerRuns }
 
@@ -24,7 +24,7 @@ func TestTheNodeLogNameIsFreeWhileTheOldServerRuns(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lower.nodes")
 	old, err := nodeid.CreateFileLog(path, nodeid.Header{})
 	must(t, err)
-	l := &fuseLower{in: runningIntree{}, log: path}
+	l := &fuseLower{srv: runningIntree{}, log: path}
 	if err := l.unmount(time.Now()); !errors.Is(err, lower.ErrServerRuns) {
 		t.Fatal(err)
 	}

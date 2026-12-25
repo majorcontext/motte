@@ -3,6 +3,8 @@
 package linux_test
 
 import (
+	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,17 +15,20 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc"
 
 	"go.majorcontext.com/motte/attach"
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
 	"go.majorcontext.com/motte/signing"
 	"go.majorcontext.com/motte/volume"
+	"go.majorcontext.com/tools/testcount"
 )
 
 // reposDirFiles entries do not fit in one answer of the kernel to a small read of the directory.
@@ -145,4 +150,51 @@ func (h *reposHold) close() error {
 		return fmt.Errorf("the open directory listed %d names, %d of them distinct, want %d", len(names), n, reposDirFiles)
 	}
 	return errors.Join(h.small.Close(), h.big.Close(), h.dir.Close(), os.Chdir("/"))
+}
+
+// privateCopy starts a process whose mount namespace has a private copy of every mount of the node, as an agent on a node
+// can have, so an unmount on the node does not reach it. It ends with end or with the test.
+func (r *csiRig) privateCopy(t *testing.T, mounted string) (end func()) {
+	t.Helper()
+	holder := testcount.Command(t, "nsenter", "--mount=/proc/"+r.ns+"/ns/mnt", "unshare", "--mount", "--propagation", "private",
+		"sh", "-ec", `grep -q " $1 " /proc/self/mountinfo; echo ready; exec sleep 3600`, "copy", mounted)
+	out, err := holder.StdoutPipe()
+	mustf(t, err, "the output of the copy")
+	mustf(t, holder.Start(), "start the copy")
+	end = sync.OnceFunc(func() { _ = holder.Process.Kill(); _ = holder.Wait() })
+	t.Cleanup(end)
+	line, err := bufio.NewReader(out).ReadString('\n')
+	mustf(t, err, "the copy has no mount at %s: %q", mounted, line)
+	return end
+}
+
+// Catches an unpublish of a repos volume that waits without a limit for a mount namespace that keeps a copy of the mount,
+// that says nothing about it, or that forgets the server that runs on.
+func TestAnUnpublishOfAReposVolumeEndsWhileAnotherNamespaceHasItsMount(t *testing.T) {
+	t.Parallel()
+	for name, args := range map[string][]string{"in-tree": {"-fuse-intree", "-takeover"}, "go-fuse": nil} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, bin := newCSIRig(t), newVFSD(t)
+			plane := r.attachPlane(t, r.controlPlane(t))
+			d := r.start(t, "the plugin", bin, append(args, "-attach-key-file", plane.keyFile)...)
+			node, target := r.node(t), filepath.Join(r.dir, "pod", "repos")
+			_, err := node.NodeGetInfo(rpcCtx(t), &csi.NodeGetInfoRequest{}, grpc.WaitForReady(true))
+			mustf(t, err, "the plugin does not answer\n%s", d.dump())
+			mustf(t, os.MkdirAll(filepath.Dir(target), 0o700), "pod dir")
+			mustf(t, publishRepos(t, node, plane, "vr", target, podUID), "publish\n%s", d.dump())
+			end := r.privateCopy(t, target)
+			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+			defer cancel()
+			_, err = node.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: "vr", TargetPath: target})
+			mustf(t, err, "the unpublish\n%s", d.dump())
+			if line := d.mustLog(t, "something else kept the file system of a repos volume after its unmount"); !strings.Contains(line, target+" (pid ") {
+				t.Fatalf("the log names no holder: %s", line)
+			}
+			end()
+			if args == nil {
+				d.mustLog(t, "a FUSE server ended late after the unmount of its volume")
+			}
+		})
+	}
 }

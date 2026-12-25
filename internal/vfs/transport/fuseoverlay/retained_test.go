@@ -128,7 +128,7 @@ func TestASharedLayerThatFailsToOpenIsKeptUntilItsUnmountWorks(t *testing.T) {
 		f.mu.Lock()
 		clear(f.fail)
 		f.mu.Unlock()
-		time.Sleep(retainedRetry)
+		time.Sleep(lower.UnmountRetry)
 		synctest.Wait()
 		if left := p.Retained(); len(left) != 0 || len(p.shared.m) != 0 {
 			t.Fatalf("no retry of its own: %q", left)

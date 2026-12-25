@@ -95,6 +95,37 @@ func PodMounts(proc, state, reposType string) ([][]string, error) {
 	return out, nil
 }
 
+// Holders notes the file system of the mount at target and returns a scan for the mounts of it in the other mount
+// namespaces, each as its path, one process of the namespace and the namespace. The unmount of target comes between the
+// two. The answer is for a log and not for a decision: it finds no process that has only an open file, the kernel can give
+// the device number to a new file system of the same type, and with an error the list can miss a mount.
+func Holders(proc, target string) func() ([]string, error) {
+	var held mountEntry
+	text, err := os.ReadFile(filepath.Join(proc, "self", "mountinfo"))
+	if err == nil {
+		var es []mountEntry
+		es, err = parseMountinfo(string(text))
+		for _, e := range es {
+			if e.Mountpoint == target {
+				held = e
+			}
+		}
+	}
+	return func() ([]string, error) {
+		if err != nil || held.Dev == "" {
+			return nil, err
+		}
+		all, err := readMounts(proc, os.ReadFile)
+		var out []string
+		for _, e := range all {
+			if e.PID != 0 && e.Dev == held.Dev && e.FSType == held.FSType {
+				out = append(out, fmt.Sprintf("%s (pid %d, mount namespace %s)", e.Mountpoint, e.PID, e.NS))
+			}
+		}
+		return out, err
+	}
+}
+
 // unescapeMount decodes the octal escapes (\040 for a space) of a mountinfo field.
 func unescapeMount(s string) string {
 	if !strings.Contains(s, `\`) {
@@ -122,6 +153,15 @@ func unescapeMount(s string) string {
 func hostMounts(proc string) ([]mountEntry, error) { return scanMounts(proc, os.ReadFile) }
 
 func scanMounts(proc string, read func(string) ([]byte, error)) ([]mountEntry, error) {
+	out, err := readMounts(proc, read)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// readMounts is scanMounts that goes on after a namespace that it cannot read, and returns the rest with the errors.
+func readMounts(proc string, read func(string) ([]byte, error)) ([]mountEntry, error) {
 	selfNS, _ := os.Readlink(filepath.Join(proc, "self", "ns", "mnt"))
 	text, err := os.ReadFile(filepath.Join(proc, "self", "mountinfo"))
 	if err != nil {
@@ -132,6 +172,7 @@ func scanMounts(proc string, read func(string) ([]byte, error)) ([]mountEntry, e
 		return nil, err
 	}
 	var order []string
+	var missed []error
 	pidsOf := map[string][]string{}
 	dirs, _ := filepath.Glob(filepath.Join(proc, "[0-9]*"))
 	for _, dir := range dirs {
@@ -140,7 +181,8 @@ func scanMounts(proc string, read func(string) ([]byte, error)) ([]mountEntry, e
 			continue
 		}
 		if err != nil {
-			return nil, err
+			missed = append(missed, err)
+			continue
 		}
 		if ns == selfNS {
 			continue
@@ -153,11 +195,11 @@ func scanMounts(proc string, read func(string) ([]byte, error)) ([]mountEntry, e
 	for _, ns := range order {
 		es, err := readNamespace(ns, pidsOf[ns], read)
 		if err != nil {
-			return nil, err
+			missed = append(missed, fmt.Errorf("mount namespace %s: %w", ns, err))
 		}
 		out = append(out, es...)
 	}
-	return out, nil
+	return out, errors.Join(missed...)
 }
 
 // readNamespace reads the mountinfo of the first of dirs that still exists. The kernel answers EINVAL to a read of

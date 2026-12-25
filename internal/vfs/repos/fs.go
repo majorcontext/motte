@@ -105,12 +105,18 @@ func New(cfg Config) *FS {
 // Root is the root node of the file system.
 func (f *FS) Root() fs.InodeEmbedder { return &rootNode{f: f} }
 
-// Close ends the attaches that run, and closes the trees that they opened. It returns when they stopped.
-func (f *FS) Close() {
+// Stop cancels the attaches that run and refuses new ones, so no other tree shows. It does not wait for them. The trees
+// that are open serve on until Close; one that Adopt took over and that no request opened yet stays closed.
+func (f *FS) Stop() {
 	f.mu.Lock()
 	f.closed = true
 	f.mu.Unlock()
 	f.cancel()
+}
+
+// Close is Stop, and closes the trees that the attaches opened. It returns when the attaches stopped.
+func (f *FS) Close() {
+	f.Stop()
 	f.wg.Wait()
 	f.mu.Lock()
 	trees := f.trees
@@ -384,9 +390,17 @@ func (f *FS) run(name string, e *entry) {
 				return
 			}
 			f.mu.Lock()
-			f.trees = append(f.trees, t)
-			t.number, e.tree = uint64(len(f.trees)), t
+			stopped := f.closed
+			if !stopped {
+				f.trees = append(f.trees, t)
+				t.number, e.tree = uint64(len(f.trees)), t
+			}
 			f.mu.Unlock()
+			if stopped {
+				t.close()
+				finish(syscall.EIO, "")
+				return
+			}
 			finish(0, attach.Ready)
 			return
 		}

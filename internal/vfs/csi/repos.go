@@ -120,21 +120,31 @@ func (p *NodePlugin) mountRepos(ctx context.Context, req *csi.NodePublishVolumeR
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	f := repos.New(p.reposFS(req.VolumeId, rv, pod, tel))
-	var srv reposServer
+	m := &reposMount{fs: f, pod: pod}
 	var err error
 	if p.Intree {
-		srv, err = mountReposIntree(ctx, f, req.TargetPath)
+		m.srv, err = mountReposIntree(ctx, f, req.TargetPath)
+	} else if srv, merr := f.Mount(req.TargetPath, true); srv != nil {
+		m.srv, err = srv, merr
 	} else {
-		srv, err = f.Mount(req.TargetPath, true)
+		err = merr
 	}
-	if err != nil {
+	if err == nil {
+		return m, nil
+	}
+	if m.srv == nil {
 		f.Close()
-		return nil, status.Errorf(codes.Internal, "mount: %v", err)
+	} else if uerr := p.endRepos(req.TargetPath, tel, m); uerr != nil {
+		f.Stop()
+		p.retained.Close(req.TargetPath, tel, uerr, m.srv.WaitEnd, f.Close)
 	}
-	return &reposMount{fs: f, srv: srv, pod: pod}, nil
+	return nil, status.Errorf(codes.Internal, "mount: %v", err)
 }
 
-type reposServer interface{ Unmount() error }
+type reposServer interface {
+	UnmountUnused(by time.Time) error
+	WaitEnd()
+}
 
 func (p *NodePlugin) reposTelemetry(id string, rv volattr.Repos) telemetry.Telemetry {
 	return telemetry.Telemetry{Logger: p.Logger, SlowOp: p.SlowOp, StatsEvery: p.StatsEvery,
@@ -185,12 +195,37 @@ func (p *NodePlugin) reposConfig(ctx context.Context, st store.Store, c grant.Cl
 
 func (p *NodePlugin) unpublishRepos(vol *volume, req *csi.NodeUnpublishVolumeRequest) error {
 	m := vol.repos
-	if err := m.srv.Unmount(); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOENT) {
+	if err := p.endRepos(req.TargetPath, vol.tel, m); err != nil {
 		return status.Errorf(codes.Unavailable, "unmount %s: %v", req.TargetPath, err)
 	}
-	m.fs.Close()
 	p.mu.Lock()
 	delete(p.reposPods, m.pod)
 	p.mu.Unlock()
+	return nil
+}
+
+// endRepos takes the mount away and waits for its server for a limited time. The file system is read-only, so nothing is
+// lost when another holder keeps it: the server then runs on in p.retained, or answers ENOTCONN, and no volume waits.
+func (p *NodePlugin) endRepos(target string, tl telemetry.Telemetry, m *reposMount) error {
+	holders := func() ([]string, error) { return nil, nil }
+	if p.Holders != nil {
+		holders = p.Holders(target)
+	}
+	by := time.Now().Add(lower.UnmountWait)
+	err := m.srv.UnmountUnused(by)
+	if err != nil && !errors.Is(err, lower.ErrServerRuns) {
+		return err
+	}
+	if !time.Now().Before(by) {
+		// The scan reads every process of the node, so the volume does not wait for it, and only one runs at a time.
+		go func() {
+			p.scans.Lock()
+			defer p.scans.Unlock()
+			found, serr := holders()
+			tl.Log().Warn("something else kept the file system of a repos volume after its unmount", "target", target, "holders", found, "scan_error", serr)
+		}()
+	}
+	m.fs.Stop()
+	p.retained.Close(target, tl, err, m.srv.WaitEnd, m.fs.Close)
 	return nil
 }

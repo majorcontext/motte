@@ -35,6 +35,8 @@ test e2e/linux TestThePluginOfV0761 20
 test e2e/linux TestThreeTakeovers 20
 test e2e/linux TestATakeoverOfTen 20
 test e2e/linux TestAnUnpublishEnds 30
+# The unpublish of a repos volume that another namespace holds takes the 10 s and the 5 s of the limit that it proves.
+test e2e/linux TestAnUnpublishOfAReposVolume 30
 test e2e/linux TestAPausedNew 30
 test e2e/linux TestTwoDaemons 20
 test e2e/linux TestJJPushesThrough 20
@@ -234,7 +236,8 @@ count e2e/macos processes 16
 # The smoke test of a fresh start adds one server and one daemon. Its limit of 20 s is above the 10 s default because the first test of the package that needs motte-vfsd builds it, and the others wait for that one build. The rollback, sweep and shared-directory tests add three servers and seven processes: three daemons, two and two, and the shared-directory test reuses the store of its sibling. The takeover tests add three servers and nine processes: one server for each test, and one build of motte-vfsd shared by the tests, three daemons in each of two tests and two in the third.
 # The test of the push to a home adds four servers, two motte servers and the proxy before each, and 19 processes: one daemon and 18 runs of jj.
 # The tests of the plugin pods add one control plane for each case.
-count e2e/linux servers 25
+# The unpublish of a repos volume that another namespace holds runs once for each FUSE server, each with a control plane.
+count e2e/linux servers 27
 # The test of the published volume adds one server, the control plane of its plugins, and five processes: the holder of the node namespace, three plugins and the workload. The compat run counted 58 processes; the limit leaves the margin of three that the limit had.
 # The plugin tests add five processes: three plugins in one test and two in the other. The CSI cases add the plugins of the held cases, the third starters, the registrars and the clone and the builds of the registrar, motte-vfsd with the tag e2ehook and go: the compat run counted 53.
 # The test of the registrar move adds six: two plugins, the registrar of the old pod twice, the one of the way back, and the standalone one.

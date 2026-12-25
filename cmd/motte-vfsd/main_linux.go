@@ -148,7 +148,8 @@ func runCSI(ctx context.Context, args []string) error {
 	}
 	p := &csi.NodePlugin{
 		DriverName: *driver, NodeID: *node, StateDir: *state, APIURL: *api,
-		Grant: minter.Mint, AllowedNamespaces: allowed, Transport: &fuseoverlay.Transport{Bridge: *bridge, Intree: *intree}, Intree: *intree,
+		Holders: func(target string) func() ([]string, error) { return fuseoverlay.Holders("/proc", target) },
+		Grant:   minter.Mint, AllowedNamespaces: allowed, Transport: &fuseoverlay.Transport{Bridge: *bridge, Intree: *intree}, Intree: *intree,
 		UID: uint32(*uid), GID: uint32(*gid), HTTP: &http.Client{Timeout: 2 * time.Minute}, Logger: logger, CacheBytes: *cacheBytes,
 	}
 	if *attachKey != "" {

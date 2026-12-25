@@ -263,7 +263,8 @@ func (m *Intree) Unmount() error {
 	return m.unmount(m.kernelUnmount, func() error { <-m.run.done; return nil })
 }
 
-// UnmountUnused is Unmount for a caller that has shown that no process uses the file system in any mount namespace: it
+// UnmountUnused is Unmount for a caller that may end the service to every process that still uses the file system, in any
+// mount namespace, because no process does or because it can lose nothing: it
 // detaches a mount that stays busy, and at by it ends the server that another namespace still keeps. Mounts that end together share by and the UnmountDrain after it,
 // so their number multiplies neither. The result is nil only when the server ended. ErrServerRuns means that the mount is gone,
 // and a retry goes on with the server and never unmounts again.
@@ -274,6 +275,18 @@ func (m *Intree) UnmountUnused(by time.Time) error {
 		}
 		return m.cutOff(by.Add(UnmountDrain))
 	})
+}
+
+// WaitEnd returns when the server ended, after an unmount that failed. It never unmounts, because the path can have a new
+// mount.
+func (m *Intree) WaitEnd() {
+	if !m.unmountedByUs() {
+		_ = m.Wait()
+		return
+	}
+	for m.UnmountUnused(time.Now()) != nil {
+		time.Sleep(UnmountRetry)
+	}
 }
 
 func (m *Intree) unmount(gone, end func() error) error {
@@ -319,8 +332,8 @@ func (m *Intree) endsBy(by time.Time) bool {
 // endingGrace is the time for a server that refuses a quiesce because its connection has just ended.
 const endingGrace = 100 * time.Millisecond
 
-// cutOff ends the server of a mount that is gone here while another namespace keeps the file system. Nothing uses the
-// file system any more, so no request is lost. A server whose drain fails serves on, which is an error.
+// cutOff ends the server of a mount that is gone here while another namespace keeps the file system. The caller
+// allowed that a process there gets ENOTCONN. A server whose drain fails serves on, which is an error.
 func (m *Intree) cutOff(by time.Time) error {
 	quiesce := m.quiesce
 	if quiesce == nil {
@@ -358,11 +371,7 @@ func (m *Intree) kernelUnmount() error {
 }
 
 func (m *Intree) detach() error {
-	err := m.kernelUnmount()
-	if err != nil && m.umount2(syscall.MNT_DETACH) == nil {
-		return nil
-	}
-	return err
+	return detach(m.kernelUnmount, func() error { return m.umount2(syscall.MNT_DETACH) })
 }
 
 func (m *Intree) umount2(flags int) error {

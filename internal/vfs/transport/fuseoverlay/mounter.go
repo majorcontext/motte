@@ -43,7 +43,7 @@ type mounter interface {
 type lowerLayer interface {
 	mount(ctx context.Context, dir string) error
 	// unmount shares by among the lowers of one volume (lower.Intree.UnmountUnused), and detaches a mount that stays busy,
-	// so the caller has shown that nothing uses it. lower.ErrServerRuns means that the mount is gone. After any other error
+	// so the caller allows that a process which still uses it loses it. lower.ErrServerRuns means that the mount is gone. After any other error
 	// the mount can still be there, and a retry goes on.
 	unmount(by time.Time) error
 	// waitEnd returns when the server ended, after an unmount that failed. It never unmounts, because the path can have a
@@ -143,15 +143,15 @@ type fuseLower struct {
 	v      *lower.VFS
 	srv    fuseServer
 	intree bool
-	in     intreeMount
 	tel    tel.Telemetry
 	log    string
-	remove func() error
 	dead   atomic.Bool
-	gone   bool
 }
 
-type fuseServer interface{ Served() <-chan struct{} }
+type fuseServer interface {
+	UnmountUnused(by time.Time) error
+	WaitEnd()
+}
 
 var _ fuseServer = (*lower.Server)(nil)
 
@@ -163,56 +163,24 @@ func (l *fuseLower) mount(ctx context.Context, dir string) error {
 	}
 	srv, err := l.v.MountFUSE(ctx, dir, lower.MountOpts{DefaultPermission: true, DirectMount: true})
 	if srv != nil {
-		l.srv, l.remove = srv, func() error { return umountOrDetach(osMounter{}, dir) }
+		l.srv = srv
 	}
 	return err
 }
 
 func (l *fuseLower) unmount(by time.Time) error {
-	if l.in != nil {
-		err := l.in.UnmountUnused(by)
-		if errors.Is(err, lower.ErrServerRuns) {
-			l.gone = true
-			// The log goes while its owner still holds the lock, so a new mount can have the name.
-			l.removeLog()
-		}
-		return err
-	}
 	if l.srv == nil {
 		return nil
 	}
-	if err := l.remove(); err != nil {
-		return err
+	err := l.srv.UnmountUnused(by)
+	if errors.Is(err, lower.ErrServerRuns) {
+		// The log goes while its owner still holds the lock, so a new mount can have the name.
+		l.removeLog()
 	}
-	l.remove = func() error { return nil }
-	t := time.NewTimer(time.Until(endBy(by)))
-	defer t.Stop()
-	select {
-	case <-l.srv.Served():
-		return nil
-	case <-t.C:
-	}
-	select {
-	case <-l.srv.Served():
-		return nil
-	default:
-		return lower.ErrServerRuns
-	}
+	return err
 }
 
-func (l *fuseLower) waitEnd() {
-	if l.in == nil {
-		<-l.srv.Served()
-		return
-	}
-	if !l.gone {
-		_ = l.in.Wait()
-		return
-	}
-	for l.in.UnmountUnused(time.Now()) != nil {
-		time.Sleep(retainedRetry)
-	}
-}
+func (l *fuseLower) waitEnd() { l.srv.WaitEnd() }
 
 func (l *fuseLower) removeLog() {
 	if l.log == "" {

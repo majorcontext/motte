@@ -3,8 +3,10 @@
 package csi
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"net"
 	"os"
@@ -14,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/repos"
@@ -27,6 +31,9 @@ type fakeRepos struct {
 	settleErr, exportErr error
 	mu                   *sync.Mutex
 	shared               *[]string
+	// hang, when set, is the wait of an unmount for the server, which ends with served.
+	hang   func(by time.Time) error
+	served chan struct{}
 }
 
 func (f *fakeRepos) note(s string) error {
@@ -35,7 +42,13 @@ func (f *fakeRepos) note(s string) error {
 	*f.shared = append(*f.shared, s+" "+f.id)
 	return nil
 }
-func (f *fakeRepos) Unmount() error { return f.note("unmount") }
+func (f *fakeRepos) UnmountUnused(by time.Time) error {
+	if f.hang != nil {
+		return errors.Join(f.hang(by), f.note("unmount"))
+	}
+	return f.note("unmount")
+}
+func (f *fakeRepos) WaitEnd()       { <-f.served }
 func (f *fakeRepos) Start()         { _ = f.note("start") }
 func (f *fakeRepos) Abandon() error { return f.note("abandon") }
 func (f *fakeRepos) Settle(context.Context) error {
@@ -132,6 +145,49 @@ func adopter(ev *reposEvents, fail string) adoptReposFunc {
 		}
 		return repos.New(cfg), &fakeRepos{id: "new " + id, mu: &ev.mu, shared: &ev.all}, nil
 	}
+}
+
+// Catches an unpublish of a repos volume that waits for another holder without a limit, says nothing about the holder, or
+// loses the server that runs on.
+func TestAReposVolumeWhoseServerRunsOnEndsAndIsRetained(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p, _ := groupPlugin(t)
+		var log bytes.Buffer
+		p.Logger = slog.New(slog.NewTextHandler(&log, nil))
+		p.Holders = func(target string) func() ([]string, error) {
+			return func() ([]string, error) { return []string{target + " held"}, nil }
+		}
+		ev, served := &reposEvents{}, make(chan struct{})
+		ev.mount(p, "r1", "pod-1")
+		p.vols["r1"].tel.Logger = p.Logger
+		f := p.vols["r1"].repos.srv.(*fakeRepos)
+		f.served, f.hang = served, func(by time.Time) error {
+			time.Sleep(time.Until(by.Add(lower.UnmountDrain)))
+			return lower.ErrServerRuns
+		}
+		start := time.Now()
+		must(t, unpublishVol(p, "r1", "/r1"))
+		if d := time.Since(start); d != lower.UnmountWait+lower.UnmountDrain || len(p.vols)+len(p.reposPods) != 0 {
+			t.Fatalf("the unpublish took %s and left %v %v", d, p.vols, p.reposPods)
+		}
+		synctest.Wait()
+		if !strings.Contains(log.String(), "/r1 held") {
+			t.Fatalf("the log names no holder:\n%s", log.String())
+		}
+		if left := p.Unfinished(); !slices.Equal(left, []string{"/r1"}) {
+			t.Fatalf("unfinished %q", left)
+		}
+		if err := p.brokenVolumes(); err == nil || !strings.Contains(err.Error(), "/r1") {
+			t.Fatalf("a takeover while the server runs: %v", err)
+		}
+		close(served)
+		synctest.Wait()
+		if left := p.Unfinished(); len(left) != 0 {
+			t.Fatalf("unfinished %q after the server ended", left)
+		}
+		must(t, p.brokenVolumes())
+	})
 }
 
 func TestATakeoverCarriesTheReposVolumesWithTheirClaimsAndTheLastPluginUnpublishesThem(t *testing.T) {

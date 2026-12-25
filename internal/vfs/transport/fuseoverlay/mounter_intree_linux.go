@@ -4,14 +4,12 @@ package fuseoverlay
 
 import (
 	"context"
-	"time"
 
 	"go.majorcontext.com/motte/internal/vfs/lower"
 )
 
 type intreeMount interface {
-	UnmountUnused(by time.Time) error
-	Wait() error
+	fuseServer
 	Export(context.Context) (*lower.Exported, error)
 }
 
@@ -23,6 +21,6 @@ func (l *fuseLower) mountIntree(ctx context.Context, dir string) error {
 		return err
 	}
 	in.Watch(l.tel, &l.dead)
-	l.in, l.log = in, log
+	l.srv, l.log = in, log
 	return nil
 }

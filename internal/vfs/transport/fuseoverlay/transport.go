@@ -282,7 +282,7 @@ func (a *attachment) Barrier(context.Context) error {
 
 // Detach unmounts the overlay, checks that no mount namespace still references upper, then releases the FUSE lower.
 // While a reference remains it fails with ErrUnavailable and leaves the lower running. It deletes no file.
-// It succeeds also when a server runs on after its mount is gone: see retainedServers.
+// It succeeds also when a server runs on after its mount is gone: see lower.Retained.
 func (a *attachment) Detach(context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()

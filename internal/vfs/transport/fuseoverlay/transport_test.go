@@ -647,7 +647,7 @@ func TestOverlayUnpublishNeverWalksIntoTheLowerMountPoint(t *testing.T) {
 
 func TestHostMountsFailsClosed(t *testing.T) {
 	t.Parallel()
-	const ovl = "5 1 0:9 / /w rw - overlay overlay rw,upperdir=/u\n"
+	const ovl = "5 1 0:9 / /w rw - overlay overlay rw,upperdir=/u\n6 1 0:9 / /v rw - fuse.x x rw\n"
 	proc := t.TempDir()
 	write := func(pid, ns, mountinfo string) {
 		dir := filepath.Join(proc, pid)
@@ -661,8 +661,17 @@ func TestHostMountsFailsClosed(t *testing.T) {
 	write("10", "mnt:[2]", "")
 	write("11", "mnt:[2]", ovl)
 	es, err := hostMounts(proc)
-	if err != nil || len(es) != 2 || es[1].upperdir() != "/u" || es[1].PID != 11 || es[1].NS != "mnt:[2]" {
+	if err != nil || len(es) != 3 || es[1].upperdir() != "/u" || es[1].PID != 11 || es[1].NS != "mnt:[2]" {
 		t.Fatalf("entries = %+v, err = %v", es, err)
+	}
+	must(t, os.WriteFile(filepath.Join(proc, "self", "mountinfo"), []byte("1 0 0:9 / /here rw - fuse.x x rw\n"), 0o644))
+	scan := Holders(proc, "/here")
+	must(t, os.WriteFile(filepath.Join(proc, "self", "mountinfo"), []byte("1 0 0:1 / / rw - ext4 /dev/x rw\n"), 0o644))
+	if got, err := scan(); err != nil || !slices.Equal(got, []string{"/v (pid 11, mount namespace mnt:[2])"}) {
+		t.Fatalf("holders = %q, %v", got, err)
+	}
+	if got, err := Holders(proc, "/none")(); err != nil || got != nil {
+		t.Fatalf("holders of no mount = %q, %v", got, err)
 	}
 	must(t, os.Remove(filepath.Join(proc, "11", "mountinfo")))
 	if es, err = hostMounts(proc); err != nil || len(es) != 1 {
@@ -672,6 +681,11 @@ func TestHostMountsFailsClosed(t *testing.T) {
 	if _, err = hostMounts(proc); err == nil {
 		t.Fatal("a mountinfo that does not parse must fail the scan")
 	}
+	write("12", "mnt:[3]", "7 1 0:9 / /kept rw - fuse.x x rw\n8 1 0:9 / /reused rw - tmpfs x rw\n")
+	if got, err := scan(); err == nil || !slices.Equal(got, []string{"/kept (pid 12, mount namespace mnt:[3])"}) {
+		t.Fatalf("a scan for holders beside a namespace that does not parse: %q, %v", got, err)
+	}
+	must(t, os.RemoveAll(filepath.Join(proc, "12")))
 	must(t, os.Remove(filepath.Join(proc, "11", "mountinfo")))
 	must(t, os.Mkdir(filepath.Join(proc, "11", "mountinfo"), 0o755))
 	if _, err = hostMounts(proc); err == nil {

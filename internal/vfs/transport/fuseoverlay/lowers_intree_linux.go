@@ -12,14 +12,18 @@ import (
 )
 
 func (l *fuseLower) canExport() error {
-	if l.in == nil || l.v.NodeLogFile() == nil {
+	if _, ok := l.srv.(intreeMount); !ok || l.v.NodeLogFile() == nil {
 		return refuse("the lower is not served by the in-tree server with a node log")
 	}
 	return nil
 }
 
 func (l *fuseLower) export(ctx context.Context) (lowerExport, error) {
-	e, err := l.in.Export(ctx)
+	in, ok := l.srv.(intreeMount)
+	if !ok {
+		return nil, refuse("the lower is not served by the in-tree server")
+	}
+	e, err := in.Export(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +61,7 @@ func (x intreeExport) rollback() error { return x.e.Rollback() }
 
 func (x intreeExport) done() error {
 	err := x.e.Done()
-	x.l.in, x.l.log = nil, ""
+	x.l.srv, x.l.log = nil, ""
 	x.l.close()
 	return err
 }
@@ -69,7 +73,7 @@ func (l *fuseLower) adopt(ctx context.Context, in Lower) (heldLower, error) {
 	if err != nil {
 		return nil, err
 	}
-	l.in, l.log = m, log
+	l.srv, l.log = m, log
 	return heldIntree{l, m}, nil
 }
 

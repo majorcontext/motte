@@ -112,7 +112,7 @@ func (y *layer) release(m mounter, set *sharedMounts, by time.Time) error {
 	if y.host != nil {
 		y.host.Stop()
 	}
-	set.retained.closeLower(y.dir, y.tel, y.lower, running, y.close)
+	set.retained.Close(y.dir, y.tel, running, y.lower.waitEnd, y.close)
 	return nil
 }
 
@@ -131,7 +131,7 @@ func (y *layer) abandon(m mounter, set *sharedMounts, by time.Time) {
 	}
 	y.extra = nil
 	if err := y.release(m, set, by); err != nil {
-		set.retained.closeLower(y.dir, y.tel, y.lower, err, y.close)
+		set.retained.Close(y.dir, y.tel, err, y.lower.waitEnd, y.close)
 	}
 }
 

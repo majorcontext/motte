@@ -17,6 +17,7 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"go.majorcontext.com/motte/internal/vfs/eintr"
 	"go.majorcontext.com/motte/internal/vfs/nodeid"
 	"go.majorcontext.com/motte/internal/vfs/tel"
 )
@@ -133,6 +134,8 @@ func resolveWith(lstat func(string) (os.FileInfo, error), p string) string {
 type Server struct {
 	*fuse.Server
 	served chan struct{}
+	// detach takes the mount away, lazily when it is busy, and does nothing when it is gone.
+	detach func() error
 }
 
 func (s *Server) Unmount() error {
@@ -145,15 +148,63 @@ func (s *Server) Unmount() error {
 
 func (s *Server) Wait() { <-s.served }
 
-// Served is closed when Serve returned.
-func (s *Server) Served() <-chan struct{} { return s.served }
+// UnmountUnused is Unmount for a caller that no use of the file system by another process may hold: it detaches a mount
+// that stays busy, and waits for the server until the UnmountDrain after by. ErrServerRuns means that the mount is gone
+// and that the server serves on until its last user is gone. After a removal that worked, a retry never unmounts by the
+// path again. The caller makes one call at a time.
+func (s *Server) UnmountUnused(by time.Time) error {
+	if err := s.detach(); err != nil {
+		return err
+	}
+	s.detach = func() error { return nil }
+	t := time.NewTimer(time.Until(by.Add(UnmountDrain)))
+	defer t.Stop()
+	select {
+	case <-s.served:
+		return nil
+	case <-t.C:
+	}
+	select {
+	case <-s.served:
+		return nil
+	default:
+		return ErrServerRuns
+	}
+}
 
-func serve(raw fuse.RawFileSystem, mnt string, o *fuse.MountOptions) (*Server, error) {
+// WaitEnd returns when the server ended, after an unmount that failed.
+func (s *Server) WaitEnd() { <-s.served }
+
+// detach takes a mount away with try, and with lazy when it stays. A path that is no mount any more is success, and a lazy
+// unmount after it could take a new mount at the path away.
+func detach(try, lazy func() error) error {
+	gone := func(err error) bool {
+		return err == nil || errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOENT)
+	}
+	err := try()
+	if gone(err) || gone(lazy()) {
+		return nil
+	}
+	return err
+}
+
+func detachMount(mnt string) error {
+	unmount := func(flags int) func() error {
+		return func() error { return eintr.Do(func() error { return syscall.Unmount(mnt, flags) }) }
+	}
+	if err := detach(unmount(0), unmount(syscall.MNT_DETACH)); err != nil {
+		return fmt.Errorf("unmount %s: %w", mnt, err)
+	}
+	return nil
+}
+
+// Serve mounts raw at mnt and serves it. A server that comes with an error needs its unmount.
+func Serve(raw fuse.RawFileSystem, mnt string, o *fuse.MountOptions) (*Server, error) {
 	srv, err := fuse.NewServer(raw, mnt, o)
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{srv, make(chan struct{})}
+	s := &Server{srv, make(chan struct{}), func() error { return detachMount(mnt) }}
 	go func() { defer close(s.served); srv.Serve() }()
 	return s, srv.WaitMount()
 }
@@ -192,13 +243,13 @@ func (v *VFS) mountFUSE(mnt string, o MountOpts) (*Server, error) {
 		opts.Options = append(opts.Options, "ro")
 	}
 	if o.Bridge == BridgeFS {
-		return serve(fs.NewNodeFS(v.Root(), opts), mnt, &opts.MountOptions)
+		return Serve(fs.NewNodeFS(v.Root(), opts), mnt, &opts.MountOptions)
 	}
 	raw, closeLog, err := v.newRaw(ttl)
 	if err != nil {
 		return nil, err
 	}
-	srv, err := serve(raw, mnt, &opts.MountOptions)
+	srv, err := Serve(raw, mnt, &opts.MountOptions)
 	if srv == nil {
 		closeLog()
 	}

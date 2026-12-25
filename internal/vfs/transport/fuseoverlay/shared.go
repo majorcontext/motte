@@ -36,7 +36,7 @@ type sharedMounts struct {
 	mu sync.Mutex
 	m  map[sharedKey]*shared
 
-	retained retainedServers
+	retained lower.Retained
 }
 
 type shared struct {
@@ -155,7 +155,7 @@ func (s *sharedMounts) dropLocked(r *sharedRef) {
 	}
 }
 
-func (sh *shared) open(ctx context.Context, m mounter, e layerEnv, tree gitpack.SHA, r *retainedServers) error {
+func (sh *shared) open(ctx context.Context, m mounter, e layerEnv, tree gitpack.SHA, r *lower.Retained) error {
 	ents, err := m.mounts()
 	if err != nil {
 		return fmt.Errorf("read mountinfo: %w", err)
@@ -190,7 +190,7 @@ func (sh *shared) open(ctx context.Context, m mounter, e layerEnv, tree gitpack.
 
 // teardown returns keep, which hands a server that runs on to r. The caller runs keep when sh no longer counts, so that
 // the server never counts twice.
-func (sh *shared) teardown(by time.Time, r *retainedServers) (keep func(), err error) {
+func (sh *shared) teardown(by time.Time, r *lower.Retained) (keep func(), err error) {
 	keep = func() {}
 	var running error
 	if sh.mounted {
@@ -200,7 +200,7 @@ func (sh *shared) teardown(by time.Time, r *retainedServers) (keep func(), err e
 		sh.mounted = false
 	}
 	if l := sh.lower; l != nil && running != nil {
-		keep = func() { r.closeLower(sh.dir, sh.tel, l, running, l.close) }
+		keep = func() { r.Close(sh.dir, sh.tel, running, l.waitEnd, l.close) }
 	} else if l != nil {
 		l.close()
 	}
@@ -255,7 +255,7 @@ func (s *sharedMounts) keep(sh *shared) {
 		return
 	}
 	sh.retry = true
-	time.AfterFunc(retainedRetry, func() {
+	time.AfterFunc(lower.UnmountRetry, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		sh.retry = false

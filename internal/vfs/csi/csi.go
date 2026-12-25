@@ -32,6 +32,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/ctlhost"
 	"go.majorcontext.com/motte/internal/vfs/eintr"
+	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/sockguard"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	telemetry "go.majorcontext.com/motte/internal/vfs/tel"
@@ -77,6 +78,11 @@ type NodePlugin struct {
 	// takeover starts at SERVING. The caller sets it only after store.CanFollow, and only for a process that asked for a
 	// takeover. Nil makes Serve own the cache at once.
 	Follow *Follow
+	// Holders notes the file system mounted at target and returns a scan for the other mount namespaces that have it,
+	// for the log. Nil names no holder.
+	Holders  func(target string) func() ([]string, error)
+	scans    sync.Mutex
+	retained lower.Retained
 	// Intree serves the mount of a repos volume with the in-tree server, which a takeover needs.
 	Intree bool
 	// Attach lets the plugin serve a repos volume. Nil refuses every repos volume.
@@ -206,9 +212,9 @@ func (p *NodePlugin) Unfinished() []string {
 }
 
 func (p *NodePlugin) unfinished() []string {
-	var out []string
+	out := p.retained.Dirs()
 	if t, ok := p.Transport.(interface{ Retained() []string }); ok {
-		out = t.Retained()
+		out = append(out, t.Retained()...)
 	}
 	for id, v := range p.vols {
 		if v.ready && v.ending() {

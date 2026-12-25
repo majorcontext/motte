@@ -7,6 +7,8 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+
+	"go.majorcontext.com/motte/internal/vfs/lower"
 )
 
 const mountName = "motte-repos"
@@ -15,8 +17,8 @@ const mountName = "motte-repos"
 const MountType = "fuse." + mountName
 
 // Mount mounts the file system read-only at target through the host kernel FUSE. directMount mounts with mount(2),
-// which needs CAP_SYS_ADMIN; otherwise it runs fusermount.
-func (f *FS) Mount(target string, directMount bool) (*fuse.Server, error) {
+// which needs CAP_SYS_ADMIN; otherwise it runs fusermount. A server that comes with an error needs its unmount.
+func (f *FS) Mount(target string, directMount bool) (*lower.Server, error) {
 	entry := ttl
 	opts := &fs.Options{
 		MountOptions: fuse.MountOptions{
@@ -32,5 +34,5 @@ func (f *FS) Mount(target string, directMount bool) (*fuse.Server, error) {
 	} else {
 		opts.Options = append(opts.Options, "ro")
 	}
-	return fs.Mount(target, f.Root(), opts)
+	return lower.Serve(fs.NewNodeFS(f.Root(), opts), target, &opts.MountOptions)
 }
