@@ -220,11 +220,15 @@ func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
 }
 
 func (s *Store) Claim(ctx context.Context, id string, epoch uint64, owner, repo string) (meta.Workspace, error) {
+	return s.ClaimBy(ctx, id, epoch, owner, repo, "")
+}
+
+func (s *Store) ClaimBy(ctx context.Context, id string, epoch uint64, owner, repo, creator string) (meta.Workspace, error) {
 	res, err := s.write(ctx, "claim", Q(`
-		INSERT INTO workspaces (id, repo, owner, epoch, created_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE `+sqlcore.NotDeleted("?2")+`
-		ON CONFLICT (id) DO UPDATE SET epoch = max(workspaces.epoch, excluded.epoch)
+		INSERT INTO workspaces (id, repo, owner, epoch, created_at, creator) SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE `+sqlcore.NotDeleted("?2")+`
+		ON CONFLICT (id) DO UPDATE SET epoch = max(workspaces.epoch, excluded.epoch), creator = `+sqlcore.NextCreator+`
 		WHERE workspaces.deleted_at IS NULL AND workspaces.owner = excluded.owner AND workspaces.repo = excluded.repo
-		RETURNING epoch, op, snapshot`, id, repo, owner, epoch, micros()))
+		RETURNING epoch, op, snapshot`, id, repo, owner, epoch, micros(), creator))
 	if err != nil {
 		return meta.Workspace{}, err
 	}

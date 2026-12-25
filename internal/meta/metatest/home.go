@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ var homeCases = []struct {
 	{"an accepted commit moves only from the commit that the caller read", homedAccepted},
 	{"one of many moves of an accepted commit wins", homedAcceptedRace},
 	{"a deleted repo keeps no accepted commit", homedPurge},
+	{"each home knows the creator of a workspace by a random ID of its own", homeActors},
 }
 
 const homedPath, homedText = "repo_homed", "native:repo_homed"
@@ -244,6 +246,59 @@ func homedAcceptedRace(t *testing.T, s meta.Store) {
 	onlyOneWins(t, race(func(i int) error {
 		return s.MoveHomeRef(ctx, homedText, "main", commitA, fmt.Sprintf("%040x", i+1), nil, nil)
 	}), lost)
+}
+
+func homeActors(t *testing.T, s meta.Store) {
+	claim := func(ws string, epoch uint64, creator string) {
+		t.Helper()
+		_, err := s.ClaimBy(ctx, ws, epoch, "o1", repoText, creator)
+		ok(t, err)
+	}
+	id := func(home, ws string, want meta.HomeActor) string {
+		t.Helper()
+		got, err := s.HomeActorID(ctx, home, ws)
+		ok(t, err)
+		if a, err := s.HomeActor(ctx, got); err != nil || a != want {
+			t.Errorf("%s of %s is %+v, %v, want %+v", got, ws, a, err, want)
+		}
+		return got
+	}
+	ada, bob := meta.HomeActor{Home: "east", Creator: "ada@example.com"}, meta.HomeActor{Home: "east", Creator: "bob@example.com"}
+	claim("ws1", 1, ada.Creator)
+	claim("ws2", 1, ada.Creator)
+	claim("ws3", 1, "")
+	var raced sync.Map
+	ok(t, errors.Join(race(func(int) error {
+		got, err := s.HomeActorID(ctx, "east", "ws1")
+		raced.Store(got, true)
+		return err
+	})...))
+	first := id("east", "ws1", ada)
+	raced.Range(func(got, _ any) bool {
+		if got != first {
+			t.Errorf("a racing call got the ID %v, want %s", got, first)
+		}
+		return true
+	})
+	if again := id("east", "ws2", ada); again != first {
+		t.Errorf("two IDs of one person at one home: %s and %s", first, again)
+	}
+	seen := map[string]bool{first: true}
+	seen[id("west", "ws1", meta.HomeActor{Home: "west", Creator: ada.Creator})] = true
+	seen[id("east", "ws3", meta.HomeActor{Home: "east", Workspace: "ws3"})] = true
+	claim("ws1", 2, "")
+	id("east", "ws1", ada)
+	claim("ws1", 2, bob.Creator)
+	seen[id("east", "ws1", bob)] = true
+	claim("ws1", 1, ada.Creator)
+	id("east", "ws1", bob)
+	if len(seen) != 4 {
+		t.Errorf("IDs = %v, want 4", seen)
+	}
+	_, err := s.HomeActorID(ctx, "east", "ws9")
+	is(t, err, meta.ErrNotFound)
+	_, err = s.HomeActor(ctx, meta.NewHomeActorID())
+	is(t, err, meta.ErrNotFound)
 }
 
 func homedPurge(t *testing.T, s meta.Store) {

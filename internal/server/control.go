@@ -307,7 +307,7 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request, _ call) error {
 		return err
 	}
 	repo, err := store.ParseRepo(req.Repo)
-	if !store.ValidWorkspaceID(id) || err != nil || req.Epoch == 0 || req.Owner == "" {
+	if !store.ValidWorkspaceID(id) || err != nil || req.Epoch == 0 || req.Owner == "" || !validCreator(req.Creator) {
 		return errBody
 	}
 	if repo.Prefix == repos.Prefix {
@@ -316,7 +316,7 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request, _ call) error {
 			return err
 		}
 	}
-	ws, err := s.index.Claim(r.Context(), id, req.Epoch, req.Owner, req.Repo)
+	ws, err := s.index.ClaimBy(r.Context(), id, req.Epoch, req.Owner, req.Repo, req.Creator)
 	if errors.Is(err, meta.ErrRepoDeleted) {
 		return errForbidden
 	}

@@ -99,11 +99,11 @@ func (m delMeta) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo 
 	return m.Store.SwapOpHeads(ctx, ws, epoch, repo, expect, heads)
 }
 
-func (m delMeta) Claim(ctx context.Context, id string, epoch uint64, owner, repo string) (meta.Workspace, error) {
+func (m delMeta) ClaimBy(ctx context.Context, id string, epoch uint64, owner, repo, creator string) (meta.Workspace, error) {
 	if err := holdAt(ctx, &m.sw.claimGate); err != nil {
 		return meta.Workspace{}, err
 	}
-	return m.Store.Claim(ctx, id, epoch, owner, repo)
+	return m.Store.ClaimBy(ctx, id, epoch, owner, repo, creator)
 }
 
 func (m delMeta) LandRef(ctx context.Context, mv meta.LandMove, owner string, now time.Time) (meta.Ref, error) {

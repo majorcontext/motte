@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coder/quartz"
 
@@ -76,6 +78,24 @@ func validGuards(g *api.HomeGuards) bool {
 func (s *Server) registerHomeGuards(mux *http.ServeMux) {
 	s.handle(mux, "PUT /v1/repos/{path}/home-guards", s.setHomeGuards, grant.ScopeOperator)
 	s.handle(mux, "POST /v1/repos/{path}/home-refs/accept", s.acceptHomeRef, grant.ScopeOperator)
+	s.handle(mux, "GET /v1/home-actors/{id}", s.homeActor, grant.ScopeOperator)
+}
+
+const maxCreator = 256
+
+// validCreator refuses U+FFFD, which the JSON decoder puts in the place of bytes that are no UTF-8.
+func validCreator(s string) bool {
+	return len(s) <= maxCreator && !strings.ContainsRune(s, utf8.RuneError) && !strings.ContainsFunc(s, unicode.IsControl)
+}
+
+func (s *Server) homeActor(w http.ResponseWriter, r *http.Request, _ call) error {
+	id := r.PathValue("id")
+	a, err := s.index.HomeActor(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	s.writeJSON(w, http.StatusOK, api.HomeActor{ID: id, Home: a.Home, Creator: a.Creator, Workspace: a.Workspace})
+	return nil
 }
 
 func (s *Server) setHomeGuards(w http.ResponseWriter, r *http.Request, c call) error {

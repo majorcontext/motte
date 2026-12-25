@@ -333,6 +333,7 @@ func fixedRefs(t *testing.T, s meta.Store) {
 		if got, err := s.Ref(ctx, repoText, name); err != nil || got != cur {
 			t.Errorf("%s = %+v, %v, want it at %+v", name, got, err, cur)
 		}
+		is(t, acquire(s, repoText, name, "other", t0, t0.Add(time.Minute)), meta.ErrLeaseHeld)
 		if evs := refEvents(t, s, repoText, name); len(evs) != 1 {
 			t.Errorf("events of %s = %+v, want the create", name, evs)
 		}

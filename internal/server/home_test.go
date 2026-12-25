@@ -111,6 +111,39 @@ func TestARepoWithAHomeElsewhereRefusesEveryRouteOfItsRefs(t *testing.T) {
 	}
 }
 
+func TestAClaimNamesTheCreatorThatAHomeKnowsByAnID(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	op := e.Client(e.operator())
+	claim := func(ws, creator string) error {
+		_, err := op.Claim(t.Context(), ws, api.ClaimRequest{Epoch: 1, Owner: "o1", Repo: repoText, Creator: creator})
+		return err
+	}
+	for ws, creator := range map[string]string{"ws1": "ada@example.com", "ws2": ""} {
+		if err := claim(ws, creator); err != nil {
+			t.Fatal(err)
+		}
+		id, err := e.Meta.HomeActorID(t.Context(), "east", ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := api.HomeActor{ID: id, Home: "east", Creator: creator}
+		if creator == "" {
+			want.Workspace = ws
+		}
+		if got, err := op.HomeActor(t.Context(), id); err != nil || got != want {
+			t.Errorf("the actor %s = %+v, %v, want %+v", id, got, err, want)
+		}
+		_, err = e.Client(e.MergeGrant(t, repoText)).HomeActor(t.Context(), id)
+		failsWith(t, err, 403, api.CodeRepoForbidden)
+	}
+	for _, bad := range []string{"a\nb", "a\xff", strings.Repeat("a", 257)} {
+		failsWith(t, claim("ws1", bad), 400, api.CodeInvalidBody)
+	}
+	_, err := op.HomeActor(t.Context(), "ha_none")
+	failsWith(t, err, 404, api.CodeNotFound)
+}
+
 func TestPutRepoCreatesTheGivenPathOnce(t *testing.T) {
 	t.Parallel()
 	e := newEnvFrom(t, testserver.Start(t, testserver.InMemory(), testserver.WithHomes("east", "west")))

@@ -136,15 +136,19 @@ func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
 }
 
 func (s *Store) Claim(ctx context.Context, id string, epoch uint64, owner, repo string) (meta.Workspace, error) {
+	return s.ClaimBy(ctx, id, epoch, owner, repo, "")
+}
+
+func (s *Store) ClaimBy(ctx context.Context, id string, epoch uint64, owner, repo, creator string) (meta.Workspace, error) {
 	var w meta.Workspace
 	var stored int64
 	claimed := false
 	err := s.fenced(ctx, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `
-			INSERT INTO workspaces (id, repo, owner, epoch) VALUES ($1, $2, $3, $4)
-			ON CONFLICT (id) DO UPDATE SET epoch = GREATEST(workspaces.epoch, EXCLUDED.epoch)
+			INSERT INTO workspaces (id, repo, owner, epoch, creator) VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (id) DO UPDATE SET epoch = GREATEST(workspaces.epoch, EXCLUDED.epoch), creator = `+sqlcore.NextCreator+`
 			WHERE workspaces.deleted_at IS NULL AND workspaces.owner = EXCLUDED.owner AND workspaces.repo = EXCLUDED.repo
-			RETURNING epoch, op, snapshot`, id, repo, owner, int64(epoch)).Scan(&stored, &w.Op, &w.Snapshot)
+			RETURNING epoch, op, snapshot`, id, repo, owner, int64(epoch), creator).Scan(&stored, &w.Op, &w.Snapshot)
 		claimed = err == nil
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil

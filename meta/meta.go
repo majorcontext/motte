@@ -231,6 +231,9 @@ type Store interface {
 	// with its own. owner and repo are set at the first claim. ErrGone,
 	// ErrWorkspaceConflict.
 	Claim(ctx context.Context, id string, epoch uint64, owner, repo string) (Workspace, error)
+	// ClaimBy is Claim that also names the creator, the person that the workspace writes for. An empty creator, and a
+	// claim below the stored epoch, keep the stored one. A creator never makes a conflict.
+	ClaimBy(ctx context.Context, id string, epoch uint64, owner, repo, creator string) (Workspace, error)
 	// Live checks that workspace id is on repo at epoch and not deleted.
 	// ErrNotFound, ErrGone, ErrWrongRepo, ErrClaimLost, in that order.
 	Live(ctx context.Context, id string, epoch uint64, repo string) error
@@ -341,6 +344,7 @@ type Store interface {
 	PositionStore
 	HistoryMarkStore
 	HomeRefStore
+	HomeActorStore
 
 	// Manifest returns the manifest of a repo, or ErrNotFound.
 	Manifest(ctx context.Context, repo string) (Manifest, error)

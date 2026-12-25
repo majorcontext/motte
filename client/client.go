@@ -970,6 +970,14 @@ func (c *Client) Claim(ctx context.Context, workspace string, req api.ClaimReque
 	return out, err
 }
 
+// HomeActor returns who the home of a repository knows by id, the principal in the audit trail of that home. An ID that
+// this server did not make is ErrNotFound.
+func (c *Client) HomeActor(ctx context.Context, id string) (api.HomeActor, error) {
+	var out api.HomeActor
+	err := c.do(ctx, http.MethodGet, "/v1/home-actors"+segs(id), nil, &out)
+	return out, err
+}
+
 // Flush stores the state of a workspace under its claim epoch.
 func (c *Client) Flush(ctx context.Context, workspace string, req api.FlushRequest) error {
 	return c.do(ctx, http.MethodPost, "/v1/workspaces"+segs(workspace, "flush"), req, nil)

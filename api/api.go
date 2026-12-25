@@ -526,10 +526,22 @@ type AuditPage struct {
 }
 
 // ClaimRequest is the body of PUT /v1/workspaces/{id}/claim.
+// Creator is optional: the person that the workspace writes for, in the words of
+// the caller. A repository with a home elsewhere never shows it to the home.
 type ClaimRequest struct {
-	Epoch uint64 `json:"epoch"`
-	Owner string `json:"owner"`
-	Repo  string `json:"repo"`
+	Epoch   uint64 `json:"epoch"`
+	Owner   string `json:"owner"`
+	Repo    string `json:"repo"`
+	Creator string `json:"creator,omitempty"`
+}
+
+// HomeActor is the answer of GET /v1/home-actors/{id}: who the home knows by
+// the ID. It has a creator, or else the workspace that no claim named one for.
+type HomeActor struct {
+	ID        string `json:"id"`
+	Home      string `json:"home"`
+	Creator   string `json:"creator,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
 }
 
 // ClaimResponse returns the stored epoch, op and snapshot of the workspace.
