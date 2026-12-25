@@ -262,23 +262,34 @@ func refRules(t *testing.T, s meta.Store) {
 		}
 	}
 	want(repoText, "{[] []}")
-	ok(t, s.SetProtectedRefs(ctx, repoText, []string{"main", "release/*"}))
+	ok(t, s.SetProtectedRefs(ctx, repoText, []string{"main", "release/*"}, inTime()))
 	ok(t, fixRefs(s, "gh:acme/other", "x"))
 	want(repoText, "{[main release/*] []}")
 	want("gh:acme/other", "{[] [x]}")
 	ok(t, fixRefs(s, repoText, "refs/tags/*", "v1"))
-	ok(t, s.SetProtectedRefs(ctx, repoText, []string{"dev"}))
+	ok(t, s.SetProtectedRefs(ctx, repoText, []string{"dev"}, inTime()))
 	want(repoText, "{[dev] [refs/tags/* v1]}")
 	ok(t, fixRefs(s, repoText))
 	want(repoText, "{[dev] []}")
-	ok(t, s.SetProtectedRefs(ctx, repoText, nil))
+	ok(t, s.SetProtectedRefs(ctx, repoText, nil, inTime()))
 	want(repoText, "{[] []}")
 	want("gh:acme/other", "{[] [x]}")
-	wantRepoAudit(t, s, repoText+" fixed-refs  replaced", repoText+" fixed-refs  replaced", "gh:acme/other fixed-refs  replaced")
+	again := meta.AuditEntry{ID: "again", Route: meta.FixedRefsRoute, Repo: "gh:acme/again", Result: meta.FixedRefsReplaced, Actor: homeActor, RequestID: "r1"}
+	ok(t, s.SetFixedRefs(ctx, again.Repo, []string{"x"}, inTime(), again))
+	for _, until := range []time.Time{inTime(), time.Now().Add(-time.Hour)} {
+		if err := s.SetFixedRefs(ctx, again.Repo, nil, until, again); err == nil {
+			t.Error("a change with the ID of an old audit entry is no error")
+		}
+	}
+	want(again.Repo, "{[] [x]}")
+	wantRepoAudit(t, s, again.Repo+" fixed-refs  replaced", repoText+" fixed-refs  replaced", repoText+" fixed-refs  replaced", "gh:acme/other fixed-refs  replaced")
 }
 
+// inTime is the end of a grant that is good for the whole test.
+func inTime() time.Time { return time.Now().Add(time.Hour) }
+
 func fixRefs(s meta.Store, repo string, patterns ...string) error {
-	return s.SetFixedRefs(ctx, repo, patterns, meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, repo, "", homeActor))
+	return s.SetFixedRefs(ctx, repo, patterns, inTime(), meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, repo, "", homeActor))
 }
 
 // refWrites are the store methods that move or delete a ref, each from cur to commit.

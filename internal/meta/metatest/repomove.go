@@ -208,11 +208,11 @@ func moveKeepsItsRefs(t *testing.T, s meta.Store) {
 const rulesSet = movedText + " fixed  set"
 
 func setRules(s meta.Store, protected, fixed string) error {
-	return errors.Join(s.SetProtectedRefs(ctx, movedText, []string{protected}), setFixed(s, fixed))
+	return errors.Join(s.SetProtectedRefs(ctx, movedText, []string{protected}, inTime()), setFixed(s, fixed))
 }
 
 func setFixed(s meta.Store, fixed string) error {
-	return s.SetFixedRefs(ctx, movedText, []string{fixed}, meta.RepoAudit("fixed", "set", movedText, "", homeActor))
+	return s.SetFixedRefs(ctx, movedText, []string{fixed}, inTime(), meta.RepoAudit("fixed", "set", movedText, "", homeActor))
 }
 
 func moveSwitchRefuses(t *testing.T, s meta.Store) {
@@ -245,7 +245,7 @@ func moveSwitchRefuses(t *testing.T, s meta.Store) {
 			_, err := s.MergeRef(ctx, movedText, "a", 0, cur.Commit)
 			return err
 		},
-		"a change of the protected refs": func(meta.Ref) error { return s.SetProtectedRefs(ctx, movedText, []string{"main"}) },
+		"a change of the protected refs": func(meta.Ref) error { return s.SetProtectedRefs(ctx, movedText, []string{"main"}, inTime()) },
 		"a change of the fixed refs":     func(meta.Ref) error { return setFixed(s, "w*") },
 		"a new ref":                      func(meta.Ref) error { _, err := s.MergeRef(ctx, movedText, "c", 0, commitA); return err },
 	} {

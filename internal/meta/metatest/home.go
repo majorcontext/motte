@@ -90,9 +90,9 @@ func everyRefWrite(s meta.Store, repo string, gen int64) map[string]func() error
 		"update create":    update("", commitA),
 		"update":           update(commitA, commitB),
 		"update delete":    update(commitA, ""),
-		"protected refs":   func() error { return s.SetProtectedRefs(ctx, repo, []string{"main"}) },
+		"protected refs":   func() error { return s.SetProtectedRefs(ctx, repo, []string{"main"}, inTime()) },
 		"fixed refs": func() error {
-			return s.SetFixedRefs(ctx, repo, []string{"main"}, meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, repo, "", homeActor))
+			return s.SetFixedRefs(ctx, repo, []string{"main"}, inTime(), meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, "gh:acme/audited", "", homeActor))
 		},
 		"enqueue land": func() error {
 			_, err := s.EnqueueLand(ctx, meta.LandRequest{ID: "l1", Repo: repo, Ref: "main", Base: commitA, Head: commitB, Kind: meta.WriterMerge}, t0)

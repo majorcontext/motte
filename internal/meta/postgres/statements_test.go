@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -59,8 +60,10 @@ func TestANormalWriteTakesAFixedNumberOfRoundTrips(t *testing.T) {
 		{"push updates a ref", 5, func() error { ref, err = s.UpdateRef(ctx, repo, "topic", a, b, meta.WriterWrite, nil); return err }},
 		{"ref read", 1, func() error { _, err := s.Ref(ctx, repo, "topic"); return err }},
 		{"refs list", 1, func() error { _, err := s.Refs(ctx, repo); return err }},
-		{"protect", 4, func() error { return s.SetProtectedRefs(ctx, repo, []string{"main"}) }},
-		{"fix", 6, func() error { return s.SetFixedRefs(ctx, repo, []string{"v*"}, meta.AuditEntry{ID: "e1", Repo: repo}) }},
+		{"protect", 5, func() error { return s.SetProtectedRefs(ctx, repo, []string{"main"}, time.Now().Add(time.Hour)) }},
+		{"fix", 6, func() error {
+			return s.SetFixedRefs(ctx, repo, []string{"v*"}, time.Now().Add(time.Hour), meta.AuditEntry{ID: "e1", Repo: repo})
+		}},
 		{"swap of an upstream repository", 5, func() error { _, err := s.MergeRef(ctx, "gh:acme/app", "topic", 0, a); return err }},
 		{"op heads", 4, func() error { _, err := s.SwapOpHeads(ctx, "ws", 1, repo, 0, []string{op}); return err }},
 		{"flush", 5, func() error { return s.Flush(ctx, "ws", 1, 1, "", op, a) }},

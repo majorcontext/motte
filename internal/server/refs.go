@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/grant"
@@ -184,12 +185,12 @@ func readPatterns(w http.ResponseWriter, r *http.Request) ([]string, error) {
 	return req.Patterns, nil
 }
 
-func (s *Server) setProtectedRefs(w http.ResponseWriter, r *http.Request, _ call) error {
+func (s *Server) setProtectedRefs(w http.ResponseWriter, r *http.Request, c call) error {
 	patterns, err := readPatterns(w, r)
 	if err != nil {
 		return err
 	}
-	if err := s.index.SetProtectedRefs(r.Context(), r.PathValue("repo"), patterns); err != nil {
+	if err := s.index.SetProtectedRefs(r.Context(), r.PathValue("repo"), patterns, time.Unix(c.claims.Exp, 0)); err != nil {
 		return err
 	}
 	return s.writePatterns(w, r, protectedOf)
@@ -201,7 +202,7 @@ func (s *Server) setFixedRefs(w http.ResponseWriter, r *http.Request, c call) er
 		return err
 	}
 	repo := r.PathValue("repo")
-	if err := s.index.SetFixedRefs(r.Context(), repo, patterns, meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, repo, "", operatorActor(c))); err != nil {
+	if err := s.index.SetFixedRefs(r.Context(), repo, patterns, time.Unix(c.claims.Exp, 0), meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, repo, "", operatorActor(c))); err != nil {
 		return err
 	}
 	return s.writePatterns(w, r, fixedOf)

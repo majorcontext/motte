@@ -5,14 +5,70 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"go.majorcontext.com/motte/internal/server/servertest"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/server/servertest"
 )
+
+// refusesLateRules sends each change of the rules with a grant that ends after the server accepted it and before the body
+// comes. A server that looks at the grant only once would take the protection off a repository much later.
+func refusesLateRules(t *testing.T, e *env) {
+	hc := &http.Client{Transport: &http.Transport{ExpectContinueTimeout: time.Hour}}
+	var both sync.WaitGroup
+	defer both.Wait()
+	for _, rules := range []string{"protected-refs", "fixed-refs"} {
+		both.Go(func() {
+			for left := time.Second; !refusesLate(t, e, hc, rules, left); left *= 2 {
+			}
+		})
+	}
+}
+
+// refusesLate reports whether the server accepted the grant and asked for the body, which it does only after that.
+func refusesLate(t *testing.T, e *env, hc *http.Client, rules string, left time.Duration) bool {
+	end := time.Unix(time.Now().Add(left+200*time.Millisecond).Unix(), 0)
+	token, err := e.Operator.Mint(grant.Claims{Scope: grant.ScopeOperator, Exp: end.Unix()})
+	if err != nil {
+		t.Error(err)
+		return true
+	}
+	body, send := io.Pipe()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, e.URL+"/v1/repos/"+url.PathEscape(repoText)+"/"+rules, body)
+	if err != nil {
+		t.Error(err)
+		return true
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Expect", "100-continue")
+	accepted := make(chan bool, 1)
+	go func() {
+		_, err := io.WriteString(send, `{"patterns":`)
+		accepted <- err == nil
+		time.Sleep(time.Until(end) + 20*time.Millisecond) //lint:allow wallclock the end is compared with the clock of the database, which a test cannot move
+		_, _ = io.WriteString(send, `[]}`)
+		_ = send.Close()
+	}()
+	res, err := hc.Do(req)
+	_ = body.Close()
+	if err != nil {
+		t.Error(err)
+		return true
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Errorf("%s after the end of the grant = %d, want 401", rules, res.StatusCode)
+	}
+	return <-accepted
+}
 
 func TestProtectedRefsAdmitOnlyAMergeGrant(t *testing.T) {
 	t.Parallel()
@@ -35,6 +91,7 @@ func TestProtectedRefsAdmitOnlyAMergeGrant(t *testing.T) {
 	if err := op.SetProtectedRefs(ctx, repoText, []string{"main", "release/*"}); err != nil {
 		t.Fatal(err)
 	}
+	refusesLateRules(t, e)
 	if got, err := op.ProtectedRefs(ctx, repoText); err != nil || fmt.Sprint(got) != "[main release/*]" {
 		t.Fatalf("patterns = %v, %v", got, err)
 	}

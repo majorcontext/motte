@@ -83,6 +83,7 @@ func Run(t *testing.T, newStore func(t *testing.T) meta.Store) {
 		}
 		if p, can := s.(Pausable); can {
 			interleaving(t, s, p)
+			lateRules(t, s, p)
 		}
 	})
 }

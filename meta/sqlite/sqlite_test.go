@@ -76,6 +76,16 @@ func (p *pausing) AcquireLandLease(ctx context.Context, repo, ref, owner string,
 	return p.Store.AcquireLandLease(ctx, repo, ref, owner, now, until)
 }
 
+func (p *pausing) SetProtectedRefs(ctx context.Context, repo string, patterns []string, until time.Time) error {
+	p.wait("SetProtectedRefs")
+	return p.Store.SetProtectedRefs(ctx, repo, patterns, until)
+}
+
+func (p *pausing) SetFixedRefs(ctx context.Context, repo string, patterns []string, until time.Time, e meta.AuditEntry) error {
+	p.wait("SetFixedRefs")
+	return p.Store.SetFixedRefs(ctx, repo, patterns, until, e)
+}
+
 func TestReopenKeepsTheState(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

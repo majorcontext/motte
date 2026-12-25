@@ -27,8 +27,6 @@ func (s *Store) SwapSearchManifest(ctx context.Context, repo, ref string, expect
 	return s.swapSearch(ctx, repo, ref, expect, body, named, retired, at, notAfter, micros())
 }
 
-const dbMicros = `CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER)`
-
 func (s *Store) swapSearch(ctx context.Context, repo, ref string, expect int64, body []byte, named, retired []string, at, notAfter time.Time, now int64) (int64, error) {
 	if len(body) > meta.MaxSearchManifest {
 		return 0, fmt.Errorf("d1: swap search manifest: %d bytes is over %d", len(body), meta.MaxSearchManifest)
@@ -46,7 +44,7 @@ func (s *Store) swapSearch(ctx context.Context, repo, ref string, expect int64, 
 		return 0, err
 	}
 	attempt := int64(binary.BigEndian.Uint64(raw[:])>>12) | 1
-	cond := `NOT EXISTS (SELECT 1 FROM pack_retired WHERE repo = ?1 AND key IN (SELECT value FROM json_each(?4)) AND deleting_at IS NOT NULL) AND ` + dbMicros + ` <= ?5 AND ` + sqlcore.NotDeleted("?1")
+	cond := `NOT EXISTS (SELECT 1 FROM pack_retired WHERE repo = ?1 AND key IN (SELECT value FROM json_each(?4)) AND deleting_at IS NOT NULL) AND ` + sqlcore.DBMicros + ` <= ?5 AND ` + sqlcore.NotDeleted("?1")
 	args := []any{repo, ref, expect, string(namedJSON), notAfter.UnixMicro(), body, now, attempt, string(retiredJSON), at.UnixMicro()}
 	move := Q(`UPDATE search_manifests SET generation = generation + 1, body = ?6, updated_at = ?7, attempt = ?8 WHERE repo = ?1 AND ref = ?2 AND generation = ?3 AND `+cond, args...)
 	if expect == 0 {

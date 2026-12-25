@@ -463,7 +463,7 @@ func (f *failProtected) RefRules(ctx context.Context, repo string) (meta.RefRule
 type fixFirst struct{ meta.Store }
 
 func (f fixFirst) LandRef(ctx context.Context, m meta.LandMove, owner string, now time.Time) (meta.Ref, error) {
-	if err := f.SetFixedRefs(ctx, m.Repo, []string{m.Ref}, meta.AuditEntry{ID: "fix", Repo: m.Repo}); err != nil {
+	if err := f.SetFixedRefs(ctx, m.Repo, []string{m.Ref}, time.Now().Add(time.Hour), meta.AuditEntry{ID: "fix", Repo: m.Repo}); err != nil {
 		return meta.Ref{}, err
 	}
 	return f.Store.LandRef(ctx, m, owner, now)

@@ -28,42 +28,45 @@ func (s *Store) RefRules(ctx context.Context, repo string) (meta.RefRules, error
 	return r, nil
 }
 
-func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []string) error {
+func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []string, until time.Time) error {
 	raw, err := json.Marshal(append([]string{}, patterns...))
 	if err != nil {
 		return fmt.Errorf("sqlite: set protected refs: %w", err)
 	}
 	now := micros()
-	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO protected_refs (repo, patterns) SELECT ?1, ?2 WHERE `+sqlcore.OwnsRefs("?1")+` AND `+sqlcore.NotHeld("?1", "?3")+`
-		ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns`, repo, string(raw), now)
+	res, err := s.db.ExecContext(ctx, sqlcore.SetProtectedRefs, repo, string(raw), now, until.UnixMicro())
 	if err != nil {
 		return fmt.Errorf("sqlite: set protected refs: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return s.refsLostOr(ctx, repo, "", now, func() error { return errors.New("sqlite: set protected refs: no row changed") })
+		return s.refsLostOr(ctx, repo, "", now, func() error { return meta.ErrGrantEnded })
 	}
 	return nil
 }
 
-func (s *Store) SetFixedRefs(ctx context.Context, repo string, patterns []string, e meta.AuditEntry) error {
+func (s *Store) SetFixedRefs(ctx context.Context, repo string, patterns []string, until time.Time, e meta.AuditEntry) error {
 	raw, err := json.Marshal(append([]string{}, patterns...))
 	if err != nil {
 		return fmt.Errorf("sqlite: set fixed refs: %w", err)
 	}
 	now := micros()
 	err = inTx(ctx, s.db, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, sqlcore.SetFixedRefs, repo, string(raw), now)
+		a := e.Actor
+		if _, err := tx.ExecContext(ctx, sqlcore.FixedRefsAudit, e.ID, now, e.Route, e.Repo, e.Ref, e.Result,
+			a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID, now, until.UnixMicro(), repo); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, sqlcore.SetFixedRefs, repo, string(raw), e.ID)
 		if err != nil {
 			return err
 		}
 		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return errors.Join(err, meta.ErrNotFound)
 		}
-		return keyAudit(ctx, tx, e)
+		return nil
 	})
 	if errors.Is(err, meta.ErrNotFound) {
-		return s.refsLostOr(ctx, repo, "", now, func() error { return errors.New("sqlite: set fixed refs: no row changed") })
+		return s.refsLostOr(ctx, repo, "", now, func() error { return meta.ErrGrantEnded })
 	}
 	if err != nil {
 		return fmt.Errorf("sqlite: set fixed refs: %w", err)

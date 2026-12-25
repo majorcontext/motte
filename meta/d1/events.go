@@ -28,36 +28,34 @@ func (s *Store) RefRules(ctx context.Context, repo string) (meta.RefRules, error
 	return r, nil
 }
 
-func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []string) error {
+func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []string, until time.Time) error {
 	raw, err := json.Marshal(append([]string{}, patterns...))
 	if err != nil {
 		return fmt.Errorf("d1: set protected refs: %w", err)
 	}
 	now := micros()
-	res, err := s.write(ctx, "set protected refs", Q(`
-		INSERT INTO protected_refs (repo, patterns) SELECT ?1, ?2 WHERE `+sqlcore.OwnsRefs("?1")+` AND `+sqlcore.NotHeld("?1", "?3")+`
-		ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns`, repo, string(raw), now))
+	res, err := s.write(ctx, "set protected refs", Q(sqlcore.SetProtectedRefs, repo, string(raw), now, until.UnixMicro()))
 	if err != nil {
 		return err
 	}
 	if res[0].Changes == 0 {
-		return s.refsLostOr(ctx, repo, "", now, func() error { return errors.New("d1: set protected refs: no row changed") })
+		return s.refsLostOr(ctx, repo, "", now, func() error { return meta.ErrGrantEnded })
 	}
 	return nil
 }
 
-func (s *Store) SetFixedRefs(ctx context.Context, repo string, patterns []string, e meta.AuditEntry) error {
+func (s *Store) SetFixedRefs(ctx context.Context, repo string, patterns []string, until time.Time, e meta.AuditEntry) error {
 	raw, err := json.Marshal(append([]string{}, patterns...))
 	if err != nil {
 		return fmt.Errorf("d1: set fixed refs: %w", err)
 	}
 	now := micros()
-	res, err := s.write(ctx, "set fixed refs", Q(sqlcore.SetFixedRefs, repo, string(raw), now), auditStmt(sqlcore.FixedRefsAudit, e, now))
+	res, err := s.write(ctx, "set fixed refs", auditStmt(sqlcore.FixedRefsAudit, e, now, until.UnixMicro(), repo), Q(sqlcore.SetFixedRefs, repo, string(raw), e.ID))
 	if err != nil {
 		return err
 	}
 	if res[0].Changes == 0 {
-		return s.refsLostOr(ctx, repo, "", now, func() error { return errors.New("d1: set fixed refs: no row changed") })
+		return s.refsLostOr(ctx, repo, "", now, func() error { return meta.ErrGrantEnded })
 	}
 	return nil
 }

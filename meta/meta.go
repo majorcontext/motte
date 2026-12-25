@@ -38,6 +38,8 @@ var (
 	ErrRepoDeleted = fmt.Errorf("%w: repository deleted", ErrNotFound)
 	// ErrRefFixed is a write that moves or deletes a ref that a fixed pattern of its repository matches.
 	ErrRefFixed = errors.New("meta: ref fixed")
+	// ErrGrantEnded is a change of the ref rules that came to its place among the writes after the end of its grant.
+	ErrGrantEnded = errors.New("meta: the grant ended before the change")
 )
 
 // The kinds of writer that an Event records. Each is the scope of the grant
@@ -286,12 +288,14 @@ type Store interface {
 
 	// RefRules returns the ref patterns of repo, empty when none.
 	RefRules(ctx context.Context, repo string) (RefRules, error)
-	// SetProtectedRefs replaces the protected ref patterns of repo.
-	SetProtectedRefs(ctx context.Context, repo string, patterns []string) error
-	// SetFixedRefs replaces the fixed ref patterns of repo and stores e in the same unit. Every method that moves or
+	// SetProtectedRefs replaces the protected ref patterns of repo. until is the end of the grant of the caller. It is
+	// ErrGrantEnded, and changes nothing, when the clock of the database is not before until once no other write can come
+	// between, so a change that waited never follows one that was sent after until.
+	SetProtectedRefs(ctx context.Context, repo string, patterns []string, until time.Time) error
+	// SetFixedRefs replaces the fixed ref patterns of repo until the same time and stores e in the same unit. Every method that moves or
 	// deletes a ref reads the patterns in the unit of its write and answers ErrRefFixed on a match, after
 	// ErrRepoDeleted and *HomeElsewhere and before each other refusal. A create passes.
-	SetFixedRefs(ctx context.Context, repo string, patterns []string, e AuditEntry) error
+	SetFixedRefs(ctx context.Context, repo string, patterns []string, until time.Time, e AuditEntry) error
 
 	// Events lists at most limit events of one partition with Seq above
 	// after, oldest first. ErrEventsPruned when after is below the last

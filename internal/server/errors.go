@@ -143,6 +143,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeEventsPruned, "retention removed events after that sequence", nil)
 	case errors.Is(err, errUnauthorized):
 		s.writeError(w, api.CodeUnauthorized, "grant not accepted", nil)
+	case errors.Is(err, meta.ErrGrantEnded):
+		s.writeError(w, api.CodeUnauthorized, "the grant ended before the change, so nothing changed; send it again with a new grant", nil)
 	case errors.As(err, &badRequest):
 		s.writeError(w, api.CodeInvalidBody, badRequest.Error(), nil)
 	case errors.Is(err, errBody):

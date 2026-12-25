@@ -7,14 +7,29 @@ import (
 )
 
 var (
-	// SetFixedRefs replaces the fixed patterns ?2 of the repo ?1 at the time ?3.
-	SetFixedRefs = `INSERT INTO protected_refs (repo, patterns, fixed) SELECT ?1, '[]', ?2 WHERE ` + OwnsRefs("?1") + ` AND ` + NotHeld("?1", "?3") + `
+	// SetProtectedRefs replaces the protected patterns ?2 of the repo ?1 at the time ?3, before ?4.
+	SetProtectedRefs = `INSERT INTO protected_refs (repo, patterns) SELECT ?1, ?2 WHERE ` + setsRules("?1", "?3", "?4") + `
+		ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns`
+
+	// SetFixedRefs replaces the fixed patterns ?2 of the repo ?1 when FixedRefsAudit stored the entry ?3 before it in the
+	// unit, so one reading of the clock decides both.
+	SetFixedRefs = `INSERT INTO protected_refs (repo, patterns, fixed) SELECT ?1, '[]', ?2 WHERE EXISTS (SELECT 1 FROM audit WHERE id = ?3)
 		ON CONFLICT (repo) DO UPDATE SET fixed = excluded.fixed`
 
-	// FixedRefsAudit stores the entry of new patterns in the unit of SetFixedRefs. ?1 to ?12 are AuditColumns, and ?13 is
-	// the time of that statement.
-	FixedRefsAudit = `INSERT INTO audit (` + AuditColumns + `) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE ` + OwnsRefs("?4") + ` AND ` + NotHeld("?4", "?13")
+	// FixedRefsAudit stores the entry of new fixed patterns of the repo ?15 at the time ?13, before ?14. ?1 to ?12 are
+	// AuditColumns. It tries an ID that is there already in any case, which fails the unit, because SetFixedRefs would
+	// take the old entry for its own.
+	FixedRefsAudit = `INSERT INTO audit (` + AuditColumns + `) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM audit WHERE id = ?1) OR ` + setsRules("?15", "?13", "?14")
 )
+
+// DBMicros is the clock of the database, which one statement reads once.
+const DBMicros = `CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER)`
+
+// setsRules holds when a request may set the ref rules of repo: at is the clock of the server, and until the end of the
+// grant, which the clock of the database must not have reached.
+func setsRules(repo, at, until string) string {
+	return OwnsRefs(repo) + ` AND ` + NotHeld(repo, at) + ` AND ` + DBMicros + ` < ` + until
+}
 
 // MovesRef holds when the repo that repo names may write its refs and none of its fixed patterns matches the ref that
 // name names. It is the condition of a write that moves or deletes the ref.

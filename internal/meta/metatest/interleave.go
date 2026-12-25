@@ -2,6 +2,7 @@ package metatest
 
 import (
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -54,5 +55,44 @@ func interleaving(t *testing.T, s meta.Store, p Pausable) {
 				t.Errorf("%s changed a row after the tombstone:\nbefore %s\nafter  %s", method, before, after)
 			}
 		})
+	}
+}
+
+// lateRules pauses the removal of the ref rules until its grant is over. The rules must stay, or a repository loses its
+// protection and nobody sees it.
+func lateRules(t *testing.T, s meta.Store, p Pausable) {
+	const repo = "gh:acme/late"
+	set := map[string]func(until time.Time, patterns ...string) error{
+		"SetProtectedRefs": func(until time.Time, patterns ...string) error { return s.SetProtectedRefs(ctx, repo, patterns, until) },
+		"SetFixedRefs": func(until time.Time, patterns ...string) error {
+			return s.SetFixedRefs(ctx, repo, patterns, until, meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, repo, "", homeActor))
+		},
+	}
+	trail := func() int {
+		entries, _, err := s.Audit(ctx, meta.AuditFilter{Repo: repo}, "", 100)
+		ok(t, err)
+		return len(entries)
+	}
+	for method, set := range set {
+		t.Run("a late "+method, func(t *testing.T) {
+			ok(t, set(inTime(), "main"))
+			before := trail()
+			until := time.Now().Add(200 * time.Millisecond)
+			reached, release := p.Pause(method)
+			done := make(chan error, 1)
+			go func() { done <- set(until) }()
+			<-reached
+			time.Sleep(time.Until(until) + 20*time.Millisecond) //lint:allow wallclock the end is compared with the clock of the database, which a test cannot move
+			release()
+			if err := <-done; !errors.Is(err, meta.ErrGrantEnded) {
+				t.Errorf("a change after the end of its grant = %v, want ErrGrantEnded", err)
+			}
+			if got := trail(); got != before {
+				t.Errorf("a refused change left %d rows in the audit trail", got-before)
+			}
+		})
+	}
+	if got, err := s.RefRules(ctx, repo); err != nil || !slices.Equal(got.Protected, []string{"main"}) || !slices.Equal(got.Fixed, []string{"main"}) {
+		t.Errorf("rules = %+v, %v, want the ones of before", got, err)
 	}
 }

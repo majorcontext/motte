@@ -53,7 +53,7 @@ func seedRepo(t *testing.T, s meta.Store, path string, n int) []string {
 	t.Helper()
 	rt := text(path)
 	ok(t, s.CreateRepo(ctx, meta.Repo{Path: path, Name: path, Owner: "o"}, rt, commitA))
-	ok(t, s.SetProtectedRefs(ctx, rt, []string{"main"}))
+	ok(t, s.SetProtectedRefs(ctx, rt, []string{"main"}, inTime()))
 	_, err := s.SwapManifest(ctx, rt, 0, []byte("manifest"))
 	ok(t, err)
 	_, err = s.SwapSearchManifest(ctx, rt, "main", 0, []byte("search"), nil, nil, t0, time.Now().Add(time.Hour))
@@ -222,9 +222,9 @@ func fencedWritesRefuse(t *testing.T, s meta.Store, sfx string) {
 			return err
 		}},
 		{"touch layer", func() error { return s.TouchLayer(ctx, rt, layerKey(0), time.Now().Add(time.Hour)) }},
-		{"set protected refs", func() error { return s.SetProtectedRefs(ctx, rt, []string{"x"}) }},
+		{"set protected refs", func() error { return s.SetProtectedRefs(ctx, rt, []string{"x"}, inTime()) }},
 		{"set fixed refs", func() error {
-			return s.SetFixedRefs(ctx, rt, []string{"x"}, meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, rt, "", homeActor))
+			return s.SetFixedRefs(ctx, rt, []string{"x"}, inTime(), meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, "gh:acme/audited", "", homeActor))
 		}},
 		{"set history mark", func() error { return s.SetHistoryMark(ctx, rt, commitB, meta.HistoryMark{Commit: commitA}) }},
 		{"invalidate history mark", func() error { return s.InvalidateHistoryMarks(ctx, rt) }},

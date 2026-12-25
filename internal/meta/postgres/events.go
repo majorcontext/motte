@@ -26,33 +26,40 @@ func (s *Store) RefRules(ctx context.Context, repo string) (meta.RefRules, error
 	return r, nil
 }
 
-func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []string) error {
-	if patterns == nil {
-		patterns = []string{}
-	}
-	return opErr("set protected refs", s.fencedBy(ctx, s.fenceRefs, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
-			INSERT INTO protected_refs (repo, patterns) VALUES ($1, $2)
-			ON CONFLICT (repo) DO UPDATE SET patterns = EXCLUDED.patterns`, repo, patterns)
-		return err
-	}, repo))
+func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []string, until time.Time) error {
+	return opErr("set protected refs", s.setRules(ctx, repo, patterns, until, `
+		INSERT INTO protected_refs (repo, patterns) SELECT $1, $2::text[] WHERE clock_timestamp() < $3
+		ON CONFLICT (repo) DO UPDATE SET patterns = EXCLUDED.patterns`, nil))
 }
 
-func (s *Store) SetFixedRefs(ctx context.Context, repo string, patterns []string, e meta.AuditEntry) error {
+func (s *Store) SetFixedRefs(ctx context.Context, repo string, patterns []string, until time.Time, e meta.AuditEntry) error {
+	return opErr("set fixed refs", s.setRules(ctx, repo, patterns, until, `
+		INSERT INTO protected_refs (repo, patterns, fixed) SELECT $1, '{}', $2::text[] WHERE clock_timestamp() < $3
+		ON CONFLICT (repo) DO UPDATE SET fixed = EXCLUDED.fixed`, &e))
+}
+
+// setRules stores e and then runs query, which compares the end of the grant with the clock. query is the last statement,
+// because the insert of e can wait for another one with its ID. No other change of the rules runs beside the exclusive
+// lock, so query waits for no row and its clock is the one after every wait. now() would be the time from before the lock.
+func (s *Store) setRules(ctx context.Context, repo string, patterns []string, until time.Time, query string, e *meta.AuditEntry) error {
 	fence := func(ctx context.Context, tx pgx.Tx, repo string) error {
 		if err := lockRepoIdentity(ctx, tx, lockKey(repo), false); err != nil {
 			return err
 		}
 		return s.fenceRefs(ctx, tx, repo)
 	}
-	return opErr("set fixed refs", s.fencedBy(ctx, fence, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO protected_refs (repo, patterns, fixed) VALUES ($1, '{}', $2)
-			ON CONFLICT (repo) DO UPDATE SET fixed = EXCLUDED.fixed`, repo, append([]string{}, patterns...)); err != nil {
-			return err
+	return s.fencedBy(ctx, fence, func(tx pgx.Tx) error {
+		if e != nil {
+			if err := insertAudit(ctx, tx, *e); err != nil {
+				return err
+			}
 		}
-		return insertAudit(ctx, tx, e)
-	}, repo))
+		tag, err := tx.Exec(ctx, query, repo, append([]string{}, patterns...), until)
+		if err == nil && tag.RowsAffected() == 0 {
+			return meta.ErrGrantEnded
+		}
+		return err
+	}, repo)
 }
 
 // Events reads the rows first and the floor second, so a prune between the reads gives ErrEventsPruned and never a
