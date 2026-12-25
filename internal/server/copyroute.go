@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -47,18 +48,7 @@ func (s *Server) sendCopy(w http.ResponseWriter, r *http.Request, c call) error 
 	out := &copyStream{w: w, out: bufio.NewWriterSize(w, 64<<10), rc: http.NewResponseController(w)}
 	src := &gitproto.Copy{Objects: reader{rd, fh.object, fh.writeFor}, Track: fh.track, Want: want, Have: have}
 	err = src.Serve(r.Context(), out)
-	switch {
-	case errors.Is(err, gitproto.ErrIncomplete):
-		s.logger.ErrorContext(r.Context(), "a copy for another server needs an object that the repository lacks", "repo", c.repo.String(), "commit", want.String())
-		err = errHistoryIncomplete
-	case errors.Is(err, gitproto.ErrMalformed):
-		s.logger.ErrorContext(r.Context(), "a copy for another server needs an object that is malformed", "repo", c.repo.String(), "commit", want.String())
-		err = store.ErrInvalid
-	case errors.Is(err, gitproto.ErrNotFound):
-		err = store.ErrNotFound
-	case errors.Is(err, gitproto.ErrTooLarge):
-		err = store.ErrTooLarge
-	}
+	err = s.copyFailed(r.Context(), c.repo, want, err)
 	if err != nil && !out.started {
 		return err
 	}
@@ -72,6 +62,23 @@ func (s *Server) sendCopy(w http.ResponseWriter, r *http.Request, c call) error 
 	}
 	_ = out.flush()
 	return nil
+}
+
+// copyFailed is the answer for err, the end of a gitproto.Copy that reads repo.
+func (s *Server) copyFailed(ctx context.Context, repo store.Repo, want gitpack.SHA, err error) error {
+	switch {
+	case errors.Is(err, gitproto.ErrIncomplete):
+		s.logger.ErrorContext(ctx, "a copy for another server needs an object that the repository lacks", "repo", repo.String(), "commit", want.String())
+		return errHistoryIncomplete
+	case errors.Is(err, gitproto.ErrMalformed):
+		s.logger.ErrorContext(ctx, "a copy for another server needs an object that is malformed", "repo", repo.String(), "commit", want.String())
+		return store.ErrInvalid
+	case errors.Is(err, gitproto.ErrNotFound):
+		return store.ErrNotFound
+	case errors.Is(err, gitproto.ErrTooLarge):
+		return store.ErrTooLarge
+	}
+	return err
 }
 
 // copyStream writes the parts of a copy as frames. The status goes out with the first of them.
@@ -118,6 +125,6 @@ func (c *copyStream) Large(blobs []gitpack.SHA) error {
 	return c.json(api.FrameHistoryLarge, api.CopyLarge{Blobs: shaTexts(blobs)})
 }
 
-func (c *copyStream) Window(commits int, complete bool) error {
+func (c *copyStream) Window(_ gitpack.SHA, commits int, complete bool) error {
 	return c.json(api.FrameHistoryWindow, api.CopyWindow{Commits: commits, Complete: complete})
 }

@@ -36,6 +36,9 @@ const (
 	repo = "native:" + path
 )
 
+// patient lets a call take as long as a loaded machine needs: the tests set their time limits at the server.
+var patient = client.WithBudget(time.Minute)
+
 // rig is a repository on two servers. The refs live at home, and near reaches home only through front.
 type rig struct {
 	t          *testing.T
@@ -47,6 +50,8 @@ type rig struct {
 	gate  func(w http.ResponseWriter, r *http.Request) bool
 	calls []string
 	haves [][]string
+	// sent are the names of the objects of the packs that near sent to home.
+	sent []string
 }
 
 func newRig(t *testing.T, opts ...testserver.Option) *rig {
@@ -71,27 +76,27 @@ func newRigOn(t *testing.T, near testserver.Option, opts ...testserver.Option) *
 	r.home = testserver.Start(t, testserver.InMemory(), testserver.WithAudience(front.URL), testserver.WithDeviceKeys(v))
 	v.Keys = testhook.Of(r.home).Meta
 	r.near = testserver.Start(t, append([]testserver.Option{near, testserver.WithHistory(), testserver.WithHomeAt("east", front.URL, r.key)}, opts...)...)
-	op := client.New(r.home.URL, client.StaticGrant(r.home.OperatorGrant(t)))
+	op := client.New(r.home.URL, client.StaticGrant(r.home.OperatorGrant(t)), patient)
 	if err := op.PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := op.CreateKey(t.Context(), api.CreateKeyRequest{Principal: "west", PublicKey: base64.StdEncoding.EncodeToString(priv.Public().Raw()), Class: "server", Scopes: []string{"read"}, Repos: []string{repo}}); err != nil {
+	if _, err := op.CreateKey(t.Context(), api.CreateKeyRequest{Principal: "west", PublicKey: base64.StdEncoding.EncodeToString(priv.Public().Raw()), Class: "server", Scopes: []string{"read", "write"}, Repos: []string{repo}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.New(r.near.URL, client.StaticGrant(r.near.OperatorGrant(t))).PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east", Guards: &api.HomeGuards{}}); err != nil {
+	if err := client.New(r.near.URL, client.StaticGrant(r.near.OperatorGrant(t)), patient).PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east", Guards: &api.HomeGuards{}}); err != nil {
 		t.Fatal(err)
 	}
 	return r
 }
 
 func (r *rig) operator() *client.Client {
-	return client.New(r.near.URL, client.StaticGrant(r.near.OperatorGrant(r.t)))
+	return client.New(r.near.URL, client.StaticGrant(r.near.OperatorGrant(r.t)), patient)
 }
 
 func (r *rig) set(gate func(w http.ResponseWriter, q *http.Request) bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.gate, r.calls, r.haves = gate, nil, nil
+	r.gate, r.calls, r.haves, r.sent = gate, nil, nil, nil
 }
 
 func (r *rig) seen() ([]string, [][]string) {
@@ -106,6 +111,15 @@ func (r *rig) serve(w http.ResponseWriter, q *http.Request) {
 	r.mu.Lock()
 	gate := r.gate
 	r.calls = append(r.calls, q.Method+" "+q.URL.Path)
+	if strings.HasPrefix(q.URL.Path, "/v1/vcs/packs/") {
+		var req api.ImportPackRequest
+		_ = json.Unmarshal(body, &req)
+		pack, _ := base64.StdEncoding.DecodeString(req.Pack)
+		objs, _ := gitpack.Unpack(q.Context(), pack, nil)
+		for _, o := range objs {
+			r.sent = append(r.sent, gitpack.Hash(o.Type, o.Data).String())
+		}
+	}
 	if q.URL.Path == "/v1/vcs/copy" {
 		var req api.CopyRequest
 		_ = json.Unmarshal(body, &req)
@@ -119,8 +133,8 @@ func (r *rig) serve(w http.ResponseWriter, q *http.Request) {
 
 // forward answers with the answer of home. keep, when set, sees each frame of a copy; an error of it cuts the answer.
 func (r *rig) forward(w http.ResponseWriter, q *http.Request, keep func(i int, f *api.HistoryFrame) (bool, error)) {
-	out, _ := http.NewRequestWithContext(q.Context(), q.Method, r.home.URL+q.URL.Path, q.Body)
-	out.Header = q.Header.Clone()
+	out, _ := http.NewRequestWithContext(q.Context(), q.Method, r.home.URL+q.URL.RequestURI(), q.Body)
+	out.Header, out.ContentLength = q.Header.Clone(), q.ContentLength
 	resp, err := http.DefaultClient.Do(out)
 	if err != nil {
 		panic(http.ErrAbortHandler)
@@ -156,17 +170,17 @@ func (r *rig) forward(w http.ResponseWriter, q *http.Request, keep func(i int, f
 }
 
 func (r *rig) reader() *client.Client {
-	return client.New(r.near.URL, client.StaticGrant(r.near.ReadGrant(r.t, repo)))
+	return client.New(r.near.URL, client.StaticGrant(r.near.ReadGrant(r.t, repo)), patient)
 }
 
 func (r *rig) push(objs []gitpack.Object, ref, sha string) {
 	r.t.Helper()
 	pack, idx, _ := gitpack.Build(objs)
 	sum := sha256.Sum256(pack)
-	if err := client.New(r.home.URL, client.StaticGrant(r.home.ImportGrant(r.t, repo))).ImportPack(r.t.Context(), hex.EncodeToString(sum[:]), idx, pack); err != nil {
+	if err := client.New(r.home.URL, client.StaticGrant(r.home.ImportGrant(r.t, repo)), patient).ImportPack(r.t.Context(), hex.EncodeToString(sum[:]), idx, pack); err != nil {
 		r.t.Fatal(err)
 	}
-	c := client.New(r.home.URL, client.StaticGrant(r.home.MergeGrant(r.t, repo)))
+	c := client.New(r.home.URL, client.StaticGrant(r.home.MergeGrant(r.t, repo)), patient)
 	cur, err := c.Ref(r.t.Context(), ref)
 	if err != nil && !errors.Is(err, client.ErrNotFound) {
 		r.t.Fatal(err)
@@ -407,7 +421,7 @@ func TestAPartOfACopyThatIsWrongIsBadContent(t *testing.T) {
 		"no such tag":  {api.HistoryFrame{Tag: 99}, nil},
 	} {
 		near := testserver.Start(t, testserver.InMemory(), testserver.WithHistory(), testserver.WithHomeAt("east", r.front, r.key))
-		if err := client.New(near.URL, client.StaticGrant(near.OperatorGrant(t))).PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east", Guards: &api.HomeGuards{}}); err != nil {
+		if err := client.New(near.URL, client.StaticGrant(near.OperatorGrant(t)), patient).PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east", Guards: &api.HomeGuards{}}); err != nil {
 			t.Fatal(err)
 		}
 		r.set(func(w http.ResponseWriter, q *http.Request) bool {
@@ -426,7 +440,7 @@ func TestAPartOfACopyThatIsWrongIsBadContent(t *testing.T) {
 			})
 			return true
 		})
-		reader := client.New(near.URL, client.StaticGrant(near.ReadGrant(t, repo)))
+		reader := client.New(near.URL, client.StaticGrant(near.ReadGrant(t, repo)), patient)
 		_, err := reader.Commit(t.Context(), sha)
 		t.Log(name)
 		failsWith(t, err, 503, api.CodeHomeUnavailable, map[string]string{"reason": "bad_content", "object": fmt.Sprint(tc.object)})
@@ -544,7 +558,7 @@ func TestAHomeThatRefusesOrStallsHasAReasonOfItsOwn(t *testing.T) {
 
 	big := make([]byte, gitpack.MaxObjectBytes+1)
 	blob := gitpack.Hash(gitpack.Blob, big)
-	if err := client.New(r.home.URL, client.StaticGrant(r.home.ImportGrant(t, repo))).PutBlob(t.Context(), blob.String(), int64(len(big)), bytes.NewReader(big)); err != nil {
+	if err := client.New(r.home.URL, client.StaticGrant(r.home.ImportGrant(t, repo)), patient).PutBlob(t.Context(), blob.String(), int64(len(big)), bytes.NewReader(big)); err != nil {
 		t.Fatal(err)
 	}
 	objs, _ := commitOn("small")
@@ -564,7 +578,7 @@ func TestTheCopyRouteServesOnlyAnotherServer(t *testing.T) {
 	r := newRig(t)
 	sha := r.line(1, "")
 	for _, token := range []string{r.home.ReadGrant(t, repo), r.home.OperatorGrant(t), r.home.WriteGrant(t, repo)} {
-		err := client.New(r.home.URL, client.StaticGrant(token)).CopyCommit(t.Context(), sha, nil, nil)
+		err := client.New(r.home.URL, client.StaticGrant(token), patient).CopyCommit(t.Context(), sha, nil, nil)
 		failsWith(t, err, 403, api.CodeRepoForbidden, nil)
 	}
 }

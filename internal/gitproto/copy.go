@@ -41,7 +41,8 @@ type CopySink interface {
 	Chain(commits []gitpack.SHA) error
 	Pack(pack []byte) error
 	Large(blobs []gitpack.SHA) error
-	Window(commits int, complete bool) error
+	// Window ends a window at tip. The client then holds tip and all that it reaches.
+	Window(tip gitpack.SHA, commits int, complete bool) error
 }
 
 // Copy sends the commit Want and what it reaches, less what Have reaches, so that each object comes
@@ -52,6 +53,9 @@ type Copy struct {
 	Track func(objects int) error
 	Want  gitpack.SHA
 	Have  []gitpack.SHA
+	// BlobsOnly answers ErrMalformed for a file entry that names no blob. The copy does not walk what such an object
+	// names, so a client that does not check the parts itself would take an incomplete commit for a whole one.
+	BlobsOnly bool
 	// WindowObjects and WindowCommits end a window at the next commit of the first-parent chain. Zero takes the default.
 	WindowObjects, WindowCommits int
 }
@@ -109,7 +113,7 @@ func (u *Copy) send(ctx context.Context, sink CopySink, want gitpack.SHA, tags, 
 	for _, sha := range chain {
 		main[sha] = true
 	}
-	w := &copyWriter{c: c, sink: sink}
+	w := &copyWriter{c: c, sink: sink, blobsOnly: u.BlobsOnly}
 	var commits []gitpack.SHA
 	for i, n := range order {
 		if w.trees, err = c.childFirst(n.tree, w.trees); err != nil {
@@ -124,12 +128,12 @@ func (u *Copy) send(ctx context.Context, sink CopySink, want gitpack.SHA, tags, 
 			continue
 		}
 		full := len(c.skip)+len(c.sent)+len(c.commits)+c.parentRefs > MaxTracked/2
-		if err := w.window(commits, false); err != nil || full {
+		if err := w.window(commits, n.sha, false); err != nil || full {
 			return err
 		}
 		commits = commits[:0]
 	}
-	return w.window(append(commits, tags...), true)
+	return w.window(append(commits, tags...), u.Want, true)
 }
 
 // peel follows the tags of the want to its commit. It returns the tags, each after the object that it names.
@@ -276,18 +280,20 @@ func sample(names []gitpack.SHA, n int) []gitpack.SHA {
 // copyWriter writes one window at a time: the blobs, the trees and the commits, so that a client which stores the packs
 // in order never holds an object without all that it reaches.
 type copyWriter struct {
-	c     *collector
-	sink  CopySink
-	blobs []gitpack.SHA
-	trees []gitpack.SHA
-	large []gitpack.SHA
-	buf   bytes.Buffer
-	zw    *zlib.Writer
-	count int
-	raw   int64
+	c    *collector
+	sink CopySink
+	// blobsOnly is Copy.BlobsOnly.
+	blobsOnly bool
+	blobs     []gitpack.SHA
+	trees     []gitpack.SHA
+	large     []gitpack.SHA
+	buf       bytes.Buffer
+	zw        *zlib.Writer
+	count     int
+	raw       int64
 }
 
-func (w *copyWriter) window(commits []gitpack.SHA, complete bool) error {
+func (w *copyWriter) window(commits []gitpack.SHA, tip gitpack.SHA, complete bool) error {
 	if err := w.objects(w.blobs); err != nil {
 		return err
 	}
@@ -317,14 +323,14 @@ func (w *copyWriter) window(commits []gitpack.SHA, complete bool) error {
 	if len(w.large) > 0 {
 		return ErrTooLarge
 	}
-	return w.sink.Window(len(commits), complete)
+	return w.sink.Window(tip, len(commits), complete)
 }
 
 func (w *copyWriter) objects(names []gitpack.SHA) error {
 	cp, ok := w.c.objs.(Copier)
 	if !ok {
 		for _, sha := range names {
-			if err := w.whole(sha); err != nil {
+			if err := w.file(sha); err != nil {
 				return err
 			}
 		}
@@ -333,21 +339,30 @@ func (w *copyWriter) objects(names []gitpack.SHA) error {
 	return cp.Copy(w.c.ctx, names, func(sha gitpack.SHA, raw *gitpack.Raw) error {
 		switch {
 		case raw == nil:
-			return w.whole(sha)
+			return w.file(sha)
+		case w.blobsOnly && raw.Type != gitpack.Blob:
+			return ErrMalformed
 		case raw.Size > gitpack.MaxObjectBytes:
 			w.large = append(w.large, sha)
 			return nil
 		case raw.Whole != nil:
 			return w.add(raw.Type, raw.Whole, nil)
 		case int64(len(raw.Zlib)) > raw.Size+raw.Size/64+16:
-			return w.whole(sha)
+			return w.file(sha)
 		}
 		return w.entry(raw.Type, raw.Size, func() error { _, err := w.buf.Write(raw.Zlib); return err })
 	})
 }
 
-func (w *copyWriter) whole(sha gitpack.SHA) error {
+func (w *copyWriter) whole(sha gitpack.SHA) error { return w.object(sha, false) }
+
+func (w *copyWriter) file(sha gitpack.SHA) error { return w.object(sha, w.blobsOnly) }
+
+func (w *copyWriter) object(sha gitpack.SHA, blob bool) error {
 	t, data, err := w.c.objs.Get(w.c.ctx, sha)
+	if err == nil && blob && t != gitpack.Blob {
+		return ErrMalformed
+	}
 	if errors.Is(err, ErrLarge) {
 		w.large = append(w.large, sha)
 		return nil

@@ -123,6 +123,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeNotFastForward, "the history mark moves only to a commit that the store proves to descend from it", nil)
 	case errors.Is(err, errUpstreamBehind):
 		s.writeError(w, api.CodeNotFastForward, "the upstream tip moves only to a commit that the store proves to descend from it", nil)
+	case errors.Is(err, errHomeNotForward):
+		s.writeError(w, api.CodeNotFastForward, "the ref is guarded as forward: the server does not prove that the new commit descends from the accepted one", nil)
 	case errors.Is(err, errNotFastForward):
 		s.writeError(w, api.CodeNotFastForward, "a numbered ref moves only along one-parent commits from its tip, and is not deleted", nil)
 	case errors.Is(err, errPositionsPending):
@@ -192,13 +194,14 @@ func clientCanceled(r *http.Request, err error) bool {
 }
 
 var (
-	errForbidden     = errors.New("server: repository forbidden")
-	errBody          = errors.New("server: invalid body")
-	errUnauthorized  = errors.New("server: grant not accepted")
-	errRefNotGranted = errors.New("server: ref not in the grant")
-	errWrongScope    = errors.New("server: grant scope refused")
-	errNotWritable   = errors.New("server: grant cannot write")
-	errProtected     = errors.New("server: ref protected")
+	errHomeNotForward = errors.New("server: a push moves a forward ref back")
+	errForbidden      = errors.New("server: repository forbidden")
+	errBody           = errors.New("server: invalid body")
+	errUnauthorized   = errors.New("server: grant not accepted")
+	errRefNotGranted  = errors.New("server: ref not in the grant")
+	errWrongScope     = errors.New("server: grant scope refused")
+	errNotWritable    = errors.New("server: grant cannot write")
+	errProtected      = errors.New("server: ref protected")
 )
 
 // knownCauses are the sentinel errors whose names a log line may hold: each is a fixed string that carries no data.

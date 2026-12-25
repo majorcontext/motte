@@ -39,6 +39,7 @@ var (
 	ErrBusy               = errors.New("motte: busy")
 	ErrHomeElsewhere      = errors.New("motte: the home of the repository is another server")
 	ErrHomeCopying        = errors.New("motte: the commit is on its way from the home of the repository")
+	ErrHomePushing        = errors.New("motte: the commit is on its way to the home of the repository")
 	ErrHomeUnavailable    = errors.New("motte: the home of the repository gave no answer")
 	ErrHomeRefRewritten   = errors.New("motte: the home moved a guarded ref to a commit that does not descend from the accepted one")
 	ErrHomeRefChanged     = errors.New("motte: the home moved a fixed ref")
@@ -87,6 +88,7 @@ var sentinels = map[api.Code]error{
 	api.CodeBusy:               ErrBusy,
 	api.CodeHomeElsewhere:      ErrHomeElsewhere,
 	api.CodeHomeCopying:        ErrHomeCopying,
+	api.CodeHomePushing:        ErrHomePushing,
 	api.CodeHomeUnavailable:    ErrHomeUnavailable,
 	api.CodeHomeRefRewritten:   ErrHomeRefRewritten,
 	api.CodeHomeRefChanged:     ErrHomeRefChanged,

@@ -235,19 +235,28 @@ func (s *Server) refuse(hr *homeRead, ref api.Ref, old, reason string) error {
 // homeDescends copies the new commit of a guarded ref and proves that it descends from old. A commit that the walk
 // finds missing says nothing about the ref, so it is copied too and the walk starts again.
 func (s *Server) homeDescends(r *http.Request, hr *homeRead, ref api.Ref, old string) error {
+	reason, err := s.descendsFrom(r, hr, ref, old)
+	if reason != "" {
+		return s.refuse(hr, ref, old, reason)
+	}
+	return err
+}
+
+// descendsFrom returns why ref does not descend from old, or why that is not proven, and "" when it does.
+func (s *Server) descendsFrom(r *http.Request, hr *homeRead, ref api.Ref, old string) (string, error) {
 	tip, err := gitpack.ParseSHA(ref.Commit)
 	if err != nil {
-		return err
+		return "", err
 	}
 	base, err := gitpack.ParseSHA(old)
 	if err != nil {
-		return err
+		return "", err
 	}
 	hr.h.resumeFrom(hr.repo, base)
 	need := tip
 	for range homeAttempts {
 		if _, err := s.copyMissing(r.Context(), hr.repo, hr.h, hr.wait, need); err != nil {
-			return homeLacks(err, hr.h, need)
+			return "", homeLacks(err, hr.h, need)
 		}
 		err := s.walkHome(r, hr.repo, tip, base)
 		var gap *walkGapError
@@ -256,13 +265,13 @@ func (s *Server) homeDescends(r *http.Request, hr *homeRead, ref api.Ref, old st
 			need = gap.commit
 			continue
 		case errors.Is(err, errWalkTooLong):
-			return s.refuse(hr, ref, old, homeUnproven)
+			return homeUnproven, nil
 		case errors.Is(err, errUpstreamBehind):
-			return s.refuse(hr, ref, old, homeNotDescended)
+			return homeNotDescended, nil
 		}
-		return err
+		return "", err
 	}
-	return &homeError{code: api.CodeHomeCopying, home: hr.h.name, commit: ref.Commit}
+	return "", &homeError{code: api.CodeHomeCopying, home: hr.h.name, commit: ref.Commit}
 }
 
 func (s *Server) walkHome(r *http.Request, repo store.Repo, tip, old gitpack.SHA) error {

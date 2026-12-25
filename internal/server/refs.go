@@ -77,11 +77,7 @@ func (s *Server) moveRef(ctx context.Context, c call, w refWrite) (meta.Ref, err
 		return meta.Ref{}, s.homeBefore(ctx, repo, err)
 	}
 	if c.fromServer() && !w.Remove {
-		err := s.requireCommit(ctx, c, w.SHA)
-		if errors.Is(err, errNotFastForward) {
-			err = store.ErrNotFound
-		}
-		if err != nil {
+		if err := s.holdsCommit(ctx, c, w.SHA); err != nil {
 			return meta.Ref{}, err
 		}
 	}
@@ -101,6 +97,15 @@ func (s *Server) moveRef(ctx context.Context, c call, w refWrite) (meta.Ref, err
 	ref, err := s.writeRef(ctx, c, w, num)
 	endSwap(err)
 	return ref, err
+}
+
+// holdsCommit is store.ErrNotFound for a name that this server lacks or that is no commit.
+func (s *Server) holdsCommit(ctx context.Context, c call, sha string) error {
+	err := s.requireCommit(ctx, c, sha)
+	if errors.Is(err, errNotFastForward) {
+		return store.ErrNotFound
+	}
+	return err
 }
 
 // homeBefore puts the refusal of a repository with a home elsewhere before err, the failure of a step that runs before

@@ -683,10 +683,35 @@ func (s *Server) getRef(w http.ResponseWriter, r *http.Request, c call) error {
 	if h != nil {
 		return s.getHomeRef(w, r, c, h, guards, name)
 	}
+	if c.fromServer() && (err == nil || errors.Is(err, meta.ErrNotFound)) {
+		return s.getRefFromServer(w, r, c, name, ref, err)
+	}
 	if err != nil {
 		return err
 	}
 	s.writeJSON(w, http.StatusOK, refView(ref))
+	return nil
+}
+
+// getRefFromServer answers a read of the key of another server, and says whether a write of that key would be refused,
+// so that the other server sends no commit for nothing.
+func (s *Server) getRefFromServer(w http.ResponseWriter, r *http.Request, c call, name string, ref meta.Ref, missing error) error {
+	rules, err := s.index.RefRules(r.Context(), c.claims.Repo)
+	if err != nil {
+		return err
+	}
+	_, upstream := upstreamBranch(name)
+	out := refView(ref)
+	out.Protected = upstream || refname.MatchAny(rules.Protected, name)
+	if missing == nil {
+		out.Fixed = refname.MatchAny(rules.Fixed, name)
+		s.writeJSON(w, http.StatusOK, out)
+		return nil
+	}
+	if !out.Protected {
+		return missing
+	}
+	s.writeError(w, api.CodeNotFound, "not found", map[string]any{"protected": true})
 	return nil
 }
 
@@ -702,7 +727,7 @@ func (s *Server) swapRef(w http.ResponseWriter, r *http.Request, c call) error {
 	if req.Expect < 0 || !lowerHex(req.Commit, 40, 40) {
 		return store.ErrInvalid
 	}
-	ref, err := s.writeRefAs(r.Context(), c, refWrite{Name: name, Expect: req.Expect, SHA: req.Commit})
+	ref, err := s.writeRefOrHome(r, c, refWrite{Name: name, Expect: req.Expect, SHA: req.Commit})
 	if err != nil {
 		return err
 	}
@@ -719,7 +744,7 @@ func (s *Server) deleteRef(w http.ResponseWriter, r *http.Request, c call) error
 	if err != nil || expect < 1 {
 		return store.ErrInvalid
 	}
-	if _, err := s.writeRefAs(r.Context(), c, refWrite{Name: name, Expect: expect, Remove: true}); err != nil {
+	if _, err := s.writeRefOrHome(r, c, refWrite{Name: name, Expect: expect, Remove: true}); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)

@@ -102,7 +102,8 @@ count internal/server/historyroutes servers 39
 count internal/server/historyroutes schemas 6
 count internal/server/historyroutes processes 1
 # The tests of the reads from the home of a repository start three servers each: the home, the server that reads from it, and a front that cuts, changes or holds the calls between them. The six tests of the guarded refs add 18.
-count internal/server/homereads servers 67
+# The six rigs of the pushes to the home are of three servers each: what a push sends, what it refuses, how it goes on, how it starts again, a lost claim, and a repository of this server. They add 18.
+count internal/server/homereads servers 85
 # The large blob tests of the blob routes have a package of their own: each streams blobs of many MiB through the routes, so that their time does not count against internal/server.
 # They start the blob route cases on SQLite, the large upload and early end cases, the blob length rules, and the slow upload test: 5 servers, 2 of them on PostgreSQL.
 count internal/server/bigblobs servers 5

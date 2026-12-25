@@ -45,6 +45,7 @@ const (
 	CodeBusy               Code = "vcs_busy"
 	CodeHomeElsewhere      Code = "vcs_home_elsewhere"
 	CodeHomeCopying        Code = "vcs_home_copying"
+	CodeHomePushing        Code = "vcs_home_pushing"
 	CodeHomeUnavailable    Code = "vcs_home_unavailable"
 	CodeHomeRefRewritten   Code = "vcs_home_ref_rewritten"
 	CodeHomeRefChanged     Code = "vcs_home_ref_changed"
@@ -96,6 +97,7 @@ var statuses = map[Code]int{
 	CodeBusy:               http.StatusServiceUnavailable,
 	CodeHomeElsewhere:      http.StatusConflict,
 	CodeHomeCopying:        http.StatusServiceUnavailable,
+	CodeHomePushing:        http.StatusServiceUnavailable,
 	CodeHomeUnavailable:    http.StatusServiceUnavailable,
 	CodeHomeRefRewritten:   http.StatusConflict,
 	CodeHomeRefChanged:     http.StatusConflict,
@@ -209,6 +211,9 @@ type Ref struct {
 	Name       string `json:"name"`
 	Commit     string `json:"commit"`
 	Generation int64  `json:"generation"`
+	// Protected and Fixed tell the key of another server that a write of the ref will be refused. Only such a key gets them.
+	Protected bool `json:"protected,omitempty"`
+	Fixed     bool `json:"fixed,omitempty"`
 }
 
 type Refs struct {

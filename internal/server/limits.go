@@ -34,8 +34,9 @@ type Limits struct {
 	PositionPage int
 	// WriteStall is the longest that a write of one chunk of a response waits for its client to read. Zero takes 5 seconds.
 	WriteStall time.Duration
-	// HomeWait is the longest that a request waits for the copy of a commit from the home of its repository, HomeCall
-	// the time limit of a read of refs there, and HomeIdle the longest wait of a copy for its next part.
+	// HomeWait is the longest that a request waits for the copy of a commit from or to the home of its repository,
+	// HomeCall the time limit of a read or a write of refs there, and HomeIdle the longest wait of a copy for its next
+	// part.
 	HomeWait, HomeCall, HomeIdle time.Duration
 	// AncestorWalk is the most commits that a walk visits to prove that a new tip descends from the recorded one. The
 	// default, 65,536, is the most that the memory of the walk allows.

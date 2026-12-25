@@ -23,7 +23,10 @@ var errStop = errors.New("the client stops")
 
 func (s *closedSink) Chain(shas []gitpack.SHA) error { s.chain = slices.Clone(shas); return nil }
 func (s *closedSink) Large([]gitpack.SHA) error      { s.t.Error("a large blob"); return nil }
-func (s *closedSink) Window(_ int, complete bool) error {
+func (s *closedSink) Window(tip gitpack.SHA, n int, complete bool) error {
+	if n > 0 && !s.got[tip] {
+		s.t.Errorf("a window ends at %s, which did not arrive", tip)
+	}
 	s.complete = complete
 	return nil
 }

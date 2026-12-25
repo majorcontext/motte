@@ -22,6 +22,8 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/hist"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/meta"
+	"go.majorcontext.com/motte/meta/sqlite"
 	"go.majorcontext.com/motte/testserver"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -127,13 +129,18 @@ func (c *countedCalls) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 
-// TestARefWriteOfARepoWithAHomeElsewhereIsRefusedOnce: the refusal is no lost compare, so nothing may send it again.
+// TestARefWriteOfARepoWithAHomeElsewhereIsRefusedOnce: the server does not know the home, and the refusal is no lost compare, so nothing may send it again.
 func TestARefWriteOfARepoWithAHomeElsewhereIsRefusedOnce(t *testing.T) {
 	t.Parallel()
-	srv := testserver.Start(t, testserver.InMemory(), testserver.WithHomes("east"))
+	db, err := sqlite.Open(t.Context(), sqlite.Memory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	srv := testserver.Start(t, testserver.WithMeta(db))
 	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
 	path := "repo_" + strings.Repeat("a", 26)
-	if err := op.PutRepo(t.Context(), path, api.PutRepoRequest{Name: "n", Owner: "o", Home: "east", Guards: &api.HomeGuards{}}); err != nil {
+	if err := db.CreateRepo(t.Context(), meta.Repo{Path: path, Name: "n", Owner: "o", Home: "unknown"}, "native:"+path, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: "native:" + path}); err != nil {

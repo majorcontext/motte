@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"io"
 	"regexp"
 	"strings"
@@ -101,6 +102,16 @@ func TestAnotherServerReadsRefsAndMovesUnprotectedOnes(t *testing.T) {
 	swap(write, "topic", topic.Generation-1, r.root, 409, api.CodeGenerationConflict)
 	if err := write.DeleteRef(ctx, "topic", topic.Generation); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := read.Ref(ctx, "main"); err != nil || !got.Protected || got.Fixed {
+		t.Errorf("a protected ref = %+v, %v, want it marked", got, err)
+	}
+	var absent *client.Error
+	if _, err := read.Ref(ctx, "release/1"); !errors.As(err, &absent) || absent.Status != 404 || absent.Details["protected"] != true {
+		t.Errorf("a protected name = %v, want 404 with the mark", err)
+	}
+	if got, err := r.Client(r.ReadGrant(t, r.Text)).Ref(ctx, "main"); err != nil || got.Protected {
+		t.Errorf("another reader got %+v, %v, want no mark", got, err)
 	}
 	swap(write, "main", main.Generation, c1, 403, api.CodeRefProtected)
 	swap(write, "release/1", 0, c1, 403, api.CodeRefProtected)
