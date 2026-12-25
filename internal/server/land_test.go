@@ -343,7 +343,7 @@ func TestLandRecoversAClaimedItemAndLeadsAcrossReplicas(t *testing.T) {
 		t.Cleanup(replica.Close)
 		second := httptest.NewServer(replica.Handler())
 		t.Cleanup(second.Close)
-		other := client.New(second.URL, client.StaticGrant(l.MergeGrant(t, l.repo)))
+		other := client.New(second.URL, client.StaticGrant(l.MergeGrant(t, l.repo)), client.WithBudget(0))
 
 		var o objSet
 		lost := o.commit(map[string]string{"lost": "1"}, "", "lost", l.root)
@@ -440,7 +440,7 @@ func TestLandKeepsOneTerminalResultWhenTheFailureIsNotRecorded(t *testing.T) {
 		srv := httptest.NewServer(closing(t, server.New(server.Config{Meta: store, Bucket: l.Bucket, Verifier: l.Verifier,
 			Lands: server.LandsConfig{Poll: 2 * time.Millisecond}})).Handler())
 		t.Cleanup(srv.Close)
-		c := client.New(srv.URL, client.StaticGrant(l.MergeGrant(t, l.repo)))
+		c := client.New(srv.URL, client.StaticGrant(l.MergeGrant(t, l.repo)), client.WithBudget(0))
 		_, err := c.Land(context.Background(), l.repo, api.LandRequest{Ref: "main", Base: l.root, Head: l.root})
 		refuses(t, err, client.ErrLandInvalid, 400)
 	})
@@ -477,7 +477,7 @@ func TestALandOnAFixedRefIsRefused(t *testing.T) {
 		srv := httptest.NewServer(closing(t, server.New(server.Config{Meta: fixFirst{l.Meta}, Bucket: l.Bucket, Verifier: l.Verifier,
 			Lands: server.LandsConfig{Poll: 2 * time.Millisecond}})).Handler())
 		t.Cleanup(srv.Close)
-		_, err := client.New(srv.URL, client.StaticGrant(l.MergeGrant(t, l.repo))).Land(context.Background(), l.repo, api.LandRequest{Ref: "main", Base: l.root, Head: head})
+		_, err := client.New(srv.URL, client.StaticGrant(l.MergeGrant(t, l.repo)), client.WithBudget(0)).Land(context.Background(), l.repo, api.LandRequest{Ref: "main", Base: l.root, Head: head})
 		refuses(t, err, client.ErrRefFixed, 403)
 		if ref, err := l.merge.Ref(context.Background(), "main"); err != nil || ref.Commit != l.root {
 			t.Errorf("main = %+v, %v, want it at %s", ref, err, l.root)
@@ -499,7 +499,7 @@ func TestLandRetriesWhenTheProtectedListCannotBeRead(t *testing.T) {
 		srv := httptest.NewServer(closing(t, server.New(server.Config{Meta: &failProtected{Store: l.Meta}, Bucket: l.Bucket, Verifier: l.Verifier,
 			Lands: server.LandsConfig{Poll: 2 * time.Millisecond}})).Handler())
 		t.Cleanup(srv.Close)
-		c := client.New(srv.URL, client.StaticGrant(l.WriteGrant(t, l.repo)))
+		c := client.New(srv.URL, client.StaticGrant(l.WriteGrant(t, l.repo)), client.WithBudget(0))
 		if _, err := c.Land(context.Background(), l.repo, api.LandRequest{Ref: "feature", Base: l.root, Head: head}); err != nil {
 			t.Fatalf("a backend error stored a result: %v", err)
 		}
@@ -522,7 +522,7 @@ func TestLandLeaderWaitsForTheLeaseOfAnotherOwnerAndThenLands(t *testing.T) {
 		srv := httptest.NewServer(closing(t, server.New(server.Config{Meta: l.Meta, Bucket: l.Bucket, Verifier: l.Verifier,
 			Lands: server.LandsConfig{Lease: time.Hour, Poll: time.Millisecond, Timeout: 5 * time.Second}})).Handler())
 		t.Cleanup(srv.Close)
-		c := client.New(srv.URL, client.StaticGrant(l.MergeGrant(t, l.repo)))
+		c := client.New(srv.URL, client.StaticGrant(l.MergeGrant(t, l.repo)), client.WithBudget(0))
 		var wg sync.WaitGroup
 		errs := make([]error, len(heads))
 		for i, h := range heads {
@@ -556,7 +556,7 @@ func TestLandLeaderTakesTheLeaseAtTheEndOfAnotherOwnersLease(t *testing.T) {
 		timers := clk.Trap().NewTimer()
 		done := make(chan error, 1)
 		go func() {
-			_, err := client.New(srv.URL, client.StaticGrant(l.MergeGrant(t, l.repo))).Land(ctx, l.repo, api.LandRequest{Ref: "main", Base: l.root, Head: head})
+			_, err := client.New(srv.URL, client.StaticGrant(l.MergeGrant(t, l.repo)), client.WithBudget(0)).Land(ctx, l.repo, api.LandRequest{Ref: "main", Base: l.root, Head: head})
 			done <- err
 		}()
 		for range 3 {

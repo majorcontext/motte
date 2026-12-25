@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -107,7 +109,7 @@ func TestAHistoryPackHoldsTheWindowAndThePreImagesOfItsChanges(t *testing.T) {
 	t.Parallel()
 	e := newEnvOn(t, func(t testing.TB) *testserver.Server { return testserver.Start(t, testserver.WithHistoryPack()) })
 	e.want(e.claim("w1", 1, repoText), 200, "")
-	node := client.New(e.url, client.StaticGrant(e.nodeGrant("w1", 1)))
+	node := client.New(e.url, client.StaticGrant(e.nodeGrant("w1", 1)), client.WithBudget(0))
 	var all []client.Object
 	put := func(t gitpack.Type, data []byte) gitpack.SHA {
 		all = append(all, client.Object{Type: t.String(), Data: data})
@@ -204,7 +206,7 @@ func TestAHistoryPackIsCutByItsBoundsAndRefusedWhenBuildsAreBusy(t *testing.T) {
 	for _, queue := range []int{1, 0} {
 		e := newEnvOn(t, limits(queue))
 		e.want(e.claim("w1", 1, repoText), 200, "")
-		node := client.New(e.url, client.StaticGrant(e.nodeGrant("w1", 1)))
+		node := client.New(e.url, client.StaticGrant(e.nodeGrant("w1", 1)), client.WithBudget(0))
 		tree := gitpack.Hash(gitpack.Tree, nil)
 		c0 := []byte("tree " + tree.String() + "\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nc0\n")
 		c1 := []byte("tree " + tree.String() + "\nparent " + gitpack.Hash(gitpack.Commit, c0).String() + "\nauthor a <a@b> 2 +0000\ncommitter a <a@b> 2 +0000\n\nc1\n")
@@ -245,9 +247,10 @@ func TestAHistoryPackSendsItsWindowBeforeItsFirstPackIsReady(t *testing.T) {
 			return nil
 		}}))
 	})
-	defer close(gate)
+	open := sync.OnceFunc(func() { close(gate) })
+	defer open()
 	e.want(e.claim("w1", 1, repoText), 200, "")
-	node := client.New(e.url, client.StaticGrant(e.nodeGrant("w1", 1)))
+	node := client.New(e.url, client.StaticGrant(e.nodeGrant("w1", 1)), client.WithBudget(0))
 	data := []byte("a blob in a pack of its own\n")
 	sha := gitpack.Hash(gitpack.Blob, data)
 	tree := append([]byte("100644 f\x00"), sha[:]...)
@@ -263,27 +266,40 @@ func TestAHistoryPackSendsItsWindowBeforeItsFirstPackIsReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+e.nodeGrant("w1", 1))
-	head := make(chan error, 1)
+	head, end := make(chan error, 1), make(chan error, 1)
 	go func() {
 		resp, err := http.DefaultClient.Do(req)
-		if err == nil {
-			defer func() { _ = resp.Body.Close() }()
-			_, err = io.ReadFull(resp.Body, make([]byte, 5))
+		if err != nil {
+			head <- err
+			end <- err
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body := bufio.NewReader(resp.Body)
+		f, err := api.ReadHistoryFrame(body)
+		if err == nil && f.Tag != api.FrameHistoryWindow {
+			err = fmt.Errorf("the first frame has the tag %d", f.Tag)
 		}
 		head <- err
+		for err == nil && f.Tag != api.FrameEnd {
+			if f, err = api.ReadHistoryFrame(body); err == nil && f.Tag == api.FrameError {
+				err = fmt.Errorf("an error frame: %+v", f.Err)
+			}
+		}
+		end <- err
 	}()
 	select {
 	case <-blocked:
-	case <-time.After(5 * time.Second): //lint:allow wallclock the read comes from a server outside any bubble
-		t.Fatal("the build read no pack after the plan")
+	case err := <-end:
+		t.Fatalf("the build read no pack after the plan: %v", err)
 	}
-	select {
-	case err := <-head:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second): //lint:allow wallclock the frame comes from a server outside any bubble
-		t.Error("the window frame waits for the first pack")
+	if err := <-head; err != nil {
+		t.Fatal(err)
+	}
+	open()
+	// A window frame that waits for the first pack comes only when the deadline of the build ends the answer with an error.
+	if err := <-end; err != nil {
+		t.Fatalf("the window frame did not come before the first pack: %v", err)
 	}
 }
 
@@ -292,7 +308,7 @@ func TestAServerWithTheHistoryPackSwitchOffAnswersLikeAServerWithoutTheRoute(t *
 	e := newEnvOn(t, sqliteBackend)
 	e.want(e.claim("w1", 1, repoText), 200, "")
 	c := []byte("tree " + gitpack.Hash(gitpack.Tree, nil).String() + "\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nc\n")
-	node := client.New(e.url, client.StaticGrant(e.nodeGrant("w1", 1)))
+	node := client.New(e.url, client.StaticGrant(e.nodeGrant("w1", 1)), client.WithBudget(0))
 	if _, err := node.PutObjects(t.Context(), []client.Object{{Type: "tree"}, {Type: "commit", Data: c}}); err != nil {
 		t.Fatal(err)
 	}
@@ -307,10 +323,10 @@ func TestTheSinceCheckOfAHistoryPackGrowsTheReservationOfItsRequest(t *testing.T
 	srv := server.New(server.Config{Meta: testhook.Of(ts).Meta, Bucket: testhook.Of(ts).Bucket, Verifier: testhook.Of(ts).Verifier, HistoryPack: true})
 	web := httptest.NewServer(srv.Handler())
 	t.Cleanup(web.Close)
-	if _, err := client.New(web.URL, client.StaticGrant(ts.OperatorGrant(t))).Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repoText}); err != nil {
+	if _, err := client.New(web.URL, client.StaticGrant(ts.OperatorGrant(t)), client.WithBudget(0)).Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repoText}); err != nil {
 		t.Fatal(err)
 	}
-	node := client.New(web.URL, client.StaticGrant(ts.NodeGrant(t, "w1", 1, repoText)))
+	node := client.New(web.URL, client.StaticGrant(ts.NodeGrant(t, "w1", 1, repoText)), client.WithBudget(0))
 	root := func(msg string) []byte {
 		return []byte("tree " + gitpack.Hash(gitpack.Tree, nil).String() + "\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\n" + msg + "\n")
 	}

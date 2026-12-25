@@ -37,7 +37,7 @@ const (
 )
 
 // patient lets a call take as long as a loaded machine needs: the tests set their time limits at the server.
-var patient = client.WithBudget(time.Minute)
+var patient = client.WithBudget(0)
 
 // rig is a repository on two servers. The refs live at home, and near reaches home only through front.
 type rig struct {

@@ -35,7 +35,7 @@ func TestHTTPStoreSpeaksTheStoreWire(t *testing.T) {
 	ctx := context.Background()
 	srv := testserver.Start(t, testserver.WithPostgres(""))
 	const repo = "gh:acme/widgets"
-	cl := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
+	cl := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)), client.WithBudget(0))
 	if _, err := cl.Claim(ctx, "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo}); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestARefWriteOfARepoWithAHomeElsewhereIsRefusedOnce(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	srv := testserver.Start(t, testserver.WithMeta(db))
-	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
+	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)), client.WithBudget(0))
 	path := "repo_" + strings.Repeat("a", 26)
 	if err := db.CreateRepo(t.Context(), meta.Repo{Path: path, Name: "n", Owner: "o", Home: "unknown"}, "native:"+path, ""); err != nil {
 		t.Fatal(err)
@@ -170,7 +170,7 @@ func TestHTTPStoreBlobTransfersIgnoreTheTimeoutOfTheClient(t *testing.T) {
 	t.Parallel()
 	srv := testserver.Start(t)
 	const repo = "gh:acme/widgets"
-	if _, err := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t))).Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo}); err != nil {
+	if _, err := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)), client.WithBudget(0)).Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo}); err != nil {
 		t.Fatal(err)
 	}
 	st := &store.HTTPStore{BaseURL: srv.URL, Grant: client.StaticGrant(srv.NodeGrant(t, "w1", 1, repo)), Client: &http.Client{Timeout: 1}}

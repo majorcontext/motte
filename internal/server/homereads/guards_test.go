@@ -94,7 +94,7 @@ func TestAGuardedBranchMovesBackOnlyWhenAnOperatorAcceptsIt(t *testing.T) {
 	accept := api.AcceptHomeRef{Ref: "main", From: one, To: side}
 	failsWith(t, r.operator().AcceptHomeRef(t.Context(), path, accept), 409, api.CodeGenerationConflict, map[string]string{"commit": three})
 	accept.From = three
-	failsWith(t, client.New(r.near.URL, client.StaticGrant(r.near.MergeGrant(t, repo))).AcceptHomeRef(t.Context(), path, accept), 403, api.CodeRepoForbidden, nil)
+	failsWith(t, client.New(r.near.URL, client.StaticGrant(r.near.MergeGrant(t, repo)), client.WithBudget(0)).AcceptHomeRef(t.Context(), path, accept), 403, api.CodeRepoForbidden, nil)
 	r.refused("main", api.CodeHomeRefRewritten, "not_descended", three, side, "main")
 	if err := r.operator().AcceptHomeRef(t.Context(), path, accept); err != nil {
 		t.Fatal(err)
@@ -115,7 +115,7 @@ func TestAFixedRefStaysAtItsFirstCommit(t *testing.T) {
 	r.at(tag, one)
 	two := r.grow("two", tag, one)
 	r.refused(tag, api.CodeHomeRefChanged, "fixed", one, two, quoted)
-	home := client.New(r.home.URL, client.StaticGrant(r.home.MergeGrant(t, repo)))
+	home := client.New(r.home.URL, client.StaticGrant(r.home.MergeGrant(t, repo)), client.WithBudget(0))
 	cur, err := home.Ref(t.Context(), tag)
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +158,7 @@ func TestAWalkThatCannotEndIsNotARewrite(t *testing.T) {
 	two := r.grow("two", "side", one)
 	objs, three := commitOn("three", two)
 	r.push(objs, "main", three)
-	node := client.New(r.near.URL, client.StaticGrant(r.near.NodeGrant(t, "ws1", 1, repo)))
+	node := client.New(r.near.URL, client.StaticGrant(r.near.NodeGrant(t, "ws1", 1, repo)), client.WithBudget(0))
 	if _, err := r.operator().Claim(t.Context(), "ws1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo}); err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +273,7 @@ func TestAFailedReadOfTheRepoRowIsNoMissingCommit(t *testing.T) {
 	if _, err := r.operator().Claim(t.Context(), "ws1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo}); err != nil {
 		t.Fatal(err)
 	}
-	node := client.New(r.near.URL, client.StaticGrant(r.near.NodeGrant(t, "ws1", 1, repo)))
+	node := client.New(r.near.URL, client.StaticGrant(r.near.NodeGrant(t, "ws1", 1, repo)), client.WithBudget(0))
 	store.broken.Store(true)
 	_, err = node.Ref(t.Context(), "main")
 	failsWith(t, err, 500, api.CodeInternal, nil)

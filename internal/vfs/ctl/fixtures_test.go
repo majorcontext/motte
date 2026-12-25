@@ -58,7 +58,7 @@ func startDaemonLogged(t *testing.T, maxLine int, log *slog.Logger, opts ...test
 	t.Helper()
 	const repo = "gh:acme/widgets"
 	srv := testserver.Start(t, append([]testserver.Option{testserver.WithPostgres("")}, opts...)...)
-	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
+	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)), client.WithBudget(0))
 	if _, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo}); err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestControlProtocolFixtures(t *testing.T) {
 func TestRebindFollowsAClaimOfTheStore(t *testing.T) {
 	t.Parallel()
 	d := startDaemon(t, 0)
-	op := client.New(d.srv.URL, client.StaticGrant(d.srv.OperatorGrant(t)))
+	op := client.New(d.srv.URL, client.StaticGrant(d.srv.OperatorGrant(t)), client.WithBudget(0))
 	if _, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 2, Owner: "o", Repo: "gh:acme/widgets"}); err != nil {
 		t.Fatal(err)
 	}

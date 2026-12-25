@@ -55,6 +55,9 @@ func credential(getenv func(string) string) string {
 	return ""
 }
 
+// clientOptions is set only by TestMain: a test has no time limit for a call.
+var clientOptions []client.Option
+
 func newClient(getenv func(string) string, stderr io.Writer, usage string) (*client.Client, int) {
 	tok := credential(getenv)
 	if getenv("MOTTE_URL") == "" || tok == "" {
@@ -66,7 +69,7 @@ func newClient(getenv func(string) string, stderr io.Writer, usage string) (*cli
 		fmt.Fprintln(stderr, err)
 		return nil, 1
 	}
-	return client.New(getenv("MOTTE_URL"), client.StaticGrant(tok), opts...), 0
+	return client.New(getenv("MOTTE_URL"), client.StaticGrant(tok), append(opts, clientOptions...)...), 0
 }
 
 // repoPollEvery is the wait between the calls of `motte repo delete --wait`.

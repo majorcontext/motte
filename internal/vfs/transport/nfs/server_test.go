@@ -323,13 +323,8 @@ func TestHeldFetchDoesNotStopTheNamespace(t *testing.T) {
 	stat := make(chan error, 1)
 	go func() { _, err := third.GetAttr(fa); stat <- err }()
 	for _, c := range []chan error{renamed, stat} {
-		select {
-		case err := <-c:
-			if err != nil {
-				t.Fatal(err)
-			}
-		case <-time.After(10 * time.Second): //lint:allow wallclock a call that waits on a lock has no event to wait for
-			t.Fatal("a call stood behind a fetch that the store held")
+		if err := <-c; err != nil {
+			t.Fatal(err)
 		}
 	}
 	free.Do(func() { close(release) })

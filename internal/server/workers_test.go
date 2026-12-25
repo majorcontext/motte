@@ -4,7 +4,6 @@ import (
 	"context"
 	"slices"
 	"testing"
-	"time"
 
 	"go.majorcontext.com/motte/internal/server"
 	"go.majorcontext.com/motte/internal/testhook"
@@ -25,9 +24,7 @@ func TestDrainJoinsEveryBackgroundWorker(t *testing.T) {
 			t.Fatalf("%s is not running: %v", name, g.Running())
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := g.Drain(ctx); err != nil {
+	if err := g.Drain(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	srv.Close()

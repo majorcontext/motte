@@ -151,7 +151,7 @@ func importPack(h http.Handler, tok, id string, idx, pack []byte) error {
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 	hc := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
-	return client.New(ts.URL, client.StaticGrant(tok), client.WithHTTPClient(hc)).ImportPack(context.Background(), id, idx, pack)
+	return client.New(ts.URL, client.StaticGrant(tok), client.WithHTTPClient(hc), client.WithBudget(0)).ImportPack(context.Background(), id, idx, pack)
 }
 
 func (b *leaseBubble) tip() string {

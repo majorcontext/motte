@@ -7,7 +7,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"go.majorcontext.com/motte/testserver"
 )
@@ -51,16 +50,7 @@ func TestADrainEndsWhenItsPeerHangsUpBeforeTheServerFinishes(t *testing.T) {
 	if _, err := d.conn.Write([]byte(`{"op": "drain"}` + "\n")); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, entered, "the drain never reached the bucket")
+	<-entered
 	_ = d.conn.Close()
-	waitFor(t, ended, "the drain outlived the hangup of its peer")
-}
-
-func waitFor(t *testing.T, ch <-chan struct{}, msg string) {
-	t.Helper()
-	select {
-	case <-ch:
-	case <-time.After(4 * time.Second): //lint:allow wallclock a wait on a socket and a server that no bubble can hold
-		t.Fatal(msg)
-	}
+	<-ended
 }

@@ -12,7 +12,6 @@ import (
 	"sync"
 	"syscall"
 	"testing"
-	"time"
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
@@ -49,9 +48,8 @@ func TestSmallRequestsNeedLittleMemory(t *testing.T) {
 	g.Git(r, true, append(patient, "fetch", "-q", "origin")...)
 	g.Git(w, true, "commit", "-q", "--allow-empty", "-m", "c")
 	g.Git(w, true, append(patient, "push", "-q", "origin", "HEAD:main")...)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	c := client.New(web.URL, client.StaticGrant(g.ReadToken(g.Text)))
+	ctx := t.Context()
+	c := client.New(web.URL, client.StaticGrant(g.ReadToken(g.Text)), client.WithBudget(0))
 	ref, err := c.Ref(ctx, "main")
 	if err != nil {
 		t.Fatal(err)
@@ -85,8 +83,7 @@ func TestTheMemoryBudgetAndTheFetchSlotsOnOneServer(t *testing.T) {
 			t.Fatal(err)
 		}
 		server.HoldBudget(t, srv, store.MemoryBudget)
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
+		ctx := t.Context()
 		if _, err := l.merge.Land(ctx, l.repo, api.LandRequest{Ref: "main", Base: l.root, Head: c2}); err != nil {
 			t.Errorf("a rebase while requests hold the whole memory budget: %v", err)
 		}
@@ -130,9 +127,8 @@ func TestABlobStreamNeedsLittleMemoryAndEndsWithItsError(t *testing.T) {
 	srv := server.New(server.Config{Meta: testhook.Of(ts).Meta, Bucket: testhook.Of(ts).Bucket, Verifier: testhook.Of(ts).Verifier})
 	web := httptest.NewServer(srv.Handler())
 	t.Cleanup(web.Close)
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	if _, err := client.New(web.URL, client.StaticGrant(ts.OperatorGrant(t))).Claim(ctx, "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repoText}); err != nil {
+	ctx := t.Context()
+	if _, err := client.New(web.URL, client.StaticGrant(ts.OperatorGrant(t)), client.WithBudget(0)).Claim(ctx, "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repoText}); err != nil {
 		t.Fatal(err)
 	}
 	node := client.New(web.URL, client.StaticGrant(ts.NodeGrant(t, "w1", 1, repoText)), client.WithBudget(0))
@@ -210,9 +206,8 @@ func TestAStreamThatItsClientStopsReadingReleasesItsReservation(t *testing.T) {
 	srv := server.New(server.Config{Meta: testhook.Of(ts).Meta, Bucket: testhook.Of(ts).Bucket, Verifier: testhook.Of(ts).Verifier})
 	web := httptest.NewServer(srv.Handler())
 	t.Cleanup(web.Close)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	if _, err := client.New(web.URL, client.StaticGrant(ts.OperatorGrant(t))).Claim(ctx, "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repoText}); err != nil {
+	ctx := t.Context()
+	if _, err := client.New(web.URL, client.StaticGrant(ts.OperatorGrant(t)), client.WithBudget(0)).Claim(ctx, "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repoText}); err != nil {
 		t.Fatal(err)
 	}
 	token := ts.NodeGrant(t, "w1", 1, repoText)

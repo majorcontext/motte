@@ -12,7 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 )
@@ -47,7 +46,6 @@ func dial(t *testing.T, path string) peer {
 }
 
 func (p peer) who() (string, error) {
-	_ = p.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := p.Write([]byte(`{"op":"whoami"}` + "\n")); err != nil {
 		return "", err
 	}
@@ -318,7 +316,6 @@ func TestAServerThatTookTheInstanceOfItsPredecessorReportsIt(t *testing.T) {
 	}
 	serveWith(t, srv, l)
 	c := dial(t, path)
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	_, _ = c.Write([]byte(`{"op":"whoami"}` + "\n"))
 	line, err := c.rd.ReadBytes('\n')
 	var a struct{ Instance string }

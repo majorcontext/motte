@@ -15,7 +15,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
@@ -41,7 +40,6 @@ func TestServeClosesConnectionsWhenItStops(t *testing.T) {
 	t.Parallel()
 	d := startDaemon(t, 0)
 	d.stop()
-	d.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := d.rd.ReadByte(); err != io.EOF && !errors.Is(err, syscall.ECONNRESET) {
 		t.Errorf("read after stop = %v, want a closed connection", err)
 	}

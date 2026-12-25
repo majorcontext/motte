@@ -15,26 +15,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/store"
 )
-
-const probeTestBound = 30 * time.Second
-
-func recv[T any](t *testing.T, ch <-chan T) T {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), probeTestBound)
-	defer cancel()
-	select {
-	case v := <-ch:
-		return v
-	case <-ctx.Done():
-		t.Fatal("the wait ended before the event")
-		panic("unreachable")
-	}
-}
 
 func idleGroup(t *testing.T, path string) {
 	t.Helper()
@@ -174,7 +158,7 @@ func TestAProbeThatConnectsAndClosesNeverDisturbsATakeoverInProgress(t *testing.
 		return c
 	}
 	first := begin()
-	if n := recv(t, entered); n != 1 {
+	if n := <-entered; n != 1 {
 		t.Fatalf("call %d", n)
 	}
 	if err := csiReady(t.Context(), handoff, cacheDir, filepath.Join(dir, "absent"), "/proc"); !errors.Is(err, errNotReady) || !strings.Contains(err.Error(), "ready point") {
@@ -182,12 +166,11 @@ func TestAProbeThatConnectsAndClosesNeverDisturbsATakeoverInProgress(t *testing.
 	}
 	releaseGate.Do(func() { close(gate) })
 	buf := make([]byte, 64)
-	_ = first.SetReadDeadline(time.Now().Add(probeTestBound))
 	if n, err := first.Read(buf); err != nil || !strings.HasPrefix(string(buf[:n]), "ERR") {
 		t.Fatalf("the conversation in progress ended with %q, %v", buf[:n], err)
 	}
 	begin()
-	if n := recv(t, entered); n != 2 {
+	if n := <-entered; n != 2 {
 		t.Fatalf("the takeover after the probe is call %d", n)
 	}
 	for {

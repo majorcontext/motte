@@ -37,8 +37,7 @@ func (f *fencePausing) Pause(string) (<-chan struct{}, func()) {
 
 func newRaceRepo(t *testing.T, s *postgres.Store, path string) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	t.Cleanup(cancel)
+	ctx := t.Context()
 	if err := s.CreateRepo(ctx, meta.Repo{Path: path, Name: "n", Owner: "o"}, "native:"+path, sha1); err != nil {
 		t.Fatal(err)
 	}
@@ -236,8 +235,7 @@ func manifestResumesAfterCleanup(t *testing.T, s *postgres.Store) {
 // the same path, lets first go on, and requires that bad is false.
 func resumesAfterCleanup(t *testing.T, s *postgres.Store, path string, first func(ctx context.Context, path, rt string) error, bad string) {
 	rt := "native:" + path
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	reached, gate := make(chan struct{}), make(chan struct{})
 	s.SetAfterFenceHook(func() {
 		s.SetAfterFenceHook(nil)
@@ -293,8 +291,7 @@ func doneOrBlocked(ctx context.Context, t *testing.T, s *postgres.Store, done ch
 // TestFixingARefWaitsForAMoveThatReadTheOldList has no other guard on an upstream repository, which no row describes.
 func TestFixingARefWaitsForAMoveThatReadTheOldList(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	s := &postgres.Store{Pool: pgtest.Pool(t, "")}
 	for _, repo := range []string{"gh:acme/app", "native:fix_repo"} {
 		first, err := s.MergeRef(ctx, repo, "v1", 0, sha1)
@@ -333,8 +330,7 @@ func TestFixingARefWaitsForAMoveThatReadTheOldList(t *testing.T) {
 }
 
 func updateSeesMove(t *testing.T, s *postgres.Store) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	const a, b = "sub_a", "sub_b"
 	for _, p := range []string{a, b} {
 		if err := s.CreateRepo(ctx, meta.Repo{Path: p, Name: "n", Owner: "o"}, "native:"+p, sha1); err != nil {

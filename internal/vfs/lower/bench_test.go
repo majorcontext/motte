@@ -198,7 +198,7 @@ func BenchmarkLayerFirstAccess(b *testing.B) {
 	}}))
 	const repo = "gh:acme/widgets"
 	ctx := b.Context()
-	if _, err := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(b))).Claim(ctx, "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo}); err != nil {
+	if _, err := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(b)), client.WithBudget(0)).Claim(ctx, "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo}); err != nil {
 		b.Fatal(err)
 	}
 	grant := client.StaticGrant(srv.NodeGrant(b, "w1", 1, repo))

@@ -29,7 +29,7 @@ func TestRangeCacheBytesZeroTurnsTheCacheOff(t *testing.T) {
 	for size, wantCached := range map[int64]bool{0: false, 64 << 20: true} {
 		srv := server.New(server.Config{Meta: testhook.Of(ts).Meta, Bucket: testhook.Of(ts).Bucket, Verifier: testhook.Of(ts).Verifier, RangeCacheBytes: size})
 		hs := func() string { hs := httptest.NewServer(srv.Handler()); t.Cleanup(hs.Close); return hs.URL }()
-		read := client.New(hs, client.StaticGrant(ts.ReadGrant(t, repoText)))
+		read := client.New(hs, client.StaticGrant(ts.ReadGrant(t, repoText)), client.WithBudget(0))
 		if _, err := read.Object(t.Context(), names[0].String()); err != nil {
 			t.Fatal(err)
 		}

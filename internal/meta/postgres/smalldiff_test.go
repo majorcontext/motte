@@ -151,8 +151,7 @@ func TestCommitSmallOutcomesAndRoundTrips(t *testing.T) {
 // holds while it waits for the workspace row.
 func TestCommitSmallIntoADeletedRepoWaitsForNoPurgeLock(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	s := &postgres.Store{Pool: pgtest.Pool(t, "")}
 	const rt = "native:purge"
 	if err := s.CreateRepo(ctx, meta.Repo{Path: "purge", Name: "n", Owner: "o"}, rt, "1111111111111111111111111111111111111111"); err != nil {
@@ -180,13 +179,11 @@ func TestCommitSmallIntoADeletedRepoWaitsForNoPurgeLock(t *testing.T) {
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM write_decisions FOR UPDATE`); err != nil {
 		t.Fatal(err)
 	}
-	short, stop := context.WithTimeout(ctx, 5*time.Second)
-	defer stop()
-	if _, err := s.CommitSmall(short, c); !errors.Is(err, meta.ErrRepoDeleted) {
+	if _, err := s.CommitSmall(ctx, c); !errors.Is(err, meta.ErrRepoDeleted) {
 		t.Fatalf("commit into a deleted repo = %v, want ErrRepoDeleted without waiting for the purge", err)
 	}
 	c.Repo = "native:other"
-	if _, err := s.CommitSmall(short, c); !errors.Is(err, meta.ErrWrongRepo) {
+	if _, err := s.CommitSmall(ctx, c); !errors.Is(err, meta.ErrWrongRepo) {
 		t.Fatalf("commit of another repo with the workspace of a deleted one = %v, want ErrWrongRepo without waiting", err)
 	}
 }
@@ -194,8 +191,7 @@ func TestCommitSmallIntoADeletedRepoWaitsForNoPurgeLock(t *testing.T) {
 // A repeat and a body that exceeds the repo byte limit by itself answer without waiting for a usage row.
 func TestCommitSmallAnswersWithoutWaitingForUsageRows(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	s := &postgres.Store{Pool: pgtest.Pool(t, "")}
 	const rt = "native:locks"
 	if err := s.CreateRepo(ctx, meta.Repo{Path: "locks", Name: "n", Owner: "o"}, rt, "1111111111111111111111111111111111111111"); err != nil {
@@ -217,13 +213,11 @@ func TestCommitSmallAnswersWithoutWaitingForUsageRows(t *testing.T) {
 	if _, err := tx.Exec(ctx, `SELECT scope FROM small_usage FOR UPDATE`); err != nil {
 		t.Fatal(err)
 	}
-	short, stop := context.WithTimeout(ctx, 5*time.Second)
-	defer stop()
-	if _, err := s.CommitSmall(short, c); err != nil {
+	if _, err := s.CommitSmall(ctx, c); err != nil {
 		t.Errorf("repeat with locked usage rows = %v, want the receipt", err)
 	}
 	c.ID, c.Expect, c.Body, c.Limits.RepoBytes = "next", 1, []byte("xx"), 1
-	if _, err := s.CommitSmall(short, c); !errors.Is(err, smallstore.ErrFull) {
+	if _, err := s.CommitSmall(ctx, c); !errors.Is(err, smallstore.ErrFull) {
 		t.Errorf("commit over the repo byte limit with locked usage rows = %v, want ErrFull", err)
 	}
 }

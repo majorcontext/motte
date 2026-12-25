@@ -306,9 +306,7 @@ func TestAReposVolumeOfTheOtherServerAForeignTransportAFailedExportAndAnOversize
 	p, g := groupPlugin(t)
 	p.vols["r"] = &volume{ready: true, repos: &reposMount{}}
 	must(t, p.enterCall())
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	if _, err := p.exportGroup(ctx, false); err == nil || !strings.Contains(err.Error(), "not served by the in-tree server") || g.exports != 0 {
+	if _, err := p.exportGroup(t.Context(), false); err == nil || !strings.Contains(err.Error(), "not served by the in-tree server") || g.exports != 0 {
 		t.Fatalf("a repos volume with a call in flight: err %v, exports %d", err, g.exports)
 	}
 	p.leaveCall()

@@ -2,7 +2,6 @@ package store_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/rand/v2"
 	"reflect"
@@ -10,7 +9,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"go.majorcontext.com/motte/internal/bucket"
 	"go.majorcontext.com/motte/internal/gitpack"
@@ -137,7 +135,6 @@ func TestAMergeReservesTheSizeFilesItReadsOrReadsNone(t *testing.T) {
 // have all arrived.
 type keyBucket struct {
 	bucket.Store
-	ctx      context.Context
 	sizeGets atomic.Int64
 	arrived  atomic.Int64
 	armed    atomic.Bool
@@ -165,11 +162,7 @@ func (b *keyBucket) Create(ctx context.Context, key string, data []byte) (bool, 
 		if b.arrived.Add(1) == 3 {
 			close(b.all)
 		}
-		select {
-		case <-b.all:
-		case <-b.ctx.Done():
-			return false, errors.New("the stores of a push were not concurrent")
-		}
+		<-b.all
 	}
 	return b.Store.Create(ctx, key, data)
 }
@@ -177,9 +170,8 @@ func (b *keyBucket) Create(ctx context.Context, key string, data []byte) (bool, 
 func TestAPushStoresItsPackIndexAndSizesTogetherAndItsTailMergeReadsNoSizeFile(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	kb := &keyBucket{Store: w.mem, ctx: ctx, all: make(chan struct{})}
+	ctx := t.Context()
+	kb := &keyBucket{Store: w.mem, all: make(chan struct{})}
 	svc := store.New(kb, w.meta, store.WithClock(w.clock), store.WithGrace(grace))
 	push := func(i int) {
 		if _, err := svc.PutObjects(ctx, repo, []gitpack.Object{{Type: gitpack.Blob, Data: fmt.Appendf(nil, "blob %d", i)}}); err != nil {

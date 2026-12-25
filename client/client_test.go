@@ -45,7 +45,7 @@ func TestWireCodesMapToSentinels(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(api.ErrorBody{Error: api.Error{Code: code, Message: "m"}})
 			}))
 			defer ts.Close()
-			_, err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).Repos(context.Background())
+			_, err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t)), client.WithBudget(0)).Repos(context.Background())
 			var ce *client.Error
 			if !errors.Is(err, want) || !errors.As(err, &ce) || ce.Status != code.Status() || ce.Code != code {
 				t.Fatalf("error = %v, want %v with status %d", err, want, code.Status())
@@ -68,7 +68,7 @@ func TestRedirectIsAnErrorAndLeaksNoGrant(t *testing.T) {
 		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
 	}))
 	defer ts.Close()
-	err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).DeleteWorkspace(context.Background(), "ws1")
+	err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t)), client.WithBudget(0)).DeleteWorkspace(context.Background(), "ws1")
 	if !errors.Is(err, client.ErrRedirect) || leaked {
 		t.Fatalf("error = %v, redirect target called = %v; want ErrRedirect and no call", err, leaked)
 	}
@@ -76,15 +76,13 @@ func TestRedirectIsAnErrorAndLeaksNoGrant(t *testing.T) {
 
 func TestBudgetBoundsACall(t *testing.T) {
 	t.Parallel()
-	release := make(chan struct{})
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-release }))
-	defer ts.Close()
-	defer close(release)
-	start := time.Now()
-	_, err := client.New(ts.URL, client.StaticGrant("g"), client.WithBudget(50*time.Millisecond), client.WithHTTPClient(isolated(t))).Repos(context.Background())
-	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
-		t.Fatalf("error = %v after %v, want a deadline error near the budget", err, time.Since(start))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		_, err := client.New("http://motte.invalid", client.StaticGrant("g"), client.WithBudget(50*time.Millisecond), client.WithHTTPClient(&http.Client{Transport: stuckTrip{}})).Repos(t.Context())
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 50*time.Millisecond {
+			t.Fatalf("error = %v after %v, want a deadline error at the budget", err, time.Since(start))
+		}
+	})
 }
 
 func TestCallCarriesGrantAndTraceContext(t *testing.T) {
@@ -99,7 +97,7 @@ func TestCallCarriesGrantAndTraceContext(t *testing.T) {
 		TraceID: trace.TraceID{1}, SpanID: trace.SpanID{2}, TraceFlags: trace.FlagsSampled,
 	})
 	ctx := trace.ContextWithSpanContext(context.Background(), sc)
-	if _, err := client.New(ts.URL, client.StaticGrant("tok"), client.WithHTTPClient(isolated(t))).Repos(ctx); err != nil {
+	if _, err := client.New(ts.URL, client.StaticGrant("tok"), client.WithHTTPClient(isolated(t)), client.WithBudget(0)).Repos(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if auth != "Bearer tok" || parent != "00-01000000000000000000000000000000-0200000000000000-01" {
@@ -115,7 +113,7 @@ func TestConflictKeepsALargeGeneration(t *testing.T) {
 		_, _ = w.Write([]byte(`{"error":{"code":"vcs_generation_conflict","message":"m","details":{"ref":{"name":"x","commit":"c","generation":9007199254740993}}}}`))
 	}))
 	defer ts.Close()
-	_, err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).SwapRef(context.Background(), "x", 1, "c")
+	_, err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t)), client.WithBudget(0)).SwapRef(context.Background(), "x", 1, "c")
 	if ref, ok := client.CurrentRef(err); !ok || ref.Generation != gen {
 		t.Fatalf("CurrentRef = %v, %v; want generation %d", ref, ok, gen)
 	}
@@ -124,6 +122,13 @@ func TestConflictKeepsALargeGeneration(t *testing.T) {
 // isolated gives a test a transport of its own. The client default is the shared transport of the process, and the
 // Close of any httptest server calls CloseIdleConnections on it, which breaks a request of a parallel test that reuses an
 // idle connection at that moment.
+type stuckTrip struct{}
+
+func (stuckTrip) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
 func isolated(t *testing.T) *http.Client {
 	tr := &http.Transport{}
 	t.Cleanup(tr.CloseIdleConnections)
@@ -147,7 +152,7 @@ func TestPutBlobLeavesTheReaderOpen(t *testing.T) {
 	}))
 	defer ts.Close()
 	body := &closeSpy{Reader: strings.NewReader("blob")}
-	if err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).PutBlob(t.Context(), strings.Repeat("a", 40), 4, body); err != nil || body.closed {
+	if err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t)), client.WithBudget(0)).PutBlob(t.Context(), strings.Repeat("a", 40), 4, body); err != nil || body.closed {
 		t.Errorf("PutBlob = %v, reader closed %v, want the reader open", err, body.closed)
 	}
 }
@@ -171,7 +176,7 @@ func TestBlobStreamRefusesAStreamThatDoesNotMatchItsRequest(t *testing.T) {
 			send(w)
 		}))
 		defer srv.Close()
-		if err := client.New(srv.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).BlobStream(t.Context(), names, func(string, []byte) error { return nil }); err == nil {
+		if err := client.New(srv.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t)), client.WithBudget(0)).BlobStream(t.Context(), names, func(string, []byte) error { return nil }); err == nil {
 			t.Errorf("%s: the stream was accepted", name)
 		}
 	}
@@ -191,7 +196,7 @@ func TestImportPackBodyIsTheJSONOfTheRequest(t *testing.T) {
 		length = r.ContentLength
 	}))
 	defer ts.Close()
-	if err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).ImportPack(context.Background(), "p", index, pack); err != nil {
+	if err := client.New(ts.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t)), client.WithBudget(0)).ImportPack(context.Background(), "p", index, pack); err != nil {
 		t.Fatal(err)
 	}
 	if string(got) != string(want) || length != int64(len(want)) {
@@ -246,7 +251,7 @@ func TestHistoryPackReadsTheFramesAndRefusesAnAnswerOutOfShape(t *testing.T) {
 		}))
 		defer srv.Close()
 		packs := 0
-		got, err := client.New(srv.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t))).HistoryPack(t.Context(), "c", 2, "s", func(w api.HistoryWindow, data []byte) error {
+		got, err := client.New(srv.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t)), client.WithBudget(0)).HistoryPack(t.Context(), "c", 2, "s", func(w api.HistoryWindow, data []byte) error {
 			if w.Commits[0] != "c" || len(data) == 4 && string(data) != "PACK" {
 				t.Errorf("pack %.8q with window %+v", data, w)
 			}
@@ -348,7 +353,7 @@ func TestErrorObserverSeesEachStoreErrorOnceAndNoLocalError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(frames))
 	defer srv.Close()
 	var seen []api.Code
-	cl := client.New(srv.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t)), client.WithErrorObserver(func(e *client.Error) { seen = append(seen, e.Code) }))
+	cl := client.New(srv.URL, client.StaticGrant("g"), client.WithHTTPClient(isolated(t)), client.WithBudget(0), client.WithErrorObserver(func(e *client.Error) { seen = append(seen, e.Code) }))
 	_, err := cl.HistoryPack(t.Context(), "c", 0, "", func(api.HistoryWindow, []byte) error { return nil })
 	var ce *client.Error
 	if !errors.As(err, &ce) || ce.Code != api.CodeRepoDeleted || len(seen) != 1 || seen[0] != api.CodeRepoDeleted {

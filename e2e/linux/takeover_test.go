@@ -59,7 +59,7 @@ func newTakeoverRig(t *testing.T) *takeoverRig {
 	}
 	const repo = "gh:acme/widgets"
 	srv := testserver.Start(t)
-	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
+	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)), client.WithBudget(0))
 	_, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo})
 	mustf(t, err, "claim")
 	grant := srv.NodeGrant(t, "w1", 1, repo)

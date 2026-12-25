@@ -70,7 +70,7 @@ func TestCloseEndsALeaderThatWaitsForAnotherLease(t *testing.T) {
 		var o objSet
 		c1 := o.commit(map[string]string{"a": "1"}, "", "c1", l.root)
 		o.upload(t, l.env, l.repo)
-		_, err := client.New(ts.URL, client.StaticGrant(l.MergeGrant(t, l.repo))).Land(ctx, l.repo, api.LandRequest{Ref: "main", Base: l.root, Head: c1})
+		_, err := client.New(ts.URL, client.StaticGrant(l.MergeGrant(t, l.repo)), client.WithBudget(0)).Land(ctx, l.repo, api.LandRequest{Ref: "main", Base: l.root, Head: c1})
 		refuses(t, err, client.ErrLandTimeout, 504)
 		closed := make(chan struct{})
 		go func() { replica.Close(); close(closed) }()
@@ -195,7 +195,7 @@ func TestAWaitingRequestFindsTheTombstoneOfItsLand(t *testing.T) {
 		timers := clk.Trap().NewTimer()
 		done := make(chan error, 1)
 		go func() {
-			_, err := client.New(srv.URL, client.StaticGrant(l.MergeGrant(t, l.repo))).Land(ctx, l.repo, api.LandRequest{ID: "waiting-id-1", Ref: "main", Base: l.root, Head: c1})
+			_, err := client.New(srv.URL, client.StaticGrant(l.MergeGrant(t, l.repo)), client.WithBudget(0)).Land(ctx, l.repo, api.LandRequest{ID: "waiting-id-1", Ref: "main", Base: l.root, Head: c1})
 			done <- err
 		}()
 		for range 3 {

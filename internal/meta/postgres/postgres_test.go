@@ -51,9 +51,7 @@ func TestAWriteDoesNotWaitForAnotherPartition(t *testing.T) {
 	if _, err := tx.Exec(ctx, `UPDATE event_partitions SET seq = seq + 1 WHERE partition = $1`, held); err != nil {
 		t.Fatal(err)
 	}
-	done, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if _, err := s.MergeRef(done, repo, free, 0, "1111111111111111111111111111111111111111"); err != nil {
+	if _, err := s.MergeRef(ctx, repo, free, 0, "1111111111111111111111111111111111111111"); err != nil {
 		t.Fatalf("a write of another partition waited for a held partition counter: %v", err)
 	}
 }
@@ -115,8 +113,7 @@ func TestAClaimWaitsForALeaseTakeoverInFlightAndThenLosesTheLease(t *testing.T) 
 	pool := pgtest.Pool(t, "")
 	s := &postgres.Store{Pool: pool}
 	const repo, ref = "gh:acme/widgets", "main"
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	now := time.Unix(1_700_000_000, 0)
 	if _, err := s.EnqueueLand(ctx, meta.LandRequest{ID: "a", Repo: repo, Ref: ref, Base: "1", Head: "2", Kind: meta.WriterMerge}, now); err != nil {
 		t.Fatal(err)

@@ -12,12 +12,16 @@ import (
 
 	"github.com/coder/quartz"
 
+	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/signing"
 	"go.majorcontext.com/motte/testserver"
 	"go.majorcontext.com/tools/testcount"
 )
 
-func TestMain(m *testing.M) { os.Exit(testcount.Run(m)) }
+func TestMain(m *testing.M) {
+	clientOptions = []client.Option{client.WithBudget(0)}
+	os.Exit(testcount.Run(m))
+}
 
 func TestRepoCreatePrintsThePathOfANewRepository(t *testing.T) {
 	t.Parallel()

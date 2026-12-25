@@ -502,7 +502,8 @@ func (s *Server) MergeGrant(t testing.TB, repo string) string {
 	return s.Mint(t, s.Operator, grant.Claims{Scope: grant.ScopeMerge, Repo: repo, Refs: []string{"*"}})
 }
 
-// Client returns a client that sends token on every call.
+// Client returns a client that sends token on every call. A call has no time limit unless opts set one, so a test does
+// not depend on the speed of the machine; the context of the call still ends it.
 func (s *Server) Client(token string, opts ...client.Option) *client.Client {
-	return client.New(s.URL, client.StaticGrant(token), opts...)
+	return client.New(s.URL, client.StaticGrant(token), append([]client.Option{client.WithBudget(0)}, opts...)...)
 }

@@ -305,7 +305,7 @@ func TestSmallCommitIsReadableFromAColdReplicaAfterTheWriterIsGone(t *testing.T)
 	c, commit := editChain(base, "one")
 	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", tok, c.request("c1", 1, 0, opOne)), 200, "")
 	e.want(e.claim("ws1", 2, repoText), 200, "")
-	cold := client.New(ts.Replicas[0], client.StaticGrant(e.nodeGrant("ws1", 2)))
+	cold := client.New(ts.Replicas[0], client.StaticGrant(e.nodeGrant("ws1", 2)), client.WithBudget(0))
 	ctx := context.Background()
 	if h, err := cold.OpHeads(ctx); err != nil || h.Generation != 1 || h.Heads[0] != opOne {
 		t.Fatalf("heads = %+v, %v", h, err)

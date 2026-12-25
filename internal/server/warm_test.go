@@ -70,7 +70,7 @@ func coldReplica(t *testing.T, clk quartz.Clock) (*idxBucket, *server.Server, fu
 		_ = res.Body.Close()
 		return res.StatusCode
 	}
-	read := client.New(hs.URL, client.StaticGrant(ts.ReadGrant(t, repoText)))
+	read := client.New(hs.URL, client.StaticGrant(ts.ReadGrant(t, repoText)), client.WithBudget(0))
 	return b, srv, func(ctx context.Context) error { _, err := read.Object(ctx, names[0].String()); return err }, ready
 }
 

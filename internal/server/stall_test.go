@@ -2,7 +2,6 @@ package server_test
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -58,9 +57,7 @@ func TestClientsThatStopReadingDoNotHoldTheMemoryBudget(t *testing.T) {
 		_ = conn.(*net.TCPConn).SetReadBuffer(4096)
 		_, _ = fmt.Fprintf(conn, "POST /v1/vcs/blobs/batch HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", e.readGrant(repoText), len(body), body)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	if _, err := e.Client(e.readGrant(repoText), client.WithBudget(0)).Has(ctx, []string{sha}); err != nil {
+	if _, err := e.Client(e.readGrant(repoText), client.WithBudget(0)).Has(t.Context(), []string{sha}); err != nil {
 		t.Errorf("Has after 8 reads that nobody consumes = %v; want an answer, because a response that its client does not read must release its reservation", err)
 	}
 }

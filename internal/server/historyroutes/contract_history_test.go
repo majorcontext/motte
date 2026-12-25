@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/coder/quartz"
 
@@ -1000,8 +999,7 @@ func historyRequestsAreBounded(t *testing.T, start historyStart) {
 
 	trap := mock.Trap().AfterFunc("history")
 	inRequest := func(f func()) {
-		ctx, stop := context.WithTimeout(context.Background(), time.Minute)
-		defer stop()
+		ctx := t.Context()
 		released := make(chan struct{})
 		go func() {
 			defer close(released)

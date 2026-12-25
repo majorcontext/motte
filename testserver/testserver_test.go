@@ -58,7 +58,7 @@ func TestAReplicaServesTheStateOfTheServer(t *testing.T) {
 	if len(s.Replicas) != 1 {
 		t.Fatalf("replicas = %v, want one URL", s.Replicas)
 	}
-	node := client.New(s.Replicas[0], client.StaticGrant(s.NodeGrant(t, "ws1", 1, "gh:acme/widgets")))
+	node := client.New(s.Replicas[0], client.StaticGrant(s.NodeGrant(t, "ws1", 1, "gh:acme/widgets")), client.WithBudget(0))
 	if _, err := node.PutObjects(context.Background(), []client.Object{{Type: "blob", Data: []byte("x")}}); err != nil {
 		t.Fatalf("put through the replica of a claim made on the first server: %v", err)
 	}

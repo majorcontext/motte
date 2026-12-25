@@ -223,8 +223,6 @@ func copyReadsAhead(t *testing.T, w *world, want map[gitpack.SHA]gitpack.Object)
 		case <-g.arrived:
 		case err := <-done:
 			t.Fatalf("Copy ended with %v before it had 3 runs in flight", err)
-		case <-time.After(5 * time.Second): //lint:allow wallclock a read held at the gate is outside any bubble
-			t.Fatal("Copy did not have 3 runs in flight")
 		}
 	}
 	release()

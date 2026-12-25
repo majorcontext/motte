@@ -31,7 +31,7 @@ const repo = "gh:acme/widgets"
 func newService(t *testing.T, fsys fs.FS) *Service {
 	t.Helper()
 	srv := testserver.Start(t, testserver.WithPostgres(""))
-	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
+	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)), client.WithBudget(0))
 	if _, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: repo}); err != nil {
 		t.Fatal(err)
 	}

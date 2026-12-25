@@ -71,7 +71,7 @@ func (r *csiRig) nodeNamespace(t *testing.T) {
 func (r *csiRig) controlPlane(t *testing.T) string {
 	t.Helper()
 	srv := testserver.Start(t)
-	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)))
+	op := client.New(srv.URL, client.StaticGrant(srv.OperatorGrant(t)), client.WithBudget(0))
 	_, err := op.Claim(t.Context(), "w1", api.ClaimRequest{Epoch: 1, Owner: "o", Repo: volRepo})
 	mustf(t, err, "claim the workspace")
 	var objs []gitpack.Object

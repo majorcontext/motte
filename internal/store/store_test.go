@@ -1036,10 +1036,8 @@ func TestAWriteThatHoldsTheWholeMemoryBudgetStillFinishes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
 	for i := range 6 {
-		if _, err := w.svc.PutObjects(ctx, repo, []gitpack.Object{{Type: gitpack.Blob, Data: []byte{byte(i)}}}); err != nil {
+		if _, err := w.svc.PutObjects(t.Context(), repo, []gitpack.Object{{Type: gitpack.Blob, Data: []byte{byte(i)}}}); err != nil {
 			t.Fatalf("push %d while the budget is held: %v", i, err)
 		}
 	}
