@@ -104,6 +104,8 @@ func restoreHome(t *testing.T, before, after bool) {
 	}
 	main, _ := push("main", "main 1", r.AtHome("main").Commit)
 	topic, _ := push("topic", "topic 1", main)
+	moved, _ := push("moved", "moved 1", main)
+	again, _ := push("again", "again 1", main)
 
 	saved := filepath.Join(t.TempDir(), "backup.db")
 	db, err := sql.Open("sqlite", file)
@@ -115,24 +117,33 @@ func restoreHome(t *testing.T, before, after bool) {
 	branch, last := push("branch", "branch 1", newTopic)
 	lost = append(append(lost, more...), last...)
 	objects := testhook.Of(r.Home).Bucket
+	guards, rules := api.HomeGuards{Forward: []string{"main"}, Fixed: []string{"topic", "moved", "again"}}, []string{"main"}
+	r.must(r.Operator().SetHomeGuards(ctx, hometest.Path, guards))
+	r.At("topic", newTopic)
 
 	r.startHome(r.openFile(saved), objects)
 	release(after)
+	east = r.homeOperator()
+	r.must(east.SetProtectedRefs(ctx, hometest.Repo, rules), east.SetFixedRefs(ctx, hometest.Repo, []string{"topic"}))
 	for _, name := range lost {
 		if r.homeHas(name) {
 			t.Fatalf("the restored home has %s of the time after the backup", name)
 		}
 	}
-	r.Refused("main", api.CodeHomeRefRewritten, "not_descended", newMain, main, "main")
+	_, err = r.Reader().Ref(ctx, "main")
+	hometest.FailsWith(t, err, 409, api.CodeHomeRefRewritten, map[string]string{"reason": "not_descended", "from": newMain, "to": main})
+	_, err = r.Reader().Ref(ctx, "topic")
+	hometest.FailsWith(t, err, 409, api.CodeHomeRefChanged, map[string]string{"reason": "fixed", "from": newTopic, "to": topic})
 	tips, err := testhook.Of(r.Near).Meta.HomeTips(ctx, hometest.Repo)
 	r.must(err)
-	want := map[string]string{"main": newMain, "topic": newTopic, "branch": branch}
+	want := map[string]string{"main": newMain, "topic": newTopic, "branch": branch, "moved": moved, "again": again}
 	for _, tip := range tips {
 		if tip.Commit != want[tip.Name] {
 			t.Errorf("recorded tip = %+v, want %s", tip, want[tip.Name])
 		}
 	}
-	r.must(r.Operator().AcceptHomeRef(ctx, hometest.Path, api.AcceptHomeRef{Ref: "main", From: newMain, To: main}))
+	r.must(r.Operator().SetHomeGuards(ctx, hometest.Path, api.HomeGuards{Forward: []string{}, Fixed: []string{}}),
+		east.SetProtectedRefs(ctx, hometest.Repo, []string{}), east.SetFixedRefs(ctx, hometest.Repo, []string{}))
 	r.At("topic", topic)
 	push("child", "child 1", branch)
 	for _, name := range append(append([]string{newTopic, branch}, more...), last...) {
@@ -140,7 +151,9 @@ func restoreHome(t *testing.T, before, after bool) {
 			t.Fatalf("the home took a push and lacks %s, which its commit reaches", name)
 		}
 	}
-	for _, ref := range []string{"branch", "topic", "main"} {
+	// People changed these two fixed refs on purpose, and this server never accepted that.
+	want["moved"], want["again"] = newMain, newMain
+	for _, ref := range []string{"branch", "topic", "main", "moved", "again"} {
 		cur, _ := r.Reader().Ref(ctx, ref)
 		_, err := node.SwapRef(ctx, ref, cur.Generation, want[ref])
 		if after && err != nil {
@@ -149,6 +162,16 @@ func restoreHome(t *testing.T, before, after bool) {
 		r.must(err)
 		r.At(ref, want[ref])
 	}
+	r.must(east.SetProtectedRefs(ctx, hometest.Repo, rules), east.SetFixedRefs(ctx, hometest.Repo, []string{"topic"}), r.Operator().SetHomeGuards(ctx, hometest.Path, guards))
+	for _, changed := range [][2]string{{"again", again}, {"moved", moved}} {
+		ref, from := changed[0], changed[1]
+		r.Refused(ref, api.CodeHomeRefChanged, "fixed", from, newMain, ref)
+		r.must(r.Operator().AcceptHomeRef(ctx, hometest.Path, api.AcceptHomeRef{Ref: ref, From: from, To: newMain}))
+	}
+	_, err = r.Reader().Refs(ctx)
+	r.must(err)
+	r.At("main", newMain)
+	r.At("topic", newTopic)
 	for _, name := range lost {
 		if !r.homeHas(name) {
 			t.Errorf("the home lacks %s after the pushes", name)
