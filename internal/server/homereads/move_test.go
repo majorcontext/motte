@@ -19,6 +19,7 @@ import (
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/testhook"
 	"go.majorcontext.com/motte/meta"
 	"go.majorcontext.com/motte/testserver"
@@ -615,4 +616,31 @@ func TestAMoveNamesWhatStandsInItsWay(t *testing.T) {
 	if got, err := m.op.PassHomeMove(ctx, path, api.PassHomeMove{WithoutUpstream: true}); err != nil || got.Set != 1 {
 		t.Errorf("a pass after the rules are gone = %+v, %v", got, err)
 	}
+}
+
+// TestAMoveRefusesAHistoryThatCouldNotComeBack covers a history over the limit of the proof of a move back, which would
+// strand the repository at the home. Its commits name one parent many times, so three objects pass the limit.
+func TestAMoveRefusesAHistoryThatCouldNotComeBack(t *testing.T) {
+	t.Parallel()
+	m := newMover(t)
+	base := m.to("main", "base")
+	var objs []gitpack.Object
+	tip := base
+	for n := range 3 {
+		add, _ := commitOn(fmt.Sprint(n))
+		head, rest, _ := bytes.Cut(add[2].Data, []byte("\n"))
+		var data bytes.Buffer
+		fmt.Fprintf(&data, "%s\nparent %s\n", head, tip)
+		data.Write(bytes.Repeat([]byte("parent "+base+"\n"), 340_000))
+		data.Write(rest)
+		add[2].Data = data.Bytes()
+		tip = gitpack.Hash(gitpack.Commit, add[2].Data).String()
+		objs = append(objs, add...)
+	}
+	m.importTo(client.New(m.near.URL, client.StaticGrant(m.near.ImportGrant(t, repo)), patient), objs)
+	if _, err := testhook.Of(m.near).Meta.MergeRef(t.Context(), repo, "wide", 0, tip); err != nil {
+		t.Fatal(err)
+	}
+	_, err := m.op.PassHomeMove(t.Context(), path, api.PassHomeMove{})
+	failsWith(t, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveHistoryLarge), "ref": "wide"})
 }

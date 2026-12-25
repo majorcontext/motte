@@ -50,7 +50,8 @@ type moveServers struct {
 	near, home *testserver.Server
 	env        map[string]string
 	flags      []string
-	kid        string
+	key        grant.Signer
+	east       string
 	repos      []string
 	front      string
 	mu         sync.Mutex
@@ -65,6 +66,8 @@ type moveRun struct {
 	cut    func(n int) (cut, arrives bool)
 	before func(n int, call string)
 	held   time.Time
+	// back is a run with --back and without --to.
+	back bool
 	// clk is the clock of the run, and nil for the real one. inside runs in the home while it reads the body of a call.
 	clk    clock.Clock
 	inside func(call string)
@@ -79,7 +82,7 @@ func newMoveRig(t *testing.T) moveRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.kid = signing.KeyID("sk_", pair.Public())
+	r.key = grant.Signer{Kid: signing.KeyID("sk_", pair.Public()), Key: pair}
 	serve := func(h http.HandlerFunc) string {
 		testcount.Add(t, testcount.Servers)
 		s := httptest.NewServer(h)
@@ -96,11 +99,12 @@ func newMoveRig(t *testing.T) moveRig {
 			proxy.ServeHTTP(w, q)
 		}
 	}
-	east := serve(pass(&r.home))
+	r.east = serve(pass(&r.home))
+	east := r.east
 	v := &devicekey.Verifier{Now: time.Now}
 	r.home = testserver.Start(t, testserver.InMemory(), testserver.WithAudience(east), testserver.WithDeviceKeys(v))
 	v.Keys = testhook.Of(r.home).Meta
-	r.near = testserver.Start(t, testserver.InMemory(), testserver.WithHistory(), testserver.WithHomeAt("east", east, grant.Signer{Kid: r.kid, Key: pair}))
+	r.near = testserver.Start(t, testserver.InMemory(), testserver.WithHistory(), testserver.WithHomeAt("east", east, r.key))
 	r.repos = []string{"native:none"}
 	if _, err := r.admin(r.home).CreateKey(t.Context(), api.CreateKeyRequest{Principal: "west", PublicKey: base64.StdEncoding.EncodeToString(pair.Public().Raw()), Class: "server", Scopes: []string{"read", "write"}, Repos: r.repos}); err != nil {
 		t.Fatal(err)
@@ -207,7 +211,7 @@ func (r moveRig) repo(n int) string {
 	near := testhook.Of(r.near).Meta
 	r.mu.Lock()
 	r.repos = append(r.repos, repo)
-	err := r.admin(r.home).SetKeyRepos(ctx, r.kid, r.repos)
+	err := r.admin(r.home).SetKeyRepos(ctx, r.key.Kid, r.repos)
 	r.mu.Unlock()
 	for _, do := range []func() error{
 		func() error { return r.admin(r.near).PutRepo(ctx, path, api.PutRepoRequest{Name: "n", Owner: "o"}) },
@@ -256,7 +260,11 @@ func (r moveRig) record(run *moveRun, args ...string) (int, string, []string) {
 	env := maps.Clone(r.env)
 	env["MOTTE_URL"] = at + "near"
 	var out bytes.Buffer
-	code := runRepoMove(r.t.Context(), slices.Concat(r.flags, []string{"--home-url", at + "home"}, args), func(k string) string { return env[k] }, &out, &out, clock.Or(run.clk), run.token)
+	flags := r.flags
+	if run.back {
+		flags = append([]string{"--back"}, r.flags[2:]...)
+	}
+	code := runRepoMove(r.t.Context(), slices.Concat(flags, []string{"--home-url", at + "home"}, args), func(k string) string { return env[k] }, &out, &out, clock.Or(run.clk), run.token)
 	run.open.Wait()
 	return code, out.String(), run.calls
 }
@@ -450,7 +458,7 @@ func TestRepoMoveStopsWithTheRepositoryInUse(t *testing.T) {
 		out  string
 	}{
 		{[]string{}, 2, "usage"},
-		{[]string{"--no-rollback=false", path}, 2, "no way back"},
+		{[]string{"--no-rollback=false", path}, 2, "ignores the hold"},
 		{[]string{"--home-key", flag("--key"), path}, 2, "same key"},
 		{[]string{"--home-url", fmt.Sprintf("%s/%d/near/", r.front, 3), path}, 2, "same server"},
 		{[]string{"--to", "west", path}, 1, "invalid_body"},
@@ -485,7 +493,7 @@ func TestRepoMoveStopsWithTheRepositoryInUse(t *testing.T) {
 	if _, err := near.TakeMove(t.Context(), repo, step); err != nil {
 		t.Fatal(err)
 	}
-	if code, out := r.run(nil, path); code != 1 || !strings.Contains(out, "Nothing is lost. Try again after "+step.Until.UTC().Format(time.RFC3339)) || !strings.Contains(out, "works here as before. Run the command again after that time") {
+	if code, out := r.run(nil, path); code != 1 || !strings.Contains(out, "Nothing is lost. Try again after "+step.Until.UTC().Format(time.RFC3339)) || !strings.Contains(out, "works as before. Run the command again after that time") {
 		t.Errorf("a move that another step has: exit %d, %s", code, out)
 	}
 	if err := near.PutMovedRefs(t.Context(), repo, meta.MoveStep{Name: step.Name, Now: step.Now}, nil); err != nil {

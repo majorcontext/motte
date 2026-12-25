@@ -53,9 +53,9 @@ To roll back the home below the release that has these keys: the older release r
 
 ## Move a repository to a home
 
-`motte repo move` gives a repository of this server a home on another motte server (`docs/architecture.md`, section Move to a home). The refs live there afterwards, and this server keeps the objects and serves the repository as before. **There is no way back yet: no command makes this server the home again.**
+`motte repo move` gives a repository of this server a home on another motte server (`docs/architecture.md`, section Move to a home). The refs live there afterwards, and this server keeps the objects and serves the repository as before. The way back is a command of its own (see Take a repository back).
 
-The way back will need a check of the whole history, which counts each commit and each link to a parent. It takes at most 1,000,000 of them together, and refuses a larger history. Count them before the move, in a clone that has every branch and tag:
+The way back checks the whole history, which counts each commit and each link to a parent. It takes at most 1,000,000 of them together, and refuses a larger history. The move there refuses a ref with a larger history of its own, with the reason `history_too_large`. It does not see refs that pass the limit only together, and the history can grow at the home. So count them before the move, in a clone that has every branch and tag:
 
 ```bash
 git rev-list --parents --all | wc -w
@@ -82,7 +82,7 @@ The command signs a new grant for each call and sends it only to the server that
 1. It creates the repository at the home, with the same path, name and owner, when it is not there.
 2. It copies the refs in passes. People can go on to push here.
 3. When a pass was complete within 15 seconds, it holds the writes here for at most 60 seconds. A push gets 503 `vcs_busy` and can be sent again; `jj motte push` waits by itself. In the hold it sends the last pass, compares the refs of both servers, sets the protected and the fixed refs of the home to the ones of here, and switches.
-4. It reads the refs through this server once more, which now asks the home, and compares them with the ones of the switch. It names each ref that differs, is missing or is new. A push after the switch does that. In a rare case it is a branch that was deleted during the move and came back at the home: delete it again. It also reads the protected and the fixed refs of the home and names a list that is not the one of the switch. Each difference makes the command exit with 1, and the switch is done all the same.
+4. It reads the refs through this server once more, which now asks the home, and compares them with the ones of the switch. It names each ref that differs, is missing or is new. A push after the switch does that. In a rare case it is a branch that was deleted during the move and came back at the home: delete it again. It also reads the protected and the fixed refs of the home, prints them, and names a list that is not the one of the switch. Each difference makes the command exit with 1, and the switch is done all the same.
 
 A run that ended in a hold can leave the rules of here at the home, where they stop the next copy. The next run removes them, in a hold of its own, and sets them again in the last one. The command changes the rules of the home only in a hold, and only when they are empty or the ones of here. With other rules at the home it stops, names them and changes nothing: find out who set them and remove them at the home. This also happens when somebody changed the rules here after a run that was cut.
 
@@ -95,6 +95,58 @@ A run can stop at any point. Run the same command again: it goes on from there, 
 One step of a move runs at a time. When the home gave no answer to a write, or a run was killed in a pass, the write can still arrive for a short time. Until then `motte repo move` and `motte repo abandon-move` stop with the reason `step_runs` and a time, at most 2 minutes ahead. Nothing is lost: run the command again after that time.
 
 `motte repo abandon-move PATH` gives a move up before its switch. It changes nothing at the home and prints the refs that stay there. Do not use it to pause: without a hold a move stops nobody, and another move to the same home needs a repository there that is as its create left it.
+
+## Take a repository back
+
+`motte repo move --back` makes this server the home of a repository again (`docs/architecture.md`, section Return from a home). The other server closes its copy first, for ever, and only then this server opens. So two servers never take writes for one repository. **Between the close and the open nobody can write the repository.** That time is a few calls long, unless the command stops there: then it lasts until somebody runs the command again.
+
+Before you start:
+
+1. Replace every replica of both servers with one release that has this command. An older replica of the home ignores the hold, and a replica of this server that does not know the way back can still send its reads and pushes to the closed home.
+2. Have the two operator keys of the way there, one for each server, with the scopes `operator` and `read`.
+3. Do not change the key that this server uses at the home (`MOTTE_HOMES`) until the command has ended. The home closes towards this key alone.
+4. Look at the protected and the fixed refs of the home. They win: the open replaces the lists of this server with them. The command prints both when they differ, before it stops any write.
+
+Then run, on the side of the server that takes the repository back:
+
+```bash
+MOTTE_URL=https://here.example motte repo move --back \
+  --key here.pem --kid HERE_KID \
+  --home-url https://home.example --home-key home.pem --home-kid HOME_KID \
+  --no-rollback PATH
+```
+
+The steps:
+
+1. It starts the move back at the home, towards the key of this server.
+2. It sends passes. Each one copies what this server lacks and proves that this server holds all that the refs at the home reach. People can go on to push. The first proof reads the whole history.
+3. When a pass was complete within 15 seconds, it holds the writes at the home for at most 60 seconds, sends the last pass, prints that the home now closes, and closes it. When a push or a land comes in between, it ends the hold and tries again, at most 3 times.
+4. It opens this server with the last refs and the rules of the closed home, prints `opened`, and compares the refs and the rules with the ones of the close. A push after the open makes a ref differ, and the command then exits with 1; the open is done all the same.
+
+Before and after the close the command prints itself in full, with the names of the key files and never what is in them. **When it stops without `opened`, run exactly that again.** A run that finds the home closed goes on with step 4, and a run that finds the work done says so. Before the close a stop changes nothing: the repository works at its home as before, and the writes work again within 60 seconds. To give the way back up before the close, run `motte repo abandon-move PATH` at the home.
+
+While the home is closed and this server is not open, reads work: the closed home still answers the ref reads of this server. A push fails with 503 `vcs_home_unavailable` and the reason `closed`.
+
+**Do not delete the closed copy at the old home before the command printed `opened`.** It has the only list of the last refs and rules. Better keep it also after that: it refuses every write, and a deleted path can never be used again at that server. This release cannot move the repository to that server a second time.
+
+Refs under `refs/upstream/` take no part: the ones of this server stay as they are. The `id` of a land that the home did is unknown here, so do not repeat such a request: it is a new land.
+
+### The key was lost after the close
+
+The closed home answers only the key that it is closed towards. When this server lost that key between the close and the open, close the home towards a new key.
+
+**First check that this server has not opened yet:** `GET /v1/repos/PATH` at this server must still show `home`. If it does not, stop here: the way back is done. The home cannot see whether this server opened. If it did, and the new key is in the hands of a third server, two servers take writes for one repository, and nothing joins them again. The home refuses a key with another principal, but it cannot know who holds the key.
+
+Then:
+
+1. Register a new key of the class `server` at the home, with the same principal, the scopes `read` and `write` and the repository in its list.
+2. Run at the home, where `--not-opened` says that you did the check:
+
+   ```bash
+   MOTTE_URL=https://home.example MOTTE_TOKEN=... motte repo rekey --from OLD_KID --to NEW_KID --not-opened PATH
+   ```
+
+3. Put the new key into `MOTTE_HOMES` of this server, and run the `motte repo move --back` command again.
 
 ## Benchmarking on a host
 

@@ -48,7 +48,7 @@ type moveRefused struct {
 
 var moveTexts = map[api.MoveReason]string{
 	api.MoveHomeHere:     "the home of the repository is this server",
-	api.MoveHistoryLarge: "the history has too many commits, or one commit adds too many files, for the check that it is here",
+	api.MoveHistoryLarge: "the history has too many commits, or one commit adds too many files, for a move",
 	api.MoveBadKey:       "the key is no live key of the server that takes the repository back, with read and write for this repository",
 	api.MoveNone:         "no move back of the repository runs at its home",
 	api.MoveNotClosed:    "the home of the repository is not closed",
@@ -519,7 +519,12 @@ func (p *refsPass) prepare(ctx context.Context, hr *homeRead, m meta.MovedRef) e
 	if err := p.s.drainBefore(ctx, p.repo, m.Next); err != nil {
 		return err
 	}
-	return p.s.waitPush(ctx, hr, refWrite{Name: m.Name, SHA: m.Next}, moveOnBehalf())
+	err = p.s.waitPush(ctx, hr, refWrite{Name: m.Name, SHA: m.Next}, moveOnBehalf())
+	if errors.Is(err, store.ErrTooLarge) {
+		// The copy counts as the proof of a move back does, so what goes there can come back.
+		return &moveRefused{reason: api.MoveHistoryLarge, home: p.h.name, ref: m.Name}
+	}
+	return err
 }
 
 func moveOnBehalf() *grant.OnBehalf { return &grant.OnBehalf{Principal: moveActor} }

@@ -104,7 +104,7 @@ func printGuards(w io.Writer, g api.HomeGuards) {
 	fmt.Fprintf(w, "guards: forward %q, fixed %q\n", g.Forward, g.Fixed)
 }
 
-// runRepo is `motte repo create|guards|accept|move|abandon-move|delete`. It returns the exit code.
+// runRepo is `motte repo create|guards|accept|move|abandon-move|rekey|delete`. It returns the exit code.
 func runRepo(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "delete" {
 		return runRepoDelete(ctx, args[1:], getenv, stdout, stderr, clock.Real())
@@ -120,6 +120,9 @@ func runRepo(ctx context.Context, args []string, getenv func(string) string, std
 	}
 	if len(args) > 0 && args[0] == "abandon-move" {
 		return runRepoAbandonMove(ctx, args[1:], getenv, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "rekey" {
+		return runRepoRekey(ctx, args[1:], getenv, stdout, stderr)
 	}
 	fs := flag.NewFlagSet("repo create", flag.ContinueOnError)
 	fs.SetOutput(stderr)

@@ -112,7 +112,7 @@ count internal/server/historyroutes processes 1
 # The rig of a copy that ends between the two looks of one read adds 3.
 # The ten rigs of a move to a home are of three servers each: a whole move, five kinds of a ref at the home that another writer made, a pass that was cut, two passes at once, a switch with an open write, and what stands in the way of a move. They add 30.
 # The seven rigs of the pass of a return are of three servers each: a commit with a hole that the home fills, one that no server fills, holes below a tip that is not here, a hole below a guarded ref, a commit that nobody can read, a parent that no server has, and a repository of this server. They add 21. A repository that comes back, a close towards a wrong key and a copy that is cut take 3 rigs more: 9.
-count internal/server/homereads servers 169
+count internal/server/homereads servers 172
 # The large blob tests of the blob routes have a package of their own: each streams blobs of many MiB through the routes, so that their time does not count against internal/server.
 # They start the blob route cases on SQLite, the large upload and early end cases, the blob length rules, and the slow upload test: 5 servers, 2 of them on PostgreSQL.
 count internal/server/bigblobs servers 5
@@ -121,7 +121,7 @@ count internal/server/bigblobs processes 2
 # The key and audit command test starts one more service.
 # The test of a repository create with a home starts one more service.
 # The two rigs of the move command are of four servers each: the server, its home, and a front for the calls of each.
-count cmd/motte servers 11
+count cmd/motte servers 15
 count testserver servers 9
 count cmd/motte-loadtest servers 1
 # The baseline tests run every scenario on a tiny corpus, and each scenario starts a service for each repetition.

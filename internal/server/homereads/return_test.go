@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -198,7 +199,7 @@ func TestARepositoryComesBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := near.HomeReturn(ctx, path)
-	if want := (api.HomeReturn{Home: "east", Kid: r.key.Kid}); err != nil || got != want {
+	if want := (api.HomeReturn{Home: "east", Kid: r.key.Kid, Rules: api.RefRules{Protected: []string{}, Fixed: []string{}}}); err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("return = %+v, %v, want %+v", got, err, want)
 	}
 	refusedFor(t, near.CloseHomeReturn(ctx, path, run), api.MoveNotProven)

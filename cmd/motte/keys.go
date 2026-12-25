@@ -21,7 +21,7 @@ import (
 // format of MOTTE_VFS_HEADERS_FILE.
 const headersFileEnv = "MOTTE_HEADERS_FILE"
 
-// homeHeadersFileEnv is headersFileEnv for the new home of `motte repo move`. The headers can hold a credential of one
+// homeHeadersFileEnv is headersFileEnv for the home of `motte repo move`. The headers can hold a credential of one
 // server, so the other one never gets them.
 const homeHeadersFileEnv = "MOTTE_HOME_HEADERS_FILE"
 

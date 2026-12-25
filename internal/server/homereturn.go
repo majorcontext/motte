@@ -66,8 +66,12 @@ func (s *Server) returning(r *http.Request) (*homeRead, error) {
 
 // getHomeReturn says which key an operator names at the home to start the move back.
 func (s *Server) getHomeReturn(w http.ResponseWriter, r *http.Request, _ call, hr *homeRead) error {
-	out := api.HomeReturn{Home: hr.h.name, Kid: hr.h.Signer.Kid, Closed: true}
-	_, err := hr.last(r.Context())
+	rules, err := s.index.RefRules(r.Context(), hr.repo.String())
+	if err != nil {
+		return err
+	}
+	out := api.HomeReturn{Home: hr.h.name, Kid: hr.h.Signer.Kid, Closed: true, Rules: api.RefRules{Protected: append([]string{}, rules.Protected...), Fixed: append([]string{}, rules.Fixed...)}}
+	_, err = hr.last(r.Context())
 	var refused *moveRefused
 	if errors.As(err, &refused) && refused.reason == api.MoveNotClosed {
 		out.Closed, err = false, nil

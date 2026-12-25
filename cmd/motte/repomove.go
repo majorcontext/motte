@@ -32,8 +32,8 @@ const (
 	rulesLife = moveHold - grant.Skew
 )
 
-const moveNoRollback = `motte repo move: the switch to a home has no way back, and a release before the moves ignores the hold.
-Replace every replica of this server first. After this command no replica may run an older release.
+const moveNoRollback = `motte repo move: a release before the moves ignores the hold and the home of the repository.
+Replace every replica of both servers first. After this command no replica may run an older release.
 Read "Move a repository to a home" in docs/operations.md, then repeat the command with --no-rollback.`
 
 // moveSide is one of the two servers. Each call has a grant of its own, which its key signs for it alone.
@@ -102,15 +102,21 @@ func runRepoMove(ctx context.Context, args []string, getenv func(string) string,
 	homeURL := fs.String("home-url", "", "URL of the new home")
 	homeKey := fs.String("home-key", "", "PKCS#8 PEM file of another key, which the home trusts for operator and read")
 	homeKid := fs.String("home-kid", "", "key ID of --home-key")
-	accepted := fs.Bool("no-rollback", false, "accept that there is no way back, and that no replica may run an older release from now on")
+	accepted := fs.Bool("no-rollback", false, "accept that no replica may run an older release from now on, and with --back that the home closes for ever")
+	back := fs.Bool("back", false, "make this server the home again")
 	fs.BoolVar(&m.withoutUpstream, "without-upstream", false, "leave the refs under refs/upstream/ behind")
 	guards := guardFlags(fs)
-	if fs.Parse(args) != nil || fs.NArg() != 1 || slices.Contains([]string{m.to, *key, *kid, *homeURL, *homeKey, *homeKid, getenv("MOTTE_URL")}, "") {
-		fmt.Fprintln(stderr, "usage: MOTTE_URL=... "+moveUsage)
+	if fs.Parse(args) != nil || fs.NArg() != 1 || slices.Contains([]string{*key, *kid, *homeURL, *homeKey, *homeKid, getenv("MOTTE_URL")}, "") ||
+		*back == (m.to != "") || *back && (m.withoutUpstream || flagGiven(fs, "forward") || flagGiven(fs, "fixed")) {
+		fmt.Fprintln(stderr, "usage: MOTTE_URL=... "+moveUsage+"\n       MOTTE_URL=... "+backUsage)
 		return 2
 	}
+	do := m.run
+	if *back {
+		do = (&repoBack{repoMove: m, again: moveAgain(args, getenv)}).run
+	}
 	if !*accepted {
-		fmt.Fprintln(stderr, moveNoRollback)
+		fmt.Fprintln(stderr, map[bool]string{false: moveNoRollback, true: backNoRollback}[*back])
 		return 2
 	}
 	m.path, m.repo, m.guards = fs.Arg(0), repos.Text(fs.Arg(0)), guards()
@@ -118,7 +124,7 @@ func runRepoMove(ctx context.Context, args []string, getenv func(string) string,
 		fmt.Fprintln(stderr, "motte repo move:", err)
 		return 2
 	}
-	if err := m.run(ctx); err != nil {
+	if err := do(ctx); err != nil {
 		fmt.Fprintln(stderr, "motte repo move:", err)
 		return 1
 	}
@@ -165,7 +171,7 @@ func (m *repoMove) run(ctx context.Context) error {
 		return err
 	case repo.Home == m.to:
 		m.say("the home of %s is %s already", m.path, m.to)
-		return m.check(ctx, nil, api.RefRules{})
+		return m.check(ctx, m.home, "switch", nil, api.RefRules{})
 	case repo.Home != "":
 		return fmt.Errorf("the home of %s is the server %q", m.path, repo.Home)
 	}
@@ -185,7 +191,7 @@ func (m *repoMove) run(ctx context.Context) error {
 	}
 	freed := false
 	for range moveHolds {
-		err := m.copy(ctx)
+		err := m.copy(ctx, m.pass)
 		if !freed && reasonOf(err) == api.MoveHomeRules {
 			if err := m.freeRules(ctx); err != nil {
 				return err
@@ -203,20 +209,20 @@ func (m *repoMove) run(ctx context.Context) error {
 		if refs != nil {
 			m.say("switched: the home of %s is %s", m.path, m.to)
 			printGuards(m.out, m.guards)
-			return m.check(ctx, refs, rules)
+			return m.check(ctx, m.home, "switch", refs, rules)
 		}
 	}
 	return fmt.Errorf("no switch in %d holds, because the repository changed. It works here as before. Run the command again at a quiet time", moveHolds)
 }
 
 // copy sends passes until a complete one was short enough for a hold.
-func (m *repoMove) copy(ctx context.Context) error {
+func (m *repoMove) copy(ctx context.Context, send func(context.Context) (time.Duration, bool, error)) error {
 	for slow := 0; slow < moveHolds; {
-		took, pass, err := m.pass(ctx)
+		took, complete, err := send(ctx)
 		switch {
 		case err != nil:
 			return fmt.Errorf("copy the refs: %w. %s", err, goOn(err))
-		case !pass.Complete:
+		case !complete:
 		case took <= shortPass:
 			return nil
 		default:
@@ -226,21 +232,21 @@ func (m *repoMove) copy(ctx context.Context) error {
 	return fmt.Errorf("a pass takes more than %v, too long for a hold of %v. The repository works here as before. Run the command again at a quiet time", shortPass, moveHold)
 }
 
-func (m *repoMove) pass(ctx context.Context) (time.Duration, api.HomeMovePass, error) {
+func (m *repoMove) pass(ctx context.Context) (time.Duration, bool, error) {
 	from := m.clk.Now()
 	pass, err := m.near.admin.PassHomeMove(ctx, m.path, api.PassHomeMove{WithoutUpstream: m.withoutUpstream})
 	took := m.clk.Now().Sub(from)
 	if err == nil {
 		m.say("pass: %d refs, %d set, %d removed, complete %t, %v", pass.Refs, pass.Set, pass.Removed, pass.Complete, took.Round(time.Millisecond))
 	}
-	return took, pass, err
+	return took, pass.Complete, err
 }
 
-// inHold runs do while this run holds the writes. do says whether the hold must stay until its own end, because a call
+// inHold runs do while this run holds the writes at the server at. do says whether the hold must stay until its own end, because a call
 // without an answer can still arrive.
-func (m *repoMove) inHold(ctx context.Context, do func() (stay bool, err error)) error {
+func (m *repoMove) inHold(ctx context.Context, at moveSide, do func() (stay bool, err error)) error {
 	m.rulesEnd = m.clk.Now().Add(rulesLife)
-	if err := m.near.admin.HoldHomeMove(ctx, m.path, api.HoldHomeMove{Token: m.token, Seconds: int(moveHold / time.Second)}); err != nil {
+	if err := at.admin.HoldHomeMove(ctx, m.path, api.HoldHomeMove{Token: m.token, Seconds: int(moveHold / time.Second)}); err != nil {
 		if reasonOf(err) == api.MoveHoldLost {
 			return fmt.Errorf("another run of this command holds the writes, or one that was cut did: %w. Run the command again in a minute", err)
 		}
@@ -252,7 +258,7 @@ func (m *repoMove) inHold(ctx context.Context, do func() (stay bool, err error))
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shortPass)
 	defer cancel()
-	if end := m.near.admin.HoldHomeMove(ctx, m.path, api.HoldHomeMove{Token: m.token}); end != nil && err == nil {
+	if end := at.admin.HoldHomeMove(ctx, m.path, api.HoldHomeMove{Token: m.token}); end != nil && err == nil {
 		err = fmt.Errorf("end the hold: %w. It ends by itself within %v", end, moveHold)
 	}
 	return err
@@ -296,7 +302,7 @@ func (m *repoMove) setRules(ctx context.Context, r api.RefRules) (stay bool, err
 // freeRules removes the ref rules of the home, which a run that ended before its switch leaves there. A pass looks at
 // the refs before it meets a rule, so every ref there is one of this move, and the last hold sets the rules again.
 func (m *repoMove) freeRules(ctx context.Context) error {
-	return m.inHold(ctx, func() (bool, error) {
+	return m.inHold(ctx, m.near, func() (bool, error) {
 		rules, err := m.ownRules(ctx)
 		if err != nil {
 			return false, err
@@ -309,12 +315,12 @@ func (m *repoMove) freeRules(ctx context.Context) error {
 // switchHome holds the writes, sends the last pass, sets the rules at the home and switches. It returns the refs and the
 // rules of the switch, or no refs when a change here was faster.
 func (m *repoMove) switchHome(ctx context.Context) (refs map[string]string, rules api.RefRules, err error) {
-	err = m.inHold(ctx, func() (stay bool, err error) {
-		_, pass, err := m.pass(ctx)
+	err = m.inHold(ctx, m.near, func() (stay bool, err error) {
+		_, complete, err := m.pass(ctx)
 		if err != nil {
 			return false, fmt.Errorf("the last pass: %w. %s", err, goOn(err))
 		}
-		if !pass.Complete {
+		if !complete {
 			return false, nil
 		}
 		here, err := m.near.refs(ctx)
@@ -354,12 +360,18 @@ func (m *repoMove) switchHome(ctx context.Context) (refs map[string]string, rule
 	return refs, rules, err
 }
 
-// check reads the refs through this server once, which now asks the home, and the rules of the home.
-func (m *repoMove) check(ctx context.Context, want map[string]string, rules api.RefRules) error {
+// check reads the refs through this server once and the rules of the home, which is now at, after the step: a switch or
+// an open. Without want it only prints both.
+func (m *repoMove) check(ctx context.Context, at moveSide, step string, want map[string]string, rules api.RefRules) error {
 	got, err := m.near.refs(ctx)
 	if err != nil {
-		return fmt.Errorf("the switch is done, but a read of the refs through this server fails: %w", err)
+		return fmt.Errorf("the %s is done, but a read of the refs through this server fails: %w", step, err)
 	}
+	there, err := at.rules(ctx, m.repo)
+	if err != nil {
+		return fmt.Errorf("the %s is done, but a read of the ref rules of the home fails: %w", step, err)
+	}
+	m.say("ref rules of the home: protected %q, fixed %q", there.Protected, there.Fixed)
 	if want == nil {
 		m.say("%d refs", len(got))
 		return nil
@@ -368,18 +380,14 @@ func (m *repoMove) check(ctx context.Context, want map[string]string, rules api.
 	for _, name := range slices.Sorted(maps.Keys(want)) {
 		if got[name] != want[name] {
 			differ++
-			m.say("%s is at %q, and was at %s in the switch", name, got[name], want[name])
+			m.say("%s is at %q, and was at %s in the %s", name, got[name], want[name], step)
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(got)) {
 		if _, known := want[name]; !known {
 			differ++
-			m.say("%s is at the home, and was not in the switch: it is at %s", name, got[name])
+			m.say("%s is at the home, and was not in the %s: it is at %s", name, step, got[name])
 		}
-	}
-	there, err := m.home.rules(ctx, m.repo)
-	if err != nil {
-		return fmt.Errorf("the switch is done, but a read of the ref rules of the home fails: %w", err)
 	}
 	same := true
 	for _, l := range []struct {
@@ -388,22 +396,22 @@ func (m *repoMove) check(ctx context.Context, want map[string]string, rules api.
 	}{{"protected", there.Protected, rules.Protected}, {"fixed", there.Fixed, rules.Fixed}} {
 		if !slices.Equal(l.got, l.want) {
 			same = false
-			m.say("the %s refs of the home are %q, and were %q in the switch", l.kind, l.got, l.want)
+			m.say("the %s refs of the home are %q, and were %q in the %s", l.kind, l.got, l.want, step)
 		}
 	}
 	if !same {
-		return errors.New("the switch is done, and the ref rules of the home differ from it since. Find out who changed them, or set them there again")
+		return fmt.Errorf("the %s is done, and the ref rules of the home differ from it since. Find out who changed them, or set them there again", step)
 	}
 	if differ > 0 {
-		return fmt.Errorf("the switch is done, and %d refs differ from it since. A push after the switch does that. A ref that was deleted during the move can come back too, and a delete repairs it. Look at each one", differ)
+		return fmt.Errorf("the %s is done, and %d refs differ from it since. A push after it does that. A ref that was deleted during the move can come back too, and a delete repairs it. Look at each one", step, differ)
 	}
-	m.say("%d refs, each as in the switch", len(want))
+	m.say("%d refs, each as in the %s", len(want), step)
 	return nil
 }
 
 // goOn says when to run the command again. A step without an answer keeps the move for 2 minutes.
 func goOn(err error) string {
-	const again = "The repository works here as before. Run the command again "
+	const again = "The repository works as before. Run the command again "
 	switch reasonOf(err) {
 	case api.MoveStepRuns, api.MoveStepLost:
 		return again + "after that time"

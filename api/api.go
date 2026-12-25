@@ -489,11 +489,13 @@ type HomeReturnPass struct {
 }
 
 // HomeReturn is the answer of GET /v1/repos/{path}/home-return. Kid is the key of this server at Home, and Closed means that
-// Home is closed towards it, so only the open is left.
+// Home is closed towards it, so only the open is left. Rules are the ref rules that this server had when the home moved;
+// an open replaces them with the ones of Home.
 type HomeReturn struct {
-	Home   string `json:"home"`
-	Kid    string `json:"kid"`
-	Closed bool   `json:"closed"`
+	Home   string   `json:"home"`
+	Kid    string   `json:"kid"`
+	Closed bool     `json:"closed"`
+	Rules  RefRules `json:"rules"`
 }
 
 // CloseHomeReturn is the body of POST /v1/repos/{path}/home-return/close. Token is the run that holds the move back at the
