@@ -34,6 +34,7 @@ import (
 	"go.majorcontext.com/motte/internal/bucket"
 	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/gitproto"
 	"go.majorcontext.com/motte/internal/meta/smallstore"
 	"go.majorcontext.com/motte/internal/midx"
 	"go.majorcontext.com/motte/internal/npack"
@@ -45,6 +46,8 @@ var (
 	ErrNotFound = errors.New("store: object not found")
 	ErrInvalid  = errors.New("store: invalid object name or content")
 	ErrTooLarge = errors.New("store: object too large")
+	// ErrLacksParent is a pack with a commit whose parent, or with a tag whose target, the repository lacks.
+	ErrLacksParent = errors.New("store: the repository lacks a parent of the pack")
 	// ErrDuplicateName is a tree that names an entry twice. It is also an ErrInvalid.
 	ErrDuplicateName = fmt.Errorf("%w: a tree names an entry twice", ErrInvalid)
 	// ErrBulkStop is the answer of the grow function of TreeBulk that ends the read early, with the trees that it has. For
@@ -594,6 +597,47 @@ func (s *Service) storeObjects(ctx context.Context, repo Repo, objs []gitpack.Ob
 
 // ImportPack stores a pack and its v2 index under the SHA-256 of the pack.
 func (s *Service) ImportPack(ctx context.Context, repo Repo, id string, idx, pack []byte) error {
+	return s.importPack(ctx, repo, id, idx, pack, nil)
+}
+
+// ImportWhole is ImportPack for a pack of gitproto.Copy, which leaves out what the parents of its commits reach. It
+// stores nothing and returns ErrLacksParent when the repository does not hold a parent. So a commit that came only by
+// this call is there with all that it reaches.
+func (s *Service) ImportWhole(ctx context.Context, repo Repo, id string, idx, pack []byte) error {
+	return s.importPack(ctx, repo, id, idx, pack, &packParents{names: map[gitpack.SHA]bool{}})
+}
+
+// maxPackParents bounds the parents outside of a pack that ImportWhole looks up.
+const maxPackParents = 1 << 16
+
+// packParents are the parents of commits and the targets of tags that a pack names and does not hold.
+type packParents struct{ names map[gitpack.SHA]bool }
+
+func (e *packParents) add(p *gitpack.Pack, t gitpack.Type, data []byte) error {
+	var parents []gitpack.SHA
+	ok := true
+	switch t {
+	case gitpack.Commit:
+		parents, ok = CommitParents(data)
+	case gitpack.Tag:
+		parents = make([]gitpack.SHA, 1)
+		parents[0], ok = gitproto.TagTarget(data)
+	}
+	if !ok {
+		return ErrInvalid
+	}
+	for _, name := range parents {
+		if !p.Has(name) {
+			e.names[name] = true
+		}
+	}
+	if len(e.names) > maxPackParents {
+		return ErrTooLarge
+	}
+	return nil
+}
+
+func (s *Service) importPack(ctx context.Context, repo Repo, id string, idx, pack []byte, parents *packParents) error {
 	sum := sha256.Sum256(pack)
 	if !packID.MatchString(id) || id != hex.EncodeToString(sum[:]) || len(pack) == 0 {
 		return ErrInvalid
@@ -611,6 +655,11 @@ func (s *Service) ImportPack(ctx context.Context, repo Repo, id string, idx, pac
 	g := importGraph{max: s.graphCap}
 	if err := p.VerifyEach(ctx, idx, pack, s.names, func(name gitpack.SHA, t gitpack.Type, data []byte) error {
 		g.add(name, t, data)
+		if parents != nil {
+			if err := parents.add(p, t, data); err != nil {
+				return err
+			}
+		}
 		return refuseDuplicateNames(t, data)
 	}); err != nil {
 		if errors.Is(err, gitpack.ErrCorrupt) {
@@ -620,6 +669,15 @@ func (s *Service) ImportPack(ctx context.Context, repo Repo, id string, idx, pac
 			return ErrTooLarge
 		}
 		return s.refused(ctx, repo, err)
+	}
+	if parents != nil {
+		held, err := s.Has(ctx, repo, slices.Collect(maps.Keys(parents.names)))
+		if err != nil {
+			return err
+		}
+		if slices.Contains(held, false) {
+			return ErrLacksParent
+		}
 	}
 	return s.putPack(ctx, repo, id, idx, pack, s.importGraphOf(ctx, repo, &g), packSizes(p))
 }

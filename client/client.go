@@ -613,6 +613,15 @@ func (c *Client) ImportPack(ctx context.Context, packID string, index, pack []by
 	return c.doBody(ctx, c.budget, http.MethodPut, "/v1/vcs/packs"+segs(packID), body, size, nil)
 }
 
+// ImportWhole is ImportPack with the key of another server. It says whether the service checked that it holds each parent
+// of the commits of the pack, which an older release does not. ErrHistoryIncomplete says that it lacks one.
+func (c *Client) ImportWhole(ctx context.Context, packID string, index, pack []byte) (bool, error) {
+	var out api.ImportedPack
+	body, size := importPackBody(index, pack)
+	err := c.doBody(ctx, c.budget, http.MethodPut, "/v1/vcs/packs"+segs(packID), body, size, &out)
+	return out.Whole, err
+}
+
 type replayBody struct {
 	io.Reader
 	fresh func() io.Reader

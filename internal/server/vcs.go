@@ -538,6 +538,13 @@ func (s *Server) importPack(w http.ResponseWriter, r *http.Request, c call) erro
 	if err != nil {
 		return err
 	}
+	if c.fromServer() {
+		if err := s.objects.ImportWhole(r.Context(), c.repo, r.PathValue("pack_id"), idx, pack); err != nil {
+			return err
+		}
+		s.writeJSON(w, http.StatusOK, api.ImportedPack{Whole: true})
+		return nil
+	}
 	if err := s.objects.ImportPack(r.Context(), c.repo, r.PathValue("pack_id"), idx, pack); err != nil {
 		return err
 	}

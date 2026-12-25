@@ -77,7 +77,8 @@ calibrate 0.037
 # The claim that names a creator starts one server.
 # The small commit of heads alone starts one server on each SQL backend: 2 servers and 1 schema.
 # The test of the hold of a move starts one server.
-count internal/server servers 169
+# The check of the parents of a pack of another server has a server of its own: 1.
+count internal/server servers 170
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
@@ -117,7 +118,8 @@ count internal/server/homereads servers 91
 # The seven rigs of the pass of a return are of three servers each: a commit with a hole that the home fills, one that no server fills, holes below a tip that is not here, a hole below a guarded ref, a commit that nobody can read, a parent that no server has, and a repository of this server. They add 21. A repository that comes back, a close towards a wrong key and a copy that is cut take 3 rigs more: 9.
 # The rig of a return with more refs than one request may name adds 3.
 # The two rigs of a move to a closed copy, one with a hole and one with a stop between the switch and the open, add 6.
-count internal/server/homemoves servers 100
+# The three rigs of a home that comes back from a backup, two of them with an older release, start the home two times more: 15.
+count internal/server/homemoves servers 115
 # The large blob tests of the blob routes have a package of their own: each streams blobs of many MiB through the routes, so that their time does not count against internal/server.
 # They start the blob route cases on SQLite, the large upload and early end cases, the blob length rules, and the slow upload test: 5 servers, 2 of them on PostgreSQL.
 count internal/server/bigblobs servers 5

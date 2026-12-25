@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -154,6 +155,37 @@ func TestAnotherServerReadsRefsAndMovesUnprotectedOnes(t *testing.T) {
 	_, err = read.Refs(ctx)
 	failsWith(t, err, 401, api.CodeUnauthorized)
 	failsWith(t, op.SetKeyRepos(ctx, key.Kid, []string{r.Text}), 404, api.CodeNotFound)
+}
+
+func TestAPackOfAnotherServerNeedsItsParents(t *testing.T) {
+	t.Parallel()
+	r := newKeyRig(t, testserver.WithAudience(audience))
+	ctx, key := t.Context(), serverKey(t, r)
+	write := r.Client(r.Mint(t, key, serverClaims(grant.ScopeWrite, r.Text)))
+	var before objSet
+	parent := before.commit(map[string]string{"f": "1"}, "", "one", r.root)
+	send := func(objs []gitpack.Object) (bool, error) {
+		pack, idx, _ := gitpack.Build(objs)
+		sum := sha256.Sum256(pack)
+		return write.ImportWhole(ctx, hex.EncodeToString(sum[:]), idx, pack)
+	}
+	var child, tag objSet
+	head := child.commit(map[string]string{"f": "2"}, "", "two", r.root, parent)
+	tag.add(gitpack.Tag, []byte("object "+parent+"\ntype commit\ntag v1\ntagger a <a@example.test> 1 +0000\n\nv1\n"))
+	for _, objs := range [][]gitpack.Object{child.objs, tag.objs} {
+		_, err := send(objs)
+		failsWith(t, err, 409, api.CodeHistoryIncomplete)
+	}
+	_, err := write.SwapRef(ctx, "topic", 0, head)
+	failsWith(t, err, 404, api.CodeNotFound)
+	for _, objs := range [][]gitpack.Object{before.objs, child.objs, tag.objs, append(slices.Clone(before.objs), child.objs...)} {
+		if whole, err := send(objs); err != nil || !whole {
+			t.Errorf("a pack with its parents there = %v, %v, want it whole", whole, err)
+		}
+	}
+	if _, err := write.SwapRef(ctx, "topic", 0, head); err != nil {
+		t.Error(err)
+	}
 }
 
 func TestAGrantOfAnotherServerIsRefusedOutsideItsRights(t *testing.T) {
