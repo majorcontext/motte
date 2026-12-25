@@ -63,6 +63,9 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeNotFound, "not found", nil)
 	case errors.As(err, &elsewhere):
 		s.writeError(w, api.CodeHomeElsewhere, elsewhereMessage(elsewhere), map[string]any{"home": elsewhere.Home})
+	case errors.Is(err, meta.ErrHomeOpening):
+		refusal := &moveRefused{reason: api.MoveOpening}
+		s.writeError(w, api.CodeHomeMoveRefused, refusal.Error(), refusal.details())
 	case errors.Is(err, meta.ErrHomeClosed):
 		s.writeError(w, api.CodeHomeElsewhere, "another server took the repository back: this copy is closed and takes no guards", nil)
 	case errors.Is(err, meta.ErrLandPending):

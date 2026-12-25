@@ -28,7 +28,7 @@ const (
 
 // putBlob stores one blob over gitpack.MaxObjectBytes from the raw body, whose length is the size of the blob.
 func (s *Server) putBlob(w http.ResponseWriter, r *http.Request, c call) error {
-	if err := c.ownsRefs(); err != nil {
+	if err := s.takesObjects(r.Context(), c); err != nil {
 		return err
 	}
 	sha, err := parseSHA(r.PathValue("sha"))

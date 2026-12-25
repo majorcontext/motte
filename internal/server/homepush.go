@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"go.majorcontext.com/motte/api"
@@ -191,33 +193,36 @@ func (s *Server) waitPush(ctx context.Context, hr *homeRead, w refWrite, actor *
 	if err != nil {
 		return err
 	}
-	if slices.Contains(hr.h.arrivals(hr.repo.String()), want) {
+	if slices.Contains(hr.h.arrivals(hr.key()), want) {
 		return nil
 	}
-	return hr.h.join(ctx, &hr.h.pushes, "push", hr.repo, hr.wait, want, func() error { return nil }, func() error { return s.runPush(hr.h, hr.repo, want, w.Name, actor) })
+	return hr.h.join(ctx, &hr.h.pushes, "push", hr.key(), hr.wait, want, func() error { return nil }, func() error {
+		return s.runPush(&commitPush{h: hr.h, repo: hr.repo.String(), key: hr.key(), name: w.Name}, hr.repo, want, actor)
+	})
 }
 
-func (h *homePeer) arrivals(repo string) []gitpack.SHA {
+func (h *homePeer) arrivals(key string) []gitpack.SHA {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return slices.Clone(h.arrived[repo])
+	return slices.Clone(h.arrived[key])
 }
 
 func (h *homePeer) forget(repo string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	delete(h.arrived, repo)
+	maps.DeleteFunc(h.arrived, func(key string, _ []gitpack.SHA) bool { return strings.HasPrefix(key, repo+" ") })
 }
 
-func (s *Server) runPush(h *homePeer, repo store.Repo, want gitpack.SHA, name string, actor *grant.OnBehalf) error {
+func (s *Server) runPush(p *commitPush, repo store.Repo, want gitpack.SHA, actor *grant.OnBehalf) error {
+	h := p.h
 	busy := &homeError{code: api.CodeHomePushing, home: h.name, commit: want.String()}
 	if !h.enter(&h.pushes) {
 		return busy
 	}
 	defer func() { <-h.pushes.slots }()
-	p := &commitPush{h: h, repo: repo.String(), ctx: h.ctx, client: h.client(repo.String(), h.limits.HomeIdle, actor)}
+	p.ctx, p.client = h.ctx, h.client(repo.String(), h.limits.HomeIdle, actor)
 	defer p.release()
-	err := p.run(s, repo, want, name)
+	err := p.run(s, repo, want)
 	if h.ctx.Err() != nil {
 		return busy
 	}
@@ -231,8 +236,13 @@ func (s *Server) runPush(h *homePeer, repo store.Repo, want gitpack.SHA, name st
 // commitPush sends one commit and what it reaches to the home, less what a ref of the home reaches. Only gitproto.Copy
 // names an object that leaves this server.
 type commitPush struct {
-	h      *homePeer
-	repo   string
+	h    *homePeer
+	repo string
+	// key names the commits in homePeer.arrived that this push can start from, and name is the ref that moves after it.
+	key, name string
+	// proven says that the home answered for each commit of have, so the push starts from these alone.
+	proven bool
+	have   []gitpack.SHA
 	ctx    context.Context
 	client *client.Client
 	rd     *store.Reader
@@ -241,19 +251,17 @@ type commitPush struct {
 	done   bool
 }
 
-func (p *commitPush) run(s *Server, repo store.Repo, want gitpack.SHA, name string) error {
-	var refs []api.Ref
-	if err := p.h.call(p.ctx, p.repo, "refs", nil, func(ctx context.Context, cl *client.Client) (err error) {
-		refs, err = cl.Refs(ctx)
-		return err
-	}); err != nil {
-		return p.failed(err)
+func (p *commitPush) run(s *Server, repo store.Repo, want gitpack.SHA) error {
+	if !p.proven {
+		if err := p.haveRefs(); err != nil {
+			return p.failed(err)
+		}
 	}
 	var err error
 	if p.rd, err = s.objects.Reader(p.ctx, repo); err != nil {
 		return err
 	}
-	have, err := p.haves(refs, name)
+	have, err := p.held(p.have)
 	if err != nil {
 		return err
 	}
@@ -268,19 +276,27 @@ func (p *commitPush) run(s *Server, repo store.Repo, want gitpack.SHA, name stri
 	return nil
 }
 
-// haves are the commits that this server holds of the ones that the home surely has: the ref that moves first.
-func (p *commitPush) haves(refs []api.Ref, name string) ([]gitpack.SHA, error) {
-	names := p.h.arrivals(p.repo)
-	for _, ref := range refs {
-		sha, err := gitpack.ParseSHA(ref.Commit)
-		switch {
-		case err != nil:
-		case ref.Name == name:
-			names = slices.Insert(names, 0, sha)
-		default:
-			names = append(names, sha)
+// haveRefs takes the commits that the home surely has: the ref that moves first.
+func (p *commitPush) haveRefs() error {
+	p.have = p.h.arrivals(p.key)
+	return p.h.call(p.ctx, p.repo, "refs", nil, func(ctx context.Context, cl *client.Client) error {
+		refs, err := cl.Refs(ctx)
+		for _, ref := range refs {
+			sha, err := gitpack.ParseSHA(ref.Commit)
+			switch {
+			case err != nil:
+			case ref.Name == p.name:
+				p.have = slices.Insert(p.have, 0, sha)
+			default:
+				p.have = append(p.have, sha)
+			}
 		}
-	}
+		return err
+	})
+}
+
+// held are the first ones of names that this server holds.
+func (p *commitPush) held(names []gitpack.SHA) ([]gitpack.SHA, error) {
 	held, err := p.rd.Has(p.ctx, names)
 	if err != nil {
 		return nil, err
@@ -375,8 +391,8 @@ func (p *commitPush) Window(tip gitpack.SHA, _ int, complete bool) error {
 	p.tip, p.done = tip, complete
 	p.h.mu.Lock()
 	defer p.h.mu.Unlock()
-	now := append(p.h.arrived[p.repo], tip)
-	p.h.arrived[p.repo] = now[max(0, len(now)-homeArrived):]
+	now := append(p.h.arrived[p.key], tip)
+	p.h.arrived[p.key] = now[max(0, len(now)-homeArrived):]
 	return nil
 }
 

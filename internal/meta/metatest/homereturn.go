@@ -447,7 +447,15 @@ func closedOpens(t *testing.T, s meta.Store) {
 	o.HomeID = homeID(t, s)
 	permit.HomeID = o.HomeID
 	open := func() error { return s.OpenHome(ctx, o, returnAudit(meta.HomeReopened)) }
+	permitted := func(kid string) error {
+		home, id, err := s.OpenPermit(ctx, movedText, kid)
+		if err == nil && (home != "west" || id != o.HomeID) {
+			t.Errorf("open permit = %q, %q", home, id)
+		}
+		return err
+	}
 	is(t, open(), meta.ErrNoPermit)
+	is(t, permitted(kidWest), meta.ErrNoPermit)
 	bad := permit
 	bad.Kid = kidOther
 	is(t, s.PermitOpen(ctx, bad, returnAudit("bad")), meta.ErrClosedToOther)
@@ -461,8 +469,11 @@ func closedOpens(t *testing.T, s meta.Store) {
 		ok(t, s.PermitOpen(ctx, permit, returnAudit(meta.HomePermitted)))
 	}
 	allow(time.Hour)
+	ok(t, permitted(kidWest))
+	is(t, permitted(kidOther), meta.ErrClosedToOther)
 	allow(-time.Second)
 	is(t, open(), meta.ErrNoPermit)
+	is(t, permitted(kidWest), meta.ErrNoPermit)
 	allow(time.Hour)
 	for _, k := range []meta.HomeRekey{{Kid: kidWest, Next: kidOther}, {Kid: kidOther, Next: kidWest}} {
 		k.Repo, k.Home, k.HomeID = movedText, "west", o.HomeID

@@ -858,6 +858,23 @@ func (c *Client) StartHomeMove(ctx context.Context, path, home string) (api.Home
 	return out, err
 }
 
+// StartHomeMoveToCopy is StartHomeMove to a server with a closed copy of the repository. HomeMove.Closed names the copy.
+func (c *Client) StartHomeMoveToCopy(ctx context.Context, path, home string) (out api.HomeMove, err error) {
+	err = c.do(ctx, http.MethodPut, "/v1/repos"+segs(path, "home-move"), api.StartHomeMove{Home: home, Closed: true}, &out)
+	return out, err
+}
+
+// OpenHomeMove opens the closed copy at the new home of the repository at path, after the switch to it. Nobody writes the
+// repository between the two. A repeat is no error.
+func (c *Client) OpenHomeMove(ctx context.Context, path string) error {
+	return c.long(ctx, nil, nil, path, "home-move", "open")
+}
+
+// PermitHomeOpen lets another server open the closed repository at path again, for a time.
+func (c *Client) PermitHomeOpen(ctx context.Context, path string, p api.PermitHomeOpen) error {
+	return c.do(ctx, http.MethodPut, "/v1/repos"+segs(path, "home-move", "permit"), p, nil)
+}
+
 // HomeMove reads the move of the repository at path. ErrNotFound means that there is none.
 func (c *Client) HomeMove(ctx context.Context, path string) (api.HomeMove, error) {
 	var out api.HomeMove
@@ -930,6 +947,18 @@ func (c *Client) CloseHome(ctx context.Context, h api.CloseHome) error {
 func (c *Client) LastHome(ctx context.Context) (out api.LastHome, err error) {
 	err = c.do(ctx, http.MethodGet, "/v1/vcs/home/last", nil, &out)
 	return out, err
+}
+
+// ProveHomeCopy asks a closed repository, which has a permit for the key of the grant, what of the commits it holds with
+// all that they reach. The proof goes on after the answer.
+func (c *Client) ProveHomeCopy(ctx context.Context, p api.ProveHomeCopy) (out api.HomeCopyProof, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/vcs/home/prove", p, &out)
+	return out, err
+}
+
+// OpenHomeCopy makes a closed repository, which has a permit for the key of the grant, the home again.
+func (c *Client) OpenHomeCopy(ctx context.Context, o api.OpenHomeCopy) error {
+	return c.do(ctx, http.MethodPost, "/v1/vcs/home/open", o, nil)
 }
 
 // HoldHomeMove holds the writes of the repository at path for a move, or ends the hold.

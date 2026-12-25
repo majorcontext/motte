@@ -86,23 +86,25 @@ type repoMove struct {
 	ruler                 *client.Client
 	rulesEnd              time.Time
 	path, repo, to, token string
-	guards                api.HomeGuards
-	withoutUpstream       bool
-	clk                   clock.Clock
-	out                   io.Writer
+	// again is the command that goes on.
+	again           string
+	guards          api.HomeGuards
+	withoutUpstream bool
+	clk             clock.Clock
+	out             io.Writer
 }
 
 func runRepoMove(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer, clk clock.Clock, token string) int {
 	fs := flag.NewFlagSet("repo move", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	m := &repoMove{clk: clk, token: token, out: stdout}
+	m := &repoMove{clk: clk, token: token, out: stdout, again: moveAgain(args, getenv)}
 	fs.StringVar(&m.to, "to", "", "name of the new home, from MOTTE_HOMES of this server")
 	key := fs.String("key", "", "PKCS#8 PEM file of a key that this server trusts for operator and read")
 	kid := fs.String("kid", "", "key ID of --key")
 	homeURL := fs.String("home-url", "", "URL of the new home")
 	homeKey := fs.String("home-key", "", "PKCS#8 PEM file of another key, which the home trusts for operator and read")
 	homeKid := fs.String("home-kid", "", "key ID of --home-key")
-	accepted := fs.Bool("no-rollback", false, "accept that no replica may run an older release from now on, and with --back that the home closes for ever")
+	accepted := fs.Bool("no-rollback", false, "accept that no replica may run an older release from now on, and with --back that the home closes")
 	back := fs.Bool("back", false, "make this server the home again")
 	fs.BoolVar(&m.withoutUpstream, "without-upstream", false, "leave the refs under refs/upstream/ behind")
 	guards := guardFlags(fs)
@@ -113,7 +115,7 @@ func runRepoMove(ctx context.Context, args []string, getenv func(string) string,
 	}
 	do := m.run
 	if *back {
-		do = (&repoBack{repoMove: m, again: moveAgain(args, getenv)}).run
+		do = (&repoBack{m}).run
 	}
 	if !*accepted {
 		fmt.Fprintln(stderr, map[bool]string{false: moveNoRollback, true: backNoRollback}[*back])
@@ -169,6 +171,9 @@ func (m *repoMove) run(ctx context.Context) error {
 	switch {
 	case err != nil:
 		return err
+	case repo.Home == m.to && repo.Opening != nil:
+		m.sayOpening()
+		return (&repoReopen{repoMove: m, copy: *repo.Opening}).open(ctx, nil, api.RefRules{})
 	case repo.Home == m.to:
 		m.say("the home of %s is %s already", m.path, m.to)
 		return m.check(ctx, m.home, "switch", nil, api.RefRules{})
@@ -177,6 +182,11 @@ func (m *repoMove) run(ctx context.Context) error {
 	}
 	if _, err := m.near.refs(ctx); err != nil {
 		return fmt.Errorf("read the refs of this server: %w", err)
+	}
+	if there, err := m.home.admin.Repo(ctx, m.path); err != nil && !errors.Is(err, client.ErrNotFound) {
+		return fmt.Errorf("read the repository at the home: %w", err)
+	} else if err == nil && there.Home != "" {
+		return (&repoReopen{repoMove: m}).run(ctx)
 	}
 	if err := m.home.admin.PutRepo(ctx, m.path, api.PutRepoRequest{Name: repo.Name, Owner: repo.Owner}); err != nil {
 		return fmt.Errorf("create the repository at the home: %w", err)

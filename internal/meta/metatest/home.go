@@ -356,6 +356,7 @@ func homedTips(t *testing.T, s meta.Store) {
 	}
 	wantTips(t, s, "native:repo_here", nil)
 	wantTips(t, s, homedText, []string{"main"}, "main "+commitB+" 7")
+	wantTips(t, s, homedText, []string{}, "main "+commitB+" 7", "topic "+commitC+" 8")
 }
 
 func homedPurge(t *testing.T, s meta.Store) {

@@ -81,6 +81,14 @@ func (s *Store) lastHome(ctx context.Context, repo string, may func(sqlcore.Home
 		func() ([]meta.Ref, error) { return s.storedRefs(ctx, repo) })
 }
 
+func (s *Store) OpenPermit(ctx context.Context, repo, kid string) (string, string, error) {
+	h, _, _, err := s.homeState(ctx, repo)
+	if err == nil {
+		err = h.Receives(kid)
+	}
+	return h.Home, h.ID, err
+}
+
 func (s *Store) PermitOpen(ctx context.Context, p meta.HomePermit, e meta.AuditEntry) error {
 	now := micros()
 	if done, err := s.unit(ctx, "permit open", 1, sqlcore.PermitStmts(p, e, now)); err != nil || done {

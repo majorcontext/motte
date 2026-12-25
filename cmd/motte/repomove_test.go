@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,6 +57,8 @@ type moveServers struct {
 	front      string
 	mu         sync.Mutex
 	runs       []*moveRun
+	// dropOpen makes the home open a closed copy and give no answer.
+	dropOpen atomic.Bool
 }
 
 // moveRun is one run of the command. cut says whether the command gets no answer to its call n, and whether the
@@ -99,7 +102,14 @@ func newMoveRig(t *testing.T) moveRig {
 			proxy.ServeHTTP(w, q)
 		}
 	}
-	r.east = serve(pass(&r.home))
+	r.east = serve(func(w http.ResponseWriter, q *http.Request) {
+		if !r.dropOpen.Load() || !strings.HasSuffix(q.URL.Path, "/home/open") {
+			pass(&r.home)(w, q)
+			return
+		}
+		pass(&r.home)(httptest.NewRecorder(), q)
+		panic(http.ErrAbortHandler)
+	})
 	east := r.east
 	v := &devicekey.Verifier{Now: time.Now}
 	r.home = testserver.Start(t, testserver.InMemory(), testserver.WithAudience(east), testserver.WithDeviceKeys(v))
