@@ -419,18 +419,74 @@ type AcceptHomeRef struct {
 
 // StartHomeMove is the body of PUT /v1/repos/{path}/home-move, which starts the move of a repository of this server, or
 // finds the one that is there: to the new home Home, or back to the server of the key Kid. It has one of the two.
+// Closed says that Home has a closed copy of the repository, from an earlier time as its home.
 type StartHomeMove struct {
-	Home string `json:"home,omitempty"`
-	Kid  string `json:"kid,omitempty"`
+	Home   string `json:"home,omitempty"`
+	Kid    string `json:"kid,omitempty"`
+	Closed bool   `json:"closed,omitempty"`
+}
+
+// ClosedCopy names a closed copy of a repository at another server: the ID of the time since it closed, and the key of
+// the server that answers, which it is closed towards.
+type ClosedCopy struct {
+	HomeID string `json:"home_id"`
+	Kid    string `json:"kid"`
+}
+
+// PermitHomeOpen is the body of PUT /v1/repos/{path}/home-move/permit at a closed copy: for Seconds, at most 3,600, the
+// server of the key Kid can send objects and open the copy again. 0 ends the permit.
+type PermitHomeOpen struct {
+	Kid     string `json:"kid"`
+	HomeID  string `json:"home_id"`
+	Seconds int    `json:"seconds"`
+}
+
+// ProveHomeCopy is the body of POST /v1/vcs/home/prove, which only the key of another server can send: Commits are the
+// ones that the closed copy must hold with all that they reach.
+type ProveHomeCopy struct {
+	HomeID  string   `json:"home_id"`
+	Commits []string `json:"commits"`
+}
+
+// HomeCopyProof is what a closed copy has proven. Left counts the commits that are not proven yet. Lacks are some of
+// these that the copy does not hold, and Broken is the first hole below the ones that it holds. Proven are commits from
+// which a push that repairs this can start. With neither of the two the proof goes on, and the caller asks again.
+type HomeCopyProof struct {
+	Left   int             `json:"left"`
+	Proven []string        `json:"proven"`
+	Lacks  []string        `json:"lacks,omitempty"`
+	Broken *HomeCopyBroken `json:"broken,omitempty"`
+}
+
+// HomeCopyBroken names an object that Commit reaches and the copy lacks, or with Malformed one that is not what its name
+// says there.
+type HomeCopyBroken struct {
+	Commit    string `json:"commit"`
+	Object    string `json:"object"`
+	Malformed bool   `json:"malformed,omitempty"`
+}
+
+// OpenHomeCopy is the body of POST /v1/vcs/home/open, which only the key of another server can send. It makes the closed
+// copy with the ID HomeID the home of the repository again, with Refs and Rules, and NextID becomes its ID. Check only
+// says whether an open would pass now.
+type OpenHomeCopy struct {
+	HomeID     string   `json:"home_id"`
+	NextID     string   `json:"next_id"`
+	Refs       []Ref    `json:"refs"`
+	Rules      RefRules `json:"rules"`
+	Generation int64    `json:"generation"`
+	Check      bool     `json:"check,omitempty"`
 }
 
 // HomeMove is a move that has not switched yet. HoldUntil is the end of its last hold, also when that is over.
-// Kid is the key of the server that takes the repository back, in a move back.
+// Kid is the key of the server that takes the repository back, in a move back. Closed is the closed copy at Home that the
+// move opens again.
 type HomeMove struct {
-	Home      string     `json:"home"`
-	Kid       string     `json:"kid,omitempty"`
-	StartedAt time.Time  `json:"started_at"`
-	HoldUntil *time.Time `json:"hold_until,omitempty"`
+	Home      string      `json:"home"`
+	Kid       string      `json:"kid,omitempty"`
+	Closed    *ClosedCopy `json:"closed,omitempty"`
+	StartedAt time.Time   `json:"started_at"`
+	HoldUntil *time.Time  `json:"hold_until,omitempty"`
 }
 
 // PassHomeMove is the body of POST /v1/repos/{path}/home-move/pass. WithoutUpstream leaves the upstream tips out, which
@@ -511,9 +567,10 @@ type CloseHome struct {
 	Refs  []Ref  `json:"refs"`
 }
 
-// LastHome is the answer of GET /v1/vcs/home/last: what a closed repository holds for ever. Generation is at least each
-// generation that the server gave.
+// LastHome is the answer of GET /v1/vcs/home/last: what a closed repository holds until it opens again. Generation is at least each
+// generation that the server gave, and HomeID names the time since the repository closed.
 type LastHome struct {
+	HomeID     string   `json:"home_id"`
 	Refs       []Ref    `json:"refs"`
 	Rules      RefRules `json:"rules"`
 	Generation int64    `json:"generation"`
@@ -549,6 +606,10 @@ const (
 	MoveTooManyRefs  MoveReason = "too_many_refs"
 	MoveStepRuns     MoveReason = "step_runs"
 	MoveStepLost     MoveReason = "step_lost"
+	MoveOpening      MoveReason = "opening"
+	MoveNoPermit     MoveReason = "no_permit"
+	MoveCopyChanged  MoveReason = "copy_changed"
+	MoveCopyBroken   MoveReason = "copy_broken"
 )
 
 // DeleteRepoResponse is the 202 answer of DELETE /v1/repos/{path}: the delete is under way.
@@ -569,6 +630,9 @@ type Repo struct {
 	// Guards are nil for a repository of the server that answers, and for one that has none yet and so refuses reads
 	// of its refs.
 	Guards *HomeGuards `json:"guards,omitempty"`
+	// Opening is the closed copy at Home that a move did not open yet. Nobody writes the repository until then. Only the
+	// read of one repository has it.
+	Opening *ClosedCopy `json:"opening,omitempty"`
 }
 
 type Repos struct {

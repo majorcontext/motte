@@ -80,13 +80,17 @@ func notClosed(err error) error {
 	return asMoveRefused(err)
 }
 
+func rulesView(r meta.RefRules) api.RefRules {
+	return api.RefRules{Protected: append([]string{}, r.Protected...), Fixed: append([]string{}, r.Fixed...)}
+}
+
 func (s *Server) lastHome(w http.ResponseWriter, r *http.Request, c call) error {
 	last, err := s.index.ClosedHome(r.Context(), c.repo.String(), c.claims.Kid)
 	if err != nil {
 		return notClosed(err)
 	}
-	out := api.LastHome{Refs: make([]api.Ref, len(last.Refs)), Generation: last.Generation,
-		Rules: api.RefRules{Protected: append([]string{}, last.Rules.Protected...), Fixed: append([]string{}, last.Rules.Fixed...)}}
+	out := api.LastHome{HomeID: last.HomeID, Refs: make([]api.Ref, len(last.Refs)), Generation: last.Generation,
+		Rules: rulesView(last.Rules)}
 	for i, ref := range last.Refs {
 		out.Refs[i] = refView(ref)
 	}
@@ -116,14 +120,15 @@ func (s *Server) closedRefs(r *http.Request, c call, err error) ([]api.Ref, erro
 	return refs, nil
 }
 
-func (s *Server) writeClosedRef(w http.ResponseWriter, refs []api.Ref, name string) error {
+// writeRefOf answers with the ref of refs that has the name. details are the ones of the answer without it.
+func (s *Server) writeRefOf(w http.ResponseWriter, refs []api.Ref, name string, details map[string]any) error {
 	for _, ref := range refs {
 		if ref.Name == name {
 			s.writeJSON(w, http.StatusOK, ref)
 			return nil
 		}
 	}
-	s.writeError(w, api.CodeNotFound, "not found", map[string]any{"closed": true})
+	s.writeError(w, api.CodeNotFound, "not found", details)
 	return nil
 }
 

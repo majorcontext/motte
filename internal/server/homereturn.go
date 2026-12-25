@@ -57,6 +57,9 @@ func (s *Server) returning(r *http.Request) (*homeRead, error) {
 	if row.Home == "" {
 		return nil, &moveRefused{reason: api.MoveHomeHere}
 	}
+	if row.Opening != nil {
+		return nil, &moveRefused{reason: api.MoveOpening, home: row.Home}
+	}
 	hr, err := s.homeOf(r.Context(), repo, &meta.HomeElsewhere{Home: row.Home})
 	if hr == nil {
 		return nil, err
@@ -71,7 +74,7 @@ func (s *Server) getHomeReturn(w http.ResponseWriter, r *http.Request, _ call, h
 	if err != nil {
 		return err
 	}
-	out := api.HomeReturn{Home: hr.h.name, Kid: hr.h.Signer.Kid, Closed: true, Rules: api.RefRules{Protected: append([]string{}, rules.Protected...), Fixed: append([]string{}, rules.Fixed...)}}
+	out := api.HomeReturn{Home: hr.h.name, Kid: hr.h.Signer.Kid, Closed: true, Rules: rulesView(rules)}
 	_, err = hr.last(r.Context())
 	var refused *moveRefused
 	if errors.As(err, &refused) && refused.reason == api.MoveNotClosed {
@@ -104,8 +107,8 @@ func (hr *homeRead) last(ctx context.Context) (last api.LastHome, err error) {
 }
 
 // allProven refuses refs with a commit that this server does not hold with all that it reaches.
-func (s *Server) allProven(ctx context.Context, hr *homeRead, refs []api.Ref) error {
-	known, err := s.index.ProvenCommits(ctx, hr.repo.String())
+func (s *Server) allProven(ctx context.Context, repo, home string, refs []api.Ref) error {
+	known, err := s.index.ProvenCommits(ctx, repo)
 	if err != nil {
 		return err
 	}
@@ -114,7 +117,7 @@ func (s *Server) allProven(ctx context.Context, hr *homeRead, refs []api.Ref) er
 			continue
 		}
 		if _, ok := slices.BinarySearch(known, ref.Commit); !ok {
-			return &moveRefused{reason: api.MoveNotProven, home: hr.h.name, ref: ref.Name, want: ref.Commit}
+			return &moveRefused{reason: api.MoveNotProven, home: home, ref: ref.Name, want: ref.Commit}
 		}
 	}
 	return nil
@@ -131,7 +134,7 @@ func (s *Server) closeHomeReturn(w http.ResponseWriter, r *http.Request, _ call,
 	}
 	refs, err := s.homeRefs(r, hr)
 	if err == nil {
-		err = s.allProven(r.Context(), hr, refs)
+		err = s.allProven(r.Context(), hr.repo.String(), hr.h.name, refs)
 	}
 	if err != nil {
 		return err
@@ -149,7 +152,7 @@ func (s *Server) openHomeReturn(w http.ResponseWriter, r *http.Request, c call, 
 	ctx, repo := r.Context(), hr.repo.String()
 	last, err := hr.last(ctx)
 	if err == nil {
-		err = s.allProven(ctx, hr, last.Refs)
+		err = s.allProven(ctx, repo, hr.h.name, last.Refs)
 	}
 	if err != nil {
 		return err
@@ -218,7 +221,7 @@ func (s *Server) waitProven(ctx context.Context, hr *homeRead, commits []string,
 			return err
 		}
 		// The proof that runs can be the one of an earlier pass, with other tips.
-		if err := hr.h.join(ctx, &hr.h.proofs, "prove", hr.repo, hr.wait, gitpack.SHA{}, func() error { return nil }, func() error { return s.runProof(hr.h, hr.repo, tips) }); err != nil {
+		if err := hr.h.join(ctx, &hr.h.proofs, "prove", hr.repo.String(), hr.wait, gitpack.SHA{}, func() error { return nil }, func() error { return s.runProof(hr.h, hr.repo, tips) }); err != nil {
 			return err
 		}
 	}
@@ -276,24 +279,30 @@ func (p *proof) prove(wants ...gitpack.SHA) error {
 		}
 	}
 	for {
-		rd, err := p.s.objects.Reader(ctx, p.repo)
-		if err != nil {
-			return err
-		}
-		rd = rd.WithRangeSlots(proofRanges, func(context.Context) (func(), error) { return func() {}, nil })
-		check := &gitproto.Check{Objects: reader{r: rd, before: func(int64) error { return nil }}, Wants: wants, Proven: p.proven, Most: p.h.limits.HomeHistory}
-		err = check.Run(ctx, p.add)
+		err := p.check(wants, 0)
 		var lost *gitproto.BrokenError
-		switch {
-		case errors.Is(err, gitproto.ErrTooLarge):
-			return &moveRefused{reason: api.MoveHistoryLarge, home: p.h.name}
-		case !errors.As(err, &lost):
+		if !errors.As(err, &lost) {
 			return err
 		}
 		if err := p.copy(lost); err != nil {
 			return err
 		}
 	}
+}
+
+// check reads what this server holds, and answers *gitproto.BrokenError for the first thing that it lacks. window is the one
+// of gitproto.Check.
+func (p *proof) check(wants []gitpack.SHA, window int) error {
+	rd, err := p.s.objects.Reader(p.h.ctx, p.repo)
+	if err != nil {
+		return err
+	}
+	rd = rd.WithRangeSlots(proofRanges, func(context.Context) (func(), error) { return func() {}, nil })
+	check := &gitproto.Check{Objects: reader{r: rd, before: func(int64) error { return nil }}, Wants: wants, Proven: p.proven, Most: p.h.limits.HomeHistory, Window: window}
+	if err = check.Run(p.h.ctx, p.add); errors.Is(err, gitproto.ErrTooLarge) {
+		return &moveRefused{reason: api.MoveHistoryLarge, home: p.h.name}
+	}
+	return err
 }
 
 func (p *proof) add(commit gitpack.SHA) error {

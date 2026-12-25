@@ -518,7 +518,7 @@ func (s *Server) getObject(w http.ResponseWriter, r *http.Request, c call) error
 }
 
 func (s *Server) importPack(w http.ResponseWriter, r *http.Request, c call) error {
-	if err := c.ownsRefs(); err != nil {
+	if err := s.takesObjects(r.Context(), c); err != nil {
 		return err
 	}
 	body, release, err := s.receive(w, r, packBodyMax, packCost)
@@ -672,6 +672,11 @@ func (s *Server) listRefs(w http.ResponseWriter, r *http.Request, c call) error 
 	if hr != nil {
 		return s.listHomeRefs(w, r, hr)
 	}
+	mine, err := s.openingRefs(r.Context(), c, err)
+	if mine != nil {
+		s.writeJSON(w, http.StatusOK, api.Refs{Refs: mine})
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -691,11 +696,15 @@ func (s *Server) getRef(w http.ResponseWriter, r *http.Request, c call) error {
 	ref, err := s.index.Ref(r.Context(), c.claims.Repo, name)
 	closed, err := s.closedRefs(r, c, err)
 	if closed != nil {
-		return s.writeClosedRef(w, closed, name)
+		return s.writeRefOf(w, closed, name, map[string]any{"closed": true})
 	}
 	hr, err := s.homeOf(r.Context(), c.repo, err)
 	if hr != nil {
 		return s.getHomeRef(w, r, c, hr, name)
+	}
+	mine, err := s.openingRefs(r.Context(), c, err)
+	if mine != nil {
+		return s.writeRefOf(w, mine, name, nil)
 	}
 	if c.fromServer() && (err == nil || errors.Is(err, meta.ErrNotFound)) {
 		return s.getRefFromServer(w, r, c, name, ref, err)

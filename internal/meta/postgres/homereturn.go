@@ -87,6 +87,14 @@ func (s *Store) OpeningHome(ctx context.Context, repo, homeID string) (meta.Clos
 	return s.lastHome(ctx, repo, func(h sqlcore.HomeState) error { return h.Opens(homeID) })
 }
 
+func (s *Store) OpenPermit(ctx context.Context, repo, kid string) (string, string, error) {
+	h, err := homeState(ctx, s.Pool, repo)
+	if err == nil {
+		err = h.Receives(kid)
+	}
+	return h.Home, h.ID, closedErr("read open permit", err)
+}
+
 func (s *Store) PermitOpen(ctx context.Context, p meta.HomePermit, e meta.AuditEntry) error {
 	return s.alone(ctx, "permit open", p.Repo, func(tx pgx.Tx, h sqlcore.HomeState) error {
 		if err := h.Permits(p); err != nil {

@@ -151,6 +151,10 @@ type homeRead struct {
 	bring func(context.Context, gitpack.SHA) error
 }
 
+// key names what this process knows of the repository at the home in the time of one home ID. A push of an earlier time
+// could start from a commit with a hole, so no replica may go on from it after the home closed and opened again.
+func (hr *homeRead) key() string { return hr.repo.String() + " " + hr.id }
+
 // readHome always reads the accepted commits before fetch reads the home. So a home that never moved a ref back can not
 // look as if it had: what another replica accepted before was at the home before this read of it.
 func (s *Server) readHome(r *http.Request, hr *homeRead, accepted func(context.Context) (map[string]string, error), fetch func(context.Context) ([]api.Ref, error)) ([]api.Ref, error) {

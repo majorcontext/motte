@@ -54,6 +54,8 @@ const (
 	homeBadContent  = "bad_content"
 	// homeClosed is a home that took no write because it is the home no more.
 	homeClosed = "closed"
+	// homeOpening is a home whose closed copy did not open yet.
+	homeOpening = "opening"
 )
 
 // homeError is a request that needs the home of a repository and has no answer from it yet, or none at all.
@@ -74,6 +76,9 @@ func (e *homeError) Error() string {
 	if e.reason == homeClosed {
 		return "the server \"" + e.home + "\" is the home of the repository no more, and this server is not yet. A person must finish the move of the repository"
 	}
+	if e.reason == homeOpening {
+		return "the server \"" + e.home + "\", the home of the repository, did not open its copy yet, so nobody can write the repository. A person must finish the move of the repository"
+	}
 	return "the server \"" + e.home + "\", the home of the repository, gave no answer that this server can use: " + e.reason
 }
 
@@ -90,6 +95,9 @@ func (e *homeError) details() map[string]any {
 // homePeers are the calls of this server to the homes of its repositories.
 type homePeers struct {
 	byName map[string]*homePeer
+	// own has the proofs of the closed copies of this server, which call no home. holes are what they found, under own.mu.
+	own    *homePeer
+	holes  map[string]*copyHole
 	cancel context.CancelFunc
 	work   sync.WaitGroup
 }
@@ -114,7 +122,7 @@ type homePeer struct {
 	bad map[string]badHome
 	// last is the commit that the last copy of a repository brought, which saves the next copy one round trip.
 	last map[string]gitpack.SHA
-	// arrived are commits of a repository that pushes of this process sent there with all that they reach.
+	// arrived are commits that pushes of this process sent there with all that they reach, under homeRead.key.
 	arrived map[string][]gitpack.SHA
 	// tips are the answers that wait for their record, tipsHeld is their size, and recording is true while a recorder runs.
 	tips      map[store.Repo]*homeSeen
@@ -157,6 +165,8 @@ func newHomePeers(cfg Config, limits Limits, registry *prometheus.Registry, now 
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &homePeers{byName: map[string]*homePeer{}, cancel: cancel}
 	proofs := make(chan struct{}, 1)
+	p.holes = map[string]*copyHole{}
+	p.own = &homePeer{limits: limits, now: now, clock: clk, ctx: ctx, work: &p.work, calls: calls, proofs: homeQueue{code: api.CodeHomeCopying, slots: proofs, flights: map[string]*homeFlight{}}}
 	for name, h := range cfg.Homes {
 		p.byName[name] = &homePeer{
 			Home: h, name: name, limits: limits, now: now, clock: clk, ctx: ctx, work: &p.work,
@@ -197,6 +207,9 @@ func (s *Server) homeOf(ctx context.Context, repo store.Repo, err error) (*homeR
 	}
 	if rowErr != nil || row.Home == "" {
 		return nil, err
+	}
+	if row.Opening != nil {
+		return nil, &openingError{homeError: &homeError{code: api.CodeHomeUnavailable, home: row.Home, reason: homeOpening}, homeID: row.HomeID}
 	}
 	h := s.homes.byName[row.Home]
 	if h == nil || row.Guards == nil {
@@ -459,13 +472,13 @@ func (s *Server) waitCopy(ctx context.Context, repo store.Repo, h *homePeer, wai
 		}
 		return nil
 	}
-	return h.join(ctx, &h.copies, "copy", repo, wait, want, paused, func() error { return s.runCopy(h, repo, want) })
+	return h.join(ctx, &h.copies, "copy", repo.String(), wait, want, paused, func() error { return s.runCopy(h, repo, want) })
 }
 
-// join waits for the work of q on the commit until wait fires, and starts it when none runs. refused, which runs under
+// join waits for the work of q on the commit under key until wait fires, and starts it when none runs. refused, which runs under
 // the lock of h, can refuse a start.
-func (h *homePeer) join(ctx context.Context, q *homeQueue, op string, repo store.Repo, wait *quartz.Timer, want gitpack.SHA, refused, run func() error) error {
-	key := repo.String() + " " + want.String()
+func (h *homePeer) join(ctx context.Context, q *homeQueue, op, key string, wait *quartz.Timer, want gitpack.SHA, refused, run func() error) error {
+	key += " " + want.String()
 	h.mu.Lock()
 	f := q.flights[key]
 	if f == nil {

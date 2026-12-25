@@ -118,7 +118,7 @@ func (s *Store) MoveHomeRef(ctx context.Context, m meta.HomeRefMove, e *meta.Aud
 }
 
 func (s *Store) HomeTips(ctx context.Context, repo string, names ...string) ([]meta.HomeTip, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT name, commit_sha, generation, seen_at, gone_at FROM home_tips WHERE repo = $1 AND ($2::text[] IS NULL OR name = ANY($2))`, repo, names)
+	rows, err := s.Pool.Query(ctx, `SELECT name, commit_sha, generation, seen_at, gone_at FROM home_tips WHERE repo = $1 AND (COALESCE(cardinality($2::text[]), 0) = 0 OR name = ANY($2))`, repo, names)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list home tips: %w", err)
 	}

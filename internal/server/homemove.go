@@ -66,6 +66,10 @@ var moveTexts = map[api.MoveReason]string{
 	api.MoveStepRuns:     "another step of the move runs, or ended without the answer to a write. Nothing is lost",
 	api.MoveStepLost:     "this step of the move took too long, or the move ended. Nothing is lost",
 	api.MoveTooManyRefs:  "the repository has too many refs for one switch",
+	api.MoveOpening:      "the home of the repository has a closed copy that did not open yet, and nobody writes the repository until then: a person must finish the move",
+	api.MoveNoPermit:     "the closed copy has no permit to open that runs: an operator there must give one",
+	api.MoveCopyChanged:  "the closed copy is not the one of the start of the move: abandon the move, and start it again",
+	api.MoveCopyBroken:   "the closed copy has an object that a send cannot repair",
 }
 
 func (e *moveRefused) Error() string {
@@ -102,6 +106,8 @@ func asMoveRefused(err error) error {
 		meta.ErrTooManyRefs:   api.MoveTooManyRefs,
 		meta.ErrHomeHere:      api.MoveHomeHere,
 		meta.ErrClosedToOther: api.MoveOtherKey,
+		meta.ErrHomeOpening:   api.MoveOpening,
+		meta.ErrNoPermit:      api.MoveNoPermit,
 	} {
 		if errors.Is(err, cause) {
 			return &moveRefused{reason: reason}
@@ -118,6 +124,7 @@ func (s *Server) registerHomeMove(mux *http.ServeMux) {
 		"POST /v1/repos/{path}/home-move/pass":   s.passHomeMove,
 		"PUT /v1/repos/{path}/home-move/hold":    s.holdHomeMove,
 		"POST /v1/repos/{path}/home-move/switch": s.switchHomeMove,
+		"POST /v1/repos/{path}/home-move/open":   s.openHomeMove,
 	} {
 		s.handle(mux, pattern, func(w http.ResponseWriter, r *http.Request, c call) error {
 			if !repoPath.MatchString(r.PathValue("path")) {
@@ -128,10 +135,21 @@ func (s *Server) registerHomeMove(mux *http.ServeMux) {
 	}
 }
 
-func moveView(m meta.RepoMove) api.HomeMove {
+func (s *Server) moveView(m meta.RepoMove) api.HomeMove {
 	out := api.HomeMove{Home: m.Home, Kid: m.Kid, StartedAt: m.StartedAt}
 	if !m.HoldUntil.IsZero() {
 		out.HoldUntil = &m.HoldUntil
+	}
+	if m.ClosedID != "" {
+		out.Closed = s.closedCopy(m.Home, m.ClosedID)
+	}
+	return out
+}
+
+func (s *Server) closedCopy(home, id string) *api.ClosedCopy {
+	out := &api.ClosedCopy{HomeID: id}
+	if h := s.homes.byName[home]; h != nil {
+		out.Kid = h.Signer.Kid
 	}
 	return out
 }
@@ -141,7 +159,7 @@ func (s *Server) getHomeMove(w http.ResponseWriter, r *http.Request, _ call) err
 	if err != nil {
 		return err
 	}
-	s.writeJSON(w, http.StatusOK, moveView(m))
+	s.writeJSON(w, http.StatusOK, s.moveView(m))
 	return nil
 }
 
@@ -160,12 +178,39 @@ func (s *Server) startHomeMove(w http.ResponseWriter, r *http.Request, _ call) e
 	} else if req.Kid != "" || s.homes.byName[home] == nil {
 		return errBody
 	}
-	m, err := s.index.StartMove(r.Context(), repo, home, req.Kid, "")
+	closedID := ""
+	if req.Closed {
+		if req.Kid != "" {
+			return errBody
+		}
+		var err error
+		if closedID, err = s.closedAt(r.Context(), repo, home); err != nil {
+			return err
+		}
+	}
+	m, err := s.index.StartMove(r.Context(), repo, home, req.Kid, closedID)
 	if err != nil {
 		return err
 	}
-	s.writeJSON(w, http.StatusOK, moveView(m))
+	s.writeJSON(w, http.StatusOK, s.moveView(m))
 	return nil
+}
+
+// closedAt is the ID of the closed copy at home.
+func (s *Server) closedAt(ctx context.Context, repo, home string) (string, error) {
+	parsed, err := store.ParseRepo(repo)
+	if err != nil {
+		return "", err
+	}
+	last, err := (&homeRead{h: s.homes.byName[home], repo: parsed}).last(ctx)
+	if err == nil && last.HomeID == "" {
+		// A release before the IDs closed it or answers for it. A move without the ID would take it for a new repository.
+		err = &homeError{code: api.CodeHomeUnavailable, home: home, reason: homeFailed}
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		err = &moveRefused{reason: api.MoveNotClosed, home: home}
+	}
+	return last.HomeID, err
 }
 
 // homeStep is the one step of a move that runs. After a write without an answer it leaves the move to its time, because
@@ -174,6 +219,8 @@ type homeStep struct {
 	s          *Server
 	repo, name string
 	home, kid  string
+	// closed is the ID of the closed copy that the move opens again.
+	closed string
 	// until is the last end that the step gave to the store.
 	until      time.Time
 	unanswered bool
@@ -194,7 +241,7 @@ func (s *Server) inStep(ctx context.Context, repo string, do func(*homeStep) err
 	if err != nil {
 		return err
 	}
-	st.home, st.kid = m.Home, m.Kid
+	st.home, st.kid, st.closed = m.Home, m.Kid, m.ClosedID
 	err = do(st)
 	if !st.unanswered && !st.ended {
 		if free := s.index.PutMovedRefs(context.WithoutCancel(ctx), repo, st.now(), st.done); err == nil {
@@ -287,8 +334,8 @@ type refsPass struct {
 	here  map[string]string
 }
 
-// newPass reads what the step needs: the refs of here, and then the ones of the home. No write of another step can
-// change those any more.
+// newPass reads what the step needs: the refs of here, and then the ones of the home, but for a closed copy. No write of
+// another step can change those any more.
 func (st *homeStep) newPass(ctx context.Context, withoutUpstream bool) (*refsPass, []meta.Ref, error) {
 	if st.kid != "" {
 		return nil, nil, &moveRefused{reason: api.MoveOtherHome, home: st.home}
@@ -316,6 +363,9 @@ func (st *homeStep) newPass(ctx context.Context, withoutUpstream bool) (*refsPas
 			return nil, nil, &moveRefused{reason: api.MoveUpstreamRefs, ref: ref.Name}
 		}
 	}
+	if st.closed != "" {
+		return p, refs, nil
+	}
 	err = p.h.call(ctx, repo, "refs", nil, func(ctx context.Context, cl *client.Client) error {
 		list, err := cl.Refs(ctx)
 		for _, ref := range list {
@@ -341,6 +391,11 @@ func (s *Server) passHomeMove(w http.ResponseWriter, r *http.Request, _ call) er
 	}
 	var out api.HomeMovePass
 	if err := s.inStep(r.Context(), repos.Text(r.PathValue("path")), func(st *homeStep) error {
+		if st.closed != "" {
+			var err error
+			out, err = st.passCopy(r.Context(), req.WithoutUpstream)
+			return err
+		}
 		p, _, err := st.newPass(r.Context(), req.WithoutUpstream)
 		if err == nil {
 			err = p.known(r.Context())
@@ -590,16 +645,31 @@ func (st *homeStep) switchTo(ctx context.Context, req api.SwitchHomeMove, actor 
 	}
 	accepted := map[string]string{}
 	for name := range p.names() {
-		if p.there[name].Commit != p.here[name] {
+		if st.closed == "" && p.there[name].Commit != p.here[name] {
 			return &moveRefused{reason: api.MoveRefsMoved, home: p.h.name, ref: name, want: p.here[name], at: p.there[name].Commit}
 		}
 		if refname.MatchAny(req.Guards.Forward, name) || refname.MatchAny(req.Guards.Fixed, name) {
 			accepted[name] = p.here[name]
 		}
 	}
+	if st.closed != "" {
+		if err := p.wouldOpen(ctx, req.Rules); err != nil {
+			return err
+		}
+	}
 	err = st.s.index.SwitchHome(ctx, meta.HomeSwitch{
-		Repo: st.repo, Home: req.Home, HomeID: row.HomeID, Token: req.Token, Step: st.now(), Refs: refs, Rules: meta.RefRules(req.Rules), Guards: meta.HomeGuards(req.Guards), Accepted: accepted,
+		Repo: st.repo, Home: req.Home, HomeID: row.HomeID, ClosedID: st.closed, Token: req.Token, Step: st.now(), Refs: refs, Rules: meta.RefRules(req.Rules), Guards: meta.HomeGuards(req.Guards), Accepted: accepted,
 	}, meta.RepoAudit(meta.HomeMoveRoute, fmt.Sprintf("%s %s", meta.HomeMoved, req.Home), st.repo, "", actor))
 	st.ended = err == nil
 	return err
+}
+
+// wouldOpen asks the closed copy right before the switch, because nobody can write the repository between the switch and
+// the open.
+func (p *refsPass) wouldOpen(ctx context.Context, rules api.RefRules) error {
+	open := api.OpenHomeCopy{HomeID: p.closed, Rules: rules, Check: true}
+	for name, commit := range p.here {
+		open.Refs = append(open.Refs, api.Ref{Name: name, Commit: commit})
+	}
+	return p.noRepo(p.h.openCopy(ctx, p.repo, open))
 }

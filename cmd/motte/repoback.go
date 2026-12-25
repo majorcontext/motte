@@ -16,7 +16,7 @@ import (
 const (
 	backUsage = "motte repo move --back --key FILE --kid KID --home-url URL --home-key FILE --home-kid KID --no-rollback PATH"
 
-	backNoRollback = `motte repo move --back: this makes this server the home again. The other server closes its copy for ever first, and
+	backNoRollback = `motte repo move --back: this makes this server the home again. The other server closes its copy first, and
 nobody can write the repository until the command has opened this server.
 Replace every replica of both servers with a release that has this command first.
 Read "Take a repository back" in docs/operations.md, then repeat the command with --no-rollback.`
@@ -31,11 +31,8 @@ server. Then repeat the command with --not-opened.`
 )
 
 // repoBack is one run of `motte repo move --back`: near takes the repository back from home. Every step can be the last
-// one, and again is the command that goes on.
-type repoBack struct {
-	*repoMove
-	again string
-}
+// one.
+type repoBack struct{ *repoMove }
 
 func (m *repoBack) run(ctx context.Context) error {
 	at, err := m.near.admin.HomeReturn(ctx, m.path)
@@ -76,7 +73,7 @@ func (m *repoBack) run(ctx context.Context) error {
 }
 
 func (m *repoBack) sayClosed(home string) {
-	m.say("%s is closed for %s, for ever. NOBODY CAN WRITE THE REPOSITORY until this command ends with \"opened\". If it stops before that, run it again:\n  %s", home, m.path, m.again)
+	m.say("%s is closed for %s. NOBODY CAN WRITE THE REPOSITORY until this command ends with \"opened\". If it stops before that, run it again:\n  %s", home, m.path, m.again)
 }
 
 func (m *repoBack) pass(ctx context.Context) (time.Duration, bool, error) {
@@ -105,7 +102,7 @@ func (m *repoBack) closeHome(ctx context.Context, home string) (refs map[string]
 		if err != nil {
 			return false, fmt.Errorf("read the refs and the rules of the home: %w. %s", err, goOn(err))
 		}
-		m.say("now %s closes for %s, for ever. From then on nobody can write the repository until this command ends with \"opened\". If it stops before that, run it again:\n  %s", home, m.path, m.again)
+		m.say("now %s closes for %s. From then on nobody can write the repository until this command ends with \"opened\". If it stops before that, run it again:\n  %s", home, m.path, m.again)
 		err = m.near.admin.CloseHomeReturn(ctx, m.path, m.token)
 		switch why := reasonOf(err); {
 		case err == nil:
@@ -128,10 +125,11 @@ func (m *repoBack) closeHome(ctx context.Context, home string) (refs map[string]
 }
 
 func (m *repoBack) open(ctx context.Context, refs map[string]string, rules api.RefRules) error {
-	err := m.tryOpen(ctx)
+	open := func() error { return m.near.admin.OpenHomeReturn(ctx, m.path) }
+	err := m.tryOpen(open)
 	if reasonOf(err) == api.MoveNotProven {
 		if err = m.copy(ctx, m.pass); err == nil {
-			err = m.tryOpen(ctx)
+			err = m.tryOpen(open)
 		}
 	}
 	if err != nil {
@@ -142,9 +140,9 @@ func (m *repoBack) open(ctx context.Context, refs map[string]string, rules api.R
 }
 
 // tryOpen repeats an open that gave no answer, because each minute without a home counts.
-func (m *repoBack) tryOpen(ctx context.Context) (err error) {
+func (m *repoMove) tryOpen(open func() error) (err error) {
 	for range moveHolds {
-		err = m.near.admin.OpenHomeReturn(ctx, m.path)
+		err = open()
 		switch why := reasonOf(err); {
 		case err == nil, why == api.MoveHomeHere:
 			return nil

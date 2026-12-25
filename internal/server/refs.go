@@ -179,11 +179,17 @@ func readPatterns(w http.ResponseWriter, r *http.Request) ([]string, error) {
 	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return nil, err
 	}
-	if _, err := store.ParseRepo(r.PathValue("repo")); err != nil || len(req.Patterns) > maxProtectedPatterns || slices.ContainsFunc(req.Patterns, func(p string) bool { return !refname.ValidPattern(p) }) {
+	if _, err := store.ParseRepo(r.PathValue("repo")); err != nil || !validPatterns(req.Patterns) {
 		return nil, errBody
 	}
 	return req.Patterns, nil
 }
+
+func validPatterns(patterns []string) bool {
+	return len(patterns) <= maxProtectedPatterns && !slices.ContainsFunc(patterns, func(p string) bool { return !refname.ValidPattern(p) })
+}
+
+func validRules(r api.RefRules) bool { return validPatterns(r.Protected) && validPatterns(r.Fixed) }
 
 func (s *Server) setProtectedRefs(w http.ResponseWriter, r *http.Request, c call) error {
 	patterns, err := readPatterns(w, r)

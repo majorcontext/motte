@@ -41,6 +41,7 @@ func (s *Server) registerControlPlane(mux *http.ServeMux) {
 	s.registerHomeMove(mux)
 	s.registerHomeReturn(mux)
 	s.registerHomeClose(mux)
+	s.registerHomeCopy(mux)
 	s.registerLands(mux)
 	s.registerPositions(mux)
 	s.registerEvents(mux)
@@ -299,7 +300,11 @@ func (s *Server) getRepo(w http.ResponseWriter, r *http.Request, _ call) error {
 	if err != nil {
 		return err
 	}
-	s.writeJSON(w, http.StatusOK, repoView(row))
+	view := repoView(row)
+	if row.Opening != nil {
+		view.Opening = s.closedCopy(row.Home, row.Opening.ClosedID)
+	}
+	s.writeJSON(w, http.StatusOK, view)
 	return nil
 }
 

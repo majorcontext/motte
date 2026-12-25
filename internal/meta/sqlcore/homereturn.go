@@ -72,6 +72,17 @@ func (h HomeState) Permits(p meta.HomePermit) error {
 	return h.current(p.HomeID)
 }
 
+// Receives is nil when the repository is closed towards kid and its permit runs.
+func (h HomeState) Receives(kid string) error {
+	if err := h.Closed(kid); err != nil {
+		return err
+	}
+	if !h.Permitted {
+		return meta.ErrNoPermit
+	}
+	return nil
+}
+
 // Opens is nil when the repository has an opening, with the home ID id.
 func (h HomeState) Opens(id string) error {
 	switch {

@@ -66,7 +66,7 @@ type HomeOpen struct {
 	Generation               int64
 }
 
-// HomeReturnStore takes a repository back from its home. The home closes for ever before the other server opens, so no
+// HomeReturnStore takes a repository back from its home. The home closes before the other server opens, so no
 // two servers take writes at one time. Its methods take the repository text, and answer ErrRepoDeleted and ErrNotFound.
 type HomeReturnStore interface {
 	// ProvenCommits lists the commits that AddProven stored, in the order of their names.
@@ -93,6 +93,9 @@ type HomeReturnStore interface {
 	// PermitOpen lets the key of p open the repository that is closed towards it, and stores e, in one unit. A new
 	// permit replaces the last one. ErrHomeHere, ErrClosedToOther, ErrHomeChanged.
 	PermitOpen(ctx context.Context, p HomePermit, e AuditEntry) error
+	// OpenPermit answers the home and the home ID of a repository that is closed towards kid while a permit for it runs.
+	// ErrHomeHere, ErrClosedToOther, ErrNoPermit.
+	OpenPermit(ctx context.Context, repo, kid string) (home, homeID string, err error)
 	// OpeningHome reads the refs of a repository with a Repo.Opening, which its home gets. ErrHomeHere, and
 	// ErrHomeChanged for a repository without one or with another Repo.HomeID.
 	OpeningHome(ctx context.Context, repo, homeID string) (ClosedHome, error)

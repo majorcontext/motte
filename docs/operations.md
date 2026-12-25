@@ -98,7 +98,7 @@ One step of a move runs at a time. When the home gave no answer to a write, or a
 
 ## Take a repository back
 
-`motte repo move --back` makes this server the home of a repository again (`docs/architecture.md`, section Return from a home). The other server closes its copy first, for ever, and only then this server opens. So two servers never take writes for one repository. **Between the close and the open nobody can write the repository.** That time is a few calls long, unless the command stops there: then it lasts until somebody runs the command again.
+`motte repo move --back` makes this server the home of a repository again (`docs/architecture.md`, section Return from a home). The other server closes its copy first, and only then this server opens. So two servers never take writes for one repository. **Between the close and the open nobody can write the repository.** That time is a few calls long, unless the command stops there: then it lasts until somebody runs the command again.
 
 Before you start:
 
@@ -127,7 +127,7 @@ Before and after the close the command prints itself in full, with the names of 
 
 While the home is closed and this server is not open, reads work: the closed home still answers the ref reads of this server. A push fails with 503 `vcs_home_unavailable` and the reason `closed`.
 
-**Do not delete the closed copy at the old home before the command printed `opened`.** It has the only list of the last refs and rules. Better keep it also after that: it refuses every write, and a deleted path can never be used again at that server. This release cannot move the repository to that server a second time.
+**Do not delete the closed copy at the old home before the command printed `opened`.** It has the only list of the last refs and rules. Better keep it also after that: it refuses every write, and a deleted path can never be used again at that server. A second move to that server needs this copy (see Move a repository to the same home again).
 
 Refs under `refs/upstream/` take no part: the ones of this server stay as they are. The `id` of a land that the home did is unknown here, so do not repeat such a request: it is a new land.
 
@@ -147,6 +147,21 @@ Then:
    ```
 
 3. Put the new key into `MOTTE_HOMES` of this server, and run the `motte repo move --back` command again.
+
+## Move a repository to the same home again
+
+After a way back the other server keeps a closed copy of the repository. `motte repo move` with the flags of the first move finds this copy and opens it again (`docs/architecture.md`, section Move to a closed copy). Replace every replica of both servers with one release that has this command first. **When somebody deleted the closed copy, the repository can never go to that server again**, because the path of a deleted repository is never used a second time. So keep the copy.
+
+The steps:
+
+1. It permits the server of here to open the copy, for one hour, and renews this permit when it needs to. The permit lets the key of this server send objects and open the copy, and nothing else.
+2. It sends passes. The copy proves that it holds all that the refs of here reach, and this server sends what it lacks. People can go on to push. The first pass can read the whole history at the copy.
+3. When a pass was complete within 15 seconds, it holds the writes here for at most 60 seconds, sends the last pass, prints that nobody can push, asks the copy whether it would open, and switches.
+4. It opens the copy with the refs and the rules of here, prints `opened`, and compares both as the first move does. A switch before the open means that two servers never take writes for one repository.
+
+**Between the switch and the open nobody can push.** Reads work, and this server has everything. A push fails with 503 `vcs_home_unavailable` and the reason `opening`. That time is a few calls long, unless the command stops there. The command prints itself in full before the switch. When it stops without `opened`, run exactly that again: it gives a new permit first and goes on with step 4. Before the switch a stop changes nothing.
+
+When the home does not answer between the switch and the open, bring it back and run the command again. **When it never comes back, no command of this release makes the repository writable again.** A developer must do that. Do not change the database by hand: a home that comes back later could take writes too.
 
 ## Benchmarking on a host
 
