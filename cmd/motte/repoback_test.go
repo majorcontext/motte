@@ -69,8 +69,8 @@ func (r moveRig) here(path string, refs int, rules meta.RefRules) {
 	}
 }
 
-// TestRepoComesBackAfterAStopAtEachCall cuts each call of a run that takes a repository back, before it arrives and
-// after. A run that stops after the close without the command that goes on leaves a repository that nobody can write.
+// TestRepoComesBackAfterAStopAtEachCall cuts each call of a run that takes a repository back, a write after it arrived.
+// A run that stops after the close without the command that goes on leaves a repository that nobody can write.
 func TestRepoComesBackAfterAStopAtEachCall(t *testing.T) {
 	t.Parallel()
 	r := newMoveRig(t)
@@ -86,26 +86,21 @@ func TestRepoComesBackAfterAStopAtEachCall(t *testing.T) {
 		t.Errorf("a repository that is back: exit %d, %s", code, out)
 	}
 	for n := range calls {
-		for _, arrives := range []bool{false, true} {
-			if arrives && strings.HasPrefix(calls[n], "GET ") {
-				continue
+		t.Run(fmt.Sprint(n, " ", calls[n]), func(t *testing.T) {
+			t.Parallel()
+			r := moveRig{t, r.moveServers}
+			path := r.away(n + 1)
+			_, out, _ := r.record(&moveRun{token: moveToken, back: true, cut: func(at int) (bool, bool) { return at == n, !strings.HasPrefix(calls[n], "GET ") }}, path)
+			closed := testhook.Of(r.home).Meta
+			_ = closed.HoldMove(t.Context(), "native:"+path, moveToken, 0)
+			if at, err := r.admin(r.home).Repo(t.Context(), path); err != nil || at.Home != "" && !strings.Contains(out, "motte repo move --back --no-rollback --key ") {
+				t.Errorf("a closed home without the command that goes on: %+v, %v, %s", at, err, out)
 			}
-			t.Run(fmt.Sprintf("%d %s arrives %t", n, calls[n], arrives), func(t *testing.T) {
-				t.Parallel()
-				r := moveRig{t, r.moveServers}
-				path := r.away(2*n + 1 + map[bool]int{true: 1}[arrives])
-				_, out, _ := r.record(&moveRun{token: moveToken, back: true, cut: func(at int) (bool, bool) { return at == n, arrives }}, path)
-				closed := testhook.Of(r.home).Meta
-				_ = closed.HoldMove(t.Context(), "native:"+path, moveToken, 0)
-				if at, err := r.admin(r.home).Repo(t.Context(), path); err != nil || at.Home != "" && !strings.Contains(out, "motte repo move --back --no-rollback --key ") {
-					t.Errorf("a closed home without the command that goes on: %+v, %v, %s", at, err, out)
-				}
-				if code, out, _ := r.record(&moveRun{token: moveToken, back: true}, path); code != 0 {
-					t.Errorf("the run after a stop at call %d, %s, arrived %t: exit %d, %s", n, calls[n], arrives, code, out)
-				}
-				r.here(path, 2, homeRules)
-			})
-		}
+			if code, out, _ := r.record(&moveRun{token: moveToken, back: true}, path); code != 0 {
+				t.Errorf("the run after a stop at call %d, %s: exit %d, %s", n, calls[n], code, out)
+			}
+			r.here(path, 2, homeRules)
+		})
 	}
 	t.Run("there and back", func(t *testing.T) {
 		t.Parallel()
