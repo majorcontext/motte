@@ -36,11 +36,11 @@ func (s *Server) writeRefOrHome(r *http.Request, c call, w refWrite) (meta.Ref, 
 	if c.claims.Scope != grant.ScopeNode || !errors.As(err, &elsewhere) {
 		return ref, err
 	}
-	h, guards, err := s.homeOf(r.Context(), c.repo, err)
-	if h == nil {
+	hr, err := s.homeOf(r.Context(), c.repo, err)
+	if hr == nil {
 		return meta.Ref{}, err
 	}
-	hr := &homeRead{h: h, guards: guards, repo: c.repo, wait: h.patience()}
+	hr.wait = hr.h.patience()
 	defer hr.wait.Stop()
 	return s.pushHome(r, c, hr, w)
 }
@@ -100,9 +100,9 @@ func (s *Server) pushHome(r *http.Request, c call, hr *homeRead, w refWrite) (me
 	}
 	// A read of the ref makes the same record when this one fails.
 	if accepted == "" {
-		_, _ = s.index.AddHomeRefs(ctx, repo, map[string]string{w.Name: w.SHA})
+		_, _ = s.index.AddHomeRefs(ctx, repo, hr.id, map[string]string{w.Name: w.SHA})
 	} else {
-		_ = s.index.MoveHomeRef(ctx, repo, w.Name, accepted, w.SHA, &hr.guards, nil)
+		_ = s.index.MoveHomeRef(ctx, meta.HomeRefMove{Repo: repo, HomeID: hr.id, Name: w.Name, Old: accepted, Commit: w.SHA, Under: &hr.guards}, nil)
 	}
 	return ref, nil
 }

@@ -12,9 +12,9 @@ import (
 	"go.majorcontext.com/motte/meta"
 )
 
-func (s *Store) SetHomeGuards(ctx context.Context, repo string, g meta.HomeGuards, e meta.AuditEntry) error {
+func (s *Store) SetHomeGuards(ctx context.Context, repo, homeID string, g meta.HomeGuards, e meta.AuditEntry) error {
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, sqlcore.SetHomeGuards, repo, sqlcore.EncodeGuards(&g))
+		res, err := tx.ExecContext(ctx, sqlcore.SetHomeGuards, repo, sqlcore.EncodeGuards(&g), homeID)
 		if err != nil && strings.Contains(err.Error(), sqlcore.ClosedWithoutGuards) {
 			return meta.ErrHomeClosed
 		}
@@ -26,6 +26,10 @@ func (s *Store) SetHomeGuards(ctx context.Context, repo string, g meta.HomeGuard
 		}
 		return keyAudit(ctx, tx, e)
 	})
+	if errors.Is(err, meta.ErrNotFound) {
+		h, _, _, err := s.homeState(ctx, repo)
+		return sqlcore.Refused(err, h.Guarded(homeID), meta.ErrHomeChanged)
+	}
 	return s.homeErr(ctx, "set home guards", repo, err)
 }
 
@@ -50,43 +54,43 @@ func (s *Store) HomeRefs(ctx context.Context, repo string) (map[string]string, e
 }
 
 func (s *Store) HomeRef(ctx context.Context, repo, name string) (string, error) {
-	commit, _, err := homeRef(ctx, s.db, repo, name)
+	commit, _, _, err := homeRef(ctx, s.db, repo, name)
 	return commit, s.homeErr(ctx, "read home ref", repo, err)
 }
 
 func homeRef(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, repo, name string) (commit string, homed bool, err error) {
-	err = q.QueryRowContext(ctx, sqlcore.ReadHomeRef, repo, name).Scan(&commit, &homed)
-	return commit, homed, err
+}, repo, name string) (commit string, homed bool, id string, err error) {
+	err = q.QueryRowContext(ctx, sqlcore.ReadHomeRef, repo, name).Scan(&commit, &homed, &id)
+	return commit, homed, id, err
 }
 
-func (s *Store) AddHomeRefs(ctx context.Context, repo string, commits map[string]string) (int, error) {
+func (s *Store) AddHomeRefs(ctx context.Context, repo, homeID string, commits map[string]string) (int, error) {
 	list, err := json.Marshal(commits)
 	if err != nil {
 		return 0, fmt.Errorf("sqlite: add home refs: %w", err)
 	}
 	var n int64
 	err = inTx(ctx, s.db, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, sqlcore.AddHomeRefs, repo, string(list))
+		res, err := tx.ExecContext(ctx, sqlcore.AddHomeRefs, repo, string(list), homeID)
 		if err != nil {
 			return err
 		}
 		if n, err = res.RowsAffected(); err != nil || n > 0 {
 			return err
 		}
-		_, homed, err := homeRef(ctx, tx, repo, "")
-		if err == nil && !homed {
-			return meta.ErrNotFound
+		_, homed, id, err := homeRef(ctx, tx, repo, "")
+		if err != nil {
+			return err
 		}
-		return err
+		return sqlcore.Homed(homed, id, homeID)
 	})
 	return int(n), s.homeErr(ctx, "add home refs", repo, err)
 }
 
-func (s *Store) MoveHomeRef(ctx context.Context, repo, name, old, commit string, under *meta.HomeGuards, e *meta.AuditEntry) error {
+func (s *Store) MoveHomeRef(ctx context.Context, m meta.HomeRefMove, e *meta.AuditEntry) error {
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, sqlcore.MoveHomeRef, repo, name, old, commit, sqlcore.EncodeGuards(under))
+		res, err := tx.ExecContext(ctx, sqlcore.MoveHomeRef, m.Repo, m.Name, m.Old, m.Commit, sqlcore.EncodeGuards(m.Under), m.HomeID)
 		if err != nil {
 			return err
 		}
@@ -99,23 +103,23 @@ func (s *Store) MoveHomeRef(ctx context.Context, repo, name, old, commit string,
 		case n > 0:
 			return nil
 		}
-		current, homed, err := homeRef(ctx, tx, repo, name)
+		current, homed, id, err := homeRef(ctx, tx, m.Repo, m.Name)
+		if err == nil {
+			err = sqlcore.Homed(homed, id, m.HomeID)
+		}
 		if err != nil {
 			return err
 		}
-		if !homed {
-			return meta.ErrNotFound
-		}
 		return &meta.HomeRefConflict{Current: current}
 	})
-	return s.homeErr(ctx, "move home ref", repo, err)
+	return s.homeErr(ctx, "move home ref", m.Repo, err)
 }
 
 // homeErr names the reason of a repository that has no home elsewhere, and wraps an error of the database.
 func (s *Store) homeErr(ctx context.Context, op, repo string, err error) error {
 	var conflict *meta.HomeRefConflict
 	switch {
-	case err == nil, errors.Is(err, meta.ErrHomeClosed), errors.As(err, &conflict):
+	case err == nil, errors.Is(err, meta.ErrHomeClosed), errors.Is(err, meta.ErrHomeChanged), errors.As(err, &conflict):
 		return err
 	case errors.Is(err, meta.ErrNotFound):
 		return s.lostOr(ctx, repo, func() error { return meta.ErrNotFound })

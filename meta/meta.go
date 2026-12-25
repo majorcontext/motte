@@ -71,12 +71,12 @@ func (e *HomeElsewhere) Error() string {
 }
 
 // Repo is a repository that the store created. CreatedAt is set by the backend. Home is the name of the server that
-// owns the refs, and empty when it is this one. Guards are nil for a repository of this server and for one that has no
-// guards yet.
+// owns the refs, and empty when it is this one. HomeID names the time since the home last changed, and is empty before the
+// first change; a create ignores it. Guards are nil for a repository of this server and for one that has no guards yet.
 type Repo struct {
 	Path, Name, Owner string
 	CreatedAt         time.Time
-	Home              string
+	Home, HomeID      string
 	Guards            *HomeGuards
 }
 

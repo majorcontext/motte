@@ -28,15 +28,15 @@ func (s *Store) CloseHome(ctx context.Context, c meta.HomeClose, e meta.AuditEnt
 	var h sqlcore.HomeState
 	var moves string
 	var held, idle bool
-	if err := s.readOne(ctx, "read close", []any{&h.Deleted, &h.Found, &h.Home, &h.Kid, &moves, &held, &idle}, sqlcore.CloseLost, c.Repo, c.Kid, c.Token, now); err != nil {
+	if err := s.readOne(ctx, "read close", []any{&h.Deleted, &h.Found, &h.Home, &h.Kid, &h.ID, &moves, &held, &idle}, sqlcore.CloseLost, c.Repo, c.Kid, c.Token, now); err != nil {
 		return err
 	}
-	return sqlcore.CloseRefused(h, c.Kid, moves, held, idle)
+	return sqlcore.CloseRefused(h, c, moves, held, idle)
 }
 
 func (s *Store) homeState(ctx context.Context, repo string) (h sqlcore.HomeState, r meta.RefRules, generation int64, err error) {
 	var protected, fixed string
-	err = s.readOne(ctx, "read home state", []any{&h.Deleted, &h.Found, &h.Home, &h.Kid, &protected, &fixed, &generation}, sqlcore.ReadHomeState, repo)
+	err = s.readOne(ctx, "read home state", []any{&h.Deleted, &h.Found, &h.Home, &h.Kid, &h.ID, &protected, &fixed, &generation}, sqlcore.ReadHomeState, repo)
 	if err == nil {
 		r, err = sqlcore.DecodeRefRules(protected, fixed)
 	}
@@ -70,7 +70,7 @@ func (s *Store) ClosedHome(ctx context.Context, repo, kid string) (meta.ClosedHo
 }
 
 func (s *Store) RekeyClosed(ctx context.Context, k meta.HomeRekey, e meta.AuditEntry) error {
-	res, err := s.write(ctx, "rekey closed home", auditStmt(sqlcore.RekeyAudit, e, k.Kid, k.Home), Q(sqlcore.RekeyClosed, k.Repo, k.Kid, k.Next, k.Home))
+	res, err := s.write(ctx, "rekey closed home", auditStmt(sqlcore.RekeyAudit, e, k.HomeID, k.Kid, k.Home), Q(sqlcore.RekeyClosed, k.Repo, k.Kid, k.Next, k.Home, k.HomeID))
 	if err != nil || res[1].Changes > 0 {
 		return err
 	}
@@ -88,7 +88,7 @@ func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry
 		return err
 	}
 	h, _, _, err := s.homeState(ctx, o.Repo)
-	return sqlcore.Refused(err, h.Away(o.Home), meta.ErrHomeHere)
+	return sqlcore.Refused(err, h.Away(o), meta.ErrHomeHere)
 }
 
 func (s *Store) ProvenCommits(ctx context.Context, repo string) (out []string, err error) {
@@ -119,9 +119,9 @@ func (s *Store) AddProven(ctx context.Context, repo string, commits []string) er
 	if err != nil {
 		return err
 	}
-	var none string
+	var none, id string
 	var homed bool
-	if err := scanFirst(res[1].Rows, "add proven commits", []any{&none, &homed}); err != nil || homed {
+	if err := scanFirst(res[1].Rows, "add proven commits", []any{&none, &homed, &id}); err != nil || homed {
 		return err
 	}
 	return s.lostOr(ctx, repo, func() error { return meta.ErrNotFound })

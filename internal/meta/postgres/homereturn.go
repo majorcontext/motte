@@ -16,12 +16,12 @@ type querier interface {
 }
 
 const (
-	homeColumns = `EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1), r.path IS NOT NULL, COALESCE(r.home, ''), COALESCE(r.home_kid, '')`
+	homeColumns = `EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1), r.path IS NOT NULL, COALESCE(r.home, ''), COALESCE(r.home_kid, ''), COALESCE(r.home_id, '')`
 	homeRow     = `(SELECT) one LEFT JOIN repos r ON r.path = substr($1, 8) AND 'native:' || r.path = $1`
 )
 
 func homeState(ctx context.Context, q querier, repo string) (h sqlcore.HomeState, err error) {
-	err = q.QueryRow(ctx, `SELECT `+homeColumns+` FROM `+homeRow, repo).Scan(&h.Deleted, &h.Found, &h.Home, &h.Kid)
+	err = q.QueryRow(ctx, `SELECT `+homeColumns+` FROM `+homeRow, repo).Scan(&h.Deleted, &h.Found, &h.Home, &h.Kid, &h.ID)
 	return h, err
 }
 
@@ -37,7 +37,7 @@ func (s *Store) alone(ctx context.Context, op, repo string, fn func(tx pgx.Tx, h
 		}
 		return fn(tx, h)
 	}, repo)
-	for _, known := range []error{meta.ErrNotFound, meta.ErrMoveDiffers, meta.ErrHoldLost, meta.ErrLandsOpen, meta.ErrRefsMoved, meta.ErrHomeHere, meta.ErrClosedToOther} {
+	for _, known := range []error{meta.ErrNotFound, meta.ErrMoveDiffers, meta.ErrHoldLost, meta.ErrLandsOpen, meta.ErrRefsMoved, meta.ErrHomeHere, meta.ErrClosedToOther, meta.ErrHomeChanged} {
 		if errors.Is(err, known) {
 			return err
 		}
@@ -59,11 +59,11 @@ func (s *Store) CloseHome(ctx context.Context, c meta.HomeClose, e meta.AuditEnt
 			c.Repo, c.Kid, c.Token, names, commits, generations, sqlcore.NoMove).Scan(&moves, &held, &idle, &same); err != nil {
 			return err
 		}
-		if h.Deleted || !h.Found || h.Home != "" || !held || !idle || !same {
-			return sqlcore.CloseRefused(h, c.Kid, moves, held, idle)
+		if h.Deleted || !h.Found || h.Home != "" || h.ID != c.HomeID || !held || !idle || !same {
+			return sqlcore.CloseRefused(h, c, moves, held, idle)
 		}
 		if _, err := tx.Exec(ctx, `WITH refs AS (DELETE FROM repo_move_refs WHERE repo = $1), move AS (DELETE FROM repo_moves WHERE repo = $1 RETURNING home)
-			UPDATE repos SET home = move.home, home_kid = $2 FROM move WHERE path = substr($1, 8)`, c.Repo, c.Kid); err != nil {
+			UPDATE repos SET home = move.home, home_kid = $2, home_id = $3 FROM move WHERE path = substr($1, 8)`, c.Repo, c.Kid, meta.NewHomeID()); err != nil {
 			return err
 		}
 		return insertAudit(ctx, tx, e)
@@ -81,14 +81,14 @@ func refColumns(refs []meta.Ref) (names, commits []string, generations []int64) 
 func (s *Store) ClosedHome(ctx context.Context, repo, kid string) (meta.ClosedHome, error) {
 	out, err := sqlcore.ReadClosed(kid, func() (h sqlcore.HomeState, r meta.RefRules, generation int64, err error) {
 		err = s.Pool.QueryRow(ctx, `SELECT `+homeColumns+`, p.patterns, p.fixed, (SELECT last_value FROM ref_generation)
-			FROM `+homeRow+` LEFT JOIN protected_refs p ON p.repo = $1`, repo).Scan(&h.Deleted, &h.Found, &h.Home, &h.Kid, &r.Protected, &r.Fixed, &generation)
+			FROM `+homeRow+` LEFT JOIN protected_refs p ON p.repo = $1`, repo).Scan(&h.Deleted, &h.Found, &h.Home, &h.Kid, &h.ID, &r.Protected, &r.Fixed, &generation)
 		return h, r, generation, err
 	}, func() ([]meta.Ref, error) { return storedRefs(ctx, s.Pool, repo) })
 	return out, closedErr("read closed home", err)
 }
 
 func closedErr(op string, err error) error {
-	if errors.Is(err, meta.ErrNotFound) || errors.Is(err, meta.ErrHomeHere) || errors.Is(err, meta.ErrClosedToOther) {
+	if errors.Is(err, meta.ErrNotFound) || errors.Is(err, meta.ErrHomeHere) || errors.Is(err, meta.ErrClosedToOther) || errors.Is(err, meta.ErrHomeChanged) {
 		return err
 	}
 	return opErr(op, err)
@@ -136,7 +136,7 @@ func (s *Store) passGeneration(ctx context.Context, floor int64) error {
 func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry) error {
 	h, err := homeState(ctx, s.Pool, o.Repo)
 	if err == nil {
-		err = h.Away(o.Home)
+		err = h.Away(o)
 	}
 	if err == nil {
 		err = s.passGeneration(ctx, o.Generation)
@@ -145,7 +145,7 @@ func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry
 		return closedErr("open home", err)
 	}
 	return s.alone(ctx, "open home", o.Repo, func(tx pgx.Tx, h sqlcore.HomeState) error {
-		if err := h.Away(o.Home); err != nil {
+		if err := h.Away(o); err != nil {
 			return err
 		}
 		stored, err := storedRefs(ctx, tx, o.Repo)
@@ -159,7 +159,7 @@ func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry
 			{SQL: `INSERT INTO protected_refs (repo, patterns, fixed) VALUES ($1, $2, $3) ON CONFLICT (repo) DO UPDATE SET patterns = EXCLUDED.patterns, fixed = EXCLUDED.fixed`,
 				Args: []any{o.Repo, append([]string{}, o.Rules.Protected...), append([]string{}, o.Rules.Fixed...)}},
 			{SQL: `DELETE FROM home_refs WHERE repo = $1`, Args: []any{o.Repo}},
-			{SQL: `UPDATE repos SET home = NULL, home_guards = NULL WHERE path = substr($1, 8)`, Args: []any{o.Repo}},
+			{SQL: `UPDATE repos SET home = NULL, home_guards = NULL, home_id = $2 WHERE path = substr($1, 8)`, Args: []any{o.Repo, meta.NewHomeID()}},
 		} {
 			if _, err := tx.Exec(ctx, st.SQL, st.Args...); err != nil {
 				return err
@@ -231,7 +231,7 @@ func (s *Store) ProvenCommits(ctx context.Context, repo string) ([]string, error
 
 func (s *Store) AddProven(ctx context.Context, repo string, commits []string) error {
 	return homeErr("add proven commits", s.fenced(ctx, func(tx pgx.Tx) error {
-		if _, err := homed(ctx, tx, repo); err != nil {
+		if _, _, err := homed(ctx, tx, repo); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO proven_commits (repo, commit_sha) SELECT $1, * FROM unnest($2::text[]) ON CONFLICT (repo, commit_sha) DO NOTHING`, repo, commits)

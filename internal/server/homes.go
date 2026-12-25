@@ -182,23 +182,23 @@ func (p *homePeers) close() {
 // homeOf returns the home that this server reads repo from when err, the answer of a read of refs or commits, is
 // HomeElsewhere or a miss, and else err. HomeElsewhere stays for a home that this server does not know, and for a
 // repository with no guards yet: nobody said which of its refs may move freely.
-func (s *Server) homeOf(ctx context.Context, repo store.Repo, err error) (*homePeer, meta.HomeGuards, error) {
+func (s *Server) homeOf(ctx context.Context, repo store.Repo, err error) (*homeRead, error) {
 	var elsewhere *meta.HomeElsewhere
 	if !errors.As(err, &elsewhere) && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, errHistoryIncomplete) {
-		return nil, meta.HomeGuards{}, err
+		return nil, err
 	}
 	row, rowErr := s.index.Repo(ctx, repo.Path)
 	if rowErr != nil && !errors.Is(rowErr, meta.ErrNotFound) {
-		return nil, meta.HomeGuards{}, rowErr
+		return nil, rowErr
 	}
 	if rowErr != nil || row.Home == "" {
-		return nil, meta.HomeGuards{}, err
+		return nil, err
 	}
 	h := s.homes.byName[row.Home]
 	if h == nil || row.Guards == nil {
-		return nil, meta.HomeGuards{}, &meta.HomeElsewhere{Home: row.Home}
+		return nil, &meta.HomeElsewhere{Home: row.Home}
 	}
-	return h, *row.Guards, nil
+	return &homeRead{h: h, id: row.HomeID, guards: *row.Guards, repo: repo}, nil
 }
 
 // resumeFrom lets the next copy of repo start from commit when this process has copied nothing of repo yet.
@@ -294,8 +294,8 @@ func (h *homePeer) call(ctx context.Context, repo, op string, actor *grant.OnBeh
 	return err
 }
 
-func (s *Server) listHomeRefs(w http.ResponseWriter, r *http.Request, c call, h *homePeer, guards meta.HomeGuards) error {
-	hr := &homeRead{h: h, guards: guards, repo: c.repo, wait: h.patience()}
+func (s *Server) listHomeRefs(w http.ResponseWriter, r *http.Request, hr *homeRead) error {
+	hr.wait = hr.h.patience()
 	defer hr.wait.Stop()
 	refs, err := s.homeRefs(r, hr)
 	if err != nil {
@@ -306,12 +306,12 @@ func (s *Server) listHomeRefs(w http.ResponseWriter, r *http.Request, c call, h 
 }
 
 // getHomeRef answers with the tip that the home has now, and only when this server holds the commit.
-func (s *Server) getHomeRef(w http.ResponseWriter, r *http.Request, c call, h *homePeer, guards meta.HomeGuards, name string) error {
-	hr := &homeRead{h: h, guards: guards, repo: c.repo, wait: h.patience()}
+func (s *Server) getHomeRef(w http.ResponseWriter, r *http.Request, c call, hr *homeRead, name string) error {
+	hr.wait = hr.h.patience()
 	defer hr.wait.Stop()
 	ref, err := s.homeRef(r, hr, name)
 	if errors.Is(err, store.ErrNotFound) {
-		s.writeError(w, api.CodeNotFound, "not found", map[string]any{"home": h.name})
+		s.writeError(w, api.CodeNotFound, "not found", map[string]any{"home": hr.h.name})
 		return nil
 	}
 	if err != nil {
@@ -321,10 +321,10 @@ func (s *Server) getHomeRef(w http.ResponseWriter, r *http.Request, c call, h *h
 	if err != nil {
 		return err
 	}
-	if err := s.copyMissing(r.Context(), c.repo, h, hr.wait, tip); err != nil {
-		return homeLacks(err, h, tip)
+	if err := s.copyMissing(r.Context(), c.repo, hr.h, hr.wait, tip); err != nil {
+		return homeLacks(err, hr.h, tip)
 	}
-	s.writeJSON(w, http.StatusOK, api.Ref{Name: ref.Name, Commit: ref.Commit, Generation: ref.Generation, Home: h.name})
+	s.writeJSON(w, http.StatusOK, api.Ref{Name: ref.Name, Commit: ref.Commit, Generation: ref.Generation, Home: hr.h.name})
 	return nil
 }
 
@@ -377,8 +377,8 @@ func (s *Server) fromHome(read handlerFunc, named func(r *http.Request, body []b
 			r.Body = io.NopCloser(bytes.NewReader(body))
 		}
 		err := read(w, r, c)
-		h, _, err := s.homeOf(r.Context(), c.repo, err)
-		if h == nil {
+		hr, err := s.homeOf(r.Context(), c.repo, err)
+		if hr == nil {
 			return err
 		}
 		var commits []gitpack.SHA
@@ -387,9 +387,9 @@ func (s *Server) fromHome(read handlerFunc, named func(r *http.Request, body []b
 				commits = append(commits, sha)
 			}
 		}
-		wait := h.patience()
+		wait := hr.h.patience()
 		defer wait.Stop()
-		if err := s.copyMissing(r.Context(), c.repo, h, wait, commits...); err != nil {
+		if err := s.copyMissing(r.Context(), c.repo, hr.h, wait, commits...); err != nil {
 			return err
 		}
 		if body != nil {

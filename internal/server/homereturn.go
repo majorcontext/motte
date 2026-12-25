@@ -57,11 +57,12 @@ func (s *Server) returning(r *http.Request) (*homeRead, error) {
 	if row.Home == "" {
 		return nil, &moveRefused{reason: api.MoveHomeHere}
 	}
-	h, guards, err := s.homeOf(r.Context(), repo, &meta.HomeElsewhere{Home: row.Home})
-	if h == nil {
+	hr, err := s.homeOf(r.Context(), repo, &meta.HomeElsewhere{Home: row.Home})
+	if hr == nil {
 		return nil, err
 	}
-	return &homeRead{h: h, guards: guards, repo: repo, wait: h.patience()}, nil
+	hr.wait = hr.h.patience()
+	return hr, nil
 }
 
 // getHomeReturn says which key an operator names at the home to start the move back.
@@ -157,7 +158,7 @@ func (s *Server) openHomeReturn(w http.ResponseWriter, r *http.Request, c call, 
 	for i, ref := range last.Refs {
 		refs[i] = meta.Ref{Name: ref.Name, Commit: ref.Commit}
 	}
-	if err := s.index.OpenHome(ctx, meta.HomeOpen{Repo: repo, Home: hr.h.name, Keep: upstreamPrefix, Refs: refs, Rules: meta.RefRules(last.Rules), Generation: last.Generation},
+	if err := s.index.OpenHome(ctx, meta.HomeOpen{Repo: repo, Home: hr.h.name, HomeID: hr.id, Keep: upstreamPrefix, Refs: refs, Rules: meta.RefRules(last.Rules), Generation: last.Generation},
 		meta.RepoAudit(meta.HomeMoveRoute, meta.HomeOpened+" "+hr.h.name, repo, "", operatorActor(c))); err != nil {
 		return err
 	}

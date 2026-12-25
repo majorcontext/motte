@@ -15,7 +15,7 @@ var (
 	CloseLost = `SELECT ` + homeState + `, COALESCE((SELECT COALESCE(kid, '') FROM repo_moves WHERE repo = ?1), 'none'), ` + closeHeld + `, ` + switchIdle
 
 	homeState = `NOT ` + NotDeleted("?1") + `, EXISTS (SELECT 1 FROM repos WHERE 'native:' || path = ?1 AND path = substr(?1, 8)), COALESCE(` + HomeOf("?1") + `, ''),
-		COALESCE((SELECT home_kid FROM repos WHERE 'native:' || path = ?1 AND path = substr(?1, 8)), '')`
+		COALESCE((SELECT home_kid FROM repos WHERE 'native:' || path = ?1 AND path = substr(?1, 8)), ''), COALESCE((SELECT home_id FROM repos WHERE path = substr(?1, 8)), '')`
 
 	// ReadHomeState reads the HomeState of the repo ?1, its rules and the last generation.
 	ReadHomeState = `SELECT ` + homeState + `, COALESCE((SELECT patterns FROM protected_refs WHERE repo = ?1), '[]'), COALESCE((SELECT fixed FROM protected_refs WHERE repo = ?1), '[]'), ` + NextGeneration
@@ -23,17 +23,17 @@ var (
 	// StoredRefs lists the refs of the repo ?1 with a name after ?2, at most ?3, wherever its home is.
 	StoredRefs = `SELECT name, commit_sha, generation FROM refs WHERE repo = ?1 AND name > ?2 ORDER BY name LIMIT ?3`
 
-	// RekeyClosed closes the repo ?1 with the home ?4 towards ?3 in place of ?2.
-	RekeyClosed = `UPDATE repos SET home_kid = ?3 WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND home_kid = ?2 AND home = ?4`
+	// RekeyClosed closes the repo ?1 with the home ?4 and the home ID ?5 towards ?3 in place of ?2.
+	RekeyClosed = `UPDATE repos SET home_kid = ?3 WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND home_kid = ?2 AND home = ?4 AND COALESCE(home_id, '') = ?5`
 
-	// RekeyAudit is an audit row for the repo ?4 with the home ?14 closed towards ?13, in the unit of RekeyClosed. It runs first.
-	RekeyAudit = `INSERT INTO audit (` + AuditColumns + `) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 FROM repos WHERE 'native:' || path = ?4 AND path = substr(?4, 8) AND home_kid = ?13 AND home = ?14`
+	// RekeyAudit is an audit row for the repo ?4 with the home ID ?13 and the home ?15 closed towards ?14, in the unit of RekeyClosed. It runs first.
+	RekeyAudit = `INSERT INTO audit (` + AuditColumns + `) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 FROM repos WHERE 'native:' || path = ?4 AND path = substr(?4, 8) AND COALESCE(home_id, '') = ?13 AND home_kid = ?14 AND home = ?15`
 )
 
-// HomeState says where the home of a repository is, and towards which key it is closed.
+// HomeState says where the home of a repository is, towards which key it is closed, and its home ID.
 type HomeState struct {
 	Deleted, Found bool
-	Home, Kid      string
+	Home, Kid, ID  string
 }
 
 // Closed is nil when the repository is closed towards kid.
@@ -59,11 +59,29 @@ func (h HomeState) Rekeys(k meta.HomeRekey) error {
 	if h.Home != k.Home {
 		return &meta.HomeElsewhere{Home: h.Home}
 	}
+	return h.current(k.HomeID)
+}
+
+func (h HomeState) current(id string) error {
+	if h.ID != id {
+		return meta.ErrHomeChanged
+	}
 	return nil
 }
 
-// Away is nil when the home of the repository is home, and this server follows it.
-func (h HomeState) Away(home string) error {
+// Guarded is nil when the repository has a home elsewhere, with the home ID id.
+func (h HomeState) Guarded(id string) error {
+	switch {
+	case h.Deleted:
+		return meta.ErrRepoDeleted
+	case h.Home == "":
+		return meta.ErrNotFound
+	}
+	return h.current(id)
+}
+
+// Away is nil when this server follows the home of o, and may open in its place.
+func (h HomeState) Away(o meta.HomeOpen) error {
 	switch {
 	case h.Deleted:
 		return meta.ErrRepoDeleted
@@ -71,10 +89,10 @@ func (h HomeState) Away(home string) error {
 		return meta.ErrNotFound
 	case h.Home == "":
 		return meta.ErrHomeHere
-	case h.Home != home || h.Kid != "":
+	case h.Home != o.Home || h.Kid != "":
 		return &meta.HomeElsewhere{Home: h.Home}
 	}
-	return nil
+	return h.current(o.HomeID)
 }
 
 // Refused is the error of a write that changed no row: err of the read after it, or why, or now when the row changed
@@ -118,18 +136,20 @@ func ReadClosed(kid string, state func() (HomeState, meta.RefRules, int64, error
 // NoMove is the key that CloseLost reads for no move.
 const NoMove = "none"
 
-// CloseRefused is the error of a close for kid that changed no row. moves is the key of the move, or NoMove.
-func CloseRefused(h HomeState, kid, moves string, held, idle bool) error {
+// CloseRefused is the error of the close c that changed no row. moves is the key of the move, or NoMove.
+func CloseRefused(h HomeState, c meta.HomeClose, moves string, held, idle bool) error {
 	switch {
 	case h.Deleted:
 		return meta.ErrRepoDeleted
-	case h.Home != "" && h.Kid == kid && kid != "":
+	case h.Home != "" && h.Kid == c.Kid && c.Kid != "":
 		return nil
 	case h.Home != "":
 		return &meta.HomeElsewhere{Home: h.Home}
+	case h.Found && h.ID != c.HomeID:
+		return meta.ErrHomeChanged
 	case !h.Found, moves == NoMove:
 		return meta.ErrNotFound
-	case moves == "" || moves != kid:
+	case moves == "" || moves != c.Kid:
 		return meta.ErrMoveDiffers
 	case !held:
 		return meta.ErrHoldLost
@@ -149,9 +169,9 @@ func CloseStmts(c meta.HomeClose, e meta.AuditEntry, now int64) []Stmt {
 	closed := `EXISTS (SELECT 1 FROM repo_moves WHERE repo = ?1) AND ` + HomeOf("?1") + ` IS NOT NULL`
 	a := e.Actor
 	return []Stmt{
-		{`UPDATE repos SET home = (SELECT home FROM repo_moves WHERE repo = ?1), home_kid = ?2
-			WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND ` + OwnsRefs("?1") + ` AND ` + closeHeld + ` AND ` + switchIdle + ` AND ` + switchSame,
-			[]any{c.Repo, c.Kid, c.Token, now, compact(refs)}},
+		{`UPDATE repos SET home = (SELECT home FROM repo_moves WHERE repo = ?1), home_kid = ?2, home_id = ?7
+			WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND ` + OwnsRefs("?1") + ` AND ` + homeIDIs("?1", "?6") + ` AND ` + closeHeld + ` AND ` + switchIdle + ` AND ` + switchSame,
+			[]any{c.Repo, c.Kid, c.Token, now, compact(refs), c.HomeID, meta.NewHomeID()}},
 		{`INSERT INTO audit (` + AuditColumns + `) SELECT ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE ` + closed,
 			[]any{c.Repo, e.ID, now, e.Route, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID}},
 		{`DELETE FROM repo_move_refs WHERE repo = ?1 AND ` + HomeOf("?1") + ` IS NOT NULL`, []any{c.Repo}},
@@ -218,13 +238,13 @@ var RefTables = append([]string{"land_log", "land_heads", "land_leases"}, Positi
 // openPage bounds the refs in one bound value: a ref name has at most 255 bytes, which JSON can make six times as long.
 const openPage = 1000
 
-// OpenStmts are the statements of the unit of an open at the time now. Each holds while the home is o.Home. The last one
+// OpenStmts are the statements of the unit of an open at the time now. Each holds while the home is o.Home with the ID o.HomeID. The last one
 // forgets the home, and it changes no row when the open is refused.
 func OpenStmts(o meta.HomeOpen, stored []meta.Ref, e meta.AuditEntry, now int64) []Stmt {
-	away := NotDeleted("?1") + ` AND EXISTS (SELECT 1 FROM repos WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND home = ?2 AND home_kid IS NULL)`
+	away := NotDeleted("?1") + ` AND EXISTS (SELECT 1 FROM repos WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND home = ?2 AND home_kid IS NULL AND COALESCE(home_id, '') = ?3)`
 	p := PlanOpen(o, stored)
 	n := len(p.Refs)
-	out := []Stmt{{`UPDATE counters SET value = MAX(value, ?3) + ?4 WHERE name = 'ref_generation' AND ` + away, []any{o.Repo, o.Home, o.Generation, n}}}
+	out := []Stmt{{`UPDATE counters SET value = MAX(value, ?4) + ?5 WHERE name = 'ref_generation' AND ` + away, []any{o.Repo, o.Home, o.HomeID, o.Generation, n}}}
 	for page := range slices.Chunk(p.Moves, openPage) {
 		rows := make([][6]any, len(page))
 		for i, m := range page {
@@ -232,9 +252,9 @@ func OpenStmts(o meta.HomeOpen, stored []meta.Ref, e meta.AuditEntry, now int64)
 		}
 		out = append(out, Stmt{`INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at)
 			SELECT p.partition, p.seq + ROW_NUMBER() OVER (PARTITION BY p.partition ORDER BY j.key), ?1, json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]'), json_extract(j.value, '$[2]'),
-				CASE json_extract(j.value, '$[2]') WHEN '' THEN json_extract(j.value, '$[5]') ELSE ` + NextGeneration + ` - json_extract(j.value, '$[4]') END, ?4, ?5
-			FROM json_each(?3) j JOIN event_partitions p ON p.partition = json_extract(j.value, '$[3]') WHERE ` + away,
-			[]any{o.Repo, o.Home, compact(rows), meta.WriterOperator, now}},
+				CASE json_extract(j.value, '$[2]') WHEN '' THEN json_extract(j.value, '$[5]') ELSE ` + NextGeneration + ` - json_extract(j.value, '$[4]') END, ?5, ?6
+			FROM json_each(?4) j JOIN event_partitions p ON p.partition = json_extract(j.value, '$[3]') WHERE ` + away,
+			[]any{o.Repo, o.Home, o.HomeID, compact(rows), meta.WriterOperator, now}},
 			Stmt{SQL: `UPDATE event_partitions SET seq = (SELECT MAX(seq) FROM events e WHERE e.partition = event_partitions.partition)
 				WHERE EXISTS (SELECT 1 FROM events e WHERE e.partition = event_partitions.partition AND e.seq = event_partitions.seq + 1)`})
 	}
@@ -244,7 +264,7 @@ func OpenStmts(o meta.HomeOpen, stored []meta.Ref, e meta.AuditEntry, now int64)
 			if t == "refs" {
 				name = "name"
 			}
-			out = append(out, Stmt{`DELETE FROM ` + t + ` WHERE repo = ?1 AND ` + name + ` IN (SELECT value FROM json_each(?3)) AND ` + away, []any{o.Repo, o.Home, compact(page)}})
+			out = append(out, Stmt{`DELETE FROM ` + t + ` WHERE repo = ?1 AND ` + name + ` IN (SELECT value FROM json_each(?4)) AND ` + away, []any{o.Repo, o.Home, o.HomeID, compact(page)}})
 		}
 	}
 	at := 0
@@ -255,15 +275,15 @@ func OpenStmts(o meta.HomeOpen, stored []meta.Ref, e meta.AuditEntry, now int64)
 			at++
 		}
 		out = append(out, Stmt{`INSERT INTO refs (repo, name, commit_sha, generation, updated_at)
-			SELECT ?1, json_extract(value, '$[0]'), json_extract(value, '$[1]'), ` + NextGeneration + ` - json_extract(value, '$[2]'), ?4 FROM json_each(?3) WHERE ` + away + `
-			ON CONFLICT (repo, name) DO UPDATE SET commit_sha = excluded.commit_sha, generation = excluded.generation, updated_at = excluded.updated_at`, []any{o.Repo, o.Home, compact(rows), now}})
+			SELECT ?1, json_extract(value, '$[0]'), json_extract(value, '$[1]'), ` + NextGeneration + ` - json_extract(value, '$[2]'), ?5 FROM json_each(?4) WHERE ` + away + `
+			ON CONFLICT (repo, name) DO UPDATE SET commit_sha = excluded.commit_sha, generation = excluded.generation, updated_at = excluded.updated_at`, []any{o.Repo, o.Home, o.HomeID, compact(rows), now}})
 	}
 	a := e.Actor
 	return append(out,
-		Stmt{`INSERT INTO protected_refs (repo, patterns, fixed) SELECT ?1, ?3, ?4 WHERE ` + away + `
-			ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns, fixed = excluded.fixed`, []any{o.Repo, o.Home, encodeRules(o.Rules.Protected), encodeRules(o.Rules.Fixed)}},
-		Stmt{`DELETE FROM home_refs WHERE repo = ?1 AND ` + away, []any{o.Repo, o.Home}},
-		Stmt{`INSERT INTO audit (` + AuditColumns + `) SELECT ?3, ?4, ?5, ?1, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 WHERE ` + away,
-			[]any{o.Repo, o.Home, e.ID, now, e.Route, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID}},
-		Stmt{`UPDATE repos SET home = NULL, home_guards = NULL WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND ` + away, []any{o.Repo, o.Home}})
+		Stmt{`INSERT INTO protected_refs (repo, patterns, fixed) SELECT ?1, ?4, ?5 WHERE ` + away + `
+			ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns, fixed = excluded.fixed`, []any{o.Repo, o.Home, o.HomeID, encodeRules(o.Rules.Protected), encodeRules(o.Rules.Fixed)}},
+		Stmt{`DELETE FROM home_refs WHERE repo = ?1 AND ` + away, []any{o.Repo, o.Home, o.HomeID}},
+		Stmt{`INSERT INTO audit (` + AuditColumns + `) SELECT ?4, ?5, ?6, ?1, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14 WHERE ` + away,
+			[]any{o.Repo, o.Home, o.HomeID, e.ID, now, e.Route, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID}},
+		Stmt{`UPDATE repos SET home = NULL, home_guards = NULL, home_id = ?4 WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND ` + away, []any{o.Repo, o.Home, o.HomeID, meta.NewHomeID()}})
 }

@@ -59,13 +59,13 @@ var (
 	switchStep = `EXISTS (SELECT 1 FROM repo_moves WHERE repo = ?1 AND step = ?9 AND step_until > ?10)`
 	switchIdle = `NOT EXISTS (SELECT 1 FROM land_queue WHERE repo = ?1 AND state <> 'done')`
 	switchRule = `COALESCE((SELECT patterns FROM protected_refs WHERE repo = ?1), '[]') = ?7 AND COALESCE((SELECT fixed FROM protected_refs WHERE repo = ?1), '[]') = ?8`
-	switches   = OwnsRefs("?1") + ` AND ` + switchStep + ` AND ` + switchHeld + ` AND ` + switchIdle + ` AND ` + switchRule + ` AND ` + switchSame
+	switches   = OwnsRefs("?1") + ` AND ` + switchStep + ` AND ` + switchHeld + ` AND ` + switchIdle + ` AND ` + homeIDIs("?1", "?11") + ` AND ` + switchRule + ` AND ` + switchSame
 	switchSame = `NOT EXISTS (SELECT name, commit_sha, generation FROM refs WHERE repo = ?1 EXCEPT ` + switchRefs + `)
 		AND NOT EXISTS (` + switchRefs + ` EXCEPT SELECT name, commit_sha, generation FROM refs WHERE repo = ?1)`
 
 	// SwitchLost reads the home of the repo ?1, and whether a switch to ?2 with the token ?3 at the time ?4 has its step
-	// ?5 at the time ?6, its hold and no open land.
-	SwitchLost = `SELECT NOT ` + NotDeleted("?1") + `, COALESCE(` + HomeOf("?1") + `, ''), EXISTS (SELECT 1 FROM repo_moves WHERE repo = ?1 AND step = ?5 AND step_until > ?6), ` + switchHeld + `, ` + switchIdle
+	// ?5 at the time ?6, its hold and no open land, and whether the home ID is ?7.
+	SwitchLost = `SELECT NOT ` + NotDeleted("?1") + `, COALESCE(` + HomeOf("?1") + `, ''), EXISTS (SELECT 1 FROM repo_moves WHERE repo = ?1 AND step = ?5 AND step_until > ?6), ` + switchHeld + `, ` + switchIdle + `, ` + homeIDIs("?1", "?7")
 )
 
 // SwitchStmts are the statements of the unit of a switch at the time now. The first one sets the home, and it changes no
@@ -82,8 +82,8 @@ func SwitchStmts(w meta.HomeSwitch, e meta.AuditEntry, now int64) []Stmt {
 	switched := HomeOf("?1") + ` = ?2 AND EXISTS (SELECT 1 FROM repo_moves WHERE repo = ?1)`
 	a := e.Actor
 	return []Stmt{
-		{`UPDATE repos SET home = ?2, home_guards = ?6 WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND ` + switches,
-			[]any{w.Repo, w.Home, w.Token, now, compact(refs), EncodeGuards(&w.Guards), encodeRules(w.Rules.Protected), encodeRules(w.Rules.Fixed), w.Step.Name, w.Step.Now.UnixMicro()}},
+		{`UPDATE repos SET home = ?2, home_guards = ?6, home_id = ?12 WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND ` + switches,
+			[]any{w.Repo, w.Home, w.Token, now, compact(refs), EncodeGuards(&w.Guards), encodeRules(w.Rules.Protected), encodeRules(w.Rules.Fixed), w.Step.Name, w.Step.Now.UnixMicro(), w.HomeID, meta.NewHomeID()}},
 		{`INSERT INTO home_refs (repo, name, commit_sha) SELECT ?1, key, value FROM json_each(?3) WHERE ` + switched + `
 			ON CONFLICT (repo, name) DO UPDATE SET commit_sha = excluded.commit_sha`, []any{w.Repo, w.Home, compact(accepted)}},
 		{`INSERT INTO audit (` + AuditColumns + `) SELECT ?3, ?4, ?5, ?1, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 WHERE ` + switched,
@@ -121,7 +121,7 @@ func compact(v any) string {
 }
 
 // SwitchRefused is the error of a switch that changed no row, from the columns of SwitchLost.
-func SwitchRefused(deleted bool, home, want string, step, held, idle bool) error {
+func SwitchRefused(deleted bool, home, want string, step, held, idle, current bool) error {
 	switch {
 	case deleted:
 		return meta.ErrRepoDeleted
@@ -129,6 +129,8 @@ func SwitchRefused(deleted bool, home, want string, step, held, idle bool) error
 		return nil
 	case home != "":
 		return &meta.HomeElsewhere{Home: home}
+	case !current:
+		return meta.ErrHomeChanged
 	case !step:
 		return meta.ErrStepLost
 	case !held:

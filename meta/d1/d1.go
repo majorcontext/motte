@@ -176,7 +176,7 @@ func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 	var r meta.Repo
 	var created int64
 	var guards string
-	err := s.readOne(ctx, "read repo", []any{&r.Path, &r.Name, &r.Owner, &created, &r.Home, &guards}, `SELECT `+sqlcore.RepoColumns+` FROM repos WHERE path = ?`, path)
+	err := s.readOne(ctx, "read repo", []any{&r.Path, &r.Name, &r.Owner, &created, &r.Home, &r.HomeID, &guards}, `SELECT `+sqlcore.RepoColumns+` FROM repos WHERE path = ?`, path)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.Repo{}, s.lostOr(ctx, "native:"+path, func() error { return meta.ErrNotFound })
 	}
@@ -210,7 +210,7 @@ func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
 		for _, row := range rows {
 			var r meta.Repo
 			var guards string
-			if err := row.Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home, &guards); err != nil {
+			if err := row.Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home, &r.HomeID, &guards); err != nil {
 				return nil, fmt.Errorf("d1: list repos: %w", err)
 			}
 			if r.Guards, err = sqlcore.DecodeGuards(guards); err != nil {

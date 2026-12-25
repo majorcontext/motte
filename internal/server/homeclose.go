@@ -54,8 +54,11 @@ func (s *Server) closeHome(w http.ResponseWriter, r *http.Request, c call) error
 		refs[i] = meta.Ref{Name: ref.Name, Commit: ref.Commit, Generation: ref.Generation}
 	}
 	repo := c.repo.String()
-	err := s.index.CloseHome(r.Context(), meta.HomeClose{Repo: repo, Kid: c.claims.Kid, Token: req.Token, Refs: refs},
-		meta.RepoAudit(meta.HomeMoveRoute, meta.HomeClosed, repo, "", *c.actor))
+	row, err := s.index.Repo(r.Context(), c.repo.Path)
+	if err == nil {
+		err = s.index.CloseHome(r.Context(), meta.HomeClose{Repo: repo, HomeID: row.HomeID, Kid: c.claims.Kid, Token: req.Token, Refs: refs},
+			meta.RepoAudit(meta.HomeMoveRoute, meta.HomeClosed, repo, "", *c.actor))
+	}
 	if errors.Is(err, meta.ErrNotFound) {
 		return &moveRefused{reason: api.MoveNone}
 	}
@@ -135,12 +138,16 @@ func (s *Server) rekeyHome(w http.ResponseWriter, r *http.Request, c call) error
 	if !repoPath.MatchString(path) || req.Kid == "" || req.Kid == req.Next {
 		return errBody
 	}
+	row, err := s.index.Repo(r.Context(), path)
+	if err != nil {
+		return err
+	}
 	repo := repos.Text(path)
 	next, err := s.returnKey(r, req.Next, repo)
 	if err != nil {
 		return err
 	}
-	err = s.index.RekeyClosed(r.Context(), meta.HomeRekey{Repo: repo, Home: next.Principal, Kid: req.Kid, Next: req.Next},
+	err = s.index.RekeyClosed(r.Context(), meta.HomeRekey{Repo: repo, Home: next.Principal, HomeID: row.HomeID, Kid: req.Kid, Next: req.Next},
 		meta.RepoAudit(meta.HomeMoveRoute, meta.HomeRekeyed+" "+req.Kid+" "+req.Next, repo, "", operatorActor(c)))
 	var other *meta.HomeElsewhere
 	if errors.As(err, &other) {

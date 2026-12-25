@@ -14,9 +14,9 @@ import (
 	"go.majorcontext.com/motte/meta"
 )
 
-func (s *Store) SetHomeGuards(ctx context.Context, repo string, g meta.HomeGuards, e meta.AuditEntry) error {
+func (s *Store) SetHomeGuards(ctx context.Context, repo, homeID string, g meta.HomeGuards, e meta.AuditEntry) error {
 	return homeErr("set home guards", s.fenced(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE repos SET home_guards = $2 WHERE 'native:' || path = $1 AND path = substr($1, 8) AND home IS NOT NULL`, repo, sqlcore.EncodeGuards(&g))
+		tag, err := tx.Exec(ctx, `UPDATE repos SET home_guards = $2 WHERE 'native:' || path = $1 AND path = substr($1, 8) AND home IS NOT NULL AND COALESCE(home_id, '') = $3`, repo, sqlcore.EncodeGuards(&g), homeID)
 		if pgErr := (*pgconn.PgError)(nil); errors.As(err, &pgErr) && pgErr.ConstraintName == sqlcore.ClosedWithoutGuards {
 			return meta.ErrHomeClosed
 		}
@@ -24,7 +24,8 @@ func (s *Store) SetHomeGuards(ctx context.Context, repo string, g meta.HomeGuard
 			return err
 		}
 		if tag.RowsAffected() == 0 {
-			return meta.ErrNotFound
+			h, err := homeState(ctx, tx, repo)
+			return sqlcore.Refused(err, h.Guarded(homeID), meta.ErrHomeChanged)
 		}
 		return insertAudit(ctx, tx, e)
 	}, repo))
@@ -53,7 +54,7 @@ func (s *Store) HomeRef(ctx context.Context, repo, name string) (string, error) 
 	return commit, nil
 }
 
-func (s *Store) AddHomeRefs(ctx context.Context, repo string, commits map[string]string) (int, error) {
+func (s *Store) AddHomeRefs(ctx context.Context, repo, homeID string, commits map[string]string) (int, error) {
 	names := slices.Sorted(maps.Keys(commits))
 	list := make([]string, len(names))
 	for i, name := range names {
@@ -61,7 +62,7 @@ func (s *Store) AddHomeRefs(ctx context.Context, repo string, commits map[string
 	}
 	n := 0
 	err := homeErr("add home refs", s.fenced(ctx, func(tx pgx.Tx) error {
-		if _, err := homed(ctx, tx, repo); err != nil {
+		if _, err := homedAs(ctx, tx, repo, homeID); err != nil {
 			return err
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO home_refs (repo, name, commit_sha) SELECT $1, * FROM unnest($2::text[], $3::text[]) ON CONFLICT (repo, name) DO NOTHING`, repo, names, list)
@@ -71,23 +72,31 @@ func (s *Store) AddHomeRefs(ctx context.Context, repo string, commits map[string
 	return n, err
 }
 
-// homed returns the stored guards of a repository with a home elsewhere. Its lock keeps a change of the guards out until
+// homed returns the stored guards and the home ID of a repository with a home elsewhere. Its lock keeps a change of the guards out until
 // the end of tx, so no move under the old guards commits after the change.
-func homed(ctx context.Context, tx pgx.Tx, repo string) (guards string, err error) {
-	err = tx.QueryRow(ctx, `SELECT COALESCE(home_guards, '') FROM repos WHERE path = substr($1, 8) AND 'native:' || path = $1 AND home IS NOT NULL AND home_kid IS NULL FOR SHARE`, repo).Scan(&guards)
+func homed(ctx context.Context, tx pgx.Tx, repo string) (guards, id string, err error) {
+	err = tx.QueryRow(ctx, `SELECT COALESCE(home_guards, ''), COALESCE(home_id, '') FROM repos WHERE path = substr($1, 8) AND 'native:' || path = $1 AND home IS NOT NULL AND home_kid IS NULL FOR SHARE`, repo).Scan(&guards, &id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = meta.ErrNotFound
+	}
+	return guards, id, err
+}
+
+func homedAs(ctx context.Context, tx pgx.Tx, repo, homeID string) (guards string, err error) {
+	guards, id, err := homed(ctx, tx, repo)
+	if err == nil {
+		err = sqlcore.Homed(true, id, homeID)
 	}
 	return guards, err
 }
 
-func (s *Store) MoveHomeRef(ctx context.Context, repo, name, old, commit string, under *meta.HomeGuards, e *meta.AuditEntry) error {
+func (s *Store) MoveHomeRef(ctx context.Context, m meta.HomeRefMove, e *meta.AuditEntry) error {
 	return homeErr("move home ref", s.fenced(ctx, func(tx pgx.Tx) error {
-		guards, err := homed(ctx, tx, repo)
+		guards, err := homedAs(ctx, tx, m.Repo, m.HomeID)
 		if err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE home_refs SET commit_sha = $4 WHERE repo = $1 AND name = $2 AND commit_sha = $3 AND $5`, repo, name, old, commit, under == nil || guards == sqlcore.EncodeGuards(under))
+		tag, err := tx.Exec(ctx, `UPDATE home_refs SET commit_sha = $4 WHERE repo = $1 AND name = $2 AND commit_sha = $3 AND $5`, m.Repo, m.Name, m.Old, m.Commit, m.Under == nil || guards == sqlcore.EncodeGuards(m.Under))
 		if err != nil {
 			return err
 		}
@@ -98,16 +107,16 @@ func (s *Store) MoveHomeRef(ctx context.Context, repo, name, old, commit string,
 			return insertAudit(ctx, tx, *e)
 		}
 		var current string
-		if err := tx.QueryRow(ctx, readHomeRef, repo, name).Scan(&current); err != nil {
+		if err := tx.QueryRow(ctx, readHomeRef, m.Repo, m.Name).Scan(&current); err != nil {
 			return err
 		}
 		return &meta.HomeRefConflict{Current: current}
-	}, repo))
+	}, m.Repo))
 }
 
 func homeErr(op string, err error) error {
 	var conflict *meta.HomeRefConflict
-	if errors.Is(err, meta.ErrNotFound) || errors.Is(err, meta.ErrHomeClosed) || errors.As(err, &conflict) {
+	if errors.Is(err, meta.ErrNotFound) || errors.Is(err, meta.ErrHomeClosed) || errors.Is(err, meta.ErrHomeChanged) || errors.As(err, &conflict) {
 		return err
 	}
 	return opErr(op, err)

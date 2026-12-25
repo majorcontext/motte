@@ -106,8 +106,12 @@ func (s *Server) setHomeGuards(w http.ResponseWriter, r *http.Request, c call) e
 	if !repoPath.MatchString(r.PathValue("path")) || !validGuards(&req) {
 		return errBody
 	}
-	repo := repos.Text(r.PathValue("path"))
-	if err := s.index.SetHomeGuards(r.Context(), repo, meta.HomeGuards(req), meta.RepoAudit(meta.HomeGuardsRoute, meta.HomeGuardsReplaced, repo, "", operatorActor(c))); err != nil {
+	row, err := s.index.Repo(r.Context(), r.PathValue("path"))
+	if err != nil {
+		return err
+	}
+	repo := repos.Text(row.Path)
+	if err := s.index.SetHomeGuards(r.Context(), repo, row.HomeID, meta.HomeGuards(req), meta.RepoAudit(meta.HomeGuardsRoute, meta.HomeGuardsReplaced, repo, "", operatorActor(c))); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -122,9 +126,13 @@ func (s *Server) acceptHomeRef(w http.ResponseWriter, r *http.Request, c call) e
 	if !repoPath.MatchString(r.PathValue("path")) || !refname.Valid(req.Ref) || !lowerHex(req.From, 40, 40) || !lowerHex(req.To, 40, 40) {
 		return errBody
 	}
-	repo := repos.Text(r.PathValue("path"))
+	row, err := s.index.Repo(r.Context(), r.PathValue("path"))
+	if err != nil {
+		return err
+	}
+	repo := repos.Text(row.Path)
 	e := meta.RepoAudit(meta.HomeAcceptRoute, meta.HomeRefAccepted+" "+req.From+" "+req.To, repo, req.Ref, operatorActor(c))
-	if err := s.index.MoveHomeRef(r.Context(), repo, req.Ref, req.From, req.To, nil, &e); err != nil {
+	if err := s.index.MoveHomeRef(r.Context(), meta.HomeRefMove{Repo: repo, HomeID: row.HomeID, Name: req.Ref, Old: req.From, Commit: req.To}, &e); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -132,7 +140,9 @@ func (s *Server) acceptHomeRef(w http.ResponseWriter, r *http.Request, c call) e
 }
 
 type homeRead struct {
-	h      *homePeer
+	h *homePeer
+	// id is the home ID that was read before any answer of h.
+	id     string
 	guards meta.HomeGuards
 	repo   store.Repo
 	// wait bounds the time that the request waits for copies, all together.
@@ -146,11 +156,11 @@ type homeRead struct {
 func (s *Server) readHome(r *http.Request, hr *homeRead, accepted func(context.Context) (map[string]string, error), fetch func(context.Context) ([]api.Ref, error)) ([]api.Ref, error) {
 	for i := range homeAttempts {
 		if i > 0 {
-			h, guards, err := s.homeOf(r.Context(), hr.repo, &meta.HomeElsewhere{Home: hr.h.name})
-			if h == nil {
+			now, err := s.homeOf(r.Context(), hr.repo, &meta.HomeElsewhere{Home: hr.h.name})
+			if now == nil {
 				return nil, err
 			}
-			hr.h, hr.guards = h, guards
+			hr.h, hr.id, hr.guards = now.h, now.id, now.guards
 		}
 		was, err := accepted(r.Context())
 		if err != nil {
@@ -172,7 +182,7 @@ func (s *Server) readHome(r *http.Request, hr *homeRead, accepted func(context.C
 }
 
 // judgeHomeRefs checks refs against the accepted commits and moves these forward. It is false when another writer moved
-// one of them, or changed the guards, in between.
+// one of them, or changed the guards or the home, in between.
 func (s *Server) judgeHomeRefs(r *http.Request, hr *homeRead, was map[string]string, refs []api.Ref) (bool, error) {
 	first, moved := map[string]string{}, []api.Ref(nil)
 	var refused error
@@ -202,7 +212,10 @@ func (s *Server) judgeHomeRefs(r *http.Request, hr *homeRead, was map[string]str
 		for _, name := range page {
 			add[name] = first[name]
 		}
-		n, err := s.index.AddHomeRefs(r.Context(), hr.repo.String(), add)
+		n, err := s.index.AddHomeRefs(r.Context(), hr.repo.String(), hr.id, add)
+		if errors.Is(err, meta.ErrHomeChanged) {
+			return false, nil
+		}
 		if err != nil {
 			return false, err
 		}
@@ -216,7 +229,10 @@ func (s *Server) judgeHomeRefs(r *http.Request, hr *homeRead, was map[string]str
 		if err := s.homeDescends(r, hr, ref, old); err != nil {
 			return false, err
 		}
-		err := s.index.MoveHomeRef(r.Context(), hr.repo.String(), ref.Name, old, ref.Commit, &hr.guards, nil)
+		err := s.index.MoveHomeRef(r.Context(), meta.HomeRefMove{Repo: hr.repo.String(), HomeID: hr.id, Name: ref.Name, Old: old, Commit: ref.Commit, Under: &hr.guards}, nil)
+		if errors.Is(err, meta.ErrHomeChanged) {
+			return false, nil
+		}
 		var lost *meta.HomeRefConflict
 		if errors.As(err, &lost) {
 			settled = settled && lost.Current == ref.Commit

@@ -21,20 +21,27 @@ func (e *HomeRefConflict) Error() string {
 
 // HomeRefStore keeps what this server accepted of the refs of the repositories whose home is another server. Its
 // methods take the repository text, and answer ErrNotFound for a repository with no home elsewhere and ErrRepoDeleted
-// for a deleted one.
+// for a deleted one. Its writes name the Repo.HomeID that the caller read before it asked the home, and answer
+// ErrHomeChanged when that one is over.
 type HomeRefStore interface {
 	// SetHomeGuards replaces the guards of repo and stores e in the same unit. ErrHomeClosed for a closed repository.
-	SetHomeGuards(ctx context.Context, repo string, g HomeGuards, e AuditEntry) error
+	SetHomeGuards(ctx context.Context, repo, homeID string, g HomeGuards, e AuditEntry) error
 	// HomeRefs returns the accepted commit of each ref of repo that has one, by name. It is empty for an unknown repo.
 	HomeRefs(ctx context.Context, repo string) (map[string]string, error)
 	// HomeRef returns the accepted commit of ref name of repo, empty for none and for an unknown repo.
 	HomeRef(ctx context.Context, repo, name string) (string, error)
 	// AddHomeRefs stores the accepted commit of each ref name of commits that has none, and returns how many it stored.
-	AddHomeRefs(ctx context.Context, repo string, commits map[string]string) (int, error)
-	// MoveHomeRef makes commit the accepted one of ref name when the accepted one is old and, for a non-nil under, the
-	// guards of repo are under. A lost move is *HomeRefConflict, whose Current is old when only the guards differ. A
-	// non-nil e is stored in the same unit.
-	MoveHomeRef(ctx context.Context, repo, name, old, commit string, under *HomeGuards, e *AuditEntry) error
+	AddHomeRefs(ctx context.Context, repo, homeID string, commits map[string]string) (int, error)
+	// MoveHomeRef makes m.Commit the accepted one of the ref m.Name when the accepted one is m.Old and, for a non-nil
+	// m.Under, the guards of the repository are m.Under. A lost move is *HomeRefConflict, whose Current is m.Old when only
+	// the guards differ. A non-nil e is stored in the same unit.
+	MoveHomeRef(ctx context.Context, m HomeRefMove, e *AuditEntry) error
+}
+
+// HomeRefMove moves the accepted commit of one ref.
+type HomeRefMove struct {
+	Repo, HomeID, Name, Old, Commit string
+	Under                           *HomeGuards
 }
 
 // HomeGuardsRoute and HomeAcceptRoute are the Routes of the audit entries of a new guard list and of an accepted commit

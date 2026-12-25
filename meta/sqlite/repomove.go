@@ -136,12 +136,12 @@ func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditE
 	if done, err := s.unit(ctx, "switch home", 0, sqlcore.SwitchStmts(w, e, now)); err != nil || done {
 		return err
 	}
-	var deleted, step, held, idle bool
+	var deleted, step, held, idle, current bool
 	var home string
-	if err := s.db.QueryRowContext(ctx, sqlcore.SwitchLost, w.Repo, w.Home, w.Token, now, w.Step.Name, w.Step.Now.UnixMicro()).Scan(&deleted, &home, &step, &held, &idle); err != nil {
+	if err := s.db.QueryRowContext(ctx, sqlcore.SwitchLost, w.Repo, w.Home, w.Token, now, w.Step.Name, w.Step.Now.UnixMicro(), w.HomeID).Scan(&deleted, &home, &step, &held, &idle, &current); err != nil {
 		return fmt.Errorf("sqlite: read switch: %w", err)
 	}
-	return sqlcore.SwitchRefused(deleted, home, w.Home, step, held, idle)
+	return sqlcore.SwitchRefused(deleted, home, w.Home, step, held, idle, current)
 }
 
 func (s *Store) AbandonMove(ctx context.Context, repo string, step meta.MoveStep) error {

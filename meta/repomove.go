@@ -52,15 +52,15 @@ type MovedRef struct {
 	Next         string
 }
 
-// HomeSwitch makes Home the home of Repo. Token is the one of the hold. Refs are all refs of Repo as the caller found
+// HomeSwitch makes Home the home of Repo. HomeID is the one of Repo before it. Token is the one of the hold. Refs are all refs of Repo as the caller found
 // them at Home, Step is the one that did, Rules are the ref rules of Repo that Home has, and Accepted are the commits of the guarded ones.
 type HomeSwitch struct {
-	Repo, Home, Token string
-	Step              MoveStep
-	Refs              []Ref
-	Rules             RefRules
-	Guards            HomeGuards
-	Accepted          map[string]string
+	Repo, Home, HomeID, Token string
+	Step                      MoveStep
+	Refs                      []Ref
+	Rules                     RefRules
+	Guards                    HomeGuards
+	Accepted                  map[string]string
 }
 
 // RepoMoveStore moves a repository from this server to a home elsewhere. Its methods take the repository text. Those
@@ -85,7 +85,7 @@ type RepoMoveStore interface {
 	PutMovedRefs(ctx context.Context, repo string, step MoveStep, refs []MovedRef) error
 	// SwitchHome stores the home, the guards and the accepted commits, ends the move and stores e, in one unit. It needs
 	// the step, the hold, no land that is not done, that the refs of the repository are w.Refs by name, commit and generation, and that its rules
-	// are w.Rules: ErrStepLost, ErrHoldLost, ErrLandsOpen, ErrRefsMoved, in that order. A move with a Kid has no hold for it. A repository whose home is w.Home already is no error.
+	// are w.Rules: ErrHomeChanged, ErrStepLost, ErrHoldLost, ErrLandsOpen, ErrRefsMoved, in that order. A move with a Kid has no hold for it. A repository whose home is w.Home already is no error.
 	SwitchHome(ctx context.Context, w HomeSwitch, e AuditEntry) error
 	// AbandonMove ends the move and its hold, and forgets its refs. ErrStepLost.
 	AbandonMove(ctx context.Context, repo string, step MoveStep) error

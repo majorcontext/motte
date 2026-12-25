@@ -21,27 +21,44 @@ func homed(expr string) string {
 	return `EXISTS (SELECT 1 FROM repos WHERE path = substr(` + expr + `, 8) AND 'native:' || path = ` + expr + ` AND home IS NOT NULL AND home_kid IS NULL)`
 }
 
+// homeIDIs holds when the repository whose text expr names has the home ID in param.
+func homeIDIs(expr, param string) string {
+	return `COALESCE((SELECT home_id FROM repos WHERE path = substr(` + expr + `, 8)), '') = ` + param
+}
+
+// Homed is nil when a repository has a home elsewhere that this server reads, with the ID want.
+func Homed(homed bool, id, want string) error {
+	switch {
+	case !homed:
+		return meta.ErrNotFound
+	case id != want:
+		return meta.ErrHomeChanged
+	}
+	return nil
+}
+
 // RepoColumns are the columns of a repository in the order that the backends scan them.
-const RepoColumns = `path, name, owner, created_at, COALESCE(home, ''), COALESCE(home_guards, '')`
+const RepoColumns = `path, name, owner, created_at, COALESCE(home, ''), COALESCE(home_id, ''), COALESCE(home_guards, '')`
 
 var (
-	SetHomeGuards = `UPDATE repos SET home_guards = ?2 WHERE path = substr(?1, 8) AND 'native:' || path = ?1 AND home IS NOT NULL`
+	// SetHomeGuards replaces the guards of the repo ?1 with the home ID ?3.
+	SetHomeGuards = `UPDATE repos SET home_guards = ?2 WHERE path = substr(?1, 8) AND 'native:' || path = ?1 AND home IS NOT NULL AND ` + homeIDIs("?1", "?3")
 
-	// HomeGuardsAudit stores the entry of new guards in the unit of SetHomeGuards. ?1 to ?12 are AuditColumns.
-	HomeGuardsAudit = `INSERT INTO audit (` + AuditColumns + `) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE ` + homed("?4")
+	// HomeGuardsAudit stores the entry of new guards in the unit of SetHomeGuards. ?1 to ?12 are AuditColumns, ?13 is the home ID.
+	HomeGuardsAudit = `INSERT INTO audit (` + AuditColumns + `) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE ` + homed("?4") + ` AND ` + homeIDIs("?4", "?13")
 
 	// HomeRefs reads the accepted commits of the repo ?1 with a name after ?2.
 	HomeRefs = `SELECT name, commit_sha FROM home_refs WHERE repo = ?1 AND name > ?2 ORDER BY name LIMIT ?3`
 
-	// AddHomeRefs stores the commits of the JSON object ?2 as the accepted ones of the refs of the repo ?1 with none.
-	AddHomeRefs = `INSERT INTO home_refs (repo, name, commit_sha) SELECT ?1, key, value FROM json_each(?2) WHERE ` + homed("?1") + ` ON CONFLICT (repo, name) DO NOTHING`
+	// AddHomeRefs stores the commits of the JSON object ?2 as the accepted ones of the refs of the repo ?1 with none, while its home ID is ?3.
+	AddHomeRefs = `INSERT INTO home_refs (repo, name, commit_sha) SELECT ?1, key, value FROM json_each(?2) WHERE ` + homed("?1") + ` AND ` + homeIDIs("?1", "?3") + ` ON CONFLICT (repo, name) DO NOTHING`
 
-	// MoveHomeRef makes ?4 the accepted commit of ref ?2 of the repo ?1 when it is ?3 and the guards are ?5.
-	MoveHomeRef = `UPDATE home_refs SET commit_sha = ?4 WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 AND ` + homed("?1") + ` AND ` + guardsAre("?1", "?5")
+	// MoveHomeRef makes ?4 the accepted commit of ref ?2 of the repo ?1 when it is ?3, the guards are ?5 and the home ID is ?6.
+	MoveHomeRef = `UPDATE home_refs SET commit_sha = ?4 WHERE repo = ?1 AND name = ?2 AND commit_sha = ?3 AND ` + homed("?1") + ` AND ` + guardsAre("?1", "?5") + ` AND ` + homeIDIs("?1", "?6")
 
 	// HomeRefAudit stores the entry of a move before MoveHomeRef in its unit, when the move will change the row: ?1 to
-	// ?12 are AuditColumns, ?13 is the old commit and ?14 the guards.
-	HomeRefAudit = HomeGuardsAudit + ` AND EXISTS (SELECT 1 FROM home_refs WHERE repo = ?4 AND name = ?5 AND commit_sha = ?13) AND ` + guardsAre("?4", "?14")
+	// ?12 are AuditColumns, ?13 is the home ID, ?14 the old commit and ?15 the guards.
+	HomeRefAudit = HomeGuardsAudit + ` AND EXISTS (SELECT 1 FROM home_refs WHERE repo = ?4 AND name = ?5 AND commit_sha = ?14) AND ` + guardsAre("?4", "?15")
 
 	// ProvenCommits reads the proven commits of the repo ?1 after ?2.
 	ProvenCommits = `SELECT commit_sha FROM proven_commits WHERE repo = ?1 AND commit_sha > ?2 ORDER BY commit_sha LIMIT ?3`
@@ -49,9 +66,9 @@ var (
 	// AddProven stores the commits of the JSON array ?2 as proven for the repo ?1.
 	AddProven = `INSERT INTO proven_commits (repo, commit_sha) SELECT ?1, value FROM json_each(?2) WHERE ` + homed("?1") + ` ON CONFLICT (repo, commit_sha) DO NOTHING`
 
-	// ReadHomeRef reads the accepted commit of ref ?2 of the repo ?1, empty for none, and whether the repo has a home
-	// elsewhere.
-	ReadHomeRef = `SELECT COALESCE((SELECT commit_sha FROM home_refs WHERE repo = ?1 AND name = ?2), ''), ` + homed("?1")
+	// ReadHomeRef reads the accepted commit of ref ?2 of the repo ?1, empty for none, whether the repo has a home
+	// elsewhere, and its home ID.
+	ReadHomeRef = `SELECT COALESCE((SELECT commit_sha FROM home_refs WHERE repo = ?1 AND name = ?2), ''), ` + homed("?1") + `, COALESCE((SELECT home_id FROM repos WHERE path = substr(?1, 8)), '')`
 )
 
 // EncodeGuards is the stored form of guards, and nil for a repository that has none.

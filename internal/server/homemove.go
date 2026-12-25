@@ -577,6 +577,10 @@ func (s *Server) switchHomeMove(w http.ResponseWriter, r *http.Request, c call) 
 }
 
 func (st *homeStep) switchTo(ctx context.Context, req api.SwitchHomeMove, actor meta.Actor) error {
+	row, err := st.s.index.Repo(ctx, strings.TrimPrefix(st.repo, repos.Prefix+":"))
+	if err != nil {
+		return err
+	}
 	p, refs, err := st.newPass(ctx, req.WithoutUpstream)
 	if err != nil {
 		return err
@@ -594,7 +598,7 @@ func (st *homeStep) switchTo(ctx context.Context, req api.SwitchHomeMove, actor 
 		}
 	}
 	err = st.s.index.SwitchHome(ctx, meta.HomeSwitch{
-		Repo: st.repo, Home: req.Home, Token: req.Token, Step: st.now(), Refs: refs, Rules: meta.RefRules(req.Rules), Guards: meta.HomeGuards(req.Guards), Accepted: accepted,
+		Repo: st.repo, Home: req.Home, HomeID: row.HomeID, Token: req.Token, Step: st.now(), Refs: refs, Rules: meta.RefRules(req.Rules), Guards: meta.HomeGuards(req.Guards), Accepted: accepted,
 	}, meta.RepoAudit(meta.HomeMoveRoute, fmt.Sprintf("%s %s", meta.HomeMoved, req.Home), st.repo, "", actor))
 	st.ended = err == nil
 	return err

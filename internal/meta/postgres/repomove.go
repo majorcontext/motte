@@ -22,7 +22,7 @@ func (s *Store) moving(ctx context.Context, op, repo string, fn func(tx pgx.Tx) 
 		return s.fenceLeader(ctx, tx, repo, "")
 	}
 	err := s.fencedBy(ctx, fence, fn, repo)
-	for _, known := range []error{meta.ErrNotFound, meta.ErrMoveDiffers, meta.ErrHoldLost, meta.ErrLandsOpen, meta.ErrRefsMoved, meta.ErrStepLost, meta.ErrStepRuns} {
+	for _, known := range []error{meta.ErrNotFound, meta.ErrMoveDiffers, meta.ErrHoldLost, meta.ErrLandsOpen, meta.ErrRefsMoved, meta.ErrStepLost, meta.ErrStepRuns, meta.ErrHomeChanged} {
 		if errors.Is(err, known) {
 			return err
 		}
@@ -150,7 +150,7 @@ func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditE
 		guarded, accepted = append(guarded, name), append(accepted, commit)
 	}
 	err := s.moving(ctx, "switch home", w.Repo, func(tx pgx.Tx) error {
-		var held, step, idle, same bool
+		var held, step, idle, same, current bool
 		if err := tx.QueryRow(ctx, `WITH given AS (SELECT * FROM unnest($4::text[], $5::text[], $6::bigint[])),
 			stored AS (SELECT name, commit_sha, generation FROM refs WHERE repo = $1)
 			SELECT EXISTS (SELECT 1 FROM repo_moves WHERE repo = $1 AND home = $2 AND kid IS NULL AND hold_token = $3 AND hold_until > clock_timestamp()),
@@ -158,15 +158,16 @@ func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditE
 				NOT EXISTS (SELECT 1 FROM land_queue WHERE repo = $1 AND state <> 'done'),
 				NOT EXISTS (TABLE stored EXCEPT TABLE given) AND NOT EXISTS (TABLE given EXCEPT TABLE stored)
 					AND COALESCE((SELECT patterns FROM protected_refs WHERE repo = $1), '{}') = $7::text[]
-					AND COALESCE((SELECT fixed FROM protected_refs WHERE repo = $1), '{}') = $8::text[]`,
-			w.Repo, w.Home, w.Token, names, commits, generations, append([]string{}, w.Rules.Protected...), append([]string{}, w.Rules.Fixed...), w.Step.Name, w.Step.Now).Scan(&held, &step, &idle, &same); err != nil {
+					AND COALESCE((SELECT fixed FROM protected_refs WHERE repo = $1), '{}') = $8::text[],
+				EXISTS (SELECT 1 FROM repos WHERE path = substr($1, 8) AND COALESCE(home_id, '') = $11)`,
+			w.Repo, w.Home, w.Token, names, commits, generations, append([]string{}, w.Rules.Protected...), append([]string{}, w.Rules.Fixed...), w.Step.Name, w.Step.Now, w.HomeID).Scan(&held, &step, &idle, &same, &current); err != nil {
 			return err
 		}
-		if !step || !held || !idle || !same {
-			return sqlcore.SwitchRefused(false, "", w.Home, step, held, idle)
+		if !current || !step || !held || !idle || !same {
+			return sqlcore.SwitchRefused(false, "", w.Home, step, held, idle, current)
 		}
 		for _, st := range []sqlcore.Stmt{
-			{SQL: `UPDATE repos SET home = $2, home_guards = $3 WHERE path = substr($1, 8)`, Args: []any{w.Repo, w.Home, sqlcore.EncodeGuards(&w.Guards)}},
+			{SQL: `UPDATE repos SET home = $2, home_guards = $3, home_id = $4 WHERE path = substr($1, 8)`, Args: []any{w.Repo, w.Home, sqlcore.EncodeGuards(&w.Guards), meta.NewHomeID()}},
 			{SQL: `INSERT INTO home_refs (repo, name, commit_sha) SELECT $1, * FROM unnest($2::text[], $3::text[])
 				ON CONFLICT (repo, name) DO UPDATE SET commit_sha = EXCLUDED.commit_sha`, Args: []any{w.Repo, guarded, accepted}},
 			{SQL: `WITH refs AS (DELETE FROM repo_move_refs WHERE repo = $1) DELETE FROM repo_moves WHERE repo = $1`, Args: []any{w.Repo}},

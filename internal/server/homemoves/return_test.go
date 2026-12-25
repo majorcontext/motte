@@ -17,6 +17,7 @@ import (
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/server/hometest"
 	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/meta"
 	"go.majorcontext.com/motte/signing"
 	"go.majorcontext.com/motte/testserver"
 )
@@ -195,13 +196,30 @@ func (r rig) asWest(key grant.Signer, scope grant.Scope) *client.Client {
 	return client.New(r.Home.URL, client.StaticGrant(token), hometest.Patient)
 }
 
+// moveAgain makes east the home again at near alone, as a second move does.
+func (r rig) moveAgain() {
+	r.T.Helper()
+	db, ctx := testhook.Of(r.Near).Meta, r.T.Context()
+	refs, err := db.Refs(ctx, hometest.Repo)
+	rules, rulesErr := db.RefRules(ctx, hometest.Repo)
+	row, rowErr := db.Repo(ctx, hometest.Path)
+	_, moveErr := db.StartMove(ctx, hometest.Repo, "east", "")
+	step := meta.MoveStep{Name: "again", Now: time.Now(), Until: time.Now().Add(time.Hour)}
+	_, stepErr := db.TakeMove(ctx, hometest.Repo, step)
+	if err := errors.Join(err, rulesErr, rowErr, moveErr, stepErr, db.HoldMove(ctx, hometest.Repo, run, time.Hour),
+		db.SwitchHome(ctx, meta.HomeSwitch{Repo: hometest.Repo, Home: "east", HomeID: row.HomeID, Token: run, Step: step, Refs: refs, Rules: rules}, meta.RepoAudit(meta.HomeMoveRoute, meta.HomeMoved, hometest.Repo, "", meta.Actor{}))); err != nil {
+		r.T.Error(err)
+	}
+}
+
 func refusedFor(t *testing.T, err error, reason api.MoveReason) {
 	t.Helper()
 	hometest.FailsWith(t, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(reason)})
 }
 
 // TestARepositoryComesBack covers each step out of its order, the refs, the rules and the writes at each side, and a
-// write that a server takes while the other one can take it too.
+// write that a server takes while the other one can take it too. An open that ends after a whole new move to the same
+// home would put the old refs over the new ones.
 func TestARepositoryComesBack(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -258,6 +276,19 @@ func TestARepositoryComesBack(t *testing.T) {
 	_, err = node.SwapRef(ctx, "new", 0, next)
 	hometest.FailsWith(t, err, 503, api.CodeHomeUnavailable, closed)
 
+	late := true
+	r.Set(func(_ http.ResponseWriter, q *http.Request) bool {
+		if late && q.URL.Path == "/v1/vcs/home/last" {
+			late = false
+			if err := near.OpenHomeReturn(q.Context(), hometest.Path); err != nil {
+				t.Error(err)
+			}
+			r.moveAgain()
+		}
+		return false
+	})
+	hometest.FailsWith(t, near.OpenHomeReturn(ctx, hometest.Path), 503, api.CodeBusy, nil)
+	r.Set(nil)
 	if err := near.OpenHomeReturn(ctx, hometest.Path); err != nil {
 		t.Fatal(err)
 	}

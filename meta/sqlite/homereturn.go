@@ -42,15 +42,15 @@ func (s *Store) CloseHome(ctx context.Context, c meta.HomeClose, e meta.AuditEnt
 	var h sqlcore.HomeState
 	var moves string
 	var held, idle bool
-	if err := s.db.QueryRowContext(ctx, sqlcore.CloseLost, c.Repo, c.Kid, c.Token, now).Scan(&h.Deleted, &h.Found, &h.Home, &h.Kid, &moves, &held, &idle); err != nil {
+	if err := s.db.QueryRowContext(ctx, sqlcore.CloseLost, c.Repo, c.Kid, c.Token, now).Scan(&h.Deleted, &h.Found, &h.Home, &h.Kid, &h.ID, &moves, &held, &idle); err != nil {
 		return fmt.Errorf("sqlite: read close: %w", err)
 	}
-	return sqlcore.CloseRefused(h, c.Kid, moves, held, idle)
+	return sqlcore.CloseRefused(h, c, moves, held, idle)
 }
 
 func (s *Store) homeState(ctx context.Context, repo string) (h sqlcore.HomeState, r meta.RefRules, generation int64, err error) {
 	var protected, fixed string
-	err = s.db.QueryRowContext(ctx, sqlcore.ReadHomeState, repo).Scan(&h.Deleted, &h.Found, &h.Home, &h.Kid, &protected, &fixed, &generation)
+	err = s.db.QueryRowContext(ctx, sqlcore.ReadHomeState, repo).Scan(&h.Deleted, &h.Found, &h.Home, &h.Kid, &h.ID, &protected, &fixed, &generation)
 	if err == nil {
 		r, err = sqlcore.DecodeRefRules(protected, fixed)
 	}
@@ -88,8 +88,8 @@ func (s *Store) ClosedHome(ctx context.Context, repo, kid string) (meta.ClosedHo
 func (s *Store) RekeyClosed(ctx context.Context, k meta.HomeRekey, e meta.AuditEntry) error {
 	a := e.Actor
 	done, err := s.unit(ctx, "rekey closed home", 1, []sqlcore.Stmt{
-		{SQL: sqlcore.RekeyAudit, Args: []any{e.ID, micros(), e.Route, e.Repo, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID, k.Kid, k.Home}},
-		{SQL: sqlcore.RekeyClosed, Args: []any{k.Repo, k.Kid, k.Next, k.Home}},
+		{SQL: sqlcore.RekeyAudit, Args: []any{e.ID, micros(), e.Route, e.Repo, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID, k.HomeID, k.Kid, k.Home}},
+		{SQL: sqlcore.RekeyClosed, Args: []any{k.Repo, k.Kid, k.Next, k.Home, k.HomeID}},
 	})
 	if err != nil || done {
 		return err
@@ -108,7 +108,7 @@ func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry
 		return err
 	}
 	h, _, _, err := s.homeState(ctx, o.Repo)
-	return sqlcore.Refused(err, h.Away(o.Home), meta.ErrHomeHere)
+	return sqlcore.Refused(err, h.Away(o), meta.ErrHomeHere)
 }
 
 func (s *Store) ProvenCommits(ctx context.Context, repo string) ([]string, error) {
@@ -140,7 +140,7 @@ func (s *Store) AddProven(ctx context.Context, repo string, commits []string) er
 		if _, err := tx.ExecContext(ctx, sqlcore.AddProven, repo, string(list)); err != nil {
 			return err
 		}
-		_, homed, err := homeRef(ctx, tx, repo, "")
+		_, homed, _, err := homeRef(ctx, tx, repo, "")
 		if err == nil && !homed {
 			return meta.ErrNotFound
 		}

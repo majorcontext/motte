@@ -97,13 +97,20 @@ func moveHoldRules(t *testing.T, s meta.Store) {
 }
 
 // switchOf is the switch of a run that has the refs and the rules of now at the home.
+func homeID(t *testing.T, s meta.Store) string {
+	t.Helper()
+	r, err := s.Repo(ctx, movedPath)
+	ok(t, err)
+	return r.HomeID
+}
+
 func switchOf(t *testing.T, s meta.Store) (meta.HomeSwitch, meta.AuditEntry) {
 	t.Helper()
 	refs, err := s.Refs(ctx, movedText)
 	ok(t, err)
 	rules, err := s.RefRules(ctx, movedText)
 	ok(t, err)
-	return meta.HomeSwitch{Repo: movedText, Home: "east", Token: "run", Step: stepOf("a"), Refs: refs, Rules: rules, Guards: meta.HomeGuards{Forward: []string{"main"}, Fixed: []string{}}, Accepted: map[string]string{"main": commitA}},
+	return meta.HomeSwitch{Repo: movedText, Home: "east", HomeID: homeID(t, s), Token: "run", Step: stepOf("a"), Refs: refs, Rules: rules, Guards: meta.HomeGuards{Forward: []string{"main"}, Fixed: []string{}}, Accepted: map[string]string{"main": commitA}},
 		meta.RepoAudit(meta.HomeMoveRoute, meta.HomeMoved+" east", movedText, "", homeActor)
 }
 

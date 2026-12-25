@@ -170,7 +170,7 @@ func TestAReplicaThatAcceptsANewerTipMakesNoRewrite(t *testing.T) {
 		raced = true
 		r.Forward(w, q, nil)
 		r.Push(objs, "main", three)
-		if err := testhook.Of(r.Near).Meta.MoveHomeRef(q.Context(), hometest.Repo, "main", one, three, nil, nil); err != nil {
+		if err := testhook.Of(r.Near).Meta.MoveHomeRef(q.Context(), meta.HomeRefMove{Repo: hometest.Repo, Name: "main", Old: one, Commit: three}, nil); err != nil {
 			t.Error(err)
 		}
 		return true

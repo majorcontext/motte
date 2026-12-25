@@ -215,7 +215,7 @@ func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 func scanRepo(row interface{ Scan(...any) error }) (r meta.Repo, err error) {
 	var created int64
 	var guards string
-	if err := row.Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home, &guards); err != nil {
+	if err := row.Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home, &r.HomeID, &guards); err != nil {
 		return meta.Repo{}, err
 	}
 	r.CreatedAt = time.UnixMicro(created).UTC()

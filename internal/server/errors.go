@@ -92,6 +92,9 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, meta.ErrMoving):
 		w.Header().Set("Retry-After", retryAfterBusy)
 		s.writeError(w, api.CodeBusy, movingMessage, nil)
+	case errors.Is(err, meta.ErrHomeChanged):
+		w.Header().Set("Retry-After", retryAfterBusy)
+		s.writeError(w, api.CodeBusy, "the home of the repository changed during the request; try again", nil)
 	case errors.Is(err, errIDDeleted):
 		s.writeError(w, api.CodeRepoDeleted, "the repository id was used by a repository that is deleted", nil)
 	case errors.Is(err, errRepoDiffers):

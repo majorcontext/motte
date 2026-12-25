@@ -663,9 +663,9 @@ func (s *Server) listRefs(w http.ResponseWriter, r *http.Request, c call) error 
 		s.writeJSON(w, http.StatusOK, api.Refs{Refs: closed})
 		return nil
 	}
-	h, guards, err := s.homeOf(r.Context(), c.repo, err)
-	if h != nil {
-		return s.listHomeRefs(w, r, c, h, guards)
+	hr, err := s.homeOf(r.Context(), c.repo, err)
+	if hr != nil {
+		return s.listHomeRefs(w, r, hr)
 	}
 	if err != nil {
 		return err
@@ -688,9 +688,9 @@ func (s *Server) getRef(w http.ResponseWriter, r *http.Request, c call) error {
 	if closed != nil {
 		return s.writeClosedRef(w, closed, name)
 	}
-	h, guards, err := s.homeOf(r.Context(), c.repo, err)
-	if h != nil {
-		return s.getHomeRef(w, r, c, h, guards, name)
+	hr, err := s.homeOf(r.Context(), c.repo, err)
+	if hr != nil {
+		return s.getHomeRef(w, r, c, hr, name)
 	}
 	if c.fromServer() && (err == nil || errors.Is(err, meta.ErrNotFound)) {
 		return s.getRefFromServer(w, r, c, name, ref, err)
