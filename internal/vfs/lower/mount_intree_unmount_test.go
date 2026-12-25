@@ -126,7 +126,7 @@ func TestUnmountFailsUntilTheServerEndedAndSharesTheWait(t *testing.T) {
 				close(run.done)
 				return unix.Open("/dev/null", unix.O_RDONLY, 0)
 			}
-			if err := m.UnmountUnused(by); !errors.Is(err, unix.EMFILE) {
+			if err := m.UnmountUnused(by); !errors.Is(err, unix.EMFILE) || !errors.Is(err, ErrServerRuns) {
 				t.Fatalf("UnmountUnused = %v while the server serves on", err)
 			}
 			broken = false

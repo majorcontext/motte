@@ -265,8 +265,8 @@ func (m *Intree) Unmount() error {
 
 // UnmountUnused is Unmount for a caller that has shown that no process uses the file system in any mount namespace: it
 // detaches a mount that stays busy, and at by it ends the server that another namespace still keeps. Mounts that end together share by and the UnmountDrain after it,
-// so their number multiplies neither. The result is nil only when the server ended; after an error a retry goes on with
-// the server, also when the mount is gone.
+// so their number multiplies neither. The result is nil only when the server ended. ErrServerRuns means that the mount is gone,
+// and a retry goes on with the server and never unmounts again.
 func (m *Intree) UnmountUnused(by time.Time) error {
 	return m.unmount(m.detach, func() error {
 		if m.endsBy(by) {
@@ -292,7 +292,7 @@ func (m *Intree) unmount(gone, end func() error) error {
 		m.unmounted = true
 	}
 	if err := end(); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrServerRuns, err)
 	}
 	if m.run.err != nil && !errors.Is(m.run.err, fuse.ErrQuiesced) {
 		slog.Warn("the FUSE server ended with an error after the mount was unmounted", "mnt", m.mnt, "error", m.run.err.Error())

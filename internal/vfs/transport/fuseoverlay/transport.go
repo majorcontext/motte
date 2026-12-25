@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -134,11 +135,13 @@ func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o ov
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", w.Base, err)
 	}
-	y := &layer{lower: ll, host: w.Host, tel: w.Telemetry}
+	y := &layer{lower: ll, dir: o.lower, host: w.Host, tel: w.Telemetry}
+	by := cleanupLimit()
 	undo := func(err error) (*attachment, error) {
-		if rerr := y.release(m, &t.shared); rerr != nil {
-			w.Telemetry.LogError(ctx, "undo of a failed publish", rerr)
+		if w.Host != nil {
+			w.Host.Stop()
 		}
+		y.abandon(m, &t.shared, by())
 		return nil, err
 	}
 	if err := os.Mkdir(o.lower, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
@@ -152,10 +155,11 @@ func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o ov
 			return undo(fmt.Errorf("control socket: %w", err))
 		}
 	}
+	// A mount that failed late can have a server.
+	y.mounted = true
 	if err := ll.mount(ctx, o.lower); err != nil {
 		return undo(fmt.Errorf("mount: %w", err))
 	}
-	y.mounted = true
 	if w.Host != nil {
 		w.Host.Serve(ll.workspace())
 	}
@@ -163,7 +167,7 @@ func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o ov
 	if err != nil {
 		return undo(err)
 	}
-	env := layerEnv{cfg: cfg, base: ll, env: w.LayerEnv, o: o, edits: edits, tel: w.Telemetry, set: &t.shared}
+	env := layerEnv{cfg: cfg, base: ll, env: w.LayerEnv, o: o, edits: edits, tel: w.Telemetry, set: &t.shared, by: by}
 	if w.Host != nil {
 		env.packs = w.Host.SetLayers
 	}
@@ -243,10 +247,11 @@ type attachment struct {
 	// lowers are the lowers that the overlay needs. They do not change after the attach or the adoption.
 	lowers []lowerLayer
 
-	mu    sync.Mutex
-	lay   *layer
-	done  bool
-	state atomic.Int32
+	mu     sync.Mutex
+	lay    *layer
+	done   bool
+	state  atomic.Int32
+	ending atomic.Bool
 }
 
 func (a *attachment) Path() string { return a.target }
@@ -277,6 +282,7 @@ func (a *attachment) Barrier(context.Context) error {
 
 // Detach unmounts the overlay, checks that no mount namespace still references upper, then releases the FUSE lower.
 // While a reference remains it fails with ErrUnavailable and leaves the lower running. It deletes no file.
+// It succeeds also when a server runs on after its mount is gone: see retainedServers.
 func (a *attachment) Detach(context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -295,6 +301,7 @@ func (a *attachment) Detach(context.Context) error {
 	if err := umount(m, a.target); err != nil {
 		return err
 	}
+	a.ending.Store(true)
 	ents, err := m.mounts()
 	if err != nil {
 		return fmt.Errorf("read mountinfo: %w", err)
@@ -302,10 +309,13 @@ func (a *attachment) Detach(context.Context) error {
 	if err := noOverlayRefs(ents, a.o); err != nil {
 		return err
 	}
-	if err := a.lay.release(m, &a.t.shared); err != nil {
-		return fmt.Errorf("unmount %s: %w", a.o.lower, err)
+	if err := a.lay.release(m, &a.t.shared, time.Now().Add(lower.UnmountWait)); err != nil {
+		return transport.Wrap(transport.ErrUnavailable, "unmount %s: %v", a.o.lower, err)
 	}
 	a.done = true
 	a.t.unregister(a)
 	return nil
 }
+
+// Ending reports whether Detach unmounted the overlay, also when it failed later: the volume serves nothing from then on.
+func (a *attachment) Ending() bool { return a.ending.Load() }

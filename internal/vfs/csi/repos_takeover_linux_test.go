@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"go.majorcontext.com/motte/internal/vfs/lower"
@@ -178,7 +179,16 @@ func TestATakeoverThatCannotCarryAReposVolumeLeavesTheOldPluginServingEveryVolum
 			p1.vols["r2"].repos.srv = struct{ reposServer }{p1.vols["r2"].repos.srv}
 		}, 0, 0},
 		"a failed export of the lowers": {func(p1, _ *NodePlugin, _ *reposEvents) { p1.Transport.(*groupTransport).exportErr = broken }, 1, 0},
-		"a failed adoption":             {func(_, p2 *NodePlugin, ev *reposEvents) { p2.adoptMount = adopter(ev, "r2") }, 1, 1},
+		"a server that an unpublish leaves during the freeze": {func(p1, _ *NodePlugin, _ *reposEvents) {
+			var looks atomic.Int32
+			p1.Transport.(*groupTransport).retained = func() []string {
+				if looks.Add(1) == 1 {
+					return nil
+				}
+				return []string{"/vol/v9/lower"}
+			}
+		}, 0, 0},
+		"a failed adoption": {func(_, p2 *NodePlugin, ev *reposEvents) { p2.adoptMount = adopter(ev, "r2") }, 1, 1},
 		"a failed adoption of the lowers": {func(_, p2 *NodePlugin, _ *reposEvents) {
 			p2.Transport.(*groupTransport).adoptErr = broken
 		}, 1, 1},

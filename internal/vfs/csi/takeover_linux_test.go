@@ -30,6 +30,7 @@ import (
 )
 
 type groupTransport struct {
+	retained func() []string
 	*fakeTransport
 	exports, rollbacks, dones int
 	exportErr                 error
@@ -85,6 +86,13 @@ func (x *fakeExport) Rollback() error {
 	return x.rollbackErr
 }
 func (x *fakeExport) Done() error { return x.end(&x.t.dones) }
+
+func (g *groupTransport) Retained() []string {
+	if g.retained == nil {
+		return nil
+	}
+	return g.retained()
+}
 
 func (g *groupTransport) ExportGroup(context.Context) (lower.GroupExport, error) {
 	g.mu.Lock()
@@ -667,4 +675,29 @@ func TestALinkInTheControlRootIsRefused(t *testing.T) {
 	if err := rb.Check(rec); err == nil {
 		t.Fatal("a control root that is a link was accepted")
 	}
+}
+
+type endingAtt struct{ *fakeAtt }
+
+func (endingAtt) Ending() bool { return true }
+
+// Catches a publish that reports a volume as mounted after an unpublish took the mount away and failed.
+func TestAVolumeWhoseUnpublishIsUnfinishedServesNothing(t *testing.T) {
+	t.Parallel()
+	p, _, target := newPlugin(t)
+	must(t, publishVol(p, "v1", "w1", target, "ws"))
+	if left := p.Unfinished(); len(left) != 0 {
+		t.Fatalf("a served volume counts as unfinished: %q", left)
+	}
+	v := p.vols["v1"]
+	v.lay.att = endingAtt{v.lay.att.(*fakeAtt)}
+	wantCode(t, publishVol(p, "v1", "w1", target, "ws"), codes.Aborted)
+	if left := p.Unfinished(); !slices.Equal(left, []string{p.volDir("v1")}) {
+		t.Fatalf("unfinished %q", left)
+	}
+	if err := p.brokenVolumes(); err == nil || !strings.Contains(err.Error(), p.volDir("v1")) {
+		t.Fatalf("a takeover that would lose the teardown: %v", err)
+	}
+	must(t, unpublishVol(p, "v1", target))
+	must(t, p.brokenVolumes())
 }

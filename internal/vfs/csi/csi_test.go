@@ -27,6 +27,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"go.majorcontext.com/motte/internal/vfs/ctl"
+	"go.majorcontext.com/motte/internal/vfs/ctlhost"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/transport"
 	volattr "go.majorcontext.com/motte/volume"
@@ -569,4 +570,17 @@ func TestTargetsTellsAServedVolumeFromOneThatIsNot(t *testing.T) {
 	if got := p.Targets(); !maps.Equal(got, want) {
 		t.Fatalf("the targets are %v, want %v", got, want)
 	}
+}
+
+// Catches a plugin that closes the host of a publish that failed: the transport can still need it for its teardown.
+func TestAFailedAttachLeavesTheHostToTheTransport(t *testing.T) {
+	t.Parallel()
+	p, f, target := newPlugin(t)
+	f.fail = transport.ErrUnavailable
+	wantCode(t, publishVol(p, "v1", "w1", target, "ws"), codes.Unavailable)
+	h := f.attach[0].Host.(*ctlhost.Host)
+	if h.Closed() {
+		t.Error("the plugin closed the host")
+	}
+	h.Close()
 }

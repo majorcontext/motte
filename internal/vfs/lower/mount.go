@@ -42,8 +42,11 @@ const UnmountWait = 10 * time.Second
 // UnmountDrain is the time after UnmountWait in which the servers that are left have to end.
 const UnmountDrain = 5 * time.Second
 
-// MountFUSE mounts v at mnt through the host kernel FUSE.
-func (v *VFS) MountFUSE(ctx context.Context, mnt string, o MountOpts) (*fuse.Server, error) {
+// ErrServerRuns means that the mount is gone and that its FUSE server did not end in time. The VFS stays open for it.
+var ErrServerRuns = errors.New("vfs: the mount is gone and its FUSE server still runs")
+
+// MountFUSE mounts v at mnt through the host kernel FUSE. A server that comes with an error needs its unmount.
+func (v *VFS) MountFUSE(ctx context.Context, mnt string, o MountOpts) (*Server, error) {
 	ctx, span := v.tel.Start(ctx, "vfs.mount", attribute.Bool("direct", o.DirectMount))
 	srv, err := v.mountFUSE(mnt, o)
 	if err != nil {
@@ -125,7 +128,37 @@ func resolveWith(lstat func(string) (os.FileInfo, error), p string) string {
 	return cur
 }
 
-func (v *VFS) mountFUSE(mnt string, o MountOpts) (*fuse.Server, error) {
+// Server is a go-fuse server whose Unmount and Wait return only when Serve returned. The ones of go-fuse return when the
+// request loops ended, and Serve releases the open handles after that.
+type Server struct {
+	*fuse.Server
+	served chan struct{}
+}
+
+func (s *Server) Unmount() error {
+	if err := s.Server.Unmount(); err != nil {
+		return err
+	}
+	s.Wait()
+	return nil
+}
+
+func (s *Server) Wait() { <-s.served }
+
+// Served is closed when Serve returned.
+func (s *Server) Served() <-chan struct{} { return s.served }
+
+func serve(raw fuse.RawFileSystem, mnt string, o *fuse.MountOptions) (*Server, error) {
+	srv, err := fuse.NewServer(raw, mnt, o)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{srv, make(chan struct{})}
+	go func() { defer close(s.served); srv.Serve() }()
+	return s, srv.WaitMount()
+}
+
+func (v *VFS) mountFUSE(mnt string, o MountOpts) (*Server, error) {
 	target, err := filepath.Abs(mnt)
 	if err == nil {
 		err = refuseTempOnMount(target)
@@ -159,23 +192,17 @@ func (v *VFS) mountFUSE(mnt string, o MountOpts) (*fuse.Server, error) {
 		opts.Options = append(opts.Options, "ro")
 	}
 	if o.Bridge == BridgeFS {
-		return fs.Mount(mnt, v.Root(), opts)
+		return serve(fs.NewNodeFS(v.Root(), opts), mnt, &opts.MountOptions)
 	}
 	raw, closeLog, err := v.newRaw(ttl)
 	if err != nil {
 		return nil, err
 	}
-	srv, err := fuse.NewServer(raw, mnt, &opts.MountOptions)
-	if err != nil {
+	srv, err := serve(raw, mnt, &opts.MountOptions)
+	if srv == nil {
 		closeLog()
-		return nil, err
 	}
-	go srv.Serve()
-	if err := srv.WaitMount(); err != nil {
-		closeLog()
-		return nil, err
-	}
-	return srv, nil
+	return srv, err
 }
 
 func (v *VFS) newRaw(ttl time.Duration) (*rawFS, func(), error) {
