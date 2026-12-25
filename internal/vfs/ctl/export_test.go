@@ -19,3 +19,9 @@ func (s *Server) DrainWaits() int {
 	defer s.mu.Unlock()
 	return s.drainWaits
 }
+
+func (s *Server) CloseWaits() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closeWaits
+}

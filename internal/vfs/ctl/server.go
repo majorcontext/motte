@@ -118,8 +118,10 @@ type Server struct {
 	changed    chan struct{}
 	resume     chan struct{}
 	acceptor   interface{ SetDeadline(time.Time) error }
+	stopping   bool
 	hooks      hooks
 	drainWaits int
+	closeWaits int
 }
 
 // Serve answers the protocol on l until ctx ends. It then closes every open connection and returns after the
@@ -143,7 +145,7 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 			_ = c.Close()
 		}
 		s.mu.Unlock()
-		s.waitFor(context.Background(), false, func() bool { return len(s.conns) == 0 })
+		s.waitFor(context.Background(), nil, func() bool { return len(s.conns) == 0 })
 	}()
 	s.mu.Lock()
 	s.hooks.init()
@@ -180,6 +182,7 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 
 func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 	defer func() {
+		s.waitParked(ctx)
 		_ = c.Close()
 		s.mu.Lock()
 		delete(s.conns, c)

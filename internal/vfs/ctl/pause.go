@@ -33,7 +33,7 @@ func (s *Server) notifyLocked() {
 }
 
 // waitFor returns when done holds, which it checks under the lock after every state change, or when ctx ends.
-func (s *Server) waitFor(ctx context.Context, counted bool, done func() bool) {
+func (s *Server) waitFor(ctx context.Context, waits *int, done func() bool) {
 	for first := true; ; first = false {
 		s.mu.Lock()
 		if done() {
@@ -44,8 +44,8 @@ func (s *Server) waitFor(ctx context.Context, counted bool, done func() bool) {
 			s.changed = make(chan struct{})
 		}
 		ch := s.changed
-		if counted && first {
-			s.drainWaits++
+		if waits != nil && first {
+			*waits++
 		}
 		s.mu.Unlock()
 		select {
@@ -63,9 +63,15 @@ func (s *Server) register(l net.Listener) {
 	if a, ok := l.(interface{ SetDeadline(time.Time) error }); ok {
 		s.acceptor = a
 		if s.paused {
-			_ = a.SetDeadline(past)
+			s.stopAcceptLocked()
 		}
 	}
+}
+
+// stopAcceptLocked ends the accept by an expired deadline, and records whether the listener took it: a loop that goes on
+// never parks, so nothing may wait for that.
+func (s *Server) stopAcceptLocked() {
+	s.stopping = s.acceptor != nil && s.acceptor.SetDeadline(past) == nil
 }
 
 // parked reports whether the accept loop goes on after its accept ended with an expired deadline. It waits while the
@@ -94,7 +100,10 @@ func (s *Server) parked(ctx context.Context) bool {
 // closes. A request that a handler reads after that point is not executed: its connection closes, and a client that
 // cannot tell whether the request ran gets AnswerLost, as it does when any process ends. A connection that the
 // listener holds and that nobody accepted stays queued, so a process that serves a duplicate of the listener answers
-// it. Park tells when the accept loop has stopped. Resume undoes Pause for what is still open.
+// it. No connection closes before the accept loop has stopped, so a client that dials after its connection closed
+// reaches that queue: a request that is repeated on a new connection loses one connection to a pause at most. A listener
+// that takes no deadline does not stop, and has no such rule. Park tells when the accept loop has stopped. Resume undoes
+// Pause for what is still open.
 func (s *Server) Pause() { _ = s.PauseContext(context.Background()) }
 
 // PauseContext is Pause that stops its sweep of the connections when ctx ends. The server then stays paused, and Resume
@@ -109,9 +118,7 @@ func (s *Server) PauseContext(ctx context.Context) error {
 		return nil
 	}
 	s.paused, s.resume = true, make(chan struct{})
-	if s.acceptor != nil {
-		_ = s.acceptor.SetDeadline(past)
-	}
+	s.stopAcceptLocked()
 	for c := range s.conns {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -142,7 +149,7 @@ func (s *Server) Resume() {
 // Park returns when the accept loop has parked or Serve has ended, or an error when ctx ends first. After it returns
 // with Pause in effect, the loop accepts no more connections, so a connection that the listener still queues stays there.
 func (s *Server) Park(ctx context.Context) error {
-	s.waitFor(ctx, false, s.parkedLocked)
+	s.waitFor(ctx, nil, s.parkedLocked)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.parkedLocked() {
@@ -151,10 +158,17 @@ func (s *Server) Park(ctx context.Context) error {
 	return nil
 }
 
+// waitParked holds the close of a connection of a paused server until the accept loop has parked. The loop can be past
+// the check of its deadline when Pause sets it, and then accepts one more connection, which gets no answer either. A
+// client whose connection closed before that could lose its only retry to the same pause.
+func (s *Server) waitParked(ctx context.Context) {
+	s.waitFor(ctx, &s.closeWaits, func() bool { return !s.stopping || s.parkedLocked() })
+}
+
 func (s *Server) parkedLocked() bool { return !s.paused || !s.serving || s.parkedNow }
 
 // Drain returns when no connection is open, or when ctx ends. After Pause it first waits until the accept loop has
 // parked or has ended, so that a connection that the loop was accepting is registered before the count is read.
 func (s *Server) Drain(ctx context.Context) {
-	s.waitFor(ctx, true, func() bool { return s.parkedLocked() && len(s.conns) == 0 })
+	s.waitFor(ctx, &s.drainWaits, func() bool { return s.parkedLocked() && len(s.conns) == 0 })
 }
