@@ -279,13 +279,23 @@ Do these steps for each repository that has or had a home on another server. Her
    Then compare all refs of the home with the list, by name and by commit; an annotated tag has the ID of the tag, not the one of its commit. A commit that no clone and no server has is lost: ask a developer.
 6. Set the protected and the fixed refs of the home as in the lists of step 4, and then the guards of this server.
 7. Put right what else went back at the restored server, whichever one it is. **A key or a user token that was revoked after the backup is valid again: revoke it again** (`GET /v1/keys`, `GET /v1/tokens`). A key can have the repositories of before. The protected refs, the fixed refs and, at this server, the guards (`motte repo guards`) are the ones of the backup: set the ones that must hold now. When you do not know what changed after the backup, ask a developer.
-8. **The last check, on every path: read all refs through this server** (`GET /v1/vcs/refs`) while both servers are still closed. An error names one guarded ref that is not at the commit that this server accepted last, and both commits. A ref that is gone gives no error, so look for each guarded ref in the answer too. Compare the commits:
+8. **The last check, on every path: read all refs through this server** (`GET /v1/vcs/refs`) while both servers are still closed. An error names one guarded ref that is not at the commit that this server accepted last, and both commits. Compare them:
 
    - You know that people meant this change: run the `motte repo accept` command of the message.
    - The commit at the home is wrong: go back to step 3.
    - **You cannot tell: do not accept. Keep both servers closed and ask a developer.** An accepted wrong tag looks like a right one to everybody.
 
-   Read again until no error comes. Each other error goes to a developer. Then take a new backup of both servers.
+   Read again until no error comes. Each other error goes to a developer.
+
+   **A guarded ref that is gone gives no error**: it is only missing in the answer, and `motte repo state` does not compare refs. So ask the database of this server for the guarded refs that it accepted, and look for each name in the answer:
+
+   ```sql
+   SELECT name, commit_sha FROM home_refs WHERE repo = 'native:PATH' ORDER BY name;
+   ```
+
+   When people deleted a missing one on purpose, run `motte repo accept --from COMMIT_SHA --gone -- PATH NAME`. When it was lost, go back to step 3. When you cannot tell, keep both servers closed and ask a developer.
+
+   Then take a new backup of both servers.
 9. **Restart the clients that keep a generation of a ref, before you let people in.** The restored server gives the numbers after the backup a second time, so an old number can match a new commit and replace it. Then let people in, and tell them to run `jj motte fetch` before they push.
 
 ### A home that does not come back
