@@ -141,8 +141,23 @@ func (g *gate) wait(i int) {
 }
 
 type fake struct {
-	db   *sql.DB
-	gate atomic.Pointer[gate]
+	db       *sql.DB
+	gate     atomic.Pointer[gate]
+	prepared sync.Map
+}
+
+// prepare returns the one prepared statement of a text, because under the race detector the parse of a statement costs
+// more than its run. It returns nil for a text that SQLite refuses, whose error belongs to the turn of the statement.
+func (f *fake) prepare(ctx context.Context, text string) *sql.Stmt {
+	if st, ok := f.prepared.Load(text); ok {
+		return st.(*sql.Stmt)
+	}
+	st, err := f.db.PrepareContext(ctx, text)
+	if err != nil {
+		return nil
+	}
+	f.prepared.Store(text, st)
+	return st
 }
 
 func (f *fake) auth(next http.Handler) http.Handler {
@@ -198,6 +213,10 @@ func (f *fake) batch(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("Worker exceeded memory limit: request binds %d bytes of blobs and %d bytes in all", blobs, bound)})
 		return
 	}
+	prepared := make([]*sql.Stmt, len(in.Statements))
+	for i, s := range in.Statements {
+		prepared[i] = f.prepare(r.Context(), s.SQL)
+	}
 	tx, err := f.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		reply(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -206,7 +225,11 @@ func (f *fake) batch(w http.ResponseWriter, r *http.Request) {
 	results := make([]result, 0, len(in.Statements))
 	for i, s := range in.Statements {
 		g.wait(i)
-		res, err := run(r.Context(), tx, s)
+		var db execer = text{tx, s.SQL}
+		if prepared[i] != nil {
+			db = tx.StmtContext(r.Context(), prepared[i])
+		}
+		res, err := run(r.Context(), db, s)
 		if err != nil {
 			_ = tx.Rollback()
 			reply(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -227,7 +250,11 @@ func (f *fake) query(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	res, err := run(r.Context(), f.db, s)
+	var db execer = text{f.db, s.SQL}
+	if st := f.prepare(r.Context(), s.SQL); st != nil {
+		db = st
+	}
+	res, err := run(r.Context(), db, s)
 	if err != nil {
 		reply(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -241,8 +268,24 @@ type result struct {
 }
 
 type execer interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	ExecContext(context.Context, ...any) (sql.Result, error)
+	QueryContext(context.Context, ...any) (*sql.Rows, error)
+}
+
+type text struct {
+	db interface {
+		ExecContext(context.Context, string, ...any) (sql.Result, error)
+		QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	}
+	sql string
+}
+
+func (t text) ExecContext(ctx context.Context, args ...any) (sql.Result, error) {
+	return t.db.ExecContext(ctx, t.sql, args...)
+}
+
+func (t text) QueryContext(ctx context.Context, args ...any) (*sql.Rows, error) {
+	return t.db.QueryContext(ctx, t.sql, args...)
 }
 
 func run(ctx context.Context, db execer, s statement) (result, error) {
@@ -268,14 +311,14 @@ func run(ctx context.Context, db execer, s statement) (result, error) {
 	}
 	head := strings.ToUpper(strings.TrimSpace(s.SQL))
 	if !strings.HasPrefix(head, "SELECT") && !strings.Contains(head, "RETURNING") {
-		res, err := db.ExecContext(ctx, s.SQL, args...)
+		res, err := db.ExecContext(ctx, args...)
 		if err != nil {
 			return result{}, err
 		}
 		n, err := res.RowsAffected()
 		return result{Rows: [][]any{}, Changes: n}, err
 	}
-	rows, err := db.QueryContext(ctx, s.SQL, args...)
+	rows, err := db.QueryContext(ctx, args...)
 	if err != nil {
 		return result{}, err
 	}
