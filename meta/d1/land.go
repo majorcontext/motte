@@ -75,16 +75,17 @@ func checkUnit(op string, stmts []Stmt, results []meta.LandDone) error {
 }
 
 func (s *Store) EnqueueLand(ctx context.Context, r meta.LandRequest, now time.Time) (meta.LandItem, error) {
+	at := micros()
 	res, err := s.write(ctx, "enqueue land", Q(`
-		INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at, actor) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE `+sqlcore.OwnsRefs("?1")+`
+		INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at, actor) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE `+sqlcore.OwnsRefs("?1")+` AND (`+sqlcore.NotHeld("?1", "?10")+` OR EXISTS (SELECT 1 FROM land_queue WHERE repo = ?1 AND id = ?2))
 		ON CONFLICT (repo, id) DO UPDATE SET id = land_queue.id
-		RETURNING `+landColumns, r.Repo, r.ID, r.Ref, r.Base, r.Head, r.Kind, r.ExpectTree, now.UnixMicro(), meta.EncodeActor(r.Actor)))
+		RETURNING `+landColumns, r.Repo, r.ID, r.Ref, r.Base, r.Head, r.Kind, r.ExpectTree, now.UnixMicro(), meta.EncodeActor(r.Actor), at))
 	if err != nil {
 		return meta.LandItem{}, err
 	}
 	item := meta.LandItem{LandRequest: meta.LandRequest{ID: r.ID, Repo: r.Repo}}
 	if len(res[0].Rows) == 0 {
-		return meta.LandItem{}, s.refsLostOr(ctx, r.Repo, "", func() error { return errors.New("d1: enqueue land: no row returned") })
+		return meta.LandItem{}, s.refsLostOr(ctx, r.Repo, "", at, func() error { return errors.New("d1: enqueue land: no row returned") })
 	}
 	if err := scanLand(res[0].Rows[0], &item); err != nil {
 		return meta.LandItem{}, fmt.Errorf("d1: enqueue land: %w", err)

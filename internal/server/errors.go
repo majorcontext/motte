@@ -84,6 +84,9 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, store.ErrBusy):
 		w.Header().Set("Retry-After", retryAfterBusy)
 		s.writeError(w, api.CodeBusy, "the repository has too many writes at once; try again", nil)
+	case errors.Is(err, meta.ErrMoving):
+		w.Header().Set("Retry-After", retryAfterBusy)
+		s.writeError(w, api.CodeBusy, movingMessage, nil)
 	case errors.Is(err, errIDDeleted):
 		s.writeError(w, api.CodeRepoDeleted, "the repository id was used by a repository that is deleted", nil)
 	case errors.Is(err, errRepoDiffers):
@@ -156,6 +159,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeInternal, "internal error", nil)
 	}
 }
+
+const movingMessage = "the repository is moving to another home and takes no ref write for up to a minute; try again"
 
 const fixedMessage = "the ref is fixed: it can be created, and never moved or deleted"
 

@@ -79,7 +79,8 @@ calibrate 0.037
 # The fixed ref tests start three more: one for the grants, and the land on SQLite and on PostgreSQL.
 # The claim that names a creator starts one server.
 # The small commit of heads alone starts one server on each SQL backend: 2 servers and 1 schema.
-count internal/server servers 218
+# The test of the hold of a move starts one server.
+count internal/server servers 219
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
@@ -131,7 +132,8 @@ count cmd/motte-vfsd processes 1
 # Four cases of the conformance suite cover the guards and the accepted commits of a repository with a home elsewhere: 4 more.
 # Two cases of the conformance suite cover the fixed refs: each write, and the race of a move with the list.
 # One case of the conformance suite covers the names of people at a home.
-count meta/d1 servers 89
+# Five cases of the conformance suite cover the move of a repository to a home, and one test covers a ref list that is too long for it.
+count meta/d1 servers 95
 # TestRealProxy starts one wrangler process for each of its two cases when MOTTE_D1_WRANGLER=1; CI does not set it.
 count meta/d1 processes 2
 # One schema for each conformance case, with the 8 position conformance cases, the paged listing of pending lands, and the search manifest swap and its race against a collector.
@@ -145,7 +147,8 @@ count meta/d1 processes 2
 # Two cases of the conformance suite cover the fixed refs, and the test of a list that waits for an open move uses one schema: 3 more.
 # One case of the conformance suite covers the names of people at a home: 1 more.
 # The small conformance case of a commit with no items uses one schema.
-count internal/meta/postgres schemas 114
+# Five cases of the conformance suite cover the move of a repository to a home, and one test covers a write that commits after a higher generation.
+count internal/meta/postgres schemas 120
 count internal/meta/postgres processes 1
 # The durability test of a small commit starts a PostgreSQL cluster with fsync on of its own, because the cluster of pgtest turns fsync off: initdb, the first postgres and the postgres that it starts again after a kill -9: 3 processes.
 count internal/meta/postgres/durable processes 3

@@ -272,3 +272,40 @@ func checkLargeLands(t *testing.T, s meta.Store) {
 		t.Fatalf("land of 1100 rows = %v, want a refusal that names the statements", err)
 	}
 }
+
+// TestAHoldRefusesARefListThatNoSwitchCanBind covers a move that would copy a repository and then never switch it: D1
+// binds at most 2,000,000 bytes in one value.
+func TestAHoldRefusesARefListThatNoSwitchCanBind(t *testing.T) {
+	t.Parallel()
+	url := d1test.Start(t)
+	s, err := d1.Open(t.Context(), url, d1test.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const repo = "native:many"
+	commit := strings.Repeat("a", 40)
+	_, move := s.StartMove(t.Context(), repo, "east")
+	if err := s.CreateRepo(t.Context(), meta.Repo{Path: "many", Name: "m", Owner: "o1"}, repo, commit); err != nil || !errors.Is(move, meta.ErrNotFound) {
+		t.Fatal(err, move)
+	}
+	fill := func(from, to int) {
+		if _, err := d1.NewClient(url, d1test.Token).Query(t.Context(), d1.Q(`WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+			INSERT INTO refs (repo, name, commit_sha, generation, updated_at) SELECT ?3, printf('%0200d', i), ?4, 1000 + i, 0 FROM n`, from, to, repo, commit)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fill(1, 3900)
+	if _, err := s.StartMove(t.Context(), repo, "east"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.HoldMove(t.Context(), repo, "run", time.Hour); err != nil {
+		t.Errorf("a hold of 3,901 refs = %v", err)
+	}
+	fill(3901, 4000)
+	if err := s.HoldMove(t.Context(), repo, "run", time.Hour); !errors.Is(err, meta.ErrTooManyRefs) {
+		t.Errorf("a hold of 4,001 refs = %v, want ErrTooManyRefs", err)
+	}
+	if err := s.HoldMove(t.Context(), repo, "run", 0); err != nil {
+		t.Errorf("the end of the hold = %v", err)
+	}
+}

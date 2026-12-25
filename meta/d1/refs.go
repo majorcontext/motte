@@ -59,8 +59,12 @@ var (
 	mergeWriter = writer{fence: sqlcore.OwnsRefs("?3"), kind: meta.WriterMerge}
 )
 
-// moves is the condition of a write that moves or deletes the ref ?4 of the repo ?3.
-func (w writer) moves() string { return w.fence + ` AND ` + sqlcore.NotFixed("?3", "?4") }
+// creates is the condition of a write of a ref of the repo ?3 at the time in the parameter now, and moves of one that
+// moves or deletes the ref ?4.
+func (w writer) creates(now string) string { return w.fence + ` AND ` + sqlcore.NotHeld("?3", now) }
+func (w writer) moves(now string) string {
+	return w.creates(now) + ` AND ` + sqlcore.NotFixed("?3", "?4")
+}
 
 func (w writer) as(kind string) writer {
 	w.kind = kind
@@ -94,30 +98,31 @@ const insertEvent = `INSERT INTO events (partition, seq, repo, ref, old_commit, 
 // effect of it. The last statement returns the generation when it changed the ref.
 func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
 	part := meta.Partition(repo, name)
-	args := []any{ws, epoch, repo, name, sha, expect, micros(), w.kind, part}
+	now := micros()
+	args := []any{ws, epoch, repo, name, sha, expect, now, w.kind, part}
 	stmts := []Stmt{Q(sqlcore.BumpGeneration)}
 	if expect == 0 {
 		stmts = append(stmts, Q(insertEvent+`
 			SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, '', ?5, `+sqlcore.NextGeneration+`, ?8, ?7
-			WHERE `+w.fence+` AND NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4)`, args...))
+			WHERE `+w.creates("?7")+` AND NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4)`, args...))
 		if actor != nil {
-			stmts = append(stmts, refAuditStmt(part, args[6], meta.SwapAudit(repo, name, expect, *actor)))
+			stmts = append(stmts, refAuditStmt(part, now, meta.SwapAudit(repo, name, expect, *actor)))
 		}
 		stmts = append(stmts, Q(sqlcore.BumpSeq, part),
 			Q(`INSERT INTO refs (repo, name, commit_sha, generation, updated_at)
-				SELECT ?3, ?4, ?5, `+sqlcore.NextGeneration+`, ?7 WHERE `+w.fence+`
+				SELECT ?3, ?4, ?5, `+sqlcore.NextGeneration+`, ?7 WHERE `+w.creates("?7")+`
 				ON CONFLICT (repo, name) DO NOTHING
 				RETURNING generation`, args...))
 	} else {
 		stmts = append(stmts, Q(insertEvent+`
 			SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, commit_sha, ?5, `+sqlcore.NextGeneration+`, ?8, ?7
-			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves(), args...))
+			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves("?7"), args...))
 		if actor != nil {
-			stmts = append(stmts, refAuditStmt(part, args[6], meta.SwapAudit(repo, name, expect, *actor)))
+			stmts = append(stmts, refAuditStmt(part, now, meta.SwapAudit(repo, name, expect, *actor)))
 		}
 		stmts = append(stmts, Q(sqlcore.BumpSeq, part),
 			Q(`UPDATE refs SET commit_sha = ?5, generation = `+sqlcore.NextGeneration+`, updated_at = ?7
-				WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves()+`
+				WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves("?7")+`
 				RETURNING generation`, args...))
 	}
 	stmts = append(stmts[:len(stmts)-1:len(stmts)-1], append(positionStmts(part, repo, name, sha, num), stmts[len(stmts)-1])...)
@@ -131,33 +136,34 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, err
 	}
-	return meta.Ref{}, s.refsLostOr(ctx, repo, sqlcore.MovedRef(expect == 0, name), func() error {
+	return meta.Ref{}, s.refsLostOr(ctx, repo, sqlcore.MovedRef(expect == 0, name), now, func() error {
 		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
 	})
 }
 
 func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, actor *meta.Actor) error {
 	part := meta.Partition(repo, name)
-	args := []any{ws, epoch, repo, name, expect, micros(), w.kind, part}
-	exists := `EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND ` + w.moves() + `)`
+	now := micros()
+	args := []any{ws, epoch, repo, name, expect, now, w.kind, part}
+	exists := `EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND ` + w.moves("?6") + `)`
 	stmts := append([]Stmt{
 		Q(insertEvent+`
 			SELECT ?8, `+sqlcore.NextSeq("?8")+`, ?3, ?4, commit_sha, '', ?5, ?7, ?6
-			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves(), args...),
+			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves("?6"), args...),
 	}, dropLandMeta(`repo = ?3 AND ref = ?4 AND `+exists, args...)...)
 	bump := Q(sqlcore.BumpSeq, part)
 	if actor != nil {
-		stmts = append(stmts[:1], append([]Stmt{refAuditStmt(part, args[5], meta.DeleteAudit(repo, name, *actor)), bump}, stmts[1:]...)...)
+		stmts = append(stmts[:1], append([]Stmt{refAuditStmt(part, now, meta.DeleteAudit(repo, name, *actor)), bump}, stmts[1:]...)...)
 	} else {
 		stmts = append(stmts[:1], append([]Stmt{bump}, stmts[1:]...)...)
 	}
-	stmts = append(stmts, Q(`DELETE FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves(), args...))
+	stmts = append(stmts, Q(`DELETE FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves("?6"), args...))
 	res, err := s.write(ctx, "delete ref", stmts...)
 	if err != nil {
 		return err
 	}
 	if res[len(res)-1].Changes == 0 {
-		return s.refsLostOr(ctx, repo, name, func() error {
+		return s.refsLostOr(ctx, repo, name, now, func() error {
 			return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
 		})
 	}
@@ -183,10 +189,11 @@ func (s *Store) UpdateRef(ctx context.Context, repo, name, old, new, kind string
 
 func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
 	part := meta.Partition(repo, name)
-	args := []any{repo, name, old, new, micros(), kind, part}
+	now := micros()
+	args := []any{repo, name, old, new, now, kind, part}
 	seq := sqlcore.NextSeq("?7")
-	alive := sqlcore.OwnsRefs("?1")
-	moves := sqlcore.MovesRef("?1", "?2")
+	alive := sqlcore.OwnsRefs("?1") + ` AND ` + sqlcore.NotHeld("?1", "?5")
+	moves := sqlcore.MovesRef("?1", "?2") + ` AND ` + sqlcore.NotHeld("?1", "?5")
 	var event, write string
 	switch {
 	case new == "":
@@ -203,7 +210,7 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 	}
 	stmts := []Stmt{Q(sqlcore.BumpGeneration), Q(event, args...)}
 	if actor != nil {
-		stmts = append(stmts, refAuditStmt(part, args[4], meta.RefAudit(repo, name, old, new, *actor)))
+		stmts = append(stmts, refAuditStmt(part, now, meta.RefAudit(repo, name, old, new, *actor)))
 	}
 	stmts = append(stmts, Q(sqlcore.BumpSeq, part))
 	if new == "" {
@@ -223,7 +230,7 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, err
 	}
-	return meta.Ref{}, s.refsLostOr(ctx, repo, sqlcore.MovedRef(old == "", name), func() error { return sqlcore.RefConflict(ctx, s.probe(), repo, name) })
+	return meta.Ref{}, s.refsLostOr(ctx, repo, sqlcore.MovedRef(old == "", name), now, func() error { return sqlcore.RefConflict(ctx, s.probe(), repo, name) })
 }
 
 // refAuditStmt stores the audit entry of a ref write, only when the event insert just before it changed a row.

@@ -16,13 +16,14 @@ import (
 func (s *Store) EnqueueLand(ctx context.Context, r meta.LandRequest, now time.Time) (meta.LandItem, error) {
 	item := meta.LandItem{LandRequest: meta.LandRequest{ID: r.ID, Repo: r.Repo}}
 	var state string
+	at := micros()
 	err := s.db.QueryRowContext(ctx, `
-		INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at, actor) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE `+sqlcore.OwnsRefs("?1")+`
+		INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at, actor) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE `+sqlcore.OwnsRefs("?1")+` AND (`+sqlcore.NotHeld("?1", "?10")+` OR EXISTS (SELECT 1 FROM land_queue WHERE repo = ?1 AND id = ?2))
 		ON CONFLICT (repo, id) DO UPDATE SET id = land_queue.id
-		RETURNING seq, ref, base, head, kind, expect_tree, state, result, COALESCE(generation, 0), acked`, r.Repo, r.ID, r.Ref, r.Base, r.Head, r.Kind, r.ExpectTree, now.UnixMicro(), meta.EncodeActor(r.Actor)).
+		RETURNING seq, ref, base, head, kind, expect_tree, state, result, COALESCE(generation, 0), acked`, r.Repo, r.ID, r.Ref, r.Base, r.Head, r.Kind, r.ExpectTree, now.UnixMicro(), meta.EncodeActor(r.Actor), at).
 		Scan(&item.Seq, &item.Ref, &item.Base, &item.Head, &item.Kind, &item.ExpectTree, &state, &item.Result, &item.Generation, &item.Acked)
 	if errors.Is(err, sql.ErrNoRows) {
-		return meta.LandItem{}, s.refsLostOr(ctx, r.Repo, "", func() error { return errors.New("sqlite: enqueue land: no row returned") })
+		return meta.LandItem{}, s.refsLostOr(ctx, r.Repo, "", at, func() error { return errors.New("sqlite: enqueue land: no row returned") })
 	}
 	if err != nil {
 		return meta.LandItem{}, fmt.Errorf("sqlite: enqueue land: %w", err)

@@ -63,7 +63,13 @@ func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit st
 	if r.Home != "" {
 		return s.createHomed(ctx, r, repoText)
 	}
-	wrote, err := s.withEventLocked(ctx, repoText, r.Path, "", meta.Partition(repoText, "main"), func(tx pgx.Tx, seq int64) (bool, error) {
+	fence := func(tx pgx.Tx) error {
+		if err := lockRepoIdentity(ctx, tx, r.Path, false); err != nil {
+			return err
+		}
+		return s.fence(ctx, tx, repoText)
+	}
+	wrote, err := s.withEventBy(ctx, fence, meta.Partition(repoText, "main"), func(tx pgx.Tx, seq int64) (bool, error) {
 		tag, err := tx.Exec(ctx, `
 			WITH created AS (
 				INSERT INTO repos (path, name, owner) VALUES ($1, $2, $3) ON CONFLICT (path) DO NOTHING RETURNING path),
@@ -497,25 +503,17 @@ func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect in
 // lock while it waits for it. The
 // transaction commits only when fn reports a write, so a failed condition leaves no gap.
 func (s *Store) withEvent(ctx context.Context, repo, moves string, partition int, fn func(tx pgx.Tx, seq int64) (bool, error)) (bool, error) {
-	return s.withEventLocked(ctx, repo, "", moves, partition, fn)
+	return s.withEventBy(ctx, func(tx pgx.Tx) error { return s.fenceMove(ctx, tx, repo, moves) }, partition, fn)
 }
 
-// withEventLocked is withEvent, except that a create gives its path: it first takes the identity lock of the path, and
-// it does not check the home, because a path that a repository with a home has is ErrExists.
-func (s *Store) withEventLocked(ctx context.Context, repo, path, moves string, partition int, fn func(tx pgx.Tx, seq int64) (bool, error)) (bool, error) {
+// withEventBy is withEvent with a fence of the caller.
+func (s *Store) withEventBy(ctx context.Context, fence func(tx pgx.Tx) error, partition int, fn func(tx pgx.Tx, seq int64) (bool, error)) (bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
-	fence := func(ctx context.Context, tx pgx.Tx, repo string) error { return s.fenceMove(ctx, tx, repo, moves) }
-	if path != "" {
-		fence = s.fence
-		if err := lockRepoIdentity(ctx, tx, path, false); err != nil {
-			return false, err
-		}
-	}
-	if err := fence(ctx, tx, repo); err != nil {
+	if err := fence(tx); err != nil {
 		return false, err
 	}
 	var seq int64

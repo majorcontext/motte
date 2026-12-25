@@ -121,10 +121,17 @@ func (s *Store) refsRefused(ctx context.Context, repo, moves string) error {
 	return nil
 }
 
-// refsLostOr is lostOr for a write with the condition OwnsRefs.
-func (s *Store) refsLostOr(ctx context.Context, repo, moves string, lost func() error) error {
+// refsLostOr is lostOr for a write at the time now with the conditions OwnsRefs and NotHeld.
+func (s *Store) refsLostOr(ctx context.Context, repo, moves string, now int64, lost func() error) error {
 	if err := s.refsRefused(ctx, repo, moves); err != nil {
 		return err
+	}
+	var held bool
+	if err := s.readOne(ctx, "read move", []any{&held}, sqlcore.Held, repo, now); err != nil {
+		return err
+	}
+	if held {
+		return meta.ErrMoving
 	}
 	return lost()
 }

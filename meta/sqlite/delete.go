@@ -122,6 +122,7 @@ var purgePages = []string{
 	`DELETE FROM events WHERE (partition, seq) IN (SELECT partition, seq FROM events WHERE repo = ?1 ORDER BY partition, seq LIMIT ?2)`,
 	`DELETE FROM protected_refs WHERE repo = ?1`,
 	`DELETE FROM history_marks WHERE repo = ?1`,
+	`DELETE FROM repo_moves WHERE repo = ?1`,
 	`DELETE FROM home_refs WHERE (repo, name) IN (SELECT repo, name FROM home_refs WHERE repo = ?1 ORDER BY name LIMIT ?2)`,
 	`DELETE FROM land_queue WHERE seq IN (SELECT seq FROM land_queue WHERE repo = ?1 ORDER BY id LIMIT ?2)`,
 	`DELETE FROM land_leases WHERE (repo, ref) IN (SELECT repo, ref FROM land_leases WHERE repo = ?1 ORDER BY ref LIMIT ?2)`,
@@ -245,10 +246,17 @@ func (s *Store) refsRefused(ctx context.Context, repo, moves string) error {
 	return nil
 }
 
-// refsLostOr is lostOr for a write with the condition OwnsRefs.
-func (s *Store) refsLostOr(ctx context.Context, repo, moves string, lost func() error) error {
+// refsLostOr is lostOr for a write at the time now with the conditions OwnsRefs and NotHeld.
+func (s *Store) refsLostOr(ctx context.Context, repo, moves string, now int64, lost func() error) error {
 	if err := s.refsRefused(ctx, repo, moves); err != nil {
 		return err
+	}
+	var held bool
+	if err := s.db.QueryRowContext(ctx, sqlcore.Held, repo, now).Scan(&held); err != nil {
+		return fmt.Errorf("sqlite: read move: %w", err)
+	}
+	if held {
+		return meta.ErrMoving
 	}
 	return lost()
 }

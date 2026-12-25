@@ -562,8 +562,12 @@ var (
 	mergeWriter = writer{fence: sqlcore.OwnsRefs("?3"), kind: meta.WriterMerge}
 )
 
-// moves is the condition of a write that moves or deletes the ref ?4 of the repo ?3.
-func (w writer) moves() string { return w.fence + ` AND ` + sqlcore.NotFixed("?3", "?4") }
+// creates is the condition of a write of a ref of the repo ?3 at the time in the parameter now, and moves of one that
+// moves or deletes the ref ?4.
+func (w writer) creates(now string) string { return w.fence + ` AND ` + sqlcore.NotHeld("?3", now) }
+func (w writer) moves(now string) string {
+	return w.creates(now) + ` AND ` + sqlcore.NotFixed("?3", "?4")
+}
 
 func (w writer) as(kind string) writer {
 	w.kind = kind
@@ -591,8 +595,8 @@ func (s *Store) MergeDeleteRef(ctx context.Context, repo, name string, expect in
 // a ref write that changes no row rolls the transaction back, and the event with it.
 func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
 	var generation int64
+	now := micros()
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		now := micros()
 		args := []any{ws, int64(epoch), repo, name, sha, expect, now, w.kind, meta.Partition(repo, name)}
 		if _, err := tx.ExecContext(ctx, sqlcore.BumpGeneration); err != nil {
 			return err
@@ -601,7 +605,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at)
 				SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, '', ?5, `+sqlcore.NextGeneration+`, ?8, ?7
-				WHERE `+w.fence+` AND NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4)`, args...); err != nil {
+				WHERE `+w.creates("?7")+` AND NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4)`, args...); err != nil {
 				return err
 			}
 			if actor != nil {
@@ -614,7 +618,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 			}
 			if err := tx.QueryRowContext(ctx, `
 				INSERT INTO refs (repo, name, commit_sha, generation, updated_at)
-				SELECT ?3, ?4, ?5, `+sqlcore.NextGeneration+`, ?7 WHERE `+w.fence+`
+				SELECT ?3, ?4, ?5, `+sqlcore.NextGeneration+`, ?7 WHERE `+w.creates("?7")+`
 				ON CONFLICT (repo, name) DO NOTHING
 				RETURNING generation`, args...).Scan(&generation); err != nil {
 				return err
@@ -624,7 +628,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at)
 			SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, commit_sha, ?5, `+sqlcore.NextGeneration+`, ?8, ?7
-			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves(), args...); err != nil {
+			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves("?7"), args...); err != nil {
 			return err
 		}
 		if actor != nil {
@@ -637,7 +641,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 		}
 		if err := tx.QueryRowContext(ctx, `
 			UPDATE refs SET commit_sha = ?5, generation = `+sqlcore.NextGeneration+`, updated_at = ?7
-			WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves()+`
+			WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves("?7")+`
 			RETURNING generation`, args...).Scan(&generation); err != nil {
 			return err
 		}
@@ -649,29 +653,30 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, fmt.Errorf("sqlite: swap ref: %w", err)
 	}
-	return meta.Ref{}, s.refsLostOr(ctx, repo, sqlcore.MovedRef(expect == 0, name), func() error {
+	return meta.Ref{}, s.refsLostOr(ctx, repo, sqlcore.MovedRef(expect == 0, name), now, func() error {
 		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
 	})
 }
 
 func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, actor *meta.Actor) error {
+	now := micros()
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		args := []any{ws, int64(epoch), repo, name, expect, micros(), w.kind, meta.Partition(repo, name)}
+		args := []any{ws, int64(epoch), repo, name, expect, now, w.kind, meta.Partition(repo, name)}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at)
 			SELECT ?8, `+sqlcore.NextSeq("?8")+`, ?3, ?4, commit_sha, '', ?5, ?7, ?6
-			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves(), args...); err != nil {
+			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves("?6"), args...); err != nil {
 			return err
 		}
 		if actor != nil {
-			if err := refAudit(ctx, tx, meta.Partition(repo, name), args[5].(int64), meta.DeleteAudit(repo, name, *actor)); err != nil {
+			if err := refAudit(ctx, tx, meta.Partition(repo, name), now, meta.DeleteAudit(repo, name, *actor)); err != nil {
 				return err
 			}
 		}
 		if _, err := tx.ExecContext(ctx, sqlcore.BumpSeq, args[7]); err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves(), ws, int64(epoch), repo, name, expect)
+		res, err := tx.ExecContext(ctx, `DELETE FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves("?6"), args[:6]...)
 		if err != nil {
 			return err
 		}
@@ -689,7 +694,7 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 	if !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("sqlite: delete ref: %w", err)
 	}
-	return s.refsLostOr(ctx, repo, name, func() error {
+	return s.refsLostOr(ctx, repo, name, now, func() error {
 		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
 	})
 }
@@ -698,16 +703,17 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 // the write and runs first, as in swapRef.
 func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kind string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
 	var generation int64
+	now := micros()
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		part := meta.Partition(repo, name)
-		args := []any{repo, name, old, new, micros(), kind, part}
+		args := []any{repo, name, old, new, now, kind, part}
 		if _, err := tx.ExecContext(ctx, sqlcore.BumpGeneration); err != nil {
 			return err
 		}
 		const insert = `INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at) `
 		seq := sqlcore.NextSeq("?7")
-		alive := sqlcore.OwnsRefs("?1")
-		moves := sqlcore.MovesRef("?1", "?2")
+		alive := sqlcore.OwnsRefs("?1") + ` AND ` + sqlcore.NotHeld("?1", "?5")
+		moves := sqlcore.MovesRef("?1", "?2") + ` AND ` + sqlcore.NotHeld("?1", "?5")
 		var event, write string
 		switch {
 		case new == "":
@@ -726,7 +732,7 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 			return err
 		}
 		if actor != nil {
-			if err := refAudit(ctx, tx, part, args[4].(int64), meta.RefAudit(repo, name, old, new, *actor)); err != nil {
+			if err := refAudit(ctx, tx, part, now, meta.RefAudit(repo, name, old, new, *actor)); err != nil {
 				return err
 			}
 		}
@@ -747,7 +753,7 @@ func (s *Store) UpdateRefNumbered(ctx context.Context, repo, name, old, new, kin
 	if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Ref{}, fmt.Errorf("sqlite: update ref: %w", err)
 	}
-	return meta.Ref{}, s.refsLostOr(ctx, repo, sqlcore.MovedRef(old == "", name), func() error { return sqlcore.RefConflict(ctx, s.probe(), repo, name) })
+	return meta.Ref{}, s.refsLostOr(ctx, repo, sqlcore.MovedRef(old == "", name), now, func() error { return sqlcore.RefConflict(ctx, s.probe(), repo, name) })
 }
 
 func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo string, l meta.Layer) (meta.Layer, error) {

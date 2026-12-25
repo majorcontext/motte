@@ -83,14 +83,14 @@ func (s *Server) ackLand(w http.ResponseWriter, r *http.Request, c call) error {
 	if r.PathValue("repo") != c.claims.Repo {
 		return errForbidden
 	}
-	if err := c.ownsRefs(); err != nil {
-		return err
-	}
 	id := r.PathValue("id")
 	if !landID.MatchString(id) {
 		return errBody
 	}
 	if err := s.index.AckLand(r.Context(), c.claims.Repo, id); err != nil {
+		if errors.Is(err, meta.ErrNotFound) && c.home != "" {
+			return c.ownsRefs()
+		}
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -112,9 +112,6 @@ func (s *Server) land(w http.ResponseWriter, r *http.Request, c call) error {
 	if c.claims.Scope == grant.ScopeMerge && !c.claims.MovesRef(req.Ref) {
 		return errRefNotGranted
 	}
-	if err := c.ownsRefs(); err != nil {
-		return err
-	}
 	var known *meta.LandItem
 	if req.ID == "" {
 		req.ID = typeid.New("land")
@@ -124,6 +121,9 @@ func (s *Server) land(w http.ResponseWriter, r *http.Request, c call) error {
 		return err
 	}
 	if known == nil {
+		if err := c.ownsRefs(); err != nil {
+			return err
+		}
 		if err := s.refProtected(r.Context(), c.claims.Scope, repo, req.Ref); err != nil {
 			return err
 		}

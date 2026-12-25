@@ -7,12 +7,13 @@ import (
 )
 
 var (
-	// SetFixedRefs replaces the fixed patterns ?2 of the repo ?1.
-	SetFixedRefs = `INSERT INTO protected_refs (repo, patterns, fixed) SELECT ?1, '[]', ?2 WHERE ` + OwnsRefs("?1") + `
+	// SetFixedRefs replaces the fixed patterns ?2 of the repo ?1 at the time ?3.
+	SetFixedRefs = `INSERT INTO protected_refs (repo, patterns, fixed) SELECT ?1, '[]', ?2 WHERE ` + OwnsRefs("?1") + ` AND ` + NotHeld("?1", "?3") + `
 		ON CONFLICT (repo) DO UPDATE SET fixed = excluded.fixed`
 
-	// FixedRefsAudit stores the entry of new patterns in the unit of SetFixedRefs. ?1 to ?12 are AuditColumns.
-	FixedRefsAudit = `INSERT INTO audit (` + AuditColumns + `) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE ` + OwnsRefs("?4")
+	// FixedRefsAudit stores the entry of new patterns in the unit of SetFixedRefs. ?1 to ?12 are AuditColumns, and ?13 is
+	// the time of that statement.
+	FixedRefsAudit = `INSERT INTO audit (` + AuditColumns + `) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE ` + OwnsRefs("?4") + ` AND ` + NotHeld("?4", "?13")
 )
 
 // MovesRef holds when the repo that repo names may write its refs and none of its fixed patterns matches the ref that

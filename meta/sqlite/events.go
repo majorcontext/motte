@@ -33,14 +33,15 @@ func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []st
 	if err != nil {
 		return fmt.Errorf("sqlite: set protected refs: %w", err)
 	}
+	now := micros()
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO protected_refs (repo, patterns) SELECT ?1, ?2 WHERE `+sqlcore.OwnsRefs("?1")+`
-		ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns`, repo, string(raw))
+		INSERT INTO protected_refs (repo, patterns) SELECT ?1, ?2 WHERE `+sqlcore.OwnsRefs("?1")+` AND `+sqlcore.NotHeld("?1", "?3")+`
+		ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns`, repo, string(raw), now)
 	if err != nil {
 		return fmt.Errorf("sqlite: set protected refs: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return s.refsLostOr(ctx, repo, "", func() error { return errors.New("sqlite: set protected refs: no row changed") })
+		return s.refsLostOr(ctx, repo, "", now, func() error { return errors.New("sqlite: set protected refs: no row changed") })
 	}
 	return nil
 }
@@ -50,8 +51,9 @@ func (s *Store) SetFixedRefs(ctx context.Context, repo string, patterns []string
 	if err != nil {
 		return fmt.Errorf("sqlite: set fixed refs: %w", err)
 	}
+	now := micros()
 	err = inTx(ctx, s.db, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, sqlcore.SetFixedRefs, repo, string(raw))
+		res, err := tx.ExecContext(ctx, sqlcore.SetFixedRefs, repo, string(raw), now)
 		if err != nil {
 			return err
 		}
@@ -61,7 +63,7 @@ func (s *Store) SetFixedRefs(ctx context.Context, repo string, patterns []string
 		return keyAudit(ctx, tx, e)
 	})
 	if errors.Is(err, meta.ErrNotFound) {
-		return s.refsLostOr(ctx, repo, "", func() error { return errors.New("sqlite: set fixed refs: no row changed") })
+		return s.refsLostOr(ctx, repo, "", now, func() error { return errors.New("sqlite: set fixed refs: no row changed") })
 	}
 	if err != nil {
 		return fmt.Errorf("sqlite: set fixed refs: %w", err)

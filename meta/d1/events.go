@@ -33,14 +33,15 @@ func (s *Store) SetProtectedRefs(ctx context.Context, repo string, patterns []st
 	if err != nil {
 		return fmt.Errorf("d1: set protected refs: %w", err)
 	}
+	now := micros()
 	res, err := s.write(ctx, "set protected refs", Q(`
-		INSERT INTO protected_refs (repo, patterns) SELECT ?1, ?2 WHERE `+sqlcore.OwnsRefs("?1")+`
-		ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns`, repo, string(raw)))
+		INSERT INTO protected_refs (repo, patterns) SELECT ?1, ?2 WHERE `+sqlcore.OwnsRefs("?1")+` AND `+sqlcore.NotHeld("?1", "?3")+`
+		ON CONFLICT (repo) DO UPDATE SET patterns = excluded.patterns`, repo, string(raw), now))
 	if err != nil {
 		return err
 	}
 	if res[0].Changes == 0 {
-		return s.refsLostOr(ctx, repo, "", func() error { return errors.New("d1: set protected refs: no row changed") })
+		return s.refsLostOr(ctx, repo, "", now, func() error { return errors.New("d1: set protected refs: no row changed") })
 	}
 	return nil
 }
@@ -50,12 +51,13 @@ func (s *Store) SetFixedRefs(ctx context.Context, repo string, patterns []string
 	if err != nil {
 		return fmt.Errorf("d1: set fixed refs: %w", err)
 	}
-	res, err := s.write(ctx, "set fixed refs", Q(sqlcore.SetFixedRefs, repo, string(raw)), auditStmt(sqlcore.FixedRefsAudit, e))
+	now := micros()
+	res, err := s.write(ctx, "set fixed refs", Q(sqlcore.SetFixedRefs, repo, string(raw), now), auditStmt(sqlcore.FixedRefsAudit, e, now))
 	if err != nil {
 		return err
 	}
 	if res[0].Changes == 0 {
-		return s.refsLostOr(ctx, repo, "", func() error { return errors.New("d1: set fixed refs: no row changed") })
+		return s.refsLostOr(ctx, repo, "", now, func() error { return errors.New("d1: set fixed refs: no row changed") })
 	}
 	return nil
 }

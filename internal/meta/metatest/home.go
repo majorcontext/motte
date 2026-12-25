@@ -71,6 +71,36 @@ func homedCreate(t *testing.T, s meta.Store) {
 	ok(t, err)
 }
 
+// everyRefWrite holds the writes of the ref main of a native repo, of its lands and of its ref rules. The generation of main is
+// gen, its commit is commitA, and ws1 at epoch 1 is on the repo.
+func everyRefWrite(s meta.Store, repo string, gen int64) map[string]func() error {
+	update := func(old, new string) func() error {
+		return func() error {
+			_, err := s.UpdateRef(ctx, repo, "main", old, new, meta.WriterImport, nil)
+			return err
+		}
+	}
+	return map[string]func() error{
+		"create ref":       func() error { _, err := s.SwapRef(ctx, "ws1", 1, repo, "main", 0, commitA); return err },
+		"swap ref":         func() error { _, err := s.SwapRef(ctx, "ws1", 1, repo, "main", gen, commitB); return err },
+		"delete ref":       func() error { return s.DeleteRef(ctx, "ws1", 1, repo, "main", gen) },
+		"merge create ref": func() error { _, err := s.MergeRef(ctx, repo, "main", 0, commitA); return err },
+		"merge ref":        func() error { _, err := s.MergeRef(ctx, repo, "main", gen, commitB); return err },
+		"merge delete ref": func() error { return s.MergeDeleteRef(ctx, repo, "main", gen, meta.WriterMerge, nil) },
+		"update create":    update("", commitA),
+		"update":           update(commitA, commitB),
+		"update delete":    update(commitA, ""),
+		"protected refs":   func() error { return s.SetProtectedRefs(ctx, repo, []string{"main"}) },
+		"fixed refs": func() error {
+			return s.SetFixedRefs(ctx, repo, []string{"main"}, meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, repo, "", homeActor))
+		},
+		"enqueue land": func() error {
+			_, err := s.EnqueueLand(ctx, meta.LandRequest{ID: "l1", Repo: repo, Ref: "main", Base: commitA, Head: commitB, Kind: meta.WriterMerge}, t0)
+			return err
+		},
+	}
+}
+
 func homedRefusals(t *testing.T, s meta.Store) {
 	createHomed(t, s)
 	_, err := s.Claim(ctx, "ws1", 1, "o1", homedText)
@@ -80,37 +110,14 @@ func homedRefusals(t *testing.T, s meta.Store) {
 	ok(t, s.Report(ctx, "ws1", 1, homedText, 1, "", opA, commitA))
 	ok(t, s.Flush(ctx, "ws1", 1, 2, opA, opB, commitB))
 	ok(t, acquire(s, homedText, "main", "leader", t0, t0.Add(time.Minute)))
-	update := func(old, new string) func() error {
-		return func() error {
-			_, err := s.UpdateRef(ctx, homedText, "main", old, new, meta.WriterImport, nil)
-			return err
-		}
+	writes := everyRefWrite(s, homedText, 1)
+	writes["ref"] = func() error { _, err := s.Ref(ctx, homedText, "main"); return err }
+	writes["refs"] = func() error { _, err := s.Refs(ctx, homedText); return err }
+	writes["land ref"] = func() error {
+		_, err := s.LandRef(ctx, meta.LandMove{Repo: homedText, Ref: "main", Old: commitA, New: commitB, Kind: meta.WriterMerge}, "leader", t0)
+		return err
 	}
-	for name, fn := range map[string]func() error{
-		"ref":              func() error { _, err := s.Ref(ctx, homedText, "main"); return err },
-		"refs":             func() error { _, err := s.Refs(ctx, homedText); return err },
-		"create ref":       func() error { _, err := s.SwapRef(ctx, "ws1", 1, homedText, "main", 0, commitA); return err },
-		"swap ref":         func() error { _, err := s.SwapRef(ctx, "ws1", 1, homedText, "main", 1, commitA); return err },
-		"delete ref":       func() error { return s.DeleteRef(ctx, "ws1", 1, homedText, "main", 1) },
-		"merge create ref": func() error { _, err := s.MergeRef(ctx, homedText, "main", 0, commitA); return err },
-		"merge ref":        func() error { _, err := s.MergeRef(ctx, homedText, "main", 1, commitA); return err },
-		"merge delete ref": func() error { return s.MergeDeleteRef(ctx, homedText, "main", 1, meta.WriterMerge, nil) },
-		"update create":    update("", commitA),
-		"update":           update(commitA, commitB),
-		"update delete":    update(commitA, ""),
-		"protected refs":   func() error { return s.SetProtectedRefs(ctx, homedText, []string{"main"}) },
-		"fixed refs": func() error {
-			return s.SetFixedRefs(ctx, homedText, []string{"main"}, meta.RepoAudit(meta.FixedRefsRoute, meta.FixedRefsReplaced, homedText, "", homeActor))
-		},
-		"enqueue land": func() error {
-			_, err := s.EnqueueLand(ctx, meta.LandRequest{ID: "l1", Repo: homedText, Ref: "main", Base: commitA, Head: commitB, Kind: meta.WriterMerge}, t0)
-			return err
-		},
-		"land ref": func() error {
-			_, err := s.LandRef(ctx, meta.LandMove{Repo: homedText, Ref: "main", Old: commitA, New: commitB, Kind: meta.WriterMerge}, "leader", t0)
-			return err
-		},
-	} {
+	for name, fn := range writes {
 		var elsewhere *meta.HomeElsewhere
 		if err := fn(); !errors.As(err, &elsewhere) || elsewhere.Home != "east" {
 			t.Errorf("%s = %v, want HomeElsewhere of east", name, err)

@@ -22,7 +22,7 @@ type execer interface {
 // CreateRepo, which take it exclusively, wait for the write and a write that waits finds the row or the tombstone in a
 // later statement. A row that does not exist cannot be locked, so the lock is on the path hash and not on the row.
 func (s *Store) fence(ctx context.Context, tx pgx.Tx, repoText string) error {
-	return s.fenceBy(ctx, tx, repoText, "", `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1), '', '{}'::text[]`)
+	return s.fenceBy(ctx, tx, repoText, "", `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1), '', '{}'::text[], false`)
 }
 
 // fenceRefs is fence for a write of a ref, a land or the protected refs, which also needs its home to be this server.
@@ -32,22 +32,33 @@ func (s *Store) fenceRefs(ctx context.Context, tx pgx.Tx, repoText string) error
 
 // fenceMove is fenceRefs for a write that moves or deletes the ref moves, which no fixed pattern may match. SetFixedRefs
 // takes the lock of the fence exclusively, so a list that is stored first is seen here, and a write that is first is
-// done before the list is stored.
+// done before the list is stored. HoldMove does the same for the hold of a move, which refuses last, so an error for it
+// means that nothing else refuses the write.
 func (s *Store) fenceMove(ctx context.Context, tx pgx.Tx, repoText, moves string) error {
 	return s.fenceBy(ctx, tx, repoText, moves, `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1), COALESCE(`+sqlcore.HomeOf("$1::text")+`, ''),
-		COALESCE((SELECT fixed FROM protected_refs WHERE repo = $1), '{}')`)
+		COALESCE((SELECT fixed FROM protected_refs WHERE repo = $1), '{}'),
+		EXISTS (SELECT 1 FROM repo_moves WHERE repo = $1 AND hold_until > clock_timestamp())`)
+}
+
+// fenceLeader is fenceMove for the leader of the lands and for the move itself, which a hold does not stop: the lands
+// that are queued end before the switch.
+func (s *Store) fenceLeader(ctx context.Context, tx pgx.Tx, repoText, moves string) error {
+	if err := s.fenceMove(ctx, tx, repoText, moves); !errors.Is(err, meta.ErrMoving) {
+		return err
+	}
+	return nil
 }
 
 func (s *Store) fenceBy(ctx context.Context, tx pgx.Tx, repoText, moves, query string) error {
 	if s.fenceHook != nil {
 		s.fenceHook()
 	}
-	var deleted bool
+	var deleted, held bool
 	var home string
 	var fixed []string
 	b := &pgx.Batch{}
 	b.Queue(identityLockSQL(true), lockKey(repoText))
-	b.Queue(query, repoText).QueryRow(func(row pgx.Row) error { return row.Scan(&deleted, &home, &fixed) })
+	b.Queue(query, repoText).QueryRow(func(row pgx.Row) error { return row.Scan(&deleted, &home, &fixed, &held) })
 	if err := tx.SendBatch(ctx, b).Close(); err != nil {
 		return err
 	}
@@ -59,6 +70,9 @@ func (s *Store) fenceBy(ctx context.Context, tx pgx.Tx, repoText, moves, query s
 	}
 	if moves != "" && refname.MatchAny(fixed, moves) {
 		return meta.ErrRefFixed
+	}
+	if held {
+		return meta.ErrMoving
 	}
 	if s.afterFenceHook != nil {
 		s.afterFenceHook()
@@ -111,13 +125,13 @@ func (s *Store) fencedBy(ctx context.Context, fence func(context.Context, pgx.Tx
 	return tx.Commit(ctx)
 }
 
-// opErr wraps err with the operation, except nil, ErrRepoDeleted, ErrRefFixed and HomeElsewhere.
+// opErr wraps err with the operation, except nil, ErrRepoDeleted, ErrRefFixed, ErrMoving and HomeElsewhere.
 func opErr(op string, err error) error {
 	if err == nil {
 		return nil
 	}
 	var elsewhere *meta.HomeElsewhere
-	if errors.Is(err, meta.ErrRepoDeleted) || errors.Is(err, meta.ErrRefFixed) || errors.As(err, &elsewhere) {
+	if errors.Is(err, meta.ErrRepoDeleted) || errors.Is(err, meta.ErrRefFixed) || errors.Is(err, meta.ErrMoving) || errors.As(err, &elsewhere) {
 		return err
 	}
 	return fmt.Errorf("postgres: %s: %w", op, err)

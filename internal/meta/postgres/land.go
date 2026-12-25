@@ -31,7 +31,18 @@ type doneJSON struct {
 func (s *Store) EnqueueLand(ctx context.Context, r meta.LandRequest, now time.Time) (meta.LandItem, error) {
 	item := meta.LandItem{LandRequest: meta.LandRequest{ID: r.ID, Repo: r.Repo}}
 	var state string
-	err := s.fencedBy(ctx, s.fenceRefs, func(tx pgx.Tx) error {
+	fence := func(ctx context.Context, tx pgx.Tx, repo string) error {
+		err := s.fenceRefs(ctx, tx, repo)
+		if !errors.Is(err, meta.ErrMoving) {
+			return err
+		}
+		var known bool
+		if qerr := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM land_queue WHERE repo = $1 AND id = $2)`, repo, r.ID).Scan(&known); qerr != nil || known {
+			return qerr
+		}
+		return err
+	}
+	err := s.fencedBy(ctx, fence, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
 			INSERT INTO land_queue (repo, id, ref, base, head, kind, expect_tree, enqueued_at, actor) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (repo, id) DO UPDATE SET id = land_queue.id
@@ -161,7 +172,8 @@ func (s *Store) LandRef(ctx context.Context, m meta.LandMove, owner string, now 
 	rawRows, _ := json.Marshal(logRows)
 	part := meta.Partition(m.Repo, m.Ref)
 	var generation int64
-	wrote, err := s.withEvent(ctx, m.Repo, m.Ref, part, func(tx pgx.Tx, seq int64) (bool, error) {
+	fence := func(tx pgx.Tx) error { return s.fenceLeader(ctx, tx, m.Repo, m.Ref) }
+	wrote, err := s.withEventBy(ctx, fence, part, func(tx pgx.Tx, seq int64) (bool, error) {
 		err := tx.QueryRow(ctx, `
 			WITH lease AS (SELECT 1 FROM land_leases WHERE repo = $1 AND ref = $2 AND owner = $3 AND lease_until > $4 FOR SHARE),
 			cur AS (
