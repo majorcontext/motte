@@ -112,6 +112,14 @@ func (c Commit) Validate() error {
 	return nil
 }
 
+// StoredBody is Body, but never nil: a driver writes a nil slice as NULL, and a commit with no items has no body.
+func (c Commit) StoredBody() []byte {
+	if c.Body == nil {
+		return []byte{}
+	}
+	return c.Body
+}
+
 func (k Key) Scope(repo, ws string) string {
 	if k.Workspace {
 		return "w:" + ws
