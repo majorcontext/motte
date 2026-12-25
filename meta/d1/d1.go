@@ -175,8 +175,8 @@ func (s *Store) CreateRepo(ctx context.Context, r meta.Repo, repoText, commit st
 func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 	var r meta.Repo
 	var created int64
-	var guards string
-	err := s.readOne(ctx, "read repo", []any{&r.Path, &r.Name, &r.Owner, &created, &r.Home, &r.HomeID, &guards}, `SELECT `+sqlcore.RepoColumns+` FROM repos WHERE path = ?`, path)
+	var guards, open string
+	err := s.readOne(ctx, "read repo", []any{&r.Path, &r.Name, &r.Owner, &created, &r.Home, &r.HomeID, &guards, &open}, `SELECT `+sqlcore.RepoColumns+` FROM repos WHERE path = ?`, path)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.Repo{}, s.lostOr(ctx, "native:"+path, func() error { return meta.ErrNotFound })
 	}
@@ -184,7 +184,7 @@ func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 		return meta.Repo{}, err
 	}
 	r.CreatedAt = time.UnixMicro(created).UTC()
-	r.Guards, err = sqlcore.DecodeGuards(guards)
+	err = sqlcore.DecodeHome(&r, guards, open)
 	return r, err
 }
 
@@ -209,11 +209,11 @@ func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
 		}
 		for _, row := range rows {
 			var r meta.Repo
-			var guards string
-			if err := row.Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home, &r.HomeID, &guards); err != nil {
+			var guards, open string
+			if err := row.Scan(&r.Path, &r.Name, &r.Owner, &created, &r.Home, &r.HomeID, &guards, &open); err != nil {
 				return nil, fmt.Errorf("d1: list repos: %w", err)
 			}
-			if r.Guards, err = sqlcore.DecodeGuards(guards); err != nil {
+			if err := sqlcore.DecodeHome(&r, guards, open); err != nil {
 				return nil, fmt.Errorf("d1: list repos: %w", err)
 			}
 			path = r.Path

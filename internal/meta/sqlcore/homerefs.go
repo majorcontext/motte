@@ -2,6 +2,7 @@ package sqlcore
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"go.majorcontext.com/motte/meta"
@@ -15,6 +16,21 @@ func guardsAre(expr, param string) string {
 // ClosedWithoutGuards is the constraint of repos that refuses guards of a closed repository, also from a release that does
 // not know one.
 const ClosedWithoutGuards = "closed_without_guards"
+
+// OpeningWithoutGuards is the constraint of repos that refuses guards beside a home_opening. A server follows no home
+// without guards, so no release reads the home before it is open.
+const OpeningWithoutGuards = "opening_without_guards"
+
+// GuardsRefused is the error of a constraint of repos that text names, else nil.
+func GuardsRefused(text string) error {
+	switch {
+	case strings.Contains(text, ClosedWithoutGuards):
+		return meta.ErrHomeClosed
+	case strings.Contains(text, OpeningWithoutGuards):
+		return meta.ErrHomeOpening
+	}
+	return nil
+}
 
 // homed holds when the repository whose text expr names has a home elsewhere that this server reads. A deleted repository
 // has no row, and a closed one does not follow its home.
@@ -39,7 +55,7 @@ func Homed(homed bool, id, want string) error {
 }
 
 // RepoColumns are the columns of a repository in the order that the backends scan them.
-const RepoColumns = `path, name, owner, created_at, COALESCE(home, ''), COALESCE(home_id, ''), COALESCE(home_guards, '')`
+const RepoColumns = `path, name, owner, created_at, COALESCE(home, ''), COALESCE(home_id, ''), COALESCE(home_guards, ''), COALESCE(home_opening, '')`
 
 var (
 	// SetHomeGuards replaces the guards of the repo ?1 with the home ID ?3.
@@ -83,7 +99,7 @@ var (
 	ProvenCommits = `SELECT commit_sha FROM proven_commits WHERE repo = ?1 AND commit_sha > ?2 ORDER BY commit_sha LIMIT ?3`
 
 	// AddProven stores the commits of the JSON array ?2 as proven for the repo ?1.
-	AddProven = `INSERT INTO proven_commits (repo, commit_sha) SELECT ?1, value FROM json_each(?2) WHERE ` + homed("?1") + ` ON CONFLICT (repo, commit_sha) DO NOTHING`
+	AddProven = `INSERT INTO proven_commits (repo, commit_sha) SELECT ?1, value FROM json_each(?2) WHERE ` + HomeOf("?1") + ` IS NOT NULL ON CONFLICT (repo, commit_sha) DO NOTHING`
 
 	// ReadHomeRef reads the accepted commit of ref ?2 of the repo ?1, empty for none, whether the repo has a home
 	// elsewhere, and its home ID.
@@ -106,6 +122,51 @@ func DecodeGuards(raw string) (*meta.HomeGuards, error) {
 	}
 	g := &meta.HomeGuards{}
 	return g, json.Unmarshal([]byte(raw), g)
+}
+
+// opening is the stored form of a HomeOpening. Guards is the text of EncodeGuards, because a compare of guards is one of
+// their texts.
+type opening struct {
+	Closed string `json:"closed"`
+	Next   string `json:"next"`
+	Guards string `json:"guards"`
+}
+
+// EncodeOpening is the stored form of the opening that w begins, and nil for a switch to a home without a closed copy.
+func EncodeOpening(w meta.HomeSwitch) any {
+	if w.ClosedID == "" {
+		return nil
+	}
+	guards, _ := EncodeGuards(&w.Guards).(string)
+	return compact(opening{Closed: w.ClosedID, Next: meta.NewHomeID(), Guards: guards})
+}
+
+// DecodeHome sets the guards and the opening of r from their stored forms.
+func DecodeHome(r *meta.Repo, guards, open string) (err error) {
+	if r.Guards, err = DecodeGuards(guards); err != nil || open == "" {
+		return err
+	}
+	var o opening
+	if err := json.Unmarshal([]byte(open), &o); err != nil {
+		return err
+	}
+	g, err := DecodeGuards(o.Guards)
+	if err != nil {
+		return err
+	}
+	r.Opening = &meta.HomeOpening{ClosedID: o.Closed, NextID: o.Next}
+	if g != nil {
+		r.Opening.Guards = *g
+	}
+	return nil
+}
+
+// SwitchGuards are the guards that w stores at once: none beside an opening.
+func SwitchGuards(w meta.HomeSwitch) any {
+	if w.ClosedID != "" {
+		return nil
+	}
+	return EncodeGuards(&w.Guards)
 }
 
 // EncodeTips is the form of tips that AddHomeTips and EndHomeTips take.

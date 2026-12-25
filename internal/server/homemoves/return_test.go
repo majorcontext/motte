@@ -203,7 +203,7 @@ func (r rig) moveAgain() {
 	refs, err := db.Refs(ctx, hometest.Repo)
 	rules, rulesErr := db.RefRules(ctx, hometest.Repo)
 	row, rowErr := db.Repo(ctx, hometest.Path)
-	_, moveErr := db.StartMove(ctx, hometest.Repo, "east", "")
+	_, moveErr := db.StartMove(ctx, hometest.Repo, "east", "", "")
 	step := meta.MoveStep{Name: "again", Now: time.Now(), Until: time.Now().Add(time.Hour)}
 	_, stepErr := db.TakeMove(ctx, hometest.Repo, step)
 	if err := errors.Join(err, rulesErr, rowErr, moveErr, stepErr, db.HoldMove(ctx, hometest.Repo, run, time.Hour),

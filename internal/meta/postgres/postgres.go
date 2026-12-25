@@ -121,11 +121,11 @@ func (s *Store) Repo(ctx context.Context, path string) (meta.Repo, error) {
 }
 
 func scanRepo(row pgx.Row) (r meta.Repo, err error) {
-	var guards string
-	if err := row.Scan(&r.Path, &r.Name, &r.Owner, &r.CreatedAt, &r.Home, &r.HomeID, &guards); err != nil {
+	var guards, open string
+	if err := row.Scan(&r.Path, &r.Name, &r.Owner, &r.CreatedAt, &r.Home, &r.HomeID, &guards, &open); err != nil {
 		return meta.Repo{}, err
 	}
-	r.Guards, err = sqlcore.DecodeGuards(guards)
+	err = sqlcore.DecodeHome(&r, guards, open)
 	return r, err
 }
 

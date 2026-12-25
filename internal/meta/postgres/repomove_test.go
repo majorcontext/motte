@@ -22,7 +22,7 @@ func TestASwitchSeesAWriteThatCommitsAfterAHigherGeneration(t *testing.T) {
 	s := &postgres.Store{Pool: pgtest.Pool(t, "")}
 	const repo = "native:late_repo"
 	ctx := newRaceRepo(t, s, "late_repo")
-	if _, err := s.StartMove(ctx, repo, "east", ""); err != nil {
+	if _, err := s.StartMove(ctx, repo, "east", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	late, err := s.Pool.Begin(ctx)
@@ -77,7 +77,7 @@ func TestACloseLooksAtTheClockAfterItsLastWait(t *testing.T) {
 	s := &postgres.Store{Pool: pgtest.Pool(t, "")}
 	const repo = "native:late_repo"
 	ctx := newRaceRepo(t, s, "late_repo")
-	_, err := s.StartMove(ctx, repo, "west", "sk_west")
+	_, err := s.StartMove(ctx, repo, "west", "sk_west", "")
 	refs, refErr := s.Refs(ctx, repo)
 	if err := errors.Join(err, refErr, s.HoldMove(ctx, repo, "run", time.Hour)); err != nil {
 		t.Fatal(err)
@@ -124,7 +124,7 @@ func TestADeleteBesideTheLastListLosesNoRule(t *testing.T) {
 	const path, repo = "gone_repo", "native:gone_repo"
 	ctx := newRaceRepo(t, s, path)
 	later := time.Now().Add(time.Hour)
-	_, err := s.StartMove(ctx, repo, "west", "sk_west")
+	_, err := s.StartMove(ctx, repo, "west", "sk_west", "")
 	refs, refErr := s.Refs(ctx, repo)
 	if err := errors.Join(err, refErr, s.SetProtectedRefs(ctx, repo, []string{"main"}, later), s.HoldMove(ctx, repo, "run", time.Hour),
 		s.CloseHome(ctx, meta.HomeClose{Repo: repo, Kid: "sk_west", Token: "run", Refs: refs}, meta.AuditEntry{ID: "e1", Repo: repo})); err != nil {

@@ -25,10 +25,12 @@ func (s *Store) CloseHome(ctx context.Context, c meta.HomeClose, e meta.AuditEnt
 	if done, err := s.unit(ctx, "close home", 0, sqlcore.CloseStmts(c, e, now)); err != nil || done {
 		return err
 	}
-	var h sqlcore.HomeState
 	var moves string
 	var held, idle bool
-	if err := s.readOne(ctx, "read close", []any{&h.Deleted, &h.Found, &h.Home, &h.Kid, &h.ID, &moves, &held, &idle}, sqlcore.CloseLost, c.Repo, c.Kid, c.Token, now); err != nil {
+	h, err := sqlcore.ScanState(now, func(into ...any) error {
+		return s.readOne(ctx, "read close", into, sqlcore.CloseLost, c.Repo, c.Kid, c.Token, now)
+	}, &moves, &held, &idle)
+	if err != nil {
 		return err
 	}
 	return sqlcore.CloseRefused(h, c, moves, held, idle)
@@ -36,7 +38,9 @@ func (s *Store) CloseHome(ctx context.Context, c meta.HomeClose, e meta.AuditEnt
 
 func (s *Store) homeState(ctx context.Context, repo string) (h sqlcore.HomeState, r meta.RefRules, generation int64, err error) {
 	var protected, fixed string
-	err = s.readOne(ctx, "read home state", []any{&h.Deleted, &h.Found, &h.Home, &h.Kid, &h.ID, &protected, &fixed, &generation}, sqlcore.ReadHomeState, repo)
+	h, err = sqlcore.ScanState(micros(), func(into ...any) error {
+		return s.readOne(ctx, "read home state", into, sqlcore.ReadHomeState, repo)
+	}, &protected, &fixed, &generation)
 	if err == nil {
 		r, err = sqlcore.DecodeRefRules(protected, fixed)
 	}
@@ -65,8 +69,33 @@ func (s *Store) storedRefs(ctx context.Context, repo string) ([]meta.Ref, error)
 }
 
 func (s *Store) ClosedHome(ctx context.Context, repo, kid string) (meta.ClosedHome, error) {
-	return sqlcore.ReadClosed(kid, func() (sqlcore.HomeState, meta.RefRules, int64, error) { return s.homeState(ctx, repo) },
+	return s.lastHome(ctx, repo, func(h sqlcore.HomeState) error { return h.Closed(kid) })
+}
+
+func (s *Store) OpeningHome(ctx context.Context, repo, homeID string) (meta.ClosedHome, error) {
+	return s.lastHome(ctx, repo, func(h sqlcore.HomeState) error { return h.Opens(homeID) })
+}
+
+func (s *Store) lastHome(ctx context.Context, repo string, may func(sqlcore.HomeState) error) (meta.ClosedHome, error) {
+	return sqlcore.ReadClosed(may, func() (sqlcore.HomeState, meta.RefRules, int64, error) { return s.homeState(ctx, repo) },
 		func() ([]meta.Ref, error) { return s.storedRefs(ctx, repo) })
+}
+
+func (s *Store) PermitOpen(ctx context.Context, p meta.HomePermit, e meta.AuditEntry) error {
+	now := micros()
+	if done, err := s.unit(ctx, "permit open", 1, sqlcore.PermitStmts(p, e, now)); err != nil || done {
+		return err
+	}
+	h, _, _, err := s.homeState(ctx, p.Repo)
+	return sqlcore.Refused(err, h.Permits(p), meta.ErrHomeChanged)
+}
+
+func (s *Store) FinishOpen(ctx context.Context, repo, homeID string) error {
+	if done, err := s.unit(ctx, "finish open", 0, []sqlcore.Stmt{{SQL: sqlcore.FinishOpen, Args: []any{repo, homeID}}}); err != nil || done {
+		return err
+	}
+	h, _, _, err := s.homeState(ctx, repo)
+	return sqlcore.Refused(err, h.Finished(homeID), nil)
 }
 
 func (s *Store) RekeyClosed(ctx context.Context, k meta.HomeRekey, e meta.AuditEntry) error {
@@ -88,6 +117,9 @@ func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry
 		return err
 	}
 	h, _, _, err := s.homeState(ctx, o.Repo)
+	if err == nil && h.Opened(o) {
+		return nil
+	}
 	return sqlcore.Refused(err, h.Away(o), meta.ErrHomeHere)
 }
 
@@ -115,14 +147,9 @@ func (s *Store) AddProven(ctx context.Context, repo string, commits []string) er
 	if err != nil {
 		return fmt.Errorf("d1: add proven commits: %w", err)
 	}
-	res, err := s.write(ctx, "add proven commits", Q(sqlcore.AddProven, repo, string(list)), Q(sqlcore.ReadHomeRef, repo, ""))
-	if err != nil {
+	if _, err := s.write(ctx, "add proven commits", Q(sqlcore.AddProven, repo, string(list))); err != nil {
 		return err
 	}
-	var none, id string
-	var homed bool
-	if err := scanFirst(res[1].Rows, "add proven commits", []any{&none, &homed, &id}); err != nil || homed {
-		return err
-	}
-	return s.lostOr(ctx, repo, func() error { return meta.ErrNotFound })
+	h, _, _, err := s.homeState(ctx, repo)
+	return sqlcore.Refused(err, h.Proves(), nil)
 }

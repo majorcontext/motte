@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 
 	"go.majorcontext.com/motte/internal/meta/sqlcore"
 	"go.majorcontext.com/motte/meta"
@@ -14,8 +13,10 @@ import (
 func (s *Store) SetHomeGuards(ctx context.Context, repo, homeID string, g meta.HomeGuards, e meta.AuditEntry) error {
 	res, err := s.write(ctx, "set home guards", Q(sqlcore.SetHomeGuards, repo, sqlcore.EncodeGuards(&g), homeID),
 		auditStmt(sqlcore.HomeGuardsAudit, e, homeID))
-	if refused := (*StatementError)(nil); errors.As(err, &refused) && strings.Contains(refused.Message, sqlcore.ClosedWithoutGuards) {
-		return meta.ErrHomeClosed
+	if refused := (*StatementError)(nil); errors.As(err, &refused) {
+		if why := sqlcore.GuardsRefused(refused.Message); why != nil {
+			return why
+		}
 	}
 	if err != nil {
 		return err

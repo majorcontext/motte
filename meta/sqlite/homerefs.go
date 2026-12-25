@@ -1,12 +1,12 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 
 	"go.majorcontext.com/motte/internal/meta/sqlcore"
 	"go.majorcontext.com/motte/meta"
@@ -15,11 +15,8 @@ import (
 func (s *Store) SetHomeGuards(ctx context.Context, repo, homeID string, g meta.HomeGuards, e meta.AuditEntry) error {
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, sqlcore.SetHomeGuards, repo, sqlcore.EncodeGuards(&g), homeID)
-		if err != nil && strings.Contains(err.Error(), sqlcore.ClosedWithoutGuards) {
-			return meta.ErrHomeClosed
-		}
 		if err != nil {
-			return err
+			return cmp.Or(sqlcore.GuardsRefused(err.Error()), err)
 		}
 		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return errors.Join(err, meta.ErrNotFound)
@@ -168,7 +165,7 @@ func (s *Store) writeTips(ctx context.Context, op, query, repo, homeID string, t
 func (s *Store) homeErr(ctx context.Context, op, repo string, err error) error {
 	var conflict *meta.HomeRefConflict
 	switch {
-	case err == nil, errors.Is(err, meta.ErrHomeClosed), errors.Is(err, meta.ErrHomeChanged), errors.As(err, &conflict):
+	case err == nil, errors.Is(err, meta.ErrHomeClosed), errors.Is(err, meta.ErrHomeOpening), errors.Is(err, meta.ErrHomeChanged), errors.As(err, &conflict):
 		return err
 	case errors.Is(err, meta.ErrNotFound):
 		return s.lostOr(ctx, repo, func() error { return meta.ErrNotFound })

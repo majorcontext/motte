@@ -19,11 +19,11 @@ var (
 	// Held reads whether a move holds the refs of the repo ?1 at the time ?2.
 	Held = `SELECT NOT ` + NotHeld("?1", "?2")
 
-	// StartMove records a move of the repo ?1 to the home ?2 at the time ?3, with the key ?4 or an empty one.
-	StartMove = `INSERT INTO repo_moves (repo, home, started_at, kid) SELECT ?1, ?2, ?3, NULLIF(?4, '') FROM repos WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND ` + OwnsRefs("?1") + ` ON CONFLICT (repo) DO NOTHING`
+	// StartMove records a move of the repo ?1 to the home ?2 at the time ?3, with the key ?4 and the closed ID ?5, or empty ones.
+	StartMove = `INSERT INTO repo_moves (repo, home, started_at, kid, closed_id) SELECT ?1, ?2, ?3, NULLIF(?4, ''), NULLIF(?5, '') FROM repos WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND ` + OwnsRefs("?1") + ` ON CONFLICT (repo) DO NOTHING`
 
 	// ReadMove reads the move of the repo ?1.
-	ReadMove = `SELECT home, COALESCE(kid, ''), started_at, COALESCE(hold_until, 0), COALESCE(step_until, 0) FROM repo_moves WHERE repo = ?1`
+	ReadMove = `SELECT home, COALESCE(kid, ''), COALESCE(closed_id, ''), started_at, COALESCE(hold_until, 0), COALESCE(step_until, 0) FROM repo_moves WHERE repo = ?1`
 
 	// HoldMove gives the run ?2 the hold of the move of the repo ?1 until ?3, at the time ?4. A hold that does not end at
 	// once needs that SwitchBytes is at most ?5.
@@ -55,17 +55,19 @@ var (
 		WHERE ` + hasStep + `
 		ON CONFLICT (repo, name) DO UPDATE SET commit_sha = excluded.commit_sha, next_sha = excluded.next_sha`
 
-	switchHeld = `EXISTS (SELECT 1 FROM repo_moves WHERE repo = ?1 AND home = ?2 AND kid IS NULL AND hold_token = ?3 AND hold_until > ?4)`
+	switchHeld = func(closed string) string {
+		return `EXISTS (SELECT 1 FROM repo_moves WHERE repo = ?1 AND home = ?2 AND kid IS NULL AND COALESCE(closed_id, '') = ` + closed + ` AND hold_token = ?3 AND hold_until > ?4)`
+	}
 	switchStep = `EXISTS (SELECT 1 FROM repo_moves WHERE repo = ?1 AND step = ?9 AND step_until > ?10)`
 	switchIdle = `NOT EXISTS (SELECT 1 FROM land_queue WHERE repo = ?1 AND state <> 'done')`
 	switchRule = `COALESCE((SELECT patterns FROM protected_refs WHERE repo = ?1), '[]') = ?7 AND COALESCE((SELECT fixed FROM protected_refs WHERE repo = ?1), '[]') = ?8`
-	switches   = OwnsRefs("?1") + ` AND ` + switchStep + ` AND ` + switchHeld + ` AND ` + switchIdle + ` AND ` + homeIDIs("?1", "?11") + ` AND ` + switchRule + ` AND ` + switchSame
+	switches   = OwnsRefs("?1") + ` AND ` + switchStep + ` AND ` + switchHeld("?14") + ` AND ` + switchIdle + ` AND ` + homeIDIs("?1", "?11") + ` AND ` + switchRule + ` AND ` + switchSame
 	switchSame = `NOT EXISTS (SELECT name, commit_sha, generation FROM refs WHERE repo = ?1 EXCEPT ` + switchRefs + `)
 		AND NOT EXISTS (` + switchRefs + ` EXCEPT SELECT name, commit_sha, generation FROM refs WHERE repo = ?1)`
 
 	// SwitchLost reads the home of the repo ?1, and whether a switch to ?2 with the token ?3 at the time ?4 has its step
-	// ?5 at the time ?6, its hold and no open land, and whether the home ID is ?7.
-	SwitchLost = `SELECT NOT ` + NotDeleted("?1") + `, COALESCE(` + HomeOf("?1") + `, ''), EXISTS (SELECT 1 FROM repo_moves WHERE repo = ?1 AND step = ?5 AND step_until > ?6), ` + switchHeld + `, ` + switchIdle + `, ` + homeIDIs("?1", "?7")
+	// ?5 at the time ?6, its hold and no open land, and whether the home ID is ?7. ?8 is the closed ID.
+	SwitchLost = `SELECT NOT ` + NotDeleted("?1") + `, COALESCE(` + HomeOf("?1") + `, ''), EXISTS (SELECT 1 FROM repo_moves WHERE repo = ?1 AND step = ?5 AND step_until > ?6), ` + switchHeld("?8") + `, ` + switchIdle + `, ` + homeIDIs("?1", "?7")
 )
 
 // SwitchStmts are the statements of the unit of a switch at the time now. The first one sets the home, and it changes no
@@ -82,8 +84,8 @@ func SwitchStmts(w meta.HomeSwitch, e meta.AuditEntry, now int64) []Stmt {
 	switched := HomeOf("?1") + ` = ?2 AND EXISTS (SELECT 1 FROM repo_moves WHERE repo = ?1)`
 	a := e.Actor
 	return []Stmt{
-		{`UPDATE repos SET home = ?2, home_guards = ?6, home_id = ?12 WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND ` + switches,
-			[]any{w.Repo, w.Home, w.Token, now, compact(refs), EncodeGuards(&w.Guards), encodeRules(w.Rules.Protected), encodeRules(w.Rules.Fixed), w.Step.Name, w.Step.Now.UnixMicro(), w.HomeID, meta.NewHomeID()}},
+		{`UPDATE repos SET home = ?2, home_guards = ?6, home_id = ?12, home_opening = ?13 WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND ` + switches,
+			[]any{w.Repo, w.Home, w.Token, now, compact(refs), SwitchGuards(w), encodeRules(w.Rules.Protected), encodeRules(w.Rules.Fixed), w.Step.Name, w.Step.Now.UnixMicro(), w.HomeID, meta.NewHomeID(), EncodeOpening(w), w.ClosedID}},
 		{`INSERT INTO home_refs (repo, name, commit_sha) SELECT ?1, key, value FROM json_each(?3) WHERE ` + switched + `
 			ON CONFLICT (repo, name) DO UPDATE SET commit_sha = excluded.commit_sha`, []any{w.Repo, w.Home, compact(accepted)}},
 		{`INSERT INTO audit (` + AuditColumns + `) SELECT ?3, ?4, ?5, ?1, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 WHERE ` + switched,
@@ -142,8 +144,8 @@ func SwitchRefused(deleted bool, home, want string, step, held, idle, current bo
 }
 
 // MoveOf is the move that ReadMove read.
-func MoveOf(home, kid string, started, held, step int64) meta.RepoMove {
-	m := meta.RepoMove{Home: home, Kid: kid, StartedAt: time.UnixMicro(started).UTC()}
+func MoveOf(home, kid, closedID string, started, held, step int64) meta.RepoMove {
+	m := meta.RepoMove{Home: home, Kid: kid, ClosedID: closedID, StartedAt: time.UnixMicro(started).UTC()}
 	if held > 0 {
 		m.HoldUntil = time.UnixMicro(held).UTC()
 	}

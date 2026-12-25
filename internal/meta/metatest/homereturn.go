@@ -21,6 +21,8 @@ var returnCases = []struct {
 	{"an open needs the home that it takes the place of", openRefuses},
 	{"an open takes the refs and the rules of the home once", openOpens},
 	{"a late call of an earlier time with the same home changes nothing", lateCalls},
+	{"a closed copy opens again for its key, with a permit and its home ID", closedOpens},
+	{"a move to a closed copy has no guards until it is finished", openingFinishes},
 }
 
 const kidWest, kidOther = "sk_west", "sk_other"
@@ -52,14 +54,14 @@ func closeRefuses(t *testing.T, s meta.Store) {
 	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
 	refused(same, meta.ErrMoveDiffers)
 	refused(func(c *meta.HomeClose) { c.Kid = "" }, meta.ErrMoveDiffers)
-	_, err := s.StartMove(ctx, movedText, "east", kidWest)
+	_, err := s.StartMove(ctx, movedText, "east", kidWest, "")
 	is(t, err, meta.ErrMoveDiffers)
 	ok(t, s.AbandonMove(ctx, movedText, stepOf("a")))
-	m, err := s.StartMove(ctx, movedText, "west", kidWest)
+	m, err := s.StartMove(ctx, movedText, "west", kidWest, "")
 	if err != nil || m.Kid != kidWest || m.Home != "west" {
 		t.Fatalf("move back = %+v, %v", m, err)
 	}
-	_, err = s.StartMove(ctx, movedText, "west", kidOther)
+	_, err = s.StartMove(ctx, movedText, "west", kidOther, "")
 	is(t, err, meta.ErrMoveDiffers)
 	refused(same, meta.ErrHoldLost)
 	_, err = s.EnqueueLand(ctx, meta.LandRequest{ID: "l1", Repo: movedText, Ref: "main", Base: commitA, Head: commitB, Kind: meta.WriterMerge}, t0)
@@ -97,7 +99,7 @@ func closeCloses(t *testing.T, s meta.Store) {
 	_, err = s.ClosedHome(ctx, movedText, kidWest)
 	is(t, err, meta.ErrHomeHere)
 	is(t, s.RekeyClosed(ctx, meta.HomeRekey{Repo: movedText, HomeID: homeID(t, s), Home: "west", Kid: kidWest, Next: kidOther}, returnAudit(meta.HomeRekeyed)), meta.ErrHomeHere)
-	_, err = s.StartMove(ctx, movedText, "west", kidWest)
+	_, err = s.StartMove(ctx, movedText, "west", kidWest, "")
 	ok(t, err)
 	takeStep(t, s)
 	ok(t, s.PutMovedRefs(ctx, movedText, stepOf("a"), []meta.MovedRef{{Name: "main", Commit: commitA}}))
@@ -118,7 +120,7 @@ func closeCloses(t *testing.T, s meta.Store) {
 	for name, fn := range everyRefWrite(s, movedText, main.Generation) {
 		west(name, fn())
 	}
-	_, err = s.StartMove(ctx, movedText, "west", kidWest)
+	_, err = s.StartMove(ctx, movedText, "west", kidWest, "")
 	west("start", err)
 	west("hold", s.HoldMove(ctx, movedText, "run", time.Hour))
 	other := c
@@ -378,7 +380,7 @@ func lateCalls(t *testing.T, s meta.Store) {
 	w.HomeID = here
 	is(t, s.SwitchHome(ctx, w, e), meta.ErrHomeChanged)
 	ok(t, s.AbandonMove(ctx, movedText, stepOf("a")))
-	_, err = s.StartMove(ctx, movedText, "west", kidWest)
+	_, err = s.StartMove(ctx, movedText, "west", kidWest, "")
 	ok(t, err)
 	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
 	c := closeOf(t, s)
@@ -423,4 +425,132 @@ func provenStay(t *testing.T, s meta.Store) {
 	is(t, add(commitA), meta.ErrRepoDeleted)
 	purgeAll(t, s, movedText)
 	want()
+}
+
+func opened(refs ...meta.Ref) meta.HomeOpen {
+	return meta.HomeOpen{Repo: movedText, Home: "west", Kid: kidWest, NextID: "hm_next", Refs: refs, Generation: 1000}
+}
+
+func closedOpens(t *testing.T, s meta.Store) {
+	seedMoved(t, s)
+	permit := meta.HomePermit{Repo: movedText, HomeID: homeID(t, s), Kid: kidWest, For: time.Hour}
+	is(t, s.PermitOpen(ctx, permit, returnAudit(meta.HomePermitted)), meta.ErrHomeHere)
+	_, err := s.StartMove(ctx, movedText, "west", kidWest, "")
+	ok(t, err)
+	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
+	ok(t, s.CloseHome(ctx, closeOf(t, s), returnAudit(meta.HomeClosed)))
+	ok(t, s.AddProven(ctx, movedText, []string{commitB}))
+	if got, err := s.ProvenCommits(ctx, movedText); err != nil || !slices.Equal(got, []string{commitB}) {
+		t.Errorf("proven commits of a closed repo = %v, %v", got, err)
+	}
+	o := opened(meta.Ref{Name: "main", Commit: commitB}, meta.Ref{Name: "topic", Commit: commitC})
+	o.HomeID = homeID(t, s)
+	permit.HomeID = o.HomeID
+	open := func() error { return s.OpenHome(ctx, o, returnAudit(meta.HomeReopened)) }
+	is(t, open(), meta.ErrNoPermit)
+	bad := permit
+	bad.Kid = kidOther
+	is(t, s.PermitOpen(ctx, bad, returnAudit("bad")), meta.ErrClosedToOther)
+	bad = permit
+	bad.HomeID = "hm_over"
+	is(t, s.PermitOpen(ctx, bad, returnAudit("bad")), meta.ErrHomeChanged)
+	is(t, open(), meta.ErrNoPermit)
+	allow := func(d time.Duration) {
+		t.Helper()
+		permit.For = d
+		ok(t, s.PermitOpen(ctx, permit, returnAudit(meta.HomePermitted)))
+	}
+	allow(time.Hour)
+	allow(-time.Second)
+	is(t, open(), meta.ErrNoPermit)
+	allow(time.Hour)
+	for _, k := range []meta.HomeRekey{{Kid: kidWest, Next: kidOther}, {Kid: kidOther, Next: kidWest}} {
+		k.Repo, k.Home, k.HomeID = movedText, "west", o.HomeID
+		ok(t, s.RekeyClosed(ctx, k, returnAudit(meta.HomeRekeyed)))
+	}
+	is(t, open(), meta.ErrNoPermit)
+	allow(time.Hour)
+	wrong := func(change func(*meta.HomeOpen), want error) {
+		t.Helper()
+		late := o
+		change(&late)
+		is(t, s.OpenHome(ctx, late, returnAudit("bad")), want)
+	}
+	wrong(func(o *meta.HomeOpen) { o.Kid = kidOther }, meta.ErrClosedToOther)
+	wrong(func(o *meta.HomeOpen) { o.HomeID = "hm_over" }, meta.ErrHomeChanged)
+	var elsewhere *meta.HomeElsewhere
+	late := o
+	late.Kid = ""
+	if err := s.OpenHome(ctx, late, returnAudit("bad")); !errors.As(err, &elsewhere) || elsewhere.Home != "west" {
+		t.Errorf("an open of a closed repo without its key = %v", err)
+	}
+	ok(t, open())
+	if r, err := s.Repo(ctx, movedPath); err != nil || r.Home != "" || r.HomeID != "hm_next" {
+		t.Errorf("repo after the open = %+v, %v", r, err)
+	}
+	main, err := s.Ref(ctx, movedText, "main")
+	if err != nil || main.Commit != commitB || main.Generation <= o.Generation {
+		t.Errorf("main after the open = %+v, %v", main, err)
+	}
+	_, err = s.MergeRef(ctx, movedText, "main", main.Generation, commitC)
+	ok(t, err)
+	before := len(allEvents(t, s))
+	ok(t, open())
+	if main, err = s.Ref(ctx, movedText, "main"); err != nil || main.Commit != commitC || len(allEvents(t, s)) != before {
+		t.Errorf("main after a repeat of the open = %+v, %v", main, err)
+	}
+	wrong(func(o *meta.HomeOpen) { o.NextID = "hm_other" }, meta.ErrHomeHere)
+	row := movedText + " " + meta.HomeMoveRoute + "  "
+	wantRepoAudit(t, s, row+meta.HomeReopened, row+meta.HomePermitted, row+meta.HomeRekeyed, row+meta.HomeRekeyed, row+meta.HomePermitted, row+meta.HomePermitted, row+meta.HomePermitted, row+meta.HomeClosed)
+}
+
+func openingFinishes(t *testing.T, s meta.Store) {
+	seedMoved(t, s)
+	ok(t, setRules(s, "main", "old"))
+	awayMoved(t, s)
+	back := meta.HomeOpen{Repo: movedText, Home: "east", HomeID: homeID(t, s), Refs: []meta.Ref{{Name: "main", Commit: commitB}}}
+	is(t, s.FinishOpen(ctx, movedText, "hm_over"), meta.ErrHomeChanged)
+	_, err := s.OpeningHome(ctx, movedText, back.HomeID)
+	is(t, err, meta.ErrHomeChanged)
+	ok(t, s.OpenHome(ctx, back, returnAudit(meta.HomeOpened)))
+	is(t, s.FinishOpen(ctx, movedText, homeID(t, s)), meta.ErrHomeHere)
+	m, err := s.StartMove(ctx, movedText, "east", "", "hm_closed")
+	if err != nil || m.ClosedID != "hm_closed" {
+		t.Fatalf("start = %+v, %v", m, err)
+	}
+	_, err = s.StartMove(ctx, movedText, "east", "", "")
+	is(t, err, meta.ErrMoveDiffers)
+	takeStep(t, s)
+	ok(t, s.HoldMove(ctx, movedText, "run", time.Hour))
+	w, e := switchOf(t, s)
+	is(t, s.SwitchHome(ctx, w, e), meta.ErrHoldLost)
+	w.ClosedID, w.Guards = "hm_closed", meta.HomeGuards{Forward: []string{"main", "v<*"}, Fixed: []string{}}
+	w.Accepted = map[string]string{"main": commitB}
+	ok(t, s.SwitchHome(ctx, w, e))
+	r, err := s.Repo(ctx, movedPath)
+	ok(t, err)
+	if r.Home != "east" || r.Guards != nil || r.Opening == nil || r.Opening.ClosedID != "hm_closed" || r.Opening.NextID == "" || !reflect.DeepEqual(r.Opening.Guards, w.Guards) {
+		t.Fatalf("repo after the switch = %+v with the opening %+v", r, r.Opening)
+	}
+	is(t, s.SetHomeGuards(ctx, movedText, r.HomeID, w.Guards, returnAudit("bad")), meta.ErrHomeOpening)
+	is(t, s.OpenHome(ctx, back, returnAudit("bad")), meta.ErrHomeChanged)
+	early := back
+	early.HomeID = r.HomeID
+	is(t, s.OpenHome(ctx, early, returnAudit("bad")), meta.ErrHomeOpening)
+	_, err = s.OpeningHome(ctx, movedText, back.HomeID)
+	is(t, err, meta.ErrHomeChanged)
+	last, err := s.OpeningHome(ctx, movedText, r.HomeID)
+	if err != nil || !reflect.DeepEqual(last.Refs, w.Refs) || !reflect.DeepEqual(last.Rules, w.Rules) || last.Generation < w.Refs[0].Generation {
+		t.Errorf("refs of the opening = %+v, %v, want %+v", last, err, w)
+	}
+	is(t, s.FinishOpen(ctx, movedText, back.HomeID), meta.ErrHomeChanged)
+	for range 2 {
+		ok(t, s.FinishOpen(ctx, movedText, r.HomeID))
+		now, err := s.Repo(ctx, movedPath)
+		if err != nil || now.HomeID != r.HomeID || now.Opening != nil || now.Guards == nil || !reflect.DeepEqual(*now.Guards, w.Guards) {
+			t.Errorf("repo after the end of the opening = %+v, %v", now, err)
+		}
+	}
+	ok(t, s.MoveHomeRef(ctx, meta.HomeRefMove{Repo: movedText, HomeID: r.HomeID, Name: "main", Old: commitB, Commit: commitC, Under: &w.Guards}, nil))
+	is(t, s.OpenHome(ctx, back, returnAudit("bad")), meta.ErrHomeChanged)
 }

@@ -12,15 +12,15 @@ import (
 	"go.majorcontext.com/motte/meta"
 )
 
-func (s *Store) StartMove(ctx context.Context, repo, home, kid string) (meta.RepoMove, error) {
-	if _, err := s.db.ExecContext(ctx, sqlcore.StartMove, repo, home, micros(), kid); err != nil {
+func (s *Store) StartMove(ctx context.Context, repo, home, kid, closedID string) (meta.RepoMove, error) {
+	if _, err := s.db.ExecContext(ctx, sqlcore.StartMove, repo, home, micros(), kid, closedID); err != nil {
 		return meta.RepoMove{}, fmt.Errorf("sqlite: start move: %w", err)
 	}
 	if err := s.refsRefused(ctx, repo, ""); err != nil {
 		return meta.RepoMove{}, err
 	}
 	m, err := s.move(ctx, repo)
-	if err == nil && (m.Home != home || m.Kid != kid) {
+	if err == nil && (m.Home != home || m.Kid != kid || m.ClosedID != closedID) {
 		return meta.RepoMove{}, meta.ErrMoveDiffers
 	}
 	return m, err
@@ -37,16 +37,16 @@ func (s *Store) Move(ctx context.Context, repo string) (meta.RepoMove, error) {
 }
 
 func (s *Store) move(ctx context.Context, repo string) (meta.RepoMove, error) {
-	var home, kid string
+	var home, kid, closed string
 	var started, held, step int64
-	err := s.db.QueryRowContext(ctx, sqlcore.ReadMove, repo).Scan(&home, &kid, &started, &held, &step)
+	err := s.db.QueryRowContext(ctx, sqlcore.ReadMove, repo).Scan(&home, &kid, &closed, &started, &held, &step)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.RepoMove{}, meta.ErrNotFound
 	}
 	if err != nil {
 		return meta.RepoMove{}, fmt.Errorf("sqlite: read move: %w", err)
 	}
-	return sqlcore.MoveOf(home, kid, started, held, step), nil
+	return sqlcore.MoveOf(home, kid, closed, started, held, step), nil
 }
 
 func (s *Store) HoldMove(ctx context.Context, repo, token string, d time.Duration) error {
@@ -138,7 +138,7 @@ func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditE
 	}
 	var deleted, step, held, idle, current bool
 	var home string
-	if err := s.db.QueryRowContext(ctx, sqlcore.SwitchLost, w.Repo, w.Home, w.Token, now, w.Step.Name, w.Step.Now.UnixMicro(), w.HomeID).Scan(&deleted, &home, &step, &held, &idle, &current); err != nil {
+	if err := s.db.QueryRowContext(ctx, sqlcore.SwitchLost, w.Repo, w.Home, w.Token, now, w.Step.Name, w.Step.Now.UnixMicro(), w.HomeID, w.ClosedID).Scan(&deleted, &home, &step, &held, &idle, &current); err != nil {
 		return fmt.Errorf("sqlite: read switch: %w", err)
 	}
 	return sqlcore.SwitchRefused(deleted, home, w.Home, step, held, idle, current)

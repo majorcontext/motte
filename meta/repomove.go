@@ -29,8 +29,10 @@ var (
 // RepoMove is a move of a repository to the server Home that has not switched yet. HoldUntil is zero for a move that
 // holds nothing. StepUntil is the end of the last step that took the move, and zero when that step freed it. Kid is empty,
 // or this server is the home of the repository, Home takes it back, and Kid is the key of Home that may close it here.
+// ClosedID is empty, or Home has a copy that it closed towards this server, and ClosedID is the Repo.HomeID there.
 type RepoMove struct {
 	Home, Kid string
+	ClosedID  string
 	StartedAt time.Time
 	HoldUntil time.Time
 	StepUntil time.Time
@@ -54,8 +56,10 @@ type MovedRef struct {
 
 // HomeSwitch makes Home the home of Repo. HomeID is the one of Repo before it. Token is the one of the hold. Refs are all refs of Repo as the caller found
 // them at Home, Step is the one that did, Rules are the ref rules of Repo that Home has, and Accepted are the commits of the guarded ones.
+// ClosedID is RepoMove.ClosedID. With one, the switch stores a HomeOpening, and the Guards wait there for FinishOpen.
 type HomeSwitch struct {
 	Repo, Home, HomeID, Token string
+	ClosedID                  string
 	Step                      MoveStep
 	Refs                      []Ref
 	Rules                     RefRules
@@ -66,9 +70,9 @@ type HomeSwitch struct {
 // RepoMoveStore moves a repository from this server to a home elsewhere. Its methods take the repository text. Those
 // that change a move answer ErrRepoDeleted for a deleted repository and *HomeElsewhere for one that has another home.
 type RepoMoveStore interface {
-	// StartMove records a move of repo to home, or returns the one that is there. kid is RepoMove.Kid. ErrNotFound,
-	// ErrMoveDiffers.
-	StartMove(ctx context.Context, repo, home, kid string) (RepoMove, error)
+	// StartMove records a move of repo to home, or returns the one that is there. kid is RepoMove.Kid, and closedID is
+	// RepoMove.ClosedID. ErrNotFound, ErrMoveDiffers.
+	StartMove(ctx context.Context, repo, home, kid, closedID string) (RepoMove, error)
 	// Move returns the move of repo. ErrNotFound when there is none, *HomeElsewhere after the switch.
 	Move(ctx context.Context, repo string) (RepoMove, error)
 	// HoldMove gives the run token the hold of the move for d, and ends its hold when d is 0. While a hold lasts, every

@@ -30,14 +30,14 @@ func (s *Store) moving(ctx context.Context, op, repo string, fn func(tx pgx.Tx) 
 	return opErr(op, err)
 }
 
-func (s *Store) StartMove(ctx context.Context, repo, home, kid string) (meta.RepoMove, error) {
+func (s *Store) StartMove(ctx context.Context, repo, home, kid, closedID string) (meta.RepoMove, error) {
 	var m meta.RepoMove
 	err := s.moving(ctx, "start move", repo, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO repo_moves (repo, home, kid) SELECT $1, $2, NULLIF($3, '') FROM repos WHERE 'native:' || path = $1 AND path = substr($1, 8) ON CONFLICT (repo) DO NOTHING`, repo, home, kid); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO repo_moves (repo, home, kid, closed_id) SELECT $1, $2, NULLIF($3, ''), NULLIF($4, '') FROM repos WHERE 'native:' || path = $1 AND path = substr($1, 8) ON CONFLICT (repo) DO NOTHING`, repo, home, kid, closedID); err != nil {
 			return err
 		}
 		var err error
-		if m, err = readMove(ctx, tx, repo); err == nil && (m.Home != home || m.Kid != kid) {
+		if m, err = readMove(ctx, tx, repo); err == nil && (m.Home != home || m.Kid != kid || m.ClosedID != closedID) {
 			err = meta.ErrMoveDiffers
 		}
 		return err
@@ -50,7 +50,7 @@ func (s *Store) StartMove(ctx context.Context, repo, home, kid string) (meta.Rep
 
 func readMove(ctx context.Context, tx pgx.Tx, repo string) (m meta.RepoMove, err error) {
 	var held, step *time.Time
-	err = tx.QueryRow(ctx, `SELECT home, COALESCE(kid, ''), started_at, hold_until, step_until FROM repo_moves WHERE repo = $1`, repo).Scan(&m.Home, &m.Kid, &m.StartedAt, &held, &step)
+	err = tx.QueryRow(ctx, `SELECT home, COALESCE(kid, ''), COALESCE(closed_id, ''), started_at, hold_until, step_until FROM repo_moves WHERE repo = $1`, repo).Scan(&m.Home, &m.Kid, &m.ClosedID, &m.StartedAt, &held, &step)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = meta.ErrNotFound
 	}
@@ -153,21 +153,21 @@ func (s *Store) SwitchHome(ctx context.Context, w meta.HomeSwitch, e meta.AuditE
 		var held, step, idle, same, current bool
 		if err := tx.QueryRow(ctx, `WITH given AS (SELECT * FROM unnest($4::text[], $5::text[], $6::bigint[])),
 			stored AS (SELECT name, commit_sha, generation FROM refs WHERE repo = $1)
-			SELECT EXISTS (SELECT 1 FROM repo_moves WHERE repo = $1 AND home = $2 AND kid IS NULL AND hold_token = $3 AND hold_until > clock_timestamp()),
+			SELECT EXISTS (SELECT 1 FROM repo_moves WHERE repo = $1 AND home = $2 AND kid IS NULL AND COALESCE(closed_id, '') = $12 AND hold_token = $3 AND hold_until > clock_timestamp()),
 				EXISTS (SELECT 1 FROM repo_moves WHERE repo = $1 AND step = $9 AND step_until > $10),
 				NOT EXISTS (SELECT 1 FROM land_queue WHERE repo = $1 AND state <> 'done'),
 				NOT EXISTS (TABLE stored EXCEPT TABLE given) AND NOT EXISTS (TABLE given EXCEPT TABLE stored)
 					AND COALESCE((SELECT patterns FROM protected_refs WHERE repo = $1), '{}') = $7::text[]
 					AND COALESCE((SELECT fixed FROM protected_refs WHERE repo = $1), '{}') = $8::text[],
 				EXISTS (SELECT 1 FROM repos WHERE path = substr($1, 8) AND COALESCE(home_id, '') = $11)`,
-			w.Repo, w.Home, w.Token, names, commits, generations, append([]string{}, w.Rules.Protected...), append([]string{}, w.Rules.Fixed...), w.Step.Name, w.Step.Now, w.HomeID).Scan(&held, &step, &idle, &same, &current); err != nil {
+			w.Repo, w.Home, w.Token, names, commits, generations, append([]string{}, w.Rules.Protected...), append([]string{}, w.Rules.Fixed...), w.Step.Name, w.Step.Now, w.HomeID, w.ClosedID).Scan(&held, &step, &idle, &same, &current); err != nil {
 			return err
 		}
 		if !current || !step || !held || !idle || !same {
 			return sqlcore.SwitchRefused(false, "", w.Home, step, held, idle, current)
 		}
 		for _, st := range []sqlcore.Stmt{
-			{SQL: `UPDATE repos SET home = $2, home_guards = $3, home_id = $4 WHERE path = substr($1, 8)`, Args: []any{w.Repo, w.Home, sqlcore.EncodeGuards(&w.Guards), meta.NewHomeID()}},
+			{SQL: `UPDATE repos SET home = $2, home_guards = $3, home_id = $4, home_opening = $5 WHERE path = substr($1, 8)`, Args: []any{w.Repo, w.Home, sqlcore.SwitchGuards(w), meta.NewHomeID(), sqlcore.EncodeOpening(w)}},
 			{SQL: `INSERT INTO home_refs (repo, name, commit_sha) SELECT $1, * FROM unnest($2::text[], $3::text[])
 				ON CONFLICT (repo, name) DO UPDATE SET commit_sha = EXCLUDED.commit_sha`, Args: []any{w.Repo, guarded, accepted}},
 			{SQL: `WITH refs AS (DELETE FROM repo_move_refs WHERE repo = $1) DELETE FROM repo_moves WHERE repo = $1`, Args: []any{w.Repo}},

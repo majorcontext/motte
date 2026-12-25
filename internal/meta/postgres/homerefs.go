@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -19,8 +20,8 @@ import (
 func (s *Store) SetHomeGuards(ctx context.Context, repo, homeID string, g meta.HomeGuards, e meta.AuditEntry) error {
 	return homeErr("set home guards", s.fenced(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE repos SET home_guards = $2 WHERE 'native:' || path = $1 AND path = substr($1, 8) AND home IS NOT NULL AND COALESCE(home_id, '') = $3`, repo, sqlcore.EncodeGuards(&g), homeID)
-		if pgErr := (*pgconn.PgError)(nil); errors.As(err, &pgErr) && pgErr.ConstraintName == sqlcore.ClosedWithoutGuards {
-			return meta.ErrHomeClosed
+		if pgErr := (*pgconn.PgError)(nil); errors.As(err, &pgErr) {
+			return cmp.Or(sqlcore.GuardsRefused(pgErr.ConstraintName), err)
 		}
 		if err != nil {
 			return err
@@ -163,7 +164,7 @@ func (s *Store) writeTips(ctx context.Context, op, sql, repo, homeID string, tip
 
 func homeErr(op string, err error) error {
 	var conflict *meta.HomeRefConflict
-	if errors.Is(err, meta.ErrNotFound) || errors.Is(err, meta.ErrHomeClosed) || errors.Is(err, meta.ErrHomeChanged) || errors.As(err, &conflict) {
+	if errors.Is(err, meta.ErrNotFound) || errors.Is(err, meta.ErrHomeClosed) || errors.Is(err, meta.ErrHomeOpening) || errors.Is(err, meta.ErrHomeChanged) || errors.As(err, &conflict) {
 		return err
 	}
 	return opErr(op, err)

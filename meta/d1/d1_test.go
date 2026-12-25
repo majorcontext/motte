@@ -284,7 +284,7 @@ func TestAHoldRefusesARefListThatNoSwitchCanBind(t *testing.T) {
 	}
 	const repo = "native:many"
 	commit := strings.Repeat("a", 40)
-	_, move := s.StartMove(t.Context(), repo, "east", "")
+	_, move := s.StartMove(t.Context(), repo, "east", "", "")
 	if err := s.CreateRepo(t.Context(), meta.Repo{Path: "many", Name: "m", Owner: "o1"}, repo, commit); err != nil || !errors.Is(move, meta.ErrNotFound) {
 		t.Fatal(err, move)
 	}
@@ -295,7 +295,7 @@ func TestAHoldRefusesARefListThatNoSwitchCanBind(t *testing.T) {
 		}
 	}
 	fill(1, 3900)
-	if _, err := s.StartMove(t.Context(), repo, "east", ""); err != nil {
+	if _, err := s.StartMove(t.Context(), repo, "east", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.HoldMove(t.Context(), repo, "run", time.Hour); err != nil {

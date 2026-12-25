@@ -160,7 +160,7 @@ func (s *Server) startHomeMove(w http.ResponseWriter, r *http.Request, _ call) e
 	} else if req.Kid != "" || s.homes.byName[home] == nil {
 		return errBody
 	}
-	m, err := s.index.StartMove(r.Context(), repo, home, req.Kid)
+	m, err := s.index.StartMove(r.Context(), repo, home, req.Kid, "")
 	if err != nil {
 		return err
 	}

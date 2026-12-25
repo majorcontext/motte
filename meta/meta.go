@@ -78,6 +78,9 @@ type Repo struct {
 	CreatedAt         time.Time
 	Home, HomeID      string
 	Guards            *HomeGuards
+	// Opening is set between SwitchHome to a closed copy and FinishOpen. The copy at Home may still be closed then, and
+	// Guards is nil.
+	Opening *HomeOpening
 }
 
 // RefRules are the ref patterns of a repository: ref names, or prefixes that end in "*". A Fixed ref can be created and

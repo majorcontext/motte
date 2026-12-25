@@ -146,7 +146,8 @@ count cmd/motte-vfsd processes 1
 # One case of the conformance suite covers the proven commits: 1 more.
 # One case of the conformance suite covers the late calls of an earlier time with the same home: 1 more.
 # One case of the conformance suite covers the recorded tips of a home: 1 more.
-count meta/d1 servers 104
+# Two cases of the conformance suite cover the open of a closed copy and the end of the move to it: 2 more.
+count meta/d1 servers 106
 # TestRealProxy starts one wrangler process for each of its two cases when MOTTE_D1_WRANGLER=1; CI does not set it.
 count meta/d1 processes 2
 # One schema for each conformance case, with the 8 position conformance cases, the paged listing of pending lands, and the search manifest swap and its race against a collector.
@@ -167,7 +168,8 @@ count meta/d1 processes 2
 # One case of the conformance suite covers the proven commits: 1 more.
 # One case of the conformance suite covers the late calls of an earlier time with the same home: 1 more.
 # One case of the conformance suite covers the recorded tips of a home: 1 more.
-count internal/meta/postgres schemas 131
+# Two cases of the conformance suite cover the open of a closed copy and the end of the move to it: 2 more.
+count internal/meta/postgres schemas 133
 count internal/meta/postgres processes 1
 # The durability test of a small commit starts a PostgreSQL cluster with fsync on of its own, because the cluster of pgtest turns fsync off: initdb, the first postgres and the postgres that it starts again after a kill -9: 3 processes.
 count internal/meta/postgres/durable processes 3
