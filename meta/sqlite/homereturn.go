@@ -85,17 +85,17 @@ func (s *Store) ClosedHome(ctx context.Context, repo, kid string) (meta.ClosedHo
 		func() ([]meta.Ref, error) { return s.storedRefs(ctx, repo) })
 }
 
-func (s *Store) RekeyClosed(ctx context.Context, repo, kid, next string, e meta.AuditEntry) error {
+func (s *Store) RekeyClosed(ctx context.Context, k meta.HomeRekey, e meta.AuditEntry) error {
 	a := e.Actor
 	done, err := s.unit(ctx, "rekey closed home", 1, []sqlcore.Stmt{
-		{SQL: sqlcore.RekeyAudit, Args: []any{e.ID, micros(), e.Route, e.Repo, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID, kid}},
-		{SQL: sqlcore.RekeyClosed, Args: []any{repo, kid, next}},
+		{SQL: sqlcore.RekeyAudit, Args: []any{e.ID, micros(), e.Route, e.Repo, e.Ref, e.Result, a.Principal, a.Device, a.Agent, a.Label, string(a.Class), e.RequestID, k.Kid, k.Home}},
+		{SQL: sqlcore.RekeyClosed, Args: []any{k.Repo, k.Kid, k.Next, k.Home}},
 	})
 	if err != nil || done {
 		return err
 	}
-	h, _, _, err := s.homeState(ctx, repo)
-	return sqlcore.Refused(err, h.Closed(kid), meta.ErrClosedToOther)
+	h, _, _, err := s.homeState(ctx, k.Repo)
+	return sqlcore.Refused(err, h.Rekeys(k), meta.ErrClosedToOther)
 }
 
 func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry) error {

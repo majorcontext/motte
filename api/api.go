@@ -222,6 +222,8 @@ type Ref struct {
 	Fixed     bool `json:"fixed,omitempty"`
 	// Home names the server that answered, when the repository has its home elsewhere. Only a read of one ref has it.
 	Home string `json:"home,omitempty"`
+	// Closed is a ref of a repository that the server of the key took back, and that takes no write here any more.
+	Closed bool `json:"closed,omitempty"`
 }
 
 type Refs struct {
@@ -415,15 +417,18 @@ type AcceptHomeRef struct {
 	To   string `json:"to"`
 }
 
-// StartHomeMove is the body of PUT /v1/repos/{path}/home-move, which starts the move of a repository of this server to
-// the server Home, or finds the one that is there.
+// StartHomeMove is the body of PUT /v1/repos/{path}/home-move, which starts the move of a repository of this server, or
+// finds the one that is there: to the new home Home, or back to the server of the key Kid. It has one of the two.
 type StartHomeMove struct {
-	Home string `json:"home"`
+	Home string `json:"home,omitempty"`
+	Kid  string `json:"kid,omitempty"`
 }
 
 // HomeMove is a move that has not switched yet. HoldUntil is the end of its last hold, also when that is over.
+// Kid is the key of the server that takes the repository back, in a move back.
 type HomeMove struct {
 	Home      string     `json:"home"`
+	Kid       string     `json:"kid,omitempty"`
 	StartedAt time.Time  `json:"started_at"`
 	HoldUntil *time.Time `json:"hold_until,omitempty"`
 }
@@ -483,12 +488,53 @@ type HomeReturnPass struct {
 	Complete bool `json:"complete"`
 }
 
+// HomeReturn is the answer of GET /v1/repos/{path}/home-return. Kid is the key of this server at Home, and Closed means that
+// Home is closed towards it, so only the open is left.
+type HomeReturn struct {
+	Home   string `json:"home"`
+	Kid    string `json:"kid"`
+	Closed bool   `json:"closed"`
+}
+
+// CloseHomeReturn is the body of POST /v1/repos/{path}/home-return/close. Token is the run that holds the move back at the
+// home.
+type CloseHomeReturn struct {
+	Token string `json:"token"`
+}
+
+// CloseHome is the body of POST /v1/vcs/home/close, which only the key of another server can send. Refs are all refs of
+// the repository.
+type CloseHome struct {
+	Token string `json:"token"`
+	Refs  []Ref  `json:"refs"`
+}
+
+// LastHome is the answer of GET /v1/vcs/home/last: what a closed repository holds for ever. Generation is at least each
+// generation that the server gave.
+type LastHome struct {
+	Refs       []Ref    `json:"refs"`
+	Rules      RefRules `json:"rules"`
+	Generation int64    `json:"generation"`
+}
+
+// RekeyHome is the body of PUT /v1/repos/{path}/home-move/key, which closes a closed repository towards the key Next in
+// place of Kid.
+type RekeyHome struct {
+	Kid  string `json:"kid"`
+	Next string `json:"next"`
+}
+
 // MoveReason is Details["reason"] of CodeHomeMoveRefused.
 type MoveReason string
 
 const (
 	MoveHomeHere     MoveReason = "home_here"
 	MoveHistoryLarge MoveReason = "history_too_large"
+	MoveBadKey       MoveReason = "bad_key"
+	MoveNone         MoveReason = "no_move"
+	MoveNotClosed    MoveReason = "not_closed"
+	MoveOtherKey     MoveReason = "other_key"
+	MoveNotProven    MoveReason = "not_proven"
 	MoveOtherHome    MoveReason = "other_home"
 	MoveUnknownHome  MoveReason = "unknown_home"
 	MoveHomeNotNew   MoveReason = "home_not_new"

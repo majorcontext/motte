@@ -880,11 +880,56 @@ func (c *Client) PassHomeReturn(ctx context.Context, path string) (out api.HomeR
 }
 
 func (c *Client) pass(ctx context.Context, path, kind string, in, out any) error {
+	return c.long(ctx, in, out, path, kind, "pass")
+}
+
+// long posts a step of a move that waits for the other server.
+func (c *Client) long(ctx context.Context, in, out any, route ...string) error {
 	budget := c.budget
 	if !c.set {
 		budget = DefaultPassBudget
 	}
-	return c.doWithin(ctx, budget, http.MethodPost, "/v1/repos"+segs(path, kind, "pass"), in, out)
+	return c.doWithin(ctx, budget, http.MethodPost, "/v1/repos"+segs(route...), in, out)
+}
+
+// HomeReturn reads which key the server uses at the home of the repository at path, and whether the home is closed.
+func (c *Client) HomeReturn(ctx context.Context, path string) (out api.HomeReturn, err error) {
+	err = c.do(ctx, http.MethodGet, "/v1/repos"+segs(path, "home-return"), nil, &out)
+	return out, err
+}
+
+// CloseHomeReturn closes the home of the repository at path for ever, in the hold of the run token at the home. After it
+// nobody writes the repository until OpenHomeReturn. A repeat is no error.
+func (c *Client) CloseHomeReturn(ctx context.Context, path, token string) error {
+	return c.long(ctx, api.CloseHomeReturn{Token: token}, nil, path, "home-return", "close")
+}
+
+// OpenHomeReturn makes the server the home of the repository at path again, with the refs and the rules of the closed one.
+func (c *Client) OpenHomeReturn(ctx context.Context, path string) error {
+	return c.long(ctx, nil, nil, path, "home-return", "open")
+}
+
+// StartHomeReturn starts, at the home, the move of the repository at path back to the server of the key kid.
+func (c *Client) StartHomeReturn(ctx context.Context, path, kid string) (out api.HomeMove, err error) {
+	err = c.do(ctx, http.MethodPut, "/v1/repos"+segs(path, "home-move"), api.StartHomeMove{Kid: kid}, &out)
+	return out, err
+}
+
+// RekeyHome closes the closed repository at path towards another key. When the server of the old key opened already, a
+// key of a third server makes two homes.
+func (c *Client) RekeyHome(ctx context.Context, path string, k api.RekeyHome) error {
+	return c.do(ctx, http.MethodPut, "/v1/repos"+segs(path, "home-move", "key"), k, nil)
+}
+
+// CloseHome ends the time of the server as the home of the repository of the grant, which another server signs.
+func (c *Client) CloseHome(ctx context.Context, h api.CloseHome) error {
+	return c.do(ctx, http.MethodPost, "/v1/vcs/home/close", h, nil)
+}
+
+// LastHome reads the refs and the rules of a repository that is closed towards the key of the grant.
+func (c *Client) LastHome(ctx context.Context) (out api.LastHome, err error) {
+	err = c.do(ctx, http.MethodGet, "/v1/vcs/home/last", nil, &out)
+	return out, err
 }
 
 // HoldHomeMove holds the writes of the repository at path for a move, or ends the hold.

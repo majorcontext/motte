@@ -49,6 +49,11 @@ type moveRefused struct {
 var moveTexts = map[api.MoveReason]string{
 	api.MoveHomeHere:     "the home of the repository is this server",
 	api.MoveHistoryLarge: "the history has too many commits, or one commit adds too many files, for the check that it is here",
+	api.MoveBadKey:       "the key is no live key of the server that takes the repository back, with read and write for this repository",
+	api.MoveNone:         "no move back of the repository runs at its home",
+	api.MoveNotClosed:    "the home of the repository is not closed",
+	api.MoveOtherKey:     "the move back or the closed repository belongs to another key",
+	api.MoveNotProven:    "this server does not hold all that a ref at the home reaches: run the pass again",
 	api.MoveOtherHome:    "the repository moves to another home already: abandon that move first",
 	api.MoveUnknownHome:  "this server has no address for the home of the move",
 	api.MoveHomeNotNew:   "the repository at the home is not as its create left it",
@@ -90,11 +95,13 @@ func (e *moveRefused) details() map[string]any {
 // asMoveRefused names the errors of meta.RepoMoveStore.
 func asMoveRefused(err error) error {
 	for cause, reason := range map[error]api.MoveReason{
-		meta.ErrMoveDiffers: api.MoveOtherHome,
-		meta.ErrHoldLost:    api.MoveHoldLost,
-		meta.ErrLandsOpen:   api.MoveLandsOpen,
-		meta.ErrRefsMoved:   api.MoveRefsMoved,
-		meta.ErrTooManyRefs: api.MoveTooManyRefs,
+		meta.ErrMoveDiffers:   api.MoveOtherHome,
+		meta.ErrHoldLost:      api.MoveHoldLost,
+		meta.ErrLandsOpen:     api.MoveLandsOpen,
+		meta.ErrRefsMoved:     api.MoveRefsMoved,
+		meta.ErrTooManyRefs:   api.MoveTooManyRefs,
+		meta.ErrHomeHere:      api.MoveHomeHere,
+		meta.ErrClosedToOther: api.MoveOtherKey,
 	} {
 		if errors.Is(err, cause) {
 			return &moveRefused{reason: reason}
@@ -122,7 +129,7 @@ func (s *Server) registerHomeMove(mux *http.ServeMux) {
 }
 
 func moveView(m meta.RepoMove) api.HomeMove {
-	out := api.HomeMove{Home: m.Home, StartedAt: m.StartedAt}
+	out := api.HomeMove{Home: m.Home, Kid: m.Kid, StartedAt: m.StartedAt}
 	if !m.HoldUntil.IsZero() {
 		out.HoldUntil = &m.HoldUntil
 	}
@@ -143,10 +150,17 @@ func (s *Server) startHomeMove(w http.ResponseWriter, r *http.Request, _ call) e
 	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
-	if s.homes.byName[req.Home] == nil {
+	repo, home := repos.Text(r.PathValue("path")), req.Home
+	if req.Kid != "" && home == "" {
+		key, err := s.returnKey(r, req.Kid, repo)
+		if err != nil {
+			return err
+		}
+		home = key.Principal
+	} else if req.Kid != "" || s.homes.byName[home] == nil {
 		return errBody
 	}
-	m, err := s.index.StartMove(r.Context(), repos.Text(r.PathValue("path")), req.Home, "")
+	m, err := s.index.StartMove(r.Context(), repo, home, req.Kid)
 	if err != nil {
 		return err
 	}
@@ -159,7 +173,7 @@ func (s *Server) startHomeMove(w http.ResponseWriter, r *http.Request, _ call) e
 type homeStep struct {
 	s          *Server
 	repo, name string
-	home       string
+	home, kid  string
 	// until is the last end that the step gave to the store.
 	until      time.Time
 	unanswered bool
@@ -180,7 +194,7 @@ func (s *Server) inStep(ctx context.Context, repo string, do func(*homeStep) err
 	if err != nil {
 		return err
 	}
-	st.home = m.Home
+	st.home, st.kid = m.Home, m.Kid
 	err = do(st)
 	if !st.unanswered && !st.ended {
 		if free := s.index.PutMovedRefs(context.WithoutCancel(ctx), repo, st.now(), st.done); err == nil {
@@ -276,6 +290,9 @@ type refsPass struct {
 // newPass reads what the step needs: the refs of here, and then the ones of the home. No write of another step can
 // change those any more.
 func (st *homeStep) newPass(ctx context.Context, withoutUpstream bool) (*refsPass, []meta.Ref, error) {
+	if st.kid != "" {
+		return nil, nil, &moveRefused{reason: api.MoveOtherHome, home: st.home}
+	}
 	parsed, err := store.ParseRepo(st.repo)
 	if err != nil {
 		return nil, nil, err

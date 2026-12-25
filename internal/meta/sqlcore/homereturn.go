@@ -23,11 +23,11 @@ var (
 	// StoredRefs lists the refs of the repo ?1 with a name after ?2, at most ?3, wherever its home is.
 	StoredRefs = `SELECT name, commit_sha, generation FROM refs WHERE repo = ?1 AND name > ?2 ORDER BY name LIMIT ?3`
 
-	// RekeyClosed closes the repo ?1 towards ?3 in place of ?2.
-	RekeyClosed = `UPDATE repos SET home_kid = ?3 WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND home_kid = ?2`
+	// RekeyClosed closes the repo ?1 with the home ?4 towards ?3 in place of ?2.
+	RekeyClosed = `UPDATE repos SET home_kid = ?3 WHERE 'native:' || path = ?1 AND path = substr(?1, 8) AND home_kid = ?2 AND home = ?4`
 
-	// RekeyAudit is an audit row for the repo ?4 closed towards ?13, in the unit of RekeyClosed. It runs first.
-	RekeyAudit = `INSERT INTO audit (` + AuditColumns + `) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 FROM repos WHERE 'native:' || path = ?4 AND path = substr(?4, 8) AND home_kid = ?13`
+	// RekeyAudit is an audit row for the repo ?4 with the home ?14 closed towards ?13, in the unit of RekeyClosed. It runs first.
+	RekeyAudit = `INSERT INTO audit (` + AuditColumns + `) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 FROM repos WHERE 'native:' || path = ?4 AND path = substr(?4, 8) AND home_kid = ?13 AND home = ?14`
 )
 
 // HomeState says where the home of a repository is, and towards which key it is closed.
@@ -47,6 +47,17 @@ func (h HomeState) Closed(kid string) error {
 		return meta.ErrHomeHere
 	case h.Kid == "" || h.Kid != kid:
 		return meta.ErrClosedToOther
+	}
+	return nil
+}
+
+// Rekeys is nil when the repository is closed towards the key and the server of k.
+func (h HomeState) Rekeys(k meta.HomeRekey) error {
+	if err := h.Closed(k.Kid); err != nil {
+		return err
+	}
+	if h.Home != k.Home {
+		return &meta.HomeElsewhere{Home: h.Home}
 	}
 	return nil
 }

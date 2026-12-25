@@ -106,12 +106,12 @@ func storedRefs(ctx context.Context, q interface {
 	})
 }
 
-func (s *Store) RekeyClosed(ctx context.Context, repo, kid, next string, e meta.AuditEntry) error {
-	return s.alone(ctx, "rekey closed home", repo, func(tx pgx.Tx, h sqlcore.HomeState) error {
-		if err := h.Closed(kid); err != nil {
+func (s *Store) RekeyClosed(ctx context.Context, k meta.HomeRekey, e meta.AuditEntry) error {
+	return s.alone(ctx, "rekey closed home", k.Repo, func(tx pgx.Tx, h sqlcore.HomeState) error {
+		if err := h.Rekeys(k); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE repos SET home_kid = $2 WHERE path = substr($1, 8)`, repo, next); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE repos SET home_kid = $2 WHERE path = substr($1, 8)`, k.Repo, k.Next); err != nil {
 			return err
 		}
 		return insertAudit(ctx, tx, e)

@@ -66,6 +66,8 @@ func (s *Server) pushHome(r *http.Request, c call, hr *homeRead, w refWrite) (me
 	switch {
 	case err != nil && !absent:
 		return meta.Ref{}, err
+	case cur.Closed:
+		return meta.Ref{}, &homeError{code: api.CodeHomeUnavailable, home: hr.h.name, reason: homeClosed}
 	case cur.Protected:
 		return meta.Ref{}, errProtected
 	case cur.Fixed:

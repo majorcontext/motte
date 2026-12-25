@@ -12,6 +12,7 @@ import (
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/gitproto"
+	"go.majorcontext.com/motte/internal/refname"
 	"go.majorcontext.com/motte/internal/repos"
 	"go.majorcontext.com/motte/internal/store"
 	"go.majorcontext.com/motte/meta"
@@ -25,30 +26,145 @@ const (
 )
 
 func (s *Server) registerHomeReturn(mux *http.ServeMux) {
-	s.handle(mux, "POST /v1/repos/{path}/home-return/pass", s.passHomeReturn, grant.ScopeOperator)
+	for pattern, h := range map[string]func(http.ResponseWriter, *http.Request, call, *homeRead) error{
+		"GET /v1/repos/{path}/home-return":        s.getHomeReturn,
+		"POST /v1/repos/{path}/home-return/pass":  s.passHomeReturn,
+		"POST /v1/repos/{path}/home-return/close": s.closeHomeReturn,
+		"POST /v1/repos/{path}/home-return/open":  s.openHomeReturn,
+	} {
+		s.handle(mux, pattern, func(w http.ResponseWriter, r *http.Request, c call) error {
+			hr, err := s.returning(r)
+			if err != nil {
+				return err
+			}
+			defer hr.wait.Stop()
+			return asMoveRefused(h(w, r, c, hr))
+		}, grant.ScopeOperator)
+	}
+}
+
+// returning is the home of the repository of r, which must be another server.
+func (s *Server) returning(r *http.Request) (*homeRead, error) {
+	path := r.PathValue("path")
+	if !repoPath.MatchString(path) {
+		return nil, errBody
+	}
+	repo := store.Repo{Prefix: repos.Prefix, Path: path}
+	row, err := s.index.Repo(r.Context(), path)
+	if err != nil {
+		return nil, err
+	}
+	if row.Home == "" {
+		return nil, &moveRefused{reason: api.MoveHomeHere}
+	}
+	h, guards, err := s.homeOf(r.Context(), repo, &meta.HomeElsewhere{Home: row.Home})
+	if h == nil {
+		return nil, err
+	}
+	return &homeRead{h: h, guards: guards, repo: repo, wait: h.patience()}, nil
+}
+
+// getHomeReturn says which key an operator names at the home to start the move back.
+func (s *Server) getHomeReturn(w http.ResponseWriter, r *http.Request, _ call, hr *homeRead) error {
+	out := api.HomeReturn{Home: hr.h.name, Kid: hr.h.Signer.Kid, Closed: true}
+	_, err := hr.last(r.Context())
+	var refused *moveRefused
+	if errors.As(err, &refused) && refused.reason == api.MoveNotClosed {
+		out.Closed, err = false, nil
+	}
+	if err != nil {
+		return err
+	}
+	s.writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
+// last reads what the home holds for ever once it is closed towards this server.
+func (hr *homeRead) last(ctx context.Context) (last api.LastHome, err error) {
+	err = hr.h.call(ctx, hr.repo.String(), "last", nil, func(ctx context.Context, cl *client.Client) (err error) {
+		last, err = cl.LastHome(ctx)
+		return err
+	})
+	if err != nil {
+		return last, err
+	}
+	seen := make(map[string]bool, len(last.Refs))
+	for _, ref := range last.Refs {
+		if seen[ref.Name] || !refname.Valid(ref.Name) || !lowerHex(ref.Commit, 40, 40) {
+			return last, &homeError{code: api.CodeHomeUnavailable, home: hr.h.name, reason: homeFailed}
+		}
+		seen[ref.Name] = true
+	}
+	return last, nil
+}
+
+// allProven refuses refs with a commit that this server does not hold with all that it reaches.
+func (s *Server) allProven(ctx context.Context, hr *homeRead, refs []api.Ref) error {
+	known, err := s.index.ProvenCommits(ctx, hr.repo.String())
+	if err != nil {
+		return err
+	}
+	for _, ref := range refs {
+		if _, upstream := upstreamBranch(ref.Name); upstream {
+			continue
+		}
+		if _, ok := slices.BinarySearch(known, ref.Commit); !ok {
+			return &moveRefused{reason: api.MoveNotProven, home: hr.h.name, ref: ref.Name, want: ref.Commit}
+		}
+	}
+	return nil
+}
+
+// closeHomeReturn sends the refs that it proved, so the home closes only with exactly these.
+func (s *Server) closeHomeReturn(w http.ResponseWriter, r *http.Request, _ call, hr *homeRead) error {
+	var req api.CloseHomeReturn
+	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+		return err
+	}
+	if !moveToken.MatchString(req.Token) {
+		return errBody
+	}
+	refs, err := s.homeRefs(r, hr)
+	if err == nil {
+		err = s.allProven(r.Context(), hr, refs)
+	}
+	if err != nil {
+		return err
+	}
+	if err := hr.h.call(r.Context(), hr.repo.String(), "close", moveOnBehalf(), func(ctx context.Context, cl *client.Client) error {
+		return cl.CloseHome(ctx, api.CloseHome{Token: req.Token, Refs: refs})
+	}); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) openHomeReturn(w http.ResponseWriter, r *http.Request, c call, hr *homeRead) error {
+	ctx, repo := r.Context(), hr.repo.String()
+	last, err := hr.last(ctx)
+	if err == nil {
+		err = s.allProven(ctx, hr, last.Refs)
+	}
+	if err != nil {
+		return err
+	}
+	refs := make([]meta.Ref, len(last.Refs))
+	for i, ref := range last.Refs {
+		refs[i] = meta.Ref{Name: ref.Name, Commit: ref.Commit}
+	}
+	if err := s.index.OpenHome(ctx, meta.HomeOpen{Repo: repo, Home: hr.h.name, Keep: upstreamPrefix, Refs: refs, Rules: meta.RefRules(last.Rules), Generation: last.Generation},
+		meta.RepoAudit(meta.HomeMoveRoute, meta.HomeOpened+" "+hr.h.name, repo, "", operatorActor(c))); err != nil {
+		return err
+	}
+	s.notify()
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 // passHomeReturn brings what the refs at the home reach to this server, and proves that all of it is here. It changes no
 // ref, at the home or here.
-func (s *Server) passHomeReturn(w http.ResponseWriter, r *http.Request, _ call) error {
-	path := r.PathValue("path")
-	if !repoPath.MatchString(path) {
-		return errBody
-	}
-	ctx, repo := r.Context(), store.Repo{Prefix: repos.Prefix, Path: path}
-	row, err := s.index.Repo(ctx, path)
-	if err != nil {
-		return err
-	}
-	if row.Home == "" {
-		return &moveRefused{reason: api.MoveHomeHere}
-	}
-	h, guards, err := s.homeOf(ctx, repo, &meta.HomeElsewhere{Home: row.Home})
-	if h == nil {
-		return err
-	}
-	hr := &homeRead{h: h, guards: guards, repo: repo, wait: h.patience()}
-	defer hr.wait.Stop()
+func (s *Server) passHomeReturn(w http.ResponseWriter, r *http.Request, _ call, hr *homeRead) error {
 	out, err := s.proveHome(r, hr)
 	var wait *homeError
 	if err != nil && (!errors.As(err, &wait) || wait.code != api.CodeHomeCopying) {
@@ -219,6 +335,9 @@ func (s *Server) homeRefs(r *http.Request, hr *homeRead) ([]api.Ref, error) {
 	}, func(ctx context.Context) (refs []api.Ref, err error) {
 		err = hr.h.call(ctx, hr.repo.String(), "refs", nil, func(ctx context.Context, cl *client.Client) (err error) {
 			refs, err = cl.Refs(ctx)
+			for i := range refs {
+				refs[i].Closed = false
+			}
 			return err
 		})
 		return refs, err

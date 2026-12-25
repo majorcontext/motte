@@ -52,6 +52,8 @@ const (
 	homeRefused     = "refused"
 	homeFailed      = "failed"
 	homeBadContent  = "bad_content"
+	// homeClosed is a home that took no write because it is the home no more.
+	homeClosed = "closed"
 )
 
 // homeError is a request that needs the home of a repository and has no answer from it yet, or none at all.
@@ -68,6 +70,9 @@ func (e *homeError) Error() string {
 		return "the commit is on its way from the server \"" + e.home + "\": ask again"
 	case api.CodeHomePushing:
 		return "the commit is on its way to the server \"" + e.home + "\", and the ref has not moved: ask again"
+	}
+	if e.reason == homeClosed {
+		return "the server \"" + e.home + "\" is the home of the repository no more, and this server is not yet. A person must finish the move of the repository"
 	}
 	return "the server \"" + e.home + "\", the home of the repository, gave no answer that this server can use: " + e.reason
 }
@@ -237,6 +242,11 @@ func (h *homePeer) failed(ctx context.Context, err error) error {
 		return meta.ErrRefFixed
 	case errors.Is(err, client.ErrGenerationConflict):
 		return homeConflict(err)
+	case errors.Is(err, client.ErrHomeMoveRefused) && errors.As(err, &answer):
+		why, _ := answer.Details["reason"].(string)
+		return &moveRefused{reason: api.MoveReason(why), home: h.name}
+	case errors.Is(err, client.ErrHomeElsewhere):
+		reason = homeClosed
 	case errors.As(err, &answer) && (answer.Status == http.StatusUnauthorized || answer.Status == http.StatusForbidden):
 		reason = homeRefused
 	case errors.As(err, &answer):
@@ -325,6 +335,7 @@ func (h *homePeer) ref(ctx context.Context, repo, name string) (ref api.Ref, err
 		var answer *client.Error
 		if errors.As(err, &answer) {
 			ref.Protected, _ = answer.Details["protected"].(bool)
+			ref.Closed, _ = answer.Details["closed"].(bool)
 		}
 		return err
 	})

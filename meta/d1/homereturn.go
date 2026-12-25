@@ -69,13 +69,13 @@ func (s *Store) ClosedHome(ctx context.Context, repo, kid string) (meta.ClosedHo
 		func() ([]meta.Ref, error) { return s.storedRefs(ctx, repo) })
 }
 
-func (s *Store) RekeyClosed(ctx context.Context, repo, kid, next string, e meta.AuditEntry) error {
-	res, err := s.write(ctx, "rekey closed home", auditStmt(sqlcore.RekeyAudit, e, kid), Q(sqlcore.RekeyClosed, repo, kid, next))
+func (s *Store) RekeyClosed(ctx context.Context, k meta.HomeRekey, e meta.AuditEntry) error {
+	res, err := s.write(ctx, "rekey closed home", auditStmt(sqlcore.RekeyAudit, e, k.Kid, k.Home), Q(sqlcore.RekeyClosed, k.Repo, k.Kid, k.Next, k.Home))
 	if err != nil || res[1].Changes > 0 {
 		return err
 	}
-	h, _, _, err := s.homeState(ctx, repo)
-	return sqlcore.Refused(err, h.Closed(kid), meta.ErrClosedToOther)
+	h, _, _, err := s.homeState(ctx, k.Repo)
+	return sqlcore.Refused(err, h.Rekeys(k), meta.ErrClosedToOther)
 }
 
 func (s *Store) OpenHome(ctx context.Context, o meta.HomeOpen, e meta.AuditEntry) error {

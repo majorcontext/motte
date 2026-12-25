@@ -1,13 +1,21 @@
 package homereads_test
 
 import (
+	"encoding/base64"
+	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/signing"
 	"go.majorcontext.com/motte/testserver"
 )
 
@@ -152,4 +160,200 @@ func TestOnlyARepositoryWithAHomeElsewhereReturns(t *testing.T) {
 	failsWith(t, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(api.MoveHomeHere)})
 	_, err = r.operator().PassHomeReturn(t.Context(), "repo_00000000000000000000000002")
 	failsWith(t, err, 404, api.CodeNotFound, nil)
+}
+
+func (r *rig) homeOperator() *client.Client {
+	return client.New(r.home.URL, client.StaticGrant(r.home.OperatorGrant(r.t)), patient)
+}
+
+// asWest calls home with a grant that key signs.
+func (r *rig) asWest(key grant.Signer, scope grant.Scope) *client.Client {
+	r.t.Helper()
+	claims := grant.Claims{Scope: scope, Repo: repo, Aud: r.front, Exp: r.now().Add(30 * time.Second).Unix()}
+	if scope == grant.ScopeWrite {
+		claims.OnBehalf = &grant.OnBehalf{Principal: "p"}
+	}
+	token, err := key.Mint(claims)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return client.New(r.home.URL, client.StaticGrant(token), patient)
+}
+
+func refusedFor(t *testing.T, err error, reason api.MoveReason) {
+	t.Helper()
+	failsWith(t, err, 409, api.CodeHomeMoveRefused, map[string]string{"reason": string(reason)})
+}
+
+// TestARepositoryComesBack covers each step out of its order, the refs, the rules and the writes at each side, and a
+// write that a server takes while the other one can take it too.
+func TestARepositoryComesBack(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	r := newGuardedRig(t)
+	near, east := r.operator(), r.homeOperator()
+	base := r.line(2, "")
+	r.push(nil, "main", base)
+	if err := east.SetProtectedRefs(ctx, repo, []string{"main", "release"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := near.HomeReturn(ctx, path)
+	if want := (api.HomeReturn{Home: "east", Kid: r.key.Kid}); err != nil || got != want {
+		t.Fatalf("return = %+v, %v, want %+v", got, err, want)
+	}
+	refusedFor(t, near.CloseHomeReturn(ctx, path, run), api.MoveNotProven)
+	refusedFor(t, near.OpenHomeReturn(ctx, path), api.MoveNotClosed)
+	r.returned(2)
+	refusedFor(t, near.CloseHomeReturn(ctx, path, run), api.MoveNone)
+	_, err = east.StartHomeReturn(ctx, path, "sk_none")
+	refusedFor(t, err, api.MoveBadKey)
+	if m, err := east.StartHomeReturn(ctx, path, r.key.Kid); err != nil || m.Home != "west" || m.Kid != r.key.Kid {
+		t.Fatalf("start = %+v, %v", m, err)
+	}
+	_, err = east.PassHomeMove(ctx, path, api.PassHomeMove{})
+	refusedFor(t, err, api.MoveOtherHome)
+	refusedFor(t, near.CloseHomeReturn(ctx, path, run), api.MoveHoldLost)
+	objs, tip := commitOn("pushed late", base)
+	r.push(objs, "topic", tip)
+	if err := east.HoldHomeMove(ctx, path, api.HoldHomeMove{Token: run, Seconds: 60}); err != nil {
+		t.Fatal(err)
+	}
+	refusedFor(t, near.CloseHomeReturn(ctx, path, run), api.MoveNotProven)
+	r.returned(2)
+	refusedFor(t, near.OpenHomeReturn(ctx, path), api.MoveNotClosed)
+	for range 2 {
+		if err := near.CloseHomeReturn(ctx, path, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got, err := near.HomeReturn(ctx, path); err != nil || !got.Closed {
+		t.Errorf("return after the close = %+v, %v, want it closed", got, err)
+	}
+	r.at("topic", tip)
+	last, err := r.reader().Ref(ctx, "topic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := r.node(2)
+	next := r.store(node, "next", tip)[2]
+	closed := map[string]string{"reason": "closed", "home": "east"}
+	_, err = node.SwapRef(ctx, "topic", last.Generation, next)
+	failsWith(t, err, 503, api.CodeHomeUnavailable, closed)
+	_, err = node.SwapRef(ctx, "new", 0, next)
+	failsWith(t, err, 503, api.CodeHomeUnavailable, closed)
+
+	if err := near.OpenHomeReturn(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	refusedFor(t, near.OpenHomeReturn(ctx, path), api.MoveHomeHere)
+	refs, err := r.reader().Refs(ctx)
+	if err != nil || len(refs) != 2 || refs[0].Commit != base || refs[1].Commit != tip || refs[1].Generation <= last.Generation {
+		t.Errorf("refs after the open = %+v, %v, want main at %s and topic at %s above %d", refs, err, base, tip, last.Generation)
+	}
+	if rules, err := near.ProtectedRefs(ctx, repo); err != nil || !slices.Equal(rules, []string{"main", "release"}) {
+		t.Errorf("protected refs after the open = %v, %v", rules, err)
+	}
+	if ref, err := node.SwapRef(ctx, "topic", refs[1].Generation, next); err != nil || ref.Home != "" {
+		t.Errorf("a push after the open = %+v, %v", ref, err)
+	}
+	merge := client.New(r.home.URL, client.StaticGrant(r.home.MergeGrant(t, repo)), patient)
+	if _, err := merge.SwapRef(ctx, "topic", last.Generation, base); !errors.Is(err, client.ErrHomeElsewhere) {
+		t.Errorf("a write at the closed home = %v, want ErrHomeElsewhere", err)
+	}
+}
+
+// TestAHomeClosesOnlyTowardsTheKeyOfItsMove covers the routes for a repository that has no home elsewhere and no move,
+// a hole that stops the close, and a closed home whose key changes.
+func TestAHomeClosesOnlyTowardsTheKeyOfItsMove(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	r := newRig(t)
+	near, east := r.operator(), r.homeOperator()
+	_, err := east.HomeReturn(ctx, path)
+	refusedFor(t, err, api.MoveHomeHere)
+	refusedFor(t, east.CloseHomeReturn(ctx, path, run), api.MoveHomeHere)
+	refusedFor(t, east.OpenHomeReturn(ctx, path), api.MoveHomeHere)
+	refusedFor(t, r.asWest(r.key, grant.ScopeWrite).CloseHome(ctx, api.CloseHome{Token: run}), api.MoveNone)
+	_, err = r.asWest(r.key, grant.ScopeRead).LastHome(ctx)
+	refusedFor(t, err, api.MoveNotClosed)
+
+	other := map[string]grant.Signer{}
+	for _, name := range []string{"west", "north"} {
+		priv, err := signing.Generate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		other[name] = grant.Signer{Kid: signing.KeyID("sk_", priv.Public()), Key: priv}
+		if _, err := east.CreateKey(ctx, api.CreateKeyRequest{Principal: name, PublicKey: base64.StdEncoding.EncodeToString(priv.Public().Raw()), Class: "server", Scopes: []string{"read", "write"}, Repos: []string{repo}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := other["west"].Kid
+	refusedFor(t, east.RekeyHome(ctx, path, api.RekeyHome{Kid: r.key.Kid, Next: next}), api.MoveNotClosed)
+	objs, sha := commitOn("lost", r.line(1, ""))
+	r.push(objs[1:], "hole", sha)
+	r.left(objs, objs[0])
+	if _, err := east.StartHomeReturn(ctx, path, r.key.Kid); err != nil {
+		t.Fatal(err)
+	}
+	if err := east.HoldHomeMove(ctx, path, api.HoldHomeMove{Token: run, Seconds: 60}); err != nil {
+		t.Fatal(err)
+	}
+	refusedFor(t, r.asWest(other["north"], grant.ScopeWrite).CloseHome(ctx, api.CloseHome{Token: run}), api.MoveOtherKey)
+	_, err = near.PassHomeReturn(ctx, path)
+	failsWith(t, err, 503, api.CodeHomeUnavailable, map[string]string{"commit": sha, "object": gitpack.Hash(gitpack.Blob, objs[0].Data).String()})
+	failsWith(t, near.CloseHomeReturn(ctx, path, run), 409, api.CodeHomeMoveRefused, map[string]string{"reason": "not_proven", "ref": "hole", "want": sha})
+
+	r.importTo(client.New(r.home.URL, client.StaticGrant(r.home.ImportGrant(t, repo)), patient), objs[:1])
+	r.returned(3)
+	if err := near.CloseHomeReturn(ctx, path, run); err != nil {
+		t.Fatal(err)
+	}
+	refusedFor(t, east.RekeyHome(ctx, path, api.RekeyHome{Kid: next, Next: r.key.Kid}), api.MoveOtherKey)
+	refusedFor(t, east.RekeyHome(ctx, path, api.RekeyHome{Kid: r.key.Kid, Next: other["north"].Kid}), api.MoveBadKey)
+	if err := east.RekeyHome(ctx, path, api.RekeyHome{Kid: r.key.Kid, Next: next}); err != nil {
+		t.Fatal(err)
+	}
+	refusedFor(t, near.OpenHomeReturn(ctx, path), api.MoveOtherKey)
+	if _, err := r.asWest(r.key, grant.ScopeRead).Refs(ctx); !errors.Is(err, client.ErrHomeElsewhere) {
+		t.Errorf("the refs for the old key = %v, want ErrHomeElsewhere", err)
+	}
+	if last, err := r.asWest(other["west"], grant.ScopeRead).LastHome(ctx); err != nil || len(last.Refs) != 3 {
+		t.Errorf("the last list for the new key = %+v, %v", last, err)
+	}
+}
+
+// TestAPassGoesOnAfterACopyThatIsCut covers a home that ends its answer in the middle of a copy of a proof.
+func TestAPassGoesOnAfterACopyThatIsCut(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	tip := r.line(1500, "")
+	r.set(func(w http.ResponseWriter, q *http.Request) bool {
+		if q.URL.Path != "/v1/vcs/copy" {
+			return false
+		}
+		windows := 0
+		r.forward(w, q, func(_ int, f *api.HistoryFrame) (bool, error) {
+			if windows == 1 {
+				return false, errors.New("cut")
+			}
+			if f.Tag == api.FrameHistoryWindow {
+				windows++
+			}
+			return true, nil
+		})
+		return true
+	})
+	_, err := r.operator().PassHomeReturn(t.Context(), path)
+	failsWith(t, err, 503, api.CodeHomeUnavailable, map[string]string{"reason": "unreachable"})
+	proven, err := testhook.Of(r.near).Meta.ProvenCommits(t.Context(), repo)
+	if err != nil || len(proven) != 0 {
+		t.Errorf("proven after the cut = %v, %v, want none", proven, err)
+	}
+	r.set(nil)
+	r.returned(2)
+	if _, haves := r.seen(); len(haves) < 2 || len(haves[1]) == 0 || !r.holds(tip) {
+		t.Errorf("haves of the second pass = %v, want a second copy from a commit of the first", haves)
+	}
 }

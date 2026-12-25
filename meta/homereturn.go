@@ -53,12 +53,18 @@ type HomeReturnStore interface {
 	CloseHome(ctx context.Context, c HomeClose, e AuditEntry) error
 	// ClosedHome reads a repository that is closed towards kid. ErrHomeHere, ErrClosedToOther.
 	ClosedHome(ctx context.Context, repo, kid string) (ClosedHome, error)
-	// RekeyClosed closes a repository towards next in place of kid and stores e, in one unit. ErrHomeHere, ErrClosedToOther.
-	RekeyClosed(ctx context.Context, repo, kid, next string, e AuditEntry) error
+	// RekeyClosed closes a repository towards k.Next in place of k.Kid and stores e, in one unit. ErrHomeHere,
+	// ErrClosedToOther, and *HomeElsewhere when the home is not k.Home.
+	RekeyClosed(ctx context.Context, k HomeRekey, e AuditEntry) error
 	// OpenHome gives each ref of o.Refs a generation above o.Generation, removes the other refs, replaces the rules, forgets the home
 	// with its guards and accepted commits, and stores e and one event of the kind WriterOperator for each ref that
 	// changed, in one unit. ErrHomeHere, and *HomeElsewhere when the home is not o.Home.
 	OpenHome(ctx context.Context, o HomeOpen, e AuditEntry) error
+}
+
+// HomeRekey replaces the key Kid of the server Home, towards which Repo is closed, with its key Next.
+type HomeRekey struct {
+	Repo, Home, Kid, Next string
 }
 
 // HomeClosed, HomeRekeyed and HomeOpened are the starts of the Result of the audit entries with the Route HomeMoveRoute
