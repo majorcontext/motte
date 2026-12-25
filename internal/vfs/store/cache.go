@@ -864,7 +864,11 @@ func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA, stored func
 		}
 	}
 	n := len(batch)
-	data, err := c.Store.Blobs(ctx, batch)
+	first := ctx
+	if n > 1 {
+		first = WithSizeRefusal(ctx)
+	}
+	data, err := c.Store.Blobs(first, batch)
 	if err != nil && n > 1 {
 		n = 1
 		data, err = c.Store.Blobs(ctx, batch[:1])

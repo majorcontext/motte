@@ -2,11 +2,15 @@ package ctl
 
 import (
 	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/hist"
 	"go.majorcontext.com/motte/internal/vfs/store"
@@ -19,6 +23,7 @@ type countStore struct {
 	asked   atomic.Int64
 	walks   atomic.Int64
 	release chan struct{}
+	err     error
 }
 
 func (s *countStore) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error) {
@@ -34,7 +39,7 @@ func (s *countStore) CommitWalk(context.Context, gitpack.SHA, int) ([]gitpack.Ob
 func (s *countStore) Object(context.Context, gitpack.SHA) (gitpack.Type, []byte, error) {
 	s.objects.Add(1)
 	<-s.release
-	return gitpack.Blob, s.body, nil
+	return gitpack.Blob, s.body, s.err
 }
 
 func get(s *Server, sha gitpack.SHA) any {
@@ -85,6 +90,39 @@ func TestGetReadsTheStoreWhenAHeldBlobDoesNotHashToItsName(t *testing.T) {
 	}
 	if a := get(s, blob); a != (objectAnswer{"blob", "aGVsZA=="}) || st.objects.Load() != 1 {
 		t.Errorf("answer = %+v after %d store requests, want the blob from one", a, st.objects.Load())
+	}
+}
+
+// TestGetAsksOnceForABlobThatTheStoreRefusesAsTooLarge: a blob over the limit in the node cache can be one of another
+// repository, so only the answer of the store ends the requests, and a lost claim ends that answer.
+func TestGetAsksOnceForABlobThatTheStoreRefusesAsTooLarge(t *testing.T) {
+	t.Parallel()
+	absent, large := &client.Error{Code: api.CodeNotFound}, &client.Error{Code: api.CodeObjectTooLarge}
+	st := &countStore{release: make(chan struct{})}
+	close(st.release)
+	s := &Server{Store: st, Cache: store.NewCache(st, t.TempDir())}
+	blob := gitpack.Hash(gitpack.Blob, []byte("large"))
+	p := s.Cache.BlobPath(blob)
+	if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, nil, 0o644), os.Truncate(p, gitpack.MaxObjectBytes+1)); err != nil {
+		t.Fatal(err)
+	}
+	for i, step := range []struct {
+		err   error
+		code  Code
+		calls int64
+	}{
+		{absent, Code(api.CodeNotFound), 1},
+		{large, CodeObjectTooLarge, 2},
+		{absent, CodeObjectTooLarge, 2},
+	} {
+		st.err = step.err
+		if a, _ := get(s, blob).(failure); a.Code != step.code || st.objects.Load() != step.calls {
+			t.Errorf("get %d answered %q after %d store requests, want %q after %d", i, a.Code, st.objects.Load(), step.code, step.calls)
+		}
+	}
+	s.ObserveRefusal(api.CodeClaimLost)
+	if a, _ := get(s, blob).(failure); a.Code != Code(api.CodeNotFound) || st.objects.Load() != 3 {
+		t.Errorf("after a lost claim get answered %q after %d store requests, want the answer of the store", a.Code, st.objects.Load())
 	}
 }
 

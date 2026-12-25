@@ -190,6 +190,14 @@ type call struct {
 	status, in, out atomic.Int64
 }
 
+type sizeRefusalKey struct{}
+
+// WithSizeRefusal marks a read whose caller goes on, or reports the failure itself, when the store refuses an object as
+// too large, so the refusal is no error of the daemon.
+func WithSizeRefusal(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sizeRefusalKey{}, true)
+}
+
 // begin starts the span of a request to route and, when a FUSE operation waits on it, links the two.
 func (s *HTTPStore) begin(ctx context.Context, name, route string) (context.Context, *call) {
 	ctx, span := s.Tel.Start(ctx, name, attribute.String("http.route", route), attribute.String("tier", "store"))
@@ -215,6 +223,8 @@ func (c *call) end(ctx context.Context, objects int, err error) error {
 	case err == nil:
 	case errors.Is(context.Cause(ctx), errRaceLost) && (errors.Is(err, errRaceLost) || errors.Is(err, context.Canceled)):
 		c.s.Tel.Log().DebugContext(ctx, "vcs.client.race_lost", append(c.s.Tel.Corr.LogAttrs(), slog.String("route", c.route))...)
+	case ctx.Value(sizeRefusalKey{}) != nil && errors.Is(err, client.ErrObjectTooLarge):
+		c.s.Tel.Log().InfoContext(ctx, "vcs.client.too_large", append(c.s.Tel.Corr.LogAttrs(), slog.String("route", c.route), slog.Int("http_status", status))...)
 	default:
 		c.s.Tel.LogError(ctx, "vcs.client.error", err, slog.String("route", c.route), slog.Int("http_status", status))
 	}
