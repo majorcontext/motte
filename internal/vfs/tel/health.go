@@ -93,7 +93,8 @@ func (h *Health) emit(ctx context.Context) {
 		args = append(args, slog.Uint64("heap_bytes", v.Uint64()))
 	}
 	if v := samples[2].Value; v.Kind() == metrics.KindFloat64Histogram {
-		args = append(args, slog.Float64("gc_pause_p99_us", h.pauseP99(v.Float64Histogram())*1e6))
+		p99, longest, n := h.pauses(v.Float64Histogram())
+		args = append(args, slog.Float64("gc_pause_p99_us", p99*1e6), slog.Float64("gc_pause_max_us", longest*1e6), slog.Uint64("gc_pauses", n))
 	}
 	h.logger().InfoContext(ctx, "vfs.health", args...)
 }
@@ -112,10 +113,10 @@ func (h *Health) logger() *slog.Logger {
 	return slog.New(slog.DiscardHandler)
 }
 
-// pauseP99 is the 99th percentile, in seconds, of the GC pauses since the last record.
-func (h *Health) pauseP99(hist *metrics.Float64Histogram) float64 {
+// pauses gives the 99th percentile and the longest, in seconds, of the GC pauses since the last record, and their number.
+// Both times are the upper bound of a bucket of the runtime, or the lower bound of its last bucket, which has no upper one.
+func (h *Health) pauses(hist *metrics.Float64Histogram) (p99, longest float64, total uint64) {
 	delta := make([]uint64, len(hist.Counts))
-	var total uint64
 	for i, c := range hist.Counts {
 		if i < len(h.prevPauses) {
 			c -= h.prevPauses[i]
@@ -126,14 +127,18 @@ func (h *Health) pauseP99(hist *metrics.Float64Histogram) float64 {
 	want := uint64(float64(total)*0.99 + 0.999999)
 	var seen uint64
 	for i, c := range delta {
-		if seen += c; c > 0 && seen >= want {
-			if b := hist.Buckets[i+1]; !math.IsInf(b, 1) {
-				return b
-			}
-			return hist.Buckets[i]
+		if c == 0 {
+			continue
+		}
+		longest = hist.Buckets[i+1]
+		if math.IsInf(longest, 1) {
+			longest = hist.Buckets[i]
+		}
+		if seen += c; p99 == 0 && seen >= want {
+			p99 = longest
 		}
 	}
-	return 0
+	return p99, longest, total
 }
 
 func openFDs() int {

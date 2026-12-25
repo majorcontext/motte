@@ -36,6 +36,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/spanexport"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/worldstop"
 )
 
 var logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -55,21 +56,22 @@ var (
 	spanCounts func() (exported, dropped, failed int64)
 )
 
-func main() { os.Exit(run()) }
+func main() { os.Exit(run(os.Args, worldstop.Limit)) }
 
-// run enables trace export when OTEL_EXPORTER_OTLP_ENDPOINT is set, then runs the command.
-func run() int {
-	if len(os.Args) < 2 {
+// run calls limit and enables trace export when OTEL_EXPORTER_OTLP_ENDPOINT is set, then runs the command.
+func run(args []string, limit func()) int {
+	if len(args) < 2 {
 		logger.Error("usage: motte-vfsd COMMAND [flags]; COMMAND is one of mount, csi, csi-registrar, mount-nfs, materialize, import, upstream")
 		return 2
 	}
-	if probe, ok := probeCommands[os.Args[1]]; ok {
-		if err := probe(context.Background(), os.Args[2:]); err != nil {
-			logger.Error("probe failed", "command", os.Args[1], "error", err.Error())
+	if probe, ok := probeCommands[args[1]]; ok {
+		if err := probe(context.Background(), args[2:]); err != nil {
+			logger.Error("probe failed", "command", args[1], "error", err.Error())
 			return 1
 		}
 		return 0
 	}
+	limit()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	var drainEnd time.Time
@@ -104,13 +106,13 @@ func run() int {
 		}()
 	}
 	otel.SetTextMapPropagator(propagation.TraceContext{})
-	cmd, ok := platformCommands[os.Args[1]]
-	err := fmt.Errorf("unknown command %q", os.Args[1])
+	cmd, ok := platformCommands[args[1]]
+	err := fmt.Errorf("unknown command %q", args[1])
 	if ok {
-		err = cmd(ctx, os.Args[2:])
+		err = cmd(ctx, args[2:])
 	}
 	if err != nil {
-		logger.Error("motte-vfsd failed", "command", os.Args[1], "error", err.Error())
+		logger.Error("motte-vfsd failed", "command", args[1], "error", err.Error())
 		return 1
 	}
 	return 0

@@ -22,6 +22,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/transport"
 	"go.majorcontext.com/motte/internal/vfs/transport/transporttest"
+	"go.majorcontext.com/motte/internal/worldstop"
 	"go.majorcontext.com/motte/testserver"
 	"go.majorcontext.com/motte/volume"
 )
@@ -30,7 +31,7 @@ const asDaemon = "MOTTE_VFSD_TEST_AS_DAEMON"
 
 func TestMain(m *testing.M) {
 	if os.Getenv(asDaemon) != "" {
-		os.Exit(run())
+		os.Exit(run(os.Args, worldstop.Limit))
 	}
 	os.Exit(testcount.Run(m))
 }

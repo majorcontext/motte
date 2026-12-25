@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"math"
+	"runtime"
+	"runtime/metrics"
 	"testing"
 )
 
@@ -15,6 +18,7 @@ func TestHealthReportsTheFiguresOfTheHistoryDirectories(t *testing.T) {
 		Hist: func() HistFigures {
 			return HistFigures{Hits: 1, Misses: 2, BadObjects: 3, BadPacks: 4, FetchFailures: 5, Bytes: 6, Evictions: 7, Requests: 9, Unsupported: 10}
 		}}
+	runtime.GC()
 	h.emit(context.Background())
 	var rec map[string]any
 	if err := json.Unmarshal(out.Bytes(), &rec); err != nil {
@@ -25,5 +29,27 @@ func TestHealthReportsTheFiguresOfTheHistoryDirectories(t *testing.T) {
 		if rec[k] != want {
 			t.Errorf("%s = %v, want %v", k, rec[k], want)
 		}
+	}
+	for _, k := range []string{"gc_pauses", "gc_pause_p99_us", "gc_pause_max_us"} {
+		if v, _ := rec[k].(float64); v <= 0 {
+			t.Errorf("%s = %v after a collection", k, rec[k])
+		}
+	}
+}
+
+// Catches a long pause that the percentile hides behind many short ones, and one that is reported again.
+func TestThePausesOfAnIntervalShowTheLongest(t *testing.T) {
+	t.Parallel()
+	h, hist := &Health{}, &metrics.Float64Histogram{Counts: []uint64{200, 0, 1, 0}, Buckets: []float64{0, 1, 2, 60, math.Inf(1)}}
+	if p99, longest, n := h.pauses(hist); p99 != 1 || longest != 60 || n != 201 {
+		t.Errorf("p99 %v, longest %v, %d pauses", p99, longest, n)
+	}
+	hist.Counts = []uint64{201, 0, 1, 0}
+	if p99, longest, n := h.pauses(hist); p99 != 1 || longest != 1 || n != 1 {
+		t.Errorf("the next interval: p99 %v, longest %v, %d pauses", p99, longest, n)
+	}
+	hist.Counts = []uint64{201, 0, 1, 1}
+	if _, longest, _ := h.pauses(hist); longest != 60 {
+		t.Errorf("a pause in the last bucket: longest %v", longest)
 	}
 }
