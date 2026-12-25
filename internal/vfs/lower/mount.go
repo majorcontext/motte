@@ -35,6 +35,13 @@ const (
 	BridgeFS  = "fs"
 )
 
+// UnmountWait is the time that an unmount gives the kernel to end the connection. It ends with the last mount of the file
+// system, and the process that served the mount before a takeover has one in its own namespace until it ends.
+const UnmountWait = 10 * time.Second
+
+// UnmountDrain is the time after UnmountWait in which the servers that are left have to end.
+const UnmountDrain = 5 * time.Second
+
 // MountFUSE mounts v at mnt through the host kernel FUSE.
 func (v *VFS) MountFUSE(ctx context.Context, mnt string, o MountOpts) (*fuse.Server, error) {
 	ctx, span := v.tel.Start(ctx, "vfs.mount", attribute.Bool("direct", o.DirectMount))

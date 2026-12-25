@@ -40,6 +40,8 @@ type mounter interface {
 // lowerLayer is the VFS of an overlay volume and its FUSE mount.
 type lowerLayer interface {
 	mount(ctx context.Context, dir string) error
+	// unmount detaches a mount that stays busy, so the caller has shown that nothing uses it. An error leaves the lower to a
+	// retry.
 	unmount() error
 	close()
 	workspace() ctl.Workspace
@@ -136,6 +138,7 @@ type fuseLower struct {
 	in     intreeMount
 	tel    tel.Telemetry
 	log    string
+	dir    string
 }
 
 func (l *fuseLower) mount(ctx context.Context, dir string) error {
@@ -149,15 +152,19 @@ func (l *fuseLower) mount(ctx context.Context, dir string) error {
 		}
 		return err
 	}
-	l.srv = srv
+	l.srv, l.dir = srv, dir
 	return nil
 }
 
 func (l *fuseLower) unmount() error {
 	if l.in != nil {
-		return l.in.Unmount()
+		return l.in.UnmountUnused(time.Now().Add(lower.UnmountWait))
 	}
-	return l.srv.Unmount()
+	err := l.srv.Unmount()
+	if err != nil && (osMounter{}).unmount(l.dir, syscall.MNT_DETACH) == nil {
+		return nil
+	}
+	return err
 }
 
 func (l *fuseLower) close() {

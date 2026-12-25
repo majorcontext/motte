@@ -53,6 +53,7 @@ type Intree struct {
 
 	ref        mountRef
 	sysUnmount func(path string, flags int) error
+	quiesce    func(context.Context) (int, error)
 	unmounted  bool
 	cond       *sync.Cond
 	exporting  bool
@@ -253,10 +254,28 @@ func (m *Intree) unmountedByUs() bool {
 }
 
 // Unmount unmounts the mount. A server that ends with an error after the kernel unmounted is logged and not returned,
-// because the unmount worked and a caller that retried with a lazy unmount would find nothing to unmount. It never waits for a server that
+// because the unmount worked and a caller that retried with a lazy unmount would find nothing to unmount. It waits for as
+// long as another mount namespace keeps the file system, because a process there can still use it. It never waits for a server that
 // a failed handoff stopped, because that result is already stored. After a handoff it does nothing, because the mount
 // belongs to the new process, and during an export it refuses with ErrExportInProcess.
 func (m *Intree) Unmount() error {
+	return m.unmount(m.kernelUnmount, func() error { <-m.run.done; return nil })
+}
+
+// UnmountUnused is Unmount for a caller that has shown that no process uses the file system in any mount namespace: it
+// detaches a mount that stays busy, and at by it ends the server that another namespace still keeps. Mounts that end together share by and the UnmountDrain after it,
+// so their number multiplies neither. The result is nil only when the server ended; after an error a retry goes on with
+// the server, also when the mount is gone.
+func (m *Intree) UnmountUnused(by time.Time) error {
+	return m.unmount(m.detach, func() error {
+		if m.endsBy(by) {
+			return nil
+		}
+		return m.cutOff(by.Add(UnmountDrain))
+	})
+}
+
+func (m *Intree) unmount(gone, end func() error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.handedOff {
@@ -265,32 +284,90 @@ func (m *Intree) Unmount() error {
 	if m.exporting {
 		return ErrExportInProcess
 	}
-	if err := m.kernelUnmount(); err != nil {
+	if !m.unmounted {
+		if err := gone(); err != nil {
+			return err
+		}
+		m.unmounted = true
+	}
+	if err := end(); err != nil {
 		return err
 	}
-	m.unmounted = true
-	<-m.run.done
 	if m.run.err != nil && !errors.Is(m.run.err, fuse.ErrQuiesced) {
 		slog.Warn("the FUSE server ended with an error after the mount was unmounted", "mnt", m.mnt, "error", m.run.err.Error())
 	}
 	return nil
 }
 
+func (m *Intree) endsBy(by time.Time) bool {
+	t := time.NewTimer(time.Until(by))
+	defer t.Stop()
+	select {
+	case <-m.run.done:
+		return true
+	case <-t.C:
+	}
+	select {
+	case <-m.run.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// endingGrace is the time for a server that refuses a quiesce because its connection has just ended.
+const endingGrace = 100 * time.Millisecond
+
+// cutOff ends the server of a mount that is gone here while another namespace keeps the file system. Nothing uses the
+// file system any more, so no request is lost. A server whose drain fails serves on, which is an error.
+func (m *Intree) cutOff(by time.Time) error {
+	quiesce := m.quiesce
+	if quiesce == nil {
+		quiesce = m.srv.Quiesce
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), by)
+	defer cancel()
+	fd, err := quiesce(ctx)
+	if err != nil {
+		if grace := time.Now().Add(endingGrace); m.endsBy(slices.MinFunc([]time.Time{grace, by}, time.Time.Compare)) {
+			return nil
+		}
+		return fmt.Errorf("the mount %s is gone and its FUSE server did not end: %w", m.mnt, err)
+	}
+	_ = unix.Close(fd)
+	<-m.run.done
+	m.fsys.OnUnmount()
+	slog.Warn("another mount namespace keeps the file system of a mount that is gone here, so its FUSE server was ended", "mnt", m.mnt)
+	return nil
+}
+
 // kernelUnmount unmounts with the retries of fuse.Server.Unmount for a mount that the kernel still counts as busy: five
 // tries with a pause d that starts at 5 ms and grows as d = 2d + 5 ms, as in go-fuse.
 func (m *Intree) kernelUnmount() error {
-	unmount := m.sysUnmount
-	if unmount == nil {
-		unmount = syscall.Unmount
-	}
 	var err error
 	delay := time.Duration(0)
 	for try := range 5 {
-		if err = eintr.Do(func() error { return unmount(m.mnt, 0) }); !errors.Is(err, syscall.EBUSY) || try == 4 {
+		if err = m.umount2(0); !errors.Is(err, syscall.EBUSY) || try == 4 {
 			return err
 		}
 		delay = 2*delay + 5*time.Millisecond
 		time.Sleep(delay)
 	}
 	return err
+}
+
+func (m *Intree) detach() error {
+	err := m.kernelUnmount()
+	if err != nil && m.umount2(syscall.MNT_DETACH) == nil {
+		return nil
+	}
+	return err
+}
+
+func (m *Intree) umount2(flags int) error {
+	unmount := m.sysUnmount
+	if unmount == nil {
+		unmount = syscall.Unmount
+	}
+	return eintr.Do(func() error { return unmount(m.mnt, flags) })
 }

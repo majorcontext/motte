@@ -5,9 +5,10 @@ package fuseoverlay
 import (
 	"context"
 	"errors"
+	"time"
 )
 
-type intreeMount interface{ Unmount() error }
+type intreeMount interface{ UnmountUnused(by time.Time) error }
 
 func (*fuseLower) mountIntree(context.Context, string) error {
 	return errors.New("the in-tree FUSE server needs linux amd64 or arm64")

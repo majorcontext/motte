@@ -4,12 +4,13 @@ package fuseoverlay
 
 import (
 	"context"
+	"time"
 
 	"go.majorcontext.com/motte/internal/vfs/lower"
 )
 
 type intreeMount interface {
-	Unmount() error
+	UnmountUnused(by time.Time) error
 	Export(context.Context) (*lower.Exported, error)
 }
 
