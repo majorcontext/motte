@@ -262,8 +262,8 @@ npx wrangler r2 bucket lock add example-motte-backup complete motte/complete/ --
    ```
 
    Then add the three rules again, as above. Without them nothing is protected, so turn the key of the job off for that time.
-7. Delete the older files in `gs://BUCKET-exports`, and each older Cloud SQL backup (`gcloud sql backups list --instance motte`, then `gcloud sql backups delete ID --instance motte`).
-8. Set `server_count = 1` and apply. Resume the backup with `gcloud scheduler jobs resume`.
+7. Delete the older files in `gs://BUCKET-exports`, and each older Cloud SQL backup (`gcloud sql backups list --instance motte --project PROJECT_ID`, then `gcloud sql backups delete ID --instance motte --project PROJECT_ID`).
+8. Set `server_count = 1` and apply. Resume the backup with `gcloud scheduler jobs resume motte-backup --project PROJECT_ID --location us-east1`.
 
 Google can still bring the data back for 7 days: the bucket keeps deleted objects, and Cloud SQL keeps its logs for a point-in-time restore. Only the time removes these. The path of the repository, the time of its delete and the names of its workspaces stay in the database for good.
 
