@@ -182,13 +182,66 @@ func TestProtectedRefsRouteRules(t *testing.T) {
 	refuses(t, op.SetProtectedRefs(ctx, "no-colon", []string{"main"}), client.ErrInvalidBody, 400)
 	for name, c := range map[string]*client.Client{"node": e.Client(e.nodeGrant("ws1", 1)), "merge": e.Client(e.MergeGrant(t, repoText)), "read": e.Client(e.readGrant(repoText))} {
 		refuses(t, c.SetProtectedRefs(ctx, repoText, []string{"main"}), client.ErrRepoForbidden, 403)
-		_, err := c.ProtectedRefs(ctx, repoText)
-		if !strings.Contains(fmt.Sprint(err), "403") {
+		if _, err := c.ProtectedRefs(ctx, repoText); name != "read" && !strings.Contains(fmt.Sprint(err), "403") {
 			t.Errorf("%s grant read the list: %v", name, err)
 		}
 	}
 	if got, err := op.ProtectedRefs(ctx, repoText); err != nil || len(got) != 0 {
 		t.Errorf("a repo with none = %v, %v", got, err)
+	}
+	readsItsRepoOnly(t, e)
+}
+
+// readsItsRepoOnly checks that a read grant reads the entry and the protected refs of its repository, and that the answer
+// for another one is the same whether or not it exists.
+func readsItsRepoOnly(t *testing.T, e *env) {
+	ctx := context.Background()
+	op := e.Client(e.operator())
+	var paths [2]string
+	for i := range paths {
+		var err error
+		if paths[i], err = op.CreateRepo(ctx, "w", "o1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := op.SetProtectedRefs(ctx, "native:"+paths[i], []string{"main"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token := e.readGrant("native:" + paths[0])
+	c := e.Client(token)
+	want, err := op.Repo(ctx, paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.Repo(ctx, paths[0]); err != nil || got != want {
+		t.Errorf("entry = %+v, %v; want %+v", got, err, want)
+	}
+	if got, err := c.ProtectedRefs(ctx, "native:"+paths[0]); err != nil || len(got) != 1 || got[0] != "main" {
+		t.Errorf("protected refs = %v, %v", got, err)
+	}
+
+	for _, path := range []string{paths[1], "absent", "a:b"} {
+		for _, route := range []string{path, url.PathEscape("native:"+path) + "/protected-refs"} {
+			got := e.call("GET", "/v1/repos/"+route, token, nil)
+			e.want(got, 403, "vcs_repo_forbidden")
+			if text := fmt.Sprint(got.body); !strings.Contains(text, "the repository is not readable") {
+				t.Errorf("%s = %s", route, text)
+			}
+		}
+	}
+	e.want(e.call("GET", "/v1/repos/"+paths[0], e.readGrant("gh:acme/"+paths[0]), nil), 403, "vcs_repo_forbidden")
+	e.want(e.call("GET", "/v1/repos/"+paths[0]+"/home-state", token, nil), 403, "vcs_repo_forbidden")
+	e.want(e.call("GET", "/v1/repos/"+url.PathEscape("native:"+paths[0])+"/fixed-refs", token, nil), 403, "vcs_repo_forbidden")
+
+	if _, err := op.DeleteRepo(ctx, paths[1]); err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{paths[1], "absent"} {
+		token := e.readGrant("native:" + gone)
+		for _, path := range []string{paths[0], "other"} {
+			e.want(e.call("GET", "/v1/repos/"+path, token, nil), 404, "vcs_not_found")
+			e.want(e.call("GET", "/v1/repos/"+url.PathEscape("native:"+path)+"/protected-refs", token, nil), 404, "vcs_not_found")
+		}
 	}
 }
 

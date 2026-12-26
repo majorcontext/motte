@@ -166,7 +166,7 @@ func scopeKind(scope grant.Scope) string {
 
 func (s *Server) registerRefPolicy(mux *http.ServeMux) {
 	s.handle(mux, "PUT /v1/repos/{repo}/protected-refs", s.setProtectedRefs, grant.ScopeOperator)
-	s.handle(mux, "GET /v1/repos/{repo}/protected-refs", s.getRefRules(protectedOf), grant.ScopeOperator)
+	s.handle(mux, "GET /v1/repos/{repo}/protected-refs", s.getRefRules(protectedOf), grant.ScopeOperator, grant.ScopeRead)
 	s.handle(mux, "PUT /v1/repos/{repo}/fixed-refs", s.setFixedRefs, grant.ScopeOperator)
 	s.handle(mux, "GET /v1/repos/{repo}/fixed-refs", s.getRefRules(fixedOf), grant.ScopeOperator)
 }
@@ -215,7 +215,12 @@ func (s *Server) setFixedRefs(w http.ResponseWriter, r *http.Request, c call) er
 }
 
 func (s *Server) getRefRules(list func(meta.RefRules) []string) handlerFunc {
-	return func(w http.ResponseWriter, r *http.Request, _ call) error { return s.getPatterns(w, r, list) }
+	return func(w http.ResponseWriter, r *http.Request, c call) error {
+		if c.claims.Scope == grant.ScopeRead && c.claims.Repo != r.PathValue("repo") {
+			return errForbidden
+		}
+		return s.getPatterns(w, r, list)
+	}
 }
 
 func (s *Server) getPatterns(w http.ResponseWriter, r *http.Request, list func(meta.RefRules) []string) error {

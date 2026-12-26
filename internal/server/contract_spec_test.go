@@ -209,7 +209,11 @@ func TestEveryRouteAcceptsExactlyTheScopesOfTheSpecTable(t *testing.T) {
 		}
 		for _, sc := range matrixScopes {
 			t.Run(fmt.Sprintf("%s with a %s grant", r.pattern, sc), func(t *testing.T) {
-				got := e.call(method, path, tokens[sc], body)
+				token := tokens[sc]
+				if r.pattern == "GET /v1/repos/{path}" && sc == grant.ScopeRead {
+					token = e.readGrant("native:" + pathValue["path"])
+				}
+				got := e.call(method, path, token, body)
 				if routerMiss(got) {
 					t.Fatalf("%s with a %s grant did not reach its handler: %d %s", r.pattern, sc, got.status, got.code)
 				}
@@ -219,6 +223,8 @@ func TestEveryRouteAcceptsExactlyTheScopesOfTheSpecTable(t *testing.T) {
 					}
 				} else if got.status != http.StatusForbidden || got.code != string(api.CodeRepoForbidden) {
 					t.Errorf("%d %s %s with a %s grant, want 403 vcs_repo_forbidden", got.status, got.code, r.pattern, sc)
+				} else if text := fmt.Sprint(got.body); !strings.Contains(text, "message:the scope of the grant does not allow this call") {
+					t.Errorf("%s with a %s grant = %s", r.pattern, sc, text)
 				}
 			})
 		}

@@ -28,7 +28,7 @@ func (s *Server) registerControlPlane(mux *http.ServeMux) {
 		c, _, err := s.namer.Names(r)
 		return c, err
 	})
-	s.handle(mux, "GET /v1/repos/{path}", s.getRepo, grant.ScopeOperator)
+	s.handle(mux, "GET /v1/repos/{path}", s.getRepo, grant.ScopeOperator, grant.ScopeRead)
 	s.handle(mux, "PUT /v1/repos/{path}", s.putRepo, grant.ScopeOperator)
 	s.handle(mux, "DELETE /v1/repos/{path}", s.deleteRepo, grant.ScopeOperator)
 	s.handle(mux, "PUT /v1/workspaces/{id}/claim", s.claim, grant.ScopeOperator)
@@ -296,7 +296,10 @@ func (s *Server) listRepos(w http.ResponseWriter, r *http.Request, _ call) error
 	return nil
 }
 
-func (s *Server) getRepo(w http.ResponseWriter, r *http.Request, _ call) error {
+func (s *Server) getRepo(w http.ResponseWriter, r *http.Request, c call) error {
+	if c.claims.Scope == grant.ScopeRead && c.claims.Repo != repos.Prefix+":"+r.PathValue("path") {
+		return errForbidden
+	}
 	row, err := s.index.Repo(r.Context(), r.PathValue("path"))
 	if err != nil {
 		return err
