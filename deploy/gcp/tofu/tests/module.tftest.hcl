@@ -121,12 +121,19 @@ run "peers_come_first" {
   assert {
     condition = {
       for r in google_compute_security_policy.edge.rule : tostring(r.priority) => r.rate_limit_options[0].rate_limit_threshold[0].count if r.action == "throttle"
-    } == { "1000" = 12000, "1001" = 12000, "2000" = 1200 }
+    } == { "1000" = 12000, "1001" = 12000, "2000" = 1200, "3000" = 1200 }
     error_message = "A peer must meet its higher limit before the general one."
   }
 
   assert {
-    condition     = alltrue([for r in google_compute_security_policy.edge.rule : length(r.match[0].config[0].src_ip_ranges) <= 10 if r.priority >= 1000])
+    condition = [
+      for r in google_compute_security_policy.edge.rule : [r.priority, r.match[0].expr[0].expression] if r.action == "throttle" && length(r.match[0].expr) > 0
+    ] == [[3000, "request.path == '/ready'"]]
+    error_message = "An address outside allowed_source_ranges, such as the uptime check, must reach /ready and nothing else."
+  }
+
+  assert {
+    condition     = alltrue([for r in google_compute_security_policy.edge.rule : length(r.match[0].config[0].src_ip_ranges) <= 10 if length(r.match[0].config) > 0])
     error_message = "Cloud Armor takes at most 10 ranges in a rule."
   }
 }

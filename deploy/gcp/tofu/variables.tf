@@ -160,7 +160,7 @@ variable "deletion_protection" {
 variable "allowed_source_ranges" {
   type        = list(string)
   default     = ["*"]
-  description = "Address ranges that reach the server. The default is every address. Use your own address for a restored server."
+  description = "Address ranges that reach the server. The default is every address. Use your own address for a restored server. /ready answers every address."
 
   validation {
     condition     = length(var.allowed_source_ranges) > 0

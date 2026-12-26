@@ -102,6 +102,34 @@ resource "google_compute_security_policy" "edge" {
     }
   }
 
+  # The uptime check of Google comes from many addresses, which allowed_source_ranges does not hold.
+  dynamic "rule" {
+    for_each = contains(var.allowed_source_ranges, "*") ? [] : [var.requests_per_minute]
+
+    content {
+      priority    = 3000
+      action      = "throttle"
+      description = "/ready for every other address."
+
+      match {
+        expr {
+          expression = "request.path == '/ready'"
+        }
+      }
+
+      rate_limit_options {
+        conform_action = "allow"
+        exceed_action  = "deny(429)"
+        enforce_on_key = "IP"
+
+        rate_limit_threshold {
+          count        = rule.value
+          interval_sec = 60
+        }
+      }
+    }
+  }
+
   rule {
     priority    = 2147483647
     action      = "deny(403)"

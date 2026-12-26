@@ -34,7 +34,7 @@ After the first apply:
 
 ## The root module
 
-Write a private root module that calls the module of a release:
+Write a private root module that calls the module. The `ref` is a release tag or a full commit:
 
 ```hcl
 terraform {
@@ -120,7 +120,7 @@ The module needs OpenTofu, or Terraform, 1.11 or later: the database password is
 | `database_tier` | `db-g1-small` | size of the database |
 | `database_password_version` | `1` | raise it to make a new password |
 | `deletion_protection` | `true` | protects the database and the buckets |
-| `allowed_source_ranges` | `["*"]` | addresses that reach the server |
+| `allowed_source_ranges` | `["*"]` | addresses that reach the server; `/ready` answers every address |
 | `requests_per_minute` | `1200` | limit of one address |
 | `peer_source_ranges` | `[]` | addresses with the higher limit |
 | `peer_requests_per_minute` | `12000` | limit of one address of `peer_source_ranges` |
@@ -168,7 +168,7 @@ The export permission comes from a custom role of the project, because the small
 ## The edge
 
 - Only `/v1/`, `/git/`, `/health` and `/ready` pass. Every other path gets 404. `/metrics` needs no grant, so it stays inside the network.
-- Rules run in this order: other paths, `peer_source_ranges`, `allowed_source_ranges`, deny. A peer so meets only its own limit. The limits count per address and per Google region, and they are not exact.
+- Rules run in this order: other paths, `peer_source_ranges`, `allowed_source_ranges`, `/ready` for every other address when `allowed_source_ranges` has limits, deny. A peer so meets only its own limit. The limits count per address and per Google region, and they are not exact.
 - There is no listener on port 80, because git would send its credential in clear text before a redirect.
 - The load balancer logs every request. The denied ones:
 
@@ -319,7 +319,7 @@ After a real restore, follow `docs/operations.md`, section After a restore, befo
 
 ## Alerts
 
-- **Server not ready**: `https://hostname/ready` fails from more than one place for 5 minutes. It is also on while `server_count` is 0, and when `allowed_source_ranges` shuts Google's checks out.
+- **Server not ready**: `https://hostname/ready` fails from more than one place for 5 minutes. It is also on while `server_count` is 0. `allowed_source_ranges` does not shut Google's checks out, because `/ready` answers every address.
 - **No backup**: no run of the job succeeded in the last 26 hours. It is also on when the job never ran, because the query counts a missing metric as 0. A query over more than 25 hours is a preview feature of Cloud Monitoring; 25 hours would give false alarms when a run needs its retry.
 
 The module sends to `notification_channels` and has no paging service.
@@ -359,7 +359,7 @@ List prices in us-east1, for a month of 730 hours, a small load, 10 GiB of metad
 | Secrets | 0.12 |
 | **Total** | **about 90** |
 
-The backup job, the schedule, the logs and the uptime check stay inside the free amounts at this load. The outside bucket is extra. From September 2027 Google also charges for alert policies, less than 1 USD per month here.
+The backup job, the schedule, the logs and the uptime check stay inside the free amounts at this load. The outside bucket is extra. When `allowed_source_ranges` has limits, `/ready` has one more rule of Cloud Armor, 1.00. From September 2027 Google also charges for alert policies, less than 1 USD per month here.
 
 `db-g1-small` shares its CPU, and **the Cloud SQL SLA does not cover it**. The smallest size with the SLA is `db-custom-1-3840` (1 CPU, 3.75 GB), about 49 USD in place of 26, so 24 more. Set `database_tier` to change it: the database restarts and is away for a few minutes.
 
