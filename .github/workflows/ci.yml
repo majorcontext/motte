@@ -153,6 +153,9 @@ jobs:
       # The ward runners give a check no network, and the init downloads the provider.
       - run: tofu -chdir=deploy/cloudflare/tofu init -backend=false -lockfile=readonly -input=false
       - run: tofu -chdir=deploy/cloudflare/tofu validate
+      - run: tofu -chdir=deploy/gcp/tofu init -backend=false -lockfile=readonly -input=false
+      - run: tofu -chdir=deploy/gcp/tofu validate
+      - run: tofu -chdir=deploy/gcp/tofu test
 
   leak:
     # A fork pull request gets no secrets, so the job cannot run for it.

@@ -101,6 +101,10 @@ git config --global --add credential.https://git.example.com.helper '!motte-key 
 
 motte also runs on Cloudflare. A Container Worker runs `cmd/motte`, R2 holds the objects, and D1 holds the metadata through the `d1proxy` Worker. A Cloudflare Access application is in front of the service. OpenTofu creates the R2 bucket, the D1 database and the Access application, and wrangler deploys the Workers. See [`deploy/cloudflare/README.md`](deploy/cloudflare/README.md).
 
+## Run on Google Cloud
+
+An OpenTofu module runs one server in one Google Cloud project: a VM, Cloud SQL for PostgreSQL, a Cloud Storage bucket, HTTPS for your domain, a daily backup to another provider, and two alerts. See [`deploy/gcp/README.md`](deploy/gcp/README.md).
+
 ## Status and limits
 
 The store service, the client, the workspace daemon and the jj backend exist. [`docs/architecture.md`](docs/architecture.md) describes each part.

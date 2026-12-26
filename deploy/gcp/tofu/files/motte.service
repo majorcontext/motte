@@ -1,0 +1,15 @@
+[Unit]
+Description=motte server
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=-/usr/bin/docker rm --force motte
+ExecStart=/bin/bash /etc/motte/start.sh
+ExecStop=/usr/bin/docker stop --time 75 motte
+TimeoutStartSec=0
+TimeoutStopSec=85
+Restart=always
+RestartSec=5

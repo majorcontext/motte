@@ -1,0 +1,28 @@
+set -euo pipefail
+umask 077
+
+token=$(curl -sSf --retry 5 -H 'Metadata-Flavor: Google' \
+  http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token |
+  sed -n 's/.*"access_token" *: *"\([^"]*\)".*/\1/p')
+password=$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
+  curl -sSf --retry 5 -K - "https://secretmanager.googleapis.com/v1/${password_version}:access" |
+  sed -n 's/.*"data" *: *"\([^"]*\)".*/\1/p' | base64 -d)
+test -n "$password"
+
+mkdir -p /run/motte
+{
+  cat /etc/motte/environment
+  printf 'MOTTE_DATABASE_URL=postgres://motte:%s@${database_host}:5432/motte?sslmode=verify-ca&sslrootcert=/etc/motte/database-ca.pem\n' "$password"
+} > /run/motte/environment
+
+install -d -m 0700 -o 65532 -g 65532 /var/lib/motte/tmp
+memory=$(awk '/^MemTotal:/ { print int($2 * 0.8) }' /proc/meminfo)
+
+exec docker run --rm --name motte \
+  --publish 8080:8080 \
+  --memory "$${memory}k" \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --env-file /run/motte/environment \
+  --volume /etc/motte/database-ca.pem:/etc/motte/database-ca.pem:ro \
+  --volume /var/lib/motte/tmp:/tmp \
+  "${image}"
