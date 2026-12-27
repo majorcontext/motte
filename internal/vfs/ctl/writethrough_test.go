@@ -91,7 +91,7 @@ func TestTreesOfARootThatThisDaemonStoredReadsNothingFromTheStore(t *testing.T) 
 		{Name: "a", Mode: 0o40000, SHA: freshSHA}, {Name: "b", Mode: 0o40000, SHA: otherSHA}})}
 	putWire(t, s, fresh, root)
 	ans, ok := s.trees(t.Context(), request{Op: "trees", SHA: gitpack.Hash(gitpack.Tree, root.Data).String(), MaxSize: 64 << 10}).(treesAnswer)
-	if !ok || len(ans.Objects) != 3 || st.bulk.Load() != 0 || s.Cache.CachedTree(freshSHA) != nil {
+	if !ok || len(ans.Objects) != 3 || st.bulk.Load() != 0 || s.Cache.CachedTree(t.Context(), freshSHA) != nil {
 		t.Fatalf("trees = %+v (%v), store bulk reads %d, want the root and 2 trees from no store read and no put tree in the decoded trees", ans, ok, st.bulk.Load())
 	}
 	ans.release()

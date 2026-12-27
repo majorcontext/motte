@@ -216,7 +216,7 @@ func (b *rawFS) known(id uint64) syscall.Errno {
 	if pd.slot == nodeid.RootSlot {
 		pd.remember(b.v.rootTree)
 	} else if pd.kinds.Load() == nil {
-		pd.remember(b.v.c.CachedTree(pd.sha))
+		pd.remember(b.v.c.CachedTree(context.Background(), pd.sha))
 	}
 	k := pd.kinds.Load()
 	if k == nil {

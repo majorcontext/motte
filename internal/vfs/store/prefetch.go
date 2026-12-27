@@ -78,7 +78,7 @@ func (c *Cache) PrefetchTrees(ctx context.Context, root gitpack.SHA, maxEntries 
 		}
 		sha := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		t := c.CachedTree(sha)
+		t := c.CachedTree(ctx, sha)
 		if t == nil {
 			if loaded >= maxEntries {
 				return out, nil
@@ -135,7 +135,7 @@ func (c *Cache) treesCached(ctx context.Context, root gitpack.SHA) bool {
 	for len(stack) > 0 {
 		sha := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		t := c.CachedTree(sha)
+		t := c.CachedTree(ctx, sha)
 		if t == nil || ctx.Err() != nil {
 			return false
 		}
@@ -172,7 +172,7 @@ func prefetchClass(name string) int {
 	return 2
 }
 
-func (c *Cache) collectBlobs(root gitpack.SHA, maxEntries int) (classes [3][]prefetchBlob, held int, cut bool) {
+func (c *Cache) collectBlobs(ctx context.Context, root gitpack.SHA, maxEntries int) (classes [3][]prefetchBlob, held int, cut bool) {
 	visited := 0
 	seenTree := map[gitpack.SHA]struct{}{root: {}}
 	seenBlob := map[gitpack.SHA]struct{}{}
@@ -180,7 +180,7 @@ func (c *Cache) collectBlobs(root gitpack.SHA, maxEntries int) (classes [3][]pre
 	for len(stack) > 0 {
 		sha := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		t := c.CachedTree(sha)
+		t := c.CachedTree(ctx, sha)
 		if t == nil {
 			continue
 		}
@@ -202,7 +202,7 @@ func (c *Cache) collectBlobs(root gitpack.SHA, maxEntries int) (classes [3][]pre
 					continue
 				}
 				seenBlob[e.SHA] = struct{}{}
-				if c.candidateHeld(e) {
+				if c.candidateHeld(context.Background(), e) {
 					held++
 					continue
 				}
@@ -243,7 +243,7 @@ func (c *Cache) PrefetchBlobs(ctx context.Context, root gitpack.SHA, maxEntries 
 		return out, err
 	}
 	defer releaseSlot(blobPrefetchSlots)
-	classes, held, cut := c.collectBlobs(root, maxEntries)
+	classes, held, cut := c.collectBlobs(ctx, root, maxEntries)
 	out.Held = held
 	out.Complete = !cut
 	var list []prefetchBlob
@@ -305,7 +305,7 @@ func (c *Cache) PrefetchBlobs(ctx context.Context, root gitpack.SHA, maxEntries 
 					return
 				}
 				c.BlobMisses.Add(int64(len(batch)))
-				fl := c.newFlight(chs)
+				fl := c.newFlight(ctx, chs)
 				got, err := c.fetchTraced(ctx, batch, n, fl.release)
 				fl.finish(batch, got)
 				mu.Lock()

@@ -47,6 +47,7 @@ type VFS struct {
 	clk clock.Clock
 	statsState
 	cancelStats context.CancelFunc
+	waitStats   func()
 
 	statMu   sync.Mutex
 	statMemo map[gitpack.SHA]subStats
@@ -153,6 +154,7 @@ func (v *VFS) NodeLogFile() *os.File {
 // Close writes the last vfs.stats record. The upper directory stays on disk.
 func (v *VFS) Close() {
 	v.cancelStats()
+	v.waitStats()
 	if v.cancelPrefetch != nil {
 		v.stopCap()
 		v.cancelPrefetch()
@@ -234,7 +236,7 @@ type subStats struct {
 }
 
 // stats returns file count and bytes under a tree when every subtree is in memory.
-func (v *VFS) stats(t *store.Tree) subStats {
+func (v *VFS) stats(ctx context.Context, t *store.Tree) subStats {
 	v.statMu.Lock()
 	if st, ok := v.statMemo[t.SHA]; ok {
 		v.statMu.Unlock()
@@ -245,12 +247,12 @@ func (v *VFS) stats(t *store.Tree) subStats {
 	for _, e := range t.Entries {
 		switch {
 		case e.IsDir():
-			nt := v.c.CachedTree(e.SHA)
+			nt := v.c.CachedTree(ctx, e.SHA)
 			if nt == nil {
 				st.ok = false
 				continue
 			}
-			c := v.stats(nt)
+			c := v.stats(ctx, nt)
 			st.files += c.files
 			st.bytes += c.bytes
 			st.ok = st.ok && c.ok
@@ -267,12 +269,12 @@ func (v *VFS) stats(t *store.Tree) subStats {
 	}
 	return st
 }
-func (v *VFS) walkFiles(t *store.Tree, yield func(store.Entry) bool) bool {
+func (v *VFS) walkFiles(ctx context.Context, t *store.Tree, yield func(store.Entry) bool) bool {
 	for _, e := range t.Entries {
 		switch {
 		case e.IsDir():
-			if nt := v.c.CachedTree(e.SHA); nt != nil {
-				if !v.walkFiles(nt, yield) {
+			if nt := v.c.CachedTree(ctx, e.SHA); nt != nil {
+				if !v.walkFiles(ctx, nt, yield) {
 					return false
 				}
 			}
@@ -289,7 +291,7 @@ func (v *VFS) walkFiles(t *store.Tree, yield func(store.Entry) bool) bool {
 // openBlob opens the blob of the entry e at the base path p. The first open of a file fetches the small blobs of its
 // neighbours with it, so that a transport that opens the files of a directory pays one round trip, not one for each.
 func (v *VFS) openBlob(ctx context.Context, p string, e store.Entry) (store.BlobFile, error) {
-	bf, err := v.c.Open(ctx, e, v.readAhead(p))
+	bf, err := v.c.Open(ctx, e, v.readAhead(ctx, p))
 	if err == nil {
 		v.noteRead(e.SHA)
 	}
@@ -299,7 +301,7 @@ func (v *VFS) openBlob(ctx context.Context, p string, e store.Entry) (store.Blob
 // readAhead yields blobs worth fetching with the one at p: all files under the highest ancestor
 // directory whose subtree fits one batch, then the entries that follow that directory in depth-first order, or, when no
 // subtree fits, the entries that follow p in depth-first order. The caller stops it at its own limit.
-func (v *VFS) readAhead(p string) func(yield func(store.Entry) bool) {
+func (v *VFS) readAhead(ctx context.Context, p string) func(yield func(store.Entry) bool) {
 	return func(yield func(store.Entry) bool) {
 		comps := strings.Split(p, "/")
 		type frame struct {
@@ -323,7 +325,7 @@ func (v *VFS) readAhead(p string) func(yield func(store.Entry) bool) {
 			if i == len(comps)-1 {
 				break
 			}
-			nt := v.c.CachedTree(t.Entries[idx].SHA)
+			nt := v.c.CachedTree(ctx, t.Entries[idx].SHA)
 			if nt == nil {
 				return
 			}
@@ -331,9 +333,9 @@ func (v *VFS) readAhead(p string) func(yield func(store.Entry) bool) {
 		}
 		// candidate roots: the trees on the path, top-down (stack[0].t is the repository root).
 		for k, f := range stack {
-			st := v.stats(f.t)
+			st := v.stats(ctx, f.t)
 			if st.ok && st.files <= v.c.PrefetchN && st.bytes <= v.c.PrefetchB {
-				if !v.walkFiles(f.t, yield) || k == 0 {
+				if !v.walkFiles(ctx, f.t, yield) || k == 0 {
 					return
 				}
 				v.c.ReadAheadFills.Add(1)
@@ -350,7 +352,7 @@ func (v *VFS) readAhead(p string) func(yield func(store.Entry) bool) {
 			}
 			e := f.t.Entries[f.idx]
 			if e.IsDir() {
-				if nt := v.c.CachedTree(e.SHA); nt != nil {
+				if nt := v.c.CachedTree(ctx, e.SHA); nt != nil {
 					stack = append(stack, frame{nt, -1})
 				}
 				continue

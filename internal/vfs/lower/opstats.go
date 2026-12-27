@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -161,9 +162,28 @@ func percentile(h *[histBuckets]uint32, total uint64, q float64) uint64 {
 
 // mountStats is the in-memory record of one mount between two vfs.stats records.
 type mountStats struct {
-	ops        [numOps]opStat
-	slowDrops  atomic.Uint64
-	slowTokens atomic.Int64 // slow-operation spans left in this interval
+	ops  [numOps]opStat
+	slow slowOps
+}
+
+// slowOp is one operation over the slow threshold.
+type slowOp struct {
+	op    opKind
+	start time.Time
+	took  time.Duration
+	depth int
+	size  int64
+	errno syscall.Errno
+	times tel.OpTimes
+}
+
+// slowOps limits the slow-operation spans of an interval, and keeps the slowest open beside the limit.
+type slowOps struct {
+	mu      sync.Mutex
+	spent   int
+	drops   uint64
+	maxOpen time.Duration
+	kept    *slowOp
 }
 
 const slowSpansPerInterval = 20
@@ -172,13 +192,36 @@ func (m *mountStats) record(op opKind, d time.Duration, errno syscall.Errno, n i
 	m.ops[op].record(d, errno, n)
 }
 
-// slowAllowed spends one slow-operation span of the interval, or counts the span as dropped.
-func (m *mountStats) slowAllowed() bool {
-	if m.slowTokens.Add(-1) >= 0 {
+// admit reports whether o gets one of the spans of the interval. An open that gets none and is the slowest so far is
+// kept until take, and every other operation that gets none is counted as dropped.
+func (s *slowOps) admit(o *slowOp) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	slowest := o.op == opOpen && o.took > s.maxOpen
+	if slowest {
+		s.maxOpen = o.took
+	}
+	if s.spent < slowSpansPerInterval {
+		s.spent++
 		return true
 	}
-	m.slowDrops.Add(1)
+	if slowest {
+		o, s.kept = s.kept, o
+	}
+	if o != nil {
+		s.drops++
+	}
 	return false
+}
+
+// take ends the interval. It returns the open that was kept, or nil when the slowest open has its span, and the number
+// of operations that got none.
+func (s *slowOps) take() (kept *slowOp, drops uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept, drops = s.kept, s.drops
+	s.spent, s.drops, s.maxOpen, s.kept = 0, 0, 0, nil
+	return kept, drops
 }
 
 func errnoList(errs map[syscall.Errno]uint32) string {
@@ -205,6 +248,8 @@ func errnoName(e syscall.Errno) string {
 type extraStats struct {
 	cache cacheShare
 	calls []tel.CallWindow
+	// slowDrops is the number of slow operations that got no span.
+	slowDrops uint64
 }
 
 // cacheShare holds the counts of an interval: tree and blob reads by tier, read-aheads that went on, own-slot uses and lone reads.
@@ -234,13 +279,11 @@ func emitStats(t tel.Telemetry, ctx context.Context, m *mountStats, x extraStats
 		args = append(args, slog.Uint64(w.Kind+"_count", w.Count),
 			slog.Float64(w.Kind+"_total_us", us(uint64(w.Total))), slog.Float64(w.Kind+"_max_us", us(uint64(w.Max))))
 	}
-	drops := m.slowDrops.Swap(0)
-	m.slowTokens.Store(slowSpansPerInterval)
-	if !active && !final {
+	if !active && x.slowDrops == 0 && !final {
 		return false
 	}
 	args = append(args,
-		slog.Uint64("slow_spans_dropped", drops),
+		slog.Uint64("slow_spans_dropped", x.slowDrops),
 		slog.Uint64("tree_memory_hits", x.cache.treeMemory), slog.Uint64("tree_store_reads", x.cache.treeStore),
 		slog.Uint64("blob_disk_hits", x.cache.blobDisk), slog.Uint64("blob_store_reads", x.cache.blobStore),
 		slog.Uint64("readahead_fills", x.cache.readAheadFills),

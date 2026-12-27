@@ -75,7 +75,7 @@ func newBenchTree() *benchTree {
 func walkOrder(c *store.Cache, tr *store.Tree) []store.Entry {
 	var flat []store.Entry
 	for _, d := range tr.Entries {
-		flat = append(flat, c.CachedTree(d.SHA).Entries...)
+		flat = append(flat, c.CachedTree(context.Background(), d.SHA).Entries...)
 	}
 	return flat
 }

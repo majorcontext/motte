@@ -19,7 +19,7 @@ func TestReadAheadOfAFileInASmallDirectoryGoesOnWithTheFilesThatFollowIt(t *test
 	}
 	v := &VFS{c: c, rootTree: store.NewTree(gitpack.Hash(gitpack.Tree, []byte("root")), es), statMemo: map[gitpack.SHA]subStats{}}
 	n := 0
-	v.readAhead("small/a")(func(store.Entry) bool { n++; return true })
+	v.readAhead(t.Context(), "small/a")(func(store.Entry) bool { n++; return true })
 	if n != 8 {
 		t.Errorf("%d candidates, want the 2 files of the small directory and the 6 files after it", n)
 	}

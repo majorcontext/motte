@@ -256,7 +256,7 @@ func BenchmarkLayerFirstAccess(b *testing.B) {
 						b.Error(p, errno)
 						return
 					}
-					f, err := v.c.Open(ctx, vw.be, v.readAhead(p))
+					f, err := v.c.Open(ctx, vw.be, v.readAhead(context.Background(), p))
 					if err != nil {
 						b.Error(p, err)
 						return
@@ -275,7 +275,7 @@ func BenchmarkLayerFirstAccess(b *testing.B) {
 						}
 						ev, _ := v.resolve(ctx, path.Join(p, e.Name))
 						if strings.HasSuffix(e.Name, ".json") {
-							f, err := v.c.Open(ctx, ev.be, v.readAhead(path.Join(p, e.Name)))
+							f, err := v.c.Open(ctx, ev.be, v.readAhead(context.Background(), path.Join(p, e.Name)))
 							if err != nil {
 								b.Error(p, err)
 								return

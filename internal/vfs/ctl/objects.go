@@ -107,7 +107,7 @@ func (s *Server) heldObject(sha gitpack.SHA) (gitpack.Type, []byte, bool) {
 			return gitpack.Blob, data, true
 		}
 	}
-	if t := s.Cache.CachedTree(sha); t != nil {
+	if t := s.Cache.CachedTree(context.Background(), sha); t != nil {
 		data := store.EncodeTree(t.Entries)
 		if gitpack.Hash(gitpack.Tree, data) == sha {
 			return gitpack.Tree, data, true
@@ -428,7 +428,7 @@ func (s *Server) heldTree(sha gitpack.SHA) ([]byte, []gitpack.SHA, bool) {
 			return o.data, kids, true
 		}
 	}
-	t := s.Cache.CachedTree(sha)
+	t := s.Cache.CachedTree(context.Background(), sha)
 	if t == nil {
 		return nil, nil, false
 	}

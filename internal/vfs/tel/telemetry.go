@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -69,6 +70,14 @@ const (
 	DefaultStatsEvery = 30 * time.Second
 )
 
+// SpanTracer is the tracer that starts the spans of the mount.
+func (t Telemetry) SpanTracer() trace.Tracer {
+	if t.Tracer != nil {
+		return t.Tracer
+	}
+	return tracer
+}
+
 func (t Telemetry) Log() *slog.Logger {
 	if t.Logger != nil {
 		return t.Logger
@@ -78,21 +87,13 @@ func (t Telemetry) Log() *slog.Logger {
 
 // start begins a span that carries the correlation attributes.
 func (t Telemetry) Start(ctx context.Context, name string, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
-	tr := t.Tracer
-	if tr == nil {
-		tr = tracer
-	}
-	return tr.Start(ctx, name, trace.WithAttributes(append(t.Corr.SpanAttrs(), attrs...)...))
+	return t.SpanTracer().Start(ctx, name, trace.WithAttributes(append(t.Corr.SpanAttrs(), attrs...)...))
 }
 
 // StartRoot starts a span that has no parent, so that the sampling of a request that happens to run it does not drop
 // it. It is for work that has no request and is rare and long.
 func (t Telemetry) StartRoot(ctx context.Context, name string, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
-	tr := t.Tracer
-	if tr == nil {
-		tr = tracer
-	}
-	return tr.Start(ctx, name, trace.WithNewRoot(), trace.WithAttributes(append(t.Corr.SpanAttrs(), attrs...)...))
+	return t.SpanTracer().Start(ctx, name, trace.WithNewRoot(), trace.WithAttributes(append(t.Corr.SpanAttrs(), attrs...)...))
 }
 
 // FinishTyped ends a span with attrs. A failed span records the Go type of the error and never its text.
@@ -128,21 +129,68 @@ func WithTraceparent(ctx context.Context, traceparent string) context.Context {
 	return propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": traceparent})
 }
 
-// OpTrace collects the store calls that one FUSE operation waits on, so that a slow-operation span can link to them.
+// OpWait names a time of an operation that is no store call.
+type OpWait uint8
+
+const (
+	// WaitFetch is the wait for a fetch that another reader started.
+	WaitFetch OpWait = iota
+	// WaitSlot is the wait for the fetch of another reader without a read of its own, because no single-read slot was free.
+	WaitSlot
+	// WaitLock is the wait for a lock of the node cache or of the decoded trees.
+	WaitLock
+	// LocalWrite is the write of blobs to the node cache.
+	LocalWrite
+	// LargeCopy is the copy of a blob over the object bound from the store to its file, after the answer began.
+	LargeCopy
+	numWaits
+)
+
+const maxOpLinks = 4
+
+// OpTrace collects what one FUSE operation waits on, so that its slow-operation span tells where the time went. A nil
+// OpTrace collects nothing. An operation that waits on nothing allocates no detail.
 type OpTrace struct {
-	mu    sync.Mutex
-	links []trace.Link
-	wait  time.Duration
+	mu sync.Mutex
+	d  *opDetail
+}
+
+type opDetail struct {
+	links   []trace.Link
+	store   time.Duration
+	waits   [numWaits]time.Duration
+	running []*runningCall
+}
+
+type runningCall struct {
+	sc      trace.SpanContext
+	started time.Time
+}
+
+// OpTimes is what an OpTrace holds at one moment. The times can overlap: a store call that streams runs while the
+// blobs that it brought are written.
+type OpTimes struct {
+	// Store is the sum of the store calls that ended.
+	Store time.Duration
+	// Running is the number of store calls that still run, and RunningFor the age of the oldest.
+	Running    int
+	RunningFor time.Duration
+	Waits      [numWaits]time.Duration
+	// Links are the spans of the first store calls, the running ones before the ended ones.
+	Links []trace.Link
 }
 
 type opTraceKey struct{}
 
-const maxOpLinks = 4
-
-// NewOpTrace returns ctx with a new OpTrace that the store calls under ctx report to.
+// NewOpTrace returns ctx with a new OpTrace that the work under ctx reports to.
 func NewOpTrace(ctx context.Context) (context.Context, *OpTrace) {
 	ot := &OpTrace{}
 	return context.WithValue(ctx, opTraceKey{}, ot), ot
+}
+
+// WithoutOpTrace returns ctx without its OpTrace, for work that the operation starts and does not wait on.
+func WithoutOpTrace(ctx context.Context) context.Context {
+	return context.WithValue(ctx, opTraceKey{}, (*OpTrace)(nil))
 }
 
 // OpTraceFrom returns the OpTrace of ctx, or nil.
@@ -151,21 +199,70 @@ func OpTraceFrom(ctx context.Context) *OpTrace {
 	return t
 }
 
-// AddStore records one store call of the operation.
-func (o *OpTrace) AddStore(sc trace.SpanContext, d time.Duration) {
+func (o *OpTrace) detail() *opDetail {
+	if o.d == nil {
+		o.d = &opDetail{}
+	}
+	return o.d
+}
+
+// Since adds the time from start to now to the wait w.
+func (o *OpTrace) Since(w OpWait, start time.Time) {
+	if o == nil {
+		return
+	}
+	d := time.Since(start)
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.wait += d
-	if len(o.links) < maxOpLinks && sc.IsValid() {
-		o.links = append(o.links, trace.Link{SpanContext: sc})
+	o.detail().waits[w] += d
+}
+
+// StartStore records that a store call of the operation starts, and returns the func that records its end.
+func (o *OpTrace) StartStore(sc trace.SpanContext) func() {
+	if o == nil {
+		return func() {}
+	}
+	rc := &runningCall{sc: sc, started: time.Now()}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	d := o.detail()
+	d.running = append(d.running, rc)
+	return func() { o.endStore(rc) }
+}
+
+func (o *OpTrace) endStore(rc *runningCall) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	i := slices.Index(o.d.running, rc)
+	if i < 0 {
+		return
+	}
+	o.d.running = slices.Delete(o.d.running, i, i+1)
+	o.d.store += time.Since(rc.started)
+	if len(o.d.links) < maxOpLinks && rc.sc.IsValid() {
+		o.d.links = append(o.d.links, trace.Link{SpanContext: rc.sc})
 	}
 }
 
-// Waited returns the time that the operation spent on the store and the spans of its first calls.
-func (o *OpTrace) Waited() (time.Duration, []trace.Link) {
+// Times returns what the operation waited on until now.
+func (o *OpTrace) Times() OpTimes {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.wait, append([]trace.Link(nil), o.links...)
+	if o.d == nil {
+		return OpTimes{}
+	}
+	t := OpTimes{Store: o.d.store, Running: len(o.d.running), Waits: o.d.waits}
+	for i, rc := range o.d.running {
+		if i == 0 {
+			t.RunningFor = time.Since(rc.started)
+		}
+		if rc.sc.IsValid() {
+			t.Links = append(t.Links, trace.Link{SpanContext: rc.sc})
+		}
+	}
+	t.Links = append(t.Links, o.d.links...)
+	t.Links = t.Links[:min(len(t.Links), maxOpLinks)]
+	return t
 }
 
 // Tracer is the tracer of the node daemon.

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"syscall"
 
 	"go.majorcontext.com/motte/internal/gitpack"
@@ -11,6 +12,16 @@ type SegStore = segStore
 type SegBlob = segBlob
 
 func OpenSegStore(dir string) (*SegStore, error) { return openSegStore(dir) }
+
+func (s *SegStore) Put(items []SegBlob) (int64, error) {
+	return s.putBlobs(context.Background(), items)
+}
+
+func (s *SegStore) Open(sha gitpack.SHA) (SegHandle, bool) {
+	return s.openBlob(context.Background(), sha)
+}
+
+func (s *SegStore) Has(sha gitpack.SHA) bool { return s.hasBlob(context.Background(), sha) }
 
 func (s *SegStore) Abandon() {
 	s.mu.Lock()

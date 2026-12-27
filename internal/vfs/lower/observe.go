@@ -68,8 +68,11 @@ func (t *opTimer) done(errno syscall.Errno, n int64) {
 	if t.op == opRead && errno == 0 {
 		t.v.noteFirstRead()
 	}
-	if d >= slowThreshold(t.v.tel) && t.v.ms.slowAllowed() {
-		t.v.slowSpan(t, d, errno, n)
+	if d >= slowThreshold(t.v.tel) {
+		op := &slowOp{op: t.op, start: t.start, took: d, depth: t.depth, size: n, errno: errno, times: t.ot.Times()}
+		if t.v.ms.slow.admit(op) {
+			t.v.slowSpan(op, false)
+		}
 	}
 }
 
@@ -80,18 +83,22 @@ func slowThreshold(t tel.Telemetry) time.Duration {
 	return tel.DefaultSlowOp
 }
 
-// slowSpan emits the span of one slow operation, started at the start of the operation.
-func (v *VFS) slowSpan(t *opTimer, d time.Duration, errno syscall.Errno, n int64) {
-	wait, links := t.ot.Waited()
+// slowSpan emits the span of one slow operation, started at the start of the operation. kept marks the slowest open of
+// an interval that had no span left for it.
+func (v *VFS) slowSpan(o *slowOp, kept bool) {
 	attrs := append(v.tel.Corr.SpanAttrs(),
-		attribute.String("op", opNames[t.op]), attribute.Int("path_depth", t.depth), attribute.Int64("size", n),
-		attribute.Bool("waited_on_store", wait > 0), attribute.Int64("store_wait_us", wait.Microseconds()),
-		attribute.Int64("duration_us", d.Microseconds()))
-	if errno != 0 {
-		attrs = append(attrs, attribute.String("errno", errnoName(errno)))
+		attribute.String("op", opNames[o.op]), attribute.Int("path_depth", o.depth), attribute.Int64("size", o.size),
+		attribute.Bool("waited_on_store", o.times.Store > 0 || o.times.Running > 0), attribute.Int64("store_wait_us", o.times.Store.Microseconds()),
+		attribute.Int("store_running", o.times.Running), attribute.Int64("store_running_us", o.times.RunningFor.Microseconds()),
+		attribute.Int64("fetch_wait_us", o.times.Waits[tel.WaitFetch].Microseconds()), attribute.Int64("slot_wait_us", o.times.Waits[tel.WaitSlot].Microseconds()),
+		attribute.Int64("lock_wait_us", o.times.Waits[tel.WaitLock].Microseconds()), attribute.Int64("local_write_us", o.times.Waits[tel.LocalWrite].Microseconds()),
+		attribute.Int64("large_copy_us", o.times.Waits[tel.LargeCopy].Microseconds()),
+		attribute.Int64("duration_us", o.took.Microseconds()), attribute.Bool("kept_slowest", kept))
+	if o.errno != 0 {
+		attrs = append(attrs, attribute.String("errno", errnoName(o.errno)))
 	}
-	_, sp := tel.Tracer().Start(context.Background(), "vfs.slow_op", trace.WithTimestamp(t.start), trace.WithAttributes(attrs...), trace.WithLinks(links...))
-	sp.End(trace.WithTimestamp(t.start.Add(d)))
+	_, sp := v.tel.SpanTracer().Start(context.Background(), "vfs.slow_op", trace.WithTimestamp(o.start), trace.WithAttributes(attrs...), trace.WithLinks(o.times.Links...))
+	sp.End(trace.WithTimestamp(o.start.Add(o.took)))
 }
 
 // noteFirstRead logs how long the first read of the mount came after the volume was published.
@@ -108,8 +115,8 @@ func (v *VFS) startStats(ctx context.Context) {
 	if every <= 0 {
 		every = tel.DefaultStatsEvery
 	}
-	v.ms.slowTokens.Store(slowSpansPerInterval)
-	v.clk.TickerFunc(ctx, every, func() error { v.emitStats(false); return nil })
+	w := v.clk.TickerFunc(ctx, every, func() error { v.emitStats(false); return nil })
+	v.waitStats = sync.OnceFunc(func() { _ = w.Wait() })
 }
 
 // emitStats writes the vfs.stats record of the interval that ends now.
@@ -117,7 +124,12 @@ func (v *VFS) emitStats(final bool) {
 	var x extraStats
 	x.cache = v.cacheShare()
 	x.calls = v.calls.Take()
+	kept, drops := v.ms.slow.take()
+	x.slowDrops = drops
 	emitStats(v.tel, context.Background(), &v.ms, x, final)
+	if kept != nil {
+		v.slowSpan(kept, true)
+	}
 }
 
 // CallStats is the recorder of the control calls and of the store calls that they make.

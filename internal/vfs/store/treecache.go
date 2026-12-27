@@ -61,8 +61,8 @@ func (c *TreeCache) putLocked(t *Tree) {
 	c.n += w
 }
 
-func (c *TreeCache) get(sha gitpack.SHA) (*Tree, bool) {
-	c.mu.Lock()
+func (c *TreeCache) get(ctx context.Context, sha gitpack.SHA) (*Tree, bool) {
+	timedLock(ctx, c.mu.TryLock, c.mu.Lock)
 	defer c.mu.Unlock()
 	return c.getLocked(sha)
 }
@@ -73,8 +73,8 @@ func (c *TreeCache) put(t *Tree) {
 	c.putLocked(t)
 }
 
-func (c *TreeCache) claim(sha gitpack.SHA) (*Tree, <-chan struct{}) {
-	c.mu.Lock()
+func (c *TreeCache) claim(ctx context.Context, sha gitpack.SHA) (*Tree, <-chan struct{}) {
+	timedLock(ctx, c.mu.TryLock, c.mu.Lock)
 	defer c.mu.Unlock()
 	if t, ok := c.getLocked(sha); ok {
 		return t, nil
@@ -86,8 +86,8 @@ func (c *TreeCache) claim(sha gitpack.SHA) (*Tree, <-chan struct{}) {
 	return nil, nil
 }
 
-func (c *TreeCache) finish(sha gitpack.SHA, ts []*Tree, ok bool) {
-	c.mu.Lock()
+func (c *TreeCache) finish(ctx context.Context, sha gitpack.SHA, ts []*Tree, ok bool) {
+	timedLock(ctx, c.mu.TryLock, c.mu.Lock)
 	defer c.mu.Unlock()
 	if ok {
 		for _, t := range ts {

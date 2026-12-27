@@ -500,18 +500,18 @@ func TestATreeCacheHoldsAtMostItsEntriesAndKeepsWhatIsInUse(t *testing.T) {
 	for i := range 40 {
 		last = treeOf(fmt.Sprint("t", i, "-"), 20)
 		c.AddTree(last)
-		if c.CachedTree(hot.SHA) == nil {
+		if c.CachedTree(t.Context(), hot.SHA) == nil {
 			t.Fatalf("the tree in use was dropped after %d others", i)
 		}
 	}
 	held := 0
 	for i := range 40 {
-		if c.CachedTree(treeOf(fmt.Sprint("t", i, "-"), 20).SHA) != nil {
+		if c.CachedTree(t.Context(), treeOf(fmt.Sprint("t", i, "-"), 20).SHA) != nil {
 			held++
 		}
 	}
-	if held > 100/21+2 || c.CachedTree(last.SHA) == nil {
-		t.Errorf("a tree cache of 100 entries holds %d of 40 trees of 20 entries, and the newest %v", held, c.CachedTree(last.SHA) != nil)
+	if held > 100/21+2 || c.CachedTree(t.Context(), last.SHA) == nil {
+		t.Errorf("a tree cache of 100 entries holds %d of 40 trees of 20 entries, and the newest %v", held, c.CachedTree(t.Context(), last.SHA) != nil)
 	}
 }
 
@@ -701,7 +701,7 @@ func TestABulkAnswerThatIsWrongIsRefusedAndKeepsNoTree(t *testing.T) {
 					t.Errorf("error = %v, want the answer refused at its first read", err)
 				}
 				for _, tr := range []*store.Tree{root, sub, other} {
-					if c.CachedTree(tr.SHA) != nil {
+					if c.CachedTree(t.Context(), tr.SHA) != nil {
 						t.Error("a tree of a refused answer is in the cache")
 					}
 				}
@@ -710,7 +710,7 @@ func TestABulkAnswerThatIsWrongIsRefusedAndKeepsNoTree(t *testing.T) {
 	}
 	st := &treeStore{trees: map[gitpack.SHA][]*store.Tree{root.SHA: {root, sub}}}
 	c := store.NewCache(st, t.TempDir())
-	if got, err := c.Tree(t.Context(), root.SHA); err != nil || got != root || c.CachedTree(sub.SHA) != sub {
+	if got, err := c.Tree(t.Context(), root.SHA); err != nil || got != root || c.CachedTree(t.Context(), sub.SHA) != sub {
 		t.Errorf("Tree after the right answer = %v, %v; want the root and the subtree cached", got, err)
 	}
 }
@@ -740,7 +740,7 @@ func TestABulkTreeOfStoredBytesThatAreNotCanonicalIsAcceptedWhenTheObjectMatches
 	}
 	st = &treeStore{trees: st.trees, raw: map[gitpack.SHA][]byte{name: wrongRaw}, once: true}
 	c = store.NewCache(st, t.TempDir())
-	if _, err := c.Tree(t.Context(), name); err == nil || c.CachedTree(name) != nil {
+	if _, err := c.Tree(t.Context(), name); err == nil || c.CachedTree(t.Context(), name) != nil {
 		t.Errorf("a tree was accepted whose object bytes do not hash to its name: %v", err)
 	}
 	other := store.NewTree(name, []store.Entry{{Name: "a", Mode: 0o40000, SHA: sub}, {Name: "y", Mode: 0o100644, SHA: blob}})

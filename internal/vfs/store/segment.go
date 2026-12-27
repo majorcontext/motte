@@ -25,6 +25,7 @@ import (
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/eintr"
+	"go.majorcontext.com/motte/internal/vfs/tel"
 )
 
 const (
@@ -77,17 +78,17 @@ type segment struct {
 	recs    map[gitpack.SHA]segRec
 }
 
-func (g *segment) release() {
+func (g *segment) release(ctx context.Context) {
 	g.once.Do(func() {
 		if g.mm != nil {
 			_ = syscall.Munmap(g.mm)
 		}
-		g.closeFile(true)
+		g.closeFile(ctx, true)
 	})
 }
 
-func (g *segment) closeFile(force bool) {
-	g.fmu.Lock()
+func (g *segment) closeFile(ctx context.Context, force bool) {
+	timedLock(ctx, g.fmu.TryLock, g.fmu.Lock)
 	defer g.fmu.Unlock()
 	if g.f == nil || !force && g.refs.Load() != 0 {
 		return
@@ -100,8 +101,8 @@ func (g *segment) closeFile(force bool) {
 	}
 }
 
-func (g *segment) file() (*os.File, error) {
-	g.fmu.Lock()
+func (g *segment) file(ctx context.Context) (*os.File, error) {
+	timedLock(ctx, g.fmu.TryLock, g.fmu.Lock)
 	defer g.fmu.Unlock()
 	if g.f == nil {
 		f, err := os.Open(g.owner.path(g.name, segExt))
@@ -168,14 +169,16 @@ type SegHandle struct {
 	seg    *segment
 }
 
-func (h SegHandle) Close() {
+func (h SegHandle) Close() { h.close(context.Background()) }
+
+func (h SegHandle) close(ctx context.Context) {
 	if h.seg.refs.Add(-1) != 0 {
 		return
 	}
 	if h.seg.closing.Load() {
-		h.seg.release()
+		h.seg.release(ctx)
 	} else if h.seg.owner != nil {
-		h.seg.owner.trim()
+		h.seg.owner.trim(ctx)
 	}
 }
 
@@ -237,8 +240,8 @@ func (s *segStore) following() bool {
 }
 
 // mode reports whether the store follows, and the private directory of a store that was made to follow.
-func (s *segStore) mode() (following bool, scratch string) {
-	s.mu.RLock()
+func (s *segStore) mode(ctx context.Context) (following bool, scratch string) {
+	timedLock(ctx, s.mu.TryRLock, s.mu.RLock)
 	defer s.mu.RUnlock()
 	return s.follow, s.scratch
 }
@@ -419,7 +422,7 @@ func (s *segStore) evictOldest() (int64, bool) {
 	maps.DeleteFunc(s.dropped, func(k segKey, _ bool) bool { return k.seg == g })
 	tier2Evictions.Add(1)
 	if g.refs.Load() == 0 {
-		g.release()
+		g.release(context.Background())
 	}
 	return freed, true
 }
@@ -498,7 +501,7 @@ func (s *segStore) scanLocked(recoverOpen bool) error {
 		if err == nil {
 			s.sealed = append(s.sealed, g)
 			if s.open.Load() > maxOpenSegments {
-				s.trimLocked()
+				s.trimLocked(context.Background())
 			}
 		}
 	}
@@ -657,10 +660,10 @@ func (s *segStore) writeIndex(name string, recs map[gitpack.SHA]segRec) error {
 	return nil
 }
 
-// Put appends the blobs that the store lacks to the active segment, one write for each segment that they fill, and
+// putBlobs appends the blobs that the store lacks to the active segment, one write for each segment that they fill, and
 // returns the bytes that it wrote. A blob is visible when the write that holds it has returned.
-func (s *segStore) Put(items []segBlob) (int64, error) {
-	s.mu.Lock()
+func (s *segStore) putBlobs(ctx context.Context, items []segBlob) (int64, error) {
+	timedLock(ctx, s.mu.TryLock, s.mu.Lock)
 	if s.closed {
 		s.mu.Unlock()
 		return 0, errSegClosed
@@ -668,10 +671,11 @@ func (s *segStore) Put(items []segBlob) (int64, error) {
 	if s.follow {
 		priv := s.priv
 		s.mu.Unlock()
-		_, err := priv.Put(items)
+		_, err := priv.putBlobs(ctx, items)
 		return 0, err
 	}
 	defer s.mu.Unlock()
+	defer tel.OpTraceFrom(ctx).Since(tel.LocalWrite, time.Now())
 	var fresh []segBlob
 	seen := map[gitpack.SHA]bool{}
 	for _, it := range items {
@@ -769,7 +773,7 @@ func (s *segStore) sealLocked() error {
 	s.sealed = append(s.sealed, a)
 	s.active = nil
 	if s.open.Load() > maxOpenSegments {
-		s.trimLocked()
+		s.trimLocked(context.Background())
 	}
 	return nil
 }
@@ -795,19 +799,19 @@ func (s *segStore) findLocked(sha gitpack.SHA) (SegHandle, bool) {
 	return SegHandle{}, false
 }
 
-// Has reports whether a segment holds the blob.
-func (s *segStore) Has(sha gitpack.SHA) bool {
-	s.mu.RLock()
+// hasBlob reports whether a segment holds the blob.
+func (s *segStore) hasBlob(ctx context.Context, sha gitpack.SHA) bool {
+	timedLock(ctx, s.mu.TryRLock, s.mu.RLock)
 	_, ok := s.findLocked(sha)
 	priv := s.priv
 	s.mu.RUnlock()
-	return ok || priv != nil && priv.Has(sha)
+	return ok || priv != nil && priv.hasBlob(ctx, sha)
 }
 
-// Open returns the blob of a segment. The first open of a record in this process reads it and checks its checksum, and
+// openBlob returns the blob of a segment. The first open of a record in this process reads it and checks its checksum, and
 // a record that fails is dropped, so the caller fetches the blob again.
-func (s *segStore) Open(sha gitpack.SHA) (SegHandle, bool) {
-	s.mu.RLock()
+func (s *segStore) openBlob(ctx context.Context, sha gitpack.SHA) (SegHandle, bool) {
+	timedLock(ctx, s.mu.TryRLock, s.mu.RLock)
 	h, ok := s.findLocked(sha)
 	if ok {
 		h.seg.refs.Add(1)
@@ -816,22 +820,22 @@ func (s *segStore) Open(sha gitpack.SHA) (SegHandle, bool) {
 	priv := s.priv
 	s.mu.RUnlock()
 	if !ok && priv != nil {
-		return priv.Open(sha)
+		return priv.openBlob(ctx, sha)
 	}
 	if !ok {
 		return SegHandle{}, false
 	}
 	if h.F == nil {
-		f, err := h.seg.file()
+		f, err := h.seg.file(ctx)
 		if err != nil {
-			h.Close()
+			h.close(ctx)
 			if errors.Is(err, fs.ErrNotExist) {
-				s.forget(h.seg)
+				s.forget(ctx, h.seg)
 			}
 			return SegHandle{}, false
 		}
 		h.F = f
-		defer s.trim()
+		defer s.trim(ctx)
 	}
 	k := segKey{h.seg, uint32(h.Off)}
 	vk := verifiedKey{k, sha}
@@ -846,8 +850,8 @@ func (s *segStore) Open(sha gitpack.SHA) (SegHandle, bool) {
 		bad = true
 	}
 	if bad {
-		h.Close()
-		s.mu.Lock()
+		h.close(ctx)
+		timedLock(ctx, s.mu.TryLock, s.mu.Lock)
 		if !h.seg.closing.Load() {
 			s.dropped[k] = true
 		}
@@ -863,16 +867,16 @@ func (s *segStore) Open(sha gitpack.SHA) (SegHandle, bool) {
 
 // trim closes the files of the sealed segments that no blob uses, the least recently used first, while the store has
 // more than maxOpenSegments files open.
-func (s *segStore) trim() {
+func (s *segStore) trim(ctx context.Context) {
 	if s.open.Load() <= maxOpenSegments {
 		return
 	}
-	s.mu.RLock()
+	timedLock(ctx, s.mu.TryRLock, s.mu.RLock)
 	defer s.mu.RUnlock()
-	s.trimLocked()
+	s.trimLocked(ctx)
 }
 
-func (s *segStore) trimLocked() {
+func (s *segStore) trimLocked(ctx context.Context) {
 	var idle []*segment
 	for _, g := range s.sealed {
 		if g.refs.Load() == 0 {
@@ -884,18 +888,18 @@ func (s *segStore) trimLocked() {
 		if s.open.Load() <= maxOpenSegments {
 			return
 		}
-		g.closeFile(false)
+		g.closeFile(ctx, false)
 	}
 }
 
 // forget drops a sealed segment whose file is gone, as a peer evicted it, and releases it when no blob holds it.
-func (s *segStore) forget(g *segment) {
-	s.mu.Lock()
+func (s *segStore) forget(ctx context.Context, g *segment) {
+	timedLock(ctx, s.mu.TryLock, s.mu.Lock)
 	defer s.mu.Unlock()
-	s.forgetLocked(g)
+	s.forgetLocked(ctx, g)
 }
 
-func (s *segStore) forgetLocked(g *segment) {
+func (s *segStore) forgetLocked(ctx context.Context, g *segment) {
 	i := slices.Index(s.sealed, g)
 	if i < 0 {
 		return
@@ -910,7 +914,7 @@ func (s *segStore) forgetLocked(g *segment) {
 	})
 	maps.DeleteFunc(s.dropped, func(k segKey, _ bool) bool { return k.seg == g })
 	if g.refs.Load() == 0 {
-		g.release()
+		g.release(ctx)
 	}
 }
 
@@ -930,7 +934,7 @@ func (s *segStore) Close() error {
 	for _, g := range s.sealed {
 		g.closing.Store(true)
 		if g.refs.Load() == 0 {
-			g.release()
+			g.release(context.Background())
 		}
 	}
 	s.sealed = nil
