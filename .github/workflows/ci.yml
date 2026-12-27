@@ -156,6 +156,24 @@ jobs:
       - run: tofu -chdir=deploy/gcp/tofu init -backend=false -lockfile=readonly -input=false
       - run: tofu -chdir=deploy/gcp/tofu validate
       - run: tofu -chdir=deploy/gcp/tofu test
+      # Terraform takes the providers from another registry, so it needs its own lock file. It cannot mock ephemeral
+      # resources, so it runs only the tests that plan.
+      - name: terraform
+        env:
+          TERRAFORM: terraform_1.15.5_linux_amd64.zip
+          TERRAFORM_SHA256: 702b2136af6728c8ff037f843dd2dbce2b7ad88786b7381d1d72aefa250f601c
+        run: |
+          mkdir "$RUNNER_TEMP/terraform"
+          cp -r deploy/gcp/tofu "$RUNNER_TEMP/terraform/module"
+          cd "$RUNNER_TEMP/terraform"
+          curl -fsSLO "https://releases.hashicorp.com/terraform/1.15.5/$TERRAFORM"
+          echo "$TERRAFORM_SHA256  $TERRAFORM" | sha256sum --check
+          unzip -q "$TERRAFORM" terraform
+          rm -rf module/.terraform
+          cp "$GITHUB_WORKSPACE/deploy/gcp/terraform/lock.hcl" module/.terraform.lock.hcl
+          ./terraform -chdir=module init -backend=false -lockfile=readonly -input=false
+          ./terraform -chdir=module validate
+          ./terraform -chdir=module test -filter=tests/plan.tftest.hcl
 
   leak:
     # A fork pull request gets no secrets, so the job cannot run for it.

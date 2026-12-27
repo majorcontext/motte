@@ -33,7 +33,7 @@ variable "hostname" {
 
 variable "bucket_name" {
   type        = string
-  description = "Name of the object bucket. Bucket names are global. The bucket of the database exports has the suffix -exports."
+  description = "Name of the object bucket. Bucket names are global. The bucket of the database exports for the outside backup has the suffix -exports."
 }
 
 variable "motte_image" {
@@ -199,11 +199,34 @@ variable "backup" {
     prefix   = optional(string, "motte")
     schedule = optional(string, "17 3 * * *")
   })
-  description = "S3-compatible bucket outside Google for the backups: the https endpoint, the bucket, its region, a key prefix, and the schedule in UTC."
+  default     = null
+  description = "S3-compatible bucket outside Google for the backups: the https endpoint, the bucket, its region, a key prefix, and the schedule in UTC. null makes no copy outside the project."
 
   validation {
-    condition     = startswith(var.backup.endpoint, "https://")
+    condition     = var.backup == null ? true : startswith(var.backup.endpoint, "https://")
     error_message = "backup.endpoint must be an https URL."
+  }
+}
+
+variable "database_backup_days" {
+  type        = number
+  default     = 7
+  description = "How many daily backups Cloud SQL keeps. A restore to any other moment reaches 7 days back, whatever this is."
+
+  validation {
+    condition     = var.database_backup_days >= 7 && var.database_backup_days <= 90 && floor(var.database_backup_days) == var.database_backup_days
+    error_message = "database_backup_days must be a whole number from 7 to 90."
+  }
+}
+
+variable "object_soft_delete_days" {
+  type        = number
+  default     = 7
+  description = "How many days the object bucket keeps a deleted object. At least database_backup_days."
+
+  validation {
+    condition     = var.object_soft_delete_days >= var.database_backup_days && var.object_soft_delete_days <= 90 && floor(var.object_soft_delete_days) == var.object_soft_delete_days
+    error_message = "object_soft_delete_days must be a whole number from database_backup_days to 90: an older database names objects that are gone."
   }
 }
 

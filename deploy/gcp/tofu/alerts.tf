@@ -53,6 +53,8 @@ resource "google_monitoring_alert_policy" "ready" {
 }
 
 resource "google_monitoring_alert_policy" "backup" {
+  count = local.outside
+
   project               = var.project_id
   display_name          = "${var.name}: no backup"
   combiner              = "OR"

@@ -35,10 +35,11 @@ resource "google_sql_database_instance" "motte" {
       enabled                        = true
       start_time                     = "01:00"
       point_in_time_recovery_enabled = true
+      # Cloud SQL Enterprise keeps no more.
       transaction_log_retention_days = 7
 
       backup_retention_settings {
-        retained_backups = 7
+        retained_backups = var.database_backup_days
       }
     }
   }

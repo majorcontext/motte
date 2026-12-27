@@ -1,19 +1,17 @@
 locals {
   audience = "https://${var.hostname}"
 
-  services = [
+  services = concat([
     "certificatemanager.googleapis.com",
-    "cloudscheduler.googleapis.com",
     "compute.googleapis.com",
     "iam.googleapis.com",
     "logging.googleapis.com",
     "monitoring.googleapis.com",
-    "run.googleapis.com",
     "secretmanager.googleapis.com",
     "servicenetworking.googleapis.com",
     "sqladmin.googleapis.com",
     "storage.googleapis.com",
-  ]
+  ], var.backup == null ? [] : ["cloudscheduler.googleapis.com", "run.googleapis.com"])
 }
 
 resource "google_project_service" "api" {
@@ -33,7 +31,7 @@ resource "google_storage_bucket" "objects" {
   force_destroy               = !var.deletion_protection
 
   soft_delete_policy {
-    retention_duration_seconds = 7 * 24 * 60 * 60
+    retention_duration_seconds = var.object_soft_delete_days * 24 * 60 * 60
   }
 
   lifecycle_rule {

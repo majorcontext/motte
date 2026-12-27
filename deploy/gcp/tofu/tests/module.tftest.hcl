@@ -89,7 +89,7 @@ run "defaults" {
   }
 
   assert {
-    condition     = google_project_iam_custom_role.export.permissions == toset(["cloudsql.instances.export", "cloudsql.instances.get"])
+    condition     = google_project_iam_custom_role.export[0].permissions == toset(["cloudsql.instances.export", "cloudsql.instances.get"])
     error_message = "The backup account may only read and export the database."
   }
 

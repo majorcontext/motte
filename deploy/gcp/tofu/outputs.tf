@@ -25,8 +25,8 @@ output "bucket" {
 }
 
 output "exports_bucket" {
-  value       = google_storage_bucket.exports.name
-  description = "Bucket of the database exports."
+  value       = one(google_storage_bucket.exports[*].name)
+  description = "Bucket of the database exports, null without the outside backup."
 }
 
 output "database_instance" {
@@ -40,11 +40,11 @@ output "server_service_account" {
 }
 
 output "backup_job" {
-  value       = google_cloud_run_v2_job.backup.name
-  description = "Cloud Run job of the backup."
+  value       = one(google_cloud_run_v2_job.backup[*].name)
+  description = "Cloud Run job of the outside backup, null without it."
 }
 
 output "backup_key_secret" {
-  value       = google_secret_manager_secret.backup.secret_id
-  description = "Empty secret that takes the key of the outside bucket."
+  value       = one(google_secret_manager_secret.backup[*].secret_id)
+  description = "Empty secret that takes the key of the outside bucket, null without the outside backup."
 }
