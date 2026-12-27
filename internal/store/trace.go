@@ -11,6 +11,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+
+	"go.majorcontext.com/motte/internal/bucket"
 )
 
 var tracer = otel.Tracer("go.majorcontext.com/motte/internal/store")
@@ -19,7 +21,7 @@ var tracer = otel.Tracer("go.majorcontext.com/motte/internal/store")
 // the request ends. A nil *Stats counts nothing.
 type Stats struct {
 	Objects, Bytes, Layers, RangeReads, RangeBytes, RangeHits, RangeMisses, IndexReads, IndexBytes, HandleLoads, HandleBytes, MaxDepth, SlotWaitNanos atomic.Int64
-	PrefetchReads, DemandReads, MissReads, BaseReads, Packs, ProbeNanos, ReadNanos                                                                    atomic.Int64
+	PrefetchReads, DemandReads, MissReads, BaseReads, Packs, ProbeNanos, ReadNanos, PermitNanos                                                       atomic.Int64
 	packs                                                                                                                                             sync.Map
 	ManifestRead                                                                                                                                      atomic.Bool
 	HeldChecked, HeldNanos, HeldAll                                                                                                                   atomic.Int64
@@ -47,6 +49,7 @@ type statsKey struct{}
 // WithStats returns ctx with a Stats that the reads of the request fill.
 func WithStats(ctx context.Context) (context.Context, *Stats) {
 	st := &Stats{}
+	ctx = bucket.WithPermitWait(ctx, func(d time.Duration) { st.PermitNanos.Add(int64(d)) })
 	return context.WithValue(ctx, statsKey{}, st), st
 }
 
@@ -112,6 +115,12 @@ func (s *Stats) indexRead(n int64) {
 	}
 }
 
+func (s *Stats) permitWait(nanos int64) {
+	if s != nil {
+		s.PermitNanos.Add(nanos)
+	}
+}
+
 func (s *Stats) handleLoad(n int64) {
 	if s != nil {
 		s.HandleLoads.Add(1)
@@ -160,7 +169,7 @@ func (s *Stats) manifest(bytes, packs int64) {
 
 type statSnap struct {
 	objects, bytes, layers, reads, readBytes, hits, misses, indexReads, indexBytes, handleLoads, handleBytes int64
-	prefetch, demand, miss, base, packs, probe, read                                                         int64
+	prefetch, demand, miss, base, packs, probe, read, permit                                                 int64
 }
 
 func (s *Stats) snap() statSnap {
@@ -169,7 +178,7 @@ func (s *Stats) snap() statSnap {
 	}
 	prefetch, demand, miss, base := s.PrefetchReads.Load(), s.DemandReads.Load(), s.MissReads.Load(), s.BaseReads.Load()
 	return statSnap{s.Objects.Load(), s.Bytes.Load(), s.Layers.Load(), prefetch + demand + miss + base, s.RangeBytes.Load(), s.RangeHits.Load(), s.RangeMisses.Load(), s.IndexReads.Load(), s.IndexBytes.Load(), s.HandleLoads.Load(), s.HandleBytes.Load(),
-		prefetch, demand, miss, base, s.Packs.Load(), s.ProbeNanos.Load(), s.ReadNanos.Load()}
+		prefetch, demand, miss, base, s.Packs.Load(), s.ProbeNanos.Load(), s.ReadNanos.Load(), s.PermitNanos.Load()}
 }
 
 func (a statSnap) attrs() []attribute.KeyValue {
@@ -179,7 +188,7 @@ func (a statSnap) attrs() []attribute.KeyValue {
 		attribute.Int64("index_reads", a.indexReads), attribute.Int64("index_read_bytes", a.indexBytes),
 		attribute.Int64("handle_loads", a.handleLoads), attribute.Int64("handle_load_bytes", a.handleBytes),
 		attribute.Int64("prefetch_reads", a.prefetch), attribute.Int64("demand_reads", a.demand), attribute.Int64("miss_reads", a.miss),
-		attribute.Int64("base_reads", a.base), attribute.Int64("probe_us", a.probe/1e3), attribute.Int64("read_us", a.read/1e3)}
+		attribute.Int64("base_reads", a.base), attribute.Int64("probe_us", a.probe/1e3), attribute.Int64("read_us", a.read/1e3), attribute.Int64("permit_wait_us", a.permit/1e3)}
 	if a.packs >= 0 {
 		kv = append(kv, attribute.Int64("packs_touched", a.packs))
 	}
@@ -188,7 +197,7 @@ func (a statSnap) attrs() []attribute.KeyValue {
 
 func (a statSnap) since(b statSnap) statSnap {
 	return statSnap{a.objects - b.objects, a.bytes - b.bytes, a.layers - b.layers, a.reads - b.reads, a.readBytes - b.readBytes, a.hits - b.hits, a.misses - b.misses, a.indexReads - b.indexReads, a.indexBytes - b.indexBytes, a.handleLoads - b.handleLoads, a.handleBytes - b.handleBytes,
-		a.prefetch - b.prefetch, a.demand - b.demand, a.miss - b.miss, a.base - b.base, -1, a.probe - b.probe, a.read - b.read}
+		a.prefetch - b.prefetch, a.demand - b.demand, a.miss - b.miss, a.base - b.base, -1, a.probe - b.probe, a.read - b.read, a.permit - b.permit}
 }
 
 func noSpan(error, ...attribute.KeyValue) {}

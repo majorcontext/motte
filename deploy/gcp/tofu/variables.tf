@@ -108,7 +108,7 @@ variable "maintenance" {
 variable "machine_type" {
   type        = string
   default     = "e2-medium"
-  description = "Machine type of the server, amd64. motte needs 2 GiB at its bound, so the machine needs 4 GB."
+  description = "Machine type of the server, amd64. motte needs 2064 MiB at its bound, so the machine needs 4 GB."
 }
 
 variable "disk_size_gb" {

@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"go.majorcontext.com/motte/internal/bucket"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/midx"
 	"go.majorcontext.com/motte/internal/npack"
@@ -52,33 +53,16 @@ func (s *Service) layer(ctx context.Context, prefix string, e midx.Entry) (*laye
 	ch := s.shared(ctx, key, layerLoadTimeout, func(load context.Context) (any, error) {
 		s.hloads.Add(1)
 		load, st := WithStats(load)
-		if e.IsNative() {
-			h, size, release, err := s.loadNative(load, key, e)
-			if err != nil {
-				return nil, err
-			}
-			defer release()
-			s.keepHandle(key, h, size)
-			return loadedLayer{h, st.RangeBytes.Load() + st.IndexBytes.Load()}, nil
-		}
-		release, err := s.admitLayerRead(load, layerReadBytes(e))
-		if err != nil {
-			return nil, err
-		}
-		defer release()
-		h, size, err := s.loadLayer(load, key, e)
-		if err != nil {
-			return nil, err
-		}
-		s.keepHandle(key, h, size)
-		return loadedLayer{h, int64(size)}, nil
+		h, read, err := s.loadHandle(load, key, e, st)
+		return loadedLayer{h, read, st.PermitNanos.Load()}, err
 	})
 	select {
 	case r := <-ch:
+		l, _ := r.Val.(loadedLayer)
+		statsFrom(ctx).permitWait(l.waited)
 		if r.Err != nil {
 			return nil, r.Err
 		}
-		l := r.Val.(loadedLayer)
 		statsFrom(ctx).handleLoad(l.read)
 		return l.h, nil
 	case <-ctx.Done():
@@ -86,10 +70,34 @@ func (s *Service) layer(ctx context.Context, prefix string, e midx.Entry) (*laye
 	}
 }
 
-// loadedLayer is a loaded handle and the bytes that its load read from the bucket.
+// loadHandle loads and keeps the handle of a layer, and returns the bytes that it read from the bucket, which st counts.
+func (s *Service) loadHandle(ctx context.Context, key string, e midx.Entry, st *Stats) (*layerH, int64, error) {
+	if e.IsNative() {
+		h, size, release, err := s.loadNative(ctx, key, e)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer release()
+		s.keepHandle(key, h, size)
+		return h, st.RangeBytes.Load() + st.IndexBytes.Load(), nil
+	}
+	release, err := s.admitLayerRead(ctx, layerReadBytes(e))
+	if err != nil {
+		return nil, 0, err
+	}
+	defer release()
+	h, size, err := s.loadLayer(ctx, key, e)
+	if err != nil {
+		return nil, 0, err
+	}
+	s.keepHandle(key, h, size)
+	return h, int64(size), nil
+}
+
+// loadedLayer is a loaded handle, the bytes that its load read from the bucket and the time that it waited for permits.
 type loadedLayer struct {
-	h    *layerH
-	read int64
+	h            *layerH
+	read, waited int64
 }
 
 // handleKept reports whether a cache holds the handle of key, without a mark of use.
@@ -363,16 +371,31 @@ type blockRun struct {
 	ok     bool
 }
 
-// runKey keeps the reads of builds apart: a request that joined one would wait behind the read share of builds.
+// runKey keeps the reads of builds and of blob streams apart (see sharing).
 type runKey struct {
 	blockKey
-	build bool
+	kind readKind
+}
+
+// readKind is a kind of reads that share a bucket read only with one another.
+type readKind string
+
+// sharing returns the kind of the reads of ctx. A read of a history build can wait behind the read share of builds, and
+// a read of a blob stream behind the permits of the stream, so no other request may join one.
+func sharing(ctx context.Context) readKind {
+	switch {
+	case ctx.Value(historyReadsKey{}) != nil:
+		return "build-"
+	case bucket.Yields(ctx):
+		return "stream-"
+	}
+	return ""
 }
 
 // claimRuns returns the blocks of need that no cache holds and nobody reads, as runs that the caller must read and end,
 // and the runs of others that hold the rest. A reader fills the cache before it ends its run, so the look at the cache
 // under the lock misses no block that was just read. One missing block is no run: block reads it.
-func (s *Service) claimRuns(ckey string, build bool, need []int) (mine, others []*blockRun) {
+func (s *Service) claimRuns(ckey string, kind readKind, need []int) (mine, others []*blockRun) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
 	var missing []int
@@ -381,7 +404,7 @@ func (s *Service) claimRuns(ckey string, build bool, need []int) (mine, others [
 		if _, ok := s.cachedBlock(k); ok {
 			continue
 		}
-		if r := s.runs[runKey{k, build}]; r == nil {
+		if r := s.runs[runKey{k, kind}]; r == nil {
 			missing = append(missing, b)
 		} else if !slices.Contains(others, r) {
 			others = append(others, r)
@@ -397,18 +420,18 @@ func (s *Service) claimRuns(ckey string, build bool, need []int) (mine, others [
 		}
 		r := &blockRun{blocks: missing[start:end], done: make(chan struct{})}
 		for _, b := range r.blocks {
-			s.runs[runKey{blockKey{ckey, b}, build}] = r
+			s.runs[runKey{blockKey{ckey, b}, kind}] = r
 		}
 		mine, start = append(mine, r), end
 	}
 	return mine, others
 }
 
-func (s *Service) endRun(ckey string, build bool, r *blockRun, ok bool) {
+func (s *Service) endRun(ckey string, kind readKind, r *blockRun, ok bool) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
 	for _, b := range r.blocks {
-		delete(s.runs, runKey{blockKey{ckey, b}, build})
+		delete(s.runs, runKey{blockKey{ckey, b}, kind})
 	}
 	r.ok = ok
 	close(r.done)
@@ -418,20 +441,20 @@ func (s *Service) endRun(ckey string, build bool, r *blockRun, ok bool) {
 // asks for them one window at a time. Each run takes three times its length of the read budget before its read. Requests
 // that miss a block together share its read. When the reader of a run fails or leaves, the ones that wait read it.
 func (s *Service) readRuns(ctx context.Context, key, ckey string, need []int, span func(i int) (int64, int64), keep func(i int, b []byte) ([]byte, error)) error {
-	build := ctx.Value(historyReadsKey{}) != nil
+	kind := sharing(ctx)
 	cached := func(b int) bool { _, ok := s.cachedBlock(blockKey{ckey, b}); return ok }
 	if need = slices.DeleteFunc(slices.Clone(need), cached); len(need) == 0 {
 		return nil
 	}
 	for again := true; again; {
 		again = false
-		mine, others := s.claimRuns(ckey, build, need)
+		mine, others := s.claimRuns(ckey, kind, need)
 		g, gctx := errgroup.WithContext(ctx)
 		g.SetLimit(readWorkers)
 		for _, r := range mine {
 			g.Go(func() (err error) {
 				ok := false
-				defer func() { s.endRun(ckey, build, r, ok) }()
+				defer func() { s.endRun(ckey, kind, r, ok) }()
 				err = s.readRun(gctx, key, ckey, r.blocks, span, keep)
 				ok = err == nil
 				return err

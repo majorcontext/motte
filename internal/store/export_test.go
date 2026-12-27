@@ -74,7 +74,7 @@ func DirBlocks(s *Service, repo Repo, names []gitpack.SHA) (key string, blocks i
 }
 
 func WithRawReadBudget(n int64) Option {
-	return func(s *Service) { s.readBudget, s.rflight = n, semaphore.NewWeighted(n) }
+	return func(s *Service) { s.setReadBudget(n) }
 }
 
 // WaitForKeptWalks waits until the walks that the service keeps in the background are stored.

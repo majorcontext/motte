@@ -145,7 +145,7 @@ func TestGraphLoadsOfDifferentFilesHoldAtMostTheReadBudget(t *testing.T) {
 		g.files["p/"+key] = file
 		entries = append(entries, midx.Entry{Graph: key, GraphSize: int64(len(file))})
 	}
-	s := New(g, nil, WithReadBudget(12<<20))
+	s := New(g, nil, WithReadBudget(27<<19))
 	synctest.Test(t, func(t *testing.T) {
 		g.wait = func() { time.Sleep(20 * time.Millisecond) }
 		var wg sync.WaitGroup

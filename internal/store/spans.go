@@ -248,8 +248,9 @@ func (b *packReader) cover(start, end int64) []byte {
 
 // read returns [off, end) of the pack, from the range cache when an earlier request read it. Requests that ask for one
 // range together make one bucket read, which no single request cancels. That read outlives the request that began it,
-// so it holds bytes of the service-owned read budget, not of a request, until it ends. A history build reads its
-// ranges in flights of its own, so a request never waits behind the read share of builds.
+// so it holds bytes of the service-owned read budget, not of a request, until it ends. A history build and the blob
+// streams read their ranges in flights of their own, so another request never waits behind the read share of a build or
+// the permits of a stream.
 func (b *packReader) read(ctx context.Context, off, end int64) ([]byte, error) {
 	k := rangeKey{b.key, off, end}
 	d, hit := b.svc.rcache.get(k)
@@ -259,12 +260,8 @@ func (b *packReader) read(ctx context.Context, off, end int64) ([]byte, error) {
 	}
 	svc, st := b.svc, b.st
 	build := ctx.Value(historyReadsKey{})
-	flight := "range|"
-	if build != nil {
-		flight = "build-range|"
-	}
-	ch := svc.shared(ctx, fmt.Sprintf("%s%s|%d|%d", flight, b.key, off, end), blockTimeout, func(load context.Context) (any, error) {
-		return svc.loadRange(context.WithValue(load, historyReadsKey{}, build), st, k)
+	ch := svc.shared(ctx, fmt.Sprintf("%srange|%s|%d|%d", sharing(ctx), b.key, off, end), blockTimeout, func(load context.Context) (any, error) {
+		return svc.loadRange(bucket.WithUseOf(context.WithValue(load, historyReadsKey{}, build), ctx), st, k)
 	})
 	select {
 	case r := <-ch:
