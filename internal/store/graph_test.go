@@ -201,3 +201,16 @@ func TestTheLayerCacheChargesAGraphByTheCapacityOfItsBuffer(t *testing.T) {
 }
 
 func (g *graphFiles) Unwrap() bucket.Store { return g.Store }
+
+// TestASharedLoadIsNoReadAhead: every request that needs the handle of a layer joins one load, so the load must not wait
+// behind the bound of the reads ahead when a read ahead started it.
+func TestASharedLoadIsNoReadAhead(t *testing.T) {
+	t.Parallel()
+	s := New(nil, nil)
+	r := <-s.shared(bucket.WithAhead(t.Context(), true), "k", time.Minute, func(load context.Context) (any, error) {
+		return bucket.Ahead(load), nil
+	})
+	if r.Val != false {
+		t.Errorf("the load is a read ahead: %v, %v", r.Val, r.Err)
+	}
+}

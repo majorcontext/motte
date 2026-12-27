@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"golang.org/x/sync/semaphore"
 	"time"
 
 	"cloud.google.com/go/storage"
@@ -80,7 +79,7 @@ func openBucketOf(ctx context.Context, b bucketBackend, c config) (bucket.Store,
 	if err != nil {
 		return nil, err
 	}
-	slots := semaphore.NewWeighted(bucket.DefaultReads)
+	slots := bucket.NewSlots(bucket.DefaultReads, bucket.ReservedReads)
 	store = bucket.Limit(store, slots)
 	if alt == nil {
 		return store, nil

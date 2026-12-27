@@ -305,6 +305,15 @@ This server still answers reads of the commits that it holds. It answers no read
 - Make sure that the lost home cannot come back by itself: block its address, and stop it at its provider.
 - Do not delete the repository here, and do not change the database by hand. The objects and the last tips that this server saw (`home_tips`) are what the developer needs.
 
+## Go back to 16 reads for each window of a blob stream
+
+A window of a blob batch, of a blob stream or of a search reads 32 ranges of the packs at a time (`docs/architecture.md`, section Limits and memory). Other prefetches read 16. The signs that 32 is too many:
+
+- The object store answers reads with throttling errors (429 or 503), or its read latency grows with the number of cold streams.
+- The reads of one file take longer while streams run. `permit_wait_us` in the span of a read tells the two causes apart: when it grows, the reads wait for a permit of the service; when it stays near zero and `read_us` grows, the object store is slower.
+
+There is no setting. The fast way back is to deploy the release before the change: the change touches no stored data and no wire format, so no other step is needed, and replicas of both releases run together. The lasting way is a release with `blobWorkers` in `internal/store/store.go` at 16; the reserve of permits can stay.
+
 ## Benchmarking on a host
 
 `motte-loadtest bench` needs a Linux host with Docker, `gcloud` and a bucket. It makes none of them. One way to make them:

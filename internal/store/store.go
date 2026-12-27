@@ -107,6 +107,9 @@ const (
 	maxCachedOp = 1 << 20
 	// readWorkers bounds the concurrent bucket reads of one prefetch or one batched lookup.
 	readWorkers = 16
+	// blobWorkers bounds the concurrent bucket reads of one prefetch window of a blob batch or stream, whose blobs lie
+	// far apart in the packs.
+	blobWorkers = 32
 	// treeAhead is the trees of a bulk tree read that one prefetch reads in advance.
 	treeAhead = 256
 	blobAhead = 256
@@ -1450,13 +1453,13 @@ func (s *Service) BlobsEachWith(ctx context.Context, repo Repo, shas []gitpack.S
 		return err
 	}
 	ctx, cancel := context.WithCancel(withStream(ctx))
-	rd := newReader(v)
+	rd, actx := newReader(v), bucket.WithAhead(ctx, true)
 	ahead := func(from int) chan struct{} {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
 			if from < len(shas) {
-				rd.Prefetch(ctx, shas[from:min(from+blobAhead, len(shas))])
+				rd.prefetch(actx, shas[from:min(from+blobAhead, len(shas))], true, blobWorkers)
 			}
 		}()
 		return done

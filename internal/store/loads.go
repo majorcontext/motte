@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
+
+	"go.majorcontext.com/motte/internal/bucket"
 )
 
 var errLoadsStopped = errors.New("store: shared loads stopped")
@@ -26,8 +28,10 @@ func (s *Service) shared(ctx context.Context, key string, timeout time.Duration,
 		// A shared load of an index serves every caller, so it reads on the budget of requests: on the share of builds,
 		// a request that joins a load that a build started would wait behind the builds. A read of a range of a pack
 		// puts the mark back, or the reads of builds would not take the share at all, and builds read their ranges in
-		// flights of their own, so a request never joins one: it reads the range again at worst.
+		// flights of their own, so a request never joins one: it reads the range again at worst. The same goes for the
+		// mark of a read ahead: a request that joins an index load must not wait behind the bound of the reads ahead.
 		load, cancel := context.WithTimeout(context.WithValue(withoutRequest(ctx), historyReadsKey{}, nil), timeout)
+		load = bucket.WithAhead(load, false)
 		defer cancel()
 		defer context.AfterFunc(s.loadCtx, cancel)()
 		if slot != nil {
