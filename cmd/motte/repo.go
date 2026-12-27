@@ -38,6 +38,8 @@ func runCLI(ctx context.Context, name string, args []string, getenv func(string)
 		return runLogin(ctx, args, getenv, stdout, stderr), true
 	case "native-layers":
 		return runNativeLayers(ctx, args, getenv, stdout, stderr), true
+	case "layout-plan":
+		return runLayoutPlan(ctx, args, getenv, stdout, stderr), true
 	}
 	return 0, false
 }

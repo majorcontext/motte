@@ -314,6 +314,43 @@ A window of a blob batch, of a blob stream or of a search reads 32 ranges of the
 
 There is no setting. The fast way back is to deploy the release before the change: the change touches no stored data and no wire format, so no other step is needed, and replicas of both releases run together. The lasting way is a release with `blobWorkers` in `internal/store/store.go` at 16; the reserve of permits can stay.
 
+## Count the reads that a tree pack would save
+
+`motte layout-plan` counts the pack reads that a cold blob stream makes for the small files (at most 64 KiB) of one commit: with the packs as they are, and with one more pack that holds these files in path order (a tree pack), which it makes in its memory. It also counts how fast such a pack grows old over the last 30 days of first parents, and how often a rule that builds it again above 5% of missing files, at most every 6 hours, would run. It changes nothing.
+
+It needs two rights, on two machines if you want. The query needs `SELECT` on the columns `repo` and `body` of `pack_manifests`. The command needs to read an object by its key, for the objects below `repos/`: `storage.objects.get` on Cloud Storage, `s3:GetObject` on an S3 store, read access to the directory of a file bucket. It lists, writes and deletes nothing, calls no server, and does not connect to the database.
+
+```
+REPO='PREFIX:PATH'
+psql -X -v ON_ERROR_STOP=1 -v repo="$REPO" -At "$READ_ONLY_URL" > manifest.json <<'SQL'
+SELECT convert_from(body, 'UTF8') FROM pack_manifests WHERE repo = :'repo';
+SQL
+MOTTE_BUCKET_KIND=gcs MOTTE_BUCKET=BUCKET motte layout-plan -repo "$REPO" -commit SHA -manifest manifest.json
+```
+
+The query is for the PostgreSQL meta store. The D1 meta store holds the manifest in chunks in another table, and this section has no query for it.
+
+Start the command at once after the query: maintenance deletes the files that a newer manifest replaced after `MOTTE_COMPACTION_GRACE`. Give a commit that is some minutes old, because the objects of a small commit are in the database until a drain moves them. When the command does not find an object, run the query and the command again, and then try an older commit.
+
+The command reads the indexes, the commits and the trees, and then the small files, up to three times: today's stream, the files of an older commit, and the files that an older tree pack lacks. It keeps the contents in memory only and prints nothing of them. Its limits:
+
+- 16 bucket reads at a time, `-max-reads` (default 100000) and `-max-bytes` (default 2 GiB). They count the reads of the command. The client of the object store can repeat a read that fails, until `-timeout` (default 10 minutes) ends the command.
+- A manifest of 64 MiB, an object of 512 MiB, tree packs of 1 GiB, 2^19 entries and 256 MiB in the trees of the commit, 2^22 entries in all trees that it reads, and 100,000 commits. Above one of them it stops without a report. A repository with native layers is refused.
+
+For a made repository of 100,000 files in 1,200 packs it made 14,500 reads of 250 MB and took 0.8 GiB of heap. Give it 4 GiB of memory.
+
+The report has only counts, and an error names neither a repository nor an object:
+
+- `repository.*`: the layers, the packs and the objects in all packs, where a copy counts again.
+- `commit.*`: the files of the commit and their bytes. `small_files_distinct` counts a content once, and `small_bytes_packed` is the size of these files in a tree pack, which holds no deltas.
+- `today.*` and `tree_pack_fresh.*`: the pack reads and their bytes with the packs of today and with a tree pack of this commit. `pack_reads` is the sum of the four causes, which are those of the span of a read.
+- `tree_pack_before_rebuild.*`: the same with the youngest tree pack that lacks more than 5% of the files.
+- `age_*.missing`: the files that a tree pack of that age lacks. The command looks at one commit for each 6 hours, so the ages are not round.
+- `history.*`: the first parents of the last 30 days. `rebuilds` is the builds after the first one. The walk ends at the first commit of the repository or after 1,000 commits in a row that are older than 30 days: `older_commits` is their number, so 1000 means that it did not see the commits before them. A commit with a date before that of its parent counts with the date of the parent, and one with a date after that of the given commit counts with the date of the given commit. `dates_moved` counts both: when it is not small against `commits`, do not use the ages and `rebuilds`.
+- `bucket.*`: the reads that the command itself made.
+
+The counts are not a time: a server makes 32 reads of a window at a time, and a range can already be in its cache. One stream reads all files here, while the client of a server can end a stream earlier. What the read-ahead drops, and so `miss_reads`, `demand_reads`, `pack_reads` and `pack_bytes`, depends on how fast the reads come back. These counts differ from run to run, and `miss_reads` is too high for a tree pack, whose reads take no time here. Run the command three times before you compare small differences.
+
 ## Benchmarking on a host
 
 `motte-loadtest bench` needs a Linux host with Docker, `gcloud` and a bucket. It makes none of them. One way to make them:

@@ -22,6 +22,17 @@ import (
 	"go.majorcontext.com/motte/signing"
 )
 
+func loadBucket(getenv func(string) string, c *config) error {
+	c.bucketKind, c.bucket = getenv("MOTTE_BUCKET_KIND"), getenv("MOTTE_BUCKET")
+	if c.bucket == "" {
+		return errors.New("MOTTE_BUCKET is required")
+	}
+	if _, ok := bucketBackendOf(c.bucketKind); !ok {
+		return errors.New("MOTTE_BUCKET_KIND must be gcs, s3 or fs")
+	}
+	return loadS3(getenv, c)
+}
+
 func loadS3(getenv func(string) string, c *config) error {
 	c.s3 = s3.Options{Endpoint: getenv("MOTTE_S3_ENDPOINT"), Region: getenv("MOTTE_S3_REGION")}
 	style := getenv("MOTTE_S3_PATH_STYLE")
@@ -141,8 +152,6 @@ func loadConfig(getenv func(string) string) (config, error) {
 		sqlitePath:  getenv("MOTTE_SQLITE_PATH"),
 		d1URL:       getenv("MOTTE_D1_URL"),
 		d1Token:     getenv("MOTTE_D1_TOKEN"),
-		bucketKind:  getenv("MOTTE_BUCKET_KIND"),
-		bucket:      getenv("MOTTE_BUCKET"),
 		otlp:        getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "",
 	}
 	if c.listen == "" {
@@ -161,13 +170,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 			return config{}, errors.New(name + " is required")
 		}
 	}
-	if c.bucket == "" {
-		return config{}, errors.New("MOTTE_BUCKET is required")
-	}
-	if _, ok := bucketBackendOf(c.bucketKind); !ok {
-		return config{}, errors.New("MOTTE_BUCKET_KIND must be gcs, s3 or fs")
-	}
-	if err := loadS3(getenv, &c); err != nil {
+	if err := loadBucket(getenv, &c); err != nil {
 		return config{}, err
 	}
 	if text := getenv("MOTTE_EVENT_RETENTION"); text != "" {
