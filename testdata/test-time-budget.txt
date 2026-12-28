@@ -131,7 +131,8 @@ count internal/server/historyroutes processes 1
 # The rig of a copy that ends between the two looks of one read adds 3.
 # The rig of the recorded tips of a home adds 3.
 # The test of a release tag adds one rig of three servers, and eight runs of git: a clone in two, a tag in two, and the four pushes that the text of operations.md names.
-count internal/server/homereads servers 94
+# The rig of the reads of a registered key from the home adds 3.
+count internal/server/homereads servers 97
 count internal/server/homereads processes 8
 # The tests of the move of a repository to a home and back have a package of their own, so that their time does not count against the one of the reads.
 # The ten rigs of a move to a home are of three servers each: a whole move, five kinds of a ref at the home that another writer made, a pass that was cut, two passes at once, a switch with an open write, and what stands in the way of a move. They add 30.

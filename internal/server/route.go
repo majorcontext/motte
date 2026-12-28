@@ -138,6 +138,18 @@ var personReads = map[string]bool{
 	"GET /v1/events":                                true,
 }
 
+// keyReads are the routes of the store plane that a read grant of a registered key reaches.
+var keyReads = map[string]bool{
+	"GET /v1/vcs/refs":              true,
+	"GET /v1/vcs/refs/{name...}":    true,
+	"GET /v1/vcs/commits/{sha}":     true,
+	"GET /v1/vcs/commit-walk/{sha}": true,
+	"GET /v1/vcs/trees/{sha}":       true,
+	"GET /v1/vcs/tree-index/{sha}":  true,
+	"GET /v1/vcs/blobs/{sha}":       true,
+	"POST /v1/vcs/search":           true,
+}
+
 // serverRoutes are the routes that a grant of another server reaches, with the scope that it needs there.
 var serverRoutes = map[string]grant.Scope{
 	"GET /v1/vcs/refs":              grant.ScopeRead,
@@ -185,7 +197,7 @@ func (s *Server) readAuthenticate(r *http.Request) (grant.Claims, error) {
 		return grant.Claims{}, errUnauthorized
 	}
 	person := s.personAuth
-	if strings.HasPrefix(r.Pattern, "GET /v1/repos/") {
+	if keyReads[r.Pattern] || strings.HasPrefix(r.Pattern, "GET /v1/repos/") {
 		person = s.personRepoAuth
 	}
 	c, err := person.Authenticate(r, named)
@@ -195,7 +207,10 @@ func (s *Server) readAuthenticate(r *http.Request) (grant.Claims, error) {
 	case err != nil:
 		return grant.Claims{}, errUnauthorized
 	}
-	c.Scope = grant.ScopeRead
+	// Only a key gives claims with a kid. Its write grant stays one here, so that the scopes of the route refuse it.
+	if c.Kid == "" || !keyReads[r.Pattern] {
+		c.Scope = grant.ScopeRead
+	}
 	return c, nil
 }
 

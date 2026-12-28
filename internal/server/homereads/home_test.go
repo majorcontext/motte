@@ -3,10 +3,12 @@ package homereads_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -14,8 +16,12 @@ import (
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/identity/devicekey"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/server/hometest"
+	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/signing"
 	"go.majorcontext.com/motte/testserver"
 )
 
@@ -348,5 +354,73 @@ func TestTheCopyRouteServesOnlyAnotherServer(t *testing.T) {
 	for _, token := range []string{r.Home.ReadGrant(t, hometest.Repo), r.Home.OperatorGrant(t), r.Home.WriteGrant(t, hometest.Repo)} {
 		err := client.New(r.Home.URL, client.StaticGrant(token), hometest.Patient).CopyCommit(t.Context(), sha, nil, nil)
 		hometest.FailsWith(t, err, 403, api.CodeRepoForbidden, nil)
+	}
+}
+
+// TestARegisteredKeyReadsFromTheHome covers the reads of a key for a repository whose home is another server, and a key
+// without that repository, which must cause no call to the home.
+func TestARegisteredKeyReadsFromTheHome(t *testing.T) {
+	t.Parallel()
+	v := &devicekey.Verifier{Now: time.Now}
+	r := hometest.New(t, testserver.WithDeviceKeys(v), testserver.WithSearch())
+	v.Keys = testhook.Of(r.Near).Meta
+	signer := func(repo string) grant.Signer {
+		priv, err := signing.Generate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		k, err := r.Operator().CreateKey(t.Context(), api.CreateKeyRequest{Principal: "p@x.test", PublicKey: base64.StdEncoding.EncodeToString(priv.Public().Raw()), Class: "file", Scopes: []string{"read"}, Repos: []string{repo}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return grant.Signer{Kid: k.Kid, Key: priv}
+	}
+	objs, tip := hometest.CommitOn("needle")
+	r.Push(objs, "topic", tip)
+	blob, tree := gitpack.Hash(gitpack.Blob, objs[0].Data).String(), gitpack.Hash(gitpack.Tree, objs[1].Data).String()
+	ask := func(s grant.Signer, granted, path string) (int, string) {
+		method, body := "GET", ""
+		if path == "search" {
+			method, body = "POST", `{"commit":"`+tip+`","pattern":"needle"}`
+		}
+		tok, err := s.Mint(grant.Claims{Scope: grant.ScopeRead, Repo: granted, Exp: time.Now().Add(time.Minute).Unix()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(method, r.Near.URL+"/v1/vcs/"+path+"?repo="+url.QueryEscape(hometest.Repo), strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		text, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(text)
+	}
+	paths := []string{"commits/" + tip, "refs", "refs/topic", "commit-walk/" + tip, "trees/" + tree, "tree-index/" + tree, "blobs/" + blob, "search"}
+	const elsewhere = "native:repo_00000000000000000000000002"
+	other := signer(elsewhere)
+	r.Set(nil)
+	for _, path := range paths {
+		if status, _ := ask(other, hometest.Repo, path); status != 401 {
+			t.Errorf("%s with a key without the repository answered %d, want 401", path, status)
+		}
+		if status, _ := ask(other, elsewhere, path); status != 403 {
+			t.Errorf("%s with a grant of another repository answered %d, want 403", path, status)
+		}
+	}
+	if calls, _ := r.Seen(); len(calls) != 0 {
+		t.Errorf("the refused reads called the home: %v", calls)
+	}
+	reader := signer(hometest.Repo)
+	for _, path := range paths {
+		if status, body := ask(reader, hometest.Repo, path); status != 200 || strings.HasPrefix(path, "refs") && !strings.Contains(body, tip) {
+			t.Errorf("%s answered %d %.200q, want 200", path, status, body)
+		}
+	}
+	calls, haves := r.Seen()
+	refs := slices.DeleteFunc(calls, func(c string) bool { return !strings.HasPrefix(c, "GET /v1/vcs/refs") })
+	if len(refs) != 2 || len(haves) != 1 {
+		t.Errorf("the reads made the ref calls %v and %d copies, want a call for each read of refs and one copy", refs, len(haves))
 	}
 }

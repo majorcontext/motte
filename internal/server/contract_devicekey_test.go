@@ -11,6 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,6 +26,7 @@ import (
 	"go.majorcontext.com/motte/identity/devicekey"
 	"go.majorcontext.com/motte/identity/identitytest"
 	"go.majorcontext.com/motte/identity/oidc"
+	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/server"
 	"go.majorcontext.com/motte/internal/server/servertest"
 	"go.majorcontext.com/motte/internal/testhook"
@@ -320,35 +324,129 @@ func newPrivate(t *testing.T) *signing.Private {
 	return p
 }
 
-func TestDeviceKeyNeverReachesTheStorePlaneOrEvents(t *testing.T) {
+// TestDeviceKeyReachesOnlyTheReadsOfItsLine: a route that takes a registered key without a name in the spec would open
+// writes or workspaces to every key that a person holds.
+func TestDeviceKeyReachesOnlyTheReadsOfItsLine(t *testing.T) {
 	t.Parallel()
-	r := newKeyRig(t)
-	device, _ := r.device(meta.KeyFile, "plane@x.test", r.Text)
-	list, _ := http.NewRequest("GET", r.URL+"/v1/repos", nil)
-	list.Header.Set("Authorization", "Bearer "+keyGrant(t, device, "dk_", "read", r.Text))
-	resp, err := r.client.Do(list)
-	if err != nil || resp.StatusCode != 200 {
-		t.Fatalf("the list of repositories with a device grant answered %v, %v, want 200", resp, err)
+	r := newKeyRig(t, testserver.WithSearch(), testserver.WithHistory(), testserver.WithHistoryPack(), testserver.WithSmallCommit())
+	var o servertest.Objects
+	tip := o.Commit(map[string]string{"a": "needle"}, "", "c", r.root)
+	tree, blob := o.Tree(map[string]string{"a": "needle"}), gitpack.Hash(gitpack.Blob, []byte("needle")).String()
+	o.Upload(t, r.Server, r.Text)
+	if _, err := r.Client(r.MergeGrant(t, r.Text)).SwapRef(t.Context(), "tip", 0, tip); err != nil {
+		t.Fatal(err)
 	}
-	resp.Body.Close()
-	for _, c := range []struct{ method, path string }{
-		{"GET", "/v1/vcs/refs?repo=" + url.QueryEscape(r.Text)},
-		{"GET", "/v1/events?repo=" + url.QueryEscape(r.Text)},
-		{"PUT", "/v1/vcs/refs/x"},
-	} {
-		scope := "read"
-		if c.method == "PUT" {
-			scope = "write"
+	// Each answer holds a text that only a read of the right object gives.
+	reads := map[string]struct{ path, body, holds string }{
+		"GET /v1/vcs/refs":              {"/v1/vcs/refs", "", tip},
+		"GET /v1/vcs/refs/{name...}":    {"/v1/vcs/refs/tip", "", tip},
+		"GET /v1/vcs/commits/{sha}":     {"/v1/vcs/commits/" + tip, "", tree},
+		"GET /v1/vcs/commit-walk/{sha}": {"/v1/vcs/commit-walk/" + tip, "", "commits"},
+		"GET /v1/vcs/trees/{sha}":       {"/v1/vcs/trees/" + tree, "", blob},
+		"GET /v1/vcs/tree-index/{sha}":  {"/v1/vcs/tree-index/" + tree, "", ""},
+		"GET /v1/vcs/blobs/{sha}":       {"/v1/vcs/blobs/" + blob, "", "needle"},
+		"POST /v1/vcs/search":           {"/v1/vcs/search", `{"commit":"` + tip + `","pattern":"needle"}`, "needle"},
+	}
+	ask := func(method, path, repo, token, body string) (int, string) {
+		if repo != "" {
+			path += "?repo=" + url.QueryEscape(repo)
 		}
-		req, _ := http.NewRequest(c.method, r.URL+c.path, strings.NewReader("{}"))
-		req.Header.Set("Authorization", "Bearer "+keyGrant(t, device, "dk_", scope, r.Text))
-		resp, err = r.client.Do(req)
-		if err != nil {
-			t.Fatal(err)
+		return r.ask(method, path, token, strings.NewReader(body))
+	}
+	device, _ := r.device(meta.KeyFile, "plane@x.test", r.Text)
+	read, write := keyGrant(t, device, "dk_", "read", r.Text), keyGrant(t, device, "dk_", "write", r.Text)
+	past, err := grant.Signer{Kid: signing.KeyID("dk_", device.Public()), Key: device}.Mint(grant.Claims{Scope: grant.ScopeRead, Repo: r.Text, Exp: time.Now().Add(-time.Minute).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	both, _ := r.device(meta.KeyFile, "both@x.test", r.Text, otherKeyRepo)
+	none, _ := r.device(meta.KeyFile, "none@x.test")
+	gone, goneKid := r.device(meta.KeyFile, "gone@x.test", r.Text)
+	if err := r.store.RevokeKey(t.Context(), goneKid, meta.Actor{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.v.Reload(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	agent, now := newPrivate(t), time.Now()
+	delegated := withDelegation(keyGrant(t, agent, "ak_", "read", r.Text), delegate(t, device, device, agent, "plane@x.test", []string{"read"}, []string{r.Text}, now, now.Add(time.Hour)))
+
+	src, err := os.ReadFile("../../docs/architecture.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed []string
+	for _, m := range regexp.MustCompile("`((?:GET|POST) [^`]+)`").FindAllStringSubmatch(regexp.MustCompile("(?m)^Registered key reads: .*$").FindString(string(src)), -1) {
+		listed = append(listed, m[1])
+	}
+	slices.Sort(listed)
+	if want := slices.Sorted(maps.Keys(reads)); !slices.Equal(listed, want) {
+		t.Errorf("the spec lists the reads %v, want %v", listed, want)
+	}
+	outside := regexp.MustCompile(`^(GET|POST) /git/|^GET /v1/repos$|^GET /v1/repos/\{repo\}/(files|positions|commits)/`)
+	for _, route := range specRoutes(t) {
+		method, path, _ := strings.Cut(route.pattern, " ")
+		c, allowed := reads[route.pattern]
+		if !allowed {
+			if route.open || outside.MatchString(route.pattern) {
+				continue
+			}
+			for scope, token := range map[string]string{"read": read, "write": write} {
+				if status, _ := ask(method, strings.NewReplacer("{repo}", url.PathEscape(r.Text), "{path}", r.Path, "{", "", "}", "", "...", "").Replace(path), r.Text, token, "{}"); status != 401 {
+					t.Errorf("%s with a device grant of %s answered %d, want 401", route.pattern, scope, status)
+				}
+			}
+			continue
 		}
-		resp.Body.Close()
-		if resp.StatusCode != 401 {
-			t.Errorf("%s %s with a device grant answered %d, want 401", c.method, c.path, resp.StatusCode)
+		for _, k := range []struct {
+			name, repo, token string
+			want              int
+		}{
+			{"a device", r.Text, read, 200},
+			{"an agent", r.Text, delegated, 200},
+			{"a grant of write", r.Text, write, 403},
+			{"another repository of the key in the request", otherKeyRepo, keyGrant(t, both, "dk_", "read", r.Text), 403},
+			{"a grant of a repository outside the key", otherKeyRepo, keyGrant(t, device, "dk_", "read", otherKeyRepo), 401},
+			{"no repository in the request", "", read, 401},
+			{"a key with no repositories", r.Text, keyGrant(t, none, "dk_", "read", r.Text), 401},
+			{"a revoked key", r.Text, keyGrant(t, gone, "dk_", "read", r.Text), 401},
+			{"an expired grant", r.Text, past, 401},
+		} {
+			if status, body := ask(method, c.path, k.repo, k.token, c.body); status != k.want || status == 200 && !strings.Contains(body, c.holds) {
+				t.Errorf("%s with %s answered %d %.200q, want %d with %q", route.pattern, k.name, status, body, k.want, c.holds)
+			}
+		}
+	}
+	if status, _ := ask("GET", "/v1/repos", "", read, ""); status != 200 {
+		t.Errorf("the list of repositories with a device grant answered %d, want 200", status)
+	}
+	// Git answers 404 for a repository that holds objects and no ref.
+	o.Commit(map[string]string{"a": "needle"}, "", "c", r.root)
+	o.Upload(t, r.Server, otherRepoText)
+	imported, _ := r.device(meta.KeyFile, "imported@x.test", otherRepoText)
+	for pattern, c := range reads {
+		method, _, _ := strings.Cut(pattern, " ")
+		want := 200
+		switch pattern {
+		case "GET /v1/vcs/refs":
+			c.holds = `"refs":[]`
+		case "GET /v1/vcs/refs/{name...}":
+			want = 404
+		}
+		if status, body := ask(method, c.path, otherRepoText, keyGrant(t, imported, "dk_", "read", otherRepoText), c.body); status != want || status == 200 && !strings.Contains(body, c.holds) {
+			t.Errorf("%s of a repository with no ref answered %d %.200q, want %d with %q", pattern, status, body, want, c.holds)
+		}
+		if status, _ := ask(method, c.path, otherRepoText, keyGrant(t, device, "dk_", "read", otherRepoText), c.body); status != 401 {
+			t.Errorf("%s of a repository with no ref, outside the key, answered %d, want 401", pattern, status)
+		}
+	}
+	if _, err := r.Client(r.OperatorToken()).DeleteRepo(t.Context(), r.Path); err != nil {
+		t.Fatal(err)
+	}
+	for pattern, c := range reads {
+		method, _, _ := strings.Cut(pattern, " ")
+		if status, _ := ask(method, c.path, r.Text, keyGrant(t, device, "dk_", "read", r.Text), c.body); status != 404 {
+			t.Errorf("%s of a deleted repository answered %d, want 404", pattern, status)
 		}
 	}
 }

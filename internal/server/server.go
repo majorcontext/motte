@@ -43,8 +43,8 @@ type Config struct {
 	Identity identity.Verifier
 	Rules    identity.Rules
 	// DeviceKeys, when set, verifies a grant signed by a registered device key or by an agent key that a device key
-	// delegated to. It is tried before Identity, and it reaches only the git routes, the list of repositories and the
-	// person routes outside the store plane.
+	// delegated to. It is tried before Identity, and it reaches only the git routes, the list of repositories, the
+	// person routes outside the store plane and, with a read grant, the routes of keyReads.
 	DeviceKeys *devicekey.Verifier
 	Logger     *slog.Logger
 	// Now is the clock of grant expiry and the root commit. It defaults to time.Now.
