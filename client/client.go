@@ -174,7 +174,7 @@ func (c *Client) send(ctx context.Context, method, path string, body io.Reader, 
 		defer resp.Body.Close()
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, errorBodyMax))
 		if err != nil {
-			return nil, err
+			return nil, c.seenErr(&Error{Status: resp.StatusCode, cause: fmt.Errorf("%w: %w", ErrUnexpected, err)})
 		}
 		return nil, c.seenErr(decodeError(resp.StatusCode, raw))
 	}

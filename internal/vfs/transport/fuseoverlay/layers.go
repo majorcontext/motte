@@ -104,6 +104,8 @@ func mountLayers(ctx context.Context, m mounter, e layerEnv) ([]*layerMount, err
 	if err != nil {
 		return nil, fmt.Errorf("the layer record of the volume is damaged: %w", err)
 	}
+	look := &lookups{left: lookupWait}
+	defer look.record(ctx)
 	var out []*layerMount
 	var mounted []want
 	fail := func(err error) ([]*layerMount, error) {
@@ -118,24 +120,32 @@ func mountLayers(ctx context.Context, m mounter, e layerEnv) ([]*layerMount, err
 	}
 	if e.edits {
 		for _, w := range recorded {
-			lm, err := mountRecorded(ctx, m, e, len(out), w)
+			lm, err := mountRecorded(ctx, m, e, look, len(out), w)
 			if err != nil {
+				logLookup(ctx, e.tel, err)
 				return fail(transport.Wrap(transport.ErrUnavailable, "layer %s of the volume does not mount: %v", w.tree(), err))
 			}
 			add(lm, w)
 		}
 	} else {
-		for _, d := range declaredKeys(ctx, e) {
-			lm, err := mountLayer(ctx, m, e, len(out), d.key)
+		ds := declaredKeys(ctx, e)
+		for i, r := range look.rows(ctx, m, e, ds) {
+			d, err := ds[i], r.err
+			var lm *layerMount
+			if err == nil {
+				lm, err = mountTree(ctx, m, e, len(out), r.row.Tree)
+			}
 			if err == nil {
 				add(lm, want{key: d.key})
 				continue
 			}
-			e.tel.LogError(ctx, "a layer does not mount", err)
+			if !logLookup(ctx, e.tel, err) {
+				e.tel.LogError(ctx, "a layer does not mount", err)
+			}
 			if !errors.Is(err, layerrow.ErrNotFound) {
 				continue
 			}
-			if lm, w := mountBase(ctx, m, e, len(out), d, mounted); lm != nil {
+			if lm, w := mountBase(ctx, m, e, look, len(out), d, mounted); lm != nil {
 				add(lm, w)
 			}
 		}
@@ -148,19 +158,21 @@ func mountLayers(ctx context.Context, m mounter, e layerEnv) ([]*layerMount, err
 
 // mountBase mounts the most recently used layer with the base key of d, as a starting point. It never mounts a layer
 // twice, and tries the next row when one does not mount. A failed lookup mounts nothing.
-func mountBase(ctx context.Context, m mounter, e layerEnv, i int, d declared, have []want) (*layerMount, want) {
-	rows, err := m.layersByBase(ctx, e.cfg, d.base)
+func mountBase(ctx context.Context, m mounter, e layerEnv, look *lookups, i int, d declared, have []want) (*layerMount, want) {
+	rows, err := look.byBase(ctx, m, e, d.base)
 	if err != nil {
-		e.tel.LogError(ctx, "the lookup of a base layer failed", err)
+		logLookup(ctx, e.tel, err)
 		return nil, want{}
 	}
 	for _, row := range rows {
 		if row.Key == d.key || slices.ContainsFunc(have, func(w want) bool { return w.tree() == row.Key }) {
 			continue
 		}
-		lm, err := mountLayer(ctx, m, e, i, row.Key)
+		lm, err := mountLayer(ctx, m, e, look, i, row.Key)
 		if err != nil {
-			e.tel.LogError(ctx, "a base layer does not mount", err)
+			if !logLookup(ctx, e.tel, err) {
+				e.tel.LogError(ctx, "a base layer does not mount", err)
+			}
 			continue
 		}
 		return lm, want{key: d.key, base: row.Key}
@@ -242,15 +254,15 @@ func startPacks(e layerEnv, target string, y *layer) {
 	y.stopPacks = func() { cancel(); svc.Close(); _ = root.Close() }
 }
 
-func mountRecorded(ctx context.Context, m mounter, e layerEnv, i int, w want) (*layerMount, error) {
+func mountRecorded(ctx context.Context, m mounter, e layerEnv, look *lookups, i int, w want) (*layerMount, error) {
 	if w.id != "" {
 		return mountTree(ctx, m, e, i, w.id)
 	}
-	return mountLayer(ctx, m, e, i, w.tree())
+	return mountLayer(ctx, m, e, look, i, w.tree())
 }
 
-func mountLayer(ctx context.Context, m mounter, e layerEnv, i int, key string) (*layerMount, error) {
-	row, err := m.layerRow(ctx, e.cfg, key)
+func mountLayer(ctx context.Context, m mounter, e layerEnv, look *lookups, i int, key string) (*layerMount, error) {
+	row, err := look.row(ctx, m, e, key)
 	if err != nil {
 		return nil, err
 	}

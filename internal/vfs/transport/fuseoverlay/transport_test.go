@@ -52,6 +52,7 @@ type fakeMnt struct {
 	baseAtMnt  string
 	files      map[string][]byte
 	rows       map[string]layerrow.Row
+	lookup     func(ctx context.Context, key string) error
 	opened     []string
 	baseErr    error
 	packs      ctl.LayerPacker
@@ -94,13 +95,23 @@ func (f *fakeMnt) openLower(_ context.Context, cfg lower.Config) (lowerLayer, er
 	return f.newLower("lower."), f.rec("openLower")
 }
 
-func (f *fakeMnt) layerRow(_ context.Context, _ lower.Config, key string) (layerrow.Row, error) {
+func (f *fakeMnt) layerRow(ctx context.Context, _ lower.Config, key string) (layerrow.Row, error) {
+	if f.lookup != nil {
+		if err := f.lookup(ctx, key); err != nil {
+			return layerrow.Row{}, err
+		}
+	}
 	if row, ok := f.rows[key]; ok {
 		return row, nil
 	}
 	return layerrow.Row{}, layerrow.ErrNotFound
 }
-func (f *fakeMnt) layersByBase(_ context.Context, _ lower.Config, base string) ([]layerrow.Row, error) {
+func (f *fakeMnt) layersByBase(ctx context.Context, _ lower.Config, base string) ([]layerrow.Row, error) {
+	if f.lookup != nil {
+		if err := f.lookup(ctx, base); err != nil {
+			return nil, err
+		}
+	}
 	var out []layerrow.Row
 	for key, row := range f.rows {
 		if row.Base == base {
