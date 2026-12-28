@@ -190,7 +190,7 @@ func KeyOf(read func(name string) ([]byte, error), d Declaration) (string, error
 	for _, name := range d.Files {
 		data, err := read(name)
 		if err != nil {
-			return "", fmt.Errorf("%w: input file %s: %v", ErrInvalid, name, err)
+			return "", fmt.Errorf("%w: input file %s: %w", ErrInvalid, name, err)
 		}
 		in.Files = append(in.Files, layerkey.File{Path: name, SHA: gitpack.Hash(gitpack.Blob, data).String()})
 	}
@@ -342,8 +342,10 @@ func (s *Service) run(key string, j *job, d Declaration) {
 	res, err := layerpack.Pack(ctx, s.fsys, s.store, layerpack.Options{Mount: d.Mount, Roots: d.Roots, Limits: s.limits, Progress: j.prog})
 	if err == nil {
 		var again string
-		if again, err = s.Key(d); err == nil && again != key {
-			err = fmt.Errorf("%w: the input files changed during the pack", layerpack.ErrChanged)
+		if again, err = s.Key(d); err != nil {
+			err = &inputsReadError{err}
+		} else if again != key {
+			err = fmt.Errorf("%w: %w", layerpack.ErrChanged, errInputsChanged)
 		}
 	}
 	var row layerrow.Row
@@ -359,13 +361,16 @@ func (s *Service) run(key string, j *job, d Declaration) {
 	}
 	st.HashedFiles, st.HashedBytes = j.prog.Files.Load(), j.prog.Bytes.Load()
 	st.UploadedBytes, st.SkippedBytes = j.prog.Uploaded.Load(), j.prog.Skipped.Load()
-	outcome := "done"
+	attrs := append(j.prog.Attrs(), attribute.String("outcome", st.State))
+	line := []any{"key", key, "state", st.State, "files", j.prog.Files.Load(), "bytes", j.prog.Bytes.Load(),
+		"uploaded", j.prog.Uploaded.Load(), "skipped", j.prog.Skipped.Load(), "duration_ms", time.Since(start).Milliseconds()}
 	if err != nil {
-		outcome = "failed"
+		class, text := failure(err)
+		attrs = append(attrs, attribute.String("error_class", class))
+		line = append(line, "error_class", class, "error", text)
 	}
-	tel.FinishTyped(span, err, append(j.prog.Attrs(), attribute.String("outcome", outcome))...)
-	s.Tel.Log().InfoContext(ctx, "layer pack", "key", key, "state", st.State, "files", j.prog.Files.Load(), "bytes", j.prog.Bytes.Load(),
-		"uploaded", j.prog.Uploaded.Load(), "skipped", j.prog.Skipped.Load(), "duration_ms", time.Since(start).Milliseconds())
+	tel.FinishTyped(span, err, attrs...)
+	s.Tel.Log().InfoContext(ctx, "layer pack", line...)
 	s.finish(j, st)
 }
 

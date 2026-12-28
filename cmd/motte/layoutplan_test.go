@@ -31,6 +31,8 @@ func TestLayoutPlanNeedsOnlyTheBucket(t *testing.T) {
 		{none, nil, 2, "motte layout-plan: the directory holds no bucket\n"},
 		{dir, []string{"-max-reads", "secretname"}, 2, "usage: "},
 		{dir, []string{"-secretname"}, 2, "usage: "},
+		{dir, []string{"-max-reads", "0"}, 1, "motte layout-plan: read the commits: the limit of bucket reads is reached (-max-reads 0)\n"},
+		{dir, []string{"-max-bytes", "9"}, 1, "motte layout-plan: read the commits: the limit of bucket bytes is reached (-max-bytes 9)\n"},
 		{dir, []string{"-timeout", "0s"}, 1, "motte layout-plan: read the commits: context deadline exceeded\n"},
 	} {
 		env := map[string]string{"MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": c.bucket}

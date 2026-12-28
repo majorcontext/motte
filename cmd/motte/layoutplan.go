@@ -29,7 +29,7 @@ func runLayoutPlan(ctx context.Context, args []string, getenv func(string) strin
 	commit := f.String("commit", "", "the `SHA` of the commit whose files the plan reads")
 	manifest := f.String("manifest", "", "a `FILE` with the pack manifest of the repository")
 	reads := f.Int64("max-reads", 100_000, "the most reads of the bucket")
-	size := f.Int64("max-bytes", 2<<30, "the most bytes read from the bucket")
+	size := f.Int64("max-bytes", 8<<30, "the most bytes read from the bucket")
 	limit := f.Duration("timeout", 10*time.Minute, "the most time that the command runs")
 	if err := f.Parse(args); err != nil || f.NArg() != 0 {
 		fmt.Fprintln(stderr, "usage: motte layout-plan -repo PREFIX:PATH -commit SHA -manifest FILE")
@@ -66,7 +66,12 @@ func runLayoutPlan(ctx context.Context, args []string, getenv func(string) strin
 		return fail(2, fmt.Errorf("the bucket cannot be opened (%T)", err))
 	}
 	r, err := layoutplan.Run(ctx, c)
-	if err != nil {
+	switch {
+	case errors.Is(err, layoutplan.ErrReads):
+		return fail(1, fmt.Errorf("%w (-max-reads %d)", err, *reads))
+	case errors.Is(err, layoutplan.ErrBytes):
+		return fail(1, fmt.Errorf("%w (-max-bytes %d)", err, *size))
+	case err != nil:
 		return fail(1, err)
 	}
 	if err := r.Write(stdout); err != nil {

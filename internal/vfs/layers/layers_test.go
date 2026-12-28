@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/fstest"
 
@@ -91,6 +93,7 @@ type lockFlips struct {
 	fstest.MapFS
 	mu    sync.Mutex
 	reads int
+	gone  bool
 }
 
 func (l *lockFlips) ReadFile(name string) ([]byte, error) {
@@ -99,6 +102,9 @@ func (l *lockFlips) ReadFile(name string) ([]byte, error) {
 		l.reads++
 		n := l.reads
 		l.mu.Unlock()
+		if n > 1 && l.gone {
+			return nil, &fs.PathError{Op: "open", Path: name, Err: syscall.ENOENT}
+		}
 		if n > 1 {
 			return []byte("lock v2"), nil
 		}
@@ -106,19 +112,34 @@ func (l *lockFlips) ReadFile(name string) ([]byte, error) {
 	return l.MapFS.ReadFile(name)
 }
 
+// TestAnInputThatChangesDuringThePackStoresNoRow: layerstate answers on the machine, so its error keeps the path that the
+// log line leaves out.
 func TestAnInputThatChangesDuringThePackStoresNoRow(t *testing.T) {
 	t.Parallel()
-	s := newService(t, &lockFlips{MapFS: tree("lock v1")})
-	key, err := s.Pack(t.Context(), decl())
-	if err != nil {
-		t.Fatal(err)
-	}
-	st := s.Wait(t.Context(), key)
-	if st.State != Failed || !bytes.Contains([]byte(st.Err), []byte(layerpack.ErrChanged.Error())) {
-		t.Fatalf("state = %+v, want a failure with ErrChanged", st)
-	}
-	if _, err := s.store.Layer(t.Context(), key); !errors.Is(err, layerrow.ErrNotFound) {
-		t.Errorf("row after a failed pack: %v", err)
+	base := newService(t, nil)
+	for _, c := range []struct {
+		gone     bool
+		err, log string
+	}{
+		{false, "layerpack: file changed while it was read: the input files changed during the pack", `"error_class":"inputs_changed","error":"the input files changed during the pack"`},
+		{true, "layers: invalid declaration: input file pnpm-lock.yaml: open pnpm-lock.yaml: no such file or directory", `"error_class":"inputs_unreadable","error":"the input files cannot be read after the pack: no such file or directory"`},
+	} {
+		var logs bytes.Buffer
+		s := newOn(t, &lockFlips{MapFS: tree("lock v1"), gone: c.gone}, base.store)
+		s.Tel = tel.Telemetry{Logger: slog.New(slog.NewJSONHandler(&logs, nil))}
+		key, err := s.Pack(t.Context(), decl())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st := s.Wait(t.Context(), key); st.State != Failed || st.Err != c.err {
+			t.Errorf("state = %+v, want a failure with %q", st, c.err)
+		}
+		if _, err := s.store.Layer(t.Context(), key); !errors.Is(err, layerrow.ErrNotFound) {
+			t.Errorf("row after a failed pack: %v", err)
+		}
+		if got := logs.String(); !strings.Contains(got, c.log) || strings.Contains(got, "pnpm") {
+			t.Errorf("log %s, want %s and no path", got, c.log)
+		}
 	}
 }
 
@@ -599,7 +620,7 @@ func TestAFailedPackSpanHoldsTheErrorTypeAndNoText(t *testing.T) {
 		if sp.Name != "vfs.layer.pack" {
 			continue
 		}
-		if spanAttrs(sp)["outcome"] != "failed" || len(sp.Events) != 1 || sp.Events[0].Name != "exception" {
+		if spanAttrs(sp)["outcome"] != "failed" || spanAttrs(sp)["error_class"] != "other" || len(sp.Events) != 1 || sp.Events[0].Name != "exception" {
 			t.Fatalf("span %+v", sp)
 		}
 		for _, a := range sp.Events[0].Attributes {
@@ -610,6 +631,46 @@ func TestAFailedPackSpanHoldsTheErrorTypeAndNoText(t *testing.T) {
 		return
 	}
 	t.Fatal("no pack span")
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// answer is the error of a store call that the server answers with status and code.
+func answer(t *testing.T, status int, code string) error {
+	st := &store.HTTPStore{BaseURL: "http://store.invalid", Grant: client.StaticGrant("g"), Client: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		body := fmt.Sprintf(`{"error":{"code":%q,"message":"secret"}}`, code)
+		return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}}
+	_, err := st.PutLayer(t.Context(), strings.Repeat("a", 64), "", "", 0, 0)
+	return err
+}
+
+// TestAFailureNamesItsCauseAndNoPath: the error of a pack can hold the path of a file of the user or a text of the
+// server, and the log line leaves the machine.
+func TestAFailureNamesItsCauseAndNoPath(t *testing.T) {
+	t.Parallel()
+	gone := &fs.PathError{Op: "open", Path: "secret", Err: syscall.ENOENT}
+	for _, c := range []struct {
+		err         error
+		class, text string
+	}{
+		{&inputsReadError{fmt.Errorf("%w: input file secret: %w", ErrInvalid, gone)}, "inputs_unreadable", "the input files cannot be read after the pack: no such file or directory"},
+		{fmt.Errorf("%w: secret", layerpack.ErrChanged), "file_changed", "layerpack: file changed while it was read"},
+		{fmt.Errorf("%w: %w", layerpack.ErrChanged, gone), "file_changed", "layerpack: file changed while it was read: no such file or directory"},
+		{fmt.Errorf("%w: secret has the mode p", layerpack.ErrUnsupported), "unsupported", "layerpack: entry cannot be stored in a tree"},
+		{&fs.PathError{Op: "read", Path: "secret", Err: syscall.EIO}, "io", "input/output error"},
+		{fmt.Errorf("put: %w", context.Canceled), "canceled", "context canceled"},
+		{fmt.Errorf("put: %w", answer(t, 507, string(api.CodeLayerQuota))), "vcs_layer_quota", "the store answered 507 vcs_layer_quota"},
+		{errors.Join(errors.New("secret"), answer(t, 507, "secret")), "other", "the store answered 507"},
+		{&client.Error{Status: 507, Code: "secret"}, "other", "the store answered 507"},
+		{errors.New("secret"), "other", "*errors.errorString"},
+	} {
+		if class, text := failure(c.err); class != c.class || text != c.text {
+			t.Errorf("failure(%v) = %q, %q, want %q, %q", c.err, class, text, c.class, c.text)
+		}
+	}
 }
 
 func TestAPackStoresTheBaseKeyOfItsDeclaration(t *testing.T) {

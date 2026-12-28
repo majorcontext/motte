@@ -334,7 +334,7 @@ Start the command at once after the query: maintenance deletes the files that a 
 
 The command reads the indexes, the commits and the trees, and then the small files, up to three times: today's stream, the files of an older commit, and the files that an older tree pack lacks. It keeps the contents in memory only and prints nothing of them. Its limits:
 
-- 16 bucket reads at a time, `-max-reads` (default 100000) and `-max-bytes` (default 2 GiB). They count the reads of the command. The client of the object store can repeat a read that fails, until `-timeout` (default 10 minutes) ends the command.
+- 16 bucket reads at a time, `-max-reads` (default 100000) and `-max-bytes` (default 8 GiB). They count the reads of the command. When one of the two is reached, the error names the flag and its value; it cannot name the value that the plan needs. The client of the object store can repeat a read that fails, until `-timeout` (default 10 minutes) ends the command.
 - A manifest of 64 MiB, an object of 512 MiB, tree packs of 1 GiB, 2^19 entries and 256 MiB in the trees of the commit, 2^22 entries in all trees that it reads, and 100,000 commits. Above one of them it stops without a report. A repository with native layers is refused.
 
 For a made repository of 100,000 files in 1,200 packs it made 14,500 reads of 250 MB and took 0.8 GiB of heap. Give it 4 GiB of memory.
