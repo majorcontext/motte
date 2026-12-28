@@ -67,6 +67,11 @@ run "defaults" {
   }
 
   assert {
+    condition     = google_compute_url_map.motte.default_service == google_compute_backend_service.motte.id && length(google_compute_url_map.motte.host_rule) == 0 && length(google_compute_url_map.motte.path_matcher) == 0
+    error_message = "Without another backend, every path must go to motte."
+  }
+
+  assert {
     condition     = google_compute_backend_service.motte.log_config[0].sample_rate == 1
     error_message = "A lower sample rate loses denied requests."
   }
@@ -135,6 +140,19 @@ run "peers_come_first" {
   assert {
     condition     = alltrue([for r in google_compute_security_policy.edge.rule : length(r.match[0].config[0].src_ip_ranges) <= 10 if length(r.match[0].config) > 0])
     error_message = "Cloud Armor takes at most 10 ranges in a rule."
+  }
+}
+
+run "sends_only_other_paths_to_the_other_backend" {
+  command = apply
+
+  variables {
+    other_paths_backend = "projects/example-project/global/backendServices/site"
+  }
+
+  assert {
+    condition     = [for m in google_compute_url_map.motte.path_matcher : [m.default_service, m.path_rule[0].service]] == [[var.other_paths_backend, google_compute_backend_service.motte.id]]
+    error_message = "The paths of motte must stay with motte, and every other path must not."
   }
 }
 

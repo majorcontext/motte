@@ -104,7 +104,16 @@ func TestSpecRouteTableMatchesTheRegisteredRoutes(t *testing.T) {
 		}
 		documented[r.pattern] = sorted(r.scopes)
 	}
+	edge, err := os.ReadFile("../../deploy/gcp/tofu/edge.tf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	motte := string(regexp.MustCompile(`paths +=.*`).Find(edge))
 	for p, scopes := range registered {
+		top, _, below := strings.Cut(p[strings.Index(p, "/")+1:], "/")
+		if !strings.Contains(motte, `"/`+top+`"`) || below && !strings.Contains(motte, `"/`+top+`/*"`) {
+			t.Errorf("the URL map in edge.tf sends route %s to the other backend", p)
+		}
 		got, ok := documented[p]
 		switch {
 		case !ok:

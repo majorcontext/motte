@@ -191,6 +191,30 @@ resource "google_compute_url_map" "motte" {
   project         = var.project_id
   name            = var.name
   default_service = google_compute_backend_service.motte.id
+
+  dynamic "host_rule" {
+    for_each = var.other_paths_backend == null ? [] : [1]
+
+    content {
+      hosts        = ["*"]
+      path_matcher = "paths"
+    }
+  }
+
+  dynamic "path_matcher" {
+    for_each = var.other_paths_backend == null ? [] : [var.other_paths_backend]
+
+    content {
+      name            = "paths"
+      default_service = path_matcher.value
+
+      # Each route of motte, also /metrics, so that the policy of its backend still answers 404.
+      path_rule {
+        paths   = ["/v1", "/v1/*", "/git", "/git/*", "/health", "/ready", "/metrics"]
+        service = google_compute_backend_service.motte.id
+      }
+    }
+  }
 }
 
 resource "google_compute_ssl_policy" "motte" {

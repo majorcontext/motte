@@ -191,6 +191,12 @@ variable "peer_requests_per_minute" {
   description = "Most requests of one address of peer_source_ranges in a minute."
 }
 
+variable "other_paths_backend" {
+  type        = string
+  default     = null
+  description = "ID of a global backend service that gets every path that motte does not serve, for example a web site on the same hostname. It needs its own security policy. null sends every path to motte, which answers 404."
+}
+
 variable "backup" {
   type = object({
     endpoint = string

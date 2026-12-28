@@ -130,6 +130,7 @@ Both tools read the lock file of the root only, so the lock file of `tofu/` does
 | `requests_per_minute` | `1200` | limit of one address |
 | `peer_source_ranges` | `[]` | addresses with the higher limit |
 | `peer_requests_per_minute` | `12000` | limit of one address of `peer_source_ranges` |
+| `other_paths_backend` | `null` | backend service that gets the paths that motte does not serve; see The edge |
 | `backup_image` | rclone 1.76.1 | image of the backup job, by digest |
 | `notification_channels` | `[]` | channels of the alerts |
 
@@ -175,6 +176,7 @@ The export permission of the backup job comes from a custom role of the project,
 
 - Only `/v1/`, `/git/`, `/health` and `/ready` pass. Every other path gets 404. `/metrics` needs no grant, so it stays inside the network.
 - Rules run in this order: other paths, `peer_source_ranges`, `allowed_source_ranges`, `/ready` for every other address when `allowed_source_ranges` has limits, deny. A peer so meets only its own limit. The limits count per address and per Google region, and they are not exact.
+- `other_paths_backend` puts a web site on the hostname of motte. It is the ID of a global backend service of the load balancing scheme `EXTERNAL_MANAGED` that you make in the same project. `/v1`, `/git`, `/health`, `/ready` and `/metrics`, with everything below the first two, stay with motte and its rules, and every other path goes to that backend. None of these rules protects it, so **it must have its own Cloud Armor policy**. Its pages have the same origin as motte in a browser, so use only a site that you trust.
 - There is no listener on port 80, because git would send its credential in clear text before a redirect.
 - The load balancer logs every request. The denied ones:
 
