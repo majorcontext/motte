@@ -188,7 +188,7 @@ Nothing updates motte by itself: the server runs the digest of `motte_image` unt
 
 A new release can bring a migration, and a migration does not go back. So take a backup of the last state before each new release:
 
-1. Set `server_count = 0` and apply. Wait until `list-instances` shows no VM. From here on nobody can push.
+1. Set `server_count = 0` and apply. Wait until `list-instances` shows no VM, which takes more than 5 minutes. The VM still takes pushes in that time, and after it nobody can push.
 2. Run `gcloud sql backups create --instance motte --project PROJECT_ID`, and with the outside backup also the backup job. Check that they succeeded. Cloud SQL keeps this backup until you delete it, but the bucket keeps the deleted objects that it needs for `object_soft_delete_days` only.
 3. Set the new `motte_image` and `server_count = 1`, and apply.
 
@@ -327,7 +327,7 @@ The database names the objects, so the two must fit. The server never changes an
    ```
 
    Go on only when the second command shows the pause. Write down its time, `effectiveTime`. **Now check T once more**: it must still lie within the time above, because an object that is gone does not come back.
-2. Set `server_count = 0` and apply. Wait until `gcloud compute instance-groups managed list-instances motte --zone ZONE` shows no VM. A server that runs deletes objects and takes pushes that the restore loses.
+2. Set `server_count = 0` and apply. Wait until `gcloud compute instance-groups managed list-instances motte --zone ZONE` shows no VM. That takes more than 5 minutes: the load balancer drains the VM for 300 seconds (`connection_draining_timeout_sec`), and the VM still serves requests in that time. A server that runs deletes objects and takes pushes that the restore loses, so do not go on before the VM is gone.
 3. Get a copy of the database of T that does not run out. The pause of step 1 does not stop the clock of Cloud SQL: its logs still go after 7 days, and each new daily backup can remove the oldest one. So make a second instance `motte-restore` with the database of T.
 
    For any moment of the last 7 days:
@@ -387,7 +387,7 @@ The database names the objects, so the two must fit. The server never changes an
    gcloud storage buckets describe gs://BUCKET --raw --format 'yaml(softDeletePolicy)'
    ```
 
-**What is proven:** steps 2 to 7, without the edge, ran on a local motte with PostgreSQL 17, its point-in-time recovery in place of the clone, a file bucket, a program that kept each deleted file with the time of its delete in place of the soft delete, and a `MOTTE_COMPACTION_GRACE` of 20 minutes. After T, one repository was deleted and the other one got pushes, so the server deleted 260 files. The database of T without these files gave no object, and `/ready` did not answer 200. With them, every object of both repositories came back with the right hash, and pushes and maintenance worked. In that run the copy of step 3 was made after the objects of step 4; the two do not touch each other. Not proven, because they need the real services: the commands of `gcloud`, the pause of the hard deletions, the apply after the restore, and how long it all takes.
+**What is proven:** steps 2 to 7, without the edge, ran on a local motte with PostgreSQL 17, its point-in-time recovery in place of the clone, a file bucket, a program that kept each deleted file with the time of its delete in place of the soft delete, and a `MOTTE_COMPACTION_GRACE` of 20 minutes. After T, one repository was deleted and the other one got pushes, so the server deleted 260 files. The database of T without these files gave no object, and `/ready` did not answer 200. With them, every object of both repositories came back with the right hash, and pushes and maintenance worked. In that run the copy of step 3 was made after the objects of step 4; the two do not touch each other. The restore also ran once on Google Cloud, with a small server: all refs were equal, `git fsck` found no error, and it took 34 minutes, most of it for Cloud SQL. A large database or many deleted objects take longer; how long is not measured.
 
 ### The outside backup
 
