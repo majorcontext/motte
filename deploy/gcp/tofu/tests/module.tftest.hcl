@@ -115,6 +115,34 @@ run "stops_the_old_server_first" {
   }
 }
 
+run "overlaps_with_a_margin_for_the_edge_check" {
+  command = plan
+
+  variables {
+    overlap_updates = true
+  }
+
+  assert {
+    condition = [
+      for p in google_compute_instance_group_manager.server.update_policy : [p.replacement_method, p.max_surge_fixed, p.max_unavailable_fixed]
+    ] == [["SUBSTITUTE", 1, 0]]
+    error_message = "overlap_updates must start the new server before the old one stops."
+  }
+
+  assert {
+    condition     = google_compute_health_check.group.healthy_threshold == 3
+    error_message = "The README promises three answers in a row before the old server goes."
+  }
+
+  assert {
+    condition = (
+      (google_compute_health_check.group.healthy_threshold - 1) * google_compute_health_check.group.check_interval_sec >
+      google_compute_health_check.edge.healthy_threshold * google_compute_health_check.edge.check_interval_sec + google_compute_health_check.edge.timeout_sec
+    )
+    error_message = "The group check can pass before the edge check had time to: the old server goes too early, and none serves."
+  }
+}
+
 run "peers_come_first" {
   command = plan
 

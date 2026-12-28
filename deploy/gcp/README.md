@@ -186,7 +186,7 @@ The export permission of the backup job comes from a custom role of the project,
 
 ## Update motte
 
-Nothing updates motte by itself: the server runs the digest of `motte_image` until you change it. Each change of the VM, also one of the operating system alone, goes in the safe order: **the old VM stops before the new one starts**. The service is away for some minutes, and longer when a migration takes long. `tofu apply` ends before that; watch the group with `gcloud compute instance-groups managed list-instances motte --zone ZONE`, and `/ready`.
+Nothing updates motte by itself: the server runs the digest of `motte_image` until you change it. Each change of the VM, also one of the operating system alone, goes by default in the safe order: **the old VM stops before the new one starts**. The service is away for some minutes, and longer when a migration takes long. `tofu apply` ends before that; watch the group with `gcloud compute instance-groups managed list-instances motte --zone ZONE`, and `/ready`.
 
 A new release can bring a migration, and a migration does not go back. So take a backup of the last state before each new release:
 
@@ -196,12 +196,14 @@ A new release can bring a migration, and a migration does not go back. So take a
 
 ### Two servers at the same time
 
-`overlap_updates = true` starts the new VM, waits until `/ready` answers, and then drains and deletes the old one. The service stays up, but two servers run for a short time.
+`overlap_updates = true` starts the new VM, waits until `/ready` has answered three checks in a row, normally about 60 seconds from the first to the last, and then drains and deletes the old one. The load balancer checks `/ready` by itself every 10 seconds, so it normally finds the new VM in this time, before the old one goes. This is a margin and not a guarantee: the group does not know what the load balancer has seen, and Google Cloud can take a newly added VM for healthy after a single answer. Two servers run together for some minutes.
 
-`docs/architecture.md` says that a server applies the migrations under an advisory lock, "so replicas can start together" (section Service), and each feature that needs one release on every replica says so where it is described. **It gives no general promise for an old server that runs while a new one migrates.** So set it to `true` only when one of these is true, and set it back afterwards:
+`docs/architecture.md` says that a server applies the migrations under an advisory lock, "so replicas can start together" (section Service), and each feature that needs one release on every replica says so where it is described. **It gives no general promise for an old server that runs while a new one migrates.** So an update may overlap only when one of these is true:
 
 - Both VMs run the same `motte_image`, as in an update of the operating system.
 - The new release adds no file to `internal/meta/postgres/migrations`, and its release notes and the "Mixed versions", "Rollback" and "upgrade and rollback" paragraphs of `docs/architecture.md` and `docs/operations.md` do not forbid two releases together.
+
+You can keep `overlap_updates = true` all the time if somebody reads these two conditions before each new `motte_image`. For a release that meets neither, set it to `false` in the same apply as the image.
 
 A repair does not use this setting: the group replaces a VM that is dead, or that is not ready for 5 minutes, by itself.
 

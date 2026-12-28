@@ -121,13 +121,14 @@ resource "google_compute_instance_template" "server" {
 }
 
 # With overlap_updates, an update deletes the old VM when this check passes on the new one, so it asks /ready. /ready also fails while the
-# database is away, so the check waits 5 minutes before the group replaces a VM.
+# database is away, so the check waits 5 minutes before the group replaces a VM. The load balancer has its own check, and sends no new request to
+# the old VM once the group deletes it. So this check needs three answers, normally over 60 s, as a margin for the other one to find the new VM first.
 resource "google_compute_health_check" "group" {
   project             = var.project_id
   name                = "${var.name}-group"
   check_interval_sec  = 30
   timeout_sec         = 5
-  healthy_threshold   = 1
+  healthy_threshold   = 3
   unhealthy_threshold = 10
 
   http_health_check {
