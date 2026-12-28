@@ -197,8 +197,17 @@ func (s *Server) putObjects(ctx context.Context, in []api.Object) ([]string, *fa
 	if bad != nil {
 		return nil, bad
 	}
-	if len(objs) > 0 {
-		if err := s.Store.PutObjects(ctx, objs); err != nil {
+	// Only its own name proves an object: a commit that is present says nothing of its tree, so each object is looked up.
+	var missing []gitpack.Object
+	for i, o := range objs {
+		if !s.knownPresent.has(names[i]) {
+			missing = append(missing, o)
+		}
+	}
+	// A has request for the rest would cost more than the uploads that it saves: a name that the store lacks is its
+	// slowest answer, and most of these objects are new.
+	if len(missing) > 0 {
+		if err := s.Store.PutObjects(ctx, missing); err != nil {
 			f := storeFail(err)
 			return nil, &f
 		}

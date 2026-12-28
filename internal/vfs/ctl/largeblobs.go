@@ -169,8 +169,9 @@ func (c *conn) drop(handle string, sp *spool) {
 	sp.discard()
 }
 
-// blobClose answers blobclose: it checks that the upload holds its whole size, stores the blob in the store, by a
-// stream when it is over 16 MiB, moves it into the node cache and returns its name. The upload ends on any answer.
+// blobClose answers blobclose: it checks that the upload holds its whole size, stores the blob in the store
+// unless the store is known to hold it, by a stream when it is over 16 MiB, moves it into the node cache and returns its
+// name. The upload ends on any answer.
 func (s *Server) blobClose(ctx context.Context, c *conn, rq request) any {
 	sp, bad := c.take(rq.Handle)
 	if bad != nil {
@@ -185,13 +186,16 @@ func (s *Server) blobClose(ctx context.Context, c *conn, rq request) any {
 	}
 	var sha gitpack.SHA
 	copy(sha[:], sp.name.Sum(nil))
-	gen := s.large.generation()
-	if err := s.storeSpool(ctx, sp, sha); err != nil {
-		sp.discard()
-		return storeFail(err)
-	}
+	present := &s.knownPresent
 	if sp.size > gitpack.MaxObjectBytes {
-		s.large.add(gen, sha)
+		present = &s.large
+	}
+	if gen := present.generation(); !present.has(sha) {
+		if err := s.storeSpool(ctx, sp, sha); err != nil {
+			sp.discard()
+			return storeFail(err)
+		}
+		present.add(gen, sha)
 	}
 	if err := s.Cache.Adopt(sp.f, sha, sp.size); err != nil {
 		sp.discard()

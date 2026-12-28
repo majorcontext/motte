@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,6 +30,7 @@ type wtStore struct {
 	bulk    atomic.Int64
 	asked   atomic.Int64
 	onHas   func()
+	sent    []gitpack.SHA
 }
 
 func (s *wtStore) PutObjects(_ context.Context, objs []gitpack.Object) error {
@@ -36,7 +39,13 @@ func (s *wtStore) PutObjects(_ context.Context, objs []gitpack.Object) error {
 	}
 	for _, o := range objs {
 		s.held[gitpack.Hash(o.Type, o.Data)] = o.Data
+		s.sent = append(s.sent, gitpack.Hash(o.Type, o.Data))
 	}
+	return nil
+}
+
+func (s *wtStore) PutBlob(_ context.Context, sha gitpack.SHA, _ int64, _ io.Reader) error {
+	s.sent = append(s.sent, sha)
 	return nil
 }
 
@@ -190,6 +199,42 @@ func TestHasAsksTheStoreAfterAPutThatTheStoreRefused(t *testing.T) {
 	got, _ := s.has(t.Context(), st, []string{gitpack.Hash(gitpack.Blob, data).String()}).(presentAnswer)
 	if st.asked.Load() != 1 || len(got.Present) != 1 || got.Present[0] {
 		t.Errorf("has = %+v after %d store calls, want one call and absent", got, st.asked.Load())
+	}
+}
+
+func TestAPutSendsOnlyTheObjectsThatTheDaemonDoesNotKnowToBePresent(t *testing.T) {
+	t.Parallel()
+	s, st := wtServer(t)
+	tree := gitpack.Object{Type: gitpack.Tree, Data: store.EncodeTree([]store.Entry{{Name: "f", Mode: 0o100644, SHA: gitpack.Hash(gitpack.Blob, []byte("b"))}})}
+	treeSHA := gitpack.Hash(gitpack.Tree, tree.Data)
+	commit := gitpack.Object{Type: gitpack.Commit, Data: []byte("tree " + treeSHA.String() + "\nauthor a <a> 1 +0000\ncommitter a <a> 1 +0000\n\nm\n")}
+	commitSHA := gitpack.Hash(gitpack.Commit, commit.Data)
+	putWire(t, s, commit)
+	names := putWire(t, s, commit, tree)
+	if want := []string{commitSHA.String(), treeSHA.String()}; !slices.Equal(names, want) {
+		t.Errorf("putbatch = %v, want %v", names, want)
+	}
+	large := make([]byte, gitpack.MaxObjectBytes+1)
+	for _, blob := range [][]byte{tree.Data, tree.Data, large, large} {
+		upload(t, s, blob)
+	}
+	s.ObserveRefusal(api.CodeClaimLost)
+	putWire(t, s, commit)
+	want := []gitpack.SHA{commitSHA, treeSHA, gitpack.Hash(gitpack.Blob, tree.Data), gitpack.Hash(gitpack.Blob, large), commitSHA}
+	if !slices.Equal(st.sent, want) {
+		t.Errorf("the store got %v, want %v: each object once, a tree although its commit is present, and the commit again after a refusal", st.sent, want)
+	}
+}
+
+func upload(t *testing.T, s *Server, data []byte) {
+	t.Helper()
+	c, size := &conn{}, int64(len(data))
+	h, _ := s.handle(t.Context(), c, request{Op: "blobopen", Size: &size}).(handleAnswer)
+	for part := range slices.Chunk(data, maxBlobChunk) {
+		s.handle(t.Context(), c, request{Op: "blobappend", Handle: h.Handle, Data: base64.StdEncoding.EncodeToString(part)})
+	}
+	if a, ok := s.handle(t.Context(), c, request{Op: "blobclose", Handle: h.Handle}).(shaAnswer); !ok || a.SHA != gitpack.Hash(gitpack.Blob, data).String() {
+		t.Fatalf("upload = %+v", a)
 	}
 }
 
