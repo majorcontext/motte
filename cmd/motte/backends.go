@@ -135,7 +135,7 @@ func openSQLite(ctx context.Context, c config) (meta.Store, func(), error) {
 }
 
 func openPostgres(ctx context.Context, c config) (meta.Store, func(), error) {
-	db, err := postgres.Open(ctx, c.databaseURL)
+	db, err := postgres.Open(ctx, c.databaseURL, c.log)
 	if err != nil {
 		return nil, nil, err
 	}

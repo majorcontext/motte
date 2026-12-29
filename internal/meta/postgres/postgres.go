@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -27,13 +28,13 @@ type Store struct {
 
 var _ meta.Store = (*Store)(nil)
 
-// Open connects to the database at dsn and applies the migrations.
-func Open(ctx context.Context, dsn string) (*Store, error) {
+// Open connects to the database at dsn and applies the migrations. log names a migration that waits for a lock.
+func Open(ctx context.Context, dsn string, log *slog.Logger) (*Store, error) {
 	first, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: open: %w", err)
 	}
-	err = Migrate(ctx, first)
+	err = Migrate(ctx, first, log)
 	first.Close()
 	if err != nil {
 		return nil, err

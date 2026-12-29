@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"log/slog"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -89,7 +90,7 @@ func privateSchema(ctx context.Context, t testing.TB, admin *pgxpool.Pool, dsn s
 		_, _ = admin.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE")
 		admin.Close()
 	})
-	if err := postgres.Migrate(ctx, p); err != nil {
+	if err := postgres.Migrate(ctx, p, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -140,7 +141,7 @@ func copyOfTemplate(ctx context.Context, t testing.TB, admin *pgxpool.Pool, dsn 
 			return template{err: err}
 		}
 		defer p.Close()
-		return template{name: name, err: postgres.Migrate(ctx, p)}
+		return template{name: name, err: postgres.Migrate(ctx, p, slog.New(slog.DiscardHandler))}
 	}))
 	tmpl := once.(func() template)()
 	if tmpl.err != nil {

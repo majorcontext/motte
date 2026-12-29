@@ -3,6 +3,7 @@ package durable_test
 import (
 	"bufio"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"os/exec"
@@ -109,7 +110,7 @@ func TestAReceiptSurvivesAKillOfTheDatabaseWithFsyncOn(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t)
 	ctx := t.Context()
-	s, err := postgres.Open(ctx, c.start())
+	s, err := postgres.Open(ctx, c.start(), slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +140,7 @@ func TestAReceiptSurvivesAKillOfTheDatabaseWithFsyncOn(t *testing.T) {
 	s.Pool.Close()
 	c.kill()
 
-	s2, err := postgres.Open(ctx, c.start())
+	s2, err := postgres.Open(ctx, c.start(), slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}

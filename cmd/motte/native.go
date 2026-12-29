@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 
 	"go.majorcontext.com/motte/internal/store"
 )
@@ -18,6 +19,7 @@ func runNativeLayers(ctx context.Context, args []string, getenv func(string) str
 		fmt.Fprintln(stderr, "motte native-layers:", err)
 		return 2
 	}
+	c.log = slog.New(slog.NewTextHandler(stderr, nil))
 	m, closeMeta, err := openMeta(ctx, c)
 	if err != nil {
 		fmt.Fprintln(stderr, "motte native-layers:", err)

@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -20,7 +22,8 @@ var migrations embed.FS
 const migrateLock = 7403317
 
 // noTransaction is the first line of a migration that runs outside a transaction, as CREATE INDEX CONCURRENTLY
-// needs, so that the build does not block writes. Such a migration holds one statement, which the server runs on its own.
+// needs, so that the build does not block writes. Its own wait for a lock conflicts with no read and no write, so it has
+// no limit. Such a migration holds one statement, which the server runs on its own.
 const noTransaction = "-- motte:no-transaction"
 
 // invalidIndex starts a line of such a migration that names an index to drop when a failed build left it invalid.
@@ -28,13 +31,13 @@ const invalidIndex = "-- motte:invalid-index "
 
 // Migrate applies the embedded migrations that the database lacks, in name
 // order. A lock serializes replicas that start together.
-func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
+func Migrate(ctx context.Context, pool *pgxpool.Pool, log *slog.Logger) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("postgres: migrate: %w", err)
 	}
 	defer conn.Release()
-	if err := lockMigrations(ctx, conn); err != nil {
+	if err := lockMigrations(ctx, conn, log); err != nil {
 		return fmt.Errorf("postgres: migrate lock: %w", err)
 	}
 	defer func() { _, _ = conn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, migrateLock) }()
@@ -65,23 +68,60 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 			}
 			continue
 		}
-		tx, err := conn.Begin(ctx)
-		if err != nil {
-			return fmt.Errorf("postgres: migrate %s: %w", version, err)
-		}
-		if _, err := tx.Exec(ctx, string(sql)); err != nil {
-			_ = tx.Rollback(ctx)
-			return fmt.Errorf("postgres: migrate %s: %w", version, err)
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, version); err != nil {
-			_ = tx.Rollback(ctx)
-			return fmt.Errorf("postgres: migrate %s: %w", version, err)
-		}
-		if err := tx.Commit(ctx); err != nil {
+		if err := migrateWhenFree(ctx, conn, version, string(sql), log); err != nil {
 			return fmt.Errorf("postgres: migrate %s: %w", version, err)
 		}
 	}
 	return nil
+}
+
+// migrateWhenFree runs a migration in a transaction, and again after a pause when another transaction keeps a lock that it
+// needs. A statement that waits for the lock of an ALTER TABLE keeps every later statement on the table waiting behind it.
+func migrateWhenFree(ctx context.Context, conn *pgxpool.Conn, version, sql string, log *slog.Logger) error {
+	for tries := 1; ; tries++ {
+		err := migrateInTransaction(ctx, conn, version, sql, tries%2 == 0)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != lockNotAvailable && pgErr.Code != deadlockDetected {
+			return err
+		}
+		log.WarnContext(ctx, "a migration waits for a lock that another transaction holds", "migration", version, "tries", tries, "code", pgErr.Code)
+		if err := pause(ctx, lockPause); err != nil {
+			return err
+		}
+	}
+}
+
+// migrateInTransaction waits at most 500 ms for each lock. With outlast it waits longer than deadlock_timeout, because the
+// server cancels an autovacuum that keeps the lock only when a statement has waited for that time. 5 s bound that wait.
+func migrateInTransaction(ctx context.Context, conn *pgxpool.Conn, version, sql string, outlast bool) error {
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', (CASE WHEN $1 THEN least(setting::bigint + 500, 5000) ELSE 500 END)::text, true) FROM pg_settings WHERE name = 'deadlock_timeout'`, outlast); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, sql); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, version)
+		return err
+	})
+}
+
+const (
+	lockNotAvailable = "55P03"
+	deadlockDetected = "40P01"
+	// lockPause is the time that a migration that got no lock leaves to the statements that waited behind it.
+	lockPause = 2 * time.Second
+)
+
+func pause(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // migrateOutsideTransaction runs a migration that needs no transaction, and then records it. A failed concurrent build
@@ -119,18 +159,17 @@ func migrateOutsideTransaction(ctx context.Context, conn *pgxpool.Conn, version,
 // lockMigrations takes the migration lock by polling. A blocking pg_advisory_lock keeps a statement open, and a
 // CREATE INDEX CONCURRENTLY of the replica that holds the lock waits for every older statement of the database to end,
 // so two replicas that start together would wait for each other and the server would end one with a deadlock.
-func lockMigrations(ctx context.Context, conn *pgxpool.Conn) error {
-	for {
+func lockMigrations(ctx context.Context, conn *pgxpool.Conn, log *slog.Logger) error {
+	for first := true; ; first = false {
 		var got bool
 		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, migrateLock).Scan(&got); err != nil || got {
 			return err
 		}
-		t := time.NewTimer(lockPoll)
-		select {
-		case <-t.C:
-		case <-ctx.Done():
-			t.Stop()
-			return ctx.Err()
+		if first {
+			log.InfoContext(ctx, "another process runs the migrations")
+		}
+		if err := pause(ctx, lockPoll); err != nil {
+			return err
 		}
 	}
 }

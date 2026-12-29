@@ -62,6 +62,7 @@ func run(log *slog.Logger, getenv func(string) string, limit func()) error {
 	for _, w := range cfg.warnings {
 		log.Warn(w)
 	}
+	cfg.log = log
 	db, closeMeta, err := openMeta(ctx, cfg)
 	if err != nil {
 		return err

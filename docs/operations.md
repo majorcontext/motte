@@ -6,6 +6,18 @@
 
 A control plane that claims workspaces on a repository sends an owner in each claim. The claim fails with `vcs_repo_forbidden` when the owner of the repository row is another one. So create a repository that a control plane uses with `--owner` set to the owner that the control plane sends, for example `motte repo create --owner owner_operator NAME`.
 
+## A new replica does not start: a migration waits for a lock
+
+A new replica with PostgreSQL runs the migrations before it serves. When another transaction keeps a table that a migration changes, the replica logs `a migration waits for a lock that another transaction holds` with the name of the migration, and tries again until it gets the lock. The replicas that run already go on serving, with short waits on that table. When the startup probe ends the pod, the next one goes on with the migrations that are not done.
+
+Find the transaction, and wait for its end or end it. Run the query as a superuser or as a role with `pg_read_all_stats`, because another role does not see the transactions of other users:
+
+```sql
+SELECT pid, now() - xact_start AS age, state, left(query, 80) AS query FROM pg_stat_activity WHERE xact_start < now() - interval '5 seconds' ORDER BY xact_start;
+```
+
+A dump holds every table that it reads until it ends. An autovacuum with `to prevent wraparound` in its query must finish.
+
 ## Fixed refs: upgrade and rollback
 
 The release that adds the fixed refs runs beside the release before it, because its migration only adds a column. A replica of the older release does not know the list, so it moves and deletes a fixed ref. Replace every replica first, and only then store the first list. After a rollback the list stays in the database and has no effect until the next upgrade.

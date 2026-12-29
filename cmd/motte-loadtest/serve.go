@@ -102,9 +102,10 @@ func runServe(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	var ms meta.Store
 	if *pg != "" {
-		p, err := postgres.Open(ctx, *pg)
+		p, err := postgres.Open(ctx, *pg, log)
 		if err != nil {
 			return err
 		}
@@ -131,7 +132,6 @@ func runServe(ctx context.Context, args []string) error {
 	}
 	pub := priv.Key.Public()
 	scopes := []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWrite, grant.ScopeImport, grant.ScopeOperator, grant.ScopeMerge}
-	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	srv := server.New(server.Config{Meta: ms, Bucket: store, Verifier: grant.NewVerifier(grant.Key{Kid: *kid, Public: pub, Scopes: scopes}), Logger: log, Warm: true, RangeCacheBytes: mstore.DefaultRangeCacheBytes})
 	group := workers.New(ctx)
 	if err := srv.Start(group, *compaction); err != nil {

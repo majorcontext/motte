@@ -1,9 +1,12 @@
 package postgres_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -180,7 +183,7 @@ func TestAMigrationAfterAFailedConcurrentBuildDropsTheInvalidIndexAndBuildsAgain
 	if _, err := pool.Exec(ctx, `DELETE FROM schema_migrations WHERE version = '0009_retired_due'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := postgres.Migrate(ctx, pool); err != nil {
+	if err := postgres.Migrate(ctx, pool, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
 	if valid, exists := retiredDueValid(t, pool); !exists || !valid {
@@ -207,7 +210,7 @@ func TestReplicasThatMigrateTogetherThroughAConcurrentBuildDoNotDeadlock(t *test
 	}
 	var g errgroup.Group
 	for range 2 {
-		g.Go(func() error { return postgres.Migrate(ctx, pool) })
+		g.Go(func() error { return postgres.Migrate(ctx, pool, slog.New(slog.DiscardHandler)) })
 	}
 	for building, tried := false, false; !building || !tried; {
 		if err := pool.QueryRow(ctx, `SELECT bool_or(query LIKE '%CREATE INDEX CONCURRENTLY%' AND wait_event_type = 'Lock'), bool_or(query LIKE '%pg_try_advisory_lock%') FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`).Scan(&building, &tried); err != nil {
@@ -220,6 +223,64 @@ func TestReplicasThatMigrateTogetherThroughAConcurrentBuildDoNotDeadlock(t *test
 	}
 	if err := g.Wait(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A read of the table keeps the lock of the migration out until its transaction ends, and a statement that comes after the
+// migration waits behind it. A try that outlasts deadlock_timeout is what makes the server cancel an autovacuum.
+func TestAMigrationThatWaitsForALockLetsOtherStatementsPassAndRunsLater(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.Pool(t, "")
+	ctx := t.Context()
+	if _, err := pool.Exec(ctx, `ALTER TABLE workspaces DROP COLUMN placement, DROP COLUMN node; DELETE FROM schema_migrations WHERE version = '0039_workspace_placement'`); err != nil {
+		t.Fatal(err)
+	}
+	long, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = long.Rollback(ctx) }()
+	const read = `SELECT count(*) FROM workspaces`
+	if _, err := long.Exec(ctx, read); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	migrated := make(chan error, 1)
+	go func() { migrated <- postgres.Migrate(ctx, pool, slog.New(slog.NewTextHandler(&logs, nil))) }()
+	waits := func(longer string) {
+		t.Helper()
+		for waiting := false; !waiting; {
+			if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database WHERE d.datname = current_database() AND l.relation = 'workspaces'::regclass AND NOT l.granted AND clock_timestamp() - l.waitstart > $1::text::interval)`, longer).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(5 * time.Millisecond) //lint:allow wallclock the migration waits on another connection, which no bubble can hold
+		}
+	}
+	waits("0")
+	if _, err := pool.Exec(ctx, read); err != nil {
+		t.Fatal(err)
+	}
+	var deadlockTimeout string
+	if err := pool.QueryRow(ctx, `SHOW deadlock_timeout`).Scan(&deadlockTimeout); err != nil {
+		t.Fatal(err)
+	}
+	waits(deadlockTimeout)
+	select {
+	case err := <-migrated:
+		t.Fatalf("the migration ended with %v while the long transaction held its lock", err)
+	default:
+	}
+	if err := long.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-migrated; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `SELECT placement, node FROM workspaces`); err != nil {
+		t.Error(err)
+	}
+	if out := logs.String(); !strings.Contains(out, "migration=0039_workspace_placement") {
+		t.Errorf("no log names the migration that waited: %q", out)
 	}
 }
 
@@ -409,7 +470,7 @@ func TestTheSequenceMigrationRefusesABodyThatHasNoCommitOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := postgres.Migrate(ctx, pool); err == nil {
+	if err := postgres.Migrate(ctx, pool, slog.New(slog.DiscardHandler)); err == nil {
 		t.Fatal("a migration over a stored body succeeded")
 	}
 	var n int
@@ -419,7 +480,7 @@ func TestTheSequenceMigrationRefusesABodyThatHasNoCommitOrder(t *testing.T) {
 	if _, err := pool.Exec(ctx, `DELETE FROM small_bodies`); err != nil {
 		t.Fatal(err)
 	}
-	if err := postgres.Migrate(ctx, pool); err != nil {
+	if err := postgres.Migrate(ctx, pool, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
 }

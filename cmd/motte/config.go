@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
@@ -65,6 +66,7 @@ func loadS3(getenv func(string) string, c *config) error {
 }
 
 type config struct {
+	log          *slog.Logger
 	listen       string
 	meta         string
 	databaseURL  string
