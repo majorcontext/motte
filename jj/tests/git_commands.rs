@@ -730,6 +730,200 @@ fn a_git_fetch_does_not_read_a_blob_that_the_daemon_answered_present() {
     assert!(st.ops["has"] > 0 && !st.gets[before..].contains(&blob));
 }
 
+/// An origin and a store that both hold three commits on a branch and one that a merge brings in.
+struct Ahead {
+    s: Setup,
+    side: String,
+    tip: String,
+}
+
+impl Ahead {
+    fn new() -> Self {
+        let s = Setup::with_files(&[("x/f", "x"), ("y/f", "y")].into());
+        let on = |parents: &[&String], files: &[(&str, &str)], seed| {
+            let parents = parents.iter().map(|p| CommitId::try_from_hex(p).unwrap());
+            let tree = s.f.tree(&files.iter().copied().collect());
+            s.f.commit_on(&parents.collect::<Vec<_>>(), tree, seed)
+        };
+        let first = on(&[&s.ws.commit], &[("x/f", "first"), ("y/f", "y")], 2);
+        let side = [("s/g", "side"), ("x/f", "x"), ("y/f", "y")];
+        let side = on(&[&s.ws.commit], &side, 3);
+        let merge = [("s/g", "both"), ("x/f", "first"), ("y/f", "y")];
+        let merge = on(&[&first, &side], &merge, 4);
+        let tip = [("s/g", "both"), ("x/f", "x"), ("y/f", "tip")];
+        let tip = on(&[&merge], &tip, 5);
+        s.origin.take_objects(&s.f);
+        let main = ["update-ref", "refs/heads/main", &tip];
+        git(&s.origin.dir, &main, None);
+        Self { s, side, tip }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, common::State> {
+        self.s.f.daemon.state.lock().unwrap()
+    }
+
+    fn drop_blob(&self, body: &str) {
+        let id = motte_jj::ctl::hash_object(Kind::Blob, body.as_bytes());
+        self.state().objects.remove(&id.to_string()).unwrap();
+    }
+
+    fn tree(&self, body: &str) -> String {
+        self.s.f.tree(&[("f", body)].into()).hex()
+    }
+
+    /// Fetches `main`, and returns the `path` and the `reason` of the span.
+    fn fetch(&self) -> (bool, String, String) {
+        self.fetch_with(&[])
+    }
+
+    fn fetch_with(&self, extra: &[(&str, &str)]) -> (bool, String, String) {
+        let (url, posts) = common::collector();
+        let mut env = self.s.origin.env();
+        env.push(("OTEL_EXPORTER_OTLP_ENDPOINT".to_owned(), url));
+        let mut env: Vec<(&str, &str)> =
+            env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        env.extend(extra);
+        let args = ["motte", "fetch", "-b", "main"];
+        let (ok, text) = self.s.f.jj_try(&self.s.ws.mount, &args, &env);
+        let body = posts.recv().expect("no OTLP request");
+        let attrs = common::span_attrs(&body, "jj.fetch").expect("no jj.fetch span");
+        let of = |k: &str| attrs.get(k).cloned().unwrap_or_default();
+        (ok, text, format!("{} {}", of("path"), of("reason")))
+    }
+
+    fn recorded(&self) -> String {
+        let m = &self.s.ws.mount;
+        let args = ["log", "-r", "main@origin", "--no-graph", "-T", "commit_id"];
+        self.s.f.jj(m, &args)
+    }
+}
+
+/// An importer or another workspace often stores a commit before a workspace fetches it, and the
+/// fetch then asked origin for objects that the store holds.
+#[test]
+fn a_git_fetch_takes_the_commits_that_the_store_proves_to_hold_without_git() {
+    let a = Ahead::new();
+    let (ok, text, path) = a.fetch();
+    assert!(ok, "{text}");
+    assert_eq!((path.trim(), a.recorded()), ("store", a.tip.clone()));
+    assert!(text.contains("Fetched 4 commits"), "{text}");
+    let transport =
+        a.s.ws
+            .mount
+            .join(".jj/repo/motte_git/refs/motte/origin/main");
+    assert!(!transport.exists(), "git fetched the tip: {text}");
+}
+
+/// A commit in the store proves nothing about its trees and blobs. Whatever the store does not prove
+/// comes from origin, and no commit is recorded whose tree or blob the store still lacks.
+#[test]
+fn a_git_fetch_asks_origin_for_what_the_store_does_not_prove() {
+    type Break = fn(&Ahead);
+    let cases: [(&str, Break); 10] = [
+        ("git not_held", |a| {
+            a.state().objects.remove(&a.tip).unwrap();
+        }),
+        ("git missing", |a| {
+            let id = a.tree("first");
+            a.state().cached_only.insert(id);
+        }),
+        ("git old_daemon", |a| {
+            a.state().unsupported.insert("has".into());
+        }),
+        ("git shallow", |a| {
+            a.state().objects.remove(&a.side).unwrap();
+        }),
+        ("git missing", |a| a.drop_blob("tip")),
+        ("git missing", |a| a.drop_blob("first")),
+        ("git missing", |a| a.drop_blob("side")),
+        ("git missing", |a| {
+            let id = a.tree("first");
+            a.state().objects.remove(&id).unwrap();
+        }),
+        ("git missing", |a| {
+            a.state().fail_get_once = Some((a.tree("tip"), "vcs_not_found"));
+        }),
+        ("git daemon", |a| {
+            a.state().fail_get_once = Some((a.tree("tip"), "vcs_busy"));
+        }),
+    ];
+    std::thread::scope(|scope| {
+        for (n, (want, broken)) in cases.into_iter().enumerate() {
+            scope.spawn(move || {
+                let a = Ahead::new();
+                let whole: Vec<String> = a.state().objects.keys().cloned().collect();
+                broken(&a);
+                let (ok, text, path) = a.fetch();
+                assert!(ok, "case {n}: {text}");
+                assert_eq!((path.as_str(), a.recorded()), (want, a.tip.clone()), "{n}");
+                let st = a.state();
+                let lost: Vec<_> = whole
+                    .iter()
+                    .filter(|id| !st.objects.contains_key(*id) || st.cached_only.contains(*id))
+                    .collect();
+                assert!(lost.is_empty(), "case {n} recorded without {lost:?}");
+            });
+        }
+    });
+}
+
+/// The walk of the store fell back to single reads after any failure, a lost claim included.
+#[test]
+fn a_git_fetch_whose_proof_loses_the_claim_ends_as_claim_lost() {
+    for walk in [false, true] {
+        let a = Ahead::new();
+        let id = a.tree("tip");
+        if walk {
+            let lost = ("walk".to_owned(), "vcs_claim_lost".to_owned());
+            a.state().failing.extend([lost]);
+        } else {
+            a.state().fail_get_once = Some((id, "vcs_claim_lost"));
+        }
+        let (ok, text, _) = a.fetch();
+        assert!(!ok && text.contains("lost its claim"), "{walk}: {text}");
+        a.state().failing.clear();
+        assert_eq!(a.recorded(), a.s.ws.commit);
+    }
+}
+
+#[test]
+fn a_git_fetch_whose_proof_has_no_time_left_asks_origin() {
+    let a = Ahead::new();
+    let (ok, text, path) = a.fetch_with(&[("MOTTE_FETCH_PROOF_SECONDS", "0")]);
+    assert!(ok, "{text}");
+    assert_eq!((path.as_str(), a.recorded()), ("git slow", a.tip.clone()));
+}
+
+/// An origin that is shallow itself cannot send the commit whose blobs the store lacks. The fetch
+/// took that commit from the store at its last attempt, and compared the tip with its tree.
+#[test]
+fn a_git_fetch_from_a_shallow_origin_records_no_commit_that_the_store_holds_in_part() {
+    let a = Ahead::new();
+    std::fs::write(a.s.origin.dir.join("shallow"), format!("{}\n", a.tip)).unwrap();
+    a.drop_blob("side");
+    a.drop_blob("both");
+    let (ok, text, path) = a.fetch();
+    assert!(ok, "{text}");
+    assert_eq!(
+        (path.as_str(), a.recorded()),
+        ("git missing", a.tip.clone())
+    );
+    let both = motte_jj::ctl::hash_object(Kind::Blob, b"both").to_string();
+    assert!(a.state().objects.contains_key(&both), "{text}");
+    let m = &a.s.ws.mount;
+    let history = [
+        "log",
+        "-r",
+        "::main@origin",
+        "--no-graph",
+        "-T",
+        "commit_id ++ \" \"",
+    ];
+    let history = a.s.f.jj(m, &history);
+    assert_eq!(history.split_whitespace().next(), Some(a.tip.as_str()));
+    assert!(!history.contains(&a.side), "recorded in part: {history}");
+}
+
 #[test]
 fn a_git_fetch_from_an_origin_that_refuses_blob_wants_falls_back_to_the_heads() {
     let s = Setup::new();

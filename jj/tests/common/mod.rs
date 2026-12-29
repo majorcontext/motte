@@ -59,6 +59,8 @@ pub struct State {
     pub cached_reads: u64,
     /// The next `get` of this sha fails with this code.
     pub fail_get_once: Option<(String, &'static str)>,
+    /// Objects that `get` answers from the cache of the node while the store lacks them.
+    pub cached_only: BTreeSet<String>,
     /// The sha of each `get`, in order.
     pub gets: Vec<String>,
     pub workspace: String,
@@ -349,6 +351,7 @@ fn store(st: &mut State, kind: &Value, data: &Value) -> Result<String, Failure> 
         return Err(("vcs_object_too_large", "object too large".to_owned()));
     }
     let sha = hash_object(kind_of(kind).unwrap(), &data).to_string();
+    st.cached_only.remove(&sha);
     st.objects.insert(sha.clone(), (kind.to_owned(), data));
     Ok(sha)
 }
@@ -365,7 +368,7 @@ fn take_spans(st: &mut State, rq: &Value) -> Value {
 fn has(st: &State, rq: &Value) -> Answer {
     let present: Vec<bool> = sha_list(rq)?
         .iter()
-        .map(|s| st.objects.contains_key(*s))
+        .map(|s| st.objects.contains_key(*s) && !st.cached_only.contains(*s))
         .collect();
     Ok(json!({"present": present}))
 }

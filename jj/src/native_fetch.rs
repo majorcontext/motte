@@ -13,7 +13,7 @@ use motte_jj::trace;
 
 use crate::daemon;
 use crate::fetch::{self, Tip};
-use crate::fetch_objects::{self, Walk};
+use crate::fetch_objects::{self, Rule, Walk};
 use crate::push::{self, Fail, Outcome, REMOTE, store_fail};
 
 /// The refs that are branches. The store keeps a tag and any other ref under its full name, which
@@ -145,7 +145,7 @@ pub async fn fetch(
     let known = fetch::known_roots(&repo)?;
     let walk_span = trace::span("jj.fetch.walk");
     let Walk::Done { shallow, raw, .. } =
-        fetch_objects::walk(&ctl, None, repo.index(), &known, &ids, true).await?
+        fetch_objects::walk(&ctl, None, repo.index(), &known, &ids, Rule::Store).await?
     else {
         return Err(Fail::new(
             Outcome::Refused,

@@ -752,7 +752,7 @@ pub const fn batch_len(max_size: u64) -> usize {
         n as usize
     }
 }
-const HAS_BATCH: usize = 4096;
+pub const HAS_BATCH: usize = 4096;
 
 /// One file whose view content differs from the daemon's base tree. Modes are git modes; an
 /// absent side has none.

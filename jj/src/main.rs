@@ -9,6 +9,7 @@ mod command_lock;
 mod fetch;
 mod fetch_objects;
 mod follow_cmd;
+mod held_fetch;
 mod home_push;
 mod init_cmd;
 mod native_check;

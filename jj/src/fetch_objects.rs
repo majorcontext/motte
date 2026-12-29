@@ -66,7 +66,30 @@ pub enum Walk {
     },
     /// A parent is in neither the transport repo nor the daemon: fetch more history.
     Deeper,
+    /// A walk of `Rule::Proof` met a bound, and says which.
+    Stopped(&'static str),
 }
+
+/// Where a walk reads and when it ends.
+#[derive(Clone, Copy)]
+pub enum Rule {
+    /// A transport repo, then the daemon. Until the `last` attempt, a missing parent asks for more
+    /// history. With `whole`, a commit that only the daemon holds counts as missing.
+    Git { last: bool, whole: bool },
+    /// The daemon alone.
+    Store,
+    /// The daemon alone, for a proof that needs the bytes of every commit before `until`.
+    Proof { until: std::time::Instant },
+}
+
+impl Rule {
+    fn over(self) -> bool {
+        matches!(self, Self::Proof { until } if std::time::Instant::now() >= until)
+    }
+}
+
+pub(crate) const SLOW: &str = "slow";
+pub(crate) const TOO_MANY: &str = "too_many";
 
 pub struct Stored {
     pub objects: u64,
@@ -112,7 +135,7 @@ async fn prefetch(
     ctl: &CtlClient,
     index: &dyn Index,
     tips: &[gix::ObjectId],
-) -> HashMap<gix::ObjectId, Vec<u8>> {
+) -> Result<HashMap<gix::ObjectId, Vec<u8>>, Fail> {
     let mut todo = vec![];
     for tip in tips {
         let id = CommitId::from_bytes(tip.as_bytes());
@@ -120,7 +143,7 @@ async fn prefetch(
             todo.push(*tip);
         }
     }
-    let held = Mutex::new(HashMap::new());
+    let (held, lost) = (Mutex::new(HashMap::new()), Mutex::new(None));
     let next = AtomicUsize::new(0);
     let bytes = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -132,7 +155,14 @@ async fn prefetch(
                 Some(ctl.context().clone()),
                 || {
                     while let Some(tip) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        if let Ok(Some(commits)) = ctl.walk(tip, WALK_LIMIT) {
+                        let walked = ctl.walk(tip, WALK_LIMIT);
+                        if let Err(e) = &walked
+                            && e.is(&Code::ClaimLost)
+                        {
+                            *lost.lock().unwrap() = walked.err();
+                            return;
+                        }
+                        if let Ok(Some(commits)) = walked {
                             let mut held = held.lock().unwrap();
                             for raw in commits {
                                 let total =
@@ -148,7 +178,10 @@ async fn prefetch(
             ));
         }
     });
-    held.into_inner().unwrap()
+    match lost.into_inner().unwrap() {
+        Some(e) => Err(store_fail(e, "fetched")),
+        None => Ok(held.into_inner().unwrap()),
+    }
 }
 
 fn retain(
@@ -156,21 +189,40 @@ fn retain(
     kept: &mut usize,
     id: gix::ObjectId,
     raw: Vec<u8>,
-) {
-    if held.len() < COMMIT_SEED && *kept + raw.len() <= RAW_BYTES {
+) -> bool {
+    let fits = held.len() < COMMIT_SEED && *kept + raw.len() <= RAW_BYTES;
+    if fits {
         *kept += raw.len();
         held.insert(id, raw);
     }
+    fits
 }
 
-fn parse<'a>(id: &gix::ObjectId, raw: &'a [u8]) -> Result<gix::objs::CommitRef<'a>, Fail> {
+pub(crate) fn parse<'a>(
+    id: &gix::ObjectId,
+    raw: &'a [u8],
+) -> Result<gix::objs::CommitRef<'a>, Fail> {
     gix::objs::CommitRef::from_bytes(raw, HASH_KIND)
         .map_err(|e| Fail::new(Outcome::Refused, format!("bad commit {id}: {e}")))
 }
 
+/// The parents of a commit that jj can represent.
+fn parents(id: &gix::ObjectId, raw: &[u8]) -> Result<Vec<gix::ObjectId>, Fail> {
+    let commit = parse(id, raw)?;
+    if let Some(encoding) = commit.encoding
+        && !encoding.eq_ignore_ascii_case(b"utf-8")
+    {
+        return Err(Fail::new(
+            Outcome::Refused,
+            format!("commit {id} has the encoding {encoding}, which jj cannot represent"),
+        ));
+    }
+    Ok(commit.parents().collect())
+}
+
 /// Walks from `tips` to the commits that the jj index holds, and refuses a commit whose message
 /// jj cannot represent. A commit that only the daemon holds joins the walk, because jj has not
-/// indexed it, and its parents may be missing. With `last` set, a missing parent ends the walk
+/// indexed it, and its parents may be missing. At the last attempt a missing parent ends the walk
 /// at its child, a shallow root, and without a transport repo a parent more than `WALK_LIMIT`
 /// commits from its tip counts as missing; otherwise the walk asks for more history. A commit in `known`,
 /// a root that an earlier fetch recorded, stays a root and the walk stops there.
@@ -180,10 +232,15 @@ pub async fn walk(
     index: &dyn Index,
     known: &HashSet<CommitId>,
     tips: &[gix::ObjectId],
-    last: bool,
+    rule: Rule,
 ) -> Result<Walk, Fail> {
+    let (last, whole) = match rule {
+        Rule::Git { last, whole } => (last, whole),
+        Rule::Store | Rule::Proof { .. } => (true, false),
+    };
     let mut held = match odb {
-        None => prefetch(ctl, index, tips).await,
+        None if rule.over() => return Ok(Walk::Stopped(SLOW)),
+        None => prefetch(ctl, index, tips).await?,
         Some(_) => HashMap::new(),
     };
     let (mut raw_commits, mut kept) = (HashMap::new(), 0usize);
@@ -196,6 +253,9 @@ pub async fn walk(
         if expanded {
             commits.push(id);
             continue;
+        }
+        if rule.over() {
+            return Ok(Walk::Stopped(SLOW));
         }
         let jj_id = CommitId::from_bytes(id.as_bytes());
         if index.has_id(&jj_id).await.unwrap_or(false) {
@@ -221,7 +281,7 @@ pub async fn walk(
             Some(raw) => Some((raw, false)),
             None => read(ctl, odb, &id)?,
         };
-        let Some((raw, _)) = found else {
+        let Some((raw, _)) = found.filter(|(_, local)| *local || !whole) else {
             match child {
                 Some(c) if last => {
                     missing.insert(id);
@@ -237,22 +297,14 @@ pub async fn walk(
                 format!("more than {limit} new commits; fetch fewer bookmarks"),
             ));
         }
-        let parents: Vec<gix::ObjectId> = {
-            let commit = parse(&id, &raw)?;
-            if let Some(encoding) = commit.encoding
-                && !encoding.eq_ignore_ascii_case(b"utf-8")
-            {
-                return Err(Fail::new(
-                    Outcome::Refused,
-                    format!("commit {id} has the encoding {encoding}, which jj cannot represent"),
-                ));
-            }
-            commit.parents().collect()
-        };
+        let parents = parents(&id, &raw)?;
         stack.push((id, true, None, 0));
         stack.extend(parents.into_iter().map(|p| (p, false, Some(id), depth + 1)));
-        if odb.is_none() {
-            retain(&mut raw_commits, &mut kept, id, raw);
+        if odb.is_none()
+            && !retain(&mut raw_commits, &mut kept, id, raw)
+            && matches!(rule, Rule::Proof { .. })
+        {
+            return Ok(Walk::Stopped(TOO_MANY));
         }
     }
     Ok(Walk::Done {
@@ -263,14 +315,17 @@ pub async fn walk(
 }
 
 /// Writes the commits and the trees and blobs that differ from the first parent to the daemon,
-/// parents first, and each commit after its tree.
+/// parents first, and each commit after its tree. A commit of `shallow` differs from nothing: the
+/// daemon can hold a parent of it, but not with all of its objects.
 pub fn store(
     ctl: &CtlClient,
     git: &Git,
     odb: &gix::odb::Handle,
     commits: &[gix::ObjectId],
+    shallow: &[gix::ObjectId],
 ) -> Result<Stored, Fail> {
     let mut plan = Writer::new(ctl, git, odb, true);
+    plan.roots.extend(shallow);
     plan.read_ahead(commits)?;
     plan.pass(commits)?;
     let plan_fetched = std::mem::take(&mut plan.fetched);
@@ -299,6 +354,7 @@ pub fn store(
         }
     }
     let mut w = Writer::new(ctl, git, odb, false);
+    w.roots.extend(shallow);
     w.fetched = plan_fetched;
     w.proven = proven;
     w.pass(commits)?;
@@ -312,15 +368,19 @@ fn absent(odb: &gix::odb::Handle, id: &gix::ObjectId) -> bool {
     matches!(odb.try_header(id), Ok(None))
 }
 
-struct Change {
-    mode: gix::objs::tree::EntryMode,
-    id: gix::ObjectId,
+pub(crate) struct Change {
+    pub mode: gix::objs::tree::EntryMode,
+    pub id: gix::ObjectId,
     /// The tree that the old tree holds at the same name.
-    old_tree: Option<gix::ObjectId>,
+    pub old_tree: Option<gix::ObjectId>,
 }
 
 /// The entries of the tree `raw` whose object differs from the one that `old` holds at their name.
-fn changed(id: &gix::ObjectId, raw: &[u8], old: Option<&[u8]>) -> Result<Vec<Change>, Fail> {
+pub(crate) fn changed(
+    id: &gix::ObjectId,
+    raw: &[u8],
+    old: Option<&[u8]>,
+) -> Result<Vec<Change>, Fail> {
     let old: HashMap<&gix::bstr::BStr, (gix::objs::tree::EntryMode, gix::ObjectId)> = old
         .and_then(|r| gix::objs::TreeRef::from_bytes(r, HASH_KIND).ok())
         .map(|t| {
@@ -361,6 +421,7 @@ struct Writer<'a> {
     fetched: Fetched,
     /// Blobs that the daemon answered present, so the write pass does not read them to know.
     proven: HashSet<gix::ObjectId>,
+    roots: HashSet<gix::ObjectId>,
 }
 
 impl<'a> Writer<'a> {
@@ -380,7 +441,13 @@ impl<'a> Writer<'a> {
             blobs: vec![],
             fetched: Fetched::new(FETCHED_BYTES),
             proven: HashSet::new(),
+            roots: HashSet::new(),
         }
+    }
+
+    /// The commit whose tree the tree of `id` is compared with.
+    fn base(&self, id: &gix::ObjectId, commit: &gix::objs::CommitRef<'_>) -> Option<gix::ObjectId> {
+        commit.parents().next().filter(|_| !self.roots.contains(id))
     }
 
     fn lacks(&self, id: &gix::ObjectId) -> bool {
@@ -407,7 +474,7 @@ impl<'a> Writer<'a> {
             if let Some((raw, _)) = self.at_hand(id)
                 && let Ok(commit) = parse(id, &raw)
             {
-                heads.push((commit.tree(), commit.parents().next()));
+                heads.push((commit.tree(), self.base(id, &commit)));
             }
         }
         self.fetch_all(heads.iter().filter_map(|(_, p)| *p).collect())?;
@@ -505,7 +572,7 @@ impl<'a> Writer<'a> {
             let (raw, local) = self.read(id)?.expect("the walk read it");
             let (tree, first) = {
                 let commit = parse(id, &raw)?;
-                (commit.tree(), commit.parents().next())
+                (commit.tree(), self.base(id, &commit))
             };
             let old = match first {
                 Some(p) => match trees.get(&p) {
