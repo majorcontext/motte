@@ -727,13 +727,46 @@ func TestHostMountsSkipsAProcessThatIsExiting(t *testing.T) {
 		}
 		return os.ReadFile(name)
 	}
-	if _, err := scanMounts(proc, invalid); err == nil {
+	if _, err := scanMounts(proc, procReader{invalid, os.Readlink}); err == nil {
 		t.Fatal("EINVAL from a process whose namespace link remains must fail the scan")
 	}
 	exits = true
-	es, err := scanMounts(proc, invalid)
+	es, err := scanMounts(proc, procReader{invalid, os.Readlink})
 	if err != nil || len(es) != 2 || es[1].PID != 11 {
 		t.Fatalf("a process that exits during the scan is replaced by the next one: %+v, %v", es, err)
+	}
+}
+
+func TestHostMountsTakesADeniedLinkForGoneOnlyWhenTheProcessIsGone(t *testing.T) {
+	t.Parallel()
+	const ovl = "5 1 0:9 / /w rw - overlay overlay rw,upperdir=/u\n"
+	proc := t.TempDir()
+	for pid, ns := range map[string]string{"self": "mnt:[1]", "10": "mnt:[2]", "11": "mnt:[2]"} {
+		must(t, os.MkdirAll(filepath.Join(proc, pid, "ns"), 0o755))
+		must(t, os.Symlink(ns, filepath.Join(proc, pid, "ns", "mnt")))
+		must(t, os.WriteFile(filepath.Join(proc, pid, "mountinfo"), []byte(ovl), 0o644))
+	}
+	ends := false
+	denied := func(name string) (string, error) {
+		if strings.HasPrefix(name, filepath.Join(proc, "10")) {
+			if ends {
+				_ = os.RemoveAll(filepath.Join(proc, "10"))
+				ends = false
+				return "", &os.PathError{Op: "readlink", Path: name, Err: syscall.EACCES}
+			}
+			if exists(filepath.Join(proc, "10")) {
+				return "", &os.PathError{Op: "readlink", Path: name, Err: syscall.EACCES}
+			}
+		}
+		return os.Readlink(name)
+	}
+	if _, err := scanMounts(proc, procReader{os.ReadFile, denied}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("a process that forbids the read and lives must fail the scan: %v", err)
+	}
+	ends = true
+	es, err := scanMounts(proc, procReader{os.ReadFile, denied})
+	if err != nil || len(es) != 2 || es[1].PID != 11 {
+		t.Fatalf("a process that ended before the read of its link: %+v, %v", es, err)
 	}
 }
 

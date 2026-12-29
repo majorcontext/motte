@@ -115,7 +115,7 @@ func Holders(proc, target string) func() ([]string, error) {
 		if err != nil || held.Dev == "" {
 			return nil, err
 		}
-		all, err := readMounts(proc, os.ReadFile)
+		all, err := readMounts(proc, realProc)
 		var out []string
 		for _, e := range all {
 			if e.PID != 0 && e.Dev == held.Dev && e.FSType == held.FSType {
@@ -150,9 +150,17 @@ func unescapeMount(s string) string {
 // whose processes all exited is empty. Any other failure to name a namespace or to read or parse its mountinfo fails
 // the scan, because the namespace could hold the overlay. The scan sees other pods only when the plugin shares the
 // PID namespace of the host.
-func hostMounts(proc string) ([]mountEntry, error) { return scanMounts(proc, os.ReadFile) }
+func hostMounts(proc string) ([]mountEntry, error) { return scanMounts(proc, realProc) }
 
-func scanMounts(proc string, read func(string) ([]byte, error)) ([]mountEntry, error) {
+// procReader reads the files and the links of a procfs.
+type procReader struct {
+	file func(string) ([]byte, error)
+	link func(string) (string, error)
+}
+
+var realProc = procReader{os.ReadFile, os.Readlink}
+
+func scanMounts(proc string, read procReader) ([]mountEntry, error) {
 	out, err := readMounts(proc, read)
 	if err != nil {
 		return nil, err
@@ -161,7 +169,7 @@ func scanMounts(proc string, read func(string) ([]byte, error)) ([]mountEntry, e
 }
 
 // readMounts is scanMounts that goes on after a namespace that it cannot read, and returns the rest with the errors.
-func readMounts(proc string, read func(string) ([]byte, error)) ([]mountEntry, error) {
+func readMounts(proc string, read procReader) ([]mountEntry, error) {
 	selfNS, _ := os.Readlink(filepath.Join(proc, "self", "ns", "mnt"))
 	text, err := os.ReadFile(filepath.Join(proc, "self", "mountinfo"))
 	if err != nil {
@@ -176,7 +184,7 @@ func readMounts(proc string, read func(string) ([]byte, error)) ([]mountEntry, e
 	pidsOf := map[string][]string{}
 	dirs, _ := filepath.Glob(filepath.Join(proc, "[0-9]*"))
 	for _, dir := range dirs {
-		ns, err := os.Readlink(filepath.Join(dir, "ns", "mnt"))
+		ns, err := read.namespace(dir)
 		if gone(err) {
 			continue
 		}
@@ -205,10 +213,10 @@ func readMounts(proc string, read func(string) ([]byte, error)) ([]mountEntry, e
 // readNamespace reads the mountinfo of the first of dirs that still exists. The kernel answers EINVAL to a read of
 // the mountinfo of a process that is exiting, whose mount namespace is already released; that counts as gone only when
 // the namespace link of the process is gone too, so an unreadable file of a live process still fails the scan.
-func readNamespace(ns string, dirs []string, read func(string) ([]byte, error)) ([]mountEntry, error) {
+func readNamespace(ns string, dirs []string, read procReader) ([]mountEntry, error) {
 	for _, dir := range dirs {
-		text, err := read(filepath.Join(dir, "mountinfo"))
-		if gone(err) || errors.Is(err, syscall.EINVAL) && exited(dir) {
+		text, err := read.file(filepath.Join(dir, "mountinfo"))
+		if gone(err) || errors.Is(err, syscall.EINVAL) && read.exited(dir) {
 			continue
 		}
 		if err != nil {
@@ -227,9 +235,20 @@ func readNamespace(ns string, dirs []string, read func(string) ([]byte, error)) 
 	return nil, nil
 }
 
-func exited(dir string) bool {
-	_, err := os.Readlink(filepath.Join(dir, "ns", "mnt"))
+func (r procReader) exited(dir string) bool {
+	_, err := r.namespace(dir)
 	return gone(err)
+}
+
+// namespace names the mount namespace of a process. The kernel answers EACCES also for a process that ended after the lookup
+// of the link, and a new lookup then finds no process. So only a process that is still there after another try denies the read.
+func (r procReader) namespace(dir string) (ns string, err error) {
+	for range 3 {
+		if ns, err = r.link(filepath.Join(dir, "ns", "mnt")); !errors.Is(err, syscall.EACCES) {
+			break
+		}
+	}
+	return ns, err
 }
 
 // gone reports whether err means that the process exited.
