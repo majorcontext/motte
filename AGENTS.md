@@ -65,7 +65,7 @@ Write no comment by default. A comment states why: a constraint, a hazard, or a 
 
 ## Checks
 
-ward lands a branch onto `main` only after it runs the checks of `.ward/checks.json`; the file mirrors the commands below in two checks, because the runner runs the checks of a repository one after another: `static` (build and vet for Linux and for darwin, lint, gofmt) and `budget`, which runs every test with `-race` and so covers a plain `go test`. Its check `budget` runs the `testtime` command with `-time-allowance 1.15`, because the land runners are slower than the CI reference: the counts of processes, servers and schemas stay strict, and the time limits grow by that factor beside the calibration factor. CI keeps the strict limits. The CI job `tofu` runs the last two commands below: they validate `deploy/cloudflare/tofu` and `deploy/gcp/tofu` against their committed lock files, and run the tests of the second one, which use no account. It also validates the second one with Terraform 1.15.5 and runs its plan tests, with the lock file `deploy/gcp/terraform/lock.hcl`; change the provider versions in both lock files together. It is not a ward check, because the init downloads the providers and a ward check has no network.
+ward lands a branch onto `main` only after it runs the checks of `.ward/checks.json`; the file mirrors the commands below in two checks, because the runner runs the checks of a repository one after another: `static` (build and vet for Linux and for darwin, lint, gofmt) and `budget`, which runs every test with `-race` and so covers a plain `go test`. `budget` first compiles every package and test in parallel with `go list -export`, because `-p 1` also compiles and reads the build cache one package at a time. It then runs `go vet -race` in parallel and the tests with `-vet=off`, for the same reason: `static` vets without `-race` and does not see a file that only a race build has. Its check `budget` runs the `testtime` command with `-time-allowance 1.15`, because the land runners are slower than the CI reference: the counts of processes, servers and schemas stay strict, and the time limits grow by that factor beside the calibration factor. CI keeps the strict limits. The CI job `tofu` runs the last two commands below: they validate `deploy/cloudflare/tofu` and `deploy/gcp/tofu` against their committed lock files, and run the tests of the second one, which use no account. It also validates the second one with Terraform 1.15.5 and runs its plan tests, with the lock file `deploy/gcp/terraform/lock.hcl`; change the provider versions in both lock files together. It is not a ward check, because the init downloads the providers and a ward check has no network.
 
 The CI workflow `compat` runs the release check of operations.md: it builds the motte-vfsd of the previous release tag and the jj of the commit, and runs `e2e/linux` as root under `testtime`, because the test mounts FUSE and overlayfs. This job runs on x86-64 and on arm64. It is not a ward check, because a ward check has no root. Without root the test skips, so the check `budget` runs it as a skip.
 
@@ -78,7 +78,9 @@ go vet ./...
 GOOS=darwin go vet ./...
 GOOS=linux GOARCH=386 go vet ./...
 go tool lint ./...
-MOTTE_TEST_PG_BIN=/usr/lib/postgresql/17/bin MOTTE_TEST_REQUIRE_PG=1 GORACE=atexit_sleep_ms=0 go test -race -count=1 -p 1 -json ./... | go tool testtime
+go list -race -test -deps -export ./... >/dev/null
+go vet -race ./...
+MOTTE_TEST_PG_BIN=/usr/lib/postgresql/17/bin MOTTE_TEST_REQUIRE_PG=1 GORACE=atexit_sleep_ms=0 go test -race -vet=off -count=1 -p 1 -json ./... | go tool testtime
 test -z "$(gofmt -l .)"
 LEAK_DENYLIST="$(cat denylist.txt)" go tool leaklint
 tofu -chdir=deploy/cloudflare/tofu init -backend=false -lockfile=readonly && tofu -chdir=deploy/cloudflare/tofu validate
