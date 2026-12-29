@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -72,5 +73,37 @@ func TestLsRefsGivesTheRefsOfItsPrefixes(t *testing.T) {
 	cancel()
 	if _, err := listRefs(t, ctx, u); !errors.Is(err, context.Canceled) {
 		t.Errorf("a list of a request that ended: %v", err)
+	}
+}
+
+func TestARequestEndsAtTheFirstLineThatItRefuses(t *testing.T) {
+	t.Parallel()
+	sha := gitpack.Hash(gitpack.Blob, nil).String()
+	for name, c := range map[string]struct {
+		command, line string
+		most          int
+	}{
+		"wants":                     {"fetch", "want " + sha, maxWants},
+		"haves":                     {"fetch", "have " + sha, maxHaves},
+		"a line without text":       {"fetch", "", 0},
+		"a malformed name":          {"fetch", "want x", 0},
+		"a filter that is unknown":  {"fetch", "filter tree:0", 0},
+		"a line that ls-refs lacks": {"ls-refs", "x", 0},
+		"a command that is unknown": {"object-info", "", -1},
+	} {
+		var body bytes.Buffer
+		pw := pktline.NewWriter(&body)
+		pw.Linef("command=%s\n", c.command)
+		pw.Delim()
+		for range c.most + 1 {
+			pw.Linef("%s\n", c.line)
+		}
+		pw.Data([]byte("the next line"))
+		pw.Flush()
+		err := (&Upload{}).Serve(t.Context(), io.Discard, &body)
+		var refused RequestError
+		if !errors.As(err, &refused) || body.String() != "0011the next line0000" {
+			t.Errorf("%s: %v with %d bytes left", name, err, body.Len())
+		}
 	}
 }

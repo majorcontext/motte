@@ -52,8 +52,7 @@ func AdvertiseUpload(w io.Writer) error {
 func (u *Upload) Serve(ctx context.Context, w io.Writer, body io.Reader) error {
 	pr := pktline.NewReader(body)
 	var command string
-	var args []string
-	inArgs := false
+	var req request
 	for {
 		line, kind, err := pr.Next()
 		if err != nil {
@@ -62,8 +61,10 @@ func (u *Upload) Serve(ctx context.Context, w io.Writer, body io.Reader) error {
 		if kind == pktline.Flush {
 			break
 		}
-		if kind == pktline.Delim && !inArgs {
-			inArgs = true
+		if kind == pktline.Delim && req == nil {
+			if req, err = u.request(command); err != nil {
+				return err
+			}
 			continue
 		}
 		if kind != pktline.Data {
@@ -71,30 +72,45 @@ func (u *Upload) Serve(ctx context.Context, w io.Writer, body io.Reader) error {
 		}
 		text := strings.TrimSuffix(string(line), "\n")
 		switch {
-		case inArgs:
-			args = append(args, text)
+		case req != nil:
+			if err := req.arg(text); err != nil {
+				return err
+			}
 		case strings.HasPrefix(text, "command="):
 			command = strings.TrimPrefix(text, "command=")
 		case strings.HasPrefix(text, "object-format=") && text != "object-format=sha1":
 			return RequestError("only sha1 repositories are served")
 		}
 	}
+	if req == nil {
+		var err error
+		if req, err = u.request(command); err != nil {
+			return err
+		}
+	}
+	return req.serve(ctx, w)
+}
+
+// request is one command. It takes its arguments one at a time, so a refusal comes at the line that causes it.
+type request interface {
+	arg(text string) error
+	serve(ctx context.Context, w io.Writer) error
+}
+
+func (u *Upload) request(command string) (request, error) {
 	switch command {
 	case "ls-refs":
-		return u.lsRefs(ctx, w, args)
+		return &lsRefsRequest{u: u}, nil
 	case "fetch":
-		return u.fetch(ctx, w, args)
+		return &fetchRequest{u: u}, nil
 	}
-	return RequestError("unsupported command")
+	return nil, RequestError("unsupported command")
 }
 
 // prefixSet is a sorted list of prefixes of which none starts with another one. A nil set matches every name.
 type prefixSet []string
 
 func newPrefixSet(prefixes []string) prefixSet {
-	if len(prefixes) > maxPrefixes {
-		return nil
-	}
 	slices.Sort(prefixes)
 	var set prefixSet
 	for _, p := range prefixes {
@@ -115,23 +131,34 @@ func (s prefixSet) match(name string) bool {
 	return found || i > 0 && strings.HasPrefix(name, s[i-1])
 }
 
-func (u *Upload) lsRefs(ctx context.Context, w io.Writer, args []string) error {
-	var symrefs, peel bool
-	var prefixes []string
-	for _, a := range args {
-		switch {
-		case a == "symrefs":
-			symrefs = true
-		case a == "peel":
-			peel = true
-		case a == "unborn":
-		case strings.HasPrefix(a, "ref-prefix "):
-			prefixes = append(prefixes, strings.TrimPrefix(a, "ref-prefix "))
-		default:
-			return RequestError("unsupported ls-refs argument")
-		}
+type lsRefsRequest struct {
+	u                  *Upload
+	symrefs, peel, all bool
+	prefixes           []string
+}
+
+func (r *lsRefsRequest) arg(text string) error {
+	prefix, isPrefix := strings.CutPrefix(text, "ref-prefix ")
+	switch {
+	case text == "symrefs":
+		r.symrefs = true
+	case text == "peel":
+		r.peel = true
+	case text == "unborn":
+	case !isPrefix:
+		return RequestError("unsupported ls-refs argument")
+	case r.all:
+	case len(r.prefixes) == maxPrefixes:
+		r.all, r.prefixes = true, nil
+	default:
+		r.prefixes = append(r.prefixes, prefix)
 	}
-	match := newPrefixSet(prefixes).match
+	return nil
+}
+
+func (r *lsRefsRequest) serve(ctx context.Context, w io.Writer) error {
+	u, symrefs, peel := r.u, r.symrefs, r.peel
+	match := newPrefixSet(r.prefixes).match
 	type line struct {
 		name, text string
 		sha        gitpack.SHA
@@ -199,49 +226,49 @@ func TagTarget(data []byte) (gitpack.SHA, bool) {
 }
 
 type fetchRequest struct {
+	u            *Upload
 	wants, haves []gitpack.SHA
 	done         bool
 	blobNone     bool
 }
 
-func parseFetch(args []string) (fetchRequest, error) {
-	var f fetchRequest
-	for _, a := range args {
-		verb, value, _ := strings.Cut(a, " ")
-		switch verb {
-		case "want", "have":
-			sha, err := gitpack.ParseSHA(value)
-			if err != nil {
-				return f, RequestError("malformed object name")
-			}
-			if verb == "want" {
-				f.wants = append(f.wants, sha)
-			} else {
-				f.haves = append(f.haves, sha)
-			}
-		case "done":
-			f.done = true
-		case "thin-pack", "no-progress", "ofs-delta", "include-tag":
-		case "filter":
-			if value != "blob:none" {
-				return f, RequestError("only the filter blob:none is supported")
-			}
-			f.blobNone = true
-		default:
-			return f, RequestError("unsupported fetch argument " + verb)
+const errFetchCount = RequestError("fetch needs 1 to 10000 wants and at most 100000 haves")
+
+func (req *fetchRequest) arg(text string) error {
+	verb, value, _ := strings.Cut(text, " ")
+	switch verb {
+	case "want", "have":
+		sha, err := gitpack.ParseSHA(value)
+		if err != nil {
+			return RequestError("malformed object name")
 		}
+		list, most := &req.wants, maxWants
+		if verb == "have" {
+			list, most = &req.haves, maxHaves
+		}
+		if len(*list) == most {
+			return errFetchCount
+		}
+		*list = append(*list, sha)
+	case "done":
+		req.done = true
+	case "thin-pack", "no-progress", "ofs-delta", "include-tag":
+	case "filter":
+		if value != "blob:none" {
+			return RequestError("only the filter blob:none is supported")
+		}
+		req.blobNone = true
+	default:
+		return RequestError("unsupported fetch argument " + verb)
 	}
-	if len(f.wants) == 0 || len(f.wants) > maxWants || len(f.haves) > maxHaves {
-		return f, RequestError("fetch needs 1 to 10000 wants and at most 100000 haves")
-	}
-	return f, nil
+	return nil
 }
 
-func (u *Upload) fetch(ctx context.Context, w io.Writer, args []string) error {
-	req, err := parseFetch(args)
-	if err != nil {
-		return err
+func (req *fetchRequest) serve(ctx context.Context, w io.Writer) error {
+	if len(req.wants) == 0 {
+		return errFetchCount
 	}
+	u := req.u
 	phase := u.Phase
 	if phase == nil {
 		phase = func(string) {}
