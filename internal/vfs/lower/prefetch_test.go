@@ -2,6 +2,7 @@ package lower
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -160,4 +161,46 @@ func TestCloseEndsABlobPrefetchThatWaitsOnTheStore(t *testing.T) {
 	v := openLayer(t, s, root, Config{})
 	<-entered
 	v.Close()
+}
+
+// The limit of a mount ends the wait of the mount and not the tree read, or each try would ask for the tree from the start.
+func TestAMountThatIsTriedAgainTakesTheRunningTreeReadOfItsRepository(t *testing.T) {
+	t.Parallel()
+	s := &layerStore{}
+	root, _ := layerTree(s)
+	started, gate := make(chan struct{}, 3), make(chan struct{})
+	s.onTree = func(int) {
+		started <- struct{}{}
+		<-gate
+	}
+	mine, other := store.NewTreeCache(1<<20), store.NewTreeCache(1<<20)
+	mount := func(ctx context.Context, trees *store.TreeCache) chan error {
+		done := make(chan error, 1)
+		go func() {
+			v, err := New(ctx, Config{Store: s, CacheDir: t.TempDir(), Trees: trees, Tree: root})
+			if err == nil {
+				v.Close()
+			}
+			done <- err
+		}()
+		return done
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	first := mount(ctx, mine)
+	<-started
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the first try gave %v while its read ran, want its own end", err)
+	}
+	second, elsewhere := mount(t.Context(), mine), mount(t.Context(), other)
+	<-started
+	close(gate)
+	for _, done := range []chan error{second, elsewhere} {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	if got := s.treeCalls.Load(); got != 2 {
+		t.Errorf("tree reads = %d, want one for each repository", got)
+	}
 }

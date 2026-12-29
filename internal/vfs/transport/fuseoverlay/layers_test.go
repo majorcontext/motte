@@ -15,6 +15,7 @@ import (
 	"go.majorcontext.com/motte/internal/layerrow"
 	"go.majorcontext.com/motte/internal/vfs/layers"
 	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/transport"
 	volattr "go.majorcontext.com/motte/volume"
 )
@@ -387,6 +388,33 @@ func TestReleaseOfADeadVolumeSparesTheSharedMountsOfLiveVolumes(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(f.calls, ","), "unmount S/shared/") {
 		t.Errorf("calls %q: a live shared mount was unmounted", f.calls)
+	}
+}
+
+func TestAVolumeWhoseGrantDoesNotCoverALayerNeitherWaitsForItsRunningOpenNorGetsIt(t *testing.T) {
+	t.Parallel()
+	p, f := layerPlugin(t, "lock v1")
+	opening, gate, first := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	f.onOpen = func(cfg lower.Config) {
+		if cfg.Tree.String() == layerTree {
+			close(opening)
+			<-gate
+		}
+	}
+	f.layerEnv = &volattr.LayerEnv{Platform: "linux/amd64/glibc", Mount: "/work/app"}
+	w := f.workspace(testCommit)
+	go func() { _, err := p.Attach(t.Context(), w); first <- err }()
+	<-opening
+	f.lookup = func(context.Context, string) error { return store.ErrGrantRefused }
+	second := attachSecond(t, p, f)
+	if len(f.opened) != 0 || slices.ContainsFunc(f.calls, func(c string) bool { return strings.HasPrefix(c, "bind S/shared/") }) {
+		t.Errorf("opened %v, calls %q: a refused volume must get no layer", f.opened, f.calls)
+	}
+	must(t, second.Detach(t.Context()))
+	close(gate)
+	must(t, <-first)
+	if len(f.opened) != 2 {
+		t.Errorf("opened %v, want the two layers of the volume with the grant", f.opened)
 	}
 }
 
