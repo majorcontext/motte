@@ -10,6 +10,8 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+
+	"go.majorcontext.com/motte/internal/clock"
 )
 
 func TestASmallBodyOfKnownLengthCountsOnlyWhenItEnded(t *testing.T) {
@@ -80,10 +82,10 @@ func TestNoEncodingHeaderTakesASmallBodyOutOfTheMemoryBound(t *testing.T) {
 		{"br", plain, true, false, len(plain)},
 		{"gzip", zipped.String(), true, false, 2 * len(plain)},
 	} {
-		s := &Server{now: time.Now, readers: make(chan struct{}, 1), smallReaders: make(chan struct{}, 1)}
+		s := &Server{now: time.Now, memory: newMemoryGate(), limits: Limits{}.withDefaults(), clock: clock.Real(), readers: newPlaces(1), smallReaders: newPlaces(1)}
 		var reserved int64
 		var small bool
-		s.objects = budget{reserve: func(n int64) { reserved, small = n, len(s.smallReaders) == 1 }}
+		s.objects = budget{reserve: func(n int64) { reserved, small = n, len(s.smallReaders.all) == 1 }}
 		body := &firstRead{Reader: strings.NewReader(tc.body)}
 		r := httptest.NewRequest("POST", "/", body)
 		r.ContentLength = int64(len(tc.body))

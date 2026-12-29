@@ -101,7 +101,7 @@ func TestASmallReadAndAWriteDoNotWaitForBulkReadsOrForLargeUploads(t *testing.T)
 	server.WaitBulk(srv)
 	stream(held)
 	server.WaitHeads(srv)
-	for range 4 {
+	for i := range 4 {
 		wg.Go(func() {
 			body, never := io.Pipe()
 			context.AfterFunc(ctx, func() { _ = never.CloseWithError(context.Canceled) })
@@ -111,7 +111,7 @@ func TestASmallReadAndAWriteDoNotWaitForBulkReadsOrForLargeUploads(t *testing.T)
 				return
 			}
 			req.ContentLength = 2 << 20
-			req.Header.Set("Authorization", "Bearer "+e.nodeGrant("w3", 1))
+			req.Header.Set("Authorization", "Bearer "+e.nodeGrant(fmt.Sprintf("w%d", 2+i%2), 1))
 			if resp, err := http.DefaultClient.Do(req); err == nil {
 				_ = resp.Body.Close()
 			}

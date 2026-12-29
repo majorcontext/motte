@@ -46,14 +46,14 @@ func QueueReserve(t testing.TB, s *Server, n int64) (done <-chan struct{}) {
 }
 
 // WaitBulk returns when bulk requests hold their whole share.
-func WaitBulk(s *Server) { waitFull(s.bulk.all) }
+func WaitBulk(s *Server) { waitFull(s.memory.bulk) }
 
 // WaitHeads returns when the streams before their first blob hold their whole share.
-func WaitHeads(s *Server) { waitFull(s.bulk.heads) }
+func WaitHeads(s *Server) { waitFull(s.memory.heads) }
 
 // WaitReaders returns when every place of a large upload is taken.
 func WaitReaders(s *Server) {
-	for len(s.readers) < cap(s.readers) {
+	for len(s.readers.all) < cap(s.readers.all) {
 		runtime.Gosched()
 	}
 }
@@ -159,4 +159,19 @@ func BudgetIsFree(s *Server) bool {
 		release()
 	}
 	return ok
+}
+
+// WaitCallers returns the number of callers when n requests hold or wait for a small share, or when a request waits for
+// the budget.
+func WaitCallers(s *Server, n int) (callers int) {
+	g := s.memory.callerSmall
+	for in := 0; in < n && !BudgetWaited(s); runtime.Gosched() {
+		g.mu.Lock()
+		in, callers = 0, len(g.uses)
+		for _, u := range g.uses {
+			in += u.users
+		}
+		g.mu.Unlock()
+	}
+	return callers
 }

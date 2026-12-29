@@ -108,6 +108,7 @@ func newHistoryMetrics(r *prometheus.Registry) *historyMetrics {
 
 type histMem struct {
 	s        *Server
+	ctx      context.Context
 	releases []func()
 	held     int64
 	objects  int64
@@ -124,7 +125,7 @@ func (m *histMem) release() {
 }
 
 func (m *histMem) take(ctx context.Context, r *http.Request, n int64) error {
-	rel, err := m.s.reserveFor(ctx, r, "", n)
+	rel, err := m.s.reserveIn(ctx, r, laneSmall, n)
 	if err != nil {
 		return err
 	}
@@ -143,7 +144,7 @@ func (m *histMem) check(size int64) error {
 	if *m.rows == 0 {
 		return restart{need: min(m.cap, max(want, 2*m.held))}
 	}
-	rel, ok := m.s.objects.TryReserve(want - m.held)
+	rel, ok := m.s.tryReserve(m.ctx, m.held, want-m.held)
 	if !ok {
 		return errPageMemory
 	}
@@ -174,7 +175,7 @@ type histReq struct {
 func (s *Server) newHistReq(r *http.Request, route string) *histReq {
 	ctx, cancel := clock.WithTimeout(r.Context(), s.clock, s.limits.HistoryDeadline, "history")
 	q := &histReq{s: s, r: r, route: route, ctx: ctx, cancel: cancel}
-	q.mem = histMem{s: s, rows: &q.rows, cap: historyBase + 4*int64(s.limits.Object)}
+	q.mem = histMem{s: s, ctx: r.Context(), rows: &q.rows, cap: historyBase + 4*int64(s.limits.Object)}
 	if route == "diff" {
 		q.mem.cap = historyBase + 4*s.limits.HistoryTrees
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/store"
 )
@@ -25,7 +26,7 @@ func (neverReserves) Reserve(ctx context.Context, _ int64) (func(), error) {
 func TestTheTimeLimitOfALayerCoversTheWaitForMemory(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		s := &Server{objects: neverReserves{}, limits: Limits{}.withDefaults()}
+		s := &Server{objects: neverReserves{}, memory: newMemoryGate(), clock: clock.Real(), limits: Limits{}.withDefaults()}
 		ctx, cancel := context.WithTimeout(t.Context(), s.limits.LayerTimeout)
 		defer cancel()
 		r := httptest.NewRequest("PUT", "/v1/vcs/layers/x", nil).WithContext(ctx)
@@ -52,7 +53,7 @@ func (r *recordingBulk) TreeBulk(_ context.Context, _ store.Repo, _ gitpack.SHA,
 func TestTheFirstTreeOfABulkReadIsReservedAboveTheByteLimit(t *testing.T) {
 	t.Parallel()
 	rb := &recordingBulk{}
-	s := &Server{objects: rb, limits: Limits{LayerBulkBytes: 1}.withDefaults()}
+	s := &Server{objects: rb, memory: newMemoryGate(), clock: clock.Real(), limits: Limits{LayerBulkBytes: 1}.withDefaults()}
 	var reserved []int64
 	if _, _, err := s.layerClosure(t.Context(), store.Repo{}, gitpack.SHA{}, func(b int64) error { reserved = append(reserved, b); return nil }); err != nil {
 		t.Fatal(err)
@@ -84,7 +85,7 @@ func TestTheReservationOfACommitWalkCoversTheAnswerThatItBuilds(t *testing.T) {
 	t.Parallel()
 	const size = 6 << 20
 	w := &walkObjects{data: make([]byte, size)}
-	s := &Server{objects: w, limits: Limits{}.withDefaults()}
+	s := &Server{objects: w, memory: newMemoryGate(), clock: clock.Real(), limits: Limits{}.withDefaults()}
 	sha := gitpack.Hash(gitpack.Commit, w.data).String()
 	r := httptest.NewRequest("GET", "/v1/vcs/commit-walk/"+sha+"?limit=1", nil)
 	r.SetPathValue("sha", sha)
@@ -131,7 +132,7 @@ func TestAnOpFromTheCacheTakesNoReservation(t *testing.T) {
 	for _, cached := range []bool{true, false} {
 		o := &opObjects{cached: cached}
 		rec := httptest.NewRecorder()
-		if err := (&Server{objects: o}).getOp(rec, httptest.NewRequest("GET", "/v1/vcs/ops/operations/x", nil), call{}); err != nil {
+		if err := (&Server{objects: o, memory: newMemoryGate(), limits: Limits{}.withDefaults(), clock: clock.Real()}).getOp(rec, httptest.NewRequest("GET", "/v1/vcs/ops/operations/x", nil), call{}); err != nil {
 			t.Fatal(err)
 		}
 		want, _ := json.Marshal(api.OpObject{Data: b64([]byte("op\x00\xff"))})

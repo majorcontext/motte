@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/bucket/mem"
 	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/gitpack"
@@ -69,20 +68,21 @@ func TestASearchThatBuildsItsTreeIndexBehindAQueueKeepsTheMemoryItWaitedFor(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{objects: &contended{raw: raw, tree: tree, blob: blob}, limits: Limits{}.withDefaults(), clock: clock.Real(), logger: slog.Default(), regexes: newOwnerGate(1)}
-	ask := func(extra string, c call) *httptest.ResponseRecorder {
+	s := &Server{objects: &contended{raw: raw, tree: tree, blob: blob}, limits: Limits{}.withDefaults(), clock: clock.Real(), logger: slog.Default(), regexes: newOwnerGate(1), memory: newMemoryGate()}
+	ask := func(extra, caller string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		body := `{"commit":"` + strings.Repeat("1", 40) + `","pattern":"alpha"` + extra + `}`
-		if err := s.searchTree(rec, httptest.NewRequest(http.MethodPost, "/v1/vcs/search", strings.NewReader(body)), c); err != nil {
+		ctx := context.WithValue(t.Context(), callerKey{}, caller)
+		if err := s.searchTree(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/vcs/search", strings.NewReader(body)), call{}); err != nil {
 			t.Error(err)
 		}
 		return rec
 	}
-	if rec := ask("", call{}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"a.go"`) {
+	if rec := ask("", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"a.go"`) {
 		t.Errorf("a search whose every non-blocking reservation fails: %d %s", rec.Code, rec.Body.String())
 	}
-	busy, other := call{claims: grant.Claims{Subject: "busy"}}, call{claims: grant.Claims{Subject: "other"}}
-	if _, err := s.regexes.enter(t.Context(), bulkOwner(busy.claims), 1); err != nil {
+	const busy, other = "busy", "other"
+	if _, err := s.regexes.enter(t.Context(), busy, 1); err != nil {
 		t.Fatal(err)
 	}
 	if rec := ask(`,"regex":true`, other); rec.Code != http.StatusOK {

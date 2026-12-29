@@ -20,6 +20,7 @@ import (
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/identity"
 	"go.majorcontext.com/motte/internal/access"
+	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/repos"
 	"go.majorcontext.com/motte/internal/store"
 	"go.majorcontext.com/motte/meta"
@@ -262,7 +263,7 @@ func (s *Server) serve(mux *http.ServeMux, pattern string, fn handlerFunc, scope
 			c.actor = &meta.Actor{Principal: c.claims.Subject}
 		}
 		if err == nil {
-			err = fn(sw, r, c)
+			err = fn(sw, r.WithContext(context.WithValue(ctx, callerKey{}, callerOf(c.claims, actor))), c)
 		}
 		if err != nil {
 			if c.claims.Scope == grant.ScopeNode && errors.Is(err, meta.ErrRepoDeleted) {
@@ -329,25 +330,29 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope,
 
 // reserve takes bytes of the memory budget and adds the wait to the stats of the request.
 func (s *Server) reserve(r *http.Request, bytes int64) (func(), error) {
-	return s.reserveFor(r.Context(), r, "", bytes)
+	return s.reserveIn(r.Context(), r, laneSmall, bytes)
 }
 
-// reserveFor is reserve for the work of who, which is set for a bulk request, under the deadline of ctx.
-func (s *Server) reserveFor(ctx context.Context, r *http.Request, who string, bytes int64) (func(), error) {
+// reserveIn is reserve in the line l, under the deadline of ctx.
+func (s *Server) reserveIn(ctx context.Context, r *http.Request, l lane, bytes int64) (func(), error) {
 	start := time.Now()
-	leave := func() {}
-	var err error
-	if who != "" || bytes > smallHold {
-		leave, err = s.bulk.enter(ctx, who, bytes)
+	wait, cancel := ctx, func() {}
+	if !waitsForever[r.Pattern] {
+		wait, cancel = clock.WithTimeout(ctx, s.clock, s.limits.MemoryWait, "memory")
 	}
+	defer cancel()
 	var release func()
+	leave, err := s.memory.enter(wait, callerIn(r.Context()), l, bytes)
 	if err == nil {
-		if release, err = s.objects.Reserve(ctx, bytes); err != nil {
+		if release, err = s.objects.Reserve(wait, bytes); err != nil {
 			leave()
 		}
 	}
 	stats := store.StatsFrom(r.Context())
 	stats.AddSlotWait(time.Since(start))
+	if err != nil && ctx.Err() == nil {
+		return nil, errMemoryBusy
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -355,9 +360,32 @@ func (s *Server) reserveFor(ctx context.Context, r *http.Request, who string, by
 	return func() { release(); leave() }, nil
 }
 
-// holdFor reserves bytes for the work of who, as reserveFor does, and grows as holding does.
-func (s *Server) holdFor(r *http.Request, who string, bytes int64) (*reservation, error) {
-	take := func(n int64) (func(), error) { return s.reserveFor(r.Context(), r, who, n) }
+// waitsForever are the routes whose clients set no time limit and do not repeat a request that the server refuses as
+// busy, so a limit of the wait for memory would fail what only waited.
+var waitsForever = map[string]bool{"POST /git/{path...}": true, "PUT /v1/vcs/blobs/{sha}": true, "GET /v1/vcs/blobs/{sha}": true}
+
+func callerIn(ctx context.Context) string {
+	caller, _ := ctx.Value(callerKey{}).(string)
+	return caller
+}
+
+// tryReserve adds bytes to the held bytes of the request of ctx when they are free now, in its share and in the budget.
+func (s *Server) tryReserve(ctx context.Context, held, bytes int64) (func(), bool) {
+	leave, ok := s.memory.tryGrow(callerIn(ctx), held, bytes)
+	if !ok {
+		return nil, false
+	}
+	release, ok := s.objects.TryReserve(bytes)
+	if !ok {
+		leave()
+		return nil, false
+	}
+	return func() { release(); leave() }, true
+}
+
+// holdIn reserves bytes in the line l, as reserveIn does, and grows as holding does.
+func (s *Server) holdIn(r *http.Request, l lane, bytes int64) (*reservation, error) {
+	take := func(n int64) (func(), error) { return s.reserveIn(r.Context(), r, l, n) }
 	release, err := take(bytes)
 	return &reservation{take: take, held: bytes, release: release}, err
 }

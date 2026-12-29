@@ -19,6 +19,11 @@ import (
 	"go.majorcontext.com/motte/meta"
 )
 
+// errMemoryBusy is the end of a wait for memory that passed Limits.MemoryWait.
+var errMemoryBusy = errors.New("server: the request waited too long for memory")
+
+const memoryBusyMessage = "the service had no memory for the request in time; try again"
+
 // retryAfterBusy is the Retry-After of a vcs_busy answer, in seconds.
 const retryAfterBusy = "1"
 
@@ -91,6 +96,9 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeHistoryTooLarge, "the request needs more work than a history request may do", nil)
 	case errors.Is(err, errHistoryTimeout):
 		s.writeError(w, api.CodeHistoryTimeout, "the request passed the time limit of a history request", nil)
+	case errors.Is(err, errMemoryBusy):
+		w.Header().Set("Retry-After", retryAfterBusy)
+		s.writeError(w, api.CodeBusy, memoryBusyMessage, nil)
 	case errors.Is(err, store.ErrBusy):
 		w.Header().Set("Retry-After", retryAfterBusy)
 		s.writeError(w, api.CodeBusy, "the repository has too many writes at once; try again", nil)
@@ -198,6 +206,8 @@ func (s *Server) streamError(r *http.Request, err error) api.Error {
 		return api.Error{Code: api.CodeObjectInvalid, Message: "invalid object name or content"}
 	case errors.Is(err, store.ErrTooLarge):
 		return api.Error{Code: api.CodeObjectTooLarge, Message: "object too large"}
+	case errors.Is(err, errMemoryBusy):
+		return api.Error{Code: api.CodeBusy, Message: memoryBusyMessage}
 	}
 	s.logger.ErrorContext(r.Context(), "request failed", "route", r.Pattern, "error", logSafe(err))
 	return api.Error{Code: api.CodeInternal, Message: "internal error"}

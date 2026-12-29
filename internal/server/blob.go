@@ -42,12 +42,11 @@ func (s *Server) putBlob(w http.ResponseWriter, r *http.Request, c call) error {
 	case size > gitpack.MaxLargeObjectBytes:
 		return store.ErrTooLarge
 	}
-	select {
-	case s.largePuts <- struct{}{}:
-	case <-r.Context().Done():
-		return r.Context().Err()
+	leave, err := s.largePuts.enter(r.Context(), callerIn(r.Context()))
+	if err != nil {
+		return err
 	}
-	defer func() { <-s.largePuts }()
+	defer leave()
 	release, err := s.reserve(r, reservePutBlob)
 	if err != nil {
 		return err

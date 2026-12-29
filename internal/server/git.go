@@ -53,6 +53,7 @@ type fetchHold struct {
 	srv   *Server
 	ctx   context.Context
 	large bool
+	leave func()
 	// write is the fixed part of the reservation of the pack write: its runs and its bookkeeping. cost adds the part that
 	// follows the largest object and the body, and takes the pack write when that is larger than the walk.
 	write int64
@@ -77,12 +78,11 @@ func (f *fetchHold) track(objects int) error {
 func (f *fetchHold) resize() error {
 	if !f.large && f.cost() > f.srv.limits.FetchLarge {
 		f.drop()
-		select {
-		case f.srv.largeFetches <- struct{}{}:
-			f.large = true
-		case <-f.ctx.Done():
-			return f.ctx.Err()
+		leave, err := f.srv.largeFetches.enter(f.ctx, callerIn(f.ctx))
+		if err != nil {
+			return err
 		}
+		f.leave, f.large = leave, true
 	}
 	return f.grow(f.cost())
 }
@@ -100,7 +100,7 @@ func (f *fetchHold) writeFor(n, packs int) (int64, error) {
 func (f *fetchHold) done() {
 	f.drop()
 	if f.large {
-		<-f.srv.largeFetches
+		f.leave()
 	}
 }
 

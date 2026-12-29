@@ -97,7 +97,8 @@ calibrate 0.037
 # The test of the hold of a move starts one server.
 # The check of the parents of a pack of another server has a server of its own: 1.
 # The test of small requests beside bulk ones adds 2 servers: the one that holds the state, and one whose bucket stalls the bulk reads.
-count internal/server servers 172
+# The tests of the memory shares and of the wait for memory start 2 servers each: the one that holds the state and one with its own bucket or limits.
+count internal/server servers 176
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
