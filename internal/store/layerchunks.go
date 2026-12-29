@@ -97,14 +97,15 @@ func checkChunk(r io.Reader, name string) (*layerchunk.Reader, error) {
 	return cr, cr.Each(name, func(layerchunk.Blob, []byte) error { return nil })
 }
 
-// OpenLayerChunk streams the stored bytes of a chunk in ranges, as OpenBlob does. The caller closes the reader.
+// OpenLayerChunk streams the stored bytes of a chunk in ranges, as OpenBlob does, but through the range cache: the nodes
+// that start together read the same chunks. The caller closes the reader.
 func (s *Service) OpenLayerChunk(ctx context.Context, repo Repo, c meta.LayerChunk) (io.ReadCloser, error) {
 	prefix, err := repoPrefix(repo)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	lr := &largeReader{s: s, ctx: ctx, key: prefix + "/" + c.Object, size: c.Stored}
+	lr := &largeReader{s: s, ctx: ctx, key: prefix + "/" + c.Object, size: c.Stored, shared: true}
 	if err := lr.fill(0); err != nil {
 		cancel()
 		return nil, err
