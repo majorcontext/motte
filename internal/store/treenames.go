@@ -16,6 +16,10 @@ const (
 	// through, once for each path that names it, or one parent of a comparison.
 	maxNameSteps  = 1 << 24
 	nameStepBytes = 32
+	// heldStepBytes are the bytes that a read from the repository holds for one step, each time that it holds others.
+	heldStepBytes = 256
+	// heldSteps are the steps of each time that a read from the repository holds other bytes, whatever their count.
+	heldSteps = 16
 	// readNameSteps is what a read from the repository costs beside its bytes.
 	readNameSteps = 1024
 	// maxNameDepth is the deepest tree of a push that is compared.
@@ -76,8 +80,9 @@ func (p *place) path(name []byte) string {
 
 // nameCheck compares the trees of a push that hold a refused name with the trees of the parent commits.
 type nameCheck struct {
-	ctx  context.Context
-	read func(gitpack.SHA) (gitpack.Type, []byte, error)
+	ctx context.Context
+	// read calls held with the bytes that a read holds, before each time that it holds others.
+	read func(sha gitpack.SHA, held func(int64) error) (gitpack.Type, []byte, error)
 	own  map[gitpack.SHA]gitpack.Object
 	// open are the trees of the push that hold a refused name and that the repository does not hold. above are those
 	// and the trees of the push that reach one.
@@ -109,7 +114,7 @@ func refusedName(data []byte) *NameError {
 // its tree, or when a parent of the commit has the same entry at the same path. So a commit on top of an old one that
 // has such an entry passes while it leaves the entry alone. reserve is called with the most bytes that the comparisons
 // hold, before the first one.
-func checkNames(ctx context.Context, objs []gitpack.Object, has func([]gitpack.SHA) ([]bool, error), reserve func(int64) error, read func(gitpack.SHA) (gitpack.Type, []byte, error)) error {
+func checkNames(ctx context.Context, objs []gitpack.Object, has func([]gitpack.SHA) ([]bool, error), reserve func(int64) error, read func(gitpack.SHA, func(int64) error) (gitpack.Type, []byte, error)) error {
 	var found []gitpack.SHA
 	for _, o := range objs {
 		if o.Type != gitpack.Tree {
@@ -230,7 +235,7 @@ func (c *nameCheck) object(sha gitpack.SHA, want gitpack.Type) ([]byte, error) {
 		if err := c.step(readNameSteps); err != nil {
 			return nil, err
 		}
-		t, data, err := c.read(sha)
+		t, data, err := c.read(sha, func(held int64) error { return c.step(heldSteps + int(held/heldStepBytes)) })
 		if errors.Is(err, ErrNotFound) {
 			return nil, nil
 		}

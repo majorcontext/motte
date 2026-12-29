@@ -1,15 +1,18 @@
 package land
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/linemerge"
 )
 
 // The limits of a Batch whose Options leave them zero.
@@ -57,6 +60,10 @@ const (
 	readSteps = 256
 	// nameBytes and mergeBytes are the bytes of names and of line merges that cost one step.
 	nameBytes, mergeBytes = 64, 16
+	// heldBytes are the bytes that a read holds for one step.
+	heldBytes = 256
+	// heldSteps are the steps of each time that a read holds other bytes, whatever their count.
+	heldSteps = 16
 	// dirsPerPath times the most changed paths is the most directories above the changed paths of a land.
 	dirsPerPath = 4
 	// maxPathBytes bounds the changed paths of a land together.
@@ -75,7 +82,8 @@ const (
 	changeBytes = 512
 )
 
-// Source reads stored objects. before gets the size of an object before the source reads it.
+// Source reads stored objects. before gets the bytes that the read holds, before each time that it holds others: once for
+// an object that is stored whole, and for a delta also its base and its parts. A call can be lower than an earlier one.
 type Source interface {
 	Get(ctx context.Context, sha gitpack.SHA, before func(size int64) error) (gitpack.Type, []byte, error)
 }
@@ -199,11 +207,37 @@ func (b *Batch) put(t gitpack.Type, data []byte) gitpack.SHA {
 
 func (b *Batch) get(ctx context.Context, sha gitpack.SHA) (gitpack.Type, []byte, error) {
 	if i, ok := b.byID[sha]; ok {
-		return b.objs[i].Type, b.objs[i].Data, nil
+		return b.objs[i].Type, b.objs[i].Data, b.step(len(b.objs[i].Data) / nameBytes)
 	}
-	return b.src.Get(ctx, sha, func(size int64) error {
-		return b.charge(size)
-	})
+	return b.read(ctx, sha, math.MaxInt64)
+}
+
+// read reads an object from the source. The bytes that the read holds cost steps each time that it holds others, so every
+// link of a chain of deltas counts, and their peak counts as memory. A read that would hold more than most ends with
+// linemerge.ErrTooLarge.
+func (b *Batch) read(ctx context.Context, sha gitpack.SHA, most int64) (gitpack.Type, []byte, error) {
+	var peak int64
+	keep := func(bytes int64) error {
+		more := max(bytes-peak, 0)
+		peak += more
+		return b.charge(more)
+	}
+	hold := func(bytes int64) error {
+		if bytes > most {
+			return linemerge.ErrTooLarge
+		}
+		if err := b.step(heldSteps + int(bytes/heldBytes)); err != nil {
+			return err
+		}
+		return keep(bytes)
+	}
+	t, data, err := b.src.Get(ctx, sha, hold)
+	if err == nil {
+		err = cmp.Or(b.step(len(data)/nameBytes), keep(int64(len(data))))
+	}
+	// The land keeps the object, and not what the read held beside it.
+	b.loaded += int64(len(data)) - peak
+	return t, data, err
 }
 
 // charge counts size bytes that the land holds and tells grow the total.

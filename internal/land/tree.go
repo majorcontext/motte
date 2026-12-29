@@ -85,7 +85,7 @@ func (b *Batch) entries(ctx context.Context, sha gitpack.SHA) ([]Entry, error) {
 	if t != gitpack.Tree {
 		return nil, Invalid(sha.String() + " is not a tree")
 	}
-	if err := b.step(readSteps + len(data)/nameBytes); err != nil {
+	if err := b.step(readSteps); err != nil {
 		return nil, err
 	}
 	es, err := parseTree(data)

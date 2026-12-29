@@ -82,6 +82,10 @@ func (b *Batch) mergeLeaf(ctx context.Context, cur Entry, had bool, ch *Change) 
 	return Entry{Name: cur.Name, Mode: cur.Mode, SHA: b.put(gitpack.Blob, merged)}, nil
 }
 
+// mergeHeld is the most that the read of a blob to merge holds: the blob, and for a delta its base and its parts, which
+// have about the size of the blob.
+const mergeHeld = 4 * linemerge.MaxBytes
+
 // mergeBlob reads a blob that is small enough to merge. The batch counts three times its size, for the working
 // memory of the merge.
 func (b *Batch) mergeBlob(ctx context.Context, sha gitpack.SHA) ([]byte, error) {
@@ -94,13 +98,14 @@ func (b *Batch) mergeBlob(ctx context.Context, sha gitpack.SHA) ([]byte, error) 
 	if err := b.step(readSteps); err != nil {
 		return nil, err
 	}
-	t, data, err := b.src.Get(ctx, sha, func(size int64) error {
-		if size > linemerge.MaxBytes {
-			return linemerge.ErrTooLarge
-		}
-		return b.charge(3 * size)
-	})
+	t, data, err := b.read(ctx, sha, mergeHeld)
 	if err != nil {
+		return nil, err
+	}
+	if len(data) > linemerge.MaxBytes {
+		return nil, linemerge.ErrTooLarge
+	}
+	if err := b.charge(2 * int64(len(data))); err != nil {
 		return nil, err
 	}
 	if t != gitpack.Blob {

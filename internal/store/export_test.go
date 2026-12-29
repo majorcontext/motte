@@ -160,6 +160,8 @@ func (s *Service) PutPackUnchecked(ctx context.Context, repo Repo, id string, id
 
 func SetTailLimits(s *Service, trigger, packs int) { s.tailMin, s.tailPacks = trigger, packs }
 
+func SetMaxPushBases(s *Service, n int64) { s.maxBases = n }
+
 func SetMaxTreeBytes(s *Service, n int64) { s.maxTreeBytes = n }
 func SmallPacks(s *Service, repo Repo) int {
 	n, _ := s.smallPacks(context.Background(), repo)

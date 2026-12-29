@@ -173,6 +173,7 @@ type Service struct {
 	mergePacks int
 	logger     *slog.Logger
 	names      gitpack.Names
+	maxBases   int64
 
 	budget *semaphore.Weighted
 	hist   *historyBuilds
@@ -430,7 +431,7 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
 	preCtx, preStop := context.WithCancel(context.Background())
 	loadCtx, loadStop := context.WithCancel(context.Background())
-	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, mcache: newManifestCache(maxManifestCacheBytes), clk: clock.Real(), logger: slog.Default(), names: gitpack.NewDetector, grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, runs: map[runKey]*blockRun{}, budget: semaphore.NewWeighted(MemoryBudget), hist: newHistoryBuilds(DefaultHistoryLimits), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), scache: newClockCache(maxStreamBlockBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, convertHigh: convertHigh, convertLow: convertLow, convertPart: convertPartBytes, warmChunk: defaultWarmChunk, warmMax: warmLayerBytes, warmSpan: warmSpanBlocks, runGap: runGapBlocks, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits, opSlots: semaphore.NewWeighted(opAnswers)}
+	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, mcache: newManifestCache(maxManifestCacheBytes), clk: clock.Real(), logger: slog.Default(), names: gitpack.NewDetector, maxBases: maxPushBases, grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, runs: map[runKey]*blockRun{}, budget: semaphore.NewWeighted(MemoryBudget), hist: newHistoryBuilds(DefaultHistoryLimits), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), scache: newClockCache(maxStreamBlockBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, convertHigh: convertHigh, convertLow: convertLow, convertPart: convertPartBytes, warmChunk: defaultWarmChunk, warmMax: warmLayerBytes, warmSpan: warmSpanBlocks, runGap: runGapBlocks, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits, opSlots: semaphore.NewWeighted(opAnswers)}
 	s.setReadBudget(DefaultReadBudget)
 	for _, o := range opts {
 		o(s)
@@ -706,6 +707,14 @@ func (s *Service) ReceivePack(ctx context.Context, repo Repo, pack []byte, held 
 	return s.receivePack(ctx, repo, pack, held, nil)
 }
 
+// maxPushBases bounds the bytes that the reads of the stored bases of one push hold, counted each time that a read holds
+// others, so every link of a chain of deltas counts. Each time counts pushBaseCost more, for the work that does not depend
+// on the size.
+const (
+	maxPushBases = 16 << 30
+	pushBaseCost = 2 << 10
+)
+
 func (s *Service) receivePack(ctx context.Context, repo Repo, pack []byte, held func(int64) error, check func(*view, []gitpack.Object) error) error {
 	whole := check != nil
 	v, err := s.view(ctx, repo)
@@ -723,7 +732,15 @@ func (s *Service) receivePack(ctx context.Context, repo Repo, pack []byte, held 
 		}
 		return held(last + size)
 	}
-	external := func(sha gitpack.SHA) (gitpack.Type, []byte, error) { return v.getSized(ctx, sha, more) }
+	var bases int64
+	external := func(sha gitpack.SHA) (gitpack.Type, []byte, error) {
+		return v.getBounded(ctx, sha, func(size int64) error {
+			if bases += size + pushBaseCost; bases > s.maxBases {
+				return ErrTooLarge
+			}
+			return more(size)
+		}, true)
+	}
 	objs, err := gitpack.UnpackHeld(ctx, pack, s.names, external, track)
 	switch {
 	case errors.Is(err, gitpack.ErrCorrupt), errors.Is(err, ErrNotFound):
@@ -746,7 +763,9 @@ func (s *Service) receivePack(ctx context.Context, repo Repo, pack []byte, held 
 			if err := checkCommits(objs, has); err != nil {
 				return err
 			}
-			return checkNames(ctx, objs, has, more, external)
+			return checkNames(ctx, objs, has, more, func(sha gitpack.SHA, held func(int64) error) (gitpack.Type, []byte, error) {
+				return v.getBounded(ctx, sha, func(size int64) error { return cmp.Or(held(size), more(size)) }, true)
+			})
 		}
 	}
 	if err := check(v, objs); err != nil {

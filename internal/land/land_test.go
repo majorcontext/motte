@@ -24,14 +24,20 @@ func (m mem) Get(_ context.Context, sha gitpack.SHA, _ func(int64) error) (gitpa
 	return o.Type, o.Data, nil
 }
 
-// ceiling is a source that reports the size of each object as the largest one.
-type ceiling struct{ mem }
+// deltas is a source whose reads go through links of a chain, each of which holds base bytes beside the object.
+type deltas struct {
+	mem
+	base  int64
+	links int
+}
 
-func (c ceiling) Get(ctx context.Context, sha gitpack.SHA, before func(int64) error) (gitpack.Type, []byte, error) {
-	if err := before(gitpack.MaxObjectBytes); err != nil {
-		return 0, nil, err
+func (d deltas) Get(ctx context.Context, sha gitpack.SHA, before func(int64) error) (gitpack.Type, []byte, error) {
+	for range d.links {
+		if err := before(d.base); err != nil {
+			return 0, nil, err
+		}
 	}
-	return c.mem.Get(ctx, sha, before)
+	return d.mem.Get(ctx, sha, before)
 }
 
 func (m mem) put(t gitpack.Type, data []byte) gitpack.SHA {
@@ -483,7 +489,7 @@ func TestALandCountsThePathsOfTheLog(t *testing.T) {
 	}
 }
 
-func TestALandOfManySmallTreesWhoseSourceReportsACeilingLands(t *testing.T) {
+func TestALandCountsWhatTheReadsOfDeltasHold(t *testing.T) {
 	t.Parallel()
 	m, files := mem{}, map[string]string{}
 	for i := range 300 {
@@ -498,9 +504,18 @@ func TestALandOfManySmallTreesWhoseSourceReportsACeilingLands(t *testing.T) {
 	}
 	head := m.commit(base, m.tree(files), "")
 	for name, on := range map[string]gitpack.SHA{"a fast-forward": base, "a rebase": tip} {
-		b := NewBatch(ceiling{m}, func(int64) error { return nil }, on, nil, Options{})
-		if _, err := b.Land(context.Background(), base, head, time.Unix(1, 0)); err != nil {
-			t.Errorf("%s of 300 directories: %v", name, err)
+		for _, c := range []struct {
+			base  int64
+			links int
+			want  error
+		}{{64 << 10, 1, nil}, {8 << 10, 100, nil}, {gitpack.MaxObjectBytes, 3, ErrTooLarge}, {1 << 20, 100, ErrTooLarge}, {8, 20000, ErrTooLarge}} {
+			b := NewBatch(deltas{m, c.base, c.links}, func(int64) error { return nil }, on, nil, Options{})
+			if _, err := b.Land(context.Background(), base, head, time.Unix(1, 0)); !errors.Is(err, c.want) {
+				t.Errorf("%s of 300 directories whose trees have %d links of %d bytes: %v, want %v", name, c.links, c.base, err, c.want)
+			}
+			if held := int64(b.bytes) + b.loaded; c.want == nil && held > 1<<20 {
+				t.Errorf("%s of 300 directories holds %d bytes at the end, want the objects without their bases", name, held)
+			}
 		}
 	}
 }

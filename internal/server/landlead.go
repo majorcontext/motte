@@ -269,7 +269,7 @@ func (r *reservation) growLand(retained int64) error {
 type landSource struct{ r *store.Reader }
 
 func (l landSource) Get(ctx context.Context, sha gitpack.SHA, before func(int64) error) (gitpack.Type, []byte, error) {
-	return l.r.GetSized(ctx, sha, before)
+	return l.r.GetCharged(ctx, sha, before)
 }
 
 func (s *Server) landBatch(ctx context.Context, key meta.LandKey, owner string, items []meta.LandItem) (err error) {
