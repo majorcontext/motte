@@ -18,3 +18,4 @@ nodeSelectorExpressions:
     values: [a, b]
 tolerations:
   - operator: Exists
+requireRebindGrant: true

@@ -28,6 +28,7 @@ fails 'takeover.colours needs' --set takeover.serve=true --set takeover.standalo
 fails 'takeover.colours needs' --set takeover.standaloneRegistrar=true --set takeover.registrarSidecar=false --set takeover.colours=true
 fails 'takeover.rollingUpdate was removed' --set takeover.rollingUpdate=true
 fails 'takeover.rollingUpdate was removed' -f ci/cases/colours.yaml --set takeover.rollingUpdate=false
+fails 'requireRebindGrant needs' --set requireRebindGrant=true
 fails 'extraEnv may not set MOTTE_POD_UID' --set 'extraEnv[0].name=MOTTE_POD_UID' --set 'extraEnv[0].value=x'
 fails 'stateDir may not be /, /run' --set takeover.serve=true --set stateDir=/run
 fails 'stateDir may not be /, /run' --set takeover.serve=true --set stateDir=/

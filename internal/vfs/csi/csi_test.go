@@ -19,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
@@ -26,10 +27,12 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/ctlhost"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/transport"
+	"go.majorcontext.com/motte/signing"
 	volattr "go.majorcontext.com/motte/volume"
 )
 
@@ -479,6 +482,49 @@ func TestRebindMovesTheEpochOfTheGrantsOfOneMount(t *testing.T) {
 	p.vols["v1"].lay.epoch.Raise(3)
 	if g := grant(); g != "3" {
 		t.Fatalf("grant epoch = %s after a rebind to 3", g)
+	}
+}
+
+func TestARebindNeedsAGrantForTheMountThatItMoves(t *testing.T) {
+	t.Parallel()
+	key, err := signing.Generate()
+	must(t, err)
+	now := time.Now().Unix()
+	good := grant.Claims{Scope: grant.ScopeRebind, WS: "b", Epoch: 3, Repo: "gh:o/r", PodUID: "abc-123", Exp: now + 60}
+	with := func(f func(*grant.Claims)) string {
+		c := good
+		f(&c)
+		tok, err := grant.Signer{Kid: "cp", Key: key}.Mint(c)
+		must(t, err)
+		return tok
+	}
+	verifier := &AttachConfig{Verifier: grant.NewVerifier(grant.Key{Kid: "cp", Public: key.Public(), Scopes: []grant.Scope{grant.ScopeRebind, grant.ScopeAttach}})}
+	for _, c := range []struct {
+		name    string
+		token   string
+		attach  *AttachConfig
+		require bool
+		ok      bool
+	}{
+		{"its grant", with(func(*grant.Claims) {}), verifier, true, true},
+		{"another workspace", with(func(c *grant.Claims) { c.WS = "c" }), verifier, false, false},
+		{"another epoch", with(func(c *grant.Claims) { c.Epoch = 4 }), verifier, false, false},
+		{"another repository", with(func(c *grant.Claims) { c.Repo = "gh:o/s" }), verifier, false, false},
+		{"another pod", with(func(c *grant.Claims) { c.PodUID = "abc-124" }), verifier, false, false},
+		{"an expired grant", with(func(c *grant.Claims) { c.Exp = now - 1 }), verifier, false, false},
+		{"an attach grant", with(func(c *grant.Claims) {
+			c.Scope, c.Commit, c.VolumeID, c.Name = grant.ScopeAttach, testCommit, "v1", "o/r"
+		}), verifier, false, false},
+		{"no grant", "", verifier, false, true},
+		{"no grant where one is needed", "", verifier, true, false},
+		{"a grant that no key can check", "mg1.x.y", nil, false, true},
+	} {
+		p, _, tgt := newPlugin(t)
+		p.Attach, p.RequireRebindGrant = c.attach, c.require
+		must(t, publishVol(p, "v1", "b", tgt, "ws"))
+		if err := p.vols["v1"].lay.host.Srv.AllowRebind(c.token, 3); (err == nil) != c.ok {
+			t.Errorf("%s: %v, want ok %v", c.name, err, c.ok)
+		}
 	}
 }
 

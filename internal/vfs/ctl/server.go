@@ -77,6 +77,9 @@ type Server struct {
 	MaxLine int
 	// Epoch is the claim epoch of the mount. Without it the daemon answers rebind with unknown_op.
 	Epoch *Epoch
+	// AllowRebind, when set, decides whether the mount may move to epoch with the grant of the request, which is empty
+	// when the request has none. An error refuses the rebind.
+	AllowRebind func(grant string, epoch uint64) error
 	// Layers packs workspace layers. Without it the daemon answers layerpack and layerstate with unknown_op. A running
 	// server takes its service from SetLayers.
 	Layers LayerPacker

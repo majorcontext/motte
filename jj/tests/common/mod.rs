@@ -84,6 +84,8 @@ pub struct State {
     pub reports: Vec<(String, String, i64)>,
     /// The claim epoch in force, which `rebind` raises.
     pub epoch: u64,
+    /// The grant of the last `rebind`.
+    pub rebind_grant: Option<String>,
     /// Every request of the stalled op waits for the release, not only the first.
     pub stall_every: bool,
     /// `whoami` closes the connection without an answer.
@@ -551,6 +553,7 @@ fn rebind(st: &mut State, rq: &Value) -> Answer {
         ));
     }
     st.epoch = epoch;
+    st.rebind_grant = rq["grant"].as_str().map(str::to_owned);
     Ok(json!({"epoch": epoch}))
 }
 

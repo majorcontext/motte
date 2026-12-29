@@ -47,7 +47,8 @@ func runCSI(ctx context.Context, args []string) error {
 	cacheBytes := fl.Int64("cache-bytes", 0, "size of the node blob cache above which the plugin evicts the least recently used segments and the oldest files; 0 evicts nothing")
 	api := fl.String("api", "", "store base URL")
 	keyFile := fl.String("grant-key-file", "", `file with the JSON {"kid","key"} of the key that signs node grants; key is a PKCS#8 PEM block of an ML-DSA-65 private key (from motte keygen)`)
-	attachKey := fl.String("attach-key-file", "", `file with the JSON {"kid","key"} of the public key that verifies attach grants; key is the standard base64 of a raw ML-DSA-65 public key. Without it the plugin refuses a repos volume`)
+	attachKey := fl.String("attach-key-file", "", `file with the JSON {"kid","key"} of the public key that verifies attach and rebind grants; key is the standard base64 of a raw ML-DSA-65 public key. Without it the plugin refuses a repos volume`)
+	rebindGrant := fl.Bool("require-rebind-grant", false, "refuse a rebind to a higher epoch without a rebind grant; needs -attach-key-file")
 	namespaces := fl.String("allowed-namespaces", "", "comma-separated namespaces whose pods may publish a volume; the plugin refuses every other pod")
 	uid := fl.Uint("uid", 1000, "owner of base files")
 	gid := fl.Uint("gid", 1000, "group of base files")
@@ -152,6 +153,10 @@ func runCSI(ctx context.Context, args []string) error {
 		Grant:   minter.Mint, AllowedNamespaces: allowed, Transport: &fuseoverlay.Transport{Bridge: *bridge, Intree: *intree}, Intree: *intree,
 		UID: uint32(*uid), GID: uint32(*gid), HTTP: &http.Client{Timeout: 2 * time.Minute}, Logger: logger, CacheBytes: *cacheBytes,
 	}
+	if *rebindGrant && *attachKey == "" {
+		return errors.New("-require-rebind-grant needs -attach-key-file")
+	}
+	p.RequireRebindGrant = *rebindGrant
 	if *attachKey != "" {
 		verifier, err := nodegrant.LoadAttachVerifier(*attachKey)
 		if err != nil {

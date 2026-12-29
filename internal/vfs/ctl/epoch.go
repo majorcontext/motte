@@ -73,6 +73,12 @@ func (s *Server) rebind(rq request) any {
 	if rq.Epoch == 0 {
 		return invalid("epoch must be 1 or more")
 	}
+	// The epoch in force never goes down, so a request at or below it moves nothing and needs no grant.
+	if s.AllowRebind != nil && rq.Epoch > s.Epoch.Load() {
+		if err := s.AllowRebind(rq.Grant, rq.Epoch); err != nil {
+			return newFailure(CodeForbidden, err.Error())
+		}
+	}
 	cur, r := s.Epoch.Rebind(rq.Epoch)
 	switch r {
 	case Held:

@@ -32,7 +32,7 @@ func TestVerify(t *testing.T) {
 	now := time.Unix(1000, 0)
 	privA, privB := mlKey(t), mlKey(t)
 	pubA, pubB := privA.Public(), privB.Public()
-	all := []Scope{ScopeNode, ScopeRead, ScopeWrite, ScopeImport, ScopeOperator, ScopeMerge, ScopeAttach}
+	all := []Scope{ScopeNode, ScopeRead, ScopeWrite, ScopeImport, ScopeOperator, ScopeMerge, ScopeAttach, ScopeRebind}
 	v := NewVerifier(
 		Key{Kid: "cp", Public: pubA, Scopes: all},
 		Key{Kid: "node", Public: pubB, Scopes: []Scope{ScopeNode}},
@@ -74,6 +74,9 @@ func TestVerify(t *testing.T) {
 		{"node grant at the largest expiry that wraps", mint(nodeKey, Claims{Scope: ScopeNode, WS: "w1", Epoch: 2, Repo: "n:a", Exp: 1000 + 9223372037}), false},
 		{"attach grant of 5 minutes", mint(cp, Claims{Scope: ScopeAttach, WS: "w1", Epoch: 2, Repo: "n:a", Commit: "c", PodUID: "p", VolumeID: "v", Name: "o/n", Exp: 1000 + 300}), true},
 		{"attach grant of 5 minutes and 1 second", mint(cp, Claims{Scope: ScopeAttach, WS: "w1", Epoch: 2, Repo: "n:a", Commit: "c", PodUID: "p", VolumeID: "v", Name: "o/n", Exp: 1000 + 301}), false},
+		{"rebind grant of 5 minutes", mint(cp, Claims{Scope: ScopeRebind, WS: "w1", Epoch: 2, Repo: "n:a", PodUID: "p", Exp: 1000 + 300}), true},
+		{"rebind grant of 5 minutes and 1 second", mint(cp, Claims{Scope: ScopeRebind, WS: "w1", Epoch: 2, Repo: "n:a", PodUID: "p", Exp: 1000 + 301}), false},
+		{"node key rebind scope", mint(nodeKey, Claims{Scope: ScopeRebind, WS: "w1", Epoch: 2, Repo: "n:a", PodUID: "p", Exp: 1060}), false},
 		{"expired", mint(cp, Claims{Scope: ScopeRead, Repo: "n:a", Exp: 1000}), false},
 		{"unknown kid", mint(Signer{Kid: "old", Key: privA}, node), false},
 		{"wrong key for kid", mint(Signer{Kid: "cp", Key: privB}, node), false},
@@ -95,7 +98,10 @@ func TestVerify(t *testing.T) {
 func TestMintRejectsIncompleteClaims(t *testing.T) {
 	t.Parallel()
 	priv := mlKey(t)
-	for _, c := range []Claims{{Scope: ScopeNode, Repo: "n:a"}, {Scope: ScopeRead}, {Scope: ScopeWrite}, {Scope: ScopeMerge}, {Scope: ScopeMerge, Repo: "n:a"}, {Scope: "x"}} {
+	for _, c := range []Claims{{Scope: ScopeNode, Repo: "n:a"}, {Scope: ScopeRead}, {Scope: ScopeWrite}, {Scope: ScopeMerge}, {Scope: ScopeMerge, Repo: "n:a"}, {Scope: "x"},
+		{Scope: ScopeRebind, Epoch: 1, Repo: "n:a", PodUID: "p"}, {Scope: ScopeRebind, WS: "w1", Repo: "n:a", PodUID: "p"},
+		{Scope: ScopeRebind, WS: "w1", Epoch: 1, PodUID: "p"}, {Scope: ScopeRebind, WS: "w1", Epoch: 1, Repo: "n:a"},
+		{Scope: ScopeRebind, WS: "w1", Epoch: 1, Repo: "n:a", PodUID: "p", VolumeID: "v"}} {
 		if _, err := (Signer{Kid: "k", Key: priv}).Mint(c); err == nil {
 			t.Errorf("Mint(%+v) accepted", c)
 		}

@@ -1,6 +1,7 @@
 {{- $ref := include "motte-vfsd.image" . -}}
 {{- $api := required "apiURL is required" .Values.apiURL -}}
 {{- if not .Values.allowedNamespaces }}{{ fail "allowedNamespaces is required: list the namespaces whose pods may publish a workspace volume" }}{{ end -}}
+{{- if and .Values.requireRebindGrant (not .Values.attachKeySecret.name) }}{{ fail "requireRebindGrant needs attachKeySecret.name: the plugin checks a rebind grant with that key" }}{{ end -}}
 {{- $plugins := printf "%s/plugins/%s" .Values.kubeletDir .Values.driverName -}}
 {{- $serve := .Values.takeover.serve -}}
 {{- $sidecar := .Values.takeover.registrarSidecar -}}
@@ -107,6 +108,9 @@ spec:
             {{- end }}
             {{- if .Values.attachKeySecret.name }}
             - --attach-key-file=/etc/motte-vfsd-attach/attach-key
+            {{- end }}
+            {{- if .Values.requireRebindGrant }}
+            - --require-rebind-grant
             {{- end }}
           env:
             - name: NODE_NAME

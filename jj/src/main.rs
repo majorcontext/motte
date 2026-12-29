@@ -51,6 +51,9 @@ enum MotteCommand {
     Rebind {
         #[arg(long)]
         epoch: u64,
+        /// A file with the rebind grant of the control plane, or - for standard input
+        #[arg(long, value_hint = clap::ValueHint::FilePath)]
+        grant_file: Option<std::path::PathBuf>,
     },
     /// Walk the whole mount, hash it like git, and compare with the working-copy commit's tree
     Verify,
@@ -112,18 +115,36 @@ async fn run_custom_command(
         MotteCommand::Fetch(args) => fetch::run(ui, helper, args).await,
         MotteCommand::Follow(args) => follow_cmd::follow(ui, helper, args).await,
         MotteCommand::Dirty => dirty(ui, helper),
-        MotteCommand::Rebind { epoch } => rebind(ui, helper, epoch),
+        MotteCommand::Rebind { epoch, grant_file } => {
+            rebind(ui, helper, epoch, grant_file.as_deref())
+        }
     }
 }
 
-fn rebind(ui: &mut Ui, helper: &CommandHelper, epoch: u64) -> Result<(), CommandError> {
+fn rebind(
+    ui: &mut Ui,
+    helper: &CommandHelper,
+    epoch: u64,
+    grant_file: Option<&std::path::Path>,
+) -> Result<(), CommandError> {
+    let grant = match grant_file {
+        None => None,
+        Some(p) if p.as_os_str() == "-" => Some(std::io::read_to_string(std::io::stdin())),
+        Some(p) => Some(std::fs::read_to_string(p)),
+    }
+    .transpose()
+    .map_err(|e| cmd_err(format!("cannot read the grant: {e}")))?
+    .map(|g| g.trim().to_owned());
+    if grant.as_deref() == Some("") {
+        return Err(cmd_err("the grant is empty"));
+    }
     let repo_path = helper
         .workspace_loader()
         .map(|l| l.repo_path().to_owned())
         .unwrap_or_default();
     let now = daemon(&repo_path)
         .map_err(cmd_err)?
-        .rebind(epoch)
+        .rebind(epoch, grant)
         .map_err(cmd_err)?;
     writeln!(ui.stdout(), "epoch={now}")?;
     Ok(())

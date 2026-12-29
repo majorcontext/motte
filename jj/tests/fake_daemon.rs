@@ -1001,9 +1001,30 @@ fn read_file_streams_a_blob_over_the_get_limit_and_checks_its_hash() {
 fn rebind_raises_the_epoch_and_a_lower_one_is_refused_as_claim_lost() {
     let d = FakeDaemon::full();
     let client = CtlClient::new(d.path());
-    assert_eq!(client.rebind(3).unwrap(), 3);
-    assert_eq!(client.rebind(3).unwrap(), 3);
-    assert!(client.rebind(2).unwrap_err().is(&Code::ClaimLost));
+    assert_eq!(client.rebind(3, None).unwrap(), 3);
+    assert_eq!(client.rebind(3, None).unwrap(), 3);
+    assert!(client.rebind(2, None).unwrap_err().is(&Code::ClaimLost));
+}
+
+#[test]
+fn rebind_sends_the_grant_of_a_file_without_its_line_end() {
+    let f = Fixture::new();
+    let ws = f.workspace(&[("a", "a\n")].into(), &[]);
+    let file = f.dir.path().join("grant");
+    std::fs::write(&file, "mg1.a.b\n").unwrap();
+    let path = file.to_str().unwrap();
+    f.jj(&ws.mount, &["motte", "rebind", "--epoch", "2"]);
+    assert_eq!(f.daemon.state.lock().unwrap().rebind_grant, None);
+    f.jj(
+        &ws.mount,
+        &["motte", "rebind", "--epoch", "3", "--grant-file", path],
+    );
+    std::fs::write(&file, "\n").unwrap();
+    let empty = ["motte", "rebind", "--epoch", "4", "--grant-file", path];
+    assert!(!f.jj_try(&ws.mount, &empty, &[]).0);
+    let state = f.daemon.state.lock().unwrap();
+    assert_eq!(state.rebind_grant.as_deref(), Some("mg1.a.b"));
+    assert_eq!(state.epoch, 3);
 }
 
 #[test]
@@ -1713,7 +1734,7 @@ fn a_rebind_through_a_client_ends_the_kept_objects_before_and_after_it() {
     let d = daemon_with("w1", &[(&id, b"kept")]);
     let c = on(&d, &command());
     c.get(&id).unwrap();
-    c.rebind(3).unwrap();
+    c.rebind(3, None).unwrap();
     c.get(&id).unwrap();
     assert_eq!(d.ops("get"), 2);
 }
@@ -1778,8 +1799,8 @@ fn an_error_of_a_request_ends_the_kept_objects_but_a_missing_object_and_an_unkno
     assert!(c.refs().is_err());
     c.get(&id).unwrap();
     assert_eq!(d.ops("get"), 3, "an internal error ended it");
-    c.rebind(5).unwrap();
-    assert!(c.rebind(4).unwrap_err().is(&Code::ClaimLost));
+    c.rebind(5, None).unwrap();
+    assert!(c.rebind(4, None).unwrap_err().is(&Code::ClaimLost));
     c.get(&id).unwrap();
     assert_eq!(d.ops("get"), 4);
 }

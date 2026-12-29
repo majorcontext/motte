@@ -26,12 +26,13 @@ const (
 	ScopeOperator Scope = "operator"
 	ScopeMerge    Scope = "merge"
 	ScopeAttach   Scope = "attach"
+	ScopeRebind   Scope = "rebind"
 )
 
-// Valid reports whether s is one of the seven scopes.
+// Valid reports whether s is one of the eight scopes.
 func (s Scope) Valid() bool {
 	switch s {
-	case ScopeNode, ScopeRead, ScopeWrite, ScopeImport, ScopeOperator, ScopeMerge, ScopeAttach:
+	case ScopeNode, ScopeRead, ScopeWrite, ScopeImport, ScopeOperator, ScopeMerge, ScopeAttach, ScopeRebind:
 		return true
 	}
 	return false
@@ -57,7 +58,7 @@ func MaxLife(s Scope) time.Duration {
 	switch s {
 	case ScopeNode:
 		return NodeLife
-	case ScopeAttach:
+	case ScopeAttach, ScopeRebind:
 		return AttachLife
 	}
 	return ShortLife
@@ -74,7 +75,8 @@ type Claims struct {
 	Owner   string `json:"owner,omitempty"`
 	Subject string `json:"subject,omitempty"`
 	// Commit, PodUID, VolumeID and Name belong to an attach grant: it lets one volume of one pod show the tree of
-	// Commit under Name. No other scope carries them.
+	// Commit under Name. A rebind grant carries PodUID: it lets the mount of WS in that pod sign for Epoch. No other
+	// scope carries them.
 	Commit   string `json:"commit,omitempty"`
 	PodUID   string `json:"pod_uid,omitempty"`
 	VolumeID string `json:"volume_id,omitempty"`
@@ -109,7 +111,7 @@ func (c Claims) valid() bool {
 	if c.Scope == ScopeMerge && len(c.Refs) == 0 {
 		return false
 	}
-	if c.Scope != ScopeAttach && (c.Commit != "" || c.PodUID != "" || c.VolumeID != "" || c.Name != "") {
+	if c.Scope != ScopeAttach && (c.Commit != "" || c.VolumeID != "" || c.Name != "" || c.PodUID != "" && c.Scope != ScopeRebind) {
 		return false
 	}
 	switch c.Scope {
@@ -119,6 +121,8 @@ func (c Claims) valid() bool {
 		return c.Repo != ""
 	case ScopeOperator:
 		return true
+	case ScopeRebind:
+		return c.WS != "" && c.Epoch != 0 && c.Repo != "" && c.PodUID != ""
 	case ScopeAttach:
 		return c.WS != "" && c.Epoch != 0 && c.Repo != "" && c.Commit != "" && c.PodUID != "" && c.VolumeID != "" && c.Name != ""
 	}
@@ -180,7 +184,7 @@ func tooLong(c Claims, now time.Time, importBound bool) bool {
 		return false
 	}
 	skew := Skew
-	if c.Scope == ScopeAttach {
+	if c.Scope == ScopeAttach || c.Scope == ScopeRebind {
 		skew = 0
 	}
 	return c.Exp-now.Unix() > int64((MaxLife(c.Scope)+skew)/time.Second)

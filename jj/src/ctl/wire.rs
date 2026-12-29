@@ -180,6 +180,8 @@ pub enum Request {
     },
     Rebind {
         epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<String>,
     },
     LayerPack {
         #[serde(default, skip_serializing_if = "Option::is_none")]

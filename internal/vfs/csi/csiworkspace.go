@@ -7,15 +7,20 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"golang.org/x/time/rate"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/ctlhost"
@@ -115,6 +120,19 @@ func (p *NodePlugin) assemble(ws transport.Workspace, ctlDir string, pub volattr
 	cache := store.NewCache(st, filepath.Join(p.StateDir, "cache"))
 	cache.Trees = store.SharedTrees
 	srv := &ctl.Server{Store: st, Cache: cache, Epoch: epoch, ID: pub.Workspace, Spans: p.Spans}
+	unchecked := &rate.Sometimes{Interval: time.Minute}
+	srv.AllowRebind = func(token string, to uint64) error {
+		if token == "" || p.Attach == nil {
+			if p.RequireRebindGrant {
+				return errRebindGrant
+			}
+			unchecked.Do(func() {
+				tel.Log().Warn("vfs.rebind.unchecked", append(tel.Corr.LogAttrs(), slog.Uint64("to", to), slog.Bool("grant", token != ""))...)
+			})
+			return nil
+		}
+		return p.checkRebind(ctlDir, pub, token, to)
+	}
 	st.OnRefusal(srv.ObserveRefusal)
 	h := &ctlhost.Host{Srv: srv, Cache: cache, Sock: filepath.Join(ctlDir, volattr.CtlSocket), Guard: p.ctlGuard(ctlDir), UID: int(p.UID), GID: int(p.GID), Tel: tel, Segments: true,
 		OnPrepare: func() error { return p.recordCtlDir(ws.StateDir, ctlDir) }}
@@ -123,6 +141,18 @@ func (p *NodePlugin) assemble(ws transport.Workspace, ctlDir string, pub volattr
 	}
 	ws.Cache, ws.Base, ws.LayerEnv, ws.Host = cache, base, pub.LayerEnv, h
 	return ws, h, epoch
+}
+
+var errRebindGrant = errors.New("the rebind needs a grant for this workspace, epoch, repository and pod")
+
+// checkRebind checks the grant of a rebind of the mount of pub to the epoch to. The control directory stands for the
+// pod: its name is a hash of the pod UID and the workspace, and a takeover keeps it, also from a plugin that kept no UID.
+func (p *NodePlugin) checkRebind(ctlDir string, pub volattr.Publication, token string, to uint64) error {
+	c, err := p.Attach.Verifier.Verify(token, clock.Or(p.Clock).Now())
+	if err != nil || c.Scope != grant.ScopeRebind || c.WS != pub.Workspace || c.Epoch != to || c.Repo != pub.Repo || p.ctlPath(c.PodUID, c.WS) != ctlDir {
+		return errRebindGrant
+	}
+	return nil
 }
 
 // histDir is the history directory of a repository. Its name is a hash, so that no repository name can name another path.

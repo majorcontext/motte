@@ -46,8 +46,8 @@ func Load(path string) (*Minter, error) {
 // Key returns the key id and the private key of the node. The plugin signs the attach requests with them.
 func (m *Minter) Key() (string, signing.Signer) { return m.signer.Kid, m.signer.Key }
 
-// LoadAttachVerifier reads the public key that verifies attach grants: JSON {"kid","key"}, where key is the standard
-// base64 of a raw ML-DSA-65 public key. The verifier accepts the scope attach from it and no other.
+// LoadAttachVerifier reads the public key that verifies attach and rebind grants: JSON {"kid","key"}, where key is the standard
+// base64 of a raw ML-DSA-65 public key. The verifier accepts these two scopes from it and no other.
 func LoadAttachVerifier(path string) (*grant.Verifier, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -61,7 +61,7 @@ func LoadAttachVerifier(path string) (*grant.Verifier, error) {
 	if err != nil {
 		return nil, fmt.Errorf("attach key file: kid %q: %w", k.Kid, err)
 	}
-	return grant.NewVerifier(grant.Key{Kid: k.Kid, Public: pub, Scopes: []grant.Scope{grant.ScopeAttach}}), nil
+	return grant.NewVerifier(grant.Key{Kid: k.Kid, Public: pub, Scopes: []grant.Scope{grant.ScopeAttach, grant.ScopeRebind}}), nil
 }
 
 // Mint returns a node grant for the workspace, epoch and repository of pub. It fails when the claims are incomplete.

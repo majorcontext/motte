@@ -26,6 +26,7 @@ const (
 	CodeInternal         Code = Code(api.CodeInternal)
 	CodeObjectTooLarge   Code = Code(api.CodeObjectTooLarge)
 	CodeClaimLost        Code = Code(api.CodeClaimLost)
+	CodeForbidden        Code = Code(api.CodeRepoForbidden)
 )
 
 type request struct {
@@ -53,6 +54,7 @@ type request struct {
 	Handle string `json:"handle"`
 
 	Epoch uint64 `json:"epoch"`
+	Grant string `json:"grant"`
 
 	Index *int   `json:"index"`
 	Key   string `json:"key"`

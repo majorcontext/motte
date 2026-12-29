@@ -87,6 +87,9 @@ type NodePlugin struct {
 	Intree bool
 	// Attach lets the plugin serve a repos volume. Nil refuses every repos volume.
 	Attach *AttachConfig
+	// RequireRebindGrant refuses a rebind to a higher epoch without a rebind grant that the verifier of Attach accepts.
+	// Without it the plugin checks a grant that comes, and logs a rebind that has none.
+	RequireRebindGrant bool
 	// Status, when set, gives the manifest of GetPluginInfo. Every process that reaches the endpoint can read it.
 	Status func() map[string]string
 	// BeforeReady, when set, runs in a takeover after the adoption and before READY.

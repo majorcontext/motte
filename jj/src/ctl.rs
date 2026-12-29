@@ -1629,13 +1629,14 @@ impl CtlClient {
     }
 
     /// Raises the claim epoch of the mount, which signs the node grants of the daemon, and returns
-    /// the epoch in force. The daemon refuses a lower epoch with `vcs_claim_lost`.
-    pub fn rebind(&self, epoch: u64) -> StoreResult<u64> {
+    /// the epoch in force. The daemon refuses a lower epoch with `vcs_claim_lost`, and a grant that
+    /// does not fit the mount and the epoch with `vcs_repo_forbidden`.
+    pub fn rebind(&self, epoch: u64, grant: Option<String>) -> StoreResult<u64> {
         let instance = self.instance();
         if let Some(i) = &instance {
             crate::keep::drop_instance(i);
         }
-        let answer = self.call_as::<wire::EpochReply>(&Request::Rebind { epoch });
+        let answer = self.call_as::<wire::EpochReply>(&Request::Rebind { epoch, grant });
         if let Some(i) = instance.or_else(|| self.instance()) {
             crate::keep::drop_instance(&i);
         }
