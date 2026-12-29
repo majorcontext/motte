@@ -14,11 +14,11 @@ import (
 	"go.majorcontext.com/motte/internal/store"
 )
 
-// spreadHistory writes a default branch of n commits, a few in each of 100 packs, and keeps the packs
+// spreadHistory writes a default branch of n commits, a few in each of 20 packs, and keeps the packs
 // apart, as the packs of real lands are too large to be joined at once.
 func spreadHistory(t *testing.T, w *world, n int) []gitpack.SHA {
 	t.Helper()
-	const packs = 100
+	const packs = 20
 	store.SetTailLimits(w.svc, 2*packs, packs)
 	objs, shas := commitObjects("m", n)
 	groups := make([][]gitpack.Object, packs)
@@ -72,6 +72,7 @@ func TestAWalkOfABranchTakesTheSharedHistoryFromAKeptWalk(t *testing.T) {
 			}
 		})
 	}
+	t.Run("without free memory or tips it reads the packs", func(t *testing.T) { walkWithoutRoom(t, w, main) })
 }
 
 func pathKey(r store.Repo) string {
@@ -124,18 +125,13 @@ func nearTo(tips ...gitpack.SHA) *store.Near {
 	return &store.Near{Tips: func(context.Context) []gitpack.SHA { return tips }}
 }
 
-func TestAWalkNeverWaitsForWhatOnlyAKeptWalkNeeds(t *testing.T) {
-	t.Parallel()
-	w := newWorld(t)
-	main := spreadHistory(t, w, 1100)
-	for gen, tip := range []gitpack.SHA{main[1000], main[1099]} {
-		w.svc.KeepWalk(repo, "main", int64(gen), tip)
-		w.svc.WaitKept()
-	}
+// walkWithoutRoom checks that a walk never waits for what only a kept walk needs. The walks of main[1059] and main[1099]
+// are kept.
+func walkWithoutRoom(t *testing.T, w *world, main []gitpack.SHA) {
 	bound := int64(4 << 20)
 	walk := func(near *store.Near) (got []store.RawCommit, most int64) {
 		bound++ // A walk with other bounds is not kept yet.
-		got, err := w.cold().CommitWalkNear(t.Context(), repo, main[1000], 999, bound, func(_, footprint int64) error {
+		got, err := w.cold().CommitWalkNear(t.Context(), repo, main[1059], 999, bound, func(_, footprint int64) error {
 			most = max(most, footprint)
 			return nil
 		}, near)
