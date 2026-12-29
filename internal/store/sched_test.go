@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/coder/quartz"
 
 	"go.majorcontext.com/motte/internal/bucket"
+	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/store"
 	"go.majorcontext.com/motte/meta"
 	"go.majorcontext.com/motte/meta/sqlite"
@@ -1145,5 +1147,42 @@ func TestCollectionKeepsTheRecordOfAnAbsentSearchFileForTheHold(t *testing.T) {
 	}
 	if got := keys(); len(got) != 0 {
 		t.Errorf("records after the hold: %v", got)
+	}
+}
+
+func TestMaintenanceSkipsItsWorkWhileRequestsHoldTheMemoryAndDoesItLater(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	landChain(t, w, 40)
+	release, err := w.svc.Reserve(t.Context(), store.MemoryBudget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := w.svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets())
+	if st := w.svc.MaintStats(); err != nil || res.Yielded || st.YieldMemory == 0 || st.CompactRuns != 0 {
+		t.Fatalf("with no memory free: %+v, %v, %+v; want steps skipped for memory", res, err, st)
+	}
+	release()
+	if _, err := w.svc.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err != nil || w.svc.MaintStats().CompactRuns == 0 {
+		t.Fatalf("with the memory free again: %v, %+v; want a compaction", err, w.svc.MaintStats())
+	}
+}
+
+func TestACompactionReadsFewerPacksAtOnceWhenLittleMemoryIsFree(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 8 {
+		data := make([]byte, 1<<20)
+		fillRandom(rng, data)
+		if _, err := w.svc.PutObjects(t.Context(), repo, []gitpack.Object{{Type: gitpack.Blob, Data: data}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.WaitForKeptWalks(w.svc)
+	// 62 MiB is the work of the split with one pack at once, and each further pack needs 2 MiB more.
+	low := store.New(w.spy, w.meta, store.WithClock(w.clock), store.WithGrace(grace), store.WithMemoryBudget(63<<20))
+	if _, err := low.MaintainWithin(t.Context(), repo, store.DefaultBudgets()); err != nil || low.MaintStats().CompactRuns == 0 {
+		t.Fatalf("with 63 MiB free: %v, %+v; want a compaction", err, low.MaintStats())
 	}
 }

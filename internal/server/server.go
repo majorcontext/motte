@@ -389,8 +389,8 @@ func (s *Server) registerCacheMetrics() {
 	for _, y := range []struct {
 		reason string
 		of     func(store.MaintStats) int64
-	}{{"time", func(m store.MaintStats) int64 { return m.YieldTime }}, {"pass", func(m store.MaintStats) int64 { return m.YieldPass }}, {"files", func(m store.MaintStats) int64 { return m.YieldFiles }}, {"prune", func(m store.MaintStats) int64 { return m.YieldPrune }}} {
-		s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "motte_maintenance_yields_total", Help: "Maintenance steps that stopped before their work ended, by the budget that was spent.", ConstLabels: prometheus.Labels{"reason": y.reason}}, func() float64 { return float64(y.of(s.objects.MaintStats())) }))
+	}{{"time", func(m store.MaintStats) int64 { return m.YieldTime }}, {"pass", func(m store.MaintStats) int64 { return m.YieldPass }}, {"files", func(m store.MaintStats) int64 { return m.YieldFiles }}, {"prune", func(m store.MaintStats) int64 { return m.YieldPrune }}, {"memory", func(m store.MaintStats) int64 { return m.YieldMemory }}} {
+		s.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "motte_maintenance_yields_total", Help: "Maintenance steps that stopped before their work ended, by the budget that was spent; memory counts the steps that found too little of it free.", ConstLabels: prometheus.Labels{"reason": y.reason}}, func() float64 { return float64(y.of(s.objects.MaintStats())) }))
 	}
 	for i, name := range store.StepNames {
 		l := prometheus.Labels{"step": name}

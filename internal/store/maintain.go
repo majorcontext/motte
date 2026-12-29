@@ -50,7 +50,7 @@ type maintStats struct {
 	deleted, failures, blocked                atomic.Int64
 	oldestDue                                 map[string]time.Duration
 	yieldTime, yieldPass, yieldFiles          yieldCounter
-	yieldPrune                                yieldCounter
+	yieldPrune, yieldMemory                   yieldCounter
 	stepNanos, stepRuns                       [maintSteps]atomic.Int64
 	manifestSwaps, manifestConflicts          [manifestSteps]atomic.Int64
 	tailAsync, tailInline                     atomic.Int64
@@ -69,7 +69,7 @@ type MaintStats struct {
 	MergeRuns, MergeObjects                   int64
 	Deleted, Failures, Blocked                int64
 	YieldTime, YieldPass, YieldFiles          int64
-	YieldPrune                                int64
+	YieldPrune, YieldMemory                   int64
 	StepNanos, StepRuns                       [maintSteps]int64
 	ManifestSwaps, ManifestConflicts          [manifestSteps]int64
 	TailMergesAsync, TailMergesInline         int64
@@ -84,7 +84,7 @@ func (s *Service) MaintStats() MaintStats {
 	st := &s.stats
 	out := MaintStats{
 		CompactRuns: st.compactRuns.Load(), CompactBytes: st.compactBytes.Load(), CompactObjects: st.compactObjects.Load(),
-		MergeRuns: st.mergeRuns.Load(), MergeObjects: st.mergeObjects.Load(), Deleted: st.deleted.Load(), Failures: st.failures.Load(), Blocked: st.blocked.Load(), YieldTime: st.yieldTime.n.Load(), YieldPass: st.yieldPass.n.Load(), YieldFiles: st.yieldFiles.n.Load(), YieldPrune: st.yieldPrune.n.Load(),
+		MergeRuns: st.mergeRuns.Load(), MergeObjects: st.mergeObjects.Load(), Deleted: st.deleted.Load(), Failures: st.failures.Load(), Blocked: st.blocked.Load(), YieldTime: st.yieldTime.n.Load(), YieldPass: st.yieldPass.n.Load(), YieldFiles: st.yieldFiles.n.Load(), YieldPrune: st.yieldPrune.n.Load(), YieldMemory: st.yieldMemory.n.Load(),
 	}
 	for i := range maintSteps {
 		out.StepNanos[i], out.StepRuns[i] = st.stepNanos[i].Load(), st.stepRuns[i].Load()
@@ -469,7 +469,7 @@ func (s *Service) mergeOnce(ctx context.Context, repo Repo, maxObjects int, try 
 	ctx, end := StartRootSpan(ctx, "vcs.maintain.merge", attribute.Int("layers", len(run)), attribute.String("class", run[0].Class), attribute.Bool("tail", try))
 	var did opCount
 	err = s.mergeRun(ctx, repo, run, try, &did)
-	end(err, attribute.Int64("objects", did.objects))
+	did.end(end, err, attribute.Int64("objects", did.objects))
 	if errors.Is(err, errStale) {
 		return records, false, nil
 	}
@@ -514,7 +514,7 @@ func (s *Service) compactWithin(ctx context.Context, repo Repo, format packForma
 	ctx, end := StartRootSpan(ctx, "vcs.maintain.compact", attribute.Int("layers", len(run)), attribute.String("class", run[0].Class))
 	var did opCount
 	err = s.compactRun(ctx, repo, run, conc, &did)
-	end(err, attribute.Int64("bytes_written", did.bytes), attribute.Int64("objects", did.objects))
+	did.end(end, err, attribute.Int64("bytes_written", did.bytes), attribute.Int64("objects", did.objects))
 	if errors.Is(err, errStale) {
 		return false, nil
 	}
@@ -553,8 +553,45 @@ func (s *Service) replace(ctx context.Context, repo Repo, old []midx.Entry, add 
 
 var errStale = errors.New("store: the layers changed under a merge")
 
-// opCount is what one maintenance run did, for its span.
-type opCount struct{ bytes, objects int64 }
+var errNoMemory = errors.New("store: no free memory for a maintenance step")
+
+// opCount is what one maintenance run did, for its span. reserved is the memory that it held, or that it asked for in
+// vain when it was skipped.
+type opCount struct {
+	bytes, objects, reserved int64
+	skipped                  bool
+}
+
+// end ends the span of the run. A run that found no free memory is no error: a later pass does it.
+func (c *opCount) end(end func(error, ...attribute.KeyValue), err error, attrs ...attribute.KeyValue) {
+	if errors.Is(err, errNoMemory) {
+		c.skipped, err = true, nil
+	}
+	end(err, append(attrs, attribute.Int64("reserved_bytes", c.reserved), attribute.Bool("skipped", c.skipped))...)
+}
+
+// spare takes bytes of MemoryBudget for work that no request waits on, or fails at once with errNoMemory. Such work
+// never waits: the budget serves its waiters in order, so a large reservation at the head of the line would hold up
+// every request behind it, also the small ones that fit.
+func (s *Service) spare(bytes int64) (release func(), err error) {
+	release, ok := s.TryReserve(bytes)
+	if !ok {
+		s.stats.yieldMemory.n.Add(1)
+		return nil, errNoMemory
+	}
+	return release, nil
+}
+
+// spareFor is spare for a step that has no span yet: a skip gets a span with the name step.
+func (s *Service) spareFor(ctx context.Context, step string, bytes int64) (func(), error) {
+	release, err := s.spare(bytes)
+	if err != nil {
+		_, end := StartRootSpan(ctx, step)
+		did := opCount{reserved: bytes}
+		did.end(end, err)
+	}
+	return release, err
+}
 
 func (s *Service) mergeRun(ctx context.Context, repo Repo, layers []midx.Entry, try bool, did *opCount) error {
 	prefix, err := repoPrefix(repo)
@@ -566,12 +603,14 @@ func (s *Service) mergeRun(ctx context.Context, repo Repo, layers []midx.Entry, 
 		return err
 	}
 	need, inputSizes := mergeNeed(layers, r.objects())
+	did.reserved = need
 	var release func()
 	if try {
 		if release = s.tryReserveInline(need); release == nil {
+			did.skipped = true
 			return nil
 		}
-	} else if release, err = s.Reserve(ctx, need); err != nil {
+	} else if release, err = s.spare(need); err != nil {
 		return err
 	}
 	defer release()
@@ -712,6 +751,18 @@ type packOut struct {
 	graph []midx.Commit
 }
 
+// packsAtOnce is the most bytes that conc packs in a row hold, which is what prefetchPacks holds.
+func packsAtOnce(packs []midx.Pack, conc int) (most int64) {
+	var sum int64
+	for i, p := range packs {
+		if sum += p.Bytes; i >= conc {
+			sum -= packs[i-conc].Bytes
+		}
+		most = max(most, sum)
+	}
+	return most
+}
+
 func (s *Service) compactRun(ctx context.Context, repo Repo, layers []midx.Entry, conc int, did *opCount) error {
 	prefix, err := repoPrefix(repo)
 	if err != nil {
@@ -725,21 +776,27 @@ func (s *Service) compactRun(ctx context.Context, repo Repo, layers []midx.Entry
 	if total > CompactMaxBytes {
 		return fmt.Errorf("store: compaction of %d bytes is over the limit", total)
 	}
-	var biggest int64
-	for _, p := range r.packs {
-		biggest = max(biggest, p.Bytes)
-	}
 	recs := int64(midx.RecordSize) * int64(r.objects())
-	need := total + 2*biggest*int64(max(conc, 1)) + recs + max(2*recs, iterBytes(len(layers), r.objects())) + 2*sizeBytes*int64(r.objects()) + 4<<20 + 3*graphBytes(layers)
+	fixed := total + recs + max(2*recs, iterBytes(len(layers), r.objects())) + 2*sizeBytes*int64(r.objects()) + 4<<20 + 3*graphBytes(layers)
 	class := layers[0].Class
-	splitNeed := need + 2*total + splitEntryBytes*int64(r.objects()) + 2*gitpack.MaxObjectBytes
-	split := class != midx.ClassBlob && splitNeed <= MemoryBudget/2
-	if split {
-		need = splitNeed
-	}
-	release, err := s.Reserve(ctx, need)
-	if err != nil {
-		return err
+	splitMore := 2*total + splitEntryBytes*int64(r.objects()) + 2*gitpack.MaxObjectBytes
+	var release func()
+	var split bool
+	// Fewer packs read at once need less memory, so a compaction still runs while requests hold a large part of it.
+	for conc = max(conc, 1); ; conc /= 2 {
+		need := fixed + 2*packsAtOnce(r.packs, conc)
+		if split = class != midx.ClassBlob && need+splitMore <= MemoryBudget/2; split {
+			need += splitMore
+		}
+		did.reserved = need
+		var ok bool
+		if release, ok = s.TryReserve(need); ok {
+			break
+		}
+		if conc == 1 {
+			s.stats.yieldMemory.n.Add(1)
+			return errNoMemory
+		}
 	}
 	defer release()
 	var outs []packOut

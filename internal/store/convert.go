@@ -122,15 +122,15 @@ func (s *Service) convertNative(ctx context.Context, repo Repo, bud Budget) (boo
 			return false, err
 		}
 	}
-	release, ok := s.TryReserve(convertCharge(scans, s.convertPart))
-	if !ok {
-		return false, nil
+	did := opCount{reserved: convertCharge(scans, s.convertPart)}
+	release, err := s.spareFor(ctx, "vcs.maintain.convert", did.reserved)
+	if err != nil {
+		return false, err
 	}
 	defer release()
 	ctx, end := StartRootSpan(ctx, "vcs.maintain.convert", attribute.Int("layers", len(run)))
-	var did opCount
 	err = s.buildConvert(ctx, repo, v, run, &did)
-	end(err, attribute.Int64("bytes_written", did.bytes), attribute.Int64("objects", did.objects))
+	did.end(end, err, attribute.Int64("bytes_written", did.bytes), attribute.Int64("objects", did.objects))
 	if errors.Is(err, errStale) {
 		return false, nil
 	}
@@ -138,7 +138,7 @@ func (s *Service) convertNative(ctx context.Context, repo Repo, bud Budget) (boo
 }
 
 func (s *Service) scanConvert(ctx context.Context, v *view, i int) (convertScan, error) {
-	release, err := s.Reserve(ctx, nativeScanBytes)
+	release, err := s.spareFor(ctx, "vcs.maintain.convert", nativeScanBytes)
 	if err != nil {
 		return convertScan{}, err
 	}

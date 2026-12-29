@@ -74,7 +74,7 @@ func (s *Service) compactNative(ctx context.Context, repo Repo, bud Budget) (boo
 		ctx, end := StartRootSpan(ctx, "vcs.maintain.compact", attribute.Int("layers", len(run)), attribute.String("class", midx.ClassNative))
 		var did opCount
 		err = s.buildNative(ctx, repo, v, run, sc, &did)
-		end(err, attribute.Int64("bytes_written", did.bytes), attribute.Int64("objects", did.objects))
+		did.end(end, err, attribute.Int64("bytes_written", did.bytes), attribute.Int64("objects", did.objects))
 		if errors.Is(err, errStale) {
 			return false, nil
 		}
@@ -83,7 +83,7 @@ func (s *Service) compactNative(ctx context.Context, repo Repo, bud Budget) (boo
 }
 
 func (s *Service) scanNative(ctx context.Context, v *view, run []int) (nativeScan, error) {
-	release, err := s.Reserve(ctx, nativeScanBytes)
+	release, err := s.spareFor(ctx, "vcs.maintain.compact", nativeScanBytes)
 	if err != nil {
 		return nativeScan{}, err
 	}
@@ -145,7 +145,8 @@ func (s *Service) nativeDamage(v *view, i int, err error) error {
 }
 
 func (s *Service) buildNative(ctx context.Context, repo Repo, v *view, run []int, sc nativeScan, did *opCount) error {
-	release, err := s.Reserve(ctx, sc.charge())
+	did.reserved = sc.charge()
+	release, err := s.spare(did.reserved)
 	if err != nil {
 		return err
 	}

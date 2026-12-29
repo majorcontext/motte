@@ -261,6 +261,8 @@ func (s *Service) MaintainWithin(ctx context.Context, repo Repo, b Budgets) (Res
 			return err
 		})
 		switch {
+		case errors.Is(err, errNoMemory):
+			return false, false, nil
 		case err == nil:
 			if did {
 				s.shrinkDone(repo, name, full, run)

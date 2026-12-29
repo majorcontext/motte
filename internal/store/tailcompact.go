@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -56,6 +57,9 @@ func (s *Service) compactTail(ctx context.Context, repo Repo) bool {
 			did, err = s.compactBounded(cctx, repo, formatGit, tailMaxBytes, s.tailPacks)
 			return err
 		})
+		if errors.Is(err, errNoMemory) {
+			did, err = false, nil
+		}
 		end(err, attribute.Bool("compacted", did), attribute.Float64("lock_ms", float64(held)/1e6))
 		if err != nil {
 			if ctx.Err() == nil {
