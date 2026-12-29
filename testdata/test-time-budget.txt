@@ -241,7 +241,8 @@ count e2e/macos processes 16
 # The test of the push to a home adds four servers, two motte servers and the proxy before each, and 19 processes: one daemon and 18 runs of jj.
 # The tests of the plugin pods add one control plane for each case.
 # The unpublish of a repos volume that another namespace holds runs once for each FUSE server, each with a control plane.
-count e2e/linux servers 27
+# The test of the fetch from a git origin adds one server.
+count e2e/linux servers 28
 # The test of the published volume adds one server, the control plane of its plugins, and five processes: the holder of the node namespace, three plugins and the workload. The compat run counted 58 processes; the limit leaves the margin of three that the limit had.
 # The plugin tests add five processes: three plugins in one test and two in the other. The CSI cases add the plugins of the held cases, the third starters, the registrars and the clone and the builds of the registrar, motte-vfsd with the tag e2ehook and go: the compat run counted 53.
 # The test of the registrar move adds six: two plugins, the registrar of the old pod twice, the one of the way back, and the standalone one.
