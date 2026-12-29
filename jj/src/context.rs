@@ -237,6 +237,7 @@ pub struct Observed {
 pub struct CommandContext {
     pub(crate) deferred: Mutex<BTreeMap<PathBuf, Batch>>,
     pub(crate) flushing: Mutex<()>,
+    pub(crate) uploads: crate::uploads::Uploads,
     pub(crate) background: Mutex<Background>,
     pub(crate) background_idle: Condvar,
     pub(crate) last_opheads: Mutex<OpHeads>,

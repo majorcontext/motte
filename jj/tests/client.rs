@@ -348,6 +348,81 @@ fn an_object_that_a_flush_is_sending_stays_readable() {
     flushing.join().unwrap();
 }
 
+/// Catches a large object that makes the command wait for its upload, a read of one that finds
+/// nothing while it goes up, and a flush that ends before it is stored.
+#[test]
+fn large_objects_go_up_at_the_same_time_and_a_flush_waits_for_them() {
+    let d = FakeDaemon::full();
+    let release = |d: &FakeDaemon| d.state.lock().unwrap().stall = None;
+    d.state.lock().unwrap().stall = Some("put".into());
+    d.state.lock().unwrap().stall_every = true;
+    let c = std::sync::Arc::new(CtlClient::new(d.path()));
+    let large = |byte: u8| vec![byte; 5 << 20];
+    let writer = {
+        let c = c.clone();
+        std::thread::spawn(move || [1, 2].map(|b| c.put_deferred(Kind::Blob, &large(b)).unwrap()))
+    };
+    let together = d.wait_for_op("put", 2, std::time::Duration::from_secs(20));
+    if !together {
+        release(&d);
+    }
+    assert!(together, "the second object waited for the first");
+    let ids = writer.join().unwrap();
+    assert_eq!(c.get(&ids[0]).unwrap().1, large(1));
+    let flushing = {
+        let c = c.clone();
+        std::thread::spawn(move || c.flush_deferred().unwrap())
+    };
+    assert!(!flushing.is_finished());
+    release(&d);
+    flushing.join().unwrap();
+    let st = d.state.lock().unwrap();
+    assert!(
+        ids.iter()
+            .all(|id| st.objects.contains_key(&id.to_string()))
+    );
+}
+
+/// Catches a commit that the store holds before a blob of it, which a command that is killed
+/// between the two would leave behind.
+#[test]
+fn a_commit_goes_up_after_the_large_objects_before_it() {
+    let (small, large) = (b"names the blob".to_vec(), vec![3; 5 << 20]);
+    for commit in [small, large] {
+        let d = FakeDaemon::full();
+        d.state.lock().unwrap().stall = Some("put".into());
+        let c = std::sync::Arc::new(CtlClient::new(d.path()));
+        c.put_deferred(Kind::Blob, &vec![1; 5 << 20]).unwrap();
+        let writer = {
+            let c = c.clone();
+            std::thread::spawn(move || {
+                c.put_deferred(Kind::Commit, &commit).unwrap();
+                c.put_deferred(Kind::Blob, &vec![2; 4 << 20]).unwrap();
+            })
+        };
+        let early =
+            d.wait_for_op("putbatch", 1, std::time::Duration::from_millis(200)) || d.ops("put") > 1;
+        d.state.lock().unwrap().stall = None;
+        writer.join().unwrap();
+        assert!(!early, "the commit did not wait for the blob");
+        c.flush_deferred().unwrap();
+    }
+}
+
+/// Catches a command that goes on to write an operation after the upload of a large object failed:
+/// the object is gone, so each later flush of the command must fail too.
+#[test]
+fn a_failed_upload_of_a_large_object_fails_every_later_flush() {
+    let d = FakeDaemon::full();
+    let refuse = ("put".to_owned(), "internal".to_owned());
+    d.state.lock().unwrap().failing.extend([refuse]);
+    let c = CtlClient::new(d.path());
+    let _ = c.put_deferred(Kind::Blob, &vec![1; 5 << 20]);
+    assert!(c.flush_deferred().is_err());
+    d.state.lock().unwrap().failing.clear();
+    assert!(c.flush_deferred().is_err());
+}
+
 /// Catches a wait for the flushes that forgets a flush when a caller gives up waiting: the end of
 /// the command must still wait for it, and a flush that failed must fail that wait.
 #[test]

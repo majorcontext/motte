@@ -146,6 +146,113 @@ fn a_flush_that_outlives_its_wait_marks_the_command_and_keeps_its_step() {
     );
 }
 
+/// Catches a command that never ends, and keeps a resident server, because an upload has no answer.
+#[test]
+fn a_command_ends_and_fails_while_the_upload_of_a_large_object_hangs() {
+    let d = FakeDaemon::full();
+    d.state.lock().unwrap().stall = Some("put".into());
+    let (ctx, _guard) = context::begin();
+    let c = CtlClient::new(d.path());
+    c.put_deferred(Kind::Blob, &vec![1; 5 << 20]).unwrap();
+    assert!(ctx.finish().is_err());
+    assert!(ctx.abandoned.load(Ordering::SeqCst));
+    d.state.lock().unwrap().stall = None;
+}
+
+/// Catches an upload without an answer that hides why another one failed: the command would report
+/// a timeout and not the lost claim.
+#[test]
+fn an_upload_that_hangs_does_not_hide_the_failure_of_another() {
+    let (lost, hung) = (FakeDaemon::full(), FakeDaemon::full());
+    let refuse = ("put".to_owned(), "vcs_claim_lost".to_owned());
+    lost.state.lock().unwrap().failing.extend([refuse]);
+    hung.state.lock().unwrap().stall = Some("put".into());
+    let (ctx, _guard) = context::begin();
+    for d in [&lost, &hung] {
+        let c = CtlClient::new(d.path());
+        c.put_deferred(Kind::Blob, &vec![1; 5 << 20]).unwrap();
+    }
+    let failed = ctx.finish().unwrap_err().to_string();
+    assert!(failed.contains("set to fail"), "{failed}");
+    assert!(ctx.abandoned.load(Ordering::SeqCst));
+    hung.state.lock().unwrap().stall = None;
+}
+
+/// Catches an upload without an answer that hides why a flush in the background failed.
+#[test]
+fn an_upload_that_hangs_does_not_hide_the_failure_of_a_flush() {
+    let d = FakeDaemon::full();
+    let refuse = ("putbatch".to_owned(), "vcs_claim_lost".to_owned());
+    d.state.lock().unwrap().failing.extend([refuse]);
+    d.state.lock().unwrap().stall = Some("put".into());
+    let (ctx, _guard) = context::begin();
+    let c = CtlClient::new(d.path());
+    c.put_deferred(Kind::Blob, b"in flight").unwrap();
+    motte_jj::ctl::flush_in_background(&ctx, d.path().to_owned());
+    while d.ops("putbatch") == 0 {
+        std::thread::yield_now();
+    }
+    c.put_deferred(Kind::Blob, &vec![1; 5 << 20]).unwrap();
+    let failed = ctx.finish().unwrap_err().to_string();
+    assert!(failed.contains("set to fail"), "{failed}");
+    assert!(ctx.abandoned.load(Ordering::SeqCst));
+    d.state.lock().unwrap().stall = None;
+}
+
+/// Catches a failed upload that hides a flush which still runs: a resident server would go on with
+/// the thread of the ended command.
+#[test]
+fn a_failed_upload_does_not_hide_a_flush_that_outlives_the_command() {
+    let d = FakeDaemon::full();
+    d.state.lock().unwrap().stall = Some("putbatch".into());
+    let refuse = ("put".to_owned(), "internal".to_owned());
+    d.state.lock().unwrap().failing.extend([refuse]);
+    let (ctx, _guard) = context::begin();
+    let c = CtlClient::new(d.path());
+    c.put_deferred(Kind::Blob, b"in flight").unwrap();
+    motte_jj::ctl::flush_in_background(&ctx, d.path().to_owned());
+    while d.ops("putbatch") == 0 {
+        std::thread::yield_now();
+    }
+    c.put_deferred(Kind::Blob, &vec![1; 5 << 20]).unwrap();
+    assert!(ctx.finish().is_err());
+    assert!(ctx.abandoned.load(Ordering::SeqCst));
+    d.state.lock().unwrap().stall = None;
+}
+
+/// Catches a flush that looks at the uploads before it has its turn: a step that was registered
+/// after a large object, such as the save of the stamps, would run while the object goes up.
+#[test]
+fn a_flush_that_waited_for_its_turn_runs_no_step_before_the_upload_that_the_step_follows() {
+    use std::time::Duration;
+    let d = FakeDaemon::full();
+    d.state.lock().unwrap().hold_putbatch = true;
+    d.state.lock().unwrap().stall = Some("put".into());
+    let (_ctx, _guard) = context::begin();
+    let c = Arc::new(CtlClient::new(d.path()));
+    c.put_deferred(Kind::Blob, b"first").unwrap();
+    let flush = || {
+        let c = c.clone();
+        std::thread::spawn(move || c.flush_deferred().unwrap())
+    };
+    let first = flush();
+    while d.ops("putbatch") == 0 {
+        std::thread::yield_now();
+    }
+    let second = flush();
+    std::thread::sleep(Duration::from_millis(50));
+    c.put_deferred(Kind::Blob, &vec![1; 5 << 20]).unwrap();
+    let (ran, seen) = std::sync::mpsc::channel();
+    c.after_flush(move || ran.send(()).unwrap()).unwrap();
+    d.state.lock().unwrap().hold_putbatch = false;
+    first.join().unwrap();
+    let early = seen.recv_timeout(Duration::from_millis(200)).is_ok();
+    d.state.lock().unwrap().stall = None;
+    second.join().unwrap();
+    assert!(!early, "the step ran before the object was stored");
+    seen.recv().unwrap();
+}
+
 #[test]
 fn the_socket_of_a_context_resolves_on_a_thread_that_has_none() {
     let dir = tempfile::tempdir().unwrap();

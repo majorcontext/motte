@@ -12,4 +12,5 @@ pub mod spool;
 pub mod stores;
 pub mod trace;
 pub mod trace_export;
+mod uploads;
 pub mod wc;

@@ -380,7 +380,7 @@ pub trait ObjectStore: Send + Sync + Debug {
 /// holds the objects it was registered after, whichever thread buffers more objects meanwhile. A
 /// failed send puts the objects and the steps back. One flush at a time for the command: a flush
 /// that finds nothing to send must not run a step while another flush still uploads its objects.
-type Held = Vec<(gix::ObjectId, Kind, Vec<u8>)>;
+pub(crate) type Held = Vec<(gix::ObjectId, Kind, Vec<u8>)>;
 type Step = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
@@ -417,6 +417,12 @@ pub fn flush_in_background(ctx: &Arc<crate::context::CommandContext>, path: Path
     }));
 }
 
+fn unfinished(ctx: &crate::context::CommandContext) -> StoreError {
+    ctx.abandoned
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    StoreError::Local("the object flush did not finish in time".into())
+}
+
 /// Waits at most `timeout` until no flush that `flush_in_background` started is running, and
 /// returns the first failure of those since the last call. A flush that is still running stays
 /// visible to every later caller.
@@ -429,11 +435,8 @@ pub fn join_background(
     while state.pending > 0 {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
-            ctx.abandoned
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            return Err(StoreError::Local(
-                "the object flush did not finish in time".into(),
-            ));
+            let late = unfinished(ctx);
+            return Err(state.failed.take().unwrap_or(late));
         }
         state = ctx.background_idle.wait_timeout(state, left).unwrap().0;
     }
@@ -452,14 +455,22 @@ const END_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Sends what every socket still defers. A command runs it when it ends, so that no object that it
 /// wrote is lost with the command when it wrote no operation, which is what sends them otherwise.
-/// A failure to send is a warning, because the command has already reported its outcome.
+/// A failure to send is a warning, because the command has already reported its outcome. That last
+/// send has no time limit. An operation can name its objects only when no flush in the background
+/// ran before the write of the operation (see `stores::flush_objects`).
 ///
+/// `END_WAIT` bounds the wait for what the command started before its end.
 /// The failure of a flush that ran in the background fails the command, because it wrote an
 /// operation whose objects the daemon may lack; the caller discards the operations that no swap
 /// stored. A flush that is still running after `END_WAIT` holds the one flush lock, so no flush
 /// of the end runs then.
 pub fn flush_all_deferred(ctx: &Arc<crate::context::CommandContext>) -> StoreResult<()> {
-    join_background(ctx, END_WAIT)?;
+    let deadline = std::time::Instant::now() + END_WAIT;
+    let (idle, uploaded) = ctx.uploads.drain(END_WAIT);
+    let ended = if idle { Ok(()) } else { Err(unfinished(ctx)) };
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let flushed = join_background(ctx, left);
+    uploaded.and(flushed).and(ended)?;
     let paths: Vec<PathBuf> = ctx.deferred.lock().unwrap().keys().cloned().collect();
     for path in paths {
         if let Err(e) = CtlClient::new_in(ctx.clone(), &path).flush_deferred() {
@@ -469,7 +480,7 @@ pub fn flush_all_deferred(ctx: &Arc<crate::context::CommandContext>) -> StoreRes
     Ok(())
 }
 
-/// The most bytes and objects that one socket defers; past it an object goes to the daemon now.
+/// The most bytes and objects that one socket defers; past it they start to go up (see `uploads`).
 const DEFER_BYTES: usize = 4 << 20;
 const DEFER_OBJECTS: usize = 1024;
 
@@ -666,7 +677,7 @@ pub struct CtlClient {
     path: PathBuf,
     ctx: Arc<crate::context::CommandContext>,
     idle: Mutex<Vec<Conn>>,
-    known: Mutex<HashSet<gix::ObjectId>>,
+    known: Arc<Mutex<HashSet<gix::ObjectId>>>,
     no_batch: AtomicBool,
     has_sent: std::sync::atomic::AtomicUsize,
     read_timeout: Option<std::time::Duration>,
@@ -804,7 +815,7 @@ impl CtlClient {
             path,
             ctx,
             idle: Mutex::new(Vec::new()),
-            known: Mutex::new(HashSet::new()),
+            known: Arc::default(),
             no_batch: AtomicBool::new(false),
             has_sent: std::sync::atomic::AtomicUsize::new(0),
             read_timeout: None,
@@ -1451,6 +1462,19 @@ impl CtlClient {
         Ok((reply.generation, reply.heads))
     }
 
+    fn send_group(&self, group: &Held) -> StoreResult<()> {
+        match group.as_slice() {
+            [] => return Ok(()),
+            [(_, kind, data)] if data.len() > DEFER_BYTES => {
+                return self.put(*kind, data).map(|_| ());
+            }
+            _ => {}
+        }
+        let objects: Vec<(Kind, &[u8])> =
+            group.iter().map(|(_, k, d)| (*k, d.as_slice())).collect();
+        self.put_many(&objects).map(|_| ())
+    }
+
     /// Runs `step` once the batch that holds every object deferred so far is stored; a failed send
     /// runs nothing and keeps the step for the next flush.
     pub fn after_flush(&self, step: impl FnOnce() + Send + 'static) -> StoreResult<()> {
@@ -1479,7 +1503,9 @@ impl CtlClient {
             batch.sending = Some(held.clone());
             (held, std::mem::take(&mut batch.steps))
         };
-        let sent = self.send_small(id, expect, heads, ops, &held);
+        // The uploads that started before the batch was taken; its commit and its steps need them.
+        let uploaded = self.ctx.uploads.settle();
+        let sent = uploaded.and_then(|()| self.send_small(id, expect, heads, ops, &held));
         let mut all = self.ctx.deferred.lock().unwrap();
         let batch = all.entry(self.path.clone()).or_default();
         batch.sending = None;
@@ -1814,6 +1840,7 @@ impl CtlClient {
     }
 
     fn get_batch(&self, ids: &[gix::ObjectId], max_size: u64) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        self.ctx.uploads.wait_for(&self.path, ids);
         self.validated((|| {
             let req = Request::GetBatch {
                 shas: ids.iter().map(ToString::to_string).collect(),
@@ -1909,6 +1936,7 @@ impl ObjectStore for CtlClient {
     }
 
     fn read_blob(&self, id: &gix::ObjectId, offset: u64, len: u64) -> StoreResult<(u64, Vec<u8>)> {
+        self.ctx.uploads.wait_for(&self.path, &[*id]);
         let req = Request::ReadBlob {
             sha: id.to_string(),
             offset,
@@ -1927,19 +1955,47 @@ impl ObjectStore for CtlClient {
             return Err(too_large(data.len()));
         }
         if self.no_batch.load(Ordering::Relaxed) || self.known.lock().unwrap().contains(&id) {
+            if kind == Kind::Commit {
+                self.ctx.uploads.settle()?;
+            }
             return self.put(kind, data);
         }
         let mut all = self.ctx.deferred.lock().unwrap();
         self.check_open()?;
         let held = &mut all.entry(self.path.clone()).or_default().held;
         let bytes: usize = held.iter().map(|(_, _, d)| d.len()).sum();
-        if held.len() >= DEFER_OBJECTS || bytes + data.len() > DEFER_BYTES {
+        if held.iter().any(|(h, _, _)| *h == id) {
+            return Ok(id);
+        }
+        let fits = held.len() < DEFER_OBJECTS && bytes + data.len() <= DEFER_BYTES;
+        let commit = |(_, k, _): &(_, Kind, _)| *k == Kind::Commit;
+        if !fits && (kind == Kind::Commit || held.iter().any(commit)) {
+            // A commit goes up after every object that it can name.
             drop(all);
             self.flush_deferred()?;
-            return self.put(kind, data);
+            if data.len() > DEFER_BYTES {
+                return self.put(kind, data);
+            }
+            return self.put_deferred(kind, data);
         }
-        if !held.iter().any(|(h, _, _)| *h == id) {
+        let mut full = vec![];
+        if data.len() > DEFER_BYTES {
+            full.push(vec![(id, kind, data.to_vec())]);
+        } else {
+            if !fits {
+                full.push(std::mem::take(held));
+            }
             held.push((id, kind, data.to_vec()));
+        }
+        let uploads = full
+            .into_iter()
+            .map(|g| self.ctx.uploads.add(&self.path, g));
+        let uploads: Vec<_> = uploads.collect();
+        drop(all);
+        for upload in uploads {
+            let mut client = Self::build(self.ctx.clone(), self.path.clone());
+            client.known = self.known.clone();
+            upload.run(&self.ctx, move |group| client.send_group(group));
         }
         Ok(id)
     }
@@ -1953,13 +2009,9 @@ impl ObjectStore for CtlClient {
             batch.sending = Some(held.clone());
             (held, std::mem::take(&mut batch.steps))
         };
-        let sent = if held.is_empty() {
-            Ok(Vec::new())
-        } else {
-            let objects: Vec<(Kind, &[u8])> =
-                held.iter().map(|(_, k, d)| (*k, d.as_slice())).collect();
-            self.put_many(&objects)
-        };
+        // The uploads that started before the batch was taken; its commit and its steps need them.
+        let uploaded = self.ctx.uploads.settle();
+        let sent = uploaded.and_then(|()| self.send_group(&held));
         let mut all = self.ctx.deferred.lock().unwrap();
         let batch = all.entry(self.path.clone()).or_default();
         batch.sending = None;
@@ -2068,7 +2120,8 @@ impl ObjectStore for CtlClient {
                         .chain(sending)
                         .find(|(i, _, _)| i == id)
                         .map(|(_, k, d)| (*k, d.clone()))
-                });
+                })
+                .or_else(|| self.ctx.uploads.get(&self.path, id));
             if let Some(found) = held {
                 LOCAL_READ.set(true);
                 return Ok(found);

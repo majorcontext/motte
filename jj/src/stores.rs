@@ -467,6 +467,8 @@ impl MotteOpStore {
     /// is written, and the update of the op heads waits for it before the swap, because the daemon
     /// must hold every object that a remote op head names.
     fn flush_objects(&self) -> OpStoreResult<bool> {
+        let lost = |e: crate::ctl::StoreError| OpStoreError::Other(e.into());
+        self.4.uploads.settle().map_err(lost)?;
         if local_only(&self.4) {
             return Ok(false);
         }
