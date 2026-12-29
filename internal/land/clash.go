@@ -10,23 +10,16 @@ import (
 type clash struct {
 	paths, dirs map[string]struct{}
 	hit         map[string]struct{}
+	// bytes counts the paths of hit, which takes no path after bytes passes max.
+	bytes, max int
 }
 
-func newClash(paths []string) *clash {
-	c := &clash{paths: make(map[string]struct{}, len(paths)), dirs: map[string]struct{}{}, hit: map[string]struct{}{}}
-	for _, p := range paths {
-		c.paths[p] = struct{}{}
-		for i := range len(p) {
-			if p[i] == '/' {
-				c.dirs[p[:i]] = struct{}{}
-			}
-		}
-	}
-	return c
+func newClash(p *pathSet, max int) *clash {
+	return &clash{paths: p.seen, dirs: p.dirs, hit: map[string]struct{}{}, max: max}
 }
 
 func (c *clash) add(p string) {
-	if _, ok := c.hit[p]; ok {
+	if _, ok := c.hit[p]; ok || c.bytes > c.max {
 		return
 	}
 	_, equal := c.paths[p]
@@ -43,6 +36,7 @@ func (c *clash) add(p string) {
 	}
 	if equal || above {
 		c.hit[p] = struct{}{}
+		c.bytes += len(p)
 	}
 }
 

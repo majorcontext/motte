@@ -17,6 +17,8 @@ func text(edits map[int]string) string {
 	return b.String()
 }
 
+func free(int) error { return nil }
+
 func TestMergeByLines(t *testing.T) {
 	t.Parallel()
 	long := strings.Repeat("x\n", MaxLines)
@@ -36,8 +38,8 @@ func TestMergeByLines(t *testing.T) {
 		{"binary", text(nil), text(map[int]string{2: "a\x00\n"}), text(map[int]string{8: "b\n"}), "", false},
 	}
 	for _, c := range cases {
-		got, err := Merge([]byte(c.base), []byte(c.ours), []byte(c.theirs))
-		again, _ := Merge([]byte(c.base), []byte(c.ours), []byte(c.theirs))
+		got, err := Merge([]byte(c.base), []byte(c.ours), []byte(c.theirs), free)
+		again, _ := Merge([]byte(c.base), []byte(c.ours), []byte(c.theirs), free)
 		if (err == nil) != c.ok || string(got) != c.want || string(again) != string(got) {
 			t.Errorf("%s: Merge = %q, %v, want %q, %v", c.name, got, err, c.want, c.ok)
 		}

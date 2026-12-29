@@ -19,10 +19,12 @@ import (
 )
 
 const (
-	lingerPolls         = 4
-	softBatchBytes      = 16 << 20
-	landSlack           = 16 << 20
-	historyRows         = 1000
+	lingerPolls    = 4
+	softBatchBytes = 16 << 20
+	landSlack      = 16 << 20
+	historyRows    = 1000
+	// maxHistoryBytes is the most bytes of paths that a batch keeps from the land log.
+	maxHistoryBytes     = 32 << 20
 	landAttempts        = 8
 	landFailures        = 3
 	landResultRetention = 30 * 24 * time.Hour
@@ -337,7 +339,7 @@ func (b *batchRun) attempt(ctx context.Context) (retry bool, err error) {
 	batch := land.NewBatch(landSource{reader}, b.res.growLand, tip, s.landHistory(b.key, tip), land.Options{})
 	when := s.events.Clock.Now()
 	for _, it := range b.items {
-		if batch.Bytes() >= softBatchBytes {
+		if batch.Bytes() >= softBatchBytes || batch.Steps() >= land.DefaultMaxSteps {
 			break
 		}
 		if it.Kind == meta.WriterWrite && writeRefused {
@@ -536,21 +538,35 @@ func (s *Server) landHistory(key meta.LandKey, start gitpack.SHA) land.History {
 		rows []meta.LandLogRow
 		ok   bool
 	}
-	cache := map[gitpack.SHA]answer{}
-	return func(ctx context.Context, base gitpack.SHA, emit func(string)) (bool, error) {
+	cache, held := map[gitpack.SHA]answer{}, 0
+	return func(ctx context.Context, base gitpack.SHA, emit func(string) error) (bool, error) {
 		a, seen := cache[base]
 		if !seen {
 			rows, err := s.index.LandLogSince(ctx, key.Repo, key.Ref, base.String(), historyRows)
 			if err != nil {
 				return false, err
 			}
-			a = answer{rows, chained(rows, base, start)}
+			if a.ok = chained(rows, base, start); a.ok {
+				a.rows = rows
+			}
+			size := 0
+			for _, r := range a.rows {
+				for _, p := range r.Paths {
+					size += len(p)
+				}
+			}
+			if held += size; held > maxHistoryBytes {
+				clear(cache)
+				held = size
+			}
 			cache[base] = a
 		}
 		if a.ok {
 			for _, r := range a.rows {
 				for _, p := range r.Paths {
-					emit(p)
+					if err := emit(p); err != nil {
+						return false, err
+					}
 				}
 			}
 		}
@@ -558,16 +574,20 @@ func (s *Server) landHistory(key meta.LandKey, start gitpack.SHA) land.History {
 	}
 }
 
-// chained reports whether rows form one unbroken chain from base to start with every path kept.
+// chained reports whether rows form one unbroken chain from base to start with every path kept, and name no
+// more paths than a land may change and a batch keeps.
 func chained(rows []meta.LandLogRow, base, start gitpack.SHA) bool {
-	prev, total := base.String(), 0
+	prev, total, size := base.String(), 0, 0
 	for _, r := range rows {
 		if r.Old != prev || r.Paths == nil {
 			return false
 		}
 		prev, total = r.New, total+len(r.Paths)
+		for _, p := range r.Paths {
+			size += len(p)
+		}
 	}
-	return len(rows) > 0 && prev == start.String() && total <= land.DefaultMaxChangedPaths
+	return len(rows) > 0 && prev == start.String() && total <= land.DefaultMaxChangedPaths && size <= maxHistoryBytes
 }
 
 // recoverLands starts a leader here for every ref that has queued lands, so a land that a crashed replica accepted does

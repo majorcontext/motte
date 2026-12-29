@@ -26,6 +26,6 @@ func Warm(ctx context.Context, src Source, base, head gitpack.SHA) error {
 	if err != nil {
 		return err
 	}
-	_, _, err = b.scan(ctx, baseCommit, chain, false)
+	_, err = b.scan(ctx, baseCommit, chain)
 	return err
 }

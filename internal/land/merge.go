@@ -1,6 +1,7 @@
 package land
 
 import (
+	"cmp"
 	"context"
 	"errors"
 
@@ -17,9 +18,9 @@ func pathOf(n *node) string {
 	return n.leaf.Path
 }
 
-// canMerge sets the paths that apply merges, and reports whether every clashing path is one that the change modifies,
-// and nothing else, in each commit that touches it.
-func (b *Batch) canMerge(hits []string, set *pathSet, changes [][]Change) bool {
+// canMerge sets the paths that apply merges, and reports whether the change itself names every clashing path. Each commit
+// must then also modify, and nothing else, the ones that it touches (see mergeable).
+func (b *Batch) canMerge(hits []string, set *pathSet) bool {
 	b.merging = make(map[string]struct{}, len(hits))
 	for _, h := range hits {
 		if _, own := set.seen[h]; !own {
@@ -27,14 +28,13 @@ func (b *Batch) canMerge(hits []string, set *pathSet, changes [][]Change) bool {
 		}
 		b.merging[h] = struct{}{}
 	}
-	for _, cs := range changes {
-		for _, ch := range cs {
-			if _, hit := b.merging[ch.Path]; hit && (ch.Old == nil || ch.New == nil) {
-				return false
-			}
-		}
-	}
 	return true
+}
+
+// mergeable reports whether ch leaves the paths that apply merges alone or modifies one.
+func (b *Batch) mergeable(ch Change) bool {
+	_, hit := b.merging[ch.Path]
+	return !hit || ch.Old != nil && ch.New != nil
 }
 
 func regular(mode uint32) bool { return mode == 0o100644 || mode == 0o100755 }
@@ -49,7 +49,11 @@ func (b *Batch) mergeLeaf(ctx context.Context, cur Entry, had bool, ch *Change) 
 	if cur.SHA == ch.Old.SHA {
 		return Entry{Name: cur.Name, Mode: cur.Mode, SHA: ch.New.SHA}, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return Entry{}, err
+	}
 	var blobs [3][]byte
+	size := 0
 	for i, sha := range [3]gitpack.SHA{ch.Old.SHA, cur.SHA, ch.New.SHA} {
 		data, err := b.mergeBlob(ctx, sha)
 		if errors.Is(err, linemerge.ErrTooLarge) {
@@ -59,8 +63,19 @@ func (b *Batch) mergeLeaf(ctx context.Context, cur Entry, had bool, ch *Change) 
 			return Entry{}, err
 		}
 		blobs[i] = data
+		size += len(data)
 	}
-	merged, err := linemerge.Merge(blobs[0], blobs[1], blobs[2])
+	if err := b.step(size / mergeBytes); err != nil {
+		return Entry{}, err
+	}
+	var stop error
+	merged, err := linemerge.Merge(blobs[0], blobs[1], blobs[2], func(n int) error {
+		stop = cmp.Or(ctx.Err(), b.step(n))
+		return stop
+	})
+	if stop != nil {
+		return Entry{}, stop
+	}
 	if err != nil {
 		return Entry{}, errNoMerge
 	}
@@ -76,12 +91,14 @@ func (b *Batch) mergeBlob(ctx context.Context, sha gitpack.SHA) ([]byte, error) 
 		}
 		return b.objs[i].Data, nil
 	}
+	if err := b.step(readSteps); err != nil {
+		return nil, err
+	}
 	t, data, err := b.src.Get(ctx, sha, func(size int64) error {
 		if size > linemerge.MaxBytes {
 			return linemerge.ErrTooLarge
 		}
-		b.loaded += 3 * size
-		return b.grow(int64(b.bytes) + b.loaded)
+		return b.charge(3 * size)
 	})
 	if err != nil {
 		return nil, err

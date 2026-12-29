@@ -26,11 +26,15 @@ const (
 	MaxLines = 20000
 	// maxEdits is the most inserted and removed lines between the base and one side before Merge gives up.
 	maxEdits = 1000
+	// workUnit is the steps of a diff that count as one line.
+	workUnit = 16
 )
 
 // Merge returns the base with the edits of both sides. It returns ErrTooLarge, ErrBinary, ErrOverlap or
-// ErrTooManyEdits when it cannot merge them. Two sides that make the same change merge.
-func Merge(base, ours, theirs []byte) ([]byte, error) {
+// ErrTooManyEdits when it cannot merge them. Two sides that make the same change merge. work is told the cost of each
+// part of the merge before or as it is done: one for each line, and one for each workUnit steps of a diff. An error of
+// work ends the merge and is returned.
+func Merge(base, ours, theirs []byte, work func(n int) error) ([]byte, error) {
 	if lineCount(base) > MaxLines || lineCount(ours) > MaxLines || lineCount(theirs) > MaxLines {
 		return nil, ErrTooLarge
 	}
@@ -44,6 +48,9 @@ func Merge(base, ours, theirs []byte) ([]byte, error) {
 	case bytes.Equal(base, ours):
 		return theirs, nil
 	}
+	if err := work(lineCount(base) + lineCount(ours) + lineCount(theirs)); err != nil {
+		return nil, err
+	}
 	in := interner{ids: map[string]int32{}}
 	bl, bi := in.lines(base)
 	ol, oi := in.lines(ours)
@@ -51,13 +58,13 @@ func Merge(base, ours, theirs []byte) ([]byte, error) {
 	if len(bi) > MaxLines || len(oi) > MaxLines || len(ti) > MaxLines {
 		return nil, ErrTooLarge
 	}
-	ha, ok := hunks(bi, oi)
-	if !ok {
-		return nil, ErrTooManyEdits
+	ha, err := hunks(bi, oi, work)
+	if err != nil {
+		return nil, err
 	}
-	hb, ok := hunks(bi, ti)
-	if !ok {
-		return nil, ErrTooManyEdits
+	hb, err := hunks(bi, ti, work)
+	if err != nil {
+		return nil, err
 	}
 	sides := [2]side{{hunks: ha, lines: ol, ids: oi}, {hunks: hb, lines: tl, ids: ti}}
 	var out bytes.Buffer
@@ -125,10 +132,10 @@ func (in *interner) lines(data []byte) ([][]byte, []int32) {
 // hunk replaces the base lines bs..be with the lines ns..ne of a side.
 type hunk struct{ bs, be, ns, ne int }
 
-func hunks(a, b []int32) ([]hunk, bool) {
-	pairs, ok := matches(a, b)
-	if !ok {
-		return nil, false
+func hunks(a, b []int32, work func(int) error) ([]hunk, error) {
+	pairs, err := matches(a, b, work)
+	if err != nil {
+		return nil, err
 	}
 	var out []hunk
 	i, j := 0, 0
@@ -141,12 +148,12 @@ func hunks(a, b []int32) ([]hunk, bool) {
 	if i < len(a) || j < len(b) {
 		out = append(out, hunk{i, len(a), j, len(b)})
 	}
-	return out, true
+	return out, nil
 }
 
-// matches returns the pairs of equal lines of a shortest edit script of a into b, in order, and false when the script
-// has more than maxEdits edits.
-func matches(a, b []int32) ([][2]int, bool) {
+// matches returns the pairs of equal lines of a shortest edit script of a into b, in order, and ErrTooManyEdits when
+// the script has more than maxEdits edits.
+func matches(a, b []int32, work func(int) error) ([][2]int, error) {
 	pre := 0
 	for pre < len(a) && pre < len(b) && a[pre] == b[pre] {
 		pre++
@@ -159,9 +166,9 @@ func matches(a, b []int32) ([][2]int, bool) {
 	for i := range pre {
 		out = append(out, [2]int{i, i})
 	}
-	mid, ok := myers(a[pre:len(a)-suf], b[pre:len(b)-suf])
-	if !ok {
-		return nil, false
+	mid, err := myers(a[pre:len(a)-suf], b[pre:len(b)-suf], work)
+	if err != nil {
+		return nil, err
 	}
 	for _, p := range mid {
 		out = append(out, [2]int{p[0] + pre, p[1] + pre})
@@ -169,13 +176,16 @@ func matches(a, b []int32) ([][2]int, bool) {
 	for i := suf; i > 0; i-- {
 		out = append(out, [2]int{len(a) - i, len(b) - i})
 	}
-	return out, true
+	return out, nil
 }
 
-func myers(a, b []int32) ([][2]int, bool) {
+func myers(a, b []int32, work func(int) error) ([][2]int, error) {
 	n, m := len(a), len(b)
 	if n == 0 || m == 0 {
-		return nil, n+m <= maxEdits
+		if n+m > maxEdits {
+			return nil, ErrTooManyEdits
+		}
+		return nil, nil
 	}
 	off := maxEdits + 1
 	v := make([]int32, 2*maxEdits+3)
@@ -183,6 +193,7 @@ func myers(a, b []int32) ([][2]int, bool) {
 	found := -1
 	for d := 0; d <= maxEdits && found < 0; d++ {
 		trace = append(trace, slices.Clone(v[off-d-1:off+d+2]))
+		compared := d
 		for k := -d; k <= d; k += 2 {
 			var x int
 			if k == -d || k != d && v[off+k-1] < v[off+k+1] {
@@ -191,19 +202,24 @@ func myers(a, b []int32) ([][2]int, bool) {
 				x = int(v[off+k-1]) + 1
 			}
 			y := x - k
+			from := x
 			for x < n && y < m && a[x] == b[y] {
 				x++
 				y++
 			}
+			compared += x - from
 			v[off+k] = int32(x)
 			if x >= n && y >= m {
 				found = d
 				break
 			}
 		}
+		if err := work(1 + compared/workUnit); err != nil {
+			return nil, err
+		}
 	}
 	if found < 0 {
-		return nil, false
+		return nil, ErrTooManyEdits
 	}
 	var rev [][2]int
 	x, y := n, m
@@ -232,7 +248,7 @@ func myers(a, b []int32) ([][2]int, bool) {
 		rev = append(rev, [2]int{x, y})
 	}
 	slices.Reverse(rev)
-	return rev, true
+	return rev, nil
 }
 
 func lineCount(data []byte) int {

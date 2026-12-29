@@ -18,6 +18,8 @@ const (
 	DefaultMaxObjectBytes = gitpack.MaxObjectBytes
 	// DefaultMaxChangedPaths is the most distinct leaves that one land may change.
 	DefaultMaxChangedPaths = 100000
+	// DefaultMaxSteps holds a land of MaxCommits commits that each change a few directories of thousands of entries.
+	DefaultMaxSteps = 1 << 26
 )
 
 // Options sets the limits of a Batch. A zero field takes its default.
@@ -26,6 +28,10 @@ type Options struct {
 	MaxChangedPaths int
 	// MaxObjectBytes is the largest object that a land may make.
 	MaxObjectBytes int
+	// MaxSteps is the most steps of one land: one for each entry of a tree that it compares and for each 64 bytes of
+	// names, once for each path that names the tree, and some for each directory, each deep path, each tree that it
+	// reads and the bytes of each line merge.
+	MaxSteps int
 }
 
 const (
@@ -33,10 +39,38 @@ const (
 	MaxCommits = 1000
 	// MaxLoggedPaths is the most paths that a log row keeps. A land that changes more is logged as overflow.
 	MaxLoggedPaths = 1000
+	// MaxLoggedBytes is the most bytes of paths that a log row keeps. A longer list is logged as overflow too.
+	MaxLoggedBytes = 128 << 10
 	// MaxRewriteBytes is the most new object data that one land may write.
 	MaxRewriteBytes = 32 << 20
 	// MaxConflictPaths is the most paths that a conflict names.
 	MaxConflictPaths = 1000
+	// MaxPathBytes is the longest path that a land changes.
+	MaxPathBytes = 4096
+
+	maxDepth = 512
+	// dirSteps is what a directory costs beside its entries.
+	dirSteps = 8
+	// readSteps is what a read of a tree from the source costs.
+	readSteps = 256
+	// nameBytes and mergeBytes are the bytes of names and of line merges that cost one step.
+	nameBytes, mergeBytes = 64, 16
+	// dirsPerPath times the most changed paths is the most directories above the changed paths of a land.
+	dirsPerPath = 4
+	// maxPathBytes bounds the changed paths of a land together.
+	maxPathBytes = 32 << 20
+	// maxChainBytes bounds the commits of a range together.
+	maxChainBytes = MaxRewriteBytes
+	// maxTreeCache is the tree data that a batch keeps parsed before it forgets it.
+	maxTreeCache = 16 << 20
+	// maxOpenBytes bounds the entries of the directories that a walk is in. It holds the two sides of any one directory.
+	maxOpenBytes = 96 << 20
+	// entryBytes is the memory of a parsed entry beside its name.
+	entryBytes = 64
+	// headerBytes is the memory of a parsed header beside its text.
+	headerBytes = 32
+	// changeBytes is the memory of a change and of its places in the sets of a land beside its path.
+	changeBytes = 512
 )
 
 // Source reads stored objects. before gets the size of an object before the source reads it.
@@ -45,11 +79,11 @@ type Source interface {
 }
 
 // History emits every path that the stored lands changed from base up to the tip at the start of the batch. It
-// reports ok false, and emits nothing, when the stored lands cannot answer. The caller then diffs trees.
-type History func(ctx context.Context, base gitpack.SHA, emit func(path string)) (ok bool, err error)
+// reports ok false, and emits nothing, when the stored lands cannot answer. The caller then diffs trees. An error of emit ends the call and is returned.
+type History func(ctx context.Context, base gitpack.SHA, emit func(path string) error) (ok bool, err error)
 
 // Landed is one land of a batch. Paths holds the changed leaves, and is nil with Overflow set when there are more
-// than MaxLoggedPaths.
+// than MaxLoggedPaths or MaxLoggedBytes.
 type Landed struct {
 	Old, New    gitpack.SHA
 	FastForward bool
@@ -91,15 +125,34 @@ type Batch struct {
 	trees    map[gitpack.SHA][]Entry
 	produced map[gitpack.SHA][]Entry
 	diffs    map[gitpack.SHA]diffResult
-	cached   int
-	tooBig   bool
-	merging  map[string]struct{}
-	maxPaths int
-	maxObj   int
+	// cached and cachedBytes count the paths of diffs.
+	cached, cachedBytes int
+	tooBig              bool
+	merging             map[string]struct{}
+	maxPaths            int
+	maxObj              int
+	maxSteps            int
+
+	steps, spent          int
+	depth, openBytes      int
+	treeBytes, chainBytes int
+	// treeLoaded is the part of loaded that trees holds.
+	treeLoaded int64
+}
+
+// written refuses a land that made more than MaxRewriteBytes.
+func (b *Batch) written() error {
+	if b.bytes-b.markSize > MaxRewriteBytes {
+		return ErrTooLarge
+	}
+	return nil
 }
 
 // diffResult is the paths that differ between a base and the start tip.
-type diffResult struct{ paths []string }
+type diffResult struct {
+	paths []string
+	bytes int
+}
 
 func orDefault(n, def int) int {
 	if n > 0 {
@@ -111,7 +164,7 @@ func orDefault(n, def int) int {
 // NewBatch starts a batch on tip. grow is told how many bytes the batch holds before each read, and may refuse. hist
 // answers the stored lands since a base.
 func NewBatch(src Source, grow func(retained int64) error, tip gitpack.SHA, hist History, opts Options) *Batch {
-	return &Batch{maxPaths: orDefault(opts.MaxChangedPaths, DefaultMaxChangedPaths), maxObj: orDefault(opts.MaxObjectBytes, DefaultMaxObjectBytes), src: src, grow: grow, hist: hist, start: tip, tip: tip, byID: map[gitpack.SHA]int{},
+	return &Batch{maxPaths: orDefault(opts.MaxChangedPaths, DefaultMaxChangedPaths), maxObj: orDefault(opts.MaxObjectBytes, DefaultMaxObjectBytes), maxSteps: orDefault(opts.MaxSteps, DefaultMaxSteps), src: src, grow: grow, hist: hist, start: tip, tip: tip, byID: map[gitpack.SHA]int{},
 		trees: map[gitpack.SHA][]Entry{}, produced: map[gitpack.SHA][]Entry{}, diffs: map[gitpack.SHA]diffResult{}}
 }
 
@@ -123,6 +176,9 @@ func (b *Batch) Objects() []gitpack.Object { return b.objs }
 
 // Bytes is the size of the objects that the lands made.
 func (b *Batch) Bytes() int { return b.bytes }
+
+// Steps is the steps of the lands so far, with those that failed (see Options.MaxSteps).
+func (b *Batch) Steps() int { return b.spent + b.steps }
 
 func (b *Batch) put(t gitpack.Type, data []byte) gitpack.SHA {
 	sha := gitpack.Hash(t, data)
@@ -142,9 +198,14 @@ func (b *Batch) get(ctx context.Context, sha gitpack.SHA) (gitpack.Type, []byte,
 		return b.objs[i].Type, b.objs[i].Data, nil
 	}
 	return b.src.Get(ctx, sha, func(size int64) error {
-		b.loaded += size
-		return b.grow(int64(b.bytes) + b.loaded)
+		return b.charge(size)
 	})
+}
+
+// charge counts size bytes that the land holds and tells grow the total.
+func (b *Batch) charge(size int64) error {
+	b.loaded += size
+	return b.grow(int64(b.bytes) + b.loaded + int64(b.openBytes) + int64(b.cachedBytes))
 }
 
 func (b *Batch) commit(ctx context.Context, sha gitpack.SHA) (Commit, error) {
@@ -155,7 +216,12 @@ func (b *Batch) commit(ctx context.Context, sha gitpack.SHA) (Commit, error) {
 	if t != gitpack.Commit {
 		return Commit{}, Invalid(sha.String() + " is not a commit")
 	}
-	return ParseCommit(data)
+	c, err := ParseCommit(data)
+	if err != nil {
+		return Commit{}, err
+	}
+	c.size = len(data) + headerBytes*len(c.extra)
+	return c, b.charge(int64(c.size - len(data)))
 }
 
 type link struct {
@@ -181,6 +247,9 @@ func (b *Batch) walk(ctx context.Context, base, head gitpack.SHA) ([]link, error
 		default:
 			return nil, Invalid("commit " + cur.String() + " is a merge")
 		}
+		if b.chainBytes += c.size; b.chainBytes > maxChainBytes {
+			return nil, ErrTooLarge
+		}
 		rev = append(rev, link{cur, c})
 		cur = c.Parents[0]
 	}
@@ -200,6 +269,7 @@ func (b *Batch) Land(ctx context.Context, base, head gitpack.SHA, when time.Time
 func (b *Batch) LandExpecting(ctx context.Context, base, head gitpack.SHA, when time.Time, expect *gitpack.SHA) (Landed, error) {
 	b.trees, b.produced = b.produced, map[gitpack.SHA][]Entry{}
 	b.loaded, b.tooBig = 0, false
+	b.spent, b.steps, b.treeBytes, b.treeLoaded, b.chainBytes = b.spent+b.steps, 0, 0, 0, 0
 	b.mark, b.markSize = len(b.objs), b.bytes
 	l, err := b.land(ctx, base, head, when, expect)
 	if err == nil && b.tooBig {
@@ -259,7 +329,7 @@ func (b *Batch) tipIndex(base gitpack.SHA, chain []link) int {
 }
 
 func (b *Batch) fastForward(ctx context.Context, head gitpack.SHA, baseCommit Commit, chain []link, expect *gitpack.SHA) (Landed, error) {
-	if _, _, err := b.scan(ctx, baseCommit, chain, false); err != nil {
+	if _, err := b.scan(ctx, baseCommit, chain); err != nil {
 		return Landed{}, err
 	}
 	if err := stale(expect, chain[len(chain)-1].c.Tree); err != nil {
@@ -279,7 +349,11 @@ func (b *Batch) fastForward(ctx context.Context, head gitpack.SHA, baseCommit Co
 }
 
 func (l *Landed) setPaths(paths []string) {
-	if len(paths) > MaxLoggedPaths {
+	bytes := 0
+	for _, p := range paths {
+		bytes += len(p)
+	}
+	if len(paths) > MaxLoggedPaths || bytes > MaxLoggedBytes {
 		l.Overflow = true
 		return
 	}
@@ -298,10 +372,12 @@ type pathSet struct {
 	seen   map[string]struct{}
 	strict bool
 	max    int
+	bytes  int
+	dirs   map[string]struct{}
 }
 
 func newPathSet(strict bool, max int) *pathSet {
-	return &pathSet{seen: map[string]struct{}{}, strict: strict, max: max}
+	return &pathSet{seen: map[string]struct{}{}, strict: strict, max: max, dirs: map[string]struct{}{}}
 }
 
 func (p *pathSet) add(path string) error {
@@ -312,10 +388,24 @@ func (p *pathSet) add(path string) error {
 		if len(p.seen) == p.max {
 			return ErrTooLarge
 		}
+		if p.bytes += len(path); p.bytes > maxPathBytes {
+			return ErrTooLarge
+		}
 		p.seen[path] = struct{}{}
+		for i := strings.LastIndexByte(path, '/'); i >= 0; i = strings.LastIndexByte(path[:i], '/') {
+			if _, ok := p.dirs[path[:i]]; ok {
+				break
+			}
+			p.dirs[path[:i]] = struct{}{}
+		}
+		if len(p.dirs) > max(dirsPerPath*p.max, maxDepth) {
+			return ErrTooLarge
+		}
 	}
 	return nil
 }
+
+func (p *pathSet) cost() int64 { return int64(p.bytes) + changeBytes*int64(len(p.seen)+len(p.dirs)) }
 
 func (p *pathSet) sorted() []string {
 	out := make([]string, 0, len(p.seen))
@@ -327,28 +417,21 @@ func (p *pathSet) sorted() []string {
 }
 
 // scan diffs each commit of the range against its parent, and checks the changed paths of every commit, so a path
-// that one commit adds and a later one removes still counts. It returns the changes when keep is set.
-func (b *Batch) scan(ctx context.Context, baseCommit Commit, chain []link, keep bool) ([][]Change, *pathSet, error) {
-	changes := make([][]Change, len(chain))
+// that one commit adds and a later one removes still counts.
+func (b *Batch) scan(ctx context.Context, baseCommit Commit, chain []link) (*pathSet, error) {
 	set := newPathSet(true, b.maxPaths)
 	parent := baseCommit.Tree
-	for i, l := range chain {
-		err := b.diff(ctx, parent, l.c.Tree, "", func(ch Change) error {
-			if keep {
-				changes[i] = append(changes[i], ch)
-			}
-			return set.add(ch.Path)
-		})
-		if err != nil {
-			return nil, nil, err
+	for _, l := range chain {
+		if err := b.diff(ctx, parent, l.c.Tree, "", func(ch Change) error { return set.add(ch.Path) }); err != nil {
+			return nil, err
 		}
 		parent = l.c.Tree
 	}
-	return changes, set, nil
+	return set, b.charge(set.cost())
 }
 
 func (b *Batch) rebase(ctx context.Context, base gitpack.SHA, baseCommit Commit, chain []link, when time.Time, expect *gitpack.SHA) (Landed, error) {
-	changes, set, err := b.scan(ctx, baseCommit, chain, true)
+	set, err := b.scan(ctx, baseCommit, chain)
 	if err != nil {
 		return Landed{}, err
 	}
@@ -357,17 +440,30 @@ func (b *Batch) rebase(ctx context.Context, base gitpack.SHA, baseCommit Commit,
 	if err != nil {
 		return Landed{}, err
 	}
-	hits, err := b.conflicts(ctx, base, baseCommit.Tree, tipCommit.Tree, paths)
+	hits, err := b.conflicts(ctx, base, baseCommit.Tree, tipCommit.Tree, set)
 	if err != nil {
 		return Landed{}, err
 	}
-	if !b.canMerge(hits, set, changes) {
+	if !b.canMerge(hits, set) {
 		return Landed{}, &ConflictError{Paths: hits[:min(len(hits), MaxConflictPaths)]}
 	}
-	root, prev := tipCommit.Tree, b.tip
+	root, prev, parent := tipCommit.Tree, b.tip, baseCommit.Tree
 	out := Landed{Old: b.tip}
-	for i, l := range chain {
-		if root, err = b.apply(ctx, root, changes[i]); err != nil {
+	for _, l := range chain {
+		// The changes of one commit at a time, read again, because those of the whole range have no useful bound.
+		var changes []Change
+		err := b.diff(ctx, parent, l.c.Tree, "", func(ch Change) error {
+			if !b.mergeable(ch) {
+				return errNoMerge
+			}
+			changes = append(changes, ch)
+			return nil
+		})
+		if err == nil {
+			parent = l.c.Tree
+			root, err = b.apply(ctx, root, changes)
+		}
+		if err != nil {
 			if errors.Is(err, errNoMerge) {
 				err = &ConflictError{Paths: hits[:min(len(hits), MaxConflictPaths)]}
 			}
@@ -379,8 +475,8 @@ func (b *Batch) rebase(ctx context.Context, base gitpack.SHA, baseCommit Commit,
 		}
 		prev = b.put(gitpack.Commit, data)
 		out.Commits = append(out.Commits, Mapped{Old: l.sha, New: prev})
-		if b.bytes-b.markSize > MaxRewriteBytes {
-			return Landed{}, ErrTooLarge
+		if err := b.written(); err != nil {
+			return Landed{}, err
 		}
 	}
 	if b.tooBig {
@@ -399,16 +495,23 @@ func (b *Batch) rebase(ctx context.Context, base gitpack.SHA, baseCommit Commit,
 // the log names and that the tree diff does not, such as a path that one land added and a later land removed, is not
 // a conflict. The diff streams and keeps only the paths that clash. A diff of more leaves than a land may change is
 // refused with ErrTooLarge, never answered from the log.
-func (b *Batch) conflicts(ctx context.Context, base, baseTree, tipTree gitpack.SHA, paths []string) ([]string, error) {
-	c := newClash(paths)
-	if err := b.since(ctx, base, c.add); err != nil {
+func (b *Batch) conflicts(ctx context.Context, base, baseTree, tipTree gitpack.SHA, paths *pathSet) ([]string, error) {
+	c := newClash(paths, 0)
+	err := b.since(ctx, base, func(p string) error {
+		if err := b.changed(ctx, p); err != nil {
+			return err
+		}
+		c.add(p)
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	if len(c.hit) == 0 {
 		return nil, nil
 	}
-	n, leaves := newClash(paths), 0
-	err := b.diff(ctx, baseTree, tipTree, "", func(ch Change) error {
+	n, leaves := newClash(paths, maxPathBytes), 0
+	err = b.diff(ctx, baseTree, tipTree, "", func(ch Change) error {
 		if leaves++; leaves > b.maxPaths {
 			return ErrTooLarge
 		}
@@ -418,13 +521,16 @@ func (b *Batch) conflicts(ctx context.Context, base, baseTree, tipTree gitpack.S
 	if err != nil {
 		return nil, err
 	}
+	if n.bytes > maxPathBytes {
+		return nil, ErrTooLarge
+	}
 	return n.result(), nil
 }
 
 // since emits every path that changed between base and the running tip. The stored lands answer for the part before
 // the batch when they cover base, and else a diff of the trees does, kept for the next land of the batch with the same
 // base. The lands of this batch add their own paths. A path may come twice.
-func (b *Batch) since(ctx context.Context, base gitpack.SHA, emit func(string)) error {
+func (b *Batch) since(ctx context.Context, base gitpack.SHA, emit func(string) error) error {
 	if base == b.tip {
 		return nil
 	}
@@ -452,7 +558,9 @@ func (b *Batch) since(ctx context.Context, base gitpack.SHA, emit func(string)) 
 			return b.diffTips(ctx, base, emit)
 		}
 		for _, p := range l.Paths {
-			emit(p)
+			if err := emit(p); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -460,7 +568,7 @@ func (b *Batch) since(ctx context.Context, base gitpack.SHA, emit func(string)) 
 
 // before emits the paths that changed between base and the tip at the start of the batch. It reports false when it
 // cannot, and then emits nothing.
-func (b *Batch) before(ctx context.Context, base gitpack.SHA, emit func(string)) (bool, error) {
+func (b *Batch) before(ctx context.Context, base gitpack.SHA, emit func(string) error) (bool, error) {
 	if base == b.start {
 		return true, nil
 	}
@@ -484,20 +592,26 @@ func (b *Batch) before(ctx context.Context, base gitpack.SHA, emit func(string))
 			return false, err
 		}
 		d = diffResult{paths: paths}
-		if b.cached+len(d.paths) > b.maxPaths {
+		for _, p := range paths {
+			d.bytes += len(p)
+		}
+		if b.cached+len(d.paths) > b.maxPaths || b.cachedBytes+d.bytes > maxPathBytes {
 			clear(b.diffs)
-			b.cached = 0
+			b.cached, b.cachedBytes = 0, 0
 		}
 		b.diffs[base] = d
 		b.cached += len(d.paths)
+		b.cachedBytes += d.bytes
 	}
 	for _, p := range d.paths {
-		emit(p)
+		if err := emit(p); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }
 
-func (b *Batch) diffTips(ctx context.Context, base gitpack.SHA, emit func(string)) error {
+func (b *Batch) diffTips(ctx context.Context, base gitpack.SHA, emit func(string) error) error {
 	from, err := b.commit(ctx, base)
 	if err != nil {
 		return err
@@ -511,8 +625,7 @@ func (b *Batch) diffTips(ctx context.Context, base gitpack.SHA, emit func(string
 		if leaves++; leaves > b.maxPaths {
 			return ErrTooLarge
 		}
-		emit(ch.Path)
-		return nil
+		return emit(ch.Path)
 	})
 }
 

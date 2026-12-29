@@ -1,9 +1,12 @@
 package server
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/meta"
 )
 
 func TestSplitObjectsKeepsOrderAndBothLimits(t *testing.T) {
@@ -27,6 +30,18 @@ func TestSplitObjectsKeepsOrderAndBothLimits(t *testing.T) {
 		}
 		if len(parts) != c.parts || total != len(objs) {
 			t.Errorf("%+v: %d parts of %d objects, want %d parts of %d", c, len(parts), total, c.parts, len(objs))
+		}
+	}
+}
+
+func TestTheLandLogAnswersNoMoreBytesThanABatchKeeps(t *testing.T) {
+	t.Parallel()
+	base, tip := gitpack.SHA{1}, gitpack.SHA{2}
+	path := strings.Repeat("n", maxHistoryBytes/2)
+	for n, want := range map[int]bool{2: true, 3: false} {
+		row := meta.LandLogRow{Old: base.String(), New: tip.String(), Paths: slices.Repeat([]string{path}, n)}
+		if got := chained([]meta.LandLogRow{row}, base, tip); got != want {
+			t.Errorf("chained with %d halves of the bytes = %v, want %v", n, got, want)
 		}
 	}
 }

@@ -68,8 +68,8 @@ func (s *Server) landTrial(w http.ResponseWriter, r *http.Request, c call) error
 }
 
 func (s *Server) trialStep(ctx context.Context, batch *land.Batch, ch api.TrialChange, when time.Time) (api.TrialItem, error) {
-	if batch.Bytes() >= softBatchBytes {
-		return api.TrialItem{Error: &api.Error{Code: api.CodeObjectTooLarge, Message: "the trial holds as many new objects as one call keeps: send the remaining changes in another call", Details: map[string]any{}}}, nil
+	if batch.Bytes() >= softBatchBytes || batch.Steps() >= land.DefaultMaxSteps {
+		return api.TrialItem{Error: &api.Error{Code: api.CodeObjectTooLarge, Message: "the trial did as much work, or holds as many new objects, as one call allows: send the remaining changes in another call", Details: map[string]any{}}}, nil
 	}
 	head, _ := gitpack.ParseSHA(ch.Head)
 	base, _ := gitpack.ParseSHA(ch.Base)

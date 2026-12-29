@@ -239,6 +239,7 @@ func TestLandRefusesARangeThatCannotLand(t *testing.T) {
 		two := o.commit(map[string]string{"b": "1"}, "", "two", l.root)
 		merged := o.commit(map[string]string{"a": "1", "b": "1"}, "", "merge", one, two)
 		stranger := o.commit(map[string]string{"z": "1"}, "", "stranger")
+		deep := o.commit(map[string]string{strings.Repeat("d/", 600) + "f": "1"}, "", "deep", l.root)
 		o.upload(t, l.env, l.repo)
 		missing := strings.Repeat("ab", 20)
 		for name, c := range map[string]struct {
@@ -251,6 +252,7 @@ func TestLandRefusesARangeThatCannotLand(t *testing.T) {
 			"base is head":     {"main", one, one, client.ErrLandInvalid, 400},
 			"head not stored":  {"main", l.root, missing, client.ErrNotFound, 404},
 			"base not stored":  {"main", missing, one, client.ErrNotFound, 404},
+			"too deep":         {"main", l.root, deep, client.ErrObjectTooLarge, 413},
 			"ref absent":       {"nothing", l.root, one, client.ErrNotFound, 404},
 			"head not a sha":   {"main", l.root, "main", client.ErrInvalidBody, 400},
 			"ref name invalid": {"a//b", l.root, one, client.ErrInvalidBody, 400},

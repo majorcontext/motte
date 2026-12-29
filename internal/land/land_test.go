@@ -1,6 +1,7 @@
 package land
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -23,6 +24,16 @@ func (m mem) Get(_ context.Context, sha gitpack.SHA, _ func(int64) error) (gitpa
 	return o.Type, o.Data, nil
 }
 
+// ceiling is a source that reports the size of each object as the largest one.
+type ceiling struct{ mem }
+
+func (c ceiling) Get(ctx context.Context, sha gitpack.SHA, before func(int64) error) (gitpack.Type, []byte, error) {
+	if err := before(gitpack.MaxObjectBytes); err != nil {
+		return 0, nil, err
+	}
+	return c.mem.Get(ctx, sha, before)
+}
+
 func (m mem) put(t gitpack.Type, data []byte) gitpack.SHA {
 	sha := gitpack.Hash(t, data)
 	m[sha] = gitpack.Object{Type: t, Data: data}
@@ -31,7 +42,7 @@ func (m mem) put(t gitpack.Type, data []byte) gitpack.SHA {
 
 // tree stores a tree of files, written as path to content.
 func (m mem) tree(files map[string]string) gitpack.SHA {
-	b := &Batch{src: m, grow: func(int64) error { return nil }, byID: map[gitpack.SHA]int{}, trees: map[gitpack.SHA][]Entry{}, produced: map[gitpack.SHA][]Entry{}, diffs: map[gitpack.SHA]diffResult{}}
+	b := m.batch(gitpack.SHA{})
 	var changes []Change
 	for p, c := range files {
 		e := Entry{Mode: 0o100644, SHA: m.put(gitpack.Blob, []byte(c))}
@@ -234,7 +245,7 @@ func TestTheCacheOfBaseDiffsIsBounded(t *testing.T) {
 	b := m.batchWith(start, Options{MaxChangedPaths: 4})
 	for i := range 5 {
 		other := m.commit(gitpack.SHA{}, m.tree(map[string]string{fmt.Sprint("x", i): "1", fmt.Sprint("y", i): "1"}), "")
-		if ok, err := b.before(context.Background(), other, func(string) {}); err != nil || !ok {
+		if ok, err := b.before(context.Background(), other, func(string) error { return nil }); err != nil || !ok {
 			t.Fatalf("before = %v, %v", ok, err)
 		}
 		if b.cached > b.maxPaths {
@@ -316,5 +327,180 @@ func TestOptionsSetTheLimitsOfOneBatch(t *testing.T) {
 	}
 	if _, err := m.batch(tip).Land(context.Background(), base, head, time.Unix(1, 0)); err != nil {
 		t.Fatalf("land with the default limits: %v", err)
+	}
+}
+
+// nested stores depth levels of trees that each name the next one width times, over the tree at the bottom.
+func (m mem) nested(depth, width int, bottom gitpack.SHA) gitpack.SHA {
+	for range depth {
+		var es []Entry
+		for i := range width {
+			es = append(es, Entry{Name: fmt.Sprintf("d%d", i), Mode: dirMode, SHA: bottom})
+		}
+		bottom = m.put(gitpack.Tree, encodeTree(es))
+	}
+	return bottom
+}
+
+func TestALandCountsEachEntryThatItVisits(t *testing.T) {
+	t.Parallel()
+	m := mem{}
+	leaf := m.tree(map[string]string{"f": "1"})
+	base := m.commit(gitpack.SHA{}, m.tree(map[string]string{"a": "1"}), "")
+	tip := m.commit(base, m.tree(map[string]string{"a": "1", "t": "1"}), "")
+	empty := m.put(gitpack.Tree, nil)
+	for name, tc := range map[string]struct {
+		tree gitpack.SHA
+		o    Options
+		want error
+	}{
+		"directories with no leaf": {m.nested(20, 2, empty), Options{MaxSteps: 1 << 16}, ErrTooLarge},
+		"leaves of one tree":       {m.nested(8, 2, leaf), Options{MaxChangedPaths: 100}, ErrTooLarge},
+		"a deep tree":              {m.nested(maxDepth+1, 1, leaf), Options{}, ErrTooLarge},
+		"the deepest tree":         {m.nested(maxDepth, 1, leaf), Options{}, nil},
+		"a tree within the limits": {m.nested(100, 1, leaf), Options{}, nil},
+	} {
+		head := m.commit(base, tc.tree, "")
+		for _, on := range []gitpack.SHA{base, tip} {
+			b := m.batchWith(on, tc.o)
+			if _, err := b.Land(context.Background(), base, head, time.Unix(1, 0)); !errors.Is(err, tc.want) {
+				t.Errorf("%s: err = %v, want %v", name, err, tc.want)
+			}
+			if b.depth != 0 || b.openBytes != 0 || b.Steps() == 0 {
+				t.Errorf("%s: the batch ends in %d directories of %d bytes after %d steps", name, b.depth, b.openBytes, b.Steps())
+			}
+		}
+	}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	head := m.commit(base, m.nested(20, 2, empty), "")
+	if _, err := m.batch(tip).Land(gone, base, head, time.Unix(1, 0)); !errors.Is(err, context.Canceled) {
+		t.Errorf("a land whose context ended: err = %v", err)
+	}
+}
+
+func TestALandReadsAgainTheTreesThatItForgot(t *testing.T) {
+	t.Parallel()
+	m := mem{}
+	files := map[string]string{}
+	for i := range 200 {
+		files[fmt.Sprintf("%s%04d", strings.Repeat("n", 4000), i)] = "0"
+	}
+	base := m.commit(gitpack.SHA{}, m.tree(files), "")
+	files["t"] = "1"
+	tip := m.commit(base, m.tree(files), "")
+	delete(files, "t")
+	head := base
+	for i := range 30 {
+		files["a"] = fmt.Sprint(i)
+		head = m.commit(head, m.tree(files), "")
+	}
+	b := m.batch(tip)
+	got, err := b.Land(context.Background(), base, head, time.Unix(1, 0))
+	if err != nil || len(got.Commits) != 30 || b.treeBytes > maxTreeCache {
+		t.Fatalf("%d commits, %d bytes of trees kept: %v", len(got.Commits), b.treeBytes, err)
+	}
+}
+
+func TestALandCountsTheBytesThatItCompares(t *testing.T) {
+	t.Parallel()
+	m := mem{}
+	empty, long := m.put(gitpack.Tree, nil), strings.Repeat("n", 1<<16)
+	wide := func(z gitpack.SHA) gitpack.SHA {
+		return m.put(gitpack.Tree, encodeTree([]Entry{{Name: long, Mode: 0o100644, SHA: empty}, {Name: "z", Mode: dirMode, SHA: z}}))
+	}
+	names := m.commit(gitpack.SHA{}, m.nested(8, 2, wide(empty)), "")
+	namesHead := m.commit(names, m.nested(8, 2, wide(m.nested(1, 1, empty))), "")
+	lines := strings.Repeat("line\n", 4000)
+	text := m.commit(gitpack.SHA{}, m.tree(map[string]string{"a": "0\n" + lines + "0\n"}), "")
+	textTip := m.commit(text, m.tree(map[string]string{"a": "1\n" + lines + "0\n"}), "")
+	textHead := m.commit(text, m.tree(map[string]string{"a": "0\n" + lines + "1\n"}), "")
+	short := strings.Repeat("\n", 4000)
+	lone := m.commit(gitpack.SHA{}, m.tree(map[string]string{"a": "0\n" + short + "0\n"}), "")
+	loneTip := m.commit(lone, m.tree(map[string]string{"a": "1\n" + short + "0\n"}), "")
+	loneHead := m.commit(lone, m.tree(map[string]string{"a": "0\n" + short + "1\n"}), "")
+	padded := m.commit(gitpack.SHA{}, m.put(gitpack.Tree, append(bytes.Repeat([]byte("0"), 1<<18), encodeTree([]Entry{{Name: "a", Mode: 0o100644, SHA: empty}})...)), "")
+	paddedHead := m.commit(padded, empty, "")
+	for name, c := range map[string]struct{ tip, base, head gitpack.SHA }{
+		"names": {names, names, namesHead}, "a line merge": {textTip, text, textHead}, "a merge of short lines": {loneTip, lone, loneHead}, "a long mode": {padded, padded, paddedHead},
+	} {
+		for steps, want := range map[int]error{0: nil, 3000: ErrTooLarge} {
+			if _, err := m.batchWith(c.tip, Options{MaxSteps: steps}).Land(context.Background(), c.base, c.head, time.Unix(1, 0)); !errors.Is(err, want) {
+				t.Errorf("%s with %d steps: err = %v, want %v", name, steps, err, want)
+			}
+		}
+	}
+}
+
+func TestTheListsOfALandAreBoundedByTheirBytes(t *testing.T) {
+	t.Parallel()
+	m := mem{}
+	files := map[string]string{"a": "0"}
+	base := m.commit(gitpack.SHA{}, m.tree(files), "")
+	for i := range 100 {
+		files[fmt.Sprintf("%s%03d", strings.Repeat("n", 2000), i)] = "1"
+	}
+	head := m.commit(base, m.tree(files), "")
+	if got, err := m.batch(base).Land(context.Background(), base, head, time.Unix(1, 0)); err != nil || !got.Overflow || got.Paths != nil {
+		t.Errorf("a land of 200 kB of paths logs %d paths, overflow %v: %v", len(got.Paths), got.Overflow, err)
+	}
+	set := newPathSet(true, 10)
+	if err := set.add("a"); err != nil {
+		t.Fatal(err)
+	}
+	c := newClash(set, 100)
+	for i := range 1000 {
+		c.add(fmt.Sprintf("a/%03d", i))
+	}
+	if c.bytes <= 100 || c.bytes > 110 || len(c.result()) != c.bytes/5 {
+		t.Errorf("a clash list of at most 100 bytes holds %d paths of %d bytes", len(c.hit), c.bytes)
+	}
+	many := m.commit(base, m.tree(files), strings.Repeat("x\n", maxHeaders+1))
+	if _, err := m.batch(base).Land(context.Background(), base, many, time.Unix(1, 0)); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("a commit with more than %d headers: err = %v", maxHeaders, err)
+	}
+}
+
+func TestALandCountsThePathsOfTheLog(t *testing.T) {
+	t.Parallel()
+	m := mem{}
+	base := m.commit(gitpack.SHA{}, m.tree(map[string]string{"a": "0"}), "")
+	tip := m.commit(base, m.tree(map[string]string{"a": "0", "t": "1"}), "")
+	head := m.commit(base, m.tree(map[string]string{"a": "1"}), "")
+	log := func(_ context.Context, _ gitpack.SHA, emit func(string) error) (bool, error) {
+		for range 5000 {
+			if err := emit("t"); err != nil {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	for steps, want := range map[int]error{0: nil, 5000: ErrTooLarge} {
+		b := NewBatch(m, func(int64) error { return nil }, tip, log, Options{MaxSteps: steps})
+		if _, err := b.Land(context.Background(), base, head, time.Unix(1, 0)); !errors.Is(err, want) {
+			t.Errorf("with %d steps: err = %v, want %v", steps, err, want)
+		}
+	}
+}
+
+func TestALandOfManySmallTreesWhoseSourceReportsACeilingLands(t *testing.T) {
+	t.Parallel()
+	m, files := mem{}, map[string]string{}
+	for i := range 300 {
+		files[fmt.Sprintf("d%03d/f", i)] = fmt.Sprint(i)
+	}
+	base := m.commit(gitpack.SHA{}, m.tree(files), "")
+	files["t"] = "0"
+	tip := m.commit(base, m.tree(files), "")
+	delete(files, "t")
+	for p := range files {
+		files[p] += "1"
+	}
+	head := m.commit(base, m.tree(files), "")
+	for name, on := range map[string]gitpack.SHA{"a fast-forward": base, "a rebase": tip} {
+		b := NewBatch(ceiling{m}, func(int64) error { return nil }, on, nil, Options{})
+		if _, err := b.Land(context.Background(), base, head, time.Unix(1, 0)); err != nil {
+			t.Errorf("%s of 300 directories: %v", name, err)
+		}
 	}
 }

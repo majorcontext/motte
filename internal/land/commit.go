@@ -30,9 +30,13 @@ type Commit struct {
 	Committer string
 	extra     []header
 	Message   []byte
+	size      int
 }
 
 type header struct{ key, raw string }
+
+// maxHeaders is the most headers of a commit after its committer.
+const maxHeaders = 4096
 
 // identityKeys are the headers that git reads only in their place, before any other header.
 var identityKeys = map[string]bool{"tree": true, "parent": true, "author": true, "committer": true}
@@ -93,6 +97,9 @@ func ParseCommit(data []byte) (Commit, error) {
 		case key == "committer" && haveAuthor && !haveCommitter:
 			c.Committer, haveCommitter = value, true
 		case haveCommitter && !identityKeys[key]:
+			if len(c.extra) == maxHeaders {
+				return Commit{}, ErrTooLarge
+			}
 			finish()
 			c.extra = append(c.extra, header{key: key, raw: line})
 			runStart, runEnd = lineAt, end
