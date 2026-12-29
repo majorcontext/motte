@@ -30,6 +30,7 @@ type Cache struct {
 	afterFetch  func()
 	beforeMark  func()
 	blobSlots   *blobSlots
+	quiet       *quiet
 	BulkEntries int
 	PrefetchN   int
 	PrefetchB   int64
@@ -66,7 +67,7 @@ type Cache struct {
 
 func NewCache(st Store, dir string) *Cache {
 	return &Cache{
-		Store: st, Dir: dir, blobSlots: blobPrefetchSlots, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8, Pipeline: 5,
+		Store: st, Dir: dir, blobSlots: blobPrefetchSlots, quiet: nodeQuiet, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8, Pipeline: 5,
 		Trees:    NewTreeCache(DefaultTreeEntries),
 		have:     map[gitpack.SHA]struct{}{},
 		inflight: map[gitpack.SHA]chan struct{}{},
@@ -150,38 +151,45 @@ func (c *Cache) TreeLimit(ctx context.Context, sha gitpack.SHA, bulk int) (*Tree
 
 func (c *Cache) treeBulk(ctx context.Context, sha gitpack.SHA, bulk int) (*Tree, int, error) {
 	for {
-		t, wait := c.Trees.claim(ctx, sha)
+		t, r, mine := c.Trees.claim(ctx, sha)
 		if t != nil {
 			c.TreeHits.Add(1)
 			return t, 0, nil
 		}
-		if wait != nil {
-			start := time.Now()
-			select {
-			case <-wait:
-			case <-ctx.Done():
-			}
-			tel.OpTraceFrom(ctx).Since(tel.WaitFetch, start)
-			if err := ctx.Err(); err != nil {
-				return nil, 0, err
-			}
-			continue
+		start := time.Now()
+		if mine {
+			c.TreeMisses.Add(1)
+			go func() {
+				r.ts, r.err = c.bulkTrees(r.ctx, sha, bulk)
+				c.Trees.finish(r.ctx, sha, r.ts, r.err == nil)
+			}()
 		}
-		c.TreeMisses.Add(1)
-		ts, err := c.bulkTrees(ctx, sha, bulk)
-		c.Trees.finish(ctx, sha, ts, err == nil)
-		if err != nil {
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			c.Trees.leave(ctx, r)
+		}
+		if !mine {
+			tel.OpTraceFrom(ctx).Since(tel.WaitFetch, start)
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
+		if r.err != nil && !mine {
+			continue
+		}
+		if r.err != nil {
+			return nil, 0, r.err
+		}
+		if !mine {
+			c.TreeHits.Add(1)
+			return r.ts[0], 0, nil
+		}
 		n := 0
-		for _, t := range ts {
+		for _, t := range r.ts {
 			n += len(t.Entries)
 		}
-		for _, t := range ts {
-			if t.SHA == sha {
-				return t, n, nil
-			}
-		}
+		return r.ts[0], n, nil
 	}
 }
 

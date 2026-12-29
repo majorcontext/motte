@@ -121,6 +121,7 @@ func closeHost(w transport.Workspace) {
 
 // mountVolume undoes its steps in reverse order on failure and keeps the volume directory.
 func (t *Transport) mountVolume(ctx context.Context, w transport.Workspace, o overlayPaths) (*attachment, error) {
+	defer store.Busy()()
 	m := t.mountOps()
 	cfg := t.lowerConfig(w)
 	base := cfg

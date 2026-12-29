@@ -242,6 +242,8 @@ type largeReader struct {
 	off   int64
 	buf   []byte
 	ahead map[int64]*largeRange
+	// shared makes the reads go through the range cache, for a file that many requests read at one time.
+	shared bool
 }
 
 type largeRange struct {
@@ -299,12 +301,7 @@ func (r *largeReader) start(at int64) *largeRange {
 	go func() {
 		defer close(rg.done)
 		k := rangeKey{pack: r.key, off: at, end: min(at+largeRangeBytes, r.size)}
-		release, err := r.s.admitRead(r.ctx, readBudgetFactor*(k.end-k.off))
-		if rg.err = err; err != nil {
-			return
-		}
-		defer release()
-		d, err := r.s.readRange(r.ctx, r.s.st, k)
+		d, err := r.read(k)
 		switch {
 		case err != nil:
 			rg.err = mapNotFound(err)
@@ -315,4 +312,16 @@ func (r *largeReader) start(at int64) *largeRange {
 		}
 	}()
 	return rg
+}
+
+func (r *largeReader) read(k rangeKey) ([]byte, error) {
+	if r.shared {
+		return r.s.sharedRange(r.ctx, r.s.st, k)
+	}
+	release, err := r.s.admitRead(r.ctx, readBudgetFactor*(k.end-k.off))
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return r.s.readRange(r.ctx, r.s.st, k)
 }

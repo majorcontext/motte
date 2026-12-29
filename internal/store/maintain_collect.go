@@ -125,7 +125,7 @@ func (s *Service) collectDue(ctx context.Context, repo Repo, prefix string, due 
 	}
 	done := make([]string, 0, len(taken))
 	for _, key := range taken {
-		isPack := strings.HasSuffix(key, ".pack") || strings.HasSuffix(key, ".npack")
+		ranged := strings.HasSuffix(key, ".pack") || strings.HasSuffix(key, ".npack") || strings.HasSuffix(key, ".chunk")
 		if keys[key] {
 			done = append(done, key)
 			continue
@@ -143,7 +143,7 @@ func (s *Service) collectDue(ctx context.Context, repo Repo, prefix string, due 
 			deleted++
 		}
 		done = append(done, key)
-		if isPack {
+		if ranged {
 			s.rcache.dropPack(prefix + "/" + key)
 		}
 		s.stats.deleted.Add(1)

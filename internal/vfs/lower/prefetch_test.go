@@ -1,14 +1,22 @@
 package lower
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/tel"
 )
 
 type layerStore struct {
@@ -160,4 +168,98 @@ func TestCloseEndsABlobPrefetchThatWaitsOnTheStore(t *testing.T) {
 	v := openLayer(t, s, root, Config{})
 	<-entered
 	v.Close()
+}
+
+// The limit of a mount ends the wait of the mount and not the tree read, or each try would ask for the tree from the start.
+func TestAMountThatIsTriedAgainTakesTheRunningTreeReadOfItsRepository(t *testing.T) {
+	t.Parallel()
+	s := &layerStore{}
+	root, _ := layerTree(s)
+	started, gate := make(chan struct{}, 3), make(chan struct{})
+	s.onTree = func(int) {
+		started <- struct{}{}
+		<-gate
+	}
+	mine, other := store.NewTreeCache(1<<20), store.NewTreeCache(1<<20)
+	mount := func(ctx context.Context, trees *store.TreeCache) chan error {
+		done := make(chan error, 1)
+		go func() {
+			v, err := New(ctx, Config{Store: s, CacheDir: t.TempDir(), Trees: trees, Tree: root})
+			if err == nil {
+				v.Close()
+			}
+			done <- err
+		}()
+		return done
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	first := mount(ctx, mine)
+	<-started
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the first try gave %v while its read ran, want its own end", err)
+	}
+	second, elsewhere := mount(t.Context(), mine), mount(t.Context(), other)
+	<-started
+	close(gate)
+	for _, done := range []chan error{second, elsewhere} {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	if got := s.treeCalls.Load(); got != 2 {
+		t.Errorf("tree reads = %d, want one for each repository", got)
+	}
+}
+
+type claimStore struct {
+	*layerStore
+	store.ChunkSink
+	claims chan string
+}
+
+func (s *claimStore) LayerChunks(context.Context, string) ([]api.LayerChunk, error) {
+	return nil, client.ErrNotFound
+}
+
+func (s *claimStore) ClaimLayerChunks(_ context.Context, key string) (string, error) {
+	s.claims <- key
+	return api.LayerChunksBusy, nil
+}
+
+func TestALayerMountWithAKeyAsksToBuildTheChunksAfterItsPrefetch(t *testing.T) {
+	t.Parallel()
+	s := &claimStore{layerStore: &layerStore{blobs: map[gitpack.SHA][]byte{}}, claims: make(chan string)}
+	var files []store.Entry
+	for i := range 160 {
+		name := fmt.Sprintf("%03d", i)
+		body := strings.Repeat(name+" ", 15<<10)
+		f := blobEntry(name, body)
+		s.blobs[f.SHA] = []byte(body)
+		files = append(files, f)
+	}
+	root := gitpack.Hash(gitpack.Tree, store.EncodeTree(files))
+	s.trees = map[gitpack.SHA]*store.Tree{root: store.NewTree(root, files)}
+	var logs bytes.Buffer
+	v, err := New(t.Context(), Config{Telemetry: tel.Telemetry{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, Store: s, CacheDir: t.TempDir(), Tree: root, Layer: true, Prefetch: true, LayerKey: "the key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := sync.OnceFunc(v.Close)
+	t.Cleanup(end)
+	if got := <-s.claims; got != "the key" {
+		t.Errorf("claim of %q", got)
+	}
+	if chunks, batches := LayerFills(); chunks != 0 || batches != 1 {
+		t.Errorf("fills = %d by chunks and %d by batches, want 1 by batches", chunks, batches)
+	}
+	for _, f := range files {
+		if !v.c.HasBlob(f.SHA) {
+			t.Fatal("the claim came before the end of the prefetch")
+		}
+	}
+	end()
+	if out := logs.String(); !strings.Contains(out, "msg=vfs.layer.fill tree="+root.String()+" source=batches outcome=done duration_ms=") {
+		t.Errorf("the log has no record of the fill: %s", out)
+	}
 }

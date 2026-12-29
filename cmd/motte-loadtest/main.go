@@ -17,12 +17,13 @@ import (
 	"go.majorcontext.com/motte/signing"
 )
 
-const usage = `usage: motte-loadtest gen|run|serve|bench|baseline|maintbench [flags]
+const usage = `usage: motte-loadtest gen|run|serve|bench|baseline|maintbench|burst [flags]
   gen    build a repository of -objects objects and write its manifest and samples to -out
   run    drive the clients of -mix, or the agents of -scenario agents, against the repository of -out and print a report
   serve  run a local service on a filesystem bucket and SQLite, with -latency added to each bucket read
   maintbench  run a service in this process with a bucket that adds -latency to every call, land at a steady rate, and report land latency, layers, packs and walk reads
   bench  run a service, PostgreSQL and the load client in containers of this host on a real bucket, alone or as A/B pairs
+  burst  start many workspaces on nodes with empty caches in a short time beside small requests, and report the waits
   baseline  record the baselines of the native read, write, land, maintenance and delete paths on a local service with injected bucket latency`
 
 func main() {
@@ -44,6 +45,10 @@ func main() {
 		err = baseline.Run(ctx, os.Args[2:])
 	case "bench":
 		err = runBench(ctx, os.Args[2:])
+	case "burst":
+		err = runBurst(ctx, os.Args[2:])
+	case "burst-node":
+		err = runBurstNode(ctx, os.Stdin, os.Stdout)
 	case "maintbench":
 		err = runMaintBench(ctx, os.Args[2:])
 	default:

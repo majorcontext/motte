@@ -133,7 +133,7 @@ func mountLayers(ctx context.Context, m mounter, e layerEnv) ([]*layerMount, err
 			d, err := ds[i], r.err
 			var lm *layerMount
 			if err == nil {
-				lm, err = mountTree(ctx, m, e, len(out), r.row.Tree)
+				lm, err = mountTree(ctx, m, e, len(out), d.key, r.row.Tree)
 			}
 			if err == nil {
 				add(lm, want{key: d.key})
@@ -257,7 +257,7 @@ func startPacks(e layerEnv, target string, y *layer) {
 
 func mountRecorded(ctx context.Context, m mounter, e layerEnv, look *lookups, i int, w want) (*layerMount, error) {
 	if w.id != "" {
-		return mountTree(ctx, m, e, i, w.id)
+		return mountTree(ctx, m, e, i, w.tree(), w.id)
 	}
 	return mountLayer(ctx, m, e, look, i, w.tree())
 }
@@ -267,14 +267,15 @@ func mountLayer(ctx context.Context, m mounter, e layerEnv, look *lookups, i int
 	if err != nil {
 		return nil, err
 	}
-	return mountTree(ctx, m, e, i, row.Tree)
+	return mountTree(ctx, m, e, i, key, row.Tree)
 }
 
-func mountTree(ctx context.Context, m mounter, e layerEnv, i int, id string) (*layerMount, error) {
+func mountTree(ctx context.Context, m mounter, e layerEnv, i int, key, id string) (*layerMount, error) {
 	tree, err := gitpack.ParseSHA(id)
 	if err != nil {
 		return nil, err
 	}
+	e.cfg.LayerKey = key
 	ref, err := e.set.acquire(ctx, m, e, tree)
 	if err != nil {
 		return nil, err

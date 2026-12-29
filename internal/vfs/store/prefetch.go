@@ -87,6 +87,40 @@ func (s *slotShare) leave() {
 	}
 }
 
+// run calls work from n workers until it has no more, and returns the time that they rested together. A worker rests, and
+// counts as inactive, after a call that saw a long silence of the store; taken ends the rests. The caller has entered,
+// and run leaves for it.
+func (s *slotShare) run(ctx context.Context, n int, taken <-chan struct{}, work func() (silence time.Duration, more bool)) time.Duration {
+	var wg sync.WaitGroup
+	var total atomic.Int64
+	s.mu.Lock()
+	s.active += n
+	s.mu.Unlock()
+	for range n {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				silence, more := work()
+				if !more {
+					break
+				}
+				if silence < busySilence {
+					continue
+				}
+				s.leave()
+				rested, again := restAfter(ctx, silence, taken)
+				total.Add(int64(rested))
+				if !again || s.enter(ctx) != nil {
+					return
+				}
+			}
+			s.leave()
+		})
+	}
+	s.leave()
+	wg.Wait()
+	return time.Duration(total.Load())
+}
+
 type TreePrefetch struct {
 	Trees, Entries int
 	Calls          int
@@ -242,7 +276,9 @@ func prefetchClass(name string) int {
 	return 2
 }
 
-func (c *Cache) collectBlobs(ctx context.Context, root gitpack.SHA, maxEntries int) (classes [3][]prefetchBlob, held int, cut bool) {
+// walkBlobs calls blob once for each content of the cached trees below root, a directory before what is below it. cut
+// says that it stopped at maxEntries entries, and gaps that the cache lacks a tree.
+func (c *Cache) walkBlobs(ctx context.Context, root gitpack.SHA, maxEntries int, blob func(Entry)) (cut, gaps bool) {
 	visited := 0
 	seenTree := map[gitpack.SHA]struct{}{root: {}}
 	seenBlob := map[gitpack.SHA]struct{}{}
@@ -252,11 +288,11 @@ func (c *Cache) collectBlobs(ctx context.Context, root gitpack.SHA, maxEntries i
 		stack = stack[:len(stack)-1]
 		t := c.CachedTree(ctx, sha)
 		if t == nil {
+			gaps = true
 			continue
 		}
 		if visited += len(t.Entries); visited > maxEntries {
-			cut = true
-			break
+			return true, gaps
 		}
 		var dirs []gitpack.SHA
 		for _, e := range t.Entries {
@@ -266,42 +302,47 @@ func (c *Cache) collectBlobs(ctx context.Context, root gitpack.SHA, maxEntries i
 					seenTree[e.SHA] = struct{}{}
 					dirs = append(dirs, e.SHA)
 				}
-			case e.IsGitlink() || e.Size > PrefetchBlobMax:
+			case e.IsGitlink():
 			default:
-				if _, dup := seenBlob[e.SHA]; dup {
-					continue
+				if _, dup := seenBlob[e.SHA]; !dup {
+					seenBlob[e.SHA] = struct{}{}
+					blob(e)
 				}
-				seenBlob[e.SHA] = struct{}{}
-				if c.candidateHeld(context.Background(), e) {
-					held++
-					continue
-				}
-				k := prefetchClass(e.Name)
-				classes[k] = append(classes[k], prefetchBlob{e.SHA, e.Size})
 			}
 		}
 		for i := len(dirs) - 1; i >= 0; i-- {
 			stack = append(stack, dirs[i])
 		}
 	}
+	return false, gaps
+}
+
+func (c *Cache) collectBlobs(ctx context.Context, root gitpack.SHA, maxEntries int) (classes [3][]prefetchBlob, held int, cut bool) {
+	cut, _ = c.walkBlobs(ctx, root, maxEntries, func(e Entry) {
+		if e.Size > PrefetchBlobMax {
+			return
+		}
+		if c.candidateHeld(context.Background(), e) {
+			held++
+			return
+		}
+		k := prefetchClass(e.Name)
+		classes[k] = append(classes[k], prefetchBlob{e.SHA, e.Size})
+	})
 	return classes, held, cut
 }
 
-func (c *Cache) PrefetchBlobs(ctx context.Context, root gitpack.SHA, maxEntries int, maxBytes int64) (BlobPrefetch, error) {
-	var out BlobPrefetch
+// background counts work that Close waits for, and returns a context that Close cancels.
+func (c *Cache) background(ctx context.Context) (context.Context, func(), error) {
 	c.initBackground()
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.closed.Load() {
-		c.mu.Unlock()
-		return out, context.Canceled
+		return nil, nil, context.Canceled
 	}
 	c.bgWG.Add(1)
-	c.mu.Unlock()
-	defer c.bgWG.Done()
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	done := make(chan struct{})
-	defer close(done)
 	go func() {
 		select {
 		case <-c.stop:
@@ -309,6 +350,16 @@ func (c *Cache) PrefetchBlobs(ctx context.Context, root gitpack.SHA, maxEntries 
 		case <-done:
 		}
 	}()
+	return ctx, func() { close(done); cancel(); c.bgWG.Done() }, nil
+}
+
+func (c *Cache) PrefetchBlobs(ctx context.Context, root gitpack.SHA, maxEntries int, maxBytes int64) (BlobPrefetch, error) {
+	var out BlobPrefetch
+	ctx, end, err := c.background(ctx)
+	if err != nil {
+		return out, err
+	}
+	defer end()
 	if err := acquireSlot(ctx, c.blobSlots.lists); err != nil {
 		return out, err
 	}
@@ -396,32 +447,7 @@ func (c *Cache) PrefetchBlobs(ctx context.Context, root gitpack.SHA, maxEntries 
 		}
 		return silence, err == nil
 	}
-	var wg sync.WaitGroup
-	share.active += PrefetchWorkers
-	for range PrefetchWorkers {
-		wg.Go(func() {
-			for ctx.Err() == nil {
-				silence, more := work()
-				if !more {
-					break
-				}
-				if silence < busySilence {
-					continue
-				}
-				share.leave()
-				rested, again := restAfter(ctx, silence, taken)
-				mu.Lock()
-				out.Rested += rested
-				mu.Unlock()
-				if !again || share.enter(ctx) != nil {
-					return
-				}
-			}
-			share.leave()
-		})
-	}
-	share.leave()
-	wg.Wait()
+	out.Rested = share.run(ctx, PrefetchWorkers, taken, work)
 	if firstErr != nil || ctx.Err() != nil {
 		out.Complete = false
 		if firstErr == nil {

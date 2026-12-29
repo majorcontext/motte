@@ -9,8 +9,10 @@ import (
 	"sync"
 	"time"
 
+	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/layerrow"
 	"go.majorcontext.com/motte/internal/vfs/store"
 )
 
@@ -154,4 +156,50 @@ func (s *refStore) TreeIndex(ctx context.Context, root gitpack.SHA, maxEntries i
 		}
 		return ix.TreeIndex(ctx, root, maxEntries)
 	})
+}
+
+// tryChunks is try for the calls of a store of chunks. A store with none answers as a layer with no chunks.
+func tryChunks[T any](ctx context.Context, s *refStore, fn func(store.ChunkSink) (T, error)) (T, error) {
+	return try(ctx, s, func(st store.Store) (T, error) {
+		cs, ok := st.(store.ChunkSink)
+		if !ok {
+			var zero T
+			return zero, client.ErrNotFound
+		}
+		return fn(cs)
+	})
+}
+
+func (s *refStore) LayerChunks(ctx context.Context, key string) ([]api.LayerChunk, error) {
+	return tryChunks(ctx, s, func(st store.ChunkSink) ([]api.LayerChunk, error) { return st.LayerChunks(ctx, key) })
+}
+
+func (s *refStore) OpenLayerChunk(ctx context.Context, name string) (io.ReadCloser, error) {
+	return tryChunks(ctx, s, func(st store.ChunkSink) (io.ReadCloser, error) { return st.OpenLayerChunk(ctx, name) })
+}
+
+func (s *refStore) Layer(ctx context.Context, key string) (layerrow.Row, error) {
+	return tryChunks(ctx, s, func(st store.ChunkSink) (layerrow.Row, error) { return st.Layer(ctx, key) })
+}
+
+func (s *refStore) LayersByBase(ctx context.Context, base string) ([]layerrow.Row, error) {
+	return tryChunks(ctx, s, func(st store.ChunkSink) ([]layerrow.Row, error) { return st.LayersByBase(ctx, base) })
+}
+
+func (s *refStore) ClaimLayerChunks(ctx context.Context, key string) (string, error) {
+	return tryChunks(ctx, s, func(st store.ChunkSink) (string, error) { return st.ClaimLayerChunks(ctx, key) })
+}
+
+func (s *refStore) PutLayerChunk(ctx context.Context, name string, size int64, r io.ReaderAt) error {
+	_, err := tryChunks(ctx, s, func(st store.ChunkSink) (struct{}, error) {
+		return struct{}{}, st.PutLayerChunk(ctx, name, size, r)
+	})
+	return err
+}
+
+func (s *refStore) PutLayerChunks(ctx context.Context, key string, names []string) error {
+	_, err := tryChunks(ctx, s, func(st store.ChunkSink) (struct{}, error) {
+		return struct{}{}, st.PutLayerChunks(ctx, key, names)
+	})
+	return err
 }

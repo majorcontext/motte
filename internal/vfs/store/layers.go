@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 
+	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/layerrow"
 )
@@ -37,4 +39,36 @@ func layerErr(err error) error {
 		return fmt.Errorf("%w: %w", layerrow.ErrNotFound, err)
 	}
 	return err
+}
+
+func (s *HTTPStore) LayerChunks(ctx context.Context, key string) ([]api.LayerChunk, error) {
+	ctx, cl := s.begin(ctx, "vcs.client.layer.chunks", "/v1/vcs/layers/{key}/chunks")
+	out, err := s.c().LayerChunks(ctx, key)
+	return out, cl.end(ctx, len(out), err)
+}
+
+// OpenLayerChunk returns a reader of the stored bytes of a chunk. The span ends when the body starts.
+func (s *HTTPStore) OpenLayerChunk(ctx context.Context, name string) (io.ReadCloser, error) {
+	ctx, cl := s.begin(ctx, "vcs.client.layer.chunk.get", "/v1/vcs/layer-chunks/{name}")
+	s.c()
+	_, rc, err := s.download.OpenLayerChunk(ctx, name)
+	return rc, cl.end(ctx, 1, err)
+}
+
+func (s *HTTPStore) ClaimLayerChunks(ctx context.Context, key string) (string, error) {
+	ctx, cl := s.begin(ctx, "vcs.client.layer.chunks.claim", "/v1/vcs/layers/{key}/chunks")
+	state, err := s.c().ClaimLayerChunks(ctx, key)
+	return state, cl.end(ctx, 0, err)
+}
+
+func (s *HTTPStore) PutLayerChunk(ctx context.Context, name string, size int64, r io.ReaderAt) error {
+	ctx, cl := s.begin(ctx, "vcs.client.layer.chunk.put", "/v1/vcs/layer-chunks/{name}")
+	_, err := s.blobs().PutLayerChunk(ctx, name, size, io.NewSectionReader(r, 0, size))
+	return cl.end(ctx, 1, err)
+}
+
+func (s *HTTPStore) PutLayerChunks(ctx context.Context, key string, names []string) error {
+	ctx, cl := s.begin(ctx, "vcs.client.layer.chunks.put", "/v1/vcs/layers/{key}/chunks")
+	_, err := s.c().PutLayerChunks(ctx, key, names)
+	return cl.end(ctx, len(names), err)
 }

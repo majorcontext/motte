@@ -97,6 +97,17 @@ func TestMaintenanceRemovesAChunkThatNoLayerLists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	open := func() error {
+		rc, err := w.svc.OpenLayerChunk(bucket.WithBulk(ctx, true), repo, c)
+		if err == nil {
+			_, err = io.Copy(io.Discard, rc)
+			_ = rc.Close()
+		}
+		return err
+	}
+	if err := open(); err != nil {
+		t.Fatal(err)
+	}
 	for _, step := range []struct {
 		after time.Duration
 		kept  bool
@@ -115,6 +126,9 @@ func TestMaintenanceRemovesAChunkThatNoLayerLists(t *testing.T) {
 	}
 	if _, err := w.meta.LayerChunk(ctx, repo.String(), name); !errors.Is(err, meta.ErrNotFound) {
 		t.Errorf("the record = %v, want ErrNotFound", err)
+	}
+	if err := open(); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("a read of the removed chunk = %v, want ErrNotFound", err)
 	}
 }
 
@@ -169,5 +183,36 @@ func TestAChunkIsNotUploadedWhenItsRetiredRecordIsOldAlready(t *testing.T) {
 	_, err := svc.PutLayerChunk(t.Context(), repo, name, store.ChunkBody{Reader: bytes.NewReader(raw), Size: int64(len(raw)), Stop: func() {}}, nil)
 	if keys, _ := st.List(t.Context(), "", "", 10); !errors.Is(err, context.DeadlineExceeded) || len(keys) != 0 {
 		t.Errorf("put = %v with the keys %v, want the end of its time and no object", err, keys)
+	}
+}
+
+// Many nodes read the same chunks when a burst of them starts, so the bytes from the bucket must not grow with the nodes.
+func TestReadersOfOneChunkShareItsBucketReads(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.push(1)
+	if _, err := w.meta.Claim(t.Context(), "ws1", 1, "o1", repo.String()); err != nil {
+		t.Fatal(err)
+	}
+	name, raw := oneBlobChunk(t)
+	c, err := w.svc.PutLayerChunk(t.Context(), repo, name, store.ChunkBody{Reader: bytes.NewReader(raw), Size: int64(len(raw))}, func(ctx context.Context, c meta.LayerChunk) (meta.LayerChunk, error) {
+		return w.meta.PutLayerChunk(ctx, "ws1", 1, repo.String(), c)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := w.svc.CacheStats().RangeReads
+	for range 3 {
+		rc, err := w.svc.OpenLayerChunk(bucket.WithBulk(t.Context(), true), repo, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := io.ReadAll(rc); err != nil || !bytes.Equal(got, raw) {
+			t.Fatalf("read %d bytes, %v", len(got), err)
+		}
+		_ = rc.Close()
+	}
+	if n := w.svc.CacheStats().RangeReads - before; n != 1 {
+		t.Errorf("3 reads of a chunk of one range made %d bucket reads, want 1", n)
 	}
 }

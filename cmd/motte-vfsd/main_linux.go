@@ -174,7 +174,7 @@ func runCSI(ctx context.Context, args []string) error {
 	volumes := func() (served, lost int, err error) {
 		return countVolumes(p.Targets, p.Unfinished, func() ([][]string, error) { return fuseoverlay.PodMounts("/proc", *state, repos.MountType) })
 	}
-	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, LostServers: lower.LostServers, LostVolumes: lostVolumes(owner.Load, volumes), Spans: spanCounts, Hist: histFigures}).Run(ctx)
+	go (&tel.Health{Logger: logger, Node: *node, Mounts: p.Mounts, Tier2: store.Tier2Bytes, Tier2Evictions: store.Tier2Evictions, Tier2WriteFailures: store.Tier2WriteFailures, LostServers: lower.LostServers, LostVolumes: lostVolumes(owner.Load, volumes), Spans: spanCounts, LayerFills: lower.LayerFills, Hist: histFigures}).Run(ctx)
 	wire, err := wireCSITakeover(ctx, csiTakeoverEnv{
 		p: p, logger: logger, takeover: *takeover, pod: self, handoff: handoff,
 		endpoint: *endpoint, cacheDir: cacheDir, stopPlugin: stopPlugin,

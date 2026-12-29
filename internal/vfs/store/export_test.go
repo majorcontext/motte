@@ -67,3 +67,9 @@ func ShareNewPrefetchSlots(caches ...*Cache) {
 		c.blobSlots = slots
 	}
 }
+
+// OwnQuiet gives the cache mounts and prefetches of its own, and returns what begins one.
+func OwnQuiet(c *Cache) func() (done func()) {
+	c.quiet = newQuiet()
+	return c.quiet.busy
+}

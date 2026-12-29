@@ -31,6 +31,8 @@ type Health struct {
 	LostVolumes func() (int, error)
 	// Spans, when set, returns the spans that the relay exported, dropped from a full queue and lost to a failed send.
 	Spans func() (exported, dropped, failed int64)
+	// LayerFills, when set, returns the prefetches of layers that read chunks, and those that read as much in batches.
+	LayerFills func() (chunks, batches int64)
 	// Hist, when set, returns the figures of the history directories of the process.
 	Hist  func() HistFigures
 	Every time.Duration
@@ -79,6 +81,10 @@ func (h *Health) emit(ctx context.Context) {
 	if h.Spans != nil {
 		x, d, f := h.Spans()
 		args = append(args, slog.Int64("spans_exported", x), slog.Int64("spans_dropped", d), slog.Int64("spans_failed", f))
+	}
+	if h.LayerFills != nil {
+		c, b := h.LayerFills()
+		args = append(args, slog.Int64("layer_fills_chunks", c), slog.Int64("layer_fills_batches", b))
 	}
 	if h.Hist != nil {
 		f := h.Hist()
