@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,7 +95,7 @@ func layerChunkRules(t *testing.T, s meta.Store) {
 	is(t, err, meta.ErrClaimLost)
 	_, err = s.RenewLayerChunk(ctx, "ws1", 2, repoText, c.Name)
 	is(t, err, meta.ErrClaimLost)
-	_, err = s.PutLayerChunkList(ctx, "ws1", 2, repoText, layerKey(0), []string{c.Name})
+	_, err = s.PutLayerChunkList(ctx, "ws1", 2, repoText, layerKey(0), "", []string{c.Name})
 	is(t, err, meta.ErrClaimLost)
 	_, err = s.ClaimLayerChunks(ctx, "ws1", 2, repoText, layerKey(0), time.Minute)
 	is(t, err, meta.ErrClaimLost)
@@ -117,7 +118,7 @@ func layerChunkClaim(t *testing.T, s meta.Store) {
 	want("ws2", time.Hour, meta.ChunksYours)
 	want("ws1", time.Hour, meta.ChunksBusy)
 	names := putChunks(t, s, 1)
-	_, err = s.PutLayerChunkList(ctx, "ws1", 1, repoText, layerKey(0), names)
+	_, err = s.PutLayerChunkList(ctx, "ws1", 1, repoText, layerKey(0), "", names)
 	ok(t, err)
 	want("ws2", time.Hour, meta.ChunksStored)
 }
@@ -127,19 +128,33 @@ func layerChunkLists(t *testing.T, s meta.Store) {
 	names := putChunks(t, s, 3)
 	_, err := s.LayerChunkList(ctx, repoText, layerKey(0))
 	is(t, err, meta.ErrNotFound)
-	_, err = s.PutLayerChunkList(ctx, "ws1", 1, repoText, layerKey(9), names)
+	_, err = s.PutLayerChunkList(ctx, "ws1", 1, repoText, layerKey(9), "", names)
 	is(t, err, meta.ErrNotFound)
-	_, err = s.PutLayerChunkList(ctx, "ws1", 1, repoText, layerKey(0), append(names[:2:2], layerChunk(9).Name))
+	_, err = s.PutLayerChunkList(ctx, "ws1", 1, repoText, layerKey(0), "", append(names[:2:2], layerChunk(9).Name))
 	is(t, err, meta.ErrChunkGone)
 	_, err = s.LayerChunkList(ctx, repoText, layerKey(0))
 	is(t, err, meta.ErrNotFound)
 
-	want := []meta.LayerChunk{layerChunk(2), layerChunk(0)}
-	for _, list := range [][]string{{names[2], names[0]}, {names[1]}} {
-		if got, err := s.PutLayerChunkList(ctx, "ws1", 1, repoText, layerKey(0), list); err != nil || !slices.Equal(got, want) {
-			t.Fatalf("put of a list = %+v, %v, want the first one", got, err)
+	otherTree := func(when string) {
+		t.Helper()
+		if _, err := s.PutLayerChunkList(ctx, "ws1", 1, repoText, layerKey(0), strings.Repeat("e", 40), names); !errors.Is(err, meta.ErrNotFound) {
+			t.Errorf("a list of another tree %s = %v, want ErrNotFound", when, err)
 		}
 	}
+	otherTree("before the first list")
+	_, err = s.LayerChunkList(ctx, repoText, layerKey(0))
+	is(t, err, meta.ErrNotFound)
+
+	want := []meta.LayerChunk{layerChunk(2), layerChunk(0)}
+	if got, err := s.PutLayerChunkList(ctx, "ws1", 1, repoText, layerKey(0), treeA, []string{names[2], names[0]}); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("put of a list = %+v, %v", got, err)
+	}
+	for _, tree := range []string{"", treeA} {
+		if got, err := s.PutLayerChunkList(ctx, "ws1", 1, repoText, layerKey(0), tree, names[1:2]); err != nil || !slices.Equal(got, want) {
+			t.Fatalf("put of a second list = %+v, %v, want the first one", got, err)
+		}
+	}
+	otherTree("after the first list")
 	if got, err := s.LayerChunkList(ctx, repoText, layerKey(0)); err != nil || !slices.Equal(got, want) {
 		t.Errorf("list = %+v, %v", got, err)
 	}
@@ -181,7 +196,7 @@ func layerChunkListAgainstDrop(t *testing.T, s meta.Store) {
 				_, err := s.DropLayerChunks(ctx, repoText, time.Now().Add(time.Hour), time.Now(), 10)
 				return err
 			}
-			got, err := s.PutLayerChunkList(ctx, "ws1", 1, repoText, layerKey(i), names)
+			got, err := s.PutLayerChunkList(ctx, "ws1", 1, repoText, layerKey(i), "", names)
 			if errors.Is(err, meta.ErrChunkGone) {
 				return nil
 			}

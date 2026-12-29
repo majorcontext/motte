@@ -78,7 +78,7 @@ func seedRepo(t *testing.T, s meta.Store, path string, n int) []string {
 		ok(t, s.RetireFiles(ctx, rt, []string{layerChunk(i).Object}, t0))
 		_, err = s.PutLayerChunk(ctx, ws, 1, rt, layerChunk(i))
 		ok(t, err)
-		_, err = s.PutLayerChunkList(ctx, ws, 1, rt, layerKey(i), []string{layerChunk(i).Name})
+		_, err = s.PutLayerChunkList(ctx, ws, 1, rt, layerKey(i), "", []string{layerChunk(i).Name})
 		ok(t, err)
 	}
 	ok(t, s.SetHistoryMark(ctx, rt, commitA, meta.HistoryMark{}))
@@ -235,7 +235,7 @@ func fencedWritesRefuse(t *testing.T, s meta.Store, sfx string) {
 		{"put layer chunk", func() error { _, err := s.PutLayerChunk(ctx, ws, 1, rt, layerChunk(9)); return err }},
 		{"renew layer chunk", func() error { _, err := s.RenewLayerChunk(ctx, ws, 1, rt, layerChunk(0).Name); return err }},
 		{"put layer chunk list", func() error {
-			_, err := s.PutLayerChunkList(ctx, ws, 1, rt, layerKey(0), []string{layerChunk(0).Name})
+			_, err := s.PutLayerChunkList(ctx, ws, 1, rt, layerKey(0), "", []string{layerChunk(0).Name})
 			return err
 		}},
 		{"drop layer chunks", func() error { _, err := s.DropLayerChunks(ctx, rt, time.Now(), time.Now(), 9); return err }},

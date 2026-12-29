@@ -75,10 +75,13 @@ func (s *Server) putLayerChunks(w http.ResponseWriter, r *http.Request, c call) 
 		}
 		seen[name] = true
 	}
+	if req.Tree != "" && !lowerHex(req.Tree, 40, 40) {
+		return store.ErrInvalid
+	}
 	if !layerKey(key) || len(seen) == 0 || len(seen) > maxLayerChunks {
 		return store.ErrInvalid
 	}
-	cs, err := s.fenced(c).PutLayerChunkList(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, key, req.Chunks)
+	cs, err := s.fenced(c).PutLayerChunkList(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, key, req.Tree, req.Chunks)
 	if errors.Is(err, meta.ErrChunkGone) {
 		return errChunksMissing
 	}

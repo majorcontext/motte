@@ -104,7 +104,7 @@ func earlierPlacementNeverWrites(t *testing.T, s meta.Store) {
 	is(t, err, meta.ErrClaimLost)
 	_, err = first.RenewLayerChunk(ctx, "ws1", 1, repoText, c)
 	is(t, err, meta.ErrClaimLost)
-	_, err = first.PutLayerChunkList(ctx, "ws1", 1, repoText, "chunked", []string{c})
+	_, err = first.PutLayerChunkList(ctx, "ws1", 1, repoText, "chunked", "", []string{c})
 	is(t, err, meta.ErrClaimLost)
 	if got, err := s.Refs(ctx, repoText); err != nil || len(got) != 1 || got[0].Commit != commitA {
 		t.Errorf("refs = %+v, %v after refused writes", got, err)
@@ -120,7 +120,7 @@ func earlierPlacementNeverWrites(t *testing.T, s meta.Store) {
 	ok(t, err)
 	_, err = second.RenewLayerChunk(ctx, "ws1", 1, repoText, c)
 	ok(t, err)
-	_, err = second.PutLayerChunkList(ctx, "ws1", 1, repoText, "chunked", []string{c})
+	_, err = second.PutLayerChunkList(ctx, "ws1", 1, repoText, "chunked", "", []string{c})
 	ok(t, err)
 	_, err = second.SwapOpHeads(ctx, "ws1", 1, repoText, heads.Generation, []string{opB})
 	ok(t, err)

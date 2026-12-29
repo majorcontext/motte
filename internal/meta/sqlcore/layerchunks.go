@@ -44,8 +44,8 @@ var (
 	RenewLayerChunk = `UPDATE layer_chunks SET named_at = ?5 WHERE repo = ?3 AND name = ?4 AND ` + FenceHolds("?6") + ` RETURNING ` + chunkColumns
 
 	// ListLayerChunks marks the layer when every chunk of the JSON list ?5 has a row, and FillLayerChunks then writes the
-	// rows of the list, in one transaction: ?4 key, ?6 the placement.
+	// rows of the list, in one transaction: ?4 key, ?6 the placement, ?7 the tree of the layer or empty.
 	ListLayerChunks = `UPDATE layers SET chunked = 1, chunk_holder = '', chunk_until = 0
-		WHERE repo = ?3 AND key = ?4 AND chunked = 0 AND ` + FenceHolds("?6") + `
+		WHERE repo = ?3 AND key = ?4 AND chunked = 0 AND (?7 = '' OR tree = ?7) AND ` + FenceHolds("?6") + `
 		AND NOT EXISTS (SELECT 1 FROM json_each(?5) AS j WHERE NOT EXISTS (SELECT 1 FROM layer_chunks AS c WHERE c.repo = ?3 AND c.name = j.value))`
 )

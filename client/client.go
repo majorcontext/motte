@@ -773,10 +773,11 @@ func (c *Client) LayerChunks(ctx context.Context, key string) ([]api.LayerChunk,
 }
 
 // PutLayerChunks stores the names of the chunks of a layer and returns the stored list, which is that of the first
-// writer. A chunk that is not stored is ErrLayerIncomplete.
-func (c *Client) PutLayerChunks(ctx context.Context, key string, names []string) ([]api.LayerChunk, error) {
+// writer. A chunk that is not stored is ErrLayerIncomplete. tree is the tree that the chunks were packed from: a layer
+// with another one is ErrNotFound. An empty tree compares nothing.
+func (c *Client) PutLayerChunks(ctx context.Context, key, tree string, names []string) ([]api.LayerChunk, error) {
 	var out api.LayerChunks
-	err := c.do(ctx, http.MethodPut, "/v1/vcs/layers"+segs(key)+"/chunks", api.PutLayerChunksRequest{Chunks: names}, &out)
+	err := c.do(ctx, http.MethodPut, "/v1/vcs/layers"+segs(key)+"/chunks", api.PutLayerChunksRequest{Chunks: names, Tree: tree}, &out)
 	return out.Chunks, err
 }
 

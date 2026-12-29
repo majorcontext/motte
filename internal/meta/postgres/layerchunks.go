@@ -144,10 +144,10 @@ func (s *Store) LayerChunk(ctx context.Context, repo, name string) (meta.LayerCh
 	return c, nil
 }
 
-func (s *Store) PutLayerChunkList(ctx context.Context, ws string, epoch uint64, repo, key string, names []string) ([]meta.LayerChunk, error) {
+func (s *Store) PutLayerChunkList(ctx context.Context, ws string, epoch uint64, repo, key, tree string, names []string) ([]meta.LayerChunk, error) {
 	err := s.claimed(ctx, "put layer chunk list", ws, epoch, repo, func(tx pgx.Tx) error {
 		var chunked bool
-		err := tx.QueryRow(ctx, `SELECT chunked FROM layers WHERE repo = $1 AND key = $2 FOR UPDATE`, repo, key).Scan(&chunked)
+		err := tx.QueryRow(ctx, `SELECT chunked FROM layers WHERE repo = $1 AND key = $2 AND ($3 = '' OR tree = $3) FOR UPDATE`, repo, key, tree).Scan(&chunked)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return meta.ErrNotFound
 		}

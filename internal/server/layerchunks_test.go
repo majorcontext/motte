@@ -47,7 +47,8 @@ func TestALayerIsReadBackInItsChunks(t *testing.T) {
 	if _, err := l.c.ClaimLayerChunks(ctx, layerKey); !errors.Is(err, client.ErrNotFound) {
 		t.Errorf("claim of a layer that is not stored = %v", err)
 	}
-	if _, err := l.c.PutLayer(ctx, layerKey, l.treeOf(t, 1, 'a'), 1, 1); err != nil {
+	tree := l.treeOf(t, 1, 'a')
+	if _, err := l.c.PutLayer(ctx, layerKey, tree, 1, 1); err != nil {
 		t.Fatal(err)
 	}
 	l.e.want(l.e.claim("ws2", 1, repoText), 200, "")
@@ -72,10 +73,16 @@ func TestALayerIsReadBackInItsChunks(t *testing.T) {
 		t.Errorf("a second writer named the chunk %s, want %s", again, a)
 	}
 	missing, _ := chunkOf(t, "never stored")
-	if _, err := l.c.PutLayerChunks(ctx, layerKey, []string{a, missing}); !errors.Is(err, client.ErrLayerIncomplete) {
+	if _, err := l.c.PutLayerChunks(ctx, layerKey, "", []string{a, missing}); !errors.Is(err, client.ErrLayerIncomplete) {
 		t.Errorf("list with a chunk that is not stored = %v", err)
 	}
-	list, err := l.c.PutLayerChunks(ctx, layerKey, []string{b, a})
+	if _, err := l.c.PutLayerChunks(ctx, layerKey, l.treeOf(t, 1, 'b'), []string{b, a}); !errors.Is(err, client.ErrNotFound) {
+		t.Errorf("list of another tree = %v, want ErrNotFound", err)
+	}
+	if _, err := l.c.PutLayerChunks(ctx, layerKey, "tree", []string{b, a}); err == nil || errors.Is(err, client.ErrNotFound) {
+		t.Errorf("list of a tree that is no object name = %v, want a refusal", err)
+	}
+	list, err := l.c.PutLayerChunks(ctx, layerKey, tree, []string{b, a})
 	if err != nil || len(list) != 2 || list[0].Name != b || list[1].Name != a || list[1].Stored != int64(len(rawA)) || list[1].Plain != int64(48+3+len(big)) || list[1].Blobs != 2 {
 		t.Fatalf("list = %+v, %v", list, err)
 	}
@@ -135,7 +142,7 @@ func TestAChunkThatIsNotItsNameIsNotStored(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, names := range [][]string{nil, {name, name}, {"short"}, make([]string, 129)} {
-		if _, err := l.c.PutLayerChunks(ctx, layerKey, names); err == nil || errors.Is(err, client.ErrNotFound) {
+		if _, err := l.c.PutLayerChunks(ctx, layerKey, "", names); err == nil || errors.Is(err, client.ErrNotFound) {
 			t.Errorf("a list of %d names = %v, want a refusal of the request", len(names), err)
 		}
 	}

@@ -1,6 +1,7 @@
 package d1
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -107,13 +108,13 @@ func (s *Store) LayerChunk(ctx context.Context, repo, name string) (meta.LayerCh
 	return cs[0], nil
 }
 
-func (s *Store) PutLayerChunkList(ctx context.Context, ws string, epoch uint64, repo, key string, names []string) ([]meta.LayerChunk, error) {
+func (s *Store) PutLayerChunkList(ctx context.Context, ws string, epoch uint64, repo, key, tree string, names []string) ([]meta.LayerChunk, error) {
 	list, err := json.Marshal(names)
 	if err != nil {
 		return nil, err
 	}
 	res, err := s.write(ctx, "put layer chunk list",
-		Q(sqlcore.ListLayerChunks, ws, epoch, repo, key, string(list), int64(s.at.Placement)),
+		Q(sqlcore.ListLayerChunks, ws, epoch, repo, key, string(list), int64(s.at.Placement), tree),
 		Q(sqlcore.FillLayerChunks, repo, key, string(list)))
 	if err != nil {
 		return nil, err
@@ -121,6 +122,9 @@ func (s *Store) PutLayerChunkList(ctx context.Context, ws string, epoch uint64, 
 	if res[0].Changes == 0 {
 		if err := s.chunkLost(ctx, ws, epoch, repo, nil); err != nil {
 			return nil, err
+		}
+		if l, err := s.Layer(ctx, repo, key); err != nil || tree != "" && l.Tree != tree {
+			return nil, cmp.Or(err, meta.ErrNotFound)
 		}
 	}
 	out, err := s.LayerChunkList(ctx, repo, key)

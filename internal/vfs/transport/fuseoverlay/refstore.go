@@ -215,9 +215,9 @@ func (s *refStore) PutLayerChunk(ctx context.Context, name string, size int64, r
 	return err
 }
 
-func (s *refStore) PutLayerChunks(ctx context.Context, key string, names []string) error {
+func (s *refStore) PutLayerChunks(ctx context.Context, key, tree string, names []string) error {
 	_, err := tryChunks(ctx, s, func(st store.ChunkSink) (struct{}, error) {
-		return struct{}{}, st.PutLayerChunks(ctx, key, names)
+		return struct{}{}, st.PutLayerChunks(ctx, key, tree, names)
 	})
 	return err
 }

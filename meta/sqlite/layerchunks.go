@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -94,14 +95,14 @@ func (s *Store) LayerChunk(ctx context.Context, repo, name string) (meta.LayerCh
 	return c, nil
 }
 
-func (s *Store) PutLayerChunkList(ctx context.Context, ws string, epoch uint64, repo, key string, names []string) ([]meta.LayerChunk, error) {
+func (s *Store) PutLayerChunkList(ctx context.Context, ws string, epoch uint64, repo, key, tree string, names []string) ([]meta.LayerChunk, error) {
 	list, err := json.Marshal(names)
 	if err != nil {
 		return nil, err
 	}
 	var changed int64
 	err = inTx(ctx, s.db, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, sqlcore.ListLayerChunks, ws, int64(epoch), repo, key, string(list), int64(s.at.Placement))
+		res, err := tx.ExecContext(ctx, sqlcore.ListLayerChunks, ws, int64(epoch), repo, key, string(list), int64(s.at.Placement), tree)
 		if err != nil {
 			return err
 		}
@@ -115,6 +116,9 @@ func (s *Store) PutLayerChunkList(ctx context.Context, ws string, epoch uint64, 
 	if changed == 0 {
 		if err := s.chunkLost(ctx, ws, epoch, repo, nil); err != nil {
 			return nil, err
+		}
+		if l, err := s.Layer(ctx, repo, key); err != nil || tree != "" && l.Tree != tree {
+			return nil, cmp.Or(err, meta.ErrNotFound)
 		}
 	}
 	out, err := s.LayerChunkList(ctx, repo, key)

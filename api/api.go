@@ -256,6 +256,9 @@ type LayerChunks struct {
 // PutLayerChunksRequest names the chunks of a layer, at most 128 and each once. The server fills in the rest.
 type PutLayerChunksRequest struct {
 	Chunks []string `json:"chunks"`
+	// Tree is the tree that the chunks were packed from. When it is set and the layer has another one, the answer is 404
+	// and nothing is stored. A server before this field ignores it.
+	Tree string `json:"tree,omitempty"`
 }
 
 // Ref is one ref of a repository. Commit is 40 lowercase hex digits.

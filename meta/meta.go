@@ -414,8 +414,9 @@ type Store interface {
 	LayerChunk(ctx context.Context, repo, name string) (LayerChunk, error)
 	// PutLayerChunkList stores names as the chunks of a layer, in this order, and returns the stored list. The first list
 	// of a layer wins and goes with the row of the layer. It stores nothing and returns ErrChunkGone when a chunk has no
-	// row, and ErrNotFound when the layer has none.
-	PutLayerChunkList(ctx context.Context, ws string, epoch uint64, repo, key string, names []string) ([]LayerChunk, error)
+	// row, and ErrNotFound when the layer has none. A tree that is not empty must be that of the row when the list is
+	// stored, else it is ErrNotFound too: a key can lose its row and get one with another tree while a caller packs.
+	PutLayerChunkList(ctx context.Context, ws string, epoch uint64, repo, key, tree string, names []string) ([]LayerChunk, error)
 	// LayerChunkList returns the chunks of a layer in order, or ErrNotFound when it has no list.
 	LayerChunkList(ctx context.Context, repo, key string) ([]LayerChunk, error)
 	// DropLayerChunks removes at most limit chunks of repo that no list names and that nobody stored or renewed since

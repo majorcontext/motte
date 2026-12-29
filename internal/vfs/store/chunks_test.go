@@ -94,9 +94,12 @@ func (s *chunkStore) PutLayerChunk(_ context.Context, name string, size int64, r
 	return err
 }
 
-func (s *chunkStore) PutLayerChunks(_ context.Context, key string, names []string) error {
+func (s *chunkStore) PutLayerChunks(_ context.Context, key, tree string, names []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if tree != s.named[key] {
+		return client.ErrNotFound
+	}
 	s.lists[key] = names
 	s.rows = append([]layerrow.Row{{Key: key, Base: "base"}}, s.rows...)
 	return nil

@@ -44,7 +44,8 @@ type ChunkSink interface {
 	ClaimLayerChunks(ctx context.Context, key string) (string, error)
 	// PutLayerChunk stores the first size bytes of r as the chunk name. It can read r more than once.
 	PutLayerChunk(ctx context.Context, name string, size int64, r io.ReaderAt) error
-	PutLayerChunks(ctx context.Context, key string, names []string) error
+	// PutLayerChunks stores the list when tree is the tree of the layer.
+	PutLayerChunks(ctx context.Context, key, tree string, names []string) error
 }
 
 // quiet counts the mounts and the prefetches of the process, for work that gives way to them.
@@ -254,7 +255,7 @@ func (c *Cache) buildChunks(ctx context.Context, sink ChunkSink, root gitpack.SH
 	if _, err := ownLayer(ctx, sink, root, key, turn); err != nil {
 		return err
 	}
-	return sink.PutLayerChunks(ctx, key, names)
+	return sink.PutLayerChunks(ctx, key, root.String(), names)
 }
 
 type oldChunk struct {

@@ -67,8 +67,8 @@ func (s *HTTPStore) PutLayerChunk(ctx context.Context, name string, size int64, 
 	return cl.end(ctx, 1, err)
 }
 
-func (s *HTTPStore) PutLayerChunks(ctx context.Context, key string, names []string) error {
+func (s *HTTPStore) PutLayerChunks(ctx context.Context, key, tree string, names []string) error {
 	ctx, cl := s.begin(ctx, "vcs.client.layer.chunks.put", "/v1/vcs/layers/{key}/chunks")
-	_, err := s.c().PutLayerChunks(ctx, key, names)
+	_, err := s.c().PutLayerChunks(ctx, key, tree, names)
 	return cl.end(ctx, len(names), err)
 }
