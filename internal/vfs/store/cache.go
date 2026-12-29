@@ -50,7 +50,7 @@ type Cache struct {
 	singles  atomic.Int32
 	stop     chan struct{}
 
-	// Trees holds the decoded trees. A cache has its own, and the caches of one daemon share SharedTrees.
+	// Trees holds the decoded trees. A cache has its own, and a daemon sets that of the repository (TreesOf).
 	Trees *TreeCache
 
 	mu       sync.Mutex

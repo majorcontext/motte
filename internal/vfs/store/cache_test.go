@@ -465,25 +465,24 @@ func treeOf(name string, n int) *store.Tree {
 	return store.NewTree(gitpack.Hash(gitpack.Tree, store.EncodeTree(es)), es)
 }
 
-// TestCachesThatShareTreesReadATreeAndACommitOnce: the workspaces of a node open the same commits again and again, and a
-// second one must make no call of the store for a tree or a commit that the first one read.
-func TestCachesThatShareTreesReadATreeAndACommitOnce(t *testing.T) {
+// TestTheCachesOfARepositoryReadATreeAndACommitOnce: the workspaces of a repository open the same commits again and
+// again, and a second one must make no call of the store for a tree or a commit that the first one read.
+func TestTheCachesOfARepositoryReadATreeAndACommitOnce(t *testing.T) {
 	t.Parallel()
-	root := treeOf("r", 5)
+	root, daemon := treeOf("r", 5), t.TempDir()
 	st := &treeStore{trees: map[gitpack.SHA][]*store.Tree{root.SHA: {root}}}
-	shared := store.NewTreeCache(1000)
-	for range 2 {
+	for i, repo := range []string{"a", "a", "b"} {
 		c := store.NewCache(st, t.TempDir())
-		c.Trees = shared
+		c.Trees = store.TreesOf(daemon + repo)
 		if got, err := c.Tree(t.Context(), root.SHA); err != nil || got != root {
 			t.Fatalf("Tree = %v, %v", got, err)
 		}
-		if tree, when, err := shared.Commit(t.Context(), st, gitpack.SHA{1}); err != nil || tree != (gitpack.SHA{9}) || when.Unix() != 5 {
+		if tree, when, err := c.Trees.Commit(t.Context(), st, gitpack.SHA{1}); err != nil || tree != (gitpack.SHA{9}) || when.Unix() != 5 {
 			t.Fatalf("Commit = %v %v %v", tree, when, err)
 		}
-	}
-	if st.reads.Load() != 1 || st.commits.Load() != 1 {
-		t.Errorf("two caches made %d tree reads and %d commit reads, want 1 and 1", st.reads.Load(), st.commits.Load())
+		if want := int64(1 + i/2); int64(st.reads.Load()) != want || int64(st.commits.Load()) != want {
+			t.Errorf("%d caches of the repositories a and b made %d tree reads and %d commit reads, want %d and %d", i+1, st.reads.Load(), st.commits.Load(), want, want)
+		}
 	}
 }
 

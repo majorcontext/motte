@@ -15,6 +15,7 @@ import (
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/lower"
+	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/transport"
 )
 
@@ -372,7 +373,7 @@ func sharedConfig(cfg lower.Config, refs *refStore) lower.Config {
 	if cfg.Cache != nil {
 		cfg.CacheScratch = cfg.Cache.FollowScratch()
 	}
-	cfg.Store, cfg.Cache, cfg.Layer = refs, nil, true
+	cfg.Store, cfg.Cache, cfg.Trees, cfg.Layer = refs, nil, store.TreesOfLayers(), true
 	return cfg
 }
 

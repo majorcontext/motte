@@ -414,7 +414,9 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 	case "get", "put", "putbatch":
 		return s.objects(ctx, rq)
 	case "readblob":
-		return s.readBlob(ctx, rq)
+		if _, ok := s.Store.(store.HasStore); ok {
+			return s.readBlob(ctx, rq)
+		}
 	case "blobopen":
 		if _, ok := s.Store.(store.BlobPutter); ok {
 			return s.blobOpen(c, rq)
@@ -468,8 +470,8 @@ func (s *Server) dispatch(ctx context.Context, c *conn, rq request) any {
 			return s.spans(rq)
 		}
 	case "has":
-		if st, ok := s.Store.(store.HasStore); ok {
-			return s.has(ctx, st, rq.SHAs)
+		if _, ok := s.Store.(store.HasStore); ok {
+			return s.has(ctx, rq.SHAs)
 		}
 	case "workspace":
 		if st, ok := s.Store.(store.WorkspaceStore); ok {

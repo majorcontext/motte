@@ -170,7 +170,7 @@ func TestHasAnswersTheNamesThatThisDaemonKnowsToBePresentAndAsksTheStoreForTheRe
 	names := putWire(t, s, gitpack.Object{Type: gitpack.Blob, Data: []byte("sent")})
 	absent := gitpack.Hash(gitpack.Blob, []byte("never sent")).String()
 	for range 2 {
-		got, _ := s.has(t.Context(), st, append(names, absent)).(presentAnswer)
+		got, _ := s.has(t.Context(), append(names, absent)).(presentAnswer)
 		if len(got.Present) != 2 || !got.Present[0] || got.Present[1] {
 			t.Fatalf("has = %+v, want the put blob present and the other absent", got)
 		}
@@ -181,7 +181,7 @@ func TestHasAnswersTheNamesThatThisDaemonKnowsToBePresentAndAsksTheStoreForTheRe
 	st.held[gitpack.Hash(gitpack.Blob, []byte("late"))] = []byte("late")
 	late := gitpack.Hash(gitpack.Blob, []byte("late")).String()
 	for range 2 {
-		s.has(t.Context(), st, []string{late})
+		s.has(t.Context(), []string{late})
 	}
 	if n := st.asked.Load(); n != 3 {
 		t.Errorf("a name that the store answered present was asked again: %d store calls, want 3", n)
@@ -196,7 +196,7 @@ func TestHasAsksTheStoreAfterAPutThatTheStoreRefused(t *testing.T) {
 	if _, f := s.putObjects(t.Context(), []api.Object{{Type: "blob", Data: base64.StdEncoding.EncodeToString(data)}}); f == nil {
 		t.Fatal("put succeeded")
 	}
-	got, _ := s.has(t.Context(), st, []string{gitpack.Hash(gitpack.Blob, data).String()}).(presentAnswer)
+	got, _ := s.has(t.Context(), []string{gitpack.Hash(gitpack.Blob, data).String()}).(presentAnswer)
 	if st.asked.Load() != 1 || len(got.Present) != 1 || got.Present[0] {
 		t.Errorf("has = %+v after %d store calls, want one call and absent", got, st.asked.Load())
 	}
@@ -272,7 +272,7 @@ func TestAStoreAnswerThatDoesNotHashToItsNameIsRefusedAndKeepsAndMarksNothing(t 
 		t.Error("the valid blob of a refused batch was kept")
 	}
 	for _, n := range []gitpack.SHA{good, bad} {
-		s.has(t.Context(), st, []string{n.String()})
+		s.has(t.Context(), []string{n.String()})
 	}
 	if n := st.asked.Load(); n != 2 {
 		t.Errorf("has of each name made %d store calls after the refused answers, want 2: no name of them is known present", n)

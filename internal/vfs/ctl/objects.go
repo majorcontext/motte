@@ -36,11 +36,21 @@ func parseSHAs(names []string) ([]gitpack.SHA, *failure) {
 	return shas, nil
 }
 
-func (s *Server) has(ctx context.Context, st store.HasStore, names []string) any {
+func (s *Server) has(ctx context.Context, names []string) any {
 	shas, bad := parseSHAs(names)
 	if bad != nil {
 		return *bad
 	}
+	present, err := s.present(ctx, shas)
+	if err != nil {
+		return storeFail(err)
+	}
+	return presentAnswer{present}
+}
+
+// present reports which objects the repository of this mount has. It asks the store, in one question, only for the names
+// that have no proof yet.
+func (s *Server) present(ctx context.Context, shas []gitpack.SHA) ([]bool, error) {
 	gen := s.knownPresent.generation()
 	present := make([]bool, len(shas))
 	var rest []gitpack.SHA
@@ -51,21 +61,25 @@ func (s *Server) has(ctx context.Context, st store.HasStore, names []string) any
 		}
 	}
 	if len(rest) == 0 {
-		return presentAnswer{present}
+		return present, nil
+	}
+	st, ok := s.Store.(store.HasStore)
+	if !ok {
+		return nil, errors.New("ctl: the store cannot say which objects it holds")
 	}
 	got, err := st.Has(ctx, rest)
 	if err != nil {
-		return storeFail(err)
+		return nil, err
 	}
 	if len(got) != len(rest) {
-		return storeFail(fmt.Errorf("ctl: store answered %d of %d names", len(got), len(rest)))
+		return nil, fmt.Errorf("ctl: store answered %d of %d names", len(got), len(rest))
 	}
 	for j, i := range at {
 		if present[i] = got[j]; got[j] {
 			s.knownPresent.add(gen, rest[j])
 		}
 	}
-	return presentAnswer{present}
+	return present, nil
 }
 
 // serveWorkspace answers workspace: rq.SHA is the head operation, rq.Commit the commit of the mount and rq.Generation
@@ -94,10 +108,41 @@ func serveOp(ctx context.Context, s store.OpObjectStore, rq request) any {
 // objectReadBudget bounds a store read that outlives its callers, so a stalled store cannot hold the name of an object.
 const objectReadBudget = 30 * time.Second
 
+// fromCache reports for each blob whether the node cache may answer for it. The repositories of a node share the blobs of
+// the cache, so a held blob needs the word of the store that the repository of this mount has it. Without that word the
+// blob is a miss, and the read of the store that follows gives the error.
+func (s *Server) fromCache(ctx context.Context, shas []gitpack.SHA) []bool {
+	may := make([]bool, len(shas))
+	var held []gitpack.SHA
+	var at []int
+	for i, sha := range shas {
+		if f, ok := s.Cache.OpenHeld(sha); ok {
+			f.Close()
+			held, at = append(held, sha), append(at, i)
+		}
+	}
+	got, err := s.present(ctx, held)
+	if err != nil {
+		return may
+	}
+	for j, i := range at {
+		may[i] = got[j]
+	}
+	return may
+}
+
+func (s *Server) openHeld(sha gitpack.SHA, may bool) (store.BlobFile, bool) {
+	if !may {
+		return store.BlobFile{}, false
+	}
+	return s.Cache.OpenHeld(sha)
+}
+
 // heldObject reads a blob or a tree from the node cache. A blob that does not hash to its name is a miss, because the
 // cache checks neither the hash nor the size of a held blob.
-func (s *Server) heldObject(sha gitpack.SHA) (gitpack.Type, []byte, bool) {
-	if f, ok := s.Cache.OpenHeld(sha); ok {
+func (s *Server) heldObject(ctx context.Context, sha gitpack.SHA) (gitpack.Type, []byte, bool) {
+	may := s.fromCache(ctx, []gitpack.SHA{sha})
+	if f, ok := s.openHeld(sha, may[0]); ok {
 		defer f.Close()
 		if f.N > gitpack.MaxObjectBytes {
 			return 0, nil, false
@@ -163,7 +208,7 @@ func (s *Server) objects(ctx context.Context, rq request) any {
 		if s.large.has(shas[0]) {
 			return newFailure(CodeObjectTooLarge, fmt.Sprintf("ctl: the blob is over %d bytes", gitpack.MaxObjectBytes))
 		}
-		if t, data, ok := s.heldObject(shas[0]); ok {
+		if t, data, ok := s.heldObject(ctx, shas[0]); ok {
 			return objectAnswer{t.String(), base64.StdEncoding.EncodeToString(data)}
 		}
 		if h := s.history(); h != nil {

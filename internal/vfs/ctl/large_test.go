@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"reflect"
 	"testing"
 
+	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 )
@@ -47,5 +49,42 @@ func TestALargeBlobGoesThroughTheUploadAndReadOps(t *testing.T) {
 		t.Errorf("the store lacks the blob: %v", err)
 	} else if stored, _ := io.ReadAll(rc); !bytes.Equal(stored, big) {
 		t.Error("the store holds other bytes")
+	}
+	refusesABlobThatOnlyTheNodeHolds(t, d)
+}
+
+// refusesABlobThatOnlyTheNodeHolds runs in the test of another daemon, because each daemon costs a server.
+func refusesABlobThatOnlyTheNodeHolds(t *testing.T, d *daemon) {
+	t.Helper()
+	blob := gitpack.Object{Type: gitpack.Blob, Data: []byte("elsewhere")}
+	sha := gitpack.Hash(blob.Type, blob.Data)
+	ops := []string{
+		fmt.Sprintf(`{"op":"get","sha":%q}`, sha),
+		fmt.Sprintf(`{"op":"getbatch","shas":[%q]}`, sha),
+		fmt.Sprintf(`{"op":"readblob","sha":%q,"offset":0,"length":9}`, sha),
+	}
+	var absent []map[string]any
+	for _, op := range ops {
+		absent = append(absent, d.send(op))
+	}
+	if err := d.vfs.Cache().KeepVerified([]gitpack.SHA{sha}, [][]byte{blob.Data}); err != nil {
+		t.Fatal(err)
+	}
+	for i, op := range ops {
+		if a := d.send(op); a["code"] != string(api.CodeNotFound) || !reflect.DeepEqual(a, absent[i]) {
+			t.Errorf("%s = %v, want the answer for a blob that the node lacks: %v", op, a, absent[i])
+		}
+	}
+	if err := d.st.PutObjects(t.Context(), []gitpack.Object{blob}); err != nil {
+		t.Fatal(err)
+	}
+	calls := d.st.Calls()
+	for _, op := range ops {
+		if a := d.send(op); a["err"] != nil || a["code"] != nil {
+			t.Errorf("%s = %v once the repository has the blob", op, a)
+		}
+	}
+	if n := d.st.Calls() - calls; n != 1 {
+		t.Errorf("the reads of a held blob made %d store requests, want one question", n)
 	}
 }

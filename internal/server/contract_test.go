@@ -21,6 +21,7 @@ import (
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/testhook"
+	"go.majorcontext.com/motte/internal/treeindex"
 	"go.majorcontext.com/motte/testserver"
 )
 
@@ -544,6 +545,7 @@ func TestLargestObjectIsStored(t *testing.T) {
 	if _, err := node.PutObjects(context.Background(), []client.Object{{Type: "blob", Data: make([]byte, lowObject)}}); err != nil {
 		t.Fatalf("object at the limit: %v", err)
 	}
+	answersATreeOnlyWithItsBlobs(t, node)
 }
 
 func TestLargeTreeIsRead(t *testing.T) {
@@ -562,6 +564,34 @@ func TestLargeTreeIsRead(t *testing.T) {
 	trees, err := e.Client(e.readGrant(repoText)).Trees(ctx, shas[0], 100000)
 	if err != nil || len(trees.Trees) != 1 || len(trees.Trees[0].Entries) < 8000 {
 		t.Fatalf("tree over its first reservation: %v %v", len(trees.Trees), err)
+	}
+}
+
+// answersATreeOnlyWithItsBlobs: a node reads a blob that it holds through such an answer without a request. It runs in
+// the test of another server, because each server costs time.
+func answersATreeOnlyWithItsBlobs(t *testing.T, node *client.Client) {
+	t.Helper()
+	ctx := t.Context()
+	blob := gitpack.Hash(gitpack.Blob, []byte("late"))
+	put := func(o client.Object) string {
+		shas, err := node.PutObjects(ctx, []client.Object{o})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return shas[0]
+	}
+	tree := put(client.Object{Type: "tree", Data: append([]byte("100644 f\x00"), blob[:]...)})
+	for _, held := range []bool{false, true} {
+		if held {
+			put(client.Object{Type: "blob", Data: []byte("late")})
+		}
+		_, bulk := node.Trees(ctx, tree, 0)
+		_, index := node.TreeIndex(ctx, tree, treeindex.MaxObject)
+		for route, err := range map[string]error{"trees": bulk, "tree-index": index} {
+			if held && err != nil || !held && !errors.Is(err, client.ErrNotFound) {
+				t.Errorf("%s of a tree whose blob the repository has (%v): %v", route, held, err)
+			}
+		}
 	}
 }
 

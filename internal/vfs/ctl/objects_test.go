@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -22,6 +23,7 @@ type countStore struct {
 	objects atomic.Int64
 	asked   atomic.Int64
 	walks   atomic.Int64
+	has     atomic.Int64
 	release chan struct{}
 	err     error
 }
@@ -29,6 +31,11 @@ type countStore struct {
 func (s *countStore) Blobs(_ context.Context, shas []gitpack.SHA) ([][]byte, error) {
 	s.asked.Add(int64(len(shas)))
 	return [][]byte{s.body}, nil
+}
+
+func (s *countStore) Has(_ context.Context, shas []gitpack.SHA) ([]bool, error) {
+	s.has.Add(1)
+	return slices.Repeat([]bool{true}, len(shas)), nil
 }
 
 func (s *countStore) CommitWalk(context.Context, gitpack.SHA, int) ([]gitpack.Object, error) {
@@ -46,7 +53,7 @@ func get(s *Server, sha gitpack.SHA) any {
 	return s.objects(context.Background(), request{Op: "get", SHA: sha.String()})
 }
 
-// TestGetReadsTheNodeCachesBeforeTheStore: a held blob or tree costs no store request; one object asked for twice at once, one.
+// TestGetReadsTheNodeCachesBeforeTheStore: a held tree costs no store request and a held blob one question; one object asked for twice at once, one.
 func TestGetReadsTheNodeCachesBeforeTheStore(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -60,8 +67,8 @@ func TestGetReadsTheNodeCachesBeforeTheStore(t *testing.T) {
 		if a := get(s, blob); a != (objectAnswer{"blob", "aGVsZA=="}) {
 			t.Errorf("blob answer = %+v", a)
 		}
-		if a, _ := get(s, tree).(objectAnswer); a.Type != "tree" {
-			t.Errorf("tree answer = %+v", a)
+		if a, _ := get(s, tree).(objectAnswer); a.Type != "tree" || st.has.Load() != 1 {
+			t.Errorf("tree answer = %+v after %d questions, want one, of the blob", a, st.has.Load())
 		}
 		for range 2 {
 			go get(s, gitpack.Hash(gitpack.Blob, []byte("elsewhere")))
@@ -70,7 +77,7 @@ func TestGetReadsTheNodeCachesBeforeTheStore(t *testing.T) {
 		close(st.release)
 		synctest.Wait()
 		if n := st.objects.Load(); n != 1 {
-			t.Errorf("get made %d store requests, want 1 for the two gets of an object that the node lacks", n)
+			t.Errorf("get made %d store reads, want 1 for the two gets of an object that the node lacks", n)
 		}
 	})
 }

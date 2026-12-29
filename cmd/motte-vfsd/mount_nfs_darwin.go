@@ -58,7 +58,6 @@ func runMountNFS(ctx context.Context, args []string) error {
 		return err
 	}
 	cache := store.NewCache(st, *cacheDir)
-	cache.Trees = store.SharedTrees
 	srv := &ctl.Server{Store: st, Cache: cache, ID: sf.workspace, Spans: spanSink}
 	st.OnRefusal(srv.ObserveRefusal)
 	h := &ctlhost.Host{Srv: srv, Cache: cache, Sock: *ctlSock, UID: int(*uid), GID: int(*gid), Tel: tl}

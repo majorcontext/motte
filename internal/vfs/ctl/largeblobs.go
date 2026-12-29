@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"sync"
 
+	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/store"
 )
@@ -72,6 +73,14 @@ func (s *Server) readBlob(ctx context.Context, rq request) any {
 	}
 	if rq.Offset == nil || *rq.Offset < 0 || rq.Length < 1 || rq.Length > maxBlobChunk {
 		return invalid("ctl: readblob needs an offset of at least 0 and a length from 1 to %d", maxBlobChunk)
+	}
+	// The proof comes before the cache for a blob that the node lacks too, because another mount can bring it in between.
+	has, err := s.present(ctx, []gitpack.SHA{sha})
+	if err != nil {
+		return storeFail(err)
+	}
+	if !has[0] {
+		return newFailure(Code(api.CodeNotFound), "ctl: the repository has no blob "+sha.String())
 	}
 	f, err := s.Cache.File(ctx, sha)
 	var local *fs.PathError

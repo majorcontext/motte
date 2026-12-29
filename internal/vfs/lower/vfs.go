@@ -83,8 +83,10 @@ func open(ctx context.Context, cfg Config) (_ *VFS, rerr error) {
 	}
 	if v.c == nil {
 		v.c = store.NewCache(cfg.Store, cfg.CacheDir)
+		if cfg.Trees != nil {
+			v.c.Trees = cfg.Trees
+		}
 		if cfg.CacheDir != "" {
-			v.c.Trees = store.SharedTrees
 			var err error
 			if cfg.CacheScratch != "" {
 				err = v.c.UseSegmentsFollowing(cfg.CacheScratch)

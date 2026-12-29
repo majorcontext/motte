@@ -118,7 +118,7 @@ func (p *NodePlugin) assemble(ws transport.Workspace, ctlDir string, pub volattr
 		return p.Grant(now)
 	}}
 	cache := store.NewCache(st, filepath.Join(p.StateDir, "cache"))
-	cache.Trees = store.SharedTrees
+	cache.Trees = store.TreesOf(pub.Repo)
 	srv := &ctl.Server{Store: st, Cache: cache, Epoch: epoch, ID: pub.Workspace, Spans: p.Spans}
 	unchecked := &rate.Sometimes{Interval: time.Minute}
 	srv.AllowRebind = func(token string, to uint64) error {

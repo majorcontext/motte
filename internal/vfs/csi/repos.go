@@ -188,7 +188,7 @@ func (p *NodePlugin) reposConfig(ctx context.Context, st store.Store, c grant.Cl
 	if err != nil {
 		return lower.Config{}, err
 	}
-	cfg := lower.Config{Store: st, CacheDir: filepath.Join(p.StateDir, "cache"), Tree: tree, TreeTime: when, UID: p.UID, GID: p.GID, Clock: p.Clock, Telemetry: tel}
+	cfg := lower.Config{Store: st, CacheDir: filepath.Join(p.StateDir, "cache"), Trees: store.TreesOf(c.Repo), Tree: tree, TreeTime: when, UID: p.UID, GID: p.GID, Clock: p.Clock, Telemetry: tel}
 	if p.Follow != nil {
 		cfg.CacheScratch = p.Follow.Scratch
 	}

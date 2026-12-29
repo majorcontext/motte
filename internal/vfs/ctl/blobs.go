@@ -27,11 +27,12 @@ func (s *Server) getBlobs(ctx context.Context, names []string, maxSize int64) an
 	var missing []gitpack.SHA
 	var at []int
 	r := blobReply{large: []int{}}
+	may := s.fromCache(ctx, shas)
 	for i, sha := range shas {
 		if err := ctx.Err(); err != nil {
 			return storeFail(err)
 		}
-		f, ok := s.Cache.OpenHeld(sha)
+		f, ok := s.openHeld(sha, may[i])
 		if !ok {
 			if h := s.history(); h != nil {
 				if t, data, ok := h.Object(sha); ok && t == gitpack.Blob && gitpack.Hash(t, data) == sha {

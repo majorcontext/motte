@@ -20,6 +20,8 @@ import (
 type Config struct {
 	Store    store.Store
 	CacheDir string
+	// Trees is the tree cache of the mount when Cache is nil. Nil gives the mount one of its own.
+	Trees *store.TreeCache
 	// CacheScratch, when set, makes the daemon follow a node cache that another process owns: it reads the sealed
 	// segments of CacheDir, keeps what it fetches in this private directory and writes nothing in CacheDir until
 	// PromoteCache returns nil. It lies beside CacheDir, and the cache removes it when the last cache that follows closes.
