@@ -89,6 +89,16 @@ func gitRefusedPushesAreReported(t *testing.T, on servertest.Backend) {
 	if !strings.Contains(reply, "unpack invalid pack") || !strings.Contains(reply, "ng refs/heads/thin unpacker error") {
 		t.Errorf("thin pack on an absent base reply = %q", reply)
 	}
+	blob := gitpack.Object{Type: gitpack.Blob, Data: []byte("b")}
+	name := gitpack.Hash(blob.Type, blob.Data)
+	tree := gitpack.Object{Type: gitpack.Tree, Data: append([]byte("100644 .Git\x00"), name[:]...)}
+	commit := gitpack.Object{Type: gitpack.Commit, Data: fmt.Appendf(nil, "tree %s\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\nm\n", gitpack.Hash(tree.Type, tree.Data))}
+	pack, _, names := gitpack.Build([]gitpack.Object{blob, tree, commit})
+	line = fmt.Sprintf("%s %s refs/heads/name\x00report-status\n", strings.Repeat("0", 40), names[2])
+	reply = g.RawPush(write, line, string(pack))
+	if !strings.Contains(reply, `the name of ".Git" is not allowed in a tree`) || !strings.Contains(reply, "import route") || !strings.Contains(reply, "ng refs/heads/name unpacker error") {
+		t.Errorf("a push of a refused name reply = %q", reply)
+	}
 }
 
 func emptyPack() string {

@@ -85,6 +85,7 @@ type config struct {
 	walkRefs    []string
 	search      bool
 	historyPack bool
+	landNames   bool
 	history     bool
 	convert     bool
 	smallCommit bool
@@ -134,6 +135,7 @@ type config struct {
 //	MOTTE_HISTORY_PACK         experimental; on or off (default); on registers GET /v1/vcs/history-pack/{sha}
 //	MOTTE_HISTORY              experimental; on or off (default); on registers GET /v1/vcs/diff, GET /v1/vcs/log/{sha} and POST /v1/vcs/merge-base
 //	MOTTE_SMALL_COMMIT         experimental; on or off (default); on registers POST /v1/vcs/commit-small and reads inline bodies; needs PostgreSQL or SQLite
+//	MOTTE_LAND_NAMES           on or off (default); on refuses a land that adds an entry with a refused name, as a git push always does
 //	MOTTE_SEARCH_SCRATCH       directory of the scratch files of a search index job, default the temporary directory
 //	MOTTE_SEARCH_SCRATCH_MIB   most scratch bytes of one search index job, in MiB, default 2048
 //	MOTTE_WALK_REFS            optional; comma-separated refs whose default commit walk is computed after each move, default the default branch; off turns it off
@@ -225,6 +227,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 		c.historyPack = true
 	default:
 		return config{}, errors.New("MOTTE_HISTORY_PACK must be on or off")
+	}
+	switch getenv("MOTTE_LAND_NAMES") {
+	case "", "off":
+	case "on":
+		c.landNames = true
+	default:
+		return config{}, errors.New("MOTTE_LAND_NAMES must be on or off")
 	}
 	switch getenv("MOTTE_NATIVE_CONVERT") {
 	case "", "off":

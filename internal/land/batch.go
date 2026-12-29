@@ -32,6 +32,8 @@ type Options struct {
 	// names, once for each path that names the tree, and some for each directory, each deep path, each tree that it
 	// reads and the bytes of each line merge.
 	MaxSteps int
+	// RefuseNames refuses a range that adds or changes an entry with a refused name (gitpack.RefusedName).
+	RefuseNames bool
 }
 
 const (
@@ -138,6 +140,8 @@ type Batch struct {
 	treeBytes, chainBytes int
 	// treeLoaded is the part of loaded that trees holds.
 	treeLoaded int64
+	// checkNames makes a diff refuse an added or changed entry with a refused name.
+	checkNames, refuseNames bool
 }
 
 // written refuses a land that made more than MaxRewriteBytes.
@@ -164,7 +168,7 @@ func orDefault(n, def int) int {
 // NewBatch starts a batch on tip. grow is told how many bytes the batch holds before each read, and may refuse. hist
 // answers the stored lands since a base.
 func NewBatch(src Source, grow func(retained int64) error, tip gitpack.SHA, hist History, opts Options) *Batch {
-	return &Batch{maxPaths: orDefault(opts.MaxChangedPaths, DefaultMaxChangedPaths), maxObj: orDefault(opts.MaxObjectBytes, DefaultMaxObjectBytes), maxSteps: orDefault(opts.MaxSteps, DefaultMaxSteps), src: src, grow: grow, hist: hist, start: tip, tip: tip, byID: map[gitpack.SHA]int{},
+	return &Batch{refuseNames: opts.RefuseNames, maxPaths: orDefault(opts.MaxChangedPaths, DefaultMaxChangedPaths), maxObj: orDefault(opts.MaxObjectBytes, DefaultMaxObjectBytes), maxSteps: orDefault(opts.MaxSteps, DefaultMaxSteps), src: src, grow: grow, hist: hist, start: tip, tip: tip, byID: map[gitpack.SHA]int{},
 		trees: map[gitpack.SHA][]Entry{}, produced: map[gitpack.SHA][]Entry{}, diffs: map[gitpack.SHA]diffResult{}}
 }
 
@@ -420,9 +424,12 @@ func (p *pathSet) sorted() []string {
 // that one commit adds and a later one removes still counts.
 func (b *Batch) scan(ctx context.Context, baseCommit Commit, chain []link) (*pathSet, error) {
 	set := newPathSet(true, b.maxPaths)
+	b.checkNames = b.refuseNames
+	defer func() { b.checkNames = false }()
 	parent := baseCommit.Tree
 	for _, l := range chain {
-		if err := b.diff(ctx, parent, l.c.Tree, "", func(ch Change) error { return set.add(ch.Path) }); err != nil {
+		err := b.diff(ctx, parent, l.c.Tree, "", func(ch Change) error { return set.add(ch.Path) })
+		if err != nil {
 			return nil, err
 		}
 		parent = l.c.Tree

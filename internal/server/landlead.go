@@ -361,7 +361,7 @@ func (b *batchRun) attempt(ctx context.Context) (retry bool, err error) {
 			return false, err
 		}
 	}
-	batch := land.NewBatch(landSource{reader}, b.res.growLand, tip, s.landHistory(b.key, tip), land.Options{})
+	batch := land.NewBatch(landSource{reader}, b.res.growLand, tip, s.landHistory(b.key, tip), land.Options{RefuseNames: s.lands.RefuseNames})
 	when := s.events.Clock.Now()
 	for _, it := range b.items {
 		if batch.Bytes() >= softBatchBytes || batch.Steps() >= land.DefaultMaxSteps {

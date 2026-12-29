@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -464,9 +465,12 @@ func (s *Server) storePush(ctx context.Context, c call, push gitproto.Push, held
 	}
 	err := s.objects.ReceivePack(ctx, c.repo, push.Pack, held)
 	var attack *gitpack.CollisionError
+	var named *store.NameError
 	switch {
 	case errors.As(err, &attack):
 		return attack.Error(), nil
+	case errors.As(err, &named):
+		return fmt.Sprintf("the name of %q is not allowed in a tree; an old repository with such a name comes in by the import route", named.Path), nil
 	case errors.Is(err, store.ErrDuplicateName):
 		return "pack has a tree that names an entry twice", nil
 	case errors.Is(err, store.ErrInvalid):

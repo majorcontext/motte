@@ -148,7 +148,15 @@ func (b *Batch) changed(ctx context.Context, path string) error {
 	return cmp.Or(ctx.Err(), b.step(1+len(path)/nameBytes+strings.Count(path, "/")*len(path)/256))
 }
 
-func (b *Batch) leaves(ctx context.Context, sha gitpack.SHA, prefix string, fn func(string, Entry) error) error {
+// added checks the name of an entry that is new or not the same as before.
+func (b *Batch) added(dir, name string) error {
+	if b.checkNames && gitpack.RefusedName(name) {
+		return Invalid(fmt.Sprintf("the name of %q is not allowed in a tree", gitpack.ShowPath(dir, name)))
+	}
+	return nil
+}
+
+func (b *Batch) leaves(ctx context.Context, sha gitpack.SHA, prefix string, gone bool, fn func(string, Entry) error) error {
 	es, err := b.entries(ctx, sha)
 	if err != nil {
 		return err
@@ -159,6 +167,11 @@ func (b *Batch) leaves(ctx context.Context, sha gitpack.SHA, prefix string, fn f
 	}
 	defer done()
 	for _, e := range es {
+		if !gone {
+			if err := b.added(prefix, e.Name); err != nil {
+				return err
+			}
+		}
 		if !e.isDir() {
 			if err := b.leaf(prefix + e.Name); err != nil {
 				return err
@@ -168,7 +181,7 @@ func (b *Batch) leaves(ctx context.Context, sha gitpack.SHA, prefix string, fn f
 			}
 			continue
 		}
-		if err := b.leaves(ctx, e.SHA, prefix+e.Name+"/", fn); err != nil {
+		if err := b.leaves(ctx, e.SHA, prefix+e.Name+"/", gone, fn); err != nil {
 			return err
 		}
 	}
@@ -211,6 +224,11 @@ func (b *Batch) diff(ctx context.Context, a, c gitpack.SHA, prefix string, emit 
 		y, hasY := mc[name]
 		if hasX && hasY && x.Mode == y.Mode && x.SHA == y.SHA {
 			continue
+		}
+		if hasY {
+			if err := b.added(prefix, name); err != nil {
+				return err
+			}
 		}
 		if hasX && hasY && x.isDir() && y.isDir() {
 			if err := b.diff(ctx, x.SHA, y.SHA, prefix+name+"/", emit); err != nil {
@@ -255,7 +273,7 @@ func (b *Batch) side(ctx context.Context, e Entry, path string, gone bool, emit 
 		}
 		return one(path, e)
 	}
-	return b.leaves(ctx, e.SHA, path+"/", one)
+	return b.leaves(ctx, e.SHA, path+"/", gone, one)
 }
 
 type node struct {

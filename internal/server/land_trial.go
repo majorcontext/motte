@@ -43,7 +43,7 @@ func (s *Server) landTrial(w http.ResponseWriter, r *http.Request, c call) error
 	if err != nil {
 		return err
 	}
-	batch := land.NewBatch(landSource{reader}, res.growLand, tip, nil, land.Options{})
+	batch := land.NewBatch(landSource{reader}, res.growLand, tip, nil, land.Options{RefuseNames: s.lands.RefuseNames})
 	when := s.events.Clock.Now()
 	out := api.TrialResponse{Items: make([]api.TrialItem, 0, len(req.Changes))}
 	for _, ch := range req.Changes {

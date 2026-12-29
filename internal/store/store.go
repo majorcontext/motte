@@ -664,13 +664,16 @@ func (s *Service) importPack(ctx context.Context, repo Repo, id string, idx, pac
 	if err != nil {
 		return ErrInvalid
 	}
-	g := importGraph{max: s.graphCap}
+	g, refused := importGraph{max: s.graphCap}, 0
 	if err := p.VerifyEach(ctx, idx, pack, s.names, func(name gitpack.SHA, t gitpack.Type, data []byte) error {
 		g.add(name, t, data)
 		if parents != nil {
 			if err := parents.add(p, t, data); err != nil {
 				return err
 			}
+		}
+		if t == gitpack.Tree && refusedName(data) != nil {
+			refused++
 		}
 		return refuseDuplicateNames(t, data)
 	}); err != nil {
@@ -691,6 +694,9 @@ func (s *Service) importPack(ctx context.Context, repo Repo, id string, idx, pac
 			return ErrLacksParent
 		}
 	}
+	if refused > 0 {
+		s.logger.InfoContext(ctx, "import holds names that a push may not add", "repo", repo.String(), "trees", refused)
+	}
 	return s.putPack(ctx, repo, id, idx, pack, s.importGraphOf(ctx, repo, &g), packSizes(p))
 }
 
@@ -702,6 +708,7 @@ func (s *Service) ReceivePack(ctx context.Context, repo Repo, pack []byte, held 
 }
 
 func (s *Service) receivePack(ctx context.Context, repo Repo, pack []byte, held func(int64) error, check func(*view, []gitpack.Object) error) error {
+	whole := check != nil
 	v, err := s.view(ctx, repo)
 	if err != nil {
 		return err
@@ -711,14 +718,13 @@ func (s *Service) receivePack(ctx context.Context, repo Repo, pack []byte, held 
 	if held != nil {
 		track = func(n int64) error { last = n; return held(n) }
 	}
-	external := func(sha gitpack.SHA) (gitpack.Type, []byte, error) {
-		return v.getSized(ctx, sha, func(size int64) error {
-			if held == nil {
-				return nil
-			}
-			return held(last + size)
-		})
+	more := func(size int64) error {
+		if held == nil {
+			return nil
+		}
+		return held(last + size)
 	}
+	external := func(sha gitpack.SHA) (gitpack.Type, []byte, error) { return v.getSized(ctx, sha, more) }
 	objs, err := gitpack.UnpackHeld(ctx, pack, s.names, external, track)
 	switch {
 	case errors.Is(err, gitpack.ErrCorrupt), errors.Is(err, ErrNotFound):
@@ -735,12 +741,15 @@ func (s *Service) receivePack(ctx context.Context, repo Repo, pack []byte, held 
 			return err
 		}
 	}
-	if check != nil {
-		if err := check(v, objs); err != nil {
-			return err
+	if check == nil {
+		check = func(v *view, objs []gitpack.Object) error {
+			return checkNames(ctx, objs, func(shas []gitpack.SHA) ([]bool, error) { return newReader(v).Has(ctx, shas) }, more, external)
 		}
 	}
-	_, err = s.storeObjects(ctx, repo, objs, check != nil)
+	if err := check(v, objs); err != nil {
+		return err
+	}
+	_, err = s.storeObjects(ctx, repo, objs, whole)
 	return err
 }
 

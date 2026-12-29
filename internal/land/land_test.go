@@ -80,7 +80,7 @@ func (m mem) files(t *testing.T, commit gitpack.SHA) []string {
 		t.Fatal(err)
 	}
 	var out []string
-	err = b.leaves(context.Background(), c.Tree, "", func(p string, e Entry) error {
+	err = b.leaves(context.Background(), c.Tree, "", false, func(p string, e Entry) error {
 		_, blob, _ := m.Get(nil, e.SHA, nil)
 		out = append(out, p+"="+string(blob))
 		return nil
@@ -501,6 +501,48 @@ func TestALandOfManySmallTreesWhoseSourceReportsACeilingLands(t *testing.T) {
 		b := NewBatch(ceiling{m}, func(int64) error { return nil }, on, nil, Options{})
 		if _, err := b.Land(context.Background(), base, head, time.Unix(1, 0)); err != nil {
 			t.Errorf("%s of 300 directories: %v", name, err)
+		}
+	}
+}
+
+// rawEntry is one entry of a tree, of "mode name" and a SHA.
+func rawEntry(text string, sha gitpack.SHA) []byte { return append([]byte(text+"\x00"), sha[:]...) }
+
+func TestALandAddsNoRefusedNameAndKeepsTheOldOnes(t *testing.T) {
+	t.Parallel()
+	m := mem{}
+	base := m.commit(gitpack.SHA{}, m.tree(map[string]string{"s/.git/config": "0", "s/a": "0"}), "")
+	tip := m.commit(base, m.tree(map[string]string{"s/.git/config": "0", "s/a": "0", "t": "1"}), "")
+	leaf := m.put(gitpack.Blob, []byte("1"))
+	slash := m.put(gitpack.Tree, rawEntry("40000 x/y", m.put(gitpack.Tree, rawEntry("100644 f", leaf))))
+	for head, want := range map[gitpack.SHA]string{
+		m.commit(base, slash, ""): `"x/y"`,
+		m.commit(base, m.put(gitpack.Tree, rawEntry("100644 a/b", leaf)), ""): `"a/b"`,
+	} {
+		if _, err := m.batchWith(base, Options{RefuseNames: true}).Land(context.Background(), base, head, time.Unix(1, 0)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("a name with a slash: err = %v, want a refusal of %s", err, want)
+		}
+	}
+	for name, c := range map[string]struct {
+		files map[string]string
+		path  string
+	}{
+		"work beside the old entry": {map[string]string{"s/.git/config": "0", "s/a": "1"}, ""},
+		"a removal":                 {map[string]string{"s/a": "0"}, ""},
+		"a change of the old entry": {map[string]string{"s/.git/config": "1", "s/a": "0"}, `"s/.git"`},
+		"a new entry":               {map[string]string{"s/.git/config": "0", "s/a": "0", "n/.JJ/x": "1"}, `"n/.JJ"`},
+		"a name of no file":         {map[string]string{"s/.git/config": "0", "s/a": "0", "n/../x": "1"}, `"n/.."`},
+	} {
+		head := m.commit(base, m.tree(c.files), "")
+		for _, on := range []gitpack.SHA{base, tip} {
+			if _, err := m.batch(on).Land(context.Background(), base, head, time.Unix(1, 0)); err != nil {
+				t.Errorf("%s, with the check off: %v", name, err)
+			}
+			_, err := m.batchWith(on, Options{RefuseNames: true}).Land(context.Background(), base, head, time.Unix(1, 0))
+			var bad Invalid
+			if c.path == "" && err != nil || c.path != "" && (!errors.As(err, &bad) || !strings.Contains(err.Error(), c.path)) {
+				t.Errorf("%s: err = %v, want a refusal of %q", name, err, c.path)
+			}
 		}
 	}
 }

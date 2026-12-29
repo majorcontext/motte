@@ -1,6 +1,9 @@
 package gitpack
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestControlNameIsEveryFormOfTheDirectoriesOfTheTools(t *testing.T) {
 	t.Parallel()
@@ -19,5 +22,15 @@ func TestControlNameIsEveryFormOfTheDirectoriesOfTheTools(t *testing.T) {
 		if ControlName(n) {
 			t.Errorf("%q is refused", n)
 		}
+	}
+}
+
+func TestAShownPathIsShortAndKeepsTheRefusedName(t *testing.T) {
+	t.Parallel()
+	if got := ShowPath("a/b/", ".git"); got != "a/b/.git" {
+		t.Errorf("a short path is shown as %q", got)
+	}
+	if got := ShowPath(strings.Repeat("d", 1<<20)+"/", ".git"+strings.Repeat("/x", 1<<20)); len(got) > 1024 || !strings.Contains(got, "d/.git/x") {
+		t.Errorf("a long path is shown with %d bytes: %q", len(got), got)
 	}
 }

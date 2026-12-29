@@ -65,3 +65,24 @@ func hfsName(name, want string) bool {
 	}
 	return n == len(want)
 }
+
+// RefusedName reports whether a push or a land may not add a tree entry of this name: one that is no name of a file,
+// or a control name.
+func RefusedName(name string) bool {
+	return name == "" || name == "." || name == ".." || strings.IndexByte(name, '/') >= 0 || ControlName(name)
+}
+
+// MaxShownPath is the most bytes of a directory that ShowPath gives.
+const MaxShownPath = 512
+
+// ShowPath joins the directory dir, empty or with a final slash, and a refused name for a message. A client chooses
+// both, so ShowPath keeps only the end of a long directory and the start of a long name.
+func ShowPath(dir, name string) string {
+	if len(dir) > MaxShownPath {
+		dir = "..." + dir[len(dir)-MaxShownPath:]
+	}
+	if len(name) > MaxShownPath/2 {
+		name = name[:MaxShownPath/2] + "..."
+	}
+	return dir + name
+}
