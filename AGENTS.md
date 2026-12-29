@@ -10,7 +10,7 @@ Read `docs/architecture.md` before you change behavior. It is the contract. A di
 
 This repository is public. No file, commit message, branch name, pull request title or body, or comment may name an internal project, host, address, bucket, person or product of a caller. Use "workspace" for the identity concept and "the caller" or "a control plane" for the client.
 
-The CI job `leak` runs `go tool leaklint` (majorcontext/tools) against the secret `LEAK_DENYLIST`. Never commit denylist content.
+The CI job `leak` runs `go tool leaklint` (majorcontext/tools) against the secret `LEAK_DENYLIST`. It builds the tool from `main`, and the tree of the change is only its input. Never commit denylist content.
 
 ## Tests
 

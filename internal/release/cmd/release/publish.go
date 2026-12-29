@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -17,7 +18,7 @@ import (
 // publishCmd sends every file of -dir to -dest. A dest is "github", which
 // attaches the files to the release of -tag through the gh CLI (GH_TOKEN and
 // GH_REPO select the account and repository), or "dir=PATH", which copies the
-// files to PATH, such as a mounted bucket.
+// files to PATH, which needs a file system with hard links.
 func publishCmd(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("publish", flag.ContinueOnError)
 	dir := fs.String("dir", "", "directory of artifacts")
@@ -47,7 +48,11 @@ func publishCmd(args []string, out io.Writer) error {
 	var p publish.Publisher
 	switch {
 	case *dest == "github":
-		p = github.Publisher{Run: func(args ...string) error { return r.run("", "gh", args...) }}
+		p = github.Publisher{Run: func(args ...string) error { return r.run("", "gh", args...) }, Output: func(args ...string) ([]byte, error) {
+			cmd := exec.Command("gh", args...)
+			cmd.Stderr = os.Stderr
+			return cmd.Output()
+		}}
 	case strings.HasPrefix(*dest, "dir="):
 		if *dry {
 			fmt.Fprintln(out, "+ copy", len(files), "files to", strings.TrimPrefix(*dest, "dir="))

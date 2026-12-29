@@ -26,6 +26,9 @@ func imageTags(version string) ([]string, error) {
 	return tags, nil
 }
 
+// sbomImage writes the SBOM of a pushed image. Its result is part of the release, so it is pinned.
+const sbomImage = "docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430"
+
 type listFlag []string
 
 func (l *listFlag) String() string     { return strings.Join(*l, ",") }
@@ -76,7 +79,7 @@ func imageCmd(args []string, out io.Writer) error {
 	}
 	switch {
 	case *push:
-		bx = append(bx, "--provenance=mode=max", "--sbom=true", "--push")
+		bx = append(bx, "--provenance=mode=max", "--attest=type=sbom,generator="+sbomImage, "--push")
 	case !strings.Contains(*platforms, ","):
 		bx = append(bx, "--load")
 	}

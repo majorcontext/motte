@@ -26,6 +26,7 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
+          cache: false
       - name: Build, check and write the binary and its sha256 sum
         working-directory: .
         env:
@@ -42,8 +43,14 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
+    # An asset that another run still uploads looks like one whose upload stopped.
+    concurrency:
+      group: jj-publish-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -51,6 +58,7 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
+          cache: false
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           pattern: jj-*
@@ -58,6 +66,9 @@ jobs:
           path: dist
       - name: Restore the executable mode that an artifact loses
         run: chmod 0755 dist/jj-linux-amd64 dist/jj-linux-arm64
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/jj-linux-*
       - name: Publish
         working-directory: .
         env:

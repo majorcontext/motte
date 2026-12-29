@@ -29,6 +29,39 @@ func TestImageTags(t *testing.T) {
 	}
 }
 
+// TestEveryImageOfAReleaseBuildIsPinned: a tag of another registry account can move between two builds of one commit.
+func TestEveryImageOfAReleaseBuildIsPinned(t *testing.T) {
+	t.Parallel()
+	var out strings.Builder
+	if err := imageCmd([]string{"-name", "motte", "-repo", "r/motte", "-version", "v1.2.3", "-push", "-dry-run"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "generator="+sbomImage) || !strings.Contains(sbomImage, "@sha256:") {
+		t.Errorf("the push does not pin the image that writes the SBOM:\n%s", out.String())
+	}
+	files, err := filepath.Glob("../../../../images/*/Dockerfile")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("Dockerfiles: %v %v", files, err)
+	}
+	for _, f := range append(files, "../../../../.github/workflows/image.yml") {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, u := range []struct{ action, image string }{{"docker/setup-qemu-action@", " image: tonistiigi/binfmt:"}, {"docker/setup-buildx-action@", "image=moby/buildkit:"}} {
+			if uses, pins := strings.Count(string(data), u.action), strings.Count(string(data), u.image); uses != pins {
+				t.Errorf("%s: %d uses of %s and %d images for them", f, uses, u.action, pins)
+			}
+		}
+		for line := range strings.Lines(string(data)) {
+			image := strings.HasPrefix(line, "FROM ") || strings.HasPrefix(line, "# syntax=") || strings.Contains(line, " image: ") || strings.Contains(line, "image=")
+			if image && !strings.Contains(line, "@sha256:") {
+				t.Errorf("%s: not pinned by digest: %s", f, line)
+			}
+		}
+	}
+}
+
 // TestJJBuildGetsTheTagAndStripsTheBinary: a released jj that prints no version cannot be told apart in a box, and one
 // that keeps the debug info of the crate profile is ten times larger in every image that ships it.
 func TestJJBuildGetsTheTagAndStripsTheBinary(t *testing.T) {
