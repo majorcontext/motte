@@ -26,9 +26,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             jj/target
-          key: cargo-release-${{ runner.os }}-${{ hashFiles('jj/Cargo.lock', 'jj/rust-toolchain.toml') }}
+          key: cargo-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('jj/Cargo.lock', 'jj/rust-toolchain.toml') }}
           restore-keys: |
-            cargo-release-${{ runner.os }}-
+            cargo-release-${{ runner.os }}-${{ runner.arch }}-
       - name: Build motte-vfsd
         run: go build -o "$RUNNER_TEMP/motte-vfsd" ./cmd/motte-vfsd
       - name: Build jj
