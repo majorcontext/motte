@@ -255,6 +255,7 @@ var knownCauses = []struct {
 	{io.EOF, "EOF"},
 	{io.ErrUnexpectedEOF, "unexpected EOF"},
 	{net.ErrClosed, "connection closed"},
+	{errReceiverAddress, "the address of the receiver is not public, and MOTTE_EVENT_ALLOW does not allow it"},
 }
 
 // logSafe names an error by its type chain and its innermost cause, which a log line may hold. The message of a

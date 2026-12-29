@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -21,6 +22,20 @@ import (
 	"go.majorcontext.com/motte/search/trigram"
 	"go.majorcontext.com/motte/signing"
 )
+
+// eventHost is a host name. Its last label starts with a letter, so an address is none.
+var eventHost = regexp.MustCompile(`^([a-zA-Z0-9_]([a-zA-Z0-9_-]*[a-zA-Z0-9_])?\.)*[a-zA-Z]([a-zA-Z0-9-]*[a-zA-Z0-9])?$`)
+
+// isEventHost reports whether text is a host name, with or without a port.
+func isEventHost(text string) bool {
+	host, port, has := strings.Cut(text, ":")
+	if has {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 || port[0] == '0' {
+			return false
+		}
+	}
+	return eventHost.MatchString(host)
+}
 
 func loadBucket(getenv func(string) string, c *config) error {
 	c.bucketKind, c.bucket = getenv("MOTTE_BUCKET_KIND"), getenv("MOTTE_BUCKET")
@@ -65,6 +80,8 @@ type config struct {
 	otlp         bool
 	importBound  bool
 	retention    time.Duration
+	eventAllow   []netip.Prefix
+	eventHosts   []string
 	oidc         *oidc.Config
 	oidcRules    identity.Rules
 	tlsCert      string
@@ -125,6 +142,7 @@ type config struct {
 //	MOTTE_TLS_CERT      optional; PEM certificate chain; serves TLS with MOTTE_TLS_KEY
 //	MOTTE_TLS_KEY       optional; PEM private key
 //	MOTTE_EVENT_RETENTION  how long a ref event is kept, a Go duration, default 336h
+//	MOTTE_EVENT_ALLOW      optional; comma-separated receivers that are not public and that an event may go to: address prefixes, such as 10.0.0.0/8, and host names, such as receiver.apps.svc.cluster.local or receiver.apps.svc.cluster.local:8080
 //	MOTTE_MAINTENANCE      on (default) or pause; on runs pack compaction, layer merges and file deletion on this replica
 //	MOTTE_COMPACTION       deprecated: true is on and false is pause
 //	MOTTE_COMPACTION_INTERVAL  wait between maintenance passes, a Go duration, default 30s
@@ -181,6 +199,20 @@ func loadConfig(getenv func(string) string) (config, error) {
 			return config{}, errors.New("MOTTE_EVENT_RETENTION must be a positive duration")
 		}
 		c.retention = d
+	}
+	if text := getenv("MOTTE_EVENT_ALLOW"); text != "" {
+		for i, p := range strings.Split(text, ",") {
+			p = strings.TrimSpace(p)
+			if isEventHost(p) {
+				c.eventHosts = append(c.eventHosts, p)
+				continue
+			}
+			prefix, err := netip.ParsePrefix(p)
+			if err != nil || prefix != prefix.Masked() || prefix.Addr().Is4In6() {
+				return config{}, fmt.Errorf("MOTTE_EVENT_ALLOW entry %d is no address prefix, such as 10.0.0.0/8, and no host name, such as receiver.example.com or receiver.example.com:8080", i)
+			}
+			c.eventAllow = append(c.eventAllow, prefix)
+		}
 	}
 	if err := loadMaintenance(getenv, &c); err != nil {
 		return config{}, err

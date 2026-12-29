@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
@@ -35,7 +36,13 @@ type EventsConfig struct {
 	MaxBackoff time.Duration
 	// Instance names the replica in the lease. Default random.
 	Instance string
-	// HTTP sends the deliveries. It follows no redirect. Default a new client.
+	// Allow names the addresses that are not public and that a delivery may connect to. Default none.
+	Allow []netip.Prefix
+	// AllowHosts names the hosts of receivers in a private network, each as a name or as name:port. A delivery to one may
+	// connect to a private address, and not to a loopback or link-local one or to the metadata service of a cloud. Default none.
+	AllowHosts []string
+	// HTTP sends the deliveries. It follows no redirect. Without a Transport, it connects to public addresses and to
+	// those of Allow and AllowHosts; a Transport of its own decides that itself, and they have no effect.
 	HTTP *http.Client
 	// Clock times every wait and every lease. Default the real clock.
 	Clock clock.Clock
@@ -62,9 +69,12 @@ func (c EventsConfig) withDefaults() EventsConfig {
 	if c.Instance == "" {
 		c.Instance = rand.Text()
 	}
-	h := http.Client{}
+	var h http.Client
 	if c.HTTP != nil {
 		h = *c.HTTP
+	}
+	if h.Transport == nil {
+		h.Transport = newReceiverTransport(newReceiverRules(c.Allow, c.AllowHosts))
 	}
 	h.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	c.HTTP = &h

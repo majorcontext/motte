@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/coder/quartz"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -401,7 +402,7 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 	passes := make(chan struct{}, 1)
 	build := func(instance string) *httptest.Server {
 		testcount.Add(t, testcount.Servers)
-		cfg := server.Config{Meta: store, Bucket: bkt, Verifier: verifier, Events: server.EventsConfig{Instance: instance}, RangeCacheBytes: mstore.DefaultRangeCacheBytes}
+		cfg := server.Config{Meta: store, Bucket: bkt, Verifier: verifier, Events: server.EventsConfig{Instance: instance, Allow: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128")}}, RangeCacheBytes: mstore.DefaultRangeCacheBytes}
 		if f := o.faults; f != nil {
 			cfg.Meta, cfg.Bucket = faultMeta{store, *f}, faultBucket{bkt, *f}
 			if sm, ok := store.(smallstore.Store); ok {
