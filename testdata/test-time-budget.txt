@@ -96,7 +96,8 @@ calibrate 0.037
 # The small commit of heads alone starts one server on each SQL backend: 2 servers and 1 schema.
 # The test of the hold of a move starts one server.
 # The check of the parents of a pack of another server has a server of its own: 1.
-count internal/server servers 170
+# The test of small requests beside bulk ones adds 2 servers: the one that holds the state, and one whose bucket stalls the bulk reads.
+count internal/server servers 172
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.

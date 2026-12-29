@@ -17,6 +17,7 @@ import (
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/bucket"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/refname"
 	"go.majorcontext.com/motte/internal/store"
@@ -281,17 +282,20 @@ func (s *Server) getBlobs(w http.ResponseWriter, r *http.Request, c call) error 
 	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
-	release, err := s.reserve(r, reserveBlobs)
-	if err != nil {
-		return err
-	}
-	hold := s.holding(r, reserveBlobs, release)
-	defer hold.drop()
 	shas, err := parseSHAs(req.SHAs)
 	if err != nil {
 		return err
 	}
-	blobs, err := s.objects.Blobs(r.Context(), c.repo, shas, func(size int64) error { return hold.grow(readCost(size, 5) + store.ReadAheadBytes) })
+	ctx, who := r.Context(), ""
+	if len(shas) > smallBlobs {
+		ctx, who = bucket.WithBulk(ctx, true), bulkOwner(c.claims)
+	}
+	hold, err := s.holdFor(r, who, reserveBlobs)
+	if err != nil {
+		return err
+	}
+	defer hold.drop()
+	blobs, err := s.objects.Blobs(ctx, c.repo, shas, func(size int64) error { return hold.grow(readCost(size, 5) + store.ReadAheadBytes) })
 	if err != nil {
 		return err
 	}
@@ -308,16 +312,22 @@ func (s *Server) streamBlobs(w http.ResponseWriter, r *http.Request, c call) err
 	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
-	release, err := s.reserve(r, reserveBlobs)
-	if err != nil {
-		return err
-	}
-	hold := s.holding(r, reserveBlobs, release)
-	defer hold.drop()
 	shas, err := parseSHAs(req.SHAs)
 	if err != nil {
 		return err
 	}
+	// The first blob of a long stream is the one that a reader waits for, and the others are read ahead for it. So only
+	// the others wait with the bulk requests, and only they need memory for the read-ahead.
+	pool, who, ahead := store.BlobPool{}, "", int64(store.ReadAheadBytes)
+	long := len(shas) > smallBlobs
+	if long {
+		who, ahead = streamHead, 0
+	}
+	hold, err := s.holdFor(r, who, reserveRead+ahead)
+	if err != nil {
+		return err
+	}
+	defer func() { hold.drop() }()
 	out := bufio.NewWriterSize(w, 64<<10)
 	rc := http.NewResponseController(w)
 	started := false
@@ -332,7 +342,7 @@ func (s *Server) streamBlobs(w http.ResponseWriter, r *http.Request, c call) err
 		start()
 	}
 	first, pending := true, 0
-	err = s.objects.BlobsEach(r.Context(), c.repo, shas, func(size int64) error { return hold.grow(readCost(size, 3) + store.ReadAheadBytes) }, func(sha gitpack.SHA, data []byte) error {
+	send := func(sha gitpack.SHA, data []byte) error {
 		start()
 		if err := api.WriteBlobFrame(out, sha, data); err != nil {
 			return err
@@ -346,7 +356,16 @@ func (s *Server) streamBlobs(w http.ResponseWriter, r *http.Request, c call) err
 		}
 		_ = rc.Flush()
 		return nil
-	})
+	}
+	if long {
+		pool.AfterFirst = func(ctx context.Context) (_ context.Context, err error) {
+			hold.drop()
+			ahead = store.ReadAheadBytes
+			hold, err = s.holdFor(r, bulkOwner(c.claims), reserveRead+ahead)
+			return bucket.WithBulk(ctx, true), err
+		}
+	}
+	err = s.objects.BlobsEachWith(r.Context(), c.repo, shas, func(size int64) error { return hold.grow(readCost(size, 3) + ahead) }, pool, send)
 	if err != nil && !started {
 		return err
 	}

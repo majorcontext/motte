@@ -239,6 +239,8 @@ type Service struct {
 	runs               map[runKey]*blockRun
 	// rflight bounds the bytes of the bucket reads that outlive the requests that began them.
 	rflight         *semaphore.Weighted
+	bulkReads       *semaphore.Weighted
+	bulkReadMax     int64
 	readBudget      int64
 	loads           singleflight.Group
 	loadCtx         context.Context
@@ -392,12 +394,18 @@ const (
 	MinReadBudget = 4 << 20
 )
 
+// setReadBudget sets the read budget and the part of it that the reads of bulk requests may hold together.
+func (s *Service) setReadBudget(n int64) {
+	s.rflight, s.readBudget = semaphore.NewWeighted(n), n
+	s.bulkReads, s.bulkReadMax = semaphore.NewWeighted(n*2/3), n*2/3
+}
+
 // WithReadBudget sets the bytes that the shared bucket reads of all requests may hold at once, at least MinReadBudget.
 // It defaults to DefaultReadBudget.
 func WithReadBudget(bytes int64) Option {
 	return func(s *Service) {
 		n := max(bytes, MinReadBudget)
-		s.rflight, s.readBudget = semaphore.NewWeighted(n), n
+		s.setReadBudget(n)
 	}
 }
 
@@ -423,7 +431,8 @@ func (s *Service) tryReserveInline(bytes int64) (release func()) {
 func New(st bucket.Store, index PackIndex, opts ...Option) *Service {
 	preCtx, preStop := context.WithCancel(context.Background())
 	loadCtx, loadStop := context.WithCancel(context.Background())
-	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, mcache: newManifestCache(maxManifestCacheBytes), clk: clock.Real(), logger: slog.Default(), names: gitpack.NewDetector, grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, runs: map[runKey]*blockRun{}, budget: semaphore.NewWeighted(MemoryBudget), hist: newHistoryBuilds(DefaultHistoryLimits), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), scache: newClockCache(maxStreamBlockBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, convertHigh: convertHigh, convertLow: convertLow, convertPart: convertPartBytes, rflight: semaphore.NewWeighted(DefaultReadBudget), warmChunk: defaultWarmChunk, warmMax: warmLayerBytes, warmSpan: warmSpanBlocks, runGap: runGapBlocks, readBudget: DefaultReadBudget, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits, opSlots: semaphore.NewWeighted(opAnswers)}
+	s := &Service{preCtx: preCtx, preStop: preStop, loadCtx: loadCtx, loadStop: loadStop, st: st, index: index, mcache: newManifestCache(maxManifestCacheBytes), clk: clock.Real(), logger: slog.Default(), names: gitpack.NewDetector, grace: DefaultGrace, mergePacks: tailMaxPacks, open: map[string]*openPack{}, runs: map[runKey]*blockRun{}, budget: semaphore.NewWeighted(MemoryBudget), hist: newHistoryBuilds(DefaultHistoryLimits), inline: semaphore.NewWeighted(inlineBudget), landed: semaphore.NewWeighted(LandBudget), icache: newClockCache(maxIndexBytes), hcache: newClockCache(maxHandleBytes), scache: newClockCache(maxStreamBlockBytes), ocache: newClockCache(maxObjectCacheBytes), wcache: newClockCache(walkCacheBytes), keeping: semaphore.NewWeighted(walkKeepers), prePending: map[string]walkJob{}, preBusy: map[string]bool{}, preSeen: map[string]int64{}, preKept: map[string]int{}, treeBuild: semaphore.NewWeighted(treeBuilders), tailMin: tailMinPacks, tailPacks: tailMaxPacks, maxTreeBytes: treeindex.MaxTreeBytes, opcache: newClockCache(maxOpCacheBytes), heldCheck: heldCheckMax, fillBlobs: defaultFillBlobs, rcache: newRangeCache(DefaultRangeCacheBytes), npages: npack.NewPageCache(nativePageBytes), nload: semaphore.NewWeighted(nativeLoadBytes), nloadMax: nativeLoadBytes, ncap: maxNativeLayers, convertHigh: convertHigh, convertLow: convertLow, convertPart: convertPartBytes, warmChunk: defaultWarmChunk, warmMax: warmLayerBytes, warmSpan: warmSpanBlocks, runGap: runGapBlocks, slowAfter: slowReadAfter, graphCap: midx.MaxGraphCommits, opSlots: semaphore.NewWeighted(opAnswers)}
+	s.setReadBudget(DefaultReadBudget)
 	for _, o := range opts {
 		o(s)
 	}
@@ -1436,6 +1445,9 @@ type BlobPool struct {
 	Workers int
 	Bytes   int64
 	Cost    func(size int64) int64
+	// AfterFirst, when set, runs after fn has seen the first blob and before any read of the others, which then read
+	// under the context that it returns. Without it the others are read ahead beside the first blob.
+	AfterFirst func(ctx context.Context) (context.Context, error)
 }
 
 // BlobsEach calls fn with each blob of shas, in order, as soon as it is read, and never holds the blobs that fn has seen.
@@ -1465,7 +1477,12 @@ func (s *Service) BlobsEachWith(ctx context.Context, repo Repo, shas []gitpack.S
 		return done
 	}
 	first := 0
-	cur := ahead(1)
+	cur := make(chan struct{})
+	if pool.AfterFirst == nil {
+		cur = ahead(1)
+	} else {
+		close(cur)
+	}
 	defer func() {
 		cancel()
 		<-cur
@@ -1482,6 +1499,13 @@ func (s *Service) BlobsEachWith(ctx context.Context, repo Repo, shas []gitpack.S
 			return err
 		}
 		first = 1
+	}
+	if pool.AfterFirst != nil && len(shas) > 1 {
+		if ctx, err = pool.AfterFirst(ctx); err != nil {
+			return err
+		}
+		actx = bucket.WithAhead(ctx, true)
+		cur = ahead(1)
 	}
 	for from := first; from < len(shas); from += blobAhead {
 		nxt := ahead(from + blobAhead)

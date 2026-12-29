@@ -92,22 +92,22 @@ func coldPack(t *testing.T, gap int) (*copies, []gitpack.SHA) {
 func skipBlob(gitpack.SHA, []byte) error { return nil }
 
 // TestASingleOpenDoesNotWaitForTheReadAheadOfColdStreams: the read ahead of cold streams can use every permit that it may
-// hold. The open of one file must find one of the reserve, also for a range that a stream still queues for, because the
-// read of the stream can wait much longer.
+// hold, and each stream reads its first blob besides. The open of one file must find one of the reserve, also for a range
+// that a stream still queues for, because the read of the stream can wait much longer.
 func TestASingleOpenDoesNotWaitForTheReadAheadOfColdStreams(t *testing.T) {
 	t.Parallel()
 	st, files := coldPack(t, 134<<10)
 	synctest.Test(t, func(t *testing.T) {
 		gate := make(chan struct{})
 		st.wait = func(ctx context.Context, _ string) {
-			if bucket.Ahead(ctx) {
+			if bucket.Ahead(ctx) || bucket.Bulk(ctx) {
 				<-gate
 			}
 		}
 		svc := store.New(bucket.Limit(st, bucket.NewSlots(bucket.DefaultReads, bucket.ReservedReads)), st, store.WithGrace(grace), store.WithRangeCache(0))
 		defer svc.StopLoads()
 		read := func(r store.Repo, shas []gitpack.SHA) time.Duration {
-			ctx, stats := store.WithStats(t.Context())
+			ctx, stats := store.WithStats(bucket.WithBulk(t.Context(), len(shas) > 1))
 			if err := svc.BlobsEach(ctx, r, shas, nil, skipBlob); err != nil {
 				t.Error(err)
 			}
@@ -115,7 +115,7 @@ func TestASingleOpenDoesNotWaitForTheReadAheadOfColdStreams(t *testing.T) {
 		}
 		var wg sync.WaitGroup
 		var queued atomic.Int64
-		for i := range 10 {
+		for i := range 40 {
 			wg.Go(func() { queued.Add(int64(read(copyOf("stream", i), files))) })
 			synctest.Wait()
 		}

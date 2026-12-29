@@ -236,7 +236,7 @@ func (s *Server) serve(mux *http.ServeMux, pattern string, fn handlerFunc, scope
 		r = r.WithContext(ctx)
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		defer func() {
-			span.SetAttributes(attribute.Int("http.response.status_code", sw.status), attribute.Float64("slot_wait_ms", float64(stats.SlotWaitNanos.Load())/1e6))
+			span.SetAttributes(attribute.Int("http.response.status_code", sw.status), attribute.Float64("slot_wait_ms", float64(stats.SlotWaitNanos.Load())/1e6), attribute.Float64("upload_wait_ms", float64(stats.UploadWaitNanos.Load())/1e6), attribute.Int64("reserved_bytes", stats.Reserved.Load()))
 			span.SetAttributes(stats.Attrs()...)
 			span.End()
 			s.requests.WithLabelValues(pattern, strconv.Itoa(sw.status)).Inc()
@@ -329,10 +329,37 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope,
 
 // reserve takes bytes of the memory budget and adds the wait to the stats of the request.
 func (s *Server) reserve(r *http.Request, bytes int64) (func(), error) {
+	return s.reserveFor(r.Context(), r, "", bytes)
+}
+
+// reserveFor is reserve for the work of who, which is set for a bulk request, under the deadline of ctx.
+func (s *Server) reserveFor(ctx context.Context, r *http.Request, who string, bytes int64) (func(), error) {
 	start := time.Now()
-	release, err := s.objects.Reserve(r.Context(), bytes)
-	store.StatsFrom(r.Context()).AddSlotWait(time.Since(start))
-	return release, err
+	leave := func() {}
+	var err error
+	if who != "" || bytes > smallHold {
+		leave, err = s.bulk.enter(ctx, who, bytes)
+	}
+	var release func()
+	if err == nil {
+		if release, err = s.objects.Reserve(ctx, bytes); err != nil {
+			leave()
+		}
+	}
+	stats := store.StatsFrom(r.Context())
+	stats.AddSlotWait(time.Since(start))
+	if err != nil {
+		return nil, err
+	}
+	stats.Reserve(bytes)
+	return func() { release(); leave() }, nil
+}
+
+// holdFor reserves bytes for the work of who, as reserveFor does, and grows as holding does.
+func (s *Server) holdFor(r *http.Request, who string, bytes int64) (*reservation, error) {
+	take := func(n int64) (func(), error) { return s.reserveFor(r.Context(), r, who, n) }
+	release, err := take(bytes)
+	return &reservation{take: take, held: bytes, release: release}, err
 }
 
 // reservation is a hold on the memory budget that grows with its request.

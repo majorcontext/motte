@@ -17,7 +17,17 @@ const uploadTimeout = 2 * time.Minute
 // readBody reads the whole body, refusing more than limit bytes with store.ErrTooLarge. A handler reads its body
 // before it reserves memory, so a slow sender holds no reservation.
 func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	body := http.MaxBytesReader(w, r.Body, limit)
+	var raw []byte
+	var err error
+	if n := r.ContentLength; n > 0 && n <= smallUpload {
+		raw = make([]byte, n)
+		if _, err = io.ReadFull(body, raw); err == nil {
+			err = readEnd(body)
+		}
+	} else {
+		raw, err = io.ReadAll(body)
+	}
 	var tooLarge *http.MaxBytesError
 	switch {
 	case errors.As(err, &tooLarge):
@@ -28,9 +38,28 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, erro
 	return raw, nil
 }
 
+// readEnd fails unless r ends here. A client of HTTP/2 can send all the bytes that it declared and then reset the stream.
+func readEnd(r io.Reader) error {
+	var more [1]byte
+	switch _, err := io.ReadFull(r, more[:]); err {
+	case io.EOF:
+		return nil
+	case nil:
+		return errBody
+	default:
+		return err
+	}
+}
+
 // uploadReaders bounds the upload bodies that are being read or wait for a reservation, so the memory of bodies is
 // at most uploadReaders times the largest body limit.
 const uploadReaders = 4
+
+// The uploads with a small body have places of their own, so a small write does not wait behind large ones.
+const (
+	smallUpload        = 1 << 20
+	smallUploadReaders = 32
+)
 
 // The reservation of a request is the peak of its live buffers, derived from the code path. B is the body length.
 //
@@ -40,7 +69,7 @@ const uploadReaders = 4
 //	read of one object or blob batch
 //	                        16 MiB data, its base64 text, and an encoder buffer that has doubled once
 //	has                     the SHA lists only
-//	put objects             B, then the 80 MiB decoder slack, the decoded objects (3B/4), the pack body and the pack (each 3B/4 plus 2 percent), and the index
+//	put objects             B, then the decoder slack, at most 80 MiB, the decoded objects (3B/4), the pack body and the pack (each 3B/4 plus 2 percent), and the index
 //	put op                  the body, the Data string and the decoded op: 3B
 //	import pack             the body, the strings of both fields, the decoded pack and index (3B/4), and the verification work
 const (
@@ -49,7 +78,7 @@ const (
 	reserveRead = 4 << 20
 	// reserveBlobs adds the read-ahead of the request to reserveRead: a blob batch prefetches before it reads.
 	reserveBlobs = reserveRead + store.ReadAheadBytes
-	// decodeSlack is the decoder buffer (twice the window and one read), the text of one object and the pack index.
+	// decodeSlack is the most of the decoder buffer (twice the window and one read), the text of one object and the pack index.
 	decodeSlack = 80 << 20
 )
 
@@ -61,7 +90,10 @@ func (s *Server) treeCost(treeBytes int64) int64 { return 8*treeBytes + s.limits
 // buffer that doubled once: 5 times.
 func readCost(size, times int64) int64 { return max(reserveRead, times*size) }
 
-func objectsCost(n int64) int64 { return n + 5*n/2 + decodeSlack }
+// objectsCost charges a small body by its length: the decoder buffer and its copy hold at most 3 times the text, and the
+// objects, their names and their index records at most 13 times, because the text of an object has at least 26 bytes.
+// The writers of the pack, its index and its sizes hold at most 3 times the text more, and a part of the 4 MiB each.
+func objectsCost(n int64) int64 { return n + 5*n/2 + min(decodeSlack, 19*n+4<<20) }
 
 func opCost(n int64) int64 { return 3 * n }
 
@@ -76,12 +108,18 @@ func (s *Server) receive(w http.ResponseWriter, r *http.Request, limit int64, co
 // receiveEncoded is receive that inflates a gzip body when inflate is set. The gzip header is read under the reader
 // slot and the upload deadline, like the rest of the body, and the limit applies to the inflated bytes.
 func (s *Server) receiveEncoded(w http.ResponseWriter, r *http.Request, limit int64, cost func(bodyLen int64) int64, inflate bool) ([]byte, func(), error) {
+	places := s.readers
+	if n := r.ContentLength; n >= 0 && n <= smallUpload && (!inflate || r.Header.Get("Content-Encoding") == "") {
+		places = s.smallReaders
+	}
+	start := time.Now()
 	select {
-	case s.readers <- struct{}{}:
+	case places <- struct{}{}:
 	case <-r.Context().Done():
 		return nil, nil, r.Context().Err()
 	}
-	defer func() { <-s.readers }()
+	defer func() { <-places }()
+	store.StatsFrom(r.Context()).AddUploadWait(time.Since(start))
 	if err := http.NewResponseController(w).SetReadDeadline(s.now().Add(uploadTimeout)); err != nil {
 		return nil, nil, err
 	}
@@ -91,7 +129,8 @@ func (s *Server) receiveEncoded(w http.ResponseWriter, r *http.Request, limit in
 			return nil, nil, errBody
 		}
 		defer func() { _ = zr.Close() }()
-		r.Body = zr
+		// The declared length is that of the compressed body.
+		r.Body, r.ContentLength = zr, -1
 	}
 	body, err := readBody(w, r, limit)
 	if err != nil {

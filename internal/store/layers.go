@@ -401,13 +401,15 @@ type runKey struct {
 type readKind string
 
 // sharing returns the kind of the reads of ctx. A read of a history build can wait behind the read share of builds, and
-// a read ahead behind the bound of the reads ahead, so no read that a caller waits on may join one.
+// a read of a bulk request behind the bounds of such reads, so no read of a small request may join one.
 func sharing(ctx context.Context) readKind {
 	switch {
 	case ctx.Value(historyReadsKey{}) != nil:
 		return "build-"
 	case bucket.Ahead(ctx):
 		return "ahead-"
+	case bucket.Bulk(ctx):
+		return "bulk-"
 	}
 	return ""
 }

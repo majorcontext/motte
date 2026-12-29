@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 
+	"golang.org/x/sync/semaphore"
+
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/store"
@@ -39,6 +41,26 @@ func QueueReserve(t testing.TB, s *Server, n int64) (done <-chan struct{}) {
 			return ch
 		}
 		release()
+		runtime.Gosched()
+	}
+}
+
+// WaitBulk returns when bulk requests hold their whole share.
+func WaitBulk(s *Server) { waitFull(s.bulk.all) }
+
+// WaitHeads returns when the streams before their first blob hold their whole share.
+func WaitHeads(s *Server) { waitFull(s.bulk.heads) }
+
+// WaitReaders returns when every place of a large upload is taken.
+func WaitReaders(s *Server) {
+	for len(s.readers) < cap(s.readers) {
+		runtime.Gosched()
+	}
+}
+
+func waitFull(share *semaphore.Weighted) {
+	for share.TryAcquire(reserveBlobs) {
+		share.Release(reserveBlobs)
 		runtime.Gosched()
 	}
 }

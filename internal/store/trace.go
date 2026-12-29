@@ -26,6 +26,7 @@ type Stats struct {
 	ManifestRead                                                                                                                                      atomic.Bool
 	HeldChecked, HeldNanos, HeldAll                                                                                                                   atomic.Int64
 	ManifestBytes, ManifestPacks                                                                                                                      atomic.Int64
+	UploadWaitNanos, Reserved                                                                                                                         atomic.Int64
 }
 
 // readCause is why a request reads a range of a pack.
@@ -60,6 +61,22 @@ func StatsFrom(ctx context.Context) *Stats { return statsFrom(ctx) }
 func (s *Stats) AddSlotWait(d time.Duration) {
 	if s != nil {
 		s.SlotWaitNanos.Add(int64(d))
+	}
+}
+
+// AddUploadWait adds the time an upload waited for a place to read its body.
+func (s *Stats) AddUploadWait(d time.Duration) {
+	if s != nil {
+		s.UploadWaitNanos.Add(int64(d))
+	}
+}
+
+// Reserve records a reservation of bytes: the span of the request shows the largest one.
+func (s *Stats) Reserve(bytes int64) {
+	if s == nil {
+		return
+	}
+	for cur := s.Reserved.Load(); bytes > cur && !s.Reserved.CompareAndSwap(cur, bytes); cur = s.Reserved.Load() {
 	}
 }
 

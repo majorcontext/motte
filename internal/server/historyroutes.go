@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
-	"time"
 	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -125,9 +124,7 @@ func (m *histMem) release() {
 }
 
 func (m *histMem) take(ctx context.Context, r *http.Request, n int64) error {
-	start := time.Now()
-	rel, err := m.s.objects.Reserve(ctx, n)
-	store.StatsFrom(r.Context()).AddSlotWait(time.Since(start))
+	rel, err := m.s.reserveFor(ctx, r, "", n)
 	if err != nil {
 		return err
 	}

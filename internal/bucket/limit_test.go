@@ -31,7 +31,7 @@ func TestLimitKeepsPermitsFree(t *testing.T) {
 		st := bucket.Limit(held, bucket.NewSlots(8, 2))
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		for want, ctx := range map[int64]context.Context{6: bucket.WithAhead(ctx, true), 8: ctx} {
+		for want, ctx := range map[int64]context.Context{6: bucket.WithAhead(ctx, true), 7: bucket.WithBulk(ctx, true), 8: ctx} {
 			ctx, cancel := context.WithCancel(ctx)
 			for range 9 {
 				go func() { _, _ = st.Get(ctx, "k") }()

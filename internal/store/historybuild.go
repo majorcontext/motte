@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/sync/semaphore"
 
+	"go.majorcontext.com/motte/internal/bucket"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/gitproto"
 )
@@ -412,14 +413,24 @@ func (o *historyObjects) Copy(ctx context.Context, shas []gitpack.SHA, fn func(g
 type historyReadsKey struct{}
 
 // admitRead holds cost bytes of the read budget for a bucket read of ctx, at most the whole budget, until the caller
-// releases it. A read of a history build holds the share of builds and one of its slots instead.
+// releases it. A read of a history build holds the share of builds and one of its slots instead. A read of a bulk
+// request first takes the share of such reads, so that they leave a part of the budget to the small requests.
 func (s *Service) admitRead(ctx context.Context, cost int64) (func(), error) {
 	if ctx.Value(historyReadsKey{}) == nil {
+		leave := func() {}
+		if bucket.Bulk(ctx) || bucket.Ahead(ctx) {
+			share := min(cost, s.bulkReadMax)
+			if err := s.bulkReads.Acquire(ctx, share); err != nil {
+				return nil, err
+			}
+			leave = func() { s.bulkReads.Release(share) }
+		}
 		cost = min(cost, s.readBudget)
 		if err := s.rflight.Acquire(ctx, cost); err != nil {
+			leave()
 			return nil, err
 		}
-		return func() { s.rflight.Release(cost) }, nil
+		return func() { s.rflight.Release(cost); leave() }, nil
 	}
 	b := s.hist
 	cost = min(cost, b.limits.ReadBytes)

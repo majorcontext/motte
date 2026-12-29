@@ -51,15 +51,26 @@ func (g *gcsBucket) reader() *storage.BucketHandle {
 }
 
 func (g *gcsBucket) Create(ctx context.Context, key string, data []byte) (bool, error) {
-	return g.CreateFrom(ctx, key, bytes.NewReader(data))
+	return g.create(ctx, key, bytes.NewReader(data), chunkFor(len(data)))
+}
+
+// chunkFor returns the chunk of the writer for an object of n bytes. The writer allocates the whole chunk, 16 MiB by
+// default, also for an object of a few bytes. A chunk that is larger than the object sends it in one request.
+func chunkFor(n int) int {
+	return min((n/googleapi.MinUploadChunkSize+1)*googleapi.MinUploadChunkSize, googleapi.DefaultUploadChunkSize)
 }
 
 // CreateFrom sends the body in chunks of the writer, and the precondition makes the last chunk fail when key is
 // present. A failed read cancels the upload, so a part of the object never becomes visible.
 func (g *gcsBucket) CreateFrom(ctx context.Context, key string, r io.Reader) (bool, error) {
+	return g.create(ctx, key, r, googleapi.DefaultUploadChunkSize)
+}
+
+func (g *gcsBucket) create(ctx context.Context, key string, r io.Reader, chunk int) (bool, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	w := g.b.Object(key).If(storage.Conditions{DoesNotExist: true}).NewWriter(ctx)
+	w.ChunkSize = chunk
 	_, err := io.Copy(w, r)
 	if err != nil {
 		cancel()
