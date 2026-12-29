@@ -53,7 +53,7 @@ public enum CredentialHelper {
     /// than https, or a path that the host entry does not own.
     public static func answer(_ request: CredentialRequest, config: HelperConfig, signer: some KeySigner, now: Int64) throws -> String? {
         guard request.scheme == "https", let entry = config.hosts.first(where: { $0.host == request.host }) else { return nil }
-        guard let scope = GrantScope(rawValue: entry.scope ?? "write") else {
+        guard let scope = GrantScope(rawValue: entry.scope ?? "read") else {
             throw MotteKeyError.invalid("the scope of host \(entry.host) is not read or write")
         }
         guard let repo = repo(path: request.path, prefix: entry.repoPrefix) else { return nil }

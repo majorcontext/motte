@@ -36,7 +36,7 @@ func pathOutsideThePrefixOrAbsentPrintsNothing(text: String) throws {
     #expect(try claims(of: text)["repo"] as? String == "native:acme/widgets")
 }
 
-@Test(arguments: [(String?.none, "write"), ("write", "write"), ("read", "read")])
+@Test(arguments: [(String?.none, "read"), ("write", "write"), ("read", "read")])
 func configuredScopeIsMinted(scope: String?, minted: String) throws {
     let c = HelperConfig(hosts: [HostEntry(host: "git.example.com", repoPrefix: "git/", principal: nil, scope: scope)])
     #expect(try claims(of: try answer(request, c))["scope"] as? String == minted)

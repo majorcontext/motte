@@ -81,7 +81,7 @@ Stop the daemon with `SIGTERM`; it unmounts the workspace. A new daemon with the
 macos/motte-key/.build/release/motte-key init | motte key add --principal you@example.com --public-key - --class enclave --scope read --scope write --repo native:OWNER/NAME
 ```
 
-The key blob and `config.json` live in `~/Library/Application Support/motte-key`; `MOTTE_KEY_DIR` names another directory. A host entry names the service for git, with the URL path that precedes `<prefix>/<path>.git` and the scope that git needs there (`read` or `write`, default `write`):
+The key blob and `config.json` live in `~/Library/Application Support/motte-key`; `MOTTE_KEY_DIR` names another directory. A host entry names the service for git, with the URL path that precedes `<prefix>/<path>.git` and the scope that git needs there (`read` or `write`, default `read`; a push needs `write`):
 
 ```
 {"hosts":[{"host":"git.example.com","repo_prefix":"git/","principal":"you@example.com","scope":"write"}]}
