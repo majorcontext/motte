@@ -46,6 +46,10 @@ test e2e/linux TestAFreshIntree 20
 test e2e/linux TestATakeoverThatFails 20
 test e2e/linux TestTheNamesOfAnAttempt 20
 test e2e/linux TestAFreshStartBeside 20
+# These three take 1 to 6 s alone. The builds of motte-vfsd for the other tests run beside the first tests, and a test that runs then took up to 12 s on the runner.
+test e2e/linux TestTheJJOfTheBox 20
+test e2e/linux TestATakeoverRefuses 20
+test e2e/linux TestJJFetchesFrom 20
 # The two plugin tests start three plugins in a row (two takeovers, each ending the old process) and a plugin beside the previous release, so they run five more processes.
 # The two registrar cases of the CSI plugin clone and build the registrar and run it beside a plugin pair; their compat runs took 16.7 s to 20.1 s, so these two have 30 s. The first matching line of a test wins, so this line comes before the line of the other CSI tests.
 test e2e/linux TestACSIPluginTakenOverBeside 30
