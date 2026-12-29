@@ -139,27 +139,54 @@ fn operations(ws: &Workspace) -> usize {
         .count()
 }
 
-/// Catches a command that exits with success, and leaves its operation in the op log, after the
-/// daemon refused its objects: an `op integrate` of that operation would publish a head whose
-/// objects the store lacks.
+/// Catches a command that leaves its operation in the op log after the daemon refused its objects:
+/// an `op integrate` of that operation would publish a head whose objects the store lacks. With the
+/// small commit on, no flush runs in the background, so the end of the command is the first to
+/// send the objects, or the last after an update of the op heads that failed.
 #[test]
 fn a_refused_flush_fails_the_command_and_leaves_no_operation() {
+    let small = [("MOTTE_SMALL_COMMIT", "1")];
+    let alone: &[&str] = &["--no-integrate-operation"];
+    for (flag, env) in [(alone, &[][..]), (alone, &small), (&[], &small)] {
+        let (f, ws) = started();
+        {
+            let mut st = f.daemon.state.lock().unwrap();
+            st.failing.insert("putbatch".into(), "internal".into());
+            st.fail_small = Some("vcs_small_full".into());
+        }
+        let before = operations(&ws);
+        let args = [flag, &["describe", "-m", "x"]].concat();
+        let (ok, text) = f.jj_try(&ws.mount, &args, env);
+        assert!(!ok, "{args:?} {env:?}: {text}");
+        assert!(text.contains("cannot store the objects"), "{text}");
+        assert_eq!(operations(&ws), before, "{args:?} {env:?}: {text}");
+    }
+}
+
+/// Catches a local op head that names an operation which the end of the command removed. With a
+/// daemon that has no op heads the local head moves alone, so the objects must be stored before it.
+#[test]
+fn a_refused_flush_leaves_no_local_head_without_its_operation() {
     let (f, ws) = started();
-    f.daemon
-        .state
-        .lock()
-        .unwrap()
-        .failing
-        .insert("putbatch".into(), "internal".into());
-    let before = operations(&ws);
-    let (ok, text) = f.jj_try(
-        &ws.mount,
-        &["--no-integrate-operation", "describe", "-m", "x"],
-        &[],
-    );
+    {
+        let mut st = f.daemon.state.lock().unwrap();
+        st.failing.insert("opheads".into(), "unknown_op".into());
+        st.failing.insert("putbatch".into(), "internal".into());
+    }
+    let small = [("MOTTE_SMALL_COMMIT", "1")];
+    let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "x"], &small);
     assert!(!ok, "{text}");
-    assert!(text.contains("cannot store the objects"), "{text}");
-    assert_eq!(operations(&ws), before, "the operation stayed");
+    let repo = ws.jj_root.join(".jj/repo");
+    for head in std::fs::read_dir(repo.join("op_heads/heads")).unwrap() {
+        let op = head.unwrap().file_name();
+        assert!(
+            repo.join("op_store/operations").join(&op).exists(),
+            "{text}"
+        );
+    }
+    f.daemon.state.lock().unwrap().failing.remove("putbatch");
+    let (ok, text) = f.jj_try(&ws.mount, &["describe", "-m", "y"], &small);
+    assert!(ok, "{text}");
 }
 
 /// Catches a command that writes two operations and reads the remote op heads again for the second,

@@ -455,15 +455,15 @@ const END_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Sends what every socket still defers. A command runs it when it ends, so that no object that it
 /// wrote is lost with the command when it wrote no operation, which is what sends them otherwise.
-/// A failure to send is a warning, because the command has already reported its outcome. That last
-/// send has no time limit. An operation can name its objects only when no flush in the background
-/// ran before the write of the operation (see `stores::flush_objects`).
+/// A failure to send is then a warning, because the command has already reported its outcome.
 ///
-/// `END_WAIT` bounds the wait for what the command started before its end.
-/// The failure of a flush that ran in the background fails the command, because it wrote an
-/// operation whose objects the daemon may lack; the caller discards the operations that no swap
-/// stored. A flush that is still running after `END_WAIT` holds the one flush lock, so no flush
-/// of the end runs then.
+/// The failure fails the command when it wrote an operation that no swap stored, because the
+/// operation may name the objects; the caller discards such operations. That is so for a flush
+/// that ran in the background and for the last send, which is the first one when the small commit
+/// is on. The last send has no time limit.
+///
+/// `END_WAIT` bounds the wait for what the command started before its end. A flush that is still
+/// running after it holds the one flush lock, so no flush of the end runs then.
 pub fn flush_all_deferred(ctx: &Arc<crate::context::CommandContext>) -> StoreResult<()> {
     let deadline = std::time::Instant::now() + END_WAIT;
     let (idle, uploaded) = ctx.uploads.drain(END_WAIT);
@@ -474,6 +474,9 @@ pub fn flush_all_deferred(ctx: &Arc<crate::context::CommandContext>) -> StoreRes
     let paths: Vec<PathBuf> = ctx.deferred.lock().unwrap().keys().cloned().collect();
     for path in paths {
         if let Err(e) = CtlClient::new_in(ctx.clone(), &path).flush_deferred() {
+            if crate::stores::has_unswapped(ctx) {
+                return Err(e);
+            }
             eprintln!("warning: cannot store the objects that this command wrote: {e}");
         }
     }

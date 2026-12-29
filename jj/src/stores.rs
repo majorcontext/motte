@@ -955,6 +955,12 @@ fn write_pending(repo: &Path, op: &str) -> std::io::Result<(PathBuf, std::fs::Fi
     Ok((marker, held))
 }
 
+/// Whether the command wrote an operation that no swap stored and whose marker still stands.
+pub fn has_unswapped(ctx: &CommandContext) -> bool {
+    let unswapped = ctx.unswapped.lock().unwrap_or_else(|e| e.into_inner());
+    !unswapped.is_empty()
+}
+
 /// Ends the markers of the operations whose objects are stored. It runs before the swap, so a
 /// process that dies after the swap leaves no marker that blocks history that the remote holds.
 pub fn settle_unswapped(ctx: &CommandContext) {
@@ -1798,7 +1804,14 @@ fn small_attempt(
     };
     let remote = match loaded {
         Some(remote) => remote,
-        None => ctl.opheads(None)?,
+        None => match ctl.opheads(None) {
+            // The local head moves alone then, and the strict path stores its objects first.
+            Err(e) if e.is(&Code::UnknownOp) => {
+                crate::trace::small_skipped(ctx, "unknown_op");
+                return Ok(None);
+            }
+            read => read?,
+        },
     };
     let new = new_id.hex();
     let heads = merged(remote.1, old, std::slice::from_ref(&new));
