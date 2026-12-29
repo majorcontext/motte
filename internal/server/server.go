@@ -297,6 +297,7 @@ func (s *Server) notify() {
 // Handler returns the handler of every route. An unknown path or method answers with the error envelope.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		h, pattern := s.mux.Handler(r)
 		if pattern != "" {
 			s.serveStalled(s.mux, w, r)
