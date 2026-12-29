@@ -19,6 +19,11 @@ import (
 // Prefix starts every token, so that a credential of another kind never reaches the store.
 const Prefix = "mtu_"
 
+const (
+	idBytes    = 8
+	tokenBytes = 32
+)
+
 // Record is a stored token: who holds it, what it allows, and when it ends. Repos is empty for the scope admin.
 type Record struct {
 	Principal string
@@ -28,7 +33,11 @@ type Record struct {
 	RevokedAt time.Time
 }
 
-// Store finds the record of a token hash. It returns an error for an unknown hash.
+// ErrUnavailable means that the store gave no answer, so that the token is neither accepted nor refused.
+var ErrUnavailable = errors.New("usertoken: the token store gave no answer")
+
+// Store finds the record of a token hash. It returns an error for an unknown hash, and one that wraps ErrUnavailable
+// when it cannot tell.
 type Store interface {
 	TokenByHash(ctx context.Context, hash string) (Record, error)
 }
@@ -43,12 +52,12 @@ type Verifier struct {
 
 // New returns a token text, the ID of its record and the hash that the store keeps.
 func New() (token, id, hash string, err error) {
-	raw := make([]byte, 40)
+	raw := make([]byte, idBytes+tokenBytes)
 	if _, err = rand.Read(raw); err != nil {
 		return "", "", "", err
 	}
-	token = Prefix + base64.RawURLEncoding.EncodeToString(raw[8:])
-	return token, "ut_" + hex.EncodeToString(raw[:8]), Hash(token), nil
+	token = Prefix + base64.RawURLEncoding.EncodeToString(raw[idBytes:])
+	return token, "ut_" + hex.EncodeToString(raw[:idBytes]), Hash(token), nil
 }
 
 // Hash is the lowercase hex SHA-256 of token.
@@ -57,14 +66,27 @@ func Hash(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// wellFormed reports whether tok has the form that New gives. A text of another form costs no read of the store.
+func wellFormed(tok string) bool {
+	text, ok := strings.CutPrefix(tok, Prefix)
+	if !ok || len(text) != base64.RawURLEncoding.EncodedLen(tokenBytes) {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(text)
+	return err == nil && len(raw) == tokenBytes
+}
+
 // Lookup returns the record of the token of r, or an error for a token that is unknown, revoked, expired or of a
-// scope that a person may not hold.
+// scope that a person may not hold. The error wraps ErrUnavailable when the store cannot tell.
 func (v Verifier) Lookup(r *http.Request) (Record, error) {
 	tok := v.Token(r)
-	if !strings.HasPrefix(tok, Prefix) {
+	if !wellFormed(tok) {
 		return Record{}, errors.New("usertoken: not a user token")
 	}
 	rec, err := v.Store.TokenByHash(r.Context(), Hash(tok))
+	if errors.Is(err, ErrUnavailable) {
+		return Record{}, err
+	}
 	if err != nil || !rec.RevokedAt.IsZero() || !rec.ExpiresAt.IsZero() && !v.Now().Before(rec.ExpiresAt) ||
 		!identity.ValidScope(rec.Scope, rec.Repos) {
 		return Record{}, errors.New("usertoken: the token is refused")

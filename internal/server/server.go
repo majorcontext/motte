@@ -221,7 +221,10 @@ func New(cfg Config) *Server {
 		k := access.Key{Verifier: cfg.DeviceKeys, Seen: noteActor}
 		key, keyNames = k, k
 	}
-	userTokens := tokenStore{cfg.Meta}
+	if s.logger == nil {
+		s.logger = slog.New(slog.DiscardHandler)
+	}
+	userTokens := tokenStore{meta: cfg.Meta, clock: s.clock, log: s.logger, turns: make(chan struct{}, tokenLookups)}
 	s.gitHuman = access.Chain(key, human, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: gitToken}})
 	s.personRepoAuth = access.Chain(key, human, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: bearerToken}})
 	s.personAuth = access.Chain(human, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: bearerToken}})
@@ -234,9 +237,6 @@ func New(cfg Config) *Server {
 	s.lands = cfg.Lands.withDefaults()
 	s.hub = newLandHub()
 	s.landing = landing{waiters: map[landWaiter][]chan landOutcome{}}
-	if s.logger == nil {
-		s.logger = slog.New(slog.DiscardHandler)
-	}
 	s.registry = prometheus.NewRegistry()
 	s.requests = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_http_requests_total", Help: "Requests by route and status."}, []string{"route", "status"})
 	s.latency = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "motte_http_request_duration_seconds", Help: "Request time by route.", Buckets: append(slices.Clone(prometheus.DefBuckets), 30, 60, 120, 300, 600, 1800, 3600)}, []string{"route"})

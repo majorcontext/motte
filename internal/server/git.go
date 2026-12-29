@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/access"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/gitproto"
 	"go.majorcontext.com/motte/internal/repos"
@@ -154,8 +155,9 @@ func (s *Server) gitAuthenticate(r *http.Request) (grant.Claims, error) {
 		return c, nil
 	}
 	if text != "" {
-		if c, err := s.gitHuman.Authenticate(r, text); err == nil {
-			return c, nil
+		c, err := s.gitHuman.Authenticate(r, text)
+		if err == nil || errors.Is(err, access.ErrUnavailable) {
+			return c, err
 		}
 	}
 	return grant.Claims{}, errUnauthorized

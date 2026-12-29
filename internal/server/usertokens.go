@@ -2,6 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -10,6 +13,7 @@ import (
 	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/identity"
 	"go.majorcontext.com/motte/identity/usertoken"
+	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/store"
 	"go.majorcontext.com/motte/meta"
 )
@@ -91,10 +95,38 @@ func (s *Server) revokeUserToken(w http.ResponseWriter, r *http.Request, _ call)
 	return nil
 }
 
+const (
+	// tokenLookups is the most reads of the token table at one time. The default pool of a PostgreSQL store has at least
+	// four connections, so one stays free for the requests with another credential and for GET /ready.
+	tokenLookups = 3
+	// tokenLookupTime is the longest that a request waits for its turn and its read together.
+	tokenLookupTime = 2 * time.Second
+)
+
 // tokenStore reads the per-user tokens of the metadata store as the records of the verifier.
-type tokenStore struct{ meta.UserTokenStore }
+type tokenStore struct {
+	meta  meta.UserTokenStore
+	clock clock.Clock
+	log   *slog.Logger
+	turns chan struct{}
+}
 
 func (s tokenStore) TokenByHash(ctx context.Context, hash string) (usertoken.Record, error) {
-	t, err := s.UserTokenByHash(ctx, hash)
+	request := ctx
+	ctx, cancel := clock.WithTimeout(request, s.clock, tokenLookupTime, "token")
+	defer cancel()
+	select {
+	case s.turns <- struct{}{}:
+	case <-ctx.Done():
+		return usertoken.Record{}, fmt.Errorf("%w: %w", usertoken.ErrUnavailable, ctx.Err())
+	}
+	defer func() { <-s.turns }()
+	t, err := s.meta.UserTokenByHash(ctx, hash)
+	if err != nil && !errors.Is(err, meta.ErrNotFound) {
+		if request.Err() == nil {
+			s.log.WarnContext(request, "a read of the token table failed", "error", logSafe(err))
+		}
+		return usertoken.Record{}, fmt.Errorf("%w: %w", usertoken.ErrUnavailable, err)
+	}
 	return usertoken.Record{Principal: t.Principal, Scope: t.Scope, Repos: t.Repos, ExpiresAt: t.ExpiresAt, RevokedAt: t.RevokedAt}, err
 }

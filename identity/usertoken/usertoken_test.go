@@ -53,3 +53,34 @@ func TestConformance(t *testing.T) {
 			Forged:   func() *http.Request { return forged }}
 	})
 }
+
+type countingStore struct {
+	memStore
+	reads int
+}
+
+func (c *countingStore) TokenByHash(ctx context.Context, hash string) (usertoken.Record, error) {
+	c.reads++
+	return c.memStore.TokenByHash(ctx, hash)
+}
+
+func TestATextThatIsNoTokenReadsNoStore(t *testing.T) {
+	t.Parallel()
+	tok, _, _, err := usertoken.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &countingStore{}
+	text := ""
+	v := usertoken.Verifier{Store: store, Now: time.Now, Token: func(*http.Request) string { return text }}
+	r, _ := http.NewRequest(http.MethodGet, "http://example.test/", nil)
+	for _, text = range []string{"", usertoken.Prefix, tok[:len(tok)-1], tok + "A", tok[:len(tok)-1] + "=", tok[:len(tok)-1] + "\n", tok[:10] + "+" + tok[11:], "x" + tok} {
+		if _, err := v.Lookup(r); err == nil || store.reads != 0 {
+			t.Errorf("%q: %v after %d reads, want a refusal with no read", text, err, store.reads)
+		}
+	}
+	text = tok
+	if _, err := v.Lookup(r); err == nil || store.reads != 1 {
+		t.Errorf("an unknown token: %v after %d reads, want a refusal after one read", err, store.reads)
+	}
+}

@@ -36,6 +36,8 @@ type call struct {
 	actor *meta.Actor
 	// home is the server that owns the refs of repo, and empty when it is this one.
 	home string
+	// visible is what the credential of a route of registerNamed names.
+	visible access.Visible
 }
 
 func (c call) ownsRefs() error {
@@ -205,6 +207,8 @@ func (s *Server) readAuthenticate(r *http.Request) (grant.Claims, error) {
 	switch {
 	case errors.Is(err, access.ErrDenied):
 		return grant.Claims{}, errForbidden
+	case errors.Is(err, access.ErrUnavailable):
+		return grant.Claims{}, err
 	case err != nil:
 		return grant.Claims{}, errUnauthorized
 	}
@@ -217,9 +221,21 @@ func (s *Server) readAuthenticate(r *http.Request) (grant.Claims, error) {
 
 // registerNamed is register for a route that any credential may call and that answers by the repositories that the
 // credential names: the claims need not name a repository.
-func (s *Server) registerNamed(mux *http.ServeMux, pattern string, fn handlerFunc, scopes []grant.Scope, authn authenticate) {
-	s.serve(mux, pattern, fn, scopes, authn, "", true)
+func (s *Server) registerNamed(mux *http.ServeMux, pattern string, fn handlerFunc, scopes []grant.Scope) {
+	named := func(w http.ResponseWriter, r *http.Request, c call) error {
+		c.visible = *r.Context().Value(visibleKey{}).(*access.Visible)
+		return fn(w, r, c)
+	}
+	s.serve(mux, pattern, named, scopes, func(r *http.Request) (grant.Claims, error) {
+		c, v, err := s.namer.Names(r)
+		*r.Context().Value(visibleKey{}).(*access.Visible) = v
+		return c, err
+	}, "", true)
 }
+
+// visibleKey is the place in the context of a request for the repositories that its credential names, so that a route
+// reads the credential once.
+type visibleKey struct{}
 
 func (s *Server) serve(mux *http.ServeMux, pattern string, fn handlerFunc, scopes []grant.Scope, authn authenticate, challenge string, named bool) {
 	op := opName(pattern)
@@ -234,6 +250,9 @@ func (s *Server) serve(mux *http.ServeMux, pattern string, fn handlerFunc, scope
 		ctx, stats := store.WithStats(ctx)
 		actor := new(meta.Actor)
 		ctx = context.WithValue(ctx, actorKey{}, actor)
+		if named {
+			ctx = context.WithValue(ctx, visibleKey{}, new(access.Visible))
+		}
 		r = r.WithContext(ctx)
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		defer func() {
@@ -287,8 +306,8 @@ type authenticate func(r *http.Request) (grant.Claims, error)
 
 func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope, checkRepo, named bool) (call, error) {
 	claims, err := authn(r)
-	if errors.Is(err, errForbidden) {
-		return call{}, errForbidden
+	if errors.Is(err, errForbidden) || errors.Is(err, access.ErrUnavailable) {
+		return call{}, err
 	}
 	if err != nil {
 		return call{}, errUnauthorized

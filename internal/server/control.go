@@ -24,10 +24,7 @@ import (
 
 func (s *Server) registerControlPlane(mux *http.ServeMux) {
 	s.register(mux, "POST /v1/repos", s.createRepo, []grant.Scope{grant.ScopeOperator}, s.adminAuthenticate, "")
-	s.registerNamed(mux, "GET /v1/repos", s.listRepos, []grant.Scope{grant.ScopeOperator, grant.ScopeRead, grant.ScopeWrite, grant.ScopeMerge, grant.ScopeImport, grant.ScopeNode}, func(r *http.Request) (grant.Claims, error) {
-		c, _, err := s.namer.Names(r)
-		return c, err
-	})
+	s.registerNamed(mux, "GET /v1/repos", s.listRepos, []grant.Scope{grant.ScopeOperator, grant.ScopeRead, grant.ScopeWrite, grant.ScopeMerge, grant.ScopeImport, grant.ScopeNode})
 	s.handle(mux, "GET /v1/repos/{path}", s.getRepo, grant.ScopeOperator, grant.ScopeRead)
 	s.handle(mux, "PUT /v1/repos/{path}", s.putRepo, grant.ScopeOperator)
 	s.handle(mux, "DELETE /v1/repos/{path}", s.deleteRepo, grant.ScopeOperator)
@@ -261,7 +258,7 @@ func (s *Server) namedRepos(ctx context.Context, v access.Visible) ([]listedRepo
 	return out, nil
 }
 
-func (s *Server) listRepos(w http.ResponseWriter, r *http.Request, _ call) error {
+func (s *Server) listRepos(w http.ResponseWriter, r *http.Request, c call) error {
 	q := r.URL.Query()
 	afterAt, afterKey, err := decodeRepoCursor(q.Get("cursor"))
 	if err != nil {
@@ -273,11 +270,7 @@ func (s *Server) listRepos(w http.ResponseWriter, r *http.Request, _ call) error
 			return errBody
 		}
 	}
-	_, visible, err := s.namer.Names(r)
-	if err != nil {
-		return errUnauthorized
-	}
-	rows, err := s.namedRepos(r.Context(), visible)
+	rows, err := s.namedRepos(r.Context(), c.visible)
 	if err != nil {
 		return err
 	}

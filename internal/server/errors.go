@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/internal/access"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/gitproto"
 	"go.majorcontext.com/motte/internal/meta/smallstore"
@@ -102,6 +103,9 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, store.ErrBusy):
 		w.Header().Set("Retry-After", retryAfterBusy)
 		s.writeError(w, api.CodeBusy, "the repository has too many writes at once; try again", nil)
+	case errors.Is(err, access.ErrUnavailable):
+		w.Header().Set("Retry-After", retryAfterBusy)
+		s.writeError(w, api.CodeBusy, "the server cannot check the credential now; try again", nil)
 	case errors.Is(err, meta.ErrMoving):
 		w.Header().Set("Retry-After", retryAfterBusy)
 		s.writeError(w, api.CodeBusy, movingMessage, nil)

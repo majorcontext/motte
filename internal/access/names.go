@@ -1,6 +1,7 @@
 package access
 
 import (
+	"errors"
 	"net/http"
 
 	"go.majorcontext.com/motte/grant"
@@ -15,7 +16,7 @@ type Visible struct {
 }
 
 // Namer reads the credential of r and returns its claims and the repositories that it names. It answers
-// grant.ErrGrant for a credential that is missing, forged, expired or refused.
+// grant.ErrGrant for a credential that is missing, forged, expired or refused, and ErrUnavailable for one that the server cannot check now.
 type Namer interface {
 	Names(r *http.Request) (grant.Claims, Visible, error)
 }
@@ -34,12 +35,17 @@ func ChainNamers(ns ...Namer) Namer {
 }
 
 func (c namers) Names(r *http.Request) (grant.Claims, Visible, error) {
+	refused := grant.ErrGrant
 	for _, n := range c {
-		if cl, v, err := n.Names(r); err == nil {
+		cl, v, err := n.Names(r)
+		if err == nil {
 			return cl, v, nil
 		}
+		if errors.Is(err, ErrUnavailable) {
+			refused = err
+		}
 	}
-	return grant.Claims{}, Visible{}, grant.ErrGrant
+	return grant.Claims{}, Visible{}, refused
 }
 
 func (a Grant) Names(r *http.Request) (grant.Claims, Visible, error) {
@@ -69,9 +75,9 @@ func (h Human) Names(r *http.Request) (grant.Claims, Visible, error) {
 }
 
 func (u UserToken) Names(r *http.Request) (grant.Claims, Visible, error) {
-	rec, err := u.Verifier.Lookup(r)
+	rec, err := u.lookup(r)
 	if err != nil {
-		return grant.Claims{}, Visible{}, grant.ErrGrant
+		return grant.Claims{}, Visible{}, err
 	}
 	p := u.Verifier.Principal(rec)
 	c := humanClaims(rec.Scope, "", p.Subject, p.Exp)
