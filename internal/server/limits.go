@@ -35,6 +35,9 @@ type Limits struct {
 	PositionPage int
 	// WriteStall is the longest that a write of one chunk of a response waits for its client to read. Zero takes 5 seconds.
 	WriteStall time.Duration
+	// MemoryWait is the longest wait of a request for the memory budget. The default, 6 minutes, is not shorter than the
+	// time limits of the known clients, which do not repeat a request that is refused as busy.
+	MemoryWait time.Duration
 	// HomeWait is the longest that a request waits for the copy of a commit from or to the home of its repository,
 	// HomeCall the time limit of a read or a write of refs there, and HomeIdle the longest wait of a copy for its next
 	// part.
@@ -74,6 +77,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.AncestorWalk <= 0 || l.AncestorWalk > upstreamWalkMax {
 		l.AncestorWalk = upstreamWalkMax
+	}
+	if l.MemoryWait <= 0 {
+		l.MemoryWait = 6 * time.Minute
 	}
 	if l.HomeWait <= 0 {
 		l.HomeWait = 20 * time.Second

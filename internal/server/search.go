@@ -45,6 +45,7 @@ var errSearchMore = errors.New("server: the search needs a larger reservation")
 
 type searchHold struct {
 	s        *Server
+	r        *http.Request
 	held     int64
 	fixed    int64
 	releases []func()
@@ -53,12 +54,9 @@ type searchHold struct {
 }
 
 func (h *searchHold) take(ctx context.Context, n int64) error {
-	rel, ok := h.s.objects.TryReserve(n)
-	if !ok {
-		var err error
-		if rel, err = h.s.objects.Reserve(ctx, n); err != nil {
-			return err
-		}
+	rel, err := h.s.reserveIn(ctx, h.r, laneSmall, n)
+	if err != nil {
+		return err
 	}
 	h.releases, h.held = []func(){rel}, n
 	return nil
@@ -68,7 +66,7 @@ func (h *searchHold) grow(need int64) error {
 	if need <= h.held {
 		return nil
 	}
-	rel, ok := h.s.objects.TryReserve(need - h.held)
+	rel, ok := h.s.tryReserve(h.r.Context(), h.held, need-h.held)
 	if !ok {
 		h.need = max(h.need, need)
 		return errSearchMore
@@ -251,14 +249,14 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 	}
 	leave := func() {}
 	if sreq.Regexp() {
-		if leave, err = s.regexes.enter(ctx, bulkOwner(c.claims), 1); err != nil {
+		if leave, err = s.regexes.enter(ctx, callerIn(r.Context()), 1); err != nil {
 			s.writeError(w, api.CodeSearchUnavailable, "the other searches of this key did not end before the deadline of this one", nil)
 			return nil
 		}
 		leave = sync.OnceFunc(leave)
 		defer leave()
 	}
-	hold := &searchHold{s: s, fixed: search.CompileBytes(sreq)}
+	hold := &searchHold{s: s, r: r, fixed: search.CompileBytes(sreq)}
 	defer hold.drop()
 	if err := hold.take(ctx, hold.fixed); err != nil {
 		if ctx.Err() != nil {

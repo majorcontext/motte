@@ -108,17 +108,16 @@ func (s *Server) receive(w http.ResponseWriter, r *http.Request, limit int64, co
 // receiveEncoded is receive that inflates a gzip body when inflate is set. The gzip header is read under the reader
 // slot and the upload deadline, like the rest of the body, and the limit applies to the inflated bytes.
 func (s *Server) receiveEncoded(w http.ResponseWriter, r *http.Request, limit int64, cost func(bodyLen int64) int64, inflate bool) ([]byte, func(), error) {
-	places := s.readers
+	line := s.readers
 	if n := r.ContentLength; n >= 0 && n <= smallUpload && (!inflate || r.Header.Get("Content-Encoding") == "") {
-		places = s.smallReaders
+		line = s.smallReaders
 	}
 	start := time.Now()
-	select {
-	case places <- struct{}{}:
-	case <-r.Context().Done():
-		return nil, nil, r.Context().Err()
+	leave, err := line.enter(r.Context(), callerIn(r.Context()))
+	if err != nil {
+		return nil, nil, err
 	}
-	defer func() { <-places }()
+	defer leave()
 	store.StatsFrom(r.Context()).AddUploadWait(time.Since(start))
 	if err := http.NewResponseController(w).SetReadDeadline(s.now().Add(uploadTimeout)); err != nil {
 		return nil, nil, err

@@ -11,6 +11,10 @@ const (
 	writeStall = 5 * time.Second
 	// writeChunk is the most bytes that one write deadline covers, so a client must read about 50 KiB each second.
 	writeChunk = 256 << 10
+	// A response waits for its client for at most answerSlack, and one second for each answerRate bytes, in all its
+	// writes together. So a client cannot stretch an answer by a slow read of many small writes.
+	answerSlack = 10 * time.Second
+	answerRate  = 50 << 10
 )
 
 // stallWriter gives each chunk of a response its own write deadline, and clears it when the chunk is written. A client
@@ -21,16 +25,30 @@ type stallWriter struct {
 	rc    *http.ResponseController
 	now   func() time.Time
 	stall time.Duration
+	// left is the time that the response may still wait for its client.
+	left time.Duration
+}
+
+// timed runs one write of n bytes under its deadline and takes the time from what the response has left.
+func (w *stallWriter) timed(n int, write func() error) error {
+	w.left += time.Duration(n) * time.Second / answerRate
+	start := w.now()
+	_ = w.rc.SetWriteDeadline(start.Add(min(w.stall, w.left)))
+	err := write()
+	_ = w.rc.SetWriteDeadline(time.Time{})
+	w.left -= w.now().Sub(start)
+	return err
 }
 
 func (w *stallWriter) Write(b []byte) (int, error) {
 	var n int
 	for len(b) > 0 {
 		chunk := b[:min(len(b), writeChunk)]
-		_ = w.rc.SetWriteDeadline(w.now().Add(w.stall))
-		m, err := w.ResponseWriter.Write(chunk)
-		_ = w.rc.SetWriteDeadline(time.Time{})
-		n += m
+		err := w.timed(len(chunk), func() error {
+			m, err := w.ResponseWriter.Write(chunk)
+			n += m
+			return err
+		})
 		if err != nil {
 			return n, err
 		}
@@ -40,9 +58,7 @@ func (w *stallWriter) Write(b []byte) (int, error) {
 }
 
 func (w *stallWriter) Flush() {
-	_ = w.rc.SetWriteDeadline(w.now().Add(w.stall))
-	_ = w.rc.Flush()
-	_ = w.rc.SetWriteDeadline(time.Time{})
+	_ = w.timed(0, w.rc.Flush)
 }
 
 func (w *stallWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -54,5 +70,5 @@ func (s *Server) serveStalled(h http.Handler, w http.ResponseWriter, r *http.Req
 	rc := http.NewResponseController(w)
 	stall := cmp.Or(s.limits.WriteStall, writeStall)
 	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
-	h.ServeHTTP(&stallWriter{ResponseWriter: w, rc: rc, now: s.now, stall: stall}, r)
+	h.ServeHTTP(&stallWriter{ResponseWriter: w, rc: rc, now: s.now, stall: stall, left: answerSlack}, r)
 }

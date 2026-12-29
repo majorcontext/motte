@@ -286,11 +286,11 @@ func (s *Server) getBlobs(w http.ResponseWriter, r *http.Request, c call) error 
 	if err != nil {
 		return err
 	}
-	ctx, who := r.Context(), ""
+	ctx, line := r.Context(), laneSmall
 	if len(shas) > smallBlobs {
-		ctx, who = bucket.WithBulk(ctx, true), bulkOwner(c.claims)
+		ctx, line = bucket.WithBulk(ctx, true), laneBulk
 	}
-	hold, err := s.holdFor(r, who, reserveBlobs)
+	hold, err := s.holdIn(r, line, reserveBlobs)
 	if err != nil {
 		return err
 	}
@@ -318,12 +318,12 @@ func (s *Server) streamBlobs(w http.ResponseWriter, r *http.Request, c call) err
 	}
 	// The first blob of a long stream is the one that a reader waits for, and the others are read ahead for it. So only
 	// the others wait with the bulk requests, and only they need memory for the read-ahead.
-	pool, who, ahead := store.BlobPool{}, "", int64(store.ReadAheadBytes)
+	pool, line, ahead := store.BlobPool{}, laneSmall, int64(store.ReadAheadBytes)
 	long := len(shas) > smallBlobs
 	if long {
-		who, ahead = streamHead, 0
+		line, ahead = laneHead, 0
 	}
-	hold, err := s.holdFor(r, who, reserveRead+ahead)
+	hold, err := s.holdIn(r, line, reserveRead+ahead)
 	if err != nil {
 		return err
 	}
@@ -361,7 +361,7 @@ func (s *Server) streamBlobs(w http.ResponseWriter, r *http.Request, c call) err
 		pool.AfterFirst = func(ctx context.Context) (_ context.Context, err error) {
 			hold.drop()
 			ahead = store.ReadAheadBytes
-			hold, err = s.holdFor(r, bulkOwner(c.claims), reserveRead+ahead)
+			hold, err = s.holdIn(r, laneBulk, reserveRead+ahead)
 			return bucket.WithBulk(ctx, true), err
 		}
 	}
