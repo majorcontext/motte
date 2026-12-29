@@ -65,7 +65,12 @@ func overlayOpts(f *fakeMnt) string {
 func TestLayerSitsBelowTheBaseAndMountsOnlyForItsKey(t *testing.T) {
 	t.Parallel()
 	p, f := layerPlugin(t, "lock v1")
+	var keys []string
+	f.onOpen = func(cfg lower.Config) { keys = append(keys, cfg.LayerKey) }
 	must(t, publishLayers(p, f))
+	if want := []string{"", keyOf(t, "lock v1"), keyFor(t, layerDecl2, "lock v1")}; !slices.Equal(keys, want) {
+		t.Errorf("the lowers opened with the layer keys %q, want %q", keys, want)
+	}
 	got := overlayOpts(f)
 	if !strings.HasPrefix(got, "lowerdir=S/vol/v1/lower:S/vol/v1/layer0:S/vol/v1/layer1,upperdir=") || !strings.Contains(got, ",redirect_dir=off,metacopy=off,") {
 		t.Fatalf("overlay options = %q, want the base before the layers, with no redirect and no metacopy", got)

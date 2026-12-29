@@ -31,6 +31,7 @@ const answers = "the takeover server answers at the handoff socket"
 type csiRig struct {
 	dir, sock, state, key string
 	api, ns               string
+	store                 *store.HTTPStore
 	layers                [layerTrees]string
 	containerN            atomic.Int32
 }

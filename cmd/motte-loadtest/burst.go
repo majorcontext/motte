@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"math/rand/v2"
 	"net"
@@ -27,8 +28,10 @@ import (
 	"go.majorcontext.com/motte/internal/bucket"
 	bfs "go.majorcontext.com/motte/internal/bucket/fs"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/layerpack"
 	"go.majorcontext.com/motte/internal/server"
 	mstore "go.majorcontext.com/motte/internal/store"
+	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/workers"
 	"go.majorcontext.com/motte/meta/sqlite"
 	"go.majorcontext.com/motte/signing"
@@ -53,6 +56,8 @@ type burstNode struct {
 	Dir    string
 	Base   string
 	Layers []string
+	// Chunks says that the node knows the keys of its layers, so that it reads their chunks.
+	Chunks bool
 	Limit  time.Duration
 	Files  []string
 	// Work holds, by the key of a layer, its files that every workspace reads first, as one command that opens many files does.
@@ -248,6 +253,39 @@ func burstTree(seed uint64, files, run int) (objs []gitpack.Object, root gitpack
 	return append(objs, gitpack.Object{Type: gitpack.Tree, Data: top}), gitpack.Hash(gitpack.Tree, top), names
 }
 
+// firstFiles returns at most n regular files below dir, in the order of a walk.
+func firstFiles(fsys fs.FS, dir string, n int) ([]string, error) {
+	var names []string
+	err := fs.WalkDir(fsys, dir, func(name string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case len(names) >= n:
+			return fs.SkipAll
+		case d.Type().IsRegular():
+			names = append(names, name)
+		}
+		return nil
+	})
+	return names, err
+}
+
+func buildChunks(ctx context.Context, st store.Store, dir, tree, key string) (store.ChunkBuild, error) {
+	root, err := gitpack.ParseSHA(tree)
+	if err != nil {
+		return store.ChunkBuild{}, err
+	}
+	c := store.NewCache(st, dir)
+	if err := c.UseSegments(); err != nil {
+		return store.ChunkBuild{}, err
+	}
+	defer c.Close()
+	if _, err := c.PrefetchTrees(ctx, root, store.DefaultPrefetchTreeEntries); err != nil {
+		return store.ChunkBuild{}, err
+	}
+	return c.BuildChunks(ctx, root, key, store.DefaultPrefetchTreeEntries)
+}
+
 func runBurst(ctx context.Context, args []string) error {
 	f := flag.NewFlagSet("burst", flag.ContinueOnError)
 	nodes := f.Int("nodes", 20, "node processes, each with an empty cache")
@@ -255,6 +293,8 @@ func runBurst(ctx context.Context, args []string) error {
 	window := f.Duration("window", 2*time.Minute, "time over which they start")
 	layers := f.Int("layers", 2, "workspace layers of each workspace")
 	files := f.Int("files", 15000, "files of one layer, a multiple of 100")
+	layerDir := f.String("layer", "", "directory whose node_modules is one more layer")
+	chunks := f.Bool("chunks", false, "build the chunks of the layers before the start, and let the nodes read them")
 	baseFiles := f.Int("base-files", 20000, "files of the base commit, a multiple of 100")
 	run := f.Int("run", 4, "files that lie together in a pack")
 	mid := f.Float64("p50", 87, "median wait of a bucket call in ms")
@@ -366,6 +406,15 @@ func runBurst(ctx context.Context, args []string) error {
 	}
 	var keys []string
 	first := map[string][]string{}
+	st := &store.HTTPStore{BaseURL: url, Grant: g}
+	built := func(tree string) error {
+		if !*chunks {
+			return nil
+		}
+		out, err := buildChunks(ctx, st, filepath.Join(*dir, "fill"), tree, keys[len(keys)-1])
+		fmt.Fprintf(os.Stderr, "motte-loadtest: built %d chunks of %d bytes\n", out.Built, out.Stored)
+		return err
+	}
 	for i := range *layers {
 		objs, tree, names := burstTree(uint64(100+i), *files, *run)
 		if err := put(objs); err != nil {
@@ -381,6 +430,31 @@ func runBurst(ctx context.Context, args []string) error {
 		if _, err := wc.PutLayer(ctx, keys[i], tree.String(), int64(*files), n); err != nil {
 			return fmt.Errorf("put a layer: %w", err)
 		}
+		if err := built(tree.String()); err != nil {
+			return fmt.Errorf("build the chunks of a layer: %w", err)
+		}
+	}
+	if *layerDir != "" {
+		from, err := os.OpenRoot(*layerDir)
+		if err != nil {
+			return err
+		}
+		defer from.Close()
+		res, err := layerpack.Pack(ctx, from.FS(), st, layerpack.Options{Mount: "/work", Roots: []string{"node_modules"}, Limits: layerpack.Limits{Files: 1 << 20, Bytes: 8 << 30}})
+		if err != nil {
+			return fmt.Errorf("pack %s: %w", *layerDir, err)
+		}
+		sum := sha256.Sum256([]byte(res.Tree.String()))
+		keys = append(keys, hex.EncodeToString(sum[:]))
+		if first[keys[len(keys)-1]], err = firstFiles(from.FS(), "node_modules", *work); err != nil {
+			return err
+		}
+		if _, err := wc.PutLayer(ctx, keys[len(keys)-1], res.Tree.String(), res.Files, res.Bytes); err != nil {
+			return fmt.Errorf("put a layer: %w", err)
+		}
+		if err := built(res.Tree.String()); err != nil {
+			return fmt.Errorf("build the chunks of a layer: %w", err)
+		}
 	}
 	plan := make([]burstNode, *nodes)
 	seed, err := key.PEM()
@@ -389,7 +463,7 @@ func runBurst(ctx context.Context, args []string) error {
 	}
 	for i := range plan {
 		plan[i] = burstNode{URL: url, Repo: repo, Key: string(seed), Dir: filepath.Join(*dir, fmt.Sprintf("node%d", i)), Base: gitpack.Hash(gitpack.Commit, commit.Data).String(),
-			Layers: keys, Limit: *limit, Files: names, Work: first}
+			Layers: keys, Chunks: *chunks, Limit: *limit, Files: names, Work: first}
 	}
 	for i := range *mounts {
 		ws := fmt.Sprintf("ws-%d", i)

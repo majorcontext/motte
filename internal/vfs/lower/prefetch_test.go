@@ -1,15 +1,22 @@
 package lower
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/tel"
 )
 
 type layerStore struct {
@@ -202,5 +209,58 @@ func TestAMountThatIsTriedAgainTakesTheRunningTreeReadOfItsRepository(t *testing
 	}
 	if got := s.treeCalls.Load(); got != 2 {
 		t.Errorf("tree reads = %d, want one for each repository", got)
+	}
+}
+
+type claimStore struct {
+	*layerStore
+	store.ChunkSink
+	claims chan string
+}
+
+func (s *claimStore) LayerChunks(context.Context, string) ([]api.LayerChunk, error) {
+	return nil, client.ErrNotFound
+}
+
+func (s *claimStore) ClaimLayerChunks(_ context.Context, key string) (string, error) {
+	s.claims <- key
+	return api.LayerChunksBusy, nil
+}
+
+func TestALayerMountWithAKeyAsksToBuildTheChunksAfterItsPrefetch(t *testing.T) {
+	t.Parallel()
+	s := &claimStore{layerStore: &layerStore{blobs: map[gitpack.SHA][]byte{}}, claims: make(chan string)}
+	var files []store.Entry
+	for i := range 160 {
+		name := fmt.Sprintf("%03d", i)
+		body := strings.Repeat(name+" ", 15<<10)
+		f := blobEntry(name, body)
+		s.blobs[f.SHA] = []byte(body)
+		files = append(files, f)
+	}
+	root := gitpack.Hash(gitpack.Tree, store.EncodeTree(files))
+	s.trees = map[gitpack.SHA]*store.Tree{root: store.NewTree(root, files)}
+	chunks0, batches0, _ := LayerFills()
+	var logs bytes.Buffer
+	v, err := New(t.Context(), Config{Telemetry: tel.Telemetry{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, Store: s, CacheDir: t.TempDir(), Tree: root, Layer: true, Prefetch: true, LayerKey: "the key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := sync.OnceFunc(v.Close)
+	t.Cleanup(end)
+	if got := <-s.claims; got != "the key" {
+		t.Errorf("claim of %q", got)
+	}
+	if chunks, batches, _ := LayerFills(); chunks != chunks0 || batches != batches0+1 {
+		t.Errorf("fills = %d by chunks and %d by batches, want %d and %d", chunks, batches, chunks0, batches0+1)
+	}
+	for _, f := range files {
+		if !v.c.HasBlob(f.SHA) {
+			t.Fatal("the claim came before the end of the prefetch")
+		}
+	}
+	end()
+	if out := logs.String(); !strings.Contains(out, "msg=vfs.layer.fill tree="+root.String()+" source=batches outcome=done duration_ms=") {
+		t.Errorf("the log has no record of the fill: %s", out)
 	}
 }

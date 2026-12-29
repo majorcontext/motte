@@ -40,9 +40,12 @@ type Config struct {
 	// InodeSalt makes the inode numbers of this tree differ from those of every other tree in the same mount.
 	InodeSalt string
 	// Clock paces the stats record and the settle test of the upper directory walk. Nil is the real clock.
-	Clock               clock.Clock
-	Telemetry           tel.Telemetry
-	Prefetch            bool
+	Clock     clock.Clock
+	Telemetry tel.Telemetry
+	Prefetch  bool
+	// LayerKey is the key of the layer that Tree is, or empty when it is not known. The prefetch reads the chunks of the
+	// layer, and builds them when it has none.
+	LayerKey            string
 	PrefetchTreeEntries int
 	PrefetchWait        time.Duration
 	PrefetchBlobBytes   int64

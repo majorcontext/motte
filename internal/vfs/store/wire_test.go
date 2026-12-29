@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -119,6 +120,46 @@ func TestHTTPStoreSpeaksTheStoreWire(t *testing.T) {
 	}
 	if err := st.PutWorkspace(ctx, "abababababababab", commitSHA.String(), 1); err != nil {
 		t.Fatal(err)
+	}
+	chunksOverTheWire(t, st)
+}
+
+// chunksOverTheWire builds the chunks of a layer on one node and reads them on another.
+func chunksOverTheWire(t *testing.T, st *store.HTTPStore) {
+	m := newChunkStore()
+	root := m.layer(numbered("f", 45)...)
+	var objs []gitpack.Object
+	for _, b := range m.blobs {
+		objs = append(objs, gitpack.Object{Type: gitpack.Blob, Data: b})
+	}
+	objs = append(objs, gitpack.Object{Type: gitpack.Tree, Data: store.EncodeTree(m.trees[root].Entries)})
+	for part := range slices.Chunk(objs, 20) {
+		if err := st.PutObjects(t.Context(), part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := strings.Repeat("a", 64)
+	if _, err := st.PutLayer(t.Context(), key, strings.Repeat("b", 64), root.String(), 46, 10<<20); err != nil {
+		t.Fatal(err)
+	}
+	node := func() *store.Cache {
+		c := prefetchCache(t, st, t.TempDir(), store.NewTreeCache(store.DefaultTreeEntries))
+		store.ShareNewPrefetchSlots(c)
+		store.OwnQuiet(c)
+		if _, err := c.PrefetchTrees(t.Context(), root, 1000); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	if got := build(t, node(), root, key); got.State != api.LayerChunksBuild || got.Built != 1 {
+		t.Fatalf("build = %+v, want 1 chunk", got)
+	}
+	c := node()
+	if got := build(t, c, root, key); got.State != api.LayerChunksStored {
+		t.Errorf("a second build = %+v, want the state stored", got)
+	}
+	if got, err := read(t, c, root, key); err != nil || got.Listed != 1 || got.Blobs != 45 {
+		t.Errorf("read = %+v, %v, want the 45 contents of 1 chunk", got, err)
 	}
 }
 

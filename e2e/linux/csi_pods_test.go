@@ -120,13 +120,19 @@ func (p *pluginPod) terminate(t *testing.T) {
 // layered makes the state of a volume that had the given trees as its layers, which the next publish mounts again.
 func (r *podRig) layered(t *testing.T, id string, trees ...int) {
 	t.Helper()
-	dir := filepath.Join(r.state, "vol", id)
 	var rec []string
 	for _, n := range trees {
 		rec = append(rec, strings.Repeat("0", 64)+" tree "+r.layers[n])
 	}
+	r.seed(t, id, strings.Join(rec, "\n"))
+}
+
+// seed makes the state of a volume with an edit whose record of its layers is rec.
+func (r *podRig) seed(t *testing.T, id, rec string) {
+	t.Helper()
+	dir := filepath.Join(r.state, "vol", id)
 	mustf(t, errors.Join(os.MkdirAll(filepath.Join(dir, "upper"), 0o755), os.WriteFile(filepath.Join(dir, "upper", "seed"), nil, 0o600),
-		os.WriteFile(filepath.Join(dir, "base"), []byte(r.commit), 0o600), os.WriteFile(filepath.Join(dir, "layers"), []byte(strings.Join(rec, "\n")), 0o600)), "the state of %s", id)
+		os.WriteFile(filepath.Join(dir, "base"), []byte(r.commit), 0o600), os.WriteFile(filepath.Join(dir, "layers"), []byte(rec), 0o600)), "the state of %s", id)
 }
 
 func (r *podRig) mustShowLayers(t *testing.T, id string, trees ...int) {

@@ -161,6 +161,9 @@ func runBurstNode(ctx context.Context, in io.Reader, out io.Writer) error {
 				c.Cache, c.Trees = nil, store.TreesOfLayers()
 				if c.Tree, err = gitpack.ParseSHA(row.Tree); err == nil {
 					c.TreeTime, c.Layer, c.Prefetch = time.Unix(1700000000, 0), true, true
+					if n.Chunks {
+						c.LayerKey = k
+					}
 					log.fills.Add(1)
 					if shared[k], err = lower.New(ctx, c); err != nil {
 						shared[k] = nil

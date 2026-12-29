@@ -24,6 +24,7 @@ var (
 	_ store.BlobStreamer      = (*refStore)(nil)
 	_ store.BlobStreamBatcher = (*refStore)(nil)
 	_ store.TreeIndexer       = (*refStore)(nil)
+	_ store.ChunkSink         = (*refStore)(nil)
 )
 
 type sharedKey struct {

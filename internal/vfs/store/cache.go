@@ -30,6 +30,7 @@ type Cache struct {
 	afterFetch  func()
 	beforeMark  func()
 	blobSlots   *blobSlots
+	quiet       *quiet
 	BulkEntries int
 	PrefetchN   int
 	PrefetchB   int64
@@ -66,7 +67,7 @@ type Cache struct {
 
 func NewCache(st Store, dir string) *Cache {
 	return &Cache{
-		Store: st, Dir: dir, blobSlots: blobPrefetchSlots, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8, Pipeline: 5,
+		Store: st, Dir: dir, blobSlots: blobPrefetchSlots, quiet: nodeQuiet, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8, Pipeline: 5,
 		Trees:    NewTreeCache(DefaultTreeEntries),
 		have:     map[gitpack.SHA]struct{}{},
 		inflight: map[gitpack.SHA]chan struct{}{},

@@ -170,6 +170,12 @@ func Open(r io.Reader) (*Reader, error) {
 // only until it returns. want is the name of the chunk. A failure to read is returned as it is, an error of blob too,
 // and every other failure is ErrInvalid. The caller must drop what blob got when it cannot use a part of a chunk.
 func (r *Reader) Each(want string, blob func(Blob, []byte) error) error {
+	return r.EachOf(want, func([]Blob) error { return nil }, blob)
+}
+
+// EachOf is Each that first calls begin with every blob of the chunk, before it decodes a content. An error of begin ends
+// the read and is returned as it is.
+func (r *Reader) EachOf(want string, begin func([]Blob) error, blob func(Blob, []byte) error) error {
 	fr, err := newFrame(r.src, uint64(r.Plain))
 	if err != nil {
 		return err
@@ -195,6 +201,9 @@ func (r *Reader) Each(want string, blob func(Blob, []byte) error) error {
 		return err
 	} else if plain != r.Plain {
 		return invalid("the sizes make %d plain bytes and not %d", plain, r.Plain)
+	}
+	if err := begin(blobs); err != nil {
+		return err
 	}
 	names := gitpack.Names(gitpack.NewDetector)
 	buf := make([]byte, MaxBlob)

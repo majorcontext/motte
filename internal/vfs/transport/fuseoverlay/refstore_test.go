@@ -5,8 +5,11 @@ package fuseoverlay
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 
+	"go.majorcontext.com/motte/api"
+	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/store"
@@ -42,6 +45,59 @@ func TestAFencedReferenceNeverServesAgain(t *testing.T) {
 	s.remove(s.refs[0])
 	if _, err := s.Blobs(t.Context(), nil); !errors.Is(err, errNoRefs) {
 		t.Errorf("no reference: %v, want errNoRefs", err)
+	}
+}
+
+type chunkSink struct {
+	store.ChunkSink
+	store.Store
+	err   error
+	calls int
+}
+
+func (c *chunkSink) PutLayerChunk(context.Context, string, int64, io.ReaderAt) error {
+	c.calls++
+	return c.err
+}
+
+func (c *chunkSink) LayerChunks(context.Context, string) ([]api.LayerChunk, error) {
+	c.calls++
+	return nil, c.err
+}
+
+func (c *chunkSink) Blobs(context.Context, []gitpack.SHA) ([][]byte, error) {
+	c.calls++
+	return nil, c.err
+}
+
+func TestABuildSendsAllItsCallsThroughOneReference(t *testing.T) {
+	t.Parallel()
+	calls := map[string]func(context.Context, *refStore) error{
+		"put":   func(ctx context.Context, s *refStore) error { return s.PutLayerChunk(ctx, "name", 1, nil) },
+		"list":  func(ctx context.Context, s *refStore) error { _, err := s.LayerChunks(ctx, "key"); return err },
+		"blobs": func(ctx context.Context, s *refStore) error { _, err := s.Blobs(ctx, nil); return err },
+	}
+	for name, call := range calls {
+		for _, refusal := range []error{store.ErrGrantRefused, client.ErrBusy} {
+			first, second, s := &chunkSink{}, &chunkSink{}, &refStore{}
+			ref := s.add("a", first)
+			s.add("b", second)
+			build := store.WithBuild(t.Context())
+			if err := call(build, s); err != nil {
+				t.Fatal(err)
+			}
+			first.err = refusal
+			if err := call(build, s); !errors.Is(err, refusal) || second.calls != 0 {
+				t.Errorf("%s of a build after %v = %v, %d calls through the next reference, want none", name, refusal, err, second.calls)
+			}
+			s.remove(ref)
+			if err := call(build, s); !errors.Is(err, errNoRefs) || second.calls != 0 {
+				t.Errorf("%s of a build whose reference is gone = %v, %d calls through the next one", name, err, second.calls)
+			}
+			if err := call(t.Context(), s); err != nil || second.calls != 1 {
+				t.Errorf("%s outside of a build = %v, %d calls through the next reference, want 1", name, err, second.calls)
+			}
+		}
 	}
 }
 
