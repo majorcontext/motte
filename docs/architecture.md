@@ -194,6 +194,8 @@ Person routes: `GET /v1/vcs/refs`, `GET /v1/vcs/refs/{name...}`, `GET /v1/vcs/co
 
 Registered key reads: `GET /v1/vcs/refs`, `GET /v1/vcs/refs/{name...}`, `GET /v1/vcs/commits/{sha}`, `GET /v1/vcs/commit-walk/{sha}`, `GET /v1/vcs/trees/{sha}`, `GET /v1/vcs/tree-index/{sha}`, `GET /v1/vcs/blobs/{sha}`, `POST /v1/vcs/search`. A `read` grant of a registered key reaches these routes of the store plane for the repository of the grant (see Registered keys).
 
+Every answer of the service, also a refusal and the answer to an unknown path or method, has the header `X-Content-Type-Options: nosniff`, so a browser never takes the bytes of a caller for a page.
+
 ### Error codes
 
 A test compares this table with the status of each wire error code. Input that no route accepts answers by this rule: a body that is not the JSON of the route, a cursor that does not decode and a subscription with no URL answer 400 `invalid_body`; an object name that is no hash, a ref `PUT` with no valid `commit` and an op route with a kind that is not `operations` or `views` answer 400 `vcs_object_invalid`; a list of more than 4096 names answers 413 `vcs_object_too_large`.

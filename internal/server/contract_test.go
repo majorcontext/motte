@@ -110,6 +110,9 @@ func (e *env) call(method, path, token string, body any) reply {
 		e.t.Fatal(err)
 	}
 	defer resp.Body.Close()
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		e.t.Errorf("%s %s answered %d with X-Content-Type-Options %q", method, path, resp.StatusCode, got)
+	}
 	r := reply{status: resp.StatusCode}
 	_ = json.NewDecoder(resp.Body).Decode(&r.body)
 	if errBody, ok := r.body["error"].(map[string]any); ok {
