@@ -75,6 +75,11 @@ func seedRepo(t *testing.T, s meta.Store, path string, n int) []string {
 		ok(t, s.RetireFiles(ctx, rt, []string{fmt.Sprintf("k%d", i)}, t0))
 		_, err = s.PutLayer(ctx, ws, 1, rt, meta.Layer{Key: layerKey(i), Tree: treeA, Files: 3, Bytes: 9})
 		ok(t, err)
+		ok(t, s.RetireFiles(ctx, rt, []string{layerChunk(i).Object}, t0))
+		_, err = s.PutLayerChunk(ctx, ws, 1, rt, layerChunk(i))
+		ok(t, err)
+		_, err = s.PutLayerChunkList(ctx, ws, 1, rt, layerKey(i), []string{layerChunk(i).Name})
+		ok(t, err)
 	}
 	ok(t, s.SetHistoryMark(ctx, rt, commitA, meta.HistoryMark{}))
 	return ids
@@ -106,6 +111,8 @@ func readState(s meta.Store, path string, wsIDs []string) string {
 	add(s.RetiredFiles(ctx, rt, t0.Add(time.Hour), t0.Add(time.Hour), 100))
 	for i := range wsIDs {
 		add(s.Layer(ctx, rt, layerKey(i)))
+		add(s.LayerChunk(ctx, rt, layerChunk(i).Name))
+		add(s.LayerChunkList(ctx, rt, layerKey(i)))
 	}
 	add(s.Events(ctx, meta.Partition(rt, landRef), 0, 1000))
 	add(s.EventHeads(ctx))
@@ -221,6 +228,17 @@ func fencedWritesRefuse(t *testing.T, s meta.Store, sfx string) {
 			_, err := s.PutLayer(ctx, ws, 1, rt, meta.Layer{Key: layerKey(9), Tree: treeA})
 			return err
 		}},
+		{"claim layer chunks", func() error {
+			_, err := s.ClaimLayerChunks(ctx, ws, 1, rt, layerKey(0), time.Hour)
+			return err
+		}},
+		{"put layer chunk", func() error { _, err := s.PutLayerChunk(ctx, ws, 1, rt, layerChunk(9)); return err }},
+		{"renew layer chunk", func() error { _, err := s.RenewLayerChunk(ctx, ws, 1, rt, layerChunk(0).Name); return err }},
+		{"put layer chunk list", func() error {
+			_, err := s.PutLayerChunkList(ctx, ws, 1, rt, layerKey(0), []string{layerChunk(0).Name})
+			return err
+		}},
+		{"drop layer chunks", func() error { _, err := s.DropLayerChunks(ctx, rt, time.Now(), time.Now(), 9); return err }},
 		{"touch layer", func() error { return s.TouchLayer(ctx, rt, layerKey(0), time.Now().Add(time.Hour)) }},
 		{"set protected refs", func() error { return s.SetProtectedRefs(ctx, rt, []string{"x"}, inTime()) }},
 		{"set fixed refs", func() error {

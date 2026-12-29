@@ -26,6 +26,16 @@ func HoldBudget(t testing.TB, s *Server, n int64) {
 	t.Cleanup(release)
 }
 
+// HoldChunkPlace takes the place of repo for a layer chunk until the test ends.
+func HoldChunkPlace(t testing.TB, s *Server, repo string) {
+	t.Helper()
+	leave, err := s.chunkPuts.enter(t.Context(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(leave)
+}
+
 func QueueReserve(t testing.TB, s *Server, n int64) (done <-chan struct{}) {
 	t.Helper()
 	ch := make(chan struct{})

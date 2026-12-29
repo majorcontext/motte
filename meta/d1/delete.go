@@ -149,6 +149,7 @@ var purgePages = []string{
 	`DELETE FROM pack_manifests WHERE repo = ?1`,
 	`DELETE FROM search_manifests WHERE (repo, ref) IN (SELECT repo, ref FROM search_manifests WHERE repo = ?1 ORDER BY ref LIMIT ?2)`,
 	`DELETE FROM layers WHERE (repo, key) IN (SELECT repo, key FROM layers WHERE repo = ?1 ORDER BY key LIMIT ?2)`,
+	`DELETE FROM layer_chunks WHERE (repo, name) IN (SELECT c.repo, c.name FROM layer_chunks c WHERE c.repo = ?1 AND NOT EXISTS (SELECT 1 FROM layer_chunk_lists l WHERE l.repo = c.repo AND l.name = c.name) ORDER BY c.name LIMIT ?2)`,
 	`DELETE FROM pack_retired WHERE (repo, key) IN (SELECT repo, key FROM pack_retired WHERE repo = ?1 ORDER BY key LIMIT ?2)`,
 	`DELETE FROM op_heads WHERE workspace_id IN (SELECT w.id FROM workspaces w JOIN op_heads h ON h.workspace_id = w.id WHERE w.repo = ?1 ORDER BY w.id LIMIT ?2)`,
 	`UPDATE workspaces SET owner = '', op = '', snapshot = '' WHERE id IN (SELECT id FROM workspaces WHERE repo = ?1 AND (owner <> '' OR op <> '' OR snapshot <> '') ORDER BY id LIMIT ?2)`,

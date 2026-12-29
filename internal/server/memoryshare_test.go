@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -92,6 +93,13 @@ func TestARequestThatWaitsTooLongForMemoryIsBusy(t *testing.T) {
 	}
 	if w := ask(t.Context(), "GET", "/v1/vcs/commits/"+r.root, r.ReadToken(r.Text)); w.Code != 503 || w.Header().Get("Retry-After") == "" {
 		t.Errorf("a read that found no memory: %d %v %s", w.Code, w.Header(), w.Body)
+	}
+	if _, err := st.Meta.Claim(t.Context(), "ws-busy", 1, "o1", r.Text); err != nil {
+		t.Fatal(err)
+	}
+	server.HoldChunkPlace(t, srv, r.Text)
+	if w := ask(t.Context(), "PUT", "/v1/vcs/layer-chunks/"+strings.Repeat("a", 64), r.NodeGrant(t, "ws-busy", 1, r.Text)); w.Code != 503 || w.Header().Get("Retry-After") == "" {
+		t.Errorf("a layer chunk that found no place: %d %v %s", w.Code, w.Header(), w.Body)
 	}
 	// The clients of these routes have no time limit and do not repeat the request, so the request waits on.
 	for method, token := range map[string]string{"PUT": r.ImportGrant(t, r.Text), "GET": r.ReadToken(r.Text)} {

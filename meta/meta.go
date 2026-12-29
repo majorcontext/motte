@@ -199,6 +199,28 @@ type Layer struct {
 	CreatedAt, LastUsedAt time.Time
 }
 
+// ErrChunkGone is a layer chunk that has no row, or whose object a collector deletes or deleted.
+var ErrChunkGone = errors.New("meta: layer chunk is gone")
+
+// LayerChunk is the record of one chunk of the layers of a repo. Name says what it holds. Object is the key of its
+// object relative to the prefix of the repo, and Digest the SHA-256 of the Stored bytes of the object.
+type LayerChunk struct {
+	Name, Object, Digest string
+	Stored, Plain, Blobs int64
+}
+
+// ChunkClaim is the answer to a workspace that wants to build the chunks of a layer.
+type ChunkClaim int
+
+const (
+	// ChunksBusy means that another workspace builds them now.
+	ChunksBusy ChunkClaim = iota
+	// ChunksYours means that the caller builds them until its hold ends.
+	ChunksYours
+	// ChunksStored means that the layer has its list of chunks.
+	ChunksStored
+)
+
 // Store is the metadata of the service. Every method that writes is one
 // atomic unit, and none needs a lock or a transaction that spans calls. When
 // a conditional write changes nothing, the backend reads the state once to
@@ -343,6 +365,28 @@ type Store interface {
 	// DeleteLayerIfUnused deletes the row only when its LastUsedAt is not after lastUsed, so a row that a reader used since
 	// a listing stays. A missing row, or one that was used, is no error.
 	DeleteLayerIfUnused(ctx context.Context, repo, key string, lastUsed time.Time) error
+	// ClaimLayerChunks lets one workspace at a time build the chunks of a layer. It gives ws the claim for hold when the
+	// layer has no list and no other workspace has a claim that has not ended; the holder extends its claim with the same
+	// call. A missing layer is ErrNotFound. The claim saves work and guards nothing.
+	ClaimLayerChunks(ctx context.Context, ws string, epoch uint64, repo, key string, hold time.Duration) (ChunkClaim, error)
+	// PutLayerChunk stores c for repo under the fence of ws, removes its object from the retired files, and returns the
+	// stored row. The first writer of a name wins; a later one renews the time of the row, and its object stays retired.
+	// ErrChunkGone means that the name has no row and that the object of c is not among the retired files, or that a
+	// collector deletes it: a caller that stalled past the grace must not store a row whose object is gone.
+	PutLayerChunk(ctx context.Context, ws string, epoch uint64, repo string, c LayerChunk) (LayerChunk, error)
+	// RenewLayerChunk returns the row of a chunk after it renewed its time, or ErrNotFound.
+	RenewLayerChunk(ctx context.Context, ws string, epoch uint64, repo, name string) (LayerChunk, error)
+	LayerChunk(ctx context.Context, repo, name string) (LayerChunk, error)
+	// PutLayerChunkList stores names as the chunks of a layer, in this order, and returns the stored list. The first list
+	// of a layer wins and goes with the row of the layer. It stores nothing and returns ErrChunkGone when a chunk has no
+	// row, and ErrNotFound when the layer has none.
+	PutLayerChunkList(ctx context.Context, ws string, epoch uint64, repo, key string, names []string) ([]LayerChunk, error)
+	// LayerChunkList returns the chunks of a layer in order, or ErrNotFound when it has no list.
+	LayerChunkList(ctx context.Context, repo, key string) ([]LayerChunk, error)
+	// DropLayerChunks removes at most limit chunks of repo that no list names and that nobody stored or renewed since
+	// before, and records their objects as retired at at. It returns how many it removed. A list and a removal of one of
+	// its chunks exclude each other.
+	DropLayerChunks(ctx context.Context, repo string, before, at time.Time, limit int) (int, error)
 
 	LandStore
 	UserTokenStore

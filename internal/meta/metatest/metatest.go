@@ -61,6 +61,10 @@ func Run(t *testing.T, newStore func(t *testing.T) meta.Store) {
 		{"a search manifest swap is a compare and swap that keeps the files that it names out of the retired files", searchManifest},
 		{"a search manifest swap and a collector never both take a file", searchSwapAgainstCollector},
 		{"layers list by use, touch moves forward only, delete is idempotent", layerListing},
+		{"a layer chunk is stored once under the fence and keeps its object out of the retired files", layerChunkRules},
+		{"one workspace at a time has the claim to build the chunks of a layer", layerChunkClaim},
+		{"a chunk list goes with its layer and holds its chunks against the removal", layerChunkLists},
+		{"a stored chunk list and a removal exclude each other", layerChunkListAgainstDrop},
 		{"pack removal, retired files, a large manifest and the manifest swap", packMaintenance},
 	} {
 		t.Run(c.name, func(t *testing.T) {
