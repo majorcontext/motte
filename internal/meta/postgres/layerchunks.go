@@ -199,7 +199,7 @@ func (s *Store) DropLayerChunks(ctx context.Context, repo string, before, at tim
 			), gone AS (
 				DELETE FROM layer_chunks WHERE repo = $1 AND name IN (SELECT name FROM picked) RETURNING object
 			), retired AS (
-				INSERT INTO pack_retired (repo, key, retired_at) SELECT $1, object, $3 FROM gone
+				INSERT INTO pack_retired (repo, key, retired_at) SELECT $1, object, $3 FROM gone ORDER BY object COLLATE "C"
 				ON CONFLICT (repo, key) DO UPDATE SET retired_at = EXCLUDED.retired_at WHERE pack_retired.deleting_at IS NULL
 			) SELECT count(*) FROM gone`, repo, before, at, limit).Scan(&n)
 	}, repo)

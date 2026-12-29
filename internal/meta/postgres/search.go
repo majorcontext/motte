@@ -31,26 +31,19 @@ func (s *Store) SwapSearchManifest(ctx context.Context, repo, ref string, expect
 	if named == nil {
 		named = []string{}
 	}
-	if retired == nil {
-		retired = []string{}
-	}
 	err := s.fenced(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT deleting_at FROM pack_retired WHERE repo = $1 AND key = ANY($2::text[]) ORDER BY key COLLATE "C" FOR UPDATE`, repo, named)
-		if err != nil {
+		if err := retire(ctx, tx, repo, slices.Concat(named, retired), at); err != nil {
 			return err
 		}
-		claimed, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (bool, error) {
-			var at *time.Time
-			err := r.Scan(&at)
-			return at != nil, err
-		})
-		if err != nil {
+		var claimed bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pack_retired WHERE repo = $1 AND key = ANY($2::text[]) AND deleting_at IS NOT NULL)`, repo, named).Scan(&claimed); err != nil {
 			return err
 		}
-		if slices.Contains(claimed, true) {
+		if claimed {
 			return meta.ErrSearchLate
 		}
 		var stored bool
+		var err error
 		if expect == 0 {
 			err = tx.QueryRow(ctx, `WITH w AS (INSERT INTO search_manifests (repo, ref, generation, body) VALUES ($1, $2, 1, $3) ON CONFLICT (repo, ref) DO NOTHING RETURNING 1) SELECT EXISTS (SELECT 1 FROM w)`, repo, ref, body).Scan(&stored)
 		} else {
@@ -63,9 +56,6 @@ func (s *Store) SwapSearchManifest(ctx context.Context, repo, ref string, expect
 			return meta.ErrManifestStale
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM pack_retired WHERE repo = $1 AND key = ANY($2::text[])`, repo, named); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO pack_retired (repo, key, retired_at) SELECT $1, k, $3 FROM (SELECT DISTINCT k FROM unnest($2::text[]) AS k WHERE k <> ALL($4::text[])) AS d ON CONFLICT (repo, key) DO UPDATE SET retired_at = EXCLUDED.retired_at WHERE pack_retired.deleting_at IS NULL`, repo, retired, at, named); err != nil {
 			return err
 		}
 		if time.Now().After(notAfter) {

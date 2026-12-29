@@ -284,6 +284,93 @@ func TestAMigrationThatWaitsForALockLetsOtherStatementsPassAndRunsLater(t *testi
 	}
 }
 
+// Two servers that take the same rows in different orders wait for each other until PostgreSQL ends one of them. A call that
+// waits for the first row of the order must hold no other one, also when that row is new. A plan without an index reads the
+// rows in the order of their first write, which is the reverse one here.
+func TestTheWritesOfRetiredFilesTakeTheRowsInTheOrderOfTheirKeys(t *testing.T) {
+	t.Parallel()
+	const repo = "gh:acme/widgets"
+	at := time.Now().Add(-time.Hour)
+	var keys []string
+	for i := range 40 {
+		keys = append(keys, fmt.Sprintf("k%02d", 39-i))
+	}
+	for name, write := range map[string]func(ctx context.Context, s *postgres.Store) error{
+		"retire": func(ctx context.Context, s *postgres.Store) error { return s.RetireFiles(ctx, repo, keys, at) },
+		"begin": func(ctx context.Context, s *postgres.Store) error {
+			got, err := s.BeginDelete(ctx, repo, append(keys[:40:40], "late"), time.Now(), at, time.Now())
+			if err == nil && len(got) != len(keys) {
+				err = fmt.Errorf("%d keys, want %d", len(got), len(keys))
+			}
+			return err
+		},
+		"forget": func(ctx context.Context, s *postgres.Store) error {
+			return s.ForgetRetired(ctx, repo, append(keys[:40:40], "late"))
+		},
+		"search": func(ctx context.Context, s *postgres.Store) error {
+			_, err := s.SwapSearchManifest(ctx, repo, "main", 0, []byte("body"), keys[:20], keys[20:], at, time.Now().Add(time.Hour))
+			return err
+		},
+		"chunks": func(ctx context.Context, s *postgres.Store) error {
+			_, err := s.Pool.Exec(ctx, `INSERT INTO layer_chunks (repo, name, object, digest, stored, plain, blobs, named_at)
+				SELECT $1, 'n' || lpad(i::text, 2, '0'), k, k, 1, 1, 1, $3 FROM unnest($2::text[]) WITH ORDINALITY AS u(k, i)`, repo, keys, at)
+			if err == nil {
+				_, err = s.DropLayerChunks(ctx, repo, time.Now(), at, len(keys))
+			}
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			config := pgtest.Pool(t, "").Config()
+			for _, plan := range []string{"enable_indexscan", "enable_indexonlyscan", "enable_bitmapscan"} {
+				config.ConnConfig.RuntimeParams[plan] = "off"
+			}
+			pool, err := pgxpool.NewWithConfig(ctx, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(pool.Close)
+			s := &postgres.Store{Pool: pool}
+			seed := keys[:39]
+			if name == "begin" || name == "forget" {
+				seed = keys
+			}
+			for _, k := range seed {
+				if err := s.RetireFiles(ctx, repo, []string{k}, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			first, err := s.Pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = first.Rollback(ctx) }()
+			if _, err := first.Exec(ctx, `INSERT INTO pack_retired (repo, key, retired_at) VALUES ($1, 'k00', $2) ON CONFLICT (repo, key) DO UPDATE SET retired_at = $2`, repo, at); err != nil {
+				t.Fatal(err)
+			}
+			wrote := make(chan error, 1)
+			go func() { wrote <- write(ctx, s) }()
+			waits(t, s, `SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY (pg_blocking_pids(pid))`, first.Conn().PgConn().PID(), wrote)
+			if _, err := s.Pool.Exec(ctx, `SELECT 1 FROM pack_retired WHERE key <> 'k00' FOR UPDATE NOWAIT`); err != nil {
+				t.Errorf("the write holds a row while it waits for the first one: %v", err)
+			}
+			if err := s.RetireFiles(ctx, repo, []string{"late"}, at); err != nil {
+				t.Fatal(err)
+			}
+			if err := first.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-wrote; err != nil {
+				t.Error(err)
+			}
+			if free, err := s.BeginDelete(ctx, repo, []string{"late"}, time.Now(), at, time.Now()); err != nil || len(free) != 1 {
+				t.Errorf("the write took a file that was retired after it locked its rows: %q, %v", free, err)
+			}
+		})
+	}
+}
+
 func TestTextKeysOrderByByteWhateverTheCollation(t *testing.T) {
 	t.Parallel()
 	pool, ctx := pgtest.Pool(t, ""), t.Context()

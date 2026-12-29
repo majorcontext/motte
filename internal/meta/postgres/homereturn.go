@@ -328,7 +328,7 @@ func (s *Store) AddProven(ctx context.Context, repo string, commits []string) er
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO proven_commits (repo, commit_sha) SELECT $1, * FROM unnest($2::text[]) ON CONFLICT (repo, commit_sha) DO NOTHING`, repo, commits)
+		_, err = tx.Exec(ctx, `INSERT INTO proven_commits (repo, commit_sha) SELECT $1, c FROM unnest($2::text[]) AS c ORDER BY c COLLATE "C" ON CONFLICT (repo, commit_sha) DO NOTHING`, repo, commits)
 		return err
 	}, repo))
 }

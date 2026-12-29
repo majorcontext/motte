@@ -377,11 +377,24 @@ func (s *Store) SwapManifest(ctx context.Context, repo string, expect int64, bod
 	return expect + 1, nil
 }
 
+// retire and lockRetired take the rows of pack_retired in the order of the bytes of their keys, because the servers of one
+// database write the same rows at the same time. A key without a row has nothing to lock, so a write of rows that can be
+// absent goes through retire, and any other write touches only the keys that lockRetired returned.
+func retire(ctx context.Context, tx pgx.Tx, repo string, keys []string, at time.Time) error {
+	_, err := tx.Exec(ctx, `INSERT INTO pack_retired (repo, key, retired_at) SELECT $1, k, $3 FROM (SELECT DISTINCT k FROM unnest($2::text[]) AS k) AS d ORDER BY k COLLATE "C" ON CONFLICT (repo, key) DO UPDATE SET retired_at = EXCLUDED.retired_at WHERE pack_retired.deleting_at IS NULL`, repo, keys, at)
+	return err
+}
+
+func lockRetired(ctx context.Context, tx pgx.Tx, repo string, keys []string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT key FROM pack_retired WHERE repo = $1 AND key = ANY($2::text[]) ORDER BY key COLLATE "C" FOR UPDATE`, repo, keys)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
 func (s *Store) RetireFiles(ctx context.Context, repo string, keys []string, at time.Time) error {
-	return opErr("retire files", s.fenced(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `INSERT INTO pack_retired (repo, key, retired_at) SELECT $1, k, $3 FROM (SELECT DISTINCT k FROM unnest($2::text[]) AS k) AS d ON CONFLICT (repo, key) DO UPDATE SET retired_at = EXCLUDED.retired_at WHERE pack_retired.deleting_at IS NULL`, repo, keys, at)
-		return err
-	}, repo))
+	return opErr("retire files", s.fenced(ctx, func(tx pgx.Tx) error { return retire(ctx, tx, repo, keys, at) }, repo))
 }
 
 func (s *Store) RetiredFiles(ctx context.Context, repo string, retiredBefore, staleBefore time.Time, limit int) ([]meta.Retired, error) {
@@ -412,7 +425,11 @@ func (s *Store) BeginDelete(ctx context.Context, repo string, keys []string, now
 	}
 	var out []string
 	err := s.fenced(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `UPDATE pack_retired SET deleting_at = $3 WHERE repo = $1 AND key = ANY($2) AND retired_at <= $5 AND (deleting_at IS NULL OR deleting_at <= $4) RETURNING key`, repo, keys, now, staleBefore, retiredBefore)
+		held, err := lockRetired(ctx, tx, repo, keys)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `UPDATE pack_retired SET deleting_at = $3 WHERE repo = $1 AND key = ANY($2) AND retired_at <= $5 AND (deleting_at IS NULL OR deleting_at <= $4) RETURNING key`, repo, held, now, staleBefore, retiredBefore)
 		if err != nil {
 			return err
 		}
@@ -426,7 +443,15 @@ func (s *Store) BeginDelete(ctx context.Context, repo string, keys []string, now
 }
 
 func (s *Store) ForgetRetired(ctx context.Context, repo string, keys []string) error {
-	if _, err := s.Pool.Exec(ctx, `DELETE FROM pack_retired WHERE repo = $1 AND key = ANY($2)`, repo, keys); err != nil {
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		held, err := lockRetired(ctx, tx, repo, keys)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM pack_retired WHERE repo = $1 AND key = ANY($2)`, repo, held)
+		return err
+	})
+	if err != nil {
 		return fmt.Errorf("postgres: forget retired files: %w", err)
 	}
 	return nil
