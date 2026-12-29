@@ -139,12 +139,13 @@ func mountLayers(ctx context.Context, m mounter, e layerEnv) ([]*layerMount, err
 				add(lm, want{key: d.key})
 				continue
 			}
-			if !logLookup(ctx, e.tel, err) {
-				e.tel.LogError(ctx, "a layer does not mount", err)
-			}
 			if !errors.Is(err, layerrow.ErrNotFound) {
+				if !logLookup(ctx, e.tel, err) {
+					e.tel.LogError(ctx, "a layer does not mount", err)
+				}
 				continue
 			}
+			e.tel.Log().InfoContext(ctx, "a declared layer has no row", e.tel.Corr.LogAttrs()...)
 			if lm, w := mountBase(ctx, m, e, look, len(out), d, mounted); lm != nil {
 				add(lm, w)
 			}

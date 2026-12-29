@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/store"
@@ -248,4 +250,128 @@ func TestPrefetchBlobsGoesPastABlobThatFillsABatchAlone(t *testing.T) {
 	if got, err := c.PrefetchBlobs(t.Context(), root, store.DefaultPrefetchTreeEntries, store.DefaultPrefetchBlobBytes); err != nil || !got.Complete || got.Blobs != 4 {
 		t.Errorf("prefetch = %+v, %v, want the 4 blobs and a complete run", got, err)
 	}
+}
+
+// busyStream is silent for the time of pause before the second blob of each stream, as a slow service is.
+type busyStream struct {
+	*memStore
+	pause  func()
+	starts []time.Duration
+	begin  time.Time
+}
+
+func (s *busyStream) StreamBlobs(_ context.Context, shas []gitpack.SHA, fn func(gitpack.SHA, []byte) error) error {
+	s.mu.Lock()
+	s.starts = append(s.starts, time.Since(s.begin))
+	s.mu.Unlock()
+	for i, h := range shas {
+		if i == 1 {
+			s.pause()
+		}
+		if err := fn(h, s.blobs[h]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestPrefetchBlobsRestsWhileTheStoreIsBusy(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ silence, want time.Duration }{{900 * time.Millisecond, 900 * time.Millisecond}, {2 * time.Second, 10 * time.Second}, {20 * time.Second, 50 * time.Second}} {
+		dir := t.TempDir()
+		synctest.Test(t, func(t *testing.T) {
+			m, c, root := busyPrefetch(t, dir, 2*(store.PrefetchWorkers+1), func() { time.Sleep(tc.silence) })
+			got, err := c.PrefetchBlobs(t.Context(), root, store.DefaultPrefetchTreeEntries, store.DefaultPrefetchBlobBytes)
+			if err != nil || !got.Complete || len(m.starts) != store.PrefetchWorkers+1 {
+				t.Fatalf("prefetch = %+v, %v in %d streams", got, err, len(m.starts))
+			}
+			if last := m.starts[store.PrefetchWorkers]; last != tc.want {
+				t.Errorf("after a silence of %v the next stream started at %v, want %v", tc.silence, last, tc.want)
+			}
+		})
+	}
+}
+
+func busyPrefetch(t *testing.T, dir string, blobs int, pause func()) (*busyStream, *store.Cache, gitpack.SHA) {
+	m := &busyStream{memStore: newMemStore(), pause: pause, begin: time.Now()}
+	var files []store.Entry
+	for i := range blobs {
+		files = append(files, m.file(fmt.Sprint("f", i), fmt.Sprint("file ", i)))
+	}
+	root := m.dir("", files...).SHA
+	c := prefetchCache(t, m, dir, store.NewTreeCache(store.DefaultTreeEntries))
+	store.ShareNewPrefetchSlots(c)
+	c.PrefetchN = 2
+	if _, err := c.PrefetchTrees(t.Context(), root, store.DefaultPrefetchTreeEntries); err != nil {
+		t.Fatal(err)
+	}
+	return m, c, root
+}
+
+func TestARestOfAPrefetchEndsWhenNoBlobIsLeft(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		var streams atomic.Int64
+		_, c, root := busyPrefetch(t, dir, 2*(store.PrefetchWorkers+1), func() {
+			if streams.Add(1) == 1 {
+				time.Sleep(3 * time.Second)
+				return
+			}
+			time.Sleep(2 * time.Second)
+		})
+		begin := time.Now()
+		got, err := c.PrefetchBlobs(t.Context(), root, store.DefaultPrefetchTreeEntries, store.DefaultPrefetchBlobBytes)
+		// Three workers stop at 2 s and one at 3 s; the first to wake at 10 s takes the last batch, which ends at 12 s.
+		if took := time.Since(begin); err != nil || took != 12*time.Second || got.Rested != 3*8*time.Second+7*time.Second {
+			t.Errorf("prefetch = %+v, %v after %v, want 31 s of rest and the end at 12 s", got, err, took)
+		}
+	})
+}
+
+func TestARestOfAPrefetchEndsWithItsMount(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		_, c, root := busyPrefetch(t, dir, 2*(store.PrefetchWorkers+1), func() { time.Sleep(2 * time.Second) })
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		got, err := c.PrefetchBlobs(ctx, root, store.DefaultPrefetchTreeEntries, store.DefaultPrefetchBlobBytes)
+		if err == nil || got.Rested != store.PrefetchWorkers*time.Second {
+			t.Errorf("prefetch = %+v, %v, want 1 s of rest for each worker", got, err)
+		}
+	})
+}
+
+func TestAPrefetchThatRestsGivesItsSlotToAnotherMount(t *testing.T) {
+	t.Parallel()
+	dirs := []string{t.TempDir(), t.TempDir(), t.TempDir()}
+	synctest.Test(t, func(t *testing.T) {
+		_, c, root := busyPrefetch(t, dirs[store.PrefetchRuns], 4, func() {})
+		caches := []*store.Cache{c}
+		var runs []func()
+		var wg sync.WaitGroup
+		for _, dir := range dirs[:store.PrefetchRuns] {
+			_, c, root := busyPrefetch(t, dir, 2*(store.PrefetchWorkers+1), func() { time.Sleep(5 * time.Second) })
+			caches = append(caches, c)
+			runs = append(runs, func() {
+				if _, err := c.PrefetchBlobs(t.Context(), root, store.DefaultPrefetchTreeEntries, store.DefaultPrefetchBlobBytes); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		store.ShareNewPrefetchSlots(caches...)
+		for _, run := range runs {
+			wg.Go(run)
+		}
+		time.Sleep(time.Second)
+		begin := time.Now()
+		if _, err := c.PrefetchBlobs(t.Context(), root, store.DefaultPrefetchTreeEntries, store.DefaultPrefetchBlobBytes); err != nil {
+			t.Error(err)
+		}
+		if took := time.Since(begin); took != 4*time.Second {
+			t.Errorf("the prefetch of a third mount ended after %v, want 4 s, when the first two begin to rest", took)
+		}
+		wg.Wait()
+	})
 }
