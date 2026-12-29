@@ -43,7 +43,7 @@ func (v *VFS) startPrefetch(open context.Context) {
 		treesMS := float64(v.clk.Now().Sub(start)) / 1e6
 		bctx, bsp := v.tel.Start(ctx, "vfs.layer.prefetch.blobs")
 		bp, berr := v.c.PrefetchBlobs(bctx, v.base, entries, bytes)
-		bsp.SetAttributes(attribute.Int("blobs", bp.Blobs), attribute.Int64("bytes", bp.Bytes), attribute.Int("held", bp.Held), attribute.Bool("complete", bp.Complete))
+		bsp.SetAttributes(attribute.Int("blobs", bp.Blobs), attribute.Int64("bytes", bp.Bytes), attribute.Int("held", bp.Held), attribute.Bool("complete", bp.Complete), attribute.Float64("rested_ms", float64(bp.Rested)/1e6))
 		tel.FinishTyped(bsp, berr)
 		outcome := "done"
 		switch {

@@ -5,6 +5,7 @@ import (
 	"path"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
 )
@@ -16,11 +17,26 @@ const (
 	PrefetchRuns                     = 2
 	TreePrefetchRuns                 = 1
 	PrefetchWorkers                  = 4
+
+	// prefetchLists bounds the prefetches that hold a list of blobs, because one that rests keeps its list and not its slot.
+	prefetchLists = 3 * PrefetchRuns
+
+	// A silence of busySilence inside a stream is a sign, not a proof, that the store has much to do. The worker that saw it
+	// rests for restFactor times that silence, at most maxRest, so the prefetch asks little of a store that is slow.
+	busySilence = time.Second
+	restFactor  = 4
+	maxRest     = 30 * time.Second
 )
+
+type blobSlots struct{ runs, lists chan struct{} }
+
+func newBlobSlots() *blobSlots {
+	return &blobSlots{runs: make(chan struct{}, PrefetchRuns), lists: make(chan struct{}, prefetchLists)}
+}
 
 var (
 	treePrefetchSlots = make(chan struct{}, TreePrefetchRuns)
-	blobPrefetchSlots = make(chan struct{}, PrefetchRuns)
+	blobPrefetchSlots = newBlobSlots()
 )
 
 var prefetchWaiting atomic.Int64
@@ -42,6 +58,34 @@ func acquireSlot(ctx context.Context, slots chan struct{}) error {
 }
 
 func releaseSlot(slots chan struct{}) { <-slots }
+
+// slotShare holds one slot while at least one worker of a prefetch is active.
+type slotShare struct {
+	mu     sync.Mutex
+	slots  chan struct{}
+	active int
+}
+
+// enter waits for the slot with mu held: no worker is active then, so none can need mu to leave.
+func (s *slotShare) enter(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active == 0 {
+		if err := acquireSlot(ctx, s.slots); err != nil {
+			return err
+		}
+	}
+	s.active++
+	return nil
+}
+
+func (s *slotShare) leave() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active--; s.active == 0 {
+		releaseSlot(s.slots)
+	}
+}
 
 type TreePrefetch struct {
 	Trees, Entries int
@@ -154,6 +198,32 @@ type BlobPrefetch struct {
 	Bytes    int64
 	Held     int
 	Complete bool
+	// Rested is the time that the workers rested together after a silence of the store.
+	Rested time.Duration
+}
+
+type silenceKey struct{}
+
+// noteSilence raises the silence that ctx collects to d.
+func noteSilence(ctx context.Context, d time.Duration) {
+	if s, ok := ctx.Value(silenceKey{}).(*time.Duration); ok {
+		*s = max(*s, d)
+	}
+}
+
+// restAfter waits as long as a worker rests after a stream with the given silence, and returns that time.
+// restAfter reports the time that it rested, and false when it ended because no work is left.
+func restAfter(ctx context.Context, silence time.Duration, taken <-chan struct{}) (rested time.Duration, more bool) {
+	begin := time.Now()
+	t := time.NewTimer(min(restFactor*silence, maxRest))
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	case <-taken:
+		return time.Since(begin), false
+	}
+	return time.Since(begin), true
 }
 
 type prefetchBlob struct {
@@ -239,10 +309,14 @@ func (c *Cache) PrefetchBlobs(ctx context.Context, root gitpack.SHA, maxEntries 
 		case <-done:
 		}
 	}()
-	if err := acquireSlot(ctx, blobPrefetchSlots); err != nil {
+	if err := acquireSlot(ctx, c.blobSlots.lists); err != nil {
 		return out, err
 	}
-	defer releaseSlot(blobPrefetchSlots)
+	defer releaseSlot(c.blobSlots.lists)
+	share := &slotShare{slots: c.blobSlots.runs}
+	if err := share.enter(ctx); err != nil {
+		return out, err
+	}
 	classes, held, cut := c.collectBlobs(ctx, root, maxEntries)
 	out.Held = held
 	out.Complete = !cut
@@ -261,6 +335,8 @@ func (c *Cache) PrefetchBlobs(ctx context.Context, root gitpack.SHA, maxEntries 
 	var mu sync.Mutex
 	next := 0
 	var firstErr error
+	taken := make(chan struct{})
+	allTaken := sync.OnceFunc(func() { close(taken) })
 	claim := func() ([]gitpack.SHA, []int64, map[gitpack.SHA]chan struct{}, int64) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -292,40 +368,59 @@ func (c *Cache) PrefetchBlobs(ctx context.Context, root gitpack.SHA, maxEntries 
 		}
 		return batch, sizes, chs, n
 	}
+	work := func() (silence time.Duration, more bool) {
+		mu.Lock()
+		batch, sizes, chs, n := claim()
+		if next == len(list) {
+			allTaken()
+		}
+		mu.Unlock()
+		if len(batch) == 0 {
+			return 0, false
+		}
+		c.BlobMisses.Add(int64(len(batch)))
+		fl := c.newFlight(ctx, chs)
+		got, err := c.fetchTraced(context.WithValue(ctx, silenceKey{}, &silence), batch, n, fl.release)
+		fl.finish(batch, got)
+		mu.Lock()
+		defer mu.Unlock()
+		out.Blobs += got
+		if got < len(batch) {
+			out.Complete = false
+		}
+		for _, z := range sizes[:got] {
+			out.Bytes += z
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return silence, err == nil
+	}
 	var wg sync.WaitGroup
+	share.active += PrefetchWorkers
 	for range PrefetchWorkers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for ctx.Err() == nil {
+				silence, more := work()
+				if !more {
+					break
+				}
+				if silence < busySilence {
+					continue
+				}
+				share.leave()
+				rested, again := restAfter(ctx, silence, taken)
 				mu.Lock()
-				batch, sizes, chs, n := claim()
+				out.Rested += rested
 				mu.Unlock()
-				if len(batch) == 0 {
-					return
-				}
-				c.BlobMisses.Add(int64(len(batch)))
-				fl := c.newFlight(ctx, chs)
-				got, err := c.fetchTraced(ctx, batch, n, fl.release)
-				fl.finish(batch, got)
-				mu.Lock()
-				out.Blobs += got
-				if got < len(batch) {
-					out.Complete = false
-				}
-				for _, z := range sizes[:got] {
-					out.Bytes += z
-				}
-				if err != nil && firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
-				if err != nil {
+				if !again || share.enter(ctx) != nil {
 					return
 				}
 			}
-		}()
+			share.leave()
+		})
 	}
+	share.leave()
 	wg.Wait()
 	if firstErr != nil || ctx.Err() != nil {
 		out.Complete = false

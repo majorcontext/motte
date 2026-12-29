@@ -29,6 +29,7 @@ type Cache struct {
 	Dir         string
 	afterFetch  func()
 	beforeMark  func()
+	blobSlots   *blobSlots
 	BulkEntries int
 	PrefetchN   int
 	PrefetchB   int64
@@ -65,7 +66,7 @@ type Cache struct {
 
 func NewCache(st Store, dir string) *Cache {
 	return &Cache{
-		Store: st, Dir: dir, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8, Pipeline: 5,
+		Store: st, Dir: dir, blobSlots: blobPrefetchSlots, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8, Pipeline: 5,
 		Trees:    NewTreeCache(DefaultTreeEntries),
 		have:     map[gitpack.SHA]struct{}{},
 		inflight: map[gitpack.SHA]chan struct{}{},
@@ -958,7 +959,10 @@ func (c *Cache) streamBlobs(ctx context.Context, bs BlobStreamBatcher, batch []g
 		pending, size = nil, 0
 		return nil
 	}
+	last := time.Now()
 	err := bs.StreamBlobs(ctx, batch, func(sha gitpack.SHA, data []byte) error {
+		noteSilence(ctx, time.Since(last))
+		defer func() { last = time.Now() }()
 		if got := gitpack.Hash(gitpack.Blob, data); got != sha {
 			return fmt.Errorf("store: the blob answered for %s hashes to %s", sha, got)
 		}
@@ -978,6 +982,7 @@ func (c *Cache) streamBlobs(ctx context.Context, bs BlobStreamBatcher, batch []g
 		}
 		return nil
 	})
+	noteSilence(ctx, time.Since(last))
 	if ferr := flush(); err == nil {
 		err = ferr
 	}

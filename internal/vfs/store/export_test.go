@@ -59,3 +59,11 @@ func ParseLockHolders(table string, major, minor uint32, ino uint64) []int {
 func (c *Cache) AfterFetch(f func()) { c.afterFetch = f }
 
 func (c *Cache) BeforeMark(f func()) { c.beforeMark = f }
+
+// ShareNewPrefetchSlots gives the caches slots of their own, because a wait for a slot from outside a synctest bubble stops its clock.
+func ShareNewPrefetchSlots(caches ...*Cache) {
+	slots := newBlobSlots()
+	for _, c := range caches {
+		c.blobSlots = slots
+	}
+}
