@@ -188,7 +188,8 @@ func (d snapDir) Open(name string) (upperdir.Dir, error) { return d.child(name) 
 func (d snapDir) Close() error { return nil }
 
 // Attr answers the overlay markers of the directory. A directory with no origin never merges the base, which
-// the scan reads as opaque; the root has no marker.
+// the scan reads as opaque, and any other names its origin, because the view merges it also where the mount now leaves
+// the origin out. The root has no marker.
 func (d snapDir) Attr(attr string) (string, bool, error) {
 	a, ok := d.v.s.Attr(d.unode)
 	if !ok || d.unode == upperstore.RootUnode {
@@ -200,7 +201,7 @@ func (d snapDir) Attr(attr string) (string, bool, error) {
 			return "y", true, nil
 		}
 	case upperdir.XattrRedirect:
-		return "/" + a.Origin, a.Origin != "" && a.Origin != d.path, nil
+		return "/" + a.Origin, a.Origin != "", nil
 	}
 	return "", false, nil
 }

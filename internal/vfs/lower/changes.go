@@ -8,6 +8,7 @@ import (
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/ctl"
 	"go.majorcontext.com/motte/internal/vfs/store"
+	"go.majorcontext.com/motte/internal/vfs/upperdir"
 )
 
 // baseEntry finds the entry at p in the tree rt and fails when a subtree read fails.
@@ -31,15 +32,18 @@ func (v *VFS) baseEntry(ctx context.Context, rt *store.Tree, p string) (store.En
 	return store.Entry{}, false, nil
 }
 
-func (v *VFS) baseLeaves(ctx context.Context, sha gitpack.SHA, prefix string, out map[string]store.Entry) error {
+func (v *VFS) baseLeaves(ctx context.Context, sha gitpack.SHA, prefix string, left *upperdir.Budget, out map[string]store.Entry) error {
 	t, err := v.c.Tree(ctx, sha)
 	if err != nil {
 		return err
 	}
 	for _, e := range t.Entries {
 		p := join(prefix, e.Name)
+		if err := left.Spend(ctx, p); err != nil {
+			return err
+		}
 		if e.IsDir() {
-			if err := v.baseLeaves(ctx, e.SHA, p, out); err != nil {
+			if err := v.baseLeaves(ctx, e.SHA, p, left, out); err != nil {
 				return err
 			}
 			continue

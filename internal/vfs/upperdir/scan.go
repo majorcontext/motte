@@ -21,6 +21,7 @@ type scanner struct {
 	skip Skip
 	out  []Entry
 	tok  Token
+	left *Budget
 	torn bool
 	// statCtime is the change time of the descriptor stat of the last readMarks, and zero when that stat
 	// did not happen: an entry carries a time only from that stat.
@@ -59,7 +60,7 @@ func walkScan(ctx context.Context, fsys FS, root string, base BaseTree, skip Ski
 	if err != nil {
 		return nil, nil, err
 	}
-	s := &scanner{ctx: ctx, base: base, skip: skip, tok: Token{Ctime: st.Ctime, SkipID: skip.id()}}
+	s := &scanner{ctx: ctx, base: base, skip: skip, tok: Token{Ctime: st.Ctime, SkipID: skip.id()}, left: NewBudget(DefaultBudget)}
 	if _, err := s.dir(d, "", dirCtx{hasOrigin: true, plain: true}); err != nil {
 		return nil, nil, err
 	}
@@ -175,14 +176,14 @@ func (s *scanner) child(d Dir, p string, e Dirent, c dirCtx) error {
 	}
 	var cc dirCtx
 	if opq != "y" {
-		r, ok, err := cd.Attr(XattrRedirect)
+		r, redirected, err := cd.Attr(XattrRedirect)
 		if err != nil {
 			return err
 		}
 		switch o, valid := resolve(c, r); {
-		case ok && valid:
+		case redirected && valid:
 			cc.origin, cc.hasOrigin = o, true
-		case !ok && c.hasOrigin:
+		case !redirected && c.hasOrigin:
 			cc.origin, cc.hasOrigin = join(c.origin, e.Name), true
 		}
 		if cc.hasOrigin {
@@ -190,7 +191,7 @@ func (s *scanner) child(d Dir, p string, e Dirent, c dirCtx) error {
 			if err != nil {
 				return err
 			}
-			cc.hasOrigin = found && b.Dir
+			cc.hasOrigin = found && b.Dir && (redirected || !b.Hidden)
 		}
 	}
 	st, err := cd.Stat()
@@ -319,6 +320,9 @@ func (s *scanner) metacopy(d Dir, p string, e *Dirent, c dirCtx) (marked, same b
 
 // listBase lists the base entry b, and every leaf below it, at the merged path m.
 func (s *scanner) listBase(b BaseEntry, m, o string) error {
+	if err := s.left.Spend(s.ctx, m); err != nil {
+		return err
+	}
 	if !b.Dir {
 		d := Entry{Path: m, Kind: KindFile, Exec: b.Exec, Origin: o}
 		if b.Symlink {

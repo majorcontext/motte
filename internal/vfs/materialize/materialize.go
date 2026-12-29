@@ -14,6 +14,7 @@ import (
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
+	"go.majorcontext.com/motte/internal/vfs/upperdir"
 )
 
 type matFile struct {
@@ -69,7 +70,7 @@ func materialize(ctx context.Context, st store.Store, commit gitpack.SHA, dest, 
 	}
 	c := store.NewCache(st, "")
 	var files []matFile
-	if err := walkTree(ctx, c, treeSHA, "", dest, uid, gid, &files); err != nil {
+	if err := walkTree(ctx, c, treeSHA, "", dest, uid, gid, upperdir.NewBudget(maxPathBytes), &files); err != nil {
 		return 0, 0, err
 	}
 	var size int64
@@ -85,13 +86,23 @@ func materialize(ctx context.Context, st store.Store, commit gitpack.SHA, dest, 
 	return len(files), size, writeMarker(marker, commit)
 }
 
-func walkTree(ctx context.Context, c *store.Cache, sha gitpack.SHA, rel, dest string, uid, gid int, files *[]matFile) error {
+// maxPathBytes is the budget of the paths of a checkout, about 5 million paths.
+const maxPathBytes = 1 << 30
+
+// walkTree makes the directories below sha and lists the files. It leaves out the entries of a version control tool.
+func walkTree(ctx context.Context, c *store.Cache, sha gitpack.SHA, rel, dest string, uid, gid int, left *upperdir.Budget, files *[]matFile) error {
 	t, err := c.Tree(ctx, sha)
 	if err != nil {
 		return err
 	}
-	for _, e := range t.Entries {
+	for i, e := range t.Entries {
+		if t.Control(i) {
+			continue
+		}
 		p := path.Join(rel, e.Name)
+		if err := left.Spend(ctx, p); err != nil {
+			return err
+		}
 		full := filepath.Join(dest, p)
 		switch {
 		case e.IsDir() || e.IsGitlink():
@@ -102,7 +113,7 @@ func walkTree(ctx context.Context, c *store.Cache, sha gitpack.SHA, rel, dest st
 				return err
 			}
 			if e.IsDir() {
-				if err := walkTree(ctx, c, e.SHA, p, dest, uid, gid, files); err != nil {
+				if err := walkTree(ctx, c, e.SHA, p, dest, uid, gid, left, files); err != nil {
 					return err
 				}
 			}

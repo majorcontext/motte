@@ -16,7 +16,8 @@ type upperBase struct {
 	root gitpack.SHA
 }
 
-// UpperBase returns the base tree of a mount for upperdir.Scan. A submodule is a directory with no entries.
+// UpperBase returns the base tree of a mount for upperdir.Scan. A submodule is a directory with no entries, and an
+// entry that the mount leaves out is Hidden.
 func UpperBase(c *store.Cache, root gitpack.SHA) upperdir.BaseTree {
 	return upperBase{c: c, root: root}
 }
@@ -49,8 +50,13 @@ func (b upperBase) Lookup(ctx context.Context, p string) (upperdir.BaseEntry, bo
 	if t == nil || err != nil {
 		return upperdir.BaseEntry{}, false, err
 	}
-	e, ok := t.Lookup(name)
-	return baseEntry(e), ok, nil
+	i, ok := t.Index(name)
+	if !ok {
+		return upperdir.BaseEntry{}, false, nil
+	}
+	e := baseEntry(t.Entries[i])
+	e.Hidden = t.Control(i)
+	return e, true, nil
 }
 
 func (b upperBase) List(ctx context.Context, dir string) ([]upperdir.BaseEntry, error) {
@@ -58,9 +64,11 @@ func (b upperBase) List(ctx context.Context, dir string) ([]upperdir.BaseEntry, 
 	if t == nil || err != nil {
 		return nil, err
 	}
-	out := make([]upperdir.BaseEntry, len(t.Entries))
+	out := make([]upperdir.BaseEntry, 0, len(t.Entries))
 	for i, e := range t.Entries {
-		out[i] = baseEntry(e)
+		if !t.Control(i) {
+			out = append(out, baseEntry(e))
+		}
 	}
 	return out, nil
 }

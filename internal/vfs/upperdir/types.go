@@ -94,6 +94,9 @@ type BaseEntry struct {
 	Dir     bool
 	Symlink bool
 	Exec    bool
+	// Hidden marks an entry that the mount leaves out. Lookup answers it, because an upper directory that an earlier
+	// mount wrote can name it as an origin; an upper directory of its name replaces it. List leaves it out.
+	Hidden bool
 }
 
 // BaseTree reads the base tree. Paths use "/" and the empty path is the root. A submodule is a directory

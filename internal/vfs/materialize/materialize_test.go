@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -139,5 +140,28 @@ func TestMaterializeDoesNotWriteThroughASymlinkOfTheSameCheckout(t *testing.T) {
 	}
 	if err == nil || string(got) != "keep" || fi.Mode().Perm() != 0o600 {
 		t.Errorf("Materialize = %v, outside file %q mode %v, want an error and the file unchanged", err, got, fi.Mode().Perm())
+	}
+}
+
+func TestACheckoutLeavesOutTheDirectoriesOfTheTools(t *testing.T) {
+	t.Parallel()
+	body := []byte("x")
+	sha := gitpack.Hash(gitpack.Blob, body)
+	var es []store.Entry
+	for _, n := range []string{".GIT", ".git", ".gitignore", ".jj", "a", "git~1"} {
+		es = append(es, store.Entry{Name: n, Mode: 0o100644, SHA: sha, Size: 1})
+	}
+	st := dupTree{tree: gitpack.Hash(gitpack.Tree, store.EncodeTree(es)), es: es, blobs: map[gitpack.SHA][]byte{sha: body}}
+	dest := filepath.Join(t.TempDir(), "co")
+	if _, _, err := materialize(t.Context(), st, gitpack.Hash(gitpack.Commit, []byte("c")), dest, filepath.Join(t.TempDir(), "marker"), os.Getuid(), os.Getgid()); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := os.ReadDir(dest)
+	var got []string
+	for _, d := range ds {
+		got = append(got, d.Name())
+	}
+	if want := []string{".gitignore", "a"}; err != nil || !slices.Equal(got, want) {
+		t.Errorf("the checkout holds %q, %v, want %q", got, err, want)
 	}
 }

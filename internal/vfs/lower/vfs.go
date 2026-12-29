@@ -192,11 +192,21 @@ func (w *view) kindMode() uint32 {
 
 // resolve walks p through the base tree.
 func (v *VFS) resolve(ctx context.Context, p string) (view, syscall.Errno) {
-	return v.resolveTo(ctx, p, true)
+	return v.resolveTo(ctx, p, false)
 }
 
-// resolveTo walks the base path p. It loads the tree of the last directory only when loadLast is set.
-func (v *VFS) resolveTo(ctx context.Context, p string, loadLast bool) (view, syscall.Errno) {
+// hides reports whether the mount leaves out entry i of t.
+func (v *VFS) hides(t *store.Tree, i int) bool { return !v.cfg.Layer && t.Control(i) }
+
+// child finds the entry name of t that the mount shows.
+func (v *VFS) child(t *store.Tree, name string) (int, bool) {
+	i, ok := t.Index(name)
+	return i, ok && !v.hides(t, i)
+}
+
+// resolveTo walks the base path p. A recorded path is one that this workspace saw, perhaps before the mount left its name
+// out, so it always resolves, and the tree of its last directory is not loaded.
+func (v *VFS) resolveTo(ctx context.Context, p string, recorded bool) (view, syscall.Errno) {
 	cur := view{isDir: true, baseTree: v.rootTree}
 	if p == "" {
 		return cur, 0
@@ -212,12 +222,13 @@ func (v *VFS) resolveTo(ctx context.Context, p string, loadLast bool) (view, sys
 		if cur.baseTree == nil {
 			return view{}, syscall.ENOENT
 		}
-		e, ok := cur.baseTree.Lookup(name)
-		if !ok {
+		idx, ok := cur.baseTree.Index(name)
+		if !ok || !recorded && v.hides(cur.baseTree, idx) {
 			return view{}, syscall.ENOENT
 		}
+		e := cur.baseTree.Entries[idx]
 		nv := view{be: e, isDir: e.IsDir() || e.IsGitlink(), isLink: e.IsSymlink()}
-		if e.IsDir() && (loadLast || i < len(names)-1) {
+		if e.IsDir() && (!recorded || i < len(names)-1) {
 			t, err := v.c.Tree(ctx, e.SHA)
 			if err != nil {
 				return view{}, ioErrno(ctx, err)
@@ -229,14 +240,29 @@ func (v *VFS) resolveTo(ctx context.Context, p string, loadLast bool) (view, sys
 	return cur, 0
 }
 
+// The bounds of the read-ahead: a tree can name one subtree more than once.
+const (
+	maxAheadDepth = 512
+	maxAheadSteps = 1 << 16
+	maxSubStat    = 1 << 50
+)
+
 type subStats struct {
-	files int
-	bytes int64
-	ok    bool
+	files, dirs int64
+	bytes       int64
+	ok          bool
 }
 
-// stats returns file count and bytes under a tree when every subtree is in memory.
-func (v *VFS) stats(ctx context.Context, t *store.Tree) subStats {
+func (s *subStats) add(o subStats) {
+	s.files, s.dirs, s.bytes = min(s.files+o.files, maxSubStat), min(s.dirs+o.dirs, maxSubStat), min(s.bytes+o.bytes, maxSubStat)
+}
+
+// stats counts the files, the directories and the bytes under a tree when every subtree is in memory. It stops at the
+// first subtree that is not, because only a whole count is kept.
+func (v *VFS) stats(ctx context.Context, t *store.Tree, depth int) subStats {
+	if depth > maxAheadDepth {
+		return subStats{}
+	}
 	v.statMu.Lock()
 	if st, ok := v.statMemo[t.SHA]; ok {
 		v.statMu.Unlock()
@@ -249,26 +275,25 @@ func (v *VFS) stats(ctx context.Context, t *store.Tree) subStats {
 		case e.IsDir():
 			nt := v.c.CachedTree(ctx, e.SHA)
 			if nt == nil {
-				st.ok = false
-				continue
+				return subStats{}
 			}
-			c := v.stats(ctx, nt)
-			st.files += c.files
-			st.bytes += c.bytes
-			st.ok = st.ok && c.ok
+			c := v.stats(ctx, nt, depth+1)
+			if !c.ok {
+				return subStats{}
+			}
+			c.dirs++
+			st.add(c)
 		case e.IsGitlink():
 		default:
-			st.files++
-			st.bytes += e.Size
+			st.add(subStats{files: 1, bytes: max(e.Size, 0)})
 		}
 	}
-	if st.ok {
-		v.statMu.Lock()
-		v.statMemo[t.SHA] = st
-		v.statMu.Unlock()
-	}
+	v.statMu.Lock()
+	v.statMemo[t.SHA] = st
+	v.statMu.Unlock()
 	return st
 }
+
 func (v *VFS) walkFiles(ctx context.Context, t *store.Tree, yield func(store.Entry) bool) bool {
 	for _, e := range t.Entries {
 		switch {
@@ -333,8 +358,8 @@ func (v *VFS) readAhead(ctx context.Context, p string) func(yield func(store.Ent
 		}
 		// candidate roots: the trees on the path, top-down (stack[0].t is the repository root).
 		for k, f := range stack {
-			st := v.stats(ctx, f.t)
-			if st.ok && st.files <= v.c.PrefetchN && st.bytes <= v.c.PrefetchB {
+			st := v.stats(ctx, f.t, 0)
+			if st.ok && max(st.files, st.dirs) <= int64(v.c.PrefetchN) && st.bytes <= v.c.PrefetchB {
 				if !v.walkFiles(ctx, f.t, yield) || k == 0 {
 					return
 				}
@@ -343,7 +368,7 @@ func (v *VFS) readAhead(ctx context.Context, p string) func(yield func(store.Ent
 				break
 			}
 		}
-		for len(stack) > 0 {
+		for steps := 0; len(stack) > 0 && steps < maxAheadSteps; steps++ {
 			f := &stack[len(stack)-1]
 			f.idx++
 			if f.idx >= len(f.t.Entries) {

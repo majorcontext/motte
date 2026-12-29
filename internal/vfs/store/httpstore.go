@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -285,13 +284,21 @@ func (s *HTTPStore) TreeIndex(ctx context.Context, root gitpack.SHA, maxEntries 
 			if ts, err = ix.Trees(root, nil); err == nil {
 				for _, t := range ts {
 					es := make([]Entry, len(t.Entries))
+					seen := make(map[string]struct{}, len(t.Entries))
 					for i, e := range t.Entries {
+						if err = addName(seen, t.ID.String(), e.Name); err != nil {
+							break
+						}
 						es[i] = Entry{Name: e.Name, Mode: e.Mode, SHA: e.ID, Size: e.Size}
+					}
+					if err != nil {
+						out, err = nil, fmt.Errorf("%w: %w", treeindex.ErrCorrupt, err)
+						break
 					}
 					entries += len(es)
 					out = append(out, NewTree(t.ID, es))
 				}
-				if entries > maxEntries {
+				if err == nil && entries > maxEntries {
 					out, err = nil, treeindex.ErrTooBig
 				}
 			}
@@ -334,13 +341,9 @@ func decodeTree(vt api.Tree) (*Tree, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !validName(name) {
-			return nil, fmt.Errorf("vfs: tree %s holds the entry name %q", vt.SHA, name)
+		if err := addName(seen, vt.SHA, string(name)); err != nil {
+			return nil, err
 		}
-		if _, dup := seen[string(name)]; dup {
-			return nil, fmt.Errorf("vfs: tree %s holds the duplicate entry name %q", vt.SHA, name)
-		}
-		seen[string(name)] = struct{}{}
 		mode, err := strconv.ParseUint(ve.Mode, 8, 32)
 		if err != nil {
 			return nil, err
@@ -635,9 +638,16 @@ func (b *idleBody) Close() error {
 	return err
 }
 
-// validName reports whether name is one path component that a checkout can hold.
-func validName(name []byte) bool {
-	return len(name) > 0 && !bytes.ContainsAny(name, "/\x00") && string(name) != "." && string(name) != ".."
+// addName adds the name of an entry of tree to seen. It refuses a name that is no file name and one that seen holds.
+func addName(seen map[string]struct{}, tree, name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		return fmt.Errorf("vfs: tree %s holds the entry name %q", tree, name)
+	}
+	if _, dup := seen[name]; dup {
+		return fmt.Errorf("vfs: tree %s holds the duplicate entry name %q", tree, name)
+	}
+	seen[name] = struct{}{}
+	return nil
 }
 
 // HistoryPack reads the history pack of commit, as the route of the same name answers it. A service without the route

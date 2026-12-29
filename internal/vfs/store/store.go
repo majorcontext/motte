@@ -27,14 +27,28 @@ type Tree struct {
 	SHA     gitpack.SHA
 	Entries []Entry
 	byName  map[string]int
+	control map[int]struct{}
 }
 
 func NewTree(sha gitpack.SHA, es []Entry) *Tree {
 	t := &Tree{SHA: sha, Entries: es, byName: make(map[string]int, len(es))}
 	for i, e := range es {
 		t.byName[e.Name] = i
+		if gitpack.ControlName(e.Name) {
+			if t.control == nil {
+				t.control = map[int]struct{}{}
+			}
+			t.control[i] = struct{}{}
+		}
 	}
 	return t
+}
+
+// Control reports whether entry i has a name that belongs to a version control tool (gitpack.ControlName). A checkout
+// or a mount of a commit leaves it out. It stays in Entries, because the hash of the tree covers it.
+func (t *Tree) Control(i int) bool {
+	_, ok := t.control[i]
+	return ok
 }
 
 // Index returns the position of the entry name in Entries.

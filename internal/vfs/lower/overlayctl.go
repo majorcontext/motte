@@ -125,7 +125,7 @@ func (v *VFS) UpperBase() upperdir.BaseTree { return UpperBase(v.c, v.base) }
 // ChangesOf lists the files of the dirty entries es that differ from the base tree, with the blob that the
 // upper directory fsys holds for each.
 func (v *VFS) ChangesOf(ctx context.Context, es []upperdir.Entry, fsys upperdir.FS) ([]ctl.ChangeEntry, error) {
-	olds := map[string]store.Entry{}
+	olds, left := map[string]store.Entry{}, upperdir.NewBudget(upperdir.DefaultBudget)
 	for _, e := range es {
 		be, ok, err := v.baseEntry(ctx, v.rootTree, e.Path)
 		if err != nil {
@@ -136,7 +136,7 @@ func (v *VFS) ChangesOf(ctx context.Context, es []upperdir.Entry, fsys upperdir.
 		case !be.IsDir():
 			olds[e.Path] = be
 		case e.Kind != upperdir.KindDir || e.Opaque:
-			if err := v.baseLeaves(ctx, be.SHA, e.Path, olds); err != nil {
+			if err := v.baseLeaves(ctx, be.SHA, e.Path, left, olds); err != nil {
 				return nil, err
 			}
 		}

@@ -140,7 +140,7 @@ func (b *rawFS) rebuildDir(ctx context.Context, slot uint64) (*dirInfo, syscall.
 	if errno != 0 {
 		return nil, errno
 	}
-	if t == nil || int(k.Index) >= len(t.Entries) {
+	if t == nil || int(k.Index) >= len(t.Entries) || b.v.hides(t, int(k.Index)) {
 		return nil, syscall.ESTALE
 	}
 	e := t.Entries[k.Index]
@@ -266,7 +266,7 @@ func (b *rawFS) resolve(ctx context.Context, id uint64) (rawNode, syscall.Errno)
 	if errno != 0 {
 		return rawNode{}, errno
 	}
-	if t == nil || int(ref.Index) >= len(t.Entries) {
+	if t == nil || int(ref.Index) >= len(t.Entries) || b.v.hides(t, int(ref.Index)) {
 		return rawNode{}, syscall.ESTALE
 	}
 	e := t.Entries[ref.Index]
@@ -344,7 +344,7 @@ func (b *rawFS) lookup(ctx context.Context, t *opTimer, parent uint64, name stri
 	if pn.vw.baseTree == nil {
 		return syscall.ENOENT
 	}
-	idx, ok := pn.vw.baseTree.Index(name)
+	idx, ok := b.v.child(pn.vw.baseTree, name)
 	if !ok {
 		return syscall.ENOENT
 	}

@@ -29,6 +29,9 @@ type Config struct {
 	Base     gitpack.SHA // commit
 	Tree     gitpack.SHA
 	TreeTime time.Time
+	// Layer serves every entry of Tree, for a workspace layer: a tool cache can hold a repository of its own. Any other
+	// mount leaves out the entries of gitpack.ControlName.
+	Layer    bool
 	UID, GID uint32
 	Cache    *store.Cache
 	NoOpen   bool

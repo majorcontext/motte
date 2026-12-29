@@ -31,7 +31,7 @@ func (v *VFS) BaseRoot() BaseNode { return BaseNode{tree: v.rootTree} }
 // BaseResolve finds the node at a base path without loading the tree of a directory at the path. A record of the
 // upper store names its origin this way, and the base tree never changes, so the path always names the same node.
 func (v *VFS) BaseResolve(ctx context.Context, p string) (BaseNode, error) {
-	vw, errno := v.resolveTo(ctx, p, false)
+	vw, errno := v.resolveTo(ctx, p, true)
 	if errno != 0 {
 		return BaseNode{}, errno
 	}
@@ -48,11 +48,11 @@ func (v *VFS) BaseChild(ctx context.Context, dir BaseNode, name string) (BaseNod
 	if t == nil {
 		return BaseNode{}, fs.ErrNotExist
 	}
-	e, ok := t.Lookup(name)
+	i, ok := v.child(t, name)
 	if !ok {
 		return BaseNode{}, fs.ErrNotExist
 	}
-	return BaseNode{path: join(dir.path, name), e: e}, nil
+	return BaseNode{path: join(dir.path, name), e: t.Entries[i]}, nil
 }
 
 // BaseChildren lists the entries of a base directory in tree order. A listed directory loads its own tree only
@@ -63,7 +63,10 @@ func (v *VFS) BaseChildren(ctx context.Context, dir BaseNode) ([]BaseNode, error
 		return nil, err
 	}
 	out := make([]BaseNode, 0, len(t.Entries))
-	for _, e := range t.Entries {
+	for i, e := range t.Entries {
+		if v.hides(t, i) {
+			continue
+		}
 		out = append(out, BaseNode{path: join(dir.path, e.Name), e: e})
 	}
 	return out, nil

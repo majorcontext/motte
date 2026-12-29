@@ -372,7 +372,7 @@ func sharedConfig(cfg lower.Config, refs *refStore) lower.Config {
 	if cfg.Cache != nil {
 		cfg.CacheScratch = cfg.Cache.FollowScratch()
 	}
-	cfg.Store, cfg.Cache = refs, nil
+	cfg.Store, cfg.Cache, cfg.Layer = refs, nil, true
 	return cfg
 }
 

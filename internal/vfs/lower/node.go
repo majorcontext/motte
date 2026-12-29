@@ -128,12 +128,17 @@ func (n *Node) Readdir(ctx context.Context) (_ fs.DirStream, rerr syscall.Errno)
 	return fs.NewListDirStream(listDir(n.v, p, &vw)), 0
 }
 
+// listDir lists the entries that the mount shows. Off is the position in the tree plus one, for the raw bridge; the
+// node bridge numbers the listing itself.
 func listDir(v *VFS, p string, vw *view) []fuse.DirEntry {
 	if vw.baseTree == nil {
 		return nil
 	}
 	out := make([]fuse.DirEntry, 0, len(vw.baseTree.Entries))
-	for _, e := range vw.baseTree.Entries {
+	for i, e := range vw.baseTree.Entries {
+		if v.hides(vw.baseTree, i) {
+			continue
+		}
 		mode := uint32(syscall.S_IFREG)
 		switch {
 		case e.IsDir() || e.IsGitlink():
@@ -141,7 +146,7 @@ func listDir(v *VFS, p string, vw *view) []fuse.DirEntry {
 		case e.IsSymlink():
 			mode = syscall.S_IFLNK
 		}
-		out = append(out, fuse.DirEntry{Name: e.Name, Mode: mode, Ino: v.ino(join(p, e.Name))})
+		out = append(out, fuse.DirEntry{Name: e.Name, Mode: mode, Ino: v.ino(join(p, e.Name)), Off: uint64(i) + 1})
 	}
 	return out
 }

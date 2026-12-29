@@ -4,6 +4,7 @@ package lower
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"syscall"
 
@@ -84,7 +85,6 @@ func (h *dirHandle) next() *fuse.DirEntry {
 	}
 	e := h.listing[h.idx]
 	h.idx++
-	e.Off = uint64(h.idx)
 	return &e
 }
 
@@ -112,10 +112,10 @@ func (b *rawFS) readDir(cancel <-chan struct{}, in *fuse.ReadIn, out *fuse.DirEn
 		if errno := h.load(ctx, b); errno != 0 {
 			return fuse.Status(errno)
 		}
-		if in.Offset > uint64(len(h.listing)) {
+		if h.tree == nil && in.Offset > 0 || h.tree != nil && in.Offset > uint64(len(h.tree.Entries)) {
 			return fuse.Status(syscall.EINVAL)
 		}
-		h.idx = int(in.Offset)
+		h.idx = sort.Search(len(h.listing), func(i int) bool { return h.listing[i].Off > in.Offset })
 		h.dirOffset = in.Offset
 		h.overflowErrno = 0
 		h.hasOverflow = false
@@ -198,9 +198,9 @@ func (b *rawFS) prime(h *dirHandle, size int) {
 		start--
 	}
 	for i := start; i < len(h.listing) && i < start+n; i++ {
-		e := h.tree.Entries[i]
-		if e.IsDir() || e.IsGitlink() {
-			keys = append(keys, nodeid.Key{Parent: h.dir.slot, Index: uint32(i)})
+		idx := h.listing[i].Off - 1
+		if e := h.tree.Entries[idx]; e.IsDir() || e.IsGitlink() {
+			keys = append(keys, nodeid.Key{Parent: h.dir.slot, Index: uint32(idx)})
 		}
 	}
 	if len(keys) > 0 {
