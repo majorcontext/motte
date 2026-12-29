@@ -70,10 +70,10 @@ variable "environment" {
       can(regex("^(MOTTE|OTEL)_[A-Z0-9_]+$", k)) && !strcontains(v, "\n") && !contains([
         "MOTTE_LISTEN", "MOTTE_META", "MOTTE_DATABASE_URL", "MOTTE_BUCKET_KIND", "MOTTE_BUCKET",
         "MOTTE_TRUSTED_KEYS", "MOTTE_AUDIENCE", "MOTTE_MAINTENANCE", "MOTTE_COMPACTION", "MOTTE_COMPACTION_GRACE",
-        "MOTTE_TOKEN", "MOTTE_D1_TOKEN",
+        "MOTTE_TOKEN", "MOTTE_D1_TOKEN", "MOTTE_METRICS",
       ], k)
     ])
-    error_message = "environment takes MOTTE_ and OTEL_ names on one line, and no name that the module sets or that holds a secret."
+    error_message = "environment takes MOTTE_ and OTEL_ names on one line, and no name that the module sets, that holds a secret or that needs a port of its own."
   }
 }
 

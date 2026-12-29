@@ -73,6 +73,10 @@ audience: ""
 # otlpEndpoint enables OTLP trace export when set.
 otlpEndpoint: ""
 
+# metricsPort is the port of a listener of its own for /metrics. It sets MOTTE_METRICS, and the service port then answers
+# 404 on /metrics. The Service does not name this port: a scraper reads the pods. 0 keeps /metrics on the service port.
+metricsPort: 0
+
 # prometheusAnnotations adds the prometheus.io scrape annotations for /metrics.
 prometheusAnnotations: true
 

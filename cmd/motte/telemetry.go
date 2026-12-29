@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"runtime"
@@ -130,14 +131,24 @@ func servePprof(ctx context.Context, log *slog.Logger, addr string) {
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
-	log.Info("motte profiles listening", "addr", addr)
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Error("listener stopped", "serves", "profiles", "error", err)
+		return
+	}
+	serveApart(ctx, log, "profiles", ln, mux)
+}
+
+// serveApart serves h on ln, a listener of its own, until ctx ends.
+func serveApart(ctx context.Context, log *slog.Logger, what string, ln net.Listener, h http.Handler) {
+	log.Info("motte "+what+" listening", "addr", ln.Addr().String())
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
+	go func() { errc <- srv.Serve(ln) }()
 	select {
 	case err := <-errc:
 		if err != http.ErrServerClosed {
-			log.Error("profile listener stopped", "error", err)
+			log.Error("listener stopped", "serves", what, "error", err)
 		}
 	case <-ctx.Done():
 		_ = srv.Close()

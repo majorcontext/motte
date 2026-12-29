@@ -92,6 +92,7 @@ type config struct {
 	compactEvery time.Duration
 	compactGrace time.Duration
 	pprof        string
+	metrics      string
 	// hedge starts a duplicate of a slow read; the gcs backend only.
 	hedge bool
 	// warnings name each variable that is set and that this release ignores or reads differently.
@@ -162,6 +163,7 @@ type config struct {
 //	MOTTE_LAYER_GIB            most GiB that the layers of one repository name, default 16
 //	MOTTE_LAYER_AGE            how long an unused layer row stays, a Go duration, default 720h
 //	MOTTE_PPROF                optional; address of a listener that serves /debug/pprof with the mutex and block profiles, apart from MOTTE_LISTEN
+//	MOTTE_METRICS              optional; address of a listener that serves /metrics, which MOTTE_LISTEN then does not serve
 //	MOTTE_GCS_HEDGE            gcs only: on (default) or off; on starts a duplicate of a slow range read
 //	OTEL_EXPORTER_OTLP_ENDPOINT  optional; enables trace export
 func loadConfig(getenv func(string) string) (config, error) {
@@ -331,6 +333,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	if c.pprof = getenv("MOTTE_PPROF"); c.pprof != "" && c.pprof == c.listen {
 		return config{}, errors.New("MOTTE_PPROF needs an address other than MOTTE_LISTEN")
+	}
+	if c.metrics = getenv("MOTTE_METRICS"); c.metrics != "" && (c.metrics == c.listen || c.metrics == c.pprof) {
+		return config{}, errors.New("MOTTE_METRICS needs an address other than MOTTE_LISTEN and MOTTE_PPROF")
 	}
 	for _, b := range bucketBackends {
 		for _, v := range b.vars {

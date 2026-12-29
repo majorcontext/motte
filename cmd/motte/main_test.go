@@ -2,13 +2,16 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/coder/quartz"
@@ -30,6 +33,26 @@ func TestTheServerLimitsAStopOfTheWorld(t *testing.T) {
 	n := 0
 	if err := run(slog.New(slog.DiscardHandler), func(string) string { return "" }, func() { n++ }); err == nil || n != 1 {
 		t.Errorf("without a configuration: error %v, the limit was started %d times", err, n)
+	}
+}
+
+func TestTheServerDoesNotStartWithoutItsMetricsListener(t *testing.T) {
+	t.Parallel()
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	key, err := signing.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	env := map[string]string{"MOTTE_META": "sqlite", "MOTTE_SQLITE_PATH": filepath.Join(dir, "meta.db"), "MOTTE_BUCKET_KIND": "fs", "MOTTE_BUCKET": dir,
+		"MOTTE_TRUSTED_KEYS": `[{"kid":"k","key":"` + key.Public().String() + `","scopes":["read"]}]`, "MOTTE_LISTEN": "127.0.0.1:0", "MOTTE_METRICS": taken.Addr().String()}
+	err = run(slog.New(slog.DiscardHandler), func(name string) string { return env[name] }, func() {})
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Errorf("with a metrics address that is in use: %v", err)
 	}
 }
 

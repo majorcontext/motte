@@ -10,6 +10,8 @@ bucket:
   url: /var/lib/motte
 trustedKeysConfigMap:
   name: motte-keys
+metricsPort: 9090
+prometheusAnnotations: true
 service:
   type: LoadBalancer
   loadBalancerIP: 10.0.0.5

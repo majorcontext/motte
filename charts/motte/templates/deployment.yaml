@@ -4,6 +4,8 @@
 {{- if and (eq .Values.bucket.kind "fs") (gt (int .Values.replicas) 1) }}{{ fail "bucket.kind fs needs replicas 1" }}{{ end -}}
 {{- $scratchMiB := int64 .Values.searchScratch.mib -}}
 {{- if or (kindIs "bool" .Values.searchScratch.mib) (lt $scratchMiB 1) (gt $scratchMiB 1048576) (ne (float64 $scratchMiB) (float64 .Values.searchScratch.mib)) }}{{ fail "searchScratch.mib must be a whole number of MiB from 1 to 1048576" }}{{ end -}}
+{{- $metricsPort := int64 .Values.metricsPort -}}
+{{- if or (not (or (kindIs "float64" .Values.metricsPort) (kindIs "int64" .Values.metricsPort))) (lt $metricsPort 0) (gt $metricsPort 65535) (ne (float64 $metricsPort) (float64 .Values.metricsPort)) (eq $metricsPort (int64 .Values.listenPort)) }}{{ fail "metricsPort must be a port other than listenPort, or 0" }}{{ end -}}
 {{- $keySources := add (ternary 1 0 (not (empty .Values.trustedKeys))) (ternary 1 0 (not (empty .Values.trustedKeysConfigMap.name))) (ternary 1 0 (not (empty .Values.trustedKeysSecret.name))) -}}
 {{- if ne (int $keySources) 1 }}{{ fail "set exactly one of trustedKeys, trustedKeysConfigMap.name and trustedKeysSecret.name" }}{{ end -}}
 apiVersion: apps/v1
@@ -24,7 +26,7 @@ spec:
       annotations:
         {{- if .Values.prometheusAnnotations }}
         prometheus.io/scrape: "true"
-        prometheus.io/port: {{ .Values.listenPort | quote }}
+        prometheus.io/port: {{ .Values.metricsPort | default .Values.listenPort | quote }}
         prometheus.io/path: /metrics
         {{- end }}
         {{- with .Values.podAnnotations }}
@@ -50,9 +52,17 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.listenPort }}
+            {{- with .Values.metricsPort }}
+            - name: metrics
+              containerPort: {{ . }}
+            {{- end }}
           env:
             - name: MOTTE_LISTEN
               value: {{ printf ":%v" .Values.listenPort | quote }}
+            {{- with .Values.metricsPort }}
+            - name: MOTTE_METRICS
+              value: {{ printf ":%v" . | quote }}
+            {{- end }}
             - name: MOTTE_DATABASE_URL
               valueFrom:
                 secretKeyRef:

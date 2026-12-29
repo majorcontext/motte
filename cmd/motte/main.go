@@ -4,7 +4,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -69,7 +71,7 @@ func run(log *slog.Logger, getenv func(string) string, limit func()) error {
 	if err != nil {
 		return err
 	}
-	scfg := server.Config{Meta: db, Bucket: bucket, Verifier: verifier(cfg), Logger: log, Events: server.EventsConfig{Retention: cfg.retention, Allow: cfg.eventAllow, AllowHosts: cfg.eventHosts}, Compaction: server.CompactionConfig{Interval: cfg.compactEvery, Grace: cfg.compactGrace, Workers: cfg.maintWorkers, Step: cfg.maintStep}, Lands: server.LandsConfig{RefuseNames: cfg.landNames}, Homes: cfg.homes, Audience: cfg.audience, RangeCacheBytes: rangeCacheBytes(cfg.rangeCacheMiB), WalkRefs: cfg.walkRefs, Search: cfg.search, HistoryPack: cfg.historyPack, History: cfg.history, SmallCommit: cfg.smallCommit, NativeWrites: cfg.native, NativeConvert: cfg.convert, SearchScratch: cfg.searchScratch, SearchScratchBytes: int64(cfg.searchScratchMiB) << 20, Warm: true, Limits: server.Limits{LayerRows: cfg.layerRows, LayerBytes: int64(cfg.layerGiB) << 30, LayerAge: cfg.layerAge}}
+	scfg := server.Config{MetricsApart: cfg.metrics != "", Meta: db, Bucket: bucket, Verifier: verifier(cfg), Logger: log, Events: server.EventsConfig{Retention: cfg.retention, Allow: cfg.eventAllow, AllowHosts: cfg.eventHosts}, Compaction: server.CompactionConfig{Interval: cfg.compactEvery, Grace: cfg.compactGrace, Workers: cfg.maintWorkers, Step: cfg.maintStep}, Lands: server.LandsConfig{RefuseNames: cfg.landNames}, Homes: cfg.homes, Audience: cfg.audience, RangeCacheBytes: rangeCacheBytes(cfg.rangeCacheMiB), WalkRefs: cfg.walkRefs, Search: cfg.search, HistoryPack: cfg.historyPack, History: cfg.history, SmallCommit: cfg.smallCommit, NativeWrites: cfg.native, NativeConvert: cfg.convert, SearchScratch: cfg.searchScratch, SearchScratchBytes: int64(cfg.searchScratchMiB) << 20, Warm: true, Limits: server.Limits{LayerRows: cfg.layerRows, LayerBytes: int64(cfg.layerGiB) << 30, LayerAge: cfg.layerAge}}
 	if cfg.oidc != nil {
 		if scfg.Identity, err = oidc.New(*cfg.oidc); err != nil {
 			return err
@@ -87,6 +89,17 @@ func run(log *slog.Logger, getenv func(string) string, limit func()) error {
 	}
 	if cfg.pprof != "" {
 		if err := group.Go("pprof", func(ctx context.Context) { servePprof(ctx, log, cfg.pprof) }); err != nil {
+			return err
+		}
+	}
+	if cfg.metrics != "" {
+		ln, err := net.Listen("tcp", cfg.metrics)
+		if err != nil {
+			return fmt.Errorf("MOTTE_METRICS: %w", err)
+		}
+		mux := http.NewServeMux()
+		mux.Handle("GET /metrics", srv.Metrics())
+		if err := group.Go("metrics", func(ctx context.Context) { serveApart(ctx, log, "metrics", ln, mux) }); err != nil {
 			return err
 		}
 	}

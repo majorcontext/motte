@@ -243,3 +243,13 @@ run "refuses_a_secret_setting" {
 
   expect_failures = [var.environment]
 }
+
+run "refuses_a_listener_of_its_own" {
+  command = plan
+
+  variables {
+    environment = { MOTTE_METRICS = ":9090" }
+  }
+
+  expect_failures = [var.environment]
+}

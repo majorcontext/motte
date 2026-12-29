@@ -49,6 +49,8 @@ type Config struct {
 	Logger     *slog.Logger
 	// Now is the clock of grant expiry and the root commit. It defaults to time.Now.
 	Now func() time.Time
+	// MetricsApart leaves GET /metrics out of Handler, for a caller that serves Metrics on another listener.
+	MetricsApart bool
 	// Events tunes the delivery and the retention of ref events. Zero values take the defaults.
 	Events EventsConfig
 	// Lands tunes the batched land. Zero values take the defaults.
@@ -280,7 +282,9 @@ func New(cfg Config) *Server {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	s.open("GET /metrics", promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{}).ServeHTTP)
+	if !cfg.MetricsApart {
+		s.open("GET /metrics", s.Metrics().ServeHTTP)
+	}
 	return s
 }
 
@@ -339,6 +343,11 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// Metrics returns the handler that serves the metrics to Prometheus.
+func (s *Server) Metrics() http.Handler {
+	return promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{})
 }
 
 // Registry returns the metrics that /metrics serves, so an exporter can read the same values.
