@@ -16,7 +16,9 @@ type roller struct {
 	kubectl func(ctx context.Context, args ...string) ([]byte, error)
 	ns      string
 	limit   time.Duration
-	out     io.Writer
+	// node is the only one that the run may move, or nothing for every node.
+	node string
+	out  io.Writer
 
 	now   func() time.Time
 	sleep func(context.Context, time.Duration) error
@@ -90,7 +92,8 @@ func (r *roller) label(ctx context.Context, n *node, value string) error {
 	return err
 }
 
-// run returns nil when every node is done, or when the limit passed and no node is in the middle of a move.
+// run returns nil when every node is done, or when the limit passed and no node is in the middle of a move. With a named node
+// it returns nil only when that node is done.
 func (r *roller) run(ctx context.Context) error {
 	until := r.now().Add(r.limit)
 	var failing time.Time
@@ -126,6 +129,12 @@ func (r *roller) step(ctx context.Context, until time.Time) (finished bool, err 
 		return false, err
 	}
 	nodes := c.inOrder()
+	if r.node != "" {
+		if nodes, err = r.only(ctx, c, nodes); err != nil {
+			return false, err
+		}
+		c.missing = 0
+	}
 	var open, waiting []*node
 	for _, n := range nodes {
 		switch s := n.state(r.now(), r.hold); {
@@ -153,6 +162,8 @@ func (r *roller) step(ctx context.Context, until time.Time) (finished bool, err 
 	case len(left) == 0 && c.missing <= 0:
 		fmt.Fprintf(r.out, "all %d nodes are done\n", len(nodes))
 		return true, nil
+	case !r.now().Before(until) && r.node != "":
+		return false, &stopError{"STOP: node " + r.node + " was not moved before the time limit."}
 	case !r.now().Before(until):
 		if c.missing > 0 {
 			fmt.Fprintf(r.out, "%d plugin pods are not there yet\n", c.missing)
@@ -169,6 +180,9 @@ func (r *roller) step(ctx context.Context, until time.Time) (finished bool, err 
 			return false, err
 		}
 		if why != "" {
+			if r.node != "" {
+				return false, &stopError{"STOP: node " + n.name + " cannot move now: " + why}
+			}
 			r.say(n.name, "not started: %s", why)
 			continue
 		}
@@ -186,6 +200,26 @@ func (r *roller) step(ctx context.Context, until time.Time) (finished bool, err 
 		return false, r.finish(ctx, n)
 	}
 	return false, nil
+}
+
+// only returns the named node alone. It stops the run when the node is unknown, or when it is not done and another node needs
+// the run for all nodes or a person first.
+func (r *roller) only(ctx context.Context, c *cluster, nodes []*node) ([]*node, error) {
+	i := slices.IndexFunc(nodes, func(n *node) bool { return n.name == r.node })
+	if i < 0 {
+		return nil, &stopError{"STOP: the cluster has no node " + r.node + " with a plugin pod."}
+	}
+	if c.stale || nodes[i].state(r.now(), r.hold) != done {
+		for _, n := range slices.Delete(slices.Clone(nodes), i, i+1) {
+			switch n.state(r.now(), r.hold) {
+			case moving, ending:
+				return nil, &stopError{"STOP: node " + n.name + " is in the middle of a move. Finish that one first."}
+			case changed:
+				return nil, r.changed(ctx, n)
+			}
+		}
+	}
+	return nodes[i : i+1], nil
 }
 
 // still returns the node as it is now when what the checks of its move found is still true, and nil otherwise. The checks can

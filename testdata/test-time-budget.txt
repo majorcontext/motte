@@ -260,5 +260,5 @@ count e2e/linux servers 28
 # The test of a FUSE server that ends under its mount adds one server, the control plane, and three processes: the holder of the node namespace and two plugins.
 # The tests of the plugin pods count each container, each run of a probe and each command in the node. A compat run counted 256. Of two pods that start together the loser starts again until it stands by, so the count differs between runs; the limit leaves room for 44 more.
 count e2e/linux processes 340
-# The tests on the DaemonSet controller start etcd, the API server, the controller and openssl once, and one kubectl for each read and each label, and run the block that a stop prints, in each state that it must refuse too: 560 processes. Two programs at once read a few times more or less.
-count cmd/motte-vfsd-roll processes 590
+# The tests on the DaemonSet controller start etcd, the API server, the controller and openssl once, and one kubectl for each read and each label, and run the block that a stop prints, in each state that it must refuse too: 575 processes, of which 15 are the runs for one named node. Two programs at once read a few times more or less.
+count cmd/motte-vfsd-roll processes 605

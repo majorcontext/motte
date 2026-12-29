@@ -9,6 +9,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -22,14 +23,23 @@ import (
 func main() {
 	ns := flag.String("namespace", "", "namespace of the plugin")
 	limit := flag.Duration("limit", 0, "time after which the run starts no new node")
+	node := ""
+	flag.Func("node", "move only this node, and fail when it cannot move now", func(name string) error {
+		if name == "" {
+			return errors.New("the name is empty, which would move every node")
+		}
+		node = name
+		return nil
+	})
 	flag.Parse()
 	if *ns == "" || *limit <= 0 || flag.NArg() > 0 {
-		fmt.Fprintln(os.Stderr, "usage: motte-vfsd-roll -namespace NAMESPACE -limit DURATION")
+		fmt.Fprintln(os.Stderr, "usage: motte-vfsd-roll -namespace NAMESPACE -limit DURATION [-node NAME]")
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	r := newRoller(kubectl, *ns, *limit, os.Stdout)
+	r.node = node
 	if err := r.run(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
