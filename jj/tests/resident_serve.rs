@@ -19,7 +19,7 @@ use motte_jj::resident::{
 fn quiet(request: &Request, sock: &std::path::Path) -> Result<Handled, Fallback> {
     let null = std::fs::File::open("/dev/null").unwrap();
     let fd = null.as_raw_fd();
-    exchange_with(sock, request, [fd, fd, fd])
+    exchange_with(sock, request, [fd, fd, fd], Duration::from_secs(2))
 }
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());

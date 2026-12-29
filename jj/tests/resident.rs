@@ -19,6 +19,7 @@ fn through_server(f: &Fixture, ws: &Workspace, args: &[&str], extra: &[(&str, &s
         ("MOTTE_JJ_SERVER", "eager"),
         ("MOTTE_JJ_SERVER_DIR", dir.to_str().unwrap()),
         ("MOTTE_JJ_SERVER_IDLE_SECS", "30"),
+        ("MOTTE_JJ_SERVER_ANSWER_MS", "2000"),
     ];
     env.extend_from_slice(extra);
     let mut cmd = f.command(&ws.mount, args, &env);

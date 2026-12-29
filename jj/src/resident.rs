@@ -19,7 +19,8 @@ pub const SERVER_ARG: &str = "--motte-jj-server";
 const SWITCH: &str = "MOTTE_JJ_SERVER";
 const DIR_VAR: &str = "MOTTE_JJ_SERVER_DIR";
 const IDLE_VAR: &str = "MOTTE_JJ_SERVER_IDLE_SECS";
-const HANDSHAKE: Duration = Duration::from_millis(20);
+const ANSWER_VAR: &str = "MOTTE_JJ_SERVER_ANSWER_MS";
+const ANSWER_DEFAULT: Duration = Duration::from_millis(20);
 const SERVER_WAIT: Duration = Duration::from_secs(1);
 const SEEN_WINDOW: Duration = Duration::from_secs(60);
 const READY_WAIT_MS: i32 = 5000;
@@ -421,15 +422,20 @@ fn left(deadline: Instant) -> Duration {
 }
 
 pub fn exchange(sock: &Path, request: &Request) -> Result<Handled, Fallback> {
-    exchange_with(sock, request, [0, 1, 2])
+    let wait = std::env::var(ANSWER_VAR)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(ANSWER_DEFAULT, Duration::from_millis);
+    exchange_with(sock, request, [0, 1, 2], wait)
 }
 
 pub fn exchange_with(
     sock: &Path,
     request: &Request,
     stdio: [RawFd; 3],
+    wait: Duration,
 ) -> Result<Handled, Fallback> {
-    let deadline = Instant::now() + HANDSHAKE;
+    let deadline = Instant::now() + wait;
     let conn = connect_within(sock)?;
     let declined = |_: std::io::Error| Fallback::Declined;
     let mut line = serde_json::to_vec(request).map_err(|e| declined(e.into()))?;
