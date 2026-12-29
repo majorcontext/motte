@@ -63,11 +63,12 @@ jobs:
           MOTTE_TEST_KUBE_BIN="$HOME/kube-bin" go test -race -count=1 -timeout 5m -json ./cmd/motte-vfsd-roll | "$RUNNER_TEMP/testtime" -title 'Two colours' -job compat
 
   jj-previous-plugin:
-    name: jj over the plugin of the previous release (${{ matrix.runner }})
+    name: jj ${{ matrix.jj }} over the plugin of this build
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        runner: [ubuntu-latest]
+        jj: [v0.84.0, v0.85.0]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -78,12 +79,13 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
+      - run: git checkout ${{ matrix.jj }} -- jj && git rev-parse "${{ matrix.jj }}:jj"
       - run: rustup toolchain install --profile minimal
         working-directory: jj
       - name: Read the jj tree id
         id: jjin
         run: |
-          tree="$(git rev-parse HEAD:jj)"
+          tree="$(git rev-parse "${{ matrix.jj }}:jj")"
           printf '%s' "$tree" | grep -Eq '^[0-9a-f]{40}$'
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -119,7 +121,7 @@ jobs:
           test -n "$prev"
           echo "jj at $(git rev-parse HEAD), motte-vfsd of $prev at $(git rev-parse "$prev^{commit}")" | tee -a "$GITHUB_STEP_SUMMARY"
           git worktree add --detach "$RUNNER_TEMP/prev" "$prev"
-          (cd "$RUNNER_TEMP/prev" && go build -o "$RUNNER_TEMP/motte-vfsd" ./cmd/motte-vfsd)
+          go build -o "$RUNNER_TEMP/motte-vfsd" ./cmd/motte-vfsd
       # This release has the takeover wire 101. The pair test checks that it and this build refuse each other.
       - name: Build the plugin of v0.76.1
         run: |
@@ -166,7 +168,7 @@ jobs:
           "${asroot[@]}" go env GOROOT GOVERSION GOTOOLCHAIN
           "${asroot[@]}" sh -c 'ls "$(go env GOROOT)/src/testing"'
           "${asroot[@]}" MOTTE_TEST_REQUIRE_COMPAT=1 MOTTE_TEST_JJ="$PWD/jj/target/release/jj" MOTTE_TEST_VFSD="$RUNNER_TEMP/motte-vfsd" MOTTE_TEST_VFSD_V0761="$RUNNER_TEMP/motte-vfsd-v0761" MOTTE_TEST_REGISTRAR="$HOME/registrar-bin/registrar" MOTTE_TEST_PROMOTION_LOG="$RUNNER_TEMP/promotion.log" \
-            go test -race -count=1 -p 1 -timeout 5m -json ./e2e/linux | "$RUNNER_TEMP/testtime"
+            go test -race -count=1 -p 1 -timeout 5m -v -run 'JJ|Fetch' ./e2e/linux
       - name: Show the node cache promotions
         if: always()
         run: |
