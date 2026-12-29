@@ -117,7 +117,14 @@ func (s *Store) AcquireLandLease(ctx context.Context, repo, ref, owner string, n
 }
 
 func (s *Store) ReleaseLandLease(ctx context.Context, repo, ref, owner string) error {
-	if _, err := s.Pool.Exec(ctx, `UPDATE land_leases SET lease_until = 'epoch' WHERE repo = $1 AND ref = $2 AND owner = $3`, repo, ref, owner); err != nil {
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE land_leases SET lease_until = 'epoch' WHERE repo = $1 AND ref = $2 AND owner = $3`, repo, ref, owner); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE land_queue SET state = 'pending' WHERE repo = $1 AND ref = $2 AND state = 'claimed' AND owner = $3`, repo, ref, owner)
+		return err
+	})
+	if err != nil {
 		return fmt.Errorf("postgres: release land lease: %w", err)
 	}
 	return nil
@@ -130,16 +137,20 @@ func (s *Store) ClaimLands(ctx context.Context, repo, ref, owner string, now tim
 			WITH lease AS (SELECT 1 FROM land_leases WHERE repo = $1 AND ref = $2 AND owner = $3 AND lease_until > $4 FOR SHARE),
 			picked AS (
 				SELECT id FROM land_queue WHERE repo = $1 AND ref = $2 AND state <> 'done' AND EXISTS (SELECT 1 FROM lease)
-				ORDER BY seq LIMIT $5)
-			UPDATE land_queue q SET state = 'claimed', owner = $3 FROM picked WHERE q.repo = $1 AND q.id = picked.id AND q.state <> 'done'
-			RETURNING q.id, q.seq, q.base, q.head, q.kind, q.expect_tree, q.actor`, repo, ref, owner, now, limit)
+				ORDER BY seq LIMIT (
+					SELECT CASE WHEN f.interrupted + CASE WHEN f.state = 'claimed' AND f.owner <> $3 THEN 1 ELSE 0 END >= $6 THEN least($5::bigint, 1) ELSE $5 END
+					FROM land_queue f WHERE f.repo = $1 AND f.ref = $2 AND f.state <> 'done' ORDER BY f.seq LIMIT 1))
+			UPDATE land_queue q SET state = 'claimed', owner = $3,
+				interrupted = q.interrupted + CASE WHEN q.state = 'claimed' AND q.owner <> $3 THEN 1 ELSE 0 END
+			FROM picked WHERE q.repo = $1 AND q.id = picked.id AND q.state <> 'done'
+			RETURNING q.id, q.seq, q.base, q.head, q.kind, q.expect_tree, q.actor, q.interrupted`, repo, ref, owner, now, limit, meta.LandAlone)
 		if err != nil {
 			return err
 		}
 		out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (meta.LandItem, error) {
 			it := meta.LandItem{LandRequest: meta.LandRequest{Repo: repo, Ref: ref}, State: meta.LandStateClaimed}
 			var actor string
-			err := r.Scan(&it.ID, &it.Seq, &it.Base, &it.Head, &it.Kind, &it.ExpectTree, &actor)
+			err := r.Scan(&it.ID, &it.Seq, &it.Base, &it.Head, &it.Kind, &it.ExpectTree, &actor, &it.Interrupted)
 			it.Actor = meta.DecodeActor(actor)
 			return it, err
 		})

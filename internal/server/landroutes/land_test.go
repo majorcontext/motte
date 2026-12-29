@@ -19,6 +19,7 @@ import (
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/server"
 	"go.majorcontext.com/motte/meta"
+	"go.majorcontext.com/tools/testcount"
 )
 
 const signature = "gpgsig -----BEGIN SIGNATURE-----\n sig\n -----END SIGNATURE-----\n"
@@ -568,6 +569,101 @@ func TestLandLeaderTakesTheLeaseAtTheEndOfAnotherOwnersLease(t *testing.T) {
 		clk.Advance(100 * time.Millisecond).MustWait(ctx)
 		if err := <-done; err != nil {
 			t.Fatalf("land after the end of the other lease: %v", err)
+		}
+	})
+}
+
+// stuckMeta holds each ref move of a land until its context ends, before the store makes the move, or after it when
+// late is set.
+type stuckMeta struct {
+	meta.Store
+	late   bool
+	moving chan struct{}
+}
+
+func (m stuckMeta) LandRef(ctx context.Context, move meta.LandMove, owner string, now time.Time) (meta.Ref, error) {
+	if m.late {
+		if _, err := m.Store.LandRef(ctx, move, owner, now); err != nil {
+			return meta.Ref{}, err
+		}
+	}
+	m.moving <- struct{}{}
+	<-ctx.Done()
+	return meta.Ref{}, ctx.Err()
+}
+
+func TestALandWhoseLeadersStopLandsOnce(t *testing.T) {
+	eachBackend(t, func(t *testing.T, l *landEnv) {
+		var o objSet
+		first := o.commit(map[string]string{"t": "1"}, "", "t", l.root)
+		x := o.commit(map[string]string{"x": "1"}, "", "x", l.root)
+		o.upload(t, l.env, l.repo)
+		if _, err := l.merge.SwapRef(t.Context(), "main", l.tip("main").Generation, first); err != nil {
+			t.Fatal(err)
+		}
+		r := meta.LandRequest{ID: "land-first-aa", Repo: l.repo, Ref: "main", Base: l.root, Head: x, Kind: meta.WriterMerge}
+		if _, err := l.Meta.EnqueueLand(t.Context(), r, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		var moved api.Ref
+		for i := range 4 {
+			store := stuckMeta{l.Meta, i == 3, make(chan struct{}, 1)}
+			testcount.Add(t, testcount.Servers)
+			replica := server.New(server.Config{Meta: store, Bucket: l.Bucket, Verifier: l.Verifier, Events: server.EventsConfig{Instance: fmt.Sprint("stopped-", i)}, Lands: server.LandsConfig{Lease: time.Hour}})
+			ctx, cancel := context.WithCancel(t.Context())
+			ran := make(chan struct{})
+			go func() {
+				defer close(ran)
+				_ = replica.Run(ctx)
+			}()
+			<-store.moving
+			replica.Close()
+			cancel()
+			<-ran
+			if i == 2 {
+				moved = l.tip("main")
+			}
+		}
+		after := l.tip("main")
+		got, err := l.merge.Land(t.Context(), l.repo, api.LandRequest{ID: r.ID, Ref: "main", Base: l.root, Head: x})
+		if err != nil || moved.Commit != first || got.Tip != after.Commit || l.tip("main") != after || !slices.Equal(l.files(after.Commit), []string{"t", "x"}) {
+			t.Errorf("land = %+v, %v; main was %s before its move, %+v after it and is %+v", got, err, moved.Commit, after, l.tip("main"))
+		}
+	})
+}
+
+func TestALandThatThreeLeadersLostFailsAndTheNextOneLands(t *testing.T) {
+	eachBackend(t, func(t *testing.T, l *landEnv) {
+		var o objSet
+		x := o.commit(map[string]string{"x": "1"}, "", "x", l.root)
+		y := o.commit(map[string]string{"y": "1"}, "", "y", l.root)
+		o.upload(t, l.env, l.repo)
+		ctx, now := context.Background(), time.Now().Add(-time.Hour)
+		for _, r := range []meta.LandRequest{{ID: "land-first-aa", Head: x}, {ID: "land-second-bb", Head: y}} {
+			r.Repo, r.Ref, r.Base, r.Kind = l.repo, "main", l.root, meta.WriterMerge
+			if _, err := l.Meta.EnqueueLand(ctx, r, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i, limit := range []int{10, 10, 1} {
+			owner, at := fmt.Sprint("replica-dead-", i), now.Add(time.Duration(i)*time.Minute)
+			if _, err := l.Meta.AcquireLandLease(ctx, l.repo, "main", owner, at, at.Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := l.Meta.ClaimLands(ctx, l.repo, "main", owner, at, limit); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := l.merge.Land(ctx, l.repo, api.LandRequest{ID: "land-second-bb", Ref: "main", Base: l.root, Head: y}); err != nil {
+			t.Fatalf("the land behind: %v", err)
+		}
+		_, err := l.merge.Land(ctx, l.repo, api.LandRequest{ID: "land-first-aa", Ref: "main", Base: l.root, Head: x})
+		var ce *client.Error
+		if !errors.As(err, &ce) || ce.Code != api.CodeInternal {
+			t.Errorf("the land that three leaders lost = %v, want the code %s", err, api.CodeInternal)
+		}
+		if got := l.files(l.tip("main").Commit); !slices.Equal(got, []string{"y"}) {
+			t.Errorf("files = %v, want only the change of the land behind", got)
 		}
 	})
 }

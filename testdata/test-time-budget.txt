@@ -112,8 +112,9 @@ count internal/server processes 16
 # The land and position tests have a package of their own, with the counts that they had in internal/server, so that their time does not count against it.
 # Most start one server on SQLite and one on PostgreSQL. Fifteen share one server of each backend, each in a repository of its own.
 # The split adds one shared server of each backend (2 servers, 1 schema), which the tests that stay in internal/server share too, and the process of a PostgreSQL cluster.
-count internal/server/landroutes servers 52
-count internal/server/landroutes schemas 26
+# The tests of lost claims and of leaders that stop run on both backends, and the second one starts four replicas on each: 12 servers, 2 schemas.
+count internal/server/landroutes servers 64
+count internal/server/landroutes schemas 28
 count internal/server/landroutes processes 1
 # The git interop tests have a package of their own, with the counts that they had in internal/server and one more process for its PostgreSQL cluster.
 # TestGitOnNativeLayers runs 5 git cases on a SQLite server that writes native layers: 5 servers and 47 git processes.

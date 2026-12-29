@@ -103,6 +103,18 @@ func LeaseLost(ctx context.Context, p Probe, id string, partition int) error {
 	return meta.ErrLeaseHeld
 }
 
+// FreeLandLease and QueueClaimedLands are the two writes of ReleaseLandLease with the arguments repo, ref and owner. The
+// condition on done lets SQLite use the index of the open lands.
+const (
+	FreeLandLease     = `UPDATE land_leases SET lease_until = 0 WHERE repo = ?1 AND ref = ?2 AND owner = ?3`
+	QueueClaimedLands = `UPDATE land_queue SET state = 'pending' WHERE repo = ?1 AND ref = ?2 AND state <> 'done' AND state = 'claimed' AND owner = ?3`
+)
+
+// ClaimLimit is the limit of ClaimLands with the arguments repo, ref, owner, now, limit and meta.LandAlone: 1 when the
+// oldest item was lost too often. It is not NULL for an empty queue, because SQLite refuses such a limit.
+const ClaimLimit = `(SELECT coalesce((SELECT CASE WHEN f.interrupted + (f.state = 'claimed' AND f.owner <> ?3) >= ?6 THEN min(?5, 1) ELSE ?5 END
+	FROM land_queue f WHERE f.repo = ?1 AND f.ref = ?2 AND f.state <> 'done' ORDER BY f.seq LIMIT 1), 0))`
+
 // LandLeaseLost returns meta.ErrLeaseHeld when owner no longer holds the land lease of the ref, and nil when it does,
 // so the write lost on its own condition.
 func LandLeaseLost(ctx context.Context, p Probe, repo, ref, owner string, now time.Time) error {

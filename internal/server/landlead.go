@@ -24,9 +24,13 @@ const (
 	landSlack      = 16 << 20
 	historyRows    = 1000
 	// maxHistoryBytes is the most bytes of paths that a batch keeps from the land log.
-	maxHistoryBytes     = 32 << 20
-	landAttempts        = 8
-	landFailures        = 3
+	maxHistoryBytes = 32 << 20
+	landAttempts    = 8
+	landFailures    = 3
+	// landInterrupts is the lost claims after which a land fails.
+	landInterrupts = meta.LandAlone + 1
+	// landLeaveWait is the longest that a leader that ends takes to give back its lease and its lands.
+	landLeaveWait       = 2 * time.Second
 	landResultRetention = 30 * 24 * time.Hour
 	// landWarmers bounds the lands that read their objects while they wait.
 	landWarmers = 8
@@ -78,6 +82,17 @@ func (s *Server) dropLead(key meta.LandKey, l *leader) {
 	}
 }
 
+// leaveLead gives back the lease and the lands of a leader that ends, so that the next leader waits for no lease and
+// counts no lost claim, and unregisters l.
+func (s *Server) leaveLead(ctx context.Context, key meta.LandKey, l *leader, owner string) {
+	ctx, cancel := clock.WithTimeout(context.WithoutCancel(ctx), s.events.Clock, landLeaveWait)
+	defer cancel()
+	if err := s.index.ReleaseLandLease(ctx, key.Repo, key.Ref, owner); err != nil {
+		s.logger.WarnContext(ctx, "land lease not given back", "error", logSafe(err))
+	}
+	s.dropLead(key, l)
+}
+
 // stopLead unregisters l unless a kick came in since the last claim.
 func (s *Server) stopLead(key meta.LandKey, l *leader) bool {
 	s.hub.mu.Lock()
@@ -116,7 +131,7 @@ func (s *Server) lead(ctx context.Context, key meta.LandKey, l *leader) {
 			if ctx.Err() == nil {
 				s.logger.ErrorContext(ctx, "land claim failed", "error", logSafe(err))
 			}
-			s.dropLead(key, l)
+			s.leaveLead(ctx, key, l, owner)
 			return
 		}
 		if len(items) == 0 {
@@ -133,20 +148,29 @@ func (s *Server) lead(ctx context.Context, key meta.LandKey, l *leader) {
 			continue
 		}
 		idle = 0
+		if items[0].Interrupted >= landInterrupts {
+			s.logger.ErrorContext(ctx, "land interrupted too often", "land", items[0].ID, "interrupted", items[0].Interrupted)
+			if !s.failLands(ctx, key, owner, items[:1]) {
+				s.idleLead(ctx, l)
+			}
+			continue
+		}
 		err = s.landBatch(ctx, key, owner, items)
 		if err != nil && ctx.Err() != nil {
-			s.dropLead(key, l)
+			s.leaveLead(ctx, key, l, owner)
 			return
 		}
 		switch {
 		case errors.Is(err, errLeaseLost):
-			s.dropLead(key, l)
+			s.leaveLead(ctx, key, l, owner)
 			return
 		case errors.Is(err, store.ErrBusy):
 			s.logger.WarnContext(ctx, "land batch waits for a busy manifest", "error", logSafe(err))
 			s.idleLead(ctx, l)
 		case err != nil && fails+1 >= landFailures:
-			s.failLands(ctx, key, owner, items)
+			if !s.failLands(ctx, key, owner, items) {
+				s.idleLead(ctx, l)
+			}
 			fails = 0
 		case err != nil:
 			fails++
@@ -185,7 +209,7 @@ func (s *Server) waitLease(ctx context.Context, l *leader, d time.Duration) bool
 	return true
 }
 
-// claimLands takes the lease and claims the items. When another owner holds the lease it returns ErrLeaseHeld and the
+// claimLands takes the lease and claims a batch. When another owner holds the lease it returns ErrLeaseHeld and the
 // end of that lease.
 func (s *Server) claimLands(ctx context.Context, key meta.LandKey, owner string, now time.Time) ([]meta.LandItem, time.Time, error) {
 	until, err := s.index.AcquireLandLease(ctx, key.Repo, key.Ref, owner, now, now.Add(s.lands.Lease))
@@ -222,7 +246,7 @@ func (s *Server) holdLease(ctx context.Context, key meta.LandKey, owner string) 
 	return ctx, func() { cancel(context.Canceled); <-done }
 }
 
-func (s *Server) failLands(ctx context.Context, key meta.LandKey, owner string, items []meta.LandItem) {
+func (s *Server) failLands(ctx context.Context, key meta.LandKey, owner string, items []meta.LandItem) bool {
 	out := mustJSON(landOutcome{Code: api.CodeInternal, Message: "the land failed: ask again with a new id"})
 	done := make([]meta.LandDone, len(items))
 	for i, it := range items {
@@ -230,11 +254,12 @@ func (s *Server) failLands(ctx context.Context, key meta.LandKey, owner string, 
 	}
 	if err := s.index.FinishLands(ctx, key.Repo, key.Ref, owner, s.events.Clock.Now(), done); err != nil {
 		s.logger.ErrorContext(ctx, "land failure not recorded", "error", logSafe(err))
-		return
+		return false
 	}
 	for _, it := range items {
 		s.tellLand(landWaiter{key.Repo, it.ID}, landOutcome{Code: api.CodeInternal, Message: "the land failed: ask again with a new id", seq: it.Seq})
 	}
+	return true
 }
 
 func (r *reservation) growLand(retained int64) error {

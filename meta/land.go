@@ -41,10 +41,16 @@ type LandItem struct {
 	State      LandState
 	Result     string
 	Generation int64
+	// Interrupted counts the owners that claimed the item and lost it before they ended it. Only ClaimLands sets it.
+	Interrupted int
 	// Acked marks a done item whose caller acknowledged the result. The result is gone, and the row stays as a tombstone
 	// until PruneLands, so the id is never queued again.
 	Acked bool
 }
+
+// LandAlone is the lost claims after which an item is claimed with no other, so that the items behind it do not count
+// the next loss.
+const LandAlone = 2
 
 // LandKey names a ref that has queued lands.
 type LandKey struct{ Repo, Ref string }
@@ -99,10 +105,13 @@ type LandStore interface {
 	// it, and returns until. It returns ErrLeaseHeld otherwise, with the end of the lease of the other owner, so a
 	// caller can wait for the rest of it.
 	AcquireLandLease(ctx context.Context, repo, ref, owner string, now, until time.Time) (time.Time, error)
-	// ReleaseLandLease ends the lease of owner at once. A lease of another owner stays.
+	// ReleaseLandLease ends the lease of owner at once, and queues again the items that owner claimed and did not end,
+	// so the next claim does not count them as lost. A lease and the items of another owner stay.
 	ReleaseLandLease(ctx context.Context, repo, ref, owner string) error
 	// ClaimLands marks as claimed by owner, and returns, the oldest items of a ref that are not done, at most limit,
-	// while owner holds the lease at now. An item that an earlier owner claimed and did not end comes again. ErrLeaseHeld.
+	// while owner holds the lease at now. An item that an earlier owner claimed and did not end comes again,
+	// with one more in Interrupted. When that makes LandAlone for the oldest item, the claim takes only this item.
+	// ErrLeaseHeld.
 	ClaimLands(ctx context.Context, repo, ref, owner string, now time.Time, limit int) ([]LandItem, error)
 	// LandRef moves the ref of m from m.Old to m.New, appends the log rows and one event, and ends the items of
 	// m.Results, in one unit. It applies only while the ref is at m.Old and owner holds the lease at now. ErrLeaseHeld

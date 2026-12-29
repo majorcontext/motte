@@ -1,0 +1,1 @@
+ALTER TABLE land_queue ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0;

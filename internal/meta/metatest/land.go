@@ -150,6 +150,7 @@ func landLeaseExclusive(t *testing.T, s meta.Store) {
 }
 
 func landCrashRecovery(t *testing.T, s meta.Store) {
+	seedLandRef(t, s)
 	for _, id := range []string{"a", "b", "c"} {
 		enqueue(t, s, id)
 	}
@@ -171,6 +172,39 @@ func landCrashRecovery(t *testing.T, s meta.Store) {
 	}
 	if it, err := s.LandItem(ctx, repoText, "a"); err != nil || it.State != meta.LandStateDone || it.Result != "r" {
 		t.Errorf("a = %+v, %v, want it done with its result", it, err)
+	}
+	at := later
+	for _, c := range []struct {
+		owner string
+		clean bool
+		want  []int
+	}{{"o2", false, []int{1, 0}}, {"o3", true, []int{2}}, {"o4", false, []int{2}}, {"o5", false, []int{3}}} {
+		if c.owner != "o2" {
+			at = at.Add(lease)
+			ok(t, acquire(s, repoText, landRef, c.owner, at, at.Add(lease)))
+		}
+		items, err := s.ClaimLands(ctx, repoText, landRef, c.owner, at, 10)
+		ok(t, err)
+		var got []int
+		for _, it := range items {
+			got = append(got, it.Interrupted)
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("a claim by %s counts the lost claims %v, want %v", c.owner, got, c.want)
+		}
+		if c.clean {
+			ok(t, s.ReleaseLandLease(ctx, repoText, landRef, c.owner))
+			_, err := s.LandRef(ctx, landMove(commitA, commitB, "b"), c.owner, at)
+			is(t, err, meta.ErrLeaseHeld)
+		}
+	}
+	ok(t, s.FinishLands(ctx, repoText, landRef, "o5", at, []meta.LandDone{{ID: "b", Result: "x"}}))
+	at = at.Add(lease)
+	ok(t, acquire(s, repoText, landRef, "o6", at, at.Add(lease)))
+	items, err = s.ClaimLands(ctx, repoText, landRef, "o6", at, 10)
+	ok(t, err)
+	if len(items) != 1 || items[0].ID != "c" || items[0].Interrupted != 1 {
+		t.Errorf("the item behind = %+v, want c with the one claim that o2 lost", items)
 	}
 }
 

@@ -164,16 +164,16 @@ func (s *Store) AcquireLandLease(ctx context.Context, repo, ref, owner string, n
 }
 
 func (s *Store) ReleaseLandLease(ctx context.Context, repo, ref, owner string) error {
-	_, err := s.write(ctx, "release land lease", Q(`UPDATE land_leases SET lease_until = 0 WHERE repo = ? AND ref = ? AND owner = ?`, repo, ref, owner))
+	_, err := s.write(ctx, "release land lease", Q(sqlcore.FreeLandLease, repo, ref, owner), Q(sqlcore.QueueClaimedLands, repo, ref, owner))
 	return err
 }
 
 func (s *Store) ClaimLands(ctx context.Context, repo, ref, owner string, now time.Time, limit int) ([]meta.LandItem, error) {
 	res, err := s.write(ctx, "claim lands", Q(`
-		UPDATE land_queue SET state = 'claimed', owner = ?3
+		UPDATE land_queue SET state = 'claimed', owner = ?3, interrupted = interrupted + (state = 'claimed' AND owner <> ?3)
 		WHERE repo = ?1 AND `+sqlcore.LeaseHeld+` AND `+sqlcore.NotDeleted("?1")+` AND id IN (
-			SELECT id FROM land_queue WHERE repo = ?1 AND ref = ?2 AND state <> 'done' ORDER BY seq LIMIT ?5)
-		RETURNING id, seq, base, head, kind, expect_tree, actor`, repo, ref, owner, now.UnixMicro(), limit))
+			SELECT id FROM land_queue WHERE repo = ?1 AND ref = ?2 AND state <> 'done' ORDER BY seq LIMIT `+sqlcore.ClaimLimit+`)
+		RETURNING id, seq, base, head, kind, expect_tree, actor, interrupted`, repo, ref, owner, now.UnixMicro(), limit, meta.LandAlone))
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +181,7 @@ func (s *Store) ClaimLands(ctx context.Context, repo, ref, owner string, now tim
 	for _, row := range res[0].Rows {
 		it := meta.LandItem{LandRequest: meta.LandRequest{Repo: repo, Ref: ref}, State: meta.LandStateClaimed}
 		var actor string
-		if err := row.Scan(&it.ID, &it.Seq, &it.Base, &it.Head, &it.Kind, &it.ExpectTree, &actor); err != nil {
+		if err := row.Scan(&it.ID, &it.Seq, &it.Base, &it.Head, &it.Kind, &it.ExpectTree, &actor, &it.Interrupted); err != nil {
 			return nil, fmt.Errorf("d1: claim lands: %w", err)
 		}
 		it.Actor = meta.DecodeActor(actor)
