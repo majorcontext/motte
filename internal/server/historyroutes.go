@@ -934,7 +934,7 @@ func (q *histReq) mergeBase(w http.ResponseWriter, c call) error {
 	var req struct {
 		Commits []string `json:"commits"`
 	}
-	if err := decodeBody(w, q.r, smallBodyMax, &req); err != nil {
+	if err := q.s.decodeBody(w, q.r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if len(req.Commits) != 2 {

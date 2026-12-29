@@ -182,7 +182,7 @@ func (s *Server) getHomeMove(w http.ResponseWriter, r *http.Request, _ call) err
 
 func (s *Server) startHomeMove(w http.ResponseWriter, r *http.Request, _ call) error {
 	var req api.StartHomeMove
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	repo, home := repos.Text(r.PathValue("path")), req.Home
@@ -328,7 +328,7 @@ func (s *Server) abandonHomeMove(w http.ResponseWriter, r *http.Request, _ call)
 
 func (s *Server) holdHomeMove(w http.ResponseWriter, r *http.Request, _ call) error {
 	var req api.HoldHomeMove
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if !moveToken.MatchString(req.Token) || req.Seconds < 0 || req.Seconds > maxHold {
@@ -403,7 +403,7 @@ func (p *refsPass) noRepo(err error) error {
 
 func (s *Server) passHomeMove(w http.ResponseWriter, r *http.Request, _ call) error {
 	var req api.PassHomeMove
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	var out api.HomeMovePass
@@ -631,7 +631,7 @@ func (p *refsPass) send(ctx context.Context, m meta.MovedRef) (answered bool, er
 // it finds at the home are the ones of the switch.
 func (s *Server) switchHomeMove(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.SwitchHomeMove
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if !moveToken.MatchString(req.Token) || !validGuards(&req.Guards) {

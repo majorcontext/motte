@@ -68,7 +68,7 @@ func TestASearchThatBuildsItsTreeIndexBehindAQueueKeepsTheMemoryItWaitedFor(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{objects: &contended{raw: raw, tree: tree, blob: blob}, limits: Limits{}.withDefaults(), clock: clock.Real(), logger: slog.Default(), regexes: newOwnerGate(1), memory: newMemoryGate()}
+	s := &Server{objects: &contended{raw: raw, tree: tree, blob: blob}, limits: Limits{}.withDefaults(), clock: clock.Real(), logger: slog.Default(), regexes: newOwnerGate(1), memory: newMemoryGate(), requestReaders: newPlaces(requestReaders)}
 	ask := func(extra, caller string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		body := `{"commit":"` + strings.Repeat("1", 40) + `","pattern":"alpha"` + extra + `}`

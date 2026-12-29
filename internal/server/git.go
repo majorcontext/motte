@@ -342,7 +342,7 @@ func (s *Server) uploadPack(w http.ResponseWriter, r *http.Request, c call) erro
 		return errProtocolV2
 	}
 	fh := &fetchHold{largest: fetchObject, srv: s, ctx: r.Context()}
-	body, release, err := s.gitBody(w, r, fetchBodyMax, func(n int64) int64 { fh.body = n; return fh.cost() })
+	body, release, err := s.receiveFetch(w, r, func(n int64) int64 { fh.body = n; return fh.cost() })
 	if err != nil {
 		return err
 	}

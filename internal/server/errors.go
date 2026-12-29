@@ -172,6 +172,9 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeUnauthorized, "the grant ended before the change, so nothing changed; send it again with a new grant", nil)
 	case errors.As(err, &badRequest):
 		s.writeError(w, api.CodeInvalidBody, badRequest.Error(), nil)
+	case errors.Is(err, errBodyLate):
+		w.Header().Set("Connection", "close")
+		s.writeError(w, api.CodeInvalidBody, "the request body did not arrive in time", nil)
 	case errors.Is(err, errBody):
 		s.writeError(w, api.CodeInvalidBody, "request body is not valid", nil)
 	case errors.As(err, &refConflict):
@@ -234,6 +237,7 @@ var (
 	errHomeNotForward = errors.New("server: a push moves a forward ref back")
 	errForbidden      = errors.New("server: repository forbidden")
 	errBody           = errors.New("server: invalid body")
+	errBodyLate       = errors.New("server: the body did not arrive in time")
 	errUnauthorized   = errors.New("server: grant not accepted")
 	errRefNotGranted  = errors.New("server: ref not in the grant")
 	errWrongScope     = errors.New("server: grant scope refused")

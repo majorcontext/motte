@@ -220,7 +220,7 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 	defer stop()
 	r = r.WithContext(ctx)
 	var req api.SearchRequest
-	err := decodeBody(w, r, smallBodyMax, &req)
+	err := s.decodeBody(w, r, smallBodyMax, &req)
 	mu.Lock()
 	reading = false
 	mu.Unlock()
@@ -266,6 +266,7 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 		return err
 	}
 	if _, err := compileSearch(ctx, sreq); err != nil {
+		leave()
 		if ctx.Err() != nil {
 			s.writeError(w, api.CodeSearchUnavailable, "the search verified no file before its deadline", nil)
 			return nil
@@ -290,6 +291,7 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 			break
 		}
 	}
+	leave()
 	var fail *searchFailure
 	switch {
 	case errors.As(err, &fail):
@@ -306,7 +308,6 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 	case err != nil:
 		return err
 	}
-	leave()
 	s.writeJSON(w, http.StatusOK, out)
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"time"
 
@@ -42,6 +43,9 @@ func (s *Server) putBlob(w http.ResponseWriter, r *http.Request, c call) error {
 	case size > gitpack.MaxLargeObjectBytes:
 		return store.ErrTooLarge
 	}
+	if err := bodyDeadline(w, r, 0); err != nil {
+		return err
+	}
 	leave, err := s.largePuts.enter(r.Context(), callerIn(r.Context()))
 	if err != nil {
 		return err
@@ -53,7 +57,7 @@ func (s *Server) putBlob(w http.ResponseWriter, r *http.Request, c call) error {
 	}
 	defer release()
 	wait := uploadTimeout + time.Duration(size/largePutRate)*time.Second
-	if err := http.NewResponseController(w).SetReadDeadline(s.now().Add(wait)); err != nil {
+	if err := bodyDeadline(w, r, wait); err != nil {
 		return err
 	}
 	if err := s.objects.PutBlob(r.Context(), c.repo, sha, size, bodyReader{http.MaxBytesReader(w, r.Body, size)}); err != nil {
@@ -91,7 +95,7 @@ func (s *Server) getBlob(w http.ResponseWriter, r *http.Request, c call) error {
 }
 
 // bodyReader names every failure to read a request body as the fault of the sender, as readBody does for the other
-// uploads: a body over its length is store.ErrTooLarge, and a short, slow or dropped body is errBody. The store sees
+// uploads: a body over its length is store.ErrTooLarge, a late one is errBodyLate, and a short or dropped one is errBody. The store sees
 // the body only through this reader, so no failure of the body can reach the client as a failure of the store.
 type bodyReader struct{ r io.Reader }
 
@@ -103,6 +107,8 @@ func (b bodyReader) Read(p []byte) (int, error) {
 		return n, err
 	case errors.As(err, &tooLarge):
 		return n, store.ErrTooLarge
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return n, errBodyLate
 	}
 	return n, fmt.Errorf("%w: %w", errBody, err)
 }

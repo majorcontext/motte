@@ -20,7 +20,7 @@ const copyHaves = 256
 // slot of the large fetches when its reservation passes Limits.FetchLarge, as a clone does.
 func (s *Server) sendCopy(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.CopyRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if len(req.Have) > copyHaves {

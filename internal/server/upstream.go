@@ -69,7 +69,7 @@ func (s *Server) setUpstream(w http.ResponseWriter, r *http.Request, c call) err
 		return err
 	}
 	var req api.UpstreamRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if !lowerHex(req.Commit, 40, 40) || req.Replace != "" && !lowerHex(req.Replace, 40, 40) {

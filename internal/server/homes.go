@@ -395,10 +395,10 @@ func (s *Server) fromHome(read handlerFunc, named func(r *http.Request, body []b
 		var body []byte
 		if r.Method == http.MethodPost {
 			var err error
-			if body, err = readBody(w, r, smallBodyMax); err != nil {
+			if body, err = s.requestBody(w, r, smallBodyMax); err != nil {
 				return err
 			}
-			r.Body = io.NopCloser(bytes.NewReader(body))
+			r.Body = storedBody{bytes.NewReader(body)}
 		}
 		err := read(w, r, c)
 		hr, err := s.homeOf(r.Context(), c.repo, err)
@@ -417,7 +417,7 @@ func (s *Server) fromHome(read handlerFunc, named func(r *http.Request, body []b
 			return err
 		}
 		if body != nil {
-			r.Body = io.NopCloser(bytes.NewReader(body))
+			r.Body = storedBody{bytes.NewReader(body)}
 		}
 		return read(w, r, c)
 	}

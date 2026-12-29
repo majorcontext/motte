@@ -106,7 +106,7 @@ func (s *Server) homeActor(w http.ResponseWriter, r *http.Request, _ call) error
 
 func (s *Server) setHomeGuards(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.HomeGuards
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if !repoPath.MatchString(r.PathValue("path")) || !validGuards(&req) {
@@ -126,7 +126,7 @@ func (s *Server) setHomeGuards(w http.ResponseWriter, r *http.Request, c call) e
 
 func (s *Server) acceptHomeRef(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.AcceptHomeRef
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if !repoPath.MatchString(r.PathValue("path")) || !refname.Valid(req.Ref) || !lowerHex(req.From, 40, 40) || req.Gone != (req.To == "") || !req.Gone && !lowerHex(req.To, 40, 40) {

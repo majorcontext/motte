@@ -129,7 +129,7 @@ func validReceiver(raw string) bool {
 
 func (s *Server) createSubscription(w http.ResponseWriter, r *http.Request, _ call) error {
 	var req api.CreateSubscriptionRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if _, err := store.ParseRepo(req.Repo); req.Repo != "" && err != nil || !validReceiver(req.URL) || len(req.Secret) < secretMin || len(req.Secret) > secretMax {
@@ -147,7 +147,7 @@ func (s *Server) createSubscription(w http.ResponseWriter, r *http.Request, _ ca
 // putSubscription creates the subscription name or replaces its receiver. A replace keeps the cursors.
 func (s *Server) putSubscription(w http.ResponseWriter, r *http.Request, _ call) error {
 	var req api.PutSubscriptionRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	name := r.PathValue("name")

@@ -128,7 +128,7 @@ func (s *Server) makeRoom(ctx context.Context, repo, key string, bytes int64) er
 func (s *Server) putLayer(w http.ResponseWriter, r *http.Request, c call) error {
 	key := r.PathValue("key")
 	var req api.PutLayerRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	tree, err := parseSHA(req.Tree)

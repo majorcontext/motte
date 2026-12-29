@@ -1,18 +1,58 @@
 package server
 
 import (
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/store"
 )
 
+// uploadTimeout is the longest that the body of a large upload takes to arrive. Every other body has Limits.BodyTimeout.
 const uploadTimeout = 2 * time.Minute
+
+// storedBody is a request body that the server has read before.
+type storedBody struct{ *bytes.Reader }
+
+func (storedBody) Close() error { return nil }
+
+// bodyDeadline ends the read of the body of r after d, and with zero takes the end away. A body that has ended keeps
+// what it has: net/http then watches the connection, and a deadline there would cancel the request.
+func bodyDeadline(w http.ResponseWriter, r *http.Request, d time.Duration) error {
+	if _, stored := r.Body.(storedBody); stored || r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	var end time.Time
+	if d > 0 {
+		end = time.Now().Add(d)
+	}
+	// A writer without a connection, as an adapter around Handler can give, has nothing to end.
+	if err := http.NewResponseController(w).SetReadDeadline(end); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return r.Context().Err()
+}
+
+// place waits for a place in line to read the body of r, and gives the body d to arrive from then on.
+func place(w http.ResponseWriter, r *http.Request, line *places, d time.Duration) (leave func(), err error) {
+	if err := bodyDeadline(w, r, 0); err != nil {
+		return nil, err
+	}
+	if leave, err = line.enter(r.Context(), callerIn(r.Context())); err != nil {
+		return nil, err
+	}
+	if err := bodyDeadline(w, r, d); err != nil {
+		leave()
+		return nil, err
+	}
+	return leave, nil
+}
 
 // readBody reads the whole body, refusing more than limit bytes with store.ErrTooLarge. A handler reads its body
 // before it reserves memory, so a slow sender holds no reservation.
@@ -32,6 +72,8 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, erro
 	switch {
 	case errors.As(err, &tooLarge):
 		return nil, store.ErrTooLarge
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return nil, errBodyLate
 	case err != nil:
 		return nil, errBody
 	}
@@ -59,6 +101,17 @@ const uploadReaders = 4
 const (
 	smallUpload        = 1 << 20
 	smallUploadReaders = 32
+)
+
+// The other bodies have places of their own, so none of them waits behind an upload or holds up one. A JSON body takes
+// one of requestReaders. A fetch takes one of fetchReaders when its body is compressed, chunked or above smallFetch, and
+// one of smallFetchReaders otherwise. It keeps its place while it waits for memory, for which it can wait long, so it
+// takes none that a JSON body needs.
+const (
+	requestReaders    = 32
+	fetchReaders      = 8
+	smallFetch        = 256 << 10
+	smallFetchReaders = 32
 )
 
 // The reservation of a request is the peak of its live buffers, derived from the code path. B is the body length.
@@ -105,25 +158,42 @@ func (s *Server) receive(w http.ResponseWriter, r *http.Request, limit int64, co
 	return s.receiveEncoded(w, r, limit, cost, false)
 }
 
+// smallBody reports whether the body of r is known to have at most most bytes.
+func smallBody(r *http.Request, most int64, inflate bool) bool {
+	return r.ContentLength >= 0 && r.ContentLength <= most && (!inflate || r.Header.Get("Content-Encoding") == "")
+}
+
 // receiveEncoded is receive that inflates a gzip body when inflate is set. The gzip header is read under the reader
 // slot and the upload deadline, like the rest of the body, and the limit applies to the inflated bytes.
 func (s *Server) receiveEncoded(w http.ResponseWriter, r *http.Request, limit int64, cost func(bodyLen int64) int64, inflate bool) ([]byte, func(), error) {
-	line := s.readers
-	if n := r.ContentLength; n >= 0 && n <= smallUpload && (!inflate || r.Header.Get("Content-Encoding") == "") {
-		line = s.smallReaders
+	if smallBody(r, smallUpload, inflate) {
+		return s.receiveIn(w, r, s.smallReaders, s.limits.BodyTimeout, limit, cost, inflate)
 	}
+	return s.receiveIn(w, r, s.readers, uploadTimeout, limit, cost, inflate)
+}
+
+// receiveFetch reads the body of a fetch.
+func (s *Server) receiveFetch(w http.ResponseWriter, r *http.Request, cost func(bodyLen int64) int64) ([]byte, func(), error) {
+	line := s.fetchReaders
+	if smallBody(r, smallFetch, true) {
+		line = s.smallFetchReaders
+	}
+	return s.receiveIn(w, r, line, s.limits.BodyTimeout, fetchBodyMax, cost, true)
+}
+
+func (s *Server) receiveIn(w http.ResponseWriter, r *http.Request, line *places, d time.Duration, limit int64, cost func(bodyLen int64) int64, inflate bool) ([]byte, func(), error) {
 	start := time.Now()
-	leave, err := line.enter(r.Context(), callerIn(r.Context()))
+	leave, err := place(w, r, line, d)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer leave()
 	store.StatsFrom(r.Context()).AddUploadWait(time.Since(start))
-	if err := http.NewResponseController(w).SetReadDeadline(s.now().Add(uploadTimeout)); err != nil {
-		return nil, nil, err
-	}
 	if inflate && r.Header.Get("Content-Encoding") == "gzip" {
 		zr, err := gzip.NewReader(r.Body)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, nil, errBodyLate
+		}
 		if err != nil {
 			return nil, nil, errBody
 		}
@@ -146,10 +216,24 @@ func decodeJSON(raw []byte, out any) error {
 	return nil
 }
 
-func decodeBody(w http.ResponseWriter, r *http.Request, limit int64, out any) error {
-	raw, err := readBody(w, r, limit)
+// decodeBody reads the JSON body of a request in a place of its line. A body that may be large counts as a large upload.
+func (s *Server) decodeBody(w http.ResponseWriter, r *http.Request, limit int64, out any) error {
+	raw, err := s.requestBody(w, r, limit)
 	if err != nil {
 		return err
 	}
 	return decodeJSON(raw, out)
+}
+
+func (s *Server) requestBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
+	line, d := s.requestReaders, s.limits.BodyTimeout
+	if limit > smallUpload && !smallBody(r, smallUpload, false) {
+		line, d = s.readers, uploadTimeout
+	}
+	leave, err := place(w, r, line, d)
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
+	return readBody(w, r, limit)
 }

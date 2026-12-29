@@ -151,7 +151,10 @@ type Server struct {
 	routes   []routeScopes
 	// readers and smallReaders hold a value for each upload whose body is read or waits for its memory.
 	readers, smallReaders *places
-	memory                *memoryGate
+	// requestReaders holds one for each JSON body that is read. fetchReaders and smallFetchReaders hold one for each
+	// body of a fetch that is read or waits for its reservation.
+	requestReaders, fetchReaders, smallFetchReaders *places
+	memory                                          *memoryGate
 	// largePuts holds a value for each large blob whose body is being read.
 	largePuts *places
 	// largeFetches holds a value for each fetch that passed fetchLarge.
@@ -191,7 +194,7 @@ func New(cfg Config) *Server {
 			s.indexSearch(ctx, repo, ref, gen, tip)
 		}
 	}
-	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites), store.WithNativeConvert(cfg.NativeConvert), store.WithHistoryLimits(limits.History), store.WithOptions(smallOpts)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: newPlaces(uploadReaders), smallReaders: newPlaces(smallUploadReaders), memory: newMemoryGate(), regexes: newOwnerGate(searchRegexes()), largePuts: newPlaces(largePutSlots), largeFetches: newPlaces(limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, history: cfg.History, historyPack: cfg.HistoryPack, small: small, admission: newSmallAdmission(limits.SmallAdmission), noLive: map[string]bool{}, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
+	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites), store.WithNativeConvert(cfg.NativeConvert), store.WithHistoryLimits(limits.History), store.WithOptions(smallOpts)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: newPlaces(uploadReaders), smallReaders: newPlaces(smallUploadReaders), requestReaders: newPlaces(requestReaders), fetchReaders: newPlaces(fetchReaders), smallFetchReaders: newPlaces(smallFetchReaders), memory: newMemoryGate(), regexes: newOwnerGate(searchRegexes()), largePuts: newPlaces(largePutSlots), largeFetches: newPlaces(limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, history: cfg.History, historyPack: cfg.HistoryPack, small: small, admission: newSmallAdmission(limits.SmallAdmission), noLive: map[string]bool{}, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
 	s.maintain = s.objects.MaintainWithin
 	s.cold.Store(cfg.Warm)
 	s.afterPass = cfg.AfterPositionPass
@@ -298,6 +301,7 @@ func (s *Server) notify() {
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		_ = bodyDeadline(w, r, s.limits.BodyTimeout)
 		h, pattern := s.mux.Handler(r)
 		if pattern != "" {
 			s.serveStalled(s.mux, w, r)

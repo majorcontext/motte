@@ -1,11 +1,17 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
+	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -138,5 +144,131 @@ func TestAGrowthThatNeedsNoMoreShareDoesNotWaitBehindTheQueue(t *testing.T) {
 				leave()
 			})
 		})
+	}
+}
+
+// slowBody is a body whose bytes come only when its request ends.
+type slowBody struct{ ctx context.Context }
+
+func (b slowBody) Read([]byte) (int, error) { <-b.ctx.Done(); return 0, b.ctx.Err() }
+
+func TestSlowBodiesOfOneCallerLeavePlacesToOthers(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{now: time.Now, memory: newMemoryGate(), limits: Limits{}.withDefaults(), clock: clock.Real(), readers: newPlaces(uploadReaders), smallReaders: newPlaces(smallUploadReaders), requestReaders: newPlaces(requestReaders), fetchReaders: newPlaces(fetchReaders), smallFetchReaders: newPlaces(smallFetchReaders), objects: budget{reserve: func(int64) {}}}
+		zero := func(int64) int64 { return 0 }
+		kinds := map[string]func(r *http.Request) error{
+			"a JSON body": func(r *http.Request) error {
+				r.ContentLength = 2
+				return s.decodeBody(deadlineWriter{httptest.NewRecorder()}, r, smallBodyMax, &struct{}{})
+			},
+			"a small fetch": func(r *http.Request) error {
+				r.ContentLength = 2
+				_, _, err := s.receiveFetch(deadlineWriter{httptest.NewRecorder()}, r, zero)
+				return err
+			},
+			"a chunked fetch": func(r *http.Request) error {
+				r.ContentLength = -1
+				_, _, err := s.receiveFetch(deadlineWriter{httptest.NewRecorder()}, r, zero)
+				return err
+			},
+			"a large upload": func(r *http.Request) error {
+				r.ContentLength = -1
+				_, _, err := s.receive(deadlineWriter{httptest.NewRecorder()}, r, 2*smallUpload, zero)
+				return err
+			},
+		}
+		request := func(ctx context.Context, caller string, body io.Reader) *http.Request {
+			return httptest.NewRequestWithContext(context.WithValue(ctx, callerKey{}, caller), "POST", "/", body)
+		}
+		slow, end := context.WithCancel(t.Context())
+		var wg sync.WaitGroup
+		for name, kind := range kinds {
+			for range requestReaders {
+				wg.Go(func() {
+					if kind(request(slow, "a", slowBody{slow})) == nil {
+						t.Errorf("%s that never came was read", name)
+					}
+				})
+			}
+		}
+		synctest.Wait()
+		for name, kind := range kinds {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			if err := kind(request(ctx, "b", strings.NewReader("{}"))); err != nil {
+				t.Errorf("%s beside a caller with many slow bodies: %v", name, err)
+			}
+			cancel()
+		}
+		end()
+		wg.Wait()
+	})
+}
+
+func TestFetchesThatWaitForMemoryLeavePlacesToJSONBodies(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{now: time.Now, memory: newMemoryGate(), limits: Limits{}.withDefaults(), clock: clock.Real(), requestReaders: newPlaces(requestReaders), smallFetchReaders: newPlaces(smallFetchReaders), objects: budget{reserve: func(int64) {}}}
+		request := func(ctx context.Context, caller string) *http.Request {
+			return httptest.NewRequestWithContext(context.WithValue(ctx, callerKey{}, caller), "POST", "/", strings.NewReader("{}"))
+		}
+		var wg sync.WaitGroup
+		var full []func()
+		for _, caller := range []string{"a", "b"} {
+			leave, err := s.memory.enter(t.Context(), caller, laneSmall, callerSmall)
+			if err != nil {
+				t.Fatal(err)
+			}
+			full = append(full, leave)
+			for range smallFetchReaders {
+				wg.Go(func() {
+					_, release, err := s.receiveFetch(deadlineWriter{httptest.NewRecorder()}, request(t.Context(), caller), func(int64) int64 { return 1 })
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					release()
+				})
+			}
+		}
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := s.decodeBody(deadlineWriter{httptest.NewRecorder()}, request(ctx, "c"), smallBodyMax, &struct{}{}); err != nil {
+			t.Errorf("a JSON body beside fetches that wait for memory: %v", err)
+		}
+		for _, leave := range full {
+			leave()
+		}
+		wg.Wait()
+	})
+}
+
+func TestALateBodyOfALargePutIsNamedLate(t *testing.T) {
+	t.Parallel()
+	if _, err := (bodyReader{iotest.ErrReader(os.ErrDeadlineExceeded)}).Read(make([]byte, 1)); !errors.Is(err, errBodyLate) {
+		t.Errorf("a read past the deadline = %v, want errBodyLate", err)
+	}
+}
+
+type deadlines struct {
+	*httptest.ResponseRecorder
+	set int
+}
+
+func (d *deadlines) SetReadDeadline(time.Time) error { d.set++; return nil }
+
+func TestABodyThatHasEndedGetsNoDeadline(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		body io.ReadCloser
+		set  int
+	}{"none": {http.NoBody, 0}, "read before": {storedBody{bytes.NewReader([]byte("{}"))}, 0}, "to read": {io.NopCloser(strings.NewReader("{}")), 1}} {
+		r := httptest.NewRequest("POST", "/", nil)
+		r.Body = c.body
+		w := &deadlines{ResponseRecorder: httptest.NewRecorder()}
+		if err := bodyDeadline(w, r, time.Second); err != nil || w.set != c.set {
+			t.Errorf("a body %s got %d deadlines, %v, want %d", name, w.set, err, c.set)
+		}
 	}
 }

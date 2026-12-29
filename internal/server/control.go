@@ -51,7 +51,7 @@ func repoView(r meta.Repo) api.Repo {
 
 func (s *Server) createRepo(w http.ResponseWriter, r *http.Request, _ call) error {
 	var req api.CreateRepoRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	name, err := repos.ValidName(req.Name)
@@ -110,7 +110,7 @@ var repoPath = regexp.MustCompile(`^repo_[0-9A-Za-z]{26}$`)
 
 func (s *Server) putRepo(w http.ResponseWriter, r *http.Request, _ call) error {
 	var req api.PutRepoRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	path := r.PathValue("path")
@@ -308,7 +308,7 @@ func (s *Server) getRepo(w http.ResponseWriter, r *http.Request, c call) error {
 func (s *Server) claim(w http.ResponseWriter, r *http.Request, _ call) error {
 	id := r.PathValue("id")
 	var req api.ClaimRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	repo, err := store.ParseRepo(req.Repo)
@@ -337,7 +337,7 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request, _ call) error {
 
 func (s *Server) flush(w http.ResponseWriter, r *http.Request, _ call) error {
 	var req api.FlushRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if !store.ValidWorkspaceID(r.PathValue("id")) || req.Epoch == 0 || req.Generation < 0 ||

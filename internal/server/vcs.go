@@ -279,7 +279,7 @@ func (s *Server) getTreeIndex(w http.ResponseWriter, r *http.Request, c call) er
 
 func (s *Server) getBlobs(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.BlobsRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	shas, err := parseSHAs(req.SHAs)
@@ -309,7 +309,7 @@ func (s *Server) getBlobs(w http.ResponseWriter, r *http.Request, c call) error 
 
 func (s *Server) streamBlobs(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.BlobsRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	shas, err := parseSHAs(req.SHAs)
@@ -384,7 +384,7 @@ func (s *Server) streamBlobs(w http.ResponseWriter, r *http.Request, c call) err
 
 func (s *Server) hasObjects(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.HasRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	release, err := s.reserve(r, reserveHas)
@@ -658,7 +658,7 @@ func (s *Server) getOpHeads(w http.ResponseWriter, r *http.Request, c call) erro
 
 func (s *Server) swapOpHeads(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.SwapOpHeadsRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if len(req.Heads) == 0 || req.ExpectGeneration < 0 {
@@ -674,7 +674,7 @@ func (s *Server) swapOpHeads(w http.ResponseWriter, r *http.Request, c call) err
 
 func (s *Server) setWorkspace(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.SetWorkspaceRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if !lowerHex(req.Op, 16, 128) || (len(req.Commit) != 40 && len(req.Commit) != 64) || !lowerHex(req.Commit, 40, 64) || req.Generation <= 0 {
@@ -770,7 +770,7 @@ func (s *Server) swapRef(w http.ResponseWriter, r *http.Request, c call) error {
 		return err
 	}
 	var req api.SwapRefRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if req.Expect < 0 || !lowerHex(req.Commit, 40, 40) {

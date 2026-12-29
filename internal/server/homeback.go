@@ -262,7 +262,7 @@ func (s *Server) copyArrival(r *http.Request, c call, req api.OpenHomeCopy) (out
 // checkHomeMove asks the closed copy of the move that runs, or of the one that switched and did not open yet.
 func (s *Server) checkHomeMove(w http.ResponseWriter, r *http.Request, _ call) error {
 	var req api.CheckHomeMove
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	ctx, path := r.Context(), r.PathValue("path")

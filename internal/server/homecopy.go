@@ -35,7 +35,7 @@ func (s *Server) registerHomeCopy(mux *http.ServeMux) {
 
 func (s *Server) permitHomeOpen(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.PermitHomeOpen
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	path := r.PathValue("path")
@@ -98,7 +98,7 @@ type copyHole struct {
 // object: the server that asks has them, and sends what the copy lacks.
 func (s *Server) proveHomeCopy(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.ProveHomeCopy
-	if err := decodeBody(w, r, closeBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, closeBodyMax, &req); err != nil {
 		return err
 	}
 	asked, err := storedSHAs(req.Commits)
@@ -236,7 +236,7 @@ func (s *Server) runCopyProof(repo store.Repo, tips []gitpack.SHA) error {
 // open that ran finds NextID and is no error.
 func (s *Server) openHomeCopy(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.OpenHomeCopy
-	if err := decodeBody(w, r, closeBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, closeBodyMax, &req); err != nil {
 		return err
 	}
 	if c.actor == nil || req.HomeID == "" || req.Generation < 0 || !req.Check && !moveToken.MatchString(req.NextID) || !validRules(req.Rules) || !validGuards(&req.Guards) {

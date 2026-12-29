@@ -101,7 +101,7 @@ func (s *Server) ackLand(w http.ResponseWriter, r *http.Request, c call) error {
 
 func (s *Server) land(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.LandRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	repo := r.PathValue("repo")

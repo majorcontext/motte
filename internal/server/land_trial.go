@@ -15,7 +15,7 @@ import (
 // moves no ref and writes no queue row, log row or event.
 func (s *Server) landTrial(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.TrialRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if r.PathValue("repo") != c.claims.Repo {

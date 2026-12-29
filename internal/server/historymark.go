@@ -27,7 +27,7 @@ func (s *Server) setHistoryMark(w http.ResponseWriter, r *http.Request, c call) 
 		return err
 	}
 	var req api.HistoryMarkRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if !lowerHex(req.Commit, 40, 40) || req.ExpectCommit != "" && !lowerHex(req.ExpectCommit, 40, 40) || req.ExpectEpoch < 0 {

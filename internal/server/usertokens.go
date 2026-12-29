@@ -41,7 +41,7 @@ func userTokenView(t meta.UserToken) api.UserToken {
 
 func (s *Server) createUserToken(w http.ResponseWriter, r *http.Request, _ call) error {
 	var req api.CreateUserTokenRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	bad := req.Principal == "" || len(req.Principal) > 256 || strings.ContainsAny(req.Principal, " \t\r\n") ||

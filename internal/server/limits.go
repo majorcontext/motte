@@ -23,10 +23,13 @@ type Limits struct {
 	// they run.
 	FetchLarge int64
 	FetchSlots int
-	LayerBulk  int
-	LayerRows  int
-	LayerBytes int64
-	LayerAge   time.Duration
+	// BodyTimeout is the longest that the body of a request takes to arrive once the server reads it, and the longest
+	// that a body can hold up a request that does not read it. A large upload has more time.
+	BodyTimeout time.Duration
+	LayerBulk   int
+	LayerRows   int
+	LayerBytes  int64
+	LayerAge    time.Duration
 	// LayerTimeout is the time limit of the closure check of one PUT of a layer.
 	LayerTimeout time.Duration
 	// LayerBulkBytes is the most tree bytes that one bulk read of the closure check holds.
@@ -80,6 +83,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MemoryWait <= 0 {
 		l.MemoryWait = 6 * time.Minute
+	}
+	if l.BodyTimeout <= 0 {
+		l.BodyTimeout = 30 * time.Second
 	}
 	if l.HomeWait <= 0 {
 		l.HomeWait = 20 * time.Second

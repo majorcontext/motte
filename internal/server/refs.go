@@ -174,9 +174,9 @@ func (s *Server) registerRefPolicy(mux *http.ServeMux) {
 func protectedOf(r meta.RefRules) []string { return r.Protected }
 func fixedOf(r meta.RefRules) []string     { return r.Fixed }
 
-func readPatterns(w http.ResponseWriter, r *http.Request) ([]string, error) {
+func (s *Server) readPatterns(w http.ResponseWriter, r *http.Request) ([]string, error) {
 	var req api.ProtectedRefs
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return nil, err
 	}
 	if _, err := store.ParseRepo(r.PathValue("repo")); err != nil || !validPatterns(req.Patterns) {
@@ -192,7 +192,7 @@ func validPatterns(patterns []string) bool {
 func validRules(r api.RefRules) bool { return validPatterns(r.Protected) && validPatterns(r.Fixed) }
 
 func (s *Server) setProtectedRefs(w http.ResponseWriter, r *http.Request, c call) error {
-	patterns, err := readPatterns(w, r)
+	patterns, err := s.readPatterns(w, r)
 	if err != nil {
 		return err
 	}
@@ -203,7 +203,7 @@ func (s *Server) setProtectedRefs(w http.ResponseWriter, r *http.Request, c call
 }
 
 func (s *Server) setFixedRefs(w http.ResponseWriter, r *http.Request, c call) error {
-	patterns, err := readPatterns(w, r)
+	patterns, err := s.readPatterns(w, r)
 	if err != nil {
 		return err
 	}

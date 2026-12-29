@@ -127,7 +127,7 @@ func (s *Server) allProven(ctx context.Context, repo, home string, refs []api.Re
 // closeHomeReturn sends the refs that it proved, so the home closes only with exactly these.
 func (s *Server) closeHomeReturn(w http.ResponseWriter, r *http.Request, _ call, hr *homeRead) error {
 	var req api.CloseHomeReturn
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	if !moveToken.MatchString(req.Token) {

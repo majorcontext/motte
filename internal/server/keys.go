@@ -45,7 +45,7 @@ func keyView(k meta.Key) api.Key {
 
 func (s *Server) createKey(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.CreateKeyRequest
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	raw, err := base64.StdEncoding.DecodeString(req.PublicKey)
@@ -92,7 +92,7 @@ func validKeyRepos(repos []string) bool {
 
 func (s *Server) setKeyRepos(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.KeyRepos
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	kid := r.PathValue("kid")

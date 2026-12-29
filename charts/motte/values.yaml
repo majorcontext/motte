@@ -88,7 +88,7 @@ startupProbe:
 resources:
   requests:
     cpu: 100m
-    memory: 2090Mi
+    memory: 2194Mi
     ephemeral-storage: 5Gi
 
 # searchScratch is the emptyDir volume at /var/lib/motte-search that MOTTE_SEARCH_SCRATCH names, because the root file

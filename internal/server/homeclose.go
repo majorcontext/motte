@@ -40,7 +40,7 @@ func (s *Server) returnKey(r *http.Request, kid, repo string) (meta.Key, error) 
 // itself, and only when an operator here started the move back to it.
 func (s *Server) closeHome(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.CloseHome
-	if err := decodeBody(w, r, closeBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, closeBodyMax, &req); err != nil {
 		return err
 	}
 	if !moveToken.MatchString(req.Token) || c.actor == nil {
@@ -136,7 +136,7 @@ func (s *Server) writeRefOf(w http.ResponseWriter, refs []api.Ref, name string, 
 // the old key opened already.
 func (s *Server) rekeyHome(w http.ResponseWriter, r *http.Request, c call) error {
 	var req api.RekeyHome
-	if err := decodeBody(w, r, smallBodyMax, &req); err != nil {
+	if err := s.decodeBody(w, r, smallBodyMax, &req); err != nil {
 		return err
 	}
 	path := r.PathValue("path")
