@@ -13,6 +13,12 @@ const DefaultTreeEntries = 2 << 20
 
 const maxCommitMemos = 1 << 16
 
+// treeReadTime bounds a read of trees, which does not end with the call that started it.
+const treeReadTime = 5 * time.Minute
+
+// maxUnwaited is the most reads of trees that go on in a table while no call waits for them.
+const maxUnwaited = 4
+
 var daemonTrees = newTreeTable(DefaultTreeEntries)
 
 // TreesOf is the tree cache of a repository in a daemon. The caches of all repositories share one budget. A tree that a
@@ -50,12 +56,26 @@ type treeTable struct {
 	max, n  int
 	cur     map[treeName]*Tree
 	old     map[treeName]*Tree
-	wait    map[treeName]chan struct{}
+	wait    map[treeName]*treeRead
 	commits map[treeName]commitMemo
+	// unwaited counts the running reads that no call waits for.
+	unwaited int
+}
+
+// treeRead is one read of a tree that runs. The mutex of the table guards waiting and unwaited; ts and err are set
+// before done closes.
+type treeRead struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	done     chan struct{}
+	waiting  int
+	unwaited bool
+	ts       []*Tree
+	err      error
 }
 
 func newTreeTable(max int) *treeTable {
-	return &treeTable{max: max, cur: map[treeName]*Tree{}, old: map[treeName]*Tree{}, wait: map[treeName]chan struct{}{}, commits: map[treeName]commitMemo{}}
+	return &treeTable{max: max, cur: map[treeName]*Tree{}, old: map[treeName]*Tree{}, wait: map[treeName]*treeRead{}, commits: map[treeName]commitMemo{}}
 }
 
 // NewTreeCache returns a cache of its own, for a process that serves one repository.
@@ -98,17 +118,50 @@ func (c *TreeCache) put(t *Tree) {
 	c.putLocked(t)
 }
 
-func (c *TreeCache) claim(ctx context.Context, sha gitpack.SHA) (*Tree, <-chan struct{}) {
+// claim returns the tree, or the running read of it, which the caller waits for. With mine the caller has to run it.
+func (c *TreeCache) claim(ctx context.Context, sha gitpack.SHA) (t *Tree, r *treeRead, mine bool) {
 	timedLock(ctx, c.mu.TryLock, c.mu.Lock)
 	defer c.mu.Unlock()
 	if t, ok := c.getLocked(sha); ok {
-		return t, nil
+		return t, nil, false
 	}
-	if ch, ok := c.wait[c.name(sha)]; ok {
-		return nil, ch
+	if r, ok := c.wait[c.name(sha)]; ok {
+		r.waiting++
+		c.waitedLocked(r)
+		return nil, r, false
 	}
-	c.wait[c.name(sha)] = make(chan struct{})
-	return nil, nil
+	r = &treeRead{done: make(chan struct{}), waiting: 1}
+	r.ctx, r.cancel = context.WithTimeout(context.WithoutCancel(ctx), treeReadTime)
+	c.wait[c.name(sha)] = r
+	return nil, r, true
+}
+
+func (c *TreeCache) waitedLocked(r *treeRead) {
+	if r.unwaited {
+		r.unwaited = false
+		c.unwaited--
+	}
+}
+
+// leave ends the wait of a call that gives up. The read goes on for the next call that wants the tree, such as the next
+// try of a mount, unless too many reads go on for nobody.
+func (c *TreeCache) leave(ctx context.Context, r *treeRead) {
+	timedLock(ctx, c.mu.TryLock, c.mu.Lock)
+	defer c.mu.Unlock()
+	r.waiting--
+	select {
+	case <-r.done:
+		return
+	default:
+	}
+	switch {
+	case r.waiting > 0:
+	case c.unwaited >= maxUnwaited:
+		r.cancel()
+	default:
+		r.unwaited = true
+		c.unwaited++
+	}
 }
 
 func (c *TreeCache) finish(ctx context.Context, sha gitpack.SHA, ts []*Tree, ok bool) {
@@ -119,7 +172,10 @@ func (c *TreeCache) finish(ctx context.Context, sha gitpack.SHA, ts []*Tree, ok 
 			c.putLocked(t)
 		}
 	}
-	close(c.wait[c.name(sha)])
+	r := c.wait[c.name(sha)]
+	c.waitedLocked(r)
+	r.cancel()
+	close(r.done)
 	delete(c.wait, c.name(sha))
 }
 
