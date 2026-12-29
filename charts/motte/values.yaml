@@ -67,7 +67,7 @@ trustedKeysSecret:
 homes: []
 
 # audience is the public URL of this service, exactly as the MOTTE_HOMES of other servers has it. It sets MOTTE_AUDIENCE.
-# Without it the service refuses every grant of another server.
+# Without it the service refuses every grant that names a server: each grant of another server, and any other with aud.
 audience: ""
 
 # otlpEndpoint enables OTLP trace export when set.

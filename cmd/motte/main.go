@@ -78,7 +78,7 @@ func run(log *slog.Logger, getenv func(string) string, limit func()) error {
 		}
 		scfg.Rules = cfg.oidcRules
 	}
-	keys := &devicekey.Verifier{Keys: db}
+	keys := &devicekey.Verifier{Keys: db, Audience: cfg.audience}
 	scfg.DeviceKeys = keys
 	srv := server.New(scfg)
 	defer srv.Close()

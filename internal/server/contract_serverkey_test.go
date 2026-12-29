@@ -49,6 +49,26 @@ func serverClaims(scope grant.Scope, repo string) grant.Claims {
 	return c
 }
 
+// acceptsAGrantThatNamesThisServer runs in the test of another server, because each server costs time.
+func acceptsAGrantThatNamesThisServer(t *testing.T, r *keyRig, device grant.Signer) {
+	t.Helper()
+	claims := func(aud string) grant.Claims {
+		return grant.Claims{Scope: grant.ScopeWrite, Repo: r.Text, Aud: aud, Exp: time.Now().Add(time.Minute).Unix()}
+	}
+	for name, s := range map[string]grant.Signer{"a trusted key": r.Operator, "a device key": device} {
+		for aud, want := range map[string]int{"": 200, audience: 200, audience + "/": 401} {
+			if got := r.advertise(r.Mint(t, s, claims(aud))); got != want {
+				t.Errorf("a grant of %s for %q = %d, want %d", name, aud, got, want)
+			}
+		}
+	}
+	person := claims(audience)
+	person.OnBehalf = &grant.OnBehalf{Principal: "p"}
+	if got := r.advertise(r.Mint(t, r.Operator, person)); got != 401 {
+		t.Errorf("a write grant of a trusted key for a person = %d, want 401", got)
+	}
+}
+
 func TestAnotherServerReadsRefsAndMovesUnprotectedOnes(t *testing.T) {
 	t.Parallel()
 	r := newKeyRig(t, testserver.WithAudience(audience))
@@ -193,6 +213,8 @@ func TestAGrantOfAnotherServerIsRefusedOutsideItsRights(t *testing.T) {
 	r := newKeyRig(t, testserver.WithAudience(audience), testserver.WithSearch(), testserver.WithHistory(), testserver.WithHistoryPack(), testserver.WithSmallCommit(), testserver.WithHomes("east"))
 	key := serverKey(t, r)
 	device, kid := r.device(meta.KeyFile, "dev@example.test", r.Text)
+	r.v.Audience = audience
+	acceptsAGrantThatNamesThisServer(t, r, grant.Signer{Kid: kid, Key: device})
 	with := func(change func(*grant.Claims)) grant.Claims {
 		c := serverClaims(grant.ScopeRead, r.Text)
 		change(&c)
@@ -203,8 +225,6 @@ func TestAGrantOfAnotherServerIsRefusedOutsideItsRights(t *testing.T) {
 		"no audience":       r.Mint(t, key, with(func(c *grant.Claims) { c.Aud = "" })),
 		"another repo":      r.Mint(t, key, with(func(c *grant.Claims) { c.Repo = "native:repo_other" })),
 		"a long life":       r.Mint(t, key, with(func(c *grant.Claims) { c.Exp += 3600 })),
-		"a device key":      r.Mint(t, grant.Signer{Kid: kid, Key: device}, serverClaims(grant.ScopeRead, r.Text)),
-		"a trusted key":     r.Mint(t, r.Operator, serverClaims(grant.ScopeRead, r.Text)),
 		"another signature": r.Mint(t, grant.Signer{Kid: key.Kid, Key: device}, serverClaims(grant.ScopeRead, r.Text)),
 	} {
 		if got := (&env{t: t, url: r.URL}).call("GET", "/v1/vcs/refs", tok, nil).status; got != 401 {

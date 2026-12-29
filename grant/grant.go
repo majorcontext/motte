@@ -85,10 +85,11 @@ type Claims struct {
 	// moves only the refs that a pattern matches, and a merge grant without Refs is not valid. No other scope carries
 	// Refs.
 	Refs []string `json:"refs,omitempty"`
-	// OnBehalf names the person that a merge grant, or a write grant with Aud, acts for. No other grant carries it.
+	// OnBehalf names the person that a merge grant, or the write grant of another server, acts for. No other grant carries it.
 	OnBehalf *OnBehalf `json:"on_behalf,omitempty"`
-	// Aud is the public URL of the server that a grant of another server is for. Only VerifyServer accepts a grant
-	// with it. Such a grant has the scope read or write, and with write it names the person in OnBehalf.
+	// Aud is the public URL of the server that the grant is for. No other server accepts the grant. A grant that another
+	// server signs always has it, with the scope read or write, and with write it names the person in OnBehalf. An attach
+	// or a rebind grant has none, because a node checks it and no server.
 	Aud string `json:"aud,omitempty"`
 	Exp int64  `json:"exp"`
 }
@@ -99,6 +100,15 @@ const MaxRefs = 64
 // MovesRef reports whether a pattern of the grant matches the ref name.
 func (c Claims) MovesRef(name string) bool {
 	return slices.ContainsFunc(c.Refs, func(p string) bool { return refname.Match(p, name) })
+}
+
+// mintable reports whether c is complete as the grant of another server or, without its audience, as any other grant.
+func (c Claims) mintable() bool {
+	if c.valid() {
+		return true
+	}
+	c.Aud = ""
+	return c.Scope != ScopeAttach && c.Scope != ScopeRebind && c.valid()
 }
 
 func (c Claims) valid() bool {
@@ -138,7 +148,7 @@ type Signer struct {
 // Mint signs c under the kid of the signer.
 func (s Signer) Mint(c Claims) (string, error) {
 	c.Kid = s.Kid
-	if !c.valid() {
+	if !c.mintable() {
 		return "", errors.New("grant: claims are incomplete for the scope")
 	}
 	body, err := json.Marshal(c)
@@ -168,6 +178,14 @@ type Key struct {
 type Verifier struct {
 	keys        map[string]Key
 	importBound bool
+	audience    string
+}
+
+// At returns a verifier that also accepts a grant whose Aud is audience, the public URL of the server that verifies.
+func (v *Verifier) At(audience string) *Verifier {
+	at := *v
+	at.audience = audience
+	return &at
 }
 
 func (v *Verifier) BoundImportLife() *Verifier {
@@ -199,18 +217,37 @@ func NewVerifier(keys ...Key) *Verifier {
 }
 
 // Verify returns the claims of token when a known key signed it, the scope is
-// allowed for that key, the claims are complete, now is before Exp and Exp is within MaxLife and Skew of now.
+// allowed for that key, the claims are complete, now is before Exp and Exp is within MaxLife and Skew of now. The claims
+// carry no Aud.
 func (v *Verifier) Verify(token string, now time.Time) (Claims, error) {
-	return verify(token, now, v.importBound, "", func(kid string) (signing.Public, []Scope, bool) {
+	return verify(token, now, v.importBound, own(v.audience), func(kid string) (signing.Public, []Scope, bool) {
 		k, ok := v.keys[kid]
 		return k.Public, k.Scopes, ok
 	})
 }
 
 // VerifyWith is Verify for a key that the caller finds by the kid of the grant: lookup returns the public key and the
-// scopes that it may sign, and false for a kid that it does not accept.
+// scopes that it may sign, and false for a kid that it does not accept. It refuses a grant with an Aud.
 func VerifyWith(token string, now time.Time, lookup func(kid string) (signing.Public, []Scope, bool)) (Claims, error) {
-	return verify(token, now, true, "", lookup)
+	return VerifyAt(token, "", now, lookup)
+}
+
+// VerifyAt is VerifyWith that also accepts a grant whose Aud is audience, the public URL of the server that verifies. The
+// claims carry no Aud.
+func VerifyAt(token, audience string, now time.Time, lookup func(kid string) (signing.Public, []Scope, bool)) (Claims, error) {
+	return verify(token, now, true, own(audience), lookup)
+}
+
+// own accepts a grant without an audience or for this server, and takes the audience out: the claims then follow the
+// rules of any grant, and only the grant of another server keeps its audience.
+func own(audience string) func(*Claims) bool {
+	return func(c *Claims) bool {
+		if c.Aud != "" && c.Aud != audience {
+			return false
+		}
+		c.Aud = ""
+		return true
+	}
 }
 
 // VerifyServer is VerifyWith for the grant that another server signed for the server at audience. The Aud of the grant
@@ -219,10 +256,10 @@ func VerifyServer(token, audience string, now time.Time, lookup func(kid string)
 	if audience == "" {
 		return Claims{}, ErrGrant
 	}
-	return verify(token, now, true, audience, lookup)
+	return verify(token, now, true, func(c *Claims) bool { return c.Aud == audience }, lookup)
 }
 
-func verify(token string, now time.Time, importBound bool, audience string, lookup func(kid string) (signing.Public, []Scope, bool)) (Claims, error) {
+func verify(token string, now time.Time, importBound bool, forUs func(*Claims) bool, lookup func(kid string) (signing.Public, []Scope, bool)) (Claims, error) {
 	if len(token) > MaxTokenBytes {
 		return Claims{}, ErrGrant
 	}
@@ -239,7 +276,7 @@ func verify(token string, now time.Time, importBound bool, audience string, look
 	if json.Unmarshal(body, &c) != nil {
 		return Claims{}, ErrGrant
 	}
-	if c.Aud != audience {
+	if !forUs(&c) {
 		return Claims{}, ErrGrant
 	}
 	pub, scopes, ok := lookup(c.Kid)

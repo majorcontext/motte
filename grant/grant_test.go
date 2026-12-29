@@ -108,7 +108,7 @@ func TestMintRejectsIncompleteClaims(t *testing.T) {
 	}
 }
 
-func TestAGrantWithAnAudienceNamesThePersonOfItsWrites(t *testing.T) {
+func TestTheClaimsThatAGrantWithAnAudienceMayHave(t *testing.T) {
 	t.Parallel()
 	s := Signer{Kid: "k", Key: mlKey(t)}
 	who := &OnBehalf{Principal: "p", Label: "l"}
@@ -118,15 +118,38 @@ func TestAGrantWithAnAudienceNamesThePersonOfItsWrites(t *testing.T) {
 	}{
 		{Claims{Scope: ScopeRead, Aud: "u"}, true},
 		{Claims{Scope: ScopeWrite, Aud: "u", OnBehalf: who}, true},
-		{Claims{Scope: ScopeWrite, Aud: "u"}, false},
+		{Claims{Scope: ScopeWrite, Aud: "u"}, true},
 		{Claims{Scope: ScopeWrite, OnBehalf: who}, false},
 		{Claims{Scope: ScopeRead, Aud: "u", OnBehalf: who}, false},
 		{Claims{Scope: ScopeWrite, Aud: "u", OnBehalf: &OnBehalf{Principal: "p", Device: "dk_1"}}, false},
-		{Claims{Scope: ScopeMerge, Aud: "u", Refs: []string{"main"}, OnBehalf: who}, false},
+		{Claims{Scope: ScopeMerge, Aud: "u", Refs: []string{"main"}, OnBehalf: who}, true},
+		{Claims{Scope: ScopeMerge, Aud: "u"}, false},
+		{Claims{Scope: ScopeRebind, WS: "w", Epoch: 2, PodUID: "p"}, true},
+		{Claims{Scope: ScopeRebind, WS: "w", Epoch: 2, PodUID: "p", Aud: "u"}, false},
+		{Claims{Scope: ScopeAttach, WS: "w", Epoch: 2, PodUID: "p", Commit: "c", VolumeID: "v", Name: "o/n"}, true},
+		{Claims{Scope: ScopeAttach, WS: "w", Epoch: 2, PodUID: "p", Commit: "c", VolumeID: "v", Name: "o/n", Aud: "u"}, false},
 	} {
 		c.claims.Repo = "n:a"
 		if _, err := s.Mint(c.claims); (err == nil) != c.ok {
 			t.Errorf("Mint(%+v) = %v, want ok = %v", c.claims, err, c.ok)
+		}
+	}
+}
+
+func TestAVerifierAcceptsOnlyItsOwnAudience(t *testing.T) {
+	t.Parallel()
+	key := mlKey(t)
+	s, v := Signer{Kid: "k", Key: key}, NewVerifier(Key{"k", key.Public(), []Scope{ScopeRead}})
+	for _, own := range []string{"", "u"} {
+		for _, aud := range []string{"", "u", "other"} {
+			tok, err := s.Mint(Claims{Scope: ScopeRead, Repo: "n:a", Aud: aud, Exp: 1060})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := v.At(own).Verify(tok, time.Unix(1000, 0))
+			if want := aud == "" || aud == own; (err == nil) != want || c.Aud != "" {
+				t.Errorf("a server at %q, a grant for %q: %+v, %v, want ok = %v and no audience in the claims", own, aud, c, err, want)
+			}
 		}
 	}
 }

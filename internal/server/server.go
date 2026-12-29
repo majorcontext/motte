@@ -64,7 +64,8 @@ type Config struct {
 	// Homes are the other servers that may own the refs of a repository, by name. The server reads the refs of such a
 	// repository there and copies the commits that it lacks.
 	Homes map[string]Home
-	// Audience is the public URL of this server. A grant of another server names it exactly. Empty refuses every one.
+	// Audience is the public URL of this server. A grant of another server names it exactly, and any other grant may name
+	// it. Empty refuses every grant that names an audience.
 	Audience string
 	// WalkRefs are the refs whose default commit walk the service computes after each move. Nil means the default
 	// branch; an empty list turns the precompute off.
@@ -213,9 +214,13 @@ func New(cfg Config) *Server {
 	if s.now == nil {
 		s.now = time.Now
 	}
-	bearerAuth := access.Grant{Verifier: cfg.Verifier, Now: s.now, Token: bearerToken}
+	verifier := cfg.Verifier
+	if cfg.Audience != "" {
+		verifier = verifier.At(cfg.Audience)
+	}
+	bearerAuth := access.Grant{Verifier: verifier, Now: s.now, Token: bearerToken}
 	s.bearer = func(r *http.Request) (grant.Claims, error) { return bearerAuth.Authenticate(r, "") }
-	gitAuth := access.Grant{Verifier: cfg.Verifier, Now: s.now, Token: gitToken}
+	gitAuth := access.Grant{Verifier: verifier, Now: s.now, Token: gitToken}
 	s.bearerGit = func(r *http.Request) (grant.Claims, error) { return gitAuth.Authenticate(r, "") }
 	var human access.Authenticator
 	if cfg.Identity != nil {

@@ -52,6 +52,8 @@ type Verifier struct {
 	Now        func() time.Time
 	Grant      func(*http.Request) string
 	Delegation func(*http.Request) string
+	// Audience is the public URL of the server. A grant of a device key or an agent key may name it, and no other one.
+	Audience string
 
 	snap atomic.Pointer[snapshot]
 
@@ -132,7 +134,7 @@ func (v *Verifier) Claims(r *http.Request) (grant.Claims, identity.Principal, er
 		return grant.Claims{}, identity.Principal{}, ErrRefused
 	}
 	var held Resolved
-	claims, err := grant.VerifyWith(text, v.now(), func(kid string) (signing.Public, []grant.Scope, bool) {
+	claims, err := grant.VerifyAt(text, v.Audience, v.now(), func(kid string) (signing.Public, []grant.Scope, bool) {
 		var ok bool
 		held, ok = v.Resolve(r.Context(), kid, delegationFn(r))
 		return held.Public, motteScopes(held.Scopes), ok
