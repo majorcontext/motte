@@ -37,7 +37,7 @@ func TestThePlanOfAWalkIsTheOrderInWhichTheWalkPopsItsCommits(t *testing.T) {
 	var plans [][]gitpack.SHA
 	_, _, err := runWalk(tip, 10000, 1<<30, func(id gitpack.SHA, _ int64, f *frontier) (gitpack.Type, []byte, error) {
 		popped = append(popped, id)
-		plans = append(plans, f.plan(id, walkAhead, parents))
+		plans = append(plans, f.plan(id, walkAhead, walkAhead, parents, func(gitpack.SHA) bool { return false }))
 		return gitpack.Commit, bodies[id], nil
 	})
 	if err != nil || len(popped) != len(bodies) {

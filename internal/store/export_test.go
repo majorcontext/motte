@@ -88,7 +88,7 @@ func WalkBytes(s *Service, repo Repo, tip gitpack.SHA, limit int, maxBytes int64
 	if derive {
 		a, ok, err = s.deriveWalk(context.Background(), 0, walkJob{repo: repo, tip: tip}, limit, maxBytes, nil)
 	} else {
-		a, ok, err = s.walkCommits(context.Background(), repo, tip, limit, maxBytes, nil)
+		a, ok, err = s.walkCommits(context.Background(), repo, tip, limit, maxBytes, nil, &walkSource{})
 	}
 	return encodeWalk(a, time.Time{}), ok, err
 }
@@ -243,10 +243,13 @@ func (r *Reader) NativeStatsForTest() NativeStats { return r.v.s.NativeStats() }
 func AheadBatch(start gitpack.SHA, want int, parents func(gitpack.SHA) ([]gitpack.SHA, bool)) []gitpack.SHA {
 	f := newFrontier(start)
 	id, _ := f.next()
-	return f.plan(id, want, parents)
+	return f.plan(id, want, want, parents, func(gitpack.SHA) bool { return false })
 }
 
-const WalkAheadCharge = walkAheadCharge
+const (
+	WalkAheadCharge = walkAheadCharge
+	WalkSourceTime  = walkSourceTime
+)
 
 // WithMemoryBudget sets the request memory budget that walks and their precompute reserve from.
 func WithMemoryBudget(n int64) Option {

@@ -132,7 +132,7 @@ func (s *Service) precomputeWalk(job walkJob) {
 	a, ok, err := s.deriveWalk(ctx, gen, job, WalkDefaultLimit, WalkDefaultBytes, grow)
 	if err == nil && !ok {
 		var complete bool
-		a, complete, err = s.walkCommits(ctx, job.repo, job.tip, WalkDefaultLimit, WalkDefaultBytes, grow)
+		a, complete, err = s.walkCommits(ctx, job.repo, job.tip, WalkDefaultLimit, WalkDefaultBytes, grow, &walkSource{})
 		ok = complete
 	}
 	if err == nil && ok {

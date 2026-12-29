@@ -130,7 +130,7 @@ func (s *Service) convertNative(ctx context.Context, repo Repo, bud Budget) (boo
 	defer release()
 	ctx, end := StartRootSpan(ctx, "vcs.maintain.convert", attribute.Int("layers", len(run)))
 	err = s.buildConvert(ctx, repo, v, run, &did)
-	did.end(end, err, attribute.Int64("bytes_written", did.bytes), attribute.Int64("objects", did.objects))
+	did.end(ctx, end, err, attribute.Int64("bytes_written", did.bytes), attribute.Int64("objects", did.objects))
 	if errors.Is(err, errStale) {
 		return false, nil
 	}

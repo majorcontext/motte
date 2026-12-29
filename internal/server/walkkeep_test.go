@@ -6,8 +6,10 @@ import (
 	"go.majorcontext.com/motte/internal/server/servertest"
 	"go.majorcontext.com/motte/internal/testhook"
 	"strings"
+	"sync"
 	"testing"
 
+	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/testserver"
 )
 
@@ -101,5 +103,33 @@ func TestAGitPushOfTheDefaultBranchKeepsTheWalkOfTheNewTip(t *testing.T) {
 	head := g.Head(writer)
 	if got := keptWalks(t, g.Stack); !strings.Contains(strings.Join(got, " "), head) {
 		t.Fatalf("after a push of main to %s the kept walks are %v", head, got)
+	}
+}
+
+func TestAWalkOfABranchReadsTheKeptWalkOfTheDefaultBranch(t *testing.T) {
+	t.Parallel()
+	var read sync.Map
+	l := newLandEnv(t, newEnvOn(t, func(t testing.TB) *testserver.Server {
+		return testserver.Start(t, testserver.WithReplicas(1), testserver.WithFaults(testserver.Faults{BucketGet: func(_ context.Context, key string) error {
+			read.Store(key[strings.LastIndex(key, "/")+1:], true)
+			return nil
+		}}))
+	}))
+	var o objSet
+	base := o.commit(map[string]string{"a": "1"}, "", "one", l.root)
+	tip := o.commit(map[string]string{"a": "2"}, "", "two", base)
+	branch := o.commit(map[string]string{"b": "1"}, "", "own", base)
+	o.upload(t, l.env, l.repo)
+	if _, err := l.merge.SwapRef(t.Context(), "main", 1, tip); err != nil {
+		t.Fatal(err)
+	}
+	l.Settle()
+	cold := client.New(l.Replicas[0], client.StaticGrant(l.ReadGrant(t, l.repo)), client.WithBudget(0))
+	walk, err := cold.CommitWalk(t.Context(), branch, 1000)
+	if err != nil || len(walk) != 3 {
+		t.Fatalf("walk: %d commits, %v", len(walk), err)
+	}
+	if _, ok := read.Load(tip + keptWalkSuffix); !ok {
+		t.Error("a walk of a branch on a service with empty caches did not look at the kept walk of the default branch")
 	}
 }

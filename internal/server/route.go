@@ -411,7 +411,9 @@ func (s *Server) holdIn(r *http.Request, l lane, bytes int64) (*reservation, err
 
 // reservation is a hold on the memory budget that grows with its request.
 type reservation struct {
-	take    func(bytes int64) (func(), error)
+	take func(bytes int64) (func(), error)
+	// try adds more bytes to held ones without a wait. It is set by holding.
+	try     func(held, more int64) (func(), bool)
 	held    int64
 	release func()
 }
@@ -431,6 +433,20 @@ func (r *reservation) grow(need int64) error {
 	return nil
 }
 
+// tryGrow is grow for memory that is free now. It keeps the hold when there is none.
+func (r *reservation) tryGrow(need int64) bool {
+	if need <= r.held {
+		return true
+	}
+	more, ok := r.try(r.held, need-r.held)
+	if !ok {
+		return false
+	}
+	release := r.release
+	r.release, r.held = func() { more(); release() }, need
+	return true
+}
+
 func (r *reservation) drop() {
 	if r.release != nil {
 		r.release()
@@ -439,5 +455,9 @@ func (r *reservation) drop() {
 }
 
 func (s *Server) holding(r *http.Request, held int64, release func()) *reservation {
-	return &reservation{take: func(n int64) (func(), error) { return s.reserve(r, n) }, held: held, release: release}
+	return &reservation{
+		take: func(n int64) (func(), error) { return s.reserve(r, n) },
+		try:  func(held, more int64) (func(), bool) { return s.tryReserve(r.Context(), held, more) },
+		held: held, release: release,
+	}
 }

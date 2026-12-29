@@ -136,8 +136,8 @@ func (t *searchTips) retryAfter(repo string) int {
 	return int(min(max(d, time.Second), searchRetryMax).Round(time.Second) / time.Second)
 }
 
-// searchRefs are the walk refs and their upstream tips, in name order.
-func (s *Server) searchRefs() []string {
+// keptRefs are the walk refs and their upstream tips, in name order.
+func (s *Server) keptRefs() []string {
 	refs := slices.Sorted(maps.Keys(s.walkRefs))
 	for _, r := range refs[:len(refs):len(refs)] {
 		refs = append(refs, upstreamPrefix+r)
@@ -148,7 +148,7 @@ func (s *Server) searchRefs() []string {
 
 func (s *Server) searchIndexOf(ctx context.Context, repo store.Repo, tree gitpack.SHA) (*trigram.Index, trigram.State, string, error) {
 	pub := &searchmeta.Publisher{Meta: s.index, Repo: repo.String(), Clock: s.clock}
-	for _, ref := range s.searchRefs() {
+	for _, ref := range s.keptRefs() {
 		st, err := pub.Load(ctx, ref)
 		var corrupt *trigram.CorruptState
 		if errors.As(err, &corrupt) {
@@ -208,7 +208,7 @@ func (d damageStream) Next(ctx context.Context) ([]search.Candidate, error) {
 }
 
 func (s *Server) askSearchJob(ctx context.Context, repo store.Repo, commit gitpack.SHA) (bool, error) {
-	for _, name := range s.searchRefs() {
+	for _, name := range s.keptRefs() {
 		ref, err := s.index.Ref(ctx, repo.String(), name)
 		var elsewhere *meta.HomeElsewhere
 		if errors.Is(err, meta.ErrNotFound) || errors.As(err, &elsewhere) {

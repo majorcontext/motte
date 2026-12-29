@@ -1754,6 +1754,13 @@ type RawCommit struct {
 // that the read may need, which is more than the data for a commit that the pack stores as a delta. A client that
 // walks with Commit and the same limit visits the same commits, as far as the byte bound lets it.
 func (s *Service) CommitWalk(ctx context.Context, repo Repo, sha gitpack.SHA, limit int, maxBytes int64, grow func(held, footprint int64) error) ([]RawCommit, error) {
+	return s.CommitWalkNear(ctx, repo, sha, limit, maxBytes, grow, nil)
+}
+
+// CommitWalkNear is CommitWalk for a start whose history the kept walks of near probably share. It gives the same
+// answer, and takes the commits that a kept walk holds from there. It uses near only when the walk itself is not kept
+// and has more than its start.
+func (s *Service) CommitWalkNear(ctx context.Context, repo Repo, sha gitpack.SHA, limit int, maxBytes int64, grow func(held, footprint int64) error, near *Near) (_ []RawCommit, err error) {
 	key, err := walkKey(repo, sha, limit, maxBytes)
 	if err != nil {
 		return nil, err
@@ -1771,7 +1778,14 @@ func (s *Service) CommitWalk(ctx context.Context, repo Repo, sha gitpack.SHA, li
 		}
 		return a.commits, nil
 	}
-	a, complete, err := s.walkCommits(ctx, repo, sha, limit, maxBytes, grow)
+	src := &walkSource{s: s, repo: repo, gen: gen, known: map[gitpack.SHA][]byte{}}
+	ctx, end := StartSpan(ctx, "vcs.commit_walk", attribute.Int("limit", limit))
+	var a walkAnswer
+	defer func() { end(err, attribute.Int("commits", len(a.commits)), attribute.Int("kept_commits", src.given)) }()
+	if limit >= walkSourceMin {
+		src.near = near
+	}
+	a, complete, err := s.walkCommits(ctx, repo, sha, limit, maxBytes, grow, src)
 	if err != nil {
 		return nil, err
 	}
@@ -1781,7 +1795,10 @@ func (s *Service) CommitWalk(ctx context.Context, repo Repo, sha gitpack.SHA, li
 	return a.commits, nil
 }
 
-func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, limit int, maxBytes int64, grow func(held, footprint int64) error) (walkAnswer, bool, error) {
+// walkCommits reads the start commit from the repository, so a start that the repository lacks is not found, and every
+// other commit from src when it has it. It starts to read ahead after src has its walks, so it reads ahead only what
+// they lack.
+func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, limit int, maxBytes int64, grow func(held, footprint int64) error, src *walkSource) (walkAnswer, bool, error) {
 	v, err := s.view(ctx, repo)
 	if err != nil {
 		return walkAnswer{}, false, err
@@ -1790,23 +1807,39 @@ func (s *Service) walkCommits(ctx context.Context, repo Repo, sha gitpack.SHA, l
 	v.walk = &walkLocs{misses: map[int]int{}, direct: map[gitpack.SHA]bool{}}
 	ctx = withWarm(ctx)
 	v.preload(ctx)
-	ahead, charge := v.graphAhead(ctx, limit), int64(walkAheadCharge)
+	ahead, charge := v.graphAhead(ctx, limit, src.known), int64(walkAheadCharge)
 	if ahead != nil && grow != nil && grow(0, charge) != nil {
 		ahead = nil
 	}
 	if ahead == nil {
 		charge = 0
 	}
+	src.charge = charge
 	n := 0
+	seek := src.near != nil
 	return runWalk(sha, limit, maxBytes, func(id gitpack.SHA, held int64, f *frontier) (gitpack.Type, []byte, error) {
+		n++
+		if id != sha {
+			if seek {
+				seek = false
+				src.find(ctx, held)
+			}
+			if d := src.commit(ctx, held, id); d != nil {
+				return gitpack.Commit, d, nil
+			}
+		}
 		var before func(int64) error
 		if grow != nil {
-			before = func(footprint int64) error { return grow(held, footprint+charge) }
+			before = func(footprint int64) error {
+				if src.keep(held, footprint) {
+					return nil
+				}
+				return grow(held, footprint+charge)
+			}
 		}
-		if ahead != nil {
-			ahead(id, f, n)
+		if ahead != nil && !seek {
+			ahead(id, f, n-1)
 		}
-		n++
 		t, d, err := v.getSized(ctx, id, before)
 		if errors.Is(err, errRelocate) {
 			return v.getSized(ctx, id, before)
@@ -2254,15 +2287,20 @@ const (
 	walkAheadCharge = 2<<20 + 64<<10
 )
 
-func (v *view) graphAhead(ctx context.Context, limit int) func(id gitpack.SHA, f *frontier, walked int) {
+func (v *view) graphAhead(ctx context.Context, limit int, known map[gitpack.SHA][]byte) func(id gitpack.SHA, f *frontier, walked int) {
 	if !slices.ContainsFunc(v.layers, func(l midx.Entry) bool { return l.IsNative() && graphID(l) != "" }) {
 		return nil
 	}
 	r := newReader(v)
 	var kept map[gitpack.SHA]bool
+	held := func(c gitpack.SHA) bool { return known[c] != nil }
 	parents := func(c gitpack.SHA) ([]gitpack.SHA, bool) {
 		if ctx.Err() != nil {
 			return nil, false
+		}
+		if d := known[c]; d != nil {
+			info, err := parseCommitInfo(gitpack.Commit, d)
+			return info.Parents, err == nil
 		}
 		gc, ok, err := v.graphCommit(ctx, c)
 		if err != nil || !ok {
@@ -2285,7 +2323,7 @@ func (v *view) graphAhead(ctx context.Context, limit int) func(id gitpack.SHA, f
 			return
 		}
 		last = walked
-		kept, native = r.prefetchKept(ctx, f.plan(id, min(walkAhead, limit-walked), parents))
+		kept, native = r.prefetchKept(ctx, f.plan(id, walkAhead, limit-walked, parents, held))
 	}
 }
 

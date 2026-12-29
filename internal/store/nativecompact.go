@@ -74,7 +74,7 @@ func (s *Service) compactNative(ctx context.Context, repo Repo, bud Budget) (boo
 		ctx, end := StartRootSpan(ctx, "vcs.maintain.compact", attribute.Int("layers", len(run)), attribute.String("class", midx.ClassNative))
 		var did opCount
 		err = s.buildNative(ctx, repo, v, run, sc, &did)
-		did.end(end, err, attribute.Int64("bytes_written", did.bytes), attribute.Int64("objects", did.objects))
+		did.end(ctx, end, err, attribute.Int64("bytes_written", did.bytes), attribute.Int64("objects", did.objects))
 		if errors.Is(err, errStale) {
 			return false, nil
 		}

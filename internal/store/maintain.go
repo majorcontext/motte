@@ -469,7 +469,7 @@ func (s *Service) mergeOnce(ctx context.Context, repo Repo, maxObjects int, try 
 	ctx, end := StartRootSpan(ctx, "vcs.maintain.merge", attribute.Int("layers", len(run)), attribute.String("class", run[0].Class), attribute.Bool("tail", try))
 	var did opCount
 	err = s.mergeRun(ctx, repo, run, try, &did)
-	did.end(end, err, attribute.Int64("objects", did.objects))
+	did.end(ctx, end, err, attribute.Int64("objects", did.objects))
 	if errors.Is(err, errStale) {
 		return records, false, nil
 	}
@@ -514,7 +514,7 @@ func (s *Service) compactWithin(ctx context.Context, repo Repo, format packForma
 	ctx, end := StartRootSpan(ctx, "vcs.maintain.compact", attribute.Int("layers", len(run)), attribute.String("class", run[0].Class))
 	var did opCount
 	err = s.compactRun(ctx, repo, run, conc, &did)
-	did.end(end, err, attribute.Int64("bytes_written", did.bytes), attribute.Int64("objects", did.objects))
+	did.end(ctx, end, err, attribute.Int64("bytes_written", did.bytes), attribute.Int64("objects", did.objects))
 	if errors.Is(err, errStale) {
 		return false, nil
 	}
@@ -563,11 +563,28 @@ type opCount struct {
 }
 
 // end ends the span of the run. A run that found no free memory is no error: a later pass does it.
-func (c *opCount) end(end func(error, ...attribute.KeyValue), err error, attrs ...attribute.KeyValue) {
+func (c *opCount) end(ctx context.Context, end func(error, ...attribute.KeyValue), err error, attrs ...attribute.KeyValue) {
 	if errors.Is(err, errNoMemory) {
 		c.skipped, err = true, nil
 	}
+	if err != nil {
+		attrs = append(attrs, attribute.String("cause", endCause(ctx, err)))
+	}
 	end(err, append(attrs, attribute.Int64("reserved_bytes", c.reserved), attribute.Bool("skipped", c.skipped))...)
+}
+
+// endCause names why a run ended with an error: another writer changed its layers first, the time budget of its step
+// ended, the service stopped it, or it failed. The first three are normal, and a later pass does the work.
+func endCause(ctx context.Context, err error) string {
+	switch {
+	case errors.Is(err, errStale):
+		return "lost_race"
+	case ctx.Err() == nil || !errors.Is(err, ctx.Err()):
+		return "failure"
+	case context.Cause(ctx) == errBudget:
+		return "time_budget"
+	}
+	return "stopped"
 }
 
 // spare takes bytes of MemoryBudget for work that no request waits on, or fails at once with errNoMemory. Such work
@@ -588,7 +605,7 @@ func (s *Service) spareFor(ctx context.Context, step string, bytes int64) (func(
 	if err != nil {
 		_, end := StartRootSpan(ctx, step)
 		did := opCount{reserved: bytes}
-		did.end(end, err)
+		did.end(ctx, end, err)
 	}
 	return release, err
 }

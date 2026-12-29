@@ -193,10 +193,13 @@ func (s *Server) getCommitWalk(w http.ResponseWriter, r *http.Request, c call) e
 			return store.ErrInvalid
 		}
 	}
-	grow := func(held, footprint int64) error {
-		return hold.grow(readCost(footprint, 3) + commitWalkCost*held)
+	cost := func(held, footprint int64) int64 { return readCost(footprint, 3) + commitWalkCost*held }
+	grow := func(held, footprint int64) error { return hold.grow(cost(held, footprint)) }
+	near := &store.Near{
+		Tips: func(ctx context.Context) []gitpack.SHA { return s.walkTips(ctx, c.repo) },
+		Room: func(held, footprint int64) bool { return hold.tryGrow(cost(held, footprint)) },
 	}
-	commits, err := s.objects.CommitWalk(r.Context(), c.repo, sha, limit, maxCommitWalkBytes, grow)
+	commits, err := s.objects.CommitWalkNear(r.Context(), c.repo, sha, limit, maxCommitWalkBytes, grow, near)
 	if err != nil {
 		return err
 	}

@@ -100,7 +100,8 @@ calibrate 0.037
 # The tests of the memory shares and of the wait for memory start 2 servers each: the one that holds the state and one with its own bucket or limits.
 # The test of the reads of the token table starts one server.
 # The test of bodies that do not arrive starts one server.
-count internal/server servers 178
+# The walk of a branch on a service with empty caches starts a server and a replica: 2.
+count internal/server servers 180
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.

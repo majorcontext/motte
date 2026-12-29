@@ -256,6 +256,22 @@ func (s *Server) keptRef(ref string) bool {
 	return s.walkRefs[ref]
 }
 
+// walkTips are the commits of the refs that the service keeps walks for. A ref that cannot be read is left out, because
+// a walk needs none of them.
+func (s *Server) walkTips(ctx context.Context, repo store.Repo) []gitpack.SHA {
+	var tips []gitpack.SHA
+	for _, name := range s.keptRefs() {
+		ref, err := s.index.Ref(ctx, repo.String(), name)
+		if err != nil {
+			continue
+		}
+		if tip, err := gitpack.ParseSHA(ref.Commit); err == nil && !slices.Contains(tips, tip) {
+			tips = append(tips, tip)
+		}
+	}
+	return tips
+}
+
 func drainTarget(w refWrite) string {
 	if w.Remove {
 		return ""

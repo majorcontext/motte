@@ -74,7 +74,7 @@ func (w *walkObjects) Reserve(_ context.Context, n int64) (func(), error) {
 	return func() {}, nil
 }
 
-func (w *walkObjects) CommitWalk(_ context.Context, _ store.Repo, _ gitpack.SHA, _ int, _ int64, grow func(held, footprint int64) error) ([]store.RawCommit, error) {
+func (w *walkObjects) CommitWalkNear(_ context.Context, _ store.Repo, _ gitpack.SHA, _ int, _ int64, grow func(held, footprint int64) error, _ *store.Near) ([]store.RawCommit, error) {
 	if err := grow(0, int64(len(w.data))); err != nil {
 		return nil, err
 	}
