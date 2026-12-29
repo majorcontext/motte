@@ -15,6 +15,9 @@ import (
 const (
 	maxWants = 10000
 	maxHaves = 100000
+	// maxPrefixes is the most ref-prefix lines that choose the refs of an answer. With more, the answer holds every ref,
+	// as that of git does: a client takes from it what it asked for.
+	maxPrefixes = 65536
 )
 
 // Upload serves the protocol v2 commands ls-refs and fetch of one repository.
@@ -85,6 +88,33 @@ func (u *Upload) Serve(ctx context.Context, w io.Writer, body io.Reader) error {
 	return RequestError("unsupported command")
 }
 
+// prefixSet is a sorted list of prefixes of which none starts with another one. A nil set matches every name.
+type prefixSet []string
+
+func newPrefixSet(prefixes []string) prefixSet {
+	if len(prefixes) > maxPrefixes {
+		return nil
+	}
+	slices.Sort(prefixes)
+	var set prefixSet
+	for _, p := range prefixes {
+		if len(set) == 0 || !strings.HasPrefix(p, set[len(set)-1]) {
+			set = append(set, p)
+		}
+	}
+	return set
+}
+
+// match looks only at the last prefix that is not after name: each text between a prefix of name and name starts with
+// that prefix too, so the set has no other one there.
+func (s prefixSet) match(name string) bool {
+	if len(s) == 0 {
+		return true
+	}
+	i, found := slices.BinarySearch(s, name)
+	return found || i > 0 && strings.HasPrefix(name, s[i-1])
+}
+
 func (u *Upload) lsRefs(ctx context.Context, w io.Writer, args []string) error {
 	var symrefs, peel bool
 	var prefixes []string
@@ -101,9 +131,7 @@ func (u *Upload) lsRefs(ctx context.Context, w io.Writer, args []string) error {
 			return RequestError("unsupported ls-refs argument")
 		}
 	}
-	match := func(name string) bool {
-		return len(prefixes) == 0 || slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(name, p) })
-	}
+	match := newPrefixSet(prefixes).match
 	type line struct {
 		name, text string
 		sha        gitpack.SHA
@@ -119,6 +147,9 @@ func (u *Upload) lsRefs(ctx context.Context, w io.Writer, args []string) error {
 		}
 	}
 	for _, r := range u.Refs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !match(r.Name) {
 			continue
 		}
