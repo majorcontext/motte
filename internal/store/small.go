@@ -160,24 +160,11 @@ func References(t gitpack.Type, data []byte) ([]gitpack.SHA, error) {
 	case gitpack.Blob:
 		return nil, nil
 	case gitpack.Commit:
-		var out []gitpack.SHA
-		for len(data) > 0 {
-			line, rest, _ := bytes.Cut(data, []byte("\n"))
-			if len(line) == 0 {
-				return out, nil
-			}
-			for _, p := range [...]string{"tree ", "parent "} {
-				if h, ok := bytes.CutPrefix(line, []byte(p)); ok {
-					sha, err := gitpack.ParseSHA(string(h))
-					if err != nil {
-						return nil, ErrInvalid
-					}
-					out = append(out, sha)
-				}
-			}
-			data = rest
+		tree, parents, _, ok := gitpack.CommitHead(data)
+		if !ok {
+			return nil, ErrInvalid
 		}
-		return out, nil
+		return append(parents, tree), nil
 	case gitpack.Tree:
 		var out []gitpack.SHA
 		for len(data) > 0 {

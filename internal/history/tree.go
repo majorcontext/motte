@@ -32,30 +32,11 @@ type Commit struct {
 }
 
 func ParseCommit(data []byte) (Commit, error) {
-	if !bytes.HasPrefix(data, []byte("tree ")) || len(data) < 45 {
+	tree, parents, _, ok := gitpack.CommitHead(data)
+	if !ok {
 		return Commit{}, ErrInvalid
 	}
-	tree, err := gitpack.ParseSHA(string(data[5:45]))
-	if err != nil {
-		return Commit{}, ErrInvalid
-	}
-	c := Commit{Tree: tree}
-	head, _, _ := bytes.Cut(data, []byte("\n\n"))
-	_, rest, more := bytes.Cut(head, []byte("\n"))
-	for more {
-		var line []byte
-		line, rest, more = bytes.Cut(rest, []byte("\n"))
-		p, ok := bytes.CutPrefix(line, []byte("parent "))
-		if !ok {
-			break
-		}
-		sha, err := gitpack.ParseSHA(string(p))
-		if err != nil {
-			return Commit{}, ErrInvalid
-		}
-		c.Parents = append(c.Parents, sha)
-	}
-	return c, nil
+	return Commit{Tree: tree, Parents: parents}, nil
 }
 
 func ParseTree(data []byte) ([]Entry, error) {

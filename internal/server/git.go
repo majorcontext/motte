@@ -468,6 +468,7 @@ func (s *Server) storePush(ctx context.Context, c call, push gitproto.Push, held
 	err := s.objects.ReceivePack(ctx, c.repo, push.Pack, held)
 	var attack *gitpack.CollisionError
 	var named *store.NameError
+	var order *store.OrderError
 	switch {
 	case errors.As(err, &attack):
 		return attack.Error(), nil
@@ -475,6 +476,8 @@ func (s *Server) storePush(ctx context.Context, c call, push gitproto.Push, held
 		return fmt.Sprintf("the name of %q is not allowed in a tree; an old repository with such a name comes in by the import route", named.Path), nil
 	case errors.Is(err, store.ErrDuplicateName):
 		return "pack has a tree that names an entry twice", nil
+	case errors.As(err, &order):
+		return fmt.Sprintf("the header of commit %s is not in the git order, one tree line and then the parent lines; an old repository with such a commit comes in by the import route", order.Commit), nil
 	case errors.Is(err, store.ErrInvalid):
 		return "invalid pack", nil
 	case errors.Is(err, store.ErrTooLarge):

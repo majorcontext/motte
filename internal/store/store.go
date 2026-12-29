@@ -22,7 +22,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"unicode/utf8"
 	"weak"
 
@@ -743,7 +742,11 @@ func (s *Service) receivePack(ctx context.Context, repo Repo, pack []byte, held 
 	}
 	if check == nil {
 		check = func(v *view, objs []gitpack.Object) error {
-			return checkNames(ctx, objs, func(shas []gitpack.SHA) ([]bool, error) { return newReader(v).Has(ctx, shas) }, more, external)
+			has := func(shas []gitpack.SHA) ([]bool, error) { return newReader(v).Has(ctx, shas) }
+			if err := checkCommits(objs, has); err != nil {
+				return err
+			}
+			return checkNames(ctx, objs, has, more, external)
 		}
 	}
 	if err := check(v, objs); err != nil {
@@ -1694,46 +1697,22 @@ func (v *view) commit(ctx context.Context, sha gitpack.SHA, grow func(size int64
 	return parseCommitInfo(t, d)
 }
 
+// firstTime and lastTime are the seconds of the years 1 to 9999, the ones that a time in RFC 3339 can have.
+const firstTime, lastTime = -62135596800, 253402300799
+
 func parseCommitInfo(t gitpack.Type, d []byte) (CommitInfo, error) {
-	if t != gitpack.Commit || !bytes.HasPrefix(d, []byte("tree ")) || len(d) < 45 {
+	if t != gitpack.Commit {
 		return CommitInfo{}, ErrInvalid
 	}
-	tree, err := gitpack.ParseSHA(string(d[5:45]))
-	if err != nil {
+	tree, parents, rest, ok := gitpack.CommitHead(d)
+	if !ok {
 		return CommitInfo{}, ErrInvalid
 	}
-	info := CommitInfo{Tree: tree}
-	head, _, _ := bytes.Cut(d, []byte("\n\n"))
-	_, head, _ = bytes.Cut(head, []byte("\n"))
-	for len(head) > 0 {
-		var line []byte
-		line, head, _ = bytes.Cut(head, []byte("\n"))
-		rest, ok := bytes.CutPrefix(line, []byte("parent "))
-		if !ok {
-			break
-		}
-		if len(rest) != 40 {
-			return CommitInfo{}, ErrInvalid
-		}
-		p, err := gitpack.ParseSHA(string(rest))
-		if err != nil {
-			return CommitInfo{}, ErrInvalid
-		}
-		info.Parents = append(info.Parents, p)
+	when := midx.CommitTime(rest)
+	if when < firstTime || when > lastTime {
+		when = 0
 	}
-	var sec int64
-	if i := bytes.Index(d, []byte("\ncommitter ")); i >= 0 {
-		line := d[i+1:]
-		if j := bytes.IndexByte(line, '\n'); j >= 0 {
-			line = line[:j]
-		}
-		if j := bytes.LastIndexByte(line, '>'); j >= 0 {
-			f := bytes.TrimLeftFunc(line[j+1:], unicode.IsSpace)
-			_, _ = fmt.Sscanf(string(f[:min(len(f), midx.MaxTimeDigits)]), "%d", &sec)
-		}
-	}
-	info.Time = time.Unix(sec, 0).UTC()
-	return info, nil
+	return CommitInfo{Tree: tree, Parents: parents, Time: time.Unix(when, 0).UTC()}, nil
 }
 
 // commitWalkWindow is the size of the aligned pack ranges that a commit walk reads: the commits of a history lie near each
@@ -2109,6 +2088,38 @@ func sortedShas(shas []gitpack.SHA) []gitpack.SHA {
 }
 
 func isBlobEntry(e Entry) bool { return e.Mode != 0o40000 && e.Mode != 0o160000 }
+
+// OrderError is a pushed commit whose header git does not read, or that has a tree or a parent outside of its first
+// lines.
+type OrderError struct{ Commit gitpack.SHA }
+
+func (e *OrderError) Error() string {
+	return "store: the header of a commit is not in the git order: " + e.Commit.String()
+}
+
+func (e *OrderError) Is(target error) bool { return target == ErrInvalid }
+
+// checkCommits is an OrderError when objs has a commit that is not in the order of git and that the repository does not
+// hold.
+func checkCommits(objs []gitpack.Object, has func([]gitpack.SHA) ([]bool, error)) error {
+	var found []gitpack.SHA
+	for _, o := range objs {
+		if o.Type == gitpack.Commit && !gitpack.CommitInOrder(o.Data) {
+			found = append(found, gitpack.Hash(o.Type, o.Data))
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	held, err := has(found)
+	if err != nil {
+		return err
+	}
+	if i := slices.Index(held, false); i >= 0 {
+		return &OrderError{found[i]}
+	}
+	return nil
+}
 
 // refuseDuplicateNames is ErrDuplicateName for a tree that names an entry twice, and nil for any other object.
 func refuseDuplicateNames(t gitpack.Type, data []byte) error {

@@ -4,7 +4,6 @@
 package hist
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -506,11 +505,16 @@ func (d *Dir) Walk(commit gitpack.SHA, limit int) ([]gitpack.Object, bool) {
 			d.Stats.Misses.Add(1)
 			return nil, false
 		}
+		_, parents, _, ok := gitpack.CommitHead(data)
+		if !ok {
+			d.Stats.Misses.Add(1)
+			return nil, false
+		}
 		if bytes += len(data); bytes > maxWalkBytes && len(out) > 0 {
 			break
 		}
 		out = append(out, gitpack.Object{Type: gitpack.Commit, Data: data})
-		for _, p := range parents(data) {
+		for _, p := range parents {
 			if !seen[p] {
 				seen[p] = true
 				queue = append(queue, p)
@@ -519,21 +523,4 @@ func (d *Dir) Walk(commit gitpack.SHA, limit int) ([]gitpack.Object, bool) {
 	}
 	d.Stats.Hits.Add(1)
 	return out, true
-}
-
-func parents(commit []byte) []gitpack.SHA {
-	var out []gitpack.SHA
-	for rest := commit; len(rest) > 0; {
-		var line []byte
-		line, rest, _ = bytes.Cut(rest, []byte("\n"))
-		if len(line) == 0 {
-			break
-		}
-		if h, ok := bytes.CutPrefix(line, []byte("parent ")); ok && len(h) == 40 {
-			if s, err := gitpack.ParseSHA(string(h)); err == nil {
-				out = append(out, s)
-			}
-		}
-	}
-	return out
 }

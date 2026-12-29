@@ -3,9 +3,9 @@ package store
 import (
 	"bytes"
 	"sort"
-	"strconv"
 
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/midx"
 )
 
 // orderMeta puts the commits first, newest first, then the tags, then the trees in breadth-first order from the
@@ -66,24 +66,8 @@ func orderMeta(objs []gitpack.Object) []gitpack.Object {
 }
 
 func parseCommit(data []byte) (when int64, tree gitpack.SHA) {
-	head, _, _ := bytes.Cut(data, []byte("\n\n"))
-	for len(head) > 0 {
-		var l []byte
-		l, head, _ = bytes.Cut(head, []byte("\n"))
-		switch {
-		case bytes.HasPrefix(l, []byte("tree ")) && len(l) == 45:
-			tree, _ = gitpack.ParseSHA(string(l[5:]))
-		case bytes.HasPrefix(l, []byte("committer ")):
-			f := bytes.TrimRight(l, " ")
-			if i := bytes.LastIndexByte(f, ' '); i >= 0 {
-				f = bytes.TrimRight(f[:i], " ")
-				if j := bytes.LastIndexByte(f, ' '); j >= 0 && len(f)-j-1 <= 20 {
-					when, _ = strconv.ParseInt(string(f[j+1:]), 10, 64)
-				}
-			}
-		}
-	}
-	return when, tree
+	c, _ := midx.ParseCommit(gitpack.SHA{}, data)
+	return c.Time, c.Tree
 }
 
 func childTrees(data []byte) []gitpack.SHA {

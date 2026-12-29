@@ -53,3 +53,14 @@ func TestACommitHeaderOfManyLinesParsesWithoutAnAllocationForEachLine(t *testing
 		}
 	}
 }
+
+func TestACommitTimeOutsideOfTheYearsOfRFC3339Is1970(t *testing.T) {
+	t.Parallel()
+	head := "tree " + gitpack.Hash(gitpack.Tree, nil).String() + "\nauthor a <a> 1 +0000\ncommitter a <a> "
+	for when, want := range map[string]int64{"253402300799": 253402300799, "253402300800": 0, "18446744073709551615": 0, "-5": -5, "5x": 0} {
+		info, err := parseCommitInfo(gitpack.Commit, []byte(head+when+" +0000\n\nm\n"))
+		if err != nil || info.Time.Unix() != want {
+			t.Errorf("the time of a commit at %s = %v %v, want %d", when, info.Time.Unix(), err, want)
+		}
+	}
+}
