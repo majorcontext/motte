@@ -99,6 +99,8 @@ func TestACSIPluginLogsAFUSEServerThatEndsUnderAMountInUse(t *testing.T) {
 	second.mustLog(t, answers)
 	mustLose(second, "w-moved", "r-moved", nil)
 	publish(second, "w-new", "r-new")
+	// A plugin that starts before the promotion refuses for another reason: the second one does not own the cache yet.
+	second.mustLog(t, "the node cache is promoted")
 	mustLose(second, "w-new", "r-new", func() {
 		refused := r.start(t, "the refused plugin", bin, flags...)
 		refused.mustEnd(t)
