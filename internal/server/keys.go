@@ -39,8 +39,12 @@ func keyView(k meta.Key) api.Key {
 		}
 		return v.UTC().Format(time.RFC3339)
 	}
-	return api.Key{Kid: k.Kid, Principal: k.Principal, PublicKey: base64.StdEncoding.EncodeToString(k.Public), Class: string(k.Class),
-		Scopes: append([]string{}, k.Scopes...), Repos: append([]string{}, k.Repos...), CreatedAt: at(k.CreatedAt), RevokedAt: at(k.RevokedAt)}
+	node := ""
+	if k.Class == meta.KeyNode {
+		node = k.Principal
+	}
+	return api.Key{Node: node, Kid: k.Kid, Principal: k.Principal, PublicKey: base64.StdEncoding.EncodeToString(k.Public), Class: string(k.Class),
+		Scopes: append([]string{}, k.Scopes...), Repos: append([]string{}, k.Repos...), CreatedAt: at(k.CreatedAt), RevokedAt: at(k.RevokedAt), ExpiresAt: at(k.ExpiresAt)}
 }
 
 func (s *Server) createKey(w http.ResponseWriter, r *http.Request, c call) error {

@@ -36,6 +36,8 @@ type call struct {
 	actor *meta.Actor
 	// home is the server that owns the refs of repo, and empty when it is this one.
 	home string
+	// node is the node whose registered key signed the grant, and empty for every other credential.
+	node string
 	// visible is what the credential of a route of registerNamed names.
 	visible access.Visible
 }
@@ -274,7 +276,7 @@ func (s *Server) serve(mux *http.ServeMux, pattern string, fn handlerFunc, scope
 			}
 		}()
 		c, err := s.auth(r, authn, scopes, challenge == "", named)
-		if err == nil && actor.Device != "" {
+		if err == nil && actor.Device != "" && c.node == "" {
 			c.actor = actor
 		} else if err == nil && c.claims.OnBehalf != nil {
 			c.actor = s.onBehalf(ctx, c.claims.OnBehalf)
@@ -313,16 +315,19 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope,
 		return call{}, errUnauthorized
 	}
 	c := call{claims: claims}
+	if signer, ok := r.Context().Value(actorKey{}).(*meta.Actor); ok && signer.Class == meta.KeyNode {
+		c.node = signer.Principal
+	}
 	if c.fromServer() && serverRoutes[r.Pattern] != claims.Scope || !c.fromServer() && !slices.Contains(scopes, claims.Scope) {
 		return call{}, errWrongScope
 	}
-	if claims.Scope == grant.ScopeOperator || named && claims.Scope != grant.ScopeNode {
+	if claims.Scope == grant.ScopeOperator || claims.Scope == grant.ScopeNodeKey || named && claims.Scope != grant.ScopeNode {
 		return c, nil
 	}
 	if c.repo, err = store.ParseRepo(claims.Repo); err != nil {
 		return call{}, errUnauthorized
 	}
-	if claims.Scope == grant.ScopeNode && s.noLive[r.Pattern] {
+	if claims.Scope == grant.ScopeNode && (r.Pattern == bindRoute || s.noLive[r.Pattern] && c.node == "") {
 		return c, nil
 	}
 	if claims.Scope != grant.ScopeNode {
@@ -339,10 +344,13 @@ func (s *Server) auth(r *http.Request, authn authenticate, scopes []grant.Scope,
 		return c, nil
 	}
 	start := time.Now()
-	err = s.fenced(claims).Live(r.Context(), claims.WS, claims.Epoch, claims.Repo)
+	fence, err := s.fenced(c).Live(r.Context(), claims.WS, claims.Epoch, claims.Repo)
 	trace.SpanFromContext(r.Context()).SetAttributes(attribute.Int64("live_us", time.Since(start).Microseconds()))
 	if errors.Is(err, meta.ErrRepoDeleted) {
 		s.confirmDeleted(r.Context(), c.repo)
+	}
+	if err == nil {
+		s.countNode(c, fence)
 	}
 	return c, authError(err)
 }

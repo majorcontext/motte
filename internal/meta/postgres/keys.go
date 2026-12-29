@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"go.majorcontext.com/motte/internal/meta/sqlcore"
 	"go.majorcontext.com/motte/meta"
 )
 
@@ -39,7 +40,8 @@ func (s *Store) inTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
 }
 
 func (s *Store) Keys(ctx context.Context) ([]meta.Key, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT kid, principal, public, class, scopes, repos, created_at, revoked_at FROM keys ORDER BY created_at, kid COLLATE "C"`)
+	rows, err := s.Pool.Query(ctx, `SELECT kid, principal, public, class, scopes, repos, created_at, revoked_at, NULL::timestamptz FROM keys
+		UNION ALL SELECT kid, node, public, 'node', '{}', '{}', created_at, revoked_at, expires_at FROM node_keys ORDER BY created_at, kid`)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: list keys: %w", err)
 	}
@@ -48,8 +50,8 @@ func (s *Store) Keys(ctx context.Context) ([]meta.Key, error) {
 	for rows.Next() {
 		var k meta.Key
 		var class string
-		var revoked *time.Time
-		if err := rows.Scan(&k.Kid, &k.Principal, &k.Public, &class, &k.Scopes, &k.Repos, &k.CreatedAt, &revoked); err != nil {
+		var revoked, expires *time.Time
+		if err := rows.Scan(&k.Kid, &k.Principal, &k.Public, &class, &k.Scopes, &k.Repos, &k.CreatedAt, &revoked, &expires); err != nil {
 			return nil, fmt.Errorf("postgres: list keys: %w", err)
 		}
 		k.Class, k.CreatedAt = meta.KeyClass(class), k.CreatedAt.UTC()
@@ -59,9 +61,54 @@ func (s *Store) Keys(ctx context.Context) ([]meta.Key, error) {
 		if revoked != nil {
 			k.RevokedAt = revoked.UTC()
 		}
+		if expires != nil {
+			k.ExpiresAt = expires.UTC()
+		}
 		out = append(out, k)
 	}
 	return out, rows.Err()
+}
+
+// PutNodeKey locks the table against other writers, because the limit counts rows that another key of the node adds.
+func (s *Store) PutNodeKey(ctx context.Context, k meta.Key, now time.Time, actor meta.Actor) (bool, error) {
+	created := false
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `LOCK TABLE node_keys IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return err
+		}
+		var node string
+		var revoked bool
+		err := tx.QueryRow(ctx, `SELECT node, revoked_at IS NOT NULL FROM node_keys WHERE kid = $1`, k.Kid).Scan(&node, &revoked)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		created = err != nil
+		tag, err := tx.Exec(ctx, `INSERT INTO node_keys (kid, node, public, created_at, expires_at) SELECT $1, $2, $3, $4, $5
+			WHERE (SELECT count(*) FROM node_keys WHERE node = $2 AND kid <> $1 AND revoked_at IS NULL AND expires_at > $4) < $6
+			ON CONFLICT (kid) DO UPDATE SET expires_at = GREATEST(node_keys.expires_at, excluded.expires_at)
+			WHERE node_keys.revoked_at IS NULL AND node_keys.node = excluded.node`, k.Kid, k.Principal, k.Public, now, k.ExpiresAt, meta.MaxNodeKeys)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return sqlcore.NodeKeyRefused(!created, node, k.Principal, revoked)
+		}
+		if !created {
+			return nil
+		}
+		return insertAudit(ctx, tx, meta.KeyAudit(meta.KeyAddRoute, meta.KeyAdded, k.Kid, actor))
+	})
+	if err != nil {
+		return false, opErr("put node key", err)
+	}
+	return created, nil
+}
+
+func (s *Store) PruneNodeKeys(ctx context.Context, before time.Time) error {
+	if _, err := s.Pool.Exec(ctx, `DELETE FROM node_keys WHERE expires_at < $1`, before); err != nil {
+		return opErr("prune node keys", err)
+	}
+	return nil
 }
 
 func (s *Store) SetKeyRepos(ctx context.Context, kid string, repos []string, actor meta.Actor) error {
@@ -89,7 +136,11 @@ func (s *Store) RevokeKey(ctx context.Context, kid string, actor meta.Actor) err
 				return err
 			}
 		} else {
-			tag, err := tx.Exec(ctx, `UPDATE keys SET revoked_at = COALESCE(revoked_at, now()) WHERE kid = $1`, kid)
+			table := "keys"
+			if sqlcore.IsNodeKid(kid) {
+				table = "node_keys"
+			}
+			tag, err := tx.Exec(ctx, `UPDATE `+table+` SET revoked_at = COALESCE(revoked_at, now()) WHERE kid = $1`, kid)
 			if err != nil {
 				return err
 			}

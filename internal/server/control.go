@@ -29,6 +29,10 @@ func (s *Server) registerControlPlane(mux *http.ServeMux) {
 	s.handle(mux, "PUT /v1/repos/{path}", s.putRepo, grant.ScopeOperator)
 	s.handle(mux, "DELETE /v1/repos/{path}", s.deleteRepo, grant.ScopeOperator)
 	s.handle(mux, "PUT /v1/workspaces/{id}/claim", s.claim, grant.ScopeOperator)
+	if s.nodeKeys {
+		s.handle(mux, bindRoute, s.bindWorkspace, grant.ScopeNode)
+		s.handle(mux, "POST /v1/node-keys", s.putNodeKey, grant.ScopeNodeKey)
+	}
 	s.handle(mux, "POST /v1/workspaces/{id}/flush", s.flush, grant.ScopeOperator)
 	s.handle(mux, "DELETE /v1/workspaces/{id}", s.deleteWorkspace, grant.ScopeOperator)
 	s.registerUserTokens(mux)

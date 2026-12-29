@@ -207,7 +207,7 @@ func fencedWritesRefuse(t *testing.T, s meta.Store, sfx string) {
 		{"create repo of the same text", func() error { return s.CreateRepo(ctx, meta.Repo{Path: otherPath, Name: "n", Owner: "o"}, rt, commitA) }},
 		{"claim of a workspace", func() error { _, err := s.Claim(ctx, ws, 2, "o1", rt); return err }},
 		{"claim of a new workspace", func() error { _, err := s.Claim(ctx, newWS, 1, "o1", rt); return err }},
-		{"live", func() error { return s.Live(ctx, ws, 1, rt) }},
+		{"live", func() error { _, err := s.Live(ctx, ws, 1, rt); return err }},
 		{"report", func() error { return s.Report(ctx, ws, 1, rt, 2, "", opB, commitB) }},
 		{"flush", func() error { return s.Flush(ctx, ws, 1, 2, "", opB, commitB) }},
 		{"swap op heads", func() error { _, err := s.SwapOpHeads(ctx, ws, 1, rt, 1, []string{opB}); return err }},

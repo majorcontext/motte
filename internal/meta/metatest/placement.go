@@ -1,6 +1,7 @@
 package metatest
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -42,7 +43,7 @@ func placementOrder(t *testing.T, s meta.Store) {
 		}
 	}
 	claimAs(t, s, 4, 1, "n1")
-	ok(t, s.Live(ctx, "ws1", 4, repoText))
+	ok(t, live(s, 4, repoText))
 	for _, c := range []struct {
 		at   meta.Place
 		want error
@@ -52,10 +53,23 @@ func placementOrder(t *testing.T, s meta.Store) {
 		{meta.Place{Placement: 1, Node: "n2"}, meta.ErrBoundElsewhere},
 		{meta.Place{Placement: 2, Node: "n1"}, meta.ErrClaimLost},
 	} {
-		is(t, s.At(c.at).Live(ctx, "ws1", 4, repoText), c.want)
+		is(t, live(s.At(c.at), 4, repoText), c.want)
 	}
 	claimAs(t, s, 4, 2, "")
-	is(t, s.At(meta.Place{Placement: 2, Node: "n1"}).Live(ctx, "ws1", 4, repoText), meta.ErrNotBound)
+	second := s.At(meta.Place{Placement: 2, Node: "n1"})
+	is(t, live(second, 4, repoText), meta.ErrNotBound)
+	is(t, s.At(meta.Place{Placement: 1, Node: "n1"}).Bind(ctx, "ws1", 4, repoText), meta.ErrClaimLost)
+	is(t, second.Bind(ctx, "ws1", 3, repoText), meta.ErrClaimLost)
+	is(t, second.Bind(ctx, "ws1", 4, "gh:acme/other"), meta.ErrWrongRepo)
+	is(t, second.Bind(ctx, "ws2", 4, repoText), meta.ErrNotFound)
+	is(t, live(second, 4, repoText), meta.ErrNotBound)
+	for range 2 {
+		ok(t, second.Bind(ctx, "ws1", 4, repoText))
+	}
+	is(t, s.At(meta.Place{Placement: 2, Node: "n2"}).Bind(ctx, "ws1", 4, repoText), meta.ErrBoundElsewhere)
+	if f, err := second.Live(ctx, "ws1", 4, repoText); err != nil || f.Placement != 2 || f.Node != "n1" {
+		t.Errorf("Live after the bind = %+v, %v", f, err)
+	}
 }
 
 // earlierPlacementNeverWrites reaches the write statements as a request that passed Live before a claim with a higher
@@ -120,16 +134,26 @@ func earlierPlacementNeverWrites(t *testing.T, s meta.Store) {
 func oneNodeBinds(t *testing.T, s meta.Store) {
 	claimAs(t, s, 1, 1, "")
 	bound := make([]string, racers)
-	for _, err := range race(func(i int) error {
+	for i, err := range race(func(i int) error {
+		if i%2 == 0 {
+			return s.At(meta.Place{Placement: 1, Node: fmt.Sprintf("n%d", i)}).Bind(ctx, "ws1", 1, repoText)
+		}
 		w, err := s.ClaimAs(ctx, "ws1", meta.Claim{Epoch: 1, Placement: 1, Node: fmt.Sprintf("n%d", i), Owner: "o1", Repo: repoText})
 		bound[i] = w.Node
 		return err
 	}) {
-		ok(t, err)
+		switch {
+		case err == nil && i%2 == 0:
+			bound[i] = fmt.Sprintf("n%d", i)
+		case !errors.Is(err, meta.ErrBoundElsewhere):
+			ok(t, err)
+		}
 	}
+	f, err := s.Live(ctx, "ws1", 1, repoText)
+	ok(t, err)
 	for i, n := range bound {
-		if n == "" || n != bound[0] {
-			t.Errorf("claim %d saw the node %q and claim 0 %q", i, n, bound[0])
+		if f.Node == "" || n != f.Node && (n != "" || i%2 == 1) {
+			t.Errorf("writer %d saw the node %q, and the stored one is %q", i, n, f.Node)
 		}
 	}
 }

@@ -165,6 +165,32 @@ func (v *Verifier) ServerClaims(r *http.Request, audience string) (grant.Claims,
 	return claims, p, err
 }
 
+// NodeClaims verifies the grant of r that the registered key of a node signed. The principal is the node, with the kid as
+// its device. The claims have the scope node and a placement, because only the binding of a placement says that the
+// node may act for the workspace: the caller checks it.
+func (v *Verifier) NodeClaims(r *http.Request) (grant.Claims, identity.Principal, error) {
+	grantFn := v.Grant
+	if grantFn == nil {
+		grantFn = RequestGrant
+	}
+	var held Resolved
+	claims, err := grant.VerifyAt(grantFn(r), v.Audience, v.now(), func(kid string) (signing.Public, []grant.Scope, bool) {
+		if !strings.HasPrefix(kid, meta.NodeKidPrefix) {
+			return signing.Public{}, nil, false
+		}
+		var ok bool
+		held, ok = v.registered(r.Context(), kid, meta.NodeKidPrefix)
+		return held.Public, []grant.Scope{grant.ScopeNode}, ok
+	})
+	// The lookup can wait for a read of the registry, so the clock of VerifyAt can lie before the end of the grant.
+	if err != nil || v.now().Unix() >= claims.Exp || claims.Placement == 0 || held.Principal.Class != string(meta.KeyNode) {
+		return grant.Claims{}, identity.Principal{}, ErrRefused
+	}
+	p := held.Principal
+	p.Exp = time.Unix(claims.Exp, 0)
+	return claims, p, nil
+}
+
 // within gives the claims and the principal of held when claims lie within its rights.
 func (v *Verifier) within(held Resolved, claims grant.Claims, err error) (grant.Claims, identity.Principal, error) {
 	// The lookup can wait for a read of the registry, so the clock of VerifyWith can lie before the end of the grant.
@@ -299,7 +325,7 @@ func (v *Verifier) device(ctx context.Context, kid string) (meta.Key, bool) {
 			return meta.Key{}, false
 		}
 		k, ok := s.byKid[kid]
-		return k, ok && k.RevokedAt.IsZero() && k.Class != meta.KeyAgent && len(k.Public) > 0
+		return k, ok && k.RevokedAt.IsZero() && (k.ExpiresAt.IsZero() || v.now().Before(k.ExpiresAt)) && k.Class != meta.KeyAgent && len(k.Public) > 0
 	}
 	if s := v.snap.Load(); s != nil {
 		if _, held := s.byKid[kid]; held {

@@ -14,6 +14,7 @@ import (
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/identity/devicekey"
 	"go.majorcontext.com/motte/internal/server"
 	"go.majorcontext.com/motte/meta/sqlite"
 	"go.majorcontext.com/motte/testserver"
@@ -91,7 +92,7 @@ func TestSpecRouteTableMatchesTheRegisteredRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	srv := server.New(server.Config{Search: true, SmallCommit: true, HistoryPack: true, History: true, Meta: db})
+	srv := server.New(server.Config{Search: true, SmallCommit: true, HistoryPack: true, History: true, NodeKeys: true, DeviceKeys: &devicekey.Verifier{Keys: db}, Meta: db})
 	t.Cleanup(srv.Close)
 	registered := map[string][]grant.Scope{}
 	for _, r := range server.Routes(srv) {
@@ -186,17 +187,23 @@ func routerMiss(r reply) bool {
 	return r.status == http.StatusNotFound && msg == "Not Found" || r.code == string(api.CodeMethodNotAllowed)
 }
 
-var matrixScopes = []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWrite, grant.ScopeImport, grant.ScopeOperator, grant.ScopeMerge}
+var matrixScopes = []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWrite, grant.ScopeImport, grant.ScopeOperator, grant.ScopeMerge, grant.ScopeBind, grant.ScopeNodeKey}
 
 func TestEveryRouteAcceptsExactlyTheScopesOfTheSpecTable(t *testing.T) {
 	t.Parallel()
 	e := newEnvOn(t, func(t testing.TB) *testserver.Server {
-		return testserver.Start(t, testserver.WithSearch(), testserver.WithSmallCommit(), testserver.WithHistoryPack(), testserver.WithHistory())
+		return testserver.Start(t, testserver.WithSearch(), testserver.WithSmallCommit(), testserver.WithHistoryPack(), testserver.WithHistory(), testserver.WithNodeKeys())
 	})
 	e.want(e.claim("ws1", 1, repoText), 200, "")
+	unbound := grant.Claims{Scope: grant.ScopeBind, WS: pathValue["id"], Epoch: 1, Placement: 1, Repo: repoText}
+	e.want(e.place(unbound.WS, 1, 1, "", repoText), 200, "")
+	ticket := e.mint(e.Operator, unbound)
+	unbound.Scope = grant.ScopeNode
+	ofNodeKey := e.mint(e.nodeOf("n1"), unbound)
 	tokens := map[grant.Scope]string{
 		grant.ScopeNode: e.nodeGrant("ws1", 1), grant.ScopeRead: e.readGrant(repoText), grant.ScopeWrite: e.WriteGrant(t, repoText),
 		grant.ScopeImport: e.importGrant(repoText), grant.ScopeOperator: e.operator(), grant.ScopeMerge: e.MergeGrant(t, repoText),
+		grant.ScopeBind: ticket, grant.ScopeNodeKey: e.mint(e.Operator, grant.Claims{Scope: grant.ScopeNodeKey}),
 	}
 	for _, r := range specRoutes(t) {
 		method, _, _ := strings.Cut(r.pattern, " ")
@@ -221,6 +228,9 @@ func TestEveryRouteAcceptsExactlyTheScopesOfTheSpecTable(t *testing.T) {
 				token := tokens[sc]
 				if r.pattern == "GET /v1/repos/{path}" && sc == grant.ScopeRead {
 					token = e.readGrant("native:" + pathValue["path"])
+				}
+				if r.pattern == "PUT /v1/workspaces/{id}/binding" && sc == grant.ScopeNode {
+					token = ofNodeKey
 				}
 				got := e.call(method, path, token, body)
 				if routerMiss(got) {

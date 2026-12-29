@@ -69,6 +69,7 @@ func TestOnlyAGrantOfAConfiguredKeyNamesItsCaller(t *testing.T) {
 	}{
 		{grant.Claims{Kid: "ak_1", Subject: "x", WS: "w1"}, device, "key:dk_1"},
 		{grant.Claims{Subject: "p"}, &meta.Actor{}, "person:p"},
+		{grant.Claims{Kid: "nk_1", WS: "w1"}, &meta.Actor{Principal: "n1", Device: "nk_1", Class: meta.KeyNode}, "ws:w1"},
 		{grant.Claims{Kid: "cp", Subject: "x", WS: "w1", OnBehalf: &grant.OnBehalf{Device: "dk_1"}}, &meta.Actor{}, "ws:w1"},
 		{grant.Claims{Kid: "cp", Subject: "x"}, &meta.Actor{}, "for:cp:x"},
 	} {

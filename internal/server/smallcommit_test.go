@@ -16,6 +16,7 @@ import (
 
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
+	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/meta/smallstore"
 	"go.majorcontext.com/motte/meta"
@@ -208,6 +209,8 @@ func TestSmallCommitRepeatSurvivesAHigherClaim(t *testing.T) {
 	e.want(e.place("ws1", 2, 1, "", repoText), 200, "")
 	e.want(e.place("ws1", 2, 2, "", repoText), 200, "")
 	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", e.placeGrant("ws1", 2, 1), c2.request("c2", 2, 1, opOne)), 409, "vcs_claim_lost")
+	ofNodeKey := e.mint(e.nodeOf("n1"), grant.Claims{Scope: grant.ScopeNode, WS: "ws1", Epoch: 2, Placement: 2, Repo: repoText})
+	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", ofNodeKey, c2.request("c2", 2, 1, opOne)), 409, "vcs_not_bound")
 	fresh := e.nodeGrant("ws1", 2)
 	out := e.call(http.MethodGet, "/v1/vcs/commit-small/c1", fresh, nil)
 	e.want(out, 200, "")
@@ -223,6 +226,11 @@ func TestSmallCommitAndPlacementsAreOffByDefault(t *testing.T) {
 	e := newEnvLimits(t, testserver.Limits{})
 	e.want(e.claim("ws1", 1, repoText), 200, "")
 	e.want(e.place("ws1", 1, 1, "", repoText), http.StatusBadRequest, "vcs_node_keys_off")
+	for _, route := range []struct{ method, path string }{{http.MethodPost, "/v1/node-keys"}, {http.MethodPut, "/v1/workspaces/ws1/binding"}} {
+		if r := e.call(route.method, route.path, e.operator(), map[string]any{}); !routerMiss(r) {
+			t.Errorf("%s = %d %s, want the route to be absent", route.path, r.status, r.code)
+		}
+	}
 	r := e.call(http.MethodPost, "/v1/vcs/commit-small", e.nodeGrant("ws1", 1), map[string]any{})
 	if r.status != http.StatusNotFound && r.status != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want the route to be absent", r.status)

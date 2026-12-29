@@ -195,12 +195,25 @@ func (s *Store) wsFence(ctx context.Context, id string) (meta.Fence, error) {
 	return f, nil
 }
 
-func (s *Store) Live(ctx context.Context, id string, epoch uint64, repo string) error {
+func (s *Store) Live(ctx context.Context, id string, epoch uint64, repo string) (meta.Fence, error) {
 	f, err := s.wsFence(ctx, id)
 	if err != nil {
-		return err
+		return f, err
 	}
-	return f.Live(epoch, repo, s.at)
+	return f, f.Live(epoch, repo, s.at)
+}
+
+func (s *Store) Bind(ctx context.Context, id string, epoch uint64, repo string) error {
+	err := s.fenced(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE workspaces SET node = $5 WHERE id = $1 AND epoch = $2 AND repo = $3 AND placement = $4 AND placement > 0 AND node = '' AND deleted_at IS NULL`,
+			id, int64(epoch), repo, int64(s.at.Placement), s.at.Node)
+		return err
+	}, repo)
+	if err != nil {
+		return opErr("bind workspace", err)
+	}
+	_, err = s.Live(ctx, id, epoch, repo)
+	return err
 }
 
 func (s *Store) Delete(ctx context.Context, id string) error {

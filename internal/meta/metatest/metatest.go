@@ -250,19 +250,24 @@ func racingClaims(t *testing.T, s meta.Store) {
 			t.Errorf("claim %d returned the lower epoch %d", i+1, epochs[i])
 		}
 	}
-	ok(t, s.Live(ctx, "ws1", racers, repoText))
-	is(t, s.Live(ctx, "ws1", racers-1, repoText), meta.ErrClaimLost)
+	ok(t, live(s, racers, repoText))
+	is(t, live(s, racers-1, repoText), meta.ErrClaimLost)
+}
+
+func live(s meta.Store, epoch uint64, repo string) error {
+	_, err := s.Live(ctx, "ws1", epoch, repo)
+	return err
 }
 
 func liveOrder(t *testing.T, s meta.Store) {
-	is(t, s.Live(ctx, "ws1", 1, repoText), meta.ErrNotFound)
+	is(t, live(s, 1, repoText), meta.ErrNotFound)
 	claim(t, s, "ws1", 2)
-	ok(t, s.Live(ctx, "ws1", 2, repoText))
-	is(t, s.Live(ctx, "ws1", 1, "gh:acme/other"), meta.ErrWrongRepo)
-	is(t, s.Live(ctx, "ws1", 1, repoText), meta.ErrClaimLost)
-	is(t, s.Live(ctx, "ws1", 3, repoText), meta.ErrClaimLost)
+	ok(t, live(s, 2, repoText))
+	is(t, live(s, 1, "gh:acme/other"), meta.ErrWrongRepo)
+	is(t, live(s, 1, repoText), meta.ErrClaimLost)
+	is(t, live(s, 3, repoText), meta.ErrClaimLost)
 	ok(t, s.Delete(ctx, "ws1"))
-	is(t, s.Live(ctx, "ws1", 1, "gh:acme/other"), meta.ErrGone)
+	is(t, live(s, 1, "gh:acme/other"), meta.ErrGone)
 }
 
 func deleteRules(t *testing.T, s meta.Store) {

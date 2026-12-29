@@ -17,6 +17,10 @@ const (
 	CodeClaimLost          Code = "vcs_claim_lost"
 	CodeBoundElsewhere     Code = "vcs_bound_elsewhere"
 	CodeNodeKeysOff        Code = "vcs_node_keys_off"
+	CodeNotBound           Code = "vcs_not_bound"
+	CodeTicketRefused      Code = "vcs_ticket_refused"
+	CodeKeyRevoked         Code = "vcs_key_revoked"
+	CodeNodeKeyLimit       Code = "vcs_node_key_limit"
 	CodeSmallFull          Code = "vcs_small_full"
 	CodeSmallRefused       Code = "vcs_small_refused"
 	CodeSmallExpired       Code = "vcs_small_expired"
@@ -75,6 +79,10 @@ var statuses = map[Code]int{
 	CodeClaimLost:          http.StatusConflict,
 	CodeBoundElsewhere:     http.StatusConflict,
 	CodeNodeKeysOff:        http.StatusBadRequest,
+	CodeNotBound:           http.StatusConflict,
+	CodeTicketRefused:      http.StatusForbidden,
+	CodeKeyRevoked:         http.StatusConflict,
+	CodeNodeKeyLimit:       http.StatusConflict,
 	CodeSmallFull:          http.StatusServiceUnavailable,
 	CodeSmallRefused:       http.StatusConflict,
 	CodeSmallExpired:       http.StatusGone,
@@ -821,6 +829,35 @@ type Key struct {
 	Repos     []string `json:"repos"`
 	CreatedAt string   `json:"created_at"`
 	RevokedAt string   `json:"revoked_at,omitempty"`
+	// Node and ExpiresAt are set for a key of class "node" only. Its principal is the node too.
+	Node      string `json:"node,omitempty"`
+	ExpiresAt string `json:"expires_at,omitempty"`
+}
+
+// NodeKeyRequest is the body of POST /v1/node-keys: the request that the node signed, in base64, and its signature, both
+// from nodekey.Sign.
+type NodeKeyRequest struct {
+	Request   string `json:"request"`
+	Signature string `json:"signature"`
+}
+
+// NodeKey is the answer of POST /v1/node-keys. The key is live until ExpiresAt, in RFC 3339.
+type NodeKey struct {
+	Kid       string `json:"kid"`
+	Node      string `json:"node"`
+	ExpiresAt string `json:"expires_at"`
+}
+
+// BindRequest is the body of PUT /v1/workspaces/{id}/binding. Ticket is a grant with the scope bind.
+type BindRequest struct {
+	Ticket string `json:"ticket"`
+}
+
+// Binding is the answer of PUT /v1/workspaces/{id}/binding.
+type Binding struct {
+	Epoch     uint64 `json:"epoch"`
+	Placement uint64 `json:"placement"`
+	Node      string `json:"node"`
 }
 
 // Keys is the answer of GET /v1/keys.

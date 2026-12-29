@@ -406,7 +406,7 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 	}
 	cpPub, nodePub := cpKey.Public(), nodeKey.Public()
 	verifier := grant.NewVerifier(
-		grant.Key{Kid: "cp", Public: cpPub, Scopes: []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWrite, grant.ScopeImport, grant.ScopeOperator, grant.ScopeMerge}},
+		grant.Key{Kid: "cp", Public: cpPub, Scopes: []grant.Scope{grant.ScopeNode, grant.ScopeRead, grant.ScopeWrite, grant.ScopeImport, grant.ScopeOperator, grant.ScopeMerge, grant.ScopeBind, grant.ScopeNodeKey}},
 		grant.Key{Kid: "node", Public: nodePub, Scopes: []grant.Scope{grant.ScopeNode}})
 	var settles []func()
 	passes := make(chan struct{}, 1)
@@ -427,6 +427,9 @@ func run(t testing.TB, store meta.Store, o options) *Server {
 		}
 		if o.wrap != nil {
 			cfg.Meta = o.wrap(cfg.Meta)
+		}
+		if cfg.NodeKeys && cfg.DeviceKeys == nil {
+			cfg.DeviceKeys = &devicekey.Verifier{Keys: cfg.Meta, Now: cfg.Now}
 		}
 		if o.run {
 			cfg.AfterPositionPass = func() {

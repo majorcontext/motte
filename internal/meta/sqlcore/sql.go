@@ -57,6 +57,9 @@ func PlacementHolds(param string) string {
 	return `(` + param + ` = 0 OR placement = ` + param + `)`
 }
 
+// BindNode gives the placement ?4 of the workspace ?1 at the epoch ?2 on the repo ?3 the node ?5 while it has none.
+const BindNode = `UPDATE workspaces SET node = ?5 WHERE id = ?1 AND epoch = ?2 AND repo = ?3 AND placement = ?4 AND placement > 0 AND node = '' AND deleted_at IS NULL AND ` + NotDeletedRepo3
+
 // NextPlacement and NextNode are the pair and its node after a claim: see meta.Store.ClaimAs.
 const (
 	higherPair    = `(excluded.epoch > workspaces.epoch OR excluded.epoch = workspaces.epoch AND excluded.placement > workspaces.placement)`

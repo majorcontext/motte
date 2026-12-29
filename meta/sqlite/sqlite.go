@@ -287,12 +287,20 @@ func (s *Store) fence(ctx context.Context, id string) (meta.Fence, error) {
 	return f, nil
 }
 
-func (s *Store) Live(ctx context.Context, id string, epoch uint64, repo string) error {
+func (s *Store) Live(ctx context.Context, id string, epoch uint64, repo string) (meta.Fence, error) {
 	f, err := s.fence(ctx, id)
 	if err != nil {
-		return err
+		return f, err
 	}
-	return f.Live(epoch, repo, s.at)
+	return f, f.Live(epoch, repo, s.at)
+}
+
+func (s *Store) Bind(ctx context.Context, id string, epoch uint64, repo string) error {
+	if _, err := s.db.ExecContext(ctx, sqlcore.BindNode, id, int64(epoch), repo, int64(s.at.Placement), s.at.Node); err != nil {
+		return fmt.Errorf("sqlite: bind workspace: %w", err)
+	}
+	_, err := s.Live(ctx, id, epoch, repo)
+	return err
 }
 
 func (s *Store) Delete(ctx context.Context, id string) error {

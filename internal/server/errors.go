@@ -140,6 +140,14 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeClaimLost, "the claim is not the live one", nil)
 	case errors.Is(err, meta.ErrBoundElsewhere):
 		s.writeError(w, api.CodeBoundElsewhere, "another node has the placement", nil)
+	case errors.Is(err, meta.ErrNotBound):
+		s.writeError(w, api.CodeNotBound, "the placement has no node", nil)
+	case errors.Is(err, errTicket):
+		s.writeError(w, api.CodeTicketRefused, "the ticket is not valid for the placement", nil)
+	case errors.Is(err, meta.ErrKeyRevoked):
+		s.writeError(w, api.CodeKeyRevoked, "the key was revoked or belongs to another node", nil)
+	case errors.Is(err, meta.ErrNodeKeyLimit):
+		s.writeError(w, api.CodeNodeKeyLimit, "the node has the most live keys that it may", nil)
 	case errors.Is(err, errNodeKeysOff):
 		s.writeError(w, api.CodeNodeKeysOff, "the server takes no placement", nil)
 	case errors.Is(err, meta.ErrGone):

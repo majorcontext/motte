@@ -107,8 +107,14 @@ func runKey(ctx context.Context, args []string, getenv func(string) string, stdi
 			w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 			for _, r := range rows {
 				state := "active"
-				if r.RevokedAt != "" {
+				end, endErr := time.Parse(time.RFC3339, r.ExpiresAt)
+				switch {
+				case r.RevokedAt != "":
 					state = "revoked " + r.RevokedAt
+				case endErr == nil && !time.Now().Before(end):
+					state = "ended " + r.ExpiresAt
+				case endErr == nil:
+					state = "active until " + r.ExpiresAt
 				}
 				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Kid, r.Principal, r.Class, strings.Join(r.Scopes, ","), strings.Join(r.Repos, ","), state)
 			}

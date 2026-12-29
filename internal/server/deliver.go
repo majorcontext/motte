@@ -120,6 +120,9 @@ func (s *Server) Run(ctx context.Context) error {
 			if err := s.index.PruneStagedPositions(ctx, now.Add(-stagedRetention)); err != nil && ctx.Err() == nil {
 				s.logger.ErrorContext(ctx, "staged position prune failed", "error", logSafe(err))
 			}
+			if err := s.index.PruneNodeKeys(ctx, now.Add(-nodeKeyKept)); err != nil && ctx.Err() == nil {
+				s.logger.ErrorContext(ctx, "node key prune failed", "error", logSafe(err))
+			}
 		}
 		select {
 		case kick <- struct{}{}:

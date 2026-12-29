@@ -39,7 +39,7 @@ func (s *Store) CreateKey(ctx context.Context, k meta.Key, actor meta.Actor) err
 }
 
 func (s *Store) Keys(ctx context.Context) ([]meta.Key, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT kid, principal, public, class, scopes, repos, created_at, revoked_at FROM keys ORDER BY created_at, kid`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+sqlcore.KeyColumns+` FROM `+sqlcore.KeyRows+` ORDER BY created_at, kid`)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list keys: %w", err)
 	}
@@ -49,8 +49,8 @@ func (s *Store) Keys(ctx context.Context) ([]meta.Key, error) {
 		var k meta.Key
 		var class, scopes, repos string
 		var created int64
-		var revoked sql.NullInt64
-		if err := rows.Scan(&k.Kid, &k.Principal, &k.Public, &class, &scopes, &repos, &created, &revoked); err != nil {
+		var revoked, expires sql.NullInt64
+		if err := rows.Scan(&k.Kid, &k.Principal, &k.Public, &class, &scopes, &repos, &created, &revoked, &expires); err != nil {
 			return nil, fmt.Errorf("sqlite: list keys: %w", err)
 		}
 		if err := json.Unmarshal([]byte(scopes), &k.Scopes); err != nil {
@@ -66,9 +66,47 @@ func (s *Store) Keys(ctx context.Context) ([]meta.Key, error) {
 		if revoked.Valid {
 			k.RevokedAt = time.UnixMicro(revoked.Int64).UTC()
 		}
+		if expires.Valid {
+			k.ExpiresAt = time.UnixMicro(expires.Int64).UTC()
+		}
 		out = append(out, k)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) PutNodeKey(ctx context.Context, k meta.Key, now time.Time, actor meta.Actor) (bool, error) {
+	created := false
+	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
+		var node string
+		var revoked bool
+		err := tx.QueryRowContext(ctx, sqlcore.NodeKeyState, k.Kid).Scan(&node, &revoked)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		created = err != nil
+		res, err := tx.ExecContext(ctx, sqlcore.PutNodeKey, k.Kid, k.Principal, k.Public, now.UnixMicro(), k.ExpiresAt.UnixMicro(), meta.MaxNodeKeys)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return errors.Join(err, sqlcore.NodeKeyRefused(!created, node, k.Principal, revoked))
+		}
+		if !created {
+			return nil
+		}
+		return keyAudit(ctx, tx, meta.KeyAudit(meta.KeyAddRoute, meta.KeyAdded, k.Kid, actor))
+	})
+	if err != nil {
+		return false, fmt.Errorf("sqlite: put node key: %w", err)
+	}
+	return created, nil
+}
+
+func (s *Store) PruneNodeKeys(ctx context.Context, before time.Time) error {
+	if _, err := s.db.ExecContext(ctx, sqlcore.PruneNodeKeys, before.UnixMicro()); err != nil {
+		return fmt.Errorf("sqlite: prune node keys: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) SetKeyRepos(ctx context.Context, kid string, repos []string, actor meta.Actor) error {
@@ -99,7 +137,11 @@ func (s *Store) RevokeKey(ctx context.Context, kid string, actor meta.Actor) err
 				return err
 			}
 		} else {
-			res, err := tx.ExecContext(ctx, sqlcore.RevokeKey, micros(), kid)
+			revoke := sqlcore.RevokeKey
+			if sqlcore.IsNodeKid(kid) {
+				revoke = sqlcore.RevokeNodeKey
+			}
+			res, err := tx.ExecContext(ctx, revoke, micros(), kid)
 			if err != nil {
 				return err
 			}

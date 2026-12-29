@@ -304,7 +304,7 @@ func (m *countedMeta) note(name string) {
 	m.calls = append(m.calls, name)
 }
 
-func (m *countedMeta) Live(ctx context.Context, ws string, epoch uint64, repo string) error {
+func (m *countedMeta) Live(ctx context.Context, ws string, epoch uint64, repo string) (meta.Fence, error) {
 	m.note("Live")
 	return m.Store.Live(ctx, ws, epoch, repo)
 }

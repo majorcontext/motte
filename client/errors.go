@@ -15,6 +15,10 @@ var (
 	ErrClaimLost          = errors.New("motte: claim lost")
 	ErrBoundElsewhere     = errors.New("motte: placement bound to another node")
 	ErrNodeKeysOff        = errors.New("motte: the server takes no placement")
+	ErrNotBound           = errors.New("motte: placement not bound")
+	ErrTicketRefused      = errors.New("motte: ticket refused")
+	ErrKeyRevoked         = errors.New("motte: key revoked")
+	ErrNodeKeyLimit       = errors.New("motte: node has too many live keys")
 	ErrObjectInvalid      = errors.New("motte: object invalid")
 	ErrObjectTooLarge     = errors.New("motte: object too large")
 	ErrRepoForbidden      = errors.New("motte: repository forbidden")
@@ -67,6 +71,10 @@ var sentinels = map[api.Code]error{
 	api.CodeClaimLost:          ErrClaimLost,
 	api.CodeBoundElsewhere:     ErrBoundElsewhere,
 	api.CodeNodeKeysOff:        ErrNodeKeysOff,
+	api.CodeNotBound:           ErrNotBound,
+	api.CodeTicketRefused:      ErrTicketRefused,
+	api.CodeKeyRevoked:         ErrKeyRevoked,
+	api.CodeNodeKeyLimit:       ErrNodeKeyLimit,
 	api.CodeObjectInvalid:      ErrObjectInvalid,
 	api.CodeObjectTooLarge:     ErrObjectTooLarge,
 	api.CodeRepoForbidden:      ErrRepoForbidden,

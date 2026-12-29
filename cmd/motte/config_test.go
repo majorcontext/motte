@@ -17,7 +17,7 @@ import (
 func TestParseKeysRefusesAnUnknownScope(t *testing.T) {
 	t.Parallel()
 	key := publicKeyText(t)
-	for scopes, ok := range map[string]bool{`["node","operator"]`: true, `["read","write"]`: true, `["merge"]`: true, `["node","admin"]`: false, `["Node"]`: false} {
+	for scopes, ok := range map[string]bool{`["node","operator"]`: true, `["read","write"]`: true, `["merge"]`: true, `["bind","node-key"]`: true, `["node","admin"]`: false, `["Node"]`: false} {
 		_, err := parseKeys(`[{"kid":"k","key":"` + key + `","scopes":` + scopes + `}]`)
 		if (err == nil) != ok {
 			t.Errorf("scopes %s: error = %v, want ok = %v", scopes, err, ok)

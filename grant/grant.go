@@ -27,12 +27,16 @@ const (
 	ScopeMerge    Scope = "merge"
 	ScopeAttach   Scope = "attach"
 	ScopeRebind   Scope = "rebind"
+	// ScopeBind is a ticket: it lets the node that holds it first bind the workspace at one epoch and placement.
+	ScopeBind Scope = "bind"
+	// ScopeNodeKey registers and renews the keys of nodes.
+	ScopeNodeKey Scope = "node-key"
 )
 
-// Valid reports whether s is one of the eight scopes.
+// Valid reports whether s is one of the ten scopes.
 func (s Scope) Valid() bool {
 	switch s {
-	case ScopeNode, ScopeRead, ScopeWrite, ScopeImport, ScopeOperator, ScopeMerge, ScopeAttach, ScopeRebind:
+	case ScopeNode, ScopeRead, ScopeWrite, ScopeImport, ScopeOperator, ScopeMerge, ScopeAttach, ScopeRebind, ScopeBind, ScopeNodeKey:
 		return true
 	}
 	return false
@@ -50,6 +54,7 @@ const (
 	ShortLife  = time.Minute
 	NodeLife   = time.Hour
 	AttachLife = 5 * time.Minute
+	BindLife   = 30 * time.Minute
 )
 
 const Skew = 30 * time.Second
@@ -60,6 +65,8 @@ func MaxLife(s Scope) time.Duration {
 		return NodeLife
 	case ScopeAttach, ScopeRebind:
 		return AttachLife
+	case ScopeBind:
+		return BindLife
 	}
 	return ShortLife
 }
@@ -74,8 +81,8 @@ type Claims struct {
 	Scope Scope  `json:"scope"`
 	WS    string `json:"ws,omitempty"`
 	Epoch uint64 `json:"epoch,omitempty"`
-	// Placement orders the pods that a caller makes for the workspace within Epoch. Zero names none. Only a node, a
-	// rebind and an attach grant may carry it.
+	// Placement orders the pods that a caller makes for the workspace within Epoch. Zero names none. A node, a bind, a
+	// rebind and an attach grant may carry it, and a bind grant always does.
 	Placement uint64 `json:"placement,omitempty"`
 	Repo      string `json:"repo,omitempty"`
 	Owner     string `json:"owner,omitempty"`
@@ -130,15 +137,17 @@ func (c Claims) valid() bool {
 	if c.Scope != ScopeAttach && (c.Commit != "" || c.VolumeID != "" || c.Name != "" || c.PodUID != "" && c.Scope != ScopeRebind) {
 		return false
 	}
-	if c.Placement > MaxPlacement || c.Placement != 0 && c.Scope != ScopeNode && c.Scope != ScopeRebind && c.Scope != ScopeAttach {
+	if c.Placement > MaxPlacement || c.Placement != 0 && c.Scope != ScopeNode && c.Scope != ScopeBind && c.Scope != ScopeRebind && c.Scope != ScopeAttach {
 		return false
 	}
 	switch c.Scope {
+	case ScopeBind:
+		return c.WS != "" && c.Epoch != 0 && c.Placement != 0 && c.Repo != ""
 	case ScopeNode:
 		return c.WS != "" && c.Epoch != 0 && c.Repo != ""
 	case ScopeRead, ScopeWrite, ScopeImport, ScopeMerge:
 		return c.Repo != ""
-	case ScopeOperator:
+	case ScopeOperator, ScopeNodeKey:
 		return true
 	case ScopeRebind:
 		return c.WS != "" && c.Epoch != 0 && c.Repo != "" && c.PodUID != ""

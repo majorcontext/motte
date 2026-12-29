@@ -210,7 +210,7 @@ func TestAPackOfAnotherServerNeedsItsParents(t *testing.T) {
 
 func TestAGrantOfAnotherServerIsRefusedOutsideItsRights(t *testing.T) {
 	t.Parallel()
-	r := newKeyRig(t, testserver.WithAudience(audience), testserver.WithSearch(), testserver.WithHistory(), testserver.WithHistoryPack(), testserver.WithSmallCommit(), testserver.WithHomes("east"))
+	r := newKeyRig(t, testserver.WithAudience(audience), testserver.WithSearch(), testserver.WithHistory(), testserver.WithNodeKeys(), testserver.WithHistoryPack(), testserver.WithSmallCommit(), testserver.WithHomes("east"))
 	key := serverKey(t, r)
 	device, kid := r.device(meta.KeyFile, "dev@example.test", r.Text)
 	r.v.Audience = audience

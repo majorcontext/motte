@@ -646,6 +646,8 @@ func TestContract(t *testing.T) {
 	runOn(t, sharedEvery, map[string]func(*testing.T, backend){
 		"stale epoch":       contractStaleEpochWritesAreRefusedAfterAClaimRaise,
 		"placement":         contractAHigherPlacementShutsOutTheEarlierOne,
+		"node keys":         contractANodeKeyWorksOnlyForThePlacementsOfItsNode,
+		"node key entry":    contractARegistrationOfANodeKey,
 		"ref generation":    contractRefGenerationIsACompareAndSwapThatNeverRepeats,
 		"imported pack":     contractImportedPackServesObjects,
 		"deleted workspace": contractDeletedWorkspaceRefusesReadsAndWrites,

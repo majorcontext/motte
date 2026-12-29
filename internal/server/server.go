@@ -83,8 +83,8 @@ type Config struct {
 	// the most bytes that one job writes there. They default to os.TempDir() and 2 GiB.
 	SearchScratch      string
 	SearchScratchBytes int64
-	// NodeKeys accepts a placement in a claim. Without it such a claim is refused, so that no caller relies on a fence
-	// that a replica does not have.
+	// NodeKeys accepts a placement in a claim, and the keys of nodes, for which it needs DeviceKeys. Without it such a
+	// claim is refused, so that no caller relies on a fence that a replica does not have.
 	NodeKeys bool
 	// Warm makes the server answer /ready with 503 until Warm has opened every pack index.
 	Warm bool
@@ -123,6 +123,7 @@ type Server struct {
 	bearer         authenticate
 	bearerGit      authenticate
 	deviceKeys     *devicekey.Verifier
+	verifier       *grant.Verifier
 	audience       string
 	gitHuman       access.Authenticator
 	personAuth     access.Authenticator
@@ -150,7 +151,9 @@ type Server struct {
 
 	requests *prometheus.CounterVec
 	latency  *prometheus.HistogramVec
-	searches *searchMetrics
+	// nodeCalls counts the requests of nodes whose claim held, by the key that signed the grant.
+	nodeCalls *prometheus.CounterVec
+	searches  *searchMetrics
 	// regexes bounds the searches of one caller that run a regular expression at one time.
 	regexes  *ownerGate
 	registry *prometheus.Registry
@@ -224,6 +227,15 @@ func New(cfg Config) *Server {
 	}
 	bearerAuth := access.Grant{Verifier: verifier, Now: s.now, Token: bearerToken}
 	s.bearer = func(r *http.Request) (grant.Claims, error) { return bearerAuth.Authenticate(r, "") }
+	var nodeNames access.Namer
+	if cfg.NodeKeys {
+		if cfg.DeviceKeys == nil {
+			panic("server: NodeKeys needs DeviceKeys")
+		}
+		s.bearer = s.orNode(s.bearer)
+		nodeNames = nodeNamer(s.nodeClaims)
+	}
+	s.verifier = verifier
 	gitAuth := access.Grant{Verifier: verifier, Now: s.now, Token: gitToken}
 	s.bearerGit = func(r *http.Request) (grant.Claims, error) { return gitAuth.Authenticate(r, "") }
 	var human access.Authenticator
@@ -248,7 +260,7 @@ func New(cfg Config) *Server {
 	if cfg.Identity != nil {
 		humanNames = access.Human{Verifier: cfg.Identity, Rules: cfg.Rules}
 	}
-	s.namer = access.ChainNamers(bearerAuth, keyNames, humanNames, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: bearerToken}})
+	s.namer = access.ChainNamers(bearerAuth, nodeNames, keyNames, humanNames, access.UserToken{Verifier: usertoken.Verifier{Store: userTokens, Now: s.now, Token: bearerToken}})
 	s.events = cfg.Events.withDefaults()
 	s.lands = cfg.Lands.withDefaults()
 	s.hub = newLandHub()
@@ -256,7 +268,8 @@ func New(cfg Config) *Server {
 	s.registry = prometheus.NewRegistry()
 	s.requests = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_http_requests_total", Help: "Requests by route and status."}, []string{"route", "status"})
 	s.latency = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "motte_http_request_duration_seconds", Help: "Request time by route.", Buckets: append(slices.Clone(prometheus.DefBuckets), 30, 60, 120, 300, 600, 1800, 3600)}, []string{"route"})
-	s.registry.MustRegister(s.requests, s.latency, readLatency, readErrors, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	s.nodeCalls = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "motte_node_requests_total", Help: "Requests with a node grant whose claim held, by the key that signed it (shared or node) and whether the workspace is bound to a node."}, []string{"key", "bound"})
+	s.registry.MustRegister(s.requests, s.latency, s.nodeCalls, readLatency, readErrors, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	s.searches = newSearchMetrics(s.registry)
 	s.hmetrics = newHistoryMetrics(s.registry)
 	s.hpool = newHistPool(s.limits.HistoryRanges, s.hmetrics)

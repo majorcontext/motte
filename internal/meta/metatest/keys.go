@@ -23,6 +23,7 @@ var keyCases = []struct {
 	{"a merge write with an actor writes one audit entry and a lost one writes none", auditMergeWrite},
 	{"a merge delete with an actor writes one audit entry and a lost one writes none", auditMergeDelete},
 	{"a key add, a new repository list and a key revoke write one audit entry each and a refused one writes none", auditKeyChanges},
+	{"the key of a node is renewed, limited, revoked for good and pruned after its end", nodeKeys},
 	{"a land that an actor asked for keeps the actor in the queue and writes one audit entry when it lands", auditLand},
 }
 
@@ -64,6 +65,69 @@ func keyRevoke(t *testing.T, s meta.Store) {
 	}
 	is(t, s.RevokeKey(ctx, "dk_none", meta.Actor{}), meta.ErrNotFound)
 	is(t, s.CreateKey(ctx, meta.Key{Kid: unseenAgent, Principal: "a@b", Class: meta.KeyAgent}, meta.Actor{}), meta.ErrExists)
+}
+
+func nodeKeys(t *testing.T, s meta.Store) {
+	now := time.Now().UTC().Truncate(time.Second)
+	put := func(kid, node string, life time.Duration) (bool, error) {
+		return s.PutNodeKey(ctx, meta.Key{Kid: kid, Principal: node, Public: []byte(kid), Class: meta.KeyNode, ExpiresAt: now.Add(life)}, now, meta.Actor{Principal: "op"})
+	}
+	for _, c := range []struct {
+		kid, node string
+		life      time.Duration
+		created   bool
+		want      error
+	}{
+		{"nk_1", "n1", time.Hour, true, nil},
+		{"nk_1", "n1", 2 * time.Hour, false, nil},
+		{"nk_1", "n1", time.Hour, false, nil},
+		{"nk_1", "n2", 9 * time.Hour, false, meta.ErrKeyRevoked},
+		{"nk_2", "n1", time.Hour, true, nil},
+		{"nk_3", "n1", time.Hour, false, meta.ErrNodeKeyLimit},
+		{"nk_2", "n1", 3 * time.Hour, false, nil},
+		{"nk_4", "n2", -time.Hour, true, nil},
+		{"nk_5", "n2", time.Hour, true, nil},
+		{"nk_6", "n2", time.Hour, true, nil},
+		{"nk_4", "n2", time.Hour, false, meta.ErrNodeKeyLimit},
+	} {
+		if created, err := put(c.kid, c.node, c.life); created != c.created || !errors.Is(err, c.want) {
+			t.Fatalf("put %s of %s for %v = %v, %v; want %v, %v", c.kid, c.node, c.life, created, err, c.created, c.want)
+		}
+	}
+	ok(t, s.RevokeKey(ctx, "nk_1", meta.Actor{Principal: "op"}))
+	is(t, s.RevokeKey(ctx, "nk_9", meta.Actor{}), meta.ErrNotFound)
+	_, err := put("nk_1", "n1", 5*time.Hour)
+	is(t, err, meta.ErrKeyRevoked)
+	if created, err := put("nk_3", "n1", time.Hour); !created || err != nil {
+		t.Errorf("a key after the revoke of another = %v, %v; want it created", created, err)
+	}
+	ends := map[string]time.Duration{"nk_1": 2 * time.Hour, "nk_2": 3 * time.Hour, "nk_3": time.Hour, "nk_4": -time.Hour, "nk_5": time.Hour, "nk_6": time.Hour}
+	check := func() {
+		t.Helper()
+		keys, err := s.Keys(ctx)
+		ok(t, err)
+		if len(keys) != len(ends) {
+			t.Errorf("%d keys, want %d", len(keys), len(ends))
+		}
+		for _, k := range keys {
+			if end, known := ends[k.Kid]; !known || !k.ExpiresAt.Equal(now.Add(end)) || k.Class != meta.KeyNode || string(k.Public) != k.Kid || k.CreatedAt.IsZero() || k.RevokedAt.IsZero() != (k.Kid != "nk_1") {
+				t.Errorf("key = %+v, want the end %v", k, now.Add(end))
+			}
+		}
+	}
+	check()
+	ok(t, s.PruneNodeKeys(ctx, now))
+	delete(ends, "nk_4")
+	check()
+	entries, _, err := s.Audit(ctx, meta.AuditFilter{Principal: "op"}, "", 100)
+	ok(t, err)
+	audited := map[string]int{}
+	for _, e := range entries {
+		audited[e.Ref]++
+	}
+	if want := map[string]int{"nk_1": 2, "nk_2": 1, "nk_3": 1, "nk_4": 1, "nk_5": 1, "nk_6": 1}; !reflect.DeepEqual(audited, want) {
+		t.Errorf("audit entries by key = %v, want %v", audited, want)
+	}
 }
 
 func auditSeed(t *testing.T, s meta.Store) time.Time {

@@ -328,7 +328,7 @@ func newPrivate(t *testing.T) *signing.Private {
 // writes or workspaces to every key that a person holds.
 func TestDeviceKeyReachesOnlyTheReadsOfItsLine(t *testing.T) {
 	t.Parallel()
-	r := newKeyRig(t, testserver.WithSearch(), testserver.WithHistory(), testserver.WithHistoryPack(), testserver.WithSmallCommit())
+	r := newKeyRig(t, testserver.WithSearch(), testserver.WithHistory(), testserver.WithNodeKeys(), testserver.WithHistoryPack(), testserver.WithSmallCommit())
 	var o servertest.Objects
 	tip := o.Commit(map[string]string{"a": "needle"}, "", "c", r.root)
 	tree, blob := o.Tree(map[string]string{"a": "needle"}), gitpack.Hash(gitpack.Blob, []byte("needle")).String()

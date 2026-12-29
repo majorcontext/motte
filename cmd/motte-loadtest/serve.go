@@ -65,6 +65,11 @@ type slowMeta struct {
 	d time.Duration
 }
 
+func (s slowMeta) At(p meta.Place) meta.Store {
+	s.Store = s.Store.At(p)
+	return s
+}
+
 func (s slowMeta) Manifest(ctx context.Context, repo string) (meta.Manifest, error) {
 	if err := (slowBucket{d: s.d}).wait(ctx); err != nil {
 		return meta.Manifest{}, err

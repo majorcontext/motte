@@ -176,3 +176,47 @@ func TestAPersonWithNoDeviceKeyReadsNoRegistry(t *testing.T) {
 		t.Errorf("class = %q, want none", class)
 	}
 }
+
+func TestTheKeyOfANodeSignsForAPlacementUntilItEnds(t *testing.T) {
+	t.Parallel()
+	key, device := newKey(t), newKey(t)
+	synctest.Test(t, func(t *testing.T) {
+		end := time.Now().Add(time.Minute)
+		node := meta.Key{Kid: signing.KeyID("nk_", key.Public()), Principal: "n1", Public: key.Public().Raw(), Class: meta.KeyNode, ExpiresAt: end}
+		v := &devicekey.Verifier{Keys: registry(func(context.Context) ([]meta.Key, error) { return []meta.Key{node, entry(device)}, nil })}
+		ask := func(k *signing.Private, prefix string, change func(*grant.Claims)) *http.Request {
+			c := grant.Claims{Scope: grant.ScopeNode, WS: "w1", Epoch: 1, Placement: 1, Repo: "a", Exp: time.Now().Add(time.Hour).Unix()}
+			if change != nil {
+				change(&c)
+			}
+			tok, err := grant.Signer{Kid: signing.KeyID(prefix, k.Public()), Key: k}.Mint(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, _ := http.NewRequest(http.MethodGet, "http://example.test/", nil)
+			r.Header.Set("Authorization", "Bearer "+tok)
+			return r
+		}
+		claims, p, err := v.NodeClaims(ask(key, "nk_", nil))
+		if err != nil || claims.WS != "w1" || p.Subject != "n1" || p.Device != node.Kid || p.Class != "node" {
+			t.Fatalf("claims = %+v of %+v, %v", claims, p, err)
+		}
+		for name, r := range map[string]*http.Request{
+			"without a placement": ask(key, "nk_", func(c *grant.Claims) { c.Placement = 0 }),
+			"with another scope":  ask(key, "nk_", func(c *grant.Claims) { *c = grant.Claims{Scope: grant.ScopeRead, Repo: "a", Exp: end.Unix()} }),
+			"of a device key":     ask(device, "dk_", nil),
+			"of another key":      ask(device, "nk_", nil),
+		} {
+			if _, _, err := v.NodeClaims(r); err == nil {
+				t.Errorf("a grant %s was accepted", name)
+			}
+		}
+		if _, _, err := v.Claims(ask(key, "nk_", nil)); err == nil {
+			t.Error("the key of a node was accepted as a device key")
+		}
+		time.Sleep(time.Until(end))
+		if _, _, err := v.NodeClaims(ask(key, "nk_", nil)); err == nil {
+			t.Error("a grant of a key that ended was accepted")
+		}
+	})
+}

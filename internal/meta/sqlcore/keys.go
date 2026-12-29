@@ -1,5 +1,11 @@
 package sqlcore
 
+import (
+	"strings"
+
+	"go.majorcontext.com/motte/meta"
+)
+
 const (
 	liveServerKey = `class = 'server' AND revoked_at IS NULL`
 
@@ -16,6 +22,31 @@ const (
 	// it has one.
 	RevokeAgentKey = `INSERT INTO keys (kid, principal, public, class, scopes, repos, created_at, revoked_at) VALUES (?1, '', x'', 'agent', '[]', '[]', ?2, ?2)
 		ON CONFLICT (kid) DO UPDATE SET revoked_at = COALESCE(keys.revoked_at, excluded.revoked_at)`
+
+	// KeyColumns are the columns of a key of KeyRows, which has every key of the registry.
+	KeyColumns = `kid, principal, public, class, scopes, repos, created_at, revoked_at, expires_at`
+	KeyRows    = `(SELECT kid, principal, public, class, scopes, repos, created_at, revoked_at, NULL AS expires_at FROM keys
+		UNION ALL SELECT kid, node, public, 'node', '[]', '[]', created_at, revoked_at, expires_at FROM node_keys)`
+
+	// roomForNodeKey holds while the node ?2 has fewer than ?6 live keys at ?4 beside ?1.
+	roomForNodeKey = `(SELECT count(*) FROM node_keys WHERE node = ?2 AND kid <> ?1 AND revoked_at IS NULL AND expires_at > ?4) < ?6`
+
+	// PutNodeKey stores the key ?1 of the node ?2 with the public key ?3 at the time ?4 until ?5, or extends it.
+	PutNodeKey = `INSERT INTO node_keys (kid, node, public, created_at, expires_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE ` + roomForNodeKey + `
+		ON CONFLICT (kid) DO UPDATE SET expires_at = max(node_keys.expires_at, excluded.expires_at)
+		WHERE node_keys.revoked_at IS NULL AND node_keys.node = excluded.node`
+
+	// NodeKeyAuditInsert stores the entry of a key that PutNodeKey is about to store. ?1, ?2, ?4 and ?6 are those of
+	// PutNodeKey, and ?7 to ?18 the columns of AuditColumns.
+	NodeKeyAuditInsert = `INSERT INTO audit (` + AuditColumns + `) SELECT ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18
+		WHERE NOT EXISTS (SELECT 1 FROM node_keys WHERE kid = ?1) AND ` + roomForNodeKey + ` AND ?3 IS NOT NULL AND ?5 > 0`
+
+	NodeKeyState  = `SELECT node, revoked_at IS NOT NULL FROM node_keys WHERE kid = ?1`
+	PruneNodeKeys = `DELETE FROM node_keys WHERE expires_at < ?1`
+
+	// RevokeNodeKey and NodeKeyRevokeAuditInsert are RevokeKey and KeyAuditInsert for the key of a node.
+	RevokeNodeKey            = `UPDATE node_keys SET revoked_at = COALESCE(revoked_at, ?1) WHERE kid = ?2`
+	NodeKeyRevokeAuditInsert = `INSERT INTO audit (` + AuditColumns + `) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM node_keys WHERE kid = ?13)`
 
 	// AuditColumns are the columns of an audit entry in the order of AppendAudit.
 	AuditColumns = `id, at, route, repo, ref, result, principal, device, agent, label, class, request_id`
@@ -43,3 +74,14 @@ const (
 	RefAuditInsert = `INSERT INTO audit (` + AuditColumns + `) SELECT ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
 		WHERE EXISTS (SELECT 1 FROM events WHERE partition = ?1 AND seq = (SELECT seq + 1 FROM event_partitions WHERE partition = ?1))`
 )
+
+// IsNodeKid reports whether the table node_keys holds the key kid.
+func IsNodeKid(kid string) bool { return strings.HasPrefix(kid, meta.NodeKidPrefix) }
+
+// NodeKeyRefused is the error of a PutNodeKey that changed nothing, by the stored key, if there is one.
+func NodeKeyRefused(found bool, stored, node string, revoked bool) error {
+	if found && (revoked || stored != node) {
+		return meta.ErrKeyRevoked
+	}
+	return meta.ErrNodeKeyLimit
+}

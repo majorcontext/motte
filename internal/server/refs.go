@@ -132,9 +132,9 @@ func (s *Server) writeRef(ctx context.Context, c call, w refWrite, num meta.Numb
 	case scope != grant.ScopeNode:
 		return s.index.MergeRefNumbered(ctx, repo, w.Name, w.Expect, w.SHA, scopeKind(scope), num, c.actor)
 	case w.Remove:
-		return meta.Ref{}, s.fenced(c.claims).DeleteRef(ctx, c.claims.WS, c.claims.Epoch, repo, w.Name, w.Expect)
+		return meta.Ref{}, s.fenced(c).DeleteRef(ctx, c.claims.WS, c.claims.Epoch, repo, w.Name, w.Expect)
 	}
-	return s.fenced(c.claims).SwapRef(ctx, c.claims.WS, c.claims.Epoch, repo, w.Name, w.Expect, w.SHA)
+	return s.fenced(c).SwapRef(ctx, c.claims.WS, c.claims.Epoch, repo, w.Name, w.Expect, w.SHA)
 }
 
 // refProtected is errProtected when a protected pattern of the repo matches the ref and the scope may not write a

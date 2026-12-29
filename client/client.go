@@ -1147,6 +1147,22 @@ func (c *Client) Keys(ctx context.Context) ([]api.Key, error) {
 	return out.Keys, err
 }
 
+// PutNodeKey registers the key of a node, or renews it, with a grant of the scope node-key. body and signature come from
+// nodekey.Sign.
+func (c *Client) PutNodeKey(ctx context.Context, body []byte, signature string) (api.NodeKey, error) {
+	var out api.NodeKey
+	err := c.do(ctx, http.MethodPost, "/v1/node-keys", api.NodeKeyRequest{Request: base64.StdEncoding.EncodeToString(body), Signature: signature}, &out)
+	return out, err
+}
+
+// Bind binds the placement of the grant of the client to the node whose key signed that grant. ticket is a grant with the
+// scope bind. It is not read when the placement is bound to this node, so a call can be sent again.
+func (c *Client) Bind(ctx context.Context, workspace, ticket string) (api.Binding, error) {
+	var out api.Binding
+	err := c.do(ctx, http.MethodPut, "/v1/workspaces"+segs(workspace, "binding"), api.BindRequest{Ticket: ticket}, &out)
+	return out, err
+}
+
 // SetKeyRepos replaces the repository texts of the key kid of another server.
 func (c *Client) SetKeyRepos(ctx context.Context, kid string, repos []string) error {
 	return c.do(ctx, http.MethodPut, "/v1/keys"+segs(kid, "repos"), api.KeyRepos{Repos: repos}, nil)

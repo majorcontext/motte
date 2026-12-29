@@ -295,8 +295,10 @@ type Store interface {
 	// embeds a Store implements At and wraps the result, because the promoted method gives the store without the wrapper.
 	At(p Place) Store
 	// Live checks that workspace id is on repo at epoch and not deleted.
-	// ErrNotFound, ErrGone, ErrWrongRepo, ErrClaimLost, in that order.
-	Live(ctx context.Context, id string, epoch uint64, repo string) error
+	// ErrNotFound, ErrGone, ErrWrongRepo, ErrClaimLost, in that order. The Fence is the row that it read.
+	Live(ctx context.Context, id string, epoch uint64, repo string) (Fence, error)
+	// Bind gives the placement of a store at p to the node of p while it has none, and then answers as Live. p needs both.
+	Bind(ctx context.Context, id string, epoch uint64, repo string) error
 	// Delete marks a workspace deleted. It is idempotent, and an unknown
 	// workspace is not an error.
 	Delete(ctx context.Context, id string) error

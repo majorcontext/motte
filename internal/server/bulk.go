@@ -190,7 +190,7 @@ type callerKey struct{}
 // signs for many of them.
 func callerOf(c grant.Claims, signer *meta.Actor) string {
 	switch {
-	case signer.Device != "":
+	case signer.Device != "" && signer.Class != meta.KeyNode:
 		return "key:" + signer.Device
 	case c.Kid == "":
 		return "person:" + c.Subject
