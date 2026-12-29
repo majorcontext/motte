@@ -72,9 +72,11 @@ impl From<Fail> for Miss {
     }
 }
 
-fn proof_time() -> Duration {
+/// When a proof that starts now ends.
+pub(crate) fn proof_end() -> Instant {
     let set = std::env::var("MOTTE_FETCH_PROOF_SECONDS").ok();
-    Duration::from_secs(set.and_then(|v| v.parse().ok()).unwrap_or(PROOF_SECONDS))
+    let set = set.and_then(|v| v.parse().ok()).unwrap_or(PROOF_SECONDS);
+    Instant::now() + Duration::from_secs(set.min(3600))
 }
 
 fn in_time(until: Instant) -> Result<(), Miss> {
@@ -92,7 +94,7 @@ pub(crate) async fn take(
     repo: &jj_lib::repo::ReadonlyRepo,
     tip: &Tip,
 ) -> Result<Held, Miss> {
-    let until = Instant::now() + proof_time().min(Duration::from_secs(3600));
+    let until = proof_end();
     in_time(until)?;
     let id = push::to_oid(&tip.id);
     ctl.get(&id).map_err(|e| match e {
@@ -123,7 +125,6 @@ pub(crate) async fn take(
     if !shallow.is_empty() {
         return Err(Miss::Doubt("shallow"));
     }
-    let _span = trace::span("jj.fetch.prove");
     let trees = prove(ctl, &commits, &raw, until)?;
     Ok(Held {
         commits,
@@ -137,12 +138,13 @@ pub(crate) async fn take(
 /// jj index. The proof trusts the tree of an indexed parent, as every fetch does, and covers what
 /// differs from it. A merge is no exception, because its second parent is a commit of the list or
 /// of the index too.
-fn prove(
+pub(crate) fn prove(
     ctl: &CtlClient,
     commits: &[ObjectId],
     raw: &HashMap<ObjectId, Vec<u8>>,
     until: Instant,
 ) -> Result<usize, Miss> {
+    let _span = trace::span("jj.fetch.prove");
     let mut heads = vec![];
     for id in commits {
         let raw = raw.get(id).ok_or(Miss::Doubt(TOO_MANY))?;

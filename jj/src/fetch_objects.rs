@@ -57,8 +57,8 @@ impl Fetched {
 }
 
 pub enum Walk {
-    /// The new commits, parents first, and those among them whose parents origin did not send
-    /// (the shallow roots).
+    /// The new commits, parents first, those among them whose parents origin did not send (the
+    /// shallow roots), and the bytes of those that came from the daemon, as far as they fit.
     Done {
         commits: Vec<gix::ObjectId>,
         shallow: Vec<gix::ObjectId>,
@@ -206,6 +206,57 @@ pub(crate) fn parse<'a>(
         .map_err(|e| Fail::new(Outcome::Refused, format!("bad commit {id}: {e}")))
 }
 
+/// Where a walk reads its commits.
+struct Commits<'a> {
+    ctl: &'a CtlClient,
+    odb: Option<&'a gix::odb::Handle>,
+    index: &'a dyn Index,
+    whole: bool,
+    asked: bool,
+    held: HashMap<gix::ObjectId, Vec<u8>>,
+}
+
+impl<'a> Commits<'a> {
+    async fn new(
+        ctl: &'a CtlClient,
+        odb: Option<&'a gix::odb::Handle>,
+        index: &'a dyn Index,
+        tips: &[gix::ObjectId],
+        whole: bool,
+    ) -> Result<Self, Fail> {
+        Ok(Self {
+            ctl,
+            odb,
+            index,
+            whole,
+            asked: odb.is_none(),
+            held: match odb {
+                None => prefetch(ctl, index, tips).await?,
+                Some(_) => HashMap::new(),
+            },
+        })
+    }
+
+    /// The bytes of a commit, and whether they are of the transport repo.
+    async fn read(&mut self, id: &gix::ObjectId) -> Result<Option<(Vec<u8>, bool)>, Fail> {
+        if self.odb.is_some_and(|odb| !absent(odb, id)) {
+            return read(self.ctl, self.odb, id);
+        }
+        if self.whole {
+            return Ok(None);
+        }
+        if !self.asked {
+            // One request for the history below, which the walk otherwise reads commit by commit.
+            self.held = prefetch(self.ctl, self.index, &[*id]).await?;
+            self.asked = true;
+        }
+        match self.held.remove(id) {
+            Some(raw) => Ok(Some((raw, false))),
+            None => read(self.ctl, self.odb, id),
+        }
+    }
+}
+
 /// The parents of a commit that jj can represent.
 fn parents(id: &gix::ObjectId, raw: &[u8]) -> Result<Vec<gix::ObjectId>, Fail> {
     let commit = parse(id, raw)?;
@@ -238,11 +289,10 @@ pub async fn walk(
         Rule::Git { last, whole } => (last, whole),
         Rule::Store | Rule::Proof { .. } => (true, false),
     };
-    let mut held = match odb {
-        None if rule.over() => return Ok(Walk::Stopped(SLOW)),
-        None => prefetch(ctl, index, tips).await?,
-        Some(_) => HashMap::new(),
-    };
+    if rule.over() {
+        return Ok(Walk::Stopped(SLOW));
+    }
+    let mut from = Commits::new(ctl, odb, index, tips, whole).await?;
     let (mut raw_commits, mut kept) = (HashMap::new(), 0usize);
     let (mut seen, mut missing) = (HashSet::new(), HashSet::new());
     let (mut commits, mut shallow) = (vec![], HashSet::new());
@@ -276,12 +326,8 @@ pub async fn walk(
             continue;
         }
         let beyond = odb.is_none() && depth >= WALK_LIMIT;
-        let found = match held.remove(&id) {
-            _ if beyond => None,
-            Some(raw) => Some((raw, false)),
-            None => read(ctl, odb, &id)?,
-        };
-        let Some((raw, _)) = found.filter(|(_, local)| *local || !whole) else {
+        let found = if beyond { None } else { from.read(&id).await? };
+        let Some((raw, local)) = found else {
             match child {
                 Some(c) if last => {
                     missing.insert(id);
@@ -300,7 +346,7 @@ pub async fn walk(
         let parents = parents(&id, &raw)?;
         stack.push((id, true, None, 0));
         stack.extend(parents.into_iter().map(|p| (p, false, Some(id), depth + 1)));
-        if odb.is_none()
+        if !local
             && !retain(&mut raw_commits, &mut kept, id, raw)
             && matches!(rule, Rule::Proof { .. })
         {
@@ -316,7 +362,8 @@ pub async fn walk(
 
 /// Writes the commits and the trees and blobs that differ from the first parent to the daemon,
 /// parents first, and each commit after its tree. A commit of `shallow` differs from nothing: the
-/// daemon can hold a parent of it, but not with all of its objects.
+/// daemon can hold a parent of it, but not with all of its objects. A commit that only the daemon
+/// holds has nothing to write, and the caller has proven it.
 pub fn store(
     ctl: &CtlClient,
     git: &Git,
@@ -324,6 +371,12 @@ pub fn store(
     commits: &[gix::ObjectId],
     shallow: &[gix::ObjectId],
 ) -> Result<Stored, Fail> {
+    let sent: Vec<gix::ObjectId> = commits
+        .iter()
+        .filter(|id| !absent(odb, id))
+        .copied()
+        .collect();
+    let commits = sent.as_slice();
     let mut plan = Writer::new(ctl, git, odb, true);
     plan.roots.extend(shallow);
     plan.read_ahead(commits)?;
@@ -364,7 +417,7 @@ pub fn store(
 
 /// Whether the transport repo surely lacks the object. One that it holds but cannot read is not
 /// absent: the copy of the daemon must not hide that error.
-fn absent(odb: &gix::odb::Handle, id: &gix::ObjectId) -> bool {
+pub(crate) fn absent(odb: &gix::odb::Handle, id: &gix::ObjectId) -> bool {
     matches!(odb.try_header(id), Ok(None))
 }
 

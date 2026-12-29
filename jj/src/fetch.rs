@@ -595,12 +595,35 @@ struct Fetched {
     shallow: Vec<gix::ObjectId>,
 }
 
+/// Whether the store holds the new commits that git did not send with all of their objects. A root
+/// that an earlier fetch recorded is trusted, like a commit of the index.
+fn proven(
+    ctl: &CtlClient,
+    odb: &gix::odb::Handle,
+    known: &HashSet<CommitId>,
+    commits: &[gix::ObjectId],
+    raw: &RawCommits,
+) -> Result<bool, Fail> {
+    let mut held = commits.to_vec();
+    held.retain(|id| {
+        fetch_objects::absent(odb, id) && !known.contains(&CommitId::from_bytes(id.as_bytes()))
+    });
+    if held.is_empty() {
+        return Ok(true);
+    }
+    match held_fetch::prove(ctl, &held, raw, held_fetch::proof_end()) {
+        Ok(_) => Ok(true),
+        Err(Miss::Doubt(_)) => Ok(false),
+        Err(Miss::Lost(f)) => Err(f),
+    }
+}
+
 async fn obtain(
     git: &Git,
     ctl: &CtlClient,
     repo: &jj_lib::repo::ReadonlyRepo,
     pending: &[String],
-    (depths, whole): (&[usize], bool),
+    (depths, mut whole): (&[usize], bool),
 ) -> Result<Fetched, Fail> {
     let known = known_roots(repo)?;
     for (n, depth) in depths.iter().copied().enumerate() {
@@ -623,24 +646,26 @@ async fn obtain(
         let ids: Vec<gix::ObjectId> = tips.iter().map(|t| push::to_oid(&t.id)).collect();
         let odb = push::open_odb(git)?;
         let last = n + 1 == depths.len();
-        let walked = fetch_objects::walk(
-            ctl,
-            Some(&odb),
-            repo.index(),
-            &known,
-            &ids,
-            Rule::Git { last, whole },
-        )
-        .await?;
-        if let Walk::Done {
-            commits, shallow, ..
-        } = walked
-        {
-            return Ok(Fetched {
-                tips,
+        loop {
+            let rule = Rule::Git { last, whole };
+            let index = repo.index();
+            let walked = fetch_objects::walk(ctl, Some(&odb), index, &known, &ids, rule).await?;
+            let Walk::Done {
                 commits,
                 shallow,
-            });
+                raw,
+            } = walked
+            else {
+                break;
+            };
+            if proven(ctl, &odb, &known, &commits, &raw)? {
+                return Ok(Fetched {
+                    tips,
+                    commits,
+                    shallow,
+                });
+            }
+            whole = true;
         }
     }
     Err(Fail::new(

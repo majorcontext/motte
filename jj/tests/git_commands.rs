@@ -894,6 +894,41 @@ fn a_git_fetch_whose_proof_has_no_time_left_asks_origin() {
     assert_eq!((path.as_str(), a.recorded()), ("git slow", a.tip.clone()));
 }
 
+/// Git sends the tip, and the store has the commits below it. The fetch took those on trust, and
+/// recorded a commit whose tree or blob the store lacks.
+#[test]
+fn a_git_fetch_proves_the_older_commits_that_it_takes_from_the_store() {
+    type Break = fn(&Ahead);
+    let cases: [Break; 4] = [
+        |a| a.drop_blob("first"),
+        |a| a.drop_blob("side"),
+        |a| {
+            let id = a.tree("first");
+            a.state().objects.remove(&id).unwrap();
+        },
+        |a| {
+            let id = a.tree("first");
+            a.state().cached_only.insert(id);
+        },
+    ];
+    for (n, broken) in cases.into_iter().enumerate() {
+        let a = Ahead::new();
+        let whole: Vec<String> = a.state().objects.keys().cloned().collect();
+        a.state().objects.remove(&a.tip).unwrap();
+        broken(&a);
+        let (ok, text, path) = a.fetch();
+        assert!(ok, "case {n}: {text}");
+        assert_eq!(
+            (path.as_str(), a.recorded()),
+            ("git not_held", a.tip.clone())
+        );
+        let st = a.state();
+        let lost = |id: &&String| !st.objects.contains_key(*id) || st.cached_only.contains(*id);
+        let lost: Vec<_> = whole.iter().filter(lost).collect();
+        assert!(lost.is_empty(), "case {n} recorded without {lost:?}");
+    }
+}
+
 /// An origin that is shallow itself cannot send the commit whose blobs the store lacks. The fetch
 /// took that commit from the store at its last attempt, and compared the tip with its tree.
 #[test]
