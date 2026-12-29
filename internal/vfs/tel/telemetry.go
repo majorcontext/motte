@@ -5,8 +5,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -114,10 +116,34 @@ func Finish(span trace.Span, err error) {
 	span.End()
 }
 
-// logError logs one failure with the correlation attributes. It never logs a path, a grant or file content.
+// LogError logs one failure with the correlation attributes. It never logs a path, a grant or file content.
 func (t Telemetry) LogError(ctx context.Context, msg string, err error, attrs ...any) {
 	args := append(t.Corr.LogAttrs(), attrs...)
-	t.Log().ErrorContext(ctx, msg, append(args, slog.String("error", err.Error()))...)
+	t.Log().ErrorContext(ctx, msg, append(args, slog.String("error", withoutAddress(err)))...)
+}
+
+// withoutAddress is the text of err without the address of a request, which holds names and keys.
+func withoutAddress(err error) string {
+	if u, ok := err.(*url.Error); ok {
+		return u.Op + ": " + withoutAddress(u.Err)
+	}
+	var inner []error
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		inner = []error{e.Unwrap()}
+	case interface{ Unwrap() []error }:
+		inner = e.Unwrap()
+	}
+	text := err.Error()
+	for _, in := range inner {
+		if in == nil {
+			continue
+		}
+		if was, now := in.Error(), withoutAddress(in); was != now {
+			text = strings.ReplaceAll(text, was, now)
+		}
+	}
+	return text
 }
 
 // WithTraceparent returns ctx with the remote span context of a W3C traceparent header value. A value that does not

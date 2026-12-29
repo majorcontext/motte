@@ -15,6 +15,7 @@ import (
 	"go.majorcontext.com/motte/api"
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/layerrow"
 	"go.majorcontext.com/motte/internal/vfs/store"
 	"go.majorcontext.com/motte/internal/vfs/tel"
 )
@@ -215,7 +216,12 @@ func TestAMountThatIsTriedAgainTakesTheRunningTreeReadOfItsRepository(t *testing
 type claimStore struct {
 	*layerStore
 	store.ChunkSink
+	tree   string
 	claims chan string
+}
+
+func (s *claimStore) Layer(_ context.Context, key string) (layerrow.Row, error) {
+	return layerrow.Row{Key: key, Tree: s.tree}, nil
 }
 
 func (s *claimStore) LayerChunks(context.Context, string) ([]api.LayerChunk, error) {
@@ -240,6 +246,7 @@ func TestALayerMountWithAKeyAsksToBuildTheChunksAfterItsPrefetch(t *testing.T) {
 	}
 	root := gitpack.Hash(gitpack.Tree, store.EncodeTree(files))
 	s.trees = map[gitpack.SHA]*store.Tree{root: store.NewTree(root, files)}
+	s.tree = root.String()
 	chunks0, batches0, _ := LayerFills()
 	var logs bytes.Buffer
 	v, err := New(t.Context(), Config{Telemetry: tel.Telemetry{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, Store: s, CacheDir: t.TempDir(), Tree: root, Layer: true, Prefetch: true, LayerKey: "the key"})

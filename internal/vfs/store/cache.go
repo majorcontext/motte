@@ -25,15 +25,17 @@ import (
 
 // Cache is tier 1 (decoded trees in memory) and tier 2 (blobs on node-local disk).
 type Cache struct {
-	Store       Store
-	Dir         string
-	afterFetch  func()
-	beforeMark  func()
-	blobSlots   *blobSlots
-	quiet       *quiet
-	BulkEntries int
-	PrefetchN   int
-	PrefetchB   int64
+	Store      Store
+	Dir        string
+	afterFetch func()
+	beforeMark func()
+	blobSlots  *blobSlots
+	quiet      *quiet
+	// buildFetchMost is the most bytes that one build of chunks asks the service for.
+	buildFetchMost int64
+	BulkEntries    int
+	PrefetchN      int
+	PrefetchB      int64
 	// WriteWorkers is the number of files that a batch writes at the same time.
 	WriteWorkers int
 	// Pipeline is the number of batches that a miss reads in the background after its own, in the order of the read-ahead.
@@ -67,7 +69,7 @@ type Cache struct {
 
 func NewCache(st Store, dir string) *Cache {
 	return &Cache{
-		Store: st, Dir: dir, blobSlots: blobPrefetchSlots, quiet: nodeQuiet, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8, Pipeline: 5,
+		Store: st, Dir: dir, blobSlots: blobPrefetchSlots, quiet: nodeQuiet, buildFetchMost: chunkFetchMost, BulkEntries: 30000, PrefetchN: 4096, PrefetchB: 8 << 20, WriteWorkers: 8, Pipeline: 5,
 		Trees:    NewTreeCache(DefaultTreeEntries),
 		have:     map[gitpack.SHA]struct{}{},
 		inflight: map[gitpack.SHA]chan struct{}{},
@@ -890,32 +892,39 @@ func (c *Cache) fetchTraced(ctx context.Context, batch []gitpack.SHA, extraBytes
 // fetchBlobs reads batch and stores it in the node cache. When the store refuses the whole batch, it
 // retries the first blob alone; the read-ahead blobs are not worth failing the one that is wanted.
 func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA, stored func(gitpack.SHA)) (int, error) {
+	n, _, err := c.fetchAsking(ctx, batch, stored)
+	return n, err
+}
+
+// fetchAsking is fetchBlobs, and reports whether it asked for the first blob a second time.
+func (c *Cache) fetchAsking(ctx context.Context, batch []gitpack.SHA, stored func(gitpack.SHA)) (n int, again bool, err error) {
 	if bs, ok := c.Store.(BlobStreamBatcher); ok && c.streams() {
 		n, err := c.streamBlobs(ctx, bs, batch, stored)
 		if err != nil && n == 0 && len(batch) > 1 && !errors.Is(err, ErrNoBlobStream) {
+			again = true
 			n, err = c.streamBlobs(ctx, bs, batch[:1], stored)
 		}
 		switch {
 		case errors.Is(err, ErrNoBlobStream):
 			c.noStream.Store(true)
 		case err != nil && n > 0:
-			return n, nil
+			return n, again, nil
 		default:
-			return n, err
+			return n, again, err
 		}
 	}
-	n := len(batch)
+	n = len(batch)
 	first := ctx
 	if n > 1 {
 		first = WithSizeRefusal(ctx)
 	}
 	data, err := c.Store.Blobs(first, batch)
 	if err != nil && n > 1 {
-		n = 1
+		n, again = 1, true
 		data, err = c.Store.Blobs(ctx, batch[:1])
 	}
 	if err != nil {
-		return 0, err
+		return 0, again, err
 	}
 	var g errgroup.Group
 	g.SetLimit(max(c.WriteWorkers, 1))
@@ -924,7 +933,7 @@ func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA, stored func
 		if c.segs != nil && len(b) <= SegmentBlobMax {
 			if got := gitpack.Hash(gitpack.Blob, b); got != batch[i] {
 				_ = g.Wait()
-				return 0, fmt.Errorf("store: the blob answered for %s hashes to %s", batch[i], got)
+				return 0, again, fmt.Errorf("store: the blob answered for %s hashes to %s", batch[i], got)
 			}
 			small = append(small, segBlob{batch[i], b})
 			continue
@@ -936,13 +945,13 @@ func (c *Cache) fetchBlobs(ctx context.Context, batch []gitpack.SHA, stored func
 		tier2Written.Add(wrote)
 		if err != nil {
 			_ = g.Wait()
-			return 0, err
+			return 0, again, err
 		}
 	}
 	if err := g.Wait(); err != nil {
-		return 0, err
+		return 0, again, err
 	}
-	return n, nil
+	return n, again, nil
 }
 
 // streamBlobs returns the number of blobs of the batch, from the first, that it stored.

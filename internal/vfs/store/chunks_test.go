@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -309,6 +310,7 @@ func TestABuildEndsWhenTheAnswerToItsClaimIsOld(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
 		defer cancel()
 		claims := 0
+		s.named["k"] = root.String()
 		s.onClaim = func() { claims++; time.Sleep(65 * time.Second) }
 		if _, err := c.BuildChunks(ctx, root, "k", 1000); err == nil || claims != 1 || len(s.chunks) != 0 {
 			t.Errorf("a build with a slow service = %v after %d claims, %d chunks stored, want an error after 1", err, claims, len(s.chunks))
@@ -332,8 +334,10 @@ func TestABuildStoresNoListForAKeyThatNamesAnotherTree(t *testing.T) {
 				asked++
 			}
 		}
-		if got, err := c.BuildChunks(t.Context(), root, "k", 1000); err == nil || got.Built != after || s.lists["k"] != nil {
-			t.Errorf("the key names another tree after %d answers: build = %+v, %v, list %v, want an error, %d chunks and no list", after, got, err, s.lists["k"], after)
+		claims := 0
+		s.onClaim = func() { claims++ }
+		if got, err := c.BuildChunks(t.Context(), root, "k", 1000); err == nil || got.Built != after || claims != after || s.lists["k"] != nil {
+			t.Errorf("the key names another tree after %d answers: build = %+v, %v, %d claims, list %v, want an error, %d chunks and claims, and no list", after, got, err, claims, s.lists["k"], after)
 		}
 	}
 }
@@ -358,5 +362,113 @@ func TestABuildThatWouldFetchTooMuchAsksNothing(t *testing.T) {
 	batches := len(s.batches)
 	if got, err := c.BuildChunks(t.Context(), root, "k", 5000); !errors.Is(err, store.ErrBuildTooLarge) || got != (store.ChunkBuild{}) || asked != 0 || len(s.batches) != batches {
 		t.Errorf("build of a layer of over 512 MiB that the cache lacks = %+v, %v after %d claims, want ErrBuildTooLarge and nothing asked", got, err, asked)
+	}
+}
+
+func TestABuildFetchesAgainWhatWasEvictedAndEndsWhenThatIsTooMuch(t *testing.T) {
+	t.Parallel()
+	const all = 180 * (48<<10 + 4)
+	for name, tc := range map[string]struct {
+		most, fetched                 int64
+		tooLarge                      bool
+		files, follows, refuseBatches bool
+	}{
+		"evicted":                           {most: all, fetched: all},
+		"evicted over the limit":            {most: all - 1, tooLarge: true},
+		"evicted, repeats are over it":      {most: all, tooLarge: true, refuseBatches: true},
+		"evicted, but there as a file each": {files: true},
+		"evicted by the owner of the cache": {most: all, fetched: all, follows: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newChunkStore()
+			var files []store.Entry
+			for _, n := range numbered("f", 180) {
+				files = append(files, s.file(n, n+strings.Repeat("x", 48<<10)))
+			}
+			root := s.dir("", files...).SHA
+			s.named["k"] = root.String()
+			c := s.node(t, t.TempDir(), root)
+			if _, err := c.PrefetchBlobs(t.Context(), root, 1000, 1<<30); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SealCache(c); err != nil {
+				t.Fatal(err)
+			}
+			evict := func() bool { return store.EvictOldestSegment(c) }
+			if tc.files {
+				for _, e := range files {
+					if _, err := c.Blob(t.Context(), e, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if tc.follows {
+				dir := t.TempDir()
+				owner, err := store.OpenSegStore(filepath.Join(dir, "seg"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(owner.Abandon)
+				for _, e := range files {
+					if _, err := owner.Put([]store.SegBlob{store.NewSegBlob(s.blobs[e.SHA])}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := owner.Seal(); err != nil {
+					t.Fatal(err)
+				}
+				trees := c.Trees
+				c, evict = store.NewCache(s, dir), owner.EvictOldest
+				c.Trees = trees
+				store.ShareNewPrefetchSlots(c)
+				store.OwnQuiet(c)
+				if err := c.UseSegmentsFollowing(filepath.Join(t.TempDir(), "scratch")); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = c.Close() })
+			}
+			store.SetBuildFetchMost(c, tc.most)
+			s.single = tc.refuseBatches
+			s.onClaim = func() {
+				for evict() {
+				}
+			}
+			got, err := c.BuildChunks(t.Context(), root, "k", 1000)
+			if errors.Is(err, store.ErrBuildTooLarge) != tc.tooLarge || !tc.tooLarge && (err != nil || got.Built != 1 || got.Fetched != tc.fetched) || got.Fetched > tc.most {
+				t.Errorf("build = %+v, %v, want %+v", got, err, tc)
+			}
+		})
+	}
+}
+
+// Catches a build that takes a stream cut after its first blob for a repeated request, and one that opens the files of a
+// chunk while a mount waits.
+func TestABuildCountsOnlyWhatItAsksForAndGivesWayBeforeEachFile(t *testing.T) {
+	t.Parallel()
+	st := &fakeStream{blobs: map[gitpack.SHA][]byte{}, failAt: 1, failErr: errors.New("connection reset")}
+	var blobs []layerchunk.Blob
+	for _, body := range numbered("f", 3) {
+		b := layerchunk.Blob{SHA: gitpack.Hash(gitpack.Blob, []byte(body)), Size: int64(len(body))}
+		st.blobs[b.SHA], blobs = []byte(body), append(blobs, b)
+	}
+	c := store.NewCache(st, t.TempDir())
+	if err := c.UseSegments(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	store.SetBuildFetchMost(c, (3+2+1)*blobs[0].Size)
+	turns := 0
+	if err := c.FetchMissing(t.Context(), blobs, func() error { turns++; return nil }); err != nil || st.streams.Load() != 3 {
+		t.Errorf("three requests, each cut after one blob = %v after %d, want no error", err, st.streams.Load())
+	}
+	turns, stop := 0, errors.New("a mount waits")
+	if err := c.FetchMissing(t.Context(), blobs, func() error {
+		if turns++; turns == 2 {
+			return stop
+		}
+		return nil
+	}); !errors.Is(err, stop) {
+		t.Errorf("a look at files that the cache holds = %v after %d turns, want it to end at the second", err, turns)
 	}
 }

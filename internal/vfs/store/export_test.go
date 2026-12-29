@@ -5,6 +5,7 @@ import (
 	"syscall"
 
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/layerchunk"
 )
 
 type SegStore = segStore
@@ -72,4 +73,11 @@ func ShareNewPrefetchSlots(caches ...*Cache) {
 func OwnQuiet(c *Cache) func() (done func()) {
 	c.quiet = newQuiet()
 	return c.quiet.busy
+}
+
+// SetBuildFetchMost sets the most bytes that a build of chunks asks the service for.
+func SetBuildFetchMost(c *Cache, n int64) { c.buildFetchMost = n }
+
+func (c *Cache) FetchMissing(ctx context.Context, blobs []layerchunk.Blob, turn func() error) error {
+	return c.fetchMissing(ctx, blobs, turn, &ChunkBuild{})
 }

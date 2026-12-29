@@ -63,13 +63,13 @@ func TestALayerLookupIsTriedAgainOnlyWithoutAnAnswer(t *testing.T) {
 	}{
 		{"refused twice", "", first(2, refused), 0, 2, time.Millisecond, time.Second, "", 6, 0},
 		{"a 503 once", "", first(1, &client.Error{Status: 503}), 0, 2, time.Millisecond, time.Second, "", 4, 0},
-		{"refused always", "", always(refused), 0, 0, 4 * time.Second, 5 * time.Second, `"tries":8,"error":"Get \"http://store.invalid\": connection refused"`, 16, 2},
+		{"refused always", "", always(refused), 0, 0, 4 * time.Second, 5 * time.Second, `"tries":8,"error":"Get: connection refused"`, 16, 2},
 		{"refused, then no answer", "", func(ctx context.Context, try int) error {
 			if try == 1 {
 				return refused
 			}
 			return hang(ctx, try)
-		}, 0, 0, 5 * time.Second, 5 * time.Second, `"tries":2,"error":"Get \"http://store.invalid\": connection refused"`, 4, 2},
+		}, 0, 0, 5 * time.Second, 5 * time.Second, `"tries":2,"error":"Get: connection refused"`, 4, 2},
 		{"the base refused always", "base", always(refused), 0, 0, 4 * time.Second, 5 * time.Second, `"tries":`, 10, 2},
 		{"a recorded layer refused always", "edits", always(refused), 0, 0, 4 * time.Second, 5 * time.Second, `"tries":8`, 8, 1},
 		{"a canceled mount", "cancel", always(refused), time.Second, 0, time.Second, time.Second, `"tries":4`, 8, 2},

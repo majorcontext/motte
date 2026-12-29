@@ -25,7 +25,8 @@ const (
 	chunkReuseNum, chunkReuseDen = 3, 4
 	// chunkSpread is how many times more chunks than needed a list may have before its smallest old ones are packed again.
 	chunkSpread = 2
-	// chunkFetchMost is the most bytes that one build reads from the service into the node cache, which the node shares.
+	// chunkFetchMost is the most bytes that one build asks the service for. They go into the node cache, which the node
+	// shares.
 	chunkFetchMost = 512 << 20
 	// maxListChunks is the most chunks that the server takes for one layer.
 	maxListChunks = 128
@@ -123,8 +124,10 @@ type ChunkBuild struct {
 	// Reused is the number of chunks of an older layer in the list, and Built the number of new ones.
 	Reused, Built int
 	Stored        int64
-	// Fetched is the size of the blobs that the cache lacked and the build read from the service.
+	// Fetched is the size of the blobs that the cache lacked and the build brought into it.
 	Fetched int64
+	// asked is the size of the blobs in the requests of the build, those of a repeated one too.
+	asked int64
 }
 
 // BuildChunks makes the chunks of the layer key, whose tree is root, from the cache when the layer has none. It waits
@@ -156,7 +159,7 @@ func (c *Cache) BuildChunks(ctx context.Context, root gitpack.SHA, key string, m
 		if e.Size <= layerchunk.MaxBlob {
 			blobs = append(blobs, layerchunk.Blob{SHA: e.SHA, Size: e.Size})
 			plain += e.Size + chunkEntry
-			if !c.candidateHeld(ctx, e) {
+			if !c.stillHeld(ctx, e) {
 				missing += e.Size
 			}
 		}
@@ -164,7 +167,7 @@ func (c *Cache) BuildChunks(ctx context.Context, root gitpack.SHA, key string, m
 	if cut || gaps || plain < ChunkWorth {
 		return out, nil
 	}
-	if missing > chunkFetchMost {
+	if missing > c.buildFetchMost {
 		return out, ErrBuildTooLarge
 	}
 	var claimed time.Time
@@ -189,7 +192,14 @@ func (c *Cache) BuildChunks(ctx context.Context, root gitpack.SHA, key string, m
 			}
 		}
 	}
-	err = c.buildChunks(ctx, sink, root, key, blobs, turn, &out)
+	// A key of another tree must not take the claim, which would keep the right builder away for its time.
+	if err := c.quiet.wait(ctx); err != nil {
+		return out, err
+	}
+	row, err := ownLayer(ctx, sink, root, key)
+	if err == nil {
+		err = c.buildChunks(ctx, sink, root, row, blobs, turn, &out)
+	}
 	if errors.Is(err, errNotOurs) || out.State == "" && errors.Is(err, client.ErrNotFound) {
 		err = nil
 	}
@@ -207,14 +217,11 @@ var errNotOurs = errors.New("store: another process builds the chunks")
 // the mount that knew the key, and a row can go away and come back.
 var errOtherTree = errors.New("store: the key of the layer names another tree")
 
-// ErrBuildTooLarge refuses or ends a build that would read more than chunkFetchMost bytes from the service.
+// ErrBuildTooLarge refuses or ends a build that would ask the service for more than chunkFetchMost bytes.
 var ErrBuildTooLarge = errors.New("store: the cache lacks too much of the layer for a build")
 
 // ownLayer reads the row of the layer key, which must name the tree root.
-func ownLayer(ctx context.Context, sink ChunkSink, root gitpack.SHA, key string, turn func() error) (layerrow.Row, error) {
-	if err := turn(); err != nil {
-		return layerrow.Row{}, err
-	}
+func ownLayer(ctx context.Context, sink ChunkSink, root gitpack.SHA, key string) (layerrow.Row, error) {
 	row, err := sink.Layer(ctx, key)
 	if err == nil && row.Tree != root.String() {
 		err = errOtherTree
@@ -223,9 +230,8 @@ func ownLayer(ctx context.Context, sink ChunkSink, root gitpack.SHA, key string,
 }
 
 // buildChunks calls turn before each step. turn waits until the process is quiet, and fails when the claim is lost.
-func (c *Cache) buildChunks(ctx context.Context, sink ChunkSink, root gitpack.SHA, key string, blobs []layerchunk.Blob, turn func() error, out *ChunkBuild) error {
-	row, err := ownLayer(ctx, sink, root, key, turn)
-	if err != nil {
+func (c *Cache) buildChunks(ctx context.Context, sink ChunkSink, root gitpack.SHA, row layerrow.Row, blobs []layerchunk.Blob, turn func() error, out *ChunkBuild) error {
+	if err := turn(); err != nil {
 		return err
 	}
 	old, err := olderChunks(ctx, sink, row, turn)
@@ -252,10 +258,13 @@ func (c *Cache) buildChunks(ctx context.Context, sink ChunkSink, root gitpack.SH
 		names = append(names, name)
 	}
 	// The list follows the answer at once, with no turn between them, so that the row has the least time to change.
-	if _, err := ownLayer(ctx, sink, root, key, turn); err != nil {
+	if err := turn(); err != nil {
 		return err
 	}
-	return sink.PutLayerChunks(ctx, key, root.String(), names)
+	if _, err := ownLayer(ctx, sink, root, row.Key); err != nil {
+		return err
+	}
+	return sink.PutLayerChunks(ctx, row.Key, root.String(), names)
 }
 
 type oldChunk struct {
@@ -434,30 +443,58 @@ func (c *Cache) putChunk(ctx context.Context, sink ChunkSink, blobs []layerchunk
 
 var errNotHeld = errors.New("store: the cache does not hold a blob of the chunk")
 
+// stillHeld looks at the node cache itself: Cache.have also names the blobs that an eviction removed.
+func (c *Cache) stillHeld(ctx context.Context, e Entry) bool {
+	return e.Size <= SegmentBlobMax && c.segs.hasBlob(ctx, e.SHA) || c.held(ctx, e)
+}
+
+// readable opens the blob, because the index of a cache that follows another process can name an evicted segment.
+func (c *Cache) readable(b layerchunk.Blob) bool {
+	f, ok := c.OpenHeld(b.SHA)
+	if !ok {
+		return false
+	}
+	defer f.Close()
+	return f.N == b.Size
+}
+
 // fetchMissing reads the blobs that the cache lacks: a prefetch leaves out the larger ones, and the node can have
 // evicted others.
 func (c *Cache) fetchMissing(ctx context.Context, blobs []layerchunk.Blob, turn func() error, out *ChunkBuild) error {
 	var batch []gitpack.SHA
+	var sizes []int64
 	var size int64
 	flush := func() error {
 		for len(batch) > 0 {
 			if err := turn(); err != nil {
 				return err
 			}
-			n, err := c.fetchBlobs(ctx, batch, nil)
+			if out.asked += size; out.asked > c.buildFetchMost {
+				return ErrBuildTooLarge
+			}
+			n, again, err := c.fetchAsking(ctx, batch, nil)
 			if err != nil {
 				return err
 			}
 			if n == 0 {
 				return errNotHeld
 			}
-			batch = batch[n:]
+			if again {
+				out.asked += sizes[0]
+			}
+			for _, got := range sizes[:n] {
+				out.Fetched += got
+				size -= got
+			}
+			batch, sizes = batch[n:], sizes[n:]
 		}
-		size = 0
 		return nil
 	}
 	for _, b := range blobs {
-		if c.hasBlob(ctx, b.SHA) {
+		if err := turn(); err != nil {
+			return err
+		}
+		if c.readable(b) {
 			continue
 		}
 		if len(batch) == c.PrefetchN || len(batch) > 0 && size+b.Size > c.PrefetchB {
@@ -465,10 +502,7 @@ func (c *Cache) fetchMissing(ctx context.Context, blobs []layerchunk.Blob, turn 
 				return err
 			}
 		}
-		if out.Fetched += b.Size; out.Fetched > chunkFetchMost {
-			return ErrBuildTooLarge
-		}
-		batch, size = append(batch, b.SHA), size+b.Size
+		batch, sizes, size = append(batch, b.SHA), append(sizes, b.Size), size+b.Size
 	}
 	return flush()
 }
