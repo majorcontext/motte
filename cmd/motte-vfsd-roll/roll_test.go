@@ -620,6 +620,51 @@ func TestTwoNodesInTheMiddleAreFinishedOneAtATimeBeforeANewOne(t *testing.T) {
 	}
 }
 
+// one returns the program for one named node of this world.
+func (w *world) one(n string) *roller {
+	r := w.roller(w.t.Output())
+	r.node = w.ns + "-" + n
+	return r
+}
+
+func TestANamedNodeThatCannotMoveNowStopsTheRunBeforeALabel(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t, "colours", "a", "b")
+	w.release()
+	w.keeps(func() {
+		w.stops(w.one("x"), "no node "+w.ns+"-x with a plugin pod")
+		r := w.one("a")
+		r.limit = 0
+		w.stops(r, "node "+w.ns+"-a was not moved before the time limit")
+		w.answer = func(pod) (string, error) { return "v1 role=serving takeover=ready served=1 lost=1\n", nil }
+		w.stops(w.one("a"), "node "+w.ns+"-a cannot move now", lost)
+		w.answer = nil
+		w.call("PATCH", w.node("a"), asMerge, `{"spec":{"unschedulable":true}}`)
+		w.stops(w.one("a"), "node "+w.ns+"-a cannot move now: cordoned")
+	})
+	if len(w.writes) != 0 {
+		t.Errorf("the program wrote %v", w.writes)
+	}
+}
+
+func TestANamedNodeMovesAloneAndNotWhileAnotherOneDoes(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t, "colours", "a", "b", "c")
+	w.release()
+	w.finishes(w.one("b"))
+	w.colours(map[string]string{"a": "", "b": green, "c": ""})
+	w.inTheMiddle()
+	w.keeps(func() {
+		w.stops(w.one("c"), "node "+w.ns+"-a is in the middle of a move")
+		w.finishes(w.one("b"))
+	})
+	w.finishes(w.one("a"))
+	w.colours(map[string]string{"a": green, "b": green, "c": ""})
+	if want := []string{"b both", "b green", "a both", "a green"}; !slices.Equal(w.writes, want) {
+		t.Errorf("the labels were %v, want %v", w.writes, want)
+	}
+}
+
 func TestANodeWhosePodCannotBeTakenOverIsLeftAlone(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, "colours", "a", "b")
