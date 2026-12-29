@@ -24,7 +24,7 @@ import (
 
 func smallEnv(t *testing.T) *env {
 	t.Helper()
-	ts := testserver.Start(t, testserver.WithPostgres(""), testserver.WithSmallCommit())
+	ts := testserver.Start(t, testserver.WithPostgres(""), testserver.WithSmallCommit(), testserver.WithNodeKeys())
 	return newEnvOn(t, func(testing.TB) *testserver.Server { return ts })
 }
 
@@ -205,6 +205,9 @@ func TestSmallCommitRepeatSurvivesAHigherClaim(t *testing.T) {
 	}
 	c2, _ := editChain(base, "two")
 	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", old, c2.request("c2", 1, 1, opOne)), 409, "vcs_claim_lost")
+	e.want(e.place("ws1", 2, 1, "", repoText), 200, "")
+	e.want(e.place("ws1", 2, 2, "", repoText), 200, "")
+	e.want(e.call(http.MethodPost, "/v1/vcs/commit-small", e.placeGrant("ws1", 2, 1), c2.request("c2", 2, 1, opOne)), 409, "vcs_claim_lost")
 	fresh := e.nodeGrant("ws1", 2)
 	out := e.call(http.MethodGet, "/v1/vcs/commit-small/c1", fresh, nil)
 	e.want(out, 200, "")
@@ -215,10 +218,11 @@ func TestSmallCommitRepeatSurvivesAHigherClaim(t *testing.T) {
 	e.want(e.call(http.MethodGet, "/v1/vcs/commit-small/c2", fresh, nil), 404, "vcs_not_found")
 }
 
-func TestSmallCommitRouteIsOffByDefault(t *testing.T) {
+func TestSmallCommitAndPlacementsAreOffByDefault(t *testing.T) {
 	t.Parallel()
-	e := newEnv(t)
+	e := newEnvLimits(t, testserver.Limits{})
 	e.want(e.claim("ws1", 1, repoText), 200, "")
+	e.want(e.place("ws1", 1, 1, "", repoText), http.StatusBadRequest, "vcs_node_keys_off")
 	r := e.call(http.MethodPost, "/v1/vcs/commit-small", e.nodeGrant("ws1", 1), map[string]any{})
 	if r.status != http.StatusNotFound && r.status != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want the route to be absent", r.status)

@@ -99,6 +99,8 @@ func TestMintRejectsIncompleteClaims(t *testing.T) {
 	t.Parallel()
 	priv := mlKey(t)
 	for _, c := range []Claims{{Scope: ScopeNode, Repo: "n:a"}, {Scope: ScopeRead}, {Scope: ScopeWrite}, {Scope: ScopeMerge}, {Scope: ScopeMerge, Repo: "n:a"}, {Scope: "x"},
+		{Scope: ScopeRead, Repo: "n:a", Placement: 1}, {Scope: ScopeOperator, Placement: 1},
+		{Scope: ScopeNode, WS: "w1", Epoch: 1, Repo: "n:a", Placement: MaxPlacement + 1},
 		{Scope: ScopeRebind, Epoch: 1, Repo: "n:a", PodUID: "p"}, {Scope: ScopeRebind, WS: "w1", Repo: "n:a", PodUID: "p"},
 		{Scope: ScopeRebind, WS: "w1", Epoch: 1, PodUID: "p"}, {Scope: ScopeRebind, WS: "w1", Epoch: 1, Repo: "n:a"},
 		{Scope: ScopeRebind, WS: "w1", Epoch: 1, Repo: "n:a", PodUID: "p", VolumeID: "v"}} {

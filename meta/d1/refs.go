@@ -52,18 +52,25 @@ func (s *Store) Refs(ctx context.Context, repo string) ([]meta.Ref, error) {
 }
 
 // writer is the guard condition of a ref write and the kind of its event. A merge write has no workspace.
-type writer struct{ fence, kind string }
+type writer struct {
+	fence func(placement string) string
+	kind  string
+}
 
 var (
-	nodeWriter  = writer{fence: sqlcore.FenceHolds + ` AND ` + sqlcore.HomeOf("?3") + ` IS NULL`, kind: meta.WriterNode}
-	mergeWriter = writer{fence: sqlcore.OwnsRefs("?3"), kind: meta.WriterMerge}
+	nodeWriter = writer{fence: func(placement string) string {
+		return sqlcore.FenceHolds(placement) + ` AND ` + sqlcore.HomeOf("?3") + ` IS NULL`
+	}, kind: meta.WriterNode}
+	mergeWriter = writer{fence: func(string) string { return sqlcore.OwnsRefs("?3") }, kind: meta.WriterMerge}
 )
 
-// creates is the condition of a write of a ref of the repo ?3 at the time in the parameter now, and moves of one that
+// creates is the condition of a write of a ref of the repo ?3 at the time in the parameter now, under the placement in its parameter, and moves of one that
 // moves or deletes the ref ?4.
-func (w writer) creates(now string) string { return w.fence + ` AND ` + sqlcore.NotHeld("?3", now) }
-func (w writer) moves(now string) string {
-	return w.creates(now) + ` AND ` + sqlcore.NotFixed("?3", "?4")
+func (w writer) creates(now, placement string) string {
+	return w.fence(placement) + ` AND ` + sqlcore.NotHeld("?3", now)
+}
+func (w writer) moves(now, placement string) string {
+	return w.creates(now, placement) + ` AND ` + sqlcore.NotFixed("?3", "?4")
 }
 
 func (w writer) as(kind string) writer {
@@ -99,30 +106,30 @@ const insertEvent = `INSERT INTO events (partition, seq, repo, ref, old_commit, 
 func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, sha string, num meta.Numbering, actor *meta.Actor) (meta.Ref, error) {
 	part := meta.Partition(repo, name)
 	now := micros()
-	args := []any{ws, epoch, repo, name, sha, expect, now, w.kind, part}
+	args := []any{ws, epoch, repo, name, sha, expect, now, w.kind, part, int64(s.at.Placement)}
 	stmts := []Stmt{Q(sqlcore.BumpGeneration)}
 	if expect == 0 {
 		stmts = append(stmts, Q(insertEvent+`
 			SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, '', ?5, `+sqlcore.NextGeneration+`, ?8, ?7
-			WHERE `+w.creates("?7")+` AND NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4)`, args...))
+			WHERE `+w.creates("?7", "?10")+` AND NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4)`, args...))
 		if actor != nil {
 			stmts = append(stmts, refAuditStmt(part, now, meta.SwapAudit(repo, name, expect, *actor)))
 		}
 		stmts = append(stmts, Q(sqlcore.BumpSeq, part),
 			Q(`INSERT INTO refs (repo, name, commit_sha, generation, updated_at)
-				SELECT ?3, ?4, ?5, `+sqlcore.NextGeneration+`, ?7 WHERE `+w.creates("?7")+`
+				SELECT ?3, ?4, ?5, `+sqlcore.NextGeneration+`, ?7 WHERE `+w.creates("?7", "?10")+`
 				ON CONFLICT (repo, name) DO NOTHING
 				RETURNING generation`, args...))
 	} else {
 		stmts = append(stmts, Q(insertEvent+`
 			SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, commit_sha, ?5, `+sqlcore.NextGeneration+`, ?8, ?7
-			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves("?7"), args...))
+			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves("?7", "?10"), args...))
 		if actor != nil {
 			stmts = append(stmts, refAuditStmt(part, now, meta.SwapAudit(repo, name, expect, *actor)))
 		}
 		stmts = append(stmts, Q(sqlcore.BumpSeq, part),
 			Q(`UPDATE refs SET commit_sha = ?5, generation = `+sqlcore.NextGeneration+`, updated_at = ?7
-				WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves("?7")+`
+				WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves("?7", "?10")+`
 				RETURNING generation`, args...))
 	}
 	stmts = append(stmts[:len(stmts)-1:len(stmts)-1], append(positionStmts(part, repo, name, sha, num), stmts[len(stmts)-1])...)
@@ -137,19 +144,19 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 		return meta.Ref{}, err
 	}
 	return meta.Ref{}, s.refsLostOr(ctx, repo, sqlcore.MovedRef(expect == 0, name), now, func() error {
-		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
+		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, s.at.Placement, repo, name)
 	})
 }
 
 func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, actor *meta.Actor) error {
 	part := meta.Partition(repo, name)
 	now := micros()
-	args := []any{ws, epoch, repo, name, expect, now, w.kind, part}
-	exists := `EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND ` + w.moves("?6") + `)`
+	args := []any{ws, epoch, repo, name, expect, now, w.kind, part, int64(s.at.Placement)}
+	exists := `EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND ` + w.moves("?6", "?9") + `)`
 	stmts := append([]Stmt{
 		Q(insertEvent+`
 			SELECT ?8, `+sqlcore.NextSeq("?8")+`, ?3, ?4, commit_sha, '', ?5, ?7, ?6
-			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves("?6"), args...),
+			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves("?6", "?9"), args...),
 	}, dropLandMeta(`repo = ?3 AND ref = ?4 AND `+exists, args...)...)
 	bump := Q(sqlcore.BumpSeq, part)
 	if actor != nil {
@@ -157,14 +164,14 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 	} else {
 		stmts = append(stmts[:1], append([]Stmt{bump}, stmts[1:]...)...)
 	}
-	stmts = append(stmts, Q(`DELETE FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves("?6"), args...))
+	stmts = append(stmts, Q(`DELETE FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves("?6", "?9"), args...))
 	res, err := s.write(ctx, "delete ref", stmts...)
 	if err != nil {
 		return err
 	}
 	if res[len(res)-1].Changes == 0 {
 		return s.refsLostOr(ctx, repo, name, now, func() error {
-			return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
+			return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, s.at.Placement, repo, name)
 		})
 	}
 	return nil

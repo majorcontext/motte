@@ -312,8 +312,11 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request, _ call) error {
 		return err
 	}
 	repo, err := store.ParseRepo(req.Repo)
-	if !store.ValidWorkspaceID(id) || err != nil || req.Epoch == 0 || req.Owner == "" || !validCreator(req.Creator) {
+	if !store.ValidWorkspaceID(id) || err != nil || req.Epoch == 0 || req.Owner == "" || !validCreator(req.Creator) || !validPlace(req.Placement, req.Node) {
 		return errBody
+	}
+	if req.Placement != 0 && !s.nodeKeys {
+		return errNodeKeysOff
 	}
 	if repo.Prefix == repos.Prefix {
 		row, err := s.index.Repo(r.Context(), repo.Path)
@@ -321,17 +324,20 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request, _ call) error {
 			return err
 		}
 	}
-	ws, err := s.index.ClaimBy(r.Context(), id, req.Epoch, req.Owner, req.Repo, req.Creator)
+	ws, err := s.index.ClaimAs(r.Context(), id, meta.Claim{Epoch: req.Epoch, Placement: req.Placement, Node: req.Node, Owner: req.Owner, Repo: req.Repo, Creator: req.Creator})
 	if errors.Is(err, meta.ErrRepoDeleted) {
 		return errForbidden
 	}
 	if err != nil {
 		return err
 	}
-	if ws.Epoch != req.Epoch {
+	if ws.Epoch != req.Epoch || req.Placement != 0 && ws.Placement != req.Placement {
 		return errClaimLost
 	}
-	s.writeJSON(w, http.StatusOK, api.ClaimResponse{Epoch: ws.Epoch, Op: ws.Op, Snapshot: ws.Snapshot})
+	if req.Node != "" && ws.Node != req.Node {
+		return meta.ErrBoundElsewhere
+	}
+	s.writeJSON(w, http.StatusOK, api.ClaimResponse{Epoch: ws.Epoch, Placement: ws.Placement, Node: ws.Node, Op: ws.Op, Snapshot: ws.Snapshot})
 	return nil
 }
 

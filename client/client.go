@@ -1175,7 +1175,7 @@ func (c *Client) Audit(ctx context.Context, f api.AuditFilter, cursor string, li
 	return out.Entries, out.Cursor, err
 }
 
-// Claim binds or raises the epoch of a workspace and returns its stored state.
+// Claim binds or raises the epoch of a workspace, and its placement within the epoch, and returns its stored state.
 func (c *Client) Claim(ctx context.Context, workspace string, req api.ClaimRequest) (api.ClaimResponse, error) {
 	var out api.ClaimResponse
 	err := c.do(ctx, http.MethodPut, "/v1/workspaces"+segs(workspace, "claim"), req, &out)

@@ -643,7 +643,7 @@ func (s *Server) putOp(w http.ResponseWriter, r *http.Request, c call) error {
 		return err
 	}
 	live := func(ctx context.Context) error {
-		if err := s.index.Live(ctx, c.claims.WS, c.claims.Epoch, c.claims.Repo); errors.Is(err, meta.ErrRepoDeleted) {
+		if err := s.fenced(c.claims).Live(ctx, c.claims.WS, c.claims.Epoch, c.claims.Repo); errors.Is(err, meta.ErrRepoDeleted) {
 			return err
 		}
 		return nil
@@ -672,7 +672,7 @@ func (s *Server) swapOpHeads(w http.ResponseWriter, r *http.Request, c call) err
 	if len(req.Heads) == 0 || req.ExpectGeneration < 0 {
 		return store.ErrInvalid
 	}
-	h, err := s.index.SwapOpHeads(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, req.ExpectGeneration, req.Heads)
+	h, err := s.fenced(c.claims).SwapOpHeads(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, req.ExpectGeneration, req.Heads)
 	if err != nil {
 		return err
 	}
@@ -688,7 +688,7 @@ func (s *Server) setWorkspace(w http.ResponseWriter, r *http.Request, c call) er
 	if !lowerHex(req.Op, 16, 128) || (len(req.Commit) != 40 && len(req.Commit) != 64) || !lowerHex(req.Commit, 40, 64) || req.Generation <= 0 {
 		return store.ErrInvalid
 	}
-	if err := s.index.Report(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, req.Generation, "", req.Op, req.Commit); err != nil {
+	if err := s.fenced(c.claims).Report(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, req.Generation, "", req.Op, req.Commit); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)

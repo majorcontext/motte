@@ -83,6 +83,9 @@ type Config struct {
 	// the most bytes that one job writes there. They default to os.TempDir() and 2 GiB.
 	SearchScratch      string
 	SearchScratchBytes int64
+	// NodeKeys accepts a placement in a claim. Without it such a claim is refused, so that no caller relies on a fence
+	// that a replica does not have.
+	NodeKeys bool
 	// Warm makes the server answer /ready with 503 until Warm has opened every pack index.
 	Warm bool
 	// Clock paces the retry of Warm. It defaults to the real clock.
@@ -109,6 +112,7 @@ type Server struct {
 	small          smallstore.Store
 	admission      *smallAdmission
 	noLive         map[string]bool
+	nodeKeys       bool
 	history        bool
 	hmetrics       *historyMetrics
 	hpool          *histPool
@@ -199,7 +203,7 @@ func New(cfg Config) *Server {
 			s.indexSearch(ctx, repo, ref, gen, tip)
 		}
 	}
-	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites), store.WithNativeConvert(cfg.NativeConvert), store.WithHistoryLimits(limits.History), store.WithOptions(smallOpts)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: newPlaces(uploadReaders), smallReaders: newPlaces(smallUploadReaders), requestReaders: newPlaces(requestReaders), fetchReaders: newPlaces(fetchReaders), smallFetchReaders: newPlaces(smallFetchReaders), memory: newMemoryGate(), regexes: newOwnerGate(searchRegexes()), largePuts: newPlaces(largePutSlots), chunkPuts: newPlaces(chunkSlots), largeFetches: newPlaces(limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, history: cfg.History, historyPack: cfg.HistoryPack, small: small, admission: newSmallAdmission(limits.SmallAdmission), noLive: map[string]bool{}, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
+	s = &Server{limits: limits, index: cfg.Meta, objects: store.New(metered, cfg.Meta, store.WithClock(clock.Or(cfg.Clock)), store.WithGrace(cfg.Compaction.withDefaults().Grace), store.WithRangeCache(cfg.RangeCacheBytes), store.WithLogger(cfg.Logger), store.WithKept(kept), store.WithNativeWrites(cfg.NativeWrites), store.WithNativeConvert(cfg.NativeConvert), store.WithHistoryLimits(limits.History), store.WithOptions(smallOpts)), compaction: cfg.Compaction.withDefaults(), logger: cfg.Logger, now: cfg.Now, readers: newPlaces(uploadReaders), smallReaders: newPlaces(smallUploadReaders), requestReaders: newPlaces(requestReaders), fetchReaders: newPlaces(fetchReaders), smallFetchReaders: newPlaces(smallFetchReaders), memory: newMemoryGate(), regexes: newOwnerGate(searchRegexes()), largePuts: newPlaces(largePutSlots), chunkPuts: newPlaces(chunkSlots), largeFetches: newPlaces(limits.FetchSlots), warmers: make(chan struct{}, landWarmers), wake: make(chan struct{}, 1), clock: clock.Or(cfg.Clock), search: cfg.Search, history: cfg.History, historyPack: cfg.HistoryPack, small: small, admission: newSmallAdmission(limits.SmallAdmission), noLive: map[string]bool{}, nodeKeys: cfg.NodeKeys, scratch: newScratchRoot(cfg.SearchScratch, cfg.SearchScratchBytes), searchRunLimit: searchRunLimit}
 	s.maintain = s.objects.MaintainWithin
 	s.cold.Store(cfg.Warm)
 	s.afterPass = cfg.AfterPositionPass

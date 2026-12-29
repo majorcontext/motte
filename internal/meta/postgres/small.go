@@ -43,7 +43,7 @@ const (
 	smallBegin     = "BEGIN"
 	smallCommit    = "COMMIT"
 	smallTombstone = `SELECT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $1)`
-	smallWorkspace = `SELECT epoch, repo, deleted_at IS NOT NULL FROM workspaces WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $2) FOR UPDATE`
+	smallWorkspace = `SELECT epoch, placement, repo, deleted_at IS NOT NULL FROM workspaces WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $2) FOR UPDATE`
 	smallDecision  = `SELECT digest, epoch, generation, heads, expires_at FROM write_decisions WHERE workspace_id = $1 AND id = $2 AND NOT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = $3) AND EXISTS (SELECT 1 FROM workspaces WHERE id = $1 AND repo = $3 AND deleted_at IS NULL) FOR SHARE`
 	smallOpHeads   = `SELECT epoch, generation, heads FROM op_heads WHERE workspace_id = $1 AND ` + smallLive + ` FOR UPDATE`
 	smallBodyIns   = `INSERT INTO small_bodies (workspace_id, generation, repo, digest, bytes, body, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)`
@@ -164,6 +164,7 @@ type smallFence struct {
 	repoDeleted bool
 	wsFound     bool
 	wsEpoch     int64
+	wsPlacement int64
 	wsRepo      string
 	wsDeleted   bool
 	prior       decision
@@ -187,7 +188,7 @@ func readCommitSmallFence(br pgx.BatchResults, native bool) (smallFence, error) 
 	if err := br.QueryRow().Scan(&f.repoDeleted); err != nil {
 		return f, err
 	}
-	err := br.QueryRow().Scan(&f.wsEpoch, &f.wsRepo, &f.wsDeleted)
+	err := br.QueryRow().Scan(&f.wsEpoch, &f.wsPlacement, &f.wsRepo, &f.wsDeleted)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return f, err
 	}
@@ -238,7 +239,7 @@ func decideCommitSmall(c smallstore.Commit, f smallFence) (smallstore.Receipt, e
 		return prior.Receipt, nil
 	}
 	switch {
-	case uint64(f.wsEpoch) != c.Epoch:
+	case uint64(f.wsEpoch) != c.Epoch, c.Placement != 0 && uint64(f.wsPlacement) != c.Placement:
 		return smallstore.Receipt{}, meta.ErrClaimLost
 	case !f.headsFound && c.Expect != 0:
 		return smallstore.Receipt{}, &meta.OpHeadsConflict{}

@@ -264,7 +264,7 @@ func homedAcceptedRace(t *testing.T, s meta.Store) {
 func homeActors(t *testing.T, s meta.Store) {
 	claim := func(ws string, epoch uint64, creator string) {
 		t.Helper()
-		_, err := s.ClaimBy(ctx, ws, epoch, "o1", repoText, creator)
+		_, err := s.ClaimAs(ctx, ws, meta.Claim{Epoch: epoch, Owner: "o1", Repo: repoText, Creator: creator})
 		ok(t, err)
 	}
 	id := func(home, ws string, want meta.HomeActor) string {

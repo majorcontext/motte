@@ -12,13 +12,15 @@ import (
 )
 
 var (
-	memBackend backend = func(t testing.TB) *testserver.Server { return testserver.Start(t, testserver.InMemory()) }
-	d1Backend  backend = func(t testing.TB) *testserver.Server {
+	memBackend backend = func(t testing.TB) *testserver.Server {
+		return testserver.Start(t, testserver.InMemory(), testserver.WithNodeKeys())
+	}
+	d1Backend backend = func(t testing.TB) *testserver.Server {
 		st, err := d1.Open(context.Background(), d1test.Start(t), d1test.Token)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return testserver.Start(t, testserver.WithMeta(st))
+		return testserver.Start(t, testserver.WithMeta(st), testserver.WithNodeKeys())
 	}
 )
 

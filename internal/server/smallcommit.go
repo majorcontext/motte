@@ -71,7 +71,7 @@ func (s *Server) commitSmall(w http.ResponseWriter, r *http.Request, c call) err
 	}
 	now := s.now()
 	rec, err := s.small.CommitSmall(r.Context(), smallstore.Commit{
-		Workspace: c.claims.WS, Epoch: c.claims.Epoch, Repo: c.claims.Repo, ID: req.ID, Digest: digest,
+		Workspace: c.claims.WS, Epoch: c.claims.Epoch, Placement: c.claims.Placement, Repo: c.claims.Repo, ID: req.ID, Digest: digest,
 		Expect: req.ExpectGeneration, Heads: req.Heads, Body: stored, Items: items,
 		Limits: smallstore.Limits{WorkspaceBodies: smallWorkspaceCount, WorkspaceBytes: smallWorkspaceBytes, RepoBodies: smallRepoCount, RepoBytes: smallRepoBytes},
 		Now:    now, Expires: now.Add(smallRetention),

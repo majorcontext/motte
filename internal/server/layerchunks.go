@@ -47,7 +47,7 @@ func (s *Server) claimLayerChunks(w http.ResponseWriter, r *http.Request, c call
 	if !layerKey(key) {
 		return store.ErrInvalid
 	}
-	got, err := s.index.ClaimLayerChunks(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, key, chunkHold)
+	got, err := s.fenced(c.claims).ClaimLayerChunks(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, key, chunkHold)
 	if err != nil {
 		return err
 	}
@@ -78,7 +78,7 @@ func (s *Server) putLayerChunks(w http.ResponseWriter, r *http.Request, c call) 
 	if !layerKey(key) || len(seen) == 0 || len(seen) > maxLayerChunks {
 		return store.ErrInvalid
 	}
-	cs, err := s.index.PutLayerChunkList(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, key, req.Chunks)
+	cs, err := s.fenced(c.claims).PutLayerChunkList(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, key, req.Chunks)
 	if errors.Is(err, meta.ErrChunkGone) {
 		return errChunksMissing
 	}
@@ -139,7 +139,7 @@ func (s *Server) putLayerChunk(w http.ResponseWriter, r *http.Request, c call) e
 	defer leave()
 	body := bodyReader{http.MaxBytesReader(w, r.Body, size)}
 	wait := uploadTimeout + time.Duration(size/largePutRate)*time.Second
-	stored, err := s.index.RenewLayerChunk(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, name)
+	stored, err := s.fenced(c.claims).RenewLayerChunk(r.Context(), c.claims.WS, c.claims.Epoch, c.claims.Repo, name)
 	switch {
 	case err == nil:
 		leave()
@@ -165,7 +165,7 @@ func (s *Server) putLayerChunk(w http.ResponseWriter, r *http.Request, c call) e
 	}
 	stop := func() { _ = http.NewResponseController(w).SetReadDeadline(time.Now()) }
 	stored, err = s.objects.PutLayerChunk(r.Context(), c.repo, name, store.ChunkBody{Reader: body, Size: size, Stop: stop}, func(ctx context.Context, made meta.LayerChunk) (meta.LayerChunk, error) {
-		return s.index.PutLayerChunk(ctx, c.claims.WS, c.claims.Epoch, c.claims.Repo, made)
+		return s.fenced(c.claims).PutLayerChunk(ctx, c.claims.WS, c.claims.Epoch, c.claims.Repo, made)
 	})
 	if errors.Is(err, meta.ErrChunkGone) {
 		return errChunksMissing

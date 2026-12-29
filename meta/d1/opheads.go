@@ -37,14 +37,14 @@ func (s *Store) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo s
 	}
 	stmt := Q(`
 		UPDATE op_heads SET epoch = ?2, generation = generation + 1, heads = ?5, updated_at = ?6
-		WHERE workspace_id = ?1 AND generation = ?4 AND epoch <= ?2 AND `+sqlcore.FenceHolds+`
-		RETURNING generation`, ws, epoch, repo, expect, string(raw), micros())
+		WHERE workspace_id = ?1 AND generation = ?4 AND epoch <= ?2 AND `+sqlcore.FenceHolds("?7")+`
+		RETURNING generation`, ws, epoch, repo, expect, string(raw), micros(), int64(s.at.Placement))
 	if expect == 0 {
 		stmt = Q(`
 			INSERT INTO op_heads (workspace_id, epoch, generation, heads, updated_at)
-			SELECT ?1, ?2, 1, ?4, ?5 WHERE `+sqlcore.FenceHolds+`
+			SELECT ?1, ?2, 1, ?4, ?5 WHERE `+sqlcore.FenceHolds("?6")+`
 			ON CONFLICT (workspace_id) DO NOTHING
-			RETURNING generation`, ws, epoch, repo, string(raw), micros())
+			RETURNING generation`, ws, epoch, repo, string(raw), micros(), int64(s.at.Placement))
 	}
 	res, err := s.write(ctx, "swap op heads", stmt)
 	if err != nil {
@@ -56,7 +56,7 @@ func (s *Store) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo s
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return meta.OpHeads{}, err
 	}
-	return meta.OpHeads{}, s.lostOr(ctx, repo, func() error { return sqlcore.OpHeadsLost(ctx, s.probe(), ws, epoch, repo) })
+	return meta.OpHeads{}, s.lostOr(ctx, repo, func() error { return sqlcore.OpHeadsLost(ctx, s.probe(), ws, epoch, s.at.Placement, repo) })
 }
 
 func (s *Store) RetireFiles(ctx context.Context, repo string, keys []string, at time.Time) error {
@@ -201,9 +201,9 @@ func (s *Store) ManifestRepos(ctx context.Context) ([]string, error) {
 func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo string, l meta.Layer) (meta.Layer, error) {
 	res, err := s.write(ctx, "put layer", Q(`
 		INSERT INTO layers (repo, key, tree, files, bytes, created_at, last_used_at, base_key)
-		SELECT ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9 WHERE `+sqlcore.FenceHolds+`
+		SELECT ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9 WHERE `+sqlcore.FenceHolds("?10")+`
 		ON CONFLICT (repo, key) DO UPDATE SET key = layers.key
-		RETURNING tree, files, bytes, created_at, last_used_at, base_key`, ws, epoch, repo, l.Key, l.Tree, l.Files, l.Bytes, micros(), l.BaseKey))
+		RETURNING tree, files, bytes, created_at, last_used_at, base_key`, ws, epoch, repo, l.Key, l.Tree, l.Files, l.Bytes, micros(), l.BaseKey, int64(s.at.Placement)))
 	if err != nil {
 		return meta.Layer{}, err
 	}
@@ -211,7 +211,7 @@ func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo stri
 	var created, used int64
 	err = scanFirst(res[0].Rows, "put layer", []any{&out.Tree, &out.Files, &out.Bytes, &created, &used, &out.BaseKey})
 	if errors.Is(err, sql.ErrNoRows) {
-		if err := s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo) }); err != nil {
+		if err := s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, s.at.Placement, repo) }); err != nil {
 			return meta.Layer{}, err
 		}
 		return meta.Layer{}, meta.ErrClaimLost

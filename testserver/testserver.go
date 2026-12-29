@@ -177,6 +177,11 @@ func WithSearch() Option { return func(o *options) { o.search = true } }
 // WithHistoryPack registers the history pack route, as MOTTE_HISTORY_PACK=on does.
 func WithHistoryPack() Option { return func(o *options) { o.history = true } }
 
+// WithNodeKeys takes a placement in a claim, as MOTTE_NODE_KEYS=on does.
+func WithNodeKeys() Option {
+	return changing(func(c *server.Config) { c.NodeKeys = true })
+}
+
 // WithLandNames refuses names in lands and in moves of protected refs, as MOTTE_LAND_NAMES=on does.
 func WithLandNames() Option {
 	return changing(func(c *server.Config) { c.Lands.RefuseNames = true })

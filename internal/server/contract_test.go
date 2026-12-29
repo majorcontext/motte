@@ -59,8 +59,12 @@ type reply struct {
 type backend func(testing.TB) *testserver.Server
 
 var (
-	sqliteBackend   backend = func(t testing.TB) *testserver.Server { return testserver.Start(t) }
-	postgresBackend backend = func(t testing.TB) *testserver.Server { return testserver.Start(t, testserver.WithPostgres("")) }
+	sqliteBackend backend = func(t testing.TB) *testserver.Server {
+		return testserver.Start(t, testserver.WithNodeKeys())
+	}
+	postgresBackend backend = func(t testing.TB) *testserver.Server {
+		return testserver.Start(t, testserver.WithPostgres(""), testserver.WithNodeKeys())
+	}
 )
 
 func newEnv(t *testing.T) *env { return newEnvOn(t, postgresBackend) }
@@ -641,6 +645,7 @@ func TestContract(t *testing.T) {
 	t.Parallel()
 	runOn(t, sharedEvery, map[string]func(*testing.T, backend){
 		"stale epoch":       contractStaleEpochWritesAreRefusedAfterAClaimRaise,
+		"placement":         contractAHigherPlacementShutsOutTheEarlierOne,
 		"ref generation":    contractRefGenerationIsACompareAndSwapThatNeverRepeats,
 		"imported pack":     contractImportedPackServesObjects,
 		"deleted workspace": contractDeletedWorkspaceRefusesReadsAndWrites,

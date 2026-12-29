@@ -17,6 +17,7 @@ type Store struct {
 	c *Client
 	// pageRows is the rows of one page of a listing; 0 takes the default of each listing.
 	pageRows int
+	at       meta.Place
 }
 
 var _ meta.Store = (*Store)(nil)
@@ -227,37 +228,44 @@ func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
 }
 
 func (s *Store) Claim(ctx context.Context, id string, epoch uint64, owner, repo string) (meta.Workspace, error) {
-	return s.ClaimBy(ctx, id, epoch, owner, repo, "")
+	return s.ClaimAs(ctx, id, meta.Claim{Epoch: epoch, Owner: owner, Repo: repo})
 }
 
-func (s *Store) ClaimBy(ctx context.Context, id string, epoch uint64, owner, repo, creator string) (meta.Workspace, error) {
+func (s *Store) At(p meta.Place) meta.Store {
+	at := *s
+	at.at = p
+	return &at
+}
+
+func (s *Store) ClaimAs(ctx context.Context, id string, c meta.Claim) (meta.Workspace, error) {
 	res, err := s.write(ctx, "claim", Q(`
-		INSERT INTO workspaces (id, repo, owner, epoch, created_at, creator) SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE `+sqlcore.NotDeleted("?2")+`
-		ON CONFLICT (id) DO UPDATE SET epoch = max(workspaces.epoch, excluded.epoch), creator = `+sqlcore.NextCreator+`
+		INSERT INTO workspaces (id, repo, owner, epoch, created_at, creator, placement, node) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE `+sqlcore.NotDeleted("?2")+`
+		ON CONFLICT (id) DO UPDATE SET epoch = max(workspaces.epoch, excluded.epoch), creator = `+sqlcore.NextCreator+`,
+			placement = `+sqlcore.NextPlacement+`, node = `+sqlcore.NextNode+`
 		WHERE workspaces.deleted_at IS NULL AND workspaces.owner = excluded.owner AND workspaces.repo = excluded.repo
-		RETURNING epoch, op, snapshot`, id, repo, owner, epoch, micros(), creator))
+		RETURNING epoch, placement, node, op, snapshot`, id, c.Repo, c.Owner, c.Epoch, micros(), c.Creator, int64(c.Placement), c.Node))
 	if err != nil {
 		return meta.Workspace{}, err
 	}
 	var w meta.Workspace
-	var stored int64
-	if err := scanFirst(res[0].Rows, "claim", []any{&stored, &w.Op, &w.Snapshot}); err == nil {
-		w.Epoch = uint64(stored)
+	var stored, placement int64
+	if err := scanFirst(res[0].Rows, "claim", []any{&stored, &placement, &w.Node, &w.Op, &w.Snapshot}); err == nil {
+		w.Epoch, w.Placement = uint64(stored), uint64(placement)
 		return w, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Workspace{}, err
 	}
-	return meta.Workspace{}, s.lostOr(ctx, repo, func() error { return sqlcore.ClaimLost(ctx, s.probe(), id) })
+	return meta.Workspace{}, s.lostOr(ctx, c.Repo, func() error { return sqlcore.ClaimLost(ctx, s.probe(), id) })
 }
 
 func (s *Store) fence(ctx context.Context, id string) (meta.Fence, error) {
 	var f meta.Fence
-	var epoch int64
-	err := s.readOne(ctx, "read workspace", []any{&epoch, &f.Repo, &f.Deleted, &f.RepoDeleted}, `SELECT epoch, repo, deleted_at IS NOT NULL, NOT `+sqlcore.NotDeleted("workspaces.repo")+` FROM workspaces WHERE id = ?`, id)
+	var epoch, placement int64
+	err := s.readOne(ctx, "read workspace", []any{&epoch, &placement, &f.Node, &f.Repo, &f.Deleted, &f.RepoDeleted}, `SELECT epoch, placement, node, repo, deleted_at IS NOT NULL, NOT `+sqlcore.NotDeleted("workspaces.repo")+` FROM workspaces WHERE id = ?`, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.Fence{}, meta.ErrNotFound
 	}
-	f.Epoch = uint64(epoch)
+	f.Epoch, f.Placement = uint64(epoch), uint64(placement)
 	return f, err
 }
 
@@ -266,7 +274,7 @@ func (s *Store) Live(ctx context.Context, id string, epoch uint64, repo string) 
 	if err != nil {
 		return err
 	}
-	return f.Live(epoch, repo)
+	return f.Live(epoch, repo, s.at)
 }
 
 func (s *Store) Delete(ctx context.Context, id string) error {
@@ -275,13 +283,13 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 }
 
 // report is one UPDATE. A NULL repo matches the stored one.
-func (s *Store) report(ctx context.Context, ws string, epoch uint64, repo any, generation int64, prev, op, snapshot string) (bool, error) {
+func (s *Store) report(ctx context.Context, ws string, epoch, placement uint64, repo any, generation int64, prev, op, snapshot string) (bool, error) {
 	res, err := s.write(ctx, "report workspace", Q(`
 		UPDATE workspaces SET op = ?4, snapshot = ?5,
 			report_generation = COALESCE(NULLIF(?6, 0), report_generation)
-		WHERE id = ?1 AND epoch = ?2 AND (?3 IS NULL OR repo = ?3) AND deleted_at IS NULL AND `+sqlcore.NotDeleted("workspaces.repo")+` AND CASE WHEN ?6 > 0
+		WHERE id = ?1 AND epoch = ?2 AND (?3 IS NULL OR repo = ?3) AND deleted_at IS NULL AND `+sqlcore.PlacementHolds("?8")+` AND `+sqlcore.NotDeleted("workspaces.repo")+` AND CASE WHEN ?6 > 0
 			THEN (report_generation IS NULL OR report_generation <= ?6)
-			ELSE op = ?7 END`, ws, epoch, repo, op, snapshot, generation, prev))
+			ELSE op = ?7 END`, ws, epoch, repo, op, snapshot, generation, prev, int64(placement)))
 	if err != nil {
 		return false, err
 	}
@@ -289,14 +297,14 @@ func (s *Store) report(ctx context.Context, ws string, epoch uint64, repo any, g
 }
 
 func (s *Store) Report(ctx context.Context, ws string, epoch uint64, repo string, generation int64, prev, op, snapshot string) error {
-	if wrote, err := s.report(ctx, ws, epoch, repo, generation, prev, op, snapshot); wrote || err != nil {
+	if wrote, err := s.report(ctx, ws, epoch, s.at.Placement, repo, generation, prev, op, snapshot); wrote || err != nil {
 		return err
 	}
-	return s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo) })
+	return s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, s.at.Placement, repo) })
 }
 
 func (s *Store) Flush(ctx context.Context, ws string, epoch uint64, generation int64, prev, op, snapshot string) error {
-	if wrote, err := s.report(ctx, ws, epoch, nil, generation, prev, op, snapshot); wrote || err != nil {
+	if wrote, err := s.report(ctx, ws, epoch, 0, nil, generation, prev, op, snapshot); wrote || err != nil {
 		return err
 	}
 	return sqlcore.FlushLost(ctx, s.probe(), ws, epoch)

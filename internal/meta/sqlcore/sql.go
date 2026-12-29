@@ -46,8 +46,24 @@ func NextSeq(param string) string {
 // leaves no gap even in a batch that does not roll back.
 const BumpSeq = `UPDATE event_partitions SET seq = seq + 1 WHERE partition = ?1 AND EXISTS (SELECT 1 FROM events WHERE partition = ?1 AND seq = event_partitions.seq + 1)`
 
-// FenceHolds is the fence of every write. ?1, ?2 and ?3 are the workspace, the epoch and the repo.
-const FenceHolds = `EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND epoch = ?2 AND repo = ?3 AND deleted_at IS NULL) AND ` + NotDeletedRepo3
+// FenceHolds is the fence of every write. ?1, ?2 and ?3 are the workspace, the epoch and the repo, and placement names
+// the parameter of the placement, where 0 stands for every one.
+func FenceHolds(placement string) string {
+	return `EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND epoch = ?2 AND repo = ?3 AND deleted_at IS NULL AND ` + PlacementHolds(placement) + `) AND ` + NotDeletedRepo3
+}
+
+// PlacementHolds is the part of a fence on a workspace row that checks the placement in the parameter at param.
+func PlacementHolds(param string) string {
+	return `(` + param + ` = 0 OR placement = ` + param + `)`
+}
+
+// NextPlacement and NextNode are the pair and its node after a claim: see meta.Store.ClaimAs.
+const (
+	higherPair    = `(excluded.epoch > workspaces.epoch OR excluded.epoch = workspaces.epoch AND excluded.placement > workspaces.placement)`
+	NextPlacement = `CASE WHEN ` + higherPair + ` THEN excluded.placement ELSE workspaces.placement END`
+	NextNode      = `CASE WHEN ` + higherPair + ` OR excluded.epoch = workspaces.epoch AND excluded.placement = workspaces.placement AND workspaces.node = ''
+		THEN excluded.node ELSE workspaces.node END`
+)
 
 // NotDeletedRepo3 holds when no tombstone has the repo text in ?3.
 const NotDeletedRepo3 = `NOT EXISTS (SELECT 1 FROM repo_deletions WHERE repo = ?3)`

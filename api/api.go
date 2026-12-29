@@ -15,6 +15,8 @@ const (
 	CodePathNotFound       Code = "vcs_path_not_found"
 	CodeGenerationConflict Code = "vcs_generation_conflict"
 	CodeClaimLost          Code = "vcs_claim_lost"
+	CodeBoundElsewhere     Code = "vcs_bound_elsewhere"
+	CodeNodeKeysOff        Code = "vcs_node_keys_off"
 	CodeSmallFull          Code = "vcs_small_full"
 	CodeSmallRefused       Code = "vcs_small_refused"
 	CodeSmallExpired       Code = "vcs_small_expired"
@@ -71,6 +73,8 @@ var statuses = map[Code]int{
 	CodePathNotFound:       http.StatusNotFound,
 	CodeGenerationConflict: http.StatusConflict,
 	CodeClaimLost:          http.StatusConflict,
+	CodeBoundElsewhere:     http.StatusConflict,
+	CodeNodeKeysOff:        http.StatusBadRequest,
 	CodeSmallFull:          http.StatusServiceUnavailable,
 	CodeSmallRefused:       http.StatusConflict,
 	CodeSmallExpired:       http.StatusGone,
@@ -853,11 +857,16 @@ type AuditPage struct {
 // ClaimRequest is the body of PUT /v1/workspaces/{id}/claim.
 // Creator is optional: the person that the workspace writes for, in the words of
 // the caller. A repository with a home elsewhere never shows it to the home.
+// Placement and Node are optional too: Placement numbers the pods that the
+// caller makes for the workspace within Epoch, from 1, and Node, which needs a
+// Placement, is the node of that pod.
 type ClaimRequest struct {
-	Epoch   uint64 `json:"epoch"`
-	Owner   string `json:"owner"`
-	Repo    string `json:"repo"`
-	Creator string `json:"creator,omitempty"`
+	Epoch     uint64 `json:"epoch"`
+	Placement uint64 `json:"placement,omitempty"`
+	Node      string `json:"node,omitempty"`
+	Owner     string `json:"owner"`
+	Repo      string `json:"repo"`
+	Creator   string `json:"creator,omitempty"`
 }
 
 // HomeActor is the answer of GET /v1/home-actors/{id}: who the home knows by
@@ -869,11 +878,13 @@ type HomeActor struct {
 	Workspace string `json:"workspace,omitempty"`
 }
 
-// ClaimResponse returns the stored epoch, op and snapshot of the workspace.
+// ClaimResponse returns the stored epoch, placement, node, op and snapshot of the workspace.
 type ClaimResponse struct {
-	Epoch    uint64 `json:"epoch"`
-	Op       string `json:"op"`
-	Snapshot string `json:"snapshot"`
+	Epoch     uint64 `json:"epoch"`
+	Placement uint64 `json:"placement,omitempty"`
+	Node      string `json:"node,omitempty"`
+	Op        string `json:"op"`
+	Snapshot  string `json:"snapshot"`
 }
 
 // FlushRequest is the body of POST /v1/workspaces/{id}/flush.

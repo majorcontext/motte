@@ -27,6 +27,7 @@ import (
 type Store struct {
 	db    *sql.DB
 	cache *stmtCache
+	at    meta.Place
 }
 
 var _ meta.Store = (*Store)(nil)
@@ -244,38 +245,45 @@ func (s *Store) Repos(ctx context.Context) ([]meta.Repo, error) {
 }
 
 func (s *Store) Claim(ctx context.Context, id string, epoch uint64, owner, repo string) (meta.Workspace, error) {
-	return s.ClaimBy(ctx, id, epoch, owner, repo, "")
+	return s.ClaimAs(ctx, id, meta.Claim{Epoch: epoch, Owner: owner, Repo: repo})
 }
 
-func (s *Store) ClaimBy(ctx context.Context, id string, epoch uint64, owner, repo, creator string) (meta.Workspace, error) {
+func (s *Store) At(p meta.Place) meta.Store {
+	at := *s
+	at.at = p
+	return &at
+}
+
+func (s *Store) ClaimAs(ctx context.Context, id string, c meta.Claim) (meta.Workspace, error) {
 	var w meta.Workspace
-	var stored int64
+	var stored, placement int64
 	err := s.db.QueryRowContext(ctx, `
-		INSERT INTO workspaces (id, repo, owner, epoch, created_at, creator) SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE `+sqlcore.NotDeleted("?2")+`
-		ON CONFLICT (id) DO UPDATE SET epoch = max(workspaces.epoch, excluded.epoch), creator = `+sqlcore.NextCreator+`
+		INSERT INTO workspaces (id, repo, owner, epoch, created_at, creator, placement, node) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE `+sqlcore.NotDeleted("?2")+`
+		ON CONFLICT (id) DO UPDATE SET epoch = max(workspaces.epoch, excluded.epoch), creator = `+sqlcore.NextCreator+`,
+			placement = `+sqlcore.NextPlacement+`, node = `+sqlcore.NextNode+`
 		WHERE workspaces.deleted_at IS NULL AND workspaces.owner = excluded.owner AND workspaces.repo = excluded.repo
-		RETURNING epoch, op, snapshot`, id, repo, owner, int64(epoch), micros(), creator).Scan(&stored, &w.Op, &w.Snapshot)
+		RETURNING epoch, placement, node, op, snapshot`, id, c.Repo, c.Owner, int64(c.Epoch), micros(), c.Creator, int64(c.Placement), c.Node).Scan(&stored, &placement, &w.Node, &w.Op, &w.Snapshot)
 	if err == nil {
-		w.Epoch = uint64(stored)
+		w.Epoch, w.Placement = uint64(stored), uint64(placement)
 		return w, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return meta.Workspace{}, fmt.Errorf("sqlite: claim: %w", err)
 	}
-	return meta.Workspace{}, s.lostOr(ctx, repo, func() error { return sqlcore.ClaimLost(ctx, s.probe(), id) })
+	return meta.Workspace{}, s.lostOr(ctx, c.Repo, func() error { return sqlcore.ClaimLost(ctx, s.probe(), id) })
 }
 
 func (s *Store) fence(ctx context.Context, id string) (meta.Fence, error) {
 	var f meta.Fence
-	var epoch int64
-	err := s.db.QueryRowContext(ctx, `SELECT epoch, repo, deleted_at IS NOT NULL, NOT `+sqlcore.NotDeleted("workspaces.repo")+` FROM workspaces WHERE id = ?`, id).Scan(&epoch, &f.Repo, &f.Deleted, &f.RepoDeleted)
+	var epoch, placement int64
+	err := s.db.QueryRowContext(ctx, `SELECT epoch, placement, node, repo, deleted_at IS NOT NULL, NOT `+sqlcore.NotDeleted("workspaces.repo")+` FROM workspaces WHERE id = ?`, id).Scan(&epoch, &placement, &f.Node, &f.Repo, &f.Deleted, &f.RepoDeleted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.Fence{}, meta.ErrNotFound
 	}
 	if err != nil {
 		return meta.Fence{}, fmt.Errorf("sqlite: read workspace: %w", err)
 	}
-	f.Epoch = uint64(epoch)
+	f.Epoch, f.Placement = uint64(epoch), uint64(placement)
 	return f, nil
 }
 
@@ -284,7 +292,7 @@ func (s *Store) Live(ctx context.Context, id string, epoch uint64, repo string) 
 	if err != nil {
 		return err
 	}
-	return f.Live(epoch, repo)
+	return f.Live(epoch, repo, s.at)
 }
 
 func (s *Store) Delete(ctx context.Context, id string) error {
@@ -295,13 +303,13 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 }
 
 // report is one UPDATE. A NULL repo matches the stored one.
-func (s *Store) report(ctx context.Context, ws string, epoch uint64, repo any, generation int64, prev, op, snapshot string) (bool, error) {
+func (s *Store) report(ctx context.Context, ws string, epoch, placement uint64, repo any, generation int64, prev, op, snapshot string) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE workspaces SET op = ?4, snapshot = ?5,
 			report_generation = COALESCE(NULLIF(?6, 0), report_generation)
-		WHERE id = ?1 AND epoch = ?2 AND (?3 IS NULL OR repo = ?3) AND deleted_at IS NULL AND `+sqlcore.NotDeleted("workspaces.repo")+` AND CASE WHEN ?6 > 0
+		WHERE id = ?1 AND epoch = ?2 AND (?3 IS NULL OR repo = ?3) AND deleted_at IS NULL AND `+sqlcore.PlacementHolds("?8")+` AND `+sqlcore.NotDeleted("workspaces.repo")+` AND CASE WHEN ?6 > 0
 			THEN (report_generation IS NULL OR report_generation <= ?6)
-			ELSE op = ?7 END`, ws, int64(epoch), repo, op, snapshot, generation, prev)
+			ELSE op = ?7 END`, ws, int64(epoch), repo, op, snapshot, generation, prev, int64(placement))
 	if err != nil {
 		return false, fmt.Errorf("sqlite: report workspace: %w", err)
 	}
@@ -310,14 +318,14 @@ func (s *Store) report(ctx context.Context, ws string, epoch uint64, repo any, g
 }
 
 func (s *Store) Report(ctx context.Context, ws string, epoch uint64, repo string, generation int64, prev, op, snapshot string) error {
-	if wrote, err := s.report(ctx, ws, epoch, repo, generation, prev, op, snapshot); wrote || err != nil {
+	if wrote, err := s.report(ctx, ws, epoch, s.at.Placement, repo, generation, prev, op, snapshot); wrote || err != nil {
 		return err
 	}
-	return s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo) })
+	return s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, s.at.Placement, repo) })
 }
 
 func (s *Store) Flush(ctx context.Context, ws string, epoch uint64, generation int64, prev, op, snapshot string) error {
-	if wrote, err := s.report(ctx, ws, epoch, nil, generation, prev, op, snapshot); wrote || err != nil {
+	if wrote, err := s.report(ctx, ws, epoch, 0, nil, generation, prev, op, snapshot); wrote || err != nil {
 		return err
 	}
 	return sqlcore.FlushLost(ctx, s.probe(), ws, epoch)
@@ -350,14 +358,14 @@ func (s *Store) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo s
 	if expect == 0 {
 		err = s.db.QueryRowContext(ctx, `
 			INSERT INTO op_heads (workspace_id, epoch, generation, heads, updated_at)
-			SELECT ?1, ?2, 1, ?4, ?5 WHERE `+sqlcore.FenceHolds+`
+			SELECT ?1, ?2, 1, ?4, ?5 WHERE `+sqlcore.FenceHolds("?6")+`
 			ON CONFLICT (workspace_id) DO NOTHING
-			RETURNING generation`, ws, int64(epoch), repo, string(raw), micros()).Scan(&generation)
+			RETURNING generation`, ws, int64(epoch), repo, string(raw), micros(), int64(s.at.Placement)).Scan(&generation)
 	} else {
 		err = s.db.QueryRowContext(ctx, `
 			UPDATE op_heads SET epoch = ?2, generation = generation + 1, heads = ?5, updated_at = ?6
-			WHERE workspace_id = ?1 AND generation = ?4 AND epoch <= ?2 AND `+sqlcore.FenceHolds+`
-			RETURNING generation`, ws, int64(epoch), repo, expect, string(raw), micros()).Scan(&generation)
+			WHERE workspace_id = ?1 AND generation = ?4 AND epoch <= ?2 AND `+sqlcore.FenceHolds("?7")+`
+			RETURNING generation`, ws, int64(epoch), repo, expect, string(raw), micros(), int64(s.at.Placement)).Scan(&generation)
 	}
 	if err == nil {
 		return meta.OpHeads{Epoch: epoch, Generation: generation, Heads: heads}, nil
@@ -365,7 +373,7 @@ func (s *Store) SwapOpHeads(ctx context.Context, ws string, epoch uint64, repo s
 	if !errors.Is(err, sql.ErrNoRows) {
 		return meta.OpHeads{}, fmt.Errorf("sqlite: swap op heads: %w", err)
 	}
-	return meta.OpHeads{}, s.lostOr(ctx, repo, func() error { return sqlcore.OpHeadsLost(ctx, s.probe(), ws, epoch, repo) })
+	return meta.OpHeads{}, s.lostOr(ctx, repo, func() error { return sqlcore.OpHeadsLost(ctx, s.probe(), ws, epoch, s.at.Placement, repo) })
 }
 
 func (s *Store) Manifest(ctx context.Context, repo string) (meta.Manifest, error) {
@@ -555,18 +563,25 @@ func (s *Store) Refs(ctx context.Context, repo string) ([]meta.Ref, error) {
 }
 
 // writer is the guard condition of a ref write and the kind of its event. A merge write has no workspace.
-type writer struct{ fence, kind string }
+type writer struct {
+	fence func(placement string) string
+	kind  string
+}
 
 var (
-	nodeWriter  = writer{fence: sqlcore.FenceHolds + ` AND ` + sqlcore.HomeOf("?3") + ` IS NULL`, kind: meta.WriterNode}
-	mergeWriter = writer{fence: sqlcore.OwnsRefs("?3"), kind: meta.WriterMerge}
+	nodeWriter = writer{fence: func(placement string) string {
+		return sqlcore.FenceHolds(placement) + ` AND ` + sqlcore.HomeOf("?3") + ` IS NULL`
+	}, kind: meta.WriterNode}
+	mergeWriter = writer{fence: func(string) string { return sqlcore.OwnsRefs("?3") }, kind: meta.WriterMerge}
 )
 
-// creates is the condition of a write of a ref of the repo ?3 at the time in the parameter now, and moves of one that
+// creates is the condition of a write of a ref of the repo ?3 at the time in the parameter now, under the placement in its parameter, and moves of one that
 // moves or deletes the ref ?4.
-func (w writer) creates(now string) string { return w.fence + ` AND ` + sqlcore.NotHeld("?3", now) }
-func (w writer) moves(now string) string {
-	return w.creates(now) + ` AND ` + sqlcore.NotFixed("?3", "?4")
+func (w writer) creates(now, placement string) string {
+	return w.fence(placement) + ` AND ` + sqlcore.NotHeld("?3", now)
+}
+func (w writer) moves(now, placement string) string {
+	return w.creates(now, placement) + ` AND ` + sqlcore.NotFixed("?3", "?4")
 }
 
 func (w writer) as(kind string) writer {
@@ -597,7 +612,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 	var generation int64
 	now := micros()
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		args := []any{ws, int64(epoch), repo, name, sha, expect, now, w.kind, meta.Partition(repo, name)}
+		args := []any{ws, int64(epoch), repo, name, sha, expect, now, w.kind, meta.Partition(repo, name), int64(s.at.Placement)}
 		if _, err := tx.ExecContext(ctx, sqlcore.BumpGeneration); err != nil {
 			return err
 		}
@@ -605,7 +620,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at)
 				SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, '', ?5, `+sqlcore.NextGeneration+`, ?8, ?7
-				WHERE `+w.creates("?7")+` AND NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4)`, args...); err != nil {
+				WHERE `+w.creates("?7", "?10")+` AND NOT EXISTS (SELECT 1 FROM refs WHERE repo = ?3 AND name = ?4)`, args...); err != nil {
 				return err
 			}
 			if actor != nil {
@@ -618,7 +633,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 			}
 			if err := tx.QueryRowContext(ctx, `
 				INSERT INTO refs (repo, name, commit_sha, generation, updated_at)
-				SELECT ?3, ?4, ?5, `+sqlcore.NextGeneration+`, ?7 WHERE `+w.creates("?7")+`
+				SELECT ?3, ?4, ?5, `+sqlcore.NextGeneration+`, ?7 WHERE `+w.creates("?7", "?10")+`
 				ON CONFLICT (repo, name) DO NOTHING
 				RETURNING generation`, args...).Scan(&generation); err != nil {
 				return err
@@ -628,7 +643,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at)
 			SELECT ?9, `+sqlcore.NextSeq("?9")+`, ?3, ?4, commit_sha, ?5, `+sqlcore.NextGeneration+`, ?8, ?7
-			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves("?7"), args...); err != nil {
+			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves("?7", "?10"), args...); err != nil {
 			return err
 		}
 		if actor != nil {
@@ -641,7 +656,7 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 		}
 		if err := tx.QueryRowContext(ctx, `
 			UPDATE refs SET commit_sha = ?5, generation = `+sqlcore.NextGeneration+`, updated_at = ?7
-			WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves("?7")+`
+			WHERE repo = ?3 AND name = ?4 AND generation = ?6 AND `+w.moves("?7", "?10")+`
 			RETURNING generation`, args...).Scan(&generation); err != nil {
 			return err
 		}
@@ -654,18 +669,18 @@ func (s *Store) swapRef(ctx context.Context, w writer, ws string, epoch uint64, 
 		return meta.Ref{}, fmt.Errorf("sqlite: swap ref: %w", err)
 	}
 	return meta.Ref{}, s.refsLostOr(ctx, repo, sqlcore.MovedRef(expect == 0, name), now, func() error {
-		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
+		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, s.at.Placement, repo, name)
 	})
 }
 
 func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64, repo, name string, expect int64, actor *meta.Actor) error {
 	now := micros()
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
-		args := []any{ws, int64(epoch), repo, name, expect, now, w.kind, meta.Partition(repo, name)}
+		args := []any{ws, int64(epoch), repo, name, expect, now, w.kind, meta.Partition(repo, name), int64(s.at.Placement)}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO events (partition, seq, repo, ref, old_commit, new_commit, generation, kind, at)
 			SELECT ?8, `+sqlcore.NextSeq("?8")+`, ?3, ?4, commit_sha, '', ?5, ?7, ?6
-			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves("?6"), args...); err != nil {
+			FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves("?6", "?9"), args...); err != nil {
 			return err
 		}
 		if actor != nil {
@@ -676,7 +691,7 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 		if _, err := tx.ExecContext(ctx, sqlcore.BumpSeq, args[7]); err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves("?6"), args[:6]...)
+		res, err := tx.ExecContext(ctx, `DELETE FROM refs WHERE repo = ?3 AND name = ?4 AND generation = ?5 AND `+w.moves("?6", "?9"), args...)
 		if err != nil {
 			return err
 		}
@@ -695,7 +710,7 @@ func (s *Store) deleteRef(ctx context.Context, w writer, ws string, epoch uint64
 		return fmt.Errorf("sqlite: delete ref: %w", err)
 	}
 	return s.refsLostOr(ctx, repo, name, now, func() error {
-		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, repo, name)
+		return sqlcore.RefLost(ctx, s.probe(), w.kind == meta.WriterNode, ws, epoch, s.at.Placement, repo, name)
 	})
 }
 
@@ -761,12 +776,12 @@ func (s *Store) PutLayer(ctx context.Context, ws string, epoch uint64, repo stri
 	var created, used int64
 	err := s.db.QueryRowContext(ctx, `
 		INSERT INTO layers (repo, key, tree, files, bytes, created_at, last_used_at, base_key)
-		SELECT ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9 WHERE `+sqlcore.FenceHolds+`
+		SELECT ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9 WHERE `+sqlcore.FenceHolds("?10")+`
 		ON CONFLICT (repo, key) DO UPDATE SET key = layers.key
-		RETURNING tree, files, bytes, created_at, last_used_at, base_key`, ws, int64(epoch), repo, l.Key, l.Tree, l.Files, l.Bytes, micros(), l.BaseKey).
+		RETURNING tree, files, bytes, created_at, last_used_at, base_key`, ws, int64(epoch), repo, l.Key, l.Tree, l.Files, l.Bytes, micros(), l.BaseKey, int64(s.at.Placement)).
 		Scan(&out.Tree, &out.Files, &out.Bytes, &created, &used, &out.BaseKey)
 	if errors.Is(err, sql.ErrNoRows) {
-		if err := s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo) }); err != nil {
+		if err := s.lostOr(ctx, repo, func() error { return sqlcore.FenceLost(ctx, s.probe(), ws, epoch, s.at.Placement, repo) }); err != nil {
 			return meta.Layer{}, err
 		}
 		return meta.Layer{}, meta.ErrClaimLost

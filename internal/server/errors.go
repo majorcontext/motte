@@ -137,7 +137,11 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, smallstore.ErrInvalid):
 		s.writeError(w, api.CodeObjectInvalid, "the small commit is not valid", nil)
 	case errors.Is(err, meta.ErrClaimLost):
-		s.writeError(w, api.CodeClaimLost, "the claim epoch is not the live one", nil)
+		s.writeError(w, api.CodeClaimLost, "the claim is not the live one", nil)
+	case errors.Is(err, meta.ErrBoundElsewhere):
+		s.writeError(w, api.CodeBoundElsewhere, "another node has the placement", nil)
+	case errors.Is(err, errNodeKeysOff):
+		s.writeError(w, api.CodeNodeKeysOff, "the server takes no placement", nil)
 	case errors.Is(err, meta.ErrGone):
 		s.writeError(w, api.CodeWorkspaceDeleted, "the workspace is deleted", nil)
 	case errors.Is(err, meta.ErrWorkspaceConflict):

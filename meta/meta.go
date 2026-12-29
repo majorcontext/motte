@@ -22,6 +22,10 @@ var (
 	ErrGone = errors.New("meta: workspace deleted")
 	// ErrClaimLost is a write or claim whose epoch is not the stored one.
 	ErrClaimLost = errors.New("meta: claim lost")
+	// ErrNotBound is a request of a node on a placement that no node has.
+	ErrNotBound = errors.New("meta: placement not bound to a node")
+	// ErrBoundElsewhere is a request of a node on a placement that another node has.
+	ErrBoundElsewhere = errors.New("meta: placement bound to another node")
 	// ErrWorkspaceConflict is a claim whose owner or repo differs from the stored one.
 	ErrWorkspaceConflict = errors.New("meta: workspace owner or repo differs")
 	// ErrWrongRepo is a grant whose repo is not the repo of the workspace.
@@ -104,9 +108,30 @@ type PurgeResult struct {
 
 // Workspace is the state that a claim returns.
 type Workspace struct {
-	Epoch    uint64
-	Op       string
-	Snapshot string
+	Epoch uint64
+	// Placement is 0, and Node is empty, when no claim of the epoch gave one.
+	Placement uint64
+	Node      string
+	Op        string
+	Snapshot  string
+}
+
+// Claim is one claim of a workspace. Placement and Node are optional, and Node needs a Placement.
+type Claim struct {
+	Epoch     uint64
+	Placement uint64
+	Node      string
+	Owner     string
+	Repo      string
+	// Creator is the person that the workspace writes for.
+	Creator string
+}
+
+// Place is one try to run a workspace at an epoch, and the node that asks. A zero Placement stands for every
+// placement, and an empty Node for every node.
+type Place struct {
+	Placement uint64
+	Node      string
 }
 
 // Ref is one ref of a repository.
@@ -258,9 +283,17 @@ type Store interface {
 	// with its own. owner and repo are set at the first claim. ErrGone,
 	// ErrWorkspaceConflict.
 	Claim(ctx context.Context, id string, epoch uint64, owner, repo string) (Workspace, error)
-	// ClaimBy is Claim that also names the creator, the person that the workspace writes for. An empty creator, and a
-	// claim below the stored epoch, keep the stored one. A creator never makes a conflict.
-	ClaimBy(ctx context.Context, id string, epoch uint64, owner, repo, creator string) (Workspace, error)
+	// ClaimAs is Claim with the optional parts. An empty creator, and a claim below the stored epoch, keep the stored
+	// creator, which never makes a conflict. Claims order by the pair of epoch and placement. A higher pair replaces the
+	// stored one and its node, which is empty when the claim names none. The stored pair takes a node only while it has
+	// none, so a pair never changes its node. A claim without a placement at the stored epoch changes neither. The caller
+	// compares the returned pair and node with its own.
+	ClaimAs(ctx context.Context, id string, c Claim) (Workspace, error)
+	// At is the same store with a narrower fence: Live, Report, SwapOpHeads, SwapRef, DeleteRef, PutLayer and the writes
+	// of the chunks of a layer for a workspace also need the placement of p, and answer ErrClaimLost without it. Live alone checks the node, after everything else, with
+	// ErrNotBound and ErrBoundElsewhere: a pair never changes its node, so a write that holds the pair holds the node. A type that
+	// embeds a Store implements At and wraps the result, because the promoted method gives the store without the wrapper.
+	At(p Place) Store
 	// Live checks that workspace id is on repo at epoch and not deleted.
 	// ErrNotFound, ErrGone, ErrWrongRepo, ErrClaimLost, in that order.
 	Live(ctx context.Context, id string, epoch uint64, repo string) error
@@ -436,13 +469,15 @@ const MaxSearchManifest = 16 << 10
 // methods pick the error, so every backend gives the same precedence.
 type Fence struct {
 	Epoch       uint64
+	Placement   uint64
+	Node        string
 	Repo        string
 	Deleted     bool
 	RepoDeleted bool
 }
 
-// Live is the answer of Store.Live.
-func (f Fence) Live(epoch uint64, repo string) error {
+// Live is the answer of Store.Live for a store at p.
+func (f Fence) Live(epoch uint64, repo string, p Place) error {
 	switch {
 	case f.RepoDeleted:
 		return ErrRepoDeleted
@@ -450,8 +485,12 @@ func (f Fence) Live(epoch uint64, repo string) error {
 		return ErrGone
 	case f.Repo != repo:
 		return ErrWrongRepo
-	case f.Epoch != epoch:
+	case f.Epoch != epoch, p.Placement != 0 && f.Placement != p.Placement:
 		return ErrClaimLost
+	case p.Node != "" && f.Node == "":
+		return ErrNotBound
+	case p.Node != "" && f.Node != p.Node:
+		return ErrBoundElsewhere
 	}
 	return nil
 }
@@ -459,11 +498,11 @@ func (f Fence) Live(epoch uint64, repo string) error {
 // WriteLost is the error of a write that changed nothing: ErrClaimLost when
 // the fence no longer holds, and nil when the write lost on its own
 // condition. A missing workspace also fails the fence.
-func (f Fence) WriteLost(epoch uint64, repo string) error {
+func (f Fence) WriteLost(epoch uint64, repo string, placement uint64) error {
 	if f.RepoDeleted {
 		return ErrRepoDeleted
 	}
-	if f.Live(epoch, repo) != nil {
+	if f.Live(epoch, repo, Place{Placement: placement}) != nil {
 		return ErrClaimLost
 	}
 	return nil

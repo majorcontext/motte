@@ -171,7 +171,7 @@ func (s *Server) storeLayer(ctx context.Context, r *http.Request, c call, key st
 	if err := s.makeRoom(ctx, c.claims.Repo, key, bytes); err != nil {
 		return meta.Layer{}, err
 	}
-	return s.index.PutLayer(ctx, c.claims.WS, c.claims.Epoch, c.claims.Repo, meta.Layer{Key: key, Tree: req.Tree, Files: files, Bytes: bytes, BaseKey: req.Base})
+	return s.fenced(c.claims).PutLayer(ctx, c.claims.WS, c.claims.Epoch, c.claims.Repo, meta.Layer{Key: key, Tree: req.Tree, Files: files, Bytes: bytes, BaseKey: req.Base})
 }
 
 // layerClosure checks that the tree, its subtrees and the blobs of all of them exist. A bulk tree read looks up the

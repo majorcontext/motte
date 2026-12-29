@@ -29,7 +29,7 @@ func missingKey(err error) bool {
 func (s *Store) claimed(ctx context.Context, op, ws string, epoch uint64, repo string, fn func(tx pgx.Tx) error) error {
 	err := s.fenced(ctx, func(tx pgx.Tx) error {
 		var id string
-		err := tx.QueryRow(ctx, fmt.Sprintf(guard, 1, 2, 3), ws, int64(epoch), repo).Scan(&id)
+		err := tx.QueryRow(ctx, guard(4), ws, int64(epoch), repo, int64(s.at.Placement)).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return meta.ErrClaimLost
 		}
@@ -40,7 +40,7 @@ func (s *Store) claimed(ctx context.Context, op, ws string, epoch uint64, repo s
 	}, repo)
 	switch {
 	case errors.Is(err, meta.ErrClaimLost):
-		if lost := sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo); lost != nil {
+		if lost := sqlcore.FenceLost(ctx, s.probe(), ws, epoch, s.at.Placement, repo); lost != nil {
 			return lost
 		}
 		return meta.ErrClaimLost

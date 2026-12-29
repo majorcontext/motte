@@ -64,16 +64,22 @@ func MaxLife(s Scope) time.Duration {
 	return ShortLife
 }
 
+// MaxPlacement is the highest placement. A JSON number holds it exactly in every client.
+const MaxPlacement = 1<<53 - 1
+
 // Claims name what a bearer may do. Epoch is the claim epoch of the workspace
 // when the grant was minted. Subject is for traces and grants nothing.
 type Claims struct {
-	Kid     string `json:"kid"`
-	Scope   Scope  `json:"scope"`
-	WS      string `json:"ws,omitempty"`
-	Epoch   uint64 `json:"epoch,omitempty"`
-	Repo    string `json:"repo,omitempty"`
-	Owner   string `json:"owner,omitempty"`
-	Subject string `json:"subject,omitempty"`
+	Kid   string `json:"kid"`
+	Scope Scope  `json:"scope"`
+	WS    string `json:"ws,omitempty"`
+	Epoch uint64 `json:"epoch,omitempty"`
+	// Placement orders the pods that a caller makes for the workspace within Epoch. Zero names none. Only a node, a
+	// rebind and an attach grant may carry it.
+	Placement uint64 `json:"placement,omitempty"`
+	Repo      string `json:"repo,omitempty"`
+	Owner     string `json:"owner,omitempty"`
+	Subject   string `json:"subject,omitempty"`
 	// Commit, PodUID, VolumeID and Name belong to an attach grant: it lets one volume of one pod show the tree of
 	// Commit under Name. A rebind grant carries PodUID: it lets the mount of WS in that pod sign for Epoch. No other
 	// scope carries them.
@@ -122,6 +128,9 @@ func (c Claims) valid() bool {
 		return false
 	}
 	if c.Scope != ScopeAttach && (c.Commit != "" || c.VolumeID != "" || c.Name != "" || c.PodUID != "" && c.Scope != ScopeRebind) {
+		return false
+	}
+	if c.Placement > MaxPlacement || c.Placement != 0 && c.Scope != ScopeNode && c.Scope != ScopeRebind && c.Scope != ScopeAttach {
 		return false
 	}
 	switch c.Scope {

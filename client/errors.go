@@ -13,6 +13,8 @@ var (
 	ErrPathNotFound       = errors.New("motte: path not found")
 	ErrGenerationConflict = errors.New("motte: generation conflict")
 	ErrClaimLost          = errors.New("motte: claim lost")
+	ErrBoundElsewhere     = errors.New("motte: placement bound to another node")
+	ErrNodeKeysOff        = errors.New("motte: the server takes no placement")
 	ErrObjectInvalid      = errors.New("motte: object invalid")
 	ErrObjectTooLarge     = errors.New("motte: object too large")
 	ErrRepoForbidden      = errors.New("motte: repository forbidden")
@@ -63,6 +65,8 @@ var sentinels = map[api.Code]error{
 	api.CodePathNotFound:       ErrPathNotFound,
 	api.CodeGenerationConflict: ErrGenerationConflict,
 	api.CodeClaimLost:          ErrClaimLost,
+	api.CodeBoundElsewhere:     ErrBoundElsewhere,
+	api.CodeNodeKeysOff:        ErrNodeKeysOff,
 	api.CodeObjectInvalid:      ErrObjectInvalid,
 	api.CodeObjectTooLarge:     ErrObjectTooLarge,
 	api.CodeRepoForbidden:      ErrRepoForbidden,

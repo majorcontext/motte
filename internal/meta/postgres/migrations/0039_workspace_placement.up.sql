@@ -1,0 +1,1 @@
+ALTER TABLE workspaces ADD COLUMN placement bigint NOT NULL DEFAULT 0, ADD COLUMN node text NOT NULL DEFAULT '';

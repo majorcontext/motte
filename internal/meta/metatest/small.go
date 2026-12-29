@@ -48,6 +48,7 @@ func RunSmall(t *testing.T, newStore func(t *testing.T) SmallBackend) {
 		{"one racer of many commits at one generation", smallOneRacerWins},
 		{"two writers commit one object name and both succeed with one row", smallSameName},
 		{"a claim and a commit race to one outcome", smallClaimRace},
+		{"a commit of an earlier placement leaves nothing", smallPlacement},
 		{"the body and item bounds hold at the exact limit", smallBounds},
 		{"the quota refuses at the cap and leaves nothing", smallQuota},
 		{"reads are scoped to the repo and the workspace", smallScopes},

@@ -27,7 +27,7 @@ func chunksOf(op string, rows []Row) ([]meta.LayerChunk, error) {
 // chunkLost names the reason of a write of ws that changed nothing: a deleted repo, a lost fence, or else other.
 func (s *Store) chunkLost(ctx context.Context, ws string, epoch uint64, repo string, other error) error {
 	return s.lostOr(ctx, repo, func() error {
-		if err := sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo); err != nil {
+		if err := sqlcore.FenceLost(ctx, s.probe(), ws, epoch, s.at.Placement, repo); err != nil {
 			return err
 		}
 		return other
@@ -37,7 +37,7 @@ func (s *Store) chunkLost(ctx context.Context, ws string, epoch uint64, repo str
 func (s *Store) ClaimLayerChunks(ctx context.Context, ws string, epoch uint64, repo, key string, hold time.Duration) (meta.ChunkClaim, error) {
 	const op = "claim layer chunks"
 	now := micros()
-	res, err := s.write(ctx, op, Q(sqlcore.ClaimLayerChunks, ws, epoch, repo, key, now, now+hold.Microseconds()))
+	res, err := s.write(ctx, op, Q(sqlcore.ClaimLayerChunks, ws, epoch, repo, key, now, now+hold.Microseconds(), int64(s.at.Placement)))
 	if err != nil {
 		return 0, err
 	}
@@ -63,7 +63,7 @@ func (s *Store) ClaimLayerChunks(ctx context.Context, ws string, epoch uint64, r
 func (s *Store) PutLayerChunk(ctx context.Context, ws string, epoch uint64, repo string, c meta.LayerChunk) (meta.LayerChunk, error) {
 	const op = "put layer chunk"
 	res, err := s.write(ctx, op,
-		Q(sqlcore.PutLayerChunk, ws, epoch, repo, c.Name, c.Object, c.Digest, c.Stored, c.Plain, c.Blobs, micros()),
+		Q(sqlcore.PutLayerChunk, ws, epoch, repo, c.Name, c.Object, c.Digest, c.Stored, c.Plain, c.Blobs, micros(), int64(s.at.Placement)),
 		Q(sqlcore.KeepLayerChunk, repo, c.Name))
 	if err != nil {
 		return meta.LayerChunk{}, err
@@ -73,7 +73,7 @@ func (s *Store) PutLayerChunk(ctx context.Context, ws string, epoch uint64, repo
 
 func (s *Store) RenewLayerChunk(ctx context.Context, ws string, epoch uint64, repo, name string) (meta.LayerChunk, error) {
 	const op = "renew layer chunk"
-	res, err := s.write(ctx, op, Q(sqlcore.RenewLayerChunk, ws, epoch, repo, name, micros()))
+	res, err := s.write(ctx, op, Q(sqlcore.RenewLayerChunk, ws, epoch, repo, name, micros(), int64(s.at.Placement)))
 	if err != nil {
 		return meta.LayerChunk{}, err
 	}
@@ -113,7 +113,7 @@ func (s *Store) PutLayerChunkList(ctx context.Context, ws string, epoch uint64, 
 		return nil, err
 	}
 	res, err := s.write(ctx, "put layer chunk list",
-		Q(sqlcore.ListLayerChunks, ws, epoch, repo, key, string(list)),
+		Q(sqlcore.ListLayerChunks, ws, epoch, repo, key, string(list), int64(s.at.Placement)),
 		Q(sqlcore.FillLayerChunks, repo, key, string(list)))
 	if err != nil {
 		return nil, err

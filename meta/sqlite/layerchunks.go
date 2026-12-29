@@ -20,7 +20,7 @@ func scanChunk(row interface{ Scan(...any) error }) (c meta.LayerChunk, err erro
 // chunkLost names the reason of a write of ws that changed nothing: a deleted repo, a lost fence, or else other.
 func (s *Store) chunkLost(ctx context.Context, ws string, epoch uint64, repo string, other error) error {
 	return s.lostOr(ctx, repo, func() error {
-		if err := sqlcore.FenceLost(ctx, s.probe(), ws, epoch, repo); err != nil {
+		if err := sqlcore.FenceLost(ctx, s.probe(), ws, epoch, s.at.Placement, repo); err != nil {
 			return err
 		}
 		return other
@@ -29,7 +29,7 @@ func (s *Store) chunkLost(ctx context.Context, ws string, epoch uint64, repo str
 
 func (s *Store) ClaimLayerChunks(ctx context.Context, ws string, epoch uint64, repo, key string, hold time.Duration) (meta.ChunkClaim, error) {
 	now := micros()
-	res, err := s.db.ExecContext(ctx, sqlcore.ClaimLayerChunks, ws, int64(epoch), repo, key, now, now+hold.Microseconds())
+	res, err := s.db.ExecContext(ctx, sqlcore.ClaimLayerChunks, ws, int64(epoch), repo, key, now, now+hold.Microseconds(), int64(s.at.Placement))
 	if err != nil {
 		return 0, fmt.Errorf("sqlite: claim layer chunks: %w", err)
 	}
@@ -56,7 +56,7 @@ func (s *Store) PutLayerChunk(ctx context.Context, ws string, epoch uint64, repo
 	var out meta.LayerChunk
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		var err error
-		out, err = scanChunk(tx.QueryRowContext(ctx, sqlcore.PutLayerChunk, ws, int64(epoch), repo, c.Name, c.Object, c.Digest, c.Stored, c.Plain, c.Blobs, micros()))
+		out, err = scanChunk(tx.QueryRowContext(ctx, sqlcore.PutLayerChunk, ws, int64(epoch), repo, c.Name, c.Object, c.Digest, c.Stored, c.Plain, c.Blobs, micros(), int64(s.at.Placement)))
 		if err != nil {
 			return err
 		}
@@ -73,7 +73,7 @@ func (s *Store) PutLayerChunk(ctx context.Context, ws string, epoch uint64, repo
 }
 
 func (s *Store) RenewLayerChunk(ctx context.Context, ws string, epoch uint64, repo, name string) (meta.LayerChunk, error) {
-	c, err := scanChunk(s.db.QueryRowContext(ctx, sqlcore.RenewLayerChunk, ws, int64(epoch), repo, name, micros()))
+	c, err := scanChunk(s.db.QueryRowContext(ctx, sqlcore.RenewLayerChunk, ws, int64(epoch), repo, name, micros(), int64(s.at.Placement)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta.LayerChunk{}, s.chunkLost(ctx, ws, epoch, repo, meta.ErrNotFound)
 	}
@@ -101,7 +101,7 @@ func (s *Store) PutLayerChunkList(ctx context.Context, ws string, epoch uint64, 
 	}
 	var changed int64
 	err = inTx(ctx, s.db, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, sqlcore.ListLayerChunks, ws, int64(epoch), repo, key, string(list))
+		res, err := tx.ExecContext(ctx, sqlcore.ListLayerChunks, ws, int64(epoch), repo, key, string(list), int64(s.at.Placement))
 		if err != nil {
 			return err
 		}

@@ -30,7 +30,7 @@ type Probe interface {
 
 // FenceLost reports a failed fenced write as ErrClaimLost when the fence no longer holds. It returns nil when the
 // fence holds, so the write lost on its own condition.
-func FenceLost(ctx context.Context, p Probe, ws string, epoch uint64, repo string) error {
+func FenceLost(ctx context.Context, p Probe, ws string, epoch, placement uint64, repo string) error {
 	f, err := p.Fence(ctx, ws)
 	if errors.Is(err, meta.ErrNotFound) {
 		return meta.ErrClaimLost
@@ -38,7 +38,7 @@ func FenceLost(ctx context.Context, p Probe, ws string, epoch uint64, repo strin
 	if err != nil {
 		return err
 	}
-	return f.WriteLost(epoch, repo)
+	return f.WriteLost(epoch, repo, placement)
 }
 
 // FlushLost is the error of a flush that changed no row.
@@ -52,9 +52,9 @@ func FlushLost(ctx context.Context, p Probe, ws string, epoch uint64) error {
 
 // RefLost is the error of a ref write that changed no row: the claim of a node writer that was lost, or a conflict
 // with the current ref.
-func RefLost(ctx context.Context, p Probe, node bool, ws string, epoch uint64, repo, name string) error {
+func RefLost(ctx context.Context, p Probe, node bool, ws string, epoch, placement uint64, repo, name string) error {
 	if node {
-		if err := FenceLost(ctx, p, ws, epoch, repo); err != nil {
+		if err := FenceLost(ctx, p, ws, epoch, placement, repo); err != nil {
 			return err
 		}
 	}
@@ -74,8 +74,8 @@ func RefConflict(ctx context.Context, p Probe, repo, name string) error {
 }
 
 // OpHeadsLost is the error of an op heads swap that changed no row.
-func OpHeadsLost(ctx context.Context, p Probe, ws string, epoch uint64, repo string) error {
-	if err := FenceLost(ctx, p, ws, epoch, repo); err != nil {
+func OpHeadsLost(ctx context.Context, p Probe, ws string, epoch, placement uint64, repo string) error {
+	if err := FenceLost(ctx, p, ws, epoch, placement, repo); err != nil {
 		return err
 	}
 	cur, err := p.OpHeads(ctx, ws)

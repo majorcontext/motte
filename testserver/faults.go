@@ -13,6 +13,11 @@ type faultMeta struct {
 	f Faults
 }
 
+func (m faultMeta) At(p meta.Place) meta.Store {
+	m.Store = m.Store.At(p)
+	return m
+}
+
 func (m faultMeta) FinishLands(ctx context.Context, repo, ref, owner string, now time.Time, done []meta.LandDone) error {
 	if m.f.FinishLands != nil {
 		if err := m.f.FinishLands(ctx); err != nil {

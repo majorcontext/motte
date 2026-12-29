@@ -51,7 +51,7 @@ func (s *Server) writeRefOrHome(r *http.Request, c call, w refWrite) (meta.Ref, 
 // any point before leaves only commits that no ref names.
 func (s *Server) pushHome(r *http.Request, c call, hr *homeRead, w refWrite) (meta.Ref, error) {
 	ctx, repo := r.Context(), c.claims.Repo
-	live := func() error { return authError(s.index.Live(ctx, c.claims.WS, c.claims.Epoch, repo)) }
+	live := func() error { return authError(s.fenced(c.claims).Live(ctx, c.claims.WS, c.claims.Epoch, repo)) }
 	if err := live(); err != nil {
 		return meta.Ref{}, err
 	}

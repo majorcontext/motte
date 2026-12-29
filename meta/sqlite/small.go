@@ -55,10 +55,10 @@ func (s *Store) CommitSmall(ctx context.Context, c smallstore.Commit) (smallstor
 		if dead {
 			return meta.ErrRepoDeleted
 		}
-		var epoch int64
+		var epoch, placement int64
 		var repo string
 		var deleted bool
-		err := tx.QueryRowContext(ctx, `SELECT epoch, repo, deleted_at IS NOT NULL FROM workspaces WHERE id = ?`, c.Workspace).Scan(&epoch, &repo, &deleted)
+		err := tx.QueryRowContext(ctx, `SELECT epoch, placement, repo, deleted_at IS NOT NULL FROM workspaces WHERE id = ?`, c.Workspace).Scan(&epoch, &placement, &repo, &deleted)
 		if errors.Is(err, sql.ErrNoRows) {
 			return meta.ErrClaimLost
 		}
@@ -86,7 +86,7 @@ func (s *Store) CommitSmall(ctx context.Context, c smallstore.Commit) (smallstor
 			rec = prior.Receipt
 			return nil
 		}
-		if uint64(epoch) != c.Epoch {
+		if uint64(epoch) != c.Epoch || c.Placement != 0 && uint64(placement) != c.Placement {
 			return meta.ErrClaimLost
 		}
 		if err := checkHeads(ctx, tx, c); err != nil {

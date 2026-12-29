@@ -37,6 +37,8 @@ type Limits struct {
 type Commit struct {
 	Workspace string
 	Epoch     uint64
+	// Placement is 0 for a commit that holds at every placement of the epoch.
+	Placement uint64
 	Repo      string
 	ID        string
 	Digest    string
