@@ -63,8 +63,12 @@ jobs:
           MOTTE_TEST_KUBE_BIN="$HOME/kube-bin" go test -race -count=1 -timeout 5m -json ./cmd/motte-vfsd-roll | "$RUNNER_TEMP/testtime" -title 'Two colours' -job compat
 
   jj-previous-plugin:
-    name: jj over the plugin of the previous release
-    runs-on: ubuntu-latest
+    name: jj over the plugin of the previous release (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -102,9 +106,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             jj/target
-          key: cargo-release-${{ runner.os }}-${{ hashFiles('jj/Cargo.lock', 'jj/rust-toolchain.toml') }}
+          key: cargo-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('jj/Cargo.lock', 'jj/rust-toolchain.toml') }}
           restore-keys: |
-            cargo-release-${{ runner.os }}-
+            cargo-release-${{ runner.os }}-${{ runner.arch }}-
       - name: Build the plugin of the previous release
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
