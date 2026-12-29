@@ -105,7 +105,8 @@ calibrate 0.037
 # The test of the reads of the token table starts one server.
 # The test of bodies that do not arrive starts one server.
 # The walk of a branch on a service with empty caches starts a server and a replica: 2.
-count internal/server servers 180
+# The two tests of the chunks of a layer start one server each, on one schema each.
+count internal/server servers 182
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
@@ -115,7 +116,8 @@ count internal/server servers 180
 # The merge attribution test runs on PostgreSQL too: 1 schema.
 # The fixed ref test of the grants uses one schema.
 # The claim that names a creator uses one schema.
-count internal/server schemas 69
+# The two tests of the chunks of a layer use one schema each.
+count internal/server schemas 71
 count internal/server processes 16
 # The land and position tests have a package of their own, with the counts that they had in internal/server, so that their time does not count against it.
 # Most start one server on SQLite and one on PostgreSQL. Fifteen share one server of each backend, each in a repository of its own.
@@ -187,7 +189,8 @@ count cmd/motte-vfsd processes 1
 # One case of the conformance suite covers the late calls of an earlier time with the same home: 1 more.
 # One case of the conformance suite covers the recorded tips of a home: 1 more.
 # Two cases of the conformance suite cover the open of a closed copy and the end of the move to it: 2 more.
-count meta/d1 servers 106
+# Four cases of the conformance suite cover the chunks of a layer: 4 more.
+count meta/d1 servers 110
 # TestRealProxy starts one wrangler process for each of its two cases when MOTTE_D1_WRANGLER=1; CI does not set it.
 count meta/d1 processes 2
 # One schema for each conformance case, with the 8 position conformance cases, the paged listing of pending lands, and the search manifest swap and its race against a collector.
@@ -209,7 +212,8 @@ count meta/d1 processes 2
 # One case of the conformance suite covers the late calls of an earlier time with the same home: 1 more.
 # One case of the conformance suite covers the recorded tips of a home: 1 more.
 # Two cases of the conformance suite cover the open of a closed copy and the end of the move to it: 2 more.
-count internal/meta/postgres schemas 133
+# Four cases of the conformance suite cover the chunks of a layer: 4 more.
+count internal/meta/postgres schemas 137
 count internal/meta/postgres processes 1
 # The durability test of a small commit starts a PostgreSQL cluster with fsync on of its own, because the cluster of pgtest turns fsync off: initdb, the first postgres and the postgres that it starts again after a kill -9: 3 processes.
 count internal/meta/postgres/durable processes 3

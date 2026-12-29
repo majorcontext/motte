@@ -136,6 +136,7 @@ var purgePages = []string{
 	`DELETE FROM pack_manifests WHERE repo = ?1`,
 	`DELETE FROM search_manifests WHERE (repo, ref) IN (SELECT repo, ref FROM search_manifests WHERE repo = ?1 ORDER BY ref LIMIT ?2)`,
 	`DELETE FROM layers WHERE (repo, key) IN (SELECT repo, key FROM layers WHERE repo = ?1 ORDER BY key LIMIT ?2)`,
+	`DELETE FROM layer_chunks WHERE (repo, name) IN (SELECT c.repo, c.name FROM layer_chunks c WHERE c.repo = ?1 AND NOT EXISTS (SELECT 1 FROM layer_chunk_lists l WHERE l.repo = c.repo AND l.name = c.name) ORDER BY c.name LIMIT ?2)`,
 	`DELETE FROM pack_retired WHERE (repo, key) IN (SELECT repo, key FROM pack_retired WHERE repo = ?1 ORDER BY key LIMIT ?2)`,
 	`DELETE FROM small_locators WHERE (scope, kind, object_id, workspace_id, generation) IN (
 		SELECT l.scope, l.kind, l.object_id, l.workspace_id, l.generation FROM small_locators l JOIN small_bodies b ON b.workspace_id = l.workspace_id AND b.generation = l.generation WHERE b.repo = ?1 ORDER BY l.workspace_id, l.generation, l.scope, l.kind, l.object_id LIMIT ?2)`,

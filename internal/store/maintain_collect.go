@@ -15,7 +15,7 @@ import (
 // then marks it as deleting in the metadata store, and then checks the manifest. It deletes only the version that it
 // read, so a file that a writer stored again after a stall is kept, and its record stays for a later pass. A writer that stores the file again claims it first, so a file
 // that the manifest will hold is never deleted. A file that a layer holds already, such as a file of a swap that was
-// lost, is forgotten and kept.
+// lost, is forgotten and kept. Before that, it retires the chunks that no layer lists any more.
 func (s *Service) collectSlice(ctx context.Context, repo Repo, files int) (n int, more bool, err error) {
 	if files <= 0 || files > collectBatch {
 		files = collectBatch
@@ -26,6 +26,9 @@ func (s *Service) collectSlice(ctx context.Context, repo Repo, files int) (n int
 	}
 	now := s.clk.Now()
 	cut := now.Add(-s.grace)
+	if _, err := s.index.DropLayerChunks(ctx, repo.String(), now.Add(-layerChunkAge), now, layerChunkDrop); err != nil {
+		return 0, false, err
+	}
 	retired, err := s.index.RetiredFiles(ctx, repo.String(), cut, now.Add(-deleteLease), files)
 	if err != nil {
 		return 0, false, err

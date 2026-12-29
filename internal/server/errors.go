@@ -67,6 +67,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodeLayerQuota, "the repository holds the most layer bytes that it may", nil)
 	case errors.Is(err, errLayerIncomplete):
 		s.writeError(w, api.CodeLayerIncomplete, "the tree names an object that the store lacks", nil)
+	case errors.Is(err, errChunksMissing):
+		s.writeError(w, api.CodeLayerIncomplete, "a chunk of the layer is not stored; store it again", nil)
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, meta.ErrNotFound):
 		s.writeError(w, api.CodeNotFound, "not found", nil)
 	case errors.As(err, &elsewhere):

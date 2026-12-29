@@ -211,6 +211,41 @@ type Layers struct {
 	Layers []Layer `json:"layers"`
 }
 
+// The states of a LayerChunkClaim.
+const (
+	// LayerChunksBuild means that the workspace has the claim to build the chunks of the layer for 5 minutes. The same call extends it.
+	LayerChunksBuild = "build"
+	// LayerChunksBusy means that another workspace has the claim.
+	LayerChunksBusy = "busy"
+	// LayerChunksStored means that the layer has its list of chunks.
+	LayerChunksStored = "stored"
+)
+
+// LayerChunkClaim is the answer of POST /v1/vcs/layers/{key}/chunks.
+type LayerChunkClaim struct {
+	State string `json:"state"`
+}
+
+// LayerChunk describes a stored chunk of workspace layers. Digest is the SHA-256 of its Stored bytes, which decode to
+// Plain bytes with Blobs contents.
+type LayerChunk struct {
+	Name   string `json:"name"`
+	Digest string `json:"digest"`
+	Stored int64  `json:"stored"`
+	Plain  int64  `json:"plain"`
+	Blobs  int64  `json:"blobs"`
+}
+
+// LayerChunks is the list of the chunks of a layer.
+type LayerChunks struct {
+	Chunks []LayerChunk `json:"chunks"`
+}
+
+// PutLayerChunksRequest names the chunks of a layer, at most 128 and each once. The server fills in the rest.
+type PutLayerChunksRequest struct {
+	Chunks []string `json:"chunks"`
+}
+
 // Ref is one ref of a repository. Commit is 40 lowercase hex digits.
 // Generation is never reused, even when the ref is deleted and created again.
 type Ref struct {

@@ -44,6 +44,8 @@ type objects interface {
 	ImportPack(ctx context.Context, repo store.Repo, id string, idx, pack []byte) error
 	ImportWhole(ctx context.Context, repo store.Repo, id string, idx, pack []byte) error
 	PutBlob(ctx context.Context, repo store.Repo, sha gitpack.SHA, size int64, r io.Reader) error
+	PutLayerChunk(ctx context.Context, repo store.Repo, name string, body store.ChunkBody, keep func(context.Context, meta.LayerChunk) (meta.LayerChunk, error)) (meta.LayerChunk, error)
+	OpenLayerChunk(ctx context.Context, repo store.Repo, c meta.LayerChunk) (io.ReadCloser, error)
 	OpenBlob(ctx context.Context, repo store.Repo, sha gitpack.SHA, grow func(size int64) error) (int64, io.ReadCloser, error)
 	Warm(ctx context.Context, repos []store.Repo, parallel int) error
 	WarmRecords(ctx context.Context, repos []store.Repo, layerBytes, totalBytes int64) (store.WarmedRecords, error)

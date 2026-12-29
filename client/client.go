@@ -757,6 +757,51 @@ func (c *Client) Layer(ctx context.Context, key string) (api.Layer, error) {
 	return out, err
 }
 
+// ClaimLayerChunks asks for the right to build the chunks of a stored layer, or extends it, and returns one of the
+// states of api.LayerChunkClaim. The right saves work and guards nothing.
+func (c *Client) ClaimLayerChunks(ctx context.Context, key string) (string, error) {
+	var out api.LayerChunkClaim
+	err := c.do(ctx, http.MethodPost, "/v1/vcs/layers"+segs(key)+"/chunks", nil, &out)
+	return out.State, err
+}
+
+// LayerChunks returns the chunks of a layer, or ErrNotFound when it has no list.
+func (c *Client) LayerChunks(ctx context.Context, key string) ([]api.LayerChunk, error) {
+	var out api.LayerChunks
+	err := c.do(ctx, http.MethodGet, "/v1/vcs/layers"+segs(key)+"/chunks", nil, &out)
+	return out.Chunks, err
+}
+
+// PutLayerChunks stores the names of the chunks of a layer and returns the stored list, which is that of the first
+// writer. A chunk that is not stored is ErrLayerIncomplete.
+func (c *Client) PutLayerChunks(ctx context.Context, key string, names []string) ([]api.LayerChunk, error) {
+	var out api.LayerChunks
+	err := c.do(ctx, http.MethodPut, "/v1/vcs/layers"+segs(key)+"/chunks", api.PutLayerChunksRequest{Chunks: names}, &out)
+	return out.Chunks, err
+}
+
+// PutLayerChunk stores the chunk name of size bytes from r, and returns its record. The budget of the client does not apply: the context of the
+// call bounds the whole upload.
+func (c *Client) PutLayerChunk(ctx context.Context, name string, size int64, r io.Reader) (api.LayerChunk, error) {
+	var out api.LayerChunk
+	resp, err := c.send(ctx, http.MethodPut, "/v1/vcs/layer-chunks"+segs(name), struct{ io.Reader }{r}, size, "application/octet-stream")
+	if err != nil {
+		return out, err
+	}
+	defer resp.Body.Close()
+	err = json.NewDecoder(resp.Body).Decode(&out)
+	return out, err
+}
+
+// OpenLayerChunk returns the size and a reader of the stored bytes of a chunk, as OpenBlob does for a blob.
+func (c *Client) OpenLayerChunk(ctx context.Context, name string) (int64, io.ReadCloser, error) {
+	resp, err := c.send(ctx, http.MethodGet, "/v1/vcs/layer-chunks"+segs(name), nil, 0, "")
+	if err != nil {
+		return 0, nil, err
+	}
+	return resp.ContentLength, resp.Body, nil
+}
+
 // LayersByBase returns the layers of the repository with the base key, most recently used first, at most 8.
 func (c *Client) LayersByBase(ctx context.Context, base string) ([]api.Layer, error) {
 	var out api.Layers

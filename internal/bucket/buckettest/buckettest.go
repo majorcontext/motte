@@ -223,11 +223,11 @@ func staleVersion(t *testing.T, b bucket.Store, key func(string) string, caps Ca
 	}
 }
 
-// createFromStreams sends more than one part of a multipart upload, and checks that a reader that fails stores
-// nothing, also with io.ErrUnexpectedEOF, which io.ReadFull takes for a short end.
+// createFromStreams sends more than one part of an upload, which has at most 16 MiB in each backend, and checks that a
+// reader that fails stores nothing, also with io.ErrUnexpectedEOF, which io.ReadFull takes for a short end.
 func createFromStreams(t *testing.T, b bucket.Store, key func(string) string) {
 	ctx := context.Background()
-	data := make([]byte, 9<<20+1)
+	data := make([]byte, 17<<20+1)
 	_, _ = rand.Read(data)
 	k := key("stream")
 	if ok, err := b.CreateFrom(ctx, k, bytes.NewReader(data)); err != nil || !ok {

@@ -146,6 +146,7 @@ type PackIndex interface {
 	BeginDelete(ctx context.Context, repo string, keys []string, now, staleBefore, retiredBefore time.Time) ([]string, error)
 	Manifest(ctx context.Context, repo string) (meta.Manifest, error)
 	SwapManifest(ctx context.Context, repo string, expect int64, body []byte) (int64, error)
+	DropLayerChunks(ctx context.Context, repo string, before, at time.Time, limit int) (int, error)
 }
 
 type OpKind string
