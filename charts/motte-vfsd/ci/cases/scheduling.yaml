@@ -19,3 +19,5 @@ nodeSelectorExpressions:
 tolerations:
   - operator: Exists
 requireRebindGrant: true
+podToken:
+  audience: control-plane

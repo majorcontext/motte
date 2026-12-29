@@ -49,6 +49,7 @@ func runCSI(ctx context.Context, args []string) error {
 	keyFile := fl.String("grant-key-file", "", `file with the JSON {"kid","key"} of the key that signs node grants; key is a PKCS#8 PEM block of an ML-DSA-65 private key (from motte keygen)`)
 	attachKey := fl.String("attach-key-file", "", `file with the JSON {"kid","key"} of the public key that verifies attach and rebind grants; key is the standard base64 of a raw ML-DSA-65 public key. Without it the plugin refuses a repos volume`)
 	rebindGrant := fl.Bool("require-rebind-grant", false, "refuse a rebind to a higher epoch without a rebind grant; needs -attach-key-file")
+	podToken := fl.String("pod-token-file", "", "file with the service account token of this pod; at its start the plugin logs whether the token names the pod and the node, and never the token")
 	namespaces := fl.String("allowed-namespaces", "", "comma-separated namespaces whose pods may publish a volume; the plugin refuses every other pod")
 	uid := fl.Uint("uid", 1000, "owner of base files")
 	gid := fl.Uint("gid", 1000, "group of base files")
@@ -146,6 +147,9 @@ func runCSI(ctx context.Context, args []string) error {
 	minter, err := nodegrant.Load(*keyFile)
 	if err != nil {
 		return err
+	}
+	if *podToken != "" {
+		logPodToken(logger, *podToken, *node)
 	}
 	p := &csi.NodePlugin{
 		DriverName: *driver, NodeID: *node, StateDir: *state, APIURL: *api,

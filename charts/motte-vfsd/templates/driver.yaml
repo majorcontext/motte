@@ -112,6 +112,9 @@ spec:
             {{- if .Values.requireRebindGrant }}
             - --require-rebind-grant
             {{- end }}
+            {{- if .Values.podToken.audience }}
+            - --pod-token-file=/var/run/motte-vfsd-token/token
+            {{- end }}
           env:
             - name: NODE_NAME
               valueFrom:
@@ -174,6 +177,11 @@ spec:
               mountPath: /etc/motte-vfsd-attach
               readOnly: true
             {{- end }}
+            {{- if .Values.podToken.audience }}
+            - name: pod-token
+              mountPath: /var/run/motte-vfsd-token
+              readOnly: true
+            {{- end }}
         {{- if $sidecar }}
         - name: registrar
           image: {{ .Values.registrar.image }}
@@ -218,6 +226,16 @@ spec:
             items:
               - key: {{ .Values.attachKeySecret.key }}
                 path: attach-key
+        {{- end }}
+        {{- if .Values.podToken.audience }}
+        - name: pod-token
+          projected:
+            defaultMode: 0400
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.podToken.audience | quote }}
+                  expirationSeconds: 3600
+                  path: token
         {{- end }}
 {{- end }}
 {{- end }}

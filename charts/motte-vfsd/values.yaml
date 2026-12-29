@@ -93,6 +93,13 @@ attachKeySecret:
 # not.
 requireRebindGrant: false
 
+# podToken.audience mounts a service account token of the plugin pod for this audience, with a life of one hour that the
+# kubelet renews. At its start the plugin logs, in the record vfs.pod_token, whether the token names the pod and the
+# node, and never the token. It sends the token nowhere. With no audience the chart renders nothing for it. Name the
+# control plane, never an audience of the Kubernetes API server, which would take the token as a login.
+podToken:
+  audience: ""
+
 # kubeletDir is the kubelet root directory of the node. stateDir holds the node cache and the lower mount point,
 # upper directory and work directory of every published volume.
 kubeletDir: /var/lib/kubelet
