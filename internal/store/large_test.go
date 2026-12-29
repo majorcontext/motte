@@ -48,9 +48,9 @@ func TestALargeBlobStreamsInAndOutAndMaintenanceMergesOnlyItsIndex(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := io.ReadAll(rc)
-		if err != nil || size != int64(len(b)) || !bytes.Equal(got, b) {
-			t.Errorf("stream: %v, size %d, equal %v", err, size, bytes.Equal(got, b))
+		same, err := holds(rc, b)
+		if err != nil || size != int64(len(b)) || !same {
+			t.Errorf("stream: %v, size %d, equal %v", err, size, same)
 		}
 	}
 	if _, _, err := w.svc.Get(ctx, repo, gitpack.Hash(gitpack.Blob, big[0])); !errors.Is(err, store.ErrTooLarge) {
@@ -84,9 +84,27 @@ func TestAStreamOfALargeBlobReadsItsRangesAtTheSameTime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := io.ReadAll(rc)
-		if d := time.Since(start); err != nil || !bytes.Equal(got, body) || d > 150*time.Millisecond {
-			t.Errorf("a stream of 17 ranges of 20 ms took %v (err %v, equal %v), want under 150 ms: the ranges must be read at the same time", d, err, bytes.Equal(got, body))
+		same, err := holds(rc, body)
+		if d := time.Since(start); err != nil || !same || d > 150*time.Millisecond {
+			t.Errorf("a stream of 17 ranges of 20 ms took %v (err %v, equal %v), want under 150 ms: the ranges must be read at the same time", d, err, same)
 		}
 	})
+}
+
+// holds reads r to its end and says if it is exactly want. It keeps no copy of a large blob.
+func holds(r io.Reader, want []byte) (bool, error) {
+	buf := make([]byte, 64<<10)
+	for {
+		n, err := r.Read(buf)
+		if !bytes.HasPrefix(want, buf[:n]) {
+			return false, nil
+		}
+		want = want[n:]
+		if errors.Is(err, io.EOF) {
+			return len(want) == 0, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
 }

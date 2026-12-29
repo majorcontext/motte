@@ -42,19 +42,35 @@ type blockKey struct {
 
 func (s *Service) layer(ctx context.Context, prefix string, e midx.Entry) (*layerH, error) {
 	key := prefix + "/" + e.Key
-	if h, ok := s.hcache.get(key); ok {
-		s.hhits.Add(1)
-		return h.(*layerH), nil
+	if h, ok := s.cachedHandle(key); ok {
+		return h, nil
 	}
-	if h, ok := s.icache.get(key); ok {
-		s.hhits.Add(1)
-		return h.(*layerH), nil
+	return s.joinLoad(ctx, key, e)
+}
+
+func (s *Service) cachedHandle(key string) (*layerH, bool) {
+	h, ok := s.hcache.get(key)
+	if !ok {
+		h, ok = s.icache.get(key)
 	}
+	if !ok {
+		return nil, false
+	}
+	s.hhits.Add(1)
+	return h.(*layerH), true
+}
+
+// joinLoad returns the layer of key from a load that callers share. The load looks at the caches again, because an
+// earlier load can end after the caller missed them and before it comes here.
+func (s *Service) joinLoad(ctx context.Context, key string, e midx.Entry) (*layerH, error) {
 	ch := s.shared(ctx, key, layerLoadTimeout, func(load context.Context) (any, error) {
+		if h, ok := s.cachedHandle(key); ok {
+			return loadedLayer{h: h, kept: true}, nil
+		}
 		s.hloads.Add(1)
 		load, st := WithStats(load)
 		h, read, err := s.loadHandle(load, key, e, st)
-		return loadedLayer{h, read, st.PermitNanos.Load()}, err
+		return loadedLayer{h: h, read: read, waited: st.PermitNanos.Load()}, err
 	})
 	select {
 	case r := <-ch:
@@ -63,7 +79,9 @@ func (s *Service) layer(ctx context.Context, prefix string, e midx.Entry) (*laye
 		if r.Err != nil {
 			return nil, r.Err
 		}
-		statsFrom(ctx).handleLoad(l.read)
+		if !l.kept {
+			statsFrom(ctx).handleLoad(l.read)
+		}
 		return l.h, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -94,10 +112,12 @@ func (s *Service) loadHandle(ctx context.Context, key string, e midx.Entry, st *
 	return h, int64(size), nil
 }
 
-// loadedLayer is a loaded handle, the bytes that its load read from the bucket and the time that it waited for permits.
+// loadedLayer is a loaded handle, the bytes that its load read from the bucket and the time that it waited for permits,
+// or a handle that a cache kept. A load can read no bytes: the ranges of a native layer can be in the range cache.
 type loadedLayer struct {
 	h            *layerH
 	read, waited int64
+	kept         bool
 }
 
 // handleKept reports whether a cache holds the handle of key, without a mark of use.

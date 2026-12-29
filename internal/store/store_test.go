@@ -1048,15 +1048,9 @@ func TestAWriteThatHoldsTheWholeMemoryBudgetStillFinishes(t *testing.T) {
 
 // fillRandom fills data with bytes that do not compress, eight for each call of rng.
 func fillRandom(rng *rand.Rand, data []byte) {
-	i := 0
-	for ; i+8 <= len(data); i += 8 {
-		binary.LittleEndian.PutUint64(data[i:], rng.Uint64())
-	}
-	if i < len(data) {
-		var w [8]byte
-		binary.LittleEndian.PutUint64(w[:], rng.Uint64())
-		copy(data[i:], w[:])
-	}
+	var seed [32]byte
+	binary.LittleEndian.PutUint64(seed[:], rng.Uint64())
+	_, _ = rand.NewChaCha8(seed).Read(data)
 }
 
 func sha256sum(b []byte) [32]byte { return sha256.Sum256(b) }
@@ -1071,26 +1065,30 @@ type memBucket struct {
 }
 
 func (b *memBucket) Create(_ context.Context, key string, data []byte) (bool, error) {
+	return b.keep(key, slices.Clone(data)), nil
+}
+
+func (b *memBucket) keep(key string, data []byte) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, ok := b.m[key]; ok {
-		return false, nil
+		return false
 	}
-	b.m[key] = append([]byte(nil), data...)
+	b.m[key] = data
 	if b.vers == nil {
 		b.vers = map[string]int{}
 	}
 	b.n++
 	b.vers[key] = b.n
-	return true, nil
+	return true
 }
 
-func (b *memBucket) CreateFrom(ctx context.Context, key string, r io.Reader) (bool, error) {
+func (b *memBucket) CreateFrom(_ context.Context, key string, r io.Reader) (bool, error) {
 	data, err := io.ReadAll(r)
 	if err != nil {
 		return false, err
 	}
-	return b.Create(ctx, key, data)
+	return b.keep(key, data), nil
 }
 
 func (b *memBucket) Version(_ context.Context, key string) (string, error) {

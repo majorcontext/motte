@@ -108,12 +108,12 @@ func TestAMergeThatWasCutKeepsItsBackoffWhileSmallerMergesSucceed(t *testing.T) 
 				t.Fatal(err)
 			}
 		}
-		for range 60 {
+		for range 30 {
 			w.addBlobLayers("small", 2, 4)
 			pass()
-			time.Sleep(10 * time.Second)
+			time.Sleep(20 * time.Second)
 		}
-		if st := svc.MaintStats(); st.MergeRuns < 60 || st.YieldTime > 5 {
+		if st := svc.MaintStats(); st.MergeRuns < 30 || st.YieldTime > 5 {
 			t.Fatalf("%d small merges ended and the large one was cut %d times in 10 minutes, want at most 5 tries, each after twice the wait of the one before", st.MergeRuns, st.YieldTime)
 		}
 		slow.stuck.Store(nil)

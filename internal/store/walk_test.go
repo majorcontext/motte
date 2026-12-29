@@ -229,6 +229,33 @@ func commitObjects(prefix string, n int) ([]gitpack.Object, []gitpack.SHA) {
 	return objs, shas
 }
 
+func TestALayerLoadThatStartsAfterAnotherEndedReadsNothing(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	native := store.New(w.mem, w.meta, store.WithNativeWrites(func(store.Repo) bool { return true }))
+	if _, err := native.PutObjects(t.Context(), repo, []gitpack.Object{blob([]byte("native"))}); err != nil {
+		t.Fatal(err)
+	}
+	svc := w.cold()
+	join := func() (loads, read int64) {
+		ctx, st := store.WithStats(t.Context())
+		if err := store.JoinLoadForTest(ctx, svc, repo); err != nil {
+			t.Fatal(err)
+		}
+		return st.HandleLoads.Load(), st.HandleBytes.Load()
+	}
+	if loads, read := join(); loads != 1 || read == 0 {
+		t.Errorf("the first load counted %d loads of %d bytes, want 1 that reads the bucket", loads, read)
+	}
+	if loads, _ := join(); loads != 0 || svc.CacheStats().HandleLoads != 1 {
+		t.Errorf("a caller that missed the caches before the load ended counted %d loads, %d in all, want 0 and 1", loads, svc.CacheStats().HandleLoads)
+	}
+	store.DropLayers(svc)
+	if loads, read := join(); loads != 1 || read != 0 {
+		t.Errorf("a load from the range cache counted %d loads of %d bytes, want 1 of 0", loads, read)
+	}
+}
+
 func TestCommitWalksOverAMergedLayer(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)

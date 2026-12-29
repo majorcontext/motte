@@ -19,7 +19,8 @@ import (
 )
 
 // copies is a bucket and an index in which every repository holds the packs of repo under keys of its own. It calls
-// wait with the name of the read in each range read and keeps the most range reads that each repository had at work.
+// wait with the name of the read in each range read and keeps the most reads ahead that each repository had at work: the
+// caller of a stream reads its first blob itself, at the same time as the first window.
 type copies struct {
 	bucket.Store
 	store.PackIndex
@@ -40,15 +41,17 @@ func (c *copies) Get(ctx context.Context, key string) ([]byte, error) {
 func (c *copies) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
 	part := strings.SplitN(key, "/", 4)
 	name, _ := base64.RawURLEncoding.DecodeString(part[2])
-	c.mu.Lock()
-	c.now[string(name)]++
-	c.most[string(name)] = max(c.most[string(name)], c.now[string(name)])
-	c.mu.Unlock()
-	defer func() {
+	if bucket.Ahead(ctx) {
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.now[string(name)]--
-	}()
+		c.now[string(name)]++
+		c.most[string(name)] = max(c.most[string(name)], c.now[string(name)])
+		c.mu.Unlock()
+		defer func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.now[string(name)]--
+		}()
+	}
 	c.wait(ctx, fmt.Sprint(key, off))
 	part[2] = base64.RawURLEncoding.EncodeToString([]byte(repo.Path))
 	return c.Store.GetRange(ctx, strings.Join(part, "/"), off, n)

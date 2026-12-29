@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -118,7 +117,7 @@ func TestAConversionMovesAnObjectOverTheObjectLimitToAPackOfItsOwn(t *testing.T)
 		t.Fatal(err)
 	}
 	defer rc.Close()
-	if got, err := io.ReadAll(rc); err != nil || size != int64(len(big.Data)) || !bytes.Equal(got, big.Data) {
+	if same, err := holds(rc, big.Data); err != nil || size != int64(len(big.Data)) || !same {
 		t.Errorf("the large blob after a conversion: %d bytes, %v", size, err)
 	}
 }

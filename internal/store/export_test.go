@@ -213,6 +213,17 @@ func DropLayers(s *Service) {
 	s.scache.removeIf(func(any) bool { return true }, nil)
 }
 
+// JoinLoadForTest loads the newest layer as a caller does that missed the caches just before another load of it ended.
+func JoinLoadForTest(ctx context.Context, s *Service, repo Repo) error {
+	v, err := s.view(ctx, repo)
+	if err != nil {
+		return err
+	}
+	e := v.layers[len(v.layers)-1]
+	_, err = s.joinLoad(ctx, v.prefix+"/"+e.Key, e)
+	return err
+}
+
 // WithLayerCacheBytes sets the bound of the layer cache.
 func WithLayerCacheBytes(n int64) Option { return func(s *Service) { s.icache = newClockCache(n) } }
 
