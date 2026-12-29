@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"regexp/syntax"
 	"slices"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 )
@@ -23,6 +24,12 @@ func foldClass(r rune) rune {
 		c = min(c, f)
 	}
 	return c
+}
+
+// Regexp reports whether a search of r runs the regexp engine, whose cost a caller may want to bound. Any other request
+// searches one literal, in time linear in the data (see literalOf).
+func (r Request) Regexp() bool {
+	return r.Regex || r.Path != "" || strings.ContainsRune(r.Pattern, utf8.RuneError)
 }
 
 func literalOf(re *syntax.Regexp) *literal {

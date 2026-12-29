@@ -36,6 +36,9 @@ func (s *stream) Next(ctx context.Context) ([]search.Candidate, error) {
 		}
 		s.out = s.out[:0]
 		for _, c := range w {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if s.q.Wants(c.Path) {
 				c.Unsearched = c.Unsearched || c.Size > search.MaxFileBytes
 				s.out = append(s.out, c)

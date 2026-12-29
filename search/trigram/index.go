@@ -404,6 +404,12 @@ func (qr query) eval(p *search.Plan, lists map[uint32][]uint32, dropped map[uint
 		return idSet{}, err
 	}
 	combine := func(s idSet, owned bool) error {
+		if err := qr.ctx.Err(); err != nil {
+			if owned {
+				qr.free(s.ids)
+			}
+			return err
+		}
 		switch {
 		case s.all && and:
 			return nil
@@ -638,7 +644,7 @@ func (s *layerStream) skipTo(id int) {
 	s.pos = max(s.pos, i)
 }
 
-func (s *layerStream) Next(context.Context) ([]search.Candidate, error) {
+func (s *layerStream) Next(ctx context.Context) ([]search.Candidate, error) {
 	if !s.sought {
 		s.sought = true
 		if after := s.q.After(); after != "" {
@@ -650,6 +656,9 @@ func (s *layerStream) Next(context.Context) ([]search.Candidate, error) {
 	s.out = s.out[:0]
 	size := 0
 	for len(s.out) < layerWindowFiles {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		id, ok := s.next()
 		if !ok {
 			break

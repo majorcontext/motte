@@ -35,17 +35,27 @@ const (
 type bulkGate struct {
 	all    *semaphore.Weighted
 	heads  *semaphore.Weighted
-	mu     sync.Mutex
-	owners map[string]*bulkUse
+	owners *ownerGate
 }
 
-type bulkUse struct {
+// ownerGate bounds what each owner holds at one time.
+type ownerGate struct {
+	share int64
+	mu    sync.Mutex
+	uses  map[string]*ownerUse
+}
+
+type ownerUse struct {
 	sem   *semaphore.Weighted
 	users int
 }
 
 func newBulkGate() *bulkGate {
-	return &bulkGate{all: semaphore.NewWeighted(bulkShare), heads: semaphore.NewWeighted(headShare), owners: map[string]*bulkUse{}}
+	return &bulkGate{all: semaphore.NewWeighted(bulkShare), heads: semaphore.NewWeighted(headShare), owners: newOwnerGate(bulkOwnerShare)}
+}
+
+func newOwnerGate(share int64) *ownerGate {
+	return &ownerGate{share: share, uses: map[string]*ownerUse{}}
 }
 
 // enter waits for bytes of the share of owner and then of all. A request with no owner takes only the second.
@@ -56,7 +66,7 @@ func (g *bulkGate) enter(ctx context.Context, owner string, bytes int64) (leave 
 	}
 	mine := func() {}
 	if owner != "" {
-		if mine, err = g.enterOwner(ctx, owner, min(bytes, bulkOwnerShare)); err != nil {
+		if mine, err = g.owners.enter(ctx, owner, min(bytes, bulkOwnerShare)); err != nil {
 			return nil, err
 		}
 	}
@@ -68,12 +78,12 @@ func (g *bulkGate) enter(ctx context.Context, owner string, bytes int64) (leave 
 	return func() { g.all.Release(n); mine() }, nil
 }
 
-func (g *bulkGate) enterOwner(ctx context.Context, owner string, n int64) (func(), error) {
+func (g *ownerGate) enter(ctx context.Context, owner string, n int64) (func(), error) {
 	g.mu.Lock()
-	u := g.owners[owner]
+	u := g.uses[owner]
 	if u == nil {
-		u = &bulkUse{sem: semaphore.NewWeighted(bulkOwnerShare)}
-		g.owners[owner] = u
+		u = &ownerUse{sem: semaphore.NewWeighted(g.share)}
+		g.uses[owner] = u
 	}
 	u.users++
 	g.mu.Unlock()
@@ -81,7 +91,7 @@ func (g *bulkGate) enterOwner(ctx context.Context, owner string, n int64) (func(
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		if u.users--; u.users == 0 {
-			delete(g.owners, owner)
+			delete(g.uses, owner)
 		}
 	}
 	if err := u.sem.Acquire(ctx, n); err != nil {

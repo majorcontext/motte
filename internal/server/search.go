@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strconv"
 	"sync"
 	"time"
@@ -35,6 +36,10 @@ const (
 )
 
 var searchPool = store.BlobPool{Workers: searchWorkers, Bytes: searchBlobPool, Cost: func(size int64) int64 { return readCost(size, 3) }}
+
+// searchRegexes is how many searches of one key run a regular expression at one time: half of the processors, so that
+// one key leaves the others to the rest.
+func searchRegexes() int64 { return int64(max(runtime.GOMAXPROCS(0)/2, 1)) }
 
 var errSearchMore = errors.New("server: the search needs a larger reservation")
 
@@ -244,6 +249,15 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 		s.writeError(w, api.CodeSearchInvalid, err.Error(), nil)
 		return nil
 	}
+	leave := func() {}
+	if sreq.Regexp() {
+		if leave, err = s.regexes.enter(ctx, bulkOwner(c.claims), 1); err != nil {
+			s.writeError(w, api.CodeSearchUnavailable, "the other searches of this key did not end before the deadline of this one", nil)
+			return nil
+		}
+		leave = sync.OnceFunc(leave)
+		defer leave()
+	}
 	hold := &searchHold{s: s, fixed: search.CompileBytes(sreq)}
 	defer hold.drop()
 	if err := hold.take(ctx, hold.fixed); err != nil {
@@ -253,7 +267,11 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 		}
 		return err
 	}
-	if _, err := search.Compile(sreq); err != nil {
+	if _, err := compileSearch(ctx, sreq); err != nil {
+		if ctx.Err() != nil {
+			s.writeError(w, api.CodeSearchUnavailable, "the search verified no file before its deadline", nil)
+			return nil
+		}
 		s.writeError(w, api.CodeSearchInvalid, err.Error(), nil)
 		return nil
 	}
@@ -290,8 +308,16 @@ func (s *Server) searchTree(w http.ResponseWriter, r *http.Request, c call) erro
 	case err != nil:
 		return err
 	}
+	leave()
 	s.writeJSON(w, http.StatusOK, out)
 	return nil
+}
+
+func compileSearch(ctx context.Context, r search.Request) (*search.Query, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return search.Compile(r)
 }
 
 func (s *Server) searchOnce(ctx context.Context, c call, commit gitpack.SHA, sreq search.Request, hold *searchHold, deadline time.Time) (api.SearchResponse, error) {
@@ -371,7 +397,7 @@ func (s *Server) searchOnce(ctx context.Context, c call, commit gitpack.SHA, sre
 	if err := hold.grow(peak + rest); err != nil {
 		return api.SearchResponse{}, err
 	}
-	q, err := search.Compile(sreq)
+	q, err := compileSearch(ctx, sreq)
 	if err != nil {
 		return api.SearchResponse{}, err
 	}
@@ -400,7 +426,7 @@ func (s *Server) searchIndexed(ctx context.Context, c call, commit, tree gitpack
 		held = max(held+n, 0)
 		return nil
 	}
-	q, err := search.Compile(sreq)
+	q, err := compileSearch(ctx, sreq)
 	if err != nil {
 		return api.SearchResponse{}, true, err
 	}

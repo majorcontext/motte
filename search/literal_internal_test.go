@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"math/rand/v2"
 	"reflect"
+	"regexp"
+	"regexp/syntax"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 func TestALiteralMatchesAsItsRegexpDoes(t *testing.T) {
@@ -35,6 +39,23 @@ func TestALiteralMatchesAsItsRegexpDoes(t *testing.T) {
 					t.Fatalf("%q fold %v on %q: %v %+v, want %v %+v", pat, fold, data, gok, got, wok, want)
 				}
 			}
+		}
+	}
+}
+
+func TestARequestThatRunsTheRegexpEngineSaysSo(t *testing.T) {
+	t.Parallel()
+	for r := rune(1); r <= unicode.MaxRune; r++ {
+		if !utf8.ValidRune(r) || r > 0x20000 && unicode.SimpleFold(r) == r {
+			continue
+		}
+		req := Request{Pattern: string(r), IgnoreCase: true}
+		parsed, err := syntax.Parse("(?mi)"+regexp.QuoteMeta(req.Pattern), syntax.Perl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if engine := literalOf(parsed) == nil; engine != req.Regexp() {
+			t.Fatalf("%U: runs the engine %v, says %v", r, engine, req.Regexp())
 		}
 	}
 }

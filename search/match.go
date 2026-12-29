@@ -3,6 +3,8 @@ package search
 import (
 	"bytes"
 	"encoding/json"
+	"io"
+	"regexp"
 	"regexp/syntax"
 	"slices"
 	"unicode/utf8"
@@ -44,12 +46,66 @@ func spansLines(re *syntax.Regexp) bool {
 	return slices.ContainsFunc(re.Sub, spansLines)
 }
 
-func (q *Query) find(data []byte, pos int) (int, int, bool) {
+const (
+	// maxFindSteps bounds the instructions times bytes of a find that nothing can stop.
+	maxFindSteps = 8 << 20
+	// stopRunes is how many runes a find that can stop reads between two looks at stop.
+	stopRunes = 256
+)
+
+// stopper ends a search at work. stop is nil for a search that runs to its end.
+type stopper struct {
+	stop    func() bool
+	stopped bool
+}
+
+func (s *stopper) now() bool {
+	s.stopped = s.stopped || s.stop != nil && s.stop()
+	return s.stopped
+}
+
+type runes struct {
+	data []byte
+	left int
+	s    *stopper
+}
+
+func (r *runes) ReadRune() (rune, int, error) {
+	if r.left == 0 {
+		if r.s.now() {
+			return 0, 0, io.EOF
+		}
+		r.left = stopRunes
+	}
+	if len(r.data) == 0 {
+		return 0, 0, io.EOF
+	}
+	r.left--
+	c, w := utf8.DecodeRune(r.data)
+	r.data = r.data[w:]
+	return c, w, nil
+}
+
+func (q *Query) findIndex(re *regexp.Regexp, data []byte, s *stopper) []int {
+	if len(data) <= maxFindSteps/q.size {
+		return re.FindIndex(data)
+	}
+	return re.FindReaderIndex(&runes{data: data, s: s})
+}
+
+func (q *Query) find(data []byte, pos int, s *stopper) (int, int, bool) {
 	if q.lit != nil {
 		return q.lit.index(data, pos)
 	}
+	if prefix, _ := q.re.LiteralPrefix(); prefix != "" {
+		i := bytes.Index(data[pos:], []byte(prefix))
+		if i < 0 {
+			return 0, 0, false
+		}
+		pos += i
+	}
 	if pos == 0 {
-		loc := q.re.FindIndex(data)
+		loc := q.findIndex(q.re, data, s)
 		if loc == nil {
 			return 0, 0, false
 		}
@@ -62,7 +118,7 @@ func (q *Query) find(data []byte, pos int) (int, int, bool) {
 			break
 		}
 	}
-	loc := q.ctx.FindIndex(data[r:])
+	loc := q.findIndex(q.ctx, data[r:], s)
 	if loc == nil {
 		return 0, 0, false
 	}
@@ -70,10 +126,10 @@ func (q *Query) find(data []byte, pos int) (int, int, bool) {
 	return r + loc[0] + w, r + loc[1], true
 }
 
-func (q *Query) each(data []byte, fn func(s, e int) int) {
-	for pos, prev := 0, -1; pos <= len(data); {
-		s, e, ok := q.find(data, pos)
-		if !ok {
+func (q *Query) each(data []byte, st *stopper, fn func(s, e int) int) {
+	for pos, prev := 0, -1; pos <= len(data) && !st.now(); {
+		s, e, ok := q.find(data, pos, st)
+		if !ok || st.stopped {
 			return
 		}
 		accept := !(e == pos && s == prev)
@@ -96,6 +152,11 @@ func (q *Query) each(data []byte, fn func(s, e int) int) {
 }
 
 func (q *Query) Match(path, blob string, data []byte) (File, bool) {
+	return q.match(path, blob, data, &stopper{})
+}
+
+// match is Match that ends early when st stops. Its answer is then no answer.
+func (q *Query) match(path, blob string, data []byte, st *stopper) (File, bool) {
 	f := File{Path: path, Blob: blob}
 	end := len(data)
 	if end > 0 && data[end-1] == '\n' {
@@ -109,7 +170,7 @@ func (q *Query) Match(path, blob string, data []byte) (File, bool) {
 			ranges = nil
 		}
 	}
-	q.each(data, func(s, e int) int {
+	q.each(data, st, func(s, e int) int {
 		if s > end {
 			return -1
 		}

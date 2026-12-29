@@ -23,7 +23,7 @@ func TestTheBulkRequestsOfOneOwnerLeaveAPartOfTheShareToOthers(t *testing.T) {
 	}
 	first()
 	other()
-	if !g.all.TryAcquire(bulkShare) || len(g.owners) != 0 {
-		t.Errorf("after all left, the gate keeps %d owners or a part of its share", len(g.owners))
+	if !g.all.TryAcquire(bulkShare) || len(g.owners.uses) != 0 {
+		t.Errorf("after all left, the gate keeps %d owners or a part of its share", len(g.owners.uses))
 	}
 }

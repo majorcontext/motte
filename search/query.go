@@ -43,6 +43,7 @@ type Query struct {
 	ctx       *regexp.Regexp
 	lit       *literal
 	multiline bool
+	size      int
 	path      *regexp.Regexp
 	exclude   map[string]bool
 	limit     int
@@ -104,6 +105,7 @@ func Compile(r Request) (*Query, error) {
 	q.lit = literalOf(parsed)
 	q.plan = planOf(parsed)
 	q.multiline = spansLines(parsed)
+	q.size = programSize(parsed)
 	if r.Path != "" {
 		if _, err := parseBounded("path", r.Path); err != nil {
 			return nil, err

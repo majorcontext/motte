@@ -64,7 +64,7 @@ func TestEachFindsWhatFindAllFinds(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewPCG(7, 8))
 	atoms := []string{"a", "b", "\n", " ", "é", "\xff", "\xe2\x82", "_", "x"}
-	pats := []string{`a`, `b*`, `^a`, `a$`, `\ba`, `\Ba`, `\Aa`, `^`, `$`, `x*`, `a\nb`, `\s+`, `[^a]`, `.`, `(?s:.)b`, `é|\x{FFFD}`, `\b`, `a|ab`, `(?i)A`}
+	pats := []string{`a`, `b*`, `^a`, `a$`, `\ba`, `\Ba`, `\Aa`, `^`, `$`, `x*`, `a\nb`, `\s+`, `[^a]`, `.`, `(?s:.)b`, `é|\x{FFFD}`, `\b`, `a|ab`, `(?i)A`, `ab*`, `\Aa\s`, `é[^b]`, `a\b`}
 	for range 4000 {
 		var b strings.Builder
 		for range r.IntN(30) {
@@ -75,8 +75,11 @@ func TestEachFindsWhatFindAllFinds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if r.IntN(2) == 0 {
+			q.size = 2 * maxFindSteps
+		}
 		var got [][]int
-		q.each(data, func(s, e int) int { got = append(got, []int{s, e}); return 0 })
+		q.each(data, &stopper{}, func(s, e int) int { got = append(got, []int{s, e}); return 0 })
 		if want := q.re.FindAllIndex(data, -1); !slices.EqualFunc(got, want, slices.Equal) {
 			t.Fatalf("%q on %q: each %v, FindAllIndex %v", q.re, data, got, want)
 		}
@@ -148,6 +151,54 @@ func TestADeadlineInsideABlobReadEndsAPrefix(t *testing.T) {
 	res, err := Verify(context.Background(), stalling{after: 2}, nil, &fixedStream{w}, q, time.Time{})
 	if err != nil || len(res.Files) != 2 || res.Verified != 2 || res.Complete || res.Reason != ReasonDeadline {
 		t.Errorf("%+v %v", res, err)
+	}
+}
+
+// countdown is a context that ends with err at the call of Err after left ones.
+type countdown struct {
+	context.Context
+	left int
+	err  error
+}
+
+func (c *countdown) Err() error {
+	if c.left--; c.left < 0 {
+		return c.err
+	}
+	return nil
+}
+
+type oneBlob []byte
+
+func (b oneBlob) Blobs(_ context.Context, _ []string, fn func(int, []byte) error) error {
+	return fn(0, b)
+}
+
+func TestASearchStopsInsideAFile(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		req  Request
+		data string
+	}{
+		"between matches": {Request{Pattern: `e(?:.*x)?`, Regex: true}, strings.Repeat("e", 1000)},
+		"in one match":    {Request{Pattern: `.{1000}x`, Regex: true}, strings.Repeat("e", 20000)},
+	} {
+		q, err := Compile(tc.req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := []Candidate{{Entry: Entry{Path: "a", Blob: "1", Size: int64(len(tc.data))}}}
+		for _, end := range []error{context.Canceled, context.DeadlineExceeded} {
+			ctx := &countdown{context.Background(), 20, end}
+			res, err := Verify(ctx, oneBlob(tc.data), nil, &fixedStream{w}, q, time.Time{})
+			if errors.Is(end, context.Canceled) {
+				if !errors.Is(err, end) {
+					t.Errorf("%s: a cancelled search answers %+v %v", name, res, err)
+				}
+			} else if err != nil || res.Reason != ReasonDeadline || res.Verified != 0 || res.Last != "" {
+				t.Errorf("%s: a search past its deadline answers %+v %v", name, res, err)
+			}
+		}
 	}
 }
 

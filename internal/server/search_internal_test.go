@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"go.majorcontext.com/motte/grant"
 	"go.majorcontext.com/motte/internal/bucket/mem"
 	"go.majorcontext.com/motte/internal/clock"
 	"go.majorcontext.com/motte/internal/gitpack"
@@ -68,12 +69,36 @@ func TestASearchThatBuildsItsTreeIndexBehindAQueueKeepsTheMemoryItWaitedFor(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{objects: &contended{raw: raw, tree: tree, blob: blob}, limits: Limits{}.withDefaults(), clock: clock.Real(), logger: slog.Default()}
-	rec := httptest.NewRecorder()
-	body := `{"commit":"` + strings.Repeat("1", 40) + `","pattern":"alpha"}`
-	err = s.searchTree(rec, httptest.NewRequest(http.MethodPost, "/v1/vcs/search", strings.NewReader(body)), call{})
-	if err != nil || rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"a.go"`) {
-		t.Errorf("a search whose every non-blocking reservation fails: %v %d %s", err, rec.Code, rec.Body.String())
+	s := &Server{objects: &contended{raw: raw, tree: tree, blob: blob}, limits: Limits{}.withDefaults(), clock: clock.Real(), logger: slog.Default(), regexes: newOwnerGate(1)}
+	ask := func(extra string, c call) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		body := `{"commit":"` + strings.Repeat("1", 40) + `","pattern":"alpha"` + extra + `}`
+		if err := s.searchTree(rec, httptest.NewRequest(http.MethodPost, "/v1/vcs/search", strings.NewReader(body)), c); err != nil {
+			t.Error(err)
+		}
+		return rec
+	}
+	if rec := ask("", call{}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"a.go"`) {
+		t.Errorf("a search whose every non-blocking reservation fails: %d %s", rec.Code, rec.Body.String())
+	}
+	busy, other := call{claims: grant.Claims{Subject: "busy"}}, call{claims: grant.Claims{Subject: "other"}}
+	if _, err := s.regexes.enter(t.Context(), bulkOwner(busy.claims), 1); err != nil {
+		t.Fatal(err)
+	}
+	if rec := ask(`,"regex":true`, other); rec.Code != http.StatusOK {
+		t.Errorf("a regex of another key beside a key with no place left: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(s.regexes.uses) != 1 {
+		t.Errorf("%d keys hold a place after the answer, want the busy one", len(s.regexes.uses))
+	}
+	if rec := ask("", busy); rec.Code != http.StatusOK {
+		t.Errorf("a literal of a key with no place left: %d %s", rec.Code, rec.Body.String())
+	}
+	s.limits.SearchDeadline = time.Millisecond
+	for _, extra := range []string{`,"regex":true`, `,"path":"a"`, `,"pattern":"\ufffd"`} {
+		if rec := ask(extra, busy); rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s of a key with no place left: %d %s", extra, rec.Code, rec.Body.String())
+		}
 	}
 }
 

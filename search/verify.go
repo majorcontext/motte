@@ -1,6 +1,7 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -63,11 +64,23 @@ func Verify(ctx context.Context, src Blobs, c quartz.Clock, s Stream, q *Query, 
 }
 
 func verifyPart(ctx context.Context, src Blobs, part []Candidate, q *Query, col *collector, late func() bool) error {
+	halt := func() bool { return ctx.Err() != nil || late() }
+	// halted ends the part with the candidate at work unsettled.
+	halted := func() error {
+		if late() {
+			col.deadline()
+			return nil
+		}
+		return ctx.Err()
+	}
 	var ids []string
 	var idx []int
 	next := 0
-	settle := func(upto int) bool {
+	settle := func(upto int) (bool, error) {
 		for ; next < upto && !col.done(); next++ {
+			if halt() {
+				return false, halted()
+			}
 			cd := part[next]
 			if q.Wants(cd.Path) {
 				if cd.Unsearched || cd.Size > MaxFileBytes {
@@ -77,21 +90,23 @@ func verifyPart(ctx context.Context, src Blobs, part []Candidate, q *Query, col 
 			}
 			col.res.Last = cd.Path
 		}
-		return !col.done()
+		return !col.done(), nil
 	}
 	for i, cd := range part {
+		if halt() {
+			return halted()
+		}
 		if q.Wants(cd.Path) && !cd.Unsearched && cd.Size <= MaxFileBytes {
 			ids = append(ids, cd.Blob)
 			idx = append(idx, i)
 		}
 	}
-	if late() {
-		col.deadline()
-		return nil
+	if halt() {
+		return halted()
 	}
 	if len(ids) == 0 {
-		settle(len(part))
-		return nil
+		_, err := settle(len(part))
+		return err
 	}
 	want := 0
 	err := src.Blobs(ctx, ids, func(i int, data []byte) error {
@@ -100,21 +115,22 @@ func verifyPart(ctx context.Context, src Blobs, part []Candidate, q *Query, col 
 		}
 		want++
 		k := idx[i]
-		if !settle(k) {
-			return errStop
+		if ok, err := settle(k); !ok {
+			return cmp.Or(err, errStop)
 		}
-		if late() {
-			col.deadline()
-			return errStop
+		if halt() {
+			return cmp.Or(halted(), errStop)
 		}
 		cd := part[k]
-		col.res.Verified++
-		settled := true
+		settled, st := true, &stopper{stop: halt}
 		if !Searched(data) {
 			col.skip()
-		} else if f, ok := q.Match(cd.Path, cd.Blob, data); ok {
+		} else if f, ok := q.match(cd.Path, cd.Blob, data, st); st.stopped {
+			return cmp.Or(halted(), errStop)
+		} else if ok {
 			settled = col.add(f)
 		}
+		col.res.Verified++
 		if settled {
 			col.res.Last = cd.Path
 		}
@@ -133,8 +149,8 @@ func verifyPart(ctx context.Context, src Blobs, part []Candidate, q *Query, col 
 	if want != len(ids) {
 		return fmt.Errorf("search: %d of %d blobs delivered", want, len(ids))
 	}
-	settle(len(part))
-	return nil
+	_, err = settle(len(part))
+	return err
 }
 
 type merged struct {
