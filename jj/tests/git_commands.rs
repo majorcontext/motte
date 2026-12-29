@@ -669,6 +669,67 @@ fn a_git_fetch_reads_each_old_tree_from_the_daemon_once() {
     }
 }
 
+/// A workspace whose origin moved to a commit that changes three directories, and their old trees.
+fn three_changed_directories() -> (Setup, Vec<String>) {
+    let s = Setup::with_files(&[("x/f", "x"), ("y/f", "y"), ("z/f", "z")].into());
+    let tree = s.f.tree(&[("x/f", "1"), ("y/f", "2"), ("z/f", "3")].into());
+    let base = CommitId::try_from_hex(&s.ws.commit).unwrap();
+    let moved = s.f.commit_on(&[base], tree, 2);
+    s.origin.take_objects(&s.f);
+    let main = ["update-ref", "refs/heads/main", &moved];
+    git(&s.origin.dir, &main, None);
+    let old = ["x", "y", "z"].map(|body| s.f.tree(&[("f", body)].into()).hex());
+    (s, old.to_vec())
+}
+
+/// The old trees of a fetch are far from the daemon of a fresh workspace, so a fetch that changes
+/// many directories waited for one round trip after the other.
+#[test]
+fn a_git_fetch_reads_the_old_trees_of_one_level_together() {
+    let (s, old) = three_changed_directories();
+    {
+        let mut st = s.f.daemon.state.lock().unwrap();
+        st.hold_gets = old.len();
+        st.delay_only = old;
+    }
+    let mut env = s.origin.env();
+    env.push(("MOTTE_RESTORE_PREFETCH".into(), "8".into()));
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (ok, text) = s.f.jj_try(&s.ws.mount, &["motte", "fetch"], &env);
+    assert!(ok, "{text}");
+    let st = s.f.daemon.state.lock().unwrap();
+    assert_eq!(st.reads_peak.get("get"), Some(&3), "old trees in flight");
+}
+
+/// The read ahead of a fetch leaves errors to the passes after it, but the daemon can answer the
+/// second read from a cache, and the fetch then records commits under a claim that it lost.
+#[test]
+fn a_git_fetch_whose_read_ahead_loses_the_claim_ends_as_claim_lost() {
+    let (s, old) = three_changed_directories();
+    s.f.daemon.state.lock().unwrap().fail_get_once = Some((old[1].clone(), "vcs_claim_lost"));
+    let (ok, text) = s.jj(&["motte", "fetch"]);
+    assert!(
+        !ok && text.contains("lost its claim on the op log; nothing was fetched"),
+        "{text}"
+    );
+}
+
+/// The importer of a repo often stores a commit before a workspace fetches it. A fetch then read
+/// each of its blobs whole, one at a time, only to learn that the daemon holds them.
+#[test]
+fn a_git_fetch_does_not_read_a_blob_that_the_daemon_answered_present() {
+    let s = Setup::new();
+    let moved = origin_commit(&s, &[CommitId::try_from_hex(&s.ws.commit).unwrap()], 2);
+    let main = ["update-ref", "refs/heads/main", &moved];
+    git(&s.origin.dir, &main, None);
+    let before = s.f.daemon.state.lock().unwrap().gets.len();
+    let (ok, text) = s.jj(&["motte", "fetch"]);
+    assert!(ok, "{text}");
+    let blob = motte_jj::ctl::hash_object(Kind::Blob, b"3").to_string();
+    let st = s.f.daemon.state.lock().unwrap();
+    assert!(st.ops["has"] > 0 && !st.gets[before..].contains(&blob));
+}
+
 #[test]
 fn a_git_fetch_from_an_origin_that_refuses_blob_wants_falls_back_to_the_heads() {
     let s = Setup::new();

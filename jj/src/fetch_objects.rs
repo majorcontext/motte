@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gix::objs::Find as _;
 use gix::objs::FindHeader as _;
@@ -25,6 +25,8 @@ const PREFETCH_WORKERS: usize = 8;
 /// Most bytes of daemon reads that the first pass of `store` keeps for the second; a fetch that
 /// changes many directories reads the rest from the daemon again rather than hold every old tree.
 const FETCHED_BYTES: usize = 64 << 20;
+/// Most new trees that the read ahead of `store` compares, which bounds what it notes for them.
+const READ_AHEAD_TREES: usize = 16384;
 
 #[derive(Default)]
 struct Fetched {
@@ -269,6 +271,7 @@ pub fn store(
     commits: &[gix::ObjectId],
 ) -> Result<Stored, Fail> {
     let mut plan = Writer::new(ctl, git, odb, true);
+    plan.read_ahead(commits)?;
     plan.pass(commits)?;
     let plan_fetched = std::mem::take(&mut plan.fetched);
     let wanted: Vec<gix::ObjectId> = plan
@@ -276,26 +279,72 @@ pub fn store(
         .into_iter()
         .filter(|id| !odb.try_header(id).is_ok_and(|h| h.is_some()))
         .collect();
+    let mut proven = HashSet::new();
     if !wanted.is_empty() {
         let held = match ctl.has(&wanted) {
             Ok(held) => held,
             Err(e) if e.is(&Code::UnknownOp) => vec![false; wanted.len()],
             Err(e) => return Err(store_fail(e, "fetched")),
         };
-        let absent: Vec<gix::ObjectId> = wanted
-            .into_iter()
-            .zip(held)
-            .filter_map(|(id, held)| (!held).then_some(id))
-            .collect();
+        let mut absent = vec![];
+        for (id, held) in wanted.into_iter().zip(held) {
+            if held {
+                proven.insert(id);
+            } else {
+                absent.push(id);
+            }
+        }
         if !absent.is_empty() {
             git.fetch_blobs(&absent)?;
         }
     }
     let mut w = Writer::new(ctl, git, odb, false);
     w.fetched = plan_fetched;
+    w.proven = proven;
     w.pass(commits)?;
     w.flush()?;
     Ok(w.done)
+}
+
+/// Whether the transport repo surely lacks the object. One that it holds but cannot read is not
+/// absent: the copy of the daemon must not hide that error.
+fn absent(odb: &gix::odb::Handle, id: &gix::ObjectId) -> bool {
+    matches!(odb.try_header(id), Ok(None))
+}
+
+struct Change {
+    mode: gix::objs::tree::EntryMode,
+    id: gix::ObjectId,
+    /// The tree that the old tree holds at the same name.
+    old_tree: Option<gix::ObjectId>,
+}
+
+/// The entries of the tree `raw` whose object differs from the one that `old` holds at their name.
+fn changed(id: &gix::ObjectId, raw: &[u8], old: Option<&[u8]>) -> Result<Vec<Change>, Fail> {
+    let old: HashMap<&gix::bstr::BStr, (gix::objs::tree::EntryMode, gix::ObjectId)> = old
+        .and_then(|r| gix::objs::TreeRef::from_bytes(r, HASH_KIND).ok())
+        .map(|t| {
+            t.entries
+                .iter()
+                .map(|e| (e.filename, (e.mode, e.oid.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tree = gix::objs::TreeRef::from_bytes(raw, HASH_KIND)
+        .map_err(|e| Fail::new(Outcome::Refused, format!("bad tree {id}: {e}")))?;
+    Ok(tree
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            let prior = old.get(entry.filename);
+            let id = entry.oid.to_owned();
+            prior.is_none_or(|(_, o)| *o != id).then(|| Change {
+                mode: entry.mode,
+                id,
+                old_tree: prior.filter(|(m, _)| m.is_tree()).map(|(_, o)| *o),
+            })
+        })
+        .collect())
 }
 
 struct Writer<'a> {
@@ -310,6 +359,8 @@ struct Writer<'a> {
     blobs: Vec<gix::ObjectId>,
     /// Daemon reads of one call of `store`, so the write pass does not repeat those of the plan.
     fetched: Fetched,
+    /// Blobs that the daemon answered present, so the write pass does not read them to know.
+    proven: HashSet<gix::ObjectId>,
 }
 
 impl<'a> Writer<'a> {
@@ -328,7 +379,113 @@ impl<'a> Writer<'a> {
             planning,
             blobs: vec![],
             fetched: Fetched::new(FETCHED_BYTES),
+            proven: HashSet::new(),
         }
+    }
+
+    fn lacks(&self, id: &gix::ObjectId) -> bool {
+        self.fetched.get(id).is_none() && absent(self.odb, id)
+    }
+
+    /// The bytes of an object that `fetch_all` or the transport repo has, and whether they are of
+    /// the transport repo. It asks the daemon for nothing.
+    fn at_hand(&mut self, id: &gix::ObjectId) -> Option<(Vec<u8>, bool)> {
+        if self.lacks(id) {
+            return None;
+        }
+        self.read(id).ok().flatten()
+    }
+
+    /// Reads the parents and the trees that `pass` compares with, one level of the trees at a
+    /// time and the objects of a level together, because `pass` alone waits for one after the
+    /// other. It decides nothing but a lost claim: `pass` reads again what this leaves out, and
+    /// reports the other errors.
+    fn read_ahead(&mut self, commits: &[gix::ObjectId]) -> Result<(), Fail> {
+        self.fetch_all(commits.to_vec())?;
+        let mut heads = vec![];
+        for id in commits {
+            if let Some((raw, _)) = self.at_hand(id)
+                && let Ok(commit) = parse(id, &raw)
+            {
+                heads.push((commit.tree(), commit.parents().next()));
+            }
+        }
+        self.fetch_all(heads.iter().filter_map(|(_, p)| *p).collect())?;
+        let (mut seen, mut level) = (HashSet::new(), vec![]);
+        for (tree, parent) in heads {
+            let old = parent
+                .and_then(|p| Some((p, self.at_hand(&p)?.0)))
+                .and_then(|(p, raw)| parse(&p, &raw).ok().map(|c| c.tree()));
+            if seen.len() < READ_AHEAD_TREES && seen.insert(tree) {
+                level.push((tree, old));
+            }
+        }
+        while !level.is_empty() {
+            let ids = level.iter().flat_map(|(tree, old)| [Some(*tree), *old]);
+            self.fetch_all(ids.flatten().collect())?;
+            let mut next = vec![];
+            for (tree, old) in level {
+                let old_raw = old.and_then(|o| self.at_hand(&o));
+                if old.is_some() && old_raw.is_none() {
+                    continue;
+                }
+                let Some((raw, true)) = self.at_hand(&tree) else {
+                    continue;
+                };
+                let old_raw = old_raw.as_ref().map(|(raw, _)| raw.as_slice());
+                for change in changed(&tree, &raw, old_raw).unwrap_or_default() {
+                    if change.mode.is_tree()
+                        && seen.len() < READ_AHEAD_TREES
+                        && seen.insert(change.id)
+                    {
+                        next.push((change.id, change.old_tree));
+                    }
+                }
+            }
+            level = next;
+        }
+        Ok(())
+    }
+
+    /// Reads the objects of `ids` that neither the transport repo nor `fetched` has, several at
+    /// a time, and keeps those that fit. Only a lost claim is an error.
+    fn fetch_all(&mut self, mut ids: Vec<gix::ObjectId>) -> Result<(), Fail> {
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(*id) && self.lacks(id));
+        let (ctl, next) = (self.ctl, AtomicUsize::new(0));
+        let stop = AtomicBool::new(self.fetched.bytes >= self.fetched.cap);
+        let (fetched, lost) = (Mutex::new(&mut self.fetched), Mutex::new(None));
+        std::thread::scope(|scope| {
+            for _ in 0..motte_jj::stores::prefetch_width()
+                .min(PREFETCH_WORKERS)
+                .min(ids.len())
+            {
+                scope.spawn(motte_jj::context::bound_with(
+                    Some(ctl.context().clone()),
+                    || {
+                        while !stop.load(Ordering::Relaxed)
+                            && let Some(id) = ids.get(next.fetch_add(1, Ordering::Relaxed))
+                        {
+                            match ctl.get(id) {
+                                Ok((_, data)) => {
+                                    let mut fetched = fetched.lock().unwrap();
+                                    fetched.keep(*id, &data);
+                                    if fetched.get(id).is_none() {
+                                        stop.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                Err(e) if e.is(&Code::ClaimLost) => {
+                                    *lost.lock().unwrap() = Some(store_fail(e, "fetched"));
+                                    stop.store(true, Ordering::Relaxed);
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    },
+                ));
+            }
+        });
+        lost.into_inner().unwrap().map_or(Ok(()), Err)
     }
 
     fn read(&mut self, id: &gix::ObjectId) -> Result<Option<(Vec<u8>, bool)>, Fail> {
@@ -418,6 +575,9 @@ impl<'a> Writer<'a> {
     /// An object that the transport repo lacks was left out of the pack because origin assumed
     /// the base had it; the daemon must hold it.
     fn missing(&self, id: &gix::ObjectId) -> Result<(), Fail> {
+        if self.proven.contains(id) {
+            return Ok(());
+        }
         match self.ctl.get(id) {
             Ok(_) => Ok(()),
             Err(e) if e.is(&Code::ObjectTooLarge) => Ok(()),
@@ -446,29 +606,11 @@ impl<'a> Writer<'a> {
             Some(o) => self.read(&o)?.map(|(r, _)| r),
             None => None,
         };
-        let old_entries: HashMap<&gix::bstr::BStr, (gix::objs::tree::EntryMode, gix::ObjectId)> =
-            old_raw
-                .as_deref()
-                .and_then(|r| gix::objs::TreeRef::from_bytes(r, HASH_KIND).ok())
-                .map(|t| {
-                    t.entries
-                        .iter()
-                        .map(|e| (e.filename, (e.mode, e.oid.to_owned())))
-                        .collect()
-                })
-                .unwrap_or_default();
-        let tree = gix::objs::TreeRef::from_bytes(&raw, HASH_KIND)
-            .map_err(|e| Fail::new(Outcome::Refused, format!("bad tree {id}: {e}")))?;
-        for entry in &tree.entries {
-            let prior = old_entries.get(entry.filename);
-            let oid = entry.oid.to_owned();
-            if prior.is_some_and(|(_, o)| *o == oid) {
-                continue;
-            }
-            if entry.mode.is_tree() {
-                let old_tree = prior.filter(|(m, _)| m.is_tree()).map(|(_, o)| *o);
-                self.tree(oid, old_tree)?;
-            } else if !entry.mode.is_commit() && self.seen.insert(oid) {
+        for change in changed(&id, &raw, old_raw.as_deref())? {
+            let oid = change.id;
+            if change.mode.is_tree() {
+                self.tree(oid, change.old_tree)?;
+            } else if !change.mode.is_commit() && self.seen.insert(oid) {
                 if self.planning {
                     self.blobs.push(oid);
                     continue;
@@ -514,5 +656,16 @@ mod tests {
         assert!(f.get(&id(2)).is_none(), "a read past the bound was kept");
         assert_eq!(f.get(&id(3)).map(Vec::len), Some(4));
         assert_eq!(f.bytes, 10);
+    }
+
+    #[test]
+    fn an_object_that_the_transport_repo_cannot_read_is_not_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = gix::ObjectId::from_bytes_or_panic(&[0xab; 20]);
+        let odb = gix::odb::at(dir.path().to_owned(), HASH_KIND).unwrap();
+        assert!(absent(&odb, &id));
+        std::fs::create_dir(dir.path().join("ab")).unwrap();
+        std::fs::write(dir.path().join("ab").join("ab".repeat(19)), "damaged").unwrap();
+        assert!(!absent(&odb, &id));
     }
 }

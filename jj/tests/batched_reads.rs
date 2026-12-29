@@ -253,7 +253,7 @@ fn a_checkout_reads_the_blobs_of_a_window_in_batches() {
 
 /// Catches a checkout that reads the blobs that a batch leaves out, for their size, one after
 /// another: each costs a round trip, and a tree of source files has many. The daemon holds each of
-/// these reads until four are in flight, and gives up after a second.
+/// these reads until four are in flight, and gives up after ten seconds.
 #[test]
 fn a_checkout_reads_the_blobs_over_the_batch_limit_in_parallel() {
     common::ensure_context();

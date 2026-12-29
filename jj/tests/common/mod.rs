@@ -57,6 +57,8 @@ pub struct State {
     pub sinces: Vec<Option<String>>,
     /// The `opheads` reads that accepted a cached answer.
     pub cached_reads: u64,
+    /// The next `get` of this sha fails with this code.
+    pub fail_get_once: Option<(String, &'static str)>,
     /// The sha of each `get`, in order.
     pub gets: Vec<String>,
     pub workspace: String,
@@ -172,7 +174,8 @@ pub struct State {
     pub read_delay_ms: u64,
     /// When not empty, only a read whose request names one of these is delayed.
     pub delay_only: Vec<String>,
-    /// A `get` that `delay_only` allows waits up to a second until this many are in flight.
+    /// A `get` that `delay_only` allows waits until this many were in flight at once, and gives up
+    /// after ten seconds.
     pub hold_gets: usize,
     pub gets_held: usize,
     pub reads_inflight: HashMap<String, usize>,
@@ -370,6 +373,9 @@ fn has(st: &State, rq: &Value) -> Answer {
 fn get_object(st: &mut State, rq: &Value) -> Answer {
     let sha = rq["sha"].as_str().filter(|s| is_sha(s));
     st.gets.extend(sha.map(str::to_owned));
+    if let Some((_, code)) = st.fail_get_once.take_if(|(id, _)| Some(id.as_str()) == sha) {
+        return Err((code, "the daemon is set to fail".to_owned()));
+    }
     let (k, d) = st
         .objects
         .get(sha.ok_or_else(|| invalid("bad sha"))?)
@@ -1025,8 +1031,8 @@ fn hold_get<'a>(state: &'a Mutex<State>, mut st: MutexGuard<'a, State>) -> Mutex
     let held = st.gets_held;
     let peak = st.reads_peak.entry("get".into()).or_default();
     *peak = (*peak).max(held);
-    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while st.gets_held < st.hold_gets && std::time::Instant::now() < give_up {
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while st.reads_peak["get"] < st.hold_gets && std::time::Instant::now() < give_up {
         drop(st);
         std::thread::yield_now();
         st = state.lock().unwrap();
