@@ -22,15 +22,16 @@ func TestALargeBlobStreamsInAndOutAndMaintenanceMergesOnlyItsIndex(t *testing.T)
 	ctx := t.Context()
 	w.push(3)
 	big := [][]byte{bytes.Repeat([]byte("large "), gitpack.MaxObjectBytes/6+1), bytes.Repeat([]byte("other "), gitpack.MaxObjectBytes/6+1)}
-	put := func(b []byte, body []byte) error {
-		return w.svc.PutBlob(ctx, repo, gitpack.Hash(gitpack.Blob, b), int64(len(b)), bytes.NewReader(body))
+	names := []gitpack.SHA{gitpack.Hash(gitpack.Blob, big[0]), gitpack.Hash(gitpack.Blob, big[1])}
+	put := func(i int, body []byte) error {
+		return w.svc.PutBlob(ctx, repo, names[i], int64(len(body)), bytes.NewReader(body))
 	}
-	if err := put(big[0], append([]byte("x"), big[0][1:]...)); !errors.Is(err, store.ErrInvalid) {
+	if err := put(0, append([]byte("x"), big[0][1:]...)); !errors.Is(err, store.ErrInvalid) {
 		t.Fatalf("put of other bytes: %v, want ErrInvalid", err)
 	}
 	before := w.layers()
-	for _, b := range [][]byte{big[0], big[0], big[1]} {
-		if err := put(b, b); err != nil {
+	for _, i := range []int{0, 0, 1} {
+		if err := put(i, big[i]); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -40,11 +41,11 @@ func TestALargeBlobStreamsInAndOutAndMaintenanceMergesOnlyItsIndex(t *testing.T)
 	if err := w.svc.Maintain(ctx, repo); err != nil {
 		t.Fatal(err)
 	}
-	if err := put(big[0], big[0]); err != nil || w.layers() != before+1 {
+	if err := put(0, big[0]); err != nil || w.layers() != before+1 {
 		t.Errorf("a put of a blob of a merged layer: %v, %d layers, want %d", err, w.layers(), before+1)
 	}
-	for _, b := range big {
-		size, rc, err := w.cold().OpenBlob(ctx, repo, gitpack.Hash(gitpack.Blob, b), nil)
+	for i, b := range big {
+		size, rc, err := w.cold().OpenBlob(ctx, repo, names[i], nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -53,11 +54,10 @@ func TestALargeBlobStreamsInAndOutAndMaintenanceMergesOnlyItsIndex(t *testing.T)
 			t.Errorf("stream: %v, size %d, equal %v", err, size, same)
 		}
 	}
-	if _, _, err := w.svc.Get(ctx, repo, gitpack.Hash(gitpack.Blob, big[0])); !errors.Is(err, store.ErrTooLarge) {
+	if _, _, err := w.svc.Get(ctx, repo, names[0]); !errors.Is(err, store.ErrTooLarge) {
 		t.Errorf("get of a large blob: %v, want ErrTooLarge", err)
 	}
-	name := gitpack.Hash(gitpack.Blob, big[0])
-	root := gitpack.Object{Type: gitpack.Tree, Data: append([]byte("100644 big.bin\x00"), name[:]...)}
+	root := gitpack.Object{Type: gitpack.Tree, Data: append([]byte("100644 big.bin\x00"), names[0][:]...)}
 	rootSHA, _ := w.svc.PutObjects(ctx, repo, []gitpack.Object{root})
 	trees, err := w.cold().TreeBulk(ctx, repo, rootSHA[0], 100, func(int64) error { return nil })
 	if err != nil || len(trees) != 1 || trees[0].Entries[0].Size != int64(len(big[0])) {

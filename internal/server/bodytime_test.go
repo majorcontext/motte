@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/store"
 	"go.majorcontext.com/motte/internal/testhook"
 	"go.majorcontext.com/motte/testserver"
 )
@@ -17,10 +19,16 @@ func TestARequestEndsWhenItsBodyDoesNotArrive(t *testing.T) {
 	t.Parallel()
 	ts := testserver.Start(t, testserver.WithLimits(testserver.Limits{BodyTimeout: 20 * time.Millisecond}))
 	e := &env{Server: ts, Stack: testhook.Of(ts), t: t, url: ts.URL, cp: ts.Operator, node: ts.Node}
-	var o objSet
-	c1 := o.commit(map[string]string{"a": "1"}, "", "c1")
-	o.upload(t, e, repoText)
-	if _, err := e.Client(e.MergeGrant(t, repoText)).SwapRef(t.Context(), "main", 0, c1); err != nil {
+	// The repository is written below the server, whose limit would hold for a request of the setup too.
+	repo, err := store.ParseRepo(repoText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := store.New(e.Bucket, e.Meta).PutObjects(t.Context(), repo, []gitpack.Object{{Type: gitpack.Blob}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Meta.MergeRef(t.Context(), repoText, "main", 0, names[0].String()); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {

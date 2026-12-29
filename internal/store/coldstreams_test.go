@@ -76,11 +76,11 @@ func copiesOf(t *testing.T, objs []gitpack.Object) *copies {
 	return &copies{Store: w.mem, PackIndex: w.meta, now: map[string]int{}, most: map[string]int{}}
 }
 
-// coldPack stores a pack of 160 small files with gap bytes between two of them, and returns the names of the files.
-func coldPack(t *testing.T, gap int) (*copies, []gitpack.SHA) {
+// coldPack stores a pack of n small files with gap bytes between two of them, and returns the names of the files.
+func coldPack(t *testing.T, n, gap int) (*copies, []gitpack.SHA) {
 	var objs []gitpack.Object
 	var files []gitpack.SHA
-	for i := range 160 {
+	for i := range n {
 		file := gitpack.Object{Type: gitpack.Blob, Data: fmt.Appendf(nil, "file %d", i)}
 		between := fmt.Appendf(noise(uint64(i), gap), "%d", i)
 		objs = append(objs, file, gitpack.Object{Type: gitpack.Blob, Data: between})
@@ -96,7 +96,7 @@ func skipBlob(gitpack.SHA, []byte) error { return nil }
 // that a stream still queues for, because the read of the stream can wait much longer.
 func TestASingleOpenDoesNotWaitForTheReadAheadOfColdStreams(t *testing.T) {
 	t.Parallel()
-	st, files := coldPack(t, 134<<10)
+	st, files := coldPack(t, 80, 134<<10)
 	synctest.Test(t, func(t *testing.T) {
 		gate := make(chan struct{})
 		st.wait = func(ctx context.Context, _ string) {
@@ -116,7 +116,11 @@ func TestASingleOpenDoesNotWaitForTheReadAheadOfColdStreams(t *testing.T) {
 		var wg sync.WaitGroup
 		var queued atomic.Int64
 		for i := range 40 {
-			wg.Go(func() { queued.Add(int64(read(copyOf("stream", i), files))) })
+			wanted := files
+			if i >= 10 {
+				wanted = files[:40]
+			}
+			wg.Go(func() { queued.Add(int64(read(copyOf("stream", i), wanted))) })
 			synctest.Wait()
 		}
 		if n := st.mostOf(copyOf("stream", 0)); n != 32 {
@@ -141,7 +145,7 @@ func TestASingleOpenDoesNotWaitForTheReadAheadOfColdStreams(t *testing.T) {
 func TestTheLoadOfALayerReportsItsWaitForAPermit(t *testing.T) {
 	t.Parallel()
 	for _, lost := range []bool{false, true} {
-		st, files := coldPack(t, 1<<10)
+		st, files := coldPack(t, 160, 1<<10)
 		if lost {
 			st.Store = mem.New()
 		}

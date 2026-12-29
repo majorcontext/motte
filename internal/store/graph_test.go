@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -87,18 +88,26 @@ func TestAnImportGraphLeavesOutAPackWhoseParentsPassTheOverflowListThatTheWriter
 	t.Parallel()
 	svc := New(nil, nil)
 	g := importGraph{max: midx.MaxGraphCommits}
-	n := midx.MaxGraphOverflow/40 + 1
+	// Commits of 41 parents fill the list except for a rest, and commits of three parents fill the rest.
+	const wide, narrow = 20 * 40, 20 * 2
+	many := midx.MaxGraphOverflow / wide
+	n := many + midx.MaxGraphOverflow%wide/narrow + 1
+	link := fmt.Sprintf("parent %s\n", gitpack.SHA{2})
 	for i := range n {
-		data := fmt.Appendf(nil, "tree %s\nparent %s\nparent %s\nparent %s\ncommitter a <a@b> %d +0000\n\n", gitpack.SHA{1}, gitpack.SHA{2}, gitpack.SHA{3}, gitpack.SHA{4}, i)
+		links := strings.Repeat(link, 41)
+		if i >= many {
+			links = strings.Repeat(link, 3)
+		}
+		data := fmt.Appendf(nil, "tree %s\n%scommitter a <a@b> %d +0000\n\n", gitpack.SHA{1}, links, i)
 		if i == n-1 {
 			if _, err := midx.BuildGraph(g.commits); err != nil {
-				t.Fatalf("the writer refused %d commits of three parents that the import kept: %v", n-1, err)
+				t.Fatalf("the writer refused %d commits that the import kept: %v", n-1, err)
 			}
 		}
 		g.add(gitpack.Hash(gitpack.Commit, data), gitpack.Commit, data)
 	}
 	if got := svc.importGraphOf(t.Context(), Repo{}, &g); got != nil || svc.NativeStats().GraphCapGaps != int64(n) {
-		t.Errorf("%d commits of three parents gave a graph of %d and %d gaps, want none and %d gaps", n, len(got), svc.NativeStats().GraphCapGaps, n)
+		t.Errorf("%d commits gave a graph of %d and %d gaps, want none and %d gaps", n, len(got), svc.NativeStats().GraphCapGaps, n)
 	}
 }
 
