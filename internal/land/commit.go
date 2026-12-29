@@ -30,6 +30,7 @@ type Commit struct {
 	Committer string
 	extra     []header
 	Message   []byte
+	conflict  bool
 	size      int
 }
 
@@ -49,7 +50,7 @@ func ParseCommit(data []byte) (Commit, error) {
 	if !found {
 		head = bytes.TrimSuffix(data, []byte("\n"))
 	}
-	c := Commit{Message: msg}
+	c := Commit{Message: msg, conflict: gitpack.HasConflict(data)}
 	var haveTree, haveAuthor, haveCommitter bool
 	text := string(head)
 	headerAt := 0

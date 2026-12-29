@@ -346,10 +346,67 @@ func (b *Batch) land(ctx context.Context, base, head gitpack.SHA, when time.Time
 		}
 		return Landed{Old: head, New: head, Noop: true}, stale(expect, tip.Tree)
 	}
-	if i := b.tipIndex(base, chain); i >= 0 {
+	held := slices.IndexFunc(chain, func(l link) bool { return l.sha == b.tip })
+	for _, l := range chain[held+1:] {
+		if l.c.conflict {
+			return Landed{}, conflicted(l.sha)
+		}
+	}
+	if b.tip == base || held >= 0 {
 		return b.fastForward(ctx, head, baseCommit, chain, expect)
 	}
 	return b.rebase(ctx, base, baseCommit, chain, when, expect)
+}
+
+func conflicted(sha gitpack.SHA) error {
+	return Invalid("commit " + sha.String() + " has a conflict that is not resolved")
+}
+
+// Check refuses commits that a ref takes without a land, by the rules of a land for a conflict that is not resolved
+// and, with RefuseNames, for names. Each commit of chain has the one before it as its only parent, and the first one has
+// base. One call has the limits of one land.
+func (b *Batch) Check(ctx context.Context, base gitpack.SHA, chain []gitpack.SHA) error {
+	b.steps = 0
+	b.checkNames = b.refuseNames
+	defer func() { b.checkNames = false }()
+	var before gitpack.SHA
+	if b.checkNames {
+		var err error
+		if before, err = b.checked(ctx, base, false); err != nil {
+			return err
+		}
+	}
+	for _, sha := range chain {
+		tree, err := b.checked(ctx, sha, true)
+		if err != nil {
+			return err
+		}
+		if b.checkNames {
+			if err := b.diff(ctx, before, tree, "", func(Change) error { return nil }); err != nil {
+				return err
+			}
+		}
+		before = tree
+	}
+	return nil
+}
+
+// checked returns the tree of a commit that the batch does not keep.
+func (b *Batch) checked(ctx context.Context, sha gitpack.SHA, refuse bool) (gitpack.SHA, error) {
+	kept := b.loaded
+	t, data, err := b.get(ctx, sha)
+	b.loaded = kept
+	if err != nil {
+		return gitpack.SHA{}, fmt.Errorf("commit %s: %w", sha, err)
+	}
+	tree, _, _, ok := gitpack.CommitHead(data)
+	if t != gitpack.Commit || !ok {
+		return gitpack.SHA{}, Invalid(sha.String() + " is not a commit")
+	}
+	if refuse && gitpack.HasConflict(data) {
+		return gitpack.SHA{}, conflicted(sha)
+	}
+	return tree, nil
 }
 
 func stale(expect *gitpack.SHA, tree gitpack.SHA) error {
@@ -357,13 +414,6 @@ func stale(expect *gitpack.SHA, tree gitpack.SHA) error {
 		return &StaleError{Tree: tree}
 	}
 	return nil
-}
-
-func (b *Batch) tipIndex(base gitpack.SHA, chain []link) int {
-	if b.tip == base {
-		return 0
-	}
-	return slices.IndexFunc(chain, func(l link) bool { return l.sha == b.tip })
 }
 
 func (b *Batch) fastForward(ctx context.Context, head gitpack.SHA, baseCommit Commit, chain []link, expect *gitpack.SHA) (Landed, error) {

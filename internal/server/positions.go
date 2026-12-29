@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.majorcontext.com/motte/internal/gitpack"
+	"go.majorcontext.com/motte/internal/land"
 	"go.majorcontext.com/motte/internal/refname"
 	"go.majorcontext.com/motte/internal/store"
 	"go.majorcontext.com/motte/internal/typeid"
@@ -16,6 +17,8 @@ import (
 const (
 	// maxRefRange is the most new commits that one write of a numbered ref numbers.
 	maxRefRange = 100000
+	// checkPage is how many commits a check of new commits reads ahead.
+	checkPage = 256
 	// stagedRetention is the age of a staged row that the prune pass removes.
 	stagedRetention = 24 * time.Hour
 )
@@ -141,14 +144,21 @@ func (s *Server) numberWrite(ctx context.Context, c call, w refWrite) (meta.Numb
 			return meta.Numbering{}, err
 		}
 		branch, err := s.branchOf(ctx, repo, w.Name, next)
+		if err == nil && branch == nil {
+			err = s.checkFirst(ctx, c, next)
+		}
 		return meta.Numbering{Branch: branch}, err
 	}
 	cur, err := s.index.Ref(ctx, repo, w.Name)
-	if errors.Is(err, meta.ErrNotFound) || err == nil && (w.ByCommit && cur.Commit != w.Old || !w.ByCommit && cur.Generation != w.Expect) {
-		return meta.Numbering{}, nil
+	if errors.Is(err, meta.ErrNotFound) {
+		return meta.Numbering{}, s.homeBefore(ctx, repo, &meta.RefConflict{})
 	}
 	if err != nil {
 		return meta.Numbering{}, err
+	}
+	// The swap does not decide this: another write can move the ref to the expected value first, and no check saw it.
+	if w.ByCommit && cur.Commit != w.Old || !w.ByCommit && cur.Generation != w.Expect {
+		return meta.Numbering{}, s.homeBefore(ctx, repo, &meta.RefConflict{Current: &cur})
 	}
 	old, err := gitpack.ParseSHA(cur.Commit)
 	if err != nil {
@@ -166,6 +176,9 @@ func (s *Server) numberWrite(ctx context.Context, c call, w refWrite) (meta.Numb
 	if err != nil {
 		return meta.Numbering{}, missing(err)
 	}
+	if err := s.checkChain(ctx, rd, old, chain, s.lands.RefuseNames); err != nil {
+		return meta.Numbering{}, missing(err)
+	}
 	after, first, fresh, err := s.numberingStart(ctx, rd, repo, w.Name, old)
 	if err != nil || first == 0 {
 		return meta.Numbering{}, missing(err)
@@ -175,6 +188,41 @@ func (s *Server) numberWrite(ctx context.Context, c call, w refWrite) (meta.Numb
 		shas = append([]string{old.String()}, shas...)
 	}
 	return s.numbering(ctx, repo, w.Name, after, shas)
+}
+
+// checkChain refuses new commits of a numbered ref that a land would refuse for what they hold (see land.Batch.Check). It
+// takes its memory from the budget of lands, because a git push holds memory of requests here.
+func (s *Server) checkChain(ctx context.Context, rd *store.Reader, base gitpack.SHA, chain []gitpack.SHA, names bool) error {
+	res := &reservation{take: func(n int64) (func(), error) { return s.objects.ReserveLand(ctx, n) }}
+	defer res.drop()
+	if err := res.growLand(0); err != nil {
+		return err
+	}
+	batch := land.NewBatch(landSource{rd}, res.growLand, base, nil, land.Options{RefuseNames: names})
+	for part := range slices.Chunk(chain, checkPage) {
+		rd.Prefetch(ctx, part)
+		if err := batch.Check(ctx, base, part); errors.Is(err, land.ErrTooLarge) {
+			return errRangeTooLarge
+		} else if err != nil {
+			return err
+		}
+		base = part[len(part)-1]
+	}
+	return nil
+}
+
+// checkFirst checks the tip of a new numbered ref for a conflict. The commits below it are not checked: they are the
+// history that the repository had before the ref.
+func (s *Server) checkFirst(ctx context.Context, c call, tip string) error {
+	sha, err := gitpack.ParseSHA(tip)
+	if err != nil {
+		return err
+	}
+	rd, err := s.objects.Reader(ctx, c.repo)
+	if err != nil {
+		return err
+	}
+	return missing(s.checkChain(ctx, rd, gitpack.SHA{}, []gitpack.SHA{sha}, false))
 }
 
 // branchOf finds the numbered ref, other than name, whose rows hold the commit, the smallest name first. It returns nil

@@ -30,8 +30,12 @@ type reply struct {
 }
 
 var (
-	sharedSQLiteBackend   = servertest.Share(servertest.SQLite)
-	sharedPostgresBackend = servertest.Share(servertest.Postgres)
+	sharedSQLiteBackend = servertest.Share(func(t testing.TB) *testserver.Server {
+		return testserver.Start(t, testserver.WithLandNames())
+	})
+	sharedPostgresBackend = servertest.Share(func(t testing.TB) *testserver.Server {
+		return testserver.Start(t, testserver.WithPostgres(""), testserver.WithLandNames())
+	})
 )
 
 func envOf(t *testing.T, ts *testserver.Server) *env {

@@ -2,11 +2,13 @@ package gitinterop
 
 import (
 	"context"
-	"go.majorcontext.com/motte/internal/server/servertest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"go.majorcontext.com/motte/grant"
+	"go.majorcontext.com/motte/internal/server/servertest"
 )
 
 func TestGitPushMovesOnlyTheRefsOfAMergeGrantThatNamesRefs(t *testing.T) {
@@ -106,6 +108,16 @@ func TestGitPushToANumberedRefRefusesARewriteAndAMerge(t *testing.T) {
 	g.Commit(w, "b.txt", "b")
 	if out := g.Git(w, false, "push", "--force", merge, "HEAD:refs/heads/main"); !strings.Contains(out, "non-fast-forward") {
 		t.Errorf("a rewrite of a numbered ref: %q, want a per-ref refusal that says non-fast-forward", out)
+	}
+	tree, _, _ := strings.Cut(g.Git(w, true, "cat-file", "commit", pushed), "\n")
+	raw := tree + "\nparent " + pushed + "\nauthor a <a@example.com> 1 +0000\ncommitter a <a@example.com> 1 +0000\njj:trees " +
+		strings.Repeat("1", 40) + " " + strings.Repeat("2", 40) + " " + strings.Repeat("3", 40) + "\n\nopen\n"
+	if err := os.WriteFile(filepath.Join(w, "raw"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	open := g.Git(w, true, "hash-object", "-t", "commit", "-w", "raw")
+	if out := g.Git(w, false, "push", merge, open+":refs/heads/main"); !strings.Contains(out, "has a conflict that is not resolved") {
+		t.Errorf("a commit with a conflict on a numbered ref: %q, want a per-ref refusal that says so", out)
 	}
 	g.Git(w, true, "merge", "-q", "--no-ff", "-m", "m", pushed)
 	if out := g.Git(w, false, "push", merge, "HEAD:refs/heads/main"); !strings.Contains(out, "non-fast-forward") {

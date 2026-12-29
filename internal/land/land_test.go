@@ -520,6 +520,48 @@ func TestALandCountsWhatTheReadsOfDeltasHold(t *testing.T) {
 	}
 }
 
+func TestALandRefusesANewCommitWithAConflict(t *testing.T) {
+	t.Parallel()
+	m := mem{}
+	header := "jj:trees " + strings.Repeat("1", 40) + " " + strings.Repeat("2", 40) + " " + strings.Repeat("3", 40) + "\n"
+	base := m.commit(gitpack.SHA{}, m.tree(map[string]string{"a": "0"}), "")
+	open := m.commit(base, m.tree(map[string]string{"a": "1"}), header)
+	head := m.commit(open, m.tree(map[string]string{"a": "2"}), "")
+	other := m.commit(base, m.tree(map[string]string{"a": "0", "b": "0"}), "")
+	for name, c := range map[string]struct {
+		tip gitpack.SHA
+		ok  bool
+	}{"a fast-forward": {base, false}, "a rebase": {other, false}, "a ref that has the commit": {open, true}} {
+		_, err := m.batch(c.tip).Land(context.Background(), base, head, time.Unix(1, 0))
+		var bad Invalid
+		if c.ok && err != nil || !c.ok && (!errors.As(err, &bad) || !strings.Contains(err.Error(), open.String())) {
+			t.Errorf("%s: err = %v, want a refusal %v that names %s", name, err, !c.ok, open)
+		}
+	}
+}
+
+func TestACheckInPartsKeepsNoMoreTreesThanOneCheck(t *testing.T) {
+	t.Parallel()
+	m, files := mem{}, map[string]string{}
+	for i := range 250 {
+		files[fmt.Sprintf("%s%04d", strings.Repeat("n", 4000), i)] = "0"
+	}
+	base := m.commit(gitpack.SHA{}, m.tree(files), "")
+	b := m.batchWith(base, Options{RefuseNames: true})
+	head := base
+	for i := range 24 {
+		files["a"] = fmt.Sprint(i)
+		next := m.commit(head, m.tree(files), "")
+		if err := b.Check(t.Context(), head, []gitpack.SHA{next}); err != nil {
+			t.Fatal(err)
+		}
+		head = next
+	}
+	if b.loaded > maxTreeCache {
+		t.Errorf("the trees of 24 parts hold %d bytes, want at most %d", b.loaded, maxTreeCache)
+	}
+}
+
 // rawEntry is one entry of a tree, of "mode name" and a SHA.
 func rawEntry(text string, sha gitpack.SHA) []byte { return append([]byte(text+"\x00"), sha[:]...) }
 

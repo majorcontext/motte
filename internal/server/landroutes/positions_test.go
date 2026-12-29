@@ -108,6 +108,83 @@ func TestNumberedRefRefusesMergesNonFastForwardsAndDeletes(t *testing.T) {
 	})
 }
 
+func TestAProtectedRefTakesNoNewCommitThatALandRefuses(t *testing.T) {
+	eachSharedBackend(t, func(t *testing.T, l *landEnv) {
+		ctx := context.Background()
+		one, two, three := strings.Repeat("1", 40), strings.Repeat("2", 40), strings.Repeat("3", 40)
+		var o objSet
+		open := o.commit(map[string]string{"a": "1"}, "jj:trees "+one+" "+two+" "+three+"\n", "open", l.root)
+		above := o.commit(map[string]string{"a": "2"}, "", "above", open)
+		name := o.commit(map[string]string{"n/.git/config": "1"}, "", "name", l.root)
+		kept := o.commit(map[string]string{"n/.git/config": "1", "a": "1"}, "", "kept", name)
+		first := o.commit(map[string]string{"a": "1"}, "jj:trees "+one+" "+two+" "+three+"\n", "first")
+		second := o.commit(map[string]string{"a": "2"}, "", "second", first)
+		o.upload(t, l.env, l.repo)
+		for ref, c := range map[string]string{"free": above, "old": open, "names": name, "first": first} {
+			if _, err := l.merge.SwapRef(ctx, ref, 0, c); err != nil {
+				t.Fatalf("a ref that is not protected at %s: %v", c, err)
+			}
+		}
+		l.numbered(t, "main", "old", "names", "first", "release/*")
+		gen := l.tip("main").Generation
+		for _, c := range []string{open, above, name} {
+			_, err := l.merge.SwapRef(ctx, "main", gen, c)
+			refuses(t, err, client.ErrObjectInvalid, 400)
+		}
+		_, err := l.merge.SwapRef(ctx, "release/1", 0, open)
+		refuses(t, err, client.ErrObjectInvalid, 400)
+		for ref, c := range map[string]string{"old": above, "names": kept, "first": second} {
+			if _, err := l.merge.SwapRef(ctx, ref, l.tip(ref).Generation, c); err != nil {
+				t.Errorf("a protected ref whose tip has the old entry moves on: %v", err)
+			}
+		}
+		if _, err := l.merge.SwapRef(ctx, "release/2", 0, first); err != nil {
+			t.Errorf("a new protected ref at a commit that another one has: %v", err)
+		}
+		if got := l.tip("main"); got.Commit != l.root {
+			t.Errorf("main = %+v, want it unmoved", got)
+		}
+	})
+}
+
+// movingMeta runs moved after the next read of a ref.
+type movingMeta struct {
+	meta.Store
+	moved atomic.Pointer[func()]
+}
+
+func (m *movingMeta) Ref(ctx context.Context, repo, name string) (meta.Ref, error) {
+	ref, err := m.Store.Ref(ctx, repo, name)
+	if f := m.moved.Swap(nil); f != nil {
+		(*f)()
+	}
+	return ref, err
+}
+
+func TestAWriteOfAProtectedRefHoldsForTheRefThatItRead(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := &movingMeta{}
+	l := newLandEnv(t, envOf(t, testserver.Start(t, testserver.WithMetaWrap(func(s meta.Store) meta.Store { m.Store = s; return m }))))
+	var o objSet
+	next := o.commit(map[string]string{"a": "1"}, "", "next", l.root)
+	open := o.commit(map[string]string{"a": "2"}, "jj:trees "+next+" "+next+" "+next+"\n", "open", next)
+	o.upload(t, l.env, l.repo)
+	l.numbered(t, "main")
+	move := func() {
+		if _, err := l.merge.SwapRef(ctx, "main", l.tip("main").Generation, next); err != nil {
+			t.Error(err)
+		}
+	}
+	after := l.tip("main").Generation + 1
+	m.moved.Store(&move)
+	_, err := l.merge.SwapRef(ctx, "main", after, open)
+	refuses(t, err, client.ErrGenerationConflict, 409)
+	if got := l.tip("main"); got.Commit != next || got.Generation != after {
+		t.Errorf("main = %+v, want %s at generation %d", got, next, after)
+	}
+}
+
 func TestRefCreatedAtANumberedCommitRecordsItsBranchPoint(t *testing.T) {
 	eachRunBackend(t, func(t *testing.T, l *landEnv) {
 		var o objSet

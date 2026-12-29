@@ -33,7 +33,7 @@ type LandsConfig struct {
 	Timeout time.Duration
 	// MaxBatch is the most lands that one ref move holds. Default 256.
 	MaxBatch int
-	// RefuseNames refuses a land that adds or changes an entry with a refused name (gitpack.RefusedName).
+	// RefuseNames refuses a land, and a move of a protected ref, that adds or changes an entry with a refused name (gitpack.RefusedName).
 	RefuseNames bool
 }
 

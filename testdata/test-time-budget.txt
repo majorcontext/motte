@@ -121,7 +121,7 @@ count internal/server processes 16
 # Most start one server on SQLite and one on PostgreSQL. Fifteen share one server of each backend, each in a repository of its own.
 # The split adds one shared server of each backend (2 servers, 1 schema), which the tests that stay in internal/server share too, and the process of a PostgreSQL cluster.
 # The tests of lost claims and of leaders that stop run on both backends, and the second one starts four replicas on each: 12 servers, 2 schemas.
-count internal/server/landroutes servers 64
+count internal/server/landroutes servers 65
 count internal/server/landroutes schemas 28
 count internal/server/landroutes processes 1
 # The git interop tests have a package of their own, with the counts that they had in internal/server and one more process for its PostgreSQL cluster.
@@ -129,7 +129,8 @@ count internal/server/landroutes processes 1
 count internal/server/gitinterop servers 25
 count internal/server/gitinterop schemas 11
 # The push policy test runs three more git pushes: the create, the move and the delete of a fixed ref.
-count internal/server/gitinterop processes 218
+# The push of a commit with a conflict runs git 3 times.
+count internal/server/gitinterop processes 221
 # The history routes tests have a package of their own, so that the history work and its budget do not weigh on internal/server.
 # The history routes contract runs five cases on a server of their own and seven cases on one shared server for each of four backends (SQLite, PostgreSQL, the fake D1 proxy, memory), each case with its own repository; the scope, additive and bounds cases start extra servers (a cold replica, a service with the routes off, a second server for a cancelled request); the person routes test and the spec test turn the routes on: 39 servers.
 count internal/server/historyroutes servers 39

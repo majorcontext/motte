@@ -15,6 +15,7 @@ import (
 	"go.majorcontext.com/motte/internal/access"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/gitproto"
+	"go.majorcontext.com/motte/internal/land"
 	"go.majorcontext.com/motte/internal/meta/smallstore"
 	"go.majorcontext.com/motte/internal/store"
 	"go.majorcontext.com/motte/meta"
@@ -37,6 +38,7 @@ func (s *Server) writeError(w http.ResponseWriter, code api.Code, msg string, de
 
 func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	var refConflict *meta.RefConflict
+	var barred land.Invalid
 	var opConflict *meta.OpHeadsConflict
 	var markConflict *meta.HistoryMarkConflict
 	var badRequest gitproto.RequestError
@@ -149,7 +151,9 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, errMissingObject):
 		s.writeError(w, api.CodeNotFound, "an object of the range is missing: the repository does not store the new commits", nil)
 	case errors.Is(err, errRangeTooLarge):
-		s.writeError(w, api.CodeRangeTooLarge, "the write numbers more commits than one ref write can", nil)
+		s.writeError(w, api.CodeRangeTooLarge, "the write adds more commits or changes than one ref write can", nil)
+	case errors.As(err, &barred):
+		s.writeError(w, api.CodeObjectInvalid, string(barred), nil)
 	case errors.Is(err, errMarkBehind):
 		s.writeError(w, api.CodeNotFastForward, "the history mark moves only to a commit that the store proves to descend from it", nil)
 	case errors.Is(err, errUpstreamBehind):

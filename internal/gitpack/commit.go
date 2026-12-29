@@ -59,3 +59,20 @@ func CommitInOrder(data []byte) bool {
 	}
 	return true
 }
+
+// HasConflict reports whether the header of a commit has a jj:trees line. jj writes one for a commit with a conflict that
+// is not resolved, and takes the content of the commit from there. Its tree line then names a tree made for git, which
+// holds each side and each base of the conflict as a directory.
+func HasConflict(data []byte) bool {
+	for len(data) > 0 {
+		var line []byte
+		line, data, _ = bytes.Cut(data, []byte("\n"))
+		if len(line) == 0 {
+			return false
+		}
+		if key, _, _ := bytes.Cut(line, []byte(" ")); string(key) == "jj:trees" {
+			return true
+		}
+	}
+	return false
+}

@@ -15,6 +15,7 @@ import (
 	"go.majorcontext.com/motte/internal/access"
 	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/gitproto"
+	"go.majorcontext.com/motte/internal/land"
 	"go.majorcontext.com/motte/internal/repos"
 	"go.majorcontext.com/motte/internal/store"
 	"go.majorcontext.com/motte/meta"
@@ -508,6 +509,7 @@ func (s *Server) applyCommand(ctx context.Context, c call, cmd gitproto.Command,
 		}
 	}
 	var conflict *meta.RefConflict
+	var refused land.Invalid
 	err := s.updateRef(ctx, c, name, cmd.Old, cmd.New)
 	switch {
 	case errors.As(err, &conflict):
@@ -520,6 +522,8 @@ func (s *Server) applyCommand(ctx context.Context, c call, cmd gitproto.Command,
 		return movingMessage, nil
 	case errors.Is(err, errMissingObject):
 		return "missing necessary objects", nil
+	case errors.As(err, &refused):
+		return string(refused), nil
 	case errors.Is(err, errRangeTooLarge):
 		return "range too large", nil
 	case errors.Is(err, errNotFastForward):
