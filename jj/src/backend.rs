@@ -698,6 +698,9 @@ impl NativeBackend {
 
     fn commit_from_data(&self, id: &CommitId, data: &[u8]) -> BackendResult<Commit> {
         let mut commit = self.commit_from_git(id, data)?;
+        if !commit.root_tree.is_resolved() {
+            self.check_tree_conflict(id, data, &mut commit)?;
+        }
         if commit.parents.is_empty() {
             commit.parents.push(self.root_commit_id.clone());
         }
@@ -959,23 +962,42 @@ impl NativeBackend {
         })
     }
 
+    /// Git and every reader of the tree line see the tree that it names, so a commit whose header does not fit that tree is
+    /// read from the line, and the user is told.
+    fn check_tree_conflict(
+        &self,
+        id: &CommitId,
+        data: &[u8],
+        commit: &mut Commit,
+    ) -> BackendResult<()> {
+        let line = gix::objs::CommitRef::from_bytes(data, HASH_KIND)
+            .map_err(|e| to_read_err(e, "commit", id.hex()))?
+            .tree();
+        let line = TreeId::from_bytes(line.as_bytes());
+        let shown = tree_entries(&self.get_object(&line, Kind::Tree)?, &line)?;
+        if let Some(rest) = beside_conflict(&shown, &commit.root_tree) {
+            // The tree itself names the first side here, so a side that the store lacks is an error.
+            let first = commit.root_tree.first();
+            let side = tree_entries(&self.get_object(first, Kind::Tree)?, first)?;
+            if is_old_form(&rest)
+                || rest
+                    .into_iter()
+                    .eq(side.iter().filter(|e| !is_conflict_entry(e)))
+            {
+                return Ok(());
+            }
+        }
+        eprintln!(
+            "warning: commit {} has a jj:trees header that does not fit its tree; jj reads the tree, as git does",
+            id.hex()
+        );
+        commit.root_tree = Merge::resolved(line);
+        commit.conflict_labels = Merge::resolved(String::new());
+        Ok(())
+    }
+
     fn write_tree_conflict(&self, conflict: &Merge<TreeId>) -> BackendResult<gix::ObjectId> {
-        let mut entries = itertools::chain(
-            conflict
-                .removes()
-                .enumerate()
-                .map(|(i, tree_id)| (format!(".jjconflict-base-{i}"), tree_id)),
-            conflict
-                .adds()
-                .enumerate()
-                .map(|(i, tree_id)| (format!(".jjconflict-side-{i}"), tree_id)),
-        )
-        .map(|(name, tree_id)| gix::objs::tree::Entry {
-            mode: gix::object::tree::EntryKind::Tree.into(),
-            filename: name.into(),
-            oid: gix::ObjectId::from_bytes_or_panic(tree_id.as_bytes()),
-        })
-        .collect_vec();
+        let mut entries = conflict_dirs(conflict);
         let readme_id = self.put(Kind::Blob, CONFLICT_README.as_bytes(), "blob")?;
         entries.push(gix::objs::tree::Entry {
             mode: gix::object::tree::EntryKind::Blob.into(),
@@ -984,17 +1006,70 @@ impl NativeBackend {
         });
         let first_tree_id = conflict.first();
         let first = self.get_object(first_tree_id, Kind::Tree)?;
-        let first_tree = gix::objs::TreeRef::from_bytes(&first, HASH_KIND)
-            .map_err(|e| to_read_err(e, "tree", first_tree_id.hex()))?;
-        for entry in first_tree.entries.iter() {
-            if !entry.filename.starts_with(b".jjconflict")
-                && entry.filename != JJ_CONFLICT_README_FILE_NAME
-            {
-                entries.push((*entry).into());
-            }
-        }
+        entries.extend(
+            tree_entries(&first, first_tree_id)?
+                .into_iter()
+                .filter(|e| !is_conflict_entry(e)),
+        );
         entries.sort_unstable();
         self.write_tree_object(entries)
+    }
+}
+
+fn conflict_dirs(conflict: &Merge<TreeId>) -> Vec<gix::objs::tree::Entry> {
+    itertools::chain(
+        conflict
+            .removes()
+            .enumerate()
+            .map(|(i, tree_id)| (format!(".jjconflict-base-{i}"), tree_id)),
+        conflict
+            .adds()
+            .enumerate()
+            .map(|(i, tree_id)| (format!(".jjconflict-side-{i}"), tree_id)),
+    )
+    .map(|(name, tree_id)| gix::objs::tree::Entry {
+        mode: gix::object::tree::EntryKind::Tree.into(),
+        filename: name.into(),
+        oid: gix::ObjectId::from_bytes_or_panic(tree_id.as_bytes()),
+    })
+    .collect_vec()
+}
+
+fn is_conflict_entry(entry: &gix::objs::tree::Entry) -> bool {
+    entry.filename.starts_with(b".jjconflict") || entry.filename == JJ_CONFLICT_README_FILE_NAME
+}
+
+fn tree_entries(data: &[u8], id: &TreeId) -> BackendResult<Vec<gix::objs::tree::Entry>> {
+    let tree = gix::objs::TreeRef::from_bytes(data, HASH_KIND)
+        .map_err(|e| to_read_err(e, "tree", id.hex()))?;
+    Ok(tree.entries.iter().map(|e| (*e).into()).collect())
+}
+
+/// The entries of `shown`, the tree of a commit, beside those that jj writes for `conflict`, or nothing when it does not
+/// show exactly that conflict.
+fn beside_conflict<'a>(
+    shown: &'a [gix::objs::tree::Entry],
+    conflict: &Merge<TreeId>,
+) -> Option<Vec<&'a gix::objs::tree::Entry>> {
+    let (mut marks, rest): (Vec<_>, Vec<_>) = shown.iter().partition(|e| is_conflict_entry(e));
+    if let Some(at) = marks
+        .iter()
+        .position(|e| e.filename == JJ_CONFLICT_README_FILE_NAME && e.mode.is_blob())
+    {
+        marks.remove(at);
+    }
+    let mut dirs = conflict_dirs(conflict);
+    marks.sort_unstable();
+    dirs.sort_unstable();
+    marks.into_iter().eq(&dirs).then_some(rest)
+}
+
+/// Before 0.39 jj wrote nothing of the first side beside the directories of a conflict, and at first no `README` too.
+fn is_old_form(rest: &[&gix::objs::tree::Entry]) -> bool {
+    match rest {
+        [] => true,
+        [e] => e.filename == "README" && e.mode.is_blob(),
+        _ => false,
     }
 }
 

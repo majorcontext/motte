@@ -4,6 +4,7 @@
 //! sent changed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -17,9 +18,15 @@ use jj_lib::working_copy::{SnapshotError, SnapshotOptions, SnapshotStats};
 use super::cache::FileCache;
 use super::settled::Settled;
 use super::{Built, IgnoreCtx, Item, LockedVfsWorkingCopy, is_reserved, now_ns, snap_err};
+use crate::control_name::{control_root, left_out};
 use crate::ctl::{DirtyEntry, DirtyReply, TokenReply, token_settled};
 
 const MAX_ROOTS: usize = 256;
+
+/// Whether the snapshot leaves the tree as it is at a path of the dirty set.
+fn leaves_out(mount: &Path, entry: &DirtyEntry) -> bool {
+    is_reserved(&entry.path) || left_out(mount, &entry.path, entry.kind == "deleted")
+}
 
 fn removed_by_ancestor(items: &BTreeMap<String, Item>, path: &str) -> bool {
     path.match_indices('/').any(|(i, _)| {
@@ -71,6 +78,7 @@ impl LockedVfsWorkingCopy {
             .ok_or_else(|| snap_err("the daemon names no base tree", reply.base_tree.clone()))?;
         let base = MergedTree::resolved(self.store.clone(), base_id);
         let n_entries = reply.entries.len();
+        self.name_left_out(options, &reply.entries)?;
         let step = Instant::now();
         let items = self
             .overlay_items(&base, std::mem::take(&mut reply.entries))
@@ -90,11 +98,8 @@ impl LockedVfsWorkingCopy {
             .build_tree(options, &items, Some(&loaded), !full, start_ns)
             .await?;
         op.set("build_us", step.elapsed().as_micros() as i64);
-        for (key, us) in ["read_us", "put_us", "tree_us"]
-            .into_iter()
-            .zip(built.parts_us)
-        {
-            op.set(key, us);
+        for (at, key) in ["read_us", "put_us", "tree_us"].into_iter().enumerate() {
+            op.set(key, built.parts_us[at]);
         }
         op.set("total_entries", n_entries as i64);
         op.set("ignored_entries", built.ignored as i64);
@@ -289,6 +294,44 @@ impl LockedVfsWorkingCopy {
         held.then(|| self.unchanged_result(op))
     }
 
+    /// Names each nested control directory that the snapshot leaves out, once for as long as it is there.
+    fn name_left_out(
+        &mut self,
+        options: &SnapshotOptions<'_>,
+        entries: &[DirtyEntry],
+    ) -> Result<(), SnapshotError> {
+        let roots: BTreeSet<&str> = entries
+            .iter()
+            .filter(|e| !is_reserved(&e.path) && leaves_out(&self.st.mount, e))
+            .filter_map(|e| control_root(&e.path))
+            .collect();
+        let mut ignore = IgnoreCtx::new(&self.st.mount, options.base_ignores.clone());
+        let mut left_out = BTreeSet::new();
+        for root in roots.into_iter().take(MAX_ROOTS) {
+            let path = RepoPathBuf::from_internal_string(root)
+                .map_err(|e| snap_err(format!("invalid path {root:?} from daemon"), e))?;
+            if !ignore.dir_ignored(&path)? && !ignore.is_ignored(&path)? {
+                left_out.insert(root.to_owned());
+            }
+        }
+        if left_out == self.st.left_out {
+            return Ok(());
+        }
+        let new: Vec<&String> = left_out.difference(&self.st.left_out).collect();
+        if let Some(first) = new.first() {
+            let more = match new.len() {
+                1 => String::new(),
+                n => format!(" and {} more", n - 1),
+            };
+            eprintln!(
+                "warning: the snapshot leaves out {first:?}{more}: a nested .git or .jj belongs to another repository"
+            );
+        }
+        self.st.left_out = left_out;
+        self.dirty = true;
+        Ok(())
+    }
+
     /// Every path to settle: the dirty set, and each path where the last snapshot tree differs from
     /// the base or that a checkout left unwritten. A path outside the dirty set holds its base
     /// entry, unless an ancestor in the dirty set removed the base subtree.
@@ -298,7 +341,11 @@ impl LockedVfsWorkingCopy {
         entries: Vec<DirtyEntry>,
     ) -> Result<BTreeMap<String, Item>, SnapshotError> {
         let mut items: BTreeMap<String, Item> = BTreeMap::new();
-        for e in entries.into_iter().filter(|e| !is_reserved(&e.path)) {
+        let (kept, entries): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|e| leaves_out(&self.st.mount, e));
+        let kept: BTreeSet<String> = kept.into_iter().map(|e| e.path).collect();
+        for e in entries {
             items.insert(
                 e.path,
                 Item {
@@ -318,10 +365,20 @@ impl LockedVfsWorkingCopy {
         drop(diff);
         let mut settled: BTreeMap<String, Item> = BTreeMap::new();
         for path in candidates {
-            if is_reserved(&path) || items.contains_key(&path) {
+            if is_reserved(&path) || kept.contains(&path) || items.contains_key(&path) {
                 continue;
             }
-            let item = if removed_by_ancestor(&items, &path) {
+            let removed = removed_by_ancestor(&items, &path);
+            if control_root(&path).is_some() {
+                let rp = RepoPathBuf::from_internal_string(path.clone())
+                    .map_err(|e| snap_err(format!("invalid path {path:?}"), e))?;
+                // The mount does not show a control name of its base, so its absence says nothing of the entry.
+                let hidden = !removed && base.path_value(&rp).await?.is_present();
+                if hidden || left_out(&self.st.mount, &path, true) {
+                    continue;
+                }
+            }
+            let item = if removed {
                 Item::of("deleted")
             } else {
                 let rp = RepoPathBuf::from_internal_string(path.clone())

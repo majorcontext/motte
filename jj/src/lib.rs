@@ -2,6 +2,7 @@ pub mod backend;
 pub mod blob_stream;
 pub mod changes;
 pub mod context;
+pub mod control_name;
 pub mod ctl;
 pub mod head_index;
 pub mod keep;

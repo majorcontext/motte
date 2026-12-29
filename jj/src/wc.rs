@@ -44,6 +44,7 @@ use jj_lib::working_copy::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::control_name::left_out;
 use crate::ctl::{
     CtlClient, DirtyReply, MAX_LARGE_OBJECT_BYTES, MAX_OBJECT_BYTES, ObjectStore as _,
 };
@@ -114,6 +115,9 @@ struct StateFile {
     /// Paths that a checkout could not write; the next snapshot settles them.
     #[serde(default)]
     unwritten: BTreeSet<String>,
+    /// The nested control directories that a snapshot left out and named to the user.
+    #[serde(default)]
+    left_out: BTreeSet<String>,
 }
 
 /// The operation that the state names while a checkout writes the mount; no op store holds it.
@@ -710,6 +714,9 @@ impl LockedVfsWorkingCopy {
         let mut entries = self.tree.entries_matching(&matcher);
         while let Some((p, v)) = entries.next().await {
             v?;
+            if left_out(self.mount(), p.as_internal_file_string(), true) {
+                continue;
+            }
             builder.set_or_remove(p, None);
         }
         Ok(())

@@ -274,6 +274,28 @@ async fn pairs(
         );
     }
     drop(diff);
+    let mut own = input.wc_tree.diff(&base, &EverythingMatcher);
+    while let Some(TreeDiffEntry { path, values }) = own.next().await {
+        let path = path.as_internal_file_string();
+        if crate::control_name::control_root(path).is_some() {
+            pairs
+                .entry(path.to_owned())
+                .or_insert((Side::from_tree(values?.after), Side::Absent));
+        }
+    }
+    drop(own);
+    for (path, (_, new)) in &mut pairs {
+        if crate::control_name::control_root(path).is_some() {
+            let at = RepoPathBuf::from_internal_string(path)?;
+            // The mount does not show a control name of its base, so its absence says nothing of the entry.
+            let hidden = base.path_value(&at).await?.is_present();
+            *new = if hidden || crate::control_name::left_out(input.root, path, true) {
+                Side::from_tree(input.wc_tree.path_value(&at).await?)
+            } else {
+                Side::Absent
+            };
+        }
+    }
     let mut ignore = IgnoreCtx::new(input.root, input.snapshot.base_ignores.clone());
     for c in &view.changes {
         let old = match pairs.remove(&c.path) {
@@ -281,7 +303,11 @@ async fn pairs(
             None => Side::base(c),
         };
         let mut new = Side::view(c);
-        if matches!(new, Side::Disk { .. }) && !tracks_new(input, &mut ignore, c).await? {
+        let deleted = matches!(new, Side::Absent);
+        if crate::control_name::left_out(input.root, &c.path, deleted) {
+            let path = RepoPathBuf::from_internal_string(&c.path)?;
+            new = Side::from_tree(input.wc_tree.path_value(&path).await?);
+        } else if matches!(new, Side::Disk { .. }) && !tracks_new(input, &mut ignore, c).await? {
             new = Side::Absent;
         }
         pairs.insert(c.path.clone(), (old, new));
