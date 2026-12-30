@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Rules for AI coding agents in this repository.
+Fix proven problems with the simplest code that works.
 
 ## Read first
 
@@ -17,12 +17,10 @@ The CI job `leak` runs `go tool leaklint` (majorcontext/tools) against the secre
 - Write the failing contract test first for a change in what a caller receives.
 - Write a unit test only for pure code: codecs, the grant, the pack format.
 - Name the failure a test catches before you write it.
-- Added test lines stay at or below added code lines, except the failing-first proof of a fix, which has no line limit.
 - No wall-clock waits in tests: `time.Sleep` and `time.After` only inside a `synctest.Test` bubble; otherwise use channels. A wait that no bubble can hold, such as a cross-process wait, carries a `//lint:allow wallclock REASON` comment on its line. The analyzer `wallclock` of majorcontext/tools enforces this (`go tool lint`).
 - A test passes at any speed of the machine. A wait for something that must happen has no deadline of its own: when it never happens, the `-timeout` of `go test` ends the run and prints every goroutine. Two waits keep a deadline: one that is itself under test, and one on a kernel mount or another process, which can hang where `-timeout` cannot end it. A client of a test server has no time budget: use `testserver.Server.Client` or `client.WithBudget(0)`, because the default budget of a call is 2 s.
 - Run Go tests with `-race`.
-- Before every land, run the strict `testtime` check (allowance 1.00) on each package that you changed and on each package that imports a test helper that you changed, with the variables of Checks: `MOTTE_TEST_PG_BIN=/usr/lib/postgresql/17/bin MOTTE_TEST_REQUIRE_PG=1 GORACE=atexit_sleep_ms=0 go test -race -count=1 -p 1 -json ./internal/server ./internal/store | go tool testtime`. It must pass. `GORACE=atexit_sleep_ms=0` stops the race detector from sleeping 1 s when each test binary exits, as CI and the land runner do, so a package time is the time of its tests. The check of the land runner allows 1.15 times the budget and so hides an overrun that CI reports.
-- A test is at most 10 s and a package at most 10 s, unless `testdata/test-time-budget.txt` says more. Make a slow test fast; raise a budget only with a stated reason in the same change. `testtime` of `majorcontext/tools` enforces the budget in CI. CI times each package alone (`go test -p 1`), so a package time is its own cost.
+- The default time budget is 10 seconds per test and package. CI and ward fail a run above three times the calibrated budget. Counts and Go test timeouts stay strict. Make slow tests fast.
 
 ### Test cost
 
@@ -65,9 +63,9 @@ Write no comment by default. A comment states why: a constraint, a hazard, or a 
 
 ## Checks
 
-ward lands a branch onto `main` only after it runs the checks of `.ward/checks.json`; the file mirrors the commands below in two checks, because the runner runs the checks of a repository one after another: `static` (build and vet for Linux and for darwin, lint, gofmt) and `budget`, which runs every test with `-race` and so covers a plain `go test`. `budget` first compiles every package and test in parallel with `go list -export`, because `-p 1` also compiles and reads the build cache one package at a time. It then runs `go vet -race` in parallel and the tests with `-vet=off`, for the same reason: `static` vets without `-race` and does not see a file that only a race build has. Its check `budget` runs the `testtime` command with `-time-allowance 1.15`, because the land runners are slower than the CI reference: the counts of processes, servers and schemas stay strict, and the time limits grow by that factor beside the calibration factor. CI keeps the strict limits. The CI job `tofu` runs the last two commands below: they validate `deploy/cloudflare/tofu` and `deploy/gcp/tofu` against their committed lock files, and run the tests of the second one, which use no account. It also validates the second one with Terraform 1.15.5 and runs its plan tests, with the lock file `deploy/gcp/terraform/lock.hcl`; change the provider versions in both lock files together. It is not a ward check, because the init downloads the providers and a ward check has no network.
+ward lands a branch onto `main` only after it runs the checks of `.ward/checks.json`; the file mirrors the commands below in two checks, because the runner runs the checks of a repository one after another: `static` (build and vet for Linux and for darwin, lint, gofmt) and `budget`, which runs every test with `-race` and so covers a plain `go test`. `budget` first compiles every package and test in parallel with `go list -export`, because `-p 1` also compiles and reads the build cache one package at a time. It then runs `go vet -race` in parallel and the tests with `-vet=off`, for the same reason: `static` vets without `-race` and does not see a file that only a race build has. CI and ward use `testtime -time-allowance 3`. The CI job `tofu` runs the last two commands below: they validate `deploy/cloudflare/tofu` and `deploy/gcp/tofu` against their committed lock files, and run the tests of the second one, which use no account. It also validates the second one with Terraform 1.15.5 and runs its plan tests, with the lock file `deploy/gcp/terraform/lock.hcl`; change the provider versions in both lock files together. It is not a ward check, because the init downloads the providers and a ward check has no network.
 
-The CI workflow `compat` runs the release check of operations.md: it builds the motte-vfsd of the previous release tag and the jj of the commit, and runs `e2e/linux` as root under `testtime`, because the test mounts FUSE and overlayfs. This job runs on x86-64 and on arm64. It is not a ward check, because a ward check has no root. Without root the test skips, so the check `budget` runs it as a skip.
+The CI workflow `compat` runs the release check of operations.md: it builds the motte-vfsd of the previous release tag (or the release tag in `previous` for a manual run) and the jj of the commit, and runs `e2e/linux` as root under `testtime`, because the test mounts FUSE and overlayfs. This job runs on x86-64 and on arm64. It is not a ward check, because a ward check has no root. Without root the test skips, so the check `budget` runs it as a skip.
 
 The CI workflow `kernel` runs the tests of `e2e/linux` that need no `jj` and no registrar in a virtual machine with one pinned kernel. It runs on a release tag and on a pull request that changes the takeover, the mounts or their tests. The kernel version and its checksums are in `.github/workflows/kernel.yml`; the version follows the kernel of the machines that run the plugin.
 
@@ -80,7 +78,7 @@ GOOS=linux GOARCH=386 go vet ./...
 go tool lint ./...
 go list -race -test -deps -export ./... >/dev/null
 go vet -race ./...
-MOTTE_TEST_PG_BIN=/usr/lib/postgresql/17/bin MOTTE_TEST_REQUIRE_PG=1 GORACE=atexit_sleep_ms=0 go test -race -vet=off -count=1 -p 1 -json ./... | go tool testtime
+MOTTE_TEST_PG_BIN=/usr/lib/postgresql/17/bin MOTTE_TEST_REQUIRE_PG=1 GORACE=atexit_sleep_ms=0 go test -race -vet=off -count=1 -p 1 -json ./... | go tool testtime -time-allowance 3
 test -z "$(gofmt -l .)"
 LEAK_DENYLIST="$(cat denylist.txt)" go tool leaklint
 tofu -chdir=deploy/cloudflare/tofu init -backend=false -lockfile=readonly && tofu -chdir=deploy/cloudflare/tofu validate

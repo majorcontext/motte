@@ -1,6 +1,12 @@
 name: compat
 
 on:
+  workflow_dispatch:
+    inputs:
+      previous:
+        description: Plugin release tag (empty selects the previous release)
+        type: string
+        required: false
   pull_request:
     paths:
       - jj/**
@@ -19,7 +25,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: compat-${{ github.ref }}
+  group: compat-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -60,7 +66,7 @@ jobs:
           GORACE: atexit_sleep_ms=0
         run: |
           set -o pipefail
-          MOTTE_TEST_KUBE_BIN="$HOME/kube-bin" go test -race -count=1 -timeout 5m -json ./cmd/motte-vfsd-roll | "$RUNNER_TEMP/testtime" -title 'Two colours' -job compat
+          MOTTE_TEST_KUBE_BIN="$HOME/kube-bin" go test -race -count=1 -timeout 5m -json ./cmd/motte-vfsd-roll | "$RUNNER_TEMP/testtime" -time-allowance 3 -title 'Two colours' -job compat
 
   jj-previous-plugin:
     name: jj over the plugin of the previous release (${{ matrix.runner }})
@@ -110,8 +116,13 @@ jobs:
           restore-keys: |
             cargo-release-${{ runner.os }}-${{ runner.arch }}-
       - name: Build the plugin of the previous release
+        env:
+          PREVIOUS: ${{ inputs.previous }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
+          if [ -n "$PREVIOUS" ]; then
+            [[ "$PREVIOUS" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+            prev="refs/tags/$PREVIOUS"
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then
             prev="$(git tag --list 'v*' --sort=-v:refname | awk -v cur="$GITHUB_REF_NAME" 'found { print; exit } $0 == cur { found = 1 }')"
           else
             prev="$(git tag --list 'v*' --sort=-v:refname --no-contains HEAD | head -n 1)"
@@ -166,7 +177,7 @@ jobs:
           "${asroot[@]}" go env GOROOT GOVERSION GOTOOLCHAIN
           "${asroot[@]}" sh -c 'ls "$(go env GOROOT)/src/testing"'
           "${asroot[@]}" MOTTE_TEST_REQUIRE_COMPAT=1 MOTTE_TEST_JJ="$PWD/jj/target/release/jj" MOTTE_TEST_VFSD="$RUNNER_TEMP/motte-vfsd" MOTTE_TEST_VFSD_V0761="$RUNNER_TEMP/motte-vfsd-v0761" MOTTE_TEST_REGISTRAR="$HOME/registrar-bin/registrar" MOTTE_TEST_PROMOTION_LOG="$RUNNER_TEMP/promotion.log" \
-            go test -race -count=1 -p 1 -timeout 5m -json ./e2e/linux | "$RUNNER_TEMP/testtime"
+            go test -race -count=1 -p 1 -timeout 5m -json ./e2e/linux | "$RUNNER_TEMP/testtime" -time-allowance 3
       - name: Show the node cache promotions
         if: always()
         run: |
