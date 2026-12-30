@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
@@ -340,9 +341,11 @@ func TestHandoffAnswersEveryRequestOnce(t *testing.T) {
 		default:
 		}
 		if len(seen) == total/4 && b == nil {
-			fd, err := a.Quiesce(context.Background())
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second) //lint:allow wallclock The drain waits for kernel socket readers.
+			fd, err := a.Quiesce(ctx)
+			cancel()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("Quiesce after %d replies: %v", len(seen), err)
 			}
 			b, err = fuse.ResumeServerOnFD(fb, fd, prof, opts())
 			if err != nil {
