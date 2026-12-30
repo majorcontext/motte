@@ -539,6 +539,10 @@ func (p *NodePlugin) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi
 	return &csi.NodeGetInfoResponse{NodeId: p.NodeID}, nil
 }
 
+func validVolumeID(id string) bool {
+	return len(id) > 0 && len(id) <= 255 && id != "." && id != ".." && !strings.ContainsAny(id, "/\x00")
+}
+
 // NodePublishVolume mounts the workspace of the workspace named by the volume attributes at the target path, or binds
 // the control socket directory of the workspace for a control socket volume.
 func (p *NodePlugin) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
@@ -549,8 +553,8 @@ func (p *NodePlugin) NodePublishVolume(ctx context.Context, req *csi.NodePublish
 	if err := p.checkNamespace(req.VolumeContext); err != nil {
 		return p.refusePublish(ctx, req, err)
 	}
-	if req.VolumeId == "" || req.TargetPath == "" {
-		return p.refusePublish(ctx, req, status.Error(codes.InvalidArgument, "volume id and target path are required"))
+	if !validVolumeID(req.VolumeId) || req.TargetPath == "" {
+		return p.refusePublish(ctx, req, status.Error(codes.InvalidArgument, "need a volume id of one path element up to 255 bytes and a target path"))
 	}
 	if u := volattr.UnknownAttributes(req.VolumeContext); len(u) != 0 {
 		return p.refusePublish(ctx, req, status.Errorf(codes.FailedPrecondition, "this build does not know the volume attributes %q", u))
@@ -706,6 +710,9 @@ func (p *NodePlugin) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpub
 		return nil, err
 	}
 	defer p.leaveCall()
+	if !validVolumeID(req.VolumeId) {
+		return nil, status.Error(codes.InvalidArgument, "need a volume id of one path element up to 255 bytes")
+	}
 	tel := telemetry.Telemetry{Logger: p.Logger, Corr: telemetry.Correlation{MountID: req.VolumeId, Mode: "mount", Node: p.NodeID}}
 	p.mu.Lock()
 	cur, known := p.vols[req.VolumeId]

@@ -78,6 +78,7 @@ const (
 	batchBytes  = 48 << 20
 	symlinkMode = 0o120000
 	dirMode     = 0o40000
+	maxDepth    = 1024
 )
 
 type node struct {
@@ -113,7 +114,20 @@ func Pack(ctx context.Context, fsys fs.FS, st Store, o Options) (Result, error) 
 	root := &node{mode: dirMode}
 	endWalk := phase(ctx, "vfs.layer.walk")
 	for _, r := range o.Roots {
-		missing, err := linkedOnTheWay(fsys, r)
+		if err := ctx.Err(); err != nil {
+			endWalk(err)
+			return Result{}, err
+		}
+		depth := strings.Count(r, "/") + 1
+		if r == "." {
+			depth = 0
+		}
+		if depth > maxDepth {
+			err := fmt.Errorf("%w: directory depth exceeds %d", ErrTooLarge, maxDepth)
+			endWalk(err)
+			return Result{}, err
+		}
+		missing, err := linkedOnTheWay(ctx, fsys, r)
 		if err != nil {
 			endWalk(err)
 			return Result{}, err
@@ -121,7 +135,7 @@ func Pack(ctx context.Context, fsys fs.FS, st Store, o Options) (Result, error) 
 		if missing {
 			continue
 		}
-		d, err := p.dir(r)
+		d, err := p.dir(ctx, r, depth)
 		if err != nil {
 			endWalk(err, attribute.Int64("files", p.nfiles), attribute.Int64("bytes", p.nbytes))
 			return Result{}, changed(err)
@@ -208,10 +222,15 @@ func graft(parent *node, parts []string, d *node) {
 
 // linkedOnTheWay reports whether the root r is missing, and fails with ErrUnsupported when r or a directory on its path
 // is a symlink. A link that stays in the mount would still give the layer a path other than its name.
-func linkedOnTheWay(fsys fs.FS, r string) (missing bool, err error) {
-	parts := strings.Split(r, "/")
-	for i := range parts {
-		sub := strings.Join(parts[:i+1], "/")
+func linkedOnTheWay(ctx context.Context, fsys fs.FS, r string) (missing bool, err error) {
+	for i := 0; i <= len(r); i++ {
+		if i < len(r) && r[i] != '/' {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		sub := r[:i]
 		fi, err := fs.Lstat(fsys, sub)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
@@ -223,14 +242,26 @@ func linkedOnTheWay(fsys fs.FS, r string) (missing bool, err error) {
 	return false, nil
 }
 
-func (p *packer) dir(dir string) (*node, error) {
+func (p *packer) dir(ctx context.Context, dir string, depth int) (*node, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if depth > maxDepth {
+		return nil, fmt.Errorf("%w: directory depth exceeds %d", ErrTooLarge, maxDepth)
+	}
 	ents, err := fs.ReadDir(p.fsys, dir)
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	d := &node{mode: dirMode}
 	for _, e := range ents {
-		n, err := p.entry(path.Join(dir, e.Name()), e)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := p.entry(ctx, path.Join(dir, e.Name()), e, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -249,7 +280,7 @@ func (p *packer) dir(dir string) (*node, error) {
 	return d, nil
 }
 
-func (p *packer) entry(full string, e fs.DirEntry) (*node, error) {
+func (p *packer) entry(ctx context.Context, full string, e fs.DirEntry, depth int) (*node, error) {
 	info, err := e.Info()
 	if err != nil {
 		return nil, err
@@ -257,7 +288,7 @@ func (p *packer) entry(full string, e fs.DirEntry) (*node, error) {
 	m := info.Mode()
 	switch {
 	case m.IsDir():
-		return p.dir(full)
+		return p.dir(ctx, full, depth+1)
 	case m&fs.ModeSymlink != 0:
 		target, err := fs.ReadLink(p.fsys, full)
 		if err != nil {

@@ -8,7 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path"
@@ -113,7 +113,7 @@ type Server struct {
 	flight singleflight.Group
 
 	mu    sync.Mutex
-	conns map[net.Conn]struct{}
+	conns map[net.Conn]time.Time
 
 	paused     bool
 	serving    bool
@@ -155,7 +155,19 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	s.serving = true
 	s.mu.Unlock()
 	s.register(l)
+	var retry time.Duration
+	var lastLog time.Time
 	for {
+		s.waitFor(ctx, nil, func() bool { return len(s.conns) < maxConnections || s.paused && s.stopping })
+		if ctx.Err() != nil {
+			return nil
+		}
+		if s.acceptStopped() {
+			if !s.parked(ctx) {
+				return nil
+			}
+			continue
+		}
 		c, err := l.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
@@ -167,14 +179,30 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 				}
 				return nil
 			}
+			if e, ok := err.(interface{ Temporary() bool }); ok && e.Temporary() {
+				if retry == 0 {
+					retry = 5 * time.Millisecond
+				} else {
+					retry = min(2*retry, time.Second)
+				}
+				if now := time.Now(); lastLog.IsZero() || now.Sub(lastLog) >= time.Minute {
+					slog.Warn("ctl.accept_retry", "error", err)
+					lastLog = now
+				}
+				if !s.waitRetry(ctx, retry) {
+					return nil
+				}
+				continue
+			}
 			return err
 		}
+		retry = 0
 		s.hooks.afterAccept()
 		s.mu.Lock()
 		if s.conns == nil {
-			s.conns = map[net.Conn]struct{}{}
+			s.conns = map[net.Conn]time.Time{}
 		}
-		s.conns[c] = struct{}{}
+		s.conns[c] = time.Time{}
 		if s.paused {
 			_ = c.SetReadDeadline(past)
 		}
@@ -194,14 +222,23 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 	}()
 	state := &conn{}
 	defer state.close()
-	rd := bufio.NewReaderSize(c, 1<<20)
+	if !unfinishedLines.take(readBufferBytes) {
+		return
+	}
+	defer unfinishedLines.used.Add(-readBufferBytes)
+	rd := bufio.NewReaderSize(c, readBufferBytes)
 	enc := json.NewEncoder(c)
 	max := s.MaxLine
 	if max <= 0 {
 		max = defaultMaxLine
 	}
 	for {
+		if _, err := rd.Peek(1); err != nil {
+			return
+		}
+		s.lineDeadline(c, time.Now().Add(lineTimeout))
 		line, tooLong, err := readLine(rd, max)
+		s.lineDeadline(c, time.Time{})
 		if err != nil {
 			return
 		}
@@ -230,33 +267,6 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 		if err != nil || s.isPaused() {
 			return
 		}
-	}
-}
-
-// readLine reads one line without its newline. A line over max bytes is read to its end and dropped, and tooLong is
-// set.
-func readLine(r *bufio.Reader, max int) (line []byte, tooLong bool, err error) {
-	for {
-		chunk, err := r.ReadSlice('\n')
-		if !tooLong {
-			if len(line)+len(chunk) > max+1 {
-				tooLong, line = true, nil
-			} else {
-				line = append(line, chunk...)
-			}
-		}
-		switch {
-		case errors.Is(err, bufio.ErrBufferFull):
-			continue
-		case err == io.EOF && (len(line) > 0 || tooLong):
-			return line, tooLong, nil
-		case err != nil:
-			return nil, false, err
-		}
-		if n := len(line); n > 0 && line[n-1] == '\n' {
-			line = line[:n-1]
-		}
-		return line, tooLong, nil
 	}
 }
 

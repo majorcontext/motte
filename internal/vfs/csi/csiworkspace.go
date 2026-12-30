@@ -77,9 +77,6 @@ func (p *NodePlugin) publishWorkspace(ctx context.Context, req *csi.NodePublishV
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if id := req.VolumeId; id == "." || id == ".." || strings.Contains(id, "/") {
-		return nil, status.Error(codes.InvalidArgument, "the volume id is no single path element")
-	}
 	ws := p.workspaceOf(req.VolumeId, req.TargetPath, tel)
 	if v, ok := p.Transport.(transport.Validator); ok {
 		if err := v.Validate(ws); err != nil {

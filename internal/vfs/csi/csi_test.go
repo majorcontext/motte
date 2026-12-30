@@ -364,7 +364,9 @@ func TestWorkspaceVolumesOfOnePodKeepSeparateControlDirectories(t *testing.T) {
 func TestVolumeIDMustBeOnePathElement(t *testing.T) {
 	t.Parallel()
 	p, f, tgt := newPlugin(t)
-	for _, id := range []string{".", "..", "a/b"} {
+	for _, id := range []string{".", "..", "a/b", "", "a\x00b", strings.Repeat("x", 256)} {
+		wantCode(t, publishRepos(p, id, tgt, nil), codes.InvalidArgument)
+		wantCode(t, unpublishVol(p, id, tgt), codes.InvalidArgument)
 		wantCode(t, publishVol(p, id, "b", tgt, "ws"), codes.InvalidArgument)
 	}
 	if len(f.attach) != 0 {

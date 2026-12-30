@@ -118,6 +118,7 @@ func (s *Server) PauseContext(ctx context.Context) error {
 		return nil
 	}
 	s.paused, s.resume = true, make(chan struct{})
+	s.notifyLocked()
 	s.stopAcceptLocked()
 	for c := range s.conns {
 		if err := ctx.Err(); err != nil {
@@ -139,8 +140,8 @@ func (s *Server) Resume() {
 	if s.acceptor != nil {
 		_ = s.acceptor.SetDeadline(time.Time{})
 	}
-	for c := range s.conns {
-		_ = c.SetReadDeadline(time.Time{})
+	for c, deadline := range s.conns {
+		_ = c.SetReadDeadline(deadline)
 	}
 	close(s.resume)
 	s.notifyLocked()
