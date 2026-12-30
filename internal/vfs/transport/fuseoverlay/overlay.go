@@ -18,6 +18,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/lower"
 	"go.majorcontext.com/motte/internal/vfs/tel"
 	"go.majorcontext.com/motte/internal/vfs/transport"
+	"go.majorcontext.com/motte/internal/vfs/volumetree"
 )
 
 const (
@@ -180,7 +181,7 @@ func removeVolume(ctx context.Context, o overlayPaths, tl tel.Telemetry) error {
 				removeUnheldLog(path)
 				continue
 			}
-			if err := os.RemoveAll(path); err != nil {
+			if err := volumetree.Remove(ctx, path); err != nil {
 				return err
 			}
 		}
@@ -318,7 +319,7 @@ func prepareVolume(ctx context.Context, w transport.Workspace, o overlayPaths) e
 	commit := w.Base.String()
 	if _, err := os.Lstat(filepath.Join(o.vol, legacyOverlayDir)); err == nil {
 		w.Telemetry.Log().WarnContext(ctx, "discarding the overlay directory of a legacy mount", w.Telemetry.Corr.LogAttrs()...)
-		if err := os.RemoveAll(filepath.Join(o.vol, legacyOverlayDir)); err != nil {
+		if err := volumetree.Remove(ctx, filepath.Join(o.vol, legacyOverlayDir)); err != nil {
 			return err
 		}
 	}
@@ -332,11 +333,11 @@ func prepareVolume(ctx context.Context, w transport.Workspace, o overlayPaths) e
 	}
 	if used && strings.TrimSpace(string(have)) != commit {
 		w.Telemetry.Log().WarnContext(ctx, "discarding the upper directory: the base file names another commit or is missing", w.Telemetry.Corr.LogAttrs()...)
-		if err := os.RemoveAll(o.upper); err != nil {
+		if err := volumetree.Remove(ctx, o.upper); err != nil {
 			return err
 		}
 	}
-	if err := os.RemoveAll(o.work); err != nil {
+	if err := volumetree.Remove(ctx, o.work); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(o.upper, 0o755); err != nil {

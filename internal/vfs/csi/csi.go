@@ -37,6 +37,7 @@ import (
 	"go.majorcontext.com/motte/internal/vfs/store"
 	telemetry "go.majorcontext.com/motte/internal/vfs/tel"
 	"go.majorcontext.com/motte/internal/vfs/transport"
+	"go.majorcontext.com/motte/internal/vfs/volumetree"
 	volattr "go.majorcontext.com/motte/volume"
 )
 
@@ -326,8 +327,8 @@ type ownership struct {
 // removeCtlDir cleans the control directory that the volume directory names, under its guard. The directory belongs to
 // the workspace user and a pod may leave files in it, so where the plugin owns the socket (or none is left) it removes
 // the whole directory. Where the socket is not the plugin's, a replacement that a successor or a stranger put there, it
-// leaves the socket and removes the directory only when that leaves it empty. RemoveAll follows no symbolic link.
-func (p *NodePlugin) removeCtlDir(volDir string, own ownership) error {
+// leaves the socket and removes the directory only when that leaves it empty.
+func (p *NodePlugin) removeCtlDir(ctx context.Context, volDir string, own ownership) error {
 	rel, err := os.ReadFile(filepath.Join(volDir, ctlDirFile))
 	if err != nil || !filepath.IsLocal(string(rel)) {
 		return nil
@@ -350,7 +351,7 @@ func (p *NodePlugin) removeCtlDir(volDir string, own ownership) error {
 		ours = err == nil && stale
 	}
 	if ours {
-		if err := os.RemoveAll(dir); err != nil {
+		if err := volumetree.Remove(ctx, dir); err != nil {
 			return status.Error(codes.Internal, err.Error())
 		}
 		return nil
@@ -761,10 +762,10 @@ func (p *NodePlugin) unpublish(ctx context.Context, req *csi.NodeUnpublishVolume
 	if err := eintr.Do(func() error { return syscall.Unmount(req.TargetPath, syscall.MNT_DETACH) }); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOENT) {
 		return nil, status.Errorf(codes.Internal, "unmount: %v", err)
 	}
-	if err := p.removeCtlDir(ws.StateDir, ownership{}); err != nil {
+	if err := p.removeCtlDir(ctx, ws.StateDir, ownership{}); err != nil {
 		return nil, err
 	}
-	if err := os.RemoveAll(ws.StateDir); err != nil {
+	if err := volumetree.Remove(ctx, ws.StateDir); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &csi.NodeUnpublishVolumeResponse{}, nil

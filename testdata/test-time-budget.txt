@@ -278,3 +278,6 @@ count e2e/linux servers 29
 count e2e/linux processes 381
 # The tests on the DaemonSet controller start etcd, the API server, the controller and openssl once, and one kubectl for each read and each label, and run the block that a stop prints, in each state that it must refuse too: 575 processes, of which 15 are the runs for one named node. Two programs at once read a few times more or less.
 count cmd/motte-vfsd-roll processes 605
+
+# The descriptor limit applies to a whole process, so the removal test needs its own child.
+count internal/vfs/volumetree processes 1
