@@ -16,7 +16,14 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
+
+	"go.majorcontext.com/motte/internal/worldstop"
 )
+
+func TestMain(m *testing.M) {
+	worldstop.Limit()
+	os.Exit(m.Run())
+}
 
 const (
 	opGetattr   = 3
