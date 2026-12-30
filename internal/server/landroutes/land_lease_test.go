@@ -282,3 +282,157 @@ func TestABatchThatLostItsLeaseMovesNoRef(t *testing.T) {
 		b.stopServer()
 	})
 }
+
+// downMeta fails the lease calls of one replica while down is set, as a lost connection does, and runs hook before a
+// read of a ref that follows a claim of lands.
+type downMeta struct {
+	*sqlite.Store
+	down    *atomic.Bool
+	claimed *atomic.Bool
+	hook    *atomic.Pointer[func(context.Context)]
+}
+
+func (m downMeta) AcquireLandLease(ctx context.Context, repo, ref, owner string, now, until time.Time) (time.Time, error) {
+	if m.down.Load() {
+		return time.Time{}, errors.New("no connection to the database")
+	}
+	return m.Store.AcquireLandLease(ctx, repo, ref, owner, now, until)
+}
+
+func (m downMeta) ClaimLands(ctx context.Context, repo, ref, owner string, now time.Time, limit int) ([]meta.LandItem, error) {
+	items, err := m.Store.ClaimLands(ctx, repo, ref, owner, now, limit)
+	if len(items) > 0 {
+		m.claimed.Store(true)
+	}
+	return items, err
+}
+
+func (m downMeta) Ref(ctx context.Context, repo, name string) (meta.Ref, error) {
+	if h := m.hook.Load(); h != nil && m.claimed.Load() {
+		(*h)(ctx)
+	}
+	return m.Store.Ref(ctx, repo, name)
+}
+
+func TestALandThatAnotherReplicaEndedDoesNotLandAgain(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+
+		ctx := context.Background()
+		db, err := sqlite.Open(ctx, sqlite.Memory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		dir, err := fs.New(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := signing.Generate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		hook, down := new(atomic.Pointer[func(context.Context)]), new(atomic.Bool)
+		verifier := grant.NewVerifier(grant.Key{Kid: "cp", Public: key.Public(), Scopes: []grant.Scope{grant.ScopeImport, grant.ScopeMerge, grant.ScopeRead}})
+		mint := func(s grant.Scope) string {
+			c := grant.Claims{Scope: s, Repo: repoText, Exp: time.Now().Add(time.Minute).Unix()}
+			if s == grant.ScopeMerge {
+				c.Refs = []string{"main"}
+			}
+			tok, err := grant.Signer{Kid: "cp", Key: key}.Mint(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tok
+		}
+		// A grant lives one minute and the test runs for some minutes of the clock of the bubble: each call gets a new one.
+		fresh := func(s grant.Scope) client.GrantFunc {
+			return func(context.Context) (string, error) { return mint(s), nil }
+		}
+		start := func(cfg server.Config, poll time.Duration) (*server.Server, *client.Client) {
+			cfg.WalkRefs, cfg.Verifier = []string{}, verifier
+			cfg.Lands = server.LandsConfig{Lease: batchLease, Poll: poll, Timeout: 4 * poll}
+			srv := server.New(cfg)
+			run, cancel := context.WithCancel(ctx)
+			done := make(chan struct{})
+			go func() { _ = srv.Run(run); close(done) }()
+			t.Cleanup(func() { cancel(); <-done; srv.Close() })
+			h := srv.Handler()
+			return srv, client.New("http://motte.invalid", fresh(grant.ScopeMerge), client.WithBudget(0), client.WithHTTPClient(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, r)
+				return rec.Result(), nil
+			})}))
+		}
+		_, a := start(server.Config{Meta: downMeta{db, down, new(atomic.Bool), hook}, Bucket: dir.Bucket("motte"), Events: server.EventsConfig{Instance: "a"}}, time.Minute)
+		srvB, b := start(server.Config{Meta: db, Bucket: dir.Bucket("motte"), Events: server.EventsConfig{Instance: "b"}}, 8*time.Second)
+		put := func(o *objSet) {
+			pack, idx, _ := gitpack.Build(o.objs)
+			sum := sha256.Sum256(pack)
+			if err := importPack(srvB.Handler(), mint(grant.ScopeImport), hex.EncodeToString(sum[:]), idx, pack); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var o objSet
+		root := o.commit(nil, "", "root")
+		c1 := o.commit(map[string]string{"f1": "1"}, "", "one", root)
+		c2 := o.commit(map[string]string{"f2": "2"}, "", "two", root)
+		want := o.tree(map[string]string{"f1": "1", "f2": "2"})
+		put(&o)
+		if _, err := b.SwapRef(ctx, "main", 0, root); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SetProtectedRefs(ctx, repoText, []string{"main"}, time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.Land(ctx, repoText, api.LandRequest{Ref: "main", Base: root, Head: c1}); err != nil {
+			t.Fatal(err)
+		}
+		// Let the leader of "b" become idle and release its lease, so that "a" leads the next land.
+		time.Sleep(time.Minute)
+
+		stalled := make(chan struct{})
+		var once atomic.Bool
+		slow := func(context.Context) {
+			if !once.CompareAndSwap(false, true) {
+				return
+			}
+			down.Store(true)
+			close(stalled)
+			time.Sleep(2 * time.Minute)
+			down.Store(false)
+			time.Sleep(batchLease/3 + time.Second)
+		}
+		hook.Store(&slow)
+		x := api.LandRequest{ID: "land-x-0001", Ref: "main", Base: root, Head: c2, ExpectTree: want}
+		fromA := make(chan string, 1)
+		go func() {
+			res, err := a.Land(ctx, repoText, x)
+			if err != nil {
+				t.Errorf("the land of X on replica a: %v", err)
+			}
+			fromA <- res.Tip
+		}()
+		<-stalled
+		time.Sleep(batchLease + time.Second)
+		// The caller asks again with the same id, and the request reaches the other replica.
+		first, err := b.Land(ctx, repoText, x)
+		if err != nil {
+			t.Fatalf("the land of X on replica b: %v", err)
+		}
+		var r objSet
+		back := r.commit(map[string]string{"f1": "1"}, "", "revert two", first.Tip)
+		put(&r)
+		last, err := b.Land(ctx, repoText, api.LandRequest{ID: "land-y-0001", Ref: "main", Base: first.Tip, Head: back, ExpectTree: r.tree(map[string]string{"f1": "1"})})
+		if err != nil {
+			t.Fatalf("the land of the revert on replica b: %v", err)
+		}
+		if got := <-fromA; got != first.Tip {
+			t.Errorf("replica a answers the tip %q for X, want the tip %s of the land that replica b ended", got, first.Tip)
+		}
+		time.Sleep(4 * time.Minute)
+		if ref, err := db.Ref(ctx, repoText, "main"); err != nil || ref.Commit != last.Tip {
+			t.Errorf("main is at %v, %v after a replica that lost its lease went on, want the last land %s", ref, err, last.Tip)
+		}
+	})
+}

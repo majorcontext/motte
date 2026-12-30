@@ -461,6 +461,13 @@ func (r moveRig) keepsRules(t *testing.T) {
 			t.Errorf("the home has the rules %+v, %v, want %+v", got, err, theirs)
 		}
 	}
+	path = r.repo(203)
+	if err := testhook.Of(r.near).Meta.SetProtectedRefs(t.Context(), "native:"+path, []string{"refs/heads/main"}, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := r.run(nil, path); code != 1 || !strings.Contains(out, `"refs/heads/main", which matches no branch`) {
+		t.Errorf("a pattern here that the home refuses: exit %d, %s", code, out)
+	}
 }
 
 // TestRepoMoveStopsWithTheRepositoryInUse covers a run that holds the writes again and again for a land that does not

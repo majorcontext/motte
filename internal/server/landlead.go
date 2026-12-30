@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -330,6 +331,31 @@ func (b *batchRun) attempt(ctx context.Context) (retry bool, err error) {
 	s := b.s
 	b.results, b.rows, b.kind, b.told = nil, nil, "", map[string]landOutcome{}
 	ref, err := s.index.Ref(ctx, b.key.Repo, b.key.Ref)
+	// Another owner can have held the lease since the claim of the batch and ended items of it. Such an owner moved the
+	// ref, so a claim after the read of the ref drops the items that it ended, and the compare of the ref move refuses
+	// the ones that it ends later.
+	open, claimErr := s.index.ClaimLands(ctx, b.key.Repo, b.key.Ref, b.owner, s.events.Clock.Now(), s.lands.MaxBatch)
+	if errors.Is(claimErr, meta.ErrLeaseHeld) {
+		return false, errLeaseLost
+	}
+	if claimErr != nil {
+		return false, claimErr
+	}
+	var items []meta.LandItem
+	for _, it := range b.items {
+		if slices.ContainsFunc(open, func(o meta.LandItem) bool { return o.ID == it.ID }) {
+			items = append(items, it)
+		} else if done, err := s.index.LandItem(ctx, b.key.Repo, it.ID); err == nil && done.State == meta.LandStateDone {
+			// A request that waits here does not poll while this replica leads.
+			if out, err := decodeOutcome(done); err == nil {
+				out.seq = it.Seq
+				s.tellLand(landWaiter{b.key.Repo, it.ID}, out)
+			}
+		}
+	}
+	if b.items = items; len(items) == 0 {
+		return false, nil
+	}
 	if errors.Is(err, meta.ErrNotFound) {
 		for _, it := range b.items {
 			b.end(it, landOutcome{Code: api.CodeNotFound, Message: "the ref does not exist"}, false)

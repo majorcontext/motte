@@ -6,6 +6,16 @@
 
 A control plane that claims workspaces on a repository sends an owner in each claim. The claim fails with `vcs_repo_forbidden` when the owner of the repository row is another one. So create a repository that a control plane uses with `--owner` set to the owner that the control plane sends, for example `motte repo create --owner owner_operator NAME`.
 
+## What a read credential reads
+
+A read credential of a repository reads the whole repository. That holds for a `read` grant, a registered key with `read`, a token of a person and a git client that fetches, and so for every visitor of a site that serves the repository with such a key.
+
+- It lists the stored refs with their commits, also the refs of workspaces and of topics that are not landed (`GET /v1/vcs/refs`, and the ref list of a git fetch).
+- It reads every object that the repository stores when it has the id: a commit, a tree, a blob, a file by its path, a fetch with `want`, and a search of the commit. A ref is not needed for that. The objects of a ref that was deleted, of history that a forced push replaced, and of an upload that no ref names stay readable in this way; no list gives their ids, but a reader that saw the ref before keeps them.
+- There is no private ref and no private path in a repository.
+
+So a secret that was pushed to a repository with readers is known: delete of the ref or a new history does not take it back. Replace the secret (rotate the key, the token or the password) and then remove it from the files.
+
 ## A new replica does not start: a migration waits for a lock
 
 A new replica with PostgreSQL runs the migrations before it serves. When another transaction keeps a table that a migration changes, the replica logs `a migration waits for a lock that another transaction holds` with the name of the migration, and tries again until it gets the lock. The replicas that run already go on serving, with short waits on that table. When the startup probe ends the pod, the next one goes on with the migrations that are not done.
@@ -102,6 +112,8 @@ The command signs a new grant for each call and sends it only to the server that
 When the command has ended, take a new backup of both servers (see Back up a home, and restore it).
 
 A run that ended in a hold can leave the rules of here at the home, where they stop the next copy. The next run removes them, in a hold of its own, and sets them again in the last one. The command changes the rules of the home only in a hold, and only when they are empty or the ones of here. With other rules at the home it stops, names them and changes nothing: find out who set them and remove them at the home. This also happens when somebody changed the rules here after a run that was cut.
+
+The command stops before it changes anything when a protected pattern of this server starts with `refs/heads/`: such a pattern matches no branch, and the home refuses it. Remove it here, or set it without `refs/heads/`, and run the command again.
 
 **Do not change the protected or the fixed refs at the home before the command has ended.** The command reads the rules of the home and then replaces them. A change by another operator between the two is lost, and the command does not report it: the home has the rules of this server afterwards. If someone may have changed them during the move, read both lists at the home after it (`GET /v1/repos/{repo}/protected-refs` and `/fixed-refs`) and set the missing rule again.
 

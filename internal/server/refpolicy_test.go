@@ -434,3 +434,16 @@ func TestSubscriptionRoutes(t *testing.T) {
 	_, err = e.Client(e.MergeGrant(t, repoText)).CreateSubscription(ctx, api.CreateSubscriptionRequest{URL: "https://x.invalid/h", Secret: strings.Repeat("s", 16)})
 	refuses(t, err, client.ErrRepoForbidden, 403)
 }
+
+func TestAProtectedPatternInTheGitFormIsRefused(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	path := "/v1/repos/" + url.PathEscape(repoText) + "/protected-refs"
+	e.want(e.call("PUT", path, e.operator(), map[string]any{"patterns": []string{"main"}}), 200, "")
+	for _, p := range []string{"refs/heads/main", "refs/heads/*"} {
+		e.want(e.call("PUT", path, e.operator(), map[string]any{"patterns": []string{p}}), 400, "invalid_body")
+	}
+	if r := e.call("GET", path, e.operator(), nil); r.status != 200 || fmt.Sprint(r.body["patterns"]) != "[main]" {
+		t.Errorf("the list after the refused patterns: %d %v, want main", r.status, r.body)
+	}
+}

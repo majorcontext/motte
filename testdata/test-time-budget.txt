@@ -111,7 +111,8 @@ calibrate 0.037
 # The walk of a branch on a service with empty caches starts a server and a replica: 2.
 # The two tests of the chunks of a layer start one server each, on one schema each.
 # The two tests of a body that has not begun, or that begins late or pauses, start one server each.
-count internal/server servers 184
+# The test of a protected pattern in the git form starts one server, on one schema.
+count internal/server servers 185
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.
@@ -122,7 +123,7 @@ count internal/server servers 184
 # The fixed ref test of the grants uses one schema.
 # The claim that names a creator uses one schema.
 # The two tests of the chunks of a layer use one schema each.
-count internal/server schemas 71
+count internal/server schemas 72
 count internal/server processes 16
 # The land and position tests have a package of their own, with the counts that they had in internal/server, so that their time does not count against it.
 # Most start one server on SQLite and one on PostgreSQL. Fifteen share one server of each backend, each in a repository of its own.

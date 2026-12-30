@@ -196,6 +196,10 @@ func (s *Server) setProtectedRefs(w http.ResponseWriter, r *http.Request, c call
 	if err != nil {
 		return err
 	}
+	if slices.ContainsFunc(patterns, func(p string) bool { return strings.HasPrefix(p, "refs/heads/") }) {
+		s.writeError(w, api.CodeInvalidBody, "a pattern is matched against the stored name of a ref, and the stored name of a branch has no refs/heads/: send main, not refs/heads/main", nil)
+		return nil
+	}
 	if err := s.index.SetProtectedRefs(r.Context(), r.PathValue("repo"), patterns, time.Unix(c.claims.Exp, 0)); err != nil {
 		return err
 	}

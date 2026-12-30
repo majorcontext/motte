@@ -188,6 +188,11 @@ func (m *repoMove) run(ctx context.Context) error {
 	if _, err := m.near.refs(ctx); err != nil {
 		return fmt.Errorf("read the refs of this server: %w", err)
 	}
+	if here, err := m.near.rules(ctx, m.repo); err != nil {
+		return fmt.Errorf("read the ref rules of this server: %w", err)
+	} else if i := slices.IndexFunc(here.Protected, func(p string) bool { return strings.HasPrefix(p, "refs/heads/") }); i >= 0 {
+		return fmt.Errorf("this server has the protected pattern %q, which matches no branch and which the home refuses. This command changes nothing. Remove it here, or send it without refs/heads/, then run the command again", here.Protected[i])
+	}
 	if there, err := m.home.admin.Repo(ctx, m.path); err != nil && !errors.Is(err, client.ErrNotFound) {
 		return fmt.Errorf("read the repository at the home: %w", err)
 	} else if err == nil && there.Home != "" {
