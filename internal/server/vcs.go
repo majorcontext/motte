@@ -788,7 +788,7 @@ func (s *Server) swapRef(w http.ResponseWriter, r *http.Request, c call) error {
 	if err != nil {
 		return err
 	}
-	s.writeJSON(w, http.StatusOK, refView(ref))
+	s.writeJSON(w, http.StatusOK, ref)
 	return nil
 }
 

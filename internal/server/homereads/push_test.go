@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -294,8 +295,22 @@ func TestAPushGoesOnAfterItsRequestAndMovesNoRefForALostClaim(t *testing.T) {
 
 type countedMeta struct {
 	meta.Store
-	mu    sync.Mutex
-	calls []string
+	mu         sync.Mutex
+	calls      []string
+	failRecord atomic.Bool
+}
+
+func (m *countedMeta) AddHomeRefs(ctx context.Context, repo, id string, refs map[string]string) (int, error) {
+	if m.failRecord.Load() && refs["forward"] != "" {
+		return 0, fmt.Errorf("cannot add")
+	}
+	return m.Store.AddHomeRefs(ctx, repo, id, refs)
+}
+func (m *countedMeta) MoveHomeRef(ctx context.Context, move meta.HomeRefMove) error {
+	if m.failRecord.Load() && move.Commit != "" {
+		return fmt.Errorf("cannot move")
+	}
+	return m.Store.MoveHomeRef(ctx, move)
 }
 
 func (m *countedMeta) note(name string) {
@@ -356,6 +371,41 @@ func TestAPushToThisServerTakesNoStepMore(t *testing.T) {
 	if want := []string{"Live", "RefRules", "SwapRef", "Live", "RefRules", "DeleteRef"}; !slices.Equal(store.calls, want) {
 		t.Errorf("calls = %v, want %v", store.calls, want)
 	}
+	t.Run("a push to the home reports a missing record and a read repairs it", func(t *testing.T) {
+		ctx := t.Context()
+		if err := r.Operator().SetHomeGuards(ctx, hometest.Path, api.HomeGuards{Forward: []string{"forward"}}); err != nil {
+			t.Fatal(err)
+		}
+		n := r.Node(1)
+		first := r.Store(n, "first")[2]
+		second := r.Store(n, "second", first)[2]
+		var was api.Ref
+		for _, commit := range []string{first, second} {
+			r.Set(func(_ http.ResponseWriter, q *http.Request) bool {
+				if hometest.IsSwap(q) {
+					store.failRecord.Store(true)
+				}
+				return false
+			})
+			got, err := n.SwapRef(ctx, "forward", was.Generation, commit)
+
+			store.failRecord.Store(false)
+			if err != nil || got.Commit != commit || got.Generation != r.AtHome("forward").Generation || r.AtHome("forward").Commit != commit {
+				t.Fatalf("push = %+v, %v", got, err)
+			}
+			if !got.RecordPending {
+				t.Errorf("push gave plain success: %+v", got)
+			}
+			if cur, err := db.HomeRef(ctx, hometest.Repo, "forward"); err != nil || cur != was.Commit {
+				t.Fatalf("before read = %s, %v, want %s", cur, err, was.Commit)
+			}
+			r.At("forward", commit)
+			if cur, err := db.HomeRef(ctx, hometest.Repo, "forward"); err != nil || cur != commit {
+				t.Fatalf("after read = %s, %v, want %s", cur, err, commit)
+			}
+			was = got
+		}
+	})
 }
 
 // TestAReleaseTagGoesStraightToTheHome covers a person or a job that gets no word on where an annotated tag goes, a grant

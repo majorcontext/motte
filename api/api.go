@@ -264,9 +264,10 @@ type PutLayerChunksRequest struct {
 // Ref is one ref of a repository. Commit is 40 lowercase hex digits.
 // Generation is never reused, even when the ref is deleted and created again.
 type Ref struct {
-	Name       string `json:"name"`
-	Commit     string `json:"commit"`
-	Generation int64  `json:"generation"`
+	RecordPending bool   `json:"record_pending,omitempty"`
+	Name          string `json:"name"`
+	Commit        string `json:"commit"`
+	Generation    int64  `json:"generation"`
 	// Protected and Fixed tell the key of another server that a write of the ref will be refused. Only such a key gets them.
 	Protected bool `json:"protected,omitempty"`
 	Fixed     bool `json:"fixed,omitempty"`

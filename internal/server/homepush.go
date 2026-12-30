@@ -32,15 +32,15 @@ const (
 
 // writeRefOrHome is writeRefAs for the ref routes. A write of a node on a repository with a home elsewhere goes on to
 // the home. The check for it is the refusal of the write here, so any other repository takes no step more.
-func (s *Server) writeRefOrHome(r *http.Request, c call, w refWrite) (meta.Ref, error) {
+func (s *Server) writeRefOrHome(r *http.Request, c call, w refWrite) (api.Ref, error) {
 	ref, err := s.writeRefAs(r.Context(), c, w)
 	var elsewhere *meta.HomeElsewhere
 	if c.claims.Scope != grant.ScopeNode || !errors.As(err, &elsewhere) {
-		return ref, err
+		return refView(ref), err
 	}
 	hr, err := s.homeOf(r.Context(), c.repo, err)
 	if hr == nil {
-		return meta.Ref{}, err
+		return api.Ref{}, err
 	}
 	hr.wait = hr.h.patience()
 	defer hr.wait.Stop()
@@ -49,58 +49,58 @@ func (s *Server) writeRefOrHome(r *http.Request, c call, w refWrite) (meta.Ref, 
 
 // pushHome sends the commit of w to the home and then moves the ref there. The ref moves last, so a push that ends at
 // any point before leaves only commits that no ref names.
-func (s *Server) pushHome(r *http.Request, c call, hr *homeRead, w refWrite) (meta.Ref, error) {
+func (s *Server) pushHome(r *http.Request, c call, hr *homeRead, w refWrite) (api.Ref, error) {
 	ctx, repo := r.Context(), c.claims.Repo
 	live := func() error {
 		_, err := s.fenced(c).Live(ctx, c.claims.WS, c.claims.Epoch, repo)
 		return authError(err)
 	}
 	if err := live(); err != nil {
-		return meta.Ref{}, err
+		return api.Ref{}, err
 	}
 	if !w.Remove {
 		if err := s.drainBefore(ctx, repo, w.SHA); err != nil {
-			return meta.Ref{}, err
+			return api.Ref{}, err
 		}
 		switch err := s.requireCommit(ctx, c, w.SHA); {
 		case errors.Is(err, errNotFastForward):
-			return meta.Ref{}, &meta.HomeElsewhere{Home: hr.h.name}
+			return api.Ref{}, &meta.HomeElsewhere{Home: hr.h.name}
 		case err != nil:
-			return meta.Ref{}, err
+			return api.Ref{}, err
 		}
 	}
 	cur, err := s.homeRef(r, hr, w.Name)
 	absent := errors.Is(err, store.ErrNotFound)
 	switch {
 	case err != nil && !absent:
-		return meta.Ref{}, err
+		return api.Ref{}, err
 	case cur.Closed:
-		return meta.Ref{}, &homeError{code: api.CodeHomeUnavailable, home: hr.h.name, reason: homeClosed}
+		return api.Ref{}, &homeError{code: api.CodeHomeUnavailable, home: hr.h.name, reason: homeClosed}
 	case cur.Protected:
-		return meta.Ref{}, errProtected
+		return api.Ref{}, errProtected
 	case cur.Fixed:
-		return meta.Ref{}, meta.ErrRefFixed
+		return api.Ref{}, meta.ErrRefFixed
 	case absent && w.Expect != 0:
-		return meta.Ref{}, &meta.RefConflict{}
+		return api.Ref{}, &meta.RefConflict{}
 	case !absent && cur.Generation != w.Expect:
-		return meta.Ref{}, &meta.RefConflict{Current: &meta.Ref{Name: cur.Name, Commit: cur.Commit, Generation: cur.Generation}}
+		return api.Ref{}, &meta.RefConflict{Current: &meta.Ref{Name: cur.Name, Commit: cur.Commit, Generation: cur.Generation}}
 	}
 	accepted, guarded, err := s.guardPush(r, hr, w, absent)
 	if err != nil {
-		return meta.Ref{}, err
+		return api.Ref{}, err
 	}
 	id, err := s.index.HomeActorID(ctx, hr.h.name, c.claims.WS)
 	if err != nil {
-		return meta.Ref{}, err
+		return api.Ref{}, err
 	}
 	actor := &grant.OnBehalf{Principal: id}
 	if !w.Remove {
 		if err := s.waitPush(ctx, hr, w, actor); err != nil {
-			return meta.Ref{}, err
+			return api.Ref{}, err
 		}
 	}
 	if err := live(); err != nil {
-		return meta.Ref{}, err
+		return api.Ref{}, err
 	}
 	ref, err := hr.h.swap(ctx, repo, w, actor)
 	switch {
@@ -110,15 +110,17 @@ func (s *Server) pushHome(r *http.Request, c call, hr *homeRead, w refWrite) (me
 		s.sawRefs(hr, false, []api.Ref{{Name: ref.Name, Commit: ref.Commit, Generation: ref.Generation}})
 	}
 	if err != nil || !guarded {
-		return ref, err
+		return refView(ref), err
 	}
-	// A read of the ref makes the same record when this one fails.
+	out := refView(ref)
 	if accepted == "" {
-		_, _ = s.index.AddHomeRefs(ctx, repo, hr.id, map[string]string{w.Name: w.SHA})
+		n, err := s.index.AddHomeRefs(ctx, repo, hr.id, map[string]string{w.Name: w.SHA})
+		out.RecordPending = err != nil || n != 1
 	} else {
-		_ = s.index.MoveHomeRef(ctx, meta.HomeRefMove{Repo: repo, HomeID: hr.id, Name: w.Name, Old: accepted, Commit: w.SHA, Under: &hr.guards})
+		err = s.index.MoveHomeRef(ctx, meta.HomeRefMove{Repo: repo, HomeID: hr.id, Name: w.Name, Old: accepted, Commit: w.SHA, Under: &hr.guards})
+		out.RecordPending = err != nil
 	}
-	return ref, nil
+	return out, nil
 }
 
 func (s *Server) guardPush(r *http.Request, hr *homeRead, w refWrite, absent bool) (accepted string, guarded bool, err error) {
