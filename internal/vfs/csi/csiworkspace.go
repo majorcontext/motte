@@ -162,7 +162,7 @@ func (p *NodePlugin) histDir(repo string) string {
 }
 
 func (p *NodePlugin) removeWorkspace(ctx context.Context, ws transport.Workspace, rec transport.Reclaimer, own ownership) (*csi.NodeUnpublishVolumeResponse, error) {
-	if err := p.removeCtlDir(ws.StateDir, own); err != nil {
+	if err := p.removeCtlDir(ctx, ws.StateDir, own); err != nil {
 		return nil, err
 	}
 	if rec != nil {

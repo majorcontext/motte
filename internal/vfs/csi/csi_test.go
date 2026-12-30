@@ -630,3 +630,16 @@ func TestAFailedAttachLeavesTheHostToTheTransport(t *testing.T) {
 	}
 	h.Close()
 }
+
+func TestPublishAndUnpublishThroughAStateLink(t *testing.T) {
+	t.Parallel()
+	p, _, tgt := newPlugin(t)
+	link := p.StateDir + "-link"
+	must(t, os.Symlink(p.StateDir, link))
+	defer os.Remove(link)
+	var err error
+	p.StateDir, err = ResolveStateDir(link)
+	must(t, err)
+	must(t, publishVol(p, "v1", "b", tgt, "ws"))
+	must(t, unpublishVol(p, "v1", tgt))
+}

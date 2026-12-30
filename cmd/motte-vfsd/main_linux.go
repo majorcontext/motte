@@ -67,6 +67,11 @@ func runCSI(ctx context.Context, args []string) error {
 	if *handoffSock != "" && !*takeover {
 		return errors.New("-handoff-socket needs -takeover")
 	}
+	resolved, resolveErr := csi.ResolveStateDir(*state)
+	if resolveErr != nil {
+		return resolveErr
+	}
+	*state = resolved
 	cacheDir := filepath.Join(*state, "cache")
 	handoff := cmp.Or(*handoffSock, filepath.Join(*state, "csi-handoff.sock"))
 	if err := checkCSITakeoverFlags(*takeover, *intree, *endpoint, handoff); err != nil {
