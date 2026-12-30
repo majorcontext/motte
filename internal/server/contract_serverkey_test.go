@@ -215,6 +215,10 @@ func TestAGrantOfAnotherServerIsRefusedOutsideItsRights(t *testing.T) {
 	device, kid := r.device(meta.KeyFile, "dev@example.test", r.Text)
 	r.v.Audience = audience
 	acceptsAGrantThatNamesThisServer(t, r, grant.Signer{Kid: kid, Key: device})
+	personless := serverClaims(grant.ScopeWrite, r.Text)
+	personless.OnBehalf = nil
+	_, personlessErr := r.Client(r.Mint(t, key, personless)).SwapRef(t.Context(), "without-person", 0, r.root)
+	failsWith(t, personlessErr, 401, api.CodeUnauthorized)
 	with := func(change func(*grant.Claims)) grant.Claims {
 		c := serverClaims(grant.ScopeRead, r.Text)
 		change(&c)

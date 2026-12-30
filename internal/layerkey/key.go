@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"go.majorcontext.com/motte/internal/gitpack"
 )
 
 const (
@@ -101,6 +103,15 @@ func validate(platform, mount string, roots []string, tools []Tool, files []File
 	return validateFiles(files)
 }
 
+func ControlRoot(root string) bool {
+	for part := range strings.SplitSeq(root, "/") {
+		if gitpack.ControlName(part) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateBase(platform, mount string, roots []string, tools []Tool) error {
 	if platform == "" || !utf8.ValidString(platform) {
 		return errors.New("platform is empty or not UTF-8")
@@ -112,6 +123,9 @@ func validateBase(platform, mount string, roots []string, tools []Tool) error {
 		return errors.New("no root")
 	}
 	for i, r := range roots {
+		if ControlRoot(r) {
+			return fmt.Errorf("root %q contains a control name", r)
+		}
 		if err := treePath(r); err != nil {
 			return err
 		}

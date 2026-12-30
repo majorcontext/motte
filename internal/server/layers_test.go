@@ -57,6 +57,13 @@ func TestLayerRowNeverNamesAMissingObject(t *testing.T) {
 		}
 		return l.put(t, "tree", []byte(b.String()))
 	}
+	for _, control := range []string{".git", ".JJ"} {
+		child := l.put(t, "tree", []byte(entry("100644", control, blob)))
+		root := l.put(t, "tree", []byte(entry("40000", "pkg", child)))
+		if _, err := l.c.PutLayer(ctx, layerKey, root, 1, 1); err == nil {
+			t.Fatalf("stored layer with %s", control)
+		}
+	}
 	deepGood := sub(blob)
 	deepBad := sub(blob, ghost)
 	for name, root := range map[string]string{

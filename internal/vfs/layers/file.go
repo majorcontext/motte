@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"sort"
 
+	"go.majorcontext.com/motte/internal/layerkey"
 	"go.majorcontext.com/motte/internal/strictjson"
 	"go.majorcontext.com/motte/volume"
 )
@@ -55,6 +56,11 @@ func Resolve(read func(name string) ([]byte, error), env volume.LayerEnv) ([]Dec
 	for i, l := range f.Layers {
 		if len(l.Roots) > maxLayerListLen || len(l.Files) > maxLayerListLen || len(l.Tools) > maxLayerListLen {
 			return nil, fmt.Errorf("%w: layer %d has more than %d roots, files or tools", ErrFile, i, maxLayerListLen)
+		}
+		for _, root := range l.Roots {
+			if layerkey.ControlRoot(root) {
+				return nil, fmt.Errorf("%w: layer %d has a control name in a root", ErrFile, i)
+			}
 		}
 		d := Declaration{Platform: env.Platform, Mount: env.Mount, Roots: l.Roots, Files: l.Files, Index: i}
 		names := append([]string(nil), l.Tools...)

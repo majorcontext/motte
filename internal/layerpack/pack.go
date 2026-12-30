@@ -261,6 +261,9 @@ func (p *packer) dir(ctx context.Context, dir string, depth int) (*node, error) 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if gitpack.ControlName(e.Name()) {
+			continue
+		}
 		n, err := p.entry(ctx, path.Join(dir, e.Name()), e, depth)
 		if err != nil {
 			return nil, err

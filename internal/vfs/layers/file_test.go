@@ -33,6 +33,7 @@ func TestResolveJoinsTheFileWithTheEnvironment(t *testing.T) {
 		t.Errorf("no file: %v, %v", got, err)
 	}
 	for name, doc := range map[string]string{
+		"control root":  `{"version":1,"layers":[{"roots":["a/.jj/x"],"files":["f"]}]}`,
 		"not JSON":      "x",
 		"version 2":     `{"version":2,"layers":[]}`,
 		"no version":    `{"layers":[]}`,

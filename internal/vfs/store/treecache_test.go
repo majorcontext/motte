@@ -61,6 +61,46 @@ func (g *gatedTrees) TreeBulk(context.Context, gitpack.SHA, int) ([]*store.Tree,
 	return g.trees, nil
 }
 
+func TestARunningTreeReadIsNotSharedAcrossRepositories(t *testing.T) {
+	t.Parallel()
+	daemon := t.TempDir()
+	dirs := []string{t.TempDir(), t.TempDir()}
+	synctest.Test(t, func(t *testing.T) {
+		root := treeOf(t.Name(), 1)
+		a := &gatedTrees{gate: make(chan struct{}), trees: []*store.Tree{root}}
+		b := &gatedTrees{gate: make(chan struct{}), trees: []*store.Tree{root}}
+		close(b.gate)
+		caches := []*store.Cache{store.NewCache(a, dirs[0]), store.NewCache(b, dirs[1])}
+		for i, repo := range []string{"a", "b"} {
+			caches[i].Trees = store.TreesOf(daemon + repo)
+		}
+		done := make(chan struct{}, 1)
+		go func() {
+			if got, err := caches[0].Tree(t.Context(), root.SHA); err != nil || got != root {
+				t.Errorf("first repository: Tree = %v, %v", got, err)
+			}
+		}()
+		synctest.Wait()
+		go func() {
+			if got, err := caches[1].Tree(t.Context(), root.SHA); err != nil || got != root {
+				t.Errorf("second repository: Tree = %v, %v", got, err)
+			}
+			done <- struct{}{}
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Error("the second repository waited for the first repository's tree read")
+		}
+		if a.reads.Load() != 1 || b.reads.Load() != 1 {
+			t.Errorf("tree reads = %d, %d, want one per repository", a.reads.Load(), b.reads.Load())
+		}
+		close(a.gate)
+		synctest.Wait()
+	})
+}
+
 func TestTheNextTryTakesTheReadThatTheCacheCannotHold(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

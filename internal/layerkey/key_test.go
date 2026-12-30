@@ -89,6 +89,8 @@ func TestInvalidInputsHaveNoKey(t *testing.T) {
 		"relative mount": func(in *Inputs) { in.Mount = "work/app" },
 		"unclean mount":  func(in *Inputs) { in.Mount = "/work/../app" },
 		"root mount":     func(in *Inputs) { in.Mount = "/" },
+		"control root":   func(in *Inputs) { in.Roots = []string{"pkg/.Git"} },
+		"below control":  func(in *Inputs) { in.Roots = []string{".jj/data"} },
 		"no roots":       func(in *Inputs) { in.Roots = nil },
 		"absolute root":  func(in *Inputs) { in.Roots[0] = "/node_modules" },
 		"parent root":    func(in *Inputs) { in.Roots[0] = "../x" },

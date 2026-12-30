@@ -147,7 +147,10 @@ func decode(t *testing.T, m *memStore, sha gitpack.SHA) []store.Entry {
 func TestPackKeepsRootsPathsModesAndLinks(t *testing.T) {
 	t.Parallel()
 	m := newStore()
-	res, err := Pack(t.Context(), tree(), m, opts())
+	fsys := tree()
+	fsys["node_modules/.git/config"] = &fstest.MapFile{Data: []byte("x")}
+	fsys["node_modules/a/.JJ"] = &fstest.MapFile{Data: []byte("y")}
+	res, err := Pack(t.Context(), fsys, m, opts())
 	if err != nil {
 		t.Fatal(err)
 	}
