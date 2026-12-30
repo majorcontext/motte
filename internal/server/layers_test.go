@@ -58,11 +58,20 @@ func TestLayerRowNeverNamesAMissingObject(t *testing.T) {
 		return l.put(t, "tree", []byte(b.String()))
 	}
 	for _, control := range []string{".git", ".JJ"} {
-		child := l.put(t, "tree", []byte(entry("100644", control, blob)))
-		root := l.put(t, "tree", []byte(entry("40000", "pkg", child)))
-		if _, err := l.c.PutLayer(ctx, layerKey, root, 1, 1); err == nil {
-			t.Fatalf("stored layer with %s", control)
+		top := l.put(t, "tree", []byte(entry("40000", control, sub(blob))))
+		if _, err := l.c.PutLayer(ctx, layerKey, top, 1, 1); !errors.Is(err, client.ErrObjectInvalid) {
+			t.Fatalf("top-level %s: %v, want ErrObjectInvalid", control, err)
 		}
+	}
+	x := l.put(t, "tree", []byte(entry("40000", ".git", sub(blob))))
+	modules := l.put(t, "tree", []byte(entry("40000", "x", x)))
+	root := l.put(t, "tree", []byte(entry("40000", "node_modules", modules)))
+	key := strings.Repeat("b", 64)
+	if _, err := l.c.PutLayer(ctx, key, root, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := l.c.Layer(ctx, key); err != nil || got.Tree != root {
+		t.Fatalf("read layer = %+v, %v, want tree %s", got, err, root)
 	}
 	deepGood := sub(blob)
 	deepBad := sub(blob, ghost)

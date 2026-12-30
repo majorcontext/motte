@@ -225,7 +225,7 @@ func (s *Server) layerClosure(ctx context.Context, repo store.Repo, root gitpack
 		}
 		for _, t := range fresh {
 			for _, e := range t.Entries {
-				if e.Mode == 0o160000 || gitpack.ControlName(e.Name) {
+				if e.Mode == 0o160000 || t.SHA == root && gitpack.ControlName(e.Name) {
 					return 0, 0, store.ErrInvalid
 				}
 				if e.Mode != 0o40000 {
