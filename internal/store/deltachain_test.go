@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -28,10 +29,9 @@ func TestAReadOfADeepDeltaChainReadsItsBasesTogether(t *testing.T) {
 	}
 }
 
-func readDeltaChain(t *testing.T, padding int) {
-	w := newWorld(t)
+// chainPack is a pack of one blob and a chain of deltas on it, links blobs in all, behind padding bytes of another blob.
+func chainPack(links, padding int) (pack, idx []byte, last gitpack.SHA) {
 	rng := rand.New(rand.NewPCG(13, 14))
-	const links = 24
 	count := byte(links)
 	if padding > 0 {
 		count++
@@ -44,7 +44,6 @@ func readDeltaChain(t *testing.T, padding int) {
 		es = append(es, gitpack.IdxEntry{Name: gitpack.Hash(gitpack.Blob, pad), Off: uint32(len(body))})
 		body = append(body, entryBytes(3, nil, pad)...)
 	}
-	var last gitpack.SHA
 	prev := 0
 	var prevData []byte
 	for i := range links {
@@ -61,10 +60,28 @@ func readDeltaChain(t *testing.T, padding int) {
 		prev, prevData = at, data
 	}
 	sum := sha1.Sum(body)
-	pack := append(body, sum[:]...)
 	slices.SortFunc(es, func(a, b gitpack.IdxEntry) int { return bytes.Compare(a.Name[:], b.Name[:]) })
+	return append(body, sum[:]...), gitpack.BuildIdx(es, sum), last
+}
+
+func TestAnImportRefusesADeltaChainOverTheDepthOfGit(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	for links, want := range map[int]error{gitpack.MaxImportDepth + 1: nil, gitpack.MaxImportDepth + 2: store.ErrDeltaDepth} {
+		pack, idx, _ := chainPack(links, 0)
+		id := sha256.Sum256(pack)
+		if err := w.svc.ImportPack(t.Context(), repo, hex.EncodeToString(id[:]), idx, pack); !errors.Is(err, want) {
+			t.Errorf("an import of a blob and a chain of %d deltas on it: %v, want %v", links-1, err, want)
+		}
+	}
+}
+
+func readDeltaChain(t *testing.T, padding int) {
+	w := newWorld(t)
+	const links = 24
+	pack, idx, last := chainPack(links, padding)
 	id := sha256.Sum256(pack)
-	if err := w.svc.ImportPack(t.Context(), repo, hex.EncodeToString(id[:]), gitpack.BuildIdx(es, sum), pack); err != nil {
+	if err := w.svc.ImportPack(t.Context(), repo, hex.EncodeToString(id[:]), idx, pack); err != nil {
 		t.Fatal(err)
 	}
 	spy := &headerSpy{Store: w.mem, key: hex.EncodeToString(id[:]), size: int64(len(pack))}

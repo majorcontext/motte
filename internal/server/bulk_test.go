@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.majorcontext.com/motte/client"
 	"go.majorcontext.com/motte/internal/bucket"
@@ -51,7 +52,7 @@ func TestASmallReadAndAWriteDoNotWaitForBulkReadsOrForLargeUploads(t *testing.T)
 	ts := testserver.Start(t)
 	stack := testhook.Of(ts)
 	slow := &slowPacks{Store: stack.Bucket, open: make(chan struct{})}
-	srv := server.New(server.Config{Meta: stack.Meta, Bucket: bucket.Limit(slow, bucket.NewSlots(bucket.DefaultReads, bucket.ReservedReads)), Verifier: stack.Verifier})
+	srv := server.New(server.Config{Meta: stack.Meta, Bucket: bucket.Limit(slow, bucket.NewSlots(bucket.DefaultReads, bucket.ReservedReads)), Verifier: stack.Verifier, Limits: server.Limits{BodyPause: time.Hour}})
 	testcount.Add(t, testcount.Servers)
 	web := httptest.NewServer(srv.Handler())
 	t.Cleanup(srv.Close)
@@ -105,6 +106,7 @@ func TestASmallReadAndAWriteDoNotWaitForBulkReadsOrForLargeUploads(t *testing.T)
 		wg.Go(func() {
 			body, never := io.Pipe()
 			context.AfterFunc(ctx, func() { _ = never.CloseWithError(context.Canceled) })
+			go func() { _, _ = never.Write([]byte("{")) }()
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.url+"/v1/vcs/objects", body)
 			if err != nil {
 				t.Error(err)

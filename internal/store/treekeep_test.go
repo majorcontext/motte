@@ -458,6 +458,50 @@ func TestRequestsThatWaitForABuildHoldNoMemoryTheBuildNeeds(t *testing.T) {
 	}
 }
 
+func TestABuildThatWaitsForMemoryHoldsNoBuildSlot(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	trees := []gitpack.SHA{coldTree(t, w, 6), coldTree(t, w, 7)}
+	waiting, gate, errs := make(chan struct{}), make(chan struct{}), make(chan error, len(trees))
+	for _, tree := range trees {
+		r := &request{svc: w.svc}
+		r.wait = func() {
+			if r.calls == 1 {
+				waiting <- struct{}{}
+				<-gate
+			}
+		}
+		go func() { _, err := w.svc.TreeIndex(t.Context(), repo, tree, r.ensure, r.idle); r.idle(); errs <- err }()
+	}
+	<-waiting
+	<-waiting
+	var objs []gitpack.Object
+	wide := dirNode{}
+	for i := range 8 {
+		d := dirNode{}
+		for j := range 300 {
+			d[fmt.Sprintf("%0250d", j)] = fmt.Sprint(i)
+		}
+		wide[fmt.Sprint(i)] = d
+	}
+	tree := putDir(&objs, wide)
+	if _, err := w.svc.PutObjects(t.Context(), repo, objs); err != nil {
+		t.Fatal(err)
+	}
+	other, most := &request{svc: w.svc}, int64(0)
+	other.wait = func() { most = max(most, other.held) }
+	if _, err := w.svc.TreeIndex(t.Context(), repo, tree, other.ensure, other.idle); err != nil || most != 8<<20 {
+		t.Errorf("a build of 650 KB of trees beside two builds that wait for memory: %v with a hold of %d, want 8 MiB", err, most)
+	}
+	other.idle()
+	close(gate)
+	for range trees {
+		if err := <-errs; err != nil {
+			t.Errorf("a build that waited for memory: %v", err)
+		}
+	}
+}
+
 func TestTheRequestThatRunsASharedBuildReturnsItsOwnFailure(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)

@@ -129,6 +129,10 @@ const (
 	// MaxObjectBytes, and only a whole one: a delta of it, or on it, never resolves.
 	MaxLargeObjectBytes = 256 << 20
 	maxDeltaDepth       = 512
+	// MaxImportDepth is the longest delta chain of a pack that Verify accepts: the default depth of git, which its
+	// packs do not pass. A read of an object resolves its chain from the first base, so a longer chain costs every read
+	// of the pack. A pack that is stored reads up to maxDeltaDepth.
+	MaxImportDepth = 50
 	// verifyCacheBytes holds the resolved bases while a pack is verified, and
 	// maxVerifyWork bounds the bytes that verifying one pack may inflate.
 	verifyCacheBytes = 32 << 20
@@ -140,6 +144,7 @@ const (
 
 var (
 	ErrCorrupt  = errors.New("gitpack: corrupt pack or index")
+	ErrDepth    = errors.New("gitpack: a delta chain is longer than MaxImportDepth")
 	ErrTooLarge = errors.New("gitpack: object too large")
 	// ErrDelta is a Stream of an object that the pack stores as a delta.
 	ErrDelta = errors.New("gitpack: object is stored as a delta")
@@ -274,6 +279,9 @@ func (p *Pack) VerifyEach(ctx context.Context, idx, pack []byte, names Names, ea
 		}
 		if err != nil {
 			return ErrCorrupt
+		}
+		if r.depth > MaxImportDepth {
+			return ErrDepth
 		}
 		name, err := names.Of(r.t, r.data)
 		if err != nil {

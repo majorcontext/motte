@@ -49,6 +49,9 @@ var (
 	ErrLacksParent = errors.New("store: the repository lacks a parent of the pack")
 	// ErrDuplicateName is a tree that names an entry twice. It is also an ErrInvalid.
 	ErrDuplicateName = fmt.Errorf("%w: a tree names an entry twice", ErrInvalid)
+	// ErrDeltaDepth is an imported pack with a delta chain of more than gitpack.MaxImportDepth deltas. It is also an
+	// ErrInvalid.
+	ErrDeltaDepth = fmt.Errorf("%w: a delta chain of the pack is too long", ErrInvalid)
 	// ErrBulkStop is the answer of the grow function of TreeBulk that ends the read early, with the trees that it has. For
 	// the first tree, TreeBulk reads on as if grow had answered nil. Any other error of grow ends the read with that error.
 	ErrBulkStop = errors.New("store: end the bulk read")
@@ -680,6 +683,9 @@ func (s *Service) importPack(ctx context.Context, repo Repo, id string, idx, pac
 	}); err != nil {
 		if errors.Is(err, gitpack.ErrCorrupt) {
 			return ErrInvalid
+		}
+		if errors.Is(err, gitpack.ErrDepth) {
+			return ErrDeltaDepth
 		}
 		if errors.Is(err, gitpack.ErrTooLarge) {
 			return ErrTooLarge

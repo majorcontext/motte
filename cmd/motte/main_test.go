@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/coder/quartz"
 
@@ -219,5 +220,12 @@ func TestCommandsSendTheHeadersOfTheHeadersFile(t *testing.T) {
 	env["MOTTE_HEADERS_FILE"] = file + ".missing"
 	if code := runKey(t.Context(), []string{"list"}, func(k string) string { return env[k] }, nil, &out, &errOut); code != 1 {
 		t.Errorf("list with an unreadable headers file: exit %d, want 1", code)
+	}
+}
+
+func TestTheServerEndsIdleConnectionsAndSlowHeaders(t *testing.T) {
+	t.Parallel()
+	if hs := httpServer("", nil); hs.IdleTimeout != 620*time.Second || hs.ReadHeaderTimeout != 10*time.Second {
+		t.Errorf("idle %v and headers %v, want 620 s and 10 s", hs.IdleTimeout, hs.ReadHeaderTimeout)
 	}
 }

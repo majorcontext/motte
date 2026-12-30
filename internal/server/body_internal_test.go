@@ -49,15 +49,15 @@ type deadlineWriter struct{ *httptest.ResponseRecorder }
 
 func (deadlineWriter) SetReadDeadline(time.Time) error { return nil }
 
-// firstRead keeps the size of the buffer that its first read fills.
+// firstRead keeps the size of the buffer that the first read after the first byte fills.
 type firstRead struct {
 	io.Reader
 	size int
 }
 
 func (f *firstRead) Read(p []byte) (int, error) {
-	if f.size == 0 {
-		f.size = len(p)
+	if f.size == 0 && len(p) > 1 {
+		f.size = len(p) + 1
 	}
 	return f.Reader.Read(p)
 }

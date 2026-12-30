@@ -81,6 +81,7 @@ type Limits struct {
 	// WriteStall is the longest that a write of one chunk of a response waits for its client to read.
 	WriteStall           time.Duration
 	BodyTimeout          time.Duration
+	BodyStart, BodyPause time.Duration
 	SearchFiles          int
 	SearchDeadline       time.Duration
 	HistoryDeadline      time.Duration
@@ -333,7 +334,7 @@ func Start(t testing.TB, opts ...Option) *Server {
 			if prev != nil {
 				prev(c)
 			}
-			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall, SearchFiles: l.SearchFiles, SearchDeadline: l.SearchDeadline, SmallDrain: l.SmallDrain, SmallAdmission: l.SmallAdmission, History: l.History, HistoryDeadline: l.HistoryDeadline, HistoryPage: l.HistoryPage, HistoryTrees: l.HistoryTrees, HistoryEntries: l.HistoryEntries, HistoryCommitData: l.HistoryCommitData, HistoryCommitChanges: l.HistoryCommitChanges, HistoryCommitTrees: l.HistoryCommitTrees, HistoryCommitEntries: l.HistoryCommitEntries, HistorySteps: l.HistorySteps, HistoryCommits: l.HistoryCommits, HistoryPath: l.HistoryPath, HistoryRanges: l.HistoryRanges, HistoryRequestRanges: l.HistoryRequestRanges, BodyTimeout: l.BodyTimeout, HomeWait: l.HomeWait, HomeCall: l.HomeCall, HomeIdle: l.HomeIdle, AncestorWalk: l.AncestorWalk, HomeHistory: l.HomeHistory}
+			c.Limits = server.Limits{Object: l.Object, DecodeWindow: l.Window, TreeReserve: l.TreeFirst, TreeSlack: l.TreeFixed, FetchLarge: l.FetchLarge, FetchSlots: l.FetchSlots, LayerBulk: l.LayerBulk, LayerRows: l.LayerRows, LayerBytes: l.LayerBytes, LayerAge: l.LayerAge, LayerTimeout: l.LayerTimeout, LayerBulkBytes: l.LayerBulkBytes, PositionPage: l.PositionPage, WriteStall: l.WriteStall, SearchFiles: l.SearchFiles, SearchDeadline: l.SearchDeadline, SmallDrain: l.SmallDrain, SmallAdmission: l.SmallAdmission, History: l.History, HistoryDeadline: l.HistoryDeadline, HistoryPage: l.HistoryPage, HistoryTrees: l.HistoryTrees, HistoryEntries: l.HistoryEntries, HistoryCommitData: l.HistoryCommitData, HistoryCommitChanges: l.HistoryCommitChanges, HistoryCommitTrees: l.HistoryCommitTrees, HistoryCommitEntries: l.HistoryCommitEntries, HistorySteps: l.HistorySteps, HistoryCommits: l.HistoryCommits, HistoryPath: l.HistoryPath, HistoryRanges: l.HistoryRanges, HistoryRequestRanges: l.HistoryRequestRanges, BodyTimeout: l.BodyTimeout, BodyStart: l.BodyStart, BodyPause: l.BodyPause, HomeWait: l.HomeWait, HomeCall: l.HomeCall, HomeIdle: l.HomeIdle, AncestorWalk: l.AncestorWalk, HomeHistory: l.HomeHistory}
 		}
 	}
 	if o.meta != nil && (o.postgres || o.memory) {

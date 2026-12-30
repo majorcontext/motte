@@ -21,6 +21,8 @@ import (
 	"go.majorcontext.com/motte/meta"
 )
 
+const deltaDepthMessage = "a delta chain of the pack has more than 50 deltas; pack it again with a depth of at most 50"
+
 // errMemoryBusy is the end of a wait for memory that passed Limits.MemoryWait.
 var errMemoryBusy = errors.New("server: the request waited too long for memory")
 
@@ -84,6 +86,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeError(w, api.CodePathNotFound, "the commit has no file at the path", nil)
 	case errors.Is(err, store.ErrDuplicateName):
 		s.writeError(w, api.CodeObjectInvalid, "a tree names an entry twice", nil)
+	case errors.Is(err, store.ErrDeltaDepth):
+		s.writeError(w, api.CodeObjectInvalid, deltaDepthMessage, map[string]any{"reason": "delta_depth", "max": gitpack.MaxImportDepth})
 	case errors.As(err, &attack):
 		s.writeError(w, api.CodeObjectInvalid, attack.Error(), map[string]any{"reason": "sha1_collision", "object": attack.Name.String()})
 	case errors.Is(err, store.ErrInvalid):
@@ -227,6 +231,8 @@ func (s *Server) streamError(r *http.Request, err error) api.Error {
 		return api.Error{Code: api.CodeHistoryIncomplete, Message: "the repository lacks an object that the commit reaches"}
 	case errors.Is(err, store.ErrDuplicateName):
 		return api.Error{Code: api.CodeObjectInvalid, Message: "a tree names an entry twice"}
+	case errors.Is(err, store.ErrDeltaDepth):
+		return api.Error{Code: api.CodeObjectInvalid, Message: deltaDepthMessage}
 	case errors.Is(err, store.ErrInvalid):
 		return api.Error{Code: api.CodeObjectInvalid, Message: "invalid object name or content"}
 	case errors.Is(err, store.ErrTooLarge):

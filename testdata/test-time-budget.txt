@@ -110,7 +110,8 @@ calibrate 0.037
 # The test of bodies that do not arrive starts one server.
 # The walk of a branch on a service with empty caches starts a server and a replica: 2.
 # The two tests of the chunks of a layer start one server each, on one schema each.
-count internal/server servers 182
+# The two tests of a body that has not begun, or that begins late or pauses, start one server each.
+count internal/server servers 184
 # TestClientsThatStopReadingDoNotHoldTheMemoryBudget starts one PostgreSQL schema with a short write stall.
 # The search contract runs on PostgreSQL too: 1 schema.
 # The list of repositories contract runs on PostgreSQL too: 1 schema.

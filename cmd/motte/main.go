@@ -114,7 +114,7 @@ func run(log *slog.Logger, getenv func(string) string, limit func()) error {
 	if err := srv.Start(group, cfg.maintenance); err != nil {
 		return err
 	}
-	hs := &http.Server{Addr: cfg.listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	hs := httpServer(cfg.listen, srv.Handler())
 	errc := make(chan error, 1)
 	go func() {
 		if cfg.tlsCert != "" {
@@ -156,4 +156,10 @@ func verifier(cfg config) *grant.Verifier {
 		v.BoundImportLife()
 	}
 	return v
+}
+
+// httpServer closes a connection that carries no request for longer than the 600 seconds for which a load balancer
+// commonly keeps a connection to its backend, so that the balancer ends an idle connection and not the server under it.
+func httpServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 620 * time.Second}
 }

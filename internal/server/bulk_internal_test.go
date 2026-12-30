@@ -273,3 +273,23 @@ func TestABodyThatHasEndedGetsNoDeadline(t *testing.T) {
 		}
 	}
 }
+
+func TestABodyGetsNoDeadlineAfterItsLastRead(t *testing.T) {
+	t.Parallel()
+	d := &deadlines{ResponseRecorder: httptest.NewRecorder()}
+	p := &pacedBody{Reader: strings.NewReader("a"), rc: http.NewResponseController(d), pause: time.Hour, end: time.Now().Add(time.Hour)}
+	if _, err := io.ReadAll(p); err != nil || d.set != 3 {
+		t.Errorf("a body of one read and its end: %v, %d deadlines set, want one before each read and one after the read that is not the end", err, d.set)
+	}
+	d = &deadlines{ResponseRecorder: httptest.NewRecorder()}
+	r := httptest.NewRequest("POST", "/", nil)
+	r.Body = io.NopCloser(iotest.DataErrReader(strings.NewReader("a")))
+	s := &Server{limits: Limits{BodyStart: time.Hour, BodyPause: time.Hour}}
+	if err := s.bodyBegun(d, r); err != nil {
+		t.Fatal(err)
+	}
+	err := bodyDeadline(d, r, time.Hour)
+	if b, readErr := io.ReadAll(r.Body); err != nil || readErr != nil || string(b) != "a" || d.set != 1 {
+		t.Errorf("a body that ends with its first byte: %q, %v, %v, %d deadlines set, want only the one of the first byte", b, err, readErr, d.set)
+	}
+}

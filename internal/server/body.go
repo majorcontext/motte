@@ -32,6 +32,9 @@ func bodyDeadline(w http.ResponseWriter, r *http.Request, d time.Duration) error
 	if d > 0 {
 		end = time.Now().Add(d)
 	}
+	if p, ok := r.Body.(*pacedBody); ok {
+		p.end = end
+	}
 	// A writer without a connection, as an adapter around Handler can give, has nothing to end.
 	if err := http.NewResponseController(w).SetReadDeadline(end); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return err
@@ -39,9 +42,63 @@ func bodyDeadline(w http.ResponseWriter, r *http.Request, d time.Duration) error
 	return r.Context().Err()
 }
 
-// place waits for a place in line to read the body of r, and gives the body d to arrive from then on.
-func place(w http.ResponseWriter, r *http.Request, line *places, d time.Duration) (leave func(), err error) {
-	if err := bodyDeadline(w, r, 0); err != nil {
+// pacedBody is a body that has begun to arrive. Each of its reads ends after pause, and at the end of the whole body
+// when that comes first, so a sender that stops does not keep what the request holds until that end.
+type pacedBody struct {
+	io.Reader
+	io.Closer
+	rc    *http.ResponseController
+	pause time.Duration
+	end   time.Time
+}
+
+func (p *pacedBody) Read(b []byte) (int, error) {
+	next := time.Now().Add(p.pause)
+	if !p.end.IsZero() && p.end.Before(next) {
+		next = p.end
+	}
+	_ = p.rc.SetReadDeadline(next)
+	n, err := p.Reader.Read(b)
+	// net/http takes the deadline away at the end of a body and then watches the connection: a deadline set again there
+	// would cancel the request while it works.
+	if err == nil {
+		_ = p.rc.SetReadDeadline(p.end)
+	}
+	return n, err
+}
+
+// bodyBegun waits for the first byte of the body of r, for at most Limits.BodyStart, and then takes the deadline away.
+// A request calls it before it takes a place for its body, so a connection that sends no body holds none.
+func (s *Server) bodyBegun(w http.ResponseWriter, r *http.Request) error {
+	if err := bodyDeadline(w, r, s.limits.BodyStart); err != nil {
+		return err
+	}
+	if _, stored := r.Body.(storedBody); stored || r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	var first [1]byte
+	n, err := r.Body.Read(first[:])
+	for n == 0 && err == nil {
+		n, err = r.Body.Read(first[:])
+	}
+	switch {
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return errBodyLate
+	case err == io.EOF:
+		// The body is complete, and net/http watches the connection from here on: it gets no deadline again.
+		r.Body = storedBody{bytes.NewReader(first[:n])}
+		return nil
+	case err != nil:
+		return errBody
+	}
+	r.Body = &pacedBody{Reader: io.MultiReader(bytes.NewReader(first[:]), r.Body), Closer: r.Body, rc: http.NewResponseController(w), pause: s.limits.BodyPause}
+	return bodyDeadline(w, r, 0)
+}
+
+// place waits for the first byte of the body of r and then for a place in line to read it, and gives the body d to
+// arrive from then on.
+func (s *Server) place(w http.ResponseWriter, r *http.Request, line *places, d time.Duration) (leave func(), err error) {
+	if err := s.bodyBegun(w, r); err != nil {
 		return nil, err
 	}
 	if leave, err = line.enter(r.Context(), callerIn(r.Context())); err != nil {
@@ -183,7 +240,7 @@ func (s *Server) receiveFetch(w http.ResponseWriter, r *http.Request, cost func(
 
 func (s *Server) receiveIn(w http.ResponseWriter, r *http.Request, line *places, d time.Duration, limit int64, cost func(bodyLen int64) int64, inflate bool) ([]byte, func(), error) {
 	start := time.Now()
-	leave, err := place(w, r, line, d)
+	leave, err := s.place(w, r, line, d)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -230,7 +287,7 @@ func (s *Server) requestBody(w http.ResponseWriter, r *http.Request, limit int64
 	if limit > smallUpload && !smallBody(r, smallUpload, false) {
 		line, d = s.readers, uploadTimeout
 	}
-	leave, err := place(w, r, line, d)
+	leave, err := s.place(w, r, line, d)
 	if err != nil {
 		return nil, err
 	}

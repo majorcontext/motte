@@ -26,10 +26,14 @@ type Limits struct {
 	// BodyTimeout is the longest that the body of a request takes to arrive once the server reads it, and the longest
 	// that a body can hold up a request that does not read it. A large upload has more time.
 	BodyTimeout time.Duration
-	LayerBulk   int
-	LayerRows   int
-	LayerBytes  int64
-	LayerAge    time.Duration
+	// BodyStart is the longest that the first byte of a body takes to arrive before the request takes a place or memory
+	// for the body, and BodyPause the longest that a body that has begun waits for its next bytes. The default of each is
+	// 10 seconds, and not more than BodyTimeout.
+	BodyStart, BodyPause time.Duration
+	LayerBulk            int
+	LayerRows            int
+	LayerBytes           int64
+	LayerAge             time.Duration
 	// LayerTimeout is the time limit of the closure check of one PUT of a layer.
 	LayerTimeout time.Duration
 	// LayerBulkBytes is the most tree bytes that one bulk read of the closure check holds.
@@ -86,6 +90,12 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.BodyTimeout <= 0 {
 		l.BodyTimeout = 30 * time.Second
+	}
+	if l.BodyStart <= 0 {
+		l.BodyStart = min(10*time.Second, l.BodyTimeout)
+	}
+	if l.BodyPause <= 0 {
+		l.BodyPause = min(10*time.Second, l.BodyTimeout)
 	}
 	if l.HomeWait <= 0 {
 		l.HomeWait = 20 * time.Second

@@ -18,6 +18,8 @@ const (
 	treeEntryCost      = 300
 	treeIndexFirstRead = 1 << 20
 	treeBuilders       = 2
+	treeBuildFirst     = 4 << 20
+	treeBuildMost      = max(8*treeindex.MaxTreeBytes, treeindex.MaxEntries*treeEntryCost)
 )
 
 func treeKey(repo Repo, tree gitpack.SHA) (string, error) {
@@ -77,13 +79,13 @@ func (s *Service) ownReservation() (ensure func(int64) error, release func()) {
 }
 
 // TreeIndex returns the index of the tree, kept or built now. A build charges its memory to the reservation of the
-// request through ensure, so it waits for memory as the request does. idle releases that reservation: the request calls
-// it before it waits for a build that another request runs or for a build slot, so that no request holds memory while
-// it waits for another one. A request whose own build fails returns that failure; a request whose shared build of
-// another request fails builds again itself, at most twice. A tree that the repository lacks, one with more than
-// treeindex.MaxEntries entries or MaxTreeBytes of tree objects, and a failed check of the index it builds answer
-// ErrNotFound: the caller reads the trees in bulk. ensure raises the reservation of the request to at least the bytes
-// that it is given.
+// request through ensure, so it waits for memory as the request does, and only while it holds no build slot (see
+// buildTreeIndexIn). idle releases that reservation: the request calls it before it waits for a build that another
+// request runs, so that no request holds memory while it waits for another one. A request whose own build fails returns
+// that failure; a request whose shared build of another request fails builds again itself, at most twice. A tree that
+// the repository lacks, one with more than treeindex.MaxEntries entries or MaxTreeBytes of tree objects, and a failed
+// check of the index it builds answer ErrNotFound: the caller reads the trees in bulk. ensure raises the reservation of
+// the request to at least the bytes that it is given.
 func (s *Service) TreeIndex(ctx context.Context, repo Repo, tree gitpack.SHA, ensure func(int64) error, idle func()) (out []byte, err error) {
 	ctx, end := StartSpan(ctx, "vcs.tree_index")
 	source := "kept"
@@ -119,14 +121,7 @@ func (s *Service) TreeIndex(ctx context.Context, repo Repo, tree gitpack.SHA, en
 		var ran atomic.Bool
 		ch := s.treeBuilds.DoChan(key, func() (any, error) {
 			ran.Store(true)
-			if err := s.treeBuild.Acquire(ctx, 1); err != nil {
-				return nil, err
-			}
-			defer s.treeBuild.Release(1)
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			return s.buildTreeIndex(ctx, repo, tree, own)
+			return s.buildTreeIndexIn(ctx, repo, tree, own)
 		})
 		var res singleflight.Result
 		select {
@@ -154,6 +149,40 @@ func (s *Service) TreeIndex(ctx context.Context, repo Repo, tree gitpack.SHA, en
 	}
 	s.rememberTree(repo, key, b)
 	return b, nil
+}
+
+var errTreeMemory = errors.New("store: a tree index build needs more memory")
+
+// buildTreeIndexIn builds the index in one of the build slots. The slots are those of all callers, and ensure can wait
+// for the memory of one caller, so the build never calls it in a slot: it takes the memory first, and a build that
+// needs more ends, gives its slot back with all that it read, and starts again with twice the memory. A build that
+// kept its trees through that wait would hold memory that nothing counts.
+func (s *Service) buildTreeIndexIn(ctx context.Context, repo Repo, tree gitpack.SHA, ensure func(int64) error) ([]byte, error) {
+	for held := int64(treeBuildFirst); ; held = min(2*held, treeBuildMost) {
+		if err := ensure(held); err != nil {
+			return nil, err
+		}
+		b, err := s.buildTreeIndexWith(ctx, repo, tree, held)
+		if !errors.Is(err, errTreeMemory) || held == treeBuildMost {
+			return b, err
+		}
+	}
+}
+
+func (s *Service) buildTreeIndexWith(ctx context.Context, repo Repo, tree gitpack.SHA, held int64) ([]byte, error) {
+	if err := s.treeBuild.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	defer s.treeBuild.Release(1)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.buildTreeIndex(ctx, repo, tree, func(n int64) error {
+		if n > held {
+			return errTreeMemory
+		}
+		return nil
+	})
 }
 
 func (s *Service) rememberTree(repo Repo, key string, b []byte) {
