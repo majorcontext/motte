@@ -8,7 +8,7 @@ motte is a version control store and a set of virtual workspaces for coding agen
 
 ## Quickstart
 
-This runs motte on one Linux machine with SQLite and a directory. It needs `git`, FUSE, `curl`, `jq` and [Go 1.27.4 or newer](https://go.dev/dl/). The mount step needs root. `motte keygen` writes the private key to standard output, so the quickstart creates each key file under `umask 077`: a key file that other users can read lets them mint grants. Every grant lives 60 seconds; `motte-vfsd` reads a key file and signs a new grant for each call to the store.
+This runs motte on one Linux machine with SQLite and a directory. It needs `git`, FUSE, `curl`, `jq` and [Go 1.27.5 or newer](https://go.dev/dl/). The mount step needs root. `motte keygen` writes the private key to standard output, so the quickstart creates each key file under `umask 077`: a key file that other users can read lets them mint grants. Every grant lives 60 seconds; `motte-vfsd` reads a key file and signs a new grant for each call to the store.
 
 ```
 sudo apt-get install -y git curl jq fuse3
