@@ -126,7 +126,8 @@ var purgePages = []string{
 	`DELETE FROM land_log WHERE (repo, ref, n) IN (SELECT repo, ref, n FROM land_log WHERE repo = $1 ORDER BY ref, n LIMIT $2)`,
 	`DELETE FROM pack_manifests WHERE repo = $1 AND $2::bigint > 0`,
 	`DELETE FROM search_manifests WHERE (repo, ref) IN (SELECT repo, ref FROM search_manifests WHERE repo = $1 ORDER BY ref COLLATE "C" LIMIT $2)`,
-	`DELETE FROM layers WHERE (repo, key) IN (SELECT repo, key FROM layers WHERE repo = $1 ORDER BY key LIMIT $2)`,
+	`DELETE FROM layer_chunk_lists WHERE (repo, key, place) IN (SELECT repo, key, place FROM layer_chunk_lists WHERE repo = $1 ORDER BY key, place LIMIT $2)`,
+	`DELETE FROM layers WHERE (repo, key) IN (SELECT a.repo, a.key FROM layers a WHERE a.repo = $1 AND NOT EXISTS (SELECT 1 FROM layer_chunk_lists l WHERE l.repo = a.repo AND l.key = a.key) ORDER BY a.key LIMIT $2)`,
 	`DELETE FROM layer_chunks WHERE (repo, name) IN (SELECT c.repo, c.name FROM layer_chunks c WHERE c.repo = $1 AND NOT EXISTS (SELECT 1 FROM layer_chunk_lists l WHERE l.repo = c.repo AND l.name = c.name) ORDER BY c.name LIMIT $2)`,
 	`DELETE FROM pack_retired WHERE (repo, key) IN (SELECT repo, key FROM pack_retired WHERE repo = $1 ORDER BY key LIMIT $2)`,
 	`DELETE FROM small_locators WHERE (scope, kind, object_id, workspace_id, generation) IN (

@@ -24,6 +24,7 @@ var deleteCases = []struct {
 	{"releasing a lease and deleting a workspace after the tombstone succeed and create no row", removalsAfterTombstone},
 	{"Repo, CreateRepo and ManifestRepos answer for a deleted repo", deletedRepoReads},
 	{"PurgeRepo removes every row of the repo in pages, spares another repo and revokes an emptied token", purgeRepoRules},
+	{"PurgeRepo pages and counts chunk list entries", purgeChunkList},
 	{"PurgeRepo counts the cascaded cursors of a subscription", purgeCountsCursors},
 	{"FinishRepoDelete keeps the workspace ids and the tombstone", finishKeepsTombstone},
 	{"tombstones list oldest first, advance a cursor, and workspaces list in byte order", deletionListing},
@@ -421,6 +422,43 @@ func assertPurged(t *testing.T, s meta.Store, rt string, wsIDs []string) {
 	}
 	if got, _ := s.RepoWorkspaces(ctx, rt, "", 100); !slices.Equal(got, wsIDs) {
 		t.Errorf("workspaces = %v, want %v: the purge keeps their ids", got, wsIDs)
+	}
+}
+
+func purgeChunkList(t *testing.T, s meta.Store, sfx string) {
+	path, _ := names(sfx)
+	rt, ws, key := text(path), path+"-ws", layerKey(0)
+	ok(t, s.CreateRepo(ctx, meta.Repo{Path: path, Name: path, Owner: "o"}, rt, commitA))
+	_, err := s.Claim(ctx, ws, 1, "o1", rt)
+	ok(t, err)
+	_, err = s.PutLayer(ctx, ws, 1, rt, meta.Layer{Key: key, Tree: treeA, Files: 4, Bytes: 36})
+	ok(t, err)
+	var list []string
+	for i := range 4 {
+		c := layerChunk(i)
+		ok(t, s.RetireFiles(ctx, rt, []string{c.Object}, t0))
+		_, err = s.PutLayerChunk(ctx, ws, 1, rt, c)
+		ok(t, err)
+		list = append(list, c.Name)
+	}
+	_, err = s.PutLayerChunkList(ctx, ws, 1, rt, key, "", list)
+	ok(t, err)
+	tombstone(t, s, path, t0)
+	for i := range 4 {
+		page, err := s.PurgeRepo(ctx, rt, 1, "")
+		ok(t, err)
+		if i == 3 {
+			_, err = s.Layer(ctx, rt, key)
+			is(t, err, meta.ErrNotFound)
+			if page.Changed != 3 {
+				t.Errorf("last page changed %d rows, want the list entry, chunk and layer", page.Changed)
+			}
+			break
+		}
+		left, err := s.LayerChunkList(ctx, rt, key)
+		if err != nil || len(left) != 3-i {
+			t.Fatalf("page %d left %d entries, %v, want %d", i+1, len(left), err, 3-i)
+		}
 	}
 }
 
