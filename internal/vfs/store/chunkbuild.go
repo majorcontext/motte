@@ -465,22 +465,27 @@ func (c *Cache) fetchMissing(ctx context.Context, blobs []layerchunk.Blob, turn 
 	var sizes []int64
 	var size int64
 	flush := func() error {
-		for len(batch) > 0 {
+		before := func(n int) error {
 			if err := turn(); err != nil {
 				return err
 			}
-			if out.asked += size; out.asked > c.buildFetchMost {
+			cost := size
+			if n == 1 {
+				cost = sizes[0]
+			}
+			if cost > c.buildFetchMost-out.asked {
 				return ErrBuildTooLarge
 			}
-			n, again, err := c.fetchAsking(ctx, batch, nil)
+			out.asked += cost
+			return nil
+		}
+		for len(batch) > 0 {
+			n, err := c.fetchAsking(ctx, batch, nil, before)
 			if err != nil {
 				return err
 			}
 			if n == 0 {
 				return errNotHeld
-			}
-			if again {
-				out.asked += sizes[0]
 			}
 			for _, got := range sizes[:n] {
 				out.Fetched += got

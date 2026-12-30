@@ -442,6 +442,52 @@ func TestABuildFetchesAgainWhatWasEvictedAndEndsWhenThatIsTooMuch(t *testing.T) 
 	}
 }
 
+type refusingStream struct {
+	*chunkStore
+	calls int
+	err   error
+}
+
+func (s *refusingStream) StreamBlobs(context.Context, []gitpack.SHA, func(gitpack.SHA, []byte) error) error {
+	s.calls++
+	return s.err
+}
+
+func TestABuildChecksTheLimitBeforeEachRetry(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"batch", "stream", "fallback", "exact"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newChunkStore()
+			var files []store.Entry
+			for _, name := range numbered("f", 32) {
+				files = append(files, s.file(name, name+strings.Repeat("x", (256<<10)-len(name))))
+			}
+			root := s.dir("", files...).SHA
+			s.named["k"] = root.String()
+			c := s.node(t, t.TempDir(), root)
+			st := &refusingStream{chunkStore: s, err: errors.New("refused")}
+			if mode == "stream" || mode == "fallback" {
+				c.Store = st
+				if mode == "fallback" {
+					st.err = store.ErrNoBlobStream
+				}
+			}
+			calls := 0
+			s.onBlobs = func() { calls++; s.single = calls == 1 }
+			limit, want, wantErr := int64(8<<20), 1, store.ErrBuildTooLarge
+			if mode == "exact" {
+				limit, want, wantErr = 16<<20, 3, nil
+			}
+			store.SetBuildFetchMost(c, limit)
+			got, err := c.BuildChunks(t.Context(), root, "k", 1000)
+			calls += st.calls
+			if !errors.Is(err, wantErr) || calls != want || wantErr == nil && got.Built != 1 {
+				t.Errorf("build = %+v, %d calls, %v; want %d calls, %v", got, calls, err, want, wantErr)
+			}
+		})
+	}
+}
+
 // Catches a build that takes a stream cut after its first blob for a repeated request, and one that opens the files of a
 // chunk while a mount waits.
 func TestABuildCountsOnlyWhatItAsksForAndGivesWayBeforeEachFile(t *testing.T) {
