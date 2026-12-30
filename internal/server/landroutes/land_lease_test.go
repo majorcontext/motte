@@ -352,11 +352,10 @@ func TestALandThatAnotherReplicaEndedDoesNotLandAgain(t *testing.T) {
 		start := func(cfg server.Config, poll time.Duration) (*server.Server, *client.Client) {
 			cfg.WalkRefs, cfg.Verifier = []string{}, verifier
 			cfg.Lands = server.LandsConfig{Lease: batchLease, Poll: poll, Timeout: 4 * poll}
+			// No server runs its recovery pass: it would let the replica that did not get a land lead it, at a time that
+			// the order of the goroutines decides.
 			srv := server.New(cfg)
-			run, cancel := context.WithCancel(ctx)
-			done := make(chan struct{})
-			go func() { _ = srv.Run(run); close(done) }()
-			t.Cleanup(func() { cancel(); <-done; srv.Close() })
+			t.Cleanup(srv.Close)
 			h := srv.Handler()
 			return srv, client.New("http://motte.invalid", fresh(grant.ScopeMerge), client.WithBudget(0), client.WithHTTPClient(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 				rec := httptest.NewRecorder()
@@ -413,7 +412,11 @@ func TestALandThatAnotherReplicaEndedDoesNotLandAgain(t *testing.T) {
 			}
 			fromA <- res.Tip
 		}()
-		<-stalled
+		select {
+		case <-stalled:
+		case tip := <-fromA:
+			t.Fatalf("the land of X ended at %q before its leader on replica a stalled", tip)
+		}
 		time.Sleep(batchLease + time.Second)
 		// The caller asks again with the same id, and the request reaches the other replica.
 		first, err := b.Land(ctx, repoText, x)
