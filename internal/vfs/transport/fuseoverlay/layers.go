@@ -240,7 +240,7 @@ func startPacks(e layerEnv, target string, y *layer) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	svc := layers.New(ctx, root.FS(), st, layerpack.Limits{Files: 1 << 20, Bytes: 8 << 30}, layerDecls(ctx, e))
+	svc := layers.New(ctx, layerpack.Files(root), st, layerpack.Limits{Files: 1 << 20, Bytes: 8 << 30}, layerDecls(ctx, e))
 	svc.Tel = e.tel
 	mounted := map[string]layers.Mount{}
 	for _, lm := range y.extra {

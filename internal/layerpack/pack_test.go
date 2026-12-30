@@ -600,3 +600,21 @@ func TestPackOverARootedMountNeverFollowsALinkOnTheWayToARoot(t *testing.T) {
 		}
 	}
 }
+
+func TestPackReadsFilesBelowTheOpenRoot(t *testing.T) {
+	t.Parallel()
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.Mkdir("nm", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile("nm/a", []byte("one"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Pack(t.Context(), Files(root), newStore(), Options{Mount: "/w", Roots: []string{"nm"}}); err != nil {
+		t.Fatal(err)
+	}
+}

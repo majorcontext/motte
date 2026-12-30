@@ -360,7 +360,7 @@ func (p *packer) read(ctx context.Context, n *node) (gitpack.Object, error) {
 	if n.size > gitpack.MaxObjectBytes {
 		return gitpack.Object{}, p.large(ctx, n)
 	}
-	f, err := p.fsys.Open(n.path)
+	f, err := OpenRegular(ctx, p.fsys, n.path)
 	if err != nil {
 		return gitpack.Object{}, err
 	}
@@ -433,7 +433,7 @@ func (c *checked) verify(name string) error {
 }
 
 func (p *packer) large(ctx context.Context, n *node) error {
-	f, err := p.fsys.Open(n.path)
+	f, err := OpenRegular(ctx, p.fsys, n.path)
 	if err != nil {
 		return err
 	}
@@ -455,7 +455,7 @@ func (p *packer) large(ctx context.Context, n *node) error {
 		p.prog.Skipped.Add(n.size)
 		return nil
 	}
-	again, err := p.fsys.Open(n.path)
+	again, err := OpenRegular(ctx, p.fsys, n.path)
 	if err != nil {
 		return err
 	}
@@ -483,7 +483,7 @@ func (p *packer) large(ctx context.Context, n *node) error {
 // differs reads the file again through a handle of its own and reports whether its length or hash differ from the first
 // read. The store client may still read the handle of the failed upload after it returned, so no state is shared.
 func (p *packer) differs(ctx context.Context, n *node) bool {
-	f, err := p.fsys.Open(n.path)
+	f, err := OpenRegular(ctx, p.fsys, n.path)
 	if err != nil {
 		return errors.Is(err, fs.ErrNotExist)
 	}

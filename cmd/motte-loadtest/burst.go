@@ -440,7 +440,7 @@ func runBurst(ctx context.Context, args []string) error {
 			return err
 		}
 		defer from.Close()
-		res, err := layerpack.Pack(ctx, from.FS(), st, layerpack.Options{Mount: "/work", Roots: []string{"node_modules"}, Limits: layerpack.Limits{Files: 1 << 20, Bytes: 8 << 30}})
+		res, err := layerpack.Pack(ctx, layerpack.Files(from), st, layerpack.Options{Mount: "/work", Roots: []string{"node_modules"}, Limits: layerpack.Limits{Files: 1 << 20, Bytes: 8 << 30}})
 		if err != nil {
 			return fmt.Errorf("pack %s: %w", *layerDir, err)
 		}

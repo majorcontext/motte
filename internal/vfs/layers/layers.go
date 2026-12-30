@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"slices"
@@ -26,8 +27,9 @@ var (
 )
 
 const (
-	maxActive   = 2
-	maxRetained = 16
+	maxInputBytes = 64 << 20
+	maxActive     = 2
+	maxRetained   = 16
 )
 
 type Tool struct {
@@ -86,13 +88,14 @@ type Service struct {
 	Tel   tel.Telemetry
 	decls []Declaration
 
-	mu      sync.Mutex
-	mounts  map[string]Mount
-	infos   []MountInfo
-	jobs    map[string]*job
-	active  int
-	closing bool
-	wg      sync.WaitGroup
+	mu       sync.Mutex
+	mounts   map[string]Mount
+	infos    []MountInfo
+	jobs     map[string]*job
+	active   int
+	requests int
+	closing  bool
+	wg       sync.WaitGroup
 }
 
 type job struct {
@@ -157,15 +160,63 @@ func (s *Service) admit(ctx context.Context) (context.Context, func(), error) {
 	if s.closing || s.ctx.Err() != nil {
 		return nil, nil, ErrClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if s.requests >= maxActive {
+		return nil, nil, ErrBusy
+	}
+	s.requests++
 	s.wg.Add(1)
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(s.ctx, cancel)
-	return ctx, func() { stop(); cancel(); s.wg.Done() }, nil
+	return ctx, func() {
+		stop()
+		cancel()
+		s.mu.Lock()
+		s.requests--
+		s.mu.Unlock()
+		s.wg.Done()
+	}, nil
 }
 
 // Key hashes the declared input files and returns the key of the layer.
 func (s *Service) Key(d Declaration) (string, error) {
-	return KeyOf(func(name string) ([]byte, error) { return fs.ReadFile(s.fsys, name) }, d)
+	ctx, done, err := s.admit(s.ctx)
+	if err != nil {
+		return "", err
+	}
+	defer done()
+	return s.key(ctx, d)
+}
+
+func (s *Service) key(ctx context.Context, d Declaration) (string, error) {
+	return KeyOf(func(name string) ([]byte, error) {
+		f, err := layerpack.OpenRegular(ctx, s.fsys, name)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if info.Size() < 0 || info.Size() > maxInputBytes {
+			return nil, ErrInvalid
+		}
+		b := make([]byte, info.Size())
+		if _, err := io.ReadFull(f, b); err != nil {
+			return nil, err
+		}
+		after, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if after.Size() != info.Size() {
+			return nil, ErrInvalid
+		}
+		return b, ctx.Err()
+	}, d)
 }
 
 // BaseKeyOf returns the base key of the layer that d declares: its key without the input files.
@@ -265,7 +316,7 @@ func (s *Service) Pack(ctx context.Context, d Declaration) (string, error) {
 
 func (s *Service) pack(ctx context.Context, d Declaration) (string, error) {
 	d.Roots, d.Tools, d.Files = slices.Clone(d.Roots), slices.Clone(d.Tools), slices.Clone(d.Files)
-	key, err := s.Key(d)
+	key, err := s.key(ctx, d)
 	if err != nil {
 		return "", err
 	}
@@ -342,7 +393,7 @@ func (s *Service) run(key string, j *job, d Declaration) {
 	res, err := layerpack.Pack(ctx, s.fsys, s.store, layerpack.Options{Mount: d.Mount, Roots: d.Roots, Limits: s.limits, Progress: j.prog})
 	if err == nil {
 		var again string
-		if again, err = s.Key(d); err != nil {
+		if again, err = s.key(ctx, d); err != nil {
 			err = &inputsReadError{err}
 		} else if again != key {
 			err = fmt.Errorf("%w: %w", layerpack.ErrChanged, errInputsChanged)

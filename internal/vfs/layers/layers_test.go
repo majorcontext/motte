@@ -96,7 +96,7 @@ type lockFlips struct {
 	gone  bool
 }
 
-func (l *lockFlips) ReadFile(name string) ([]byte, error) {
+func (l *lockFlips) Open(name string) (fs.File, error) {
 	if name == "pnpm-lock.yaml" {
 		l.mu.Lock()
 		l.reads++
@@ -106,10 +106,10 @@ func (l *lockFlips) ReadFile(name string) ([]byte, error) {
 			return nil, &fs.PathError{Op: "open", Path: name, Err: syscall.ENOENT}
 		}
 		if n > 1 {
-			return []byte("lock v2"), nil
+			return tree("lock v2").Open(name)
 		}
 	}
-	return l.MapFS.ReadFile(name)
+	return l.MapFS.Open(name)
 }
 
 // TestAnInputThatChangesDuringThePackStoresNoRow: layerstate answers on the machine, so its error keeps the path that the
