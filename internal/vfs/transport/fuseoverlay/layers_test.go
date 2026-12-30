@@ -35,7 +35,7 @@ func keyOf(t *testing.T, lock string) string { return keyFor(t, layerDecl, lock)
 
 func keyFor(t *testing.T, d layers.Declaration, lock string) string {
 	t.Helper()
-	key, err := layers.KeyOf(func(string) ([]byte, error) { return []byte(lock), nil }, d)
+	key, err := layers.KeyOf(func(string) (gitpack.SHA, error) { return gitpack.Hash(gitpack.Blob, []byte(lock)), nil }, d)
 	must(t, err)
 	return key
 }

@@ -2,6 +2,7 @@ package layers
 
 import (
 	"context"
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"io"
@@ -191,31 +192,36 @@ func (s *Service) Key(d Declaration) (string, error) {
 }
 
 func (s *Service) key(ctx context.Context, d Declaration) (string, error) {
-	return KeyOf(func(name string) ([]byte, error) {
+	buf := make([]byte, 128<<10)
+	return KeyOf(func(name string) (gitpack.SHA, error) {
 		f, err := layerpack.OpenRegular(ctx, s.fsys, name)
 		if err != nil {
-			return nil, err
+			return gitpack.SHA{}, err
 		}
 		defer f.Close()
 		info, err := f.Stat()
 		if err != nil {
-			return nil, err
+			return gitpack.SHA{}, err
 		}
 		if info.Size() < 0 || info.Size() > maxInputBytes {
-			return nil, ErrInvalid
+			return gitpack.SHA{}, ErrInvalid
 		}
-		b := make([]byte, info.Size())
-		if _, err := io.ReadFull(f, b); err != nil {
-			return nil, err
+		h := sha1.New()
+		fmt.Fprintf(h, "blob %d\x00", info.Size())
+		n, err := io.CopyBuffer(h, io.LimitReader(f, info.Size()), buf)
+		if err != nil {
+			return gitpack.SHA{}, err
 		}
 		after, err := f.Stat()
 		if err != nil {
-			return nil, err
+			return gitpack.SHA{}, err
 		}
-		if after.Size() != info.Size() {
-			return nil, ErrInvalid
+		if n != info.Size() || after.Size() != info.Size() {
+			return gitpack.SHA{}, ErrInvalid
 		}
-		return b, ctx.Err()
+		var sha gitpack.SHA
+		h.Sum(sha[:0])
+		return sha, ctx.Err()
 	}, d)
 }
 
@@ -233,17 +239,17 @@ func BaseKeyOf(d Declaration) (string, error) {
 }
 
 // KeyOf is Key over any reader of the input files, such as the tree of a commit.
-func KeyOf(read func(name string) ([]byte, error), d Declaration) (string, error) {
+func KeyOf(read func(name string) (gitpack.SHA, error), d Declaration) (string, error) {
 	in := layerkey.Inputs{Platform: d.Platform, Mount: d.Mount, Roots: d.Roots}
 	for _, t := range d.Tools {
 		in.Tools = append(in.Tools, layerkey.Tool{Name: t.Name, Version: t.Version})
 	}
 	for _, name := range d.Files {
-		data, err := read(name)
+		sha, err := read(name)
 		if err != nil {
 			return "", fmt.Errorf("%w: input file %s: %w", ErrInvalid, name, err)
 		}
-		in.Files = append(in.Files, layerkey.File{Path: name, SHA: gitpack.Hash(gitpack.Blob, data).String()})
+		in.Files = append(in.Files, layerkey.File{Path: name, SHA: sha.String()})
 	}
 	key, err := in.Key()
 	if err != nil {

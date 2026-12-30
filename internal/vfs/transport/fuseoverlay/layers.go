@@ -210,7 +210,10 @@ func declaredKeys(ctx context.Context, e layerEnv) []declared {
 }
 
 func allDeclared(ctx context.Context, e layerEnv) []declared {
-	read := func(name string) ([]byte, error) { return e.base.readFile(ctx, name) }
+	read := func(name string) (gitpack.SHA, error) {
+		data, err := e.base.readFile(ctx, name)
+		return gitpack.Hash(gitpack.Blob, data), err
+	}
 	var out []declared
 	for _, d := range layerDecls(ctx, e) {
 		key, err := layers.KeyOf(read, d)

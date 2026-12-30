@@ -6,9 +6,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
+	"go.majorcontext.com/motte/internal/gitpack"
 	"go.majorcontext.com/motte/internal/layerpack"
 )
 
@@ -94,5 +96,33 @@ func TestTwoRequestsCanReadLayerInputs(t *testing.T) {
 	}
 	if _, err := s.Pack(ctx, decl()); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancel: %v", err)
+	}
+}
+
+type keyFiles struct{ fs.FS }
+type keyFile struct{ fs.File }
+
+func (f keyFiles) Open(name string) (fs.File, error) {
+	v, err := f.FS.Open(name)
+	return keyFile{v}, err
+}
+func (f keyFile) Read(p []byte) (int, error) {
+	if cap(p) > 128<<10 {
+		return 0, errors.New("input buffer exceeds 128 KiB")
+	}
+	return f.File.Read(p)
+}
+func TestLayerKeysUseOneBoundedBufferAndMatchWholeFiles(t *testing.T) {
+	t.Parallel()
+	for _, data := range []string{"", "small", strings.Repeat("x", 1<<20)} {
+		d := decl()
+		want, err := KeyOf(func(string) (gitpack.SHA, error) { return gitpack.Hash(gitpack.Blob, []byte(data)), nil }, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := newOn(t, keyFiles{tree(data)}, nil)
+		if got, err := s.Key(d); err != nil || got != want {
+			t.Errorf("%d bytes: %s, %v; want %s", len(data), got, err, want)
+		}
 	}
 }
