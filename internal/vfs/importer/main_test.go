@@ -15,5 +15,6 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 	}
+	gitBounds = append(gitBounds, "-c", "url.file://.insteadOf=https://fixture.test", "-c", "protocol.file.allow=always")
 	os.Exit(testcount.Run(m))
 }

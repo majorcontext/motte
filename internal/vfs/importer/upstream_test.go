@@ -82,13 +82,13 @@ cd ..; cp -r o f; git -C f update-ref refs/heads/main side`
 		return s
 	}
 	one, three, side, rangeObjects := sha(f[0]), sha(f[2]), sha(f[3]), f[4:]
-	remote := "file://" + dir + "/o"
+	remote := "https://fixture.test" + dir + "/o"
 	st := &upstreamSink{}
 	branch := ""
 	record := func(commit gitpack.SHA, want string) UpstreamResult {
 		t.Helper()
 		if want == UpstreamReplaced {
-			remote = "file://" + dir + "/f"
+			remote = "https://fixture.test" + dir + "/f"
 		}
 		r, err := RecordUpstream(ctx, st, remote, branch, commit)
 		if err != nil || r.Outcome != want || r.Branch != "main" || st.tip == noSHA {

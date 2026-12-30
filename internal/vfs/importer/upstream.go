@@ -43,6 +43,9 @@ type UpstreamResult struct {
 // adds, uploads that range and records the tip again. When the tip is not an ancestor of commit, it replaces the tip
 // only while the branch of the remote names commit, so an import of an older commit never moves the tip back.
 func RecordUpstream(ctx context.Context, st UpstreamStore, remote, branch string, commit gitpack.SHA) (UpstreamResult, error) {
+	if err := checkRemote(remote); err != nil {
+		return UpstreamResult{}, err
+	}
 	if branch == "" {
 		head, err := remoteHead(ctx, remote)
 		if err != nil {
@@ -50,13 +53,16 @@ func RecordUpstream(ctx context.Context, st UpstreamStore, remote, branch string
 		}
 		branch = head
 	}
+	if err := checkRef(branch); err != nil {
+		return UpstreamResult{}, err
+	}
 	r, err := recordUpstream(ctx, st, remote, branch, commit)
 	r.Branch = branch
 	return r, err
 }
 
 func remoteHead(ctx context.Context, remote string) (string, error) {
-	out, err := gitRepo{}.run(ctx, nil, "ls-remote", "--symref", remote, "HEAD")
+	out, err := gitRepo{}.run(ctx, nil, "ls-remote", "--symref", "--", remote, "HEAD")
 	if err != nil {
 		return "", err
 	}
@@ -92,7 +98,7 @@ func recordUpstream(ctx context.Context, st UpstreamStore, remote, branch string
 	g := gitRepo{dir: dir}
 	const oldRef, newRef = "refs/motte/old", "refs/motte/new"
 	replace := func() (UpstreamResult, error) {
-		tip, err := g.run(ctx, nil, "ls-remote", remote, "refs/heads/"+branch)
+		tip, err := g.run(ctx, nil, "ls-remote", "--", remote, "refs/heads/"+branch)
 		if err != nil {
 			return UpstreamResult{}, err
 		}
@@ -106,10 +112,10 @@ func recordUpstream(ctx context.Context, st UpstreamStore, remote, branch string
 	}
 	// A remote that no longer serves the stored tip lost it to a rewrite of the branch, so only the remote branch
 	// decides, and the history of commit is never fetched.
-	if _, err := g.run(ctx, nil, "fetch", "--no-tags", "--quiet", "--depth=1", "--filter=blob:none", remote, "+"+old.String()+":"+oldRef); err != nil {
+	if _, err := g.run(ctx, nil, "fetch", "--no-tags", "--quiet", "--depth=1", "--filter=blob:none", "--", remote, "+"+old.String()+":"+oldRef); err != nil {
 		return replace()
 	}
-	if _, err := g.run(ctx, nil, "fetch", "--no-tags", "--quiet", remote, "+"+commit.String()+":"+newRef); err != nil {
+	if _, err := g.run(ctx, nil, "fetch", "--no-tags", "--quiet", "--", remote, "+"+commit.String()+":"+newRef); err != nil {
 		return UpstreamResult{}, err
 	}
 	if err := g.cmd(ctx, nil, "merge-base", "--is-ancestor", oldRef, newRef).Run(); err != nil {
@@ -126,7 +132,7 @@ func recordUpstream(ctx context.Context, st UpstreamStore, remote, branch string
 		}
 	}
 	if len(want) > 0 {
-		fetch := []string{"-c", "fetch.negotiationAlgorithm=noop", "fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "--filter=blob:none", "--stdin", remote}
+		fetch := []string{"-c", "fetch.negotiationAlgorithm=noop", "fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "--filter=blob:none", "--stdin", "--", remote}
 		if _, err := g.run(ctx, strings.NewReader(strings.Join(want, "\n")+"\n"), fetch...); err != nil {
 			return UpstreamResult{}, err
 		}

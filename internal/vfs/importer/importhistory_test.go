@@ -120,9 +120,9 @@ func TestImportHistoryBoundsEveryPack(t *testing.T) {
 			var sink packSink
 			var err error
 			if tc.depth > 0 {
-				_, err = Import(t.Context(), &sink, "file://"+origin, "HEAD", tc.depth)
+				_, err = Import(t.Context(), &sink, "https://fixture.test"+origin, "HEAD", tc.depth)
 			} else {
-				_, _, err = ImportHistory(t.Context(), &sink, "file://"+origin, "HEAD", t.Logf)
+				_, _, err = ImportHistory(t.Context(), &sink, "https://fixture.test"+origin, "HEAD", t.Logf)
 			}
 			if err != nil {
 				t.Fatal(err)

@@ -3,7 +3,11 @@ package importer
 import (
 	"context"
 	"errors"
+	"net/url"
 	"os"
+	"strings"
+
+	"go.majorcontext.com/motte/internal/refname"
 	"strconv"
 
 	"go.majorcontext.com/motte/internal/gitpack"
@@ -12,11 +16,32 @@ import (
 
 const importRef = "refs/motte/import"
 
+func checkRemote(remote string) error {
+	u, err := url.Parse(remote)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return errors.New("vfs: remote must be an HTTPS URL with a host")
+	}
+	return nil
+}
+
+func checkRef(ref string) error {
+	if strings.HasPrefix(ref, "-") || !refname.Valid(ref) {
+		return errors.New("vfs: expected a ref name or full object ID without a leading dash")
+	}
+	return nil
+}
+
 // Import fetches ref of the remote with the given history depth (zero is the whole history) and uploads its objects
 // with an import grant: each blob over 16 MiB alone, by putLarge, and the rest as one pack when it is at most
 // historyPackBytes and the store takes it, else as packs of at most historyChunkBytes inflated. It returns the commit
 // that ref named.
 func Import(ctx context.Context, st HistoryStore, remote, ref string, depth int) (gitpack.SHA, error) {
+	if err := checkRemote(remote); err != nil {
+		return gitpack.SHA{}, err
+	}
+	if err := checkRef(ref); err != nil {
+		return gitpack.SHA{}, err
+	}
 	dir, err := os.MkdirTemp("", "motte-import-")
 	if err != nil {
 		return gitpack.SHA{}, err
@@ -27,7 +52,7 @@ func Import(ctx context.Context, st HistoryStore, remote, ref string, depth int)
 	if depth > 0 {
 		fetch = append(fetch, "--depth="+strconv.Itoa(depth))
 	}
-	for _, args := range [][]string{{"init", "--bare", "--quiet"}, append(fetch, remote, "+"+ref+":"+importRef)} {
+	for _, args := range [][]string{{"init", "--bare", "--quiet"}, append(fetch, "--", remote, "+"+ref+":"+importRef)} {
 		if _, err := g.run(ctx, nil, args...); err != nil {
 			return gitpack.SHA{}, err
 		}

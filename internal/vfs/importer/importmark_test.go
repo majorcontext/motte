@@ -79,7 +79,7 @@ func TestImportHistoryAsksOnlyForTheRangesAfterTheMark(t *testing.T) {
 	run := func(wantAsked, wantMarked int, wantOutcome string) gitpack.SHA {
 		t.Helper()
 		st.asked = 0
-		tip, stats, err := ImportHistory(t.Context(), st, "file://"+dir, "refs/heads/m", t.Logf)
+		tip, stats, err := ImportHistory(t.Context(), st, "https://fixture.test"+dir, "refs/heads/m", t.Logf)
 		if err != nil || st.asked != wantAsked || stats.Marked != wantMarked || stats.Mark != wantOutcome {
 			t.Fatalf("import: %v, asked about %d commits, %d ranges marked, outcome %q; want %d, %d, %q", err, st.asked, stats.Marked, stats.Mark, wantAsked, wantMarked, wantOutcome)
 		}
@@ -110,7 +110,7 @@ func TestImportHistoryAsksOnlyForTheRangesAfterTheMark(t *testing.T) {
 		t.Fatalf("%d writes of the mark, want 1 that fails without failing the import", st.puts)
 	}
 	t.Setenv("TMPDIR", filepath.Join(dir, "absent"))
-	if _, stats, err := ImportHistory(t.Context(), st, "file://"+dir, "refs/heads/m", t.Logf); err == nil || stats.Mark != MarkUnread {
+	if _, stats, err := ImportHistory(t.Context(), st, "https://fixture.test"+dir, "refs/heads/m", t.Logf); err == nil || stats.Mark != MarkUnread {
 		t.Fatalf("an import without a temporary directory: %v, outcome %q; want an error and %q", err, stats.Mark, MarkUnread)
 	}
 }

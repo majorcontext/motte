@@ -82,6 +82,12 @@ type historyRange struct{ first, last int }
 // ref named.
 func ImportHistory(ctx context.Context, st HistoryStore, remote, ref string, logf func(format string, args ...any)) (gitpack.SHA, HistoryStats, error) {
 	stats := HistoryStats{Mark: MarkUnread}
+	if err := checkRemote(remote); err != nil {
+		return gitpack.SHA{}, stats, err
+	}
+	if err := checkRef(ref); err != nil {
+		return gitpack.SHA{}, stats, err
+	}
 	dir, err := os.MkdirTemp("", "motte-import-")
 	if err != nil {
 		return gitpack.SHA{}, stats, err
@@ -99,7 +105,7 @@ func ImportHistory(ctx context.Context, st HistoryStore, remote, ref string, log
 	case mark != gitpack.SHA{}:
 		stats.Mark = MarkUnchecked
 	}
-	for _, args := range [][]string{{"init", "--bare", "--quiet"}, {"fetch", "--no-tags", "--quiet", remote, "+" + ref + ":" + importRef}} {
+	for _, args := range [][]string{{"init", "--bare", "--quiet"}, {"fetch", "--no-tags", "--quiet", "--", remote, "+" + ref + ":" + importRef}} {
 		if _, err := g.run(ctx, nil, args...); err != nil {
 			return gitpack.SHA{}, stats, err
 		}
@@ -180,6 +186,7 @@ func (g gitRepo) isAncestor(ctx context.Context, a, b string) (bool, error) {
 type gitRepo struct{ dir string }
 
 var gitBounds = []string{
+	"-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
 	"-c", "pack.windowMemory=32m",
 	"-c", "pack.deltaCacheSize=16m",
 	"-c", "core.deltaBaseCacheLimit=32m",
