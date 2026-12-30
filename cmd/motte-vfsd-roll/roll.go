@@ -334,6 +334,13 @@ func (r *roller) finish(ctx context.Context, n *node) error {
 			r.say(name, "is gone")
 			return nil
 		}
+		if served {
+			for _, p := range n.pods {
+				if p.uid == pair[1] && p.restarts != restarts {
+					return r.stop(ctx, n, "the plugin of the new pod "+p.name+" restarted after it served")
+				}
+			}
+		}
 		s := n.state(r.now(), r.hold)
 		switch {
 		case s == changed:
@@ -385,9 +392,6 @@ func (r *roller) finish(ctx context.Context, n *node) error {
 				return r.stop(ctx, n, "a plugin pod was replaced after the new one served")
 			}
 			pair, good = ids, time.Time{}
-		}
-		if served && young.restarts != restarts {
-			return r.stop(ctx, n, "the plugin of the new pod "+young.name+" restarted after it served")
 		}
 		// The old pod is asked first, so the answer of the new one is the last thing before the label.
 		last := !good.IsZero() && r.now().Sub(good) >= r.hold

@@ -949,3 +949,51 @@ func TestOnlyAnOldPodBesideOneThatWasGoodForTheWholeTimeIsLeftByAMove(t *testing
 		}
 	}
 }
+
+func TestRestartAfterTheLastLabelStopsTheRun(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"retiring", "alone"} {
+		t.Run(phase, func(t *testing.T) {
+			now := time.Unix(1000, 0)
+			label := both
+			reads := 0
+			kubectl := func(_ context.Context, args ...string) ([]byte, error) {
+				if args[0] == "label" {
+					if args[3] != nodeLabel+"="+green || label != both {
+						t.Fatalf("unexpected write: %v", args)
+					}
+					label = green
+					return nil, nil
+				}
+				if args[2] == "exec" {
+					if args[5] == blue {
+						return []byte("v1 role=standby takeover=ended"), nil
+					}
+					return []byte("v1 role=serving takeover=ready served=1 lost=0"), nil
+				}
+				old := `{"kind":"Pod","metadata":{"name":"blue","uid":"old","labels":{"motte.dev/takeover-wire":"102"},"ownerReferences":[{"controller":true,"uid":"b"}]},"spec":{"nodeName":"a"}},`
+				restarts := 2
+				if label == green {
+					reads++
+					restarts++
+					if phase == "alone" || reads > 1 {
+						old = ""
+					}
+				}
+				return fmt.Appendf(nil, `{"items":[
+     {"kind":"DaemonSet","metadata":{"name":"motte-vfsd","uid":"b"},"spec":{"template":{"metadata":{"labels":{"motte.dev/takeover-wire":"102"}}}}},
+     {"kind":"DaemonSet","metadata":{"name":"motte-vfsd-green","uid":"g"},"spec":{"template":{"metadata":{"labels":{"motte.dev/takeover-wire":"102"}}}}},
+     {"kind":"Node","metadata":{"name":"a","labels":{"motte.dev/plugin":%q}}},%s
+     {"kind":"Pod","metadata":{"name":"green","uid":"new","creationTimestamp":"1970-01-01T00:01:00Z","labels":{"motte.dev/takeover-wire":"102"},"ownerReferences":[{"controller":true,"uid":"g"}]},"spec":{"nodeName":"a"},"status":{"containerStatuses":[{"name":"plugin","restartCount":%d}]}}]}`, label, old, restarts), nil
+			}
+			r := newRoller(kubectl, "test", time.Hour, t.Output())
+			r.now = func() time.Time { return now }
+			r.sleep = func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil }
+			w := world{t: t}
+			w.stops(r, "restarted after it served")
+			if reads != 1 {
+				t.Errorf("%d reads after the label, want a stop at the first", reads)
+			}
+		})
+	}
+}
