@@ -104,7 +104,7 @@ func (b dirBucket) Create(ctx context.Context, key string, data []byte) (bool, e
 
 // CreateFrom writes the body after an empty header block, and the header last, because the size and the MD5 are known
 // only at the end.
-func (b dirBucket) CreateFrom(_ context.Context, key string, r io.Reader) (bool, error) {
+func (b dirBucket) CreateFrom(ctx context.Context, key string, r io.Reader) (bool, error) {
 	final, err := b.path(key)
 	if err != nil {
 		return false, err
@@ -142,7 +142,9 @@ func (b dirBucket) CreateFrom(_ context.Context, key string, r io.Reader) (bool,
 		return false, err
 	}
 	b.r.mu.Lock()
-	err = os.Link(tmp.Name(), final)
+	if err = ctx.Err(); err == nil {
+		err = os.Link(tmp.Name(), final)
+	}
 	b.r.mu.Unlock()
 	if err != nil {
 		if errors.Is(err, iofs.ErrExist) {

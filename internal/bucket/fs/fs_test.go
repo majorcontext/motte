@@ -64,3 +64,20 @@ func TestListStopsWhenTheContextEnds(t *testing.T) {
 		t.Errorf("list with a canceled context = %v, want context.Canceled", err)
 	}
 }
+
+func TestCanceledCreateDoesNotPublish(t *testing.T) {
+	t.Parallel()
+	r, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := r.Bucket("test-bucket")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if ok, err := b.Create(ctx, "key", []byte("value")); ok || !errors.Is(err, context.Canceled) {
+		t.Errorf("create = %v, %v", ok, err)
+	}
+	if _, err := b.Get(t.Context(), "key"); !errors.Is(err, bucket.ErrNotFound) {
+		t.Errorf("get = %v", err)
+	}
+}

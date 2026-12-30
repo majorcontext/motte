@@ -148,5 +148,21 @@ func (s *Service) collectDue(ctx context.Context, repo Repo, prefix string, due 
 		}
 		s.stats.deleted.Add(1)
 	}
-	return deleted, s.index.ForgetRetired(ctx, repo.String(), done)
+	if err := s.index.ForgetRetired(ctx, repo.String(), done); err != nil {
+		return deleted, err
+	}
+	// A late writer cannot renew a record while we hold it for deletion. Check after we release it.
+	var late []string
+	for _, key := range done {
+		if _, seen := versions[key]; seen || !strings.HasPrefix(key, "layerchunks/") {
+			continue
+		}
+		if _, err := s.st.Version(ctx, prefix+"/"+key); !errors.Is(err, bucket.ErrNotFound) {
+			late = append(late, key)
+		}
+	}
+	if len(late) != 0 {
+		return deleted, s.index.RetireFiles(ctx, repo.String(), late, now)
+	}
+	return deleted, nil
 }

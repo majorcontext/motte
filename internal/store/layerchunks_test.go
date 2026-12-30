@@ -132,36 +132,121 @@ func TestMaintenanceRemovesAChunkThatNoLayerLists(t *testing.T) {
 	}
 }
 
-// stalledUpload ends an upload only when the upload has no more time, and then says that it is stored.
+// A bucket can finish the write after the caller stops it.
 type stalledUpload struct {
 	bucket.Store
 	started chan struct{}
+	publish chan struct{}
+	key     string
+	fail    bool
+	deleted bool
 }
 
-func (b stalledUpload) CreateFrom(ctx context.Context, _ string, r io.Reader) (bool, error) {
-	_, err := io.Copy(io.Discard, r)
+func (b *stalledUpload) CreateFrom(ctx context.Context, key string, r io.Reader) (bool, error) {
+	raw, err := io.ReadAll(r)
+	b.key = key
 	close(b.started)
 	<-ctx.Done()
-	return true, err
+	<-b.publish
+	if err != nil {
+		return false, err
+	}
+	return b.Store.Create(context.WithoutCancel(ctx), key, raw)
+}
+
+func (b *stalledUpload) Delete(ctx context.Context, key, version string) error {
+	_, bounded := ctx.Deadline()
+	if key != b.key || !bounded || ctx.Err() != nil {
+		return errors.New("wrong key or context")
+	}
+	b.deleted = true
+	if b.fail {
+		return errors.New("delete failed")
+	}
+	return b.Store.Delete(ctx, key, version)
+}
+
+type beforeForget struct {
+	store.PackIndex
+	publish func()
+}
+
+func (x beforeForget) ForgetRetired(ctx context.Context, repo string, keys []string) error {
+	if slices.ContainsFunc(keys, func(key string) bool { return strings.HasSuffix(key, ".chunk") }) {
+		x.publish()
+	}
+	return x.PackIndex.ForgetRetired(ctx, repo, keys)
 }
 
 func TestAChunkIsNotStoredWhenItsRetiredRecordCanBeGone(t *testing.T) {
 	t.Parallel()
-	b, clk := stalledUpload{mem.New(), make(chan struct{})}, quartz.NewMock(t)
-	svc := store.New(b, filledIndex{}, store.WithClock(clk), store.WithGrace(grace))
-	name, raw := oneBlobChunk(t)
-	done := make(chan error, 1)
-	go func() {
-		_, err := svc.PutLayerChunk(t.Context(), repo, name, store.ChunkBody{Reader: bytes.NewReader(raw), Size: int64(len(raw)), Stop: func() {}}, func(context.Context, meta.LayerChunk) (meta.LayerChunk, error) {
-			t.Error("a chunk was stored after its time")
-			return meta.LayerChunk{}, nil
+	for label, fail := range map[string]bool{"delete": false, "collect": true, "during collection": true} {
+		t.Run(label, func(t *testing.T) {
+			w := newWorld(t)
+			w.push(1)
+			ctx := t.Context()
+			if _, err := w.meta.Claim(ctx, "ws1", 1, "o1", repo.String()); err != nil {
+				t.Fatal(err)
+			}
+			b, clk := &stalledUpload{Store: w.mem, started: make(chan struct{}), publish: make(chan struct{}), fail: fail}, w.clock
+			svc := store.New(b, w.meta, store.WithClock(clk), store.WithGrace(grace))
+			name, raw := oneBlobChunk(t)
+			done := make(chan error, 1)
+			go func() {
+				_, err := svc.PutLayerChunk(t.Context(), repo, name, store.ChunkBody{Reader: bytes.NewReader(raw), Size: int64(len(raw)), Stop: func() {}}, func(context.Context, meta.LayerChunk) (meta.LayerChunk, error) {
+					t.Error("a chunk was stored after its time")
+					return meta.LayerChunk{}, nil
+				})
+				done <- err
+			}()
+			<-b.started
+			clk.Advance(10 * time.Minute).MustWait(t.Context())
+			clk.Advance(grace)
+			var result error
+			publish := func() { close(b.publish); result = <-done }
+			collector := w.svc
+			if label == "during collection" {
+				collector = store.New(w.mem, beforeForget{w.meta, publish}, store.WithClock(clk), store.WithGrace(grace))
+			}
+			err := collector.Maintain(ctx, repo)
+			kept, putErr := w.svc.PutLayerChunk(ctx, repo, name, store.ChunkBody{Reader: bytes.NewReader(raw), Size: int64(len(raw))}, func(ctx context.Context, c meta.LayerChunk) (meta.LayerChunk, error) {
+				return w.meta.PutLayerChunk(ctx, "ws1", 1, repo.String(), c)
+			})
+			if label != "during collection" {
+				publish()
+			}
+			if err != nil {
+				t.Error(err)
+			}
+			if err := result; !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("put = %v, want the end of its time", err)
+			}
+			if !b.deleted {
+				t.Error("no bounded delete of the late object")
+			}
+			if putErr != nil || strings.HasSuffix(b.key, "/"+kept.Object) {
+				t.Fatalf("second upload = %+v, %v, late key %s", kept, putErr, b.key)
+			}
+			clk.Advance(7 * 24 * time.Hour)
+			if err := w.svc.Maintain(t.Context(), repo); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.mem.Get(ctx, b.key); !errors.Is(err, bucket.ErrNotFound) {
+				t.Errorf("late object after collection: %v", err)
+			}
+			row, err := w.meta.LayerChunk(ctx, repo.String(), name)
+			if err != nil || row.Object != kept.Object {
+				t.Fatalf("stored row = %+v, %v", row, err)
+			}
+			rc, err := w.svc.OpenLayerChunk(ctx, repo, row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rc.Close()
+			if got, err := io.ReadAll(rc); err != nil || !bytes.Equal(got, raw) {
+				t.Errorf("stored object = %x, %v", got, err)
+			}
 		})
-		done <- err
-	}()
-	<-b.started
-	clk.Advance(10 * time.Minute)
-	if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("put = %v, want the end of its time", err)
 	}
 }
 

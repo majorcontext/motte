@@ -20,8 +20,7 @@ const layerChunkAge = 24 * time.Hour
 // layerChunkDrop is the most chunks that one step of collect removes.
 const layerChunkDrop = 256
 
-// layerChunkTime is how long an upload has from the time of its retired record. The object of an upload that no row takes
-// goes with that record, so the upload ends well before the smallest grace of any replica, which is 20 minutes.
+// The bucket can finish a write after this deadline and even after collection.
 const layerChunkTime = 10 * time.Minute
 
 // ChunkBody is the body of a chunk of Size bytes. Stop ends a Read that blocks, because PutLayerChunk returns only after
@@ -73,6 +72,9 @@ func (s *Service) PutLayerChunk(ctx context.Context, repo Repo, name string, bod
 	cr := <-done
 	if err == nil {
 		err = upload.Err()
+		if created && err != nil {
+			return meta.LayerChunk{}, errors.Join(err, s.removeLateChunk(ctx, repo, prefix, c.Object))
+		}
 	}
 	switch {
 	case errors.Is(err, layerchunk.ErrInvalid):
@@ -87,6 +89,21 @@ func (s *Service) PutLayerChunk(ctx context.Context, repo Repo, name string, bod
 	defer cancel()
 	kept, err := keep(kctx, c)
 	return kept, s.discard(ctx, repo, err, c.Object)
+}
+
+// Only the successful creator can remove this write. No call to keep has started.
+func (s *Service) removeLateChunk(ctx context.Context, repo Repo, prefix, object string) error {
+	ctx = context.WithoutCancel(ctx)
+	del, cancel := context.WithTimeout(ctx, batchTimeout)
+	err := s.deleteKey(del, prefix+"/"+object)
+	cancel()
+	if err == nil {
+		return nil
+	}
+	record, stop := context.WithTimeout(ctx, batchTimeout)
+	defer stop()
+	retry := s.index.RetireFiles(record, repo.String(), []string{object}, s.clk.Now())
+	return errors.Join(err, s.discard(ctx, repo, retry, object))
 }
 
 func checkChunk(r io.Reader, name string) (*layerchunk.Reader, error) {
