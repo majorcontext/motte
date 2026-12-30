@@ -269,7 +269,7 @@ When the law or a leaked secret needs the removal of something. **Without the ou
    MOTTE_URL=https://motte.example.com MOTTE_TOKEN=$(motte operator-grant --key FILE --kid KID) motte repo delete PATH
    ```
 
-   **Repeat the command until it prints `deleted PATH` and not `deleting PATH`.** That takes at least `MOTTE_COMPACTION_GRACE`, 1 hour. Only then are the rows of the repository gone from the database, and they hold names, small files and commits. An empty bucket is no sign for that.
+   **Repeat the command until it prints `deleted PATH` and not `deleting PATH`.** That takes at least `MOTTE_COMPACTION_GRACE`, 1 hour. Only then has the database removed the rows that hold the repository contents. Some metadata stays, as described below. An empty bucket is no sign for that.
 4. A write that came at the same moment can leave an object. Set `server_count = 0` and apply, and wait until `list-instances` shows no VM. Then list the path of the repository and of each WORKSPACE that worked on it, and delete what is left with `gcloud storage rm`. The database keeps the names of the workspaces, so an export shows them. Without the outside backup there is no bucket `BUCKET-exports`: make a private bucket for this step, give the service account of the instance `roles/storage.objectCreator` on it, and delete the bucket afterwards.
 
    ```bash
@@ -293,7 +293,7 @@ When the law or a leaked secret needs the removal of something. **Without the ou
 7. Delete the older files in `gs://BUCKET-exports`. Make a new Cloud SQL backup with `gcloud sql backups create --instance motte --project PROJECT_ID`, and delete each older one (`gcloud sql backups list --instance motte --project PROJECT_ID`, then `gcloud sql backups delete ID --instance motte --project PROJECT_ID`).
 8. Set `server_count = 1` and apply. With the outside backup, resume it with `gcloud scheduler jobs resume motte-backup --project PROJECT_ID --location us-east1`.
 
-Google can still bring the data back for some days: the bucket keeps deleted objects for `object_soft_delete_days`, and Cloud SQL keeps its logs for a point-in-time restore for 7 days. Only the time removes these. The path of the repository, the time of its delete and the names of its workspaces stay in the database for good.
+Google can still bring the data back for some days: the bucket keeps deleted objects for `object_soft_delete_days`, and Cloud SQL keeps its logs for a point-in-time restore for 7 days. Only the time removes these. The database permanently keeps the repository path, deletion time, workspace names, home actor mappings and audit rows. A ref write can leave the ref name, principal, label, device and agent key IDs, key class, time, route and result. A guarded ref acceptance can also leave commit IDs. Database exports and backups, including those made after deletion, can contain these records.
 
 **What is proven:** steps 3 to 6 ran on a local motte with PostgreSQL 17, S3 servers in place of both buckets, the real backup script and a `MOTTE_COMPACTION_GRACE` of 20 minutes. The data was marker texts in names, commit messages, small files and large files. After step 3 no marker was in an export, after step 4 none in the bucket, and after step 6 none outside. A second repository stayed whole. Not proven, because they need the real services: the commands of `gcloud` and `wrangler`, the lock rules, and the 7 days.
 

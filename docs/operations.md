@@ -121,7 +121,9 @@ When a push or a land comes in between, it ends the hold and tries again. One ru
 
 A run can stop at any point. Run the same command again: it goes on from there, and says so when the switch was done already. After a run that was killed in a hold, or that got no answer to a change of the rules, the writes work again within 60 seconds. The command never changes a ref at the home that the move did not put there: it stops with `vcs_home_move_refused` and the name of the ref. Find out who wrote it before you do anything else.
 
-One step of a move runs at a time. When the home gave no answer to a write, or a run was killed in a pass, the write can still arrive for a short time. Until then `motte repo move` and `motte repo abandon-move` stop with the reason `step_runs` and a time, at most 2 minutes ahead. Nothing is lost: run the command again after that time.
+One step of a move runs at a time. After a lost answer or an interrupted pass, `motte repo move` and `motte repo abandon-move` can stop with `step_runs`. Run the command again after the time it gives, at most 2 minutes ahead.
+
+This wait lets the grant expire. It does not cancel a write the home already accepted. A late create can restore a deleted branch. A late update or deletion can still affect a ref whose generation has not changed. Even the final comparison cannot detect a write that takes effect later. After an interrupted move, check the refs at the home against the intended tips. Delete a branch that came back or push the intended commit again as needed.
 
 `motte repo abandon-move PATH` gives a move up before its switch. It changes nothing at the home and prints the refs that stay there. Do not use it to pause: without a hold a move stops nobody, and another move to the same home needs a repository there that is as its create left it.
 

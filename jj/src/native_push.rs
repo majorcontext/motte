@@ -98,8 +98,7 @@ pub(crate) fn moved(done: &[(Target, bool)]) -> Vec<&str> {
     moved.map(|(t, _)| t.name.as_str()).collect()
 }
 
-/// Records `targets`, of which `moved` moved, and returns the failure of the push, or else the one
-/// of the record.
+/// A partial push can fail both at the remote and when recording the bookmarks that moved.
 pub(crate) async fn record(
     ui: &mut Ui,
     ws: &mut WorkspaceCommandHelper,
@@ -110,13 +109,36 @@ pub(crate) async fn record(
     if !targets.is_empty()
         && let Err(e) = push::record(ui, ws, targets, moved.is_empty()).await
     {
-        return Err(failure.unwrap_or(if moved.is_empty() {
-            e
-        } else {
-            e.after("pushed", moved)
-        }));
+        return Err(record_error(failure, e, moved));
     }
     failure.map_or(Ok(()), Err)
+}
+
+fn record_error(failure: Option<Fail>, e: Fail, moved: &[&str]) -> Fail {
+    if let Some(push) = failure {
+        return Fail::new(
+            push.outcome,
+            format!("{}; {}", push.into_error().error, e.into_error().error),
+        );
+    }
+    if moved.is_empty() {
+        e
+    } else {
+        e.after("pushed", moved)
+    }
+}
+
+#[test]
+fn reports_both_push_and_record_errors() {
+    let push = Fail::new(Outcome::Rejected, "second rejected").after("pushed", &["first"]);
+    let record = Fail::new(Outcome::Refused, "cannot save").unrecorded();
+    let failure = record_error(Some(push), record, &["first"]);
+    assert_eq!(failure.outcome, Outcome::Rejected);
+    let message = failure.into_error().error.to_string();
+    assert!(message.contains("second rejected"), "{message}");
+    assert_eq!(message.matches("first").count(), 1);
+    assert!(message.contains("cannot save"), "{message}");
+    assert!(message.contains("could not be confirmed"), "{message}");
 }
 
 /// The commits that the bookmarks add to the history that the store held at the start of the

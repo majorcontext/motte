@@ -88,7 +88,7 @@ pub(crate) async fn push(
             format!("Sending to {home}, the home of this repository; this can take some minutes")
         }
         Place::Busy => format!(
-            "{home} takes no push now; trying again for up to {} seconds",
+            "{home} takes no push now; starting retries for {} seconds; a request can finish later",
             BUSY_LIMIT.as_secs()
         ),
     };
