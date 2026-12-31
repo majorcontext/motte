@@ -97,6 +97,7 @@ func TestACSIPluginLogsAFUSEServerThatEndsUnderAMountInUse(t *testing.T) {
 	first.mustEnd(t)
 	first.mustNotHaveLogged(t, lostServer)
 	second.mustLog(t, answers)
+	node = r.node(t)
 	mustLose(second, "w-moved", "r-moved", nil)
 	publish(second, "w-new", "r-new")
 	// A plugin that starts before the promotion refuses for another reason: the second one does not own the cache yet.
@@ -117,6 +118,7 @@ func TestACSIPluginLogsAFUSEServerThatEndsUnderAMountInUse(t *testing.T) {
 	third := r.start(t, "the third plugin", bin, flags...)
 	second.mustEnd(t)
 	third.mustLog(t, answers)
+	node, identity = r.node(t), r.identity(t)
 	mustCount(third, "2", "0")
 	unpublish(third, "w-quiet", "r-quiet")
 	mustf(t, third.cmd.Process.Signal(syscall.SIGTERM), "SIGTERM")
