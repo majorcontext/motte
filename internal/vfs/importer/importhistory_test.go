@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -57,7 +58,7 @@ func historyOrigin(t *testing.T, commits []int, large bool) string {
 			t.Fatalf("git %v: %v: %s", args, err, out)
 		}
 	}
-	git("init", "-q")
+	git("init", "-q", "-b", "main")
 	for i, blobs := range commits {
 		for j := range blobs + boolInt(large && i == len(commits)-1) {
 			b := make([]byte, 1<<20+boolInt(j == blobs)*gitpack.MaxObjectBytes)
@@ -68,6 +69,16 @@ func historyOrigin(t *testing.T, commits []int, large bool) string {
 		}
 		git("add", "-A")
 		git("commit", "-q", "-m", fmt.Sprint(i))
+		if i == len(commits)-2 {
+			refs := filepath.Join(dir, ".git", "refs", "heads")
+			tip, err := os.ReadFile(filepath.Join(refs, "main"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(refs, "parent"), tip, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	return dir
 }
@@ -115,6 +126,9 @@ func TestImportHistoryBoundsEveryPack(t *testing.T) {
 			origins[key] = historyOrigin(t, tc.commits, tc.large)
 		}
 		origin := origins[key]
+		if tc.depth == 1 && len(tc.commits) > 1 {
+			t.Run("depth one sends only missing objects", func(t *testing.T) { checkDepthImport(t, origin) })
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var sink packSink
@@ -138,6 +152,103 @@ func TestImportHistoryBoundsEveryPack(t *testing.T) {
 				t.Errorf("packs hold %d objects and %d blobs went alone; want %d and %d", total, sink.large, tc.objects, boolInt(tc.large))
 			}
 		})
+	}
+}
+
+type depthSink struct {
+	packSink
+	held  map[gitpack.SHA]bool
+	fail  error
+	packs []*gitpack.Pack
+}
+
+func (s *depthSink) Has(_ context.Context, names []gitpack.SHA) ([]bool, error) {
+	held := make([]bool, len(names))
+	for i, name := range names {
+		held[i] = s.held[name]
+	}
+	return held, s.fail
+}
+
+func (s *depthSink) ImportPack(ctx context.Context, idx, data []byte) error {
+	p, err := gitpack.NewPack(idx, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	if err := p.Verify(ctx, idx, data); err != nil {
+		return err
+	}
+	s.packs = append(s.packs, p)
+	return nil
+}
+
+func checkDepthImport(t *testing.T, origin string) {
+	t.Helper()
+	remote := "https://fixture.test" + origin
+	st := &depthSink{held: map[gitpack.SHA]bool{}}
+	run := func() gitpack.SHA {
+		t.Helper()
+		st.packs = nil
+		head, err := Import(t.Context(), st, remote, "HEAD", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return head
+	}
+	parent, err := Import(t.Context(), st, remote, "refs/heads/parent", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range st.packs {
+		for name := range p.Names() {
+			st.held[name] = true
+		}
+	}
+	if !st.held[parent] {
+		t.Fatal("parent not stored")
+	}
+	head := run()
+	var blob gitpack.SHA
+	sent := 0
+	for _, p := range st.packs {
+		for name := range p.Names() {
+			if st.held[name] {
+				t.Errorf("sent held object %s", name)
+			}
+			sent++
+			kind, _, err := p.Get(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == gitpack.Blob {
+				blob = name
+			}
+			st.held[name] = true
+		}
+	}
+	if sent != 4 || !st.held[head] {
+		t.Errorf("sent %d, want two blobs, tree and commit", sent)
+	}
+	delete(st.held, blob)
+	run()
+	if len(st.packs) != 1 || st.packs[0].Count() != 1 || !st.packs[0].Has(blob) {
+		t.Error("a held tree and commit must not hide a missing blob")
+	}
+	st.held = map[gitpack.SHA]bool{blob: true}
+	st.fail = errors.New("cannot check objects")
+	st.packs = nil
+	if _, err := Import(t.Context(), st, remote, "HEAD", 1); !errors.Is(err, st.fail) || len(st.packs) != 0 {
+		t.Errorf("failed has: %v, %d packs", err, len(st.packs))
+	}
+	st.fail = nil
+	run()
+	if len(st.packs) < 2 || !st.packs[len(st.packs)-1].Has(head) {
+		t.Fatal("want multiple packs with the commit last")
+	}
+	for i, p := range st.packs {
+		if p.Has(blob) || i < len(st.packs)-1 && p.Has(head) {
+			t.Errorf("pack %d contains a held blob or an early commit", i)
+		}
 	}
 }
 

@@ -137,7 +137,7 @@ func recordUpstream(ctx context.Context, st UpstreamStore, remote, branch string
 			return UpstreamResult{}, err
 		}
 	}
-	n, err := g.uploadRevs(ctx, st, commit.String()[:12], newRef, "^"+oldRef)
+	n, err := g.uploadRevs(ctx, st, commit.String()[:12], false, newRef, "^"+oldRef)
 	if err != nil {
 		return UpstreamResult{Outcome: UpstreamRange, Bytes: n}, err
 	}
