@@ -77,8 +77,12 @@ jobs:
           IMAGE_NAMESPACE: ${{ vars.IMAGE_NAMESPACE || github.repository_owner }}
           REGISTRY_USERNAME: ${{ vars.REGISTRY_USERNAME || github.actor }}
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
-        run: >
-          go run ./internal/release/cmd/release image
-          -name ${{ matrix.name }}
-          -repo "$IMAGE_REGISTRY/${IMAGE_NAMESPACE,,}/${{ matrix.name }}"
-          -version "$GITHUB_REF_NAME" -push
+        # The registry can refuse a push with "blob unknown to registry" and accept the same push later.
+        run: |
+          publish() {
+            go run ./internal/release/cmd/release image \
+              -name ${{ matrix.name }} \
+              -repo "$IMAGE_REGISTRY/${IMAGE_NAMESPACE,,}/${{ matrix.name }}" \
+              -version "$GITHUB_REF_NAME" -push
+          }
+          publish || { echo "::warning::The publish failed. It runs once more."; sleep 30; publish; }
